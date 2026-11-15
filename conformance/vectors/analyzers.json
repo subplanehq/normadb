@@ -1,0 +1,3363 @@
+{
+  "normadb": "0.1",
+  "pack_analyzers": {
+    "clinical.en_stem": {
+      "atomic": [
+        "atc_code",
+        "ndc_code",
+        "dose",
+        "trial_id"
+      ],
+      "cases": [
+        {
+          "text": "The usual initial dose is 5 mg once daily (NDC 0056-0169-70, ATC B01AA03).",
+          "tokens": [
+            "the",
+            "usual",
+            "initi",
+            "dose",
+            "is",
+            "5mg",
+            "onc",
+            "daili",
+            "ndc",
+            "0056-0169-70",
+            "atc",
+            "B01AA03"
+          ]
+        },
+        {
+          "text": "Trial NCT00000001: warfarin 2.5mg versus placebo; 0.2 mg/kg in children.",
+          "tokens": [
+            "trial",
+            "NCT00000001",
+            "warfarin",
+            "2.5mg",
+            "versus",
+            "placebo",
+            "0.2mg/kg",
+            "in",
+            "children"
+          ]
+        },
+        {
+          "text": "Posologie : la dose initiale habituelle de warfarine est de 5 mg par jour.",
+          "tokens": [
+            "posologi",
+            "la",
+            "dose",
+            "initial",
+            "habituell",
+            "de",
+            "warfarin",
+            "est",
+            "de",
+            "5mg",
+            "par",
+            "jour"
+          ]
+        },
+        {
+          "text": "Concomitant use of warfarin with aspirin increases bleeding risks.",
+          "tokens": [
+            "concomit",
+            "use",
+            "of",
+            "warfarin",
+            "with",
+            "aspirin",
+            "increas",
+            "bleed",
+            "risk"
+          ]
+        }
+      ],
+      "filters": [
+        "nfkc_v1",
+        "lowercase_v1",
+        "en_porter2_v1"
+      ],
+      "tokenizer": "unicode_v1"
+    },
+    "clinical.exact": {
+      "atomic": [
+        "atc_code",
+        "ndc_code",
+        "dose",
+        "trial_id"
+      ],
+      "cases": [
+        {
+          "text": "The usual initial dose is 5 mg once daily (NDC 0056-0169-70, ATC B01AA03).",
+          "tokens": [
+            "the",
+            "usual",
+            "initial",
+            "dose",
+            "is",
+            "5mg",
+            "once",
+            "daily",
+            "ndc",
+            "0056-0169-70",
+            "atc",
+            "B01AA03"
+          ]
+        },
+        {
+          "text": "Trial NCT00000001: warfarin 2.5mg versus placebo; 0.2 mg/kg in children.",
+          "tokens": [
+            "trial",
+            "NCT00000001",
+            "warfarin",
+            "2.5mg",
+            "versus",
+            "placebo",
+            "0.2mg/kg",
+            "in",
+            "children"
+          ]
+        },
+        {
+          "text": "Posologie : la dose initiale habituelle de warfarine est de 5 mg par jour.",
+          "tokens": [
+            "posologie",
+            "la",
+            "dose",
+            "initiale",
+            "habituelle",
+            "de",
+            "warfarine",
+            "est",
+            "de",
+            "5mg",
+            "par",
+            "jour"
+          ]
+        },
+        {
+          "text": "Concomitant use of warfarin with aspirin increases bleeding risks.",
+          "tokens": [
+            "concomitant",
+            "use",
+            "of",
+            "warfarin",
+            "with",
+            "aspirin",
+            "increases",
+            "bleeding",
+            "risks"
+          ]
+        }
+      ],
+      "filters": [
+        "nfkc_v1",
+        "lowercase_v1"
+      ],
+      "tokenizer": "unicode_v1"
+    },
+    "legal.ar_stem": {
+      "atomic": [
+        "ar_article_number"
+      ],
+      "cases": [
+        {
+          "text": "Section 703(a) It shall be an unlawful employment practice. See 42 U.S.C. § 2000e-2(a).",
+          "tokens": [
+            "Section",
+            "703",
+            "a",
+            "It",
+            "shall",
+            "be",
+            "an",
+            "unlawful",
+            "employment",
+            "practice",
+            "See",
+            "42",
+            "U.S.C",
+            "2000e",
+            "2",
+            "a"
+          ]
+        },
+        {
+          "text": "Article L1132-1 Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Article",
+            "L1132",
+            "1",
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "المادة 3 العمل حق للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة 3",
+            "عمل",
+            "حق",
+            "مواطن",
+            "مواطن",
+            "متساو",
+            "في",
+            "حق",
+            "عمل"
+          ]
+        },
+        {
+          "text": "Art. 7 bis of the Employers' Liability Acts, as amended in 1991.",
+          "tokens": [
+            "Art",
+            "7",
+            "bis",
+            "of",
+            "the",
+            "Employers",
+            "Liability",
+            "Acts",
+            "as",
+            "amended",
+            "in",
+            "1991"
+          ]
+        }
+      ],
+      "filters": [
+        "nfkc_v1",
+        "ar_normalize_v1",
+        "ar_light10_v1"
+      ],
+      "tokenizer": "unicode_v1"
+    },
+    "legal.en_stem": {
+      "atomic": [
+        "usc_citation",
+        "article_number"
+      ],
+      "cases": [
+        {
+          "text": "Section 703(a) It shall be an unlawful employment practice. See 42 U.S.C. § 2000e-2(a).",
+          "tokens": [
+            "Section 703",
+            "a",
+            "it",
+            "shall",
+            "be",
+            "an",
+            "unlaw",
+            "employ",
+            "practic",
+            "see",
+            "42 U.S.C. § 2000e",
+            "2",
+            "a"
+          ]
+        },
+        {
+          "text": "Article L1132-1 Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "articl",
+            "l1132",
+            "1",
+            "aucun",
+            "personn",
+            "ne",
+            "peut",
+            "être",
+            "écarté",
+            "d'une",
+            "procédur",
+            "de",
+            "recrut"
+          ]
+        },
+        {
+          "text": "المادة 3 العمل حق للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "3",
+            "العمل",
+            "حق",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "Art. 7 bis of the Employers' Liability Acts, as amended in 1991.",
+          "tokens": [
+            "Art. 7 bis",
+            "of",
+            "the",
+            "employ",
+            "liabil",
+            "act",
+            "as",
+            "amend",
+            "in",
+            "1991"
+          ]
+        }
+      ],
+      "filters": [
+        "nfkc_v1",
+        "lowercase_v1",
+        "en_porter2_v1"
+      ],
+      "tokenizer": "unicode_v1"
+    },
+    "legal.exact": {
+      "atomic": [
+        "usc_citation",
+        "article_number",
+        "ar_article_number"
+      ],
+      "cases": [
+        {
+          "text": "Section 703(a) It shall be an unlawful employment practice. See 42 U.S.C. § 2000e-2(a).",
+          "tokens": [
+            "Section 703",
+            "a",
+            "it",
+            "shall",
+            "be",
+            "an",
+            "unlawful",
+            "employment",
+            "practice",
+            "see",
+            "42 U.S.C. § 2000e",
+            "2",
+            "a"
+          ]
+        },
+        {
+          "text": "Article L1132-1 Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "article",
+            "l1132",
+            "1",
+            "aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "المادة 3 العمل حق للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة 3",
+            "العمل",
+            "حق",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "Art. 7 bis of the Employers' Liability Acts, as amended in 1991.",
+          "tokens": [
+            "Art. 7 bis",
+            "of",
+            "the",
+            "employers",
+            "liability",
+            "acts",
+            "as",
+            "amended",
+            "in",
+            "1991"
+          ]
+        }
+      ],
+      "filters": [
+        "nfkc_v1",
+        "lowercase_v1"
+      ],
+      "tokenizer": "unicode_v1"
+    },
+    "legal.fr_stem": {
+      "atomic": [
+        "article_number"
+      ],
+      "cases": [
+        {
+          "text": "Section 703(a) It shall be an unlawful employment practice. See 42 U.S.C. § 2000e-2(a).",
+          "tokens": [
+            "Section 703",
+            "a",
+            "it",
+            "shall",
+            "be",
+            "an",
+            "unlawful",
+            "employment",
+            "practic",
+            "se",
+            "42",
+            "u.s.c",
+            "§ 2000",
+            "e",
+            "2",
+            "a"
+          ]
+        },
+        {
+          "text": "Article L1132-1 Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "articl",
+            "l1132",
+            "1",
+            "aucun",
+            "person",
+            "ne",
+            "peut",
+            "être",
+            "écart",
+            "d'un",
+            "procédur",
+            "de",
+            "recrut"
+          ]
+        },
+        {
+          "text": "المادة 3 العمل حق للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "3",
+            "العمل",
+            "حق",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "Art. 7 bis of the Employers' Liability Acts, as amended in 1991.",
+          "tokens": [
+            "Art. 7 bis",
+            "of",
+            "the",
+            "employer",
+            "liability",
+            "act",
+            "as",
+            "amended",
+            "in",
+            "1991"
+          ]
+        }
+      ],
+      "filters": [
+        "nfkc_v1",
+        "lowercase_v1",
+        "fr_snowball_v1"
+      ],
+      "tokenizer": "unicode_v1"
+    }
+  },
+  "patterns": {
+    "clinical.atc_code": {
+      "cases": [
+        {
+          "text": "Warfarin has ATC code B01AA03; aspirin N02BA01.",
+          "tokens": [
+            "Warfarin",
+            "has",
+            "ATC",
+            "code",
+            "B01AA03",
+            "aspirin",
+            "N02BA01"
+          ]
+        },
+        {
+          "text": "Lowercase b01aa03 and short B01A are not codes.",
+          "tokens": [
+            "Lowercase",
+            "b01aa03",
+            "and",
+            "short",
+            "B01A",
+            "are",
+            "not",
+            "codes"
+          ]
+        }
+      ],
+      "normalize": "none",
+      "regex": "[A-Z]\\d{2}[A-Z]{2}\\d{2}"
+    },
+    "clinical.dose": {
+      "cases": [
+        {
+          "text": "Give 5 mg daily, 2.5mg at night, 0,5 ml/kg, 10 IU/day, 1 unit and 20 units.",
+          "tokens": [
+            "Give",
+            "5mg",
+            "daily",
+            "2.5mg",
+            "at",
+            "night",
+            "0,5ml/kg",
+            "10IU/day",
+            "1unit",
+            "and",
+            "20units"
+          ]
+        },
+        {
+          "text": "Dose 0.2 mg/kg initially; 100 mcg or 50 µg; 1 g/h.",
+          "tokens": [
+            "Dose",
+            "0.2mg/kg",
+            "initially",
+            "100mcg",
+            "or",
+            "50µg",
+            "1g/h"
+          ]
+        },
+        {
+          "text": "mg alone and 5 kg are not doses",
+          "tokens": [
+            "mg",
+            "alone",
+            "and",
+            "5",
+            "kg",
+            "are",
+            "not",
+            "doses"
+          ]
+        }
+      ],
+      "normalize": "remove_space",
+      "regex": "(?i)\\d+([.,]\\d+)?\\s*(mg|mcg|µg|g|ml|iu|units?)(/(kg|m2|day|h|ml))?"
+    },
+    "clinical.ndc_code": {
+      "cases": [
+        {
+          "text": "NDC 0056-0169-70 and 12345-678-9 are product codes.",
+          "tokens": [
+            "NDC",
+            "0056-0169-70",
+            "and",
+            "12345-678-9",
+            "are",
+            "product",
+            "codes"
+          ]
+        },
+        {
+          "text": "Phone 555-1234 is not an NDC code.",
+          "tokens": [
+            "Phone",
+            "555",
+            "1234",
+            "is",
+            "not",
+            "an",
+            "NDC",
+            "code"
+          ]
+        }
+      ],
+      "normalize": "none",
+      "regex": "\\d{4,5}-\\d{3,4}-\\d{1,2}"
+    },
+    "clinical.trial_id": {
+      "cases": [
+        {
+          "text": "Registered as NCT00000001 and NCT12345678.",
+          "tokens": [
+            "Registered",
+            "as",
+            "NCT00000001",
+            "and",
+            "NCT12345678"
+          ]
+        },
+        {
+          "text": "NCT123 is too short; nct00000001 is lowercase.",
+          "tokens": [
+            "NCT123",
+            "is",
+            "too",
+            "short",
+            "nct00000001",
+            "is",
+            "lowercase"
+          ]
+        }
+      ],
+      "normalize": "none",
+      "regex": "NCT\\d{8}"
+    },
+    "legal.ar_article_number": {
+      "cases": [
+        {
+          "text": "نصت المادة 3 والمادة ١٢ والفصل 77 على ذلك.",
+          "tokens": [
+            "نصت",
+            "المادة 3",
+            "و",
+            "المادة ١٢",
+            "و",
+            "الفصل 77",
+            "على",
+            "ذلك"
+          ]
+        },
+        {
+          "text": "المادة  ٤٥ و الفصل\t9",
+          "tokens": [
+            "المادة ٤٥",
+            "و",
+            "الفصل 9"
+          ]
+        },
+        {
+          "text": "لا يوجد رقم في هذه المادة",
+          "tokens": [
+            "لا",
+            "يوجد",
+            "رقم",
+            "في",
+            "هذه",
+            "المادة"
+          ]
+        }
+      ],
+      "normalize": "collapse_space",
+      "regex": "(المادة|الفصل)\\s+[0-9٠-٩]+"
+    },
+    "legal.article_number": {
+      "cases": [
+        {
+          "text": "Article 12, art. 3-1, Art 7 bis, ARTICLE 4.2.1 ter and section 703.",
+          "tokens": [
+            "Article 12",
+            "art. 3-1",
+            "Art 7 bis",
+            "ARTICLE 4.2.1 ter",
+            "and",
+            "section 703"
+          ]
+        },
+        {
+          "text": "Sec. 105 and § 2000e and article L1132 quater.",
+          "tokens": [
+            "Sec. 105",
+            "and",
+            "§ 2000",
+            "e",
+            "and",
+            "article",
+            "L1132",
+            "quater"
+          ]
+        },
+        {
+          "text": "articles without numbers are plain words",
+          "tokens": [
+            "articles",
+            "without",
+            "numbers",
+            "are",
+            "plain",
+            "words"
+          ]
+        }
+      ],
+      "normalize": "collapse_space",
+      "regex": "(?i)(art(icle|\\.)?|section|sec\\.|§)\\s*\\d+([.\\-]\\d+)*(\\s*(bis|ter|quater))?"
+    },
+    "legal.usc_citation": {
+      "cases": [
+        {
+          "text": "See 42 U.S.C. § 2000e-2(a)(1) and 42  U.S.C.  §§ 1981a(b)(3).",
+          "tokens": [
+            "See",
+            "42 U.S.C. § 2000e",
+            "2",
+            "a",
+            "1",
+            "and",
+            "42 U.S.C. §§ 1981a(b)(3)"
+          ]
+        },
+        {
+          "text": "Under 29 U.S.C. §206(d) equal pay applies.",
+          "tokens": [
+            "Under",
+            "29 U.S.C. §206(d)",
+            "equal",
+            "pay",
+            "applies"
+          ]
+        },
+        {
+          "text": "Not a citation: U.S.C. alone or 42 USC 2000e.",
+          "tokens": [
+            "Not",
+            "a",
+            "citation",
+            "U.S.C",
+            "alone",
+            "or",
+            "42",
+            "USC",
+            "2000e"
+          ]
+        }
+      ],
+      "normalize": "collapse_space",
+      "regex": "\\d+\\s+U\\.S\\.C\\.\\s+§+\\s*\\d+[A-Za-z]?(\\([A-Za-z0-9]+\\))*"
+    }
+  },
+  "registry": {
+    "ar_light10_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate",
+            "employees",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "ماد",
+            "٣",
+            "عمل",
+            "حقٌّ",
+            "مواطن",
+            "مواطن",
+            "متساو",
+            "في",
+            "حق",
+            "عمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïve",
+            "café",
+            "coöperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "والمعلمون بالكتاب للطالبات المكتبة كاتبون وسيارتها فالمدرسة",
+          "tokens": [
+            "معلم",
+            "كتاب",
+            "طالب",
+            "مكتب",
+            "كاتب",
+            "سيارت",
+            "مدرس"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "ar_light10_v1"
+      ]
+    },
+    "ar_normalize_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate",
+            "employees",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "الماده",
+            "٣",
+            "العمل",
+            "حق",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïve",
+            "café",
+            "coöperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "أحمد إسلام آمال مدرسة يحيى ـــالعـــربيةـ ٱلله",
+          "tokens": [
+            "احمد",
+            "اسلام",
+            "امال",
+            "مدرسه",
+            "يحيي",
+            "العربيه",
+            "الله"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "ar_normalize_v1"
+      ]
+    },
+    "ascii_fold_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate",
+            "employees",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "etre",
+            "ecartee",
+            "d'une",
+            "procedure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "durfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Strasse",
+            "Mass"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningun",
+            "trabajador",
+            "podra",
+            "ser",
+            "discriminado",
+            "por",
+            "razon",
+            "de",
+            "sexo",
+            "o",
+            "religion"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حق",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "Istanbul",
+            "ΣΙΣΥΦΟΣ",
+            "naive",
+            "cafe",
+            "cooperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "Æsir Œuvre Łódź Ørsted straße þorn đuro ĳ",
+          "tokens": [
+            "AEsir",
+            "OEuvre",
+            "Lodz",
+            "Orsted",
+            "strasse",
+            "thorn",
+            "duro",
+            "ij"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "ascii_fold_v1"
+      ]
+    },
+    "cjk_bigram_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate",
+            "employees",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀ",
+            "ﾀｶ",
+            "ｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïve",
+            "café",
+            "coöperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "中华人民共和国刑法第12条规定，GDPR第5条。",
+          "tokens": [
+            "中华",
+            "华人",
+            "人民",
+            "民共",
+            "共和",
+            "和国",
+            "国刑",
+            "刑法",
+            "法第",
+            "12",
+            "条规",
+            "规定",
+            "GDPR",
+            "第",
+            "5",
+            "条"
+          ]
+        },
+        {
+          "text": "東京都の個人情報保護法（令和3年）に基づくデータ処理",
+          "tokens": [
+            "東京",
+            "京都",
+            "都の",
+            "の個",
+            "個人",
+            "人情",
+            "情報",
+            "報保",
+            "保護",
+            "護法",
+            "令和",
+            "3",
+            "年",
+            "に基",
+            "基づ",
+            "づく",
+            "くデ",
+            "デー",
+            "ータ",
+            "タ処",
+            "処理"
+          ]
+        },
+        {
+          "text": "대한민국 헌법 제10조 개인정보 보호법 GDPR규정",
+          "tokens": [
+            "대한",
+            "한민",
+            "민국",
+            "헌법",
+            "제",
+            "10",
+            "조",
+            "개인",
+            "인정",
+            "정보",
+            "보호",
+            "호법",
+            "GDPR",
+            "규정"
+          ]
+        },
+        {
+          "text": "第12条 GDPR「個人データ」、ｶﾞｲﾄﾞ ＡＢＣ１２３ 日",
+          "tokens": [
+            "第",
+            "12",
+            "条",
+            "GDPR",
+            "個人",
+            "人デ",
+            "デー",
+            "ータ",
+            "ｶﾞｲ",
+            "ｲﾄﾞ",
+            "ＡＢＣ１２３",
+            "日"
+          ]
+        }
+      ],
+      "kind": "tokenizer",
+      "pipeline": [
+        "cjk_bigram_v1"
+      ]
+    },
+    "da_snowball_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminat",
+            "employe",
+            "right",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "person",
+            "ne",
+            "peut",
+            "être",
+            "écarté",
+            "d'un",
+            "procédur",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeb",
+            "dürfen",
+            "Bewerberin",
+            "nicht",
+            "benachtei",
+            "Straß",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "café",
+            "coöperat"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newlin",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "arbejdsgiveren lønmodtagerne erstatningen bestemmelserne opsigelsen domstolene rettighederne forældelsesfristen kærligheden søstrene",
+          "tokens": [
+            "arbejdsgiv",
+            "lønmodtag",
+            "erstatning",
+            "bestem",
+            "opsig",
+            "domstol",
+            "rettighed",
+            "forældelsesfrist",
+            "kær",
+            "søstr"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "da_snowball_v1"
+      ]
+    },
+    "de_snowball_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employ",
+            "SHALL",
+            "NOT",
+            "discriminat",
+            "employe",
+            "right",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "personn",
+            "ne",
+            "peut",
+            "être",
+            "écarté",
+            "d'un",
+            "procédur",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeb",
+            "durf",
+            "Bewerberinn",
+            "nicht",
+            "benachteil",
+            "Strass",
+            "Mass"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "café",
+            "cooperat"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "u.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newlin",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "aufeinanderfolgenden Arbeitgebers Benachteiligung Kündigungen Bewerberinnen häufigsten",
+          "tokens": [
+            "aufeinanderfolg",
+            "Arbeitgeb",
+            "Benachteil",
+            "Kundig",
+            "Bewerberinn",
+            "haufig"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "de_snowball_v1"
+      ]
+    },
+    "en_porter2_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discrimin",
+            "employe",
+            "right",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "personn",
+            "ne",
+            "peut",
+            "être",
+            "écarté",
+            "d'une",
+            "procédur",
+            "de",
+            "recrut"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeb",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "café",
+            "coöper"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "oper",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newlin",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "running runs ran generously consigned conditional generalization caresses ponies dying lying discriminated discrimination employers",
+          "tokens": [
+            "run",
+            "run",
+            "ran",
+            "generous",
+            "consign",
+            "condit",
+            "general",
+            "caress",
+            "poni",
+            "die",
+            "lie",
+            "discrimin",
+            "discrimin",
+            "employ"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "en_porter2_v1"
+      ]
+    },
+    "es_snowball_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employ",
+            "SHALL",
+            "NOT",
+            "discriminat",
+            "employ",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "personn",
+            "ne",
+            "peut",
+            "être",
+            "ecarte",
+            "d'un",
+            "procedur",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeb",
+            "dürf",
+            "Bewerberinn",
+            "nicht",
+            "benachteilig",
+            "Straß",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningun",
+            "trabaj",
+            "podr",
+            "ser",
+            "discrimin",
+            "por",
+            "razon",
+            "de",
+            "sex",
+            "o",
+            "religion"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "caf",
+            "coöperat"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newlin",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "trabajadores discriminación despedidos contrataciones religiosamente organizaciones",
+          "tokens": [
+            "trabaj",
+            "discrimin",
+            "desped",
+            "contrat",
+            "religi",
+            "organiz"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "es_snowball_v1"
+      ]
+    },
+    "fi_snowball_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHAL",
+            "NOT",
+            "discriminat",
+            "employees",
+            "rights",
+            "Sectio",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "perso",
+            "ne",
+            "peut",
+            "être",
+            "écarté",
+            "d'une",
+            "procédur",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "dürfen",
+            "Bewerberin",
+            "nicht",
+            "benachteilig",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningú",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razó",
+            "de",
+            "sexo",
+            "o",
+            "religió"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "café",
+            "coöperat"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operatio",
+            "3.14",
+            "1,00",
+            "50",
+            "U.S.C",
+            "42",
+            "200e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newl",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emo",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "työnantajan työntekijöiden vahingonkorvauksen säännöksissä irtisanomisesta tuomioistuimissa oikeuksiaan vanhentumisaika lainsäädännön kansalaisille",
+          "tokens": [
+            "työnantaj",
+            "työntekijö",
+            "vahingonkorvauks",
+            "säännöks",
+            "irtisanomis",
+            "tuomioistuim",
+            "oikeuksia",
+            "vanhentumisaik",
+            "lainsäädänö",
+            "kansalais"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "fi_snowball_v1"
+      ]
+    },
+    "fr_snowball_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Emploi",
+            "SHALL",
+            "NOT",
+            "discriminat",
+            "employe",
+            "right",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "person",
+            "ne",
+            "peut",
+            "être",
+            "écart",
+            "d'un",
+            "procédur",
+            "de",
+            "recrut"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Di",
+            "Arbeitgeb",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straß",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "caf",
+            "coöperat"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "oper",
+            "3.14",
+            "1,000",
+            "50",
+            "u.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newlin",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoj",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "continuation continuelle discriminatoire recrutement salariés licenciement procédures majestueusement",
+          "tokens": [
+            "continu",
+            "continuel",
+            "discriminatoir",
+            "recrut",
+            "salari",
+            "licenci",
+            "procédur",
+            "majestu"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "fr_snowball_v1"
+      ]
+    },
+    "lowercase_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "the",
+            "employer",
+            "shall",
+            "not",
+            "discriminate",
+            "employees",
+            "rights",
+            "section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "die",
+            "arbeitgeber",
+            "dürfen",
+            "bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "straße",
+            "maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ａｂｃ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "σίσυφοσ",
+            "naïve",
+            "café",
+            "coöperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "u.s.c",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "ÀÉÎÕÜ ÆŒ ΑΒΓ ДЖЯ İI ẞ ǅ ﬀ",
+          "tokens": [
+            "àéîõü",
+            "æœ",
+            "αβγ",
+            "джя",
+            "İi",
+            "ß",
+            "ǆ",
+            "ﬀ"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "lowercase_v1"
+      ]
+    },
+    "nfkc_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate",
+            "employees",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "financial",
+            "ABC",
+            "1",
+            "2",
+            "カタカナ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïve",
+            "café",
+            "coöperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Fullwidth",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "ﬁ ﬂ ㎏ ½ Ⅻ ｱ ①②③ ℌ ⁵ ﬃ",
+          "tokens": [
+            "fi",
+            "fl",
+            "1⁄2",
+            "XII",
+            "ア",
+            "1",
+            "2",
+            "3",
+            "H",
+            "5",
+            "ffi"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "nfkc_v1"
+      ]
+    },
+    "no_snowball_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminat",
+            "employe",
+            "right",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "personn",
+            "ne",
+            "peut",
+            "être",
+            "écarté",
+            "d'un",
+            "procédur",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeb",
+            "dürfen",
+            "Bewerberinn",
+            "nicht",
+            "benachtei",
+            "Straß",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "café",
+            "coöperat"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newlin",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "arbeidsgiveren arbeidstakerne erstatningen bestemmelsene oppsigelsen domstolene rettighetene foreldelsesfristen søknadene grunnlovens",
+          "tokens": [
+            "arbeidsgiver",
+            "arbeidstakern",
+            "erstatning",
+            "bestemm",
+            "oppsig",
+            "domstol",
+            "rett",
+            "foreldelsesfrist",
+            "søknad",
+            "grunn"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "no_snowball_v1"
+      ]
+    },
+    "strip_marks_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate",
+            "employees",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "etre",
+            "ecartee",
+            "d'une",
+            "procedure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "durfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningun",
+            "trabajador",
+            "podra",
+            "ser",
+            "discriminado",
+            "por",
+            "razon",
+            "de",
+            "sexo",
+            "o",
+            "religion"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حق",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "Istanbul",
+            "ΣΙΣΥΦΟΣ",
+            "naive",
+            "cafe",
+            "cooperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "résumé naïve Ångström façade crème brûlée مُحَمَّد",
+          "tokens": [
+            "resume",
+            "naive",
+            "Angstrom",
+            "facade",
+            "creme",
+            "brulee",
+            "محمد"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "strip_marks_v1"
+      ]
+    },
+    "sv_snowball_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminat",
+            "employe",
+            "right",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucun",
+            "person",
+            "ne",
+            "peut",
+            "être",
+            "écarté",
+            "d'un",
+            "procédur",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeb",
+            "dürfen",
+            "Bewerberin",
+            "nicht",
+            "benachtei",
+            "Straß",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajad",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïv",
+            "café",
+            "coöperat"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newlin",
+            "doubl",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "arbetsgivaren arbetstagarna skadeståndet bestämmelserna uppsägningen domstolarna rättigheterna preskriptionstiden kärleken åklagaren",
+          "tokens": [
+            "arbetsgiv",
+            "arbetstag",
+            "skadeståndet",
+            "bestämm",
+            "uppsägning",
+            "domstol",
+            "rätt",
+            "preskriptionstid",
+            "kärlek",
+            "åklag"
+          ]
+        }
+      ],
+      "kind": "filter",
+      "pipeline": [
+        "unicode_v1",
+        "sv_snowball_v1"
+      ]
+    },
+    "unicode_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate",
+            "employees",
+            "rights",
+            "Section",
+            "703"
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement"
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen",
+            "Straße",
+            "Maß"
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión"
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل"
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ",
+            "①",
+            "²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïve",
+            "café",
+            "coöperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e",
+            "mail",
+            "co",
+            "operation",
+            "3.14",
+            "1,000",
+            "50",
+            "U.S.C",
+            "42",
+            "2000e",
+            "tag",
+            "user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double",
+            "zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "law",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        }
+      ],
+      "kind": "tokenizer",
+      "pipeline": [
+        "unicode_v1"
+      ]
+    },
+    "whitespace_v1": {
+      "cases": [
+        {
+          "text": "The Employer SHALL NOT discriminate; employees' rights (Section 703).",
+          "tokens": [
+            "The",
+            "Employer",
+            "SHALL",
+            "NOT",
+            "discriminate;",
+            "employees'",
+            "rights",
+            "(Section",
+            "703)."
+          ]
+        },
+        {
+          "text": "Aucune personne ne peut être écartée d'une procédure de recrutement.",
+          "tokens": [
+            "Aucune",
+            "personne",
+            "ne",
+            "peut",
+            "être",
+            "écartée",
+            "d'une",
+            "procédure",
+            "de",
+            "recrutement."
+          ]
+        },
+        {
+          "text": "Die Arbeitgeber dürfen Bewerberinnen nicht benachteiligen; Straße, Maß.",
+          "tokens": [
+            "Die",
+            "Arbeitgeber",
+            "dürfen",
+            "Bewerberinnen",
+            "nicht",
+            "benachteiligen;",
+            "Straße,",
+            "Maß."
+          ]
+        },
+        {
+          "text": "Ningún trabajador podrá ser discriminado por razón de sexo o religión.",
+          "tokens": [
+            "Ningún",
+            "trabajador",
+            "podrá",
+            "ser",
+            "discriminado",
+            "por",
+            "razón",
+            "de",
+            "sexo",
+            "o",
+            "religión."
+          ]
+        },
+        {
+          "text": "المادة ٣ العمل حقٌّ للمواطن، والمواطنون متساوون في حق العمل.",
+          "tokens": [
+            "المادة",
+            "٣",
+            "العمل",
+            "حقٌّ",
+            "للمواطن،",
+            "والمواطنون",
+            "متساوون",
+            "في",
+            "حق",
+            "العمل."
+          ]
+        },
+        {
+          "text": "ﬁnancial ＡＢＣ①² ｶﾀｶﾅ İstanbul ΣΊΣΥΦΟΣ naïve café coöperate",
+          "tokens": [
+            "ﬁnancial",
+            "ＡＢＣ①²",
+            "ｶﾀｶﾅ",
+            "İstanbul",
+            "ΣΊΣΥΦΟΣ",
+            "naïve",
+            "café",
+            "coöperate"
+          ]
+        },
+        {
+          "text": "e-mail co-operation 3.14 1,000 50% U.S.C. 42-2000e #tag @user",
+          "tokens": [
+            "e-mail",
+            "co-operation",
+            "3.14",
+            "1,000",
+            "50%",
+            "U.S.C.",
+            "42-2000e",
+            "#tag",
+            "@user"
+          ]
+        },
+        {
+          "text": "Ｆｕｌｌｗｉｄｔｈ nbsp\ttab\nnewline  double​zwsp",
+          "tokens": [
+            "Ｆｕｌｌｗｉｄｔｈ",
+            "nbsp",
+            "tab",
+            "newline",
+            "double​zwsp"
+          ]
+        },
+        {
+          "text": "emoji 👩‍⚖️ ⚖ law 🇫🇷 flag",
+          "tokens": [
+            "emoji",
+            "👩‍⚖️",
+            "⚖",
+            "law",
+            "🇫🇷",
+            "flag"
+          ]
+        },
+        {
+          "text": "",
+          "tokens": []
+        },
+        {
+          "text": "  leading and   trailing  ",
+          "tokens": [
+            "leading",
+            "and",
+            "trailing"
+          ]
+        },
+        {
+          "text": "a　ideographic line",
+          "tokens": [
+            "a",
+            "ideographic",
+            "line"
+          ]
+        }
+      ],
+      "kind": "tokenizer",
+      "pipeline": [
+        "whitespace_v1"
+      ]
+    }
+  },
+  "unicode": "16.0.0"
+}

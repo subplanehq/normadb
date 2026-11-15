@@ -1,0 +1,356 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:normadb:schema:v1:database-admin",
+  "title": "DatabaseAdmin",
+  "description": "Request and response bodies of the database lifecycle endpoints (spec 08 §2.4–§2.5): POST /v1/databases, GET /v1/databases, GET /v1/databases/{db}, DELETE /v1/databases/{db}, POST /v1/databases/{db}/mount and POST /v1/databases/{db}/unmount. Unknown request fields are rejected with invalid_request.",
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "A database name."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256."
+    },
+    "tx": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pack": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version",
+        "sha256"
+      ]
+    },
+    "create_request": {
+      "type": "object",
+      "description": "POST /v1/databases. Storage: storage_url, else db_root/<name> (when allow_create), else data_dir/<name>, else memory. start_committer defaults to false under db_root and true otherwise.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "pack_toml": {
+          "type": "string"
+        },
+        "storage_url": {
+          "type": "string"
+        },
+        "settings": {
+          "type": "object"
+        },
+        "start_committer": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "pack_toml"
+      ]
+    },
+    "create_response": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "db_id": {
+          "type": "string"
+        },
+        "tx": {
+          "$ref": "#/$defs/tx"
+        },
+        "manifest_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "pack": {
+          "$ref": "#/$defs/pack"
+        },
+        "configured": {
+          "type": "boolean",
+          "description": "False for a database created under db_root."
+        },
+        "committer_active": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "db_id",
+        "tx",
+        "manifest_sha256",
+        "pack",
+        "configured",
+        "committer_active"
+      ]
+    },
+    "list_entry": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "open": {
+          "type": "boolean"
+        },
+        "committer_active": {
+          "type": "boolean"
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "known": {
+          "type": "boolean",
+          "description": "False for a database found only by scan_root."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "open",
+        "committer_active",
+        "configured",
+        "known"
+      ]
+    },
+    "list_response": {
+      "type": "object",
+      "description": "GET /v1/databases?prefix=&cursor=&limit=&scan_root=.",
+      "properties": {
+        "databases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/list_entry"
+          }
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "databases",
+        "next_cursor"
+      ]
+    },
+    "get_response": {
+      "type": "object",
+      "description": "GET /v1/databases/{db}.",
+      "properties": {
+        "database": {
+          "$ref": "#/$defs/name"
+        },
+        "db_id": {
+          "type": "string"
+        },
+        "tx": {
+          "$ref": "#/$defs/tx"
+        },
+        "manifest_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "open": {
+          "type": "boolean"
+        },
+        "committer_active": {
+          "type": "boolean"
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "wal_entries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "segments": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pack": {
+          "$ref": "#/$defs/pack"
+        },
+        "settings": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "database",
+        "db_id",
+        "tx",
+        "manifest_sha256",
+        "open",
+        "committer_active",
+        "configured",
+        "wal_entries",
+        "segments",
+        "pack",
+        "settings"
+      ]
+    },
+    "delete_request": {
+      "type": "object",
+      "description": "DELETE /v1/databases/{db}. confirm_database must repeat {db}.",
+      "properties": {
+        "confirm_database": {
+          "$ref": "#/$defs/name"
+        },
+        "delete_data": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "confirm_database"
+      ]
+    },
+    "delete_response": {
+      "type": "object",
+      "properties": {
+        "database": {
+          "$ref": "#/$defs/name"
+        },
+        "deleted": {
+          "const": true
+        },
+        "data_deleted": {
+          "type": "boolean"
+        },
+        "lease_released": {
+          "type": "boolean"
+        },
+        "objects_deleted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resumed": {
+          "type": "boolean",
+          "description": "True when _deleting.json already existed: an interrupted deletion was resumed."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "database",
+        "deleted",
+        "data_deleted",
+        "lease_released",
+        "objects_deleted",
+        "resumed"
+      ]
+    },
+    "mount_request": {
+      "type": "object",
+      "properties": {
+        "storage": {
+          "type": "string"
+        },
+        "cache_ring_blocks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_small_file_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ring_dir": {
+          "type": "string"
+        },
+        "max_cached_commits": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "storage"
+      ]
+    },
+    "mount_response": {
+      "type": "object",
+      "properties": {
+        "database": {
+          "$ref": "#/$defs/name"
+        },
+        "mounted": {
+          "const": true
+        },
+        "already_mounted": {
+          "type": "boolean"
+        },
+        "db_id": {
+          "type": "string"
+        },
+        "tx": {
+          "$ref": "#/$defs/tx"
+        },
+        "manifest_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "database",
+        "mounted",
+        "already_mounted",
+        "db_id",
+        "tx",
+        "manifest_sha256"
+      ]
+    },
+    "unmount_response": {
+      "type": "object",
+      "properties": {
+        "database": {
+          "$ref": "#/$defs/name"
+        },
+        "unmounted": {
+          "const": true
+        },
+        "lease_released": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "database",
+        "unmounted",
+        "lease_released"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/create_request"
+    },
+    {
+      "$ref": "#/$defs/delete_request"
+    },
+    {
+      "$ref": "#/$defs/mount_request"
+    }
+  ]
+}

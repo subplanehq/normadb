@@ -1,0 +1,385 @@
+//! Stage 1: eligibility (spec 06 §3).
+//!
+//! For each live segment, the set `G` of eligible versions:
+//!
+//! ```text
+//! fixed   = (kind ∩ scope ∩ variant ∩ facet ∩ node) − void
+//! state   = (inforce(D, A) ∩ life ∩ tier ∩ acl) − flagged, then the patch
+//! G       = fixed ∩ state
+//! ```
+//!
+//! `G` is the only gate: later stages read no version outside it.
+
+use std::collections::BTreeSet;
+
+use normadb_sidecar::bitmaps::{key_facet, key_kind, key_lifecycle, key_scope, key_variant};
+use normadb_types::{NodeId, NormaError, Result, VersionOrd};
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+
+use crate::state::LoadedSegment;
+use crate::types::QueryFilter;
+use crate::view::{Mode, View};
+
+/// Fewest versions (over all segments) for which indexed eligibility is
+/// evaluated in parallel.
+const PARALLEL_MIN_VERSIONS_INDEX: u64 = 65_536;
+/// Fewest versions for which reconstructed eligibility (one state lookup
+/// per version) is evaluated in parallel.
+const PARALLEL_MIN_VERSIONS_RECONSTRUCTED: u64 = 4_096;
+
+/// The eligible versions and passages of one segment.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SegmentEligibility {
+    pub seg: usize,
+    pub passages: RoaringBitmap,
+}
+
+/// The result of stage 1.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Stage1 {
+    pub segs: Vec<SegmentEligibility>,
+    pub pruned: u64,
+    pub eligible_versions: u64,
+    pub eligible_passages: u64,
+    /// `omitted.undated_versions`: versions excluded only because their
+    /// `asserted_at` is unknown under a bounded cutoff.
+    pub undated_versions: u64,
+}
+
+impl Stage1 {
+    /// The eligibility of segment `seg`, if it was not pruned.
+    ///
+    /// `segs` is in manifest (ascending segment index) order, so this is a
+    /// binary search rather than a scan (`perf-iter-over-index`): stage 2
+    /// calls it once per `(term, segment)` pair.
+    pub(crate) fn of(&self, seg: usize) -> Option<&SegmentEligibility> {
+        self.segs
+            .binary_search_by_key(&seg, |s| s.seg)
+            .ok()
+            .and_then(|i| self.segs.get(i))
+    }
+}
+
+/// The bit mask of the excluded flags; unknown names are `invalid_request`.
+pub(crate) fn exclude_mask(view: &View, filter: &QueryFilter) -> Result<u32> {
+    let mut mask = 0u32;
+    for f in &filter.exclude_flags {
+        mask |= view
+            .pack()
+            .flag_mask(f)
+            .ok_or_else(|| NormaError::invalid_request(format!("unknown flag {f:?}")))?;
+    }
+    Ok(mask)
+}
+
+/// Checks the filter's names against the pack.
+pub(crate) fn validate_filter(view: &View, filter: &QueryFilter) -> Result<()> {
+    for k in &filter.kinds {
+        if view.pack().node_kind_by_name(k).is_none() {
+            return Err(NormaError::invalid_request(format!(
+                "unknown node kind {k:?}"
+            )));
+        }
+    }
+    for f in filter.facets.keys() {
+        if view.pack().facet_by_name(f).is_none() {
+            return Err(NormaError::invalid_request(format!("unknown facet {f:?}")));
+        }
+    }
+    for s in &filter.scope {
+        if !s.is_empty() {
+            normadb_types::validate_scope(s)?;
+        }
+    }
+    exclude_mask(view, filter).map(|_| ())
+}
+
+/// The union of the bitmaps named by `keys` (missing keys are empty).
+///
+/// Generic over the key type so borrowed keys (`&str` straight from the
+/// sidecar's key list) need no `String` allocation (`own-borrow-over-clone`).
+fn union_keys<K: AsRef<str>>(
+    seg: &LoadedSegment,
+    keys: impl IntoIterator<Item = K>,
+) -> Result<RoaringBitmap> {
+    let mut out = RoaringBitmap::new();
+    for k in keys {
+        out |= seg.bitmaps.get_or_empty(k.as_ref())?;
+    }
+    Ok(out)
+}
+
+fn all_versions(seg: &LoadedSegment) -> Result<RoaringBitmap> {
+    let v = u32::try_from(seg.rows.version_count())
+        .map_err(|_| NormaError::corrupt("version count exceeds u32"))?;
+    let mut b = RoaringBitmap::new();
+    b.insert_range(0..v);
+    Ok(b)
+}
+
+/// Whether segment pruning skips `seg` (zone map and top-level scopes).
+pub(crate) fn pruned(view: &View, seg: &LoadedSegment, filter: &QueryFilter) -> bool {
+    if pruned_any_day(view, seg, filter) {
+        return true;
+    }
+    if seg.patch.is_empty() && matches!(view.mode, Mode::Index) {
+        let zone = &seg.entry.zone;
+        match (zone.min_valid_from, zone.max_valid_to) {
+            (Some(lo), Some(hi)) => {
+                if lo > view.ctx.as_of || hi <= view.ctx.as_of {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// The pruning tests that do not depend on `as_of`: top-level scopes and
+/// the assertion cutoff.
+pub(crate) fn pruned_any_day(view: &View, seg: &LoadedSegment, filter: &QueryFilter) -> bool {
+    let zone = &seg.entry.zone;
+    if !filter.scope.is_empty() && !filter.scope.iter().any(std::string::String::is_empty) {
+        let any = filter.scope.iter().any(|s| {
+            let top = s.split('/').next().unwrap_or("");
+            zone.scopes.iter().any(|z| z == top)
+        });
+        if !any {
+            return true;
+        }
+    }
+    matches!(view.mode, Mode::Index)
+        && !zone.may_match_cutoff(view.ctx.assertion_cutoff, !seg.patch.is_empty())
+}
+
+pub(crate) fn fixed_set(
+    seg: &LoadedSegment,
+    filter: &QueryFilter,
+    nodes: Option<&BTreeSet<NodeId>>,
+) -> Result<RoaringBitmap> {
+    let mut fixed = all_versions(seg)?;
+    if !filter.kinds.is_empty() {
+        fixed &= union_keys(seg, filter.kinds.iter().map(|k| key_kind(k)))?;
+    }
+    if !filter.scope.is_empty() {
+        fixed &= union_keys(seg, filter.scope.iter().map(|s| key_scope(s)))?;
+    }
+    if !filter.variants.is_empty() {
+        let mut v = union_keys(
+            seg,
+            filter
+                .variants
+                .iter()
+                .filter(|x| !x.is_empty())
+                .map(|x| key_variant(x)),
+        )?;
+        if filter.variants.iter().any(String::is_empty) {
+            let named = union_keys(
+                seg,
+                seg.bitmaps.keys().filter(|k| k.starts_with("variant/")),
+            )?;
+            v |= all_versions(seg)? - named;
+        }
+        fixed &= v;
+    }
+    for (facet, values) in &filter.facets {
+        if values.is_empty() {
+            continue;
+        }
+        fixed &= union_keys(seg, values.iter().map(|v| key_facet(facet, v)))?;
+    }
+    if let Some(nodes) = nodes {
+        let mut b = RoaringBitmap::new();
+        for &n in nodes {
+            if seg.rows.may_contain_node(n) {
+                b.extend(
+                    seg.rows
+                        .find_node_versions(n)
+                        .into_iter()
+                        .map(VersionOrd::get),
+                );
+            }
+        }
+        fixed &= b;
+    }
+    Ok(fixed)
+}
+
+/// The unpatched index candidates within `fixed`:
+/// `fixed ∩ life ∩ tier ∩ acl − flagged − patch.vord`.
+pub(crate) fn state_candidates(
+    view: &View,
+    seg: &LoadedSegment,
+    fixed: &RoaringBitmap,
+    mask: u32,
+) -> Result<RoaringBitmap> {
+    let ctx = &view.ctx;
+    let mut cand = fixed.clone();
+    cand &= union_keys(seg, ctx.lifecycle.iter().map(|l| key_lifecycle(*l)))?;
+    if ctx.min_tier.is_some() {
+        let mut tiers = RoaringBitmap::new();
+        for (_, rank, bm) in &seg.state_bitmaps.tiers {
+            if *rank >= ctx.min_tier_rank {
+                tiers |= bm;
+            }
+        }
+        cand &= tiers;
+    }
+    seg.state_bitmaps
+        .restrict_to_acl(&view.satisfied, &mut cand);
+    if mask != 0 {
+        for (bit, bm) in &seg.state_bitmaps.flags {
+            if mask & (1u32 << bit) != 0 {
+                cand -= bm;
+            }
+        }
+    }
+    cand -= &seg.patch.vords;
+    Ok(cand)
+}
+
+/// The eligible versions of a segment within `fixed`, and the number of
+/// versions excluded only because their `asserted_at` is unknown under a
+/// bounded cutoff (spec 06 §3, *Undated count*).
+pub(crate) fn eligible_set(
+    view: &View,
+    si: usize,
+    seg: &LoadedSegment,
+    fixed: &RoaringBitmap,
+    mask: u32,
+) -> Result<(RoaringBitmap, u64)> {
+    let ctx = &view.ctx;
+    let cutoff = ctx.assertion_cutoff;
+    match view.mode {
+        Mode::Reconstructed(_) => {
+            let mut out = RoaringBitmap::new();
+            let mut undated = 0u64;
+            for v in fixed {
+                let passes = |s: &crate::view::VState| {
+                    !s.gone
+                        && !s.void
+                        && ctx.time_ok(s.valid_from, s.valid_to)
+                        && ctx.lifecycle_ok(s.lifecycle)
+                        && ctx.tier_ok(s.tier_rank)
+                        && view.satisfied.contains(s.acl)
+                        && s.flags & mask == 0
+                };
+                let Some(s) = view.vstate_where(si, VersionOrd::new(v), passes) else {
+                    continue;
+                };
+                if cutoff.is_some() && s.asserted_at.is_unknown() {
+                    undated += 1;
+                } else if view.eligible(&s) {
+                    out.insert(v);
+                }
+            }
+            Ok((out, undated))
+        }
+        Mode::Index => {
+            let cand = state_candidates(view, seg, fixed, mask)?;
+            let ifs = seg
+                .temporal
+                .in_force_detailed(ctx.as_of, cutoff, Some(&cand))?;
+            let mut state = ifs.in_force;
+            let mut undated = ifs.undated.len();
+            for ov in seg.patch.overrides.values() {
+                let o = &ov.state;
+                let ord = ov.ord.get();
+                let passes = !o.gone
+                    && !seg.state_bitmaps.void.contains(ord)
+                    && fixed.contains(ord)
+                    && ctx.lifecycle_ok(o.lifecycle)
+                    && ctx.tier_ok(o.tier)
+                    && view.satisfied.contains(o.acl_set_id)
+                    && o.flags & mask == 0
+                    && ctx.time_ok(o.valid_from, o.valid_to);
+                if !passes {
+                    continue;
+                }
+                if cutoff.is_some() && o.asserted_at.is_unknown() {
+                    undated += 1;
+                } else if ov.is_in_force(ctx.as_of, cutoff) {
+                    state.insert(ord);
+                }
+            }
+            Ok((state, undated))
+        }
+    }
+}
+
+/// The eligibility of one segment and its undated count; `None` when
+/// pruned.
+fn segment_eligibility(
+    view: &View,
+    si: usize,
+    seg: &LoadedSegment,
+    filter: &QueryFilter,
+    nodes: Option<&BTreeSet<NodeId>>,
+    mask: u32,
+) -> Result<Option<(SegmentEligibility, u64, u64)>> {
+    if pruned(view, seg, filter) {
+        return Ok(None);
+    }
+    let mut fixed = fixed_set(seg, filter, nodes)?;
+    fixed -= &seg.state_bitmaps.void;
+    let (g, undated) = if fixed.is_empty() {
+        (fixed, 0)
+    } else {
+        eligible_set(view, si, seg, &fixed, mask)?
+    };
+    let mut passages = RoaringBitmap::new();
+    for v in &g {
+        let r = seg.rows.passage_range(VersionOrd::new(v));
+        if r.start < r.end {
+            passages.insert_range(r);
+        }
+    }
+    Ok(Some((
+        SegmentEligibility { seg: si, passages },
+        g.len(),
+        undated,
+    )))
+}
+
+/// Runs stage 1. `nodes` is the resolved node filter (survivors and the
+/// nodes redirected to them), `None` when the filter is empty.
+///
+/// Segments are evaluated in parallel when there are several; the result
+/// keeps manifest segment order.
+pub(crate) fn run(
+    view: &View,
+    filter: &QueryFilter,
+    nodes: Option<&BTreeSet<NodeId>>,
+) -> Result<Stage1> {
+    let mask = exclude_mask(view, filter)?;
+    let segments = &view.commit.segments;
+    let eval = |(si, seg): (usize, &std::sync::Arc<LoadedSegment>)| {
+        segment_eligibility(view, si, seg, filter, nodes, mask)
+    };
+    let versions: u64 = segments.iter().map(|s| s.rows.version_count() as u64).sum();
+    let threshold = match view.mode {
+        Mode::Index => PARALLEL_MIN_VERSIONS_INDEX,
+        Mode::Reconstructed(_) => PARALLEL_MIN_VERSIONS_RECONSTRUCTED,
+    };
+    let results: Vec<Result<Option<(SegmentEligibility, u64, u64)>>> =
+        if crate::tuning::parallel(segments.len(), versions >= threshold) {
+            segments.par_iter().enumerate().map(eval).collect()
+        } else {
+            segments.iter().enumerate().map(eval).collect()
+        };
+    let mut out = Stage1::default();
+    for r in results {
+        match r? {
+            None => out.pruned += 1,
+            Some((e, versions, undated)) => {
+                out.eligible_versions += versions;
+                out.undated_versions += undated;
+                out.eligible_passages += e.passages.len();
+                out.segs.push(e);
+            }
+        }
+    }
+    Ok(out)
+}

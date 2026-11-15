@@ -1,0 +1,423 @@
+[pack]
+id = "clinical"
+version = "1.0.0"
+description = "Drug labels, clinical guidelines, trial evidence and safety communications"
+normadb = "0.1"
+
+[assertion]
+label = "published_at"
+
+[[tier]]
+name = "machine"
+rank = 10
+
+[[tier]]
+name = "pharmacist"
+rank = 20
+
+[[tier]]
+name = "committee"
+rank = 30
+
+[[principal_class]]
+name = "human"
+
+[[principal_class]]
+name = "model"
+
+[[flag]]
+name = "paediatric"
+bit = 8
+
+[[flag]]
+name = "off_label"
+bit = 9
+
+[[node_kind]]
+name = "label_section"
+class = "authority"
+authority = 90
+
+[[node_kind]]
+name = "safety_communication"
+class = "authority"
+authority = 95
+supersession = false
+
+[[node_kind]]
+name = "guideline_recommendation"
+class = "authority"
+authority = 70
+
+[[node_kind]]
+name = "formulary_rule"
+class = "authority"
+authority = 60
+
+[[node_kind]]
+name = "trial_result"
+class = "claim"
+authority = 40
+
+[[node_kind]]
+name = "contraindication"
+class = "claim"
+authority = 80
+
+[[node_kind]]
+name = "interaction"
+class = "claim"
+authority = 80
+
+[[node_kind]]
+name = "substance"
+class = "entity"
+authority = 0
+text = "optional"
+
+[[node_kind]]
+name = "condition"
+class = "entity"
+authority = 0
+text = "optional"
+
+[[node_kind]]
+name = "product"
+class = "container"
+authority = 0
+text = "none"
+
+[[edge_kind]]
+name = "part_of"
+id = 1
+from = ["label_section"]
+to = ["product"]
+evidence = "optional"
+acyclic = true
+
+[[edge_kind]]
+name = "contains"
+id = 2
+from = ["product"]
+to = ["substance"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "about_substance"
+id = 3
+from = ["class:authority", "class:claim"]
+to = ["substance"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "about_condition"
+id = 4
+from = ["class:authority", "class:claim"]
+to = ["condition"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "boxed_warning_for"
+id = 5
+from = ["label_section", "safety_communication"]
+to = ["substance", "product"]
+evidence = "required"
+
+[[edge_kind]]
+name = "contraindicated_with"
+id = 6
+from = ["contraindication"]
+to = ["substance", "condition"]
+evidence = "required"
+
+[[edge_kind]]
+name = "interacts_with"
+id = 7
+from = ["interaction"]
+to = ["substance"]
+evidence = "required"
+
+[[edge_kind]]
+name = "supersedes"
+id = 8
+from = ["guideline_recommendation", "label_section", "formulary_rule"]
+to = ["guideline_recommendation", "label_section", "formulary_rule"]
+negative = true
+category = 0
+evidence = "required"
+
+[[edge_kind]]
+name = "withdraws"
+id = 9
+from = ["safety_communication"]
+to = ["label_section", "guideline_recommendation", "product"]
+negative = true
+category = 1
+evidence = "required"
+
+[[edge_kind]]
+name = "contradicts"
+id = 10
+from = ["trial_result", "guideline_recommendation", "safety_communication"]
+to = ["trial_result", "guideline_recommendation", "contraindication", "interaction"]
+negative = true
+category = 2
+evidence = "required"
+severity_labels = { "250" = "refuted", "150" = "not replicated", "100" = "conflicting" }
+
+[[edge_kind]]
+name = "supported_by"
+id = 11
+from = ["guideline_recommendation", "contraindication", "interaction"]
+to = ["trial_result", "label_section"]
+evidence = "required"
+
+[[edge_kind]]
+name = "restricts"
+id = 12
+from = ["formulary_rule"]
+to = ["product", "substance"]
+evidence = "optional"
+
+[graph]
+priority = ["verified_first", "negative_first", "severity_desc",
+            "authority_desc", "valid_from_desc"]
+
+[[invariant]]
+type = "required_edge"
+node_kind = "contraindication"
+edge_kind = "supported_by"
+direction = "out"
+min = 1
+
+[[invariant]]
+type = "required_edge"
+node_kind = "interaction"
+edge_kind = "supported_by"
+direction = "out"
+min = 1
+
+[[invariant]]
+type = "required_edge"
+node_kind = "contraindication"
+edge_kind = "about_substance"
+direction = "out"
+min = 1
+
+[[invariant]]
+type = "required_attr"
+node_kind = "trial_result"
+keys = ["registry_id"]
+
+[[invariant]]
+type = "unique_attr"
+node_kind = "substance"
+key = "inn"
+within = "database"
+
+[[trigger]]
+name = "withdrawal_reopens_recommendations"
+event = "edge_verified"
+edge_kind = "withdraws"
+anchor = "dst"
+select = { edge_kind = "supported_by", direction = "in", when = "always" }
+target = "far_versions"
+set_flag = "reverify_needed"
+
+[[trigger]]
+name = "label_change_reopens_claims"
+event = "version_ended"
+node_kind = "label_section"
+select = { edge_kind = "supported_by", direction = "in", when = "started_before_event" }
+target = "far_versions"
+set_flag = "reverify_needed"
+
+[[trigger]]
+name = "refutation_reopens_dependants"
+event = "edge_verified"
+edge_kind = "contradicts"
+anchor = "dst"
+select = { edge_kind = "supported_by", direction = "in", when = "always" }
+target = "far_versions"
+set_flag = "reverify_needed"
+
+[[review_rule]]
+entity = "version"
+kinds = ["contraindication", "interaction"]
+min_approvals = 2
+distinct_principals = true
+allowed_classes = ["human"]
+forbid_self_review = true
+
+[[review_rule]]
+entity = "version"
+tier = "committee"
+min_approvals = 3
+distinct_principals = true
+allowed_classes = ["human"]
+forbid_self_review = true
+
+[[review_rule]]
+entity = "edge"
+kinds = ["boxed_warning_for", "contraindicated_with", "withdraws"]
+min_approvals = 2
+distinct_principals = true
+allowed_classes = ["human"]
+forbid_self_review = true
+
+[[facet]]
+name = "regulator"
+on = "node"
+key = "regulator"
+max_values = 256
+
+[[facet]]
+name = "population"
+on = "version"
+key = "population"
+max_values = 64
+
+[[vector_space]]
+name = "default"
+dim = 768
+metric = "cosine"
+clip = "auto"
+
+[[pattern]]
+name = "atc_code"
+regex = '[A-Z]\d{2}[A-Z]{2}\d{2}'
+normalize = "none"
+
+[[pattern]]
+name = "ndc_code"
+regex = '\d{4,5}-\d{3,4}-\d{1,2}'
+normalize = "none"
+
+[[pattern]]
+name = "dose"
+regex = '(?i)\d+([.,]\d+)?\s*(mg|mcg|µg|g|ml|iu|units?)(/(kg|m2|day|h|ml))?'
+normalize = "remove_space"
+
+[[pattern]]
+name = "trial_id"
+regex = 'NCT\d{8}'
+normalize = "none"
+
+[[analyzer]]
+name = "exact"
+tokenizer = "unicode_v1"
+atomic = ["atc_code", "ndc_code", "dose", "trial_id"]
+filters = ["nfkc_v1", "lowercase_v1"]
+
+[[analyzer]]
+name = "en_stem"
+tokenizer = "unicode_v1"
+atomic = ["atc_code", "ndc_code", "dose", "trial_id"]
+filters = ["nfkc_v1", "lowercase_v1", "en_porter2_v1"]
+
+[[lexical_field]]
+name = "body"
+source = "passage"
+analyzer = "exact"
+boost = 100
+
+[[lexical_field]]
+name = "body_stem"
+source = "passage"
+analyzer = "en_stem"
+boost = 60
+
+[[lexical_field]]
+name = "title"
+source = "title"
+analyzer = "exact"
+boost = 120
+
+[bm25]
+k1_milli = 1200
+b_milli = 750
+
+[rerank]
+rrf_k = 60
+vector_weight = 1
+lexical_weight = 1
+
+[[rerank.authority]]
+level = 95
+bonus = 6000000
+
+[[rerank.authority]]
+level = 90
+bonus = 4000000
+
+[[rerank.authority]]
+level = 80
+bonus = 3000000
+
+[[rerank.authority]]
+level = 70
+bonus = 2000000
+
+[[rerank.recency]]
+max_age_days = 365
+bonus = 1500000
+
+[[rerank.recency]]
+max_age_days = 1825
+bonus = 500000
+
+[[rerank.flag]]
+flag = "reverify_needed"
+penalty = 4000000
+
+[rerank.negative]
+penalty = 6000000
+
+[[closure_profile]]
+name = "default"
+max_nodes = 30
+negative_per_seed = 3
+
+[[closure_profile.rule]]
+name = "boxed_warnings"
+seed_kinds = ["label_section", "guideline_recommendation", "formulary_rule", "trial_result"]
+steps = [{ edge_kind = "about_substance", direction = "out" },
+         { edge_kind = "boxed_warning_for", direction = "in" }]
+limit = 3
+required = true
+excerpt = "full"
+
+[[closure_profile.rule]]
+name = "contraindications"
+seed_kinds = ["label_section", "guideline_recommendation", "formulary_rule"]
+steps = [{ edge_kind = "about_substance", direction = "out" },
+         { edge_kind = "contraindicated_with", direction = "in" }]
+limit = 5
+required = true
+excerpt = "full"
+
+[[closure_profile.rule]]
+name = "interactions"
+seed_kinds = ["label_section", "guideline_recommendation"]
+steps = [{ edge_kind = "about_substance", direction = "out" },
+         { edge_kind = "interacts_with", direction = "in" }]
+limit = 5
+required = false
+excerpt = "first_passage"
+
+[[closure_profile.rule]]
+name = "supporting_evidence"
+seed_kinds = ["guideline_recommendation", "contraindication", "interaction"]
+steps = [{ edge_kind = "supported_by", direction = "out" }]
+limit = 3
+required = false
+excerpt = "first_passage"
+
+[[closure_profile.rule]]
+name = "local_restrictions"
+seed_kinds = ["label_section", "guideline_recommendation"]
+steps = [{ edge_kind = "about_substance", direction = "out" },
+         { edge_kind = "restricts", direction = "in" }]
+limit = 2
+required = true
+excerpt = "full"

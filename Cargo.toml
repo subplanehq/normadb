@@ -1,0 +1,156 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/normadb-types",
+    "crates/normadb-arith",
+    "crates/normadb-pack",
+    "crates/normadb-analyzers",
+    "crates/normadb-canonical",
+    "crates/normadb-sidecar",
+    "crates/normadb-store",
+    "crates/normadb-build",
+    "crates/normadb-commit",
+    "crates/normadb-query",
+    "crates/normadb-maint",
+    "crates/normad",
+    "crates/normadb-bench",
+    "conformance",
+    "sdk/rust",
+]
+default-members = ["crates/*", "conformance", "sdk/rust"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+authors = ["NormaDB contributors"]
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+missing_debug_implementations = "warn"
+unfulfilled_lint_expectations = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+mem_forget = "warn"
+semicolon_if_nothing_returned = "warn"
+needless_pass_by_value = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unimplemented = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
+await_holding_lock = "warn"
+significant_drop_tightening = "warn"
+large_futures = "warn"
+redundant_clone = "warn"
+cloned_instead_of_copied = "warn"
+inefficient_to_string = "warn"
+or_fun_call = "warn"
+explicit_iter_loop = "warn"
+needless_collect = "warn"
+float_cmp = "warn"
+manual_let_else = "warn"
+match_wildcard_for_single_variants = "warn"
+wildcard_imports = "warn"
+unused_self = "warn"
+use_self = "warn"
+branches_sharing_code = "warn"
+doc_markdown = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+
+[workspace.dependencies]
+normadb-types = { path = "crates/normadb-types", version = "0.1.0" }
+normadb-arith = { path = "crates/normadb-arith", version = "0.1.0" }
+normadb-pack = { path = "crates/normadb-pack", version = "0.1.0" }
+normadb-analyzers = { path = "crates/normadb-analyzers", version = "0.1.0" }
+normadb-canonical = { path = "crates/normadb-canonical", version = "0.1.0" }
+normadb-sidecar = { path = "crates/normadb-sidecar", version = "0.1.0" }
+normadb-store = { path = "crates/normadb-store", version = "0.1.0" }
+normadb-build = { path = "crates/normadb-build", version = "0.1.0" }
+normadb-commit = { path = "crates/normadb-commit", version = "0.1.0" }
+normadb-query = { path = "crates/normadb-query", version = "0.1.0" }
+normadb-maint = { path = "crates/normadb-maint", version = "0.1.0" }
+
+arrow = { version = "59.3", default-features = false, features = ["ipc", "chrono-tz"] }
+parquet = { version = "59.3", default-features = false, features = ["arrow", "async", "zstd", "object_store"] }
+object_store = { version = "0.13.2", default-features = false, features = ["fs", "aws", "http"] }
+zstd = { version = "0.13", default-features = false }
+roaring = { version = "0.10.12", default-features = false, features = ["std"] }
+
+tokio = { version = "1.47", features = ["full"] }
+futures = "0.3.31"
+async-trait = "0.1.89"
+bytes = "1.10"
+axum = { version = "0.8.4", features = ["macros"] }
+tower = { version = "0.5.2", features = ["util", "timeout", "limit"] }
+tower-http = { version = "0.6.6", features = ["trace", "cors"] }
+hyper = { version = "1.7", features = ["server", "http1", "http2"] }
+
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+toml = "1.0"
+
+sha2 = "0.10.9"
+hex = "0.4.3"
+base64 = "0.22.1"
+crc32c = "0.6.8"
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64", "xxhash3_64", "std"] }
+
+regex = "1.11"
+unicode-segmentation = "=1.12.0"
+unicode-normalization = "=0.1.24"
+rust-stemmers = "1.2"
+
+ulid = { version = "1.2", features = ["serde"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+chrono = { version = "0.4.41", default-features = false, features = ["std", "clock", "serde"] }
+
+thiserror = "2.0"
+anyhow = "1.0.98"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "json"] }
+
+clap = { version = "4.5", features = ["derive", "env"] }
+jsonwebtoken = "9.3"
+parking_lot = "0.12.4"
+rayon = "1.11"
+
+tempfile = "3.20"
+proptest = "1.7"
+rand = "0.10"
+
+[profile.dev]
+debug = false
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = false
+
+[profile.test]
+debug = false

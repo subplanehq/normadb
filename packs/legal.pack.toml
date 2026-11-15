@@ -1,0 +1,517 @@
+[pack]
+id = "legal"
+version = "1.0.0"
+description = "Legislation, regulations and case law with treatment and amendment history"
+normadb = "0.1"
+
+[assertion]
+label = "published_at"
+
+[[tier]]
+name = "machine"
+rank = 10
+
+[[tier]]
+name = "reviewed"
+rank = 20
+
+[[tier]]
+name = "counsel"
+rank = 30
+
+[[principal_class]]
+name = "human"
+
+[[principal_class]]
+name = "model"
+
+[[principal_class]]
+name = "automated"
+
+[[flag]]
+name = "translation"
+bit = 8
+
+[[flag]]
+name = "transitional"
+bit = 9
+
+[[node_kind]]
+name = "constitution_article"
+class = "authority"
+authority = 100
+
+[[node_kind]]
+name = "statute_section"
+class = "authority"
+authority = 80
+
+[[node_kind]]
+name = "regulation_section"
+class = "authority"
+authority = 60
+
+[[node_kind]]
+name = "judgment"
+class = "authority"
+authority = 50
+supersession = false
+
+[[node_kind]]
+name = "holding"
+class = "claim"
+authority = 50
+
+[[node_kind]]
+name = "guidance"
+class = "authority"
+authority = 30
+
+[[node_kind]]
+name = "defined_term"
+class = "entity"
+authority = 0
+text = "optional"
+
+[[node_kind]]
+name = "court"
+class = "entity"
+authority = 0
+text = "none"
+
+[[node_kind]]
+name = "instrument"
+class = "container"
+authority = 0
+text = "none"
+
+[[edge_kind]]
+name = "part_of"
+id = 1
+from = ["class:authority", "instrument"]
+to = ["instrument"]
+evidence = "optional"
+acyclic = true
+
+[[edge_kind]]
+name = "amends"
+id = 2
+from = ["statute_section", "regulation_section", "constitution_article"]
+to = ["statute_section", "regulation_section", "constitution_article"]
+evidence = "required"
+
+[[edge_kind]]
+name = "repeals"
+id = 3
+from = ["statute_section", "regulation_section", "constitution_article"]
+to = ["statute_section", "regulation_section"]
+negative = true
+category = 0
+evidence = "required"
+assertion = "required"
+
+[[edge_kind]]
+name = "exception_to"
+id = 4
+from = ["statute_section", "regulation_section"]
+to = ["statute_section", "regulation_section", "constitution_article"]
+evidence = "required"
+
+[[edge_kind]]
+name = "special_rule_of"
+id = 5
+from = ["statute_section", "regulation_section"]
+to = ["statute_section", "regulation_section"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "implements"
+id = 6
+from = ["regulation_section", "guidance"]
+to = ["statute_section", "constitution_article"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "uses_term"
+id = 7
+from = ["class:authority"]
+to = ["defined_term"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "defined_by"
+id = 8
+from = ["defined_term"]
+to = ["statute_section", "regulation_section", "constitution_article"]
+evidence = "required"
+
+[[edge_kind]]
+name = "interprets"
+id = 9
+from = ["holding", "judgment", "guidance"]
+to = ["statute_section", "regulation_section", "constitution_article"]
+evidence = "required"
+
+[[edge_kind]]
+name = "decided_in"
+id = 10
+from = ["holding"]
+to = ["judgment"]
+evidence = "required"
+
+[[edge_kind]]
+name = "decided_by"
+id = 11
+from = ["judgment"]
+to = ["court"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "overrules"
+id = 12
+from = ["judgment", "holding"]
+to = ["judgment", "holding"]
+negative = true
+category = 1
+evidence = "required"
+assertion = "required"
+severity_labels = { "255" = "overruled", "200" = "overruled in part" }
+
+[[edge_kind]]
+name = "questions"
+id = 13
+from = ["judgment", "holding"]
+to = ["judgment", "holding"]
+negative = true
+category = 2
+evidence = "required"
+assertion = "required"
+severity_labels = { "120" = "distinguished", "150" = "criticised", "180" = "not followed" }
+
+[[edge_kind]]
+name = "invalidates"
+id = 14
+from = ["judgment", "holding"]
+to = ["statute_section", "regulation_section"]
+negative = true
+category = 3
+evidence = "required"
+assertion = "required"
+
+[[edge_kind]]
+name = "follows"
+id = 15
+from = ["judgment", "holding"]
+to = ["judgment", "holding"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "cites"
+id = 16
+from = ["class:authority", "class:claim"]
+to = ["class:authority", "class:claim"]
+evidence = "optional"
+
+[graph]
+priority = ["verified_first", "negative_first", "severity_desc",
+            "authority_desc", "valid_from_desc"]
+
+[[invariant]]
+type = "acyclic"
+edge_kinds = ["part_of"]
+max_depth = 16
+
+[[invariant]]
+type = "cardinality"
+edge_kind = "part_of"
+direction = "out"
+max = 1
+scope = "any_day"
+
+[[invariant]]
+type = "authority_order"
+edge_kind = "implements"
+relation = "src_lt_dst"
+
+[[invariant]]
+type = "required_edge"
+node_kind = "holding"
+edge_kind = "decided_in"
+direction = "out"
+min = 1
+
+[[invariant]]
+type = "cardinality"
+edge_kind = "decided_in"
+direction = "out"
+max = 1
+scope = "ever"
+
+[[invariant]]
+type = "required_attr"
+node_kind = "judgment"
+keys = ["decision_date"]
+
+[[trigger]]
+name = "amendment_reopens_interpretations"
+event = "edge_verified"
+edge_kind = "amends"
+anchor = "dst"
+select = { edge_kind = "interprets", direction = "in", when = "started_before_event" }
+target = "edges"
+set_flag = "reverify_needed"
+
+[[trigger]]
+name = "repeal_reopens_interpretations"
+event = "edge_verified"
+edge_kind = "repeals"
+anchor = "dst"
+select = { edge_kind = "interprets", direction = "in", when = "started_before_event" }
+target = "far_versions"
+set_flag = "reverify_needed"
+
+[[trigger]]
+name = "overruling_reopens_followers"
+event = "edge_verified"
+edge_kind = "overrules"
+anchor = "dst"
+select = { edge_kind = "follows", direction = "in", when = "always" }
+target = "far_versions"
+set_flag = "reverify_needed"
+
+[[review_rule]]
+entity = "version"
+kinds = ["constitution_article", "statute_section", "regulation_section"]
+min_approvals = 2
+distinct_principals = true
+allowed_classes = ["human"]
+forbid_self_review = true
+
+[[review_rule]]
+entity = "edge"
+kinds = ["amends", "repeals", "overrules", "invalidates"]
+min_approvals = 2
+distinct_principals = true
+allowed_classes = ["human"]
+forbid_self_review = true
+
+[[review_rule]]
+entity = "version"
+tier = "counsel"
+min_approvals = 2
+distinct_principals = true
+allowed_classes = ["human"]
+forbid_self_review = true
+
+[[review_rule]]
+entity = "edge"
+tier = "reviewed"
+min_approvals = 1
+allowed_classes = ["human", "automated"]
+forbid_self_review = true
+
+[[facet]]
+name = "issuer"
+on = "node"
+key = "issuer"
+max_values = 4096
+
+[[facet]]
+name = "court"
+on = "node"
+key = "court"
+max_values = 16384
+
+[[facet]]
+name = "instrument"
+on = "node"
+key = "instrument"
+max_values = 65535
+
+[[vector_space]]
+name = "default"
+dim = 1024
+metric = "cosine"
+clip = "auto"
+
+[[pattern]]
+name = "usc_citation"
+regex = '\d+\s+U\.S\.C\.\s+§+\s*\d+[A-Za-z]?(\([A-Za-z0-9]+\))*'
+normalize = "collapse_space"
+
+[[pattern]]
+name = "article_number"
+regex = '(?i)(art(icle|\.)?|section|sec\.|§)\s*\d+([.\-]\d+)*(\s*(bis|ter|quater))?'
+normalize = "collapse_space"
+
+[[pattern]]
+name = "ar_article_number"
+regex = '(المادة|الفصل)\s+[0-9٠-٩]+'
+normalize = "collapse_space"
+
+[[analyzer]]
+name = "exact"
+tokenizer = "unicode_v1"
+atomic = ["usc_citation", "article_number", "ar_article_number"]
+filters = ["nfkc_v1", "lowercase_v1"]
+
+[[analyzer]]
+name = "en_stem"
+tokenizer = "unicode_v1"
+atomic = ["usc_citation", "article_number"]
+filters = ["nfkc_v1", "lowercase_v1", "en_porter2_v1"]
+
+[[analyzer]]
+name = "fr_stem"
+tokenizer = "unicode_v1"
+atomic = ["article_number"]
+filters = ["nfkc_v1", "lowercase_v1", "fr_snowball_v1"]
+
+[[analyzer]]
+name = "ar_stem"
+tokenizer = "unicode_v1"
+atomic = ["ar_article_number"]
+filters = ["nfkc_v1", "ar_normalize_v1", "ar_light10_v1"]
+
+[[lexical_field]]
+name = "body"
+source = "passage"
+analyzer = "exact"
+boost = 100
+
+[[lexical_field]]
+name = "body_stem"
+source = "passage"
+analyzer = "en_stem"
+analyzer_by_variant = { ar = "ar_stem", fr = "fr_stem" }
+boost = 60
+
+[[lexical_field]]
+name = "title"
+source = "title"
+analyzer = "exact"
+boost = 150
+
+[bm25]
+k1_milli = 1200
+b_milli = 750
+
+[rerank]
+rrf_k = 60
+vector_weight = 1
+lexical_weight = 1
+
+[[rerank.authority]]
+level = 100
+bonus = 4000000
+
+[[rerank.authority]]
+level = 80
+bonus = 3000000
+
+[[rerank.authority]]
+level = 60
+bonus = 2000000
+
+[[rerank.authority]]
+level = 50
+bonus = 1500000
+
+[[rerank.recency]]
+max_age_days = 730
+bonus = 500000
+
+[[rerank.flag]]
+flag = "reverify_needed"
+penalty = 3000000
+
+[[rerank.flag]]
+flag = "translation"
+penalty = 1000000
+
+[rerank.negative]
+penalty = 4000000
+
+[[closure_profile]]
+name = "default"
+max_nodes = 40
+negative_per_seed = 3
+
+[[closure_profile.rule]]
+name = "definitions"
+seed_kinds = ["statute_section", "regulation_section", "constitution_article"]
+steps = [{ edge_kind = "uses_term", direction = "out" },
+         { edge_kind = "defined_by", direction = "out" }]
+limit = 5
+required = true
+excerpt = "target_span"
+
+[[closure_profile.rule]]
+name = "exceptions"
+seed_kinds = ["statute_section", "regulation_section", "constitution_article"]
+steps = [{ edge_kind = "exception_to", direction = "in" }]
+limit = 5
+required = true
+excerpt = "full"
+
+[[closure_profile.rule]]
+name = "special_rules"
+seed_kinds = ["statute_section", "regulation_section"]
+steps = [{ edge_kind = "special_rule_of", direction = "in" }]
+limit = 3
+required = true
+excerpt = "full"
+
+[[closure_profile.rule]]
+name = "pending_amendments"
+seed_kinds = ["statute_section", "regulation_section", "constitution_article"]
+steps = [{ edge_kind = "amends", direction = "in" }]
+limit = 3
+required = true
+excerpt = "first_passage"
+
+[[closure_profile.rule]]
+name = "implementing_rules"
+seed_kinds = ["statute_section"]
+steps = [{ edge_kind = "implements", direction = "in" }]
+limit = 3
+required = false
+excerpt = "first_passage"
+
+[[closure_profile.rule]]
+name = "interpreting_holdings"
+seed_kinds = ["statute_section", "regulation_section", "constitution_article"]
+steps = [{ edge_kind = "interprets", direction = "in" }]
+limit = 3
+required = false
+excerpt = "first_passage"
+
+[[closure_profile.rule]]
+name = "source_judgment"
+seed_kinds = ["holding"]
+steps = [{ edge_kind = "decided_in", direction = "out" }]
+limit = 1
+required = true
+excerpt = "first_passage"
+
+[[closure_profile]]
+name = "statute_only"
+max_nodes = 20
+negative_per_seed = 3
+
+[[closure_profile.rule]]
+name = "definitions"
+seed_kinds = ["statute_section", "regulation_section", "constitution_article"]
+steps = [{ edge_kind = "uses_term", direction = "out" },
+         { edge_kind = "defined_by", direction = "out" }]
+limit = 5
+required = true
+excerpt = "target_span"
+
+[[closure_profile.rule]]
+name = "exceptions"
+seed_kinds = ["statute_section", "regulation_section", "constitution_article"]
+steps = [{ edge_kind = "exception_to", direction = "in" }]
+limit = 5
+required = true
+excerpt = "full"

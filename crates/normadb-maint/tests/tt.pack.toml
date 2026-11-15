@@ -1,0 +1,98 @@
+[pack]
+id = "tt"
+version = "1.0.0"
+description = "Maintenance tritemporal test pack"
+normadb = "0.1"
+
+[assertion]
+label = "published_at"
+
+[[tier]]
+name = "machine"
+rank = 10
+
+[[tier]]
+name = "reviewed"
+rank = 20
+
+[[principal_class]]
+name = "human"
+
+[[flag]]
+name = "hide"
+bit = 8
+
+[[node_kind]]
+name = "section"
+class = "authority"
+authority = 80
+
+[[node_kind]]
+name = "case"
+class = "authority"
+authority = 50
+supersession = false
+
+[[edge_kind]]
+name = "overrules"
+id = 1
+from = ["case"]
+to = ["section"]
+negative = true
+category = 0
+evidence = "optional"
+
+[[edge_kind]]
+name = "refers"
+id = 2
+from = ["section"]
+to = ["section"]
+evidence = "optional"
+
+[[analyzer]]
+name = "exact"
+tokenizer = "unicode_v1"
+filters = ["nfkc_v1", "lowercase_v1"]
+
+[[lexical_field]]
+name = "body"
+source = "passage"
+analyzer = "exact"
+boost = 100
+
+[bm25]
+k1_milli = 1200
+b_milli = 750
+
+[rerank]
+rrf_k = 60
+vector_weight = 1
+lexical_weight = 1
+
+[[rerank.authority]]
+level = 80
+bonus = 3000000
+
+[rerank.negative]
+penalty = 4000000
+
+[[closure_profile]]
+name = "default"
+max_nodes = 20
+negative_per_seed = 3
+
+[[closure_profile.rule]]
+name = "references"
+seed_kinds = ["section"]
+steps = [{ edge_kind = "refers", direction = "out" }]
+limit = 5
+required = true
+excerpt = "first_passage"
+
+[[closure_profile.rule]]
+name = "overruling"
+seed_kinds = ["section"]
+steps = [{ edge_kind = "overrules", direction = "in" }]
+limit = 5
+required = false
+excerpt = "first_passage"

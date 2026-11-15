@@ -1,0 +1,92 @@
+name: Bug report
+description: Report existing behaviour that fails, returns a wrong result, or regressed.
+title: "bug: <short summary>"
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when **existing behaviour is broken**, returns a wrong result,
+        contradicts the spec, or regressed. For a new capability or a change to
+        intended behaviour, use the feature or design proposal form instead.
+
+        For a security vulnerability, follow **SECURITY.md** in the repository root.
+        Do **not** file it here.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Output of `normad --version`, the SDK version, and the exact commit SHA for source builds.
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Storage backend
+      options:
+        - "file://"
+        - "s3:// on AWS S3"
+        - "s3:// on MinIO"
+        - "s3:// on another S3-compatible store"
+        - "memory://"
+        - "Not storage related"
+    validations:
+      required: true
+  - type: input
+    id: pack
+    attributes:
+      label: Domain Pack
+      description: The pack id and version (for example `legal 1.0.0`), or a link to a custom pack.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: |
+        The smallest request JSON, `normad` command or SDK snippet that shows the
+        problem, with the setup it needs (batches committed, settings, token roles).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: What happened, including the exact error envelope or wrong output.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: What should have happened, with the spec section if you know it.
+    validations:
+      required: true
+  - type: dropdown
+    id: determinism
+    attributes:
+      label: Determinism
+      description: Does the problem involve results or hashes that differ across machines, CPU targets or thread counts (gate G3), or a golden hash in `conformance/vectors/`?
+      options:
+        - "No"
+        - "Yes, results differ across machines or CPU targets (G3)"
+        - "Yes, a golden hash fails"
+        - "Not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, CPU architecture, Rust version for source builds, Python or Node version for SDK issues.
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant `normad` logs (`NORMAD_LOG=debug`). Remove tokens, credentials and personal data first.
+      render: shell
+    validations:
+      required: false

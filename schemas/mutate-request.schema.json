@@ -1,0 +1,557 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:normadb:schema:v1:mutate-request",
+  "title": "MutateRequest",
+  "description": "Body of POST /v1/db/{db}/mutate (spec 08 §6.5), the payload of a WIP draft (§6.6), and, under $defs, the bodies of POST /versions, PATCH /versions/{id}/state, PATCH /edges/{id}/state and the retract endpoints. Rows use the batch-input row schemas; the whole request is committed synchronously through the write-ahead log as one batch. At most 4 MiB and 1,000 rows; larger writes use /batches. Unknown fields are rejected.",
+  "type": "object",
+  "properties": {
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+    },
+    "expected_head_tx": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "description": "409 unless the head is still at this tx."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "producer": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Defaults to the principal."
+    },
+    "producer_version": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/nodes"
+      }
+    },
+    "versions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/version"
+      }
+    },
+    "passages": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/passages"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/edges"
+      }
+    },
+    "mentions": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/mentions"
+      }
+    },
+    "state_changes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/state_change"
+      }
+    },
+    "reviews": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/reviews"
+      }
+    },
+    "resolutions": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/resolutions"
+      }
+    },
+    "redirects": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/redirects"
+      }
+    },
+    "erasures": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/erasures"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "inline_passage": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Passage sequence number; defaults to the position in the list."
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Defaults to 0."
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Defaults to the rest of the text."
+        },
+        "vectors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "description": "Vector space name to embedding."
+        }
+      },
+      "additionalProperties": false,
+      "description": "A passage of the enclosing version; its version reference is filled in by the server."
+    },
+    "version": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "Reference resolved in assigned.versions; defaults to \"$versions[i]\"."
+        },
+        "node": {
+          "type": "string",
+          "description": "Node URI."
+        },
+        "variant": {
+          "type": "string"
+        },
+        "title": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "void": {
+          "type": "boolean",
+          "default": false
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:normadb:schema:v1:batch-input#/$defs/span"
+          }
+        },
+        "source": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/source"
+        },
+        "state": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/state"
+        },
+        "passages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/inline_passage"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "source",
+        "state"
+      ]
+    },
+    "state_change": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/target_id"
+        },
+        "set": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/state_changes/properties/set"
+        },
+        "correction": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state_note": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expect_tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A 64-bit tx; SDKs must parse losslessly."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expect_state_hash": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The target's current state hash (lookup state_hash); 409 when it differs."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "set"
+      ]
+    },
+    "create_version": {
+      "type": "object",
+      "description": "Body of POST /v1/db/{db}/versions: one version of a new node (node) or of an existing node (node_uri), exactly one of the two.",
+      "properties": {
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+        },
+        "expected_head_tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "409 unless the head is still at this tx."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "producer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "producer_version": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "node": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/nodes"
+        },
+        "node_uri": {
+          "type": "string"
+        },
+        "variant": {
+          "type": "string"
+        },
+        "title": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "void": {
+          "type": "boolean",
+          "default": false
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:normadb:schema:v1:batch-input#/$defs/span"
+          }
+        },
+        "source": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/source"
+        },
+        "state": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/state"
+        },
+        "passages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/inline_passage"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "state"
+      ]
+    },
+    "state_patch": {
+      "type": "object",
+      "description": "Body of PATCH /v1/db/{db}/versions/{id}/state and /edges/{id}/state. A non-null correction makes the change a K13 correction (changelog op = correct).",
+      "properties": {
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+        },
+        "expected_head_tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "409 unless the head is still at this tx."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "set": {
+          "$ref": "urn:normadb:schema:v1:batch-input#/$defs/state_changes/properties/set"
+        },
+        "correction": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state_note": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expect_tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A 64-bit tx; SDKs must parse losslessly."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expect_state_hash": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "set"
+      ]
+    },
+    "retract": {
+      "type": "object",
+      "description": "Body of POST /v1/db/{db}/versions/{id}/retract and /edges/{id}/retract (optional). Sets lifecycle = retracted; note becomes the state_note (changelog op = state), never a correction.",
+      "properties": {
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+        },
+        "expected_head_tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "409 unless the head is still at this tx."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expect_tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A 64-bit tx; SDKs must parse losslessly."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expect_state_hash": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "outcome": {
+      "type": "object",
+      "description": "Response of every interactive mutation.",
+      "properties": {
+        "tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit tx; SDKs must parse losslessly."
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "batch_id": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "idempotent_replay": {
+          "type": "boolean"
+        },
+        "assigned": {
+          "type": "object",
+          "description": "Reference to assigned ID, per table."
+        },
+        "state_hashes": {
+          "type": "object",
+          "properties": {
+            "versions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "edges": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "triggered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "version_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "draft_id": {
+          "type": "string"
+        },
+        "draft_deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "tx",
+        "manifest_sha256",
+        "batch_id",
+        "idempotent_replay",
+        "assigned",
+        "state_hashes",
+        "triggered"
+      ]
+    }
+  }
+}

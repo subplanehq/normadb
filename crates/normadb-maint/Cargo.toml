@@ -1,0 +1,40 @@
+[package]
+name = "normadb-maint"
+description = "Maintenance: compaction, leases, pins and garbage collection."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+normadb-types.workspace = true
+normadb-arith.workspace = true
+normadb-pack.workspace = true
+normadb-analyzers.workspace = true
+normadb-canonical.workspace = true
+normadb-sidecar.workspace = true
+normadb-store.workspace = true
+normadb-build.workspace = true
+normadb-commit.workspace = true
+normadb-query.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+roaring.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+normadb-store = { workspace = true, features = ["s3-mock"] }
+object_store.workspace = true
+async-trait.workspace = true
+futures.workspace = true

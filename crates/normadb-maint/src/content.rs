@@ -1,0 +1,485 @@
+//! Which content is physically removable (spec 01 §11, spec 03 §10,
+//! spec 07 §2.3) and how it is removed from canonical rows.
+//!
+//! An item's content is removed when the item is erased, or was created by
+//! a batch withdrawn with `purge = true`. Removal keeps every permanent ID
+//! and every reference:
+//!
+//! * a version keeps its `versions` row (`version_id`, `node_id`, variant,
+//!   provenance, `created_tx`) with title, text, attributes and evidence
+//!   blanked; its `text_blocks`, `passages` and vectors are dropped. The
+//!   blanked row is self-consistent (`text_len = 0`, `text_sha256` of the
+//!   empty text), so K4 keeps holding;
+//! * an edge keeps its `edges` row with attributes and spans blanked
+//!   (spec 01 §11: "erasing an edge removes its attributes and spans");
+//! * an erased mention's row is dropped (its erasure record remains); a
+//!   purged mention, or one anchored in a removed version, keeps its row
+//!   with the surface text blanked, so the batch that created it stays
+//!   derivable.
+//!
+//! Erasure (W9) goes further than purging: an erased version, edge or
+//! mention also loses its `source.{uri,locator,sha256}`, the `correction`
+//! and `state_note` of its state rows and the principal and note of its
+//! reviews; an erased node keeps its row with the URI replaced by
+//! `urn:normadb:erased:<id>` and empty attributes, and loses its aliases;
+//! an erased `node_attrs` empties the attributes only.
+//!
+//! ACL sets, erasure and withdrawal records are never touched here.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use normadb_build::segment::{load_segment_data, load_wal_data, LoadScope};
+use normadb_build::snapshot::{parse_target_type, ItemEntry};
+use normadb_build::{
+    blank_review, blank_source, erasure_node, review_is_blank, source_is_blank, DatabaseSnapshot,
+    SegmentData, SnapshotView, SupersessionPolicy,
+};
+use normadb_canonical::{EdgeRow, MentionRow, NodeRow, ReviewRow, VersionRow};
+use normadb_pack::DomainPack;
+use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
+use normadb_types::{
+    erased_node_uri, EdgeId, MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType,
+    Tx, VersionId,
+};
+
+use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
+
+/// Loads `scope` of every segment concurrently (bounded), in input order.
+/// On failure, returns the ID and error of the earliest failing segment in
+/// input order: exactly what a sequential loop reports.
+pub(crate) async fn load_segments_ordered(
+    store: &DatabaseStore,
+    segments: &[SegmentEntry],
+    scope: LoadScope,
+) -> std::result::Result<Vec<(SegmentId, SegmentData)>, (SegmentId, NormaError)> {
+    let loads: Vec<_> = segments
+        .iter()
+        .map(|s| async move {
+            load_segment_data(store, s, scope)
+                .await
+                .map(|d| (s.id, d))
+                .map_err(|e| (s.id, e))
+        })
+        .collect();
+    try_join_ordered(loads, IO_CONCURRENCY).await
+}
+
+/// [`load_segments_ordered`] over the live segments of `head` followed by
+/// its write-ahead log entries, merged in ascending ID order (the order in
+/// which a snapshot applies them).
+pub(crate) async fn load_live_ordered(
+    store: &DatabaseStore,
+    head: &Manifest,
+    scope: LoadScope,
+) -> std::result::Result<Vec<(SegmentId, SegmentData)>, (SegmentId, NormaError)> {
+    let mut out = load_segments_ordered(store, &head.segments, scope).await?;
+    for w in &head.wal {
+        let d = load_wal_data(store, w).await.map_err(|e| (w.id, e))?;
+        out.push((w.id, d));
+    }
+    out.sort_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+/// [`load_segments_ordered`], keyed by segment ID, dropping the failing ID.
+pub(crate) async fn load_segment_map(
+    store: &DatabaseStore,
+    segments: &[SegmentEntry],
+    scope: LoadScope,
+) -> Result<BTreeMap<SegmentId, SegmentData>> {
+    load_segments_ordered(store, segments, scope)
+        .await
+        .map(|v| v.into_iter().collect())
+        .map_err(|(_, e)| e)
+}
+
+/// A snapshot of in-memory segments (in manifest order) under the
+/// supersession policy of `pack`, so resolution sets and shadow records
+/// follow the pack's `supersession` flags (spec 01 §5.6). Every snapshot
+/// this crate builds goes through here or sets the policy explicitly.
+pub(crate) fn snapshot_of<'a>(
+    pack: &DomainPack,
+    as_of: Option<Tx>,
+    segments: impl IntoIterator<Item = (SegmentId, &'a SegmentData)>,
+) -> DatabaseSnapshot {
+    let mut snap = DatabaseSnapshot::empty_with_policy(as_of, SupersessionPolicy::from_pack(pack));
+    for (id, data) in segments {
+        snap.apply_segment_data(id, data);
+    }
+    snap
+}
+
+/// The batch that created an item: the `batch_id` of its state row written
+/// at its `created_tx` (the committer's rule, spec 03 §10).
+pub(crate) fn created_batch<C, S>(
+    entry: &ItemEntry<C, S>,
+    created_tx: impl Fn(&C) -> Tx,
+    row_tx: impl Fn(&S) -> Tx,
+    row_batch: impl Fn(&S) -> &str,
+) -> Option<String> {
+    let c = entry.row()?;
+    let ctx = created_tx(c);
+    entry
+        .states
+        .iter()
+        .find(|s| row_tx(&s.row) == ctx)
+        .map(|s| row_batch(&s.row).to_owned())
+}
+
+/// The items whose content must be physically removed at one commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Removal {
+    /// Erased or purged versions.
+    pub(crate) versions: BTreeSet<VersionId>,
+    /// Erased or purged edges.
+    pub(crate) edges: BTreeSet<EdgeId>,
+    /// Erased mentions (rows dropped).
+    pub(crate) mentions_erased: BTreeSet<MentionId>,
+    /// Purged mentions that are not erased (rows blanked).
+    pub(crate) mentions_purged: BTreeSet<MentionId>,
+    /// Batches withdrawn with `purge = true`.
+    pub(crate) purged_batches: BTreeSet<String>,
+    /// Erased versions (sources, corrections and reviews blanked).
+    pub(crate) versions_erased: BTreeSet<VersionId>,
+    /// Erased edges (sources, corrections and reviews blanked).
+    pub(crate) edges_erased: BTreeSet<EdgeId>,
+    /// Erased nodes (URI rewritten, aliases dropped, attributes emptied).
+    pub(crate) nodes_erased: BTreeSet<NodeId>,
+    /// Nodes whose attributes are erased.
+    pub(crate) node_attrs_erased: BTreeSet<NodeId>,
+}
+
+impl Removal {
+    /// The removal set of `snap`. `mention_ids` lists the mentions to
+    /// consider for purging (the snapshot cannot enumerate mentions);
+    /// erased mentions come from the erasure records.
+    pub(crate) fn from_snapshot(
+        snap: &dyn SnapshotView,
+        mention_ids: impl IntoIterator<Item = MentionId>,
+    ) -> Self {
+        let purged_batches: BTreeSet<String> = snap
+            .withdrawals()
+            .filter(|w| w.purge)
+            .map(|w| w.batch_id.clone())
+            .collect();
+        let mut r = Self {
+            purged_batches,
+            ..Self::default()
+        };
+        for e in snap.erasures() {
+            match parse_target_type(&e.target_type) {
+                Some(TargetType::Version) => {
+                    r.versions.extend(VersionId::new(e.target_id));
+                    r.versions_erased.extend(VersionId::new(e.target_id));
+                }
+                Some(TargetType::Edge) => {
+                    r.edges.extend(EdgeId::new(e.target_id));
+                    r.edges_erased.extend(EdgeId::new(e.target_id));
+                }
+                Some(TargetType::Mention) => r.mentions_erased.extend(MentionId::new(e.target_id)),
+                Some(TargetType::Node) => r.nodes_erased.extend(erasure_node(e.target_id)),
+                Some(TargetType::NodeAttrs) => {
+                    r.node_attrs_erased.extend(erasure_node(e.target_id));
+                }
+                None => {}
+            }
+        }
+        if !r.purged_batches.is_empty() {
+            for (v, entry) in snap.versions() {
+                if created_batch(&entry, |c| c.created_tx, |s| s.tx, |s| &s.batch_id)
+                    .is_some_and(|b| r.purged_batches.contains(&b))
+                {
+                    r.versions.insert(v);
+                }
+            }
+            for (e, entry) in snap.edges() {
+                if created_batch(&entry, |c| c.created_tx, |s| s.tx, |s| &s.batch_id)
+                    .is_some_and(|b| r.purged_batches.contains(&b))
+                {
+                    r.edges.insert(e);
+                }
+            }
+            for m in mention_ids {
+                if r.mentions_erased.contains(&m) {
+                    continue;
+                }
+                let purged = snap.mention(m).is_some_and(|entry| {
+                    created_batch(&entry, |c| c.created_tx, |s| s.tx, |s| &s.batch_id)
+                        .is_some_and(|b| r.purged_batches.contains(&b))
+                });
+                if purged {
+                    r.mentions_purged.insert(m);
+                }
+            }
+        }
+        r
+    }
+
+    /// Whether nothing is removable.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+            && self.edges.is_empty()
+            && self.mentions_erased.is_empty()
+            && self.mentions_purged.is_empty()
+            && self.nodes_erased.is_empty()
+            && self.node_attrs_erased.is_empty()
+    }
+
+    /// Whether a mention row lies in an erased version (its source is
+    /// blanked with its surface).
+    fn mention_source_erased(&self, m: &MentionRow) -> bool {
+        self.versions_erased.contains(&m.span.version_id)
+    }
+
+    /// Whether the reviews and state notes of an item are erased.
+    fn item_erased(&self, t: TargetType, id: u64) -> bool {
+        match t {
+            TargetType::Version => {
+                VersionId::new(id).is_some_and(|v| self.versions_erased.contains(&v))
+            }
+            TargetType::Edge => EdgeId::new(id).is_some_and(|e| self.edges_erased.contains(&e)),
+            TargetType::Mention => {
+                MentionId::new(id).is_some_and(|m| self.mentions_erased.contains(&m))
+            }
+            TargetType::Node | TargetType::NodeAttrs => false,
+        }
+    }
+
+    /// Whether a review row's target is erased.
+    fn review_erased(&self, r: &ReviewRow) -> bool {
+        parse_target_type(&r.target_type).is_some_and(|t| self.item_erased(t, r.target_id))
+    }
+
+    /// Whether a node row still carries what its erasure removes.
+    fn node_needs_strip(&self, n: &NodeRow) -> bool {
+        if self.nodes_erased.contains(&n.node_id) {
+            return n.uri != erased_node_uri(n.node_id) || !n.attrs.is_empty();
+        }
+        self.node_attrs_erased.contains(&n.node_id) && !n.attrs.is_empty()
+    }
+
+    /// Whether a mention row must be dropped.
+    pub(crate) fn mention_dropped(&self, m: &MentionRow) -> bool {
+        self.mentions_erased.contains(&m.mention_id)
+    }
+
+    /// Whether a mention row must be blanked (when not dropped).
+    pub(crate) fn mention_blanked(&self, m: &MentionRow) -> bool {
+        self.mentions_purged.contains(&m.mention_id) || self.versions.contains(&m.span.version_id)
+    }
+}
+
+/// Whether a version row still carries removable content.
+pub(crate) fn version_has_content(v: &VersionRow) -> bool {
+    v.title.is_some() || v.text_len > 0 || !v.attrs.is_empty() || !v.evidence.is_empty()
+}
+
+/// Whether an edge row still carries removable content.
+pub(crate) fn edge_has_content(e: &EdgeRow) -> bool {
+    e.evidence.is_some() || e.target_span.is_some() || !e.attrs.is_empty()
+}
+
+/// Whether a mention row still carries removable content.
+pub(crate) fn mention_has_content(m: &MentionRow) -> bool {
+    !m.surface.is_empty() || m.expected_kind.is_some()
+}
+
+fn blank_version(v: &mut VersionRow) {
+    v.title = None;
+    v.text_len = 0;
+    v.text_sha256 = Sha256::digest(b"");
+    v.attrs.clear();
+    v.evidence.clear();
+}
+
+fn blank_edge(e: &mut EdgeRow) {
+    e.evidence = None;
+    e.target_span = None;
+    e.attrs.clear();
+}
+
+fn blank_mention(m: &mut MentionRow) {
+    m.surface.clear();
+    m.expected_kind = None;
+}
+
+/// Whether a version row still carries what `removal` removes.
+fn version_needs_strip(v: &VersionRow, removal: &Removal) -> bool {
+    removal.versions.contains(&v.version_id)
+        && (version_has_content(v)
+            || (removal.versions_erased.contains(&v.version_id) && !source_is_blank(&v.source)))
+}
+
+/// Whether an edge row still carries what `removal` removes.
+fn edge_needs_strip(e: &EdgeRow, removal: &Removal) -> bool {
+    removal.edges.contains(&e.edge_id)
+        && (edge_has_content(e)
+            || (removal.edges_erased.contains(&e.edge_id) && !source_is_blank(&e.source)))
+}
+
+/// Whether a kept mention row still carries what `removal` removes.
+fn mention_needs_strip(m: &MentionRow, removal: &Removal) -> bool {
+    removal.mention_blanked(m)
+        && (mention_has_content(m)
+            || (removal.mention_source_erased(m) && !source_is_blank(&m.source)))
+}
+
+/// Whether a segment's rows hold content that `removal` requires removed.
+/// With metadata-only rows, the text tables are simply empty, which is
+/// fine: a blanked version row implies its text rows were dropped.
+pub(crate) fn segment_holds_removed_content(d: &SegmentData, removal: &Removal) -> bool {
+    if removal.is_empty() {
+        return false;
+    }
+    d.versions.iter().any(|v| version_needs_strip(v, removal))
+        || d.text_blocks
+            .iter()
+            .any(|b| removal.versions.contains(&b.version_id))
+        || d.passages
+            .iter()
+            .any(|p| removal.versions.contains(&p.version_id))
+        || d.vectors
+            .values()
+            .flatten()
+            .any(|r| removal.versions.contains(&r.version_id))
+        || d.edges.iter().any(|e| edge_needs_strip(e, removal))
+        || d.mentions
+            .iter()
+            .any(|m| removal.mention_dropped(m) || mention_needs_strip(m, removal))
+        || d.version_state.iter().any(|s| {
+            removal.versions_erased.contains(&s.version_id)
+                && (s.correction.is_some() || s.state_note.is_some())
+        })
+        || d.edge_state.iter().any(|s| {
+            removal.edges_erased.contains(&s.edge_id)
+                && (s.correction.is_some() || s.state_note.is_some())
+        })
+        || d.reviews
+            .iter()
+            .any(|r| removal.review_erased(r) && !review_is_blank(r))
+        || d.nodes.iter().any(|n| removal.node_needs_strip(n))
+        || d.uri_aliases
+            .iter()
+            .any(|a| removal.nodes_erased.contains(&a.node_id))
+}
+
+/// Counts of what `strip_removed_content` removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemovedContent {
+    /// Version rows blanked.
+    pub versions: u64,
+    /// Text blocks, passages and vector rows dropped.
+    pub text_rows: u64,
+    /// Edge rows blanked.
+    pub edges: u64,
+    /// Mention rows dropped or blanked.
+    pub mentions: u64,
+    /// Node rows rewritten and URI aliases dropped (W9).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nodes: u64,
+    /// State rows and reviews whose notes were blanked (W9).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub notes: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+#[inline]
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Removes the content `removal` names from `d` in place.
+pub(crate) fn strip_removed_content(d: &mut SegmentData, removal: &Removal) -> RemovedContent {
+    let mut out = RemovedContent::default();
+    if removal.is_empty() {
+        return out;
+    }
+    for v in &mut d.versions {
+        if version_needs_strip(v, removal) {
+            blank_version(v);
+            if removal.versions_erased.contains(&v.version_id) {
+                blank_source(&mut v.source);
+            }
+            out.versions += 1;
+        }
+    }
+    let before = d.text_blocks.len() + d.passages.len();
+    d.text_blocks
+        .retain(|b| !removal.versions.contains(&b.version_id));
+    d.passages
+        .retain(|p| !removal.versions.contains(&p.version_id));
+    out.text_rows += count(before - d.text_blocks.len() - d.passages.len());
+    for rows in d.vectors.values_mut() {
+        let before = rows.len();
+        rows.retain(|r| !removal.versions.contains(&r.version_id));
+        out.text_rows += count(before - rows.len());
+    }
+    d.vectors.retain(|_, rows| !rows.is_empty());
+    for e in &mut d.edges {
+        if edge_needs_strip(e, removal) {
+            blank_edge(e);
+            if removal.edges_erased.contains(&e.edge_id) {
+                blank_source(&mut e.source);
+            }
+            out.edges += 1;
+        }
+    }
+    let before = d.mentions.len();
+    d.mentions.retain(|m| !removal.mention_dropped(m));
+    out.mentions += count(before - d.mentions.len());
+    for m in &mut d.mentions {
+        if mention_needs_strip(m, removal) {
+            blank_mention(m);
+            if removal.mention_source_erased(m) {
+                blank_source(&mut m.source);
+            }
+            out.mentions += 1;
+        }
+    }
+    for s in &mut d.version_state {
+        if removal.versions_erased.contains(&s.version_id)
+            && (s.correction.is_some() || s.state_note.is_some())
+        {
+            s.correction = None;
+            s.state_note = None;
+            out.notes += 1;
+        }
+    }
+    for s in &mut d.edge_state {
+        if removal.edges_erased.contains(&s.edge_id)
+            && (s.correction.is_some() || s.state_note.is_some())
+        {
+            s.correction = None;
+            s.state_note = None;
+            out.notes += 1;
+        }
+    }
+    for r in &mut d.reviews {
+        if removal.review_erased(r) && !review_is_blank(r) {
+            blank_review(r);
+            out.notes += 1;
+        }
+    }
+    for n in &mut d.nodes {
+        if removal.node_needs_strip(n) {
+            if removal.nodes_erased.contains(&n.node_id) {
+                n.uri = erased_node_uri(n.node_id);
+            }
+            n.attrs.clear();
+            out.nodes += 1;
+        }
+    }
+    let before = d.uri_aliases.len();
+    d.uri_aliases
+        .retain(|a| !removal.nodes_erased.contains(&a.node_id));
+    out.nodes += count(before - d.uri_aliases.len());
+    out
+}

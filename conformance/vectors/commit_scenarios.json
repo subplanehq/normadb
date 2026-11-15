@@ -1,0 +1,463 @@
+{
+  "normadb": "0.1",
+  "outcomes": {
+    "D28.erase_pinned_version": {
+      "effect": "verify passes after physical erasure",
+      "outcome": "accepted"
+    },
+    "D28.exact_replay_of_pinned_commit": {
+      "code": "replay_unavailable",
+      "outcome": "rejected",
+      "rule": "erased"
+    },
+    "K.every_violation_reported": {
+      "effect": "K6 and K12 both reported",
+      "outcome": "accepted"
+    },
+    "K1.invalid_uri": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K1"
+    },
+    "K1.uri_taken": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K1"
+    },
+    "K10.non_unit_vector": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K10"
+    },
+    "K11.redirect": {
+      "outcome": "accepted"
+    },
+    "K11.redirect_cycle": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K11"
+    },
+    "K12.claim_with_evidence": {
+      "outcome": "accepted"
+    },
+    "K12.claim_without_evidence": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K12"
+    },
+    "K13.dated_edge_end_with_note": {
+      "outcome": "accepted"
+    },
+    "K13.dated_edge_end_without_note": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K13"
+    },
+    "K13.dated_version_with_note": {
+      "effect": "the note is persisted in canonical version_state and logged as correct",
+      "outcome": "accepted"
+    },
+    "K13.dated_version_without_note": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K13"
+    },
+    "K13.open_edge_close": {
+      "outcome": "accepted"
+    },
+    "K13.rollback_without_note": {
+      "effect": "the rollback restores the open interval without a note",
+      "outcome": "accepted"
+    },
+    "K13.undated_changes_freely": {
+      "outcome": "accepted"
+    },
+    "K14.end_before_assertion": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K14"
+    },
+    "K14.open_edge_with_end": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K14"
+    },
+    "K15.void_with_text": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K15"
+    },
+    "K15.void_without_supersession": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K15"
+    },
+    "K2.outside_reservation": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K2"
+    },
+    "K2.unknown_reference": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K2"
+    },
+    "K3.immutable_rows": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K3"
+    },
+    "K4.span_out_of_bounds": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K4"
+    },
+    "K4.text_hash": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K4"
+    },
+    "K5.empty_interval": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K5"
+    },
+    "K6.wrong_tx": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K6"
+    },
+    "K7.proposed_to_rejected": {
+      "outcome": "accepted"
+    },
+    "K7.proposed_to_retracted": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K7"
+    },
+    "K7.rejected_is_terminal": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K7"
+    },
+    "K7.verified_with_review": {
+      "outcome": "accepted"
+    },
+    "K7.verified_without_review": {
+      "code": "review_required",
+      "outcome": "rejected",
+      "rule": "K7"
+    },
+    "K8.assertion_required": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K8"
+    },
+    "K8.edge_endpoint_kind": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K8"
+    },
+    "K8.unknown_tier": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K8"
+    },
+    "K9.amendment_in_one_commit": {
+      "outcome": "accepted"
+    },
+    "K9.distinct_days": {
+      "outcome": "accepted"
+    },
+    "K9.overlapping_verified": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K9"
+    },
+    "K9.resolution_set_cap": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K9"
+    },
+    "K9.same_day_overlap": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K9"
+    },
+    "K9.supersession_false_kind": {
+      "outcome": "accepted"
+    },
+    "K9.undated_overlaps_dated": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K9"
+    },
+    "K9.undated_overlaps_undated": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K9"
+    },
+    "T1.motivating.cutoff": {
+      "effect": "with cutoff 2024-05-01 the original is returned with effective_to null",
+      "outcome": "accepted"
+    },
+    "T1.motivating.effective_to": {
+      "effect": "at as_of 2023-06-01 the original's effective_to is 2024-01-01",
+      "outcome": "accepted"
+    },
+    "T1.motivating.history": {
+      "effect": "lookup(history: true) ends the original's effective interval at 2024-01-01",
+      "outcome": "accepted"
+    },
+    "T1.motivating.history_cutoff": {
+      "effect": "lookup(history: true) honours the cutoff (G-TIME)",
+      "outcome": "accepted"
+    },
+    "T1.motivating.no_cutoff": {
+      "effect": "as_of 2024-05-01 without a cutoff returns the amendment",
+      "outcome": "accepted"
+    },
+    "T1.motivating.retroactive_amendment": {
+      "outcome": "accepted"
+    },
+    "T2.void.annulment": {
+      "effect": "annulled from the start; the law still appears at earlier cutoffs",
+      "outcome": "accepted"
+    },
+    "T2.void.reenactment": {
+      "effect": "repealed 2010-2020, re-enacted from 2020; before the re-enactment's assertion the repeal still holds",
+      "outcome": "accepted"
+    },
+    "T2.void.reenactment.patch_override": {
+      "effect": "the void version gets a patch override that rebuilds from canonical rows",
+      "outcome": "accepted"
+    },
+    "T2.void.reenactment.repeal": {
+      "effect": "the repeal fires version_ended on the implementing edge",
+      "outcome": "accepted"
+    },
+    "T2.void.reenactment.version_ended_not_fired": {
+      "effect": "superseding a void version does not fire version_ended",
+      "outcome": "accepted"
+    },
+    "T2.void.repeal": {
+      "effect": "nothing after the repeal; the old text before it and at earlier cutoffs; history lists the void version",
+      "outcome": "accepted"
+    },
+    "T2.void.suspension": {
+      "effect": "the old version resumes after the window with no further write",
+      "outcome": "accepted"
+    },
+    "T4.bitemporal.close_without_note": {
+      "effect": "closed intervals select the version, as in the bitemporal model",
+      "outcome": "accepted"
+    },
+    "T6.edges.end_asserted_after_cutoff": {
+      "effect": "an edge end asserted after the cutoff is ignored",
+      "outcome": "accepted"
+    },
+    "T6.edges.historically_ended_edge": {
+      "outcome": "accepted"
+    },
+    "T6.edges.treatment_after_cutoff": {
+      "effect": "a negative edge asserted after the cutoff produces no treatment",
+      "outcome": "accepted"
+    },
+    "T6.edges.undated_only_negative_edges": {
+      "effect": "an undated-only negative edge yields no treatment under a bounded cutoff (hast)",
+      "outcome": "accepted"
+    },
+    "T7.undated.acl_and_filters": {
+      "effect": "the count respects ACLs and filters, and is 0 when unbounded",
+      "outcome": "accepted"
+    },
+    "T7.undated.counted": {
+      "effect": "undated rows are excluded and counted, also in all-undated segments and segments whose dated rows are all after the cutoff",
+      "outcome": "accepted"
+    },
+    "T8.hidden_successor": {
+      "effect": "the visible predecessor is ineligible and nothing else is revealed",
+      "outcome": "accepted"
+    },
+    "clinical.trigger.version_ended": {
+      "effect": "proposed claims supported by the closed label are not far_versions targets",
+      "outcome": "accepted"
+    },
+    "clinical.unique_attr.duplicate": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "unique_attr"
+    },
+    "clinical.unique_attr.first": {
+      "outcome": "accepted"
+    },
+    "clinical.unique_attr.within_commit": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "unique_attr"
+    },
+    "fencing.new_committer_commits": {
+      "effect": "the head carries the new writer's epoch",
+      "outcome": "accepted"
+    },
+    "fencing.old_committer_is_fenced": {
+      "code": "not_committer",
+      "effect": "the old committer reports fenced",
+      "outcome": "rejected"
+    },
+    "legal.acyclic.cycle": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "acyclic"
+    },
+    "legal.acyclic.ok": {
+      "outcome": "accepted"
+    },
+    "legal.cardinality_any_day.disjoint": {
+      "outcome": "accepted"
+    },
+    "legal.cardinality_any_day.first": {
+      "outcome": "accepted"
+    },
+    "legal.cardinality_any_day.overlap": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "cardinality"
+    },
+    "legal.cardinality_ever.disjoint_still_counts": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "cardinality"
+    },
+    "legal.cardinality_ever.first": {
+      "outcome": "accepted"
+    },
+    "legal.cardinality_ever.proposed_does_not_count": {
+      "outcome": "accepted"
+    },
+    "legal.required_attr.empty": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "required_attr"
+    },
+    "legal.required_attr.missing": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "required_attr"
+    },
+    "legal.required_attr.present": {
+      "outcome": "accepted"
+    },
+    "legal.required_edge.missing": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "required_edge"
+    },
+    "legal.required_edge.proposed_edge": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "required_edge"
+    },
+    "legal.required_edge.satisfied": {
+      "outcome": "accepted"
+    },
+    "legal.review.one_approval_is_not_enough": {
+      "code": "review_required",
+      "outcome": "rejected",
+      "rule": "K7"
+    },
+    "legal.review.two_distinct_humans": {
+      "effect": "the version is verified",
+      "outcome": "accepted"
+    },
+    "legal.trigger.edge_verified.amends": {
+      "effect": "the interprets edge is flagged reverify_needed",
+      "outcome": "accepted"
+    },
+    "legal.trigger.edge_verified.overrules": {
+      "effect": "proposed follower versions are not far_versions targets",
+      "outcome": "accepted"
+    },
+    "review.allowed_classes": {
+      "effect": "a model-class approval does not count",
+      "outcome": "accepted"
+    },
+    "review.distinct_principals": {
+      "effect": "the same principal twice counts once; a second principal verifies",
+      "outcome": "accepted"
+    },
+    "review.forbid_self_review": {
+      "effect": "the producer's own approval does not count",
+      "outcome": "accepted"
+    },
+    "review.min_approvals.builder_path": {
+      "code": "review_required",
+      "outcome": "rejected",
+      "rule": "K7"
+    },
+    "review.reject_blocks": {
+      "effect": "a reject blocks verification",
+      "outcome": "accepted"
+    },
+    "review.reject_blocks.builder_path": {
+      "code": "review_required",
+      "outcome": "rejected",
+      "rule": "K7"
+    },
+    "rollback.creator_with_later_changes_conflicts": {
+      "code": "conflict",
+      "outcome": "rejected",
+      "rule": "rollback_conflict"
+    },
+    "rollback.later_change_conflicts": {
+      "code": "conflict",
+      "effect": "nothing committed",
+      "outcome": "rejected",
+      "rule": "rollback_conflict"
+    },
+    "rollback.together_succeeds": {
+      "effect": "the state from the first batch is restored",
+      "outcome": "accepted"
+    },
+    "rollback.withdraw_creator": {
+      "effect": "the created version is withdrawn",
+      "outcome": "accepted"
+    },
+    "scenario.authority_order.equal": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "authority_order"
+    },
+    "scenario.authority_order.src_lt_dst": {
+      "outcome": "accepted"
+    },
+    "scenario.edge_valid_within.before": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "edge_valid_within"
+    },
+    "scenario.edge_valid_within.inside": {
+      "outcome": "accepted"
+    },
+    "scenario.trigger.edge_retracted": {
+      "effect": "only the edge valid at the event is flagged",
+      "outcome": "accepted"
+    },
+    "scenario.trigger.max_targets": {
+      "code": "trigger_too_large",
+      "effect": "nothing committed",
+      "outcome": "rejected",
+      "rule": "trigger"
+    },
+    "scenario.trigger.version_ended": {
+      "effect": "both implementing edges are flagged disputed",
+      "outcome": "accepted"
+    },
+    "scenario.trigger.version_retracted": {
+      "effect": "one verified far version flagged",
+      "outcome": "accepted"
+    }
+  },
+  "rejected": 48,
+  "scenarios": 107
+}

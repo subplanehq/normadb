@@ -1,0 +1,71 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  slow-checks:
+    name: Slow checks
+    uses: ./.github/workflows/slow-checks.yml
+
+  advisories:
+    name: Dependency Guard (advisories)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.95.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-deny@0.22.2
+      - name: cargo deny check advisories
+        run: cargo deny --locked check advisories
+
+  ignored-tests:
+    name: Ignored tests (nightly kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.95.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: nightly-ignored
+      - name: Every ignored test names its kind
+        run: python3 scripts/check-ignored-tests.py
+      - name: Build normad
+        run: cargo build -p normad --locked
+      - name: cargo nextest (nightly-kind ignored tests only)
+        env:
+          NORMAD_BIN: ${{ github.workspace }}/target/debug/normad
+        run: |
+          filter=$(python3 scripts/check-ignored-tests.py --nightly-filter)
+          cargo nextest run --workspace --profile ci --locked --run-ignored only --no-tests=pass -E "$filter"
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: junit-nightly-ignored
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore

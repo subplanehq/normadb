@@ -1,0 +1,16 @@
+msrv = "1.85"
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+disallowed-types = [
+    { path = "std::collections::LinkedList", reason = "Use Vec or VecDeque instead (rust-skills coll-seq-choice)" },
+]
+
+doc-valid-idents = [
+    "NormaDB", "MinIO", "OpenTelemetry", "Parquet", "PostgreSQL", "SQLite",
+    "..",
+]

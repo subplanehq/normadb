@@ -1,0 +1,507 @@
+//! Read endpoints: `head`, `query`, `lookup`, `text`, `traverse`, `scan`,
+//! `replay`, `changes`, `manifests` and `views`. `query`, `lookup`, `text`,
+//! `traverse`, `scan` and `replay` hold a reader-lease guard on the commit
+//! they read for as long as they run (spec 07 §3.1).
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode};
+use normadb_build::segment::load_wal_data;
+use normadb_build::SnapshotView;
+use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
+use normadb_commit::{current_state_hash, derive_changes_from_wal};
+use normadb_query::{
+    scan_cursor_tx, LookupRequest, QueryRequest, ReplayRequest, ScanRequest, TextRequest,
+    TraverseRequest,
+};
+use normadb_store::{layout, Manifest};
+use normadb_types::{
+    Day, EdgeId, ErrorCode, MentionId, NodeId, Permission, Sha256, TargetType, Tx, VersionId,
+};
+use serde_json::{json, Value};
+
+use super::{pack_json, parse_tx_path, query_params, sha_hex, Reply, St, StrictJson};
+use crate::error::{ApiError, ApiResult};
+use crate::extract::{authorize, DbCtx, Need};
+use crate::state::HeadState;
+
+pub(super) fn head_json(m: &Manifest, sha: &Sha256) -> Value {
+    json!({
+        "db_id": m.db_id,
+        "tx": m.tx,
+        "manifest_sha256": sha_hex(sha),
+        "committed_at": m.committed_at,
+        "layout_epoch": m.layout_epoch,
+        "kind": m.kind,
+        "pack": pack_json(&m.pack),
+        "settings": m.settings,
+        "segments": m.segments.len(),
+    })
+}
+
+pub(super) async fn head(
+    State(st): St,
+    Path(db): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, &headers, &db, &[Permission::Read], Need::Query).await?;
+    let (m, sha) = ctx.db.head().await.map_err(|e| ctx.err(e))?;
+    Reply::json(StatusCode::OK, &head_json(&m, &sha), Some(m.tx.get()))
+}
+
+/// Checks a read's `assertion_cutoff` (spec 08 §5): absent or `null` is
+/// unbounded; a supplied value must be a real `YYYY-MM-DD` date. The JSON
+/// decoder already rejects malformed dates and the `DAY_MIN`/`DAY_MAX`
+/// sentinels; this also rejects expanded years (`+YYYYYY-MM-DD`), which the
+/// published schema does not allow.
+pub(super) fn check_cutoff(cutoff: Option<Day>) -> ApiResult<()> {
+    let Some(d) = cutoff else {
+        return Ok(());
+    };
+    let (year, _, _) = d.to_ymd();
+    if d.is_sentinel() || !(0..=9999).contains(&year) {
+        return Err(ApiError::invalid(
+            "assertion_cutoff must be a YYYY-MM-DD date or null",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn query(
+    State(st): St,
+    Path(db): Path<String>,
+    body: StrictJson,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
+    let req: QueryRequest = body.parse().map_err(|e| ctx.err(e))?;
+    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let _lease = ctx
+        .db
+        .read_lease(req.tx, req.as_of_tx_time.is_some())
+        .await
+        .map_err(|e| ctx.err(e))?;
+    let started = Instant::now();
+    let resp = ctx
+        .db
+        .engine
+        .query(&ctx.identity, &req)
+        .await
+        .map_err(|e| ctx.err(e))?;
+    ctx.db.record_query("query", started);
+    let tx = resp.pack.context.tx;
+    ctx.db.observe_tx(tx);
+    let mut v = serde_json::to_value(&resp.pack)
+        .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
+    if let (Some(ex), Value::Object(o)) = (&resp.explain, &mut v) {
+        o.insert(
+            "explain".to_owned(),
+            serde_json::to_value(ex).unwrap_or(Value::Null),
+        );
+    }
+    Reply::jcs(StatusCode::OK, &v, Some(tx.get()))
+}
+
+pub(super) async fn replay(
+    State(st): St,
+    Path(db): Path<String>,
+    body: StrictJson,
+) -> ApiResult<Reply> {
+    let ctx = authorize(
+        &st,
+        body.headers(),
+        &db,
+        &[Permission::Read, Permission::Audit],
+        Need::Query,
+    )
+    .await?;
+    let req: ReplayRequest = body.parse().map_err(|e| ctx.err(e))?;
+    check_cutoff(req.request.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let _lease = ctx
+        .db
+        .read_lease(req.request.tx, req.request.as_of_tx_time.is_some())
+        .await
+        .map_err(|e| ctx.err(e))?;
+    let identity = if ctx.identity.has_permission(Permission::Audit)
+        && !ctx.identity.permissions.contains(&Permission::Read)
+    {
+        let mut owned = ctx.identity.clone();
+        owned.permissions.insert(Permission::Read);
+        Cow::Owned(owned)
+    } else {
+        Cow::Borrowed(&ctx.identity)
+    };
+    let started = Instant::now();
+    let resp = ctx
+        .db
+        .engine
+        .replay(&identity, &req)
+        .await
+        .map_err(|e| ctx.err(e))?;
+    ctx.db.record_query("replay", started);
+    let tx = resp.pack.context.tx;
+    let mut v = serde_json::to_value(&resp.pack)
+        .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
+    if let (Some(m), Value::Object(o)) = (resp.matches, &mut v) {
+        o.insert("match".to_owned(), Value::Bool(m));
+    }
+    Reply::jcs(StatusCode::OK, &v, Some(tx.get()))
+}
+
+pub(super) async fn lookup(
+    State(st): St,
+    Path(db): Path<String>,
+    body: StrictJson,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
+    let req: LookupRequest = body.parse().map_err(|e| ctx.err(e))?;
+    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let _lease = ctx
+        .db
+        .read_lease(req.tx, req.as_of_tx_time.is_some())
+        .await
+        .map_err(|e| ctx.err(e))?;
+    let started = Instant::now();
+    let resp = ctx
+        .db
+        .engine
+        .lookup(&ctx.identity, &req)
+        .await
+        .map_err(|e| ctx.err(e))?;
+    ctx.db.record_query("lookup", started);
+    let tx = resp.context.tx;
+    ctx.db.observe_tx(tx);
+    let mut v = serde_json::to_value(&resp)
+        .map_err(|e| ctx.err(ApiError::new(ErrorCode::Corrupt, e.to_string())))?;
+    if req.tx.is_none() && req.as_of_tx_time.is_none() {
+        let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
+        if state.tx() == Some(tx) {
+            add_state_hashes(&mut v, state.snapshot());
+        }
+    }
+    Reply::jcs(StatusCode::OK, &v, Some(tx.get()))
+}
+
+/// Adds `state_hash` (spec 08 §6.5) to every version of a lookup response
+/// read at the head `snap`.
+fn add_state_hashes(v: &mut Value, snap: &dyn SnapshotView) {
+    let Some(results) = v.get_mut("results").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for versions in results
+        .iter_mut()
+        .filter_map(|r| r.get_mut("versions").and_then(Value::as_array_mut))
+    {
+        for ver in versions.iter_mut() {
+            let Some(id) = ver.get("version_id").and_then(Value::as_u64) else {
+                continue;
+            };
+            if let (Some(h), Value::Object(o)) =
+                (current_state_hash(snap, TargetType::Version, id), ver)
+            {
+                o.insert("state_hash".to_owned(), Value::String(h.to_hex()));
+            }
+        }
+    }
+}
+
+pub(super) async fn text(
+    State(st): St,
+    Path(db): Path<String>,
+    body: StrictJson,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
+    let req: TextRequest = body.parse().map_err(|e| ctx.err(e))?;
+    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let _lease = ctx
+        .db
+        .read_lease(req.tx, req.as_of_tx_time.is_some())
+        .await
+        .map_err(|e| ctx.err(e))?;
+    let started = Instant::now();
+    let resp = ctx
+        .db
+        .engine
+        .text(&ctx.identity, &req)
+        .await
+        .map_err(|e| ctx.err(e))?;
+    ctx.db.record_query("text", started);
+    ctx.db.observe_tx(resp.context.tx);
+    Reply::jcs(StatusCode::OK, &resp, Some(resp.context.tx.get()))
+}
+
+pub(super) async fn traverse(
+    State(st): St,
+    Path(db): Path<String>,
+    body: StrictJson,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
+    let req: TraverseRequest = body.parse().map_err(|e| ctx.err(e))?;
+    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let _lease = ctx
+        .db
+        .read_lease(req.tx, req.as_of_tx_time.is_some())
+        .await
+        .map_err(|e| ctx.err(e))?;
+    let started = Instant::now();
+    let resp = ctx
+        .db
+        .engine
+        .traverse(&ctx.identity, &req)
+        .await
+        .map_err(|e| ctx.err(e))?;
+    ctx.db.record_query("traverse", started);
+    ctx.db.observe_tx(resp.context.tx);
+    Reply::jcs(StatusCode::OK, &resp, Some(resp.context.tx.get()))
+}
+
+pub(super) async fn scan(
+    State(st): St,
+    Path(db): Path<String>,
+    body: StrictJson,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
+    let req: ScanRequest = body.parse().map_err(|e| ctx.err(e))?;
+    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let lease_tx = match (
+        req.tx,
+        req.as_of_tx_time.is_some(),
+        req.page.cursor.as_deref(),
+    ) {
+        (None, false, Some(c)) => Some(scan_cursor_tx(c).map_err(|e| ctx.err(e))?),
+        (tx, _, _) => tx,
+    };
+    let _lease = ctx
+        .db
+        .read_lease(lease_tx, req.as_of_tx_time.is_some())
+        .await
+        .map_err(|e| ctx.err(e))?;
+    let started = Instant::now();
+    let resp = ctx
+        .db
+        .engine
+        .scan(&ctx.identity, &req)
+        .await
+        .map_err(|e| ctx.err(e))?;
+    ctx.db.record_query("scan", started);
+    ctx.db.observe_tx(resp.context.tx);
+    Reply::jcs(StatusCode::OK, &resp, Some(resp.context.tx.get()))
+}
+
+/// Default and largest page of `GET /changes`.
+const CHANGES_DEFAULT_LIMIT: usize = 1000;
+const CHANGES_MAX_LIMIT: usize = 10_000;
+
+pub(super) fn acl_ok(
+    snap: &dyn SnapshotView,
+    acl: normadb_types::AclSetId,
+    labels: &BTreeSet<String>,
+) -> bool {
+    snap.acl_set(acl).is_some_and(|s| s.satisfies(labels))
+}
+
+pub(super) fn version_visible(snap: &dyn SnapshotView, id: u64, labels: &BTreeSet<String>) -> bool {
+    let Some(vid) = VersionId::new(id) else {
+        return false;
+    };
+    !snap.is_erased(TargetType::Version, id)
+        && snap
+            .version_state(vid)
+            .is_some_and(|s| acl_ok(snap, s.acl_set_id, labels))
+}
+
+/// Whether a change-log row is about an item the caller can see at the
+/// head (spec 08 §5.5).
+pub(super) fn change_visible(
+    snap: &dyn SnapshotView,
+    row: &ChangeRow,
+    labels: &BTreeSet<String>,
+) -> bool {
+    match row.entity.as_str() {
+        "version" => version_visible(snap, row.id, labels),
+        "edge" => {
+            let Some(eid) = EdgeId::new(row.id) else {
+                return false;
+            };
+            !snap.is_erased(TargetType::Edge, row.id)
+                && snap
+                    .edge_state(eid)
+                    .is_some_and(|s| acl_ok(snap, s.acl_set_id, labels))
+        }
+        "mention" => {
+            let Some(mid) = MentionId::new(row.id) else {
+                return false;
+            };
+            !snap.is_erased(TargetType::Mention, row.id)
+                && snap
+                    .mention_content(mid)
+                    .is_some_and(|m| version_visible(snap, m.span.version_id.get(), labels))
+        }
+        "node" => {
+            let Some(nid) = u32::try_from(row.id).ok().and_then(NodeId::new) else {
+                return false;
+            };
+            if snap.node(nid).is_none() {
+                return false;
+            }
+            let mut versions = snap.versions_of_node(nid).peekable();
+            versions.peek().is_none() || versions.any(|v| version_visible(snap, v.get(), labels))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn change_json(r: &ChangeRow) -> Value {
+    json!({"tx": r.tx, "seq": r.seq, "op": r.op, "entity": r.entity, "id": r.id,
+           "uri": r.uri, "batch_id": r.batch_id, "cause": r.cause})
+}
+
+pub(super) async fn changes(
+    State(st): St,
+    Path(db): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, &headers, &db, &[Permission::Read], Need::Query).await?;
+    let mut from_tx: u64 = 0;
+    let mut limit = CHANGES_DEFAULT_LIMIT;
+    for (k, v) in query_params(raw.as_deref()) {
+        match k {
+            "from_tx" => {
+                from_tx = v
+                    .parse()
+                    .map_err(|_| ctx.err(ApiError::invalid(format!("bad from_tx {v:?}"))))?;
+            }
+            "limit" => {
+                limit = v
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=CHANGES_MAX_LIMIT).contains(n))
+                    .ok_or_else(|| {
+                        ctx.err(ApiError::invalid(format!(
+                            "limit must be 1 to {CHANGES_MAX_LIMIT}"
+                        )))
+                    })?;
+            }
+            other => {
+                return Err(ctx.err(ApiError::invalid(format!(
+                    "unknown query parameter {other:?}"
+                ))))
+            }
+        }
+    }
+    read_changes(&ctx, from_tx, limit)
+        .await
+        .map_err(|e| ctx.err(e))
+}
+
+/// The change rows of write-ahead log commit `tx` whose
+/// `changes/<tx>.parquet` is missing (lost between the manifest create and
+/// the change-log write), derived from its WAL entry exactly as the
+/// committer derives them (spec 03 §9.1). `None` when `tx` added no WAL
+/// entry or the entry is gone.
+async fn wal_changes(
+    ctx: &DbCtx,
+    tx: Tx,
+    state: &mut Option<HeadState>,
+) -> ApiResult<Option<Vec<ChangeRow>>> {
+    let (m, _) = match ctx.db.store.read_manifest_arc(tx).await {
+        Ok(m) => m,
+        Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(entry) = m.wal.iter().find(|w| w.tx == tx) else {
+        return Ok(None);
+    };
+    let data = match load_wal_data(&ctx.db.store, entry).await {
+        Ok(d) => d,
+        Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let snap = match state {
+        Some(s) => s,
+        None => state.insert(ctx.db.head_state().await?),
+    };
+    Ok(Some(derive_changes_from_wal(
+        tx,
+        &data,
+        snap.snapshot(),
+        m.settings.changelog_uris,
+    )))
+}
+
+pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> ApiResult<Reply> {
+    let (head, _) = ctx.db.head().await?;
+    let audit = ctx.identity.has_permission(Permission::Audit);
+    let snap = if audit {
+        None
+    } else {
+        Some(ctx.db.head_state().await?)
+    };
+    let mut fallback = snap.clone();
+    let client = ctx.db.store.client();
+    let format = ParquetFormat::new();
+    let mut out: Vec<Value> = Vec::new();
+    let mut next = from_tx.min(head.tx.get());
+    let mut t = from_tx.saturating_add(1);
+    while t <= head.tx.get() && out.len() < limit {
+        let Some(tx) = Tx::new(t) else {
+            t += 1;
+            continue;
+        };
+        let rows: Option<Vec<ChangeRow>> = match client.get_opt(&layout::change_path(tx)).await? {
+            Some(bytes) => {
+                let batches = format.scan(&bytes, None, None)?;
+                Some(batches_to_rows(&batches)?)
+            }
+            None => wal_changes(ctx, tx, &mut fallback).await?,
+        };
+        for r in rows.iter().flatten() {
+            let visible = match &snap {
+                None => true,
+                Some(s) => change_visible(s.snapshot(), r, &ctx.identity.labels),
+            };
+            if visible {
+                out.push(change_json(r));
+            }
+        }
+        next = t;
+        t += 1;
+    }
+    Reply::json(
+        StatusCode::OK,
+        &json!({"changes": out, "next_from_tx": next, "head_tx": head.tx}),
+        Some(head.tx.get()),
+    )
+}
+
+pub(super) async fn manifest(
+    State(st): St,
+    Path((db, tx)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, &headers, &db, &[Permission::Audit], Need::Query).await?;
+    let tx = parse_tx_path(&tx).map_err(|e| ctx.err(e))?;
+    let bytes = ctx
+        .db
+        .store
+        .client()
+        .get_opt(&layout::manifest_path(tx))
+        .await
+        .map_err(|e| ctx.err(e))?
+        .ok_or_else(|| ctx.err(ApiError::not_found(format!("no manifest for commit {tx}"))))?;
+    Ok(Reply::raw_json(bytes, Some(tx.get())))
+}
+
+pub(super) async fn view(
+    State(st): St,
+    Path((db, tx)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Reply> {
+    let ctx = authorize(&st, &headers, &db, &[Permission::Audit], Need::Query).await?;
+    let tx = parse_tx_path(&tx).map_err(|e| ctx.err(e))?;
+    let view = ctx.db.store.read_view(tx).await.map_err(|e| ctx.err(e))?;
+    Reply::jcs(StatusCode::OK, &view, Some(tx.get()))
+}

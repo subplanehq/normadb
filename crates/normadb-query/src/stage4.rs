@@ -1,0 +1,422 @@
+//! Stage 4: negative treatment and mandatory closure (spec 06 §6).
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
+
+use normadb_pack::model::{ClosureProfileDef, ClosureRule, Direction, ExcerptMode};
+use normadb_types::{EdgeId, HiddenContextMode, NodeId, NormaError, Result, Span};
+
+use crate::stage3::Seed;
+use crate::util::cut_to_char_boundary;
+use crate::view::{EntryClass, Mode, RawEntry, VRef, VState, View};
+
+/// Entries pulled from an adjacency cursor per round trip.
+const PAGE: usize = 64;
+/// Distinct intermediate nodes followed by a two-step rule.
+const MAX_INTERMEDIATE: usize = 16;
+/// Bytes of a `first_passage` fallback excerpt.
+const FALLBACK_EXCERPT: usize = 4_096;
+
+/// A negative treatment of a node.
+#[derive(Clone, Debug)]
+pub(crate) struct Treatment {
+    pub entry: RawEntry,
+    pub kind: String,
+    pub category: u8,
+    /// The treating node (survivor).
+    pub from: NodeId,
+    pub from_version: Option<(VRef, VState)>,
+    /// The edge's evidence span and text, when the version holding the
+    /// evidence is eligible.
+    pub evidence: Option<(Span, String)>,
+}
+
+/// The attached version of a node: its eligible version with `variant`,
+/// else the eligible version with the smallest ID.
+async fn attached_version(
+    view: &View,
+    survivor: NodeId,
+    variant: Option<&str>,
+) -> Result<Option<(VRef, VState)>> {
+    let elig = view.eligible_versions(survivor);
+    if let Some(var) = variant {
+        let refs: Vec<VRef> = elig.iter().map(|(r, _)| *r).collect();
+        let rows = view.version_rows(&refs).await?;
+        if let Some(i) = rows.iter().position(|row| row.variant == var) {
+            return Ok(elig.into_iter().nth(i));
+        }
+    }
+    Ok(elig.into_iter().next())
+}
+
+/// Reads the first `limit` traversable negative entries of a node
+/// (spec 06 §6.1).
+pub(crate) async fn treatments(
+    view: &View,
+    survivor: NodeId,
+    limit: usize,
+) -> Result<Vec<Treatment>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if matches!(view.mode, Mode::Index) && view.hints_exclude_treatment(survivor) {
+        view.counters.hint_pruned.fetch_add(1, Ordering::Relaxed);
+        return Ok(Vec::new());
+    }
+    let kinds = view.negative_kinds();
+    if kinds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cursor = view.adjacency(survivor, Direction::In, Some(kinds)).await?;
+    let mut out = Vec::new();
+    loop {
+        let page = view.next_entries(survivor, &mut cursor, PAGE).await?;
+        if page.is_empty() {
+            break;
+        }
+        for (e, class) in page {
+            let EntryClass::Traversable(from) = class else {
+                continue;
+            };
+            let def = view
+                .pack()
+                .edge_kind_by_id(e.kind)
+                .ok_or_else(|| NormaError::corrupt(format!("unknown edge kind {}", e.kind)))?;
+            let row = view.edge_row(e.edge_id).await?;
+            let mut evidence = None;
+            let mut from_version = None;
+            if let Some(span) = row.as_ref().and_then(|r| r.evidence) {
+                if let Some((vr, vs)) = view.find_eligible_version(span.version_id) {
+                    let node = view
+                        .commit
+                        .segments
+                        .get(vr.seg)
+                        .and_then(|seg| seg.rows.node_id(vr.vord));
+                    if node.map(|n| view.redirects.resolve(n)) == Some(from) {
+                        from_version = Some((vr, vs));
+                    }
+                    let text = view.span_text(vr, span.byte_start, span.byte_len).await?;
+                    evidence = Some((span, text));
+                }
+            }
+            if from_version.is_none() {
+                from_version = attached_version(view, from, None).await?;
+            }
+            out.push(Treatment {
+                kind: def.name.clone(),
+                category: def.category.unwrap_or(0),
+                entry: e,
+                from,
+                from_version,
+                evidence,
+            });
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Where a closure link points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// A seed, by 1-based rank.
+    Seed(u32),
+    /// An attached node, by index in [`Stage4::attached`].
+    Attached(usize),
+    /// Not attached because `max_nodes` was reached.
+    Omitted { node: NodeId, vref: VRef },
+}
+
+/// One closure link of a seed.
+#[derive(Clone, Debug)]
+pub(crate) struct Link {
+    pub rule: String,
+    pub rule_index: usize,
+    pub required: bool,
+    pub via: Vec<EdgeId>,
+    pub target: Target,
+}
+
+/// An attached node.
+#[derive(Clone, Debug)]
+pub(crate) struct Attached {
+    pub node: NodeId,
+    pub vref: VRef,
+    pub state: VState,
+    pub mode: &'static str,
+    pub span: Span,
+    pub text: String,
+    pub treatment: Vec<Treatment>,
+}
+
+/// The closure of one seed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SeedClosure {
+    pub treatments: Vec<Treatment>,
+    pub links: Vec<Link>,
+    pub restricted: bool,
+}
+
+/// The result of stage 4.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Stage4 {
+    pub seeds: Vec<SeedClosure>,
+    pub attached: Vec<Attached>,
+}
+
+/// A target found by a rule with the edges that reached it.
+struct Found {
+    node: NodeId,
+    via: Vec<EdgeId>,
+    last: RawEntry,
+}
+
+/// Reads the traversable far nodes of `source` along one step, calling
+/// `want` until it returns false.
+async fn step(
+    view: &View,
+    source: NodeId,
+    kind: u16,
+    dir: Direction,
+    restricted: &mut bool,
+    mut want: impl FnMut(NodeId, RawEntry) -> bool,
+) -> Result<()> {
+    let kinds = BTreeSet::from([kind]);
+    let mut cursor = view.adjacency(source, dir, Some(&kinds)).await?;
+    loop {
+        let page = view.next_entries(source, &mut cursor, PAGE).await?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (e, class) in page {
+            match class {
+                EntryClass::Traversable(far) => {
+                    if !want(far, e) {
+                        return Ok(());
+                    }
+                }
+                EntryClass::AclHidden => *restricted = true,
+                EntryClass::No => {}
+            }
+        }
+    }
+}
+
+/// Runs one rule from a seed and returns its targets in order.
+async fn run_rule(
+    view: &View,
+    seed: NodeId,
+    rule: &ClosureRule,
+    restricted: &mut bool,
+) -> Result<Vec<Found>> {
+    let limit = usize::try_from(rule.limit).unwrap_or(usize::MAX);
+    let mut steps = Vec::with_capacity(rule.steps.len());
+    for s in &rule.steps {
+        let k = view.pack().edge_kind_by_name(&s.edge_kind).ok_or_else(|| {
+            NormaError::corrupt(format!(
+                "closure rule uses unknown edge kind {}",
+                s.edge_kind
+            ))
+        })?;
+        steps.push((k.id, s.direction));
+    }
+    let mut hidden = false;
+    let mut found: Vec<Found> = Vec::new();
+    let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+    let has_version = |n: NodeId| view.has_eligible_version(n);
+    match steps.as_slice() {
+        [(k1, d1)] => {
+            step(view, seed, *k1, *d1, &mut hidden, |far, e| {
+                if found.len() >= limit {
+                    return false;
+                }
+                if has_version(far) && seen.insert(far) {
+                    found.push(Found {
+                        node: far,
+                        via: vec![e.edge_id],
+                        last: e,
+                    });
+                }
+                found.len() < limit
+            })
+            .await?;
+        }
+        [(k1, d1), (k2, d2)] => {
+            let mut mids: Vec<(NodeId, EdgeId)> = Vec::new();
+            let mut mid_seen = BTreeSet::new();
+            step(view, seed, *k1, *d1, &mut hidden, |far, e| {
+                if mid_seen.insert(far) {
+                    mids.push((far, e.edge_id));
+                }
+                mids.len() < MAX_INTERMEDIATE
+            })
+            .await?;
+            for (mid, e1) in mids {
+                if found.len() >= limit {
+                    break;
+                }
+                step(view, mid, *k2, *d2, &mut hidden, |far, e| {
+                    if found.len() >= limit {
+                        return false;
+                    }
+                    if far != mid && has_version(far) && seen.insert(far) {
+                        found.push(Found {
+                            node: far,
+                            via: vec![e1, e.edge_id],
+                            last: e,
+                        });
+                    }
+                    found.len() < limit
+                })
+                .await?;
+            }
+        }
+        _ => {
+            return Err(NormaError::corrupt(format!(
+                "closure rule {} has {} steps",
+                rule.name,
+                rule.steps.len()
+            )))
+        }
+    }
+    if hidden && rule.required {
+        *restricted = true;
+    }
+    Ok(found)
+}
+
+/// Computes the excerpt of an attached version.
+async fn excerpt(
+    view: &View,
+    vref: VRef,
+    mode: ExcerptMode,
+    last: &RawEntry,
+) -> Result<(&'static str, Span, String)> {
+    let row = view.version_row(vref).await?;
+    if mode == ExcerptMode::Full {
+        let (text, len) = view.full_text(vref).await?;
+        return Ok(("full", Span::new(vref.vid, 0, len), text));
+    }
+    if mode == ExcerptMode::TargetSpan {
+        if let Some(t) = view
+            .edge_row(last.edge_id)
+            .await?
+            .and_then(|r| r.target_span)
+        {
+            let end = u64::from(t.byte_start) + u64::from(t.byte_len);
+            if t.version_id == vref.vid && end <= u64::from(row.text_len) {
+                let text = view.span_text(vref, t.byte_start, t.byte_len).await?;
+                return Ok(("target_span", t, text));
+            }
+        }
+    }
+    let range = view
+        .commit
+        .segments
+        .get(vref.seg)
+        .ok_or_else(|| NormaError::corrupt("attached version in an unknown segment"))?
+        .rows
+        .passage_range(vref.vord);
+    if !range.is_empty() {
+        let p = view.passage_rows(vref.seg, &[range.start]).await?;
+        if let Some(p) = p.into_iter().next().filter(|p| p.seq == 0) {
+            let text = view.span_text(vref, p.byte_start, p.byte_len).await?;
+            return Ok((
+                "first_passage",
+                Span::new(vref.vid, p.byte_start, p.byte_len),
+                text,
+            ));
+        }
+    }
+    let (mut text, _) = view.full_text(vref).await?;
+    cut_to_char_boundary(&mut text, FALLBACK_EXCERPT);
+    let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    Ok(("first_passage", Span::new(vref.vid, 0, len), text))
+}
+
+/// Runs stage 4 for the seeds.
+pub(crate) async fn run(
+    view: &View,
+    seeds: &[Seed],
+    profile: Option<&ClosureProfileDef>,
+    negative_per_seed: usize,
+) -> Result<Stage4> {
+    let mut out = Stage4::default();
+    let seed_rank: HashMap<NodeId, u32> = seeds
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.cand.survivor, u32::try_from(i + 1).unwrap_or(u32::MAX)))
+        .collect();
+    let mut attached_at: HashMap<NodeId, usize> = HashMap::new();
+    let max_nodes = profile.map_or(0, |p| usize::try_from(p.max_nodes).unwrap_or(usize::MAX));
+    let flag = view.hidden_context == HiddenContextMode::Flag;
+    for seed in seeds {
+        let mut sc = SeedClosure {
+            treatments: treatments(view, seed.cand.survivor, negative_per_seed).await?,
+            ..SeedClosure::default()
+        };
+        let Some(profile) = profile else {
+            out.seeds.push(sc);
+            continue;
+        };
+        let info = view
+            .node_info(seed.cand.survivor)
+            .await?
+            .ok_or_else(|| NormaError::corrupt("seed without a node row"))?;
+        let variant = view.version_row(seed.cand.vref).await?.variant.clone();
+        let mut restricted = false;
+        for (ri, rule) in profile.rule.iter().enumerate() {
+            if !rule.seed_kinds.iter().any(|k| *k == info.kind) {
+                continue;
+            }
+            let found = run_rule(view, seed.cand.survivor, rule, &mut restricted).await?;
+            for f in found {
+                let target = if let Some(&r) = seed_rank.get(&f.node) {
+                    Target::Seed(r)
+                } else if let Some(&i) = attached_at.get(&f.node) {
+                    Target::Attached(i)
+                } else {
+                    let Some((vref, state)) =
+                        attached_version(view, f.node, Some(&variant)).await?
+                    else {
+                        continue;
+                    };
+                    if out.attached.len() >= max_nodes {
+                        Target::Omitted { node: f.node, vref }
+                    } else {
+                        let (mode, span, text) = excerpt(view, vref, rule.excerpt, &f.last).await?;
+                        let treatment = treatments(view, f.node, 1).await?;
+                        attached_at.insert(f.node, out.attached.len());
+                        out.attached.push(Attached {
+                            node: f.node,
+                            vref,
+                            state,
+                            mode,
+                            span,
+                            text,
+                            treatment,
+                        });
+                        Target::Attached(out.attached.len() - 1)
+                    }
+                };
+                sc.links.push(Link {
+                    rule: rule.name.clone(),
+                    rule_index: ri,
+                    required: rule.required,
+                    via: f.via,
+                    target,
+                });
+            }
+        }
+        sc.restricted = restricted && flag;
+        out.seeds.push(sc);
+    }
+    Ok(out)
+}
+
+/// Whether a candidate's node has traversable negative treatment.
+pub(crate) async fn has_negative(view: &View, survivor: NodeId) -> Result<bool> {
+    Ok(!treatments(view, survivor, 1).await?.is_empty())
+}

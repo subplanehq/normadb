@@ -1,0 +1,22 @@
+[package]
+name = "normadb-types"
+description = "Core NormaDB vocabulary: identifiers, days, spans, lifecycle states and errors."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+thiserror.workspace = true
+ulid.workspace = true
+uuid.workspace = true

@@ -1,0 +1,221 @@
+[pack]
+id = "scenario"
+version = "1.0.0"
+description = "Conformance commit-scenario pack: the invariant types, trigger events and review features the reference packs do not exercise"
+normadb = "0.1"
+
+[[tier]]
+name = "machine"
+rank = 10
+
+[[tier]]
+name = "reviewed"
+rank = 20
+
+[[principal_class]]
+name = "human"
+
+[[principal_class]]
+name = "model"
+
+[assertion]
+label = "published_at"
+
+[[flag]]
+name = "disputed"
+bit = 8
+
+[[node_kind]]
+name = "section"
+class = "authority"
+authority = 80
+supersession = true
+
+[[node_kind]]
+name = "rule"
+class = "authority"
+authority = 40
+
+[[node_kind]]
+name = "case"
+class = "authority"
+authority = 50
+supersession = false
+
+[[node_kind]]
+name = "holding"
+class = "claim"
+authority = 50
+
+[[node_kind]]
+name = "entity"
+class = "entity"
+authority = 0
+text = "optional"
+
+[[node_kind]]
+name = "group"
+class = "container"
+authority = 0
+text = "none"
+
+[[edge_kind]]
+name = "part_of"
+id = 1
+from = ["class:authority", "group"]
+to = ["group"]
+evidence = "optional"
+acyclic = true
+
+[[edge_kind]]
+name = "implements"
+id = 2
+from = ["rule", "section"]
+to = ["section"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "decided_in"
+id = 3
+from = ["holding"]
+to = ["case"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "cites"
+id = 4
+from = ["case", "holding", "rule"]
+to = ["section"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "refines"
+id = 5
+from = ["section"]
+to = ["section"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "tags"
+id = 6
+from = ["class:authority"]
+to = ["entity"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "overturns"
+id = 7
+from = ["case"]
+to = ["section", "case"]
+negative = true
+category = 1
+evidence = "optional"
+assertion = "required"
+
+[[edge_kind]]
+name = "doubts"
+id = 8
+from = ["case"]
+to = ["section", "case"]
+negative = true
+category = 2
+evidence = "optional"
+
+[[invariant]]
+type = "acyclic"
+edge_kinds = ["refines"]
+max_depth = 4
+
+[[invariant]]
+type = "cardinality"
+edge_kind = "part_of"
+direction = "out"
+max = 1
+scope = "any_day"
+
+[[invariant]]
+type = "cardinality"
+edge_kind = "decided_in"
+direction = "out"
+max = 1
+scope = "ever"
+
+[[invariant]]
+type = "authority_order"
+edge_kind = "implements"
+relation = "src_lt_dst"
+
+[[invariant]]
+type = "required_edge"
+node_kind = "holding"
+edge_kind = "decided_in"
+direction = "out"
+min = 1
+
+[[invariant]]
+type = "required_attr"
+node_kind = "case"
+keys = ["date"]
+
+[[invariant]]
+type = "unique_attr"
+node_kind = "entity"
+key = "code"
+within = "database"
+
+[[invariant]]
+type = "edge_valid_within"
+edge_kind = "cites"
+endpoint = "dst"
+
+[[trigger]]
+name = "section_closed"
+event = "version_ended"
+node_kind = "section"
+select = { edge_kind = "implements", direction = "in", when = "always" }
+target = "edges"
+set_flag = "disputed"
+max_targets = 2
+
+[[trigger]]
+name = "section_retracted"
+event = "version_retracted"
+node_kind = "section"
+select = { edge_kind = "cites", direction = "in", when = "always" }
+target = "far_versions"
+set_flag = "reverify_needed"
+
+[[trigger]]
+name = "refinement_retracted"
+event = "edge_retracted"
+edge_kind = "refines"
+anchor = "dst"
+select = { edge_kind = "implements", direction = "in", when = "valid_at_event" }
+target = "edges"
+set_flag = "reverify_needed"
+
+[[review_rule]]
+entity = "version"
+kinds = ["section"]
+tier = "reviewed"
+min_approvals = 2
+distinct_principals = true
+allowed_classes = ["human"]
+forbid_self_review = true
+
+[[vector_space]]
+name = "default"
+dim = 8
+metric = "cosine"
+clip = "auto"
+
+[[analyzer]]
+name = "exact"
+tokenizer = "unicode_v1"
+filters = ["nfkc_v1", "lowercase_v1"]
+
+[[lexical_field]]
+name = "body"
+source = "passage"
+analyzer = "exact"
+boost = 100

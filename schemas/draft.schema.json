@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:normadb:schema:v1:draft",
+  "title": "Draft",
+  "description": "A WIP draft (spec 08 §6.6): a mutate request kept outside the log under drafts/, invisible to queries, never in the changelog. A draft is visible only to its owner, admins, and principals whose labels satisfy its acl; anyone else gets 404. Saves are compare-and-swap on draft_rev. The root describes a draft as GET /drafts/{id} returns it; request bodies are under $defs.",
+  "type": "object",
+  "properties": {
+    "draft_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "draft_rev": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "owner_principal": {
+      "type": "string"
+    },
+    "acl": {
+      "$ref": "#/$defs/acl"
+    },
+    "updated_at": {
+      "type": "integer",
+      "description": "Microseconds since the Unix epoch."
+    },
+    "payload": {
+      "$ref": "urn:normadb:schema:v1:mutate-request"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "draft_id",
+    "draft_rev",
+    "owner_principal",
+    "acl",
+    "updated_at",
+    "payload"
+  ],
+  "$defs": {
+    "acl": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allow"
+      ],
+      "description": "Labels (\"public\" or \"ns:value\") a reader must hold; the default {\"allow\": [\"public\"], \"deny\": [\"public\"]} shares the draft with no one but its owner and admins."
+    },
+    "create": {
+      "type": "object",
+      "description": "Body of POST /v1/db/{db}/drafts.",
+      "properties": {
+        "draft_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Defaults to a new ULID."
+        },
+        "acl": {
+          "$ref": "#/$defs/acl"
+        },
+        "payload": {
+          "$ref": "urn:normadb:schema:v1:mutate-request"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "payload"
+      ]
+    },
+    "save": {
+      "type": "object",
+      "description": "Body of PUT /v1/db/{db}/drafts/{id}: 409 (rule expect_rev) unless expect_rev is the current draft_rev.",
+      "properties": {
+        "expect_rev": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "acl": {
+          "$ref": "#/$defs/acl"
+        },
+        "payload": {
+          "$ref": "urn:normadb:schema:v1:mutate-request"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "expect_rev",
+        "payload"
+      ]
+    },
+    "preview": {
+      "type": "object",
+      "description": "Body of POST /v1/db/{db}/drafts/{id}/preview. Without query the response reports whether the draft would commit; with one it is the evidence pack of the query against the head with the draft overlaid.",
+      "properties": {
+        "query": {
+          "$ref": "urn:normadb:schema:v1:query-request"
+        }
+      },
+      "additionalProperties": false
+    },
+    "summary": {
+      "type": "object",
+      "description": "One entry of GET /v1/db/{db}/drafts and the response of create and save.",
+      "properties": {
+        "draft_id": {
+          "type": "string"
+        },
+        "draft_rev": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "owner_principal": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "draft_id",
+        "draft_rev",
+        "owner_principal",
+        "updated_at"
+      ]
+    }
+  }
+}

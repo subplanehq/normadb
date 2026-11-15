@@ -1,0 +1,40 @@
+[package]
+name = "normadb-store"
+description = "Object-store access, the manifest log and the local cache."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+normadb-types.workspace = true
+normadb-arith.workspace = true
+normadb-pack.workspace = true
+normadb-canonical.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+object_store.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2"
+axum = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+
+[features]
+s3-mock = ["dep:axum", "dep:chrono"]
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true
+chrono.workspace = true

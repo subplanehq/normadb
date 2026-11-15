@@ -1,0 +1,1228 @@
+//! Chaos, crash-recovery and dual-committer race tests (Wave H2A).
+//!
+//! A deterministic [`FaultInjectingStore`] wraps any `object_store` backend
+//! and fires programmable faults:
+//!
+//! * **fail before**: the operation never reaches the inner store and the
+//!   caller gets `object_store::Error::Generic` (a request that never left);
+//! * **lost response**: a `Put` / `PutIfAbsent` runs on the inner store and
+//!   succeeds, then the caller gets `object_store::Error::Generic` (the
+//!   network dropped right after S3 persisted the object).
+//!
+//! Every scenario ends with all five `verify` checks (chain, files,
+//! rebuild, invariants, oracle) passing:
+//!
+//! 1. a lost `put_if_absent` response on an ingest manifest: neither a lost
+//!    nor a duplicated commit, on an idempotent retry and on a fresh
+//!    committer;
+//! 2. two committers racing over the same database (in memory with faults,
+//!    and over HTTP S3: the in-process `MockS3Server`, or a live endpoint
+//!    from `NORMADB_S3_ENDPOINT`);
+//! 3. a crash mid segment upload leaves orphan files that GC reclaims;
+//! 4. a crash on the compaction manifest leaves the head untouched; a
+//!    clean re-run and GC recover;
+//! 5. a crash mid GC sweep leaves live data untouched; a re-run finishes;
+//! 6. reader leases hold GC off older commits until released or expired.
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use common::*;
+use futures::stream::{self, BoxStream, StreamExt};
+use normadb_build::SegmentBuilder;
+use normadb_commit::{create_database, estimate_ids, CommitOutcome, Committer};
+use normadb_maint::{
+    check_exact_replay, compact_all, compute_liveness, execute_compaction, gc_plan, gc_sweep,
+    verify, GcPlanReport, GcSweepReport, LeaseManager, VerifyCheck, VerifyReport,
+};
+use normadb_pack::DomainPack;
+use normadb_query::{LookupRequest, QueryEngine};
+use normadb_store::s3_mock::{MockS3Server, MOCK_ACCESS_KEY, MOCK_REGION, MOCK_SECRET_KEY};
+use normadb_store::{
+    layout, BackoffConfig, DatabaseStore, ObjectStoreClient, ReaderLease, RetryConfig, S3Config,
+    SegmentEntry,
+};
+use normadb_types::{DbSettings, ErrorCode, Result, TimestampUs, Tx};
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+
+const SEC: i64 = 1_000_000;
+
+/// An object-store operation, as the fault rules see it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Op {
+    /// Unconditional write.
+    Put,
+    /// Create-if-absent (`PutMode::Create`).
+    PutIfAbsent,
+    /// `get`, `head` and range reads.
+    Get,
+    /// Delete (one per path of `delete_stream`).
+    Delete,
+    /// Listings.
+    List,
+}
+
+/// What a firing rule does.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Fail without touching the inner store.
+    FailBefore,
+    /// Run the write on the inner store, then fail to the caller.
+    LostResponse,
+}
+
+/// A programmable fault: among operations of a kind in `ops` whose path
+/// contains `path_contains` (and whose payload contains `payload_contains`,
+/// when set), let the first `skip` through and fire on the next `times`.
+#[derive(Clone, Debug)]
+struct Rule {
+    label: &'static str,
+    ops: Vec<Op>,
+    path_contains: String,
+    payload_contains: Option<String>,
+    skip: usize,
+    times: usize,
+    mode: Mode,
+}
+
+impl Rule {
+    fn new(label: &'static str, mode: Mode, ops: &[Op], path_contains: &str) -> Self {
+        Self {
+            label,
+            ops: ops.to_vec(),
+            path_contains: path_contains.to_owned(),
+            payload_contains: None,
+            skip: 0,
+            times: 1,
+            mode,
+        }
+    }
+
+    fn fail_before(label: &'static str, ops: &[Op], path_contains: &str) -> Self {
+        Self::new(label, Mode::FailBefore, ops, path_contains)
+    }
+
+    fn lost_response(label: &'static str, ops: &[Op], path_contains: &str) -> Self {
+        Self::new(label, Mode::LostResponse, ops, path_contains)
+    }
+
+    fn payload(mut self, needle: &str) -> Self {
+        self.payload_contains = Some(needle.to_owned());
+        self
+    }
+
+    fn skip(mut self, n: usize) -> Self {
+        self.skip = n;
+        self
+    }
+
+    fn times(mut self, n: usize) -> Self {
+        self.times = n;
+        self
+    }
+}
+
+/// A fault that fired.
+#[derive(Clone, Debug)]
+struct Fired {
+    label: &'static str,
+    op: Op,
+    path: String,
+    mode: Mode,
+    /// For a lost response: whether the inner write succeeded.
+    inner_ok: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+struct FaultState {
+    rules: Vec<Rule>,
+    fired: Vec<Fired>,
+}
+
+/// An `ObjectStore` wrapper that injects deterministic faults; see the
+/// module docs. Cheap to clone; clones share rules and history.
+#[derive(Clone, Debug)]
+struct FaultInjectingStore {
+    inner: Arc<dyn ObjectStore>,
+    state: Arc<Mutex<FaultState>>,
+    ops: Arc<AtomicU64>,
+}
+
+impl fmt::Display for FaultInjectingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FaultInjectingStore({})", self.inner)
+    }
+}
+
+fn injected(op: Op, path: &str, label: &str) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "FaultInjectingStore",
+        source: format!("injected fault {label:?} on {op:?} {path}").into(),
+    }
+}
+
+fn payload_bytes(p: &PutPayload) -> Vec<u8> {
+    p.iter().flat_map(|b| b.iter().copied()).collect()
+}
+
+impl FaultInjectingStore {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            state: Arc::default(),
+            ops: Arc::default(),
+        }
+    }
+
+    fn add(&self, rule: Rule) {
+        self.state.lock().rules.push(rule);
+    }
+
+    fn clear(&self) {
+        self.state.lock().rules.clear();
+    }
+
+    fn fired(&self) -> Vec<Fired> {
+        self.state.lock().fired.clone()
+    }
+
+    fn fired_with(&self, label: &str) -> Vec<Fired> {
+        self.fired()
+            .into_iter()
+            .filter(|f| f.label == label)
+            .collect()
+    }
+
+    /// The rule that fires on this operation, if any (consumes it).
+    fn check(&self, op: Op, path: &str, payload: Option<&[u8]>) -> Option<(Mode, &'static str)> {
+        self.ops.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.state.lock();
+        for r in &mut st.rules {
+            if r.times == 0 || !r.ops.contains(&op) || !path.contains(&r.path_contains) {
+                continue;
+            }
+            if let Some(needle) = &r.payload_contains {
+                let Some(p) = payload else { continue };
+                if !p.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                    continue;
+                }
+            }
+            if r.skip > 0 {
+                r.skip -= 1;
+                continue;
+            }
+            r.times -= 1;
+            let (mode, label) = (r.mode, r.label);
+            if mode == Mode::FailBefore {
+                st.fired.push(Fired {
+                    label,
+                    op,
+                    path: path.to_owned(),
+                    mode,
+                    inner_ok: None,
+                });
+            }
+            return Some((mode, label));
+        }
+        drop(st);
+        None
+    }
+
+    fn record_lost(&self, label: &'static str, op: Op, path: &str, inner_ok: bool) {
+        self.state.lock().fired.push(Fired {
+            label,
+            op,
+            path: path.to_owned(),
+            mode: Mode::LostResponse,
+            inner_ok: Some(inner_ok),
+        });
+    }
+}
+
+#[async_trait]
+impl ObjectStore for FaultInjectingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let op = if matches!(opts.mode, PutMode::Create) {
+            Op::PutIfAbsent
+        } else {
+            Op::Put
+        };
+        let bytes = payload_bytes(&payload);
+        match self.check(op, location.as_ref(), Some(&bytes)) {
+            None => self.inner.put_opts(location, payload, opts).await,
+            Some((Mode::FailBefore, label)) => Err(injected(op, location.as_ref(), label)),
+            Some((Mode::LostResponse, label)) => {
+                let r = self.inner.put_opts(location, payload, opts).await;
+                self.record_lost(label, op, location.as_ref(), r.is_ok());
+                Err(injected(op, location.as_ref(), label))
+            }
+        }
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        if let Some((_, label)) = self.check(Op::Put, location.as_ref(), None) {
+            return Err(injected(Op::Put, location.as_ref(), label));
+        }
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if let Some((_, label)) = self.check(Op::Get, location.as_ref(), None) {
+            return Err(injected(Op::Get, location.as_ref(), label));
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        if let Some((_, label)) = self.check(Op::Get, location.as_ref(), None) {
+            return Err(injected(Op::Get, location.as_ref(), label));
+        }
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let me = self.clone();
+        locations
+            .then(move |loc| {
+                let me = me.clone();
+                async move {
+                    let loc = loc?;
+                    let fault = me.check(Op::Delete, loc.as_ref(), None);
+                    if let Some((Mode::FailBefore, label)) = fault {
+                        return Err(injected(Op::Delete, loc.as_ref(), label));
+                    }
+                    let one = stream::once(futures::future::ready(Ok(loc.clone()))).boxed();
+                    let r = me
+                        .inner
+                        .delete_stream(one)
+                        .next()
+                        .await
+                        .unwrap_or(Ok(loc.clone()));
+                    if let Some((Mode::LostResponse, label)) = fault {
+                        me.record_lost(label, Op::Delete, loc.as_ref(), r.is_ok());
+                        return Err(injected(Op::Delete, loc.as_ref(), label));
+                    }
+                    r
+                }
+            })
+            .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let p = prefix.map(|p| p.as_ref().to_owned()).unwrap_or_default();
+        if let Some((_, label)) = self.check(Op::List, &p, None) {
+            let e = injected(Op::List, &p, label);
+            return stream::once(futures::future::ready(Err(e))).boxed();
+        }
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let p = prefix.map(|p| p.as_ref().to_owned()).unwrap_or_default();
+        if let Some((_, label)) = self.check(Op::List, &p, None) {
+            let e = injected(Op::List, &p, label);
+            return stream::once(futures::future::ready(Err(e))).boxed();
+        }
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        let p = prefix.map(|p| p.as_ref().to_owned()).unwrap_or_default();
+        if let Some((_, label)) = self.check(Op::List, &p, None) {
+            return Err(injected(Op::List, &p, label));
+        }
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+/// Zero retention and zero grace: GC may collect anything the head (and
+/// any lease or pin) does not reference, at once.
+fn zero_gc_settings() -> DbSettings {
+    DbSettings {
+        retention_secs: 0,
+        grace_secs: 0,
+        ..DbSettings::default()
+    }
+}
+
+/// A database over `client` with [`zero_gc_settings`].
+async fn db_over(client: ObjectStoreClient, pack_toml: &str) -> Db {
+    let store = Arc::new(DatabaseStore::new(client));
+    let pack = DomainPack::parse(pack_toml).unwrap();
+    create_database(&store, &pack, Some(zero_gc_settings()), "creator")
+        .await
+        .unwrap();
+    let c = Committer::start(Arc::clone(&store), "writer-1")
+        .await
+        .unwrap();
+    let engine = QueryEngine::new(Arc::clone(&store)).with_today(today());
+    Db {
+        store,
+        c,
+        pack,
+        engine,
+    }
+}
+
+/// An in-memory database behind a [`FaultInjectingStore`].
+async fn fault_db(pack_toml: &str) -> (Db, FaultInjectingStore) {
+    let faults = FaultInjectingStore::new(Arc::new(InMemory::new()));
+    let client = ObjectStoreClient::new(Arc::new(faults.clone()), Path::from("db"));
+    (db_over(client, pack_toml).await, faults)
+}
+
+/// A store over the same objects with empty caches (a fresh process).
+fn fresh_store(db: &Db) -> Arc<DatabaseStore> {
+    Arc::new(DatabaseStore::new(db.store.client().clone()))
+}
+
+/// Runs all five checks and asserts each passed and examined something.
+async fn assert_verified(store: &Arc<DatabaseStore>) -> VerifyReport {
+    let r = verify(store, &VerifyCheck::ALL).await.unwrap();
+    assert_eq!(r.checks.len(), 5);
+    for c in &r.checks {
+        assert!(c.passed, "{:?} failed: {:#?}", c.check, c.issues);
+        assert!(c.checked > 0, "{:?} checked nothing", c.check);
+    }
+    assert!(r.passed);
+    r
+}
+
+/// Both phases of GC at "now" (grace 0 makes the plan due at once).
+async fn run_gc(store: &DatabaseStore) -> Result<(GcPlanReport, GcSweepReport)> {
+    run_gc_at(store, TimestampUs::now()).await
+}
+
+async fn run_gc_at(
+    store: &DatabaseStore,
+    now: TimestampUs,
+) -> Result<(GcPlanReport, GcSweepReport)> {
+    let plan = gc_plan(store, now).await?;
+    let sweep = gc_sweep(store, now, false).await?;
+    Ok((plan, sweep))
+}
+
+async fn exists(store: &DatabaseStore, path: &str) -> bool {
+    match store.client().head(path).await {
+        Ok(_) => true,
+        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) => panic!("head {path}: {e:?}"),
+    }
+}
+
+fn files_of(segs: &[SegmentEntry]) -> BTreeSet<String> {
+    segs.iter()
+        .flat_map(|s| s.files().map(|f| f.path))
+        .collect()
+}
+
+/// The files of `files` under `segments/` (no patches).
+fn under_segments(files: &BTreeSet<String>) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter(|f| f.starts_with("segments/"))
+        .cloned()
+        .collect()
+}
+
+/// Every object under `segments/`.
+async fn segment_objects(store: &DatabaseStore) -> BTreeSet<String> {
+    store
+        .client()
+        .list_prefix(layout::SEGMENTS)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.path)
+        .collect()
+}
+
+/// The `tx` of every manifest in the log.
+async fn manifest_txs(store: &DatabaseStore) -> Vec<u64> {
+    store
+        .client()
+        .list_prefix(layout::MANIFESTS)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|m| layout::parse_manifest_tx(&m.path))
+        .map(Tx::get)
+        .collect()
+}
+
+/// Asserts the manifest chain is `1..=head` with no gap.
+async fn assert_contiguous(store: &DatabaseStore) -> u64 {
+    let txs = manifest_txs(store).await;
+    let head = *txs.last().unwrap();
+    assert_eq!(txs, (1..=head).collect::<Vec<_>>(), "manifest log has gaps");
+    head
+}
+
+/// For every batch ID in the log, the commits that name it.
+async fn batch_commits(store: &DatabaseStore) -> BTreeMap<String, Vec<u64>> {
+    let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for t in manifest_txs(store).await {
+        let (m, _) = store.read_manifest_arc(Tx::new(t).unwrap()).await.unwrap();
+        for b in &m.batches {
+            out.entry(b.as_str().to_owned()).or_default().push(t);
+        }
+    }
+    out
+}
+
+/// Asserts every batch of `batches` is committed exactly once.
+async fn assert_exactly_once(store: &DatabaseStore, batches: &[&B]) {
+    let commits = batch_commits(store).await;
+    for b in batches {
+        let txs = commits.get(b.id().as_str());
+        assert_eq!(
+            txs.map(Vec::len),
+            Some(1),
+            "batch {} committed at {txs:?}",
+            b.id().as_str()
+        );
+    }
+}
+
+/// A batch creating one statute section with one version and passage.
+fn node_batch(tag: &str, i: usize) -> B {
+    let uri = format!("/{tag}/{i}");
+    let text = format!("Rule {tag} {i} on wages and hours.");
+    B::new()
+        .node(&uri, "statute_section", json!({}))
+        .vp(&format!("v{i}"), &uri, &text, json!({}))
+}
+
+fn uri_of(tag: &str, i: usize) -> String {
+    format!("/{tag}/{i}")
+}
+
+/// Looks `uris` up at `tx` (head when `None`) and asserts each resolves to
+/// exactly one eligible version; returns `(uri, version id)` pairs.
+async fn assert_reads(engine: &QueryEngine, uris: &[String], tx: Option<Tx>) -> Vec<(String, u64)> {
+    let lk: LookupRequest = serde_json::from_value(json!({
+        "uris": uris, "tx": tx.map(Tx::get), "lifecycle": any_life()
+    }))
+    .unwrap();
+    let r = engine.lookup(&reader(&[]), &lk).await.unwrap();
+    if let Some(t) = tx {
+        assert_eq!(r.context.tx, t);
+    }
+    assert_eq!(r.results.len(), uris.len());
+    uris.iter()
+        .zip(&r.results)
+        .map(|(u, res)| {
+            let res = res
+                .as_ref()
+                .unwrap_or_else(|| panic!("{u} is not readable"));
+            assert_eq!(&res.node.uri, u);
+            assert_eq!(res.versions.len(), 1, "{u}: {:?}", res.versions);
+            (u.clone(), res.versions[0].version_id().get())
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_manifest_response_neither_loses_nor_duplicates_a_commit() {
+    let (db, faults) = fault_db(LEGAL).await;
+    let b0 = node_batch("lost", 0);
+    db.ok(&b0).await;
+
+    let b1 = node_batch("lost", 1);
+    let reservation = db.c.reserve_ids(estimate_ids(&b1.0)).await.unwrap();
+    let head = db.head().await;
+    let n = head.tx.checked_next().unwrap();
+    let snap = db.c.snapshot().await.unwrap();
+    let req = SegmentBuilder::new()
+        .build_batch_with_snapshot(&db.store, &b1.0, head.tx, n, reservation, &alice(), &snap)
+        .await
+        .unwrap();
+    drop(snap);
+    faults.add(Rule::lost_response(
+        "manifest-n",
+        &[Op::PutIfAbsent],
+        &layout::manifest_path(n),
+    ));
+    let e = db.c.commit_request(req.clone()).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    let fired = faults.fired_with("manifest-n");
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].inner_ok, Some(true), "the write reached the store");
+    assert_eq!(
+        (fired[0].op, fired[0].mode),
+        (Op::PutIfAbsent, Mode::LostResponse)
+    );
+    assert!(exists(&db.store, &layout::manifest_path(n)).await);
+
+    let o = db.c.commit_request(req.clone()).await.unwrap();
+    assert_eq!(o.tx, n);
+    assert_eq!(o.batch_id, b1.id());
+    let again = db.c.stage_build_and_commit(&b1.0, &alice()).await.unwrap();
+    assert_eq!(again.tx, n);
+    assert_eq!(again.manifest_sha256, o.manifest_sha256);
+    assert_eq!(db.head().await.tx, n);
+
+    let b2 = node_batch("lost", 2);
+    let o2 = db.ok(&b2).await;
+    assert_eq!(o2.tx, n.checked_next().unwrap());
+
+    let b3 = node_batch("lost", 3);
+    faults.add(
+        Rule::lost_response("ingest-manifest", &[Op::PutIfAbsent], "manifests/")
+            .payload("\"kind\":\"ingest\""),
+    );
+    let e = db.commit(&b3).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    let fired = faults.fired_with("ingest-manifest");
+    assert_eq!(fired.len(), 1);
+    let m = layout::parse_manifest_tx(fired[0].path.trim_start_matches("db/")).unwrap();
+    assert_eq!(db.head().await.tx, m, "the lost commit is the head");
+
+    let store2 = fresh_store(&db);
+    let c2 = Committer::start(Arc::clone(&store2), "writer-2")
+        .await
+        .unwrap();
+    let o3 = c2.stage_build_and_commit(&b3.0, &alice()).await.unwrap();
+    assert_eq!(o3.tx, m, "the fresh committer sees the batch committed");
+    assert_eq!(o3.assigned.versions.len(), 1);
+    let b4 = node_batch("lost", 4);
+    let o4 = c2.stage_build_and_commit(&b4.0, &alice()).await.unwrap();
+    assert!(o4.tx.get() >= m.get() + 2);
+    for t in m.get() + 1..o4.tx.get() {
+        let (mm, _) = store2.read_manifest_arc(Tx::new(t).unwrap()).await.unwrap();
+        assert!(mm.batches.is_empty(), "tx {t}: {:?}", mm.kind);
+    }
+    let e = db.commit(&node_batch("lost", 5)).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotCommitter);
+
+    assert_eq!(assert_contiguous(&store2).await, o4.tx.get());
+    assert_exactly_once(&store2, &[&b0, &b1, &b2, &b3, &b4]).await;
+    let engine = QueryEngine::new(Arc::clone(&store2)).with_today(today());
+    let uris: Vec<String> = (0..5).map(|i| uri_of("lost", i)).collect();
+    let reads = assert_reads(&engine, &uris, None).await;
+    assert_eq!(reads[3].1, o3.assigned.versions["v3"].get());
+    assert_verified(&store2).await;
+}
+
+/// One writer process: commits `batches` in order, taking the committer
+/// role back (`Committer::start`) whenever it is fenced, and retrying
+/// conflicts and transient store failures. Returns each batch's outcome.
+async fn racer(
+    store: Arc<DatabaseStore>,
+    name: &'static str,
+    slot: u64,
+    batches: Vec<B>,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> Vec<(String, CommitOutcome)> {
+    barrier.wait().await;
+    let mut committer: Option<Committer> = None;
+    let mut out = Vec::new();
+    let mut fenced = 0u64;
+    for b in batches {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(attempts < 500, "{name}: batch never committed");
+            let c = match committer.take() {
+                Some(c) if !c.is_fenced() => c,
+                _ => match Committer::start(Arc::clone(&store), name).await {
+                    Ok(c) => c,
+                    Err(e) if matches!(e.code(), ErrorCode::Conflict | ErrorCode::Unavailable) => {
+                        tokio::time::sleep(Duration::from_millis(2 + slot)).await;
+                        continue;
+                    }
+                    Err(e) => panic!("{name}: start failed: {e:?}"),
+                },
+            };
+            match c.stage_build_and_commit(&b.0, &alice()).await {
+                Ok(o) => {
+                    out.push((b.id().as_str().to_owned(), o));
+                    committer = Some(c);
+                    break;
+                }
+                Err(e) if e.code() == ErrorCode::NotCommitter => {
+                    fenced += 1;
+                    let ms = (3 + 5 * slot) * fenced.min(6);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(e) if matches!(e.code(), ErrorCode::Conflict | ErrorCode::Unavailable) => {
+                    committer = Some(c);
+                    tokio::time::sleep(Duration::from_millis(1 + slot)).await;
+                }
+                Err(e) => panic!("{name}: commit failed: {e:?}"),
+            }
+        }
+    }
+    out
+}
+
+/// Races two writers over `db`'s objects, each committing every batch of a
+/// shared set (in opposite orders), then checks exactly-once, the chain,
+/// reads, compaction, GC and `verify`, all through `db`'s store.
+async fn race_and_check(db: &Db, tag: &str) {
+    const N: usize = 10;
+    let batches: Vec<B> = (0..N).map(|i| node_batch(tag, i)).collect();
+    let fwd = batches.clone();
+    let rev: Vec<B> = batches.iter().rev().cloned().collect();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (s1, s2) = (fresh_store(db), fresh_store(db));
+    let spawn = |store, name, slot, batches, barrier| {
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(racer(store, name, slot, batches, barrier))
+        })
+    };
+    let a = spawn(s1, "racer-a", 0, fwd, Arc::clone(&barrier));
+    let b = spawn(s2, "racer-b", 1, rev, barrier);
+    let (ra, rb) = tokio::task::spawn_blocking(move || (a.join().unwrap(), b.join().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(ra.len(), N);
+    assert_eq!(rb.len(), N);
+
+    let by_a: BTreeMap<&String, &CommitOutcome> = ra.iter().map(|(k, o)| (k, o)).collect();
+    for (k, ob) in &rb {
+        let oa = by_a[k];
+        assert_eq!(oa.tx, ob.tx, "batch {k}");
+        assert_eq!(oa.manifest_sha256, ob.manifest_sha256, "batch {k}");
+    }
+
+    let store = fresh_store(db);
+    let head = assert_contiguous(&store).await;
+    let mut epochs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut authored: BTreeMap<String, usize> = BTreeMap::new();
+    for t in 1..=head {
+        let (m, _) = store.read_manifest_arc(Tx::new(t).unwrap()).await.unwrap();
+        if m.kind == normadb_types::CommitKind::Epoch {
+            *epochs.entry(m.writer.id.clone()).or_default() += 1;
+        }
+        if !m.batches.is_empty() {
+            *authored.entry(m.writer.id.clone()).or_default() += 1;
+        }
+    }
+    tracing::info!(tag, head, ?epochs, ?authored, "race finished");
+    assert!(epochs.contains_key("racer-a") && epochs.contains_key("racer-b"));
+    let refs: Vec<&B> = batches.iter().collect();
+    assert_exactly_once(&store, &refs).await;
+    let commits = batch_commits(&store).await;
+    let distinct: BTreeSet<u64> = batches
+        .iter()
+        .map(|b| commits[b.id().as_str()][0])
+        .collect();
+    assert_eq!(distinct.len(), N, "one commit per batch");
+
+    let engine = QueryEngine::new(Arc::clone(&store)).with_today(today());
+    let uris: Vec<String> = (0..N).map(|i| uri_of(tag, i)).collect();
+    let before = assert_reads(&engine, &uris, None).await;
+    for (u, v) in &before {
+        let i: usize = u.rsplit('/').next().unwrap().parse().unwrap();
+        let o = by_a[&batches[i].id().as_str().to_owned()];
+        assert_eq!(*v, o.assigned.versions[&format!("v{i}")].get(), "{u}");
+    }
+    assert_verified(&store).await;
+
+    let c = Committer::start(Arc::clone(&store), "maint").await.unwrap();
+    let pre = store.read_head(None).await.unwrap().0;
+    assert_eq!(pre.tx.get(), head + 1);
+    let out = execute_compaction(&c, &compact_all(&pre).unwrap())
+        .await
+        .unwrap();
+    assert!(out.added.is_some());
+    let post = store.read_head(None).await.unwrap().0;
+    assert_eq!(post.segments.len(), 1);
+    let obsolete: BTreeSet<String> = files_of(&pre.segments)
+        .difference(&files_of(&post.segments))
+        .cloned()
+        .collect();
+    assert!(!obsolete.is_empty());
+    let (plan, sweep) = run_gc(&store).await.unwrap();
+    for f in &obsolete {
+        assert!(plan.plan.files.contains(f), "{f} not planned");
+        assert!(sweep.deleted.contains(f), "{f} not deleted");
+        assert!(!exists(&store, f).await);
+    }
+    for f in files_of(&post.segments) {
+        assert!(exists(&store, &f).await, "live {f} deleted");
+    }
+    let engine = QueryEngine::new(fresh_store(db)).with_today(today());
+    assert_eq!(assert_reads(&engine, &uris, None).await, before);
+    assert_verified(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dual_committers_race_in_memory_with_faults() {
+    let (db, faults) = fault_db(LEGAL).await;
+    faults.add(
+        Rule::lost_response("lost-ingest", &[Op::PutIfAbsent], "manifests/")
+            .payload("\"kind\":\"ingest\"")
+            .skip(2)
+            .times(2),
+    );
+    faults.add(
+        Rule::fail_before("flaky-manifest", &[Op::PutIfAbsent], "manifests/")
+            .skip(5)
+            .times(2),
+    );
+    faults.add(
+        Rule::fail_before("flaky-segment", &[Op::PutIfAbsent], "segments/")
+            .skip(40)
+            .times(1),
+    );
+    Box::pin(race_and_check(&db, "race-mem")).await;
+    assert!(
+        faults.fired().len() >= 3,
+        "faults fired: {:?}",
+        faults.fired()
+    );
+}
+
+struct S3Target {
+    client: ObjectStoreClient,
+    _mock: Option<MockS3Server>,
+}
+
+fn unique_prefix(test: &str) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "normadb-chaos/{test}/{nanos:x}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// A live S3 endpoint from `NORMADB_S3_ENDPOINT` (+ bucket and AWS
+/// credentials), else the in-process mock.
+async fn s3_target(test: &str) -> S3Target {
+    let retry = RetryConfig {
+        backoff: BackoffConfig {
+            init_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(100),
+            base: 2.0,
+        },
+        max_retries: 4,
+        retry_timeout: Duration::from_secs(20),
+    };
+    let prefix = unique_prefix(test);
+    let live = std::env::var("NORMADB_S3_ENDPOINT")
+        .ok()
+        .filter(|e| !e.is_empty());
+    let (cfg, mock) = match live {
+        Some(endpoint) => {
+            let get = |k: &str| {
+                std::env::var(k).unwrap_or_else(|_| panic!("NORMADB_S3_ENDPOINT needs {k}"))
+            };
+            let region = std::env::var("AWS_REGION").unwrap_or_else(|_| MOCK_REGION.to_owned());
+            let cfg = S3Config::new(get("NORMADB_S3_BUCKET"))
+                .with_endpoint(&endpoint)
+                .with_prefix(&prefix)
+                .with_credentials(get("AWS_ACCESS_KEY_ID"), get("AWS_SECRET_ACCESS_KEY"))
+                .with_region(&region);
+            (cfg, None)
+        }
+        None => {
+            let m = MockS3Server::start("normadb-chaos").await.unwrap();
+            let cfg = S3Config::new("normadb-chaos")
+                .with_endpoint(m.endpoint())
+                .with_prefix(&prefix)
+                .with_credentials(MOCK_ACCESS_KEY, MOCK_SECRET_KEY)
+                .with_region(MOCK_REGION);
+            (cfg, Some(m))
+        }
+    };
+    S3Target {
+        client: ObjectStoreClient::s3(&cfg.with_retry(retry)).unwrap(),
+        _mock: mock,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dual_committers_race_over_http_s3() {
+    let t = s3_target("race").await;
+    let db = db_over(t.client.clone(), LEGAL).await;
+    Box::pin(race_and_check(&db, "race-s3")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_mid_segment_upload_leaves_orphans_that_gc_reclaims() {
+    let (db, faults) = fault_db(LEGAL).await;
+    let b0 = node_batch("seg", 0);
+    let b1 = node_batch("seg", 1);
+    db.ok(&b0).await;
+    db.ok(&b1).await;
+    let before = segment_objects(&db.store).await;
+
+    faults.add(Rule::fail_before("seg-upload", &[Op::Put, Op::PutIfAbsent], "segments/").skip(2));
+    let b2 = node_batch("seg", 2);
+    let e = db.commit(&b2).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    assert_eq!(faults.fired_with("seg-upload").len(), 1);
+    let head = db.head().await;
+    let orphans: BTreeSet<String> = segment_objects(&db.store)
+        .await
+        .difference(&before)
+        .cloned()
+        .collect();
+    assert!(
+        orphans.len() >= 2,
+        "expected at least 2 orphan files before the 3rd upload failed: {orphans:?}"
+    );
+    assert!(orphans.is_disjoint(&files_of(&head.segments)));
+
+    faults.clear();
+    let b3 = node_batch("seg", 3);
+    db.ok(&b2).await;
+    db.ok(&b3).await;
+    let head = db.head().await;
+    let live = files_of(&head.segments);
+    assert!(orphans.is_disjoint(&live));
+
+    let (plan, sweep) = run_gc(&db.store).await.unwrap();
+    for f in &orphans {
+        assert!(plan.plan.files.contains(f), "{f} not planned");
+        assert!(sweep.deleted.contains(f), "{f} not deleted");
+        assert!(!exists(&db.store, f).await);
+    }
+    for f in &live {
+        assert!(exists(&db.store, f).await, "live {f} deleted");
+    }
+    assert_eq!(segment_objects(&db.store).await, under_segments(&live));
+    assert_exactly_once(&db.store, &[&b0, &b1, &b2, &b3]).await;
+    let uris: Vec<String> = (0..4).map(|i| uri_of("seg", i)).collect();
+    assert_reads(&fresh_engine(&db), &uris, None).await;
+    assert_verified(&db.store).await;
+}
+
+/// A verified version state `[from, to)` asserted on `asserted`.
+fn vst(from: &str, to: Option<&str>, asserted: &str) -> Value {
+    let mut s = json!({"valid_from": from, "lifecycle": "verified", "tier": "machine",
+                       "asserted_at": asserted});
+    if let Some(t) = to {
+        s["valid_to"] = json!(t);
+    }
+    json!({ "state": s })
+}
+
+/// An approved section version with one passage.
+fn sec(b: B, r: &str, node: &str, text: &str, state: Value) -> B {
+    b.vp(r, node, text, state).approve("version", r)
+}
+
+/// Lookups of `uris` at several valid-time days and assertion cutoffs.
+async fn tt_fingerprint(engine: &QueryEngine, uris: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for as_of in ["2001-06-01", "2004-06-01", "2006-06-01", "2015-06-01"] {
+        for cutoff in [Value::Null, json!("2003-01-01"), json!("2010-01-01")] {
+            let lk: LookupRequest = serde_json::from_value(json!({
+                "uris": uris, "as_of": as_of, "assertion_cutoff": cutoff,
+                "lifecycle": any_life()
+            }))
+            .unwrap();
+            let r = engine.lookup(&reader(&[]), &lk).await.unwrap();
+            let per: Vec<(String, Vec<u64>)> = r
+                .results
+                .iter()
+                .flatten()
+                .map(|x| {
+                    (
+                        x.node.uri.clone(),
+                        x.versions.iter().map(|v| v.version_id().get()).collect(),
+                    )
+                })
+                .collect();
+            out.push(format!("{as_of} {cutoff}: {per:?}"));
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_mid_compaction_keeps_the_head_and_recovers() {
+    let (db, faults) = fault_db(TT).await;
+    let mut b = B::new();
+    for i in 0..6 {
+        let n = format!("/n/{i}");
+        b = sec(
+            b.node(&n, "section", json!({})),
+            &format!("o{i}"),
+            &n,
+            &format!("Original rule {i}."),
+            vst("2000-01-01", None, "1999-06-01"),
+        );
+    }
+    let o1 = db.ok(&b).await;
+    db.ok(&sec(
+        B::new(),
+        "a0",
+        "/n/0",
+        "Amended rule 0.",
+        vst("2004-01-01", None, "2005-01-01"),
+    ))
+    .await;
+    db.ok(&B::new().correct(
+        "version",
+        vid(&o1, "o2").get(),
+        json!({"valid_to": "2008-01-01"}),
+        "repealed in 2008",
+    ))
+    .await;
+    db.ok(&sec(
+        B::new(),
+        "a1",
+        "/n/1",
+        "Amended rule 1.",
+        vst("2003-01-01", None, "2002-06-01"),
+    ))
+    .await;
+    db.ok(&B::new().change("version", vid(&o1, "o3").get(), json!({"tier": "reviewed"})))
+        .await;
+    let uris: Vec<String> = (0..6).map(|i| format!("/n/{i}")).collect();
+    let before = db.head().await;
+    assert!(before.segments.len() >= 4);
+    assert!(
+        before.segments.iter().any(|s| s.patch.is_some()),
+        "older segments carry state patches"
+    );
+    let fp = tt_fingerprint(&fresh_engine(&db), &uris).await;
+    let segs_before = segment_objects(&db.store).await;
+    assert_verified(&db.store).await;
+
+    faults.add(
+        Rule::fail_before("compaction-manifest", &[Op::PutIfAbsent], "manifests/")
+            .payload("\"kind\":\"compaction\""),
+    );
+    let e = execute_compaction(&db.c, &compact_all(&before).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    assert_eq!(faults.fired_with("compaction-manifest").len(), 1);
+    let after = db.head().await;
+    assert_eq!(after.tx, before.tx, "the head did not move");
+    assert_eq!(after.segments, before.segments);
+    let aborted: BTreeSet<String> = segment_objects(&db.store)
+        .await
+        .difference(&segs_before)
+        .cloned()
+        .collect();
+    assert!(!aborted.is_empty(), "the merged output was written");
+    assert_eq!(tt_fingerprint(&fresh_engine(&db), &uris).await, fp);
+    assert_verified(&db.store).await;
+
+    faults.clear();
+    let out = execute_compaction(&db.c, &compact_all(&db.head().await).unwrap())
+        .await
+        .unwrap();
+    let post = db.head().await;
+    assert_eq!(post.tx, out.tx);
+    assert_eq!(post.segments.len(), 1);
+    let live = files_of(&post.segments);
+    assert!(aborted.is_disjoint(&live));
+    let (_, sweep) = run_gc(&db.store).await.unwrap();
+    for f in &aborted {
+        assert!(sweep.deleted.contains(f), "aborted {f} not deleted");
+    }
+    assert_eq!(segment_objects(&db.store).await, under_segments(&live));
+    assert_eq!(tt_fingerprint(&fresh_engine(&db), &uris).await, fp);
+    assert_verified(&db.store).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_mid_gc_leaves_live_data_and_a_rerun_finishes() {
+    let (db, faults) = fault_db(LEGAL).await;
+    let uris = rich_dataset(&db).await;
+    let fp = read_fingerprint(&fresh_engine(&db), &uris).await;
+    execute_compaction(&db.c, &compact_all(&db.head().await).unwrap())
+        .await
+        .unwrap();
+    let head = db.head().await;
+    let live = files_of(&head.segments);
+    let obsolete: BTreeSet<String> = segment_objects(&db.store)
+        .await
+        .difference(&live)
+        .cloned()
+        .collect();
+    assert!(obsolete.len() >= 4, "{obsolete:?}");
+
+    let now = TimestampUs::now();
+    let plan = gc_plan(&db.store, now).await.unwrap();
+    for f in &obsolete {
+        assert!(plan.plan.files.contains(f), "{f} not planned");
+    }
+    let half = obsolete.len() / 2;
+    faults.add(Rule::fail_before("gc-delete", &[Op::Delete], "segments/").skip(half));
+    let e = gc_sweep(&db.store, now, false).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    let fired = faults.fired_with("gc-delete");
+    assert_eq!(fired.len(), 1);
+    assert_eq!((fired[0].op, fired[0].mode), (Op::Delete, Mode::FailBefore));
+    assert!(obsolete.contains(fired[0].path.trim_start_matches("db/")));
+    let mut remaining = 0;
+    for f in &obsolete {
+        remaining += usize::from(exists(&db.store, f).await);
+    }
+    assert_eq!(remaining, obsolete.len() - half);
+    for f in &live {
+        assert!(exists(&db.store, f).await, "live {f} deleted");
+    }
+    assert_eq!(
+        db.store.list_gc_plans().await.unwrap().len(),
+        1,
+        "the plan survives the crash"
+    );
+    assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, fp);
+    assert_verified(&db.store).await;
+
+    faults.clear();
+    let r = gc_sweep(&db.store, TimestampUs::now(), false)
+        .await
+        .unwrap();
+    assert!(r.already_missing >= u64::try_from(half).unwrap());
+    assert_eq!(r.plans_completed, vec![plan.plan.tx]);
+    for f in &obsolete {
+        assert!(!exists(&db.store, f).await, "{f} left behind");
+    }
+    assert_eq!(segment_objects(&db.store).await, under_segments(&live));
+    assert!(db.store.list_gc_plans().await.unwrap().is_empty());
+    assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, fp);
+    assert_verified(&db.store).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_leases_hold_gc_until_released_or_expired() {
+    let (db, _faults) = fault_db(LEGAL).await;
+    for i in 0..3 {
+        db.ok(&node_batch("lease", i)).await;
+    }
+    let old = db.head().await;
+    let uris: Vec<String> = (0..3).map(|i| uri_of("lease", i)).collect();
+    let at_old = assert_reads(&fresh_engine(&db), &uris, Some(old.tx)).await;
+
+    let lm = LeaseManager::new(Arc::clone(&db.store), "reader-1", old.tx).unwrap();
+    let guard = lm.acquire_tx(old.tx).unwrap();
+    let store_t = lm.renew().await.unwrap();
+    db.store
+        .write_lease(&ReaderLease {
+            reader_id: "reader-2".into(),
+            tx_min: old.tx,
+            written_at: TimestampUs::now(),
+        })
+        .await
+        .unwrap();
+
+    execute_compaction(&db.c, &compact_all(&old).unwrap())
+        .await
+        .unwrap();
+    db.ok(&node_batch("lease", 3)).await;
+    let head = db.head().await;
+    let obsolete: BTreeSet<String> = files_of(&old.segments)
+        .difference(&files_of(&head.segments))
+        .cloned()
+        .collect();
+    assert!(!obsolete.is_empty());
+
+    let lv = compute_liveness(&db.store, store_t).await.unwrap();
+    assert_eq!(lv.floor, Some(old.tx));
+    let (plan, _) = run_gc_at(&db.store, store_t).await.unwrap();
+    for f in &obsolete {
+        assert!(!plan.plan.files.contains(f), "leased {f} planned");
+        assert!(exists(&db.store, f).await, "leased {f} deleted");
+    }
+    assert_eq!(
+        assert_reads(&fresh_engine(&db), &uris, Some(old.tx)).await,
+        at_old
+    );
+    check_exact_replay(&db.store, old.tx).await.unwrap();
+
+    drop(guard);
+    lm.release().await.unwrap();
+    let (plan, _) = run_gc(&db.store).await.unwrap();
+    for f in &obsolete {
+        assert!(!plan.plan.files.contains(f), "{f} planned under reader 2");
+        assert!(exists(&db.store, f).await);
+    }
+
+    let late = TimestampUs(TimestampUs::now().0 + 301 * SEC);
+    let (plan, sweep) = run_gc_at(&db.store, late).await.unwrap();
+    for f in &obsolete {
+        assert!(plan.plan.files.contains(f), "{f} not planned");
+        assert!(sweep.deleted.contains(f), "{f} not deleted");
+        assert!(!exists(&db.store, f).await);
+    }
+    assert!(sweep.deleted.contains(&"leases/reader-2.json".to_owned()));
+    assert!(db.store.read_lease("reader-2").await.unwrap().is_none());
+    let e = check_exact_replay(&db.store, old.tx).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::ReplayUnavailable);
+    let mut all = uris.clone();
+    all.push(uri_of("lease", 3));
+    assert_reads(&fresh_engine(&db), &all, None).await;
+    assert_verified(&db.store).await;
+}

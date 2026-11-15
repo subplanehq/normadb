@@ -1,0 +1,1251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:normadb:schema:v1:evidence-pack",
+  "title": "EvidencePack",
+  "description": "Response of POST /v1/db/{db}/query and /replay (spec 06 §8), serialised as RFC 8785 canonical JSON. result_sha256 is the SHA-256 of the pack without its result_sha256 member. Query responses with explain: true add an \"explain\" member and replay responses with expect_result_sha256 add \"match\"; both are outside result_sha256. Clients must ignore unknown members (spec 08 §11).",
+  "$defs": {
+    "lifecycle": {
+      "enum": [
+        "proposed",
+        "verified",
+        "rejected",
+        "retracted"
+      ]
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256."
+    },
+    "span": {
+      "type": "object",
+      "properties": {
+        "version_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit ID; SDKs must parse losslessly."
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version_id",
+        "byte_start",
+        "byte_len"
+      ]
+    },
+    "local_span": {
+      "type": "object",
+      "properties": {
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "byte_start",
+        "byte_len"
+      ]
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "locator": {
+          "type": "string"
+        },
+        "retrieved_at": {
+          "type": "integer",
+          "description": "Microseconds since the Unix epoch."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        },
+        "producer": {
+          "type": "string"
+        },
+        "producer_version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "uri",
+        "producer"
+      ]
+    },
+    "node": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "authority": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "redirected_from": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "uri",
+        "node_id",
+        "kind",
+        "scope",
+        "authority",
+        "redirected_from"
+      ]
+    },
+    "version": {
+      "type": "object",
+      "properties": {
+        "version_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit ID; SDKs must parse losslessly."
+        },
+        "variant": {
+          "type": "string"
+        },
+        "title": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_from": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "As asserted; null for DAY_MIN."
+        },
+        "valid_to": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "As asserted (not truncated by supersession); null for DAY_MAX."
+        },
+        "asserted_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assertion day; null when unknown."
+        },
+        "effective_from": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Start of the interval around as_of on which this is the effective version under the read context; null for DAY_MIN."
+        },
+        "effective_to": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "End (exclusive) of the interval around as_of on which this is the effective version under the read context; null for DAY_MAX."
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/lifecycle"
+        },
+        "tier": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "state_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 of the JCS form of the version's current state tuple (spec 08 §6.5), for expect_state_hash. Returned by lookup at the head; absent elsewhere."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version_id",
+        "variant",
+        "title",
+        "valid_from",
+        "valid_to",
+        "asserted_at",
+        "effective_from",
+        "effective_to",
+        "lifecycle",
+        "tier",
+        "flags",
+        "text_sha256",
+        "source"
+      ]
+    },
+    "scores": {
+      "type": "object",
+      "properties": {
+        "final": {
+          "type": "integer"
+        },
+        "base": {
+          "type": "integer"
+        },
+        "rrf": {
+          "type": "integer"
+        },
+        "channels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "rank": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "score": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "rank",
+              "score"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "final",
+        "base",
+        "rrf",
+        "channels"
+      ]
+    },
+    "excerpt": {
+      "type": "object",
+      "properties": {
+        "span": {
+          "$ref": "#/$defs/span"
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "span",
+        "text",
+        "truncated"
+      ]
+    },
+    "treatment": {
+      "type": "object",
+      "properties": {
+        "edge_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit ID; SDKs must parse losslessly."
+        },
+        "kind": {
+          "type": "string"
+        },
+        "category": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "severity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "valid_from": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_to": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null for DAY_MAX."
+        },
+        "asserted_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assertion day of the edge; null when unknown."
+        },
+        "end_asserted_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Day the edge's end became known; null when the end was part of the original assertion or the edge is open."
+        },
+        "from": {
+          "type": "object",
+          "properties": {
+            "uri": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "version_id": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "A 64-bit ID; SDKs must parse losslessly."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "uri",
+            "kind",
+            "version_id"
+          ]
+        },
+        "excerpt": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/excerpt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "edge_id",
+        "kind",
+        "category",
+        "severity",
+        "valid_from",
+        "valid_to",
+        "asserted_at",
+        "end_asserted_at",
+        "from",
+        "excerpt"
+      ]
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "node": {
+          "$ref": "#/$defs/node"
+        },
+        "version": {
+          "$ref": "#/$defs/version"
+        },
+        "passages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "span": {
+                "$ref": "#/$defs/local_span"
+              },
+              "text": {
+                "type": "string"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "seq",
+              "span",
+              "text",
+              "truncated"
+            ]
+          }
+        },
+        "scores": {
+          "$ref": "#/$defs/scores"
+        },
+        "verification_required": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "negative_treatment",
+              "reverify_needed",
+              "context_omitted"
+            ]
+          }
+        },
+        "treatment": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/treatment"
+          }
+        },
+        "closure": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "rule": {
+                "type": "string"
+              },
+              "ref": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "via": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "A 64-bit ID; SDKs must parse losslessly."
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "rule",
+              "ref",
+              "required",
+              "via"
+            ]
+          }
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "version_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              },
+              "variant": {
+                "type": "string"
+              },
+              "final": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "version_id",
+              "variant",
+              "final"
+            ]
+          }
+        },
+        "restricted_context_omitted": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true,
+      "required": [
+        "rank",
+        "node",
+        "version",
+        "passages",
+        "scores",
+        "verification_required",
+        "reasons",
+        "treatment",
+        "closure",
+        "variants",
+        "restricted_context_omitted"
+      ]
+    },
+    "attached": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "node": {
+          "$ref": "#/$defs/node"
+        },
+        "version": {
+          "$ref": "#/$defs/version"
+        },
+        "excerpt": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string"
+            },
+            "span": {
+              "$ref": "#/$defs/span"
+            },
+            "text": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "span",
+            "text",
+            "truncated"
+          ]
+        },
+        "treatment": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/treatment"
+          }
+        },
+        "verification_required": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "negative_treatment",
+              "reverify_needed",
+              "context_omitted"
+            ]
+          }
+        }
+      },
+      "additionalProperties": true,
+      "required": [
+        "ref",
+        "node",
+        "version",
+        "excerpt",
+        "verification_required",
+        "reasons"
+      ]
+    },
+    "explain": {
+      "type": "object",
+      "properties": {
+        "segments_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "segments_pruned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible_versions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible_passages": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "candidates_per_channel": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "lists_probed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "graph_entries_read": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hint_pruned_nodes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "scan_version": {
+      "type": "object",
+      "properties": {
+        "version_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit ID; SDKs must parse losslessly."
+        },
+        "node_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The version's own node, before redirects."
+        },
+        "variant": {
+          "type": "string"
+        },
+        "title": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_from": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "As asserted; null for DAY_MIN."
+        },
+        "valid_to": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "As asserted (not truncated by supersession); null for DAY_MAX."
+        },
+        "asserted_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assertion day; null when unknown."
+        },
+        "effective": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "to": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "from",
+              "to"
+            ]
+          },
+          "description": "The maximal intervals on which the version is unsuperseded under (T, A)."
+        },
+        "superseded": {
+          "type": "boolean",
+          "description": "Effective on no day of the window (only with include_superseded)."
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/lifecycle"
+        },
+        "tier": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version_id",
+        "node_id",
+        "variant",
+        "title",
+        "valid_from",
+        "valid_to",
+        "asserted_at",
+        "effective",
+        "superseded",
+        "lifecycle",
+        "tier",
+        "flags",
+        "text_sha256",
+        "source"
+      ]
+    },
+    "scan_row": {
+      "type": "object",
+      "properties": {
+        "node": {
+          "$ref": "#/$defs/node"
+        },
+        "version": {
+          "$ref": "#/$defs/scan_version"
+        },
+        "text": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "text",
+            "truncated"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "version"
+      ]
+    },
+    "scan_response": {
+      "type": "object",
+      "properties": {
+        "normadb": {
+          "const": "0.1"
+        },
+        "context": {
+          "$ref": "#/properties/context"
+        },
+        "request_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        },
+        "replay": {
+          "$ref": "#/properties/replay"
+        },
+        "mode": {
+          "enum": [
+            "in_force",
+            "timeline"
+          ]
+        },
+        "order": {
+          "enum": [
+            "valid_from_asc",
+            "valid_from_desc"
+          ]
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scan_row"
+          }
+        },
+        "total_count": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_cursor": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "budget": {
+          "$ref": "#/properties/budget"
+        },
+        "result_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "normadb",
+        "context",
+        "request_sha256",
+        "replay",
+        "mode",
+        "order",
+        "rows",
+        "total_count",
+        "next_cursor",
+        "budget",
+        "result_sha256"
+      ],
+      "description": "Response of POST /scan (spec 08 §5.5)."
+    }
+  },
+  "type": "object",
+  "properties": {
+    "normadb": {
+      "const": "0.1"
+    },
+    "context": {
+      "type": "object",
+      "properties": {
+        "db_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A commit number."
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        },
+        "pack": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Lowercase hex SHA-256."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "version",
+            "sha256"
+          ]
+        },
+        "as_of": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "ISO 8601 date."
+        },
+        "assertion_cutoff": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The resolved assertion cutoff; null when unbounded."
+        },
+        "lifecycle": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lifecycle"
+          }
+        },
+        "min_tier": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 of the caller's sorted labels joined by line feeds."
+        },
+        "overlay": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+              "description": "A ULID."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": true,
+      "required": [
+        "db_id",
+        "tx",
+        "manifest_sha256",
+        "pack",
+        "as_of",
+        "assertion_cutoff",
+        "lifecycle",
+        "min_tier",
+        "labels_sha256",
+        "overlay"
+      ]
+    },
+    "request_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256."
+    },
+    "replay": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "enum": [
+            "exact",
+            "reconstructed",
+            "overlay"
+          ]
+        },
+        "token": {
+          "type": "string",
+          "description": "base64url of the canonical JSON of {db_id, tx, manifest_sha256, request_sha256, labels_sha256}."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "level",
+        "token"
+      ]
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/item"
+      }
+    },
+    "attached": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/attached"
+      }
+    },
+    "omitted": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "rank": {
+                "type": "integer"
+              },
+              "uri": {
+                "type": "string"
+              },
+              "node_id": {
+                "type": "integer"
+              },
+              "version_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              },
+              "scores": {
+                "$ref": "#/$defs/scores"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "rank",
+              "uri",
+              "node_id",
+              "version_id",
+              "scores"
+            ]
+          }
+        },
+        "closure": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "rank": {
+                "type": "integer"
+              },
+              "rule": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "uri": {
+                "type": "string"
+              },
+              "node_id": {
+                "type": "integer"
+              },
+              "version_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "rank",
+              "rule",
+              "required",
+              "uri",
+              "node_id",
+              "version_id",
+              "reason"
+            ]
+          }
+        },
+        "undated_versions": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Stage 1 candidate versions excluded under a bounded assertion_cutoff because their asserted_at is unknown, counted after fixed filters, as_of, lifecycle, tier, ACL and !void. 0 when the cutoff is unbounded."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "items",
+        "closure",
+        "undated_versions"
+      ]
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_bytes",
+        "used_bytes"
+      ]
+    },
+    "result_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256."
+    },
+    "explain": {
+      "$ref": "#/$defs/explain"
+    },
+    "match": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": true,
+  "required": [
+    "normadb",
+    "context",
+    "request_sha256",
+    "replay",
+    "items",
+    "attached",
+    "omitted",
+    "budget",
+    "result_sha256"
+  ]
+}

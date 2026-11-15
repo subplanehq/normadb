@@ -1,0 +1,1078 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:normadb:schema:v1:batch-input",
+  "title": "BatchInput",
+  "description": "Rows uploaded with PUT /v1/db/{db}/batches/{id}/records/{table} (spec 08 §6.2), as NDJSON (one row per line), an Arrow IPC stream or Parquet with the same field names. This schema describes one row per table under $defs; the top level is a whole staged batch (table name → rows). Unknown fields are rejected.",
+  "$defs": {
+    "item_ref": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "ref"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A 64-bit ID; SDKs must parse losslessly."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ]
+        }
+      ],
+      "description": "A batch-local {\"ref\": ...} or an existing {\"id\": ...}."
+    },
+    "target_id": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "version",
+            "edge",
+            "mention"
+          ]
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit ID; SDKs must parse losslessly."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "target_ref": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "version",
+                "edge",
+                "mention"
+              ]
+            },
+            "id": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A 64-bit ID; SDKs must parse losslessly."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "version",
+                "edge",
+                "mention"
+              ]
+            },
+            "ref": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "ref"
+          ]
+        }
+      ]
+    },
+    "span": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/item_ref"
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "byte_start",
+        "byte_len"
+      ]
+    },
+    "acl": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "Default {\"allow\": [\"public\"], \"deny\": []}."
+    },
+    "state": {
+      "type": "object",
+      "properties": {
+        "valid_from": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_to": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "asserted_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Assertion day: when the outside authority published, issued or filed it. null means unknown (the default; never derived). A pack may require it per kind (K8). Immutable except by a state change."
+        },
+        "lifecycle": {
+          "enum": [
+            "proposed",
+            "verified",
+            "rejected",
+            "retracted"
+          ],
+          "default": "proposed"
+        },
+        "tier": {
+          "type": "string"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "acl": {
+          "$ref": "#/$defs/acl"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tier"
+      ],
+      "description": "State of a new version."
+    },
+    "edge_state": {
+      "type": "object",
+      "properties": {
+        "valid_from": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_to": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "asserted_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Assertion day: when the outside authority published, issued or filed it. null means unknown (the default; never derived). A pack may require it per kind (K8). Immutable except by a state change."
+        },
+        "end_asserted_at": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Day the edge's end became known; null when the end was part of the original assertion or the edge is open. K14: null when valid_to is null (DAY_MAX), and not before asserted_at when both are known. Lets a historically ended edge be ingested in one batch."
+        },
+        "lifecycle": {
+          "enum": [
+            "proposed",
+            "verified",
+            "rejected",
+            "retracted"
+          ],
+          "default": "proposed"
+        },
+        "tier": {
+          "type": "string"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "acl": {
+          "$ref": "#/$defs/acl"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tier"
+      ],
+      "description": "State of a new edge: the version state plus end_asserted_at."
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "locator": {
+          "type": "string"
+        },
+        "retrieved_at": {
+          "type": "integer",
+          "description": "Microseconds since the Unix epoch."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        },
+        "producer": {
+          "type": "string"
+        },
+        "producer_version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "uri",
+        "producer"
+      ]
+    },
+    "lifecycle": {
+      "enum": [
+        "proposed",
+        "verified",
+        "rejected",
+        "retracted"
+      ]
+    },
+    "open_batch": {
+      "type": "object",
+      "properties": {
+        "batch_id": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "A ULID."
+        },
+        "producer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "producer_version": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "producer"
+      ],
+      "description": "Body of POST /batches."
+    },
+    "nodes": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "uri",
+        "kind"
+      ]
+    },
+    "versions": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string",
+          "description": "Node URI."
+        },
+        "variant": {
+          "type": "string"
+        },
+        "title": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string",
+          "description": "Version text. Must be empty (or absent) for a void version (K15); the pack's text = \"required\" and K12 do not apply to void versions."
+        },
+        "void": {
+          "type": "boolean",
+          "default": false,
+          "description": "Immutable. true records that the version key has no content over the valid interval (repeal, annulment, suspension). A void version has empty text and no passages, vectors or evidence (K15), joins the resolution set and supersedes earlier versions, but is never eligible. Allowed only for node kinds with supersession = true."
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/span"
+          },
+          "description": "Evidence spans; must be empty for a void version (K15)."
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "source",
+        "state"
+      ]
+    },
+    "passages": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/item_ref"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vectors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "seq",
+        "byte_start",
+        "byte_len"
+      ],
+      "description": "A passage of a version. Not allowed for a void version, which has no passages and no vectors (K15)."
+    },
+    "edges": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "src": {
+          "type": "string"
+        },
+        "dst": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dst_mention": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/item_ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "severity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "evidence": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_span": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "state": {
+          "$ref": "#/$defs/edge_state"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "src",
+        "source",
+        "state"
+      ]
+    },
+    "mentions": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "version": {
+          "$ref": "#/$defs/item_ref"
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "surface": {
+          "type": "string"
+        },
+        "expected_kind": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "resolution": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "node": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "confidence": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "lifecycle": {
+                  "enum": [
+                    "proposed",
+                    "verified",
+                    "rejected",
+                    "retracted"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "byte_start",
+        "byte_len",
+        "surface",
+        "source"
+      ]
+    },
+    "state_changes": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target_id"
+        },
+        "set": {
+          "type": "object",
+          "properties": {
+            "valid_from": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "description": "ISO 8601 date."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "valid_to": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "description": "ISO 8601 date."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "asserted_at": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "description": "ISO 8601 date."
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sets the assertion day (null clears it to unknown). On an item whose previous asserted_at is known, requires a correction note (K13). Checked against the pack's assertion = \"required\" rule (K8)."
+            },
+            "end_asserted_at": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "description": "ISO 8601 date."
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Edges only. Day the edge's end became known; subject to K14. On a dated edge, changing it requires a correction note (K13), except when closing an open edge once with valid_to and end_asserted_at together while valid_from and asserted_at are unchanged."
+            },
+            "lifecycle": {
+              "enum": [
+                "proposed",
+                "verified",
+                "rejected",
+                "retracted"
+              ]
+            },
+            "tier": {
+              "type": "string"
+            },
+            "acl": {
+              "$ref": "#/$defs/acl"
+            },
+            "flags_set": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "flags_clear": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "correction": {
+          "type": "string",
+          "description": "Correction note, stored on the canonical state row. K13: on an item whose previous asserted_at is known, changing valid_from, valid_to, asserted_at or end_asserted_at requires a non-empty note (skipped on rollback). A change carrying a note is logged with op = correct."
+        },
+        "expect_tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A commit number."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "set"
+      ]
+    },
+    "reviews": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target_ref"
+        },
+        "verdict": {
+          "enum": [
+            "approve",
+            "reject"
+          ]
+        },
+        "tier": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "verdict"
+      ]
+    },
+    "resolutions": {
+      "type": "object",
+      "properties": {
+        "mention": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit ID; SDKs must parse losslessly."
+        },
+        "node": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confidence": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lifecycle": {
+          "oneOf": [
+            {
+              "enum": [
+                "proposed",
+                "verified",
+                "rejected",
+                "retracted"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mention",
+        "node"
+      ]
+    },
+    "redirects": {
+      "type": "object",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "to": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "to"
+      ]
+    },
+    "erasures": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target_id"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "immediate": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "reason"
+      ]
+    },
+    "batch_status": {
+      "type": "object",
+      "properties": {
+        "batch_id": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "A ULID."
+        },
+        "state": {
+          "enum": [
+            "open",
+            "queued",
+            "building",
+            "committing",
+            "committed",
+            "rejected"
+          ]
+        },
+        "tx": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A commit number."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        },
+        "assigned": {
+          "type": "object",
+          "properties": {
+            "nodes": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              }
+            },
+            "versions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              }
+            },
+            "edges": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              }
+            },
+            "mentions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "triggered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "oneOf": [
+            {
+              "$ref": "urn:normadb:schema:v1:error#/$defs/body"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "overlay_ready": {
+          "type": "boolean"
+        },
+        "base_tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A commit number."
+        }
+      },
+      "additionalProperties": true,
+      "required": [
+        "batch_id",
+        "state",
+        "tx",
+        "assigned",
+        "triggered",
+        "error"
+      ],
+      "description": "Response of POST /commit (202), POST /build and GET /batches/{id} (spec 08 §6.1)."
+    }
+  },
+  "type": "object",
+  "properties": {
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nodes"
+      }
+    },
+    "versions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/versions"
+      }
+    },
+    "passages": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/passages"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edges"
+      }
+    },
+    "mentions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/mentions"
+      }
+    },
+    "state_changes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/state_changes"
+      }
+    },
+    "reviews": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/reviews"
+      }
+    },
+    "resolutions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/resolutions"
+      }
+    },
+    "redirects": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/redirects"
+      }
+    },
+    "erasures": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/erasures"
+      }
+    }
+  },
+  "additionalProperties": false
+}

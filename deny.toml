@@ -1,0 +1,35 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unsound = "all"
+unused-ignored-advisory = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.39.4 quadratic duplicate-attribute check; pulled only by object_store 0.13.2 (aws feature), which parses XML solely from the operator-configured S3 endpoint, never from API clients; cleared by quick-xml 0.41, which needs an object_store release that also fits rust-version 1.85" },
+  { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.39.4 NsReader namespace allocation; object_store 0.13.2 never constructs an NsReader and reads XML only from the operator-configured S3 endpoint; cleared by quick-xml 0.41 through an object_store bump" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is unmaintained, with no patched release; required by arrow 59, parquet 59 and object_store 0.13 and named directly by normadb-types, commit, query, maint, normad and the store tests; cleared by moving to jiff or time once arrow and object_store do" },
+]
+
+[licenses]
+unused-allowed-license = "deny"
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+unknown-git = "deny"
+allow-git = []

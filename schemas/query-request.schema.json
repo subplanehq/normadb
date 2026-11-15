@@ -1,0 +1,823 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:normadb:schema:v1:query-request",
+  "title": "QueryRequest",
+  "description": "Body of POST /v1/db/{db}/query (spec 06 §2). Unknown fields are rejected with invalid_request.",
+  "$defs": {
+    "lifecycle": {
+      "enum": [
+        "proposed",
+        "verified",
+        "rejected",
+        "retracted"
+      ]
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256."
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "ISO 8601 date."
+    },
+    "query": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "Enables the lexical channel."
+        },
+        "lang": {
+          "type": "string"
+        },
+        "vectors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "description": "One entry per vector space."
+        }
+      },
+      "additionalProperties": false
+    },
+    "filter": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "facets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclude_flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "retrieval": {
+      "type": "object",
+      "properties": {
+        "top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 10
+        },
+        "candidates": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "default": 200
+        },
+        "vector_mode": {
+          "enum": [
+            "auto",
+            "exact"
+          ],
+          "default": "auto"
+        },
+        "nprobe": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "passages_per_version": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3
+        },
+        "collapse_variants": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "closure": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "profile": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "profile"
+          ]
+        }
+      ],
+      "description": "A profile name, {\"profile\": name}, or null for no closure."
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_per_token_milli": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4000
+        }
+      },
+      "additionalProperties": false
+    },
+    "lookup_request": {
+      "type": "object",
+      "properties": {
+        "tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Commit to read; default the head."
+        },
+        "as_of": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Validity date; default today (UTC)."
+        },
+        "assertion_cutoff": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assertion cutoff: only rows asserted on or before this day, and not superseded on as_of by a version asserted on or before it, are read. Absent or null means unbounded (the default); under a bounded cutoff, rows with unknown asserted_at are excluded. Absent and null hash identically in request_sha256.",
+          "default": null
+        },
+        "as_of_tx_time": {
+          "type": "integer",
+          "description": "Read the commit current at this time."
+        },
+        "lifecycle": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lifecycle"
+          },
+          "minItems": 1,
+          "description": "Default [\"verified\"]."
+        },
+        "min_tier": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "A subset of the caller's labels (spec 08 §3)."
+        },
+        "overlay": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "A built, uncommitted batch (spec 08 §7)."
+        },
+        "uris": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "node_ids": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "history": {
+          "type": "boolean"
+        },
+        "include_text": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Body of POST /lookup (spec 08 §5.2)."
+    },
+    "text_request": {
+      "type": "object",
+      "properties": {
+        "tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Commit to read; default the head."
+        },
+        "as_of": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Validity date; default today (UTC)."
+        },
+        "assertion_cutoff": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assertion cutoff: only rows asserted on or before this day, and not superseded on as_of by a version asserted on or before it, are read. Absent or null means unbounded (the default); under a bounded cutoff, rows with unknown asserted_at are excluded. Absent and null hash identically in request_sha256.",
+          "default": null
+        },
+        "as_of_tx_time": {
+          "type": "integer",
+          "description": "Read the commit current at this time."
+        },
+        "lifecycle": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lifecycle"
+          },
+          "minItems": 1,
+          "description": "Default [\"verified\"]."
+        },
+        "min_tier": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "A subset of the caller's labels (spec 08 §3)."
+        },
+        "overlay": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "A built, uncommitted batch (spec 08 §7)."
+        },
+        "spans": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "version_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "A 64-bit ID; SDKs must parse losslessly."
+              },
+              "byte_start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "byte_len": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "version_id",
+              "byte_start",
+              "byte_len"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "spans"
+      ],
+      "description": "Body of POST /text (spec 08 §5.3)."
+    },
+    "traverse_request": {
+      "type": "object",
+      "properties": {
+        "tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Commit to read; default the head."
+        },
+        "as_of": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Validity date; default today (UTC)."
+        },
+        "assertion_cutoff": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assertion cutoff: only rows asserted on or before this day, and not superseded on as_of by a version asserted on or before it, are read. Absent or null means unbounded (the default); under a bounded cutoff, rows with unknown asserted_at are excluded. Absent and null hash identically in request_sha256.",
+          "default": null
+        },
+        "as_of_tx_time": {
+          "type": "integer",
+          "description": "Read the commit current at this time."
+        },
+        "lifecycle": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lifecycle"
+          },
+          "minItems": 1,
+          "description": "Default [\"verified\"]."
+        },
+        "min_tier": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "A subset of the caller's labels (spec 08 §3)."
+        },
+        "overlay": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "A built, uncommitted batch (spec 08 §7)."
+        },
+        "node": {
+          "type": "string"
+        },
+        "direction": {
+          "enum": [
+            "in",
+            "out"
+          ]
+        },
+        "edge_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limit": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cursor": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "direction"
+      ],
+      "description": "Body of POST /traverse (spec 08 §5.3)."
+    },
+    "scan_request": {
+      "type": "object",
+      "properties": {
+        "tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Commit to read; default the head."
+        },
+        "as_of": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Validity date; default today (UTC)."
+        },
+        "assertion_cutoff": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+              "description": "ISO 8601 date."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assertion cutoff: only rows asserted on or before this day, and not superseded on as_of by a version asserted on or before it, are read. Absent or null means unbounded (the default); under a bounded cutoff, rows with unknown asserted_at are excluded. Absent and null hash identically in request_sha256.",
+          "default": null
+        },
+        "as_of_tx_time": {
+          "type": "integer",
+          "description": "Read the commit current at this time."
+        },
+        "lifecycle": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lifecycle"
+          },
+          "minItems": 1,
+          "description": "Default [\"verified\"]."
+        },
+        "min_tier": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "A subset of the caller's labels (spec 08 §3)."
+        },
+        "overlay": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "A built, uncommitted batch (spec 08 §7)."
+        },
+        "mode": {
+          "enum": [
+            "in_force",
+            "timeline"
+          ],
+          "default": "in_force",
+          "description": "in_force: the versions eligible on as_of (the Stage 1 set). timeline: the versions eligible on at least one day of window."
+        },
+        "window": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/date"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Inclusive start; absent or null is unbounded."
+                },
+                "to": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/date"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Exclusive end; absent or null is unbounded."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Timeline only: the half-open day window [from, to); from must be before to."
+        },
+        "valid_from": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "gte": {
+                  "$ref": "#/$defs/date"
+                },
+                "gt": {
+                  "$ref": "#/$defs/date"
+                },
+                "lte": {
+                  "$ref": "#/$defs/date"
+                },
+                "lt": {
+                  "$ref": "#/$defs/date"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bounds on each version's valid_from; gte and gt (and lte and lt) are exclusive of each other."
+        },
+        "include_superseded": {
+          "type": "boolean",
+          "default": false,
+          "description": "Timeline only: also return versions superseded on every day of the window, flagged superseded."
+        },
+        "order": {
+          "enum": [
+            "valid_from_asc",
+            "valid_from_desc"
+          ],
+          "default": "valid_from_asc",
+          "description": "By (valid_from, node_id, version_id)."
+        },
+        "filter": {
+          "$ref": "#/$defs/filter"
+        },
+        "page": {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default 100."
+            },
+            "cursor": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_cursor of the previous page."
+            }
+          },
+          "additionalProperties": false
+        },
+        "count": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return total_count, the exact number of matching rows."
+        },
+        "text": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "max_bytes_per_row": {
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65536
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Default 4096."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Return a text prefix per row, cut on a character boundary."
+        },
+        "budget": {
+          "type": "object",
+          "properties": {
+            "max_bytes": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Most bytes of canonical row JSON per page; default 4194304. A page always holds at least one row."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "description": "Body of POST /scan (spec 08 §5.5)."
+    },
+    "replay_request": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "$ref": "#"
+        },
+        "token": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "expect_result_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "request",
+        "token"
+      ],
+      "description": "Body of POST /replay (spec 08 §5.4)."
+    }
+  },
+  "type": "object",
+  "properties": {
+    "tx": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Commit to read; default the head."
+    },
+    "as_of": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "Validity date; default today (UTC)."
+    },
+    "assertion_cutoff": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "ISO 8601 date."
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Assertion cutoff: only rows asserted on or before this day, and not superseded on as_of by a version asserted on or before it, are read. Absent or null means unbounded (the default); under a bounded cutoff, rows with unknown asserted_at are excluded. Absent and null hash identically in request_sha256.",
+      "default": null
+    },
+    "as_of_tx_time": {
+      "type": "integer",
+      "description": "Read the commit current at this time."
+    },
+    "lifecycle": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lifecycle"
+      },
+      "minItems": 1,
+      "description": "Default [\"verified\"]."
+    },
+    "min_tier": {
+      "type": "string"
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "description": "A subset of the caller's labels (spec 08 §3)."
+    },
+    "overlay": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+      "description": "A built, uncommitted batch (spec 08 §7)."
+    },
+    "query": {
+      "$ref": "#/$defs/query"
+    },
+    "filter": {
+      "$ref": "#/$defs/filter"
+    },
+    "retrieval": {
+      "$ref": "#/$defs/retrieval"
+    },
+    "closure": {
+      "$ref": "#/$defs/closure"
+    },
+    "budget": {
+      "$ref": "#/$defs/budget"
+    },
+    "explain": {
+      "type": "boolean",
+      "default": false,
+      "description": "Adds an explain report outside result_sha256."
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "query"
+  ],
+  "examples": [
+    {
+      "as_of": "2024-03-01",
+      "lifecycle": [
+        "verified"
+      ],
+      "min_tier": "reviewed",
+      "query": {
+        "text": "termination without notice",
+        "lang": "en"
+      },
+      "filter": {
+        "scope": [
+          "us/ny"
+        ],
+        "kinds": [
+          "statute_section"
+        ]
+      },
+      "retrieval": {
+        "top_k": 10
+      },
+      "closure": {
+        "profile": "default"
+      },
+      "budget": {
+        "max_bytes": 24000
+      }
+    }
+  ]
+}

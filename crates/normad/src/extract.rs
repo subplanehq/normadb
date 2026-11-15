@@ -1,0 +1,169 @@
+//! Request handling helpers: strict JSON bodies (unknown fields are
+//! `invalid_request`, spec 08 §1) and the access checks every `/v1/db/{db}`
+//! endpoint performs.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axum::http::HeaderMap;
+use normadb_types::{ErrorCode, Identity, Permission};
+use serde::de::DeserializeOwned;
+
+use crate::auth::may_use_database;
+use crate::config::Role;
+use crate::error::ApiError;
+use crate::state::{AppState, DbHandle};
+
+/// Parses a JSON body into `T`. Every request DTO denies unknown fields,
+/// so an unknown field is `invalid_request`.
+///
+/// # Errors
+///
+/// `invalid_request` on malformed JSON, a type mismatch or an unknown field.
+pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes).map_err(|e| ApiError::invalid(format!("invalid JSON body: {e}")))
+}
+
+/// Which role an endpoint needs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// A read endpoint, served by `query`.
+    Query,
+    /// A write or admin endpoint, served by `committer`.
+    Committer,
+}
+
+/// An authenticated caller allowed to use one database.
+#[derive(Debug)]
+pub struct DbCtx {
+    /// The verified identity scoped to the database: its `permissions` and
+    /// `labels` are those it holds on this database
+    /// ([`Identity::permissions_for`], [`Identity::labels_for`]).
+    pub identity: Identity,
+    /// The database.
+    pub db: Arc<DbHandle>,
+}
+
+impl DbCtx {
+    /// Wraps an error with the commit last observed for the database.
+    #[must_use]
+    pub fn err(&self, e: impl Into<ApiError>) -> ApiError {
+        e.into().with_tx(self.db.last_tx())
+    }
+}
+
+/// Checks the role a request needs.
+///
+/// # Errors
+///
+/// `not_committer` (421) for a write on a process without `committer`;
+/// `unavailable` (503) for a read on a process without `query`.
+pub fn check_role(state: &AppState, need: Need) -> Result<(), ApiError> {
+    match need {
+        Need::Query if !state.has_role(Role::Query) => Err(ApiError::new(
+            ErrorCode::Unavailable,
+            "this process does not hold the query role",
+        )),
+        Need::Committer if !state.has_role(Role::Committer) => Err(ApiError::new(
+            ErrorCode::NotCommitter,
+            "this process does not hold the committer role",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The `forbidden` error of a caller holding none of `perms`.
+#[cold]
+#[inline(never)]
+pub(crate) fn lacks_permission(identity: &Identity, perms: &[Permission]) -> ApiError {
+    let names: Vec<String> = perms
+        .iter()
+        .map(|p| {
+            serde_json::to_value(p)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
+        .collect();
+    ApiError::forbidden(format!(
+        "{} lacks the {} permission",
+        identity.principal,
+        names.join(" or ")
+    ))
+}
+
+/// The `forbidden` error of a caller without a grant on `db`.
+#[cold]
+#[inline(never)]
+pub(crate) fn not_granted(identity: &Identity, db: &str) -> ApiError {
+    ApiError::forbidden(format!(
+        "{} may not use database {db:?}",
+        identity.principal
+    ))
+}
+
+/// Whether `held` contains any of `perms`.
+#[must_use]
+#[inline]
+pub(crate) fn holds_any(held: &BTreeSet<Permission>, perms: &[Permission]) -> bool {
+    perms.iter().any(|p| held.contains(p))
+}
+
+/// `identity` scoped to database `db`: its `permissions` become `held` (the
+/// permissions it holds on `db`) and its `labels` the labels it holds on
+/// `db`.
+///
+/// # Errors
+///
+/// `invalid_request` when the scoped labels exceed the label limit.
+pub fn scope_identity(
+    mut identity: Identity,
+    db: &str,
+    held: BTreeSet<Permission>,
+) -> Result<Identity, ApiError> {
+    identity.labels = identity.labels_for(db)?;
+    identity.permissions = held;
+    Ok(identity)
+}
+
+/// Authenticates the caller, checks its grant on `db` (before any store
+/// probe, so a caller without one never makes `normad` look a database
+/// up), resolves `db` (reopening an evicted handle or opening one under
+/// `db_root`) and checks the permission held on `db` (any of `perms`) and
+/// the role. The returned identity is scoped to `db`.
+///
+/// Order: `unauthenticated` → `forbidden` (database not granted) →
+/// `not_found` (database not served) → `forbidden` (permission) → role.
+///
+/// # Errors
+///
+/// As above; store errors opening the database.
+pub async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    db: &str,
+    perms: &[Permission],
+    need: Need,
+) -> Result<DbCtx, ApiError> {
+    let identity = state.verifier.verify_headers(headers)?;
+    if !may_use_database(&identity, db) {
+        return Err(not_granted(&identity, db));
+    }
+    let handle = state
+        .open_database(db)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("unknown database {db:?}")))?;
+    let held = identity.permissions_for(db);
+    if !holds_any(&held, perms) {
+        return Err(lacks_permission(&identity, perms).with_tx(handle.last_tx()));
+    }
+    check_role(state, need).map_err(|e| e.with_tx(handle.last_tx()))?;
+    if need == Need::Committer {
+        state.make_room_for_committer(&handle);
+    }
+    let identity = scope_identity(identity, db, held).map_err(|e| e.with_tx(handle.last_tx()))?;
+    Ok(DbCtx {
+        identity,
+        db: handle,
+    })
+}

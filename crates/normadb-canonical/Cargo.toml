@@ -1,0 +1,24 @@
+[package]
+name = "normadb-canonical"
+description = "Canonical Arrow schemas, the table-format interface and the Parquet backend."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+normadb-types.workspace = true
+normadb-arith.workspace = true
+arrow.workspace = true
+bytes.workspace = true
+parquet.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

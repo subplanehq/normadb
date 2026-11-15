@@ -1,0 +1,781 @@
+//! End-to-end tests of the interactive editorial API (spec 08 §6.3–§6.6):
+//! synchronous mutations through the write-ahead log, optimistic
+//! concurrency, idempotency, the upgraded reviews and erase endpoints and
+//! WIP drafts.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+
+mod common;
+
+use common::schema::Schemas;
+use common::*;
+use normadb_types::{Permission, VersionId};
+use serde_json::{json, Value};
+
+const ANY: [&str; 2] = ["proposed", "verified"];
+const EVERY: [&str; 4] = ["proposed", "verified", "rejected", "retracted"];
+const GUIDE: &str = "/us/ny/dol/guidance-7";
+
+fn vector(seed: f32) -> Vec<f32> {
+    let raw: Vec<f32> = (0..1024u16)
+        .map(|i| (f32::from(i) * 0.37 + seed).sin())
+        .collect();
+    let norm = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
+    raw.iter().map(|x| x / norm).collect()
+}
+
+fn version(r: &str, node: &str, text: &str, from: &str, asserted: &str) -> Value {
+    json!({"ref": r, "node": node, "variant": "en", "text": text,
+           "source": source(&format!("https://example.org{node}")),
+           "state": {"valid_from": from, "asserted_at": asserted, "tier": "machine"}})
+}
+
+fn guidance_node(uri: &str) -> Value {
+    json!({"uri": uri, "kind": "guidance", "scope": "us/ny"})
+}
+
+fn tokens() -> Vec<normad::StaticTokenEntry> {
+    let mut t = standard_tokens();
+    t.push(token(
+        "editor-token",
+        "editor",
+        &["group:editors"],
+        &["law"],
+        &[Permission::Read, Permission::Write],
+    ));
+    t.push(token(
+        "intruder-token",
+        "intruder",
+        &[],
+        &["law"],
+        &[Permission::Read, Permission::Write],
+    ));
+    t
+}
+
+async fn head_tx(c: &Client) -> u64 {
+    c.as_("alice-token").get("/v1/db/law/head").await.ok(200)["tx"]
+        .as_u64()
+        .unwrap()
+}
+
+async fn lookup(c: &Client, uri: &str, lifecycle: &[&str]) -> Value {
+    c.as_("alice-token")
+        .post(
+            "/v1/db/law/lookup",
+            &json!({"as_of": "2024-06-01", "uris": [uri], "lifecycle": lifecycle}),
+        )
+        .await
+        .ok(200)["results"][0]
+        .clone()
+}
+
+async fn changes_at(c: &Client, tx: u64) -> Vec<Value> {
+    let r = c
+        .as_("alice-token")
+        .get(&format!("/v1/db/law/changes?from_tx={}&limit=1000", tx - 1))
+        .await
+        .ok(200);
+    r["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["tx"] == tx)
+        .cloned()
+        .collect()
+}
+
+#[track_caller]
+fn hash_of(out: &Value, id: u64) -> String {
+    let h = out["state_hashes"]["versions"][id.to_string()].as_str();
+    assert!(h.is_some(), "no state hash for {id}: {out}");
+    let h = h.unwrap().to_owned();
+    assert_eq!(h.len(), 64, "{out}");
+    h
+}
+
+#[track_caller]
+fn check_outcome(r: &Resp) -> Value {
+    let out = r.ok(200);
+    assert_eq!(r.tx(), out["tx"].as_u64().unwrap(), "{out}");
+    for k in [
+        "manifest_sha256",
+        "batch_id",
+        "idempotent_replay",
+        "assigned",
+        "state_hashes",
+        "triggered",
+    ] {
+        assert!(out.get(k).is_some(), "missing {k}: {out}");
+    }
+    Schemas::load().check_ptr("mutate-request", "/$defs/outcome", &out);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn synchronous_mutations_are_visible_at_once() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    let reader = anon.as_("reader-token");
+    create_legal(&anon, "law", None).await;
+    let before = head_tx(&anon).await;
+
+    let v = vector(1.0);
+    let body = json!({
+        "nodes": [tnode(TS1)],
+        "versions": [{
+            "ref": "v1", "node": TS1, "variant": "en", "text": T_ORIG,
+            "source": source("https://example.org/s201"),
+            "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01", "tier": "machine"},
+            "passages": [{"vectors": {"default": v}}]
+        }]
+    });
+    Schemas::load().check("mutate-request", &body);
+    let r = writer.post("/v1/db/law/mutate", &body).await;
+    let out = check_outcome(&r);
+    let tx = out["tx"].as_u64().unwrap();
+    assert!(tx > before);
+    assert_eq!(out["idempotent_replay"], false);
+    let v1 = out["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let h1 = hash_of(&out, v1);
+    assert_eq!(head_tx(&anon).await, tx);
+
+    let q = json!({"query": {"text": "wages employers"}, "as_of": "2024-03-01",
+                   "lifecycle": ANY});
+    let pack = reader.post("/v1/db/law/query", &q).await.ok(200);
+    assert_eq!(item_ids(&pack), vec![v1], "{pack}");
+    let qv = json!({"query": {"vectors": {"default": v}}, "as_of": "2024-03-01",
+                    "lifecycle": ANY});
+    let pack = reader.post("/v1/db/law/query", &qv).await.ok(200);
+    assert_eq!(item_ids(&pack)[0], v1, "{pack}");
+
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["version_id"], v1, "{l}");
+    assert_eq!(l["versions"][0]["state_hash"], h1.as_str(), "{l}");
+    let scan = reader
+        .post(
+            "/v1/db/law/scan",
+            &json!({"as_of": "2024-03-01", "lifecycle": ANY, "count": true}),
+        )
+        .await
+        .ok(200);
+    assert_eq!(scan["total_count"], 1, "{scan}");
+    assert_eq!(scan["rows"][0]["version"]["version_id"], v1, "{scan}");
+    let rows = changes_at(&anon, tx).await;
+    assert!(
+        rows.iter()
+            .any(|row| row["op"] == "add" && row["entity"] == "version" && row["id"] == v1),
+        "{rows:?}"
+    );
+
+    let r = writer
+        .post(
+            "/v1/db/law/versions",
+            &json!({"node": tnode(TS2), "variant": "en", "text": T_OVERTIME,
+                    "source": source("https://example.org/s202"),
+                    "state": {"valid_from": "2021-01-01", "tier": "machine"},
+                    "passages": [{}]}),
+        )
+        .await;
+    let out = check_outcome(&r);
+    let v2 = out["version_id"].as_u64().unwrap();
+    assert_eq!(out["assigned"]["versions"]["version"], v2);
+    let l = lookup(&anon, TS2, &ANY).await;
+    assert_eq!(l["versions"][0]["version_id"], v2, "{l}");
+    let pack = reader
+        .post(
+            "/v1/db/law/query",
+            &json!({"query": {"text": "overtime"}, "as_of": "2024-03-01", "lifecycle": ANY}),
+        )
+        .await
+        .ok(200);
+    assert_eq!(item_ids(&pack), vec![v2], "{pack}");
+
+    let r = writer
+        .post(
+            "/v1/db/law/versions",
+            &json!({"node_uri": TS2, "node": tnode(TS2), "variant": "fr", "text": "x",
+                    "source": source("https://example.org/s202"),
+                    "state": {"valid_from": "2021-01-01", "tier": "machine"}}),
+        )
+        .await;
+    assert_eq!(r.code(), "invalid_request");
+
+    let r = writer
+        .post(
+            "/v1/db/law/mutate",
+            &json!({"versions": [{
+                "node": TS1, "variant": "es", "text": "Los empleadores pagan.",
+                "source": source("https://example.org/s201"),
+                "state": {"valid_from": "2020-01-01", "lifecycle": "verified", "tier": "machine"}}]}),
+        )
+        .await;
+    assert_eq!(r.code(), "forbidden");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_patches_preconditions_corrections_and_retraction() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    create_legal(&anon, "law", None).await;
+    let out = check_outcome(
+        &writer
+            .post(
+                "/v1/db/law/mutate",
+                &json!({"nodes": [tnode(TS1)],
+                        "versions": [version("v1", TS1, T_ORIG, "2020-01-01", "2019-12-01")],
+                        "passages": [tpassage("v1", T_ORIG)]}),
+            )
+            .await,
+    );
+    let v1 = out["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let created_tx = out["tx"].as_u64().unwrap();
+    let h0 = hash_of(&out, v1);
+    let path = format!("/v1/db/law/versions/{v1}/state");
+    let set = json!({"valid_from": "2019-06-01"});
+
+    let r = writer.patch(&path, &json!({"set": set})).await;
+    assert_eq!(r.code(), "invariant_violation", "{}", r.json());
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "K13");
+
+    let note = "start date mis-keyed from the gazette";
+    for stale in [
+        json!({"set": set, "correction": note, "expect_tx": created_tx - 1}),
+        json!({"set": set, "correction": note, "expect_state_hash": "0".repeat(64)}),
+        json!({"set": set, "correction": note, "expected_head_tx": created_tx - 1}),
+    ] {
+        let r = writer.patch(&path, &stale).await;
+        assert_eq!(r.status, 409, "{stale}: {}", r.json());
+        assert_eq!(r.code(), "conflict");
+    }
+    assert_eq!(head_tx(&anon).await, created_tx);
+
+    let body = json!({"set": set, "correction": note, "expect_tx": created_tx,
+                      "expect_state_hash": h0, "expected_head_tx": created_tx});
+    Schemas::load().check_ptr("mutate-request", "/$defs/state_patch", &body);
+    let out = check_outcome(&writer.patch(&path, &body).await);
+    let tx = out["tx"].as_u64().unwrap();
+    let h1 = hash_of(&out, v1);
+    assert_ne!(h0, h1);
+    let rows = changes_at(&anon, tx).await;
+    assert!(
+        rows.iter()
+            .any(|row| row["op"] == "correct" && row["id"] == v1),
+        "{rows:?}"
+    );
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["valid_from"], "2019-06-01", "{l}");
+    assert_eq!(l["versions"][0]["state_hash"], h1.as_str(), "{l}");
+
+    let r = writer
+        .patch(
+            &path,
+            &json!({"set": {"flags_set": ["translation"]}, "expect_state_hash": h0}),
+        )
+        .await;
+    assert_eq!(r.status, 409);
+
+    approve_all(&anon, "law", &[("version", v1)]).await;
+    let retract = format!("/v1/db/law/versions/{v1}/retract");
+    let why = "withdrawn by the publisher";
+    let body = json!({"note": why});
+    Schemas::load().check_ptr("mutate-request", "/$defs/retract", &body);
+    let out = check_outcome(&writer.post(&retract, &body).await);
+    let tx = out["tx"].as_u64().unwrap();
+    let rows = changes_at(&anon, tx).await;
+    assert!(
+        rows.iter()
+            .any(|row| row["op"] == "state" && row["id"] == v1),
+        "{rows:?}"
+    );
+    assert!(rows.iter().all(|row| row["op"] != "correct"), "{rows:?}");
+    let l = lookup(&anon, TS1, &["retracted"]).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "retracted", "{l}");
+    let db = server.state().database("law").unwrap();
+    let state = db.head_state().await.unwrap();
+    let row = state
+        .snapshot()
+        .version_state(VersionId::new(v1).unwrap())
+        .unwrap();
+    assert_eq!(row.state_note.as_deref(), Some(why));
+    assert!(row.correction.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idempotency_keys_replay_the_original_commit() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    create_legal(&anon, "law", None).await;
+    let body = json!({"nodes": [tnode(TS1)],
+                      "versions": [version("v1", TS1, T_ORIG, "2020-01-01", "2019-12-01")]});
+    let key = [("Idempotency-Key", "edit 42/a")];
+    let first = check_outcome(
+        &writer
+            .send_with("POST", "/v1/db/law/mutate", &body, &key)
+            .await,
+    );
+    assert_eq!(first["idempotent_replay"], false);
+    let head = head_tx(&anon).await;
+    let again = writer
+        .send_with("POST", "/v1/db/law/mutate", &body, &key)
+        .await;
+    let again = check_outcome(&again);
+    assert_eq!(again["idempotent_replay"], true, "{again}");
+    assert_eq!(again["tx"], first["tx"]);
+    assert_eq!(again["batch_id"], first["batch_id"]);
+    assert_eq!(head_tx(&anon).await, head);
+
+    let mut with_body = body.clone();
+    with_body["idempotency_key"] = json!("edit 42/a");
+    let r = writer
+        .send_with("POST", "/v1/db/law/mutate", &with_body, &key)
+        .await;
+    assert_eq!(r.ok(200)["idempotent_replay"], true);
+    let r = writer.post("/v1/db/law/mutate", &with_body).await;
+    assert_eq!(r.ok(200)["tx"], first["tx"]);
+    with_body["idempotency_key"] = json!("edit 42/b");
+    let r = writer
+        .send_with("POST", "/v1/db/law/mutate", &with_body, &key)
+        .await;
+    assert_eq!(r.status, 400);
+    assert_eq!(r.code(), "invalid_request");
+
+    for bad in ["".to_owned(), "x".repeat(129), "tab\there".to_owned()] {
+        let mut b = body.clone();
+        b["idempotency_key"] = json!(bad);
+        let r = writer.post("/v1/db/law/mutate", &b).await;
+        assert_eq!(r.status, 400, "{bad:?}");
+    }
+
+    let ulid = "01JEDZTXRZAZKEY0000000000A";
+    let mut b = json!({"versions": [version("v2", TS1, T_AMEND, "2024-01-01", "2023-12-01")]});
+    b["idempotency_key"] = json!(ulid);
+    let out = check_outcome(&writer.post("/v1/db/law/mutate", &b).await);
+    assert_eq!(out["batch_id"], ulid);
+
+    let other = anon.as_("editor-token");
+    let out = check_outcome(
+        &other
+            .send_with(
+                "POST",
+                "/v1/db/law/mutate",
+                &json!({"versions": [version("v3", TS1, T_BREAKS, "2025-01-01", "2024-12-01")]}),
+                &key,
+            )
+            .await,
+    );
+    assert_eq!(
+        out["idempotent_replay"], false,
+        "keys are scoped per principal"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upgraded_reviews_and_erase() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let alice = anon.as_("alice-token");
+    let writer = anon.as_("writer-token");
+    let bob = anon.as_("bob-token");
+    let carol = anon.as_("carol-token");
+    create_legal(&anon, "law", None).await;
+    let out = check_outcome(
+        &writer
+            .post(
+                "/v1/db/law/mutate",
+                &json!({"nodes": [tnode(TS1), tnode(TS2), tnode(TS3), guidance_node(GUIDE)],
+                "versions": [
+                    version("a", TS1, T_ORIG, "2020-01-01", "2019-12-01"),
+                    version("b", TS2, T_OVERTIME, "2020-01-01", "2019-12-01"),
+                    version("c", TS3, T_BREAKS, "2020-01-01", "2019-12-01"),
+                    version("g", GUIDE, "Pay weekly where possible.", "2020-01-01", "2019-12-01")
+                ]}),
+            )
+            .await,
+    );
+    let id = |r: &str| out["assigned"]["versions"][r].as_u64().unwrap();
+    let (va, vb, vc, vg) = (id("a"), id("b"), id("c"), id("g"));
+    let ha = hash_of(&out, va);
+
+    let approve = |target: u64, extra: Value| {
+        let mut item = json!({"target": {"type": "version", "id": target}, "verdict": "approve"});
+        if let (Value::Object(i), Value::Object(e)) = (&mut item, extra) {
+            i.extend(e);
+        }
+        json!({"reviews": [item], "apply": true})
+    };
+    let key = [("Idempotency-Key", "review-a-bob")];
+    let first = bob
+        .send_with(
+            "POST",
+            "/v1/db/law/reviews",
+            &approve(va, json!({"expect_state_hash": ha})),
+            &key,
+        )
+        .await
+        .ok(200);
+    assert_eq!(first["idempotent_replay"], false, "{first}");
+    assert_eq!(first["targets"][0]["verified"], false, "{first}");
+    assert_eq!(first["targets"][0]["remaining_approvals"], 1, "{first}");
+    assert_eq!(first["review_ids"].as_array().unwrap().len(), 1, "{first}");
+    let replay = bob
+        .send_with(
+            "POST",
+            "/v1/db/law/reviews",
+            &approve(va, json!({"expect_state_hash": ha})),
+            &key,
+        )
+        .await
+        .ok(200);
+    assert_eq!(replay["idempotent_replay"], true, "{replay}");
+    assert_eq!(replay["tx"], first["tx"]);
+
+    let r = carol
+        .post("/v1/db/law/reviews", &approve(va, json!({"expect_tx": 1})))
+        .await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    let r = carol
+        .post(
+            "/v1/db/law/reviews",
+            &approve(va, json!({"expect_state_hash": "f".repeat(64)})),
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    let done = carol
+        .post(
+            "/v1/db/law/reviews",
+            &approve(va, json!({"expect_state_hash": ha})),
+        )
+        .await
+        .ok(200);
+    assert_eq!(done["targets"][0]["verified"], true, "{done}");
+    assert_eq!(done["targets"][0]["remaining_approvals"], 0, "{done}");
+    assert_ne!(hash_of(&done, va), ha);
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "verified", "{l}");
+
+    let plain = bob
+        .post("/v1/db/law/reviews", &approve(vg, json!({})))
+        .await
+        .ok(200);
+    assert_eq!(plain["targets"][0]["verified"], true, "{plain}");
+    assert_eq!(plain["idempotent_replay"], false);
+
+    let reject = json!({"reviews": [{"target": {"type": "version", "id": vb},
+                                     "verdict": "reject", "note": "wrong section"}],
+                        "apply": true});
+    let rej = bob.post("/v1/db/law/reviews", &reject).await.ok(200);
+    assert_eq!(rej["targets"][0]["verified"], false, "{rej}");
+    assert_eq!(rej["targets"][0]["blocked_by_reject"], true, "{rej}");
+    assert_eq!(
+        rej["rejected"],
+        json!([{"type": "version", "id": vb}]),
+        "{rej}"
+    );
+    let l = lookup(&anon, TS2, &EVERY).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "rejected", "{l}");
+
+    let erase = json!({"targets": [{"type": "version", "id": vc}], "reason": "court order"});
+    let key = [("Idempotency-Key", "erase-c")];
+    let r = alice
+        .send_with("POST", "/v1/db/law/erase", &erase, &key)
+        .await;
+    let e1 = r.ok(200);
+    assert_eq!(r.tx(), e1["tx"].as_u64().unwrap());
+    assert_eq!(e1["idempotent_replay"], false, "{e1}");
+    let e2 = alice
+        .send_with("POST", "/v1/db/law/erase", &erase, &key)
+        .await
+        .ok(200);
+    assert_eq!(e2["idempotent_replay"], true, "{e2}");
+    assert_eq!(e2["tx"], e1["tx"]);
+    let l = lookup(&anon, TS3, &EVERY).await;
+    assert!(
+        l.is_null() || l["versions"].as_array().is_some_and(Vec::is_empty),
+        "{l}"
+    );
+
+    let node = json!({"targets": [{"type": "node", "id": out["assigned"]["nodes"][TS2]}],
+                      "reason": "erasure request", "idempotency_key": "erase-node-s202"});
+    let e3 = alice.post("/v1/db/law/erase", &node).await.ok(200);
+    assert_eq!(e3["idempotent_replay"], false, "{e3}");
+    let l = lookup(&anon, TS2, &EVERY).await;
+    assert!(
+        l.is_null() || l["versions"].as_array().is_some_and(Vec::is_empty),
+        "{l}"
+    );
+
+    let plain = alice
+        .post(
+            "/v1/db/law/erase",
+            &json!({"targets": [{"type": "version", "id": vg}], "reason": "duplicate"}),
+        )
+        .await
+        .ok(200);
+    assert_eq!(plain["idempotent_replay"], false, "{plain}");
+    assert!(plain["batch_id"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_lifecycle_from_autosave_to_verified() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    let intruder = anon.as_("intruder-token");
+    let editor = anon.as_("editor-token");
+    let alice = anon.as_("alice-token");
+    create_legal(&anon, "law", None).await;
+    let start_tx = head_tx(&anon).await;
+
+    let payload = |text: &str| {
+        json!({"nodes": [tnode(TS1)],
+               "versions": [{"ref": "v1", "node": TS1, "variant": "en", "text": text,
+                             "source": source("https://example.org/s201"),
+                             "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01",
+                                       "tier": "machine"},
+                             "passages": [{}]}]})
+    };
+    let create = json!({"payload": payload("Employers shall")});
+    let sc = Schemas::load();
+    sc.check_ptr("draft", "/$defs/create", &create);
+    let d = writer.post("/v1/db/law/drafts", &create).await.ok(201);
+    sc.check_ptr("draft", "/$defs/summary", &d);
+    assert_eq!(d["draft_rev"], 1);
+    assert_eq!(d["owner_principal"], "writer");
+    let id = d["draft_id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/db/law/drafts/{id}");
+
+    for rev in 1..=10u64 {
+        let text = if rev == 10 {
+            "Employers shall pay wages monthly.".to_owned()
+        } else {
+            format!("Employers shall (draft {rev})")
+        };
+        let save = json!({"expect_rev": rev, "payload": payload(&text)});
+        sc.check_ptr("draft", "/$defs/save", &save);
+        let s = writer.send_json("PUT", &path, &save).await.ok(200);
+        assert_eq!(s["draft_rev"], rev + 1, "{s}");
+    }
+    assert_eq!(head_tx(&anon).await, start_tx, "autosaves never commit");
+    let r = writer
+        .send_json(
+            "PUT",
+            &path,
+            &json!({"expect_rev": 3, "payload": payload("stale")}),
+        )
+        .await;
+    assert_eq!(r.status, 409);
+    assert_eq!(r.code(), "conflict");
+
+    let got = writer.get(&path).await.ok(200);
+    sc.check("draft", &got);
+    assert_eq!(got["draft_rev"], 11);
+    assert_eq!(
+        got["payload"]["versions"][0]["text"],
+        "Employers shall pay wages monthly."
+    );
+    assert_eq!(alice.get(&path).await.ok(200)["draft_id"], id.as_str());
+    let hidden = intruder.get(&path).await;
+    assert_eq!(hidden.status, 404);
+    assert_eq!(hidden.code(), "not_found");
+    for r in [
+        intruder
+            .send_json(
+                "PUT",
+                &path,
+                &json!({"expect_rev": 11, "payload": payload("x")}),
+            )
+            .await,
+        intruder.delete(&path).await,
+        intruder.post(&format!("{path}/preview"), &json!({})).await,
+        intruder.post(&format!("{path}/submit"), &json!({})).await,
+    ] {
+        assert_eq!(r.status, 404);
+    }
+    let listed = intruder.get("/v1/db/law/drafts").await.ok(200);
+    assert_eq!(listed["drafts"], json!([]));
+    let listed = writer.get("/v1/db/law/drafts").await.ok(200);
+    assert_eq!(listed["drafts"].as_array().unwrap().len(), 1, "{listed}");
+
+    let shared = writer
+        .post(
+            "/v1/db/law/drafts",
+            &json!({"draft_id": "shared-note", "acl": {"allow": ["group:editors"]},
+                    "payload": payload("Shared text.")}),
+        )
+        .await
+        .ok(201);
+    assert_eq!(shared["draft_id"], "shared-note");
+    editor.get("/v1/db/law/drafts/shared-note").await.ok(200);
+    assert_eq!(
+        intruder.get("/v1/db/law/drafts/shared-note").await.status,
+        404
+    );
+    writer.delete("/v1/db/law/drafts/shared-note").await.ok(200);
+
+    let p = writer
+        .post(&format!("{path}/preview"), &json!({}))
+        .await
+        .ok(200);
+    assert_eq!(p["valid"], true, "{p}");
+    assert_eq!(p["violations"], json!([]), "{p}");
+    let pq = writer
+        .post(
+            &format!("{path}/preview"),
+            &json!({"query": {"query": {"text": "wages monthly"}, "as_of": "2024-03-01",
+                              "lifecycle": ANY}}),
+        )
+        .await
+        .ok(200);
+    assert_eq!(pq["items"].as_array().unwrap().len(), 1, "{pq}");
+    assert_eq!(pq["items"][0]["node"]["uri"], TS1, "{pq}");
+    let after = head_tx(&anon).await;
+    for tx in start_tx + 1..=after {
+        let m = alice
+            .get(&format!("/v1/db/law/manifests/{tx}"))
+            .await
+            .ok(200);
+        assert_eq!(m["kind"], "reserve", "previews write no content: {m}");
+        assert!(changes_at(&anon, tx).await.is_empty());
+    }
+    let none = anon
+        .as_("reader-token")
+        .post(
+            "/v1/db/law/query",
+            &json!({"query": {"text": "wages monthly"}, "as_of": "2024-03-01", "lifecycle": ANY}),
+        )
+        .await
+        .ok(200);
+    assert!(item_ids(&none).is_empty(), "{none}");
+
+    let r = writer.post(&format!("{path}/submit"), &json!({})).await;
+    let out = check_outcome(&r);
+    assert_eq!(out["draft_deleted"], true, "{out}");
+    let v1 = out["assigned"]["versions"]["v1"].as_u64().unwrap();
+    assert_eq!(writer.get(&path).await.status, 404);
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["version_id"], v1, "{l}");
+    assert_eq!(l["versions"][0]["lifecycle"], "proposed", "{l}");
+    approve_all(&anon, "law", &[("version", v1)]).await;
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "verified", "{l}");
+    let gone = writer.get("/v1/db/law/drafts").await.ok(200);
+    assert_eq!(gone["drafts"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_limits_point_to_batches() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    create_legal(&anon, "law", None).await;
+    let start_tx = head_tx(&anon).await;
+
+    let nodes: Vec<Value> = (0..1001)
+        .map(|i| tnode(&format!("/us/ny/lab/bulk{i}")))
+        .collect();
+    let r = writer
+        .post("/v1/db/law/mutate", &json!({"nodes": nodes}))
+        .await;
+    assert_eq!(r.status, 400);
+    assert_eq!(r.code(), "invalid_request");
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/batches"),
+        "{}",
+        r.json()
+    );
+
+    let big = "w".repeat(4 * 1024 * 1024 + 1);
+    let r = writer
+        .post(
+            "/v1/db/law/mutate",
+            &json!({"versions": [version("v", TS1, &big, "2020-01-01", "2019-12-01")]}),
+        )
+        .await;
+    assert_eq!(r.status, 400, "{}", r.json());
+    assert!(r.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("/batches"));
+
+    let r = writer
+        .post(
+            "/v1/db/law/drafts",
+            &json!({"payload": {"nodes": (0..1001).map(|i| tnode(&format!("/b{i}"))).collect::<Vec<_>>()}}),
+        )
+        .await;
+    assert_eq!(r.status, 400);
+
+    let r = writer.post("/v1/db/law/mutate", &json!({})).await;
+    assert_eq!(r.code(), "invalid_request");
+    let r = writer
+        .post("/v1/db/law/mutate", &json!({"nodes": [], "colour": "red"}))
+        .await;
+    assert_eq!(r.code(), "invalid_request");
+    assert_eq!(head_tx(&anon).await, start_tx);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wal_commits_are_measured_and_flushed_before_a_pack_change() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let alice = anon.as_("alice-token");
+    let writer = anon.as_("writer-token");
+    create_legal(&anon, "law", None).await;
+    let out = check_outcome(
+        &writer
+            .post(
+                "/v1/db/law/mutate",
+                &json!({"nodes": [tnode(TS1)],
+                        "versions": [version("v1", TS1, T_ORIG, "2020-01-01", "2019-12-01")],
+                        "passages": [tpassage("v1", T_ORIG)]}),
+            )
+            .await,
+    );
+    let v1 = out["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let tx = out["tx"].as_u64().unwrap();
+    let db = server.state().database("law").unwrap();
+    assert!(db.wal_dirty());
+    let metrics = String::from_utf8(anon.get("/metrics").await.body).unwrap();
+    assert!(
+        metrics.contains("normad_wal_commit_duration_seconds_count{db=\"law\"} 1"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("# TYPE normad_wal_group_size histogram"));
+    assert!(
+        metrics.contains("normad_wal_entries{db=\"law\"} 1"),
+        "{metrics}"
+    );
+
+    let new_pack = LEGAL.replacen("version = \"1.0.0\"", "version = \"1.0.1\"", 1);
+    let r = alice
+        .put_raw("/v1/db/law/pack", "application/toml", new_pack.as_bytes())
+        .await
+        .ok(200);
+    assert_eq!(r["pack"]["version"], "1.0.1");
+    assert!(!db.wal_dirty());
+    let metrics = String::from_utf8(anon.get("/metrics").await.body).unwrap();
+    assert!(
+        metrics.contains("normad_wal_flushes_total{db=\"law\",reason=\"forced\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("normad_wal_entries{db=\"law\"} 0"),
+        "{metrics}"
+    );
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["version_id"], v1, "{l}");
+    let rows = changes_at(&anon, tx).await;
+    assert!(
+        rows.iter().any(|row| row["op"] == "add" && row["id"] == v1),
+        "{rows:?}"
+    );
+}

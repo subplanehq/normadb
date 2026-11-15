@@ -1,0 +1,705 @@
+//! Declarative scoped sync (D47): upserts, update strategies, scoped
+//! reconciliation, dry runs, idempotency and edge reconciliation.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers must abort the test on a failed step"
+)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{alice, assert_rule, db, source, unit, Db, KT};
+use normadb_build::{row_of, CompactSnapshot, SnapshotView};
+use normadb_commit::{
+    execute_sync_bulk, execute_sync_wal, plan_sync, sync_batch_id, Committer, GroupCommitter,
+    SyncOutcome, SyncRequest, MAX_IDEMPOTENCY_KEY_BYTES,
+};
+use normadb_store::DatabaseStore;
+use normadb_types::{
+    Day, EdgeId, ErrorCode, Lifecycle, NodeId, Result, VersionId, VersionKey, DAY_MAX,
+};
+use serde_json::{json, Value};
+
+struct Env {
+    store: Arc<DatabaseStore>,
+    c: Arc<Committer>,
+    g: GroupCommitter,
+}
+
+impl Env {
+    async fn new() -> Self {
+        let Db { store, c, .. } = db(KT).await;
+        let c = Arc::new(c);
+        let g = GroupCommitter::new(Arc::clone(&c));
+        Self { store, c, g }
+    }
+
+    async fn sync(&self, req: &SyncRequest) -> Result<SyncOutcome> {
+        execute_sync_wal(&self.g, &self.c, req, &alice()).await
+    }
+
+    async fn ok(&self, req: &SyncRequest) -> SyncOutcome {
+        self.sync(req).await.unwrap()
+    }
+
+    async fn head_tx(&self) -> u64 {
+        self.store.read_head(None).await.unwrap().0.tx.get()
+    }
+
+    async fn snap(&self) -> Arc<CompactSnapshot> {
+        self.c.snapshot().await.unwrap()
+    }
+}
+
+fn merged(mut base: Value, extra: Value) -> Value {
+    if let (Value::Object(a), Value::Object(b)) = (&mut base, extra) {
+        for (k, v) in b {
+            a.insert(k, v);
+        }
+    }
+    base
+}
+
+fn state(extra: Value) -> Value {
+    merged(
+        json!({"valid_from": "2000-01-01", "tier": "machine", "lifecycle": "verified"}),
+        extra,
+    )
+}
+
+fn item(uri: &str, text: &str, st: Value) -> Value {
+    json!({
+        "uri": uri,
+        "kind": "section",
+        "text": text,
+        "source": source(&format!("https://example.org{uri}")),
+        "state": state(st),
+    })
+}
+
+fn edge(kind: &str, src: &str, dst: &str, extra: Value) -> Value {
+    merged(
+        json!({
+            "kind": kind,
+            "src_uri": src,
+            "dst_uri": dst,
+            "source": source("https://example.org/edges"),
+            "state": {
+                "valid_from": "2000-01-01",
+                "asserted_at": "2001-01-01",
+                "tier": "machine",
+                "lifecycle": "verified"
+            },
+        }),
+        extra,
+    )
+}
+
+fn req(v: Value) -> SyncRequest {
+    serde_json::from_value(v).unwrap()
+}
+
+fn day(s: &str) -> Day {
+    Day::parse_iso(s).unwrap()
+}
+
+fn node(snap: &dyn SnapshotView, uri: &str) -> NodeId {
+    snap.resolve_uri(uri).unwrap()
+}
+
+fn versions(snap: &dyn SnapshotView, uri: &str) -> Vec<VersionId> {
+    let mut v: Vec<VersionId> = snap.versions_of_node(node(snap, uri)).collect();
+    v.sort_unstable();
+    v
+}
+
+fn lifecycle(snap: &dyn SnapshotView, v: VersionId) -> Lifecycle {
+    snap.version_state(v).unwrap().lifecycle
+}
+
+fn resolution(snap: &CompactSnapshot, uri: &str) -> usize {
+    let n = node(snap, uri);
+    let key = VersionKey::new(n, "");
+    snap.versions_of_key(&key)
+        .filter(|&v| {
+            snap.version_state(v)
+                .is_some_and(|s| s.lifecycle == Lifecycle::Verified)
+                && !snap.version_withdrawn(v)
+        })
+        .count()
+}
+
+fn edges_from(snap: &dyn SnapshotView, uri: &str) -> Vec<EdgeId> {
+    let n = node(snap, uri);
+    let mut out: Vec<EdgeId> = snap
+        .edges()
+        .filter_map(|(id, e)| row_of(e).filter(|r| r.src_node == n).map(|_| id))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn seed(uris: &[&str], st: &Value) -> SyncRequest {
+    req(json!({
+        "items": uris
+            .iter()
+            .map(|u| item(u, &format!("Text of {u}."), st.clone()))
+            .collect::<Vec<_>>()
+    }))
+}
+
+#[tokio::test]
+async fn upsert_creates_everything_and_identical_repeats_commit_nothing() {
+    let env = Env::new().await;
+    let r = req(json!({
+        "items": [
+            merged(
+                item("/s/1", "Section one text.", json!({})),
+                json!({"passages": [
+                    {"seq": 0, "byte_start": 0, "byte_len": 7, "vectors": {"default": unit(0, 8)}},
+                    {"seq": 1, "byte_start": 8, "byte_len": 9, "vectors": {"default": unit(1, 8)}}
+                ]}),
+            ),
+            item("/s/2", "Section two text.", json!({})),
+            {"uri": "/e/1", "kind": "entity", "node_attrs": {"code": "A"}}
+        ],
+        "edges": [edge("refines", "/s/1", "/s/2", json!({}))]
+    }));
+    let first = env.ok(&r).await;
+    assert!(first.tx.is_some());
+    assert_eq!(first.counts.nodes_added, 3);
+    assert_eq!(first.counts.versions_added, 2);
+    assert_eq!(first.counts.edges_added, 1);
+    assert_eq!(first.assigned.versions.len(), 2);
+    assert_eq!(first.assigned.edges.len(), 1);
+    assert!(first.violations.is_empty());
+    let snap = env.snap().await;
+    assert_eq!(versions(&*snap, "/s/1").len(), 1);
+    assert_eq!(edges_from(&*snap, "/s/1").len(), 1);
+    assert!(snap.resolve_uri("/e/1").is_some());
+    assert_eq!(resolution(&snap, "/s/1"), 1);
+    let head = env.head_tx().await;
+    for _ in 0..10 {
+        let again = env.ok(&r).await;
+        assert_eq!(again.tx.map(|t| t.get()), Some(head));
+        assert!(again.batch_id.is_none());
+        assert_eq!(again.counts.versions_unchanged, 2);
+        assert_eq!(again.counts.edges_unchanged, 1);
+        assert_eq!(again.counts.nodes_added, 0);
+        assert_eq!(again.counts.versions_added, 0);
+    }
+    assert_eq!(env.head_tx().await, head);
+    let snap = env.snap().await;
+    assert_eq!(resolution(&snap, "/s/1"), 1);
+    assert_eq!(resolution(&snap, "/s/2"), 1);
+    assert_eq!(versions(&*snap, "/s/1").len(), 1);
+    assert_eq!(edges_from(&*snap, "/s/1").len(), 1);
+}
+
+#[tokio::test]
+async fn a_state_only_change_updates_the_same_version() {
+    let env = Env::new().await;
+    env.ok(&seed(&["/s/1"], &json!({}))).await;
+    let before = versions(&*env.snap().await, "/s/1");
+    let out = env
+        .ok(&seed(&["/s/1"], &json!({"flags": ["disputed"]})))
+        .await;
+    assert_eq!(out.counts.versions_state_updated, 1);
+    assert_eq!(out.counts.versions_added, 0);
+    assert_eq!(out.state_hashes.len(), 1);
+    assert_eq!(out.state_hashes[0].target_id, before[0].get());
+    let snap = env.snap().await;
+    assert_eq!(versions(&*snap, "/s/1"), before);
+    let st = snap.version_state(before[0]).unwrap();
+    assert_ne!(st.flags.0 & (1 << 8), 0);
+    let back = env.ok(&seed(&["/s/1"], &json!({}))).await;
+    assert_eq!(back.counts.versions_state_updated, 1);
+    let snap = env.snap().await;
+    let st = snap.version_state(before[0]).unwrap();
+    assert_eq!(st.flags.0 & (1 << 8), 0);
+}
+
+#[tokio::test]
+async fn supersede_adds_dated_amendments_and_k9_rejects_the_same_day() {
+    let env = Env::new().await;
+    env.ok(&req(
+        json!({"items": [item("/s/1", "Original.", json!({"asserted_at": "2001-01-01"}))]}),
+    ))
+    .await;
+    let out = env
+        .ok(&req(json!({"items": [item(
+            "/s/1",
+            "Amended.",
+            json!({"valid_from": "2005-01-01", "asserted_at": "2005-01-01"})
+        )]})))
+        .await;
+    assert_eq!(out.counts.versions_superseded, 1);
+    assert_eq!(out.counts.versions_added, 1);
+    let snap = env.snap().await;
+    assert_eq!(resolution(&snap, "/s/1"), 2);
+    assert!(versions(&*snap, "/s/1")
+        .iter()
+        .all(|v| lifecycle(&*snap, *v) == Lifecycle::Verified));
+    let same_day = req(json!({"items": [item(
+        "/s/1",
+        "Amended again.",
+        json!({"valid_from": "2006-01-01", "asserted_at": "2005-01-01"})
+    )]}));
+    assert_rule(
+        env.sync(&same_day).await,
+        ErrorCode::InvariantViolation,
+        "K9",
+    );
+    assert_eq!(resolution(&*env.snap().await, "/s/1"), 2);
+}
+
+#[tokio::test]
+async fn close_and_replace_closes_undated_versions_and_retracts_on_the_same_day() {
+    let env = Env::new().await;
+    env.ok(&seed(&["/s/1"], &json!({}))).await;
+    let first = versions(&*env.snap().await, "/s/1")[0];
+    let out = env
+        .ok(&req(json!({
+            "update_strategy": "close_and_replace",
+            "items": [item("/s/1", "Replaced.", json!({"valid_from": "2010-01-01"}))]
+        })))
+        .await;
+    assert_eq!(out.counts.versions_superseded, 1);
+    assert_eq!(out.counts.versions_added, 1);
+    let snap = env.snap().await;
+    assert_eq!(
+        snap.version_state(first).unwrap().valid_to,
+        day("2010-01-01")
+    );
+    let all = versions(&*snap, "/s/1");
+    assert_eq!(all.len(), 2);
+    let second = all[1];
+    let out = env
+        .ok(&req(json!({
+            "update_strategy": "close_and_replace",
+            "items": [item("/s/1", "Replaced again.", json!({"valid_from": "2010-01-01"}))]
+        })))
+        .await;
+    assert_eq!(out.counts.versions_retracted, 1);
+    assert_eq!(out.counts.versions_added, 1);
+    let snap = env.snap().await;
+    assert_eq!(lifecycle(&*snap, second), Lifecycle::Retracted);
+    assert_eq!(versions(&*snap, "/s/1").len(), 3);
+}
+
+#[tokio::test]
+async fn retract_and_replace_survives_ten_same_day_edits() {
+    let env = Env::new().await;
+    let edit = |n: usize| {
+        req(json!({
+            "update_strategy": "retract_and_replace",
+            "items": [item("/s/1", &format!("Edit {n}."), json!({"asserted_at": "2001-01-01"}))]
+        }))
+    };
+    env.ok(&edit(0)).await;
+    for n in 1..=10 {
+        let out = env.ok(&edit(n)).await;
+        assert_eq!(out.counts.versions_retracted, 1, "edit {n}");
+        assert_eq!(out.counts.versions_added, 1, "edit {n}");
+    }
+    let snap = env.snap().await;
+    let all = versions(&*snap, "/s/1");
+    assert_eq!(all.len(), 11);
+    assert_eq!(resolution(&snap, "/s/1"), 1);
+    let live = all
+        .iter()
+        .filter(|v| lifecycle(&*snap, **v) == Lifecycle::Verified)
+        .count();
+    assert_eq!(live, 1);
+}
+
+#[tokio::test]
+async fn scoped_reconcile_retracts_only_within_the_prefix() {
+    let env = Env::new().await;
+    env.ok(&seed(&["/a/1", "/a/2", "/b/1"], &json!({}))).await;
+    let out = env
+        .ok(&req(json!({
+            "mode": "scoped_reconcile",
+            "scope_filter": {"uri_prefix": "/a/"},
+            "missing_policy": {"action": "retract"},
+            "items": [item("/a/1", "Text of /a/1.", json!({}))]
+        })))
+        .await;
+    assert_eq!(out.counts.versions_unchanged, 1);
+    assert_eq!(out.counts.versions_retracted, 1);
+    let snap = env.snap().await;
+    assert_eq!(
+        lifecycle(&*snap, versions(&*snap, "/a/1")[0]),
+        Lifecycle::Verified
+    );
+    assert_eq!(
+        lifecycle(&*snap, versions(&*snap, "/a/2")[0]),
+        Lifecycle::Retracted
+    );
+    assert_eq!(
+        lifecycle(&*snap, versions(&*snap, "/b/1")[0]),
+        Lifecycle::Verified
+    );
+}
+
+#[tokio::test]
+async fn scoped_reconcile_voids_missing_keys_under_k15() {
+    let env = Env::new().await;
+    env.ok(&seed(
+        &["/a/1", "/a/2", "/b/1"],
+        &json!({"asserted_at": "2001-01-01"}),
+    ))
+    .await;
+    let reconcile = req(json!({
+        "mode": "scoped_reconcile",
+        "scope_filter": {"uri_prefix": "/a/"},
+        "missing_policy": {"action": "void", "valid_from": "2020-01-01", "asserted_at": "2020-01-01"},
+        "items": [item("/a/1", "Text of /a/1.", json!({"asserted_at": "2001-01-01"}))]
+    }));
+    let out = env.ok(&reconcile).await;
+    assert_eq!(out.counts.versions_voided, 1);
+    assert_eq!(out.counts.versions_unchanged, 1);
+    let snap = env.snap().await;
+    assert_eq!(versions(&*snap, "/a/1").len(), 1);
+    assert_eq!(versions(&*snap, "/b/1").len(), 1);
+    let a2 = versions(&*snap, "/a/2");
+    assert_eq!(a2.len(), 2);
+    assert!(snap.version_content(a2[1]).unwrap().void);
+    let again = env.ok(&reconcile).await;
+    assert_eq!(again.counts.versions_voided, 0);
+    assert!(again.batch_id.is_none());
+
+    let cases = Env::new().await;
+    cases
+        .ok(&req(json!({"items": [merged(
+            item("/a/c", "A case.", json!({"asserted_at": "2001-01-01"})),
+            json!({"kind": "case", "node_attrs": {"date": "2000-01-01"}})
+        )]})))
+        .await;
+    let r = cases
+        .sync(&req(json!({
+            "mode": "scoped_reconcile",
+            "scope_filter": {"uri_prefix": "/a/"},
+            "missing_policy": {"action": "void", "valid_from": "2020-01-01", "asserted_at": "2020-01-01"}
+        })))
+        .await;
+    assert_rule(r, ErrorCode::InvariantViolation, "K15");
+}
+
+#[tokio::test]
+async fn scoped_reconcile_closes_dated_versions_only_with_a_correction() {
+    let env = Env::new().await;
+    env.ok(&seed(
+        &["/a/1", "/a/2", "/b/1"],
+        &json!({"asserted_at": "2001-01-01"}),
+    ))
+    .await;
+    let close = |correction: Value| {
+        req(json!({
+            "mode": "scoped_reconcile",
+            "scope_filter": {"uri_prefix": "/a/"},
+            "missing_policy": merged(
+                json!({"action": "close_valid_to", "valid_to": "2015-01-01"}),
+                correction
+            ),
+            "items": [item("/a/1", "Text of /a/1.", json!({"asserted_at": "2001-01-01"}))]
+        }))
+    };
+    assert_rule(
+        env.sync(&close(json!({}))).await,
+        ErrorCode::InvariantViolation,
+        "K13",
+    );
+    let out = env
+        .ok(&close(json!({"correction": "withdrawn upstream"})))
+        .await;
+    assert_eq!(out.counts.versions_state_updated, 1);
+    let snap = env.snap().await;
+    let a2 = versions(&*snap, "/a/2")[0];
+    assert_eq!(snap.version_state(a2).unwrap().valid_to, day("2015-01-01"));
+    let b1 = versions(&*snap, "/b/1")[0];
+    assert_eq!(snap.version_state(b1).unwrap().valid_to, DAY_MAX);
+}
+
+#[tokio::test]
+async fn scoped_reconcile_needs_a_bounded_scope() {
+    let env = Env::new().await;
+    let no_filter =
+        req(json!({"mode": "scoped_reconcile", "missing_policy": {"action": "retract"}}));
+    let e = env.sync(&no_filter).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidRequest);
+    let empty = req(json!({
+        "mode": "scoped_reconcile",
+        "scope_filter": {"uri_prefix": ""},
+        "missing_policy": {"action": "retract"}
+    }));
+    let e = env.sync(&empty).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidRequest);
+    let full = req(json!({
+        "mode": "scoped_reconcile",
+        "scope_filter": {"allow_full_scan": true},
+        "missing_policy": {"action": "retract"}
+    }));
+    let out = env.ok(&full).await;
+    assert!(out.batch_id.is_none());
+}
+
+#[tokio::test]
+async fn dry_run_reports_counts_and_violations_without_committing() {
+    let env = Env::new().await;
+    env.ok(&req(
+        json!({"items": [item("/s/1", "Original.", json!({"asserted_at": "2005-01-01"}))]}),
+    ))
+    .await;
+    let head = env.head_tx().await;
+    let bad = req(json!({
+        "dry_run": true,
+        "items": [item(
+            "/s/1",
+            "Amended.",
+            json!({"valid_from": "2006-01-01", "asserted_at": "2005-01-01"})
+        )]
+    }));
+    let out = env.ok(&bad).await;
+    assert!(out.dry_run);
+    assert!(out.tx.is_none());
+    assert_eq!(out.counts.versions_added, 1);
+    assert!(out
+        .violations
+        .iter()
+        .any(|d| d.rule.as_deref() == Some("K9")));
+    assert_eq!(env.head_tx().await, head);
+    let good = req(json!({
+        "dry_run": true,
+        "items": [item(
+            "/s/1",
+            "Amended.",
+            json!({"valid_from": "2006-01-01", "asserted_at": "2006-01-01"})
+        )]
+    }));
+    let out = env.ok(&good).await;
+    assert!(out.violations.is_empty());
+    assert_eq!(out.assigned.versions.len(), 1);
+    assert_eq!(env.head_tx().await, head);
+    assert_eq!(versions(&*env.snap().await, "/s/1").len(), 1);
+}
+
+#[tokio::test]
+async fn source_sha256_matching_dedups_on_the_source_hash() {
+    let env = Env::new().await;
+    let with_sha = |text: &str, sha: &str| {
+        let mut i = item("/s/1", text, json!({"lifecycle": "proposed"}));
+        i["source"]["sha256"] = json!(sha);
+        req(json!({"match_by": "source_sha256", "items": [i]}))
+    };
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let out = env.ok(&with_sha("First.", &a)).await;
+    assert_eq!(out.counts.versions_added, 1);
+    let out = env.ok(&with_sha("First, reformatted.", &a)).await;
+    assert_eq!(out.counts.versions_unchanged, 1);
+    assert!(out.batch_id.is_none());
+    let out = env.ok(&with_sha("Second.", &b)).await;
+    assert_eq!(out.counts.versions_added, 1);
+    assert_eq!(versions(&*env.snap().await, "/s/1").len(), 2);
+    let missing = req(json!({
+        "match_by": "source_sha256",
+        "items": [item("/s/1", "No hash.", json!({}))]
+    }));
+    let e = env.sync(&missing).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn edges_reconcile_by_kind_target_and_sync_key() {
+    let env = Env::new().await;
+    let items = json!([
+        item("/s/1", "Text of /s/1.", json!({})),
+        item("/s/2", "Text of /s/2.", json!({})),
+        item("/s/3", "Text of /s/3.", json!({}))
+    ]);
+    let keyed = edge("refines", "/s/1", "/s/2", json!({"sync_key": "a"}));
+    let plain = edge("refines", "/s/1", "/s/3", json!({}));
+    let first = env
+        .ok(&req(json!({"items": items, "edges": [keyed, plain]})))
+        .await;
+    assert_eq!(first.counts.edges_added, 2);
+    let again = env
+        .ok(&req(json!({"items": items, "edges": [keyed, plain]})))
+        .await;
+    assert_eq!(again.counts.edges_unchanged, 2);
+    assert!(again.batch_id.is_none());
+
+    let closed = edge(
+        "refines",
+        "/s/1",
+        "/s/2",
+        json!({"sync_key": "a", "state": {
+            "valid_from": "2000-01-01",
+            "valid_to": "2010-01-01",
+            "asserted_at": "2001-01-01",
+            "end_asserted_at": "2010-01-02",
+            "tier": "machine",
+            "lifecycle": "verified"
+        }}),
+    );
+    let out = env
+        .ok(&req(json!({"items": items, "edges": [closed, plain]})))
+        .await;
+    assert_eq!(out.counts.edges_state_updated, 1);
+    assert_eq!(out.counts.edges_unchanged, 1);
+    let snap = env.snap().await;
+    let ids = edges_from(&*snap, "/s/1");
+    assert_eq!(ids.len(), 2);
+    let keyed_id = ids
+        .iter()
+        .copied()
+        .find(|id| {
+            snap.edge_content(*id)
+                .unwrap()
+                .attrs
+                .contains_key("sync_key")
+        })
+        .unwrap();
+    assert_eq!(
+        snap.edge_state(keyed_id).unwrap().valid_to,
+        day("2010-01-01")
+    );
+
+    let heavier = edge("refines", "/s/1", "/s/3", json!({"severity": 5}));
+    let out = env
+        .ok(&req(json!({"items": items, "edges": [closed, heavier]})))
+        .await;
+    assert_eq!(out.counts.edges_retracted, 1);
+    assert_eq!(out.counts.edges_added, 1);
+    assert_eq!(edges_from(&*env.snap().await, "/s/1").len(), 3);
+
+    let out = env
+        .ok(&req(json!({
+            "mode": "scoped_reconcile",
+            "scope_filter": {"uri_prefix": "/s/1"},
+            "missing_policy": {
+                "action": "close_valid_to",
+                "valid_to": "2012-01-01",
+                "end_asserted_at": "2012-01-02"
+            },
+            "items": [item("/s/1", "Text of /s/1.", json!({}))],
+            "edges": [closed]
+        })))
+        .await;
+    assert_eq!(out.counts.edges_closed, 1);
+    assert_eq!(out.counts.edges_unchanged, 1);
+    assert_eq!(out.counts.versions_unchanged, 1);
+    let snap = env.snap().await;
+    let has_open = edges_from(&*snap, "/s/1").into_iter().any(|id| {
+        let s = snap.edge_state(id).unwrap();
+        s.lifecycle == Lifecycle::Verified && s.valid_to == DAY_MAX
+    });
+    assert!(!has_open);
+}
+
+#[tokio::test]
+async fn an_open_edge_with_an_end_assertion_is_rejected_by_k14() {
+    let env = Env::new().await;
+    let r = req(json!({
+        "items": [
+            item("/s/1", "Text of /s/1.", json!({})),
+            item("/s/2", "Text of /s/2.", json!({}))
+        ],
+        "edges": [edge("refines", "/s/1", "/s/2", json!({"state": {
+            "valid_from": "2000-01-01",
+            "asserted_at": "2001-01-01",
+            "end_asserted_at": "2002-01-01",
+            "tier": "machine"
+        }}))]
+    }));
+    assert_rule(env.sync(&r).await, ErrorCode::InvariantViolation, "K14");
+}
+
+#[tokio::test]
+async fn idempotency_keys_replay_the_original_commit() {
+    let env = Env::new().await;
+    let r = req(json!({
+        "idempotency_key": "import-42",
+        "items": [item("/s/1", "Once.", json!({}))]
+    }));
+    let first = env.ok(&r).await;
+    assert!(!first.idempotent_replay);
+    let again = env.ok(&r).await;
+    assert!(again.idempotent_replay);
+    assert_eq!(again.tx, first.tx);
+    assert_eq!(again.batch_id, first.batch_id);
+    assert_eq!(env.head_tx().await, first.tx.unwrap().get());
+    assert_eq!(
+        sync_batch_id(Some("import-42")).unwrap(),
+        sync_batch_id(Some("import-42")).unwrap()
+    );
+    assert_eq!(
+        first.batch_id,
+        Some(sync_batch_id(Some("import-42")).unwrap())
+    );
+    for bad in [
+        String::new(),
+        "x".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1),
+        "tab\there".to_owned(),
+    ] {
+        let e = sync_batch_id(Some(bad.as_str())).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::InvalidRequest);
+    }
+}
+
+#[tokio::test]
+async fn node_kind_and_attribute_drift_follow_k1_and_k3() {
+    let env = Env::new().await;
+    let with_attrs = |kind: &str, attrs: Value, mismatch: &str| {
+        req(json!({
+            "node_attrs_mismatch": mismatch,
+            "items": [merged(
+                item("/s/1", "Text.", json!({})),
+                json!({"kind": kind, "node_attrs": attrs})
+            )]
+        }))
+    };
+    env.ok(&with_attrs("section", json!({"a": "1"}), "error"))
+        .await;
+    assert_rule(
+        env.sync(&with_attrs("rule", json!({"a": "1"}), "error"))
+            .await,
+        ErrorCode::InvariantViolation,
+        "K1",
+    );
+    assert_rule(
+        env.sync(&with_attrs("section", json!({"a": "2"}), "error"))
+            .await,
+        ErrorCode::InvariantViolation,
+        "K3",
+    );
+    let out = env
+        .ok(&with_attrs("section", json!({"a": "2"}), "ignore"))
+        .await;
+    assert_eq!(out.counts.versions_unchanged, 1);
+    assert!(out.batch_id.is_none());
+}
+
+#[tokio::test]
+async fn the_bulk_path_plans_the_same_batch() {
+    let env = Env::new().await;
+    let r = seed(&["/s/1", "/s/2"], &json!({}));
+    let snap = env.snap().await;
+    let head = env.store.read_head(None).await.unwrap().0;
+    let pack = env.store.read_pack(&head.pack).await.unwrap();
+    let plan = plan_sync(&pack, &*snap, &r, &alice()).unwrap();
+    assert!(!plan.is_empty);
+    assert_eq!(plan.counts.versions_added, 2);
+    assert_eq!(plan.batch.versions.len(), 2);
+    assert_eq!(plan.batch.reviews.len(), 2);
+    let out = execute_sync_bulk(&env.c, &r, &alice()).await.unwrap();
+    assert_eq!(out.counts, plan.counts);
+    assert_eq!(out.state_hashes.len(), 2);
+    let again = execute_sync_bulk(&env.c, &r, &alice()).await.unwrap();
+    assert_eq!(again.counts.versions_unchanged, 2);
+    assert_eq!(again.tx, out.tx);
+    assert!(again.batch_id.is_none());
+}

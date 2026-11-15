@@ -1,0 +1,45 @@
+[files]
+ignore-hidden = false
+extend-exclude = [
+  ".git/",
+  ".typos.toml",
+  "Cargo.lock",
+  "sdk/typescript/bun.lock",
+  "conformance/vectors/",
+]
+
+[default]
+extend-ignore-re = [
+  '\bmis-\w+',
+  'eyJ[A-Za-z0-9_=-]+',
+  '\b[A-Z]\d{2}[A-Z]{2}\d{2}\b',
+]
+
+[default.extend-words]
+eto = "eto"
+sord = "sord"
+ment = "ment"
+inforce = "inforce"
+quater = "quater"
+nd = "nd"
+teh = "teh"
+contrats = "contrats"
+discriminatoire = "discriminatoire"
+initiale = "initiale"
+jurisdiccion = "jurisdiccion"
+mesure = "mesure"
+objet = "objet"
+origines = "origines"
+raison = "raison"
+responsable = "responsable"
+sur = "sur"
+lov = "lov"
+receiv = "receiv"
+respons = "respons"
+unparseable = "unparseable"
+abd = "abd"
+datas = "datas"
+fo = "fo"
+froms = "froms"
+lifes = "lifes"
+tru = "tru"

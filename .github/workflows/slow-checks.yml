@@ -1,0 +1,161 @@
+name: Slow checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  miri:
+    name: Miri (unsafe crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Read the pinned Miri nightly from the justfile
+        id: miri
+        run: |
+          toolchain=$(sed -n 's/^miri_toolchain := "\(.*\)"$/\1/p' justfile)
+          test -n "$toolchain"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: ${{ steps.miri.outputs.toolchain }}
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: miri-${{ steps.miri.outputs.toolchain }}
+      - name: cargo miri setup
+        env:
+          MIRI_TOOLCHAIN: ${{ steps.miri.outputs.toolchain }}
+        run: cargo "+$MIRI_TOOLCHAIN" miri setup
+      - name: cargo miri test (normadb-arith)
+        env:
+          MIRI_TOOLCHAIN: ${{ steps.miri.outputs.toolchain }}
+        run: cargo "+$MIRI_TOOLCHAIN" miri test -p normadb-arith --locked
+
+  s3-live:
+    name: S3 integration (live RustFS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RUSTFS_ACCESS_KEY: normadbrustfs
+      RUSTFS_SECRET_KEY: normadbrustfs-secret
+      NORMADB_S3_ENDPOINT: http://127.0.0.1:9000
+      NORMADB_S3_BUCKET: normadb-test
+      AWS_ACCESS_KEY_ID: normadbrustfs
+      AWS_SECRET_ACCESS_KEY: normadbrustfs-secret
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ALLOW_HTTP: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Start RustFS
+        run: |
+          docker run -d --name rustfs -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY -e RUSTFS_SECRET_KEY \
+            rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: s3-live
+      - name: Build tests
+        run: |
+          cargo test --locked --no-run -p normadb-store --test s3_compat
+          cargo test --locked --no-run -p normadb-maint --test chaos
+      - name: Wait for RustFS (health check on :9000)
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9000/health; then
+              echo "RustFS is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs rustfs
+          exit 1
+      - name: Create bucket
+        run: |
+          aws --endpoint-url "$NORMADB_S3_ENDPOINT" s3 mb "s3://$NORMADB_S3_BUCKET" \
+            || aws --endpoint-url "$NORMADB_S3_ENDPOINT" s3api head-bucket --bucket "$NORMADB_S3_BUCKET"
+          aws --endpoint-url "$NORMADB_S3_ENDPOINT" s3 ls
+      - name: normadb-store s3_compat (live RustFS)
+        run: cargo test --locked -p normadb-store --test s3_compat
+      - name: normadb-maint chaos (live RustFS)
+        run: cargo test --locked -p normadb-maint --test chaos
+      - name: RustFS logs
+        if: failure()
+        run: docker logs rustfs
+
+  determinism-g3:
+    name: Determinism G3 (${{ matrix.target.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - name: portable-x86-64
+            rustflags: "-C target-cpu=x86-64"
+          - name: native
+            rustflags: "-C target-cpu=native"
+    env:
+      RUSTFLAGS: ${{ matrix.target.rustflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: g3-${{ matrix.target.name }}
+      - name: CPU features
+        run: grep -m1 -o 'avx[0-9a-z_]*' /proc/cpuinfo | sort -u | tr '\n' ' ' || true
+      - name: Conformance suite against pinned hashes
+        run: cargo test --locked --release -p normadb-conformance
+      - name: Re-bless golden sidecar, query-result and scan hashes
+        env:
+          NORMADB_BLESS: "1"
+        run: cargo test --locked --release -p normadb-conformance --test golden --test queries --test scans
+      - name: Blessed hashes equal the committed hashes
+        run: |
+          for f in golden_hashes.json golden_queries.json golden_scans.json; do
+            diff -u <(git show "HEAD:conformance/vectors/$f" | jq -S .) \
+                    <(jq -S . "conformance/vectors/$f")
+          done
+      - name: Record hash fingerprint
+        env:
+          TARGET_NAME: ${{ matrix.target.name }}
+        run: |
+          mkdir -p g3
+          for f in golden_hashes.json golden_queries.json golden_scans.json; do
+            jq -S . "conformance/vectors/$f" | sha256sum | sed "s|-|$f|"
+          done | tee "g3/$TARGET_NAME.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: g3-${{ matrix.target.name }}
+          path: g3/
+
+  determinism-g3-compare:
+    name: Determinism G3 (compare targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: determinism-g3
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: g3-*
+          merge-multiple: true
+          path: g3
+      - name: Fingerprints are identical across SIMD targets
+        run: |
+          cat g3/*.sha256
+          diff -u g3/portable-x86-64.sha256 g3/native.sha256

@@ -1,0 +1,31 @@
+# normadb-store
+
+Object-store access, the manifest log and the local read cache. Every
+backend offers the conditional-write semantics the manifest log needs.
+
+## Entry points
+
+- `ObjectStoreClient::from_url`: `memory://`, `file://`, `s3://` (or
+  `s3a://`) and `http(s)://` stores, with create-if-absent, ranged and
+  verified reads, and retries. S3 is configured from `AWS_*` variables;
+  conditional PUT defaults to ETag unless `AWS_CONDITIONAL_PUT` is set.
+- `DatabaseStore`: one database's manifest log and files.
+- `Manifest` and its parts; `ManifestCache`.
+- `TwoTierCache`, `CacheConfig`: the block cache.
+- `MultipartConfig`: multipart upload of large segment files.
+- Feature `s3-mock`: `s3_mock::MockS3Server`, an in-process S3 server for
+  other crates' tests.
+
+## Tests
+
+`tests/backend.rs`, `tests/cache.rs`, `tests/log.rs`,
+`tests/file_upload.rs`, `tests/disk_ring.rs`. `tests/s3_compat.rs` runs the
+live S3 contract suite when `NORMADB_S3_ENDPOINT` and `NORMADB_S3_BUCKET`
+point at a server such as MinIO.
+
+## Gates
+
+`just check` (which also lints with `--features s3-mock`). The CI live S3
+job runs `s3_compat` against RustFS.
+
+Spec: [02 Storage](../../spec/02-storage.md).

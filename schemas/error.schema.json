@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:normadb:schema:v1:error",
+  "title": "ErrorEnvelope",
+  "description": "Body of every error response (spec 08 §8). The HTTP status is determined by the code: invalid_request 400, unauthenticated 401, forbidden 403, not_found 404, conflict 409, invariant_violation 422, review_required 422, pack_change_forbidden 422, trigger_too_large 422, replay_unavailable 410, reconstruction_limit 422, not_committer 421, unavailable 503, corrupt 500.",
+  "$defs": {
+    "code": {
+      "enum": [
+        "invalid_request",
+        "unauthenticated",
+        "forbidden",
+        "not_found",
+        "conflict",
+        "invariant_violation",
+        "review_required",
+        "pack_change_forbidden",
+        "trigger_too_large",
+        "replay_unavailable",
+        "reconstruction_limit",
+        "not_committer",
+        "unavailable",
+        "corrupt"
+      ]
+    },
+    "detail": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "type": "string",
+          "description": "The violated rule, e.g. a kernel invariant (K1–K15) or a pack invariant name."
+        },
+        "target": {
+          "type": "object"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "message"
+      ],
+      "description": "One violation; details lists every violation found."
+    },
+    "body": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/detail"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "details"
+      ]
+    }
+  },
+  "type": "object",
+  "properties": {
+    "error": {
+      "$ref": "#/$defs/body"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "error"
+  ],
+  "examples": [
+    {
+      "error": {
+        "code": "invariant_violation",
+        "message": "overlaps version 220101 with the same asserted_at",
+        "details": [
+          {
+            "rule": "K9",
+            "target": {
+              "type": "version",
+              "ref": "v1"
+            },
+            "message": "overlaps version 220101 on 2019-01-01..2020-06-30; members of one resolution set whose valid intervals overlap must have known, distinct asserted_at days (both 2019-01-01)"
+          }
+        ]
+      }
+    }
+  ]
+}

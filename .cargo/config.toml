@@ -1,0 +1,8 @@
+[alias]
+dev-test = "test --workspace --locked"
+dev-nextest = "nextest run --workspace --locked"
+dev-nextest-ci = "nextest run --workspace --profile ci --locked"
+dev-doctest = "test --workspace --doc --locked"
+dev-clippy = "clippy --workspace --all-targets --locked -- -D warnings"
+dev-clippy-store = "clippy -p normadb-store --all-targets --features s3-mock --locked -- -D warnings"
+dev-doc = "doc --workspace --no-deps --locked"
