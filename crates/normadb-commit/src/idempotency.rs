@@ -25,13 +25,15 @@ const DIGEST_DOMAIN: &[u8] = b"normadb:request-digest:v1\n";
 ///
 /// `invalid_request` when `body` has no canonical JSON form.
 pub fn request_digest<T: Serialize + ?Sized>(endpoint: &str, body: &T) -> Result<Sha256> {
-    let bytes = jcs::to_jcs_bytes(body)?;
-    let mut input = Vec::with_capacity(DIGEST_DOMAIN.len() + endpoint.len() + 1 + bytes.len());
-    input.extend_from_slice(DIGEST_DOMAIN);
-    input.extend_from_slice(endpoint.as_bytes());
-    input.push(b'\n');
-    input.extend_from_slice(&bytes);
-    Ok(Sha256::digest(&input))
+    value_digest(endpoint, &jcs::to_json_value(body)?)
+}
+
+pub(crate) fn value_digest(endpoint: &str, body: &Value) -> Result<Sha256> {
+    let mut prefix = Vec::with_capacity(DIGEST_DOMAIN.len() + endpoint.len() + 1);
+    prefix.extend_from_slice(DIGEST_DOMAIN);
+    prefix.extend_from_slice(endpoint.as_bytes());
+    prefix.push(b'\n');
+    jcs::prefixed_jcs_sha256(&prefix, body)
 }
 
 #[cold]
@@ -58,19 +60,12 @@ pub(crate) fn check_replay(
     }
 }
 
-pub(crate) fn recorded_digests(extra: &BTreeMap<String, Value>) -> BTreeMap<String, Sha256> {
-    extra
-        .get(REQUEST_DIGESTS_SUMMARY_KEY)
-        .and_then(Value::as_object)
-        .map(|o| {
-            o.iter()
-                .filter_map(|(k, v)| {
-                    let d = Sha256::from_hex(v.as_str()?).ok()?;
-                    Some((k.clone(), d))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+pub(crate) fn recorded_digest(extra: &BTreeMap<String, Value>, batch_id: &str) -> Option<Sha256> {
+    let hex = extra
+        .get(REQUEST_DIGESTS_SUMMARY_KEY)?
+        .get(batch_id)?
+        .as_str()?;
+    Sha256::from_hex(hex).ok()
 }
 
 pub(crate) fn record_digests<'a>(
@@ -131,6 +126,7 @@ mod tests {
         record_digests(&mut extra, std::iter::empty());
         assert!(extra.is_empty());
         record_digests(&mut extra, [("01A", &x)]);
-        assert_eq!(recorded_digests(&extra).get("01A"), Some(&x));
+        assert_eq!(recorded_digest(&extra, "01A"), Some(x));
+        assert_eq!(recorded_digest(&extra, "01B"), None);
     }
 }

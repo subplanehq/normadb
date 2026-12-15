@@ -29,22 +29,22 @@ use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, Manifest, NextIds};
 use normadb_types::model::{FIRST_PACK_FLAG_BIT, LAST_PACK_FLAG_BIT};
 use normadb_types::{
-    AclSet, AclSetId, Assertion, BatchId, Day, EdgeId, ErrorCode, ErrorDetail, Flags, Identity,
-    Lifecycle, NodeId, NormaError, Result, SegmentId, Sha256, Source, Span, TargetType, Tx,
-    Verdict, VersionId, VersionKey, DAY_MAX, DAY_MIN,
+    jcs, AclSet, AclSetId, Assertion, BatchId, Day, EdgeId, ErrorCode, ErrorDetail, Flags,
+    Identity, Lifecycle, NodeId, NormaError, Result, SegmentId, Sha256, Source, Span, TargetType,
+    Tx, Verdict, VersionId, VersionKey, DAY_MAX, DAY_MIN,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{AttrIndex, AttrIndexSpec};
 use crate::committer::{
-    estimate_ids, head_adjacency, head_attrs, head_moved, CommitOutcome, Committer, StageOptions,
-    MAX_BUILD_ATTEMPTS,
+    check_pinned_head, estimate_ids, head_adjacency, head_attrs, CommitOutcome, Committer,
+    StageOptions, MAX_BUILD_ATTEMPTS,
 };
 use crate::context::{
     edge_alive, load_older_texts, policy_of, version_alive, Adjacency, AdjacencySpec,
 };
 use crate::group::{GroupCommitOutcome, GroupCommitter, GroupOp, StateHash};
-use crate::idempotency::request_digest;
+use crate::idempotency::value_digest;
 use crate::triggers::run_triggers;
 use crate::validate::{validate, ValidationInput, ValidationMode};
 use crate::wal_commit::{current_state_hash, MAX_WAL_ATTEMPTS};
@@ -447,26 +447,22 @@ pub fn sync_batch_id(idempotency_key: Option<&str>) -> Result<BatchId> {
 ///
 /// `invalid_request` when the request has no canonical JSON form.
 pub fn sync_request_digest(req: &SyncRequest, identity: &Identity) -> Result<Sha256> {
-    let mut v = serde_json::to_value(req)
-        .map_err(|e| NormaError::invalid_request(format!("cannot serialize the sync: {e}")))?;
+    let mut v = jcs::to_json_value(req)?;
     if let serde_json::Value::Object(o) = &mut v {
-        o.remove("idempotency_key");
-        o.remove("dry_run");
-        o.remove("expected_head_tx");
-        let producer = req
-            .producer
-            .clone()
-            .unwrap_or_else(|| identity.principal.clone());
-        o.insert("producer".to_owned(), serde_json::Value::String(producer));
+        for retry_volatile in ["idempotency_key", "dry_run", "expected_head_tx"] {
+            o.remove(retry_volatile);
+        }
+        let producer = req.producer.as_deref().unwrap_or(&identity.principal);
+        o.insert("producer".to_owned(), producer.into());
     }
-    request_digest("sync", &v)
+    value_digest("sync", &v)
 }
 
 fn digest_of(req: &SyncRequest, identity: &Identity) -> Result<Option<Sha256>> {
-    match req.idempotency_key {
-        Some(_) => sync_request_digest(req, identity).map(Some),
-        None => Ok(None),
-    }
+    req.idempotency_key
+        .as_ref()
+        .map(|_| sync_request_digest(req, identity))
+        .transpose()
 }
 
 /// Plans a sync under the batch ID of [`sync_batch_id`].
@@ -596,7 +592,7 @@ pub async fn execute_sync_wal(
     let mut last = None;
     for _ in 0..MAX_WAL_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
-        check_expected_head(req, head.manifest.tx)?;
+        check_pinned_head(head.manifest.tx, req.expected_head_tx)?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
             return Ok(SyncOutcome::unchanged(&head, plan.counts));
@@ -642,6 +638,7 @@ pub async fn execute_sync_bulk(
     .await
 }
 
+#[doc(hidden)]
 /// [`execute_sync_bulk`], awaiting `before_commit(attempt)` after each
 /// attempt is planned and before its batch is committed; an error it
 /// returns ends the sync.
@@ -681,7 +678,7 @@ where
     let mut last = None;
     for attempt in 0..MAX_BUILD_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
-        check_expected_head(req, head.manifest.tx)?;
+        check_pinned_head(head.manifest.tx, req.expected_head_tx)?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
             return Ok(SyncOutcome::unchanged(&head, plan.counts));
@@ -794,13 +791,6 @@ async fn already_committed(committer: &Committer, batch_id: &BatchId) -> Result<
     Ok(prior.is_some())
 }
 
-fn check_expected_head(req: &SyncRequest, head: Tx) -> Result<()> {
-    match req.expected_head_tx {
-        Some(t) if t != head => Err(head_moved(head, t)),
-        _ => Ok(()),
-    }
-}
-
 fn is_head_moved(e: &NormaError) -> bool {
     e.code() == ErrorCode::Conflict
         && e.details()
@@ -856,7 +846,7 @@ async fn dry_run(
         drop(st);
         (head, pack, snap, adj, attrs, floor)
     };
-    check_expected_head(req, head.tx)?;
+    check_pinned_head(head.tx, req.expected_head_tx)?;
     let plan = plan_sync_as(&pack, &*snap, req, identity, batch_id)?;
     let mut out = SyncOutcome::dry(&plan);
     if plan.is_empty {

@@ -38,9 +38,9 @@ use crate::changelog::{
     ChangeLog,
 };
 use crate::committer::{
-    add_stats, estimate_ids, head_adjacency, head_attrs, not_committer, take_spill_fault,
-    CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult, MainSegment, PriorCommit,
-    State, FOLD_DELTA_CAP,
+    add_stats, check_pinned_head, estimate_ids, head_adjacency, head_attrs, not_committer,
+    take_spill_fault, CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult,
+    MainSegment, PriorCommit, State, FOLD_DELTA_CAP,
 };
 use crate::conflict::touch_set_of;
 use crate::context::{
@@ -409,15 +409,7 @@ impl Group<'_> {
         let pack = self.pack;
         let (mut data, touch, mut a, mode, triggers) = match input {
             WalInput::Staged(op) => {
-                if let Some(t) = op.expected_head_tx {
-                    if t != self.head.tx {
-                        return Err(rule_error(
-                            ErrorCode::Conflict,
-                            "expected_head_tx",
-                            format!("the head is tx {}, expected {t}", self.head.tx),
-                        ));
-                    }
-                }
+                check_pinned_head(self.head.tx, op.expected_head_tx)?;
                 let est = estimate_ids(&op.batch);
                 let reservation = reservation_from(&self.cursor, &est, self.wal_id)?;
                 let plan = plan_batch(
@@ -816,7 +808,7 @@ impl Committer {
         let Some(p) = self.prior_commit(st, bid.as_str()).await? else {
             return Ok(None);
         };
-        let recorded = p.request_digests.get(bid.as_str()).copied();
+        let recorded = p.request_digest;
         check_replay(bid.as_str(), recorded.as_ref(), given)?;
         let store = &**self.store();
         let (assigned, state_hashes, wal_id) = match &p.wal {
@@ -1412,7 +1404,7 @@ fn stale_base(tx: Tx) -> NormaError {
     )
 }
 
-pub(crate) fn prior_from_manifest(m: &Manifest, sha: Sha256) -> PriorCommit {
+pub(crate) fn prior_from_manifest(m: &Manifest, sha: Sha256, batch_id: &str) -> PriorCommit {
     let tx = m.tx;
     let triggered_by_batch = m
         .summary
@@ -1438,6 +1430,6 @@ pub(crate) fn prior_from_manifest(m: &Manifest, sha: Sha256) -> PriorCommit {
         triggered: m.summary.triggered,
         wal: m.wal.iter().find(|w| w.tx == tx).cloned(),
         triggered_by_batch,
-        request_digests: crate::idempotency::recorded_digests(&m.summary.extra),
+        request_digest: crate::idempotency::recorded_digest(&m.summary.extra, batch_id),
     }
 }

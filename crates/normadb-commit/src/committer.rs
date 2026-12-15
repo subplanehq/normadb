@@ -122,18 +122,11 @@ impl StageOptions {
         self.expected_head_tx = Some(tx);
         self
     }
-
-    /// Records `digest` as the batch's request digest.
-    #[must_use]
-    pub fn with_request_digest(mut self, digest: Sha256) -> Self {
-        self.request_digest = Some(digest);
-        self
-    }
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn head_moved(head: Tx, expected: Tx) -> NormaError {
+fn head_moved(head: Tx, expected: Tx) -> NormaError {
     let msg = format!("the head is tx {head}, expected {expected}");
     NormaError::with_details(
         ErrorCode::Conflict,
@@ -142,7 +135,7 @@ pub(crate) fn head_moved(head: Tx, expected: Tx) -> NormaError {
     )
 }
 
-fn check_pinned_head(head: Tx, expected: Option<Tx>) -> Result<()> {
+pub(crate) fn check_pinned_head(head: Tx, expected: Option<Tx>) -> Result<()> {
     match expected {
         Some(t) if t != head => Err(head_moved(head, t)),
         _ => Ok(()),
@@ -335,8 +328,8 @@ pub(crate) struct PriorCommit {
     pub(crate) wal: Option<WalEntry>,
     /// Trigger rows per batch of a write-ahead log commit.
     pub(crate) triggered_by_batch: BTreeMap<String, u64>,
-    /// The request digest recorded per batch of the commit.
-    pub(crate) request_digests: BTreeMap<String, Sha256>,
+    /// The request digest recorded for the looked-up batch.
+    pub(crate) request_digest: Option<Sha256>,
 }
 
 /// Every `batch_id` of the manifest log up to `scanned`, with its commit.
@@ -1239,7 +1232,9 @@ impl Committer {
                 "the batch index places {batch_id} at tx {tx}, whose manifest does not list it"
             )));
         }
-        Ok(Some(crate::wal_commit::prior_from_manifest(&m, sha)))
+        Ok(Some(crate::wal_commit::prior_from_manifest(
+            &m, sha, batch_id,
+        )))
     }
 
     /// Indexes the manifest log up to `head_tx`: from the checkpoint on the
@@ -1455,7 +1450,7 @@ impl Committer {
         let Some(p) = self.prior_commit(st, batch_id.as_str()).await? else {
             return Ok(None);
         };
-        let recorded = p.request_digests.get(batch_id.as_str()).copied();
+        let recorded = p.request_digest;
         check_replay(batch_id.as_str(), recorded.as_ref(), digest)?;
         let wal_data = match &p.wal {
             Some(w) => Some(load_wal_data(&self.store, w).await?),

@@ -376,10 +376,7 @@ impl MutateRequest {
         batch.resolutions = self.resolutions;
         batch.redirects = self.redirects;
         batch.erasures = self.erasures;
-        let digest = match key {
-            Some(_) => Some(request_digest("mutate", &batch)?),
-            None => None,
-        };
+        let digest = key.map(|_| request_digest("mutate", &batch)).transpose()?;
         let mut op = GroupOp::new(batch, identity.clone());
         op.request_digest = digest;
         if let Some(t) = self.expected_head_tx {

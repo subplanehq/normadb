@@ -376,17 +376,16 @@ fn plan_reviews(
             note: r.note.clone(),
         })
         .collect();
-    let digest = match key {
-        Some(_) => Some(request_digest(
-            "reviews",
-            &ReviewsDigest {
+    let digest = key
+        .map(|_| {
+            let body = ReviewsDigest {
                 apply: req.apply,
                 meta: &batch.meta,
                 reviews: &batch.reviews,
-            },
-        )?),
-        None => None,
-    };
+            };
+            request_digest("reviews", &body)
+        })
+        .transpose()?;
     let mut targets = Vec::with_capacity(order.len());
     for (t, id) in order {
         let it = item(snap, t, id).ok_or_else(|| ApiError::not_found(format!("{t} {id}")))?;
