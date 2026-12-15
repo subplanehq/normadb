@@ -716,10 +716,12 @@ review rules) and triggers as any batch.
 
 Both plan the sync on the head and commit the plan pinned to that head;
 the pin is checked atomically with the commit, as `expected_head_tx` in
-§6.5. When another commit lands between planning and committing, a sync
-with `expected_head_tx` fails with `409 conflict` (rule
-`expected_head_tx`); one without it is planned again on the new head, a
-bounded number of times, and fails with that conflict once they are spent.
+§6.5. The `reserve` commit ([03](03-commits.md) §6.1) that `/sync/bulk`
+may write to draw its own IDs moves the pin along with it. When another
+commit lands between planning and committing, a sync with
+`expected_head_tx` fails with `409 conflict` (rule `expected_head_tx`); one
+without it is planned again on the new head, a bounded number of times,
+and fails with that conflict once they are spent.
 
 The body is `schemas/sync-request.schema.json`; unknown members are
 rejected.

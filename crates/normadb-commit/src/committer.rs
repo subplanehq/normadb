@@ -1504,8 +1504,17 @@ impl Committer {
     /// `not_committer` when fenced out, `invalid_request` when a mark would
     /// overflow, and the errors of the `reserve` commit.
     pub async fn reserve_ids(&self, request: IdCountRequest) -> Result<IdReservation> {
+        Ok(self.reserve_ids_pinned(request, None).await?.0)
+    }
+
+    async fn reserve_ids_pinned(
+        &self,
+        request: IdCountRequest,
+        mut pin: Option<Tx>,
+    ) -> Result<(IdReservation, Option<Tx>)> {
         let mut st = self.state.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
+        check_pinned_head(head.tx, pin)?;
         let head_next = arr(&head.next);
         let want = req_arr(&request);
         let block = req_arr(&RESERVE_BLOCK);
@@ -1535,6 +1544,7 @@ impl Committer {
             m.next = from_arr(raised)?;
             self.finish_commit(&mut st, &mut m, None).await?;
             tracing::debug!(tx = %m.tx, "reserved a new ID block");
+            pin = pin.map(|_| m.tx);
         }
         let range = |k: usize| IdRange {
             start: pool.cursor[k],
@@ -1554,7 +1564,7 @@ impl Committer {
         }
         st.pool = Some(pool);
         drop(st);
-        Ok(r)
+        Ok((r, pin))
     }
 
     /// Commits a builder's request (spec 03 §7). A `batch_id` that is
@@ -1675,7 +1685,8 @@ impl Committer {
     /// [`stage_build_and_commit`](Self::stage_build_and_commit) under
     /// `opts`: with `expected_head_tx`, every attempt builds on that head
     /// and the commit is refused once the head has moved, atomically with
-    /// the commit; a `request_digest` is recorded with the batch, and a
+    /// the commit (a `reserve` commit written for the build's own IDs moves
+    /// the pin along); a `request_digest` is recorded with the batch, and a
     /// replay of an already committed batch whose recorded digest differs
     /// is refused.
     ///
@@ -1690,7 +1701,7 @@ impl Committer {
         &self,
         batch: &StagedBatch,
         identity: &Identity,
-        opts: StageOptions,
+        mut opts: StageOptions,
     ) -> Result<CommitOutcome> {
         let digest = opts.request_digest.as_ref();
         {
@@ -1720,7 +1731,10 @@ impl Committer {
             if wal_head {
                 return self.stage_through_wal(batch, identity, opts).await;
             }
-            let reservation = self.reserve_ids(estimate_ids(batch)).await?;
+            let (reservation, pin) = self
+                .reserve_ids_pinned(estimate_ids(batch), opts.expected_head_tx)
+                .await?;
+            opts.expected_head_tx = pin;
             let (head, snapshot) = {
                 let mut st = self.state.lock().await;
                 let (head, sha) = self.load_head(&mut st).await?;

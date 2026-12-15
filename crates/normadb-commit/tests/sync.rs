@@ -988,3 +988,21 @@ async fn a_batch_committed_without_a_digest_still_replays() {
     assert!(replay.idempotent_replay);
     assert_eq!(replay.tx, Some(legacy.tx));
 }
+
+#[tokio::test]
+async fn a_pinned_bulk_sync_survives_its_own_id_reservation() {
+    let env = Env::new().await;
+    let head = env.head_tx().await;
+    let pinned = req(json!({
+        "expected_head_tx": head,
+        "items": [item("/s/2", "Two.", json!({}))]
+    }));
+    let out = execute_sync_bulk(&env.c, &pinned, &alice()).await.unwrap();
+    assert!(out.batch_id.is_some());
+    assert_eq!(
+        out.tx.map(|t| t.get()),
+        Some(head + 2),
+        "reserve, then the sync"
+    );
+    assert!(env.snap().await.resolve_uri("/s/2").is_some());
+}
