@@ -896,3 +896,165 @@ fn merged_passages(mut version: Value, passages: Value) -> Value {
     version["passages"] = passages;
     version
 }
+
+fn review_body(targets: &[(&str, u64)]) -> Value {
+    let reviews: Vec<Value> = targets
+        .iter()
+        .map(|(t, id)| json!({"target": {"type": t, "id": id}, "verdict": "approve"}))
+        .collect();
+    json!({"reviews": reviews, "apply": true})
+}
+
+#[track_caller]
+fn assert_progress(out: &Value, verified: bool, remaining: u64) {
+    let targets = out["targets"].as_array().unwrap();
+    assert!(!targets.is_empty(), "{out}");
+    for t in targets {
+        assert_eq!(t["verified"], verified, "{out}");
+        assert_eq!(t["remaining_approvals"], remaining, "{out}");
+    }
+}
+
+fn amends_edge(src: &str, dst: &str, evidence: &str, producer: &str) -> Value {
+    json!({"ref": "e1", "kind": "amends", "src": src, "dst": dst,
+           "evidence": {"version": {"ref": evidence}, "byte_start": 0, "byte_len": 9},
+           "source": {"uri": "https://example.org/edges", "producer": producer},
+           "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01", "tier": "machine"}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submitted_draft_is_verified_by_two_distinct_reviewers() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    let bob = anon.as_("bob-token");
+    let carol = anon.as_("carol-token");
+    create_legal(&anon, "law", None).await;
+
+    let payload = json!({"nodes": [tnode(TS1), tnode(TS2)],
+        "versions": [{"ref": "v1", "node": TS1, "variant": "en", "text": T_AMEND,
+                      "source": source("https://example.org/s201"),
+                      "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01",
+                                "tier": "machine"},
+                      "passages": [{}]}],
+        "edges": [amends_edge(TS1, TS2, "v1", "http-test")]});
+    let d = writer
+        .post("/v1/db/law/drafts", &json!({"payload": payload}))
+        .await
+        .ok(201);
+    let path = format!("/v1/db/law/drafts/{}", d["draft_id"].as_str().unwrap());
+    let out = check_outcome(&writer.post(&format!("{path}/submit"), &json!({})).await);
+    let v1 = out["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let e1 = out["assigned"]["edges"]["e1"].as_u64().unwrap();
+    let both = [("version", v1), ("edge", e1)];
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "proposed", "{l}");
+
+    let r = bob
+        .post("/v1/db/law/reviews", &review_body(&both))
+        .await
+        .ok(200);
+    assert_progress(&r, false, 1);
+    let r = bob
+        .post("/v1/db/law/reviews", &review_body(&both))
+        .await
+        .ok(200);
+    assert_progress(&r, false, 1);
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(
+        l["versions"][0]["lifecycle"], "proposed",
+        "a second approval by the same principal is not a second reviewer: {l}"
+    );
+
+    let r = carol
+        .post("/v1/db/law/reviews", &review_body(&both))
+        .await
+        .ok(200);
+    assert_progress(&r, true, 0);
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "verified", "{l}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_author_committing_under_another_producer_cannot_approve_its_own_items() {
+    let mut t = tokens();
+    t.push(token(
+        "author-token",
+        "author",
+        &[],
+        &["law"],
+        &[Permission::Read, Permission::Write, Permission::Review],
+    ));
+    t.push(token(
+        "bot-token",
+        "ingest-bot",
+        &[],
+        &["law"],
+        &[Permission::Read, Permission::Review],
+    ));
+    let server = start(static_config(t)).await;
+    let anon = Client::new(server.addr(), None);
+    let author = anon.as_("author-token");
+    create_legal(&anon, "law", None).await;
+
+    let out = check_outcome(
+        &author
+            .post(
+                "/v1/db/law/mutate",
+                &json!({"producer": "ingest-bot",
+                    "nodes": [tnode(TS1), tnode(TS2)],
+                    "versions": [{"ref": "v1", "node": TS1, "variant": "en", "text": T_AMEND,
+                                  "source": {"uri": "https://example.org/s201",
+                                             "producer": "ingest-bot"},
+                                  "state": {"valid_from": "2020-01-01",
+                                            "asserted_at": "2019-12-01", "tier": "machine"},
+                                  "passages": [{}]}],
+                    "edges": [amends_edge(TS1, TS2, "v1", "ingest-bot")]}),
+            )
+            .await,
+    );
+    let v1 = out["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let e1 = out["assigned"]["edges"]["e1"].as_u64().unwrap();
+    let both = [("version", v1), ("edge", e1)];
+
+    let r = author
+        .post("/v1/db/law/reviews", &review_body(&both))
+        .await
+        .ok(200);
+    assert_progress(&r, false, 2);
+    let r = anon
+        .as_("bob-token")
+        .post("/v1/db/law/reviews", &review_body(&both))
+        .await
+        .ok(200);
+    assert_progress(&r, false, 1);
+
+    let start_tx = head_tx(&anon).await;
+    let r = author
+        .post(
+            "/v1/db/law/mutate",
+            &json!({"reviews": [{"target": {"type": "version", "id": v1}, "verdict": "approve"}],
+                    "state_changes": [{"target": {"type": "version", "id": v1},
+                                       "set": {"lifecycle": "verified"}}]}),
+        )
+        .await;
+    assert_eq!(r.status, 422, "{}", r.json());
+    assert_eq!(
+        r.json()["error"]["details"][0]["rule"],
+        "K7",
+        "{}",
+        r.json()
+    );
+    assert_eq!(head_tx(&anon).await, start_tx);
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "proposed", "{l}");
+
+    let r = anon
+        .as_("bot-token")
+        .post("/v1/db/law/reviews", &review_body(&both))
+        .await
+        .ok(200);
+    assert_progress(&r, true, 0);
+    let l = lookup(&anon, TS1, &ANY).await;
+    assert_eq!(l["versions"][0]["lifecycle"], "verified", "{l}");
+}
