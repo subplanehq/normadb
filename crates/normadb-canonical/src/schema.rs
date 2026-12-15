@@ -772,6 +772,43 @@ mod tests {
     }
 
     #[test]
+    fn erasure_targets_by_version() {
+        for t in ["version", "edge", "mention"] {
+            for v in ACCEPTED_SCHEMA_VERSIONS {
+                check_erasure_target(v, t).unwrap();
+            }
+        }
+        for t in ["node", "node_attrs"] {
+            assert!(matches!(
+                check_erasure_target("1", t),
+                Err(CanonicalError::Corrupt(_))
+            ));
+            assert_eq!(check_erasure_target("2", t).unwrap().as_str(), t);
+            assert_eq!(check_erasure_target("3", t).unwrap().as_str(), t);
+        }
+        for bad in ["bogus", "", "Node", "review"] {
+            assert!(matches!(
+                check_erasure_target("3", bad),
+                Err(CanonicalError::Corrupt(_))
+            ));
+        }
+        assert!(check_erasure_target("4", "version").is_err());
+    }
+
+    #[test]
+    fn schema_versions() {
+        for v in ["1", "2", "3"] {
+            check_schema_version(v).unwrap();
+        }
+        for bad in ["", "0", "4", "1.0", " 1", "v2"] {
+            assert!(matches!(
+                check_schema_version(bad),
+                Err(CanonicalError::Corrupt(_))
+            ));
+        }
+    }
+
+    #[test]
     fn created_by_is_last_and_v3_only() {
         for (t, v3, v2) in [
             (TableKind::Versions, versions_schema(), versions_schema_v2()),
