@@ -10,6 +10,7 @@
 //! * [`multipart`]: [`MultipartConfig`], when large segment files are
 //!   uploaded in parts (spec 02 §2.1);
 //! * [`layout`]: every object key of spec 02 §3;
+//! * [`local`]: durable writes to a local directory (spec 02 §2);
 //! * [`manifest`]: [`Manifest`] and the hash-chain rules (spec 03 §2, §12);
 //! * [`records`]: marker, head hint, views, leases, pins, GC plans;
 //! * [`log`]: [`DatabaseStore`], the manifest log and record I/O
@@ -28,6 +29,7 @@
 pub mod backend;
 pub mod cache;
 pub mod layout;
+pub mod local;
 pub mod log;
 pub mod manifest;
 pub mod manifest_cache;
@@ -46,6 +48,7 @@ pub use cache::{
     Verification, BLOCK_SIZE, COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR,
     DEFAULT_SMALL_FILE_LIMIT,
 };
+pub use local::{LocalWriteProbe, LocalWriteStep};
 pub use log::DatabaseStore;
 pub use manifest::{
     CanonicalFileRef, CommitSummary, FileRef, IndexFileRef, LexicalFieldStats, Manifest, NextIds,

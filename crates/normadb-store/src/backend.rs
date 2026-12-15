@@ -9,8 +9,9 @@
 //! Create-if-absent is `PutMode::Create`:
 //!
 //! * in memory, a check-and-insert under the store's lock;
-//! * on a local directory, a full write to a temporary file followed by
-//!   `link()`, which fails if the target exists (spec 02 §2);
+//! * on a local directory, a full write to a temporary file, `fsync`, then
+//!   `link()`, which fails if the target exists, and an `fsync` of the
+//!   parent directory (spec 02 §2, see [`crate::local`]);
 //! * on S3 and compatible stores, a conditional `PUT` with `If-None-Match: *`.
 //!
 //! A backend that cannot do it (plain HTTP, S3 with conditional put
@@ -49,7 +50,6 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::ByteRangeReader;
 use normadb_types::{ErrorCode, NormaError, Result, Sha256, TimestampUs};
-use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
@@ -61,6 +61,7 @@ use sha2::Digest as _;
 use tracing::warn;
 
 use crate::layout;
+use crate::local::{DirSync, LocalDurable, LocalWriteProbe, Publish, Source};
 use crate::multipart::{self, MultipartConfig};
 use crate::records::{
     from_record_bytes, to_record_bytes, MultipartUploadRecord, PendingMultipartUpload,
@@ -322,6 +323,7 @@ pub struct ObjectStoreClient {
     multipart_config: MultipartConfig,
     prefix: Path,
     description: String,
+    local: Option<Arc<LocalDurable>>,
 }
 
 impl std::fmt::Debug for ObjectStoreClient {
@@ -332,6 +334,7 @@ impl std::fmt::Debug for ObjectStoreClient {
             .field("multipart_config", &self.multipart_config)
             .field("prefix", &self.prefix)
             .field("description", &self.description)
+            .field("local", &self.local)
             .finish()
     }
 }
@@ -352,6 +355,7 @@ impl ObjectStoreClient {
             multipart_config: MultipartConfig::default(),
             prefix,
             description,
+            local: None,
         }
     }
 
@@ -405,22 +409,63 @@ impl ObjectStoreClient {
         ))
     }
 
-    /// A local directory, created if absent. Create-if-absent is a full write
-    /// to a temporary name followed by `link()` (spec 02 §2).
+    /// A local directory, created if absent. Every write is durable before
+    /// it returns: a full write to a temporary name, `fsync`, then `link()`
+    /// for create-if-absent or `rename()` for an overwrite, and an `fsync`
+    /// of the parent directory (spec 02 §2). Segment and WAL files defer
+    /// their directory sync to the next manifest or other write.
     ///
     /// # Errors
     ///
-    /// `unavailable` when the directory cannot be created or opened.
+    /// `unavailable` when the directory cannot be created, synced or opened.
     pub fn local_fs(root_dir: impl AsRef<std::path::Path>) -> Result<Self> {
-        let root = root_dir.as_ref();
-        std::fs::create_dir_all(root).map_err(|e| {
-            NormaError::new(
-                ErrorCode::Unavailable,
-                format!("cannot create database directory {}: {e}", root.display()),
-            )
-        })?;
-        let fs = LocalFileSystem::new_with_prefix(root).map_err(|e| map_err(e, "local_fs"))?;
-        Ok(Self::new(Arc::new(fs), Path::default()))
+        Self::open_local(root_dir.as_ref(), None)
+    }
+
+    /// [`ObjectStoreClient::local_fs`] with a probe that observes every step
+    /// of every write, for crash and power-loss tests.
+    ///
+    /// # Errors
+    ///
+    /// As [`ObjectStoreClient::local_fs`].
+    pub fn local_fs_with_probe(
+        root_dir: impl AsRef<std::path::Path>,
+        probe: Arc<dyn LocalWriteProbe>,
+    ) -> Result<Self> {
+        Self::open_local(root_dir.as_ref(), Some(probe))
+    }
+
+    fn open_local(
+        root_dir: &std::path::Path,
+        probe: Option<Arc<dyn LocalWriteProbe>>,
+    ) -> Result<Self> {
+        let local = LocalDurable::open(root_dir, probe)?;
+        let fs = local.file_system();
+        Ok(Self {
+            local: Some(Arc::new(local)),
+            ..Self::new(fs, Path::default())
+        })
+    }
+
+    async fn write_local(
+        &self,
+        local: &Arc<LocalDurable>,
+        rel_path: &str,
+        source: Source,
+        publish: Publish,
+    ) -> Result<bool> {
+        let dest = local.file_of(&self.full_path(rel_path)?)?;
+        let names_no_manifest_yet =
+            layout::is_segment_file(rel_path) || layout::parse_wal_path(rel_path).is_some();
+        let sync = if publish == Publish::CreateIfAbsent && names_no_manifest_yet {
+            DirSync::BeforeNextCommitVisibleWrite
+        } else {
+            DirSync::BeforeReturning
+        };
+        let local = Arc::clone(local);
+        tokio::task::spawn_blocking(move || local.write(&dest, &source, publish, sync))
+            .await
+            .map_err(|e| task_err("local durable write task failed", &e))?
     }
 
     /// Opens a store from a URL with the [`default_retry_config`]:
@@ -559,7 +604,8 @@ impl ObjectStoreClient {
         Self::s3(&cfg)
     }
 
-    /// The underlying backend.
+    /// The underlying backend. Writes made directly through it bypass the
+    /// durable local write path of [`ObjectStoreClient::local_fs`].
     #[must_use]
     pub fn inner(&self) -> &Arc<dyn ObjectStore> {
         &self.store
@@ -731,6 +777,16 @@ impl ObjectStoreClient {
     /// `unavailable` when the backend lacks create-if-absent or fails, and
     /// `invalid_request` for a bad key.
     pub async fn put_if_absent(&self, rel_path: &str, bytes: Bytes) -> Result<bool> {
+        if let Some(local) = &self.local {
+            return self
+                .write_local(
+                    local,
+                    rel_path,
+                    Source::Bytes(bytes),
+                    Publish::CreateIfAbsent,
+                )
+                .await;
+        }
         let path = self.full_path(rel_path)?;
         let opts = PutOptions {
             mode: PutMode::Create,
@@ -767,6 +823,11 @@ impl ObjectStoreClient {
     ///
     /// `invalid_request` for a bad key, and `unavailable` for backend failures.
     pub async fn put_overwrite(&self, rel_path: &str, bytes: Bytes) -> Result<()> {
+        if let Some(local) = &self.local {
+            self.write_local(local, rel_path, Source::Bytes(bytes), Publish::Overwrite)
+                .await?;
+            return Ok(());
+        }
         let path = self.full_path(rel_path)?;
         self.store
             .put(&path, PutPayload::from_bytes(bytes))
@@ -881,6 +942,20 @@ impl ObjectStoreClient {
             Err(e) if e.code() == ErrorCode::NotFound => {}
             Err(e) => return Err(e),
         }
+        if let Some(local) = &self.local {
+            if !self
+                .write_local(
+                    local,
+                    rel_path,
+                    Source::Bytes(bytes),
+                    Publish::CreateIfAbsent,
+                )
+                .await?
+            {
+                return Ok(false);
+            }
+            return self.check_stored_size(rel_path, expected_size).await;
+        }
         let parts =
             multipart::split_parts(&bytes, self.multipart_config.part_size_for(bytes.len()));
         match &self.multipart {
@@ -890,6 +965,10 @@ impl ObjectStoreClient {
             }
             None => self.upload_untracked(rel_path, &location, parts).await?,
         }
+        self.check_stored_size(rel_path, expected_size).await
+    }
+
+    async fn check_stored_size(&self, rel_path: &str, expected_size: u64) -> Result<bool> {
         let stored = self.head(rel_path).await?;
         if stored.size != expected_size {
             if let Err(e) = self.delete(rel_path).await {
@@ -1024,6 +1103,19 @@ impl ObjectStoreClient {
             Err(e) if e.code() == ErrorCode::NotFound => {}
             Err(e) => return Err(e),
         }
+        if let Some(local) = &self.local {
+            let source = Source::File {
+                file,
+                len: expected_size,
+            };
+            if !self
+                .write_local(local, rel_path, source, Publish::CreateIfAbsent)
+                .await?
+            {
+                return Ok(false);
+            }
+            return self.check_stored_size(rel_path, expected_size).await;
+        }
         let len = usize::try_from(expected_size).map_err(|_| {
             NormaError::invalid_request(format!("{rel_path}: file exceeds the address space"))
         })?;
@@ -1049,17 +1141,7 @@ impl ObjectStoreClient {
                     .await?;
             }
         }
-        let stored = self.head(rel_path).await?;
-        if stored.size != expected_size {
-            if let Err(e) = self.delete(rel_path).await {
-                warn!(path = rel_path, error = %e, "cannot delete a mis-sized multipart upload");
-            }
-            return Err(NormaError::corrupt(format!(
-                "{rel_path}: multipart upload stored {} bytes, expected {expected_size}",
-                stored.size
-            )));
-        }
-        Ok(true)
+        self.check_stored_size(rel_path, expected_size).await
     }
 
     async fn upload_untracked_file(
