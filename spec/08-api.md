@@ -784,7 +784,7 @@ A draft is an editor's unsaved work: a mutate request (§6.5) stored as a
 mutable record `drafts/<draft_id>.json` outside the manifest log. Saving a
 draft writes no manifest and no WAL entry and allocates no ID; drafts are
 invisible to every read endpoint and never appear in the change log
-(`schemas/draft.schema.json`).
+(`schemas/draft.schema.json`). A preview does allocate IDs (below).
 
 - `POST /drafts` `{draft_id?, acl?, payload}` creates a draft (`201`;
   `draft_id` defaults to a new ULID, `409` if it exists) and returns
@@ -799,6 +799,10 @@ invisible to every read endpoint and never appear in the change log
   without committing it. Without `query` it answers
   `{draft_id, draft_rev, valid, violations, triggered, base_tx, assigned}`;
   with one, the EvidencePack of that query with the draft as an overlay (§7).
+  It reserves IDs for the draft's new items from the committer's pool
+  ([03](03-commits.md) §6.1), writing a `reserve` commit when the pool runs
+  short, so `assigned` holds real IDs. The preview commits no content; its
+  IDs are lost, not reused, and `submit` reserves its own.
 - `POST /drafts/{id}/submit` commits the payload as `POST /mutate` would
   (the idempotency key defaults to the draft's ID and revision), deletes the
   draft and answers the mutation result plus `draft_id` and
@@ -971,8 +975,9 @@ rejected with `pack_change_forbidden` ([05](05-domain-packs.md) §11).
 
 ## 9. Python SDK
 
-Package `normadb` (`sdk/python`): a typed client over the HTTP API, plus
-helpers for bulk ingestion and direct reads of canonical files.
+Package `normadb` (`sdk/python`): a typed client for every endpoint of §4
+except `metrics`, plus helpers for bulk ingestion and direct reads of
+canonical files.
 
 ```python
 from normadb import Client
@@ -999,14 +1004,16 @@ with db.pin(reason="monthly analytics") as snapshot:
 - `mutate`, `create_version`, `sync`, `sync_bulk` and the draft calls send
   passage vectors in the base64 form of §6.2 (`encode_vector`); a vector
   given as a string is sent unchanged.
-- `Batch.add` validates spans against text locally before upload.
-- `snapshot.canonical_files` returns the view for a pinned commit.
+- The batch tables' `add` methods validate spans against in-batch text
+  before upload.
+- `snapshot.canonical_files(table)` lists a table's canonical files at the
+  pinned commit, from its view (`GET /views/{tx}`).
 
 ## 10. TypeScript SDK
 
-Package `@normadb/client` (`sdk/typescript`): a typed client for query,
-lookup, traverse, replay, batches (NDJSON) and reviews. It runs in Node,
-edge runtimes and browsers, with no dependency beyond `fetch`.
+Package `@normadb/client` (`sdk/typescript`): a typed client for every
+endpoint of §4 except `metrics`, sending batch records as NDJSON. It runs
+in Node, edge runtimes and browsers, with no dependency beyond `fetch`.
 
 ```ts
 import { NormaClient } from "@normadb/client";
@@ -1020,8 +1027,8 @@ const pack = await db.query({
 });
 ```
 
-64-bit IDs are exposed as `bigint`. Response types are generated from the
-same JSON Schemas as the server's. `mutate`, `createVersion`, `sync`,
+64-bit IDs are exposed as `bigint`. Request and response types are written
+by hand to match the JSON Schemas of §11. `mutate`, `createVersion`, `sync`,
 `syncBulk`, `createDraft` and `saveDraft` send passage vectors in the
 base64 form of §6.2 (`encodeVector`); a vector given as a string is sent
 unchanged.
@@ -1040,7 +1047,8 @@ unchanged.
 
 Crate `normadb-client` (`sdk/rust`): an async typed client (`reqwest`,
 rustls) with native `u64` IDs. It covers every endpoint of §4, including
-`metrics` but not the process-local `mount` and `unmount`, and validates batches locally (UTF-8 spans, K13, K14, K15).
+`metrics`, `mount` and `unmount`, and validates batches locally (UTF-8
+spans, K13, K14, K15).
 Passage vectors are sent in the base64 form of §6.2
 (`encode_vector_base64`) and read back in either form.
 `PatchField<T>` (`Unset` / `Null` / `Set`) distinguishes an omitted field
