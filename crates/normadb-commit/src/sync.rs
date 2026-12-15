@@ -29,18 +29,22 @@ use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, Manifest, NextIds};
 use normadb_types::model::{FIRST_PACK_FLAG_BIT, LAST_PACK_FLAG_BIT};
 use normadb_types::{
-    AclSet, AclSetId, Assertion, BatchId, Day, EdgeId, ErrorCode, ErrorDetail, Flags, Identity,
-    Lifecycle, NodeId, NormaError, Result, SegmentId, Sha256, Source, Span, TargetType, Tx,
-    Verdict, VersionId, VersionKey, DAY_MAX, DAY_MIN,
+    jcs, AclSet, AclSetId, Assertion, BatchId, Day, EdgeId, ErrorCode, ErrorDetail, Flags,
+    Identity, Lifecycle, NodeId, NormaError, Result, SegmentId, Sha256, Source, Span, TargetType,
+    Tx, Verdict, VersionId, VersionKey, DAY_MAX, DAY_MIN,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::attrs::{AttrIndex, AttrIndexSpec};
-use crate::committer::{estimate_ids, head_adjacency, head_attrs, CommitOutcome, Committer};
+use crate::committer::{
+    check_pinned_head, estimate_ids, head_adjacency, head_attrs, CommitOutcome, Committer,
+    StageOptions, MAX_BUILD_ATTEMPTS,
+};
 use crate::context::{
     edge_alive, load_older_texts, policy_of, version_alive, Adjacency, AdjacencySpec,
 };
 use crate::group::{GroupCommitOutcome, GroupCommitter, GroupOp, StateHash};
+use crate::idempotency::value_digest;
 use crate::triggers::run_triggers;
 use crate::validate::{validate, ValidationInput, ValidationMode};
 use crate::wal_commit::{current_state_hash, MAX_WAL_ATTEMPTS};
@@ -433,6 +437,35 @@ pub fn sync_batch_id(idempotency_key: Option<&str>) -> Result<BatchId> {
     BatchId::parse(&ulid::Ulid::from_bytes(bytes).to_string())
 }
 
+/// The request digest of a sync sent by `identity` (see
+/// [`request_digest`](crate::request_digest), endpoint `sync`): the
+/// canonical JSON of the request without `idempotency_key`, `dry_run` and
+/// `expected_head_tx`, with `producer` set to the effective producer (the
+/// caller's principal when absent). The principal is not hashed otherwise,
+/// so callers sharing a key and an explicit producer share the sync.
+///
+/// # Errors
+///
+/// `invalid_request` when the request has no canonical JSON form.
+pub fn sync_request_digest(req: &SyncRequest, identity: &Identity) -> Result<Sha256> {
+    let mut v = jcs::to_json_value(req)?;
+    if let serde_json::Value::Object(o) = &mut v {
+        for retry_volatile in ["idempotency_key", "dry_run", "expected_head_tx"] {
+            o.remove(retry_volatile);
+        }
+        let producer = req.producer.as_deref().unwrap_or(&identity.principal);
+        o.insert("producer".to_owned(), producer.into());
+    }
+    value_digest("sync", &v)
+}
+
+fn digest_of(req: &SyncRequest, identity: &Identity) -> Result<Option<Sha256>> {
+    req.idempotency_key
+        .as_ref()
+        .map(|_| sync_request_digest(req, identity))
+        .transpose()
+}
+
 /// Plans a sync under the batch ID of [`sync_batch_id`].
 ///
 /// # Errors
@@ -523,14 +556,17 @@ pub fn plan_sync_as(
 /// head (re-planned on a newer head unless `expected_head_tx` is set). An
 /// empty plan commits nothing and returns the head; a `dry_run` plans,
 /// validates and runs triggers on a discarded tentative state and reports
-/// violations instead of failing.
+/// violations instead of failing. With an idempotency key the
+/// [`sync_request_digest`] is recorded with the batch.
 ///
 /// # Errors
 ///
 /// The errors of [`plan_sync_as`]; `invalid_request` when `group` serves
-/// another committer; `conflict` (rule `expected_head_tx`) when the head
-/// is not `expected_head_tx`; and the commit's own errors (invariant or
-/// review violations, `unavailable`, store errors).
+/// another committer; `conflict` with rule `expected_head_tx` when the head
+/// is not `expected_head_tx`, and with rule
+/// [`IDEMPOTENCY_MISMATCH_RULE`](crate::IDEMPOTENCY_MISMATCH_RULE) when the
+/// key was committed with another request; and the commit's own errors
+/// (invariant or review violations, `unavailable`, store errors).
 pub async fn execute_sync_wal(
     group: &GroupCommitter,
     committer: &Committer,
@@ -546,23 +582,26 @@ pub async fn execute_sync_wal(
     if req.dry_run {
         return Box::pin(dry_run(committer, req, identity, batch_id)).await;
     }
+    let digest = digest_of(req, identity)?;
     if req.idempotency_key.is_some() && Box::pin(already_committed(committer, &batch_id)).await? {
         let meta = BatchMetadata::new(batch_id, identity.principal.clone());
-        let op = GroupOp::new(StagedBatch::new(meta), identity.clone());
+        let mut op = GroupOp::new(StagedBatch::new(meta), identity.clone());
+        op.request_digest = digest;
         let o = Box::pin(group.submit(op)).await?;
         return Ok(SyncOutcome::committed(o, SyncCounts::default()));
     }
     let mut last = None;
     for _ in 0..MAX_WAL_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
-        check_expected_head(req, head.manifest.tx)?;
+        check_pinned_head(head.manifest.tx, req.expected_head_tx)?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
             return Ok(SyncOutcome::unchanged(&head, plan.counts));
         }
         let pinned = req.expected_head_tx.unwrap_or(head.manifest.tx);
         drop(head);
-        let op = GroupOp::new(plan.batch, identity.clone()).with_expected_head_tx(pinned);
+        let mut op = GroupOp::new(plan.batch, identity.clone()).with_expected_head_tx(pinned);
+        op.request_digest = digest;
         match Box::pin(group.submit(op)).await {
             Ok(o) => return Ok(SyncOutcome::committed(o, plan.counts)),
             Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
@@ -573,27 +612,63 @@ pub async fn execute_sync_wal(
 }
 
 /// Runs a sync through the staged segment path
-/// ([`Committer::stage_build_and_commit`]), for syncs above the
-/// interactive limits. `expected_head_tx` is checked when the sync is
-/// planned.
+/// ([`Committer::stage_build_and_commit_with`]), for syncs above the
+/// interactive limits: plans it on the head, then commits the batch pinned
+/// to that head, atomically with the commit. When the head moved in
+/// between, the sync fails with `conflict` if `expected_head_tx` is set and
+/// is otherwise planned again on the new head, up to
+/// [`MAX_BUILD_ATTEMPTS`] times. With an idempotency key the
+/// [`sync_request_digest`] is recorded with the batch.
 ///
 /// # Errors
 ///
-/// The errors of [`plan_sync_as`]; `conflict` (rule `expected_head_tx`)
-/// when the head is not `expected_head_tx`; and the errors of
-/// [`Committer::stage_build_and_commit`].
+/// The errors of [`plan_sync_as`]; `conflict` with rule `expected_head_tx`
+/// when the head is not `expected_head_tx` (or still moves after the last
+/// attempt), and with rule
+/// [`IDEMPOTENCY_MISMATCH_RULE`](crate::IDEMPOTENCY_MISMATCH_RULE) when the
+/// key was committed with another request; and the errors of
+/// [`Committer::stage_build_and_commit_with`].
 pub async fn execute_sync_bulk(
     committer: &Committer,
     req: &SyncRequest,
     identity: &Identity,
 ) -> Result<SyncOutcome> {
+    Box::pin(execute_sync_bulk_with(committer, req, identity, |_| {
+        std::future::ready(Ok(()))
+    }))
+    .await
+}
+
+#[doc(hidden)]
+/// [`execute_sync_bulk`], awaiting `before_commit(attempt)` after each
+/// attempt is planned and before its batch is committed; an error it
+/// returns ends the sync.
+///
+/// # Errors
+///
+/// As [`execute_sync_bulk`], and the errors of `before_commit`.
+pub async fn execute_sync_bulk_with<F, Fut>(
+    committer: &Committer,
+    req: &SyncRequest,
+    identity: &Identity,
+    mut before_commit: F,
+) -> Result<SyncOutcome>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let batch_id = sync_batch_id(req.idempotency_key.as_deref())?;
     if req.dry_run {
         return Box::pin(dry_run(committer, req, identity, batch_id)).await;
     }
+    let digest = digest_of(req, identity)?;
+    let base = StageOptions {
+        expected_head_tx: None,
+        request_digest: digest,
+    };
     if req.idempotency_key.is_some() && Box::pin(already_committed(committer, &batch_id)).await? {
         let batch = StagedBatch::new(BatchMetadata::new(batch_id, identity.principal.clone()));
-        let o = Box::pin(committer.stage_build_and_commit(&batch, identity)).await?;
+        let o = Box::pin(committer.stage_build_and_commit_with(&batch, identity, base)).await?;
         return Ok(SyncOutcome::bulk(
             o,
             SyncCounts::default(),
@@ -601,18 +676,29 @@ pub async fn execute_sync_bulk(
             true,
         ));
     }
-    let head = Box::pin(head_of(committer)).await?;
-    check_expected_head(req, head.manifest.tx)?;
-    let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id)?;
-    if plan.is_empty {
-        return Ok(SyncOutcome::unchanged(&head, plan.counts));
+    let mut last = None;
+    for attempt in 0..MAX_BUILD_ATTEMPTS {
+        let head = Box::pin(head_of(committer)).await?;
+        check_pinned_head(head.manifest.tx, req.expected_head_tx)?;
+        let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
+        if plan.is_empty {
+            return Ok(SyncOutcome::unchanged(&head, plan.counts));
+        }
+        let opts = base.with_expected_head_tx(req.expected_head_tx.unwrap_or(head.manifest.tx));
+        drop(head);
+        before_commit(attempt).await?;
+        match Box::pin(committer.stage_build_and_commit_with(&plan.batch, identity, opts)).await {
+            Ok(o) => {
+                let snap = Box::pin(committer.snapshot()).await?;
+                let hashes = state_hashes_of(&*snap, &o.assigned, &plan.batch);
+                drop(snap);
+                return Ok(SyncOutcome::bulk(o, plan.counts, hashes, false));
+            }
+            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
+            Err(e) => return Err(e),
+        }
     }
-    drop(head);
-    let o = Box::pin(committer.stage_build_and_commit(&plan.batch, identity)).await?;
-    let snap = Box::pin(committer.snapshot()).await?;
-    let hashes = state_hashes_of(&*snap, &o.assigned, &plan.batch);
-    drop(snap);
-    Ok(SyncOutcome::bulk(o, plan.counts, hashes, false))
+    Err(last.unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "sync attempts exhausted")))
 }
 
 impl SyncOutcome {
@@ -706,20 +792,6 @@ async fn already_committed(committer: &Committer, batch_id: &BatchId) -> Result<
     Ok(prior.is_some())
 }
 
-fn check_expected_head(req: &SyncRequest, head: Tx) -> Result<()> {
-    match req.expected_head_tx {
-        Some(t) if t != head => {
-            let msg = format!("the head is tx {head}, expected {t}");
-            Err(NormaError::with_details(
-                ErrorCode::Conflict,
-                msg.clone(),
-                vec![ErrorDetail::rule("expected_head_tx", msg)],
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
 fn is_head_moved(e: &NormaError) -> bool {
     e.code() == ErrorCode::Conflict
         && e.details()
@@ -775,7 +847,7 @@ async fn dry_run(
         drop(st);
         (head, pack, snap, adj, attrs, floor)
     };
-    check_expected_head(req, head.tx)?;
+    check_pinned_head(head.tx, req.expected_head_tx)?;
     let plan = plan_sync_as(&pack, &*snap, req, identity, batch_id)?;
     let mut out = SyncOutcome::dry(&plan);
     if plan.is_empty {

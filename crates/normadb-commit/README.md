@@ -13,7 +13,11 @@ every kernel and pack invariant before the new manifest becomes visible.
   checks also used by `normad check`.
 - `ReviewsRequest`: reviews and lifecycle changes.
 - `plan_sync`, `execute_sync_wal`, `execute_sync_bulk`: declarative scoped
-  sync.
+  sync; both commit paths pin the planned head (`StageOptions` on
+  `Committer::stage_build_and_commit_with`).
+- `request_digest`, `sync_request_digest`: the request digest recorded with
+  a keyed batch; a replay with another digest is a `conflict`
+  (`IDEMPOTENCY_MISMATCH_RULE`).
 - `evaluate_overlay`: query a built but uncommitted batch.
 
 ## Tests
