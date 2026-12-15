@@ -12,6 +12,32 @@ import type { Vector } from "./types.ts";
 
 const F32 = 4;
 const CHUNK = 0x8000;
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+type NativeBase64 = {
+  toBase64?: (this: Uint8Array) => string;
+  fromBase64?: (s: string) => Uint8Array;
+};
+
+function toBase64(bytes: Uint8Array): string {
+  const native = (bytes as Uint8Array & NativeBase64).toBase64;
+  if (native) return native.call(bytes);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+function fromBase64(encoded: string): Uint8Array {
+  const native = (Uint8Array as unknown as NativeBase64).fromBase64;
+  if (native) return native(encoded);
+  const body = encoded.replace(/=+$/, "");
+  const binary = atob(body + "=".repeat((4 - (body.length % 4)) % 4));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
 
 /**
  * Encodes `vector` as standard, padded base64 of little-endian `f32`
@@ -21,23 +47,19 @@ const CHUNK = 0x8000;
  */
 export function encodeVector(vector: Vector | string, what = "vector"): string {
   if (typeof vector === "string") return vector;
-  const n = vector.length;
-  const view = new DataView(new ArrayBuffer(n * F32));
-  for (let i = 0; i < n; i++) {
+  const f32 = vector instanceof Float32Array ? vector : new Float32Array(vector.length);
+  for (let i = 0; i < vector.length; i++) {
     const x = vector[i];
     if (typeof x !== "number" || !Number.isFinite(x)) {
       throw new TypeError(`${what}: values must be finite numbers (no NaN or infinity)`);
     }
-    const f = Math.fround(x);
-    if (!Number.isFinite(f)) throw new TypeError(`${what}: a value is outside the f32 range`);
-    view.setFloat32(i * F32, f, true);
+    f32[i] = x;
+    if (!Number.isFinite(f32[i])) throw new TypeError(`${what}: a value is outside the f32 range`);
   }
-  const bytes = new Uint8Array(view.buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(binary);
+  if (LITTLE_ENDIAN) return toBase64(new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength));
+  const view = new DataView(new ArrayBuffer(f32.byteLength));
+  f32.forEach((x, i) => view.setFloat32(i * F32, x, true));
+  return toBase64(new Uint8Array(view.buffer));
 }
 
 /**
@@ -48,21 +70,20 @@ export function encodeVector(vector: Vector | string, what = "vector"): string {
  */
 export function decodeVector(encoded: string): Float32Array {
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new TypeError("vector is not valid base64");
-  const body = encoded.replace(/=+$/, "");
-  let binary: string;
+  let bytes: Uint8Array;
   try {
-    binary = atob(body + "=".repeat((4 - (body.length % 4)) % 4));
+    bytes = fromBase64(encoded);
   } catch {
     throw new TypeError("vector is not valid base64");
   }
-  if (binary.length % F32 !== 0) {
-    throw new TypeError(`base64 vector decodes to ${binary.length} bytes, not a multiple of ${F32}`);
+  if (bytes.length % F32 !== 0) {
+    throw new TypeError(`base64 vector decodes to ${bytes.length} bytes, not a multiple of ${F32}`);
   }
-  const view = new DataView(new ArrayBuffer(binary.length));
-  for (let i = 0; i < binary.length; i++) view.setUint8(i, binary.charCodeAt(i));
-  const out = new Float32Array(binary.length / F32);
-  for (let i = 0; i < out.length; i++) out[i] = view.getFloat32(i * F32, true);
-  return out;
+  if (LITTLE_ENDIAN && bytes.byteOffset % F32 === 0) {
+    return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / F32);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return Float32Array.from({ length: bytes.length / F32 }, (_, i) => view.getFloat32(i * F32, true));
 }
 
 type Row = Record<string, unknown>;
