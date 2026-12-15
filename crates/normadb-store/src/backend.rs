@@ -943,18 +943,14 @@ impl ObjectStoreClient {
             Err(e) => return Err(e),
         }
         if let Some(local) = &self.local {
-            if !self
+            return self
                 .write_local(
                     local,
                     rel_path,
                     Source::Bytes(bytes),
                     Publish::CreateIfAbsent,
                 )
-                .await?
-            {
-                return Ok(false);
-            }
-            return self.check_stored_size(rel_path, expected_size).await;
+                .await;
         }
         let parts =
             multipart::split_parts(&bytes, self.multipart_config.part_size_for(bytes.len()));
@@ -1108,13 +1104,9 @@ impl ObjectStoreClient {
                 file,
                 len: expected_size,
             };
-            if !self
+            return self
                 .write_local(local, rel_path, source, Publish::CreateIfAbsent)
-                .await?
-            {
-                return Ok(false);
-            }
-            return self.check_stored_size(rel_path, expected_size).await;
+                .await;
         }
         let len = usize::try_from(expected_size).map_err(|_| {
             NormaError::invalid_request(format!("{rel_path}: file exceeds the address space"))

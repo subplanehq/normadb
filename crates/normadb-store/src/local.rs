@@ -180,10 +180,12 @@ impl LocalDurable {
             .map(Path::to_path_buf);
         std::fs::create_dir_all(&absolute)
             .map_err(|e| io_err("cannot create database directory", &absolute, &e))?;
-        for dir in absolute.ancestors() {
-            sync_dir(dir).map_err(|e| io_err("cannot sync directory", dir, &e))?;
-            if deepest_existing.as_deref().is_none_or(|d| d == dir) {
-                break;
+        if let Some(existing) = deepest_existing.filter(|d| *d != absolute) {
+            for dir in absolute.ancestors().skip(1) {
+                sync_dir(dir).map_err(|e| io_err("cannot sync directory", dir, &e))?;
+                if dir == existing {
+                    break;
+                }
             }
         }
         let root = std::fs::canonicalize(&absolute)
@@ -237,7 +239,12 @@ impl LocalDurable {
             })?;
         self.ensure_dirs(parent)?;
         let staged = self.stage(dest, source)?;
-        let published = self.publish(&staged, dest, publish, sync);
+        let published = match sync {
+            DirSync::BeforeReturning => self
+                .flush()
+                .and_then(|()| self.publish(&staged, dest, publish)),
+            DirSync::BeforeNextCommitVisibleWrite => self.publish(&staged, dest, publish),
+        };
         if published.is_err() {
             remove_staged(&staged);
         }
@@ -300,10 +307,7 @@ impl LocalDurable {
         Ok(staged)
     }
 
-    fn publish(&self, staged: &Path, dest: &Path, publish: Publish, sync: DirSync) -> Result<bool> {
-        if sync == DirSync::BeforeReturning {
-            self.flush()?;
-        }
+    fn publish(&self, staged: &Path, dest: &Path, publish: Publish) -> Result<bool> {
         match publish {
             Publish::CreateIfAbsent => match std::fs::hard_link(staged, dest) {
                 Ok(()) => {
@@ -326,7 +330,10 @@ impl LocalDurable {
     }
 
     fn mark_dirty(&self, dir: &Path) {
-        self.domain.state.lock().dirty.insert(dir.to_path_buf());
+        let mut state = self.domain.state.lock();
+        if !state.dirty.contains(dir) {
+            state.dirty.insert(dir.to_path_buf());
+        }
     }
 
     /// Syncs every directory marked dirty before this call, sharing the
