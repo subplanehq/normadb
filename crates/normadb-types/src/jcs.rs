@@ -20,7 +20,7 @@
 //! the ECMAScript `Number.prototype.toString` form (RFC 8785 §3.2.2.3).
 
 use std::cmp::Ordering;
-use std::fmt::Write as _;
+use std::fmt;
 
 use serde::Serialize;
 use serde_json::{Number, Value};
@@ -30,6 +30,47 @@ use crate::id::Sha256;
 
 /// The largest integer magnitude a double represents exactly (2^53).
 pub const MAX_SAFE_INTEGER: u64 = 1 << 53;
+
+trait Sink: fmt::Write {
+    fn put(&mut self, s: &str) {
+        let _ = self.write_str(s);
+    }
+
+    fn put_char(&mut self, c: char) {
+        let _ = self.write_char(c);
+    }
+
+    fn reserve_hint(&mut self, _additional: usize) {}
+}
+
+impl Sink for String {
+    #[inline]
+    fn put(&mut self, s: &str) {
+        self.push_str(s);
+    }
+
+    #[inline]
+    fn put_char(&mut self, c: char) {
+        self.push(c);
+    }
+
+    #[inline]
+    fn reserve_hint(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+}
+
+struct HashSink(sha2::Sha256);
+
+impl fmt::Write for HashSink {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        sha2::Digest::update(&mut self.0, s.as_bytes());
+        Ok(())
+    }
+}
+
+impl Sink for HashSink {}
 
 /// Serializes a JSON value in RFC 8785 canonical form.
 ///
@@ -51,12 +92,34 @@ pub fn to_jcs_string(value: &Value) -> Result<String> {
 /// `invalid_request` when `value` holds a non-finite float or cannot be
 /// represented as JSON (for example a map with non-string keys).
 pub fn to_jcs_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    Ok(to_jcs_string(&to_json_value(value)?)?.into_bytes())
+}
+
+/// Converts `value` to a JSON value, rejecting the non-finite floats that
+/// `serde_json::to_value` would turn into `null`.
+///
+/// # Errors
+///
+/// As [`to_jcs_bytes`].
+pub fn to_json_value<T: Serialize + ?Sized>(value: &T) -> Result<Value> {
     value
         .serialize(finite::FiniteCheck)
         .map_err(|e| NormaError::invalid_request(e.0))?;
-    let v = serde_json::to_value(value)
-        .map_err(|e| NormaError::invalid_request(format!("cannot serialize to JSON: {e}")))?;
-    Ok(to_jcs_string(&v)?.into_bytes())
+    serde_json::to_value(value)
+        .map_err(|e| NormaError::invalid_request(format!("cannot serialize to JSON: {e}")))
+}
+
+/// The SHA-256 of `prefix` followed by the canonical JSON bytes of
+/// `value`, hashed as they are written instead of buffered.
+///
+/// # Errors
+///
+/// As [`to_jcs_string`].
+pub fn prefixed_jcs_sha256(prefix: &[u8], value: &Value) -> Result<Sha256> {
+    let mut sink = HashSink(sha2::Digest::new());
+    sha2::Digest::update(&mut sink.0, prefix);
+    write_value(&mut sink, value)?;
+    Ok(Sha256(sha2::Digest::finalize(sink.0).into()))
 }
 
 /// The SHA-256 of the canonical JSON bytes of `value`.
@@ -101,36 +164,36 @@ fn utf16_units(c: char) -> (u16, u16) {
     }
 }
 
-fn write_value(out: &mut String, v: &Value) -> Result<()> {
+fn write_value<S: Sink>(out: &mut S, v: &Value) -> Result<()> {
     match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
+        Value::Null => out.put("null"),
+        Value::Bool(true) => out.put("true"),
+        Value::Bool(false) => out.put("false"),
         Value::Number(n) => write_number(out, n)?,
         Value::String(s) => write_string(out, s),
         Value::Array(items) => {
-            out.push('[');
+            out.put_char('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.put_char(',');
                 }
                 write_value(out, item)?;
             }
-            out.push(']');
+            out.put_char(']');
         }
         Value::Object(map) => {
             let mut unique_key_members: Vec<(&String, &Value)> = map.iter().collect();
             unique_key_members.sort_unstable_by(|a, b| cmp_utf16(a.0, b.0));
-            out.push('{');
+            out.put_char('{');
             for (i, (k, val)) in unique_key_members.into_iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.put_char(',');
                 }
                 write_string(out, k);
-                out.push(':');
+                out.put_char(':');
                 write_value(out, val)?;
             }
-            out.push('}');
+            out.put_char('}');
         }
     }
     Ok(())
@@ -142,10 +205,10 @@ pub fn write_jcs_string(out: &mut String, s: &str) {
     write_string(out, s);
 }
 
-fn write_string(out: &mut String, s: &str) {
+fn write_string<S: Sink>(out: &mut S, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.reserve(s.len() + 2);
-    out.push('"');
+    out.reserve_hint(s.len() + 2);
+    out.put_char('"');
     let mut unescaped_ascii_safe_run_start = 0;
     for (i, &b) in s.as_bytes().iter().enumerate() {
         let short: Option<&str> = match b {
@@ -159,22 +222,22 @@ fn write_string(out: &mut String, s: &str) {
             0x00..=0x1F => None,
             _ => continue,
         };
-        out.push_str(&s[unescaped_ascii_safe_run_start..i]);
+        out.put(&s[unescaped_ascii_safe_run_start..i]);
         unescaped_ascii_safe_run_start = i + 1;
         match short {
-            Some(escape) => out.push_str(escape),
+            Some(escape) => out.put(escape),
             None => {
-                out.push_str("\\u00");
-                out.push(char::from(HEX[usize::from(b >> 4)]));
-                out.push(char::from(HEX[usize::from(b & 0x0F)]));
+                out.put("\\u00");
+                out.put_char(char::from(HEX[usize::from(b >> 4)]));
+                out.put_char(char::from(HEX[usize::from(b & 0x0F)]));
             }
         }
     }
-    out.push_str(&s[unescaped_ascii_safe_run_start..]);
-    out.push('"');
+    out.put(&s[unescaped_ascii_safe_run_start..]);
+    out.put_char('"');
 }
 
-fn write_number(out: &mut String, n: &Number) -> Result<()> {
+fn write_number<S: Sink>(out: &mut S, n: &Number) -> Result<()> {
     if let Some(u) = n.as_u64() {
         let _ = write!(out, "{u}");
         return Ok(());
@@ -184,7 +247,7 @@ fn write_number(out: &mut String, n: &Number) -> Result<()> {
         return Ok(());
     }
     match n.as_f64() {
-        Some(f) => write_f64(out, f),
+        Some(f) => write_f64_to(out, f),
         None => Err(NormaError::invalid_request(format!(
             "unsupported JSON number {n}"
         ))),
@@ -198,51 +261,55 @@ fn write_number(out: &mut String, n: &Number) -> Result<()> {
 ///
 /// `invalid_request` when `f` is NaN or infinite; nothing is written then.
 pub fn write_f64(out: &mut String, f: f64) -> Result<()> {
+    write_f64_to(out, f)
+}
+
+fn write_f64_to<S: Sink>(out: &mut S, f: f64) -> Result<()> {
     if !f.is_finite() {
         return Err(NormaError::invalid_request(format!(
             "{f} is not allowed in canonical JSON"
         )));
     }
     if f == 0.0 {
-        out.push('0');
+        out.put_char('0');
         return Ok(());
     }
     if f < 0.0 {
-        out.push('-');
+        out.put_char('-');
     }
     let (digits, exp) = shortest_digits(f.abs());
     let digit_count = i64::try_from(digits.len()).unwrap_or(i64::MAX);
     let decimal_point_pos = exp + 1;
     if digit_count <= decimal_point_pos && decimal_point_pos <= 21 {
-        out.push_str(&digits);
-        out.extend(std::iter::repeat_n(
-            '0',
-            usize::try_from(decimal_point_pos - digit_count).unwrap_or(0),
-        ));
+        out.put(&digits);
+        put_zeros(out, decimal_point_pos - digit_count);
     } else if 0 < decimal_point_pos && decimal_point_pos <= 21 {
         let split = usize::try_from(decimal_point_pos).unwrap_or(0);
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
+        out.put(&digits[..split]);
+        out.put_char('.');
+        out.put(&digits[split..]);
     } else if -6 < decimal_point_pos && decimal_point_pos <= 0 {
-        out.push_str("0.");
-        out.extend(std::iter::repeat_n(
-            '0',
-            usize::try_from(-decimal_point_pos).unwrap_or(0),
-        ));
-        out.push_str(&digits);
+        out.put("0.");
+        put_zeros(out, -decimal_point_pos);
+        out.put(&digits);
     } else {
         let e = decimal_point_pos - 1;
-        out.push_str(&digits[..1]);
+        out.put(&digits[..1]);
         if digit_count > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
+            out.put_char('.');
+            out.put(&digits[1..]);
         }
-        out.push('e');
-        out.push(if e < 0 { '-' } else { '+' });
+        out.put_char('e');
+        out.put_char(if e < 0 { '-' } else { '+' });
         let _ = write!(out, "{}", e.unsigned_abs());
     }
     Ok(())
+}
+
+fn put_zeros<S: Sink>(out: &mut S, n: i64) {
+    for _ in 0..n {
+        out.put_char('0');
+    }
 }
 
 /// Splits Rust's `{:e}` output `d[.ddd]e<exp>` into its digits and exponent.
@@ -900,6 +967,14 @@ mod tests {
         assert_eq!(
             h1,
             Sha256::digest(br#"{"a":{},"b":[1,{"a":true,"z":null}],"c":[]}"#)
+        );
+        assert_eq!(prefixed_jcs_sha256(b"", &v).unwrap(), h1);
+        let odd = json!({"s": "tab\t\u{1}\"é", "n": [-0.0, 1e21, 1.5e-7, 123_456_789_012_u64, -3]});
+        let mut prefixed = b"tag\n".to_vec();
+        prefixed.extend_from_slice(to_jcs_string(&odd).unwrap().as_bytes());
+        assert_eq!(
+            prefixed_jcs_sha256(b"tag\n", &odd).unwrap(),
+            Sha256::digest(&prefixed)
         );
     }
 }
