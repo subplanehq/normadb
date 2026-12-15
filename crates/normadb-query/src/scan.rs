@@ -984,8 +984,8 @@ impl QueryEngine {
                 u64::from(limits.max_bytes),
             ))
             .await?;
-            let next_cursor = match page.ids.last() {
-                Some(&id) if page.more => Some(encode_cursor(&ItemCursor {
+            let next_cursor = match page.last {
+                Some(id) if page.more => Some(encode_cursor(&ItemCursor {
                     tx: context.tx,
                     as_of: context.as_of.0,
                     manifest_sha256: context.manifest_sha256,

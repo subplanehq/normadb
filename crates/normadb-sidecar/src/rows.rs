@@ -813,16 +813,6 @@ impl LazyRowsSidecar {
             .map(EdgeOrd::new))
     }
 
-    /// The number of indexed edges whose `edge_id` is at most `eid`, from
-    /// the loaded `eid` pages of [`Self::edge_ord_pages`].
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the page was not loaded.
-    pub fn edge_ord_bound(&self, eid: EdgeId, pages: &PageSet) -> Result<usize> {
-        self.eid.count_le(eid.get(), pages)
-    }
-
     /// The row of the canonical `edges` file that holds `eid`, from loaded
     /// `eck` pages.
     ///

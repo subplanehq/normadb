@@ -584,9 +584,10 @@ never returned.
 `variants`, `facets` and `nodes` filters apply to versions only and fail
 with `invalid_request` for another target, as does an unknown edge or node
 kind. Predicates on `attrs` are not supported. No sidecar orders edges or
-mentions by state, so an edge scan reads every `graph.out` entry of the
-commit (in fixed-size chunks, holding only the next page) and a mention
-scan reads the mention tables once per segment.
+mentions by state: on first use a reader keeps, per segment, the
+`graph.out` entries with their `edge_id`s in `edge_id` order and the
+mention tables reduced to the fields a scan filters on. A scan then filters
+these in memory, stopping after the page unless `count` is set.
 
 ## 11. Reconstructed reads
 

@@ -28,7 +28,7 @@ use normadb_pack::DomainPack;
 use normadb_sidecar::bitmaps::{key_acl, key_flag, key_lifecycle, key_tier};
 use normadb_sidecar::{
     coalesce_ranges, paged_sections, remote_sections, BitmapsSidecar, DeltaPatchSidecar,
-    FetchedRanges, HintsSidecar, LazyGraphSidecar, LazyLexicalSidecar, LazyRowsSidecar,
+    FetchedRanges, GraphEntry, HintsSidecar, LazyGraphSidecar, LazyLexicalSidecar, LazyRowsSidecar,
     LazyUriSidecar, LazyVectorSidecar, NrmxLayout, NrmxSections, PagePlan, PageSet, PagedOpen,
     PatchOverride, PatchSidecar, TemporalSidecar, VersionStateOverride,
 };
@@ -37,8 +37,8 @@ use normadb_store::{
     SegmentIdRanges, SegmentRowCounts, Verification, WalEntry, BLOCK_SIZE,
 };
 use normadb_types::{
-    AclSet, AclSetId, BatchId, DbSettings, EdgeId, EdgeOrd, ErrorCode, LayoutEpoch, Lifecycle,
-    MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType, Tx, VersionId,
+    AclSet, AclSetId, Assertion, BatchId, Day, DbSettings, EdgeId, EdgeOrd, ErrorCode, LayoutEpoch,
+    Lifecycle, MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType, Tx, VersionId,
     VersionOrd,
 };
 use roaring::RoaringBitmap;
@@ -201,6 +201,8 @@ pub(crate) struct HeavySidecars {
     graph_in: OnceCell<LazyGraphSidecar>,
     vectors: BTreeMap<String, OnceCell<LazyVectorSidecar>>,
     lexical: BTreeMap<String, OnceCell<LazyLexicalSidecar>>,
+    edge_heads: OnceCell<Box<[EdgeHead]>>,
+    mentions: OnceCell<SegmentMentions>,
 }
 
 impl HeavySidecars {
@@ -208,6 +210,8 @@ impl HeavySidecars {
         Self {
             graph_out: OnceCell::new(),
             graph_in: OnceCell::new(),
+            edge_heads: OnceCell::new(),
+            mentions: OnceCell::new(),
             vectors: pack
                 .definition()
                 .vector_space
@@ -271,7 +275,11 @@ impl HeavySidecars {
             .values()
             .filter_map(OnceCell::get)
             .map(LazyLexicalSidecar::resident_bytes);
-        graph.chain(vectors).chain(lexical).sum()
+        let edges = self
+            .edge_heads
+            .get()
+            .map_or(0, |h| (h.len() * std::mem::size_of::<EdgeHead>()) as u64);
+        graph.chain(vectors).chain(lexical).sum::<u64>() + edges
     }
 }
 
@@ -363,7 +371,6 @@ pub struct LoadedSegment {
     acl_rows: Arc<Vec<AclSetRow>>,
     nodes: NodeTable,
     fully_shadowed: Arc<OnceLock<RoaringBitmap>>,
-    mention_tables: Arc<OnceCell<Arc<SegmentMentions>>>,
     /// The hash of `wal/<id>.parquet` when the segment is a write-ahead
     /// log entry built in memory at adoption.
     wal_sha: Option<Sha256>,
@@ -542,6 +549,8 @@ impl LoadedSegment {
 /// concurrent object-store requests of a many-segment manifest.
 const SEGMENT_LOAD_CONCURRENCY: usize = 16;
 
+const EDGE_HEAD_CHUNK: usize = 65_536;
+
 /// The sidecars read and pinned at adoption.
 const LIGHT_SIDECARS: [&str; 5] = ["rows", "temporal", "bitmaps", "hints", "uri"];
 
@@ -644,100 +653,136 @@ impl MentionIndex {
     }
 }
 
+/// An edge a segment's `graph.out` indexes, with the state it is indexed
+/// at: what an edge scan filters on.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct EdgeHead {
+    pub id: EdgeId,
+    pub ord: u32,
+    pub valid_from: Day,
+    pub valid_to: Day,
+    pub asserted_at: Assertion,
+    pub end_asserted_at: Assertion,
+    pub acl: u32,
+    pub flags: u32,
+    pub kind: u16,
+    pub lifecycle: Lifecycle,
+    pub tier: u8,
+}
+
+impl EdgeHead {
+    fn of_entry(id: EdgeId, e: &GraphEntry) -> Self {
+        Self {
+            id,
+            ord: e.edge_ord,
+            valid_from: e.valid_from,
+            valid_to: e.valid_to,
+            asserted_at: e.asserted_at,
+            end_asserted_at: e.end_asserted_at,
+            acl: e.acl_set_id,
+            flags: e.flags,
+            kind: e.kind,
+            lifecycle: e.lifecycle_state(),
+            tier: e.tier,
+        }
+    }
+}
+
 /// The `mentions` rows of one segment, reduced to what a mention scan
 /// filters on, with the segment's `mention_state`, `withdrawals` and
 /// mention `erasures` rows.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct SegmentMentions {
-    content: Vec<MentionHead>,
+    content: Vec<MentionContent>,
     states: Vec<MentionStateHead>,
+    batches: Vec<String>,
     withdrawn: Vec<String>,
     erased: Vec<MentionId>,
 }
 
-#[derive(Clone, Debug)]
-struct MentionHead {
+#[derive(Copy, Clone, Debug)]
+struct MentionContent {
     id: MentionId,
     pos: u64,
     version: VersionId,
-    expected_kind: Option<String>,
+    kind: Option<u16>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug)]
 struct MentionStateHead {
     id: MentionId,
     tx: Tx,
     node: Option<NodeId>,
     lifecycle: Lifecycle,
     confidence: u16,
-    batch_id: String,
+    batch: usize,
 }
 
-/// One mention of a commit with its state at the commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CatalogMention {
+/// A mention as a mention scan filters it: the version its span lies in,
+/// the pack position of its `expected_kind`, and its state at the commit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MentionHead {
     pub id: MentionId,
-    pub seg: usize,
-    pub pos: u64,
     pub version: VersionId,
-    pub expected_kind: Option<String>,
+    pub kind: Option<u16>,
     pub node: Option<NodeId>,
     pub lifecycle: Lifecycle,
     pub confidence: u16,
 }
 
-/// Every mention of a commit that has a content row and a state row and
-/// is neither erased nor from a withdrawn batch, sorted by ID.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct MentionCatalog {
-    pub mentions: Vec<CatalogMention>,
+/// A mention of a commit with the segment and row of its content.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogMention {
+    pub head: MentionHead,
+    pub seg: usize,
+    pub pos: u64,
 }
 
-fn build_mention_catalog(tables: &[Arc<SegmentMentions>]) -> MentionCatalog {
-    let mut content: BTreeMap<MentionId, (usize, &MentionHead)> = BTreeMap::new();
+fn build_mention_catalog(tables: &[&SegmentMentions]) -> Box<[CatalogMention]> {
+    let mut content: BTreeMap<MentionId, (usize, MentionContent)> = BTreeMap::new();
     let mut first: HashMap<MentionId, (Tx, usize, &str)> = HashMap::new();
-    let mut latest: HashMap<MentionId, (Tx, usize, &MentionStateHead)> = HashMap::new();
+    let mut latest: HashMap<MentionId, (Tx, usize, MentionStateHead)> = HashMap::new();
     let mut withdrawn: HashSet<&str> = HashSet::new();
     let mut erased: HashSet<MentionId> = HashSet::new();
     for (si, t) in tables.iter().enumerate() {
-        for h in &t.content {
-            content.entry(h.id).or_insert((si, h));
+        for c in &t.content {
+            content.entry(c.id).or_insert((si, *c));
         }
         for r in &t.states {
-            let f = first.entry(r.id).or_insert((r.tx, si, &r.batch_id));
+            let batch = t.batches.get(r.batch).map_or("", String::as_str);
+            let f = first.entry(r.id).or_insert((r.tx, si, batch));
             if (r.tx, si) < (f.0, f.1) {
-                *f = (r.tx, si, &r.batch_id);
+                *f = (r.tx, si, batch);
             }
-            match latest.get(&r.id) {
-                Some(l) if (l.0, l.1) > (r.tx, si) => {}
-                _ => {
-                    latest.insert(r.id, (r.tx, si, r));
-                }
+            let l = latest.entry(r.id).or_insert((r.tx, si, *r));
+            if (r.tx, si) >= (l.0, l.1) {
+                *l = (r.tx, si, *r);
             }
         }
         withdrawn.extend(t.withdrawn.iter().map(String::as_str));
         erased.extend(t.erased.iter().copied());
     }
-    let mut mentions = Vec::with_capacity(content.len());
-    for (id, (seg, h)) in content {
-        let Some(&(_, _, st)) = latest.get(&id) else {
-            continue;
-        };
-        if erased.contains(&id) || first.get(&id).is_some_and(|f| withdrawn.contains(f.2)) {
-            continue;
-        }
-        mentions.push(CatalogMention {
-            id,
-            seg,
-            pos: h.pos,
-            version: h.version,
-            expected_kind: h.expected_kind.clone(),
-            node: st.node,
-            lifecycle: st.lifecycle,
-            confidence: st.confidence,
-        });
-    }
-    MentionCatalog { mentions }
+    content
+        .into_iter()
+        .filter_map(|(id, (seg, c))| {
+            let &(_, _, st) = latest.get(&id)?;
+            if erased.contains(&id) || first.get(&id).is_some_and(|f| withdrawn.contains(f.2)) {
+                return None;
+            }
+            Some(CatalogMention {
+                head: MentionHead {
+                    id,
+                    version: c.version,
+                    kind: c.kind,
+                    node: st.node,
+                    lifecycle: st.lifecycle,
+                    confidence: st.confidence,
+                },
+                seg,
+                pos: c.pos,
+            })
+        })
+        .collect()
 }
 
 /// The merged redirect table of a commit (spec 01 §9.2): every node's
@@ -842,7 +887,7 @@ pub struct LoadedCommit {
     /// The mention index, built on the first graph read.
     mentions: Arc<OnceCell<Option<Arc<MentionIndex>>>>,
     /// Every mention with its state, built on the first mention scan.
-    mention_catalog: Arc<OnceCell<Arc<MentionCatalog>>>,
+    mention_catalog: Arc<OnceCell<Box<[CatalogMention]>>>,
     /// Erased nodes (`true`: the whole node, `false`: its attributes),
     /// read from the `erasures` rows on first use.
     erased_nodes: Arc<OnceCell<Arc<BTreeMap<NodeId, bool>>>>,
@@ -1797,9 +1842,9 @@ impl LoadedCommit {
         })))
     }
 
-    async fn segment_mentions(&self, seg: &LoadedSegment) -> Result<Arc<SegmentMentions>> {
-        let t = seg
-            .mention_tables
+    async fn segment_mentions<'a>(&self, seg: &'a LoadedSegment) -> Result<&'a SegmentMentions> {
+        seg.heavy
+            .mentions
             .get_or_try_init(|| async {
                 let (content, states, ws, es) = futures::future::try_join4(
                     scan_table::<MentionRow>(&self.store, seg, "mentions"),
@@ -1808,45 +1853,57 @@ impl LoadedCommit {
                     scan_table::<ErasureRow>(&self.store, seg, "erasures"),
                 )
                 .await?;
-                let mut out = SegmentMentions {
-                    content: Vec::with_capacity(content.len()),
-                    states: Vec::with_capacity(states.len()),
+                let kind = |name: Option<&str>| {
+                    name.and_then(|k| self.pack.node_kind_index(k))
+                        .and_then(|i| u16::try_from(i).ok())
+                };
+                let mut batch_ids: BTreeMap<String, usize> = BTreeMap::new();
+                let mut heads = Vec::with_capacity(states.len());
+                for r in states {
+                    let next = batch_ids.len();
+                    heads.push(MentionStateHead {
+                        id: r.mention_id,
+                        tx: r.tx,
+                        node: r.node_id,
+                        lifecycle: r.lifecycle,
+                        confidence: r.confidence,
+                        batch: *batch_ids.entry(r.batch_id).or_insert(next),
+                    });
+                }
+                let mut batches = vec![String::new(); batch_ids.len()];
+                for (b, i) in batch_ids {
+                    if let Some(slot) = batches.get_mut(i) {
+                        *slot = b;
+                    }
+                }
+                Ok::<_, NormaError>(SegmentMentions {
+                    content: (0u64..)
+                        .zip(content)
+                        .map(|(pos, r)| MentionContent {
+                            id: r.mention_id,
+                            pos,
+                            version: r.span.version_id,
+                            kind: kind(r.expected_kind.as_deref()),
+                        })
+                        .collect(),
+                    states: heads,
+                    batches,
                     withdrawn: ws.into_iter().map(|w| w.batch_id).collect(),
                     erased: es
                         .into_iter()
                         .filter(|e| e.target_type == TargetType::Mention.as_str())
                         .filter_map(|e| MentionId::new(e.target_id))
                         .collect(),
-                };
-                for (pos, r) in (0u64..).zip(content) {
-                    out.content.push(MentionHead {
-                        id: r.mention_id,
-                        pos,
-                        version: r.span.version_id,
-                        expected_kind: r.expected_kind,
-                    });
-                }
-                for r in states {
-                    out.states.push(MentionStateHead {
-                        id: r.mention_id,
-                        tx: r.tx,
-                        node: r.node_id,
-                        lifecycle: r.lifecycle,
-                        confidence: r.confidence,
-                        batch_id: r.batch_id,
-                    });
-                }
-                Ok::<_, NormaError>(Arc::new(out))
+                })
             })
-            .await?;
-        Ok(Arc::clone(t))
+            .await
     }
 
-    /// Every mention of the commit with its state (spec 01 §9.1), built on
-    /// first use from the `mentions`, `mention_state`, `withdrawals` and
-    /// `erasures` rows of every segment; each segment's rows are read once
-    /// and kept with the segment.
-    pub(crate) async fn mention_catalog(&self) -> Result<Arc<MentionCatalog>> {
+    /// Every mention of the commit with its state (spec 01 §9.1), sorted
+    /// by ID, built on first use from the `mentions`, `mention_state`,
+    /// `withdrawals` and `erasures` rows of every segment; each segment's
+    /// rows are read once and kept, reduced, with the segment.
+    pub(crate) async fn mention_catalog(&self) -> Result<&[CatalogMention]> {
         let c = self
             .mention_catalog
             .get_or_try_init(|| async {
@@ -1854,14 +1911,72 @@ impl LoadedCommit {
                 for s in &self.segments {
                     reads.push(self.segment_mentions(s));
                 }
-                let tables: Vec<Arc<SegmentMentions>> = futures::stream::iter(reads)
+                let tables: Vec<&SegmentMentions> = futures::stream::iter(reads)
                     .buffered(SEGMENT_LOAD_CONCURRENCY)
                     .try_collect()
                     .await?;
-                Ok::<_, NormaError>(Arc::new(build_mention_catalog(&tables)))
+                Ok::<_, NormaError>(build_mention_catalog(&tables))
             })
             .await?;
-        Ok(Arc::clone(c))
+        Ok(c)
+    }
+
+    /// The edges `graph.out` indexes in each segment with the state they
+    /// are indexed at, sorted by `edge_id`, tombstones included. Built on
+    /// first use per segment from its `graph.out` entries and `eid` column,
+    /// and kept with the segment.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a sidecar cannot be read or holds an unknown `EdgeOrd`.
+    pub(crate) async fn edge_heads(&self) -> Result<Vec<&[EdgeHead]>> {
+        let mut loads = Vec::with_capacity(self.segments.len());
+        for si in 0..self.segments.len() {
+            loads.push(async move {
+                let s = self.segment(si)?;
+                let heads = s
+                    .heavy
+                    .edge_heads
+                    .get_or_try_init(|| self.build_edge_heads(si))
+                    .await?;
+                Ok::<_, NormaError>(&**heads)
+            });
+        }
+        futures::stream::iter(loads)
+            .buffered(SEGMENT_LOAD_CONCURRENCY)
+            .try_collect()
+            .await
+    }
+
+    async fn build_edge_heads(&self, si: usize) -> Result<Box<[EdgeHead]>> {
+        let g = self.graph(si, Direction::Out).await?;
+        let s = self.segment(si)?;
+        let limit = FetchLimit::default();
+        let ords = (0..s.rows.edge_count())
+            .filter_map(|o| u32::try_from(o).ok())
+            .map(EdgeOrd::new);
+        let pages = self
+            .eid_pages(si, &s.rows.edge_id_pages(ords), &limit)
+            .await?;
+        let n = g.entry_count();
+        let mut heads = Vec::with_capacity(n);
+        let mut start = 0;
+        while start < n {
+            let end = start.saturating_add(EDGE_HEAD_CHUNK).min(n);
+            let fetched = match g.entries_fetch_range(start..end)? {
+                None => FetchedRanges::new(),
+                Some(r) => self.fetch_ranges(si, "graph.out", vec![r], &limit).await?,
+            };
+            for e in g.entries(start..end, &fetched)? {
+                let id = s.rows.edge_id(e.edge_ord(), &pages)?.ok_or_else(|| {
+                    NormaError::corrupt(format!("graph entry with unknown EdgeOrd {}", e.edge_ord))
+                })?;
+                heads.push(EdgeHead::of_entry(id, &e));
+            }
+            start = end;
+        }
+        heads.sort_unstable_by_key(|h| h.id);
+        Ok(heads.into_boxed_slice())
     }
 
     /// Reads the rows at `positions` of `table` in segment `seg`, in the
@@ -2308,7 +2423,6 @@ async fn load_segment(
         acl_rows: Arc::new(Vec::new()),
         nodes: NodeTable::Stored(Arc::new(StoredNodeTable::default())),
         fully_shadowed: Arc::new(OnceLock::new()),
-        mention_tables: Arc::new(OnceCell::new()),
         wal_sha: None,
         unlayered: None,
     };
@@ -2389,7 +2503,6 @@ pub(crate) fn memory_segment(
         nodes: NodeTable::Memory(Arc::new(nodes)),
         memory: Some(Arc::new(data)),
         fully_shadowed: Arc::new(OnceLock::new()),
-        mention_tables: Arc::new(OnceCell::new()),
         wal_sha: None,
         unlayered: None,
     })

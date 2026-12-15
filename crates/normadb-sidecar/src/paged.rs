@@ -576,18 +576,6 @@ impl PagedU64 {
             .ok_or_else(|| corrupt("paged column shorter than its count"))
     }
 
-    pub(crate) fn count_le(&self, k: u64, pages: &PageSet) -> Result<usize> {
-        if self.last.is_none_or(|l| k >= l) {
-            return Ok(self.count);
-        }
-        let Some(p) = self.fences.partition_point(|&f| f <= k).checked_sub(1) else {
-            return Ok(0);
-        };
-        let page = self.paged.page(p, pages)?;
-        let n = page.len() / 8;
-        Ok(p * U64_PAGE_ENTRIES + partition_point(n, |j| u64_at(page, j) <= k))
-    }
-
     pub(crate) fn find(&self, k: u64, pages: &PageSet) -> Result<Option<usize>> {
         let Some(p) = self.page_of_key(k) else {
             return Ok(None);
