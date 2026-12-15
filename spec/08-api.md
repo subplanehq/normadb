@@ -290,6 +290,58 @@ caller can hold `read` on a shared `public-law` and `read`, `write` and
   names are ignored, and an invalid pattern or label makes the token
   `401 unauthenticated`.
 
+**OIDC signing keys.** Each configured key may carry a key ID: the JWK
+`kid`, or `hs256_kid`, `rsa_pem_kid` and `ec_pem_kid` for the single keys.
+When more than one key is configured, every key needs a distinct key ID
+(start-up fails otherwise) and a token without a `kid` header is
+`401 unauthenticated`; a token is checked only against the key with its
+`kid`. With one key, a token without `kid` is checked against it.
+
+**Grant ceilings.** `key_ceilings.<kid>` bounds what the key with that key
+ID may grant, and `default_ceiling` bounds every key without an entry
+(including a single key without key ID):
+
+```toml
+[auth.key_ceilings.tenant-acme]
+databases = ["tenant-acme-*"]
+permissions = ["read", "write"]
+label_prefixes = ["group:acme:"]
+```
+
+A verified token whose claims exceed the ceiling of the key that signed it
+is `401 unauthenticated`, before any database is opened. Within the
+ceiling means all of the following:
+
+- every flat `databases` entry and every grant `pattern` lies within one of
+  the ceiling's `databases` patterns. Pattern A lies within pattern B when
+  every database A can match is matched by B: any pattern within `*`; an
+  exact name within the same name or within a `prefix*` it starts with; a
+  `prefix*` within a `bound*` when `prefix` starts with `bound`; `*` only
+  within `*`. Comparison is byte-wise and case-sensitive, as grant
+  matching is. A flat entry is read as a pattern, so a flat `tenant-*` is
+  treated as the prefix pattern. An invalid pattern on either side is
+  never within;
+- every flat permission and every grant permission is in the ceiling's
+  `permissions` (unknown permission names are dropped before the check);
+- every flat label and every grant label other than `public` starts with
+  one of the ceiling's `label_prefixes`. Prefixes are raw string prefixes,
+  so `group:acme` also admits `group:acmecorp`; end a prefix with a
+  separator. `""` admits every label.
+
+Empty lists admit nothing, so an empty `[auth.default_ceiling]` lets keys
+without their own ceiling sign only tokens that grant no database,
+permission or label. A `key_ceilings` entry naming no configured key ID or
+holding an invalid pattern fails start-up. A key with no ceiling at all
+(no entry and no `default_ceiling`) may grant anything, as before
+ceilings existed; `normad` logs a warning for each such key at start-up.
+
+**Limits.** A server runs one verifier: static tokens or OIDC, never both.
+Callers of both kinds go through one OIDC issuer, or through separate
+`normad` processes. Static tokens, token files, keys and ceilings are read
+at start-up only: rotating a key, revoking a token or changing a ceiling
+needs a restart (a rolling restart behind a load balancer keeps the
+service up).
+
 | Permission | Allows |
 |---|---|
 | `read` | Query, lookup, text, traverse, head, changes |

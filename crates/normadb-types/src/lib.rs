@@ -37,10 +37,10 @@ pub use id::{
     ReviewId, SegmentId, Sha256, Tx, VersionId, VersionOrd,
 };
 pub use model::{
-    erased_node_uri, AclSet, CommitKind, CompactionSettings, DatabaseGrant, DbSettings, Flags,
-    HiddenContextMode, Identity, Lifecycle, NodeClass, Permission, Source, StateHistoryPolicy,
-    TargetType, Verdict, VersionKey, WalSettings, ERASED_URI_PREFIX, FLAG_REVERIFY_NEEDED,
-    RESERVED_MASK,
+    erased_node_uri, validate_database_pattern, AclSet, CommitKind, CompactionSettings,
+    DatabaseGrant, DbSettings, Flags, HiddenContextMode, Identity, Lifecycle, NodeClass,
+    Permission, Source, StateHistoryPolicy, TargetType, Verdict, VersionKey, WalSettings,
+    ERASED_URI_PREFIX, FLAG_REVERIFY_NEEDED, PUBLIC_LABEL, RESERVED_MASK,
 };
 pub use span::{LocalSpan, Span};
 pub use state_hash::{edge_state_hash, version_state_hash, StateHashInput};

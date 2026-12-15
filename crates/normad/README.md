@@ -16,6 +16,16 @@ metrics, background maintenance, and the offline maintenance subcommands
 
 Run `normad --help` and `normad <command> --help` for flags.
 
+## Authentication
+
+`[auth]` selects one verifier, `mode = "static"` or `mode = "oidc"`, read
+at start-up only (spec 08 §3). With OIDC, give each key a key ID when
+there are several (tokens must then carry `kid`), and bound each key with
+`[auth.key_ceilings.<kid>]` (`databases`, `permissions`,
+`label_prefixes`) or `[auth.default_ceiling]`. A token claiming more than
+its signing key's ceiling gets `401`. A key without any ceiling may grant
+anything and is logged as a warning at start-up.
+
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,

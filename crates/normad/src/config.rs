@@ -373,6 +373,41 @@ pub struct OidcConfig {
     /// pattern to permissions. Unset: no scoped grants.
     #[serde(default)]
     pub grants_claim: Option<String>,
+    /// Key ID of the `hs256_secret` key.
+    #[serde(default)]
+    pub hs256_kid: Option<String>,
+    /// Key ID of the `rsa_pem` / `rsa_pem_file` key.
+    #[serde(default)]
+    pub rsa_pem_kid: Option<String>,
+    /// Key ID of the `ec_pem` / `ec_pem_file` key.
+    #[serde(default)]
+    pub ec_pem_kid: Option<String>,
+    /// The grant ceiling of each key, by key ID.
+    #[serde(default)]
+    pub key_ceilings: BTreeMap<String, GrantCeiling>,
+    /// The grant ceiling of every key without an entry in `key_ceilings`.
+    /// Unset: such a key may grant anything.
+    #[serde(default)]
+    pub default_ceiling: Option<GrantCeiling>,
+}
+
+/// The most an OIDC signing key may grant (spec 08 §3). A token whose
+/// databases, grants, permissions or labels exceed the ceiling of the key
+/// that signed it is rejected. Empty lists grant nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantCeiling {
+    /// Database patterns (`*`, a name, or a name prefix followed by `*`)
+    /// every claimed database and grant pattern must lie within.
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// The permissions a token may claim, flat or in a grant.
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    /// Every claimed label other than `public` must start with one of
+    /// these strings; `""` admits every label.
+    #[serde(default)]
+    pub label_prefixes: Vec<String>,
 }
 
 impl fmt::Debug for OidcConfig {
@@ -395,6 +430,11 @@ impl fmt::Debug for OidcConfig {
             .field("permissions_claim", &self.permissions_claim)
             .field("leeway_secs", &self.leeway_secs)
             .field("grants_claim", &self.grants_claim)
+            .field("hs256_kid", &self.hs256_kid)
+            .field("rsa_pem_kid", &self.rsa_pem_kid)
+            .field("ec_pem_kid", &self.ec_pem_kid)
+            .field("key_ceilings", &self.key_ceilings)
+            .field("default_ceiling", &self.default_ceiling)
             .finish()
     }
 }
@@ -425,6 +465,11 @@ impl OidcConfig {
             permissions_claim: default_permissions_claim(),
             leeway_secs: default_leeway(),
             grants_claim: None,
+            hs256_kid: None,
+            rsa_pem_kid: None,
+            ec_pem_kid: None,
+            key_ceilings: BTreeMap::new(),
+            default_ceiling: None,
         }
     }
 }
@@ -1189,6 +1234,50 @@ mod tests {
         assert!(validate_db_name("ny-law_1").is_ok());
         assert!(validate_db_name("a/b").is_err());
         assert!(validate_db_name("").is_err());
+    }
+
+    #[test]
+    fn oidc_key_ceilings_from_toml() {
+        let c = ServerConfig::from_toml(
+            r#"
+            [auth]
+            mode = "oidc"
+            issuer = "https://idp"
+            audience = ["normad"]
+            hs256_secret = "s"
+            hs256_kid = "tenant-acme"
+            [auth.key_ceilings.tenant-acme]
+            databases = ["tenant-acme-*"]
+            permissions = ["read", "write"]
+            label_prefixes = ["group:acme:"]
+            [auth.default_ceiling]
+            "#,
+        )
+        .unwrap();
+        let AuthConfig::Oidc(o) = c.auth else {
+            panic!("oidc expected")
+        };
+        assert_eq!(o.hs256_kid.as_deref(), Some("tenant-acme"));
+        let ceiling = &o.key_ceilings["tenant-acme"];
+        assert_eq!(ceiling.databases, vec!["tenant-acme-*".to_owned()]);
+        assert_eq!(
+            ceiling.permissions,
+            vec![Permission::Read, Permission::Write]
+        );
+        assert_eq!(ceiling.label_prefixes, vec!["group:acme:".to_owned()]);
+        assert_eq!(o.default_ceiling, Some(GrantCeiling::default()));
+        assert!(ServerConfig::from_toml(
+            r#"
+            [auth]
+            mode = "oidc"
+            issuer = "https://idp"
+            audience = ["normad"]
+            hs256_secret = "s"
+            [auth.default_ceiling]
+            prefixes = ["x"]
+            "#,
+        )
+        .is_err());
     }
 
     #[test]
