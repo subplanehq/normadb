@@ -15,9 +15,9 @@
         },
         {
           "type": "string",
-          "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+          "pattern": "^(?:[A-Za-z0-9+/]{16})*(?:[A-Za-z0-9+/]{5}[AQgw](?:==)?|[A-Za-z0-9+/]{10}[AEIMQUYcgkosw048]=?)?$",
           "contentEncoding": "base64",
-          "description": "The values as little-endian IEEE 754 f32, 4 bytes each, in standard base64 (RFC 4648 §4); padding is optional. About half the size of the array form and decoded to the same bits."
+          "description": "The values as little-endian IEEE 754 f32, 4 bytes each, in standard base64 (RFC 4648 §4); padding is optional and unused trailing bits are zero. About half the size of the array form and decoded to the same bits."
         }
       ],
       "description": "A passage vector. Both forms are stored identically. NaN, infinity and numbers outside the f32 range are rejected as invalid_request; the dimension and (for cosine spaces) unit norm are checked after decoding (K10)."

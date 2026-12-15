@@ -278,6 +278,8 @@ fn type_matches(t: &str, v: &Value) -> bool {
     }
 }
 
+const VECTOR_BASE64_PATTERN: &str = r"^(?:[A-Za-z0-9+/]{16})*(?:[A-Za-z0-9+/]{5}[AQgw](?:==)?|[A-Za-z0-9+/]{10}[AEIMQUYcgkosw048]=?)?$";
+
 /// The fixed set of patterns the published schemas use.
 fn pattern_matches(p: &str, x: &str) -> bool {
     let all = |n: usize, f: fn(u8) -> bool| x.len() == n && x.bytes().all(f);
@@ -299,12 +301,16 @@ fn pattern_matches(p: &str, x: &str) -> bool {
             c.is_ascii_digit()
                 || (c.is_ascii_uppercase() && !matches!(c, b'I' | b'L' | b'O' | b'U'))
         }),
-        "^[A-Za-z0-9+/]*={0,2}$" => {
-            let body = x.trim_end_matches('=');
-            x.len() - body.len() <= 2
-                && body
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+        VECTOR_BASE64_PATTERN => {
+            use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+            use base64::Engine as _;
+            GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                GeneralPurposeConfig::new()
+                    .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+            )
+            .decode(x)
+            .is_ok_and(|b| b.len() % 4 == 0)
         }
         other => panic!("unsupported schema pattern {other:?}; extend pattern_matches"),
     }
