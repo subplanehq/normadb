@@ -439,6 +439,18 @@ Semantics are in [06](06-query.md) §10.1. The response carries `context`,
 A cursor from another scan, commit or label set fails with
 `invalid_request`.
 
+`target` (`versions`, the default, `edges` or `mentions`) lists edges or
+mentions instead of versions, for example every `proposed` edge of a
+review queue:
+```json
+{"target": "edges", "mode": "timeline", "lifecycle": ["proposed"],
+ "filter": {"kinds": ["amends"]}, "page": {"limit": 100}, "count": true}
+```
+The response then also carries `target`, `rows` is empty, and the page is
+in `edges` (each `{edge, src, dst}`) or `mentions` (each
+`{mention, node}`). A version scan's request and response are unchanged:
+`target`, `edges` and `mentions` are absent.
+
 ### 5.6 Changes
 Returns change-log rows ([03](03-commits.md) §9) for commits after
 `from_tx`, in order, with the next cursor. Rows for items the caller cannot

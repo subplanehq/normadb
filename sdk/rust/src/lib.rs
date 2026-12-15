@@ -124,6 +124,8 @@ mod tests {
         let s = ScanRequest::timeline(Some("2020-01-01"), None).count(true);
         assert_send(&db.scan(&s));
         assert_send(&db.scan_all(&s));
+        assert_send(&db.scan_all_edges(&s));
+        assert_send(&db.scan_all_mentions(&s));
         assert_send(&db.changes_all(None));
         assert_send(&db.head());
         assert_send(&db.verify(None));

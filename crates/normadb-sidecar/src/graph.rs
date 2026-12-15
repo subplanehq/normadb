@@ -18,6 +18,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
+use std::ops::Range;
 
 use bytes::Bytes;
 use normadb_arith::bloom::BloomFilter;
@@ -516,6 +517,16 @@ impl<'a> GraphSlice<'a> {
     }
 }
 
+fn entry_bytes(range: Range<usize>) -> Result<Range<usize>> {
+    match (
+        range.start.checked_mul(ENTRY_LEN),
+        range.end.checked_mul(ENTRY_LEN),
+    ) {
+        (Some(a), Some(b)) if a <= b => Ok(a..b),
+        _ => Err(corrupt("graph entry range out of bounds")),
+    }
+}
+
 /// Checks every encoded entry of `ents` (a whole number of entries): the
 /// reserved byte, the lifecycle code and the assertion days.
 fn check_entries(ents: &[u8]) -> Result<()> {
@@ -981,6 +992,31 @@ impl LazyGraphSidecar {
             .sum::<u64>()
             + to_u64(i.nfilt.as_bytes().len())
             + self.ents.resident_len()
+    }
+
+    /// The file range holding entries `range` of `ents` (positions over
+    /// every node's slice in turn); `None` when `ents` is resident.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when `range` lies outside `ents`.
+    pub fn entries_fetch_range(&self, range: Range<usize>) -> Result<Option<Range<u64>>> {
+        self.ents.fetch_range(entry_bytes(range)?)
+    }
+
+    /// Entries `range` of `ents`, in file order. A remote `ents` is read
+    /// from `fetched` (the range of [`Self::entries_fetch_range`]).
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when `range` lies outside `ents`, was not fetched, or holds
+    /// an invalid entry.
+    pub fn entries(&self, range: Range<usize>, fetched: &FetchedRanges) -> Result<Vec<GraphEntry>> {
+        let bytes = self.ents.get(entry_bytes(range)?, fetched)?;
+        if matches!(self.ents, Section::Remote { .. }) {
+            check_entries(bytes)?;
+        }
+        Ok(GraphSlice { bytes }.iter().collect())
     }
 
     /// The file ranges [`Self::node_entries`] reads for the same arguments.

@@ -1624,3 +1624,64 @@ async fn lookup_exposes_state_hash() {
         Some("ab")
     );
 }
+
+#[tokio::test]
+async fn edge_and_mention_scans_carry_the_target() {
+    let m = Mock::start(|s| {
+        let b: Value = serde_json::from_str(&s.body).unwrap();
+        let node = json!({"uri": "/s", "node_id": 2, "kind": "k", "scope": "us", "authority": 1, "redirected_from": []});
+        let source = json!({"uri": "https://example.org", "producer": "alice"});
+        let mut page = json!({"normadb": "0.1", "context": ctx(Value::Null),
+            "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "mode": "in_force",
+            "order": "valid_from_asc", "target": b["target"], "rows": [], "total_count": 1,
+            "next_cursor": null, "budget": {"max_bytes": 100, "used_bytes": 50},
+            "result_sha256": "ff"});
+        if b["target"] == "edges" {
+            page["edges"] = json!([{"edge": {"edge_id": 9_007_199_254_740_993_u64, "kind": "amends",
+                "src_node": 2, "dst_node": null, "dst_mention": 5, "severity": 0,
+                "evidence": null, "target_span": null, "attrs": {}, "source": source,
+                "created_tx": 3, "state": {"valid_from": "2020-01-01", "valid_to": null,
+                "asserted_at": null, "end_asserted_at": null, "lifecycle": "proposed",
+                "tier": "machine", "flags": []}}, "src": node, "dst": null}]);
+        } else {
+            page["mentions"] = json!([{"mention": {"mention_id": 5,
+                "span": {"version_id": 7, "byte_start": 0, "byte_len": 4}, "surface": "wage",
+                "expected_kind": null, "source": source, "created_tx": 3,
+                "state": {"node_id": 2, "lifecycle": "proposed", "confidence": 9000}},
+                "node": node}]);
+        }
+        ok(page)
+    })
+    .await;
+    let db = m.client().database("d");
+    let req = ScanRequest::timeline(None::<&str>, None)
+        .target(ScanTarget::Edges)
+        .lifecycle(vec![Lifecycle::Proposed]);
+    let r = db.scan(&req).await.unwrap();
+    assert_eq!(r.target, ScanTarget::Edges);
+    let edges = r.edges.unwrap();
+    assert_eq!(edges[0].edge.edge_id, 9_007_199_254_740_993);
+    assert_eq!(edges[0].edge.dst_mention, Some(5));
+    assert!(edges[0].dst.is_none());
+    let r = db
+        .scan(&ScanRequest::in_force().target(ScanTarget::Mentions))
+        .await
+        .unwrap();
+    assert_eq!(r.mentions.unwrap()[0].mention.state.confidence, 9000);
+    let seen = m.seen();
+    let first: Value = serde_json::from_str(&seen[0].body).unwrap();
+    assert_eq!(first["target"], "edges");
+    assert_eq!(first["lifecycle"], json!(["proposed"]));
+    let second: Value = serde_json::from_str(&seen[1].body).unwrap();
+    assert_eq!(second, json!({"target": "mentions"}));
+    let edges = db.scan_all_edges(&ScanRequest::in_force()).await.unwrap();
+    assert_eq!(edges[0].edge.created_tx, 3);
+    let mentions = db
+        .scan_all_mentions(&ScanRequest::in_force())
+        .await
+        .unwrap();
+    assert_eq!(mentions[0].node.as_ref().unwrap().uri, "/s");
+    let seen = m.seen();
+    let third: Value = serde_json::from_str(&seen[2].body).unwrap();
+    assert_eq!(third, json!({"target": "edges"}));
+}

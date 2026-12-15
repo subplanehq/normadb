@@ -66,6 +66,9 @@ export const DEFAULT_BIGINT_KEYS: readonly string[] = Object.freeze([
   "assigned.versions.*",
   "assigned.edges.*",
   "assigned.mentions.*",
+  "edges.*.edge.dst_mention",
+  "edges.*.edge.created_tx",
+  "mentions.*.mention.created_tx",
 ]);
 
 /** Compiles a list of key names and dotted patterns into a predicate. */

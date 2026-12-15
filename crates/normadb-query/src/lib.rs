@@ -13,6 +13,7 @@ pub mod acl;
 pub mod context;
 pub mod engine;
 pub(crate) mod scan;
+pub(crate) mod scan_items;
 pub(crate) mod stage1;
 pub(crate) mod stage2;
 pub(crate) mod stage3;

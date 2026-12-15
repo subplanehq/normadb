@@ -585,6 +585,9 @@ export type ScanMode = "in_force" | "timeline";
 
 export type ScanOrder = "valid_from_asc" | "valid_from_desc";
 
+/** What a scan lists; `versions` when absent. */
+export type ScanTarget = "versions" | "edges" | "mentions";
+
 export interface ScanWindow {
   from?: Day | null;
   to?: Day | null;
@@ -603,6 +606,7 @@ export interface ScanPage {
 }
 
 export interface ScanRequest extends ReadParams {
+  target?: ScanTarget;
   mode?: ScanMode;
   window?: ScanWindow | null;
   valid_from?: ValidFromRange | null;
@@ -643,14 +647,64 @@ export interface ScanRow {
   text?: ScanText;
 }
 
+/** An edge as listed by an edge scan. */
+export interface ScanEdgeOut {
+  edge_id: EdgeId;
+  kind: string;
+  src_node: NodeId;
+  dst_node: NodeId | null;
+  dst_mention: MentionId | null;
+  severity: number;
+  evidence: Span | null;
+  target_span: Span | null;
+  attrs: Record<string, string>;
+  source: Source;
+  created_tx: Tx;
+  state: EdgeStateOut;
+}
+
+/** One row of an edge scan; `dst` is `null` for an unresolved mention target. */
+export interface ScanEdgeRow {
+  edge: ScanEdgeOut;
+  src: NodeOut;
+  dst: NodeOut | null;
+}
+
+/** The state of a mention. */
+export interface MentionStateOut {
+  node_id: NodeId | null;
+  lifecycle: Lifecycle;
+  confidence: number;
+}
+
+/** A mention as listed by a mention scan. */
+export interface ScanMentionOut {
+  mention_id: MentionId;
+  span: Span;
+  surface: string;
+  expected_kind: string | null;
+  source: Source;
+  created_tx: Tx;
+  state: MentionStateOut;
+}
+
+/** One row of a mention scan; `node` is the resolved node, if any. */
+export interface ScanMentionRow {
+  mention: ScanMentionOut;
+  node: NodeOut | null;
+}
+
 export interface ScanResponse {
   normadb: string;
   context: EvidenceContext;
   request_sha256: Sha256;
   replay: ReplayInfo;
+  target?: Exclude<ScanTarget, "versions">;
   mode: ScanMode;
   order: ScanOrder;
   rows: ScanRow[];
+  edges?: ScanEdgeRow[];
+  mentions?: ScanMentionRow[];
   total_count: number | null;
   next_cursor: string | null;
   budget: BudgetReport;

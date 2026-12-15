@@ -69,6 +69,8 @@ import type {
   ReviewsRequest,
   RollbackRequest,
   SaveDraftRequest,
+  ScanEdgeRow,
+  ScanMentionRow,
   ScanRequest,
   ScanResponse,
   ScanRow,
@@ -329,10 +331,22 @@ export class DatabaseClient {
   }
 
   async *scanAll(req: ScanRequest, opts?: RequestOptions): AsyncGenerator<ScanRow, void, undefined> {
+    for await (const page of this.scanPages({ ...req, target: undefined }, opts)) yield* page.rows;
+  }
+
+  async *scanAllEdges(req: ScanRequest, opts?: RequestOptions): AsyncGenerator<ScanEdgeRow, void, undefined> {
+    for await (const page of this.scanPages({ ...req, target: "edges" }, opts)) yield* page.edges ?? [];
+  }
+
+  async *scanAllMentions(req: ScanRequest, opts?: RequestOptions): AsyncGenerator<ScanMentionRow, void, undefined> {
+    for await (const page of this.scanPages({ ...req, target: "mentions" }, opts)) yield* page.mentions ?? [];
+  }
+
+  private async *scanPages(req: ScanRequest, opts?: RequestOptions): AsyncGenerator<ScanResponse, void, undefined> {
     let cursor = req.page?.cursor ?? null;
     for (;;) {
       const page = await this.scan({ ...req, page: { ...req.page, cursor } }, opts);
-      yield* page.rows;
+      yield page;
       if (!page.next_cursor || page.next_cursor === cursor) return;
       cursor = page.next_cursor;
     }

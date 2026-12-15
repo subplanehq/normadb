@@ -183,7 +183,7 @@ versions) carries the current state hash of head reads, for
 | Area | Methods |
 |---|---|
 | `NormaClient` | `builder(url).token().timeout().header().build()`, `healthz`, `readyz`, `metrics`, `create_database`, `create_database_with`, `list_databases`, `list_all_databases`, `get_database`, `delete_database`, `mount_database`, `unmount_database`, `database` |
-| Reads | `query`, `query_with_explain`, `lookup`, `lookup_current`, `lookup_history`, `text`, `traverse`, `traverse_all`, `scan`, `scan_all`, `replay`, `replay_audit`, `audit_record` |
+| Reads | `query`, `query_with_explain`, `lookup`, `lookup_current`, `lookup_history`, `text`, `traverse`, `traverse_all`, `scan`, `scan_all`, `scan_all_edges`, `scan_all_mentions`, `replay`, `replay_audit`, `audit_record` |
 | Inspection | `head`, `changes`, `changes_all`, `manifest`, `view` |
 | Writes | `open_batch`, `attach_batch`, `with_batch`, `submit_reviews`, `reviews`, `rollback`, `erase`, `erase_with_key` |
 | Interactive | `mutate`, `create_version`, `update_version_state`, `update_edge_state`, `retract_version`, `retract_edge` |

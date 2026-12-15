@@ -308,6 +308,42 @@ describe("DatabaseClient reads", () => {
     assert.deepEqual(JSON.parse(srv.last().body).page, { limit: 2, cursor: "c2" });
   });
 
+  test("edge and mention scans carry the target", async () => {
+    const nodeJson = `{"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}`;
+    const state = `{"valid_from": null, "valid_to": null, "asserted_at": "2024-01-01", "end_asserted_at": null, "lifecycle": "proposed", "tier": null, "flags": []}`;
+    const edge = `{"edge": {"edge_id": 9007199254740993, "kind": "amends", "src_node": 1, "dst_node": null, "dst_mention": 9007199254740993, "severity": 2, "evidence": null, "target_span": {"version_id": 9007199254740993, "byte_start": 0, "byte_len": 4}, "attrs": {"a": "b"}, "source": {"uri": "s"}, "created_tx": 9007199254740993, "state": ${state}}, "src": ${nodeJson}, "dst": null}`;
+    const mention = `{"mention": {"mention_id": 9007199254740993, "span": {"version_id": 7, "byte_start": 2, "byte_len": 4}, "surface": "wage", "expected_kind": "defined_term", "source": {"uri": "s"}, "created_tx": 9007199254740993, "state": {"node_id": 1, "lifecycle": "proposed", "confidence": 9000}}, "node": ${nodeJson}}`;
+    srv.on("POST /v1/db/ny-law/scan", (r) => {
+      const body = JSON.parse(r.body);
+      const next = body.page?.cursor === "c2" ? "null" : `"c2"`;
+      const items = body.target === "edges" ? `"edges": [${edge}]` : `"mentions": [${mention}]`;
+      return {
+        body: `{"normadb": "0.1", "context": ${ctxJson}, "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "target": "${body.target}", "mode": "in_force", "order": "valid_from_asc", "rows": [], ${items}, "total_count": 2, "next_cursor": ${next}, "budget": {"max_bytes": 10, "used_bytes": 9}, "result_sha256": "ff"}`,
+      };
+    });
+    const db = client.database("ny-law");
+    const first = await db.scan({ target: "edges", filter: { kinds: ["amends"] }, count: true, page: { limit: 1 } });
+    assert.equal(srv.last().body, `{"target":"edges","filter":{"kinds":["amends"]},"count":true,"page":{"limit":1}}`);
+    assert.equal(first.target, "edges");
+    const e = first.edges![0]!.edge;
+    assert.deepEqual([e.edge_id, e.dst_node, e.dst_mention, e.created_tx], [BIG, null, BIG, BIG]);
+    assert.equal(e.target_span!.version_id, BIG);
+    assert.equal(e.state.lifecycle, "proposed");
+    const edges = [];
+    for await (const r of db.scanAllEdges({ page: { limit: 1 } })) edges.push(r.edge.edge_id);
+    assert.deepEqual(edges, [BIG, BIG]);
+    assert.deepEqual(JSON.parse(srv.last().body), { page: { limit: 1, cursor: "c2" }, target: "edges" });
+    const mentions = [];
+    for await (const r of db.scanAllMentions({})) mentions.push(r);
+    assert.deepEqual(
+      mentions.map((m) => [m.mention.mention_id, m.mention.created_tx, m.mention.state.confidence, m.node!.uri]),
+      [
+        [BIG, BIG, 9000, "/x"],
+        [BIG, BIG, 9000, "/x"],
+      ],
+    );
+  });
+
   test("head, changes, changesAll, manifest, view", async () => {
     srv.on("GET /v1/db/ny-law/head", { body: `{"tx": 9007199254740993, "manifest_sha256": "aa", "committed_at": 1733961600000000, "pack": {"id": "legal", "version": "1", "sha256": "bb"}, "settings": {"hidden_context": "silent"}}` });
     const db = client.database("ny-law");

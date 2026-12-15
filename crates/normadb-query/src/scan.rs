@@ -66,6 +66,82 @@ struct ScanCursor {
     version_id: VersionId,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemCursor {
+    tx: Tx,
+    as_of: i32,
+    manifest_sha256: Sha256,
+    request_sha256: Sha256,
+    labels_sha256: Sha256,
+    id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnyCursor {
+    Version(ScanCursor),
+    Item(ItemCursor),
+}
+
+impl AnyCursor {
+    const fn binding(&self) -> (Tx, i32, Sha256, Sha256, Sha256) {
+        match self {
+            Self::Version(c) => (
+                c.tx,
+                c.as_of,
+                c.manifest_sha256,
+                c.request_sha256,
+                c.labels_sha256,
+            ),
+            Self::Item(c) => (
+                c.tx,
+                c.as_of,
+                c.manifest_sha256,
+                c.request_sha256,
+                c.labels_sha256,
+            ),
+        }
+    }
+}
+
+/// The day bounds of a scan request: the timeline window (`[DAY_MIN,
+/// DAY_MAX)` in force) and the `valid_from` range as a half-open
+/// interval.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct DayBounds {
+    pub from: Day,
+    pub to: Day,
+    pub vf_lo: Option<Day>,
+    pub vf_hi: Option<Day>,
+}
+
+impl DayBounds {
+    pub(crate) fn of(req: &ScanRequest) -> Self {
+        let window = req.window.unwrap_or_default();
+        let (from, to) = if req.mode == ScanMode::Timeline {
+            (window.from.unwrap_or(DAY_MIN), window.to.unwrap_or(DAY_MAX))
+        } else {
+            (DAY_MIN, DAY_MAX)
+        };
+        let range = req.valid_from.unwrap_or_default();
+        Self {
+            from,
+            to,
+            vf_lo: range
+                .gte
+                .or_else(|| range.gt.map(|d| Day(d.0.saturating_add(1)))),
+            vf_hi: range
+                .lt
+                .or_else(|| range.lte.map(|d| Day(d.0.saturating_add(1)))),
+        }
+    }
+
+    pub(crate) fn vf_in_range(&self, d: Day) -> bool {
+        self.vf_lo.is_none_or(|l| d >= l) && self.vf_hi.is_none_or(|h| d < h)
+    }
+}
+
 struct Plan<'a> {
     mode: ScanMode,
     desc: bool,
@@ -209,18 +285,12 @@ impl<'a> Plan<'a> {
         let mask = stage1::exclude_mask(view, &req.filter)?;
         let window = req.window.unwrap_or_default();
         let timeline = req.mode == ScanMode::Timeline;
-        let (from, to) = if timeline {
-            (window.from.unwrap_or(DAY_MIN), window.to.unwrap_or(DAY_MAX))
-        } else {
-            (DAY_MIN, DAY_MAX)
-        };
-        let range = req.valid_from.unwrap_or_default();
-        let vf_lo = range
-            .gte
-            .or_else(|| range.gt.map(|d| Day(d.0.saturating_add(1))));
-        let vf_hi = range
-            .lt
-            .or_else(|| range.lte.map(|d| Day(d.0.saturating_add(1))));
+        let DayBounds {
+            from,
+            to,
+            vf_lo,
+            vf_hi,
+        } = DayBounds::of(req);
         let mut phys_hi = vf_hi;
         if timeline {
             if let Some(t) = window.to {
@@ -245,7 +315,13 @@ impl<'a> Plan<'a> {
     }
 
     fn vf_in_range(&self, d: Day) -> bool {
-        self.vf_lo.is_none_or(|l| d >= l) && self.vf_hi.is_none_or(|h| d < h)
+        DayBounds {
+            from: self.from,
+            to: self.to,
+            vf_lo: self.vf_lo,
+            vf_hi: self.vf_hi,
+        }
+        .vf_in_range(d)
     }
 
     fn effective_in_window(
@@ -726,7 +802,7 @@ fn iso(d: Day) -> Value {
 
 fn scan_request_sha256(req: &ScanRequest, view: &View, limits: &Limits) -> Result<Sha256> {
     let ctx = &view.ctx;
-    let v = json!({
+    let mut v = json!({
         "tx": ctx.tx.get(),
         "as_of": iso(ctx.as_of),
         "assertion_cutoff": ctx.assertion_cutoff.map_or(Value::Null, iso),
@@ -744,6 +820,11 @@ fn scan_request_sha256(req: &ScanRequest, view: &View, limits: &Limits) -> Resul
         "text": limits.text.map(|m| json!({ "max_bytes_per_row": m })),
         "budget": { "max_bytes": limits.max_bytes },
     });
+    if !req.target.is_versions() {
+        if let Value::Object(m) = &mut v {
+            m.insert("target".to_owned(), json!(req.target));
+        }
+    }
     jcs_sha256(&v)
 }
 
@@ -756,7 +837,7 @@ fn scan_result_sha256(resp: &ScanResponse) -> Result<Sha256> {
     jcs_sha256(&v)
 }
 
-fn decode_cursor(s: &str) -> Result<ScanCursor> {
+fn decode_cursor(s: &str) -> Result<AnyCursor> {
     let bytes = b64url_decode(s, "cursor")?;
     serde_json::from_slice(&bytes).map_err(|_| foreign_cursor())
 }
@@ -767,10 +848,10 @@ fn decode_cursor(s: &str) -> Result<ScanCursor> {
 ///
 /// `invalid_request` when `cursor` is not a scan cursor.
 pub fn scan_cursor_tx(cursor: &str) -> Result<Tx> {
-    decode_cursor(cursor).map(|c| c.tx)
+    decode_cursor(cursor).map(|c| c.binding().0)
 }
 
-fn encode_cursor(c: &ScanCursor) -> Result<String> {
+fn encode_cursor<C: Serialize>(c: &C) -> Result<String> {
     Ok(b64url(&to_jcs_bytes(c)?))
 }
 
@@ -845,45 +926,111 @@ impl QueryEngine {
     /// `corrupt` or store errors when rows or texts cannot be read.
     pub async fn scan(&self, identity: &Identity, req: &ScanRequest) -> Result<ScanResponse> {
         let limits = validate(req)?;
+        if !req.target.is_versions() {
+            crate::scan_items::validate(req)?;
+        }
         let cursor = req.page.cursor.as_deref().map(decode_cursor).transpose()?;
         let mut params = req.read_params();
         if let Some(c) = &cursor {
+            let (tx, as_of, ..) = c.binding();
             if params.tx.is_none() && params.as_of_tx_time.is_none() {
-                params.tx = Some(c.tx);
+                params.tx = Some(tx);
             }
             if params.as_of.is_none() {
-                params.as_of = Some(Day(c.as_of).to_iso_string().ok_or_else(foreign_cursor)?);
+                params.as_of = Some(Day(as_of).to_iso_string().ok_or_else(foreign_cursor)?);
             }
         }
         let opened = self.open(identity, &params, None, false).await?;
         let view = &opened.view;
-        stage1::validate_filter(view, &req.filter)?;
+        if req.target.is_versions() {
+            stage1::validate_filter(view, &req.filter)?;
+        }
         let context = Self::context(view);
         let request_sha256 = scan_request_sha256(req, view, &limits)?;
-        let after = match &cursor {
-            None => None,
-            Some(c) => {
-                if c.tx != context.tx
-                    || c.as_of != context.as_of.0
-                    || c.manifest_sha256 != context.manifest_sha256
-                    || c.request_sha256 != request_sha256
-                    || c.labels_sha256 != context.labels_sha256
-                {
-                    return Err(foreign_cursor());
-                }
-                Some(ScanKey {
-                    valid_from: Day(c.valid_from),
-                    node: c.node_id,
-                    version: c.version_id,
-                })
+        if let Some(c) = &cursor {
+            let (tx, as_of, manifest_sha256, cursor_request, labels_sha256) = c.binding();
+            if tx != context.tx
+                || as_of != context.as_of.0
+                || manifest_sha256 != context.manifest_sha256
+                || cursor_request != request_sha256
+                || labels_sha256 != context.labels_sha256
+            {
+                return Err(foreign_cursor());
             }
+        }
+        let token = ReplayToken {
+            db_id: context.db_id,
+            tx: context.tx,
+            manifest_sha256: context.manifest_sha256,
+            request_sha256,
+            labels_sha256: context.labels_sha256,
+        };
+        let replay = ReplayInfo {
+            level: opened.level,
+            token: encode_token(&token)?,
+        };
+        let limit = usize::try_from(limits.limit).unwrap_or(usize::MAX);
+        if !req.target.is_versions() {
+            let after = match cursor {
+                None => None,
+                Some(AnyCursor::Item(c)) => Some(c.id),
+                Some(AnyCursor::Version(_)) => return Err(foreign_cursor()),
+            };
+            let page = Box::pin(crate::scan_items::run(
+                view,
+                req,
+                after,
+                limit,
+                u64::from(limits.max_bytes),
+            ))
+            .await?;
+            let next_cursor = match page.ids.last() {
+                Some(&id) if page.more => Some(encode_cursor(&ItemCursor {
+                    tx: context.tx,
+                    as_of: context.as_of.0,
+                    manifest_sha256: context.manifest_sha256,
+                    request_sha256,
+                    labels_sha256: context.labels_sha256,
+                    id,
+                })?),
+                _ => None,
+            };
+            let mut resp = ScanResponse {
+                normadb: PACK_FORMAT.to_owned(),
+                context,
+                request_sha256,
+                replay,
+                mode: req.mode,
+                order: req.order,
+                target: req.target,
+                rows: Vec::new(),
+                edges: page.edges,
+                mentions: page.mentions,
+                total_count: page.total,
+                next_cursor,
+                budget: BudgetReport {
+                    max_bytes: limits.max_bytes,
+                    used_bytes: u32::try_from(page.used).unwrap_or(u32::MAX),
+                },
+                result_sha256: Sha256::digest(b""),
+            };
+            resp.result_sha256 = scan_result_sha256(&resp)?;
+            return Ok(resp);
+        }
+        let after = match cursor {
+            None => None,
+            Some(AnyCursor::Version(c)) => Some(ScanKey {
+                valid_from: Day(c.valid_from),
+                node: c.node_id,
+                version: c.version_id,
+            }),
+            Some(AnyCursor::Item(_)) => return Err(foreign_cursor()),
         };
         let plan = Plan::new(view, req).await?;
         let segs = plan.plan_segments(view)?;
         let total_count = plan
             .count
             .then(|| segs.iter().map(|s| s.count).sum::<u64>());
-        let limit = usize::try_from(limits.limit).unwrap_or(usize::MAX);
         let (entries, more) = plan.page(view, segs, after.as_ref(), limit)?;
         let (rows, used) = Box::pin(build_rows(view, &plan, &entries, limits)).await?;
         let next_cursor = match rows.len().checked_sub(1).and_then(|i| entries.get(i)) {
@@ -899,24 +1046,17 @@ impl QueryEngine {
             })?),
             _ => None,
         };
-        let token = ReplayToken {
-            db_id: context.db_id,
-            tx: context.tx,
-            manifest_sha256: context.manifest_sha256,
-            request_sha256,
-            labels_sha256: context.labels_sha256,
-        };
         let mut resp = ScanResponse {
             normadb: PACK_FORMAT.to_owned(),
             context,
             request_sha256,
-            replay: ReplayInfo {
-                level: opened.level,
-                token: encode_token(&token)?,
-            },
+            replay,
             mode: req.mode,
             order: req.order,
+            target: req.target,
             rows,
+            edges: None,
+            mentions: None,
             total_count,
             next_cursor,
             budget: BudgetReport {

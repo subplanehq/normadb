@@ -6,7 +6,8 @@ mandatory closure and evidence packing, over a pinned manifest.
 ## Entry points
 
 - `QueryEngine`: serves reads of one database: `query`, `lookup`, `text`,
-  `traverse`, `scan` and `replay`.
+  `traverse`, `scan` and `replay`. `scan.rs` lists versions;
+  `scan_items.rs` lists edges and mentions (`target`).
 - `ReadContext`: the pinned `(tx, as_of, assertion_cutoff, acl_labels,
   lifecycle)`.
 - `LoadedCommit`: a manifest loaded with its sidecars.
@@ -17,10 +18,11 @@ mandatory closure and evidence packing, over a pinned manifest.
 ## Tests
 
 `tests/legal.rs`, `clinical.rs`, `tritemporal.rs`, `replay.rs`, `reads.rs`,
-`parallel.rs`, `lazy_sidecars.rs`, `lookup_hot_key.rs`, `adoption.rs`, and
-`oracle.rs` (path agreement with the conformance oracle). Golden query
-hashes are in `conformance/vectors/golden_queries.json` and
-`golden_scans.json`.
+`parallel.rs`, `lazy_sidecars.rs`, `lookup_hot_key.rs`, `adoption.rs`,
+`scan_items.rs` (edge and mention scans on the index, range-read and
+reconstructed paths) and `oracle.rs` (path agreement with the conformance
+oracle). Golden query hashes are in `conformance/vectors/golden_queries.json`
+and `golden_scans.json`.
 
 `tests/tt.pack.toml` is the small tritemporal test pack: one kind with
 supersession, one without, a negative edge kind with optional assertion (so

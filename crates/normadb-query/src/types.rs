@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use normadb_pack::model::Direction;
 use normadb_types::{
-    Assertion, BatchId, Day, DbId, EdgeId, Lifecycle, LocalSpan, NodeId, Sha256, Source, Span,
-    TimestampUs, Tx, VersionId,
+    Assertion, BatchId, Day, DbId, EdgeId, Lifecycle, LocalSpan, MentionId, NodeId, Sha256, Source,
+    Span, TimestampUs, Tx, VersionId,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -425,6 +425,28 @@ pub enum ScanMode {
     Timeline,
 }
 
+/// `target` of a scan request: what the scan lists.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanTarget {
+    /// Versions, in `rows`.
+    #[default]
+    Versions,
+    /// Edges, in `edges`, by `edge_id`.
+    Edges,
+    /// Mentions, in `mentions`, by `mention_id`.
+    Mentions,
+}
+
+impl ScanTarget {
+    /// Whether this is the default target, `versions`.
+    #[must_use]
+    #[inline]
+    pub const fn is_versions(&self) -> bool {
+        matches!(self, Self::Versions)
+    }
+}
+
 /// `order` of a scan request.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -525,6 +547,9 @@ pub struct ScanRequest {
     /// A built, uncommitted batch to evaluate on top of `tx`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<BatchId>,
+    /// `versions` (default), `edges` or `mentions`.
+    #[serde(default, skip_serializing_if = "ScanTarget::is_versions")]
+    pub target: ScanTarget,
     /// `in_force` (default) or `timeline`.
     #[serde(default)]
     pub mode: ScanMode,
@@ -1269,6 +1294,86 @@ pub struct ScanRow {
     pub text: Option<ScanText>,
 }
 
+/// An edge as returned by a scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanEdgeOut {
+    /// Edge ID.
+    pub edge_id: EdgeId,
+    /// Edge kind.
+    pub kind: String,
+    /// The source node (before redirects).
+    pub src_node: NodeId,
+    /// The target node (before redirects), when the edge has one.
+    pub dst_node: Option<NodeId>,
+    /// The target mention, when the edge has one.
+    pub dst_mention: Option<MentionId>,
+    /// Severity.
+    pub severity: u8,
+    /// Supporting excerpt.
+    pub evidence: Option<Span>,
+    /// The part of the target the edge refers to.
+    pub target_span: Option<Span>,
+    /// Attributes.
+    pub attrs: BTreeMap<String, String>,
+    /// Provenance.
+    pub source: Source,
+    /// The commit that created the edge.
+    pub created_tx: Tx,
+    /// The edge's state at the commit.
+    pub state: EdgeStateOut,
+}
+
+/// One edge row of a scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanEdgeRow {
+    /// The edge.
+    pub edge: ScanEdgeOut,
+    /// The source node (survivor identity).
+    pub src: NodeOut,
+    /// The target node (survivor identity); for a mention target, the
+    /// node the mention resolves to at the commit, `null` when none.
+    pub dst: Option<NodeOut>,
+}
+
+/// The state of a mention at the commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionStateOut {
+    /// The resolved node (before redirects), or `null`.
+    pub node_id: Option<NodeId>,
+    /// Lifecycle.
+    pub lifecycle: Lifecycle,
+    /// Resolution confidence, in basis points.
+    pub confidence: u16,
+}
+
+/// A mention as returned by a scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanMentionOut {
+    /// Mention ID.
+    pub mention_id: MentionId,
+    /// Where it occurs.
+    pub span: Span,
+    /// The surface text.
+    pub surface: String,
+    /// The expected node kind, or `null`.
+    pub expected_kind: Option<String>,
+    /// Provenance.
+    pub source: Source,
+    /// The commit that created the mention.
+    pub created_tx: Tx,
+    /// The mention's state at the commit.
+    pub state: MentionStateOut,
+}
+
+/// One mention row of a scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanMentionRow {
+    /// The mention.
+    pub mention: ScanMentionOut,
+    /// The node it resolves to (survivor identity), or `null`.
+    pub node: Option<NodeOut>,
+}
+
 /// A scan response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanResponse {
@@ -1284,8 +1389,17 @@ pub struct ScanResponse {
     pub mode: ScanMode,
     /// The row order.
     pub order: ScanOrder,
-    /// The rows of this page, in order.
+    /// What the scan lists; absent for `versions`.
+    #[serde(default, skip_serializing_if = "ScanTarget::is_versions")]
+    pub target: ScanTarget,
+    /// The version rows of this page, in order (empty for another target).
     pub rows: Vec<ScanRow>,
+    /// The edge rows of this page, in order, for `target: edges`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges: Option<Vec<ScanEdgeRow>>,
+    /// The mention rows of this page, in order, for `target: mentions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<Vec<ScanMentionRow>>,
     /// The number of matching rows over every page, with `count`.
     pub total_count: Option<u64>,
     /// Cursor of the next page, or `null`.

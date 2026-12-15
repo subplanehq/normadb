@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional, Sequence, Union
 
 from .batch import UNSET, Batch, _day_or_none, _target_ref, _vectors
 from .client import IDEMPOTENCY_HEADER, validate_idempotency_key
@@ -25,6 +25,8 @@ from .models import (
     Pin,
     ReplayResult,
     ReviewsOutcome,
+    ScanEdgeRow,
+    ScanMentionRow,
     ScanResult,
     ScanRow,
     TextResult,
@@ -136,6 +138,7 @@ def _read_context(
 
 _SCAN_MODES = ("in_force", "timeline")
 _SCAN_ORDERS = ("valid_from_asc", "valid_from_desc")
+_SCAN_TARGETS = ("versions", "edges", "mentions")
 _VALID_FROM_KEYS = ("gte", "gt", "lte", "lt")
 
 
@@ -147,6 +150,7 @@ def _bounded_int(name: str, v: Any, lo: int, hi: int) -> int:
 
 def _scan_request(
     *,
+    target: str = "versions",
     mode: str,
     window: Optional[Mapping[str, Optional[str]]],
     valid_from: Optional[Mapping[str, str]],
@@ -165,10 +169,20 @@ def _scan_request(
         raise NormaValidationError(f"scan: order must be 'valid_from_asc' or 'valid_from_desc', got {order!r}")
     if mode == "in_force" and (include_superseded or window is not None):
         raise NormaValidationError("scan: window and include_superseded need mode 'timeline'")
+    if target not in _SCAN_TARGETS:
+        raise NormaValidationError(f"scan: target must be 'versions', 'edges' or 'mentions', got {target!r}")
+    if target != "versions":
+        if include_superseded or text_max_bytes is not None or order != "valid_from_asc":
+            raise NormaValidationError("scan: include_superseded, text and order apply to target 'versions' only")
+        if target == "mentions" and (mode != "in_force" or valid_from is not None):
+            raise NormaValidationError("scan: target 'mentions' takes mode 'in_force' and no valid_from")
     page: dict[str, Any] = {"limit": _bounded_int("limit", limit, 1, 1000)}
     if cursor is not None:
         page["cursor"] = cursor
-    body: dict[str, Any] = {"mode": mode, "order": order, "page": page}
+    body: dict[str, Any] = {}
+    if target != "versions":
+        body["target"] = target
+    body.update(mode=mode, order=order, page=page)
     if window is not None:
         unknown = set(window) - {"from", "to"}
         if unknown:
@@ -583,6 +597,7 @@ class Database:
     def scan(
         self,
         mode: str = "in_force",
+        target: str = "versions",
         window: Optional[Mapping[str, Optional[str]]] = None,
         valid_from: Optional[Mapping[str, str]] = None,
         include_superseded: bool = False,
@@ -602,6 +617,7 @@ class Database:
         overlay: Optional[Union[str, Batch]] = None,
     ) -> ScanResult:
         body = _scan_request(
+            target=target,
             mode=mode,
             window=window,
             valid_from=valid_from,
@@ -628,17 +644,25 @@ class Database:
         r = self._request("POST", "scan", json_body=body)
         return ScanResult.from_dict(r.data if isinstance(r.data, dict) else {}, r.meta)
 
-    def scan_all(self, **kwargs: Any) -> list[ScanRow]:
-        if "cursor" in kwargs:
-            raise NormaValidationError("scan_all: cursor is managed by scan_all")
-        rows: list[ScanRow] = []
+    def _scan_pages(self, target: str, kwargs: dict[str, Any]) -> Iterator[ScanResult]:
+        if "cursor" in kwargs or "target" in kwargs:
+            raise NormaValidationError("scan_all: cursor and target are managed by scan_all")
         cursor: Optional[str] = None
         while True:
-            page = self.scan(cursor=cursor, **kwargs)
-            rows.extend(page.rows)
+            page = self.scan(target=target, cursor=cursor, **kwargs)
+            yield page
             if page.next_cursor is None or page.next_cursor == cursor:
-                return rows
+                return
             cursor = page.next_cursor
+
+    def scan_all(self, **kwargs: Any) -> list[ScanRow]:
+        return [r for page in self._scan_pages("versions", kwargs) for r in page.rows]
+
+    def scan_all_edges(self, **kwargs: Any) -> list[ScanEdgeRow]:
+        return [r for page in self._scan_pages("edges", kwargs) for r in page.edges]
+
+    def scan_all_mentions(self, **kwargs: Any) -> list[ScanMentionRow]:
+        return [r for page in self._scan_pages("mentions", kwargs) for r in page.mentions]
 
     def changes(self, from_tx: int = 0, limit: int = 100) -> ChangesResult:
         """``GET /changes``: change-log rows for commits after ``from_tx``."""

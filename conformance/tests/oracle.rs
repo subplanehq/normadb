@@ -56,12 +56,14 @@ use normadb_maint::{compact_all, execute_compaction};
 use normadb_pack::model::Direction;
 use normadb_query::{
     LookupRequest, QueryEngine, QueryFilter, QueryRequest, ReplayLevel, ScanBudget, ScanMode,
-    ScanOrder, ScanPage, ScanRequest, ScanTextOptions, ScanWindow, TraverseRequest, ValidFromRange,
+    ScanOrder, ScanPage, ScanRequest, ScanTarget, ScanTextOptions, ScanWindow, TraverseRequest,
+    ValidFromRange,
 };
 use normadb_sidecar::{CutoffPath, TemporalSidecar};
 use normadb_store::{layout, DatabaseStore, FileRef, Manifest};
 use normadb_types::{
-    BatchId, Day, DbSettings, Identity, Lifecycle, NodeId, StateHistoryPolicy, Tx, VersionId,
+    BatchId, Day, DbSettings, EdgeId, Identity, Lifecycle, NodeId, StateHistoryPolicy, Tx,
+    VersionId,
 };
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -698,6 +700,7 @@ struct Answers {
     traversals: BTreeMap<(String, &'static str), Edges>,
     undated: u64,
     scans: BTreeMap<&'static str, (Vec<ScanRowKey>, u64)>,
+    edge_scan: (Vec<u64>, u64),
 }
 
 type ScanRowKey = (i32, u32, u64, bool);
@@ -927,6 +930,57 @@ async fn engine_scan(
     Err(format!("scan {}: too many pages", case.name))
 }
 
+async fn engine_edge_scan(
+    engine: &QueryEngine,
+    who: &Identity,
+    ctx: &Ctx,
+    overlay: Option<&BatchId>,
+) -> Result<(Vec<u64>, u64), String> {
+    let c = &ctx.o;
+    let mut ids = Vec::new();
+    let mut total = None;
+    let mut cursor = None;
+    for _ in 0..5_000 {
+        let req = ScanRequest {
+            target: ScanTarget::Edges,
+            tx: Some(c.tx),
+            as_of: Some(iso(c.as_of)),
+            assertion_cutoff: c.cutoff,
+            lifecycle: Some(c.lifecycle.clone()),
+            min_tier: ctx.min_tier.map(str::to_owned),
+            labels: Some(ctx.labels.clone()),
+            overlay: overlay.cloned(),
+            page: ScanPage {
+                limit: Some(7),
+                cursor: cursor.take(),
+            },
+            count: true,
+            ..ScanRequest::default()
+        };
+        let resp = engine
+            .scan(who, &req)
+            .await
+            .map_err(|e| format!("edge scan failed: {e:?}"))?;
+        let edges = resp.edges.unwrap_or_default();
+        if !resp.rows.is_empty() || edges.len() > 7 {
+            return Err(format!("edge scan: a page of {} edges", edges.len()));
+        }
+        if total.is_some() && total != resp.total_count {
+            return Err(format!(
+                "edge scan: total_count {total:?} then {:?}",
+                resp.total_count
+            ));
+        }
+        total = resp.total_count;
+        ids.extend(edges.iter().map(|r| r.edge.edge_id.get()));
+        match resp.next_cursor {
+            None => return Ok((ids, total.unwrap_or(u64::MAX))),
+            Some(next) => cursor = Some(next),
+        }
+    }
+    Err("edge scan: too many pages".to_owned())
+}
+
 impl Answers {
     /// Human-readable differences between `self` (named `a`) and `other`
     /// (named `b`).
@@ -958,6 +1012,12 @@ impl Answers {
             if other.scans.get(k) != Some(v) {
                 out.push(format!("scan {k}: {a} {v:?}, {b} {:?}", other.scans.get(k)));
             }
+        }
+        if self.edge_scan != other.edge_scan {
+            out.push(format!(
+                "edge scan: {a} {:?}, {b} {:?}",
+                self.edge_scan, other.edge_scan
+            ));
         }
         out
     }
@@ -999,6 +1059,13 @@ fn oracle_answers(
         let n = rows.len() as u64;
         a.scans.insert(case.name, (rows, n));
     }
+    let edges: Vec<u64> = o
+        .edge_ids()
+        .filter(|e| o.edge_eligible(pack, ctx, *e))
+        .map(EdgeId::get)
+        .collect();
+    let n = edges.len() as u64;
+    a.edge_scan = (edges, n);
     let all = BTreeSet::new();
     for uri in uris {
         let n = o.node_by_uri(uri).unwrap();
@@ -1114,6 +1181,7 @@ async fn engine_answers(
         let got = Box::pin(engine_scan(engine, who, ctx, overlay, &case)).await?;
         a.scans.insert(case.name, got);
     }
+    a.edge_scan = Box::pin(engine_edge_scan(engine, who, ctx, overlay)).await?;
     Ok((a, resp.pack.replay.level))
 }
 

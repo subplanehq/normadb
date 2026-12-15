@@ -15,9 +15,9 @@ use normadb_build::segment::load_wal_data;
 use normadb_build::{BuiltSidecars, PackAnalyzers, SegmentData};
 use normadb_canonical::{
     batch_to_rows, batches_to_rows, extract_span_from_blocks, rows_to_batch, AclSetRow,
-    ByteRangeReader, CanonicalRow, EdgeRow, ErasureRow, FormatRegistry, MentionStateRow, NodeRow,
-    ParquetFileMetadata, ParquetFormat, ScanPredicate, TextBlockRow, WithdrawalRow, FORMAT_PARQUET,
-    MAX_TEXT_BLOCK_BYTES,
+    ByteRangeReader, CanonicalRow, EdgeRow, ErasureRow, FormatRegistry, MentionRow,
+    MentionStateRow, NodeRow, ParquetFileMetadata, ParquetFormat, ScanPredicate, TextBlockRow,
+    WithdrawalRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
 };
 use normadb_commit::{
     build_wal_segment, wal_needed_edges, wal_needed_mentions, wal_needed_nodes, EvaluatedOverlay,
@@ -38,7 +38,8 @@ use normadb_store::{
 };
 use normadb_types::{
     AclSet, AclSetId, BatchId, DbSettings, EdgeId, EdgeOrd, ErrorCode, LayoutEpoch, Lifecycle,
-    MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType, Tx, VersionOrd,
+    MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType, Tx, VersionId,
+    VersionOrd,
 };
 use roaring::RoaringBitmap;
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -362,6 +363,7 @@ pub struct LoadedSegment {
     acl_rows: Arc<Vec<AclSetRow>>,
     nodes: NodeTable,
     fully_shadowed: Arc<OnceLock<RoaringBitmap>>,
+    mention_tables: Arc<OnceCell<Arc<SegmentMentions>>>,
     /// The hash of `wal/<id>.parquet` when the segment is a write-ahead
     /// log entry built in memory at adoption.
     wal_sha: Option<Sha256>,
@@ -642,6 +644,102 @@ impl MentionIndex {
     }
 }
 
+/// The `mentions` rows of one segment, reduced to what a mention scan
+/// filters on, with the segment's `mention_state`, `withdrawals` and
+/// mention `erasures` rows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SegmentMentions {
+    content: Vec<MentionHead>,
+    states: Vec<MentionStateHead>,
+    withdrawn: Vec<String>,
+    erased: Vec<MentionId>,
+}
+
+#[derive(Clone, Debug)]
+struct MentionHead {
+    id: MentionId,
+    pos: u64,
+    version: VersionId,
+    expected_kind: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MentionStateHead {
+    id: MentionId,
+    tx: Tx,
+    node: Option<NodeId>,
+    lifecycle: Lifecycle,
+    confidence: u16,
+    batch_id: String,
+}
+
+/// One mention of a commit with its state at the commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogMention {
+    pub id: MentionId,
+    pub seg: usize,
+    pub pos: u64,
+    pub version: VersionId,
+    pub expected_kind: Option<String>,
+    pub node: Option<NodeId>,
+    pub lifecycle: Lifecycle,
+    pub confidence: u16,
+}
+
+/// Every mention of a commit that has a content row and a state row and
+/// is neither erased nor from a withdrawn batch, sorted by ID.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MentionCatalog {
+    pub mentions: Vec<CatalogMention>,
+}
+
+fn build_mention_catalog(tables: &[Arc<SegmentMentions>]) -> MentionCatalog {
+    let mut content: BTreeMap<MentionId, (usize, &MentionHead)> = BTreeMap::new();
+    let mut first: HashMap<MentionId, (Tx, usize, &str)> = HashMap::new();
+    let mut latest: HashMap<MentionId, (Tx, usize, &MentionStateHead)> = HashMap::new();
+    let mut withdrawn: HashSet<&str> = HashSet::new();
+    let mut erased: HashSet<MentionId> = HashSet::new();
+    for (si, t) in tables.iter().enumerate() {
+        for h in &t.content {
+            content.entry(h.id).or_insert((si, h));
+        }
+        for r in &t.states {
+            let f = first.entry(r.id).or_insert((r.tx, si, &r.batch_id));
+            if (r.tx, si) < (f.0, f.1) {
+                *f = (r.tx, si, &r.batch_id);
+            }
+            match latest.get(&r.id) {
+                Some(l) if (l.0, l.1) > (r.tx, si) => {}
+                _ => {
+                    latest.insert(r.id, (r.tx, si, r));
+                }
+            }
+        }
+        withdrawn.extend(t.withdrawn.iter().map(String::as_str));
+        erased.extend(t.erased.iter().copied());
+    }
+    let mut mentions = Vec::with_capacity(content.len());
+    for (id, (seg, h)) in content {
+        let Some(&(_, _, st)) = latest.get(&id) else {
+            continue;
+        };
+        if erased.contains(&id) || first.get(&id).is_some_and(|f| withdrawn.contains(f.2)) {
+            continue;
+        }
+        mentions.push(CatalogMention {
+            id,
+            seg,
+            pos: h.pos,
+            version: h.version,
+            expected_kind: h.expected_kind.clone(),
+            node: st.node,
+            lifecycle: st.lifecycle,
+            confidence: st.confidence,
+        });
+    }
+    MentionCatalog { mentions }
+}
+
 /// The merged redirect table of a commit (spec 01 §9.2): every node's
 /// final survivor and, per survivor, the nodes redirected to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -743,6 +841,8 @@ pub struct LoadedCommit {
     pub overlay: Option<BatchId>,
     /// The mention index, built on the first graph read.
     mentions: Arc<OnceCell<Option<Arc<MentionIndex>>>>,
+    /// Every mention with its state, built on the first mention scan.
+    mention_catalog: Arc<OnceCell<Arc<MentionCatalog>>>,
     /// Erased nodes (`true`: the whole node, `false`: its attributes),
     /// read from the `erasures` rows on first use.
     erased_nodes: Arc<OnceCell<Arc<BTreeMap<NodeId, bool>>>>,
@@ -769,6 +869,7 @@ fn memory_batch(data: &SegmentData, table: &str) -> Result<Option<RecordBatch>> 
         "text_blocks" => rows_to_batch(&data.text_blocks)?,
         "passages" => rows_to_batch(&data.passages)?,
         "edges" => rows_to_batch(&data.edges)?,
+        "mentions" => rows_to_batch(&data.mentions)?,
         "mention_state" => rows_to_batch(&data.mention_state)?,
         "acl_sets" => rows_to_batch(&data.acl_sets)?,
         "erasures" => rows_to_batch(&data.erasures)?,
@@ -1053,6 +1154,7 @@ impl LoadedCommit {
             redirects: Arc::new(RedirectTable::default()),
             overlay: None,
             mentions: Arc::new(OnceCell::new()),
+            mention_catalog: Arc::new(OnceCell::new()),
             erased_nodes: Arc::new(OnceCell::new()),
             store,
         };
@@ -1695,6 +1797,73 @@ impl LoadedCommit {
         })))
     }
 
+    async fn segment_mentions(&self, seg: &LoadedSegment) -> Result<Arc<SegmentMentions>> {
+        let t = seg
+            .mention_tables
+            .get_or_try_init(|| async {
+                let (content, states, ws, es) = futures::future::try_join4(
+                    scan_table::<MentionRow>(&self.store, seg, "mentions"),
+                    scan_table::<MentionStateRow>(&self.store, seg, "mention_state"),
+                    scan_table::<WithdrawalRow>(&self.store, seg, "withdrawals"),
+                    scan_table::<ErasureRow>(&self.store, seg, "erasures"),
+                )
+                .await?;
+                let mut out = SegmentMentions {
+                    content: Vec::with_capacity(content.len()),
+                    states: Vec::with_capacity(states.len()),
+                    withdrawn: ws.into_iter().map(|w| w.batch_id).collect(),
+                    erased: es
+                        .into_iter()
+                        .filter(|e| e.target_type == TargetType::Mention.as_str())
+                        .filter_map(|e| MentionId::new(e.target_id))
+                        .collect(),
+                };
+                for (pos, r) in (0u64..).zip(content) {
+                    out.content.push(MentionHead {
+                        id: r.mention_id,
+                        pos,
+                        version: r.span.version_id,
+                        expected_kind: r.expected_kind,
+                    });
+                }
+                for r in states {
+                    out.states.push(MentionStateHead {
+                        id: r.mention_id,
+                        tx: r.tx,
+                        node: r.node_id,
+                        lifecycle: r.lifecycle,
+                        confidence: r.confidence,
+                        batch_id: r.batch_id,
+                    });
+                }
+                Ok::<_, NormaError>(Arc::new(out))
+            })
+            .await?;
+        Ok(Arc::clone(t))
+    }
+
+    /// Every mention of the commit with its state (spec 01 §9.1), built on
+    /// first use from the `mentions`, `mention_state`, `withdrawals` and
+    /// `erasures` rows of every segment; each segment's rows are read once
+    /// and kept with the segment.
+    pub(crate) async fn mention_catalog(&self) -> Result<Arc<MentionCatalog>> {
+        let c = self
+            .mention_catalog
+            .get_or_try_init(|| async {
+                let mut reads = Vec::with_capacity(self.segments.len());
+                for s in &self.segments {
+                    reads.push(self.segment_mentions(s));
+                }
+                let tables: Vec<Arc<SegmentMentions>> = futures::stream::iter(reads)
+                    .buffered(SEGMENT_LOAD_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                Ok::<_, NormaError>(Arc::new(build_mention_catalog(&tables)))
+            })
+            .await?;
+        Ok(Arc::clone(c))
+    }
+
     /// Reads the rows at `positions` of `table` in segment `seg`, in the
     /// order requested, through the format's `take` (only the pages that
     /// hold them are read).
@@ -2139,6 +2308,7 @@ async fn load_segment(
         acl_rows: Arc::new(Vec::new()),
         nodes: NodeTable::Stored(Arc::new(StoredNodeTable::default())),
         fully_shadowed: Arc::new(OnceLock::new()),
+        mention_tables: Arc::new(OnceCell::new()),
         wal_sha: None,
         unlayered: None,
     };
@@ -2219,6 +2389,7 @@ pub(crate) fn memory_segment(
         nodes: NodeTable::Memory(Arc::new(nodes)),
         memory: Some(Arc::new(data)),
         fully_shadowed: Arc::new(OnceLock::new()),
+        mention_tables: Arc::new(OnceCell::new()),
         wal_sha: None,
         unlayered: None,
     })
@@ -2284,6 +2455,7 @@ impl LoadedCommit {
             lexical_stats: ov.lexical_stats.clone(),
             overlay: Some(batch),
             mentions: Arc::new(OnceCell::new()),
+            mention_catalog: Arc::new(OnceCell::new()),
             erased_nodes: Arc::new(OnceCell::new()),
             ..self.clone()
         };
