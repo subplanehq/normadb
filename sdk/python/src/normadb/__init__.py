@@ -87,6 +87,7 @@ from .models import (
 )
 from .pin import PinContext
 from .transport import Transport, TransportResponse, UrllibTransport
+from .vectors import decode_vector, encode_vector
 
 __all__ = [
     "__version__",
@@ -100,6 +101,8 @@ __all__ = [
     "UNSET",
     "target",
     "validate_span",
+    "encode_vector",
+    "decode_vector",
     "PinContext",
     "Transport",
     "TransportResponse",

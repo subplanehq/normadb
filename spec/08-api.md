@@ -561,7 +561,7 @@ existing items by ID; nodes are always named by URI. A reference is
 |---|---|
 | `nodes` | `uri`, `kind`, `scope`, `attrs`, `aliases` |
 | `versions` | `ref`, `node` (URI), `variant`, `title`, `text`, `attrs`, `evidence` (list of `{version, byte_start, byte_len}`), `source`, `void`, `state` |
-| `passages` | `version` (reference), `seq`, `byte_start`, `byte_len`, `vectors` (`{space: [numbers]}`) |
+| `passages` | `version` (reference), `seq`, `byte_start`, `byte_len`, `vectors` (`{space: vector}`, see below) |
 | `edges` | `ref`, `kind`, `src` (URI), `dst` (URI) or `dst_mention` (reference), `severity`, `evidence`, `target_span`, `attrs`, `source`, `state` |
 | `mentions` | `ref`, `version` (reference), `byte_start`, `byte_len`, `surface`, `expected_kind`, `source`, `resolution` |
 | `state_changes` | `target` (`{type, id}`), `set`, `expect_tx`, `correction` |
@@ -569,6 +569,20 @@ existing items by ID; nodes are always named by URI. A reference is
 | `resolutions` | `mention` (ID), `node` (URI or `null`), `confidence`, `lifecycle` |
 | `redirects` | `node` (URI), `to` (URI or `null`) |
 | `erasures` | `target`, `reason`, `immediate` |
+
+**Vectors.** In every JSON body or NDJSON row that carries passage
+vectors (this table, `POST /mutate`, `POST /versions`, drafts,
+`POST /sync` and `POST /sync/bulk`), a vector is either a JSON array of
+numbers, each rounded to the nearest `f32`, or a string holding the
+little-endian IEEE 754 `f32` values, 4 bytes each, in standard base64
+(RFC 4648 §4, `+` and `/`; trailing `=` padding optional; no whitespace or
+URL-safe alphabet). The string is about half the size of the array. Both
+forms decode to the same `f32` values and are stored identically, so the
+canonical bytes, state hashes and commit do not depend on the form. A
+string that is not base64, does not decode to a whole number of `f32`
+values or holds a NaN or infinity is `400 invalid_request`, as is an array
+number outside the `f32` range; the dimension and cosine norm of a decoded
+vector are checked by K10 as for an array.
 
 `state` on a new version or edge:
 
@@ -680,14 +694,16 @@ committed `tx`. The body has the tables of §6.2 as arrays (`nodes`,
 `idempotency_key` (`schemas/mutate-request.schema.json`). A version may
 carry its passages inline, `{seq, byte_start, byte_len, vectors}`, each
 defaulting to the whole text; a version without `ref` is referenced as
-`$versions[i]`.
+`$versions[i]`. Vectors take either form of §6.2; the base64 form halves
+the bytes a vector costs against the body limit below.
 
 ```json
 {"idempotency_key": "ed-7f3a",
  "versions": [{"ref": "v1", "node": "/us/ny/lab/s201", "text": "…",
                "source": {"producer": "editor", "method": "manual"},
                "state": {"valid_from": "2024-01-01", "lifecycle": "proposed", "tier": "machine"},
-               "passages": [{"vectors": {"default": [0.1, 0.2]}}]}]}
+               "passages": [{"vectors": {"default": [0.6, 0.8]}},
+                            {"seq": 1, "vectors": {"default": "mpkZP83MTD8="}}]}]}
 ```
 
 The other endpoints are shorthands for one-row mutations:
@@ -935,6 +951,9 @@ with db.pin(reason="monthly analytics") as snapshot:
 ```
 
 - Bulk tables accept `pyarrow.Table` and are uploaded as Parquet.
+- `mutate`, `create_version`, `sync`, `sync_bulk` and the draft calls send
+  passage vectors in the base64 form of §6.2 (`encode_vector`); a vector
+  given as a string is sent unchanged.
 - `Batch.add` validates spans against text locally before upload.
 - `snapshot.canonical_files` returns the view for a pinned commit.
 
@@ -957,7 +976,10 @@ const pack = await db.query({
 ```
 
 64-bit IDs are exposed as `bigint`. Response types are generated from the
-same JSON Schemas as the server's.
+same JSON Schemas as the server's. `mutate`, `createVersion`, `sync`,
+`syncBulk`, `createDraft` and `saveDraft` send passage vectors in the
+base64 form of §6.2 (`encodeVector`); a vector given as a string is sent
+unchanged.
 
 ## 11. Versioning
 
@@ -974,6 +996,8 @@ same JSON Schemas as the server's.
 Crate `normadb-client` (`sdk/rust`): an async typed client (`reqwest`,
 rustls) with native `u64` IDs. It covers every endpoint of §4, including
 `metrics` but not the process-local `mount` and `unmount`, and validates batches locally (UTF-8 spans, K13, K14, K15).
+Passage vectors are sent in the base64 form of §6.2
+(`encode_vector_base64`) and read back in either form.
 `PatchField<T>` (`Unset` / `Null` / `Set`) distinguishes an omitted field
 from an explicit `null`; `NormaClientError::is_retryable()` is true for 429,
 503, timeouts and connection failures.

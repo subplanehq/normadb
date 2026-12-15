@@ -4,6 +4,24 @@
   "title": "BatchInput",
   "description": "Rows uploaded with PUT /v1/db/{db}/batches/{id}/records/{table} (spec 08 §6.2), as NDJSON (one row per line), an Arrow IPC stream or Parquet with the same field names. This schema describes one row per table under $defs; the top level is a whole staged batch (table name → rows). Unknown fields are rejected.",
   "$defs": {
+    "vector": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "description": "The values as JSON numbers, each rounded to the nearest f32."
+        },
+        {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9+/]{16})*(?:[A-Za-z0-9+/]{5}[AQgw](?:==)?|[A-Za-z0-9+/]{10}[AEIMQUYcgkosw048]=?)?$",
+          "contentEncoding": "base64",
+          "description": "The values as little-endian IEEE 754 f32, 4 bytes each, in standard base64 (RFC 4648 §4); padding is optional and unused trailing bits are zero. About half the size of the array form and decoded to the same bits."
+        }
+      ],
+      "description": "A passage vector. Both forms are stored identically. NaN, infinity and numbers outside the f32 range are rejected as invalid_request; the dimension and (for cosine spaces) unit norm are checked after decoding (K10)."
+    },
     "item_ref": {
       "oneOf": [
         {
@@ -486,11 +504,9 @@
         "vectors": {
           "type": "object",
           "additionalProperties": {
-            "type": "array",
-            "items": {
-              "type": "number"
-            }
-          }
+            "$ref": "#/$defs/vector"
+          },
+          "description": "Vector space name to vector."
         }
       },
       "additionalProperties": false,

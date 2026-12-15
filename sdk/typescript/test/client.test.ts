@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import {
   decodeReplayToken,
+  decodeVector,
+  encodeVector,
   NormaApiError,
   NormaClient,
   NormaNetworkError,
@@ -762,5 +764,49 @@ describe("sync", () => {
     srv.on("POST /v1/db/ny-law/sync", { status: 400, body: `{"error": {"code": "invalid_request", "message": "allow_full_scan"}}` });
     await assert.rejects(() => db.sync({ mode: "scoped_reconcile", items: [] }), (e: unknown) => e instanceof NormaApiError && e.code === "invalid_request");
     assert.throws(() => db.sync({ idempotency_key: "a" }, { idempotencyKey: "b" }), TypeError);
+  });
+});
+
+describe("compact vectors", () => {
+  const vec = [0.5, -0.25, 0.1];
+
+  test("vectors encode as little-endian f32 base64", () => {
+    assert.equal(encodeVector([1]), "AACAPw==");
+    assert.equal(encodeVector(new Float32Array([0.5, 0.25])), "AAAAPwAAgD4=");
+    assert.equal(encodeVector("AACAPw=="), "AACAPw==");
+    assert.deepEqual(Array.from(decodeVector("AACAPw")), [1]);
+    assert.deepEqual(Array.from(decodeVector(encodeVector(vec))), vec.map(Math.fround));
+    const big = Array.from({ length: 70000 }, (_, i) => i / 70000);
+    assert.deepEqual(Array.from(decodeVector(encodeVector(big))), big.map(Math.fround));
+    for (const bad of [[NaN], [Infinity], [1e39]]) assert.throws(() => encodeVector(bad), TypeError);
+    for (const bad of ["AAAA*AAA", "AQID", "AAAAA==="]) assert.throws(() => decodeVector(bad), TypeError);
+  });
+
+  test("write payloads send passage vectors as base64", async () => {
+    const db = client.database("ny-law");
+    srv.on("POST /v1/db/ny-law/mutate", { body: outcomeJson() });
+    srv.on("POST /v1/db/ny-law/sync", { body: outcomeJson() });
+    srv.on("POST /v1/db/ny-law/drafts", { status: 201, body: `{"draft_id": "d1", "draft_rev": 1}` });
+    const enc = encodeVector(vec);
+    const req: MutateRequest = {
+      versions: [{ ref: "v1", node: "/x", text: "t", source: { uri: "u", producer: "p" }, state: { tier: "machine" },
+        passages: [{ vectors: { default: vec } }, {}] }],
+      passages: [{ version: { ref: "v1" }, seq: 1, byte_start: 0, byte_len: 1, vectors: { default: new Float32Array(vec), other: enc } }],
+    };
+    await db.mutate(req);
+    const sent = JSON.parse(srv.last().body);
+    assert.deepEqual(sent.versions[0].passages, [{ vectors: { default: enc } }, {}]);
+    assert.deepEqual(sent.passages[0].vectors, { default: enc, other: enc });
+    assert.deepEqual(req.versions?.[0]?.passages?.[0]?.vectors?.["default"], vec);
+    await db.createDraft({ draft_id: "d1", payload: req });
+    assert.equal(JSON.parse(srv.last().body).payload.versions[0].passages[0].vectors.default, enc);
+    const sync: SyncRequest = {
+      items: [{ uri: "/x", kind: "k", scope: "", passages: [{ seq: 0, byte_start: 0, byte_len: 1, vectors: { default: vec } }] }],
+    };
+    await db.sync(sync);
+    assert.deepEqual(JSON.parse(srv.last().body).items[0].passages[0].vectors, { default: enc });
+    const before = srv.requests.length;
+    assert.throws(() => db.mutate({ passages: [{ version: { ref: "v1" }, seq: 0, byte_start: 0, byte_len: 1, vectors: { default: [NaN] } }] }), TypeError);
+    assert.equal(srv.requests.length, before);
   });
 });

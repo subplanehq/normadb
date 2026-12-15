@@ -572,7 +572,7 @@ class LiveNormadTests(unittest.TestCase):
                     "text": "Employers shall pay wages at least monthly.",
                     "source": src(s1),
                     "state": m(),
-                    "passages": [{}],
+                    "passages": [{"vectors": {"default": unit_vector(301, 1024)}}],
                 }
             ],
             "edges": [{"ref": "e1", "kind": "part_of", "src": s1, "dst": instr, "source": src(s1), "state": m()}],
@@ -586,6 +586,8 @@ class LiveNormadTests(unittest.TestCase):
         replay = db.mutate(mutation, idempotency_key="sor-seed")
         self.assertTrue(replay.idempotent_replay)
         self.assertEqual(replay.tx, out.tx)
+        near = db.query(vectors={"default": unit_vector(301, 1024)}, as_of="2024-06-01", lifecycle=ANY_LIFE)
+        self.assertEqual(near.items[0].version.version_id, v1)
 
         looked = db.lookup(uris=[s1], as_of="2024-06-01", lifecycle=ANY_LIFE).results[0]
         assert looked is not None

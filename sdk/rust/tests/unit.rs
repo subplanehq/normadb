@@ -1377,7 +1377,7 @@ async fn interactive_mutations_send_keys_and_parse_outcomes() {
     assert_eq!(b["versions"][0]["ref"], "v1");
     assert_eq!(
         b["versions"][0]["passages"],
-        json!([{"vectors": {"default": [0.5]}}])
+        json!([{"vectors": {"default": "AAAAPw=="}}])
     );
     assert_eq!(
         b["state_changes"][0],
