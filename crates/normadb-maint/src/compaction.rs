@@ -221,9 +221,11 @@ pub fn compact_segments(manifest: &Manifest, segment_ids: &[SegmentId]) -> Resul
 /// purged items (W9), and the node row of an erased node or node
 /// attributes that lies in a segment older than every segment that may
 /// hold the erasure record (compaction outputs always take a fresh, higher
-/// segment ID, so a stripped node row never stays flagged). URI aliases and
-/// reviews of erased items are found from the segment rows by
-/// `run_erasure_pipeline`.
+/// segment ID, so a stripped node row never stays flagged). A segment
+/// whose `ids.added_vectors` range holds a removed version is flagged by
+/// the same rule, as its vector rows are not in the snapshot. URI aliases,
+/// reviews of erased items and added vectors are found from the segment
+/// rows by `run_erasure_pipeline`.
 pub(crate) fn segments_with_removed_content(
     manifest: &Manifest,
     snap: &dyn SnapshotView,
@@ -239,11 +241,41 @@ pub(crate) fn segments_with_removed_content(
     let purge_tx = |batch: Option<String>| -> Option<Tx> {
         batch.and_then(|b| snap.withdrawal(&b).filter(|w| w.purge).map(|w| w.tx))
     };
+    let record_seg = |tx: Tx| {
+        manifest
+            .segments
+            .iter()
+            .filter(|s| s.tx_min <= tx && tx <= s.tx_max)
+            .map(|s| s.id)
+            .chain(manifest.wal.iter().filter(|w| w.tx == tx).map(|w| w.id))
+            .max()
+    };
+    let carriers: Vec<(SegmentId, [u64; 2])> = manifest
+        .segments
+        .iter()
+        .filter_map(|s| Some((s.id, s.ids.added_vectors?)))
+        .collect();
     for v in &removal.versions {
         let Some(entry) = snap.version(*v) else {
             continue;
         };
         let erased = snap.erasure(TargetType::Version, v.get()).map(|e| e.tx);
+        let tx = erased.or_else(|| {
+            purge_tx(created_batch(
+                &entry,
+                |c| c.created_tx,
+                |s| s.tx,
+                |s| &s.batch_id,
+            ))
+        });
+        if let Some(tx) = tx {
+            let record = record_seg(tx);
+            for &(seg, [lo, hi]) in &carriers {
+                if lo <= v.get() && v.get() <= hi && record.is_some_and(|r| seg < r) {
+                    flag(seg, tx);
+                }
+            }
+        }
         if let Some(tx) = erased {
             for st in &entry.states {
                 if st.row.correction.is_some() || st.row.state_note.is_some() {
@@ -255,17 +287,6 @@ pub(crate) fn segments_with_removed_content(
         if !version_has_content(&c.row) && (erased.is_none() || source_is_blank(&c.row.source)) {
             continue;
         }
-        let tx = snap
-            .erasure(TargetType::Version, v.get())
-            .map(|e| e.tx)
-            .or_else(|| {
-                purge_tx(created_batch(
-                    &entry,
-                    |c| c.created_tx,
-                    |s| s.tx,
-                    |s| &s.batch_id,
-                ))
-            });
         if let Some(tx) = tx {
             flag(c.segment, tx);
         }
@@ -323,13 +344,7 @@ pub(crate) fn segments_with_removed_content(
         let Some(node_seg) = snap.node(*n).map(|e| e.segment) else {
             continue;
         };
-        let record_seg = manifest
-            .segments
-            .iter()
-            .filter(|s| s.tx_min <= tx && tx <= s.tx_max)
-            .map(|s| s.id)
-            .max();
-        if record_seg.is_some_and(|r| node_seg < r) {
+        if record_seg(tx).is_some_and(|r| node_seg < r) {
             flag(node_seg, tx);
         }
     }

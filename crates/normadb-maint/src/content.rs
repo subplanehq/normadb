@@ -31,10 +31,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use normadb_build::segment::{load_segment_data, load_wal_data, LoadScope};
 use normadb_build::snapshot::{parse_target_type, ItemEntry};
 use normadb_build::{
-    blank_review, blank_source, erasure_node, review_is_blank, source_is_blank, DatabaseSnapshot,
-    SegmentData, SnapshotView, SupersessionPolicy,
+    blank_review, blank_source, erasure_node, load_passage_keys, review_is_blank, source_is_blank,
+    DatabaseSnapshot, SegmentData, SnapshotView, SupersessionPolicy,
 };
-use normadb_canonical::{EdgeRow, MentionRow, NodeRow, ReviewRow, VersionRow};
+use normadb_canonical::{EdgeRow, MentionRow, NodeRow, ReviewRow, TableKind, VersionRow};
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
 use normadb_types::{
@@ -362,6 +362,38 @@ pub(crate) fn segment_holds_removed_content(d: &SegmentData, removal: &Removal) 
         || d.uri_aliases
             .iter()
             .any(|a| removal.nodes_erased.contains(&a.node_id))
+}
+
+/// Whether segment `entry` holds a vector of a removed version among the
+/// vectors it holds for passages of other segments (`ids.added_vectors`),
+/// which a [`LoadScope::Metadata`] load leaves out. Reads only the
+/// `version_id` and `seq` columns of its vector files, and nothing when no
+/// removed version lies in that range.
+pub(crate) async fn holds_removed_vectors(
+    store: &DatabaseStore,
+    entry: &SegmentEntry,
+    removal: &Removal,
+) -> Result<bool> {
+    let Some([lo, hi]) = entry.ids.added_vectors else {
+        return Ok(false);
+    };
+    let wanted: BTreeSet<VersionId> = removal
+        .versions
+        .iter()
+        .copied()
+        .filter(|v| lo <= v.get() && v.get() <= hi)
+        .collect();
+    if wanted.is_empty() {
+        return Ok(false);
+    }
+    for f in &entry.canonical {
+        if matches!(TableKind::parse(&f.table), Ok(TableKind::Vectors(_)))
+            && !load_passage_keys(store, f, &wanted).await?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Counts of what `strip_removed_content` removed.
