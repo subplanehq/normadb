@@ -14,8 +14,6 @@
 //! publishes, so a group commit pays one directory sync per directory per
 //! group. Nothing names a segment or WAL file before a manifest does, so a
 //! manifest never becomes durable before the files it names.
-//!
-//! [`LocalWriteProbe`] observes each step, for crash and power-loss tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};

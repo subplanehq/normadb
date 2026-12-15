@@ -11,7 +11,7 @@ backend offers the conditional-write semantics the manifest log needs.
   conditional PUT defaults to ETag unless `AWS_CONDITIONAL_PUT` is set.
   `file://` writes are durable when they return: staged, `fsync`ed,
   `link()`ed (or renamed for overwrites), then the directory is `fsync`ed
-  (`local`; `local_fs_with_probe` observes each step for crash tests).
+  (the hidden `local_fs_with_probe` observes each step for crash tests).
 - `DatabaseStore`: one database's manifest log and files.
 - `Manifest` and its parts; `ManifestCache`.
 - `TwoTierCache`, `CacheConfig`: the block cache.

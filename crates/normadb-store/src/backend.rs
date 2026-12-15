@@ -11,7 +11,7 @@
 //! * in memory, a check-and-insert under the store's lock;
 //! * on a local directory, a full write to a temporary file, `fsync`, then
 //!   `link()`, which fails if the target exists, and an `fsync` of the
-//!   parent directory (spec 02 §2, see [`crate::local`]);
+//!   parent directory (spec 02 §2);
 //! * on S3 and compatible stores, a conditional `PUT` with `If-None-Match: *`.
 //!
 //! A backend that cannot do it (plain HTTP, S3 with conditional put
@@ -422,12 +422,7 @@ impl ObjectStoreClient {
         Self::open_local(root_dir.as_ref(), None)
     }
 
-    /// [`ObjectStoreClient::local_fs`] with a probe that observes every step
-    /// of every write, for crash and power-loss tests.
-    ///
-    /// # Errors
-    ///
-    /// As [`ObjectStoreClient::local_fs`].
+    #[doc(hidden)]
     pub fn local_fs_with_probe(
         root_dir: impl AsRef<std::path::Path>,
         probe: Arc<dyn LocalWriteProbe>,
