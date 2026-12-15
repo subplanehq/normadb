@@ -46,7 +46,7 @@ pub(super) struct InlinePassage {
     byte_start: Option<u32>,
     #[serde(default)]
     byte_len: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "normadb_build::deserialize_vectors")]
     vectors: BTreeMap<String, Vec<f32>>,
 }
 

@@ -868,7 +868,8 @@ describe("live normad", () => {
         { uri: s1, kind: "statute_section", scope: "us/ny" },
         { uri: instr, kind: "instrument", scope: "us/ny" },
       ],
-      versions: [{ ref: "v1", node: s1, text: "Employers shall pay wages at least monthly.", source: src(s1), state: m(), passages: [{}] }],
+      versions: [{ ref: "v1", node: s1, text: "Employers shall pay wages at least monthly.", source: src(s1), state: m(),
+        passages: [{ vectors: { default: unitVector(301, 1024) } }] }],
       edges: [{ ref: "e1", kind: "part_of", src: s1, dst: instr, source: src(s1), state: m() }],
     };
     const out = await db.mutate(mutation, { idempotencyKey: "sor-seed" });

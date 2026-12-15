@@ -11,7 +11,10 @@ mod common;
 use std::sync::Arc;
 
 use common::{alice, assert_rule, db, source, unit, Db, KT};
-use normadb_build::{row_of, CompactSnapshot, SnapshotView};
+use normadb_build::{
+    load_segment_data, row_of, CompactSnapshot, LoadScope, SegmentData, SnapshotView,
+};
+use normadb_canonical::{decode_wal_parquet, WalTables};
 use normadb_commit::{
     execute_sync_bulk, execute_sync_wal, plan_sync, sync_batch_id, Committer, GroupCommitter,
     SyncOutcome, SyncRequest, MAX_IDEMPOTENCY_KEY_BYTES,
@@ -702,4 +705,110 @@ async fn the_bulk_path_plans_the_same_batch() {
     assert_eq!(again.counts.versions_unchanged, 2);
     assert_eq!(again.tx, out.tx);
     assert!(again.batch_id.is_none());
+}
+
+fn spread_unit(seed: u32, dim: usize) -> Vec<f32> {
+    let raw: Vec<f32> = (1..=dim)
+        .map(|i| ((i as f32) * (seed as f32 + 0.37)).sin())
+        .collect();
+    let norm = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
+    raw.iter().map(|x| x / norm).collect()
+}
+
+fn base64_le(v: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn vector_feed(encode: fn(&[f32]) -> Value) -> SyncRequest {
+    let passages = |text: &str, seed: u32| {
+        json!({"passages": [
+            {"seq": 0, "byte_start": 0, "byte_len": 7, "vectors": {"default": encode(&spread_unit(seed, 8))}},
+            {"seq": 1, "byte_start": 8, "byte_len": text.len() - 8, "vectors": {"default": encode(&spread_unit(seed + 1, 8))}}
+        ]})
+    };
+    let a = "Section one text.";
+    let b = "Section two body.";
+    req(json!({
+        "idempotency_key": "wire-vectors",
+        "items": [
+            merged(item("/s/1", a, json!({"asserted_at": "2001-01-01"})), passages(a, 3)),
+            merged(item("/s/2", b, json!({"asserted_at": "2001-01-01"})), passages(b, 11)),
+        ]
+    }))
+}
+
+#[derive(Debug, PartialEq)]
+enum Committed {
+    Wal(WalTables),
+    Segment(SegmentData),
+}
+
+async fn committed_rows(env: &Env) -> Vec<Committed> {
+    let head = env.store.read_head(None).await.unwrap().0;
+    let mut out = Vec::new();
+    for s in &head.segments {
+        let rows = load_segment_data(&env.store, s, LoadScope::All)
+            .await
+            .unwrap();
+        out.push(Committed::Segment(rows));
+    }
+    for w in &head.wal {
+        let bytes = env.store.client().get(&w.data.path).await.unwrap();
+        out.push(Committed::Wal(decode_wal_parquet(bytes).unwrap()));
+    }
+    out
+}
+
+#[tokio::test]
+async fn base64_and_array_vectors_commit_identical_rows_and_hashes() {
+    let as_array = vector_feed(|v| json!(v));
+    let as_base64 = vector_feed(|v| json!(base64_le(v)));
+    assert_eq!(as_array, as_base64);
+    let bits = |r: &SyncRequest| -> Vec<u32> {
+        r.items
+            .iter()
+            .flat_map(|i| &i.passages)
+            .flat_map(|p| p.vectors.values().flatten())
+            .map(|x| x.to_bits())
+            .collect()
+    };
+    assert_eq!(bits(&as_array), bits(&as_base64));
+    assert_eq!(bits(&as_array).len(), 32);
+    let wire = serde_json::to_string(&as_base64.items[0].passages[0]).unwrap();
+    assert!(wire.contains("\"default\":["), "{wire}");
+    for bulk in [false, true] {
+        let mut runs = Vec::new();
+        for r in [&as_array, &as_base64] {
+            let env = Env::new().await;
+            let snap = env.snap().await;
+            let head = env.store.read_head(None).await.unwrap().0;
+            let pack = env.store.read_pack(&head.pack).await.unwrap();
+            let plan = plan_sync(&pack, &*snap, r, &alice()).unwrap();
+            let out = if bulk {
+                execute_sync_bulk(&env.c, r, &alice()).await.unwrap()
+            } else {
+                env.ok(r).await
+            };
+            assert_eq!(out.counts.versions_added, 2);
+            assert!(out.violations.is_empty());
+            let rows = committed_rows(&env).await;
+            assert!(!rows.is_empty());
+            runs.push((
+                plan.batch,
+                out.batch_id,
+                out.assigned,
+                out.state_hashes,
+                rows,
+            ));
+        }
+        let base64_run = runs.pop().unwrap();
+        let array_run = runs.pop().unwrap();
+        assert_eq!(array_run.0, base64_run.0, "bulk={bulk}: staged batch");
+        assert_eq!(array_run.1, base64_run.1, "bulk={bulk}: batch id");
+        assert_eq!(array_run.2, base64_run.2, "bulk={bulk}: assigned ids");
+        assert_eq!(array_run.3, base64_run.3, "bulk={bulk}: state hashes");
+        assert_eq!(array_run.4, base64_run.4, "bulk={bulk}: committed rows");
+    }
 }

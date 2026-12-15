@@ -1468,6 +1468,7 @@ name = "normadb-build"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "base64 0.22.1",
  "bytes",
  "normadb-analyzers",
  "normadb-arith",
@@ -1509,6 +1510,7 @@ name = "normadb-client"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "reqwest",
  "serde",
  "serde_json",
@@ -1522,6 +1524,7 @@ dependencies = [
 name = "normadb-commit"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "futures",

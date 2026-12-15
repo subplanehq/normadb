@@ -33,7 +33,7 @@ pub const SCHEMA_NAMES: [&str; 8] = [
     "sync-request",
 ];
 
-const ANNOTATIONS: [&str; 8] = [
+const ANNOTATIONS: [&str; 9] = [
     "$schema",
     "$id",
     "$defs",
@@ -42,6 +42,7 @@ const ANNOTATIONS: [&str; 8] = [
     "default",
     "examples",
     "$comment",
+    "contentEncoding",
 ];
 
 impl Schemas {
@@ -298,6 +299,13 @@ fn pattern_matches(p: &str, x: &str) -> bool {
             c.is_ascii_digit()
                 || (c.is_ascii_uppercase() && !matches!(c, b'I' | b'L' | b'O' | b'U'))
         }),
+        "^[A-Za-z0-9+/]*={0,2}$" => {
+            let body = x.trim_end_matches('=');
+            x.len() - body.len() <= 2
+                && body
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+        }
         other => panic!("unsupported schema pattern {other:?}; extend pattern_matches"),
     }
 }

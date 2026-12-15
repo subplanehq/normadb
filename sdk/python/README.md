@@ -157,6 +157,10 @@ client.mount_database("ny-law", "file:///srv/normadb/ny-law")
 - Sync: `sync`, `sync_bulk` return a `SyncOutcome` (`counts`, `assigned`,
   `state_hashes`, `dry_run`).
 - Head lookups carry `LookupVersion.state_hash` for `expect_state_hash`.
+- Passage vectors in `mutate`, `create_version`, `sync`, `sync_bulk` and
+  draft payloads are sent as base64 of little-endian `f32` (about half the
+  bytes of a JSON array; stored identically). Pass lists, NumPy arrays or an
+  already encoded string; `encode_vector` and `decode_vector` convert.
 
 ## Errors
 

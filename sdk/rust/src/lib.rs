@@ -30,6 +30,7 @@ mod error;
 mod spans;
 mod system_of_record;
 mod types;
+mod vector;
 
 pub use batch::{BatchClient, BatchOptions};
 pub use client::{
@@ -51,6 +52,7 @@ pub use system_of_record::{
     SyncScopeFilter, UpdateStrategy,
 };
 pub use types::*;
+pub use vector::{decode_vector_base64, encode_vector_base64};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}

@@ -170,8 +170,9 @@ pub struct SyncPassage {
     pub byte_start: u32,
     /// Length in bytes.
     pub byte_len: u32,
-    /// Vectors by space name.
-    #[serde(default)]
+    /// Vectors by space name; each a JSON array or a base64 string
+    /// ([`normadb_build::deserialize_vectors`]).
+    #[serde(default, deserialize_with = "normadb_build::deserialize_vectors")]
     pub vectors: BTreeMap<String, Vec<f32>>,
 }
 

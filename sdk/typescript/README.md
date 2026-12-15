@@ -128,6 +128,11 @@ await client.mountDatabase("ny-law", "file:///srv/normadb/ny-law");
   `deleteDraft`, `previewDraft`, `previewDraftQuery`, `submitDraft`.
 - Sync: `sync`, `syncBulk` resolve to a `SyncOutcome`.
 - Head lookups carry `state_hash` on each version.
+- Passage vectors in `mutate`, `createVersion`, `sync`, `syncBulk`,
+  `createDraft` and `saveDraft` are sent as base64 of little-endian `f32`
+  (about half the bytes of a JSON array; stored identically). Pass arrays,
+  `Float32Array`s or an already encoded string; `encodeVector` and
+  `decodeVector` convert.
 
 ## Development
 

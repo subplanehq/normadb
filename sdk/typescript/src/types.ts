@@ -826,7 +826,7 @@ export interface InputPassage {
   seq: number;
   byte_start: number;
   byte_len: number;
-  vectors?: Record<string, Vector>;
+  vectors?: Record<string, Vector | string>;
 }
 
 /** A row of the `edges` table. */
@@ -1243,7 +1243,7 @@ export interface InlinePassage {
   seq?: number;
   byte_start?: number;
   byte_len?: number;
-  vectors?: Record<string, Vector>;
+  vectors?: Record<string, Vector | string>;
 }
 
 export interface MutateVersion extends InputVersion {
@@ -1389,7 +1389,7 @@ export interface SyncPassage {
   seq: number;
   byte_start: number;
   byte_len: number;
-  vectors?: Record<string, Vector>;
+  vectors?: Record<string, Vector | string>;
 }
 
 export interface SyncItem {
