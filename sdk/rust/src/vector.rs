@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serializer};
 
 const F32_BYTES: usize = 4;
 
+const CHUNK_FLOATS: usize = 768;
+
 const MAX_PREALLOCATED_DIMS: usize = 65_536;
 
 const LENIENT: GeneralPurpose = GeneralPurpose::new(
@@ -26,11 +28,23 @@ const LENIENT: GeneralPurpose = GeneralPurpose::new(
 /// base64 of its little-endian `f32` values.
 #[must_use]
 pub fn encode_vector_base64(v: &[f32]) -> String {
-    let mut bytes = Vec::with_capacity(v.len().saturating_mul(F32_BYTES));
-    for x in v {
-        bytes.extend_from_slice(&x.to_le_bytes());
+    let mut out = String::with_capacity(
+        v.len()
+            .saturating_mul(F32_BYTES)
+            .div_ceil(3)
+            .saturating_mul(4),
+    );
+    let mut buf = [0u8; CHUNK_FLOATS * F32_BYTES];
+    for floats in v.chunks(CHUNK_FLOATS) {
+        for (dst, x) in buf.chunks_exact_mut(F32_BYTES).zip(floats) {
+            dst.copy_from_slice(&x.to_le_bytes());
+        }
+        PADDED.encode_string(
+            buf.get(..floats.len() * F32_BYTES).unwrap_or_default(),
+            &mut out,
+        );
     }
-    PADDED.encode(bytes)
+    out
 }
 
 /// Decodes a vector from base64 (padding optional) of little-endian `f32`
@@ -130,6 +144,15 @@ pub(crate) fn deserialize_vectors<'de, D: Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_vectors_encode_like_one_base64_run() {
+        let v: Vec<f32> = (0..2001u16).map(|i| f32::from(i) / 7.0).collect();
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let s = encode_vector_base64(&v);
+        assert_eq!(s, PADDED.encode(&bytes));
+        assert_eq!(s.capacity(), s.len());
+    }
 
     #[test]
     fn encoding_round_trips_bits() {
