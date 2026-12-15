@@ -290,6 +290,86 @@ caller can hold `read` on a shared `public-law` and `read`, `write` and
   names are ignored, and an invalid pattern or label makes the token
   `401 unauthenticated`.
 
+**OIDC signing keys.** Each configured key may carry a key ID: the JWK
+`kid`, or `hs256_kid`, `rsa_pem_kid` and `ec_pem_kid` for the single keys.
+When more than one key is configured, every key needs a key ID, and key
+IDs must be distinct: start-up fails with several keys of which one has no
+key ID, and with a duplicate key ID. A token is checked only against the
+key with its `kid`; it is `401 unauthenticated` when it has no `kid` and
+several keys are configured, or when its `kid` names no configured key.
+With one key, a token without `kid` is checked against it (and its
+ceiling applies). Requiring key IDs is a breaking change for
+configurations with several keys and no key IDs.
+
+**Grant ceilings.** `key_ceilings.<kid>` bounds what the key with that key
+ID may grant, and `default_ceiling` bounds every key without an entry
+(including a single key without key ID). A ceiling is a list of entries:
+
+```toml
+[[auth.key_ceilings.tenant-acme]]
+databases = ["public-law"]
+permissions = ["read"]
+principal_classes = ["automation"]
+
+[[auth.key_ceilings.tenant-acme]]
+databases = ["tenant-acme-*"]
+permissions = ["read", "write"]
+label_prefixes = ["group:acme:"]
+principal_classes = ["automation"]
+```
+
+A verified token is `401 unauthenticated`, before any database is opened,
+unless each of its grants, and its flat `databases`, `permissions` and
+`labels` taken as one more grant, fits within a single entry of the
+ceiling of the key that signed it. A grant fits an entry when all of the
+following hold:
+
+- its pattern (for the flat claims: every flat `databases` entry, read as
+  a pattern) lies within one of the entry's `databases` patterns. Pattern
+  A lies within pattern B when every database A can match is matched by B:
+  any pattern within `*`; an exact name within the same name or within a
+  `prefix*` it starts with; a `prefix*` within a `bound*` when `prefix`
+  starts with `bound`; `*` only within `*`. Comparison is byte-wise and
+  case-sensitive, as grant matching is. An invalid flat entry fits no
+  entry;
+- its permissions are all in the entry's `permissions` (unknown
+  permission names are dropped before the check);
+- its labels other than `public` each start with one of the entry's
+  `label_prefixes`. A grant without labels of its own is checked with the
+  flat `labels`, which it carries on its databases. A prefix is `""`
+  (every label) or starts `namespace:`; any other prefix fails start-up.
+  Prefixes are raw string prefixes, so `group:acme` also admits
+  `group:acmecorp`; end a prefix with a separator;
+- the token's `principal_class` is in the entry's `principal_classes`.
+  Packs restrict reviews by principal class (`allowed_classes`,
+  [05](05-domain-packs.md) §8), so a key for automation should not admit `human`.
+
+Each grant is checked on its own, so the example lets a token hold `read`
+on `public-law` and `write` on `tenant-acme-*`, but not `write` on
+`public-law`, nor one grant whose permissions or labels only two entries
+cover together. When the `databases` of two entries overlap, a token can
+hold on a database both match the union of what two grants claim there
+(see the scoped values above); keep overlapping entries consistent.
+
+Empty lists admit nothing, and an empty ceiling (`default_ceiling = []`)
+admits no token. A `key_ceilings` entry naming no configured key ID, an
+invalid database pattern or an invalid label prefix fails start-up. A key
+with no ceiling at all (no entry and no `default_ceiling`) may grant
+anything; `normad` logs a warning for each such key at start-up.
+
+A ceiling does not bound the principal: a key can sign a token for any
+`sub`. Rules that count distinct principals, such as review quorums
+(`distinct_principals`, [05](05-domain-packs.md) §8), therefore trust the issuer
+for subjects; give every key that may sign reviews to an issuer trusted
+to assign them.
+
+**Limits.** A server runs one verifier: static tokens or OIDC, never both.
+Callers of both kinds go through one OIDC issuer, or through separate
+`normad` processes. Static tokens, token files, keys and ceilings are read
+at start-up only: rotating a key, revoking a token or changing a ceiling
+needs a restart (a rolling restart behind a load balancer keeps the
+service up).
+
 | Permission | Allows |
 |---|---|
 | `read` | Query, lookup, text, traverse, head, changes |
