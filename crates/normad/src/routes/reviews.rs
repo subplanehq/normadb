@@ -63,11 +63,13 @@ fn needs_flush(e: &NormaError) -> bool {
     is_backpressure(e) || is_wal_flush_required(e)
 }
 
-/// The current lifecycle, tier, producer, kind and state `tx` of a target.
+/// The current lifecycle, tier, author, kind and state `tx` of a target.
+/// The author is the committing principal, or `source.producer` for an item
+/// written before format 3.
 struct Item {
     lifecycle: Lifecycle,
     tier: String,
-    producer: String,
+    author: String,
     kind: Option<String>,
     state_tx: Tx,
 }
@@ -88,7 +90,7 @@ fn item(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Item> {
             Some(Item {
                 lifecycle: s.lifecycle,
                 tier: s.tier.clone(),
-                producer: row.source.producer.clone(),
+                author: row.author().to_owned(),
                 kind,
                 state_tx: s.tx,
             })
@@ -100,7 +102,7 @@ fn item(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Item> {
             Some(Item {
                 lifecycle: s.lifecycle,
                 tier: s.tier.clone(),
-                producer: row.source.producer.clone(),
+                author: row.author().to_owned(),
                 kind: Some(row.kind.clone()),
                 state_tx: s.tx,
             })
@@ -112,7 +114,7 @@ fn item(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Item> {
             Some(Item {
                 lifecycle: s.lifecycle,
                 tier: String::new(),
-                producer: row.source.producer.clone(),
+                author: row.author().to_owned(),
                 kind: row.expected_kind.clone(),
                 state_tx: s.tx,
             })
@@ -198,7 +200,7 @@ fn evaluate(pack: &DomainPack, t: TargetType, item: &Item, tier: &str, reviews: 
                         .as_ref()
                         .is_none_or(|c| c.iter().any(|x| x == r.class))
                 })
-                .filter(|r| !(rule.forbid_self_review && r.principal == item.producer));
+                .filter(|r| !(rule.forbid_self_review && r.principal == item.author));
             let n = if rule.distinct_principals {
                 counted.map(|r| r.principal).collect::<BTreeSet<_>>().len()
             } else {

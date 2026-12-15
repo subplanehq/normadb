@@ -146,11 +146,12 @@ class BatchHappyPath(BatchServerMixin):
         self.assertEqual(len(b.versions), 3)
         self.assertEqual(self.server.requests, [])
 
-    def test_all_ten_tables(self) -> None:
+    def test_all_eleven_tables(self) -> None:
         with self.db.batch(producer="p", poll_interval=0.01) as b:
             b.nodes.add("/n", "k", attrs={"a": "1"}, aliases=["/alias"])
             v = b.versions.add("/n", "hello world", "en", lifecycle="proposed", tier="machine", flags=["f"], acl={"allow": ["public"]}, valid_to=None)
             b.passages.add(v, 0, 0, 5)
+            b.vectors.add(BIG_ID, 0, "default", [0.6, 0.8])
             m = b.mentions.add(v, 6, 5, "world", expected_kind="k", resolution={"node": "/n", "confidence": 9000})
             b.edges.add("cites", "/n", dst_mention=m, severity=10, target_span={"version": v, "byte_start": 0, "byte_len": 5})
             b.state_changes.add(("version", BIG_ID), lifecycle="verified", valid_to=None, flags_set=["x"], expect_tx=40)
@@ -163,6 +164,7 @@ class BatchHappyPath(BatchServerMixin):
         puts = [r.path.rsplit("/", 1)[1] for r in self.server.requests if r.method == "PUT"]
         self.assertEqual(puts, list(normadb.TABLES))
         self.assertEqual(self.uploads("versions")[0]["state"], {"valid_to": None, "lifecycle": "proposed", "tier": "machine", "flags": ["f"], "acl": {"allow": ["public"]}})
+        self.assertEqual(self.uploads("vectors"), [{"version": BIG_ID, "seq": 0, "space": "default", "vector": [0.6, 0.8]}])
         self.assertEqual(self.uploads("edges")[0]["dst_mention"], {"ref": "m1"})
         self.assertEqual(
             self.uploads("state_changes"),

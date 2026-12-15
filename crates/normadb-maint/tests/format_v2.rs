@@ -23,7 +23,9 @@ use normadb_commit::Committer;
 use normadb_maint::{
     compact_all, compute_liveness, execute_compaction, run_erasure_pipeline, verify, VerifyCheck,
 };
-use normadb_store::{layout, DatabaseStore, Manifest, MANIFEST_FORMAT, MANIFEST_FORMAT_V1};
+use normadb_store::{
+    layout, DatabaseStore, Manifest, MANIFEST_FORMAT, MANIFEST_FORMAT_V1, MANIFEST_FORMAT_V2,
+};
 use normadb_types::{erased_node_uri, TargetType, TimestampUs, Tx};
 use serde_json::json;
 
@@ -353,5 +355,39 @@ async fn a_format_1_history_falls_back_to_the_step_walk() {
     let floor = lv.floor.unwrap();
     assert_eq!(lv.live, full_scan(&store, floor, head.tx).await);
     let report = verify(&store, &[VerifyCheck::Chain]).await.unwrap();
+    assert!(report.passed, "{report:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_2_history_continues_in_format_3() {
+    let db = db(LEGAL).await;
+    let (genesis, _) = db.store.read_manifest(Tx::MIN).await.unwrap();
+    let store = new_store();
+    store
+        .init_marker(genesis.db_id, genesis.committed_at)
+        .await
+        .unwrap();
+    store.write_pack_if_absent(&db.pack).await.unwrap();
+    let v2 = Manifest {
+        format: MANIFEST_FORMAT_V2,
+        ..genesis.clone()
+    };
+    store.commit_manifest(&v2).await.unwrap().unwrap();
+    let c = Committer::start(Arc::clone(&store), "writer-1")
+        .await
+        .unwrap();
+    let (epoch, _) = store.read_head(None).await.unwrap();
+    assert_eq!(epoch.format, MANIFEST_FORMAT);
+    let db = Db {
+        store: Arc::clone(&store),
+        c,
+        pack: db.pack.clone(),
+        engine: normadb_query::QueryEngine::new(Arc::clone(&store)).with_today(today()),
+    };
+    churn(&db, 2).await;
+    let (first, _) = store.read_manifest(Tx::MIN).await.unwrap();
+    assert_eq!(first.format, MANIFEST_FORMAT_V2);
+    assert_eq!(db.head().await.format, MANIFEST_FORMAT);
+    let report = verify(&store, &VerifyCheck::ALL).await.unwrap();
     assert!(report.passed, "{report:#?}");
 }

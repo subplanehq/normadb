@@ -518,6 +518,36 @@
       ],
       "description": "A passage of a version. Not allowed for a void version, which has no passages and no vectors (K15)."
     },
+    "vectors": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The ID of an existing, non-void version."
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The seq of one of its passages."
+        },
+        "space": {
+          "type": "string",
+          "description": "A vector space declared by the pack, in which the passage has no vector yet."
+        },
+        "vector": {
+          "$ref": "#/$defs/vector"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "seq",
+        "space",
+        "vector"
+      ],
+      "description": "A vector for a passage of an existing version (format 3), in a space the passage has no vector in. A passage has at most one vector per space; an existing vector is never replaced."
+    },
     "edges": {
       "type": "object",
       "properties": {
@@ -1045,6 +1075,12 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/passages"
+      }
+    },
+    "vectors": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/vectors"
       }
     },
     "edges": {

@@ -106,12 +106,20 @@ function encodePassages(rows: unknown, what: string): unknown {
 
 /**
  * A copy of a mutate, version, sync or draft payload with every passage
- * vector in base64; the input is not modified.
+ * vector, and every `vectors` row, in base64; the input is not modified.
  */
 export function encodeRequestVectors<T>(request: T): T {
   if (!isRow(request)) return request;
   const body: Row = { ...request };
   if ("passages" in body) body["passages"] = encodePassages(body["passages"], "passages");
+  const vectors = body["vectors"];
+  if (Array.isArray(vectors)) {
+    body["vectors"] = vectors.map((row: unknown, i) =>
+      isRow(row) && "vector" in row
+        ? { ...row, vector: encodeVector(row["vector"] as Vector | string, `vectors[${i}].vector`) }
+        : row,
+    );
+  }
   for (const key of ["versions", "items"]) {
     const rows = body[key];
     if (!Array.isArray(rows)) continue;

@@ -164,6 +164,9 @@ pub(crate) async fn evaluate<M: MapFamily>(
     span_versions.extend(main_data.mentions.iter().map(|m| m.span.version_id));
     span_versions.retain(|v| !own.contains(v));
     let older = load_older_texts(store, pre, &head.segments, &head.wal, &span_versions).await?;
+    let existing =
+        crate::context::load_existing_passages(store, &head.segments, &head.wal, None, &main_data)
+            .await?;
     let adj0 = r.pre_adj.advanced(pre, &post0, &[&main_data]);
     let attrs0 = r.pre_attrs.advanced(pre, &post0, &[&main_data]);
     validate(&ValidationInput {
@@ -179,6 +182,7 @@ pub(crate) async fn evaluate<M: MapFamily>(
         reservation: r.reservation,
         segment_id: main_id,
         older_texts: &older,
+        existing: &existing,
         mode: r.mode,
     })?;
 

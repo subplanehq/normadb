@@ -792,11 +792,13 @@ describe("compact vectors", () => {
       versions: [{ ref: "v1", node: "/x", text: "t", source: { uri: "u", producer: "p" }, state: { tier: "machine" },
         passages: [{ vectors: { default: vec } }, {}] }],
       passages: [{ version: { ref: "v1" }, seq: 1, byte_start: 0, byte_len: 1, vectors: { default: new Float32Array(vec), other: enc } }],
+      vectors: [{ version: 42, seq: 0, space: "late", vector: vec }],
     };
     await db.mutate(req);
     const sent = JSON.parse(srv.last().body);
     assert.deepEqual(sent.versions[0].passages, [{ vectors: { default: enc } }, {}]);
     assert.deepEqual(sent.passages[0].vectors, { default: enc, other: enc });
+    assert.deepEqual(sent.vectors, [{ version: 42, seq: 0, space: "late", vector: enc }]);
     assert.deepEqual(req.versions?.[0]?.passages?.[0]?.vectors?.["default"], vec);
     await db.createDraft({ draft_id: "d1", payload: req });
     assert.equal(JSON.parse(srv.last().body).payload.versions[0].passages[0].vectors.default, enc);

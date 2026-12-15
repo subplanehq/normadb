@@ -19,7 +19,7 @@ SHA-256 of its bytes.
 
 ```json
 {
-  "format": 2,
+  "format": 3,
   "db_id": "6f1c…",
   "tx": 42,
   "prev_sha256": "9a0b…",
@@ -71,7 +71,7 @@ Field rules:
 
 | Field | Rule |
 |---|---|
-| `format` | `2` for every manifest written now; readers also accept `1` (no `wal`, no `prev_drop_tx`) and MUST reject any other value (D43) |
+| `format` | `3` for every manifest written now; readers also accept `1` (no `wal`, no `prev_drop_tx`) and `2` (canonical files of schema `"1"` or `"2"` only, no `ids.added_vectors`) and MUST reject any other value (D43). The format never decreases along the chain |
 | `tx` | Equals the number in the object key |
 | `prev_sha256` | Hash of manifest `tx − 1`; `null` only when `tx = 1` |
 | `committed_at` | Not less than the predecessor's |
@@ -83,11 +83,11 @@ Field rules:
 | `settings` | Database settings ([07](07-maintenance.md) §1) |
 | `lexical_stats` | Per lexical field: the sum over live segments of passage count and total token length |
 | `segments` | Every live segment, ordered by `id` |
-| `segments[].ids` | Inclusive minimum and maximum of the node, version and edge IDs whose content the segment holds; used to find an item's segment |
+| `segments[].ids` | Inclusive minimum and maximum of the node, version and edge IDs whose content the segment holds; used to find an item's segment. Format 3 adds `added_vectors`, omitted when empty: the range of version IDs of the vectors the segment holds for passages of older segments ([02](02-storage.md) §5.8); `wal[].ids` likewise |
 | `segments[].zone` | `SegmentZoneMap`, from state at the segment's build commit. `min_valid_from`, `max_valid_to`: over the segment's versions (`null` if it has none). `min_asserted_at`: least known `asserted_at` over the segment's versions **and** the edges it indexes ([04](04-indexes.md) §6), `null` if none is known. `has_undated`: true when any of those versions or edges has an unknown `asserted_at`. `scopes`: sorted top-level scopes of its nodes |
 | `segments[].patch` | The current state patch for the segment, or `null` |
-| `wal` | Format 2 only, omitted when empty. Write-ahead log entries, strictly ascending by `id`. Each names `wal/<id>.parquet` (one unified canonical table, [02](02-storage.md) §5.18) and optionally `wal/<id>.patch.nrmx`, with its `tx`, row counts, ID ranges and zone map. Entries share the segment ID space (`id` is below `next.segment_id` and distinct from every segment) and are applied with the segments in ascending ID order |
-| `prev_drop_tx` | Format 2 only, omitted when `null`. The greatest `t < tx` such that manifest `t` no longer names a file that manifest `t − 1` named (a compaction, WAL flush, layout change or patch replacement); `null` when no such commit exists. When manifest `tx − 1` has format 1, it is `tx − 1`. Computed by the committer; checked by `verify` and relied on by garbage collection ([07](07-maintenance.md) §4.1) |
+| `wal` | Formats 2 and 3, omitted when empty. Write-ahead log entries, strictly ascending by `id`. Each names `wal/<id>.parquet` (one unified canonical table, [02](02-storage.md) §5.18) and optionally `wal/<id>.patch.nrmx`, with its `tx`, row counts, ID ranges and zone map. Entries share the segment ID space (`id` is below `next.segment_id` and distinct from every segment) and are applied with the segments in ascending ID order |
+| `prev_drop_tx` | Formats 2 and 3, omitted when `null`. The greatest `t < tx` such that manifest `t` no longer names a file that manifest `t − 1` named (a compaction, WAL flush, layout change or patch replacement); `null` when no such commit exists. When manifest `tx − 1` has format 1, it is `tx − 1`. Computed by the committer; checked by `verify` and relied on by garbage collection ([07](07-maintenance.md) §4.1) |
 | `summary` | Counters and kind-specific members. A commit of keyed requests ([08](08-api.md) §6.5) adds `request_digests`, mapping each such `batch_id` to its request digest (64 hex digits); it is omitted when no batch has one, and readers that do not know it ignore it, so it needs no format change |
 
 A manifest lists every live file; no other manifest is needed to serve a

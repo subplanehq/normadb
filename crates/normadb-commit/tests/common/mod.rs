@@ -166,6 +166,17 @@ impl B {
         self
     }
 
+    /// A vector for passage `seq` of the committed version `version`.
+    pub fn vector(mut self, version: u64, seq: u32, vector: Vec<f32>) -> Self {
+        self.0.vectors.push(
+            serde_json::from_value(
+                json!({"version": version, "seq": seq, "space": "default", "vector": vector}),
+            )
+            .unwrap(),
+        );
+        self
+    }
+
     /// An approving review of a local item (`type` is `version`, `edge`
     /// or `mention`).
     pub fn approve(mut self, ty: &str, r: &str) -> Self {

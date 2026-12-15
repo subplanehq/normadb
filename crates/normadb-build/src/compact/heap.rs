@@ -162,6 +162,7 @@ impl HeapSize for VersionRow {
             + attrs_heap(&self.attrs)
             + alloc_bytes(self.evidence.capacity() * size_of::<normadb_types::Span>())
             + self.source.heap_size()
+            + self.created_by.heap_size()
     }
 }
 
@@ -173,7 +174,10 @@ impl HeapSize for VersionStateRow {
 
 impl HeapSize for EdgeRow {
     fn heap_size(&self) -> usize {
-        self.kind.heap_size() + attrs_heap(&self.attrs) + self.source.heap_size()
+        self.kind.heap_size()
+            + attrs_heap(&self.attrs)
+            + self.source.heap_size()
+            + self.created_by.heap_size()
     }
 }
 
@@ -185,7 +189,10 @@ impl HeapSize for EdgeStateRow {
 
 impl HeapSize for MentionRow {
     fn heap_size(&self) -> usize {
-        self.surface.heap_size() + self.expected_kind.heap_size() + self.source.heap_size()
+        self.surface.heap_size()
+            + self.expected_kind.heap_size()
+            + self.source.heap_size()
+            + self.created_by.heap_size()
     }
 }
 

@@ -94,7 +94,10 @@ A compaction commit is **logically neutral**: for any read context
 `(T, D, A, labels, L)`, the eligible rows before and after are identical.
 Approximate vector search may return different candidates afterwards, and
 lexical scores may change because physically removed rows leave the
-statistics ([09](09-determinism.md) §8).
+statistics ([09](09-determinism.md) §8). Vectors added to passages of older
+segments ([02](02-storage.md) §5.8) are canonical from their commit but
+searchable only once a compaction merges them with the segment holding
+their passage; such a compaction may therefore add vector candidates.
 
 ### 2.3 What compaction may remove
 
@@ -241,7 +244,9 @@ Erasure is a legal obligation and overrides retention and pins.
    URI and aliases stop resolving and its attributes read as empty.
 2. Within `erase_deadline_secs`, compaction rewrites every live segment
    holding the content (§2.3). Compaction planning selects these segments
-   first (reason `erasure`), including the segment of an erased node's row.
+   first (reason `erasure`), including the segment of an erased node's row
+   and every segment holding vectors added to the passages of an erased
+   version ([02](02-storage.md) §5.8; found from `ids.added_vectors`).
    Content still in the write-ahead log is removed first by flushing the
    log up to the newest entry holding it (§3.3).
 3. The erasure pipeline removes the URIs of erased nodes from

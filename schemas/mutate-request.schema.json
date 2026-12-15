@@ -56,6 +56,12 @@
         "$ref": "urn:normadb:schema:v1:batch-input#/$defs/passages"
       }
     },
+    "vectors": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:normadb:schema:v1:batch-input#/$defs/vectors"
+      }
+    },
     "edges": {
       "type": "array",
       "items": {

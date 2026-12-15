@@ -73,6 +73,13 @@ pub fn decode_vector_base64(s: &str) -> std::result::Result<Vec<f32>, String> {
     Ok(out)
 }
 
+pub(crate) fn serialize_vector<S: Serializer>(
+    v: &[f32],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(&encode_vector_base64(v))
+}
+
 pub(crate) fn serialize_vectors<S: Serializer>(
     vectors: &BTreeMap<String, Vec<f32>>,
     s: S,
@@ -135,6 +142,12 @@ impl<'de> Visitor<'de> for VectorsVisitor {
     }
 }
 
+pub(crate) fn deserialize_vector<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<f32>, D::Error> {
+    WireVector::deserialize(d).map(|WireVector(v)| v)
+}
+
 pub(crate) fn deserialize_vectors<'de, D: Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<BTreeMap<String, Vec<f32>>, D::Error> {
@@ -181,5 +194,18 @@ mod tests {
         let bad: Result<crate::InlinePassage, _> =
             serde_json::from_value(serde_json::json!({"vectors": {"s": "AQID"}}));
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn vector_rows_send_base64_and_read_either_form() {
+        let row = crate::InputVector::new(7, 0, "s", vec![1.0, 0.5]);
+        let wire = serde_json::to_value(&row).unwrap_or_default();
+        assert_eq!(wire["vector"], serde_json::json!("AACAPwAAAD8="));
+        let mut array = wire.clone();
+        array["vector"] = serde_json::json!([1.0, 0.5]);
+        for form in [wire, array] {
+            let back: Result<crate::InputVector, _> = serde_json::from_value(form);
+            assert_eq!(back.ok().as_ref(), Some(&row));
+        }
     }
 }

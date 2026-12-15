@@ -84,7 +84,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::compaction::{execute_compaction, CompactionOutcome, CompactionPlan, CompactionReason};
 use crate::content::{
-    load_segment_map, segment_holds_removed_content, snapshot_of, version_has_content, Removal,
+    holds_removed_vectors, load_segment_map, segment_holds_removed_content, snapshot_of,
+    version_has_content, Removal,
 };
 use crate::fanout::{find_first_ordered, try_join_ordered, IO_CONCURRENCY, REBUILD_CONCURRENCY};
 use crate::leases::list_active_leases;
@@ -457,10 +458,22 @@ async fn classify_old_segment(
         return Ok((false, false));
     }
     let d = load_segment_data(store, first, LoadScope::Metadata).await?;
-    Ok((
-        segment_holds_removed_content(&d, removal),
-        holds_immediate(&d, removal, immediate),
-    ))
+    let vectors = holds_removed_vectors(store, first, removal).await?;
+    let removed = vectors || segment_holds_removed_content(&d, removal);
+    let mut now = holds_immediate(&d, removal, immediate);
+    if vectors && !now {
+        let urgent = Removal {
+            versions: removal
+                .versions
+                .iter()
+                .copied()
+                .filter(|v| immediate.contains(&("version".to_owned(), v.get())))
+                .collect(),
+            ..Removal::default()
+        };
+        now = holds_removed_vectors(store, first, &urgent).await?;
+    }
+    Ok((removed, now))
 }
 
 /// [`classify_old_segment`] for a write-ahead log entry no longer named by
@@ -1038,11 +1051,20 @@ pub async fn run_erasure_pipeline(
             compactions.push(outcome);
             continue;
         }
-        let next = meta
+        let mut next = meta
             .iter()
             .filter(|(id, _)| head.segment(**id).is_some())
             .find(|(_, d)| segment_holds_removed_content(d, &removal))
             .map(|(id, _)| *id);
+        drop(meta);
+        if next.is_none() {
+            for s in &head.segments {
+                if holds_removed_vectors(store, s, &removal).await? {
+                    next = Some(s.id);
+                    break;
+                }
+            }
+        }
         let Some(seg) = next else { break };
         let level = head.segment(seg).map_or(0, |s| s.level);
         let plan = CompactionPlan {

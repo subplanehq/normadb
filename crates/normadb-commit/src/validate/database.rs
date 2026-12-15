@@ -299,6 +299,26 @@ impl Db<'_> {
         };
         let mut errors = Vec::new();
         let mut checked = 0u64;
+        let mut foreign: BTreeSet<(VersionId, u32)> = BTreeSet::new();
+        for d in self.rows() {
+            let own = d.own_version_ids();
+            foreign.extend(
+                d.vectors
+                    .values()
+                    .flatten()
+                    .filter(|r| !own.contains(&r.version_id))
+                    .map(|r| (r.version_id, r.seq)),
+            );
+        }
+        let foreign_passages: BTreeSet<(VersionId, u32)> = if foreign.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.rows()
+                .flat_map(|d| d.passages.iter().map(|p| (p.version_id, p.seq)))
+                .filter(|k| foreign.contains(k))
+                .collect()
+        };
+        let mut vector_keys: BTreeSet<(&str, VersionId, u32)> = BTreeSet::new();
         for d in self.rows() {
             for a in &d.uri_aliases {
                 if !node_ok(a.node_id) {
@@ -345,14 +365,32 @@ impl Db<'_> {
             }
             let passages: BTreeSet<(VersionId, u32)> =
                 d.passages.iter().map(|p| (p.version_id, p.seq)).collect();
-            for rows in d.vectors.values() {
+            for (space, rows) in &d.vectors {
                 for r in rows {
-                    if !passages.contains(&(r.version_id, r.seq)) {
+                    let key = (r.version_id, r.seq);
+                    let t = || tgt("version", r.version_id.get());
+                    let passage = if own.contains(&r.version_id) {
+                        passages.contains(&key)
+                    } else {
+                        foreign_passages.contains(&key)
+                    };
+                    if !passage {
                         push(
                             &mut errors,
                             "K2",
-                            tgt("version", r.version_id.get()),
+                            t(),
                             format!("vector of passage {} has no passage row", r.seq),
+                        );
+                    }
+                    if !vector_keys.insert((space.as_str(), r.version_id, r.seq)) {
+                        push(
+                            &mut errors,
+                            "K2",
+                            t(),
+                            format!(
+                                "passage {} has more than one vector in space {space:?}",
+                                r.seq
+                            ),
                         );
                     }
                 }

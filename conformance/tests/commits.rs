@@ -29,15 +29,16 @@ use std::sync::Arc;
 
 use normadb_build::{
     build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
-    CommitRequest, DatabaseSnapshot, LoadScope, SegmentBuilder, SegmentData, SidecarBuildContext,
+    CommitRequest, DatabaseSnapshot, InputVector, LoadScope, SegmentBuilder, SegmentData,
+    SidecarBuildContext,
 };
 use normadb_canonical::{
     batches_to_rows, CanonicalFormat, ChangeRow, NodeRow, NodeStateRow, ParquetFormat,
 };
 use normadb_commit::{estimate_ids, Committer, ReviewSubmission, ReviewsRequest};
 use normadb_conformance::golden::{
-    empty_db_with_pack, reader, reviewer, writer, GoldenBatch, GoldenDb, GoldenKind, CLINICAL_PACK,
-    LEGAL_PACK, PRODUCER,
+    empty_db_with_pack, golden_vector, reader, reviewer, writer, GoldenBatch, GoldenDb, GoldenKind,
+    CLINICAL_PACK, LEGAL_PACK, PRODUCER,
 };
 use normadb_conformance::oracle::CanonicalOracle;
 use normadb_conformance::sidecars::{manifest_sidecar_hashes, rebuilt_sidecar_hashes};
@@ -486,6 +487,39 @@ async fn kernel(rec: &mut Rec) {
         db.committer.commit_request(req).await,
         IV,
         "K10",
+    );
+
+    let b = db
+        .batch()
+        .scope("x")
+        .node("/s/late", "section", json!({}))
+        .version("vl", "/s/late", "Late vector text.", json!({}))
+        .passage_at("vl", 0, 0, 4, None);
+    rec.accepted("K2.passage_without_vector", commit(&mut db, b).await);
+    let late = db.id("vl").unwrap();
+    let added = |db: &mut GoldenDb, seq: u32, seed: u64| {
+        let mut b = db.batch();
+        b.staged.vectors.push(InputVector {
+            version: late,
+            seq,
+            space: "default".into(),
+            vector: golden_vector(seed, 8),
+        });
+        b
+    };
+    let b = added(&mut db, 0, 4);
+    rec.accepted(
+        "K2.vector_added_to_existing_passage",
+        commit(&mut db, b).await,
+    );
+    let b = added(&mut db, 0, 5);
+    rec.rejected("K2.vector_replaced", commit(&mut db, b).await, IV, "K2");
+    let b = added(&mut db, 7, 6);
+    rec.rejected(
+        "K2.added_vector_without_passage",
+        commit(&mut db, b).await,
+        IV,
+        "K2",
     );
 
     let b = db.batch().redirect("/s/1", "/s/2");
@@ -1082,12 +1116,21 @@ async fn reviews(rec: &mut Rec) {
     );
 
     let (db, v) = setup().await;
-    review(&db, &human(PRODUCER), v, "approve").await;
+    review(&db, &human(writer().principal.as_str()), v, "approve").await;
     let t = review(&db, &human("bob"), v, "approve").await;
     rec.check(
         "review.forbid_self_review",
         !t.verified && t.remaining_approvals == 1,
-        "the producer's own approval does not count",
+        "the committing principal's own approval does not count",
+    );
+
+    let (db, v) = setup().await;
+    review(&db, &human(PRODUCER), v, "approve").await;
+    let t = review(&db, &human("bob"), v, "approve").await;
+    rec.check(
+        "review.producer_is_not_the_author",
+        t.verified,
+        "the producer is free metadata: its approval counts",
     );
 
     let (db, v) = setup().await;

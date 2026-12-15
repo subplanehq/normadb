@@ -156,7 +156,7 @@ impl TableKind {
     }
 
     /// The `normadb.schema_version` a file of this table is written with:
-    /// [`SCHEMA_VERSION`](crate::schema::SCHEMA_VERSION) (version 2) for
+    /// [`SCHEMA_VERSION`](crate::schema::SCHEMA_VERSION) (version 3) for
     /// every table.
     #[must_use]
     pub fn schema_version(&self) -> &'static str {
@@ -245,9 +245,9 @@ mod tests {
         assert!(!TableKind::FIXED.contains(&TableKind::Wal));
         assert!(!TableKind::Wal.is_segment_table());
         assert!(!TableKind::Wal.is_state_table());
-        assert_eq!(TableKind::Wal.schema_version(), "2");
+        assert_eq!(TableKind::Wal.schema_version(), "3");
         for t in TableKind::FIXED {
-            assert_eq!(t.schema_version(), "2");
+            assert_eq!(t.schema_version(), "3");
         }
         assert_eq!(
             TableKind::Wal.dictionary_columns(),

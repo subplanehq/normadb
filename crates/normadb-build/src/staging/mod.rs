@@ -32,15 +32,15 @@ pub use store::{
 pub use types::{
     BatchMetadata, InputAcl, InputEdge, InputEdgeState, InputErasure, InputMention,
     InputMentionResolution, InputNode, InputPassage, InputRedirect, InputResolution, InputReview,
-    InputSpan, InputState, InputStateChange, InputStatePatchSet, InputTable, InputVersion, ItemRef,
-    StagedBatch, TargetId, TargetRef,
+    InputSpan, InputState, InputStateChange, InputStatePatchSet, InputTable, InputVector,
+    InputVersion, ItemRef, StagedBatch, TargetId, TargetRef,
 };
 pub use upload::{
     encode_ndjson, parse_arrow_stream, parse_ndjson, parse_parquet, parse_upload,
     record_batch_to_json, UploadFormat, CONTENT_TYPE_ARROW_STREAM, CONTENT_TYPE_NDJSON,
     CONTENT_TYPE_PARQUET,
 };
-pub use vectors::{decode_vector_base64, deserialize_vectors};
+pub use vectors::{decode_vector_base64, deserialize_vector, deserialize_vectors};
 
 #[cfg(test)]
 mod tests {

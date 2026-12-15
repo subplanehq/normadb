@@ -424,6 +424,7 @@ class CompactVectors(ServerTestCase):
             "versions": [{"ref": "v1", "node": "/x", "passages": [{"vectors": {"default": self.VEC}}, {}]}],
             "passages": [{"version": {"ref": "v1"}, "seq": 1, "byte_start": 0, "byte_len": 1,
                           "vectors": {"default": self.VEC, "other": enc}}],
+            "vectors": [{"version": BIG_ID, "seq": 0, "space": "late", "vector": self.VEC}],
         }
         original = json.loads(json.dumps(mutate))
         self.db.mutate(mutate)
@@ -431,6 +432,7 @@ class CompactVectors(ServerTestCase):
         self.assertEqual(mutate, original)
         self.assertEqual(sent["versions"][0]["passages"], [{"vectors": {"default": enc}}, {}])
         self.assertEqual(sent["passages"][0]["vectors"], {"default": enc, "other": enc})
+        self.assertEqual(sent["vectors"], [{"version": BIG_ID, "seq": 0, "space": "late", "vector": enc}])
         self.db.create_draft(mutate, draft_id="d1")
         self.assertEqual(self.last().json["payload"]["versions"][0]["passages"][0]["vectors"]["default"], enc)
         sync = {"items": [{"uri": "/x", "kind": "k", "passages": [{"seq": 0, "byte_start": 0, "byte_len": 1,

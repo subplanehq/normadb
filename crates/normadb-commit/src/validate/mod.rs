@@ -99,6 +99,9 @@ pub(crate) struct ValidationInput<'a> {
     pub(crate) segment_id: SegmentId,
     /// Texts of older versions that the commit's spans point into.
     pub(crate) older_texts: &'a HashMap<VersionId, String>,
+    /// The passages and vectors already stored for the versions the commit
+    /// adds vectors to without holding them.
+    pub(crate) existing: &'a crate::context::ExistingPassages,
     pub(crate) mode: ValidationMode,
 }
 

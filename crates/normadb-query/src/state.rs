@@ -2196,6 +2196,7 @@ pub(crate) fn memory_segment(
             node: range(data.nodes.iter().map(|n| n.node_id.get())),
             version: range(data.versions.iter().map(|v| v.version_id.get())),
             edge: range(data.edges.iter().map(|e| e.edge_id.get())),
+            added_vectors: data.added_vector_range(),
         },
         zone: sidecars.zone.clone(),
         canonical: Vec::new(),

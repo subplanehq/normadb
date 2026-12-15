@@ -42,7 +42,7 @@ fn check_common(file: &Bytes, table: &TableKind) -> ParquetMetaData {
         .collect();
     assert!(kv.contains_key("ARROW:schema"), "embedded Arrow schema");
     assert_eq!(kv["normadb.table"], table.name());
-    assert_eq!(kv["normadb.schema_version"], "2");
+    assert_eq!(kv["normadb.schema_version"], "3");
     assert_eq!(kv["normadb.segment_id"], "00000000000000a1");
     assert_eq!(kv["normadb.db_id"], "6f1c2a44-6b0e-4f7e-9b1a-2f3d4c5b6a79");
 

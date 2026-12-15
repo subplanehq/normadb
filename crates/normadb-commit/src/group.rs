@@ -123,10 +123,12 @@ impl GroupOp {
             .passages
             .iter()
             .map(|p| p.vectors.values().map(|v| v.len() * 4).sum::<usize>())
+            .chain(self.batch.vectors.iter().map(|v| v.vector.len() * 4))
             .sum();
         let rows = self.batch.nodes.len()
             + self.batch.versions.len()
             + self.batch.passages.len()
+            + self.batch.vectors.len()
             + self.batch.edges.len()
             + self.batch.mentions.len()
             + self.batch.state_changes.len()

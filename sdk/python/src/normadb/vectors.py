@@ -71,10 +71,17 @@ def _passages(rows: Any, what: str) -> Any:
 
 def encode_request_vectors(request: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of a mutate, version, sync or draft payload with every passage
-    vector in base64; the input is not modified."""
+    vector, and every ``vectors`` row, in base64; the input is not modified."""
     body = dict(request)
     if "passages" in body:
         body["passages"] = _passages(body["passages"], "passages")
+    if isinstance(body.get("vectors"), list):
+        body["vectors"] = [
+            {**row, "vector": encode_vector(row["vector"], f"vectors[{i}].vector")}
+            if isinstance(row, Mapping) and "vector" in row
+            else row
+            for i, row in enumerate(body["vectors"])
+        ]
     for key in ("versions", "items"):
         rows = body.get(key)
         if not isinstance(rows, list):

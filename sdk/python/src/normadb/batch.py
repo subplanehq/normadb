@@ -1,6 +1,6 @@
 """Batch builder (spec 08 §6, §9).
 
-A :class:`Batch` stages records for the ten input tables, validates spans
+A :class:`Batch` stages records for the eleven input tables, validates spans
 against in-batch text locally, uploads them as NDJSON (or Parquet for
 ``pyarrow`` tables), then builds or commits the batch and polls for its
 outcome::
@@ -40,6 +40,7 @@ TABLES: tuple[str, ...] = (
     "nodes",
     "versions",
     "passages",
+    "vectors",
     "edges",
     "mentions",
     "state_changes",
@@ -48,7 +49,7 @@ TABLES: tuple[str, ...] = (
     "redirects",
     "erasures",
 )
-"""The ten input tables, in staging order (spec 08 §6.2)."""
+"""The eleven input tables, in staging order (spec 08 §6.2)."""
 
 _TARGET_TYPE = {"versions": "version", "edges": "edge", "mentions": "mention"}
 _REF_PREFIX = {"versions": "v", "edges": "e", "mentions": "m"}
@@ -444,6 +445,24 @@ class PassagesTable(_Table):
         self._batch._accept(self.name, row)
 
 
+class VectorsTable(_Table):
+    """``vectors``: a vector for a passage of a version committed earlier, in
+    a space where the passage has no vector yet. An existing vector is never
+    replaced."""
+
+    name = "vectors"
+
+    def add(self, version: int, seq: int, space: str, vector: Sequence[float]) -> None:
+        """Adds a vector for passage ``seq`` of the existing version ``version``."""
+        if isinstance(version, bool) or not isinstance(version, int) or version <= 0:
+            raise NormaValidationError(f"vectors.version must be a positive version ID, got {version!r}")
+        vec = _vectors({space: vector}, "vectors.vector") or {}
+        self._batch._accept(
+            self.name,
+            {"version": version, "seq": _uint(seq, "vectors.seq"), "space": space, "vector": vec[space]},
+        )
+
+
 class EdgesTable(_Table):
     """``edges``. State keywords are folded into ``state`` as for versions,
     plus ``end_asserted_at``."""
@@ -715,6 +734,7 @@ class Batch:
         self.nodes = NodesTable(self)
         self.versions = VersionsTable(self)
         self.passages = PassagesTable(self)
+        self.vectors = VectorsTable(self)
         self.edges = EdgesTable(self)
         self.mentions = MentionsTable(self)
         self.state_changes = StateChangesTable(self)

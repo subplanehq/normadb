@@ -143,6 +143,19 @@ pub fn deserialize_vectors<'de, D: Deserializer<'de>>(
     d.deserialize_map(VectorsVisitor)
 }
 
+/// Deserializes one vector: a JSON array of numbers or a base64 string
+/// ([`decode_vector_base64`]), as in [`deserialize_vectors`].
+///
+/// # Errors
+///
+/// A deserialization error for a value of neither form, or a string that
+/// [`decode_vector_base64`] rejects.
+pub fn deserialize_vector<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<f32>, D::Error> {
+    WireVector::deserialize(d).map(|WireVector(v)| v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -379,8 +379,11 @@ One file per vector space. Scoring is integer ([09](09-determinism.md) §5).
 | `cent` | `i8[k × dim]`: centroids (empty if `k = 0`) |
 | `loff` | `u32[k+1]`: first slot of each list (empty if `k = 0`) |
 
-`n` is the number of passages with a vector; `P` the number of passages in
-the segment. `metric` is 0 for cosine, 1 for dot. `dim` is at most 8192,
+`n` is the number of passages of the segment with a vector; `P` the number
+of passages in the segment. Vectors the segment holds for passages of older
+segments ([02](02-storage.md) §5.8) have no slot: they are indexed by the
+sidecar of the segment that holds their passage from the compaction that
+merges the two. `metric` is 0 for cosine, 1 for dot. `dim` is at most 8192,
 `clip` is finite and positive, and no code in `codes` or `cent` is `−128`.
 `slot` and `pord` are mutual inverses over the `n` passages with a vector.
 A reader holding `codes` whole checks the `−128` rule over all of it on

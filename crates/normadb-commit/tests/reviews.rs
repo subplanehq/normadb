@@ -7,6 +7,7 @@
 mod common;
 
 use common::*;
+use normadb_build::SnapshotView;
 use normadb_types::{ErrorCode, Lifecycle, TargetType, VersionId};
 use serde_json::json;
 
@@ -67,10 +68,82 @@ async fn distinct_principals_are_required() {
 #[tokio::test]
 async fn self_review_is_forbidden() {
     let (db, v) = setup().await;
+    let row = db
+        .snap()
+        .await
+        .version_content(ver(v))
+        .unwrap()
+        .into_owned();
+    assert_eq!(row.created_by.as_deref(), Some("alice"));
+    assert_ne!(row.source.producer, "alice");
+    approve(&db, &alice(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(
+        !t.verified,
+        "the committing principal's approval must not count"
+    );
+    assert_eq!(t.remaining_approvals, 1);
+}
+
+#[tokio::test]
+async fn the_producer_is_not_the_author() {
+    let (db, v) = setup().await;
     approve(&db, &producer_reviewer(), v).await;
     let t = approve(&db, &bob(), v).await;
-    assert!(!t.verified, "the producer's approval must not count");
+    assert!(t.verified, "the producer is free metadata");
+}
+
+#[tokio::test]
+async fn self_review_is_forbidden_for_wal_rows() {
+    let db = db(KT).await;
+    let b = B::new().node("/s/1", "section", json!({})).version(
+        "s",
+        "/s/1",
+        "Section text.",
+        json!({}),
+    );
+    let o =
+        db.c.commit_wal_batch(normadb_commit::GroupOp::new(b.0.clone(), alice()))
+            .await
+            .unwrap();
+    let v = o.assigned.versions["s"].get();
+    approve(&db, &alice(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(!t.verified);
     assert_eq!(t.remaining_approvals, 1);
+}
+
+#[tokio::test]
+async fn rows_without_a_recorded_principal_fall_back_to_the_producer() {
+    let db = db(KT).await;
+    let b = B::new().node("/s/1", "section", json!({})).version(
+        "s",
+        "/s/1",
+        "Section text.",
+        json!({}),
+    );
+    let req = db
+        .tampered(&b, |d| {
+            for r in &mut d.versions {
+                r.created_by = None;
+            }
+        })
+        .await;
+    let o = db.c.commit_request(req).await.unwrap();
+    let v = o.assigned.versions["s"].get();
+    let row = db
+        .snap()
+        .await
+        .version_content(ver(v))
+        .unwrap()
+        .into_owned();
+    assert_eq!(row.created_by, None);
+    assert_eq!(row.author(), PRODUCER);
+    approve(&db, &producer_reviewer(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(!t.verified, "the producer authored a legacy row");
+    let t = approve(&db, &alice(), v).await;
+    assert!(t.verified);
 }
 
 #[tokio::test]

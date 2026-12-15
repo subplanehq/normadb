@@ -1731,6 +1731,8 @@ pub enum InputTable {
     Versions,
     /// `passages`.
     Passages,
+    /// `vectors`: vectors for passages of existing versions.
+    Vectors,
     /// `edges`.
     Edges,
     /// `mentions`.
@@ -1749,10 +1751,11 @@ pub enum InputTable {
 
 impl InputTable {
     /// Every table, in staging order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Nodes,
         Self::Versions,
         Self::Passages,
+        Self::Vectors,
         Self::Edges,
         Self::Mentions,
         Self::StateChanges,
@@ -1769,6 +1772,7 @@ impl InputTable {
             Self::Nodes => "nodes",
             Self::Versions => "versions",
             Self::Passages => "passages",
+            Self::Vectors => "vectors",
             Self::Edges => "edges",
             Self::Mentions => "mentions",
             Self::StateChanges => "state_changes",
@@ -2173,6 +2177,38 @@ impl InputVersion {
     pub fn evidence(mut self, span: InputSpan) -> Self {
         self.evidence.push(span);
         self
+    }
+}
+
+/// A row of the `vectors` table: a vector for a passage of an existing
+/// version, in a space where the passage has none yet. An existing vector
+/// is never replaced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InputVector {
+    /// The existing version's ID.
+    pub version: u64,
+    /// The passage's sequence number.
+    pub seq: u32,
+    /// The vector space.
+    pub space: String,
+    /// The vector, sent as base64 ([`encode_vector_base64`](crate::encode_vector_base64)).
+    #[serde(
+        serialize_with = "crate::vector::serialize_vector",
+        deserialize_with = "crate::vector::deserialize_vector"
+    )]
+    pub vector: Vec<f32>,
+}
+
+impl InputVector {
+    /// A vector for passage `seq` of version `version` in `space`.
+    #[must_use]
+    pub fn new(version: u64, seq: u32, space: impl Into<String>, vector: Vec<f32>) -> Self {
+        Self {
+            version,
+            seq,
+            space: space.into(),
+            vector,
+        }
     }
 }
 

@@ -138,7 +138,8 @@ tables for a set of rows and the sidecars over exactly those rows. A
 rows it introduces:
 
 - content rows: nodes, versions, text blocks, passages, vectors, edges,
-  mentions;
+  mentions; from format 3 also vectors for passages of older segments
+  (§5.8);
 - state rows, for its own content and for items whose content lives in
   older segments;
 - reviews, ACL sets and erasure records written by its commit.
@@ -154,7 +155,7 @@ same segment.
 | `versions` | `(valid_from at build time, node_id, version_id)` |
 | `text_blocks` | `(VersionOrd, block_no)` |
 | `passages` | `(VersionOrd, seq)` |
-| `vectors.<space>` | Same order as `passages`, restricted to passages that have a vector |
+| `vectors.<space>` | Same order as `passages`, restricted to passages that have a vector; then vectors for passages of older segments, by `(version_id, seq)` |
 | `edges` | `edge_id` |
 | `mentions` | `mention_id` |
 | state tables | `(id, tx)` |
@@ -225,8 +226,11 @@ evidence     list<span>
 source       source   not null
 void         bool     not null
 created_tx   uint64   not null
+created_by   string   nullable   committing principal (schema "3")
 ```
-The text is in `text_blocks`. A void version has `text_len = 0`, the SHA-256
+`created_by` is the authenticated principal that committed the version,
+recorded by the committer; `null` in files of schema `"1"` and `"2"`. The
+text is in `text_blocks`. A void version has `text_len = 0`, the SHA-256
 of the empty string, an empty `evidence` list and no blocks, passages or
 vectors.
 
@@ -273,6 +277,14 @@ version_id   uint64   not null
 seq          uint32   not null
 vector       fixed_size_list<float32>[dim] not null
 ```
+From schema `"3"` a segment MAY hold vectors for passages of versions it
+does not hold: vectors added to existing passages in a space where they had
+none ([01](01-data-model.md) §6.2). Such a vector is canonical from its
+commit on; it is indexed by the vector sidecar of the segment that holds
+its passage once a compaction merges the two segments
+([04](04-indexes.md) §8). The manifest records the range of their version
+IDs in `ids.added_vectors` ([03](03-commits.md) §2). Across a database a
+passage has at most one vector per space.
 
 ### 5.9 `edges`
 ```
@@ -287,6 +299,7 @@ target_span  span     nullable
 attrs        map<string, string>
 source       source   not null
 created_tx   uint64   not null
+created_by   string   nullable   committing principal (schema "3")
 ```
 
 ### 5.10 `edge_state`
@@ -314,6 +327,7 @@ surface        string not null
 expected_kind  string nullable
 source         source not null
 created_tx     uint64 not null
+created_by     string nullable   committing principal (schema "3")
 ```
 
 ### 5.12 `mention_state`
@@ -380,7 +394,7 @@ is an empty table.
 
 `wal/<wal_id>.parquet` holds every row one commit adds, across all the
 tables above, in one frozen schema (`normadb.table = "wal"`,
-`normadb.schema_version = "2"`):
+`normadb.schema_version = "3"`; `"2"` is still read):
 
 ```
 wal_seq       uint32   not null   0..N, the row's position in the file
@@ -398,16 +412,20 @@ Rows appear in canonical table order (§4.1). Every payload holds every field
 of its row (`null` for an absent optional value), and the decoder rejects
 unknown or missing members and any payload that is not the exact canonical
 encoding of its row. Erasure payloads follow the `erasures` v2 target
-types.
+types. Version, edge and mention payloads carry `created_by` in schema `"3"`
+files and have no such member in schema `"2"` files.
 
 ### 5.19 Schema versions
 
-Files are written with `normadb.schema_version = "2"`. Schema `"2"` adds
+Files are written with `normadb.schema_version = "3"`. Schema `"2"` adds
 the trailing `state_note` column to `version_state` and `edge_state`, the
-`node` and `node_attrs` erasure targets, and the `wal` table. A reader
-accepts `"1"` (read without `state_note`) and `"2"`, checks that each
-file's columns match its declared version exactly, and refuses any other
-version.
+`node` and `node_attrs` erasure targets, and the `wal` table. Schema `"3"`
+adds the trailing `created_by` column to `versions`, `edges` and
+`mentions`, and allows vectors for passages of older segments (§5.8). A
+reader accepts `"1"` (read without `state_note` and `created_by`), `"2"`
+(read without `created_by`) and `"3"`, checks that each file's columns
+match its declared version exactly, and refuses any other version, so a
+reader of format 2 refuses format 3 files instead of misreading them.
 
 ## 6. Reading the current state externally (informative)
 
@@ -468,7 +486,7 @@ sidecar.
 | Statistics | Min and max for the columns in §7.1 |
 | Dictionary encoding | Enabled for columns marked "dictionary-encoded" |
 | Arrow schema | Embedded in file metadata (`ARROW:schema`) |
-| Key-value metadata | `normadb.table`, `normadb.schema_version` (`2`; `1` still read, §5.19), `normadb.segment_id`, `normadb.db_id` |
+| Key-value metadata | `normadb.table`, `normadb.schema_version` (`3`; `1` and `2` still read, §5.19), `normadb.segment_id`, `normadb.db_id` |
 | Bloom filters | None |
 
 Parquet bytes need not be reproducible; logical rows must be.

@@ -275,6 +275,7 @@ fn segment(rng: &mut Rng, p: &mut Pools, k: &Kinds<'_>, t: Tx) -> Result<Segment
             void: false,
             source: source(),
             created_tx: t,
+            created_by: None,
         });
         d.version_state.push(version_state(rng, v, t, &p.acls)?);
         p.versions.push((p.next_version, node));
@@ -304,6 +305,7 @@ fn segment(rng: &mut Rng, p: &mut Pools, k: &Kinds<'_>, t: Tx) -> Result<Segment
                 expected_kind: None,
                 source: source(),
                 created_tx: t,
+                created_by: None,
             });
             d.mention_state.push(mention_state(rng, m, t, &p.nodes)?);
             p.mentions.push(p.next_mention);
@@ -345,6 +347,7 @@ fn segment(rng: &mut Rng, p: &mut Pools, k: &Kinds<'_>, t: Tx) -> Result<Segment
             attrs: BTreeMap::new(),
             source: source(),
             created_tx: t,
+            created_by: None,
         });
         d.edge_state.push(edge_state(rng, e, t)?);
         p.edges.push(p.next_edge);

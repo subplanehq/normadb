@@ -165,6 +165,7 @@ pub(crate) fn legal_corpus(shape: Shape) -> Result<Vec<(SegmentId, SegmentData)>
                 void: false,
                 source: source(kind, next_version),
                 created_tx: t,
+                created_by: None,
             });
             let from = day(&mut rng)?;
             d.version_state.push(VersionStateRow {
@@ -214,6 +215,7 @@ pub(crate) fn legal_corpus(shape: Shape) -> Result<Vec<(SegmentId, SegmentData)>
                 attrs: BTreeMap::new(),
                 source: source(kind, next_edge),
                 created_tx: t,
+                created_by: None,
             });
             let from = day(&mut rng)?;
             d.edge_state.push(EdgeStateRow {

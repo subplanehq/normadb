@@ -111,11 +111,11 @@ fn conflict(rule: &str, msg: impl Into<String>, target: serde_json::Value) -> No
     )
 }
 
-/// Current lifecycle, tier, producer, kind and last state tx of an item.
+/// Current lifecycle, tier, author, kind and last state tx of an item.
 struct ItemInfo {
     lifecycle: Lifecycle,
     tier: String,
-    producer: String,
+    author: String,
     kind: Option<String>,
     state_tx: Option<Tx>,
 }
@@ -133,7 +133,7 @@ fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo
             Some(ItemInfo {
                 lifecycle: s.lifecycle,
                 tier: s.tier.clone(),
-                producer: row.source.producer.clone(),
+                author: row.author().to_owned(),
                 kind: node_kind(snap, row.node_id).map(Cow::into_owned),
                 state_tx: Some(s.tx),
             })
@@ -149,7 +149,7 @@ fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo
             Some(ItemInfo {
                 lifecycle: s.lifecycle,
                 tier: s.tier.clone(),
-                producer: row.source.producer.clone(),
+                author: row.author().to_owned(),
                 kind: Some(row.kind.clone()),
                 state_tx: Some(s.tx),
             })
@@ -168,7 +168,7 @@ fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo
             Some(ItemInfo {
                 lifecycle: s.lifecycle,
                 tier: String::new(),
-                producer: row.source.producer.clone(),
+                author: row.author().to_owned(),
                 kind: row.expected_kind.clone(),
                 state_tx: Some(s.tx),
             })
@@ -310,7 +310,7 @@ impl Committer {
             let subject = ReviewSubject {
                 target_type: t,
                 kind: info.kind.as_deref(),
-                producer: &info.producer,
+                author: &info.author,
                 tier: if t == TargetType::Mention { "" } else { &want },
                 last_state_tx: info.state_tx,
             };
