@@ -17,7 +17,7 @@ use serde::Deserialize as _;
 use serde_json::Value;
 
 use crate::config::{
-    AuthConfig, GrantCeiling, OidcConfig, StaticGrantEntry, StaticTokenEntry, StaticTokenFile,
+    AuthConfig, CeilingEntry, OidcConfig, StaticGrantEntry, StaticTokenEntry, StaticTokenFile,
 };
 
 /// The wildcard database grant.
@@ -165,7 +165,7 @@ struct KeyEntry {
     kid: Option<String>,
     key: DecodingKey,
     algorithms: Vec<Algorithm>,
-    ceiling: Option<GrantCeiling>,
+    ceiling: Option<Vec<CompiledEntry>>,
 }
 
 impl KeyEntry {
@@ -179,73 +179,169 @@ impl KeyEntry {
     }
 }
 
-/// True when every database matched by `pattern` is matched by `ceiling`.
-/// Both are grant patterns: `*`, a database name, or a name prefix followed
-/// by `*`. An exact name lies within a pattern that matches it, a
-/// `prefix*` within `*` or within a `shorter*` its prefix starts with, and
-/// `*` only within `*`. Byte-wise and case-sensitive, as grant matching is;
-/// an invalid pattern on either side is never within.
-#[must_use]
-pub fn pattern_within(pattern: &str, ceiling: &str) -> bool {
-    if validate_database_pattern(pattern).is_err() || validate_database_pattern(ceiling).is_err() {
-        return false;
-    }
-    if ceiling == ANY_DATABASE {
-        return true;
-    }
-    match (pattern.strip_suffix('*'), ceiling.strip_suffix('*')) {
-        (_, None) => pattern == ceiling,
-        (Some(prefix), Some(bound)) => !prefix.is_empty() && prefix.starts_with(bound),
-        (None, Some(bound)) => pattern.starts_with(bound),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DbPattern<S> {
+    Any,
+    Exact(S),
+    Prefix(S),
+}
+
+impl<'a> DbPattern<&'a str> {
+    #[inline]
+    fn of_valid(pattern: &'a str) -> Self {
+        if pattern == ANY_DATABASE {
+            return Self::Any;
+        }
+        match pattern.strip_suffix('*') {
+            Some(prefix) => Self::Prefix(prefix),
+            None => Self::Exact(pattern),
+        }
     }
 }
 
-/// True when `label` is `public` or starts with one of `prefixes`.
-#[must_use]
+impl DbPattern<String> {
+    fn compile(pattern: &str) -> Result<Self, NormaError> {
+        validate_database_pattern(pattern)?;
+        Ok(match DbPattern::of_valid(pattern) {
+            DbPattern::Any => Self::Any,
+            DbPattern::Exact(name) => Self::Exact(name.to_owned()),
+            DbPattern::Prefix(prefix) => Self::Prefix(prefix.to_owned()),
+        })
+    }
+
+    #[inline]
+    fn covers(&self, pattern: DbPattern<&str>) -> bool {
+        match (pattern, self) {
+            (_, Self::Any) => true,
+            (DbPattern::Exact(name), Self::Exact(bound)) => name == bound,
+            (DbPattern::Exact(p) | DbPattern::Prefix(p), Self::Prefix(bound)) => {
+                p.starts_with(bound.as_str())
+            }
+            (DbPattern::Any, _) | (DbPattern::Prefix(_), Self::Exact(_)) => false,
+        }
+    }
+}
+
 #[inline]
-pub fn label_within(label: &str, prefixes: &[String]) -> bool {
-    label == PUBLIC_LABEL || prefixes.iter().any(|p| label.starts_with(p.as_str()))
+const fn permission_bit(p: Permission) -> u8 {
+    match p {
+        Permission::Read => 1,
+        Permission::Write => 1 << 1,
+        Permission::Review => 1 << 2,
+        Permission::Admin => 1 << 3,
+        Permission::Erase => 1 << 4,
+        Permission::Audit => 1 << 5,
+    }
 }
 
-/// What `identity` claims beyond `ceiling`, or `None` when every flat
-/// database, permission and label and every grant lies within it.
-#[must_use]
-pub fn ceiling_excess(ceiling: &GrantCeiling, identity: &Identity) -> Option<String> {
-    let database_ok = |p: &str| ceiling.databases.iter().any(|c| pattern_within(p, c));
-    let permission_ok = |p: &Permission| ceiling.permissions.contains(p);
-    let label_ok = |l: &String| label_within(l, &ceiling.label_prefixes);
-    if let Some(d) = identity.databases.iter().find(|d| !database_ok(d)) {
-        return Some(format!("database {d:?}"));
+#[inline]
+fn permission_mask<'a>(permissions: impl IntoIterator<Item = &'a Permission>) -> u8 {
+    permissions
+        .into_iter()
+        .fold(0, |mask, p| mask | permission_bit(*p))
+}
+
+#[inline]
+fn is_label_prefix(prefix: &str) -> bool {
+    prefix.is_empty() || prefix.find(':').is_some_and(|i| i > 0)
+}
+
+/// One ceiling entry, checked and compiled at start-up.
+#[derive(Clone, Debug)]
+struct CompiledEntry {
+    databases: Vec<DbPattern<String>>,
+    permissions: u8,
+    label_prefixes: Vec<String>,
+    principal_classes: Vec<String>,
+}
+
+impl CompiledEntry {
+    fn compile(entry: &CeilingEntry) -> anyhow::Result<Self> {
+        let databases = entry
+            .databases
+            .iter()
+            .map(|p| DbPattern::compile(p).map_err(|e| anyhow::anyhow!("{}", e.message())))
+            .collect::<anyhow::Result<_>>()?;
+        if let Some(bad) = entry.label_prefixes.iter().find(|p| !is_label_prefix(p)) {
+            anyhow::bail!("label prefix {bad:?} must be \"\" or start with \"namespace:\"");
+        }
+        Ok(Self {
+            databases,
+            permissions: permission_mask(&entry.permissions),
+            label_prefixes: entry.label_prefixes.clone(),
+            principal_classes: entry.principal_classes.clone(),
+        })
     }
-    if let Some(p) = identity.permissions.iter().find(|p| !permission_ok(p)) {
-        return Some(format!("permission {p:?}"));
+
+    #[inline]
+    fn admits_label(&self, label: &str) -> bool {
+        label == PUBLIC_LABEL
+            || self
+                .label_prefixes
+                .iter()
+                .any(|p| label.starts_with(p.as_str()))
     }
-    if let Some(l) = identity.labels.iter().find(|l| !label_ok(l)) {
-        return Some(format!("label {l:?}"));
+
+    fn admits<'a>(
+        &self,
+        class: &str,
+        permissions: u8,
+        labels: &BTreeSet<String>,
+        mut databases: impl Iterator<Item = DbPattern<&'a str>>,
+    ) -> bool {
+        permissions & !self.permissions == 0
+            && self.principal_classes.iter().any(|c| c == class)
+            && labels.iter().all(|l| self.admits_label(l))
+            && databases.all(|d| self.databases.iter().any(|c| c.covers(d)))
+    }
+}
+
+/// What `identity` claims beyond the ceiling `entries`, or `None` when its
+/// flat claims, taken as one grant, and each of its grants fit within a
+/// single entry. A grant without labels of its own carries the flat labels.
+fn ceiling_excess(entries: &[CompiledEntry], identity: &Identity) -> Option<String> {
+    if let Some(bad) = identity
+        .databases
+        .iter()
+        .find(|d| validate_database_pattern(d).is_err())
+    {
+        return Some(format!("invalid database {bad:?}"));
+    }
+    let class = identity.principal_class.as_str();
+    let flat = permission_mask(&identity.permissions);
+    let flat_dbs = || identity.databases.iter().map(|d| DbPattern::of_valid(d));
+    if !entries
+        .iter()
+        .any(|e| e.admits(class, flat, &identity.labels, flat_dbs()))
+    {
+        return Some("the flat databases, permissions and labels".to_owned());
     }
     for g in identity.grants() {
-        if !database_ok(g.pattern()) {
-            return Some(format!("grant pattern {:?}", g.pattern()));
-        }
-        if let Some(p) = g.permissions().iter().find(|p| !permission_ok(p)) {
-            return Some(format!("permission {p:?} in grant {:?}", g.pattern()));
-        }
-        if let Some(l) = g.labels().and_then(|ls| ls.iter().find(|l| !label_ok(l))) {
-            return Some(format!("label {l:?} in grant {:?}", g.pattern()));
+        let pattern = DbPattern::of_valid(g.pattern());
+        let permissions = permission_mask(g.permissions());
+        let labels = g.labels().unwrap_or(&identity.labels);
+        let fits =
+            |e: &CompiledEntry| e.admits(class, permissions, labels, std::iter::once(pattern));
+        if !entries.iter().any(fits) {
+            return Some(format!("grant {:?}", g.pattern()));
         }
     }
     None
 }
 
-fn check_ceiling(name: &str, ceiling: &GrantCeiling) -> anyhow::Result<()> {
-    for p in &ceiling.databases {
-        validate_database_pattern(p).map_err(|e| anyhow::anyhow!("{name}: {}", e.message()))?;
-    }
-    Ok(())
+fn compile_ceiling(name: &str, entries: &[CeilingEntry]) -> anyhow::Result<Vec<CompiledEntry>> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            CompiledEntry::compile(e).map_err(|err| anyhow::anyhow!("{name}[{i}]: {err}"))
+        })
+        .collect()
 }
 
-/// Checks key IDs and attaches each key's grant ceiling: several keys must
-/// each have a distinct `kid`, and every `key_ceilings` entry must name one.
+/// Checks key IDs and attaches each key's compiled grant ceiling: several
+/// keys must each have a distinct `kid`, and every `key_ceilings` entry
+/// must name one.
 fn assign_ceilings(keys: &mut [KeyEntry], config: &OidcConfig) -> anyhow::Result<()> {
     if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {
         anyhow::bail!(
@@ -259,26 +355,36 @@ fn assign_ceilings(keys: &mut [KeyEntry], config: &OidcConfig) -> anyhow::Result
             anyhow::bail!("duplicate OIDC key id {kid:?}");
         }
     }
-    for (kid, ceiling) in &config.key_ceilings {
-        if !kids.contains(kid.as_str()) {
-            anyhow::bail!("key_ceilings names key id {kid:?}, which no configured key has");
-        }
-        check_ceiling(&format!("key_ceilings.{kid}"), ceiling)?;
+    if let Some(kid) = config
+        .key_ceilings
+        .keys()
+        .find(|kid| !kids.contains(kid.as_str()))
+    {
+        anyhow::bail!("key_ceilings names key id {kid:?}, which no configured key has");
     }
-    if let Some(ceiling) = &config.default_ceiling {
-        check_ceiling("default_ceiling", ceiling)?;
+    let mut ceilings = BTreeMap::new();
+    for (kid, entries) in &config.key_ceilings {
+        ceilings.insert(
+            kid.as_str(),
+            compile_ceiling(&format!("key_ceilings.{kid}"), entries)?,
+        );
     }
+    let default = config
+        .default_ceiling
+        .as_deref()
+        .map(|entries| compile_ceiling("default_ceiling", entries))
+        .transpose()?;
     for k in keys.iter_mut() {
         k.ceiling = k
             .kid
-            .as_ref()
-            .and_then(|kid| config.key_ceilings.get(kid))
-            .or(config.default_ceiling.as_ref())
+            .as_deref()
+            .and_then(|kid| ceilings.get(kid))
+            .or(default.as_ref())
             .cloned();
         if k.ceiling.is_none() {
             tracing::warn!(
                 kid = ?k.kid,
-                "OIDC key has no grant ceiling: tokens it signs may claim any database, permission or label"
+                "OIDC key has no grant ceiling: tokens it signs may claim any database, permission, label or principal class"
             );
         }
     }
@@ -396,23 +502,30 @@ impl OidcVerifier {
     ///
     /// `unauthenticated` on a bad signature, issuer, audience, expiry, a
     /// missing principal claim, a missing `kid` header when several keys are
-    /// configured, or claims beyond the signing key's grant ceiling.
+    /// configured, a `kid` no key has, or claims beyond the signing key's
+    /// grant ceiling.
     pub fn verify(&self, token: &str) -> Result<Identity, NormaError> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| unauthenticated(format!("bad JWT: {e}")))?;
-        if header.kid.is_none() && self.keys.len() > 1 {
+        let kid = header.kid.as_deref();
+        if kid.is_none() && self.keys.len() > 1 {
             return Err(unauthenticated(
                 "JWT lacks a kid header, which is required when several keys are configured",
             ));
         }
+        let kid_matches = |k: &&KeyEntry| match (kid, k.kid.as_deref()) {
+            (Some(want), Some(have)) => want == have,
+            _ => true,
+        };
+        if !self.keys.iter().any(|k| kid_matches(&k)) {
+            tracing::warn!(kid = ?kid, "JWT kid matches no configured OIDC key");
+            return Err(unauthenticated("JWT kid matches no configured key"));
+        }
         let mut candidates = self
             .keys
             .iter()
+            .filter(kid_matches)
             .filter(|k| k.algorithms.contains(&header.alg))
-            .filter(|k| match (&header.kid, &k.kid) {
-                (Some(want), Some(have)) => want == have,
-                _ => true,
-            })
             .peekable();
         if candidates.peek().is_none() {
             return Err(unauthenticated(format!(
@@ -453,6 +566,7 @@ impl OidcVerifier {
                 tracing::warn!(
                     kid = ?key.kid,
                     principal = %identity.principal,
+                    principal_class = %identity.principal_class,
                     excess = %excess,
                     "JWT claims exceed the grant ceiling of its signing key"
                 );
@@ -792,9 +906,14 @@ mod tests {
         assert!(!err.message().contains(&jwt), "{}", err.message());
     }
 
+    fn within(pattern: &str, ceiling: &str) -> bool {
+        validate_database_pattern(pattern).is_ok()
+            && DbPattern::compile(ceiling).is_ok_and(|c| c.covers(DbPattern::of_valid(pattern)))
+    }
+
     #[test]
     fn pattern_within_ceiling() {
-        let within = [
+        let inside = [
             ("law", "*"),
             ("*", "*"),
             ("tenant-*", "*"),
@@ -805,11 +924,8 @@ mod tests {
             ("tenant-acme-eu-*", "tenant-acme-*"),
             ("tenant-acme-eu-*", "tenant-*"),
         ];
-        for (pattern, ceiling) in within {
-            assert!(
-                pattern_within(pattern, ceiling),
-                "{pattern} within {ceiling}"
-            );
+        for (pattern, ceiling) in inside {
+            assert!(within(pattern, ceiling), "{pattern} within {ceiling}");
         }
         let outside = [
             ("*", "tenant-*"),
@@ -830,101 +946,213 @@ mod tests {
             ("law", "a/b*"),
         ];
         for (pattern, ceiling) in outside {
-            assert!(
-                !pattern_within(pattern, ceiling),
-                "{pattern} not within {ceiling}"
-            );
+            assert!(!within(pattern, ceiling), "{pattern} not within {ceiling}");
         }
     }
 
+    fn entry(
+        dbs: &[&str],
+        perms: &[Permission],
+        labels: &[&str],
+        classes: &[&str],
+    ) -> CeilingEntry {
+        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
+        CeilingEntry {
+            databases: owned(dbs),
+            permissions: perms.to_vec(),
+            label_prefixes: owned(labels),
+            principal_classes: owned(classes),
+        }
+    }
+
+    fn compiled(entries: &[CeilingEntry]) -> Vec<CompiledEntry> {
+        compile_ceiling("test", entries).unwrap()
+    }
+
+    fn grant(pattern: &str, perms: &[Permission], labels: Option<&[&str]>) -> DatabaseGrant {
+        let g = DatabaseGrant::new(pattern, perms.iter().copied()).unwrap();
+        match labels {
+            Some(l) => g.with_labels(l.iter().copied()).unwrap(),
+            None => g,
+        }
+    }
+
+    fn ident(
+        class: &str,
+        labels: &[&str],
+        dbs: &[&str],
+        perms: &[Permission],
+        grants: Vec<DatabaseGrant>,
+    ) -> Identity {
+        Identity::new(
+            "p",
+            class,
+            labels.iter().copied(),
+            dbs.iter().copied(),
+            perms.iter().copied(),
+        )
+        .unwrap()
+        .with_grants(grants)
+        .unwrap()
+    }
+
     #[test]
-    fn ceiling_excess_checks_every_claim() {
-        let ceiling = GrantCeiling {
-            databases: vec!["tenant-acme-*".into(), "public-law".into()],
-            permissions: vec![Permission::Read, Permission::Write],
-            label_prefixes: vec!["group:acme:".into()],
-        };
-        let id =
-            |labels: &[&str], dbs: &[&str], perms: &[Permission], grants: Vec<DatabaseGrant>| {
-                Identity::new(
-                    "p",
-                    "human",
-                    labels.iter().copied(),
-                    dbs.iter().copied(),
-                    perms.iter().copied(),
-                )
-                .unwrap()
-                .with_grants(grants)
-                .unwrap()
-            };
-        let grant = |pattern: &str, perms: &[Permission], labels: Option<&[&str]>| {
-            let g = DatabaseGrant::new(pattern, perms.iter().copied()).unwrap();
-            match labels {
-                Some(l) => g.with_labels(l.iter().copied()).unwrap(),
-                None => g,
-            }
-        };
-        assert_eq!(
-            ceiling_excess(&ceiling, &id(&[], &[], &[], Vec::new())),
-            None
-        );
-        let ok = id(
-            &["group:acme:eng", "public"],
-            &["public-law", "tenant-acme-1"],
-            &[Permission::Read],
-            vec![grant(
-                "tenant-acme-eu-*",
-                &[Permission::Write],
-                Some(&["group:acme:eu"]),
-            )],
-        );
-        assert_eq!(ceiling_excess(&ceiling, &ok), None);
+    fn ceiling_excess_fits_each_grant_in_one_entry() {
+        use Permission::{Admin, Erase, Read, Write};
+        let ceiling = compiled(&[
+            entry(&["public-law"], &[Read], &[], &["automation"]),
+            entry(
+                &["tenant-acme-*"],
+                &[Read, Write],
+                &["group:acme:"],
+                &["automation"],
+            ),
+        ]);
+        let fits = [
+            ident("automation", &[], &[], &[], Vec::new()),
+            ident(
+                "automation",
+                &["group:acme:eng"],
+                &["tenant-acme-1"],
+                &[Read, Write],
+                vec![
+                    grant("public-law", &[Read], Some(&["public"])),
+                    grant("tenant-acme-eu-*", &[Write], Some(&["group:acme:eu"])),
+                ],
+            ),
+            ident(
+                "automation",
+                &[],
+                &[],
+                &[],
+                vec![grant("public-law", &[Read], None)],
+            ),
+        ];
+        for id in &fits {
+            assert_eq!(ceiling_excess(&ceiling, id), None, "{id:?}");
+        }
         let over = [
-            id(&[], &["*"], &[], Vec::new()),
-            id(&[], &["tenant-globex"], &[], Vec::new()),
-            id(&[], &[], &[Permission::Admin], Vec::new()),
-            id(&["group:acmecorp"], &[], &[], Vec::new()),
-            id(&["group:other"], &[], &[], Vec::new()),
-            id(
+            ident("human", &[], &[], &[], Vec::new()),
+            ident(
+                "human",
                 &[],
                 &[],
                 &[],
-                vec![grant("tenant-*", &[Permission::Read], None)],
+                vec![grant("public-law", &[Read], None)],
             ),
-            id(&[], &[], &[], vec![grant("*", &[], None)]),
-            id(
+            ident("automation", &[], &["*"], &[], Vec::new()),
+            ident("automation", &[], &["a/b"], &[], Vec::new()),
+            ident("automation", &[], &["tenant-globex"], &[], Vec::new()),
+            ident("automation", &[], &[], &[Admin], Vec::new()),
+            ident("automation", &["group:acmecorp"], &[], &[], Vec::new()),
+            ident(
+                "automation",
                 &[],
-                &[],
-                &[],
-                vec![grant("tenant-acme-1", &[Permission::Erase], None)],
+                &["public-law", "tenant-acme-1"],
+                &[Read],
+                Vec::new(),
             ),
-            id(
+            ident(
+                "automation",
+                &["group:acme:eng"],
+                &[],
+                &[],
+                vec![grant("public-law", &[Read], None)],
+            ),
+            ident(
+                "automation",
+                &[],
+                &[],
+                &[],
+                vec![grant("public-law", &[Read, Write], Some(&["public"]))],
+            ),
+            ident(
+                "automation",
+                &[],
+                &[],
+                &[],
+                vec![grant("tenant-*", &[Read], None)],
+            ),
+            ident(
+                "automation",
+                &[],
+                &[],
+                &[],
+                vec![grant("tenant-acme-1", &[Erase], None)],
+            ),
+            ident(
+                "automation",
                 &[],
                 &[],
                 &[],
                 vec![grant("tenant-acme-1", &[], Some(&["group:globex:x"]))],
             ),
         ];
-        for o in &over {
-            assert!(ceiling_excess(&ceiling, o).is_some(), "{o:?}");
+        for id in &over {
+            assert!(ceiling_excess(&ceiling, id).is_some(), "{id:?}");
         }
-        let nothing = GrantCeiling::default();
-        assert_eq!(
-            ceiling_excess(&nothing, &id(&[], &[], &[], Vec::new())),
-            None
+    }
+
+    #[test]
+    fn ceiling_grant_fitting_two_entries_only_jointly_is_rejected() {
+        use Permission::{Read, Write};
+        let ceiling = compiled(&[
+            entry(&["tenant-*"], &[Read], &["group:a:"], &["human"]),
+            entry(&["tenant-*"], &[Write], &["group:b:"], &["human"]),
+        ]);
+        let joint_permissions = ident(
+            "human",
+            &[],
+            &[],
+            &[],
+            vec![grant("tenant-x", &[Read, Write], None)],
         );
-        assert!(ceiling_excess(&nothing, &id(&[], &["law"], &[], Vec::new())).is_some());
-        let all_labels = GrantCeiling {
-            label_prefixes: vec![String::new()],
-            ..GrantCeiling::default()
-        };
+        let joint_labels = ident(
+            "human",
+            &[],
+            &[],
+            &[],
+            vec![grant(
+                "tenant-x",
+                &[Read],
+                Some(&["group:a:1", "group:b:1"]),
+            )],
+        );
+        assert!(ceiling_excess(&ceiling, &joint_permissions).is_some());
+        assert!(ceiling_excess(&ceiling, &joint_labels).is_some());
+        let separate = ident(
+            "human",
+            &[],
+            &[],
+            &[],
+            vec![
+                grant("tenant-x", &[Read], Some(&["group:a:1"])),
+                grant("tenant-x*", &[Write], Some(&["group:b:1"])),
+            ],
+        );
+        assert_eq!(ceiling_excess(&ceiling, &separate), None);
+        let nothing = compiled(&[]);
+        assert!(ceiling_excess(&nothing, &ident("human", &[], &[], &[], Vec::new())).is_some());
+        let all_labels = compiled(&[entry(&[], &[], &[""], &["human"])]);
         assert_eq!(
-            ceiling_excess(&all_labels, &id(&["team:anything"], &[], &[], Vec::new())),
+            ceiling_excess(
+                &all_labels,
+                &ident("human", &["team:x"], &[], &[], Vec::new())
+            ),
             None
         );
     }
 
     const TENANT_JWK: &str = "dGVuYW50LWtleS1zZWNyZXQ";
+
+    fn tenant_ceiling() -> Vec<CeilingEntry> {
+        vec![entry(
+            &["tenant-acme-*"],
+            &[Permission::Read, Permission::Write],
+            &["group:acme:"],
+            &["automation"],
+        )]
+    }
 
     fn two_key_config() -> OidcConfig {
         let mut cfg = OidcConfig::hs256("https://idp", "normad", "admin-key-secret");
@@ -933,34 +1161,39 @@ mod tests {
         cfg.jwks_json = Some(format!(
             r#"{{"keys":[{{"kty":"oct","kid":"tenant","alg":"HS256","k":"{TENANT_JWK}"}}]}}"#
         ));
-        cfg.key_ceilings.insert(
-            "tenant".into(),
-            GrantCeiling {
-                databases: vec!["tenant-acme-*".into()],
-                permissions: vec![Permission::Read, Permission::Write],
-                label_prefixes: vec!["group:acme:".into()],
-            },
-        );
+        cfg.key_ceilings.insert("tenant".into(), tenant_ceiling());
         cfg
     }
 
-    fn sign_kid(claims: &Value, kid: Option<&str>, secret: &[u8]) -> String {
+    fn sign_with(claims: &Value, alg: Algorithm, kid: Option<&str>, key: &EncodingKey) -> String {
         let header = Header {
             kid: kid.map(str::to_owned),
-            ..Header::default()
+            ..Header::new(alg)
         };
-        encode(&header, claims, &EncodingKey::from_secret(secret)).unwrap()
+        encode(&header, claims, key).unwrap()
+    }
+
+    fn sign_kid(claims: &Value, kid: Option<&str>, secret: &[u8]) -> String {
+        sign_with(
+            claims,
+            Algorithm::HS256,
+            kid,
+            &EncodingKey::from_secret(secret),
+        )
+    }
+
+    fn tenant_claims(grants: &Value) -> Value {
+        json!({"iss": "https://idp", "aud": "normad", "sub": "acme",
+            "principal_class": "automation", "exp": now() + 600, "grants": grants})
     }
 
     #[test]
     fn oidc_key_ceilings_and_kid() {
         let v = OidcVerifier::new(&two_key_config()).unwrap();
-        let claims = |grants: Value| {
-            json!({"iss": "https://idp", "aud": "normad", "sub": "acme",
-                "exp": now() + 600, "grants": grants})
-        };
-        let within = claims(json!([{"pattern": "tenant-acme-1", "permissions": ["read"],
-            "labels": ["group:acme:eng"]}]));
+        let within = tenant_claims(
+            &json!([{"pattern": "tenant-acme-1", "permissions": ["read"],
+            "labels": ["group:acme:eng"]}]),
+        );
         let id = v
             .verify(&sign_kid(&within, Some("tenant"), b"tenant-key-secret"))
             .unwrap();
@@ -970,17 +1203,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unauthenticated);
         assert!(err.message().contains("kid"), "{}", err.message());
+        let err = v
+            .verify(&sign_kid(&within, Some("rogue-kid"), b"tenant-key-secret"))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unauthenticated);
+        assert!(
+            err.message().contains("kid matches no"),
+            "{}",
+            err.message()
+        );
+        assert!(!err.message().contains("rogue"), "{}", err.message());
         assert!(v
             .verify(&sign_kid(&within, Some("admin"), b"tenant-key-secret"))
             .is_err());
+        let mut human = within.clone();
+        human["principal_class"] = json!("human");
+        let mut no_class = within;
+        no_class.as_object_mut().unwrap().remove("principal_class");
         for over in [
-            claims(json!([{"pattern": "*", "permissions": ["read"]}])),
-            claims(json!([{"pattern": "tenant-globex-1", "permissions": ["read"]}])),
-            claims(json!([{"pattern": "tenant-acme-1", "permissions": ["admin"]}])),
-            claims(json!([{"pattern": "tenant-acme-1", "permissions": ["read"],
-                "labels": ["group:globex:eng"]}])),
+            human,
+            no_class,
+            tenant_claims(&json!([{"pattern": "*", "permissions": ["read"]}])),
+            tenant_claims(&json!([{"pattern": "tenant-globex-1", "permissions": ["read"]}])),
+            tenant_claims(&json!([{"pattern": "tenant-acme-1", "permissions": ["admin"]}])),
+            tenant_claims(
+                &json!([{"pattern": "tenant-acme-1", "permissions": ["read"],
+                "labels": ["group:globex:eng"]}]),
+            ),
             json!({"iss": "https://idp", "aud": "normad", "sub": "acme",
-                "exp": now() + 600, "databases": ["*"]}),
+                "principal_class": "automation", "exp": now() + 600, "databases": ["*"]}),
         ] {
             let err = v
                 .verify(&sign_kid(&over, Some("tenant"), b"tenant-key-secret"))
@@ -988,14 +1239,69 @@ mod tests {
             assert_eq!(err.code(), ErrorCode::Unauthenticated);
             assert!(err.message().contains("ceiling"), "{}", err.message());
         }
-        let admin = claims(json!([{"pattern": "*", "permissions": ["admin"]}]));
+        let admin = tenant_claims(&json!([{"pattern": "*", "permissions": ["admin"]}]));
         assert!(v
             .verify(&sign_kid(&admin, Some("admin"), b"admin-key-secret"))
             .is_ok());
     }
 
     #[test]
-    fn oidc_key_ids_are_checked_at_start() {
+    fn oidc_rsa_and_ec_key_ids_select_their_ceilings() {
+        let mut cfg = OidcConfig::hs256("https://idp", "normad", "unused");
+        cfg.hs256_secret = None;
+        cfg.grants_claim = Some("grants".into());
+        cfg.rsa_pem = Some(include_str!("../tests/fixtures/oidc-rsa-public.pem").into());
+        cfg.rsa_pem_kid = Some("rsa".into());
+        cfg.ec_pem = Some(include_str!("../tests/fixtures/oidc-ec-public.pem").into());
+        cfg.ec_pem_kid = Some("ec".into());
+        cfg.key_ceilings.insert("rsa".into(), tenant_ceiling());
+        cfg.key_ceilings.insert(
+            "ec".into(),
+            vec![entry(
+                &["public-law"],
+                &[Permission::Read],
+                &[],
+                &["automation"],
+            )],
+        );
+        let v = OidcVerifier::new(&cfg).unwrap();
+        let rsa =
+            EncodingKey::from_rsa_pem(include_bytes!("../tests/fixtures/oidc-rsa-private.pem"))
+                .unwrap();
+        let ec = EncodingKey::from_ec_pem(include_bytes!("../tests/fixtures/oidc-ec-private.pem"))
+            .unwrap();
+        let acme = tenant_claims(&json!([{"pattern": "tenant-acme-1", "permissions": ["write"]}]));
+        let law = tenant_claims(&json!([{"pattern": "public-law", "permissions": ["read"]}]));
+        assert!(v
+            .verify(&sign_with(&acme, Algorithm::RS256, Some("rsa"), &rsa))
+            .is_ok());
+        assert!(v
+            .verify(&sign_with(&law, Algorithm::ES256, Some("ec"), &ec))
+            .is_ok());
+        assert!(v
+            .verify(&sign_with(&law, Algorithm::RS256, Some("rsa"), &rsa))
+            .is_err());
+        assert!(v
+            .verify(&sign_with(&acme, Algorithm::ES256, Some("ec"), &ec))
+            .is_err());
+        assert!(v
+            .verify(&sign_with(&law, Algorithm::ES256, Some("rsa"), &ec))
+            .is_err());
+
+        cfg.rsa_pem = None;
+        cfg.key_ceilings.remove("rsa");
+        let single = OidcVerifier::new(&cfg).unwrap();
+        assert!(single
+            .verify(&sign_with(&law, Algorithm::ES256, None, &ec))
+            .is_ok());
+        let err = single
+            .verify(&sign_with(&acme, Algorithm::ES256, None, &ec))
+            .unwrap_err();
+        assert!(err.message().contains("ceiling"), "{}", err.message());
+    }
+
+    #[test]
+    fn oidc_key_ids_and_ceilings_are_checked_at_start() {
         let mut no_kid = two_key_config();
         no_kid.hs256_kid = None;
         no_kid.key_ceilings.clear();
@@ -1004,27 +1310,33 @@ mod tests {
         dup.hs256_kid = Some("tenant".into());
         assert!(OidcVerifier::new(&dup).is_err());
         let mut unknown = two_key_config();
-        unknown
-            .key_ceilings
-            .insert("typo".into(), GrantCeiling::default());
+        unknown.key_ceilings.insert("typo".into(), Vec::new());
         assert!(OidcVerifier::new(&unknown).is_err());
-        let mut bad_pattern = two_key_config();
-        bad_pattern.default_ceiling = Some(GrantCeiling {
-            databases: vec!["a/b".into()],
-            ..GrantCeiling::default()
-        });
-        assert!(OidcVerifier::new(&bad_pattern).is_err());
+        for bad in [
+            entry(&["a/b"], &[], &[], &[]),
+            entry(&[], &[], &["group"], &[]),
+            entry(&[], &[], &[":x"], &[]),
+        ] {
+            let mut cfg = two_key_config();
+            cfg.default_ceiling = Some(vec![bad]);
+            assert!(OidcVerifier::new(&cfg).is_err());
+        }
     }
 
     #[test]
     fn oidc_default_ceiling_covers_keys_without_entry() {
         let mut cfg = OidcConfig::hs256("https://idp", "normad", "k");
-        cfg.default_ceiling = Some(GrantCeiling::default());
+        cfg.default_ceiling = Some(vec![entry(&[], &[], &[], &["human"])]);
         let v = OidcVerifier::new(&cfg).unwrap();
         let bare = json!({"iss": "https://idp", "aud": "normad", "sub": "bob", "exp": now() + 600});
         assert!(v.verify(&sign_kid(&bare, None, b"k")).is_ok());
+        assert!(v.verify(&sign_kid(&bare, Some("any"), b"k")).is_ok());
         let mut wide = bare;
         wide["databases"] = json!(["law"]);
-        assert!(v.verify(&sign_kid(&wide, Some("any"), b"k")).is_err());
+        assert!(v.verify(&sign_kid(&wide, None, b"k")).is_err());
+        cfg.default_ceiling = Some(Vec::new());
+        let closed = OidcVerifier::new(&cfg).unwrap();
+        let bare = json!({"iss": "https://idp", "aud": "normad", "sub": "bob", "exp": now() + 600});
+        assert!(closed.verify(&sign_kid(&bare, None, b"k")).is_err());
     }
 }
