@@ -32,15 +32,13 @@ def encode_vector(vector: Vector, what: str = "vector") -> str:
         return vector
     seq: Any = vector.tolist() if hasattr(vector, "tolist") else vector
     try:
-        vals = [float(x) for x in seq]
-    except (TypeError, ValueError) as e:
-        raise NormaValidationError(f"{what}: expected a sequence of numbers") from e
-    if not all(math.isfinite(x) for x in vals):
-        raise NormaValidationError(f"{what}: values must be finite (no NaN or infinity)")
-    try:
-        packed = struct.pack(f"<{len(vals)}f", *vals)
+        packed = struct.pack(f"<{len(seq)}f", *seq)
     except OverflowError as e:
         raise NormaValidationError(f"{what}: a value is outside the f32 range") from e
+    except (struct.error, TypeError) as e:
+        raise NormaValidationError(f"{what}: expected a sequence of numbers") from e
+    if not math.isfinite(sum(seq)):
+        raise NormaValidationError(f"{what}: values must be finite (no NaN or infinity)")
     return base64.b64encode(packed).decode("ascii")
 
 
