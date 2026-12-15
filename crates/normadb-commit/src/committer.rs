@@ -61,6 +61,7 @@ use crate::attrs::{AttrIndex, AttrIndexSpec};
 use crate::changelog::{encode_change_log, put_change_log, write_view, ChangeEntry, ChangeLog};
 use crate::conflict::{check_conflicts, is_retryable_conflict};
 use crate::context::{marks_above, max_next, policy_of, Adjacency, AdjacencySpec};
+use crate::idempotency::{check_replay, record_digests};
 use crate::overlay::{evaluate, EvalRequest};
 use crate::patches::write_patches;
 use crate::validate::ValidationMode;
@@ -101,6 +102,51 @@ pub struct CommitOutcome {
     pub triggered: u64,
     /// Segments the commit added.
     pub segments: Vec<SegmentId>,
+}
+
+/// Preconditions and idempotency data of
+/// [`Committer::stage_build_and_commit_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageOptions {
+    /// Commit only while the head is this commit (`expected_head_tx`).
+    pub expected_head_tx: Option<Tx>,
+    /// The request digest recorded with the batch and compared when the
+    /// batch is replayed.
+    pub request_digest: Option<Sha256>,
+}
+
+impl StageOptions {
+    /// Adds an `expected_head_tx` precondition.
+    #[must_use]
+    pub fn with_expected_head_tx(mut self, tx: Tx) -> Self {
+        self.expected_head_tx = Some(tx);
+        self
+    }
+
+    /// Records `digest` as the batch's request digest.
+    #[must_use]
+    pub fn with_request_digest(mut self, digest: Sha256) -> Self {
+        self.request_digest = Some(digest);
+        self
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn head_moved(head: Tx, expected: Tx) -> NormaError {
+    let msg = format!("the head is tx {head}, expected {expected}");
+    NormaError::with_details(
+        ErrorCode::Conflict,
+        msg.clone(),
+        vec![normadb_types::ErrorDetail::rule("expected_head_tx", msg)],
+    )
+}
+
+fn check_pinned_head(head: Tx, expected: Option<Tx>) -> Result<()> {
+    match expected {
+        Some(t) if t != head => Err(head_moved(head, t)),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,9 +205,16 @@ pub const MAX_CACHED_OUTCOMES: usize = 4_096;
 
 #[derive(Debug)]
 pub(crate) struct OutcomeCache<T = CommitOutcome> {
-    entries: BTreeMap<String, (T, u64)>,
+    entries: BTreeMap<String, CachedOutcome<T>>,
     order: BTreeMap<u64, String>,
     clock: u64,
+}
+
+#[derive(Debug)]
+struct CachedOutcome<T> {
+    outcome: T,
+    digest: Option<Sha256>,
+    used: u64,
 }
 
 impl<T> Default for OutcomeCache<T> {
@@ -175,20 +228,25 @@ impl<T> Default for OutcomeCache<T> {
 }
 
 impl<T: Clone> OutcomeCache<T> {
-    pub(crate) fn get(&mut self, batch_id: &str) -> Option<T> {
-        let (outcome, used) = self.entries.get_mut(batch_id)?;
+    pub(crate) fn get(&mut self, batch_id: &str) -> Option<(T, Option<Sha256>)> {
+        let e = self.entries.get_mut(batch_id)?;
         self.clock += 1;
-        if let Some(key) = self.order.remove(&*used) {
+        if let Some(key) = self.order.remove(&e.used) {
             self.order.insert(self.clock, key);
         }
-        *used = self.clock;
-        Some(outcome.clone())
+        e.used = self.clock;
+        Some((e.outcome.clone(), e.digest))
     }
 
-    pub(crate) fn insert(&mut self, batch_id: String, outcome: T) {
+    pub(crate) fn insert(&mut self, batch_id: String, outcome: T, digest: Option<Sha256>) {
         self.clock += 1;
-        if let Some((_, used)) = self.entries.insert(batch_id.clone(), (outcome, self.clock)) {
-            self.order.remove(&used);
+        let entry = CachedOutcome {
+            outcome,
+            digest,
+            used: self.clock,
+        };
+        if let Some(old) = self.entries.insert(batch_id.clone(), entry) {
+            self.order.remove(&old.used);
         }
         self.order.insert(self.clock, batch_id);
         while self.entries.len() > MAX_CACHED_OUTCOMES {
@@ -277,6 +335,8 @@ pub(crate) struct PriorCommit {
     pub(crate) wal: Option<WalEntry>,
     /// Trigger rows per batch of a write-ahead log commit.
     pub(crate) triggered_by_batch: BTreeMap<String, u64>,
+    /// The request digest recorded per batch of the commit.
+    pub(crate) request_digests: BTreeMap<String, Sha256>,
 }
 
 /// Every `batch_id` of the manifest log up to `scanned`, with its commit.
@@ -668,7 +728,12 @@ impl Committer {
     /// [`commit_request`](Self::commit_request) and
     /// [`stage_build_and_commit`](Self::stage_build_and_commit).
     pub async fn outcome(&self, batch_id: &BatchId) -> Option<CommitOutcome> {
-        self.state.lock().await.outcomes.get(batch_id.as_str())
+        self.state
+            .lock()
+            .await
+            .outcomes
+            .get(batch_id.as_str())
+            .map(|(o, _)| o)
     }
 
     pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, State> {
@@ -1381,13 +1446,17 @@ impl Committer {
         st: &mut State,
         batch_id: &BatchId,
         source: AssignedSource<'_>,
+        digest: Option<&Sha256>,
     ) -> Result<Option<CommitOutcome>> {
-        if let Some(o) = st.outcomes.get(batch_id.as_str()) {
+        if let Some((o, recorded)) = st.outcomes.get(batch_id.as_str()) {
+            check_replay(batch_id.as_str(), recorded.as_ref(), digest)?;
             return Ok(Some(o));
         }
         let Some(p) = self.prior_commit(st, batch_id.as_str()).await? else {
             return Ok(None);
         };
+        let recorded = p.request_digests.get(batch_id.as_str()).copied();
+        check_replay(batch_id.as_str(), recorded.as_ref(), digest)?;
         let wal_data = match &p.wal {
             Some(w) => Some(load_wal_data(&self.store, w).await?),
             None => None,
@@ -1423,7 +1492,7 @@ impl Committer {
         };
         tracing::debug!(batch = %batch_id, tx = %p.tx, "batch already committed");
         st.outcomes
-            .insert(batch_id.as_str().to_owned(), outcome.clone());
+            .insert(batch_id.as_str().to_owned(), outcome.clone(), recorded);
         Ok(Some(outcome))
     }
 
@@ -1498,8 +1567,18 @@ impl Committer {
     /// [`is_retryable_conflict`]) when the request conflicts with the head,
     /// `invariant_violation` when validation fails, and store errors.
     pub async fn commit_request(&self, req: CommitRequest) -> Result<CommitOutcome> {
+        Box::pin(self.commit_request_with(req, StageOptions::default())).await
+    }
+
+    async fn commit_request_with(
+        &self,
+        req: CommitRequest,
+        opts: StageOptions,
+    ) -> Result<CommitOutcome> {
+        let digest = opts.request_digest.as_ref();
         let mut st = self.state.lock().await;
-        if let Some(o) = st.outcomes.get(req.batch_id.as_str()) {
+        if let Some((o, recorded)) = st.outcomes.get(req.batch_id.as_str()) {
+            check_replay(req.batch_id.as_str(), recorded.as_ref(), digest)?;
             return Ok(o);
         }
         let (head, sha) = self.load_head(&mut st).await?;
@@ -1508,11 +1587,12 @@ impl Committer {
             segment: &req.segment,
         };
         if let Some(o) = self
-            .committed_outcome(&mut st, &req.batch_id, source)
+            .committed_outcome(&mut st, &req.batch_id, source, digest)
             .await?
         {
             return Ok(o);
         }
+        check_pinned_head(head.tx, opts.expected_head_tx)?;
         let pack = self.store.read_pack(&head.pack).await?;
         let pre = self.head_snapshot(&mut st, &head, sha).await?;
         check_conflicts(&self.store, &req, &head, &*pre, &pack).await?;
@@ -1530,6 +1610,10 @@ impl Committer {
                     .collect::<Vec<_>>()),
             );
         }
+        record_digests(
+            &mut extra_summary,
+            digest.map(|d| (req.batch_id.as_str(), d)),
+        );
         let fc = FactCommit {
             kind: req.kind,
             batch_id: req.batch_id.as_str().to_owned(),
@@ -1559,7 +1643,8 @@ impl Committer {
             triggered: r.triggered,
             segments: r.segments,
         };
-        st.outcomes.insert(key, outcome.clone());
+        st.outcomes
+            .insert(key, outcome.clone(), opts.request_digest);
         drop(st);
         Ok(outcome)
     }
@@ -1584,15 +1669,40 @@ impl Committer {
         batch: &StagedBatch,
         identity: &Identity,
     ) -> Result<CommitOutcome> {
+        Box::pin(self.stage_build_and_commit_with(batch, identity, StageOptions::default())).await
+    }
+
+    /// [`stage_build_and_commit`](Self::stage_build_and_commit) under
+    /// `opts`: with `expected_head_tx`, every attempt builds on that head
+    /// and the commit is refused once the head has moved, atomically with
+    /// the commit; a `request_digest` is recorded with the batch, and a
+    /// replay of an already committed batch whose recorded digest differs
+    /// is refused.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`stage_build_and_commit`](Self::stage_build_and_commit);
+    /// `conflict` with rule `expected_head_tx` when the head is not
+    /// `expected_head_tx`, and with rule
+    /// [`IDEMPOTENCY_MISMATCH_RULE`](crate::IDEMPOTENCY_MISMATCH_RULE) when
+    /// the batch was committed with another request digest.
+    pub async fn stage_build_and_commit_with(
+        &self,
+        batch: &StagedBatch,
+        identity: &Identity,
+        opts: StageOptions,
+    ) -> Result<CommitOutcome> {
+        let digest = opts.request_digest.as_ref();
         {
             let mut st = self.state.lock().await;
-            if let Some(o) = st.outcomes.get(batch.meta.batch_id.as_str()) {
+            if let Some((o, recorded)) = st.outcomes.get(batch.meta.batch_id.as_str()) {
+                check_replay(batch.meta.batch_id.as_str(), recorded.as_ref(), digest)?;
                 return Ok(o);
             }
             self.load_head(&mut st).await?;
             let source = AssignedSource::Batch(batch);
             if let Some(o) = self
-                .committed_outcome(&mut st, &batch.meta.batch_id, source)
+                .committed_outcome(&mut st, &batch.meta.batch_id, source, digest)
                 .await?
             {
                 return Ok(o);
@@ -1608,7 +1718,7 @@ impl Committer {
                 !head.wal.is_empty()
             };
             if wal_head {
-                return self.stage_through_wal(batch, identity).await;
+                return self.stage_through_wal(batch, identity, opts).await;
             }
             let reservation = self.reserve_ids(estimate_ids(batch)).await?;
             let (head, snapshot) = {
@@ -1618,6 +1728,7 @@ impl Committer {
                 drop(st);
                 (head, snap)
             };
+            check_pinned_head(head.tx, opts.expected_head_tx)?;
             let target = head
                 .tx
                 .checked_next()
@@ -1633,10 +1744,10 @@ impl Committer {
             ))
             .await?;
             drop(snapshot);
-            match Box::pin(self.commit_request(req)).await {
+            match Box::pin(self.commit_request_with(req, opts)).await {
                 Ok(o) => return Ok(o),
                 Err(e) if is_wal_flush_required(&e) => {
-                    return self.stage_through_wal(batch, identity).await;
+                    return self.stage_through_wal(batch, identity, opts).await;
                 }
                 Err(e) if is_retryable_conflict(&e) => {
                     tracing::debug!(attempt, error = %e, "rebuilding after a conflict");
@@ -1653,8 +1764,11 @@ impl Committer {
         &self,
         batch: &StagedBatch,
         identity: &Identity,
+        opts: StageOptions,
     ) -> Result<CommitOutcome> {
-        let op = crate::group::GroupOp::new(batch.clone(), identity.clone());
+        let mut op = crate::group::GroupOp::new(batch.clone(), identity.clone());
+        op.expected_head_tx = opts.expected_head_tx;
+        op.request_digest = opts.request_digest;
         let o = Box::pin(self.commit_wal_batch(op)).await?;
         Ok(CommitOutcome {
             batch_id: o.batch_id,
@@ -2770,9 +2884,9 @@ mod tests {
 
         let mut cache = OutcomeCache::default();
         for i in 0..MAX_CACHED_OUTCOMES + 10 {
-            cache.insert(format!("b{i}"), o.clone());
+            cache.insert(format!("b{i}"), o.clone(), None);
             if i + 1 == MAX_CACHED_OUTCOMES {
-                assert_eq!(cache.get("b0"), Some(o.clone()));
+                assert_eq!(cache.get("b0"), Some((o.clone(), None)));
             }
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_OUTCOMES);
@@ -2781,7 +2895,11 @@ mod tests {
         assert!(cache.get("b1").is_none(), "least recently used");
         assert!(cache.get("b10").is_none());
         assert!(cache.get("b11").is_some());
-        cache.insert("b11".to_owned(), o.clone());
+        cache.insert("b11".to_owned(), o.clone(), Some(Sha256::digest(b"d")));
+        assert_eq!(
+            cache.get("b11").and_then(|(_, d)| d),
+            Some(Sha256::digest(b"d"))
+        );
         assert_eq!(cache.entries.len(), MAX_CACHED_OUTCOMES);
         assert_eq!(cache.order.len(), MAX_CACHED_OUTCOMES);
 

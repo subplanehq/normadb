@@ -13,7 +13,7 @@ use normadb_build::{
     InputResolution, InputReview, InputSpan, InputState, InputStateChange, InputStatePatchSet,
     InputVersion, ItemRef, StagedBatch, TargetId,
 };
-use normadb_commit::{GroupCommitOutcome, GroupOp};
+use normadb_commit::{request_digest, GroupCommitOutcome, GroupOp};
 use normadb_types::{BatchId, Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -376,7 +376,12 @@ impl MutateRequest {
         batch.resolutions = self.resolutions;
         batch.redirects = self.redirects;
         batch.erasures = self.erasures;
+        let digest = match key {
+            Some(_) => Some(request_digest("mutate", &batch)?),
+            None => None,
+        };
         let mut op = GroupOp::new(batch, identity.clone());
+        op.request_digest = digest;
         if let Some(t) = self.expected_head_tx {
             op = op.with_expected_head_tx(tx_of(t)?);
         }

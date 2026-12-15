@@ -8,17 +8,19 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::{alice, assert_rule, db, source, unit, Db, KT};
 use normadb_build::{row_of, CompactSnapshot, SnapshotView};
 use normadb_commit::{
-    execute_sync_bulk, execute_sync_wal, plan_sync, sync_batch_id, Committer, GroupCommitter,
-    SyncOutcome, SyncRequest, MAX_IDEMPOTENCY_KEY_BYTES,
+    execute_sync_bulk, execute_sync_bulk_with, execute_sync_wal, plan_sync, plan_sync_as,
+    sync_batch_id, sync_request_digest, Committer, GroupCommitter, GroupOp, StageOptions,
+    SyncOutcome, SyncRequest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,
+    REQUEST_DIGESTS_SUMMARY_KEY,
 };
 use normadb_store::DatabaseStore;
 use normadb_types::{
-    Day, EdgeId, ErrorCode, Lifecycle, NodeId, Result, VersionId, VersionKey, DAY_MAX,
+    Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, Result, VersionId, VersionKey, DAY_MAX,
 };
 use serde_json::{json, Value};
 
@@ -702,4 +704,287 @@ async fn the_bulk_path_plans_the_same_batch() {
     assert_eq!(again.counts.versions_unchanged, 2);
     assert_eq!(again.tx, out.tx);
     assert!(again.batch_id.is_none());
+}
+
+fn as_principal(name: &str) -> Identity {
+    let mut id = alice();
+    id.principal = name.to_owned();
+    id
+}
+
+async fn bulk_with_injected_commit(
+    env: &Env,
+    r: &SyncRequest,
+    injected: &SyncRequest,
+) -> (Result<SyncOutcome>, Vec<usize>) {
+    let attempts = Mutex::new(Vec::new());
+    let out = execute_sync_bulk_with(&env.c, r, &alice(), |attempt| {
+        let first = {
+            let mut seen = attempts.lock().unwrap();
+            seen.push(attempt);
+            seen.len() == 1
+        };
+        let c = &env.c;
+        async move {
+            if first {
+                execute_sync_bulk(c, injected, &alice()).await?;
+            }
+            Ok(())
+        }
+    })
+    .await;
+    (out, attempts.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn bulk_sync_refuses_a_head_that_moved_after_planning() {
+    let env = Env::new().await;
+    execute_sync_bulk(&env.c, &seed(&["/s/1"], &json!({})), &alice())
+        .await
+        .unwrap();
+    let planned = env.head_tx().await;
+    let wanted = |t: u64| {
+        req(json!({
+            "expected_head_tx": t,
+            "items": [item("/s/1", "Amended text.", json!({"valid_from": "2001-01-01", "asserted_at": "2001-01-01"}))]
+        }))
+    };
+    let other = req(json!({"items": [item("/s/9", "Other.", json!({}))]}));
+    let (out, attempts) = bulk_with_injected_commit(&env, &wanted(planned), &other).await;
+    assert_rule(out, ErrorCode::Conflict, "expected_head_tx");
+    assert_eq!(attempts, vec![0]);
+    assert_eq!(env.head_tx().await, planned + 1);
+    let snap = env.snap().await;
+    assert_eq!(versions(&*snap, "/s/1").len(), 1);
+}
+
+#[tokio::test]
+async fn bulk_sync_plans_again_on_the_head_that_moved() {
+    let env = Env::new().await;
+    execute_sync_bulk(
+        &env.c,
+        &seed(&["/s/1"], &json!({"asserted_at": "2000-01-01"})),
+        &alice(),
+    )
+    .await
+    .unwrap();
+    let amended = req(json!({
+        "items": [item("/s/1", "Amended text.", json!({"valid_from": "2001-01-01", "asserted_at": "2001-01-01"}))]
+    }));
+    let (out, attempts) = bulk_with_injected_commit(&env, &amended, &amended).await;
+    let out = out.unwrap();
+    assert_eq!(attempts, vec![0]);
+    assert!(out.batch_id.is_none());
+    assert_eq!(out.counts.versions_unchanged, 1);
+    assert_eq!(out.counts.versions_superseded, 0);
+    assert_eq!(out.tx.map(|t| t.get()), Some(env.head_tx().await));
+    let snap = env.snap().await;
+    assert_eq!(versions(&*snap, "/s/1").len(), 2);
+    assert_eq!(resolution(&snap, "/s/1"), 2);
+
+    let again = req(json!({
+        "items": [item("/s/1", "Amended twice.", json!({"valid_from": "2002-01-01", "asserted_at": "2002-01-01"}))]
+    }));
+    let other = req(json!({"items": [item("/s/9", "Other.", json!({}))]}));
+    let before = env.head_tx().await;
+    let (out, attempts) = bulk_with_injected_commit(&env, &again, &other).await;
+    let out = out.unwrap();
+    assert_eq!(attempts, vec![0, 1]);
+    assert!(out.batch_id.is_some());
+    assert_eq!(out.counts.versions_superseded, 1);
+    assert!(out.tx.unwrap().get() > before + 1);
+    let snap = env.snap().await;
+    assert_eq!(versions(&*snap, "/s/1").len(), 3);
+    assert!(snap.resolve_uri("/s/9").is_some());
+}
+
+#[tokio::test]
+async fn a_pinned_staged_commit_is_refused_once_the_head_moves() {
+    let env = Env::new().await;
+    let snap = env.snap().await;
+    let head = env.store.read_head(None).await.unwrap().0;
+    let pack = env.store.read_pack(&head.pack).await.unwrap();
+    let plan = plan_sync(&pack, &*snap, &seed(&["/s/1"], &json!({})), &alice()).unwrap();
+    drop(snap);
+    execute_sync_bulk(&env.c, &seed(&["/s/2"], &json!({})), &alice())
+        .await
+        .unwrap();
+    let opts = StageOptions::default().with_expected_head_tx(head.tx);
+    assert_rule(
+        env.c
+            .stage_build_and_commit_with(&plan.batch, &alice(), opts)
+            .await,
+        ErrorCode::Conflict,
+        "expected_head_tx",
+    );
+    assert!(env.snap().await.resolve_uri("/s/1").is_none());
+}
+
+#[tokio::test]
+async fn a_reused_key_with_another_body_is_a_conflict_on_both_paths() {
+    let env = Env::new().await;
+    let keyed = |key: &str, text: &str, extra: Value| {
+        req(merged(
+            json!({"idempotency_key": key, "items": [item("/s/1", text, json!({}))]}),
+            extra,
+        ))
+    };
+    let first = env.ok(&keyed("import-7", "Once.", json!({}))).await;
+    let replay = env
+        .ok(&keyed(
+            "import-7",
+            "Once.",
+            json!({"expected_head_tx": first.tx, "dry_run": false}),
+        ))
+        .await;
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.tx, first.tx);
+    assert_rule(
+        env.sync(&keyed("import-7", "Twice.", json!({}))).await,
+        ErrorCode::Conflict,
+        IDEMPOTENCY_MISMATCH_RULE,
+    );
+    assert_rule(
+        execute_sync_bulk(&env.c, &keyed("import-7", "Twice.", json!({})), &alice()).await,
+        ErrorCode::Conflict,
+        IDEMPOTENCY_MISMATCH_RULE,
+    );
+    assert_eq!(env.head_tx().await, first.tx.unwrap().get());
+
+    let bulk = execute_sync_bulk(
+        &env.c,
+        &keyed(
+            "bulk-8",
+            "Bulk.",
+            json!({"items": [item("/s/8", "Bulk.", json!({}))]}),
+        ),
+        &alice(),
+    )
+    .await
+    .unwrap();
+    assert!(!bulk.idempotent_replay);
+    assert_rule(
+        execute_sync_bulk(
+            &env.c,
+            &keyed(
+                "bulk-8",
+                "Bulk.",
+                json!({"items": [item("/s/8", "Other.", json!({}))]}),
+            ),
+            &alice(),
+        )
+        .await,
+        ErrorCode::Conflict,
+        IDEMPOTENCY_MISMATCH_RULE,
+    );
+    let again = execute_sync_bulk(
+        &env.c,
+        &keyed(
+            "bulk-8",
+            "Bulk.",
+            json!({"items": [item("/s/8", "Bulk.", json!({}))]}),
+        ),
+        &alice(),
+    )
+    .await
+    .unwrap();
+    assert!(again.idempotent_replay);
+    assert_eq!(again.tx, bulk.tx);
+
+    let restarted = Committer::start(Arc::clone(&env.store), "writer-2")
+        .await
+        .unwrap();
+    assert_rule(
+        execute_sync_bulk(
+            &restarted,
+            &keyed(
+                "bulk-8",
+                "Bulk.",
+                json!({"items": [item("/s/8", "Other.", json!({}))]}),
+            ),
+            &alice(),
+        )
+        .await,
+        ErrorCode::Conflict,
+        IDEMPOTENCY_MISMATCH_RULE,
+    );
+    let g2 = GroupCommitter::new(Arc::new(restarted));
+    let c2 = Arc::clone(g2.committer());
+    assert_rule(
+        execute_sync_wal(&g2, &c2, &keyed("import-7", "Twice.", json!({})), &alice()).await,
+        ErrorCode::Conflict,
+        IDEMPOTENCY_MISMATCH_RULE,
+    );
+    let replayed = execute_sync_wal(&g2, &c2, &keyed("import-7", "Once.", json!({})), &alice())
+        .await
+        .unwrap();
+    assert!(replayed.idempotent_replay);
+}
+
+#[tokio::test]
+async fn shared_sync_keys_replay_across_principals_only_for_the_same_producer() {
+    let env = Env::new().await;
+    let keyed = |producer: Option<&str>| {
+        let mut v =
+            json!({"idempotency_key": "feed-1", "items": [item("/s/1", "Once.", json!({}))]});
+        if let (Some(p), Value::Object(o)) = (producer, &mut v) {
+            o.insert("producer".to_owned(), json!(p));
+        }
+        req(v)
+    };
+    let first = env.ok(&keyed(Some("feed"))).await;
+    let other = as_principal("mallory");
+    let shared = execute_sync_wal(&env.g, &env.c, &keyed(Some("feed")), &other)
+        .await
+        .unwrap();
+    assert!(shared.idempotent_replay);
+    assert_eq!(shared.tx, first.tx);
+    assert_eq!(
+        sync_request_digest(&keyed(None), &as_principal("feed")).unwrap(),
+        sync_request_digest(&keyed(Some("feed")), &other).unwrap()
+    );
+    assert_rule(
+        execute_sync_wal(&env.g, &env.c, &keyed(None), &other).await,
+        ErrorCode::Conflict,
+        IDEMPOTENCY_MISMATCH_RULE,
+    );
+}
+
+#[tokio::test]
+async fn the_digest_is_recorded_in_the_manifest_and_absent_without_a_key() {
+    let env = Env::new().await;
+    let keyed =
+        req(json!({"idempotency_key": "rec-1", "items": [item("/s/1", "Once.", json!({}))]}));
+    let out = env.ok(&keyed).await;
+    let (m, _) = env.store.read_head(None).await.unwrap();
+    let recorded = &m.summary.extra[REQUEST_DIGESTS_SUMMARY_KEY];
+    let batch = out.batch_id.unwrap();
+    assert_eq!(
+        recorded[batch.as_str()],
+        json!(sync_request_digest(&keyed, &alice()).unwrap().to_hex())
+    );
+    env.ok(&seed(&["/s/2"], &json!({}))).await;
+    let (m, _) = env.store.read_head(None).await.unwrap();
+    assert!(!m.summary.extra.contains_key(REQUEST_DIGESTS_SUMMARY_KEY));
+}
+
+#[tokio::test]
+async fn a_batch_committed_without_a_digest_still_replays() {
+    let env = Env::new().await;
+    let r =
+        req(json!({"idempotency_key": "legacy-1", "items": [item("/s/1", "Once.", json!({}))]}));
+    let batch_id = sync_batch_id(r.idempotency_key.as_deref()).unwrap();
+    let snap = env.snap().await;
+    let head = env.store.read_head(None).await.unwrap().0;
+    let pack = env.store.read_pack(&head.pack).await.unwrap();
+    let plan = plan_sync_as(&pack, &*snap, &r, &alice(), batch_id).unwrap();
+    drop(snap);
+    let legacy = env
+        .g
+        .submit(GroupOp::new(plan.batch, alice()))
+        .await
+        .unwrap();
+    let replay = env.ok(&r).await;
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.tx, Some(legacy.tx));
 }

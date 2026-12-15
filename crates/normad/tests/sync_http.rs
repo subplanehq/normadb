@@ -297,6 +297,14 @@ async fn sync_dry_runs_replays_keys_and_routes_large_feeds_to_bulk() {
     assert_eq!(replay["tx"], tx);
     assert_eq!(replay["batch_id"], first["batch_id"]);
     assert_eq!(head_tx(&anon).await, tx);
+    let changed = json!({"items": [item(TS1, T_AMEND, json!({}))]});
+    for path in [SYNC, BULK] {
+        let r = writer.send_with("POST", path, &changed, &hdr).await;
+        assert_eq!(r.status, 409, "{path}: {}", r.json());
+        assert_eq!(r.code(), "conflict");
+        assert_eq!(r.json()["error"]["details"][0]["rule"], "idempotency_key");
+    }
+    assert_eq!(head_tx(&anon).await, tx);
     let keyed = merged(
         body.clone(),
         json!({"idempotency_key": "feed 2024-06/run-2"}),

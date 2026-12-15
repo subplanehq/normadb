@@ -357,6 +357,20 @@ async fn idempotency_keys_replay_the_original_commit() {
     b["idempotency_key"] = json!(ulid);
     let out = check_outcome(&writer.post("/v1/db/law/mutate", &b).await);
     assert_eq!(out["batch_id"], ulid);
+    let r = anon.as_("editor-token").post("/v1/db/law/mutate", &b).await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "idempotency_key");
+
+    let changed = json!({"nodes": [tnode(TS1)],
+                         "versions": [version("v1", TS1, T_AMEND, "2020-01-01", "2019-12-01")]});
+    let before = head_tx(&anon).await;
+    let r = writer
+        .send_with("POST", "/v1/db/law/mutate", &changed, &key)
+        .await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    assert_eq!(r.code(), "conflict");
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "idempotency_key");
+    assert_eq!(head_tx(&anon).await, before);
 
     let other = anon.as_("editor-token");
     let out = check_outcome(

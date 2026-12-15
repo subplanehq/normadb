@@ -649,6 +649,21 @@ keys are scoped per principal. Repeating a committed key returns the
 original commit with `idempotent_replay: true`. Without a key every request
 commits anew.
 
+A keyed commit records a request digest in its manifest (`summary.
+request_digests`, [03](03-commits.md) §2): the SHA-256 of a domain tag, the
+endpoint and the RFC 8785 (JCS) bytes of the normalized request, so
+whitespace and member order do not change it. For `/mutate`, `/versions`,
+state patches, retractions and draft submission the normalized request is
+the staged batch, which names the principal (`created_by_principal`) and
+the effective producer; reviews hash the batch metadata, the reviews and
+`apply`; erase hashes its staged erasures. A request whose key names a
+committed batch with another digest is answered `409 conflict` (rule
+`idempotency_key`) and commits nothing, also when a ULID key is reused by
+another principal. A batch committed without a recorded digest (before
+the digest existed, or through `/batches`) replays without the check.
+`expected_head_tx` and `expect_state_hash` are not part of the digest, so a
+retry may re-read the head without losing its replay.
+
 **Limits.** A body over 4 MiB, or more than 1,000 rows across all tables,
 is rejected with `400 invalid_request` naming `/batches`, which has no such
 limit. Creating items other than `proposed`, reviews and state changes to
@@ -698,6 +713,13 @@ review rules) and triggers as any batch.
 - `POST /sync/bulk` commits through the staged segment path, like a
   committed batch (§6.1), and answers once the commit is durable. It takes
   the same body and answers the same outcome.
+
+Both plan the sync on the head and commit the plan pinned to that head;
+the pin is checked atomically with the commit, as `expected_head_tx` in
+§6.5. When another commit lands between planning and committing, a sync
+with `expected_head_tx` fails with `409 conflict` (rule
+`expected_head_tx`); one without it is planned again on the new head, a
+bounded number of times, and fails with that conflict once they are spent.
 
 The body is `schemas/sync-request.schema.json`; unknown members are
 rejected.
@@ -773,7 +795,15 @@ member follow §6.5 (both given must be equal, `400 invalid_request`
 otherwise). A canonical ULID key is the `batch_id`; any other key is
 hashed into one. Unlike §6.5 the hash does not include the principal, so a
 key names one sync across callers. Repeating a committed key returns that
-commit with `idempotent_replay: true` and empty `counts`.
+commit with `idempotent_replay: true` and empty `counts`. Both endpoints
+record and check the request digest of §6.5 (endpoint `sync`, shared by
+`/sync` and `/sync/bulk`): the request without `idempotency_key`,
+`dry_run` and `expected_head_tx`, with `producer` set to the effective
+producer. A replay with another body answers `409 conflict` (rule
+`idempotency_key`). Callers that share a key therefore replay one sync
+only when they send the same body and an explicit, equal `producer`; a
+caller that leaves `producer` out writes as itself, and its digest differs
+from another principal's.
 
 **Limits.** `POST /sync` rejects a body over 4 MiB, or more than 1,000
 `items` and `edges` together, with `400 invalid_request` naming
@@ -802,7 +832,7 @@ then name it with `"overlay": "<batch_id>"`. Overlay responses carry
 | `unauthenticated` | 401 | Missing or invalid token |
 | `forbidden` | 403 | Permission or database not granted |
 | `not_found` | 404 | Unknown database, batch or pin |
-| `conflict` | 409 | Stale base, `expect_tx` mismatch, rollback conflict |
+| `conflict` | 409 | Stale base, `expect_tx` or `expected_head_tx` mismatch, an idempotency key reused with another request (rule `idempotency_key`), rollback conflict |
 | `invariant_violation` | 422 | A kernel or pack invariant failed |
 | `review_required` | 422 | A lifecycle change lacks the required approvals |
 | `pack_change_forbidden` | 422 | A pack change is in the forbidden class |
