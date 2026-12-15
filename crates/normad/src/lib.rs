@@ -38,8 +38,8 @@ use normadb_store::{DatabaseStore, TwoTierCache};
 
 pub use auth::Verifier;
 pub use config::{
-    AuthConfig, DatabaseConfig, DbRootConfig, MaintenanceConfig, MetricsDbLabelMode, OidcConfig,
-    Role, ServerConfig, StaticGrantEntry, StaticTokenEntry,
+    AuthConfig, CeilingEntry, DatabaseConfig, DbRootConfig, MaintenanceConfig, MetricsDbLabelMode,
+    OidcConfig, Role, ServerConfig, StaticGrantEntry, StaticTokenEntry,
 };
 pub use error::ApiError;
 pub use metrics::Metrics;

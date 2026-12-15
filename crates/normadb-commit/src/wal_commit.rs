@@ -38,15 +38,16 @@ use crate::changelog::{
     ChangeLog,
 };
 use crate::committer::{
-    add_stats, estimate_ids, head_adjacency, head_attrs, not_committer, take_spill_fault,
-    CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult, MainSegment, PriorCommit,
-    State, FOLD_DELTA_CAP,
+    add_stats, check_pinned_head, estimate_ids, head_adjacency, head_attrs, not_committer,
+    take_spill_fault, CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult,
+    MainSegment, PriorCommit, State, FOLD_DELTA_CAP,
 };
 use crate::conflict::touch_set_of;
 use crate::context::{
     load_older_texts, marks_above, max_next, policy_of, Adjacency, AdjacencySpec,
 };
 use crate::group::{GroupCommitOutcome, GroupOp, StateHash};
+use crate::idempotency::{check_replay, record_digests};
 use crate::patches::compute_wal_delta_patch;
 use crate::triggers::run_triggers;
 use crate::validate::{validate, ValidationInput, ValidationMode};
@@ -343,6 +344,7 @@ struct Admitted {
     state_changes: u64,
     immediate: Vec<(TargetType, u64)>,
     extra: BTreeMap<String, Value>,
+    digest: Option<Sha256>,
 }
 
 enum AttemptEnd {
@@ -407,15 +409,7 @@ impl Group<'_> {
         let pack = self.pack;
         let (mut data, touch, mut a, mode, triggers) = match input {
             WalInput::Staged(op) => {
-                if let Some(t) = op.expected_head_tx {
-                    if t != self.head.tx {
-                        return Err(rule_error(
-                            ErrorCode::Conflict,
-                            "expected_head_tx",
-                            format!("the head is tx {}, expected {t}", self.head.tx),
-                        ));
-                    }
-                }
+                check_pinned_head(self.head.tx, op.expected_head_tx)?;
                 let est = estimate_ids(&op.batch);
                 let reservation = reservation_from(&self.cursor, &est, self.wal_id)?;
                 let plan = plan_batch(
@@ -486,6 +480,7 @@ impl Group<'_> {
                     state_changes: plan.state_change_count,
                     immediate: plan.immediate_erasures,
                     extra: BTreeMap::new(),
+                    digest: op.request_digest,
                 };
                 (plan.data, plan.touch_set, a, ValidationMode::Full, true)
             }
@@ -509,6 +504,7 @@ impl Group<'_> {
                     state_changes: f.state_change_count,
                     immediate: Vec::new(),
                     extra: f.extra_summary.clone(),
+                    digest: None,
                 };
                 (f.data.clone(), touch, a, f.mode, f.run_triggers)
             }
@@ -810,7 +806,9 @@ impl Committer {
     /// The original outcome of an already committed batch, if it is.
     async fn wal_replay(&self, st: &mut State, op: &GroupOp) -> Result<Option<GroupCommitOutcome>> {
         let bid = op.batch_id();
-        if let Some(mut o) = st.wal_outcomes.get(bid.as_str()) {
+        let given = op.request_digest.as_ref();
+        if let Some((mut o, recorded)) = st.wal_outcomes.get(bid.as_str()) {
+            check_replay(bid.as_str(), recorded.as_ref(), given)?;
             o.idempotent_replay = true;
             return Ok(Some(o));
         }
@@ -820,6 +818,8 @@ impl Committer {
         let Some(p) = self.prior_commit(st, bid.as_str()).await? else {
             return Ok(None);
         };
+        let recorded = p.request_digest;
+        check_replay(bid.as_str(), recorded.as_ref(), given)?;
         let store = &**self.store();
         let (assigned, state_hashes, wal_id) = match &p.wal {
             Some(w) => {
@@ -865,7 +865,8 @@ impl Committer {
             triggered,
             wal_id,
         };
-        st.wal_outcomes.insert(bid.as_str().to_owned(), o.clone());
+        st.wal_outcomes
+            .insert(bid.as_str().to_owned(), o.clone(), recorded);
         Ok(Some(o))
     }
 
@@ -1105,6 +1106,12 @@ impl Committer {
         if !by_batch.is_empty() {
             extra.insert("triggered_by_batch".to_owned(), json!(by_batch));
         }
+        record_digests(
+            &mut extra,
+            admitted
+                .iter()
+                .filter_map(|a| a.digest.as_ref().map(|d| (a.batch_id.as_str(), d))),
+        );
         m.summary = CommitSummary {
             added,
             state_changes,
@@ -1174,7 +1181,8 @@ impl Committer {
                 triggered: a.triggered,
                 wal_id: Some(wal_id),
             };
-            st.wal_outcomes.insert(a.batch_id.clone(), o.clone());
+            st.wal_outcomes
+                .insert(a.batch_id.clone(), o.clone(), a.digest);
             st.outcomes.insert(
                 a.batch_id,
                 CommitOutcome {
@@ -1186,6 +1194,7 @@ impl Committer {
                     triggered: o.triggered,
                     segments: Vec::new(),
                 },
+                a.digest,
             );
             outs.push((a.index, Ok(o)));
         }
@@ -1405,7 +1414,7 @@ fn stale_base(tx: Tx) -> NormaError {
     )
 }
 
-pub(crate) fn prior_from_manifest(m: &Manifest, sha: Sha256) -> PriorCommit {
+pub(crate) fn prior_from_manifest(m: &Manifest, sha: Sha256, batch_id: &str) -> PriorCommit {
     let tx = m.tx;
     let triggered_by_batch = m
         .summary
@@ -1431,5 +1440,6 @@ pub(crate) fn prior_from_manifest(m: &Manifest, sha: Sha256) -> PriorCommit {
         triggered: m.summary.triggered,
         wal: m.wal.iter().find(|w| w.tx == tx).cloned(),
         triggered_by_batch,
+        request_digest: crate::idempotency::recorded_digest(&m.summary.extra, batch_id),
     }
 }

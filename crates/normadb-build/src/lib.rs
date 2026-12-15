@@ -78,6 +78,7 @@ pub use segment::{
     DEFAULT_MAX_SEGMENT_PASSAGES, STREAM_BATCH_ROWS,
 };
 pub use snapshot::{CompactSnapshot, DatabaseSnapshot, Snapshot};
+pub use staging::{decode_vector_base64, deserialize_vector, deserialize_vectors};
 pub use staging::{
     BatchMetadata, InputAcl, InputEdge, InputEdgeState, InputErasure, InputMention,
     InputMentionResolution, InputNode, InputPassage, InputRedirect, InputResolution, InputReview,

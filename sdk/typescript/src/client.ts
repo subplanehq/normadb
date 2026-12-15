@@ -18,6 +18,7 @@ import { NormaApiError } from "./errors.ts";
 import { attachMeta, responseMeta, Transport, type FetchLike, type RequestOptions, type TokenSource } from "./http.ts";
 import { parseNormaJson } from "./json.ts";
 import { INPUT_TABLES } from "./types.ts";
+import { encodeRequestVectors } from "./vectors.ts";
 import type {
   AuditRecord,
   BatchStatus,
@@ -444,14 +445,14 @@ export class DatabaseClient {
       return Array.isArray(v) && v.length > 0;
     });
     if (!rows) throw new TypeError("mutate: the request carries no rows");
-    return this.write("POST", "/mutate", req, req.idempotency_key, opts, "mutate");
+    return this.write("POST", "/mutate", encodeRequestVectors(req), req.idempotency_key, opts, "mutate");
   }
 
   createVersion(req: CreateVersionRequest, opts: WriteOptions = {}): Promise<MutationOutcome> {
     if (!req || (req.node === undefined) === (req.node_uri === undefined)) {
       throw new TypeError("createVersion: exactly one of node and node_uri is required");
     }
-    return this.write("POST", "/versions", req, req.idempotency_key, opts, "createVersion");
+    return this.write("POST", "/versions", encodeRequestVectors(req), req.idempotency_key, opts, "createVersion");
   }
 
   updateVersionState(versionId: IdInput, req: StatePatchRequest, opts: WriteOptions = {}): Promise<MutationOutcome> {
@@ -475,7 +476,7 @@ export class DatabaseClient {
   }
 
   createDraft(req: CreateDraftRequest, opts?: RequestOptions): Promise<DraftCreated> {
-    return this.post("/drafts", req, opts);
+    return this.post("/drafts", { ...req, payload: encodeRequestVectors(req.payload) }, opts);
   }
 
   async listDrafts(opts?: RequestOptions): Promise<DraftSummary[]> {
@@ -488,7 +489,7 @@ export class DatabaseClient {
   }
 
   saveDraft(draftId: string, req: SaveDraftRequest, opts: RequestOptions = {}): Promise<DraftSummary> {
-    return this.transport.json({ ...opts, method: "PUT", path: this.dbPath + draftPath(draftId), json: req });
+    return this.transport.json({ ...opts, method: "PUT", path: this.dbPath + draftPath(draftId), json: { ...req, payload: encodeRequestVectors(req.payload) } });
   }
 
   deleteDraft(draftId: string, opts: RequestOptions = {}): Promise<DraftDeleted> {
@@ -511,11 +512,11 @@ export class DatabaseClient {
   }
 
   sync(req: SyncRequest, opts: WriteOptions = {}): Promise<SyncOutcome> {
-    return this.write("POST", "/sync", req, req.idempotency_key, opts, "sync");
+    return this.write("POST", "/sync", encodeRequestVectors(req), req.idempotency_key, opts, "sync");
   }
 
   syncBulk(req: SyncRequest, opts: WriteOptions = {}): Promise<SyncOutcome> {
-    return this.write("POST", "/sync/bulk", req, req.idempotency_key, opts, "syncBulk");
+    return this.write("POST", "/sync/bulk", encodeRequestVectors(req), req.idempotency_key, opts, "syncBulk");
   }
 
 

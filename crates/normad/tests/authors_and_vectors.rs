@@ -64,6 +64,12 @@ async fn sections(c: &Client, uris: &[(&str, &str)]) -> Vec<u64> {
         .collect()
 }
 
+fn base64_le(v: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 fn added(version: u64, seed: f32) -> Value {
     json!({"version": version, "seq": 0, "space": "default", "vector": vector(seed)})
 }
@@ -82,7 +88,8 @@ async fn vectors_are_added_to_committed_passages() {
     let out = writer.post("/v1/db/law/mutate", &body).await.ok(200);
     assert!(out["tx"].as_u64().unwrap() > 0, "{out}");
 
-    let row = added(ids[1], 2.0);
+    let mut row = added(ids[1], 2.0);
+    row["vector"] = json!(base64_le(&vector(2.0)));
     Schemas::load().check_ptr("batch-input", "/$defs/vectors", &row);
     committed(&alice, "law", &[("vectors", vec![row])]).await;
 

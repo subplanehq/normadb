@@ -8,6 +8,8 @@ from _support import BIG_ID, Reply, ServerTestCase, context, node, version
 
 from normadb import (
     ConflictError,
+    decode_vector,
+    encode_vector,
     InvalidRequestError,
     MutationOutcome,
     NormaValidationError,
@@ -394,6 +396,53 @@ class Serialisation(unittest.TestCase):
         self.assertIsNone(out.version("v"))
         self.assertEqual(out.state_hashes.versions, {})
         self.assertEqual(json.loads(json.dumps(out.raw)), out.raw)
+
+
+class CompactVectors(ServerTestCase):
+    VEC = [0.5, -0.25, 0.1]
+
+    def test_encoding_is_little_endian_f32_base64(self) -> None:
+        self.assertEqual(encode_vector([1.0]), "AACAPw==")
+        self.assertEqual(encode_vector([0.5, 0.25]), "AAAAPwAAgD4=")
+        self.assertEqual(encode_vector("AACAPw=="), "AACAPw==")
+        self.assertEqual(decode_vector("AACAPw"), [1.0])
+        self.assertEqual(decode_vector(encode_vector(self.VEC)), [0.5, -0.25, 0.10000000149011612])
+        bad_vectors: list[Any] = [[float("nan")], [float("inf")], [1e39], ["x"], 3]
+        for bad in bad_vectors:
+            with self.assertRaises(NormaValidationError):
+                encode_vector(bad)
+        for bad_text in ("AAAA*AAA", "AQID"):
+            with self.assertRaises(NormaValidationError):
+                decode_vector(bad_text)
+
+    def test_write_payloads_send_vectors_as_base64(self) -> None:
+        self.server.route("POST", "/v1/db/ny-law/mutate", outcome())
+        self.server.route("POST", "/v1/db/ny-law/sync", outcome())
+        self.server.route("POST", "/v1/db/ny-law/drafts", Reply(201, {"draft_id": "d1", "draft_rev": 1}))
+        enc = encode_vector(self.VEC)
+        mutate = {
+            "versions": [{"ref": "v1", "node": "/x", "passages": [{"vectors": {"default": self.VEC}}, {}]}],
+            "passages": [{"version": {"ref": "v1"}, "seq": 1, "byte_start": 0, "byte_len": 1,
+                          "vectors": {"default": self.VEC, "other": enc}}],
+            "vectors": [{"version": BIG_ID, "seq": 0, "space": "late", "vector": self.VEC}],
+        }
+        original = json.loads(json.dumps(mutate))
+        self.db.mutate(mutate)
+        sent = self.last().json
+        self.assertEqual(mutate, original)
+        self.assertEqual(sent["versions"][0]["passages"], [{"vectors": {"default": enc}}, {}])
+        self.assertEqual(sent["passages"][0]["vectors"], {"default": enc, "other": enc})
+        self.assertEqual(sent["vectors"], [{"version": BIG_ID, "seq": 0, "space": "late", "vector": enc}])
+        self.db.create_draft(mutate, draft_id="d1")
+        self.assertEqual(self.last().json["payload"]["versions"][0]["passages"][0]["vectors"]["default"], enc)
+        sync = {"items": [{"uri": "/x", "kind": "k", "passages": [{"seq": 0, "byte_start": 0, "byte_len": 1,
+                                                                 "vectors": {"default": self.VEC}}]}]}
+        self.db.sync(sync)
+        self.assertEqual(self.last().json["items"][0]["passages"][0]["vectors"], {"default": enc})
+        sent_before = len(self.server.requests)
+        with self.assertRaises(NormaValidationError):
+            self.db.mutate({"passages": [{"vectors": {"default": [float("nan")]}}]})
+        self.assertEqual(len(self.server.requests), sent_before)
 
 
 if __name__ == "__main__":

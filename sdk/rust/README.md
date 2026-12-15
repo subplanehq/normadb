@@ -192,6 +192,10 @@ versions) carries the current state hash of head reads, for
 | Admin | `list_pins`, `create_pin`, `delete_pin`, `pack`, `update_pack`, `settings`, `update_settings`, `compact`, `verify` |
 | `BatchClient` | `add_node`, `add_alias`, `add_version`, `add_void_version`, `add_passage`, `add_vector`, `add_edge`, `add_mention`, `add_state_change`, `add_correction`, `add_review`, `add_erasure`, `add_resolution`, `add_redirect`, `add_raw`, `flush`, `commit`, `commit_status`, `build`, `status`, `discard` |
 
+- Passage vectors (`InlinePassage`, `InputPassage`, `SyncPassage`) are
+  serialized as base64 of little-endian `f32`, about half the bytes of a
+  JSON array and stored identically, and read back in either form;
+  `encode_vector_base64` and `decode_vector_base64` convert.
 - `PatchField<T>` (`Unset` / `Null` / `Set`) separates an omitted field from
   an explicit `null` in `state_changes.set`, `closure` and `resolutions.node`.
 - Every read request has read-context builders: `tx`, `as_of`,

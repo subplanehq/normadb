@@ -128,10 +128,7 @@
         "vectors": {
           "type": "object",
           "additionalProperties": {
-            "type": "array",
-            "items": {
-              "type": "number"
-            }
+            "$ref": "urn:normadb:schema:v1:batch-input#/$defs/vector"
           },
           "description": "Vector space name to embedding."
         }

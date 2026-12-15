@@ -357,6 +357,20 @@ async fn idempotency_keys_replay_the_original_commit() {
     b["idempotency_key"] = json!(ulid);
     let out = check_outcome(&writer.post("/v1/db/law/mutate", &b).await);
     assert_eq!(out["batch_id"], ulid);
+    let r = anon.as_("editor-token").post("/v1/db/law/mutate", &b).await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "idempotency_key");
+
+    let changed = json!({"nodes": [tnode(TS1)],
+                         "versions": [version("v1", TS1, T_AMEND, "2020-01-01", "2019-12-01")]});
+    let before = head_tx(&anon).await;
+    let r = writer
+        .send_with("POST", "/v1/db/law/mutate", &changed, &key)
+        .await;
+    assert_eq!(r.status, 409, "{}", r.json());
+    assert_eq!(r.code(), "conflict");
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "idempotency_key");
+    assert_eq!(head_tx(&anon).await, before);
 
     let other = anon.as_("editor-token");
     let out = check_outcome(
@@ -778,4 +792,107 @@ async fn wal_commits_are_measured_and_flushed_before_a_pack_change() {
         rows.iter().any(|row| row["op"] == "add" && row["id"] == v1),
         "{rows:?}"
     );
+}
+
+fn base64_le(v: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mutations_drafts_and_syncs_accept_base64_vectors() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    let reader = anon.as_("reader-token");
+    let alice = anon.as_("alice-token");
+    create_legal(&anon, "law", None).await;
+    let sc = Schemas::load();
+
+    let v = vector(2.0);
+    let encoded = base64_le(&v);
+    let as_array = serde_json::to_string(&v).unwrap();
+    assert!(
+        encoded.len() * 3 < as_array.len() * 2,
+        "{} vs {}",
+        encoded.len(),
+        as_array.len()
+    );
+    let body = |r: &str, node: &str, vec: Value| {
+        json!({"nodes": [tnode(node)],
+        "versions": [merged_passages(
+            version(r, node, T_ORIG, "2020-01-01", "2019-12-01"),
+            json!([{"vectors": {"default": vec}}]),
+        )]})
+    };
+
+    let ok = body("v1", TS1, json!(encoded));
+    sc.check("mutate-request", &ok);
+    let out = check_outcome(&writer.post("/v1/db/law/mutate", &ok).await);
+    let v1 = out["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let qv = json!({"query": {"vectors": {"default": v}}, "as_of": "2024-03-01",
+                    "lifecycle": ANY});
+    let pack = reader.post("/v1/db/law/query", &qv).await.ok(200);
+    assert_eq!(item_ids(&pack)[0], v1, "{pack}");
+
+    let short = &v[..1023];
+    let overflow: Vec<Value> = (0..1024).map(|_| json!(1e39)).collect();
+    let pairs = [
+        (json!(short), json!(base64_le(short))),
+        (json!(overflow), json!(base64_le(&[f32::INFINITY; 1024]))),
+    ];
+    for (array, b64) in pairs {
+        let a = writer
+            .post("/v1/db/law/mutate", &body("v2", TS2, array))
+            .await;
+        let b = writer
+            .post("/v1/db/law/mutate", &body("v2", TS2, b64))
+            .await;
+        assert_eq!(a.status, b.status);
+        assert_ne!(a.status, 200);
+        assert_eq!(a.code(), b.code());
+        assert_eq!(a.json()["error"]["details"], b.json()["error"]["details"]);
+    }
+    for bad in ["not base64!", "AAA", "AAAAAA-_"] {
+        let r = writer
+            .post("/v1/db/law/mutate", &body("v2", TS2, json!(bad)))
+            .await;
+        assert_eq!(r.status, 400, "{bad}");
+        assert_eq!(r.code(), "invalid_request", "{bad}");
+    }
+
+    let create = json!({"payload": body("v2", TS2, json!(base64_le(&vector(3.0))))});
+    sc.check_ptr("draft", "/$defs/create", &create);
+    let d = writer.post("/v1/db/law/drafts", &create).await.ok(201);
+    let path = format!("/v1/db/law/drafts/{}", d["draft_id"].as_str().unwrap());
+    let out = check_outcome(&writer.post(&format!("{path}/submit"), &json!({})).await);
+    let v2 = out["assigned"]["versions"]["v2"].as_u64().unwrap();
+    let qv = json!({"query": {"vectors": {"default": vector(3.0)}}, "as_of": "2024-03-01",
+                    "lifecycle": ANY});
+    let pack = reader.post("/v1/db/law/query", &qv).await.ok(200);
+    assert_eq!(item_ids(&pack)[0], v2, "{pack}");
+
+    let text = "Guidance on monthly wages.";
+    let sync = json!({"items": [{
+        "uri": GUIDE, "kind": "guidance", "scope": "us/ny", "variant": "en", "text": text,
+        "source": source("https://example.org/guidance-7"),
+        "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01", "tier": "machine"},
+        "passages": [{"seq": 0, "byte_start": 0, "byte_len": text.len(),
+                      "vectors": {"default": base64_le(&vector(4.0))}}]
+    }]});
+    sc.check("sync-request", &sync);
+    for path in ["/v1/db/law/sync/bulk", "/v1/db/law/sync"] {
+        let out = alice.post(path, &sync).await.ok(200);
+        assert!(out["violations"].as_array().unwrap().is_empty(), "{out}");
+    }
+    let qv = json!({"query": {"vectors": {"default": vector(4.0)}}, "as_of": "2024-03-01",
+                    "lifecycle": ANY});
+    let pack = reader.post("/v1/db/law/query", &qv).await.ok(200);
+    assert!(!item_ids(&pack).is_empty(), "{pack}");
+}
+
+fn merged_passages(mut version: Value, passages: Value) -> Value {
+    version["passages"] = passages;
+    version
 }

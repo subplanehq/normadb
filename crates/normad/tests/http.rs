@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use normad::{AuthConfig, OidcConfig, Role, ServerConfig};
+use normad::{AuthConfig, CeilingEntry, OidcConfig, Role, ServerConfig};
 use serde_json::{json, Value};
 
 const S1: &str = "/us/ny/lab/s201";
@@ -220,6 +220,114 @@ async fn oidc_hs256_tokens() {
         401
     );
     assert_eq!(c.as_("not.a.jwt").get("/v1/db/law/head").await.status, 401);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_key_ceilings_and_required_kid() {
+    use jsonwebtoken::{encode, EncodingKey, Header};
+
+    let mut oidc = OidcConfig::hs256("https://idp.example.org", "normad", "admin-secret");
+    oidc.hs256_kid = Some("admin".to_owned());
+    oidc.grants_claim = Some("grants".to_owned());
+    oidc.jwks_json = Some(
+        r#"{"keys":[{"kty":"oct","kid":"tenant","alg":"HS256","k":"dGVuYW50LWtleS1zZWNyZXQ"}]}"#
+            .to_owned(),
+    );
+    let automation = vec!["automation".to_owned()];
+    oidc.key_ceilings.insert(
+        "tenant".to_owned(),
+        vec![
+            CeilingEntry {
+                databases: vec!["law".to_owned()],
+                permissions: vec![normadb_types::Permission::Read],
+                label_prefixes: Vec::new(),
+                principal_classes: automation.clone(),
+            },
+            CeilingEntry {
+                databases: vec!["tenant-acme-*".to_owned()],
+                permissions: vec![
+                    normadb_types::Permission::Read,
+                    normadb_types::Permission::Write,
+                ],
+                label_prefixes: vec!["group:acme:".to_owned()],
+                principal_classes: automation,
+            },
+        ],
+    );
+    let config = ServerConfig {
+        auth: AuthConfig::Oidc(Box::new(oidc)),
+        ..ServerConfig::default()
+    };
+    let server = start(config).await;
+    let now = chrono::Utc::now().timestamp();
+    let sign = |claims: &Value, kid: Option<&str>, key: &[u8]| {
+        let header = Header {
+            kid: kid.map(str::to_owned),
+            ..Header::default()
+        };
+        encode(&header, claims, &EncodingKey::from_secret(key)).unwrap()
+    };
+    let admin = json!({"iss": "https://idp.example.org", "aud": "normad", "sub": "alice",
+        "exp": now + 600, "databases": ["*"], "permissions": "read write admin review audit"});
+    let c = Client::new(
+        server.addr(),
+        Some(&sign(&admin, Some("admin"), b"admin-secret")),
+    );
+    for name in ["law", "tenant-acme-1"] {
+        c.post("/v1/databases", &json!({"name": name, "pack_toml": LEGAL}))
+            .await
+            .ok(201);
+    }
+
+    let tenant = json!({"iss": "https://idp.example.org", "aud": "normad", "sub": "acme",
+        "principal_class": "automation", "exp": now + 600,
+        "grants": [{"pattern": "tenant-acme-*", "permissions": ["read", "write"],
+                    "labels": ["group:acme:eng"]},
+                   {"pattern": "law", "permissions": ["read"], "labels": ["public"]}]});
+    let ok = c.as_(&sign(&tenant, Some("tenant"), b"tenant-key-secret"));
+    ok.get("/v1/db/tenant-acme-1/head").await.ok(200);
+    ok.get("/v1/db/law/head").await.ok(200);
+    let mut tenant_only = tenant.clone();
+    tenant_only["grants"] = json!([{"pattern": "tenant-acme-*", "permissions": ["read"]}]);
+    let scoped = c.as_(&sign(&tenant_only, Some("tenant"), b"tenant-key-secret"));
+    assert_eq!(scoped.get("/v1/db/law/head").await.code(), "forbidden");
+
+    let r = c
+        .as_(&sign(&tenant, None, b"tenant-key-secret"))
+        .get("/v1/db/tenant-acme-1/head")
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (401, "unauthenticated"));
+    let r = c
+        .as_(&sign(&admin, None, b"admin-secret"))
+        .get("/v1/db/law/head")
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (401, "unauthenticated"));
+
+    let r = c
+        .as_(&sign(&tenant, Some("unknown"), b"tenant-key-secret"))
+        .get("/v1/db/tenant-acme-1/head")
+        .await;
+    assert_eq!((r.status, r.code().as_str()), (401, "unauthenticated"));
+
+    let mut over = tenant.clone();
+    over["grants"] = json!([{"pattern": "*", "permissions": ["read"]}]);
+    let mut over_perm = tenant.clone();
+    over_perm["grants"] = json!([{"pattern": "tenant-acme-1", "permissions": ["read", "erase"]}]);
+    let mut over_label = tenant.clone();
+    over_label["labels"] = json!(["group:globex:eng"]);
+    let mut over_class = tenant.clone();
+    over_class["principal_class"] = json!("human");
+    let mut joint = tenant.clone();
+    joint["grants"] =
+        json!([{"pattern": "law", "permissions": ["read", "write"], "labels": ["public"]}]);
+    for claims in [over, over_perm, over_label, over_class, joint] {
+        let r = c
+            .as_(&sign(&claims, Some("tenant"), b"tenant-key-secret"))
+            .get("/v1/db/tenant-acme-1/head")
+            .await;
+        assert_eq!((r.status, r.code().as_str()), (401, "unauthenticated"));
+    }
     server.shutdown().await;
 }
 

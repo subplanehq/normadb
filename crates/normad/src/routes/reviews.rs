@@ -20,8 +20,8 @@ use normadb_build::{
 };
 use normadb_canonical::ReviewRow;
 use normadb_commit::{
-    is_wal_flush_required, Committer, GroupOp, ReviewSubmission, ReviewTargetOutcome,
-    ReviewsRequest, BACKPRESSURE_RULE,
+    is_wal_flush_required, request_digest, Committer, GroupOp, ReviewSubmission,
+    ReviewTargetOutcome, ReviewsRequest, BACKPRESSURE_RULE,
 };
 use normadb_maint::run_erasure_pipeline;
 use normadb_pack::model::ReviewRuleDef;
@@ -30,6 +30,7 @@ use normadb_types::{
     EdgeId, ErrorCode, Identity, Lifecycle, MentionId, NormaError, Permission, TargetType,
     TimestampUs, Tx, Verdict, VersionId,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::dto::{EraseBody, ReviewItem, ReviewsBody};
@@ -303,6 +304,13 @@ async fn plain_reviews(st: &AppState, ctx: &DbCtx, req: ReviewsBody) -> ApiResul
     Reply::json(StatusCode::OK, &v, Some(out.tx.get()))
 }
 
+#[derive(Serialize)]
+struct ReviewsDigest<'a> {
+    apply: bool,
+    meta: &'a BatchMetadata,
+    reviews: &'a [InputReview],
+}
+
 /// The plan of a grouped review request.
 struct Plan {
     op: GroupOp,
@@ -370,6 +378,16 @@ fn plan_reviews(
             note: r.note.clone(),
         })
         .collect();
+    let digest = key
+        .map(|_| {
+            let body = ReviewsDigest {
+                apply: req.apply,
+                meta: &batch.meta,
+                reviews: &batch.reviews,
+            };
+            request_digest("reviews", &body)
+        })
+        .transpose()?;
     let mut targets = Vec::with_capacity(order.len());
     for (t, id) in order {
         let it = item(snap, t, id).ok_or_else(|| ApiError::not_found(format!("{t} {id}")))?;
@@ -439,6 +457,7 @@ fn plan_reviews(
         targets.push((t, id, want, eval));
     }
     let mut op = GroupOp::new(batch, identity.clone());
+    op.request_digest = digest;
     if let Some(t) = req.expected_head_tx {
         op = op.with_expected_head_tx(
             Tx::new(t).ok_or_else(|| ApiError::invalid("expected_head_tx must be at least 1"))?,
@@ -600,7 +619,8 @@ pub(super) async fn erase(
                     immediate: req.immediate,
                 })
                 .collect();
-            let op = GroupOp::new(batch, ctx.identity.clone());
+            let digest = request_digest("erase", &batch).map_err(|e| ctx.err(e))?;
+            let op = GroupOp::new(batch, ctx.identity.clone()).with_request_digest(digest);
             let o = commit_op(&st, &ctx, op, "erase")
                 .await
                 .map_err(|e| ctx.err(e))?;

@@ -28,10 +28,22 @@ Amazon S3, Cloudflare R2, Google Cloud Storage, Azure Blob Storage, MinIO and
 a local POSIX directory meet these requirements. Create-if-absent is:
 
 - on a local directory, `link()` (or `open(O_CREAT|O_EXCL)`) after a full
-  write to a temporary name;
+  write to a temporary name; never `rename()`, which would replace an
+  existing manifest and break fencing;
 - on `s3://` and S3-compatible stores, a conditional `PUT` with
   `If-None-Match: *` (the `ETagMatch` conditional-put mode, which manifest
   fencing depends on).
+
+A write is durable when it returns. On a local directory every write
+stages the bytes under `<key>#<n>` (hidden from listings), `fsync`s the
+staged file, publishes it (`link()` for create-if-absent, `rename()` for
+the documented overwrites), and `fsync`s the parent directory; a directory
+created on the way is made durable by `fsync`ing its parent. Segment and
+WAL files may defer their directory `fsync`s to the next manifest or other
+write, which MUST sync every deferred directory before it publishes, so a
+manifest is never durable before the files it names, and a group commit
+shares one directory sync per directory. A crash can leave staged
+`<key>#<n>` files behind; they are never listed or read.
 
 A backend that cannot create-if-absent fails with `unavailable`; it never
 falls back to an unconditional write. Remote stores retry transient
@@ -70,9 +82,9 @@ creation and completion or abort. Garbage collection aborts journaled
 uploads older than `grace_secs` ([07](07-maintenance.md) §4.2). A crash
 between creating an upload and writing its record leaves an unjournaled
 upload; a bucket lifecycle rule that aborts incomplete multipart uploads
-after a few days is RECOMMENDED as a backstop. A local directory stages
-parts in a temporary file and renames it into place, so it needs no
-journal.
+after a few days is RECOMMENDED as a backstop. A local directory writes
+a large segment file like any other immutable file (staged, synced, then
+`link()`ed), so it needs no journal.
 
 Manifests, the database marker, packs, pins, GC plans, change logs, views,
 patches and staged files are never written by multipart upload: they stay

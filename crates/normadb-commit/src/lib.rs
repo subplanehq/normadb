@@ -17,6 +17,7 @@ mod context;
 #[cfg(test)]
 mod equivalence;
 mod group;
+mod idempotency;
 mod overlay;
 mod patches;
 mod reviews;
@@ -30,7 +31,7 @@ pub(crate) use normadb_build::snapshot::target_type_name;
 
 pub use changelog::{derive_changes_from_wal, encode_change_rows};
 pub use committer::{
-    estimate_ids, CommitOutcome, Committer, IdCountRequest, MAX_BUILD_ATTEMPTS,
+    estimate_ids, CommitOutcome, Committer, IdCountRequest, StageOptions, MAX_BUILD_ATTEMPTS,
     MAX_CACHED_OUTCOMES, MAX_SNAPSHOT_CATCH_UP, RESERVE_BLOCK,
 };
 pub use conflict::{is_retryable_conflict, touch_set_of, RETRYABLE_CONFLICT_RULES};
@@ -38,16 +39,17 @@ pub use group::{
     GroupCommitOutcome, GroupCommitter, GroupConfig, GroupOp, StateHash, WalFlushHook,
     GROUP_MAX_BYTES, GROUP_MAX_OPS, GROUP_MAX_REQUEUES, GROUP_QUEUE_CAP,
 };
+pub use idempotency::{request_digest, IDEMPOTENCY_MISMATCH_RULE, REQUEST_DIGESTS_SUMMARY_KEY};
 pub use overlay::{evaluate_overlay, evaluate_overlay_on, EvaluatedOverlay, OverlayBase};
 pub use patches::{
     affected_segments, compute_wal_delta_patch, rebuild_segment_patch, rebuild_wal_delta_patch,
     rows_sidecar, segment_patch_overrides,
 };
 pub use sync::{
-    execute_sync_bulk, execute_sync_wal, plan_sync, plan_sync_as, sync_batch_id, MatchBy,
-    MissingPolicy, NodeAttrsMismatch, StateHashMap, SyncCounts, SyncEdge, SyncItem, SyncMode,
-    SyncOutcome, SyncPassage, SyncPlan, SyncRequest, SyncScopeFilter, UpdateStrategy,
-    MAX_IDEMPOTENCY_KEY_BYTES, SYNC_KEY_ATTR,
+    execute_sync_bulk, execute_sync_bulk_with, execute_sync_wal, plan_sync, plan_sync_as,
+    sync_batch_id, sync_request_digest, MatchBy, MissingPolicy, NodeAttrsMismatch, StateHashMap,
+    SyncCounts, SyncEdge, SyncItem, SyncMode, SyncOutcome, SyncPassage, SyncPlan, SyncRequest,
+    SyncScopeFilter, UpdateStrategy, MAX_IDEMPOTENCY_KEY_BYTES, SYNC_KEY_ATTR,
 };
 pub use validate::{validate_database_state, validate_snapshot_invariants, StateValidation};
 pub use wal::{
@@ -68,6 +70,7 @@ pub use ops::{ReviewSubmission, ReviewTargetOutcome, ReviewsOutcome, ReviewsRequ
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Committer>();
+    assert_send_sync::<StageOptions>();
     assert_send_sync::<CommitOutcome>();
     assert_send_sync::<EvaluatedOverlay>();
     assert_send_sync::<OverlayBase>();

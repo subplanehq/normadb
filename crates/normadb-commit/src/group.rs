@@ -58,6 +58,9 @@ pub struct GroupOp {
     /// State-hash preconditions, checked against the state the operation
     /// commits on.
     pub expect_state_hashes: Vec<StateHash>,
+    /// The request digest recorded with the batch and compared when the
+    /// batch is replayed (see [`request_digest`](crate::request_digest)).
+    pub request_digest: Option<Sha256>,
 }
 
 impl GroupOp {
@@ -69,7 +72,17 @@ impl GroupOp {
             identity,
             expected_head_tx: None,
             expect_state_hashes: Vec::new(),
+            request_digest: None,
         }
+    }
+
+    /// Records `digest` as the request digest of the batch: a replay of
+    /// the committed batch with another digest is refused with `conflict`
+    /// (rule [`IDEMPOTENCY_MISMATCH_RULE`](crate::IDEMPOTENCY_MISMATCH_RULE)).
+    #[must_use]
+    pub fn with_request_digest(mut self, digest: Sha256) -> Self {
+        self.request_digest = Some(digest);
+        self
     }
 
     /// Adds an `expected_head_tx` precondition.

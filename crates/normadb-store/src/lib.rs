@@ -28,6 +28,7 @@
 pub mod backend;
 pub mod cache;
 pub mod layout;
+mod local;
 pub mod log;
 pub mod manifest;
 pub mod manifest_cache;
@@ -46,6 +47,8 @@ pub use cache::{
     Verification, BLOCK_SIZE, COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR,
     DEFAULT_SMALL_FILE_LIMIT,
 };
+#[doc(hidden)]
+pub use local::{LocalWriteProbe, LocalWriteStep};
 pub use log::DatabaseStore;
 pub use manifest::{
     CanonicalFileRef, CommitSummary, FileRef, IndexFileRef, LexicalFieldStats, Manifest, NextIds,

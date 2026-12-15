@@ -88,6 +88,7 @@ Field rules:
 | `segments[].patch` | The current state patch for the segment, or `null` |
 | `wal` | Formats 2 and 3, omitted when empty. Write-ahead log entries, strictly ascending by `id`. Each names `wal/<id>.parquet` (one unified canonical table, [02](02-storage.md) §5.18) and optionally `wal/<id>.patch.nrmx`, with its `tx`, row counts, ID ranges and zone map. Entries share the segment ID space (`id` is below `next.segment_id` and distinct from every segment) and are applied with the segments in ascending ID order |
 | `prev_drop_tx` | Formats 2 and 3, omitted when `null`. The greatest `t < tx` such that manifest `t` no longer names a file that manifest `t − 1` named (a compaction, WAL flush, layout change or patch replacement); `null` when no such commit exists. When manifest `tx − 1` has format 1, it is `tx − 1`. Computed by the committer; checked by `verify` and relied on by garbage collection ([07](07-maintenance.md) §4.1) |
+| `summary` | Counters and kind-specific members. A commit of keyed requests ([08](08-api.md) §6.5) adds `request_digests`, mapping each such `batch_id` to its request digest (64 hex digits); it is omitted when no batch has one, and readers that do not know it ignore it, so it needs no format change |
 
 A manifest lists every live file; no other manifest is needed to serve a
 query at that commit.

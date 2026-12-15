@@ -13,7 +13,7 @@ use normadb_build::{
     InputResolution, InputReview, InputSpan, InputState, InputStateChange, InputStatePatchSet,
     InputVector, InputVersion, ItemRef, StagedBatch, TargetId,
 };
-use normadb_commit::{GroupCommitOutcome, GroupOp};
+use normadb_commit::{request_digest, GroupCommitOutcome, GroupOp};
 use normadb_types::{BatchId, Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,7 +46,7 @@ pub(super) struct InlinePassage {
     byte_start: Option<u32>,
     #[serde(default)]
     byte_len: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "normadb_build::deserialize_vectors")]
     vectors: BTreeMap<String, Vec<f32>>,
 }
 
@@ -380,7 +380,9 @@ impl MutateRequest {
         batch.resolutions = self.resolutions;
         batch.redirects = self.redirects;
         batch.erasures = self.erasures;
+        let digest = key.map(|_| request_digest("mutate", &batch)).transpose()?;
         let mut op = GroupOp::new(batch, identity.clone());
+        op.request_digest = digest;
         if let Some(t) = self.expected_head_tx {
             op = op.with_expected_head_tx(tx_of(t)?);
         }

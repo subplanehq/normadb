@@ -23,6 +23,7 @@
 mod store;
 mod types;
 mod upload;
+mod vectors;
 
 pub use store::{
     load_batch_meta, load_built, load_staged_batch, save_batch_meta, save_built, save_staged_batch,
@@ -39,6 +40,7 @@ pub use upload::{
     record_batch_to_json, UploadFormat, CONTENT_TYPE_ARROW_STREAM, CONTENT_TYPE_NDJSON,
     CONTENT_TYPE_PARQUET,
 };
+pub use vectors::{decode_vector_base64, deserialize_vector, deserialize_vectors};
 
 #[cfg(test)]
 mod tests {

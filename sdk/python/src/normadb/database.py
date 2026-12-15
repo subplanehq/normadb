@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
 from .batch import UNSET, Batch, _day_or_none, _target_ref, _vectors
 from .client import IDEMPOTENCY_HEADER, validate_idempotency_key
 from .errors import NormaValidationError
+from .vectors import encode_request_vectors
 from .models import (
     AuditRecord,
     ChangesResult,
@@ -92,6 +93,10 @@ def _payload(v: Mapping[str, Any], what: str) -> dict[str, Any]:
     if not isinstance(v, Mapping):
         raise NormaValidationError(f"{what}: expected a mapping, got {type(v).__name__}")
     return dict(v)
+
+
+def _write_payload(v: Mapping[str, Any], what: str) -> dict[str, Any]:
+    return encode_request_vectors(_payload(v, what))
 
 
 def _lifecycle(v: Optional[Lifecycle]) -> Optional[list[str]]:
@@ -739,13 +744,13 @@ class Database:
         return MutationOutcome.from_dict(r.data if isinstance(r.data, dict) else {}, r.meta)
 
     def mutate(self, request: Mapping[str, Any], *, idempotency_key: Optional[str] = None) -> MutationOutcome:
-        body = _payload(request, "mutate")
+        body = _write_payload(request, "mutate")
         if not any(body.get(k) for k in _MUTATE_ROWS):
             raise NormaValidationError("mutate: the request carries no rows")
         return self._write("POST", ("mutate",), body, idempotency_key, "mutate")
 
     def create_version(self, request: Mapping[str, Any], *, idempotency_key: Optional[str] = None) -> MutationOutcome:
-        body = _payload(request, "create_version")
+        body = _write_payload(request, "create_version")
         if (body.get("node") is None) == (body.get("node_uri") is None):
             raise NormaValidationError("create_version: exactly one of 'node' and 'node_uri' is required")
         return self._write("POST", ("versions",), body, idempotency_key, "create_version")
@@ -862,7 +867,7 @@ class Database:
         acl: Optional[Mapping[str, Any]] = None,
     ) -> DraftCreated:
         body = _compact({"draft_id": draft_id, "acl": dict(acl) if acl is not None else None})
-        body["payload"] = _payload(payload, "create_draft")
+        body["payload"] = _write_payload(payload, "create_draft")
         r = self._request("POST", "drafts", json_body=body)
         return DraftCreated.from_dict(r.data if isinstance(r.data, dict) else {})
 
@@ -886,7 +891,7 @@ class Database:
         body: dict[str, Any] = {"expect_rev": expect_rev}
         if acl is not None:
             body["acl"] = dict(acl)
-        body["payload"] = _payload(payload, "save_draft")
+        body["payload"] = _write_payload(payload, "save_draft")
         r = self._request("PUT", "drafts", draft_id, json_body=body)
         return DraftSummary.from_dict(r.data if isinstance(r.data, dict) else {})
 
@@ -910,7 +915,7 @@ class Database:
         return MutationOutcome.from_dict(r.data if isinstance(r.data, dict) else {}, r.meta)
 
     def _sync(self, parts: Sequence[Any], request: Mapping[str, Any], key: Optional[str]) -> SyncOutcome:
-        body = _payload(request, "sync")
+        body = _write_payload(request, "sync")
         headers = _key_headers(body, key, "sync")
         r = self._request("POST", *parts, json_body=body, headers=headers)
         return SyncOutcome.from_dict(r.data if isinstance(r.data, dict) else {}, r.meta)

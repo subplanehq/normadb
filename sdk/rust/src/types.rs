@@ -2191,7 +2191,11 @@ pub struct InputVector {
     pub seq: u32,
     /// The vector space.
     pub space: String,
-    /// The vector.
+    /// The vector, sent as base64 ([`encode_vector_base64`](crate::encode_vector_base64)).
+    #[serde(
+        serialize_with = "crate::vector::serialize_vector",
+        deserialize_with = "crate::vector::deserialize_vector"
+    )]
     pub vector: Vec<f32>,
 }
 
@@ -2219,8 +2223,13 @@ pub struct InputPassage {
     pub byte_start: u32,
     /// Length, in UTF-8 bytes.
     pub byte_len: u32,
-    /// One vector per space.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// One vector per space, sent as base64 ([`encode_vector_base64`](crate::encode_vector_base64)).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "crate::vector::serialize_vectors",
+        deserialize_with = "crate::vector::deserialize_vectors"
+    )]
     pub vectors: BTreeMap<String, Vec<f32>>,
 }
 

@@ -290,6 +290,86 @@ caller can hold `read` on a shared `public-law` and `read`, `write` and
   names are ignored, and an invalid pattern or label makes the token
   `401 unauthenticated`.
 
+**OIDC signing keys.** Each configured key may carry a key ID: the JWK
+`kid`, or `hs256_kid`, `rsa_pem_kid` and `ec_pem_kid` for the single keys.
+When more than one key is configured, every key needs a key ID, and key
+IDs must be distinct: start-up fails with several keys of which one has no
+key ID, and with a duplicate key ID. A token is checked only against the
+key with its `kid`; it is `401 unauthenticated` when it has no `kid` and
+several keys are configured, or when its `kid` names no configured key.
+With one key, a token without `kid` is checked against it (and its
+ceiling applies). Requiring key IDs is a breaking change for
+configurations with several keys and no key IDs.
+
+**Grant ceilings.** `key_ceilings.<kid>` bounds what the key with that key
+ID may grant, and `default_ceiling` bounds every key without an entry
+(including a single key without key ID). A ceiling is a list of entries:
+
+```toml
+[[auth.key_ceilings.tenant-acme]]
+databases = ["public-law"]
+permissions = ["read"]
+principal_classes = ["automation"]
+
+[[auth.key_ceilings.tenant-acme]]
+databases = ["tenant-acme-*"]
+permissions = ["read", "write"]
+label_prefixes = ["group:acme:"]
+principal_classes = ["automation"]
+```
+
+A verified token is `401 unauthenticated`, before any database is opened,
+unless each of its grants, and its flat `databases`, `permissions` and
+`labels` taken as one more grant, fits within a single entry of the
+ceiling of the key that signed it. A grant fits an entry when all of the
+following hold:
+
+- its pattern (for the flat claims: every flat `databases` entry, read as
+  a pattern) lies within one of the entry's `databases` patterns. Pattern
+  A lies within pattern B when every database A can match is matched by B:
+  any pattern within `*`; an exact name within the same name or within a
+  `prefix*` it starts with; a `prefix*` within a `bound*` when `prefix`
+  starts with `bound`; `*` only within `*`. Comparison is byte-wise and
+  case-sensitive, as grant matching is. An invalid flat entry fits no
+  entry;
+- its permissions are all in the entry's `permissions` (unknown
+  permission names are dropped before the check);
+- its labels other than `public` each start with one of the entry's
+  `label_prefixes`. A grant without labels of its own is checked with the
+  flat `labels`, which it carries on its databases. A prefix is `""`
+  (every label) or starts `namespace:`; any other prefix fails start-up.
+  Prefixes are raw string prefixes, so `group:acme` also admits
+  `group:acmecorp`; end a prefix with a separator;
+- the token's `principal_class` is in the entry's `principal_classes`.
+  Packs restrict reviews by principal class (`allowed_classes`,
+  [05](05-domain-packs.md) §8), so a key for automation should not admit `human`.
+
+Each grant is checked on its own, so the example lets a token hold `read`
+on `public-law` and `write` on `tenant-acme-*`, but not `write` on
+`public-law`, nor one grant whose permissions or labels only two entries
+cover together. When the `databases` of two entries overlap, a token can
+hold on a database both match the union of what two grants claim there
+(see the scoped values above); keep overlapping entries consistent.
+
+Empty lists admit nothing, and an empty ceiling (`default_ceiling = []`)
+admits no token. A `key_ceilings` entry naming no configured key ID, an
+invalid database pattern or an invalid label prefix fails start-up. A key
+with no ceiling at all (no entry and no `default_ceiling`) may grant
+anything; `normad` logs a warning for each such key at start-up.
+
+A ceiling does not bound the principal: a key can sign a token for any
+`sub`. Rules that count distinct principals, such as review quorums
+(`distinct_principals`, [05](05-domain-packs.md) §8), therefore trust the issuer
+for subjects; give every key that may sign reviews to an issuer trusted
+to assign them.
+
+**Limits.** A server runs one verifier: static tokens or OIDC, never both.
+Callers of both kinds go through one OIDC issuer, or through separate
+`normad` processes. Static tokens, token files, keys and ceilings are read
+at start-up only: rotating a key, revoking a token or changing a ceiling
+needs a restart (a rolling restart behind a load balancer keeps the
+service up).
+
 | Permission | Allows |
 |---|---|
 | `read` | Query, lookup, text, traverse, head, changes |
@@ -481,8 +561,8 @@ existing items by ID; nodes are always named by URI. A reference is
 |---|---|
 | `nodes` | `uri`, `kind`, `scope`, `attrs`, `aliases` |
 | `versions` | `ref`, `node` (URI), `variant`, `title`, `text`, `attrs`, `evidence` (list of `{version, byte_start, byte_len}`), `source`, `void`, `state` |
-| `passages` | `version` (reference), `seq`, `byte_start`, `byte_len`, `vectors` (`{space: [numbers]}`) |
-| `vectors` | `version` (ID of an existing version), `seq`, `space`, `vector` (numbers): a vector for an existing passage in a space where it has none (format 3) |
+| `passages` | `version` (reference), `seq`, `byte_start`, `byte_len`, `vectors` (`{space: vector}`, see below) |
+| `vectors` | `version` (ID of an existing version), `seq`, `space`, `vector` (a vector, see below): a vector for an existing passage in a space where it has none (format 3) |
 | `edges` | `ref`, `kind`, `src` (URI), `dst` (URI) or `dst_mention` (reference), `severity`, `evidence`, `target_span`, `attrs`, `source`, `state` |
 | `mentions` | `ref`, `version` (reference), `byte_start`, `byte_len`, `surface`, `expected_kind`, `source`, `resolution` |
 | `state_changes` | `target` (`{type, id}`), `set`, `expect_tx`, `correction` |
@@ -490,6 +570,20 @@ existing items by ID; nodes are always named by URI. A reference is
 | `resolutions` | `mention` (ID), `node` (URI or `null`), `confidence`, `lifecycle` |
 | `redirects` | `node` (URI), `to` (URI or `null`) |
 | `erasures` | `target`, `reason`, `immediate` |
+
+**Vectors.** In every JSON body or NDJSON row that carries passage
+vectors (this table, `POST /mutate`, `POST /versions`, drafts,
+`POST /sync` and `POST /sync/bulk`), a vector is either a JSON array of
+numbers, each rounded to the nearest `f32`, or a string holding the
+little-endian IEEE 754 `f32` values, 4 bytes each, in standard base64
+(RFC 4648 §4, `+` and `/`; trailing `=` padding optional; no whitespace or
+URL-safe alphabet). The string is about half the size of the array. Both
+forms decode to the same `f32` values and are stored identically, so the
+canonical bytes, state hashes and commit do not depend on the form. A
+string that is not base64, does not decode to a whole number of `f32`
+values or holds a NaN or infinity is `400 invalid_request`, as is an array
+number outside the `f32` range; the dimension and cosine norm of a decoded
+vector are checked by K10 as for an array.
 
 `state` on a new version or edge:
 
@@ -613,14 +707,16 @@ committed `tx`. The body has the tables of §6.2 as arrays (`nodes`,
 `idempotency_key` (`schemas/mutate-request.schema.json`). A version may
 carry its passages inline, `{seq, byte_start, byte_len, vectors}`, each
 defaulting to the whole text; a version without `ref` is referenced as
-`$versions[i]`.
+`$versions[i]`. Vectors take either form of §6.2; the base64 form halves
+the bytes a vector costs against the body limit below.
 
 ```json
 {"idempotency_key": "ed-7f3a",
  "versions": [{"ref": "v1", "node": "/us/ny/lab/s201", "text": "…",
                "source": {"producer": "editor", "method": "manual"},
                "state": {"valid_from": "2024-01-01", "lifecycle": "proposed", "tier": "machine"},
-               "passages": [{"vectors": {"default": [0.1, 0.2]}}]}]}
+               "passages": [{"vectors": {"default": [0.6, 0.8]}},
+                            {"seq": 1, "vectors": {"default": "mpkZP83MTD8="}}]}]}
 ```
 
 The other endpoints are shorthands for one-row mutations:
@@ -661,6 +757,21 @@ as the `batch_id`; any other key is hashed with the principal into one, so
 keys are scoped per principal. Repeating a committed key returns the
 original commit with `idempotent_replay: true`. Without a key every request
 commits anew.
+
+A keyed commit records a request digest in its manifest (`summary.
+request_digests`, [03](03-commits.md) §2): the SHA-256 of a domain tag, the
+endpoint and the RFC 8785 (JCS) bytes of the normalized request, so
+whitespace and member order do not change it. For `/mutate`, `/versions`,
+state patches, retractions and draft submission the normalized request is
+the staged batch, which names the principal (`created_by_principal`) and
+the effective producer; reviews hash the batch metadata, the reviews and
+`apply`; erase hashes its staged erasures. A request whose key names a
+committed batch with another digest is answered `409 conflict` (rule
+`idempotency_key`) and commits nothing, also when a ULID key is reused by
+another principal. A batch committed without a recorded digest (before
+the digest existed, or through `/batches`) replays without the check.
+`expected_head_tx` and `expect_state_hash` are not part of the digest, so a
+retry may re-read the head without losing its replay.
 
 **Limits.** A body over 4 MiB, or more than 1,000 rows across all tables,
 is rejected with `400 invalid_request` naming `/batches`, which has no such
@@ -711,6 +822,15 @@ review rules) and triggers as any batch.
 - `POST /sync/bulk` commits through the staged segment path, like a
   committed batch (§6.1), and answers once the commit is durable. It takes
   the same body and answers the same outcome.
+
+Both plan the sync on the head and commit the plan pinned to that head;
+the pin is checked atomically with the commit, as `expected_head_tx` in
+§6.5. The `reserve` commit ([03](03-commits.md) §6.1) that `/sync/bulk`
+may write to draw its own IDs moves the pin along with it. When another
+commit lands between planning and committing, a sync with
+`expected_head_tx` fails with `409 conflict` (rule `expected_head_tx`); one
+without it is planned again on the new head, a bounded number of times,
+and fails with that conflict once they are spent.
 
 The body is `schemas/sync-request.schema.json`; unknown members are
 rejected.
@@ -786,7 +906,15 @@ member follow §6.5 (both given must be equal, `400 invalid_request`
 otherwise). A canonical ULID key is the `batch_id`; any other key is
 hashed into one. Unlike §6.5 the hash does not include the principal, so a
 key names one sync across callers. Repeating a committed key returns that
-commit with `idempotent_replay: true` and empty `counts`.
+commit with `idempotent_replay: true` and empty `counts`. Both endpoints
+record and check the request digest of §6.5 (endpoint `sync`, shared by
+`/sync` and `/sync/bulk`): the request without `idempotency_key`,
+`dry_run` and `expected_head_tx`, with `producer` set to the effective
+producer. A replay with another body answers `409 conflict` (rule
+`idempotency_key`). Callers that share a key therefore replay one sync
+only when they send the same body and an explicit, equal `producer`; a
+caller that leaves `producer` out writes as itself, and its digest differs
+from another principal's.
 
 **Limits.** `POST /sync` rejects a body over 4 MiB, or more than 1,000
 `items` and `edges` together, with `400 invalid_request` naming
@@ -815,7 +943,7 @@ then name it with `"overlay": "<batch_id>"`. Overlay responses carry
 | `unauthenticated` | 401 | Missing or invalid token |
 | `forbidden` | 403 | Permission or database not granted |
 | `not_found` | 404 | Unknown database, batch or pin |
-| `conflict` | 409 | Stale base, `expect_tx` mismatch, rollback conflict |
+| `conflict` | 409 | Stale base, `expect_tx` or `expected_head_tx` mismatch, an idempotency key reused with another request (rule `idempotency_key`), rollback conflict |
 | `invariant_violation` | 422 | A kernel or pack invariant failed |
 | `review_required` | 422 | A lifecycle change lacks the required approvals |
 | `pack_change_forbidden` | 422 | A pack change is in the forbidden class |
@@ -868,6 +996,9 @@ with db.pin(reason="monthly analytics") as snapshot:
 ```
 
 - Bulk tables accept `pyarrow.Table` and are uploaded as Parquet.
+- `mutate`, `create_version`, `sync`, `sync_bulk` and the draft calls send
+  passage vectors in the base64 form of §6.2 (`encode_vector`); a vector
+  given as a string is sent unchanged.
 - `Batch.add` validates spans against text locally before upload.
 - `snapshot.canonical_files` returns the view for a pinned commit.
 
@@ -890,7 +1021,10 @@ const pack = await db.query({
 ```
 
 64-bit IDs are exposed as `bigint`. Response types are generated from the
-same JSON Schemas as the server's.
+same JSON Schemas as the server's. `mutate`, `createVersion`, `sync`,
+`syncBulk`, `createDraft` and `saveDraft` send passage vectors in the
+base64 form of §6.2 (`encodeVector`); a vector given as a string is sent
+unchanged.
 
 ## 11. Versioning
 
@@ -907,6 +1041,8 @@ same JSON Schemas as the server's.
 Crate `normadb-client` (`sdk/rust`): an async typed client (`reqwest`,
 rustls) with native `u64` IDs. It covers every endpoint of §4, including
 `metrics` but not the process-local `mount` and `unmount`, and validates batches locally (UTF-8 spans, K13, K14, K15).
+Passage vectors are sent in the base64 form of §6.2
+(`encode_vector_base64`) and read back in either form.
 `PatchField<T>` (`Unset` / `Null` / `Set`) distinguishes an omitted field
 from an explicit `null`; `NormaClientError::is_retryable()` is true for 429,
 503, timeouts and connection failures.
