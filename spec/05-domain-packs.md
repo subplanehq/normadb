@@ -211,7 +211,7 @@ tier = "expert"                # the tier being granted; omit for all
 min_approvals = 2
 distinct_principals = true
 allowed_classes = ["human"]
-forbid_self_review = true      # the producer may not approve
+forbid_self_review = true      # the item's author may not approve
 ```
 
 A transition into `verified`, or a change of tier, is accepted only if the
@@ -219,6 +219,14 @@ approving reviews recorded for the item, in this or earlier commits, satisfy
 **every** matching rule; if none matches, one approval by any principal is
 required. Any `reject` review made after the item's last state change blocks
 verification until the item is resubmitted as a new version or edge.
+
+`forbid_self_review` leaves out approvals by the item's **author**: the
+authenticated principal that committed the version, edge or mention, which
+the committer records in its `created_by` column ([02](02-storage.md) §5.4,
+§5.9, §5.11). `source.producer` is free provenance metadata that a caller
+sets on `/mutate`, `/sync` and `/batches`; it never decides who the author
+is. Items written before format 3 have no recorded principal (`created_by`
+is `null`); for them, and only for them, the author is `source.producer`.
 
 ## 9. Facets
 

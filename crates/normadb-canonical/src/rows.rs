@@ -93,9 +93,21 @@ pub struct VersionRow {
     pub void: bool,
     /// The commit that created the version.
     pub created_tx: Tx,
+    /// The authenticated principal that committed the version (schema version
+    /// 3); `None` in older files, where `source.producer` stands in for it.
+    pub created_by: Option<String>,
 }
 
 impl VersionRow {
+    /// The principal that `forbid_self_review` compares reviewers with:
+    /// `created_by`, or `source.producer` for a version written before
+    /// schema version 3.
+    #[must_use]
+    #[inline]
+    pub fn author(&self) -> &str {
+        self.created_by.as_deref().unwrap_or(&self.source.producer)
+    }
+
     /// Checks the storage-level shape of a void version (§5.4): `text_len =
     /// 0`, the SHA-256 of the empty string and an empty `evidence` list.
     /// Always `Ok` for a non-void version.
@@ -224,6 +236,20 @@ pub struct EdgeRow {
     pub source: Source,
     /// The commit that created the edge.
     pub created_tx: Tx,
+    /// The authenticated principal that committed the edge (schema version
+    /// 3); `None` in older files, where `source.producer` stands in for it.
+    pub created_by: Option<String>,
+}
+
+impl EdgeRow {
+    /// The principal that `forbid_self_review` compares reviewers with:
+    /// `created_by`, or `source.producer` for an item written before
+    /// schema version 3.
+    #[must_use]
+    #[inline]
+    pub fn author(&self) -> &str {
+        self.created_by.as_deref().unwrap_or(&self.source.producer)
+    }
 }
 
 /// A row of `edge_state` (§5.10): the columns of `version_state` with
@@ -277,6 +303,20 @@ pub struct MentionRow {
     pub source: Source,
     /// The commit that created the mention.
     pub created_tx: Tx,
+    /// The authenticated principal that committed the mention (schema version
+    /// 3); `None` in older files, where `source.producer` stands in for it.
+    pub created_by: Option<String>,
+}
+
+impl MentionRow {
+    /// The principal that `forbid_self_review` compares reviewers with:
+    /// `created_by`, or `source.producer` for an item written before
+    /// schema version 3.
+    #[must_use]
+    #[inline]
+    pub fn author(&self) -> &str {
+        self.created_by.as_deref().unwrap_or(&self.source.producer)
+    }
 }
 
 /// A row of `mention_state` (§5.12).

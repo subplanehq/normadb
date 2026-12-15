@@ -16,12 +16,18 @@ use serde::{Deserialize, Serialize};
 /// The manifest format of v0.1: no `wal` and no `prev_drop_tx`.
 pub const MANIFEST_FORMAT_V1: u32 = 1;
 
-/// The manifest format written by this version (system-of-record v2):
-/// adds `wal` and `prev_drop_tx`.
-pub const MANIFEST_FORMAT: u32 = 2;
+/// The manifest format of system-of-record v2: adds `wal` and
+/// `prev_drop_tx`.
+pub const MANIFEST_FORMAT_V2: u32 = 2;
+
+/// The manifest format written by this version: the format 2 fields over
+/// canonical files of schema version 3 (`created_by` and vectors for
+/// passages of earlier segments).
+pub const MANIFEST_FORMAT: u32 = 3;
 
 /// Every manifest format a reader accepts, oldest first.
-pub const ACCEPTED_MANIFEST_FORMATS: [u32; 2] = [MANIFEST_FORMAT_V1, MANIFEST_FORMAT];
+pub const ACCEPTED_MANIFEST_FORMATS: [u32; 3] =
+    [MANIFEST_FORMAT_V1, MANIFEST_FORMAT_V2, MANIFEST_FORMAT];
 
 /// The committer that wrote a manifest (spec 03 §12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +148,10 @@ pub struct SegmentIdRanges {
     pub version: Option<[u64; 2]>,
     /// Edge IDs.
     pub edge: Option<[u64; 2]>,
+    /// Version IDs of the vectors the segment holds for passages of earlier
+    /// segments (format 3); omitted when it holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_vectors: Option<[u64; 2]>,
 }
 
 /// The zone map of a segment over its versions and edges.
@@ -658,7 +668,12 @@ impl Manifest {
         for mark in self.next.regressions(&prev.next) {
             errs.push(format!("next.{mark} decreased"));
         }
-        if self.format == MANIFEST_FORMAT {
+        if self.format < prev.format {
+            errs.push(format!(
+                "format {} cannot follow format {}",
+                self.format, prev.format
+            ));
+        } else if self.format != MANIFEST_FORMAT_V1 {
             let allowed = if prev.format == MANIFEST_FORMAT_V1 {
                 self.prev_drop_tx == Some(prev.tx)
             } else {
@@ -672,8 +687,6 @@ impl Manifest {
                     prev.tx
                 ));
             }
-        } else if prev.format == MANIFEST_FORMAT {
-            errs.push("format 1 cannot follow format 2".to_owned());
         }
         if errs.is_empty() {
             Ok(())
@@ -884,7 +897,7 @@ pub(crate) mod tests {
         let mut bad = sample(1, Some(h1));
         assert!(bad.validate_self().is_err());
         bad.prev_sha256 = None;
-        bad.format = 3;
+        bad.format = 4;
         assert!(bad.validate_self().is_err());
         bad.format = 0;
         assert!(bad.validate_self().is_err());
@@ -905,6 +918,7 @@ pub(crate) mod tests {
                 node: Some([100_001, 100_001]),
                 version: Some([250_001, 250_002]),
                 edge: None,
+                added_vectors: None,
             },
             zone: SegmentZoneMap::default(),
             data: CanonicalFileRef {
@@ -941,7 +955,7 @@ pub(crate) mod tests {
         );
         let bytes = m.to_canonical_bytes().unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
-        assert!(text.contains(r#""format":2"#));
+        assert!(text.contains(r#""format":3"#));
         assert!(text.contains(r#""prev_drop_tx":30"#));
         assert!(text.contains(r#""delta_patch":null"#));
         assert_eq!(Manifest::from_bytes(&bytes).unwrap(), m);
@@ -991,7 +1005,7 @@ pub(crate) mod tests {
     #[test]
     fn unknown_format_is_corrupt() {
         let mut v = serde_json::to_value(sample(1, None)).unwrap();
-        v["format"] = serde_json::json!(3);
+        v["format"] = serde_json::json!(4);
         let m = Manifest::from_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(
             m.validate_self().unwrap_err().code(),
@@ -1023,6 +1037,28 @@ pub(crate) mod tests {
         let mut back_to_v1 = sample(3, Some(h2));
         back_to_v1.format = MANIFEST_FORMAT_V1;
         assert!(back_to_v1.validate_successor(&v2, h2).is_err());
+    }
+
+    #[test]
+    fn format_3_follows_format_2_and_never_precedes_it() {
+        let mut v2 = sample(1, None);
+        v2.format = MANIFEST_FORMAT_V2;
+        v2.validate_self().unwrap();
+        let h2 = v2.sha256().unwrap();
+        let mut v3 = sample(2, Some(h2));
+        v3.prev_drop_tx = Manifest::successor_prev_drop_tx(&v2, false);
+        assert_eq!(v3.format, 3);
+        v3.validate_successor(&v2, h2).unwrap();
+
+        let h3 = v3.sha256().unwrap();
+        let mut back_to_v2 = sample(3, Some(h3));
+        back_to_v2.format = MANIFEST_FORMAT_V2;
+        back_to_v2.prev_drop_tx = v3.prev_drop_tx;
+        let err = back_to_v2.validate_successor(&v3, h3).unwrap_err();
+        assert!(
+            err.message().contains("format 2 cannot follow format 3"),
+            "{err}"
+        );
     }
 
     #[test]

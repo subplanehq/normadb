@@ -437,6 +437,21 @@ pub struct InputPassage {
     pub vectors: BTreeMap<String, Vec<f32>>,
 }
 
+/// `vectors`: a vector for a passage of an existing version, in a space
+/// the passage has no vector in yet (format 3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputVector {
+    /// The existing version's ID.
+    pub version: u64,
+    /// The passage's `seq`.
+    pub seq: u32,
+    /// The vector space.
+    pub space: String,
+    /// The vector.
+    pub vector: Vec<f32>,
+}
+
 /// `edges`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -583,6 +598,8 @@ pub enum InputTable {
     Versions,
     /// `passages`.
     Passages,
+    /// `vectors`.
+    Vectors,
     /// `edges`.
     Edges,
     /// `mentions`.
@@ -601,10 +618,11 @@ pub enum InputTable {
 
 impl InputTable {
     /// Every table, in staging order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Nodes,
         Self::Versions,
         Self::Passages,
+        Self::Vectors,
         Self::Edges,
         Self::Mentions,
         Self::StateChanges,
@@ -621,6 +639,7 @@ impl InputTable {
             Self::Nodes => "nodes",
             Self::Versions => "versions",
             Self::Passages => "passages",
+            Self::Vectors => "vectors",
             Self::Edges => "edges",
             Self::Mentions => "mentions",
             Self::StateChanges => "state_changes",
@@ -664,6 +683,9 @@ pub struct StagedBatch {
     /// `passages`.
     #[serde(default)]
     pub passages: Vec<InputPassage>,
+    /// `vectors`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vectors: Vec<InputVector>,
     /// `edges`.
     #[serde(default)]
     pub edges: Vec<InputEdge>,
@@ -696,6 +718,7 @@ impl StagedBatch {
             nodes: Vec::new(),
             versions: Vec::new(),
             passages: Vec::new(),
+            vectors: Vec::new(),
             edges: Vec::new(),
             mentions: Vec::new(),
             state_changes: Vec::new(),
@@ -729,6 +752,7 @@ impl StagedBatch {
             InputTable::Nodes => add(&mut self.nodes, content_type, bytes),
             InputTable::Versions => add(&mut self.versions, content_type, bytes),
             InputTable::Passages => add(&mut self.passages, content_type, bytes),
+            InputTable::Vectors => add(&mut self.vectors, content_type, bytes),
             InputTable::Edges => add(&mut self.edges, content_type, bytes),
             InputTable::Mentions => add(&mut self.mentions, content_type, bytes),
             InputTable::StateChanges => add(&mut self.state_changes, content_type, bytes),
@@ -749,6 +773,7 @@ impl StagedBatch {
             InputTable::Nodes => encode_ndjson(&self.nodes),
             InputTable::Versions => encode_ndjson(&self.versions),
             InputTable::Passages => encode_ndjson(&self.passages),
+            InputTable::Vectors => encode_ndjson(&self.vectors),
             InputTable::Edges => encode_ndjson(&self.edges),
             InputTable::Mentions => encode_ndjson(&self.mentions),
             InputTable::StateChanges => encode_ndjson(&self.state_changes),
@@ -766,6 +791,7 @@ impl StagedBatch {
             InputTable::Nodes => self.nodes.len(),
             InputTable::Versions => self.versions.len(),
             InputTable::Passages => self.passages.len(),
+            InputTable::Vectors => self.vectors.len(),
             InputTable::Edges => self.edges.len(),
             InputTable::Mentions => self.mentions.len(),
             InputTable::StateChanges => self.state_changes.len(),

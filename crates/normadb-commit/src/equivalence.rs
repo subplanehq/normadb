@@ -142,6 +142,7 @@ fn outcomes(
 ) -> Vec<String> {
     let (id, rows, t) = commit;
     let older = HashMap::new();
+    let existing = crate::context::ExistingPassages::default();
     let next = NextIds::default();
     let validation = validate(&ValidationInput {
         pack,
@@ -156,6 +157,7 @@ fn outcomes(
         reservation: None,
         segment_id: id,
         older_texts: &older,
+        existing: &existing,
         mode: ValidationMode::Full,
     });
     let triggers = run_triggers(pack, pre, post, adj.1, rows, t, "batch");

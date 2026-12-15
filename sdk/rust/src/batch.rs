@@ -16,7 +16,8 @@ use crate::spans::validate_span_bytes;
 use crate::types::{
     BatchState, BatchStatus, CommitOutcome, InputEdge, InputErasure, InputMention, InputNode,
     InputPassage, InputRedirect, InputResolution, InputReview, InputStateChange, InputTable,
-    InputVersion, ItemRef, PatchField, Source, StatePatchSet, TargetId, TargetType, Tx,
+    InputVector, InputVersion, ItemRef, PatchField, Source, StatePatchSet, TargetId, TargetType,
+    Tx,
 };
 
 /// Options of a batch client.
@@ -553,6 +554,26 @@ impl BatchClient {
             m.insert(space.into(), serde_json::to_value(vector)?);
         }
         Ok(())
+    }
+
+    /// Adds a vector for a passage of a version committed earlier, in a
+    /// space where the passage has no vector yet (the `vectors` table).
+    ///
+    /// # Errors
+    ///
+    /// `Validation` when the version ID is 0, the space is empty or the
+    /// vector is empty or not finite.
+    pub fn add_existing_passage_vector(&mut self, vector: InputVector) -> Result<()> {
+        if vector.version == 0
+            || vector.space.is_empty()
+            || vector.vector.is_empty()
+            || vector.vector.iter().any(|x| !x.is_finite())
+        {
+            return Err(NormaClientError::Validation(
+                "vectors record: needs a version ID, a space and a non-empty finite vector".into(),
+            ));
+        }
+        self.push(InputTable::Vectors, vector)
     }
 
     /// Adds an edge and returns its ref, assigning one (`e<n>`) when it has

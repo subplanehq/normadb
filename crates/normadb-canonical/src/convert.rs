@@ -88,8 +88,9 @@ pub fn rows_to_batch<R: CanonicalRow>(rows: &[R]) -> Result<RecordBatch> {
 pub fn batch_to_rows<R: CanonicalRow>(batch: &RecordBatch) -> Result<Vec<R>> {
     let table = R::table();
     if let Err(e) = check_fields(&table, &R::schema(), batch.schema_ref(), false) {
-        let legacy = schema::legacy_v1_schema(&table)
-            .is_some_and(|l| check_fields(&table, &l, batch.schema_ref(), false).is_ok());
+        let legacy = schema::legacy_schemas(&table)
+            .iter()
+            .any(|l| check_fields(&table, l, batch.schema_ref(), false).is_ok());
         if !legacy {
             return Err(e);
         }
@@ -733,6 +734,7 @@ impl CanonicalRow for VersionRow {
             source_array(rows.iter().map(|r| &r.source))?,
             bools(rows.iter().map(|r| r.void)),
             u64s(rows.iter().map(|r| r.created_tx.get())),
+            opt_strs(rows.iter().map(|r| r.created_by.as_deref())),
         ])
     }
     fn from_batch(b: &RecordBatch) -> Result<Vec<Self>> {
@@ -748,6 +750,7 @@ impl CanonicalRow for VersionRow {
         let source = SourceCols::new(b)?;
         let void = req::<BooleanArray>(b, "void")?;
         let created_tx = req::<UInt64Array>(b, "created_tx")?;
+        let created_by = absent_or::<StringArray>(b, schema::CREATED_BY_COLUMN)?;
         collect_rows(b.num_rows(), |i| {
             let evidence = match list_range(evidence, i)? {
                 None => Vec::new(),
@@ -771,6 +774,7 @@ impl CanonicalRow for VersionRow {
                 source: source.get(i)?,
                 void: void.value(i),
                 created_tx: tx(created_tx.value(i))?,
+                created_by: created_by.and_then(|a| opt_str(a, i)),
             })
         })
     }
@@ -962,6 +966,7 @@ impl CanonicalRow for EdgeRow {
             attrs_array(rows.iter().map(|r| &r.attrs))?,
             source_array(rows.iter().map(|r| &r.source))?,
             u64s(rows.iter().map(|r| r.created_tx.get())),
+            opt_strs(rows.iter().map(|r| r.created_by.as_deref())),
         ])
     }
     fn from_batch(b: &RecordBatch) -> Result<Vec<Self>> {
@@ -976,6 +981,7 @@ impl CanonicalRow for EdgeRow {
         let attrs = AttrCols::new(b)?;
         let source = SourceCols::new(b)?;
         let created_tx = req::<UInt64Array>(b, "created_tx")?;
+        let created_by = absent_or::<StringArray>(b, schema::CREATED_BY_COLUMN)?;
         collect_rows(b.num_rows(), |i| {
             let row = Self {
                 edge_id: nz(EdgeId::new(edge_id.value(i)), "edge_id")?,
@@ -993,6 +999,7 @@ impl CanonicalRow for EdgeRow {
                 attrs: attrs.get(i)?,
                 source: source.get(i)?,
                 created_tx: tx(created_tx.value(i))?,
+                created_by: created_by.and_then(|a| opt_str(a, i)),
             };
             if row.dst_node.is_some() == row.dst_mention.is_some() {
                 return Err(CanonicalError::corrupt(format!(
@@ -1020,6 +1027,7 @@ impl CanonicalRow for MentionRow {
             opt_strs(rows.iter().map(|r| r.expected_kind.as_deref())),
             source_array(rows.iter().map(|r| &r.source))?,
             u64s(rows.iter().map(|r| r.created_tx.get())),
+            opt_strs(rows.iter().map(|r| r.created_by.as_deref())),
         ])
     }
     fn from_batch(b: &RecordBatch) -> Result<Vec<Self>> {
@@ -1029,6 +1037,7 @@ impl CanonicalRow for MentionRow {
         let expected_kind = opt::<StringArray>(b, "expected_kind")?;
         let source = SourceCols::new(b)?;
         let created_tx = req::<UInt64Array>(b, "created_tx")?;
+        let created_by = absent_or::<StringArray>(b, schema::CREATED_BY_COLUMN)?;
         collect_rows(b.num_rows(), |i| {
             Ok(Self {
                 mention_id: nz(MentionId::new(mention_id.value(i)), "mention_id")?,
@@ -1037,6 +1046,7 @@ impl CanonicalRow for MentionRow {
                 expected_kind: opt_str(expected_kind, i),
                 source: source.get(i)?,
                 created_tx: tx(created_tx.value(i))?,
+                created_by: created_by.and_then(|a| opt_str(a, i)),
             })
         })
     }

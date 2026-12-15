@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use normadb_build::{
     BatchMetadata, InputEdge, InputErasure, InputMention, InputNode, InputPassage, InputRedirect,
     InputResolution, InputReview, InputSpan, InputState, InputStateChange, InputStatePatchSet,
-    InputVersion, ItemRef, StagedBatch, TargetId,
+    InputVector, InputVersion, ItemRef, StagedBatch, TargetId,
 };
 use normadb_commit::{GroupCommitOutcome, GroupOp};
 use normadb_types::{BatchId, Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
@@ -110,6 +110,8 @@ pub(super) struct MutateRequest {
     versions: Vec<MutateVersion>,
     #[serde(default)]
     passages: Vec<InputPassage>,
+    #[serde(default)]
+    vectors: Vec<InputVector>,
     #[serde(default)]
     edges: Vec<InputEdge>,
     #[serde(default)]
@@ -250,6 +252,7 @@ impl MutateRequest {
             + self.versions.len()
             + inline
             + self.passages.len()
+            + self.vectors.len()
             + self.edges.len()
             + self.mentions.len()
             + self.state_changes.len()
@@ -318,6 +321,7 @@ impl MutateRequest {
         batch.nodes = self.nodes;
         batch.versions.reserve(self.versions.len());
         batch.passages = self.passages;
+        batch.vectors = self.vectors;
         for (i, v) in self.versions.into_iter().enumerate() {
             let ref_ = match v.ref_ {
                 Some(r) => Some(r),

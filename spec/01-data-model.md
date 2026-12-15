@@ -297,7 +297,10 @@ A passage is a span indexed for retrieval.
 
 - A version has zero or more passages; they MAY overlap and need not cover
   the text.
-- A passage has at most one vector per vector space.
+- A passage has at most one vector per vector space. A vector is given with
+  its passage or, from format 3, added later for a passage that has no
+  vector in that space yet (for a new embedding model); an existing vector
+  is never replaced or removed except by erasure.
 - Passages are chosen by the client; NormaDB does not chunk text.
 - A passage inherits the state of its version.
 
@@ -477,6 +480,12 @@ Every version, edge and mention carries an immutable `source`:
 | `producer` | string | The extractor or person that produced the record |
 | `producer_version` | string, optional | |
 
+`source` is set by the writer and is free metadata. Separately, from format
+3 the committer records on every new version, edge and mention the
+authenticated principal that committed it (`created_by`,
+[02](02-storage.md) §5.4); review rules compare reviewers with it
+([05](05-domain-packs.md) §8).
+
 ## 11. Erasure
 
 Erasure permanently removes content for a legal or privacy obligation. It
@@ -515,7 +524,7 @@ invariants are additional ([05](05-domain-packs.md) §6).
 | # | Invariant |
 |---|---|
 | K1 | Every URI resolves to at most one node |
-| K2 | IDs are never reused; references name existing items |
+| K2 | IDs are never reused; references name existing items. A vector names a passage of its own segment or, for a version the segment does not hold, an existing passage of a live, non-void version that has no vector in that space |
 | K3 | Committed versions, edges, mentions and reviews are never modified |
 | K4 | `text_sha256` matches `text`; spans lie within text on character boundaries |
 | K5 | `valid_from < valid_to` |

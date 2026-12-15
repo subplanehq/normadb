@@ -49,6 +49,7 @@ _MUTATE_ROWS = (
     "nodes",
     "versions",
     "passages",
+    "vectors",
     "edges",
     "mentions",
     "state_changes",

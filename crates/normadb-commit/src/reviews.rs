@@ -15,7 +15,8 @@
 //!   edge kind of an edge and the `expected_kind` of a mention (a mention
 //!   without one matches only rules without `kinds`).
 //! * `forbid_self_review` excludes approvals whose principal equals the
-//!   item's `source.producer`.
+//!   item's author: the principal that committed it (`created_by`), or
+//!   `source.producer` for an item written before format 3.
 
 use normadb_canonical::ReviewRow;
 use normadb_pack::model::ReviewRuleDef;
@@ -28,8 +29,9 @@ pub(crate) struct ReviewSubject<'a> {
     pub(crate) target_type: TargetType,
     /// Node kind (versions), edge kind (edges) or expected kind (mentions).
     pub(crate) kind: Option<&'a str>,
-    /// `source.producer` of the item.
-    pub(crate) producer: &'a str,
+    /// The principal that committed the item, or its `source.producer` when
+    /// none was recorded (items written before format 3).
+    pub(crate) author: &'a str,
     /// The tier being granted.
     pub(crate) tier: &'a str,
     /// `tx` of the item's last state row before this decision (`None` for
@@ -131,7 +133,7 @@ pub(crate) fn evaluate(
                         .as_ref()
                         .is_none_or(|c| c.contains(&r.principal_class))
                 })
-                .filter(|r| !(rule.forbid_self_review && r.principal == subject.producer));
+                .filter(|r| !(rule.forbid_self_review && r.principal == subject.author));
             let n = if rule.distinct_principals {
                 let mut p: Vec<&str> = counted.map(|r| r.principal.as_str()).collect();
                 p.sort_unstable();

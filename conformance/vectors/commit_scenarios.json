@@ -92,12 +92,28 @@
       "outcome": "rejected",
       "rule": "K15"
     },
+    "K2.added_vector_without_passage": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K2"
+    },
     "K2.outside_reservation": {
       "code": "invariant_violation",
       "outcome": "rejected",
       "rule": "K2"
     },
+    "K2.passage_without_vector": {
+      "outcome": "accepted"
+    },
     "K2.unknown_reference": {
+      "code": "invariant_violation",
+      "outcome": "rejected",
+      "rule": "K2"
+    },
+    "K2.vector_added_to_existing_passage": {
+      "outcome": "accepted"
+    },
+    "K2.vector_replaced": {
       "code": "invariant_violation",
       "outcome": "rejected",
       "rule": "K2"
@@ -387,13 +403,17 @@
       "outcome": "accepted"
     },
     "review.forbid_self_review": {
-      "effect": "the producer's own approval does not count",
+      "effect": "the committing principal's own approval does not count",
       "outcome": "accepted"
     },
     "review.min_approvals.builder_path": {
       "code": "review_required",
       "outcome": "rejected",
       "rule": "K7"
+    },
+    "review.producer_is_not_the_author": {
+      "effect": "the producer is free metadata: its approval counts",
+      "outcome": "accepted"
     },
     "review.reject_blocks": {
       "effect": "a reject blocks verification",
@@ -458,6 +478,6 @@
       "outcome": "accepted"
     }
   },
-  "rejected": 48,
-  "scenarios": 107
+  "rejected": 50,
+  "scenarios": 112
 }

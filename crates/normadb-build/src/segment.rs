@@ -24,7 +24,7 @@
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -172,6 +172,34 @@ impl SegmentData {
             && self.withdrawals.is_empty()
     }
 
+    /// The version IDs of the segment's vector rows for passages of
+    /// earlier segments: every vector row whose version the segment does
+    /// not hold (format 3).
+    #[must_use]
+    pub fn added_vector_versions(&self) -> BTreeSet<VersionId> {
+        let own = self.own_version_ids();
+        self.vectors
+            .values()
+            .flatten()
+            .map(|r| r.version_id)
+            .filter(|v| !own.contains(v))
+            .collect()
+    }
+
+    /// The inclusive range of [`Self::added_vector_versions`], as recorded
+    /// in the manifest's `ids.added_vectors`.
+    #[must_use]
+    pub fn added_vector_range(&self) -> Option<[u64; 2]> {
+        let added = self.added_vector_versions();
+        Some([added.first()?.get(), added.last()?.get()])
+    }
+
+    /// The version IDs whose content the segment holds.
+    #[must_use]
+    pub fn own_version_ids(&self) -> HashSet<VersionId> {
+        self.versions.iter().map(|v| v.version_id).collect()
+    }
+
     /// The text of every version of the segment, reassembled from its
     /// blocks. Versions without blocks have empty text.
     ///
@@ -252,9 +280,11 @@ fn corrupt(msg: impl Into<String>) -> NormaError {
 /// # Errors
 ///
 /// `corrupt` if a version has no entry in `version_valid_from`, two
-/// versions share a `version_id`, two passages share `(version_id, seq)`,
-/// or a text block, passage or vector names a version the segment does not
-/// hold.
+/// versions share a `version_id`, two passages or two vectors of one space
+/// share `(version_id, seq)`, or a text block or passage names a version
+/// the segment does not hold. Vectors of versions the segment does not hold
+/// (passages of earlier segments, format 3) follow the others, by
+/// `(version_id, seq)`.
 pub fn sort_segment_data(
     data: &mut SegmentData,
     version_valid_from: &HashMap<VersionId, Day>,
@@ -309,12 +339,21 @@ pub fn sort_segment_data(
     }
     data.passages = passages.into_iter().map(|x| x.1).collect();
 
-    for rows in data.vectors.values_mut() {
+    for (space, rows) in &mut data.vectors {
         let mut keyed = Vec::with_capacity(rows.len());
         for r in rows.drain(..) {
-            keyed.push(((vord(r.version_id, "vectors")?, r.seq), r));
+            let key = match ord.get(&r.version_id) {
+                Some(o) => (false, u64::from(*o), r.seq),
+                None => (true, r.version_id.get(), r.seq),
+            };
+            keyed.push((key, r));
         }
         keyed.sort_by_key(|x| x.0);
+        if keyed.windows(2).any(|w| matches!(w, [a, b] if a.0 == b.0)) {
+            return Err(corrupt(format!(
+                "vectors.{space}: two vectors for one passage"
+            )));
+        }
         *rows = keyed.into_iter().map(|x| x.1).collect();
     }
     data.vectors.retain(|_, rows| !rows.is_empty());
@@ -1325,10 +1364,21 @@ fn segment_passage_count(data: &SegmentData) -> Result<u32> {
         .map_err(|_| NormaError::invalid_request("passage count exceeds u32"))
 }
 
+/// The vector rows of `space` for the segment's own versions: those of
+/// passages of earlier segments are canonical only and get no sidecar
+/// entry.
+fn own_vector_rows<'d>(data: &'d SegmentData, space: &str) -> Vec<&'d VectorRow> {
+    let rows = data.vectors.get(space).map_or(&[][..], Vec::as_slice);
+    let added = data.added_vector_versions();
+    rows.iter()
+        .filter(|r| !added.contains(&r.version_id))
+        .collect()
+}
+
 fn vector_sidecar_in_memory(s: &Shared<'_>, space: &str) -> Result<Vec<u8>> {
     let params = vector_space_params(s, space)?;
     let pord = passage_ords(s.data);
-    let rows = s.data.vectors.get(space).map_or(&[][..], Vec::as_slice);
+    let rows = own_vector_rows(s.data, space);
     let mut codes = Vec::with_capacity(rows.len());
     for r in rows {
         let ord = pord
@@ -1365,7 +1415,17 @@ fn vector_sidecar(s: &Shared<'_>, space: &str) -> Result<SidecarFile> {
         return Ok(SidecarFile::Memory(vector_sidecar_in_memory(s, space)?));
     };
     let params = vector_space_params(s, space)?;
-    let rows = s.data.vectors.get(space).map_or(&[][..], Vec::as_slice);
+    let all = s.data.vectors.get(space).map_or(&[][..], Vec::as_slice);
+    let own = s.data.own_version_ids();
+    let own_len = all
+        .iter()
+        .position(|r| !own.contains(&r.version_id))
+        .unwrap_or(all.len());
+    let (rows, added) = all.split_at(own_len);
+    if added.iter().any(|r| own.contains(&r.version_id)) {
+        return Ok(SidecarFile::Memory(vector_sidecar_in_memory(s, space)?));
+    }
+    drop(own);
     let pord = passage_ords(s.data);
     let mut ords = Vec::with_capacity(rows.len());
     for r in rows {
@@ -1629,6 +1689,66 @@ pub async fn load_version_texts(
         let mut own = blocks.remove(&v).unwrap_or_default();
         own.sort_by_key(|b| b.block_no);
         out.insert(v, reassemble_text(&own)?);
+    }
+    Ok(out)
+}
+
+/// The `(version_id, seq)` keys of the rows of a `passages` or
+/// `vectors.<space>` file whose `version_id` is in `versions`, read with
+/// only those two columns and row groups pruned by the `version_id`
+/// statistics.
+///
+/// # Errors
+///
+/// Object-store, verification and decoding errors, and `corrupt` when the
+/// two leading columns are not `version_id: uint64` and `seq: uint32`.
+pub async fn load_passage_keys(
+    store: &DatabaseStore,
+    file: &CanonicalFileRef,
+    versions: &BTreeSet<VersionId>,
+) -> Result<BTreeSet<(VersionId, u32)>> {
+    let mut out = BTreeSet::new();
+    let (Some(lo), Some(hi)) = (versions.first(), versions.last()) else {
+        return Ok(out);
+    };
+    let format = FormatRegistry::default().get(&file.format)?;
+    let predicate = normadb_canonical::ScanPredicate::new().range(
+        "version_id",
+        Some(lo.get()),
+        Some(hi.get()),
+    )?;
+    let projection = [0usize, 1];
+    let current_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
+    let batches = if current_thread {
+        let bytes = store.read_file(&file_ref(file)).await?;
+        format.scan(&bytes, Some(&projection), Some(&predicate))?
+    } else {
+        let reader = store.reader(file_ref(file));
+        format.scan(&reader, Some(&projection), Some(&predicate))?
+    };
+    for b in &batches {
+        let (Some(vid), Some(seq)) = (
+            b.column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>(),
+            b.column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt32Array>(),
+        ) else {
+            return Err(corrupt(format!(
+                "{}: version_id and seq are not the leading columns",
+                file.path
+            )));
+        };
+        for i in 0..b.num_rows() {
+            let Some(v) = VersionId::new(vid.value(i)) else {
+                return Err(corrupt(format!("{}: zero version_id", file.path)));
+            };
+            if versions.contains(&v) {
+                out.insert((v, seq.value(i)));
+            }
+        }
     }
     Ok(out)
 }
@@ -1911,6 +2031,7 @@ fn segment_entry(
             node: range32(&mut data.nodes.iter().map(|n| n.node_id.get())),
             version: range64(&mut data.versions.iter().map(|v| v.version_id.get())),
             edge: range64(&mut data.edges.iter().map(|e| e.edge_id.get())),
+            added_vectors: data.added_vector_range(),
         },
         zone,
         canonical,

@@ -529,6 +529,7 @@ impl<'a> Planner<'a> {
                 source: v.source.clone(),
                 void: v.void,
                 created_tx: self.tx,
+                created_by: Some(self.principal.principal.clone()),
             });
             self.data.text_blocks.extend(blocks);
             self.data.version_state.push(VersionStateRow {
@@ -616,6 +617,76 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn vectors(&mut self) {
+        let batch = self.batch;
+        let mut seen = BTreeSet::new();
+        for (i, v) in batch.vectors.iter().enumerate() {
+            let t = "vectors";
+            let Some(vid) = VersionId::new(v.version) else {
+                self.fail(t, i, "version ID 0 does not exist");
+                continue;
+            };
+            if self.version_texts.contains_key(&vid) {
+                self.fail(
+                    t,
+                    i,
+                    format!(
+                        "version {vid} is created by this batch; give its vectors with its passages"
+                    ),
+                );
+                continue;
+            }
+            let Some(row) = self.snap.version_content(vid) else {
+                self.fail(t, i, format!("version {vid} does not exist"));
+                continue;
+            };
+            if row.void {
+                self.fail(t, i, format!("version {vid} is void and has no passages"));
+                continue;
+            }
+            if self.snap.is_erased(TargetType::Version, vid.get())
+                || self.snap.version_withdrawn(vid)
+            {
+                self.fail(t, i, format!("version {vid} is erased or withdrawn"));
+                continue;
+            }
+            let Some(def) = self.pack.vector_space_by_name(&v.space) else {
+                self.fail(
+                    t,
+                    i,
+                    format!("vector space {:?} is not declared by the pack", v.space),
+                );
+                continue;
+            };
+            let dim = usize::try_from(def.dim).unwrap_or(usize::MAX);
+            let cosine = def.metric == normadb_pack::model::VectorMetric::Cosine;
+            let valid = normadb_arith::vector::validate_vector(&v.vector, dim, cosine);
+            if self.check(t, i, valid).is_none() {
+                continue;
+            }
+            if !seen.insert((v.space.as_str(), vid, v.seq)) {
+                self.fail(
+                    t,
+                    i,
+                    format!(
+                        "duplicate vector in space {:?} for passage {} of version {vid}",
+                        v.space, v.seq
+                    ),
+                );
+                continue;
+            }
+            self.data
+                .vectors
+                .entry(v.space.clone())
+                .or_default()
+                .push(VectorRow {
+                    version_id: vid,
+                    seq: v.seq,
+                    vector: v.vector.clone(),
+                });
+        }
+    }
+
     fn edges(&mut self) {
         let batch = self.batch;
         for (i, e) in batch.edges.iter().enumerate() {
@@ -678,6 +749,7 @@ impl<'a> Planner<'a> {
                 attrs: e.attrs.clone(),
                 source: e.source.clone(),
                 created_tx: self.tx,
+                created_by: Some(self.principal.principal.clone()),
             });
             self.data.edge_state.push(EdgeStateRow {
                 edge_id,
@@ -743,6 +815,7 @@ impl<'a> Planner<'a> {
                 expected_kind: m.expected_kind.clone(),
                 source: m.source.clone(),
                 created_tx: self.tx,
+                created_by: Some(self.principal.principal.clone()),
             });
             self.data.mention_state.push(MentionStateRow {
                 mention_id,
@@ -1214,6 +1287,7 @@ pub fn plan_batch(
     p.preassign();
     p.versions();
     p.passages();
+    p.vectors();
     p.edges();
     p.mentions();
     let state_change_count = p
@@ -1233,6 +1307,7 @@ pub fn plan_batch(
     let d = &p.data;
     let adds_content = !(d.nodes.is_empty()
         && d.versions.is_empty()
+        && d.vectors.is_empty()
         && d.edges.is_empty()
         && d.mentions.is_empty()
         && d.uri_aliases.is_empty());

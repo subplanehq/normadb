@@ -2,7 +2,7 @@
   "clinical": {
     "committed_at": 4102444800000000,
     "db_id": "0c9d8e7f-6a5b-4c3d-8e2f-1a0b9c8d7e6f",
-    "head_manifest_sha256": "4466ba86dfbfe388862a0315bc20d7389690ad82bc3dd6de7b66fe756e8f1d64",
+    "head_manifest_sha256": "8c20dbe12dbc776f6494d3a6122419d8a5e7537153d628d0fc9351878da2ed38",
     "head_tx": 10,
     "pack": {
       "id": "clinical",
@@ -84,7 +84,7 @@
   "legal": {
     "committed_at": 4102444800000000,
     "db_id": "6a1e0c5b-3f2d-4c8e-9b7a-1d2e3f4a5b6c",
-    "head_manifest_sha256": "151c6734eba349f72cdb790d3f595c5aa7d0d03f98857fb3a47a3b934fba1030",
+    "head_manifest_sha256": "973c2e6a087349e2bf50acbfe27d7569559c2d8124dfd10295480da818aeb584",
     "head_tx": 12,
     "pack": {
       "id": "legal",

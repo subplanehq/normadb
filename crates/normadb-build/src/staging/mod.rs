@@ -31,8 +31,8 @@ pub use store::{
 pub use types::{
     BatchMetadata, InputAcl, InputEdge, InputEdgeState, InputErasure, InputMention,
     InputMentionResolution, InputNode, InputPassage, InputRedirect, InputResolution, InputReview,
-    InputSpan, InputState, InputStateChange, InputStatePatchSet, InputTable, InputVersion, ItemRef,
-    StagedBatch, TargetId, TargetRef,
+    InputSpan, InputState, InputStateChange, InputStatePatchSet, InputTable, InputVector,
+    InputVersion, ItemRef, StagedBatch, TargetId, TargetRef,
 };
 pub use upload::{
     encode_ndjson, parse_arrow_stream, parse_ndjson, parse_parquet, parse_upload,

@@ -829,6 +829,19 @@ export interface InputPassage {
   vectors?: Record<string, Vector>;
 }
 
+/**
+ * A row of the `vectors` table: a vector for a passage of an existing
+ * version, in a space where the passage has none yet. An existing vector
+ * is never replaced.
+ */
+export interface InputVector {
+  /** The existing version's ID. */
+  version: IdInput;
+  seq: number;
+  space: string;
+  vector: Vector;
+}
+
 /** A row of the `edges` table. */
 export interface InputEdge {
   ref?: string;
@@ -915,6 +928,7 @@ export interface InputTables {
   nodes: InputNode;
   versions: InputVersion;
   passages: InputPassage;
+  vectors: InputVector;
   edges: InputEdge;
   mentions: InputMention;
   state_changes: InputStateChange;
@@ -932,6 +946,7 @@ export const INPUT_TABLES: readonly InputTableName[] = Object.freeze([
   "nodes",
   "versions",
   "passages",
+  "vectors",
   "edges",
   "mentions",
   "state_changes",
@@ -1263,6 +1278,7 @@ export interface MutateRequest {
   nodes?: InputNode[];
   versions?: MutateVersion[];
   passages?: InputPassage[];
+  vectors?: InputVector[];
   edges?: InputEdge[];
   mentions?: InputMention[];
   state_changes?: MutateStateChange[];

@@ -620,6 +620,7 @@ fn vrow(id: u64, node: u32, void: bool, t: u64) -> VersionRow {
         source: src(),
         void,
         created_tx: tx(t),
+        created_by: None,
     }
 }
 

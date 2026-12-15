@@ -24,6 +24,7 @@ import {
   type InputStatePatchSet,
   type InputTableName,
   type InputTables,
+  type InputVector,
   type InputVersion,
   type ItemRef,
   type NormaErrorDetail,
@@ -126,6 +127,13 @@ export class BatchClient {
   /** Adds `passages` rows. */
   addPassages(records: InputPassage | readonly InputPassage[]): this {
     return this.add("passages", records);
+  }
+  /**
+   * Adds `vectors` rows: vectors for passages of versions committed
+   * earlier, in spaces where those passages have none yet.
+   */
+  addVectors(records: InputVector | readonly InputVector[]): this {
+    return this.add("vectors", records);
   }
   /** Adds `edges` rows. */
   addEdges(records: InputEdge | readonly InputEdge[]): this {
@@ -302,6 +310,12 @@ export class BatchClient {
             break;
           }
           spanCheck(i, "span", r, null);
+          break;
+        }
+        case "vectors": {
+          const r = rec as InputVector;
+          if (!Number.isInteger(r.seq) || r.seq < 0) details.push({ message: `vectors[${base + i}]: seq must be a non-negative integer` });
+          if (typeof r.space !== "string" || r.space === "") details.push({ message: `vectors[${base + i}]: space is required` });
           break;
         }
         case "edges": {

@@ -925,15 +925,20 @@ impl Validator<'_> {
         }
         let passages: BTreeSet<(VersionId, u32)> =
             d.passages.iter().map(|p| (p.version_id, p.seq)).collect();
-        for rows in d.vectors.values() {
+        for (space, rows) in &d.vectors {
             for r in rows {
-                if !passages.contains(&(r.version_id, r.seq)) {
+                if passages.contains(&(r.version_id, r.seq)) {
+                    continue;
+                }
+                if self.new_versions.contains(&r.version_id) {
                     self.err(
                         "K2",
                         tgt("version", r.version_id.get()),
                         format!("vector of passage {} has no passage row", r.seq),
                     );
+                    continue;
                 }
+                self.added_vector(space, r);
             }
         }
         for e in &d.edges {
@@ -1181,6 +1186,55 @@ impl Validator<'_> {
         }
     }
 
+    /// K2 and K15 for a vector of a passage of an earlier segment: the
+    /// version is live and not void, the passage exists, and it has no
+    /// vector in `space` yet (spec 01: at most one vector per space; a
+    /// vector is never replaced).
+    fn added_vector(&mut self, space: &str, r: &VectorRow) {
+        let i = self.i;
+        let vid = r.version_id;
+        let t = || tgt("version", vid.get());
+        let Some(row) = i.post.version_content(vid) else {
+            self.err(
+                "K2",
+                t(),
+                format!("vector of passage {} names unknown version {vid}", r.seq),
+            );
+            return;
+        };
+        if row.void {
+            self.err("K15", t(), "a void version has no vectors");
+            return;
+        }
+        if i.pre.is_erased(TargetType::Version, vid.get()) {
+            self.err(
+                "K2",
+                t(),
+                format!("version {vid} is erased and has no passages"),
+            );
+            return;
+        }
+        if !i.existing.passages.contains(&(vid, r.seq)) {
+            self.err(
+                "K2",
+                t(),
+                format!("vector of passage {} has no passage row", r.seq),
+            );
+            return;
+        }
+        if i.existing.vectors.contains(&(space.to_owned(), vid, r.seq)) {
+            self.err(
+                "K2",
+                t(),
+                format!(
+                    "passage {} of version {vid} already has a vector in space {space:?}; \
+                     a vector is never replaced",
+                    r.seq
+                ),
+            );
+        }
+    }
+
     fn transition(
         &mut self,
         tt: TargetType,
@@ -1188,7 +1242,7 @@ impl Validator<'_> {
         old: Option<(Lifecycle, &str, Tx)>,
         new: (Lifecycle, &str),
         kind: Option<&str>,
-        producer: &str,
+        author: &str,
     ) {
         let name = crate::target_type_name(tt);
         let t = || tgt(name, id);
@@ -1220,7 +1274,7 @@ impl Validator<'_> {
         let subject = ReviewSubject {
             target_type: tt,
             kind,
-            producer,
+            author,
             tier: new.1,
             last_state_tx: old.map(|o| o.2),
         };
@@ -1260,7 +1314,7 @@ impl Validator<'_> {
                 old,
                 (new.lifecycle, &new.tier),
                 kind.as_deref(),
-                &row.source.producer,
+                row.author(),
             );
         }
         for &e in &changed_edges {
@@ -1275,7 +1329,7 @@ impl Validator<'_> {
                 old,
                 (new.lifecycle, &new.tier),
                 Some(&row.kind),
-                &row.source.producer,
+                row.author(),
             );
         }
         for &m in &changed_mentions {
@@ -1290,7 +1344,7 @@ impl Validator<'_> {
                 old,
                 (new.lifecycle, ""),
                 row.expected_kind.as_deref(),
-                &row.source.producer,
+                row.author(),
             );
         }
         self.changed_versions = changed_versions;

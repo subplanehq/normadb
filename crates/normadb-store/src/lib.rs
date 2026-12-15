@@ -51,7 +51,7 @@ pub use manifest::{
     CanonicalFileRef, CommitSummary, FileRef, IndexFileRef, LexicalFieldStats, Manifest, NextIds,
     PackRef, PatchFileRef, SegmentEntry, SegmentIdRanges, SegmentRowCounts, SegmentZoneMap,
     WalEntry, WalPatchRef, WriterInfo, ACCEPTED_MANIFEST_FORMATS, MANIFEST_FORMAT,
-    MANIFEST_FORMAT_V1,
+    MANIFEST_FORMAT_V1, MANIFEST_FORMAT_V2,
 };
 pub use manifest_cache::{
     estimate_manifest_bytes, ManifestCache, ManifestCacheMetrics,

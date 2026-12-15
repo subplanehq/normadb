@@ -826,6 +826,14 @@ impl Probe<'_> {
         let data = planned.data;
         let spans = foreign_spans(&data);
         let older = load_older_texts(self.store, &tent, &head.segments, &head.wal, &spans).await?;
+        let existing = crate::context::load_existing_passages(
+            self.store,
+            &head.segments,
+            &head.wal,
+            None,
+            &data,
+        )
+        .await?;
         let mut post = tent.clone();
         post.apply_segment_data(wal_id, &data);
         let adj = self.adj.advanced(&tent, &post, &[&data]);
@@ -843,6 +851,7 @@ impl Probe<'_> {
             reservation: None,
             segment_id: wal_id,
             older_texts: &older,
+            existing: &existing,
             mode: ValidationMode::Full,
         });
         let (triggered, violations) = match checked {

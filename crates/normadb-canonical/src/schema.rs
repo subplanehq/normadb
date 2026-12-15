@@ -38,12 +38,18 @@ pub const SCHEMA_VERSION_V1: &str = "1";
 /// `node_attrs` erasure targets.
 pub const SCHEMA_VERSION_V2: &str = "2";
 
+/// `normadb.schema_version` of the format 3 files: `created_by` on
+/// `versions`, `edges` and `mentions`, and vector rows for passages of
+/// earlier segments.
+pub const SCHEMA_VERSION_V3: &str = "3";
+
 /// `normadb.schema_version` written into every canonical segment,
 /// write-ahead log and change-log file.
-pub const SCHEMA_VERSION: &str = SCHEMA_VERSION_V2;
+pub const SCHEMA_VERSION: &str = SCHEMA_VERSION_V3;
 
 /// Every `normadb.schema_version` a reader accepts, oldest first.
-pub const ACCEPTED_SCHEMA_VERSIONS: [&str; 2] = [SCHEMA_VERSION_V1, SCHEMA_VERSION_V2];
+pub const ACCEPTED_SCHEMA_VERSIONS: [&str; 3] =
+    [SCHEMA_VERSION_V1, SCHEMA_VERSION_V2, SCHEMA_VERSION_V3];
 
 /// Checks an `erasures.target_type` read from a file of schema `version`:
 /// version 1 accepts `version`, `edge` and `mention`, version 2 adds `node`
@@ -74,6 +80,10 @@ pub fn check_erasure_target(version: &str, target_type: &str) -> Result<TargetTy
 /// Name of the audit-note column of `version_state` and `edge_state`
 /// (schema version 2).
 pub const STATE_NOTE_COLUMN: &str = "state_note";
+
+/// Name of the committing-principal column of `versions`, `edges` and
+/// `mentions` (schema version 3).
+pub const CREATED_BY_COLUMN: &str = "created_by";
 
 /// The key-value metadata key holding the schema version.
 pub const SCHEMA_VERSION_KEY: &str = "normadb.schema_version";
@@ -261,6 +271,7 @@ cached_schema!(
         f("source", source_type(), false),
         f("void", DataType::Boolean, false),
         f("created_tx", DataType::UInt64, false),
+        f(CREATED_BY_COLUMN, DataType::Utf8, true),
     ])
 );
 
@@ -319,20 +330,71 @@ cached_schema!(
     schema(item_state_fields("edge_id", true))
 );
 
-/// The schema of `table` in files of schema version 1, when it differs from
-/// [`table_schema`].
+/// `schema` without its trailing `created_by` column.
+fn without_created_by(schema: &SchemaRef) -> SchemaRef {
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .filter(|f| f.name() != CREATED_BY_COLUMN)
+        .map(|f| f.as_ref().clone())
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
+cached_schema!(
+    /// `versions` as written by schema versions 1 and 2 (no `created_by`).
+    versions_schema_v2,
+    without_created_by(&versions_schema())
+);
+
+cached_schema!(
+    /// `edges` as written by schema versions 1 and 2 (no `created_by`).
+    edges_schema_v2,
+    without_created_by(&edges_schema())
+);
+
+cached_schema!(
+    /// `mentions` as written by schema versions 1 and 2 (no `created_by`).
+    mentions_schema_v2,
+    without_created_by(&mentions_schema())
+);
+
+/// The schema of `table` in files of schema `version`, when it differs from
+/// [`table_schema`]: versions 1 and 2 lack `created_by`, and version 1 also
+/// lacks `state_note`.
 #[must_use]
-pub fn legacy_v1_schema(table: &TableKind) -> Option<SchemaRef> {
+pub fn legacy_schema(table: &TableKind, version: &str) -> Option<SchemaRef> {
+    if version == SCHEMA_VERSION_V3 {
+        return None;
+    }
     match table {
-        TableKind::VersionState => Some(version_state_schema_v1()),
-        TableKind::EdgeState => Some(edge_state_schema_v1()),
+        TableKind::Versions => Some(versions_schema_v2()),
+        TableKind::Edges => Some(edges_schema_v2()),
+        TableKind::Mentions => Some(mentions_schema_v2()),
+        TableKind::VersionState if version == SCHEMA_VERSION_V1 => Some(version_state_schema_v1()),
+        TableKind::EdgeState if version == SCHEMA_VERSION_V1 => Some(edge_state_schema_v1()),
         _ => None,
     }
 }
 
+/// Every older schema of `table` that a reader accepts, besides the
+/// current one.
+#[must_use]
+pub fn legacy_schemas(table: &TableKind) -> Vec<SchemaRef> {
+    let mut out: Vec<SchemaRef> = Vec::new();
+    for v in [SCHEMA_VERSION_V1, SCHEMA_VERSION_V2] {
+        if let Some(s) = legacy_schema(table, v) {
+            if !out.iter().any(|o| o == &s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 /// Checks that `schema` is the schema of `table` in a file of schema
-/// `version`: the current schema for version 2, [`legacy_v1_schema`] (or
-/// the current schema where it did not change) for version 1.
+/// `version`: the current schema for version 3, [`legacy_schema`] (or the
+/// current schema where it did not change) for versions 1 and 2.
 ///
 /// # Errors
 ///
@@ -340,10 +402,8 @@ pub fn legacy_v1_schema(table: &TableKind) -> Option<SchemaRef> {
 /// [`CanonicalError::Schema`] on the first difference.
 pub fn check_versioned_schema(table: &TableKind, version: &str, schema: &Schema) -> Result<()> {
     check_schema_version(version)?;
-    if version == SCHEMA_VERSION_V1 {
-        if let Some(legacy) = legacy_v1_schema(table) {
-            return check_fields(table, &legacy, schema, true);
-        }
+    if let Some(legacy) = legacy_schema(table, version) {
+        return check_fields(table, &legacy, schema, true);
     }
     check_schema(table, schema)
 }
@@ -401,6 +461,7 @@ cached_schema!(
         f("attrs", attrs_type(), true),
         f("source", source_type(), false),
         f("created_tx", DataType::UInt64, false),
+        f(CREATED_BY_COLUMN, DataType::Utf8, true),
     ])
 );
 
@@ -420,6 +481,7 @@ cached_schema!(
         f("expected_kind", DataType::Utf8, true),
         f("source", source_type(), false),
         f("created_tx", DataType::UInt64, false),
+        f(CREATED_BY_COLUMN, DataType::Utf8, true),
     ])
 );
 
@@ -695,51 +757,47 @@ mod tests {
             for (a, b) in v1.fields().iter().zip(v2.fields().iter()) {
                 assert_eq!(a, b);
             }
+            check_versioned_schema(&t, "3", &v2).unwrap();
             check_versioned_schema(&t, "2", &v2).unwrap();
             check_versioned_schema(&t, "1", &v1).unwrap();
             assert!(check_versioned_schema(&t, "1", &v2).is_err());
             assert!(check_versioned_schema(&t, "2", &v1).is_err());
             assert!(matches!(
-                check_versioned_schema(&t, "3", &v2),
+                check_versioned_schema(&t, "4", &v2),
                 Err(CanonicalError::Corrupt(_))
             ));
         }
         check_versioned_schema(&TableKind::Nodes, "1", &nodes_schema()).unwrap();
-        assert_eq!(SCHEMA_VERSION, "2");
+        assert_eq!(SCHEMA_VERSION, "3");
     }
 
     #[test]
-    fn erasure_targets_by_version() {
-        for t in ["version", "edge", "mention"] {
-            check_erasure_target("1", t).unwrap();
-            check_erasure_target("2", t).unwrap();
+    fn created_by_is_last_and_v3_only() {
+        for (t, v3, v2) in [
+            (TableKind::Versions, versions_schema(), versions_schema_v2()),
+            (TableKind::Edges, edges_schema(), edges_schema_v2()),
+            (TableKind::Mentions, mentions_schema(), mentions_schema_v2()),
+        ] {
+            assert_eq!(v3.fields().len(), v2.fields().len() + 1);
+            let last = v3.fields().last().unwrap();
+            assert_eq!(last.name(), CREATED_BY_COLUMN);
+            assert_eq!(last.data_type(), &DataType::Utf8);
+            assert!(last.is_nullable());
+            for (a, b) in v2.fields().iter().zip(v3.fields().iter()) {
+                assert_eq!(a, b);
+            }
+            check_versioned_schema(&t, "3", &v3).unwrap();
+            check_versioned_schema(&t, "2", &v2).unwrap();
+            check_versioned_schema(&t, "1", &v2).unwrap();
+            assert!(check_versioned_schema(&t, "2", &v3).is_err());
+            assert!(check_versioned_schema(&t, "3", &v2).is_err());
+            assert_eq!(legacy_schemas(&t), vec![v2]);
         }
-        for t in ["node", "node_attrs"] {
-            assert!(matches!(
-                check_erasure_target("1", t),
-                Err(CanonicalError::Corrupt(_))
-            ));
-            assert_eq!(check_erasure_target("2", t).unwrap().as_str(), t);
-        }
-        for bad in ["bogus", "", "Node", "review"] {
-            assert!(matches!(
-                check_erasure_target("2", bad),
-                Err(CanonicalError::Corrupt(_))
-            ));
-        }
-        assert!(check_erasure_target("3", "version").is_err());
-    }
-
-    #[test]
-    fn schema_versions() {
-        check_schema_version("1").unwrap();
-        check_schema_version("2").unwrap();
-        for bad in ["", "0", "3", "1.0", " 1", "v2"] {
-            assert!(matches!(
-                check_schema_version(bad),
-                Err(CanonicalError::Corrupt(_))
-            ));
-        }
+        assert!(legacy_schemas(&TableKind::Nodes).is_empty());
+        assert_eq!(
+            legacy_schemas(&TableKind::VersionState),
+            vec![version_state_schema_v1()]
+        );
     }
 
     #[test]

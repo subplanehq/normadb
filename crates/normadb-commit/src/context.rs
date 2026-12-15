@@ -12,7 +12,8 @@ use normadb_build::compact::KeyCodec;
 use normadb_build::resolution::{is_resolution_member, resolution_member};
 use normadb_build::snapshot::ItemEntry;
 use normadb_build::{
-    load_version_texts, row_of, slice_of, CompactMap, SegmentData, SnapshotView, SupersessionPolicy,
+    load_passage_keys, load_version_texts, row_of, slice_of, CompactMap, SegmentData, SnapshotView,
+    SupersessionPolicy,
 };
 use normadb_canonical::{EdgeRow, EdgeStateRow, MentionStateRow};
 use normadb_pack::model::{Direction, InvariantDef};
@@ -587,6 +588,95 @@ pub(crate) async fn load_older_texts(
                 }
             }
         }
+    }
+    Ok(out)
+}
+
+/// What the head already holds for the passages that a commit adds vectors
+/// to (vectors for passages of earlier segments, format 3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExistingPassages {
+    /// `(version_id, seq)` of every passage of the targeted versions.
+    pub(crate) passages: BTreeSet<(VersionId, u32)>,
+    /// `(space, version_id, seq)` of every vector already stored for those
+    /// passages, in the spaces the commit writes.
+    pub(crate) vectors: BTreeSet<(String, VersionId, u32)>,
+}
+
+impl ExistingPassages {
+    fn add_rows(&mut self, d: &SegmentData, targets: &BTreeSet<VersionId>) {
+        self.passages.extend(
+            d.passages
+                .iter()
+                .map(|p| (p.version_id, p.seq))
+                .filter(|(v, _)| targets.contains(v)),
+        );
+        for (space, rows) in &d.vectors {
+            self.vectors.extend(
+                rows.iter()
+                    .filter(|r| targets.contains(&r.version_id))
+                    .map(|r| (space.clone(), r.version_id, r.seq)),
+            );
+        }
+    }
+}
+
+fn range_holds(range: Option<[u64; 2]>, lo: VersionId, hi: VersionId) -> bool {
+    range.is_some_and(|[a, b]| a <= hi.get() && lo.get() <= b)
+}
+
+/// The passages and vectors of the head (`segments` and `wal`, plus the
+/// rows of earlier operations of the same group commit in `pending`) for
+/// the versions that `data` adds vectors to without holding them. Reads
+/// nothing when `data` adds no such vector. Only the `version_id` and
+/// `seq` columns of the files whose manifest ID ranges may hold a targeted
+/// version are read.
+pub(crate) async fn load_existing_passages(
+    store: &DatabaseStore,
+    segments: &[SegmentEntry],
+    wal: &[WalEntry],
+    pending: Option<&SegmentData>,
+    data: &SegmentData,
+) -> Result<ExistingPassages> {
+    let mut out = ExistingPassages::default();
+    let targets = data.added_vector_versions();
+    let (Some(lo), Some(hi)) = (targets.first().copied(), targets.last().copied()) else {
+        return Ok(out);
+    };
+    for s in segments {
+        let home = range_holds(s.ids.version, lo, hi);
+        let carrier = range_holds(s.ids.added_vectors, lo, hi);
+        if !home && !carrier {
+            continue;
+        }
+        for f in &s.canonical {
+            let Ok(table) = normadb_canonical::TableKind::parse(&f.table) else {
+                continue;
+            };
+            match table {
+                normadb_canonical::TableKind::Passages if home => {
+                    out.passages
+                        .extend(load_passage_keys(store, f, &targets).await?);
+                }
+                normadb_canonical::TableKind::Vectors(space)
+                    if data.vectors.contains_key(&space) =>
+                {
+                    for (v, seq) in load_passage_keys(store, f, &targets).await? {
+                        out.vectors.insert((space.clone(), v, seq));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for w in wal {
+        if range_holds(w.ids.version, lo, hi) || range_holds(w.ids.added_vectors, lo, hi) {
+            let d = normadb_build::segment::load_wal_data(store, w).await?;
+            out.add_rows(&d, &targets);
+        }
+    }
+    if let Some(d) = pending {
+        out.add_rows(d, &targets);
     }
     Ok(out)
 }

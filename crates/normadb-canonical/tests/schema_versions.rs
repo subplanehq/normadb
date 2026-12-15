@@ -1,4 +1,4 @@
-//! Schema versions "1" and "2" (spec 02 §5.19): old files stay readable,
+//! Schema versions "1", "2" and "3" (spec 02 §5.19): old files stay readable,
 //! unknown versions and erasure targets are refused.
 #![expect(
     clippy::unwrap_used,
@@ -12,7 +12,9 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use bytes::Bytes;
 use common::*;
-use normadb_canonical::schema::{version_state_schema_v1, STATE_NOTE_COLUMN};
+use normadb_canonical::schema::{
+    legacy_schema, version_state_schema_v1, CREATED_BY_COLUMN, STATE_NOTE_COLUMN,
+};
 use normadb_canonical::*;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
@@ -32,16 +34,20 @@ fn raw(table: &str, version: &str, batch: &RecordBatch) -> Bytes {
     Bytes::from(buf)
 }
 
-fn without_state_note(batch: &RecordBatch) -> RecordBatch {
+fn without(batch: &RecordBatch, column: &str) -> RecordBatch {
     let keep: Vec<usize> = batch
         .schema()
         .fields()
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.name() != STATE_NOTE_COLUMN)
+        .filter(|(_, f)| f.name() != column)
         .map(|(i, _)| i)
         .collect();
     batch.project(&keep).unwrap()
+}
+
+fn without_state_note(batch: &RecordBatch) -> RecordBatch {
+    without(batch, STATE_NOTE_COLUMN)
 }
 
 fn erasures_batch(target: &str) -> RecordBatch {
@@ -91,8 +97,9 @@ fn an_unknown_schema_version_is_refused() {
     let fmt = ParquetFormat::new();
     let nodes = rows_to_batch(&nodes()).unwrap();
     assert!(fmt.scan(&raw("nodes", "2", &nodes), None, None).is_ok());
+    assert!(fmt.scan(&raw("nodes", "3", &nodes), None, None).is_ok());
     let err = fmt
-        .scan(&raw("nodes", "3", &nodes), None, None)
+        .scan(&raw("nodes", "4", &nodes), None, None)
         .unwrap_err();
     assert!(err.to_string().contains("schema_version"), "{err}");
 }
@@ -129,4 +136,37 @@ fn erasure_rows_with_an_unknown_target_never_decode_or_encode() {
     rows[0].target_id = 7;
     rows[0].target_type = "node".to_owned();
     assert!(rows_to_batch(&rows).is_ok());
+}
+
+#[test]
+fn version_2_content_files_read_without_created_by() {
+    let fmt = ParquetFormat::new();
+    let mut versions = versions();
+    versions[0].created_by = Some("alice".into());
+    let v3 = rows_to_batch(&versions).unwrap();
+    let v2 = without(&v3, CREATED_BY_COLUMN);
+    let schema = legacy_schema(&TableKind::Versions, "2").unwrap();
+    assert_eq!(v2.schema().fields(), schema.fields());
+    let read: Vec<VersionRow> =
+        batches_to_rows(&fmt.scan(&raw("versions", "2", &v2), None, None).unwrap()).unwrap();
+    assert!(read.iter().all(|r| r.created_by.is_none()));
+    assert_eq!(read[0].author(), read[0].source.producer);
+    let read: Vec<VersionRow> =
+        batches_to_rows(&fmt.scan(&raw("versions", "3", &v3), None, None).unwrap()).unwrap();
+    assert_eq!(read[0].created_by.as_deref(), Some("alice"));
+    assert_eq!(read[0].author(), "alice");
+    assert!(fmt.scan(&raw("versions", "3", &v2), None, None).is_err());
+    assert!(fmt.scan(&raw("versions", "2", &v3), None, None).is_err());
+
+    let edges = without(&rows_to_batch(&edges()).unwrap(), CREATED_BY_COLUMN);
+    let read: Vec<EdgeRow> =
+        batches_to_rows(&fmt.scan(&raw("edges", "2", &edges), None, None).unwrap()).unwrap();
+    assert!(read.iter().all(|r| r.created_by.is_none()));
+    let mentions = without(&rows_to_batch(&mentions()).unwrap(), CREATED_BY_COLUMN);
+    let read: Vec<MentionRow> = batches_to_rows(
+        &fmt.scan(&raw("mentions", "1", &mentions), None, None)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(read.iter().all(|r| r.created_by.is_none()));
 }

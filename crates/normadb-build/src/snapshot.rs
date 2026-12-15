@@ -2095,6 +2095,7 @@ mod tests {
                 producer_version: None,
             },
             created_tx: tx(t),
+            created_by: None,
         }
     }
     fn vstate(id: u64, t: u64, tier: &str) -> VersionStateRow {
@@ -2329,6 +2330,7 @@ mod tests {
             attrs: BTreeMap::from([("weight".to_owned(), "1".to_owned())]),
             source: provenance(),
             created_tx: tx(t),
+            created_by: None,
         }
     }
     fn estate(id: u64, t: u64) -> EdgeStateRow {
@@ -2360,6 +2362,7 @@ mod tests {
             expected_kind: None,
             source: provenance(),
             created_tx: tx(t),
+            created_by: None,
         }
     }
     fn mstate(id: u64, node: u32, t: u64) -> MentionStateRow {

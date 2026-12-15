@@ -482,6 +482,7 @@ existing items by ID; nodes are always named by URI. A reference is
 | `nodes` | `uri`, `kind`, `scope`, `attrs`, `aliases` |
 | `versions` | `ref`, `node` (URI), `variant`, `title`, `text`, `attrs`, `evidence` (list of `{version, byte_start, byte_len}`), `source`, `void`, `state` |
 | `passages` | `version` (reference), `seq`, `byte_start`, `byte_len`, `vectors` (`{space: [numbers]}`) |
+| `vectors` | `version` (ID of an existing version), `seq`, `space`, `vector` (numbers): a vector for an existing passage in a space where it has none (format 3) |
 | `edges` | `ref`, `kind`, `src` (URI), `dst` (URI) or `dst_mention` (reference), `severity`, `evidence`, `target_span`, `attrs`, `source`, `state` |
 | `mentions` | `ref`, `version` (reference), `byte_start`, `byte_len`, `surface`, `expected_kind`, `source`, `resolution` |
 | `state_changes` | `target` (`{type, id}`), `set`, `expect_tx`, `correction` |
@@ -535,6 +536,18 @@ previous `asserted_at` is known:
 
 A node row for an existing URI MUST match the node's `kind` and `scope`; it
 is then a no-op.
+
+A `vectors` row adds a vector, for example of a new embedding model, to a
+passage of a version committed earlier, without a new version or a new
+review. The version must exist and be neither void, erased nor withdrawn,
+the passage must exist, and the passage must have no vector in that space
+yet: a second vector for one passage and space is rejected with
+`invariant_violation` (K2), so an existing vector is never replaced. The
+vectors of a version created in the same batch are given on its passages.
+
+The committer records the authenticated principal that commits a batch as
+`created_by` of every version, edge and mention it creates; the batch's
+`producer` is free metadata ([05](05-domain-packs.md) §8).
 
 ### 6.3 Reviews
 
@@ -594,8 +607,8 @@ first when it holds entries.
 committed as one write-ahead-log entry by the database's group committer,
 which commits concurrent requests together, and the response carries the
 committed `tx`. The body has the tables of §6.2 as arrays (`nodes`,
-`versions`, `passages`, `edges`, `mentions`, `state_changes`, `reviews`,
-`resolutions`, `redirects`, `erasures`) plus `producer`
+`versions`, `passages`, `vectors`, `edges`, `mentions`, `state_changes`,
+`reviews`, `resolutions`, `redirects`, `erasures`) plus `producer`
 (default: the principal), `producer_version`, `expected_head_tx` and
 `idempotency_key` (`schemas/mutate-request.schema.json`). A version may
 carry its passages inline, `{seq, byte_start, byte_len, vectors}`, each

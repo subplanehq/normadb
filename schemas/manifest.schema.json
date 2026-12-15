@@ -156,6 +156,14 @@
                   "type": "null"
                 }
               ]
+            },
+            "added_vectors": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "description": "Format 3. Inclusive [min, max] of the version IDs of the vectors held for passages of earlier segments; omitted when none."
             }
           },
           "additionalProperties": false,
@@ -425,6 +433,14 @@
                   "type": "null"
                 }
               ]
+            },
+            "added_vectors": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "description": "Format 3. Inclusive [min, max] of the version IDs of the vectors held for passages of earlier segments; omitted when none."
             }
           },
           "additionalProperties": false,
@@ -571,9 +587,10 @@
     "format": {
       "enum": [
         1,
-        2
+        2,
+        3
       ],
-      "description": "Manifest format. Readers accept 1 and 2 and refuse any other value; format 2 adds wal and prev_drop_tx."
+      "description": "Manifest format. Readers accept 1, 2 and 3 and refuse any other value; format 2 adds wal and prev_drop_tx; format 3 adds ids.added_vectors and canonical files of schema version \"3\" (created_by, vectors for passages of earlier segments)."
     },
     "db_id": {
       "type": "string",

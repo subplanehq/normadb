@@ -744,6 +744,7 @@ impl Codec for VersionRow {
         self.source.encode(e);
         e.byte(u8::from(self.void));
         self.created_tx.encode(e);
+        e.opt_sym(self.created_by.as_deref());
     }
     fn decode(d: &mut Dec<'_>) -> Option<Self> {
         Some(Self {
@@ -758,6 +759,7 @@ impl Codec for VersionRow {
             source: Codec::decode(d)?,
             void: d.flag()?,
             created_tx: Codec::decode(d)?,
+            created_by: d.opt_sym()?,
         })
     }
 }
@@ -808,6 +810,7 @@ impl Codec for EdgeRow {
         enc_attrs(e, &self.attrs);
         self.source.encode(e);
         self.created_tx.encode(e);
+        e.opt_sym(self.created_by.as_deref());
     }
     fn decode(d: &mut Dec<'_>) -> Option<Self> {
         Some(Self {
@@ -822,6 +825,7 @@ impl Codec for EdgeRow {
             attrs: dec_attrs(d)?,
             source: Codec::decode(d)?,
             created_tx: Codec::decode(d)?,
+            created_by: d.opt_sym()?,
         })
     }
 }
@@ -869,6 +873,7 @@ impl Codec for MentionRow {
         e.opt_sym(self.expected_kind.as_deref());
         self.source.encode(e);
         self.created_tx.encode(e);
+        e.opt_sym(self.created_by.as_deref());
     }
     fn decode(d: &mut Dec<'_>) -> Option<Self> {
         Some(Self {
@@ -878,6 +883,7 @@ impl Codec for MentionRow {
             expected_kind: d.opt_sym()?,
             source: Codec::decode(d)?,
             created_tx: Codec::decode(d)?,
+            created_by: d.opt_sym()?,
         })
     }
 }

@@ -11,8 +11,8 @@ use crate::error::ErrorDetail;
 use crate::types::{
     AssignedIds, Day, EdgeId, InputAcl, InputEdge, InputErasure, InputMention, InputNode,
     InputPassage, InputRedirect, InputResolution, InputReview, InputSpan, InputState,
-    InputStateChange, InputVersion, NodeId, PackEcho, Source, StatePatchSet, TargetId, TargetType,
-    TimestampUs, Tx, Verdict, VersionId,
+    InputStateChange, InputVector, InputVersion, NodeId, PackEcho, Source, StatePatchSet, TargetId,
+    TargetType, TimestampUs, Tx, Verdict, VersionId,
 };
 
 fn is_false(b: &bool) -> bool {
@@ -469,6 +469,9 @@ pub struct MutateRequest {
     /// Passages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passages: Vec<InputPassage>,
+    /// Vectors for passages of existing versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vectors: Vec<InputVector>,
     /// Edges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<InputEdge>,
@@ -507,6 +510,7 @@ impl MutateRequest {
             + self.versions.len()
             + inline
             + self.passages.len()
+            + self.vectors.len()
             + self.edges.len()
             + self.mentions.len()
             + self.state_changes.len()
@@ -555,6 +559,13 @@ impl MutateRequest {
     #[must_use = "builder methods return the modified value; chain or assign it"]
     pub fn passage(mut self, passage: InputPassage) -> Self {
         self.passages.push(passage);
+        self
+    }
+
+    /// Adds a vector for a passage of an existing version.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn vector(mut self, vector: InputVector) -> Self {
+        self.vectors.push(vector);
         self
     }
 

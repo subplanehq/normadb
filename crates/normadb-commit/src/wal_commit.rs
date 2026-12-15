@@ -529,6 +529,14 @@ impl Group<'_> {
         spans.extend(data.mentions.iter().map(|m| m.span.version_id));
         spans.retain(|v| !own.contains(v));
         let older = self.older_texts(&spans).await?;
+        let existing = crate::context::load_existing_passages(
+            self.store,
+            &self.head.segments,
+            &self.head.wal,
+            Some(&self.rows),
+            &data,
+        )
+        .await?;
         let post0 = self.with_rows(&data);
         let adj0 = self.adj.advanced(&self.tent, &post0, &[&data]);
         let attrs0 = self.attrs.advanced(&self.tent, &post0, &[&data]);
@@ -545,6 +553,7 @@ impl Group<'_> {
             reservation: None,
             segment_id: self.wal_id,
             older_texts: &older,
+            existing: &existing,
             mode,
         })?;
         let trig = if triggers {
@@ -638,6 +647,7 @@ fn entry_of(
             node: range32(&mut data.nodes.iter().map(|n| n.node_id.get())),
             version: range64(&mut data.versions.iter().map(|v| v.version_id.get())),
             edge: range64(&mut data.edges.iter().map(|e| e.edge_id.get())),
+            added_vectors: data.added_vector_range(),
         },
         zone,
         data: CanonicalFileRef {

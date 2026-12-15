@@ -1,5 +1,5 @@
 //! Write-ahead log entries `wal/<wal_id>.parquet` ([`TableKind::Wal`],
-//! `normadb.schema_version = "2"`, spec 02 §5.18).
+//! `normadb.schema_version = "3"`, version `"2"` still read, spec 02 §5.18).
 //!
 //! One file holds every row a group commit adds, across all segment tables,
 //! in the frozen schema of [`wal_schema`]:
@@ -31,7 +31,8 @@
 //! lowercase hex, spans `{version_id, byte_start, byte_len}`, sources the
 //! provenance object of spec 01 §10, and attribute maps JSON objects. The
 //! decoder rejects unknown or missing members and any payload that is not the
-//! exact canonical encoding of the row it decodes to.
+//! exact canonical encoding of the row it decodes to. Version, edge and
+//! mention payloads of schema version 2 files have no `created_by` member.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -58,8 +59,8 @@ use crate::rows::{
     VersionStateRow, WithdrawalRow,
 };
 use crate::schema::{
-    check_erasure_target, check_schema, vector_item_field, wal_schema, SCHEMA_VERSION_KEY,
-    SCHEMA_VERSION_V2,
+    check_erasure_target, check_schema, vector_item_field, wal_schema, CREATED_BY_COLUMN,
+    SCHEMA_VERSION, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V2,
 };
 use crate::table::{validate_space, TableKind, WAL_TABLE};
 
@@ -572,6 +573,8 @@ impl Fields {
 trait WalRecord: Sized {
     const TYPE: WalRecordType;
 
+    const HAS_CREATED_BY: bool = false;
+
     fn entity_id(&self) -> u64;
 
     fn batch_id(&self) -> &str {
@@ -674,6 +677,8 @@ impl WalRecord for NodeStateRow {
 impl WalRecord for VersionRow {
     const TYPE: WalRecordType = WalRecordType::Version;
 
+    const HAS_CREATED_BY: bool = true;
+
     fn entity_id(&self) -> u64 {
         self.version_id.get()
     }
@@ -694,6 +699,7 @@ impl WalRecord for VersionRow {
             .put("source", source_value(&self.source))
             .put("void", self.void)
             .put("created_tx", self.created_tx.get())
+            .put(CREATED_BY_COLUMN, self.created_by.as_deref())
             .into_value())
     }
 
@@ -710,6 +716,7 @@ impl WalRecord for VersionRow {
             source: f.source("source")?,
             void: f.bool("void")?,
             created_tx: f.tx("created_tx")?,
+            created_by: f.opt_string(CREATED_BY_COLUMN)?,
         })
     }
 }
@@ -834,6 +841,8 @@ impl WalRecord for PassageRow {
 impl WalRecord for EdgeRow {
     const TYPE: WalRecordType = WalRecordType::Edge;
 
+    const HAS_CREATED_BY: bool = true;
+
     fn entity_id(&self) -> u64 {
         self.edge_id.get()
     }
@@ -851,6 +860,7 @@ impl WalRecord for EdgeRow {
             .put("attrs", attrs_value(&self.attrs))
             .put("source", source_value(&self.source))
             .put("created_tx", self.created_tx.get())
+            .put(CREATED_BY_COLUMN, self.created_by.as_deref())
             .into_value())
     }
 
@@ -867,6 +877,7 @@ impl WalRecord for EdgeRow {
             attrs: f.attrs("attrs")?,
             source: f.source("source")?,
             created_tx: f.tx("created_tx")?,
+            created_by: f.opt_string(CREATED_BY_COLUMN)?,
         })
     }
 }
@@ -927,6 +938,8 @@ impl WalRecord for EdgeStateRow {
 impl WalRecord for MentionRow {
     const TYPE: WalRecordType = WalRecordType::Mention;
 
+    const HAS_CREATED_BY: bool = true;
+
     fn entity_id(&self) -> u64 {
         self.mention_id.get()
     }
@@ -939,6 +952,7 @@ impl WalRecord for MentionRow {
             .put("expected_kind", self.expected_kind.as_deref())
             .put("source", source_value(&self.source))
             .put("created_tx", self.created_tx.get())
+            .put(CREATED_BY_COLUMN, self.created_by.as_deref())
             .into_value())
     }
 
@@ -950,6 +964,7 @@ impl WalRecord for MentionRow {
             expected_kind: f.opt_string("expected_kind")?,
             source: f.source("source")?,
             created_tx: f.tx("created_tx")?,
+            created_by: f.opt_string(CREATED_BY_COLUMN)?,
         })
     }
 }
@@ -1078,7 +1093,7 @@ impl WalRecord for ErasureRow {
     }
 
     fn payload(&self) -> Result<Value> {
-        check_erasure_target(SCHEMA_VERSION_V2, &self.target_type)
+        check_erasure_target(SCHEMA_VERSION, &self.target_type)
             .map_err(|e| CanonicalError::invalid(e.to_string()))?;
         Ok(Obj::default()
             .put("target_type", self.target_type.as_str())
@@ -1091,7 +1106,7 @@ impl WalRecord for ErasureRow {
 
     fn from_payload(f: &mut Fields, _: Option<String>) -> Result<Self> {
         let target_type = f.string("target_type")?;
-        check_erasure_target(SCHEMA_VERSION_V2, &target_type)?;
+        check_erasure_target(SCHEMA_VERSION, &target_type)?;
         Ok(Self {
             target_type,
             target_id: f.u64("target_id")?,
@@ -1252,7 +1267,7 @@ impl Encoder {
 }
 
 /// Encodes one WAL entry as a canonical Parquet file (`normadb.table =
-/// "wal"`, `normadb.schema_version = "2"`, the `normadb.segment_id` of
+/// "wal"`, `normadb.schema_version = "3"`, the `normadb.segment_id` of
 /// `wal_id` and the `normadb.db_id` of `db_id`), in the profile of spec 02
 /// §8. Every row's `tx` column holds `tx`. The same input always gives the
 /// same bytes.
@@ -1339,7 +1354,9 @@ fn dict_values<'a>(keys: &'a DictionaryArray<Int8Type>, what: &str) -> Result<&'
         .ok_or_else(|| corrupt(format!("{what}: dictionary values are not strings")))
 }
 
-fn check_key_values(kv: &BTreeMap<String, String>) -> Result<()> {
+/// Checks the key-value metadata of a WAL file; returns whether it is a
+/// schema version 2 file, whose payloads lack `created_by`.
+fn check_key_values(kv: &BTreeMap<String, String>) -> Result<bool> {
     let get = |k: &str| {
         kv.get(k)
             .map(String::as_str)
@@ -1350,15 +1367,15 @@ fn check_key_values(kv: &BTreeMap<String, String>) -> Result<()> {
         return Err(corrupt(format!("normadb.table is {table:?}, not \"wal\"")));
     }
     let version = get(SCHEMA_VERSION_KEY)?;
-    if version != SCHEMA_VERSION_V2 {
+    if version != SCHEMA_VERSION && version != SCHEMA_VERSION_V2 {
         return Err(corrupt(format!(
-            "{SCHEMA_VERSION_KEY} is {version:?}, not {SCHEMA_VERSION_V2:?}"
+            "{SCHEMA_VERSION_KEY} is {version:?}, not {SCHEMA_VERSION:?} or {SCHEMA_VERSION_V2:?}"
         )));
     }
     SegmentId::from_hex(get("normadb.segment_id")?)
         .map_err(|e| corrupt(format!("normadb.segment_id: {e}")))?;
     DbId::parse(get("normadb.db_id")?).map_err(|e| corrupt(format!("normadb.db_id: {e}")))?;
-    Ok(())
+    Ok(version == SCHEMA_VERSION_V2)
 }
 
 fn decode_record<R: WalRecord>(
@@ -1366,6 +1383,7 @@ fn decode_record<R: WalRecord>(
     text: Option<String>,
     entity_id: u64,
     batch_id: &str,
+    v2: bool,
 ) -> Result<R> {
     let what = R::TYPE.as_str();
     let has_text = text.is_some();
@@ -1376,6 +1394,16 @@ fn decode_record<R: WalRecord>(
         )));
     }
     let mut f = Fields::parse(payload, what)?;
+    let legacy = v2 && R::HAS_CREATED_BY;
+    if legacy
+        && f.map
+            .insert(CREATED_BY_COLUMN.to_owned(), Value::Null)
+            .is_some()
+    {
+        return Err(corrupt(format!(
+            "{what}: unknown field `{CREATED_BY_COLUMN}`"
+        )));
+    }
     let row = R::from_payload(&mut f, text)?;
     f.finish()?;
     if row.entity_id() != entity_id {
@@ -1389,7 +1417,12 @@ fn decode_record<R: WalRecord>(
             "{what}: batch_id column does not match the payload"
         )));
     }
-    let canonical = row.payload().map_err(|e| corrupt(e.to_string()))?;
+    let mut canonical = row.payload().map_err(|e| corrupt(e.to_string()))?;
+    if legacy {
+        if let Value::Object(m) = &mut canonical {
+            m.remove(CREATED_BY_COLUMN);
+        }
+    }
     if jcs(&canonical)? != payload {
         return Err(corrupt(format!(
             "{what}: payload is not the canonical encoding of its row"
@@ -1485,7 +1518,12 @@ impl Cursor {
     }
 }
 
-fn decode_batch(batch: &RecordBatch, cur: &mut Cursor, out: &mut WalTables) -> Result<()> {
+fn decode_batch(
+    batch: &RecordBatch,
+    cur: &mut Cursor,
+    out: &mut WalTables,
+    v2: bool,
+) -> Result<()> {
     let seq = column::<UInt32Array>(batch, "wal_seq")?;
     let txs = column::<UInt64Array>(batch, "tx")?;
     let batch_ids = column::<StringArray>(batch, "batch_id")?;
@@ -1525,13 +1563,15 @@ fn decode_batch(batch: &RecordBatch, cur: &mut Cursor, out: &mut WalTables) -> R
         let b = batch_ids.value(i);
         let text = texts.is_valid(i).then(|| texts.value(i).to_owned());
         match t {
-            WalRecordType::Node => out.nodes.push(decode_record(p, text, e, b)?),
-            WalRecordType::UriAlias => out.uri_aliases.push(decode_record(p, text, e, b)?),
-            WalRecordType::NodeState => out.node_state.push(decode_record(p, text, e, b)?),
-            WalRecordType::Version => out.versions.push(decode_record(p, text, e, b)?),
-            WalRecordType::TextBlock => out.text_blocks.push(decode_record(p, text, e, b)?),
-            WalRecordType::VersionState => out.version_state.push(decode_record(p, text, e, b)?),
-            WalRecordType::Passage => out.passages.push(decode_record(p, text, e, b)?),
+            WalRecordType::Node => out.nodes.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::UriAlias => out.uri_aliases.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::NodeState => out.node_state.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Version => out.versions.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::TextBlock => out.text_blocks.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::VersionState => {
+                out.version_state.push(decode_record(p, text, e, b, v2)?);
+            }
+            WalRecordType::Passage => out.passages.push(decode_record(p, text, e, b, v2)?),
             WalRecordType::Vector => {
                 if text.is_some() {
                     return Err(corrupt(format!("row {i} (vector): text is set")));
@@ -1550,14 +1590,16 @@ fn decode_batch(batch: &RecordBatch, cur: &mut Cursor, out: &mut WalTables) -> R
                 }
                 rows.push(row);
             }
-            WalRecordType::Edge => out.edges.push(decode_record(p, text, e, b)?),
-            WalRecordType::EdgeState => out.edge_state.push(decode_record(p, text, e, b)?),
-            WalRecordType::Mention => out.mentions.push(decode_record(p, text, e, b)?),
-            WalRecordType::MentionState => out.mention_state.push(decode_record(p, text, e, b)?),
-            WalRecordType::Review => out.reviews.push(decode_record(p, text, e, b)?),
-            WalRecordType::AclSet => out.acl_sets.push(decode_record(p, text, e, b)?),
-            WalRecordType::Erasure => out.erasures.push(decode_record(p, text, e, b)?),
-            WalRecordType::Withdrawal => out.withdrawals.push(decode_record(p, text, e, b)?),
+            WalRecordType::Edge => out.edges.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::EdgeState => out.edge_state.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Mention => out.mentions.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::MentionState => {
+                out.mention_state.push(decode_record(p, text, e, b, v2)?);
+            }
+            WalRecordType::Review => out.reviews.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::AclSet => out.acl_sets.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Erasure => out.erasures.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Withdrawal => out.withdrawals.push(decode_record(p, text, e, b, v2)?),
         }
     }
     Ok(())
@@ -1568,7 +1610,7 @@ fn decode_batch(batch: &RecordBatch, cur: &mut Cursor, out: &mut WalTables) -> R
 /// # Errors
 ///
 /// [`CanonicalError::Corrupt`] if the file is not a `wal` table of schema
-/// version 2, its schema is not [`wal_schema`], `wal_seq` is not `0..N`, the
+/// version 2 or 3, its schema is not [`wal_schema`], `wal_seq` is not `0..N`, the
 /// rows carry different or zero `tx` values or are out of canonical table
 /// order, a `record_type` is unknown, a column is set or null against its
 /// record type, a vector component is not finite, or a payload is not JSON,
@@ -1577,7 +1619,7 @@ fn decode_batch(batch: &RecordBatch, cur: &mut Cursor, out: &mut WalTables) -> R
 pub fn decode_wal_parquet(bytes: impl Into<Bytes>) -> Result<WalTables> {
     let bytes: Bytes = bytes.into();
     let format = ParquetFormat::new();
-    check_key_values(&format.read_key_values(&bytes)?)?;
+    let v2 = check_key_values(&format.read_key_values(&bytes)?)?;
     let schema = format.read_schema(&bytes)?;
     check_schema(&TableKind::Wal, &schema).map_err(|e| corrupt(e.to_string()))?;
     let mut out = WalTables::default();
@@ -1587,7 +1629,7 @@ pub fn decode_wal_parquet(bytes: impl Into<Bytes>) -> Result<WalTables> {
         last: None,
     };
     for batch in format.scan(&bytes, None, None)? {
-        decode_batch(&batch, &mut cur, &mut out)?;
+        decode_batch(&batch, &mut cur, &mut out, v2)?;
     }
     Ok(out)
 }
@@ -1724,6 +1766,7 @@ mod tests {
                     source: source(true),
                     void: false,
                     created_tx: tx(7),
+                    created_by: None,
                 },
                 VersionRow {
                     version_id: VersionId::MAX,
@@ -1737,6 +1780,7 @@ mod tests {
                     source: source(false),
                     void: true,
                     created_tx: tx(7),
+                    created_by: None,
                 },
             ],
             text_blocks: vec![
@@ -1809,6 +1853,7 @@ mod tests {
                     attrs: attrs(&[("w", "1")]),
                     source: source(true),
                     created_tx: tx(7),
+                    created_by: None,
                 },
                 EdgeRow {
                     edge_id: EdgeId::MAX,
@@ -1822,6 +1867,7 @@ mod tests {
                     attrs: Attrs::new(),
                     source: source(false),
                     created_tx: tx(7),
+                    created_by: None,
                 },
             ],
             edge_state: vec![EdgeStateRow {
@@ -1846,6 +1892,7 @@ mod tests {
                 expected_kind: Some("place".into()),
                 source: source(false),
                 created_tx: tx(7),
+                created_by: None,
             }],
             mention_state: vec![
                 MentionStateRow {
@@ -2127,11 +2174,11 @@ mod tests {
     }
 
     #[test]
-    fn metadata_marks_a_v2_wal_file() {
+    fn metadata_marks_a_v3_wal_file() {
         let bytes = Bytes::from(encode(&sample()));
         let kv = ParquetFormat::new().read_key_values(&bytes).unwrap();
         assert_eq!(kv["normadb.table"], "wal");
-        assert_eq!(kv["normadb.schema_version"], "2");
+        assert_eq!(kv["normadb.schema_version"], "3");
         assert_eq!(kv["normadb.segment_id"], "00000000000000a1");
         assert_eq!(kv["normadb.db_id"], db().to_string());
         let schema = ParquetFormat::new().read_schema(&bytes).unwrap();
@@ -2508,7 +2555,10 @@ mod tests {
     }
 
     fn raw_file(kv: &[(&str, &str)]) -> Bytes {
-        let batch = batch_of(&encode(&sample()));
+        raw_batch_file(&batch_of(&encode(&sample())), kv)
+    }
+
+    fn raw_batch_file(batch: &RecordBatch, kv: &[(&str, &str)]) -> Bytes {
         let props = WriterProperties::builder()
             .set_key_value_metadata(Some(
                 kv.iter()
@@ -2518,7 +2568,7 @@ mod tests {
             .build();
         let mut out = Vec::new();
         let mut w = ArrowWriter::try_new(&mut out, wal_schema(), Some(props)).unwrap();
-        w.write(&batch).unwrap();
+        w.write(batch).unwrap();
         w.close().unwrap();
         Bytes::from(out)
     }
@@ -2529,28 +2579,28 @@ mod tests {
         let dbs = db().to_string();
         let good = raw_file(&[
             ("normadb.table", "wal"),
-            ("normadb.schema_version", "2"),
+            ("normadb.schema_version", "3"),
             ("normadb.segment_id", seg),
             ("normadb.db_id", &dbs),
         ]);
         assert_same(&sample(), &decode_wal_parquet(good).unwrap());
 
-        let v3 = raw_file(&[
+        let v4 = raw_file(&[
             ("normadb.table", "wal"),
-            ("normadb.schema_version", "3"),
+            ("normadb.schema_version", "4"),
             ("normadb.segment_id", seg),
             ("normadb.db_id", &dbs),
         ]);
         assert!(matches!(
-            ParquetFormat::new().scan(&v3, None, None),
+            ParquetFormat::new().scan(&v4, None, None),
             Err(CanonicalError::Corrupt(_))
         ));
         assert!(matches!(
-            ParquetFormat::load_metadata(&v3),
+            ParquetFormat::load_metadata(&v4),
             Err(CanonicalError::Corrupt(_))
         ));
         assert!(matches!(
-            decode_wal_parquet(v3),
+            decode_wal_parquet(v4),
             Err(CanonicalError::Corrupt(_))
         ));
 
@@ -2561,24 +2611,76 @@ mod tests {
             ("normadb.db_id", &dbs),
         ]);
         assert!(ParquetFormat::new().scan(&v1, None, None).is_ok());
-        assert_corrupt(v1, "not \"2\"");
+        assert_corrupt(v1, "not \"3\"");
 
         let nodes = raw_file(&[
             ("normadb.table", "nodes"),
-            ("normadb.schema_version", "2"),
+            ("normadb.schema_version", "3"),
             ("normadb.segment_id", seg),
             ("normadb.db_id", &dbs),
         ]);
         assert_corrupt(nodes, "normadb.table");
-        let missing = raw_file(&[("normadb.table", "wal"), ("normadb.schema_version", "2")]);
+        let missing = raw_file(&[("normadb.table", "wal"), ("normadb.schema_version", "3")]);
         assert_corrupt(missing, "normadb.segment_id");
         let bad_seg = raw_file(&[
             ("normadb.table", "wal"),
-            ("normadb.schema_version", "2"),
+            ("normadb.schema_version", "3"),
             ("normadb.segment_id", "0000000000000000"),
             ("normadb.db_id", &dbs),
         ]);
         assert_corrupt(bad_seg, "segment_id");
         assert!(decode_wal_parquet(Bytes::from_static(b"PAR1 not parquet")).is_err());
+    }
+
+    fn without_created_by(payload: &str) -> String {
+        let Some(start) = payload.find("\"created_by\":") else {
+            return payload.to_owned();
+        };
+        let len = payload[start..].find(',').unwrap() + 1;
+        let mut out = payload.to_owned();
+        out.replace_range(start..start + len, "");
+        out
+    }
+
+    #[test]
+    fn reads_a_v2_file_whose_payloads_lack_created_by() {
+        let mut t = sample();
+        t.versions[0].created_by = Some("alice".into());
+        t.edges[0].created_by = Some("bob".into());
+        let v3 = batch_of(&encode(&t));
+        let mut cols = v3.columns().to_vec();
+        let payloads: Vec<Option<String>> = strings(&cols[5])
+            .into_iter()
+            .map(|p| p.map(|p| without_created_by(&p)))
+            .collect();
+        cols[5] = Arc::new(StringArray::from(payloads));
+        let v2 = RecordBatch::try_new(wal_schema(), cols).unwrap();
+        let dbs = db().to_string();
+        let kv = |version| {
+            [
+                ("normadb.table", "wal"),
+                ("normadb.schema_version", version),
+                ("normadb.segment_id", "00000000000000a1"),
+                ("normadb.db_id", dbs.as_str()),
+            ]
+        };
+        let mut legacy = t.clone();
+        legacy.versions[0].created_by = None;
+        legacy.edges[0].created_by = None;
+        let back = decode_wal_parquet(raw_batch_file(&v2, &kv("2"))).unwrap();
+        assert_same(&legacy, &back);
+        assert!(back.versions.iter().all(|r| r.created_by.is_none()));
+        assert!(matches!(
+            decode_wal_parquet(raw_batch_file(&v2, &kv("3"))),
+            Err(CanonicalError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_wal_parquet(raw_batch_file(&v3, &kv("2"))),
+            Err(CanonicalError::Corrupt(_))
+        ));
+        assert_same(
+            &t,
+            &decode_wal_parquet(raw_batch_file(&v3, &kv("3"))).unwrap(),
+        );
     }
 }

@@ -70,7 +70,7 @@ pub use layered::LayeredMap;
 pub use resolution::SupersessionPolicy;
 pub use segment::{
     build_all_sidecars, build_all_sidecars_streamed, build_all_sidecars_with,
-    check_segment_passages, load_segment_data, load_version_texts,
+    check_segment_passages, load_passage_keys, load_segment_data, load_version_texts,
     rebuild_segment_sidecars_from_canonical, sort_segment_data, write_canonical_table_streamed,
     write_canonical_tables_streamed, write_segment_to_store, write_segment_to_store_streamed,
     BuiltSidecars, ContextSource, EmptyContext, IndexedEdge, KeyVersion, LoadScope, NodeMeta,
@@ -81,8 +81,8 @@ pub use snapshot::{CompactSnapshot, DatabaseSnapshot, Snapshot};
 pub use staging::{
     BatchMetadata, InputAcl, InputEdge, InputEdgeState, InputErasure, InputMention,
     InputMentionResolution, InputNode, InputPassage, InputRedirect, InputResolution, InputReview,
-    InputSpan, InputState, InputStateChange, InputStatePatchSet, InputTable, InputVersion, ItemRef,
-    StagedBatch, TargetId, TargetRef, UploadFormat,
+    InputSpan, InputState, InputStateChange, InputStatePatchSet, InputTable, InputVector,
+    InputVersion, ItemRef, StagedBatch, TargetId, TargetRef, UploadFormat,
 };
 pub use view::{ids_of, row_of, slice_of, state_of, SnapshotView, ViewIter};
 

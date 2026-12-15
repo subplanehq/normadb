@@ -64,7 +64,7 @@ use crate::format::{
 };
 use crate::schema::{
     check_erasure_target, check_fields, check_schema, check_schema_version, check_versioned_schema,
-    legacy_v1_schema, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V1, TEXT_COLUMN, VECTOR_COLUMN,
+    legacy_schemas, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V1, TEXT_COLUMN, VECTOR_COLUMN,
 };
 
 /// The key-value metadata key naming a file's canonical table.
@@ -111,12 +111,13 @@ fn file_table(md: &ParquetMetaData) -> Option<TableKind> {
 
 /// Rejects a file whose declared table and schema version disagree with
 /// its columns: a version 1 `version_state` or `edge_state` file has no
-/// `state_note`, a version 2 file has it.
+/// `state_note`, a version 1 or 2 `versions`, `edges` or `mentions` file has
+/// no `created_by`, and later files have them.
 fn check_file_shape(md: &ParquetMetaData, schema: &Schema) -> Result<()> {
     let (Some(table), Some(version)) = (file_table(md), key_value(md, SCHEMA_VERSION_KEY)) else {
         return Ok(());
     };
-    if legacy_v1_schema(&table).is_none() {
+    if legacy_schemas(&table).is_empty() {
         return Ok(());
     }
     check_versioned_schema(&table, version, schema)

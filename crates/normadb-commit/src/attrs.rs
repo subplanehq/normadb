@@ -365,6 +365,7 @@ mod tests {
                 producer_version: None,
             },
             created_tx: tx(t),
+            created_by: None,
         }
     }
 

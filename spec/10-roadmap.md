@@ -236,11 +236,11 @@ normadb/
 Every format change of the system-of-record work and of Atlas W9 lands in
 one v2 format window (D43).
 
-| Artifact | Version field | v0.1 value | Written now (v2 window) | Read now |
+| Artifact | Version field | v0.1 value | Written now | Read now |
 |---|---|---|---|---|
 | Database | `_normadb.json` `format` | 1 | 1 | 1 |
-| Manifest | `format` | 1 | 2 (adds `wal[]` and `prev_drop_tx`) | 1, 2 |
-| Canonical schemas | `normadb.schema_version` | `"1"` | `"2"` (adds `state_note`, the `wal` table and the `node` and `node_attrs` erasure targets) | `"1"`, `"2"` |
+| Manifest | `format` | 1 | 3 (2 adds `wal[]` and `prev_drop_tx`; 3 adds `ids.added_vectors` over schema `"3"` files) | 1, 2, 3 |
+| Canonical schemas | `normadb.schema_version` | `"1"` | `"3"` (`"2"` adds `state_note`, the `wal` table and the `node` and `node_attrs` erasure targets; `"3"` adds `created_by` on `versions`, `edges` and `mentions`, and vectors for passages of older segments) | `"1"`, `"2"`, `"3"` |
 | Sidecar container | `container_version` | 1 | 1 | 1 |
 | Each sidecar kind | `kind_version` | 1 | 1 for every kind, checked per kind; kind code `DeltaPatch = 10` (`wal/<id>.patch.nrmx`) joins kinds 1 to 9 | 1 per kind |
 | Drafts and deletion marker | `drafts/<id>.json`, `_deleting.json` `format` | — | 1 | 1 |
@@ -248,6 +248,9 @@ one v2 format window (D43).
 | HTTP API | URL prefix | `/v1` | `/v1` | `/v1` |
 
 A reader MUST refuse a version it does not know, and a kind version is
-checked against the versions accepted for its own kind. Format 1 manifests
-and schema `"1"` files stay readable without migration; every later format
-change ships with a compaction-time migration.
+checked against the versions accepted for its own kind. Format 1 and 2
+manifests and schema `"1"` and `"2"` files stay readable without migration;
+every later format change ships with a compaction-time migration. Format 3
+(the committing principal and vectors added to existing passages) is the
+only change beyond the v2 window; a format 2 reader refuses a format 3
+manifest and schema `"3"` files.

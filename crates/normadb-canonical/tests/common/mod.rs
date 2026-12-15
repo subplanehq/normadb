@@ -176,6 +176,7 @@ pub fn versions() -> Vec<VersionRow> {
             source: full_source(),
             void: false,
             created_tx: tx(5),
+            created_by: None,
         },
         VersionRow {
             version_id: vid(u64::MAX),
@@ -189,6 +190,7 @@ pub fn versions() -> Vec<VersionRow> {
             source: min_source(),
             void: false,
             created_tx: tx(6),
+            created_by: None,
         },
         VersionRow {
             version_id: vid(12),
@@ -202,6 +204,7 @@ pub fn versions() -> Vec<VersionRow> {
             source: min_source(),
             void: true,
             created_tx: tx(7),
+            created_by: None,
         },
     ]
 }
@@ -325,6 +328,7 @@ pub fn edges() -> Vec<EdgeRow> {
             attrs: attrs(&[("article", "5")]),
             source: full_source(),
             created_tx: tx(3),
+            created_by: None,
         },
         EdgeRow {
             edge_id: EdgeId::new(2).unwrap(),
@@ -338,6 +342,7 @@ pub fn edges() -> Vec<EdgeRow> {
             attrs: attrs(&[]),
             source: min_source(),
             created_tx: tx(4),
+            created_by: None,
         },
     ]
 }
@@ -351,6 +356,7 @@ pub fn mentions() -> Vec<MentionRow> {
             expected_kind: Some("law".into()),
             source: full_source(),
             created_tx: tx(3),
+            created_by: None,
         },
         MentionRow {
             mention_id: MentionId::new(78).unwrap(),
@@ -359,6 +365,7 @@ pub fn mentions() -> Vec<MentionRow> {
             expected_kind: None,
             source: min_source(),
             created_tx: tx(4),
+            created_by: None,
         },
     ]
 }

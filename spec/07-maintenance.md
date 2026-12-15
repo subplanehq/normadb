@@ -94,7 +94,10 @@ A compaction commit is **logically neutral**: for any read context
 `(T, D, A, labels, L)`, the eligible rows before and after are identical.
 Approximate vector search may return different candidates afterwards, and
 lexical scores may change because physically removed rows leave the
-statistics ([09](09-determinism.md) §8).
+statistics ([09](09-determinism.md) §8). Vectors added to passages of older
+segments ([02](02-storage.md) §5.8) are canonical from their commit but
+searchable only once a compaction merges them with the segment holding
+their passage; such a compaction may therefore add vector candidates.
 
 ### 2.3 What compaction may remove
 

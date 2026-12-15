@@ -45,7 +45,7 @@
         "text": "usual initial dose"
       }
     },
-    "result_sha256": "18ebb2b03f7a1389e8473df87b0b64fa5028fdebec5c0ea390b0e4430cb43cdc",
+    "result_sha256": "290f8f0366fe1c8d4bec11d868be32e6730398d224300589f65432fe13fee68c",
     "tx": 10,
     "used_bytes": 382
   },
@@ -101,7 +101,7 @@
         "text": "INR dosing warfarin"
       }
     },
-    "result_sha256": "2602f66c16a18e48be0689b03288f168269dcdfbffae09eea71e57868e77938e",
+    "result_sha256": "26460f1660a6fd7af6e27427fcaff83d05d488a9d61096bdf43af4644e10d0f8",
     "tx": 10,
     "used_bytes": 408
   },
@@ -285,7 +285,7 @@
         "top_k": 10
       }
     },
-    "result_sha256": "ba0fd1138ad717e85c7d7632cb3b0af14c38c9b4ae518d1648cde0c05c1901b6",
+    "result_sha256": "f85d9791fe35f9239d1b96b75a354df9ebc4cec4109c0dc83a3b39f4e31d761e",
     "tx": 10,
     "used_bytes": 1191
   },
@@ -418,7 +418,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "3a0468fc141d0ab30be1d15ca87aef0b2ff1779e577ea9c4ada768f455868325",
+    "result_sha256": "c04da67f90f5ff0389cac5cf3fa68e200a774b5110f86a15bc131eed0aba1983",
     "tx": 10,
     "used_bytes": 706
   },
@@ -479,7 +479,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "d592f7b260c5df19fb22646e9dd941f8454d22869455cc162def3907a1122534",
+    "result_sha256": "af76e767b186629217783f1ee325da6d93f65559148b5c4aac5bcd1faacc49f1",
     "tx": 10,
     "used_bytes": 215
   },
@@ -1456,7 +1456,7 @@
         }
       }
     },
-    "result_sha256": "ccfbc9902055f9acb44e47a757fc2d8e48f4ad1a4f9cef32bb322a4addd55ac0",
+    "result_sha256": "fb64cd7f40145336235d6af40b127efa79232fa3b08f3a7941e7f1759a1b6b4d",
     "tx": 10,
     "used_bytes": 1314
   },
@@ -1641,7 +1641,7 @@
         "top_k": 10
       }
     },
-    "result_sha256": "4095508713cad0e4a73a8c8f8b437e112bb7c51c613ebeb433d7ec9290ee8e0f",
+    "result_sha256": "32989daea064022f99a394d09202ee26d51dad6353071229e113fb171fa4e8f2",
     "tx": 10,
     "used_bytes": 1266
   },
@@ -1687,7 +1687,7 @@
         "text": "NCT00000002 catheter"
       }
     },
-    "result_sha256": "7648adef8d79e7f6f1e470534ab9ba2238b8badb6fdb0333b29e393c396d15bd",
+    "result_sha256": "4c61a1c658a2d4c722bceda087fd77b6a1f9573ad2cf2c7e22ab6f650cd32438",
     "tx": 10,
     "used_bytes": 135
   },
@@ -2543,7 +2543,7 @@
         "vector_mode": "exact"
       }
     },
-    "result_sha256": "7ba762eecfbf0b76151be9832fbd8499206fc8e18b619e07cf4314579dd7e324",
+    "result_sha256": "a41562c9912b6db99f48952e7169ff75c614a5998c1ccef3932faf58b94f6610",
     "tx": 10,
     "used_bytes": 491
   },
@@ -2600,7 +2600,7 @@
         "text": "dosing genotype"
       }
     },
-    "result_sha256": "31df80a0f179db1e39d2b4dd2521809d4f872784d7bcdd2fd3e60325ce26788e",
+    "result_sha256": "526e75eaab2379278793ed03aff69bc277cf4c73177a17b11d5cde515645e50b",
     "tx": 10,
     "used_bytes": 408
   },
@@ -2776,7 +2776,7 @@
         "text": "harassment claim settlement employer"
       }
     },
-    "result_sha256": "712fe8c796ea9d3fe8eb31e45a6fbc52f244e6bfedb3027c4e546bf79f45a11d",
+    "result_sha256": "c4016d651c044e4c7a545e5e061527252aef433cc8d4732d9dc8aecf4739f57c",
     "tx": 12,
     "used_bytes": 1634
   },
@@ -2954,7 +2954,7 @@
         "text": "harassment claim settlement employer"
       }
     },
-    "result_sha256": "cba8ab60388abf62a49a85af76cce929befa9a5b1e5228d03dc723b36a275705",
+    "result_sha256": "7932831ef19f428d0343b529c6d646a86010e8ea46280f80af06521a2a2ac9b6",
     "tx": 12,
     "used_bytes": 1560
   },
@@ -3013,7 +3013,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "1a66dcdaab8387d4ad470c5e93cac98ac427a904cc6e90a7638b367f8d55c2e9",
+    "result_sha256": "16ed3b166bd3eb96b3a4716341a6da4fcd34a2643ed19cd5c5ecfcf94acd4494",
     "tx": 12,
     "used_bytes": 399
   },
@@ -3056,7 +3056,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "ce3b4762ac1b270bc488b7885be9b680db74597dd52dd398fe6dacb29725af1c",
+    "result_sha256": "6560d5c42aa4f419859d88e835ca1a7feaeb84aca8184c1d9ff963e85b90c70a",
     "tx": 12,
     "used_bytes": 322
   },
@@ -3114,7 +3114,7 @@
         "text": "disparate impact unlawful employment practice"
       }
     },
-    "result_sha256": "d9e523eeac0d8049063ba1c11a963bbf4ed5af011bfae768ef0750c99f72e0a7",
+    "result_sha256": "e0e1faea02c04a07ae8102f476442b6cf3dafb4ced204d6d6b6db6d055e0c8f4",
     "tx": 12,
     "used_bytes": 1181
   },
@@ -3164,7 +3164,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "1b8369fc36f2fe6eebdec122554517b7c9ec763823a41089dc03ac3c963a489d",
+    "result_sha256": "5c469a68d947c801dd585e60cb16455a01d44af71257fd52c800eef9f873f9f7",
     "tx": 12,
     "used_bytes": 445
   },
@@ -3212,7 +3212,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "e66e15845db00d88ff900aaf7ab37cf7fd20112b6078ebc0a54c82160107f943",
+    "result_sha256": "88101770e0984db93c5215097f00fe629fb94eeb0e3aaf5c6fd733b1473e2515",
     "tx": 12,
     "used_bytes": 341
   },
@@ -3270,7 +3270,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "f962c96f5af4d5745cb76278c49b7d9852312e1d0cc722133faa2c8b1558f66e",
+    "result_sha256": "3ec399a7b4227e910178bd803c3ebe2fcab5da619a74ba19bf0140b0549f424d",
     "tx": 12,
     "used_bytes": 160
   },
@@ -3330,7 +3330,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "97951f7b587c49a3c37571f835dd26d9f58e8fbd7ee5a41749607ef6b87a7f85",
+    "result_sha256": "554a50ea1b9ebf9f604b1e222700e10577b0243810766bb4be56107dbe30d42f",
     "tx": 12,
     "used_bytes": 1181
   },
@@ -3382,7 +3382,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "4d5b9700d1e3860974bb57f9fbe8774fb15d2b3f210212eeffa5585ff6ff24e4",
+    "result_sha256": "22356319ab885d8eddb4d75d9e55e4f5cb70cab2ea4a504273b2b268165f0ba2",
     "tx": 12,
     "used_bytes": 462
   },
@@ -3532,7 +3532,7 @@
         "text": "harassment claim employer exemption"
       }
     },
-    "result_sha256": "76e59c26fdf8a84262f1f6ac78d30a9f1777c8e9132e87ca683f5b9a663537c1",
+    "result_sha256": "aeb5ac2240bb776d3b1ee7478631a1f1ba730199d558010a7995d27985722692",
     "tx": 12,
     "used_bytes": 1282
   },
@@ -3621,7 +3621,7 @@
         "text": "harassment employer"
       }
     },
-    "result_sha256": "2a8678a1d07ed38d266fdaa30ff974d90eb31877783c368efb5b5fc5c4e6705c",
+    "result_sha256": "678e9f6530c7d77f05d232e96f06e255b3539268f45b5b75d657895af2671daa",
     "tx": 12,
     "used_bytes": 550
   },
@@ -3664,7 +3664,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "b639440736aafb34dd89fae910f0588c67153bb0adcb5890891f0f3305115678",
+    "result_sha256": "9bc7e37f1f0d0ea5ed73456bd39c73ab5fab730878301856f75bd07c66df5b06",
     "tx": 12,
     "used_bytes": 228
   },
@@ -4878,7 +4878,7 @@
         }
       }
     },
-    "result_sha256": "07de61c8c6f98eeb747f99ad7e3bd04d9e34676ca05687fecd9786afdd693fad",
+    "result_sha256": "709e724822b445cb0c04b620cb4059f94202004ec1c6d4b7fbb7c9d112a6280f",
     "tx": 12,
     "used_bytes": 3848
   },
@@ -5043,7 +5043,7 @@
         "text": "42 U.S.C. § 2000e-2(a)"
       }
     },
-    "result_sha256": "516691b5060b6265fb065b24309b49856b8c9a468251983aa7f682729093b2bc",
+    "result_sha256": "db88be7d04acd57ecbcf017d98baccd8058cad8800cbc70bd3e65ddf5384f726",
     "tx": 12,
     "used_bytes": 1957
   },
@@ -5097,7 +5097,7 @@
         "text": "harassment unlawful employment practice"
       }
     },
-    "result_sha256": "eb8ccba3eeaa402cf1de157af63626a83fc17c36d58d9db7ca2edc5d5dbd7c9c",
+    "result_sha256": "eda4f26b85397fbdfd0201b929c2080e321c1ea5a4019c0d960e6d9da81a5083",
     "tx": 12,
     "used_bytes": 353
   },
@@ -5144,7 +5144,7 @@
         "passages_per_version": 3
       }
     },
-    "result_sha256": "8f3bc27f22673b12c1579fbe96bb6a8b828e118dfde4315cf8c72fdb3565a20f",
+    "result_sha256": "d3597e96a29a01d2bd6e9b5f16995a304ab04222b134c260b47f6aaccadb4617",
     "tx": 12,
     "used_bytes": 2100
   },
@@ -5201,7 +5201,7 @@
       },
       "tx": 4
     },
-    "result_sha256": "4a7a9ab6f2800eca6d5e5e7860dcf79e072e38dd486c66901d9746c46d20b673",
+    "result_sha256": "d01539658749fa667c03a6cb6d429acd0de715d1c8be4d80363dca9e11720bfa",
     "tx": 4,
     "used_bytes": 970
   },
@@ -5248,7 +5248,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "aaf75c8fc01a4bc13d6457d98e9d6366d57f9b4546fcede83e23386730f44f02",
+    "result_sha256": "e1a135aecf0801c7cc395c6878dafcc68bcef3a8a36a0b12a1357421de38a125",
     "tx": 12,
     "used_bytes": 31
   },
@@ -5294,7 +5294,7 @@
         "text": "whistleblower reprisal irregularity"
       }
     },
-    "result_sha256": "2e9bf9ec2b7e81e1dde022faac7cd7aedd62ba77e9370e1cc83141803d62d14b",
+    "result_sha256": "c02cb7206990a9434261fe85c916b2d64dbf2f5efd0e7a28cf0d2476bbe80940",
     "tx": 12,
     "used_bytes": 83
   },
@@ -5339,7 +5339,7 @@
         "text": "whistleblower reprisal irregularity"
       }
     },
-    "result_sha256": "88165abe10e6430be17b40ef95ebaad155d2d3e25040bd60bd833785365a97ee",
+    "result_sha256": "7ee8347e74d526a7392ba091b46c4b7fb45bb368c7e175d8bdeeb3b21d8439ae",
     "tx": 12,
     "used_bytes": 137
   },
@@ -5384,7 +5384,7 @@
         "text": "whistleblower reprisal irregularity"
       }
     },
-    "result_sha256": "c90217071a9094fb72915c1299cd84158e71f024c12a90600efae15bf399a983",
+    "result_sha256": "6b39e2bb9d03f59ec250c201cff7513eaa4cdff56d073eea6f75c2217a4a36a2",
     "tx": 12,
     "used_bytes": 83
   },
@@ -5414,7 +5414,7 @@
         "text": "arbitration clause memorandum"
       }
     },
-    "result_sha256": "b9d84042a0097a7d93c5a45e508d3e8e73fa14fe99b7c5358a6979ed91c35084",
+    "result_sha256": "f757a6ea6b51b0ab052a05d4c355cd65e2a242f999c2bcff7cd9890a5df1a444",
     "tx": 12,
     "used_bytes": 0
   },
@@ -5461,7 +5461,7 @@
         "text": "arbitration clause memorandum"
       }
     },
-    "result_sha256": "e46abb68314647cc169d97754b4799c5b96056dcf22ef4272f9b987fc5150d65",
+    "result_sha256": "8c438886217f89ceb4e6ac96c5c096630fa380b22c0766e6cdbf50a3fc83d70e",
     "tx": 12,
     "used_bytes": 107
   },
@@ -5506,7 +5506,7 @@
         "text": "telework accommodation circular"
       }
     },
-    "result_sha256": "1a9e152364a063800b8893fc938417a3fb05531724b65e00b918cbd546dfbfc3",
+    "result_sha256": "7029d418cdbf41a8b5ac60eacfb74df349742d4c603f1056bdc918691b90fa24",
     "tx": 12,
     "used_bytes": 75
   },
@@ -5536,7 +5536,7 @@
         "text": "telework accommodation circular"
       }
     },
-    "result_sha256": "c1c8125d9685c44b6d725f09fbfd16540132c92cb5c710885c1e613f0041c3fe",
+    "result_sha256": "4d016904afa569fd185bc806e294c9f220217870705b6737c224cb691b91a787",
     "tx": 12,
     "used_bytes": 0
   },
@@ -5581,7 +5581,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "08e4b33ce3b64424380a82de01ed6751f41a697a41c9faea405cd1f4960e4a96",
+    "result_sha256": "1ebc9ee943711774e0d3429bd1042da22d09d0b31b746d4db42b02e5134da716",
     "tx": 12,
     "used_bytes": 171
   },
@@ -5633,7 +5633,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "b965b95127c743a6900de23fe24137b574b362b766058200fc5c46c339551174",
+    "result_sha256": "350500a8c6ce019c6c5d19a51187003012cf765cebbe117caa6e01e67cf682ae",
     "tx": 12,
     "used_bytes": 183
   },
@@ -5698,7 +5698,7 @@
         "text": "employer harassment unlawful employment practice"
       }
     },
-    "result_sha256": "156f69f6d2ff802c6411be2c3a1084f265807d41199b389f08a635cc72d4e135",
+    "result_sha256": "ed96887da4a7e330a40003b89f562e743ef9105cec166b547a0d3ef3e37c3c44",
     "tx": 12,
     "used_bytes": 356
   },
@@ -5742,7 +5742,7 @@
         "text": "discrimination recruitment sex origin"
       }
     },
-    "result_sha256": "9b679968c01edc738f4445d99af7d1f46e8b6a558f4cc5c738a6bbf3d26f3a06",
+    "result_sha256": "fc9a5c411b420bf1402b1f96d6ade5a56e4975df87e896b6f94a11c9724206fe",
     "tx": 12,
     "used_bytes": 189
   },
@@ -5803,7 +5803,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "2300dfe4e11cf1d8205390f0a77d5ef11e0275e67e580fefce0b3cd4c5d2f9b0",
+    "result_sha256": "9de26a7400b41538963097f0543037168da3dcc48ddc10b16c466dd3f040250b",
     "tx": 12,
     "used_bytes": 417
   },
@@ -6935,7 +6935,7 @@
         "top_k": 5
       }
     },
-    "result_sha256": "f9c78a87b8bf65c49b9bcfa0251ee57f1f9b190040c88aae04ba491b5d7a5442",
+    "result_sha256": "72e844beb705d235b1bb4b5c52756e300687ba5eb49e587309d73fcc3da65b2c",
     "tx": 12,
     "used_bytes": 2829
   },
@@ -8061,7 +8061,7 @@
         "vector_mode": "exact"
       }
     },
-    "result_sha256": "869722bc4186a160a7edc4e806f006ceec1818908e93a42eb5f8de300861171e",
+    "result_sha256": "d8fbecdb7db24e50f15b3f38dc11438920e5d07150d8c524d16f8c9ee71e2c96",
     "tx": 12,
     "used_bytes": 853
   },
@@ -8098,7 +8098,7 @@
         "text": "harassment unlawful employment practice"
       }
     },
-    "result_sha256": "7bc59049cccf7a0460d2b29aab6ee06cd9883c2df18a9f45852e6d30abee2d6d",
+    "result_sha256": "3e1e829aa9c14517dcb329053d38704c14a476fb54b31b96dd563817513d5511",
     "tx": 12,
     "used_bytes": 130
   }
