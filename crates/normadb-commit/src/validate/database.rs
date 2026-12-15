@@ -299,10 +299,25 @@ impl Db<'_> {
         };
         let mut errors = Vec::new();
         let mut checked = 0u64;
-        let all_passages: BTreeSet<(VersionId, u32)> = self
-            .rows()
-            .flat_map(|d| d.passages.iter().map(|p| (p.version_id, p.seq)))
-            .collect();
+        let mut foreign: BTreeSet<(VersionId, u32)> = BTreeSet::new();
+        for d in self.rows() {
+            let own = d.own_version_ids();
+            foreign.extend(
+                d.vectors
+                    .values()
+                    .flatten()
+                    .filter(|r| !own.contains(&r.version_id))
+                    .map(|r| (r.version_id, r.seq)),
+            );
+        }
+        let foreign_passages: BTreeSet<(VersionId, u32)> = if foreign.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.rows()
+                .flat_map(|d| d.passages.iter().map(|p| (p.version_id, p.seq)))
+                .filter(|k| foreign.contains(k))
+                .collect()
+        };
         let mut vector_keys: BTreeSet<(&str, VersionId, u32)> = BTreeSet::new();
         for d in self.rows() {
             for a in &d.uri_aliases {
@@ -357,7 +372,7 @@ impl Db<'_> {
                     let passage = if own.contains(&r.version_id) {
                         passages.contains(&key)
                     } else {
-                        all_passages.contains(&key)
+                        foreign_passages.contains(&key)
                     };
                     if !passage {
                         push(

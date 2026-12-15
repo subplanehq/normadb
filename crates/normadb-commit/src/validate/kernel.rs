@@ -1222,7 +1222,7 @@ impl Validator<'_> {
             );
             return;
         }
-        if i.existing.vectors.contains(&(space.to_owned(), vid, r.seq)) {
+        if i.existing.has_vector(space, (vid, r.seq)) {
             self.err(
                 "K2",
                 t(),

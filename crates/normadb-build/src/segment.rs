@@ -1369,9 +1369,9 @@ fn segment_passage_count(data: &SegmentData) -> Result<u32> {
 /// entry.
 fn own_vector_rows<'d>(data: &'d SegmentData, space: &str) -> Vec<&'d VectorRow> {
     let rows = data.vectors.get(space).map_or(&[][..], Vec::as_slice);
-    let added = data.added_vector_versions();
+    let own = data.own_version_ids();
     rows.iter()
-        .filter(|r| !added.contains(&r.version_id))
+        .filter(|r| own.contains(&r.version_id))
         .collect()
 }
 

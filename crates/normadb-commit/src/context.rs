@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use futures::{StreamExt as _, TryStreamExt as _};
 use normadb_build::compact::KeyCodec;
 use normadb_build::resolution::{is_resolution_member, resolution_member};
 use normadb_build::snapshot::ItemEntry;
@@ -18,7 +19,7 @@ use normadb_build::{
 use normadb_canonical::{EdgeRow, EdgeStateRow, MentionStateRow};
 use normadb_pack::model::{Direction, InvariantDef};
 use normadb_pack::DomainPack;
-use normadb_store::{DatabaseStore, NextIds, SegmentEntry, WalEntry};
+use normadb_store::{CanonicalFileRef, DatabaseStore, NextIds, SegmentEntry, WalEntry};
 use normadb_types::{
     compute_member_shadows, effective_intervals, Day, EdgeId, Lifecycle, MentionId, NodeClass,
     NodeId, ResolutionMember, Result, SegmentId, ShadowRecord, TargetType, Tx, VersionId,
@@ -598,12 +599,18 @@ pub(crate) async fn load_older_texts(
 pub(crate) struct ExistingPassages {
     /// `(version_id, seq)` of every passage of the targeted versions.
     pub(crate) passages: BTreeSet<(VersionId, u32)>,
-    /// `(space, version_id, seq)` of every vector already stored for those
-    /// passages, in the spaces the commit writes.
-    pub(crate) vectors: BTreeSet<(String, VersionId, u32)>,
+    /// Per space the commit writes, `(version_id, seq)` of every vector
+    /// already stored for those passages.
+    vectors: BTreeMap<String, BTreeSet<(VersionId, u32)>>,
 }
 
 impl ExistingPassages {
+    /// Whether passage `key` already has a vector in `space`.
+    #[must_use]
+    pub(crate) fn has_vector(&self, space: &str, key: (VersionId, u32)) -> bool {
+        self.vectors.get(space).is_some_and(|k| k.contains(&key))
+    }
+
     fn add_rows(&mut self, d: &SegmentData, targets: &BTreeSet<VersionId>) {
         self.passages.extend(
             d.passages
@@ -611,26 +618,47 @@ impl ExistingPassages {
                 .map(|p| (p.version_id, p.seq))
                 .filter(|(v, _)| targets.contains(v)),
         );
-        for (space, rows) in &d.vectors {
-            self.vectors.extend(
-                rows.iter()
-                    .filter(|r| targets.contains(&r.version_id))
-                    .map(|r| (space.clone(), r.version_id, r.seq)),
-            );
+        for (space, keys) in &mut self.vectors {
+            if let Some(rows) = d.vectors.get(space) {
+                keys.extend(
+                    rows.iter()
+                        .filter(|r| targets.contains(&r.version_id))
+                        .map(|r| (r.version_id, r.seq)),
+                );
+            }
         }
     }
 }
 
-fn range_holds(range: Option<[u64; 2]>, lo: VersionId, hi: VersionId) -> bool {
-    range.is_some_and(|[a, b]| a <= hi.get() && lo.get() <= b)
+/// The members of `targets` within the manifest ID range `range`.
+fn targets_in(targets: &BTreeSet<VersionId>, range: Option<[u64; 2]>) -> BTreeSet<VersionId> {
+    let bounds = range.and_then(|[lo, hi]| Some((VersionId::new(lo.max(1))?, VersionId::new(hi)?)));
+    match bounds {
+        Some((lo, hi)) if lo <= hi => targets.range(lo..=hi).copied().collect(),
+        _ => BTreeSet::new(),
+    }
 }
+
+async fn keys_of(
+    store: &DatabaseStore,
+    space: Option<String>,
+    file: &CanonicalFileRef,
+    versions: &BTreeSet<VersionId>,
+) -> Result<(Option<String>, BTreeSet<(VersionId, u32)>)> {
+    Ok((space, load_passage_keys(store, file, versions).await?))
+}
+
+/// Files read at once by [`load_existing_passages`].
+const EXISTING_READ_CONCURRENCY: usize = 8;
 
 /// The passages and vectors of the head (`segments` and `wal`, plus the
 /// rows of earlier operations of the same group commit in `pending`) for
 /// the versions that `data` adds vectors to without holding them. Reads
-/// nothing when `data` adds no such vector. Only the `version_id` and
-/// `seq` columns of the files whose manifest ID ranges may hold a targeted
-/// version are read.
+/// nothing when `data` adds no such vector. A segment is read only for the
+/// targeted versions inside its `ids.version` (its `passages` and vector
+/// files) or `ids.added_vectors` range (its vector files), and only the
+/// `version_id` and `seq` columns of the vector spaces `data` writes, with
+/// row groups pruned by `version_id`; the files are read concurrently.
 pub(crate) async fn load_existing_passages(
     store: &DatabaseStore,
     segments: &[SegmentEntry],
@@ -640,37 +668,54 @@ pub(crate) async fn load_existing_passages(
 ) -> Result<ExistingPassages> {
     let mut out = ExistingPassages::default();
     let targets = data.added_vector_versions();
-    let (Some(lo), Some(hi)) = (targets.first().copied(), targets.last().copied()) else {
+    if targets.is_empty() {
         return Ok(out);
-    };
+    }
+    out.vectors = data
+        .vectors
+        .keys()
+        .map(|space| (space.clone(), BTreeSet::new()))
+        .collect();
+    let mut wanted: Vec<(&SegmentEntry, BTreeSet<VersionId>, BTreeSet<VersionId>)> = Vec::new();
     for s in segments {
-        let home = range_holds(s.ids.version, lo, hi);
-        let carrier = range_holds(s.ids.added_vectors, lo, hi);
-        if !home && !carrier {
+        let home = targets_in(&targets, s.ids.version);
+        let mut any = targets_in(&targets, s.ids.added_vectors);
+        if home.is_empty() && any.is_empty() {
             continue;
         }
+        any.extend(home.iter().copied());
+        wanted.push((s, home, any));
+    }
+    let mut reads = Vec::new();
+    for (s, home, any) in &wanted {
         for f in &s.canonical {
-            let Ok(table) = normadb_canonical::TableKind::parse(&f.table) else {
-                continue;
-            };
-            match table {
-                normadb_canonical::TableKind::Passages if home => {
-                    out.passages
-                        .extend(load_passage_keys(store, f, &targets).await?);
+            match normadb_canonical::TableKind::parse(&f.table) {
+                Ok(normadb_canonical::TableKind::Passages) if !home.is_empty() => {
+                    reads.push(keys_of(store, None, f, home));
                 }
-                normadb_canonical::TableKind::Vectors(space)
-                    if data.vectors.contains_key(&space) =>
+                Ok(normadb_canonical::TableKind::Vectors(space))
+                    if out.vectors.contains_key(&space) =>
                 {
-                    for (v, seq) in load_passage_keys(store, f, &targets).await? {
-                        out.vectors.insert((space.clone(), v, seq));
-                    }
+                    reads.push(keys_of(store, Some(space), f, any));
                 }
                 _ => {}
             }
         }
     }
+    let keys: Vec<_> = futures::stream::iter(reads)
+        .buffer_unordered(EXISTING_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+    for (space, k) in keys {
+        match space {
+            Some(space) => out.vectors.entry(space).or_default().extend(k),
+            None => out.passages.extend(k),
+        }
+    }
     for w in wal {
-        if range_holds(w.ids.version, lo, hi) || range_holds(w.ids.added_vectors, lo, hi) {
+        if !targets_in(&targets, w.ids.version).is_empty()
+            || !targets_in(&targets, w.ids.added_vectors).is_empty()
+        {
             let d = normadb_build::segment::load_wal_data(store, w).await?;
             out.add_rows(&d, &targets);
         }

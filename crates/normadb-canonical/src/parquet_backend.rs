@@ -64,7 +64,7 @@ use crate::format::{
 };
 use crate::schema::{
     check_erasure_target, check_fields, check_schema, check_schema_version, check_versioned_schema,
-    legacy_schemas, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V1, TEXT_COLUMN, VECTOR_COLUMN,
+    legacy_schema, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V1, TEXT_COLUMN, VECTOR_COLUMN,
 };
 
 /// The key-value metadata key naming a file's canonical table.
@@ -117,7 +117,7 @@ fn check_file_shape(md: &ParquetMetaData, schema: &Schema) -> Result<()> {
     let (Some(table), Some(version)) = (file_table(md), key_value(md, SCHEMA_VERSION_KEY)) else {
         return Ok(());
     };
-    if legacy_schemas(&table).is_empty() {
+    if legacy_schema(&table, SCHEMA_VERSION_V1).is_none() {
         return Ok(());
     }
     check_versioned_schema(&table, version, schema)
