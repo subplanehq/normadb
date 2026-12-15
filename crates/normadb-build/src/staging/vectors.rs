@@ -13,6 +13,10 @@ use serde::{Deserialize, Deserializer};
 
 const F32_BYTES: usize = 4;
 
+const CHUNK_BYTES: usize = 768 * F32_BYTES;
+
+const CHUNK_CHARS: usize = CHUNK_BYTES / 3 * 4;
+
 const MAX_PREALLOCATED_DIMS: usize = 65_536;
 
 const VECTOR_BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -22,16 +26,14 @@ const VECTOR_BASE64: GeneralPurpose = GeneralPurpose::new(
 
 #[cold]
 #[inline(never)]
-fn bad_base64(e: &base64::DecodeError) -> NormaError {
-    NormaError::invalid_request(format!("vector is not valid base64: {e}"))
-}
-
-#[cold]
-#[inline(never)]
-fn bad_vector_len(len: usize) -> NormaError {
-    NormaError::invalid_request(format!(
-        "base64 vector decodes to {len} bytes, not a multiple of {F32_BYTES}"
-    ))
+fn rejected(s: &str) -> NormaError {
+    match VECTOR_BASE64.decode(s) {
+        Err(e) => NormaError::invalid_request(format!("vector is not valid base64: {e}")),
+        Ok(bytes) => NormaError::invalid_request(format!(
+            "base64 vector decodes to {} bytes, not a multiple of {F32_BYTES}",
+            bytes.len()
+        )),
+    }
 }
 
 #[cold]
@@ -51,20 +53,24 @@ fn non_finite(index: usize) -> NormaError {
 /// `invalid_request` when `s` is not base64, does not decode to a whole
 /// number of `f32` values, or holds a NaN or infinite value.
 pub fn decode_vector_base64(s: &str) -> Result<Vec<f32>> {
-    let bytes = VECTOR_BASE64
-        .decode(s.as_bytes())
-        .map_err(|e| bad_base64(&e))?;
-    if bytes.len() % F32_BYTES != 0 {
-        return Err(bad_vector_len(bytes.len()));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / F32_BYTES);
-    for chunk in bytes.chunks_exact(F32_BYTES) {
-        let le: [u8; F32_BYTES] = chunk.try_into().map_err(|_| bad_vector_len(bytes.len()))?;
-        let x = f32::from_le_bytes(le);
-        if !x.is_finite() {
-            return Err(non_finite(out.len()));
+    let mut out = Vec::with_capacity(base64::decoded_len_estimate(s.len()) / F32_BYTES);
+    let mut buf = [0u8; CHUNK_BYTES];
+    for chars in s.as_bytes().chunks(CHUNK_CHARS) {
+        let n = VECTOR_BASE64
+            .decode_slice(chars, &mut buf)
+            .map_err(|_| rejected(s))?;
+        let floats = buf.get(..n).unwrap_or_default().chunks_exact(F32_BYTES);
+        if !floats.remainder().is_empty() {
+            return Err(rejected(s));
         }
-        out.push(x);
+        out.extend(floats.map(|b| {
+            let mut le = [0u8; F32_BYTES];
+            le.copy_from_slice(b);
+            f32::from_le_bytes(le)
+        }));
+    }
+    if let Some(index) = out.iter().position(|x| !x.is_finite()) {
+        return Err(non_finite(index));
     }
     Ok(out)
 }
@@ -213,6 +219,25 @@ mod tests {
             assert!(e.is_err_and(|e| e.message() == "vector component 1 is not finite"));
         }
         assert!(parse_text(r#"{"vectors": {"s": [0.5, 1e39]}}"#).is_err());
+    }
+
+    #[test]
+    fn long_vectors_decode_across_chunks() {
+        let mut v: Vec<f32> = (0..2001u16).map(|i| f32::from(i) / 7.0).collect();
+        let padded = PADDED.encode(le_bytes(&v));
+        for s in [padded.as_str(), padded.trim_end_matches('=')] {
+            assert_eq!(
+                decode_vector_base64(s).map(|d| bits(&d)).ok(),
+                Some(bits(&v))
+            );
+        }
+        v[1500] = f32::NAN;
+        let e = decode_vector_base64(&PADDED.encode(le_bytes(&v))).map(|_| ());
+        assert!(e.is_err_and(|e| e.message() == "vector component 1500 is not finite"));
+        let inner_padding = format!("{}AAAA", PADDED.encode([0u8; CHUNK_BYTES - 2]));
+        assert_eq!(inner_padding.find('='), Some(CHUNK_CHARS - 2));
+        let e = decode_vector_base64(&inner_padding).map(|_| ());
+        assert!(e.is_err_and(|e| e.message().starts_with("vector is not valid base64")));
     }
 
     #[test]
