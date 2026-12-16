@@ -7,12 +7,12 @@
 //! erased included) under the active pack's supersession policy, which is
 //! why the snapshot is built with it.
 //!
-//! A thin wrapper over [`normadb_commit::validate_snapshot_invariants`], the
+//! A thin wrapper over [`normadb_write::commit::validate_snapshot_invariants`], the
 //! single source of truth shared with the committer and `normad check`.
 
-use normadb_build::segment::LoadScope;
 use normadb_store::{DatabaseStore, Manifest};
 use normadb_types::ErrorDetail;
+use normadb_write::build::segment::LoadScope;
 use serde_json::Value;
 
 use super::{CheckResult, Issues, VerifyCheck, VerifyIssue};
@@ -43,7 +43,7 @@ pub async fn check_invariants(store: &DatabaseStore, head: &Manifest) -> CheckRe
     };
     let snap = snapshot_of(&pack, Some(head.tx), segs.iter().map(|(id, d)| (*id, d)));
     let rows: Vec<_> = segs.iter().map(|(_, d)| d).collect();
-    let v = normadb_commit::validate_snapshot_invariants(&pack, &head.next, &snap, &rows);
+    let v = normadb_write::commit::validate_snapshot_invariants(&pack, &head.next, &snap, &rows);
     is.checked = v.checked;
     is.list.extend(v.errors.into_iter().map(issue_of));
     is.finish(VerifyCheck::Invariants)

@@ -65,7 +65,9 @@ def tracked_rust_files(root: Path) -> list[str]:
 def collect(root: Path) -> list[IgnoredTest]:
     tests: list[IgnoredTest] = []
     for rel in tracked_rust_files(root):
-        tests.extend(find_ignored(rel, (root / rel).read_text(encoding="utf-8")))
+        path = root / rel
+        if path.is_file():
+            tests.extend(find_ignored(rel, path.read_text(encoding="utf-8")))
     return tests
 
 

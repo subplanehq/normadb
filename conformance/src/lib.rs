@@ -17,10 +17,10 @@
 //! `tests/gates.rs`.
 //!
 //! Layering: this crate may depend only on the `NormaDB` crates listed in its
-//! `Cargo.toml`; see `spec/10-roadmap.md` §7 for the repository layout.
+//! `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 
 pub mod golden;
-pub mod oracle;
+pub use normadb_oracle as oracle;
 pub mod queries;
 pub mod sidecars;
 pub mod vectors;

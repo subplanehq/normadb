@@ -46,8 +46,8 @@ s3-live:
     cargo test --locked -p normadb-store --test s3_compat
     cargo test --locked -p normadb-maint --test chaos
 
-[doc("Repository lint checks run by the CI lint job")]
-lint: pins lint-comments ignored-tests pr-title docs typos
+[doc("Repository lint checks run across the CI lint and rust jobs")]
+lint: pins lint-comments ignored-tests pr-title docs typos boundaries file-sizes
 
 [doc("Every workflow action, container image and docker run image is pinned")]
 pins:
@@ -63,6 +63,16 @@ lint-comments:
 ignored-tests:
     python3 scripts/check-ignored-tests.py --self-test
     python3 scripts/check-ignored-tests.py
+
+[doc("Architectural dependency boundaries and unsafe audit")]
+boundaries:
+    python3 scripts/check-boundaries.py --self-test
+    python3 scripts/check-boundaries.py
+
+[doc("Production source file size ceiling and legacy ratchet")]
+file-sizes:
+    python3 scripts/check-file-sizes.py --self-test
+    python3 scripts/check-file-sizes.py
 
 [doc("Self-test the PR title checker")]
 pr-title:

@@ -29,4 +29,5 @@ void rows.
 
 `just check` and `just g3`: Parquet bytes are canonical.
 
-Spec: [02 Storage](../../spec/02-storage.md).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#4-module-map--dependency-boundaries),
+[docs/semantics.md](../../docs/semantics.md#4-system-guarantees).

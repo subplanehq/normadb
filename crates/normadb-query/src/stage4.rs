@@ -1,6 +1,6 @@
 //! Stage 4: negative treatment and mandatory closure (spec 06 §6).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use normadb_pack::model::{ClosureProfileDef, ClosureRule, Direction, ExcerptMode};
@@ -344,12 +344,12 @@ pub(crate) async fn run(
     negative_per_seed: usize,
 ) -> Result<Stage4> {
     let mut out = Stage4::default();
-    let seed_rank: HashMap<NodeId, u32> = seeds
+    let seed_rank: BTreeMap<NodeId, u32> = seeds
         .iter()
         .enumerate()
         .map(|(i, s)| (s.cand.survivor, u32::try_from(i + 1).unwrap_or(u32::MAX)))
         .collect();
-    let mut attached_at: HashMap<NodeId, usize> = HashMap::new();
+    let mut attached_at: BTreeMap<NodeId, usize> = BTreeMap::new();
     let max_nodes = profile.map_or(0, |p| usize::try_from(p.max_nodes).unwrap_or(usize::MAX));
     let flag = view.hidden_context == HiddenContextMode::Flag;
     for seed in seeds {

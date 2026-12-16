@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.parquet binary
+*.nrmx binary
+*.png binary
+*.jpg binary
+conformance/vectors/*.json text eol=lf

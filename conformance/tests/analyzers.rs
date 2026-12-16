@@ -8,14 +8,14 @@
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
 )]
 
-use normadb_analyzers::{
+use normadb_conformance::golden::{CLINICAL_PACK, LEGAL_PACK};
+use normadb_conformance::vectors::check_vector_file;
+use normadb_pack::analyzers::{
     AnalyzerConfig, AtomicPatternSpec, CompiledAnalyzer, NormalizeMode, FILTERS, TOKENIZERS,
     UNICODE_VERSION,
 };
-use normadb_build::PackAnalyzers;
-use normadb_conformance::golden::{CLINICAL_PACK, LEGAL_PACK};
-use normadb_conformance::vectors::check_vector_file;
 use normadb_pack::DomainPack;
+use normadb_write::build::PackAnalyzers;
 use serde_json::{json, Value};
 
 const FILE: &str = "analyzers.json";

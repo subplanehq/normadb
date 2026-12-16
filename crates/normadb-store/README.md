@@ -34,4 +34,4 @@ point at a server such as RustFS (`just s3-live`).
 `just check` (which also lints with `--features s3-mock`). The CI live S3
 job runs `s3_compat` against RustFS.
 
-Spec: [02 Storage](../../spec/02-storage.md).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#4-module-map--dependency-boundaries).

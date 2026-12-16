@@ -12,7 +12,7 @@ use crate::error::{CanonicalError, Result};
 use crate::rows::TextBlockRow;
 
 /// The largest text block, in UTF-8 bytes.
-pub const MAX_TEXT_BLOCK_BYTES: usize = 65_536;
+pub const MAX_TEXT_BLOCK_BYTES: usize = normadb_types::limits::MAX_TEXT_BLOCK_BYTES;
 
 /// Splits `text` into blocks.
 ///

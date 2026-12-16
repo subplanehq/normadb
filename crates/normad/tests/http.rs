@@ -167,6 +167,7 @@ async fn health_auth_errors_and_headers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::disallowed_methods, reason = "test harness wall clock")]
 async fn oidc_hs256_tokens() {
     use jsonwebtoken::{encode, EncodingKey, Header};
 
@@ -224,6 +225,7 @@ async fn oidc_hs256_tokens() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::disallowed_methods, reason = "test harness wall clock")]
 async fn oidc_key_ceilings_and_required_kid() {
     use jsonwebtoken::{encode, EncodingKey, Header};
 

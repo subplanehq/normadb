@@ -18,7 +18,7 @@
 //! * [`wal_flush`]: the background write-ahead log flush (spec 07 §3.2).
 //!
 //! Layering: this crate may depend only on the `normadb-*` crates listed in
-//! its `Cargo.toml`; see `spec/10-roadmap.md` §7 for the repository layout.
+//! its `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 
 pub mod compaction;
 pub mod gc;
@@ -90,10 +90,10 @@ mod send_tests {
 
     use std::sync::Arc;
 
-    use normadb_commit::Committer;
     use normadb_pack::DomainPack;
     use normadb_store::{DatabaseStore, Manifest};
     use normadb_types::{SegmentId, TimestampUs, Tx};
+    use normadb_write::commit::Committer;
 
     use super::*;
 
@@ -132,7 +132,7 @@ mod send_tests {
         assert_send(delete_pin(store, "p"));
         assert_send(list_pins(store));
         assert_send(list_active_pins(store, now));
-        let snap = normadb_build::DatabaseSnapshot::empty(None);
+        let snap = normadb_write::build::DatabaseSnapshot::empty(None);
         assert_send(scrub_erasure_traces(store, manifest, &snap));
         assert_send(verify::check_invariants(store, manifest));
         assert_send(lease.renew());

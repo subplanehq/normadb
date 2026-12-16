@@ -1114,7 +1114,7 @@ mod tests {
     fn three_paths_agree_with_brute_force() {
         let mut saw_frag = false;
         let mut saw_suffix = false;
-        let mut paths = std::collections::HashSet::new();
+        let mut paths = std::collections::BTreeSet::new();
         for seed in 0..120u64 {
             let n = 1 + (seed as usize * 7) % 40;
             let undated = [0, 10, 40, 100][(seed % 4) as usize];

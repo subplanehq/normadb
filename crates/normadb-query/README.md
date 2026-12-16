@@ -34,4 +34,5 @@ rules, so one approval verifies an item.
 `just check` and `just g3`: `EvidencePack` bytes must be identical on every
 CPU target and thread count.
 
-Spec: [06 Query](../../spec/06-query.md).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#read-path),
+[docs/semantics.md](../../docs/semantics.md#2-tritemporal-model).

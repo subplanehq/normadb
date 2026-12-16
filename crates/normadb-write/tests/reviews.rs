@@ -1,0 +1,309 @@
+//! Review rules (spec 05 §8) and `POST /reviews` (spec 08 §6.4).
+#![expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+
+mod common;
+
+use common::*;
+use normadb_types::{ErrorCode, Lifecycle, TargetType, VersionId};
+use normadb_write::build::SnapshotView;
+use serde_json::json;
+
+/// A proposed section version (review rule: tier `reviewed` needs two
+/// distinct human approvals, not by the producer).
+async fn setup() -> (Db, u64) {
+    let db = db(KT).await;
+    let o = db
+        .ok(&B::new().node("/s/1", "section", json!({})).version(
+            "s",
+            "/s/1",
+            "Section text.",
+            json!({}),
+        ))
+        .await;
+    (db, o.assigned.versions["s"].get())
+}
+
+fn ver(id: u64) -> VersionId {
+    VersionId::new(id).unwrap()
+}
+
+async fn approve(
+    db: &Db,
+    who: &normadb_types::Identity,
+    v: u64,
+) -> normadb_write::commit::ReviewTargetOutcome {
+    let r = db
+        .reviews(
+            who,
+            &[(TargetType::Version, v, "approve", Some("reviewed"))],
+            true,
+        )
+        .await
+        .unwrap();
+    r.targets[0].clone()
+}
+
+#[tokio::test]
+async fn distinct_principals_are_required() {
+    let (db, v) = setup().await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(!t.verified);
+    assert_eq!(t.remaining_approvals, 1);
+    let t = approve(&db, &bob(), v).await;
+    assert!(!t.verified);
+    assert_eq!(t.remaining_approvals, 1);
+    let t = approve(&db, &carol(), v).await;
+    assert!(t.verified);
+    assert_eq!(t.remaining_approvals, 0);
+    let snap = db.snap().await;
+    let s = snap.version_state(ver(v)).unwrap();
+    assert_eq!(s.lifecycle, Lifecycle::Verified);
+    assert_eq!(s.tier, "reviewed");
+    assert_eq!(snap.reviews(TargetType::Version, v).len(), 3);
+}
+
+#[tokio::test]
+async fn self_review_is_forbidden() {
+    let (db, v) = setup().await;
+    let row = db
+        .snap()
+        .await
+        .version_content(ver(v))
+        .unwrap()
+        .into_owned();
+    assert_eq!(row.created_by.as_deref(), Some("alice"));
+    assert_ne!(row.source.producer, "alice");
+    approve(&db, &alice(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(
+        !t.verified,
+        "the committing principal's approval must not count"
+    );
+    assert_eq!(t.remaining_approvals, 1);
+}
+
+#[tokio::test]
+async fn the_producer_is_not_the_author() {
+    let (db, v) = setup().await;
+    approve(&db, &producer_reviewer(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(t.verified, "the producer is free metadata");
+}
+
+#[tokio::test]
+async fn self_review_is_forbidden_for_wal_rows() {
+    let db = db(KT).await;
+    let b = B::new().node("/s/1", "section", json!({})).version(
+        "s",
+        "/s/1",
+        "Section text.",
+        json!({}),
+    );
+    let o =
+        db.c.commit_wal_batch(normadb_write::commit::GroupOp::new(b.0.clone(), alice()))
+            .await
+            .unwrap();
+    let v = o.assigned.versions["s"].get();
+    approve(&db, &alice(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(!t.verified);
+    assert_eq!(t.remaining_approvals, 1);
+}
+
+#[tokio::test]
+async fn rows_without_a_recorded_principal_fall_back_to_the_producer() {
+    let db = db(KT).await;
+    let b = B::new().node("/s/1", "section", json!({})).version(
+        "s",
+        "/s/1",
+        "Section text.",
+        json!({}),
+    );
+    let req = db
+        .tampered(&b, |d| {
+            for r in &mut d.versions {
+                r.created_by = None;
+            }
+        })
+        .await;
+    let o = db.c.commit_request(req).await.unwrap();
+    let v = o.assigned.versions["s"].get();
+    let row = db
+        .snap()
+        .await
+        .version_content(ver(v))
+        .unwrap()
+        .into_owned();
+    assert_eq!(row.created_by, None);
+    assert_eq!(row.author(), PRODUCER);
+    approve(&db, &producer_reviewer(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(!t.verified, "the producer authored a legacy row");
+    let t = approve(&db, &alice(), v).await;
+    assert!(t.verified);
+}
+
+#[tokio::test]
+async fn allowed_classes_are_enforced() {
+    let (db, v) = setup().await;
+    approve(&db, &robo(), v).await;
+    let t = approve(&db, &bob(), v).await;
+    assert!(!t.verified, "a model-class approval must not count");
+    assert_eq!(t.remaining_approvals, 1);
+    let t = approve(&db, &carol(), v).await;
+    assert!(t.verified);
+}
+
+#[tokio::test]
+async fn a_reject_blocks_verification() {
+    let (db, v) = setup().await;
+    approve(&db, &bob(), v).await;
+    let r = db
+        .reviews(&dave(), &[(TargetType::Version, v, "reject", None)], true)
+        .await
+        .unwrap();
+    assert!(r.targets[0].blocked_by_reject);
+    let t = approve(&db, &carol(), v).await;
+    assert!(!t.verified);
+    assert!(t.blocked_by_reject);
+    assert_eq!(
+        db.snap().await.version_state(ver(v)).unwrap().lifecycle,
+        Lifecycle::Proposed
+    );
+    let b = B::new().change(
+        "version",
+        v,
+        json!({"lifecycle": "verified", "tier": "reviewed"}),
+    );
+    assert_rule(db.commit(&b).await, ErrorCode::ReviewRequired, "K7");
+}
+
+#[tokio::test]
+async fn reviews_without_apply_count_for_a_later_transition() {
+    let (db, v) = setup().await;
+    let r = db
+        .reviews(
+            &bob(),
+            &[(TargetType::Version, v, "approve", Some("reviewed"))],
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!r.targets[0].verified);
+    assert_eq!(r.review_ids.len(), 1);
+    db.reviews(
+        &carol(),
+        &[(TargetType::Version, v, "approve", Some("reviewed"))],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.snap().await.version_state(ver(v)).unwrap().lifecycle,
+        Lifecycle::Proposed,
+        "without apply nothing changes state"
+    );
+    db.ok(&B::new().change(
+        "version",
+        v,
+        json!({"lifecycle": "verified", "tier": "reviewed"}),
+    ))
+    .await;
+    assert_eq!(
+        db.snap().await.version_state(ver(v)).unwrap().tier,
+        "reviewed"
+    );
+}
+
+#[tokio::test]
+async fn builder_path_needs_enough_approvals() {
+    let db = db(KT).await;
+    let b = B::new()
+        .node("/s/1", "section", json!({}))
+        .version("s", "/s/1", "Section text.", json!({"state": {"valid_from": "2000-01-01", "lifecycle": "verified", "tier": "reviewed"}}))
+        .approve("version", "s");
+    let e = assert_rule(db.commit(&b).await, ErrorCode::ReviewRequired, "K7");
+    assert_eq!(e.code(), ErrorCode::ReviewRequired);
+}
+
+#[tokio::test]
+async fn several_targets_in_one_request() {
+    let db = db(KT).await;
+    let o = db
+        .ok(&B::new()
+            .node("/s/1", "section", json!({}))
+            .node("/r/1", "rule", json!({}))
+            .version("s", "/s/1", "Section text.", json!({}))
+            .version("r", "/r/1", "Rule text.", json!({}))
+            .edge("e", "implements", "/r/1", "/s/1", json!({})))
+        .await;
+    let s = o.assigned.versions["s"].get();
+    let r = o.assigned.versions["r"].get();
+    let e = o.assigned.edges["e"].get();
+    let out = db
+        .reviews(
+            &bob(),
+            &[
+                (TargetType::Version, s, "approve", Some("reviewed")),
+                (TargetType::Version, r, "approve", None),
+                (TargetType::Edge, e, "approve", None),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.review_ids.len(), 3);
+    let ids: std::collections::BTreeSet<_> = out.review_ids.iter().collect();
+    assert_eq!(ids.len(), 3);
+    assert!(!out.targets[0].verified, "section needs two approvals");
+    assert!(out.targets[1].verified, "default rule: one approval");
+    assert!(out.targets[2].verified);
+    let head = db.head().await;
+    assert!(head.next.review_id > out.review_ids[2].get());
+    assert_eq!(head.summary.added.get("reviews"), Some(&3));
+    assert_eq!(head.summary.state_changes, 2);
+
+    let again = db
+        .reviews(&carol(), &[(TargetType::Version, r, "approve", None)], true)
+        .await
+        .unwrap();
+    assert!(again.targets[0].verified);
+    assert_eq!(db.head().await.summary.state_changes, 0);
+}
+
+#[tokio::test]
+async fn request_validation() {
+    let (db, v) = setup().await;
+    let no_perm = normadb_types::Identity::new(
+        "eve",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [normadb_types::Permission::Read],
+    )
+    .unwrap();
+    let e = db
+        .reviews(&no_perm, &[(TargetType::Version, v, "approve", None)], true)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Forbidden);
+    let e = db
+        .reviews(
+            &bob(),
+            &[(TargetType::Version, 999_999, "approve", None)],
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound);
+    let e = db
+        .reviews(&bob(), &[(TargetType::Version, v, "maybe", None)], true)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidRequest);
+    let e = db.reviews(&bob(), &[], true).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidRequest);
+}

@@ -6,12 +6,12 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use normadb_build::DatabaseSnapshot;
 use normadb_maint::{
     compact_all, compact_segments, execute_compaction, select_compaction_plan, verify,
     CompactionReason, VerifyCheck, VerifyReport,
 };
 use normadb_types::{DbSettings, StateHistoryPolicy, TargetType, TimestampUs, VersionId};
+use normadb_write::build::DatabaseSnapshot;
 use serde_json::json;
 
 fn assert_passed(r: &VerifyReport) {

@@ -9,10 +9,10 @@ use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use normadb_commit::{
+use normadb_types::{Identity, Lifecycle, Permission};
+use normadb_write::commit::{
     execute_sync_bulk, execute_sync_wal, is_wal_flush_required, SyncOutcome, SyncRequest,
 };
-use normadb_types::{Identity, Lifecycle, Permission};
 
 use super::mutate::{header_key, resolve_key, MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS};
 use super::writes::write_ctx;

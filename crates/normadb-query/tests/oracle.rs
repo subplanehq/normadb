@@ -12,9 +12,9 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use normadb_build::DatabaseSnapshot;
-use normadb_commit::{ReviewSubmission, ReviewsRequest};
 use normadb_types::{Day, Lifecycle, Permission, TargetType, VersionId};
+use normadb_write::build::DatabaseSnapshot;
+use normadb_write::commit::{ReviewSubmission, ReviewsRequest};
 use serde_json::json;
 
 const TIERS: [&str; 2] = ["machine", "reviewed"];

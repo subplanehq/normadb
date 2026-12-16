@@ -12,11 +12,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use normadb_commit::create_database;
 use normadb_maint::{gc_plan, gc_sweep, verify, VerifyCheck};
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, ObjectStoreClient};
 use normadb_types::{DbSettings, SegmentId, TimestampUs};
+use normadb_write::commit::create_database;
 use serde::Serialize;
 
 use crate::config::{parse_roles, AuthConfig, DatabaseConfig, DbRootConfig, ServerConfig};

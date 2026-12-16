@@ -3,13 +3,13 @@
 //! segment without it, and the WAL files are collected at once, pins and
 //! retention notwithstanding.
 
-use normadb_build::segment::{load_segment_data, LoadScope};
 use normadb_conformance::golden::{empty_db_with_pack, writer, GoldenKind, LEGAL_PACK};
 use normadb_maint::{
     check_exact_replay, create_pin, get_pin, run_erasure_pipeline, verify, CompactionReason,
     VerifyCheck,
 };
 use normadb_types::{ErrorCode, TargetType, TimestampUs, VersionId};
+use normadb_write::build::segment::{load_segment_data, LoadScope};
 use serde_json::json;
 
 #[tokio::test]

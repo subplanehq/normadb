@@ -2,7 +2,8 @@
 
 The conformance suite: golden databases, golden queries, analyzer and
 arithmetic vectors, commit scenarios, and an independent oracle. It is the
-executable form of [spec/09 §9](../spec/09-determinism.md#9-conformance).
+executable source of truth for determinism and replay guarantees
+([docs/semantics.md](../docs/semantics.md#4-system-guarantees)).
 
 ## Layout
 
@@ -13,12 +14,16 @@ executable form of [spec/09 §9](../spec/09-determinism.md#9-conformance).
 | Analyzer vectors | `vectors/analyzers.json`, `tests/analyzers.rs` |
 | Arithmetic vectors | `vectors/arithmetic.json`, `tests/arithmetic.rs` |
 | Commit scenarios | `vectors/commit_scenarios.json`, `tests/commits.rs` |
-| Oracle and property tests | `src/oracle.rs`, `tests/oracle.rs`, `tests/wal_*.rs`, `tests/sync_conformance.rs` |
+| Oracle and property tests | `oracle/src/lib.rs` (crate `normadb-oracle`), `tests/oracle.rs`, `tests/wal_*.rs`, `tests/sync_conformance.rs` |
+| Cross-SDK HTTP contract | [HTTP contract fixture](http-contract/README.md), `http-contract/fixtures.json`, SDK contract tests |
 | Gate checks | `tests/gates.rs` |
 
 The oracle computes eligibility, supersession and closure by brute force
-from canonical tables. It must not import `normadb-query` sidecar or index
-paths, so that one bug cannot pass both.
+from canonical tables. It lives in its own `normadb-oracle` crate
+([`oracle/README.md`](oracle/README.md)); its manifest excludes
+`normadb-sidecar`, `normadb-query`, `normadb-write`, and `normadb-maint`, so
+isolation from index shortcuts is compiler-enforced. Patch rebuilding lives in
+`src/sidecars.rs` so the oracle crate stays free of sidecar codecs.
 
 Two packs back the suites. `vectors/oracle.pack.toml` is permissive: it has
 no invariants, so every random batch in `tests/oracle.rs` that respects the

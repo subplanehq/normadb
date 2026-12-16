@@ -36,6 +36,10 @@ jobs:
           python3 scripts/check-ignored-tests.py
       - name: PR title checker self-test
         run: python3 scripts/check-pr-title.py --self-test
+      - name: Production source file size ceilings
+        run: |
+          python3 scripts/check-file-sizes.py --self-test
+          python3 scripts/check-file-sizes.py
       - name: Documentation checks
         run: scripts/check-docs.sh
       - name: Spelling (typos)
@@ -48,8 +52,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.95.0
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
         with:
           tool: cargo-deny@0.22.2
@@ -64,12 +66,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: 1.95.0
           components: rustfmt, clippy
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
         with:
           tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Architectural boundaries and unsafe audit
+        run: |
+          python3 scripts/check-boundaries.py --self-test
+          python3 scripts/check-boundaries.py
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy (workspace)
@@ -97,21 +102,35 @@ jobs:
         run: cargo test --workspace --doc --locked
 
   msrv:
-    name: MSRV (1.88.0)
+    name: MSRV (workspace rust-version)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Read the MSRV from Cargo.toml
+        id: msrv
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          case "$version" in
+            *.*.*) ;;
+            *) version="$version.0" ;;
+          esac
+          echo "toolchain=$version" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: 1.88.0
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          key: msrv-1.88
+          key: msrv-${{ steps.msrv.outputs.toolchain }}
       - name: cargo check (workspace)
-        run: cargo +1.88.0 check --workspace --all-targets --locked
+        env:
+          MSRV_TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
+        run: cargo "+$MSRV_TOOLCHAIN" check --workspace --all-targets --locked
       - name: cargo check (normadb-store, s3-mock)
-        run: cargo +1.88.0 check -p normadb-store --all-targets --features s3-mock --locked
+        env:
+          MSRV_TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
+        run: cargo "+$MSRV_TOOLCHAIN" check -p normadb-store --all-targets --features s3-mock --locked
 
   slow-checks:
     name: Slow checks
@@ -124,8 +143,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: normad
@@ -136,6 +153,8 @@ jobs:
           python-version: "3.12"
       - name: Install mypy
         run: python -m pip install mypy==2.4.1
+      - name: Install pyarrow
+        run: python -m pip install pyarrow==19.0.1
       - name: unittest (including live E2E against normad)
         env:
           NORMAD_BIN: ${{ github.workspace }}/target/debug/normad
@@ -154,8 +173,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: normad

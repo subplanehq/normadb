@@ -56,13 +56,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common::*;
 use futures::stream::{self, BoxStream, StreamExt};
-use normadb_build::segment::load_wal_data;
-use normadb_build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
 use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
-use normadb_commit::{
-    create_database, estimate_ids, rebuild_wal_delta_patch, CommitOutcome, Committer,
-    GroupCommitOutcome, GroupOp, StageOptions, IDEMPOTENCY_MISMATCH_RULE,
-};
 use normadb_maint::{
     check_exact_replay, compact_all, compute_liveness, execute_compaction, execute_wal_flush,
     gc_plan, gc_sweep, plan_wal_flush, select_wal_flush_plan, verify, GcPlanReport, GcSweepReport,
@@ -76,6 +70,12 @@ use normadb_store::{
     RetryConfig, S3Config, SegmentEntry,
 };
 use normadb_types::{DbSettings, ErrorCode, Result, Sha256, TimestampUs, Tx};
+use normadb_write::build::segment::load_wal_data;
+use normadb_write::build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
+use normadb_write::commit::{
+    create_database, estimate_ids, rebuild_wal_delta_patch, CommitOutcome, Committer,
+    GroupCommitOutcome, GroupOp, StageOptions, IDEMPOTENCY_MISMATCH_RULE,
+};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -916,6 +916,7 @@ struct S3Target {
     _mock: Option<MockS3Server>,
 }
 
+#[expect(clippy::disallowed_methods, reason = "test harness wall clock")]
 fn unique_prefix(test: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()

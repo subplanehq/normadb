@@ -23,7 +23,6 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use common::*;
-use normadb_build::DatabaseSnapshot;
 use normadb_maint::{
     compact_all, compact_segments, execute_compaction, select_compaction_plan, verify,
     CompactionReason, VerifyCheck, VerifyReport,
@@ -35,6 +34,7 @@ use normadb_types::{
     brute_force_winner, Day, DbSettings, Identity, Lifecycle, SegmentId, StateHistoryPolicy,
     TargetType, TimestampUs, VersionId,
 };
+use normadb_write::build::DatabaseSnapshot;
 use serde_json::{json, Value};
 
 const SEALED: &str = "court:sealed";

@@ -8,6 +8,14 @@ allow-print-in-tests = true
 
 disallowed-types = [
     { path = "std::collections::LinkedList", reason = "Use Vec or VecDeque instead (rust-skills coll-seq-choice)" },
+    { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration, or #[expect(clippy::disallowed_types, reason = \"...\")] when iteration order cannot escape" },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration, or #[expect(clippy::disallowed_types, reason = \"...\")] when iteration order cannot escape" },
+]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Inject clocks at the process boundary for determinism, or #[expect(clippy::disallowed_methods, reason = \"...\")]" },
+    { path = "chrono::Utc::now", reason = "Inject clocks at the process boundary for determinism, or #[expect(clippy::disallowed_methods, reason = \"...\")]" },
+    { path = "rand::thread_rng", reason = "Use an explicit seeded RNG for determinism" },
 ]
 
 doc-valid-idents = [

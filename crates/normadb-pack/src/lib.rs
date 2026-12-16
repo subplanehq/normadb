@@ -4,10 +4,11 @@
 //! computes the canonical pack hash that pins a database to a pack version.
 //!
 //! Layering: this crate may depend only on the NormaDB crates listed in its
-//! `Cargo.toml`; see `spec/10-roadmap.md` §7 for the repository layout.
+//! `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 //!
 //! Modules:
 //!
+//! * [`analyzers`]: the frozen built-in tokenizers, filters and atomic patterns;
 //! * [`model`]: the serde model of the TOML document;
 //! * [`schema`]: name grammar, registry, limits, pattern dialect;
 //! * [`hash`]: the canonical pack hash (spec 05 §1);
@@ -22,6 +23,7 @@
 //! assert_eq!(pack.edge_kind_by_name("overrules").unwrap().id, 12);
 //! ```
 
+pub mod analyzers;
 pub mod compiled;
 pub mod evolution;
 pub mod hash;

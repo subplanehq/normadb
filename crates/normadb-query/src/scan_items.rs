@@ -1,14 +1,14 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
-use normadb_build::DatabaseSnapshot;
 use normadb_canonical::{EdgeRow, MentionRow};
 use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{
     Day, EdgeId, MentionId, NodeId, NormaError, Result, TargetType, VersionId, DAY_MAX,
 };
+use normadb_write::build::DatabaseSnapshot;
 use serde::Serialize;
 
 use crate::scan::DayBounds;
@@ -158,7 +158,7 @@ impl Filter {
         &self,
         view: &View,
         m: &MentionHead,
-        anchors: &mut HashMap<VersionId, bool>,
+        anchors: &mut BTreeMap<VersionId, bool>,
     ) -> bool {
         view.ctx.lifecycle_ok(m.lifecycle)
             && self.kind_ok(m.kind)
@@ -354,7 +354,7 @@ async fn mention_hits(
     after: Option<MentionId>,
     keep: usize,
 ) -> Result<Hits<(MentionHead, MentionLoc)>> {
-    let mut anchors = HashMap::new();
+    let mut anchors = BTreeMap::new();
     let mut hits = Hits::new(f, keep);
     let past = |id: MentionId| after.is_none_or(|a| id > a);
     if let Some(snap) = view.snapshot() {
@@ -526,7 +526,7 @@ async fn mention_rows(
             wanted.entry(seg).or_default().push(pos);
         }
     }
-    let mut stored: HashMap<(usize, u64), MentionRow> = HashMap::with_capacity(items.len());
+    let mut stored: BTreeMap<(usize, u64), MentionRow> = BTreeMap::new();
     for (seg, mut positions) in wanted {
         positions.sort_unstable();
         positions.dedup();

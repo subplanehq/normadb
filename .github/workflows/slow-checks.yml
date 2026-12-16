@@ -63,8 +63,6 @@ jobs:
             -e RUSTFS_ACCESS_KEY -e RUSTFS_SECRET_KEY \
             rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: s3-live
@@ -98,23 +96,26 @@ jobs:
 
   determinism-g3:
     name: Determinism G3 (${{ matrix.target.name }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         target:
           - name: portable-x86-64
+            runner: ubuntu-latest
             rustflags: "-C target-cpu=x86-64"
           - name: native
+            runner: ubuntu-latest
             rustflags: "-C target-cpu=native"
+          - name: arm64
+            runner: ubuntu-24.04-arm
+            rustflags: ""
     env:
       RUSTFLAGS: ${{ matrix.target.rustflags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: g3-${{ matrix.target.name }}
@@ -156,7 +157,8 @@ jobs:
           pattern: g3-*
           merge-multiple: true
           path: g3
-      - name: Fingerprints are identical across SIMD targets
+      - name: Fingerprints are identical across SIMD and ISA targets
         run: |
           cat g3/*.sha256
           diff -u g3/portable-x86-64.sha256 g3/native.sha256
+          diff -u g3/portable-x86-64.sha256 g3/arm64.sha256

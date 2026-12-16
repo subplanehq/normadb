@@ -1,6 +1,10 @@
 //! Bearer-token verification (spec 08 §3): a static token map or OIDC JWTs
 //! verified with locally configured keys.
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "O(1) token lookup by SHA-256; iteration order never affects output"
+)]
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::str::FromStr;
@@ -27,6 +31,10 @@ pub const ANY_DATABASE: &str = "*";
 ///
 /// Its `Debug` output shows neither tokens nor their hashes, only how many
 /// are configured (`obs-no-sensitive-data`).
+#[expect(
+    clippy::disallowed_types,
+    reason = "O(1) token lookup by SHA-256; iteration order never affects output"
+)]
 pub enum Verifier {
     /// Tokens looked up by their SHA-256.
     Static(HashMap<Sha256, Identity>),
@@ -81,6 +89,10 @@ impl Verifier {
     ///
     /// Fails on a duplicate token, an invalid label, or an invalid or
     /// duplicate grant pattern.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "O(1) token lookup by SHA-256; iteration order never affects output"
+    )]
     pub fn from_static_entries(entries: &[StaticTokenEntry]) -> anyhow::Result<Self> {
         let mut map = HashMap::with_capacity(entries.len());
         for e in entries {
@@ -710,6 +722,7 @@ mod tests {
     use jsonwebtoken::{encode, EncodingKey, Header};
     use serde_json::json;
 
+    #[expect(clippy::disallowed_methods, reason = "HTTP edge JWT expiration check")]
     fn now() -> i64 {
         chrono::Utc::now().timestamp()
     }

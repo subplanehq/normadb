@@ -21,13 +21,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use normadb_build::DatabaseSnapshot;
 use normadb_query::context::resolve_labels;
 use normadb_query::{LookupRequest, QueryEngine, QueryInput, QueryRequest};
 use normadb_store::{DatabaseStore, Manifest};
 use normadb_types::{
     brute_force_winner, Day, Identity, Lifecycle, NodeId, Permission, TargetType, VersionId,
 };
+use normadb_write::build::DatabaseSnapshot;
 
 use super::{CheckResult, Issues, VerifyCheck};
 use crate::content::created_batch;
@@ -191,7 +191,7 @@ pub(super) async fn check_oracle(store: &Arc<DatabaseStore>, head: &Manifest) ->
     let snap = match DatabaseSnapshot::load_with_policy(
         store,
         head,
-        normadb_build::SupersessionPolicy::from_pack(&pack),
+        normadb_write::build::SupersessionPolicy::from_pack(&pack),
     )
     .await
     {

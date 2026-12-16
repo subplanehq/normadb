@@ -7,9 +7,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::error::{NormaError, Result};
 
 /// Maximum length of a URI, in bytes.
-pub const MAX_URI_BYTES: usize = 1024;
+pub const MAX_URI_BYTES: usize = crate::limits::MAX_URI_BYTES;
 /// Maximum length of a scope path, in bytes.
-pub const MAX_SCOPE_BYTES: usize = 1024;
+pub const MAX_SCOPE_BYTES: usize = crate::limits::MAX_SCOPE_BYTES;
 
 #[inline]
 const fn is_forbidden_byte(b: u8) -> bool {

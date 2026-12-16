@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use normadb_build::segment::SegmentData;
 use normadb_canonical::{
     batch_to_vector_rows, batches_to_rows, AclSetRow, CanonicalFormat, CanonicalRow, EdgeRow,
     EdgeStateRow, ErasureRow, FormatRegistry, MentionRow, MentionStateRow, NodeRow, NodeStateRow,
@@ -12,6 +11,7 @@ use normadb_canonical::{
 };
 use normadb_store::{CanonicalFileRef, DatabaseStore, FileRef, SegmentEntry};
 use normadb_types::{NormaError, Result};
+use normadb_write::build::segment::SegmentData;
 
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
 

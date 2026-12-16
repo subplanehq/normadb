@@ -11,7 +11,7 @@
   <a href="sdk/python/README.md">Python</a> &nbsp;·&nbsp;
   <a href="sdk/typescript/README.md">TypeScript</a> &nbsp;·&nbsp;
   <a href="packs">Domain Packs</a> &nbsp;·&nbsp;
-  <a href="spec/00-overview.md">Spec</a>
+  <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
 <hr>
@@ -116,17 +116,20 @@ plugins. No queries across databases.
 
 v0.1 is implemented: the engine, the `normad` server, `memory://`, `file://`
 and `s3://` storage, a conformance oracle, benchmarks and three SDKs. On-disk
-formats are not yet declared stable; [spec/10](spec/10-roadmap.md) lists the
-gates that must pass first.
+formats are pre-v1 and not yet declared stable; see
+[docs/semantics.md](docs/semantics.md#5-compatibility--versioning).
 
 ## Documentation
 
 | Where | For |
 |---|---|
-| [Specification](spec/00-overview.md) | The normative design, `spec/00` to `spec/10` |
+| [Architecture](ARCHITECTURE.md) | End goals, module map and data flows |
+| [Semantics & guarantees](docs/semantics.md) | Tritemporal model, core concepts and system guarantees |
+| [Design laws](docs/laws.md) | Whole-system laws and gate matrix |
+| [CODE_RULES.md](CODE_RULES.md) | Implementation design laws |
 | [SDKs](sdk) | Rust, Python and TypeScript clients, each with its own README |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Setup, checks and pull request rules |
-| [SECURITY.md](SECURITY.md) | Reporting a vulnerability privately |
+| [.github/SECURITY.md](.github/SECURITY.md) | Reporting a vulnerability privately |
 
 ## License
 

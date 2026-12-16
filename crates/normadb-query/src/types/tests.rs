@@ -1,0 +1,30 @@
+use super::*;
+
+#[test]
+fn query_request_defaults_and_unknown_fields() {
+    let r: QueryRequest = serde_json::from_str(r#"{"query": {"text": "x"}}"#).unwrap();
+    assert_eq!(r.retrieval, RetrievalConfig::default());
+    assert!(r.closure.is_none());
+    assert_eq!(r.budget.resolved_max_bytes(), DEFAULT_MAX_BYTES);
+    let r: QueryRequest =
+        serde_json::from_str(r#"{"query": {"text": "x"}, "closure": null}"#).unwrap();
+    assert_eq!(r.closure, Some(None));
+    let r: QueryRequest =
+        serde_json::from_str(r#"{"query": {"text": "x"}, "closure": {"profile": "p"}}"#).unwrap();
+    assert_eq!(
+        r.closure,
+        Some(Some(ClosureRef {
+            profile: "p".into()
+        }))
+    );
+    assert!(serde_json::from_str::<QueryRequest>(r#"{"query": {}, "bogus": 1}"#).is_err());
+    assert!(
+        serde_json::from_str::<QueryRequest>(r#"{"query": {}, "retrieval": {"x": 1}}"#).is_err()
+    );
+    let b = BudgetConfig {
+        max_bytes: None,
+        max_tokens: Some(6000),
+        bytes_per_token_milli: None,
+    };
+    assert_eq!(b.resolved_max_bytes(), 24_000);
+}

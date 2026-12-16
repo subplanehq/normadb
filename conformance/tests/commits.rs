@@ -27,15 +27,9 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use normadb_build::{
-    build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
-    CommitRequest, DatabaseSnapshot, InputVector, LoadScope, SegmentBuilder, SegmentData,
-    SidecarBuildContext,
-};
 use normadb_canonical::{
     batches_to_rows, CanonicalFormat, ChangeRow, NodeRow, NodeStateRow, ParquetFormat,
 };
-use normadb_commit::{estimate_ids, Committer, ReviewSubmission, ReviewsRequest};
 use normadb_conformance::golden::{
     empty_db_with_pack, golden_vector, reader, reviewer, writer, GoldenBatch, GoldenDb, GoldenKind,
     CLINICAL_PACK, LEGAL_PACK, PRODUCER,
@@ -49,6 +43,12 @@ use normadb_types::{
     Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, Permission, Result, SegmentId, TargetType,
     Tx, VersionId, FLAG_REVERIFY_NEEDED,
 };
+use normadb_write::build::{
+    build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
+    CommitRequest, DatabaseSnapshot, InputVector, LoadScope, SegmentBuilder, SegmentData,
+    SidecarBuildContext,
+};
+use normadb_write::commit::{estimate_ids, Committer, ReviewSubmission, ReviewsRequest};
 use serde_json::{json, Value};
 
 const SCENARIO_PACK: &str = include_str!("../vectors/scenario.pack.toml");
@@ -146,7 +146,7 @@ fn verified(from: &str, to: Option<&str>) -> Value {
     json!({"state": s})
 }
 
-async fn commit(db: &mut GoldenDb, b: GoldenBatch) -> Result<normadb_commit::CommitOutcome> {
+async fn commit(db: &mut GoldenDb, b: GoldenBatch) -> Result<normadb_write::commit::CommitOutcome> {
     db.commit(b).await
 }
 
@@ -1083,7 +1083,7 @@ async fn reviews(rec: &mut Rec) {
         who: &Identity,
         v: u64,
         verdict: &str,
-    ) -> normadb_commit::ReviewTargetOutcome {
+    ) -> normadb_write::commit::ReviewTargetOutcome {
         let r = db
             .committer
             .submit_reviews(

@@ -31,4 +31,4 @@ two committers fencing each other through WAL group commit for
 `just check`. Compaction must preserve sidecar bytes and query results, so
 run `just g3` when touching it.
 
-Spec: [07 Maintenance](../../spec/07-maintenance.md).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#5-how-the-pieces-work-together).

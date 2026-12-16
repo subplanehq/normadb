@@ -1,6 +1,6 @@
 //! Stage 3: authority reranking and variant collapse (spec 06 §5).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use normadb_arith::rrf::rrf_channel_score;
 use normadb_types::{NodeId, NormaError, Result, VersionId, DAY_MIN};
@@ -36,7 +36,7 @@ fn ck(v: Option<i64>) -> Result<i64> {
 /// `(base desc, version_id asc)`.
 pub(crate) async fn score(view: &View, s2: &Stage2) -> Result<Vec<Candidate>> {
     let rr = &view.pack().definition().rerank;
-    let mut acc: HashMap<VersionId, (i64, ChannelRanks)> = HashMap::new();
+    let mut acc: BTreeMap<VersionId, (i64, ChannelRanks)> = BTreeMap::new();
     for c in &s2.channels {
         for (&vid, &(rank, score)) in &c.version_rank {
             let add = rrf_channel_score(c.weight, rr.rrf_k, rank)?;
@@ -144,7 +144,7 @@ pub(crate) fn seeds(window: Vec<Candidate>, cfg: &RetrievalConfig) -> Vec<Seed> 
             .collect();
     }
     let mut out: Vec<Seed> = Vec::with_capacity(window.len().min(k));
-    let mut by_node: HashMap<NodeId, usize> = HashMap::with_capacity(window.len());
+    let mut by_node: BTreeMap<NodeId, usize> = BTreeMap::new();
     for c in window {
         match by_node.get(&c.survivor).and_then(|&i| out.get_mut(i)) {
             Some(seed) => seed.variants.push(c),

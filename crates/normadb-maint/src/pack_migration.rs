@@ -22,16 +22,16 @@
 //! (`min_asserted_at`, `has_undated`) is taken from the rebuild. Changing
 //! `supersession` is a forbidden pack change, so shadow records never change
 //! here. The committer rewrites every live state patch under the new pack
-//! and epoch in the same `pack` commit (`normadb_commit::patches`), so
+//! and epoch in the same `pack` commit (`normadb_write::commit::patches`), so
 //! patches stay rebuildable too.
 
 use std::collections::BTreeMap;
 
-use normadb_build::segment::{rebuild_segment_sidecars_from_canonical, BuiltSidecars};
-use normadb_commit::Committer;
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
 use normadb_store::{layout, IndexFileRef, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{ErrorCode, NormaError, Result, Sha256};
+use normadb_write::build::segment::{rebuild_segment_sidecars_from_canonical, BuiltSidecars};
+use normadb_write::commit::Committer;
 
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
 

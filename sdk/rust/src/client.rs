@@ -12,21 +12,20 @@ use url::Url;
 
 use crate::batch::{BatchClient, BatchOptions};
 use crate::error::{code_for_status, ErrorBody, NormaClientError, Result};
-use crate::system_of_record::{
-    CreateDatabaseRequest, CreateDraftRequest, CreateVersionRequest, DatabaseDeleted,
-    DatabaseEntry, DatabaseInfo, DatabaseList, DatabaseMounted, DatabaseUnmounted, Draft,
-    DraftCreated, DraftDeleted, DraftPreview, DraftSummary, InteractiveReviewsRequest,
-    ListDatabasesOptions, MountDatabaseRequest, MutateRequest, MutationOutcome, RetractRequest,
-    SaveDraftRequest, StatePatchRequest, SyncOutcome, SyncRequest,
-};
-use crate::types::{
-    AuditRecord, ChangeRow, ChangesResponse, CommitOutcome, CommitResult, CompactReport,
-    CompactRequest, CreatePinRequest, DatabaseCreated, EdgeId, EraseRequest, EvidencePack,
-    HeadResponse, HealthStatus, LookupCurrentVersion, LookupHistoryVersion, LookupRequest,
-    LookupResponse, OpenBatchRequest, PackInfo, Pin, QueryRequest, QueryResult, ReplayRequest,
-    ReplayResponse, ReviewsOutcome, ReviewsRequest, RollbackRequest, ScanEdgeRow, ScanMentionRow,
-    ScanRequest, ScanResponse, ScanRow, ScanTarget, SettingsInfo, TextRequest, TextResponse,
-    TraverseEntry, TraverseRequest, TraverseResponse, Tx, VerifyCheck, VerifyReport, VersionId,
+use crate::system_of_record::ListDatabasesOptions;
+use normadb_protocol::{
+    redact_url, AuditRecord, ChangeRow, ChangesResponse, CommitOutcome, CommitResult,
+    CompactReport, CompactRequest, CreateDatabaseRequest, CreateDraftRequest, CreatePinRequest,
+    CreateVersionRequest, DatabaseCreated, DatabaseDeleted, DatabaseEntry, DatabaseInfo,
+    DatabaseList, DatabaseMounted, DatabaseUnmounted, Draft, DraftCreated, DraftDeleted,
+    DraftPreview, DraftSummary, EdgeId, EraseRequest, EvidencePack, HeadResponse, HealthStatus,
+    InteractiveReviewsRequest, LookupCurrentVersion, LookupHistoryVersion, LookupRequest,
+    LookupResponse, MountDatabaseRequest, MutateRequest, MutationOutcome, OpenBatchRequest,
+    PackInfo, Pin, QueryRequest, QueryResult, ReplayRequest, ReplayResponse, RetractRequest,
+    ReviewsOutcome, ReviewsRequest, RollbackRequest, SaveDraftRequest, ScanEdgeRow, ScanMentionRow,
+    ScanRequest, ScanResponse, ScanRow, ScanTarget, SettingsInfo, StatePatchRequest, SyncOutcome,
+    SyncRequest, TextRequest, TextResponse, TraverseEntry, TraverseRequest, TraverseResponse, Tx,
+    VerifyCheck, VerifyReport, VersionId,
 };
 
 /// `x-normadb-tx`: the commit served.
@@ -310,17 +309,6 @@ impl std::fmt::Debug for NormaClientBuilder {
             )
             .field("http", &self.http.is_some())
             .finish()
-    }
-}
-
-/// `url` with any password replaced, for `Debug` output.
-pub(crate) fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
-    match Url::parse(url) {
-        Ok(mut u) if u.password().is_some() => match u.set_password(Some("redacted")) {
-            Ok(()) => std::borrow::Cow::Owned(u.into()),
-            Err(()) => std::borrow::Cow::Borrowed(REDACTED),
-        },
-        _ => std::borrow::Cow::Borrowed(url),
     }
 }
 
@@ -777,8 +765,8 @@ impl DatabaseClient {
     }
 
     /// `POST /lookup`. With `history: true` versions are
-    /// [`LookupVersion::History`](crate::types::LookupVersion::History), otherwise
-    /// [`LookupVersion::Current`](crate::types::LookupVersion::Current).
+    /// [`LookupVersion::History`](crate::LookupVersion::History), otherwise
+    /// [`LookupVersion::Current`](crate::LookupVersion::Current).
     ///
     /// # Errors
     ///

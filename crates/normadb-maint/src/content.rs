@@ -28,18 +28,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use normadb_build::segment::{load_segment_data, load_wal_data, LoadScope};
-use normadb_build::snapshot::{parse_target_type, ItemEntry};
-use normadb_build::{
-    blank_review, blank_source, erasure_node, load_passage_keys, review_is_blank, source_is_blank,
-    DatabaseSnapshot, SegmentData, SnapshotView, SupersessionPolicy,
-};
 use normadb_canonical::{EdgeRow, MentionRow, NodeRow, ReviewRow, TableKind, VersionRow};
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
 use normadb_types::{
     erased_node_uri, EdgeId, MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType,
     Tx, VersionId,
+};
+use normadb_write::build::segment::{load_segment_data, load_wal_data, LoadScope};
+use normadb_write::build::snapshot::{parse_target_type, ItemEntry};
+use normadb_write::build::{
+    blank_review, blank_source, erasure_node, load_passage_keys, review_is_blank, source_is_blank,
+    DatabaseSnapshot, SegmentData, SnapshotView, SupersessionPolicy,
 };
 
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};

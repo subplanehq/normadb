@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use normad::{DatabaseConfig, NormadApp, ServerConfig};
-use normadb_commit::create_database;
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, ObjectStoreClient};
 use normadb_types::{NormaError, Tx};
+use normadb_write::commit::create_database;
 
 const LEGAL: &str = include_str!("../../../packs/legal.pack.toml");
 const DATABASES: usize = 100;

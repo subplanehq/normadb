@@ -1,0 +1,73 @@
+//! Head and change-log request and response types.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::common::{PackEcho, TimestampUs, Tx};
+
+/// `GET /head`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HeadResponse {
+    /// The database ID.
+    #[serde(default)]
+    pub db_id: Option<String>,
+    /// The head commit.
+    pub tx: Tx,
+    /// Its manifest hash.
+    #[serde(default)]
+    pub manifest_sha256: Option<String>,
+    /// When it was committed (µs).
+    #[serde(default)]
+    pub committed_at: Option<TimestampUs>,
+    /// Layout epoch.
+    #[serde(default)]
+    pub layout_epoch: Option<u64>,
+    /// The pack in force.
+    #[serde(default)]
+    pub pack: Option<PackEcho>,
+    /// The settings in force.
+    #[serde(default)]
+    pub settings: Option<Value>,
+    /// Number of live segments.
+    #[serde(default)]
+    pub segments: Option<u64>,
+    /// Other members.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A change-log row (spec 03 §9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChangeRow {
+    /// The commit.
+    pub tx: Tx,
+    /// Order within it.
+    pub seq: u64,
+    /// `add`, `state`, `correct`, `review`, `resolve`, `redirect`, `erase`,
+    /// `withdraw`.
+    pub op: String,
+    /// `node`, `version`, `edge`, `mention`.
+    pub entity: String,
+    /// The item's ID.
+    pub id: u64,
+    /// The node URI, if any.
+    #[serde(default)]
+    pub uri: Option<String>,
+    /// The batch.
+    pub batch_id: String,
+    /// `request`, `trigger:<name>` or `rollback`.
+    pub cause: String,
+}
+
+/// `GET /changes`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChangesResponse {
+    /// Rows.
+    pub changes: Vec<ChangeRow>,
+    /// Cursor for the next call.
+    #[serde(default)]
+    pub next_from_tx: Option<Tx>,
+    /// The head when the page was read.
+    #[serde(default)]
+    pub head_tx: Option<Tx>,
+}

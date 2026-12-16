@@ -2,13 +2,13 @@
 //! compilation: the name grammar, the built-in analyzer registry, limits,
 //! semantic versions and the atomic-pattern dialect (spec 05).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
-use normadb_analyzers::{
-    compile_pattern, AnalyzerError, AtomicPatternSpec, CompiledPattern, NormalizeMode,
-};
 use normadb_types::{NormaError, Result};
 
+use crate::analyzers::{
+    compile_pattern, AnalyzerError, AtomicPatternSpec, CompiledPattern, NormalizeMode,
+};
 use crate::model::{NodeClass, PackDefinition, CLASS_PREFIX};
 
 /// The only `normadb` format version this crate accepts.
@@ -17,24 +17,24 @@ pub const NORMADB_FORMAT: &str = "0.1";
 /// Maximum length of a pack name (`[a-z][a-z0-9_]{0,63}`).
 pub const MAX_NAME_LEN: usize = 64;
 /// Maximum number of node kinds.
-pub const MAX_NODE_KINDS: usize = 65_535;
+pub const MAX_NODE_KINDS: usize = normadb_types::limits::MAX_NODE_KINDS;
 /// Maximum number of edge kinds.
-pub const MAX_EDGE_KINDS: usize = 65_535;
+pub const MAX_EDGE_KINDS: usize = normadb_types::limits::MAX_EDGE_KINDS;
 /// Number of negative-treatment categories (bits of the `u64` mask).
 pub const MAX_NEGATIVE_CATEGORIES: u8 = 64;
 /// Maximum number of pack-declared flags (bits 8 to 31).
 pub const MAX_PACK_FLAGS: usize = 24;
 /// Maximum number of vector spaces.
-pub const MAX_VECTOR_SPACES: usize = 8;
+pub const MAX_VECTOR_SPACES: usize = normadb_types::limits::MAX_VECTOR_SPACES;
 /// Maximum number of lexical fields.
-pub const MAX_LEXICAL_FIELDS: usize = 8;
+pub const MAX_LEXICAL_FIELDS: usize = normadb_types::limits::MAX_LEXICAL_FIELDS;
 /// Smallest vector dimension.
 pub const MIN_VECTOR_DIM: u32 = 8;
 /// Largest vector dimension.
-pub const MAX_VECTOR_DIM: u32 = 8192;
-/// Maximum size of an atomic pattern, in bytes (owned by
-/// `normadb-analyzers`).
-pub use normadb_analyzers::MAX_PATTERN_BYTES;
+pub const MAX_VECTOR_DIM: u32 = normadb_types::limits::MAX_VECTOR_DIM_U32;
+/// Maximum size of an atomic pattern, in bytes (owned by the `analyzers`
+/// module).
+pub use crate::analyzers::MAX_PATTERN_BYTES;
 /// Maximum lexical field boost.
 pub const MAX_BOOST: u32 = 1000;
 /// Maximum `k1_milli`.
@@ -42,7 +42,7 @@ pub const MAX_K1_MILLI: u32 = 10_000;
 /// Maximum `b_milli`.
 pub const MAX_B_MILLI: u32 = 1_000;
 /// Maximum number of steps in a closure rule.
-pub const MAX_CLOSURE_STEPS: usize = 2;
+pub const MAX_CLOSURE_STEPS: usize = normadb_types::limits::MAX_CLOSURE_STEPS;
 /// First bit available to pack flags.
 pub const FIRST_PACK_FLAG_BIT: u8 = 8;
 /// Last bit available to pack flags.
@@ -53,12 +53,12 @@ pub const REVERIFY_NEEDED: &str = "reverify_needed";
 pub const REVERIFY_NEEDED_BIT: u8 = 0;
 
 /// Tokenizers of the v0.1 built-in registry (spec 05 §10.2), as defined by
-/// `normadb-analyzers`, the single source of truth.
-pub const REGISTRY_TOKENIZERS: &[&str] = &normadb_analyzers::TOKENIZERS;
+/// the `analyzers` module, the single source of truth.
+pub const REGISTRY_TOKENIZERS: &[&str] = &crate::analyzers::TOKENIZERS;
 
-/// Filters of the v0.1 built-in registry (spec 05 §10.2), as defined by
-/// `normadb-analyzers`.
-pub const REGISTRY_FILTERS: &[&str] = &normadb_analyzers::FILTERS;
+/// Filters of the v0.1 built-in registry (spec 05 §10.2), as defined by the
+/// `analyzers` module.
+pub const REGISTRY_FILTERS: &[&str] = &crate::analyzers::FILTERS;
 
 /// Whether `name` matches `[a-z][a-z0-9_]{0,63}`.
 #[must_use]
@@ -79,14 +79,14 @@ pub fn is_valid_name(name: &str) -> bool {
 #[must_use]
 #[inline]
 pub fn is_registry_tokenizer(name: &str) -> bool {
-    normadb_analyzers::is_known_tokenizer(name)
+    crate::analyzers::is_known_tokenizer(name)
 }
 
 /// Whether `name` is a built-in registry filter.
 #[must_use]
 #[inline]
 pub fn is_registry_filter(name: &str) -> bool {
-    normadb_analyzers::is_known_filter(name)
+    crate::analyzers::is_known_filter(name)
 }
 
 /// Parses a node class name (`authority`, `claim`, `entity`, `container`).
@@ -178,7 +178,7 @@ pub fn parse_semver(s: &str) -> Result<SemVer> {
 }
 
 /// Checks an atomic pattern with the analyzer compiler
-/// ([`normadb_analyzers::compile_pattern`]), so a pack validates exactly the
+/// ([`crate::analyzers::compile_pattern`]), so a pack validates exactly the
 /// patterns the engine can compile: at most [`MAX_PATTERN_BYTES`] bytes,
 /// RE2 syntax, no inline flag other than `i`, and no empty match.
 ///
@@ -224,15 +224,15 @@ pub fn resolve_endpoints(def: &PackDefinition, refs: &[String]) -> (BTreeSet<usi
 /// `Iterator::position`, so invalid packs resolve as before.
 #[derive(Debug)]
 pub(crate) struct NodeKindIndex<'a> {
-    by_name: HashMap<&'a str, usize>,
-    by_class: HashMap<NodeClass, Vec<usize>>,
+    by_name: BTreeMap<&'a str, usize>,
+    by_class: BTreeMap<NodeClass, Vec<usize>>,
 }
 
 impl<'a> NodeKindIndex<'a> {
     /// Indexes the node kinds of `def`.
     pub(crate) fn new(def: &'a PackDefinition) -> Self {
-        let mut by_name = HashMap::with_capacity(def.node_kind.len());
-        let mut by_class: HashMap<NodeClass, Vec<usize>> = HashMap::new();
+        let mut by_name = BTreeMap::new();
+        let mut by_class: BTreeMap<NodeClass, Vec<usize>> = BTreeMap::new();
         for (i, k) in def.node_kind.iter().enumerate() {
             by_name.entry(k.name.as_str()).or_insert(i);
             by_class.entry(k.class).or_default().push(i);
@@ -279,8 +279,8 @@ mod tests {
 
     #[test]
     fn registry_is_the_analyzers_registry() {
-        assert_eq!(REGISTRY_TOKENIZERS, normadb_analyzers::TOKENIZERS);
-        assert_eq!(REGISTRY_FILTERS, normadb_analyzers::FILTERS);
+        assert_eq!(REGISTRY_TOKENIZERS, crate::analyzers::TOKENIZERS);
+        assert_eq!(REGISTRY_FILTERS, crate::analyzers::FILTERS);
         assert!(is_registry_tokenizer("unicode_v1"));
         assert!(is_registry_filter("en_porter2_v1"));
         assert!(!is_registry_filter("unicode_v1"));

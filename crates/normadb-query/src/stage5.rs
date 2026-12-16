@@ -1,6 +1,6 @@
 //! Stage 5: evidence packing (spec 06 §7) and the presented items.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_types::{LocalSpan, Result, FLAG_REVERIFY_NEEDED};
 
@@ -130,7 +130,7 @@ pub(crate) async fn run(
 ) -> Result<Packed> {
     let mut remaining = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut out = Packed::default();
-    let mut packed_attached: HashMap<usize, (String, bool)> = HashMap::new();
+    let mut packed_attached: BTreeMap<usize, (String, bool)> = BTreeMap::new();
     let mut packed_seeds: Vec<usize> = Vec::new();
     let mut seed_bodies: Vec<Option<SeedBody>> = vec![None; seeds.len()];
 
@@ -147,7 +147,7 @@ pub(crate) async fn run(
             })
             .collect();
         let mut closure_texts: Vec<(usize, String, bool)> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         for l in &sc.links {
             if let (true, Target::Attached(a)) = (l.required, &l.target) {
                 if !packed_attached.contains_key(a) && seen.insert(*a) {

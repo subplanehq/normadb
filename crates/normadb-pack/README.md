@@ -11,16 +11,35 @@ document that gives a database its domain rules.
 - `pack_hash`, `canonical_json`: hashing over canonical JSON.
 - `classify_pack_change`: online, layout or forbidden pack changes.
 - `compare_graph_priority`: the pack's graph priority order.
+- `analyzers` (`pub mod analyzers`): the frozen built-in analyzer registry:
+  tokenizers, filters and atomic patterns used to build lexical indexes and to
+  analyze query text.
+  - `AnalyzerConfig`, compiled into a `CompiledAnalyzer`: a tokenizer, then
+    filters, with atomic patterns kept whole.
+  - `TOKENIZERS`, `FILTERS`, `is_known_tokenizer`, `is_known_filter`: the
+    registry (`unicode_v1`, `whitespace_v1`, `cjk_bigram_v1`, `lowercase_v1`,
+    `nfkc_v1`, `strip_marks_v1`, `ascii_fold_v1`, `ar_normalize_v1`,
+    `ar_light10_v1` and Snowball stemmers).
+  - `compile_pattern`, `AtomicPatternSpec`: atomic patterns from the pack.
+
+Registry entries are frozen. A behaviour change ships under a new name; never
+change what an existing name produces. `tools/gen_tables.py` regenerates the
+Unicode 16.0 tables in `src/analyzers/tables.rs`.
 
 ## Tests
 
 `tests/packs.rs` (the reference packs in `packs/`), `tests/validation.rs`,
 `tests/adversarial.rs`, `tests/evolution.rs`, `tests/hash.rs`,
-`tests/priority.rs`.
+`tests/priority.rs`, `tests/analyzers_golden.rs` and
+`tests/analyzers_properties.rs`, plus `conformance/vectors/analyzers.json`
+checked by `conformance/tests/analyzers.rs`.
 
 ## Gates
 
-`just check`. The pack hash is pinned in manifests and golden vectors, so a
-change to hashing or canonical JSON needs `just g3` and a format decision.
+`just check` and `just g3`: the pack hash is pinned in manifests and golden
+vectors, and analyzer output feeds lexical sidecars and query hashes. A change
+to hashing, canonical JSON, or a frozen analyzer entry needs `just g3` and a
+format decision.
 
-Spec: [05 Domain Packs](../../spec/05-domain-packs.md).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#4-module-map--dependency-boundaries),
+[docs/semantics.md](../../docs/semantics.md#3-authority-lifecycle-permissions--closure).

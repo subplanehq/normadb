@@ -8,7 +8,7 @@
 //!   hash and the stored bytes. The rebuilt zone map (`min_asserted_at`,
 //!   `has_undated`, …) must equal the manifest's.
 //! * **State patches.** Every live patch is rebuilt with
-//!   [`normadb_commit::rebuild_segment_patch`] from the canonical rows at
+//!   [`normadb_write::commit::rebuild_segment_patch`] from the canonical rows at
 //!   the patch's commit, under the pack and layout epoch its header names,
 //!   and compared byte for byte (24-byte overrides and `soff`/`srec` shadow
 //!   lists included). The patch must also not be stale: rebuilt from the
@@ -17,7 +17,7 @@
 //!   write-ahead log entries at or below `t`; later entries' changes are
 //!   carried by their delta patches.
 //! * **Delta patches.** Every live WAL entry's delta patch is rebuilt with
-//!   [`normadb_commit::rebuild_wal_delta_patch`] from the canonical rows of
+//!   [`normadb_write::commit::rebuild_wal_delta_patch`] from the canonical rows of
 //!   the manifest that wrote it and compared byte for byte (D44); an entry
 //!   whose commit state lost a file to erasure or retention is skipped.
 //!
@@ -29,16 +29,18 @@
 
 use std::collections::BTreeMap;
 
-use normadb_build::segment::{
-    load_segment_data, load_wal_data, rebuild_segment_sidecars_from_canonical, LoadScope,
-};
-use normadb_build::DatabaseSnapshot;
-use normadb_commit::{rebuild_segment_patch, rebuild_wal_delta_patch, segment_patch_overrides};
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
 use normadb_sidecar::RowsSidecar;
 use normadb_store::{layout, DatabaseStore, Manifest, SegmentEntry};
 use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Sha256, Tx};
+use normadb_write::build::segment::{
+    load_segment_data, load_wal_data, rebuild_segment_sidecars_from_canonical, LoadScope,
+};
+use normadb_write::build::DatabaseSnapshot;
+use normadb_write::commit::{
+    rebuild_segment_patch, rebuild_wal_delta_patch, segment_patch_overrides,
+};
 
 use super::{CheckResult, Issues, VerifyCheck};
 use crate::content::{load_segments_ordered, snapshot_of};
@@ -170,8 +172,8 @@ struct PatchContext<'a> {
     head: &'a Manifest,
     head_pack: &'a DomainPack,
     head_snap: &'a DatabaseSnapshot,
-    meta: &'a [(SegmentId, normadb_build::SegmentData)],
-    wal: &'a [(SegmentId, Tx, normadb_build::SegmentData)],
+    meta: &'a [(SegmentId, normadb_write::build::SegmentData)],
+    wal: &'a [(SegmentId, Tx, normadb_write::build::SegmentData)],
 }
 
 /// Checks the state patch (or its absence) of one segment, from its
@@ -331,10 +333,10 @@ async fn check_patch(
 async fn rows_at(
     store: &DatabaseStore,
     m: &Manifest,
-    meta: &[(SegmentId, normadb_build::SegmentData)],
-    wal: &[(SegmentId, Tx, normadb_build::SegmentData)],
-) -> Result<Option<Vec<(SegmentId, normadb_build::SegmentData)>>> {
-    let known: BTreeMap<SegmentId, &normadb_build::SegmentData> = meta
+    meta: &[(SegmentId, normadb_write::build::SegmentData)],
+    wal: &[(SegmentId, Tx, normadb_write::build::SegmentData)],
+) -> Result<Option<Vec<(SegmentId, normadb_write::build::SegmentData)>>> {
+    let known: BTreeMap<SegmentId, &normadb_write::build::SegmentData> = meta
         .iter()
         .map(|(i, d)| (*i, d))
         .chain(wal.iter().map(|(i, _, d)| (*i, d)))
@@ -373,8 +375,8 @@ async fn check_wal_patches(
     store: &DatabaseStore,
     head: &Manifest,
     pack: &DomainPack,
-    meta: &[(SegmentId, normadb_build::SegmentData)],
-    wal: &[(SegmentId, Tx, normadb_build::SegmentData)],
+    meta: &[(SegmentId, normadb_write::build::SegmentData)],
+    wal: &[(SegmentId, Tx, normadb_write::build::SegmentData)],
     is: &mut Issues,
 ) {
     for (entry, (id, tx, data)) in head.wal.iter().zip(wal) {

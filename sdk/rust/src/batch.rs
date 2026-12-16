@@ -2,7 +2,7 @@
 //! chunked NDJSON, build or commit, and poll until the batch is
 //! `committed` or `rejected`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::client::{Body, Transport};
 use crate::error::{NormaClientError, Result};
 use crate::spans::validate_span_bytes;
-use crate::types::{
+use normadb_protocol::{
     BatchState, BatchStatus, CommitOutcome, InputEdge, InputErasure, InputMention, InputNode,
     InputPassage, InputRedirect, InputResolution, InputReview, InputStateChange, InputTable,
     InputVector, InputVersion, ItemRef, PatchField, Source, StatePatchSet, TargetId, TargetType,
@@ -55,13 +55,13 @@ enum RefKind {
 /// instead of allocating a `(RefKind, String)` key.
 #[derive(Clone, Debug, Default)]
 struct RefSets {
-    version: HashSet<String>,
-    edge: HashSet<String>,
-    mention: HashSet<String>,
+    version: BTreeSet<String>,
+    edge: BTreeSet<String>,
+    mention: BTreeSet<String>,
 }
 
 impl RefSets {
-    fn of(&self, kind: RefKind) -> &HashSet<String> {
+    fn of(&self, kind: RefKind) -> &BTreeSet<String> {
         match kind {
             RefKind::Version => &self.version,
             RefKind::Edge => &self.edge,
@@ -150,9 +150,9 @@ pub struct BatchClient {
     opts: BatchOptions,
     pending: BTreeMap<InputTable, Vec<Value>>,
     counts: BTreeMap<InputTable, usize>,
-    version_text: HashMap<String, Vec<u8>>,
+    version_text: BTreeMap<String, Vec<u8>>,
     refs: RefSets,
-    void_refs: HashSet<String>,
+    void_refs: BTreeSet<String>,
     deferred: Vec<Deferred>,
     auto_ref: u64,
     last_status: Option<BatchStatus>,
@@ -172,9 +172,9 @@ impl BatchClient {
             opts,
             pending: BTreeMap::new(),
             counts: BTreeMap::new(),
-            version_text: HashMap::new(),
+            version_text: BTreeMap::new(),
             refs: RefSets::default(),
-            void_refs: HashSet::new(),
+            void_refs: BTreeSet::new(),
             deferred: Vec::new(),
             auto_ref: 0,
             last_status: None,

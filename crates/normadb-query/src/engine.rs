@@ -2,17 +2,17 @@
 //! reconstructed and overlay views) and the read endpoints
 //! (spec 06, spec 08 §5).
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "LRU cache and request memo are O(1) lookups; iteration order never affects output"
+)]
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
-use normadb_build::{
-    load_segment_data, CommitRequest, DatabaseSnapshot, Layered, LoadScope, SupersessionPolicy,
-};
 use normadb_canonical::VersionRow;
-use normadb_commit::{EvaluatedOverlay, OverlayBase};
 use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{DatabaseStore, Manifest};
 use normadb_types::jcs::jcs_sha256;
@@ -20,6 +20,10 @@ use normadb_types::{
     effective_intervals, Day, ErrorCode, Identity, NodeId, NormaError, Permission, Result, Sha256,
     StateHistoryPolicy, Tx,
 };
+use normadb_write::build::{
+    load_segment_data, CommitRequest, DatabaseSnapshot, Layered, LoadScope, SupersessionPolicy,
+};
+use normadb_write::commit::{EvaluatedOverlay, OverlayBase};
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -67,6 +71,10 @@ pub(crate) struct Opened {
 
 /// The adopted commits, bounded, least recently used first out.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "LRU cache and request memo are O(1) lookups; iteration order never affects output"
+)]
 struct CommitCache {
     entries: HashMap<Tx, (Arc<LoadedCommit>, u64)>,
     clock: u64,
@@ -348,7 +356,7 @@ impl QueryEngine {
                     return Ok(c);
                 }
             }
-            let mut segs = HashMap::new();
+            let mut segs = BTreeMap::new();
             for (c, _) in cache.entries.values() {
                 for (k, s) in c.segment_map() {
                     segs.entry(k).or_insert_with(|| Arc::clone(s));
@@ -522,7 +530,7 @@ impl QueryEngine {
                     "an overlay needs a retained base commit",
                 ));
             }
-            let req = normadb_build::staging::load_built(&self.store, batch)
+            let req = normadb_write::build::staging::load_built(&self.store, batch)
                 .await?
                 .ok_or_else(|| {
                     NormaError::new(ErrorCode::NotFound, format!("batch {batch} is not built"))
@@ -611,6 +619,10 @@ impl QueryEngine {
         self.run_query(identity, req, None, false).await
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "LRU cache and request memo are O(1) lookups; iteration order never affects output"
+    )]
     async fn run_query(
         &self,
         identity: &Identity,
@@ -1049,7 +1061,7 @@ async fn off_workers<T: Send + 'static>(
     }
 }
 
-/// [`normadb_commit::evaluate_overlay_on`] on owned inputs, driven on a
+/// [`normadb_write::commit::evaluate_overlay_on`] on owned inputs, driven on a
 /// blocking thread. Its future is not `Send` for every lifetime of its
 /// borrowed arguments (a rustc limitation with higher-ranked lifetimes), so
 /// awaiting it directly would make every read endpoint's future `!Send`
@@ -1062,7 +1074,9 @@ async fn evaluate_overlay_sendable(
 ) -> Result<EvaluatedOverlay> {
     let handle = tokio::runtime::Handle::current();
     off_workers("overlay evaluation", move || {
-        handle.block_on(normadb_commit::evaluate_overlay_on(&store, &base, &req))
+        handle.block_on(normadb_write::commit::evaluate_overlay_on(
+            &store, &base, &req,
+        ))
     })
     .await
 }

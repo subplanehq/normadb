@@ -5,7 +5,7 @@
 //! (`src/s3_mock.rs`) on `127.0.0.1:0`, so nothing is skipped locally.
 //!
 //! With `NORMADB_S3_ENDPOINT` set (for example `http://127.0.0.1:9000` from a
-//! RustFS container in CI) together with `NORMADB_S3_BUCKET`,
+//! `RustFS` container in CI) together with `NORMADB_S3_BUCKET`,
 //! `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (optionally
 //! `AWS_REGION`), the contract tests run against that live endpoint instead,
 //! each under a unique random prefix. Fault-injection tests always use the
@@ -74,6 +74,7 @@ fn live() -> Option<Live> {
     })
 }
 
+#[expect(clippy::disallowed_methods, reason = "test harness wall clock")]
 fn unique_prefix(test: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()

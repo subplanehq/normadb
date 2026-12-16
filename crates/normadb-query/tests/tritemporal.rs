@@ -15,9 +15,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use common::*;
-use normadb_build::staging::{load_built, save_built};
-use normadb_build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
-use normadb_commit::estimate_ids;
 use normadb_pack::DomainPack;
 use normadb_query::{
     EffectiveInterval, LookupRequest, LookupResponse, QueryEngine, QueryRequest, QueryResponse,
@@ -27,6 +24,9 @@ use normadb_store::{layout, DatabaseStore};
 use normadb_types::{
     brute_force_winner, Assertion, Day, Identity, Lifecycle, TargetType, VersionId, DAY_MAX,
 };
+use normadb_write::build::staging::{load_built, save_built};
+use normadb_write::build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
+use normadb_write::commit::estimate_ids;
 use serde_json::{json, Value};
 
 const SEALED: &str = "court:sealed";
@@ -566,7 +566,7 @@ async fn the_bitemporal_degenerate_case() {
     assert!(history(&db, "/b/1", Some("2030-01-01")).await.is_empty());
 }
 
-async fn edge_db() -> (Db, normadb_commit::CommitOutcome) {
+async fn edge_db() -> (Db, normadb_write::commit::CommitOutcome) {
     let db = db(TT).await;
     let mut b = B::new()
         .node("/s/1", "section", json!({}))

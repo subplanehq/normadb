@@ -12,7 +12,7 @@ import tempfile
 import urllib.parse
 
 ROOT_DOCS = ("README.md", "AGENTS.md")
-REACHABLE_DIRS = ("docs/", "spec/")
+REACHABLE_DIRS = ("docs/",)
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
@@ -203,28 +203,28 @@ def git_repo(root, fixtures):
 
 def self_test():
     good = {
-        "README.md": "# Top\n\nSee [guide](docs/guide.md#set-up-db_root) and [spec](spec/).\n"
+        "README.md": "# Top\n\nSee [guide](docs/guide.md#set-up-db_root) and [arch](ARCHITECTURE.md).\n"
         "[ext](https://example.org/x.md) [mail](mailto:a@b.c) [self](#top)\n",
         "AGENTS.md": "# Agents\n\n## 6. Documentation map\n\n[docs](docs/guide.md#6-documentation-map-1)\n",
         "docs/guide.md": "# Guide\n\n## Set up `db_root`\n\n## 6. Documentation map\n\n## 6. Documentation map\n\n"
-        "Back to [agents](../AGENTS.md#6-documentation-map) and [map][m].\n\n[m]: <../spec/README.md>\n",
-        "spec/README.md": "Spec\n====\n\n```md\n[not a link](missing.md)\n```\n\n`[code](missing.md)`\n"
-        "<!-- [hidden](missing.md) -->\n[up](../README.md#top)\n",
+        "Back to [agents](../AGENTS.md#6-documentation-map) and [map][m].\n\n[m]: <../ARCHITECTURE.md>\n",
+        "ARCHITECTURE.md": "Architecture\n====\n\n```md\n[not a link](missing.md)\n```\n\n`[code](missing.md)`\n"
+        "<!-- [hidden](missing.md) -->\n[up](README.md#top)\n",
     }
     bad = {
         "README.md": "# Top\n\n[gone](docs/gone.md)\n[anchor](docs/guide.md#nope)\n"
         "[allowed](docs/dev/ci.md)\n[escape](../outside.md)\n",
         "docs/guide.md": "# Guide\n\n[self](#missing)\n",
         "docs/orphan.md": "# Orphan\n",
-        "spec/lonely.md": "# Lonely\n\n[guide](../docs/guide.md)\n",
+        "docs/lonely.md": "# Lonely\n\n[guide](guide.md)\n",
     }
     expected_bad = [
         ("README.md", 3, "broken link 'docs/gone.md': docs/gone.md is not a tracked file"),
         ("README.md", 4, "broken anchor 'docs/guide.md#nope': no heading #nope in docs/guide.md"),
         ("README.md", 6, "broken link '../outside.md': ../outside.md is not a tracked file"),
         ("docs/guide.md", 3, "broken anchor '#missing': no heading #missing in docs/guide.md"),
+        ("docs/lonely.md", 1, "not reachable by links from README.md or AGENTS.md"),
         ("docs/orphan.md", 1, "not reachable by links from README.md or AGENTS.md"),
-        ("spec/lonely.md", 1, "not reachable by links from README.md or AGENTS.md"),
     ]
     failures = []
     with tempfile.TemporaryDirectory() as tmp:

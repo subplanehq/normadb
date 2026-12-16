@@ -1,0 +1,19 @@
+[package]
+name = "normadb-oracle"
+description = "NormaDB brute-force conformance oracle over canonical tables."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+normadb-types.workspace = true
+normadb-pack.workspace = true
+normadb-canonical.workspace = true
+normadb-store.workspace = true
+bytes.workspace = true

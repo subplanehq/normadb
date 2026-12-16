@@ -27,6 +27,14 @@ allow = [
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+  { crate = "ort", reason = "embeds an ONNX/ML inference runtime" },
+  { crate = "candle-core", reason = "embeds an ML framework runtime" },
+  { crate = "wasmtime", reason = "embeds a WebAssembly runtime" },
+  { crate = "wasmer", reason = "embeds a WebAssembly runtime" },
+  { crate = "mlua", reason = "embeds a Lua scripting runtime" },
+  { crate = "rquickjs", reason = "embeds a JavaScript scripting runtime" },
+]
 
 [sources]
 unknown-registry = "deny"

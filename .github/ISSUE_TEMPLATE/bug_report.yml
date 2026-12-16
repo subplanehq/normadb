@@ -10,7 +10,7 @@ body:
         contradicts the spec, or regressed. For a new capability or a change to
         intended behaviour, use the feature or design proposal form instead.
 
-        For a security vulnerability, follow **SECURITY.md** in the repository root.
+        For a security vulnerability, follow **.github/SECURITY.md**.
         Do **not** file it here.
   - type: input
     id: version

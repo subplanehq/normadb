@@ -1,0 +1,66 @@
+{
+  "contract": "http-v1",
+  "database": "http-contract",
+  "pack_path": "packs/legal.pack.toml",
+  "pack_id": "legal",
+  "producer": "contract-suite",
+  "api_version": "0.1",
+  "lifecycle": ["proposed", "verified"],
+  "as_of": "2024-03-01",
+  "assertion_cutoff": "2024-03-01",
+  "seed": {
+    "idempotency_key": "http-contract-seed-v1",
+    "node": {
+      "uri": "/us/ny/lab/s201",
+      "kind": "statute_section",
+      "scope": "us/ny"
+    },
+    "version": {
+      "ref": "v1",
+      "variant": "en",
+      "title": "Wage statements",
+      "text": "§ 201. An employee shall receive a written wage statement with every payment of wages.",
+      "byte_len": 87,
+      "valid_from": "2019-01-01",
+      "asserted_at": "2018-11-20",
+      "tier": "machine",
+      "source": {
+        "uri": "https://example.org/ny/lab/201",
+        "producer": "contract-suite"
+      }
+    },
+    "passage": {
+      "seq": 0,
+      "byte_start": 0,
+      "byte_len": 87
+    }
+  },
+  "query": {
+    "text": "written wage statement",
+    "top_k": 5
+  },
+  "errors": [
+    {
+      "name": "missing_database_query",
+      "operation": "query",
+      "database": "http-contract-missing",
+      "status": 404,
+      "code": "not_found"
+    },
+    {
+      "name": "missing_database_lookup",
+      "operation": "lookup",
+      "database": "http-contract-missing",
+      "status": 404,
+      "code": "not_found"
+    },
+    {
+      "name": "invalid_compact_request",
+      "operation": "compact",
+      "database": "http-contract",
+      "segment_ids": ["zz"],
+      "status": 400,
+      "code": "invalid_request"
+    }
+  ]
+}

@@ -15,7 +15,6 @@ workspace = true
 normadb-types.workspace = true
 normadb-arith.workspace = true
 normadb-pack.workspace = true
-normadb-analyzers.workspace = true
 normadb-canonical.workspace = true
 bytes.workspace = true
 crc32c.workspace = true

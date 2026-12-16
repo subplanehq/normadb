@@ -687,6 +687,10 @@ impl TimestampUs {
     /// The current wall-clock time. Not deterministic: only the committer
     /// uses it, to stamp `committed_at`.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "explicit wall-clock boundary helper; prefer Timestamp::from_micros in pure core"
+    )]
     pub fn now() -> Self {
         Self(chrono::Utc::now().timestamp_micros())
     }

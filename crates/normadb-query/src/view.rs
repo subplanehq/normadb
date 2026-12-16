@@ -10,13 +10,16 @@
 //!   requested commit (spec 06 §11), over the head's segments.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+#[expect(
+    clippy::disallowed_types,
+    reason = "row caches are mutex-guarded O(1) lookups by ID; iteration order never escapes"
+)]
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt};
-use normadb_build::DatabaseSnapshot;
 use normadb_canonical::{EdgeRow, PassageRow, VersionRow};
 use normadb_pack::model::Direction;
 use normadb_pack::{GraphPriorityInput, GraphPriorityKey};
@@ -26,6 +29,7 @@ use normadb_types::{
     HiddenContextMode, Lifecycle, MentionId, NodeClass, NodeId, NormaError, Result, ShadowRecord,
     TargetType, VersionId, VersionOrd, ERASED_URI_PREFIX,
 };
+use normadb_write::build::DatabaseSnapshot;
 use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 
@@ -145,6 +149,10 @@ pub(crate) struct Counters {
 }
 
 /// A read view.
+#[expect(
+    clippy::disallowed_types,
+    reason = "row caches are mutex-guarded O(1) lookups by ID; iteration order never escapes"
+)]
 pub(crate) struct View {
     pub commit: Arc<LoadedCommit>,
     pub ctx: ReadContext,
@@ -168,6 +176,10 @@ pub(crate) struct View {
 
 impl View {
     /// A view of `commit` under `ctx`.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "row caches are mutex-guarded O(1) lookups by ID; iteration order never escapes"
+    )]
     pub(crate) fn new(commit: Arc<LoadedCommit>, ctx: ReadContext, mode: Mode) -> Self {
         let (satisfied, redirects) = match &mode {
             Mode::Index => (
@@ -1259,6 +1271,10 @@ const _: () = {
 
 /// A memoised version row (present for every requested ref once
 /// `version_rows` has published its reads).
+#[expect(
+    clippy::disallowed_types,
+    reason = "row caches are mutex-guarded O(1) lookups by ID; iteration order never escapes"
+)]
 fn memo_row(memo: &HashMap<VersionId, Arc<VersionRow>>, vid: VersionId) -> Result<Arc<VersionRow>> {
     memo.get(&vid)
         .cloned()
@@ -1274,7 +1290,7 @@ pub(crate) struct AdjCursor {
     sources: Vec<AdjSource>,
     pos: Vec<usize>,
     heap: BinaryHeap<Reverse<(GraphPriorityKey, EdgeId, usize)>>,
-    yielded: HashSet<EdgeId>,
+    yielded: BTreeSet<EdgeId>,
 }
 
 impl AdjCursor {
@@ -1289,7 +1305,7 @@ impl AdjCursor {
             pos: vec![0; sources.len()],
             sources,
             heap,
-            yielded: HashSet::new(),
+            yielded: BTreeSet::new(),
         }
     }
 

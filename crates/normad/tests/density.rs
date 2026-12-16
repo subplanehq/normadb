@@ -13,10 +13,10 @@ use common::{
     LEGAL, TS1, T_ORIG,
 };
 use normad::{DatabaseConfig, ServerConfig};
-use normadb_commit::create_database;
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, ObjectStoreClient};
 use normadb_types::{NormaError, Tx};
+use normadb_write::commit::create_database;
 use serde_json::{json, Value};
 
 const READER_ID: &str = "density";

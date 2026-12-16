@@ -9,15 +9,15 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use normadb_build::staging::save_built;
-use normadb_build::SegmentBuilder;
-use normadb_commit::estimate_ids;
 use normadb_query::{
     decode_token, result_sha256, QueryEngine, QueryRequest, ReplayLevel, ReplayRequest,
     RECONSTRUCTION_MAX_ENTRIES,
 };
 use normadb_store::{layout, DatabaseStore};
 use normadb_types::{ErrorCode, Sha256};
+use normadb_write::build::staging::save_built;
+use normadb_write::build::SegmentBuilder;
+use normadb_write::commit::estimate_ids;
 use serde_json::{json, Value};
 
 const S1: &str = "/us/ny/lab/s1";
@@ -37,7 +37,7 @@ fn replay_req(request: &QueryRequest, token: &str, expect: Option<Sha256>) -> Re
     }
 }
 
-async fn base(db: &Db) -> normadb_commit::CommitOutcome {
+async fn base(db: &Db) -> normadb_write::commit::CommitOutcome {
     db.ok(&B::new()
         .node(S1, "statute_section", json!({}))
         .node(S2, "statute_section", json!({}))

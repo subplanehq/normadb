@@ -4,7 +4,7 @@
 //! It holds plain data types only, with no I/O.
 //!
 //! Layering: this crate may depend only on the NormaDB crates listed in its
-//! `Cargo.toml`; see `spec/10-roadmap.md` §7 for the repository layout.
+//! `Cargo.toml`; see `ARCHITECTURE.md` §7 for the repository layout.
 //!
 //! Modules:
 //!
@@ -24,6 +24,7 @@
 pub mod error;
 pub mod id;
 pub mod jcs;
+pub mod limits;
 pub mod model;
 pub mod span;
 pub mod state_hash;

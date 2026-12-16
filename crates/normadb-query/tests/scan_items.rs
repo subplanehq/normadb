@@ -11,11 +11,11 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
-use normadb_build::staging::save_built;
-use normadb_build::SegmentBuilder;
-use normadb_commit::estimate_ids;
 use normadb_query::{QueryEngine, ScanRequest, ScanResponse};
 use normadb_types::{BatchId, ErrorCode, Identity};
+use normadb_write::build::staging::save_built;
+use normadb_write::build::SegmentBuilder;
+use normadb_write::commit::estimate_ids;
 use serde_json::{json, Value};
 
 const S1: &str = "/us/ny/scan/s1";

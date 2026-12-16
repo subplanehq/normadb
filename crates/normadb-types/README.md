@@ -26,5 +26,5 @@ these types end to end.
 `just check`. Changes to `jcs`, `state_hash` or `supersession` feed hashes
 and canonical bytes: run `just g3`.
 
-Spec: [01 Data model](../../spec/01-data-model.md),
-[09 §2 Encodings](../../spec/09-determinism.md#2-encodings).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#4-module-map--dependency-boundaries),
+[docs/semantics.md](../../docs/semantics.md#1-core-concepts).

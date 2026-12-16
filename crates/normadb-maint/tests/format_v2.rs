@@ -13,13 +13,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use common::*;
-use normadb_build::SnapshotView;
 use normadb_canonical::{
     batches_to_rows, AclSetRow, CanonicalFormat, CanonicalRow, ChangeRow, EdgeRow, EdgeStateRow,
     ErasureRow, MentionRow, MentionStateRow, NodeRow, NodeStateRow, ParquetFormat, PassageRow,
     ReviewRow, TextBlockRow, UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
 };
-use normadb_commit::Committer;
 use normadb_maint::{
     compact_all, compute_liveness, execute_compaction, run_erasure_pipeline, verify, VerifyCheck,
 };
@@ -27,6 +25,8 @@ use normadb_store::{
     layout, DatabaseStore, Manifest, MANIFEST_FORMAT, MANIFEST_FORMAT_V1, MANIFEST_FORMAT_V2,
 };
 use normadb_types::{erased_node_uri, TargetType, TimestampUs, Tx};
+use normadb_write::build::SnapshotView;
+use normadb_write::commit::Committer;
 use serde_json::json;
 
 const PII: [&str; 2] = ["zelda", "quinlan"];

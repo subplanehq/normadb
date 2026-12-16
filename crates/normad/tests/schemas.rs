@@ -52,7 +52,7 @@ fn error_codes_match_the_server() {
 #[test]
 fn batch_input_covers_every_table() {
     let s = load("batch-input");
-    for t in normadb_build::InputTable::ALL {
+    for t in normadb_write::build::InputTable::ALL {
         assert!(s["$defs"][t.name()].is_object(), "{t}");
         assert!(s["properties"][t.name()].is_object(), "{t}");
     }

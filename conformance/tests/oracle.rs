@@ -40,9 +40,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use normadb_build::staging::save_built;
-use normadb_build::SegmentBuilder;
-use normadb_commit::estimate_ids;
 use normadb_conformance::golden::{
     empty_db_with_pack, golden_today, reader, writer, GoldenBatch, GoldenDb, GoldenKind,
 };
@@ -65,6 +62,9 @@ use normadb_types::{
     BatchId, Day, DbSettings, EdgeId, Identity, Lifecycle, NodeId, StateHistoryPolicy, Tx,
     VersionId,
 };
+use normadb_write::build::staging::save_built;
+use normadb_write::build::SegmentBuilder;
+use normadb_write::commit::estimate_ids;
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
@@ -1385,7 +1385,7 @@ async fn compare(
 async fn build_overlay(
     db: &GoldenDb,
     b: &GoldenBatch,
-) -> Result<normadb_build::CommitRequest, String> {
+) -> Result<normadb_write::build::CommitRequest, String> {
     b.check().map_err(|e| format!("{e:?}"))?;
     let reservation = db
         .committer

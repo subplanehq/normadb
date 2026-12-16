@@ -21,12 +21,12 @@
 
 use std::sync::Arc;
 
-use normadb_build::{BatchMetadata, StagedBatch};
-use normadb_commit::{create_database, CommitOutcome, Committer};
 use normadb_pack::DomainPack;
 use normadb_query::{QueryEngine, QueryRequest, QueryResponse};
 use normadb_store::{DatabaseStore, Manifest, ObjectStoreClient};
 use normadb_types::{BatchId, Day, EdgeId, Identity, Permission, Result, Tx, VersionId};
+use normadb_write::build::{BatchMetadata, StagedBatch};
+use normadb_write::commit::{create_database, CommitOutcome, Committer};
 use serde_json::{json, Value};
 
 pub const LEGAL: &str = include_str!("../../../../packs/legal.pack.toml");
@@ -544,12 +544,12 @@ impl B {
 }
 
 /// The head snapshot of `db` under its pack's supersession policy.
-pub async fn policy_snapshot(db: &Db) -> normadb_build::DatabaseSnapshot {
+pub async fn policy_snapshot(db: &Db) -> normadb_write::build::DatabaseSnapshot {
     let head = db.head().await;
-    normadb_build::DatabaseSnapshot::load_with_policy(
+    normadb_write::build::DatabaseSnapshot::load_with_policy(
         &db.store,
         &head,
-        normadb_build::SupersessionPolicy::from_pack(&db.pack),
+        normadb_write::build::SupersessionPolicy::from_pack(&db.pack),
     )
     .await
     .unwrap()

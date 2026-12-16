@@ -1,9 +1,18 @@
 //! Request bodies. Every DTO denies unknown fields (spec 08 §1).
+//!
+//! DTOs whose wire shape matches `normadb_protocol` are re-exported from
+//! there (`CreateDatabaseRequest`, `CreatePinRequest`, `CompactRequest`,
+//! `RollbackRequest`); server-specific bodies stay server-local because they
+//! use validated engine types (`Day`, `Sha256`, `AclSet`, `TargetType`) or
+//! server-only fields.
 
 use normadb_maint::VerifyCheck;
-use normadb_types::{SegmentId, Sha256, TargetType, Verdict};
+use normadb_types::{Sha256, TargetType, Verdict};
 use serde::Deserialize;
-use serde_json::Value;
+
+pub(super) use normadb_protocol::{
+    CompactRequest, CreateDatabaseRequest, CreatePinRequest, RollbackRequest,
+};
 
 /// A target `{"type": "version"|"edge"|"mention", "id": n}`.
 #[derive(Clone, Debug, Deserialize)]
@@ -12,19 +21,6 @@ pub(super) struct TargetDto {
     #[serde(rename = "type")]
     pub(super) target_type: TargetType,
     pub(super) id: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CreateDatabaseBody {
-    pub(super) name: String,
-    pub(super) pack_toml: String,
-    #[serde(default)]
-    pub(super) storage_url: Option<String>,
-    #[serde(default)]
-    pub(super) settings: Option<Value>,
-    #[serde(default)]
-    pub(super) start_committer: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,15 +77,6 @@ pub(super) struct ReviewsBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RollbackBody {
-    pub(super) batch_ids: Vec<String>,
-    #[serde(default)]
-    pub(super) purge: bool,
-    pub(super) reason: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct EraseBody {
     pub(super) targets: Vec<TargetDto>,
     pub(super) reason: String,
@@ -101,27 +88,8 @@ pub(super) struct EraseBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PinBody {
-    pub(super) pin_id: String,
-    pub(super) tx: u64,
-    pub(super) reason: String,
-    #[serde(default)]
-    pub(super) expires_at: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct PackBody {
     pub(super) pack_toml: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CompactBody {
-    #[serde(default)]
-    pub(super) all: bool,
-    #[serde(default)]
-    pub(super) segment_ids: Vec<SegmentId>,
 }
 
 #[derive(Debug, Default, Deserialize)]

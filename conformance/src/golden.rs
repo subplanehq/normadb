@@ -21,8 +21,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use normadb_build::{BatchMetadata, StagedBatch};
-use normadb_commit::{CommitOutcome, Committer};
 use normadb_pack::DomainPack;
 use normadb_query::QueryEngine;
 use normadb_store::{
@@ -34,6 +32,8 @@ use normadb_types::{
     BatchId, CommitKind, Day, DbId, DbSettings, Identity, LayoutEpoch, NormaError, Permission,
     Result, Sha256, TimestampUs, Tx,
 };
+use normadb_write::build::{BatchMetadata, StagedBatch};
+use normadb_write::commit::{CommitOutcome, Committer};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -598,7 +598,7 @@ pub const fn golden_today() -> Day {
     GOLDEN_DAY
 }
 
-/// Creates a database like `normadb_commit::create_database`, but with a
+/// Creates a database like `normadb_write::commit::create_database`, but with a
 /// fixed `db_id` and `committed_at`.
 ///
 /// # Errors
@@ -727,7 +727,7 @@ impl GoldenDb {
             staged, mut texts, ..
         } = b;
         let o = if self.wal {
-            let op = normadb_commit::GroupOp::new(staged, who.clone());
+            let op = normadb_write::commit::GroupOp::new(staged, who.clone());
             let g = Box::pin(self.committer.commit_wal_batch(op)).await?;
             CommitOutcome {
                 batch_id: g.batch_id,

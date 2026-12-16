@@ -10,8 +10,6 @@ use std::time::Instant;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
-use normadb_build::{DatabaseSnapshot, SupersessionPolicy};
-use normadb_commit::{create_database, is_wal_flush_required};
 use normadb_maint::{
     apply_pack_change, compact_all, compact_segments, create_pin, delete_pin, execute_compaction,
     list_pins, select_compaction_plan, verify, VerifyCheck,
@@ -21,10 +19,13 @@ use normadb_store::{DatabaseStore, DeletingMarker, Manifest, ObjectStoreClient, 
 use normadb_types::{
     DbSettings, ErrorCode, Identity, Permission, SegmentId, Sha256, TimestampUs, Tx,
 };
+use normadb_write::build::{DatabaseSnapshot, SupersessionPolicy};
+use normadb_write::commit::{create_database, is_wal_flush_required};
 use serde_json::{json, Value};
 
 use super::dto::{
-    CompactBody, CreateDatabaseBody, DeleteDatabaseBody, Empty, PackBody, PinBody, VerifyBody,
+    CompactRequest, CreateDatabaseRequest, CreatePinRequest, DeleteDatabaseBody, Empty, PackBody,
+    VerifyBody,
 };
 use super::{mime, pack_json, query_params, sha_hex, Reply, St, StrictJson};
 use crate::auth::may_use_database;
@@ -58,7 +59,7 @@ pub(super) async fn readyz(State(st): St) -> ApiResult<Reply> {
 
 pub(super) async fn create_db(State(st): St, body: StrictJson) -> ApiResult<Reply> {
     let identity = st.verifier.verify_headers(body.headers())?;
-    let req: CreateDatabaseBody = body.parse()?;
+    let req: CreateDatabaseRequest = body.parse()?;
     validate_db_name(&req.name).map_err(ApiError::invalid)?;
     if !identity
         .permissions_for(&req.name)
@@ -567,7 +568,7 @@ pub(super) async fn create_pin_h(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, body.headers(), &db).await?;
-    let req: PinBody = body.parse().map_err(|e| ctx.err(e))?;
+    let req: CreatePinRequest = body.parse().map_err(|e| ctx.err(e))?;
     let tx = Tx::new(req.tx).ok_or_else(|| ctx.err(ApiError::invalid("tx must be at least 1")))?;
     let pin = create_pin(
         &ctx.db.store,
@@ -731,8 +732,14 @@ pub(super) async fn compact(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, body.headers(), &db).await?;
-    let req: CompactBody = body.parse_opt().map_err(|e| ctx.err(e))?;
-    let report = run_compaction(&ctx.db, req.all, &req.segment_ids)
+    let req: CompactRequest = body.parse_opt().map_err(|e| ctx.err(e))?;
+    let segment_ids = req
+        .segment_ids
+        .iter()
+        .map(|s| SegmentId::from_hex(s))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ctx.err(e))?;
+    let report = run_compaction(&ctx.db, req.all, &segment_ids)
         .await
         .map_err(|e| ctx.err(e))?;
     let tx = report.get("tx").and_then(Value::as_u64);

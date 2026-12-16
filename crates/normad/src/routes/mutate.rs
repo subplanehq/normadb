@@ -8,13 +8,13 @@ use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use normadb_build::{
+use normadb_types::{BatchId, Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
+use normadb_write::build::{
     BatchMetadata, InputEdge, InputErasure, InputMention, InputNode, InputPassage, InputRedirect,
     InputResolution, InputReview, InputSpan, InputState, InputStateChange, InputStatePatchSet,
     InputVector, InputVersion, ItemRef, StagedBatch, TargetId,
 };
-use normadb_commit::{request_digest, GroupCommitOutcome, GroupOp};
-use normadb_types::{BatchId, Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
+use normadb_write::commit::{request_digest, GroupCommitOutcome, GroupOp};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -46,7 +46,10 @@ pub(super) struct InlinePassage {
     byte_start: Option<u32>,
     #[serde(default)]
     byte_len: Option<u32>,
-    #[serde(default, deserialize_with = "normadb_build::deserialize_vectors")]
+    #[serde(
+        default,
+        deserialize_with = "normadb_write::build::deserialize_vectors"
+    )]
     vectors: BTreeMap<String, Vec<f32>>,
 }
 

@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use normadb_build::staging::{load_staged_batch, save_built};
-use normadb_build::{AssignedIds, SegmentBuilder};
-use normadb_commit::estimate_ids;
 use normadb_store::layout;
 use normadb_types::{BatchId, ErrorCode, Identity, NormaError, Sha256};
+use normadb_write::build::staging::{load_staged_batch, save_built};
+use normadb_write::build::{AssignedIds, SegmentBuilder};
+use normadb_write::commit::estimate_ids;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiResult};
@@ -149,7 +149,7 @@ pub async fn load_status(db: &DbHandle, id: &BatchId) -> ApiResult<BatchStatus> 
     if client
         .get_opt(&layout::staging_path(
             id,
-            normadb_build::staging::META_FILE,
+            normadb_write::build::staging::META_FILE,
         )?)
         .await?
         .is_some()
@@ -268,10 +268,10 @@ async fn set_state(db: &DbHandle, id: &BatchId, state: BatchState) {
 
 async fn run_commit(
     db: &DbHandle,
-    committer: &normadb_commit::Committer,
+    committer: &normadb_write::commit::Committer,
     id: &BatchId,
     identity: &Identity,
-) -> Result<normadb_commit::CommitOutcome, NormaError> {
+) -> Result<normadb_write::commit::CommitOutcome, NormaError> {
     let turn = db.commit_queue.lock().await;
     set_state(db, id, BatchState::Building).await;
     let outcome = match load_staged_batch(&db.store, id).await {

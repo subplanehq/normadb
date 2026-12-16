@@ -1,16 +1,16 @@
 name: Feature or design proposal
-description: Propose a new capability, or a change to intended behaviour, a format or the spec.
+description: Propose a new capability, or a change to intended behaviour, a format or architecture.
 labels: ["feature", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
         Use this form for **new capabilities or changes to intended behaviour**,
-        formats, the HTTP API, Domain Packs or the spec. Describe the need and a
-        direction; the maintainer decides acceptance (see GOVERNANCE.md).
+        formats, the HTTP API, Domain Packs or architecture. Describe the need and a
+        direction; the maintainer decides acceptance (see .github/GOVERNANCE.md).
         For broken existing behaviour, use the bug report form.
 
-        For a security vulnerability, follow **SECURITY.md** in the repository root.
+        For a security vulnerability, follow **.github/SECURITY.md**.
         Do **not** file it here.
   - type: textarea
     id: problem
@@ -29,11 +29,11 @@ body:
   - type: textarea
     id: impact
     attributes:
-      label: Spec and format impact
+      label: Format and contract impact
       description: |
-        Which `spec/` sections, on-disk formats, canonical schemas, sidecars, hashes,
-        HTTP endpoints, SDKs or pack fields would change? Would it need a
-        format version bump? Write "none" if none.
+        Which on-disk formats, canonical schemas, sidecars, hashes, HTTP
+        endpoints, SDKs, pack fields or guarantees would change? Would it need
+        a format version bump? Write "none" if none.
     validations:
       required: true
   - type: textarea

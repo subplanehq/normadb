@@ -20,12 +20,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use normadb_commit::{Committer, WalFlushHook};
 use normadb_maint::{
     compact_all, execute_compaction, execute_wal_flush, gc_plan, gc_sweep, plan_wal_flush,
     select_compaction_plan, select_wal_flush_plan, verify, WalFlushTrigger,
 };
 use normadb_types::{ErrorCode, NormaError, TimestampUs};
+use normadb_write::commit::{Committer, WalFlushHook};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -500,18 +500,18 @@ pub fn spawn_dirty_worker(
 
 #[cfg(test)]
 mod tests {
-    use normadb_build::{
-        BatchMetadata, DatabaseSnapshot, Layered, StagedBatch, SupersessionPolicy,
-    };
     use normadb_pack::DomainPack;
     use normadb_store::{DatabaseStore, ObjectStoreClient};
     use normadb_types::{BatchId, CommitKind, Identity, Permission};
+    use normadb_write::build::{
+        BatchMetadata, DatabaseSnapshot, Layered, StagedBatch, SupersessionPolicy,
+    };
     use serde_json::json;
 
     use super::*;
     use crate::state::HeadState;
 
-    const KT: &str = include_str!("../../normadb-commit/tests/common/kt.pack.toml");
+    const KT: &str = include_str!("../../normadb-write/tests/common/kt.pack.toml");
 
     fn batch(n: usize) -> StagedBatch {
         let mut b = StagedBatch::new(BatchMetadata::new(BatchId::generate(), "test"));
@@ -536,7 +536,7 @@ mod tests {
             ObjectStoreClient::in_memory("db").unwrap(),
         ));
         let pack = DomainPack::parse(KT).unwrap();
-        normadb_commit::create_database(&store, &pack, None, "creator")
+        normadb_write::commit::create_database(&store, &pack, None, "creator")
             .await
             .unwrap();
         let db = DbHandle::new("db", None, Arc::clone(&store), "w");

@@ -230,6 +230,10 @@ pub fn resolve_assertion_cutoff(cutoff: Option<Day>) -> Result<Option<Day>> {
 
 /// The current UTC date.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "default as_of boundary fallback when caller omits date"
+)]
 pub fn utc_today() -> Day {
     Day::from_naive_date(chrono::Utc::now().date_naive())
 }

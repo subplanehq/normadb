@@ -29,8 +29,6 @@ mod client;
 mod error;
 mod spans;
 mod system_of_record;
-mod types;
-mod vector;
 
 pub use batch::{BatchClient, BatchOptions};
 pub use client::{
@@ -38,21 +36,39 @@ pub use client::{
     MAX_IDEMPOTENCY_KEY, REQUEST_ID_HEADER, TX_HEADER,
 };
 pub use error::{ErrorBody, ErrorDetail, NormaClientError, Result};
+pub use normadb_protocol::{
+    decode_vector_base64, encode_vector_base64, AssignedIds, AttachedExcerpt, AttachedItem,
+    AuditRecord, BatchState, BatchStatus, BudgetConfig, BudgetReport, ChangeRow, ChangesResponse,
+    ChannelScore, CheckResult, ClosureEntry, ClosureRef, CommitOutcome, CommitResult,
+    CompactReport, CompactRequest, CreateDatabaseRequest, CreateDraftRequest, CreatePinRequest,
+    CreateVersionRequest, DatabaseCreated, DatabaseDeleted, DatabaseEntry, DatabaseInfo,
+    DatabaseList, DatabaseMounted, DatabaseUnmounted, Day, Direction, Draft, DraftCreated,
+    DraftDeleted, DraftPreview, DraftSummary, EdgeId, EdgeStateOut, EffectiveInterval,
+    EraseRequest, EvidenceItem, EvidencePack, ExcerptOut, ExplainReport, HeadResponse,
+    HealthStatus, InlinePassage, InputAcl, InputEdge, InputErasure, InputMention,
+    InputMentionResolution, InputNode, InputPassage, InputRedirect, InputResolution, InputReview,
+    InputSpan, InputState, InputStateChange, InputTable, InputVector, InputVersion,
+    InteractiveReviewsRequest, ItemRef, Lifecycle, LocalSpan, LookupCurrentVersion,
+    LookupHistoryVersion, LookupRequest, LookupResponse, LookupResult, LookupVersion, MatchBy,
+    MentionId, MentionStateOut, MissingPolicy, MountDatabaseRequest, MutateRequest,
+    MutateStateChange, MutateVersion, MutationOutcome, NodeAttrsMismatch, NodeId, NodeOut, Omitted,
+    OmittedClosure, OmittedItem, OpenBatchRequest, PackEcho, PackInfo, PassageOut, PatchField, Pin,
+    QueryFilter, QueryInput, QueryRequest, QueryResult, ReadParams, ReplayInfo, ReplayRequest,
+    ReplayResponse, ResponseContext, RetractRequest, RetrievalConfig, ReviewItem,
+    ReviewTargetOutcome, ReviewsOutcome, ReviewsRequest, RollbackRequest, SaveDraftRequest,
+    ScanBudget, ScanEdgeOut, ScanEdgeRow, ScanMentionOut, ScanMentionRow, ScanMode, ScanOrder,
+    ScanPage, ScanRequest, ScanResponse, ScanRow, ScanTarget, ScanText, ScanTextOptions,
+    ScanVersionOut, ScanWindow, ScoresOut, SettingsInfo, Source, Span, StateHashEntry, StateHashes,
+    StatePatchRequest, StatePatchSet, SyncCounts, SyncEdge, SyncItem, SyncMode, SyncOutcome,
+    SyncPassage, SyncRequest, SyncScopeFilter, TargetId, TargetRef, TargetType, TextRequest,
+    TextResponse, TextSpanOut, TimestampUs, TraverseEntry, TraverseRequest, TraverseResponse,
+    Treatment, TreatmentFrom, Tx, UpdateStrategy, ValidFromRange, VariantOut, Verdict, VerifyCheck,
+    VerifyIssue, VerifyReport, VersionId, VersionOut,
+};
 pub use spans::{
     byte_len, char_span, find_span, is_char_boundary, validate_span, validate_span_bytes,
 };
-pub use system_of_record::{
-    CreateDatabaseRequest, CreateDraftRequest, CreateVersionRequest, DatabaseDeleted,
-    DatabaseEntry, DatabaseInfo, DatabaseList, DatabaseMounted, DatabaseUnmounted, Draft,
-    DraftCreated, DraftDeleted, DraftPreview, DraftSummary, InlinePassage,
-    InteractiveReviewsRequest, ListDatabasesOptions, MatchBy, MissingPolicy, MountDatabaseRequest,
-    MutateRequest, MutateStateChange, MutateVersion, MutationOutcome, NodeAttrsMismatch,
-    RetractRequest, ReviewItem, SaveDraftRequest, StateHashEntry, StateHashes, StatePatchRequest,
-    SyncCounts, SyncEdge, SyncItem, SyncMode, SyncOutcome, SyncPassage, SyncRequest,
-    SyncScopeFilter, UpdateStrategy,
-};
-pub use types::*;
-pub use vector::{decode_vector_base64, encode_vector_base64};
+pub use system_of_record::ListDatabasesOptions;
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}

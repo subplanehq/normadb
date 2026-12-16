@@ -15,6 +15,7 @@ TYPES = ("feat", "fix", "perf", "refactor", "docs", "test", "build", "ci", "chor
 FIXED_SCOPES = frozenset(
     {
         "agents",
+        "bench",
         "ci",
         "decisions",
         "deny",

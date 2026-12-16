@@ -1,20 +1,21 @@
 *                               @oussamajabnouni
 
 /crates/normad/                 @oussamajabnouni
-/crates/normadb-analyzers/      @oussamajabnouni
 /crates/normadb-arith/          @oussamajabnouni
-/crates/normadb-bench/          @oussamajabnouni
-/crates/normadb-build/          @oussamajabnouni
+/bench/                         @oussamajabnouni
 /crates/normadb-canonical/      @oussamajabnouni
-/crates/normadb-commit/         @oussamajabnouni
+/crates/normadb-write/          @oussamajabnouni
 /crates/normadb-maint/          @oussamajabnouni
 /crates/normadb-pack/           @oussamajabnouni
+/crates/normadb-protocol/       @oussamajabnouni
 /crates/normadb-query/          @oussamajabnouni
 /crates/normadb-sidecar/        @oussamajabnouni
 /crates/normadb-store/          @oussamajabnouni
 /crates/normadb-types/          @oussamajabnouni
 /conformance/                   @oussamajabnouni
 /sdk/                           @oussamajabnouni
-/spec/                          @oussamajabnouni
+/ARCHITECTURE.md                @oussamajabnouni
+/CODE_RULES.md                  @oussamajabnouni
+/docs/                          @oussamajabnouni
 /deny.toml                      @oussamajabnouni
 /.github/                       @oussamajabnouni

@@ -7,7 +7,7 @@
 //! inside its version's passage range orders exactly like `seq`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -46,7 +46,7 @@ pub(crate) struct Channel {
     pub weight: i64,
     pub hits: Vec<PassageHit>,
     /// Version rank (1-based) and best passage score.
-    pub version_rank: HashMap<VersionId, (u32, i128)>,
+    pub version_rank: BTreeMap<VersionId, (u32, i128)>,
 }
 
 /// The result of stage 2.
@@ -54,9 +54,9 @@ pub(crate) struct Channel {
 pub(crate) struct Stage2 {
     pub channels: Vec<Channel>,
     /// Per version, its kept passages `(pord, seqrank)` in output order.
-    pub passages: HashMap<VersionId, Vec<(u32, u32)>>,
+    pub passages: BTreeMap<VersionId, Vec<(u32, u32)>>,
     /// Where each candidate version lives.
-    pub location: HashMap<VersionId, VRef>,
+    pub location: BTreeMap<VersionId, VRef>,
     pub lists_probed: u64,
 }
 
@@ -644,7 +644,7 @@ fn vector_channel(
         name: format!("vector:{space}"),
         weight: view.pack().definition().rerank.vector_weight,
         hits,
-        version_rank: HashMap::new(),
+        version_rank: BTreeMap::new(),
     })
 }
 
@@ -755,9 +755,7 @@ fn lexical_channel(
             .of(si)
             .ok_or_else(|| NormaError::corrupt("segment without eligibility"))?
             .passages;
-        let longest = terms.iter().map(|t| t.info.df).max().unwrap_or(0);
-        let expected = usize::try_from(u64::from(longest).min(elig.len())).unwrap_or(0);
-        let mut scores: HashMap<u32, u64> = HashMap::with_capacity(expected);
+        let mut scores: BTreeMap<u32, u64> = BTreeMap::new();
         for t in terms {
             let lx = lexical(si, t.field)?;
             let dlen = pre.dlen(t.field, si);
@@ -806,7 +804,7 @@ fn lexical_channel(
         name: "lexical".to_owned(),
         weight: pack.definition().rerank.lexical_weight,
         hits,
-        version_rank: HashMap::new(),
+        version_rank: BTreeMap::new(),
     })
 }
 
@@ -840,16 +838,15 @@ pub(crate) fn run(
     }
     out.lists_probed = lists;
 
-    let mut best_prank: HashMap<(usize, u32), u32> = HashMap::new();
+    let mut best_prank: BTreeMap<(usize, u32), u32> = BTreeMap::new();
     let mut by_version: BTreeMap<VersionId, Vec<(u32, u32)>> = BTreeMap::new();
     for c in &mut out.channels {
-        c.version_rank.reserve(c.hits.len());
         let mut next = 0u32;
         for (i, h) in c.hits.iter().enumerate() {
             let prank = u32::try_from(i + 1).unwrap_or(u32::MAX);
             let slot = best_prank.entry((h.seg, h.pord)).or_insert(prank);
             *slot = (*slot).min(prank);
-            if let std::collections::hash_map::Entry::Vacant(e) = c.version_rank.entry(h.vid) {
+            if let std::collections::btree_map::Entry::Vacant(e) = c.version_rank.entry(h.vid) {
                 next += 1;
                 e.insert((next, h.score));
             }
@@ -865,7 +862,6 @@ pub(crate) fn run(
         }
     }
     let keep = usize::try_from(cfg.passages_per_version).unwrap_or(usize::MAX);
-    out.passages.reserve(by_version.len());
     for (vid, mut list) in by_version {
         let seg = out
             .location

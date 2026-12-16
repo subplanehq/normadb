@@ -4,7 +4,7 @@
 //! found (spec 08 §8), each as an [`ErrorDetail`] with rule `"pack"` and a
 //! target `{"path": "<location in the pack>"}`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use serde_json::json;
@@ -55,8 +55,8 @@ pub fn collect_errors(def: &PackDefinition) -> Vec<ErrorDetail> {
 ///
 /// First wins so lookups agree with the linear `find`/`position` scans they
 /// replace even on an (already reported) duplicate name.
-fn first_index<'a, T>(items: &'a [T], name: impl Fn(&'a T) -> &'a str) -> HashMap<&'a str, usize> {
-    let mut map = HashMap::with_capacity(items.len());
+fn first_index<'a, T>(items: &'a [T], name: impl Fn(&'a T) -> &'a str) -> BTreeMap<&'a str, usize> {
+    let mut map = BTreeMap::new();
     for (i, x) in items.iter().enumerate() {
         map.entry(name(x)).or_insert(i);
     }
@@ -64,7 +64,7 @@ fn first_index<'a, T>(items: &'a [T], name: impl Fn(&'a T) -> &'a str) -> HashMa
 }
 
 /// A set of item names.
-fn name_set<'a, T>(items: &'a [T], name: impl Fn(&'a T) -> &'a str) -> HashSet<&'a str> {
+fn name_set<'a, T>(items: &'a [T], name: impl Fn(&'a T) -> &'a str) -> BTreeSet<&'a str> {
     items.iter().map(name).collect()
 }
 
@@ -74,13 +74,13 @@ struct Validator<'a> {
     /// Node kinds by name and by class.
     nodes: NodeKindIndex<'a>,
     /// Edge kinds by name (position in `def.edge_kind`).
-    edges: HashMap<&'a str, usize>,
+    edges: BTreeMap<&'a str, usize>,
     /// Declared flag names (without the built-in `reverify_needed`).
-    flags: HashSet<&'a str>,
-    tiers: HashSet<&'a str>,
-    principal_classes: HashSet<&'a str>,
-    patterns: HashSet<&'a str>,
-    analyzers: HashSet<&'a str>,
+    flags: BTreeSet<&'a str>,
+    tiers: BTreeSet<&'a str>,
+    principal_classes: BTreeSet<&'a str>,
+    patterns: BTreeSet<&'a str>,
+    analyzers: BTreeSet<&'a str>,
 }
 
 impl<'a> Validator<'a> {
@@ -122,7 +122,7 @@ impl<'a> Validator<'a> {
 
     /// Checks names and uniqueness of a list of named items.
     fn names<'n>(&mut self, section: &str, names: impl Iterator<Item = &'n str>) {
-        let mut seen = HashSet::with_capacity(names.size_hint().0);
+        let mut seen = BTreeSet::new();
         for (i, n) in names.enumerate() {
             let path = format!("{section}[{i}]");
             self.name(&path, n);
@@ -229,7 +229,7 @@ impl<'a> Validator<'a> {
     fn tiers_classes_flags(&mut self) {
         let def = self.def;
         self.names("tier", def.tier.iter().map(|t| t.name.as_str()));
-        let mut ranks = HashSet::new();
+        let mut ranks = BTreeSet::new();
         for (i, t) in def.tier.iter().enumerate() {
             if !ranks.insert(t.rank) {
                 self.err(
@@ -254,7 +254,7 @@ impl<'a> Validator<'a> {
                 ),
             );
         }
-        let mut bits = HashSet::new();
+        let mut bits = BTreeSet::new();
         for (i, f) in def.flag.iter().enumerate() {
             if f.name == REVERIFY_NEEDED {
                 self.err(
@@ -306,7 +306,7 @@ impl<'a> Validator<'a> {
                 ),
             );
         }
-        let mut ids = HashSet::new();
+        let mut ids = BTreeSet::new();
         for (i, ek) in def.edge_kind.iter().enumerate() {
             let path = format!("edge_kind[{i}]");
             if !ids.insert(ek.id) {
@@ -326,7 +326,7 @@ impl<'a> Validator<'a> {
                         format!("unknown node kind or class reference {u:?}"),
                     );
                 }
-                let mut seen = HashSet::with_capacity(refs.len());
+                let mut seen = BTreeSet::new();
                 for r in refs {
                     if !seen.insert(r) {
                         self.err(format!("{path}.{side}"), format!("duplicate entry {r:?}"));
@@ -363,7 +363,7 @@ impl<'a> Validator<'a> {
     }
 
     fn graph(&mut self) {
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         let mut has_vf = false;
         let mut has_aa = false;
         for (i, c) in self.def.graph.priority.iter().enumerate() {
@@ -616,7 +616,7 @@ impl<'a> Validator<'a> {
     fn facets(&mut self) {
         let def = self.def;
         self.names("facet", def.facet.iter().map(|f| f.name.as_str()));
-        let mut keys = HashSet::new();
+        let mut keys = BTreeSet::new();
         for (i, f) in def.facet.iter().enumerate() {
             let path = format!("facet[{i}]");
             if f.key.is_empty() {
@@ -696,7 +696,7 @@ impl<'a> Validator<'a> {
                     format!("unknown registry tokenizer {:?}", a.tokenizer),
                 );
             }
-            let mut seen = HashSet::new();
+            let mut seen = BTreeSet::new();
             for p in &a.atomic {
                 if !self.patterns.contains(p.as_str()) {
                     self.err(format!("{path}.atomic"), format!("unknown pattern {p:?}"));
@@ -783,7 +783,7 @@ impl<'a> Validator<'a> {
                 self.err(format!("rerank.{name}"), "must not be negative");
             }
         }
-        let mut levels = HashSet::new();
+        let mut levels = BTreeSet::new();
         for (i, a) in r.authority.iter().enumerate() {
             if !levels.insert(a.level) {
                 self.err(
@@ -798,7 +798,7 @@ impl<'a> Validator<'a> {
                 );
             }
         }
-        let mut ages = HashSet::new();
+        let mut ages = BTreeSet::new();
         for (i, a) in r.recency.iter().enumerate() {
             if !ages.insert(a.max_age_days) {
                 self.err(
@@ -810,7 +810,7 @@ impl<'a> Validator<'a> {
                 self.err(format!("rerank.recency[{i}].bonus"), "must not be negative");
             }
         }
-        let mut flags = HashSet::new();
+        let mut flags = BTreeSet::new();
         for (i, f) in r.flag.iter().enumerate() {
             if !self.has_flag(&f.flag) {
                 self.err(

@@ -8,6 +8,10 @@
 //! (which merges them across segments).
 
 use std::cmp::Ordering;
+#[expect(
+    clippy::disallowed_types,
+    reason = "O(1) pack lookup tables; iteration order never affects output"
+)]
 use std::collections::{BTreeSet, HashMap};
 
 use normadb_types::{Assertion, Day, Lifecycle, NormaError, Result, Sha256};
@@ -23,6 +27,10 @@ use crate::validate::validate_definition;
 
 /// A parsed, validated and indexed Domain Pack.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "O(1) pack lookup tables; iteration order never affects output"
+)]
 pub struct DomainPack {
     def: PackDefinition,
     hash: Sha256,
@@ -92,7 +100,15 @@ impl DomainPack {
         Ok(Self::compile(def, hash, toml_text.to_owned()))
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "O(1) pack lookup tables; iteration order never affects output"
+    )]
     fn compile(def: PackDefinition, hash: Sha256, toml: String) -> Self {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "O(1) pack lookup tables; iteration order never affects output"
+        )]
         fn index<T>(items: &[T], name: impl Fn(&T) -> &str) -> HashMap<String, usize> {
             items
                 .iter()

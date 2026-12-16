@@ -12,9 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use normadb_commit::{
-    create_database, execute_sync_wal, Committer, GroupCommitter, SyncOutcome, SyncRequest,
-};
 use normadb_conformance::golden::{golden_today, reader, writer};
 use normadb_conformance::oracle::{
     CanonicalOracle, OracleContext, OracleScan, OracleScanRow, PUBLIC,
@@ -24,6 +21,9 @@ use normadb_pack::DomainPack;
 use normadb_query::{LookupRequest, LookupVersion, QueryEngine, QueryRequest, ScanRequest};
 use normadb_store::{DatabaseStore, ObjectStoreClient};
 use normadb_types::{Day, Identity, Lifecycle, NodeId, Tx, VersionId};
+use normadb_write::commit::{
+    create_database, execute_sync_wal, Committer, GroupCommitter, SyncOutcome, SyncRequest,
+};
 use serde_json::{json, Value};
 
 const PACK: &str = include_str!("../vectors/oracle.pack.toml");

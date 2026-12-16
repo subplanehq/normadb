@@ -5,7 +5,7 @@
 //! persisted or compared values.
 //!
 //! Layering: this crate may depend only on the NormaDB crates listed in its
-//! `Cargo.toml`; see `spec/10-roadmap.md` §7 for the repository layout.
+//! `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 //!
 //! Modules:
 //!

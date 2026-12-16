@@ -1,0 +1,24 @@
+//! A loaded commit: one adopted manifest with its sidecars, ACL sets and
+//! redirect table, plus point reads of canonical rows and text
+//! (spec 02 §8 "Point reads", spec 04 §3–§11).
+
+mod commit;
+mod load;
+mod mentions;
+mod overlay;
+mod reads;
+mod resolve;
+mod segment;
+mod sidecars;
+
+#[cfg(test)]
+mod tests;
+
+pub use commit::{LoadedCommit, PriorPack};
+pub use load::{FetchLimit, QUERY_RANGE_FETCH_CONCURRENCY};
+pub use mentions::{MentionGate, MentionIndex};
+pub use resolve::{EffectivePatch, RedirectTable, StateBitmaps};
+pub use segment::{LoadedSegment, SegmentKey};
+
+pub(crate) use mentions::MentionHead;
+pub(crate) use segment::EdgeHead;

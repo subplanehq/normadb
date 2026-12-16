@@ -1387,17 +1387,16 @@ dependencies = [
  "clap",
  "hyper",
  "jsonwebtoken",
- "normadb-analyzers",
  "normadb-arith",
- "normadb-build",
  "normadb-canonical",
- "normadb-commit",
  "normadb-maint",
  "normadb-pack",
+ "normadb-protocol",
  "normadb-query",
  "normadb-sidecar",
  "normadb-store",
  "normadb-types",
+ "normadb-write",
  "parking_lot",
  "parquet",
  "serde",
@@ -1411,19 +1410,6 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "uuid",
-]
-
-[[package]]
-name = "normadb-analyzers"
-version = "0.1.0"
-dependencies = [
- "normadb-types",
- "proptest",
- "regex",
- "rust-stemmers",
- "thiserror",
- "unicode-normalization",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -1448,48 +1434,19 @@ dependencies = [
  "clap",
  "normad",
  "normadb-arith",
- "normadb-build",
- "normadb-commit",
  "normadb-maint",
  "normadb-pack",
  "normadb-query",
  "normadb-sidecar",
  "normadb-store",
  "normadb-types",
+ "normadb-write",
  "rayon",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tower",
-]
-
-[[package]]
-name = "normadb-build"
-version = "0.1.0"
-dependencies = [
- "arrow",
- "base64 0.22.1",
- "bytes",
- "normadb-analyzers",
- "normadb-arith",
- "normadb-canonical",
- "normadb-pack",
- "normadb-sidecar",
- "normadb-store",
- "normadb-types",
- "parking_lot",
- "parquet",
- "proptest",
- "rayon",
- "roaring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "ulid",
 ]
 
 [[package]]
@@ -1512,6 +1469,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "normadb-protocol",
  "reqwest",
  "serde",
  "serde_json",
@@ -1522,52 +1480,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "normadb-commit"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "futures",
- "normadb-analyzers",
- "normadb-arith",
- "normadb-build",
- "normadb-canonical",
- "normadb-pack",
- "normadb-sidecar",
- "normadb-store",
- "normadb-types",
- "parking_lot",
- "proptest",
- "rayon",
- "roaring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "ulid",
- "uuid",
-]
-
-[[package]]
 name = "normadb-conformance"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "hex",
- "normadb-analyzers",
  "normadb-arith",
- "normadb-build",
  "normadb-canonical",
- "normadb-commit",
  "normadb-maint",
+ "normadb-oracle",
  "normadb-pack",
  "normadb-query",
  "normadb-sidecar",
  "normadb-store",
  "normadb-types",
+ "normadb-write",
  "proptest",
  "rand 0.10.5",
  "rayon",
@@ -1589,16 +1516,14 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "normadb-analyzers",
  "normadb-arith",
- "normadb-build",
  "normadb-canonical",
- "normadb-commit",
  "normadb-pack",
  "normadb-query",
  "normadb-sidecar",
  "normadb-store",
  "normadb-types",
+ "normadb-write",
  "object_store",
  "parking_lot",
  "roaring",
@@ -1611,19 +1536,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "normadb-oracle"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "normadb-canonical",
+ "normadb-pack",
+ "normadb-store",
+ "normadb-types",
+]
+
+[[package]]
 name = "normadb-pack"
 version = "0.1.0"
 dependencies = [
  "hex",
- "normadb-analyzers",
  "normadb-arith",
  "normadb-types",
+ "proptest",
  "regex",
+ "rust-stemmers",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "toml",
+ "unicode-normalization",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "normadb-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -1635,15 +1584,13 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "normadb-analyzers",
  "normadb-arith",
- "normadb-build",
  "normadb-canonical",
- "normadb-commit",
  "normadb-pack",
  "normadb-sidecar",
  "normadb-store",
  "normadb-types",
+ "normadb-write",
  "parking_lot",
  "rayon",
  "roaring",
@@ -1662,7 +1609,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "crc32c",
- "normadb-analyzers",
  "normadb-arith",
  "normadb-canonical",
  "normadb-pack",
@@ -1710,6 +1656,36 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "ulid",
+ "uuid",
+]
+
+[[package]]
+name = "normadb-write"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "normadb-arith",
+ "normadb-canonical",
+ "normadb-pack",
+ "normadb-sidecar",
+ "normadb-store",
+ "normadb-types",
+ "parking_lot",
+ "parquet",
+ "proptest",
+ "rayon",
+ "roaring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
  "ulid",
  "uuid",
 ]

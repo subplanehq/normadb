@@ -12,13 +12,13 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
-use normadb_build::segment::{load_segment_data, LoadScope};
-use normadb_build::{DatabaseSnapshot, SnapshotView};
 use normadb_maint::{
     compact_all, execute_compaction, run_erasure_pipeline, select_compaction_plan, verify,
     CompactionPlan, CompactionReason, VerifyCheck,
 };
 use normadb_types::{ErrorCode, TargetType, TimestampUs, VersionId};
+use normadb_write::build::segment::{load_segment_data, LoadScope};
+use normadb_write::build::{DatabaseSnapshot, SnapshotView};
 use serde_json::json;
 
 fn added(version: u64, axis: usize) -> B {

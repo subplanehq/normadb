@@ -4,7 +4,7 @@
 //! segments and sidecars.
 //!
 //! Layering: this crate may depend only on the `NormaDB` crates listed in its
-//! `Cargo.toml`; see `spec/10-roadmap.md` §7 for the repository layout.
+//! `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

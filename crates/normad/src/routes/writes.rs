@@ -4,14 +4,14 @@ use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use normadb_build::staging::{save_batch_meta, save_upload_part, BUILT_FILE};
-use normadb_build::{BatchMetadata, InputTable};
-use normadb_commit::is_wal_flush_required;
 use normadb_store::layout;
 use normadb_types::{BatchId, ErrorCode, Permission};
+use normadb_write::build::staging::{save_batch_meta, save_upload_part, BUILT_FILE};
+use normadb_write::build::{BatchMetadata, InputTable};
+use normadb_write::commit::is_wal_flush_required;
 use serde_json::json;
 
-use super::dto::{Empty, OpenBatchBody, RollbackBody};
+use super::dto::{Empty, OpenBatchBody, RollbackRequest};
 use super::{mime, sha_hex, Reply, St, StrictJson};
 use crate::batches::{self, parse_batch_id, BatchState, BatchStatus};
 use crate::error::{ApiError, ApiResult};
@@ -195,7 +195,7 @@ pub(super) async fn rollback(
         Need::Committer,
     )
     .await?;
-    let req: RollbackBody = body.parse().map_err(|e| ctx.err(e))?;
+    let req: RollbackRequest = body.parse().map_err(|e| ctx.err(e))?;
     let ids: Vec<BatchId> = req
         .batch_ids
         .iter()

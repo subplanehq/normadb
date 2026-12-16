@@ -324,6 +324,10 @@ impl Drop for MockS3Server {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory S3 mock object metadata timestamp"
+)]
 fn new_object(data: Bytes) -> StoredObject {
     let digest = Sha256::digest(&data);
     let e_tag = format!("\"{}\"", hex32(&digest[..16]));
@@ -601,6 +605,10 @@ impl Inner {
             .unwrap_or_default()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-memory S3 mock object metadata timestamp"
+    )]
     fn create_upload(&self, key: &str) -> Response {
         let n = self.next_upload.fetch_add(1, Ordering::Relaxed);
         let upload_id = format!("mock-upload-{n:08}");
@@ -669,6 +677,10 @@ impl Inner {
             .unwrap_or_default()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-memory S3 mock object metadata timestamp"
+    )]
     fn complete_upload(
         &self,
         key: &str,

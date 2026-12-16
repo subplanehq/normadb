@@ -87,6 +87,50 @@ impl ErrorCode {
         }
     }
 
+    /// Whether retrying the same request later may succeed.
+    #[must_use]
+    #[inline]
+    pub const fn is_retryable(self) -> bool {
+        match self {
+            Self::Unavailable => true,
+            Self::InvalidRequest
+            | Self::Unauthenticated
+            | Self::Forbidden
+            | Self::NotFound
+            | Self::Conflict
+            | Self::InvariantViolation
+            | Self::ReviewRequired
+            | Self::PackChangeForbidden
+            | Self::TriggerTooLarge
+            | Self::ReplayUnavailable
+            | Self::ReconstructionLimit
+            | Self::NotCommitter
+            | Self::Corrupt => false,
+        }
+    }
+
+    /// The error code for a wire string, if known.
+    #[must_use]
+    pub fn from_wire_code(code: &str) -> Option<Self> {
+        match code {
+            "invalid_request" => Some(Self::InvalidRequest),
+            "unauthenticated" => Some(Self::Unauthenticated),
+            "forbidden" => Some(Self::Forbidden),
+            "not_found" => Some(Self::NotFound),
+            "conflict" => Some(Self::Conflict),
+            "invariant_violation" => Some(Self::InvariantViolation),
+            "review_required" => Some(Self::ReviewRequired),
+            "pack_change_forbidden" => Some(Self::PackChangeForbidden),
+            "trigger_too_large" => Some(Self::TriggerTooLarge),
+            "replay_unavailable" => Some(Self::ReplayUnavailable),
+            "reconstruction_limit" => Some(Self::ReconstructionLimit),
+            "not_committer" => Some(Self::NotCommitter),
+            "unavailable" => Some(Self::Unavailable),
+            "corrupt" => Some(Self::Corrupt),
+            _ => None,
+        }
+    }
+
     /// The HTTP status code returned with this error.
     #[must_use]
     #[inline]
@@ -120,9 +164,7 @@ impl FromStr for ErrorCode {
     type Err = NormaError;
 
     fn from_str(s: &str) -> Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|c| c.as_str() == s)
+        Self::from_wire_code(s)
             .ok_or_else(|| NormaError::invalid_request(format!("unknown error code {s:?}")))
     }
 }
@@ -380,6 +422,19 @@ mod tests {
             assert_eq!(s.parse::<ErrorCode>().unwrap(), code);
         }
         assert!("nope".parse::<ErrorCode>().is_err());
+    }
+
+    #[test]
+    fn wire_code_round_trip_and_retryability() {
+        for code in ErrorCode::ALL {
+            assert_eq!(ErrorCode::from_wire_code(code.as_str()), Some(code));
+            if code == ErrorCode::Unavailable {
+                assert!(code.is_retryable());
+            } else {
+                assert!(!code.is_retryable(), "{code:?}");
+            }
+        }
+        assert_eq!(ErrorCode::from_wire_code("nope"), None);
     }
 
     #[test]

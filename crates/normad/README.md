@@ -42,4 +42,4 @@ the built binary from `NORMAD_BIN`.
 changes. Never log tokens or URL credentials: redact them in `Debug` impls
 and `tracing` fields.
 
-Spec: [08 API](../../spec/08-api.md).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#5-how-the-pieces-work-together).

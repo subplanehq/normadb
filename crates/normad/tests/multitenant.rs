@@ -20,10 +20,10 @@ use normad::{
     AuthConfig, DbRootConfig, MaintenanceConfig, MetricsDbLabelMode, OidcConfig, ServerConfig,
     StaticGrantEntry,
 };
-use normadb_commit::create_database;
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, DeletingMarker, ObjectStoreClient, DRAFT_FORMAT};
 use normadb_types::Permission;
+use normadb_write::commit::create_database;
 use serde_json::{json, Value};
 
 const READER_ID: &str = "tenants";
@@ -485,6 +485,7 @@ async fn scoped_grants_in_static_tokens() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::disallowed_methods, reason = "test harness wall clock")]
 async fn scoped_grants_in_oidc_tokens() {
     use jsonwebtoken::{encode, EncodingKey, Header};
 

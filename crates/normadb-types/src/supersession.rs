@@ -21,7 +21,7 @@ use crate::id::VersionId;
 use crate::time::{Assertion, Day};
 
 /// The v0.1 kernel limit on the members of one resolution set (K9).
-pub const MAX_RESOLUTION_SET_SIZE: usize = 4096;
+pub const MAX_RESOLUTION_SET_SIZE: usize = crate::limits::MAX_RESOLUTION_SET_SIZE;
 
 /// One shadow record: the member is superseded on `from ≤ D < to` under
 /// every cutoff `A ≥ a` (and under an unbounded cutoff).

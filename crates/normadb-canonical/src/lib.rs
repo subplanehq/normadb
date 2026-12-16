@@ -17,7 +17,7 @@
 //! * [`wal`]: write-ahead log entries `wal/<wal_id>.parquet` (schema version 2).
 //!
 //! Layering: this crate may depend only on the NormaDB crates listed in its
-//! `Cargo.toml`; see `spec/10-roadmap.md` §7 for the repository layout.
+//! `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 
 pub mod convert;
 pub mod error;

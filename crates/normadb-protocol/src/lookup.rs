@@ -1,0 +1,371 @@
+//! Lookup, text fetch and traverse request and response types.
+
+use serde::{Deserialize, Serialize};
+
+use crate::common::{
+    is_false, Day, Direction, EdgeId, Lifecycle, NodeId, ReadParams, Source, Span, Tx, VersionId,
+};
+use crate::pack::{NodeOut, ResponseContext, VersionOut};
+
+/// A lookup request (spec 08 §5.2).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LookupRequest {
+    /// The read context.
+    #[serde(flatten)]
+    pub read: ReadParams,
+    /// URIs (canonical or alias).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uris: Vec<String>,
+    /// Node IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_ids: Vec<NodeId>,
+    /// Restrict to these variants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+    /// Every visible version asserted at or before the cutoff.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history: bool,
+    /// Return each version's full text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_text: bool,
+}
+
+read_builders!(LookupRequest);
+
+impl LookupRequest {
+    /// A lookup of these URIs.
+    pub fn uris<S: Into<String>>(uris: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            uris: uris.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Sets `include_text`.
+    #[must_use]
+    pub fn include_text(mut self, on: bool) -> Self {
+        self.include_text = on;
+        self
+    }
+
+    /// Sets `history`.
+    #[must_use]
+    pub fn history(mut self, on: bool) -> Self {
+        self.history = on;
+        self
+    }
+}
+
+/// A half-open day interval `[from, to)`; `None` ends are `DAY_MIN`/`DAY_MAX`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveInterval {
+    /// Start; `None` for `DAY_MIN`.
+    #[serde(default)]
+    pub from: Option<Day>,
+    /// End (exclusive); `None` for `DAY_MAX`.
+    #[serde(default)]
+    pub to: Option<Day>,
+}
+
+impl EffectiveInterval {
+    /// An interval.
+    pub fn new(from: Option<&str>, to: Option<&str>) -> Self {
+        Self {
+            from: from.map(str::to_owned),
+            to: to.map(str::to_owned),
+        }
+    }
+}
+
+/// One version of a lookup with `history: false`: an effective version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LookupCurrentVersion {
+    /// The version, with `effective_from` / `effective_to`.
+    #[serde(flatten)]
+    pub version: VersionOut,
+    /// Present with `include_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The current state hash, for `expect_state_hash` (head reads only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_hash: Option<String>,
+}
+
+/// One version of a lookup with `history: true` (spec 06 §10).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LookupHistoryVersion {
+    /// Version ID.
+    pub version_id: VersionId,
+    /// Variant.
+    pub variant: String,
+    /// Title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// `true` for a void version (a repeal, annulment or suspension).
+    pub void: bool,
+    /// As asserted; `None` for `DAY_MIN`.
+    #[serde(default)]
+    pub valid_from: Option<Day>,
+    /// As asserted; `None` for `DAY_MAX`.
+    #[serde(default)]
+    pub valid_to: Option<Day>,
+    /// The assertion day; `None` when unknown.
+    #[serde(default)]
+    pub asserted_at: Option<Day>,
+    /// The intervals on which it is unsuperseded under the cutoff.
+    pub effective: Vec<EffectiveInterval>,
+    /// Lifecycle.
+    pub lifecycle: Lifecycle,
+    /// Tier.
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Flags.
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// SHA-256 of the text.
+    pub text_sha256: String,
+    /// Provenance.
+    pub source: Source,
+    /// Present with `include_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The current state hash, for `expect_state_hash` (head reads only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_hash: Option<String>,
+}
+
+/// One version in a lookup result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LookupVersion {
+    /// From a `history: true` lookup (has `void` and `effective`).
+    History(LookupHistoryVersion),
+    /// From a `history: false` lookup.
+    Current(LookupCurrentVersion),
+}
+
+impl LookupVersion {
+    /// The version ID.
+    #[must_use]
+    pub fn version_id(&self) -> VersionId {
+        match self {
+            Self::Current(v) => v.version.version_id,
+            Self::History(v) => v.version_id,
+        }
+    }
+
+    /// The assertion day.
+    #[must_use]
+    pub fn asserted_at(&self) -> Option<&str> {
+        match self {
+            Self::Current(v) => v.version.asserted_at.as_deref(),
+            Self::History(v) => v.asserted_at.as_deref(),
+        }
+    }
+
+    /// The text, when requested.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Current(v) => v.text.as_deref(),
+            Self::History(v) => v.text.as_deref(),
+        }
+    }
+
+    /// The current state hash, present on reads at the head.
+    #[must_use]
+    pub fn state_hash(&self) -> Option<&str> {
+        match self {
+            Self::Current(v) => v.state_hash.as_deref(),
+            Self::History(v) => v.state_hash.as_deref(),
+        }
+    }
+
+    /// Whether it came from a `history: true` lookup.
+    #[must_use]
+    pub fn is_history(&self) -> bool {
+        matches!(self, Self::History(_))
+    }
+
+    /// As a current version.
+    #[must_use]
+    pub fn as_current(&self) -> Option<&LookupCurrentVersion> {
+        match self {
+            Self::Current(v) => Some(v),
+            Self::History(_) => None,
+        }
+    }
+
+    /// As a history version.
+    #[must_use]
+    pub fn as_history(&self) -> Option<&LookupHistoryVersion> {
+        match self {
+            Self::History(v) => Some(v),
+            Self::Current(_) => None,
+        }
+    }
+}
+
+/// One resolved node of a lookup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LookupResult<V = LookupVersion> {
+    /// The node.
+    pub node: NodeOut,
+    /// Its versions.
+    pub versions: Vec<V>,
+}
+
+/// A lookup response.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LookupResponse<V = LookupVersion> {
+    /// The resolved read context.
+    pub context: ResponseContext,
+    /// One per URI, then per node ID; `None` when the caller can see none.
+    pub results: Vec<Option<LookupResult<V>>>,
+}
+
+/// A text request (spec 08 §5.3).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TextRequest {
+    /// The read context.
+    #[serde(flatten)]
+    pub read: ReadParams,
+    /// The spans.
+    pub spans: Vec<Span>,
+}
+
+read_builders!(TextRequest);
+
+impl TextRequest {
+    /// A request for these spans.
+    pub fn spans(spans: impl IntoIterator<Item = Span>) -> Self {
+        Self {
+            spans: spans.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// One fetched span.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextSpanOut {
+    /// The span.
+    pub span: Span,
+    /// Its exact text.
+    pub text: String,
+}
+
+/// A text response.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextResponse {
+    /// The resolved read context.
+    pub context: ResponseContext,
+    /// One per span; `None` when the version is not eligible.
+    pub spans: Vec<Option<TextSpanOut>>,
+}
+
+/// A traverse request (spec 08 §5.3).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TraverseRequest {
+    /// The read context.
+    #[serde(flatten)]
+    pub read: ReadParams,
+    /// The node's URI.
+    pub node: String,
+    /// The direction.
+    pub direction: Direction,
+    /// Edge kinds; empty for all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_kinds: Vec<String>,
+    /// Page size, at most 1,000; default 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The previous page's `next_cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+read_builders!(TraverseRequest);
+
+impl TraverseRequest {
+    /// A traverse of `node` in `direction`.
+    pub fn new(node: impl Into<String>, direction: Direction) -> Self {
+        Self {
+            node: node.into(),
+            direction,
+            ..Default::default()
+        }
+    }
+
+    /// Restricts to these edge kinds.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn edge_kinds<S: Into<String>>(mut self, kinds: impl IntoIterator<Item = S>) -> Self {
+        self.edge_kinds = kinds.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the page size.
+    #[must_use]
+    pub fn limit(mut self, n: u32) -> Self {
+        self.limit = Some(n);
+        self
+    }
+}
+
+/// The state of an edge, as returned by traverse.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EdgeStateOut {
+    /// Start of validity.
+    #[serde(default)]
+    pub valid_from: Option<Day>,
+    /// End of validity; `None` for `DAY_MAX`.
+    #[serde(default)]
+    pub valid_to: Option<Day>,
+    /// The edge's assertion day; `None` when unknown.
+    #[serde(default)]
+    pub asserted_at: Option<Day>,
+    /// The day the edge's end became known.
+    #[serde(default)]
+    pub end_asserted_at: Option<Day>,
+    /// Lifecycle.
+    pub lifecycle: Lifecycle,
+    /// Tier.
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Flags.
+    #[serde(default)]
+    pub flags: Vec<String>,
+}
+
+/// One traversable entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraverseEntry {
+    /// The edge.
+    pub edge_id: EdgeId,
+    /// Its kind.
+    pub kind: String,
+    /// Severity.
+    pub severity: u8,
+    /// The far node.
+    pub far: NodeOut,
+    /// The edge's state.
+    pub state: EdgeStateOut,
+    /// Its evidence span.
+    #[serde(default)]
+    pub evidence: Option<Span>,
+}
+
+/// A traverse response.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraverseResponse {
+    /// The resolved read context.
+    pub context: ResponseContext,
+    /// The node, or `None` if the caller cannot see it.
+    #[serde(default)]
+    pub node: Option<NodeOut>,
+    /// Entries in priority order.
+    pub entries: Vec<TraverseEntry>,
+    /// Cursor of the next page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}

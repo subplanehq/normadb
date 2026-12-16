@@ -32,4 +32,5 @@ checked by `conformance/tests/arithmetic.rs`.
 change: the SIMD and scalar paths must give the same bits on portable x86-64
 and `-C target-cpu=native`.
 
-Spec: [09 §4 to §7](../../spec/09-determinism.md#4-integer-arithmetic).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#4-module-map--dependency-boundaries),
+[docs/semantics.md](../../docs/semantics.md#4-system-guarantees).

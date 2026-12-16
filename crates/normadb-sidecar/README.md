@@ -24,4 +24,5 @@ golden sidecar hashes in `conformance/vectors/golden_hashes.json`.
 `just check` and `just g3`: sidecar bytes must be identical on every CPU
 target. Use ordered collections wherever order reaches the output.
 
-Spec: [04 Indexes](../../spec/04-indexes.md).
+Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#4-module-map--dependency-boundaries),
+[docs/semantics.md](../../docs/semantics.md#4-system-guarantees).

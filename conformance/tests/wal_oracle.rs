@@ -7,12 +7,12 @@
 )]
 
 use bytes::Bytes;
-use normadb_build::{load_segment_data, LoadScope};
 use normadb_canonical::encode_wal_parquet;
 use normadb_conformance::golden::{build, GoldenKind};
 use normadb_conformance::oracle::CanonicalOracle;
 use normadb_store::{layout, CanonicalFileRef, Manifest, WalEntry, MANIFEST_FORMAT};
 use normadb_types::Sha256;
+use normadb_write::build::{load_segment_data, LoadScope};
 
 async fn as_wal(db: &normadb_conformance::golden::GoldenDb) -> (Manifest, Manifest) {
     let (head, _) = db.store.read_head(None).await.unwrap();
