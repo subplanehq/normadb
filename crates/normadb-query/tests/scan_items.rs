@@ -1,0 +1,579 @@
+//! Edge and mention scans (spec 06 §10.1, `target`): lifecycle, tier,
+//! label, kind and time filters, keyset paging and exact counts, on the
+//! index path, the range-read path and the reconstructed overlay path.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::*;
+use normadb_build::staging::save_built;
+use normadb_build::SegmentBuilder;
+use normadb_commit::estimate_ids;
+use normadb_query::{QueryEngine, ScanRequest, ScanResponse};
+use normadb_types::{BatchId, ErrorCode, Identity};
+use serde_json::{json, Value};
+
+const S1: &str = "/us/ny/scan/s1";
+const S2: &str = "/us/ny/scan/s2";
+const S3: &str = "/us/ny/scan/s3";
+const G: &str = "/us/ny/scan/g";
+const G2: &str = "/us/ny/scan/g2";
+const TERM: &str = "/terms/wage";
+const EVERY: [&str; 4] = ["proposed", "verified", "rejected", "retracted"];
+const SEALED: &str = "court:sealed";
+
+struct Fixture {
+    db: Db,
+    versions: BTreeMap<&'static str, u64>,
+    edges: BTreeMap<&'static str, u64>,
+    mentions: BTreeMap<&'static str, u64>,
+}
+
+fn state(extra: Value) -> Value {
+    let mut s = json!({"valid_from": "2000-01-01", "tier": "machine"});
+    if let (Value::Object(a), Value::Object(b)) = (&mut s, extra) {
+        a.extend(b);
+    }
+    json!({ "state": s })
+}
+
+fn with_evidence(mut extra: Value, version: &str) -> Value {
+    extra["evidence"] = span(version, 0, 7);
+    extra
+}
+
+fn mention(b: &mut B, r: &str, version: Value, text: &str, needle: &str, extra: Value) {
+    let at = text.find(needle).unwrap();
+    let mut m = json!({
+        "ref": r, "byte_start": at, "byte_len": needle.len(),
+        "surface": needle, "source": source("https://example.org/m")
+    });
+    m["version"] = version;
+    if let (Value::Object(a), Value::Object(e)) = (&mut m, extra) {
+        a.extend(e);
+    }
+    b.0.mentions.push(serde_json::from_value(m).unwrap());
+}
+
+const GTEXT: &str = "Guidance on the term wage paid monthly.";
+const G2TEXT: &str = "Sealed guidance on the wage.";
+
+async fn fixture() -> Fixture {
+    let db = db(LEGAL).await;
+    let sealed = json!({"acl": {"allow": [SEALED]}});
+    let mut b = B::new()
+        .node(S1, "statute_section", json!({}))
+        .node(S2, "statute_section", json!({}))
+        .node(S3, "statute_section", json!({}))
+        .node(G, "guidance", json!({}))
+        .node(G2, "guidance", json!({}))
+        .node(TERM, "defined_term", json!({}))
+        .vp("v1", S1, "Section one on wages.", json!({}))
+        .vp("v2", S2, "Section two on wages.", json!({}))
+        .vp("v3", S3, "Section three on wages.", json!({}))
+        .vp("g", G, GTEXT, json!({}))
+        .vp("g2", G2, G2TEXT, state(sealed))
+        .edge(
+            "e1",
+            "special_rule_of",
+            S1,
+            S2,
+            state(json!({"lifecycle": "verified"})),
+        )
+        .approve("edge", "e1")
+        .edge("e2", "amends", S2, S3, with_evidence(json!({}), "v2"))
+        .edge(
+            "e3",
+            "amends",
+            S1,
+            S3,
+            with_evidence(state(json!({"acl": {"allow": [SEALED]}})), "v1"),
+        )
+        .edge(
+            "e4",
+            "exception_to",
+            S3,
+            S1,
+            with_evidence(state(json!({"valid_from": "2030-01-01"})), "v3"),
+        )
+        .edge(
+            "e5",
+            "special_rule_of",
+            S3,
+            S2,
+            state(json!({"tier": "reviewed"})),
+        )
+        .edge(
+            "e6",
+            "uses_term",
+            G,
+            "unused",
+            json!({"dst": null, "dst_mention": {"ref": "m1"}}),
+        );
+    mention(
+        &mut b,
+        "m1",
+        json!({"ref": "g",}),
+        GTEXT,
+        "wage",
+        json!({"expected_kind": "defined_term",
+               "resolution": {"node": TERM, "confidence": 9000, "lifecycle": "proposed"}}),
+    );
+    mention(
+        &mut b,
+        "m2",
+        json!({"ref": "g"}),
+        GTEXT,
+        "Guidance",
+        json!({}),
+    );
+    mention(
+        &mut b,
+        "m3",
+        json!({"ref": "g2",}),
+        G2TEXT,
+        "wage",
+        json!({"expected_kind": "defined_term",
+               "resolution": {"node": TERM, "confidence": 5000, "lifecycle": "proposed"}}),
+    );
+    mention(
+        &mut b,
+        "m4",
+        json!({"ref": "g",}),
+        GTEXT,
+        "monthly",
+        json!({"resolution": {"node": TERM, "confidence": 7000, "lifecycle": "verified"}}),
+    );
+    let b = b.approve("mention", "m4");
+    let o = db.ok(&b).await;
+    let edges = ["e1", "e2", "e3", "e4", "e5", "e6"]
+        .into_iter()
+        .map(|r| (r, eid(&o, r).get()))
+        .collect();
+    let versions = ["v1", "v2", "v3", "g", "g2"]
+        .into_iter()
+        .map(|r| (r, o.assigned.versions[r].get()))
+        .collect();
+    let mentions = ["m1", "m2", "m3", "m4"]
+        .into_iter()
+        .map(|r| (r, o.assigned.mentions[r].get()))
+        .collect();
+    Fixture {
+        db,
+        versions,
+        edges,
+        mentions,
+    }
+}
+
+impl Fixture {
+    fn e(&self, refs: &[&str]) -> Vec<u64> {
+        let mut v: Vec<u64> = refs.iter().map(|r| self.edges[r]).collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn m(&self, refs: &[&str]) -> Vec<u64> {
+        let mut v: Vec<u64> = refs.iter().map(|r| self.mentions[r]).collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+fn req(v: &Value) -> ScanRequest {
+    serde_json::from_value(v.clone()).unwrap()
+}
+
+async fn scan(e: &QueryEngine, who: &Identity, v: &Value) -> ScanResponse {
+    e.scan(who, &req(v)).await.unwrap()
+}
+
+async fn scan_err(e: &QueryEngine, who: &Identity, v: &Value) -> ErrorCode {
+    e.scan(who, &req(v)).await.unwrap_err().code()
+}
+
+fn ids(r: &ScanResponse) -> Vec<u64> {
+    assert!(r.rows.is_empty(), "an item scan returns no version rows");
+    assert!(
+        r.edges.is_some() != r.mentions.is_some(),
+        "an item scan returns exactly one of edges and mentions"
+    );
+    let edges = r.edges.iter().flatten().map(|x| x.edge.edge_id.get());
+    let mentions = r
+        .mentions
+        .iter()
+        .flatten()
+        .map(|x| x.mention.mention_id.get());
+    edges.chain(mentions).collect()
+}
+
+/// Every page of a scan: the ids in order, the number of pages, and the
+/// `total_count` of every page.
+async fn all_pages(e: &QueryEngine, who: &Identity, v: &Value) -> (Vec<u64>, usize) {
+    let mut body = v.clone();
+    let mut out = Vec::new();
+    let mut pages = 0;
+    let mut counts = Vec::new();
+    loop {
+        let r = scan(e, who, &body).await;
+        pages += 1;
+        counts.push(r.total_count);
+        let page = ids(&r);
+        assert!(!page.is_empty() || r.next_cursor.is_none(), "{body}");
+        out.extend(page);
+        match r.next_cursor {
+            None => break,
+            Some(c) => body["page"]["cursor"] = json!(c),
+        }
+        assert!(pages < 1_000, "{body}");
+    }
+    assert!(counts.windows(2).all(|w| w[0] == w[1]), "{counts:?}");
+    if let Some(Some(t)) = counts.first() {
+        assert_eq!(*t, out.len() as u64, "{body}");
+    }
+    (out, pages)
+}
+
+fn sorted(v: &[u64]) -> bool {
+    v.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Checks a scan on `engine`: the single page, then every limit-1 and
+/// one-byte page, all in ID order with the same exact count.
+async fn check(engine: &QueryEngine, who: &Identity, v: &Value, want: &[u64]) {
+    let mut body = v.clone();
+    body["count"] = json!(true);
+    let one = scan(engine, who, &body).await;
+    let got = ids(&one);
+    assert_eq!(got, want, "{body}");
+    assert!(sorted(&got), "{body}");
+    assert_eq!(one.total_count, Some(want.len() as u64), "{body}");
+    assert!(one.next_cursor.is_none(), "{body}");
+    for paged in [
+        json!({"limit": 1}),
+        json!({"limit": 2}),
+        json!({"limit": 1000}),
+    ] {
+        let mut b = body.clone();
+        b["page"] = paged;
+        let (all, _) = all_pages(engine, who, &b).await;
+        assert_eq!(all, want, "{b}");
+    }
+    let mut b = body.clone();
+    b["budget"] = json!({"max_bytes": 1});
+    let (all, pages) = all_pages(engine, who, &b).await;
+    assert_eq!(all, want, "{b}");
+    assert_eq!(pages, want.len().max(1), "{b}");
+    let mut b = body.clone();
+    b["count"] = json!(false);
+    b["page"] = json!({"limit": 1});
+    let (all, _) = all_pages(engine, who, &b).await;
+    assert_eq!(all, want, "{b}");
+}
+
+async fn check_engines(f: &Fixture, who: &Identity, v: &Value, want: &[u64]) {
+    check(&f.db.engine, who, v, want).await;
+    check(&f.db.ranged, who, v, want).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_scans_filter_page_and_count() {
+    let f = fixture().await;
+    let public = reader(&[]);
+    let sealed = reader(&[SEALED]);
+    let proposed_timeline =
+        json!({"target": "edges", "mode": "timeline", "lifecycle": ["proposed"]});
+    check_engines(
+        &f,
+        &public,
+        &proposed_timeline,
+        &f.e(&["e2", "e4", "e5", "e6"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &sealed,
+        &proposed_timeline,
+        &f.e(&["e2", "e3", "e4", "e5", "e6"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "lifecycle": ["proposed"]}),
+        &f.e(&["e2", "e5", "e6"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &sealed,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": ["proposed"],
+                "filter": {"kinds": ["amends"]}}),
+        &f.e(&["e2", "e3"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "min_tier": "reviewed"}),
+        &f.e(&["e5"]),
+    )
+    .await;
+    check_engines(&f, &public, &json!({"target": "edges"}), &f.e(&["e1"])).await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "valid_from": {"gte": "2025-01-01"}}),
+        &f.e(&["e4"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "window": {"from": "2031-01-01"}}),
+        &f.e(&["e1", "e2", "e4", "e5", "e6"]),
+    )
+    .await;
+
+    let r = scan(
+        &f.db.engine,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": ["proposed"],
+                "filter": {"kinds": ["uses_term"]}}),
+    )
+    .await;
+    let rows = r.edges.clone().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.edge.kind, "uses_term");
+    assert_eq!(row.src.uri, G);
+    assert_eq!(
+        row.edge.dst_mention.map(|m| m.get()),
+        Some(f.mentions["m1"])
+    );
+    assert_eq!(row.dst.as_ref().map(|n| n.uri.as_str()), Some(TERM));
+    assert_eq!(row.edge.state.lifecycle, normadb_types::Lifecycle::Proposed);
+    assert_eq!(row.edge.state.tier.as_deref(), Some("machine"));
+    assert_eq!(r.target, normadb_query::ScanTarget::Edges);
+    let wire = serde_json::to_value(&r).unwrap();
+    assert_eq!(wire["target"], "edges");
+    assert!(wire.get("mentions").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_scans_follow_state_changes() {
+    let f = fixture().await;
+    let public = reader(&[]);
+    let before = f.db.head().await.tx.get();
+    f.db.ok(&B::new().change(
+        "edge",
+        f.edges["e2"],
+        json!({"flags_set": ["transitional"]}),
+    ))
+    .await;
+    let unflagged = json!({"target": "edges", "mode": "timeline", "lifecycle": ["proposed"],
+                           "filter": {"exclude_flags": ["transitional"]}});
+    check_engines(&f, &public, &unflagged, &f.e(&["e4", "e5", "e6"])).await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": ["proposed"]}),
+        &f.e(&["e2", "e4", "e5", "e6"]),
+    )
+    .await;
+    let mut old = unflagged.clone();
+    old["tx"] = json!(before);
+    check_engines(&f, &public, &old, &f.e(&["e2", "e4", "e5", "e6"])).await;
+    let r = scan(
+        &f.db.engine,
+        &public,
+        &json!({"target": "edges", "lifecycle": ["proposed"], "filter": {"kinds": ["amends"]}}),
+    )
+    .await;
+    assert_eq!(
+        r.edges.unwrap()[0].edge.state.flags,
+        vec!["transitional".to_owned()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mention_scans_filter_page_and_count() {
+    let f = fixture().await;
+    let public = reader(&[]);
+    let sealed = reader(&[SEALED]);
+    let proposed = json!({"target": "mentions", "lifecycle": ["proposed"]});
+    check_engines(&f, &public, &proposed, &f.m(&["m1", "m2"])).await;
+    check_engines(&f, &sealed, &proposed, &f.m(&["m1", "m2", "m3"])).await;
+    check_engines(
+        &f,
+        &sealed,
+        &json!({"target": "mentions", "lifecycle": ["proposed"],
+                "filter": {"kinds": ["defined_term"]}}),
+        &f.m(&["m1", "m3"]),
+    )
+    .await;
+    check_engines(&f, &public, &json!({"target": "mentions"}), &f.m(&["m4"])).await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "mentions", "lifecycle": EVERY, "min_tier": "counsel"}),
+        &f.m(&["m1", "m2", "m4"]),
+    )
+    .await;
+
+    let r = scan(&f.db.engine, &public, &proposed).await;
+    let rows = r.mentions.unwrap();
+    let m1 = rows
+        .iter()
+        .find(|x| x.mention.mention_id.get() == f.mentions["m1"])
+        .unwrap();
+    assert_eq!(m1.mention.surface, "wage");
+    assert_eq!(m1.mention.expected_kind.as_deref(), Some("defined_term"));
+    assert_eq!(m1.mention.state.confidence, 9000);
+    assert_eq!(m1.node.as_ref().map(|n| n.uri.as_str()), Some(TERM));
+    let m2 = rows
+        .iter()
+        .find(|x| x.mention.mention_id.get() == f.mentions["m2"])
+        .unwrap();
+    assert!(m2.node.is_none() && m2.mention.state.node_id.is_none());
+}
+
+/// Builds a batch on the head without committing it.
+async fn build_overlay(db: &Db, b: &B) -> BatchId {
+    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
+    let head = db.head().await;
+    let target = head.tx.checked_next().unwrap();
+    let r = SegmentBuilder::new()
+        .build_batch(&db.store, &b.0, head.tx, target, reservation, &alice())
+        .await
+        .unwrap();
+    save_built(&db.store, &r).await.unwrap();
+    b.id()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlay_item_scans_agree_with_the_reconstructed_path() {
+    let f = fixture().await;
+    let sealed = reader(&[SEALED]);
+    let v2 = json!({"id": f.versions["v2"]});
+    let evidence = json!({"version": v2, "byte_start": 0, "byte_len": 7});
+    let mut b = B::new().edge("e7", "amends", S2, S1, json!({ "evidence": evidence }));
+    mention(
+        &mut b,
+        "m5",
+        json!({"id": f.versions["v1"]}),
+        "Section one on wages.",
+        "wages",
+        json!({"resolution": {"node": TERM, "confidence": 10, "lifecycle": "proposed"}}),
+    );
+    let batch = build_overlay(&f.db, &b).await;
+    for body in [
+        json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY}),
+        json!({"target": "edges", "lifecycle": ["proposed"], "filter": {"kinds": ["amends"]}}),
+        json!({"target": "mentions", "lifecycle": EVERY}),
+    ] {
+        let mut body = body;
+        body["overlay"] = json!(batch);
+        body["count"] = json!(true);
+        let index = scan(&f.db.engine, &sealed, &body).await;
+        let snap = scan(&f.db.reconstructed, &sealed, &body).await;
+        assert_eq!(ids(&index), ids(&snap), "{body}");
+        assert_eq!(index.total_count, snap.total_count, "{body}");
+        assert_eq!(index.edges, snap.edges, "{body}");
+        assert_eq!(index.mentions, snap.mentions, "{body}");
+        let base = {
+            let mut b = body.clone();
+            b.as_object_mut().unwrap().remove("overlay");
+            scan(&f.db.engine, &sealed, &b).await
+        };
+        assert_eq!(
+            index.total_count,
+            base.total_count.map(|n| n + 1),
+            "the overlay adds one item: {body}"
+        );
+        let (paged, _) = {
+            let mut b = body.clone();
+            b["page"] = json!({"limit": 1});
+            all_pages(&f.db.reconstructed, &sealed, &b).await
+        };
+        assert_eq!(paged, ids(&snap), "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn item_scans_reject_version_only_members_and_foreign_cursors() {
+    let f = fixture().await;
+    let public = reader(&[]);
+    let e = &f.db.engine;
+    for bad in [
+        json!({"target": "edges", "text": {}}),
+        json!({"target": "edges", "order": "valid_from_desc"}),
+        json!({"target": "edges", "mode": "timeline", "include_superseded": true}),
+        json!({"target": "edges", "filter": {"scope": ["us"]}}),
+        json!({"target": "edges", "filter": {"nodes": [S1]}}),
+        json!({"target": "edges", "filter": {"kinds": ["statute_section"]}}),
+        json!({"target": "mentions", "mode": "timeline"}),
+        json!({"target": "mentions", "valid_from": {"gte": "2000-01-01"}}),
+        json!({"target": "mentions", "filter": {"kinds": ["amends"]}}),
+        json!({"target": "mentions", "filter": {"exclude_flags": ["reverify_needed"]}}),
+    ] {
+        assert_eq!(
+            scan_err(e, &public, &bad).await,
+            ErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+    assert!(serde_json::from_value::<ScanRequest>(json!({"target": "nodes"})).is_err());
+
+    let page = |target: &str| json!({"target": target, "mode": "timeline", "lifecycle": EVERY, "page": {"limit": 1}});
+    let edges = scan(e, &public, &page("edges")).await;
+    let cursor = edges.next_cursor.clone().unwrap();
+    let mut other = json!({"target": "mentions", "lifecycle": EVERY, "page": {"limit": 1}});
+    other["page"]["cursor"] = json!(cursor);
+    assert_eq!(
+        scan_err(e, &public, &other).await,
+        ErrorCode::InvalidRequest
+    );
+    let mut versions = json!({"mode": "timeline", "lifecycle": EVERY, "page": {"limit": 1}});
+    versions["page"]["cursor"] = json!(cursor);
+    assert_eq!(
+        scan_err(e, &public, &versions).await,
+        ErrorCode::InvalidRequest
+    );
+    let v = scan(e, &public, &versions_body()).await;
+    let mut edges_with_version_cursor = page("edges");
+    edges_with_version_cursor["page"]["cursor"] = json!(v.next_cursor.unwrap());
+    assert_eq!(
+        scan_err(e, &public, &edges_with_version_cursor).await,
+        ErrorCode::InvalidRequest
+    );
+    let mut sealed_cursor = page("edges");
+    sealed_cursor["page"]["cursor"] = json!(cursor);
+    assert_eq!(
+        scan_err(e, &reader(&[SEALED]), &sealed_cursor).await,
+        ErrorCode::InvalidRequest
+    );
+
+    let wire = serde_json::to_value(req(&json!({"count": true}))).unwrap();
+    assert!(wire.get("target").is_none(), "{wire}");
+    let v = scan(e, &public, &json!({"mode": "timeline", "lifecycle": EVERY})).await;
+    let wire = serde_json::to_value(&v).unwrap();
+    assert!(
+        wire.get("target").is_none()
+            && wire.get("edges").is_none()
+            && wire.get("mentions").is_none(),
+        "a version scan response is unchanged"
+    );
+}
+
+fn versions_body() -> Value {
+    json!({"mode": "timeline", "lifecycle": EVERY, "page": {"limit": 1}})
+}

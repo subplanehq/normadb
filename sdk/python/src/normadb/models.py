@@ -51,6 +51,11 @@ __all__ = [
     "ScanVersion",
     "ScanText",
     "ScanRow",
+    "ScanEdge",
+    "ScanEdgeRow",
+    "MentionState",
+    "ScanMention",
+    "ScanMentionRow",
     "ScanResult",
     "HeadInfo",
     "Change",
@@ -964,14 +969,109 @@ class ScanRow:
 
 
 @dataclass
+class ScanEdge:
+    edge_id: int = 0
+    kind: str = ""
+    src_node: int = 0
+    dst_node: Optional[int] = None
+    dst_mention: Optional[int] = None
+    severity: int = 0
+    evidence: Optional[Span] = None
+    target_span: Optional[Span] = None
+    attrs: dict[str, str] = field(default_factory=dict)
+    source: Source = field(default_factory=Source)
+    created_tx: int = 0
+    state: EdgeState = field(default_factory=EdgeState)
+
+    @classmethod
+    def from_dict(cls, d: JsonDict) -> "ScanEdge":
+        return cls(
+            edge_id=d.get("edge_id", 0),
+            kind=d.get("kind", ""),
+            src_node=d.get("src_node", 0),
+            dst_node=d.get("dst_node"),
+            dst_mention=d.get("dst_mention"),
+            severity=d.get("severity", 0),
+            evidence=_opt(Span, d.get("evidence")),
+            target_span=_opt(Span, d.get("target_span")),
+            attrs={str(k): str(v) for k, v in _d(d.get("attrs")).items()},
+            source=Source.from_dict(_d(d.get("source"))),
+            created_tx=d.get("created_tx", 0),
+            state=EdgeState.from_dict(_d(d.get("state"))),
+        )
+
+
+@dataclass
+class ScanEdgeRow:
+    edge: ScanEdge = field(default_factory=ScanEdge)
+    src: Node = field(default_factory=Node)
+    dst: Optional[Node] = None
+
+    @classmethod
+    def from_dict(cls, d: JsonDict) -> "ScanEdgeRow":
+        return cls(
+            edge=ScanEdge.from_dict(_d(d.get("edge"))),
+            src=Node.from_dict(_d(d.get("src"))),
+            dst=_opt(Node, d.get("dst")),
+        )
+
+
+@dataclass
+class MentionState:
+    node_id: Optional[int] = None
+    lifecycle: str = ""
+    confidence: int = 0
+
+    @classmethod
+    def from_dict(cls, d: JsonDict) -> "MentionState":
+        return cls(node_id=d.get("node_id"), lifecycle=d.get("lifecycle", ""), confidence=d.get("confidence", 0))
+
+
+@dataclass
+class ScanMention:
+    mention_id: int = 0
+    span: Span = field(default_factory=Span)
+    surface: str = ""
+    expected_kind: Optional[str] = None
+    source: Source = field(default_factory=Source)
+    created_tx: int = 0
+    state: MentionState = field(default_factory=MentionState)
+
+    @classmethod
+    def from_dict(cls, d: JsonDict) -> "ScanMention":
+        return cls(
+            mention_id=d.get("mention_id", 0),
+            span=Span.from_dict(_d(d.get("span"))),
+            surface=d.get("surface", ""),
+            expected_kind=d.get("expected_kind"),
+            source=Source.from_dict(_d(d.get("source"))),
+            created_tx=d.get("created_tx", 0),
+            state=MentionState.from_dict(_d(d.get("state"))),
+        )
+
+
+@dataclass
+class ScanMentionRow:
+    mention: ScanMention = field(default_factory=ScanMention)
+    node: Optional[Node] = None
+
+    @classmethod
+    def from_dict(cls, d: JsonDict) -> "ScanMentionRow":
+        return cls(mention=ScanMention.from_dict(_d(d.get("mention"))), node=_opt(Node, d.get("node")))
+
+
+@dataclass
 class ScanResult:
     normadb: str = ""
     context: ResponseContext = field(default_factory=ResponseContext)
     request_sha256: str = ""
     replay: ReplayInfo = field(default_factory=ReplayInfo)
+    target: str = "versions"
     mode: str = ""
     order: str = ""
     rows: list[ScanRow] = field(default_factory=list)
+    edges: list[ScanEdgeRow] = field(default_factory=list)
+    mentions: list[ScanMentionRow] = field(default_factory=list)
     total_count: Optional[int] = None
     next_cursor: Optional[str] = None
     budget: BudgetReport = field(default_factory=BudgetReport)
@@ -986,9 +1086,12 @@ class ScanResult:
             context=ResponseContext.from_dict(_d(d.get("context"))),
             request_sha256=d.get("request_sha256", ""),
             replay=ReplayInfo.from_dict(_d(d.get("replay"))),
+            target=d.get("target", "versions"),
             mode=d.get("mode", ""),
             order=d.get("order", ""),
             rows=[ScanRow.from_dict(_d(r)) for r in _l(d.get("rows"))],
+            edges=[ScanEdgeRow.from_dict(_d(r)) for r in _l(d.get("edges"))],
+            mentions=[ScanMentionRow.from_dict(_d(r)) for r in _l(d.get("mentions"))],
             total_count=d.get("total_count"),
             next_cursor=d.get("next_cursor"),
             budget=BudgetReport.from_dict(_d(d.get("budget"))),

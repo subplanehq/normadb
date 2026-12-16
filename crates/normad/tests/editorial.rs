@@ -896,3 +896,144 @@ fn merged_passages(mut version: Value, passages: Value) -> Value {
     version["passages"] = passages;
     version
 }
+
+async fn queue(c: &Client, target: &str, limit: u64) -> (Vec<u64>, Vec<Value>) {
+    let sc = Schemas::load();
+    let key = if target == "edges" {
+        "edge_id"
+    } else {
+        "mention_id"
+    };
+    let item = if target == "edges" { "edge" } else { "mention" };
+    let mut body = json!({"target": target, "mode": "in_force", "as_of": "2024-06-01",
+                          "lifecycle": ["proposed"], "page": {"limit": limit}, "count": true});
+    if target == "edges" {
+        body["mode"] = json!("timeline");
+    }
+    let mut ids = Vec::new();
+    let mut pages = Vec::new();
+    loop {
+        sc.check_ptr("query-request", "/$defs/scan_request", &body);
+        let r = c.post("/v1/db/law/scan", &body).await.ok(200);
+        sc.check_ptr("evidence-pack", "/$defs/scan_response", &r);
+        assert_eq!(r["target"], target, "{r}");
+        assert_eq!(r["rows"], json!([]), "{r}");
+        for row in r[target].as_array().unwrap() {
+            ids.push(row[item][key].as_u64().unwrap());
+        }
+        pages.push(r.clone());
+        match r["next_cursor"].as_str() {
+            None => break,
+            Some(cur) => body["page"]["cursor"] = json!(cur),
+        }
+        assert!(pages.len() < 100, "{body}");
+    }
+    for p in &pages {
+        assert_eq!(p["total_count"], ids.len(), "{p}");
+    }
+    (ids, pages)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_queue_scans_proposed_edges_and_mentions() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    let reader = anon.as_("reader-token");
+    let bob = anon.as_("bob-token");
+    create_legal(&anon, "law", None).await;
+    let gtext = "Pay the wage weekly where possible.";
+    let at = gtext.find("wage").unwrap();
+    let edge = |r: &str, kind: &str, src: &str, dst: &str, extra: Value| {
+        let mut e = json!({"ref": r, "kind": kind, "src": src, "dst": dst,
+                           "source": source("https://example.org/edges"),
+                           "state": {"valid_from": "2020-01-01", "tier": "machine"}});
+        if let (Value::Object(a), Value::Object(b)) = (&mut e, extra) {
+            a.extend(b);
+        }
+        e
+    };
+    let body = json!({
+        "nodes": [tnode(TS1), tnode(TS2), tnode(TS3), guidance_node(GUIDE),
+                  {"uri": "/terms/wage", "kind": "defined_term", "scope": "us/ny"}],
+        "versions": [
+            version("a", TS1, T_ORIG, "2020-01-01", "2019-12-01"),
+            version("b", TS2, T_OVERTIME, "2020-01-01", "2019-12-01"),
+            version("c", TS3, T_BREAKS, "2020-01-01", "2019-12-01"),
+            version("g", GUIDE, gtext, "2020-01-01", "2019-12-01")
+        ],
+        "edges": [
+            edge("e1", "special_rule_of", TS1, TS2, json!({})),
+            edge("e2", "amends", TS2, TS3,
+                 json!({"evidence": {"version": {"ref": "b"}, "byte_start": 0, "byte_len": 4}})),
+            edge("e3", "special_rule_of", TS3, TS1,
+                 json!({"state": {"valid_from": "2020-01-01", "tier": "machine",
+                                  "acl": {"allow": ["group:editors"]}}})),
+            edge("e4", "uses_term", GUIDE, "unused", json!({"dst": null, "dst_mention": {"ref": "m"}}))
+        ],
+        "mentions": [{"ref": "m", "version": {"ref": "g"}, "byte_start": at, "byte_len": 4,
+                      "surface": "wage", "expected_kind": "defined_term",
+                      "source": source("https://example.org/m"),
+                      "resolution": {"node": "/terms/wage", "confidence": 8000,
+                                     "lifecycle": "proposed"}}]
+    });
+    Schemas::load().check("mutate-request", &body);
+    let out = check_outcome(&writer.post("/v1/db/law/mutate", &body).await);
+    let eid = |r: &str| out["assigned"]["edges"][r].as_u64().unwrap();
+    let m = out["assigned"]["mentions"]["m"].as_u64().unwrap();
+    let mut want = vec![eid("e1"), eid("e2"), eid("e4")];
+    want.sort_unstable();
+
+    let (ids, pages) = queue(&reader, "edges", 1).await;
+    assert_eq!(ids, want);
+    assert_eq!(pages.len(), 3);
+    let (all, _) = queue(&reader, "edges", 100).await;
+    assert_eq!(all, want);
+    let editor = anon.as_("editor-token");
+    let (with_hidden, _) = queue(&editor, "edges", 2).await;
+    assert_eq!(with_hidden.len(), 4, "the editor sees the restricted edge");
+    let (mentions, mpages) = queue(&reader, "mentions", 10).await;
+    assert_eq!(mentions, vec![m]);
+    let row = &mpages[0]["mentions"][0];
+    assert_eq!(row["node"]["uri"], "/terms/wage", "{row}");
+    assert_eq!(row["mention"]["surface"], "wage", "{row}");
+
+    let approve = |ty: &str, id: u64| {
+        json!({"reviews": [{"target": {"type": ty, "id": id}, "verdict": "approve"}],
+               "apply": true})
+    };
+    let done = bob
+        .post("/v1/db/law/reviews", &approve("edge", eid("e1")))
+        .await
+        .ok(200);
+    assert_eq!(done["targets"][0]["verified"], true, "{done}");
+    let done = bob
+        .post("/v1/db/law/reviews", &approve("mention", m))
+        .await
+        .ok(200);
+    assert_eq!(done["targets"][0]["verified"], true, "{done}");
+    let (ids, _) = queue(&reader, "edges", 1).await;
+    let mut rest = vec![eid("e2"), eid("e4")];
+    rest.sort_unstable();
+    assert_eq!(ids, rest);
+    let (mentions, _) = queue(&reader, "mentions", 10).await;
+    assert!(mentions.is_empty());
+    let verified = reader
+        .post(
+            "/v1/db/law/scan",
+            &json!({"target": "edges", "as_of": "2024-06-01", "count": true}),
+        )
+        .await
+        .ok(200);
+    assert_eq!(verified["total_count"], 1, "{verified}");
+    assert_eq!(verified["edges"][0]["edge"]["edge_id"], eid("e1"));
+
+    let bad = reader
+        .post(
+            "/v1/db/law/scan",
+            &json!({"target": "mentions", "mode": "timeline"}),
+        )
+        .await;
+    assert_eq!(bad.status, 400);
+    assert_eq!(bad.code(), "invalid_request");
+}

@@ -74,6 +74,9 @@ await db.withBatch({ producer: "statute-extractor" }, (b) => {
   resets to unknown); an omitted field keeps its value.
 - Spans are checked against the version's UTF-8 text before upload (inside
   the text, on character boundaries).
+- `scan({ target: "edges" | "mentions", lifecycle: ["proposed"] })` lists
+  edges or mentions in ID order (the review queue) in `edges` / `mentions`;
+  `scanAllEdges` and `scanAllMentions` follow the cursors.
 - `responseMeta(value)` returns the `x-normadb-tx` and `x-normadb-request-id`
   headers of any returned value. API errors throw `NormaApiError` with
   `status`, `code`, `message`, `details`, `requestId`, `tx`.

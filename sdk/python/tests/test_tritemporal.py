@@ -247,6 +247,93 @@ class Scans(ServerTestCase):
             self.db.scan_all(cursor="c")
         self.assertEqual(self.server.requests, [])
 
+    def test_edge_and_mention_scans_carry_the_target(self) -> None:
+        state = {
+            "valid_from": None,
+            "valid_to": None,
+            "asserted_at": "2024-01-01",
+            "end_asserted_at": None,
+            "lifecycle": "proposed",
+            "tier": None,
+            "flags": [],
+        }
+        edge = {
+            "edge_id": BIG_ID,
+            "kind": "amends",
+            "src_node": 8812,
+            "dst_node": None,
+            "dst_mention": BIG_ID,
+            "severity": 3,
+            "evidence": {"version_id": 7, "byte_start": 0, "byte_len": 4},
+            "target_span": None,
+            "attrs": {"note": "x"},
+            "source": {"uri": "s"},
+            "created_tx": 4,
+            "state": state,
+        }
+
+        def handler(rec: Any, _m: Any) -> Any:
+            body = scan_page([], "c1" if "cursor" not in rec.json["page"] else None)
+            body.pop("order")
+            body.pop("mode")
+            body["target"] = rec.json["target"]
+            if rec.json["target"] == "edges":
+                body["edges"] = [{"edge": edge, "src": node(), "dst": None}]
+            else:
+                mention = {
+                    "mention_id": BIG_ID,
+                    "span": {"version_id": 7, "byte_start": 2, "byte_len": 4},
+                    "surface": "wage",
+                    "expected_kind": "defined_term",
+                    "source": {"uri": "s"},
+                    "created_tx": 5,
+                    "state": {"node_id": 8812, "lifecycle": "proposed", "confidence": 9000},
+                }
+                body["mentions"] = [{"mention": mention, "node": node()}]
+            return body
+
+        self.server.route("POST", "/v1/db/ny-law/scan", handler)
+        res = self.db.scan(target="edges", mode="timeline", filter={"kinds": ["amends"]}, limit=1, count=True)
+        self.assertEqual(
+            self.last().json,
+            {
+                "target": "edges",
+                "mode": "timeline",
+                "order": "valid_from_asc",
+                "page": {"limit": 1},
+                "filter": {"kinds": ["amends"]},
+                "count": True,
+            },
+        )
+        self.assertEqual((res.target, res.rows, res.next_cursor), ("edges", [], "c1"))
+        e = res.edges[0].edge
+        self.assertEqual((e.edge_id, e.dst_node, e.dst_mention, e.attrs), (BIG_ID, None, BIG_ID, {"note": "x"}))
+        self.assertEqual((e.state.lifecycle, e.state.asserted_at), ("proposed", "2024-01-01"))
+        self.assertIsNone(res.edges[0].dst)
+        edges = self.db.scan_all_edges(limit=1)
+        self.assertEqual([r.edge.edge_id for r in edges], [BIG_ID, BIG_ID])
+        self.assertEqual(self.last().json["page"], {"limit": 1, "cursor": "c1"})
+        mentions = self.db.scan_all_mentions(limit=5)
+        self.assertEqual([m.mention.state.confidence for m in mentions], [9000, 9000])
+        self.assertEqual(self.last().json["target"], "mentions")
+        self.assertEqual(mentions[0].mention.expected_kind, "defined_term")
+
+    def test_item_scans_validate_locally(self) -> None:
+        bad: list[dict[str, Any]] = [
+            {"target": "nodes"},
+            {"target": "edges", "order": "valid_from_desc"},
+            {"target": "edges", "mode": "timeline", "include_superseded": True},
+            {"target": "edges", "text_max_bytes": 4},
+            {"target": "mentions", "mode": "timeline"},
+            {"target": "mentions", "valid_from": {"gte": "2020-01-01"}},
+        ]
+        for kw in bad:
+            with self.assertRaises(NormaValidationError, msg=repr(kw)):
+                self.db.scan(**kw)
+        with self.assertRaises(NormaValidationError):
+            self.db.scan_all_edges(target="mentions")
+        self.assertEqual(self.server.requests, [])
+
 class TritemporalWrites(BatchServerMixin):
     def test_versions_asserted_at_and_void(self) -> None:
         with self.db.batch(producer="p", poll_interval=0.01) as b:

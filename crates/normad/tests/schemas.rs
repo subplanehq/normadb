@@ -299,8 +299,13 @@ async fn live_tritemporal_traffic_matches_the_schemas() {
                    "window": {"from": "2020-01-01", "to": null},
                    "valid_from": {"gte": "2000-01-01"}, "order": "valid_from_desc",
                    "filter": {"nodes": [TS1, TS4]}, "budget": {"max_bytes": 1}}),
+            json!({"as_of": "2024-05-01", "target": "edges", "mode": "timeline",
+                   "lifecycle": ["proposed", "verified"], "count": true,
+                   "filter": {"kinds": ["special_rule_of"]}, "page": {"limit": 1}}),
+            json!({"as_of": "2024-05-01", "target": "mentions",
+                   "lifecycle": ["proposed", "verified"], "count": true}),
         ] {
-            let in_force = sb["mode"].is_null();
+            let in_force = sb["mode"].is_null() && sb["target"].is_null();
             let s = read(
                 &sc,
                 &reader,

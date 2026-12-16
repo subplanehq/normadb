@@ -509,6 +509,15 @@
           "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
           "description": "A built, uncommitted batch (spec 08 §7)."
         },
+        "target": {
+          "enum": [
+            "versions",
+            "edges",
+            "mentions"
+          ],
+          "default": "versions",
+          "description": "What the scan lists: versions (in rows), edges (in edges, by edge_id) or mentions (in mentions, by mention_id). For edges and mentions, filter.kinds names edge kinds or mentions' expected node kinds; text, include_superseded, order valid_from_desc and the scope, variants, facets and nodes filters are rejected. Mentions take mode in_force only and no valid_from or exclude_flags (spec 06 §10.1)."
+        },
         "mode": {
           "enum": [
             "in_force",

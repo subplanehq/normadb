@@ -24,9 +24,9 @@ use crate::types::{
     CompactRequest, CreatePinRequest, DatabaseCreated, EdgeId, EraseRequest, EvidencePack,
     HeadResponse, HealthStatus, LookupCurrentVersion, LookupHistoryVersion, LookupRequest,
     LookupResponse, OpenBatchRequest, PackInfo, Pin, QueryRequest, QueryResult, ReplayRequest,
-    ReplayResponse, ReviewsOutcome, ReviewsRequest, RollbackRequest, ScanRequest, ScanResponse,
-    ScanRow, SettingsInfo, TextRequest, TextResponse, TraverseEntry, TraverseRequest,
-    TraverseResponse, Tx, VerifyCheck, VerifyReport, VersionId,
+    ReplayResponse, ReviewsOutcome, ReviewsRequest, RollbackRequest, ScanEdgeRow, ScanMentionRow,
+    ScanRequest, ScanResponse, ScanRow, ScanTarget, SettingsInfo, TextRequest, TextResponse,
+    TraverseEntry, TraverseRequest, TraverseResponse, Tx, VerifyCheck, VerifyReport, VersionId,
 };
 
 /// `x-normadb-tx`: the commit served.
@@ -875,12 +875,43 @@ impl DatabaseClient {
     /// As [`scan`](Self::scan).
     pub async fn scan_all(&self, req: &ScanRequest) -> Result<Vec<ScanRow>> {
         let mut r = req.clone();
+        r.target = None;
+        self.scan_pages(r, |p| p.rows).await
+    }
+
+    /// Every row of an edge scan (`target: edges`), following `next_cursor`.
+    ///
+    /// # Errors
+    ///
+    /// As [`scan`](Self::scan).
+    pub async fn scan_all_edges(&self, req: &ScanRequest) -> Result<Vec<ScanEdgeRow>> {
+        let r = req.clone().target(ScanTarget::Edges);
+        self.scan_pages(r, |p| p.edges.unwrap_or_default()).await
+    }
+
+    /// Every row of a mention scan (`target: mentions`), following
+    /// `next_cursor`.
+    ///
+    /// # Errors
+    ///
+    /// As [`scan`](Self::scan).
+    pub async fn scan_all_mentions(&self, req: &ScanRequest) -> Result<Vec<ScanMentionRow>> {
+        let r = req.clone().target(ScanTarget::Mentions);
+        self.scan_pages(r, |p| p.mentions.unwrap_or_default()).await
+    }
+
+    async fn scan_pages<T>(
+        &self,
+        mut r: ScanRequest,
+        rows: impl Fn(ScanResponse) -> Vec<T> + Send,
+    ) -> Result<Vec<T>> {
         let mut out = Vec::new();
         loop {
             let page = self.scan(&r).await?;
-            out.extend(page.rows);
+            let next = page.next_cursor.clone();
+            out.extend(rows(page));
             let current = r.page.as_ref().and_then(|p| p.cursor.as_ref());
-            match page.next_cursor {
+            match next {
                 Some(c) if Some(&c) != current => {
                     r.page.get_or_insert_with(Default::default).cursor = Some(c);
                 }

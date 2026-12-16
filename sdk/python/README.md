@@ -60,7 +60,10 @@ name is always `asserted_at`, whatever display label the pack uses.
 - **Scan.** `scan(mode="in_force" | "timeline", ...)` returns one page of
   every matching version in `(valid_from, node_id, version_id)` order, with
   `next_cursor` and an optional exact `total_count`; `scan_all(...)` follows
-  the cursors.
+  the cursors. `scan(target="edges" | "mentions", ...)` lists edges or
+  mentions instead, in ID order, in `result.edges` / `result.mentions`
+  (the review queue: pass `lifecycle=["proposed"]`); `scan_all_edges(...)`
+  and `scan_all_mentions(...)` follow their cursors.
 - **Lookup history.** `lookup(..., history=True)` returns every visible
   version asserted by the cutoff, void versions included (`v.void`), each
   with `v.effective: list[EffectiveInterval(from_, to)]`. `v.is_history`

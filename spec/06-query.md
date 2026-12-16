@@ -545,6 +545,50 @@ With `count: true`, `total_count` is the number of matching versions,
 independent of the cursor. `result_sha256` is the JCS hash of the response
 without itself. The response carries a replay token, as §9 describes.
 
+**Edges and mentions.** `target` selects what a scan lists: `versions`
+(default; everything above), `edges` or `mentions`. Review rules cover all
+three ([05](05-domain-packs.md) §8), so a review queue lists the
+`proposed` items of each with `lifecycle: ["proposed"]`. An edge or mention
+scan applies the read context and returns the items whose state at `tx`
+matches, ordered by `edge_id` or `mention_id` ascending, with the same
+keyset paging, `budget`, `count` and cursor binding as a version scan;
+`target` is part of `request_sha256` when it is not `versions`, so a cursor
+never crosses targets. Erased items and items from withdrawn batches are
+never returned.
+
+- **Edges.** In `in_force` mode an edge matches when it covers `(D, A)`
+  ([01](01-data-model.md) §5.8). In `timeline` mode it matches when its
+  `asserted_at` passes the cutoff and the days it covers overlap `window`:
+  `[valid_from, valid_to)`, or from `valid_from` on when `end_asserted_at`
+  is known and after `A`. `valid_from` bounds the edge's `valid_from`.
+  Lifecycle and `min_tier` apply to the edge's state, labels to its ACL set
+  (G-ACL), `filter.kinds` names edge kinds and `filter.exclude_flags` drops
+  edges carrying a flag. Each row carries the edge (`edge_id`, kind,
+  `src_node`, `dst_node` or `dst_mention`, severity, `evidence`,
+  `target_span`, `attrs`, source, `created_tx` and its state as in
+  traverse), `src` and `dst`: the survivor identities of the source and
+  of the target, for a mention target the node the mention resolves to at
+  `tx` (`null` when none).
+- **Mentions.** Mentions have no valid time, tier or flags: `mode` must be
+  `in_force`, and `valid_from` and `filter.exclude_flags` are rejected;
+  `min_tier` does not apply. Lifecycle applies to the mention's state,
+  `filter.kinds` to its `expected_kind`, and a mention is returned only when
+  the caller can see the version its span lies in: that version exists at
+  `tx`, is neither erased nor withdrawn, and its ACL set is satisfied. Each
+  row carries the mention (`mention_id`, `span`, `surface`,
+  `expected_kind`, source, `created_tx` and its state: `node_id`,
+  lifecycle, confidence) and `node`, the survivor identity of the resolved
+  node or `null`.
+
+`text`, `include_superseded`, `order: valid_from_desc` and the `scope`,
+`variants`, `facets` and `nodes` filters apply to versions only and fail
+with `invalid_request` for another target, as does an unknown edge or node
+kind. Predicates on `attrs` are not supported. No sidecar orders edges or
+mentions by state: on first use a reader keeps, per segment, the
+`graph.out` entries with their `edge_id`s in `edge_id` order and the
+mention tables reduced to the fields a scan filters on. A scan then filters
+these in memory, stopping after the page unless `count` is set.
+
 ## 11. Reconstructed reads
 
 A read at a `tx` whose manifest is no longer retained is served from the
