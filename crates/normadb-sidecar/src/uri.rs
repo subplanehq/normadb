@@ -174,7 +174,7 @@ impl UriSidecar {
         let mut prev: Vec<u8> = Vec::new();
         let mut cur: Vec<u8> = Vec::new();
         while pos < s.ustr.len() {
-            if i % URI_BLOCK == 0 {
+            if i.is_multiple_of(URI_BLOCK) {
                 if i / URI_BLOCK >= blocks || u64_to_usize(u64_at(&s.uidx, i / URI_BLOCK))? != pos {
                     return Err(corrupt("uidx does not match ustr blocks"));
                 }
@@ -348,7 +348,7 @@ impl UriPageCheck {
         let mut pos = 0usize;
         while pos < page.len() {
             let i = self.entries;
-            if i % URI_BLOCK == 0 {
+            if i.is_multiple_of(URI_BLOCK) {
                 let b = i / URI_BLOCK;
                 if b >= self.blocks || u64_to_usize(u64_at(&self.uidx, b))? != page_start + pos {
                     return Err(corrupt("uidx does not match ustr blocks"));

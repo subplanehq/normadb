@@ -72,9 +72,8 @@ mod static_checks {
         TimestampUs, Tx, Uri, ValidInterval, VersionId, VersionKey, VersionOrd, WalSettings,
     };
 
-    const fn assert_send_sync<T: Send + Sync>() {}
-
     const _: () = {
+        const fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<NormaError>();
         assert_send_sync::<ErrorCode>();
         assert_send_sync::<ErrorDetail>();

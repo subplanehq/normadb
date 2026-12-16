@@ -78,9 +78,10 @@ pub enum NormaClientError {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<NormaClientError>() <= MAX_ERROR_SIZE_BYTES);
-#[cfg(target_pointer_width = "64")]
-const MAX_ERROR_SIZE_BYTES: usize = 128;
+const _: () = {
+    const MAX_ERROR_SIZE_BYTES: usize = 128;
+    assert!(std::mem::size_of::<NormaClientError>() <= MAX_ERROR_SIZE_BYTES);
+};
 
 /// A result of the client.
 pub type Result<T, E = NormaClientError> = std::result::Result<T, E>;

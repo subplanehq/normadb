@@ -59,7 +59,7 @@ pub(crate) fn element_count(bytes: &[u8], width: usize, section: &str) -> Result
 }
 
 pub(crate) fn element_count_len(len: usize, width: usize, section: &str) -> Result<usize> {
-    if len % width != 0 {
+    if !len.is_multiple_of(width) {
         return Err(corrupt(format!(
             "section `{section}` has {len} bytes, not a multiple of {width}"
         )));

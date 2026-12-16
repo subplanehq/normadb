@@ -162,7 +162,7 @@ pub(crate) fn check_offsets(soff: &[u8], n: usize, srec: &[u8], non_empty: bool)
             soff.len()
         )));
     }
-    if srec.len() % SHADOW_RECORD_LEN != 0 {
+    if !srec.len().is_multiple_of(SHADOW_RECORD_LEN) {
         return Err(corrupt("srec is not a whole number of records"));
     }
     let total = srec.len() / SHADOW_RECORD_LEN;

@@ -577,7 +577,7 @@ impl GraphIndex {
         }
         expect_len(&offs, 8, m + 1, "offs")?;
         check_sorted(m + 1, false, |i| u64_at(&offs, i), "offs")?;
-        if ents_len % ENTRY_LEN != 0 {
+        if !ents_len.is_multiple_of(ENTRY_LEN) {
             return Err(corrupt(format!(
                 "section `ents` has {ents_len} bytes, not a multiple of {ENTRY_LEN}"
             )));

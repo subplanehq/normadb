@@ -502,7 +502,7 @@ fn pick(r: &mut Mix, k: usize, drafts: &[Draft], verified: &[u64]) -> Editorial 
     let has_draft = !drafts.is_empty();
     match roll {
         0 | 1 if has_draft => {
-            if k % 2 == 0 {
+            if k.is_multiple_of(2) {
                 Editorial::StaleExpectTx
             } else {
                 Editorial::BackdateWithoutCorrection

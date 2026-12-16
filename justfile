@@ -2,7 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 normad_bin := justfile_directory() / "target/debug/normad"
 miri_toolchain := "nightly-2026-11-28"
-msrv_toolchain := "1.85.0"
+msrv_toolchain := "1.88.0"
 
 [doc("List available recipes")]
 default:

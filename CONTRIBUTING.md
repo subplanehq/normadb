@@ -25,7 +25,7 @@ it as not trivial.
 | Tool | Why | Install |
 |---|---|---|
 | Rust 1.95.0 with rustfmt and clippy | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml); rustup picks it up automatically | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
-| Rust 1.85.0 | MSRV check (`just msrv`) | `rustup toolchain install 1.85.0` |
+| Rust 1.88.0 | MSRV check (`just msrv`) | `rustup toolchain install 1.88.0` |
 | A dated nightly with Miri | `just miri` on `normadb-arith`; the exact date is pinned in the CI workflow | `rustup toolchain install nightly-<date> --component miri` |
 | `just` | Task runner; every gate is a recipe in the [`justfile`](justfile) | `cargo install just` |
 | `cargo-nextest` | Test runner used by `just test` | `cargo install cargo-nextest --locked` |
@@ -76,7 +76,7 @@ pull request ready. The other recipes depend on what you touched:
 
 ### MSRV and `mypy` on their own
 
-`just msrv` runs the CI `msrv` job: `cargo +1.85.0 check` over the
+`just msrv` runs the CI `msrv` job: `cargo +1.88.0 check` over the
 workspace and over `normadb-store` with `s3-mock`. `just sdk-python-mypy`
 runs `mypy --strict src` in `sdk/python` without building `normad`.
 
@@ -88,7 +88,7 @@ target directory, so neither your shell setup nor `target/` changes:
 export RUSTUP_HOME="$HOME/.cache/normadb/rustup" CARGO_HOME="$HOME/.cache/normadb/cargo"
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
   | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
-"$CARGO_HOME/bin/rustup" toolchain install 1.85.0 --profile minimal
+"$CARGO_HOME/bin/rustup" toolchain install 1.88.0 --profile minimal
 PATH="$CARGO_HOME/bin:$PATH" CARGO_TARGET_DIR=target/msrv just msrv
 ```
 

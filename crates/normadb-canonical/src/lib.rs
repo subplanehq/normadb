@@ -56,8 +56,8 @@ pub use wal::{
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<CanonicalError>();
     assert_send_sync::<TableKind>();
     assert_send_sync::<ParquetFormat>();
