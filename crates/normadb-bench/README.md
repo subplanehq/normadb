@@ -17,6 +17,16 @@ cargo run --release -p normadb-bench -- gates --help
 comparable to a full run. The `gates` subcommand generates a seeded scale
 profile into an object store and runs the gate checks.
 
+For `file://` latency measurements, put `--store-url` and `--g12-doc-root`
+on the disk being measured: the default temporary directory is often a
+`tmpfs`, where `fsync` costs nothing. For example, the large bulk-sync
+variant on local disk:
+
+```sh
+cargo run --release -p normadb-bench -- gates --profile l1 --metadata-only \
+  --max-batches 1 --gates g12-doc --g12-doc-root file:///var/tmp/g12doc
+```
+
 ## Tests
 
 Unit tests in `src/` cover argument parsing and the generators. Bench

@@ -1269,10 +1269,12 @@ impl Committer {
     ///
     /// # Errors
     ///
-    /// `invalid_request` when `flushed` is empty or not a prefix of the
-    /// head's write-ahead log, or `added` is live or unreserved; `conflict`
-    /// (rule `compaction_base`) when a flushed entry is newer than
-    /// `base_tx`; `not_committer` when fenced out; and store errors.
+    /// `conflict` when an entry of `flushed` is no longer in the head's
+    /// write-ahead log (a concurrent flush took it); `invalid_request` when
+    /// `flushed` is empty or otherwise not a prefix of the log, or `added`
+    /// is live or unreserved; `conflict` (rule `compaction_base`) when a
+    /// flushed entry is newer than `base_tx`; `not_committer` when fenced
+    /// out; and store errors.
     pub async fn commit_wal_flush(
         &self,
         base_tx: Tx,
@@ -1289,6 +1291,15 @@ impl Committer {
         }
         if flushed.len() > head.wal.len() || head.wal.iter().zip(flushed).any(|(w, id)| w.id != *id)
         {
+            if let Some(gone) = flushed.iter().find(|id| head.wal_entry(**id).is_none()) {
+                return Err(NormaError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "WAL entry {gone} is no longer in the write-ahead log at tx {}",
+                        head.tx
+                    ),
+                ));
+            }
             return Err(NormaError::invalid_request(
                 "flushed entries must be the oldest entries of the write-ahead log",
             ));

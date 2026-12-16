@@ -9,8 +9,8 @@ use normadb_commit::{CommitOutcome, Committer};
 use normadb_pack::DomainPack;
 use normadb_query::{LookupRequest, QueryEngine, QueryRequest, TextRequest};
 use normadb_store::{
-    CommitSummary, DatabaseStore, Manifest, NextIds, ObjectStoreClient, PackRef, ViewDocument,
-    WriterInfo, MANIFEST_FORMAT,
+    CommitSummary, DatabaseStore, LocalWriteProbe, Manifest, NextIds, ObjectStoreClient, PackRef,
+    ViewDocument, WriterInfo, MANIFEST_FORMAT,
 };
 use normadb_types::{
     BatchId, CommitKind, Day, DbId, DbSettings, Identity, LayoutEpoch, Lifecycle, Permission,
@@ -25,7 +25,8 @@ use crate::generator::{
 };
 use crate::recall::{self, RecallReport};
 use crate::sor::{
-    self, DensityConfig, G10Report, G11Report, G12Report, G13Report, SyncConfig, WalRig,
+    self, DensityConfig, DocSyncConfig, G10Report, G11Report, G12DocReport, G12Report, G13Report,
+    SyncConfig, SyncCounter, SyncTally, WalRig,
 };
 use crate::{iso, iso_opt, ms, percentile, sentence, usize_u64, BenchResult, Mix, LEGAL_PACK};
 
@@ -95,6 +96,8 @@ pub(crate) enum Gate {
     G11,
     #[value(name = "g12")]
     G12,
+    #[value(name = "g12-doc")]
+    G12Doc,
     #[value(name = "g13")]
     G13,
     #[value(name = "all")]
@@ -113,7 +116,7 @@ impl Gate {
         Self::G8,
         Self::G9,
     ];
-    const SYSTEM_OF_RECORD: [Self; 4] = [Self::G10, Self::G11, Self::G12, Self::G13];
+    const SYSTEM_OF_RECORD: [Self; 5] = [Self::G10, Self::G11, Self::G12, Self::G12Doc, Self::G13];
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -141,7 +144,7 @@ pub(crate) struct GatesArgs {
         value_enum,
         value_delimiter = ',',
         ignore_case = true,
-        help = "Gates to run (comma-separated; default g1..g9, `all` adds g10 to g13)"
+        help = "Gates to run (comma-separated; default g1..g9, `all` adds g10 to g13 and g12-doc)"
     )]
     gates: Vec<Gate>,
     #[arg(
@@ -177,6 +180,17 @@ pub(crate) struct GatesArgs {
         help = "G12 documents of the scoped_reconcile corpus (default by profile)"
     )]
     g12_docs: Option<usize>,
+    #[arg(
+        long,
+        help = "G12-doc passages of the one synced document (default by profile)"
+    )]
+    g12_doc_passages: Option<usize>,
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "G12-doc db_root (file:// or s3://; default a temporary directory)"
+    )]
+    g12_doc_root: Option<String>,
     #[arg(long, help = "G13 tenant vaults under db_root (default by profile)")]
     g13_tenants: Option<usize>,
     #[arg(long, help = "G13 Zipfian requests (default by profile)")]
@@ -198,6 +212,7 @@ pub(crate) struct GateConfig {
     pub(crate) g11_clients: usize,
     pub(crate) g11_ops: usize,
     pub(crate) g12: SyncConfig,
+    pub(crate) g12_doc: DocSyncConfig,
     pub(crate) g13: DensityConfig,
 }
 
@@ -227,6 +242,16 @@ impl GatesArgs {
         let g12 = SyncConfig {
             docs: self.g12_docs.unwrap_or(g12_base.docs).max(1),
             ..g12_base
+        };
+        let doc_base = if tiny {
+            DocSyncConfig::quick(self.seed)
+        } else {
+            DocSyncConfig::full(self.seed)
+        };
+        let g12_doc = DocSyncConfig {
+            passages: self.g12_doc_passages.unwrap_or(doc_base.passages).max(1),
+            root: self.g12_doc_root,
+            ..doc_base
         };
         let g13 = DensityConfig {
             tenants: self.g13_tenants.unwrap_or(base.tenants).max(1),
@@ -258,6 +283,7 @@ impl GatesArgs {
                 .g11_ops
                 .unwrap_or(if tiny { TINY_G11_OPS } else { G11_OPS }),
             g12,
+            g12_doc,
             g13,
         };
         (cfg, self.json_out)
@@ -269,6 +295,7 @@ pub(crate) struct Latency {
     pub(crate) samples: usize,
     pub(crate) p50_ms: f64,
     pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
     pub(crate) mean_ms: f64,
     pub(crate) max_ms: f64,
 }
@@ -281,6 +308,7 @@ impl Latency {
             samples: v.len(),
             p50_ms: percentile(&v, 50.0),
             p95_ms: percentile(&v, 95.0),
+            p99_ms: percentile(&v, 99.0),
             mean_ms: mean(&v),
             max_ms: v.last().copied().unwrap_or(0.0),
         }
@@ -445,6 +473,7 @@ pub(crate) struct GateResults {
     pub(crate) g10: Option<G10Report>,
     pub(crate) g11: Option<G11Report>,
     pub(crate) g12: Option<G12Report>,
+    pub(crate) g12_doc: Option<G12DocReport>,
     pub(crate) g13: Option<G13Report>,
 }
 
@@ -494,7 +523,7 @@ fn parse_vm_hwm(status: &str) -> Option<u64> {
         .and_then(|n| n.parse().ok())
 }
 
-fn scheme_of(url: &str) -> String {
+pub(crate) fn scheme_of(url: &str) -> String {
     url.split_once("://")
         .map_or("unknown", |(scheme, _)| scheme)
         .to_owned()
@@ -835,6 +864,22 @@ struct Loaded {
     probes: Vec<Span>,
     pool: StatePool,
     load: LoadReport,
+    syncs: Option<Arc<SyncCounter>>,
+}
+
+fn open_client(url: &str) -> BenchResult<(ObjectStoreClient, Option<Arc<SyncCounter>>)> {
+    match url
+        .strip_prefix("file://")
+        .filter(|p| p.starts_with('/') && !p.contains(['%', '?', '#']))
+    {
+        Some(dir) => {
+            let counter = Arc::new(SyncCounter::default());
+            let probe: Arc<dyn LocalWriteProbe> = counter.clone();
+            let client = ObjectStoreClient::local_fs_with_probe(dir, probe)?;
+            Ok((client, Some(counter)))
+        }
+        None => Ok((ObjectStoreClient::from_url(url)?, None)),
+    }
 }
 
 fn harvest(
@@ -862,7 +907,7 @@ fn harvest(
 }
 
 async fn load(cfg: &GateConfig) -> BenchResult<Loaded> {
-    let client = ObjectStoreClient::from_url(&cfg.store_url)?;
+    let (client, syncs) = open_client(&cfg.store_url)?;
     let mut datagen = Generator::new(cfg.generator)?;
     let mut db = Database::open(client, &datagen.reader_labels()).await?;
     let total = datagen.plan().batches;
@@ -908,6 +953,7 @@ async fn load(cfg: &GateConfig) -> BenchResult<Loaded> {
         probes,
         pool,
         load,
+        syncs,
     })
 }
 
@@ -1302,17 +1348,39 @@ pub(crate) async fn run_gates(cfg: &GateConfig) -> BenchResult<GateReport> {
         );
         if want(Gate::G10) {
             let seed = cfg.generator.seed;
-            gates.g10 = Some(Box::pin(sor::g10(&rig, samples, seed)).await?.0);
+            let mark = l.syncs.as_ref().map(|c| c.mark());
+            let mut report = Box::pin(sor::g10(&rig, samples, seed)).await?.0;
+            let writes = report.all.samples;
+            report.syncs = l
+                .syncs
+                .as_ref()
+                .zip(mark)
+                .map(|(c, m)| c.since(m, writes, writes));
+            gates.g10 = Some(report);
         }
         if want(Gate::G11) {
             let seed = cfg.generator.seed;
+            let mark = l.syncs.as_ref().map(|c| c.mark());
             let run = sor::g11(&rig, cfg.g11_clients, cfg.g11_ops, seed);
-            gates.g11 = Some(Box::pin(run).await?.0);
+            let mut report = Box::pin(run).await?.0;
+            let (groups, writes) = (
+                report.groups,
+                report.valid_ops.saturating_sub(report.valid_errors),
+            );
+            report.syncs = l
+                .syncs
+                .as_ref()
+                .zip(mark)
+                .map(|(c, m)| c.since(m, groups, writes));
+            gates.g11 = Some(report);
         }
         if want(Gate::G12) {
             gates.g12 = Some(Box::pin(sor::g12(&rig, cfg.g12)).await?.0);
         }
         rig.shutdown().await;
+    }
+    if want(Gate::G12Doc) {
+        gates.g12_doc = Some(Box::pin(sor::g12_doc(&cfg.g12_doc)).await?.0);
     }
     if want(Gate::G13) {
         gates.g13 = Some(Box::pin(sor::g13(cfg.g13)).await?.0);
@@ -1426,6 +1494,9 @@ fn print_report(r: &GateReport) {
             x.all.p50_ms, x.all.p95_ms, x.visible, x.visibility_checks, x.max_wal_entries, x.pass
         );
     }
+    if let Some(s) = g.g10.as_ref().and_then(|x| x.syncs) {
+        print_syncs("G10", &s);
+    }
     if let Some(x) = &g.g11 {
         println!(
             "G11 group commit: {} clients, {:.0} ops/s, p95 {:.3} ms, {} flushes, {} stale_base, max WAL {}/{}, pass {}",
@@ -1453,6 +1524,23 @@ fn print_report(r: &GateReport) {
             x.pass
         );
     }
+    if let Some(s) = g.g11.as_ref().and_then(|x| x.syncs) {
+        print_syncs("G11", &s);
+    }
+    if let Some(x) = &g.g12_doc {
+        println!(
+            "G12-doc bulk sync: {} passages x {} dims ({} body bytes, {}), p50 {:.1} ms, max {:.3} s, no-op {:.1} ms, vector hit {}, pass {}",
+            x.passages,
+            x.dim,
+            x.body_bytes,
+            x.root_scheme,
+            x.sync.p50_ms,
+            x.max_wall_seconds,
+            x.noop_ms,
+            x.vector_query_hit,
+            x.pass
+        );
+    }
     if let Some(x) = &g.g13 {
         println!(
             "G13 density: {} tenants, cold open p95 {:.3} ms, {} handles evicted, {} metric series, pass {}",
@@ -1462,6 +1550,18 @@ fn print_report(r: &GateReport) {
     if let Some(kib) = r.peak_rss_kib {
         println!("peak RSS {kib} KiB");
     }
+}
+
+fn print_syncs(gate: &str, s: &SyncTally) {
+    println!(
+        "{gate} syncs: {} writes in {} groups, {} file syncs ({:.2}/group), {} directory syncs ({:.2}/group)",
+        s.writes,
+        s.groups,
+        s.file_syncs,
+        s.file_syncs_per_group,
+        s.dir_syncs,
+        s.dir_syncs_per_group
+    );
 }
 
 fn write_json(path: &Path, report: &GateReport) -> BenchResult<()> {
@@ -1507,7 +1607,7 @@ mod tests {
         GateConfig, GateReport,
     };
     use crate::generator::{GeneratorConfig, Profile};
-    use crate::sor::{DensityConfig, SyncConfig};
+    use crate::sor::{DensityConfig, DocSyncConfig, SyncConfig};
 
     const OVERRULE_SEVERITY: u8 = 255;
 
@@ -1526,6 +1626,11 @@ mod tests {
             g11_clients: 4,
             g11_ops: 8,
             g12: SyncConfig { docs: 200, seed: 7 },
+            g12_doc: DocSyncConfig {
+                passages: 16,
+                runs: 2,
+                ..DocSyncConfig::quick(7)
+            },
             g13: DensityConfig {
                 tenants: 16,
                 requests: 32,
@@ -1645,6 +1750,10 @@ mod tests {
         let g12 = report.gates.g12.as_ref().ok_or("g12")?;
         assert!(g12.pass, "{g12:?}");
         assert_eq!(g12.docs, cfg.g12.docs);
+        let doc = report.gates.g12_doc.as_ref().ok_or("g12_doc")?;
+        assert!(doc.pass, "{doc:?}");
+        assert_eq!((doc.passages, doc.sync.samples), (16, 2));
+        assert!(doc.counts_ok && doc.vector_query_hit && !doc.noop_committed);
         let g13 = report.gates.g13.as_ref().ok_or("g13")?;
         assert!(g13.pass, "{g13:?}");
         assert_eq!(g13.tenants, cfg.g13.tenants);
@@ -1665,26 +1774,31 @@ mod tests {
         let default = parse(&[])?;
         assert_eq!(default.gates, Gate::ALL.into_iter().collect());
         let all = parse(&["--gates", "all"])?;
-        assert_eq!(all.gates.len(), 13);
+        assert_eq!(all.gates.len(), 14);
         assert!(!all.gates.contains(&Gate::All));
         assert!(Gate::SYSTEM_OF_RECORD.iter().all(|g| all.gates.contains(g)));
         assert_eq!((all.g13.tenants, all.g11_clients), (64, 8));
         assert_eq!(all.g12.docs, 200);
+        assert_eq!((all.g12_doc.passages, all.g12_doc.root), (64, None));
         let full = parse(&[
             "--profile",
             "l1",
             "--gates",
-            "g10,G11,g12,g13",
+            "g10,G11,g12,g12-doc,g13",
             "--g13-tenants",
             "500",
             "--g11-ops",
             "5",
+            "--g12-doc-root",
+            "s3://bucket/prefix",
         ])?;
         assert_eq!(full.gates, Gate::SYSTEM_OF_RECORD.into_iter().collect());
         assert_eq!(full.g13.tenants, 500);
         assert_eq!(full.g13.requests, 5_000);
         assert_eq!((full.g11_clients, full.g11_ops), (32, 5));
         assert_eq!(full.g12.docs, 10_000);
+        assert_eq!(full.g12_doc.passages, 1_000);
+        assert_eq!(full.g12_doc.root.as_deref(), Some("s3://bucket/prefix"));
         Ok(())
     }
 

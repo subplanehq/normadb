@@ -153,7 +153,8 @@ pub async fn compact_once(db: &DbHandle, min_segments: Option<usize>) -> RunResu
 
 /// Flushes the whole write-ahead log of `committer`'s database to level-0
 /// segments, one capped prefix per round, recording each flush in
-/// `metrics` under `db_label`. Returns how many flushes committed.
+/// `metrics` under `db_label`. A round that conflicts with a concurrent
+/// flush plans again. Returns how many flushes committed.
 ///
 /// # Errors
 ///
@@ -171,7 +172,11 @@ pub async fn flush_wal(
             break;
         };
         drop(head);
-        Box::pin(execute_wal_flush(committer, &plan)).await?;
+        match Box::pin(execute_wal_flush(committer, &plan)).await {
+            Ok(_) => {}
+            Err(e) if e.code() == ErrorCode::Conflict => continue,
+            Err(e) => return Err(e),
+        }
         if let Some(m) = metrics {
             m.record_wal_flush(db_label, plan.reason.as_str());
         }
