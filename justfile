@@ -2,6 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 normad_bin := justfile_directory() / "target/debug/normad"
 miri_toolchain := "nightly-2026-11-28"
+msrv_toolchain := "1.85.0"
 
 [doc("List available recipes")]
 default:
@@ -77,18 +78,21 @@ g3:
     RUSTFLAGS="-C target-cpu=x86-64" cargo test --locked --release -p normadb-conformance
     RUSTFLAGS="-C target-cpu=native" cargo test --locked --release -p normadb-conformance
 
-[doc("MSRV check (requires rustup toolchain 1.85.0)")]
+[doc("MSRV check (requires the rustup toolchain in msrv_toolchain)")]
 msrv:
-    cargo +1.85.0 check --workspace --all-targets --locked
-    cargo +1.85.0 check -p normadb-store --all-targets --features s3-mock --locked
+    cargo +{{msrv_toolchain}} check --workspace --all-targets --locked
+    cargo +{{msrv_toolchain}} check -p normadb-store --all-targets --features s3-mock --locked
 
 [doc("Miri over the crates containing unsafe, on the pinned nightly")]
 miri:
     cargo +{{miri_toolchain}} miri test -p normadb-arith --locked
 
 [doc("Python SDK: unittest (including live E2E) and mypy --strict")]
-sdk-python: build-normad
+sdk-python: build-normad && sdk-python-mypy
     NORMAD_BIN="{{normad_bin}}" python3 -m unittest discover -s sdk/python/tests -v
+
+[doc("Python SDK: mypy --strict only, no server needed")]
+sdk-python-mypy:
     cd sdk/python && mypy --strict src
 
 [doc("TypeScript SDK: typecheck, bun test and node --test (including live E2E)")]
