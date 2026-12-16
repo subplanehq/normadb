@@ -33,7 +33,7 @@ it as not trivial.
 | `typos-cli` | Spell check configured by `.typos.toml` | `cargo install typos-cli --locked` |
 | Python 3.12 and `mypy` 2.4.1 | Python SDK tests and `mypy --strict` (CI pins this `mypy` version); also runs `scripts/check-pr-title.py` and `scripts/check-docs.sh` | `pip install mypy==2.4.1` |
 | `bun` and Node.js 18+ | TypeScript SDK typecheck and tests | see [bun.sh](https://bun.sh) and [nodejs.org](https://nodejs.org) |
-| Docker (optional) | A local RustFS for the live S3 suites | see [docs.docker.com](https://docs.docker.com/get-docker/) |
+| RustFS 1.0.6 (optional) | A local S3 service for `just s3-live`; the Docker image or the release binary | see [Live S3 suites](#live-s3-suites) |
 
 ## First build
 
@@ -104,6 +104,40 @@ Never weaken a gate to get green: no `-A` flags, no lint downgrades, no
 no skipped steps. AGENTS.md §3 forbids code comments beyond the rustdoc the
 lints require and `// SAFETY:` on `unsafe`; `scripts/check-no-comments.sh`
 enforces it.
+
+### Live S3 suites
+
+`just s3-live` runs the suites of the CI `s3-live` job (`s3_compat` and
+`chaos`) against the S3 service named by `NORMADB_S3_ENDPOINT`; without it
+they run against an in-process mock. CI uses RustFS 1.0.6 with the
+credentials below. Start it with the image CI pins, or without Docker with
+the `rustfs-linux-x86_64-musl-v1.0.6.zip` binary from the RustFS GitHub
+release (checked against its `SHA256SUMS`), then create the bucket:
+
+```sh
+docker run -d --name rustfs -p 127.0.0.1:9000:9000 \
+  -e RUSTFS_ACCESS_KEY=normadbrustfs -e RUSTFS_SECRET_KEY=normadbrustfs-secret \
+  rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+RUSTFS_ACCESS_KEY=normadbrustfs RUSTFS_SECRET_KEY=normadbrustfs-secret \
+  RUSTFS_ADDRESS=127.0.0.1:9000 ./rustfs server /path/to/rustfs-data
+curl -fsS http://127.0.0.1:9000/health
+curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 \
+  --user normadbrustfs:normadbrustfs-secret -X PUT http://127.0.0.1:9000/normadb-test
+```
+
+Use the first command or the second, then run the suites:
+
+```sh
+export NORMADB_S3_ENDPOINT=http://127.0.0.1:9000 NORMADB_S3_BUCKET=normadb-test \
+  AWS_ACCESS_KEY_ID=normadbrustfs AWS_SECRET_ACCESS_KEY=normadbrustfs-secret \
+  AWS_REGION=us-east-1 AWS_ALLOW_HTTP=true
+just s3-live
+```
+
+Each test writes under its own random prefix, so the bucket can be reused.
+`NORMADB_FENCING_ROUNDS` (default 12 in `chaos`, 40 in the store `log`
+tests) sets how many groups the dual-committer WAL group-commit race
+commits while the two committers keep fencing each other.
 
 ## Pull requests
 

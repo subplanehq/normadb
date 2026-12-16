@@ -27,7 +27,7 @@ a child process after every step of every `file://` write, drops what was
 not yet synced, and checks that acknowledged commits survive and
 create-if-absent still admits one writer. `tests/s3_compat.rs` runs the
 live S3 contract suite when `NORMADB_S3_ENDPOINT` and `NORMADB_S3_BUCKET`
-point at a server such as MinIO.
+point at a server such as RustFS (`just s3-live`).
 
 ## Gates
 
