@@ -733,7 +733,23 @@ impl Committer {
                         done = true;
                         break;
                     }
-                    Ok(AttemptEnd::Retry { .. }) => {}
+                    Ok(AttemptEnd::Retry { stale: false }) => {}
+                    Ok(AttemptEnd::Retry { stale: true }) => {
+                        st.last_head = None;
+                        let mut unresolved = Vec::with_capacity(pending.len());
+                        for &i in &pending {
+                            match Box::pin(self.wal_replay(&mut st, &ops[i])).await {
+                                Ok(Some(o)) => results[i] = Some(Ok(o)),
+                                Ok(None) => unresolved.push(i),
+                                Err(e) => results[i] = Some(Err(e)),
+                            }
+                        }
+                        pending = unresolved;
+                        if pending.is_empty() {
+                            done = true;
+                            break;
+                        }
+                    }
                     Err(e) => {
                         for &i in &pending {
                             results[i] = Some(Err(e.clone()));
@@ -1139,6 +1155,7 @@ impl Committer {
             }
             Err(e) => {
                 st.wal_floor = st.wal_floor.max(floor);
+                st.last_head = None;
                 if e.code() == ErrorCode::NotCommitter {
                     self.fence();
                 }
