@@ -38,9 +38,9 @@ use crate::changelog::{
     ChangeLog,
 };
 use crate::committer::{
-    add_stats, check_pinned_head, estimate_ids, head_adjacency, head_attrs, not_committer,
-    take_spill_fault, CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult,
-    MainSegment, PriorCommit, State, FOLD_DELTA_CAP,
+    add_stats, check_pinned_head, estimate_ids, head_adjacency, head_attrs, take_spill_fault,
+    CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult, MainSegment, PriorCommit,
+    State, FOLD_DELTA_CAP,
 };
 use crate::conflict::touch_set_of;
 use crate::context::{
@@ -733,23 +733,7 @@ impl Committer {
                         done = true;
                         break;
                     }
-                    Ok(AttemptEnd::Retry { stale: false }) => {}
-                    Ok(AttemptEnd::Retry { stale: true }) => {
-                        st.last_head = None;
-                        let mut unresolved = Vec::with_capacity(pending.len());
-                        for &i in &pending {
-                            match Box::pin(self.wal_replay(&mut st, &ops[i])).await {
-                                Ok(Some(o)) => results[i] = Some(Ok(o)),
-                                Ok(None) => unresolved.push(i),
-                                Err(e) => results[i] = Some(Err(e)),
-                            }
-                        }
-                        pending = unresolved;
-                        if pending.is_empty() {
-                            done = true;
-                            break;
-                        }
-                    }
+                    Ok(AttemptEnd::Retry { .. }) => {}
                     Err(e) => {
                         for &i in &pending {
                             results[i] = Some(Err(e.clone()));
@@ -1145,11 +1129,7 @@ impl Committer {
             Ok(Some(h)) => h,
             Ok(None) => {
                 st.wal_floor = st.wal_floor.max(floor);
-                let (h, _) = store.read_head(None).await?;
-                if h.writer.epoch > self.epoch() {
-                    self.fence();
-                    return Err(not_committer(self.epoch()));
-                }
+                self.load_head(st).await?;
                 tracing::debug!(tx = %m.tx, "the head moved; re-planning the group");
                 return Ok(AttemptEnd::Retry { stale: true });
             }
