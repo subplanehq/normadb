@@ -289,5 +289,9 @@ async fn expect_tx_mismatch_is_a_conflict() {
     }));
     let err = db.commit(&b).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict, "{err:?}");
+    assert!(err
+        .details()
+        .iter()
+        .any(|d| d.rule.as_deref() == Some("expect_tx")));
     assert!(!normadb_commit::is_retryable_conflict(&err));
 }

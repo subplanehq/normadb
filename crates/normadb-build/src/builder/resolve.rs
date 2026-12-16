@@ -833,14 +833,18 @@ impl<'a> Planner<'a> {
         let expect_tx = Tx::try_new(e)?;
         let current = self.snap.state_tx(target.target_type, target.id);
         if current != Some(expect_tx) {
-            return Err(NormaError::new(
+            let name = target_type_name(target.target_type);
+            let msg = format!(
+                "{name} {} has state tx {}, expected {expect_tx}",
+                target.id,
+                current.map_or_else(|| "none".to_owned(), |t| t.to_string())
+            );
+            let detail = ErrorDetail::rule("expect_tx", msg.clone())
+                .with_target(json!({"type": name, "id": target.id}));
+            return Err(NormaError::with_details(
                 ErrorCode::Conflict,
-                format!(
-                    "{} {} has state tx {}, expected {expect_tx}",
-                    target_type_name(target.target_type),
-                    target.id,
-                    current.map_or_else(|| "none".to_owned(), |t| t.to_string())
-                ),
+                msg,
+                vec![detail],
             ));
         }
         Ok(Some(expect_tx))
