@@ -39,6 +39,13 @@ build-normad:
 test: build-normad
     NORMAD_BIN="{{normad_bin}}" cargo dev-nextest-ci
 
+[doc("Live S3 suites of the CI s3-live job against NORMADB_S3_ENDPOINT, e.g. a local RustFS")]
+s3-live:
+    : "${NORMADB_S3_ENDPOINT:?set NORMADB_S3_ENDPOINT, NORMADB_S3_BUCKET and AWS_* as in CONTRIBUTING.md}"
+    : "${NORMADB_S3_BUCKET:?set NORMADB_S3_BUCKET to an existing bucket}"
+    cargo test --locked -p normadb-store --test s3_compat
+    cargo test --locked -p normadb-maint --test chaos
+
 [doc("Repository lint checks run by the CI lint job")]
 lint: pins lint-comments ignored-tests pr-title docs typos
 
