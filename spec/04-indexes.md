@@ -383,7 +383,8 @@ One file per vector space. Scoring is integer ([09](09-determinism.md) §5).
 of passages in the segment. Vectors the segment holds for passages of older
 segments ([02](02-storage.md) §5.8) have no slot: they are indexed by the
 sidecar of the segment that holds their passage from the compaction that
-merges the two. `metric` is 0 for cosine, 1 for dot. `dim` is at most 8192,
+merges the two segments or rehomes the vectors into it
+([07](07-maintenance.md) §2.4). `metric` is 0 for cosine, 1 for dot. `dim` is at most 8192,
 `clip` is finite and positive, and no code in `codes` or `cent` is `−128`.
 `slot` and `pord` are mutual inverses over the `n` passages with a vector.
 A reader holding `codes` whole checks the `−128` rule over all of it on

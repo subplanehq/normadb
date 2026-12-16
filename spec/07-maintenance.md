@@ -51,6 +51,9 @@ Segments have a level; a delta segment is level 0.
   later versions thus drives compaction exactly as closing `valid_to` does.
 - A segment holding erased content is rewritten within
   `erase_deadline_secs`.
+- A segment holding vectors added to passages of another segment
+  (`ids.added_vectors`, [02](02-storage.md) §5.8) is rehomed (§2.4),
+  whatever the levels and sizes of the two segments.
 - The live segment count SHOULD stay below 256.
 
 At the design envelope this yields roughly ten to twenty large segments and
@@ -97,7 +100,8 @@ lexical scores may change because physically removed rows leave the
 statistics ([09](09-determinism.md) §8). Vectors added to passages of older
 segments ([02](02-storage.md) §5.8) are canonical from their commit but
 searchable only once a compaction merges them with the segment holding
-their passage; such a compaction may therefore add vector candidates.
+their passage or rehomes them into it (§2.4); such a compaction may
+therefore add vector candidates.
 
 ### 2.3 What compaction may remove
 
@@ -113,6 +117,38 @@ their passage; such a compaction may therefore add vector candidates.
 | Anything else | Never |
 
 IDs are never changed or reused.
+
+### 2.4 Rehoming added vectors
+
+A segment holding vectors for passages of other segments (a **carrier**,
+`ids.added_vectors`) would otherwise wait for a merge with each passage's
+segment, which levelled fanout may never schedule when that segment is
+large or on a higher level. The policy therefore plans a **rehome**
+(reason `rehome`) after erasure compliance and before patch, tombstone
+and fanout pressure:
+
+- The carrier is the live segment with the lowest ID whose
+  `ids.added_vectors` is set. Its **home** is the live segment holding the
+  version at the low end of that range, which is always the version of one
+  of its added vectors. One carrier and one home per plan.
+- Both are read at the base commit `B`, removed content is stripped from
+  both (§2.3), and every vector one of them holds for a passage of the
+  other moves to the segment holding the passage. No state history is
+  pruned.
+- Each is rewritten into its own output, keeping its level, `tx_min` and
+  `tx_max`; an output left without rows (a carrier that held only added
+  vectors) is dropped. Sidecars are built as in §2.2 against the live
+  segments after the commit, so the moved vectors get slots in the vector
+  sidecar of their passages' segment ([04](04-indexes.md) §8), and the
+  committer writes each output's state patch.
+- The plan commits as one `compaction` commit removing both inputs and
+  adding the outputs, so readers switch atomically and GC collects the
+  inputs as for any compaction.
+
+Every rehome leaves fewer vectors held for passages of other segments, so
+repeated planning settles. The canonical rows and query results after
+rehoming equal those of a compaction merging the same segments, except for
+the state history such a merge would prune.
 
 ## 3. Leases and pins
 

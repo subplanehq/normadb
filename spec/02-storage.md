@@ -281,8 +281,9 @@ From schema `"3"` a segment MAY hold vectors for passages of versions it
 does not hold: vectors added to existing passages in a space where they had
 none ([01](01-data-model.md) §6.2). Such a vector is canonical from its
 commit on; it is indexed by the vector sidecar of the segment that holds
-its passage once a compaction merges the two segments
-([04](04-indexes.md) §8). The manifest records the range of their version
+its passage once a compaction merges the two segments or moves the vector
+into that segment, which the compaction policy schedules for every such
+vector (rehome, [07](07-maintenance.md) §2.4; [04](04-indexes.md) §8). The manifest records the range of their version
 IDs in `ids.added_vectors` ([03](03-commits.md) §2). Across a database a
 passage has at most one vector per space.
 

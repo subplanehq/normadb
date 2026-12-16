@@ -1,5 +1,7 @@
-//! Compaction: the policy that picks input segments (spec 07 §2.1) and the
-//! procedure that rewrites them into one output segment (§2.2, §2.3).
+//! Compaction: the policy that picks input segments (spec 07 §2.1), the
+//! procedure that rewrites them into one output segment (§2.2, §2.3), and
+//! the rehome that moves vectors added to passages of another segment into
+//! that segment (§2.4).
 //!
 //! # The output segment
 //!
@@ -65,7 +67,9 @@ use normadb_build::segment::{
     SidecarBuildContext, DEFAULT_MAX_SEGMENT_PASSAGES,
 };
 use normadb_build::{PackAnalyzers, ReservationRequest, SnapshotView};
+use normadb_canonical::VectorRow;
 use normadb_commit::Committer;
+use normadb_pack::DomainPack;
 use normadb_sidecar::TempLocation;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry, SegmentRowCounts};
 use normadb_types::{
@@ -97,6 +101,10 @@ pub enum CompactionReason {
     Fanout,
     /// Requested explicitly (`POST /v1/db/{db}/compact`, `normad compact`).
     Forced,
+    /// A segment holds vectors added to passages of another segment
+    /// (`ids.added_vectors`): both are rewritten on their own and the vectors
+    /// move to the segment holding their passages.
+    Rehome,
 }
 
 /// The passage cap of a compaction merge: the database's
@@ -150,12 +158,17 @@ pub struct CompactionOutcome {
     pub added: Option<SegmentId>,
     /// The output's `tx_max`.
     pub output_tx_max: Option<Tx>,
-    /// Row counts of the output.
+    /// Row counts of the outputs, summed.
     pub rows: SegmentRowCounts,
     /// Content physically removed.
     pub removed_content: RemovedContent,
     /// Superseded state rows pruned by `state_history`.
     pub pruned_state_rows: u64,
+    /// The further output segments, ascending: a rehome rewrites each input
+    /// into its own output and `added` names only the first. Empty
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_outputs: Vec<SegmentId>,
 }
 
 fn level_of(m: &Manifest, ids: &[SegmentId]) -> u32 {
@@ -351,6 +364,23 @@ pub(crate) fn segments_with_removed_content(
     out
 }
 
+/// The first live segment, by ID, holding vectors added to passages of
+/// another live segment, with that other segment and the version that
+/// links them: the lowest version of its `ids.added_vectors` range, which
+/// is always a version of one of its added vectors. Exact from the
+/// manifest and the snapshot alone.
+fn rehome_pair(
+    manifest: &Manifest,
+    snap: &dyn SnapshotView,
+) -> Option<(SegmentId, SegmentId, VersionId)> {
+    manifest.segments.iter().find_map(|s| {
+        let [lo, _] = s.ids.added_vectors?;
+        let v = VersionId::new(lo)?;
+        let home = snap.version(v)?.segment()?;
+        (home != s.id && manifest.segment(home).is_some()).then_some((s.id, home, v))
+    })
+}
+
 fn alive_version(snap: &dyn SnapshotView, v: VersionId) -> bool {
     !snap.is_erased(TargetType::Version, v.get())
         && !snap
@@ -494,11 +524,17 @@ fn patch_pressure(
 ///    own (keeping its level), the one with the oldest obligation first.
 ///    Rewriting as soon as the policy runs is what guarantees removal within
 ///    `erase_deadline_secs`.
-/// 2. **Patch / tombstone ratio.** A segment whose state patch overrides
+/// 2. **Rehome.** A live segment holding vectors added to passages of
+///    another live segment (`ids.added_vectors`) is rewritten together with
+///    that segment, each into its own output at its own level, moving the
+///    vectors to the segment holding their passages, where they become
+///    searchable. One pair per plan, the carrier with the lowest ID first;
+///    each plan leaves fewer added vectors, so this settles.
+/// 3. **Patch / tombstone ratio.** A segment whose state patch overrides
 ///    more than `max_patch_ratio_milli / 1000` of its versions, or whose
 ///    tombstoned edges exceed the same share of its indexed edges, is
 ///    rewritten on its own (keeping its level); the worst first.
-/// 3. **Levelled fanout.** When a level holds `fanout` segments, the
+/// 4. **Levelled fanout.** When a level holds `fanout` segments, the
 ///    `fanout` oldest are merged into one segment of the next level, unless
 ///    their passages together exceed [`effective_max_segment_passages`].
 #[must_use]
@@ -527,6 +563,21 @@ pub fn select_compaction_plan(
             format!(
                 "segment {seg} holds content removed at tx {tx}; it must be rewritten within \
                  {deadline} s"
+            ),
+        ));
+    }
+
+    if let Some((carrier, home, v)) = rehome_pair(manifest, snap) {
+        let mut inputs = vec![carrier, home];
+        inputs.sort_unstable();
+        return Some(plan(
+            CompactionReason::Rehome,
+            inputs,
+            level_of(manifest, &[home]),
+            format!(
+                "segment {carrier} holds vectors added to passages of segment {home} (version \
+                 {}); moving them there",
+                v.get()
             ),
         ));
     }
@@ -849,6 +900,124 @@ fn sub_stats(
     }
 }
 
+/// Flushes the whole write-ahead log: compaction reads segments only.
+async fn flush_wal(committer: &Committer) -> Result<()> {
+    loop {
+        let (head, _) = committer.store().read_head(None).await?;
+        let Some(flush_plan) = crate::wal_flush::select_wal_flush_plan(
+            &head,
+            crate::wal_flush::WalFlushTrigger::Force,
+            TimestampUs::now(),
+        ) else {
+            return Ok(());
+        };
+        Box::pin(crate::wal_flush::execute_wal_flush(committer, &flush_plan)).await?;
+    }
+}
+
+fn check_inputs_live(base: &Manifest, inputs: &BTreeSet<SegmentId>) -> Result<()> {
+    match inputs.iter().find(|id| base.segment(**id).is_none()) {
+        Some(id) => Err(NormaError::new(
+            ErrorCode::Conflict,
+            format!("compaction input {id} is no longer live at tx {}", base.tx),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The ID, level and commit range of one output segment.
+#[derive(Clone, Copy, Debug)]
+struct OutputSpec {
+    id: SegmentId,
+    level: u32,
+    tx_min: Tx,
+    tx_max: Tx,
+}
+
+/// Sorts `data` (spec 02 §4.1) and writes it as segment `out.id`, with
+/// sidecars built from scratch against `others` (the live segments beside
+/// the output after the commit, ascending) restricted to rows below
+/// `out.tx_max`. Returns the entry and its lexical statistics, or `None`
+/// when `data` holds no row.
+async fn write_output(
+    store: &DatabaseStore,
+    base: &Manifest,
+    pack: &DomainPack,
+    data: &mut SegmentData,
+    others: &[(SegmentId, &SegmentData)],
+    out: OutputSpec,
+) -> Result<Option<(SegmentEntry, BTreeMap<String, LexicalFieldStats>)>> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let ctx = match out.tx_max.get().checked_sub(1).and_then(Tx::new) {
+        Some(as_of) => {
+            let others = snapshot_of(pack, Some(as_of), others.iter().copied());
+            SidecarBuildContext::derive(data, &others)?
+        }
+        None => SidecarBuildContext::derive(data, &EmptyContext)?,
+    };
+    sort_segment_data(data, &ctx.valid_from_map())?;
+    let analyzers = PackAnalyzers::compile(pack)?;
+    let location = TempLocation::system();
+    let mut sidecars = build_all_sidecars_streamed(
+        data,
+        &ctx,
+        pack,
+        &analyzers,
+        base.layout_epoch,
+        out.id,
+        &location,
+    )?;
+    let stats = std::mem::take(&mut sidecars.lexical_stats);
+    let entry = Box::pin(write_segment_to_store_streamed(
+        store,
+        base.db_id,
+        out.level,
+        out.tx_min,
+        out.tx_max,
+        out.id,
+        base.layout_epoch,
+        data,
+        sidecars,
+        pack,
+        &location,
+    ))
+    .await?;
+    Ok(Some((entry, stats)))
+}
+
+/// The head's lexical statistics once `inputs` are replaced by outputs
+/// contributing `out_stats`: what each input contributed is recomputed by
+/// rebuilding its sidecars from canonical rows at `base`.
+async fn lexical_stats_after(
+    store: &DatabaseStore,
+    base: &Manifest,
+    pack: &DomainPack,
+    inputs: &[SegmentId],
+    out_stats: &BTreeMap<String, LexicalFieldStats>,
+) -> Result<BTreeMap<String, LexicalFieldStats>> {
+    let rebuilds: Vec<_> = inputs
+        .iter()
+        .map(|&id| async move {
+            rebuild_segment_sidecars_from_canonical(store, base, pack, id, base.layout_epoch)
+                .await
+                .map(|built| built.lexical_stats)
+        })
+        .collect();
+    let per_input = try_join_ordered(rebuilds, REBUILD_CONCURRENCY).await?;
+    let mut in_stats = BTreeMap::new();
+    for s in &per_input {
+        add_stats(&mut in_stats, s);
+    }
+    let (fresh, _) = store.read_head(None).await?;
+    let mut stats = fresh.lexical_stats.clone();
+    drop(fresh);
+    sub_stats(&mut stats, &in_stats);
+    add_stats(&mut stats, out_stats);
+    Ok(stats)
+}
+
 /// Runs a compaction (spec 07 §2.2, §2.3) and commits it.
 ///
 /// 1. Reserves the output's segment ID, then pins the current head as the
@@ -880,16 +1049,9 @@ pub async fn execute_compaction(
     if plan.inputs.is_empty() {
         return Err(NormaError::invalid_request("compaction plan has no input"));
     }
-    loop {
-        let (head, _) = store.read_head(None).await?;
-        let Some(flush_plan) = crate::wal_flush::select_wal_flush_plan(
-            &head,
-            crate::wal_flush::WalFlushTrigger::Force,
-            TimestampUs::now(),
-        ) else {
-            break;
-        };
-        Box::pin(crate::wal_flush::execute_wal_flush(committer, &flush_plan)).await?;
+    flush_wal(committer).await?;
+    if plan.reason == CompactionReason::Rehome {
+        return Box::pin(execute_rehome(committer, plan)).await;
     }
     let reservation = committer
         .reserve_ids(ReservationRequest {
@@ -902,14 +1064,7 @@ pub async fn execute_compaction(
     let (base, _) = store.read_head(None).await?;
     let b = base.tx;
     let mut inputs: BTreeSet<SegmentId> = plan.inputs.iter().copied().collect();
-    for id in &inputs {
-        if base.segment(*id).is_none() {
-            return Err(NormaError::new(
-                ErrorCode::Conflict,
-                format!("compaction input {id} is no longer live at tx {b}"),
-            ));
-        }
-    }
+    check_inputs_live(&base, &inputs)?;
     let pack = store.read_pack(&base.pack).await?;
     let meta = load_segment_map(store, &base.segments, LoadScope::Metadata).await?;
     let txs_of: BTreeMap<SegmentId, BTreeSet<Tx>> =
@@ -975,7 +1130,6 @@ pub async fn execute_compaction(
     }
     let pruned_state_rows = prune_state_history(store, &base, &snap, &protected, &mut data).await;
 
-    let level = plan.output_level;
     let tx_min = inputs
         .iter()
         .filter_map(|id| base.segment(*id))
@@ -983,76 +1137,32 @@ pub async fn execute_compaction(
         .min()
         .unwrap_or(tx_max)
         .min(tx_max);
+    let others: Vec<(SegmentId, &SegmentData)> = meta
+        .iter()
+        .filter(|(id, _)| !inputs.contains(id))
+        .map(|(id, d)| (*id, d))
+        .collect();
+    let output = OutputSpec {
+        id: out_id,
+        level: plan.output_level,
+        tx_min,
+        tx_max,
+    };
+    let built = Box::pin(write_output(
+        store, &base, &pack, &mut data, &others, output,
+    ))
+    .await?;
+    drop(others);
     let mut added = Vec::new();
     let mut out_stats = BTreeMap::new();
     let mut rows = SegmentRowCounts::default();
-    if !data.is_empty() {
-        let ctx = match tx_max.get().checked_sub(1).and_then(Tx::new) {
-            Some(as_of) => {
-                let others = snapshot_of(
-                    &pack,
-                    Some(as_of),
-                    meta.iter()
-                        .filter(|(id, _)| !inputs.contains(id))
-                        .map(|(id, d)| (*id, d)),
-                );
-                SidecarBuildContext::derive(&data, &others)?
-            }
-            None => SidecarBuildContext::derive(&data, &EmptyContext)?,
-        };
-        sort_segment_data(&mut data, &ctx.valid_from_map())?;
-        let analyzers = PackAnalyzers::compile(&pack)?;
-        let location = TempLocation::system();
-        let mut sidecars = build_all_sidecars_streamed(
-            &data,
-            &ctx,
-            &pack,
-            &analyzers,
-            base.layout_epoch,
-            out_id,
-            &location,
-        )?;
-        out_stats = std::mem::take(&mut sidecars.lexical_stats);
-        let entry = Box::pin(write_segment_to_store_streamed(
-            store,
-            base.db_id,
-            level,
-            tx_min,
-            tx_max,
-            out_id,
-            base.layout_epoch,
-            &data,
-            sidecars,
-            &pack,
-            &location,
-        ))
-        .await?;
+    if let Some((entry, stats)) = built {
+        out_stats = stats;
         rows = entry.rows;
         added.push(entry);
     }
-
-    let rebuilds: Vec<_> = inputs
-        .iter()
-        .map(|&id| {
-            let (base, pack) = (&base, &pack);
-            async move {
-                rebuild_segment_sidecars_from_canonical(store, base, pack, id, base.layout_epoch)
-                    .await
-                    .map(|built| built.lexical_stats)
-            }
-        })
-        .collect();
-    let per_input = try_join_ordered(rebuilds, REBUILD_CONCURRENCY).await?;
-    let mut in_stats = BTreeMap::new();
-    for s in &per_input {
-        add_stats(&mut in_stats, s);
-    }
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
-    let (fresh, _) = store.read_head(None).await?;
-    let mut stats = fresh.lexical_stats.clone();
-    drop(fresh);
-    sub_stats(&mut stats, &in_stats);
-    add_stats(&mut stats, &out_stats);
+    let stats = lexical_stats_after(store, &base, &pack, &removed, &out_stats).await?;
 
     let (m, sha) = committer
         .commit_compaction(b, &removed, added, Some(stats))
@@ -1075,6 +1185,194 @@ pub async fn execute_compaction(
         rows,
         removed_content,
         pruned_state_rows,
+        extra_outputs: Vec::new(),
+    })
+}
+
+/// Moves every vector row one input holds for a passage of another input
+/// into that input; returns how many rows moved.
+fn rehome_vectors(data: &mut BTreeMap<SegmentId, SegmentData>) -> u64 {
+    let wanted: BTreeSet<VersionId> = data
+        .values()
+        .flat_map(SegmentData::added_vector_versions)
+        .collect();
+    if wanted.is_empty() {
+        return 0;
+    }
+    let owner: BTreeMap<VersionId, SegmentId> = data
+        .iter()
+        .flat_map(|(id, d)| {
+            d.versions
+                .iter()
+                .filter(|v| wanted.contains(&v.version_id))
+                .map(move |v| (v.version_id, *id))
+        })
+        .collect();
+    let mut moving: BTreeMap<SegmentId, BTreeMap<String, Vec<VectorRow>>> = BTreeMap::new();
+    let mut moved = 0usize;
+    for (id, d) in &mut *data {
+        for (space, rows) in &mut d.vectors {
+            let mut kept = Vec::with_capacity(rows.len());
+            let mut out: BTreeMap<SegmentId, Vec<VectorRow>> = BTreeMap::new();
+            for r in rows.drain(..) {
+                match owner.get(&r.version_id) {
+                    Some(to) if to != id => out.entry(*to).or_default().push(r),
+                    _ => kept.push(r),
+                }
+            }
+            *rows = kept;
+            for (to, rows) in out {
+                moved += rows.len();
+                moving
+                    .entry(to)
+                    .or_default()
+                    .entry(space.clone())
+                    .or_default()
+                    .extend(rows);
+            }
+        }
+        d.vectors.retain(|_, rows| !rows.is_empty());
+    }
+    for (to, spaces) in moving {
+        if let Some(d) = data.get_mut(&to) {
+            for (space, rows) in spaces {
+                d.vectors.entry(space).or_default().extend(rows);
+            }
+        }
+    }
+    u64::try_from(moved).unwrap_or(u64::MAX)
+}
+
+/// Runs a [`CompactionReason::Rehome`] plan (spec 07 §2.4): every input is
+/// rewritten into its own output, with its own level and commit range,
+/// after the vectors one input holds for passages of another moved there
+/// and removed content stripped (§2.3). No state history is pruned. Each
+/// output's sidecars are built as a compaction output's, against the other
+/// live segments after the commit (the other outputs included), so the
+/// moved vectors get slots in the vector sidecar of their passages'
+/// segment. An output left without rows is dropped.
+async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<CompactionOutcome> {
+    let store: &DatabaseStore = committer.store();
+    let inputs: BTreeSet<SegmentId> = plan.inputs.iter().copied().collect();
+    let reservation = committer
+        .reserve_ids(ReservationRequest {
+            segment_id: u64::try_from(inputs.len()).unwrap_or(u64::MAX),
+            ..ReservationRequest::default()
+        })
+        .await?;
+    let (base, _) = store.read_head(None).await?;
+    let b = base.tx;
+    check_inputs_live(&base, &inputs)?;
+    let pack = store.read_pack(&base.pack).await?;
+    let (input_entries, other_entries): (Vec<SegmentEntry>, Vec<SegmentEntry>) = base
+        .segments
+        .iter()
+        .cloned()
+        .partition(|s| inputs.contains(&s.id));
+    let meta = load_segment_map(store, &other_entries, LoadScope::Metadata).await?;
+    drop(other_entries);
+    let mut data = load_segment_map(store, &input_entries, LoadScope::All).await?;
+    let removal = {
+        let mut all: Vec<(SegmentId, &SegmentData)> =
+            meta.iter().chain(&data).map(|(id, d)| (*id, d)).collect();
+        all.sort_by_key(|(id, _)| *id);
+        let snap = snapshot_of(&pack, Some(b), all);
+        let mention_ids: BTreeSet<MentionId> = meta
+            .values()
+            .chain(data.values())
+            .flat_map(|d| d.mentions.iter().map(|m| m.mention_id))
+            .collect();
+        Removal::from_snapshot(&snap, mention_ids)
+    };
+    let mut removed_content = RemovedContent::default();
+    for d in data.values_mut() {
+        removed_content.absorb(strip_removed_content(d, &removal));
+    }
+    let moved = rehome_vectors(&mut data);
+
+    let reserved = reservation.segment_id.start..reservation.segment_id.end;
+    let mut ids = reserved.clone();
+    let mut outputs: Vec<(OutputSpec, SegmentData)> = Vec::with_capacity(data.len());
+    for (seg, d) in data {
+        let (Some(entry), Some(id)) = (base.segment(seg), ids.next()) else {
+            return Err(NormaError::corrupt(format!(
+                "rehome of segment {seg} has no reserved output"
+            )));
+        };
+        let spec = OutputSpec {
+            id: SegmentId::try_new(id)?,
+            level: entry.level,
+            tx_min: entry.tx_min,
+            tx_max: entry.tx_max,
+        };
+        outputs.push((spec, d));
+    }
+    let mut added = Vec::with_capacity(outputs.len());
+    let mut out_stats = BTreeMap::new();
+    let mut rows = SegmentRowCounts::default();
+    for i in 0..outputs.len() {
+        let Some((spec, slot)) = outputs.get_mut(i) else {
+            continue;
+        };
+        let spec = *spec;
+        let mut cur = std::mem::take(slot);
+        let mut others: Vec<(SegmentId, &SegmentData)> = meta
+            .iter()
+            .map(|(id, d)| (*id, d))
+            .chain(
+                outputs
+                    .iter()
+                    .filter(|(o, _)| o.id != spec.id)
+                    .map(|(o, d)| (o.id, d)),
+            )
+            .collect();
+        others.sort_by_key(|(id, _)| *id);
+        let built = Box::pin(write_output(store, &base, &pack, &mut cur, &others, spec)).await?;
+        drop(others);
+        if let Some((entry, stats)) = built {
+            add_stats(&mut out_stats, &stats);
+            rows.nodes = rows.nodes.saturating_add(entry.rows.nodes);
+            rows.versions = rows.versions.saturating_add(entry.rows.versions);
+            rows.passages = rows.passages.saturating_add(entry.rows.passages);
+            rows.edges = rows.edges.saturating_add(entry.rows.edges);
+            added.push(entry);
+        }
+        if let Some((_, slot)) = outputs.get_mut(i) {
+            *slot = cur;
+        }
+    }
+    drop(outputs);
+    drop(meta);
+    let removed: Vec<SegmentId> = inputs.iter().copied().collect();
+    let stats = lexical_stats_after(store, &base, &pack, &removed, &out_stats).await?;
+    let (m, sha) = committer
+        .commit_compaction(b, &removed, added, Some(stats))
+        .await?;
+    tracing::info!(
+        tx = %m.tx,
+        base = %b,
+        removed = removed.len(),
+        moved_vectors = moved,
+        reason = ?plan.reason,
+        "compaction committed"
+    );
+    let mut live = m
+        .segments
+        .iter()
+        .filter(|s| reserved.contains(&s.id.get()))
+        .map(|s| (s.id, s.tx_max));
+    let first = live.next();
+    Ok(CompactionOutcome {
+        tx: m.tx,
+        manifest_sha256: sha,
+        base_tx: b,
+        removed,
+        added: first.map(|(id, _)| id),
+        output_tx_max: first.map(|(_, t)| t),
+        extra_outputs: live.map(|(id, _)| id).collect(),
+        rows,
+        removed_content,
+        pruned_state_rows: 0,
     })
 }
 

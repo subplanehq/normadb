@@ -788,7 +788,7 @@ pub async fn run_compaction(
         "base_tx": o.base_tx,
         "reason": plan.reason,
         "removed_segments": o.removed,
-        "added_segments": o.added.into_iter().collect::<Vec<_>>(),
+        "added_segments": o.added.into_iter().chain(o.extra_outputs).collect::<Vec<_>>(),
         "rows": o.rows,
     }))
 }

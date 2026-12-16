@@ -415,6 +415,18 @@ pub struct RemovedContent {
     pub notes: u64,
 }
 
+impl RemovedContent {
+    /// Adds the counts of `other`.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        self.versions = self.versions.saturating_add(other.versions);
+        self.text_rows = self.text_rows.saturating_add(other.text_rows);
+        self.edges = self.edges.saturating_add(other.edges);
+        self.mentions = self.mentions.saturating_add(other.mentions);
+        self.nodes = self.nodes.saturating_add(other.nodes);
+        self.notes = self.notes.saturating_add(other.notes);
+    }
+}
+
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's skip_serializing_if passes a reference"
