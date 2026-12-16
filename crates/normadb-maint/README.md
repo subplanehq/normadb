@@ -6,7 +6,8 @@ only physical erasure removes content that is already logically erased.
 
 ## Entry points
 
-- `compaction`: the compaction policy and procedure.
+- `compaction`: the compaction policy and procedure, including the rehome
+  of vectors added to passages of other segments.
 - `gc`: `gc_plan` and `gc_sweep`, two-phase collection with a grace period.
 - `leases`, `pins`: `LeaseManager`, `create_pin`, `list_active_pins`.
 - `wal_flush`: flush log entries into a level-0 segment.
@@ -17,8 +18,8 @@ only physical erasure removes content that is already logically erased.
 
 ## Tests
 
-`tests/compaction.rs`, `gc.rs`, `verify.rs`, `pack_migration.rs`,
-`format_v2.rs`, `tritemporal.rs`. `tests/chaos.rs` runs fault injection,
+`tests/compaction.rs`, `added_vectors.rs`, `gc.rs`, `verify.rs`,
+`pack_migration.rs`, `format_v2.rs`, `tritemporal.rs`. `tests/chaos.rs` runs fault injection,
 against live S3 when `NORMADB_S3_ENDPOINT` is set.
 
 `tests/tt.pack.toml` is a copy of the query crate's tritemporal test pack.

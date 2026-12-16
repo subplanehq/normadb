@@ -422,5 +422,6 @@ pub async fn execute_wal_flush(
         rows,
         removed_content,
         pruned_state_rows: 0,
+        extra_outputs: Vec::new(),
     })
 }
