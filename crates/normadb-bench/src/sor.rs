@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
+use base64::Engine as _;
 use normad::maintenance::WalFlusher;
 use normad::{
     AuthConfig, DatabaseConfig, DbRootConfig, MetricsDbLabelMode, NormadApp, ServerConfig,
@@ -21,7 +22,7 @@ use normadb_commit::{
 use normadb_maint::{execute_wal_flush, select_wal_flush_plan, WalFlushTrigger};
 use normadb_pack::DomainPack;
 use normadb_query::{LookupRequest, QueryEngine, QueryRequest};
-use normadb_store::{DatabaseStore, ObjectStoreClient};
+use normadb_store::{DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
 use normadb_types::{
     BatchId, Day, DbSettings, ErrorCode, Identity, Lifecycle, NormaError, Permission, TimestampUs,
     WalSettings,
@@ -30,8 +31,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::gates::{peak_rss_kib, Latency};
-use crate::{sentence, usize_u64, Batch, BenchResult, Mix, LEGAL_PACK};
+use crate::gates::{peak_rss_kib, scheme_of, Latency};
+use crate::generator::{seeded_unit_vector, DIM, VECTOR_SPACE};
+use crate::{sentence, text_with_parts, usize_u64, Batch, BenchResult, Mix, LEGAL_PACK};
 
 const WRITER_ID: &str = "bench-sor-writer";
 const TODAY: &str = "2024-06-01";
@@ -65,6 +67,13 @@ const G12_REPEAL_FROM: &str = "2024-06-01";
 const G12_AMENDMENT: &str = "As amended.";
 const G12_NOOP_REPEATS: usize = 3;
 const MAX_INTERACTIVE_SYNC_ROWS: usize = 1_000;
+const G12_DOC_QUICK_PASSAGES: usize = 64;
+const G12_DOC_FULL_PASSAGES: usize = 1_000;
+const G12_DOC_RUNS: usize = 3;
+const G12_DOC_WORDS: usize = 24;
+const G12_DOC_VARIANT: &str = "en";
+const G12_DOC_TENANT: &str = "g12-doc-";
+const G12_DOC_LIMIT: Duration = Duration::from_secs(10);
 
 fn bench_identity(name: &str, perms: &[Permission]) -> BenchResult<Identity> {
     Ok(Identity::new(
@@ -289,6 +298,7 @@ pub(crate) struct G10Report {
     pub(crate) visible: usize,
     pub(crate) max_wal_entries: usize,
     pub(crate) hard_max_entries: u32,
+    pub(crate) syncs: Option<SyncTally>,
     pub(crate) pass: bool,
 }
 
@@ -426,6 +436,7 @@ pub(crate) async fn g10(
         visible: seen.visible,
         max_wal_entries: max_wal,
         hard_max_entries: hard,
+        syncs: None,
         pass: seen.checks > 0 && seen.visible == seen.checks && within(max_wal, hard),
     };
     Ok((report, all))
@@ -449,10 +460,12 @@ pub(crate) struct G11Report {
     pub(crate) before_first_flush: Latency,
     pub(crate) after_first_flush: Latency,
     pub(crate) p95_flat_ratio: f64,
+    pub(crate) groups: usize,
     pub(crate) flushes: u64,
     pub(crate) flush_conflicts: u64,
     pub(crate) max_wal_entries: usize,
     pub(crate) hard_max_entries: u32,
+    pub(crate) syncs: Option<SyncTally>,
     pub(crate) pass: bool,
 }
 
@@ -482,6 +495,7 @@ struct ClientTally {
     intentional: usize,
     intentional_refused: usize,
     first_error: Option<String>,
+    txs: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -606,6 +620,7 @@ impl Client {
             t.valid += 1;
             match res {
                 Ok(o) => {
+                    t.txs.push(o.tx.get());
                     let di = target % drafts.len().max(1);
                     match op {
                         Editorial::Create => drafts.push(Draft {
@@ -750,7 +765,9 @@ pub(crate) async fn g11(
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut sum = ClientTally::default();
+    let mut txs = BTreeSet::new();
     for t in tallies {
+        txs.extend(t.txs.iter().copied());
         for &(d, epoch) in &t.samples {
             all.push(d);
             if epoch == 0 {
@@ -790,10 +807,12 @@ pub(crate) async fn g11(
         p95_flat_ratio: ratio(after.p95_ms, before.p95_ms),
         before_first_flush: before,
         after_first_flush: after,
+        groups: txs.len(),
         flushes: flush.flushes,
         flush_conflicts: flush.conflicts,
         max_wal_entries: max_wal,
         hard_max_entries: hard,
+        syncs: None,
         pass: sum.stale_base == 0
             && sum.valid_errors == 0
             && sum.intentional_refused == sum.intentional
@@ -1090,7 +1109,7 @@ fn tenant(i: usize) -> String {
     format!("{TENANT_PREFIX}{i:05}")
 }
 
-fn density_config(root: &Path, shared: &Path, cfg: DensityConfig) -> ServerConfig {
+fn root_config(db_root: String) -> ServerConfig {
     let token = StaticTokenEntry {
         token: BENCH_TOKEN.to_owned(),
         principal: "bench".to_owned(),
@@ -1113,7 +1132,12 @@ fn density_config(root: &Path, shared: &Path, cfg: DensityConfig) -> ServerConfi
         ..ServerConfig::default()
     };
     config.reader_id = Some("bench".to_owned());
-    config.db_root = Some(DbRootConfig::new(file_url(root)));
+    config.db_root = Some(DbRootConfig::new(db_root));
+    config
+}
+
+fn density_config(root: &Path, shared: &Path, cfg: DensityConfig) -> ServerConfig {
+    let mut config = root_config(file_url(root));
     config
         .databases
         .insert(SHARED_DB.to_owned(), DatabaseConfig::new(file_url(shared)));
@@ -1154,14 +1178,24 @@ async fn call(
     path: &str,
     body: Option<&Value>,
 ) -> BenchResult<(u16, Vec<u8>)> {
+    let bytes = body.map(serde_json::to_vec).transpose()?;
+    call_raw(router, method, path, bytes).await
+}
+
+async fn call_raw(
+    router: &Router,
+    method: &str,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> BenchResult<(u16, Vec<u8>)> {
     let mut req = Request::builder()
         .method(method)
         .uri(path)
         .header("authorization", format!("Bearer {BENCH_TOKEN}"));
     let body = match body {
-        Some(v) => {
+        Some(bytes) => {
             req = req.header("content-type", "application/json");
-            Body::from(serde_json::to_vec(v)?)
+            Body::from(bytes)
         }
         None => Body::empty(),
     };
@@ -1442,13 +1476,368 @@ pub(crate) async fn g13(cfg: DensityConfig) -> BenchResult<(G13Report, Vec<Durat
     Ok((report, all))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DocSyncConfig {
+    pub(crate) passages: usize,
+    pub(crate) runs: usize,
+    #[serde(skip)]
+    pub(crate) root: Option<String>,
+    pub(crate) seed: u64,
+}
+
+impl DocSyncConfig {
+    #[must_use]
+    pub(crate) fn quick(seed: u64) -> Self {
+        Self {
+            passages: G12_DOC_QUICK_PASSAGES,
+            runs: G12_DOC_RUNS,
+            root: None,
+            seed,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn full(seed: u64) -> Self {
+        Self {
+            passages: G12_DOC_FULL_PASSAGES,
+            ..Self::quick(seed)
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct G12DocReport {
+    pub(crate) criterion: &'static str,
+    pub(crate) root_scheme: String,
+    pub(crate) root_is_temp_dir: bool,
+    pub(crate) passages: usize,
+    pub(crate) dim: usize,
+    pub(crate) vector_encoding: &'static str,
+    pub(crate) text_bytes: usize,
+    pub(crate) body_bytes: usize,
+    pub(crate) create_ms: f64,
+    pub(crate) sync: Latency,
+    pub(crate) runs_ms: Vec<f64>,
+    pub(crate) max_wall_seconds: f64,
+    pub(crate) within_limit: bool,
+    pub(crate) counts_ok: bool,
+    pub(crate) noop_ms: f64,
+    pub(crate) noop_committed: bool,
+    pub(crate) vector_query_hit: bool,
+    pub(crate) first_error: Option<String>,
+    pub(crate) pass: bool,
+}
+
+fn encode_vector(v: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(v.len().saturating_mul(4));
+    for x in v {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn doc_vector(seed: u64, k: usize) -> Vec<f32> {
+    let k = usize_u64(k);
+    seeded_unit_vector(seed.wrapping_add(k), k, DIM)
+}
+
+#[derive(Debug)]
+struct DocBody {
+    uri: String,
+    bytes: Vec<u8>,
+    text_bytes: usize,
+}
+
+fn doc_body(cfg: &DocSyncConfig, run: usize) -> BenchResult<DocBody> {
+    let mut r = Mix(cfg.seed ^ 0x5012_D0C0_0000_0000 ^ usize_u64(run));
+    let uri = format!("/sor/g12doc/{:x}/{run}", cfg.seed);
+    let (text, ranges) = text_with_parts(&mut r, cfg.passages, G12_DOC_WORDS);
+    let passages: Vec<Value> = ranges
+        .iter()
+        .enumerate()
+        .map(|(seq, &(start, len))| {
+            json!({
+                "seq": seq,
+                "byte_start": start,
+                "byte_len": len,
+                "vectors": {(VECTOR_SPACE): encode_vector(&doc_vector(cfg.seed, seq))},
+            })
+        })
+        .collect();
+    let body = json!({
+        "mode": "upsert",
+        "items": [{
+            "uri": uri,
+            "kind": NODE_KIND,
+            "scope": "us",
+            "variant": G12_DOC_VARIANT,
+            "node_attrs": {"issuer": "agency"},
+            "text": text,
+            "source": crate::source(&uri),
+            "state": {"valid_from": VALID_FROM, "asserted_at": ASSERTED_AT, "tier": TIER_MACHINE},
+            "passages": passages,
+        }],
+    });
+    Ok(DocBody {
+        uri,
+        bytes: serde_json::to_vec(&body)?,
+        text_bytes: text.len(),
+    })
+}
+
+fn parse_json(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
+}
+
+fn doc_added(out: &Value) -> bool {
+    let c = &out["counts"];
+    out["tx"].is_u64()
+        && out["batch_id"].is_string()
+        && c["nodes_added"] == json!(1)
+        && c["versions_added"] == json!(1)
+        && c["versions_unchanged"] == json!(0)
+}
+
+fn doc_unchanged(out: &Value) -> bool {
+    out["batch_id"].is_null() && out["counts"]["versions_unchanged"] == json!(1)
+}
+
+#[derive(Debug, Default)]
+struct DocTally {
+    samples: Vec<Duration>,
+    counts_ok: bool,
+    first_error: Option<String>,
+}
+
+impl DocTally {
+    fn fail(&mut self, what: String) {
+        self.counts_ok = false;
+        self.note(what);
+    }
+
+    fn note(&mut self, what: String) {
+        if self.first_error.is_none() {
+            self.first_error = Some(what);
+        }
+    }
+}
+
+async fn doc_vector_hit(
+    router: &Router,
+    db: &str,
+    uri: &str,
+    seed: u64,
+    version: Option<u64>,
+) -> BenchResult<Result<(), String>> {
+    let body = json!({
+        "query": {"vectors": {(VECTOR_SPACE): doc_vector(seed, 0)}},
+        "assertion_cutoff": null,
+        "lifecycle": Lifecycle::ALL,
+        "filter": {"nodes": [uri]},
+        "closure": null,
+    });
+    let (status, resp) = call(router, "POST", &format!("/v1/db/{db}/query"), Some(&body)).await?;
+    let first = parse_json(&resp)["items"][0]["version"]["version_id"].as_u64();
+    if status == 200 && version.is_some() && first == version {
+        return Ok(Ok(()));
+    }
+    let shown: String = String::from_utf8_lossy(&resp).chars().take(600).collect();
+    Ok(Err(format!(
+        "vector query: {status}, version {version:?}, first item {first:?}: {shown}"
+    )))
+}
+
+pub(crate) async fn g12_doc(cfg: &DocSyncConfig) -> BenchResult<(G12DocReport, Vec<Duration>)> {
+    let temp = match cfg.root {
+        Some(_) => None,
+        None => Some(
+            tempfile::Builder::new()
+                .prefix("normadb-bench-g12doc-")
+                .tempdir()?,
+        ),
+    };
+    let root = match (&cfg.root, &temp) {
+        (Some(url), _) => url.clone(),
+        (None, Some(dir)) => file_url(dir.path()),
+        (None, None) => return Err("no G12 document root".into()),
+    };
+    let app = NormadApp::new(root_config(root.clone()))
+        .await
+        .map_err(|e| format!("normad: {e:#}"))?;
+    let router = app.router();
+    let db = format!("{G12_DOC_TENANT}{:x}", cfg.seed);
+    let created = Instant::now();
+    let (status, resp) = call(
+        &router,
+        "POST",
+        "/v1/databases",
+        Some(&json!({"name": db, "pack_toml": LEGAL_PACK})),
+    )
+    .await?;
+    let create_ms = created.elapsed().as_secs_f64() * 1_000.0;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "POST /v1/databases {db}: {status} {} (the G12 document root must not hold it yet)",
+            String::from_utf8_lossy(&resp)
+        )
+        .into());
+    }
+    let path = format!("/v1/db/{db}/sync/bulk");
+    let mut t = DocTally {
+        counts_ok: true,
+        ..DocTally::default()
+    };
+    let mut version = None;
+    let mut text_bytes = 0;
+    let mut body_bytes = 0;
+    for run in 0..cfg.runs.max(1) {
+        let body = doc_body(cfg, run)?;
+        text_bytes = body.text_bytes;
+        body_bytes = body.bytes.len();
+        let started = Instant::now();
+        let (status, resp) = Box::pin(call_raw(&router, "POST", &path, Some(body.bytes))).await?;
+        t.samples.push(started.elapsed());
+        let out = parse_json(&resp);
+        if status != 200 || !doc_added(&out) {
+            t.fail(format!(
+                "run {run}: {status} {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        if run == 0 {
+            let key = format!("{}#{G12_DOC_VARIANT}", body.uri);
+            version = out["assigned"]["versions"][key.as_str()].as_u64();
+        }
+    }
+    let first = doc_body(cfg, 0)?;
+    let started = Instant::now();
+    let (status, resp) = Box::pin(call_raw(&router, "POST", &path, Some(first.bytes))).await?;
+    let noop = started.elapsed();
+    let noop_out = parse_json(&resp);
+    let noop_committed = status != 200 || !doc_unchanged(&noop_out);
+    if noop_committed {
+        t.fail(format!(
+            "identical repeat: {status} {}",
+            String::from_utf8_lossy(&resp)
+        ));
+    }
+    let hit = match Box::pin(doc_vector_hit(&router, &db, &first.uri, cfg.seed, version)).await? {
+        Ok(()) => true,
+        Err(e) => {
+            t.note(e);
+            false
+        }
+    };
+    drop(router);
+    drop(app);
+    if let Some(dir) = temp {
+        dir.close()?;
+    }
+    let max_wall = t.samples.iter().max().copied().unwrap_or_default();
+    let within_limit = max_wall < G12_DOC_LIMIT;
+    let pass = t.counts_ok && !noop_committed && hit && within_limit;
+    let report = G12DocReport {
+        criterion: "one item of ~1,000 passages with 1,024-dim base64 vectors through POST /sync/bulk on a db_root tenant: wall time < 10 s on file:// (recorded on s3://)",
+        root_scheme: scheme_of(&root),
+        root_is_temp_dir: cfg.root.is_none(),
+        passages: cfg.passages,
+        dim: DIM,
+        vector_encoding: "base64",
+        text_bytes,
+        body_bytes,
+        create_ms,
+        sync: Latency::of(&t.samples),
+        runs_ms: t.samples.iter().map(|d| d.as_secs_f64() * 1_000.0).collect(),
+        max_wall_seconds: max_wall.as_secs_f64(),
+        within_limit,
+        counts_ok: t.counts_ok,
+        noop_ms: noop.as_secs_f64() * 1_000.0,
+        noop_committed,
+        vector_query_hit: hit,
+        first_error: t.first_error,
+        pass,
+    };
+    let mut all = t.samples;
+    all.push(noop);
+    Ok((report, all))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SyncCounter {
+    files: AtomicU64,
+    dirs: AtomicU64,
+}
+
+impl LocalWriteProbe for SyncCounter {
+    fn observe(&self, step: &LocalWriteStep<'_>) {
+        match step {
+            LocalWriteStep::FileSynced(_) => {
+                self.files.fetch_add(1, Ordering::Relaxed);
+            }
+            LocalWriteStep::DirSynced(_) => {
+                self.dirs.fetch_add(1, Ordering::Relaxed);
+            }
+            LocalWriteStep::DirCreated(_)
+            | LocalWriteStep::FileWritten(_)
+            | LocalWriteStep::Linked { .. }
+            | LocalWriteStep::Renamed { .. } => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SyncMark {
+    files: u64,
+    dirs: u64,
+}
+
+impl SyncCounter {
+    #[must_use]
+    pub(crate) fn mark(&self) -> SyncMark {
+        SyncMark {
+            files: self.files.load(Ordering::Relaxed),
+            dirs: self.dirs.load(Ordering::Relaxed),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn since(&self, start: SyncMark, groups: usize, writes: usize) -> SyncTally {
+        let now = self.mark();
+        let file_syncs = now.files.saturating_sub(start.files);
+        let dir_syncs = now.dirs.saturating_sub(start.dirs);
+        let per = |n: u64| ratio(n as f64, groups as f64);
+        SyncTally {
+            writes,
+            groups,
+            file_syncs,
+            dir_syncs,
+            file_syncs_per_group: per(file_syncs),
+            dir_syncs_per_group: per(dir_syncs),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct SyncTally {
+    pub(crate) writes: usize,
+    pub(crate) groups: usize,
+    pub(crate) file_syncs: u64,
+    pub(crate) dir_syncs: u64,
+    pub(crate) file_syncs_per_group: f64,
+    pub(crate) dir_syncs_per_group: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use normadb_store::ObjectStoreClient;
 
+    use std::sync::Arc;
+
+    use normadb_store::LocalWriteProbe;
+
     use super::{
-        g10, g11, g12, g13, marker, quick_wal_settings, series, BenchResult, DensityConfig,
-        SyncConfig, WalRig, Zipf,
+        g10, g11, g12, g12_doc, g13, marker, quick_wal_settings, series, BenchResult,
+        DensityConfig, DocSyncConfig, SyncConfig, SyncCounter, WalRig, Zipf,
     };
     use crate::Mix;
 
@@ -1479,6 +1868,45 @@ mod tests {
         assert_eq!(report.visible, report.visibility_checks);
         assert!(report.pass, "{report:?}");
         rig.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_counter_sees_every_durable_wal_write() -> BenchResult<()> {
+        let dir = tempfile::tempdir()?;
+        let counter = Arc::new(SyncCounter::default());
+        let probe: Arc<dyn LocalWriteProbe> = counter.clone();
+        let client = ObjectStoreClient::local_fs_with_probe(dir.path(), probe)?;
+        let rig = WalRig::fresh(client, quick_wal_settings()).await?;
+        let mark = counter.mark();
+        let (report, samples) = Box::pin(g10(&rig, 2, 7)).await?;
+        assert!(report.pass, "{report:?}");
+        let tally = counter.since(mark, samples.len(), samples.len());
+        assert_eq!(tally.groups, 8);
+        assert!(tally.file_syncs >= 8, "{tally:?}");
+        assert!(tally.dir_syncs >= 8, "{tally:?}");
+        rig.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn g12_doc_bulk_syncs_one_document_with_base64_vectors() -> BenchResult<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = DocSyncConfig {
+            passages: 8,
+            runs: 2,
+            root: Some(format!("file://{}", dir.path().display())),
+            ..DocSyncConfig::quick(7)
+        };
+        let (report, samples) = Box::pin(g12_doc(&cfg)).await?;
+        assert_eq!(samples.len(), 3);
+        assert_eq!((report.passages, report.dim), (8, 1024));
+        assert!(report.body_bytes > 8 * 1024 * 4, "{report:?}");
+        assert!(report.counts_ok, "{report:?}");
+        assert!(!report.noop_committed, "{report:?}");
+        assert!(report.vector_query_hit, "{report:?}");
+        assert!(report.pass, "{report:?}");
+        assert!(!report.root_is_temp_dir);
         Ok(())
     }
 

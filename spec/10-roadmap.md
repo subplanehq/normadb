@@ -107,6 +107,11 @@ The interactive write path (D44), declarative scoped sync (D47,
   database, compared with the same batch against 10 million versions, then
   repeated unchanged. Within the interactive limits it runs through the
   group committer, above them through the bulk segment path.
+- **G12-doc, bulk sync of one large embedded document:** one item of about
+  1,000 passages, each with a 1,024-dimension vector in the base64 form of
+  [08](08-api.md) §6.2, through `POST /sync/bulk` on a tenant database
+  created under a `db_root`, then repeated unchanged. Its wall time must
+  stay under 10 seconds on `file://` and is recorded on in-region `s3://`.
 - **G13, multi-tenant density and eviction:** 1,000 small tenant vaults
   under a `db_root` plus one configured shared corpus (L1), with
   `max_open_databases = 256`, `max_active_committers = 32` and
@@ -117,14 +122,19 @@ The interactive write path (D44), declarative scoped sync (D47,
 developer machine. `normadb-bench gates` streams any profile into any
 object store, runs gates G1 to G9 against it by default, and writes a JSON
 report with the environment, load timings, an optional commit-latency curve
-and peak resident memory. `--gates all` (or `--gates g10,g11,g12,g13`) adds
+and peak resident memory. `--gates all` (or
+`--gates g10,g11,g12,g12-doc,g13`) adds
 the system-of-record gates: G10, G11 and G12 run against the loaded
 database through a group committer whose back-pressure hook flushes the
-write-ahead log, and G13 runs an in-process `normad` over a temporary
-`file://` `db_root`. `tiny` sizes them for smoke runs (8 G11 clients,
-200 G12 documents, 64 G13 tenants); every other profile uses the full
-sizes above, and `--g11-clients`, `--g11-ops`, `--g12-docs`,
-`--g13-tenants` and `--g13-requests` override them. The standalone
+write-ahead log, and on a `file://` store the report counts the file and
+directory syncs of G10 and G11 per commit group. G12-doc and G13 run an
+in-process `normad`, G13 over a temporary `file://` `db_root` and G12-doc
+over `--g12-doc-root` (`file://` or `s3://`, by default a temporary
+directory). `tiny` sizes them for smoke runs (8 G11 clients,
+200 G12 documents, a 64-passage G12-doc document, 64 G13 tenants); every
+other profile uses the full sizes above, and `--g11-clients`, `--g11-ops`,
+`--g12-docs`, `--g12-doc-passages`, `--g13-tenants` and `--g13-requests`
+override them. The standalone
 `wal_interactive_latency`, `wal_concurrent_group_commit`,
 `sync_scoped_reconcile` and `multitenant_density` workloads run the same
 measurements on an in-memory store and a temporary directory.
@@ -148,7 +158,7 @@ runs in CI and passes; the full-scale criteria are measured on L100 with
 | **G9** | Supersession is free at unbounded cutoff | Stage 1 within 5 percent of the bitemporal baseline at p50/p95; a 1,000-version key commits and reads without regression; bounded-cutoff latency published per path | Path-agreement property tests; `chain_*` workloads in `normadb-bench` |
 | **G10** | Interactive writes are fast and immediately visible | `file://`: p50 ≤ 10 ms, p95 ≤ 30 ms; in-region `s3://`: p50 ≤ 150 ms, p95 ≤ 250 ms; every post-write `query` and `lookup` observes the write | Every write of the `wal_interactive_latency` workload and the tiny gate smoke run is visible at once; the WAL never exceeds `hard_max_entries` |
 | **G11** | Group commit scales to concurrent editors | Zero `stale_base` errors on non-conflicting operations; ≥ 300 ops/s on S3, ≥ 2,000 ops/s on NVMe; `wal.len() ≤ 64` throughout; p95 flat across flushes | `wal_concurrent_group_commit` with live flushes: no `stale_base` or other error on a valid operation, every intentional error refused, the WAL within `hard_max_entries` |
-| **G12** | Declarative sync costs O(batch + scope) | ≥ 95 percent of unchanged items emit 0 rows; latency at 1 million and 10 million versions within 15 percent | `sync_scoped_reconcile` and the gate smoke run: the reconcile's counts match the 95/4/1 mix exactly (every unchanged item counted, none emitting a row), and identical repeats commit nothing; `sync_conformance` checks the plans against hand-built batches |
+| **G12** | Declarative sync costs O(batch + scope) | ≥ 95 percent of unchanged items emit 0 rows; latency at 1 million and 10 million versions within 15 percent; G12-doc: one 1,000-passage document with 1,024-dimension vectors through `/sync/bulk` in < 10 s on `file://` | `sync_scoped_reconcile` and the gate smoke run: the reconcile's counts match the 95/4/1 mix exactly (every unchanged item counted, none emitting a row), and identical repeats commit nothing; the smoke run's G12-doc document is added once, found by its vector and not committed again; `sync_conformance` checks the plans against hand-built batches |
 | **G13** | Many tenants share one process cheaply | RSS ≤ 2 GiB excluding the shared corpus cache; idle vaults make 0 S3 calls per minute; cold lazy-open p95 ≤ 150 ms; `/metrics` series O(1) in the tenant count | `multitenant_density`: open handles and running committers stay within their caps, evictions occur, no request fails, and no `db` label names a tenant |
 
 CI also runs the S3 suites (`s3_compat`, chaos and dual-committer races)
