@@ -1476,11 +1476,10 @@ pub(crate) async fn g13(cfg: DensityConfig) -> BenchResult<(G13Report, Vec<Durat
     Ok((report, all))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct DocSyncConfig {
     pub(crate) passages: usize,
     pub(crate) runs: usize,
-    #[serde(skip)]
     pub(crate) root: Option<String>,
     pub(crate) seed: u64,
 }
@@ -1628,7 +1627,8 @@ async fn doc_vector_hit(
     uri: &str,
     seed: u64,
     version: Option<u64>,
-) -> BenchResult<Result<(), String>> {
+    t: &mut DocTally,
+) -> BenchResult<bool> {
     let body = json!({
         "query": {"vectors": {(VECTOR_SPACE): doc_vector(seed, 0)}},
         "assertion_cutoff": null,
@@ -1639,27 +1639,24 @@ async fn doc_vector_hit(
     let (status, resp) = call(router, "POST", &format!("/v1/db/{db}/query"), Some(&body)).await?;
     let first = parse_json(&resp)["items"][0]["version"]["version_id"].as_u64();
     if status == 200 && version.is_some() && first == version {
-        return Ok(Ok(()));
+        return Ok(true);
     }
     let shown: String = String::from_utf8_lossy(&resp).chars().take(600).collect();
-    Ok(Err(format!(
+    t.note(format!(
         "vector query: {status}, version {version:?}, first item {first:?}: {shown}"
-    )))
+    ));
+    Ok(false)
 }
 
 pub(crate) async fn g12_doc(cfg: &DocSyncConfig) -> BenchResult<(G12DocReport, Vec<Duration>)> {
-    let temp = match cfg.root {
-        Some(_) => None,
-        None => Some(
-            tempfile::Builder::new()
+    let (root, temp) = match &cfg.root {
+        Some(url) => (url.clone(), None),
+        None => {
+            let dir = tempfile::Builder::new()
                 .prefix("normadb-bench-g12doc-")
-                .tempdir()?,
-        ),
-    };
-    let root = match (&cfg.root, &temp) {
-        (Some(url), _) => url.clone(),
-        (None, Some(dir)) => file_url(dir.path()),
-        (None, None) => return Err("no G12 document root".into()),
+                .tempdir()?;
+            (file_url(dir.path()), Some(dir))
+        }
     };
     let app = NormadApp::new(root_config(root.clone()))
         .await
@@ -1721,13 +1718,10 @@ pub(crate) async fn g12_doc(cfg: &DocSyncConfig) -> BenchResult<(G12DocReport, V
             String::from_utf8_lossy(&resp)
         ));
     }
-    let hit = match Box::pin(doc_vector_hit(&router, &db, &first.uri, cfg.seed, version)).await? {
-        Ok(()) => true,
-        Err(e) => {
-            t.note(e);
-            false
-        }
-    };
+    let hit = Box::pin(doc_vector_hit(
+        &router, &db, &first.uri, cfg.seed, version, &mut t,
+    ))
+    .await?;
     drop(router);
     drop(app);
     if let Some(dir) = temp {

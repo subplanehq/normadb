@@ -169,9 +169,9 @@ first flushed entry's commit and whose `tx_max` is the last one's, `B`.
   removed.
 - **Commit.** The committer checks that the flushed entries are still the
   oldest entries of the log (`409 conflict` when a concurrent flush already
-  took one; a forced flush then plans again), keeps the later entries, and materializes the
-  state patches of the output and of every live segment a flushed delta
-  patch targets, so the flushed deltas are folded in. A patch written at
+  took one; a forced flush then plans again), keeps the later entries, and
+  materializes the state patches of the output and of every live segment a
+  flushed delta patch targets, so the flushed deltas are folded in. A patch written at
   this commit covers every remaining entry.
 
 ## 4. Garbage collection

@@ -868,7 +868,10 @@ struct Loaded {
 }
 
 fn open_client(url: &str) -> BenchResult<(ObjectStoreClient, Option<Arc<SyncCounter>>)> {
-    match url.strip_prefix("file://").filter(|p| !p.contains('%')) {
+    match url
+        .strip_prefix("file://")
+        .filter(|p| p.starts_with('/') && !p.contains(['%', '?', '#']))
+    {
         Some(dir) => {
             let counter = Arc::new(SyncCounter::default());
             let probe: Arc<dyn LocalWriteProbe> = counter.clone();
