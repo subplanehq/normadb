@@ -168,7 +168,8 @@ first flushed entry's commit and whose `tx_max` is the last one's, `B`.
   rebuilds it byte for byte. `lexical_stats` change only by the content
   removed.
 - **Commit.** The committer checks that the flushed entries are still the
-  oldest entries of the log, keeps the later entries, and materializes the
+  oldest entries of the log (`409 conflict` when a concurrent flush already
+  took one; a forced flush then plans again), keeps the later entries, and materializes the
   state patches of the output and of every live segment a flushed delta
   patch targets, so the flushed deltas are folded in. A patch written at
   this commit covers every remaining entry.

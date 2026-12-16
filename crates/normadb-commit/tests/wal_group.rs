@@ -384,6 +384,33 @@ async fn flush_prefix(c: &Committer, d_pack: &normadb_pack::DomainPack, k: usize
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_of_entries_a_concurrent_flush_took_is_a_conflict() {
+    let d = db(KT).await;
+    let c = Arc::new(d.c);
+    for i in 0..3 {
+        c.commit_wal_batch(op(&section(i))).await.unwrap();
+    }
+    let planned = d.store.read_head(None).await.unwrap().0;
+    let stale: Vec<SegmentId> = planned.wal[..2].iter().map(|w| w.id).collect();
+    let base = planned.wal[1].tx;
+    flush_prefix(&c, &d.pack, 2).await;
+    let head = d.store.read_head(None).await.unwrap().0;
+    let added = head.segments.last().unwrap().clone();
+    let err = c
+        .commit_wal_flush(
+            base,
+            &stale,
+            added,
+            &normadb_commit::LexicalStatsDelta::default(),
+            "test",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    assert_eq!(d.store.read_head(None).await.unwrap().0.tx, head.tx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_during_a_flush_keep_their_entries() {
     let d = db(KT).await;
     let c = Arc::new(d.c);
