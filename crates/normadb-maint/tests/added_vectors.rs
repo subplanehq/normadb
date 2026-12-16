@@ -268,12 +268,14 @@ async fn the_policy_rehomes_vectors_added_to_a_large_high_level_segment() {
     let p = select_compaction_plan(&head, &snap, TimestampUs::now()).unwrap();
     assert_eq!(p.reason, CompactionReason::Rehome, "{p:?}");
     assert_eq!(p.inputs, vec![home.id, carrier.id]);
+    let stats = head.lexical_stats.clone();
 
     assert_eq!(
         policy_rounds(&db, 4).await,
         vec![CompactionReason::Rehome, CompactionReason::Rehome]
     );
     let head = db.head().await;
+    assert_eq!(head.lexical_stats, stats);
     assert_eq!(head.segments.len(), 2, "the emptied carrier is dropped");
     assert!(head.segments.iter().all(|s| s.ids.added_vectors.is_none()));
     let rehomed = head.segments.iter().find(|s| s.rows.passages == 3).unwrap();
@@ -389,6 +391,48 @@ async fn the_policy_erases_then_rehomes_a_carrier() {
     assert!(!holds_vector_of(&db, a).await);
     assert!(!nearest(&db, 0).await.contains(&a.get()));
     assert_eq!(nearest(&db, 2).await.first(), Some(&b.get()));
+    let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
+    assert!(report.passed, "{report:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_rehome_serves_every_home_of_a_carrier() {
+    let db = db(LEGAL).await;
+    let o = db
+        .ok(&B::new().node("/s/a", "statute_section", json!({})).vp(
+            "a",
+            "/s/a",
+            "Rule on wages.",
+            json!({}),
+        ))
+        .await;
+    let a = vid(&o, "a").get();
+    let o = db
+        .ok(&B::new().node("/s/c", "statute_section", json!({})).vp(
+            "c",
+            "/s/c",
+            "Rule on breaks.",
+            json!({}),
+        ))
+        .await;
+    let c = vid(&o, "c").get();
+    db.ok(&added_many(&[(a, 0), (c, 2)])).await;
+    let head = db.head().await;
+    let ids: Vec<_> = head.segments.iter().map(|s| s.id).collect();
+    let snap = policy_snapshot(&db).await;
+    let p = select_compaction_plan(&head, &snap, TimestampUs::now()).unwrap();
+    assert_eq!(p.reason, CompactionReason::Rehome, "{p:?}");
+    assert_eq!(p.inputs, vec![ids[0], ids[2]]);
+
+    let out = execute_compaction(&db.c, &p).await.unwrap();
+    assert_eq!(out.removed, ids);
+    assert_eq!(out.extra_outputs.len(), 1, "{out:?}");
+    let after = db.head().await;
+    assert_eq!(after.lexical_stats, head.lexical_stats);
+    assert_eq!(after.segments.len(), 2, "the emptied carrier is dropped");
+    assert!(after.segments.iter().all(|s| s.ids.added_vectors.is_none()));
+    assert_eq!(nearest(&db, 0).await.first(), Some(&a));
+    assert_eq!(nearest(&db, 2).await.first(), Some(&c));
     let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
     assert!(report.passed, "{report:#?}");
 }

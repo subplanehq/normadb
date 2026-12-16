@@ -102,8 +102,8 @@ pub enum CompactionReason {
     /// Requested explicitly (`POST /v1/db/{db}/compact`, `normad compact`).
     Forced,
     /// A segment holds vectors added to passages of another segment
-    /// (`ids.added_vectors`): both are rewritten on their own and the vectors
-    /// move to the segment holding their passages.
+    /// (`ids.added_vectors`): each input is rewritten on its own and the
+    /// vectors move to the segment holding their passages.
     Rehome,
 }
 
@@ -528,8 +528,9 @@ fn patch_pressure(
 ///    another live segment (`ids.added_vectors`) is rewritten together with
 ///    that segment, each into its own output at its own level, moving the
 ///    vectors to the segment holding their passages, where they become
-///    searchable. One pair per plan, the carrier with the lowest ID first;
-///    each plan leaves fewer added vectors, so this settles.
+///    searchable. The plan names the carrier with the lowest ID and one
+///    home; running it takes in the carrier's further homes within the merge
+///    cap. Each plan leaves fewer added vectors, so this settles.
 /// 3. **Patch / tombstone ratio.** A segment whose state patch overrides
 ///    more than `max_patch_ratio_milli / 1000` of its versions, or whose
 ///    tombstoned edges exceed the same share of its indexed edges, is
@@ -1243,25 +1244,55 @@ fn rehome_vectors(data: &mut BTreeMap<SegmentId, SegmentData>) -> u64 {
     u64::try_from(moved).unwrap_or(u64::MAX)
 }
 
-/// Runs a [`CompactionReason::Rehome`] plan (spec 07 §2.4): every input is
-/// rewritten into its own output, with its own level and commit range,
-/// after the vectors one input holds for passages of another moved there
-/// and removed content stripped (§2.3). No state history is pruned. Each
-/// output's sidecars are built as a compaction output's, against the other
-/// live segments after the commit (the other outputs included), so the
-/// moved vectors get slots in the vector sidecar of their passages'
-/// segment. An output left without rows is dropped.
+/// The live segments holding the passages of vectors `data` holds for
+/// passages of other segments, outside `inputs`, ascending, as many as fit
+/// with `inputs` within `cap` passages.
+fn further_homes(
+    base: &Manifest,
+    snap: &dyn SnapshotView,
+    data: &BTreeMap<SegmentId, SegmentData>,
+    inputs: &BTreeSet<SegmentId>,
+    cap: u64,
+) -> Vec<SegmentEntry> {
+    let homes: BTreeSet<SegmentId> = data
+        .values()
+        .flat_map(SegmentData::added_vector_versions)
+        .filter_map(|v| snap.version(v)?.segment())
+        .filter(|id| !inputs.contains(id))
+        .collect();
+    let mut passages: u64 = inputs
+        .iter()
+        .filter_map(|id| base.segment(*id))
+        .map(|s| u64::from(s.rows.passages))
+        .sum();
+    let mut out = Vec::new();
+    for entry in homes.iter().filter_map(|id| base.segment(*id)) {
+        passages = passages.saturating_add(u64::from(entry.rows.passages));
+        if passages > cap {
+            break;
+        }
+        out.push(entry.clone());
+    }
+    out
+}
+
+/// Runs a [`CompactionReason::Rehome`] plan (spec 07 §2.4). The plan's
+/// inputs are joined by the further segments holding passages of vectors
+/// they hold, ascending, while all inputs together stay within
+/// [`effective_max_segment_passages`]. Every input is rewritten into its own
+/// output, with its own level and commit range, after the vectors one input
+/// holds for passages of another moved there and removed content stripped
+/// (§2.3). No state history is pruned. Each output's sidecars are built as a
+/// compaction output's, against the other live segments after the commit
+/// (the other outputs included), so the moved vectors get slots in the
+/// vector sidecar of their passages' segment. An output left without rows is
+/// dropped. `lexical_stats` is recomputed only when stripping changed a
+/// passage or a title.
 async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<CompactionOutcome> {
     let store: &DatabaseStore = committer.store();
-    let inputs: BTreeSet<SegmentId> = plan.inputs.iter().copied().collect();
-    let reservation = committer
-        .reserve_ids(ReservationRequest {
-            segment_id: u64::try_from(inputs.len()).unwrap_or(u64::MAX),
-            ..ReservationRequest::default()
-        })
-        .await?;
     let (base, _) = store.read_head(None).await?;
     let b = base.tx;
+    let mut inputs: BTreeSet<SegmentId> = plan.inputs.iter().copied().collect();
     check_inputs_live(&base, &inputs)?;
     let pack = store.read_pack(&base.pack).await?;
     let (input_entries, other_entries): (Vec<SegmentEntry>, Vec<SegmentEntry>) = base
@@ -1269,29 +1300,54 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
         .iter()
         .cloned()
         .partition(|s| inputs.contains(&s.id));
-    let meta = load_segment_map(store, &other_entries, LoadScope::Metadata).await?;
+    let mut meta = load_segment_map(store, &other_entries, LoadScope::Metadata).await?;
     drop(other_entries);
     let mut data = load_segment_map(store, &input_entries, LoadScope::All).await?;
-    let removal = {
+    drop(input_entries);
+    let snap = {
         let mut all: Vec<(SegmentId, &SegmentData)> =
             meta.iter().chain(&data).map(|(id, d)| (*id, d)).collect();
         all.sort_by_key(|(id, _)| *id);
-        let snap = snapshot_of(&pack, Some(b), all);
-        let mention_ids: BTreeSet<MentionId> = meta
-            .values()
-            .chain(data.values())
-            .flat_map(|d| d.mentions.iter().map(|m| m.mention_id))
-            .collect();
-        Removal::from_snapshot(&snap, mention_ids)
+        snapshot_of(&pack, Some(b), all)
     };
+    let mention_ids: BTreeSet<MentionId> = meta
+        .values()
+        .chain(data.values())
+        .flat_map(|d| d.mentions.iter().map(|m| m.mention_id))
+        .collect();
+    let removal = Removal::from_snapshot(&snap, mention_ids);
+    let further = further_homes(
+        &base,
+        &snap,
+        &data,
+        &inputs,
+        effective_max_segment_passages(&base.settings),
+    );
+    drop(snap);
+    if !further.is_empty() {
+        for s in &further {
+            meta.remove(&s.id);
+            inputs.insert(s.id);
+        }
+        data.extend(load_segment_map(store, &further, LoadScope::All).await?);
+    }
+
+    let passages_in: usize = data.values().map(|d| d.passages.len()).sum();
     let mut removed_content = RemovedContent::default();
     for d in data.values_mut() {
         removed_content.absorb(strip_removed_content(d, &removal));
     }
+    let lexical_changed = removed_content.versions > 0
+        || data.values().map(|d| d.passages.len()).sum::<usize>() != passages_in;
     let moved = rehome_vectors(&mut data);
 
-    let reserved = reservation.segment_id.start..reservation.segment_id.end;
-    let mut ids = reserved.clone();
+    let reservation = committer
+        .reserve_ids(ReservationRequest {
+            segment_id: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            ..ReservationRequest::default()
+        })
+        .await?;
+    let mut ids = reservation.segment_id.start..reservation.segment_id.end;
     let mut outputs: Vec<(OutputSpec, SegmentData)> = Vec::with_capacity(data.len());
     for (seg, d) in data {
         let (Some(entry), Some(id)) = (base.segment(seg), ids.next()) else {
@@ -1311,24 +1367,17 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     let mut out_stats = BTreeMap::new();
     let mut rows = SegmentRowCounts::default();
     for i in 0..outputs.len() {
-        let Some((spec, slot)) = outputs.get_mut(i) else {
-            continue;
+        let (before, rest) = outputs.split_at_mut(i);
+        let Some(((spec, cur), after)) = rest.split_first_mut() else {
+            break;
         };
-        let spec = *spec;
-        let mut cur = std::mem::take(slot);
         let mut others: Vec<(SegmentId, &SegmentData)> = meta
             .iter()
             .map(|(id, d)| (*id, d))
-            .chain(
-                outputs
-                    .iter()
-                    .filter(|(o, _)| o.id != spec.id)
-                    .map(|(o, d)| (o.id, d)),
-            )
+            .chain(before.iter().chain(after.iter()).map(|(o, d)| (o.id, d)))
             .collect();
         others.sort_by_key(|(id, _)| *id);
-        let built = Box::pin(write_output(store, &base, &pack, &mut cur, &others, spec)).await?;
-        drop(others);
+        let built = Box::pin(write_output(store, &base, &pack, cur, &others, *spec)).await?;
         if let Some((entry, stats)) = built {
             add_stats(&mut out_stats, &stats);
             rows.nodes = rows.nodes.saturating_add(entry.rows.nodes);
@@ -1337,16 +1386,18 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
             rows.edges = rows.edges.saturating_add(entry.rows.edges);
             added.push(entry);
         }
-        if let Some((_, slot)) = outputs.get_mut(i) {
-            *slot = cur;
-        }
     }
     drop(outputs);
     drop(meta);
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
-    let stats = lexical_stats_after(store, &base, &pack, &removed, &out_stats).await?;
+    let stats = if lexical_changed {
+        Some(lexical_stats_after(store, &base, &pack, &removed, &out_stats).await?)
+    } else {
+        None
+    };
+    let outs: Vec<(SegmentId, Tx)> = added.iter().map(|s| (s.id, s.tx_max)).collect();
     let (m, sha) = committer
-        .commit_compaction(b, &removed, added, Some(stats))
+        .commit_compaction(b, &removed, added, stats)
         .await?;
     tracing::info!(
         tx = %m.tx,
@@ -1356,12 +1407,7 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
         reason = ?plan.reason,
         "compaction committed"
     );
-    let mut live = m
-        .segments
-        .iter()
-        .filter(|s| reserved.contains(&s.id.get()))
-        .map(|s| (s.id, s.tx_max));
-    let first = live.next();
+    let first = outs.first().copied();
     Ok(CompactionOutcome {
         tx: m.tx,
         manifest_sha256: sha,
@@ -1369,7 +1415,7 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
         removed,
         added: first.map(|(id, _)| id),
         output_tx_max: first.map(|(_, t)| t),
-        extra_outputs: live.map(|(id, _)| id).collect(),
+        extra_outputs: outs.iter().skip(1).map(|(id, _)| *id).collect(),
         rows,
         removed_content,
         pruned_state_rows: 0,

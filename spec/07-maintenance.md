@@ -130,18 +130,22 @@ and fanout pressure:
 - The carrier is the live segment with the lowest ID whose
   `ids.added_vectors` is set. Its **home** is the live segment holding the
   version at the low end of that range, which is always the version of one
-  of its added vectors. One carrier and one home per plan.
-- Both are read at the base commit `B`, removed content is stripped from
-  both (§2.3), and every vector one of them holds for a passage of the
-  other moves to the segment holding the passage. No state history is
-  pruned.
+  of its added vectors. The plan names the carrier and that home.
+- The inputs are read at the base commit `B`. The live segments holding
+  passages of the other vectors they hold join them, by ascending ID, while
+  their passages together stay within the effective `max_segment_passages`
+  (§2.1); the named pair always runs. Removed content is stripped from
+  every input (§2.3), and every vector one input holds for a passage of
+  another moves to the segment holding the passage. No state history is
+  pruned, and `lexical_stats` changes only if stripping removed a passage
+  or a title.
 - Each is rewritten into its own output, keeping its level, `tx_min` and
   `tx_max`; an output left without rows (a carrier that held only added
   vectors) is dropped. Sidecars are built as in §2.2 against the live
   segments after the commit, so the moved vectors get slots in the vector
   sidecar of their passages' segment ([04](04-indexes.md) §8), and the
   committer writes each output's state patch.
-- The plan commits as one `compaction` commit removing both inputs and
+- The plan commits as one `compaction` commit removing the inputs and
   adding the outputs, so readers switch atomically and GC collects the
   inputs as for any compaction.
 
