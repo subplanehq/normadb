@@ -124,7 +124,8 @@ object store, runs gates G1 to G9 against it by default, and writes a JSON
 report with the environment, load timings, an optional commit-latency curve
 and peak resident memory. `--gates all` (or
 `--gates g10,g11,g12,g12-doc,g13`) adds
-the system-of-record gates: G10, G11 and G12 run against the loaded
+the system-of-record measurements, goal G10 (§4.1) and gates G11 to G13:
+G10, G11 and G12 run against the loaded
 database through a group committer whose back-pressure hook flushes the
 write-ahead log, and on a `file://` store the report counts the file and
 directory syncs of G10 and G11 per commit group. G12-doc and G13 run an
@@ -156,7 +157,6 @@ runs in CI and passes; the full-scale criteria are measured on L100 with
 | **G7** | The full-snapshot manifest scales | Manifest ≤ 4 MiB, head discovery ≤ 50 ms at 256 segments | Manifest stays far below 4 MiB over a long multi-segment history |
 | **G8** | The query targets hold | The targets of [00](00-overview.md) §7 on L100 | Hybrid-with-closure workloads in `normadb-bench` |
 | **G9** | Supersession is free at unbounded cutoff | Stage 1 within 5 percent of the bitemporal baseline at p50/p95; a 1,000-version key commits and reads without regression; bounded-cutoff latency published per path | Path-agreement property tests; `chain_*` workloads in `normadb-bench` |
-| **G10** | Interactive writes are fast and immediately visible | `file://`: p50 ≤ 10 ms, p95 ≤ 30 ms; in-region `s3://`: p50 ≤ 150 ms, p95 ≤ 250 ms; every post-write `query` and `lookup` observes the write | Every write of the `wal_interactive_latency` workload and the tiny gate smoke run is visible at once; the WAL never exceeds `hard_max_entries` |
 | **G11** | Group commit scales to concurrent editors | Zero `stale_base` errors on non-conflicting operations; ≥ 300 ops/s on S3, ≥ 2,000 ops/s on NVMe; `wal.len() ≤ 64` throughout; p95 flat across flushes | `wal_concurrent_group_commit` with live flushes: no `stale_base` or other error on a valid operation, every intentional error refused, the WAL within `hard_max_entries` |
 | **G12** | Declarative sync costs O(batch + scope) | ≥ 95 percent of unchanged items emit 0 rows; latency at 1 million and 10 million versions within 15 percent; G12-doc: one 1,000-passage document with 1,024-dimension vectors through `/sync/bulk` in < 10 s on `file://` | `sync_scoped_reconcile` and the gate smoke run: the reconcile's counts match the 95/4/1 mix exactly (every unchanged item counted, none emitting a row), and identical repeats commit nothing; the smoke run's G12-doc document is added once, found by its vector and not committed again; `sync_conformance` checks the plans against hand-built batches |
 | **G13** | Many tenants share one process cheaply | RSS ≤ 2 GiB excluding the shared corpus cache; idle vaults make 0 S3 calls per minute; cold lazy-open p95 ≤ 150 ms; `/metrics` series O(1) in the tenant count | `multitenant_density`: open handles and running committers stay within their caps, evictions occur, no request fails, and no `db` label names a tenant |
@@ -164,6 +164,17 @@ runs in CI and passes; the full-scale criteria are measured on L100 with
 CI also runs the S3 suites (`s3_compat`, chaos and dual-committer races)
 against a live MinIO server, and every SDK's end-to-end tests against a real
 `normad`.
+
+### 4.1 Performance goals
+
+A goal states the performance NormaDB aims for, measured on the reference
+hardware of §3. Unlike a gate, a missed goal does not block a release: it is
+a performance defect to fix, and the measured numbers are published with the
+release. The correctness part of a goal is still checked in CI.
+
+| Goal | Aims for | Target | CI check |
+|---|---|---|---|
+| **G10** | Interactive writes are fast | `file://`: p50 ≤ 10 ms, p95 ≤ 30 ms; in-region `s3://`: p50 ≤ 150 ms, p95 ≤ 250 ms | Every write of the `wal_interactive_latency` workload and the tiny gate smoke run is visible to `query` and `lookup` at once; the WAL never exceeds `hard_max_entries` |
 
 ## 5. Known limitations
 

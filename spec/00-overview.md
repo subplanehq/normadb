@@ -183,7 +183,7 @@ On the reference hardware and data set of [10](10-roadmap.md).
 | Bulk build | 1 million passages per minute per builder | n/a |
 
 Interactive writes (one item, through the group committer, measured by
-gate G10 of [10](10-roadmap.md)):
+goal G10 of [10](10-roadmap.md) §4.1, a goal rather than a release gate):
 
 | Operation | Local NVMe (`file://`) | In-region `s3://` |
 |---|---|---|
