@@ -530,3 +530,122 @@ async fn reviews_and_erasures_go_through_the_log_once_it_holds_entries() {
     );
     assert_cache_matches_store(&d).await;
 }
+
+fn verified(from: &str, asserted: Option<&str>) -> serde_json::Value {
+    let mut s = json!({"valid_from": from, "lifecycle": "verified", "tier": "machine"});
+    if let Some(a) = asserted {
+        s["asserted_at"] = json!(a);
+    }
+    json!({ "state": s })
+}
+
+fn rules_of(e: &normadb_types::NormaError) -> Vec<String> {
+    e.details().iter().filter_map(|d| d.rule.clone()).collect()
+}
+
+#[tokio::test]
+async fn sixteen_operations_with_four_failures_report_every_rule() {
+    let d = db(KT).await;
+    let base =
+        d.c.commit_wal_batch(op(&B::new()
+            .node("/k/dated", "section", json!({}))
+            .version(
+                "d",
+                "/k/dated",
+                "Dated.",
+                verified("2000-01-01", Some("2000-01-01")),
+            )
+            .approve("version", "d")
+            .node("/k/undated", "section", json!({}))
+            .version("u", "/k/undated", "Undated.", verified("2000-01-01", None))
+            .approve("version", "u")
+            .node("/k/pre", "section", json!({}))
+            .version("p", "/k/pre", "Preconditioned.", json!({}))))
+            .await
+            .unwrap();
+    let dated = base.assigned.versions["d"].get();
+    let pre = base.assigned.versions["p"].get();
+    let stale_tx = op(&B::new().change_raw(json!({
+        "target": {"type": "version", "id": pre},
+        "set": {"lifecycle": "rejected"},
+        "expect_tx": 1
+    })));
+    let stale_hash = op(&B::new().change("version", pre, json!({"lifecycle": "rejected"})))
+        .with_expect_state_hash(
+            TargetType::Version,
+            pre,
+            normadb_types::Sha256::digest(b"stale"),
+        );
+    let invariants = op(&B::new()
+        .version(
+            "n",
+            "/k/undated",
+            "Overlapping.",
+            verified("2010-01-01", None),
+        )
+        .approve("version", "n")
+        .change("version", dated, json!({"valid_to": "2010-01-01"})));
+    let unreviewed = op(&B::new().node("/k/rule", "rule", json!({})).version(
+        "r",
+        "/k/rule",
+        "Unreviewed.",
+        verified("2000-01-01", None),
+    ));
+    let mut failing = vec![
+        (stale_tx, ErrorCode::Conflict),
+        (stale_hash, ErrorCode::Conflict),
+        (invariants, ErrorCode::InvariantViolation),
+        (unreviewed, ErrorCode::ReviewRequired),
+    ]
+    .into_iter();
+    let mut expected = Vec::new();
+    let ops: Vec<GroupOp> = (0..16)
+        .map(|i| {
+            if i % 4 == 3 {
+                let (o, code) = failing.next().unwrap();
+                expected.push(code);
+                o
+            } else {
+                op(&section(i))
+            }
+        })
+        .collect();
+    let before = d.head().await;
+    let out = d.c.commit_wal_group(&ops).await;
+    let head = d.head().await;
+    assert_eq!(head.tx.get(), before.tx.get() + 1, "one commit");
+    assert_eq!(head.wal.len(), 2);
+    assert_eq!(head.batches.len(), 12);
+    let mut rules = std::collections::BTreeSet::new();
+    let mut codes = Vec::new();
+    for (i, r) in out.iter().enumerate() {
+        if i % 4 == 3 {
+            let e = r.as_ref().unwrap_err();
+            codes.push(e.code());
+            rules.extend(rules_of(e));
+            assert!(!head.batches.contains(ops[i].batch_id()));
+        } else {
+            let o = r.as_ref().unwrap();
+            assert_eq!(o.tx, head.tx);
+            assert_eq!(o.wal_id, Some(head.wal[1].id));
+            assert!(!o.idempotent_replay);
+        }
+    }
+    assert_eq!(codes, expected);
+    for rule in ["expect_tx", "expect_state_hash", "K9", "K13", "K7"] {
+        assert!(
+            rules.contains(rule),
+            "no failure with rule {rule}: {rules:?}"
+        );
+    }
+    assert_cache_matches_store(&d).await;
+    let again = d.c.commit_wal_group(&ops).await;
+    for (i, r) in again.iter().enumerate() {
+        if i % 4 == 3 {
+            assert_eq!(r.as_ref().unwrap_err().code(), expected[i / 4]);
+        } else {
+            assert!(r.as_ref().unwrap().idempotent_replay);
+        }
+    }
+    assert_eq!(d.head().await.tx, head.tx, "nothing new commits");
+}

@@ -7,14 +7,17 @@
 //!   caller gets `object_store::Error::Generic` (a request that never left);
 //! * **lost response**: a `Put` / `PutIfAbsent` runs on the inner store and
 //!   succeeds, then the caller gets `object_store::Error::Generic` (the
-//!   network dropped right after S3 persisted the object).
+//!   network dropped right after S3 persisted the object);
+//! * **retried after loss**: a `PutIfAbsent` runs on the inner store and
+//!   succeeds, then the caller gets `AlreadyExists` (the client retried the
+//!   lost request and the store answered that the key is taken).
 //!
 //! Every scenario ends with all five `verify` checks (chain, files,
 //! rebuild, invariants, oracle) passing:
 //!
 //! 1. a lost `put_if_absent` response on an ingest manifest: neither a lost
 //!    nor a duplicated commit, on an idempotent retry and on a fresh
-//!    committer;
+//!    committer; a retried create that finds its own manifest is the commit;
 //! 2. two committers racing over the same database (in memory with faults,
 //!    and over HTTP S3: the in-process `MockS3Server`, or a live endpoint
 //!    from `NORMADB_S3_ENDPOINT`);
@@ -22,7 +25,16 @@
 //! 4. a crash on the compaction manifest leaves the head untouched; a
 //!    clean re-run and GC recover;
 //! 5. a crash mid GC sweep leaves live data untouched; a re-run finishes;
-//! 6. reader leases hold GC off older commits until released or expired.
+//! 6. reader leases hold GC off older commits until released or expired;
+//! 7. a failed manifest create after a WAL upload leaves an invisible orphan
+//!    that a retry skips and GC sweeps;
+//! 8. a lost response to a WAL manifest replays the original outcome and
+//!    recovers `changes/` from `wal/<id>.parquet`; a retried create that
+//!    finds its own manifest commits once;
+//! 9. a crash mid WAL flush (segment upload, lost flush manifest) recovers
+//!    idempotently and resurrects nothing;
+//! 10. a single flipped bit in `wal/<id>.parquet` or its `.patch.nrmx` fails
+//!     closed, and the patch is rebuilt from the canonical rows.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -42,20 +54,26 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common::*;
 use futures::stream::{self, BoxStream, StreamExt};
-use normadb_build::SegmentBuilder;
-use normadb_commit::{create_database, estimate_ids, CommitOutcome, Committer};
+use normadb_build::segment::load_wal_data;
+use normadb_build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
+use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
+use normadb_commit::{
+    create_database, estimate_ids, rebuild_wal_delta_patch, CommitOutcome, Committer, GroupOp,
+    StageOptions, IDEMPOTENCY_MISMATCH_RULE,
+};
 use normadb_maint::{
-    check_exact_replay, compact_all, compute_liveness, execute_compaction, gc_plan, gc_sweep,
-    verify, GcPlanReport, GcSweepReport, LeaseManager, VerifyCheck, VerifyReport,
+    check_exact_replay, compact_all, compute_liveness, execute_compaction, execute_wal_flush,
+    gc_plan, gc_sweep, plan_wal_flush, select_wal_flush_plan, verify, GcPlanReport, GcSweepReport,
+    LeaseManager, VerifyCheck, VerifyReport, WalFlushTrigger,
 };
 use normadb_pack::DomainPack;
 use normadb_query::{LookupRequest, QueryEngine};
 use normadb_store::s3_mock::{MockS3Server, MOCK_ACCESS_KEY, MOCK_REGION, MOCK_SECRET_KEY};
 use normadb_store::{
-    layout, BackoffConfig, DatabaseStore, ObjectStoreClient, ReaderLease, RetryConfig, S3Config,
-    SegmentEntry,
+    layout, BackoffConfig, DatabaseStore, FileRef, Manifest, ObjectStoreClient, ReaderLease,
+    RetryConfig, S3Config, SegmentEntry,
 };
-use normadb_types::{DbSettings, ErrorCode, Result, TimestampUs, Tx};
+use normadb_types::{DbSettings, ErrorCode, Result, Sha256, TimestampUs, Tx};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -89,6 +107,8 @@ enum Mode {
     FailBefore,
     /// Run the write on the inner store, then fail to the caller.
     LostResponse,
+    /// Run the write on the inner store, then answer `AlreadyExists`.
+    RetriedAfterLoss,
 }
 
 /// A programmable fault: among operations of a kind in `ops` whose path
@@ -124,6 +144,10 @@ impl Rule {
 
     fn lost_response(label: &'static str, ops: &[Op], path_contains: &str) -> Self {
         Self::new(label, Mode::LostResponse, ops, path_contains)
+    }
+
+    fn retried_after_loss(label: &'static str, ops: &[Op], path_contains: &str) -> Self {
+        Self::new(label, Mode::RetriedAfterLoss, ops, path_contains)
     }
 
     fn payload(mut self, needle: &str) -> Self {
@@ -249,11 +273,15 @@ impl FaultInjectingStore {
     }
 
     fn record_lost(&self, label: &'static str, op: Op, path: &str, inner_ok: bool) {
+        self.record(label, op, path, Mode::LostResponse, inner_ok);
+    }
+
+    fn record(&self, label: &'static str, op: Op, path: &str, mode: Mode, inner_ok: bool) {
         self.state.lock().fired.push(Fired {
             label,
             op,
             path: path.to_owned(),
-            mode: Mode::LostResponse,
+            mode,
             inner_ok: Some(inner_ok),
         });
     }
@@ -280,6 +308,17 @@ impl ObjectStore for FaultInjectingStore {
                 let r = self.inner.put_opts(location, payload, opts).await;
                 self.record_lost(label, op, location.as_ref(), r.is_ok());
                 Err(injected(op, location.as_ref(), label))
+            }
+            Some((Mode::RetriedAfterLoss, label)) => {
+                let r = self.inner.put_opts(location, payload, opts).await;
+                let mode = Mode::RetriedAfterLoss;
+                self.record(label, op, location.as_ref(), mode, r.is_ok());
+                r?;
+                Err(object_store::Error::AlreadyExists {
+                    path: location.to_string(),
+                    source: format!("injected fault {label:?}: the retried create found the key")
+                        .into(),
+                })
             }
         }
     }
@@ -628,6 +667,23 @@ async fn lost_manifest_response_neither_loses_nor_duplicates_a_commit() {
     let o2 = db.ok(&b2).await;
     assert_eq!(o2.tx, n.checked_next().unwrap());
 
+    let b6 = node_batch("lost", 6);
+    faults.add(
+        Rule::retried_after_loss("retried-ingest", &[Op::PutIfAbsent], "manifests/")
+            .payload("\"kind\":\"ingest\""),
+    );
+    let pinned = StageOptions::default().with_expected_head_tx(o2.tx);
+    let o6 =
+        db.c.stage_build_and_commit_with(&b6.0, &alice(), pinned)
+            .await
+            .unwrap();
+    assert_eq!(faults.fired_with("retried-ingest").len(), 1);
+    assert_eq!(
+        db.head().await.tx,
+        o6.tx,
+        "the create that found its own manifest is the commit"
+    );
+
     let b3 = node_batch("lost", 3);
     faults.add(
         Rule::lost_response("ingest-manifest", &[Op::PutIfAbsent], "manifests/")
@@ -658,7 +714,7 @@ async fn lost_manifest_response_neither_loses_nor_duplicates_a_commit() {
     assert_eq!(e.code(), ErrorCode::NotCommitter);
 
     assert_eq!(assert_contiguous(&store2).await, o4.tx.get());
-    assert_exactly_once(&store2, &[&b0, &b1, &b2, &b3, &b4]).await;
+    assert_exactly_once(&store2, &[&b0, &b1, &b2, &b3, &b4, &b6]).await;
     let engine = QueryEngine::new(Arc::clone(&store2)).with_today(today());
     let uris: Vec<String> = (0..5).map(|i| uri_of("lost", i)).collect();
     let reads = assert_reads(&engine, &uris, None).await;
@@ -1225,4 +1281,511 @@ async fn reader_leases_hold_gc_until_released_or_expired() {
     all.push(uri_of("lease", 3));
     assert_reads(&fresh_engine(&db), &all, None).await;
     assert_verified(&db.store).await;
+}
+
+fn wal_op(b: &B) -> GroupOp {
+    GroupOp::new(b.0.clone(), alice())
+}
+
+/// Every object under `wal/`.
+async fn wal_objects(store: &DatabaseStore) -> BTreeSet<String> {
+    store
+        .client()
+        .list_prefix(layout::WAL)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.path)
+        .collect()
+}
+
+/// The files of the write-ahead log entries `m` names.
+fn wal_files_of(m: &Manifest) -> BTreeSet<String> {
+    m.wal
+        .iter()
+        .flat_map(|w| w.files().map(|f| f.path))
+        .collect()
+}
+
+/// Looks `uri` up at the head with `lifecycle` and reports whether it
+/// resolves to an eligible version.
+async fn lookup_hit(engine: &QueryEngine, uri: &str, lifecycle: Value) -> Result<bool> {
+    let lk: LookupRequest =
+        serde_json::from_value(json!({"uris": [uri], "lifecycle": lifecycle})).unwrap();
+    let r = engine.lookup(&reader(&[]), &lk).await?;
+    Ok(r.results
+        .first()
+        .and_then(Option::as_ref)
+        .is_some_and(|x| !x.versions.is_empty()))
+}
+
+/// The decoded change log of `tx`, if it was written.
+async fn change_rows(store: &DatabaseStore, tx: Tx) -> Option<Vec<ChangeRow>> {
+    let bytes = store
+        .client()
+        .get_opt(&layout::change_path(tx))
+        .await
+        .unwrap()?;
+    let batches = ParquetFormat::new().scan(&bytes, None, None).unwrap();
+    Some(batches_to_rows(&batches).unwrap())
+}
+
+/// Overwrites `path` with its bytes with bit `bit` of byte `at` flipped.
+async fn flip_bit(store: &DatabaseStore, path: &str, at: usize, bit: u8) -> Bytes {
+    let original = store.client().get(path).await.unwrap();
+    let mut flipped = original.to_vec();
+    flipped[at] ^= 1 << bit;
+    store
+        .client()
+        .put_overwrite(path, Bytes::from(flipped))
+        .await
+        .unwrap();
+    store.cache().clear_ring();
+    original
+}
+
+/// Runs `check` and returns the targets of its issues.
+async fn failing_targets(store: &Arc<DatabaseStore>, check: VerifyCheck) -> Vec<String> {
+    let r = verify(store, &[check]).await.unwrap();
+    assert!(!r.passed, "{check:?} passed");
+    r.checks[0]
+        .issues
+        .iter()
+        .filter_map(|i| i.target.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_wal_manifest_create_leaves_an_invisible_orphan_that_gc_sweeps() {
+    let (db, faults) = fault_db(LEGAL).await;
+    let b0 = node_batch("orphan", 0);
+    let b1 = node_batch("orphan", 1);
+    let b2 = node_batch("orphan", 2);
+    db.c.commit_wal_batch(wal_op(&b0)).await.unwrap();
+    let start = db.head().await;
+    let mut known = wal_objects(&db.store).await;
+    assert_eq!(known, wal_files_of(&start));
+
+    let mut orphans = BTreeSet::new();
+    for (b, label) in [(&b1, "same-committer"), (&b2, "crashed-committer")] {
+        faults.add(Rule::fail_before(label, &[Op::PutIfAbsent], "manifests/"));
+        let before = db.head().await;
+        let e = db.c.commit_wal_batch(wal_op(b)).await.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+        let fired = faults.fired_with(label);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(
+            (fired[0].op, fired[0].mode),
+            (Op::PutIfAbsent, Mode::FailBefore)
+        );
+        let after = db.head().await;
+        assert_eq!((after.tx, &after.wal), (before.tx, &before.wal));
+        let now = wal_objects(&db.store).await;
+        let new: BTreeSet<String> = now.difference(&known).cloned().collect();
+        assert_eq!(new.len(), 1, "one uploaded WAL entry: {new:?}");
+        let orphan = new.iter().next().unwrap().clone();
+        assert!(matches!(
+            layout::parse_wal_path(&orphan),
+            Some(layout::WalFile::Data(_))
+        ));
+        let uri = uri_of("orphan", if label == "same-committer" { 1 } else { 2 });
+        assert!(!lookup_hit(&fresh_engine(&db), &uri, any_life())
+            .await
+            .unwrap());
+        orphans.insert(orphan);
+        known = now;
+    }
+    faults.clear();
+
+    let ids: Vec<_> = orphans
+        .iter()
+        .filter_map(|p| layout::parse_wal_path(p))
+        .map(layout::WalFile::wal_id)
+        .collect();
+    let o1 = db.c.commit_wal_batch(wal_op(&b1)).await;
+    let o1 = o1.unwrap();
+    assert!(!o1.idempotent_replay);
+    assert!(
+        o1.wal_id.unwrap() > ids[0],
+        "the retry skips the orphan key"
+    );
+
+    let store2 = fresh_store(&db);
+    let c2 = Committer::start(Arc::clone(&store2), "writer-2")
+        .await
+        .unwrap();
+    let o2 = c2.commit_wal_batch(wal_op(&b2)).await.unwrap();
+    assert!(!o2.idempotent_replay);
+    assert!(
+        o2.wal_id.unwrap() > ids[1],
+        "a fresh committer skips the orphan key"
+    );
+    let e =
+        db.c.commit_wal_batch(wal_op(&node_batch("orphan", 3)))
+            .await
+            .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotCommitter, "{e:?}");
+
+    let head = store2.read_head(None).await.unwrap().0;
+    let live = wal_files_of(&head);
+    assert!(orphans.is_disjoint(&live));
+    let (plan, sweep) = run_gc(&store2).await.unwrap();
+    for f in &orphans {
+        assert!(plan.plan.files.contains(f), "{f} not planned");
+        assert!(sweep.deleted.contains(f), "{f} not deleted");
+        assert!(!exists(&store2, f).await);
+    }
+    for f in &live {
+        assert!(exists(&store2, f).await, "live {f} deleted");
+    }
+    assert_eq!(wal_objects(&store2).await, live);
+    assert_exactly_once(&store2, &[&b0, &b1, &b2]).await;
+    let uris: Vec<String> = (0..3).map(|i| uri_of("orphan", i)).collect();
+    let engine = QueryEngine::new(Arc::clone(&store2)).with_today(today());
+    assert_reads(&engine, &uris, None).await;
+    assert_verified(&store2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_wal_manifest_response_replays_the_outcome_and_recovers_the_change_log() {
+    let (db, faults) = fault_db(LEGAL).await;
+    let twin = db_over(ObjectStoreClient::in_memory("db").unwrap(), LEGAL).await;
+    let b0 = node_batch("replay", 0);
+    let b1 = node_batch("replay", 1).vp(
+        "w",
+        &uri_of("replay", 0),
+        "Rule replay 0, revised.",
+        json!({"state": {"valid_from": "2010-01-01", "tier": "machine"}}),
+    );
+    let key = Sha256::digest(b"idempotency-key replay-1");
+    let op1 = wal_op(&b1).with_request_digest(key);
+    for d in [&db, &twin] {
+        d.c.commit_wal_batch(wal_op(&b0)).await.unwrap();
+    }
+    let original = twin.c.commit_wal_batch(op1.clone()).await.unwrap();
+    let n = original.tx;
+    let twin_changes = change_rows(&twin.store, n).await.unwrap();
+    assert!(!twin_changes.is_empty());
+
+    faults.add(Rule::lost_response(
+        "wal-manifest",
+        &[Op::PutIfAbsent],
+        &layout::manifest_path(n),
+    ));
+    let e = db.c.commit_wal_batch(op1.clone()).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    let fired = faults.fired_with("wal-manifest");
+    assert_eq!(fired.len(), 1);
+    assert_eq!(
+        fired[0].inner_ok,
+        Some(true),
+        "the manifest reached the store"
+    );
+    let head = db.head().await;
+    assert_eq!(head.tx, n, "the lost commit is the head");
+    let entry = head.wal.last().unwrap().clone();
+    assert_eq!(entry.tx, n);
+    assert_eq!(Some(entry.id), original.wal_id);
+    assert!(
+        change_rows(&db.store, n).await.is_none(),
+        "the change log was never written"
+    );
+    let (_, sha) = db.store.read_manifest_arc(n).await.unwrap();
+
+    let r = db.c.commit_wal_batch(op1.clone()).await.unwrap();
+    assert!(r.idempotent_replay);
+    assert_eq!(
+        (r.tx, r.wal_id, r.kind, &r.assigned, &r.batch_id),
+        (
+            original.tx,
+            original.wal_id,
+            original.kind,
+            &original.assigned,
+            &original.batch_id
+        )
+    );
+    assert_eq!(r.manifest_sha256, sha);
+    assert_eq!(r.state_hashes.len(), original.state_hashes.len());
+    assert_eq!(
+        change_rows(&db.store, n).await.unwrap(),
+        twin_changes,
+        "changes/ recovered from the WAL entry, row for row"
+    );
+    let e =
+        db.c.commit_wal_batch(wal_op(&b1).with_request_digest(Sha256::digest(b"another body")))
+            .await
+            .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Conflict, "{e:?}");
+    assert!(e
+        .details()
+        .iter()
+        .any(|d| d.rule.as_deref() == Some(IDEMPOTENCY_MISMATCH_RULE)));
+    assert_eq!(db.head().await.tx, n, "no new commit");
+
+    let b3 = node_batch("replay", 3);
+    let n3 = n.checked_next().unwrap();
+    faults.add(Rule::retried_after_loss(
+        "retried-create",
+        &[Op::PutIfAbsent],
+        &layout::manifest_path(n3),
+    ));
+    let o3 = db.c.commit_wal_batch(wal_op(&b3)).await.unwrap();
+    let fired = faults.fired_with("retried-create");
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].inner_ok, Some(true));
+    assert!(!o3.idempotent_replay);
+    assert_eq!(
+        o3.tx, n3,
+        "the create that found its own manifest is the commit"
+    );
+    assert_eq!(db.head().await.tx, n3, "committed once");
+    assert!(change_rows(&db.store, n3).await.is_some());
+
+    let store2 = fresh_store(&db);
+    let c2 = Committer::start(Arc::clone(&store2), "writer-2")
+        .await
+        .unwrap();
+    let again = c2.commit_wal_batch(op1).await.unwrap();
+    assert!(again.idempotent_replay);
+    assert_eq!(again, r);
+    let b2 = node_batch("replay", 2);
+    let o2 = c2.commit_wal_batch(wal_op(&b2)).await.unwrap();
+    assert!(o2.tx > n3);
+    assert_contiguous(&store2).await;
+    assert_exactly_once(&store2, &[&b0, &b1, &b2, &b3]).await;
+    let uris: Vec<String> = (1..4).map(|i| uri_of("replay", i)).collect();
+    let engine = QueryEngine::new(Arc::clone(&store2)).with_today(today());
+    assert_reads(&engine, &uris, None).await;
+    assert!(lookup_hit(&engine, &uri_of("replay", 0), any_life())
+        .await
+        .unwrap());
+    assert_verified(&store2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_mid_wal_flush_recovers_idempotently_without_resurrection() {
+    let (db, faults) = fault_db(LEGAL).await;
+    let mut outs = Vec::new();
+    for i in 0..4 {
+        outs.push(
+            db.c.commit_wal_batch(wal_op(&node_batch("flush", i)))
+                .await
+                .unwrap(),
+        );
+    }
+    let v0 = outs[0].assigned.versions["v0"].get();
+    db.c.commit_wal_batch(wal_op(&B::new().change(
+        "version",
+        v0,
+        json!({"lifecycle": "rejected"}),
+    )))
+    .await
+    .unwrap();
+    let uris: Vec<String> = (0..4).map(|i| uri_of("flush", i)).collect();
+    let rejected = &uris[0];
+    let proposed = json!(["proposed"]);
+    assert!(!lookup_hit(&fresh_engine(&db), rejected, proposed.clone())
+        .await
+        .unwrap());
+    let fp = read_fingerprint(&fresh_engine(&db), &uris).await;
+    let head = db.head().await;
+    assert_eq!(head.wal.len(), 5);
+    let flushed_files = wal_files_of(&head);
+    let segs_before = segment_objects(&db.store).await;
+    let plan = select_wal_flush_plan(&head, WalFlushTrigger::Force, TimestampUs::now()).unwrap();
+    assert_eq!(plan.entries.len(), 5);
+
+    faults.add(Rule::fail_before("flush-upload", &[Op::Put, Op::PutIfAbsent], "segments/").skip(1));
+    let e = Box::pin(execute_wal_flush(&db.c, &plan)).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    assert_eq!(faults.fired_with("flush-upload").len(), 1);
+    let after = db.head().await;
+    assert_eq!(after.wal, head.wal, "the log is untouched");
+    assert_eq!(after.segments, head.segments);
+    let aborted: BTreeSet<String> = segment_objects(&db.store)
+        .await
+        .difference(&segs_before)
+        .cloned()
+        .collect();
+    assert!(!aborted.is_empty(), "part of the output was written");
+    assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, fp);
+    assert_verified(&db.store).await;
+
+    faults.clear();
+    faults.add(
+        Rule::lost_response("flush-manifest", &[Op::PutIfAbsent], "manifests/")
+            .payload("\"kind\":\"compaction\""),
+    );
+    let e = Box::pin(execute_wal_flush(&db.c, &plan)).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable, "{e:?}");
+    let fired = faults.fired_with("flush-manifest");
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].inner_ok, Some(true), "the flush reached the store");
+    let flushed = db.head().await;
+    assert!(flushed.wal.is_empty(), "the flush is the head");
+    assert_eq!(flushed.segments.len(), head.segments.len() + 1);
+    faults.clear();
+
+    let e = Box::pin(execute_wal_flush(&db.c, &plan)).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Conflict, "{e:?}");
+    let now = db.head().await;
+    assert!(now.wal.is_empty());
+    assert_eq!(now.segments, flushed.segments, "a re-run flushes nothing");
+    assert!(plan_wal_flush(&db.store, TimestampUs::now())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(select_wal_flush_plan(&now, WalFlushTrigger::Force, TimestampUs::now()).is_none());
+    assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, fp);
+    assert_reads(&fresh_engine(&db), &uris[1..], None).await;
+
+    let (gc, sweep) = run_gc(&db.store).await.unwrap();
+    for f in flushed_files.iter().chain(&aborted) {
+        assert!(gc.plan.files.contains(f), "{f} not planned");
+        assert!(sweep.deleted.contains(f), "{f} not deleted");
+        assert!(!exists(&db.store, f).await);
+    }
+    let live = files_of(&now.segments);
+    for f in &live {
+        assert!(exists(&db.store, f).await, "live {f} deleted");
+    }
+    assert!(wal_objects(&db.store).await.is_empty());
+    assert_eq!(segment_objects(&db.store).await, under_segments(&live));
+
+    let store2 = fresh_store(&db);
+    let engine = QueryEngine::new(Arc::clone(&store2)).with_today(today());
+    assert_eq!(read_fingerprint(&engine, &uris).await, fp);
+    assert!(!lookup_hit(&engine, rejected, proposed).await.unwrap());
+    let c2 = Committer::start(Arc::clone(&store2), "writer-2")
+        .await
+        .unwrap();
+    let o = c2
+        .commit_wal_batch(wal_op(&node_batch("flush", 9)))
+        .await
+        .unwrap();
+    assert!(plan.entries.iter().all(|id| Some(*id) != o.wal_id));
+    let head2 = store2.read_head(None).await.unwrap().0;
+    assert_eq!(head2.wal.len(), 1, "no flushed entry comes back");
+    assert_eq!(head2.segments, now.segments);
+    assert_verified(&store2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_bit_flips_in_wal_files_fail_closed_and_the_patch_is_rebuilt() {
+    let (db, _faults) = fault_db(LEGAL).await;
+    db.c.commit_wal_batch(wal_op(&node_batch("flip", 0)))
+        .await
+        .unwrap();
+    let revised = B::new()
+        .vp(
+            "w",
+            &uri_of("flip", 0),
+            "Rule flip 0, revised.",
+            json!({"state": {"valid_from": "2010-01-01", "tier": "machine"}}),
+        )
+        .node(&uri_of("flip", 1), "statute_section", json!({}))
+        .vp("v1", &uri_of("flip", 1), "Rule flip 1.", json!({}));
+    db.c.commit_wal_batch(wal_op(&revised)).await.unwrap();
+    let head = db.head().await;
+    let entry = head.wal.last().unwrap().clone();
+    let patch = entry
+        .delta_patch
+        .clone()
+        .expect("superseding a logged version needs a delta patch");
+    let uris = vec![uri_of("flip", 0), uri_of("flip", 1)];
+    let fp = read_fingerprint(&fresh_engine(&db), &uris).await;
+    assert_verified(&db.store).await;
+
+    let data_path = entry.data.path.clone();
+    let size = usize::try_from(entry.data.size).unwrap();
+    let original = flip_bit(&db.store, &data_path, size / 2, 3).await;
+    let store = fresh_store(&db);
+    let e = load_wal_data(&store, &entry).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Corrupt, "{e:?}");
+    let e = lookup_hit(&fresh_engine(&db), &uris[1], any_life())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Corrupt, "{e:?}");
+    let e =
+        DatabaseSnapshot::load_with_policy(&store, &head, SupersessionPolicy::from_pack(&db.pack))
+            .await
+            .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Corrupt, "{e:?}");
+    let c2 = Committer::start(Arc::clone(&store), "writer-2").await;
+    let e = match c2 {
+        Ok(c) => c
+            .commit_wal_batch(wal_op(&node_batch("flip", 2)))
+            .await
+            .unwrap_err(),
+        Err(e) => e,
+    };
+    assert_eq!(e.code(), ErrorCode::Corrupt, "{e:?}");
+    assert_eq!(
+        batch_commits(&store).await.len(),
+        2,
+        "nothing commits on corrupt data"
+    );
+    assert!(failing_targets(&store, VerifyCheck::Files)
+        .await
+        .contains(&data_path));
+    store
+        .client()
+        .put_overwrite(&data_path, original)
+        .await
+        .unwrap();
+    let store = fresh_store(&db);
+
+    let patch_size = usize::try_from(patch.size).unwrap();
+    let stored = flip_bit(&store, &patch.path, patch_size / 2, 5).await;
+    let e = store
+        .read_file(&FileRef::new(patch.path.clone(), patch.size, patch.sha256))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Corrupt, "{e:?}");
+    let e = lookup_hit(&fresh_engine(&db), &uris[0], any_life())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Corrupt, "{e:?}");
+    assert!(failing_targets(&store, VerifyCheck::Files)
+        .await
+        .contains(&patch.path));
+    let rebuild = verify(&store, &[VerifyCheck::Rebuild]).await.unwrap();
+    assert!(!rebuild.passed);
+    let issue = &rebuild.checks[0].issues;
+    assert_eq!(issue.len(), 1, "{issue:#?}");
+    assert_eq!(issue[0].rule, "wal_patch");
+    assert_eq!(issue[0].target.as_deref(), Some(patch.path.as_str()));
+    assert!(
+        issue[0]
+            .message
+            .ends_with(&format!("a rebuild yields {}", patch.sha256)),
+        "the canonical rows rebuild the recorded patch: {issue:#?}"
+    );
+
+    let (at, _) = store.read_manifest_arc(entry.tx).await.unwrap();
+    let post =
+        DatabaseSnapshot::load_with_policy(&store, &at, SupersessionPolicy::from_pack(&db.pack))
+            .await
+            .unwrap();
+    let rows = load_wal_data(&store, &entry).await.unwrap();
+    let rebuilt = rebuild_wal_delta_patch(
+        &db.pack,
+        head.layout_epoch,
+        &post,
+        entry.id,
+        &rows,
+        entry.tx,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(Sha256::digest(&rebuilt), patch.sha256);
+    assert_eq!(rebuilt, stored.to_vec(), "rebuilt byte for byte");
+    store
+        .client()
+        .put_overwrite(&patch.path, Bytes::from(rebuilt))
+        .await
+        .unwrap();
+    let store = fresh_store(&db);
+    assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, fp);
+    assert_verified(&store).await;
 }

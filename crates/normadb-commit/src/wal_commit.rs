@@ -38,9 +38,9 @@ use crate::changelog::{
     ChangeLog,
 };
 use crate::committer::{
-    add_stats, check_pinned_head, estimate_ids, head_adjacency, head_attrs, not_committer,
-    take_spill_fault, CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult,
-    MainSegment, PriorCommit, State, FOLD_DELTA_CAP,
+    add_stats, check_pinned_head, estimate_ids, head_adjacency, head_attrs, take_spill_fault,
+    CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult, MainSegment, PriorCommit,
+    State, FOLD_DELTA_CAP,
 };
 use crate::conflict::touch_set_of;
 use crate::context::{
@@ -1129,16 +1129,13 @@ impl Committer {
             Ok(Some(h)) => h,
             Ok(None) => {
                 st.wal_floor = st.wal_floor.max(floor);
-                let (h, _) = store.read_head(None).await?;
-                if h.writer.epoch > self.epoch() {
-                    self.fence();
-                    return Err(not_committer(self.epoch()));
-                }
+                self.load_head(st).await?;
                 tracing::debug!(tx = %m.tx, "the head moved; re-planning the group");
                 return Ok(AttemptEnd::Retry { stale: true });
             }
             Err(e) => {
                 st.wal_floor = st.wal_floor.max(floor);
+                st.last_head = None;
                 if e.code() == ErrorCode::NotCommitter {
                     self.fence();
                 }
