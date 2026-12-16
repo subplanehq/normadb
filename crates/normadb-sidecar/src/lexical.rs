@@ -1169,7 +1169,7 @@ mod tests {
             let info = whole.lookup_term(t.as_bytes()).unwrap().unwrap();
             assert_eq!(lazy.lookup_term(t.as_bytes()).unwrap(), Some(info));
             let g: RoaringBitmap = (0..p_count as u32)
-                .filter(|p| (p + k as u32) % 4 != 0)
+                .filter(|p| !(p + k as u32).is_multiple_of(4))
                 .collect();
             let want = collect(&whole, &info, &g);
             let r = lazy.posting_fetch_range(&info).unwrap().unwrap();
@@ -1574,7 +1574,7 @@ mod tests {
                     ..stats
                 };
                 let eligible: RoaringBitmap = (0..p_count as u32)
-                    .filter(|p| (p + k as u32) % 5 != 0)
+                    .filter(|p| !(p + k as u32).is_multiple_of(5))
                     .collect();
                 let want: Vec<(PassageOrd, u64)> = whole
                     .score_term(&info, st, params)

@@ -96,11 +96,10 @@ pub use vector::{
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Fails to compile unless `T` is `Send + Sync` (`api-types-send`): every
-/// reader is shared across query threads behind an `Arc`.
-const fn assert_send_sync<T: Send + Sync>() {}
-
 const _: () = {
+    /// Fails to compile unless `T` is `Send + Sync` (`api-types-send`): every
+    /// reader is shared across query threads behind an `Arc`.
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<NrmxReader>();
     assert_send_sync::<NrmxLayout>();
     assert_send_sync::<NrmxWriter>();

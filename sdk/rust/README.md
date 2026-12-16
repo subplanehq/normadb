@@ -6,7 +6,7 @@ feature parity with the Python and TypeScript SDKs. IDs are native `u64`
 (K4), correction notes (K13), edge ends (K14) and void versions (K15).
 
 Client-side dependencies only (`reqwest` with rustls, `serde`, `serde_json`,
-`thiserror`, `tokio` timers, `url`). Rust 1.85+ (`with_batch` takes an
+`thiserror`, `tokio` timers, `url`). Rust 1.88+ (`with_batch` takes an
 `async` closure).
 
 ```toml

@@ -663,7 +663,7 @@ impl Generator {
         let matters = spec.matter_scopes.max(1);
         let primary = (node / BLOCK) % matters;
         self.version_counter += 1;
-        if spec.extra_acl_sets > 0 && self.version_counter % EXTRA_ACL_EVERY == 0 {
+        if spec.extra_acl_sets > 0 && self.version_counter.is_multiple_of(EXTRA_ACL_EVERY) {
             let j = (self.version_counter / EXTRA_ACL_EVERY) % spec.extra_acl_sets;
             self.extra_sets_used.insert(j);
             InputAcl {

@@ -59,7 +59,7 @@ async fn hot_key() -> (Db, BTreeMap<VersionId, Want>) {
             let i = j * COMMITS + c;
             let r = format!("v{i}");
             let year = 1980 + i;
-            let variant = if i % 3 == 0 { "fr" } else { "en" };
+            let variant = if i.is_multiple_of(3) { "fr" } else { "en" };
             let void = i % 5 == 4;
             let text = if void {
                 String::new()

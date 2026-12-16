@@ -48,8 +48,8 @@ pub use state::{AppState, DatabaseEntry, DbHandle, ReapReport, RootProbe};
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<NormadApp>();
     assert_send_sync::<RunningServer>();
     assert_send_sync::<AppState>();

@@ -90,8 +90,8 @@ pub use view::{ids_of, row_of, slice_of, state_of, SnapshotView, ViewIter};
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<PackAnalyzers>();
     assert_send_sync::<LexicalFieldAnalyzers>();
     assert_send_sync::<SegmentBuilder>();

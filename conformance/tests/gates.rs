@@ -85,7 +85,11 @@ fn words(bytes: usize, seed: u64) -> String {
     let mut s = String::with_capacity(bytes + 16);
     while s.len() < bytes {
         s.push_str(W[usize::try_from(r.next() % 16).unwrap()]);
-        s.push_str(if r.next() % 9 == 0 { ". " } else { " " });
+        s.push_str(if r.next().is_multiple_of(9) {
+            ". "
+        } else {
+            " "
+        });
     }
     s.truncate(bytes);
     s
@@ -300,7 +304,7 @@ async fn heavy_node(per_segment: usize) -> (GoldenDb, usize) {
             let (kind, extra) = if seg == 2 && n % per_segment == per_segment / 2 {
                 negatives += 1;
                 ("attacks", json!({"severity": 255}))
-            } else if r.next() % 10 == 0 {
+            } else if r.next().is_multiple_of(10) {
                 negatives += 1;
                 ("attacks", json!({"severity": 1 + r.next() % 250}))
             } else {

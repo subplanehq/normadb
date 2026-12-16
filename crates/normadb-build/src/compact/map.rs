@@ -1253,7 +1253,7 @@ mod tests {
             for _ in 0..500 {
                 x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 let id = vid(1 + (x >> 33) % 200_000);
-                if x % 7 == 0 {
+                if x.is_multiple_of(7) {
                     assert_eq!(map.remove(&id), want.remove(&id));
                 } else {
                     map.get_or_default(id).insert(vid(round + 1));

@@ -25,13 +25,13 @@ it as not trivial.
 | Tool | Why | Install |
 |---|---|---|
 | Rust 1.95.0 with rustfmt and clippy | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml); rustup picks it up automatically | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
-| Rust 1.85.0 | MSRV check (`just msrv`) | `rustup toolchain install 1.85.0` |
+| Rust 1.88.0 | MSRV check (`just msrv`) | `rustup toolchain install 1.88.0` |
 | A dated nightly with Miri | `just miri` on `normadb-arith`; the exact date is pinned in the CI workflow | `rustup toolchain install nightly-<date> --component miri` |
 | `just` | Task runner; every gate is a recipe in the [`justfile`](justfile) | `cargo install just` |
 | `cargo-nextest` | Test runner used by `just test` | `cargo install cargo-nextest --locked` |
 | `cargo-deny` | Licence, advisory and source policy in `deny.toml` | `cargo install cargo-deny --locked` |
 | `typos-cli` | Spell check configured by `.typos.toml` | `cargo install typos-cli --locked` |
-| Python 3.12 and `mypy` | Python SDK tests and `mypy --strict`; also runs `scripts/check-pr-title.py` and `scripts/check-docs.sh` | `pip install mypy` |
+| Python 3.12 and `mypy` 2.4.1 | Python SDK tests and `mypy --strict` (CI pins this `mypy` version); also runs `scripts/check-pr-title.py` and `scripts/check-docs.sh` | `pip install mypy==2.4.1` |
 | `bun` and Node.js 18+ | TypeScript SDK typecheck and tests | see [bun.sh](https://bun.sh) and [nodejs.org](https://nodejs.org) |
 | Docker (optional) | A local RustFS for the live S3 suites | see [docs.docker.com](https://docs.docker.com/get-docker/) |
 
@@ -73,6 +73,30 @@ pull request ready. The other recipes depend on what you touched:
 | Markdown | `scripts/check-docs.sh` |
 
 `just ci-local` runs everything CI runs that needs no external service.
+
+### MSRV and `mypy` on their own
+
+`just msrv` runs the CI `msrv` job: `cargo +1.88.0 check` over the
+workspace and over `normadb-store` with `s3-mock`. `just sdk-python-mypy`
+runs `mypy --strict src` in `sdk/python` without building `normad`.
+
+Without rustup, for example with a distribution Rust, install rustup and
+the MSRV toolchain into a private directory and give the check its own
+target directory, so neither your shell setup nor `target/` changes:
+
+```sh
+export RUSTUP_HOME="$HOME/.cache/normadb/rustup" CARGO_HOME="$HOME/.cache/normadb/cargo"
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+"$CARGO_HOME/bin/rustup" toolchain install 1.88.0 --profile minimal
+PATH="$CARGO_HOME/bin:$PATH" CARGO_TARGET_DIR=target/msrv just msrv
+```
+
+Without a `mypy` install, `uv` runs the pinned version directly:
+
+```sh
+cd sdk/python && uvx --python 3.12 mypy==2.4.1 --strict src
+```
 The nightly workflow covers the slow suites.
 
 Never weaken a gate to get green: no `-A` flags, no lint downgrades, no

@@ -140,7 +140,7 @@ pub fn ivf_sample_len(n: usize) -> usize {
 ///
 /// `invalid_request` when `dim` is 0, `codes` is empty or not a whole number of vectors, or a centroid overflows.
 pub fn train_ivf(codes: &[i8], dim: usize) -> Result<Vec<i8>> {
-    if dim == 0 || codes.len() % dim != 0 {
+    if dim == 0 || !codes.len().is_multiple_of(dim) {
         return Err(invalid("codes are not a whole number of vectors"));
     }
     let n = codes.len() / dim;
@@ -169,7 +169,7 @@ fn gather_ivf_sample(codes: &[i8], dim: usize) -> Result<Vec<i8>> {
 }
 
 fn train_ivf_on_sample(codes: &[i8], dim: usize, k: usize) -> Result<Vec<i8>> {
-    if dim == 0 || codes.len() % dim != 0 || codes.is_empty() {
+    if dim == 0 || !codes.len().is_multiple_of(dim) || codes.is_empty() {
         return Err(invalid("IVF training needs at least one whole vector"));
     }
     let vec_at = |i: usize| &codes[i * dim..(i + 1) * dim];
@@ -1819,7 +1819,9 @@ mod tests {
             for round in 0..40usize {
                 let q: Vec<i8> = v[(lcg(&mut seed) as usize) % v.len()].1.clone();
                 let g: RoaringBitmap = (0..900u32)
-                    .filter(|p| (u64::from(*p) + lcg(&mut seed)) % (to_u64(round) % 4 + 1) == 0)
+                    .filter(|p| {
+                        (u64::from(*p) + lcg(&mut seed)).is_multiple_of(to_u64(round) % 4 + 1)
+                    })
                     .collect();
                 let options = VectorSearchOptions {
                     exact_mode: round % 5 == 0,

@@ -75,8 +75,8 @@ pub use records::{
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ObjectStoreClient>();
     assert_send_sync::<S3Config>();
     assert_send_sync::<DatabaseStore>();
@@ -95,9 +95,9 @@ const _: () = {
     assert_send_sync::<MultipartConfig>();
     assert_send_sync::<PendingMultipartUpload>();
     assert_send_sync::<normadb_types::NormaError>();
+    #[cfg(feature = "s3-mock")]
+    assert_send_sync::<s3_mock::MockS3Server>();
 };
-#[cfg(feature = "s3-mock")]
-const _: () = assert_send_sync::<s3_mock::MockS3Server>();
 
 #[cfg(test)]
 mod send_tests {

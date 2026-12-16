@@ -835,7 +835,7 @@ mod tests {
         (0..n)
             .map(|_| {
                 from += (lcg(&mut s) % 3) as i32;
-                let to = if lcg(&mut s) % 5 == 0 {
+                let to = if lcg(&mut s).is_multiple_of(5) {
                     DAY_MAX
                 } else {
                     Day(from + 1 + (lcg(&mut s) % 5000) as i32)
@@ -994,7 +994,7 @@ mod tests {
                 0 => DAY_MAX,
                 _ => Day(from + 1 + (lcg(&mut s) % (span as u64 / 2 + 1)) as i32),
             };
-            let from = if lcg(&mut s) % 10 == 0 {
+            let from = if lcg(&mut s).is_multiple_of(10) {
                 DAY_MIN
             } else {
                 Day(from)
@@ -1067,7 +1067,7 @@ mod tests {
             }
         }
         let mask: RoaringBitmap = (0..vs.len() as u32)
-            .filter(|_| lcg(&mut s) % 3 != 0)
+            .filter(|_| !lcg(&mut s).is_multiple_of(3))
             .collect();
         for &d in &days {
             let day = Day(d);

@@ -737,7 +737,7 @@ impl NrmxLayout {
                     "section `{expected}`: reserved is not zero"
                 )));
             }
-            if e.offset % ALIGN as u64 != 0 {
+            if !e.offset.is_multiple_of(ALIGN as u64) {
                 return Err(corrupt(format!(
                     "section `{expected}` is not 64-byte aligned"
                 )));

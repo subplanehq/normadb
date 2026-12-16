@@ -45,10 +45,10 @@ no unpinned actions or images, no `#[ignore]` on failing tests, no skipped steps
 ## 2. Toolchain & MSRV
 
 - Toolchain pinned in `rust-toolchain.toml` (`1.95.0`, rustfmt + clippy); CI uses the same.
-- Workspace `edition = "2021"`, `rust-version = "1.85"` (CI `msrv` job runs
-  `cargo +1.85.0 check`). Never use stdlib APIs stabilized after 1.85 or
+- Workspace `edition = "2021"`, `rust-version = "1.88"` (CI `msrv` job runs
+  `cargo +1.88.0 check`). Never use stdlib APIs stabilized after 1.88 or
   2024-edition syntax (e.g. let-chains in `if`).
-- Adding a dependency: verify its MSRV is ≤ 1.85, check the `Cargo.lock` diff,
+- Adding a dependency: verify its MSRV is ≤ 1.88, check the `Cargo.lock` diff,
   prefer workspace-declared versions, and pass `just deny`. Several deps are
   pinned deliberately for MSRV; bump them together, never singly.
 - Workflow actions are pinned to commit SHAs and images to `@sha256:` digests.
