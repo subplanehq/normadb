@@ -395,8 +395,12 @@ async fn commit_requires_a_valid_predecessor() {
         .is_none());
     assert_eq!(
         store.commit_manifest(&manifest(1, None)).await.unwrap(),
-        None
+        Some(hashes[0]),
+        "a retried create that finds its own bytes is the commit"
     );
+    let mut other = manifest(1, None);
+    other.writer.id = "another-writer".into();
+    assert_eq!(store.commit_manifest(&other).await.unwrap(), None);
     let mut m2 = manifest(2, Some(hashes[0]));
     m2.writer.epoch = 2;
     assert!(store.commit_manifest(&m2).await.unwrap().is_some());

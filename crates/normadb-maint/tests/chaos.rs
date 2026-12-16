@@ -17,7 +17,7 @@
 //!
 //! 1. a lost `put_if_absent` response on an ingest manifest: neither a lost
 //!    nor a duplicated commit, on an idempotent retry and on a fresh
-//!    committer;
+//!    committer; a retried create that finds its own manifest is the commit;
 //! 2. two committers racing over the same database (in memory with faults,
 //!    and over HTTP S3: the in-process `MockS3Server`, or a live endpoint
 //!    from `NORMADB_S3_ENDPOINT`);
@@ -29,7 +29,8 @@
 //! 7. a failed manifest create after a WAL upload leaves an invisible orphan
 //!    that a retry skips and GC sweeps;
 //! 8. a lost response to a WAL manifest replays the original outcome and
-//!    recovers `changes/` from `wal/<id>.parquet`;
+//!    recovers `changes/` from `wal/<id>.parquet`; a retried create that
+//!    finds its own manifest commits once;
 //! 9. a crash mid WAL flush (segment upload, lost flush manifest) recovers
 //!    idempotently and resurrects nothing;
 //! 10. a single flipped bit in `wal/<id>.parquet` or its `.patch.nrmx` fails
@@ -58,7 +59,7 @@ use normadb_build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
 use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
 use normadb_commit::{
     create_database, estimate_ids, rebuild_wal_delta_patch, CommitOutcome, Committer, GroupOp,
-    IDEMPOTENCY_MISMATCH_RULE,
+    StageOptions, IDEMPOTENCY_MISMATCH_RULE,
 };
 use normadb_maint::{
     check_exact_replay, compact_all, compute_liveness, execute_compaction, execute_wal_flush,
@@ -666,6 +667,23 @@ async fn lost_manifest_response_neither_loses_nor_duplicates_a_commit() {
     let o2 = db.ok(&b2).await;
     assert_eq!(o2.tx, n.checked_next().unwrap());
 
+    let b6 = node_batch("lost", 6);
+    faults.add(
+        Rule::retried_after_loss("retried-ingest", &[Op::PutIfAbsent], "manifests/")
+            .payload("\"kind\":\"ingest\""),
+    );
+    let pinned = StageOptions::default().with_expected_head_tx(o2.tx);
+    let o6 =
+        db.c.stage_build_and_commit_with(&b6.0, &alice(), pinned)
+            .await
+            .unwrap();
+    assert_eq!(faults.fired_with("retried-ingest").len(), 1);
+    assert_eq!(
+        db.head().await.tx,
+        o6.tx,
+        "the create that found its own manifest is the commit"
+    );
+
     let b3 = node_batch("lost", 3);
     faults.add(
         Rule::lost_response("ingest-manifest", &[Op::PutIfAbsent], "manifests/")
@@ -696,7 +714,7 @@ async fn lost_manifest_response_neither_loses_nor_duplicates_a_commit() {
     assert_eq!(e.code(), ErrorCode::NotCommitter);
 
     assert_eq!(assert_contiguous(&store2).await, o4.tx.get());
-    assert_exactly_once(&store2, &[&b0, &b1, &b2, &b3, &b4]).await;
+    assert_exactly_once(&store2, &[&b0, &b1, &b2, &b3, &b4, &b6]).await;
     let engine = QueryEngine::new(Arc::clone(&store2)).with_today(today());
     let uris: Vec<String> = (0..5).map(|i| uri_of("lost", i)).collect();
     let reads = assert_reads(&engine, &uris, None).await;
@@ -1515,6 +1533,7 @@ async fn a_lost_wal_manifest_response_replays_the_outcome_and_recovers_the_chang
     let fired = faults.fired_with("retried-create");
     assert_eq!(fired.len(), 1);
     assert_eq!(fired[0].inner_ok, Some(true));
+    assert!(!o3.idempotent_replay);
     assert_eq!(
         o3.tx, n3,
         "the create that found its own manifest is the commit"

@@ -210,7 +210,9 @@ The committer processes commit requests one at a time.
    receives a patch in the same commit.
 6. **Write** the change log (§9), the view file and the new manifest body.
 7. **Commit**: create `manifests/<H+1>.json` if absent. If the create fails,
-   another writer committed; go to step 1.
+   another writer committed; go to step 1. A create that fails because the
+   key already holds this exact manifest's bytes (a retried request whose
+   first response was lost) is this commit.
 8. Update `_head.json`.
 
 Everything written before step 7 is invisible; if the committer fails

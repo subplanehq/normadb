@@ -415,9 +415,11 @@ impl DatabaseStore {
     /// the committer MUST stop), any other mismatch is `invalid_request`, and
     /// a missing predecessor is `conflict`.
     ///
-    /// Returns `Some(hash)` when this call committed, `None` when another
-    /// writer already holds the number (reload and retry). On success
-    /// `_head.json` is updated best-effort.
+    /// Returns `Some(hash)` when this call committed, also when the create
+    /// finds these exact bytes already stored (a retried create whose first
+    /// response was lost), and `None` when another writer already holds the
+    /// number (reload and retry). On success `_head.json` is updated
+    /// best-effort.
     ///
     /// # Errors
     ///
@@ -455,10 +457,9 @@ impl DatabaseStore {
         let sha = Sha256::digest(&bytes);
         let json_len = bytes.len();
         let path = layout::manifest_path(manifest.tx);
-        if !self
-            .client()
-            .put_if_absent(&path, Bytes::from(bytes))
-            .await?
+        let bytes = Bytes::from(bytes);
+        if !self.client().put_if_absent(&path, bytes.clone()).await?
+            && self.client().get_opt(&path).await?.as_ref() != Some(&bytes)
         {
             return Ok(None);
         }
