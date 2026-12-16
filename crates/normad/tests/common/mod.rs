@@ -454,9 +454,9 @@ pub async fn committed(c: &Client, db: &str, tables: &[(&str, Vec<Value>)]) -> V
     st
 }
 
-/// Two distinct humans (`bob`, `carol`) approve every `(type, id)` target,
-/// which verifies statute versions and negative edges under the legal pack.
-pub async fn approve_all(anon: &Client, db: &str, targets: &[(&str, u64)]) -> Value {
+/// A `/reviews` body approving every `(type, id)` target and applying the
+/// resulting lifecycle changes.
+pub fn approvals(targets: &[(&str, u64)]) -> Value {
     let reviews: Vec<Value> = targets
         .iter()
         .map(|(t, id)| {
@@ -464,7 +464,13 @@ pub async fn approve_all(anon: &Client, db: &str, targets: &[(&str, u64)]) -> Va
                                "note": "checked against the gazette"})
         })
         .collect();
-    let body = serde_json::json!({"reviews": reviews, "apply": true});
+    serde_json::json!({"reviews": reviews, "apply": true})
+}
+
+/// Two distinct humans (`bob`, `carol`) approve every `(type, id)` target,
+/// which verifies statute versions and negative edges under the legal pack.
+pub async fn approve_all(anon: &Client, db: &str, targets: &[(&str, u64)]) -> Value {
+    let body = approvals(targets);
     anon.as_("bob-token")
         .post(&format!("/v1/db/{db}/reviews"), &body)
         .await
