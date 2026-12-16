@@ -20,7 +20,9 @@ only physical erasure removes content that is already logically erased.
 
 `tests/compaction.rs`, `added_vectors.rs`, `gc.rs`, `verify.rs`,
 `pack_migration.rs`, `format_v2.rs`, `tritemporal.rs`. `tests/chaos.rs` runs fault injection,
-against live S3 when `NORMADB_S3_ENDPOINT` is set.
+against live S3 when `NORMADB_S3_ENDPOINT` is set (`just s3-live`), including
+two committers fencing each other through WAL group commit for
+`NORMADB_FENCING_ROUNDS` groups.
 
 `tests/tt.pack.toml` is a copy of the query crate's tritemporal test pack.
 

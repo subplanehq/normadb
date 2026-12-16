@@ -161,8 +161,8 @@ runs in CI and passes; the full-scale criteria are measured on L100 with
 | **G12** | Declarative sync costs O(batch + scope) | ≥ 95 percent of unchanged items emit 0 rows; latency at 1 million and 10 million versions within 15 percent; G12-doc: one 1,000-passage document with 1,024-dimension vectors through `/sync/bulk` in < 10 s on `file://` | `sync_scoped_reconcile` and the gate smoke run: the reconcile's counts match the 95/4/1 mix exactly (every unchanged item counted, none emitting a row), and identical repeats commit nothing; the smoke run's G12-doc document is added once, found by its vector and not committed again; `sync_conformance` checks the plans against hand-built batches |
 | **G13** | Many tenants share one process cheaply | RSS ≤ 2 GiB excluding the shared corpus cache; idle vaults make 0 S3 calls per minute; cold lazy-open p95 ≤ 150 ms; `/metrics` series O(1) in the tenant count | `multitenant_density`: open handles and running committers stay within their caps, evictions occur, no request fails, and no `db` label names a tenant |
 
-CI also runs the S3 suites (`s3_compat`, chaos and dual-committer races)
-against a live MinIO server, and every SDK's end-to-end tests against a real
+CI also runs the S3 suites (`s3_compat`, chaos and dual-committer races,
+including the race through WAL group commit) against a live RustFS server, and every SDK's end-to-end tests against a real
 `normad`.
 
 ### 4.1 Performance goals

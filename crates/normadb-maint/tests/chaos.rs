@@ -20,7 +20,9 @@
 //!    committer; a retried create that finds its own manifest is the commit;
 //! 2. two committers racing over the same database (in memory with faults,
 //!    and over HTTP S3: the in-process `MockS3Server`, or a live endpoint
-//!    from `NORMADB_S3_ENDPOINT`);
+//!    from `NORMADB_S3_ENDPOINT`), also through WAL group commit, where the
+//!    two writers keep fencing each other for `NORMADB_FENCING_ROUNDS`
+//!    groups and only the newest epoch's holder ever commits;
 //! 3. a crash mid segment upload leaves orphan files that GC reclaims;
 //! 4. a crash on the compaction manifest leaves the head untouched; a
 //!    clean re-run and GC recover;
@@ -58,8 +60,8 @@ use normadb_build::segment::load_wal_data;
 use normadb_build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
 use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
 use normadb_commit::{
-    create_database, estimate_ids, rebuild_wal_delta_patch, CommitOutcome, Committer, GroupOp,
-    StageOptions, IDEMPOTENCY_MISMATCH_RULE,
+    create_database, estimate_ids, rebuild_wal_delta_patch, CommitOutcome, Committer,
+    GroupCommitOutcome, GroupOp, StageOptions, IDEMPOTENCY_MISMATCH_RULE,
 };
 use normadb_maint::{
     check_exact_replay, compact_all, compute_liveness, execute_compaction, execute_wal_flush,
@@ -722,8 +724,22 @@ async fn lost_manifest_response_neither_loses_nor_duplicates_a_commit() {
     assert_verified(&store2).await;
 }
 
+const HOLDER_POLL: Duration = Duration::from_millis(10);
+const HOLDER_POLLS: u32 = 300;
+
+async fn await_holder_commit(store: &DatabaseStore) {
+    let seen = store.find_head_tx(None).await.unwrap();
+    for _ in 0..HOLDER_POLLS {
+        tokio::time::sleep(HOLDER_POLL).await;
+        if store.find_head_tx(None).await.unwrap() > seen {
+            return;
+        }
+    }
+}
+
 /// One writer process: commits `batches` in order, taking the committer
-/// role back (`Committer::start`) whenever it is fenced, and retrying
+/// role back (`Committer::start`) once the writer that fenced it has
+/// committed, and retrying
 /// conflicts and transient store failures. Returns each batch's outcome.
 async fn racer(
     store: Arc<DatabaseStore>,
@@ -735,7 +751,6 @@ async fn racer(
     barrier.wait().await;
     let mut committer: Option<Committer> = None;
     let mut out = Vec::new();
-    let mut fenced = 0u64;
     for b in batches {
         let mut attempts = 0;
         loop {
@@ -759,9 +774,7 @@ async fn racer(
                     break;
                 }
                 Err(e) if e.code() == ErrorCode::NotCommitter => {
-                    fenced += 1;
-                    let ms = (3 + 5 * slot) * fenced.min(6);
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    await_holder_commit(&store).await;
                 }
                 Err(e) if matches!(e.code(), ErrorCode::Conflict | ErrorCode::Unavailable) => {
                     committer = Some(c);
@@ -966,6 +979,200 @@ async fn dual_committers_race_over_http_s3() {
     let t = s3_target("race").await;
     let db = db_over(t.client.clone(), LEGAL).await;
     Box::pin(race_and_check(&db, "race-s3")).await;
+}
+
+const FENCING_ROUNDS_ENV: &str = "NORMADB_FENCING_ROUNDS";
+const DEFAULT_WAL_FENCING_ROUNDS: usize = 12;
+const WAL_GROUP_SIZE: usize = 2;
+
+fn wal_fencing_rounds() -> usize {
+    std::env::var(FENCING_ROUNDS_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n >= 2)
+        .unwrap_or(DEFAULT_WAL_FENCING_ROUNDS)
+}
+
+async fn wal_group_racer(
+    store: Arc<DatabaseStore>,
+    name: &'static str,
+    slot: u64,
+    groups: Vec<Vec<GroupOp>>,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> (Vec<GroupCommitOutcome>, u64) {
+    barrier.wait().await;
+    let mut committer: Option<Committer> = None;
+    let mut out = Vec::new();
+    let mut fenced = 0u64;
+    for ops in groups {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(attempts < 500, "{name}: group never committed");
+            let c = match committer.take() {
+                Some(c) if !c.is_fenced() => c,
+                _ => match Committer::start(Arc::clone(&store), name).await {
+                    Ok(c) => c,
+                    Err(e) if matches!(e.code(), ErrorCode::Conflict | ErrorCode::Unavailable) => {
+                        tokio::time::sleep(Duration::from_millis(2 + slot)).await;
+                        continue;
+                    }
+                    Err(e) => panic!("{name}: start failed: {e:?}"),
+                },
+            };
+            let results = c.commit_wal_group(&ops).await;
+            let Some(e) = results.iter().find_map(|r| r.as_ref().err()) else {
+                out.extend(results.into_iter().map(Result::unwrap));
+                committer = Some(c);
+                break;
+            };
+            match e.code() {
+                ErrorCode::NotCommitter => {
+                    assert!(c.is_fenced(), "{name}: not_committer without fencing");
+                    fenced += 1;
+                    await_holder_commit(&store).await;
+                }
+                ErrorCode::Conflict | ErrorCode::Unavailable => {
+                    committer = Some(c);
+                    tokio::time::sleep(Duration::from_millis(1 + slot)).await;
+                }
+                _ => panic!("{name}: group commit failed: {e:?}"),
+            }
+        }
+    }
+    (out, fenced)
+}
+
+fn wal_groups(batches: &[B], order: impl Iterator<Item = usize>) -> Vec<Vec<GroupOp>> {
+    let groups: Vec<Vec<GroupOp>> = batches
+        .chunks(WAL_GROUP_SIZE)
+        .map(|g| g.iter().map(wal_op).collect())
+        .collect();
+    order.map(|i| groups[i].clone()).collect()
+}
+
+async fn assert_only_the_epoch_holder_commits(
+    store: &DatabaseStore,
+    head: u64,
+) -> BTreeSet<String> {
+    let mut holder: Option<(u64, String)> = None;
+    let mut holders = BTreeSet::new();
+    for t in 1..=head {
+        let (m, _) = store.read_manifest_arc(Tx::new(t).unwrap()).await.unwrap();
+        if m.kind == normadb_types::CommitKind::Epoch {
+            if let Some((epoch, _)) = &holder {
+                assert!(m.writer.epoch > *epoch, "tx {t}: epoch did not increase");
+            }
+            holders.insert(m.writer.id.clone());
+            holder = Some((m.writer.epoch, m.writer.id.clone()));
+        } else if let Some((epoch, id)) = &holder {
+            assert_eq!(
+                (m.writer.epoch, &m.writer.id),
+                (*epoch, id),
+                "tx {t} was committed by a fenced writer"
+            );
+        }
+    }
+    holders
+}
+
+async fn wal_group_race_and_check(db: &Db, tag: &str) {
+    let rounds = wal_fencing_rounds();
+    let hard_max = db.head().await.settings.wal.hard_max_entries;
+    assert!(
+        rounds < usize::try_from(hard_max).unwrap(),
+        "{FENCING_ROUNDS_ENV}={rounds} must stay below the WAL hard limit {hard_max}"
+    );
+    let batches: Vec<B> = (0..rounds * WAL_GROUP_SIZE)
+        .map(|i| node_batch(tag, i))
+        .collect();
+    let fwd = wal_groups(&batches, 0..rounds);
+    let rev = wal_groups(&batches, (0..rounds).rev());
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (s1, s2) = (fresh_store(db), fresh_store(db));
+    let spawn = |store, name, slot, groups, barrier| {
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(wal_group_racer(store, name, slot, groups, barrier))
+        })
+    };
+    let a = spawn(s1, "wal-racer-a", 0, fwd, Arc::clone(&barrier));
+    let b = spawn(s2, "wal-racer-b", 1, rev, barrier);
+    let ((ra, fenced_a), (rb, fenced_b)) =
+        tokio::task::spawn_blocking(move || (a.join().unwrap(), b.join().unwrap()))
+            .await
+            .unwrap();
+    assert_eq!(ra.len(), batches.len());
+    assert_eq!(rb.len(), batches.len());
+    assert!(fenced_a + fenced_b >= 1, "no committer was ever fenced");
+
+    let by_a: BTreeMap<&str, &GroupCommitOutcome> =
+        ra.iter().map(|o| (o.batch_id.as_str(), o)).collect();
+    for ob in &rb {
+        let oa = by_a[ob.batch_id.as_str()];
+        assert_eq!(oa.tx, ob.tx, "batch {}", ob.batch_id);
+        assert_eq!(
+            oa.manifest_sha256, ob.manifest_sha256,
+            "batch {}",
+            ob.batch_id
+        );
+        assert_eq!(oa.wal_id, ob.wal_id, "batch {}", ob.batch_id);
+    }
+
+    let store = fresh_store(db);
+    let head = assert_contiguous(&store).await;
+    let holders = assert_only_the_epoch_holder_commits(&store, head).await;
+    tracing::info!(
+        tag,
+        head,
+        fenced_a,
+        fenced_b,
+        ?holders,
+        "wal group race finished"
+    );
+    assert!(holders.contains("wal-racer-a") && holders.contains("wal-racer-b"));
+    let refs: Vec<&B> = batches.iter().collect();
+    assert_exactly_once(&store, &refs).await;
+    let commits = batch_commits(&store).await;
+    let distinct: BTreeSet<u64> = batches
+        .iter()
+        .map(|b| commits[b.id().as_str()][0])
+        .collect();
+    assert_eq!(distinct.len(), rounds, "one commit per group");
+    let (pre, _) = store.read_head(None).await.unwrap();
+    assert_eq!(pre.wal.len(), rounds);
+
+    let engine = QueryEngine::new(Arc::clone(&store)).with_today(today());
+    let uris: Vec<String> = (0..batches.len()).map(|i| uri_of(tag, i)).collect();
+    let before = assert_reads(&engine, &uris, None).await;
+    for (u, v) in &before {
+        let i: usize = u.rsplit('/').next().unwrap().parse().unwrap();
+        let o = by_a[batches[i].id().as_str()];
+        assert_eq!(*v, o.assigned.versions[&format!("v{i}")].get(), "{u}");
+    }
+    assert_verified(&store).await;
+
+    let c = Committer::start(Arc::clone(&store), "maint").await.unwrap();
+    let pre = store.read_head(None).await.unwrap().0;
+    let plan = select_wal_flush_plan(&pre, WalFlushTrigger::Force, TimestampUs::now()).unwrap();
+    assert_eq!(plan.entries.len(), rounds);
+    Box::pin(execute_wal_flush(&c, &plan)).await.unwrap();
+    let post = store.read_head(None).await.unwrap().0;
+    assert!(post.wal.is_empty());
+    let engine = QueryEngine::new(fresh_store(db)).with_today(today());
+    assert_eq!(assert_reads(&engine, &uris, None).await, before);
+    assert_verified(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dual_committers_fence_each_other_during_wal_group_commit_over_http_s3() {
+    let t = s3_target("wal-race").await;
+    let db = db_over(t.client.clone(), LEGAL).await;
+    Box::pin(wal_group_race_and_check(&db, "wal-race-s3")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
