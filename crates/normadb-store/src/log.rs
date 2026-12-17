@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -34,6 +34,8 @@ use crate::records::{
     HeadHint, ReaderLease, StoredLease, ViewDocument, MARKER_FORMAT,
 };
 
+mod commits;
+
 const CHAIN_CAPACITY_HINT: usize = 4096;
 /// Concurrent manifest reads during chain verification.
 const CHAIN_READ_CONCURRENCY: usize = 16;
@@ -49,6 +51,7 @@ struct Inner {
     db_id: OnceLock<DbId>,
     packs: RwLock<BTreeMap<Sha256, Arc<DomainPack>>>,
     published_head: Arc<AtomicU64>,
+    hint_tx: AtomicU64,
 }
 
 /// One database in an object store. Cheap to clone.
@@ -89,6 +92,7 @@ impl DatabaseStore {
                 db_id: OnceLock::new(),
                 packs: RwLock::new(BTreeMap::new()),
                 published_head: Arc::new(AtomicU64::new(0)),
+                hint_tx: AtomicU64::new(0),
             }),
         }
     }
@@ -107,6 +111,7 @@ impl DatabaseStore {
                 db_id: shared.db_id.clone(),
                 packs: RwLock::new(shared.packs.read().clone()),
                 published_head: Arc::clone(&shared.published_head),
+                hint_tx: AtomicU64::new(shared.hint_tx.load(Ordering::Relaxed)),
             },
         };
         Self {
@@ -209,13 +214,24 @@ impl DatabaseStore {
     ///
     /// Store errors from reading or writing the hint.
     pub async fn write_head_hint(&self, tx: Tx) -> Result<()> {
-        if self.read_head_hint().await?.is_some_and(|h| h >= tx) {
+        let last = self.inner.hint_tx.load(Ordering::Relaxed);
+        if last >= tx.get() {
             return Ok(());
+        }
+        if last == 0 || last.saturating_add(1) != tx.get() {
+            if let Some(h) = self.read_head_hint().await? {
+                if h >= tx {
+                    self.inner.hint_tx.fetch_max(h.get(), Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
         }
         let bytes = Bytes::from(to_record_bytes(&HeadHint { tx })?);
         self.client()
             .put_overwrite_best_effort(layout::HEAD, bytes)
-            .await
+            .await?;
+        self.inner.hint_tx.fetch_max(tx.get(), Ordering::Relaxed);
+        Ok(())
     }
 
     /// Reads manifest `tx` and its hash, shared. Checks that `tx` matches
@@ -376,70 +392,6 @@ impl DatabaseStore {
             prev = Some((m, h));
         }
         Ok(out)
-    }
-
-    /// Commits `manifest`: create-if-absent of `manifests/<tx>.json` with its
-    /// canonical bytes (spec 03 §7 step 7).
-    ///
-    /// Before writing, the manifest is checked against its predecessor; a
-    /// writer epoch below the predecessor's is `not_committer` (spec 03 §12:
-    /// the committer MUST stop), any other mismatch is `invalid_request`, and
-    /// a missing predecessor is `conflict`.
-    ///
-    /// Returns `Some(hash)` when this call committed, also when the create
-    /// finds these exact bytes already stored (a retried create whose first
-    /// response was lost), and `None` when another writer already holds the
-    /// number (reload and retry). On success `_head.json` is updated
-    /// best-effort.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` for an invalid manifest or successor, `not_committer`
-    /// when fenced by a later writer epoch, `conflict` when the predecessor is
-    /// not committed, and store errors.
-    pub async fn commit_manifest(&self, manifest: &Manifest) -> Result<Option<Sha256>> {
-        manifest
-            .validate_self()
-            .map_err(|e| NormaError::invalid_request(e.message().to_owned()))?;
-        if let Some(prev_tx) = manifest.tx.get().checked_sub(1).and_then(Tx::new) {
-            let (prev, ph) = match self.read_manifest_arc(prev_tx).await {
-                Err(e) if e.code() == ErrorCode::NotFound => {
-                    return Err(conflict(format!(
-                        "cannot commit {}: predecessor {prev_tx} is not committed",
-                        manifest.tx
-                    )))
-                }
-                r => r?,
-            };
-            if manifest.writer.epoch < prev.writer.epoch {
-                return Err(NormaError::new(
-                    ErrorCode::NotCommitter,
-                    format!(
-                        "writer epoch {} is fenced by epoch {} at tx {prev_tx}",
-                        manifest.writer.epoch, prev.writer.epoch
-                    ),
-                ));
-            }
-            manifest
-                .validate_successor(&prev, ph)
-                .map_err(|e| NormaError::invalid_request(e.message().to_owned()))?;
-        }
-        let bytes = manifest.to_canonical_bytes()?;
-        let sha = Sha256::digest(&bytes);
-        let json_len = bytes.len();
-        let path = layout::manifest_path(manifest.tx);
-        let bytes = Bytes::from(bytes);
-        if !self.client().put_if_absent(&path, bytes.clone()).await?
-            && self.client().get_opt(&path).await?.as_ref() != Some(&bytes)
-        {
-            return Ok(None);
-        }
-        self.cache_manifest(Arc::new(manifest.clone()), sha, json_len);
-        self.publish_head(manifest.tx);
-        if let Err(e) = self.write_head_hint(manifest.tx).await {
-            warn!(tx = %manifest.tx, error = %e, "head hint update failed (commit is durable)");
-        }
-        Ok(Some(sha))
     }
 
     /// The greatest `tx` with `committed_at <= ts` (spec 01 §5.3), by binary

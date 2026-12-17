@@ -228,12 +228,6 @@ pub(crate) fn version_void(snap: &dyn SnapshotView, id: VersionId) -> bool {
     snap.version_content(id).is_some_and(|r| r.void)
 }
 
-/// Whether `note` is a non-empty correction note (spec 01 §5.9): present
-/// and not blank.
-pub(crate) fn has_correction(note: Option<&str>) -> bool {
-    note.is_some_and(|n| !n.trim().is_empty())
-}
-
 /// The `(edge kind, direction)` pairs an [`Adjacency`] indexes by node.
 ///
 /// Pack invariants and commit triggers read node adjacency only for the
@@ -242,6 +236,9 @@ pub(crate) fn has_correction(note: Option<&str>) -> bool {
 /// `edge_valid_within` both ways) and always filter by kind, so an
 /// adjacency restricted to those pairs answers every rule
 /// exactly. Mention adjacency (re-indexing, retargeting) is always full.
+mod seal;
+pub(crate) use seal::has_correction;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdjacencySpec {
     every_kind: bool,

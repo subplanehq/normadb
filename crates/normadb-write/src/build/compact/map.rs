@@ -20,6 +20,10 @@ use super::spill::{
     get_len, put_len, take_byte, ChunkRef, ChunkSpillStore, SpillHandle, SpillStats,
 };
 
+mod delta;
+
+use delta::{merge_delta, Delta};
+
 /// Rows per chunk: a dense ID `id` lives in chunk `id >> 16` at offset
 /// `id & 0xffff`; a run of sorted keys holds at most this many entries.
 pub const CHUNK_ROWS: usize = 1 << CHUNK_SHIFT;
@@ -36,6 +40,21 @@ const PATCH_MIN: usize = 64;
 const PATCH_FRACTION: usize = 16;
 
 type EncodedPatch<K> = BTreeMap<K, Option<Box<[u8]>>>;
+
+#[derive(Clone, Debug)]
+struct Patch<K> {
+    map: EncodedPatch<K>,
+    counts: BTreeMap<usize, u32>,
+}
+
+impl<K> Default for Patch<K> {
+    fn default() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+}
 
 /// One immutable chunk of encoded entries.
 ///
@@ -618,8 +637,8 @@ impl<K: KeyCodec> Base<K> {
 /// Equality and `Debug` follow the logical content.
 pub struct CompactMap<K, V> {
     base: Base<K>,
-    patch: Arc<EncodedPatch<K>>,
-    delta: BTreeMap<K, Option<V>>,
+    patch: Arc<Patch<K>>,
+    delta: Delta<K, V>,
     pool: Arc<SymbolTable>,
 }
 
@@ -627,8 +646,8 @@ impl<K: KeyCodec, V> Default for CompactMap<K, V> {
     fn default() -> Self {
         Self {
             base: Base::new(),
-            patch: Arc::new(BTreeMap::new()),
-            delta: BTreeMap::new(),
+            patch: Arc::new(Patch::default()),
+            delta: Delta::empty(),
             pool: Arc::new(SymbolTable::default()),
         }
     }
@@ -684,10 +703,25 @@ fn merge<'a, K: Ord + Clone + 'a, A: 'a, B: 'a>(
     })
 }
 
+fn base_value_in<K, V, Q>(base: &Base<K>, patch: &Patch<K>, pool: &SymbolTable, q: &Q) -> Option<V>
+where
+    K: KeyCodec + Borrow<Q>,
+    V: Codec + Clone,
+    Q: Probe + ?Sized,
+{
+    match patch.map.get(q) {
+        Some(slot) => decode_value(slot.as_deref()?, pool),
+        None => base
+            .with_value(q, |bytes| decode_value(bytes, pool))
+            .flatten(),
+    }
+}
+
 impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     fn base_entries(&self) -> impl Iterator<Item = (Cow<'_, K>, Val<'_>)> + '_ {
         let patch = self
             .patch
+            .map
             .iter()
             .map(|(k, v)| (Cow::Borrowed(k), v.as_deref()));
         merge(self.base.entries(), patch).map(|(k, p)| match p {
@@ -700,7 +734,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        match self.patch.get(q) {
+        match self.patch.map.get(q) {
             Some(slot) => slot.is_some(),
             None => self.base.contains(q),
         }
@@ -710,99 +744,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        match self.patch.get(q) {
-            Some(slot) => decode_value(slot.as_deref()?, &self.pool),
-            None => self
-                .base
-                .with_value(q, |bytes| decode_value(bytes, &self.pool))
-                .flatten(),
-        }
-    }
-
-    /// The value of `key`.
-    #[must_use]
-    pub fn get<Q: Probe + ?Sized>(&self, key: &Q) -> Option<Cow<'_, V>>
-    where
-        K: Borrow<Q>,
-    {
-        match self.delta.get(key) {
-            Some(slot) => slot.as_ref().map(Cow::Borrowed),
-            None => self.base_value(key).map(Cow::Owned),
-        }
-    }
-
-    /// Whether `key` has a value.
-    #[must_use]
-    pub fn contains_key<Q: Probe + ?Sized>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-    {
-        match self.delta.get(key) {
-            Some(slot) => slot.is_some(),
-            None => self.base_contains(key),
-        }
-    }
-
-    /// The value of `key`, writable (moved into the delta).
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V>
-    where
-        K: Probe,
-    {
-        if !self.delta.contains_key(key) {
-            let v = self.base_value(key)?;
-            self.delta.insert(key.clone(), Some(v));
-        }
-        self.delta.get_mut(key).and_then(Option::as_mut)
-    }
-
-    /// The value of `key`, inserting the default first when absent.
-    pub fn get_or_default(&mut self, key: K) -> &mut V
-    where
-        K: Probe,
-        V: Default,
-    {
-        let current = match self.delta.get(&key) {
-            Some(Some(_)) => None,
-            Some(None) => Some(V::default()),
-            None => Some(self.base_value(&key).unwrap_or_default()),
-        };
-        let slot = self.delta.entry(key).or_insert(None);
-        if let Some(v) = current {
-            *slot = Some(v);
-        }
-        slot.get_or_insert_with(V::default)
-    }
-
-    /// Sets `key` to `value`; returns the previous value.
-    pub fn insert(&mut self, key: K, value: V) -> Option<V>
-    where
-        K: Probe,
-    {
-        let base = if self.delta.contains_key(&key) {
-            None
-        } else {
-            self.base_value(&key)
-        };
-        match self.delta.insert(key, Some(value)) {
-            Some(old) => old,
-            None => base,
-        }
-    }
-
-    /// Removes `key`; returns its value.
-    pub fn remove(&mut self, key: &K) -> Option<V>
-    where
-        K: Probe,
-    {
-        let in_base = self.base_contains(key);
-        let old = match self.delta.remove(key) {
-            Some(old) => old,
-            None => self.base_value(key),
-        };
-        if in_base {
-            self.delta.insert(key.clone(), None);
-        }
-        old
+        base_value_in(&self.base, &self.patch, &self.pool, q)
     }
 
     /// Removes every entry.
@@ -813,10 +755,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     /// Every entry, in key order.
     #[must_use]
     pub fn iter(&self) -> Entries<'_, K, V> {
-        let delta = self
-            .delta
-            .iter()
-            .map(|(k, v)| (Cow::Borrowed(k), v.as_ref()));
+        let delta = merge_delta(self.delta.base.iter(), self.delta.overlay.iter());
         let pool = &*self.pool;
         Box::new(
             merge(self.base_entries(), delta).filter_map(move |(k, p)| match p {
@@ -834,16 +773,21 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
         let bounds = (Bound::Included(from), Bound::Unbounded);
         let patch = self
             .patch
+            .map
             .range::<K, _>(bounds)
             .map(|(k, v)| (Cow::Borrowed(k), v.as_deref()));
         let base = merge(self.base.entries_from(from), patch).map(|(k, p)| match p {
             Pick::Base(v) => (k, v),
             Pick::Over(v) => (k, Val::Borrowed(v)),
         });
-        let delta = self
-            .delta
-            .range::<K, _>(bounds)
-            .map(|(k, v)| (Cow::Borrowed(k), v.as_ref()));
+        let delta = merge_delta(
+            self.delta
+                .base
+                .range::<K, _>((Bound::Included(from), Bound::Unbounded)),
+            self.delta
+                .overlay
+                .range::<K, _>((Bound::Included(from), Bound::Unbounded)),
+        );
         let pool = &*self.pool;
         Box::new(merge(base, delta).filter_map(move |(k, p)| match p {
             Pick::Base(val) => decode_value(val.bytes(), pool).map(|v| (k, Cow::Owned(v))),
@@ -854,33 +798,30 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     /// Every key, in order.
     #[must_use]
     pub fn keys(&self) -> Box<dyn Iterator<Item = Cow<'_, K>> + '_> {
-        let delta = self
-            .delta
-            .iter()
-            .map(|(k, v)| (Cow::Borrowed(k), v.as_ref()));
+        let delta = merge_delta(self.delta.base.iter(), self.delta.overlay.iter());
         Box::new(merge(self.base_entries(), delta).map(|(k, _)| k))
     }
 
     /// The number of owned entries in the delta.
     #[must_use]
     pub fn delta_len(&self) -> usize {
-        self.delta.len()
+        self.delta_len_total()
     }
 
     /// The number of encoded entries waiting in the patch.
     #[must_use]
     pub fn patch_len(&self) -> usize {
-        self.patch.len()
+        self.patch.map.len()
     }
 
     /// Encodes the delta into the patch, then rebuilds every chunk whose
     /// pending patch entries reach `max(64, rows / 16)` (and every chunk
     /// that does not exist yet). Never changes what the map reads.
     pub fn fold(&mut self) {
-        if self.delta.is_empty() {
+        if self.delta_is_empty() {
             return;
         }
-        let delta = std::mem::take(&mut self.delta);
+        let delta = self.take_delta_flat();
         let touched: BTreeSet<usize> = delta.keys().filter_map(|k| self.base.chunk_of(k)).collect();
         let pool = Arc::make_mut(&mut self.pool);
         let mut encoded: Vec<(K, Option<Box<[u8]>>)> = Vec::with_capacity(delta.len());
@@ -889,17 +830,35 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             encoded.push((k, bytes));
         }
         let in_base = self.base.contains_each(encoded.iter().map(|(k, _)| k));
-        let patch = Arc::make_mut(&mut self.patch);
         for ((k, v), base_has) in encoded.into_iter().zip(in_base) {
+            let chunk = self.base.chunk_of(&k);
+            let patch = Arc::make_mut(&mut self.patch);
             match v {
                 Some(b) => {
-                    patch.insert(k, Some(b));
+                    if patch.map.insert(k, Some(b)).is_none() {
+                        if let Some(c) = chunk {
+                            *patch.counts.entry(c).or_insert(0) += 1;
+                        }
+                    }
                 }
                 None if base_has => {
-                    patch.insert(k, None);
+                    if patch.map.insert(k, None).is_none() {
+                        if let Some(c) = chunk {
+                            *patch.counts.entry(c).or_insert(0) += 1;
+                        }
+                    }
                 }
                 None => {
-                    patch.remove(&k);
+                    if patch.map.remove(&k).is_some() {
+                        if let Some(c) = chunk {
+                            if let Some(n) = patch.counts.get_mut(&c) {
+                                *n = n.saturating_sub(1);
+                                if *n == 0 {
+                                    patch.counts.remove(&c);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -910,7 +869,8 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     /// symbol table and fewer than `cap` entries are pending.
     pub fn fold_if_unshared(&mut self, cap: usize) {
         let shared = Arc::strong_count(&self.patch) > 1 || Arc::strong_count(&self.pool) > 1;
-        if !self.delta.is_empty() && (!shared || self.delta.len() >= cap) {
+        let len = self.delta_len_total();
+        if len > 0 && (!shared || len >= cap) {
             self.fold();
         }
     }
@@ -920,7 +880,8 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             .into_iter()
             .filter(|c| {
                 let rows = self.base.chunk_len(*c);
-                let pending = self.patch.range(self.base.chunk_bounds(*c)).count();
+                let pending = usize::try_from(self.patch.counts.get(c).copied().unwrap_or(0))
+                    .unwrap_or(usize::MAX);
                 pending > 0 && (rows == 0 || pending >= PATCH_MIN.max(rows / PATCH_FRACTION))
             })
             .collect();
@@ -931,18 +892,33 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             Base::Dense(_) => self.rebuild_dense(&due),
             Base::Sorted { .. } => self.rebuild_sorted(&due),
         }
+        self.recount_patch();
+    }
+
+    fn recount_patch(&mut self) {
+        let mut counts: BTreeMap<usize, u32> = BTreeMap::new();
+        for k in self.patch.map.keys() {
+            if let Some(c) = self.base.chunk_of(k) {
+                *counts.entry(c).or_insert(0) += 1;
+            }
+        }
+        Arc::make_mut(&mut self.patch).counts = counts;
     }
 
     fn take_patch_of(&mut self, chunk: usize) -> Vec<(K, Option<Box<[u8]>>)> {
         let keys: Vec<K> = self
             .patch
+            .map
             .range(self.base.chunk_bounds(chunk))
             .map(|(k, _)| k.clone())
             .collect();
         let patch = Arc::make_mut(&mut self.patch);
-        keys.into_iter()
-            .filter_map(|k| patch.remove(&k).map(|v| (k, v)))
-            .collect()
+        let taken: Vec<(K, Option<Box<[u8]>>)> = keys
+            .into_iter()
+            .filter_map(|k| patch.map.remove(&k).map(|v| (k, v)))
+            .collect();
+        patch.counts.remove(&chunk);
+        taken
     }
 
     fn rebuild_dense(&mut self, due: &[usize]) {
@@ -1042,18 +1018,21 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
         K: HeapSize,
         V: HeapSize,
     {
-        let patch = btree_bytes::<K, Option<Box<[u8]>>>(self.patch.len())
+        let patch = btree_bytes::<K, Option<Box<[u8]>>>(self.patch.map.len())
             + self
                 .patch
+                .map
                 .iter()
                 .map(|(k, v)| k.heap_size() + v.as_ref().map_or(0, |b| alloc_bytes(b.len())))
                 .sum::<usize>();
-        let delta = btree_bytes::<K, Option<V>>(self.delta.len())
+        let delta = btree_bytes::<K, Option<V>>(self.delta.overlay.len())
             + self
                 .delta
+                .overlay
                 .iter()
                 .map(|(k, v)| k.heap_size() + v.heap_size())
-                .sum::<usize>();
+                .sum::<usize>()
+            + btree_bytes::<K, Option<V>>(self.delta.base.len());
         self.base.heap_bytes() + patch + delta + self.pool.heap_bytes()
     }
 }
@@ -1098,7 +1077,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     }
 
     pub(super) fn write_image(&self, out: &mut Vec<u8>) -> normadb_types::Result<()> {
-        if !self.delta.is_empty() {
+        if !self.delta_is_empty() {
             return Err(NormaError::invalid_request(
                 "a map with a pending delta has no spill image",
             ));
@@ -1108,9 +1087,9 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
         for symbol in self.pool.symbols() {
             put_raw(out, symbol.as_bytes());
         }
-        put_len(out, self.patch.len());
+        put_len(out, self.patch.map.len());
         let mut key = Vec::new();
-        for (k, v) in &*self.patch {
+        for (k, v) in &self.patch.map {
             key.clear();
             k.encode_key(&mut key);
             put_raw(out, &key);
@@ -1195,10 +1174,16 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             }
             Base::Sorted { runs, firsts }
         };
+        let mut counts: BTreeMap<usize, u32> = BTreeMap::new();
+        for k in patch.keys() {
+            if let Some(c) = base.chunk_of(k) {
+                *counts.entry(c).or_insert(0) += 1;
+            }
+        }
         Some(Self {
             base,
-            patch: Arc::new(patch),
-            delta: BTreeMap::new(),
+            patch: Arc::new(Patch { map: patch, counts }),
+            delta: Delta::empty(),
             pool: Arc::new(pool),
         })
     }
@@ -1217,79 +1202,4 @@ impl<K: KeyCodec, V: Codec + Clone + PartialEq> PartialEq for CompactMap<K, V> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use normadb_types::{SegmentId, VersionId};
-
-    use super::*;
-
-    fn vid(n: u64) -> VersionId {
-        VersionId::new(n).unwrap()
-    }
-
-    fn check<K, V>(map: &CompactMap<K, V>, want: &BTreeMap<K, V>)
-    where
-        K: KeyCodec + Probe + fmt::Debug,
-        V: Codec + Clone + PartialEq + fmt::Debug,
-    {
-        let got: Vec<(K, V)> = map
-            .iter()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let exp: Vec<(K, V)> = want.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        assert_eq!(got, exp);
-        for (k, v) in want {
-            assert_eq!(map.get(k).as_deref(), Some(v));
-        }
-    }
-
-    #[test]
-    fn dense_maps_follow_a_btreemap_across_folds() {
-        let mut map: CompactMap<VersionId, BTreeSet<VersionId>> = CompactMap::default();
-        let mut want: BTreeMap<VersionId, BTreeSet<VersionId>> = BTreeMap::new();
-        let mut x = 7u64;
-        for round in 0..40u64 {
-            for _ in 0..500 {
-                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let id = vid(1 + (x >> 33) % 200_000);
-                if x.is_multiple_of(7) {
-                    assert_eq!(map.remove(&id), want.remove(&id));
-                } else {
-                    map.get_or_default(id).insert(vid(round + 1));
-                    want.entry(id).or_default().insert(vid(round + 1));
-                }
-            }
-            let shared = map.clone();
-            map.fold();
-            assert_eq!(map.delta_len(), 0);
-            check(&map, &want);
-            assert_eq!(shared, map);
-        }
-    }
-
-    #[test]
-    fn sorted_maps_split_runs_and_survive_removals() {
-        let mut map: CompactMap<SegmentId, BTreeSet<VersionId>> = CompactMap::default();
-        let mut want = BTreeMap::new();
-        for i in 1..=(3 * CHUNK_ROWS as u64) {
-            let s = SegmentId::new(i * 3).unwrap();
-            let set = BTreeSet::from([vid(i)]);
-            map.insert(s, set.clone());
-            want.insert(s, set);
-            if i % 50_000 == 0 {
-                map.fold();
-            }
-        }
-        map.fold();
-        check(&map, &want);
-        for i in (1..=(3 * CHUNK_ROWS as u64)).step_by(3) {
-            let s = SegmentId::new(i * 3).unwrap();
-            map.remove(&s);
-            want.remove(&s);
-        }
-        map.fold();
-        check(&map, &want);
-        assert!(map.get(&SegmentId::new(4).unwrap()).is_none());
-    }
-}
+mod tests;

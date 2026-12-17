@@ -15,6 +15,15 @@ use rayon::prelude::*;
 use crate::build::analyzers::PackAnalyzers;
 use crate::build::resolution::SupersessionPolicy;
 
+#[cfg(test)]
+static SIDECAR_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Count of sidecar encoding jobs run in this test binary.
+#[cfg(test)]
+pub(crate) fn sidecar_jobs_run() -> usize {
+    SIDECAR_JOBS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 use super::data::corrupt;
 use super::jobs::{run_job, Job, Shared};
 use super::{SegmentData, SidecarBuildContext};
@@ -269,7 +278,11 @@ fn build_sidecar_files(
 
     let built: Vec<(String, SidecarFile, Option<LexicalFieldStats>)> = jobs
         .par_iter()
-        .map(|j| run_job(j, &shared))
+        .map(|j| {
+            #[cfg(test)]
+            SIDECAR_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            run_job(j, &shared)
+        })
         .collect::<Result<_>>()?;
 
     let mut out = StreamedSidecars {
@@ -294,6 +307,16 @@ fn build_sidecar_files(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn wal_entry_metadata(
+    analyzers: &PackAnalyzers,
+    data: &SegmentData,
+    ctx: &SidecarBuildContext,
+) -> Result<(SegmentZoneMap, BTreeMap<String, LexicalFieldStats>)> {
+    let zone = zone_map(data, ctx);
+    let lexical = super::jobs::lexical_stats_only(analyzers, data)?;
+    Ok((zone, lexical))
 }
 
 fn zone_map(data: &SegmentData, ctx: &SidecarBuildContext) -> SegmentZoneMap {

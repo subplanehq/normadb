@@ -5,8 +5,9 @@ use crate::build::segment::load_wal_data;
 use crate::build::{SegmentData, SnapshotView};
 use bytes::Bytes;
 use normadb_canonical::{rows_to_batch, CanonicalFormat, ChangeRow, FileWriteMeta, ParquetFormat};
+use normadb_store::records::to_record_bytes;
 use normadb_store::{layout, DatabaseStore, Manifest, ViewDocument};
-use normadb_types::{jcs, DbId, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
+use normadb_types::{DbId, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -437,6 +438,41 @@ pub(crate) async fn put_change_log_best_effort(
         .await
 }
 
+/// The canonical bytes of the view of `manifest` (hash `sha`).
+///
+/// # Errors
+///
+/// As [`jcs::to_jcs_bytes`].
+pub(crate) fn encode_view_bytes(manifest: &Manifest, sha: Sha256) -> Result<Bytes> {
+    let view = ViewDocument::from_manifest(manifest, sha);
+    Ok(Bytes::from(to_record_bytes(&view)?))
+}
+
+/// Writes already encoded `views/<tx>.json` best-effort: create-if-absent,
+/// overwriting a damaged or conflicting file left by a loser.
+///
+/// # Errors
+///
+/// Store errors.
+pub(crate) async fn put_view_bytes(store: &DatabaseStore, tx: Tx, bytes: Bytes) -> Result<()> {
+    let path = layout::view_path(tx);
+    let sha256 = Sha256::digest(&bytes);
+    if !store
+        .client()
+        .put_if_absent_best_effort(&path, bytes.clone())
+        .await?
+    {
+        let existing = store.client().get(&path).await?;
+        if Sha256::digest(&existing) != sha256 {
+            store
+                .client()
+                .put_overwrite_best_effort(&path, bytes)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes `views/<tx>.json` for a committed manifest. Called only after the
 /// manifest create succeeded, so a loser never blocks a winner; a stale
 /// view left by a loser is replaced.
@@ -445,17 +481,8 @@ pub(crate) async fn write_view(
     manifest: &Manifest,
     sha: Sha256,
 ) -> Result<()> {
-    let view = ViewDocument::from_manifest(manifest, sha);
-    match store.write_view(&view).await {
-        Err(e) if e.code() == ErrorCode::Conflict => {
-            let bytes = Bytes::from(jcs::to_jcs_bytes(&view)?);
-            store
-                .client()
-                .put_overwrite_best_effort(&layout::view_path(manifest.tx), bytes)
-                .await
-        }
-        r => r,
-    }
+    let bytes = encode_view_bytes(manifest, sha)?;
+    put_view_bytes(store, manifest.tx, bytes).await
 }
 
 /// The change-log `op` of a version or edge state row (spec 03 §9):

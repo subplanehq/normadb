@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use normadb_store::{layout, CommitSummary, Manifest, SegmentEntry};
+use normadb_store::{layout, CommitSummary, FileRef, Manifest, PreparedManifest, SegmentEntry};
 use normadb_types::{
     BatchId, CommitKind, ErrorCode, ErrorDetail, NormaError, Result, SegmentId, Sha256, Tx,
 };
@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::build::{CompactSnapshot, SegmentData};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::changelog::{
-    encode_change_log, put_change_log_best_effort, write_view, ChangeLog,
+    encode_change_log, encode_view_bytes, put_change_log_best_effort, put_view_bytes, ChangeLog,
 };
 use crate::commit::committer::{
     add_stats, head_adjacency, head_attrs, take_spill_fault, CachedSnapshot, CommitOutcome,
@@ -22,13 +22,13 @@ use crate::commit::context::{max_next, policy_of, Adjacency, AdjacencySpec};
 use crate::commit::group::GroupCommitOutcome;
 use crate::commit::idempotency::record_digests;
 use crate::commit::patches::compute_wal_delta_patch;
-use crate::commit::wal::{build_wal_segment, WalBuildContext};
+use crate::commit::wal::WalBuildContext;
 
 use super::planning::{
     entry_of, group_kind, rule_error, wal_bytes, Admitted, AttemptEnd, FreshOp, Group, WalInput,
     BACKPRESSURE_RULE, MAX_WAL_ATTEMPTS,
 };
-use super::state::{batch_state_hashes, sub_stats, LexicalStatsDelta};
+use super::state::{batch_state_hashes_by_batch, sub_stats, LexicalStatsDelta};
 
 impl Committer {
     pub(super) async fn wal_attempt(
@@ -118,15 +118,10 @@ impl Committer {
         } = g;
         let ctx = WalBuildContext::from_source(&rows, &*pre);
         let analyzers = Self::analyzers_for(st, &pack)?;
-        let blocking_pack = pack.clone();
         let epoch = head.layout_epoch;
         let db_id = head.db_id;
         let built = tokio::task::spawn_blocking(move || {
-            let built = build_wal_segment(&blocking_pack, &analyzers, epoch, wal_id, rows, &ctx)?;
-            let tables = built.data.to_wal_tables();
-            let n = u64::try_from(tables.row_count()).unwrap_or(u64::MAX);
-            let bytes = normadb_canonical::encode_wal_parquet(db_id, wal_id, tx, &tables)?;
-            Ok::<_, NormaError>((built, bytes, n))
+            crate::commit::wal::build_wal_entry(&analyzers, rows, &ctx)
         })
         .await
         .map_err(|e| {
@@ -134,56 +129,23 @@ impl Committer {
                 ErrorCode::Unavailable,
                 format!("the WAL build task failed: {e}"),
             )
-        })?;
-        let (built, parquet, row_count) = built?;
-        let patch = compute_wal_delta_patch(&pack, &tent, &built.data, wal_id, tx, epoch)?;
-
-        let data_path = layout::wal_path(wal_id);
-        let patch_path = layout::wal_patch_path(wal_id);
-        let uploaded = futures::future::try_join(
-            store.put_wal_file(&data_path, Bytes::from(parquet)),
-            async {
-                match patch {
-                    Some(p) => store
-                        .put_wal_file(&patch_path, Bytes::from(p))
-                        .await
-                        .map(Some),
-                    None => Ok(None),
-                }
-            },
-        )
-        .await;
-        let floor = wal_id.get().saturating_add(1);
-        let (file, patch_file) = match uploaded {
-            Ok(f) => f,
-            Err(e) if e.code() == ErrorCode::Conflict => {
-                st.wal_floor = st.wal_floor.max(floor);
-                tracing::debug!(wal = %wal_id, "WAL key taken by an orphan; retrying above it");
-                return Ok(AttemptEnd::Retry { stale: false });
-            }
-            Err(e) => {
-                st.wal_floor = st.wal_floor.max(floor);
-                return Err(e);
-            }
-        };
-        let entry = entry_of(
-            wal_id,
-            tx,
-            &built.data,
-            built.sidecars.zone.clone(),
-            file,
-            row_count,
-            patch_file,
-        )?;
+        })??;
+        let tables = built.data.to_wal_tables();
+        let encode_task = tokio::task::spawn_blocking(move || {
+            let n = u64::try_from(tables.row_count()).unwrap_or(u64::MAX);
+            let bytes = normadb_canonical::encode_wal_parquet(db_id, wal_id, tx, &tables)?;
+            Ok::<_, NormaError>((bytes, n))
+        });
+        let patch: Option<Bytes> =
+            compute_wal_delta_patch(&pack, &tent, &built.data, wal_id, tx, epoch)?.map(Bytes::from);
 
         let mut m = self.successor(head, sha, group_kind(&admitted))?;
         m.batches = admitted
             .iter()
             .flat_map(|a| a.batches.iter().cloned())
             .collect();
-        m.wal.push(entry);
         m.next = max_next(&head.next, &cursor);
-        add_stats(&mut m.lexical_stats, &built.sidecars.lexical_stats);
+        add_stats(&mut m.lexical_stats, &built.lexical_stats);
         let mut added: BTreeMap<String, u64> = BTreeMap::new();
         let mut fired: BTreeMap<String, u64> = BTreeMap::new();
         let mut by_batch: BTreeMap<String, u64> = BTreeMap::new();
@@ -252,17 +214,96 @@ impl Committer {
         };
         if let Some(fault) = take_spill_fault(st) {
             st.cached_snapshot = None;
-            st.wal_floor = st.wal_floor.max(floor);
+            st.wal_floor = st.wal_floor.max(floor_of(wal_id));
             return Err(fault);
         }
-        let (prev_drop_tx, next_drop_tx) = self.drop_history_of(st, &m).await?;
+        let (prev_drop_tx, next_drop_tx) = match st.drop_chain {
+            Some((t, d)) if t == head.tx => (d, d),
+            _ => self.drop_history_of(st, &m).await?,
+        };
         m.prev_drop_tx = prev_drop_tx;
-        let new_sha = match store.commit_manifest(&m).await {
+        let floor = floor_of(wal_id);
+        let uris = m.settings.changelog_uris;
+        let mut log = ChangeLog::default();
+        log.record_wal(&built.data, &tent);
+        let (parquet, row_count) = encode_task.await.map_err(|e| {
+            NormaError::new(
+                ErrorCode::Unavailable,
+                format!("the WAL encode task failed: {e}"),
+            )
+        })??;
+        let parquet = Bytes::from(parquet);
+        let data_path = layout::wal_path(wal_id);
+        let patch_path = layout::wal_patch_path(wal_id);
+        let data_ref = FileRef::of_bytes(data_path.clone(), &parquet);
+        let patch_ref = patch
+            .as_ref()
+            .map(|p| FileRef::of_bytes(patch_path.clone(), p));
+        let entry = entry_of(
+            wal_id,
+            tx,
+            &built.data,
+            built.zone.clone(),
+            data_ref,
+            row_count,
+            patch_ref,
+        )?;
+        m.wal.push(entry);
+        let upload = async {
+            futures::future::try_join(store.put_wal_file(&data_path, parquet), async {
+                match patch {
+                    Some(p) => store.put_wal_file(&patch_path, p).await.map(Some),
+                    None => Ok(None),
+                }
+            })
+            .await
+        };
+        let manifest_task =
+            tokio::task::spawn_blocking(move || -> Result<(PreparedManifest, Option<Bytes>)> {
+                let prepared = PreparedManifest::new(m)?;
+                let view = encode_view_bytes(prepared.manifest(), prepared.sha256()).ok();
+                Ok((prepared, view))
+            });
+        let log_task =
+            tokio::task::spawn_blocking(move || encode_change_log(db_id, tx, &log, uris));
+        let (uploaded, prepared_res, log_res) = tokio::join!(upload, manifest_task, log_task);
+        match uploaded {
+            Ok(_) => {}
+            Err(e) if e.code() == ErrorCode::Conflict => {
+                st.wal_floor = st.wal_floor.max(floor);
+                tracing::debug!(wal = %wal_id, "WAL key taken by an orphan; retrying above it");
+                return Ok(AttemptEnd::Retry { stale: false });
+            }
+            Err(e) => {
+                st.wal_floor = st.wal_floor.max(floor);
+                return Err(e);
+            }
+        }
+        let (prepared, view_bytes) = prepared_res
+            .map_err(|e| {
+                NormaError::new(
+                    ErrorCode::Unavailable,
+                    format!("the manifest prepare task failed: {e}"),
+                )
+            })
+            .and_then(|r| r)?;
+        let log_bytes = match log_res {
+            Ok(Ok(bytes)) => Some(bytes),
+            Ok(Err(e)) => {
+                tracing::warn!(tx = %tx, error = %e, "change log not encoded");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(tx = %tx, error = %e, "change log encode task failed");
+                None
+            }
+        };
+        let new_sha = match store.commit_prepared_manifest(&prepared).await {
             Ok(Some(h)) => h,
             Ok(None) => {
                 st.wal_floor = st.wal_floor.max(floor);
                 self.load_head(st).await?;
-                tracing::debug!(tx = %m.tx, "the head moved; re-planning the group");
+                tracing::debug!(tx = %tx, "the head moved; re-planning the group");
                 return Ok(AttemptEnd::Retry { stale: true });
             }
             Err(e) => {
@@ -274,31 +315,49 @@ impl Committer {
                 return Err(e);
             }
         };
-        st.last_head = Some((m.tx, new_sha));
-        st.drop_chain = Some((m.tx, next_drop_tx));
+        let store_arc = Arc::clone(self.store());
+        let log_handle = tokio::spawn(async move {
+            if let Some(bytes) = log_bytes {
+                if let Err(e) = put_change_log_best_effort(&store_arc, tx, bytes).await {
+                    tracing::warn!(tx = %tx, error = %e, "change log write failed (recoverable from the WAL)");
+                }
+            }
+        });
+        let view_store = Arc::clone(self.store());
+        let view_handle = tokio::spawn(async move {
+            if let Some(bytes) = view_bytes {
+                if let Err(e) = put_view_bytes(&view_store, tx, bytes).await {
+                    tracing::warn!(tx = %tx, error = %e, "view write failed (commit is durable)");
+                }
+            } else {
+                tracing::warn!(tx = %tx, "view not encoded (commit is durable)");
+            }
+        });
+        st.last_head = Some((tx, new_sha));
+        st.drop_chain = Some((tx, next_drop_tx));
         st.wal_floor = st.wal_floor.max(floor);
         if let Some(rt) = st.spill.as_mut() {
             rt.since_watermark = rt.since_watermark.saturating_add(1);
         }
         st.cached_snapshot = None;
         drop(pre);
-        let mut log = ChangeLog::default();
-        log.record_wal(&built.data, &tent);
         let mut post = tent;
         post.fold_if_unshared(FOLD_DELTA_CAP);
-        let post = Box::pin(self.settle_snapshot(st, m.tx, new_sha, Arc::new(post))).await;
+        let post = Box::pin(self.settle_snapshot(st, tx, new_sha, Arc::new(post))).await;
         let mut adj = adj;
         adj.fold();
         let mut attrs = attrs;
         attrs.fold_if_unshared(FOLD_DELTA_CAP);
         st.cached_snapshot = Some(CachedSnapshot::new(
-            m.tx,
+            tx,
             new_sha,
             post,
             Some(Arc::new(adj)),
             Some(Arc::new(attrs)),
         ));
-        self.notify_wal_committed(&m);
+        let m = prepared.manifest();
+        self.notify_wal_committed(m);
+        let state_hashes = batch_state_hashes_by_batch(&built.data);
         for a in admitted {
             let o = GroupCommitOutcome {
                 batch_id: BatchId::parse(&a.batch_id)?,
@@ -306,7 +365,7 @@ impl Committer {
                 manifest_sha256: new_sha,
                 kind: m.kind,
                 idempotent_replay: false,
-                state_hashes: batch_state_hashes(&built.data, &a.batch_id),
+                state_hashes: state_hashes.get(&a.batch_id).cloned().unwrap_or_default(),
                 assigned: a.assigned,
                 triggered: a.triggered,
                 wal_id: Some(wal_id),
@@ -328,16 +387,11 @@ impl Committer {
             );
             outs.push((a.index, Ok(o)));
         }
-        match encode_change_log(m.db_id, m.tx, &log, m.settings.changelog_uris) {
-            Ok(bytes) => {
-                if let Err(e) = put_change_log_best_effort(store, m.tx, bytes).await {
-                    tracing::warn!(tx = %m.tx, error = %e, "change log write failed (recoverable from the WAL)");
-                }
-            }
-            Err(e) => tracing::warn!(tx = %m.tx, error = %e, "change log not encoded"),
+        if let Err(e) = log_handle.await {
+            tracing::warn!(tx = %tx, error = %e, "change log write task failed");
         }
-        if let Err(e) = write_view(store, &m, new_sha).await {
-            tracing::warn!(tx = %m.tx, error = %e, "view write failed (commit is durable)");
+        if let Err(e) = view_handle.await {
+            tracing::warn!(tx = %tx, error = %e, "view write task failed");
         }
         tracing::info!(tx = %m.tx, wal = %wal_id, ops = outs.len(), "committed to the write-ahead log");
         Ok(AttemptEnd::Done(outs))
@@ -517,6 +571,11 @@ impl Committer {
         tracing::info!(tx = %m.tx, flushed = flushed.len(), segment = %added_id, "write-ahead log flushed");
         Ok((m, sha))
     }
+}
+
+#[inline]
+fn floor_of(wal_id: SegmentId) -> u64 {
+    wal_id.get().saturating_add(1)
 }
 
 #[cold]

@@ -817,6 +817,42 @@ async fn leases_pins_gc_and_staging() {
 }
 
 #[tokio::test]
+async fn prepared_manifest_commits_identical_bytes_and_hash() {
+    let store = mem_store();
+    let h1 = store
+        .commit_manifest(&manifest(1, None))
+        .await
+        .unwrap()
+        .unwrap();
+    let m2 = manifest(2, Some(h1));
+    let prepared = PreparedManifest::new(m2.clone()).unwrap();
+    assert_eq!(prepared.sha256(), m2.sha256().unwrap());
+    assert_eq!(
+        prepared.bytes().as_ref(),
+        m2.to_canonical_bytes().unwrap().as_slice()
+    );
+    assert_eq!(
+        store.commit_prepared_manifest(&prepared).await.unwrap(),
+        Some(prepared.sha256())
+    );
+    let (head, sha) = store.read_head(None).await.unwrap();
+    assert_eq!(head.tx, tx(2));
+    assert_eq!(sha, prepared.sha256());
+    assert_eq!(head, m2);
+}
+
+#[tokio::test]
+async fn head_hint_write_keeps_a_later_stored_hint() {
+    let store = mem_store();
+    store
+        .client()
+        .put_overwrite("_head.json", Bytes::from_static(b"{\"tx\":9}"))
+        .await
+        .unwrap();
+    store.write_head_hint(tx(5)).await.unwrap();
+    assert_eq!(store.read_head_hint().await.unwrap(), Some(tx(9)));
+}
+#[tokio::test]
 async fn immutable_files_are_create_if_absent() {
     let store = mem_store();
     let f = store

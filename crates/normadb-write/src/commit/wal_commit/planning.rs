@@ -357,7 +357,9 @@ impl Group<'_> {
             (post0, adj0, attrs0)
         };
         self.tent = post;
+        self.tent.seal_delta();
         self.adj = adj;
+        self.adj.seal_delta();
         self.attrs = attrs;
         self.cursor = max_next(&self.cursor, &marks_above(&data, self.wal_id));
         self.touches.push(touch);

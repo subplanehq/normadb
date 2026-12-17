@@ -15,11 +15,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::build::{
-    build_all_sidecars_with, sort_segment_data, BuiltSidecars, ContextSource, KeyVersion,
-    PackAnalyzers, SegmentData, SidecarBuildContext,
+    build_all_sidecars_with, sort_segment_data, wal_entry_metadata, BuiltSidecars, ContextSource,
+    KeyVersion, PackAnalyzers, SegmentData, SidecarBuildContext,
 };
 use normadb_canonical::{EdgeRow, EdgeStateRow, MentionStateRow, NodeRow, VersionStateRow};
 use normadb_pack::DomainPack;
+use normadb_store::{LexicalFieldStats, SegmentZoneMap};
 use normadb_types::{
     EdgeId, LayoutEpoch, MentionId, NodeId, Result, SegmentId, Tx, VersionId, VersionKey,
 };
@@ -171,6 +172,42 @@ pub struct WalSegment {
     pub context: SidecarBuildContext,
 }
 
+/// A WAL entry as the committer records it: its sorted rows, the zone map
+/// and the lexical statistics the manifest keeps. The entry's sidecars are
+/// built in memory by readers from these rows, so the committer does not
+/// encode them.
+#[derive(Clone, Debug)]
+pub(crate) struct WalEntryBuild {
+    /// The rows, sorted.
+    pub data: SegmentData,
+    /// The zone map over the entry's versions.
+    pub zone: SegmentZoneMap,
+    /// Per lexical field: passages and total token length in the entry.
+    pub lexical_stats: BTreeMap<String, LexicalFieldStats>,
+}
+
+/// Sorts `data` and computes the manifest metadata of a WAL entry against
+/// the standalone `ctx`.
+///
+/// # Errors
+///
+/// `corrupt` when a row references a node or edge `ctx` does not hold, or a
+/// version has no state row; build errors otherwise.
+pub(crate) fn build_wal_entry(
+    analyzers: &PackAnalyzers,
+    mut data: SegmentData,
+    ctx: &WalBuildContext,
+) -> Result<WalEntryBuild> {
+    let context = SidecarBuildContext::derive(&data, ctx)?;
+    sort_segment_data(&mut data, &context.valid_from_map())?;
+    let (zone, lexical_stats) = wal_entry_metadata(analyzers, &data, &context)?;
+    Ok(WalEntryBuild {
+        data,
+        zone,
+        lexical_stats,
+    })
+}
+
 /// Sorts `data` and builds its sidecars against the standalone `ctx`.
 ///
 /// # Errors
@@ -193,4 +230,77 @@ pub fn build_wal_segment(
         sidecars,
         context,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::{
+        plan_batch, sidecar_jobs_run, DatabaseSnapshot, IdRange, IdReservation, StagedBatch,
+    };
+    use normadb_types::{BatchId, Identity, Permission};
+
+    fn sample_plan() -> (DomainPack, PackAnalyzers, SegmentData, WalBuildContext) {
+        let pack = DomainPack::parse(include_str!("../../tests/common/kt.pack.toml"))
+            .expect("test pack parses");
+        let analyzers = PackAnalyzers::compile(&pack).expect("test pack analyzers compile");
+        let batch: StagedBatch = serde_json::from_value(serde_json::json!({
+            "meta": {"batch_id": BatchId::generate(), "producer": "test-extractor"},
+            "nodes": [{"uri": "/s/1", "kind": "section", "scope": "x", "attrs": {}}],
+            "versions": [{
+                "ref": "v", "node": "/s/1", "variant": "en", "text": "Section one.",
+                "source": {"uri": "https://example.org/s/1", "producer": "test-extractor",
+                           "producer_version": "1.0"},
+                "state": {"valid_from": "2000-01-01", "tier": "machine"}
+            }],
+            "passages": [{"version": {"ref": "v"}, "seq": 0, "byte_start": 0, "byte_len": 12}]
+        }))
+        .expect("sample batch parses");
+        let identity = Identity::new(
+            "tests",
+            "human",
+            std::iter::empty::<String>(),
+            ["db"],
+            [Permission::Read, Permission::Write],
+        )
+        .expect("identity");
+        let reservation = IdReservation {
+            node_id: IdRange::new(1, 2).expect("node range"),
+            version_id: IdRange::new(1, 2).expect("version range"),
+            edge_id: IdRange::new(1, 2).expect("edge range"),
+            mention_id: IdRange::new(1, 2).expect("mention range"),
+            review_id: IdRange::new(1, 2).expect("review range"),
+            acl_set_id: IdRange::new(1, 2).expect("acl range"),
+            segment_id: IdRange::new(1, 2).expect("segment range"),
+        };
+        let snap = DatabaseSnapshot::empty(Some(Tx::try_new(1).expect("tx")));
+        let tx = Tx::try_new(2).expect("tx");
+        let plan = plan_batch(&batch, &pack, &snap, tx, reservation, &identity).expect("plan");
+        let ctx = WalBuildContext::from_source(&plan.data, &snap);
+        (pack, analyzers, plan.data, ctx)
+    }
+
+    #[test]
+    fn wal_entry_build_skips_sidecar_jobs_and_matches_full_build() {
+        let (pack, analyzers, data, ctx) = sample_plan();
+        let before = sidecar_jobs_run();
+        let entry = build_wal_entry(&analyzers, data.clone(), &ctx).expect("entry build");
+        assert_eq!(sidecar_jobs_run(), before, "entry build encoded sidecars");
+        let full = build_wal_segment(
+            &pack,
+            &analyzers,
+            LayoutEpoch::MIN,
+            SegmentId::try_new(1).expect("segment id"),
+            data,
+            &ctx,
+        )
+        .expect("full build");
+        assert!(
+            sidecar_jobs_run() > before,
+            "full build encoded no sidecars"
+        );
+        assert_eq!(entry.data, full.data);
+        assert_eq!(entry.zone, full.sidecars.zone);
+        assert_eq!(entry.lexical_stats, full.sidecars.lexical_stats);
+    }
 }

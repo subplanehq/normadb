@@ -169,6 +169,30 @@ impl<M: MapFamily> Snapshot<M> {
         self.shadows.fold();
     }
 
+    pub(crate) fn seal_delta(&mut self) {
+        self.uris.seal_delta();
+        self.uris_by_node.seal_delta();
+        self.nodes.seal_delta();
+        self.orphan_node_states.seal_delta();
+        self.versions.seal_delta();
+        self.versions_by_node.seal_delta();
+        self.edges.seal_delta();
+        self.mentions.seal_delta();
+        self.acl_sets.seal_delta();
+        self.acl_ids.seal_delta();
+        self.erasures.seal_delta();
+        self.withdrawals.seal_delta();
+        self.reviews.seal_delta();
+        self.segment_versions.seal_delta();
+        self.segment_edges.seal_delta();
+        self.created_batches.seal_delta();
+        self.versions_by_batch.seal_delta();
+        self.version_keys.seal_delta();
+        self.key_versions.seal_delta();
+        self.resolution_sets.seal_delta();
+        self.shadows.seal_delta();
+    }
+
     /// [`fold`](Self::fold) for the maps where it is cheap or due: those
     /// whose shared parts no other holder shares, or whose delta has
     /// reached `cap` entries.

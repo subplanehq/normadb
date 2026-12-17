@@ -65,6 +65,36 @@ pub fn current_state_hash(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Op
     }
 }
 
+/// Every batch's state hashes in `data`, ascending by type and ID within
+/// each batch, in one pass over the state rows.
+#[must_use]
+pub(super) fn batch_state_hashes_by_batch(data: &SegmentData) -> BTreeMap<String, Vec<StateHash>> {
+    let mut versions: BTreeMap<u64, &VersionStateRow> = BTreeMap::new();
+    for s in &data.version_state {
+        versions.insert(s.version_id.get(), s);
+    }
+    let mut edges: BTreeMap<u64, &EdgeStateRow> = BTreeMap::new();
+    for s in &data.edge_state {
+        edges.insert(s.edge_id.get(), s);
+    }
+    let mut out: BTreeMap<String, Vec<StateHash>> = BTreeMap::new();
+    for (id, s) in versions {
+        out.entry(s.batch_id.clone()).or_default().push(StateHash {
+            target_type: TargetType::Version,
+            target_id: id,
+            state_hash: version_row_hash(s),
+        });
+    }
+    for (id, s) in edges {
+        out.entry(s.batch_id.clone()).or_default().push(StateHash {
+            target_type: TargetType::Edge,
+            target_id: id,
+            state_hash: edge_row_hash(s),
+        });
+    }
+    out
+}
+
 /// The state hash of every version and edge whose last state row in
 /// `data` (sorted rows) carries `batch_id`, ascending by type and ID.
 #[must_use]

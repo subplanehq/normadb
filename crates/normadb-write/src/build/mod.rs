@@ -68,6 +68,9 @@ pub use crate::build::family::{Compact, Layered, MapFamily, MapStore};
 pub use crate::build::ids::{AssignedIds, IdAllocator, IdRange, IdReservation, ReservationRequest};
 pub use crate::build::layered::LayeredMap;
 pub use crate::build::resolution::SupersessionPolicy;
+#[cfg(test)]
+pub(crate) use crate::build::segment::sidecar_jobs_run;
+pub(crate) use crate::build::segment::wal_entry_metadata;
 pub use crate::build::segment::{
     build_all_sidecars, build_all_sidecars_streamed, build_all_sidecars_with,
     check_segment_passages, load_passage_keys, load_segment_data, load_version_texts,

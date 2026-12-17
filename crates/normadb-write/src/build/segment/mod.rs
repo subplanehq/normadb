@@ -36,6 +36,9 @@ pub use data::{
     check_segment_passages, sort_segment_data, LoadScope, SegmentData, DEFAULT_MAX_SEGMENT_PASSAGES,
 };
 pub use load::{load_passage_keys, load_segment_data, load_version_texts, load_wal_data};
+#[cfg(test)]
+pub(crate) use sidecar::sidecar_jobs_run;
+pub(crate) use sidecar::wal_entry_metadata;
 pub use sidecar::{
     build_all_sidecars, build_all_sidecars_streamed, build_all_sidecars_with, BuiltSidecars,
     SidecarFile, StreamedSidecars,

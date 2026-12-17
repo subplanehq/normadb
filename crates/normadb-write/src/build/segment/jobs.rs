@@ -14,7 +14,7 @@ use normadb_sidecar::{
 use normadb_store::LexicalFieldStats;
 use normadb_types::{NodeClass, NodeId, NormaError, PassageOrd, Result, ShadowRecord, VersionId};
 
-use crate::build::analyzers::PackAnalyzers;
+use crate::build::analyzers::{LexicalFieldAnalyzers, PackAnalyzers};
 
 use super::data::corrupt;
 use super::sidecar::build_state;
@@ -337,24 +337,22 @@ fn vector_sidecar(s: &Shared<'_>, space: &str) -> Result<SidecarFile> {
     )?))
 }
 
-fn lexical_sidecar(s: &Shared<'_>, field: usize) -> Result<(String, Vec<u8>, LexicalFieldStats)> {
-    let f = s
-        .analyzers
-        .fields()
-        .get(field)
-        .ok_or_else(|| corrupt(format!("lexical field #{field} is not compiled")))?;
-    let mut tokens: Vec<Vec<String>> = Vec::with_capacity(s.data.passages.len());
-    for p in &s.data.passages {
-        let (variant, title) = s
-            .variants
+fn lexical_tokens(
+    f: &LexicalFieldAnalyzers,
+    data: &SegmentData,
+    texts: &BTreeMap<VersionId, String>,
+    variants: &BTreeMap<VersionId, (&str, Option<&str>)>,
+) -> Result<Vec<Vec<String>>> {
+    let mut tokens: Vec<Vec<String>> = Vec::with_capacity(data.passages.len());
+    for p in &data.passages {
+        let (variant, title) = variants
             .get(&p.version_id)
             .copied()
             .ok_or_else(|| corrupt(format!("passage of unknown version {}", p.version_id)))?;
         let analyzer = f.analyzer_for(variant);
         let toks = match f.source {
             LexicalSource::Passage => {
-                let text = s
-                    .texts
+                let text = texts
                     .get(&p.version_id)
                     .ok_or_else(|| corrupt(format!("no text for version {}", p.version_id)))?;
                 let start = usize::try_from(p.byte_start).unwrap_or(usize::MAX);
@@ -371,7 +369,11 @@ fn lexical_sidecar(s: &Shared<'_>, field: usize) -> Result<(String, Vec<u8>, Lex
         };
         tokens.push(toks);
     }
-    let stats = LexicalFieldStats {
+    Ok(tokens)
+}
+
+fn lexical_field_stats(tokens: &[Vec<String>]) -> LexicalFieldStats {
+    LexicalFieldStats {
         docs: u64::try_from(tokens.len()).unwrap_or(u64::MAX),
         total_len: tokens
             .iter()
@@ -384,6 +386,34 @@ fn lexical_sidecar(s: &Shared<'_>, field: usize) -> Result<(String, Vec<u8>, Lex
                 .unwrap_or(u64::MAX)
             })
             .sum(),
-    };
+    }
+}
+
+pub(super) fn lexical_stats_only(
+    analyzers: &PackAnalyzers,
+    data: &SegmentData,
+) -> Result<BTreeMap<String, LexicalFieldStats>> {
+    let texts = data.version_texts()?;
+    let variants = data
+        .versions
+        .iter()
+        .map(|v| (v.version_id, (v.variant.as_str(), v.title.as_deref())))
+        .collect();
+    let mut out = BTreeMap::new();
+    for f in analyzers.fields() {
+        let tokens = lexical_tokens(f, data, &texts, &variants)?;
+        out.insert(f.name.clone(), lexical_field_stats(&tokens));
+    }
+    Ok(out)
+}
+
+fn lexical_sidecar(s: &Shared<'_>, field: usize) -> Result<(String, Vec<u8>, LexicalFieldStats)> {
+    let f = s
+        .analyzers
+        .fields()
+        .get(field)
+        .ok_or_else(|| corrupt(format!("lexical field #{field} is not compiled")))?;
+    let tokens = lexical_tokens(f, s.data, &s.texts, &s.variants)?;
+    let stats = lexical_field_stats(&tokens);
     Ok((f.name.clone(), build_lexical(s.params, &tokens)?, stats))
 }

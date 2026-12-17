@@ -338,6 +338,18 @@ async fn coordinate(
                 tokio::time::sleep(wait).await;
             }
         }
+        for _ in 0..4 {
+            while pending.len() < config.max_ops {
+                match rx.try_recv() {
+                    Ok(r) => pending.push_back(r),
+                    Err(_) => break,
+                }
+            }
+            if pending.len() >= config.max_ops {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         while pending.len() < config.max_ops {
             match rx.try_recv() {
                 Ok(r) => pending.push_back(r),

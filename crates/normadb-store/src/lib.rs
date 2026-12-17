@@ -50,6 +50,7 @@ pub use cache::{
 #[doc(hidden)]
 pub use local::{LocalWriteProbe, LocalWriteStep};
 pub use log::DatabaseStore;
+pub use manifest::prepared::PreparedManifest;
 pub use manifest::{
     CanonicalFileRef, CommitSummary, FileRef, IndexFileRef, LexicalFieldStats, Manifest, NextIds,
     PackRef, PatchFileRef, SegmentEntry, SegmentIdRanges, SegmentRowCounts, SegmentZoneMap,

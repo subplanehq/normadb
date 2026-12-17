@@ -13,6 +13,8 @@ use normadb_types::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod prepared;
+
 /// The manifest format of v0.1: no `wal` and no `prev_drop_tx`.
 pub const MANIFEST_FORMAT_V1: u32 = 1;
 
@@ -451,15 +453,6 @@ impl Manifest {
         jcs::to_jcs_bytes(self)
     }
 
-    /// The manifest hash: SHA-256 of its canonical bytes.
-    ///
-    /// # Errors
-    ///
-    /// As [`Manifest::to_canonical_bytes`].
-    pub fn sha256(&self) -> Result<Sha256> {
-        Ok(Sha256::digest(&self.to_canonical_bytes()?))
-    }
-
     /// Parses stored manifest bytes.
     ///
     /// # Errors
@@ -483,8 +476,7 @@ impl Manifest {
     /// compaction, a WAL flush, a layout change or a patch replacement.
     #[must_use]
     pub fn drops_files_from(&self, prev: &Self) -> bool {
-        let mine: std::collections::BTreeSet<String> = self.files().map(|f| f.path).collect();
-        prev.files().any(|f| !mine.contains(&f.path))
+        prepared::drops_files_from(self, prev)
     }
 
     /// The `prev_drop_tx` of the manifest that follows `prev`.

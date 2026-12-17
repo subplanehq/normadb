@@ -61,6 +61,8 @@ pub trait MapStore<K: Clone, V: Clone>:
     fn key_iter(&self) -> ViewIter<'_, Cow<'_, K>>;
     /// Merges pending changes into the shared representation.
     fn fold(&mut self);
+    /// Folds private per-operation changes into the map's delta base.
+    fn seal_delta(&mut self);
     /// [`fold`](Self::fold) when it is cheap or due (`cap` pending entries).
     fn fold_if_unshared(&mut self, cap: usize);
     /// Entries held in the private delta.
@@ -144,6 +146,7 @@ impl<K: StoredKey, V: Stored> MapStore<K, V> for LayeredMap<K, V> {
     fn fold(&mut self) {
         Self::fold(self);
     }
+    fn seal_delta(&mut self) {}
     fn fold_if_unshared(&mut self, cap: usize) {
         Self::fold_if_unshared(self, cap);
     }
@@ -199,6 +202,9 @@ impl<K: StoredKey, V: Stored> MapStore<K, V> for CompactMap<K, V> {
     }
     fn fold(&mut self) {
         Self::fold(self);
+    }
+    fn seal_delta(&mut self) {
+        Self::seal_delta(self);
     }
     fn fold_if_unshared(&mut self, cap: usize) {
         Self::fold_if_unshared(self, cap);
