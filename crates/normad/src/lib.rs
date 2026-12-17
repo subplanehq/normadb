@@ -366,8 +366,11 @@ fn spawn_lease_renewal(
                 _ = stop.wait_for(|s| *s) => break,
                 _ = tick.tick() => {}
             }
-            for db in state.handles() {
-                let Some(lease) = db.published_lease() else {
+            for name in state.open_database_names() {
+                let Some(db) = state.peek_database(&name) else {
+                    continue;
+                };
+                let Some(lease) = db.published_lease().cloned() else {
                     continue;
                 };
                 if lease_read_idle(&state, &db, 2) {
@@ -380,12 +383,15 @@ fn spawn_lease_renewal(
                 }
             }
         }
-        for db in state.handles() {
-            let Some(lease) = db.published_lease() else {
+        for name in state.open_database_names() {
+            let Some(lease) = state
+                .peek_database(&name)
+                .and_then(|db| db.published_lease().cloned())
+            else {
                 continue;
             };
             if let Err(e) = lease.release().await {
-                tracing::warn!(db = %db.name, error = %e, "cannot release the lease");
+                tracing::warn!(db = %name, error = %e, "cannot release the lease");
             }
         }
     })
@@ -495,14 +501,18 @@ impl RunningServer {
         if let Some(h) = self.renewal.take() {
             report.lease_renewal_stopped = h.await.is_ok();
         }
-        for db in self.state.handles() {
-            let Some(lease) = db.published_lease() else {
+        for name in self.state.open_database_names() {
+            let Some(lease) = self
+                .state
+                .peek_database(&name)
+                .and_then(|db| db.published_lease().cloned())
+            else {
                 continue;
             };
             match lease.release().await {
                 Ok(()) => report.leases_released += 1,
                 Err(e) => {
-                    tracing::warn!(db = %db.name, error = %e, "cannot release the lease");
+                    tracing::warn!(db = %name, error = %e, "cannot release the lease");
                 }
             }
         }

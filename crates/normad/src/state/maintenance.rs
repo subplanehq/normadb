@@ -53,9 +53,13 @@ impl AppState {
         for handle in &evicted {
             tracing::info!(db = %handle.name, "evicted an idle database handle");
         }
-        let leased: Vec<Arc<DbHandle>> = evicted
+        let leased: Vec<_> = evicted
             .into_iter()
-            .filter(|handle| handle.published_lease().is_some())
+            .filter_map(|handle| {
+                handle
+                    .published_lease()
+                    .map(|lease| (handle.name.clone(), lease.clone()))
+            })
             .collect();
         if leased.is_empty() {
             return;
@@ -64,16 +68,13 @@ impl AppState {
             Ok(runtime) => {
                 let registry = Arc::clone(&self.registry);
                 drop(runtime.spawn(async move {
-                    for handle in leased {
-                        let reopened = registry.read().open.contains_key(&handle.name);
+                    for (name, lease) in leased {
+                        let reopened = registry.read().open.contains_key(&name);
                         if reopened {
                             continue;
                         }
-                        let Some(lease) = handle.published_lease() else {
-                            continue;
-                        };
                         if let Err(e) = lease.release().await {
-                            tracing::warn!(db = %handle.name, reader = %lease.reader_id(),
+                            tracing::warn!(db = %name, reader = %lease.reader_id(),
                                 error = %e, "cannot release the lease of an evicted database");
                         }
                     }
@@ -106,10 +107,18 @@ impl AppState {
     /// `max` run (counting `keep`'s, which is never stopped, as one).
     /// Returns how many were stopped.
     pub fn enforce_committer_cap(&self, max: usize, keep: Option<&str>) -> usize {
-        let mut active: Vec<Arc<DbHandle>> = self
-            .handles()
+        let mut active: Vec<(u64, String)> = self
+            .open_database_names()
             .into_iter()
-            .filter(|h| keep != Some(h.name.as_str()) && h.committer_started())
+            .filter_map(|name| {
+                if keep == Some(name.as_str()) {
+                    return None;
+                }
+                let handle = self.peek_database(&name)?;
+                handle
+                    .committer_started()
+                    .then(|| (handle.last_write_at(), name))
+            })
             .collect();
         let limit = if keep.is_some() {
             max.saturating_sub(1)
@@ -119,14 +128,17 @@ impl AppState {
         if active.len() <= limit {
             return 0;
         }
-        active.sort_by_key(|h| h.last_write_at());
+        active.sort_by_key(|(at, _)| *at);
         let mut excess = active.len().saturating_sub(limit);
         let mut evicted = 0usize;
-        for h in &active {
+        for (_, name) in &active {
             if excess == 0 {
                 break;
             }
-            if h.evict_committer() {
+            let Some(handle) = self.peek_database(name) else {
+                continue;
+            };
+            if handle.evict_committer() {
                 excess -= 1;
                 evicted += 1;
             }
@@ -143,24 +155,26 @@ impl AppState {
     pub fn reap_idle(&self) -> ReapReport {
         let now = mono_ms();
         let mut report = ReapReport::default();
-        let handles = self.handles();
-        if let Some(secs) = self.config.committer_idle_secs {
-            let ttl = secs.saturating_mul(1000);
-            for h in &handles {
-                if h.committer_started()
-                    && now.saturating_sub(h.last_write_at()) >= ttl
-                    && h.evict_committer()
+        let committer_ttl = self
+            .config
+            .committer_idle_secs
+            .map(|secs| secs.saturating_mul(1000));
+        for name in self.open_database_names() {
+            let Some(handle) = self.peek_database(&name) else {
+                continue;
+            };
+            if let Some(ttl) = committer_ttl {
+                if handle.committer_started()
+                    && now.saturating_sub(handle.last_write_at()) >= ttl
+                    && handle.evict_committer()
                 {
                     report.committers_evicted += 1;
                 }
             }
-        }
-        for h in &handles {
-            if h.engine.evict_idle_overlay_base(OVERLAY_BASE_IDLE) {
+            if handle.engine.evict_idle_overlay_base(OVERLAY_BASE_IDLE) {
                 report.overlay_bases_dropped += 1;
             }
         }
-        drop(handles);
         if let Some(max) = self.config.max_active_committers {
             report.committers_evicted += self.enforce_committer_cap(max.max(1), None);
         }

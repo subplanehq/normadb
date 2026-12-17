@@ -239,6 +239,14 @@ impl AppState {
         self.registry.read().known.keys().cloned().collect()
     }
 
+    /// The database names whose handles are open, sorted. Background work
+    /// iterates these names and looks each handle up for one operation at
+    /// a time, so idle handles are never kept alive by a loop snapshot.
+    #[must_use]
+    pub(crate) fn open_database_names(&self) -> Vec<String> {
+        self.registry.read().open.keys().cloned().collect()
+    }
+
     /// The next recency stamp.
     ///
     /// `Relaxed` is enough (`conc-atomic-ordering`): stamps only order

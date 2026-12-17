@@ -362,10 +362,13 @@ fn spawn_loop(
                 _ = stop.wait_for(|s| *s) => break,
                 _ = tick.tick() => {}
             }
-            for db in state.handles() {
+            for name in state.open_database_names() {
                 if *stop.borrow() {
                     break;
                 }
+                let Some(db) = state.peek_database(&name) else {
+                    continue;
+                };
                 if !db.is_configured() {
                     continue;
                 }
@@ -436,15 +439,15 @@ pub async fn run_dirty_pass(
     let mut runs = JoinSet::new();
     let mut visited = 0usize;
     for name in names {
+        let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+            break;
+        };
         let Some(db) = state.peek_database(&name) else {
             continue;
         };
         if db.is_configured() {
             continue;
         }
-        let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
-            break;
-        };
         let state = Arc::clone(state);
         let cfg = Arc::clone(&cfg);
         let tasks = Arc::clone(&tasks);

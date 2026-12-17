@@ -6,13 +6,14 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::{
     committed, standard_tokens, start, static_config, tnode, tpassage, tversion, Client, Resp,
     LEGAL, TS1, T_ORIG,
 };
-use normad::{DatabaseConfig, ServerConfig};
+use normad::{DatabaseConfig, MaintenanceConfig, ServerConfig};
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, ObjectStoreClient};
 use normadb_types::{NormaError, Tx};
@@ -299,5 +300,43 @@ async fn the_least_recently_used_idle_handles_are_evicted_and_reopened_lazily() 
     );
     assert!(text.contains("normad_databases_registered 6"), "{text}");
 
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_maintenance_loops_do_not_block_handle_eviction() {
+    const DATABASES: usize = 60;
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..DATABASES).map(|i| format!("db{i:03}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let urls = seed(dir.path(), &name_refs).await.unwrap();
+    let mut config = config_with(&urls, None);
+    config.handle_idle_secs = Some(1);
+    config.maintenance = MaintenanceConfig {
+        wal_flush_interval_ms: Some(1),
+        ..MaintenanceConfig::default()
+    };
+    let server = start(config).await;
+    let state = server.state();
+    assert_eq!(state.open_database_count(), DATABASES);
+    let refs: Vec<_> = names
+        .iter()
+        .map(|name| Arc::downgrade(&state.database(name).unwrap()))
+        .collect();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let evicted = refs.iter().filter(|weak| weak.upgrade().is_none()).count();
+        if evicted >= DATABASES - 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {evicted} of {DATABASES} idle handles were evicted; open {}",
+            state.open_database_count()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(state.open_database_count() <= 1);
     server.shutdown().await;
 }
