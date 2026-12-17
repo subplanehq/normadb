@@ -274,7 +274,11 @@ impl DbHandle {
     ///
     /// Store errors reading the head or loading its state.
     pub async fn head_state(&self) -> ApiResult<HeadState> {
-        if let Some(c) = self.running_committer() {
+        let committer = {
+            let guard = self.committer.lock().await;
+            guard.as_ref().filter(|c| !c.is_fenced()).map(Arc::clone)
+        };
+        if let Some(c) = committer {
             match c.snapshot().await {
                 Ok(s) => return Ok(HeadState::Committer(s)),
                 Err(e) if e.code() == ErrorCode::NotCommitter => {}

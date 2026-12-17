@@ -9,12 +9,24 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use common::*;
+use futures::stream::{self, BoxStream, StreamExt};
 use normadb_pack::DomainPack;
 use normadb_store::*;
 use normadb_types::{BatchId, DbId, ErrorCode, Sha256, TimestampUs, Tx};
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+};
+use tokio::sync::Notify;
 
 async fn race_for_tx2(make_store: impl Fn() -> DatabaseStore) {
     let first = make_store();
@@ -177,6 +189,148 @@ async fn marker_is_written_once() {
         std::str::from_utf8(&raw).unwrap(),
         format!(r#"{{"created_at":{T0},"db_id":"{}","format":1}}"#, db_id())
     );
+}
+
+#[derive(Clone, Debug)]
+struct LaggingList {
+    inner: InMemory,
+    armed: Arc<AtomicBool>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl LaggingList {
+    fn new() -> Self {
+        Self {
+            inner: InMemory::new(),
+            armed: Arc::new(AtomicBool::new(false)),
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Display for LaggingList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lagging-list")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LaggingList {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let inner_stream = self.inner.list_with_offset(prefix, offset);
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return inner_stream;
+        }
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        stream::once(async move {
+            entered.notify_one();
+            release.notified().await;
+            inner_stream
+        })
+        .flatten()
+        .boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_read_does_not_fall_behind_an_acknowledged_commit() {
+    let lagging = Arc::new(LaggingList::new());
+    let client = ObjectStoreClient::new(
+        Arc::clone(&lagging) as Arc<dyn ObjectStore>,
+        Path::from("db"),
+    );
+    let store = DatabaseStore::new(client);
+    let hashes = commit_chain(&store, 1).await;
+    lagging.arm();
+    let entered = lagging.entered.notified();
+    let reader = {
+        let store = store.clone();
+        tokio::spawn(async move { store.read_head(None).await.unwrap() })
+    };
+    entered.await;
+    let second = manifest(2, Some(hashes[0]));
+    let committed = store.commit_manifest(&second).await.unwrap().unwrap();
+    lagging.release.notify_one();
+    let (head, hash) = reader.await.unwrap();
+    assert_eq!(head.tx, tx(2));
+    assert_eq!(hash, committed);
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -19,6 +20,8 @@ use normadb_pack::DomainPack;
 use normadb_types::{BatchId, DbId, ErrorCode, NormaError, Result, Sha256, TimestampUs, Tx};
 use parking_lot::RwLock;
 use tracing::warn;
+
+mod head;
 
 use crate::backend::{read_local_file, verify_bytes, ObjectMeta, ObjectStoreClient};
 use crate::cache::{warm_pinned, TwoTierCache, Verification};
@@ -45,6 +48,7 @@ struct Inner {
     manifests: Arc<ManifestCache>,
     db_id: OnceLock<DbId>,
     packs: RwLock<BTreeMap<Sha256, Arc<DomainPack>>>,
+    published_head: Arc<AtomicU64>,
 }
 
 /// One database in an object store. Cheap to clone.
@@ -84,6 +88,7 @@ impl DatabaseStore {
                 manifests: Arc::new(ManifestCache::default()),
                 db_id: OnceLock::new(),
                 packs: RwLock::new(BTreeMap::new()),
+                published_head: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -101,6 +106,7 @@ impl DatabaseStore {
                 manifests,
                 db_id: shared.db_id.clone(),
                 packs: RwLock::new(shared.packs.read().clone()),
+                published_head: Arc::clone(&shared.published_head),
             },
         };
         Self {
@@ -208,43 +214,6 @@ impl DatabaseStore {
         }
         let bytes = Bytes::from(to_record_bytes(&HeadHint { tx })?);
         self.client().put_overwrite(layout::HEAD, bytes).await
-    }
-
-    /// Finds the latest committed `tx` (spec 03 §3): start from the greater
-    /// of `_head.json` and `last_known`, list manifest keys after it, take
-    /// the greatest. `None` when the log is empty.
-    ///
-    /// # Errors
-    ///
-    /// Store errors from listing or probing the manifest log.
-    pub async fn find_head_tx(&self, last_known: Option<Tx>) -> Result<Option<Tx>> {
-        let hint = self.read_head_hint().await?;
-        let start = hint.max(last_known);
-        if let Some(s) = start {
-            let after = self
-                .client()
-                .list_prefix_after(layout::MANIFESTS, &layout::manifest_path(s))
-                .await?;
-            if let Some(max) = after
-                .iter()
-                .filter_map(|m| layout::parse_manifest_tx(&m.path))
-                .max()
-            {
-                return Ok(Some(max));
-            }
-            match self.client().head(&layout::manifest_path(s)).await {
-                Ok(_) => return Ok(Some(s)),
-                Err(e) if e.code() == ErrorCode::NotFound => {
-                    warn!(tx = %s, "head hint names a missing manifest; listing the whole log");
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let all = self.client().list_prefix(layout::MANIFESTS).await?;
-        Ok(all
-            .iter()
-            .filter_map(|m| layout::parse_manifest_tx(&m.path))
-            .max())
     }
 
     /// Reads manifest `tx` and its hash, shared. Checks that `tx` matches
@@ -464,6 +433,7 @@ impl DatabaseStore {
             return Ok(None);
         }
         self.cache_manifest(Arc::new(manifest.clone()), sha, json_len);
+        self.publish_head(manifest.tx);
         if let Err(e) = self.write_head_hint(manifest.tx).await {
             warn!(tx = %manifest.tx, error = %e, "head hint update failed (commit is durable)");
         }

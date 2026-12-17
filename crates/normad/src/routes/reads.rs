@@ -156,13 +156,23 @@ pub(super) async fn lookup(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
-    let req: LookupRequest = body.parse().map_err(|e| ctx.err(e))?;
+    let mut req: LookupRequest = body.parse().map_err(|e| ctx.err(e))?;
     check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let pinned = if req.tx.is_none() && req.as_of_tx_time.is_none() {
+        let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
+        state.tx().map(|tx| (state, tx))
+    } else {
+        None
+    };
+    let lease_tx = pinned.as_ref().map(|(_, tx)| *tx).or(req.tx);
     let _lease = ctx
         .db
-        .read_lease(req.tx, req.as_of_tx_time.is_some())
+        .read_lease(lease_tx, req.as_of_tx_time.is_some())
         .await
         .map_err(|e| ctx.err(e))?;
+    if let Some((_, tx)) = &pinned {
+        req.tx = Some(*tx);
+    }
     let started = Instant::now();
     let resp = ctx
         .db
@@ -175,9 +185,8 @@ pub(super) async fn lookup(
     ctx.db.observe_tx(tx);
     let mut v = serde_json::to_value(&resp)
         .map_err(|e| ctx.err(ApiError::new(ErrorCode::Corrupt, e.to_string())))?;
-    if req.tx.is_none() && req.as_of_tx_time.is_none() {
-        let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
-        if state.tx() == Some(tx) {
+    if let Some((state, pinned_tx)) = &pinned {
+        if *pinned_tx == tx {
             add_state_hashes(&mut v, state.snapshot());
         }
     }
@@ -402,11 +411,7 @@ pub(super) async fn changes(
 /// the change-log write), derived from its WAL entry exactly as the
 /// committer derives them (spec 03 §9.1). `None` when `tx` added no WAL
 /// entry or the entry is gone.
-async fn wal_changes(
-    ctx: &DbCtx,
-    tx: Tx,
-    state: &mut Option<HeadState>,
-) -> ApiResult<Option<Vec<ChangeRow>>> {
+async fn wal_changes(ctx: &DbCtx, tx: Tx, state: &HeadState) -> ApiResult<Option<Vec<ChangeRow>>> {
     let (m, _) = match ctx.db.store.read_manifest_arc(tx).await {
         Ok(m) => m,
         Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
@@ -420,33 +425,30 @@ async fn wal_changes(
         Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let snap = match state {
-        Some(s) => s,
-        None => state.insert(ctx.db.head_state().await?),
-    };
     Ok(Some(derive_changes_from_wal(
         tx,
         &data,
-        snap.snapshot(),
+        state.snapshot(),
         m.settings.changelog_uris,
     )))
 }
 
 pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> ApiResult<Reply> {
-    let (head, _) = ctx.db.head().await?;
+    let state = ctx.db.head_state().await?;
+    let head_tx = state.tx().ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::Unavailable,
+            format!("database {:?} has no commit yet", ctx.db.name),
+        )
+    })?;
     let audit = ctx.identity.has_permission(Permission::Audit);
-    let snap = if audit {
-        None
-    } else {
-        Some(ctx.db.head_state().await?)
-    };
-    let mut fallback = snap.clone();
+    let snap = if audit { None } else { Some(&state) };
     let client = ctx.db.store.client();
     let format = ParquetFormat::new();
     let mut out: Vec<Value> = Vec::new();
-    let mut next = from_tx.min(head.tx.get());
+    let mut next = from_tx.min(head_tx.get());
     let mut t = from_tx.saturating_add(1);
-    while t <= head.tx.get() && out.len() < limit {
+    while t <= head_tx.get() && out.len() < limit {
         let Some(tx) = Tx::new(t) else {
             t += 1;
             continue;
@@ -456,10 +458,10 @@ pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> Api
                 let batches = format.scan(&bytes, None, None)?;
                 Some(batches_to_rows(&batches)?)
             }
-            None => wal_changes(ctx, tx, &mut fallback).await?,
+            None => wal_changes(ctx, tx, &state).await?,
         };
         for r in rows.iter().flatten() {
-            let visible = match &snap {
+            let visible = match snap {
                 None => true,
                 Some(s) => change_visible(s.snapshot(), r, &ctx.identity.labels),
             };
@@ -472,8 +474,8 @@ pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> Api
     }
     Reply::json(
         StatusCode::OK,
-        &json!({"changes": out, "next_from_tx": next, "head_tx": head.tx}),
-        Some(head.tx.get()),
+        &json!({"changes": out, "next_from_tx": next, "head_tx": head_tx}),
+        Some(head_tx.get()),
     )
 }
 
