@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::build::{IdRange, IdReservation};
@@ -12,7 +13,7 @@ use super::planning::{
     arr, check_pinned_head, from_arr, not_committer, req_arr, roll_snapshot, IdCountRequest, Pool,
     RESERVE_BLOCK,
 };
-use super::{take_spill_fault, BatchHistory, CommitOutcome, Committer, OutcomeCache, State};
+use super::{take_spill_fault, BatchHistory, CommitOutcome, Committer, Fence, OutcomeCache, State};
 
 /// The `prev_drop_tx` of `m` (spec 03 §2): the last commit before it that
 /// dropped a file its predecessor named, and the `prev_drop_tx` its own
@@ -91,7 +92,8 @@ impl Committer {
                         store,
                         writer_id,
                         epoch,
-                        fenced: AtomicBool::new(false),
+                        fence: AtomicU8::new(Fence::Open as u8),
+                        alive: tokio::sync::watch::Sender::new(()),
                         coalesce_ms: AtomicU32::new(m.settings.wal.group_coalesce_ms),
                         state: tokio::sync::Mutex::new(State {
                             last_head: Some((m.tx, new_sha)),
@@ -157,10 +159,46 @@ impl Committer {
         &self.writer_id
     }
 
-    /// Whether a newer epoch has fenced this committer out.
+    /// Whether a newer epoch has fenced this committer out, or it was
+    /// retired.
     #[must_use]
     pub fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::SeqCst)
+        self.fence_level() != Fence::Open
+    }
+
+    /// Retires this committer for the deletion of its database: every
+    /// later call fails with `not_found` before it writes anything, and a
+    /// newer epoch never fences it back to a restartable state.
+    pub fn retire(&self) {
+        self.raise_fence(Fence::Retired);
+    }
+
+    /// Resolves once the committer is dropped, so no operation that held
+    /// it still runs. The future holds no reference to the committer.
+    pub fn released(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut alive = self.alive.subscribe();
+        async move { while alive.changed().await.is_ok() {} }
+    }
+
+    fn fence_level(&self) -> Fence {
+        Fence::of(self.fence.load(Ordering::SeqCst))
+    }
+
+    fn raise_fence(&self, to: Fence) {
+        self.fence.fetch_max(to as u8, Ordering::SeqCst);
+    }
+
+    /// The error of a call on a fenced or retired committer.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fenced_out(&self) -> NormaError {
+        match self.fence_level() {
+            Fence::Retired => NormaError::new(
+                ErrorCode::NotFound,
+                "the database of this committer was deleted",
+            ),
+            Fence::Open | Fence::Fenced => not_committer(self.epoch),
+        }
     }
 
     /// The outcome of a batch this committer committed, if any. Batches
@@ -181,7 +219,7 @@ impl Committer {
     }
 
     pub(crate) fn fence(&self) {
-        self.fenced.store(true, Ordering::SeqCst);
+        self.raise_fence(Fence::Fenced);
     }
 
     pub(crate) async fn drop_history_of(
@@ -195,17 +233,17 @@ impl Committer {
     /// Reloads the head and enforces fencing (spec 03 §7 step 1, §12).
     pub(crate) async fn load_head(&self, st: &mut State) -> Result<(Manifest, Sha256)> {
         if self.is_fenced() {
-            return Err(not_committer(self.epoch));
+            return Err(self.fenced_out());
         }
         let (m, sha) = self.store.read_head(st.last_head).await?;
         if m.writer.epoch > self.epoch {
-            self.fenced.store(true, Ordering::SeqCst);
+            self.fence();
             tracing::warn!(
                 ours = self.epoch,
                 theirs = m.writer.epoch,
                 "fenced out by a newer committer"
             );
-            return Err(not_committer(self.epoch));
+            return Err(self.fenced_out());
         }
         st.last_head = Some((m.tx, sha));
         Ok((m, sha))
@@ -276,8 +314,8 @@ impl Committer {
             Ok(None) => {
                 let (h, _) = self.store.read_head(None).await?;
                 if h.writer.epoch > self.epoch {
-                    self.fenced.store(true, Ordering::SeqCst);
-                    return Err(not_committer(self.epoch));
+                    self.fence();
+                    return Err(self.fenced_out());
                 }
                 Err(NormaError::with_details(
                     ErrorCode::Conflict,
@@ -289,7 +327,7 @@ impl Committer {
                 ))
             }
             Err(e) if e.code() == ErrorCode::NotCommitter => {
-                self.fenced.store(true, Ordering::SeqCst);
+                self.fence();
                 Err(e)
             }
             Err(e) => Err(e),

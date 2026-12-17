@@ -19,18 +19,26 @@ use crate::commit::changelog::write_view;
 /// no segments, `writer.epoch = 1`, `layout_epoch = 1`, every `next` mark
 /// at 1), then writes `views/1.json`.
 ///
-/// A location that already holds a database is `conflict`.
+/// A location that already holds a database, or the manifest log of one
+/// left without its marker, is `conflict`: a leftover log is never adopted.
 ///
 /// # Errors
 ///
-/// `conflict` when the location already holds a database, and store
-/// errors writing the marker, the pack, the manifest or the view.
+/// `conflict` when the location already holds a database or a manifest
+/// log, and store errors writing the marker, the pack, the manifest or the
+/// view.
 pub async fn create_database(
     store: &DatabaseStore,
     pack: &DomainPack,
     settings: Option<DbSettings>,
     writer_id: &str,
 ) -> Result<(Manifest, Sha256)> {
+    if let Some(tx) = store.find_head_tx(None).await? {
+        return Err(NormaError::new(
+            ErrorCode::Conflict,
+            format!("the location already holds a manifest log up to tx {tx}"),
+        ));
+    }
     let db_id = DbId::generate();
     let now = TimestampUs::now();
     store.init_marker(db_id, now).await?;

@@ -6,6 +6,9 @@
 //!   `writer.epoch = H.writer.epoch + 1`. Before every commit the head is
 //!   reloaded; if its epoch is above ours the committer is fenced: it fails
 //!   with `not_committer` now and on every later call.
+//!   [`Committer::retire`] fences it for the deletion of its database
+//!   (`not_found` from then on), and [`Committer::released`] resolves once
+//!   no one holds it.
 //! * **ID reservation.** [`Committer::reserve_ids`] hands out IDs from a
 //!   block made durable by a `reserve` commit that raised the `next` marks
 //!   *before* any ID of the block was handed out. IDs of a block that is
@@ -45,7 +48,7 @@ mod snapshot;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::build::{
@@ -283,12 +286,35 @@ pub(crate) struct FactResult {
     pub(crate) segments: Vec<SegmentId>,
 }
 
+/// How far a committer is shut out of its database; it only ever rises.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum Fence {
+    Open = 0,
+    /// A newer epoch took over; a new committer may take over again.
+    Fenced = 1,
+    /// The database is being deleted; no committer takes over again.
+    Retired = 2,
+}
+
+impl Fence {
+    fn of(level: u8) -> Self {
+        match level {
+            0 => Self::Open,
+            1 => Self::Fenced,
+            _ => Self::Retired,
+        }
+    }
+}
+
 /// The single active committer of one database.
 pub struct Committer {
     store: Arc<DatabaseStore>,
     writer_id: String,
     epoch: u64,
-    fenced: AtomicBool,
+    fence: AtomicU8,
+    /// Closed when the committer is dropped: no one holds it anymore.
+    alive: tokio::sync::watch::Sender<()>,
     pub(crate) coalesce_ms: AtomicU32,
     state: tokio::sync::Mutex<State>,
     flush: tokio::sync::Mutex<()>,
@@ -300,7 +326,7 @@ impl std::fmt::Debug for Committer {
         f.debug_struct("Committer")
             .field("writer_id", &self.writer_id)
             .field("epoch", &self.epoch)
-            .field("fenced", &self.fenced.load(Ordering::SeqCst))
+            .field("fence", &Fence::of(self.fence.load(Ordering::SeqCst)))
             .finish_non_exhaustive()
     }
 }

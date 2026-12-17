@@ -4,7 +4,7 @@
 )]
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use normadb_maint::LeaseManager;
@@ -18,6 +18,7 @@ use crate::error::ApiResult;
 use crate::maintenance::{flush_wal, DirtyQueue};
 use crate::metrics::Metrics;
 
+use super::committer::CommitterSlot;
 use super::mono_ms;
 
 /// One database served by this process.
@@ -35,7 +36,10 @@ pub struct DbHandle {
     /// The query engine.
     pub engine: QueryEngine,
     pub(super) writer_id: String,
-    pub(super) committer: tokio::sync::Mutex<Option<Arc<Committer>>>,
+    pub(super) committer: tokio::sync::Mutex<CommitterSlot>,
+    /// Every committer this handle started that may still be held, by a
+    /// stopping or replaced one's last flush or a request still using it.
+    pub(super) started: parking_lot::Mutex<Vec<Weak<Committer>>>,
     /// The group committer over `committer`, started with the first
     /// interactive write and stopped with the committer.
     pub(super) group: parking_lot::Mutex<Option<Arc<GroupCommitter>>>,
@@ -78,12 +82,14 @@ pub struct DbHandle {
     pub(super) lease_released: AtomicBool,
     /// The queue of databases background maintenance should visit.
     dirty: Option<Arc<DirtyQueue>>,
+    /// Closed when the handle is dropped: no one holds it anymore.
+    pub(super) alive: tokio::sync::watch::Sender<()>,
 }
 
 impl Drop for DbHandle {
     fn drop(&mut self) {
         if let Some(m) = &self.metrics {
-            if self.committer.get_mut().is_some() {
+            if matches!(self.committer.get_mut(), CommitterSlot::Running(_)) {
                 m.committer_stopped();
             }
             m.forget_wal_entries(&self.name);
@@ -123,7 +129,8 @@ impl DbHandle {
             engine: QueryEngine::new(Arc::clone(&store)),
             store,
             writer_id: writer_id.into(),
-            committer: tokio::sync::Mutex::new(None),
+            committer: tokio::sync::Mutex::new(CommitterSlot::Stopped),
+            started: parking_lot::Mutex::new(Vec::new()),
             group: parking_lot::Mutex::new(None),
             wal_dirty: Arc::new(AtomicBool::new(false)),
             sidecars_unchecked: AtomicBool::new(true),
@@ -141,6 +148,7 @@ impl DbHandle {
             last_write_at: AtomicU64::new(mono_ms()),
             lease_released: AtomicBool::new(false),
             dirty: None,
+            alive: tokio::sync::watch::Sender::new(()),
         }
     }
 

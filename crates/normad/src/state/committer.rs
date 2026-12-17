@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use normadb_maint::{LeaseGuard, LeaseManager};
 use normadb_store::Manifest;
@@ -12,14 +12,61 @@ use crate::maintenance::{flush_wal, WalFlusher};
 
 use super::handle::DbHandle;
 
+/// This process's committer for one database.
+#[derive(Debug)]
+pub(crate) enum CommitterSlot {
+    /// None runs; the next write starts one.
+    Stopped,
+    /// Started, possibly fenced out since (the next write takes over).
+    Running(Arc<Committer>),
+    /// The database is being deleted: no committer starts again.
+    Retired,
+}
+
+impl CommitterSlot {
+    fn running(&self) -> Option<&Arc<Committer>> {
+        match self {
+            Self::Running(c) => Some(c),
+            Self::Stopped | Self::Retired => None,
+        }
+    }
+}
+
 impl DbHandle {
     /// Whether this process's committer for the database has been started
     /// or is starting.
     #[must_use]
     pub fn committer_started(&self) -> bool {
         match self.committer.try_lock() {
-            Ok(guard) => guard.is_some(),
+            Ok(guard) => guard.running().is_some(),
             Err(_) => true,
+        }
+    }
+
+    /// Retires the handle for the deletion of its database, releasing the
+    /// caller's hold: no committer starts on it again and every committer
+    /// it started is retired, so writes in flight fail. Resolves once the
+    /// handle and those committers are held by no one, when nothing this
+    /// process runs can write to the database anymore.
+    pub async fn retire(self: Arc<Self>) {
+        let slot = std::mem::replace(&mut *self.committer.lock().await, CommitterSlot::Retired);
+        if let (CommitterSlot::Running(_), Some(m)) = (&slot, &self.metrics) {
+            m.committer_stopped();
+        }
+        drop(slot);
+        let group = self.group.lock().take();
+        drop(group);
+        let started = std::mem::take(&mut *self.started.lock());
+        let mut released = Vec::with_capacity(started.len());
+        for c in started.iter().filter_map(Weak::upgrade) {
+            c.retire();
+            released.push(c.released());
+        }
+        let mut alive = self.alive.subscribe();
+        drop(self);
+        while alive.changed().await.is_ok() {}
+        for committer in released {
+            committer.await;
         }
     }
 
@@ -41,21 +88,21 @@ impl DbHandle {
         if group.as_ref().is_some_and(|g| Arc::strong_count(g) > 1) {
             return false;
         }
-        let idle = guard.as_ref().is_some_and(|c| {
+        let idle = guard.running().is_some_and(|c| {
             let held_by_group = group
                 .as_ref()
                 .is_some_and(|g| Arc::ptr_eq(g.committer(), c));
             let expected = if held_by_group { 3 } else { 1 };
             Arc::strong_count(c) == expected
         });
-        let (taken, taken_group) = if idle {
-            (guard.take(), group.take())
-        } else {
-            (None, None)
-        };
+        if !idle {
+            return false;
+        }
+        let taken = std::mem::replace(&mut *guard, CommitterSlot::Stopped);
+        let taken_group = group.take();
         drop(group);
         drop(guard);
-        let Some(committer) = taken else {
+        let CommitterSlot::Running(committer) = taken else {
             return false;
         };
         self.stop_committer(committer, taken_group);
@@ -179,24 +226,30 @@ impl DbHandle {
     pub async fn committer(&self) -> ApiResult<Arc<Committer>> {
         let mut held_across_startup_guard = self.committer.lock().await;
         self.touch_write();
-        if let Some(c) = held_across_startup_guard.as_ref() {
-            if !c.is_fenced() {
-                return Ok(Arc::clone(c));
+        match &*held_across_startup_guard {
+            CommitterSlot::Retired => return Err(self.deleted()),
+            CommitterSlot::Running(c) if !c.is_fenced() => return Ok(Arc::clone(c)),
+            CommitterSlot::Running(_) => {
+                tracing::warn!(db = %self.name, "committer was fenced; taking over again");
             }
-            tracing::warn!(db = %self.name, "committer was fenced; taking over again");
+            CommitterSlot::Stopped => {}
         }
         if self.store.find_head_tx(None).await?.is_none() {
             return Err(self.no_commit_yet());
         }
-        let replacing = held_across_startup_guard.is_some();
+        let replacing = held_across_startup_guard.running().is_some();
         let c = Arc::new(Committer::start(Arc::clone(&self.store), self.writer_id.clone()).await?);
+        let mut started = self.started.lock();
+        started.retain(|w| w.strong_count() > 0);
+        started.push(Arc::downgrade(&c));
+        drop(started);
         let hook: Arc<dyn WalFlushHook> = Arc::new(WalFlusher::new(
             &c,
             self.metrics.clone(),
             self.metrics_db_label(),
         ));
         c.install_flush_hook(hook);
-        *held_across_startup_guard = Some(Arc::clone(&c));
+        *held_across_startup_guard = CommitterSlot::Running(Arc::clone(&c));
         drop(held_across_startup_guard);
         if !replacing {
             if let Some(m) = &self.metrics {
@@ -218,7 +271,7 @@ impl DbHandle {
         for _ in 0..3 {
             let c = self.committer().await?;
             let guard = self.committer.lock().await;
-            if !guard.as_ref().is_some_and(|r| Arc::ptr_eq(r, &c)) {
+            if !guard.running().is_some_and(|r| Arc::ptr_eq(r, &c)) {
                 drop(guard);
                 continue;
             }
@@ -251,6 +304,13 @@ impl DbHandle {
         ))
     }
 
+    /// The `not_found` error of a database being deleted.
+    #[cold]
+    #[inline(never)]
+    fn deleted(&self) -> ApiError {
+        ApiError::not_found(format!("database {:?} was deleted", self.name))
+    }
+
     /// The `unavailable` error of a database without commits.
     #[cold]
     #[inline(never)]
@@ -266,7 +326,7 @@ impl DbHandle {
     #[must_use]
     pub fn running_committer(&self) -> Option<Arc<Committer>> {
         let guard = self.committer.try_lock().ok()?;
-        let c = guard.as_ref().filter(|c| !c.is_fenced()).map(Arc::clone);
+        let c = guard.running().filter(|c| !c.is_fenced()).map(Arc::clone);
         drop(guard);
         c
     }
@@ -282,7 +342,7 @@ impl DbHandle {
     pub async fn head_state(&self) -> ApiResult<HeadState> {
         let committer = {
             let guard = self.committer.lock().await;
-            guard.as_ref().filter(|c| !c.is_fenced()).map(Arc::clone)
+            guard.running().filter(|c| !c.is_fenced()).map(Arc::clone)
         };
         if let Some(c) = committer {
             match c.snapshot().await {

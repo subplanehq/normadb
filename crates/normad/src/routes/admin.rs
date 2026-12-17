@@ -296,9 +296,11 @@ pub(super) async fn get_db(
 /// `DELETE /v1/databases/{db}` (`admin` and `erase` on `{db}`), body
 /// `{"confirm_database", "delete_data"}`. Without `delete_data` it unmounts
 /// the database. With it (a `db_root` with `allow_delete` is required) it
-/// writes `_deleting.json` first, unmounts the database and releases its
-/// lease, then deletes every object, `_normadb.json` and `_deleting.json`
-/// last: an interrupted deletion is resumed by sending it again.
+/// unmounts the database and releases its lease, writes `_deleting.json`,
+/// retires the handle (writes in flight fail; it waits until nothing in
+/// this process can write to the database), then deletes every object,
+/// `_normadb.json` and `_deleting.json` last: an interrupted deletion is
+/// resumed by sending it again.
 pub(super) async fn delete_db(
     State(st): St,
     Path(db): Path<String>,
@@ -334,43 +336,34 @@ pub(super) async fn delete_db(
     } else {
         None
     };
-    if handle
-        .as_ref()
-        .is_some_and(|h| !h.running.lock().is_empty())
-    {
-        return Err(commit_running(&db));
-    }
     let store = match (&handle, req.delete_data) {
         (_, false) => None,
         (Some(h), true) => Some(Arc::clone(&h.store)),
         (None, true) => Some(root_store(&st, &db).await?),
     };
-    let fresh = match &store {
+    let lease_released = match &handle {
+        Some(h) => unmount_open(&st, &db, h)
+            .await?
+            .ok_or_else(|| commit_running(&db))?,
+        None if store.is_none() => return Err(not_mounted(&db)),
+        None => false,
+    };
+    let (fresh, objects_deleted) = match &store {
         Some(store) => {
             let marker = DeletingMarker {
                 format: DRAFT_FORMAT,
                 started_at: TimestampUs::now().0,
                 principal: identity.principal.clone(),
             };
-            store.write_deleting_marker(&marker).await?
-        }
-        None => false,
-    };
-    let lease_released = match handle {
-        Some(h) => match unmount_open(&st, &db, h).await? {
-            Some(released) => released,
-            None => return Err(commit_running(&db)),
-        },
-        None if store.is_none() => return Err(not_mounted(&db)),
-        None => false,
-    };
-    let objects_deleted = match &store {
-        Some(store) => {
+            let fresh = store.write_deleting_marker(&marker).await?;
+            if let Some(h) = handle {
+                h.retire().await;
+            }
             let n = delete_database_objects(store).await?;
             st.remember_absent(&db);
-            n
+            (fresh, n)
         }
-        None => 0,
+        None => (false, 0),
     };
     tracing::info!(db = %db, principal = %identity.principal, data_deleted = req.delete_data,
         resumed = req.delete_data && !fresh, objects_deleted, lease_released, "database deleted");
@@ -405,7 +398,7 @@ async fn root_store(st: &AppState, db: &str) -> ApiResult<Arc<DatabaseStore>> {
 /// Unmounts the open database `db` once its staging changes are done and
 /// releases its published lease. `None` when a batch commit runs on it;
 /// otherwise whether a lease was released.
-async fn unmount_open(st: &AppState, db: &str, handle: Arc<DbHandle>) -> ApiResult<Option<bool>> {
+async fn unmount_open(st: &AppState, db: &str, handle: &DbHandle) -> ApiResult<Option<bool>> {
     let staging = handle.staging_lock.lock().await;
     let outcome = st.unmount(db);
     drop(staging);
