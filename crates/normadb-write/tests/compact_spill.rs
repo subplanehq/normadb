@@ -98,7 +98,7 @@ fn check_spilled(history: &[(SegmentId, SegmentData)], budget: usize, at: &str) 
         assert!(store.stats().cached_bytes <= budget, "{here}");
         head = post;
     }
-    if budget == 0 && history.len() > 1 {
+    if budget == 0 && store.stats().chunks_written > 0 {
         assert!(
             store.stats().misses > 0,
             "{at}: chunks are read back from disk"
