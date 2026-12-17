@@ -790,13 +790,13 @@ async fn racer(
 /// Races two writers over `db`'s objects, each committing every batch of a
 /// shared set (in opposite orders), then checks exactly-once, the chain,
 /// reads, compaction, GC and `verify`, all through `db`'s store.
-async fn race_and_check(db: &Db, tag: &str) {
+async fn race_and_check(db: &Db, tag: &str, racers: [Arc<DatabaseStore>; 2]) {
     const N: usize = 10;
     let batches: Vec<B> = (0..N).map(|i| node_batch(tag, i)).collect();
     let fwd = batches.clone();
     let rev: Vec<B> = batches.iter().rev().cloned().collect();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let (s1, s2) = (fresh_store(db), fresh_store(db));
+    let [s1, s2] = racers;
     let spawn = |store, name, slot, batches, barrier| {
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
@@ -903,7 +903,8 @@ async fn dual_committers_race_in_memory_with_faults() {
             .skip(40)
             .times(1),
     );
-    Box::pin(race_and_check(&db, "race-mem")).await;
+    let racers = [fresh_store(&db), fresh_store(&db)];
+    Box::pin(race_and_check(&db, "race-mem", racers)).await;
     assert!(
         faults.fired().len() >= 3,
         "faults fired: {:?}",
@@ -913,7 +914,16 @@ async fn dual_committers_race_in_memory_with_faults() {
 
 struct S3Target {
     client: ObjectStoreClient,
+    cfg: S3Config,
     _mock: Option<MockS3Server>,
+}
+
+impl S3Target {
+    fn racer_store(&self) -> Arc<DatabaseStore> {
+        Arc::new(DatabaseStore::new(
+            ObjectStoreClient::s3(&self.cfg).unwrap(),
+        ))
+    }
 }
 
 #[expect(clippy::disallowed_methods, reason = "test harness wall clock")]
@@ -969,8 +979,10 @@ async fn s3_target(test: &str) -> S3Target {
             (cfg, Some(m))
         }
     };
+    let cfg = cfg.with_retry(retry);
     S3Target {
-        client: ObjectStoreClient::s3(&cfg.with_retry(retry)).unwrap(),
+        client: ObjectStoreClient::s3(&cfg).unwrap(),
+        cfg,
         _mock: mock,
     }
 }
@@ -979,7 +991,8 @@ async fn s3_target(test: &str) -> S3Target {
 async fn dual_committers_race_over_http_s3() {
     let t = s3_target("race").await;
     let db = db_over(t.client.clone(), LEGAL).await;
-    Box::pin(race_and_check(&db, "race-s3")).await;
+    let racers = [t.racer_store(), t.racer_store()];
+    Box::pin(race_and_check(&db, "race-s3", racers)).await;
 }
 
 const FENCING_ROUNDS_ENV: &str = "NORMADB_FENCING_ROUNDS";
@@ -1077,7 +1090,7 @@ async fn assert_only_the_epoch_holder_commits(
     holders
 }
 
-async fn wal_group_race_and_check(db: &Db, tag: &str) {
+async fn wal_group_race_and_check(db: &Db, tag: &str, racers: [Arc<DatabaseStore>; 2]) {
     let rounds = wal_fencing_rounds();
     let hard_max = db.head().await.settings.wal.hard_max_entries;
     assert!(
@@ -1090,7 +1103,7 @@ async fn wal_group_race_and_check(db: &Db, tag: &str) {
     let fwd = wal_groups(&batches, 0..rounds);
     let rev = wal_groups(&batches, (0..rounds).rev());
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let (s1, s2) = (fresh_store(db), fresh_store(db));
+    let [s1, s2] = racers;
     let spawn = |store, name, slot, groups, barrier| {
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
@@ -1173,7 +1186,8 @@ async fn wal_group_race_and_check(db: &Db, tag: &str) {
 async fn dual_committers_fence_each_other_during_wal_group_commit_over_http_s3() {
     let t = s3_target("wal-race").await;
     let db = db_over(t.client.clone(), LEGAL).await;
-    Box::pin(wal_group_race_and_check(&db, "wal-race-s3")).await;
+    let racers = [t.racer_store(), t.racer_store()];
+    Box::pin(wal_group_race_and_check(&db, "wal-race-s3", racers)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
