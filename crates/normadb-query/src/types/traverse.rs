@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use normadb_pack::model::Direction;
 use normadb_types::{Assertion, BatchId, Day, EdgeId, Lifecycle, Span, TimestampUs, Tx};
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,9 @@ pub struct TraverseRequest {
     /// The cursor of the previous page.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Include each edge's `attrs` on its entry.
+    #[serde(default)]
+    pub include_attrs: bool,
 }
 
 impl_read_params!(TraverseRequest);
@@ -89,6 +94,9 @@ pub struct TraverseEntry {
     pub state: EdgeStateOut,
     /// The edge's evidence span.
     pub evidence: Option<Span>,
+    /// The edge's attributes, with `include_attrs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attrs: Option<BTreeMap<String, String>>,
 }
 
 /// A traverse response.

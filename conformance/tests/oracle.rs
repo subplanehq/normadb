@@ -1145,6 +1145,7 @@ async fn engine_answers(
                 edge_kinds: kinds,
                 limit: Some(1_000),
                 cursor: None,
+                include_attrs: false,
             };
             let resp = engine
                 .traverse(who, &req)

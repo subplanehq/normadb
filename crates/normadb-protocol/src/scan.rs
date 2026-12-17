@@ -199,6 +199,20 @@ impl ScanRequest {
         self
     }
 
+    /// Restricts an edge scan to edges from `uri`.
+    #[must_use]
+    pub fn src_uri(mut self, uri: impl Into<String>) -> Self {
+        self.filter.get_or_insert_with(Default::default).src_uri = Some(uri.into());
+        self
+    }
+
+    /// Restricts an edge scan to edges to `uri`.
+    #[must_use]
+    pub fn dst_uri(mut self, uri: impl Into<String>) -> Self {
+        self.filter.get_or_insert_with(Default::default).dst_uri = Some(uri.into());
+        self
+    }
+
     /// Sets the page size.
     #[must_use]
     pub fn limit(mut self, n: u32) -> Self {
@@ -422,4 +436,28 @@ pub struct ScanResponse {
     pub budget: BudgetReport,
     /// Hash of the canonical response without this member.
     pub result_sha256: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_scan_endpoint_filters_round_trip() {
+        let r: ScanRequest =
+            serde_json::from_str(r#"{"target":"edges","filter":{"src_uri":"/a","dst_uri":"/b"}}"#)
+                .unwrap();
+        let filter = serde_json::to_value(r.filter.as_ref().unwrap()).unwrap();
+        assert_eq!(filter["src_uri"], "/a");
+        assert_eq!(filter["dst_uri"], "/b");
+        let built = ScanRequest::in_force()
+            .target(ScanTarget::Edges)
+            .src_uri("/a")
+            .dst_uri("/b");
+        let wire = serde_json::to_value(&built).unwrap();
+        assert_eq!(
+            wire["filter"],
+            serde_json::json!({"src_uri": "/a", "dst_uri": "/b"})
+        );
+    }
 }

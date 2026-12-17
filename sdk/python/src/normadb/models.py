@@ -103,6 +103,10 @@ def _opt(cls: Any, v: Any) -> Any:
     return cls.from_dict(v) if isinstance(v, Mapping) else None
 
 
+def _str_map(v: Any) -> dict[str, str]:
+    return {str(k): str(x) for k, x in _d(v).items()}
+
+
 @dataclass(frozen=True)
 class ResponseMeta:
     """Response metadata carried by headers on every response (spec 08 §1)."""
@@ -110,8 +114,6 @@ class ResponseMeta:
     status: int
     tx: Optional[int] = None
     request_id: Optional[str] = None
-
-
 
 
 @dataclass
@@ -587,8 +589,6 @@ class BudgetReport:
         return cls(max_bytes=d.get("max_bytes", 0), used_bytes=d.get("used_bytes", 0))
 
 
-
-
 @dataclass
 class AuditRecord:
     """What a client stores to prove later what the database returned
@@ -694,8 +694,6 @@ class ReplayResult:
 
     def __bool__(self) -> bool:
         return bool(self.match)
-
-
 
 
 @dataclass(frozen=True)
@@ -870,6 +868,7 @@ class TraverseEntry:
     far: Node = field(default_factory=Node)
     state: EdgeState = field(default_factory=EdgeState)
     evidence: Optional[Span] = None
+    attrs: Optional[dict[str, str]] = None
 
     @classmethod
     def from_dict(cls, d: JsonDict) -> "TraverseEntry":
@@ -880,6 +879,7 @@ class TraverseEntry:
             far=Node.from_dict(_d(d.get("far"))),
             state=EdgeState.from_dict(_d(d.get("state"))),
             evidence=_opt(Span, d.get("evidence")),
+            attrs=_str_map(d["attrs"]) if "attrs" in d else None,
         )
 
 
@@ -994,7 +994,7 @@ class ScanEdge:
             severity=d.get("severity", 0),
             evidence=_opt(Span, d.get("evidence")),
             target_span=_opt(Span, d.get("target_span")),
-            attrs={str(k): str(v) for k, v in _d(d.get("attrs")).items()},
+            attrs=_str_map(d.get("attrs")),
             source=Source.from_dict(_d(d.get("source"))),
             created_tx=d.get("created_tx", 0),
             state=EdgeState.from_dict(_d(d.get("state"))),
@@ -1101,8 +1101,6 @@ class ScanResult:
         )
 
 
-
-
 @dataclass
 class HeadInfo:
     """``GET /head``: the head commit, the pack and the settings."""
@@ -1177,8 +1175,6 @@ class ChangesResult:
             raw=dict(d),
             meta=meta,
         )
-
-
 
 
 @dataclass
@@ -1321,8 +1317,6 @@ class ReviewsOutcome:
             state_hashes=StateHashes.from_dict(sh) if isinstance(sh, Mapping) else None,
             rejected=[dict(_d(t)) for t in _l(d.get("rejected"))],
         )
-
-
 
 
 @dataclass

@@ -407,7 +407,7 @@ pub(crate) struct EdgeHead {
 }
 
 impl EdgeHead {
-    pub(super) fn of_entry(id: EdgeId, e: &GraphEntry) -> Self {
+    pub(crate) fn of_entry(id: EdgeId, e: &GraphEntry) -> Self {
         Self {
             id,
             ord: e.edge_ord,

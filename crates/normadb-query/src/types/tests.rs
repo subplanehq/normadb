@@ -28,3 +28,18 @@ fn query_request_defaults_and_unknown_fields() {
     };
     assert_eq!(b.resolved_max_bytes(), 24_000);
 }
+
+#[test]
+fn edge_reads_accept_projection_and_endpoint_filters() {
+    let t: TraverseRequest =
+        serde_json::from_str(r#"{"node":"/a","direction":"in","include_attrs":true}"#).unwrap();
+    assert_eq!(serde_json::to_value(&t).unwrap()["include_attrs"], true);
+    let s: ScanRequest =
+        serde_json::from_str(r#"{"target":"edges","filter":{"src_uri":"/a","dst_uri":"/b"}}"#)
+            .unwrap();
+    let filter = serde_json::to_value(&s.filter).unwrap();
+    assert_eq!(filter["src_uri"], "/a");
+    assert_eq!(filter["dst_uri"], "/b");
+    let plain = serde_json::to_value(QueryFilter::default()).unwrap();
+    assert!(plain.get("src_uri").is_none() && plain.get("dst_uri").is_none());
+}

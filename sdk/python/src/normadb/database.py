@@ -45,6 +45,7 @@ __all__ = ["Database", "build_query_request"]
 Lifecycle = Union[str, Sequence[str]]
 
 _FILTER_KEYS = ("scope", "kinds", "variants", "facets", "nodes", "exclude_flags")
+_SCAN_FILTER_KEYS = _FILTER_KEYS + ("src_uri", "dst_uri")
 
 _ERASE_ONLY_TYPES = ("node", "node_attrs")
 
@@ -62,7 +63,6 @@ _MUTATE_ROWS = (
     "erasures",
 )
 
-
 def _erase_target(v: Any, what: str) -> dict[str, Any]:
     t: Optional[dict[str, Any]] = None
     if isinstance(v, tuple) and len(v) == 2 and v[0] in _ERASE_ONLY_TYPES:
@@ -76,7 +76,6 @@ def _erase_target(v: Any, what: str) -> dict[str, Any]:
         raise NormaValidationError(f'{what}: expected {{"type": {t.get("type")!r}, "id": <node id>}}, got {v!r}')
     return t
 
-
 def _key_headers(body: Optional[Mapping[str, Any]], key: Optional[str], what: str) -> Optional[dict[str, str]]:
     in_body = body.get("idempotency_key") if body is not None else None
     if key is not None and in_body is not None and key != in_body:
@@ -86,26 +85,21 @@ def _key_headers(body: Optional[Mapping[str, Any]], key: Optional[str], what: st
         return None
     return {IDEMPOTENCY_HEADER: validate_idempotency_key(chosen)}
 
-
 def _compact(d: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v is not None}
-
 
 def _payload(v: Mapping[str, Any], what: str) -> dict[str, Any]:
     if not isinstance(v, Mapping):
         raise NormaValidationError(f"{what}: expected a mapping, got {type(v).__name__}")
     return dict(v)
 
-
 def _write_payload(v: Mapping[str, Any], what: str) -> dict[str, Any]:
     return encode_request_vectors(_payload(v, what))
-
 
 def _lifecycle(v: Optional[Lifecycle]) -> Optional[list[str]]:
     if v is None:
         return None
     return [v] if isinstance(v, str) else list(v)
-
 
 def _read_context(
     *,
@@ -218,9 +212,11 @@ def _scan_request(
     if include_superseded:
         body["include_superseded"] = True
     if filter is not None:
-        unknown = set(filter) - set(_FILTER_KEYS)
+        unknown = set(filter) - set(_SCAN_FILTER_KEYS)
         if unknown:
             raise NormaValidationError(f"scan: unknown filter members {sorted(unknown)}")
+        if target != "edges" and ({"src_uri", "dst_uri"} & set(filter)):
+            raise NormaValidationError("scan: filter.src_uri and filter.dst_uri require target 'edges'")
         body["filter"] = dict(filter)
     if count:
         body["count"] = True
@@ -581,8 +577,9 @@ class Database:
         min_tier: Optional[str] = None,
         labels: Optional[Sequence[str]] = None,
         overlay: Optional[Union[str, Batch]] = None,
+        include_attrs: bool = False,
     ) -> TraverseResult:
-        """``POST /traverse``: one hop of adjacency, ``direction`` ``in`` or ``out``."""
+        """``POST /traverse``: one hop of adjacency, ``direction`` ``in`` or ``out``; ``include_attrs`` adds edge attrs."""
         if direction not in ("in", "out"):
             raise NormaValidationError(f"traverse: direction must be 'in' or 'out', got {direction!r}")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
@@ -597,6 +594,8 @@ class Database:
             assertion_cutoff=assertion_cutoff,
         )
         body.update({"node": node, "direction": direction, "edge_kinds": list(edge_kinds or []), "limit": limit, "cursor": cursor})
+        if include_attrs:
+            body["include_attrs"] = True
         r = self._request("POST", "traverse", json_body=body)
         return TraverseResult.from_dict(r.data if isinstance(r.data, dict) else {}, r.meta)
 
@@ -622,6 +621,7 @@ class Database:
         labels: Optional[Sequence[str]] = None,
         overlay: Optional[Union[str, Batch]] = None,
     ) -> ScanResult:
+        """``POST /scan``; edge scans accept ``src_uri``/``dst_uri`` filter equality."""
         body = _scan_request(
             target=target,
             mode=mode,

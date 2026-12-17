@@ -39,6 +39,12 @@ pub struct QueryFilter {
     /// Node URIs; restricts retrieval to these nodes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
+    /// Edge scans only: exact source node URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_uri: Option<String>,
+    /// Edge scans only: exact destination node URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_uri: Option<String>,
     /// Flags to exclude.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_flags: Vec<String>,

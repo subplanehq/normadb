@@ -81,6 +81,14 @@
             "type": "string"
           }
         },
+        "src_uri": {
+          "type": "string",
+          "description": "Edge scans only: exact source node URI (canonical or alias), resolved through the URI sidecar; rejected for other targets and for queries."
+        },
+        "dst_uri": {
+          "type": "string",
+          "description": "Edge scans only: exact destination node URI (canonical or alias), resolved through the URI sidecar; rejected for other targets and for queries."
+        },
         "exclude_flags": {
           "type": "array",
           "items": {
@@ -444,6 +452,11 @@
               "type": "null"
             }
           ]
+        },
+        "include_attrs": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include each edge's attrs map on its entry."
         }
       },
       "additionalProperties": false,
@@ -516,7 +529,7 @@
             "mentions"
           ],
           "default": "versions",
-          "description": "What the scan lists: versions (in rows), edges (in edges, by edge_id) or mentions (in mentions, by mention_id). For edges and mentions, filter.kinds names edge kinds or mentions' expected node kinds; text, include_superseded, order valid_from_desc and the scope, variants, facets and nodes filters are rejected. Mentions take mode in_force only and no valid_from or exclude_flags (spec 06 §10.1)."
+          "description": "What the scan lists: versions (in rows), edges (in edges, by edge_id) or mentions (in mentions, by mention_id). For edges and mentions, filter.kinds names edge kinds or mentions' expected node kinds; text, include_superseded, order valid_from_desc and the scope, variants, facets and nodes filters are rejected. Edge scans accept filter.src_uri and filter.dst_uri equality filters through the URI and graph sidecars; other targets reject them. Mentions take mode in_force only and no valid_from or exclude_flags (spec 06 §10.1)."
         },
         "mode": {
           "enum": [

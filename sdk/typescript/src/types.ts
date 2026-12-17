@@ -7,7 +7,6 @@
  * `number` for them ({@link IdInput}).
  */
 
-
 /** A commit number. */
 export type Tx = bigint;
 /** A permanent version ID. */
@@ -72,7 +71,6 @@ export interface SpanInput extends LocalSpan {
   version_id: IdInput;
 }
 
-
 /** The read-context fields every read request accepts. */
 export interface ReadParams {
   /** The commit to read; default the head when the request arrives. */
@@ -98,7 +96,6 @@ export interface ReadParams {
   overlay?: BatchId;
 }
 
-
 /** A query vector: plain numbers or a typed array. */
 export type Vector = number[] | Float32Array | Float64Array;
 
@@ -120,6 +117,10 @@ export interface QueryFilter {
   facets?: Record<string, string[]>;
   /** URIs; restricts retrieval to these nodes. */
   nodes?: string[];
+  /** Edge scans only: exact source node URI. */
+  src_uri?: string;
+  /** Edge scans only: exact destination node URI. */
+  dst_uri?: string;
   exclude_flags?: string[];
 }
 
@@ -163,7 +164,6 @@ export interface QueryRequest extends ReadParams {
   /** Return per-stage counts (outside `result_sha256`). */
   explain?: boolean;
 }
-
 
 /** The pack in force. */
 export interface PackEcho {
@@ -443,7 +443,6 @@ export interface AuditRecord {
   labels?: string[];
 }
 
-
 /** A lookup request (spec 08 §5.2). */
 export interface LookupRequest extends ReadParams {
   /** URIs (canonical or alias) to resolve. */
@@ -547,6 +546,8 @@ export interface TraverseRequest extends ReadParams {
   limit?: number | null;
   /** The previous page's `next_cursor`. */
   cursor?: string | null;
+  /** Include each edge's `attrs` on its entry. */
+  include_attrs?: boolean;
 }
 
 /** The state of an edge, as returned by traverse. */
@@ -571,6 +572,8 @@ export interface TraverseEntry {
   far: NodeOut;
   state: EdgeStateOut;
   evidence: Span | null;
+  /** Present with `include_attrs`. */
+  attrs?: Record<string, string>;
 }
 
 /** A traverse response. */
@@ -772,7 +775,6 @@ export interface ViewResponse {
   tx?: Tx;
   [extra: string]: unknown;
 }
-
 
 /** A reference to an item: batch-local `{ref}` or existing `{id}`. */
 export type ItemRef = { ref: string; id?: never } | { id: IdInput; ref?: never };
@@ -1009,7 +1011,6 @@ export const INPUT_TABLES: readonly InputTableName[] = Object.freeze([
   "redirects",
   "erasures",
 ] as const);
-
 
 /** `POST /batches`. */
 export interface OpenBatchRequest {

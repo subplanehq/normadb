@@ -291,7 +291,8 @@ async fn live_tritemporal_traffic_matches_the_schemas() {
         sc.check_ptr("evidence-pack", "/properties/context", &t["context"]);
         let tr = with_cutoff(
             json!({"as_of": "2024-05-01", "node": TS1, "direction": "in",
-                   "edge_kinds": ["special_rule_of"], "limit": 10, "cursor": null}),
+                   "edge_kinds": ["special_rule_of"], "limit": 10, "cursor": null,
+                   "include_attrs": true}),
             c,
         );
         let t = read(&sc, &reader, "traverse", "/$defs/traverse_request", &tr).await;
@@ -307,6 +308,8 @@ async fn live_tritemporal_traffic_matches_the_schemas() {
             json!({"as_of": "2024-05-01", "target": "edges", "mode": "timeline",
                    "lifecycle": ["proposed", "verified"], "count": true,
                    "filter": {"kinds": ["special_rule_of"]}, "page": {"limit": 1}}),
+            json!({"as_of": "2024-05-01", "target": "edges", "lifecycle": ["proposed", "verified"],
+                   "filter": {"src_uri": TS2, "dst_uri": TS1}}),
             json!({"as_of": "2024-05-01", "target": "mentions",
                    "lifecycle": ["proposed", "verified"], "count": true}),
         ] {

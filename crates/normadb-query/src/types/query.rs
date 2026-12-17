@@ -69,6 +69,12 @@ pub struct QueryFilter {
     /// Node URIs.
     #[serde(default)]
     pub nodes: Vec<String>,
+    /// Edge scans only: exact source node URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_uri: Option<String>,
+    /// Edge scans only: exact destination node URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_uri: Option<String>,
     /// Flags whose versions are excluded.
     #[serde(default)]
     pub exclude_flags: Vec<String>,

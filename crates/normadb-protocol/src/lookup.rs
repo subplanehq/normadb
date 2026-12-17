@@ -1,5 +1,7 @@
 //! Lookup, text fetch and traverse request and response types.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
@@ -283,6 +285,9 @@ pub struct TraverseRequest {
     /// The previous page's `next_cursor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Include each edge's `attrs` on its entry.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_attrs: bool,
 }
 
 read_builders!(TraverseRequest);
@@ -308,6 +313,13 @@ impl TraverseRequest {
     #[must_use]
     pub fn limit(mut self, n: u32) -> Self {
         self.limit = Some(n);
+        self
+    }
+
+    /// Returns each edge's `attrs` with its entry.
+    #[must_use]
+    pub fn include_attrs(mut self, on: bool) -> Self {
+        self.include_attrs = on;
         self
     }
 }
@@ -353,6 +365,9 @@ pub struct TraverseEntry {
     /// Its evidence span.
     #[serde(default)]
     pub evidence: Option<Span>,
+    /// Its attributes, with `include_attrs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attrs: Option<BTreeMap<String, String>>,
 }
 
 /// A traverse response.
@@ -368,4 +383,38 @@ pub struct TraverseResponse {
     /// Cursor of the next page.
     #[serde(default)]
     pub next_cursor: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traverse_include_attrs_is_opt_in() {
+        let r: TraverseRequest =
+            serde_json::from_str(r#"{"node":"/a","direction":"in","include_attrs":true}"#).unwrap();
+        assert!(r.include_attrs);
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(wire["include_attrs"], true);
+        let plain: TraverseRequest =
+            serde_json::from_str(r#"{"node":"/a","direction":"in"}"#).unwrap();
+        assert!(!plain.include_attrs);
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("include_attrs")
+            .is_none());
+        let entry: TraverseEntry = serde_json::from_value(serde_json::json!({
+            "edge_id": 1, "kind": "amends", "severity": 0,
+            "far": {"uri": "/b", "node_id": 2, "kind": "statute_section", "scope": "us/ny", "authority": 1},
+            "state": {"lifecycle": "verified"},
+            "evidence": null, "attrs": {"k": "v"}
+        }))
+        .unwrap();
+        let wire = serde_json::to_value(&entry).unwrap();
+        assert_eq!(wire["attrs"]["k"], "v");
+        assert_eq!(
+            entry.attrs.and_then(|a| a.get("k").cloned()),
+            Some("v".to_owned())
+        );
+    }
 }

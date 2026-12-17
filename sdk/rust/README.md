@@ -201,6 +201,9 @@ versions) carries the current state hash of head reads, for
 - Every read request has read-context builders: `tx`, `as_of`,
   `assertion_cutoff`, `lifecycle`, `min_tier`, `labels`, `overlay`. An absent
   or `None` cutoff is unbounded; both give the same `request_sha256`.
+- `TraverseRequest::include_attrs(true)` adds each edge's `attrs` map to its
+  entries. `ScanRequest::src_uri` / `dst_uri` restrict an edge scan to exact
+  endpoint URIs through the URI and graph sidecars.
 - `NormaClientError`: `Api { status, code, message, details, request_id, tx }`,
   `BatchRejected`, `Validation`, `Timeout`, `Http`, `Json`, `InvalidUrl`, with
   helpers `code()`, `status()`, `details()`, `has_rule("K13")` and

@@ -342,6 +342,62 @@ async fn edge_scans_filter_page_and_count() {
         &f.e(&["e1", "e2", "e4", "e5", "e6"]),
     )
     .await;
+    check_engines(
+        &f,
+        &sealed,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uri": S1}}),
+        &f.e(&["e1", "e3"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uri": S1}}),
+        &f.e(&["e1"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"dst_uri": S2}}),
+        &f.e(&["e1", "e5"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &sealed,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uri": S1, "dst_uri": S3}}),
+        &f.e(&["e3"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &sealed,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"dst_uri": TERM}}),
+        &f.e(&["e6"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &sealed,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uri": S1, "kinds": ["amends"]}}),
+        &f.e(&["e3"]),
+    )
+    .await;
+    check_engines(
+        &f,
+        &public,
+        &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uri": "/us/ny/scan/missing"}}),
+        &[],
+    )
+    .await;
 
     let r = scan(
         &f.db.engine,
@@ -402,6 +458,51 @@ async fn edge_scans_follow_state_changes() {
         r.edges.unwrap()[0].edge.state.flags,
         vec!["transitional".to_owned()]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_endpoint_filters_follow_redirects() {
+    let db = db(LEGAL).await;
+    let b = B::new()
+        .node(S1, "statute_section", json!({}))
+        .node(S2, "statute_section", json!({}))
+        .node(S3, "statute_section", json!({}))
+        .vp("v1", S1, "Section one on wages.", json!({}))
+        .vp("v2", S2, "Section two on wages.", json!({}))
+        .vp("v3", S3, "Section three on wages.", json!({}))
+        .edge("e1", "special_rule_of", S3, S2, json!({}))
+        .edge("e2", "special_rule_of", S1, S2, json!({}));
+    let o = db.ok(&b).await;
+    let mut want = vec![eid(&o, "e1").get(), eid(&o, "e2").get()];
+    want.sort_unstable();
+    db.ok(&B::new().redirect(S3, Some(S1))).await;
+    let public = reader(&[]);
+    for engine in [&db.engine, &db.ranged] {
+        check(
+            engine,
+            &public,
+            &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                    "filter": {"src_uri": S1}}),
+            &want,
+        )
+        .await;
+        check(
+            engine,
+            &public,
+            &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                    "filter": {"src_uri": S3}}),
+            &want,
+        )
+        .await;
+        check(
+            engine,
+            &public,
+            &json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                    "filter": {"dst_uri": S2}}),
+            &want,
+        )
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -478,6 +579,10 @@ async fn overlay_item_scans_agree_with_the_reconstructed_path() {
     for body in [
         json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY}),
         json!({"target": "edges", "lifecycle": ["proposed"], "filter": {"kinds": ["amends"]}}),
+        json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uri": S2}}),
+        json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"dst_uri": S1}}),
         json!({"target": "mentions", "lifecycle": EVERY}),
     ] {
         let mut body = body;
@@ -520,6 +625,7 @@ async fn item_scans_reject_version_only_members_and_foreign_cursors() {
         json!({"target": "edges", "filter": {"scope": ["us"]}}),
         json!({"target": "edges", "filter": {"nodes": [S1]}}),
         json!({"target": "edges", "filter": {"kinds": ["statute_section"]}}),
+        json!({"target": "mentions", "filter": {"src_uri": S1}}),
         json!({"target": "mentions", "mode": "timeline"}),
         json!({"target": "mentions", "valid_from": {"gte": "2000-01-01"}}),
         json!({"target": "mentions", "filter": {"kinds": ["amends"]}}),

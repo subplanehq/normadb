@@ -1,0 +1,153 @@
+//! HTTP reads over edges: traverse attrs opt-in and endpoint URI filters.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+
+mod common;
+
+use common::*;
+use serde_json::{json, Value};
+
+async fn seed(anon: &Client) -> (u64, u64, u64, u64) {
+    create_legal(anon, "law", None).await;
+    let a = seed_amendment(anon).await;
+    let alice = anon.as_("alice-token");
+    let st = committed(
+        &alice,
+        "law",
+        &[(
+            "edges",
+            vec![
+                json!({
+                    "ref": "e3", "kind": "special_rule_of", "src": TS1, "dst": TS3,
+                    "attrs": {"weight": "high", "note": "ratio"},
+                    "source": source("https://example.org/edges/interprets"),
+                    "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01",
+                              "tier": "machine"}
+                }),
+                json!({
+                    "ref": "e4", "kind": "special_rule_of", "src": TS3, "dst": TS1,
+                    "source": source("https://example.org/edges/amends"),
+                    "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01",
+                              "tier": "machine"}
+                }),
+            ],
+        )],
+    )
+    .await;
+    let id = |r: &str| st["assigned"]["edges"][r].as_u64().unwrap();
+    (a.e1, a.e2, id("e3"), id("e4"))
+}
+
+fn edge_ids(page: &Value) -> Vec<u64> {
+    page["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["edge"]["edge_id"].as_u64().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn traverse_attrs_are_opt_in() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let reader = anon.as_("reader-token");
+    let (_, _, e3, _) = seed(&anon).await;
+    let base = json!({
+        "as_of": "2024-03-01", "lifecycle": ["proposed", "verified"],
+        "node": TS1, "direction": "out", "edge_kinds": ["special_rule_of"]
+    });
+    let omitted = reader.post("/v1/db/law/traverse", &base).await.ok(200);
+    assert_eq!(omitted["entries"].as_array().unwrap().len(), 1, "{omitted}");
+    assert_eq!(omitted["entries"][0]["edge_id"], e3);
+    assert!(
+        omitted["entries"][0].get("attrs").is_none(),
+        "attrs are opt-in: {omitted}"
+    );
+    let mut false_body = base.clone();
+    false_body["include_attrs"] = json!(false);
+    let explicit_false = reader
+        .post("/v1/db/law/traverse", &false_body)
+        .await
+        .ok(200);
+    assert_eq!(omitted, explicit_false);
+    let mut true_body = base;
+    true_body["include_attrs"] = json!(true);
+    let with = reader.post("/v1/db/law/traverse", &true_body).await.ok(200);
+    assert_eq!(
+        with["entries"][0]["attrs"],
+        json!({"note": "ratio", "weight": "high"})
+    );
+    assert_eq!(with["node"], omitted["node"]);
+    assert_eq!(with["next_cursor"], omitted["next_cursor"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_scans_filter_by_src_and_dst_uri() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let reader = anon.as_("reader-token");
+    let (e1, e2, e3, e4) = seed(&anon).await;
+    let mut body = json!({
+        "target": "edges", "mode": "timeline", "as_of": "2024-03-01",
+        "lifecycle": ["proposed", "verified"], "count": true,
+        "filter": {"src_uri": TS1}
+    });
+    let r = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    assert_eq!(edge_ids(&r), vec![e3], "{r}");
+    assert_eq!(r["total_count"], 1);
+
+    let mut src_ts3 = vec![e2, e4];
+    src_ts3.sort_unstable();
+    body["filter"] = json!({"src_uri": TS3});
+    let r = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    assert_eq!(edge_ids(&r), src_ts3, "{r}");
+    assert_eq!(r["total_count"], 2);
+
+    let mut dst_ts1 = vec![e1, e4];
+    dst_ts1.sort_unstable();
+    body["filter"] = json!({"dst_uri": TS1});
+    let r = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    assert_eq!(edge_ids(&r), dst_ts1, "{r}");
+
+    body["filter"] = json!({"src_uri": TS1, "dst_uri": TS3});
+    let r = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    assert_eq!(edge_ids(&r), vec![e3], "{r}");
+
+    body["filter"] = json!({"src_uri": TS3, "kinds": ["special_rule_of"]});
+    let r = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    assert_eq!(edge_ids(&r), vec![e4], "{r}");
+
+    body["filter"] = json!({"src_uri": TS3});
+    body["count"] = json!(false);
+    body["page"] = json!({"limit": 1});
+    let first = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    body["page"] = json!({"limit": 1, "cursor": cursor});
+    let second = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    let mut all = edge_ids(&first);
+    all.extend(edge_ids(&second));
+    assert_eq!(all, src_ts3);
+    assert!(second["next_cursor"].is_null(), "{second}");
+
+    body["page"] = json!({});
+    body["count"] = json!(true);
+    body["filter"] = json!({"src_uri": "/no/such/node"});
+    let r = reader.post("/v1/db/law/scan", &body).await.ok(200);
+    assert!(edge_ids(&r).is_empty() && r["total_count"] == 0, "{r}");
+
+    for (target, filter) in [
+        ("versions", json!({"src_uri": TS1})),
+        ("mentions", json!({"dst_uri": TS1})),
+    ] {
+        let bad = json!({"target": target, "as_of": "2024-03-01", "filter": filter});
+        let r = reader.post("/v1/db/law/scan", &bad).await;
+        assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+    }
+    let q = json!({"query": {"text": "wages"}, "as_of": "2024-03-01",
+                   "filter": {"src_uri": TS1}});
+    let r = reader.post("/v1/db/law/query", &q).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+}

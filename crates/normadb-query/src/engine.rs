@@ -932,12 +932,14 @@ impl QueryEngine {
                 .edge_kind_by_id(raw.kind)
                 .map(|k| k.name.clone())
                 .unwrap_or_default();
-            let evidence = match view.edge_row(eid).await? {
-                Some(row) => row
-                    .evidence
-                    .filter(|s| view.find_eligible_version(s.version_id).is_some()),
-                None => None,
-            };
+            let e = view.edge_row(eid).await?;
+            let evidence = e.as_ref().and_then(|r| {
+                r.evidence
+                    .filter(|s| view.find_eligible_version(s.version_id).is_some())
+            });
+            let attrs = req
+                .include_attrs
+                .then(|| e.map_or_else(BTreeMap::new, |r| r.attrs.clone()));
             entries.push(TraverseEntry {
                 edge_id: eid,
                 kind,
@@ -945,6 +947,7 @@ impl QueryEngine {
                 far: view.node_out(far).await?,
                 state: view.edge_state_out(&raw),
                 evidence,
+                attrs,
             });
         }
         Ok(TraverseResponse {
@@ -1182,7 +1185,6 @@ fn request_sha256(
     );
     jcs_sha256(&v)
 }
-
 /// The `result_sha256` of a pack: the RFC 8785 hash of the pack without
 /// its `result_sha256` member.
 ///
@@ -1197,7 +1199,6 @@ pub fn result_sha256(pack: &EvidencePack) -> Result<Sha256> {
     }
     jcs_sha256(&v)
 }
-
 /// Encodes a replay token.
 ///
 /// # Errors
@@ -1206,7 +1207,6 @@ pub fn result_sha256(pack: &EvidencePack) -> Result<Sha256> {
 pub fn encode_token(t: &ReplayToken) -> Result<String> {
     Ok(b64url(&normadb_types::jcs::to_jcs_bytes(t)?))
 }
-
 /// Decodes a replay token.
 ///
 /// # Errors
