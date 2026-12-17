@@ -254,6 +254,18 @@ impl LocalDurable {
         Ok(created)
     }
 
+    /// Removes every empty directory under the database root, bottom-up,
+    /// including the root itself, and forgets the root's cached durability.
+    /// Never touches anything above the root.
+    pub(crate) fn remove_empty_dirs(&self) -> Result<()> {
+        let result = remove_empty_dirs(&self.root);
+        let mut state = self.domain.state.lock();
+        state.dirty.clear();
+        state.pending_durable.clear();
+        state.durable.clear();
+        result
+    }
+
     fn ensure_dirs(&self, parent: &Path) -> Result<()> {
         let missing: Vec<PathBuf> = {
             let state = self.domain.state.lock();
@@ -384,6 +396,29 @@ impl LocalDurable {
             }
         }
         Ok(())
+    }
+}
+
+fn remove_empty_dirs(dir: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err("cannot read directory", dir, &e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err("cannot read directory", dir, &e))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|e| io_err("cannot inspect", &path, &e))?;
+        if kind.is_dir() {
+            remove_empty_dirs(&path)?;
+        }
+    }
+    match std::fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => Ok(()),
+        Err(e) => Err(io_err("cannot remove directory", dir, &e)),
     }
 }
 

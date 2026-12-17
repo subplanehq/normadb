@@ -431,6 +431,23 @@ impl ObjectStoreClient {
         }
     }
 
+    /// Removes empty local directories under the database root, including the
+    /// root itself, and forgets the cached durability of those directories.
+    /// A no-op on backends other than a local directory.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` for local directory failures or a failed blocking task.
+    pub async fn remove_empty_dirs(&self) -> Result<()> {
+        let Some(local) = &self.local else {
+            return Ok(());
+        };
+        let local = Arc::clone(local);
+        tokio::task::spawn_blocking(move || local.remove_empty_dirs())
+            .await
+            .map_err(|e| task_err("local remove-empty-dirs task failed", &e))?
+    }
+
     /// Lists every object under `rel_prefix` (a whole-component prefix such
     /// as `manifests` or `segments/00000000000000a1`; empty for the whole
     /// database), sorted by key.

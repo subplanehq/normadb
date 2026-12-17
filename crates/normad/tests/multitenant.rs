@@ -14,7 +14,7 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{standard_tokens, start, static_config, token, Client, ALL_PERMS, LEGAL};
+use common::{committed, standard_tokens, start, static_config, token, Client, ALL_PERMS, LEGAL};
 use normad::metrics::{MaintenanceOutcome, MaintenanceTask};
 use normad::{
     AuthConfig, DbRootConfig, MaintenanceConfig, MetricsDbLabelMode, OidcConfig, ServerConfig,
@@ -268,6 +268,52 @@ async fn lifecycle_endpoints_under_db_root() {
     assert!(!server.state().is_known("t3"));
     assert!(root.join("t3").join("_normadb.json").is_file());
     c.get("/v1/db/t3/head").await.ok(200);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_database_prunes_its_file_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = start(root_config(root)).await;
+    let c = Client::new(server.addr(), Some("alice-token"));
+    for name in ["t-delete", "t-keep"] {
+        c.post("/v1/databases", &json!({"name": name, "pack_toml": LEGAL}))
+            .await
+            .ok(201);
+        let st = committed(
+            &c,
+            name,
+            &[(
+                "nodes",
+                vec![json!({"uri": "/us/ny/lab/n1", "kind": "statute_section", "scope": "us/ny"})],
+            )],
+        )
+        .await;
+        assert_eq!(st["state"], "committed", "{st}");
+    }
+    assert!(root.join("t-delete/segments").is_dir());
+    assert!(root.join("t-delete/manifests").is_dir());
+    c.send_json(
+        "DELETE",
+        "/v1/databases/t-delete",
+        &json!({"confirm_database": "t-delete", "delete_data": true}),
+    )
+    .await
+    .ok(200);
+    assert!(
+        !root.join("t-delete").exists(),
+        "the database directory and its nested prefixes are pruned"
+    );
+    assert!(root.is_dir(), "the db_root survives");
+    assert!(root.join("t-keep").join("_normadb.json").is_file());
+    c.post(
+        "/v1/databases",
+        &json!({"name": "t-delete", "pack_toml": LEGAL}),
+    )
+    .await
+    .ok(201);
+    c.get("/v1/db/t-delete/head").await.ok(200);
     server.shutdown().await;
 }
 

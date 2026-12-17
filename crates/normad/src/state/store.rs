@@ -72,7 +72,8 @@ pub async fn open_store_blocking(
 
 /// Deletes every object of the database in `store`, `_normadb.json` and
 /// then `_deleting.json` last, so a deletion interrupted midway is resumed
-/// by running it again. Returns how many objects were deleted.
+/// by running it again, then removes empty local directories. Returns how
+/// many objects were deleted.
 ///
 /// # Errors
 ///
@@ -100,6 +101,7 @@ pub async fn delete_database_objects(store: &DatabaseStore) -> Result<usize, Nor
     }
     client.delete(layout::MARKER).await?;
     client.delete(layout::DELETING).await?;
+    client.remove_empty_dirs().await?;
     Ok(deleted.saturating_add(2))
 }
 

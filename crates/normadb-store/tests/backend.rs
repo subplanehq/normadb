@@ -111,6 +111,52 @@ async fn local_fs_backend() {
     assert!(root.join("a/z.bin").is_file());
 }
 
+#[tokio::test]
+async fn local_fs_remove_empty_dirs_prunes_only_empty_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let c = ObjectStoreClient::local_fs(&db_dir).unwrap();
+    assert!(c
+        .put_if_absent("segments/a/canonical/x.parquet", Bytes::from_static(b"x"))
+        .await
+        .unwrap());
+    assert!(c
+        .put_if_absent("manifests/1.json", Bytes::from_static(b"m"))
+        .await
+        .unwrap());
+    c.delete("segments/a/canonical/x.parquet").await.unwrap();
+    assert!(
+        db_dir.join("segments/a/canonical").is_dir(),
+        "a generic delete leaves directories alone"
+    );
+    c.remove_empty_dirs().await.unwrap();
+    assert!(!db_dir.join("segments").exists());
+    assert!(db_dir.join("manifests/1.json").is_file());
+    assert!(db_dir.is_dir(), "a non-empty root survives");
+    c.delete("manifests/1.json").await.unwrap();
+    c.remove_empty_dirs().await.unwrap();
+    assert!(!db_dir.exists(), "an empty database root is pruned");
+    assert!(dir.path().is_dir(), "the parent store root remains");
+    c.remove_empty_dirs().await.unwrap();
+    let recreated = ObjectStoreClient::local_fs(&db_dir).unwrap();
+    assert!(recreated
+        .put_if_absent("segments/a/canonical/x.parquet", Bytes::from_static(b"y"))
+        .await
+        .unwrap());
+    assert!(db_dir.join("segments/a/canonical/x.parquet").is_file());
+}
+
+#[tokio::test]
+async fn remote_remove_empty_dirs_is_a_no_op() {
+    let c = ObjectStoreClient::in_memory("db").unwrap();
+    assert!(c
+        .put_if_absent("segments/a/x.parquet", Bytes::from_static(b"x"))
+        .await
+        .unwrap());
+    c.remove_empty_dirs().await.unwrap();
+    assert_eq!(&c.get("segments/a/x.parquet").await.unwrap()[..], b"x");
+}
+
 /// Many racers creating one key through separate clients on one directory:
 /// exactly one wins and the stored bytes are the winner's, complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

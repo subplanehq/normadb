@@ -153,6 +153,7 @@ mod send_tests {
             0,
             Sha256::digest(b""),
         ));
+        assert_send(&client.remove_empty_dirs());
         assert_send(&client.digest_object("k"));
         assert_send(&store.put_wal_file("wal/00000000000000a1.parquet", bytes::Bytes::new()));
         assert_send(&store.read_draft("d"));
