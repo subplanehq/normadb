@@ -2,6 +2,7 @@
 //! redirect table, plus point reads of canonical rows and text
 //! (spec 02 §8 "Point reads", spec 04 §3–§11).
 
+mod carriers;
 mod commit;
 mod load;
 mod mentions;

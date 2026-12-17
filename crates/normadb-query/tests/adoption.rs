@@ -450,3 +450,39 @@ fn read_futures_are_send() {
         assert_send(&e.replay(id, r));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlay_adds_vectors_to_existing_passages_without_committing() {
+    let db = db(LEGAL).await;
+    let o = db
+        .ok(&B::new()
+            .node("/us/ny/ov/1", "statute_section", json!({}))
+            .vp("a", "/us/ny/ov/1", "Minimum wage rule.", json!({})))
+        .await;
+    let a = vid(&o, "a").get();
+    let mut b = B::new();
+    b.0.vectors.push(
+        serde_json::from_value(json!({
+            "version": a, "seq": 0, "space": "default", "vector": unit(1, 1024)
+        }))
+        .unwrap(),
+    );
+    let batch = build_overlay(&db, &b, &alice()).await;
+    let base = json!({
+        "query": {"vectors": {"default": unit(1, 1024)}},
+        "lifecycle": any_life(), "closure": null,
+        "retrieval": {"top_k": 5, "vector_mode": "exact", "collapse_variants": false}
+    });
+    let plain = db.query(base.clone()).await;
+    assert!(plain.pack.items.is_empty(), "{:?}", plain.pack.items);
+    let mut q = base.clone();
+    q["overlay"] = json!(batch.to_string());
+    let r = db
+        .overlay_modes_agree(&reader(&[]), q.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.pack.items[0].version.version_id.get(), a);
+    let still = db.query(q).await;
+    assert_eq!(still.pack.items.len(), 1);
+    assert!(db.query(base).await.pack.items.is_empty());
+}

@@ -12,6 +12,7 @@ use tokio::sync::OnceCell;
 
 use crate::acl::AclIndex;
 
+use super::carriers::{empty_cells, CarrierCells};
 use super::load::{load_segment, repatch_segment, repin, SEGMENT_LOAD_CONCURRENCY};
 use super::mentions::{CatalogMention, MentionIndex};
 use super::resolve::RedirectTable;
@@ -49,6 +50,8 @@ pub struct LoadedCommit {
     /// read from the `erasures` rows on first use.
     pub(super) erased_nodes: Arc<OnceCell<Arc<BTreeMap<NodeId, bool>>>>,
     pub(super) store: Arc<DatabaseStore>,
+    /// Carrier vectors per vector space, loaded on first use.
+    pub(super) carrier_spaces: Arc<CarrierCells>,
 }
 
 /// The pack and analyzers of an earlier commit, reused when the pack hash
@@ -134,6 +137,7 @@ impl LoadedCommit {
             .buffered(SEGMENT_LOAD_CONCURRENCY)
             .try_collect()
             .await?;
+        let carrier_spaces = Arc::new(empty_cells(&pack));
         let mut commit = Self {
             lexical_stats: manifest.lexical_stats.clone(),
             manifest,
@@ -149,6 +153,7 @@ impl LoadedCommit {
             mention_catalog: Arc::new(OnceCell::new()),
             erased_nodes: Arc::new(OnceCell::new()),
             store,
+            carrier_spaces,
         };
         let wal = commit.manifest.wal.clone();
         for w in &wal {

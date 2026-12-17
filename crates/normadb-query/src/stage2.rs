@@ -26,6 +26,8 @@ use crate::state::LoadedCommit;
 use crate::types::{QueryInput, RetrievalConfig, VectorMode};
 use crate::view::{VRef, View};
 
+mod vector;
+
 /// One scored passage.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PassageHit {
@@ -503,6 +505,7 @@ type LexicalPlans = BTreeMap<(String, usize), (Vec<Range<u64>>, Vec<TermInfo>)>;
 async fn load_sidecars(view: &View, s1: &Stage1, query: &QueryInput) -> Result<()> {
     let commit = &view.commit;
     let mut vectors = Vec::new();
+    let mut carriers = Vec::with_capacity(query.vectors.len());
     for space in query.vectors.keys() {
         for e in &s1.segs {
             if !e.passages.is_empty() {
@@ -510,6 +513,7 @@ async fn load_sidecars(view: &View, s1: &Stage1, query: &QueryInput) -> Result<(
                 vectors.push(async move { commit.vector(seg, space).await.map(drop) });
             }
         }
+        carriers.push(async move { commit.load_carriers(space).await });
     }
     let mut lexical = Vec::new();
     if query.text.as_deref().is_some_and(|t| !t.is_empty()) {
@@ -526,7 +530,10 @@ async fn load_sidecars(view: &View, s1: &Stage1, query: &QueryInput) -> Result<(
     let lexical = futures::stream::iter(lexical)
         .buffer_unordered(SIDECAR_FETCH_CONCURRENCY)
         .try_collect::<Vec<()>>();
-    futures::future::try_join(vectors, lexical).await?;
+    let carriers = futures::stream::iter(carriers)
+        .buffer_unordered(SIDECAR_FETCH_CONCURRENCY)
+        .try_collect::<Vec<()>>();
+    futures::future::try_join3(vectors, lexical, carriers).await?;
     Ok(())
 }
 
@@ -577,75 +584,6 @@ fn search_options(cfg: &RetrievalConfig) -> VectorSearchOptions {
         nprobe: cfg.nprobe.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         ..VectorSearchOptions::default()
     }
-}
-
-fn vector_channel(
-    view: &View,
-    s1: &Stage1,
-    (space, vector): (&str, &[f32]),
-    cfg: &RetrievalConfig,
-    pre: &Prefetched,
-    lists_probed: &mut u64,
-) -> Result<Channel> {
-    let code = query_code(view, space, vector)?;
-    let candidates = usize::try_from(cfg.candidates).unwrap_or(usize::MAX);
-    let options = search_options(cfg);
-    let work: Vec<&SegmentEligibility> = s1
-        .segs
-        .iter()
-        .filter(|e| !e.passages.is_empty())
-        .filter(|e| {
-            view.commit
-                .segments
-                .get(e.seg)
-                .is_some_and(|seg| seg.has_vector_space(space))
-        })
-        .collect();
-    let units: u64 = work.iter().map(|e| e.passages.len()).sum();
-    let per_segment = map_ordered(&work, units, |e| -> Result<(Vec<PassageHit>, u64)> {
-        let si = e.seg;
-        let vs = view
-            .commit
-            .segments
-            .get(si)
-            .and_then(|seg| seg.vector_loaded(space))
-            .ok_or_else(|| NormaError::corrupt("vector sidecar not loaded before stage 2"))?;
-        let ids = |p: PassageOrd| {
-            passage_ids(view, si, p.get())
-                .map_or((VersionId::MAX, u32::MAX), |(vid, _, r)| (vid, r))
-        };
-        let res = match pre.vector(space, si) {
-            Some(p) => vs.search_planned(&p.plan, &code, &e.passages, &p.fetched, ids)?,
-            None => vs.search_with_stats(&code, &e.passages, candidates, options, &NOTHING, ids)?,
-        };
-        let mut hits = Vec::with_capacity(res.hits.len());
-        for h in res.hits {
-            let (vid, vord, seqrank) = passage_ids(view, si, h.passage.get())
-                .ok_or_else(|| NormaError::corrupt("vector hit outside the rows sidecar"))?;
-            hits.push(PassageHit {
-                seg: si,
-                pord: h.passage.get(),
-                vid,
-                vord,
-                seqrank,
-                score: i128::from(h.score),
-            });
-        }
-        Ok((hits, res.lists_probed))
-    });
-    let per_segment = per_segment.into_iter().collect::<Result<Vec<_>>>()?;
-    let mut hits = Vec::with_capacity(per_segment.iter().map(|(h, _)| h.len()).sum());
-    for (h, probed) in per_segment {
-        *lists_probed = lists_probed.saturating_add(probed);
-        hits.extend(h);
-    }
-    top_hits(&mut hits, candidates);
-    Ok(Channel {
-        name: format!("vector:{space}"),
-        weight: view.pack().definition().rerank.vector_weight,
-        hits,
-        version_rank: BTreeMap::new(),
-    })
 }
 
 /// One `(field, term)` with its boost, scorer index and per-segment
@@ -822,7 +760,7 @@ pub(crate) fn run(
     };
     let mut lists = 0u64;
     for (space, vector) in &query.vectors {
-        out.channels.push(vector_channel(
+        out.channels.push(vector::vector_channel(
             view,
             s1,
             (space, vector),

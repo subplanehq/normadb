@@ -304,13 +304,6 @@ impl LoadedSegment {
         self.heavy.lexical.get(field).and_then(OnceCell::get)
     }
 
-    /// Whether the pack declares the vector space (so the segment has a
-    /// sidecar for it).
-    #[inline]
-    pub(crate) fn has_vector_space(&self, space: &str) -> bool {
-        self.heavy.vectors.contains_key(space)
-    }
-
     /// Whether the pack declares the lexical field.
     #[inline]
     pub(crate) fn heavy_has_lexical(&self, field: &str) -> bool {

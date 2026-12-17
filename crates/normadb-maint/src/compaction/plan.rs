@@ -155,8 +155,9 @@ fn rehome_pair(
 /// 2. **Rehome.** A live segment holding vectors added to passages of
 ///    another live segment (`ids.added_vectors`) is rewritten together with
 ///    that segment, each into its own output at its own level, moving the
-///    vectors to the segment holding their passages, where they become
-///    searchable. The plan names the carrier with the lowest ID and one
+///    vectors into the vector sidecar of the segment holding their passages
+///    (queries already serve them from the carrier before compaction). The
+///    plan names the carrier with the lowest ID and one
 ///    home; running it takes in the carrier's further homes within the merge
 ///    cap. Each plan leaves fewer added vectors, so this settles.
 /// 3. **Patch / tombstone ratio.** A segment whose state patch overrides

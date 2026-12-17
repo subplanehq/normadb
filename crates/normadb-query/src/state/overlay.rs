@@ -248,8 +248,10 @@ impl LoadedCommit {
                 sc,
             )?));
         }
+        let carrier_spaces = Arc::new(super::carriers::empty_cells(&self.pack));
         let mut commit = Self {
             segments,
+            carrier_spaces,
             lexical_stats: ov.lexical_stats.clone(),
             overlay: Some(batch),
             mentions: Arc::new(OnceCell::new()),

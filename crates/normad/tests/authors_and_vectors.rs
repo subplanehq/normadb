@@ -156,3 +156,70 @@ async fn the_committing_principal_cannot_review_its_own_version() {
         "the producer differs from the committing principal: {r}"
     );
 }
+
+fn pack_with_space(name: &str, dim: u32) -> String {
+    format!(
+        "{LEGAL}\n[[vector_space]]\nname = \"{name}\"\ndim = {dim}\nmetric = \"cosine\"\nclip = \"auto\"\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vectors_added_on_a_new_space_are_searchable_before_compaction() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let alice = anon.as_("alice-token");
+    let writer = anon.as_("writer-token");
+    let reader = anon.as_("reader-token");
+    create_legal(&anon, "law", None).await;
+    let ids = sections(&alice, &[(TS1, T_ORIG), (TS2, T_OVERTIME)]).await;
+    let pack = pack_with_space("alt", 1024);
+    let r = alice
+        .put_raw("/v1/db/law/pack", "application/toml", pack.as_bytes())
+        .await;
+    r.ok(200);
+    let query = |v: Vec<f32>| {
+        json!({"query": {"vectors": {"alt": v}}, "as_of": "2024-03-01",
+               "lifecycle": ["proposed", "verified"]})
+    };
+    let empty = reader
+        .post("/v1/db/law/query", &query(vector(1.0)))
+        .await
+        .ok(200);
+    assert!(item_ids(&empty).is_empty(), "{empty}");
+
+    let body = json!({"vectors": [{
+        "version": ids[0], "seq": 0, "space": "alt", "vector": vector(1.0)
+    }]});
+    Schemas::load().check("mutate-request", &body);
+    let out = writer.post("/v1/db/law/mutate", &body).await.ok(200);
+    assert!(out["tx"].as_u64().unwrap() > 0, "{out}");
+    let before = reader
+        .post("/v1/db/law/query", &query(vector(1.0)))
+        .await
+        .ok(200);
+    assert_eq!(item_ids(&before).first(), Some(&ids[0]), "{before}");
+
+    let mut row = json!({
+        "version": ids[1], "seq": 0, "space": "alt", "vector": vector(2.0)
+    });
+    row["vector"] = json!(base64_le(&vector(2.0)));
+    Schemas::load().check_ptr("batch-input", "/$defs/vectors", &row);
+    committed(&alice, "law", &[("vectors", vec![row])]).await;
+    let both = reader
+        .post("/v1/db/law/query", &query(vector(1.0)))
+        .await
+        .ok(200);
+    let found = item_ids(&both);
+    assert!(found.contains(&ids[0]) && found.contains(&ids[1]), "{both}");
+    let r = alice
+        .post("/v1/db/law/compact", &json!({"all": true}))
+        .await
+        .ok(200);
+    assert_eq!(r["compacted"], true, "{r}");
+    let after = reader
+        .post("/v1/db/law/query", &query(vector(1.0)))
+        .await
+        .ok(200);
+    assert_eq!(item_ids(&after), found, "{after}");
+    assert_eq!(before["items"][0], both["items"][0], "{both}");
+}

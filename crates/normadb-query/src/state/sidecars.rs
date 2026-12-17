@@ -171,7 +171,8 @@ impl LoadedCommit {
     }
 
     /// The vector sidecar of `space` in segment `seg`, read on first use;
-    /// `None` when the pack has no such space.
+    /// `None` when the pack has no such space or the segment predates an
+    /// online pack addition of the space and has no sidecar for it.
     ///
     /// # Errors
     ///
@@ -182,8 +183,14 @@ impl LoadedCommit {
         let Some(cell) = s.heavy.vectors.get(space) else {
             return Ok(None);
         };
+        if let Some(v) = cell.get() {
+            return Ok(Some(v));
+        }
+        let name = format!("vector.{space}");
+        if !s.entry.index.iter().any(|f| f.name == name) {
+            return Ok(None);
+        }
         cell.get_or_try_init(|| async {
-            let name = format!("vector.{space}");
             LazyVectorSidecar::from_sections(&self.open_index(s, &name).await?)
         })
         .await
