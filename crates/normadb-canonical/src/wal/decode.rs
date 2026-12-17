@@ -6,7 +6,7 @@ use arrow::array::{
 };
 use arrow::datatypes::Int8Type;
 use bytes::Bytes;
-use normadb_types::{DbId, SegmentId};
+use normadb_types::{DbId, SegmentId, Tx};
 use serde_json::Value;
 
 use crate::error::Result;
@@ -304,7 +304,8 @@ fn decode_batch(
     Ok(())
 }
 
-/// Decodes and validates a WAL entry written by [`encode_wal_parquet`](crate::wal::encode_wal_parquet).
+/// Decodes and validates a WAL entry written by [`encode_wal_parquet`](crate::wal::encode_wal_parquet),
+/// returning the `tx` its rows carry (when it has rows).
 ///
 /// # Errors
 ///
@@ -315,7 +316,7 @@ fn decode_batch(
 /// record type, a vector component is not finite, or a payload is not JSON,
 /// has missing, unknown or mistyped fields, or is not the canonical encoding
 /// of its row; a backend error if the Parquet bytes cannot be decoded.
-pub fn decode_wal_parquet(bytes: impl Into<Bytes>) -> Result<WalTables> {
+pub fn decode_wal_parquet_with_tx(bytes: impl Into<Bytes>) -> Result<(Option<Tx>, WalTables)> {
     let bytes: Bytes = bytes.into();
     let format = ParquetFormat::new();
     let v2 = check_key_values(&format.read_key_values(&bytes)?)?;
@@ -330,5 +331,14 @@ pub fn decode_wal_parquet(bytes: impl Into<Bytes>) -> Result<WalTables> {
     for batch in format.scan(&bytes, None, None)? {
         decode_batch(&batch, &mut cur, &mut out, v2)?;
     }
-    Ok(out)
+    Ok((cur.tx.and_then(Tx::new), out))
+}
+
+/// Decodes and validates a WAL entry written by [`encode_wal_parquet`](crate::wal::encode_wal_parquet).
+///
+/// # Errors
+///
+/// As [`decode_wal_parquet_with_tx`].
+pub fn decode_wal_parquet(bytes: impl Into<Bytes>) -> Result<WalTables> {
+    decode_wal_parquet_with_tx(bytes).map(|(_, tables)| tables)
 }

@@ -18,15 +18,13 @@ use normadb_store::{layout, Manifest};
 use normadb_types::{
     Day, EdgeId, ErrorCode, MentionId, NodeId, Permission, Sha256, TargetType, Tx, VersionId,
 };
-use normadb_write::build::segment::load_wal_data;
 use normadb_write::build::SnapshotView;
-use normadb_write::commit::{current_state_hash, derive_changes_from_wal};
+use normadb_write::commit::{current_state_hash, stored_wal_changes};
 use serde_json::{json, Value};
 
 use super::{pack_json, parse_tx_path, query_params, sha_hex, Reply, St, StrictJson};
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{authorize, DbCtx, Need};
-use crate::state::HeadState;
 
 pub(super) fn head_json(m: &Manifest, sha: &Sha256) -> Value {
     json!({
@@ -406,33 +404,6 @@ pub(super) async fn changes(
         .map_err(|e| ctx.err(e))
 }
 
-/// The change rows of write-ahead log commit `tx` whose
-/// `changes/<tx>.parquet` is missing (lost between the manifest create and
-/// the change-log write), derived from its WAL entry exactly as the
-/// committer derives them (spec 03 §9.1). `None` when `tx` added no WAL
-/// entry or the entry is gone.
-async fn wal_changes(ctx: &DbCtx, tx: Tx, state: &HeadState) -> ApiResult<Option<Vec<ChangeRow>>> {
-    let (m, _) = match ctx.db.store.read_manifest_arc(tx).await {
-        Ok(m) => m,
-        Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let Some(entry) = m.wal.iter().find(|w| w.tx == tx) else {
-        return Ok(None);
-    };
-    let data = match load_wal_data(&ctx.db.store, entry).await {
-        Ok(d) => d,
-        Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    Ok(Some(derive_changes_from_wal(
-        tx,
-        &data,
-        state.snapshot(),
-        m.settings.changelog_uris,
-    )))
-}
-
 pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> ApiResult<Reply> {
     let state = ctx.db.head_state().await?;
     let head_tx = state.tx().ok_or_else(|| {
@@ -455,10 +426,22 @@ pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> Api
         };
         let rows: Option<Vec<ChangeRow>> = match client.get_opt(&layout::change_path(tx)).await? {
             Some(bytes) => {
-                let batches = format.scan(&bytes, None, None)?;
-                Some(batches_to_rows(&batches)?)
+                let parsed = format
+                    .scan(&bytes, None, None)
+                    .and_then(|batches| batches_to_rows(&batches));
+                match parsed {
+                    Ok(rows) => Some(rows),
+                    Err(e) => {
+                        match stored_wal_changes(&ctx.db.store, tx, state.snapshot()).await? {
+                            Some((_, _, rows)) => Some(rows),
+                            None => return Err(e.into()),
+                        }
+                    }
+                }
             }
-            None => wal_changes(ctx, tx, &state).await?,
+            None => stored_wal_changes(&ctx.db.store, tx, state.snapshot())
+                .await?
+                .map(|(_, _, rows)| rows),
         };
         for r in rows.iter().flatten() {
             let visible = match snap {

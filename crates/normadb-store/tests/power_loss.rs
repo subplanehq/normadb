@@ -127,6 +127,10 @@ fn files_of(n: u64) -> Vec<(String, Bytes)> {
             format!("wal/{}.parquet", segment_id(n)),
             pattern(700, seed.wrapping_add(13)),
         ),
+        (
+            format!("patches/{}/{:020}.nrmx", segment_id(n), n),
+            pattern(500, seed.wrapping_add(17)),
+        ),
     ]
 }
 
@@ -164,6 +168,8 @@ async fn run_workload(dir: &Path, cut_after: Option<u64>) {
             .unwrap();
         let (wal, bytes) = files.next().unwrap();
         store.put_wal_file(&wal, bytes).await.unwrap();
+        let (patch, bytes) = files.next().unwrap();
+        store.client().put_overwrite(&patch, bytes).await.unwrap();
         let sha = store
             .commit_manifest(&manifest(n, prev))
             .await

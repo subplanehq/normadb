@@ -14,7 +14,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use common::*;
 use normadb_canonical::CanonicalFormat;
-use normadb_store::{layout, FileRef, Manifest};
+use normadb_store::{layout, DatabaseStore, FileRef, Manifest};
 use normadb_types::{CommitKind, ErrorCode, SegmentId, TargetType};
 use normadb_write::build::segment::load_wal_data;
 use normadb_write::build::{
@@ -23,7 +23,8 @@ use normadb_write::build::{
     SupersessionPolicy,
 };
 use normadb_write::commit::{
-    derive_changes_from_wal, Committer, GroupCommitter, GroupConfig, GroupOp, GROUP_CONFLICT_RULE,
+    derive_changes_from_wal, stored_wal_changes, Committer, GroupCommitter, GroupConfig, GroupOp,
+    GROUP_CONFLICT_RULE,
 };
 use serde_json::json;
 
@@ -192,6 +193,34 @@ async fn a_crash_between_the_round_trips_leaves_an_orphan_that_is_never_reused()
         .await
         .unwrap();
     assert_eq!(c2.snapshot().await.unwrap().convert::<Layered>(), loaded);
+}
+
+#[tokio::test]
+async fn stored_change_rows_fail_when_change_log_and_wal_entry_are_both_missing() {
+    let d = db(KT).await;
+    let o = d.c.commit_wal_batch(op(&section(1))).await.unwrap();
+    let head = d.head().await;
+    let entry = head.wal.iter().find(|w| w.tx == o.tx).unwrap().clone();
+    let snap = d.loaded(&head).await;
+    let fresh = DatabaseStore::new(d.store.client().clone());
+    d.store
+        .client()
+        .delete(&layout::change_path(o.tx))
+        .await
+        .unwrap();
+    let rows = stored_wal_changes(&fresh, o.tx, &snap)
+        .await
+        .unwrap()
+        .unwrap()
+        .2;
+    assert!(!rows.is_empty());
+    d.store.client().delete(&entry.data.path).await.unwrap();
+    let reopened = DatabaseStore::new(d.store.client().clone());
+    let e = stored_wal_changes(&reopened, o.tx, &snap)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Corrupt);
+    assert!(e.message().contains("both missing"), "{e:?}");
 }
 
 #[tokio::test]

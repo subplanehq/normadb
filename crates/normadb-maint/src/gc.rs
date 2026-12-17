@@ -88,6 +88,7 @@ use crate::content::{
     version_has_content, Removal,
 };
 use crate::fanout::{find_first_ordered, try_join_ordered, IO_CONCURRENCY, REBUILD_CONCURRENCY};
+use crate::gc_delete::SweepDeletes;
 use crate::leases::list_active_leases;
 use crate::scrub::{scrub_erasure_traces, ScrubReport};
 use crate::wal_flush::{execute_wal_flush, select_wal_flush_plan, WalFlushTrigger};
@@ -820,30 +821,6 @@ enum SweepMode {
     ForceErasure,
 }
 
-/// Deletes `path` when it exists. With `written_by = Some(t)`, an object the
-/// store last modified after `t` is kept and counted as pending: it may be
-/// an upload still in flight, or the caller's clock may run behind the
-/// store's.
-async fn delete_existing(
-    store: &DatabaseStore,
-    path: &str,
-    written_by: Option<TimestampUs>,
-    report: &mut GcSweepReport,
-) -> Result<()> {
-    match store.client().head(path).await {
-        Ok(meta) if written_by.is_some_and(|t| meta.last_modified > t) => {
-            report.pending += 1;
-        }
-        Ok(_) => {
-            store.client().delete(path).await?;
-            report.deleted.push(path.to_owned());
-        }
-        Err(e) if e.code() == ErrorCode::NotFound => report.already_missing += 1,
-        Err(e) => return Err(e),
-    }
-    Ok(())
-}
-
 async fn sweep(
     store: &DatabaseStore,
     now_us: TimestampUs,
@@ -861,6 +838,7 @@ async fn sweep(
     let draft_cutoff = TimestampUs(now_us.0.saturating_sub(draft_ttl));
     let mut report = GcSweepReport::default();
     let mut handled: BTreeSet<String> = BTreeSet::new();
+    let mut deletes = SweepDeletes::default();
     for (tx, _) in store.list_gc_plans().await? {
         let Some(plan) = store.read_gc_plan(tx).await? else {
             continue;
@@ -906,7 +884,7 @@ async fn sweep(
             }
             if is_under(f, layout::STAGING) {
                 if due {
-                    delete_existing(store, f, None, &mut report).await?;
+                    deletes.delete(store, f, None, &mut report).await?;
                 } else {
                     report.pending += 1;
                 }
@@ -914,7 +892,9 @@ async fn sweep(
             }
             if layout::parse_draft_path(f).is_some() {
                 if due {
-                    delete_existing(store, f, Some(draft_cutoff), &mut report).await?;
+                    deletes
+                        .delete(store, f, Some(draft_cutoff), &mut report)
+                        .await?;
                 } else {
                     report.pending += 1;
                 }
@@ -927,16 +907,15 @@ async fn sweep(
             let forced_now = lv.erasure_forced.contains(f)
                 && (lv.immediate.contains(f) || mode == SweepMode::ForceErasure);
             if forced_now {
-                delete_existing(store, f, None, &mut report).await?;
+                deletes.delete(store, f, None, &mut report).await?;
             } else if due {
-                delete_existing(store, f, settled_by, &mut report).await?;
+                deletes.delete(store, f, settled_by, &mut report).await?;
             } else {
                 report.pending += 1;
             }
         }
         if due {
-            store.delete_gc_plan(tx).await?;
-            report.plans_completed.push(tx);
+            deletes.complete_plan(tx);
         } else {
             report.plans_pending.push(tx);
         }
@@ -946,9 +925,10 @@ async fn sweep(
             continue;
         }
         if lv.immediate.contains(f) || mode == SweepMode::ForceErasure {
-            delete_existing(store, f, None, &mut report).await?;
+            deletes.delete(store, f, None, &mut report).await?;
         }
     }
+    deletes.finish(store, &mut report).await?;
     if lv.head_tx.is_some() {
         let uploads = abort_stale_multipart_uploads(store, now_us, lv.grace_secs).await?;
         report.aborted_uploads = uploads.aborted;

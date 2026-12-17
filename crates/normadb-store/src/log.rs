@@ -213,7 +213,9 @@ impl DatabaseStore {
             return Ok(());
         }
         let bytes = Bytes::from(to_record_bytes(&HeadHint { tx })?);
-        self.client().put_overwrite(layout::HEAD, bytes).await
+        self.client()
+            .put_overwrite_best_effort(layout::HEAD, bytes)
+            .await
     }
 
     /// Reads manifest `tx` and its hash, shared. Checks that `tx` matches
@@ -737,7 +739,9 @@ impl DatabaseStore {
         self.cache().unpin_manifest_set(holder)
     }
 
-    /// Writes `views/<tx>.json` (canonical JSON) with create-if-absent.
+    /// Writes `views/<tx>.json` (canonical JSON) with create-if-absent,
+    /// best-effort: the view is derived from the manifest and its absence or
+    /// damage is answered from the manifest.
     ///
     /// Identical content already present is accepted. Different content is
     /// `conflict`: views are immutable, so a committer should write the view
@@ -750,28 +754,45 @@ impl DatabaseStore {
     /// store errors.
     pub async fn write_view(&self, view: &ViewDocument) -> Result<()> {
         let bytes = Bytes::from(to_record_bytes(view)?);
-        self.put_immutable(&layout::view_path(view.tx), bytes)
-            .await
-            .map(|_| ())
+        let path = layout::view_path(view.tx);
+        let sha256 = Sha256::digest(&bytes);
+        if !self
+            .client()
+            .put_if_absent_best_effort(&path, bytes)
+            .await?
+        {
+            let existing = self.client().get(&path).await?;
+            if Sha256::digest(&existing) != sha256 {
+                return Err(conflict(format!(
+                    "{path} already exists with different content"
+                )));
+            }
+        }
+        Ok(())
     }
 
-    /// Reads `views/<tx>.json`.
+    /// Reads `views/<tx>.json`; a missing or damaged stored view is rebuilt
+    /// from manifest `tx`.
     ///
     /// # Errors
     ///
-    /// `not_found` when the view is missing, `corrupt` when it is unreadable or
-    /// names another `tx`, and store errors.
+    /// `not_found` when neither the view nor manifest `tx` exists, `corrupt`
+    /// when the manifest is unreadable, and store errors.
     pub async fn read_view(&self, tx: Tx) -> Result<ViewDocument> {
         let path = layout::view_path(tx);
-        let bytes = self.client().get(&path).await?;
-        let v: ViewDocument = from_record_bytes(&path, &bytes)?;
-        if v.tx != tx {
-            return Err(NormaError::corrupt(format!(
-                "{path} holds the view of tx {}",
-                v.tx
-            )));
+        if let Some(bytes) = self.client().get_opt(&path).await? {
+            match from_record_bytes::<ViewDocument>(&path, &bytes) {
+                Ok(v) if v.tx == tx => return Ok(v),
+                Ok(_) => {
+                    warn!(tx = %tx, "ignoring a view that names another commit");
+                }
+                Err(e) => {
+                    warn!(tx = %tx, error = %e, "ignoring an unreadable view");
+                }
+            }
         }
-        Ok(v)
+        let (m, h) = self.read_manifest(tx).await?;
+        Ok(ViewDocument::from_manifest(&m, h))
     }
 
     /// Reads `views/<tx>.json` and checks it against committed manifest `tx`.

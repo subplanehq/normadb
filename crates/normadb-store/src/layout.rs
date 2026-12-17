@@ -152,6 +152,22 @@ pub fn patch_path(segment: SegmentId, tx: Tx) -> String {
     format!("{PATCHES}/{segment}/{:020}.nrmx", tx.get())
 }
 
+/// Whether `path` is a cumulative state patch
+/// (`patches/<segment_id:016x>/<tx:020>.nrmx`).
+#[must_use]
+pub fn is_patch_file(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(PATCHES).and_then(|r| r.strip_prefix('/')) else {
+        return false;
+    };
+    let Some((segment, file)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some(stem) = file.strip_suffix(".nrmx") else {
+        return false;
+    };
+    parse_segment_hex(segment).is_some() && parse_tx_digits(stem).is_some()
+}
+
 /// `changes/<tx:020>.parquet`.
 #[must_use]
 #[inline]

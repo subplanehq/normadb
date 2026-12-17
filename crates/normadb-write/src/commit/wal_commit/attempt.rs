@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 
 use crate::build::{CompactSnapshot, SegmentData};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
-use crate::commit::changelog::{encode_change_log, put_change_log, write_view, ChangeLog};
+use crate::commit::changelog::{
+    encode_change_log, put_change_log_best_effort, write_view, ChangeLog,
+};
 use crate::commit::committer::{
     add_stats, head_adjacency, head_attrs, take_spill_fault, CachedSnapshot, CommitOutcome,
     Committer, FactCommit, FactResult, MainSegment, State, FOLD_DELTA_CAP,
@@ -328,7 +330,7 @@ impl Committer {
         }
         match encode_change_log(m.db_id, m.tx, &log, m.settings.changelog_uris) {
             Ok(bytes) => {
-                if let Err(e) = put_change_log(store, m.tx, bytes).await {
+                if let Err(e) = put_change_log_best_effort(store, m.tx, bytes).await {
                     tracing::warn!(tx = %m.tx, error = %e, "change log write failed (recoverable from the WAL)");
                 }
             }

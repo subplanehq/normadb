@@ -1168,3 +1168,31 @@ async fn an_author_committing_under_another_producer_cannot_approve_its_own_item
         .ok(200);
     assert_progress(&r, true, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_fails_loudly_when_change_log_and_wal_entry_are_both_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("law");
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    create_legal(&anon, "law", Some(&format!("file://{}", root.display()))).await;
+    let body = json!({"nodes": [tnode(TS1)],
+                      "versions": [version("v1", TS1, T_ORIG, "2020-01-01", "2019-12-01")]});
+    let out = check_outcome(&writer.post("/v1/db/law/mutate", &body).await);
+    let tx = out["tx"].as_u64().unwrap();
+    std::fs::remove_file(root.join("changes").join(format!("{tx:020}.parquet"))).unwrap();
+    for entry in std::fs::read_dir(root.join("wal")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let r = anon
+        .as_("reader-token")
+        .get(&format!("/v1/db/law/changes?from_tx={}&limit=1000", tx - 1))
+        .await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (500, "corrupt"),
+        "{}",
+        r.json()
+    );
+}

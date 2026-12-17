@@ -8,7 +8,9 @@ use normadb_pack::DomainPack;
 use normadb_store::{layout, Manifest};
 use normadb_types::{ErrorCode, NormaError, Result, Sha256, Tx};
 
-use crate::commit::changelog::{derive_changes_from_wal, encode_change_rows, put_change_log};
+use crate::commit::changelog::{
+    derive_changes_from_wal, encode_change_rows, put_change_log_best_effort,
+};
 use crate::commit::committer::{Committer, State};
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
 use crate::commit::idempotency::check_replay;
@@ -245,7 +247,7 @@ impl Committer {
             let snap = self.head_snapshot(st, &head, sha).await?;
             let rows = derive_changes_from_wal(tx, data, &*snap, m.settings.changelog_uris);
             let bytes = encode_change_rows(m.db_id, &rows)?;
-            put_change_log(store, tx, bytes).await
+            put_change_log_best_effort(store, tx, bytes).await
         }
         .await;
         match recovered {

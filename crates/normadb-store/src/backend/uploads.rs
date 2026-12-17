@@ -14,7 +14,7 @@ use object_store::{MultipartUpload, PutMultipartOptions, PutPayload};
 use tracing::warn;
 
 use crate::layout;
-use crate::local::{Publish, Source};
+use crate::local::{Durability, Publish, Source};
 use crate::multipart;
 use crate::records::{
     from_record_bytes, to_record_bytes, MultipartUploadRecord, PendingMultipartUpload,
@@ -69,6 +69,7 @@ impl ObjectStoreClient {
                     rel_path,
                     Source::Bytes(bytes),
                     Publish::CreateIfAbsent,
+                    Durability::Now,
                 )
                 .await;
         }
@@ -225,7 +226,13 @@ impl ObjectStoreClient {
                 len: expected_size,
             };
             return self
-                .write_local(local, rel_path, source, Publish::CreateIfAbsent)
+                .write_local(
+                    local,
+                    rel_path,
+                    source,
+                    Publish::CreateIfAbsent,
+                    Durability::Now,
+                )
                 .await;
         }
         let len = usize::try_from(expected_size).map_err(|_| {

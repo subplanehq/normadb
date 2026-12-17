@@ -213,7 +213,7 @@ impl Committer {
                 })?;
                 self.store
                     .client()
-                    .put_overwrite(
+                    .put_overwrite_best_effort(
                         &layout::batch_shard_path(&record.shard)?,
                         Bytes::from(bytes),
                     )
@@ -232,7 +232,7 @@ impl Committer {
             })?;
             self.store
                 .client()
-                .put_overwrite(
+                .put_overwrite_best_effort(
                     &layout::batch_shard_path(layout::BATCH_SHARD_INDEX)?,
                     Bytes::from(bytes),
                 )

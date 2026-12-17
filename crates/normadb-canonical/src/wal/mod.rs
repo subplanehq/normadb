@@ -42,7 +42,7 @@ mod record;
 #[cfg(test)]
 mod tests;
 
-pub use decode::decode_wal_parquet;
+pub use decode::{decode_wal_parquet, decode_wal_parquet_with_tx};
 pub use encode::encode_wal_parquet;
 
 use std::collections::BTreeMap;

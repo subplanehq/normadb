@@ -50,7 +50,8 @@ pub use text_blocks::{
     MAX_TEXT_BLOCK_BYTES,
 };
 pub use wal::{
-    decode_wal_parquet, encode_wal_parquet, WalRecordType, WalTables, MAX_WAL_VECTOR_SPACES,
+    decode_wal_parquet, decode_wal_parquet_with_tx, encode_wal_parquet, WalRecordType, WalTables,
+    MAX_WAL_VECTOR_SPACES,
 };
 
 /// The version of this crate, as set in the workspace manifest.

@@ -14,7 +14,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload}
 use sha2::Digest as _;
 
 use crate::layout;
-use crate::local::{DirSync, LocalDurable, LocalWriteProbe, Publish, Source};
+use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish, Source};
 use crate::multipart::MultipartConfig;
 
 use super::config::parse_prefix;
@@ -132,11 +132,13 @@ impl ObjectStoreClient {
         ))
     }
 
-    /// A local directory, created if absent. Every write is durable before
-    /// it returns: a full write to a temporary name, `fsync`, then `link()`
-    /// for create-if-absent or `rename()` for an overwrite, and an `fsync`
-    /// of the parent directory (spec 02 §2). Segment and WAL files defer
-    /// their directory sync to the next manifest or other write.
+    /// A local directory, created if absent. Every durable write is durable
+    /// before it returns: a full write to a temporary name, `fsync`, then
+    /// `link()` for create-if-absent or `rename()` for an overwrite, and an
+    /// `fsync` of the parent directory (spec 02 §2). Segment, patch and WAL
+    /// files defer their directory sync to the next manifest or other write;
+    /// hints and derived records use the best-effort methods and are not
+    /// fsynced.
     ///
     /// # Errors
     ///
@@ -171,17 +173,15 @@ impl ObjectStoreClient {
         rel_path: &str,
         source: Source,
         publish: Publish,
+        durability: Durability,
     ) -> Result<bool> {
         let dest = local.file_of(&self.full_path(rel_path)?)?;
-        let names_no_manifest_yet =
-            layout::is_segment_file(rel_path) || layout::parse_wal_path(rel_path).is_some();
-        let sync = if publish == Publish::CreateIfAbsent && names_no_manifest_yet {
-            DirSync::BeforeNextCommitVisibleWrite
-        } else {
-            DirSync::BeforeReturning
+        let durability = match durability {
+            Durability::Now if defers_dir_sync(rel_path) => Durability::Deferred,
+            other => other,
         };
         let local = Arc::clone(local);
-        tokio::task::spawn_blocking(move || local.write(&dest, &source, publish, sync))
+        tokio::task::spawn_blocking(move || local.write(&dest, &source, publish, durability))
             .await
             .map_err(|e| task_err("local durable write task failed", &e))?
     }
@@ -359,6 +359,28 @@ impl ObjectStoreClient {
     /// `unavailable` when the backend lacks create-if-absent or fails, and
     /// `invalid_request` for a bad key.
     pub async fn put_if_absent(&self, rel_path: &str, bytes: Bytes) -> Result<bool> {
+        self.put_if_absent_with(rel_path, bytes, Durability::Now)
+            .await
+    }
+
+    /// Like [`ObjectStoreClient::put_if_absent`] for a hint or derived
+    /// object whose absence or damage on a local filesystem is tolerated by
+    /// its readers. A local write skips file and directory fsyncs.
+    ///
+    /// # Errors
+    ///
+    /// As [`ObjectStoreClient::put_if_absent`].
+    pub async fn put_if_absent_best_effort(&self, rel_path: &str, bytes: Bytes) -> Result<bool> {
+        self.put_if_absent_with(rel_path, bytes, Durability::BestEffort)
+            .await
+    }
+
+    async fn put_if_absent_with(
+        &self,
+        rel_path: &str,
+        bytes: Bytes,
+        durability: Durability,
+    ) -> Result<bool> {
         if let Some(local) = &self.local {
             return self
                 .write_local(
@@ -366,6 +388,7 @@ impl ObjectStoreClient {
                     rel_path,
                     Source::Bytes(bytes),
                     Publish::CreateIfAbsent,
+                    durability,
                 )
                 .await;
         }
@@ -395,6 +418,31 @@ impl ObjectStoreClient {
         }
     }
 
+    /// Makes already-published local objects durable: syncs each file's
+    /// contents, then each distinct parent directory once. A no-op on
+    /// backends other than a local directory.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a bad key, `unavailable` for local directory
+    /// failures or a failed blocking task.
+    pub async fn make_durable(&self, rel_paths: &[String]) -> Result<()> {
+        let Some(local) = &self.local else {
+            return Ok(());
+        };
+        if rel_paths.is_empty() {
+            return Ok(());
+        }
+        let mut files = Vec::with_capacity(rel_paths.len());
+        for rel_path in rel_paths {
+            files.push(local.file_of(&self.full_path(rel_path)?)?);
+        }
+        let local = Arc::clone(local);
+        tokio::task::spawn_blocking(move || local.make_durable(&files))
+            .await
+            .map_err(|e| task_err("local make-durable task failed", &e))?
+    }
+
     /// Unconditionally writes an object.
     ///
     /// Only for the mutable keys of the layout: `_head.json` and
@@ -405,9 +453,37 @@ impl ObjectStoreClient {
     ///
     /// `invalid_request` for a bad key, and `unavailable` for backend failures.
     pub async fn put_overwrite(&self, rel_path: &str, bytes: Bytes) -> Result<()> {
+        self.put_overwrite_with(rel_path, bytes, Durability::Now)
+            .await
+    }
+
+    /// Like [`ObjectStoreClient::put_overwrite`] for a hint or derived
+    /// object whose absence or damage on a local filesystem is tolerated by
+    /// its readers. A local write skips file and directory fsyncs.
+    ///
+    /// # Errors
+    ///
+    /// As [`ObjectStoreClient::put_overwrite`].
+    pub async fn put_overwrite_best_effort(&self, rel_path: &str, bytes: Bytes) -> Result<()> {
+        self.put_overwrite_with(rel_path, bytes, Durability::BestEffort)
+            .await
+    }
+
+    async fn put_overwrite_with(
+        &self,
+        rel_path: &str,
+        bytes: Bytes,
+        durability: Durability,
+    ) -> Result<()> {
         if let Some(local) = &self.local {
-            self.write_local(local, rel_path, Source::Bytes(bytes), Publish::Overwrite)
-                .await?;
+            self.write_local(
+                local,
+                rel_path,
+                Source::Bytes(bytes),
+                Publish::Overwrite,
+                durability,
+            )
+            .await?;
             return Ok(());
         }
         let path = self.full_path(rel_path)?;
@@ -539,6 +615,12 @@ impl ObjectStoreClient {
         verify_bytes(rel_path, &bytes, expected_size, expected_sha256)?;
         Ok(bytes)
     }
+}
+
+fn defers_dir_sync(rel_path: &str) -> bool {
+    layout::is_segment_file(rel_path)
+        || layout::parse_wal_path(rel_path).is_some()
+        || layout::is_patch_file(rel_path)
 }
 
 impl std::fmt::Display for ObjectStoreClient {

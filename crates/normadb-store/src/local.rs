@@ -1,19 +1,19 @@
 //! Durable writes to a local directory (spec 02 §2).
 //!
-//! Every write to a `file://` store is made durable here: the bytes
+//! Every durable write to a `file://` store is made durable here: the bytes
 //! go to a staged name `<key>#<n>` (hidden from listings), the staged file is
 //! fsynced, then published with `link()` for create-if-absent (never
 //! `rename()`, which would replace an existing manifest and break fencing)
 //! or `rename()` for the documented overwrites, and the parent directory is
 //! fsynced. A directory created on the way is made durable by fsyncing its
-//! parent.
+//! parent. A best-effort write of a hint or derived record skips both syncs.
 //!
-//! Directory syncs are coalesced per database root: a segment or WAL file
-//! only marks its directories dirty, and the next commit-visible write (a
-//! manifest, or any other key) syncs every dirty directory once before it
+//! Directory syncs are coalesced per database root: a segment, patch or WAL
+//! file only marks its directories dirty, and the next commit-visible write
+//! (a manifest, or any other key) syncs every dirty directory once before it
 //! publishes, so a group commit pays one directory sync per directory per
-//! group. Nothing names a segment or WAL file before a manifest does, so a
-//! manifest never becomes durable before the files it names.
+//! group. Nothing names a segment, patch or WAL file before a manifest does,
+//! so a manifest never becomes durable before the files it names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -81,11 +81,18 @@ pub(crate) enum Publish {
     Overwrite,
 }
 
-/// When the directories of a write are synced.
+/// When the bytes and directory entry of a local write are synced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DirSync {
-    BeforeReturning,
-    BeforeNextCommitVisibleWrite,
+pub(crate) enum Durability {
+    /// Sync the staged bytes and the parent directory before returning.
+    Now,
+    /// Sync the staged bytes now and the parent directory before the next
+    /// commit-visible write.
+    Deferred,
+    /// Sync neither the bytes nor the directory; only for hints and derived
+    /// records that readers ignore, recover, or rebuild when missing or
+    /// damaged.
+    BestEffort,
 }
 
 #[derive(Debug, Default)]
@@ -216,6 +223,31 @@ impl LocalDurable {
         }
     }
 
+    /// Syncs the contents of every already-published file and then each
+    /// distinct parent directory once, in one shared flush.
+    pub(crate) fn make_durable(&self, files: &[PathBuf]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        for path in files {
+            let parent = path
+                .parent()
+                .filter(|p| p.starts_with(&self.root))
+                .ok_or_else(|| {
+                    NormaError::invalid_request(format!(
+                        "{} is outside the database directory",
+                        path.display()
+                    ))
+                })?;
+            let file = File::open(path).map_err(|e| io_err("cannot open", path, &e))?;
+            file.sync_all()
+                .map_err(|e| io_err("cannot sync", path, &e))?;
+            self.observe(&LocalWriteStep::FileSynced(path));
+            self.mark_dirty(parent);
+        }
+        self.flush()
+    }
+
     /// Writes `source` durably to `dest`. Returns `false` when
     /// `Publish::CreateIfAbsent` found an existing file, which is left
     /// untouched.
@@ -224,7 +256,7 @@ impl LocalDurable {
         dest: &Path,
         source: &Source,
         publish: Publish,
-        sync: DirSync,
+        durability: Durability,
     ) -> Result<bool> {
         let parent = dest
             .parent()
@@ -236,20 +268,22 @@ impl LocalDurable {
                 ))
             })?;
         self.ensure_dirs(parent)?;
-        let staged = self.stage(dest, source)?;
-        let published = match sync {
-            DirSync::BeforeReturning => self
+        let staged = self.stage(dest, source, durability != Durability::BestEffort)?;
+        let published = match durability {
+            Durability::Now => self
                 .flush()
                 .and_then(|()| self.publish(&staged, dest, publish)),
-            DirSync::BeforeNextCommitVisibleWrite => self.publish(&staged, dest, publish),
+            Durability::Deferred | Durability::BestEffort => self.publish(&staged, dest, publish),
         };
         if published.is_err() {
             remove_staged(&staged);
         }
         let created = published?;
-        self.mark_dirty(parent);
-        if sync == DirSync::BeforeReturning {
-            self.flush()?;
+        if durability != Durability::BestEffort {
+            self.mark_dirty(parent);
+            if durability == Durability::Now {
+                self.flush()?;
+            }
         }
         Ok(created)
     }
@@ -300,20 +334,26 @@ impl LocalDurable {
         Ok(())
     }
 
-    fn stage(&self, dest: &Path, source: &Source) -> Result<PathBuf> {
+    fn stage(&self, dest: &Path, source: &Source, sync_contents: bool) -> Result<PathBuf> {
         let (mut file, staged) = create_staged(dest)?;
         let written = write_source(&mut file, source, &staged);
         let synced = written.and_then(|()| {
             self.observe(&LocalWriteStep::FileWritten(&staged));
-            file.sync_all()
-                .map_err(|e| io_err("cannot sync", &staged, &e))
+            if sync_contents {
+                file.sync_all()
+                    .map_err(|e| io_err("cannot sync", &staged, &e))
+            } else {
+                Ok(())
+            }
         });
         if let Err(e) = synced {
             drop(file);
             remove_staged(&staged);
             return Err(e);
         }
-        self.observe(&LocalWriteStep::FileSynced(&staged));
+        if sync_contents {
+            self.observe(&LocalWriteStep::FileSynced(&staged));
+        }
         Ok(staged)
     }
 

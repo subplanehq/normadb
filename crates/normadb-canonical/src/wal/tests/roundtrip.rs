@@ -6,7 +6,9 @@ use crate::format::CanonicalFormat;
 use crate::parquet_backend::ParquetFormat;
 use crate::schema::check_schema;
 use crate::table::TableKind;
-use crate::wal::{decode_wal_parquet, encode_wal_parquet, WalRecordType, WalTables};
+use crate::wal::{
+    decode_wal_parquet, decode_wal_parquet_with_tx, encode_wal_parquet, WalRecordType, WalTables,
+};
 
 use super::{assert_same, batch_of, bits, db, encode, record_types, sample, strings, tx, wal_id};
 
@@ -213,6 +215,9 @@ fn encoding_is_deterministic() {
     assert_eq!(a, b);
     let back = decode_wal_parquet(Bytes::from(a.clone())).unwrap();
     assert_eq!(encode(&back), a);
+    let (encoded_tx, back) = decode_wal_parquet_with_tx(Bytes::from(a.clone())).unwrap();
+    assert_eq!(encoded_tx, Some(tx(9)));
+    assert_same(&back, &sample());
     let other_tx = encode_wal_parquet(db(), wal_id(), tx(10), &t).unwrap();
     assert_ne!(other_tx, a);
 }

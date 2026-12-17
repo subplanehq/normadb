@@ -1874,6 +1874,8 @@ mod tests {
         assert_eq!(tally.groups, 8);
         assert!(tally.file_syncs >= 8, "{tally:?}");
         assert!(tally.dir_syncs >= 8, "{tally:?}");
+        assert!(tally.file_syncs <= 24, "{tally:?}");
+        assert!(tally.dir_syncs <= 24, "{tally:?}");
         rig.shutdown().await;
         Ok(())
     }

@@ -1,12 +1,14 @@
 //! The change log `changes/<tx>.parquet` (spec 03 §9) and the external
 //! view `views/<tx>.json` (spec 02 §9).
 
+use crate::build::segment::load_wal_data;
 use crate::build::{SegmentData, SnapshotView};
 use bytes::Bytes;
 use normadb_canonical::{rows_to_batch, CanonicalFormat, ChangeRow, FileWriteMeta, ParquetFormat};
 use normadb_store::{layout, DatabaseStore, Manifest, ViewDocument};
-use normadb_types::{jcs, DbId, ErrorCode, Result, Sha256, Tx};
+use normadb_types::{jcs, DbId, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// One change before `seq` is assigned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,6 +345,43 @@ pub fn derive_changes_from_wal(
     log.rows(tx, changelog_uris)
 }
 
+/// Derives the change rows of commit `tx` from its stored WAL entry, as
+/// the committer derived them. `Ok(None)` when `tx` has no manifest or its
+/// manifest names no WAL entry for `tx`; `corrupt` when the manifest names
+/// a WAL entry for `tx` but the entry's file is missing.
+///
+/// # Errors
+///
+/// Store errors, `corrupt` when the WAL entry is missing or invalid, and
+/// the errors of [`load_wal_data`].
+pub async fn stored_wal_changes(
+    store: &DatabaseStore,
+    tx: Tx,
+    snap: &dyn SnapshotView,
+) -> Result<Option<(Arc<Manifest>, SegmentId, Vec<ChangeRow>)>> {
+    let (manifest, _) = match store.read_manifest_arc(tx).await {
+        Ok(manifest) => manifest,
+        Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(entry) = manifest.wal.iter().find(|w| w.tx == tx) else {
+        return Ok(None);
+    };
+    let wal_id = entry.id;
+    let data = match load_wal_data(store, entry).await {
+        Ok(data) => data,
+        Err(e) if e.code() == ErrorCode::NotFound => {
+            return Err(NormaError::corrupt(format!(
+                "{} and the WAL entry {wal_id} for commit {tx} are both missing",
+                layout::change_path(tx)
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    let rows = derive_changes_from_wal(tx, &data, snap, manifest.settings.changelog_uris);
+    Ok(Some((manifest, wal_id, rows)))
+}
+
 /// Encodes change rows as the bytes of `changes/<tx>.parquet`.
 ///
 /// # Errors
@@ -385,6 +424,19 @@ pub(crate) async fn put_change_log(store: &DatabaseStore, tx: Tx, bytes: Bytes) 
         .await
 }
 
+/// Writes change-log `bytes` to `changes/<tx>.parquet` best-effort, for a
+/// WAL commit whose rows can be derived again from its WAL entry.
+pub(crate) async fn put_change_log_best_effort(
+    store: &DatabaseStore,
+    tx: Tx,
+    bytes: Bytes,
+) -> Result<()> {
+    store
+        .client()
+        .put_overwrite_best_effort(&layout::change_path(tx), bytes)
+        .await
+}
+
 /// Writes `views/<tx>.json` for a committed manifest. Called only after the
 /// manifest create succeeded, so a loser never blocks a winner; a stale
 /// view left by a loser is replaced.
@@ -399,7 +451,7 @@ pub(crate) async fn write_view(
             let bytes = Bytes::from(jcs::to_jcs_bytes(&view)?);
             store
                 .client()
-                .put_overwrite(&layout::view_path(manifest.tx), bytes)
+                .put_overwrite_best_effort(&layout::view_path(manifest.tx), bytes)
                 .await
         }
         r => r,

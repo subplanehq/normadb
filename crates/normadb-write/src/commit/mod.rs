@@ -30,7 +30,9 @@ mod wal_commit;
 
 pub(crate) use crate::build::snapshot::target_type_name;
 
-pub use crate::commit::changelog::{derive_changes_from_wal, encode_change_rows};
+pub use crate::commit::changelog::{
+    derive_changes_from_wal, encode_change_rows, stored_wal_changes,
+};
 pub use crate::commit::committer::{
     estimate_ids, CommitOutcome, Committer, IdCountRequest, StageOptions, MAX_BUILD_ATTEMPTS,
     MAX_CACHED_OUTCOMES, MAX_SNAPSHOT_CATCH_UP, RESERVE_BLOCK,
