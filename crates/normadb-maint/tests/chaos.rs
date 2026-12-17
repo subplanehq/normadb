@@ -728,12 +728,20 @@ const HOLDER_POLL: Duration = Duration::from_millis(10);
 const HOLDER_POLLS: u32 = 300;
 
 async fn await_holder_commit(store: &DatabaseStore) {
-    let seen = store.find_head_tx(None).await.unwrap();
+    let Some(seen) = store.find_head_tx(None).await.unwrap() else {
+        return;
+    };
+    let mut checked = seen.get();
     for _ in 0..HOLDER_POLLS {
         tokio::time::sleep(HOLDER_POLL).await;
-        if store.find_head_tx(None).await.unwrap() > seen {
-            return;
+        let head = store.find_head_tx(None).await.unwrap().map_or(0, Tx::get);
+        for t in checked + 1..=head {
+            let (m, _) = store.read_manifest_arc(Tx::new(t).unwrap()).await.unwrap();
+            if !m.batches.is_empty() {
+                return;
+            }
         }
+        checked = checked.max(head);
     }
 }
 
