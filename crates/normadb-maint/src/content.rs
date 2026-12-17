@@ -28,7 +28,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use normadb_canonical::{EdgeRow, MentionRow, NodeRow, ReviewRow, TableKind, VersionRow};
+use normadb_canonical::{
+    EdgeRow, EdgeStateRow, MentionRow, MentionStateRow, NodeRow, ReviewRow, TableKind, VersionRow,
+};
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
 use normadb_types::{
@@ -150,6 +152,120 @@ pub(crate) struct Removal {
 }
 
 impl Removal {
+    /// The removal facts that can touch rows of a flushed segment, read
+    /// from `snap` by point lookup of the rows' IDs and creating batches
+    /// only: no whole-snapshot scan.
+    pub(crate) fn for_rows(data: &SegmentData, snap: &dyn SnapshotView) -> Self {
+        let mut r = Self::default();
+        let mut versions: BTreeSet<VersionId> = BTreeSet::new();
+        versions.extend(data.versions.iter().map(|v| v.version_id));
+        versions.extend(data.version_state.iter().map(|s| s.version_id));
+        versions.extend(data.text_blocks.iter().map(|b| b.version_id));
+        versions.extend(data.passages.iter().map(|p| p.version_id));
+        for rows in data.vectors.values() {
+            versions.extend(rows.iter().map(|v| v.version_id));
+        }
+        versions.extend(data.mentions.iter().map(|m| m.span.version_id));
+        for review in &data.reviews {
+            if parse_target_type(&review.target_type) == Some(TargetType::Version) {
+                versions.extend(VersionId::new(review.target_id));
+            }
+        }
+        for v in versions {
+            if snap.erasure(TargetType::Version, v.get()).is_some() {
+                r.versions.insert(v);
+                r.versions_erased.insert(v);
+            }
+            if snap
+                .version_created_batch(v)
+                .and_then(|b| snap.withdrawal(&b))
+                .is_some_and(|w| w.purge)
+            {
+                r.versions.insert(v);
+            }
+        }
+        let mut edges: BTreeSet<EdgeId> = data
+            .edges
+            .iter()
+            .map(|e| e.edge_id)
+            .chain(data.edge_state.iter().map(|s| s.edge_id))
+            .collect();
+        for review in &data.reviews {
+            if parse_target_type(&review.target_type) == Some(TargetType::Edge) {
+                edges.extend(EdgeId::new(review.target_id));
+            }
+        }
+        for e in edges {
+            if snap.erasure(TargetType::Edge, e.get()).is_some() {
+                r.edges.insert(e);
+                r.edges_erased.insert(e);
+            }
+            if snap
+                .edge(e)
+                .and_then(|entry| {
+                    created_batch(
+                        entry.as_ref(),
+                        |c| c.created_tx,
+                        |s| s.tx,
+                        |s: &EdgeStateRow| &s.batch_id,
+                    )
+                })
+                .and_then(|b| snap.withdrawal(&b))
+                .is_some_and(|w| w.purge)
+            {
+                r.edges.insert(e);
+            }
+        }
+        let mut mentions: BTreeSet<MentionId> = data
+            .mentions
+            .iter()
+            .map(|m| m.mention_id)
+            .chain(data.mention_state.iter().map(|s| s.mention_id))
+            .collect();
+        for review in &data.reviews {
+            if parse_target_type(&review.target_type) == Some(TargetType::Mention) {
+                mentions.extend(MentionId::new(review.target_id));
+            }
+        }
+        for m in mentions {
+            if snap.erasure(TargetType::Mention, m.get()).is_some() {
+                r.mentions_erased.insert(m);
+                continue;
+            }
+            if snap
+                .mention(m)
+                .and_then(|entry| {
+                    created_batch(
+                        entry.as_ref(),
+                        |c| c.created_tx,
+                        |s| s.tx,
+                        |s: &MentionStateRow| &s.batch_id,
+                    )
+                })
+                .and_then(|b| snap.withdrawal(&b))
+                .is_some_and(|w| w.purge)
+            {
+                r.mentions_purged.insert(m);
+            }
+        }
+        let nodes: BTreeSet<NodeId> = data
+            .nodes
+            .iter()
+            .map(|n| n.node_id)
+            .chain(data.uri_aliases.iter().map(|a| a.node_id))
+            .collect();
+        for n in nodes {
+            let key = u64::from(n.get());
+            if snap.erasure(TargetType::Node, key).is_some() {
+                r.nodes_erased.insert(n);
+            }
+            if snap.erasure(TargetType::NodeAttrs, key).is_some() {
+                r.node_attrs_erased.insert(n);
+            }
+        }
+        r
+    }
+
     /// The removal set of `snap`. `mention_ids` lists the mentions to
     /// consider for purging (the snapshot cannot enumerate mentions);
     /// erased mentions come from the erasure records.

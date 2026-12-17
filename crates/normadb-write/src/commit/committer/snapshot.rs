@@ -114,6 +114,21 @@ impl Committer {
         snap
     }
 
+    /// Returns the head, its hash and the committer's cached snapshot at
+    /// that head, advancing or loading the snapshot only when needed.
+    ///
+    /// # Errors
+    ///
+    /// `not_committer` when fenced out, and store errors reading the head,
+    /// the pack or segments.
+    pub async fn head_and_snapshot(&self) -> Result<(Manifest, Sha256, Arc<CompactSnapshot>)> {
+        let mut st = self.state.lock().await;
+        let (head, sha) = self.load_head(&mut st).await?;
+        let snap = self.head_snapshot(&mut st, &head, sha).await?;
+        drop(st);
+        Ok((head, sha, snap))
+    }
+
     /// The state at `head` (with hash `sha`), from the cached snapshot when
     /// possible: reused as-is when it is at `head`, advanced in place with
     /// the segments the intervening commits added when it is a few commits

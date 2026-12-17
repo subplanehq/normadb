@@ -288,6 +288,7 @@ pub struct Committer {
     fenced: AtomicBool,
     pub(crate) coalesce_ms: AtomicU32,
     state: tokio::sync::Mutex<State>,
+    flush: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Committer {

@@ -104,6 +104,7 @@ impl Committer {
                             wal_floor: 0,
                             analyzers: None,
                         }),
+                        flush: tokio::sync::Mutex::new(()),
                     });
                 }
                 Ok(None) => continue,
@@ -121,6 +122,12 @@ impl Committer {
     #[must_use]
     pub fn store(&self) -> &Arc<DatabaseStore> {
         &self.store
+    }
+
+    /// Serialises flushes of this database: a flush holds the guard from
+    /// plan verification through its build and commit.
+    pub async fn lock_flush(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.flush.lock().await
     }
 
     /// This committer's epoch.

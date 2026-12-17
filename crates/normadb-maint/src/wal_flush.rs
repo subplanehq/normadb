@@ -19,24 +19,23 @@
 //! byte. The committer materializes the state patches of the output and of
 //! every segment a flushed delta patch targets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::TempLocation;
 use normadb_store::{DatabaseStore, Manifest, WalEntry};
-use normadb_types::{
-    ErrorCode, LayoutEpoch, MentionId, NormaError, Result, SegmentId, TimestampUs, Tx,
-};
+use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, TimestampUs, Tx};
 use normadb_write::build::segment::{
     build_all_sidecars_streamed, build_all_sidecars_with, load_wal_data, sort_segment_data,
-    write_segment_to_store_streamed, EmptyContext, LoadScope, SegmentData, SidecarBuildContext,
+    write_segment_to_store_streamed, EmptyContext, SegmentData, SidecarBuildContext,
 };
 use normadb_write::build::{PackAnalyzers, ReservationRequest};
 use normadb_write::commit::{Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::compaction::{effective_max_segment_passages, CompactionOutcome, CompactionReason};
-use crate::content::{load_segment_map, snapshot_of, strip_removed_content, Removal};
+use crate::content::{strip_removed_content, Removal};
+use crate::wal_context::SegmentsContext;
 
 /// What asks for a write-ahead log flush.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -260,15 +259,14 @@ fn merge_into(into: &mut SegmentData, d: SegmentData) {
 
 fn lexical_stats_of(
     mut data: SegmentData,
-    ctx_of: &dyn Fn(&SegmentData) -> Result<SidecarBuildContext>,
+    ctx: &SidecarBuildContext,
     pack: &DomainPack,
     analyzers: &PackAnalyzers,
     epoch: LayoutEpoch,
     id: SegmentId,
 ) -> Result<BTreeMap<String, normadb_store::LexicalFieldStats>> {
-    let ctx = ctx_of(&data)?;
     sort_segment_data(&mut data, &ctx.valid_from_map())?;
-    Ok(build_all_sidecars_with(&data, &ctx, pack, analyzers, epoch, id)?.lexical_stats)
+    Ok(build_all_sidecars_with(&data, ctx, pack, analyzers, epoch, id)?.lexical_stats)
 }
 
 /// Runs a planned flush and commits it.
@@ -294,6 +292,7 @@ pub async fn execute_wal_flush(
     if plan.entries.is_empty() {
         return Err(NormaError::invalid_request("WAL flush plan has no entry"));
     }
+    let _flush = committer.lock_flush().await;
     let reservation = committer
         .reserve_ids(ReservationRequest {
             segment_id: 1,
@@ -301,7 +300,7 @@ pub async fn execute_wal_flush(
         })
         .await?;
     let out_id = SegmentId::try_new(reservation.segment_id.start)?;
-    let (head, _) = store.read_head(None).await?;
+    let (head, _sha, snap) = committer.head_and_snapshot().await?;
     let k = plan.entries.len();
     if head.wal.len() < k
         || head
@@ -322,41 +321,26 @@ pub async fn execute_wal_flush(
     let base = flushed[k - 1].tx;
     let tx_min = flushed[0].tx;
     let pack = store.read_pack(&head.pack).await?;
-    let meta = load_segment_map(store, &head.segments, LoadScope::Metadata).await?;
-    let mut wal_data: BTreeMap<SegmentId, SegmentData> = BTreeMap::new();
-    for w in &head.wal {
-        wal_data.insert(w.id, load_wal_data(store, w).await?);
-    }
-    let removal = {
-        let all = meta.iter().chain(wal_data.iter());
-        let snap = snapshot_of(&pack, Some(head.tx), all.map(|(id, d)| (*id, d)));
-        let mentions: BTreeSet<MentionId> = meta
-            .values()
-            .chain(wal_data.values())
-            .flat_map(|d| d.mentions.iter().map(|m| m.mention_id))
-            .collect();
-        Removal::from_snapshot(&snap, mentions)
-    };
     let mut data = SegmentData::default();
     for w in flushed {
-        if let Some(d) = wal_data.remove(&w.id) {
-            merge_into(&mut data, d);
-        }
+        merge_into(&mut data, load_wal_data(store, w).await?);
     }
-    drop(wal_data);
+    let removal = Removal::for_rows(&data, &*snap);
     let unstripped = data.clone();
     let removed_content = strip_removed_content(&mut data, &removal);
-    let others = base
+    let analyzers = PackAnalyzers::compile(&pack)?;
+    let mut others = base
         .get()
         .checked_sub(1)
         .and_then(Tx::new)
-        .map(|as_of| snapshot_of(&pack, Some(as_of), meta.iter().map(|(id, d)| (*id, d))));
-    let ctx_of = |d: &SegmentData| match &others {
-        Some(o) => SidecarBuildContext::derive(d, o),
-        None => SidecarBuildContext::derive(d, &EmptyContext),
+        .map(|as_of| SegmentsContext::new(&*snap, &head, as_of));
+    if let Some(o) = &mut others {
+        o.prepare_nodes(store, &data).await?;
+    }
+    let ctx = match &others {
+        Some(o) => SidecarBuildContext::derive(&data, o)?,
+        None => SidecarBuildContext::derive(&data, &EmptyContext)?,
     };
-    let analyzers = PackAnalyzers::compile(&pack)?;
-    let ctx = ctx_of(&data)?;
     sort_segment_data(&mut data, &ctx.valid_from_map())?;
     let location = TempLocation::system();
     let mut sidecars = build_all_sidecars_streamed(
@@ -368,24 +352,32 @@ pub async fn execute_wal_flush(
         out_id,
         &location,
     )?;
+    drop(ctx);
     let added_stats = std::mem::take(&mut sidecars.lexical_stats);
     let stats = if removed_content == crate::RemovedContent::default() {
         LexicalStatsDelta::default()
     } else {
-        LexicalStatsDelta {
-            removed: lexical_stats_of(
+        let removed = {
+            let ctx = match &others {
+                Some(o) => SidecarBuildContext::derive(&unstripped, o)?,
+                None => SidecarBuildContext::derive(&unstripped, &EmptyContext)?,
+            };
+            lexical_stats_of(
                 unstripped,
-                &ctx_of,
+                &ctx,
                 &pack,
                 &analyzers,
                 head.layout_epoch,
                 out_id,
-            )?,
+            )?
+        };
+        LexicalStatsDelta {
+            removed,
             added: added_stats,
         }
     };
-    drop(ctx);
     drop(others);
+    drop(snap);
     let entry = Box::pin(write_segment_to_store_streamed(
         store,
         head.db_id,
