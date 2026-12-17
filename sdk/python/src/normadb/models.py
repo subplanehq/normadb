@@ -12,6 +12,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
+from .projection import VersionDetails, VersionReview, version_details
+
 __all__ = [
     "ResponseMeta",
     "PackEcho",
@@ -20,6 +22,8 @@ __all__ = [
     "Source",
     "Node",
     "Version",
+    "VersionDetails",
+    "VersionReview",
     "LocalSpan",
     "Span",
     "Passage",
@@ -90,18 +94,14 @@ __all__ = [
 
 JsonDict = Mapping[str, Any]
 
-
 def _d(v: Any) -> JsonDict:
     return v if isinstance(v, Mapping) else {}
-
 
 def _l(v: Any) -> list[Any]:
     return list(v) if isinstance(v, list) else []
 
-
 def _opt(cls: Any, v: Any) -> Any:
     return cls.from_dict(v) if isinstance(v, Mapping) else None
-
 
 def _str_map(v: Any) -> dict[str, str]:
     return {str(k): str(x) for k, x in _d(v).items()}
@@ -219,7 +219,7 @@ class Node:
 
 
 @dataclass
-class Version:
+class Version(VersionDetails):
     """A version as presented in a response (``EvidenceItem``,
     ``AttachedItem``, ``lookup`` with ``history=False``).
 
@@ -261,6 +261,7 @@ class Version:
             flags=_l(d.get("flags")),
             text_sha256=d.get("text_sha256", ""),
             source=Source.from_dict(_d(d.get("source"))),
+            **version_details(d),
         )
 
     @classmethod
@@ -907,7 +908,7 @@ class TraverseResult:
 
 
 @dataclass
-class ScanVersion:
+class ScanVersion(VersionDetails):
     version_id: int = 0
     node_id: int = 0
     variant: str = ""
@@ -940,6 +941,7 @@ class ScanVersion:
             flags=_l(d.get("flags")),
             text_sha256=d.get("text_sha256", ""),
             source=Source.from_dict(_d(d.get("source"))),
+            **version_details(d),
         )
 
 

@@ -9,7 +9,7 @@ mod common;
 
 use common::*;
 use normadb_canonical::*;
-use normadb_types::{AclSetId, Assertion, Day, Flags, Lifecycle, DAY_MAX, DAY_MIN};
+use normadb_types::{AclSetId, Assertion, Day, Flags, Lifecycle, ReviewId, DAY_MAX, DAY_MIN};
 
 /// Passages sorted by `version_id`, with poorly compressible payload columns
 /// so that data pages, not metadata, dominate the file.
@@ -227,6 +227,56 @@ fn asserted_at_prunes_and_never_matches_unknown() {
     let got =
         batches_to_rows::<EdgeStateRow>(&fmt.scan(&file, None, Some(&pred)).unwrap()).unwrap();
     assert!(got.iter().all(|r| r.asserted_at.is_unknown()));
+}
+
+#[test]
+fn review_target_id_prunes_row_groups_and_pages() {
+    let rows: Vec<ReviewRow> = (0..10_000u64)
+        .map(|i| ReviewRow {
+            review_id: ReviewId::new(i + 1).unwrap(),
+            target_type: if i % 2 == 0 { "version" } else { "edge" }.into(),
+            target_id: (i / 1000) * 1000 + (i % 1000) + 1,
+            principal: format!("reviewer-{}", i % 7),
+            principal_class: "human".into(),
+            verdict: "approve".into(),
+            tier: None,
+            note: None,
+            tx: tx(1 + i / 1000),
+        })
+        .collect();
+    let fmt = ParquetFormat::new().with_max_row_group_rows(1000).unwrap();
+    let file = write(&fmt, &rows);
+    let reader = CountingReader::new(file);
+    let metadata = ParquetFormat::load_metadata(&reader).unwrap();
+    reader.reset();
+    let all = fmt
+        .scan_with_metadata(&reader, &metadata, None, None)
+        .unwrap();
+    assert_eq!(all.iter().map(|b| b.num_rows()).sum::<usize>(), 10_000);
+    let full_bytes = reader.bytes_read();
+    let pred = ScanPredicate::new()
+        .range("target_id", Some(5051u64), Some(5051u64))
+        .unwrap();
+    assert_eq!(
+        ParquetFormat::matching_row_groups(&metadata, Some(&pred)).unwrap(),
+        vec![5]
+    );
+    reader.reset();
+    let got = batches_to_rows::<ReviewRow>(
+        &fmt.scan_with_metadata(&reader, &metadata, None, Some(&pred))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got.len(), 1000);
+    assert!(got
+        .iter()
+        .any(|r| r.target_id == 5051 && r.target_type == "version"));
+    assert!(got.iter().all(|r| (5001..=6000).contains(&r.target_id)));
+    assert!(
+        reader.bytes_read() * 4 < full_bytes,
+        "pruned review scan read {} of {full_bytes} bytes",
+        reader.bytes_read()
+    );
 }
 
 #[test]

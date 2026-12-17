@@ -1,6 +1,7 @@
 //! Stage 5: evidence packing (spec 06 §7) and the presented items.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use normadb_types::{LocalSpan, Result, FLAG_REVERIFY_NEEDED};
 
@@ -10,7 +11,7 @@ use crate::stage4::{Attached, Stage4, Target, Treatment};
 use crate::types::{
     day_or_null, AttachedExcerpt, AttachedItem, ChannelScore, ClosureOut, EvidenceItem, ExcerptOut,
     OmittedClosure, OmittedInfo, OmittedItem, PassageOut, ScoresOut, TreatmentFrom, TreatmentOut,
-    VariantOut,
+    VariantOut, VersionProjection,
 };
 use crate::util::{cut_to_char_boundary, len32};
 use crate::view::View;
@@ -127,6 +128,7 @@ pub(crate) async fn run(
     seeds: &[Seed],
     s4: &Stage4,
     max_bytes: u32,
+    projection: VersionProjection,
 ) -> Result<Packed> {
     let mut remaining = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut out = Packed::default();
@@ -266,6 +268,22 @@ pub(crate) async fn run(
         refs.insert(a, format!("a{}", n + 1));
     }
 
+    let mut version_refs = Vec::with_capacity(packed_seeds.len() + refs.len());
+    for &i in &packed_seeds {
+        version_refs.push(seeds[i].cand.vref);
+    }
+    for a in refs.keys() {
+        version_refs.push(s4.attached[*a].vref);
+    }
+    let version_rows = view.version_rows(&version_refs).await?;
+    let version_details = view
+        .version_details_batch(&version_rows, projection)
+        .await?;
+    let mut rows_by_vid = BTreeMap::new();
+    for row in &version_rows {
+        rows_by_vid.insert(row.version_id, Arc::clone(row));
+    }
+
     let used = usize::try_from(max_bytes).unwrap_or(usize::MAX) - remaining;
     out.used_bytes = len32(used);
     for (i, seed) in seeds.iter().enumerate() {
@@ -287,6 +305,9 @@ pub(crate) async fn run(
                 "stage 4 has fewer closures than seeds",
             ));
         };
+        let row = rows_by_vid.get(&c.vref.vid).ok_or_else(|| {
+            normadb_types::NormaError::corrupt(format!("version {} has no row", c.vref.vid))
+        })?;
         let mut treatment = Vec::with_capacity(sc.treatments.len());
         for (t, ex) in sc.treatments.iter().zip(treat_ex) {
             treatment.push(treatment_out(view, t, ex).await?);
@@ -349,7 +370,14 @@ pub(crate) async fn run(
         out.items.push(EvidenceItem {
             rank,
             node: view.node_out(c.survivor).await?,
-            version: view.version_out(c.vref, &c.state).await?,
+            version: view.version_out(
+                &c.state,
+                row,
+                version_details
+                    .get(&c.vref.vid)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             passages,
             scores: scores(c),
             verification_required: !reasons.is_empty(),
@@ -363,6 +391,9 @@ pub(crate) async fn run(
 
     for (a, r) in &refs {
         let at: &Attached = &s4.attached[*a];
+        let row = rows_by_vid.get(&at.vref.vid).ok_or_else(|| {
+            normadb_types::NormaError::corrupt(format!("version {} has no row", at.vref.vid))
+        })?;
         let (text, truncated) = packed_attached.remove(a).unwrap_or_default();
         let mut treatment = Vec::with_capacity(at.treatment.len());
         for t in &at.treatment {
@@ -378,7 +409,14 @@ pub(crate) async fn run(
         out.attached.push(AttachedItem {
             reference: r.clone(),
             node: view.node_out(at.node).await?,
-            version: view.version_out(at.vref, &at.state).await?,
+            version: view.version_out(
+                &at.state,
+                row,
+                version_details
+                    .get(&at.vref.vid)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             excerpt: AttachedExcerpt {
                 mode: at.mode.to_owned(),
                 span: at.span,

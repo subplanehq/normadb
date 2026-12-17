@@ -14,6 +14,7 @@ mod sidecars;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use commit::NodeAttrs;
 pub use commit::{LoadedCommit, PriorPack};
 pub use load::{FetchLimit, QUERY_RANGE_FETCH_CONCURRENCY};
 pub use mentions::{MentionGate, MentionIndex};

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::{
     Day, EdgeId, Lifecycle, LocalSpan, NodeId, PackEcho, Source, Span, Tx, VersionId,
 };
+use crate::projection::VersionDetails;
 
 /// The resolved read context, echoed in every read response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +102,9 @@ pub struct VersionOut {
     pub text_sha256: String,
     /// Provenance.
     pub source: Source,
+    /// Projected version metadata.
+    #[serde(flatten)]
+    pub details: VersionDetails,
 }
 
 /// A returned passage.

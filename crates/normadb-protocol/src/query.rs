@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{Lifecycle, PatchField, ReadParams, Tx};
 use crate::pack::{EvidencePack, ExplainReport};
+use crate::projection::VersionProjection;
 
 /// `query` of a query request. At least one of `text` and `vectors`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -123,9 +124,13 @@ pub struct QueryRequest {
     /// Return per-stage counts (outside `result_sha256`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explain: Option<bool>,
+    /// Opt-in version metadata projection.
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 read_builders!(QueryRequest);
+projection_builders!(QueryRequest);
 
 impl QueryRequest {
     /// A lexical query.

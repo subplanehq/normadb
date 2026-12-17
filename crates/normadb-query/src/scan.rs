@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::VersionRow;
-use normadb_types::jcs::{jcs_sha256, to_jcs_bytes};
+use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{
     effective_intervals, Day, Identity, NodeId, NormaError, Result, Sha256, ShadowRecord, Tx,
     VersionId, VersionOrd, DAY_MAX, DAY_MIN,
@@ -12,18 +12,19 @@ use normadb_types::{
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 use crate::engine::{encode_token, QueryEngine, PACK_FORMAT};
 use crate::stage1;
 use crate::state::LoadedSegment;
 use crate::types::{
     day_or_null, BudgetReport, EffectiveInterval, QueryFilter, ReplayInfo, ReplayToken, ScanMode,
-    ScanOrder, ScanRequest, ScanResponse, ScanRow, ScanText, ScanVersionOut,
-    DEFAULT_SCAN_MAX_BYTES, DEFAULT_SCAN_PAGE, MAX_SCAN_PAGE, MAX_SCAN_TEXT_BYTES,
+    ScanOrder, ScanRequest, ScanResponse, ScanRow, ScanText, ScanVersionOut, VersionDetails,
+    VersionProjection,
 };
 use crate::util::{b64url, b64url_decode};
 use crate::view::{Mode, VRef, VState, View};
+mod request;
+use request::{scan_request_sha256, scan_result_sha256, validate};
 
 const SCAN_TEXT_CONCURRENCY: usize = 16;
 const ROW_CHUNK: usize = 64;
@@ -155,6 +156,7 @@ struct Plan<'a> {
     filter: &'a QueryFilter,
     nodes: Option<BTreeSet<NodeId>>,
     mask: u32,
+    projection: VersionProjection,
 }
 
 struct SegPlan {
@@ -310,6 +312,7 @@ impl<'a> Plan<'a> {
             filter: &req.filter,
             nodes,
             mask,
+            projection: req.projection,
         })
     }
 
@@ -601,7 +604,13 @@ impl<'a> Plan<'a> {
         Ok((out, more))
     }
 
-    fn version_out(&self, view: &View, s: &VState, row: &VersionRow) -> ScanVersionOut {
+    fn version_out(
+        &self,
+        view: &View,
+        s: &VState,
+        row: &VersionRow,
+        details: VersionDetails,
+    ) -> ScanVersionOut {
         let cutoff = view.ctx.assertion_cutoff;
         let eff = effective_intervals(s.valid_from, s.valid_to, s.asserted_at, &s.shadows, cutoff);
         let superseded = self.mode == ScanMode::Timeline
@@ -627,6 +636,7 @@ impl<'a> Plan<'a> {
             flags: view.flag_names(s.flags),
             text_sha256: row.text_sha256,
             source: row.source.clone(),
+            details,
         }
     }
 }
@@ -723,119 +733,6 @@ impl<'a> Merger<'a> {
     }
 }
 
-fn validate(req: &ScanRequest) -> Result<Limits> {
-    let limit = req.page.limit.unwrap_or(DEFAULT_SCAN_PAGE);
-    if limit == 0 || limit > MAX_SCAN_PAGE {
-        return Err(NormaError::invalid_request(format!(
-            "page.limit must be 1 to {MAX_SCAN_PAGE}"
-        )));
-    }
-    if req.mode == ScanMode::InForce {
-        if req.include_superseded {
-            return Err(NormaError::invalid_request(
-                "include_superseded needs mode timeline",
-            ));
-        }
-        if req.window.is_some() {
-            return Err(NormaError::invalid_request("window needs mode timeline"));
-        }
-    }
-    let sentinel = |d: Option<Day>| d.is_some_and(Day::is_sentinel);
-    if let Some(w) = req.window {
-        if sentinel(w.from) || sentinel(w.to) {
-            return Err(NormaError::invalid_request("window days must be real days"));
-        }
-        if let (Some(f), Some(t)) = (w.from, w.to) {
-            if f >= t {
-                return Err(NormaError::invalid_request(
-                    "window.from must be before window.to",
-                ));
-            }
-        }
-    }
-    if let Some(r) = req.valid_from {
-        if sentinel(r.gte) || sentinel(r.gt) || sentinel(r.lte) || sentinel(r.lt) {
-            return Err(NormaError::invalid_request(
-                "valid_from bounds must be real days",
-            ));
-        }
-        if r.gte.is_some() && r.gt.is_some() {
-            return Err(NormaError::invalid_request(
-                "valid_from takes gte or gt, not both",
-            ));
-        }
-        if r.lte.is_some() && r.lt.is_some() {
-            return Err(NormaError::invalid_request(
-                "valid_from takes lte or lt, not both",
-            ));
-        }
-    }
-    let text = match req.text {
-        None => None,
-        Some(t) => {
-            let m = t.max_bytes_per_row.get();
-            if m == 0 || m > MAX_SCAN_TEXT_BYTES {
-                return Err(NormaError::invalid_request(format!(
-                    "text.max_bytes_per_row must be 1 to {MAX_SCAN_TEXT_BYTES}"
-                )));
-            }
-            Some(m)
-        }
-    };
-    let max_bytes = req.budget.max_bytes.unwrap_or(DEFAULT_SCAN_MAX_BYTES);
-    if max_bytes == 0 {
-        return Err(NormaError::invalid_request(
-            "budget.max_bytes must be at least 1",
-        ));
-    }
-    Ok(Limits {
-        limit,
-        text,
-        max_bytes,
-    })
-}
-
-fn iso(d: Day) -> Value {
-    d.to_iso_string().map_or(Value::Null, Value::String)
-}
-
-fn scan_request_sha256(req: &ScanRequest, view: &View, limits: &Limits) -> Result<Sha256> {
-    let ctx = &view.ctx;
-    let mut v = json!({
-        "tx": ctx.tx.get(),
-        "as_of": iso(ctx.as_of),
-        "assertion_cutoff": ctx.assertion_cutoff.map_or(Value::Null, iso),
-        "lifecycle": ctx.lifecycle_list(),
-        "min_tier": ctx.min_tier,
-        "overlay": req.overlay,
-        "mode": req.mode,
-        "window": req.window,
-        "valid_from": req.valid_from,
-        "include_superseded": req.include_superseded,
-        "order": req.order,
-        "filter": req.filter,
-        "page": { "limit": limits.limit },
-        "count": req.count,
-        "text": limits.text.map(|m| json!({ "max_bytes_per_row": m })),
-        "budget": { "max_bytes": limits.max_bytes },
-    });
-    if !req.target.is_versions() {
-        if let Value::Object(m) = &mut v {
-            m.insert("target".to_owned(), json!(req.target));
-        }
-    }
-    jcs_sha256(&v)
-}
-
-fn scan_result_sha256(resp: &ScanResponse) -> Result<Sha256> {
-    let mut v = serde_json::to_value(resp)
-        .map_err(|e| NormaError::corrupt(format!("serialising the scan response: {e}")))?;
-    if let Value::Object(m) = &mut v {
-        m.remove("result_sha256");
-    }
-    jcs_sha256(&v)
-}
-
 fn decode_cursor(s: &str) -> Result<AnyCursor> {
     let bytes = b64url_decode(s, "cursor")?;
     serde_json::from_slice(&bytes).map_err(|_| foreign_cursor())
@@ -863,26 +760,31 @@ async fn build_rows(
     let mut rows = Vec::with_capacity(entries.len());
     let mut used = 0u64;
     let max = u64::from(limits.max_bytes);
-    for chunk in entries.chunks(ROW_CHUNK) {
-        let mut states = Vec::with_capacity(chunk.len());
-        let mut refs = Vec::with_capacity(chunk.len());
-        for e in chunk {
-            let s = view.vstate(e.seg, e.vord).ok_or_else(|| {
-                NormaError::corrupt(format!("scanned version {} has no state", e.key.version))
-            })?;
-            refs.push(VRef {
-                seg: e.seg,
-                vord: e.vord,
-                vid: e.key.version,
-            });
-            states.push(s);
-        }
-        let vrows = view.version_rows(&refs).await?;
+    let mut states = Vec::with_capacity(entries.len());
+    let mut refs = Vec::with_capacity(entries.len());
+    for e in entries {
+        let s = view.vstate(e.seg, e.vord).ok_or_else(|| {
+            NormaError::corrupt(format!("scanned version {} has no state", e.key.version))
+        })?;
+        refs.push(VRef {
+            seg: e.seg,
+            vord: e.vord,
+            vid: e.key.version,
+        });
+        states.push(s);
+    }
+    let vrows = view.version_rows(&refs).await?;
+    let version_details = view.version_details_batch(&vrows, plan.projection).await?;
+    for start in (0..entries.len()).step_by(ROW_CHUNK) {
+        let end = (start + ROW_CHUNK).min(entries.len());
+        let chunk_refs = &refs[start..end];
+        let chunk_states = &states[start..end];
+        let chunk_rows = &vrows[start..end];
         let texts: Vec<Option<ScanText>> = match limits.text {
-            None => vec![None; chunk.len()],
+            None => vec![None; chunk_rows.len()],
             Some(m) => {
-                let mut reads = Vec::with_capacity(chunk.len());
-                for (r, row) in refs.iter().zip(&vrows) {
+                let mut reads = Vec::with_capacity(chunk_rows.len());
+                for (r, row) in chunk_refs.iter().zip(chunk_rows) {
                     let (seg, vord, len) = (r.seg, r.vord, row.text_len);
                     reads.push(async move {
                         let (text, truncated) = view.commit.read_prefix(seg, vord, len, m).await?;
@@ -895,11 +797,19 @@ async fn build_rows(
                     .await?
             }
         };
-        for ((s, row), text) in states.iter().zip(&vrows).zip(texts) {
+        for ((s, row), text) in chunk_states.iter().zip(chunk_rows).zip(texts) {
             let node = view.node_out(view.redirects.resolve(row.node_id)).await?;
             let out = ScanRow {
                 node,
-                version: plan.version_out(view, s, row),
+                version: plan.version_out(
+                    view,
+                    s,
+                    row,
+                    version_details
+                        .get(&row.version_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
                 text,
             };
             let size = to_jcs_bytes(&out)?.len() as u64;

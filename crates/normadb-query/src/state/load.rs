@@ -116,6 +116,7 @@ pub(super) fn memory_batch(data: &SegmentData, table: &str) -> Result<Option<Rec
         "edges" => rows_to_batch(&data.edges)?,
         "mentions" => rows_to_batch(&data.mentions)?,
         "mention_state" => rows_to_batch(&data.mention_state)?,
+        "reviews" => rows_to_batch(&data.reviews)?,
         "acl_sets" => rows_to_batch(&data.acl_sets)?,
         "erasures" => rows_to_batch(&data.erasures)?,
         "withdrawals" => rows_to_batch(&data.withdrawals)?,

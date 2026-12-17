@@ -265,6 +265,26 @@
         },
         "include_text": {
           "type": "boolean"
+        },
+        "include_attrs": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's attrs map."
+        },
+        "include_facets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's pack facet values."
+        },
+        "include_reviews": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's canonical reviews."
+        },
+        "include_created_by": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's created_by principal, resolved to source.producer for pre-format-3 rows."
         }
       },
       "additionalProperties": false,
@@ -690,6 +710,26 @@
             }
           },
           "additionalProperties": false
+        },
+        "include_attrs": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's attrs map (target versions only)."
+        },
+        "include_facets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's pack facet values (target versions only)."
+        },
+        "include_reviews": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's canonical reviews (target versions only)."
+        },
+        "include_created_by": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return each version's created_by principal (target versions only)."
         }
       },
       "additionalProperties": false,
@@ -800,6 +840,26 @@
       "type": "boolean",
       "default": false,
       "description": "Adds an explain report outside result_sha256."
+    },
+    "include_attrs": {
+      "type": "boolean",
+      "default": false,
+      "description": "Return each version's attrs map."
+    },
+    "include_facets": {
+      "type": "boolean",
+      "default": false,
+      "description": "Return each version's pack facet values."
+    },
+    "include_reviews": {
+      "type": "boolean",
+      "default": false,
+      "description": "Return each version's canonical reviews."
+    },
+    "include_created_by": {
+      "type": "boolean",
+      "default": false,
+      "description": "Return each version's created_by principal, resolved to source.producer for pre-format-3 rows."
     }
   },
   "additionalProperties": false,

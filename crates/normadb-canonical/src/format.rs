@@ -43,11 +43,12 @@ pub const FORMAT_PARQUET: &str = "parquet";
 /// `asserted_at` is nullable (`null` = unknown); statistics cover its known
 /// values only, so a range predicate on it never matches an unknown day, and
 /// pages holding only unknown days are pruned by any range on it.
-pub const STATS_COLUMNS: [&str; 9] = [
+pub const STATS_COLUMNS: [&str; 10] = [
     "node_id",
     "version_id",
     "edge_id",
     "mention_id",
+    "target_id",
     "tx",
     "valid_from",
     "valid_to",

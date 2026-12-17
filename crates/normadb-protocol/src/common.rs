@@ -328,3 +328,36 @@ macro_rules! read_builders {
         }
     };
 }
+
+/// Builder methods for the version metadata projection, on every read
+/// request that supports it.
+macro_rules! projection_builders {
+    ($t:ty) => {
+        impl $t {
+            /// Sets `include_attrs`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_attrs(mut self, on: bool) -> Self {
+                self.projection.include_attrs = on;
+                self
+            }
+            /// Sets `include_facets`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_facets(mut self, on: bool) -> Self {
+                self.projection.include_facets = on;
+                self
+            }
+            /// Sets `include_reviews`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_reviews(mut self, on: bool) -> Self {
+                self.projection.include_reviews = on;
+                self
+            }
+            /// Sets `include_created_by`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_created_by(mut self, on: bool) -> Self {
+                self.projection.include_created_by = on;
+                self
+            }
+        }
+    };
+}

@@ -5,8 +5,10 @@ Rust SDK (`normadb-client`) and the server (`normad`).
 
 ## Entry points
 
-- `query`, `pack`, `lookup`, `scan`, `reads`: read DTOs, including
-  `EvidencePack`, `QueryRequest`, `LookupResponse` and `ScanResponse`.
+- `query`, `pack`, `lookup`, `scan`, `reads`, `projection`: read DTOs,
+  including `EvidencePack`, `QueryRequest`, `LookupResponse`,
+  `ScanResponse`, and the opt-in version metadata projection
+  (`VersionProjection`, `VersionDetails`, `VersionReviewOut`).
 - `input`, `rows`, `mutate`, `reviews`: batch rows, interactive mutations,
   state patches, retractions, rollback, erase and reviews.
 - `batch`, `drafts`, `sync`, `admin`: batch lifecycle, WIP drafts, declarative

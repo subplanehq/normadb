@@ -7,6 +7,9 @@
  * `number` for them ({@link IdInput}).
  */
 
+import type { VersionDetails, VersionProjection } from "./projection.ts";
+export type { VersionDetails, VersionProjection, VersionReview } from "./projection.ts";
+
 /** A commit number. */
 export type Tx = bigint;
 /** A permanent version ID. */
@@ -154,7 +157,7 @@ export interface BudgetConfig {
 }
 
 /** A query request (spec 06 §2). */
-export interface QueryRequest extends ReadParams {
+export interface QueryRequest extends ReadParams, VersionProjection {
   query: QueryInput;
   filter?: QueryFilter;
   retrieval?: RetrievalConfig;
@@ -217,7 +220,7 @@ export interface NodeOut {
 }
 
 /** Fields every version in a response carries. */
-export interface VersionBase {
+export interface VersionBase extends VersionDetails {
   version_id: VersionId;
   variant: string;
   title: string | null;
@@ -444,7 +447,7 @@ export interface AuditRecord {
 }
 
 /** A lookup request (spec 08 §5.2). */
-export interface LookupRequest extends ReadParams {
+export interface LookupRequest extends ReadParams, VersionProjection {
   /** URIs (canonical or alias) to resolve. */
   uris?: string[];
   /** Node IDs to resolve. */

@@ -307,6 +307,173 @@ async fn query_parses_pack_explain_and_u64_ids() {
     assert_eq!(rt, rec, "audit records round-trip through JSON");
 }
 
+#[test]
+fn version_projection_builders_and_wire_shape() {
+    let mut q = QueryRequest::text("x");
+    assert!(!serde_json::to_value(&q)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .contains_key("include_attrs"));
+    q = q
+        .include_attrs(true)
+        .include_facets(true)
+        .include_reviews(true)
+        .include_created_by(true);
+    let v = serde_json::to_value(&q).unwrap();
+    assert_eq!(v["include_attrs"], json!(true));
+    assert_eq!(v["include_facets"], json!(true));
+    assert_eq!(v["include_reviews"], json!(true));
+    assert_eq!(v["include_created_by"], json!(true));
+
+    let l = LookupRequest::uris(["/s"])
+        .include_attrs(true)
+        .include_facets(true)
+        .include_reviews(true)
+        .include_created_by(true);
+    let v = serde_json::to_value(&l).unwrap();
+    for key in [
+        "include_attrs",
+        "include_facets",
+        "include_reviews",
+        "include_created_by",
+    ] {
+        assert_eq!(v[key], json!(true), "{key}");
+    }
+
+    let s = ScanRequest::in_force()
+        .include_attrs(true)
+        .include_facets(true)
+        .include_reviews(true)
+        .include_created_by(true);
+    let v = serde_json::to_value(&s).unwrap();
+    for key in [
+        "include_attrs",
+        "include_facets",
+        "include_reviews",
+        "include_created_by",
+    ] {
+        assert_eq!(v[key], json!(true), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn version_projections_round_trip() {
+    let details = json!({
+        "attrs": {"population": "100"},
+        "facets": {"regulator": "fda"},
+        "created_by": "alice",
+        "reviews": [{
+            "review_id": 9_007_199_254_740_993u64,
+            "principal": "bob",
+            "principal_class": "human",
+            "verdict": "approve",
+            "tier": "reviewed",
+            "note": "checked",
+            "tx": 9_007_199_254_740_994u64
+        }]
+    });
+    let m = Mock::start(move |s| match s.path.as_str() {
+        "/v1/db/d/query" => {
+            let mut p = pack_json();
+            for (k, v) in details.as_object().unwrap() {
+                p["items"][0]["version"][k] = v.clone();
+            }
+            ok(p)
+        }
+        "/v1/db/d/lookup" => {
+            let mut v = version_json(
+                1,
+                json!({"effective_from": "2020-01-01", "effective_to": null}),
+            );
+            for (k, x) in details.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            ok(json!({
+                "context": ctx(Value::Null),
+                "results": [{"node": {"uri": "/s", "node_id": 7, "kind": "k", "scope": "us",
+                                       "authority": 1, "redirected_from": []},
+                             "versions": [v]}]
+            }))
+        }
+        "/v1/db/d/scan" => {
+            let mut v = version_json(
+                1,
+                json!({
+                    "node_id": 7,
+                    "effective": [{"from": "2020-01-01", "to": null}],
+                    "superseded": false
+                }),
+            );
+            for (k, x) in details.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            ok(json!({
+                "normadb": "0.1", "context": ctx(Value::Null),
+                "request_sha256": "ee", "replay": {"level": "exact", "token": "t"},
+                "mode": "in_force", "order": "valid_from_asc",
+                "rows": [{"node": {"uri": "/s", "node_id": 7, "kind": "k", "scope": "us",
+                                   "authority": 1, "redirected_from": []},
+                          "version": v}],
+                "total_count": 1, "next_cursor": null,
+                "budget": {"max_bytes": 100, "used_bytes": 50},
+                "result_sha256": "ff"
+            }))
+        }
+        _ => (404, vec![], String::new()),
+    })
+    .await;
+    let db = m.client().database("d");
+    let q = QueryRequest::text("x")
+        .include_attrs(true)
+        .include_facets(true)
+        .include_reviews(true)
+        .include_created_by(true);
+    let pack = db.query(&q).await.unwrap();
+    let qv = &pack.items[0].version;
+    assert_eq!(qv.details.attrs.as_ref().unwrap()["population"], "100");
+    assert_eq!(qv.details.facets.as_ref().unwrap()["regulator"], "fda");
+    assert_eq!(qv.details.created_by.as_deref(), Some("alice"));
+    let re = &qv.details.reviews.as_ref().unwrap()[0];
+    assert_eq!(re.review_id, 9_007_199_254_740_993);
+    assert_eq!(re.principal, "bob");
+    assert_eq!(re.verdict, Verdict::Approve);
+    assert_eq!(re.tier.as_deref(), Some("reviewed"));
+    assert_eq!(re.note.as_deref(), Some("checked"));
+    assert_eq!(re.tx, 9_007_199_254_740_994);
+    let sent: Value = serde_json::from_str(&m.seen()[0].body).unwrap();
+    for key in [
+        "include_attrs",
+        "include_facets",
+        "include_reviews",
+        "include_created_by",
+    ] {
+        assert_eq!(sent[key], json!(true), "{key}");
+    }
+
+    let l = LookupRequest::uris(["/s"])
+        .include_attrs(true)
+        .include_facets(true)
+        .include_reviews(true)
+        .include_created_by(true);
+    let looked = db.lookup(&l).await.unwrap();
+    let lv = &looked.results[0].as_ref().unwrap().versions[0]
+        .as_current()
+        .unwrap()
+        .version;
+    assert_eq!(lv.details.created_by.as_deref(), Some("alice"));
+
+    let s = ScanRequest::in_force()
+        .include_attrs(true)
+        .include_facets(true)
+        .include_reviews(true)
+        .include_created_by(true);
+    let scanned = db.scan(&s).await.unwrap();
+    let sv = &scanned.rows[0].version;
+    assert_eq!(sv.details.facets.as_ref().unwrap()["regulator"], "fda");
+    assert_eq!(sv.details.reviews.as_ref().unwrap()[0].principal, "bob");
+}
+
 #[tokio::test]
 async fn query_needs_text_or_vectors_and_valid_cutoff() {
     let db = NormaClient::builder("http://127.0.0.1:9")

@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use normadb_types::{BatchId, Day, Lifecycle, TimestampUs, Tx};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::projection::VersionProjection;
+
 /// The read-context fields shared by every read request (spec 06 §1).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -253,6 +255,9 @@ pub struct QueryRequest {
     /// Return per-stage counts (outside `result_sha256`).
     #[serde(default)]
     pub explain: bool,
+    /// Opt-in version metadata projection.
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 impl QueryRequest {

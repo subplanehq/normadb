@@ -74,6 +74,12 @@ await db.withBatch({ producer: "statute-extractor" }, (b) => {
   resets to unknown); an omitted field keeps its value.
 - Spans are checked against the version's UTF-8 text before upload (inside
   the text, on character boundaries).
+- **Version projections.** `query`, `lookup` (both shapes) and `scan` accept
+  opt-in `include_attrs`, `include_facets`, `include_reviews` and
+  `include_created_by` flags. With them versions carry `attrs`, pack-derived
+  `facets`, canonical `reviews` ({@link VersionReview}) and `created_by` (the
+  committing principal, or `source.producer` for pre-format-3 rows); default
+  responses are unchanged.
 - `scan({ target: "edges" | "mentions", lifecycle: ["proposed"] })` lists
   edges or mentions in ID order (the review queue) in `edges` / `mentions`;
   edge scans accept `filter: { src_uri, dst_uri }` equality filters, and

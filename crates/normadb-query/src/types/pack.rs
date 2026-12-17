@@ -6,6 +6,7 @@ use normadb_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::projection::VersionDetails;
 use super::query::QueryRequest;
 
 /// The pack in force, as echoed in a response.
@@ -129,6 +130,9 @@ pub struct VersionOut {
     pub text_sha256: Sha256,
     /// Provenance.
     pub source: Source,
+    /// Projected version metadata.
+    #[serde(flatten)]
+    pub details: VersionDetails,
 }
 
 /// A day as presented in a response: `None` for the sentinels `DAY_MIN`

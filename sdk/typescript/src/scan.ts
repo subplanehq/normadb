@@ -1,5 +1,6 @@
 /** Scan requests and responses. */
 
+import type { VersionDetails, VersionProjection } from "./projection.ts";
 import type {
   BudgetReport,
   Day,
@@ -44,7 +45,7 @@ export interface ScanPage {
   cursor?: string | null;
 }
 
-export interface ScanRequest extends ReadParams {
+export interface ScanRequest extends ReadParams, VersionProjection {
   target?: ScanTarget;
   mode?: ScanMode;
   window?: ScanWindow | null;
@@ -59,7 +60,7 @@ export interface ScanRequest extends ReadParams {
   budget?: { max_bytes?: number | null };
 }
 
-export interface ScanVersionOut {
+export interface ScanVersionOut extends VersionDetails {
   version_id: VersionId;
   node_id: NodeId;
   variant: string;

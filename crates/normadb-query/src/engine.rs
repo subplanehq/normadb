@@ -12,13 +12,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
-use normadb_canonical::VersionRow;
 use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{DatabaseStore, Manifest};
 use normadb_types::jcs::jcs_sha256;
 use normadb_types::{
-    effective_intervals, Day, ErrorCode, Identity, NodeId, NormaError, Permission, Result, Sha256,
-    StateHistoryPolicy, Tx,
+    Day, ErrorCode, Identity, NodeId, NormaError, Permission, Result, Sha256, StateHistoryPolicy,
+    Tx,
 };
 use normadb_write::build::{
     load_segment_data, CommitRequest, DatabaseSnapshot, Layered, LoadScope, SupersessionPolicy,
@@ -31,29 +30,22 @@ use crate::context::{
     resolve_as_of, resolve_assertion_cutoff, resolve_labels, resolve_lifecycle, resolve_min_tier,
     utc_today, ReadContext,
 };
+use crate::query_validate::validate_query;
 use crate::state::LoadedCommit;
 use crate::types::{
-    day_or_null, BudgetReport, EffectiveInterval, EvidencePack, ExplainReport,
-    LookupCurrentVersion, LookupHistoryVersion, LookupRequest, LookupResponse, LookupResult,
-    LookupVersion, PackEcho, QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel,
-    ReplayRequest, ReplayResponse, ReplayToken, ResponseContext, TextRequest, TextResponse,
-    TextSpanOut, TraverseEntry, TraverseRequest, TraverseResponse, DEFAULT_TRAVERSE_PAGE,
-    MAX_TRAVERSE_PAGE,
+    BudgetReport, EvidencePack, ExplainReport, LookupRequest, LookupResponse, PackEcho,
+    QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel, ReplayRequest,
+    ReplayResponse, ReplayToken, ResponseContext, TextRequest, TextResponse, TextSpanOut,
+    TraverseEntry, TraverseRequest, TraverseResponse, DEFAULT_TRAVERSE_PAGE, MAX_TRAVERSE_PAGE,
 };
 use crate::util::{b64url, b64url_decode};
-use crate::view::{EntryClass, Mode, VRef, VState, View, Visibility};
+use crate::view::{EntryClass, Mode, View, Visibility};
 use crate::{stage1, stage2, stage3, stage4, stage5};
 
 /// The `normadb` member of every pack.
 pub const PACK_FORMAT: &str = "0.1";
 /// Negative treatments kept per seed when the request has no closure.
 const DEFAULT_NEGATIVE_PER_SEED: usize = 3;
-/// Largest `retrieval.top_k`.
-const MAX_TOP_K: u32 = 100;
-/// Largest `retrieval.candidates`.
-const MAX_CANDIDATES: u32 = 2_000;
-/// The most version texts a lookup reads at once.
-const LOOKUP_TEXT_CONCURRENCY: usize = 16;
 /// The most spans a text request reads at once.
 const TEXT_SPAN_CONCURRENCY: usize = 16;
 /// The most object `HEAD`s issued at once when checking that a retained
@@ -673,7 +665,7 @@ impl QueryEngine {
         });
         let s4 = stage4::run(view, &seeds, profile, neg_per_seed).await?;
         let max_bytes = req.budget.resolved_max_bytes();
-        let mut packed = stage5::run(view, &s2, &seeds, &s4, max_bytes).await?;
+        let mut packed = stage5::run(view, &s2, &seeds, &s4, max_bytes, req.projection).await?;
         packed.omitted.undated_versions = s1.undated_versions;
 
         let context = Self::context(view);
@@ -796,13 +788,7 @@ impl QueryEngine {
             targets.push(view.resolve_uri(uri).await?);
         }
         targets.extend(req.node_ids.iter().map(|&n| Some(n)));
-        let mut results = Vec::with_capacity(targets.len());
-        for t in targets {
-            results.push(match t {
-                None => None,
-                Some(n) => lookup_one(view, n, req).await?,
-            });
-        }
+        let results = crate::lookup::results(view, targets, req).await?;
         Ok(LookupResponse {
             context: Self::context(view),
             results,
@@ -959,95 +945,6 @@ impl QueryEngine {
     }
 }
 
-async fn lookup_one(view: &View, n: NodeId, req: &LookupRequest) -> Result<Option<LookupResult>> {
-    let survivor = view.redirects.resolve(n);
-    let Some(info) = view.node_info(survivor).await? else {
-        return Ok(None);
-    };
-    let mut versions: Vec<(VRef, VState)> = view
-        .survivor_versions(survivor)
-        .into_iter()
-        .filter_map(|v| {
-            let s = if req.history {
-                view.visible_any_time_vstate(v)
-            } else {
-                view.eligible_vstate(v)
-            };
-            s.map(|s| (v, s))
-        })
-        .collect();
-    if versions.is_empty() && view.visibility(survivor, Some(&info)) != Visibility::Visible {
-        return Ok(None);
-    }
-    versions.sort_by(|(va, sa), (vb, sb)| {
-        sa.valid_from
-            .cmp(&sb.valid_from)
-            .then(sa.asserted_at.cmp_asc_nulls_last(sb.asserted_at))
-            .then(va.vid.cmp(&vb.vid))
-    });
-    let refs: Vec<VRef> = versions.iter().map(|(v, _)| *v).collect();
-    let rows = view.version_rows(&refs).await?;
-    let kept: Vec<((VRef, VState), Arc<VersionRow>)> = versions
-        .into_iter()
-        .zip(rows)
-        .filter(|(_, row)| req.variants.is_empty() || req.variants.contains(&row.variant))
-        .collect();
-    let texts: Vec<Option<String>> = if req.include_text {
-        let reads: Vec<_> = kept.iter().map(|((v, _), _)| view.full_text(*v)).collect();
-        let read: Vec<(String, u32)> = futures::stream::iter(reads)
-            .buffered(LOOKUP_TEXT_CONCURRENCY)
-            .try_collect()
-            .await?;
-        read.into_iter().map(|(t, _)| Some(t)).collect()
-    } else {
-        vec![None; kept.len()]
-    };
-    let mut out = Vec::with_capacity(kept.len());
-    for (((v, s), row), text) in kept.into_iter().zip(texts) {
-        if req.history {
-            let effective = effective_intervals(
-                s.valid_from,
-                s.valid_to,
-                s.asserted_at,
-                &s.shadows,
-                view.ctx.assertion_cutoff,
-            )
-            .into_iter()
-            .map(|(f, t)| EffectiveInterval {
-                from: day_or_null(f),
-                to: day_or_null(t),
-            })
-            .collect();
-            out.push(LookupVersion::History(LookupHistoryVersion {
-                version_id: row.version_id,
-                variant: row.variant.clone(),
-                title: row.title.clone(),
-                void: s.void,
-                valid_from: s.valid_from,
-                valid_to: s.valid_to,
-                asserted_at: s.asserted_at,
-                effective,
-                lifecycle: s.lifecycle,
-                tier: s.tier.clone(),
-                flags: view.flag_names(s.flags),
-                text_sha256: row.text_sha256,
-                source: row.source.clone(),
-                text,
-            }));
-        } else {
-            let version = view.version_out(v, &s).await?;
-            out.push(LookupVersion::Current(LookupCurrentVersion {
-                version,
-                text,
-            }));
-        }
-    }
-    Ok(Some(LookupResult {
-        node: view.node_out(survivor).await?,
-        versions: out,
-    }))
-}
-
 /// Runs `f` on a blocking thread, off the async workers. A panic in `f` is
 /// resumed here.
 async fn off_workers<T: Send + 'static>(
@@ -1082,37 +979,6 @@ async fn evaluate_overlay_sendable(
         ))
     })
     .await
-}
-
-fn validate_query(req: &QueryRequest) -> Result<()> {
-    let has_text = req.query.text.as_deref().is_some_and(|t| !t.is_empty());
-    if !has_text && req.query.vectors.is_empty() {
-        return Err(NormaError::invalid_request(
-            "a query needs query.text or query.vectors",
-        ));
-    }
-    let r = &req.retrieval;
-    if r.top_k == 0 || r.top_k > MAX_TOP_K {
-        return Err(NormaError::invalid_request(format!(
-            "retrieval.top_k must be 1 to {MAX_TOP_K}"
-        )));
-    }
-    if r.candidates < r.top_k || r.candidates > MAX_CANDIDATES {
-        return Err(NormaError::invalid_request(format!(
-            "retrieval.candidates must be top_k to {MAX_CANDIDATES}"
-        )));
-    }
-    if r.passages_per_version == 0 {
-        return Err(NormaError::invalid_request(
-            "retrieval.passages_per_version must be at least 1",
-        ));
-    }
-    if r.nprobe == Some(0) {
-        return Err(NormaError::invalid_request(
-            "retrieval.nprobe must be at least 1",
-        ));
-    }
-    Ok(())
 }
 
 fn resolve_profile<'a>(

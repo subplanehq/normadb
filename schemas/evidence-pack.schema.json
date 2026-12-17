@@ -127,6 +127,63 @@
         "redirected_from"
       ]
     },
+    "version_review": {
+      "type": "object",
+      "properties": {
+        "review_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A 64-bit ID; SDKs must parse losslessly."
+        },
+        "principal": {
+          "type": "string"
+        },
+        "principal_class": {
+          "type": "string"
+        },
+        "verdict": {
+          "enum": [
+            "approve",
+            "reject"
+          ]
+        },
+        "tier": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tx": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "review_id",
+        "principal",
+        "principal_class",
+        "verdict",
+        "tier",
+        "note",
+        "tx"
+      ],
+      "description": "One canonical reviews row of a version."
+    },
     "version": {
       "type": "object",
       "properties": {
@@ -239,6 +296,31 @@
         },
         "source": {
           "$ref": "#/$defs/source"
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Version attributes; present with include_attrs."
+        },
+        "facets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Pack facet values of the version; present with include_facets."
+        },
+        "created_by": {
+          "type": "string",
+          "description": "The committing principal (source.producer for pre-format-3 rows); present with include_created_by."
+        },
+        "reviews": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/version_review"
+          },
+          "description": "Canonical review rows of the version; present with include_reviews."
         },
         "state_hash": {
           "type": "string",
@@ -834,6 +916,31 @@
         },
         "source": {
           "$ref": "#/$defs/source"
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Version attributes; present with include_attrs."
+        },
+        "facets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Pack facet values of the version; present with include_facets."
+        },
+        "created_by": {
+          "type": "string",
+          "description": "The committing principal (source.producer for pre-format-3 rows); present with include_created_by."
+        },
+        "reviews": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/version_review"
+          },
+          "description": "Canonical review rows of the version; present with include_reviews."
         }
       },
       "additionalProperties": false,

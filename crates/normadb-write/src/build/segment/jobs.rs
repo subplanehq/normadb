@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use normadb_canonical::VectorRow;
-use normadb_pack::model::{FacetTarget, LexicalSource, VectorMetric as PackMetric};
+use normadb_pack::model::{LexicalSource, VectorMetric as PackMetric};
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
     build_bitmaps, build_graph_direction, build_hints, build_lexical, build_rows, build_temporal,
@@ -175,7 +175,6 @@ fn rows_sidecar(s: &Shared<'_>) -> Result<Vec<u8>> {
 }
 
 fn bitmaps_sidecar(s: &Shared<'_>) -> Result<Vec<u8>> {
-    let facets = &s.pack.definition().facet;
     let mut attrs = Vec::with_capacity(s.data.versions.len());
     for v in &s.data.versions {
         let st = build_state(s.ctx, v.version_id)?;
@@ -193,15 +192,10 @@ fn bitmaps_sidecar(s: &Shared<'_>) -> Result<Vec<u8>> {
             .filter(|b| st.flags.bits() & (1u32 << b) != 0)
             .filter_map(|b| s.pack.flag_name_by_bit(b).map(str::to_owned))
             .collect();
-        let facet_values = facets
-            .iter()
-            .filter_map(|f| {
-                let src = match f.on {
-                    FacetTarget::Node => &node.attrs,
-                    FacetTarget::Version => &v.attrs,
-                };
-                src.get(&f.key).map(|val| (f.name.clone(), val.clone()))
-            })
+        let facet_values = s
+            .pack
+            .version_facets(Some(&node.attrs), &v.attrs)
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
         attrs.push(VersionAttrs {
             node_kind: node.kind.clone(),

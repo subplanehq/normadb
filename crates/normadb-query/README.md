@@ -13,6 +13,8 @@ mandatory closure and evidence packing, over a pinned manifest.
 - `LoadedCommit`: a manifest loaded with its sidecars.
 - `result_sha256`, `encode_token`, `decode_token`: result hashing and replay
   tokens.
+- `projection.rs`: opt-in version metadata (`attrs`, `facets`, `created_by`,
+  `reviews`) for query, lookup and scan responses.
 - `stage1.rs` to `stage5.rs`: the five stages.
 
 ## Tests

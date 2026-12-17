@@ -35,7 +35,7 @@ use roaring::RoaringBitmap;
 
 use crate::context::{satisfied_acl_sets, ReadContext};
 use crate::state::{FetchLimit, LoadedCommit, RedirectTable};
-use crate::types::{day_or_null, EdgeStateOut, NodeOut, VersionOut};
+use crate::types::{EdgeStateOut, NodeOut};
 
 /// The most graph entries a reconstructed read examines per node.
 pub const RECONSTRUCTION_MAX_ENTRIES: usize = 65_536;
@@ -692,27 +692,6 @@ impl View {
             self.ctx.assertion_cutoff,
         )
         .unwrap_or((s.valid_from, s.valid_to))
-    }
-
-    /// The presented version.
-    pub(crate) async fn version_out(&self, r: VRef, s: &VState) -> Result<VersionOut> {
-        let row = self.version_row(r).await?;
-        let (ef, et) = self.effective_around(s);
-        Ok(VersionOut {
-            version_id: row.version_id,
-            variant: row.variant.clone(),
-            title: row.title.clone(),
-            valid_from: s.valid_from,
-            valid_to: s.valid_to,
-            asserted_at: s.asserted_at,
-            effective_from: day_or_null(ef),
-            effective_to: day_or_null(et),
-            lifecycle: s.lifecycle,
-            tier: s.tier.clone(),
-            flags: self.flag_names(s.flags),
-            text_sha256: row.text_sha256,
-            source: row.source.clone(),
-        })
     }
 
     /// Flag names of a bit set, in bit order.

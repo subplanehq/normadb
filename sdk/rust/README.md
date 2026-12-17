@@ -199,7 +199,12 @@ versions) carries the current state hash of head reads, for
 - `PatchField<T>` (`Unset` / `Null` / `Set`) separates an omitted field from
   an explicit `null` in `state_changes.set`, `closure` and `resolutions.node`.
 - Every read request has read-context builders: `tx`, `as_of`,
-  `assertion_cutoff`, `lifecycle`, `min_tier`, `labels`, `overlay`. An absent
+  `assertion_cutoff`, `lifecycle`, `min_tier`, `labels`, `overlay`, and for
+  `QueryRequest`, `LookupRequest` and `ScanRequest` the opt-in
+  `include_attrs`, `include_facets`, `include_reviews` and
+  `include_created_by` builders. Projected fields appear in
+  `version.details` (`VersionDetails`: `attrs`, `facets`, `reviews`,
+  `created_by`); without the flags responses are unchanged. An absent
   or `None` cutoff is unbounded; both give the same `request_sha256`.
 - `TraverseRequest::include_attrs(true)` adds each edge's `attrs` map to its
   entries. `ScanRequest::src_uri` / `dst_uri` restrict an edge scan to exact

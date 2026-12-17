@@ -56,6 +56,9 @@ pub(crate) fn validate(req: &ScanRequest) -> Result<()> {
     if let Some((_, what)) = version_only.iter().find(|(set, _)| *set) {
         return Err(not_for_target(what));
     }
+    if let Some(what) = req.projection.first_requested() {
+        return Err(not_for_target(what));
+    }
     if req.target == ScanTarget::Mentions {
         if req.mode == ScanMode::Timeline {
             return Err(not_for_mentions("valid time; mode timeline"));

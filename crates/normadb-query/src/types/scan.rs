@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::lookup::EffectiveInterval;
 use super::pack::{BudgetReport, NodeOut, ReplayInfo, ResponseContext};
+use super::projection::{VersionDetails, VersionProjection};
 use super::query::{impl_read_params, QueryFilter};
 use super::traverse::EdgeStateOut;
 
@@ -231,6 +232,9 @@ pub struct ScanRequest {
     /// The page byte budget.
     #[serde(default)]
     pub budget: ScanBudget,
+    /// Opt-in version metadata projection.
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 impl_read_params!(ScanRequest);
@@ -268,6 +272,9 @@ pub struct ScanVersionOut {
     pub text_sha256: Sha256,
     /// Provenance.
     pub source: Source,
+    /// Projected version metadata.
+    #[serde(flatten)]
+    pub details: VersionDetails,
 }
 
 /// The text prefix of a scan row.

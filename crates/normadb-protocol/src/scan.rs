@@ -9,6 +9,7 @@ use crate::common::{
 };
 use crate::lookup::{EdgeStateOut, EffectiveInterval};
 use crate::pack::{BudgetReport, NodeOut, ReplayInfo, ResponseContext};
+use crate::projection::{VersionDetails, VersionProjection};
 use crate::query::QueryFilter;
 
 /// The default `text.max_bytes_per_row` of a scan.
@@ -188,9 +189,13 @@ pub struct ScanRequest {
     /// The page byte budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<ScanBudget>,
+    /// Opt-in version metadata projection.
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 read_builders!(ScanRequest);
+projection_builders!(ScanRequest);
 
 impl ScanRequest {
     /// An `in_force` scan.
@@ -335,6 +340,9 @@ pub struct ScanVersionOut {
     pub text_sha256: String,
     /// Provenance.
     pub source: Source,
+    /// Projected version metadata.
+    #[serde(flatten)]
+    pub details: VersionDetails,
 }
 
 /// The text prefix of a scan row.

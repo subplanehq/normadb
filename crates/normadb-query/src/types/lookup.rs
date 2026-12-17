@@ -4,6 +4,7 @@ use normadb_types::{
 use serde::{Deserialize, Serialize};
 
 use super::pack::{NodeOut, ResponseContext, VersionOut};
+use super::projection::{VersionDetails, VersionProjection};
 use super::query::impl_read_params;
 
 /// A lookup request (spec 06 §10, spec 08 §5.2).
@@ -49,6 +50,9 @@ pub struct LookupRequest {
     /// Return each version's full text.
     #[serde(default)]
     pub include_text: bool,
+    /// Opt-in version metadata projection.
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 /// A text request (spec 06 §10, spec 08 §5.3).
@@ -198,6 +202,9 @@ pub struct LookupHistoryVersion {
     pub text_sha256: Sha256,
     /// Provenance.
     pub source: Source,
+    /// Projected version metadata.
+    #[serde(flatten)]
+    pub details: VersionDetails,
     /// Its text, with `include_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,

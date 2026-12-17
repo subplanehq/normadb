@@ -17,6 +17,8 @@ use super::mentions::{CatalogMention, MentionIndex};
 use super::resolve::RedirectTable;
 use super::segment::{LoadedSegment, SegmentKey};
 
+pub(crate) type NodeAttrs = BTreeMap<String, String>;
+
 /// One adopted commit, ready to serve reads.
 #[derive(Clone, Debug)]
 pub struct LoadedCommit {

@@ -24,9 +24,13 @@ use std::sync::Arc;
 use normadb_pack::DomainPack;
 use normadb_query::{QueryEngine, QueryRequest, QueryResponse};
 use normadb_store::{CacheConfig, DatabaseStore, Manifest, ObjectStoreClient, TwoTierCache};
-use normadb_types::{BatchId, Day, EdgeId, Identity, Permission, Result, Tx, VersionId};
-use normadb_write::build::{BatchMetadata, StagedBatch};
-use normadb_write::commit::{create_database, CommitOutcome, Committer};
+use normadb_types::{BatchId, Day, EdgeId, Identity, Permission, Result, SegmentId, Tx, VersionId};
+use normadb_write::build::{
+    build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
+    BatchMetadata, CommitRequest, DatabaseSnapshot, LoadScope, SegmentBuilder, SegmentData,
+    SidecarBuildContext, StagedBatch,
+};
+use normadb_write::commit::{create_database, estimate_ids, CommitOutcome, Committer};
 use serde_json::{json, Value};
 
 pub const LEGAL: &str = include_str!("../../../../packs/legal.pack.toml");
@@ -292,6 +296,53 @@ impl Db {
 
     pub async fn head(&self) -> Manifest {
         self.store.read_head(None).await.unwrap().0
+    }
+
+    pub async fn tampered(&self, b: &B, f: impl FnOnce(&mut SegmentData)) -> CommitRequest {
+        let mut want = estimate_ids(&b.0);
+        want.segment_id = 2;
+        let reservation = self.c.reserve_ids(want).await.unwrap();
+        let head = self.head().await;
+        let target = head.tx.checked_next().unwrap();
+        let mut req = SegmentBuilder::new()
+            .build_batch(&self.store, &b.0, head.tx, target, reservation, &alice())
+            .await
+            .unwrap();
+        let mut data = load_segment_data(&self.store, &req.segment, LoadScope::All)
+            .await
+            .unwrap();
+        f(&mut data);
+        let mut others = Vec::new();
+        for s in &head.segments {
+            others.push((
+                s.id,
+                load_segment_data(&self.store, s, LoadScope::Metadata)
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let pre =
+            DatabaseSnapshot::from_segments(Some(head.tx), others.iter().map(|(i, d)| (*i, d)));
+        let id = SegmentId::new(reservation.segment_id.start + 1).unwrap();
+        let ctx = SidecarBuildContext::derive(&data, &pre).unwrap();
+        sort_segment_data(&mut data, &ctx.valid_from_map()).unwrap();
+        let sidecars = build_all_sidecars(&data, &ctx, &self.pack, head.layout_epoch, id).unwrap();
+        req.segment = write_segment_to_store(
+            &self.store,
+            head.db_id,
+            0,
+            target,
+            target,
+            id,
+            head.layout_epoch,
+            &data,
+            &sidecars,
+            &self.pack,
+        )
+        .await
+        .unwrap();
+        req.lexical_stats_delta = sidecars.lexical_stats;
+        req
     }
 
     /// Runs a query given as JSON, as `who`.

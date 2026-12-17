@@ -350,6 +350,62 @@ describe("DatabaseClient reads", () => {
     );
   });
 
+  test("version projections on query, lookup and scan", async () => {
+    const details = `"attrs": {"population": "100"}, "facets": {"regulator": "fda"}, "created_by": "alice", "reviews": [{"review_id": 9007199254740993, "principal": "bob", "principal_class": "human", "verdict": "approve", "tier": "reviewed", "note": "checked", "tx": 9007199254740993}]`;
+    const projected = PACK_JSON.replace(
+      `"text_sha256": "ee", "source": {"uri": "gazette", "locator": "p. 14", "producer": "x", "retrieved_at": 1733961600000001}}`,
+      `"text_sha256": "ee", "source": {"uri": "gazette", "locator": "p. 14", "producer": "x", "retrieved_at": 1733961600000001}, ${details}}`,
+    );
+    srv.on("POST /v1/db/ny-law/query", { body: projected });
+    const db = client.database("ny-law");
+    const flags = { include_attrs: true, include_facets: true, include_reviews: true, include_created_by: true };
+    const pack = await db.query({ query: { text: "wages" }, ...flags });
+    const qbody = JSON.parse(srv.last().body);
+    for (const key of Object.keys(flags)) assert.equal(qbody[key], true);
+    const qv = pack.items[0]!.version;
+    assert.deepEqual(qv.attrs, { population: "100" });
+    assert.deepEqual(qv.facets, { regulator: "fda" });
+    assert.equal(qv.created_by, "alice");
+    assert.equal(qv.reviews![0]!.review_id, BIG);
+    assert.equal(qv.reviews![0]!.tx, BIG);
+    assert.equal(qv.reviews![0]!.tier, "reviewed");
+    await db.query({ query: { text: "wages" } });
+    const qdefault = JSON.parse(srv.last().body);
+    for (const key of Object.keys(flags)) assert.equal(key in qdefault, false);
+
+    const lookupVersion = `{"version_id": 9007199254740993, "variant": "en", "title": null, "valid_from": null, "valid_to": null, "asserted_at": null, "effective_from": null, "effective_to": null, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "x", "source": {"uri": "u", "producer": "p"}, ${details}}`;
+    srv.on("POST /v1/db/ny-law/lookup", {
+      body: `{"context": ${ctxJson}, "results": [{"node": {"uri": "/u", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "versions": [${lookupVersion}]}]}`,
+    });
+    const looked = await db.lookup({ uris: ["/u"], ...flags });
+    const lbody = JSON.parse(srv.last().body);
+    for (const key of Object.keys(flags)) assert.equal(lbody[key], true);
+    const lv = looked.results[0]!.versions[0]!;
+    assert.deepEqual(lv.attrs, { population: "100" });
+    assert.deepEqual(lv.facets, { regulator: "fda" });
+    assert.equal(lv.created_by, "alice");
+    assert.equal(lv.reviews![0]!.verdict, "approve");
+    await db.lookup({ uris: ["/u"] });
+    const ldefault = JSON.parse(srv.last().body);
+    for (const key of Object.keys(flags)) assert.equal(key in ldefault, false);
+
+    const scanVersion = `{"version_id": 9007199254740993, "node_id": 1, "variant": "en", "title": null, "valid_from": "2020-01-01", "valid_to": null, "asserted_at": "2019-12-01", "effective": [{"from": "2020-01-01", "to": null}], "superseded": false, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "dd", "source": {"uri": "u", "producer": "p"}, ${details}}`;
+    srv.on("POST /v1/db/ny-law/scan", {
+      body: `{"normadb": "0.1", "context": ${ctxJson}, "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "mode": "in_force", "order": "valid_from_asc", "rows": [{"node": {"uri": "/u", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "version": ${scanVersion}}], "total_count": 1, "next_cursor": null, "budget": {"max_bytes": 10, "used_bytes": 9}, "result_sha256": "ff"}`,
+    });
+    const scanned = await db.scan(flags);
+    const sbody = JSON.parse(srv.last().body);
+    for (const key of Object.keys(flags)) assert.equal(sbody[key], true);
+    const sv = scanned.rows[0]!.version;
+    assert.deepEqual(sv.attrs, { population: "100" });
+    assert.deepEqual(sv.facets, { regulator: "fda" });
+    assert.equal(sv.created_by, "alice");
+    assert.equal(sv.reviews![0]!.principal, "bob");
+    await db.scan({});
+    const sdefault = JSON.parse(srv.last().body);
+    for (const key of Object.keys(flags)) assert.equal(key in sdefault, false);
+  });
+
   test("head, changes, changesAll, manifest, view", async () => {
     srv.on("GET /v1/db/ny-law/head", { body: `{"tx": 9007199254740993, "manifest_sha256": "aa", "committed_at": 1733961600000000, "pack": {"id": "legal", "version": "1", "sha256": "bb"}, "settings": {"hidden_context": "silent"}}` });
     const db = client.database("ny-law");

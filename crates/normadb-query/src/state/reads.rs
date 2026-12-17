@@ -7,16 +7,16 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
     batch_to_rows, batches_to_rows, extract_span_from_blocks, ByteRangeReader, CanonicalRow,
-    ErasureRow, FormatRegistry, NodeRow, ParquetFormat, ScanPredicate, TextBlockRow,
+    ErasureRow, FormatRegistry, NodeRow, ParquetFormat, ReviewRow, ScanPredicate, TextBlockRow,
     FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
 };
 use normadb_pack::model::Direction;
 use normadb_sidecar::FetchedRanges;
 use normadb_store::{DatabaseStore, FileRef};
-use normadb_types::{EdgeOrd, NodeId, NormaError, Result, TargetType, VersionOrd};
+use normadb_types::{EdgeOrd, NodeId, NormaError, Result, TargetType, VersionId, VersionOrd};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
-use super::commit::LoadedCommit;
+use super::commit::{LoadedCommit, NodeAttrs};
 use super::load::{
     memory_batch, scan_table, FetchLimit, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY,
 };
@@ -194,6 +194,41 @@ pub(super) fn memory_nodes(
         .collect()
 }
 
+fn push_review(
+    r: &ReviewRow,
+    wanted: &BTreeSet<VersionId>,
+    out: &mut BTreeMap<VersionId, Vec<ReviewRow>>,
+) {
+    if r.target_type != TargetType::Version.as_str() {
+        return;
+    }
+    if let Some(v) = VersionId::new(r.target_id) {
+        if wanted.contains(&v) {
+            out.entry(v).or_default().push(r.clone());
+        }
+    }
+}
+
+async fn scan_rows_where<R: CanonicalRow>(
+    store: &DatabaseStore,
+    file: &FileRef,
+    format: &str,
+    predicate: &ScanPredicate,
+) -> Result<Vec<R>> {
+    let formats = FormatRegistry::default();
+    let fmt = formats.get(format)?;
+    let current_thread =
+        Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread);
+    let batches = if current_thread {
+        let bytes: Bytes = store.read_file(file).await?;
+        fmt.scan(&bytes, None, Some(predicate))?
+    } else {
+        let reader = store.reader(file.clone());
+        fmt.scan(&reader, None, Some(predicate))?
+    };
+    Ok(batches_to_rows(&batches)?)
+}
+
 impl LoadedCommit {
     /// The erased nodes of the commit (W9): `true` when the whole node is
     /// erased (its URI reads `urn:normadb:erased:<id>` and its aliases stop
@@ -231,6 +266,92 @@ impl LoadedCommit {
             })
             .await?;
         Ok(m)
+    }
+
+    /// The reviews of `wanted` versions, read only from the row groups whose
+    /// `target_id` statistics may hold them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a `reviews` table cannot be read.
+    pub(crate) async fn version_reviews(
+        &self,
+        wanted: &BTreeSet<VersionId>,
+    ) -> Result<BTreeMap<VersionId, Vec<ReviewRow>>> {
+        let Some((&lo, &hi)) = wanted.first().zip(wanted.last()) else {
+            return Ok(BTreeMap::new());
+        };
+        let predicate = ScanPredicate::new().range("target_id", Some(lo.get()), Some(hi.get()))?;
+        let mut out: BTreeMap<VersionId, Vec<ReviewRow>> = BTreeMap::new();
+        let mut reads = Vec::new();
+        for s in &self.segments {
+            if let Some(data) = &s.memory {
+                for r in &data.reviews {
+                    push_review(r, wanted, &mut out);
+                }
+                continue;
+            }
+            let Some((file, format)) = s.canonical_file("reviews") else {
+                continue;
+            };
+            let store = &self.store;
+            let predicate = predicate.clone();
+            reads.push(async move {
+                scan_rows_where::<ReviewRow>(store, &file, &format, &predicate).await
+            });
+        }
+        let tables: Vec<Vec<ReviewRow>> = futures::stream::iter(reads)
+            .buffered(SEGMENT_LOAD_CONCURRENCY)
+            .try_collect()
+            .await?;
+        for r in tables.into_iter().flatten() {
+            push_review(&r, wanted, &mut out);
+        }
+        for rows in out.values_mut() {
+            rows.sort_by_key(|r| r.review_id);
+        }
+        Ok(out)
+    }
+
+    /// The attributes of `wanted` nodes, read in one batched node lookup per
+    /// segment; empty when any node or node-attributes erasure covers it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a `nodes` or `erasures` table cannot be read.
+    pub(crate) async fn node_attrs_batch(
+        &self,
+        wanted: &BTreeSet<NodeId>,
+    ) -> Result<BTreeMap<NodeId, NodeAttrs>> {
+        if wanted.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut out = BTreeMap::new();
+        for (i, s) in self.segments.iter().enumerate() {
+            let ids: Vec<NodeId> = wanted
+                .iter()
+                .copied()
+                .filter(|n| !out.contains_key(n) && s.may_hold_node_row(*n))
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            for (id, row) in self.read_nodes(i, &ids).await? {
+                out.entry(id).or_insert(row.attrs);
+            }
+            if out.len() == wanted.len() {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            let erased = self.erased_nodes().await?;
+            for (id, attrs) in &mut out {
+                if erased.contains_key(id) {
+                    attrs.clear();
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The edges `graph.out` indexes in each segment with the state they

@@ -12,13 +12,13 @@ use std::cmp::Ordering;
     clippy::disallowed_types,
     reason = "O(1) pack lookup tables; iteration order never affects output"
 )]
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use normadb_types::{Assertion, Day, Lifecycle, NormaError, Result, Sha256, TargetType};
 
 use crate::hash;
 use crate::model::{
-    AnalyzerDef, AssertionRequirement, ClosureProfileDef, EdgeKindDef, FacetDef,
+    AnalyzerDef, AssertionRequirement, ClosureProfileDef, EdgeKindDef, FacetDef, FacetTarget,
     GraphPriorityComponent, LexicalFieldDef, NodeKindDef, PackDefinition, PatternDef,
     ReviewRuleDef, TierDef, VectorSpaceDef,
 };
@@ -223,6 +223,24 @@ impl DomainPack {
         } else {
             scoped
         }
+    }
+
+    /// The facet values of a version, in the pack's facet order: node facets
+    /// read the node's attributes and version facets read the version's.
+    pub fn version_facets<'a>(
+        &'a self,
+        node_attrs: Option<&'a BTreeMap<String, String>>,
+        version_attrs: &'a BTreeMap<String, String>,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        self.def.facet.iter().filter_map(move |f| {
+            let source = match f.on {
+                FacetTarget::Node => node_attrs?,
+                FacetTarget::Version => version_attrs,
+            };
+            source
+                .get(&f.key)
+                .map(|value| (f.name.as_str(), value.as_str()))
+        })
     }
 
     /// The pack hash (spec 05 §1).

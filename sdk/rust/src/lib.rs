@@ -63,8 +63,9 @@ pub use normadb_protocol::{
     SyncMode, SyncOutcome, SyncPassage, SyncRequest, SyncScopeFilter, TargetId, TargetRef,
     TargetType, TextRequest, TextResponse, TextSpanOut, TimestampUs, TraverseEntry,
     TraverseRequest, TraverseResponse, Treatment, TreatmentFrom, Tx, UpdateStrategy,
-    ValidFromRange, VariantOut, Verdict, VerifyCheck, VerifyIssue, VerifyReport, VersionId,
-    VersionOut, DEFAULT_SCAN_TEXT_BYTES, MAX_SCAN_TEXT_BYTES,
+    ValidFromRange, VariantOut, Verdict, VerifyCheck, VerifyIssue, VerifyReport, VersionDetails,
+    VersionId, VersionOut, VersionProjection, VersionReviewOut, DEFAULT_SCAN_TEXT_BYTES,
+    MAX_SCAN_TEXT_BYTES,
 };
 pub use spans::{
     byte_len, char_span, find_span, is_char_boundary, validate_span, validate_span_bytes,

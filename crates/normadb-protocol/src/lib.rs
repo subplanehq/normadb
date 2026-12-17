@@ -17,6 +17,7 @@ mod input;
 mod lookup;
 mod mutate;
 mod pack;
+mod projection;
 mod query;
 mod reads;
 mod reviews;
@@ -60,6 +61,7 @@ pub use pack::{
     PassageOut, ReplayInfo, ResponseContext, ScoresOut, Treatment, TreatmentFrom, VariantOut,
     VersionOut,
 };
+pub use projection::{VersionDetails, VersionProjection, VersionReviewOut};
 pub use query::{
     AuditRecord, BudgetConfig, ClosureRef, QueryFilter, QueryInput, QueryRequest, QueryResult,
     ReplayRequest, ReplayResponse, RetrievalConfig,

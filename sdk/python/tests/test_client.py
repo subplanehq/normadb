@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from _support import BIG_ID, TOKEN, Reply, ServerTestCase, context, node, version
+from _support import BIG_ID, TOKEN, Reply, ServerTestCase, context, evidence_pack, node, version
 
 import normadb
 from normadb import (
@@ -165,6 +165,123 @@ class ReadEndpoints(ServerTestCase):
         self.assertEqual(entry.versions[0].version_id, BIG_ID)
         self.assertEqual(entry.versions[0].text, "Full text")
         self.assertIsNone(res.results[1])
+
+    def test_version_projections(self) -> None:
+        detail = {
+            "attrs": {"population": "100"},
+            "facets": {"regulator": "fda"},
+            "created_by": "alice",
+            "reviews": [
+                {
+                    "review_id": BIG_ID,
+                    "principal": "bob",
+                    "principal_class": "human",
+                    "verdict": "approve",
+                    "tier": "reviewed",
+                    "note": "checked",
+                    "tx": 43,
+                }
+            ],
+        }
+        v = dict(version(), **detail)
+        self.server.route("POST", "/v1/db/ny-law/lookup", {"context": context(), "results": [{"node": node(), "versions": [v]}]})
+        res = self.db.lookup(
+            ["/u"],
+            include_attrs=True,
+            include_facets=True,
+            include_reviews=True,
+            include_created_by=True,
+        )
+        sent = self.last().json
+        self.assertIs(sent["include_attrs"], True)
+        self.assertIs(sent["include_facets"], True)
+        self.assertIs(sent["include_reviews"], True)
+        self.assertIs(sent["include_created_by"], True)
+        lv = res.results[0].versions[0]
+        self.assertEqual(lv.attrs, {"population": "100"})
+        self.assertEqual(lv.facets, {"regulator": "fda"})
+        self.assertEqual(lv.created_by, "alice")
+        assert lv.reviews is not None
+        self.assertEqual(len(lv.reviews), 1)
+        self.assertEqual((lv.reviews[0].review_id, lv.reviews[0].principal, lv.reviews[0].verdict), (BIG_ID, "bob", "approve"))
+        self.assertEqual((lv.reviews[0].tier, lv.reviews[0].note, lv.reviews[0].tx), ("reviewed", "checked", 43))
+
+        self.db.lookup(["/u"])
+        default = self.last().json
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+            self.assertNotIn(key, default)
+        plain = dict(v)
+        for key in detail:
+            plain.pop(key)
+        self.server.route("POST", "/v1/db/ny-law/lookup", {"context": context(), "results": [{"node": node(), "versions": [plain]}]})
+        plain_v = self.db.lookup(["/u"]).results[0].versions[0]
+        self.assertIsNone(plain_v.attrs)
+        self.assertIsNone(plain_v.facets)
+        self.assertIsNone(plain_v.created_by)
+        self.assertIsNone(plain_v.reviews)
+
+        pack = evidence_pack()
+        pack["items"][0]["version"].update(detail)
+        self.server.route("POST", "/v1/db/ny-law/query", pack)
+        out = self.db.query(
+            "x",
+            include_attrs=True,
+            include_facets=True,
+            include_reviews=True,
+            include_created_by=True,
+        )
+        qsent = self.last().json
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+            self.assertIs(qsent[key], True)
+        qv = out.items[0].version
+        self.assertEqual((qv.attrs, qv.facets, qv.created_by), ({"population": "100"}, {"regulator": "fda"}, "alice"))
+        assert qv.reviews is not None
+        self.assertEqual(qv.reviews[0].review_id, BIG_ID)
+        self.assertNotIn("include_attrs", normadb.build_query_request("x"))
+
+        page = {
+            "normadb": "0.1",
+            "context": context(),
+            "request_sha256": "cc" * 32,
+            "replay": {"level": "exact", "token": "t"},
+            "mode": "in_force",
+            "order": "valid_from_asc",
+            "rows": [
+                {
+                    "node": node(),
+                    "version": {
+                        **{k: val for k, val in detail.items()},
+                        **version(BIG_ID),
+                        "node_id": 8812,
+                        "effective": [{"from": "2019-01-01", "to": None}],
+                        "superseded": False,
+                    },
+                }
+            ],
+            "total_count": 1,
+            "next_cursor": None,
+            "budget": {"max_bytes": 100, "used_bytes": 60},
+            "result_sha256": "dd" * 32,
+        }
+        self.server.route("POST", "/v1/db/ny-law/scan", page)
+        scanned = self.db.scan(
+            include_attrs=True,
+            include_facets=True,
+            include_reviews=True,
+            include_created_by=True,
+        )
+        ssent = self.last().json
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+            self.assertIs(ssent[key], True)
+        sv = scanned.rows[0].version
+        self.assertEqual((sv.attrs, sv.facets, sv.created_by), ({"population": "100"}, {"regulator": "fda"}, "alice"))
+        assert sv.reviews is not None
+        self.assertEqual(sv.reviews[0].principal, "bob")
+        self.db.scan()
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+            self.assertNotIn(key, self.last().json)
+        with self.assertRaises(NormaValidationError):
+            self.db.scan(target="edges", include_attrs=True)
 
     def test_lookup_requires_target(self) -> None:
         with self.assertRaises(NormaValidationError):

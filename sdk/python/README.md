@@ -69,6 +69,12 @@ name is always `asserted_at`, whatever display label the pack uses.
   never sends `null`.
 - **Traverse attrs.** `traverse(..., include_attrs=True)` adds each edge's
   `attrs` map to its entries; the default omits it.
+- **Version projections.** `query`, `lookup` (both shapes) and `scan`
+  accept opt-in `include_attrs`, `include_facets`, `include_reviews` and
+  `include_created_by` flags. With them versions carry `attrs`, pack-derived
+  `facets`, canonical `reviews` (`VersionReview`) and `created_by` (the
+  committing principal, or `source.producer` for pre-format-3 rows); default
+  responses are unchanged.
 - **Lookup history.** `lookup(..., history=True)` returns every visible
   version asserted by the cutoff, void versions included (`v.void`), each
   with `v.effective: list[EffectiveInterval(from_, to)]`. `v.is_history`

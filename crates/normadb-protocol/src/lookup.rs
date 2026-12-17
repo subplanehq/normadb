@@ -8,6 +8,7 @@ use crate::common::{
     is_false, Day, Direction, EdgeId, Lifecycle, NodeId, ReadParams, Source, Span, Tx, VersionId,
 };
 use crate::pack::{NodeOut, ResponseContext, VersionOut};
+use crate::projection::{VersionDetails, VersionProjection};
 
 /// A lookup request (spec 08 §5.2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -30,9 +31,13 @@ pub struct LookupRequest {
     /// Return each version's full text.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_text: bool,
+    /// Opt-in version metadata projection.
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 read_builders!(LookupRequest);
+projection_builders!(LookupRequest);
 
 impl LookupRequest {
     /// A lookup of these URIs.
@@ -128,6 +133,9 @@ pub struct LookupHistoryVersion {
     pub text_sha256: String,
     /// Provenance.
     pub source: Source,
+    /// Projected version metadata.
+    #[serde(flatten)]
+    pub details: VersionDetails,
     /// Present with `include_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
