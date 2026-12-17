@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use common::*;
 use normadb_store::*;
-use normadb_types::ErrorCode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Observed {
@@ -229,8 +228,7 @@ async fn read_view_rebuilds_from_manifest_when_the_stored_view_is_missing_or_dam
         .unwrap();
     assert_eq!(store.read_view(tx(2)).await.unwrap(), expected);
     assert_eq!(store.read_view_verified(tx(2)).await.unwrap(), expected);
-    assert_eq!(
-        store.read_view(tx(9)).await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(
+        &store.read_view(tx(9)).await.unwrap_err()
+    ));
 }

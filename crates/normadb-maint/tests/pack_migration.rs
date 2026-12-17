@@ -9,6 +9,7 @@ mod common;
 use common::*;
 use normadb_maint::{apply_pack_change, gc_plan, gc_sweep, verify, VerifyCheck};
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
+use normadb_store::is_missing_object;
 use normadb_types::{ErrorCode, TimestampUs};
 use serde_json::json;
 
@@ -105,10 +106,9 @@ async fn layout_change_rebuilds_every_sidecar_under_a_new_epoch() {
     let swept = gc_sweep(&db.store, far, true).await.unwrap();
     assert!(swept.deleted.iter().any(|f| f.contains("/index/e1/")));
     for f in &old.segments[0].index {
-        assert_eq!(
-            db.store.client().head(&f.path).await.unwrap_err().code(),
-            ErrorCode::NotFound
-        );
+        assert!(is_missing_object(
+            &db.store.client().head(&f.path).await.unwrap_err()
+        ));
     }
     let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
     assert!(report.passed, "{report:#?}");

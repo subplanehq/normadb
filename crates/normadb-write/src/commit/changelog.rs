@@ -6,8 +6,8 @@ use crate::build::{SegmentData, SnapshotView};
 use bytes::Bytes;
 use normadb_canonical::{rows_to_batch, CanonicalFormat, ChangeRow, FileWriteMeta, ParquetFormat};
 use normadb_store::records::to_record_bytes;
-use normadb_store::{layout, DatabaseStore, Manifest, ViewDocument};
-use normadb_types::{DbId, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
+use normadb_store::{is_missing_object, layout, DatabaseStore, Manifest, ViewDocument};
+use normadb_types::{DbId, NormaError, Result, SegmentId, Sha256, Tx};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -362,7 +362,7 @@ pub async fn stored_wal_changes(
 ) -> Result<Option<(Arc<Manifest>, SegmentId, Vec<ChangeRow>)>> {
     let (manifest, _) = match store.read_manifest_arc(tx).await {
         Ok(manifest) => manifest,
-        Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+        Err(e) if is_missing_object(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
     let Some(entry) = manifest.wal.iter().find(|w| w.tx == tx) else {
@@ -371,7 +371,7 @@ pub async fn stored_wal_changes(
     let wal_id = entry.id;
     let data = match load_wal_data(store, entry).await {
         Ok(data) => data,
-        Err(e) if e.code() == ErrorCode::NotFound => {
+        Err(e) if is_missing_object(&e) => {
             return Err(NormaError::corrupt(format!(
                 "{} and the WAL entry {wal_id} for commit {tx} are both missing",
                 layout::change_path(tx)

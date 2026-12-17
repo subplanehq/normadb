@@ -167,10 +167,7 @@ async fn dual_committers_on_local_fs() {
 #[tokio::test]
 async fn marker_is_written_once() {
     let store = mem_store();
-    assert_eq!(
-        store.read_marker().await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(&store.read_marker().await.unwrap_err()));
     let m = store.init_marker(db_id(), TimestampUs(T0)).await.unwrap();
     assert_eq!(m.format, 1);
     let again = store
@@ -665,10 +662,9 @@ async fn pack_write_read_and_verify() {
         ErrorCode::Corrupt
     );
     client.delete(&path).await.unwrap();
-    assert_eq!(
-        fresh().read_pack(&pack_ref).await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(
+        &fresh().read_pack(&pack_ref).await.unwrap_err()
+    ));
 }
 
 #[tokio::test]

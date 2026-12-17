@@ -13,6 +13,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use sha2::Digest as _;
 
+use crate::is_missing_object;
 use crate::layout;
 use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish, Source};
 use crate::multipart::MultipartConfig;
@@ -276,7 +277,7 @@ impl ObjectStoreClient {
     pub async fn get_opt(&self, rel_path: &str) -> Result<Option<Bytes>> {
         match self.get(rel_path).await {
             Ok(b) => Ok(Some(b)),
-            Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
+            Err(e) if is_missing_object(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }

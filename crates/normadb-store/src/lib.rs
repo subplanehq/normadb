@@ -39,8 +39,8 @@ pub mod records;
 pub mod s3_mock;
 
 pub use backend::{
-    default_retry_config, verify_bytes, BackoffConfig, ObjectMeta, ObjectStoreClient, RetryConfig,
-    S3ConditionalPut, S3Config,
+    default_retry_config, is_missing_object, verify_bytes, BackoffConfig, ObjectMeta,
+    ObjectStoreClient, RetryConfig, S3ConditionalPut, S3Config, MISSING_OBJECT_RULE,
 };
 pub use cache::{
     BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, RangeVerifier, TwoTierCache,

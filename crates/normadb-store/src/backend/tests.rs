@@ -23,6 +23,7 @@ fn transient_errors_are_unavailable_never_corrupt() {
     ] {
         let n = map_err(e, "k");
         assert_eq!(n.code(), ErrorCode::Unavailable, "{n}");
+        assert!(!super::is_missing_object(&n), "{n}");
     }
 }
 
@@ -32,7 +33,9 @@ fn dedicated_codes() {
         path: "k".into(),
         source: "gone".into(),
     };
-    assert_eq!(map_err(nf, "k").code(), ErrorCode::NotFound);
+    let missing = map_err(nf, "k");
+    assert_eq!(missing.code(), ErrorCode::Unavailable);
+    assert!(super::is_missing_object(&missing), "{missing}");
     let pre = object_store::Error::Precondition {
         path: "k".into(),
         source: "412".into(),

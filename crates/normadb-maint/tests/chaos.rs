@@ -66,8 +66,8 @@ use normadb_pack::DomainPack;
 use normadb_query::{LookupRequest, QueryEngine};
 use normadb_store::s3_mock::{MockS3Server, MOCK_ACCESS_KEY, MOCK_REGION, MOCK_SECRET_KEY};
 use normadb_store::{
-    layout, BackoffConfig, DatabaseStore, FileRef, Manifest, ObjectStoreClient, ReaderLease,
-    RetryConfig, S3Config, SegmentEntry,
+    is_missing_object, layout, BackoffConfig, DatabaseStore, FileRef, Manifest, ObjectStoreClient,
+    ReaderLease, RetryConfig, S3Config, SegmentEntry,
 };
 use normadb_types::{DbSettings, ErrorCode, Result, Sha256, TimestampUs, Tx};
 use normadb_write::build::segment::load_wal_data;
@@ -508,7 +508,7 @@ async fn run_gc_at(
 async fn exists(store: &DatabaseStore, path: &str) -> bool {
     match store.client().head(path).await {
         Ok(_) => true,
-        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) if is_missing_object(&e) => false,
         Err(e) => panic!("head {path}: {e:?}"),
     }
 }

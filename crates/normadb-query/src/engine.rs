@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::ClosureProfileDef;
-use normadb_store::{DatabaseStore, Manifest};
+use normadb_store::{is_missing_object, DatabaseStore, Manifest};
 use normadb_types::jcs::jcs_sha256;
 use normadb_types::{
     Day, ErrorCode, Identity, NodeId, NormaError, Permission, Result, Sha256, StateHistoryPolicy,
@@ -407,7 +407,7 @@ impl QueryEngine {
         drop(checks);
         match self.load(manifest, sha).await {
             Ok(c) => Ok(Some(c)),
-            Err(e) if e.code() == ErrorCode::Corrupt || e.code() == ErrorCode::NotFound => Ok(None),
+            Err(e) if e.code() == ErrorCode::Corrupt || is_missing_object(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -417,7 +417,7 @@ impl QueryEngine {
     async fn read_head(&self) -> Result<(Manifest, Sha256)> {
         match self.store.read_head(None).await {
             Ok(h) => Ok(h),
-            Err(e) if e.code() == ErrorCode::NotFound => {
+            Err(e) if is_missing_object(&e) => {
                 let tx = self.store.find_head_tx(None).await?.ok_or_else(|| {
                     NormaError::new(ErrorCode::NotFound, "the manifest log is empty")
                 })?;

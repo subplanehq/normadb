@@ -168,15 +168,9 @@ async fn object_contract_over_http() {
     let t = Target::new("contract").await;
     let c = t.client();
 
-    assert_eq!(
-        c.get("a/x.bin").await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(&c.get("a/x.bin").await.unwrap_err()));
     assert_eq!(c.get_opt("a/x.bin").await.unwrap(), None);
-    assert_eq!(
-        c.head("a/x.bin").await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(&c.head("a/x.bin").await.unwrap_err()));
 
     assert!(c
         .put_if_absent("a/x.bin", Bytes::from_static(b"hello world"))
@@ -194,10 +188,9 @@ async fn object_contract_over_http() {
     assert_eq!(&c.get_range("a/x.bin", 6..11).await.unwrap()[..], b"world");
     assert_eq!(&c.get_range("a/x.bin", 0..1).await.unwrap()[..], b"h");
     assert!(c.get_range("a/x.bin", 3..3).await.unwrap().is_empty());
-    assert_eq!(
-        c.get_range("nope.bin", 0..1).await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(
+        &c.get_range("nope.bin", 0..1).await.unwrap_err()
+    ));
 
     let meta = c.head("a/x.bin").await.unwrap();
     assert_eq!(meta.size, 11);

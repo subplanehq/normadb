@@ -5,8 +5,8 @@
 //! strictly in `tx` order, so findings are those of a sequential walk while
 //! at most one window of manifests is held in memory.
 
-use normadb_store::{layout, DatabaseStore, Manifest};
-use normadb_types::{ErrorCode, Sha256, Tx};
+use normadb_store::{is_missing_object, layout, DatabaseStore, Manifest};
+use normadb_types::{Sha256, Tx};
 
 use super::{read_raw_manifest, CheckResult, Issues, VerifyCheck};
 use crate::fanout::{join_ordered, IO_CONCURRENCY};
@@ -48,7 +48,7 @@ fn check_one(
     let target = || format!("manifest {tx}");
     let (m, sha) = match read {
         Ok(x) => x,
-        Err(e) if e.code() == ErrorCode::NotFound => {
+        Err(e) if is_missing_object(&e) => {
             is.add(
                 "gap",
                 target(),

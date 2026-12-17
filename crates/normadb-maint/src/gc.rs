@@ -73,7 +73,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use normadb_store::{layout, DatabaseStore, GcPlan, Manifest, SegmentEntry, WalEntry};
+use normadb_store::{
+    is_missing_object, layout, DatabaseStore, GcPlan, Manifest, SegmentEntry, WalEntry,
+};
 use normadb_types::{
     CommitKind, ErrorCode, ErrorDetail, MentionId, NormaError, Result, SegmentId, TimestampUs, Tx,
 };
@@ -308,7 +310,7 @@ async fn read_pinned(
         .map(|tx| async move {
             match store.read_manifest_arc(tx).await {
                 Ok((m, _)) => Ok(Some((tx, m))),
-                Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
+                Err(e) if is_missing_object(&e) => Ok(None),
                 Err(e) => Err(e),
             }
         })
@@ -427,7 +429,7 @@ async fn all_files_exist(store: &DatabaseStore, entry: &SegmentEntry) -> Result<
         .map(|f| async move {
             match store.client().head(&f.path).await {
                 Ok(_) => Ok(true),
-                Err(e) if e.code() == ErrorCode::NotFound => Ok(false),
+                Err(e) if is_missing_object(&e) => Ok(false),
                 Err(e) => Err(e),
             }
         })
@@ -489,7 +491,7 @@ async fn classify_old_wal(
     for f in entry.files() {
         complete &= match store.client().head(&f.path).await {
             Ok(_) => true,
-            Err(e) if e.code() == ErrorCode::NotFound => false,
+            Err(e) if is_missing_object(&e) => false,
             Err(e) => return Err(e),
         };
     }
@@ -1089,7 +1091,7 @@ pub async fn run_erasure_pipeline(
 pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
     let manifest = match store.read_manifest_arc(tx).await {
         Ok((m, _)) => m,
-        Err(e) if e.code() == ErrorCode::NotFound => {
+        Err(e) if is_missing_object(&e) => {
             return Err(NormaError::with_details(
                 ErrorCode::ReplayUnavailable,
                 format!("the manifest of commit {tx} is gone"),
@@ -1104,7 +1106,7 @@ pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
             match store.client().head(&f.path).await {
                 Ok(meta) if meta.size == f.size => Ok(None),
                 Ok(_) => Ok(Some(f.path)),
-                Err(e) if e.code() == ErrorCode::NotFound => Ok(Some(f.path)),
+                Err(e) if is_missing_object(&e) => Ok(Some(f.path)),
                 Err(e) => Err(e),
             }
         })

@@ -25,6 +25,7 @@ mod head;
 
 use crate::backend::{read_local_file, verify_bytes, ObjectMeta, ObjectStoreClient};
 use crate::cache::{warm_pinned, TwoTierCache, Verification};
+use crate::is_missing_object;
 use crate::layout;
 use crate::manifest::{FileRef, Manifest, PackRef, ACCEPTED_MANIFEST_FORMATS};
 use crate::manifest_cache::{estimate_manifest_bytes, ManifestCache};
@@ -376,7 +377,7 @@ impl DatabaseStore {
             .map(|t| async move {
                 let tx = Tx::try_new(t)?;
                 match self.read_manifest_arc(tx).await {
-                    Err(e) if e.code() == ErrorCode::NotFound => Err(NormaError::corrupt(format!(
+                    Err(e) if is_missing_object(&e) => Err(NormaError::corrupt(format!(
                         "manifest {tx} is missing: the log has a gap"
                     ))),
                     r => r,
@@ -728,8 +729,9 @@ impl DatabaseStore {
     ///
     /// # Errors
     ///
-    /// `not_found` when neither the view nor manifest `tx` exists, `corrupt`
-    /// when the manifest is unreadable, and store errors.
+    /// A missing object ([`crate::is_missing_object`]) when neither the view
+    /// nor manifest `tx` exists, `corrupt` when the manifest is unreadable,
+    /// and store errors.
     pub async fn read_view(&self, tx: Tx) -> Result<ViewDocument> {
         let path = layout::view_path(tx);
         if let Some(bytes) = self.client().get_opt(&path).await? {
@@ -790,7 +792,7 @@ impl DatabaseStore {
         let path = layout::lease_path(reader_id)?;
         let meta = match self.client().head(&path).await {
             Ok(m) => m,
-            Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+            Err(e) if is_missing_object(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let Some(bytes) = self.client().get_opt(&path).await? else {

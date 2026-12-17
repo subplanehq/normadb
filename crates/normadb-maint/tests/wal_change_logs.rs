@@ -17,8 +17,10 @@ use common::*;
 use normadb_canonical::{batches_to_rows, CanonicalFormat, ParquetFormat};
 use normadb_maint::{execute_wal_flush, gc_plan, gc_sweep, select_wal_flush_plan, WalFlushTrigger};
 use normadb_pack::DomainPack;
-use normadb_store::{layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
-use normadb_types::{DbSettings, ErrorCode, TimestampUs};
+use normadb_store::{
+    is_missing_object, layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient,
+};
+use normadb_types::{DbSettings, TimestampUs};
 use normadb_write::commit::{create_database, Committer, GroupOp};
 use serde_json::json;
 
@@ -76,7 +78,7 @@ fn wal_op(b: &B) -> GroupOp {
 async fn exists(store: &DatabaseStore, path: &str) -> bool {
     match store.client().head(path).await {
         Ok(_) => true,
-        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) if is_missing_object(&e) => false,
         Err(e) => panic!("{e:?}"),
     }
 }

@@ -25,8 +25,8 @@ use normadb_maint::{
 };
 use normadb_pack::DomainPack;
 use normadb_store::{
-    layout, DatabaseStore, FileRef, Manifest, MultipartConfig, ObjectStoreClient, ReaderLease,
-    SegmentEntry,
+    is_missing_object, layout, DatabaseStore, FileRef, Manifest, MultipartConfig,
+    ObjectStoreClient, ReaderLease, SegmentEntry,
 };
 use normadb_types::{DbSettings, ErrorCode, StateHistoryPolicy, TargetType, TimestampUs, Tx};
 use normadb_write::build::segment::{load_segment_data, LoadScope};
@@ -62,7 +62,7 @@ fn grace(head: &Manifest) -> i64 {
 async fn exists(db: &Db, path: &str) -> bool {
     match db.store.client().head(path).await {
         Ok(_) => true,
-        Err(e) if e.code() == ErrorCode::NotFound => false,
+        Err(e) if is_missing_object(&e) => false,
         Err(e) => panic!("{e:?}"),
     }
 }

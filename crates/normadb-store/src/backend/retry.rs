@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use normadb_types::{ErrorCode, NormaError};
+use normadb_types::{ErrorCode, ErrorDetail, NormaError};
 use object_store::{BackoffConfig, RetryConfig};
 
 /// The default retry policy for remote stores: at most 5 retries within
@@ -23,17 +23,47 @@ pub fn default_retry_config() -> RetryConfig {
     }
 }
 
+/// The rule of the `unavailable` error for an object the store does not have.
+pub const MISSING_OBJECT_RULE: &str = "missing_object";
+
+/// Whether `e` reports an object the store does not have.
+///
+/// The store cannot tell an object that was never written from one that is
+/// referenced but lost or not yet visible, so a miss is `unavailable` with
+/// rule [`MISSING_OBJECT_RULE`]; callers that probe for an optional object
+/// match it with this predicate.
+#[must_use]
+pub fn is_missing_object(e: &NormaError) -> bool {
+    e.code() == ErrorCode::Unavailable
+        && e.details()
+            .iter()
+            .any(|d| d.rule.as_deref() == Some(MISSING_OBJECT_RULE))
+}
+
+#[cold]
+#[inline(never)]
+fn missing_object(what: &str) -> NormaError {
+    let message = format!("{what}: not found");
+    NormaError::with_details(
+        ErrorCode::Unavailable,
+        message.clone(),
+        vec![ErrorDetail::rule(MISSING_OBJECT_RULE, message)],
+    )
+}
+
 /// Maps an `object_store` error to a NormaDB error.
 ///
-/// Only a missing object, a lost precondition and a bad key have dedicated
-/// codes; everything else (HTTP `5xx` / `429` after retries are exhausted,
-/// connection failures, timeouts, unparseable responses) is `unavailable`,
-/// which callers treat as retryable. Store failures are never `corrupt`:
-/// corruption is only ever declared after verifying bytes that were read.
+/// A missing object is `unavailable` with rule [`MISSING_OBJECT_RULE`]
+/// (see [`is_missing_object`]); a lost precondition and a bad key have
+/// dedicated codes; everything else (HTTP `5xx` / `429` after retries are
+/// exhausted, connection failures, timeouts, unparseable responses) is
+/// `unavailable`, which callers treat as retryable. Store failures are never
+/// `corrupt`: corruption is only ever declared after verifying bytes that
+/// were read.
 pub(crate) fn map_err(e: object_store::Error, what: &str) -> NormaError {
     use object_store::Error as E;
     match e {
-        E::NotFound { .. } => NormaError::new(ErrorCode::NotFound, format!("{what}: not found")),
+        E::NotFound { .. } => missing_object(what),
         E::AlreadyExists { .. } | E::Precondition { .. } => {
             NormaError::new(ErrorCode::Conflict, format!("{what}: {e}"))
         }

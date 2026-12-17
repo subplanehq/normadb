@@ -1,8 +1,9 @@
 use std::sync::atomic::Ordering;
 
-use normadb_types::{ErrorCode, Result, Tx};
+use normadb_types::{Result, Tx};
 use tracing::warn;
 
+use crate::is_missing_object;
 use crate::layout;
 
 use super::DatabaseStore;
@@ -43,7 +44,7 @@ impl DatabaseStore {
             }
             match self.client().head(&layout::manifest_path(s)).await {
                 Ok(_) => return Ok(Some(s)),
-                Err(e) if e.code() == ErrorCode::NotFound => {
+                Err(e) if is_missing_object(&e) => {
                     warn!(tx = %s, "head hint names a missing manifest; listing the whole log");
                 }
                 Err(e) => return Err(e),

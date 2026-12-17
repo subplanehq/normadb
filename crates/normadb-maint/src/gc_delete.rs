@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
-use normadb_store::{layout, DatabaseStore};
+use normadb_store::{is_missing_object, layout, DatabaseStore};
 use normadb_types::{ErrorCode, NormaError, Result, TimestampUs, Tx};
 use normadb_write::build::DatabaseSnapshot;
 use normadb_write::commit::{encode_change_rows, stored_wal_changes};
@@ -72,7 +72,7 @@ async fn delete_existing(
             store.client().delete(path).await?;
             report.deleted.push(path.to_owned());
         }
-        Err(e) if e.code() == ErrorCode::NotFound => report.already_missing += 1,
+        Err(e) if is_missing_object(&e) => report.already_missing += 1,
         Err(e) => return Err(e),
     }
     Ok(())
@@ -103,7 +103,7 @@ async fn ensure_wal_change_logs(store: &DatabaseStore, paths: &BTreeSet<String>)
         };
         let bytes = match store.client().get(path).await {
             Ok(bytes) => bytes,
-            Err(e) if e.code() == ErrorCode::NotFound => continue,
+            Err(e) if is_missing_object(&e) => continue,
             Err(e) => return Err(e),
         };
         let decoded = tokio::task::spawn_blocking(move || {

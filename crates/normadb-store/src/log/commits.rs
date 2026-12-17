@@ -4,6 +4,7 @@ use bytes::Bytes;
 use normadb_types::{ErrorCode, NormaError, Result, Sha256, Tx};
 use tracing::warn;
 
+use crate::is_missing_object;
 use crate::layout;
 use crate::manifest::Manifest;
 use crate::PreparedManifest;
@@ -61,7 +62,7 @@ impl DatabaseStore {
     async fn validate_manifest_predecessor(&self, manifest: &Manifest) -> Result<()> {
         if let Some(prev_tx) = manifest.tx.get().checked_sub(1).and_then(Tx::new) {
             let (prev, ph) = match self.read_manifest_arc(prev_tx).await {
-                Err(e) if e.code() == ErrorCode::NotFound => {
+                Err(e) if is_missing_object(&e) => {
                     return Err(conflict(format!(
                         "cannot commit {}: predecessor {prev_tx} is not committed",
                         manifest.tx

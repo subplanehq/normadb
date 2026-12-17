@@ -54,7 +54,7 @@ pub use client::{ObjectMeta, ObjectStoreClient};
 pub use config::S3Config;
 pub use object_store::aws::S3ConditionalPut;
 pub use object_store::{BackoffConfig, RetryConfig};
-pub use retry::default_retry_config;
 pub(crate) use retry::map_err;
+pub use retry::{default_retry_config, is_missing_object, MISSING_OBJECT_RULE};
 pub(crate) use verify::read_local_file;
 pub use verify::verify_bytes;

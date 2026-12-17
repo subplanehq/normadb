@@ -13,6 +13,7 @@ use object_store::path::Path;
 use object_store::{MultipartUpload, PutMultipartOptions, PutPayload};
 use tracing::warn;
 
+use crate::is_missing_object;
 use crate::layout;
 use crate::local::{Durability, Publish, Source};
 use crate::multipart;
@@ -59,7 +60,7 @@ impl ObjectStoreClient {
         let location = self.full_path(rel_path)?;
         match self.head(rel_path).await {
             Ok(_) => return Ok(false),
-            Err(e) if e.code() == ErrorCode::NotFound => {}
+            Err(e) if is_missing_object(&e) => {}
             Err(e) => return Err(e),
         }
         if let Some(local) = &self.local {
@@ -217,7 +218,7 @@ impl ObjectStoreClient {
         let location = self.full_path(rel_path)?;
         match self.head(rel_path).await {
             Ok(_) => return Ok(false),
-            Err(e) if e.code() == ErrorCode::NotFound => {}
+            Err(e) if is_missing_object(&e) => {}
             Err(e) => return Err(e),
         }
         if let Some(local) = &self.local {

@@ -86,10 +86,9 @@ async fn pinned_tier_retention() {
     assert_eq!(cache.metrics().ring_bytes, 0);
     assert_eq!(cache.unpin_manifest_set(m2), 1);
     assert_eq!(cache.metrics().pinned_bytes, 0);
-    assert_eq!(
-        cache.read_file(&client, &fa).await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(
+        &cache.read_file(&client, &fa).await.unwrap_err()
+    ));
 
     let e = cache
         .insert_pinned(m1, &fb, Bytes::from_static(b"tampered"))

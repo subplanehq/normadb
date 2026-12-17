@@ -15,10 +15,7 @@ use normadb_store::*;
 use normadb_types::{ErrorCode, Sha256};
 
 async fn exercise(c: &ObjectStoreClient) {
-    assert_eq!(
-        c.get("a/x.bin").await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(&c.get("a/x.bin").await.unwrap_err()));
     assert_eq!(c.get_opt("a/x.bin").await.unwrap(), None);
     assert!(c
         .put_if_absent("a/x.bin", Bytes::from_static(b"hello world"))
@@ -82,10 +79,7 @@ async fn exercise(c: &ObjectStoreClient) {
 
     c.delete("a/x.bin").await.unwrap();
     c.delete("a/x.bin").await.unwrap();
-    assert_eq!(
-        c.get("a/x.bin").await.unwrap_err().code(),
-        ErrorCode::NotFound
-    );
+    assert!(is_missing_object(&c.get("a/x.bin").await.unwrap_err()));
 
     for bad in ["", "/a", "a/", "a//b", "../a", "a/./b", "a/../b"] {
         assert_eq!(

@@ -34,8 +34,8 @@ use std::collections::BTreeMap;
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
 use normadb_sidecar::RowsSidecar;
-use normadb_store::{layout, DatabaseStore, Manifest, SegmentEntry};
-use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Sha256, Tx};
+use normadb_store::{is_missing_object, layout, DatabaseStore, Manifest, SegmentEntry};
+use normadb_types::{LayoutEpoch, NormaError, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::segment::{
     load_segment_data, load_wal_data, rebuild_segment_sidecars_from_canonical, LoadScope,
 };
@@ -352,7 +352,7 @@ async fn rows_at(
             Some(d) => (*d).clone(),
             None => match load_segment_data(store, s, LoadScope::Metadata).await {
                 Ok(d) => d,
-                Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+                Err(e) if is_missing_object(&e) => return Ok(None),
                 Err(e) => return Err(e),
             },
         };
@@ -363,7 +363,7 @@ async fn rows_at(
             Some(d) => (*d).clone(),
             None => match load_wal_data(store, w).await {
                 Ok(d) => d,
-                Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+                Err(e) if is_missing_object(&e) => return Ok(None),
                 Err(e) => return Err(e),
             },
         };
@@ -388,7 +388,7 @@ async fn check_wal_patches(
         let target = format!("wal entry {id}");
         let at = match store.read_manifest_arc(*tx).await {
             Ok((m, _)) => rows_at(store, &m, meta, wal).await,
-            Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
+            Err(e) if is_missing_object(&e) => Ok(None),
             Err(e) => Err(e),
         };
         let rows = match at {

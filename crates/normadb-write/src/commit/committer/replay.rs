@@ -4,8 +4,8 @@ use crate::build::{
     load_segment_data, segment::load_wal_data, AssignedIds, LoadScope, SegmentData, StagedBatch,
 };
 use bytes::Bytes;
-use normadb_store::{layout, DatabaseStore, SegmentEntry};
-use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, Sha256, Tx};
+use normadb_store::{is_missing_object, layout, DatabaseStore, SegmentEntry};
+use normadb_types::{BatchId, CommitKind, NormaError, Result, Sha256, Tx};
 
 use crate::commit::idempotency::check_replay;
 
@@ -78,7 +78,7 @@ impl Committer {
             h.reads += 1;
             let m = match store.read_manifest_arc(tx).await {
                 Ok((m, _)) => m,
-                Err(e) if e.code() == ErrorCode::NotFound => continue,
+                Err(e) if is_missing_object(&e) => continue,
                 Err(e) => return Err(e),
             };
             if !matches!(
@@ -131,7 +131,7 @@ impl Committer {
         match self.store.read_manifest_arc(tx).await {
             Ok((_, sha)) if sha == ix.sha256 => {}
             Ok(_) => return Ok(None),
-            Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+            Err(e) if is_missing_object(&e) => return Ok(None),
             Err(e) => return Err(e),
         }
         let mut batches = BTreeMap::new();
@@ -172,7 +172,7 @@ impl Committer {
         match self.store.read_manifest_arc(tx).await {
             Ok((_, sha)) if sha == cp.sha256 => Ok(Some(cp)),
             Ok(_) => Ok(None),
-            Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
+            Err(e) if is_missing_object(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }

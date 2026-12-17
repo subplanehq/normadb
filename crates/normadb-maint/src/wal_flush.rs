@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::TempLocation;
-use normadb_store::{DatabaseStore, Manifest, WalEntry};
+use normadb_store::{is_missing_object, DatabaseStore, Manifest, WalEntry};
 use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, TimestampUs, Tx};
 use normadb_write::build::segment::{
     build_all_sidecars_streamed, build_all_sidecars_with, load_wal_data, sort_segment_data,
@@ -207,7 +207,7 @@ pub async fn plan_wal_flush(
     };
     let oldest_committed_at = match store.read_manifest_arc(first.tx).await {
         Ok((m, _)) => Some(m.committed_at),
-        Err(e) if e.code() == ErrorCode::NotFound => None,
+        Err(e) if is_missing_object(&e) => None,
         Err(e) => return Err(e),
     };
     Ok(select_wal_flush_plan(

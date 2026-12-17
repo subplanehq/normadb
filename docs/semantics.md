@@ -79,6 +79,12 @@ over an interval).
 | **G-OPEN** | Every canonical fact is readable directly from open Parquet files by external engines; no fact exists only inside a sidecar. |
 | **G-LINEAR** | Each manifest carries the hash of its predecessor, forming a single tamper-evident linear history. |
 
+`not_found` (404) only ever means that something the request names does not
+exist: a database, commit, batch, draft, pin or item. A stored object that
+the database's own metadata references but the object store does not return
+is `unavailable` (503, retryable) with rule `missing_object`, never
+`not_found`.
+
 ## 5. Compatibility & versioning
 
 On-disk formats, canonical schemas, sidecars, and HTTP `/v1` are pre-v1 and

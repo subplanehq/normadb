@@ -4,7 +4,7 @@
 //! applies (spec 07 §5). It is created with create-if-absent at
 //! `pins/<pin_id>.json` and removed by deleting the object.
 
-use normadb_store::{CommitPin, DatabaseStore};
+use normadb_store::{is_missing_object, CommitPin, DatabaseStore};
 use normadb_types::{ErrorCode, NormaError, Result, TimestampUs, Tx};
 
 use crate::fanout::{find_first_ordered, IO_CONCURRENCY};
@@ -16,7 +16,7 @@ use crate::fanout::{find_first_ordered, IO_CONCURRENCY};
 pub(crate) async fn fully_retained(store: &DatabaseStore, tx: Tx) -> Result<bool> {
     let manifest = match store.read_manifest_arc(tx).await {
         Ok((m, _)) => m,
-        Err(e) if e.code() == ErrorCode::NotFound => return Ok(false),
+        Err(e) if is_missing_object(&e) => return Ok(false),
         Err(e) => return Err(e),
     };
     let probes: Vec<_> = manifest
@@ -24,7 +24,7 @@ pub(crate) async fn fully_retained(store: &DatabaseStore, tx: Tx) -> Result<bool
         .map(|f| async move {
             match store.client().head(&f.path).await {
                 Ok(meta) => Ok(meta.size == f.size),
-                Err(e) if e.code() == ErrorCode::NotFound => Ok(false),
+                Err(e) if is_missing_object(&e) => Ok(false),
                 Err(e) => Err(e),
             }
         })

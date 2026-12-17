@@ -1023,6 +1023,77 @@ async fn data_dir_databases_survive_a_restart() {
     s2.shutdown().await;
 }
 
+fn remove_files_under(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            removed += remove_files_under(&path);
+        } else {
+            std::fs::remove_file(&path).unwrap();
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_storage_object_is_unavailable_not_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = static_config(standard_tokens());
+    cfg.data_dir = Some(dir.path().to_path_buf());
+    let s1 = start(cfg.clone()).await;
+    let c = Client::new(s1.addr(), Some("alice-token"));
+    create_legal(&c, "law", None).await;
+    let st = commit_batch(
+        &c,
+        &[(
+            "nodes",
+            vec![json!({"uri": S1, "kind": "statute_section", "scope": "us/ny"})],
+        )],
+    )
+    .await;
+    assert_eq!(st["state"], "committed", "{st}");
+    let lookup = json!({"as_of": "2024-03-01", "uris": [S1, "/us/ny/lab/none"]});
+    let r = c.post("/v1/db/law/lookup", &lookup).await.ok(200);
+    assert!(r["results"][1].is_null(), "{r}");
+    let head = c.get("/v1/db/law/head").await.ok(200)["tx"]
+        .as_u64()
+        .unwrap();
+    s1.shutdown().await;
+
+    let law = dir.path().join("law");
+    let removed = remove_files_under(&law.join("segments")) + remove_files_under(&law.join("wal"));
+    assert!(removed > 0, "the head references stored data files");
+
+    let s2 = start(cfg).await;
+    let c = Client::new(s2.addr(), Some("alice-token"));
+    let r = c.post("/v1/db/law/lookup", &lookup).await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (503, "unavailable"),
+        "{}",
+        r.json()
+    );
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "missing_object");
+
+    let r = c.get("/v1/db/missing/head").await;
+    assert_eq!((r.status, r.code().as_str()), (404, "not_found"));
+    let beyond = head + 1000;
+    let r = c.get(&format!("/v1/db/law/manifests/{beyond}")).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "not_found"));
+    let r = c.get(&format!("/v1/db/law/views/{beyond}")).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "not_found"));
+    let mut at = lookup.clone();
+    at["tx"] = json!(beyond);
+    let r = c.post("/v1/db/law/lookup", &at).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "not_found"));
+    s2.shutdown().await;
+}
+
 /// Reads `path` with `body` plus an optional `assertion_cutoff`
 /// (`Some(None)` sends an explicit `null`).
 async fn read_at(c: &Client, path: &str, body: &Value, cutoff: Option<Option<&str>>) -> Value {

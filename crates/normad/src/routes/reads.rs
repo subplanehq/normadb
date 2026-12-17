@@ -14,7 +14,7 @@ use normadb_query::{
     scan_cursor_tx, LookupRequest, QueryRequest, ReplayRequest, ScanRequest, TextRequest,
     TraverseRequest,
 };
-use normadb_store::{layout, Manifest};
+use normadb_store::{is_missing_object, layout, Manifest};
 use normadb_types::{
     Day, EdgeId, ErrorCode, MentionId, NodeId, Permission, Sha256, TargetType, Tx, VersionId,
 };
@@ -487,6 +487,12 @@ pub(super) async fn view(
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Audit], Need::Query).await?;
     let tx = parse_tx_path(&tx).map_err(|e| ctx.err(e))?;
-    let view = ctx.db.store.read_view(tx).await.map_err(|e| ctx.err(e))?;
+    let view = ctx.db.store.read_view(tx).await.map_err(|e| {
+        if is_missing_object(&e) {
+            ctx.err(ApiError::not_found(format!("no manifest for commit {tx}")))
+        } else {
+            ctx.err(e)
+        }
+    })?;
     Reply::jcs(StatusCode::OK, &view, Some(tx.get()))
 }
