@@ -6,6 +6,7 @@ use normadb_store::{CommitSummary, DatabaseStore, Manifest, WriterInfo};
 use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, Sha256, TimestampUs, Tx};
 
 use crate::commit::changelog::{encode_change_log, put_change_log, write_view, ChangeLog};
+use crate::commit::group::WalFlushHook;
 
 use super::planning::{
     arr, check_pinned_head, from_arr, not_committer, req_arr, roll_snapshot, IdCountRequest, Pool,
@@ -105,6 +106,7 @@ impl Committer {
                             analyzers: None,
                         }),
                         flush: tokio::sync::Mutex::new(()),
+                        flush_hook: parking_lot::RwLock::new(None),
                     });
                 }
                 Ok(None) => continue,
@@ -122,6 +124,19 @@ impl Committer {
     #[must_use]
     pub fn store(&self) -> &Arc<DatabaseStore> {
         &self.store
+    }
+
+    /// Installs the hook called after a commit adds a write-ahead log entry
+    /// (see [`WalFlushHook::wal_committed`]).
+    pub fn install_flush_hook(&self, hook: Arc<dyn WalFlushHook>) {
+        *self.flush_hook.write() = Some(hook);
+    }
+
+    pub(crate) fn notify_wal_committed(&self, head: &Manifest) {
+        let hook = self.flush_hook.read().clone();
+        if let Some(hook) = hook {
+            hook.wal_committed(head);
+        }
     }
 
     /// Serialises flushes of this database: a flush holds the guard from

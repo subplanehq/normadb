@@ -190,6 +190,12 @@ impl DbHandle {
         }
         let replacing = held_across_startup_guard.is_some();
         let c = Arc::new(Committer::start(Arc::clone(&self.store), self.writer_id.clone()).await?);
+        let hook: Arc<dyn WalFlushHook> = Arc::new(WalFlusher::new(
+            &c,
+            self.metrics.clone(),
+            self.metrics_db_label(),
+        ));
+        c.install_flush_hook(hook);
         *held_across_startup_guard = Some(Arc::clone(&c));
         drop(held_across_startup_guard);
         if !replacing {

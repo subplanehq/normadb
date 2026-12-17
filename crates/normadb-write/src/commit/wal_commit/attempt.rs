@@ -296,6 +296,7 @@ impl Committer {
             Some(Arc::new(adj)),
             Some(Arc::new(attrs)),
         ));
+        self.notify_wal_committed(&m);
         for a in admitted {
             let o = GroupCommitOutcome {
                 batch_id: BatchId::parse(&a.batch_id)?,

@@ -172,6 +172,10 @@ pub struct GroupCommitOutcome {
 pub trait WalFlushHook: Send + Sync {
     /// Flushes enough of the write-ahead log for commits to proceed.
     fn flush(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+
+    /// Notified after a commit added a write-ahead log entry, with the new
+    /// head; starts a background flush when the soft thresholds are met.
+    fn wal_committed(&self, _head: &normadb_store::Manifest) {}
 }
 
 /// Limits of [`GroupCommitter`].
@@ -256,6 +260,9 @@ impl GroupCommitter {
         flush_hook: Option<Arc<dyn WalFlushHook>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(config.queue_cap.max(1));
+        if let Some(hook) = &flush_hook {
+            committer.install_flush_hook(Arc::clone(hook));
+        }
         let task = tokio::spawn(coordinate(Arc::clone(&committer), config, flush_hook, rx));
         Self {
             committer,

@@ -13,7 +13,7 @@ use normad::{
     AuthConfig, DatabaseConfig, DbRootConfig, MetricsDbLabelMode, NormadApp, ServerConfig,
     StaticTokenEntry,
 };
-use normadb_maint::{execute_wal_flush, select_wal_flush_plan, WalFlushTrigger};
+use normadb_maint::{select_wal_flush_plan, WalFlushTrigger};
 use normadb_pack::DomainPack;
 use normadb_query::{LookupRequest, QueryEngine, QueryRequest};
 use normadb_store::{DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
@@ -682,35 +682,30 @@ async fn flush_loop(
     flushes: Arc<AtomicU64>,
 ) -> BenchResult<FlushTally> {
     let mut t = FlushTally::default();
+    let store = committer.store();
+    let mut segments_seen = store.read_head(None).await?.0.segments.len();
     loop {
-        let (head, _) = committer.store().read_head(None).await?;
+        let (head, _) = store.read_head(None).await?;
         t.max_wal = t.max_wal.max(head.wal.len());
         t.hard_max = head.settings.wal.hard_max_entries;
-        let plan = select_wal_flush_plan(
+        if head.segments.len() > segments_seen {
+            let added = u64::try_from(head.segments.len() - segments_seen).unwrap_or(u64::MAX);
+            t.flushes = t.flushes.saturating_add(added);
+            flushes.fetch_add(added, Ordering::AcqRel);
+            segments_seen = head.segments.len();
+        }
+        let due = select_wal_flush_plan(
             &head,
             WalFlushTrigger::Thresholds {
                 oldest_committed_at: None,
             },
             TimestampUs::now(),
-        );
-        drop(head);
-        if let Some(plan) = plan {
-            match Box::pin(execute_wal_flush(&committer, &plan)).await {
-                Ok(_) => {
-                    t.flushes += 1;
-                    flushes.fetch_add(1, Ordering::AcqRel);
-                }
-                Err(e) if e.code() == ErrorCode::Conflict => {
-                    t.conflicts += 1;
-                    tokio::time::sleep(FLUSH_POLL).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        } else if stop.load(Ordering::Acquire) {
+        )
+        .is_some();
+        if stop.load(Ordering::Acquire) && !due {
             break;
-        } else {
-            tokio::time::sleep(FLUSH_POLL).await;
         }
+        tokio::time::sleep(FLUSH_POLL).await;
     }
     Ok(t)
 }

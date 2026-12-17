@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -243,6 +244,7 @@ pub struct WalFlusher {
     committer: Weak<Committer>,
     metrics: Option<Arc<Metrics>>,
     db_label: String,
+    background: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for WalFlusher {
@@ -266,8 +268,21 @@ impl WalFlusher {
             committer: Arc::downgrade(committer),
             metrics,
             db_label: db_label.into(),
+            background: Arc::new(AtomicBool::new(false)),
         }
     }
+}
+
+fn soft_threshold_met(head: &normadb_store::Manifest) -> bool {
+    !head.wal.is_empty()
+        && select_wal_flush_plan(
+            head,
+            WalFlushTrigger::Thresholds {
+                oldest_committed_at: None,
+            },
+            TimestampUs::now(),
+        )
+        .is_some()
 }
 
 impl WalFlushHook for WalFlusher {
@@ -281,6 +296,60 @@ impl WalFlushHook for WalFlusher {
                 "write-ahead log flushed under back-pressure");
             Ok(())
         })
+    }
+
+    fn wal_committed(&self, head: &normadb_store::Manifest) {
+        if !soft_threshold_met(head) || self.background.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.background.store(false, Ordering::Release);
+            return;
+        };
+        let committer = self.committer.clone();
+        let metrics = self.metrics.clone();
+        let db_label = self.db_label.clone();
+        let background = Arc::clone(&self.background);
+        rt.spawn(async move {
+            let result: normadb_types::Result<usize> = async {
+                let committer = committer.upgrade().ok_or_else(|| {
+                    NormaError::new(ErrorCode::Unavailable, "the committer was stopped")
+                })?;
+                let mut flushed = 0usize;
+                for _ in 0..MAX_FORCED_FLUSH_ROUNDS {
+                    let (head, _) = committer.store().read_head(None).await?;
+                    let Some(plan) = select_wal_flush_plan(
+                        &head,
+                        WalFlushTrigger::Thresholds {
+                            oldest_committed_at: None,
+                        },
+                        TimestampUs::now(),
+                    ) else {
+                        break;
+                    };
+                    drop(head);
+                    match Box::pin(execute_wal_flush(&committer, &plan)).await {
+                        Ok(_) => {
+                            if let Some(m) = metrics.as_deref() {
+                                m.record_wal_flush(&db_label, plan.reason.as_str());
+                            }
+                            flushed += 1;
+                        }
+                        Err(e) if e.code() == ErrorCode::Conflict => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(flushed)
+            }
+            .await;
+            match result {
+                Ok(n) => tracing::info!(db = %db_label, flushes = n,
+                    "write-ahead log flushed in the background"),
+                Err(e) => tracing::warn!(db = %db_label, error = %e,
+                    "background write-ahead log flush failed"),
+            }
+            background.store(false, Ordering::Release);
+        });
     }
 }
 
@@ -560,172 +629,4 @@ pub fn spawn_dirty_worker(
 }
 
 #[cfg(test)]
-mod tests {
-    use normadb_pack::DomainPack;
-    use normadb_store::{DatabaseStore, ObjectStoreClient};
-    use normadb_types::{BatchId, CommitKind, Identity, Permission};
-    use normadb_write::build::{
-        BatchMetadata, DatabaseSnapshot, Layered, StagedBatch, SupersessionPolicy,
-    };
-    use serde_json::json;
-
-    use super::*;
-    use crate::state::HeadState;
-
-    const KT: &str = include_str!("../../normadb-write/tests/common/kt.pack.toml");
-
-    fn batch(n: usize) -> StagedBatch {
-        let mut b = StagedBatch::new(BatchMetadata::new(BatchId::generate(), "test"));
-        let uri = format!("/s/{n}");
-        b.nodes.push(
-            serde_json::from_value(json!({"uri": uri, "kind": "section", "scope": "x"})).unwrap(),
-        );
-        b.versions.push(
-            serde_json::from_value(json!({
-                "ref": "v", "node": uri, "variant": "en", "text": format!("Section {n}."),
-                "source": {"uri": "https://example.org", "producer": "test"},
-                "state": {"valid_from": "2000-01-01", "tier": "machine"}
-            }))
-            .unwrap(),
-        );
-        b
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn compaction_plans_on_the_head_state_of_the_committer_or_the_engine() {
-        let store = Arc::new(DatabaseStore::new(
-            ObjectStoreClient::in_memory("db").unwrap(),
-        ));
-        let pack = DomainPack::parse(KT).unwrap();
-        normadb_write::commit::create_database(&store, &pack, None, "creator")
-            .await
-            .unwrap();
-        let db = DbHandle::new("db", None, Arc::clone(&store), "w");
-        let policy = SupersessionPolicy::from_pack(&pack);
-
-        assert!(db.running_committer().is_none());
-        let (head, _) = db.head().await.unwrap();
-        let state = db.head_state().await.unwrap();
-        assert!(matches!(state, HeadState::Engine(_)));
-        assert_eq!(state.tx(), Some(head.tx));
-        assert!(db.running_committer().is_none(), "reads start no committer");
-
-        let who = Identity::new(
-            "alice",
-            "human",
-            Vec::<String>::new(),
-            ["db"],
-            [Permission::Read, Permission::Write],
-        )
-        .unwrap();
-        let c = db.committer().await.unwrap();
-        for n in 1..=3 {
-            c.stage_build_and_commit(&batch(n), &who).await.unwrap();
-        }
-        let (head, _) = db.head().await.unwrap();
-        let state = db.head_state().await.unwrap();
-        assert!(matches!(state, HeadState::Committer(_)));
-        assert_eq!(state.tx(), Some(head.tx));
-        let loaded = DatabaseSnapshot::load_with_policy(&store, &head, policy)
-            .await
-            .unwrap();
-        assert!(matches!(&state, HeadState::Committer(s) if s.convert::<Layered>() == loaded));
-        drop(state);
-
-        let outcome = compact_once(&db, Some(2)).await.unwrap();
-        assert_eq!(outcome, MaintenanceOutcome::Ok);
-        let (after, _) = db.head().await.unwrap();
-        assert_eq!(after.kind, CommitKind::Compaction);
-        assert!(after.segments.len() < head.segments.len());
-        let state = db.head_state().await.unwrap();
-        assert_eq!(state.tx(), Some(after.tx));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn background_maintenance_rebuilds_stale_lexical_sidecars() {
-        let store = Arc::new(DatabaseStore::new(
-            ObjectStoreClient::in_memory("db").unwrap(),
-        ));
-        let pack = DomainPack::parse(KT).unwrap();
-        normadb_write::commit::create_database(&store, &pack, None, "creator")
-            .await
-            .unwrap();
-        let db = DbHandle::new("db", None, Arc::clone(&store), "w");
-        let who = Identity::new(
-            "alice",
-            "human",
-            Vec::<String>::new(),
-            ["db"],
-            [Permission::Read, Permission::Write],
-        )
-        .unwrap();
-        let c = db.committer().await.unwrap();
-        for n in 1..=2 {
-            c.stage_build_and_commit(&batch(n), &who).await.unwrap();
-        }
-        let (old, _) = store.read_head(None).await.unwrap();
-        let client = store.client().clone();
-        let mut modified = old.clone();
-        let mut changed = 0usize;
-        for seg in &mut modified.segments {
-            for f in &mut seg.index {
-                if !f.name.starts_with("lexical.") {
-                    continue;
-                }
-                let mut bytes = client.get(&f.path).await.unwrap().to_vec();
-                let header = normadb_sidecar::NrmxLayout::parse_header(&bytes).unwrap();
-                assert_eq!(
-                    header.kind_version,
-                    normadb_sidecar::container::LEXICAL_KIND_VERSION
-                );
-                bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-                f.sha256 = normadb_types::Sha256::digest(&bytes);
-                client
-                    .put_overwrite(&f.path, bytes::Bytes::from(bytes))
-                    .await
-                    .unwrap();
-                changed += 1;
-            }
-        }
-        assert!(changed > 0);
-        client
-            .put_overwrite(
-                &normadb_store::layout::manifest_path(old.tx),
-                bytes::Bytes::from(modified.to_canonical_bytes().unwrap()),
-            )
-            .await
-            .unwrap();
-        drop(c);
-        drop(db);
-        let fresh = Arc::new(DatabaseStore::new(client));
-        let handle = DbHandle::new("db", None, Arc::clone(&fresh), "w");
-        assert_eq!(
-            compact_once(&handle, None).await.unwrap(),
-            MaintenanceOutcome::Ok
-        );
-        let (head, _) = fresh.read_head(None).await.unwrap();
-        assert_eq!(head.kind, CommitKind::Compaction);
-        assert_eq!(head.layout_epoch.get(), old.layout_epoch.get() + 1);
-        assert_eq!(head.pack, old.pack);
-        for seg in &head.segments {
-            for f in &seg.index {
-                assert!(f.path.contains("/index/e2/"), "{}", f.path);
-                if f.name.starts_with("lexical.") {
-                    let bytes = fresh.client().get(&f.path).await.unwrap();
-                    let header = normadb_sidecar::NrmxLayout::parse_header(&bytes).unwrap();
-                    assert_eq!(
-                        header.kind_version,
-                        normadb_sidecar::container::LEXICAL_KIND_VERSION
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            compact_once(&handle, None).await.unwrap(),
-            MaintenanceOutcome::Skipped
-        );
-        assert!(!handle.take_sidecar_check());
-        handle.note_stale_sidecar();
-        assert!(handle.take_sidecar_check());
-    }
-}
+mod tests;

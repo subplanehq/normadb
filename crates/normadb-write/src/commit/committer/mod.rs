@@ -59,6 +59,7 @@ use serde_json::Value;
 use crate::commit::attrs::AttrIndex;
 use crate::commit::changelog::ChangeEntry;
 use crate::commit::context::Adjacency;
+use crate::commit::group::WalFlushHook;
 use crate::commit::validate::ValidationMode;
 
 pub use planning::{
@@ -289,6 +290,7 @@ pub struct Committer {
     pub(crate) coalesce_ms: AtomicU32,
     state: tokio::sync::Mutex<State>,
     flush: tokio::sync::Mutex<()>,
+    flush_hook: parking_lot::RwLock<Option<Arc<dyn WalFlushHook>>>,
 }
 
 impl std::fmt::Debug for Committer {
