@@ -32,6 +32,14 @@ pub use state::LoadedCommit;
 pub use types::*;
 pub use view::RECONSTRUCTION_MAX_ENTRIES;
 
+/// Releases the pinned cache entries of every adopted commit an engine still
+/// holds when its owning handle is dropped.
+impl Drop for QueryEngine {
+    fn drop(&mut self) {
+        self.clear_cache();
+    }
+}
+
 /// Compile-time thread-safety guarantees (`api-types-send`): the engine is
 /// shared across a multi-threaded server's workers, and loaded commits and
 /// responses cross task boundaries. A change that made any of these
