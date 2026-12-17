@@ -35,3 +35,4 @@ export { toAuditRecord, decodeReplayToken, requestOf, type AuditRecordOptions } 
 export { utf8ByteLength, utf8Span, utf8Encode, isCharBoundary, checkSpan } from "./spans.ts";
 export { encodeVector, decodeVector, encodeRequestVectors } from "./vectors.ts";
 export * from "./types.ts";
+export * from "./scan.ts";

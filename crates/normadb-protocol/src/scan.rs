@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::common::{
     is_false, Day, EdgeId, Lifecycle, MentionId, NodeId, ReadParams, Source, Span, Tx, VersionId,
@@ -10,6 +10,53 @@ use crate::common::{
 use crate::lookup::{EdgeStateOut, EffectiveInterval};
 use crate::pack::{BudgetReport, NodeOut, ReplayInfo, ResponseContext};
 use crate::query::QueryFilter;
+
+/// The default `text.max_bytes_per_row` of a scan.
+pub const DEFAULT_SCAN_TEXT_BYTES: u32 = 4_096;
+/// The largest `text.max_bytes_per_row` of a scan.
+pub const MAX_SCAN_TEXT_BYTES: u32 = 65_536;
+
+/// The most UTF-8 bytes of a scan row's text prefix, 1 to 65,536; default 4,096.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ScanTextMaxBytes(u32);
+
+impl Default for ScanTextMaxBytes {
+    fn default() -> Self {
+        Self(DEFAULT_SCAN_TEXT_BYTES)
+    }
+}
+
+impl ScanTextMaxBytes {
+    /// A limit of `bytes` UTF-8 bytes per row.
+    #[must_use]
+    pub const fn new(bytes: u32) -> Self {
+        Self(bytes)
+    }
+
+    /// The limit in bytes.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<u32> for ScanTextMaxBytes {
+    fn from(bytes: u32) -> Self {
+        Self(bytes)
+    }
+}
+
+impl<'de> Deserialize<'de> for ScanTextMaxBytes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        match u32::deserialize(d) {
+            Ok(bytes) => Ok(Self(bytes)),
+            Err(_) => Err(serde::de::Error::custom(format!(
+                "text.max_bytes_per_row must be 1 to {MAX_SCAN_TEXT_BYTES}; null is not allowed"
+            ))),
+        }
+    }
+}
 
 /// `mode` of a scan request.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,9 +135,9 @@ pub struct ScanPage {
 /// `text` of a scan request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanTextOptions {
-    /// The most UTF-8 bytes per row, 1 to 65,536; default 4,096.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_bytes_per_row: Option<u32>,
+    /// The most UTF-8 bytes per row, 1 to 65,536; default 4,096; `null` is rejected.
+    #[serde(default)]
+    pub max_bytes_per_row: ScanTextMaxBytes,
 }
 
 /// `budget` of a scan request.
@@ -238,7 +285,7 @@ impl ScanRequest {
     #[must_use]
     pub fn text(mut self, max_bytes_per_row: u32) -> Self {
         self.text = Some(ScanTextOptions {
-            max_bytes_per_row: Some(max_bytes_per_row),
+            max_bytes_per_row: ScanTextMaxBytes::new(max_bytes_per_row),
         });
         self
     }
@@ -441,6 +488,28 @@ pub struct ScanResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_text_max_bytes_defaults_and_rejects_null() {
+        let absent: ScanTextOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            serde_json::to_value(absent).unwrap(),
+            serde_json::json!({"max_bytes_per_row": 4096})
+        );
+        for bad in ["null", "\"x\"", "-1", "1.5"] {
+            let raw = format!(r#"{{"max_bytes_per_row": {bad}}}"#);
+            let err = serde_json::from_str::<ScanTextOptions>(&raw)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("text.max_bytes_per_row"), "{err}");
+            assert!(err.contains("65536"), "{err}");
+        }
+        let value: ScanTextOptions = serde_json::from_str(r#"{"max_bytes_per_row": 3}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            serde_json::json!({"max_bytes_per_row": 3})
+        );
+    }
 
     #[test]
     fn edge_scan_endpoint_filters_round_trip() {

@@ -204,6 +204,9 @@ versions) carries the current state hash of head reads, for
 - `TraverseRequest::include_attrs(true)` adds each edge's `attrs` map to its
   entries. `ScanRequest::src_uri` / `dst_uri` restrict an edge scan to exact
   endpoint URIs through the URI and graph sidecars.
+- `ScanRequest::text(n)` sets `text.max_bytes_per_row` (1 to 65,536; default
+  4,096). Omit `text` for no prefix, or leave the field out of `ScanTextOptions`
+  for the 4,096 default; `null` is rejected at deserialization.
 - `NormaClientError`: `Api { status, code, message, details, request_id, tx }`,
   `BatchRejected`, `Validation`, `Timeout`, `Http`, `Json`, `InvalidUrl`, with
   helpers `code()`, `status()`, `details()`, `has_rule("K13")` and

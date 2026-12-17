@@ -862,7 +862,7 @@ fn scan_request(
         },
         count: true,
         text: case.text.map(|m| ScanTextOptions {
-            max_bytes_per_row: Some(m),
+            max_bytes_per_row: m.into(),
         }),
         budget: ScanBudget {
             max_bytes: case.max_bytes,

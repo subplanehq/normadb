@@ -254,7 +254,7 @@ describe("DatabaseClient reads", () => {
 
   test("traverse and traverseAll follow cursors", async () => {
     const entry = (id: string) =>
-      `{"edge_id": ${id}, "kind": "interprets", "severity": 0, "far": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "state": {"valid_from": null, "valid_to": null, "asserted_at": "2024-09-01", "end_asserted_at": null, "lifecycle": "verified", "tier": null, "flags": []}, "evidence": {"version_id": 9007199254740993, "byte_start": 1, "byte_len": 2}}`;
+      `{"edge_id": ${id}, "kind": "interprets", "severity": 0, "far": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "state": {"valid_from": null, "valid_to": null, "asserted_at": "2024-09-01", "end_asserted_at": null, "lifecycle": "verified", "tier": null, "flags": []}, "evidence": {"version_id": 9007199254740993, "byte_start": 1, "byte_len": 2}, "attrs": {"note": "ratio"}}`;
     srv.on("POST /v1/db/ny-law/traverse", (r) => {
       const cursor = JSON.parse(r.body).cursor;
       return cursor === "c2"
@@ -265,8 +265,11 @@ describe("DatabaseClient reads", () => {
     const page = await db.traverse({ as_of: "2024-03-01", node: "/us/ny/lab/s201", direction: "in", edge_kinds: ["interprets"], limit: 100, cursor: null });
     assert.equal(page.entries[0]!.edge_id, 18446744073709551615n);
     assert.equal(page.entries[0]!.evidence!.version_id, BIG);
+    assert.equal(page.entries[0]!.attrs!["note"], "ratio");
     assert.equal(page.next_cursor, "c2");
     assert.deepEqual([page.entries[0]!.state.asserted_at, page.entries[0]!.state.end_asserted_at], ["2024-09-01", null]);
+    await db.traverse({ node: "/us/ny/lab/s201", direction: "in", include_attrs: true });
+    assert.equal(JSON.parse(srv.last().body).include_attrs, true);
     const all = [];
     for await (const e of db.traverseAll({ node: "/us/ny/lab/s201", direction: "in" })) all.push(e.edge_id);
     assert.deepEqual(all, [18446744073709551615n, 2n, 3n]);
@@ -324,8 +327,9 @@ describe("DatabaseClient reads", () => {
       };
     });
     const db = client.database("ny-law");
-    const first = await db.scan({ target: "edges", filter: { kinds: ["amends"] }, count: true, page: { limit: 1 } });
-    assert.equal(srv.last().body, `{"target":"edges","filter":{"kinds":["amends"]},"count":true,"page":{"limit":1}}`);
+    const flt = { kinds: ["amends"], src_uri: "/a", dst_uri: "/b" };
+    const first = await db.scan({ target: "edges", filter: flt, count: true, page: { limit: 1 } });
+    assert.equal(srv.last().body, `{"target":"edges","filter":{"kinds":["amends"],"src_uri":"/a","dst_uri":"/b"},"count":true,"page":{"limit":1}}`);
     assert.equal(first.target, "edges");
     const e = first.edges![0]!.edge;
     assert.deepEqual([e.edge_id, e.dst_node, e.dst_mention, e.created_tx], [BIG, null, BIG, BIG]);

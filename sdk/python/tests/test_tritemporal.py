@@ -135,8 +135,15 @@ class ReadsCarryCutoff(ServerTestCase):
                           {"context": context(), "node": node(), "entries": [entry], "next_cursor": None})
         res = self.db.traverse("/u", "in", as_of="2023-06-01", assertion_cutoff=CUTOFF)
         self.assertEqual(self.last().json["assertion_cutoff"], CUTOFF)
+        self.assertIsNone(res.entries[0].attrs)
         st = res.entries[0].state
         self.assertEqual((st.valid_to, st.asserted_at, st.end_asserted_at), ("2022-01-01", "2019-12-01", "2024-06-01"))
+        with_attrs = dict(entry, attrs={"note": "ratio"})
+        self.server.route("POST", "/v1/db/ny-law/traverse",
+                          {"context": context(), "node": node(), "entries": [with_attrs], "next_cursor": None})
+        res = self.db.traverse("/u", "in", include_attrs=True)
+        self.assertEqual(self.last().json["include_attrs"], True)
+        self.assertEqual(res.entries[0].attrs, {"note": "ratio"})
 
     def test_unbounded_reads_omit_the_member(self) -> None:
         self.server.route("POST", "/v1/db/ny-law/lookup", {"context": context(), "results": []})
@@ -234,6 +241,8 @@ class Scans(ServerTestCase):
             {"valid_from": {"gte": "2020-01-01", "gt": "2019-01-01"}},
             {"valid_from": {"eq": "2020-01-01"}},
             {"filter": {"attrs": {}}},
+            {"target": "versions", "filter": {"src_uri": "/a"}},
+            {"target": "mentions", "filter": {"dst_uri": "/b"}},
             {"limit": 0},
             {"limit": 1001},
             {"text_max_bytes": 0},
@@ -293,7 +302,8 @@ class Scans(ServerTestCase):
             return body
 
         self.server.route("POST", "/v1/db/ny-law/scan", handler)
-        res = self.db.scan(target="edges", mode="timeline", filter={"kinds": ["amends"]}, limit=1, count=True)
+        flt = {"kinds": ["amends"], "src_uri": "/a", "dst_uri": "/b"}
+        res = self.db.scan(target="edges", mode="timeline", filter=flt, limit=1, count=True)
         self.assertEqual(
             self.last().json,
             {
@@ -301,7 +311,7 @@ class Scans(ServerTestCase):
                 "mode": "timeline",
                 "order": "valid_from_asc",
                 "page": {"limit": 1},
-                "filter": {"kinds": ["amends"]},
+                "filter": flt,
                 "count": True,
             },
         )

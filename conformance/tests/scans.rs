@@ -349,6 +349,7 @@ async fn check_validation(l: &GoldenDb) {
     for bad in [
         json!({"expression": "x"}),
         json!({"filter": {"attrs": {"issuer": "eeoc"}}}),
+        json!({"text": {"max_bytes_per_row": null}}),
         json!({"closure": null}),
         json!({"window": {"from": null, "until": "2020-01-01"}, "mode": "timeline"}),
         json!({"valid_from": {"eq": "2020-01-01"}}),

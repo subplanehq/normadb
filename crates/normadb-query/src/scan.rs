@@ -20,8 +20,7 @@ use crate::state::LoadedSegment;
 use crate::types::{
     day_or_null, BudgetReport, EffectiveInterval, QueryFilter, ReplayInfo, ReplayToken, ScanMode,
     ScanOrder, ScanRequest, ScanResponse, ScanRow, ScanText, ScanVersionOut,
-    DEFAULT_SCAN_MAX_BYTES, DEFAULT_SCAN_PAGE, DEFAULT_SCAN_TEXT_BYTES, MAX_SCAN_PAGE,
-    MAX_SCAN_TEXT_BYTES,
+    DEFAULT_SCAN_MAX_BYTES, DEFAULT_SCAN_PAGE, MAX_SCAN_PAGE, MAX_SCAN_TEXT_BYTES,
 };
 use crate::util::{b64url, b64url_decode};
 use crate::view::{Mode, VRef, VState, View};
@@ -774,7 +773,7 @@ fn validate(req: &ScanRequest) -> Result<Limits> {
     let text = match req.text {
         None => None,
         Some(t) => {
-            let m = t.max_bytes_per_row.unwrap_or(DEFAULT_SCAN_TEXT_BYTES);
+            let m = t.max_bytes_per_row.get();
             if m == 0 || m > MAX_SCAN_TEXT_BYTES {
                 return Err(NormaError::invalid_request(format!(
                     "text.max_bytes_per_row must be 1 to {MAX_SCAN_TEXT_BYTES}"

@@ -76,7 +76,8 @@ pub use rows::{
 pub use scan::{
     MentionStateOut, ScanBudget, ScanEdgeOut, ScanEdgeRow, ScanMentionOut, ScanMentionRow,
     ScanMode, ScanOrder, ScanPage, ScanRequest, ScanResponse, ScanRow, ScanTarget, ScanText,
-    ScanTextOptions, ScanVersionOut, ScanWindow, ValidFromRange,
+    ScanTextMaxBytes, ScanTextOptions, ScanVersionOut, ScanWindow, ValidFromRange,
+    DEFAULT_SCAN_TEXT_BYTES, MAX_SCAN_TEXT_BYTES,
 };
 pub use sync::{
     MatchBy, MissingPolicy, NodeAttrsMismatch, StateHashEntry, SyncCounts, SyncEdge, SyncItem,

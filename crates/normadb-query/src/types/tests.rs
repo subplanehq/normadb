@@ -43,3 +43,27 @@ fn edge_reads_accept_projection_and_endpoint_filters() {
     let plain = serde_json::to_value(QueryFilter::default()).unwrap();
     assert!(plain.get("src_uri").is_none() && plain.get("dst_uri").is_none());
 }
+
+#[test]
+fn scan_text_max_bytes_defaults_and_rejects_null() {
+    let absent: ScanRequest = serde_json::from_str(r#"{"text": {}}"#).unwrap();
+    assert_eq!(
+        serde_json::to_value(absent.text).unwrap(),
+        serde_json::json!({"max_bytes_per_row": 4096})
+    );
+    let err = serde_json::from_str::<ScanRequest>(r#"{"text": {"max_bytes_per_row": null}}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("text.max_bytes_per_row"), "{err}");
+    assert!(err.contains("65536"), "{err}");
+    let valued: ScanRequest =
+        serde_json::from_str(r#"{"text": {"max_bytes_per_row": 7}}"#).unwrap();
+    assert_eq!(
+        serde_json::to_value(valued.text).unwrap(),
+        serde_json::json!({"max_bytes_per_row": 7})
+    );
+    assert_eq!(
+        serde_json::to_value(ScanTextOptions::default()).unwrap(),
+        serde_json::json!({"max_bytes_per_row": 4096})
+    );
+}

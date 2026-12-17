@@ -415,4 +415,10 @@ async fn live_tritemporal_traffic_matches_the_schemas() {
     let mut q = tquery("wages", "2024-05-01", None, &[]);
     q["assertion_cutoff"] = json!("+5881580-07-11");
     assert!(!sc.is_valid("query-request", "", &q));
+    let bad_scan = json!({"as_of": "2024-05-01",
+                          "text": {"max_bytes_per_row": null}});
+    assert!(!sc.is_valid("query-request", "/$defs/scan_request", &bad_scan));
+    let mut good_scan = bad_scan;
+    good_scan["text"]["max_bytes_per_row"] = json!(4096);
+    assert!(sc.is_valid("query-request", "/$defs/scan_request", &good_scan));
 }

@@ -4,7 +4,7 @@ use normadb_types::{
     Assertion, BatchId, Day, EdgeId, Lifecycle, MentionId, NodeId, Sha256, Source, Span,
     TimestampUs, Tx, VersionId,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::lookup::EffectiveInterval;
 use super::pack::{BudgetReport, NodeOut, ReplayInfo, ResponseContext};
@@ -21,6 +21,48 @@ pub const DEFAULT_SCAN_MAX_BYTES: u32 = 4_194_304;
 pub const DEFAULT_SCAN_TEXT_BYTES: u32 = 4_096;
 /// The largest `text.max_bytes_per_row` of a scan.
 pub const MAX_SCAN_TEXT_BYTES: u32 = normadb_types::limits::MAX_TEXT_BLOCK_BYTES_U32;
+
+/// The most UTF-8 bytes of a scan row's text prefix, 1 to 65,536; default 4,096.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ScanTextMaxBytes(u32);
+
+impl Default for ScanTextMaxBytes {
+    fn default() -> Self {
+        Self(DEFAULT_SCAN_TEXT_BYTES)
+    }
+}
+
+impl ScanTextMaxBytes {
+    /// A limit of `bytes` UTF-8 bytes per row.
+    #[must_use]
+    pub const fn new(bytes: u32) -> Self {
+        Self(bytes)
+    }
+
+    /// The limit in bytes.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<u32> for ScanTextMaxBytes {
+    fn from(bytes: u32) -> Self {
+        Self(bytes)
+    }
+}
+
+impl<'de> Deserialize<'de> for ScanTextMaxBytes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        match u32::deserialize(d) {
+            Ok(bytes) => Ok(Self(bytes)),
+            Err(_) => Err(serde::de::Error::custom(format!(
+                "text.max_bytes_per_row must be 1 to {MAX_SCAN_TEXT_BYTES}; null is not allowed"
+            ))),
+        }
+    }
+}
 
 /// `mode` of a scan request.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,9 +155,9 @@ pub struct ScanPage {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanTextOptions {
-    /// The most UTF-8 bytes per row, 1 to 65,536; default 4,096.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_bytes_per_row: Option<u32>,
+    /// The most UTF-8 bytes per row, 1 to 65,536; default 4,096; `null` is rejected.
+    #[serde(default)]
+    pub max_bytes_per_row: ScanTextMaxBytes,
 }
 
 /// `budget` of a scan request.

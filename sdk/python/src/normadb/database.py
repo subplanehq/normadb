@@ -621,7 +621,7 @@ class Database:
         labels: Optional[Sequence[str]] = None,
         overlay: Optional[Union[str, Batch]] = None,
     ) -> ScanResult:
-        """``POST /scan``; edge scans accept ``src_uri``/``dst_uri`` filter equality."""
+        """``POST /scan``; ``text_max_bytes`` is 1..=65536 (default 4096, omitted when None); edge scans accept ``src_uri``/``dst_uri``."""
         body = _scan_request(
             target=target,
             mode=mode,

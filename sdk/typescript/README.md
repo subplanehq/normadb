@@ -78,6 +78,8 @@ await db.withBatch({ producer: "statute-extractor" }, (b) => {
   edges or mentions in ID order (the review queue) in `edges` / `mentions`;
   edge scans accept `filter: { src_uri, dst_uri }` equality filters, and
   `scanAllEdges` and `scanAllMentions` follow the cursors.
+  `text.max_bytes_per_row` is 1 to 65,536 (default 4,096); omit it for the
+  default and never send `null`.
 - `openBatch({ producer, import: true })` opens an import batch (admin
   permission): K7 allows new versions, edges and mentions to start `rejected`
   in that batch; `mutate` has no such opt-in.

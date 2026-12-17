@@ -1702,3 +1702,21 @@ async fn open_batch_import_flag_serializes() {
     let body: Value = serde_json::from_str(&seen[0].body).unwrap();
     assert_eq!(body, json!({"producer": "alice", "import": true}));
 }
+
+#[test]
+fn scan_text_max_bytes_rejects_null_and_defaults_to_4096() {
+    let absent: ScanRequest = serde_json::from_value(json!({"text": {}})).unwrap();
+    assert_eq!(
+        serde_json::to_value(absent).unwrap()["text"]["max_bytes_per_row"],
+        4096
+    );
+    let err = serde_json::from_value::<ScanRequest>(json!({"text": {"max_bytes_per_row": null}}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("text.max_bytes_per_row"), "{err}");
+    assert!(err.contains("65536"), "{err}");
+    assert_eq!(
+        serde_json::to_value(ScanRequest::in_force().text(3)).unwrap()["text"]["max_bytes_per_row"],
+        3
+    );
+}

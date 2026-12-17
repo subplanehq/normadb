@@ -65,6 +65,8 @@ name is always `asserted_at`, whatever display label the pack uses.
   (the review queue: pass `lifecycle=["proposed"]`); edge scans accept
   `filter={"src_uri": ..., "dst_uri": ...}` equality filters, and
   `scan_all_edges(...)` and `scan_all_mentions(...)` follow their cursors.
+  `text_max_bytes` is 1 to 65,536 (default 4,096); `None` omits the member,
+  never sends `null`.
 - **Traverse attrs.** `traverse(..., include_attrs=True)` adds each edge's
   `attrs` map to its entries; the default omits it.
 - **Lookup history.** `lookup(..., history=True)` returns every visible

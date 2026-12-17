@@ -658,17 +658,11 @@
               "type": "object",
               "properties": {
                 "max_bytes_per_row": {
-                  "oneOf": [
-                    {
-                      "type": "integer",
-                      "minimum": 1,
-                      "maximum": 65536
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "Default 4096."
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65536,
+                  "default": 4096,
+                  "description": "The most UTF-8 bytes per row; 1 to 65,536; default 4096. Omitted uses the default; an explicit null is rejected with invalid_request."
                 }
               },
               "additionalProperties": false

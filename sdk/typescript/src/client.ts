@@ -70,11 +70,6 @@ import type {
   ReviewsRequest,
   RollbackRequest,
   SaveDraftRequest,
-  ScanEdgeRow,
-  ScanMentionRow,
-  ScanRequest,
-  ScanResponse,
-  ScanRow,
   StatePatchRequest,
   SyncOutcome,
   SyncRequest,
@@ -89,6 +84,13 @@ import type {
   ViewResponse,
   WriteOptions,
 } from "./types.ts";
+import type {
+  ScanEdgeRow,
+  ScanMentionRow,
+  ScanRequest,
+  ScanResponse,
+  ScanRow,
+} from "./scan.ts";
 
 export const IDEMPOTENCY_HEADER = "Idempotency-Key";
 export const MAX_IDEMPOTENCY_KEY = 128;
