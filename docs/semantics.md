@@ -73,3 +73,14 @@ evolve alongside the code. Any intentional format or determinism change bumps
 the relevant version field in code and explicitly updates
 `conformance/vectors/golden_*.json` with justification; any unexpected golden
 hash change is treated as a determinism bug.
+
+Derived sidecars at a known older `kind_version` (for example lexical
+sidecars at kind version 1 after the kind version 2 analyzer change) are
+**stale**, not corrupt. Reads that need a stale sidecar answer
+`unavailable` with rule `stale_sidecar` and queue the database for
+background maintenance; unknown or future kind versions and damaged
+containers remain `corrupt`. Background maintenance rebuilds every live
+segment's sidecars at the next layout epoch from canonical rows in one
+fenced commit (recomputing lexical statistics and state patches), and
+`normad verify` reports stale sidecars as `stale` issues needing a rebuild
+without repairing them.

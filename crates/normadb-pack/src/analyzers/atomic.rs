@@ -1,5 +1,6 @@
 //! Atomic patterns (spec 05 §10.2): regexes matched against the raw text
-//! before tokenization, each match becoming exactly one token.
+//! before tokenization, each match yielding a normalized compound token and
+//! the raw text its component tokens are tokenized from.
 
 use std::borrow::Cow;
 
@@ -308,16 +309,21 @@ fn translate_re2(name: &str, src: &str) -> Result<String> {
     Ok(out)
 }
 
-/// A piece of analyzed text: either a gap to tokenize or a finished
-/// atomic token.
+/// A piece of analyzed text: either a gap to tokenize or an atomic match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Segment<'a> {
     /// Text between atomic matches, to be tokenized and filtered.
     Gap(&'a str),
-    /// A normalized atomic token (possibly empty or over-long; the caller
-    /// applies the final length rule), borrowed from the text when the
-    /// normalize mode leaves the match unchanged.
-    Atomic(Cow<'a, str>),
+    /// An atomic match: the raw matched text its component tokens are
+    /// tokenized from, and the normalized compound token (possibly empty or
+    /// over-long; the caller applies the final length rule), borrowed from
+    /// the text when the normalize mode leaves the match unchanged.
+    Atomic {
+        /// The raw matched text.
+        matched: &'a str,
+        /// The normalized compound token.
+        token: Cow<'a, str>,
+    },
 }
 
 /// Splits `text` into gaps and atomic matches, in source order.
@@ -355,7 +361,11 @@ pub(crate) fn segment<'a>(patterns: &[CompiledPattern], text: &'a str) -> Vec<Se
         if start > pos {
             out.push(Segment::Gap(&text[pos..start]));
         }
-        out.push(Segment::Atomic(p.normalize.apply_cow(&text[start..end])));
+        let matched = &text[start..end];
+        out.push(Segment::Atomic {
+            matched,
+            token: p.normalize.apply_cow(matched),
+        });
         pos = end;
     }
     if pos < text.len() {
@@ -503,6 +513,13 @@ mod tests {
         assert!(pat("(?i)straße").regex.is_match("STRAẞE"));
     }
 
+    fn atomic(matched: &str) -> Segment<'_> {
+        Segment::Atomic {
+            matched,
+            token: matched.into(),
+        }
+    }
+
     #[test]
     fn segmentation_is_leftmost_first_with_list_order_ties() {
         let a = compile_pattern(&spec("a", "ab", NormalizeMode::None)).unwrap();
@@ -510,33 +527,18 @@ mod tests {
         let c = compile_pattern(&spec("c", "bcd", NormalizeMode::None)).unwrap();
         assert_eq!(
             segment(&[a.clone(), b.clone()], "xabcd"),
-            [
-                Segment::Gap("x"),
-                Segment::Atomic("ab".into()),
-                Segment::Gap("cd")
-            ]
+            [Segment::Gap("x"), atomic("ab"), Segment::Gap("cd")]
         );
         assert_eq!(
             segment(&[b, a.clone()], "xabcd"),
-            [
-                Segment::Gap("x"),
-                Segment::Atomic("abc".into()),
-                Segment::Gap("d")
-            ]
+            [Segment::Gap("x"), atomic("abc"), Segment::Gap("d")]
         );
         assert_eq!(
             segment(&[c, a.clone()], "abcd bcd"),
-            [
-                Segment::Atomic("ab".into()),
-                Segment::Gap("cd "),
-                Segment::Atomic("bcd".into())
-            ]
+            [atomic("ab"), Segment::Gap("cd "), atomic("bcd")]
         );
         let alt = pat("a|ab");
-        assert_eq!(
-            segment(&[alt], "ab"),
-            [Segment::Atomic("a".into()), Segment::Gap("b")]
-        );
+        assert_eq!(segment(&[alt], "ab"), [atomic("a"), Segment::Gap("b")]);
         assert_eq!(segment(&[], "abc"), [Segment::Gap("abc")]);
         assert_eq!(segment(&[a], ""), []);
     }
@@ -544,10 +546,7 @@ mod tests {
     #[test]
     fn empty_matches_are_skipped() {
         let p = pat(r"x|\b");
-        assert_eq!(
-            segment(&[p], "ab x"),
-            [Segment::Gap("ab "), Segment::Atomic("x".into())]
-        );
+        assert_eq!(segment(&[p], "ab x"), [Segment::Gap("ab "), atomic("x")]);
     }
 
     /// The original `NormalizeMode::apply`.

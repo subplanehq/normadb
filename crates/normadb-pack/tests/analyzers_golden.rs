@@ -6,7 +6,7 @@
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::analyzers::{
     AnalyzerConfig, AtomicPatternSpec, CompiledAnalyzer, NormalizeMode, MAX_QUERY_TERMS,
@@ -92,10 +92,19 @@ fn legal_exact_english() {
         [
             "under",
             "42 U.S.C. § 1983(a)",
+            "42",
+            "u.s.c",
+            "1983",
+            "a",
             "see",
             "Article 12.3 bis",
+            "article",
+            "12.3",
+            "bis",
             "and",
             "art. 5",
+            "art",
+            "5",
             "of",
             "the",
             "act"
@@ -112,8 +121,15 @@ fn legal_atomic_tokens_collapse_space_and_are_not_filtered() {
             "pursuant",
             "to",
             "42 U.S.C. §§ 1983",
+            "42",
+            "u.s.c",
+            "1983",
             "and",
             "Section 5-2 ter",
+            "section",
+            "5",
+            "2",
+            "ter",
             "the",
             "courts",
             "held",
@@ -126,8 +142,15 @@ fn legal_atomic_tokens_collapse_space_and_are_not_filtered() {
             "pursuant",
             "to",
             "42 U.S.C. §§ 1983",
+            "42",
+            "u.s.c",
+            "1983",
             "and",
             "Section 5-2 ter",
+            "section",
+            "5",
+            "2",
+            "ter",
             "the",
             "court",
             "held",
@@ -140,17 +163,17 @@ fn legal_atomic_tokens_collapse_space_and_are_not_filtered() {
 fn legal_usc_citation_wins_over_later_section_sign() {
     assert_eq!(
         legal_en_stem().analyze("42 U.S.C. § 1983"),
-        ["42 U.S.C. § 1983"]
+        ["42 U.S.C. § 1983", "42", "u.s.c", "1983"]
     );
-    assert_eq!(legal_en_stem().analyze("§ 1983"), ["§ 1983"]);
-    assert_eq!(legal_en_stem().analyze("§1983"), ["§1983"]);
+    assert_eq!(legal_en_stem().analyze("§ 1983"), ["§ 1983", "1983"]);
+    assert_eq!(legal_en_stem().analyze("§1983"), ["§1983", "1983"]);
 }
 
 #[test]
 fn legal_article_number_matches_inside_words_as_written() {
     assert_eq!(
         legal_exact().analyze("The smart 5 rule"),
-        ["the", "sm", "art 5", "rule"]
+        ["the", "sm", "art 5", "art", "5", "rule"]
     );
 }
 
@@ -167,6 +190,9 @@ fn legal_fr_stem_golden() {
             "jug",
             "l",
             "article 12 bis",
+            "articl",
+            "12",
+            "bis",
             "de",
             "contrat",
             "conform",
@@ -186,6 +212,8 @@ fn legal_ar_stem_golden() {
         [
             "نصت",
             "المادة 15",
+            "ماد",
+            "15",
             "من",
             "قان",
             "عل",
@@ -193,7 +221,9 @@ fn legal_ar_stem_golden() {
             "محكم",
             "تختص",
             "كذلك",
-            "المادة ١٥"
+            "المادة ١٥",
+            "ماد",
+            "١٥"
         ]
     );
 }
@@ -205,6 +235,8 @@ fn legal_exact_arabic() {
         [
             "نصت",
             "المادة 15",
+            "المادة",
+            "15",
             "من",
             "القانون",
             "على",
@@ -212,16 +244,41 @@ fn legal_exact_arabic() {
             "المحكمة\u{64e}",
             "تختص",
             "وكذلك",
-            "المادة ١٥"
+            "المادة ١٥",
+            "المادة",
+            "١٥"
         ]
     );
 }
 
 #[test]
 fn legal_ar_article_number_with_arabic_indic_digits_and_spacing() {
-    assert_eq!(legal_ar_stem().analyze("الفصل \t\n ٣"), ["الفصل ٣"]);
+    assert_eq!(
+        legal_ar_stem().analyze("الفصل \t\n ٣"),
+        ["الفصل ٣", "فصل", "٣"]
+    );
     assert_eq!(legal_ar_stem().analyze("الفصل\u{00A0}٣"), ["فصل", "٣"]);
     assert_eq!(legal_ar_stem().analyze("المادة١٥"), ["ماده١٥"]);
+}
+
+#[test]
+fn atomic_components_match_clitic_prefixed_query() {
+    let a = legal_ar_stem();
+    let index_tokens = a.analyze("الفصل 337");
+    assert_eq!(index_tokens, ["الفصل 337", "فصل", "337"]);
+    let query = a.analyze_query_terms("للفصل 337");
+    assert_eq!(query, ["فصل", "337"]);
+    let number = a.analyze_query_terms("337");
+    assert_eq!(number, ["337"]);
+    let index: BTreeSet<String> = index_tokens.into_iter().collect();
+    assert!(
+        query.iter().all(|t| index.contains(t)),
+        "index={index:?} query={query:?}"
+    );
+    assert!(
+        number.iter().all(|t| index.contains(t)),
+        "index={index:?} number={number:?}"
+    );
 }
 
 #[test]
@@ -282,7 +339,7 @@ fn cjk_bigrams_with_atomic_patterns_and_normalization() {
     .expect("analyzer compiles");
     assert_eq!(
         a.analyze("GDPR Art. 5 第５条 個人情報"),
-        ["gdpr", "Art. 5", "第", "5", "条", "個人", "人情", "情報"]
+        ["gdpr", "Art. 5", "art", "5", "第", "5", "条", "個人", "人情", "情報"]
     );
     assert_eq!(a.analyze_query_terms("情報 情報 情"), ["情報", "情"]);
     let (len, tf) = a.analyze_with_tf("東京都 東京");
@@ -317,12 +374,20 @@ fn clinical_exact() {
             "atorvastatin",
             "atc",
             "C10AA05",
+            "c10aa05",
             "ndc",
             "00069-0154-30",
+            "00069",
+            "0154",
+            "30",
             "500mg/day",
+            "500",
+            "mg",
+            "day",
             "in",
             "trial",
-            "NCT01234567"
+            "NCT01234567",
+            "nct01234567"
         ]
     );
 }
@@ -339,10 +404,18 @@ fn clinical_en_stem_doses() {
             "patient",
             "receiv",
             "2.5MG/KG",
+            "2.5",
+            "mg",
+            "kg",
             "or",
             "250µg/kg",
+            "250",
+            "μg",
+            "kg",
             "then",
             "10Units",
+            "10",
+            "unit",
             "daili"
         ]
     );
@@ -399,16 +472,18 @@ fn tf_map_is_in_byte_order() {
     let (len, tf) = legal_exact().analyze_with_tf(
         "Section 5 applies; section 5 and Section 5 differ. Zeta alpha Éclair éclair",
     );
-    assert_eq!(len, 10);
+    assert_eq!(len, 16);
     let got: Vec<(&str, u32)> = tf.iter().map(|(k, &v)| (k.as_str(), v)).collect();
     assert_eq!(
         got,
         [
+            ("5", 3),
             ("Section 5", 2),
             ("alpha", 1),
             ("and", 1),
             ("applies", 1),
             ("differ", 1),
+            ("section", 3),
             ("section 5", 1),
             ("zeta", 1),
             ("éclair", 2),

@@ -42,6 +42,10 @@ pub struct DbHandle {
     /// Whether this process committed write-ahead log entries that no
     /// flush is known to have moved to segments yet.
     pub(super) wal_dirty: Arc<AtomicBool>,
+    /// Whether the live segments may still hold stale derived sidecars:
+    /// set when the handle opens and when a read meets one, cleared by the
+    /// maintenance pass that checks for them.
+    sidecars_unchecked: AtomicBool,
     /// `(tx, operations)` of the newest group commit seen, for
     /// `normad_wal_group_size`.
     group_track: parking_lot::Mutex<(u64, u64)>,
@@ -122,6 +126,7 @@ impl DbHandle {
             committer: tokio::sync::Mutex::new(None),
             group: parking_lot::Mutex::new(None),
             wal_dirty: Arc::new(AtomicBool::new(false)),
+            sidecars_unchecked: AtomicBool::new(true),
             group_track: parking_lot::Mutex::new((0, 0)),
             last_tx: AtomicU64::new(0),
             wal_gauge_tx: parking_lot::Mutex::new(0),
@@ -229,7 +234,7 @@ impl DbHandle {
         if let Some(m) = &self.metrics {
             m.record_commit(self.metrics_db_label(), kind, started.elapsed());
         }
-        if kind != "compaction" && kind != "wal_flush" {
+        if kind != "compaction" && kind != "wal_flush" && kind != "sidecar_rebuild" {
             self.mark_dirty();
         }
     }
@@ -307,6 +312,20 @@ impl DbHandle {
         if let Some(q) = &self.dirty {
             q.mark(&self.name);
         }
+    }
+
+    /// Records that a read met a stale derived sidecar: the next
+    /// maintenance pass checks the live segments again.
+    pub fn note_stale_sidecar(&self) {
+        self.sidecars_unchecked.store(true, Ordering::Relaxed);
+        self.mark_dirty();
+    }
+
+    /// Claims the pending stale-sidecar check, returning whether one was
+    /// pending; a failed check hands it back with
+    /// [`DbHandle::note_stale_sidecar`].
+    pub fn take_sidecar_check(&self) -> bool {
+        self.sidecars_unchecked.swap(false, Ordering::Relaxed)
     }
 
     /// Keeps a reader lease as `reader_id` for every read served through

@@ -170,6 +170,9 @@ pub(super) async fn open_sections(
         .read_range_filling(f, 0..f.size.min(SIDECAR_PREFIX_READ))
         .await?;
     let header = NrmxLayout::parse_header(&head)?;
+    if let Some(stale) = header.stale() {
+        return Err(stale.error());
+    }
     let need = u64::try_from(NrmxLayout::prefix_len(&header)).unwrap_or(u64::MAX);
     let prefix = if need <= u64::try_from(head.len()).unwrap_or(u64::MAX) {
         head

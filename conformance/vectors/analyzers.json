@@ -18,12 +18,18 @@
             "dose",
             "is",
             "5mg",
+            "5",
+            "mg",
             "onc",
             "daili",
             "ndc",
             "0056-0169-70",
+            "0056",
+            "0169",
+            "70",
             "atc",
-            "B01AA03"
+            "B01AA03",
+            "b01aa03"
           ]
         },
         {
@@ -31,11 +37,15 @@
           "tokens": [
             "trial",
             "NCT00000001",
+            "nct00000001",
             "warfarin",
             "2.5mg",
             "versus",
             "placebo",
             "0.2mg/kg",
+            "0.2",
+            "mg",
+            "kg",
             "in",
             "children"
           ]
@@ -53,6 +63,8 @@
             "est",
             "de",
             "5mg",
+            "5",
+            "mg",
             "par",
             "jour"
           ]
@@ -96,12 +108,18 @@
             "dose",
             "is",
             "5mg",
+            "5",
+            "mg",
             "once",
             "daily",
             "ndc",
             "0056-0169-70",
+            "0056",
+            "0169",
+            "70",
             "atc",
-            "B01AA03"
+            "B01AA03",
+            "b01aa03"
           ]
         },
         {
@@ -109,11 +127,15 @@
           "tokens": [
             "trial",
             "NCT00000001",
+            "nct00000001",
             "warfarin",
             "2.5mg",
             "versus",
             "placebo",
             "0.2mg/kg",
+            "0.2",
+            "mg",
+            "kg",
             "in",
             "children"
           ]
@@ -131,6 +153,8 @@
             "est",
             "de",
             "5mg",
+            "5",
+            "mg",
             "par",
             "jour"
           ]
@@ -204,6 +228,8 @@
           "text": "المادة 3 العمل حق للمواطن، والمواطنون متساوون في حق العمل.",
           "tokens": [
             "المادة 3",
+            "ماد",
+            "3",
             "عمل",
             "حق",
             "مواطن",
@@ -249,6 +275,8 @@
           "text": "Section 703(a) It shall be an unlawful employment practice. See 42 U.S.C. § 2000e-2(a).",
           "tokens": [
             "Section 703",
+            "section",
+            "703",
             "a",
             "it",
             "shall",
@@ -259,6 +287,9 @@
             "practic",
             "see",
             "42 U.S.C. § 2000e",
+            "42",
+            "u.s.c",
+            "2000e",
             "2",
             "a"
           ]
@@ -300,6 +331,9 @@
           "text": "Art. 7 bis of the Employers' Liability Acts, as amended in 1991.",
           "tokens": [
             "Art. 7 bis",
+            "art",
+            "7",
+            "bis",
             "of",
             "the",
             "employ",
@@ -330,6 +364,8 @@
           "text": "Section 703(a) It shall be an unlawful employment practice. See 42 U.S.C. § 2000e-2(a).",
           "tokens": [
             "Section 703",
+            "section",
+            "703",
             "a",
             "it",
             "shall",
@@ -340,6 +376,9 @@
             "practice",
             "see",
             "42 U.S.C. § 2000e",
+            "42",
+            "u.s.c",
+            "2000e",
             "2",
             "a"
           ]
@@ -366,6 +405,8 @@
           "text": "المادة 3 العمل حق للمواطن، والمواطنون متساوون في حق العمل.",
           "tokens": [
             "المادة 3",
+            "المادة",
+            "3",
             "العمل",
             "حق",
             "للمواطن",
@@ -380,6 +421,9 @@
           "text": "Art. 7 bis of the Employers' Liability Acts, as amended in 1991.",
           "tokens": [
             "Art. 7 bis",
+            "art",
+            "7",
+            "bis",
             "of",
             "the",
             "employers",
@@ -407,6 +451,8 @@
           "text": "Section 703(a) It shall be an unlawful employment practice. See 42 U.S.C. § 2000e-2(a).",
           "tokens": [
             "Section 703",
+            "section",
+            "703",
             "a",
             "it",
             "shall",
@@ -419,6 +465,7 @@
             "42",
             "u.s.c",
             "§ 2000",
+            "2000",
             "e",
             "2",
             "a"
@@ -461,6 +508,9 @@
           "text": "Art. 7 bis of the Employers' Liability Acts, as amended in 1991.",
           "tokens": [
             "Art. 7 bis",
+            "art",
+            "7",
+            "bis",
             "of",
             "the",
             "employer",
@@ -520,15 +570,27 @@
           "tokens": [
             "Give",
             "5mg",
+            "5",
+            "mg",
             "daily",
             "2.5mg",
             "at",
             "night",
             "0,5ml/kg",
+            "0,5",
+            "ml",
+            "kg",
             "10IU/day",
+            "10",
+            "IU",
+            "day",
             "1unit",
+            "1",
+            "unit",
             "and",
-            "20units"
+            "20units",
+            "20",
+            "units"
           ]
         },
         {
@@ -536,11 +598,21 @@
           "tokens": [
             "Dose",
             "0.2mg/kg",
+            "0.2",
+            "mg",
+            "kg",
             "initially",
             "100mcg",
+            "100",
+            "mcg",
             "or",
             "50µg",
-            "1g/h"
+            "50",
+            "µg",
+            "1g/h",
+            "1",
+            "g",
+            "h"
           ]
         },
         {
@@ -567,8 +639,14 @@
           "tokens": [
             "NDC",
             "0056-0169-70",
+            "0056",
+            "0169",
+            "70",
             "and",
             "12345-678-9",
+            "12345",
+            "678",
+            "9",
             "are",
             "product",
             "codes"
@@ -626,10 +704,16 @@
           "tokens": [
             "نصت",
             "المادة 3",
+            "المادة",
+            "3",
             "و",
             "المادة ١٢",
+            "المادة",
+            "١٢",
             "و",
             "الفصل 77",
+            "الفصل",
+            "77",
             "على",
             "ذلك"
           ]
@@ -638,8 +722,12 @@
           "text": "المادة  ٤٥ و الفصل\t9",
           "tokens": [
             "المادة ٤٥",
+            "المادة",
+            "٤٥",
             "و",
-            "الفصل 9"
+            "الفصل 9",
+            "الفصل",
+            "9"
           ]
         },
         {
@@ -663,19 +751,35 @@
           "text": "Article 12, art. 3-1, Art 7 bis, ARTICLE 4.2.1 ter and section 703.",
           "tokens": [
             "Article 12",
+            "Article",
+            "12",
             "art. 3-1",
+            "art",
+            "3",
+            "1",
             "Art 7 bis",
+            "Art",
+            "7",
+            "bis",
             "ARTICLE 4.2.1 ter",
+            "ARTICLE",
+            "4.2.1",
+            "ter",
             "and",
-            "section 703"
+            "section 703",
+            "section",
+            "703"
           ]
         },
         {
           "text": "Sec. 105 and § 2000e and article L1132 quater.",
           "tokens": [
             "Sec. 105",
+            "Sec",
+            "105",
             "and",
             "§ 2000",
+            "2000",
             "e",
             "and",
             "article",
@@ -705,11 +809,19 @@
           "tokens": [
             "See",
             "42 U.S.C. § 2000e",
+            "42",
+            "U.S.C",
+            "2000e",
             "2",
             "a",
             "1",
             "and",
-            "42 U.S.C. §§ 1981a(b)(3)"
+            "42 U.S.C. §§ 1981a(b)(3)",
+            "42",
+            "U.S.C",
+            "1981a",
+            "b",
+            "3"
           ]
         },
         {
@@ -717,6 +829,10 @@
           "tokens": [
             "Under",
             "29 U.S.C. §206(d)",
+            "29",
+            "U.S.C",
+            "206",
+            "d",
             "equal",
             "pay",
             "applies"

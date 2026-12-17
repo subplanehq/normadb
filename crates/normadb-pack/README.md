@@ -15,7 +15,8 @@ document that gives a database its domain rules.
   tokenizers, filters and atomic patterns used to build lexical indexes and to
   analyze query text.
   - `AnalyzerConfig`, compiled into a `CompiledAnalyzer`: a tokenizer, then
-    filters, with atomic patterns kept whole.
+    filters, with atomic matches emitted as a compound token plus filtered
+    component tokens.
   - `TOKENIZERS`, `FILTERS`, `is_known_tokenizer`, `is_known_filter`: the
     registry (`unicode_v1`, `whitespace_v1`, `cjk_bigram_v1`, `lowercase_v1`,
     `nfkc_v1`, `strip_marks_v1`, `ascii_fold_v1`, `ar_normalize_v1`,

@@ -45,7 +45,7 @@
         "text": "usual initial dose"
       }
     },
-    "result_sha256": "290f8f0366fe1c8d4bec11d868be32e6730398d224300589f65432fe13fee68c",
+    "result_sha256": "867e16c032860c5627a59f9b07a52c2cc15782810fcc0e00534901b07e2494f6",
     "tx": 10,
     "used_bytes": 382
   },
@@ -101,7 +101,7 @@
         "text": "INR dosing warfarin"
       }
     },
-    "result_sha256": "26460f1660a6fd7af6e27427fcaff83d05d488a9d61096bdf43af4644e10d0f8",
+    "result_sha256": "23b186772fe401195aa11f9411a49d4e2943e864563b200006f1d168885cc005",
     "tx": 10,
     "used_bytes": 408
   },
@@ -157,24 +157,10 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
-          "2023-05-01",
-          null
-        ],
-        "final": 66992497,
-        "reasons": [],
-        "treatment": [],
-        "uri": "/us/fda/comm/2023-1",
-        "variant": "en",
-        "version_id": 13
-      },
-      {
-        "asserted_at": null,
-        "closure": [],
-        "effective": [
           "2020-01-01",
           null
         ],
-        "final": 66674084,
+        "final": 67773666,
         "reasons": [
           "negative_treatment"
         ],
@@ -192,10 +178,24 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
+          "2023-05-01",
+          null
+        ],
+        "final": 66992497,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/us/fda/comm/2023-1",
+        "variant": "en",
+        "version_id": 13
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
           "2006-10-01",
           null
         ],
-        "final": 66161283,
+        "final": 65245902,
         "reasons": [],
         "treatment": [],
         "uri": "/ix/warfarin-aspirin",
@@ -234,10 +234,24 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
+          "1990-01-01",
+          null
+        ],
+        "final": 63161283,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/trial/NCT00000001",
+        "variant": "en",
+        "version_id": 4
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
           "1995-01-01",
           null
         ],
-        "final": 63273666,
+        "final": 62174084,
         "reasons": [
           "negative_treatment"
         ],
@@ -250,20 +264,6 @@
         "uri": "/trial/NCT00000002",
         "variant": "en",
         "version_id": 5
-      },
-      {
-        "asserted_at": null,
-        "closure": [],
-        "effective": [
-          "1990-01-01",
-          null
-        ],
-        "final": 62245902,
-        "reasons": [],
-        "treatment": [],
-        "uri": "/trial/NCT00000001",
-        "variant": "en",
-        "version_id": 4
       }
     ],
     "labels": [
@@ -285,7 +285,7 @@
         "top_k": 10
       }
     },
-    "result_sha256": "f85d9791fe35f9239d1b96b75a354df9ebc4cec4109c0dc83a3b39f4e31d761e",
+    "result_sha256": "bb997292d25d26ac30bcd7dfbb28b337f96ac3172b083d70acf1dc54106f04f5",
     "tx": 10,
     "used_bytes": 1191
   },
@@ -418,7 +418,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "c04da67f90f5ff0389cac5cf3fa68e200a774b5110f86a15bc131eed0aba1983",
+    "result_sha256": "6d14dcfcd5be7e4e2e6070e8531a64365540040a442d9f5bd007827444bfe0c7",
     "tx": 10,
     "used_bytes": 706
   },
@@ -479,7 +479,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "af76e767b186629217783f1ee325da6d93f65559148b5c4aac5bcd1faacc49f1",
+    "result_sha256": "a6f30b8f8dc9f6b6024cd9d5a39cba724ec6feb4430b7dd61549ee5e30249d85",
     "tx": 10,
     "used_bytes": 215
   },
@@ -1456,7 +1456,7 @@
         }
       }
     },
-    "result_sha256": "fb64cd7f40145336235d6af40b127efa79232fa3b08f3a7941e7f1759a1b6b4d",
+    "result_sha256": "bfe75351e1c80c7b268d9daa84565240aebaf58e8d513662ce9ec3b8d7e52bc4",
     "tx": 10,
     "used_bytes": 1314
   },
@@ -1498,24 +1498,10 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
-          "2023-05-01",
-          null
-        ],
-        "final": 67856675,
-        "reasons": [],
-        "treatment": [],
-        "uri": "/us/fda/comm/2023-1",
-        "variant": "en",
-        "version_id": 13
-      },
-      {
-        "asserted_at": null,
-        "closure": [],
-        "effective": [
           "2020-01-01",
           null
         ],
-        "final": 67773666,
+        "final": 68909299,
         "reasons": [
           "negative_treatment"
         ],
@@ -1533,10 +1519,24 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
+          "2023-05-01",
+          null
+        ],
+        "final": 67856675,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/us/fda/comm/2023-1",
+        "variant": "en",
+        "version_id": 13
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
           "2006-10-01",
           null
         ],
-        "final": 67103989,
+        "final": 66161283,
         "reasons": [],
         "treatment": [],
         "uri": "/ix/warfarin-aspirin",
@@ -1575,10 +1575,24 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
+          "1990-01-01",
+          null
+        ],
+        "final": 64103989,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/trial/NCT00000001",
+        "variant": "en",
+        "version_id": 4
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
           "1995-01-01",
           null
         ],
-        "final": 64409299,
+        "final": 63273666,
         "reasons": [
           "negative_treatment"
         ],
@@ -1591,20 +1605,6 @@
         "uri": "/trial/NCT00000002",
         "variant": "en",
         "version_id": 5
-      },
-      {
-        "asserted_at": null,
-        "closure": [],
-        "effective": [
-          "1990-01-01",
-          null
-        ],
-        "final": 63161283,
-        "reasons": [],
-        "treatment": [],
-        "uri": "/trial/NCT00000001",
-        "variant": "en",
-        "version_id": 4
       },
       {
         "asserted_at": null,
@@ -1641,7 +1641,7 @@
         "top_k": 10
       }
     },
-    "result_sha256": "32989daea064022f99a394d09202ee26d51dad6353071229e113fb171fa4e8f2",
+    "result_sha256": "a0ff20b392a4c07ca3d12e9527758491a99ea0f0b5fde019ba7982dfc032cad7",
     "tx": 10,
     "used_bytes": 1266
   },
@@ -1687,7 +1687,7 @@
         "text": "NCT00000002 catheter"
       }
     },
-    "result_sha256": "4c61a1c658a2d4c722bceda087fd77b6a1f9573ad2cf2c7e22ab6f650cd32438",
+    "result_sha256": "400777730700ea223dad4680daa13728384b9e494af2cfb275c9d9a34ea5f47c",
     "tx": 10,
     "used_bytes": 135
   },
@@ -2543,7 +2543,7 @@
         "vector_mode": "exact"
       }
     },
-    "result_sha256": "a41562c9912b6db99f48952e7169ff75c614a5998c1ccef3932faf58b94f6610",
+    "result_sha256": "0a8dda1a30737081015c28765e6f1f930cc0413c91448689d298652b3b9afc8f",
     "tx": 10,
     "used_bytes": 491
   },
@@ -2600,7 +2600,7 @@
         "text": "dosing genotype"
       }
     },
-    "result_sha256": "526e75eaab2379278793ed03aff69bc277cf4c73177a17b11d5cde515645e50b",
+    "result_sha256": "a37a80572262748bec68efcbb81962f612f63b78ae6fc4b6e0fc6c891a9a0c35",
     "tx": 10,
     "used_bytes": 408
   },
@@ -2776,7 +2776,7 @@
         "text": "harassment claim settlement employer"
       }
     },
-    "result_sha256": "c4016d651c044e4c7a545e5e061527252aef433cc8d4732d9dc8aecf4739f57c",
+    "result_sha256": "7690a645d76141e93de60ae3acedd17b41246bb7affae8cf6441da402e805819",
     "tx": 12,
     "used_bytes": 1634
   },
@@ -2954,7 +2954,7 @@
         "text": "harassment claim settlement employer"
       }
     },
-    "result_sha256": "7932831ef19f428d0343b529c6d646a86010e8ea46280f80af06521a2a2ac9b6",
+    "result_sha256": "8488258370ead2a24568b057bbb3e9e7e1f7c694226ae32fcf41d1217807c7cb",
     "tx": 12,
     "used_bytes": 1560
   },
@@ -3013,7 +3013,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "16ed3b166bd3eb96b3a4716341a6da4fcd34a2643ed19cd5c5ecfcf94acd4494",
+    "result_sha256": "455f0068258ffad48665463a414f68c352d2022fafd480479cb162b931b61a1b",
     "tx": 12,
     "used_bytes": 399
   },
@@ -3036,6 +3036,34 @@
         "uri": "/sa/labor-law/art-3",
         "variant": "ar",
         "version_id": 19
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
+          "2005-09-27",
+          null
+        ],
+        "final": 71273666,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/sa/labor-law/art-3",
+        "variant": "en",
+        "version_id": 20
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
+          "1972-03-24",
+          null
+        ],
+        "final": 71174084,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/us/usc/42/2000e-5",
+        "variant": "en",
+        "version_id": 4
       }
     ],
     "labels": [],
@@ -3056,9 +3084,9 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "6560d5c42aa4f419859d88e835ca1a7feaeb84aca8184c1d9ff963e85b90c70a",
+    "result_sha256": "58f69e4e3b6aa0f58a1b8e761477259b34ef44f91a716fc7907041c10d537de7",
     "tx": 12,
-    "used_bytes": 322
+    "used_bytes": 1072
   },
   "legal.as_of_after_amendment": {
     "assertion_cutoff": null,
@@ -3114,7 +3142,7 @@
         "text": "disparate impact unlawful employment practice"
       }
     },
-    "result_sha256": "e0e1faea02c04a07ae8102f476442b6cf3dafb4ced204d6d6b6db6d055e0c8f4",
+    "result_sha256": "b31678439647312d159b55dd17327a4e9eee0230f573ee92c0e1c59ea7303b9b",
     "tx": 12,
     "used_bytes": 1181
   },
@@ -3164,7 +3192,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "5c469a68d947c801dd585e60cb16455a01d44af71257fd52c800eef9f873f9f7",
+    "result_sha256": "775384d3c339723617ebb59a80748be9f5d0d64dadca91798f532ce76a0e7c0e",
     "tx": 12,
     "used_bytes": 445
   },
@@ -3212,7 +3240,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "88101770e0984db93c5215097f00fe629fb94eeb0e3aaf5c6fd733b1473e2515",
+    "result_sha256": "986c34568be67cd5fc656f25edf07798d460f167633f944bf9651fdf8af19a70",
     "tx": 12,
     "used_bytes": 341
   },
@@ -3270,7 +3298,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "3ec399a7b4227e910178bd803c3ebe2fcab5da619a74ba19bf0140b0549f424d",
+    "result_sha256": "f51421b5e7941f6c032d887feaa2f9fcb21866252a0fe8fb943078c340d0f662",
     "tx": 12,
     "used_bytes": 160
   },
@@ -3330,7 +3358,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "554a50ea1b9ebf9f604b1e222700e10577b0243810766bb4be56107dbe30d42f",
+    "result_sha256": "951132d2c6ba166ae6fba750c97f52177d84308b4f893153dc395052468e9f34",
     "tx": 12,
     "used_bytes": 1181
   },
@@ -3382,7 +3410,7 @@
         "text": "unlawful employment practice"
       }
     },
-    "result_sha256": "22356319ab885d8eddb4d75d9e55e4f5cb70cab2ea4a504273b2b268165f0ba2",
+    "result_sha256": "dc6dae1c92213375a45da26723d2606ca18e64737f6f2dac5515de54ebcb3b87",
     "tx": 12,
     "used_bytes": 462
   },
@@ -3532,7 +3560,7 @@
         "text": "harassment claim employer exemption"
       }
     },
-    "result_sha256": "aeb5ac2240bb776d3b1ee7478631a1f1ba730199d558010a7995d27985722692",
+    "result_sha256": "ae5fdc4b3f753a8a3f393e6e86e24d0159f4bd0c7007637c2c78f6ef8c2f1400",
     "tx": 12,
     "used_bytes": 1282
   },
@@ -3621,7 +3649,7 @@
         "text": "harassment employer"
       }
     },
-    "result_sha256": "678e9f6530c7d77f05d232e96f06e255b3539268f45b5b75d657895af2671daa",
+    "result_sha256": "d16be1ef2a56340e0409ec8637bbd1e75e2dc2dbaefee666776bef9eb7c22c3b",
     "tx": 12,
     "used_bytes": 550
   },
@@ -3664,7 +3692,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "9bc7e37f1f0d0ea5ed73456bd39c73ab5fab730878301856f75bd07c66df5b06",
+    "result_sha256": "47254f9a9b5956d53b155d94626c3a9493494b1cb9cb5cdd5d582499b7fa357e",
     "tx": 12,
     "used_bytes": 228
   },
@@ -3760,7 +3788,7 @@
           "1986-06-19",
           null
         ],
-        "final": 130166581,
+        "final": 131030759,
         "reasons": [],
         "treatment": [],
         "uri": "/us/scotus/1986/meritor",
@@ -4878,7 +4906,7 @@
         }
       }
     },
-    "result_sha256": "709e724822b445cb0c04b620cb4059f94202004ec1c6d4b7fbb7c9d112a6280f",
+    "result_sha256": "1adfd8b629bb97b49915b3f51e65375102fd2e6cbabda6f0ee363b6edb6b67b5",
     "tx": 12,
     "used_bytes": 3848
   },
@@ -4920,24 +4948,10 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
-          "1991-11-21",
-          null
-        ],
-        "final": 71174084,
-        "reasons": [],
-        "treatment": [],
-        "uri": "/us/usc/42/2000e-2",
-        "variant": "en",
-        "version_id": 22
-      },
-      {
-        "asserted_at": null,
-        "closure": [],
-        "effective": [
           "2008-05-27",
           null
         ],
-        "final": 69108864,
+        "final": 70174084,
         "reasons": [],
         "treatment": [],
         "uri": "/fr/code-du-travail/L1132-1",
@@ -4948,15 +4962,29 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
-          "1980-11-10",
+          "1991-11-21",
           null
         ],
-        "final": 68076419,
+        "final": 70108864,
         "reasons": [],
         "treatment": [],
-        "uri": "/us/cfr/29/1604-11",
+        "uri": "/us/usc/42/2000e-2",
         "variant": "en",
-        "version_id": 9
+        "version_id": 22
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
+          "1965-07-02",
+          null
+        ],
+        "final": 69076419,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/us/usc/42/2000e",
+        "variant": "en",
+        "version_id": 2
       },
       {
         "asserted_at": null,
@@ -4976,15 +5004,15 @@
         "asserted_at": null,
         "closure": [],
         "effective": [
-          "1965-07-02",
+          "1980-11-10",
           null
         ],
-        "final": 67103989,
+        "final": 66103989,
         "reasons": [],
         "treatment": [],
-        "uri": "/us/usc/42/2000e",
+        "uri": "/us/cfr/29/1604-11",
         "variant": "en",
-        "version_id": 2
+        "version_id": 9
       },
       {
         "asserted_at": "2024-12-01",
@@ -5043,7 +5071,7 @@
         "text": "42 U.S.C. § 2000e-2(a)"
       }
     },
-    "result_sha256": "db88be7d04acd57ecbcf017d98baccd8058cad8800cbc70bd3e65ddf5384f726",
+    "result_sha256": "50bc24c13467ca17c5bebbb8b4bd1961761140db7e3fc877a8c84459889ba1f8",
     "tx": 12,
     "used_bytes": 1957
   },
@@ -5097,7 +5125,7 @@
         "text": "harassment unlawful employment practice"
       }
     },
-    "result_sha256": "eda4f26b85397fbdfd0201b929c2080e321c1ea5a4019c0d960e6d9da81a5083",
+    "result_sha256": "3ff2353e015de5517b8bdecdd0989334473e513ee2474e8bd1fc8e5acbd85257",
     "tx": 12,
     "used_bytes": 353
   },
@@ -5144,7 +5172,7 @@
         "passages_per_version": 3
       }
     },
-    "result_sha256": "d3597e96a29a01d2bd6e9b5f16995a304ab04222b134c260b47f6aaccadb4617",
+    "result_sha256": "ec440f15c02e17c94c8ffcd51dbb78d65365cfa2ebec92e5de8d9782013143ab",
     "tx": 12,
     "used_bytes": 2100
   },
@@ -5201,7 +5229,7 @@
       },
       "tx": 4
     },
-    "result_sha256": "d01539658749fa667c03a6cb6d429acd0de715d1c8be4d80363dca9e11720bfa",
+    "result_sha256": "b48a6a4e6467d28f634cea648f5f5749fbb79a503845d75b36c981c590d896d4",
     "tx": 4,
     "used_bytes": 970
   },
@@ -5224,6 +5252,20 @@
         "uri": "/us/usc/42/2000e-2",
         "variant": "en",
         "version_id": 7
+      },
+      {
+        "asserted_at": null,
+        "closure": [],
+        "effective": [
+          "1991-11-21",
+          null
+        ],
+        "final": 72273666,
+        "reasons": [],
+        "treatment": [],
+        "uri": "/us/usc/42/2000e-2",
+        "variant": "en",
+        "version_id": 22
       }
     ],
     "labels": [],
@@ -5248,9 +5290,9 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "e1a135aecf0801c7cc395c6878dafcc68bcef3a8a36a0b12a1357421de38a125",
+    "result_sha256": "97b35d7e4f2c0e91a2036d1fbc63d9a86393d606c6bdf9bc0ffc3df33906733b",
     "tx": 12,
-    "used_bytes": 31
+    "used_bytes": 161
   },
   "legal.tritemporal.amendment_cutoff": {
     "assertion_cutoff": "2024-05-01",
@@ -5294,7 +5336,7 @@
         "text": "whistleblower reprisal irregularity"
       }
     },
-    "result_sha256": "c02cb7206990a9434261fe85c916b2d64dbf2f5efd0e7a28cf0d2476bbe80940",
+    "result_sha256": "a0ce3a5ebf78f6a875b8c2d07e0c69c38a71b282fa72e54a141b11bbb4055e92",
     "tx": 12,
     "used_bytes": 83
   },
@@ -5339,7 +5381,7 @@
         "text": "whistleblower reprisal irregularity"
       }
     },
-    "result_sha256": "7ee8347e74d526a7392ba091b46c4b7fb45bb368c7e175d8bdeeb3b21d8439ae",
+    "result_sha256": "e01cb9bbd2c5e33cf787d2072b2ca61ab96ed62a21025bc3619fb3985512a2ad",
     "tx": 12,
     "used_bytes": 137
   },
@@ -5384,7 +5426,7 @@
         "text": "whistleblower reprisal irregularity"
       }
     },
-    "result_sha256": "6b39e2bb9d03f59ec250c201cff7513eaa4cdff56d073eea6f75c2217a4a36a2",
+    "result_sha256": "78eade015cee98c2682abb80d978c5bbdb69e81f6f79cf234cbcace22b9f0eff",
     "tx": 12,
     "used_bytes": 83
   },
@@ -5414,7 +5456,7 @@
         "text": "arbitration clause memorandum"
       }
     },
-    "result_sha256": "f757a6ea6b51b0ab052a05d4c355cd65e2a242f999c2bcff7cd9890a5df1a444",
+    "result_sha256": "e1088c46140c5affe96c64d643b53f33fbbe008a37f4741859378c164ca3578c",
     "tx": 12,
     "used_bytes": 0
   },
@@ -5461,7 +5503,7 @@
         "text": "arbitration clause memorandum"
       }
     },
-    "result_sha256": "8c438886217f89ceb4e6ac96c5c096630fa380b22c0766e6cdbf50a3fc83d70e",
+    "result_sha256": "b3a5093c9b62563dcdcfe73789948e006320f43d2da784f05e503a1d9d04567c",
     "tx": 12,
     "used_bytes": 107
   },
@@ -5506,7 +5548,7 @@
         "text": "telework accommodation circular"
       }
     },
-    "result_sha256": "7029d418cdbf41a8b5ac60eacfb74df349742d4c603f1056bdc918691b90fa24",
+    "result_sha256": "4f0b7226079321e845f5be3613f1ed388682abaa5512ec3976ef05090436f15a",
     "tx": 12,
     "used_bytes": 75
   },
@@ -5536,7 +5578,7 @@
         "text": "telework accommodation circular"
       }
     },
-    "result_sha256": "4d016904afa569fd185bc806e294c9f220217870705b6737c224cb691b91a787",
+    "result_sha256": "2e561ded06058a8eda58e743bf2de6ad6de334a434c02a87e5db5534bac8607e",
     "tx": 12,
     "used_bytes": 0
   },
@@ -5581,7 +5623,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "1ebc9ee943711774e0d3429bd1042da22d09d0b31b746d4db42b02e5134da716",
+    "result_sha256": "2a13397cd2e20dde8b248cbf6b76771009a49c7e803673ca626fa7fca79246d8",
     "tx": 12,
     "used_bytes": 171
   },
@@ -5633,7 +5675,7 @@
         "text": "hostile environment harassment"
       }
     },
-    "result_sha256": "350500a8c6ce019c6c5d19a51187003012cf765cebbe117caa6e01e67cf682ae",
+    "result_sha256": "9e17b9598763d4ac76226458fb9d941611ba93c7c17661e6ce7fce936527ff9d",
     "tx": 12,
     "used_bytes": 183
   },
@@ -5698,7 +5740,7 @@
         "text": "employer harassment unlawful employment practice"
       }
     },
-    "result_sha256": "ed96887da4a7e330a40003b89f562e743ef9105cec166b547a0d3ef3e37c3c44",
+    "result_sha256": "103d609c0c6c9b1039887c4a10823a6528644e6379315b16478760e15a1572a0",
     "tx": 12,
     "used_bytes": 356
   },
@@ -5742,7 +5784,7 @@
         "text": "discrimination recruitment sex origin"
       }
     },
-    "result_sha256": "fc9a5c411b420bf1402b1f96d6ade5a56e4975df87e896b6f94a11c9724206fe",
+    "result_sha256": "938938ae89539c5b2c986814e0fceaa4a359a0553af9be0e442917f9eadc5d12",
     "tx": 12,
     "used_bytes": 189
   },
@@ -5803,7 +5845,7 @@
         "collapse_variants": false
       }
     },
-    "result_sha256": "9de26a7400b41538963097f0543037168da3dcc48ddc10b16c466dd3f040250b",
+    "result_sha256": "76c07404e6293aa17485cfbc7035cd149a4dc36b51252cfc095a3ebd13495368",
     "tx": 12,
     "used_bytes": 417
   },
@@ -6935,7 +6977,7 @@
         "top_k": 5
       }
     },
-    "result_sha256": "72e844beb705d235b1bb4b5c52756e300687ba5eb49e587309d73fcc3da65b2c",
+    "result_sha256": "a32b7374f008556801de409708a600f92832d688c60dd46534ada6edb219b21b",
     "tx": 12,
     "used_bytes": 2829
   },
@@ -8061,7 +8103,7 @@
         "vector_mode": "exact"
       }
     },
-    "result_sha256": "d8fbecdb7db24e50f15b3f38dc11438920e5d07150d8c524d16f8c9ee71e2c96",
+    "result_sha256": "4862208de10852ac5d4eb859893e9f48046d9aa5bb34ea4c45be1af4cf33b9ff",
     "tx": 12,
     "used_bytes": 853
   },
@@ -8098,7 +8140,7 @@
         "text": "harassment unlawful employment practice"
       }
     },
-    "result_sha256": "3e1e829aa9c14517dcb329053d38704c14a476fb54b31b96dd563817513d5511",
+    "result_sha256": "f0535416f33c64bdbfd75c2cb07b8e03eb06e8f397ea59b6cd960b29890af614",
     "tx": 12,
     "used_bytes": 130
   }

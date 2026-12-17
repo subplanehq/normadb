@@ -2,7 +2,10 @@
 
 The NormaDB server binary: the `/v1` HTTP API, authentication, Prometheus
 metrics, background maintenance, and the offline maintenance subcommands
-(`init`, `verify`, `check`, `compact`, `gc`).
+(`init`, `verify`, `check`, `compact`, `gc`). Background maintenance detects
+stale derived sidecars from their headers and rebuilds them at the next
+layout epoch; `verify` reports stale sidecars as `stale` and never repairs
+them.
 
 ## Entry points
 

@@ -62,9 +62,13 @@ impl NrmxSections {
     ///
     /// # Errors
     ///
+    /// `unavailable` when the layout is a known stale kind version;
     /// `invalid_request` when a name is not in the layout or given twice;
     /// `corrupt` when a buffer fails its length or CRC32C check.
     pub fn new(layout: NrmxLayout, resident: Vec<(String, Bytes)>) -> Result<Self> {
+        if let Some(stale) = layout.header.stale() {
+            return Err(stale.error());
+        }
         let mut slots: Vec<Option<Bytes>> = vec![None; layout.sections.len()];
         for (name, bytes) in resident {
             let i = layout

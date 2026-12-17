@@ -9,7 +9,8 @@
 //!
 //! * [`compaction`]: the compaction policy (spec 07 §2.1) and procedure
 //!   (§2.2, §2.3);
-//! * [`pack_migration`]: atomic layout-epoch pack changes (spec 05 §11);
+//! * [`pack_migration`]: atomic layout-epoch pack changes (spec 05 §11) and
+//!   stale derived sidecar rebuilds;
 //! * [`leases`]: reader leases (spec 07 §3.1);
 //! * [`pins`]: commit pins (spec 07 §3.2);
 //! * [`gc`]: liveness, two-phase garbage collection and physical erasure
@@ -45,7 +46,7 @@ pub use gc::{
     MultipartGcReport,
 };
 pub use leases::{list_active_leases, LeaseGuard, LeaseManager};
-pub use pack_migration::apply_pack_change;
+pub use pack_migration::{apply_pack_change, rebuild_stale_sidecars, stale_sidecar_segments};
 pub use pins::{create_pin, delete_pin, get_pin, list_active_pins, list_pins};
 pub use scrub::{scrub_erasure_traces, ScrubReport};
 pub use verify::{verify, CheckResult, VerifyCheck, VerifyIssue, VerifyReport};
@@ -121,6 +122,8 @@ mod send_tests {
         assert_send(run_wal_flush(committer, now));
         assert_send(plan_wal_flush(store, now));
         assert_send(apply_pack_change(committer, pack));
+        assert_send(rebuild_stale_sidecars(committer));
+        assert_send(stale_sidecar_segments(store, manifest));
         assert_send(compute_liveness(store, now));
         assert_send(gc_plan(store, now));
         assert_send(gc_sweep(store, now, false));

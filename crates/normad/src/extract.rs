@@ -45,10 +45,16 @@ pub struct DbCtx {
 }
 
 impl DbCtx {
-    /// Wraps an error with the commit last observed for the database.
+    /// Wraps an error with the commit last observed for the database, and
+    /// queues the database for background maintenance when the error says a
+    /// stale derived sidecar needs rebuilding.
     #[must_use]
     pub fn err(&self, e: impl Into<ApiError>) -> ApiError {
-        e.into().with_tx(self.db.last_tx())
+        let e = e.into();
+        if normadb_sidecar::is_stale_sidecar(&e.error) {
+            self.db.note_stale_sidecar();
+        }
+        e.with_tx(self.db.last_tx())
     }
 }
 

@@ -5,13 +5,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::build::snapshot::MentionEntry;
-use crate::build::{AssignedIds, CompactSnapshot, SegmentData, SnapshotView};
+use crate::build::{AssignedIds, SegmentData, SnapshotView};
 use normadb_canonical::{
     EdgeStateRow, ErasureRow, MentionStateRow, NodeStateRow, ReviewRow, VersionStateRow,
     WithdrawalRow,
 };
-use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
-use normadb_store::{LexicalFieldStats, Manifest, PackRef, SegmentEntry};
+use normadb_pack::DomainPack;
+use normadb_store::{LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{
     BatchId, CommitKind, DbSettings, ErrorCode, ErrorDetail, Identity, Lifecycle, NormaError,
     Permission, Result, ReviewId, SegmentId, Sha256, TargetType, Tx,
@@ -21,7 +21,7 @@ use serde_json::json;
 
 use crate::commit::changelog::ChangeEntry;
 use crate::commit::committer::{CommitOutcome, Committer, FactCommit, MainSegment};
-use crate::commit::context::{edge_alive, node_kind, policy_of, version_alive};
+use crate::commit::context::{edge_alive, node_kind, version_alive};
 use crate::commit::patches::materialize_patches;
 use crate::commit::reviews::{evaluate, ReviewSubject};
 use crate::commit::validate::ValidationMode;
@@ -814,113 +814,6 @@ impl Committer {
             triggered: 0,
             segments: r.segments,
         })
-    }
-
-    /// Changes the Domain Pack (spec 05 §11). A forbidden change is
-    /// `pack_change_forbidden`. An online change commits the new pack
-    /// reference. A layout change needs `rebuilt_segments`, one entry per
-    /// live segment with its index sidecars rebuilt for the new pack at
-    /// `layout_epoch + 1`; the commit swaps them in, replaces the lexical
-    /// statistics (if given) and rewrites every state patch for the new
-    /// layout epoch.
-    ///
-    /// # Errors
-    ///
-    /// `pack_change_forbidden` for a forbidden change, `invalid_request`
-    /// when the rebuilt segments are missing, superfluous or do not cover
-    /// exactly the live segments, `not_committer` when fenced out, and store
-    /// errors.
-    pub async fn commit_pack_change(
-        &self,
-        new_pack: &DomainPack,
-        rebuilt_segments: Option<Vec<SegmentEntry>>,
-        new_lexical_stats: Option<BTreeMap<String, LexicalFieldStats>>,
-    ) -> Result<(Manifest, Sha256)> {
-        let mut st = self.lock().await;
-        let (head, sha) = self.load_head(&mut st).await?;
-        if !head.wal.is_empty() {
-            return Err(crate::commit::wal_commit::wal_flush_required(format!(
-                "the write-ahead log holds {} entries; flush it before changing the pack",
-                head.wal.len()
-            )));
-        }
-        let store = &**self.store();
-        let old = store.read_pack(&head.pack).await?;
-        let class = classify_pack_change(&old, new_pack)?;
-        let path = store.write_pack_if_absent(new_pack).await?;
-        let mut m = self.successor(&head, sha, CommitKind::Pack)?;
-        m.pack = PackRef {
-            id: new_pack.id().to_owned(),
-            version: new_pack.version().to_owned(),
-            sha256: new_pack.hash(),
-            path,
-        };
-        if let PackChangeResult::Layout { .. } = class {
-            let rebuilt = rebuilt_segments.ok_or_else(|| {
-                NormaError::invalid_request("a layout pack change needs rebuilt segments")
-            })?;
-            let mut by_id: BTreeMap<SegmentId, SegmentEntry> =
-                rebuilt.into_iter().map(|e| (e.id, e)).collect();
-            let live: BTreeSet<SegmentId> = head.segments.iter().map(|s| s.id).collect();
-            if by_id.len() != live.len() || !live.iter().all(|id| by_id.contains_key(id)) {
-                return Err(NormaError::invalid_request(
-                    "rebuilt segments must cover exactly the live segments",
-                ));
-            }
-            m.layout_epoch = head
-                .layout_epoch
-                .checked_next()
-                .ok_or_else(|| NormaError::invalid_request("layout epoch overflow"))?;
-            let mut segments = Vec::with_capacity(head.segments.len());
-            for s in &head.segments {
-                let rebuilt = by_id.remove(&s.id).ok_or_else(|| {
-                    NormaError::invalid_request(
-                        "rebuilt segments must cover exactly the live segments",
-                    )
-                })?;
-                let mut e = s.clone();
-                e.index = rebuilt.index;
-                e.zone = rebuilt.zone;
-                segments.push(e);
-            }
-            let affected: BTreeSet<SegmentId> = head
-                .segments
-                .iter()
-                .filter(|s| s.patch.is_some())
-                .map(|s| s.id)
-                .collect();
-            if !affected.is_empty() {
-                let head_snap = self.head_snapshot(&mut st, &head, sha).await?;
-                let mut post = CompactSnapshot::clone(&head_snap);
-                drop(head_snap);
-                post.set_supersession_policy(policy_of(new_pack));
-                post.advance_as_of(m.tx)?;
-                materialize_patches(
-                    store,
-                    new_pack,
-                    m.layout_epoch,
-                    &post,
-                    &mut segments,
-                    &affected,
-                    m.tx,
-                )
-                .await?;
-            }
-            m.segments = segments;
-            if let Some(stats) = new_lexical_stats {
-                m.lexical_stats = stats;
-            }
-            m.summary
-                .extra
-                .insert("layout_change".to_owned(), json!(true));
-        } else if rebuilt_segments.is_some() {
-            return Err(NormaError::invalid_request(
-                "an online pack change takes no rebuilt segments",
-            ));
-        }
-        let sha = self.finish_commit(&mut st, &mut m, None).await?;
-        drop(st);
-        Ok((m, sha))
     }
 
     /// Replaces the database settings (spec 07 §1).

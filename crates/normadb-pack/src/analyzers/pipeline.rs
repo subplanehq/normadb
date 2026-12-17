@@ -101,36 +101,51 @@ impl CompiledAnalyzer {
     /// it returns [`ControlFlow::Break`]. Tokens are borrowed from `text`
     /// whenever no step changed them, so callers allocate only what they
     /// keep.
-    fn for_each_token<'t>(
-        &self,
-        text: &'t str,
-        mut emit: impl FnMut(Cow<'t, str>) -> ControlFlow<()>,
-    ) {
-        let mut keep = |t: Cow<'t, str>| {
-            if !t.is_empty() && t.len() <= MAX_TOKEN_BYTES {
-                emit(t)
-            } else {
-                ControlFlow::Continue(())
-            }
-        };
+    fn for_each_token(&self, text: &str, mut emit: impl FnMut(&str) -> ControlFlow<()>) {
         for seg in segment(&self.atomic, text) {
             match seg {
-                Segment::Atomic(token) => {
-                    if keep(token).is_break() {
+                Segment::Atomic { matched, token } => {
+                    if !token.is_empty()
+                        && token.len() <= MAX_TOKEN_BYTES
+                        && emit(token.as_ref()).is_break()
+                    {
+                        return;
+                    }
+                    if self
+                        .emit_filtered(matched, Some(token.as_ref()), &mut emit)
+                        .is_break()
+                    {
                         return;
                     }
                 }
                 Segment::Gap(gap) => {
-                    for raw in self.tokenizer.tokens(gap) {
-                        if let Some(t) = self.filter_chain(raw) {
-                            if keep(t).is_break() {
-                                return;
-                            }
-                        }
+                    if self.emit_filtered(gap, None, &mut emit).is_break() {
+                        return;
                     }
                 }
             }
         }
+    }
+
+    /// Tokenizes `text`, runs the filters over each token, and calls `emit`
+    /// with every kept token other than one equal to `skip`.
+    fn emit_filtered(
+        &self,
+        text: &str,
+        skip: Option<&str>,
+        emit: &mut impl FnMut(&str) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for raw in self.tokenizer.tokens(text) {
+            if let Some(t) = self.filter_chain(raw) {
+                if skip.is_some_and(|s| s == t.as_ref()) {
+                    continue;
+                }
+                if !t.is_empty() && t.len() <= MAX_TOKEN_BYTES && emit(t.as_ref()).is_break() {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Runs the filters over one token; `None` if a filter emptied it.
@@ -162,7 +177,7 @@ impl CompiledAnalyzer {
     pub fn analyze(&self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
         self.for_each_token(text, |t| {
-            out.push(t.into_owned());
+            out.push(t.to_owned());
             ControlFlow::Continue(())
         });
         out
@@ -174,8 +189,8 @@ impl CompiledAnalyzer {
     pub fn analyze_query_terms(&self, text: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         self.for_each_token(text, |t| {
-            if !out.iter().any(|o| *o == *t) {
-                out.push(t.into_owned());
+            if !out.iter().any(|o| o == t) {
+                out.push(t.to_owned());
             }
             if out.len() < MAX_QUERY_TERMS {
                 ControlFlow::Continue(())
@@ -196,10 +211,10 @@ impl CompiledAnalyzer {
         let mut tf: BTreeMap<String, u32> = BTreeMap::new();
         self.for_each_token(text, |t| {
             len = len.saturating_add(1);
-            if let Some(n) = tf.get_mut(t.as_ref()) {
+            if let Some(n) = tf.get_mut(t) {
                 *n = n.saturating_add(1);
             } else {
-                tf.insert(t.into_owned(), 1);
+                tf.insert(t.to_owned(), 1);
             }
             ControlFlow::Continue(())
         });

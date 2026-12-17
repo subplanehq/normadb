@@ -18,6 +18,7 @@ mod context;
 mod equivalence;
 mod group;
 mod idempotency;
+mod layout;
 mod overlay;
 mod patches;
 mod reviews;
@@ -178,6 +179,10 @@ mod send_assertions {
             "",
         )));
         drop(require_send(c.commit_pack_change(pack, None, None)));
+        drop(require_send(c.commit_sidecar_rebuild(
+            added.to_vec(),
+            Some(BTreeMap::new()),
+        )));
         drop(require_send(c.commit_settings(DbSettings::default())));
         drop(require_send(c.commit_compaction(
             Tx::MIN,

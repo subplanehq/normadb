@@ -7,8 +7,8 @@ use normadb_types::Result;
 use crate::le::{corrupt, invalid, rd_u16, rd_u32, rd_u64, to_u64, u64_to_usize};
 
 use super::types::{
-    accepted_kind_versions, align_up, checked_align_up, encode_name, ContainerParams, NrmxHeader,
-    SectionEntry, SidecarKind, ALIGN, CONTAINER_VERSION, HEADER_LEN, MAGIC, SECTION_ENTRY_LEN,
+    align_up, checked_align_up, encode_name, ContainerParams, NrmxHeader, SectionEntry,
+    SidecarKind, ALIGN, CONTAINER_VERSION, HEADER_LEN, MAGIC, SECTION_ENTRY_LEN,
 };
 
 /// A validated header and section table, parsed without the sections.
@@ -25,6 +25,10 @@ impl NrmxLayout {
     pub const HEADER_LEN: usize = HEADER_LEN;
 
     /// Parses just the 64-byte header (first step of a range read).
+    ///
+    /// A current or known stale kind version is recognized and recorded in
+    /// [`NrmxHeader::version_state`]; readers reject a stale container with a
+    /// distinct `unavailable` error.
     ///
     /// # Errors
     ///
@@ -43,10 +47,10 @@ impl NrmxLayout {
             return Err(corrupt(format!("unsupported container version {version}")));
         }
         let kind = SidecarKind::from_code(rd_u16(bytes, 6))?;
-        let kv = rd_u32(bytes, 8);
-        if !accepted_kind_versions(kind).contains(&kv) {
+        let kind_version = rd_u32(bytes, 8);
+        if kind.classify_kind_version(kind_version).is_none() {
             return Err(corrupt(format!(
-                "unsupported kind version {kv} for a {kind:?} sidecar"
+                "unsupported kind version {kind_version} for a {kind:?} sidecar"
             )));
         }
         if rd_u32(bytes, 28) != 0 {
@@ -55,6 +59,7 @@ impl NrmxLayout {
         let pack_sha256 = bytes.last_chunk::<32>().copied().unwrap_or_default();
         Ok(NrmxHeader {
             kind,
+            kind_version,
             params: ContainerParams {
                 layout_epoch: rd_u32(bytes, 12),
                 segment_id: rd_u64(bytes, 16),
@@ -74,7 +79,9 @@ impl NrmxLayout {
     }
 
     /// Parses and validates the header and section table from a prefix of
-    /// the file at least [`Self::prefix_len`] bytes long.
+    /// the file at least [`Self::prefix_len`] bytes long. A known stale kind
+    /// version is parsed structurally and recorded in the header; readers
+    /// reject it with a stale error.
     ///
     /// # Errors
     ///
@@ -209,9 +216,14 @@ impl NrmxReader {
     /// Validates a whole file: header, table, canonical placement, zero
     /// padding, file length and every section's CRC32C.
     ///
+    /// A known older kind version is a stale container: after the structure
+    /// validates, `open` reports it as `unavailable` with rule
+    /// [`crate::container::STALE_SIDECAR_RULE`], never as corruption.
+    ///
     /// # Errors
     ///
-    /// `corrupt` when any of those checks fails.
+    /// `corrupt` when any structural or CRC check fails; `unavailable` when
+    /// the container is a known stale kind version (`is_stale_sidecar`).
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         let bytes: Bytes = bytes.into();
         let layout = NrmxLayout::parse(&bytes)?;
@@ -255,6 +267,9 @@ impl NrmxReader {
             }
             sections.push(s);
         }
+        if let Some(stale) = layout.header.stale() {
+            return Err(stale.error());
+        }
         Ok(Self { layout, sections })
     }
 
@@ -264,7 +279,8 @@ impl NrmxReader {
     /// # Errors
     ///
     /// `invalid_request` when the number of buffers does not match the
-    /// layout; `corrupt` when a buffer fails [`NrmxLayout::verify_section`].
+    /// layout; `corrupt` when a buffer fails [`NrmxLayout::verify_section`];
+    /// `unavailable` when the layout is a known stale kind version.
     pub fn from_sections(layout: NrmxLayout, sections: Vec<Bytes>) -> Result<Self> {
         if sections.len() != layout.sections.len() {
             return Err(invalid(format!(
@@ -275,6 +291,9 @@ impl NrmxReader {
         }
         for (e, s) in layout.sections.iter().zip(&sections) {
             layout.verify_section(e.name_str(), s)?;
+        }
+        if let Some(stale) = layout.header.stale() {
+            return Err(stale.error());
         }
         Ok(Self { layout, sections })
     }

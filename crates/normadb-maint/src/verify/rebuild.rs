@@ -5,7 +5,9 @@
 //!   sidecar's `vast`, `eto`, `frag`, shadow directory and `meta`, the
 //!   `void` and `assertion/unknown` bitmaps, the 40-byte graph entries and
 //!   the hints `hast` section) and compared byte for byte with the recorded
-//!   hash and the stored bytes. The rebuilt zone map (`min_asserted_at`,
+//!   hash and the stored bytes. A stored sidecar at a known older kind
+//!   version is reported as a `stale` issue (needs a rebuild), never as a
+//!   hash mismatch. The rebuilt zone map (`min_asserted_at`,
 //!   `has_undated`, …) must equal the manifest's.
 //! * **State patches.** Every live patch is rebuilt with
 //!   [`normadb_write::commit::rebuild_segment_patch`] from the canonical rows at
@@ -45,6 +47,9 @@ use normadb_write::commit::{
 use super::{CheckResult, Issues, VerifyCheck};
 use crate::content::{load_segments_ordered, snapshot_of};
 use crate::fanout::{join_ordered, IO_CONCURRENCY};
+
+/// The most sidecar bytes a stale check reads: one header.
+const HEADER_LEN_U64: u64 = 64;
 
 /// The pack a segment's sidecars were built under, as named by the header
 /// of its first readable sidecar. Online pack changes keep sidecars built
@@ -530,34 +535,66 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
             .map(|(&name, &f)| {
                 let expected = rebuilt.get(name).copied();
                 async move {
-                    let msg = match expected {
-                        None => format!("sidecar {name:?} is not produced by a rebuild"),
-                        Some(h) if h != f.sha256 => format!(
-                            "rebuilt sidecar {name:?} has sha256 {h}, the manifest records {}",
-                            f.sha256
+                    let (rule, msg) = match expected {
+                        None => (
+                            "rebuild",
+                            format!("sidecar {name:?} is not produced by a rebuild"),
                         ),
+                        Some(h) if h != f.sha256 => {
+                            let stale = match store
+                                .client()
+                                .get_range(&f.path, 0..HEADER_LEN_U64)
+                                .await
+                            {
+                                Ok(bytes) => NrmxLayout::parse_header(&bytes)
+                                    .ok()
+                                    .and_then(|h| h.stale()),
+                                Err(_) => None,
+                            };
+                            match stale {
+                                Some(st) => (
+                                    "stale",
+                                    format!(
+                                        "sidecar {name:?} is stale at kind version {} (current kind version {}); needs a rebuild",
+                                        st.kind_version, st.current_version
+                                    ),
+                                ),
+                                None => (
+                                    "rebuild",
+                                    format!(
+                                        "rebuilt sidecar {name:?} has sha256 {h}, the manifest records {}",
+                                        f.sha256
+                                    ),
+                                ),
+                            }
+                        }
                         Some(h) => match store.client().get(&f.path).await {
                             Ok(bytes) => {
                                 let stored = Sha256::digest(&bytes);
                                 if stored == h {
                                     return None;
                                 }
-                                format!("stored sidecar {name:?} has sha256 {stored}, a rebuild yields {h}")
+                                (
+                                    "rebuild",
+                                    format!(
+                                        "stored sidecar {name:?} has sha256 {stored}, a rebuild yields {h}"
+                                    ),
+                                )
                             }
-                            Err(e) => e.message().to_owned(),
+                            Err(e) => ("rebuild", e.message().to_owned()),
                         },
                     };
-                    Some((f.path.clone(), msg))
+                    Some((rule, f.path.clone(), msg))
                 }
             })
             .collect();
         is.checked += u64::try_from(findings.len()).unwrap_or(u64::MAX);
-        for (path, msg) in join_ordered(findings, IO_CONCURRENCY)
+        for (rule, path, msg) in join_ordered(findings, IO_CONCURRENCY)
             .await
             .into_iter()
             .flatten()
         {
-            is.add("rebuild", path, msg);
+            is.add(rule, path, msg);
         }
     }
     check_patches(store, head, &mut packs, &mut is).await;

@@ -4,7 +4,7 @@
 //! |---|---|
 //! | `chain` | Every manifest `1..=head` exists, links to its predecessor's hash, and `committed_at`, `writer.epoch`, `layout_epoch` and the ID marks never decrease |
 //! | `files` | Every file the head names exists with the recorded size and SHA-256 |
-//! | `rebuild` | Every sidecar and every live state patch rebuilt from canonical data has the recorded hash; no segment lacks a patch it needs or holds a stale one (G-REBUILD) |
+//! | `rebuild` | Every sidecar and every live state patch rebuilt from canonical data has the recorded hash; no segment lacks a patch it needs or holds a stale one, and no sidecar is at a known older kind version (`stale`, needs rebuild) (G-REBUILD) |
 //! | `invariants` | Kernel invariants K1, K2, K4, K5, K8–K12, K14, K15 and every pack invariant hold over the whole current state |
 //! | `oracle` | Sampled read contexts `(D, A)` return the same eligible sets through `lookup`, and the same `omitted.undated_versions`, as a direct evaluation over the canonical tables (G-TIME, G-ACL) |
 //!

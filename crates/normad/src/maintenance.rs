@@ -110,7 +110,56 @@ fn skip_if_empty(e: impl Into<ApiError>) -> RunResult {
     }
 }
 
-/// One compaction pass over `db`: the database's policy plan, or every live
+/// Rebuilds stale derived sidecars of `db` (a known older lexical kind
+/// version) at the next layout epoch through the committer, flushing the
+/// write-ahead log first when needed. Detects staleness from sidecar
+/// headers alone, once per open handle and again after a read meets a
+/// stale sidecar (new segments are always written current); a database
+/// whose sidecars are current takes no committer and no commit.
+///
+/// # Errors
+///
+/// Store, rebuild and commit errors.
+pub async fn rebuild_stale_sidecars_once(db: &DbHandle) -> RunResult {
+    if !db.take_sidecar_check() {
+        return Ok(MaintenanceOutcome::Skipped);
+    }
+    let checked = check_and_rebuild_stale_sidecars(db).await;
+    if checked.is_err() {
+        db.note_stale_sidecar();
+    }
+    checked
+}
+
+async fn check_and_rebuild_stale_sidecars(db: &DbHandle) -> RunResult {
+    let (head, _) = match db.head().await {
+        Ok(h) => h,
+        Err(e) if is_empty_db(&e) => return Ok(MaintenanceOutcome::Skipped),
+        Err(e) => return Err(e),
+    };
+    if normadb_maint::stale_sidecar_segments(&db.store, &head)
+        .await?
+        .is_empty()
+    {
+        return Ok(MaintenanceOutcome::Skipped);
+    }
+    let committer = db.committer().await?;
+    if !head.wal.is_empty() {
+        db.flush_wal_now(&committer).await?;
+    }
+    let started = Instant::now();
+    let Some((m, sha)) = normadb_maint::rebuild_stale_sidecars(&committer).await? else {
+        return Ok(MaintenanceOutcome::Skipped);
+    };
+    db.record_commit("sidecar_rebuild", started);
+    db.observe_tx(m.tx);
+    tracing::info!(db = %db.name, tx = %m.tx, layout_epoch = %m.layout_epoch,
+        manifest_sha256 = %sha.to_hex(), "stale lexical sidecars rebuilt");
+    Ok(MaintenanceOutcome::Ok)
+}
+
+/// One compaction pass over `db`: first rebuilds stale derived sidecars
+/// when present, then runs the database's policy plan, or every live
 /// segment when at least `min_segments` (≥ 2) are live and the policy picks
 /// nothing.
 ///
@@ -118,6 +167,9 @@ fn skip_if_empty(e: impl Into<ApiError>) -> RunResult {
 ///
 /// Store, planning and commit errors.
 pub async fn compact_once(db: &DbHandle, min_segments: Option<usize>) -> RunResult {
+    if rebuild_stale_sidecars_once(db).await? == MaintenanceOutcome::Ok {
+        return Ok(MaintenanceOutcome::Ok);
+    }
     let (mut head, _) = match db.head().await {
         Ok(h) => h,
         Err(e) if is_empty_db(&e) => return Ok(MaintenanceOutcome::Skipped),
@@ -323,9 +375,15 @@ async fn run_task(
     cfg: &MaintenanceConfig,
 ) -> MaintenanceOutcome {
     let result = match task {
-        MaintenanceTask::WalFlush => wal_flush_once(db).await,
+        MaintenanceTask::WalFlush => match rebuild_stale_sidecars_once(db).await {
+            Ok(MaintenanceOutcome::Skipped) => wal_flush_once(db).await,
+            other => other,
+        },
         MaintenanceTask::Compact => compact_once(db, cfg.compact_min_segments).await,
-        MaintenanceTask::Gc => gc_once(db).await,
+        MaintenanceTask::Gc => match rebuild_stale_sidecars_once(db).await {
+            Ok(MaintenanceOutcome::Skipped) => gc_once(db).await,
+            other => other,
+        },
         MaintenanceTask::Verify => verify_once(db, &cfg.verify_checks).await,
     };
     let outcome = result.unwrap_or_else(|e| {
@@ -581,5 +639,93 @@ mod tests {
         assert!(after.segments.len() < head.segments.len());
         let state = db.head_state().await.unwrap();
         assert_eq!(state.tx(), Some(after.tx));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn background_maintenance_rebuilds_stale_lexical_sidecars() {
+        let store = Arc::new(DatabaseStore::new(
+            ObjectStoreClient::in_memory("db").unwrap(),
+        ));
+        let pack = DomainPack::parse(KT).unwrap();
+        normadb_write::commit::create_database(&store, &pack, None, "creator")
+            .await
+            .unwrap();
+        let db = DbHandle::new("db", None, Arc::clone(&store), "w");
+        let who = Identity::new(
+            "alice",
+            "human",
+            Vec::<String>::new(),
+            ["db"],
+            [Permission::Read, Permission::Write],
+        )
+        .unwrap();
+        let c = db.committer().await.unwrap();
+        for n in 1..=2 {
+            c.stage_build_and_commit(&batch(n), &who).await.unwrap();
+        }
+        let (old, _) = store.read_head(None).await.unwrap();
+        let client = store.client().clone();
+        let mut modified = old.clone();
+        let mut changed = 0usize;
+        for seg in &mut modified.segments {
+            for f in &mut seg.index {
+                if !f.name.starts_with("lexical.") {
+                    continue;
+                }
+                let mut bytes = client.get(&f.path).await.unwrap().to_vec();
+                let header = normadb_sidecar::NrmxLayout::parse_header(&bytes).unwrap();
+                assert_eq!(
+                    header.kind_version,
+                    normadb_sidecar::container::LEXICAL_KIND_VERSION
+                );
+                bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+                f.sha256 = normadb_types::Sha256::digest(&bytes);
+                client
+                    .put_overwrite(&f.path, bytes::Bytes::from(bytes))
+                    .await
+                    .unwrap();
+                changed += 1;
+            }
+        }
+        assert!(changed > 0);
+        client
+            .put_overwrite(
+                &normadb_store::layout::manifest_path(old.tx),
+                bytes::Bytes::from(modified.to_canonical_bytes().unwrap()),
+            )
+            .await
+            .unwrap();
+        drop(c);
+        drop(db);
+        let fresh = Arc::new(DatabaseStore::new(client));
+        let handle = DbHandle::new("db", None, Arc::clone(&fresh), "w");
+        assert_eq!(
+            compact_once(&handle, None).await.unwrap(),
+            MaintenanceOutcome::Ok
+        );
+        let (head, _) = fresh.read_head(None).await.unwrap();
+        assert_eq!(head.kind, CommitKind::Compaction);
+        assert_eq!(head.layout_epoch.get(), old.layout_epoch.get() + 1);
+        assert_eq!(head.pack, old.pack);
+        for seg in &head.segments {
+            for f in &seg.index {
+                assert!(f.path.contains("/index/e2/"), "{}", f.path);
+                if f.name.starts_with("lexical.") {
+                    let bytes = fresh.client().get(&f.path).await.unwrap();
+                    let header = normadb_sidecar::NrmxLayout::parse_header(&bytes).unwrap();
+                    assert_eq!(
+                        header.kind_version,
+                        normadb_sidecar::container::LEXICAL_KIND_VERSION
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            compact_once(&handle, None).await.unwrap(),
+            MaintenanceOutcome::Skipped
+        );
+        assert!(!handle.take_sidecar_check());
+        handle.note_stale_sidecar();
+        assert!(handle.take_sidecar_check());
     }
 }

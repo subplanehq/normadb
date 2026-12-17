@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use normadb_types::{LayoutEpoch, Result, SegmentId, Sha256};
+use normadb_types::{ErrorCode, ErrorDetail, LayoutEpoch, NormaError, Result, SegmentId, Sha256};
 
 use crate::le::{corrupt, invalid};
 
@@ -8,8 +8,74 @@ use crate::le::{corrupt, invalid};
 pub const MAGIC: [u8; 4] = *b"NRMX";
 /// The only container version.
 pub const CONTAINER_VERSION: u16 = 1;
-/// The kind version every sidecar kind is written with today.
+/// The kind version every sidecar kind except [`SidecarKind::Lexical`] is written with today.
 pub const KIND_VERSION: u32 = 1;
+/// The kind version of [`SidecarKind::Lexical`] sidecars.
+pub const LEXICAL_KIND_VERSION: u32 = 2;
+/// The rule of the error detail on a stale-sidecar error.
+pub const STALE_SIDECAR_RULE: &str = "stale_sidecar";
+
+/// How a container's kind version relates to its kind's current version.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KindVersion {
+    /// The version the kind is written with today.
+    Current,
+    /// A known older version: the derived sidecar is stale and needs a rebuild.
+    Stale,
+}
+
+/// A sidecar header at a known older kind version.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StaleSidecar {
+    /// The sidecar kind.
+    pub kind: SidecarKind,
+    /// The kind version the header names.
+    pub kind_version: u32,
+    /// The kind version the kind is written with today.
+    pub current_version: u32,
+}
+
+impl StaleSidecar {
+    /// The human-readable description.
+    #[must_use]
+    pub fn message(&self) -> String {
+        format!(
+            "sidecar: {:?} sidecar at kind version {} is stale; rebuild to kind version {}",
+            self.kind, self.kind_version, self.current_version
+        )
+    }
+
+    /// The `unavailable` error reporting this stale container.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn error(&self) -> NormaError {
+        stale_error(self.message())
+    }
+}
+
+/// The `unavailable` error reporting stale derived sidecar data, marked with
+/// [`STALE_SIDECAR_RULE`] so callers can tell it apart from corruption.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn stale_error(message: impl Into<String>) -> NormaError {
+    let message = message.into();
+    NormaError::with_details(
+        ErrorCode::Unavailable,
+        message.clone(),
+        vec![ErrorDetail::rule(STALE_SIDECAR_RULE, message)],
+    )
+}
+
+/// Whether `e` reports stale derived sidecar data that needs a rebuild.
+#[must_use]
+pub fn is_stale_sidecar(e: &NormaError) -> bool {
+    e.code() == ErrorCode::Unavailable
+        && e.details()
+            .iter()
+            .any(|d| d.rule.as_deref() == Some(STALE_SIDECAR_RULE))
+}
 /// Header size in bytes.
 pub const HEADER_LEN: usize = 64;
 /// Size of one section-table entry.
@@ -117,24 +183,61 @@ impl SidecarKind {
     #[must_use]
     #[inline]
     pub const fn current_kind_version(self) -> u32 {
-        KIND_VERSION
+        match self {
+            Self::Lexical => LEXICAL_KIND_VERSION,
+            _ => KIND_VERSION,
+        }
+    }
+
+    /// The older kind versions known to this reader as stale.
+    #[must_use]
+    pub const fn stale_kind_versions(self) -> &'static [u32] {
+        match self {
+            Self::Lexical => &[1],
+            _ => &[],
+        }
+    }
+
+    /// Whether `version` is current, a known stale version, or unknown.
+    #[must_use]
+    pub const fn classify_kind_version(self, version: u32) -> Option<KindVersion> {
+        if version == self.current_kind_version() {
+            return Some(KindVersion::Current);
+        }
+        let stale = self.stale_kind_versions();
+        let mut i = 0;
+        while i < stale.len() {
+            if stale[i] == version {
+                return Some(KindVersion::Stale);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The sidecar kind of an index file `name`, for example `lexical.body`.
+    #[must_use]
+    pub fn from_sidecar_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "rows" => Self::Rows,
+            "temporal" => Self::Temporal,
+            "bitmaps" => Self::Bitmaps,
+            "graph.out" | "graph.in" => Self::Graph,
+            "hints" => Self::Hints,
+            "uri" => Self::Uri,
+            _ if name.starts_with("vector.") => Self::Vector,
+            _ if name.starts_with("lexical.") => Self::Lexical,
+            _ => return None,
+        })
     }
 }
 
-/// The `kind_version` values a reader accepts for `kind`, oldest first.
+/// The `kind_version` values a reader uses for `kind`, oldest first.
 #[must_use]
 pub const fn accepted_kind_versions(kind: SidecarKind) -> &'static [u32] {
     match kind {
-        SidecarKind::Rows
-        | SidecarKind::Temporal
-        | SidecarKind::Bitmaps
-        | SidecarKind::Graph
-        | SidecarKind::Hints
-        | SidecarKind::Vector
-        | SidecarKind::Lexical
-        | SidecarKind::Uri
-        | SidecarKind::StatePatch
-        | SidecarKind::DeltaPatch => &[KIND_VERSION],
+        SidecarKind::Lexical => &[LEXICAL_KIND_VERSION],
+        _ => &[KIND_VERSION],
     }
 }
 
@@ -166,10 +269,36 @@ impl ContainerParams {
 pub struct NrmxHeader {
     /// The sidecar kind.
     pub kind: SidecarKind,
+    /// The kind version the header names.
+    pub kind_version: u32,
     /// The identity fields.
     pub params: ContainerParams,
     /// Number of sections.
     pub section_count: u32,
+}
+
+impl NrmxHeader {
+    /// How the header's kind version relates to its kind's current version.
+    #[must_use]
+    pub const fn version_state(&self) -> KindVersion {
+        match self.kind.classify_kind_version(self.kind_version) {
+            Some(KindVersion::Stale) => KindVersion::Stale,
+            _ => KindVersion::Current,
+        }
+    }
+
+    /// The stale kind version, when this header names a known older one.
+    #[must_use]
+    pub const fn stale(&self) -> Option<StaleSidecar> {
+        match self.kind.classify_kind_version(self.kind_version) {
+            Some(KindVersion::Stale) => Some(StaleSidecar {
+                kind: self.kind,
+                kind_version: self.kind_version,
+                current_version: self.kind.current_kind_version(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// One section-table entry.

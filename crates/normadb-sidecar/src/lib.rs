@@ -60,9 +60,9 @@ pub use bitmaps::{
     build_bitmaps, BitmapsBuilder, BitmapsSidecar, VersionAttrs, KEY_ASSERTION_UNKNOWN, KEY_VOID,
 };
 pub use container::{
-    accepted_kind_versions, BitmapDirectory, BitmapDirectoryBuilder, ContainerParams, NrmxHeader,
-    NrmxLayout, NrmxReader, NrmxWriter, SectionEntry, SectionSpool, SidecarKind,
-    StreamingNrmxWriter,
+    accepted_kind_versions, is_stale_sidecar, stale_error, BitmapDirectory, BitmapDirectoryBuilder,
+    ContainerParams, KindVersion, NrmxHeader, NrmxLayout, NrmxReader, NrmxWriter, SectionEntry,
+    SectionSpool, SidecarKind, StaleSidecar, StreamingNrmxWriter,
 };
 pub use delta_patch::{
     build_delta_patch, DeltaEdgeTombstone, DeltaPatchInput, DeltaPatchSidecar, DeltaVersionOverride,

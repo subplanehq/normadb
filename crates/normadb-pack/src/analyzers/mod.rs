@@ -12,10 +12,12 @@
 //! An analyzer ([`AnalyzerConfig`], compiled into a [`CompiledAnalyzer`]) runs:
 //!
 //! 1. **Atomic patterns** ([`AtomicPatternSpec`]) over the raw text. Each
-//!    match becomes exactly one token, transformed only by its
-//!    [`NormalizeMode`]; it is never tokenized or filtered.
+//!    match emits its compound token, transformed only by its
+//!    [`NormalizeMode`], followed by component tokens tokenized from the raw
+//!    match by the analyzer's tokenizer and passed through every filter.
 //! 2. The **tokenizer** ([`Tokenizer`]) over every gap between atomic matches.
-//! 3. The **filters** ([`Filter`]), in order, over every tokenizer token.
+//! 3. The **filters** ([`Filter`]), in order, over every gap and component
+//!    token.
 //!
 //! Tokens keep their source order. A final token that is empty or longer
 //! than [`MAX_TOKEN_BYTES`] UTF-8 bytes is discarded (spec 04 §9).

@@ -304,9 +304,39 @@ fn byte_name_match_equals_name_str_comparison() {
 fn kind_versions_are_checked_per_kind() {
     for kind in SidecarKind::ALL {
         let accepted = accepted_kind_versions(kind);
-        assert_eq!(accepted, &[1]);
+        let expected: &[u32] = if kind == SidecarKind::Lexical {
+            &[2]
+        } else {
+            &[1]
+        };
+        assert_eq!(accepted, expected);
         assert!(accepted.contains(&kind.current_kind_version()));
+        assert_eq!(
+            kind.classify_kind_version(kind.current_kind_version()),
+            Some(KindVersion::Current)
+        );
     }
+    assert_eq!(SidecarKind::Lexical.stale_kind_versions(), &[1]);
+    assert_eq!(
+        SidecarKind::Lexical.classify_kind_version(1),
+        Some(KindVersion::Stale)
+    );
+    assert_eq!(SidecarKind::Lexical.classify_kind_version(0), None);
+    assert_eq!(SidecarKind::Lexical.classify_kind_version(3), None);
+    assert_eq!(SidecarKind::Rows.classify_kind_version(2), None);
+    assert_eq!(
+        SidecarKind::from_sidecar_name("lexical.body"),
+        Some(SidecarKind::Lexical)
+    );
+    assert_eq!(
+        SidecarKind::from_sidecar_name("vector.default"),
+        Some(SidecarKind::Vector)
+    );
+    assert_eq!(
+        SidecarKind::from_sidecar_name("graph.out"),
+        Some(SidecarKind::Graph)
+    );
+    assert_eq!(SidecarKind::from_sidecar_name("unknown"), None);
     assert_eq!(SidecarKind::from_code(10).unwrap(), SidecarKind::DeltaPatch);
     assert_eq!(
         SidecarKind::DeltaPatch.section_names(),
@@ -323,10 +353,49 @@ fn kind_versions_are_checked_per_kind() {
 }
 
 #[test]
+fn lexical_kind_version_one_is_stale_not_corrupt() {
+    let f =
+        crate::lexical::build_lexical(ContainerParams::default(), &[vec![b"a".to_vec()]]).unwrap();
+    assert_eq!(rd_u32(&f, 8), LEXICAL_KIND_VERSION);
+    assert!(NrmxReader::open(f.clone()).is_ok());
+    let mut old = f.clone();
+    old[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let header = NrmxLayout::parse_header(&old).unwrap();
+    assert_eq!(header.kind_version, 1);
+    assert_eq!(header.version_state(), KindVersion::Stale);
+    assert_eq!(
+        header.stale(),
+        Some(StaleSidecar {
+            kind: SidecarKind::Lexical,
+            kind_version: 1,
+            current_version: LEXICAL_KIND_VERSION,
+        })
+    );
+    let layout = NrmxLayout::parse(&old).unwrap();
+    assert_eq!(layout.header.stale(), header.stale());
+    let e = NrmxReader::open(old.clone()).unwrap_err();
+    assert_eq!(e.code(), normadb_types::ErrorCode::Unavailable);
+    assert!(is_stale_sidecar(&e), "{e:?}");
+    assert!(e.message().contains("kind version 1"));
+    assert!(e.message().contains("kind version 2"));
+    let e = crate::LazyLexicalSidecar::open(old.clone()).unwrap_err();
+    assert_eq!(e.code(), normadb_types::ErrorCode::Unavailable);
+    assert!(is_stale_sidecar(&e));
+    let future = LEXICAL_KIND_VERSION + 1;
+    let mut unknown = f;
+    unknown[8..12].copy_from_slice(&future.to_le_bytes());
+    let e = NrmxReader::open(unknown.clone()).unwrap_err();
+    assert_eq!(e.code(), normadb_types::ErrorCode::Corrupt);
+    assert!(!is_stale_sidecar(&e));
+    assert!(NrmxLayout::parse_header(&unknown).is_err());
+}
+
+#[test]
 fn untrusted_section_count_does_not_overflow_prefix_len() {
     assert!(NrmxLayout::parse_header(&[0u8; HEADER_LEN - 1]).is_err());
     let header = NrmxHeader {
         kind: SidecarKind::Rows,
+        kind_version: KIND_VERSION,
         params: ContainerParams::default(),
         section_count: u32::MAX,
     };

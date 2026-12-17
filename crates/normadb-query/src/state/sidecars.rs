@@ -2,9 +2,10 @@ use std::ops::Range;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::Direction;
+use normadb_sidecar::container::LEXICAL_KIND_VERSION;
 use normadb_sidecar::{
-    FetchedRanges, LazyGraphSidecar, LazyLexicalSidecar, LazyVectorSidecar, NrmxSections, PagePlan,
-    PageSet,
+    is_stale_sidecar, stale_error, FetchedRanges, LazyGraphSidecar, LazyLexicalSidecar,
+    LazyVectorSidecar, NrmxSections, PagePlan, PageSet,
 };
 use normadb_types::{NormaError, Result};
 
@@ -204,8 +205,18 @@ impl LoadedCommit {
         cell.get_or_try_init(|| async {
             let f = file_ref(index_file(&s.entry, &format!("lexical.{field}"))?);
             let page = f.size > self.store.cache().config().small_file_limit;
-            let sections = open_sections(&self.store, &f, page).await?;
-            open_paged(&self.store, &f, LazyLexicalSidecar::opener(&sections)?).await
+            let opened = async {
+                let sections = open_sections(&self.store, &f, page).await?;
+                open_paged(&self.store, &f, LazyLexicalSidecar::opener(&sections)?).await
+            }
+            .await;
+            opened.map_err(|e| {
+                if is_stale_sidecar(&e) {
+                    stale_lexical_error(s.entry.id)
+                } else {
+                    e
+                }
+            })
         })
         .await
         .map(Some)
@@ -217,4 +228,12 @@ impl LoadedCommit {
             .map(AsRef::as_ref)
             .ok_or_else(|| NormaError::corrupt("segment index out of range"))
     }
+}
+
+#[cold]
+#[inline(never)]
+fn stale_lexical_error(segment: normadb_types::SegmentId) -> NormaError {
+    stale_error(format!(
+        "lexical index of segment {segment} is being rebuilt to kind version {LEXICAL_KIND_VERSION}"
+    ))
 }

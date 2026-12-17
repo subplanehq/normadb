@@ -8,7 +8,7 @@
 //!   0   4   magic              "NRMX"
 //!   4   2   container_version  = 1
 //!   6   2   kind
-//!   8   4   kind_version       one of accepted_kind_versions(kind)
+//!   8   4   kind_version       current_kind_version or a known stale version
 //!   12  4   layout_epoch
 //!   16  8   segment_id
 //!   24  4   section_count
@@ -51,7 +51,8 @@ mod tests;
 pub use bitmaps::{BitmapDirectory, BitmapDirectoryBuilder};
 pub use reader::{NrmxLayout, NrmxReader};
 pub use types::{
-    accepted_kind_versions, ContainerParams, NrmxHeader, SectionEntry, SidecarKind, ALIGN,
-    CONTAINER_VERSION, HEADER_LEN, KIND_VERSION, MAGIC, MAX_NAME_LEN, SECTION_ENTRY_LEN,
+    accepted_kind_versions, is_stale_sidecar, stale_error, ContainerParams, KindVersion,
+    NrmxHeader, SectionEntry, SidecarKind, StaleSidecar, ALIGN, CONTAINER_VERSION, HEADER_LEN,
+    KIND_VERSION, LEXICAL_KIND_VERSION, MAGIC, MAX_NAME_LEN, SECTION_ENTRY_LEN, STALE_SIDECAR_RULE,
 };
 pub use writer::{NrmxWriter, SectionSpool, StreamingNrmxWriter};

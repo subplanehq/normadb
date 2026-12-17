@@ -1,14 +1,14 @@
-//! Atomic layout-epoch pack changes (spec 05 §11).
+//! Atomic layout-epoch rebuilds of every live segment's sidecars: pack
+//! layout changes (spec 05 §11) and stale derived sidecars.
 //!
-//! A layout change is prepared entirely off to the side: every sidecar of
-//! every live segment is rebuilt from canonical data for the new pack under
-//! the next layout epoch, at new paths
-//! (`segments/<id>/index/e<epoch + 1>/…`). Files of the current epoch are
-//! never touched; they stay readable by every commit that names them and
-//! become garbage only when no retained commit does. A single `pack` commit
-//! then switches the pack, the epoch, every sidecar reference and the
-//! lexical statistics in one manifest, so readers never see sidecars of
-//! mixed epochs.
+//! A rebuild is prepared entirely off to the side: every sidecar of every
+//! live segment is rebuilt from canonical data under the next layout epoch,
+//! at new paths (`segments/<id>/index/e<epoch + 1>/…`). Files of the
+//! current epoch are never touched; they stay readable by every commit
+//! that names them and become garbage only when no retained commit does. A
+//! single commit then switches the epoch, every sidecar reference, the
+//! lexical statistics and, for a pack change, the pack, so readers never
+//! see sidecars of mixed epochs.
 //!
 //! Every sidecar is rebuilt, not only the affected ones: a sidecar's
 //! container header carries the layout epoch, so an unaffected sidecar
@@ -16,28 +16,85 @@
 //! keeps G-REBUILD exact for the new manifest.
 //!
 //! Rebuilt sidecars carry the tritemporal sections derived anew under the
-//! new pack's supersession policy (temporal `vast`, `eto`, `frag`, shadow
+//! pack's supersession policy (temporal `vast`, `eto`, `frag`, shadow
 //! directory and `meta`; the `void` and `assertion/unknown` bitmaps; the
 //! 40-byte graph entries; hints `hast`), and each segment's zone map
 //! (`min_asserted_at`, `has_undated`) is taken from the rebuild. Changing
 //! `supersession` is a forbidden pack change, so shadow records never change
-//! here. The committer rewrites every live state patch under the new pack
-//! and epoch in the same `pack` commit (`normadb_write::commit::patches`), so
-//! patches stay rebuildable too.
+//! here. The committer rewrites every live state patch under the new epoch
+//! in the same commit (`normadb_write::commit::patches`), so patches stay
+//! rebuildable too.
+//!
+//! Stale sidecar detection reads only the header of each sidecar whose kind
+//! has known older kind versions, so a maintenance tick never scans
+//! canonical tables.
 
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
-use normadb_store::{layout, IndexFileRef, LexicalFieldStats, Manifest, SegmentEntry};
-use normadb_types::{ErrorCode, NormaError, Result, Sha256};
+use normadb_sidecar::container::SidecarKind;
+use normadb_store::{
+    layout, DatabaseStore, IndexFileRef, LexicalFieldStats, Manifest, SegmentEntry,
+};
+use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Sha256};
 use normadb_write::build::segment::{rebuild_segment_sidecars_from_canonical, BuiltSidecars};
 use normadb_write::commit::Committer;
 
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
 
-/// How many times a layout change is prepared again when the head moved
+/// How many times a layout rebuild is prepared again when the head moved
 /// (a segment was added or removed) between preparation and commit.
 const MAX_ATTEMPTS: usize = 4;
+
+/// The most sidecar bytes a stale check reads: one header.
+const HEADER_LEN_U64: u64 = 64;
+
+async fn rebuild_all_segments(
+    store: &DatabaseStore,
+    head: &Manifest,
+    pack: &DomainPack,
+    target: LayoutEpoch,
+) -> Result<(Vec<SegmentEntry>, BTreeMap<String, LexicalFieldStats>)> {
+    let mut rebuilt: Vec<SegmentEntry> = Vec::with_capacity(head.segments.len());
+    let mut stats: BTreeMap<String, LexicalFieldStats> = BTreeMap::new();
+    for seg in &head.segments {
+        let BuiltSidecars {
+            files,
+            lexical_stats,
+            zone,
+        } = rebuild_segment_sidecars_from_canonical(store, head, pack, seg.id, target).await?;
+        let uploads = files
+            .into_iter()
+            .map(|(name, bytes)| async move {
+                let path = layout::index_path(seg.id, target, &name)?;
+                let file = store.put_immutable(&path, Bytes::from(bytes)).await?;
+                Ok::<_, NormaError>(IndexFileRef {
+                    name,
+                    path,
+                    size: file.size,
+                    sha256: file.sha256,
+                })
+            })
+            .collect();
+        let index = try_join_ordered(uploads, IO_CONCURRENCY).await?;
+        for (field, s) in lexical_stats {
+            let e = stats.entry(field).or_default();
+            e.docs = e.docs.saturating_add(s.docs);
+            e.total_len = e.total_len.saturating_add(s.total_len);
+        }
+        rebuilt.push(SegmentEntry {
+            index,
+            zone,
+            ..seg.clone()
+        });
+    }
+    Ok((rebuilt, stats))
+}
+
+fn coverage_mismatch(e: &NormaError) -> bool {
+    e.code() == ErrorCode::InvalidRequest && e.message().contains("cover exactly the live segments")
+}
 
 /// Activates `new_pack` (spec 05 §11).
 ///
@@ -78,42 +135,7 @@ pub async fn apply_pack_change(
             .layout_epoch
             .checked_next()
             .ok_or_else(|| NormaError::invalid_request("layout epoch overflow"))?;
-        let mut rebuilt: Vec<SegmentEntry> = Vec::with_capacity(head.segments.len());
-        let mut stats: BTreeMap<String, LexicalFieldStats> = BTreeMap::new();
-        for seg in &head.segments {
-            let BuiltSidecars {
-                files,
-                lexical_stats,
-                zone,
-            } = rebuild_segment_sidecars_from_canonical(store, &head, new_pack, seg.id, target)
-                .await?;
-            let uploads = files
-                .into_iter()
-                .map(|(name, bytes)| async move {
-                    let path = layout::index_path(seg.id, target, &name)?;
-                    let file = store
-                        .put_immutable(&path, bytes::Bytes::from(bytes))
-                        .await?;
-                    Ok::<_, NormaError>(IndexFileRef {
-                        name,
-                        path,
-                        size: file.size,
-                        sha256: file.sha256,
-                    })
-                })
-                .collect();
-            let index = try_join_ordered(uploads, IO_CONCURRENCY).await?;
-            for (f, s) in lexical_stats {
-                let e = stats.entry(f).or_default();
-                e.docs = e.docs.saturating_add(s.docs);
-                e.total_len = e.total_len.saturating_add(s.total_len);
-            }
-            rebuilt.push(SegmentEntry {
-                index,
-                zone,
-                ..seg.clone()
-            });
-        }
+        let (rebuilt, stats) = rebuild_all_segments(store, &head, new_pack, target).await?;
         tracing::info!(
             segments = rebuilt.len(),
             epoch = %target,
@@ -127,10 +149,80 @@ pub async fn apply_pack_change(
             .await
         {
             Ok(r) => return Ok(r),
-            Err(e)
-                if e.code() == ErrorCode::InvalidRequest
-                    && e.message().contains("cover exactly the live segments") =>
-            {
+            Err(e) if coverage_mismatch(&e) => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "the live segments keep changing")))
+}
+
+/// The live segments whose index references a sidecar at a known stale
+/// kind version. Reads one small header range per sidecar kind that can be
+/// stale (the lexical sidecars today), never canonical tables.
+///
+/// # Errors
+///
+/// Store errors reading headers and `corrupt` when a header does not parse.
+pub async fn stale_sidecar_segments(
+    store: &DatabaseStore,
+    head: &Manifest,
+) -> Result<Vec<SegmentId>> {
+    let checks = head
+        .segments
+        .iter()
+        .map(|seg| async move {
+            for f in &seg.index {
+                let Some(kind) = SidecarKind::from_sidecar_name(&f.name) else {
+                    continue;
+                };
+                if kind.stale_kind_versions().is_empty() {
+                    continue;
+                }
+                let bytes: Bytes = store.client().get_range(&f.path, 0..HEADER_LEN_U64).await?;
+                let header = normadb_sidecar::NrmxLayout::parse_header(&bytes)?;
+                if header.stale().is_some() {
+                    return Ok(Some(seg.id));
+                }
+            }
+            Ok::<_, NormaError>(None)
+        })
+        .collect();
+    let stale: Vec<Option<SegmentId>> = try_join_ordered(checks, IO_CONCURRENCY).await?;
+    Ok(stale.into_iter().flatten().collect())
+}
+
+/// Rebuilds all live segments' sidecars at `layout_epoch + 1` when any
+/// sidecar is stale, commits the new manifest through `committer`, and
+/// returns it. `Ok(None)` when every sidecar is current.
+///
+/// # Errors
+///
+/// `invalid_request` on layout-epoch overflow, `conflict` when the live
+/// segments keep changing across every attempt, or any store, rebuild or
+/// commit error.
+pub async fn rebuild_stale_sidecars(committer: &Committer) -> Result<Option<(Manifest, Sha256)>> {
+    let store = committer.store();
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let (head, _) = store.read_head(None).await?;
+        if stale_sidecar_segments(store, &head).await?.is_empty() {
+            return Ok(None);
+        }
+        let pack = store.read_pack(&head.pack).await?;
+        let target = head
+            .layout_epoch
+            .checked_next()
+            .ok_or_else(|| NormaError::invalid_request("layout epoch overflow"))?;
+        let (rebuilt, stats) = rebuild_all_segments(store, &head, &pack, target).await?;
+        tracing::info!(
+            segments = rebuilt.len(),
+            epoch = %target,
+            "stale sidecars rebuilt; committing the new layout epoch"
+        );
+        match committer.commit_sidecar_rebuild(rebuilt, Some(stats)).await {
+            Ok((m, sha)) => return Ok(Some((m, sha))),
+            Err(e) if e.code() == ErrorCode::Conflict || coverage_mismatch(&e) => {
                 last_err = Some(e);
             }
             Err(e) => return Err(e),

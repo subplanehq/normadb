@@ -269,12 +269,31 @@ fn hand_checked_expectations() {
     let a = PackAnalyzers::compile(&legal).unwrap();
     let exact = a.analyzer("exact").unwrap();
     let t = exact.analyze("See 42 U.S.C. § 1981a(b)(3) now");
-    assert_eq!(t, vec!["see", "42 U.S.C. § 1981a(b)(3)", "now"]);
+    assert_eq!(
+        t,
+        vec![
+            "see",
+            "42 U.S.C. § 1981a(b)(3)",
+            "42",
+            "u.s.c",
+            "1981a",
+            "b",
+            "3",
+            "now"
+        ]
+    );
     let t = exact.analyze("42 U.S.C. § 2000e-2(a)");
-    assert_eq!(t, vec!["42 U.S.C. § 2000e", "2", "a"]);
+    assert_eq!(
+        t,
+        vec!["42 U.S.C. § 2000e", "42", "u.s.c", "2000e", "2", "a"]
+    );
     let ar = a.analyzer("ar_stem").unwrap();
     let t = ar.analyze("المادة  3 من النظام");
-    assert_eq!(t[0], "المادة 3", "collapse_space keeps one space: {t:?}");
+    assert_eq!(
+        t,
+        vec!["المادة 3", "ماد", "3", "من", "نظام"],
+        "collapse_space keeps one space: {t:?}"
+    );
     let clinical = DomainPack::parse(CLINICAL_PACK).unwrap();
     let c = PackAnalyzers::compile(&clinical).unwrap();
     let t = c.analyzer("exact").unwrap().analyze("Give 2.5 mg daily");
