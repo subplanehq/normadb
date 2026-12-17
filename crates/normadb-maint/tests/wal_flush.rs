@@ -12,7 +12,8 @@ use normadb_maint::{
     execute_wal_flush, select_wal_flush_plan, verify, VerifyCheck, WalFlushTrigger,
 };
 use normadb_types::TimestampUs;
-use normadb_write::commit::GroupOp;
+use normadb_write::build::SegmentBuilder;
+use normadb_write::commit::{estimate_ids, GroupOp};
 use serde_json::json;
 
 async fn flush_all(db: &Db) {
@@ -147,4 +148,110 @@ async fn a_flush_of_an_erased_node_keeps_the_rebuilt_sidecars_identical() {
     flush_all(&db).await;
     let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
     assert!(report.passed, "{report:#?}");
+}
+
+async fn flushed_sidecar_bytes(db: &Db) -> Vec<u8> {
+    let head = db.head().await;
+    let seg = head.segments.iter().max_by_key(|s| s.id).unwrap();
+    let mut out = Vec::new();
+    for f in &seg.index {
+        out.extend_from_slice(&db.store.client().get(&f.path).await.unwrap());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_scrubs_a_context_node_erased_in_a_later_segment() {
+    for kind in ["node_attrs", "node"] {
+        let db = db(LEGAL).await;
+        let o = db
+            .ok(&B::new()
+                .node(
+                    "/p/secret-node",
+                    "statute_section",
+                    json!({"issuer": "Ada Lovelace-Byron"}),
+                )
+                .vp("v", "/p/secret-node", "Rule about wages.", json!({})))
+            .await;
+        let node = o.assigned.nodes["/p/secret-node"];
+        db.ok(&B::new().erase(kind, u64::from(node.get()), false))
+            .await;
+        assert_eq!(db.head().await.segments.len(), 2);
+        let uri = if kind == "node" {
+            normadb_types::erased_node_uri(node)
+        } else {
+            "/p/secret-node".to_owned()
+        };
+        db.c.commit_wal_batch(GroupOp::new(
+            B::new().vp("x", &uri, "Amended rule.", json!({})).0,
+            alice(),
+        ))
+        .await
+        .unwrap();
+        flush_all(&db).await;
+        let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
+        assert!(report.passed, "{kind}: {report:#?}");
+        let bytes = flushed_sidecar_bytes(&db).await;
+        let leaked = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(
+            !leaked(b"Ada Lovelace-Byron"),
+            "{kind}: erased attrs leaked"
+        );
+        if kind == "node" {
+            assert!(!leaked(b"/p/secret-node"), "{kind}: erased uri leaked");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_scrubs_a_context_node_erased_by_a_segment_between_its_entries() {
+    let db = db(LEGAL).await;
+    let o = db
+        .ok(&B::new()
+            .node(
+                "/p/secret-node",
+                "statute_section",
+                json!({"issuer": "Ada Lovelace-Byron"}),
+            )
+            .vp("v", "/p/secret-node", "Rule about wages.", json!({})))
+        .await;
+    let node = o.assigned.nodes["/p/secret-node"];
+    db.c.commit_wal_batch(GroupOp::new(section(0).0, alice()))
+        .await
+        .unwrap();
+    let erase = B::new().erase("node_attrs", u64::from(node.get()), false);
+    let reservation = db.c.reserve_ids(estimate_ids(&erase.0)).await.unwrap();
+    let head = db.head().await;
+    let snap = db.c.snapshot().await.unwrap();
+    let req = SegmentBuilder::new()
+        .build_batch_with_snapshot(
+            &db.store,
+            &erase.0,
+            head.tx,
+            head.tx.checked_next().unwrap(),
+            reservation,
+            &alice(),
+            &snap,
+        )
+        .await
+        .unwrap();
+    drop(snap);
+    db.c.commit_request(req).await.unwrap();
+    let head = db.head().await;
+    assert_eq!((head.segments.len(), head.wal.len()), (2, 1));
+    db.c.commit_wal_batch(GroupOp::new(
+        B::new()
+            .vp("x", "/p/secret-node", "Amended rule.", json!({}))
+            .0,
+        alice(),
+    ))
+    .await
+    .unwrap();
+    flush_all(&db).await;
+    let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
+    assert!(report.passed, "{report:#?}");
+    let bytes = flushed_sidecar_bytes(&db).await;
+    assert!(!bytes
+        .windows(b"Ada Lovelace-Byron".len())
+        .any(|w| w == b"Ada Lovelace-Byron"));
 }

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_canonical::{
-    batches_to_rows, EdgeRow, EdgeStateRow, ErasureRow, FormatRegistry, MentionStateRow, NodeRow,
+    batches_to_rows, EdgeRow, EdgeStateRow, FormatRegistry, MentionStateRow, NodeRow,
     ScanPredicate, TableKind, VersionStateRow,
 };
 use normadb_store::{CanonicalFileRef, DatabaseStore, FileRef, Manifest, SegmentEntry};
@@ -14,7 +14,7 @@ use normadb_types::{
     erased_node_uri, EdgeId, MentionId, NodeId, NormaError, Result, SegmentId, TargetType, Tx,
     VersionId, VersionKey,
 };
-use normadb_write::build::snapshot::{parse_target_type, Located};
+use normadb_write::build::snapshot::Located;
 use normadb_write::build::{ContextSource, KeyVersion, SegmentData, SnapshotView};
 
 pub(crate) struct SegmentsContext<'a> {
@@ -83,13 +83,6 @@ async fn load_node_row(
     Ok(rows.into_iter().find(|r| r.node_id == id))
 }
 
-async fn load_erasures(store: &DatabaseStore, seg: &SegmentEntry) -> Result<Vec<ErasureRow>> {
-    let Some(f) = canonical_file(seg, &TableKind::Erasures) else {
-        return Ok(Vec::new());
-    };
-    scan_file(store, f, None).await
-}
-
 impl<'a> SegmentsContext<'a> {
     pub(crate) fn new(snap: &'a dyn SnapshotView, head: &'a Manifest, as_of: Tx) -> Self {
         Self {
@@ -99,6 +92,12 @@ impl<'a> SegmentsContext<'a> {
             as_of,
             nodes: BTreeMap::new(),
         }
+    }
+
+    fn erasure_applies(&self, t: TargetType, key: u64) -> Option<bool> {
+        self.snap
+            .erasure(t, key)
+            .map(|e| e.tx <= self.as_of && !self.head.wal.iter().any(|w| w.tx == e.tx))
     }
 
     fn latest_mention_state(&self, id: MentionId) -> Option<Cow<'_, MentionStateRow>> {
@@ -148,12 +147,11 @@ impl<'a> SegmentsContext<'a> {
             }
         }
         wanted.retain(|id| !own_nodes.contains(id));
-        let mut erasures: BTreeMap<SegmentId, Vec<ErasureRow>> = BTreeMap::new();
         for id in wanted {
             let key = u64::from(id.get());
-            let has_erasure = self.snap.erasure(TargetType::Node, key).is_some()
-                || self.snap.erasure(TargetType::NodeAttrs, key).is_some();
-            if !has_erasure {
+            let node_erased = self.erasure_applies(TargetType::Node, key);
+            let attrs_erased = self.erasure_applies(TargetType::NodeAttrs, key);
+            if node_erased != Some(false) && attrs_erased != Some(false) {
                 continue;
             }
             let Some(entry) = self.snap.node(id) else {
@@ -171,27 +169,10 @@ impl<'a> SegmentsContext<'a> {
                     entry.segment
                 )));
             };
-            let rows = match erasures.entry(seg.id) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    let loaded = load_erasures(store, seg).await?;
-                    slot.insert(loaded)
-                }
-            };
-            let node_erased = rows.iter().any(|e| {
-                e.tx <= self.as_of
-                    && e.target_id == key
-                    && parse_target_type(&e.target_type) == Some(TargetType::Node)
-            });
-            let attrs_erased = rows.iter().any(|e| {
-                e.tx <= self.as_of
-                    && e.target_id == key
-                    && parse_target_type(&e.target_type) == Some(TargetType::NodeAttrs)
-            });
-            if node_erased {
+            if node_erased == Some(true) {
                 row.uri = erased_node_uri(id);
                 row.attrs.clear();
-            } else if attrs_erased {
+            } else if attrs_erased == Some(true) {
                 row.attrs.clear();
             }
             self.nodes.insert(id, row);
