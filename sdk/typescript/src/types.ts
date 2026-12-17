@@ -1016,6 +1016,8 @@ export interface OpenBatchRequest {
   producer: string;
   producer_version?: string;
   note?: string;
+  /** Import mode: allow new items to start `rejected` (K7); requires admin. */
+  import?: boolean;
 }
 
 /** The response of `POST /batches`. */
@@ -1177,14 +1179,12 @@ export interface CreateDatabaseRequest {
   settings?: Record<string, unknown>;
   start_committer?: boolean;
 }
-
 /** Liveness / readiness result. */
 export interface HealthStatus {
   ok: boolean;
   status: number;
   body: unknown;
 }
-
 
 /** An error code. */
 export type NormaErrorCode =

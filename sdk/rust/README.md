@@ -207,7 +207,10 @@ versions) carries the current state hash of head reads, for
   `is_retryable()` (429, 503, timeouts, connection failures).
 - `with_batch` commits when the closure returns `Ok`; on `Err` it discards
   the batch and returns the closure's error (any type with
-  `From<NormaClientError>`). The discard is best effort and its own error is
+  `From<NormaClientError>`).
+- `OpenBatchRequest::new(producer).import(true)` opens an import batch (admin
+  permission): K7 allows new versions, edges and mentions to start `rejected`
+  in that batch; `/mutate` has no such opt-in. The discard is best effort and its own error is
   not reported, because an undiscarded batch is never committed: it expires
   on the server.
 - `NormaClientError` is returned by value everywhere, so its size is

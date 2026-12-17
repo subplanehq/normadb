@@ -352,6 +352,7 @@ fn plan_reviews(
         note: None,
         created_by_principal: Some(identity.principal.clone()),
         created_by_class: Some(identity.principal_class.clone()),
+        import: false,
     };
     let mut batch = StagedBatch::new(meta);
     batch.reviews = req
@@ -594,6 +595,7 @@ pub(super) async fn erase(
                 note: None,
                 created_by_principal: Some(ctx.identity.principal.clone()),
                 created_by_class: Some(ctx.identity.principal_class.clone()),
+                import: false,
             };
             let mut batch = StagedBatch::new(meta);
             batch.erasures = req

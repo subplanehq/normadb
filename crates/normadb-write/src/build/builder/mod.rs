@@ -47,6 +47,7 @@ pub use resolve::{invariant_edge_kinds, plan_batch, BatchPlan};
 
 use crate::build::family::MapFamily;
 use crate::build::ids::{AssignedIds, IdReservation};
+use crate::build::is_false;
 use crate::build::segment::{BuiltSidecars, DEFAULT_MAX_SEGMENT_PASSAGES};
 use crate::build::snapshot::{DatabaseSnapshot, Snapshot};
 use crate::build::staging::StagedBatch;
@@ -151,6 +152,10 @@ pub struct CommitRequest {
     pub immediate_erasures: Vec<(TargetType, u64)>,
     /// `expect_tx` preconditions to re-check against the head.
     pub expect_txs: Vec<(TargetType, u64, Tx)>,
+    /// Whether the batch is an explicit import (K7 allows new items to
+    /// start `rejected`; the builder requires `admin`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub import: bool,
 }
 
 /// Builds delta segments from staged batches.

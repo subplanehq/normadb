@@ -15,7 +15,7 @@ use super::dto::{Empty, OpenBatchBody, RollbackRequest};
 use super::{mime, sha_hex, Reply, St, StrictJson};
 use crate::batches::{self, parse_batch_id, BatchState, BatchStatus};
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{authorize, DbCtx, Need};
+use crate::extract::{authorize, lacks_permission, DbCtx, Need};
 use crate::state::AppState;
 
 pub(super) async fn write_ctx(st: &AppState, headers: &HeaderMap, db: &str) -> ApiResult<DbCtx> {
@@ -36,6 +36,9 @@ pub(super) async fn open_batch(
     if req.producer.trim().is_empty() {
         return Err(ctx.err(ApiError::invalid("producer must not be empty")));
     }
+    if req.import && !ctx.identity.has_permission(Permission::Admin) {
+        return Err(ctx.err(lacks_permission(&ctx.identity, &[Permission::Admin])));
+    }
     let id = match &req.batch_id {
         Some(s) => BatchId::parse(s).map_err(|e| ctx.err(e))?,
         None => BatchId::generate(),
@@ -47,6 +50,7 @@ pub(super) async fn open_batch(
         note: req.note,
         created_by_principal: Some(ctx.identity.principal.clone()),
         created_by_class: Some(ctx.identity.principal_class.clone()),
+        import: req.import,
     };
     let _guard = ctx.db.staging_lock.lock().await;
     if !save_batch_meta(&ctx.db.store, &meta)

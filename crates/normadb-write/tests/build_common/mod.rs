@@ -202,6 +202,7 @@ pub fn batch1() -> StagedBatch {
         note: Some("initial load".into()),
         created_by_principal: Some("alice@example.org".into()),
         created_by_class: Some("human".into()),
+        import: false,
     });
     let node = |uri: &str, kind: &str, scope: &str, attrs: serde_json::Value, aliases: &[&str]| {
         serde_json::from_value::<InputNode>(json!({

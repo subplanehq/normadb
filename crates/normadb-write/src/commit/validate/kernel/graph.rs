@@ -266,7 +266,9 @@ impl Validator<'_> {
         let t = || tgt(name, id);
         match old {
             None => {
-                if !matches!(new.0, Lifecycle::Proposed | Lifecycle::Verified) {
+                let allowed = matches!(new.0, Lifecycle::Proposed | Lifecycle::Verified)
+                    || (new.0 == Lifecycle::Rejected && self.i.mode.allows_initial_rejected());
+                if !allowed {
                     self.err("K7", t(), format!("a new {name} cannot start {}", new.0));
                     return;
                 }

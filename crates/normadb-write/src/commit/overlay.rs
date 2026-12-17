@@ -452,6 +452,11 @@ pub async fn evaluate_overlay_on(
     let pack = &base.pack;
     let pre: &CompactSnapshot = &base.snap;
     check_conflicts(store, req, head, pre, pack).await?;
+    let mode = if req.import {
+        ValidationMode::Import
+    } else {
+        ValidationMode::Full
+    };
     let ev = evaluate(
         store,
         EvalRequest {
@@ -464,7 +469,7 @@ pub async fn evaluate_overlay_on(
                 entry: req.segment.clone(),
                 lexical: req.lexical_stats_delta.clone(),
             },
-            mode: ValidationMode::Full,
+            mode,
             reservation: Some(&req.reservation),
             batch_id: req.batch_id.as_str(),
             run_triggers: true,

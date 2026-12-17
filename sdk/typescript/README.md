@@ -77,6 +77,9 @@ await db.withBatch({ producer: "statute-extractor" }, (b) => {
 - `scan({ target: "edges" | "mentions", lifecycle: ["proposed"] })` lists
   edges or mentions in ID order (the review queue) in `edges` / `mentions`;
   `scanAllEdges` and `scanAllMentions` follow the cursors.
+- `openBatch({ producer, import: true })` opens an import batch (admin
+  permission): K7 allows new versions, edges and mentions to start `rejected`
+  in that batch; `mutate` has no such opt-in.
 - `responseMeta(value)` returns the `x-normadb-tx` and `x-normadb-request-id`
   headers of any returned value. API errors throw `NormaApiError` with
   `status`, `code`, `message`, `details`, `requestId`, `tx`.

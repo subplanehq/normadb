@@ -698,11 +698,14 @@ class Database:
         commit_on_exit: bool = True,
         poll_interval: float = 0.05,
         poll_timeout: float = 60.0,
+        import_: bool = False,
     ) -> Batch:
         """A new :class:`~normadb.batch.Batch`; use it as a context manager.
 
         With ``batch_id``, attaches to an existing batch instead of opening
-        one (committing is idempotent per batch ID).
+        one (committing is idempotent per batch ID). With ``import_=True``
+        the batch opens in import mode (admin permission; K7 allows new
+        records to start rejected).
         """
         return Batch(
             self,
@@ -713,6 +716,7 @@ class Database:
             commit_on_exit=commit_on_exit,
             poll_interval=poll_interval,
             poll_timeout=poll_timeout,
+            import_=import_,
         )
 
     def reviews(
@@ -959,7 +963,6 @@ class Database:
         expires_at: Optional[int] = None,
     ) -> Pin:
         """``POST /pins`` (admin): retains commit ``tx`` (the head when omitted).
-
         The server requires ``pin_id`` and ``tx``; a random ``sdk-…`` ID is
         generated when ``pin_id`` is omitted and the head is resolved first
         when ``tx`` is omitted.
@@ -979,7 +982,6 @@ class Database:
         if not pin.reason:
             pin.reason = reason
         return pin
-
     def list_pins(self) -> list[Pin]:
         """``GET /pins`` (admin)."""
         r = self._request("GET", "pins")
@@ -987,11 +989,9 @@ class Database:
         if isinstance(data, dict):
             data = data.get("pins", [])
         return [Pin.from_dict(p) for p in (data or []) if isinstance(p, dict)]
-
     def delete_pin(self, pin_id: str) -> None:
         """``DELETE /pins/{id}`` (admin)."""
         self._request("DELETE", "pins", pin_id)
-
     def pin(
         self,
         reason: str = "",

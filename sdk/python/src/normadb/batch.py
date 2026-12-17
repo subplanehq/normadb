@@ -710,6 +710,7 @@ class Batch:
         commit_on_exit: bool = True,
         poll_interval: float = 0.05,
         poll_timeout: float = 60.0,
+        import_: bool = False,
     ) -> None:
         if not producer:
             raise NormaValidationError("batch: producer is required")
@@ -717,6 +718,7 @@ class Batch:
         self.producer = producer
         self.producer_version = producer_version
         self.note = note
+        self.import_mode = bool(import_)
         self.commit_on_exit = commit_on_exit
         self.poll_interval = poll_interval
         self.poll_timeout = poll_timeout
@@ -764,6 +766,8 @@ class Batch:
             body: dict[str, Any] = {"producer": self.producer}
             _put(body, "producer_version", self.producer_version)
             _put(body, "note", self.note)
+            if self.import_mode:
+                body["import"] = True
             resp = self._db._request("POST", "batches", json_body=body)
             bid = resp.data.get("batch_id") if isinstance(resp.data, dict) else None
             if not isinstance(bid, str) or not bid:
@@ -965,17 +969,14 @@ class Batch:
             self._refs, self._texts, self._counts, self._voids = saved
             raise
 
-
     def _status(self, data: Any, meta: Any = None) -> BatchStatus:
         st = BatchStatus.from_dict(data if isinstance(data, dict) else {}, meta)
         self.status = st
         return st
-
     def get_status(self) -> BatchStatus:
         """``GET /batches/{id}``."""
         resp = self._db._request("GET", "batches", self.batch_id)
         return self._status(resp.data, resp.meta)
-
     def _raise_rejected(self, st: BatchStatus) -> None:
         self.state = "rejected"
         err = st.error or {"code": "invariant_violation", "message": f"batch {st.batch_id} was rejected"}
@@ -987,7 +988,6 @@ class Batch:
             request_id=st.meta.request_id if st.meta else None,
             tx=st.tx,
         )
-
     def _poll(self, st: BatchStatus, until: tuple[str, ...]) -> BatchStatus:
         deadline = time.monotonic() + self.poll_timeout
         delay = self.poll_interval

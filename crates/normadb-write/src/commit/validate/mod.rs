@@ -72,11 +72,30 @@ pub use database::{validate_database_state, validate_snapshot_invariants, StateV
 pub(crate) enum ValidationMode {
     /// Every kernel and pack invariant (ingest and state commits).
     Full,
+    /// Full checks, with K7 also allowing new items to start `rejected`
+    /// (explicit import batches).
+    Import,
     /// A rollback restores earlier states: lifecycle transitions may run
     /// backwards, so K7 and the pack invariants are skipped.
     Rollback,
     /// An erase commit only adds erasure records.
     Erase,
+}
+
+impl ValidationMode {
+    /// Whether every kernel and pack invariant runs.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn full(self) -> bool {
+        matches!(self, Self::Full | Self::Import)
+    }
+
+    /// Whether a new item may start `rejected`.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn allows_initial_rejected(self) -> bool {
+        matches!(self, Self::Import)
+    }
 }
 
 /// Everything validation reads.
@@ -217,7 +236,7 @@ pub(crate) fn validate(i: &ValidationInput<'_>) -> Result<()> {
     v.k2_k3();
     v.k4();
     v.k5_k6();
-    if i.mode == ValidationMode::Full {
+    if i.mode.full() {
         v.k7();
     }
     v.k8();
@@ -232,7 +251,7 @@ pub(crate) fn validate(i: &ValidationInput<'_>) -> Result<()> {
     }
     v.k14();
     v.k15();
-    if i.mode == ValidationMode::Full {
+    if i.mode.full() {
         v.pack_invariants();
     }
     if !v.errors.is_empty() {

@@ -256,7 +256,12 @@ impl Group<'_> {
                     extra: BTreeMap::new(),
                     digest: op.request_digest,
                 };
-                (plan.data, plan.touch_set, a, ValidationMode::Full, true)
+                let mode = if op.batch.meta.import {
+                    ValidationMode::Import
+                } else {
+                    ValidationMode::Full
+                };
+                (plan.data, plan.touch_set, a, mode, true)
             }
             WalInput::Fresh(f) => {
                 let touch = touch_set_of(&f.data, &self.tent, pack);

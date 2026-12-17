@@ -401,3 +401,122 @@ async fn variant_scoped_rule_applies_on_the_builder_path() {
         .approve("version", "en");
     assert_rule(db.commit(&b).await, ErrorCode::ReviewRequired, "K7");
 }
+
+fn admin_identity() -> normadb_types::Identity {
+    normadb_types::Identity::new(
+        "admin",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [
+            normadb_types::Permission::Read,
+            normadb_types::Permission::Write,
+            normadb_types::Permission::Review,
+            normadb_types::Permission::Admin,
+            normadb_types::Permission::Erase,
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn initial_rejected_requires_import_mode_and_admin() {
+    let db = db(KT).await;
+    let b = B::new().node("/s/1", "section", json!({})).version(
+        "v",
+        "/s/1",
+        "Section text.",
+        json!({
+            "state": {"valid_from": "2000-01-01", "lifecycle": "rejected", "tier": "reviewed"}
+        }),
+    );
+    let e = assert_rule(db.commit(&b).await, ErrorCode::InvariantViolation, "K7");
+    assert!(e.details()[0].message.contains("cannot start rejected"));
+    let mut import = b.clone();
+    import.0.meta.import = true;
+    let e = db.commit(&import).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Forbidden);
+
+    let o =
+        db.c.stage_build_and_commit(&import.0, &admin_identity())
+            .await
+            .unwrap();
+    let v = o.assigned.versions["v"].get();
+    let vid = VersionId::new(v).unwrap();
+    let snap = db.snap().await;
+    let row = snap.version_content(vid).unwrap();
+    assert_eq!(row.created_by.as_deref(), Some("admin"));
+    assert_eq!(row.created_tx, o.tx);
+    assert_eq!(row.variant, "en");
+    let s = snap.version_state(vid).unwrap();
+    assert_eq!(s.lifecycle, Lifecycle::Rejected);
+    assert_eq!((s.tx, s.tier.as_str()), (o.tx, "reviewed"));
+    assert_eq!(s.batch_id, import.id().as_str());
+    assert_eq!(
+        (s.correction.as_deref(), s.state_note.as_deref()),
+        (None, None)
+    );
+    assert!(snap.reviews(TargetType::Version, v).is_empty());
+    let verify = B::new()
+        .change("version", v, json!({"lifecycle": "verified"}))
+        .approve_id("version", v);
+    assert_rule(
+        db.commit(&verify).await,
+        ErrorCode::InvariantViolation,
+        "K7",
+    );
+}
+
+#[tokio::test]
+async fn import_mode_allows_rejected_edges_too() {
+    let db = db(KT).await;
+    let mut import = B::new()
+        .node("/s/1", "section", json!({}))
+        .node("/t/1", "entity", json!({}))
+        .edge(
+            "e",
+            "tags",
+            "/s/1",
+            "/t/1",
+            json!({
+                "state": {"valid_from": "2000-01-01", "lifecycle": "rejected", "tier": "machine"}
+            }),
+        );
+    import.0.meta.import = true;
+    let o =
+        db.c.stage_build_and_commit(&import.0, &admin_identity())
+            .await
+            .unwrap();
+    let eid = normadb_types::EdgeId::new(o.assigned.edges["e"].get()).unwrap();
+    let snap = db.snap().await;
+    let s = snap.edge_state(eid).unwrap();
+    assert_eq!(s.lifecycle, Lifecycle::Rejected);
+    assert_eq!(s.tx, o.tx);
+    assert_eq!(s.batch_id, import.id().as_str());
+    assert_eq!(
+        snap.edge_content(eid).unwrap().created_by.as_deref(),
+        Some("admin")
+    );
+}
+
+#[tokio::test]
+async fn import_mode_allows_initial_rejected_through_the_wal() {
+    let db = db(KT).await;
+    let mut import = B::new().node("/s/1", "section", json!({})).version(
+        "v",
+        "/s/1",
+        "Section text.",
+        json!({
+            "state": {"valid_from": "2000-01-01", "lifecycle": "rejected", "tier": "reviewed"}
+        }),
+    );
+    import.0.meta.import = true;
+    let op = normadb_write::commit::GroupOp::new(import.0.clone(), admin_identity());
+    let o = db.c.commit_wal_batch(op).await.unwrap();
+    let v = o.assigned.versions["v"].get();
+    let snap = db.c.snapshot().await.unwrap();
+    let s = snap.version_state(VersionId::new(v).unwrap()).unwrap();
+    assert_eq!(s.lifecycle, Lifecycle::Rejected);
+    assert_eq!(s.tx, o.tx);
+    assert_eq!(s.batch_id, import.id().as_str());
+}

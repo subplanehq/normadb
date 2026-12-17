@@ -45,7 +45,17 @@ over an interval).
   immutable review records. Review rules match the entity, kinds and tier,
   and for versions an optional `variants` list: a variant-scoped rule
   overrides unscoped rules for that variant, while overlapping variant-scoped
-  rules for the same subject are rejected at pack validation.
+  rules for the same subject are rejected at pack validation. Under K7 a new
+  item starts `proposed` or, when its review rules are satisfied by the same
+  batch, `verified`; `rejected` and `retracted` are otherwise refused, and
+  `rejected` is terminal. An explicit `"import": true` on `POST /batches`
+  (requiring the `admin` permission) is the only opt-in that lets a migration
+  batch create historical `rejected` versions, edges and mention resolutions
+  in one commit; `/mutate` has no import mode. Imported rows keep the normal
+  provenance and audit trail: `created_by` and `created_tx` record the
+  committing principal and `tx`, their state rows carry that `tx` and the
+  batch ID, and any `reviews` rows in the batch are recorded at the same
+  `tx`.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist.

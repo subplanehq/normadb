@@ -1063,7 +1063,6 @@ impl<'a> Planner<'a> {
         self.data.node_state.extend(rows.into_values());
         u64::try_from(n).unwrap_or(u64::MAX)
     }
-
     fn target_id(&self, t: TargetType, item: &ItemRef) -> Result<u64> {
         match item {
             ItemRef::Ref(name) => {
@@ -1092,7 +1091,6 @@ impl<'a> Planner<'a> {
             }
         }
     }
-
     fn reviews(&mut self) {
         let batch = self.batch;
         for (i, r) in batch.reviews.iter().enumerate() {
@@ -1131,7 +1129,6 @@ impl<'a> Planner<'a> {
             });
         }
     }
-
     fn erasures(&mut self, immediate: &mut Vec<(TargetType, u64)>) {
         let batch = self.batch;
         let mut seen = BTreeSet::new();
@@ -1167,7 +1164,6 @@ impl<'a> Planner<'a> {
             }
         }
     }
-
     fn push_erasure(
         &mut self,
         tt: TargetType,
@@ -1202,12 +1198,17 @@ impl<'a> Planner<'a> {
         }
     }
 }
-
 fn check_permissions(batch: &StagedBatch, principal: &Identity) -> Result<()> {
     if !batch.erasures.is_empty() && !principal.has_permission(Permission::Erase) {
         return Err(NormaError::new(
             ErrorCode::Forbidden,
             "erasure requests require the erase permission",
+        ));
+    }
+    if batch.meta.import && !principal.has_permission(Permission::Admin) {
+        return Err(NormaError::new(
+            ErrorCode::Forbidden,
+            "import batches require the admin permission",
         ));
     }
     if !principal.has_permission(Permission::Review) {
@@ -1216,7 +1217,7 @@ fn check_permissions(batch: &StagedBatch, principal: &Identity) -> Result<()> {
             .iter()
             .map(|v| v.state.lifecycle)
             .chain(batch.edges.iter().map(|e| e.state.lifecycle))
-            .any(|l| l != Lifecycle::Proposed);
+            .any(|l| l != Lifecycle::Proposed && !(batch.meta.import && l == Lifecycle::Rejected));
         if non_proposed {
             return Err(NormaError::new(
                 ErrorCode::Forbidden,
@@ -1226,7 +1227,6 @@ fn check_permissions(batch: &StagedBatch, principal: &Identity) -> Result<()> {
     }
     Ok(())
 }
-
 /// Steps 2–4 of spec 03 §6: resolves, assigns IDs and completes state rows.
 ///
 /// The result is a pure function of the arguments. Every input error found

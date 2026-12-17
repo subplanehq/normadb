@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
-use crate::common::{EdgeId, MentionId, NodeId, Tx, VersionId};
+use crate::common::{is_false, EdgeId, MentionId, NodeId, Tx, VersionId};
 use crate::error::ErrorBody;
 
 /// The state of a batch (spec 08 §6.1).
@@ -42,6 +42,10 @@ pub struct OpenBatchRequest {
     /// A note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Import mode: new items may start `rejected` (K7) and the committing
+    /// principal needs `admin`. Only `/batches` accepts this opt-in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub import: bool,
 }
 
 impl OpenBatchRequest {
@@ -64,6 +68,13 @@ impl OpenBatchRequest {
     #[must_use = "builder methods return the modified value; chain or assign it"]
     pub fn note(mut self, n: impl Into<String>) -> Self {
         self.note = Some(n.into());
+        self
+    }
+
+    /// Sets import mode.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn import(mut self, on: bool) -> Self {
+        self.import = on;
         self
     }
 }

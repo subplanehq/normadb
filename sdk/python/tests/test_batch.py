@@ -135,6 +135,12 @@ class BatchHappyPath(BatchServerMixin):
         self.assertEqual(calls[-1], ("GET", f"{P}/{BATCH}"))
         self.assertEqual(self.polls, 2)
 
+    def test_import_batch_opens_in_import_mode(self) -> None:
+        with self.db.batch(producer="migration", import_=True, poll_interval=0.01) as b:
+            b.nodes.add("/n", "k")
+        open_req = self.server.find("POST", P)[0]
+        self.assertEqual(open_req.json, {"producer": "migration", "import": True})
+
     def test_auto_refs_skip_user_refs_and_reject_duplicates(self) -> None:
         b = self.db.batch(producer="p", commit_on_exit=False)
         self.assertEqual(b.versions.add("/a", "x", ref="v2").ref, "v2")

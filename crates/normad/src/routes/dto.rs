@@ -41,6 +41,8 @@ pub(super) struct OpenBatchBody {
     pub(super) producer_version: Option<String>,
     #[serde(default)]
     pub(super) note: Option<String>,
+    #[serde(default)]
+    pub(super) import: bool,
 }
 
 /// An empty JSON object (bodies that take no fields).

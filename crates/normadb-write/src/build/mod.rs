@@ -90,6 +90,10 @@ pub use crate::build::view::{ids_of, row_of, slice_of, state_of, SnapshotView, V
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub(crate) fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<PackAnalyzers>();

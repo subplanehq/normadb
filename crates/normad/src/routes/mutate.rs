@@ -319,6 +319,7 @@ impl MutateRequest {
             note: None,
             created_by_principal: Some(identity.principal.clone()),
             created_by_class: Some(identity.principal_class.clone()),
+            import: false,
         };
         let mut batch = StagedBatch::new(meta);
         batch.nodes = self.nodes;

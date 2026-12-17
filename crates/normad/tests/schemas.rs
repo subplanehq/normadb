@@ -183,6 +183,11 @@ async fn live_tritemporal_traffic_matches_the_schemas() {
     sc.check_ptr(
         "batch-input",
         "/$defs/open_batch",
+        &json!({"producer": "http-test", "import": true}),
+    );
+    sc.check_ptr(
+        "batch-input",
+        "/$defs/open_batch",
         &json!({"producer": "http-test"}),
     );
     for st in a

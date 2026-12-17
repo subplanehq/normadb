@@ -338,4 +338,11 @@ describe("BatchClient", () => {
   test("openBatch requires a producer", async () => {
     await assert.rejects(() => client.database("ny-law").openBatch({ producer: "" }), TypeError);
   });
+
+  test("openBatch sends import mode", async () => {
+    openRoute("BIMPORT");
+    const b = await client.database("ny-law").openBatch({ producer: "migration", import: true });
+    assert.equal(b.batchId, "BIMPORT");
+    assert.deepEqual(JSON.parse(srv.last().body), { producer: "migration", import: true });
+  });
 });

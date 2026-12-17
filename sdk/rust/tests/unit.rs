@@ -1685,3 +1685,20 @@ async fn edge_and_mention_scans_carry_the_target() {
     let third: Value = serde_json::from_str(&seen[2].body).unwrap();
     assert_eq!(third, json!({"target": "edges"}));
 }
+
+#[tokio::test]
+async fn open_batch_import_flag_serializes() {
+    let m = Mock::start(|s| match (s.method.as_str(), s.path.as_str()) {
+        ("POST", "/v1/db/d/batches") => ok(json!({"batch_id": "01JB"})),
+        _ => (404, vec![], String::new()),
+    })
+    .await;
+    let db = m.client().database("d");
+    let _b = db
+        .open_batch(&OpenBatchRequest::new("alice").import(true))
+        .await
+        .unwrap();
+    let seen = m.seen();
+    let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+    assert_eq!(body, json!({"producer": "alice", "import": true}));
+}

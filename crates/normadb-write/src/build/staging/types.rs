@@ -11,6 +11,8 @@ use normadb_types::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::build::is_false;
+
 use super::upload::{encode_ndjson, parse_upload};
 
 /// A reference to an item: a batch-local `ref` or an existing ID.
@@ -351,6 +353,10 @@ pub struct BatchMetadata {
     /// That principal's class.
     #[serde(default)]
     pub created_by_class: Option<String>,
+    /// Whether the batch is an explicit import (K7 allows new items to
+    /// start `rejected`; the committing principal needs `admin`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub import: bool,
 }
 
 impl BatchMetadata {
@@ -363,6 +369,7 @@ impl BatchMetadata {
             note: None,
             created_by_principal: None,
             created_by_class: None,
+            import: false,
         }
     }
 }
@@ -659,10 +666,8 @@ impl fmt::Display for InputTable {
         f.write_str(self.name())
     }
 }
-
 impl FromStr for InputTable {
     type Err = NormaError;
-
     fn from_str(s: &str) -> Result<Self> {
         Self::ALL
             .into_iter()
@@ -670,7 +675,6 @@ impl FromStr for InputTable {
             .ok_or_else(|| NormaError::invalid_request(format!("unknown input table {s:?}")))
     }
 }
-
 /// A staged batch: metadata and every input table, in upload order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -711,7 +715,6 @@ pub struct StagedBatch {
     #[serde(default)]
     pub erasures: Vec<InputErasure>,
 }
-
 impl StagedBatch {
     /// An empty batch.
     #[must_use]
@@ -731,7 +734,6 @@ impl StagedBatch {
             erasures: Vec::new(),
         }
     }
-
     /// Parses an upload for `table` and appends its rows; returns the
     /// number of rows added.
     ///
@@ -765,7 +767,6 @@ impl StagedBatch {
             InputTable::Erasures => add(&mut self.erasures, content_type, bytes),
         }
     }
-
     /// The rows of `table` as NDJSON (empty if the table is empty).
     ///
     /// # Errors
@@ -786,7 +787,6 @@ impl StagedBatch {
             InputTable::Erasures => encode_ndjson(&self.erasures),
         }
     }
-
     /// The number of rows in `table`.
     #[must_use]
     pub fn table_len(&self, table: InputTable) -> usize {

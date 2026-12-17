@@ -91,6 +91,7 @@ pub(super) async fn assemble<M: MapFamily>(
         state_change_count: plan.state_change_count,
         immediate_erasures: plan.immediate_erasures,
         expect_txs: plan.expect_txs,
+        import: batch.meta.import,
     };
     Ok((request, sidecars))
 }

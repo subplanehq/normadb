@@ -108,6 +108,9 @@ for v in db.lookup(["/us/ny/lab/s301"], history=True).results[0].versions:
   (`InvariantViolationError`, `ConflictError`, ...) with every violation in
   `details`.
 - Leaving the `with` block normally commits; an exception discards the batch.
+- `db.batch(producer=..., import_=True)` opens an import batch (admin
+  permission): K7 allows new versions, edges and mention resolutions to start
+  `rejected` in that batch; `mutate` has no such opt-in.
 
 ## System of Record
 

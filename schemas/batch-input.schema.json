@@ -211,7 +211,8 @@
             "rejected",
             "retracted"
           ],
-          "default": "proposed"
+          "default": "proposed",
+          "description": "A new version starts proposed or, under the pack's review rules, verified; K7 rejects rejected and retracted unless the batch is in import mode, which allows rejected."
         },
         "tier": {
           "type": "string"
@@ -294,7 +295,8 @@
             "rejected",
             "retracted"
           ],
-          "default": "proposed"
+          "default": "proposed",
+          "description": "A new edge starts proposed or, under the pack's review rules, verified; K7 rejects rejected and retracted unless the batch is in import mode, which allows rejected."
         },
         "tier": {
           "type": "string"
@@ -385,6 +387,11 @@
               "type": "null"
             }
           ]
+        },
+        "import": {
+          "type": "boolean",
+          "default": false,
+          "description": "Import mode: allow new versions, edges and mention resolutions to start with lifecycle \"rejected\" (K7). Requires the admin permission and is recorded with the batch; only POST /batches accepts this opt-in."
         }
       },
       "additionalProperties": false,

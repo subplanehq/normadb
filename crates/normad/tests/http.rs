@@ -1591,6 +1591,115 @@ async fn concurrent_writers_take_turns_and_never_see_stale_base() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn batch_import_mode_allows_initial_rejected_only() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let alice = anon.as_("alice-token");
+    let writer = anon.as_("writer-token");
+    create_legal(&anon, "law", None).await;
+    let rejected_row = |r: &str, node: &str, text: &str| {
+        json!({
+            "ref": r, "node": node, "variant": "en", "text": text,
+            "source": source(&format!("https://example.org{node}")),
+            "state": {"valid_from": "2000-01-01", "lifecycle": "rejected", "tier": "machine"}
+        })
+    };
+    let normal = run_batch(
+        &alice,
+        "law",
+        &[
+            ("nodes", vec![tnode(TS1)]),
+            ("versions", vec![rejected_row("v1", TS1, T_ORIG)]),
+        ],
+    )
+    .await;
+    assert_eq!(normal["state"], "rejected", "{normal}");
+    assert_eq!(normal["error"]["code"], "invariant_violation");
+    assert_eq!(normal["error"]["details"][0]["rule"], "K7");
+
+    let r = writer
+        .post(
+            "/v1/db/law/batches",
+            &json!({"producer": "migration", "import": true}),
+        )
+        .await;
+    assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.code(), "forbidden");
+
+    let rejected_mutate = json!({
+        "nodes": [tnode(TS2)],
+        "versions": [{
+            "ref": "v2", "node": TS2, "variant": "en", "text": T_ORIG,
+            "source": source("https://example.org/s202"),
+            "state": {"valid_from": "2000-01-01", "lifecycle": "rejected", "tier": "machine"}
+        }]
+    });
+    let r = alice.post("/v1/db/law/mutate", &rejected_mutate).await;
+    assert_eq!(r.status, 422, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.code(), "invariant_violation");
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "K7");
+
+    let id = alice
+        .post(
+            "/v1/db/law/batches",
+            &json!({"producer": "migration", "import": true}),
+        )
+        .await
+        .ok(201)["batch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (table, rows) in [
+        ("nodes", vec![tnode(TS1)]),
+        ("versions", vec![rejected_row("v1", TS1, T_ORIG)]),
+        ("passages", vec![tpassage("v1", T_ORIG)]),
+    ] {
+        alice
+            .put_raw(
+                &format!("/v1/db/law/batches/{id}/records/{table}"),
+                "application/x-ndjson",
+                &ndjson(&rows),
+            )
+            .await
+            .ok(200);
+    }
+    alice
+        .post(&format!("/v1/db/law/batches/{id}/commit"), &json!({}))
+        .await
+        .ok(202);
+    let st = alice.wait_batch("law", &id).await;
+    assert_eq!(st["state"], "committed", "{st}");
+    assert_eq!(st["error"], Value::Null);
+    let v1 = st["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let l = alice
+        .post(
+            "/v1/db/law/lookup",
+            &json!({"as_of": "2024-06-01", "uris": [TS1], "lifecycle": ["rejected"]}),
+        )
+        .await
+        .ok(200);
+    assert_eq!(l["results"][0]["versions"][0]["version_id"], v1, "{l}");
+    assert_eq!(l["results"][0]["versions"][0]["lifecycle"], "rejected");
+    assert_eq!(
+        l["results"][0]["versions"][0]["source"]["producer"],
+        "http-test"
+    );
+    let r = alice
+        .post(
+            "/v1/db/law/mutate",
+            &json!({"state_changes": [{
+                "target": {"type": "version", "id": v1},
+                "set": {"lifecycle": "verified"}
+            }]}),
+        )
+        .await;
+    assert_eq!(r.status, 422, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.code(), "invariant_violation");
+    assert_eq!(r.json()["error"]["details"][0]["rule"], "K7");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn variant_scoped_review_rule_over_http() {
     let server = start(static_config(standard_tokens())).await;
     let anon = Client::new(server.addr(), None);
