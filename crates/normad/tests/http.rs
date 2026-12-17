@@ -1589,3 +1589,60 @@ async fn concurrent_writers_take_turns_and_never_see_stale_base() {
     }
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn variant_scoped_review_rule_over_http() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let alice = anon.as_("alice-token");
+    let pack = format!(
+        "{LEGAL}\n[[review_rule]]\nentity = \"version\"\nkinds = [\"statute_section\"]\nvariants = [\"ar\"]\ntier = \"reviewed\"\nmin_approvals = 1\n"
+    );
+    alice
+        .post("/v1/databases", &json!({"name": "law", "pack_toml": pack}))
+        .await
+        .ok(201);
+    let st = committed(
+        &alice,
+        "law",
+        &[
+            ("nodes", vec![tnode(TS1)]),
+            (
+                "versions",
+                vec![
+                    json!({
+                        "ref": "en", "node": TS1, "variant": "en", "text": T_ORIG,
+                        "source": source("https://example.org/ts1-en"),
+                        "state": {"valid_from": "2000-01-01", "tier": "machine"}
+                    }),
+                    json!({
+                        "ref": "ar", "node": TS1, "variant": "ar", "text": T_ORIG,
+                        "source": source("https://example.org/ts1-ar"),
+                        "state": {"valid_from": "2000-01-01", "tier": "machine"}
+                    }),
+                ],
+            ),
+        ],
+    )
+    .await;
+    let en = st["assigned"]["versions"]["en"].as_u64().unwrap();
+    let ar = st["assigned"]["versions"]["ar"].as_u64().unwrap();
+    let r = alice
+        .post(
+            "/v1/db/law/reviews",
+            &json!({
+                "reviews": [
+                    {"target": {"type": "version", "id": en}, "verdict": "approve", "tier": "reviewed"},
+                    {"target": {"type": "version", "id": ar}, "verdict": "approve", "tier": "reviewed"}
+                ],
+                "apply": true
+            }),
+        )
+        .await
+        .ok(200);
+    assert_eq!(r["targets"][0]["verified"], false, "{r}");
+    assert_eq!(r["targets"][0]["remaining_approvals"], 2, "{r}");
+    assert_eq!(r["targets"][1]["verified"], true, "{r}");
+    assert_eq!(r["targets"][1]["remaining_approvals"], 0, "{r}");
+    server.shutdown().await;
+}

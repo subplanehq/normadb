@@ -16,7 +16,6 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use normadb_canonical::ReviewRow;
 use normadb_maint::run_erasure_pipeline;
-use normadb_pack::model::ReviewRuleDef;
 use normadb_pack::DomainPack;
 use normadb_types::{
     EdgeId, ErrorCode, Identity, Lifecycle, MentionId, NormaError, Permission, TargetType,
@@ -71,6 +70,7 @@ struct Item {
     tier: String,
     author: String,
     kind: Option<String>,
+    variant: Option<String>,
     state_tx: Tx,
 }
 
@@ -92,6 +92,7 @@ fn item(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Item> {
                 tier: s.tier.clone(),
                 author: row.author().to_owned(),
                 kind,
+                variant: Some(row.variant.clone()),
                 state_tx: s.tx,
             })
         }
@@ -104,6 +105,7 @@ fn item(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Item> {
                 tier: s.tier.clone(),
                 author: row.author().to_owned(),
                 kind: Some(row.kind.clone()),
+                variant: None,
                 state_tx: s.tx,
             })
         }
@@ -116,6 +118,7 @@ fn item(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Item> {
                 tier: String::new(),
                 author: row.author().to_owned(),
                 kind: row.expected_kind.clone(),
+                variant: None,
                 state_tx: s.tx,
             })
         }
@@ -151,15 +154,6 @@ struct Eval {
     remaining: u32,
 }
 
-fn rule_matches(rule: &ReviewRuleDef, t: TargetType, kind: Option<&str>, tier: &str) -> bool {
-    rule.entity == t
-        && rule
-            .kinds
-            .as_ref()
-            .is_none_or(|ks| kind.is_some_and(|k| ks.iter().any(|x| x == k)))
-        && rule.tier.as_deref().is_none_or(|r| r == tier)
-}
-
 /// The review rules of spec 05 §8 for granting `tier` to `item` given
 /// `reviews` (every review of the target, the new ones included): every
 /// matching rule (one approval by anyone when none matches) and no reject
@@ -180,12 +174,7 @@ fn evaluate(pack: &DomainPack, t: TargetType, item: &Item, tier: &str, reviews: 
         .collect();
     let mut remaining = 0u32;
     let mut failed = blocked_by_reject;
-    let rules: Vec<&ReviewRuleDef> = pack
-        .definition()
-        .review_rule
-        .iter()
-        .filter(|r| rule_matches(r, t, item.kind.as_deref(), tier))
-        .collect();
+    let rules = pack.review_rules_for(t, item.kind.as_deref(), item.variant.as_deref(), tier);
     if rules.is_empty() {
         if approvals.is_empty() {
             remaining = 1;

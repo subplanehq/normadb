@@ -13,6 +13,7 @@ use crate::model::{
     Anchor, ClipSpec, Direction, EdgeKindDef, GraphPriorityComponent, InvariantDef, PackDefinition,
     TargetType, VectorMetric,
 };
+use crate::review_rules::variant_rule_errors;
 use crate::schema::{
     check_pattern, is_registry_filter, is_registry_tokenizer, is_valid_name, parse_semver,
     NodeKindIndex, FIRST_PACK_FLAG_BIT, LAST_PACK_FLAG_BIT, MAX_BOOST, MAX_B_MILLI,
@@ -586,6 +587,9 @@ impl<'a> Validator<'a> {
                     }
                 }
             }
+            for (path, message) in variant_rule_errors(r, i, &def.review_rule[..i]) {
+                self.err(path, message);
+            }
             if let Some(t) = &r.tier {
                 if !self.tiers.contains(t.as_str()) {
                     self.err(format!("{path}.tier"), format!("unknown tier {t:?}"));
@@ -612,7 +616,6 @@ impl<'a> Validator<'a> {
             }
         }
     }
-
     fn facets(&mut self) {
         let def = self.def;
         self.names("facet", def.facet.iter().map(|f| f.name.as_str()));
@@ -633,7 +636,6 @@ impl<'a> Validator<'a> {
             }
         }
     }
-
     fn vector_spaces(&mut self) {
         let def = self.def;
         self.names(
@@ -677,7 +679,6 @@ impl<'a> Validator<'a> {
             }
         }
     }
-
     fn analysis(&mut self) {
         let def = self.def;
         self.names("pattern", def.pattern.iter().map(|p| p.name.as_str()));
@@ -686,7 +687,6 @@ impl<'a> Validator<'a> {
                 self.err(format!("pattern[{i}].regex"), e);
             }
         }
-
         self.names("analyzer", def.analyzer.iter().map(|a| a.name.as_str()));
         for (i, a) in def.analyzer.iter().enumerate() {
             let path = format!("analyzer[{i}]");

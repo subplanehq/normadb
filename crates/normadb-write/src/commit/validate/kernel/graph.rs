@@ -248,6 +248,10 @@ pub(crate) fn check_claim_evidence(
 }
 
 impl Validator<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a flat lifecycle check; the arguments are the transition's inputs"
+    )]
     fn transition(
         &mut self,
         tt: TargetType,
@@ -255,6 +259,7 @@ impl Validator<'_> {
         old: Option<(Lifecycle, &str, Tx)>,
         new: (Lifecycle, &str),
         kind: Option<&str>,
+        variant: Option<&str>,
         author: &str,
     ) {
         let name = crate::commit::target_type_name(tt);
@@ -287,6 +292,7 @@ impl Validator<'_> {
         let subject = ReviewSubject {
             target_type: tt,
             kind,
+            variant,
             author,
             tier: new.1,
             last_state_tx: old.map(|o| o.2),
@@ -327,6 +333,7 @@ impl Validator<'_> {
                 old,
                 (new.lifecycle, &new.tier),
                 kind.as_deref(),
+                Some(&row.variant),
                 row.author(),
             );
         }
@@ -342,6 +349,7 @@ impl Validator<'_> {
                 old,
                 (new.lifecycle, &new.tier),
                 Some(&row.kind),
+                None,
                 row.author(),
             );
         }
@@ -357,6 +365,7 @@ impl Validator<'_> {
                 old,
                 (new.lifecycle, ""),
                 row.expected_kind.as_deref(),
+                None,
                 row.author(),
             );
         }

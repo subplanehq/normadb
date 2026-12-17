@@ -28,6 +28,7 @@ pub mod compiled;
 pub mod evolution;
 pub mod hash;
 pub mod model;
+mod review_rules;
 pub mod schema;
 pub mod validate;
 

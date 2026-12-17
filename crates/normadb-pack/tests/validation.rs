@@ -814,3 +814,49 @@ fn asserted_at_priority_components() {
     );
     assert_rejects(&tuple(", \"asserted_at\""), "asserted_at");
 }
+
+#[test]
+fn variant_scoped_review_rules() {
+    let rule = |kinds: &str, variants: &str, min: u32| {
+        format!(
+            "\n[[review_rule]]\nentity = \"version\"\nkinds = [{kinds}]\nvariants = [{variants}]\nmin_approvals = {min}\n"
+        )
+    };
+    let scoped = format!("{MINIMAL}{}", rule("\"section\"", "\"ar\"", 1));
+    let parsed = DomainPack::parse(&scoped).unwrap();
+    assert_eq!(parsed.definition().review_rule.len(), 3);
+    assert_eq!(
+        parsed.definition().review_rule[2].variants.as_deref(),
+        Some(["ar".to_owned()].as_slice())
+    );
+
+    let disjoint = format!(
+        "{scoped}{}{}",
+        rule("\"section\"", "\"fr\"", 2),
+        rule("\"term\"", "\"ar\"", 3)
+    );
+    DomainPack::parse(&disjoint).unwrap();
+
+    let themed = |tier: &str, min: u32| {
+        rule("\"section\"", "\"ar\"", min).replace(
+            &format!("min_approvals = {min}"),
+            &format!("tier = \"{tier}\"\nmin_approvals = {min}"),
+        )
+    };
+    let tiers = format!("{MINIMAL}{}{}", themed("machine", 1), themed("expert", 2));
+    DomainPack::parse(&tiers).unwrap();
+
+    let overlap = format!(
+        "{scoped}{}",
+        rule("\"section\", \"term\"", "\"ar\", \"fr\"", 2)
+    );
+    assert_rejects(&overlap, "same node kind and variant");
+
+    let empty = format!("{MINIMAL}{}", rule("\"section\"", "", 1));
+    assert_rejects(&empty, "variants");
+
+    let edge = format!(
+        "{MINIMAL}\n[[review_rule]]\nentity = \"edge\"\nvariants = [\"en\"]\nmin_approvals = 1\n"
+    );
+    assert_rejects(&edge, "variants");
+}

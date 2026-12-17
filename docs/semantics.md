@@ -42,7 +42,10 @@ over an interval).
 
 - **Lifecycle & review:** Versions and edges move through declared lifecycle
   states and authority tiers (e.g. machine-extracted vs human-reviewed) with
-  immutable review records.
+  immutable review records. Review rules match the entity, kinds and tier,
+  and for versions an optional `variants` list: a variant-scoped rule
+  overrides unscoped rules for that variant, while overlapping variant-scoped
+  rules for the same subject are rejected at pack validation.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist.

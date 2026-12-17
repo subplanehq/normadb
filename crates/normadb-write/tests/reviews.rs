@@ -307,3 +307,97 @@ async fn request_validation() {
     let e = db.reviews(&bob(), &[], true).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidRequest);
 }
+
+fn variant_pack() -> String {
+    format!(
+        "{KT}\n[[review_rule]]\nentity = \"version\"\nkinds = [\"section\"]\nvariants = [\"ar\"]\ntier = \"reviewed\"\nmin_approvals = 1\n"
+    )
+}
+
+#[tokio::test]
+async fn variant_scoped_rule_overrides_the_unscoped_rule() {
+    let db = db(&variant_pack()).await;
+    let o = db
+        .ok(&B::new()
+            .node("/s/1", "section", json!({}))
+            .version("en", "/s/1", "English.", json!({"variant": "en"}))
+            .version("ar", "/s/1", "Arabic.", json!({"variant": "ar"})))
+        .await;
+    let en = o.assigned.versions["en"].get();
+    let ar = o.assigned.versions["ar"].get();
+    let out = db
+        .reviews(
+            &alice(),
+            &[
+                (TargetType::Version, en, "approve", Some("reviewed")),
+                (TargetType::Version, ar, "approve", Some("reviewed")),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !out.targets[0].verified,
+        "the unscoped rule still governs the en variant"
+    );
+    assert_eq!(out.targets[0].remaining_approvals, 2);
+    assert!(
+        out.targets[1].verified,
+        "the ar variant uses only the variant-scoped rule"
+    );
+    let snap = db.snap().await;
+    assert_eq!(
+        snap.version_state(ver(en)).unwrap().lifecycle,
+        Lifecycle::Proposed
+    );
+    assert_eq!(
+        snap.version_state(ver(ar)).unwrap().lifecycle,
+        Lifecycle::Verified
+    );
+    let t = db
+        .reviews(
+            &bob(),
+            &[(TargetType::Version, en, "approve", Some("reviewed"))],
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!t.targets[0].verified);
+    assert_eq!(t.targets[0].remaining_approvals, 1);
+    let t = db
+        .reviews(
+            &carol(),
+            &[(TargetType::Version, en, "approve", Some("reviewed"))],
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(t.targets[0].verified);
+}
+
+#[tokio::test]
+async fn variant_scoped_rule_applies_on_the_builder_path() {
+    let db = db(&variant_pack()).await;
+    let o = db
+        .ok(&B::new()
+            .node("/s/1", "section", json!({}))
+            .version(
+                "ar",
+                "/s/1",
+                "Arabic.",
+                json!({"variant": "ar", "state": {"valid_from": "2000-01-01", "lifecycle": "verified", "tier": "reviewed"}}),
+            )
+            .approve("version", "ar"))
+        .await;
+    assert!(o.assigned.versions.contains_key("ar"));
+    let b = B::new()
+        .node("/s/2", "section", json!({}))
+        .version(
+            "en",
+            "/s/2",
+            "English.",
+            json!({"variant": "en", "state": {"valid_from": "2000-01-01", "lifecycle": "verified", "tier": "reviewed"}}),
+        )
+        .approve("version", "en");
+    assert_rule(db.commit(&b).await, ErrorCode::ReviewRequired, "K7");
+}

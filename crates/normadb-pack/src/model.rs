@@ -560,6 +560,9 @@ pub struct ReviewRuleDef {
     /// Node kinds (versions, mentions) or edge kinds (edges); `None` = all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<String>>,
+    /// Node variants the rule matches; `None` = every variant (version rules only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variants: Option<Vec<String>>,
     /// The tier being granted; `None` = all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
@@ -945,7 +948,6 @@ pub struct ClosureStep {
     /// Direction relative to the current node.
     pub direction: Direction,
 }
-
 /// `[[closure_profile.rule]]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -964,7 +966,6 @@ pub struct ClosureRule {
     /// Excerpt mode.
     pub excerpt: ExcerptMode,
 }
-
 /// `[[closure_profile]]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -979,7 +980,6 @@ pub struct ClosureProfileDef {
     #[serde(default)]
     pub rule: Vec<ClosureRule>,
 }
-
 fn default_true() -> bool {
     true
 }

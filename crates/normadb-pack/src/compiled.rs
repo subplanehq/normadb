@@ -14,13 +14,13 @@ use std::cmp::Ordering;
 )]
 use std::collections::{BTreeSet, HashMap};
 
-use normadb_types::{Assertion, Day, Lifecycle, NormaError, Result, Sha256};
+use normadb_types::{Assertion, Day, Lifecycle, NormaError, Result, Sha256, TargetType};
 
 use crate::hash;
 use crate::model::{
     AnalyzerDef, AssertionRequirement, ClosureProfileDef, EdgeKindDef, FacetDef,
-    GraphPriorityComponent, LexicalFieldDef, NodeKindDef, PackDefinition, PatternDef, TierDef,
-    VectorSpaceDef,
+    GraphPriorityComponent, LexicalFieldDef, NodeKindDef, PackDefinition, PatternDef,
+    ReviewRuleDef, TierDef, VectorSpaceDef,
 };
 use crate::schema::{NodeKindIndex, REVERIFY_NEEDED, REVERIFY_NEEDED_BIT};
 use crate::validate::validate_definition;
@@ -179,6 +179,50 @@ impl DomainPack {
     #[inline]
     pub fn definition(&self) -> &PackDefinition {
         &self.def
+    }
+
+    /// The validation review rules that govern a review subject of `entity`
+    /// and item `kind`, `variant` and `tier`.
+    ///
+    /// A rule without `variants` matches every variant of its node kind; a
+    /// variant-scoped rule matches only its listed variants. When any
+    /// variant-scoped rule matches, only those rules apply and unscoped
+    /// rules are ignored; otherwise every matching unscoped rule applies.
+    /// Pack validation rejects overlapping variant-scoped rules, so at most
+    /// one applies to a subject.
+    #[must_use]
+    pub fn review_rules_for(
+        &self,
+        entity: TargetType,
+        kind: Option<&str>,
+        variant: Option<&str>,
+        tier: &str,
+    ) -> Vec<&ReviewRuleDef> {
+        let matches = |r: &ReviewRuleDef| {
+            r.entity == entity
+                && r.kinds
+                    .as_ref()
+                    .is_none_or(|ks| kind.is_some_and(|k| ks.iter().any(|x| x == k)))
+                && r.variants
+                    .as_ref()
+                    .is_none_or(|vs| variant.is_some_and(|v| vs.iter().any(|x| x == v)))
+                && r.tier.as_deref().is_none_or(|t| t == tier)
+        };
+        let scoped: Vec<&ReviewRuleDef> = self
+            .def
+            .review_rule
+            .iter()
+            .filter(|r| r.variants.is_some() && matches(r))
+            .collect();
+        if scoped.is_empty() {
+            self.def
+                .review_rule
+                .iter()
+                .filter(|r| r.variants.is_none() && matches(r))
+                .collect()
+        } else {
+            scoped
+        }
     }
 
     /// The pack hash (spec 05 §1).

@@ -7,6 +7,12 @@ document that gives a database its domain rules.
 
 - `DomainPack::parse(toml)`: parse and validate into a compiled pack;
   `DomainPack::hash()` is the canonical hash that pins a database to a pack.
+- `DomainPack::review_rules_for(entity, kind, variant, tier)`: the review
+  rules governing a subject. A rule with `variants` matches only those
+  variants and overrides unscoped rules for the same subject; an unscoped
+  rule matches every variant and all matching unscoped rules apply. Pack
+  validation rejects overlapping variant-scoped rules at the same
+  specificity.
 - `PackDefinition`, `validate_definition`: the serde model and its checks.
 - `pack_hash`, `canonical_json`: hashing over canonical JSON.
 - `classify_pack_change`: online, layout or forbidden pack changes.

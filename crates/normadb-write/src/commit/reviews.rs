@@ -29,6 +29,8 @@ pub(crate) struct ReviewSubject<'a> {
     pub(crate) target_type: TargetType,
     /// Node kind (versions), edge kind (edges) or expected kind (mentions).
     pub(crate) kind: Option<&'a str>,
+    /// Version variant (versions only).
+    pub(crate) variant: Option<&'a str>,
     /// The principal that committed the item, or its `source.producer` when
     /// none was recorded (items written before format 3).
     pub(crate) author: &'a str,
@@ -53,28 +55,13 @@ pub(crate) struct ReviewEval {
     pub(crate) failures: Vec<String>,
 }
 
-fn rule_matches(rule: &ReviewRuleDef, s: &ReviewSubject<'_>) -> bool {
-    if rule.entity != s.target_type {
-        return false;
-    }
-    if let Some(kinds) = &rule.kinds {
-        match s.kind {
-            Some(k) if kinds.iter().any(|x| x == k) => {}
-            _ => return false,
-        }
-    }
-    if let Some(t) = &rule.tier {
-        if t != s.tier {
-            return false;
-        }
-    }
-    true
-}
-
 fn describe(rule: &ReviewRuleDef) -> String {
     let mut parts = vec![format!("entity={:?}", rule.entity)];
     if let Some(k) = &rule.kinds {
         parts.push(format!("kinds={k:?}"));
+    }
+    if let Some(v) = &rule.variants {
+        parts.push(format!("variants={v:?}"));
     }
     if let Some(t) = &rule.tier {
         parts.push(format!("tier={t:?}"));
@@ -112,12 +99,12 @@ pub(crate) fn evaluate(
         })
         .collect();
 
-    let matching: Vec<&ReviewRuleDef> = pack
-        .definition()
-        .review_rule
-        .iter()
-        .filter(|r| rule_matches(r, subject))
-        .collect();
+    let matching = pack.review_rules_for(
+        subject.target_type,
+        subject.kind,
+        subject.variant,
+        subject.tier,
+    );
     if matching.is_empty() {
         if approvals.is_empty() {
             eval.remaining = 1;

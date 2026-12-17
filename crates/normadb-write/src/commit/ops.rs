@@ -111,15 +111,16 @@ fn conflict(rule: &str, msg: impl Into<String>, target: serde_json::Value) -> No
     )
 }
 
-/// Current lifecycle, tier, author, kind and last state tx of an item.
+/// Current lifecycle, tier, author, kind, variant and last state tx of an
+/// item.
 struct ItemInfo {
     lifecycle: Lifecycle,
     tier: String,
     author: String,
     kind: Option<String>,
+    variant: Option<String>,
     state_tx: Option<Tx>,
 }
-
 fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo> {
     match t {
         TargetType::Version => {
@@ -135,6 +136,7 @@ fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo
                 tier: s.tier.clone(),
                 author: row.author().to_owned(),
                 kind: node_kind(snap, row.node_id).map(Cow::into_owned),
+                variant: Some(row.variant.clone()),
                 state_tx: Some(s.tx),
             })
         }
@@ -151,6 +153,7 @@ fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo
                 tier: s.tier.clone(),
                 author: row.author().to_owned(),
                 kind: Some(row.kind.clone()),
+                variant: None,
                 state_tx: Some(s.tx),
             })
         }
@@ -170,13 +173,13 @@ fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo
                 tier: String::new(),
                 author: row.author().to_owned(),
                 kind: row.expected_kind.clone(),
+                variant: None,
                 state_tx: Some(s.tx),
             })
         }
         TargetType::Node | TargetType::NodeAttrs => None,
     }
 }
-
 /// Whether a tier of rank `have` satisfies a requested tier.
 fn tier_ok(pack: &DomainPack, have: &str, want: &str) -> bool {
     match (pack.tier_by_name(have), pack.tier_by_name(want)) {
@@ -184,7 +187,6 @@ fn tier_ok(pack: &DomainPack, have: &str, want: &str) -> bool {
         _ => have == want,
     }
 }
-
 impl Committer {
     /// Records reviews (spec 08 §6.4) and, with `apply`, verifies every
     /// target whose review rules they satisfy. Requires the `review`
@@ -203,7 +205,6 @@ impl Committer {
     ) -> Result<ReviewsOutcome> {
         Box::pin(self.reviews_commit(request, identity, false)).await
     }
-
     /// [`submit_reviews`](Self::submit_reviews) committed through the
     /// write-ahead log (spec 03 §7.3): the commit adds a WAL entry instead
     /// of a segment.
@@ -219,7 +220,6 @@ impl Committer {
     ) -> Result<ReviewsOutcome> {
         Box::pin(self.reviews_commit(request, identity, true)).await
     }
-
     async fn reviews_commit(
         &self,
         request: ReviewsRequest,
@@ -276,7 +276,6 @@ impl Committer {
                 order.push((r.target_type, r.target_id));
             }
         }
-
         let mut targets = Vec::with_capacity(order.len());
         let mut state_changes = 0u64;
         for &(t, id) in &order {
@@ -310,6 +309,7 @@ impl Committer {
             let subject = ReviewSubject {
                 target_type: t,
                 kind: info.kind.as_deref(),
+                variant: info.variant.as_deref(),
                 author: &info.author,
                 tier: if t == TargetType::Mention { "" } else { &want },
                 last_state_tx: info.state_tx,
