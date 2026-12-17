@@ -150,8 +150,8 @@ struct BatchHistory {
     batches: BTreeMap<String, Tx>,
     /// Shards with a `batch_id` indexed since the last checkpoint.
     dirty: BTreeSet<String>,
-    /// Every shard of the checkpoint.
-    shards: BTreeSet<String>,
+    /// Every shard of the checkpoint, with the hash of its bytes.
+    shards: BTreeMap<String, Sha256>,
 }
 
 /// The legacy persisted form of a [`BatchHistory`], `_batches.json`
@@ -168,14 +168,16 @@ struct BatchIndexCheckpoint {
 const BATCH_INDEX_FORMAT: u32 = 1;
 
 /// The root of the sharded checkpoint, `_batches/_index.json`: the commit
-/// every listed shard is complete up to, with its manifest hash.
+/// every listed shard is complete up to, with its manifest hash, and the
+/// hash of each shard's bytes, so that a shard the root outlived (an
+/// unsynced overwrite lost to power loss) is detected.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchShardIndex {
     format: u32,
     scanned: u64,
     sha256: Sha256,
-    shards: BTreeSet<String>,
+    shards: BTreeMap<String, Sha256>,
 }
 
 /// One shard of the checkpoint, `_batches/<shard>.json`.
@@ -188,7 +190,7 @@ struct BatchShard {
 }
 
 /// The format of `_batches/`.
-const BATCH_SHARD_FORMAT: u32 = 2;
+const BATCH_SHARD_FORMAT: u32 = 3;
 
 /// How many newly indexed commits trigger a rewrite of the batch index
 /// checkpoint.

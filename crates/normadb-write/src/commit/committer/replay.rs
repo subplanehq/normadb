@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::build::{
     load_segment_data, segment::load_wal_data, AssignedIds, LoadScope, SegmentData, StagedBatch,
@@ -104,13 +104,13 @@ impl Committer {
 
     /// The sharded checkpoint of the batch index (its `scanned`, shards and
     /// entries), when its root is readable and verifies against the log at
-    /// or below `head_tx` and every shard it lists is readable. A shard may
-    /// hold entries above `scanned` (written before a root that was never
-    /// written): they are true, since manifests never change.
+    /// or below `head_tx` and every shard it lists has the hash it records.
+    /// A shard may hold entries above `scanned` (written before a root that
+    /// was never written): they are true, since manifests never change.
     async fn load_batch_shards(
         &self,
         head_tx: Tx,
-    ) -> Result<Option<(u64, BTreeSet<String>, BTreeMap<String, Tx>)>> {
+    ) -> Result<Option<(u64, BTreeMap<String, Sha256>, BTreeMap<String, Tx>)>> {
         let root = layout::batch_shard_path(layout::BATCH_SHARD_INDEX)?;
         let Some(bytes) = self.store.client().get_opt(&root).await? else {
             return Ok(None);
@@ -135,22 +135,16 @@ impl Committer {
             Err(e) => return Err(e),
         }
         let mut batches = BTreeMap::new();
-        for shard in &ix.shards {
+        for (shard, sha256) in &ix.shards {
             let path = layout::batch_shard_path(shard)?;
-            let Some(bytes) = self.store.client().get_opt(&path).await? else {
-                tracing::warn!(shard = %shard, "ignoring a batch index with a missing shard");
+            let bytes = self.store.client().get_opt(&path).await?;
+            let s = bytes
+                .filter(|b| Sha256::digest(b) == *sha256)
+                .and_then(|b| serde_json::from_slice::<BatchShard>(&b).ok());
+            let Some(s) = s else {
+                tracing::warn!(shard = %shard, "ignoring a batch index with a missing or stale shard");
                 return Ok(None);
             };
-            let s: BatchShard = match serde_json::from_slice(&bytes) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(shard = %shard, error = %e, "ignoring a batch index with an unreadable shard");
-                    return Ok(None);
-                }
-            };
-            if s.format != BATCH_SHARD_FORMAT || s.shard != *shard {
-                return Ok(None);
-            }
             batches.extend(s.batches);
         }
         Ok(Some((ix.scanned, ix.shards, batches)))
@@ -185,11 +179,14 @@ impl Committer {
 
     /// Writes the checkpoint of `h`, best-effort: a failure only costs a
     /// later committer more reads. Only the shards that gained entries since
-    /// the last checkpoint are rewritten, then the root.
+    /// the last checkpoint are rewritten, then the root with every shard's
+    /// hash: nothing is synced, since a reader drops a checkpoint whose
+    /// shards do not match their hashes.
     pub(super) async fn save_batch_index(&self, h: &mut BatchHistory) {
         let Some(tx) = Tx::new(h.scanned) else {
             return;
         };
+        let mut shards = h.shards.clone();
         let written: Result<()> = async {
             let (_, sha256) = self.store.read_manifest_arc(tx).await?;
             let mut by_shard: BTreeMap<String, BTreeMap<String, Tx>> = h
@@ -211,6 +208,7 @@ impl Committer {
                 let bytes = serde_json::to_vec(&record).map_err(|e| {
                     NormaError::invalid_request(format!("encoding a batch index shard: {e}"))
                 })?;
+                shards.insert(record.shard.clone(), Sha256::digest(&bytes));
                 self.store
                     .client()
                     .put_overwrite_best_effort(
@@ -219,13 +217,11 @@ impl Committer {
                     )
                     .await?;
             }
-            let mut shards = h.shards.clone();
-            shards.extend(h.dirty.iter().cloned());
             let root = BatchShardIndex {
                 format: BATCH_SHARD_FORMAT,
                 scanned: h.scanned,
                 sha256,
-                shards,
+                shards: shards.clone(),
             };
             let bytes = serde_json::to_vec(&root).map_err(|e| {
                 NormaError::invalid_request(format!("encoding the batch index root: {e}"))
@@ -242,8 +238,8 @@ impl Committer {
         match written {
             Ok(()) => {
                 h.saved = h.scanned;
-                let dirty = std::mem::take(&mut h.dirty);
-                h.shards.extend(dirty);
+                h.dirty.clear();
+                h.shards = shards;
             }
             Err(e) => tracing::warn!(error = %e, "batch index checkpoint not written"),
         }

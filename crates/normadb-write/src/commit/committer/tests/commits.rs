@@ -3,8 +3,8 @@ use std::sync::Arc;
 use crate::build::{load_segment_data, load_version_texts, LoadScope, StagedBatch};
 use bytes::Bytes;
 use normadb_pack::DomainPack;
-use normadb_store::{layout, DatabaseStore, ObjectStoreClient};
-use normadb_types::{Identity, Permission, Sha256, VersionId};
+use normadb_store::{layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
+use normadb_types::{BatchId, Identity, Permission, Sha256, VersionId};
 
 use crate::commit::committer::{
     BatchIndexCheckpoint, Committer, OutcomeCache, BATCH_INDEX_FORMAT, MAX_CACHED_OUTCOMES,
@@ -149,6 +149,112 @@ async fn a_restarted_committer_reads_only_the_log_above_the_batch_index_checkpoi
     );
     assert_eq!(st.history.saved, head.tx.get(), "and replaced");
     drop(st);
+}
+
+async fn checkpoint(store: &DatabaseStore, c: &Committer) {
+    let head = store.read_head(None).await.unwrap().0;
+    let mut st = c.lock().await;
+    c.catch_up_batches(&mut st.history, head.tx).await.unwrap();
+    c.save_batch_index(&mut st.history).await;
+    let saved = st.history.saved;
+    drop(st);
+    assert_eq!(saved, head.tx.get());
+}
+
+#[derive(Debug, Default)]
+struct StepLog(std::sync::Mutex<Vec<(&'static str, std::path::PathBuf)>>);
+
+impl LocalWriteProbe for StepLog {
+    fn observe(&self, step: &LocalWriteStep<'_>) {
+        let entry = match *step {
+            LocalWriteStep::Renamed { dest, .. } => ("renamed", dest.to_path_buf()),
+            LocalWriteStep::FileSynced(f) => ("file_synced", f.to_path_buf()),
+            LocalWriteStep::DirSynced(d) => ("dir_synced", d.to_path_buf()),
+            _ => return,
+        };
+        self.0.lock().unwrap().push(entry);
+    }
+}
+
+#[tokio::test]
+async fn a_checkpoint_root_over_a_shard_reverted_by_power_loss_does_not_commit_a_batch_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(StepLog::default());
+    let client = ObjectStoreClient::local_fs_with_probe(dir.path(), Arc::clone(&log) as _).unwrap();
+    let store = Arc::new(DatabaseStore::new(client));
+    let pack = DomainPack::parse(include_str!("../../../../tests/common/kt.pack.toml")).unwrap();
+    crate::commit::create_database(&store, &pack, None, "creator")
+        .await
+        .unwrap();
+    let who = Identity::new(
+        "alice",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [Permission::Read, Permission::Write],
+    )
+    .unwrap();
+    let named = |n: usize, id: &str| {
+        let mut b = batch(n);
+        b.meta.batch_id = BatchId::parse(id).unwrap();
+        b
+    };
+    let (first, second) = (
+        named(1, "01J00000000000000000000001"),
+        named(2, "01J00000000000000000000002"),
+    );
+    let shard_key =
+        layout::batch_shard_path(&layout::batch_shard("01J00000000000000000000001")).unwrap();
+    assert_eq!(
+        shard_key,
+        layout::batch_shard_path(&layout::batch_shard("01J00000000000000000000002")).unwrap()
+    );
+    let shard_file = dir.path().canonicalize().unwrap().join(&shard_key);
+    let root_file = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(layout::batch_shard_path(layout::BATCH_SHARD_INDEX).unwrap());
+
+    let c = Committer::start(Arc::clone(&store), "w").await.unwrap();
+    c.stage_build_and_commit(&first, &who).await.unwrap();
+    checkpoint(&store, &c).await;
+    let before_loss = std::fs::read(&shard_file).unwrap();
+    let o2 = c.stage_build_and_commit(&second, &who).await.unwrap();
+    log.0.lock().unwrap().clear();
+    checkpoint(&store, &c).await;
+    drop(c);
+
+    let steps = log.0.lock().unwrap().clone();
+    let shard_renamed = steps
+        .iter()
+        .position(|(k, p)| *k == "renamed" && *p == shard_file)
+        .unwrap();
+    let root_renamed = steps
+        .iter()
+        .position(|(k, p)| *k == "renamed" && *p == root_file)
+        .unwrap();
+    assert!(shard_renamed < root_renamed);
+    let shard_durable_before_root = steps[shard_renamed..root_renamed].iter().any(|(k, p)| {
+        (*k == "file_synced" && *p == shard_file)
+            || (*k == "dir_synced" && Some(p.as_path()) == shard_file.parent())
+    });
+    if !shard_durable_before_root {
+        std::fs::write(&shard_file, &before_loss).unwrap();
+    }
+
+    let c2 = Committer::start(Arc::clone(&store), "w2").await.unwrap();
+    let head = store.read_head(None).await.unwrap().0;
+    assert_eq!(
+        c2.stage_build_and_commit(&second, &who).await.unwrap(),
+        o2,
+        "the retried batch is recognised"
+    );
+    assert_eq!(
+        store.read_head(None).await.unwrap().0.tx,
+        head.tx,
+        "and not committed twice"
+    );
 }
 
 #[tokio::test]
