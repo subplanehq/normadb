@@ -393,6 +393,7 @@ impl LoadedCommit {
             .await?;
         let n = g.entry_count();
         let mut heads = Vec::with_capacity(n);
+        let mut owners = g.node_slices().peekable();
         let mut start = 0;
         while start < n {
             let end = start.saturating_add(EDGE_HEAD_CHUNK).min(n);
@@ -400,11 +401,19 @@ impl LoadedCommit {
                 None => FetchedRanges::new(),
                 Some(r) => self.fetch_ranges(si, "graph.out", vec![r], &limit).await?,
             };
-            for e in g.entries(start..end, &fetched)? {
+            for (pos, e) in (start..end).zip(g.entries(start..end, &fetched)?) {
                 let id = s.rows.edge_id(e.edge_ord(), &pages)?.ok_or_else(|| {
                     NormaError::corrupt(format!("graph entry with unknown EdgeOrd {}", e.edge_ord))
                 })?;
-                heads.push(EdgeHead::of_entry(id, &e));
+                while owners.next_if(|(_, r)| r.end <= pos).is_some() {}
+                let owner = owners
+                    .peek()
+                    .filter(|(_, r)| r.contains(&pos))
+                    .map(|&(node, _)| node)
+                    .ok_or_else(|| {
+                        NormaError::corrupt(format!("graph entry {pos} has no source node"))
+                    })?;
+                heads.push(EdgeHead::of_entry(id, &e, owner, Direction::Out));
             }
             start = end;
         }

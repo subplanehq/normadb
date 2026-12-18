@@ -242,6 +242,17 @@ impl LazyGraphSidecar {
         self.idx.may_contain_node(nid)
     }
 
+    /// Each node with adjacency and the positions of its entries in
+    /// `ents`, in file order.
+    pub fn node_slices(&self) -> impl Iterator<Item = (NodeId, Range<usize>)> + '_ {
+        (0..self.idx.m).filter_map(|i| {
+            let r = self.idx.slice_range(i);
+            self.idx
+                .node_at(i)
+                .map(|n| (n, r.start / ENTRY_LEN..r.end / ENTRY_LEN))
+        })
+    }
+
     /// The number of entries in the node's slice (0 if it is absent).
     #[must_use]
     pub fn node_len(&self, nid: NodeId) -> usize {

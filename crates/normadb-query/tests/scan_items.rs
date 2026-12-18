@@ -727,3 +727,98 @@ async fn edge_scans_hide_spans_on_versions_the_caller_cannot_read() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_scans_hide_edges_whose_ends_the_caller_cannot_read() {
+    let db = db(LEGAL).await;
+    let sealed = json!({"acl": {"allow": [SEALED]}});
+    let mut b = B::new()
+        .node(S1, "statute_section", json!({}))
+        .node(S2, "statute_section", json!({}))
+        .node(S3, "statute_section", json!({}))
+        .node(G, "guidance", json!({}))
+        .node(G2, "guidance", json!({}))
+        .node(TERM, "defined_term", json!({}))
+        .vp("v1", S1, "Section one on wages.", json!({}))
+        .vp("v2", S2, "Section two on wages.", json!({}))
+        .vp("v3", S3, "Sealed section on wages.", state(sealed.clone()))
+        .vp("g", G, GTEXT, json!({}))
+        .vp("g2", G2, G2TEXT, state(sealed))
+        .edge("open", "special_rule_of", S1, S2, json!({}))
+        .edge("to_hidden", "special_rule_of", S1, S3, json!({}))
+        .edge("from_hidden", "special_rule_of", S3, S2, json!({}))
+        .edge(
+            "via_open",
+            "uses_term",
+            G,
+            "unused",
+            json!({"dst": null, "dst_mention": {"ref": "mo"}}),
+        )
+        .edge(
+            "via_sealed",
+            "uses_term",
+            G,
+            "unused",
+            json!({"dst": null, "dst_mention": {"ref": "ms"}}),
+        );
+    let resolved =
+        json!({"resolution": {"node": TERM, "confidence": 9000, "lifecycle": "proposed"}});
+    mention(
+        &mut b,
+        "mo",
+        json!({"ref": "g"}),
+        GTEXT,
+        "wage",
+        resolved.clone(),
+    );
+    mention(&mut b, "ms", json!({"ref": "g2"}), G2TEXT, "wage", resolved);
+    let o = db.ok(&b).await;
+    let e = |refs: &[&str]| {
+        let mut v: Vec<u64> = refs.iter().map(|r| eid(&o, r).get()).collect();
+        v.sort_unstable();
+        v
+    };
+    let public = reader(&[]);
+    let insider = reader(&[SEALED]);
+    let all = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY});
+    let from_s1 = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                         "filter": {"src_uri": S1}});
+    let to_s2 = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                       "filter": {"dst_uri": S2}});
+    let from_s3 = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                         "filter": {"src_uri": S3}});
+    for engine in [&db.engine, &db.ranged] {
+        check(engine, &public, &all, &e(&["open", "via_open"])).await;
+        check(
+            engine,
+            &insider,
+            &all,
+            &e(&["open", "to_hidden", "from_hidden", "via_open", "via_sealed"]),
+        )
+        .await;
+        check(engine, &public, &from_s1, &e(&["open"])).await;
+        check(engine, &insider, &from_s1, &e(&["open", "to_hidden"])).await;
+        check(engine, &public, &to_s2, &e(&["open"])).await;
+        check(engine, &insider, &to_s2, &e(&["open", "from_hidden"])).await;
+        check(engine, &public, &from_s3, &[]).await;
+    }
+
+    let overlay = B::new().edge("late", "special_rule_of", S2, S3, json!({}));
+    let batch = build_overlay(&db, &overlay).await;
+    for who in [&public, &insider] {
+        for body in [&all, &from_s1, &to_s2] {
+            let mut body = body.clone();
+            body["overlay"] = json!(batch);
+            body["count"] = json!(true);
+            let index = scan(&db.engine, who, &body).await;
+            let snap = scan(&db.reconstructed, who, &body).await;
+            assert_eq!(ids(&index), ids(&snap), "{body}");
+            assert_eq!(index.total_count, snap.total_count, "{body}");
+            assert_eq!(index.edges, snap.edges, "{body}");
+        }
+    }
+    let mut body = all.clone();
+    body["overlay"] = json!(batch);
+    let snap = scan(&db.reconstructed, &public, &body).await;
+    assert_eq!(ids(&snap), e(&["open", "via_open"]));
+}

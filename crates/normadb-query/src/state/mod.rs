@@ -22,5 +22,5 @@ pub use mentions::{MentionGate, MentionIndex};
 pub use resolve::{EffectivePatch, RedirectTable, StateBitmaps};
 pub use segment::{LoadedSegment, SegmentKey};
 
-pub(crate) use mentions::MentionHead;
+pub(crate) use mentions::{CatalogMention, MentionHead};
 pub(crate) use segment::EdgeHead;

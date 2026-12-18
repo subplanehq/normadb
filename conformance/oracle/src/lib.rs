@@ -26,7 +26,12 @@
 //! shadow list, whose canonical form spec 09 §3.1 fixes in `normadb-types`;
 //! that one function is shared, as the spec requires.
 
+mod acl;
+mod cutoff;
+
 use std::collections::{BTreeMap, BTreeSet};
+
+use cutoff::passes_cutoff;
 
 use normadb_canonical::{
     batches_to_rows, decode_wal_parquet, AclSetRow, CanonicalFormat, CanonicalRow, EdgeRow,
@@ -1131,14 +1136,5 @@ impl CanonicalOracle {
                     .max()
             })
             .max()
-    }
-}
-
-/// Whether an assertion day passes a cutoff: always when unbounded, else
-/// known and at or before it.
-fn passes_cutoff(a: Assertion, cutoff: Option<Day>) -> bool {
-    match cutoff {
-        None => true,
-        Some(c) => a.as_day().is_some_and(|d| d <= c),
     }
 }

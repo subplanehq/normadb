@@ -14,12 +14,12 @@ use serde::Serialize;
 
 use crate::scan::DayBounds;
 use crate::stage1;
-use crate::state::{EdgeHead, MentionHead};
+use crate::state::{CatalogMention, EdgeHead, MentionHead, MentionIndex};
 use crate::types::{
     EdgeStateOut, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow, ScanMentionOut,
     ScanMentionRow, ScanMode, ScanOrder, ScanRequest, ScanTarget,
 };
-use crate::view::{Mode, View};
+use crate::view::{Mode, VState, View};
 
 const ROW_CONCURRENCY: usize = 16;
 
@@ -212,6 +212,96 @@ impl Filter {
     }
 }
 
+/// Whether the caller may read both ends of an edge (G-ACL): a scan lists
+/// an edge only when its caller's labels withhold neither endpoint node nor
+/// the version anchoring its target mention, so rows and counts never
+/// reveal that a hidden node or mention exists. A node is withheld when it
+/// has a [`known`] version and the labels satisfy the ACL of none.
+struct Ends<'v> {
+    view: &'v View,
+    mentions: Option<&'v MentionIndex>,
+    catalog: &'v [CatalogMention],
+    nodes: BTreeMap<NodeId, bool>,
+    versions: BTreeMap<VersionId, bool>,
+}
+
+impl<'v> Ends<'v> {
+    async fn new(view: &'v View) -> Result<Self> {
+        let mentions = match view.mode {
+            Mode::Index => view.commit.mention_index().await?,
+            Mode::Reconstructed(_) => None,
+        };
+        let catalog = match mentions {
+            Some(idx) if idx.has_edge_mentions() => view.commit.mention_catalog().await?,
+            _ => &[],
+        };
+        Ok(Self {
+            view,
+            mentions,
+            catalog,
+            nodes: BTreeMap::new(),
+            versions: BTreeMap::new(),
+        })
+    }
+
+    fn readable(&mut self, h: &EdgeHead) -> bool {
+        [h.src, h.dst]
+            .into_iter()
+            .flatten()
+            .all(|n| !self.node_withheld(n))
+            && self
+                .mention_anchor(h.id)
+                .is_none_or(|v| !self.version_withheld(v))
+    }
+
+    fn mention_anchor(&self, edge: EdgeId) -> Option<VersionId> {
+        match &self.view.mode {
+            Mode::Reconstructed(snap) => {
+                let m = snap.edge(edge)?.row()?.dst_mention?;
+                Some(snap.mention(m)?.row()?.span.version_id)
+            }
+            Mode::Index => {
+                let m = self.mentions?.edge_mention(edge)?;
+                let i = self.catalog.binary_search_by_key(&m, |c| c.head.id).ok()?;
+                self.catalog.get(i).map(|c| c.head.version)
+            }
+        }
+    }
+
+    fn node_withheld(&mut self, n: NodeId) -> bool {
+        let view = self.view;
+        let survivor = view.redirects.resolve(n);
+        *self.nodes.entry(survivor).or_insert_with(|| {
+            let mut live = false;
+            for v in view.survivor_versions(survivor) {
+                if let Some(s) = view.vstate_where(v.seg, v.vord, |s| known(view, s)) {
+                    if view.satisfied.contains(s.acl) {
+                        return false;
+                    }
+                    live = true;
+                }
+            }
+            live
+        })
+    }
+
+    fn version_withheld(&mut self, vid: VersionId) -> bool {
+        let view = self.view;
+        *self.versions.entry(vid).or_insert_with(|| {
+            view.find_version(vid)
+                .and_then(|v| view.vstate_where(v.seg, v.vord, |s| known(view, s)))
+                .is_some_and(|s| !view.satisfied.contains(s.acl))
+        })
+    }
+}
+
+/// A version the read context knows of: not gone, and asserted at or
+/// before the cutoff (a later one does not exist in the truncated
+/// database the cutoff stands for).
+fn known(view: &View, s: &VState) -> bool {
+    !s.gone && s.asserted_at.passes_cutoff(view.ctx.assertion_cutoff)
+}
+
 fn anchor_visible(view: &View, vid: VersionId) -> bool {
     view.find_version(vid)
         .and_then(|r| view.vstate(r.seg, r.vord))
@@ -282,9 +372,10 @@ pub(crate) async fn run(
         });
     }
     let after = after.and_then(EdgeId::new);
+    let mut ends = Ends::new(view).await?;
     let hits = match view.snapshot() {
-        Some(_) => snapshot_edges(view, &f, after, keep)?,
-        None => index_edges(view, &f, after, keep).await?,
+        Some(_) => snapshot_edges(view, &f, &mut ends, after, keep)?,
+        None => index_edges(view, &f, &mut ends, after, keep).await?,
     };
     let total = hits.total();
     let found = hits.out.len();
@@ -308,7 +399,7 @@ async fn heads_for_node(
     let mut cursor = view.adjacency(survivor, dir, kinds).await?;
     let mut out = BTreeMap::new();
     while let Some((id, e)) = cursor.next_entry() {
-        out.insert(id, EdgeHead::of_entry(id, &e));
+        out.insert(id, EdgeHead::of_entry(id, &e, survivor, dir));
     }
     Ok(out)
 }
@@ -343,6 +434,7 @@ async fn adjacency_heads(view: &View, f: &Filter) -> Result<Vec<(EdgeId, EdgeHea
 async fn index_edges(
     view: &View,
     f: &Filter,
+    ends: &mut Ends<'_>,
     after: Option<EdgeId>,
     keep: usize,
 ) -> Result<Hits<EdgeHead>> {
@@ -353,7 +445,7 @@ async fn index_edges(
             if hits.done() {
                 break;
             }
-            if !f.edge_ok(view, h) {
+            if !f.edge_ok(view, h) || !ends.readable(h) {
                 continue;
             }
             hits.add(after.is_none_or(|a| *id > a), || *h);
@@ -374,7 +466,7 @@ async fn index_edges(
             if hits.done() {
                 break;
             }
-            if tombs.contains(h.ord) || !f.edge_ok(view, h) {
+            if tombs.contains(h.ord) || !f.edge_ok(view, h) || !ends.readable(h) {
                 continue;
             }
             hits.add(after.is_none_or(|a| h.id > a), || *h);
@@ -400,6 +492,7 @@ fn snapshot_gone(snap: &DatabaseSnapshot, t: TargetType, id: u64, first: Option<
 fn snapshot_edges(
     view: &View,
     f: &Filter,
+    ends: &mut Ends<'_>,
     after: Option<EdgeId>,
     keep: usize,
 ) -> Result<Hits<EdgeHead>> {
@@ -424,10 +517,10 @@ fn snapshot_edges(
                 continue;
             }
         }
+        let dst = row
+            .dst_node
+            .or_else(|| row.dst_mention.and_then(|m| snap.mention_target(m)));
         if let Some(ep) = &f.dst {
-            let dst = row
-                .dst_node
-                .or_else(|| row.dst_mention.and_then(|m| snap.mention_target(m)));
             if !dst.is_some_and(|n| ep.matches(n)) {
                 continue;
             }
@@ -438,6 +531,8 @@ fn snapshot_edges(
         let head = EdgeHead {
             id,
             ord: 0,
+            src: Some(row.src_node),
+            dst,
             valid_from: st.valid_from,
             valid_to: st.valid_to,
             asserted_at: st.asserted_at,
@@ -448,7 +543,7 @@ fn snapshot_edges(
             lifecycle: st.lifecycle,
             tier: pack.tier_by_name(&st.tier).unwrap_or(0),
         };
-        if f.edge_ok(view, &head) {
+        if f.edge_ok(view, &head) && ends.readable(&head) {
             hits.add(after.is_none_or(|a| id > a), || head);
         }
     }

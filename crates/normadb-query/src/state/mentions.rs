@@ -41,6 +41,13 @@ pub struct MentionIndex {
 }
 
 impl MentionIndex {
+    /// Whether any edge targets a mention.
+    #[must_use]
+    #[inline]
+    pub fn has_edge_mentions(&self) -> bool {
+        !self.edge_mention.is_empty()
+    }
+
     /// The mention an edge targets, if any.
     #[must_use]
     #[inline]

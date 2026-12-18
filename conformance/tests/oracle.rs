@@ -1061,7 +1061,7 @@ fn oracle_answers(
     }
     let edges: Vec<u64> = o
         .edge_ids()
-        .filter(|e| o.edge_eligible(pack, ctx, *e))
+        .filter(|e| o.edge_eligible(pack, ctx, *e) && o.edge_ends_readable(ctx, *e))
         .map(EdgeId::get)
         .collect();
     let n = edges.len() as u64;

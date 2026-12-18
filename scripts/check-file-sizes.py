@@ -21,7 +21,7 @@ ROOTS = (
 EXTENSIONS = (".rs", ".py", ".ts")
 
 LEGACY_MAX_LINES: dict[str, int] = {
-    "conformance/oracle/src/lib.rs": 1145,
+    "conformance/oracle/src/lib.rs": 1140,
     "crates/normad/src/auth.rs": 1355,
     "crates/normad/src/metrics.rs": 917,
     "crates/normad/src/routes/admin.rs": 819,

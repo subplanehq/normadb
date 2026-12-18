@@ -382,12 +382,14 @@ impl LoadedSegment {
 /// The sidecars read and pinned at adoption.
 const LIGHT_SIDECARS: [&str; 5] = ["rows", "temporal", "bitmaps", "hints", "uri"];
 
-/// An edge a segment's `graph.out` indexes, with the state it is indexed
-/// at: what an edge scan filters on.
+/// An edge a segment's `graph.out` indexes, with its endpoints and the
+/// state it is indexed at: what an edge scan filters on.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct EdgeHead {
     pub id: EdgeId,
     pub ord: u32,
+    pub src: Option<NodeId>,
+    pub dst: Option<NodeId>,
     pub valid_from: Day,
     pub valid_to: Day,
     pub asserted_at: Assertion,
@@ -400,10 +402,17 @@ pub(crate) struct EdgeHead {
 }
 
 impl EdgeHead {
-    pub(crate) fn of_entry(id: EdgeId, e: &GraphEntry) -> Self {
+    /// The head of entry `e` in the adjacency of `owner` along `dir`.
+    pub(crate) fn of_entry(id: EdgeId, e: &GraphEntry, owner: NodeId, dir: Direction) -> Self {
+        let (src, dst) = match dir {
+            Direction::Out => (Some(owner), e.neighbour_id()),
+            Direction::In => (e.neighbour_id(), Some(owner)),
+        };
         Self {
             id,
             ord: e.edge_ord,
+            src,
+            dst,
             valid_from: e.valid_from,
             valid_to: e.valid_to,
             asserted_at: e.asserted_at,
