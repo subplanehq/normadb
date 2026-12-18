@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "normadb-kani-codecs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+test = false
+doc = false
+
+[dependencies]
+normadb-arith = { path = "../../crates/normadb-arith" }
+normadb-sidecar = { path = "../../crates/normadb-sidecar" }
+normadb-types = { path = "../../crates/normadb-types" }
+normadb-write = { path = "../../crates/normadb-write" }
+roaring = { version = "0.10.12", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

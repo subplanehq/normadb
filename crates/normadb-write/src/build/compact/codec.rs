@@ -103,23 +103,19 @@ pub fn put_var(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-/// Reads one LEB128 varint.
+/// Reads one LEB128 varint, accepting only the bytes [`put_var`] writes.
 #[inline]
 pub fn get_var(buf: &mut &[u8]) -> Option<u64> {
     let mut v = 0u64;
-    let mut shift = 0u32;
-    loop {
+    for shift in (0..u64::BITS).step_by(7) {
         let (&b, rest) = buf.split_first()?;
         *buf = rest;
-        v |= u64::from(b & 0x7f).checked_shl(shift)?;
+        v |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
-            return Some(v);
-        }
-        shift += 7;
-        if shift > 63 {
-            return None;
+            return (v >> shift == u64::from(b) && (b != 0 || shift == 0)).then_some(v);
         }
     }
+    None
 }
 
 #[inline]
@@ -1181,11 +1177,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn varints_round_trip() {
+    fn varints_round_trip_and_reject_bytes_put_var_never_writes() {
         for v in [0u64, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX] {
             let mut out = Vec::new();
             put_var(&mut out, v);
             assert_eq!(get_var(&mut out.as_slice()), Some(v));
+        }
+        let past_64_bits = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        for bad in [&past_64_bits[..], &[0x80, 0x00], &[0x80; 10]] {
+            assert_eq!(get_var(&mut &*bad), None);
         }
         for v in [0i64, -1, 1, i64::MIN, i64::MAX] {
             assert_eq!(unzig(zig(v)), v);
