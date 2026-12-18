@@ -16,12 +16,13 @@ MemoryMax=2500M` scope.
 
 | # | Finding | Classification |
 |---|---|---|
-| F1 | Two processes configured with the same `writer_id` can both win the same epoch when their clocks are behind the head's `committed_at`. The single-committer assumption then breaks, and one batch can be committed twice. TLC finds it, and a Rust test reproduces it (183 to 199 of 200 runs). | **Real bug**, needs a shared `writer_id` plus clock lag |
+| F1 | Two processes configured with the same `writer_id` can both win the same epoch when their clocks are behind the head's `committed_at`. The single-committer assumption then breaks, and one batch can be committed twice. TLC finds it, and a Rust test reproduces it (183 to 199 of 200 runs). | **Real bug**, fixed: an epoch manifest now counts only for the start that created it |
 | F2 | The "maintainer" in the docs is not a separate fenced role. WAL flush and compaction commit through the process's own `Committer` with its epoch. A maintenance pass in a process that has no committer starts one, which fences the active committer in another process. | Doc mismatch (liveness only, not safety) |
-| F3 | Fencing compares a manifest only with its immediate predecessor and allows an **equal** epoch (`<`, not `<=`). So "one committer per epoch" holds only if each epoch manifest has exactly one winner, and F1 breaks that. | Doc mismatch / root cause of F1 |
+| F3 | Fencing compares a manifest only with its immediate predecessor and allows an **equal** epoch (`<`, not `<=`). So "one committer per epoch" holds only if each epoch manifest has exactly one winner, and F1 breaks that. | Doc mismatch / root cause of F1; holds again once F1 is fixed |
 
 Apart from F1, no counterexample was found to any property within the bounds
-below.
+below. With the F1 fix, the default model (`Mutation = "none"`) finds none
+either, also with a shared `writer_id`.
 
 ### F1: identical epoch manifests let two committers share an epoch
 
@@ -62,7 +63,8 @@ write or maintenance pass, `crates/normad/src/state/committer.rs:226-241`).
 With distinct writer IDs or a current clock, TLC finds no such state, and
 the Rust controls give 0/200.
 
-TLC trace (`SharedWriterIdConsequence.cfg`, 13 states):
+TLC trace before the fix (`SharedWriterIdConsequence.cfg` then; now
+`Mutation_epochbytecmpConsequence.cfg`, 13 states):
 
 ```text
 1  Init            log = <<create(e1)>>
@@ -107,23 +109,30 @@ and tx 5, and the second is not an idempotent replay. Controls: distinct IDs
 with a future head gave 0/200, and a shared ID with a current head gave
 0/200.
 
-Possible fixes (not applied):
-
-- Make the epoch manifest unique per start, for example with a per-start
-  nonce in `WriterInfo`.
-- Never accept the identical-bytes shortcut for `CommitKind::Epoch`. A lost
-  epoch response then only costs one extra epoch.
-- Suffix every configured `writer_id` with a per-process ULID.
+Fix: `write_manifest` no longer accepts the identical-bytes shortcut for
+`CommitKind::Epoch` (`crates/normadb-store/src/log/commits.rs`). Exactly one
+create-if-absent of an epoch manifest succeeds, so exactly one start wins the
+epoch. The other start reloads the head and commits the next epoch, which
+fences the winner. A start whose own create response was lost does the same,
+so a lost response costs one extra epoch. Every other manifest kind keeps
+the shortcut: once epochs are unique per start, two processes cannot build
+identical bytes for those kinds. Regression tests:
+`starts_sharing_a_writer_id_get_distinct_epochs`
+(`crates/normadb-write/tests/restart.rs`, fails without the fix) and the
+epoch case in `commit_requires_a_valid_predecessor`
+(`crates/normadb-store/tests/log.rs`). In the model, `StartPut` wins only on
+a fresh create and has a lost-response branch that appends the manifest and
+retries. The mutation `epochbytecmp` restores the old rule.
 
 ## What is modelled
 
 | Model element | Code |
 |---|---|
-| Manifest log `log`: create-if-absent of `manifests/<tx>.json`. Writes are refused if they are not the next tx. The predecessor is checked for existence and epoch. Equal bytes count as success. | `normadb-store/src/log/commits.rs:34-108`, `backend/client.rs:362-419` |
+| Manifest log `log`: create-if-absent of `manifests/<tx>.json`. Writes are refused if they are not the next tx. The predecessor is checked for existence and epoch. Equal bytes count as success, except for epoch manifests. | `normadb-store/src/log/commits.rs:34-108`, `backend/client.rs:362-419` |
 | Hash chain: `prev` = fingerprint of the predecessor | `manifest.rs:622-693` (`validate_successor`) |
 | Head = greatest tx (listing) | `normadb-store/src/log/head.rs:20-58`, `log.rs:316-354` |
 | WAL files `walf` and segment files `segf`: create-if-absent, idempotent for equal bytes, conflict otherwise | `log.rs:521-532` (`put_immutable`), `log.rs:1033-1040` (`put_wal_file`) |
-| `StartRead`/`StartPut`: epoch manifest with `head.epoch + 1`; retry on a lost create | `committer/lifecycle.rs:63-123` |
+| `StartRead`/`StartPut`: epoch manifest with `head.epoch + 1`; only a fresh create wins; retry on a lost create or a lost response | `committer/lifecycle.rs:63-123` |
 | Fence check on every head load (`FencedByHead`) | `lifecycle.rs:234-250` |
 | Store-side fence (`StoreFences`) | `commits.rs:62-87` |
 | `finish_commit` lost create: re-read the head, fence if it has a newer epoch, else conflict (`FLost`) | `lifecycle.rs:279-335` |
@@ -161,8 +170,8 @@ erase batch `<<"e", b>>` writes an erasure record for `b`. A WAL file holds
   The real `normad` may hold the old `Arc` while starting the new one, but
   the old committer can no longer land a manifest (its epoch is below the
   head's), so this hides no landing.
-- Only the response-loss variants of the WAL `put` are modelled. A lost
-  response on reserve, flush and epoch commits counts as a plain lost race.
+- Response loss is modelled for the WAL `put` and the epoch commit. A lost
+  response on reserve and flush commits counts as a plain lost race.
 - Compaction is not modelled: `commit_compaction` refuses to run while the
   WAL holds entries (`commit/ops.rs:856`). Otherwise it uses the same "inputs
   still live" swap as the flush check.
@@ -204,15 +213,15 @@ safety property.
 
 | Config | Constants | Result | Distinct states | Depth | Time |
 |---|---|---|---|---|---|
-| `MC.cfg` | `Writes = {b1}`, `ErasedItems = {b1}`, `MaxTx = 5` | no violation | 1,561,718 | 37 | 2m36s |
+| `MC.cfg` | `Writes = {b1}`, `ErasedItems = {b1}`, `MaxTx = 5` | no violation | 1,606,514 | 37 | 3m17s |
 | `MCDeep.cfg` | as `MC.cfg`, `MaxTx = 6`, `SYMMETRY Symm` (processes) | no violation | 10,460,103 | 48 | 21m55s |
-| `MCTwoWrites.cfg` | `Writes = {b1, b2}`, `ErasedItems = {}`, `MaxTx = 5`, `SYMMETRY SymmWrites` | no violation | 399,789 | 37 | 46s |
-| `SharedWriterId.cfg` | as `MC.cfg`, `SharedWriterId = TRUE` | `UniqueEpochOwner` violated (F1) | 42 | 6 | <1s |
-| `SharedWriterIdConsequence.cfg` | as above, without `UniqueEpochOwner` | `AtMostOneCommitPerBatch` violated (F1) | 7,367 | 13 | 1s |
-| `SharedWriterIdDurability.cfg` | as above, without both, `MaxTx = 4`, `SYMMETRY Symm` | no violation: twin committers still lose no acked commit | 1,005,297 | 57 | 1m49s |
+| `MCTwoWrites.cfg` | `Writes = {b1, b2}`, `ErasedItems = {}`, `MaxTx = 5`, `SYMMETRY SymmWrites` | no violation | 411,483 | 37 | 59s |
+| `SharedWriterId.cfg` | as `MC.cfg`, `SharedWriterId = TRUE` | no violation with the F1 fix (before: `UniqueEpochOwner` violated, 6 states) | 989,988 | 37 | 2m6s |
+| `SharedWriterIdConsequence.cfg` | as above, without `UniqueEpochOwner` | no violation with the F1 fix (before: `AtMostOneCommitPerBatch` violated, 13 states) | 989,988 | 37 | 2m14s |
+| `SharedWriterIdDurability.cfg` | as above, without both, `MaxTx = 4`, `SYMMETRY Symm` | no violation before the fix: twin committers still lost no acked commit (not re-run) | 1,005,297 | 57 | 1m49s |
 
-`MC.cfg` itself was re-run on the final spec text: 1,561,718 distinct states
-in 2m36s. Two writes plus an erase at `MaxTx = 5` grew past 4.2M distinct
+`MC.cfg`, `MCTwoWrites.cfg` and both `SharedWriterId` configs were re-run
+after the F1 fix; `MCDeep.cfg` and `Mutation_noloadfence.cfg` were not. Two writes plus an erase at `MaxTx = 5` grew past 4.2M distinct
 states with a still-growing queue and was stopped, so that combination is
 not covered. `SharedWriterIdDurability` at `MaxTx = 5` was also stopped,
 at 5.2M states.
@@ -222,8 +231,8 @@ at 5.2M states.
 `Mutation` switches one code path to a wrong variant. Each run below uses
 `MC.cfg` with only `Mutation` changed (`Mutation_<name>.cfg`). The default
 `"none"` is the code as it is, so leaving the switch in the spec is the same
-as reverting each planted bug. The three violating mutations were re-run on
-the final spec text. `noloadfence` ran before two edits that left
+as reverting each planted bug. The violating mutations were re-run after
+the F1 fix. `noloadfence` ran before two edits that left
 behaviour unchanged (a dead `IF FALSE` branch was dropped, and one
 operator was renamed).
 
@@ -233,6 +242,7 @@ operator was renamed).
 | `noloadfence` | drop only the `load_head` check | the store check still fences | no violation: 9,435,450 distinct states, depth 50, 17m18s |
 | `staleflush` | `commit_wal_flush` keeps the WAL tail of the snapshot head instead of the reloaded head (`attempt.rs:556`) | acked commit lost | `AckedDurable` violated, 18 states |
 | `nobytecmp` | revert 9fe5422: a create that finds its own bytes is a lost race | duplicate batch | `AtMostOneCommitPerBatch` violated, 9 states |
+| `epochbytecmp` | revert the F1 fix: an epoch create that finds its own bytes wins (`SharedWriterId = TRUE`) | shared epoch, duplicate batch | `UniqueEpochOwner` violated, 6 states; `AtMostOneCommitPerBatch` violated, 13 states (`Mutation_epochbytecmpConsequence.cfg`) |
 
 `nofence` trace (9 states): p2 commits epoch 2 at tx 2, then p1 commits
 epoch 3 at tx 3. p2, now stale but not fenced, plans on head tx 3 and
@@ -264,7 +274,7 @@ and commits E again at tx 4. This is the bug 9fe5422 fixed.
   committer from each other.
 - The spec/doc fencing rule reads as "one active committer per epoch". The
   code enforces only `epoch >= predecessor`, so the rule holds only while
-  epoch manifests are unique (F1).
+  each epoch manifest has one winner. The F1 fix guarantees that.
 
 ## What remains unverified
 

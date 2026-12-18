@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use common::*;
 use normadb_pack::DomainPack;
-use normadb_types::{CommitKind, DbSettings, TargetType};
+use normadb_store::{CommitSummary, DatabaseStore};
+use normadb_types::{CommitKind, DbSettings, TargetType, TimestampUs};
 use normadb_write::build::{Layered, SegmentBuilder};
 use normadb_write::commit::{estimate_ids, validate_database_state, Committer};
 use serde_json::json;
@@ -126,4 +127,28 @@ async fn the_head_snapshot_follows_every_kind_of_commit() {
         .await
         .unwrap();
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starts_sharing_a_writer_id_get_distinct_epochs() {
+    for _ in 0..32 {
+        let Db { store, c, .. } = db(KT).await;
+        drop(c);
+        let (head, sha) = store.read_head(None).await.unwrap();
+        let mut ahead = head.clone();
+        ahead.tx = head.tx.checked_next().unwrap();
+        ahead.prev_sha256 = Some(sha);
+        ahead.committed_at = TimestampUs(TimestampUs::now().0 + 3_600_000_000);
+        ahead.writer.epoch += 1;
+        ahead.kind = CommitKind::Epoch;
+        ahead.batches = Vec::new();
+        ahead.summary = CommitSummary::default();
+        store.commit_manifest(&ahead).await.unwrap().unwrap();
+        let a = Arc::new(DatabaseStore::new(store.client().clone()));
+        let b = Arc::new(DatabaseStore::new(store.client().clone()));
+        let ta = tokio::spawn(Committer::start(a, "normad"));
+        let tb = tokio::spawn(Committer::start(b, "normad"));
+        let (ca, cb) = (ta.await.unwrap().unwrap(), tb.await.unwrap().unwrap());
+        assert_ne!(ca.epoch(), cb.epoch());
+    }
 }

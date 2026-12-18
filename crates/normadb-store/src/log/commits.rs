@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use normadb_types::{ErrorCode, NormaError, Result, Sha256, Tx};
+use normadb_types::{CommitKind, ErrorCode, NormaError, Result, Sha256, Tx};
 use tracing::warn;
 
 use crate::is_missing_object;
@@ -23,7 +23,10 @@ impl DatabaseStore {
     /// Returns `Some(hash)` when this call committed, also when the create
     /// finds these exact bytes already stored (a retried create whose first
     /// response was lost), and `None` when another writer already holds the
-    /// number (reload and retry). On success `_head.json` is updated
+    /// number (reload and retry). An epoch manifest is the exception: two
+    /// committer starts sharing a writer ID can build identical bytes, so
+    /// it counts only when this call created it, and a lost response
+    /// restarts at the next epoch. On success `_head.json` is updated
     /// best-effort.
     ///
     /// # Errors
@@ -95,7 +98,8 @@ impl DatabaseStore {
         let json_len = bytes.len();
         let path = layout::manifest_path(manifest.tx);
         if !self.client().put_if_absent(&path, bytes.clone()).await?
-            && self.client().get_opt(&path).await?.as_ref() != Some(&bytes)
+            && (manifest.kind == CommitKind::Epoch
+                || self.client().get_opt(&path).await?.as_ref() != Some(&bytes))
         {
             return Ok(None);
         }

@@ -19,7 +19,7 @@ use common::*;
 use futures::stream::{self, BoxStream, StreamExt};
 use normadb_pack::DomainPack;
 use normadb_store::*;
-use normadb_types::{BatchId, DbId, ErrorCode, Sha256, TimestampUs, Tx};
+use normadb_types::{BatchId, CommitKind, DbId, ErrorCode, Sha256, TimestampUs, Tx};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -554,7 +554,13 @@ async fn commit_requires_a_valid_predecessor() {
     assert_eq!(store.commit_manifest(&other).await.unwrap(), None);
     let mut m2 = manifest(2, Some(hashes[0]));
     m2.writer.epoch = 2;
+    m2.kind = CommitKind::Epoch;
     assert!(store.commit_manifest(&m2).await.unwrap().is_some());
+    assert_eq!(
+        store.commit_manifest(&m2).await.unwrap(),
+        None,
+        "an epoch manifest counts only for the start that created it"
+    );
 }
 
 #[tokio::test]

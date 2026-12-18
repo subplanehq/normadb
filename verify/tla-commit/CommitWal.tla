@@ -5,7 +5,7 @@ CONSTANTS Procs, Writes, ErasedItems, MaxTx, SharedWriterId, Mutation
 
 Ops == {<<"w", b>> : b \in Writes} \cup {<<"e", b>> : b \in ErasedItems}
 
-Mutations == {"none", "nofence", "noloadfence", "staleflush", "nobytecmp"}
+Mutations == {"none", "nofence", "noloadfence", "staleflush", "nobytecmp", "epochbytecmp"}
 
 ASSUME Mutation \in Mutations
 ASSUME SharedWriterId \in BOOLEAN
@@ -113,18 +113,24 @@ StartRead(p) ==
 StartPut(p) ==
   LET h == log[shead[p]]
       rec == Succ(h, h.epoch + 1, WriterOf(p), "epoch")
-      won == HeadTx = shead[p] \/ log[shead[p] + 1] = rec
+      fresh == HeadTx = shead[p]
+      own == ~fresh /\ Mutation = "epochbytecmp" /\ log[shead[p] + 1] = rec
   IN
   /\ cst[p] = "starting"
-  /\ IF won
-       THEN /\ log' = IF HeadTx = shead[p] THEN Append(log, rec) ELSE log
-            /\ cst' = [cst EXCEPT ![p] = "running"]
-            /\ ep' = [ep EXCEPT ![p] = h.epoch + 1]
-            /\ lastHead' = [lastHead EXCEPT ![p] = shead[p] + 1]
-            /\ floor' = [floor EXCEPT ![p] = 0]
-            /\ UNCHANGED shead
-       ELSE /\ shead' = [shead EXCEPT ![p] = HeadTx]
-            /\ UNCHANGED <<log, cst, ep, lastHead, floor>>
+  /\ \/ /\ fresh \/ own
+        /\ log' = IF fresh THEN Append(log, rec) ELSE log
+        /\ cst' = [cst EXCEPT ![p] = "running"]
+        /\ ep' = [ep EXCEPT ![p] = h.epoch + 1]
+        /\ lastHead' = [lastHead EXCEPT ![p] = shead[p] + 1]
+        /\ floor' = [floor EXCEPT ![p] = 0]
+        /\ UNCHANGED shead
+     \/ /\ fresh /\ Mutation # "epochbytecmp"
+        /\ log' = Append(log, rec)
+        /\ shead' = [shead EXCEPT ![p] = HeadTx + 1]
+        /\ UNCHANGED <<cst, ep, lastHead, floor>>
+     \/ /\ ~fresh /\ ~own
+        /\ shead' = [shead EXCEPT ![p] = HeadTx]
+        /\ UNCHANGED <<log, cst, ep, lastHead, floor>>
   /\ UNCHANGED <<walf, segf, pending, wpc, grp, wh, wid, lock, fpc, fent, fout,
                  fh, fh1, fdata, ackTx>>
 
