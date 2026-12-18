@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "normadb-kani-temporal"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+normadb-types = { path = "../../crates/normadb-types" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[package.metadata.kani.unstable]
+stubbing = true
