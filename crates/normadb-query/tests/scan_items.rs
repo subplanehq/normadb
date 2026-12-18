@@ -683,3 +683,47 @@ async fn item_scans_reject_version_only_members_and_foreign_cursors() {
 fn versions_body() -> Value {
     json!({"mode": "timeline", "lifecycle": EVERY, "page": {"limit": 1}})
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_scans_hide_spans_on_versions_the_caller_cannot_read() {
+    let db = db(LEGAL).await;
+    let b = B::new()
+        .node(S1, "statute_section", json!({}))
+        .node(S2, "statute_section", json!({}))
+        .node(S3, "statute_section", json!({}))
+        .vp("v1", S1, "Section one on wages.", json!({}))
+        .vp("v2", S2, "Section two on wages.", json!({}))
+        .vp(
+            "sealed",
+            S3,
+            "Sealed section on wages.",
+            state(json!({"acl": {"allow": [SEALED]}})),
+        )
+        .edge(
+            "e",
+            "amends",
+            S1,
+            S2,
+            json!({"evidence": span("sealed", 0, 6), "target_span": span("sealed", 7, 7)}),
+        );
+    let o = db.ok(&b).await;
+    let sealed_version = o.assigned.versions["sealed"];
+    let body = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY});
+    for engine in [&db.engine, &db.ranged] {
+        let public = scan(engine, &reader(&[]), &body).await;
+        let edges = public.edges.unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].edge.evidence, None);
+        assert_eq!(edges[0].edge.target_span, None);
+
+        let insider = scan(engine, &reader(&[SEALED]), &body).await;
+        let edges = insider.edges.unwrap();
+        assert_eq!(edges.len(), 1);
+        let ev = edges[0].edge.evidence.unwrap();
+        let ts = edges[0].edge.target_span.unwrap();
+        assert_eq!(
+            (ev.version_id, ts.version_id),
+            (sealed_version, sealed_version)
+        );
+    }
+}

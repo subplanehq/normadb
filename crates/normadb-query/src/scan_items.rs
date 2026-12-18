@@ -7,7 +7,7 @@ use normadb_canonical::{EdgeRow, MentionRow};
 use normadb_pack::model::Direction;
 use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{
-    Day, EdgeId, MentionId, NodeId, NormaError, Result, TargetType, VersionId, DAY_MAX,
+    Day, EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId, DAY_MAX,
 };
 use normadb_write::build::DatabaseSnapshot;
 use serde::Serialize;
@@ -578,6 +578,12 @@ async fn edge_row_of(view: &View, eid: EdgeId) -> Result<Arc<EdgeRow>> {
         .ok_or_else(|| NormaError::corrupt(format!("scanned edge {eid} has no row")))
 }
 
+fn readable_span(view: &View, s: &Span) -> bool {
+    view.find_version(s.version_id)
+        .and_then(|v| view.visible_any_time_vstate(v))
+        .is_some()
+}
+
 async fn edge_rows(
     view: &View,
     heads: &[EdgeHead],
@@ -608,8 +614,8 @@ async fn edge_rows(
                 dst_node: row.dst_node,
                 dst_mention: row.dst_mention,
                 severity: row.severity,
-                evidence: row.evidence,
-                target_span: row.target_span,
+                evidence: row.evidence.filter(|s| readable_span(view, s)),
+                target_span: row.target_span.filter(|s| readable_span(view, s)),
                 attrs: row.attrs.clone(),
                 source: row.source.clone(),
                 created_tx: row.created_tx,
