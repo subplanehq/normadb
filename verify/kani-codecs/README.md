@@ -1,0 +1,89 @@
+# Kani proofs: codecs
+
+Bounded model-checking harnesses ([Kani](https://model-checking.github.io/kani/))
+for NormaDB's byte-level decoders and canonical encoders. The crate declares
+its own `[workspace]`, like [`fuzz/`](../../fuzz/README.md), so workspace
+lints, `Cargo.lock` and `deny.toml` are untouched, and it reaches production
+code only through public APIs (no `#[cfg(kani)]` inside workspace crates).
+
+Every property is stated independently of the implementation: a round trip,
+a canonical-form check, the absence of panics, or equality with a small
+reference written from the specification.
+
+## Running
+
+Kani 0.68 brings its own nightly toolchain. Run one harness at a time, inside
+a memory cap:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=2
+cd verify/kani-codecs
+systemd-run --user --scope -p MemoryMax=3G -- \
+  cargo kani -Z stubbing --harness get_var_accepts_only_put_var_bytes
+```
+
+`-Z stubbing` is needed by the harnesses that replace `std::fmt::format` (see
+below).
+
+## Harnesses
+
+Solver times were measured on a shared, heavily loaded 12-CPU machine with a
+3 GB cap per run; "timeout" means no verdict within 600 s there, not a
+counterexample.
+
+| Harness | Property | Bounds | Result |
+|---|---|---|---|
+| `varint::get_var_accepts_only_put_var_bytes` | `get_var` returns `Some(v)` only when the consumed bytes equal `put_var(v)` | any input of 0..=11 bytes, unwind 12 | verified, 2.6 s |
+| `varint::put_var_then_get_var_round_trips_and_leaves_the_tail` | `get_var(put_var(v) ++ [t]) = Some(v)` leaving exactly `[t]`, for every `u64` | all `u64`, any tail byte, unwind 12 | verified, 3.1 s |
+| `arith::dot_i8_scalar_equals_the_exact_sum` | `dot_i8_scalar` equals the exact `i64` sum of products (no lane overflow) | two arbitrary `[i8; 9]` (one 8-lane chunk plus tail), unwind 11 | verified, 10.8 s |
+| `arith::div_floor_i64_is_floor_division_on_i32_range_operands` | quotient `q` leaves `r = a − q·b` with `|r| < |b|` and the sign of `b`; fails only on `b = 0` | `a`, `b` in the `i32` range | not run (time) |
+| `arith::div_floor_i64_fails_on_min_over_minus_one` | `i64::MIN div −1` is an error | concrete | not run (time) |
+| `arith::div_round_i64_rounds_half_away_from_zero_on_i32_range_operands` | `|2(a − q·b)| ≤ b`, ties away from zero, never fails for `b > 0` | `a` in the `i32` range, `0 < b ≤ i32::MAX` | not run (time) |
+| `arith::div_round_i64_rejects_non_positive_divisors` | `b ≤ 0` is an error | all `i64` | not run (time) |
+| `arith::div_round_extremes_do_not_overflow` | `MIN` dividends round without overflow | concrete | not run (time) |
+| `arith::checked_shl_u128_fails_exactly_when_a_bit_is_lost` | `Ok(v)` iff `s < 128` and no set bit is shifted out, and then `v >> s = a` | all `u128`, all `u32` shifts | timeout |
+| `arith::isqrt_u32_is_floor_square_root` | `r² ≤ n < (r + 1)²` | all `u32` | not run (time) |
+| `nrmx::header_parse_never_panics` | `NrmxLayout::parse_header` never panics; success implies the magic and a known kind version | any 64 bytes | timeout |
+| `nrmx::layout_parse_never_panics_and_places_sections_canonically` | `NrmxLayout::parse` never panics; success implies canonical section placement and `file_len` | any 128 bytes (header plus a 2-entry table), unwind 10 | timeout at 0..=128 bytes; fixed-length form not run (time) |
+| `nrmx::reader_open_never_panics` | `NrmxReader::open` never panics | any 128 bytes, CRC32C stubbed to an unconstrained value, unwind 10 | not run (time) |
+| `roaring_canon::decoders_never_panic_and_canonical_decode_accepts_only_canonical_bytes` | portable and canonical decoders never panic; canonical decode succeeds only on bytes equal to the canonical encoding of its result | any 12 bytes, unwind 16 | not run (time) |
+| `roaring_canon::canonical_encoding_round_trips_sets_of_at_most_two_values` | encode then canonical decode returns the same set | 0..=2 arbitrary `u32` values, unwind 5 | not run (time) |
+| `roaring_canon::canonical_encoding_round_trips_four_consecutive_values` | as above, through a run container | 4 consecutive values from any start, unwind 6 | not run (time) |
+| `jcs::write_jcs_string_escapes_exactly_what_rfc8785_requires` | output equals a per-character RFC 8785 reference encoder | strings of 0..=2 arbitrary `char`s, unwind 10 | timeout |
+| `jcs::write_jcs_string_parses_back_to_the_same_string` | a minimal JSON string parser reads the output back to the input | strings of 0..=2 arbitrary `char`s, unwind 16 | not run (time) |
+| `jcs::cmp_utf16_equals_utf16_code_unit_order` | `cmp_utf16(a, b) = a.encode_utf16().cmp(b.encode_utf16())` | two strings of 0..=2 arbitrary `char`s, unwind 10 | not run (time) |
+
+## Modelling choices
+
+- **Error text.** Error constructors format a message with `format!`, which is
+  irrelevant to these properties and very costly for CBMC. Harnesses that
+  only inspect `Ok`/`Err` replace `std::fmt::format` with a function returning
+  an empty `String` (`format_without_text`).
+- **CRC32C.** `crc32c` picks its SSE4.2 kernel through
+  `is_x86_feature_detected!`, whose `cpuid` inline assembly Kani does not
+  support. `reader_open_never_panics` replaces `normadb_arith::hash::crc32c`
+  with an unconstrained `u32`, which covers every checksum outcome.
+- **Symbolic lengths.** Slicing a fixed array to a symbolic length made CBMC
+  exceed the 3 GB cap (`dot_i8_scalar` at 17 elements) or time out, so later
+  harnesses use fixed input lengths.
+
+## Open work
+
+Only the varint and scalar dot-product harnesses reached a verdict on the
+loaded machine. The others compile and are bounded as listed, but timed out or
+were not run; profile them (`--verbose`, `--cbmc-args --verbosity 9`) on an
+idle machine before trusting or shrinking them further. Under the same load
+even the 64-byte header harness timed out, so the time is probably spent
+outside the parsing logic itself.
+
+## Not verifiable here
+
+- **AVX2 vs scalar dot product.** `dot_i8` dispatches with
+  `is_x86_feature_detected!("avx2")`; Kani rejects the `cpuid` inline
+  assembly (`TerminatorKind::InlineAsm is not currently supported`), and the
+  AVX2 kernel's LLVM intrinsics (`vpmaddwd` and friends) are not modelled
+  either. Only the scalar kernel is proven; the SIMD/scalar agreement stays
+  covered by `normadb-arith`'s randomized tests.
+- **`normadb-sidecar/src/le.rs`.** The fixed-width readers are `pub(crate)`
+  in a private module, so they are reachable only through the container
+  parsers above, whose no-panic harnesses cover every `rd_*` call they make.
