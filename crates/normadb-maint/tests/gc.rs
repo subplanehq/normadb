@@ -21,7 +21,8 @@ use futures::stream::BoxStream;
 use normadb_maint::{
     abort_stale_multipart_uploads, check_exact_replay, compact_all, compute_liveness, create_pin,
     delete_pin, execute_compaction, gc_plan, gc_sweep, get_pin, list_active_leases,
-    list_active_pins, list_pins, run_erasure_pipeline, verify, LeaseManager, VerifyCheck,
+    list_active_pins, list_pins, remove_stale_staged_files, run_erasure_pipeline, verify,
+    LeaseManager, VerifyCheck, STAGED_MIN_AGE_SECS,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{
@@ -528,6 +529,97 @@ impl MultipartStore for StuckUploads {
         self.aborted.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+fn plant_staged(root: &std::path::Path, key: &str, age_secs: u64) {
+    let path = root.join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    std::io::Write::write_all(&mut &file, b"half a write").unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap() - Duration::from_secs(age_secs);
+    file.set_modified(modified).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_removes_stale_staged_local_files_and_spares_young_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DatabaseStore::new(
+        ObjectStoreClient::local_fs(dir.path()).unwrap(),
+    ));
+    let pack = DomainPack::parse(LEGAL).unwrap();
+    let settings = DbSettings {
+        grace_secs: 0,
+        ..DbSettings::default()
+    };
+    create_database(&store, &pack, Some(settings), "creator")
+        .await
+        .unwrap();
+    let before = store.client().list_prefix("").await.unwrap();
+    let stale_segment = "segments/00000000000000f1/canonical/v.parquet#1";
+    let stale_manifest = "manifests/00000000000000000002.json#3";
+    let young = "segments/00000000000000f1/canonical/v.parquet#2";
+    plant_staged(dir.path(), stale_segment, STAGED_MIN_AGE_SECS + 600);
+    plant_staged(dir.path(), stale_manifest, STAGED_MIN_AGE_SECS + 60);
+    plant_staged(dir.path(), young, STAGED_MIN_AGE_SECS - 600);
+    plant_staged(
+        dir.path(),
+        "segments/00000000000000f1/not#staged",
+        STAGED_MIN_AGE_SECS * 2,
+    );
+
+    let staged: Vec<String> = store
+        .client()
+        .list_staged()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.path)
+        .collect();
+    assert_eq!(staged, vec![stale_manifest, stale_segment, young]);
+    let listed: Vec<String> = store
+        .client()
+        .list_prefix("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.path)
+        .filter(|p| p.contains('#'))
+        .collect();
+    assert_eq!(listed, vec!["segments/00000000000000f1/not#staged"]);
+    assert!(store
+        .client()
+        .delete_staged("manifests/x.json")
+        .await
+        .is_err());
+
+    let held = remove_stale_staged_files(&store, TimestampUs::now(), 2 * STAGED_MIN_AGE_SECS)
+        .await
+        .unwrap();
+    assert!(held.removed.is_empty());
+    assert_eq!(held.pending, 3);
+
+    let swept = gc_sweep(&store, TimestampUs::now(), false).await.unwrap();
+    assert_eq!(swept.removed_staged, vec![stale_manifest, stale_segment]);
+    assert_eq!(swept.pending_staged, 1);
+    assert!(!dir.path().join(stale_segment).exists());
+    assert!(!dir.path().join(stale_manifest).exists());
+    assert!(dir.path().join(young).exists());
+    assert!(dir
+        .path()
+        .join("segments/00000000000000f1/not#staged")
+        .exists());
+    let after = store.client().list_prefix("").await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|m| !m.path.contains('#') && !m.path.starts_with("leases/"))
+            .count(),
+        before.len()
+    );
+
+    let again = gc_sweep(&store, TimestampUs::now(), false).await.unwrap();
+    assert!(again.removed_staged.is_empty());
+    assert_eq!(again.pending_staged, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

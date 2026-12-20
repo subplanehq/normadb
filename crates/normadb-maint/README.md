@@ -29,6 +29,10 @@ only physical erasure removes content that is already logically erased.
   A pin it returns keeps its files from every sweep that is not forced.
   A pin can therefore save a commit that has left retention until its
   plan comes due, which is `grace_secs` after planning.
+- A crash during a `file://` write leaves a staged `<key>#<n>` file that
+  listings never show. `gc_sweep` removes each one last modified at least
+  `grace_secs`, and never less than `STAGED_MIN_AGE_SECS` (one hour), ago
+  by store time; a write still in progress is never that old.
 - `wal_flush`: flush log entries into a level-0 segment.
 - `verify`: `verify(store, checks)` with `VerifyCheck` `chain`, `files`,
   `rebuild`, `invariants`, `oracle`; returns a `VerifyReport`.

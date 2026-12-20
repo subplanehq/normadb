@@ -72,6 +72,17 @@
 //! orphaned by a crashed or failed writer. Younger uploads may still be in
 //! progress and are left alone, whatever `force_grace_override` says.
 //!
+//! # Staged local files
+//!
+//! A write to a local directory stages its bytes as `<key>#<n>` before it
+//! links or renames them into place; a crash in between leaves the staged
+//! file behind, hidden from listings. [`gc_sweep`] removes every staged
+//! file last modified at least `grace_secs`, and never less than
+//! [`STAGED_MIN_AGE_SECS`], ago by store time
+//! ([`remove_stale_staged_files`]): a write in progress keeps writing its
+//! staged file or publishes it within the write bound, so it is never this
+//! old.
+//!
 //! # Concurrency
 //!
 //! Independent *reads* (manifests, segment metadata, file heads) run in a
@@ -108,7 +119,8 @@ mod sweep;
 
 pub(crate) use sweep::plan_due;
 pub use sweep::{
-    abort_stale_multipart_uploads, gc_run, gc_sweep, GcSweepReport, MultipartGcReport,
+    abort_stale_multipart_uploads, gc_run, gc_sweep, remove_stale_staged_files, GcSweepReport,
+    MultipartGcReport, StagedGcReport, STAGED_MIN_AGE_SECS,
 };
 use sweep::{sweep, SweepMode};
 

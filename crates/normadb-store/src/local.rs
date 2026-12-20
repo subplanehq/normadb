@@ -14,13 +14,18 @@
 //! publishes, so a group commit pays one directory sync per directory per
 //! group. Nothing names a segment, patch or WAL file before a manifest does,
 //! so a manifest never becomes durable before the files it names.
+//!
+//! A write cut short by a crash leaves its staged file behind.
+//! [`LocalDurable::staged_files`] finds such files for garbage collection,
+//! which removes them once they are old enough that no write can still
+//! publish them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use bytes::Bytes;
 use normadb_canonical::ByteRangeReader;
@@ -166,6 +171,25 @@ fn staged_path(dest: &Path, n: u64) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The published name and the number of a staged name `<name>#<n>`.
+#[inline]
+pub(crate) fn split_staged(name: &str) -> Option<(&str, &str)> {
+    let (published, n) = name.rsplit_once('#')?;
+    (!published.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((published, n))
+}
+
+/// A staged file found under a database root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedFile {
+    /// Its key relative to the root, `<key>#<n>`.
+    pub key: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// When its contents last changed.
+    pub modified: SystemTime,
+}
+
 fn remove_staged(staged: &Path) {
     if let Err(e) = std::fs::remove_file(staged) {
         if e.kind() != ErrorKind::NotFound {
@@ -301,6 +325,16 @@ impl LocalDurable {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_err("cannot delete", path, &e)),
         }
+    }
+
+    /// Every staged file under the database root, sorted by key: the
+    /// leftovers of writes that a crash stopped before they published.
+    /// Symbolic links are neither followed nor reported.
+    pub(crate) fn staged_files(&self) -> Result<Vec<StagedFile>> {
+        let mut out = Vec::new();
+        collect_staged(&self.root, "", &mut out)?;
+        out.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
     }
 
     /// Removes every empty directory under the database root, bottom-up,
@@ -452,6 +486,47 @@ impl LocalDurable {
         }
         Ok(())
     }
+}
+
+fn collect_staged(dir: &Path, rel: &str, out: &mut Vec<StagedFile>) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err("cannot read directory", dir, &e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err("cannot read directory", dir, &e))?;
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let key = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let kind = entry
+            .file_type()
+            .map_err(|e| io_err("cannot inspect", &path, &e))?;
+        if kind.is_dir() {
+            collect_staged(&path, &key, out)?;
+        } else if kind.is_file() && split_staged(&key).is_some() {
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err("cannot inspect", &path, &e)),
+            };
+            let modified = meta
+                .modified()
+                .map_err(|e| io_err("cannot inspect", &path, &e))?;
+            out.push(StagedFile {
+                key,
+                size: meta.len(),
+                modified,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn remove_empty_dirs(dir: &Path) -> Result<()> {
