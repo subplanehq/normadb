@@ -96,12 +96,17 @@ A `ReadView` has no write or admin members. Only `Database` has them.
   `include_attrs`, `include_facets`, `include_reviews`, `include_created_by`
   and `include_created_tx` (the commit that created the version, a
   `bigint`).
-- Edge scans filter by `filter: { src_uri, dst_uri }` or by lists
+  `include_attrs` also takes a list of up to 100 keys to return only those
+  attributes; a query counts the JCS bytes of returned `attrs` toward
+  `budget.max_bytes`.
+- Edge scans filter by `filter: { src_uri, dst_uri }`, by lists
   `filter: { src_uris, dst_uris }` of up to 100 URIs each (any URI of a list
-  matches; source and destination filters intersect).
+  matches) or by URI prefixes `filter: { src_uri_prefix, dst_uri_prefix }`
+  (every node a URI or alias of which starts with it); one form per end,
+  source and destination filters intersect.
 - Traverse entries always carry the edge's `created_tx`;
-  `include_attrs: true` and `include_source: true` add its `attrs` and
-  `source`.
+  `include_attrs` (`true` or a list of keys) and `include_source: true` add
+  its `attrs` and `source`.
 
 ### Evidence packs
 
@@ -268,8 +273,10 @@ before `window.to` (`window`), two lower or two upper `valid_from` bounds,
 `text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
 version-only members on another target, or a timeline or `valid_from`
 mention scan (`target`); edge endpoint filters on another target (`filter`);
-and an endpoint list over 100 URIs or beside its single URI
-(`filter.src_uris`, `filter.dst_uris`).
+an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`); an empty URI prefix or one beside
+another form of its end (`filter.src_uri_prefix`, `filter.dst_uri_prefix`);
+and an `include_attrs` list over 100 keys (`include_attrs`).
 
 ## Raw responses
 

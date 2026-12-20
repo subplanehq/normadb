@@ -328,6 +328,12 @@ class ReadEndpoints(ServerTestCase):
         self.assertEqual(qv.created_tx, BIG_ID)
         self.db.query("x")
         self.assertNotIn("include_attrs", self.last().json)
+        self.db.query("x", include_attrs=["population", "regulator"])
+        self.assertEqual(self.last().json["include_attrs"], ["population", "regulator"])
+        self.db.query("x", include_attrs="population")
+        self.assertEqual(self.last().json["include_attrs"], ["population"])
+        self.db.query("x", include_attrs=[])
+        self.assertEqual(self.last().json["include_attrs"], [])
 
         page = {
             "normadb": "0.1",
@@ -450,6 +456,10 @@ class ReadEndpoints(ServerTestCase):
         self.assertEqual(self.last().json["cursor"], "c2")
         self.assertIs(self.last().json["include_attrs"], True)
         self.assertNotIn("include_source", self.last().json)
+        self.db.traverse("/us/ny/lab/s201", direction="out", include_attrs=["note"])
+        self.assertEqual(self.last().json["include_attrs"], ["note"])
+        with self.assertRaises(InvalidRequestError):
+            self.db.traverse("/x", direction="out", include_attrs=[f"k{i}" for i in range(101)])
         with self.assertRaises(InvalidRequestError):
             self.db.traverse("/x", direction="sideways")
 

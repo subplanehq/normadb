@@ -299,6 +299,14 @@ class Scans(ServerTestCase):
             {"target": "edges", "filter": {"src_uri": "/a", "src_uris": ["/b"]}},
             {"target": "edges", "filter": {"dst_uri": "/a", "dst_uris": ["/b"]}},
             {"target": "edges", "filter": {"src_uris": [f"/n/{i}" for i in range(101)]}},
+            {"target": "versions", "filter": {"src_uri_prefix": "/a"}},
+            {"target": "mentions", "filter": {"dst_uri_prefix": "/a"}},
+            {"target": "edges", "filter": {"src_uri": "/a", "src_uri_prefix": "/b"}},
+            {"target": "edges", "filter": {"dst_uris": ["/a"], "dst_uri_prefix": "/b"}},
+            {"target": "edges", "filter": {"src_uri_prefix": ""}},
+            {"target": "edges", "filter": {"dst_uri_prefix": ["/a"]}},
+            {"target": "edges", "include_attrs": []},
+            {"include_attrs": [f"k{i}" for i in range(101)]},
             {"limit": 0},
             {"limit": 1001},
             {"text_max_bytes": 0},
@@ -382,6 +390,8 @@ class Scans(ServerTestCase):
         self.assertEqual(self.last().json["filter"], {"src_uris": ["/a", "/b"], "dst_uris": ["/c"]})
         self.db.with_raw_response.scan(target="edges", filter={"src_uris": [f"/n/{i}" for i in range(100)]})
         self.assertEqual(len(self.last().json["filter"]["src_uris"]), 100)
+        self.db.with_raw_response.scan(target="edges", filter={"src_uri_prefix": "/us/", "dst_uri_prefix": "/eu/"})
+        self.assertEqual(self.last().json["filter"], {"src_uri_prefix": "/us/", "dst_uri_prefix": "/eu/"})
         mentions = [m for m in self.db.scan(target="mentions", limit=5) if isinstance(m, ScanMentionRow)]
         self.assertEqual([m.mention.state.confidence for m in mentions], [9000, 9000])
         self.assertEqual(self.last().json["target"], "mentions")

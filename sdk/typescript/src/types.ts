@@ -7,8 +7,8 @@
  * `number` for them ({@link IdInput}).
  */
 
-import type { VersionDetails, VersionProjection } from "./projection.ts";
-export type { VersionDetails, VersionProjection, VersionReview } from "./projection.ts";
+import type { AttrSelection, VersionDetails, VersionProjection } from "./projection.ts";
+export type { AttrSelection, VersionDetails, VersionProjection, VersionReview } from "./projection.ts";
 
 /** A commit number. */
 export type Tx = bigint;
@@ -124,10 +124,14 @@ export interface QueryFilter {
   src_uri?: string;
   /** Edge scans only: source node URIs, any of which matches; at most 100, not with `src_uri`. */
   src_uris?: string[];
+  /** Edge scans only: a prefix of the source node's URI or of one of its aliases; not with `src_uri` or `src_uris`. */
+  src_uri_prefix?: string;
   /** Edge scans only: exact destination node URI. */
   dst_uri?: string;
   /** Edge scans only: destination node URIs, any of which matches; at most 100, not with `dst_uri`. */
   dst_uris?: string[];
+  /** Edge scans only: a prefix of the destination node's URI or of one of its aliases; not with `dst_uri` or `dst_uris`. */
+  dst_uri_prefix?: string;
   exclude_flags?: string[];
 }
 
@@ -152,7 +156,7 @@ export type ClosureRef = { profile: string } | string;
 
 /** `budget` of a query request. */
 export interface BudgetConfig {
-  /** Limit on the UTF-8 bytes of returned text. */
+  /** Limit on the UTF-8 bytes of returned text, plus the JCS bytes of returned `attrs` with `include_attrs`. */
   max_bytes?: number;
   /** Limit in tokens, converted with `bytes_per_token_milli`. */
   max_tokens?: number;
@@ -545,8 +549,8 @@ export interface TraverseRequest extends ReadParams {
   limit?: number | null;
   /** The previous page's `next_cursor`. */
   cursor?: string | null;
-  /** Include each edge's `attrs` on its entry. */
-  include_attrs?: boolean;
+  /** Include each edge's `attrs` on its entry: every key or the listed keys. */
+  include_attrs?: AttrSelection;
   /** Include each edge's `source` on its entry. */
   include_source?: boolean;
 }

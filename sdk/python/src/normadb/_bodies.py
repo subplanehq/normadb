@@ -10,15 +10,19 @@ from ._values import UNSET, day_or_none, str_list, uint
 from .errors import invalid
 from .pack import AuditRecord, EvidencePack
 
-__all__ = ["ReadContext", "Lifecycle", "query_body", "lookup_body", "text_body", "traverse_body", "scan_body",
-           "replay_body"]
+__all__ = ["ReadContext", "Lifecycle", "AttrKeys", "query_body", "lookup_body", "text_body", "traverse_body",
+           "scan_body", "replay_body"]
 
 Lifecycle = Union[str, Sequence[str]]
+AttrKeys = Union[bool, str, Sequence[str]]
+"""``include_attrs``: ``True`` for every attribute, ``False`` for none, or
+attribute keys (at most 100) for just those."""
 
 _FILTER_KEYS = ("scope", "kinds", "variants", "facets", "nodes", "exclude_flags")
-_ENDPOINT_KEYS = ("src_uri", "src_uris", "dst_uri", "dst_uris")
+_ENDPOINT_KEYS = ("src_uri", "src_uris", "src_uri_prefix", "dst_uri", "dst_uris", "dst_uri_prefix")
 _SCAN_FILTER_KEYS = _FILTER_KEYS + _ENDPOINT_KEYS
 MAX_SCAN_ENDPOINT_URIS = 100
+MAX_INCLUDE_ATTR_KEYS = 100
 _VALID_FROM_KEYS = ("gte", "gt", "lte", "lt")
 DEFAULT_SPACE = "default"
 
@@ -80,9 +84,14 @@ class ReadContext:
         return out
 
 
-def _projection(body: dict[str, Any], **flags: bool) -> dict[str, Any]:
+def _projection(body: dict[str, Any], **flags: AttrKeys) -> dict[str, Any]:
     for key, on in flags.items():
-        if on:
+        if key == "include_attrs" and not isinstance(on, bool):
+            keys = str_list(on, key)
+            if len(keys) > MAX_INCLUDE_ATTR_KEYS:
+                raise invalid(f"{key} takes at most {MAX_INCLUDE_ATTR_KEYS} keys", param=key)
+            body[key] = keys
+        elif on:
             body[key] = True
     return body
 
@@ -124,6 +133,13 @@ def _filter(f: Optional[Mapping[str, Any]], keys: Sequence[str], param: str) -> 
                 raise invalid(f"{param}.{k} takes at most {MAX_SCAN_ENDPOINT_URIS} URIs", param=f"{param}.{k}")
             if k[:-1] in f:
                 raise invalid(f"{param}: give {k[:-1]} or {k}, not both", param=f"{param}.{k}")
+        elif k in ("src_uri_prefix", "dst_uri_prefix"):
+            if not isinstance(v, str) or not v:
+                raise invalid(f"{param}.{k} must be a non-empty string", param=f"{param}.{k}")
+            end = k[:3]
+            if f"{end}_uri" in f or f"{end}_uris" in f:
+                raise invalid(f"{param}: give one of {end}_uri, {end}_uris and {k}", param=f"{param}.{k}")
+            out[k] = v
         else:
             out[k] = str_list(v, f"{param}.{k}")
     return out
@@ -145,7 +161,7 @@ def query_body(
     closure: Any = UNSET,
     budget: Optional[Mapping[str, Any]] = None,
     explain: bool = False,
-    **projection: bool,
+    **projection: AttrKeys,
 ) -> dict[str, Any]:
     """The ``POST /query`` body. Flat shorthands merge into the nested knobs:
     ``vector`` is space ``default`` of ``vectors``, ``scope`` is
@@ -201,7 +217,7 @@ def lookup_body(
     variants: Optional[Sequence[str]] = None,
     history: bool = False,
     include_text: bool = False,
-    **projection: bool,
+    **projection: AttrKeys,
 ) -> dict[str, Any]:
     """The ``POST /lookup`` body."""
     if isinstance(uris, str):
@@ -252,7 +268,7 @@ def traverse_body(
     kinds: Optional[Sequence[str]],
     limit: int,
     cursor: Optional[str],
-    include_attrs: bool,
+    include_attrs: AttrKeys,
     include_source: bool = False,
 ) -> dict[str, Any]:
     """The ``POST /traverse`` body; ``kinds`` is wire ``edge_kinds``."""
@@ -296,11 +312,12 @@ def scan_body(
     count: bool = False,
     text_max_bytes: Optional[int] = None,
     max_bytes: Optional[int] = None,
-    **projection: bool,
+    **projection: AttrKeys,
 ) -> dict[str, Any]:
-    """The ``POST /scan`` body of the first page. Edge scans filter on
-    ``src_uri``/``dst_uri`` or on lists ``src_uris``/``dst_uris`` of at most
-    100 URIs each."""
+    """The ``POST /scan`` body of the first page. Each end of an edge scan
+    filters on one of ``src_uri``/``dst_uri``, a list ``src_uris``/
+    ``dst_uris`` of at most 100 URIs, or a URI prefix ``src_uri_prefix``/
+    ``dst_uri_prefix``."""
     if target not in ("versions", "edges", "mentions"):
         raise invalid(f"target must be 'versions', 'edges' or 'mentions', got {target!r}", param="target")
     if mode not in ("in_force", "timeline"):
@@ -310,7 +327,7 @@ def scan_body(
     if mode == "in_force" and (include_superseded or window is not None):
         raise invalid("window and include_superseded need mode 'timeline'", param="mode")
     if target != "versions" and (include_superseded or text_max_bytes is not None or order != "valid_from_asc"
-                                 or any(projection.values())):
+                                 or any(v is not False for v in projection.values())):
         raise invalid("include_superseded, text_max_bytes, order and include_* apply to versions only",
                       param="target")
     if target == "mentions" and (mode != "in_force" or valid_from is not None):
@@ -338,7 +355,8 @@ def scan_body(
         body["include_superseded"] = True
     f = _filter(filter, _SCAN_FILTER_KEYS, "filter")
     if target != "edges" and (set(_ENDPOINT_KEYS) & set(f)):
-        raise invalid("filter.src_uri(s) and filter.dst_uri(s) need target 'edges'", param="filter")
+        raise invalid("filter.src_uri(s), filter.dst_uri(s) and their _prefix forms need target 'edges'",
+                      param="filter")
     if filter is not None:
         body["filter"] = f
     if count:

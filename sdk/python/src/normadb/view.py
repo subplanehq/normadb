@@ -11,7 +11,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING, Any, Optional, Sequence, TypeVar, Union, overload
 
-from ._bodies import Lifecycle, ReadContext, lookup_body, query_body, replay_body, scan_body, text_body, traverse_body
+from ._bodies import AttrKeys, Lifecycle, ReadContext, lookup_body, query_body, replay_body, scan_body, text_body, traverse_body
 from ._http import Request, Response, seg
 from ._ops import Async, AsyncRaw, Op, Pages, Runtime, Surface, Sync, SyncRaw, endpoint, fetch, paged
 from ._values import UNSET, DayLike
@@ -132,7 +132,7 @@ class ReadView(Surface[M]):
         closure: Optional[Union[str, dict[str, Any]]] = UNSET,
         budget: Optional[dict[str, Any]] = None,
         explain: bool = False,
-        include_attrs: bool = False,
+        include_attrs: AttrKeys = False,
         include_facets: bool = False,
         include_reviews: bool = False,
         include_created_by: bool = False,
@@ -151,7 +151,8 @@ class ReadView(Surface[M]):
         ``budget``. ``closure`` names a profile; left out, the pack's
         ``default`` profile applies; ``None`` disables closure. The pack
         keeps the exact request, so ``pack.audit_record()`` needs no
-        arguments.
+        arguments. ``include_attrs`` takes ``True`` or a list of attribute
+        keys; the JCS bytes of returned attrs count toward ``max_bytes``.
         """
         ctx = self._ctx_for(tx, as_of, assertion_cutoff, min_tier, lifecycle, labels)
         body = query_body(ctx, text, vector=vector, vectors=vectors, scope=scope, filter=filter, top_k=top_k,
@@ -170,7 +171,7 @@ class ReadView(Surface[M]):
         history: bool = False,
         variants: Optional[Sequence[str]] = None,
         include_text: bool = False,
-        include_attrs: bool = False,
+        include_attrs: AttrKeys = False,
         include_facets: bool = False,
         include_reviews: bool = False,
         include_created_by: bool = False,
@@ -201,7 +202,7 @@ class ReadView(Surface[M]):
         history: bool = False,
         variants: Optional[Sequence[str]] = None,
         include_text: bool = False,
-        include_attrs: bool = False,
+        include_attrs: AttrKeys = False,
         include_facets: bool = False,
         include_reviews: bool = False,
         include_created_by: bool = False,
@@ -252,7 +253,7 @@ class ReadView(Surface[M]):
         kinds: Optional[Sequence[str]] = None,
         limit: int = 100,
         cursor: Optional[str] = None,
-        include_attrs: bool = False,
+        include_attrs: AttrKeys = False,
         include_source: bool = False,
         tx: Optional[int] = UNSET,
         as_of: Optional[DayLike] = UNSET,
@@ -263,8 +264,8 @@ class ReadView(Surface[M]):
     ) -> Op[TraverseResult]:
         """``POST /traverse``: one hop of edges of ``kinds`` (all when
         omitted) ``in`` to or ``out`` of node ``uri``. Every entry carries
-        the edge's ``created_tx``; ``include_attrs`` and ``include_source``
-        add its attrs and its source."""
+        the edge's ``created_tx``; ``include_attrs`` (``True`` or a list of
+        keys) and ``include_source`` add its attrs and its source."""
         ctx = self._ctx_for(tx, as_of, assertion_cutoff, min_tier, lifecycle, labels)
         body = traverse_body(ctx, uri, direction=direction, kinds=kinds, limit=limit, cursor=cursor,
                              include_attrs=include_attrs, include_source=include_source)
@@ -287,7 +288,7 @@ class ReadView(Surface[M]):
         count: bool = False,
         text_max_bytes: Optional[int] = None,
         max_bytes: Optional[int] = None,
-        include_attrs: bool = False,
+        include_attrs: AttrKeys = False,
         include_facets: bool = False,
         include_reviews: bool = False,
         include_created_by: bool = False,

@@ -9,6 +9,7 @@ import { to_pack, type EvidencePack, type ReplayResult } from "./evidence.ts";
 import { split_call, type CallOptions, type RawMethods, type Requester } from "./http.ts";
 import type { ScanEdgeRow, ScanMentionRow, ScanRequest, ScanResponse, ScanRow } from "./scan.ts";
 import type {
+  AttrSelection,
   AuditRecord,
   BatchId,
   BudgetConfig,
@@ -165,8 +166,8 @@ export interface TraverseOptions extends ReadParams, CallOptions {
   limit?: number | null;
   /** The previous page's `next_cursor`. */
   cursor?: string | null;
-  /** Include each edge's `attrs` on its entry. */
-  include_attrs?: boolean;
+  /** Include each edge's `attrs` on its entry: every key or the listed keys. */
+  include_attrs?: AttrSelection;
   /** Include each edge's `source` on its entry. */
   include_source?: boolean;
 }

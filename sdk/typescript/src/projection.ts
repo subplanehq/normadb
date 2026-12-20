@@ -5,10 +5,17 @@
 
 import type { ReviewId, Tx, Verdict } from "./types.ts";
 
+/**
+ * Which attributes a read returns: `true` for every key, `false` (the
+ * default) for none, or at most 100 keys for those of them that are set
+ * (order and repeats do not matter; `[]` returns `attrs: {}`).
+ */
+export type AttrSelection = boolean | string[];
+
 /** The opt-in version metadata fields a read request asks for. */
 export interface VersionProjection {
-  /** Return each version's `attrs` map. */
-  include_attrs?: boolean;
+  /** Return each version's `attrs` map: every key or the listed keys. */
+  include_attrs?: AttrSelection;
   /** Return each version's pack facet values. */
   include_facets?: boolean;
   /** Return each version's canonical reviews. */
@@ -32,7 +39,7 @@ export interface VersionReview {
 
 /** The projected version metadata fields present on version responses. */
 export interface VersionDetails {
-  /** Present with `include_attrs`. */
+  /** Present with `include_attrs`: every attribute, or those of the listed keys that are set. */
   attrs?: Record<string, string>;
   /** Present with `include_facets`. */
   facets?: Record<string, string>;
