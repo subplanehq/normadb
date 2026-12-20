@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::state::{CatalogMention, EdgeHead, MentionHead, MentionIndex};
 use crate::types::{
     EdgeStateOut, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow, ScanMentionOut,
-    ScanMentionRow, ScanRequest, ScanTarget,
+    ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
 };
 use crate::view::{Mode, VState, View};
 
@@ -200,7 +200,8 @@ pub(crate) async fn run(
     };
     let total = hits.total();
     let found = hits.out.len();
-    let (rows, used) = Box::pin(edge_rows(view, &hits.out, limit, max_bytes)).await?;
+    let (rows, used) =
+        Box::pin(edge_rows(view, &hits.out, req.projection, limit, max_bytes)).await?;
     Ok(ItemPage {
         last: rows.last().map(|r| r.edge.edge_id.get()),
         more: found > rows.len(),
@@ -456,6 +457,7 @@ fn readable_span(view: &View, s: &Span) -> bool {
 async fn edge_rows(
     view: &View,
     heads: &[EdgeHead],
+    projection: VersionProjection,
     limit: usize,
     max_bytes: u64,
 ) -> Result<(Vec<ScanEdgeRow>, u64)> {
@@ -465,6 +467,7 @@ async fn edge_rows(
         .buffered(ROW_CONCURRENCY)
         .try_collect()
         .await?;
+    let mut details = view.edge_details_batch(&rows, projection).await?;
     let mut out = Vec::with_capacity(heads.len());
     let mut used = 0u64;
     for (h, row) in heads.iter().zip(rows) {
@@ -489,6 +492,7 @@ async fn edge_rows(
                 source: row.source.clone(),
                 created_tx: row.created_tx,
                 state: edge_state_out(view, h),
+                details: details.remove(&row.edge_id).unwrap_or_default(),
             },
             src,
             dst,

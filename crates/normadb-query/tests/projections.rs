@@ -540,12 +540,16 @@ async fn created_tx_is_opt_in_and_names_the_creating_commit() {
     let insider_scan = db.engine.scan(&insider, &scan_req(on(sc))).await.unwrap();
     assert_eq!(insider_scan.total_count, Some(2));
 
-    for target in ["edges", "mentions"] {
-        let err = db
-            .engine
-            .scan(&public, &scan_req(on(json!({"target": target}))))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), normadb_types::ErrorCode::InvalidRequest);
-    }
+    let edges = db
+        .engine
+        .scan(&public, &scan_req(on(json!({"target": "edges"}))))
+        .await
+        .unwrap();
+    assert_eq!(edges.edges.map(|e| e.len()), Some(0));
+    let err = db
+        .engine
+        .scan(&public, &scan_req(on(json!({"target": "mentions"}))))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), normadb_types::ErrorCode::InvalidRequest);
 }

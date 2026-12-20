@@ -53,7 +53,7 @@ fn edge_reads_accept_projection_and_endpoint_filters() {
     assert_eq!(lists.filter.first_endpoint(), Some("filter.src_uris"));
     let t: TraverseRequest =
         serde_json::from_str(r#"{"node":"/a","direction":"out","include_source":true}"#).unwrap();
-    assert!(t.include_source && !t.include_attrs);
+    assert!(t.include_source && !t.projection.include_attrs);
 }
 
 #[test]

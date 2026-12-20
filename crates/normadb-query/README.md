@@ -14,8 +14,11 @@ mandatory closure and evidence packing, over a pinned manifest.
 - `LoadedCommit`: a manifest loaded with its sidecars.
 - `result_sha256`, `encode_token`, `decode_token`: result hashing and replay
   tokens.
-- `projection.rs`: opt-in version metadata (`attrs`, `facets`, `created_by`,
-  `created_tx`, `reviews`) for query, lookup and scan responses.
+- `projection.rs`: opt-in metadata (`attrs`, `facets`, `created_by`,
+  `created_tx`, `committed_at`, `batch_id`, `reviews`) for versions in query,
+  lookup and scan responses and for edges in scans and traverse; commit
+  times and batches come from `state/stamps.rs`, one manifest (and at most
+  one change log) per distinct commit in the response.
 - `stage1.rs` to `stage5.rs`: the five stages.
 
 ## Tests
@@ -24,7 +27,8 @@ mandatory closure and evidence packing, over a pinned manifest.
 `parallel.rs`, `lazy_sidecars.rs`, `lookup_hot_key.rs`, `adoption.rs`,
 `scan_items.rs` (edge and mention scans on the index, range-read and
 reconstructed paths), `traverse.rs` (entry provenance and how traverse and
-edge scans treat node visibility) and `oracle.rs` (path agreement with the conformance
+edge scans treat node visibility), `read_metadata.rs` (commit times and
+batches for versions, reviews, edges and overlays) and `oracle.rs` (path agreement with the conformance
 oracle). Golden query hashes are in `conformance/vectors/golden_queries.json`
 and `golden_scans.json`.
 
