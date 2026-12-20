@@ -734,6 +734,7 @@ impl GoldenDb {
                 tx: g.tx,
                 manifest_sha256: g.manifest_sha256,
                 kind: g.kind,
+                idempotent_replay: g.idempotent_replay,
                 assigned: g.assigned,
                 triggered: g.triggered,
                 segments: Vec::new(),

@@ -142,10 +142,13 @@ produces, carries `Retry-After` in whole seconds: 2 for `wal_backpressure`,
 - **Unknown outcome.** Any other 503 (a request timeout, a store error,
   `missing_object`) may arrive after the write committed. Clients retry it
   only for reads and for writes that carry an `Idempotency-Key`.
-- **Head pins.** `expected_head_tx: N` holds while the head is `N`, or the
-  `epoch` commit that a committer adds on top of `N` when it takes over.
-  That commit changes no data, so a client can pin the tx `GET /head`
-  returned, even when its write starts the committer.
+- **Head pins.** `expected_head_tx: N` holds while every commit after `N`
+  is data-neutral: an `epoch` commit a committer adds when it takes over, a
+  `reserve` commit that raises the ID marks, or a `compaction` (WAL flushes
+  included). None of them changes a row or a rule, so a client can pin the
+  tx `GET /head` returned, even when its write starts the committer or is
+  resent after a `wal_backpressure` refusal. Any other commit after `N`
+  fails the pin with a `conflict` (rule `expected_head_tx`).
 
 ### Deleting a database and the write fence
 

@@ -92,7 +92,6 @@ impl Committer {
                         store,
                         writer_id,
                         epoch,
-                        epoch_tx: m.tx,
                         fence: AtomicU8::new(Fence::Open as u8),
                         alive: tokio::sync::watch::Sender::new(()),
                         coalesce_ms: AtomicU32::new(m.settings.wal.group_coalesce_ms),
@@ -148,10 +147,39 @@ impl Committer {
         self.flush.lock().await
     }
 
-    /// The commit of this committer's `epoch` manifest.
-    #[must_use]
-    pub fn epoch_tx(&self) -> Tx {
-        self.epoch_tx
+    /// The newest commit at or below `head` that is not data-neutral
+    /// ([`CommitKind::is_data_neutral`]): an `expected_head_tx` pin on any
+    /// commit from it up to `head` still holds. Walks down from `head`
+    /// through the data-neutral commits on top of it, which are few and
+    /// whose manifests the store caches.
+    ///
+    /// # Errors
+    ///
+    /// Store errors reading a manifest below `head`.
+    pub async fn pin_floor(&self, head: &Manifest) -> Result<Tx> {
+        let (mut tx, mut kind) = (head.tx, head.kind);
+        while kind.is_data_neutral() {
+            let Some(prev) = Tx::new(tx.get() - 1) else {
+                break;
+            };
+            let (m, _) = self.store.read_manifest_arc(prev).await?;
+            (tx, kind) = (m.tx, m.kind);
+        }
+        Ok(tx)
+    }
+
+    /// Checks an `expected_head_tx` pin against `head` (see
+    /// [`check_pinned_head`]).
+    ///
+    /// # Errors
+    ///
+    /// `conflict` with rule `expected_head_tx` when a commit after the pin
+    /// changed data; store errors.
+    pub(crate) async fn check_pin(&self, head: &Manifest, pin: Option<Tx>) -> Result<()> {
+        match pin {
+            Some(_) => check_pinned_head(head.tx, pin, self.pin_floor(head).await?),
+            None => Ok(()),
+        }
     }
 
     /// This committer's epoch.
@@ -353,17 +381,17 @@ impl Committer {
     /// `not_committer` when fenced out, `invalid_request` when a mark would
     /// overflow, and the errors of the `reserve` commit.
     pub async fn reserve_ids(&self, request: IdCountRequest) -> Result<IdReservation> {
-        Ok(self.reserve_ids_pinned(request, None).await?.0)
+        self.reserve_ids_pinned(request, None).await
     }
 
     pub(super) async fn reserve_ids_pinned(
         &self,
         request: IdCountRequest,
-        mut pin: Option<Tx>,
-    ) -> Result<(IdReservation, Option<Tx>)> {
+        pin: Option<Tx>,
+    ) -> Result<IdReservation> {
         let mut st = self.state.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
-        check_pinned_head(head.tx, pin, self.epoch_tx)?;
+        self.check_pin(&head, pin).await?;
         let head_next = arr(&head.next);
         let want = req_arr(&request);
         let block = req_arr(&RESERVE_BLOCK);
@@ -393,7 +421,6 @@ impl Committer {
             m.next = from_arr(raised)?;
             self.finish_commit(&mut st, &mut m, None).await?;
             tracing::debug!(tx = %m.tx, "reserved a new ID block");
-            pin = pin.map(|_| m.tx);
         }
         let range = |k: usize| IdRange {
             start: pool.cursor[k],
@@ -413,6 +440,6 @@ impl Committer {
         }
         st.pool = Some(pool);
         drop(st);
-        Ok((r, pin))
+        Ok(r)
     }
 }

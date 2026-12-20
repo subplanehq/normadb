@@ -14,8 +14,8 @@ use normadb_types::{
 
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::committer::{
-    check_pinned_head, estimate_ids, head_adjacency, head_attrs, CommitOutcome, Committer,
-    StageOptions, MAX_BUILD_ATTEMPTS,
+    estimate_ids, head_adjacency, head_attrs, CommitOutcome, Committer, StageOptions,
+    MAX_BUILD_ATTEMPTS,
 };
 use crate::commit::context::{load_older_texts, policy_of, Adjacency, AdjacencySpec};
 use crate::commit::group::{GroupCommitOutcome, GroupCommitter, GroupOp, StateHash};
@@ -73,7 +73,9 @@ pub async fn execute_sync_wal(
     let mut last = None;
     for _ in 0..MAX_WAL_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
-        check_pinned_head(head.manifest.tx, req.expected_head_tx, committer.epoch_tx())?;
+        committer
+            .check_pin(&head.manifest, req.expected_head_tx)
+            .await?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
             if keyed_commit_exists(committer, req, &batch_id).await? {
@@ -154,12 +156,7 @@ where
     let replay = |batch_id: BatchId| async move {
         let batch = StagedBatch::new(BatchMetadata::new(batch_id, identity.principal.clone()));
         let o = Box::pin(committer.stage_build_and_commit_with(&batch, identity, base)).await?;
-        Ok(SyncOutcome::bulk(
-            o,
-            SyncCounts::default(),
-            Vec::new(),
-            true,
-        ))
+        Ok(SyncOutcome::bulk(o, SyncCounts::default(), Vec::new()))
     };
     if keyed_commit_exists(committer, req, &batch_id).await? {
         return Box::pin(replay(batch_id)).await;
@@ -167,7 +164,9 @@ where
     let mut last = None;
     for attempt in 0..MAX_BUILD_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
-        check_pinned_head(head.manifest.tx, req.expected_head_tx, committer.epoch_tx())?;
+        committer
+            .check_pin(&head.manifest, req.expected_head_tx)
+            .await?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
             if keyed_commit_exists(committer, req, &batch_id).await? {
@@ -180,14 +179,17 @@ where
         drop(head);
         before_commit(attempt).await?;
         match Box::pin(committer.stage_build_and_commit_with(&plan.batch, identity, opts)).await {
+            Ok(o) if o.idempotent_replay => {
+                return Ok(SyncOutcome::bulk(o, SyncCounts::default(), Vec::new()));
+            }
             Ok(o) => {
                 let snap = Box::pin(committer.snapshot()).await?;
                 let hashes = state_hashes_of(&*snap, &o.assigned, &plan.batch);
                 drop(snap);
-                return Ok(SyncOutcome::bulk(o, plan.counts, hashes, false));
+                return Ok(SyncOutcome::bulk(o, plan.counts, hashes));
             }
             Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
-            Err(e) => return Err(e),
+            Err(e) => return Err(plan.locator().locate(e)),
         }
     }
     Err(last.unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "sync attempts exhausted")))
@@ -239,13 +241,13 @@ impl SyncOutcome {
         }
     }
 
-    fn bulk(o: CommitOutcome, counts: SyncCounts, hashes: StateHashMap, replay: bool) -> Self {
+    fn bulk(o: CommitOutcome, counts: SyncCounts, hashes: StateHashMap) -> Self {
         Self {
             tx: Some(o.tx),
             manifest_sha256: Some(o.manifest_sha256),
             batch_id: Some(o.batch_id),
             dry_run: false,
-            idempotent_replay: replay,
+            idempotent_replay: o.idempotent_replay,
             counts,
             assigned: o.assigned,
             state_hashes: hashes,
@@ -353,7 +355,7 @@ async fn dry_run(
         drop(st);
         (head, pack, snap, adj, attrs, floor)
     };
-    check_pinned_head(head.tx, req.expected_head_tx, committer.epoch_tx())?;
+    committer.check_pin(&head, req.expected_head_tx).await?;
     let plan = plan_sync_as(&pack, &*snap, req, identity, batch_id)?;
     let mut out = SyncOutcome::dry(&plan);
     if plan.is_empty {

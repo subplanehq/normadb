@@ -40,6 +40,10 @@ pub struct CommitOutcome {
     pub manifest_sha256: Sha256,
     /// The commit kind.
     pub kind: CommitKind,
+    /// Whether the batch was already committed and this is its original
+    /// outcome.
+    #[serde(default)]
+    pub idempotent_replay: bool,
     /// IDs assigned to the batch's local names.
     pub assigned: AssignedIds,
     /// State rows produced by triggers.
@@ -52,7 +56,8 @@ pub struct CommitOutcome {
 /// [`Committer::stage_build_and_commit_with`](crate::commit::Committer::stage_build_and_commit_with).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageOptions {
-    /// Commit only while the head is this commit (`expected_head_tx`).
+    /// Commit only while no commit after this one changed data
+    /// (`expected_head_tx`).
     pub expected_head_tx: Option<Tx>,
     /// The request digest recorded with the batch and compared when the
     /// batch is replayed.
@@ -77,19 +82,30 @@ fn head_moved(head: Tx, expected: Tx) -> NormaError {
         msg.clone(),
         vec![normadb_types::ErrorDetail::rule("expected_head_tx", msg)],
     )
+    .with_param("expected_head_tx")
 }
 
-/// Checks an `expected_head_tx` pin against the head. The epoch commit a
-/// committer stacks on the head it takes over (`epoch_tx`) changes no data,
-/// so while it is the head it still satisfies a pin on its parent: a client
-/// that read the head before the committer started does not see a moved
-/// head.
-pub(crate) fn check_pinned_head(head: Tx, expected: Option<Tx>, epoch_tx: Tx) -> Result<()> {
+/// Checks an `expected_head_tx` pin against the head. A pin on tx `t`
+/// holds while every commit after `t` is data-neutral
+/// ([`CommitKind::is_data_neutral`]): `floor` is the newest commit at or
+/// below `head` that is not ([`Committer::pin_floor`](super::Committer::pin_floor)),
+/// so the pin holds for any `t` from `floor` up to `head`. A client that
+/// read the head before a committer's epoch commit, an ID reservation or
+/// a WAL flush does not see a moved head.
+pub(crate) fn check_pinned_head(head: Tx, expected: Option<Tx>, floor: Tx) -> Result<()> {
     match expected {
-        Some(t) if t == head || (head == epoch_tx && t.checked_next() == Some(head)) => Ok(()),
-        Some(t) => Err(head_moved(head, t)),
-        None => Ok(()),
+        Some(t) if !pin_holds(head, t, floor) => Err(head_moved(head, t)),
+        _ => Ok(()),
     }
+}
+
+/// Whether an `expected_head_tx` pin on `pin` holds at `head`, whose
+/// newest data-changing commit at or below it is `floor`
+/// ([`Committer::pin_floor`](super::Committer::pin_floor)).
+#[must_use]
+#[inline]
+pub const fn pin_holds(head: Tx, pin: Tx, floor: Tx) -> bool {
+    floor.get() <= pin.get() && pin.get() <= head.get()
 }
 
 #[derive(Clone, Copy, Debug)]

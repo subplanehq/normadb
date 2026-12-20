@@ -35,8 +35,8 @@ pub use crate::commit::changelog::{
     derive_changes_from_wal, encode_change_rows, stored_wal_changes,
 };
 pub use crate::commit::committer::{
-    estimate_ids, CommitOutcome, Committer, IdCountRequest, StageOptions, MAX_BUILD_ATTEMPTS,
-    MAX_CACHED_OUTCOMES, MAX_SNAPSHOT_CATCH_UP, RESERVE_BLOCK,
+    estimate_ids, pin_holds, CommitOutcome, Committer, IdCountRequest, StageOptions,
+    MAX_BUILD_ATTEMPTS, MAX_CACHED_OUTCOMES, MAX_SNAPSHOT_CATCH_UP, RESERVE_BLOCK,
 };
 pub use crate::commit::conflict::{is_retryable_conflict, touch_set_of, RETRYABLE_CONFLICT_RULES};
 pub use crate::commit::group::{

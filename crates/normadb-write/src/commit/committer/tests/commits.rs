@@ -1,17 +1,27 @@
 use std::sync::Arc;
 
-use crate::build::{load_segment_data, load_version_texts, LoadScope, StagedBatch};
+use crate::build::{
+    load_segment_data, load_version_texts, LoadScope, ReservationRequest, StagedBatch,
+};
 use bytes::Bytes;
 use normadb_pack::DomainPack;
 use normadb_store::{layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
-use normadb_types::{BatchId, ErrorCode, Identity, Permission, Sha256, Tx, VersionId};
+use normadb_types::{BatchId, CommitKind, ErrorCode, Identity, Permission, Sha256, Tx, VersionId};
 
 use crate::commit::committer::{
-    check_pinned_head, BatchIndexCheckpoint, Committer, OutcomeCache, BATCH_INDEX_FORMAT,
-    MAX_CACHED_OUTCOMES,
+    check_pinned_head, BatchIndexCheckpoint, CommitOutcome, Committer, OutcomeCache, StageOptions,
+    BATCH_INDEX_FORMAT, MAX_CACHED_OUTCOMES,
 };
 
 use super::{batch, growing_batch};
+
+/// `o` as a replay of its batch answers it.
+fn replayed(o: &CommitOutcome) -> CommitOutcome {
+    CommitOutcome {
+        idempotent_replay: true,
+        ..o.clone()
+    }
+}
 
 /// The texts of chosen versions read by point reads (`rows` sidecar and
 /// a Parquet take) equal those of a whole-segment load.
@@ -109,7 +119,10 @@ async fn a_restarted_committer_reads_only_the_log_above_the_batch_index_checkpoi
     let c2 = Committer::start(Arc::clone(&store), "w2").await.unwrap();
     let started = store.read_head(None).await.unwrap().0;
     for (b, o) in batches.iter().zip(&outcomes) {
-        assert_eq!(&c2.stage_build_and_commit(b, &who).await.unwrap(), o);
+        assert_eq!(
+            c2.stage_build_and_commit(b, &who).await.unwrap(),
+            replayed(o)
+        );
     }
     assert_eq!(store.read_head(None).await.unwrap().0.tx, started.tx);
     assert_eq!(
@@ -140,7 +153,7 @@ async fn a_restarted_committer_reads_only_the_log_above_the_batch_index_checkpoi
     let head = store.read_head(None).await.unwrap().0;
     assert_eq!(
         c3.stage_build_and_commit(&batches[0], &who).await.unwrap(),
-        outcomes[0]
+        replayed(&outcomes[0])
     );
     let st = c3.lock().await;
     assert_eq!(
@@ -248,7 +261,7 @@ async fn a_checkpoint_root_over_a_shard_reverted_by_power_loss_does_not_commit_a
     let head = store.read_head(None).await.unwrap().0;
     assert_eq!(
         c2.stage_build_and_commit(&second, &who).await.unwrap(),
-        o2,
+        replayed(&o2),
         "the retried batch is recognised"
     );
     assert_eq!(
@@ -304,7 +317,10 @@ async fn a_legacy_batch_index_is_adopted_and_rewritten_as_shards() {
 
     let c2 = Committer::start(Arc::clone(&store), "w2").await.unwrap();
     for (b, o) in batches.iter().zip(&outcomes) {
-        assert_eq!(&c2.stage_build_and_commit(b, &who).await.unwrap(), o);
+        assert_eq!(
+            c2.stage_build_and_commit(b, &who).await.unwrap(),
+            replayed(o)
+        );
     }
     let st = c2.lock().await;
     assert_eq!(
@@ -319,7 +335,10 @@ async fn a_legacy_batch_index_is_adopted_and_rewritten_as_shards() {
 
     let c3 = Committer::start(Arc::clone(&store), "w3").await.unwrap();
     for (b, o) in batches.iter().zip(&outcomes) {
-        assert_eq!(&c3.stage_build_and_commit(b, &who).await.unwrap(), o);
+        assert_eq!(
+            c3.stage_build_and_commit(b, &who).await.unwrap(),
+            replayed(o)
+        );
     }
     assert_eq!(
         c3.lock().await.history.reads,
@@ -372,19 +391,75 @@ async fn outcomes_are_bounded_and_older_ones_come_from_the_log() {
 
     c.lock().await.outcomes = OutcomeCache::default();
     assert_eq!(c.outcome(&b.meta.batch_id).await, None);
-    assert_eq!(c.stage_build_and_commit(&b, &who).await.unwrap(), o);
+    assert_eq!(
+        c.stage_build_and_commit(&b, &who).await.unwrap(),
+        replayed(&o)
+    );
     assert_eq!(c.outcome(&b.meta.batch_id).await, Some(o));
 }
 
 #[test]
-fn a_pin_on_the_parent_of_the_committers_epoch_commit_still_holds() {
+fn a_pin_holds_from_the_newest_data_commit_up_to_the_head() {
     let tx = |n| Tx::new(n).unwrap();
-    assert!(check_pinned_head(tx(2), None, tx(2)).is_ok());
-    assert!(check_pinned_head(tx(2), Some(tx(2)), tx(2)).is_ok());
-    assert!(check_pinned_head(tx(2), Some(tx(1)), tx(2)).is_ok());
-    let moved = check_pinned_head(tx(3), Some(tx(2)), tx(2)).unwrap_err();
+    assert!(check_pinned_head(tx(5), None, tx(5)).is_ok());
+    assert!(check_pinned_head(tx(5), Some(tx(5)), tx(5)).is_ok());
+    assert!(check_pinned_head(tx(5), Some(tx(5)), tx(3)).is_ok());
+    assert!(check_pinned_head(tx(5), Some(tx(3)), tx(3)).is_ok());
+    let moved = check_pinned_head(tx(5), Some(tx(2)), tx(3)).unwrap_err();
     assert_eq!(moved.code(), ErrorCode::Conflict);
     assert_eq!(moved.details()[0].rule.as_deref(), Some("expected_head_tx"));
-    assert!(check_pinned_head(tx(3), Some(tx(1)), tx(2)).is_err());
-    assert!(check_pinned_head(tx(5), Some(tx(4)), tx(2)).is_err());
+    assert!(check_pinned_head(tx(5), Some(tx(4)), tx(5)).is_err());
+    assert!(check_pinned_head(tx(5), Some(tx(6)), tx(3)).is_err());
+}
+
+#[tokio::test]
+async fn a_pin_survives_data_neutral_commits_until_data_changes() {
+    let tx = |n| Tx::new(n).unwrap();
+    let store = Arc::new(DatabaseStore::new(
+        ObjectStoreClient::in_memory("db").unwrap(),
+    ));
+    let pack = DomainPack::parse(include_str!("../../../../tests/common/kt.pack.toml")).unwrap();
+    crate::commit::create_database(&store, &pack, None, "creator")
+        .await
+        .unwrap();
+    let c = Committer::start(Arc::clone(&store), "w").await.unwrap();
+    let who = Identity::new(
+        "alice",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [Permission::Read, Permission::Write],
+    )
+    .unwrap();
+    let pinned = |t: Tx| StageOptions::default().with_expected_head_tx(t);
+
+    let (head, _) = store.read_head(None).await.unwrap();
+    assert_eq!(head.kind, CommitKind::Epoch);
+    assert_eq!(c.pin_floor(&head).await.unwrap(), tx(1));
+    let first = c
+        .stage_build_and_commit_with(&batch(1), &who, pinned(tx(1)))
+        .await
+        .unwrap();
+
+    let many = ReservationRequest {
+        version_id: 1_000_000,
+        ..ReservationRequest::default()
+    };
+    c.reserve_ids(many).await.unwrap();
+    let (head, _) = store.read_head(None).await.unwrap();
+    assert_eq!(head.kind, CommitKind::Reserve);
+    assert!(head.tx > first.tx);
+    assert_eq!(c.pin_floor(&head).await.unwrap(), first.tx);
+    let second = c
+        .stage_build_and_commit_with(&batch(2), &who, pinned(first.tx))
+        .await
+        .unwrap();
+    assert!(second.tx > head.tx);
+
+    let moved = c
+        .stage_build_and_commit_with(&batch(3), &who, pinned(first.tx))
+        .await
+        .unwrap_err();
+    assert_eq!(moved.code(), ErrorCode::Conflict);
+    assert_eq!(moved.details()[0].rule.as_deref(), Some("expected_head_tx"));
 }
