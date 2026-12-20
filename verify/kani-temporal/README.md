@@ -83,7 +83,12 @@ directly (`compute_shadows` then `is_effective`).
 ## Results
 
 Kani 0.68, CBMC 6.11 (CaDiCaL), one harness at a time under a 3 GB cap.
-"Solver" is Kani's reported verification time.
+"Solver" is Kani's reported verification time. The two `compute_shadows`
+rows that ran out of memory were not re-run, because the 3 GB cap is fixed
+for this machine and they cannot finish under it.
+`pointwise_matches_brute_force_k9_doc_4` runs out of memory although the
+`k9_as_random_set` version proves in 121 s. The documented K9 admits more
+member sets, so the formula is larger.
 
 | Harness | Property | Bounds | Unwind | Result | Solver |
 | --- | --- | --- | --- | --- | --- |
@@ -95,12 +100,12 @@ Kani 0.68, CBMC 6.11 (CaDiCaL), one harness at a time under a 3 GB cap.
 | `visibility::is_superseded_matches_linear_scan` | binary search equals linear scan on sorted disjoint records | ≤ 4 records, all `i32` | 5 | proved | 4.1 s |
 | `visibility::is_effective_pointwise` | `is_effective` equals `effective_spec` | ≤ 3 records, all `i32` | 4 | proved | 5.9 s |
 | `visibility::effective_intervals_pointwise_1` | the union of `effective_intervals` is exactly the effective days | ≤ 1 record, all `i32` | 3 | proved | 18.9 s |
-| `visibility::effective_intervals_shape_1` | intervals non-empty, inside `[vf, vt)`, sorted and non-adjacent | ≤ 1 record, all `i32` | 3 | not run (Kani lock contention) | n/a |
+| `visibility::effective_intervals_shape_1` | intervals non-empty, inside `[vf, vt)`, sorted and non-adjacent | ≤ 1 record, all `i32` | 3 | proved | 17.9 s |
 | `visibility::effective_interval_around_is_maximal_1` | `None` iff not effective; otherwise contains the day, effective throughout, and maximal at both ends | ≤ 1 record, all `i32` | 3 | proved | 28.8 s |
 | `visibility::effective_end_unbounded_matches_doc` | doc-comment definition; when not fragmented, effective at unbounded cutoff exactly on `[vf, eto)` | ≤ 4 canonical-shaped records inside `[vf, vt)`, all `i32` | 6 | proved | 14.0 s |
 | `visibility::pointwise_matches_brute_force_4` | under `k9_as_random_set`, at most one member is `pointwise_effective` and it is the brute-force (eligible) winner | 1–4 members, endpoints `{MIN, 0..=7, MAX}`, assertions unknown or `0..=7`, any day and cutoff | 6 | proved | 120.9 s |
-| `visibility::pointwise_matches_brute_force_k9_doc_4` | same, under the weaker documented K9 | as above | 6 | not run (Kani lock contention) | n/a |
-| `shadows::member_shadows_canonical_pointwise_2` | `compute_member_shadows` is canonical and equals `pointwise_shadow` | 1–2 members, endpoints `{MIN, 0..=7, MAX}`, assertions unknown, `0..=7` or raw `i32::MAX` | 6 | timeout at 240 s (3 GB) | n/a |
+| `visibility::pointwise_matches_brute_force_k9_doc_4` | same, under the weaker documented K9 | as above | 6 | out of memory at 3 GB (29 s, while building the formula) | n/a |
+| `shadows::member_shadows_canonical_pointwise_2` | `compute_member_shadows` is canonical and equals `pointwise_shadow` | 1–2 members, endpoints `{MIN, 0..=7, MAX}`, assertions unknown, `0..=7` or raw `i32::MAX` | 6 | out of memory at 3 GB (283 s; earlier timeout at 240 s) | n/a |
 | `shadows::compute_shadows_equals_per_member_2` | `compute_shadows` equals `compute_member_shadows` per member | 0–2 members, as above | 8 | out of memory at 3 GB (160 s) | n/a |
 | `visibility::effective_matches_brute_force_2` | end-to-end: `compute_shadows` then `is_effective` picks the brute-force winner | 1–2 members, K9 as the random test | 8 | out of memory at 3 GB (181 s) | n/a |
 

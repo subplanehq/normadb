@@ -6,6 +6,13 @@ fn no_message(_: std::fmt::Arguments<'_>) -> String {
     String::new()
 }
 
+fn accepts(label: &str) -> bool {
+    let r = validate_label(label);
+    let ok = r.is_ok();
+    core::mem::forget(r);
+    ok
+}
+
 const ALPHABET: [char; 5] = ['p', 'u', ':', 'é', 'c'];
 
 fn any_label(max_chars: usize) -> String {
@@ -22,12 +29,10 @@ fn any_label(max_chars: usize) -> String {
 
 #[kani::proof]
 #[kani::stub(std::fmt::format, no_message)]
-#[kani::stub(std::fmt::format, no_message)]
-#[kani::stub(std::fmt::format, no_message)]
 #[kani::unwind(7)]
 fn validate_label_matches_spec_short() {
     let label = any_label(5);
-    let accepted = validate_label(&label).is_ok();
+    let accepted = accepts(&label);
     kani::cover!(accepted && label.len() == 3);
     kani::cover!(!accepted && label.contains(':'));
     kani::cover!(accepted && label.matches(':').count() > 1);
@@ -36,6 +41,7 @@ fn validate_label_matches_spec_short() {
 }
 
 #[kani::proof]
+#[kani::stub(std::fmt::format, no_message)]
 #[kani::unwind(8)]
 fn validate_label_public_exactly() {
     let mut label = String::from("public");
@@ -48,13 +54,14 @@ fn validate_label_public_exactly() {
         2 => label.push(':'),
         _ => label.insert(0, 'P'),
     }
-    assert_eq!(validate_label(&label).is_ok(), label_is_valid(&label));
-    assert_eq!(validate_label(&label).is_ok(), tweak == 0);
+    assert_eq!(accepts(&label), label_is_valid(&label));
+    assert_eq!(accepts(&label), tweak == 0);
 }
 
 const LONG: usize = MAX_LABEL_BYTES + 2;
 
 #[kani::proof]
+#[kani::stub(std::fmt::format, no_message)]
 #[kani::unwind(260)]
 fn validate_label_length_bound() {
     let mut bytes = [b'v'; LONG];
@@ -64,5 +71,5 @@ fn validate_label_length_bound() {
     let Ok(label) = std::str::from_utf8(&bytes[..len]) else {
         return;
     };
-    assert_eq!(validate_label(label).is_ok(), len <= MAX_LABEL_BYTES);
+    assert_eq!(accepts(label), len <= MAX_LABEL_BYTES);
 }

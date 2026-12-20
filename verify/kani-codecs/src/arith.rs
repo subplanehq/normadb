@@ -3,6 +3,10 @@ use normadb_arith::int::{
 };
 use normadb_arith::vector::dot_i8_scalar;
 
+fn settled<T: Copy, E>(r: Result<T, E>) -> Option<T> {
+    crate::without_drop(r, |r| r.ok().copied())
+}
+
 fn any_i32_range_i64() -> i64 {
     i64::from(kani::any::<i32>())
 }
@@ -11,13 +15,13 @@ fn any_i32_range_i64() -> i64 {
 #[kani::stub(std::fmt::format, crate::format_without_text)]
 fn div_floor_i64_is_floor_division_on_i32_range_operands() {
     let (a, b) = (any_i32_range_i64(), any_i32_range_i64());
-    match div_floor_i64(a, b) {
-        Ok(q) => {
+    match settled(div_floor_i64(a, b)) {
+        Some(q) => {
             let r = a - q * b;
             assert!(r == 0 || (r < 0) == (b < 0));
             assert!(r.abs() < b.abs());
         }
-        Err(_) => {
+        None => {
             assert!(b == 0);
         }
     }
@@ -26,7 +30,7 @@ fn div_floor_i64_is_floor_division_on_i32_range_operands() {
 #[kani::proof]
 #[kani::stub(std::fmt::format, crate::format_without_text)]
 fn div_floor_i64_fails_on_min_over_minus_one() {
-    assert!(div_floor_i64(i64::MIN, -1).is_err());
+    assert!(settled(div_floor_i64(i64::MIN, -1)).is_none());
 }
 
 fn rounds_half_away_from_zero(a: i64, b: i64, q: i64) -> bool {
@@ -40,8 +44,8 @@ fn div_round_i64_rounds_half_away_from_zero_on_i32_range_operands() {
     let a = any_i32_range_i64();
     let b = any_i32_range_i64();
     kani::assume(b > 0);
-    let q = div_round_i64(a, b);
-    assert!(matches!(q, Ok(q) if rounds_half_away_from_zero(a, b, q)));
+    let q = settled(div_round_i64(a, b));
+    assert!(matches!(q, Some(q) if rounds_half_away_from_zero(a, b, q)));
 }
 
 #[kani::proof]
@@ -49,17 +53,20 @@ fn div_round_i64_rounds_half_away_from_zero_on_i32_range_operands() {
 fn div_round_i64_rejects_non_positive_divisors() {
     let a: i64 = kani::any();
     let b: i64 = kani::any_where(|&b: &i64| b <= 0);
-    assert!(div_round_i64(a, b).is_err());
+    assert!(settled(div_round_i64(a, b)).is_none());
 }
 
 #[kani::proof]
 #[kani::stub(std::fmt::format, crate::format_without_text)]
 fn div_round_extremes_do_not_overflow() {
-    assert_eq!(div_round_i64(i64::MIN, 1).ok(), Some(i64::MIN));
-    assert_eq!(div_round_i64(i64::MIN, 2).ok(), Some(i64::MIN / 2));
-    assert_eq!(div_round_i64(i64::MAX, 2).ok(), Some(i64::MAX / 2 + 1));
-    assert_eq!(div_round_i128(i128::MIN, 1).ok(), Some(i128::MIN));
-    assert_eq!(div_round_i128(i128::MIN, 3).ok(), Some(i128::MIN / 3 - 1));
+    assert_eq!(settled(div_round_i64(i64::MIN, 1)), Some(i64::MIN));
+    assert_eq!(settled(div_round_i64(i64::MIN, 2)), Some(i64::MIN / 2));
+    assert_eq!(settled(div_round_i64(i64::MAX, 2)), Some(i64::MAX / 2 + 1));
+    assert_eq!(settled(div_round_i128(i128::MIN, 1)), Some(i128::MIN));
+    assert_eq!(
+        settled(div_round_i128(i128::MIN, 3)),
+        Some(i128::MIN / 3 - 1)
+    );
 }
 
 #[kani::proof]
@@ -68,12 +75,12 @@ fn checked_shl_u128_fails_exactly_when_a_bit_is_lost() {
     let a: u128 = kani::any();
     let s: u32 = kani::any();
     let keeps_every_bit = s < 128 && (a == 0 || a.leading_zeros() >= s);
-    match checked_shl_u128(a, s) {
-        Ok(v) => {
+    match settled(checked_shl_u128(a, s)) {
+        Some(v) => {
             assert!(keeps_every_bit);
             assert_eq!(v >> s, a);
         }
-        Err(_) => {
+        None => {
             assert!(!keeps_every_bit);
         }
     }
