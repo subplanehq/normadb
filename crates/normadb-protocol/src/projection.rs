@@ -1,17 +1,109 @@
 //! Opt-in version metadata projections shared by the read requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{is_false, TimestampUs, Tx, Verdict};
 
+/// The most keys an `include_attrs` key list names.
+pub const MAX_INCLUDE_ATTR_KEYS: usize = 100;
+
+/// Which attributes a read returns, as `include_attrs` takes it: `false`
+/// (the default) for none, `true` for every key, or a list of at most
+/// [`MAX_INCLUDE_ATTR_KEYS`] keys for those of them that are set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AttrSelection {
+    /// No attributes (`false`).
+    #[default]
+    None,
+    /// Every attribute (`true`).
+    All,
+    /// The listed keys (a list; order and repeats do not matter).
+    Keys(BTreeSet<String>),
+}
+
+impl AttrSelection {
+    /// Whether no attribute is requested.
+    #[must_use]
+    #[inline]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// The selection of the listed keys.
+    #[must_use]
+    pub fn keys<S: Into<String>>(keys: impl IntoIterator<Item = S>) -> Self {
+        Self::Keys(keys.into_iter().map(Into::into).collect())
+    }
+}
+
+impl From<bool> for AttrSelection {
+    #[inline]
+    fn from(on: bool) -> Self {
+        if on {
+            Self::All
+        } else {
+            Self::None
+        }
+    }
+}
+
+impl Serialize for AttrSelection {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::None => s.serialize_bool(false),
+            Self::All => s.serialize_bool(true),
+            Self::Keys(keys) => keys.serialize(s),
+        }
+    }
+}
+
+struct AttrSelectionVisitor;
+
+impl<'de> Visitor<'de> for AttrSelectionVisitor {
+    type Value = AttrSelection;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "true, false or a list of at most {MAX_INCLUDE_ATTR_KEYS} attribute keys"
+        )
+    }
+
+    fn visit_bool<E: de::Error>(self, on: bool) -> Result<AttrSelection, E> {
+        Ok(on.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<AttrSelection, A::Error> {
+        let mut keys = BTreeSet::new();
+        let mut n = 0usize;
+        while let Some(key) = seq.next_element::<String>()? {
+            n += 1;
+            if n > MAX_INCLUDE_ATTR_KEYS {
+                return Err(de::Error::invalid_length(n, &self));
+            }
+            keys.insert(key);
+        }
+        Ok(AttrSelection::Keys(keys))
+    }
+}
+
+impl<'de> Deserialize<'de> for AttrSelection {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(AttrSelectionVisitor)
+    }
+}
+
 /// The opt-in version metadata fields a read request asks for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionProjection {
-    /// Return each version's `attrs`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub include_attrs: bool,
+    /// Return each version's `attrs`: all of them or the listed keys.
+    #[serde(default, skip_serializing_if = "AttrSelection::is_none")]
+    pub include_attrs: AttrSelection,
     /// Return each version's pack facet values.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_facets: bool,
@@ -38,7 +130,7 @@ impl VersionProjection {
     #[must_use]
     #[inline]
     pub const fn is_default(&self) -> bool {
-        !(self.include_attrs
+        !(!self.include_attrs.is_none()
             || self.include_facets
             || self.include_reviews
             || self.include_created_by
@@ -47,10 +139,17 @@ impl VersionProjection {
             || self.include_batch_id)
     }
 
-    /// Sets `include_attrs`.
+    /// Sets `include_attrs` to every key (`true`) or none.
     #[must_use]
-    pub const fn include_attrs(mut self, on: bool) -> Self {
-        self.include_attrs = on;
+    pub fn include_attrs(mut self, on: bool) -> Self {
+        self.include_attrs = on.into();
+        self
+    }
+
+    /// Sets `include_attrs` to the listed keys.
+    #[must_use]
+    pub fn include_attr_keys<S: Into<String>>(mut self, keys: impl IntoIterator<Item = S>) -> Self {
+        self.include_attrs = AttrSelection::keys(keys);
         self
     }
 
@@ -100,7 +199,8 @@ impl VersionProjection {
 /// The projected version metadata fields, flattened into version responses.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionDetails {
-    /// Present with `include_attrs`.
+    /// Present with `include_attrs`: every attribute, or those of the
+    /// listed keys that are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attrs: Option<BTreeMap<String, String>>,
     /// Present with `include_facets`.
@@ -167,4 +267,64 @@ pub struct VersionReviewOut {
     /// The commit time of `tx`, present with `include_committed_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_at: Option<TimestampUs>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_attrs_takes_a_flag_or_a_key_list() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<VersionProjection>(v);
+        assert_eq!(
+            parse(serde_json::json!({})).unwrap().include_attrs,
+            AttrSelection::None
+        );
+        assert_eq!(
+            parse(serde_json::json!({"include_attrs": false}))
+                .unwrap()
+                .include_attrs,
+            AttrSelection::None
+        );
+        assert_eq!(
+            parse(serde_json::json!({"include_attrs": true}))
+                .unwrap()
+                .include_attrs,
+            AttrSelection::All
+        );
+        let keys = parse(serde_json::json!({"include_attrs": ["b", "a", "b"]})).unwrap();
+        assert_eq!(keys.include_attrs, AttrSelection::keys(["a", "b"]));
+        assert_eq!(
+            serde_json::to_value(&keys).unwrap(),
+            serde_json::json!({"include_attrs": ["a", "b"]})
+        );
+        let none = parse(serde_json::json!({"include_attrs": []})).unwrap();
+        assert!(!none.is_default());
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            serde_json::json!({"include_attrs": []})
+        );
+        assert_eq!(
+            serde_json::to_value(VersionProjection::default().include_attrs(true)).unwrap(),
+            serde_json::json!({"include_attrs": true})
+        );
+        assert!(
+            serde_json::to_value(VersionProjection::default().include_attrs(false))
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        let max: Vec<String> = (0..MAX_INCLUDE_ATTR_KEYS)
+            .map(|i| format!("k{i}"))
+            .collect();
+        assert!(parse(serde_json::json!({ "include_attrs": max })).is_ok());
+        let over: Vec<String> = (0..=MAX_INCLUDE_ATTR_KEYS)
+            .map(|i| format!("k{i}"))
+            .collect();
+        assert!(parse(serde_json::json!({ "include_attrs": over })).is_err());
+        assert!(parse(serde_json::json!({"include_attrs": "a"})).is_err());
+        assert!(parse(serde_json::json!({"include_attrs": [1]})).is_err());
+        assert!(parse(serde_json::json!({"include_attrs": null})).is_err());
+    }
 }

@@ -40,7 +40,18 @@ macro_rules! projection_setters {
         /// carry `attrs` always; traverse entries get `attrs`).
         #[must_use = "builder methods return the modified value; chain or assign it"]
         pub fn include_attrs(mut self, on: bool) -> Self {
-            self.req.projection.include_attrs = on;
+            self.req.projection.include_attrs = on.into();
+            self
+        }
+
+        /// Projects only the listed version attribute keys into
+        /// `version.details` (at most 100).
+        #[must_use = "builder methods return the modified value; chain or assign it"]
+        pub fn include_attr_keys<S: Into<String>>(
+            mut self,
+            keys: impl IntoIterator<Item = S>,
+        ) -> Self {
+            self.req.projection.include_attrs = normadb_protocol::AttrSelection::keys(keys);
             self
         }
 

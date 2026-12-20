@@ -77,12 +77,20 @@ pub struct QueryFilter {
     /// Edge scans only: source node URIs, any of which matches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub src_uris: Vec<String>,
+    /// Edge scans only: a prefix of the source node's URI or of one of its
+    /// aliases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_uri_prefix: Option<String>,
     /// Edge scans only: exact destination node URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_uri: Option<String>,
     /// Edge scans only: destination node URIs, any of which matches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dst_uris: Vec<String>,
+    /// Edge scans only: a prefix of the destination node's URI or of one
+    /// of its aliases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_uri_prefix: Option<String>,
     /// Flags whose versions are excluded.
     #[serde(default)]
     pub exclude_flags: Vec<String>,
@@ -96,8 +104,10 @@ impl QueryFilter {
         [
             (self.src_uri.is_some(), "filter.src_uri"),
             (!self.src_uris.is_empty(), "filter.src_uris"),
+            (self.src_uri_prefix.is_some(), "filter.src_uri_prefix"),
             (self.dst_uri.is_some(), "filter.dst_uri"),
             (!self.dst_uris.is_empty(), "filter.dst_uris"),
+            (self.dst_uri_prefix.is_some(), "filter.dst_uri_prefix"),
         ]
         .into_iter()
         .find_map(|(set, name)| set.then_some(name))
@@ -187,7 +197,8 @@ where
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetConfig {
-    /// Limit on the UTF-8 bytes of returned text.
+    /// Limit on the UTF-8 bytes of returned text, plus the JCS bytes of
+    /// returned `attrs` with `include_attrs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u32>,
     /// Limit in tokens, converted with `bytes_per_token_milli`.

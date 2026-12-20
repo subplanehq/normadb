@@ -553,3 +553,256 @@ async fn created_tx_is_opt_in_and_names_the_creating_commit() {
         .unwrap_err();
     assert_eq!(err.code(), normadb_types::ErrorCode::InvalidRequest);
 }
+
+fn attrs_map(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn include_attrs_key_lists_return_only_the_listed_keys() {
+    let db = db(LEGAL).await;
+    let other = "/us/ny/lab/proj2";
+    db.ok(&B::new()
+        .node(URI, "statute_section", json!({}))
+        .node(other, "statute_section", json!({}))
+        .vp(
+            "v1",
+            URI,
+            TEXT,
+            json!({"attrs": {"subject": "wages", "population": "100", "passages": "[...]"}}),
+        )
+        .vp("v2", other, "Section two.", json!({}))
+        .edge(
+            "e1",
+            "special_rule_of",
+            URI,
+            other,
+            json!({"attrs": {"basis": "text", "note": "long"}}),
+        ))
+    .await;
+    let who = reader(&[]);
+    let q = |include: Value| json!({"query": {"text": "wages weekly"}, "lifecycle": any_life(), "include_attrs": include});
+    let keys = db
+        .query_as(&who, q(json!(["subject", "missing", "subject"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        keys.pack.items[0].version.details.attrs,
+        Some(attrs_map(&[("subject", "wages")]))
+    );
+    let reordered = db
+        .query_as(&who, q(json!(["missing", "subject"])))
+        .await
+        .unwrap();
+    assert_eq!(keys.pack.request_sha256, reordered.pack.request_sha256);
+    assert_eq!(keys.pack.result_sha256, reordered.pack.result_sha256);
+    let all = db.query_as(&who, q(json!(true))).await.unwrap();
+    assert_ne!(all.pack.request_sha256, keys.pack.request_sha256);
+    assert_eq!(
+        all.pack.items[0].version.details.attrs,
+        Some(attrs_map(&[
+            ("passages", "[...]"),
+            ("population", "100"),
+            ("subject", "wages")
+        ]))
+    );
+    let none = db.query_as(&who, q(json!([]))).await.unwrap();
+    assert_eq!(
+        none.pack.items[0].version.details.attrs,
+        Some(Default::default())
+    );
+    let wire = serde_json::to_value(&none).unwrap();
+    assert_eq!(wire["pack"]["items"][0]["version"]["attrs"], json!({}));
+
+    let lk = db
+        .engine
+        .lookup(
+            &who,
+            &lookup_req(json!({"uris": [URI], "lifecycle": any_life(),
+                               "include_attrs": ["population"]})),
+        )
+        .await
+        .unwrap();
+    let lk = serde_json::to_value(&lk).unwrap();
+    assert_eq!(
+        lk["results"][0]["versions"][0]["attrs"],
+        json!({"population": "100"})
+    );
+    let sc = db
+        .engine
+        .scan(
+            &who,
+            &scan_req(json!({"lifecycle": any_life(), "filter": {"nodes": [URI]},
+                             "include_attrs": ["subject", "population"]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sc.rows[0].version.details.attrs,
+        Some(attrs_map(&[("population", "100"), ("subject", "wages")]))
+    );
+    let tr: normadb_query::TraverseRequest = serde_json::from_value(
+        json!({"node": URI, "direction": "out", "lifecycle": any_life(), "include_attrs": ["note"]}),
+    )
+    .unwrap();
+    let tr = db.engine.traverse(&who, &tr).await.unwrap();
+    assert_eq!(tr.entries[0].attrs, Some(attrs_map(&[("note", "long")])));
+
+    let over: Vec<String> = (0..=100).map(|i| format!("k{i}")).collect();
+    assert!(
+        serde_json::from_value::<LookupRequest>(json!({"uris": [URI], "include_attrs": over}))
+            .is_err()
+    );
+    assert!(serde_json::from_value::<LookupRequest>(
+        json!({"uris": [URI], "include_attrs": "subject"})
+    )
+    .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn returned_attrs_count_toward_the_query_budget() {
+    let db = db(LEGAL).await;
+    let blob = "x".repeat(2_000);
+    let mut b = B::new();
+    for i in 0..3 {
+        let uri = format!("/us/ny/lab/budget{i}");
+        b = b.node(&uri, "statute_section", json!({})).vp(
+            &format!("v{i}"),
+            &uri,
+            &format!("Wages are paid weekly, rule {i}."),
+            json!({"attrs": {"blob": blob, "k": "v"}}),
+        );
+    }
+    db.ok(&b).await;
+    let who = reader(&[]);
+    let q = |max_bytes: u32, include: Option<Value>| {
+        let mut v = json!({"query": {"text": "wages weekly"}, "lifecycle": any_life(),
+                           "closure": null, "budget": {"max_bytes": max_bytes}});
+        if let Some(i) = include {
+            v["include_attrs"] = i;
+        }
+        v
+    };
+    let text_bytes = |r: &normadb_query::QueryResponse| -> usize {
+        r.pack
+            .items
+            .iter()
+            .flat_map(|i| &i.passages)
+            .map(|p| p.text.len())
+            .sum()
+    };
+    let attrs_len = |r: &normadb_query::QueryResponse| -> usize {
+        r.pack
+            .items
+            .iter()
+            .map(|i| {
+                normadb_types::jcs::to_jcs_bytes(i.version.details.attrs.as_ref().unwrap())
+                    .unwrap()
+                    .len()
+            })
+            .sum()
+    };
+
+    let plain = db.query_as(&who, q(3_000, None)).await.unwrap();
+    let off = db
+        .query_as(&who, q(3_000, Some(json!(false))))
+        .await
+        .unwrap();
+    assert_eq!(plain.pack.items.len(), 3);
+    assert_eq!(plain.pack.budget.used_bytes as usize, text_bytes(&plain));
+    assert_eq!(plain.pack.result_sha256, off.pack.result_sha256);
+
+    let all = db
+        .query_as(&who, q(3_000, Some(json!(true))))
+        .await
+        .unwrap();
+    assert_eq!(all.pack.items.len(), 1, "a second item's attrs do not fit");
+    assert_eq!(all.pack.omitted.items.len(), 2);
+    let one = attrs_len(&all);
+    assert_eq!(one, r#"{"blob":"","k":"v"}"#.len() + 2_000);
+    assert_eq!(all.pack.budget.used_bytes as usize, text_bytes(&all) + one);
+
+    let keys = db
+        .query_as(&who, q(3_000, Some(json!(["k"]))))
+        .await
+        .unwrap();
+    assert_eq!(keys.pack.items.len(), 3);
+    assert_eq!(attrs_len(&keys), 3 * r#"{"k":"v"}"#.len());
+    assert_eq!(
+        keys.pack.budget.used_bytes as usize,
+        text_bytes(&keys) + attrs_len(&keys)
+    );
+
+    let tight = db.query_as(&who, q(100, Some(json!(true)))).await.unwrap();
+    assert_eq!(
+        tight.pack.items.len(),
+        1,
+        "the first item is always returned"
+    );
+    assert_eq!(text_bytes(&tight), 0, "its attrs leave no room for text");
+    assert!(tight.pack.items[0].passages.iter().all(|p| p.truncated));
+    assert_eq!(tight.pack.budget.used_bytes as usize, one);
+    assert!(tight.pack.budget.used_bytes > tight.pack.budget.max_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attached_context_attrs_count_toward_the_query_budget() {
+    let db = db(LEGAL).await;
+    let (rule, exception) = ("/us/ny/lab/rule", "/us/ny/lab/exception");
+    let rule_text = "Rule on severance pay.";
+    let exc_text = "Exception to the severance rule.";
+    let blob = "y".repeat(500);
+    db.ok(&B::new()
+        .node(rule, "statute_section", json!({}))
+        .node(exception, "statute_section", json!({}))
+        .vp("r", rule, rule_text, json!({"attrs": {"k": "v"}}))
+        .vp("x", exception, exc_text, json!({"attrs": {"blob": blob}}))
+        .edge(
+            "e",
+            "exception_to",
+            exception,
+            rule,
+            json!({"evidence": span("x", 0, 9)}),
+        ))
+    .await;
+    let who = reader(&[]);
+    let q = |max_bytes: usize| {
+        json!({"query": {"text": "severance"}, "lifecycle": any_life(), "filter": {"nodes": [rule]},
+               "include_attrs": true, "budget": {"max_bytes": max_bytes}})
+    };
+    let rule_attrs = r#"{"k":"v"}"#.len();
+    let exc_attrs = r#"{"blob":""}"#.len() + 500;
+    let roomy = db.query_as(&who, q(10_000)).await.unwrap();
+    assert_eq!(roomy.pack.attached.len(), 1);
+    assert_eq!(
+        roomy.pack.attached[0].version.details.attrs,
+        Some(attrs_map(&[("blob", &"y".repeat(500))]))
+    );
+    assert_eq!(
+        roomy.pack.budget.used_bytes as usize,
+        rule_text.len() + exc_text.len() + rule_attrs + exc_attrs
+    );
+    let exact = rule_text.len() + exc_text.len() + rule_attrs + exc_attrs;
+    let fits = db.query_as(&who, q(exact)).await.unwrap();
+    assert_eq!(fits.pack.attached.len(), 1);
+    assert!(!fits.pack.attached[0].excerpt.truncated);
+    let short = db.query_as(&who, q(exact - 1)).await.unwrap();
+    assert_eq!(short.pack.attached.len(), 1, "required context packs first");
+    assert!(short.pack.items[0].passages[0].truncated);
+    assert_eq!(short.pack.budget.used_bytes as usize, exact - 1);
+    let tight = db
+        .query_as(&who, q(rule_attrs + exc_attrs - 1))
+        .await
+        .unwrap();
+    assert!(tight.pack.attached.is_empty(), "its attrs no longer fit");
+    assert_eq!(tight.pack.items.len(), 1);
+    assert_eq!(tight.pack.omitted.closure[0].reason, "budget");
+    assert!(!tight.pack.items[0].passages[0].truncated);
+    assert_eq!(
+        tight.pack.budget.used_bytes as usize,
+        rule_text.len() + rule_attrs
+    );
+}

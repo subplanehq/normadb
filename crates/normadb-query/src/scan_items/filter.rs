@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::model::Direction;
-use normadb_types::{Day, EdgeId, NodeId, NormaError, Result, VersionId, DAY_MAX};
+use normadb_types::{validate_uri, Day, EdgeId, NodeId, NormaError, Result, VersionId, DAY_MAX};
 
 use crate::scan::DayBounds;
 use crate::stage1;
@@ -25,16 +25,28 @@ fn not_for_mentions(what: &str) -> NormaError {
     ))
 }
 
-fn validate_endpoint(one: Option<&String>, many: &[String], name: &str) -> Result<()> {
-    if one.is_some() && !many.is_empty() {
+fn validate_endpoint(
+    one: Option<&String>,
+    many: &[String],
+    prefix: Option<&String>,
+    name: &str,
+) -> Result<()> {
+    let forms =
+        usize::from(one.is_some()) + usize::from(!many.is_empty()) + usize::from(prefix.is_some());
+    if forms > 1 {
         return Err(NormaError::invalid_request(format!(
-            "give filter.{name}_uri or filter.{name}_uris, not both"
+            "give one of filter.{name}_uri, filter.{name}_uris and filter.{name}_uri_prefix"
         )));
     }
     if many.len() > MAX_SCAN_ENDPOINT_URIS {
         return Err(NormaError::invalid_request(format!(
             "filter.{name}_uris takes at most {MAX_SCAN_ENDPOINT_URIS} URIs"
         )));
+    }
+    if let Some(p) = prefix {
+        validate_uri(p).map_err(|e| {
+            NormaError::invalid_request(format!("filter.{name}_uri_prefix: {}", e.message()))
+        })?;
     }
     Ok(())
 }
@@ -78,33 +90,53 @@ pub(crate) fn validate(req: &ScanRequest) -> Result<()> {
             return Err(not_for_mentions(&format!("endpoints; {what}")));
         }
     }
-    validate_endpoint(f.src_uri.as_ref(), &f.src_uris, "src")?;
-    validate_endpoint(f.dst_uri.as_ref(), &f.dst_uris, "dst")
+    validate_endpoint(
+        f.src_uri.as_ref(),
+        &f.src_uris,
+        f.src_uri_prefix.as_ref(),
+        "src",
+    )?;
+    validate_endpoint(
+        f.dst_uri.as_ref(),
+        &f.dst_uris,
+        f.dst_uri_prefix.as_ref(),
+        "dst",
+    )
 }
 
-/// One end of an edge scan's endpoint filter: the nodes any of its URIs
-/// names, by survivor and by every node redirected to one.
+/// One end of an edge scan's endpoint filter: the nodes its URIs, or the
+/// URIs starting with its prefix, name: each one's survivor and every
+/// node redirected to it.
 pub(super) struct Endpoint {
-    survivors: BTreeSet<NodeId>,
     members: BTreeSet<NodeId>,
 }
 
 impl Endpoint {
-    async fn resolve(view: &View, one: Option<&String>, many: &[String]) -> Result<Option<Self>> {
-        if one.is_none() && many.is_empty() {
+    async fn resolve(
+        view: &View,
+        one: Option<&String>,
+        many: &[String],
+        prefix: Option<&String>,
+    ) -> Result<Option<Self>> {
+        if one.is_none() && many.is_empty() && prefix.is_none() {
             return Ok(None);
         }
-        let mut survivors = BTreeSet::new();
+        let mut nodes = BTreeSet::new();
         for uri in one.into_iter().chain(many) {
-            if let Some(n) = view.resolve_uri(uri).await? {
-                survivors.insert(view.redirects.resolve(n));
-            }
+            nodes.extend(view.resolve_uri(uri).await?);
         }
-        let members = survivors
-            .iter()
-            .flat_map(|&s| view.redirects.members_iter(s))
+        if let Some(p) = prefix {
+            nodes.extend(view.nodes_by_uri_prefix(p).await?);
+        }
+        let survivors: BTreeSet<NodeId> = nodes
+            .into_iter()
+            .map(|n| view.redirects.resolve(n))
             .collect();
-        Ok(Some(Self { survivors, members }))
+        let members = survivors
+            .into_iter()
+            .flat_map(|s| view.redirects.members_iter(s))
+            .collect();
+        Ok(Some(Self { members }))
     }
 
     pub(super) fn matches(&self, node: NodeId) -> bool {
@@ -117,14 +149,7 @@ impl Endpoint {
         dir: Direction,
         kinds: Option<&BTreeSet<u16>>,
     ) -> Result<BTreeMap<EdgeId, EdgeHead>> {
-        let mut out = BTreeMap::new();
-        for &survivor in &self.survivors {
-            let mut cursor = view.adjacency(survivor, dir, kinds).await?;
-            while let Some((id, e)) = cursor.next_entry() {
-                out.insert(id, EdgeHead::of_entry(id, &e, survivor, dir));
-            }
-        }
-        Ok(out)
+        view.adjacency_heads(&self.members, dir, kinds).await
     }
 }
 
@@ -169,8 +194,20 @@ impl Filter {
             Some(ids)
         };
         let f = &req.filter;
-        let src = Endpoint::resolve(view, f.src_uri.as_ref(), &f.src_uris).await?;
-        let dst = Endpoint::resolve(view, f.dst_uri.as_ref(), &f.dst_uris).await?;
+        let src = Endpoint::resolve(
+            view,
+            f.src_uri.as_ref(),
+            &f.src_uris,
+            f.src_uri_prefix.as_ref(),
+        )
+        .await?;
+        let dst = Endpoint::resolve(
+            view,
+            f.dst_uri.as_ref(),
+            &f.dst_uris,
+            f.dst_uri_prefix.as_ref(),
+        )
+        .await?;
         Ok(Self {
             timeline: req.mode == ScanMode::Timeline,
             bounds: DayBounds::of(req),

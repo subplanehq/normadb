@@ -150,7 +150,7 @@ pub(crate) async fn results(
         .flatten()
         .flat_map(|p| p.versions.iter().map(|v| Arc::clone(&v.row)))
         .collect();
-    let details = view.version_details_batch(&rows, req.projection).await?;
+    let details = view.version_details_batch(&rows, &req.projection).await?;
     let mut out = Vec::with_capacity(prepared.len());
     for p in prepared {
         out.push(match p {

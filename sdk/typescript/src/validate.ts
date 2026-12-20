@@ -8,7 +8,7 @@
 import { invalid } from "./errors.ts";
 import type { ScanRequest } from "./scan.ts";
 import { check_span, utf8_encode } from "./spans.ts";
-import type { LookupRequest, MutateRequest, NormaErrorDetail, QueryRequest, ReadParams, TraverseRequest } from "./types.ts";
+import type { AttrSelection, LookupRequest, MutateRequest, NormaErrorDetail, QueryRequest, ReadParams, TraverseRequest } from "./types.ts";
 
 /** Batch-local refs already known, with each version's text. */
 export interface KnownRefs {
@@ -266,6 +266,7 @@ const MAX_TOP_K = 100;
 const MAX_PAGE = 1_000;
 const MAX_SCAN_TEXT_BYTES = 65_536;
 const MAX_ENDPOINT_URIS = 100;
+const MAX_INCLUDE_ATTR_KEYS = 100;
 const PROJECTIONS = [
   "include_attrs",
   "include_facets",
@@ -294,24 +295,35 @@ export function check_read(read: ReadParams): void {
   check_day("assertion_cutoff", read.assertion_cutoff);
 }
 
+function requested(v: AttrSelection | undefined): boolean {
+  return v === true || Array.isArray(v);
+}
+
+function check_attrs(v: AttrSelection | undefined): void {
+  ensure(!Array.isArray(v) || v.length <= MAX_INCLUDE_ATTR_KEYS, "include_attrs", "include_attrs takes at most 100 keys");
+}
+
 /** Checks a query locally: text or a vector, and `retrieval.top_k`. */
 export function check_query(req: QueryRequest): void {
   check_read(req);
   const has_vector = Object.keys(req.query.vectors ?? {}).length > 0;
   ensure(non_empty(req.query.text) || has_vector, "query.text", "a query needs text or a vector");
   ensure(in_range(req.retrieval?.top_k, MAX_TOP_K), "retrieval.top_k", "retrieval.top_k must be 1 to 100");
+  check_attrs(req.include_attrs);
 }
 
 /** Checks a lookup locally: at least one URI or node ID. */
 export function check_lookup(req: LookupRequest): void {
   check_read(req);
   ensure((req.uris?.length ?? 0) + (req.node_ids?.length ?? 0) > 0, "uris", "a lookup needs at least one URI or node ID");
+  check_attrs(req.include_attrs);
 }
 
 /** Checks a traverse locally: its page `limit`. */
 export function check_traverse(req: TraverseRequest): void {
   check_read(req);
   ensure(in_range(req.limit, MAX_PAGE), "limit", "limit must be 1 to 1000");
+  check_attrs(req.include_attrs);
 }
 
 /** Checks a scan locally: page, mode, bounds, budgets and the members that only some targets take. */
@@ -342,20 +354,24 @@ export function check_scan(req: ScanRequest): void {
     req.include_superseded === true || req.text !== undefined || (req.order ?? "valid_from_asc") !== "valid_from_asc" || req.include_facets === true;
   ensure(target === "versions" || !versions_only, "target", "include_superseded, text, order and include_facets apply to target versions only");
   ensure(
-    target !== "mentions" || (!timeline && (req.valid_from ?? null) === null && !PROJECTIONS.some((k) => req[k] === true)),
+    target !== "mentions" || (!timeline && (req.valid_from ?? null) === null && !PROJECTIONS.some((k) => requested(req[k]))),
     "target",
     "target mentions takes mode in_force, no valid_from and no include_* projection",
   );
+  check_attrs(req.include_attrs);
   const f = req.filter;
   if (f) {
-    const endpoints = f.src_uri !== undefined || (f.src_uris?.length ?? 0) > 0 || f.dst_uri !== undefined || (f.dst_uris?.length ?? 0) > 0;
-    ensure(!endpoints || target === "edges", "filter", "filter.src_uri(s) and filter.dst_uri(s) need target edges");
-    for (const [one, many, param] of [
-      [f.src_uri, f.src_uris, "filter.src_uris"],
-      [f.dst_uri, f.dst_uris, "filter.dst_uris"],
-    ] as const) {
+    const ends = [
+      [f.src_uri, f.src_uris, f.src_uri_prefix, "filter.src_uris", "filter.src_uri_prefix"],
+      [f.dst_uri, f.dst_uris, f.dst_uri_prefix, "filter.dst_uris", "filter.dst_uri_prefix"],
+    ] as const;
+    const endpoints = ends.some(([one, many, prefix]) => one !== undefined || (many?.length ?? 0) > 0 || prefix !== undefined);
+    ensure(!endpoints || target === "edges", "filter", "filter.src_uri(s), filter.dst_uri(s) and their _prefix forms need target edges");
+    for (const [one, many, prefix, param, prefix_param] of ends) {
       ensure((many?.length ?? 0) <= MAX_ENDPOINT_URIS, param, "an endpoint list takes at most 100 URIs");
-      ensure(one === undefined || (many?.length ?? 0) === 0, param, "give one endpoint URI or a list, not both");
+      const forms = Number(one !== undefined) + Number((many?.length ?? 0) > 0) + Number(prefix !== undefined);
+      ensure(forms <= 1, prefix === undefined ? param : prefix_param, "give one endpoint URI, a list or a prefix, not more");
+      ensure(prefix === undefined || prefix.length > 0, prefix_param, "an endpoint URI prefix must not be empty");
     }
   }
 }

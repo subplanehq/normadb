@@ -182,6 +182,14 @@ describe("reads", () => {
       ["filter", async () => db.scan({ filter: { src_uri: "/a" } }).collect_all()],
       ["filter.src_uris", async () => db.scan({ target: "edges", filter: { src_uri: "/a", src_uris: ["/b"] } }).collect_all()],
       ["filter.dst_uris", async () => db.scan({ target: "edges", filter: { dst_uris: many } }).collect_all()],
+      ["filter.src_uri_prefix", async () => db.scan({ target: "edges", filter: { src_uri: "/a", src_uri_prefix: "/b" } }).collect_all()],
+      ["filter.dst_uri_prefix", async () => db.scan({ target: "edges", filter: { dst_uris: ["/a"], dst_uri_prefix: "/b" } }).collect_all()],
+      ["filter.src_uri_prefix", async () => db.scan({ target: "edges", filter: { src_uri_prefix: "" } }).collect_all()],
+      ["filter", async () => db.scan({ filter: { dst_uri_prefix: "/a" } }).collect_all()],
+      ["target", async () => db.scan({ target: "edges", include_attrs: [] }).collect_all()],
+      ["include_attrs", () => db.query("x", { include_attrs: many })],
+      ["include_attrs", () => db.get("/a", { include_attrs: many })],
+      ["include_attrs", () => db.traverse("/a", { direction: "in", include_attrs: many })],
     ];
     for (const [param, call] of cases) {
       await assert.rejects(call, (e: unknown) => e instanceof NormaError && e.status === null && e.code === "invalid_request" && e.param === param, param);
@@ -289,6 +297,8 @@ describe("reads", () => {
     assert.equal(page.next_cursor, "c2");
     await db.traverse("/us/ny/lab/s201", { direction: "in", include_source: true });
     assert.equal(sent()["include_source"], true);
+    await db.traverse("/us/ny/lab/s201", { direction: "in", include_attrs: ["note"] });
+    assert.deepEqual(sent()["include_attrs"], ["note"]);
     await db.traverse("/us/ny/lab/s201", { direction: "in" });
     assert.equal("include_source" in sent(), false);
   });
@@ -323,6 +333,8 @@ describe("reads", () => {
     assert.deepEqual(JSON.parse(srv.last().body).lifecycle, ["proposed"]);
     await view.scan({ target: "edges", filter: { src_uris: ["/a", "/b"], dst_uris: ["/c"] } }).collect_all();
     assert.deepEqual(JSON.parse(srv.last().body).filter, { src_uris: ["/a", "/b"], dst_uris: ["/c"] });
+    await view.scan({ target: "edges", filter: { src_uri_prefix: "/us/", dst_uri_prefix: "/eu/" } }).collect_all();
+    assert.deepEqual(JSON.parse(srv.last().body).filter, { src_uri_prefix: "/us/", dst_uri_prefix: "/eu/" });
     const mentions = await view.scan({ target: "mentions" }).collect_all();
     assert.deepEqual(mentions.map((m) => [m.mention.mention_id, m.mention.state.confidence, m.node!.uri]), [[BIG, 9000, "/x"], [BIG, 9000, "/x"]]);
   });
@@ -339,6 +351,8 @@ describe("reads", () => {
     assert.deepEqual([qv.attrs, qv.facets, qv.created_by, qv.created_tx, qv.reviews![0]!.review_id], [{ population: "100" }, { regulator: "fda" }, "alice", BIG, BIG]);
     await db.query("wages");
     for (const key of Object.keys(flags)) assert.equal(key in sent(), false);
+    await db.query("wages", { include_attrs: ["population", "regulator"] });
+    assert.deepEqual(sent()["include_attrs"], ["population", "regulator"]);
   });
 
   test("changes auto-pages until caught up and stops at to_tx", async () => {

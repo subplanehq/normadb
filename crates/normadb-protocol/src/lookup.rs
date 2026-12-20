@@ -411,17 +411,23 @@ pub struct TraverseResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projection::AttrSelection;
 
     #[test]
     fn traverse_include_attrs_is_opt_in() {
         let r: TraverseRequest =
             serde_json::from_str(r#"{"node":"/a","direction":"in","include_attrs":true}"#).unwrap();
-        assert!(r.projection.include_attrs);
+        assert_eq!(r.projection.include_attrs, AttrSelection::All);
         let wire = serde_json::to_value(&r).unwrap();
         assert_eq!(wire["include_attrs"], true);
         let plain: TraverseRequest =
             serde_json::from_str(r#"{"node":"/a","direction":"in"}"#).unwrap();
-        assert!(!plain.projection.include_attrs);
+        assert!(plain.projection.include_attrs.is_none());
+        let keys = TraverseRequest::new("/a", Direction::In).include_attr_keys(["b", "a", "b"]);
+        assert_eq!(
+            serde_json::to_value(&keys).unwrap()["include_attrs"],
+            serde_json::json!(["a", "b"])
+        );
         assert!(serde_json::to_value(&plain)
             .unwrap()
             .get("include_attrs")

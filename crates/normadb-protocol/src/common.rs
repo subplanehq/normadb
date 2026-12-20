@@ -334,10 +334,19 @@ macro_rules! read_builders {
 macro_rules! projection_builders {
     ($t:ty) => {
         impl $t {
-            /// Sets `include_attrs`.
+            /// Sets `include_attrs` to every key (`true`) or none.
             #[must_use = "builder methods return the modified value; chain or assign it"]
             pub fn include_attrs(mut self, on: bool) -> Self {
-                self.projection.include_attrs = on;
+                self.projection.include_attrs = on.into();
+                self
+            }
+            /// Sets `include_attrs` to the listed keys.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_attr_keys<S: Into<String>>(
+                mut self,
+                keys: impl IntoIterator<Item = S>,
+            ) -> Self {
+                self.projection.include_attrs = $crate::projection::AttrSelection::keys(keys);
                 self
             }
             /// Sets `include_facets`.

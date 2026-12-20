@@ -80,7 +80,12 @@ async fn query_builders_cover_vectors_closure_and_budget() {
         .await
         .unwrap();
     db.query("y").vector(vec![0.25]).await.unwrap();
+    db.query("z")
+        .include_attr_keys(["title", "lang", "title"])
+        .await
+        .unwrap();
     let seen = m.seen();
+    assert_eq!(seen[3].json()["include_attrs"], json!(["lang", "title"]));
     let first = seen[0].json();
     assert_eq!(first["query"]["text"], "x");
     assert_eq!(first["query"]["lang"], "en");
@@ -520,5 +525,38 @@ async fn local_read_refusals_name_the_wire_member() {
     refused(
         first_error(db.scan_edges(ScanRequest::in_force().dst_uris(many))).await,
         "filter.dst_uris",
+    );
+    refused(
+        first_error(db.scan_edges(ScanRequest::in_force().src_uri("/a").src_uri_prefix("/b")))
+            .await,
+        "filter.src_uri_prefix",
+    );
+    refused(
+        first_error(
+            db.scan_edges(
+                ScanRequest::in_force()
+                    .dst_uris(["/a"])
+                    .dst_uri_prefix("/b"),
+            ),
+        )
+        .await,
+        "filter.dst_uri_prefix",
+    );
+    refused(
+        first_error(db.scan_edges(ScanRequest::in_force().src_uri_prefix(""))).await,
+        "filter.src_uri_prefix",
+    );
+    refused(
+        first_error(db.scan(ScanRequest::in_force().dst_uri_prefix("/a"))).await,
+        "filter",
+    );
+    let keys: Vec<String> = (0..101).map(|i| format!("k{i}")).collect();
+    refused(
+        first_error(db.scan(ScanRequest::in_force().include_attr_keys(keys.clone()))).await,
+        "include_attrs",
+    );
+    refused(
+        first_error(db.scan_edges(ScanRequest::in_force().include_attr_keys(["k"]))).await,
+        "target",
     );
 }

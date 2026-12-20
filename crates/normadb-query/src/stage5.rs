@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{LocalSpan, Result, FLAG_REVERIFY_NEEDED};
 
 use crate::stage2::Stage2;
@@ -14,7 +15,7 @@ use crate::types::{
     VariantOut, VersionProjection,
 };
 use crate::util::{cut_to_char_boundary, len32};
-use crate::view::View;
+use crate::view::{VRef, View};
 
 /// Treatment excerpts are cut to this many bytes.
 const TREATMENT_EXCERPT_MAX: usize = 1_024;
@@ -88,6 +89,18 @@ fn add_text(text: &mut String, remaining: &mut usize, cut: bool) -> Option<bool>
     Some(true)
 }
 
+/// The bytes a returned version's attributes count toward the budget: the
+/// length of the RFC 8785 (JCS) encoding of the `attrs` object the
+/// projection returns for it, `0` without `include_attrs`.
+async fn attrs_bytes(view: &View, vref: VRef, projection: &VersionProjection) -> Result<usize> {
+    if projection.include_attrs.is_none() {
+        return Ok(0);
+    }
+    let row = view.version_row(vref).await?;
+    let attrs = projection.include_attrs.select(&row.attrs);
+    Ok(to_jcs_bytes(&attrs.unwrap_or_default())?.len())
+}
+
 /// Passage texts of a seed: `(seq, span, text)`.
 async fn seed_passages(
     view: &View,
@@ -128,9 +141,10 @@ pub(crate) async fn run(
     seeds: &[Seed],
     s4: &Stage4,
     max_bytes: u32,
-    projection: VersionProjection,
+    projection: &VersionProjection,
 ) -> Result<Packed> {
     let mut remaining = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut excess = 0usize;
     let mut out = Packed::default();
     let mut packed_attached: BTreeMap<usize, (String, bool)> = BTreeMap::new();
     let mut packed_seeds: Vec<usize> = Vec::new();
@@ -148,23 +162,27 @@ pub(crate) async fn run(
                 })
             })
             .collect();
-        let mut closure_texts: Vec<(usize, String, bool)> = Vec::new();
+        let mut closure_texts: Vec<(usize, String, bool, usize)> = Vec::new();
         let mut seen = BTreeSet::new();
         for l in &sc.links {
             if let (true, Target::Attached(a)) = (l.required, &l.target) {
                 if !packed_attached.contains_key(a) && seen.insert(*a) {
-                    closure_texts.push((*a, s4.attached[*a].text.clone(), false));
+                    let at = &s4.attached[*a];
+                    let attrs = attrs_bytes(view, at.vref, projection).await?;
+                    closure_texts.push((*a, at.text.clone(), false, attrs));
                 }
             }
         }
         let mut passages = seed_passages(view, s2, seed).await?;
+        let seed_attrs = attrs_bytes(view, seed.cand.vref, projection).await?;
         let total: usize = treat_texts
             .iter()
             .flatten()
             .map(|(t, _)| t.len())
-            .chain(closure_texts.iter().map(|(_, t, _)| t.len()))
+            .chain(closure_texts.iter().map(|(_, t, _, attrs)| t.len() + attrs))
             .chain(passages.iter().map(|(_, _, t)| t.len()))
-            .sum();
+            .sum::<usize>()
+            + seed_attrs;
         let truncating = if total <= remaining {
             false
         } else if !packed_seeds.is_empty() {
@@ -178,6 +196,9 @@ pub(crate) async fn run(
         order.extend((0..closure_texts.len()).map(Piece::Closure));
         order.extend((0..passages.len()).map(Piece::Passage));
         let mut passage_trunc = vec![false; passages.len()];
+        let fits = seed_attrs.min(remaining);
+        remaining -= fits;
+        excess += seed_attrs - fits;
         for p in order {
             match p {
                 Piece::Treatment(k) => {
@@ -188,9 +209,17 @@ pub(crate) async fn run(
                     }
                 }
                 Piece::Closure(k) => {
-                    let (_, t, cut) = &mut closure_texts[k];
+                    let (_, t, cut, attrs) = &mut closure_texts[k];
+                    if *attrs > remaining {
+                        t.clear();
+                        continue;
+                    }
+                    remaining -= *attrs;
                     if add_text(t, &mut remaining, truncating) == Some(true) {
                         *cut = true;
+                    }
+                    if truncating && t.is_empty() {
+                        remaining += *attrs;
                     }
                 }
                 Piece::Passage(k) => {
@@ -201,7 +230,7 @@ pub(crate) async fn run(
                 }
             }
         }
-        for (a, t, cut) in closure_texts {
+        for (a, t, cut, _) in closure_texts {
             if !(truncating && t.is_empty()) {
                 packed_attached.insert(a, (t, cut));
             }
@@ -251,10 +280,11 @@ pub(crate) async fn run(
         if packed_attached.contains_key(&a) || optional_full {
             continue;
         }
-        let t = &s4.attached[a].text;
-        if t.len() <= remaining {
-            remaining -= t.len();
-            packed_attached.insert(a, (t.clone(), false));
+        let at = &s4.attached[a];
+        let size = at.text.len() + attrs_bytes(view, at.vref, projection).await?;
+        if size <= remaining {
+            remaining -= size;
+            packed_attached.insert(a, (at.text.clone(), false));
         } else {
             optional_full = true;
         }
@@ -284,7 +314,7 @@ pub(crate) async fn run(
         rows_by_vid.insert(row.version_id, Arc::clone(row));
     }
 
-    let used = usize::try_from(max_bytes).unwrap_or(usize::MAX) - remaining;
+    let used = usize::try_from(max_bytes).unwrap_or(usize::MAX) - remaining + excess;
     out.used_bytes = len32(used);
     for (i, seed) in seeds.iter().enumerate() {
         let rank = len32(i + 1);

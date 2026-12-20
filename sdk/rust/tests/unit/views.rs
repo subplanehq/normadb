@@ -276,7 +276,19 @@ async fn edge_and_mention_scans_carry_the_target() {
         .await
         .unwrap();
     assert_eq!(mentions[0].mention.state.confidence, 9000);
+    db.scan_edges(
+        ScanRequest::default()
+            .src_uri_prefix("/us/")
+            .dst_uri_prefix("/eu/"),
+    )
+    .collect_all()
+    .await
+    .unwrap();
     let seen = m.seen();
+    assert_eq!(
+        seen[2].json(),
+        json!({"target": "edges", "filter": {"src_uri_prefix": "/us/", "dst_uri_prefix": "/eu/"}})
+    );
     assert_eq!(
         seen[0].json(),
         json!({"lifecycle": ["proposed"], "target": "edges",

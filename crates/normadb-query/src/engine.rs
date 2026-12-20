@@ -665,7 +665,7 @@ impl QueryEngine {
         });
         let s4 = stage4::run(view, &seeds, profile, neg_per_seed).await?;
         let max_bytes = req.budget.resolved_max_bytes();
-        let mut packed = stage5::run(view, &s2, &seeds, &s4, max_bytes, req.projection).await?;
+        let mut packed = stage5::run(view, &s2, &seeds, &s4, max_bytes, &req.projection).await?;
         packed.omitted.undated_versions = s1.undated_versions;
 
         let context = Self::context(view);
@@ -955,13 +955,13 @@ impl QueryEngine {
                     .evidence
                     .filter(|s| view.find_eligible_version(s.version_id).is_some()),
                 created_tx: e.created_tx,
-                attrs: req.projection.include_attrs.then(|| e.attrs.clone()),
+                attrs: req.projection.include_attrs.select(&e.attrs),
                 source: req.include_source.then(|| e.source.clone()),
                 details: EdgeDetails::default(),
             });
             rows.push(e);
         }
-        let mut details = view.edge_details_batch(&rows, req.projection).await?;
+        let mut details = view.edge_details_batch(&rows, &req.projection).await?;
         for entry in &mut entries {
             if let Some(d) = details.remove(&entry.edge_id) {
                 entry.details = d;

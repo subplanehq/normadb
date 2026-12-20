@@ -49,7 +49,7 @@ impl ItemMeta {
     /// The projected metadata of item `id`, created in `created_tx` by
     /// `author`.
     fn details(&mut self, id: u64, created_tx: Tx, author: &str) -> EdgeDetails {
-        let p = self.projection;
+        let p = &self.projection;
         EdgeDetails {
             reviews: p
                 .include_reviews
@@ -101,7 +101,7 @@ impl View {
         &self,
         target: TargetType,
         items: &[(u64, Tx)],
-        projection: VersionProjection,
+        projection: &VersionProjection,
     ) -> Result<ItemMeta> {
         let raw = if projection.include_reviews {
             let wanted: BTreeSet<u64> = items.iter().map(|&(id, _)| id).collect();
@@ -138,7 +138,7 @@ impl View {
             reviews.insert(id, out);
         }
         Ok(ItemMeta {
-            projection,
+            projection: projection.clone(),
             target,
             reviews,
             stamps,
@@ -151,7 +151,7 @@ impl View {
     pub(crate) async fn version_details_batch(
         &self,
         rows: &[Arc<VersionRow>],
-        projection: VersionProjection,
+        projection: &VersionProjection,
     ) -> Result<BTreeMap<VersionId, VersionDetails>> {
         if projection.is_default() || rows.is_empty() {
             return Ok(BTreeMap::new());
@@ -193,7 +193,7 @@ impl View {
             });
             let item = meta.details(row.version_id.get(), row.created_tx, row.author());
             let details = VersionDetails {
-                attrs: projection.include_attrs.then(|| row.attrs.clone()),
+                attrs: projection.include_attrs.select(&row.attrs),
                 facets,
                 reviews: item.reviews,
                 created_by: item.created_by,
@@ -211,7 +211,7 @@ impl View {
     pub(crate) async fn edge_details_batch(
         &self,
         rows: &[Arc<EdgeRow>],
-        projection: VersionProjection,
+        projection: &VersionProjection,
     ) -> Result<BTreeMap<EdgeId, EdgeDetails>> {
         if projection.is_default() || rows.is_empty() {
             return Ok(BTreeMap::new());

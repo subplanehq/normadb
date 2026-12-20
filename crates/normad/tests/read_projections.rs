@@ -385,6 +385,24 @@ async fn each_projection_flag_projects_on_each_endpoint() {
                 assert!(review["committed_at"].as_i64().unwrap() >= committed_at);
             }
         }
+        let body = ep.request(json!({"include_attrs": ["subject", "absent"]}));
+        sc.check_ptr("query-request", ep.request_ptr(), &body);
+        let r = reader.post(ep.path(), &body).await.ok(200);
+        ep.check_response(&sc, &r);
+        let versions = ep.versions(&r);
+        assert!(!versions.is_empty(), "{ep:?} include_attrs keys");
+        for v in &versions {
+            assert_eq!(v["attrs"], json!({"subject": "wages"}), "{ep:?}");
+        }
+        let over: Vec<String> = (0..101).map(|i| format!("k{i}")).collect();
+        let r = reader
+            .post(ep.path(), &ep.request(json!({ "include_attrs": over })))
+            .await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (400, "invalid_request"),
+            "{ep:?}"
+        );
     }
     server.shutdown().await;
 }

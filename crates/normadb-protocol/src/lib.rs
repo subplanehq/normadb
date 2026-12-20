@@ -63,7 +63,10 @@ pub use pack::{
     PassageOut, ReplayInfo, ResponseContext, ScoresOut, Treatment, TreatmentFrom, VariantOut,
     VersionOut,
 };
-pub use projection::{EdgeDetails, VersionDetails, VersionProjection, VersionReviewOut};
+pub use projection::{
+    AttrSelection, EdgeDetails, VersionDetails, VersionProjection, VersionReviewOut,
+    MAX_INCLUDE_ATTR_KEYS,
+};
 pub use query::{
     AuditRecord, BudgetConfig, ClosureRef, QueryFilter, QueryInput, QueryRequest, QueryResult,
     ReplayRequest, ReplayResponse, RetrievalConfig,

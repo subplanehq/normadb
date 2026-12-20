@@ -207,13 +207,17 @@ async fn editorial(db: Database) -> Result<()> {
   `include_facets` and fill `EdgeDetails`; edge scan rows always carry
   `attrs` and `created_tx`, and mention scans take no projection. Traverse
   entries always carry `created_tx`; `.include_attrs(true)` and
-  `.include_source(true)` add each edge's `attrs` and `source`.
-  `changes(..).include_created_by(true)` names who wrote each change where
-  the log records it.
+  `.include_source(true)` add each edge's `attrs` and `source`. Every
+  `include_attrs` has an `include_attr_keys(keys)` twin that returns only up
+  to 100 listed keys; a query counts the JCS bytes of returned `attrs`
+  toward `budget.max_bytes`. `changes(..).include_created_by(true)` names
+  who wrote each change where the log records it.
 - `idempotency_batch_id(principal, key)` and `sync_batch_id(key)` return the
-  `batch_id` the server commits a keyed write or sync under. `ScanRequest::src_uri` / `dst_uri` restrict an
-  edge scan to exact endpoint URIs, and `src_uris` / `dst_uris` to any of up
-  to 100 URIs per end (not with the single form of the same end).
+  `batch_id` the server commits a keyed write or sync under.
+  `ScanRequest::src_uri` / `dst_uri` restrict an edge scan to exact endpoint
+  URIs, `src_uris` / `dst_uris` to any of up to 100 URIs per end, and
+  `src_uri_prefix` / `dst_uri_prefix` to every node a URI or alias of which
+  starts with the prefix (one form per end).
 - `PatchField<T>` (`Unset` / `Null` / `Set`) separates an omitted field from
   an explicit `null`; `StateUpdate::clear_valid_to` and friends send `null`.
 - A `proposed` item cannot be retracted. `withdraw_version(id)` /
@@ -246,8 +250,10 @@ before `window.to` (`window`), two lower or two upper `valid_from` bounds,
 `text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
 version-only members on another target, or a timeline or `valid_from`
 mention scan (`target`); edge endpoint filters on another target (`filter`);
-and an endpoint list over 100 URIs or beside its single URI
-(`filter.src_uris`, `filter.dst_uris`).
+an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`); an empty URI prefix or one beside
+another form of its end (`filter.src_uri_prefix`, `filter.dst_uri_prefix`);
+and an `include_attrs` list over 100 keys (`include_attrs`).
 
 Up to `max_retries` (default 2, `0` disables) retries back off from 0.5 s,
 doubling to at most 8 s with full jitter, or wait the server's

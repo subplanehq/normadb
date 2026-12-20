@@ -200,8 +200,14 @@ pub(crate) async fn run(
     };
     let total = hits.total();
     let found = hits.out.len();
-    let (rows, used) =
-        Box::pin(edge_rows(view, &hits.out, req.projection, limit, max_bytes)).await?;
+    let (rows, used) = Box::pin(edge_rows(
+        view,
+        &hits.out,
+        &req.projection,
+        limit,
+        max_bytes,
+    ))
+    .await?;
     Ok(ItemPage {
         last: rows.last().map(|r| r.edge.edge_id.get()),
         more: found > rows.len(),
@@ -457,7 +463,7 @@ fn readable_span(view: &View, s: &Span) -> bool {
 async fn edge_rows(
     view: &View,
     heads: &[EdgeHead],
-    projection: VersionProjection,
+    projection: &VersionProjection,
     limit: usize,
     max_bytes: u64,
 ) -> Result<(Vec<ScanEdgeRow>, u64)> {

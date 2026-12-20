@@ -3,8 +3,9 @@
 //! every SDK makes before sending, each naming the wire member at fault.
 
 use normadb_protocol::{
-    ErrorDetail, LookupRequest, PatchField, QueryRequest, ReadParams, ScanMode, ScanOrder,
-    ScanRequest, ScanTarget, StatePatchSet, TraverseRequest, MAX_SCAN_TEXT_BYTES,
+    AttrSelection, ErrorDetail, LookupRequest, PatchField, QueryRequest, ReadParams, ScanMode,
+    ScanOrder, ScanRequest, ScanTarget, StatePatchSet, TraverseRequest, MAX_INCLUDE_ATTR_KEYS,
+    MAX_SCAN_TEXT_BYTES,
 };
 
 use crate::error::{problem, NormaError, Result};
@@ -58,6 +59,14 @@ pub(crate) fn check_read(read: &ReadParams) -> Result<()> {
     check_day("assertion_cutoff", read.assertion_cutoff.as_deref())
 }
 
+fn check_attrs(sel: &AttrSelection) -> Result<()> {
+    ensure(
+        !matches!(sel, AttrSelection::Keys(k) if k.len() > MAX_INCLUDE_ATTR_KEYS),
+        "include_attrs",
+        "include_attrs takes at most 100 keys",
+    )
+}
+
 /// Checks a query locally: text or a vector, and `retrieval.top_k`.
 pub(crate) fn check_query(req: &QueryRequest) -> Result<()> {
     check_read(&req.read)?;
@@ -71,7 +80,8 @@ pub(crate) fn check_query(req: &QueryRequest) -> Result<()> {
         in_range(req.retrieval.as_ref().and_then(|r| r.top_k), MAX_TOP_K),
         "retrieval.top_k",
         "retrieval.top_k must be 1 to 100",
-    )
+    )?;
+    check_attrs(&req.projection.include_attrs)
 }
 
 /// Checks a lookup locally: at least one URI or node ID.
@@ -81,7 +91,8 @@ pub(crate) fn check_lookup(req: &LookupRequest) -> Result<()> {
         !req.uris.is_empty() || !req.node_ids.is_empty(),
         "uris",
         "a lookup needs at least one URI or node ID",
-    )
+    )?;
+    check_attrs(&req.projection.include_attrs)
 }
 
 /// Checks a traverse locally: its page `limit`.
@@ -96,7 +107,8 @@ pub(crate) fn check_traverse(req: &TraverseRequest) -> Result<()> {
         !req.projection.include_facets,
         "include_facets",
         "edges have no facets; include_facets applies to versions only",
-    )
+    )?;
+    check_attrs(&req.projection.include_attrs)
 }
 
 /// Checks a scan locally: page, mode, bounds, budgets and the members
@@ -161,29 +173,56 @@ pub(crate) fn check_scan(req: &ScanRequest) -> Result<()> {
         "target",
         "target mentions takes mode in_force, no valid_from and no include_* projection",
     )?;
+    check_attrs(&req.projection.include_attrs)?;
     if let Some(f) = &req.filter {
         let endpoints = f.src_uri.is_some()
             || !f.src_uris.is_empty()
+            || f.src_uri_prefix.is_some()
             || f.dst_uri.is_some()
-            || !f.dst_uris.is_empty();
+            || !f.dst_uris.is_empty()
+            || f.dst_uri_prefix.is_some();
         ensure(
             !endpoints || target == ScanTarget::Edges,
             "filter",
-            "filter.src_uri(s) and filter.dst_uri(s) need target edges",
+            "filter.src_uri(s), filter.dst_uri(s) and their _prefix forms need target edges",
         )?;
-        for (one, many, param) in [
-            (&f.src_uri, &f.src_uris, "filter.src_uris"),
-            (&f.dst_uri, &f.dst_uris, "filter.dst_uris"),
+        for (one, many, prefix, param, prefix_param) in [
+            (
+                &f.src_uri,
+                &f.src_uris,
+                &f.src_uri_prefix,
+                "filter.src_uris",
+                "filter.src_uri_prefix",
+            ),
+            (
+                &f.dst_uri,
+                &f.dst_uris,
+                &f.dst_uri_prefix,
+                "filter.dst_uris",
+                "filter.dst_uri_prefix",
+            ),
         ] {
             ensure(
                 many.len() <= MAX_ENDPOINT_URIS,
                 param,
                 "an endpoint list takes at most 100 URIs",
             )?;
+            let forms = usize::from(one.is_some())
+                + usize::from(!many.is_empty())
+                + usize::from(prefix.is_some());
             ensure(
-                one.is_none() || many.is_empty(),
-                param,
-                "give one endpoint URI or a list, not both",
+                forms <= 1,
+                if prefix.is_some() {
+                    prefix_param
+                } else {
+                    param
+                },
+                "give one endpoint URI, a list or a prefix, not more",
+            )?;
+            ensure(
+                prefix.as_deref().is_none_or(|p| !p.is_empty()),
+                prefix_param,
+                "an endpoint URI prefix must not be empty",
             )?;
         }
     }

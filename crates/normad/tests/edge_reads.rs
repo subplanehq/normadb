@@ -1,5 +1,5 @@
 //! HTTP reads over edges: traverse attrs and source opt-ins, `created_tx`,
-//! and endpoint URI filters.
+//! and endpoint URI, URI list and URI prefix filters.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -83,6 +83,13 @@ async fn traverse_attrs_are_opt_in() {
     );
     assert_eq!(with["node"], omitted["node"]);
     assert_eq!(with["next_cursor"], omitted["next_cursor"]);
+    let mut keys_body = true_body.clone();
+    keys_body["include_attrs"] = json!(["weight", "absent"]);
+    let keys = reader.post("/v1/db/law/traverse", &keys_body).await.ok(200);
+    assert_eq!(keys["entries"][0]["attrs"], json!({"weight": "high"}));
+    keys_body["include_attrs"] = json!("weight");
+    let r = reader.post("/v1/db/law/traverse", &keys_body).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -394,4 +401,66 @@ async fn edge_reads_return_reviews_author_commit_time_and_the_keyed_batch() {
     assert_eq!(add["batch_id"], json!(batch_id));
     assert_eq!(add["created_by"], "writer");
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_scans_filter_by_uri_prefixes() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let reader = anon.as_("reader-token");
+    let (e1, e2, e3, e4) = seed(&anon).await;
+    let sorted = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        v
+    };
+    let body = |filter: Value| {
+        json!({
+            "target": "edges", "mode": "timeline", "as_of": "2024-03-01",
+            "lifecycle": ["proposed", "verified"], "count": true, "filter": filter
+        })
+    };
+    for (filter, want) in [
+        (
+            json!({"src_uri_prefix": "/us/ny/lab/s20"}),
+            sorted(vec![e1, e2, e3, e4]),
+        ),
+        (json!({"src_uri_prefix": TS3}), sorted(vec![e2, e4])),
+        (
+            json!({"src_uri_prefix": "/us/", "dst_uri_prefix": TS1}),
+            sorted(vec![e1, e4]),
+        ),
+        (
+            json!({"src_uri_prefix": "/us/ny/lab/", "dst_uris": [TS1, TS2]}),
+            sorted(vec![e1, e2, e4]),
+        ),
+        (json!({"dst_uri_prefix": "/no/such/"}), vec![]),
+    ] {
+        let r = reader
+            .post("/v1/db/law/scan", &body(filter.clone()))
+            .await
+            .ok(200);
+        assert_eq!(edge_ids(&r), want, "{filter}");
+        assert_eq!(r["total_count"], want.len(), "{filter}");
+    }
+    for filter in [
+        json!({"src_uri_prefix": ""}),
+        json!({"src_uri": TS1, "src_uri_prefix": "/us/"}),
+        json!({"dst_uris": [TS1], "dst_uri_prefix": "/us/"}),
+        json!({"dst_uri_prefix": "/us /"}),
+    ] {
+        let r = reader.post("/v1/db/law/scan", &body(filter.clone())).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (400, "invalid_request"),
+            "{filter}"
+        );
+    }
+    let bad = json!({"target": "mentions", "as_of": "2024-03-01",
+                     "filter": {"src_uri_prefix": "/us/"}});
+    let r = reader.post("/v1/db/law/scan", &bad).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+    let q = json!({"query": {"text": "wages"}, "as_of": "2024-03-01",
+                   "filter": {"dst_uri_prefix": "/us/"}});
+    let r = reader.post("/v1/db/law/query", &q).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
 }

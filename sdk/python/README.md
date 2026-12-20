@@ -117,20 +117,27 @@ safe by type to hand to an agent tool.
   `ScanMentionRow` according to `target`. Edge scans accept
   `filter={"src_uri": ..., "dst_uri": ...}` equality filters or
   `filter={"src_uris": [...], "dst_uris": [...]}` lists of up to 100 URIs
-  (any URI of a list matches; source and destination filters intersect).
+  (any URI of a list matches) or `filter={"src_uri_prefix": ...,
+  "dst_uri_prefix": ...}` URI prefixes (every node a URI or alias of which
+  starts with it); one form per end, source and destination filters
+  intersect.
 - **Projections.** `query`, `get`, `lookup` and `scan` accept opt-in
   `include_attrs`, `include_facets`, `include_reviews`, `include_created_by`,
   `include_created_tx`, `include_committed_at` and `include_batch_id`;
   versions then carry `attrs`, pack-derived `facets`, canonical `reviews`,
   `created_by` (the committing principal), `created_tx` (the commit that
   created them), `committed_at` (that commit's time in microseconds; each
-  review gets its own) and `batch_id` (the creating batch). Edge scans take
-  the same flags except `include_facets` (`attrs` and `created_tx` are always
-  there), and mention scans take none. `traverse(uri, *, direction, kinds,
-  include_attrs, include_source, include_reviews, include_created_by,
-  include_committed_at, include_batch_id)` adds the same edge metadata; every
-  entry carries the edge's `created_tx`. `changes(include_created_by=True)`
-  names who wrote each change where the log records it.
+  review gets its own) and `batch_id` (the creating batch). `include_attrs`
+  also takes a list of up to 100 keys to return only those attributes; a
+  query counts the JCS bytes of returned `attrs` toward `max_bytes`. Edge
+  scans take the same flags except `include_facets` (`attrs` and
+  `created_tx` are always there), and mention scans take none.
+  `traverse(uri, *, direction, kinds, include_attrs, include_source,
+  include_reviews, include_created_by, include_committed_at,
+  include_batch_id)` adds the same edge metadata (`attrs` all or the listed
+  keys); every entry carries the edge's `created_tx`.
+  `changes(include_created_by=True)` names who wrote each change where the
+  log records it.
 - **Batch IDs.** `idempotency_batch_id(principal, key)` and
   `sync_batch_id(key)` return the `batch_id` the server commits a keyed
   write or sync under, so `include_batch_id` or `changes()` can find what a
@@ -233,8 +240,10 @@ before `window.to` (`window`), two lower or two upper `valid_from` bounds,
 `text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
 version-only members on another target, or a timeline or `valid_from`
 mention scan (`target`); edge endpoint filters on another target (`filter`);
-and an endpoint list over 100 URIs or beside its single URI
-(`filter.src_uris`, `filter.dst_uris`).
+an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`); an empty URI prefix or one beside
+another form of its end (`filter.src_uri_prefix`, `filter.dst_uri_prefix`);
+and an `include_attrs` list over 100 keys (`include_attrs`).
 
 `max_retries` (default 2, 0 disables) retries with full-jitter exponential
 backoff from 0.5 s, doubling up to 8 s, or the integer `Retry-After` (at most
