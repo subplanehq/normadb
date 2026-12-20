@@ -3,7 +3,7 @@
 //! One mental model with the HTTP API and the Python and TypeScript SDKs:
 //! a [`NormaClient`] serves [`Database`]s; a database has the core reads
 //! and writes and the [`drafts`](Database::drafts) and
-//! [`admin`](Database::admin) namespaces; [`Database::at`] and
+//! [`admin`](Database::admin) namespaces; [`at`](ReadView::at) (through `Deref`) and
 //! [`Database::snapshot`] make a read-only [`ReadView`]; a [`ChangeSet`]
 //! is the one pure write builder, validated locally; an [`EvidencePack`]
 //! remembers its request, so [`EvidencePack::audit_record`] takes no
