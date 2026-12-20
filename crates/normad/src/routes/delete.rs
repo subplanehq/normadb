@@ -22,10 +22,10 @@ use crate::state::{erase_database, open_store_blocking, AppState, DbHandle, Root
 /// the database. With it (a `db_root` with `allow_delete` is required) it
 /// unmounts the database and releases its lease, writes `_deleting.json`,
 /// revokes this process's write permit and retires the handle without
-/// waiting for its holders, waits the fence horizon (`permit_secs` plus
-/// the store's write bound and a margin) so that no write any node issued
-/// can still land, then deletes every object, `_normadb.json` and
-/// `_deleting.json` last. An interrupted deletion is resumed by sending it
+/// waiting for its holders, waits the fence horizon (the protocol's
+/// permit plus the store's write bound and a margin) so that no write any
+/// node issued can still land, then deletes every object, `_normadb.json`
+/// and `_deleting.json` last. An interrupted deletion is resumed by sending it
 /// again, which waits the horizon again; once it succeeded, the database
 /// is unknown (`404`).
 pub(super) async fn delete_db(

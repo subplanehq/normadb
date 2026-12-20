@@ -42,8 +42,8 @@ pub mod s3_mock;
 pub use backend::{
     default_retry_config, default_write_bound, is_missing_object, is_write_refused, verify_bytes,
     BackoffConfig, FenceTiming, ObjectMeta, ObjectStoreClient, RetryConfig, S3ConditionalPut,
-    S3Config, WritePermit, WritePermits, FENCE_SLACK, MISSING_OBJECT_RULE, STORE_REQUEST_TIMEOUT,
-    WRITE_PERMIT_RULE,
+    S3Config, WritePermit, WritePermits, FENCE_PERMIT, FENCE_SLACK, MISSING_OBJECT_RULE,
+    STORE_REQUEST_TIMEOUT, WRITE_PERMIT_RULE,
 };
 pub use cache::{
     BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, RangeVerifier, TwoTierCache,

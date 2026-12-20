@@ -107,7 +107,7 @@ maintenance run that still holds the handle.
   by everything on the node that writes there. Renewing it reads
   `_deleting.json`, which must be absent, then `_normadb.json`, which must
   name the database the permit was first granted for; the permit is then
-  valid for `permit_secs` (default 10 s) from just before the first read.
+  valid for `P = 10 s` from just before the first read.
   Each opened store also writes only for the database whose manifests it
   read first, so a store opened before a delete and re-create at the same
   location never writes into the new database. A renewal that finds the tombstone, no marker or another database revokes
@@ -115,9 +115,10 @@ maintenance run that still holds the handle.
   `write_permit`), a read that must write its lease fails the same way, and
   the node forgets its handle, so later requests answer like an unknown
   database. Renewal runs only while the node writes, in the background
-  before the permit lapses. Every node sharing a store must use the same
-  `permit_secs`, because a `DELETE` waits out its own value only; the
-  `normad` maintenance commands use a 1 s permit, shorter than any server's.
+  before the permit lapses. `P` is a protocol constant, not a setting: a
+  `DELETE` waits out only the permit it knows, so every node (servers and
+  the `normad` maintenance commands alike) uses the same one, and no
+  configuration can make the nodes disagree.
 - **Write bound.** Every mutating store call is issued only under a valid
   permit and abandoned when it has not completed within the write bound
   `W`: the object-store client's retry window plus one more attempt (30 s +
@@ -125,7 +126,7 @@ maintenance run that still holds the handle.
   the `link()` or `rename()` that publishes a file.
 - **DELETE.** It writes `_deleting.json` (or finds it, then the deletion is
   resumed), revokes this node's permit, retires the handle without waiting
-  for anyone holding it, and waits the horizon `H = permit_secs + W + 5 s`
+  for anyone holding it, and waits the horizon `H = P + W + 5 s = 75 s`
   from the tombstone. It then aborts journaled multipart uploads and
   deletes every object, then `_normadb.json`, then `_deleting.json`. The
   request timeout of this route is extended by `H`. A deletion cut short

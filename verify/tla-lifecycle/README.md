@@ -445,15 +445,19 @@ lands before `t_m + H` or is refused. `is_idle` is unchanged.
 | A revoked permit makes the node drop its handle | `AppState::database` and `peek_database` (`unless_fenced_out`) in `crates/normad/src/state/mod.rs` |
 | `published_head` verified by `HEAD` | `DatabaseStore::find_head_tx` in `crates/normadb-store/src/log/head.rs` |
 | Lease write refused by the permit fails the read | `DbHandle::read_lease` / `renew_lease` in `crates/normad/src/state/committer.rs` |
-| `permit_secs`; the DELETE route's request timeout is extended by `H` | `crates/normad/src/config/server.rs`, `crates/normad/src/middleware.rs` |
-| Writers outside the server | the `normad` maintenance commands fence with a 1 s permit (`crates/normad/src/cli.rs`); `init` creates unfenced, as the marker does not exist yet |
+| `P`, `W` and `δ` are protocol constants (`FenceTiming::protocol`), not settings, so no node can follow a longer permit than a `DELETE` waits out; the DELETE route's request timeout is extended by `H` | `crates/normadb-store/src/backend/permit.rs`, `crates/normad/src/config/server.rs`, `crates/normad/src/middleware.rs` |
+| Writers outside the server | the `normad` maintenance commands fence with the protocol timing (`crates/normad/src/cli.rs`); `init` creates unfenced, as the marker does not exist yet |
 | SDK timeouts long enough for `H` | `delete_database` with `delete_data` waits at least 300 s in the Rust, Python and TypeScript SDKs |
 
 Every writer goes through the database's `ObjectStoreClient`, so the
 audit of crates that write through `.client()` needed no change in them.
-`W` is not configurable: it is the object-store client's retry window
-(30 s) plus one request timeout (30 s), now set explicitly on the S3 and
-HTTP clients.
+None of `P`, `W` and `δ` is configurable. `W` is the object-store
+client's retry window (30 s) plus one request timeout (30 s), now set
+explicitly on the S3 and HTTP clients. `P` was once a server setting,
+which made the fence depend on every node having the same value (a
+`DELETE` waits out only its own `P`); it is now the protocol constant
+`FENCE_PERMIT`, so that misconfiguration cannot be expressed. Only tests
+inject shorter timings, through the library.
 
 Tests: `crates/normadb-store/tests/fence.rs` (a second node, a re-created
 database, shared revocation, background renewal, a local write past its
@@ -468,7 +472,8 @@ manifest format.
 
 - **On-disk format: none.** `_deleting.json` and `_normadb.json` are used
   as they are. There is no new manifest kind or field, no format version
-  bump and no golden re-bless. Only new server configuration is added.
+  bump and no golden re-bless. No server configuration is added either:
+  the fence timing is fixed by the protocol.
 - **Per commit:** no extra round trip while the permit is valid, since
   the check is local. One renewal (two sequential GETs) per `P` per
   location while the node writes. It can run in the background before
@@ -477,7 +482,7 @@ manifest format.
 - **Per DELETE:** `H` of extra latency, even on a single node, because
   DELETE cannot know that no other node exists. In exchange, the unbounded
   wait is gone.
-  - Implemented values: `P = 10 s` (`permit_secs`), `W = 60 s` (the
+  - Implemented values: `P = 10 s` (`FENCE_PERMIT`), `W = 60 s` (the
     object-store `retry_timeout` of 30 s plus one 30 s request timeout),
     `δ = 5 s`, so `H = 75 s`. That exceeds the default 60 s request
     timeout, so the DELETE route's timeout is extended by `H`.
