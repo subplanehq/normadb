@@ -555,8 +555,4 @@ async fn local_read_refusals_name_the_wire_member() {
         first_error(db.scan(ScanRequest::in_force().include_attr_keys(keys.clone()))).await,
         "include_attrs",
     );
-    refused(
-        first_error(db.scan_edges(ScanRequest::in_force().include_attr_keys(["k"]))).await,
-        "target",
-    );
 }

@@ -205,7 +205,7 @@ async fn editorial(db: Database) -> Result<()> {
   creating batch), filled into `version.details`; `ScanRequest` and
   `traverse(..)` have the same builders. Edges take them all except
   `include_facets` and fill `EdgeDetails`; edge scan rows always carry
-  `attrs` and `created_tx`, and mention scans take no projection. Traverse
+  `attrs` (narrowed by a key list) and `created_tx`, and mention scans take no projection. Traverse
   entries always carry `created_tx`; `.include_attrs(true)` and
   `.include_source(true)` add each edge's `attrs` and `source`. Every
   `include_attrs` has an `include_attr_keys(keys)` twin that returns only up

@@ -100,7 +100,7 @@ A `ReadView` has no write or admin members. Only `Database` has them.
   `include_attrs` also takes a list of up to 100 keys to return only those
   attributes; a query counts the JCS bytes of returned `attrs` toward
   `budget.max_bytes`. Edge scans and `traverse` take the same flags except
-  `include_facets`; edge scan rows always carry `attrs` and `created_tx`,
+  `include_facets`; edge scan rows always carry `attrs` (narrowed by a key list) and `created_tx`,
   and mention scans take no projection. `changes({ include_created_by: true
   })` names who wrote each change where the log records it.
 - Edge scans filter by `filter: { src_uri, dst_uri }`, by lists

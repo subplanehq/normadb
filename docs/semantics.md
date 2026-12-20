@@ -146,9 +146,10 @@ over an interval).
   then carries its own commit's `committed_at` too; `batch_id` is the batch
   that created the row. A row an overlay adds carries the overlay's batch
   and no `committed_at`, because it is not committed. Edge scan rows always
-  carry `attrs` and `created_tx`, so `include_attrs` and
-  `include_created_tx` are accepted there and change nothing; traverse adds
-  `attrs` only when asked. `include_facets` applies to versions only, and a
+  carry `attrs` and `created_tx`, so `include_attrs: true` and
+  `include_created_tx` are accepted there and change nothing, while an
+  `include_attrs` key list narrows the edge's `attrs` to those keys;
+  traverse adds `attrs` only when asked. `include_facets` applies to versions only, and a
   mention scan takes no projection. `/changes?include_created_by=true`
   adds `created_by` to each row: the item's author on an `add` of a
   version, edge or mention, the reviewer on a `review` row when exactly one
@@ -205,7 +206,7 @@ is `unavailable` (503, retryable) with rule `missing_object`, never
 
 ### Read projections and byte budgets
 
-`include_attrs` on a query, lookup, version scan or traverse is `false`
+`include_attrs` on a query, lookup, scan or traverse is `false`
 (the default: no `attrs`), `true` (every attribute) or a list of at most
 100 keys (only those keys the row sets; order and repeats do not matter,
 and an empty list returns `attrs: {}`). A request without it, or with

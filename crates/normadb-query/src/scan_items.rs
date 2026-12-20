@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use crate::state::{CatalogMention, EdgeHead, MentionHead, MentionIndex};
 use crate::types::{
-    EdgeStateOut, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow, ScanMentionOut,
-    ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
+    AttrSelection, EdgeStateOut, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow,
+    ScanMentionOut, ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
 };
 use crate::view::{Mode, VState, View};
 
@@ -494,7 +494,13 @@ async fn edge_rows(
                 severity: row.severity,
                 evidence: row.evidence.filter(|s| readable_span(view, s)),
                 target_span: row.target_span.filter(|s| readable_span(view, s)),
-                attrs: row.attrs.clone(),
+                attrs: match projection.include_attrs {
+                    AttrSelection::Keys(_) => projection
+                        .include_attrs
+                        .select(&row.attrs)
+                        .unwrap_or_default(),
+                    AttrSelection::None | AttrSelection::All => row.attrs.clone(),
+                },
                 source: row.source.clone(),
                 created_tx: row.created_tx,
                 state: edge_state_out(view, h),

@@ -130,7 +130,7 @@ safe by type to hand to an agent tool.
   review gets its own) and `batch_id` (the creating batch). `include_attrs`
   also takes a list of up to 100 keys to return only those attributes; a
   query counts the JCS bytes of returned `attrs` toward `max_bytes`. Edge
-  scans take the same flags except `include_facets` (`attrs` and
+  scans take the same flags except `include_facets` (`attrs`, narrowed by a key list, and
   `created_tx` are always there), and mention scans take none.
   `traverse(uri, *, direction, kinds, include_attrs, include_source,
   include_reviews, include_created_by, include_committed_at,

@@ -799,7 +799,7 @@
         },
         "include_attrs": {
           "$ref": "#/$defs/attr_selection",
-          "description": "Return each version's attrs: every key or the listed keys. Edge rows always carry all their attrs, so the field changes nothing for target edges; rejected for target mentions."
+          "description": "Return each version's attrs: every key or the listed keys. Edge rows carry all their attrs unless a key list narrows them; rejected for target mentions."
         },
         "include_facets": {
           "type": "boolean",

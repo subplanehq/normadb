@@ -357,6 +357,22 @@ async fn edge_reads_return_reviews_author_commit_time_and_the_keyed_batch() {
     assert_eq!(edge["batch_id"], json!(batch_id));
     assert_eq!(edge["committed_at"], json!(committed_at));
     assert_eq!(edge["attrs"], json!({"weight": "high"}));
+    for (keys, want) in [
+        (json!(["weight", "absent"]), json!({"weight": "high"})),
+        (json!(["absent"]), json!({})),
+    ] {
+        let mut narrowed = scan.clone();
+        narrowed["include_attrs"] = keys;
+        let r = reader.post("/v1/db/law/scan", &narrowed).await.ok(200);
+        let row = r["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| &r["edge"])
+            .find(|r| r["edge_id"] == json!(e))
+            .unwrap();
+        assert_eq!(row["attrs"], want);
+    }
     let review = &edge["reviews"][0];
     assert_eq!(review["principal"], "bob");
     assert_eq!(
