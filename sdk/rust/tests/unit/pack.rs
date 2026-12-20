@@ -142,5 +142,8 @@ fn format_context_matches_the_shared_golden() {
         .iter()
         .map(|l| l.as_str().unwrap())
         .collect();
-    assert_eq!(pack(fixture["pack"].clone()).format_context(), expected.join("\n"));
+    assert_eq!(
+        pack(fixture["pack"].clone()).format_context(),
+        expected.join("\n")
+    );
 }
