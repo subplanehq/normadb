@@ -18,6 +18,8 @@ backend offers the conditional-write semantics the manifest log needs.
   write only under a permit renewed against `_deleting.json` and
   `_normadb.json`, and abandons it after the write bound
   ([semantics](../../docs/semantics.md#deleting-a-database-and-the-write-fence)).
+  Every node follows `FenceTiming::protocol()`; other timings are for
+  tests only.
 - `Manifest` and its parts; `ManifestCache`.
 - `TwoTierCache`, `CacheConfig`: the block cache.
 - `MultipartConfig`: multipart upload of large segment files.

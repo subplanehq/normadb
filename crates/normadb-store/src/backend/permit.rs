@@ -32,10 +32,18 @@ use super::retry::default_write_bound;
 /// abandoned it.
 pub const FENCE_SLACK: Duration = Duration::from_secs(5);
 
+/// How long a renewed permit stays valid under the fence protocol (`P`).
+/// It is a protocol constant, not a setting: a deletion waits out only the
+/// permit it knows, so every node sharing a store must use the same one.
+pub const FENCE_PERMIT: Duration = Duration::from_secs(10);
+
 /// The rule of the error of a write refused for lack of a valid permit.
 pub const WRITE_PERMIT_RULE: &str = "write_permit";
 
 /// The durations of the delete fence on one node.
+///
+/// Every node sharing a store follows [`FenceTiming::protocol`]; other
+/// values exist only so tests can run the fence in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FenceTiming {
     /// How long a renewed permit stays valid (`P`).
@@ -48,12 +56,13 @@ pub struct FenceTiming {
 }
 
 impl FenceTiming {
-    /// Permits valid for `permit`, the write bound of the default retry
-    /// policy ([`default_write_bound`]) and [`FENCE_SLACK`].
+    /// The timing of the fence protocol: permits valid for
+    /// [`FENCE_PERMIT`], the write bound of the default retry policy
+    /// ([`default_write_bound`]) and [`FENCE_SLACK`].
     #[must_use]
-    pub fn with_permit(permit: Duration) -> Self {
+    pub fn protocol() -> Self {
         Self {
-            permit,
+            permit: FENCE_PERMIT,
             write_bound: default_write_bound(),
             slack: FENCE_SLACK,
         }
