@@ -32,8 +32,10 @@ systemd-run --user --scope -p MemoryMax=2500M -- \
 ```
 
 Use the same command with any `.cfg` below, passing `GcLiveness.tla` for
-the `Gc*.cfg` files, `GcFixed.tla` for the `FixedGc*.cfg` files and
-`NormadDeleteFenced.tla` for the other `Fixed*.cfg` files (add `-lncheck final` for the `FixedLive*.cfg` files: liveness is
+the `Gc*.cfg` files, `GcFixed.tla` for the `FixedGc*.cfg` files,
+`MCNormadDeleteFenced.tla` for `FixedTwoNodesView.cfg` and the
+`ViewPlant*.cfg` files, and `NormadDeleteFenced.tla` for the other
+`Fixed*.cfg` files (add `-lncheck final` for the `FixedLive*.cfg` files: liveness is
 then checked once, at the end, which is much faster). Every configuration sets `CHECK_DEADLOCK FALSE`
 because both models end in states where nothing more happens (deleted
 database, clock at its bound).
@@ -565,6 +567,7 @@ workers, `-Xmx1800m`; the `FixedLive*` runs use `-lncheck final`.
 | `FixedTwoNodesNoTimeout` | 2 nodes, eviction, `Permit = 1`, `MaxCommitters = 2` | holds | the five safety invariants hold | 3,964,140 (full), depth 39 | 2 min 8 s |
 | `FixedTwoNodesNoHeadProbe` | as above, F3 off | holds | `NoWriteAfterDelete`, `NoCommitAfterDelete`, `DeleteLeavesNothing` hold: F1 and F2 alone close gap 1 | 4,012,740 (full), depth 42 | 1 min 50 s |
 | `FixedTwoNodes` | 2 nodes, eviction, request timeout, 1 retry, `Permit = 2`, `MaxCommitters = 2` | holds (bounded) | no violation of the five safety invariants; stopped at the 40 min cap, so not exhaustive | 69,446,957 explored, depth 33, 3,421,329 still queued | 40 min |
+| `FixedTwoNodesView` | `FixedTwoNodes` with `VIEW SafetyView` | holds | the five safety invariants hold | 30,677,512 view states (full), 249,602,168 generated, depth 47 | 26 min 24 s |
 | `FixedLiveHang` | 1 node, eviction, hangs, no request timeout, `Permit = 2`, `MaxCommitters = 2` | holds | safety, `DeleteCompletes`, `LockReleased`, `CreateNotStarved` hold (gap 3, hang form, closed) | 299,248 (full), depth 38 | 2 min 45 s |
 | `FixedLiveTimeout` | as above, request timeout, 1 retry | holds | safety, `DeleteResolves`, `LockReleased`, `CreateNotStarved` hold (gap 3, timeout form, closed) | 1,567,888 (full), depth 46 | 15 min 38 s |
 | `FixedLiveTwoNodes` | 2 nodes, hangs, no eviction, no request timeout, `Permit = 1`, `MaxCommitters = 2` | holds | safety, `DeleteCompletes`, `LockReleased`, `CreateNotStarved` hold | 455,948 (full), depth 38 | 5 min 18 s |
@@ -572,11 +575,43 @@ workers, `-Xmx1800m`; the `FixedLive*` runs use `-lncheck final`.
 | `FixedPlantNoMarkerCheck` | 2 nodes, `MaxCommitters = 3`, plant `noMarkerCheck` | violation | `NoWriteAfterDelete` violated, depth 15 | 24,911 | 1 s |
 | `FixedPlantMarkerOrder` | 2 nodes, `MaxCommitters = 3`, plant `markerOrder` | violation | `DeleteLeavesNothing` violated, depth 16 | 43,733 | 2 s |
 | `FixedPlantNoRetryWait` | 1 node, hangs, request timeout, 1 retry, plant `noRetryWait` | violation | `DeleteLeavesNothing` violated, depth 14 | 5,448 | 1 s |
+| `ViewPlantShortWait` | `FixedPlantShortWait` with `VIEW SafetyView` | violation | `DeleteLeavesNothing` violated, depth 15 | 55,002 | 5 s |
+| `ViewPlantNoMarkerCheck` | `FixedPlantNoMarkerCheck` with `VIEW SafetyView` | violation | `NoWriteAfterDelete` violated, depth 16 | 15,166 | 2 s |
+| `ViewPlantMarkerOrder` | `FixedPlantMarkerOrder` with `VIEW SafetyView` | violation | `DeleteLeavesNothing` violated, depth 16 | 26,522 | 3 s |
+| `ViewPlantNoRetryWait` | `FixedPlantNoRetryWait` with `VIEW SafetyView` | violation | `DeleteLeavesNothing` violated, depth 14 | 3,386 | 2 s |
 
-`FixedTwoNodes` is the only configuration that was not explored in full.
-The exhaustive two-node runs have no request timeout and `Permit = 1`. The
-request-timeout and retry paths are explored in full on one node
-(`FixedLiveTimeout`).
+`FixedTwoNodes` without a view does not finish in the time budget.
+`FixedTwoNodesView` checks the same model with the same constants and the
+same invariants, and is exhaustive, so the two-node request-timeout and
+retry case is now covered in full. Its `VIEW SafetyView`
+(`MCNormadDeleteFenced.tla`) makes TLC store one fingerprint per view value
+instead of one per state. It merges states that differ only in values
+that no later action guard, update or safety invariant reads. Merged
+states have the same successors up to the same merging, and the same
+invariant values, so the merge cannot hide a violation. The view drops or
+normalizes:
+
+- `cr`. Only `CreateGetsLock` reads it, and that step changes nothing
+  but `cr`, so in the view it is a self-loop. The only property that reads
+  `cr` is the liveness property `CreateNotStarved`, which this
+  configuration does not check.
+- For a committer that is no longer live (no task, no handle whose `hCom`
+  names it, no request whose `c` names it): its `cHandle`, its `cFence`,
+  and its membership in `hStarted`. Committer numbers are never reused
+  (`nextC` only grows). Every action reaches a committer's fields through
+  `task`, `hCom` or `req[n].c`, and none of them can name a committer that
+  is not live again. `DelRetire` reads `hStarted` only to set `cFence`,
+  which is already normalized for dead committers.
+- `dH` outside `has` and `marked`. Only `EvictHandle` (under `DelHolds`)
+  and `DelRetire` (in `marked`) read it, and `DelStart` sets it again
+  before DELETE re-enters `has`.
+- `retries` once `dpc = "done"`. Only `DelStart` reads it, and DELETE never
+  leaves `done`.
+
+`TypeOK` holds for the dropped values by construction, because every
+assignment to them writes a value of the declared type. As a check that the
+view does not mask violations, each planted weakening still fails under it
+(the `ViewPlant*` rows), at about the same depth.
 
 `FixedTwoNodes` does not turn hangs on. For safety a hang adds no
 behaviour, because a hung request takes no step, and plain interleaving

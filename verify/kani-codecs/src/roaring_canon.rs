@@ -9,10 +9,13 @@ const INPUT_BYTES: usize = 12;
 
 fn round_trips(set: &RoaringBitmap) {
     let bytes = serialize_canonical_roaring(set);
-    let Ok(back) = deserialize_canonical_roaring(&bytes) else {
-        panic!("canonical bytes rejected");
-    };
-    assert!(back.iter().eq(set.iter()));
+    let back_equal = crate::without_drop(deserialize_canonical_roaring(&bytes), |r| {
+        r.is_ok_and(|back| back.iter().eq(set.iter()))
+    });
+    assert!(
+        back_equal,
+        "canonical bytes rejected or decoded to another set"
+    );
 }
 
 #[kani::proof]
@@ -38,8 +41,10 @@ fn canonical_encoding_round_trips_four_consecutive_values() {
 fn decoders_never_panic_and_canonical_decode_accepts_only_canonical_bytes() {
     let bytes: [u8; INPUT_BYTES] = kani::any();
     let input = &bytes[..];
-    let _portable = deserialize_portable_roaring(input);
-    if let Ok(set) = deserialize_canonical_roaring(input) {
-        assert_eq!(serialize_canonical_roaring(&set).as_slice(), input);
-    }
+    crate::without_drop(deserialize_portable_roaring(input), |_| ());
+    crate::without_drop(deserialize_canonical_roaring(input), |r| {
+        if let Ok(set) = r {
+            assert_eq!(serialize_canonical_roaring(set).as_slice(), input);
+        }
+    });
 }

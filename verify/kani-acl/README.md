@@ -30,9 +30,9 @@ cargo test
 
 | Check | Kind | Target | Bounds |
 |---|---|---|---|
-| `validate_label_matches_spec_short` | Kani, **not finished** | `validate_label` | every string of 0–5 chars over `p u : é c` (é is 2 bytes) |
-| `validate_label_public_exactly` | Kani, **not finished** | `validate_label` | `public` and its one-edit neighbours |
-| `validate_label_length_bound` | Kani, **not finished** | `validate_label` | `n:vvv…` of 255–258 bytes |
+| `validate_label_matches_spec_short` | Kani, **not finished** (out of memory at 3 GB, 132 s) | `validate_label` | every string of 0–5 chars over `p u : é c` (é is 2 bytes) |
+| `validate_label_public_exactly` | Kani, verified (39.5 s) | `validate_label` | `public` and its one-edit neighbours |
+| `validate_label_length_bound` | Kani, **not finished** (out of memory at 3 GB, 105 s) | `validate_label` | `n:vvv…` of 255–258 bytes |
 | `satisfies_matches_spec` | exhaustive test | `AclSet::satisfies` | every allow (31 non-empty) × deny (32) subset of `public team:a team:ab team:b wall:x`, × every caller subset (256) of those plus `other:z Public team:` |
 | `new_is_canonical_and_validates` | exhaustive test | `AclSet::new` | every allow sequence ≤ 3 × deny sequence ≤ 2 (order and repeats included) over 10 candidates, 4 of them invalid |
 | `validate_label_matches_spec` | exhaustive test | `validate_label` | every concatenation of ≤ 4 pieces from `a : public b`, and `n:vvv…` of 250–260 bytes |
@@ -58,15 +58,23 @@ label set are built from `BTreeSet`/`BTreeMap`, so their checks run as
 bounded exhaustive tests over the same small universes a Kani harness would
 use.
 
-The three `validate_label` harnesses in [`src/types.rs`](src/types.rs) do
-not finish either. Each one timed out after 5 minutes or hit the 3 GB cap,
-including `validate_label_public_exactly`, whose inputs are concrete. The
-CBMC trace shows the cost is in the rejection path:
-`format!("label {label:?} …")` unrolls `Debug` string escaping
-(`PadAdapter`, `fmt::write`). Stubbing `std::fmt::format` with
-`#[kani::stub]` did not remove it on this toolchain. The harnesses are kept
-so they can be rerun with more memory or a working stub of the formatting
-path. Until then, `validate_label` is covered by the exhaustive test.
+The three `validate_label` harnesses in [`src/types.rs`](src/types.rs)
+first all timed out after 5 minutes or hit the 3 GB cap, including
+`validate_label_public_exactly`, whose inputs are concrete. The cost was in
+the rejection path. Each harness dropped the `NormaError` it got back, and
+that error's drop glue reaches `serde_json::Value` maps whose `BTreeMap`
+traversal CBMC cannot bound (the same cause as in `kani-codecs`). The
+harnesses now read the result through `accepts`, which forgets the result
+instead of dropping it, and all three stub `std::fmt::format`.
+
+- `validate_label_public_exactly` then verifies in 39.5 s.
+- `validate_label_matches_spec_short` still runs out of memory (132 s),
+  in `memchr` and `memcmp` loops over the symbolic label, which come from
+  the `contains` and `matches` calls of the spec and the `cover!` checks.
+- `validate_label_length_bound` still runs out of memory (105 s) on the
+  255–258 byte symbolic-length slice.
+
+For those two, `validate_label` is covered by the exhaustive test.
 
 The `normad` ceiling helpers (`admits_label`, `admits`, `ceiling_excess`)
 and the route helpers (`acl_ok`, `version_visible`, `change_visible`) are

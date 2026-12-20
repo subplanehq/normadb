@@ -7,16 +7,19 @@ fn crc32c_unconstrained(_bytes: &[u8]) -> u32 {
 }
 
 #[kani::proof]
+#[kani::unwind(6)]
 #[kani::stub(std::fmt::format, crate::format_without_text)]
 fn header_parse_never_panics() {
     let bytes: [u8; HEADER_LEN] = kani::any();
-    if let Ok(header) = NrmxLayout::parse_header(&bytes) {
-        assert_eq!(&bytes[..4], b"NRMX");
-        assert!(header
-            .kind
-            .classify_kind_version(header.kind_version)
-            .is_some());
-    }
+    crate::without_drop(NrmxLayout::parse_header(&bytes), |r| {
+        if let Ok(header) = r {
+            assert_eq!(&bytes[..4], b"NRMX");
+            assert!(header
+                .kind
+                .classify_kind_version(header.kind_version)
+                .is_some());
+        }
+    });
 }
 
 #[kani::proof]
@@ -24,15 +27,17 @@ fn header_parse_never_panics() {
 #[kani::stub(std::fmt::format, crate::format_without_text)]
 fn layout_parse_never_panics_and_places_sections_canonically() {
     let bytes: [u8; FILE_BYTES] = kani::any();
-    if let Ok(layout) = NrmxLayout::parse(&bytes) {
-        assert_eq!(layout.header.kind, SidecarKind::Bitmaps);
-        let mut expected = FILE_BYTES as u64;
-        for e in &layout.sections {
-            assert_eq!(e.offset, expected);
-            expected = (e.offset + e.length).div_ceil(ALIGN as u64) * ALIGN as u64;
+    crate::without_drop(NrmxLayout::parse(&bytes), |r| {
+        if let Ok(layout) = r {
+            assert_eq!(layout.header.kind, SidecarKind::Bitmaps);
+            let mut expected = FILE_BYTES as u64;
+            for e in &layout.sections {
+                assert_eq!(e.offset, expected);
+                expected = (e.offset + e.length).div_ceil(ALIGN as u64) * ALIGN as u64;
+            }
+            assert_eq!(layout.file_len(), expected);
         }
-        assert_eq!(layout.file_len(), expected);
-    }
+    });
 }
 
 #[kani::proof]
@@ -41,5 +46,5 @@ fn layout_parse_never_panics_and_places_sections_canonically() {
 #[kani::stub(normadb_arith::hash::crc32c, crc32c_unconstrained)]
 fn reader_open_never_panics() {
     let bytes: [u8; FILE_BYTES] = kani::any();
-    let _reader = NrmxReader::open(bytes.to_vec());
+    crate::without_drop(NrmxReader::open(bytes.to_vec()), |_| ());
 }
