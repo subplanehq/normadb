@@ -712,7 +712,7 @@ impl QueryEngine {
                 .collect(),
             lists_probed: s2.lists_probed,
             graph_entries_read: view.counters.graph_entries_read.load(Ordering::Relaxed),
-            hint_pruned_nodes: view.counters.hint_pruned.load(Ordering::Relaxed),
+            hint_pruned_nodes: view.counters.untreated_nodes.load(Ordering::Relaxed),
         });
         Ok(QueryResponse { pack, explain })
     }
@@ -887,19 +887,11 @@ impl QueryEngine {
                 (!kinds.is_empty()).then_some(&kinds),
             )
             .await?;
-        let mut consumed = 0u64;
-        while consumed < skip {
-            if cursor.next_entry().is_none() {
-                break;
-            }
-            consumed += 1;
-        }
         let want = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut entries = Vec::with_capacity(want.min(1_024));
         let mut next_cursor = None;
+        let mut passed = 0u64;
         while let Some((eid, e)) = cursor.next_entry() {
-            let before = consumed;
-            consumed += 1;
             let Some(raw) = view.raw_entry(eid, &e) else {
                 continue;
             };
@@ -909,10 +901,15 @@ impl QueryEngine {
             let EntryClass::Traversable(far) = view.classify(survivor, &raw) else {
                 continue;
             };
+            if passed < skip {
+                passed += 1;
+                continue;
+            }
             if entries.len() >= want {
-                next_cursor = Some(encode_cursor(&key, before)?);
+                next_cursor = Some(encode_cursor(&key, passed)?);
                 break;
             }
+            passed += 1;
             let kind = view
                 .pack()
                 .edge_kind_by_id(raw.kind)
@@ -1093,7 +1090,8 @@ struct CursorKey {
     kinds: Vec<u16>,
 }
 
-/// A cursor document: the traversal key and the entries consumed. Borrows
+/// A cursor document: the traversal key and the traversable entries
+/// already returned (hidden entries never count). Borrows
 /// the key, so encoding a page cursor copies nothing
 /// (`own-borrow-over-clone`); the canonical (JCS) bytes are unchanged.
 #[derive(serde::Serialize)]

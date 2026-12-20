@@ -61,7 +61,9 @@ over an interval).
   hidden rows exist. An edge is listed only when the caller can read both its
   ends: an edge scan drops an edge whose endpoint node has versions but none
   the caller may read, or whose target mention sits in such a version, and it
-  omits evidence and target spans on unreadable versions.
+  omits evidence and target spans on unreadable versions. Drafts take
+  server-assigned IDs, so creating one never reveals whether a draft the
+  caller cannot see exists.
 - **Mandatory closure:** Domain Packs declare edges that must accompany an
   item (definitions, exceptions, boxed warnings, negative treatment such as
   overruling). The kernel attaches them automatically within bounded hops.

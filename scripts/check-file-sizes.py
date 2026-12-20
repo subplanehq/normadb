@@ -34,7 +34,7 @@ LEGACY_MAX_LINES: dict[str, int] = {
     "crates/normadb-query/src/engine.rs": 1258,
     "crates/normadb-query/src/scan.rs": 1071,
     "crates/normadb-query/src/stage2.rs": 876,
-    "crates/normadb-query/src/view.rs": 1334,
+    "crates/normadb-query/src/view.rs": 1311,
     "crates/normadb-sidecar/src/rows.rs": 1158,
     "crates/normadb-sidecar/src/temporal.rs": 1240,
     "crates/normadb-sidecar/src/uri.rs": 873,

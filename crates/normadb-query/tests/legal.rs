@@ -514,6 +514,45 @@ async fn negative_treatment_penalises_and_is_reported() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explain_is_the_same_whether_or_not_hidden_treatment_exists() {
+    let open = db(LEGAL).await;
+    open.ok(&treated_batch()).await;
+    let sealed = db(LEGAL).await;
+    sealed
+        .ok(&treated_batch()
+            .node(
+                "/j/sealed",
+                "judgment",
+                json!({"decision_date": "2010-03-01"}),
+            )
+            .vp(
+                "js",
+                "/j/sealed",
+                "A sealed ruling.",
+                json!({"state": {"valid_from": "2010-03-01", "tier": "machine",
+                                 "acl": {"allow": ["court:sealed"]}}}),
+            )
+            .edge(
+                "hidden",
+                "invalidates",
+                "/j/sealed",
+                S1,
+                json!({"evidence": span("js", 0, 16), "severity": 255,
+                       "state": {"valid_from": "2010-03-01", "asserted_at": "2010-03-01",
+                                 "tier": "machine"}}),
+            ))
+        .await;
+    for as_of in ["2015-01-01", "2024-01-01"] {
+        let q = json!({"query": {"text": "tipped workers minimum wage"}, "lifecycle": any_life(),
+                       "as_of": as_of, "explain": true});
+        let a = open.query(q.clone()).await;
+        let b = sealed.query(q).await;
+        assert_eq!(a.explain, b.explain, "as_of {as_of}");
+        assert_eq!(uris(&a), uris(&b), "as_of {as_of}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn negative_treatment_needs_a_traversable_edge() {
     let db = db(LEGAL).await;
     let o = db.ok(&treated_batch()).await;

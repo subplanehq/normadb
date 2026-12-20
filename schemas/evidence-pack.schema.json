@@ -776,11 +776,13 @@
         },
         "graph_entries_read": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Traversable graph entries read by negative treatment and closure. Entries the read context cannot see are never counted, so the value is the same whether or not hidden rows exist."
         },
         "hint_pruned_nodes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Nodes checked for negative treatment that have none the read context can see, whether segment hints or an adjacency read ruled it out."
         }
       },
       "additionalProperties": true

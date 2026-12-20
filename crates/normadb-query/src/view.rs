@@ -16,7 +16,7 @@ use std::cmp::Reverse;
 )]
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt};
@@ -141,11 +141,12 @@ pub(crate) enum EntryClass {
     No,
 }
 
-/// Counters for explain.
+/// Counters for explain, over entries and nodes the read context can see
+/// only, so their values never depend on hidden rows.
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
     pub graph_entries_read: AtomicU64,
-    pub hint_pruned: AtomicU64,
+    pub untreated_nodes: AtomicU64,
 }
 
 /// A read view.
@@ -1051,9 +1052,6 @@ impl View {
     /// take the edge's state at the requested commit); `None` when the
     /// edge does not exist under the view.
     pub(crate) fn raw_entry(&self, eid: EdgeId, e: &GraphEntry) -> Option<RawEntry> {
-        self.counters
-            .graph_entries_read
-            .fetch_add(1, Ordering::Relaxed);
         match &self.mode {
             Mode::Index => Some(RawEntry {
                 edge_id: eid,

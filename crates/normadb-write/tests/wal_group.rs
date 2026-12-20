@@ -406,6 +406,7 @@ async fn flush_prefix(c: &Committer, d_pack: &normadb_pack::DomainPack, k: usize
         entry,
         &normadb_write::commit::LexicalStatsDelta::default(),
         "test",
+        |_| true,
     )
     .await
     .unwrap()
@@ -432,6 +433,7 @@ async fn a_flush_of_entries_a_concurrent_flush_took_is_a_conflict() {
             added,
             &normadb_write::commit::LexicalStatsDelta::default(),
             "test",
+            |_| true,
         )
         .await
         .unwrap_err();

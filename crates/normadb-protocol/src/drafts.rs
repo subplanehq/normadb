@@ -9,12 +9,9 @@ use crate::error::ErrorDetail;
 use crate::input::InputAcl;
 use crate::mutate::MutateRequest;
 
-/// `POST /v1/db/{db}/drafts`.
+/// `POST /v1/db/{db}/drafts`. The server assigns the draft ID.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CreateDraftRequest {
-    /// The draft ID (default: a new ULID).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub draft_id: Option<String>,
     /// Who else may see it (default: the owner only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl: Option<InputAcl>,
@@ -30,13 +27,6 @@ impl CreateDraftRequest {
             payload,
             ..Self::default()
         }
-    }
-
-    /// Sets `draft_id`.
-    #[must_use = "builder methods return the modified value; chain or assign it"]
-    pub fn draft_id(mut self, id: impl Into<String>) -> Self {
-        self.draft_id = Some(id.into());
-        self
     }
 
     /// Sets `acl`.

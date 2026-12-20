@@ -382,7 +382,8 @@
         },
         "versions_superseded": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Current versions closed by close_and_replace, or shadowed by the new version under supersede (both verified and dated, the new one asserted later over an overlapping valid interval). A replacement that shadows nothing counts only in versions_added."
         },
         "versions_state_updated": {
           "type": "integer",

@@ -32,8 +32,6 @@ use crate::extract::{lacks_permission, DbCtx};
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateDraftBody {
     #[serde(default)]
-    draft_id: Option<String>,
-    #[serde(default)]
     acl: Option<AclSet>,
     payload: Value,
 }
@@ -135,18 +133,13 @@ pub(super) async fn create(
     check_interactive_bytes(body.bytes().len()).map_err(|e| ctx.err(e))?;
     let b: CreateDraftBody = body.parse().map_err(|e| ctx.err(e))?;
     check_payload(&b.payload).map_err(|e| ctx.err(e))?;
-    let draft_id = match b.draft_id {
-        Some(id) => id,
-        None => BatchId::generate().as_str().to_owned(),
-    };
-    layout::draft_path(&draft_id).map_err(|e| ctx.err(e))?;
     let acl = match b.acl {
         Some(a) => a,
         None => owner_only().map_err(|e| ctx.err(e))?,
     };
     let d = DraftRecord {
         format: DRAFT_FORMAT,
-        draft_id,
+        draft_id: BatchId::generate().as_str().to_owned(),
         draft_rev: 1,
         owner_principal: ctx.identity.principal.clone(),
         acl,

@@ -261,6 +261,32 @@ async fn supersede_adds_dated_amendments_and_k9_rejects_the_same_day() {
 }
 
 #[tokio::test]
+async fn supersede_counts_a_replacement_that_shadows_nothing_as_added() {
+    let env = Env::new().await;
+    env.ok(&seed(&["/s/1"], &json!({"lifecycle": "proposed"})))
+        .await;
+    let amended = json!({"valid_from": "2005-01-01", "asserted_at": "2005-01-01"});
+    let out = env
+        .ok(&req(json!({"items": [item("/s/1", "Amended.", amended)]})))
+        .await;
+    assert_eq!(out.counts.versions_superseded, 0, "{:?}", out.counts);
+    assert_eq!(out.counts.versions_added, 1);
+
+    env.ok(&seed(&["/s/2"], &json!({"asserted_at": "2001-01-01"})))
+        .await;
+    let proposed = json!({"valid_from": "2005-01-01", "asserted_at": "2005-01-01",
+                          "lifecycle": "proposed"});
+    let out = env
+        .ok(&req(json!({"items": [item("/s/2", "Amended.", proposed)]})))
+        .await;
+    assert_eq!(out.counts.versions_superseded, 0, "{:?}", out.counts);
+    assert_eq!(out.counts.versions_added, 1);
+    let snap = env.snap().await;
+    assert_eq!(versions(&*snap, "/s/1").len(), 2);
+    assert_eq!(versions(&*snap, "/s/2").len(), 2);
+}
+
+#[tokio::test]
 async fn close_and_replace_closes_undated_versions_and_retracts_on_the_same_day() {
     let env = Env::new().await;
     env.ok(&seed(&["/s/1"], &json!({}))).await;

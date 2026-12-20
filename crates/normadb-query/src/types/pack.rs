@@ -405,9 +405,11 @@ pub struct ExplainReport {
     pub candidates_per_channel: BTreeMap<String, u64>,
     /// IVF lists probed.
     pub lists_probed: u64,
-    /// Graph entries read in stages 3 and 4.
+    /// Traversable graph entries read in stages 3 and 4; entries the read
+    /// context cannot see are never counted.
     pub graph_entries_read: u64,
-    /// Nodes whose negative treatment was ruled out by hints.
+    /// Nodes checked for negative treatment that have none the read
+    /// context can see, whether hints or an adjacency read ruled it out.
     pub hint_pruned_nodes: u64,
 }
 

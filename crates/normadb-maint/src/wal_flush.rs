@@ -30,7 +30,7 @@ use normadb_write::build::segment::{
     write_segment_to_store_streamed, EmptyContext, SegmentData, SidecarBuildContext,
 };
 use normadb_write::build::{PackAnalyzers, ReservationRequest};
-use normadb_write::commit::{Committer, LexicalStatsDelta};
+use normadb_write::commit::{is_flush_removal_conflict, Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::compaction::{effective_max_segment_passages, CompactionOutcome, CompactionReason};
@@ -269,6 +269,21 @@ fn lexical_stats_of(
     Ok(build_all_sidecars_with(&data, ctx, pack, analyzers, epoch, id)?.lexical_stats)
 }
 
+/// Deletes the files of a flush output that will never be committed, so
+/// content removed during its build does not wait for GC. A failed delete
+/// leaves the file to GC.
+async fn discard_output(store: &DatabaseStore, files: &[String]) {
+    for path in files {
+        if let Err(e) = store.client().delete(path).await {
+            tracing::warn!(path = %path, error = %e, "could not delete a discarded flush output");
+        }
+    }
+}
+
+/// Builds of one flush before an erasure that keeps landing during the
+/// build makes it give up for this round.
+const MAX_FLUSH_BUILDS: usize = 4;
+
 /// Runs a planned flush and commits it.
 ///
 /// 1. Reserves the output's segment ID and checks the plan's entries are
@@ -277,22 +292,36 @@ fn lexical_stats_of(
 ///    and builds every sidecar against the live segments below the
 ///    output's `tx_max`.
 /// 3. Writes the segment and commits the flush; `lexical_stats` change
-///    only by the content removed.
+///    only by the content removed. The commit re-checks removal at the
+///    head it lands on: when an erasure or purge committed during the
+///    build made more of the output's content removable, nothing is
+///    committed and the flush is built again from that head.
 ///
 /// # Errors
 ///
 /// `conflict` when the plan's entries are no longer the oldest entries of
-/// the log; build, store and commit errors otherwise. Nothing is committed
-/// on error.
+/// the log, or (rule `flush_removal`) when erasures kept landing during
+/// four builds; build, store and commit errors otherwise.
+/// Nothing is committed on error.
 pub async fn execute_wal_flush(
     committer: &Committer,
     plan: &WalFlushPlan,
 ) -> Result<CompactionOutcome> {
-    let store: &DatabaseStore = committer.store();
     if plan.entries.is_empty() {
         return Err(NormaError::invalid_request("WAL flush plan has no entry"));
     }
     let _flush = committer.lock_flush().await;
+    let mut builds = 1;
+    loop {
+        match Box::pin(build_and_commit(committer, plan)).await {
+            Err(e) if builds < MAX_FLUSH_BUILDS && is_flush_removal_conflict(&e) => builds += 1,
+            done => return done,
+        }
+    }
+}
+
+async fn build_and_commit(committer: &Committer, plan: &WalFlushPlan) -> Result<CompactionOutcome> {
+    let store: &DatabaseStore = committer.store();
     let reservation = committer
         .reserve_ids(ReservationRequest {
             segment_id: 1,
@@ -328,6 +357,7 @@ pub async fn execute_wal_flush(
     let removal = Removal::for_rows(&data, &*snap);
     let unstripped = data.clone();
     let removed_content = strip_removed_content(&mut data, &removal);
+    let stripped = Removal::for_rows(&data, &*snap);
     let analyzers = PackAnalyzers::compile(&pack)?;
     let mut others = base
         .get()
@@ -393,10 +423,20 @@ pub async fn execute_wal_flush(
     ))
     .await?;
     let rows = entry.rows;
+    let written: Vec<String> = entry.files().map(|f| f.path).collect();
     let ids: Vec<SegmentId> = flushed.iter().map(|w| w.id).collect();
-    let (m, sha) = committer
-        .commit_wal_flush(base, &ids, entry, &stats, plan.reason.as_str())
-        .await?;
+    let (m, sha) = match committer
+        .commit_wal_flush(base, &ids, entry, &stats, plan.reason.as_str(), |now| {
+            Removal::for_rows(&data, now) == stripped
+        })
+        .await
+    {
+        Err(e) if is_flush_removal_conflict(&e) => {
+            discard_output(store, &written).await;
+            return Err(e);
+        }
+        committed => committed?,
+    };
     tracing::info!(
         tx = %m.tx,
         base = %base,

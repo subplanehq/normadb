@@ -1265,7 +1265,6 @@ export interface MutationOutcome {
 }
 
 export interface CreateDraftRequest {
-  draft_id?: string;
   acl?: InputAcl | null;
   payload: MutateRequest;
 }

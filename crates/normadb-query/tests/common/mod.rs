@@ -440,13 +440,12 @@ pub fn any_life() -> Value {
     json!(["proposed", "verified"])
 }
 
-/// The serialized response with the explain counts of pruning (which
-/// measure the execution path, not the result) cleared.
+/// The serialized response with the explain count of pruned segments
+/// (which measures the execution path, not the result) cleared.
 fn comparable(r: &QueryResponse) -> Vec<u8> {
     let mut r = r.clone();
     if let Some(e) = r.explain.as_mut() {
         e.segments_pruned = 0;
-        e.hint_pruned_nodes = 0;
     }
     serde_json::to_vec(&r).unwrap()
 }

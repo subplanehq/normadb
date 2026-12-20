@@ -619,18 +619,25 @@ async fn draft_lifecycle_from_autosave_to_verified() {
     let shared = writer
         .post(
             "/v1/db/law/drafts",
-            &json!({"draft_id": "shared-note", "acl": {"allow": ["group:editors"]},
-                    "payload": payload("Shared text.")}),
+            &json!({"acl": {"allow": ["group:editors"]}, "payload": payload("Shared text.")}),
         )
         .await
         .ok(201);
-    assert_eq!(shared["draft_id"], "shared-note");
-    editor.get("/v1/db/law/drafts/shared-note").await.ok(200);
-    assert_eq!(
-        intruder.get("/v1/db/law/drafts/shared-note").await.status,
-        404
-    );
-    writer.delete("/v1/db/law/drafts/shared-note").await.ok(200);
+    let shared_path = format!("/v1/db/law/drafts/{}", shared["draft_id"].as_str().unwrap());
+    editor.get(&shared_path).await.ok(200);
+    assert_eq!(intruder.get(&shared_path).await.status, 404);
+    writer.delete(&shared_path).await.ok(200);
+
+    let named = |draft_id: &str| json!({"draft_id": draft_id, "payload": payload("Probe.")});
+    let taken = intruder.post("/v1/db/law/drafts", &named(&id)).await;
+    let free = intruder
+        .post("/v1/db/law/drafts", &named("no-such-draft"))
+        .await;
+    assert_eq!(taken.status, free.status);
+    assert_eq!(taken.code(), free.code());
+    assert_eq!(taken.code(), "invalid_request");
+    let listed = writer.get("/v1/db/law/drafts").await.ok(200);
+    assert_eq!(listed["drafts"].as_array().unwrap().len(), 1, "{listed}");
 
     let p = writer
         .post(&format!("{path}/preview"), &json!({}))

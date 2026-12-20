@@ -303,4 +303,30 @@ mod tests {
         assert_eq!(entry.zone, full.sidecars.zone);
         assert_eq!(entry.lexical_stats, full.sidecars.lexical_stats);
     }
+
+    #[test]
+    fn sidecar_job_count_ignores_builds_on_other_threads() {
+        let (pack, analyzers, data, ctx) = sample_plan();
+        let before = sidecar_jobs_run();
+        let other = std::thread::spawn(move || {
+            build_wal_segment(
+                &pack,
+                &analyzers,
+                LayoutEpoch::MIN,
+                SegmentId::try_new(1).expect("segment id"),
+                data,
+                &ctx,
+            )
+            .map(|_| sidecar_jobs_run())
+        })
+        .join()
+        .expect("build thread joins")
+        .expect("full build");
+        assert!(other > 0, "full build encoded no sidecars");
+        assert_eq!(
+            sidecar_jobs_run(),
+            before,
+            "another thread's jobs counted here"
+        );
+    }
 }

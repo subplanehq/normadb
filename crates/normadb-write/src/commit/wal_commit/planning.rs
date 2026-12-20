@@ -31,6 +31,10 @@ pub const BACKPRESSURE_RULE: &str = "wal_backpressure";
 /// Rule of the refusal of a segment-path commit that would patch a WAL
 /// entry (`unavailable`): the write goes through the write-ahead log.
 pub const WAL_FLUSH_REQUIRED_RULE: &str = "wal_flush_required";
+/// Rule of the retryable refusal (`conflict`) of a WAL flush whose output
+/// still holds content that an erasure or purge committed after its build
+/// made removable.
+pub const FLUSH_REMOVAL_RULE: &str = "flush_removal";
 /// How many times a group is re-planned after a lost manifest create or a
 /// WAL key collision.
 pub const MAX_WAL_ATTEMPTS: usize = 8;
@@ -49,6 +53,16 @@ pub fn is_wal_flush_required(e: &NormaError) -> bool {
 #[inline(never)]
 pub(super) fn rule_error(code: ErrorCode, rule: &str, msg: String) -> NormaError {
     NormaError::with_details(code, msg.clone(), vec![ErrorDetail::rule(rule, msg)])
+}
+
+/// Whether `e` is the refusal of a WAL flush with rule
+/// [`FLUSH_REMOVAL_RULE`], which a fresh build of the flush resolves.
+#[must_use]
+pub fn is_flush_removal_conflict(e: &NormaError) -> bool {
+    e.code() == ErrorCode::Conflict
+        && e.details()
+            .iter()
+            .any(|d| d.rule.as_deref() == Some(FLUSH_REMOVAL_RULE))
 }
 
 #[cold]
