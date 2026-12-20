@@ -50,7 +50,7 @@ impl Committer {
         {
             return Ok(o);
         }
-        check_pinned_head(head.tx, opts.expected_head_tx)?;
+        check_pinned_head(head.tx, opts.expected_head_tx, self.epoch_tx)?;
         let pack = self.store.read_pack(&head.pack).await?;
         let pre = self.head_snapshot(&mut st, &head, sha).await?;
         check_conflicts(&self.store, &req, &head, &*pre, &pack).await?;
@@ -195,7 +195,7 @@ impl Committer {
                 drop(st);
                 (head, snap)
             };
-            check_pinned_head(head.tx, opts.expected_head_tx)?;
+            check_pinned_head(head.tx, opts.expected_head_tx, self.epoch_tx)?;
             let target = head
                 .tx
                 .checked_next()

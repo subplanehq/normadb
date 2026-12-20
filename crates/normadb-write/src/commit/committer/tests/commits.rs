@@ -4,10 +4,11 @@ use crate::build::{load_segment_data, load_version_texts, LoadScope, StagedBatch
 use bytes::Bytes;
 use normadb_pack::DomainPack;
 use normadb_store::{layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
-use normadb_types::{BatchId, Identity, Permission, Sha256, VersionId};
+use normadb_types::{BatchId, ErrorCode, Identity, Permission, Sha256, Tx, VersionId};
 
 use crate::commit::committer::{
-    BatchIndexCheckpoint, Committer, OutcomeCache, BATCH_INDEX_FORMAT, MAX_CACHED_OUTCOMES,
+    check_pinned_head, BatchIndexCheckpoint, Committer, OutcomeCache, BATCH_INDEX_FORMAT,
+    MAX_CACHED_OUTCOMES,
 };
 
 use super::{batch, growing_batch};
@@ -373,4 +374,17 @@ async fn outcomes_are_bounded_and_older_ones_come_from_the_log() {
     assert_eq!(c.outcome(&b.meta.batch_id).await, None);
     assert_eq!(c.stage_build_and_commit(&b, &who).await.unwrap(), o);
     assert_eq!(c.outcome(&b.meta.batch_id).await, Some(o));
+}
+
+#[test]
+fn a_pin_on_the_parent_of_the_committers_epoch_commit_still_holds() {
+    let tx = |n| Tx::new(n).unwrap();
+    assert!(check_pinned_head(tx(2), None, tx(2)).is_ok());
+    assert!(check_pinned_head(tx(2), Some(tx(2)), tx(2)).is_ok());
+    assert!(check_pinned_head(tx(2), Some(tx(1)), tx(2)).is_ok());
+    let moved = check_pinned_head(tx(3), Some(tx(2)), tx(2)).unwrap_err();
+    assert_eq!(moved.code(), ErrorCode::Conflict);
+    assert_eq!(moved.details()[0].rule.as_deref(), Some("expected_head_tx"));
+    assert!(check_pinned_head(tx(3), Some(tx(1)), tx(2)).is_err());
+    assert!(check_pinned_head(tx(5), Some(tx(4)), tx(2)).is_err());
 }

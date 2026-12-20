@@ -92,6 +92,7 @@ impl Committer {
                         store,
                         writer_id,
                         epoch,
+                        epoch_tx: m.tx,
                         fence: AtomicU8::new(Fence::Open as u8),
                         alive: tokio::sync::watch::Sender::new(()),
                         coalesce_ms: AtomicU32::new(m.settings.wal.group_coalesce_ms),
@@ -145,6 +146,12 @@ impl Committer {
     /// plan verification through its build and commit.
     pub async fn lock_flush(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.flush.lock().await
+    }
+
+    /// The commit of this committer's `epoch` manifest.
+    #[must_use]
+    pub fn epoch_tx(&self) -> Tx {
+        self.epoch_tx
     }
 
     /// This committer's epoch.
@@ -356,7 +363,7 @@ impl Committer {
     ) -> Result<(IdReservation, Option<Tx>)> {
         let mut st = self.state.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
-        check_pinned_head(head.tx, pin)?;
+        check_pinned_head(head.tx, pin, self.epoch_tx)?;
         let head_next = arr(&head.next);
         let want = req_arr(&request);
         let block = req_arr(&RESERVE_BLOCK);

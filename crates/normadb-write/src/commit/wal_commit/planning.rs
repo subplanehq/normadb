@@ -142,6 +142,7 @@ pub(super) struct Group<'a> {
     pub(super) store: &'a normadb_store::DatabaseStore,
     pub(super) pack: &'a DomainPack,
     pub(super) head: &'a Manifest,
+    pub(super) epoch_tx: Tx,
     pub(super) tx: Tx,
     pub(super) wal_id: SegmentId,
     pub(super) tent: CompactSnapshot,
@@ -195,7 +196,7 @@ impl Group<'_> {
         let pack = self.pack;
         let (mut data, touch, mut a, mode, triggers) = match input {
             WalInput::Staged(op) => {
-                check_pinned_head(self.head.tx, op.expected_head_tx)?;
+                check_pinned_head(self.head.tx, op.expected_head_tx, self.epoch_tx)?;
                 let est = estimate_ids(&op.batch);
                 let reservation = reservation_from(&self.cursor, &est, self.wal_id)?;
                 let plan = plan_batch(
