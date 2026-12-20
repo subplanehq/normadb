@@ -177,10 +177,14 @@ async fn sync_upserts_replaces_and_reconciles_with_immediate_visibility() {
         json!({"valid_from": "2024-01-01", "asserted_at": "2024-01-15"})
     )]});
     let out = sync(&alice, SYNC, &amend).await;
-    assert_eq!(count(&out, "versions_superseded"), 1, "{out}");
+    assert_eq!(count(&out, "versions_superseded"), 0, "{out}");
     assert_eq!(count(&out, "versions_added"), 1, "{out}");
     let v1b = version_id(&out, TS1);
-    assert!(lookup(&anon, TS1, &ANY).await.contains(&v1b));
+    let current = lookup(&anon, TS1, &ANY).await;
+    assert!(
+        current.contains(&v1) && current.contains(&v1b),
+        "{current:?}"
+    );
     assert_eq!(query(&anon, "weekly").await, vec![v1b]);
 
     let edit = |n: usize| {

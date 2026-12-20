@@ -295,8 +295,11 @@ pub struct SyncCounts {
     pub nodes_added: u64,
     /// New non-void versions.
     pub versions_added: u64,
-    /// Current versions replaced by `supersede` or closed by
-    /// `close_and_replace`.
+    /// Current versions closed by `close_and_replace`, or that the new
+    /// version shadows under `supersede` (both verified and dated, the new
+    /// one asserted later over an overlapping interval, of a kind using
+    /// supersession). A replacement that shadows nothing counts only as
+    /// added.
     pub versions_superseded: u64,
     /// Versions whose state alone changed (closes of `close_valid_to`
     /// included).

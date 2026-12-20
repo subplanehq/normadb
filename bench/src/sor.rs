@@ -923,7 +923,7 @@ impl WalRig {
 fn reconcile_ok(c: &SyncCounts, want: SyncMix) -> bool {
     c.versions_unchanged == want.unchanged
         && c.versions_added == want.amended
-        && c.versions_superseded == want.amended
+        && c.versions_superseded == 0
         && c.versions_voided == want.repealed
         && c.versions_retracted == 0
         && c.versions_state_updated == 0
@@ -1932,7 +1932,7 @@ mod tests {
         );
         assert_eq!(report.counts.versions_unchanged, 190, "{report:?}");
         assert_eq!(report.counts.versions_added, 8, "{report:?}");
-        assert_eq!(report.counts.versions_superseded, 8, "{report:?}");
+        assert_eq!(report.counts.versions_superseded, 0, "{report:?}");
         assert_eq!(report.counts.versions_voided, 2, "{report:?}");
         assert_eq!(report.noop_commits, 0, "{report:?}");
         assert_eq!(report.noop_counts.versions_unchanged, 198, "{report:?}");

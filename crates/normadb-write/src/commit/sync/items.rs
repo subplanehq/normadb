@@ -2,11 +2,12 @@ use std::borrow::Cow;
 
 use crate::build::{
     InputNode, InputPassage, InputSpan, InputState, InputStatePatchSet, InputVersion, ItemRef,
-    SnapshotView,
+    SnapshotView, SupersessionPolicy,
 };
 use normadb_canonical::{NodeRow, VersionRow, VersionStateRow};
 use normadb_types::{
-    Day, Lifecycle, NodeId, NormaError, Result, Sha256, Source, TargetType, VersionId, VersionKey,
+    compute_member_shadows, Day, Lifecycle, NodeId, NormaError, ResolutionMember, Result, Sha256,
+    Source, TargetType, VersionId, VersionKey,
 };
 
 use crate::commit::context::version_alive;
@@ -259,7 +260,11 @@ impl<'a> Planner<'a> {
     ) {
         let note = self.note(item.state_note.as_deref());
         match self.req.update_strategy {
-            UpdateStrategy::Supersede => self.counts.versions_superseded += 1,
+            UpdateStrategy::Supersede => {
+                if self.shadows(vid, cs, want, &item.kind) {
+                    self.counts.versions_superseded += 1;
+                }
+            }
             UpdateStrategy::CloseAndReplace if cs.valid_from < want.valid_from => {
                 if cs.valid_to > want.valid_from {
                     let set = InputStatePatchSet {
@@ -280,6 +285,24 @@ impl<'a> Planner<'a> {
                 self.counts.versions_retracted += 1;
             }
         }
+    }
+
+    fn shadows(&self, vid: VersionId, cs: &VersionStateRow, want: &Wanted<'_>, kind: &str) -> bool {
+        let member = |valid_from, valid_to, asserted_at| ResolutionMember {
+            version_id: vid,
+            valid_from,
+            valid_to,
+            asserted_at,
+            void: false,
+        };
+        cs.lifecycle == Lifecycle::Verified
+            && want.lifecycle == Lifecycle::Verified
+            && SupersessionPolicy::from_pack(self.pack).applies(kind)
+            && !compute_member_shadows(
+                &member(cs.valid_from, cs.valid_to, cs.asserted_at),
+                &[member(want.valid_from, want.valid_to, want.asserted_at)],
+            )
+            .is_empty()
     }
 
     fn push_version(
