@@ -36,6 +36,10 @@ pub struct ObjectMeta {
     pub last_modified: TimestampUs,
     /// The store's entity tag, when it reports one.
     pub e_tag: Option<String>,
+    /// The object version the store reports, when it keeps versions (S3
+    /// with bucket versioning answers `x-amz-version-id`). Listings never
+    /// carry it; `head` does.
+    pub version: Option<String>,
 }
 
 /// An object-store backend rooted at one database prefix.
@@ -324,6 +328,7 @@ impl ObjectStoreClient {
             size: m.size,
             last_modified: TimestampUs(m.last_modified.timestamp_micros()),
             e_tag: m.e_tag,
+            version: m.version,
         }
     }
 
@@ -646,6 +651,7 @@ impl ObjectStoreClient {
                 size: f.size,
                 last_modified: system_time_us(f.modified),
                 e_tag: None,
+                version: None,
             })
             .collect())
     }

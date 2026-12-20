@@ -93,6 +93,19 @@ over an interval).
 - **Erasure:** Logical erasure hides content immediately at commit; background
   compaction and GC physically scrub erased payloads without breaking the
   hash-chained commit log.
+- **Bucket policy for physical erasure:** GC erases by deleting objects, so
+  erasure is physical only when the object store forgets what it deletes.
+  An S3 bucket must have versioning off (never enabled), or a lifecycle
+  rule that expires noncurrent versions, and removes the delete markers
+  left behind, within `grace_secs`; otherwise every erased or collected
+  file stays readable as a noncurrent version. `normad verify` (the
+  `files` check) warns with rule `bucket_versioning`, without failing,
+  when the store reports a version ID for the head manifest. The S3
+  client cannot read a bucket's versioning or lifecycle configuration, so
+  the warning also appears when a compliant lifecycle rule exists, and a
+  bucket whose versioning is suspended (new objects report the version
+  `null`) is not detected although the versions it kept while enabled
+  remain.
 
 ## 4. System guarantees
 

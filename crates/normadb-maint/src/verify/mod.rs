@@ -3,10 +3,14 @@
 //! | Check | Meaning |
 //! |---|---|
 //! | `chain` | Every manifest `1..=head` exists, links to its predecessor's hash, and `committed_at`, `writer.epoch`, `layout_epoch` and the ID marks never decrease |
-//! | `files` | Every file the head names exists with the recorded size and SHA-256 |
+//! | `files` | Every file the head names exists with the recorded size and SHA-256; warns when the store keeps object versions, which keeps erased content readable |
 //! | `rebuild` | Every sidecar and every live state patch rebuilt from canonical data has the recorded hash; no segment lacks a patch it needs or holds a stale one, and no sidecar is at a known older kind version (`stale`, needs rebuild) (G-REBUILD) |
 //! | `invariants` | Kernel invariants K1, K2, K4, K5, K8–K12, K14, K15 and every pack invariant hold over the whole current state |
 //! | `oracle` | Sampled read contexts `(D, A)` return the same eligible sets through `lookup`, and the same `omitted.undated_versions`, as a direct evaluation over the canonical tables (G-TIME, G-ACL) |
+//!
+//! A warning reports a store setting that weakens a guarantee without any
+//! stored object being wrong, such as bucket versioning against physical
+//! erasure. Warnings never fail a check.
 //!
 //! Every check reads objects straight from the store, bypassing the cache,
 //! so tampering is seen even by a long-running process. A check that cannot
@@ -95,6 +99,9 @@ pub struct CheckResult {
     pub checked: u64,
     /// Everything it found.
     pub issues: Vec<VerifyIssue>,
+    /// Findings that do not fail the check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<VerifyIssue>,
 }
 
 /// The result of `normad verify`.
@@ -119,6 +126,7 @@ impl VerifyReport {
 #[derive(Debug, Default)]
 struct Issues {
     list: Vec<VerifyIssue>,
+    warnings: Vec<VerifyIssue>,
     checked: u64,
 }
 
@@ -131,12 +139,21 @@ impl Issues {
         });
     }
 
+    fn warn(&mut self, rule: &str, target: impl Into<Option<String>>, message: impl Into<String>) {
+        self.warnings.push(VerifyIssue {
+            rule: rule.to_owned(),
+            target: target.into(),
+            message: message.into(),
+        });
+    }
+
     fn finish(self, check: VerifyCheck) -> CheckResult {
         CheckResult {
             check,
             passed: self.list.is_empty(),
             checked: self.checked,
             issues: self.list,
+            warnings: self.warnings,
         }
     }
 }
