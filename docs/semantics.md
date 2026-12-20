@@ -67,8 +67,8 @@ over an interval).
   the caller may read, or whose target mention sits in such a version, and it
   omits evidence and target spans on unreadable versions. Endpoint filters
   (`src_uri`/`src_uris`, `dst_uri`/`dst_uris`) and opt-in fields
-  (`include_*` version projections, traverse `include_attrs` and
-  `include_source`) only narrow or annotate rows the caller may already
+  (`include_*` projections on versions and edges, traverse `include_source`,
+  `/changes` `include_created_by`) only narrow or annotate rows the caller may already
   read; they never reveal a hidden row or whether one exists. `explain` counts
   only what the read context sees; its storage-layout counts
   (`segments_total`, `segments_pruned`, `lists_probed`) depend on hidden
@@ -97,6 +97,34 @@ over an interval).
   `as_of`, assertion cutoff, lifecycle filter, minimum tier, labels and
   overlay): a next page that omits `tx` or `as_of` reads the cursor's, and
   a cursor sent with another context is refused as `invalid_request`.
+- **Read metadata:** Reads with the `read` permission can ask, per request,
+  for who wrote a row, when and in which batch; no field appears unless
+  asked, so default responses and their hashes never change. Versions
+  (`query`, `lookup`, version `scan`), edge scans and traverse entries take
+  `include_reviews`, `include_created_by`, `include_created_tx`,
+  `include_committed_at` and `include_batch_id`. `committed_at` is the
+  creating commit's manifest time in microseconds, and each review row
+  then carries its own commit's `committed_at` too; `batch_id` is the batch
+  that created the row. A row an overlay adds carries the overlay's batch
+  and no `committed_at`, because it is not committed. Edge scan rows always
+  carry `attrs` and `created_tx`, so `include_attrs` and
+  `include_created_tx` are accepted there and change nothing; traverse adds
+  `attrs` only when asked. `include_facets` applies to versions only, and a
+  mention scan takes no projection. `/changes?include_created_by=true`
+  adds `created_by` to each row: the item's author on an `add` of a
+  version, edge or mention, the reviewer on a `review` row when exactly one
+  principal reviewed that target in that commit, and `null` otherwise
+  (state and node rows record no principal). A write's batch ID is a pure
+  function of its idempotency key, so a client that resends with stable
+  keys can find what a key wrote. An interactive write (`mutate`, `review`
+  and the other single-call writes) sent with key `k` by principal `p`
+  commits under `k` itself when `k` is a canonical uppercase ULID, else
+  under the ULID of the first 16 bytes of
+  `SHA-256("normadb:idempotency:v1\n" + p + "\n" + k)`. A `sync` keyed `k`
+  commits under `k` when it is a canonical ULID, else under the ULID of the
+  first 16 bytes of `SHA-256("normadb-sync\0" + k)`, whoever sends it.
+  Every SDK exports both as `idempotency_batch_id` and `sync_batch_id`,
+  checked against `conformance/http-contract/batch-ids.json`.
 - **Mandatory closure:** Domain Packs declare edges that must accompany an
   item (definitions, exceptions, boxed warnings, negative treatment such as
   overruling). The kernel attaches them automatically within bounded hops.

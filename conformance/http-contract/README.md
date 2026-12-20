@@ -32,6 +32,16 @@ Rust, Python, and TypeScript SDKs against a live `normad` server.
 The Rust, Python, and TypeScript SDKs each render it offline and compare
 byte for byte, so the three surfaces cannot drift.
 
+## Batch ID vectors
+
+`batch-ids.json` lists `idempotency` cases (`principal`, `key`, `batch_id`)
+and `sync` cases (`key`, `batch_id`): the batch an interactive write or a
+`sync` with that idempotency key commits under. The server (`normad`'s
+idempotency routes and the write crate's `sync_batch_id`), the protocol
+crate and each SDK's `idempotency_batch_id` and `sync_batch_id` must
+reproduce every case. The derivation is described under read metadata in
+[docs/semantics.md](../../docs/semantics.md#3-authority-lifecycle-permissions--closure).
+
 ## Assertions
 
 Every runner loads `fixtures.json` and performs the same sequence:
