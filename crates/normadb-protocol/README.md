@@ -7,8 +7,10 @@ Rust SDK (`normadb-client`) and the server (`normad`).
 
 - `query`, `pack`, `lookup`, `scan`, `reads`, `projection`: read DTOs,
   including `EvidencePack`, `QueryRequest`, `LookupResponse`,
-  `ScanResponse`, and the opt-in version metadata projection
-  (`VersionProjection`, `VersionDetails`, `VersionReviewOut`).
+  `ScanResponse`, and the opt-in metadata projection on versions and edges
+  (`VersionProjection`, `VersionDetails`, `EdgeDetails`, `VersionReviewOut`).
+- `idempotency_batch_id`, `sync_batch_id`: the batch IDs the server derives
+  from idempotency keys.
 - `input`, `rows`, `mutate`, `reviews`: batch rows, interactive mutations,
   state patches, retractions, rollback, erase and reviews.
 - `batch`, `drafts`, `sync`, `admin`: batch lifecycle, WIP drafts, declarative
@@ -16,8 +18,8 @@ Rust SDK (`normadb-client`) and the server (`normad`).
 - `common`, `error`, `vector`: shared aliases and enums, error bodies, and the
   base64 vector wire codec.
 
-No NormaDB crate dependencies: only `serde`, `serde_json`, `base64` and `url`
-(for credential redaction in `Debug`).
+No NormaDB crate dependencies: only `serde`, `serde_json`, `base64`, `url`
+(for credential redaction in `Debug`), and `sha2` and `ulid` (batch IDs).
 
 ## Gates
 

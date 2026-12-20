@@ -9,7 +9,7 @@ use crate::common::{
 };
 use crate::lookup::{EdgeStateOut, EffectiveInterval};
 use crate::pack::{BudgetReport, NodeOut, ReplayInfo, ResponseContext};
-use crate::projection::{VersionDetails, VersionProjection};
+use crate::projection::{EdgeDetails, VersionDetails, VersionProjection};
 use crate::query::QueryFilter;
 
 /// The default `text.max_bytes_per_row` of a scan.
@@ -405,7 +405,7 @@ pub struct ScanEdgeOut {
     /// The part of the target the edge refers to.
     #[serde(default)]
     pub target_span: Option<Span>,
-    /// Attributes.
+    /// Attributes; an edge scan row always carries them.
     #[serde(default)]
     pub attrs: BTreeMap<String, String>,
     /// Provenance.
@@ -414,6 +414,9 @@ pub struct ScanEdgeOut {
     pub created_tx: Tx,
     /// The edge's state.
     pub state: EdgeStateOut,
+    /// Projected edge metadata.
+    #[serde(flatten)]
+    pub details: EdgeDetails,
 }
 
 /// One edge row of a scan.

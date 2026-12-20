@@ -11,6 +11,7 @@ mod common;
 
 mod admin;
 mod batch;
+mod batch_ids;
 mod drafts;
 mod error;
 mod input;
@@ -33,6 +34,7 @@ pub use admin::{
     VerifyIssue, VerifyReport,
 };
 pub use batch::{AssignedIds, BatchState, BatchStatus, CommitOutcome, OpenBatchRequest};
+pub use batch_ids::{idempotency_batch_id, sync_batch_id};
 pub use common::{
     redact_url, Day, Direction, EdgeId, Lifecycle, LocalSpan, MentionId, NodeId, PackEcho,
     PatchField, ReadParams, Source, Span, TargetType, TimestampUs, Tx, Verdict, VerifyCheck,
@@ -61,7 +63,7 @@ pub use pack::{
     PassageOut, ReplayInfo, ResponseContext, ScoresOut, Treatment, TreatmentFrom, VariantOut,
     VersionOut,
 };
-pub use projection::{VersionDetails, VersionProjection, VersionReviewOut};
+pub use projection::{EdgeDetails, VersionDetails, VersionProjection, VersionReviewOut};
 pub use query::{
     AuditRecord, BudgetConfig, ClosureRef, QueryFilter, QueryInput, QueryRequest, QueryResult,
     ReplayRequest, ReplayResponse, RetrievalConfig,

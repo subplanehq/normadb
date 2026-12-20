@@ -364,6 +364,18 @@ macro_rules! projection_builders {
                 self.projection.include_created_tx = on;
                 self
             }
+            /// Sets `include_committed_at`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_committed_at(mut self, on: bool) -> Self {
+                self.projection.include_committed_at = on;
+                self
+            }
+            /// Sets `include_batch_id`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_batch_id(mut self, on: bool) -> Self {
+                self.projection.include_batch_id = on;
+                self
+            }
         }
     };
 }

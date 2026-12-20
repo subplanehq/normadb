@@ -1225,3 +1225,19 @@ async fn concurrent_keyed_syncs_both_report_the_one_commit() {
         );
     }
 }
+
+#[test]
+fn sync_batch_ids_match_the_shared_vectors() {
+    let text = include_str!("../../../conformance/http-contract/batch-ids.json");
+    let v: Value = serde_json::from_str(text).unwrap();
+    let cases = v["sync"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for c in cases {
+        let key = c["key"].as_str().unwrap();
+        assert_eq!(
+            sync_batch_id(Some(key)).unwrap().as_str(),
+            c["batch_id"].as_str().unwrap(),
+            "{key}"
+        );
+    }
+}

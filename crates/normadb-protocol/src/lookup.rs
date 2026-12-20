@@ -8,7 +8,7 @@ use crate::common::{
     is_false, Day, Direction, EdgeId, Lifecycle, NodeId, ReadParams, Source, Span, Tx, VersionId,
 };
 use crate::pack::{NodeOut, ResponseContext, VersionOut};
-use crate::projection::{VersionDetails, VersionProjection};
+use crate::projection::{EdgeDetails, VersionDetails, VersionProjection};
 
 /// A lookup request (spec 08 §5.2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -293,15 +293,19 @@ pub struct TraverseRequest {
     /// The previous page's `next_cursor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
-    /// Include each edge's `attrs` on its entry.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub include_attrs: bool,
     /// Include each edge's `source` on its entry.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_source: bool,
+    /// Opt-in edge metadata: `include_attrs` adds `attrs`, and
+    /// `include_reviews`, `include_created_by`, `include_committed_at` and
+    /// `include_batch_id` add the [`EdgeDetails`] fields. Every entry carries
+    /// `created_tx`; `include_facets` is rejected (edges have no facets).
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 read_builders!(TraverseRequest);
+projection_builders!(TraverseRequest);
 
 impl TraverseRequest {
     /// A traverse of `node` in `direction`.
@@ -324,13 +328,6 @@ impl TraverseRequest {
     #[must_use]
     pub fn limit(mut self, n: u32) -> Self {
         self.limit = Some(n);
-        self
-    }
-
-    /// Returns each edge's `attrs` with its entry.
-    #[must_use]
-    pub fn include_attrs(mut self, on: bool) -> Self {
-        self.include_attrs = on;
         self
     }
 
@@ -391,6 +388,9 @@ pub struct TraverseEntry {
     /// Its provenance, with `include_source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    /// Projected edge metadata.
+    #[serde(flatten)]
+    pub details: EdgeDetails,
 }
 
 /// A traverse response.
@@ -416,12 +416,12 @@ mod tests {
     fn traverse_include_attrs_is_opt_in() {
         let r: TraverseRequest =
             serde_json::from_str(r#"{"node":"/a","direction":"in","include_attrs":true}"#).unwrap();
-        assert!(r.include_attrs);
+        assert!(r.projection.include_attrs);
         let wire = serde_json::to_value(&r).unwrap();
         assert_eq!(wire["include_attrs"], true);
         let plain: TraverseRequest =
             serde_json::from_str(r#"{"node":"/a","direction":"in"}"#).unwrap();
-        assert!(!plain.include_attrs);
+        assert!(!plain.projection.include_attrs);
         assert!(serde_json::to_value(&plain)
             .unwrap()
             .get("include_attrs")
