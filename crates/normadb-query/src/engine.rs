@@ -919,21 +919,18 @@ impl QueryEngine {
                 .map(|k| k.name.clone())
                 .unwrap_or_default();
             let e = view.edge_row(eid).await?;
-            let evidence = e.as_ref().and_then(|r| {
-                r.evidence
-                    .filter(|s| view.find_eligible_version(s.version_id).is_some())
-            });
-            let attrs = req
-                .include_attrs
-                .then(|| e.map_or_else(BTreeMap::new, |r| r.attrs.clone()));
             entries.push(TraverseEntry {
                 edge_id: eid,
                 kind,
                 severity: raw.severity,
                 far: view.node_out(far).await?,
                 state: view.edge_state_out(&raw),
-                evidence,
-                attrs,
+                evidence: e
+                    .evidence
+                    .filter(|s| view.find_eligible_version(s.version_id).is_some()),
+                created_tx: e.created_tx,
+                attrs: req.include_attrs.then(|| e.attrs.clone()),
+                source: req.include_source.then(|| e.source.clone()),
             });
         }
         Ok(TraverseResponse {

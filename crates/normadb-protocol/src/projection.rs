@@ -21,6 +21,9 @@ pub struct VersionProjection {
     /// Return each version's `created_by`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_created_by: bool,
+    /// Return each version's `created_tx`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_created_tx: bool,
 }
 
 impl VersionProjection {
@@ -31,7 +34,8 @@ impl VersionProjection {
         !(self.include_attrs
             || self.include_facets
             || self.include_reviews
-            || self.include_created_by)
+            || self.include_created_by
+            || self.include_created_tx)
     }
 
     /// Sets `include_attrs`.
@@ -61,6 +65,13 @@ impl VersionProjection {
         self.include_created_by = on;
         self
     }
+
+    /// Sets `include_created_tx`.
+    #[must_use]
+    pub const fn include_created_tx(mut self, on: bool) -> Self {
+        self.include_created_tx = on;
+        self
+    }
 }
 
 /// The projected version metadata fields, flattened into version responses.
@@ -78,6 +89,9 @@ pub struct VersionDetails {
     /// Present with `include_created_by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// Present with `include_created_tx`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_tx: Option<Tx>,
 }
 
 /// One canonical `reviews` row of a version.

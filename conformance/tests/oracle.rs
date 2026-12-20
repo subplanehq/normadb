@@ -701,6 +701,21 @@ struct Answers {
     undated: u64,
     scans: BTreeMap<&'static str, (Vec<ScanRowKey>, u64)>,
     edge_scan: (Vec<u64>, u64),
+    endpoint_scan: (Vec<u64>, u64),
+}
+
+/// The endpoint lists of the compared endpoint edge scan: the URIs at even
+/// positions as sources, at odd positions as destinations.
+fn endpoint_lists(uris: &[String]) -> (Vec<String>, Vec<String>) {
+    let pick = |parity: usize| {
+        uris.iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == parity)
+            .map(|(_, u)| u.clone())
+            .take(normadb_query::types::MAX_SCAN_ENDPOINT_URIS)
+            .collect()
+    };
+    (pick(0), pick(1))
 }
 
 type ScanRowKey = (i32, u32, u64, bool);
@@ -935,6 +950,7 @@ async fn engine_edge_scan(
     who: &Identity,
     ctx: &Ctx,
     overlay: Option<&BatchId>,
+    filter: QueryFilter,
 ) -> Result<(Vec<u64>, u64), String> {
     let c = &ctx.o;
     let mut ids = Vec::new();
@@ -955,6 +971,7 @@ async fn engine_edge_scan(
                 cursor: cursor.take(),
             },
             count: true,
+            filter: filter.clone(),
             ..ScanRequest::default()
         };
         let resp = engine
@@ -1019,6 +1036,12 @@ impl Answers {
                 self.edge_scan, other.edge_scan
             ));
         }
+        if self.endpoint_scan != other.endpoint_scan {
+            out.push(format!(
+                "endpoint edge scan: {a} {:?}, {b} {:?}",
+                self.endpoint_scan, other.endpoint_scan
+            ));
+        }
         out
     }
 
@@ -1065,6 +1088,26 @@ fn oracle_answers(
         .map(EdgeId::get)
         .collect();
     let n = edges.len() as u64;
+    let (srcs, dsts) = endpoint_lists(uris);
+    let survivors = |list: &[String]| -> BTreeSet<NodeId> {
+        list.iter()
+            .filter_map(|u| o.node_by_uri(u))
+            .map(|n| o.resolve(n, ctx.tx))
+            .collect()
+    };
+    let (srcs, dsts) = (survivors(&srcs), survivors(&dsts));
+    let ends: Vec<u64> = edges
+        .iter()
+        .copied()
+        .filter(|&e| {
+            o.edge(EdgeId::new(e).unwrap()).is_some_and(|r| {
+                srcs.contains(&o.resolve(r.src_node, ctx.tx))
+                    && r.dst_node
+                        .is_some_and(|d| dsts.contains(&o.resolve(d, ctx.tx)))
+            })
+        })
+        .collect();
+    a.endpoint_scan = (ends.clone(), ends.len() as u64);
     a.edge_scan = (edges, n);
     let all = BTreeSet::new();
     for uri in uris {
@@ -1146,6 +1189,7 @@ async fn engine_answers(
                 limit: Some(1_000),
                 cursor: None,
                 include_attrs: false,
+                include_source: false,
             };
             let resp = engine
                 .traverse(who, &req)
@@ -1182,7 +1226,21 @@ async fn engine_answers(
         let got = Box::pin(engine_scan(engine, who, ctx, overlay, &case)).await?;
         a.scans.insert(case.name, got);
     }
-    a.edge_scan = Box::pin(engine_edge_scan(engine, who, ctx, overlay)).await?;
+    a.edge_scan = Box::pin(engine_edge_scan(
+        engine,
+        who,
+        ctx,
+        overlay,
+        QueryFilter::default(),
+    ))
+    .await?;
+    let (src_uris, dst_uris) = endpoint_lists(uris);
+    let ends = QueryFilter {
+        src_uris,
+        dst_uris,
+        ..QueryFilter::default()
+    };
+    a.endpoint_scan = Box::pin(engine_edge_scan(engine, who, ctx, overlay, ends)).await?;
     Ok((a, resp.pack.replay.level))
 }
 

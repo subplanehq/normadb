@@ -315,6 +315,11 @@
           "type": "string",
           "description": "The committing principal (source.producer for pre-format-3 rows); present with include_created_by."
         },
+        "created_tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The commit that created the version; present with include_created_tx."
+        },
         "reviews": {
           "type": "array",
           "items": {
@@ -939,6 +944,11 @@
         "created_by": {
           "type": "string",
           "description": "The committing principal (source.producer for pre-format-3 rows); present with include_created_by."
+        },
+        "created_tx": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The commit that created the version; present with include_created_tx."
         },
         "reviews": {
           "type": "array",

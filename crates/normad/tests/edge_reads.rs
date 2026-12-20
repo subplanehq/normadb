@@ -1,4 +1,5 @@
-//! HTTP reads over edges: traverse attrs opt-in and endpoint URI filters.
+//! HTTP reads over edges: traverse attrs and source opt-ins, `created_tx`,
+//! and endpoint URI filters.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -148,6 +149,128 @@ async fn edge_scans_filter_by_src_and_dst_uri() {
     }
     let q = json!({"query": {"text": "wages"}, "as_of": "2024-03-01",
                    "filter": {"src_uri": TS1}});
+    let r = reader.post("/v1/db/law/query", &q).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn traverse_source_is_opt_in_and_entries_carry_created_tx() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let reader = anon.as_("reader-token");
+    let (_, _, e3, _) = seed(&anon).await;
+    let scan = json!({
+        "target": "edges", "as_of": "2024-03-01", "lifecycle": ["proposed", "verified"],
+        "filter": {"src_uri": TS1}
+    });
+    let row = reader.post("/v1/db/law/scan", &scan).await.ok(200);
+    let edge = &row["edges"][0]["edge"];
+    assert_eq!(edge["edge_id"], e3);
+    let base = json!({
+        "as_of": "2024-03-01", "lifecycle": ["proposed", "verified"],
+        "node": TS1, "direction": "out", "edge_kinds": ["special_rule_of"]
+    });
+    let plain = reader.post("/v1/db/law/traverse", &base).await.ok(200);
+    let entry = &plain["entries"][0];
+    assert_eq!(entry["created_tx"], edge["created_tx"], "{plain}");
+    assert!(entry["created_tx"].as_u64().is_some_and(|t| t > 0));
+    assert!(entry.get("source").is_none(), "source is opt-in: {plain}");
+    let mut off = base.clone();
+    off["include_source"] = json!(false);
+    assert_eq!(
+        reader.post("/v1/db/law/traverse", &off).await.ok(200),
+        plain
+    );
+    let mut on = base;
+    on["include_source"] = json!(true);
+    let with = reader.post("/v1/db/law/traverse", &on).await.ok(200);
+    assert_eq!(with["entries"][0]["source"], edge["source"]);
+    assert_eq!(
+        with["entries"][0]["source"]["uri"],
+        "https://example.org/edges/interprets"
+    );
+    assert!(with["entries"][0].get("attrs").is_none());
+    assert_eq!(with["node"], plain["node"]);
+    assert_eq!(with["next_cursor"], plain["next_cursor"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_scans_filter_by_uri_lists() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let reader = anon.as_("reader-token");
+    let (e1, e2, e3, e4) = seed(&anon).await;
+    let sorted = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        v
+    };
+    let body = |filter: Value| {
+        json!({
+            "target": "edges", "mode": "timeline", "as_of": "2024-03-01",
+            "lifecycle": ["proposed", "verified"], "count": true, "filter": filter
+        })
+    };
+    for (filter, want) in [
+        (json!({"src_uris": [TS1, TS3]}), sorted(vec![e2, e3, e4])),
+        (json!({"dst_uris": [TS1, TS2]}), sorted(vec![e1, e2, e4])),
+        (
+            json!({"src_uris": [TS2, TS3], "dst_uris": [TS1]}),
+            sorted(vec![e1, e4]),
+        ),
+        (
+            json!({"src_uri": TS3, "dst_uris": [TS1, TS2]}),
+            sorted(vec![e2, e4]),
+        ),
+        (json!({"src_uris": [TS1, "/no/such/node"]}), vec![e3]),
+        (json!({"src_uris": ["/no/such/node"]}), vec![]),
+    ] {
+        let r = reader
+            .post("/v1/db/law/scan", &body(filter.clone()))
+            .await
+            .ok(200);
+        assert_eq!(edge_ids(&r), want, "{filter}");
+        assert_eq!(r["total_count"], want.len(), "{filter}");
+    }
+    let one = reader
+        .post("/v1/db/law/scan", &body(json!({"src_uri": TS1})))
+        .await
+        .ok(200);
+    let list = reader
+        .post("/v1/db/law/scan", &body(json!({"src_uris": [TS1]})))
+        .await
+        .ok(200);
+    assert_eq!(one["edges"], list["edges"]);
+
+    let at_max: Vec<String> = (0..100).map(|i| format!("/no/such/{i}")).collect();
+    let r = reader
+        .post("/v1/db/law/scan", &body(json!({"src_uris": at_max})))
+        .await
+        .ok(200);
+    assert_eq!(r["total_count"], 0);
+    let too_many: Vec<String> = (0..101).map(|i| format!("/no/such/{i}")).collect();
+    for filter in [
+        json!({"src_uris": too_many}),
+        json!({"dst_uris": too_many}),
+        json!({"src_uri": TS1, "src_uris": [TS2]}),
+        json!({"dst_uri": TS1, "dst_uris": [TS2]}),
+    ] {
+        let r = reader.post("/v1/db/law/scan", &body(filter.clone())).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (400, "invalid_request"),
+            "{filter}"
+        );
+    }
+    for (target, filter) in [
+        ("versions", json!({"src_uris": [TS1]})),
+        ("mentions", json!({"dst_uris": [TS1]})),
+    ] {
+        let bad = json!({"target": target, "as_of": "2024-03-01", "filter": filter});
+        let r = reader.post("/v1/db/law/scan", &bad).await;
+        assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+    }
+    let q = json!({"query": {"text": "wages"}, "as_of": "2024-03-01",
+                   "filter": {"dst_uris": [TS1]}});
     let r = reader.post("/v1/db/law/query", &q).await;
     assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
 }

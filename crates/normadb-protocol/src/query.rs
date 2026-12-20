@@ -43,9 +43,17 @@ pub struct QueryFilter {
     /// Edge scans only: exact source node URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src_uri: Option<String>,
+    /// Edge scans only: source node URIs, any of which matches (at most
+    /// 100; not with `src_uri`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub src_uris: Vec<String>,
     /// Edge scans only: exact destination node URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_uri: Option<String>,
+    /// Edge scans only: destination node URIs, any of which matches (at
+    /// most 100; not with `dst_uri`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_uris: Vec<String>,
     /// Flags to exclude.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_flags: Vec<String>,

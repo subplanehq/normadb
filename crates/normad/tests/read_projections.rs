@@ -122,7 +122,7 @@ fn node(uri: &str, attrs: &Value) -> Value {
     json!({"uri": uri, "kind": "statute_section", "scope": "us/ny", "attrs": attrs})
 }
 
-async fn seeded() -> (normad::RunningServer, Client, u64) {
+async fn seeded() -> (normad::RunningServer, Client, u64, u64) {
     let server = start(static_config(standard_tokens())).await;
     let anon = Client::new(server.addr(), None);
     create_legal(&anon, "law", None).await;
@@ -155,6 +155,7 @@ async fn seeded() -> (normad::RunningServer, Client, u64) {
     )
     .await;
     let vid = st["assigned"]["versions"]["v1"].as_u64().unwrap();
+    let created = st["tx"].as_u64().unwrap();
     anon.as_("bob-token")
         .post(
             "/v1/db/law/reviews",
@@ -177,7 +178,7 @@ async fn seeded() -> (normad::RunningServer, Client, u64) {
         )
         .await
         .ok(200);
-    (server, anon.as_("reader-token"), vid)
+    (server, anon.as_("reader-token"), vid, created)
 }
 
 fn maybe_present(v: &Value, key: &str) -> bool {
@@ -186,7 +187,7 @@ fn maybe_present(v: &Value, key: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn projections_are_opt_in_and_default_responses_are_unchanged() {
-    let (server, reader, _) = seeded().await;
+    let (server, reader, _, _) = seeded().await;
     let sc = Schemas::load();
     for ep in Endpoint::ALL {
         let default = ep.request(json!({}));
@@ -194,7 +195,7 @@ async fn projections_are_opt_in_and_default_responses_are_unchanged() {
         sc.check_ptr("query-request", ep.request_ptr(), &default);
         ep.check_response(&sc, &r);
         for v in ep.versions(&r) {
-            for key in ["attrs", "facets", "created_by", "reviews"] {
+            for key in ["attrs", "facets", "created_by", "created_tx", "reviews"] {
                 assert!(!maybe_present(&v, key), "{ep:?} default leaked {key}: {v}");
             }
         }
@@ -202,7 +203,8 @@ async fn projections_are_opt_in_and_default_responses_are_unchanged() {
             "include_attrs": false,
             "include_facets": false,
             "include_reviews": false,
-            "include_created_by": false
+            "include_created_by": false,
+            "include_created_tx": false
         }));
         let off = reader.post(ep.path(), &explicitly_off).await;
         let off = off.ok(200);
@@ -221,9 +223,9 @@ async fn projections_are_opt_in_and_default_responses_are_unchanged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_projection_flag_projects_on_each_endpoint() {
-    let (server, reader, vid) = seeded().await;
+    let (server, reader, vid, created) = seeded().await;
     let sc = Schemas::load();
-    let all_keys = ["attrs", "facets", "created_by", "reviews"];
+    let all_keys = ["attrs", "facets", "created_by", "created_tx", "reviews"];
     let cases = [
         (
             "include_attrs",
@@ -239,6 +241,11 @@ async fn each_projection_flag_projects_on_each_endpoint() {
             "include_created_by",
             "created_by",
             json!({"created_by": "alice"}),
+        ),
+        (
+            "include_created_tx",
+            "created_tx",
+            json!({ "created_tx": created }),
         ),
     ];
     for ep in Endpoint::ALL {
@@ -270,7 +277,7 @@ async fn each_projection_flag_projects_on_each_endpoint() {
         let versions = ep.versions(&r);
         assert!(!versions.is_empty(), "{ep:?} include_reviews");
         for v in &versions {
-            for other in ["attrs", "facets", "created_by"] {
+            for other in ["attrs", "facets", "created_by", "created_tx"] {
                 assert!(
                     !maybe_present(v, other),
                     "{ep:?} include_reviews unexpectedly has {other}: {v}"
@@ -302,7 +309,8 @@ async fn each_projection_flag_projects_on_each_endpoint() {
             "include_attrs": true,
             "include_facets": true,
             "include_reviews": true,
-            "include_created_by": true
+            "include_created_by": true,
+            "include_created_tx": true
         }));
         sc.check_ptr("query-request", ep.request_ptr(), &body);
         let r = reader.post(ep.path(), &body).await.ok(200);
@@ -321,13 +329,14 @@ async fn each_projection_flag_projects_on_each_endpoint() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_rejects_version_projections_for_other_targets() {
-    let (server, reader, _) = seeded().await;
+    let (server, reader, _, _) = seeded().await;
     for target in ["edges", "mentions"] {
         for flag in [
             "include_attrs",
             "include_facets",
             "include_reviews",
             "include_created_by",
+            "include_created_tx",
         ] {
             let body = json!({
                 "as_of": "2024-05-01",
@@ -348,12 +357,13 @@ async fn scan_rejects_version_projections_for_other_targets() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn projected_query_replays_to_the_same_pack() {
-    let (server, reader, _) = seeded().await;
+    let (server, reader, _, _) = seeded().await;
     let body = Endpoint::Query.request(json!({
         "include_attrs": true,
         "include_facets": true,
         "include_reviews": true,
-        "include_created_by": true
+        "include_created_by": true,
+        "include_created_tx": true
     }));
     let pack = reader.post("/v1/db/law/query", &body).await.ok(200);
     let replay = reader

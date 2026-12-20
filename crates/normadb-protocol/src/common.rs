@@ -358,6 +358,12 @@ macro_rules! projection_builders {
                 self.projection.include_created_by = on;
                 self
             }
+            /// Sets `include_created_tx`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_created_tx(mut self, on: bool) -> Self {
+                self.projection.include_created_tx = on;
+                self
+            }
         }
     };
 }

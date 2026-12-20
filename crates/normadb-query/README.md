@@ -7,14 +7,15 @@ mandatory closure and evidence packing, over a pinned manifest.
 
 - `QueryEngine`: serves reads of one database: `query`, `lookup`, `text`,
   `traverse`, `scan` and `replay`. `scan.rs` lists versions;
-  `scan_items.rs` lists edges and mentions (`target`).
+  `scan_items.rs` lists edges and mentions (`target`), with request checks
+  and row filters (including endpoint URI lists) in `scan_items/filter.rs`.
 - `ReadContext`: the pinned `(tx, as_of, assertion_cutoff, acl_labels,
   lifecycle)`.
 - `LoadedCommit`: a manifest loaded with its sidecars.
 - `result_sha256`, `encode_token`, `decode_token`: result hashing and replay
   tokens.
 - `projection.rs`: opt-in version metadata (`attrs`, `facets`, `created_by`,
-  `reviews`) for query, lookup and scan responses.
+  `created_tx`, `reviews`) for query, lookup and scan responses.
 - `stage1.rs` to `stage5.rs`: the five stages.
 
 ## Tests
@@ -22,7 +23,8 @@ mandatory closure and evidence packing, over a pinned manifest.
 `tests/legal.rs`, `clinical.rs`, `tritemporal.rs`, `replay.rs`, `reads.rs`,
 `parallel.rs`, `lazy_sidecars.rs`, `lookup_hot_key.rs`, `adoption.rs`,
 `scan_items.rs` (edge and mention scans on the index, range-read and
-reconstructed paths) and `oracle.rs` (path agreement with the conformance
+reconstructed paths), `traverse.rs` (entry provenance and how traverse and
+edge scans treat node visibility) and `oracle.rs` (path agreement with the conformance
 oracle). Golden query hashes are in `conformance/vectors/golden_queries.json`
 and `golden_scans.json`.
 

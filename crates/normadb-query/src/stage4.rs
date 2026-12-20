@@ -97,7 +97,7 @@ async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<
             let row = view.edge_row(e.edge_id).await?;
             let mut evidence = None;
             let mut from_version = None;
-            if let Some(span) = row.as_ref().and_then(|r| r.evidence) {
+            if let Some(span) = row.evidence {
                 if let Some((vr, vs)) = view.find_eligible_version(span.version_id) {
                     let node = view
                         .commit
@@ -315,11 +315,7 @@ async fn excerpt(
         return Ok(("full", Span::new(vref.vid, 0, len), text));
     }
     if mode == ExcerptMode::TargetSpan {
-        if let Some(t) = view
-            .edge_row(last.edge_id)
-            .await?
-            .and_then(|r| r.target_span)
-        {
+        if let Some(t) = view.edge_row(last.edge_id).await?.target_span {
             let end = u64::from(t.byte_start) + u64::from(t.byte_len);
             if t.version_id == vref.vid && end <= u64::from(row.text_len) {
                 let text = view.span_text(vref, t.byte_start, t.byte_len).await?;

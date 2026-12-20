@@ -36,8 +36,8 @@ pub use scan::{
     MentionStateOut, ScanBudget, ScanEdgeOut, ScanEdgeRow, ScanMentionOut, ScanMentionRow,
     ScanMode, ScanOrder, ScanPage, ScanRequest, ScanResponse, ScanRow, ScanTarget, ScanText,
     ScanTextMaxBytes, ScanTextOptions, ScanVersionOut, ScanWindow, ValidFromRange,
-    DEFAULT_SCAN_MAX_BYTES, DEFAULT_SCAN_PAGE, DEFAULT_SCAN_TEXT_BYTES, MAX_SCAN_PAGE,
-    MAX_SCAN_TEXT_BYTES,
+    DEFAULT_SCAN_MAX_BYTES, DEFAULT_SCAN_PAGE, DEFAULT_SCAN_TEXT_BYTES, MAX_SCAN_ENDPOINT_URIS,
+    MAX_SCAN_PAGE, MAX_SCAN_TEXT_BYTES,
 };
 pub use traverse::{
     EdgeStateOut, TraverseEntry, TraverseRequest, TraverseResponse, DEFAULT_TRAVERSE_PAGE,
