@@ -4,7 +4,9 @@
 use crate::build::segment::load_wal_data;
 use crate::build::{SegmentData, SnapshotView};
 use bytes::Bytes;
-use normadb_canonical::{rows_to_batch, CanonicalFormat, ChangeRow, FileWriteMeta, ParquetFormat};
+use normadb_canonical::{
+    batches_to_rows, rows_to_batch, CanonicalFormat, ChangeRow, FileWriteMeta, ParquetFormat,
+};
 use normadb_store::records::to_record_bytes;
 use normadb_store::{is_missing_object, layout, DatabaseStore, Manifest, ViewDocument};
 use normadb_types::{DbId, NormaError, Result, SegmentId, Sha256, Tx};
@@ -381,6 +383,36 @@ pub async fn stored_wal_changes(
     };
     let rows = derive_changes_from_wal(tx, &data, snap, manifest.settings.changelog_uris);
     Ok(Some((manifest, wal_id, rows)))
+}
+
+/// The change rows of commit `tx`: `changes/<tx>.parquet`, or the rows
+/// derived from the commit's WAL entry when that file is missing or does
+/// not parse (see [`stored_wal_changes`]). `Ok(None)` when neither exists.
+///
+/// # Errors
+///
+/// The parse error of the change log when no WAL entry stands in for it,
+/// the errors of [`stored_wal_changes`], and store errors.
+pub async fn read_change_rows(
+    store: &DatabaseStore,
+    tx: Tx,
+    snap: &dyn SnapshotView,
+) -> Result<Option<Vec<ChangeRow>>> {
+    let Some(bytes) = store.client().get_opt(&layout::change_path(tx)).await? else {
+        return Ok(stored_wal_changes(store, tx, snap)
+            .await?
+            .map(|(_, _, rows)| rows));
+    };
+    let parsed = ParquetFormat::new()
+        .scan(&bytes, None, None)
+        .and_then(|batches| batches_to_rows(&batches));
+    match parsed {
+        Ok(rows) => Ok(Some(rows)),
+        Err(e) => match stored_wal_changes(store, tx, snap).await? {
+            Some((_, _, rows)) => Ok(Some(rows)),
+            None => Err(e.into()),
+        },
+    }
 }
 
 /// Encodes change rows as the bytes of `changes/<tx>.parquet`.

@@ -32,7 +32,7 @@ mod wal_commit;
 pub(crate) use crate::build::snapshot::target_type_name;
 
 pub use crate::commit::changelog::{
-    derive_changes_from_wal, encode_change_rows, stored_wal_changes,
+    derive_changes_from_wal, encode_change_rows, read_change_rows, stored_wal_changes,
 };
 pub use crate::commit::committer::{
     estimate_ids, pin_holds, CommitOutcome, Committer, IdCountRequest, StageOptions,
