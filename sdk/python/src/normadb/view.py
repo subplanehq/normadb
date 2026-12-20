@@ -137,6 +137,8 @@ class ReadView(Surface[M]):
         include_reviews: bool = False,
         include_created_by: bool = False,
         include_created_tx: bool = False,
+        include_committed_at: bool = False,
+        include_batch_id: bool = False,
         tx: Optional[int] = UNSET,
         as_of: Optional[DayLike] = UNSET,
         assertion_cutoff: Optional[DayLike] = UNSET,
@@ -158,7 +160,8 @@ class ReadView(Surface[M]):
                           max_tokens=max_tokens, max_bytes=max_bytes, lang=lang, retrieval=retrieval,
                           closure=closure, budget=budget, explain=explain, include_attrs=include_attrs,
                           include_facets=include_facets, include_reviews=include_reviews,
-                          include_created_by=include_created_by, include_created_tx=include_created_tx)
+                          include_created_by=include_created_by, include_created_tx=include_created_tx,
+                          include_committed_at=include_committed_at, include_batch_id=include_batch_id)
         resp = yield from fetch(self._read("query", body))
         return EvidencePack.from_dict(resp.body(), request=body)
 
@@ -175,6 +178,8 @@ class ReadView(Surface[M]):
         include_reviews: bool = False,
         include_created_by: bool = False,
         include_created_tx: bool = False,
+        include_committed_at: bool = False,
+        include_batch_id: bool = False,
         tx: Optional[int] = UNSET,
         as_of: Optional[DayLike] = UNSET,
         assertion_cutoff: Optional[DayLike] = UNSET,
@@ -187,7 +192,8 @@ class ReadView(Surface[M]):
         body = lookup_body(ctx, [uri], variants=variants, history=history, include_text=include_text,
                            include_attrs=include_attrs, include_facets=include_facets,
                            include_reviews=include_reviews, include_created_by=include_created_by,
-                         include_created_tx=include_created_tx)
+                         include_created_tx=include_created_tx, include_committed_at=include_committed_at,
+                         include_batch_id=include_batch_id)
         resp = yield from fetch(self._read("lookup", body))
         results = LookupResult.from_dict(resp.body()).results
         return results[0] if results else None
@@ -206,6 +212,8 @@ class ReadView(Surface[M]):
         include_reviews: bool = False,
         include_created_by: bool = False,
         include_created_tx: bool = False,
+        include_committed_at: bool = False,
+        include_batch_id: bool = False,
         tx: Optional[int] = UNSET,
         as_of: Optional[DayLike] = UNSET,
         assertion_cutoff: Optional[DayLike] = UNSET,
@@ -220,7 +228,8 @@ class ReadView(Surface[M]):
         body = lookup_body(ctx, uris, node_ids=node_ids, variants=variants, history=history,
                            include_text=include_text, include_attrs=include_attrs, include_facets=include_facets,
                            include_reviews=include_reviews, include_created_by=include_created_by,
-                         include_created_tx=include_created_tx)
+                         include_created_tx=include_created_tx, include_committed_at=include_committed_at,
+                         include_batch_id=include_batch_id)
         resp = yield from fetch(self._read("lookup", body))
         return LookupResult.from_dict(resp.body())
 
@@ -254,6 +263,10 @@ class ReadView(Surface[M]):
         cursor: Optional[str] = None,
         include_attrs: bool = False,
         include_source: bool = False,
+        include_reviews: bool = False,
+        include_created_by: bool = False,
+        include_committed_at: bool = False,
+        include_batch_id: bool = False,
         tx: Optional[int] = UNSET,
         as_of: Optional[DayLike] = UNSET,
         assertion_cutoff: Optional[DayLike] = UNSET,
@@ -264,10 +277,14 @@ class ReadView(Surface[M]):
         """``POST /traverse``: one hop of edges of ``kinds`` (all when
         omitted) ``in`` to or ``out`` of node ``uri``. Every entry carries
         the edge's ``created_tx``; ``include_attrs`` and ``include_source``
-        add its attrs and its source."""
+        add its attrs and its source, and ``include_reviews``,
+        ``include_created_by``, ``include_committed_at`` and
+        ``include_batch_id`` its :class:`EdgeDetails` fields."""
         ctx = self._ctx_for(tx, as_of, assertion_cutoff, min_tier, lifecycle, labels)
         body = traverse_body(ctx, uri, direction=direction, kinds=kinds, limit=limit, cursor=cursor,
-                             include_attrs=include_attrs, include_source=include_source)
+                             include_attrs=include_attrs, include_source=include_source,
+                             include_reviews=include_reviews, include_created_by=include_created_by,
+                             include_committed_at=include_committed_at, include_batch_id=include_batch_id)
         resp = yield from fetch(self._read("traverse", body))
         return TraverseResult.from_dict(resp.body())
 
@@ -292,6 +309,8 @@ class ReadView(Surface[M]):
         include_reviews: bool = False,
         include_created_by: bool = False,
         include_created_tx: bool = False,
+        include_committed_at: bool = False,
+        include_batch_id: bool = False,
         tx: Optional[int] = UNSET,
         as_of: Optional[DayLike] = UNSET,
         assertion_cutoff: Optional[DayLike] = UNSET,
@@ -310,16 +329,28 @@ class ReadView(Surface[M]):
                          cursor=cursor, count=count, text_max_bytes=text_max_bytes, max_bytes=max_bytes,
                          include_attrs=include_attrs, include_facets=include_facets,
                          include_reviews=include_reviews, include_created_by=include_created_by,
-                         include_created_tx=include_created_tx)
+                         include_created_tx=include_created_tx, include_committed_at=include_committed_at,
+                         include_batch_id=include_batch_id)
         return Pages(self._read("scan", body), _scan_page, _scan_rows, _scan_next)
 
     @paged
-    def changes(self, *, from_tx: int = 0, to_tx: Optional[int] = UNSET, limit: int = 100) -> Pages[ChangesResult, Change]:
+    def changes(
+        self,
+        *,
+        from_tx: int = 0,
+        to_tx: Optional[int] = UNSET,
+        limit: int = 100,
+        include_created_by: bool = False,
+    ) -> Pages[ChangesResult, Change]:
         """``GET /changes`` as a lazy iterator of change-log rows of the
         commits after ``from_tx`` up to ``to_tx`` (the view's ``tx``, else
-        the head when the iteration starts)."""
+        the head when the iteration starts). ``include_created_by`` adds
+        each row's ``created_by``."""
         end = self._ctx.tx if to_tx is UNSET else to_tx
-        req = Request("GET", self._path("changes"), params={"from_tx": from_tx, "limit": limit}, retry="idempotent")
+        params: dict[str, Any] = {"from_tx": from_tx, "limit": limit}
+        if include_created_by:
+            params["include_created_by"] = "true"
+        req = Request("GET", self._path("changes"), params=params, retry="idempotent")
         return Pages(req, _changes_page, lambda pg: _changes_rows(pg, end), lambda r, pg: _changes_next(r, pg, end))
 
     @endpoint

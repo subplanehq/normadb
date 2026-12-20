@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
+from typing import Any
 
 from _support import BIG_ID, TOKEN, Reply, ServerTestCase, context, evidence_pack, node, version
 
@@ -23,6 +25,70 @@ from normadb import (
     TransportResponse,
     UnavailableError,
 )
+
+
+class ReadMetadata(ServerTestCase):
+    def test_edge_reads_send_and_parse_the_edge_metadata(self) -> None:
+        review = {"review_id": BIG_ID, "principal": "bob", "principal_class": "human", "verdict": "approve",
+                  "tier": None, "note": None, "tx": BIG_ID, "committed_at": 1_700_000_000_000_001}
+        meta = {"reviews": [review], "created_by": "alice", "committed_at": 1_700_000_000_000_000,
+                "batch_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}
+        entry = {"edge_id": BIG_ID, "kind": "interprets", "severity": 0, "far": node("/us/ny/ca/1", 9),
+                 "state": {"lifecycle": "verified"}, "evidence": None, "created_tx": BIG_ID, **meta}
+        self.server.route(
+            "POST", "/v1/db/ny-law/traverse", {"context": context(), "node": node(), "entries": [entry], "next_cursor": None}
+        )
+        flags = dict(include_reviews=True, include_created_by=True, include_committed_at=True, include_batch_id=True)
+        res = self.db.traverse("/us/ny/lab/s201", direction="out", **flags)
+        sent = self.last().json
+        for key in flags:
+            self.assertIs(sent[key], True)
+        e = res.entries[0]
+        self.assertEqual((e.created_by, e.committed_at, e.batch_id), ("alice", 1_700_000_000_000_000, meta["batch_id"]))
+        assert e.reviews is not None
+        self.assertEqual((e.reviews[0].principal, e.reviews[0].committed_at), ("bob", 1_700_000_000_000_001))
+        self.db.traverse("/us/ny/lab/s201", direction="out")
+        for key in flags:
+            self.assertNotIn(key, self.last().json)
+
+        edge = {"edge_id": BIG_ID, "kind": "interprets", "src_node": 1, "dst_node": 2, "dst_mention": None,
+                "severity": 0, "evidence": None, "target_span": None, "attrs": {"k": "v"},
+                "source": {"uri": "u", "producer": "p"}, "created_tx": BIG_ID, "state": {"lifecycle": "verified"},
+                **meta}
+        page = {"normadb": "0.1", "context": context(), "request_sha256": "cc" * 32,
+                "replay": {"level": "exact", "token": "t"}, "mode": "in_force", "order": "valid_from_asc",
+                "target": "edges", "rows": [], "edges": [{"edge": edge, "src": node(), "dst": None}],
+                "total_count": None, "next_cursor": None, "budget": {"max_bytes": 1, "used_bytes": 1},
+                "result_sha256": "dd" * 32}
+        self.server.route("POST", "/v1/db/ny-law/scan", page)
+        rows = list(self.db.scan(target="edges", include_attrs=True, **flags))
+        sent = self.last().json
+        for key in ("include_attrs", *flags):
+            self.assertIs(sent[key], True)
+        row = rows[0]
+        assert isinstance(row, normadb.ScanEdgeRow)
+        self.assertEqual((row.edge.created_by, row.edge.batch_id), ("alice", meta["batch_id"]))
+        self.assertEqual(row.edge.attrs, {"k": "v"})
+
+    def test_changes_ask_for_created_by_only_when_set(self) -> None:
+        def reply(r: Any, _m: Any) -> dict[str, Any]:
+            row = {"tx": 1, "seq": 0, "op": "add", "entity": "version", "id": 5, "batch_id": "b", "cause": "request"}
+            if r.query.get("include_created_by") == ["true"]:
+                row["created_by"] = "alice"
+            return {"changes": [row], "next_from_tx": 1, "head_tx": 1}
+
+        self.server.route("GET", "/v1/db/ny-law/changes", reply)
+        self.assertEqual([c.created_by for c in self.db.changes()], [None])
+        self.assertNotIn("include_created_by", self.last().query)
+        self.assertEqual([c.created_by for c in self.db.changes(include_created_by=True)], ["alice"])
+
+    def test_batch_ids_of_keyed_writes_match_the_shared_vectors(self) -> None:
+        path = Path(__file__).resolve().parents[3] / "conformance" / "http-contract" / "batch-ids.json"
+        vectors = json.loads(path.read_text())
+        for c in vectors["idempotency"]:
+            self.assertEqual(normadb.idempotency_batch_id(c["principal"], c["key"]), c["batch_id"], c)
+        for c in vectors["sync"]:
+            self.assertEqual(normadb.sync_batch_id(c["key"]), c["batch_id"], c)
 
 
 class ClientBasics(ServerTestCase):
@@ -377,9 +443,9 @@ class ReadEndpoints(ServerTestCase):
         for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by", "include_created_tx"):
             self.assertNotIn(key, self.last().json)
         with self.assertRaises(InvalidRequestError):
-            self.db.scan(target="edges", include_attrs=True)
+            self.db.scan(target="edges", include_facets=True)
         with self.assertRaises(InvalidRequestError):
-            self.db.scan(target="edges", include_created_tx=True)
+            self.db.scan(target="mentions", include_batch_id=True)
 
     def test_lookup_requires_target(self) -> None:
         with self.assertRaises(InvalidRequestError):

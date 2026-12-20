@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ._parse import JsonDict, _d, _l, _opt, _str_map
-from .projection import VersionDetails, version_details
+from .projection import EdgeDetails, VersionDetails, edge_details, version_details
 
 __all__ = [
     "PackEcho",
@@ -392,8 +392,9 @@ class EdgeState:
 
 
 @dataclass
-class TraverseEntry:
-    """One traversable entry."""
+class TraverseEntry(EdgeDetails):
+    """One traversable entry; the :class:`EdgeDetails` fields are set by the
+    matching ``include_*`` flags."""
 
     edge_id: int = 0
     kind: str = ""
@@ -417,6 +418,7 @@ class TraverseEntry:
             created_tx=d.get("created_tx", 0),
             attrs=_str_map(d["attrs"]) if "attrs" in d else None,
             source=_opt(Source, d.get("source")),
+            **edge_details(d),
         )
 
 
@@ -505,7 +507,10 @@ class ScanRow:
 
 
 @dataclass
-class ScanEdge:
+class ScanEdge(EdgeDetails):
+    """An edge of an edge scan. ``attrs`` and ``created_tx`` are always
+    present; the :class:`EdgeDetails` fields follow the ``include_*`` flags."""
+
     edge_id: int = 0
     kind: str = ""
     src_node: int = 0
@@ -534,6 +539,7 @@ class ScanEdge:
             source=Source.from_dict(_d(d.get("source"))),
             created_tx=d.get("created_tx", 0),
             state=EdgeState.from_dict(_d(d.get("state"))),
+            **edge_details(d),
         )
 
 
@@ -684,7 +690,9 @@ class HeadInfo:
 
 @dataclass
 class Change:
-    """A change-log row."""
+    """A change-log row. ``created_by`` is set with ``include_created_by``:
+    the author of the version, edge or mention an ``add`` creates, or the
+    reviewer of a ``review``; ``None`` where no principal is recorded."""
 
     tx: int = 0
     seq: int = 0
@@ -694,6 +702,7 @@ class Change:
     uri: Optional[str] = None
     batch_id: str = ""
     cause: str = ""
+    created_by: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: JsonDict) -> "Change":
@@ -706,6 +715,7 @@ class Change:
             uri=d.get("uri"),
             batch_id=d.get("batch_id", ""),
             cause=d.get("cause", ""),
+            created_by=d.get("created_by"),
         )
 
 

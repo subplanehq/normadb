@@ -393,7 +393,8 @@ class Scans(ServerTestCase):
             {"target": "edges", "order": "valid_from_desc"},
             {"target": "edges", "mode": "timeline", "include_superseded": True},
             {"target": "edges", "text_max_bytes": 4},
-            {"target": "edges", "include_attrs": True},
+            {"target": "edges", "include_facets": True},
+            {"target": "mentions", "include_reviews": True},
             {"target": "mentions", "mode": "timeline"},
             {"target": "mentions", "valid_from": {"gte": "2020-01-01"}},
         ]

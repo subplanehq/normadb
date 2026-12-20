@@ -160,7 +160,12 @@ from .pin import (
     PinSession,
     PinnedSnapshot,
 )
+from .batch_ids import (
+    idempotency_batch_id,
+    sync_batch_id,
+)
 from .projection import (
+    EdgeDetails,
     VersionDetails,
     VersionReview,
 )
@@ -294,6 +299,9 @@ __all__ = [
     "PinSession",
     "PinnedSnapshot",
     "VersionDetails",
+    "EdgeDetails",
+    "idempotency_batch_id",
+    "sync_batch_id",
     "VersionReview",
     "Transport",
     "AsyncTransport",

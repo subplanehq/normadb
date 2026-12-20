@@ -730,6 +730,16 @@ class LiveNormadTests(unittest.TestCase):
         replay = db.mutate(seed, idempotency_key="sor-seed")
         self.assertTrue(replay.idempotent_replay)
         self.assertEqual(replay.tx, out.tx)
+        seed_batch = normadb.idempotency_batch_id("alice", "sor-seed")
+        keyed = [r for r in db.scan(lifecycle=ANY_LIFE, include_batch_id=True, include_committed_at=True)
+                 if isinstance(r, normadb.ScanRow) and r.version.batch_id == seed_batch]
+        self.assertEqual([r.version.version_id for r in keyed], [v1])
+        self.assertIsInstance(keyed[0].version.committed_at, int)
+        edges = [r for r in db.scan(target="edges", lifecycle=ANY_LIFE, include_batch_id=True, include_created_by=True)
+                 if isinstance(r, normadb.ScanEdgeRow)]
+        self.assertEqual([(r.edge_id, r.edge.batch_id, r.edge.created_by) for r in edges], [(e1, seed_batch, "alice")])
+        adds = [c for c in db.changes(include_created_by=True) if c.batch_id == seed_batch and c.op == "add"]
+        self.assertIn(("version", v1, "alice"), [(c.entity, c.id, c.created_by) for c in adds])
         near = db.query(vector=unit_vector(301, 1024), as_of="2024-06-01", lifecycle=ANY_LIFE)
         self.assertEqual(near.items[0].version.version_id, v1)
 

@@ -117,13 +117,23 @@ safe by type to hand to an agent tool.
   `filter={"src_uri": ..., "dst_uri": ...}` equality filters or
   `filter={"src_uris": [...], "dst_uris": [...]}` lists of up to 100 URIs
   (any URI of a list matches; source and destination filters intersect).
-- **Projections.** `query`, `get`, `lookup` and version `scan` accept opt-in
-  `include_attrs`, `include_facets`, `include_reviews`, `include_created_by`
-  and `include_created_tx`; versions then carry `attrs`, pack-derived
-  `facets`, canonical `reviews`, `created_by` (the committing principal) and
-  `created_tx` (the commit that created them). `traverse(uri, *, direction,
-  kinds, include_attrs, include_source)` adds each edge's `attrs` and
-  `source`; every entry carries the edge's `created_tx`.
+- **Projections.** `query`, `get`, `lookup` and `scan` accept opt-in
+  `include_attrs`, `include_facets`, `include_reviews`, `include_created_by`,
+  `include_created_tx`, `include_committed_at` and `include_batch_id`;
+  versions then carry `attrs`, pack-derived `facets`, canonical `reviews`,
+  `created_by` (the committing principal), `created_tx` (the commit that
+  created them), `committed_at` (that commit's time in microseconds; each
+  review gets its own) and `batch_id` (the creating batch). Edge scans take
+  the same flags except `include_facets` (`attrs` and `created_tx` are always
+  there), and mention scans take none. `traverse(uri, *, direction, kinds,
+  include_attrs, include_source, include_reviews, include_created_by,
+  include_committed_at, include_batch_id)` adds the same edge metadata; every
+  entry carries the edge's `created_tx`. `changes(include_created_by=True)`
+  names who wrote each change where the log records it.
+- **Batch IDs.** `idempotency_batch_id(principal, key)` and
+  `sync_batch_id(key)` return the `batch_id` the server commits a keyed
+  write or sync under, so `include_batch_id` or `changes()` can find what a
+  key wrote.
 - **EvidencePack.** The pack keeps the exact request it answers, so
   `pack.audit_record()` takes no arguments and `db.replay(record).match`
   tells whether a replay is byte-identical. `pack.has_warnings`,
