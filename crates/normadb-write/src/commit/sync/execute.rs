@@ -60,12 +60,15 @@ pub async fn execute_sync_wal(
         return Box::pin(dry_run(committer, req, identity, batch_id)).await;
     }
     let digest = digest_of(req, identity)?;
-    if req.idempotency_key.is_some() && Box::pin(already_committed(committer, &batch_id)).await? {
+    let replay = |batch_id: BatchId| async move {
         let meta = BatchMetadata::new(batch_id, identity.principal.clone());
         let mut op = GroupOp::new(StagedBatch::new(meta), identity.clone());
         op.request_digest = digest;
         let o = Box::pin(group.submit(op)).await?;
-        return Ok(SyncOutcome::committed(o, SyncCounts::default()));
+        Ok(SyncOutcome::committed(o, SyncCounts::default()))
+    };
+    if keyed_commit_exists(committer, req, &batch_id).await? {
+        return Box::pin(replay(batch_id)).await;
     }
     let mut last = None;
     for _ in 0..MAX_WAL_ATTEMPTS {
@@ -73,6 +76,10 @@ pub async fn execute_sync_wal(
         check_pinned_head(head.manifest.tx, req.expected_head_tx, committer.epoch_tx())?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
+            if keyed_commit_exists(committer, req, &batch_id).await? {
+                drop(head);
+                return Box::pin(replay(batch_id)).await;
+            }
             return Ok(SyncOutcome::unchanged(&head, plan.counts));
         }
         let pinned = req.expected_head_tx.unwrap_or(head.manifest.tx);
@@ -143,15 +150,18 @@ where
         expected_head_tx: None,
         request_digest: digest,
     };
-    if req.idempotency_key.is_some() && Box::pin(already_committed(committer, &batch_id)).await? {
+    let replay = |batch_id: BatchId| async move {
         let batch = StagedBatch::new(BatchMetadata::new(batch_id, identity.principal.clone()));
         let o = Box::pin(committer.stage_build_and_commit_with(&batch, identity, base)).await?;
-        return Ok(SyncOutcome::bulk(
+        Ok(SyncOutcome::bulk(
             o,
             SyncCounts::default(),
             Vec::new(),
             true,
-        ));
+        ))
+    };
+    if keyed_commit_exists(committer, req, &batch_id).await? {
+        return Box::pin(replay(batch_id)).await;
     }
     let mut last = None;
     for attempt in 0..MAX_BUILD_ATTEMPTS {
@@ -159,6 +169,10 @@ where
         check_pinned_head(head.manifest.tx, req.expected_head_tx, committer.epoch_tx())?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
+            if keyed_commit_exists(committer, req, &batch_id).await? {
+                drop(head);
+                return Box::pin(replay(batch_id)).await;
+            }
             return Ok(SyncOutcome::unchanged(&head, plan.counts));
         }
         let opts = base.with_expected_head_tx(req.expected_head_tx.unwrap_or(head.manifest.tx));
@@ -259,6 +273,20 @@ async fn head_of(committer: &Committer) -> Result<Head> {
         pack,
         snap,
     })
+}
+
+/// Whether a keyed `req` already committed under `batch_id`. Checked
+/// before planning and again when a plan is empty, because a concurrent
+/// request with the same key may commit in between and leave nothing to do.
+async fn keyed_commit_exists(
+    committer: &Committer,
+    req: &SyncRequest,
+    batch_id: &BatchId,
+) -> Result<bool> {
+    if req.idempotency_key.is_none() {
+        return Ok(false);
+    }
+    Box::pin(already_committed(committer, batch_id)).await
 }
 
 async fn already_committed(committer: &Committer, batch_id: &BatchId) -> Result<bool> {

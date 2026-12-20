@@ -1141,3 +1141,80 @@ async fn a_pinned_bulk_sync_survives_its_own_id_reservation() {
     );
     assert!(env.snap().await.resolve_uri("/s/2").is_some());
 }
+
+#[tokio::test]
+async fn resyncing_an_item_ranked_below_the_current_version_commits_nothing() {
+    for earlier in [json!({"asserted_at": "2001-01-01"}), json!({})] {
+        let env = Env::new().await;
+        let proposed = |extra: Value| merged(json!({"lifecycle": "proposed"}), extra);
+        env.ok(&req(json!({"items": [item(
+            "/s/1",
+            "Current.",
+            proposed(json!({"asserted_at": "2005-01-01"}))
+        )]})))
+        .await;
+        let r = req(json!({"items": [item("/s/1", "Earlier.", proposed(earlier.clone()))]}));
+        let first = env.ok(&r).await;
+        assert_eq!(
+            first.counts.versions_added, 1,
+            "{earlier}: {:?}",
+            first.counts
+        );
+        let tx = env.head_tx().await;
+        for _ in 0..2 {
+            let again = env.ok(&r).await;
+            assert_eq!(
+                again.counts.versions_added, 0,
+                "{earlier}: {:?}",
+                again.counts
+            );
+            assert_eq!(again.counts.versions_unchanged, 1, "{earlier}");
+        }
+        assert_eq!(
+            env.head_tx().await,
+            tx,
+            "{earlier}: a repeated sync commits nothing"
+        );
+        assert_eq!(versions(&*env.snap().await, "/s/1").len(), 2, "{earlier}");
+    }
+}
+
+#[tokio::test]
+async fn a_keyed_bulk_sync_whose_key_commits_meanwhile_returns_that_commit() {
+    let env = Env::new().await;
+    let r = req(json!({
+        "idempotency_key": "race-1",
+        "items": [item("/s/1", "Text.", json!({"asserted_at": "2001-01-01"}))]
+    }));
+    let (out, attempts) = bulk_with_injected_commit(&env, &r, &r).await;
+    let out = out.unwrap();
+    assert_eq!(attempts, vec![0]);
+    assert_eq!(out.batch_id, Some(sync_batch_id(Some("race-1")).unwrap()));
+    assert_eq!(out.assigned.versions.len(), 1, "{out:?}");
+    assert_eq!(versions(&*env.snap().await, "/s/1").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_keyed_syncs_both_report_the_one_commit() {
+    for i in 0..30 {
+        let env = Arc::new(Env::new().await);
+        let r = Arc::new(req(json!({
+            "idempotency_key": format!("race-{i}"),
+            "items": [item("/s/1", "Text.", json!({"asserted_at": "2001-01-01"}))]
+        })));
+        let spawn = || {
+            let (env, r) = (Arc::clone(&env), Arc::clone(&r));
+            tokio::spawn(async move { env.sync(&r).await })
+        };
+        let (a, b) = (spawn(), spawn());
+        let (a, b) = (a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+        assert_eq!(a.batch_id, b.batch_id, "trial {i}");
+        assert!(a.batch_id.is_some(), "trial {i}: {a:?}");
+        assert_eq!(a.tx, b.tx, "trial {i}");
+        assert_eq!(a.assigned, b.assigned, "trial {i}");
+        assert!(
+            a.idempotent_replay != b.idempotent_replay,
+            "trial {i}: exactly one replays"
+        );
+    }
+}

@@ -30,9 +30,12 @@ pub(super) fn active_version_state(
     Some(s)
 }
 
+/// The active version of `key` ranked highest by `(asserted_at,
+/// valid_from, id)`, among those ranked at most `at_most` when given.
 fn current_version(
     snap: &dyn SnapshotView,
     key: &VersionKey,
+    at_most: Option<(i32, Day)>,
 ) -> Option<(VersionId, VersionStateRow)> {
     let mut best: Option<((i32, Day, VersionId), VersionStateRow)> = None;
     for id in snap.versions_of_key(key) {
@@ -40,6 +43,9 @@ fn current_version(
             continue;
         };
         let rank = (s.asserted_at.raw(), s.valid_from, id);
+        if at_most.is_some_and(|bound| (rank.0, rank.1) > bound) {
+            continue;
+        }
         if best.as_ref().is_none_or(|(r, _)| rank > *r) {
             best = Some((rank, s.into_owned()));
         }
@@ -211,21 +217,27 @@ impl<'a> Planner<'a> {
             evidence_cmp.push(cmp);
         }
         let snap = self.snap;
-        let cur = match node_id {
-            Some(n) => {
-                self.present
-                    .entry(n)
-                    .or_default()
-                    .insert(item.variant.clone());
-                current_version(snap, &VersionKey::new(n, item.variant.as_str()))
-            }
-            None => None,
-        };
-        if let Some((vid, cs)) = cur {
-            let same = snap
-                .version_content(vid)
-                .is_some_and(|row| self.fingerprint(&row, item, text_sha, source, &evidence_cmp));
-            if same {
+        let key = node_id.map(|n| {
+            self.present
+                .entry(n)
+                .or_default()
+                .insert(item.variant.clone());
+            VersionKey::new(n, item.variant.as_str())
+        });
+        if let Some(key) = key {
+            let same = |vid: VersionId| {
+                snap.version_content(vid).is_some_and(|row| {
+                    self.fingerprint(&row, item, text_sha, source, &evidence_cmp)
+                })
+            };
+            let winner = current_version(snap, &key, None);
+            let slot = current_version(snap, &key, Some((want.asserted_at.raw(), want.valid_from)));
+            let matched = match (winner, slot) {
+                (Some(w), _) if same(w.0) => Ok(w),
+                (w, Some(s)) if w.as_ref().is_none_or(|w| w.0 != s.0) && same(s.0) => Ok(s),
+                (w, _) => Err(w),
+            };
+            if let Ok((vid, cs)) = matched {
                 let d = self.diff(&Cur::version(&cs), &want, false);
                 if d.changed {
                     let correction = if d.moved && cs.asserted_at.is_known() {
@@ -245,7 +257,9 @@ impl<'a> Planner<'a> {
                 self.refs.insert(name, VersionRes::Existing(vid));
                 return Ok(());
             }
-            self.replace(vid, &cs, &want, item);
+            if let Err(Some((vid, cs))) = matched {
+                self.replace(vid, &cs, &want, item);
+            }
         }
         self.push_version(item, state, source, name, evidence);
         Ok(())
