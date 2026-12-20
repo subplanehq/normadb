@@ -23,7 +23,7 @@ use normadb_write::commit::{current_state_hash, stored_wal_changes};
 use serde_json::{json, Value};
 
 use super::{pack_json, parse_tx_path, query_params, sha_hex, Reply, St, StrictJson};
-use crate::error::{ApiError, ApiResult};
+use crate::error::{no_commit, ApiError, ApiResult};
 use crate::extract::{authorize, DbCtx, Need};
 
 pub(super) fn head_json(m: &Manifest, sha: &Sha256) -> Value {
@@ -408,12 +408,7 @@ pub(super) async fn changes(
 
 pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> ApiResult<Reply> {
     let state = ctx.db.head_state().await?;
-    let head_tx = state.tx().ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::Unavailable,
-            format!("database {:?} has no commit yet", ctx.db.name),
-        )
-    })?;
+    let head_tx = state.tx().ok_or_else(|| no_commit(&ctx.db.name))?;
     let audit = ctx.identity.has_permission(Permission::Audit);
     let snap = if audit { None } else { Some(&state) };
     let client = ctx.db.store.client();

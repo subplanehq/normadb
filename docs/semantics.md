@@ -132,10 +132,17 @@ A violation by an item that is new in the rejected request names the
 request's `ref` (a node's `uri`) in its target, next to the ID that was
 never committed.
 
-Every `unavailable` (503) response, and every 429, 502 or 504 the server
-produces, carries `Retry-After` in whole seconds: 2 for `wal_backpressure`,
-1 otherwise. Clients retry them with backoff, and never retry other 4xx or
-500 responses.
+Every `unavailable` (503) response that clears with time, and every 429,
+502 or 504 the server produces, carries `Retry-After` in whole seconds: 2
+for `wal_backpressure` (the flush the refusal started frees the log), 1 for
+the rest (a request timeout, a store or committer error, a committer
+starting or restarting, `missing_object` while a reader catches up with
+garbage collection, `stale_sidecar` while maintenance rebuilds an index).
+A 503 that cannot clear by itself carries no `Retry-After`: `no_commit`
+(the database's manifest log holds no commit; only creating the database
+or repairing its storage fixes it) and `query_role` (the process does not
+serve reads; another node must). Clients retry a 503 only when it carries
+`Retry-After`, with backoff, and never retry other 4xx or 500 responses.
 
 - **Pre-work refusal.** `wal_backpressure` is the only 503 that guarantees
   nothing was written. The committer refuses it at the start of a commit

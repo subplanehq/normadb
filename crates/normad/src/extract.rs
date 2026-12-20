@@ -6,13 +6,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
-use normadb_types::{ErrorCode, Identity, NormaError, Permission};
+use normadb_types::{ErrorCode, ErrorDetail, Identity, NormaError, Permission};
 use serde::de::DeserializeOwned;
 use serde_json::error::Category;
 
 use crate::auth::may_use_database;
 use crate::config::Role;
-use crate::error::ApiError;
+use crate::error::{ApiError, QUERY_ROLE_RULE};
 use crate::state::{AppState, DbHandle};
 
 /// Parses a JSON body into `T`. Every request DTO denies unknown fields,
@@ -94,10 +94,15 @@ impl DbCtx {
 /// `unavailable` (503) for a read on a process without `query`.
 pub fn check_role(state: &AppState, need: Need) -> Result<(), ApiError> {
     match need {
-        Need::Query if !state.has_role(Role::Query) => Err(ApiError::new(
-            ErrorCode::Unavailable,
-            "this process does not hold the query role",
-        )),
+        Need::Query if !state.has_role(Role::Query) => {
+            let message = "this process does not hold the query role";
+            Err(NormaError::with_details(
+                ErrorCode::Unavailable,
+                message,
+                vec![ErrorDetail::rule(QUERY_ROLE_RULE, message)],
+            )
+            .into())
+        }
         Need::Committer if !state.has_role(Role::Committer) => Err(ApiError::new(
             ErrorCode::NotCommitter,
             "this process does not hold the committer role",
