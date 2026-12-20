@@ -245,6 +245,25 @@ impl Client {
         self.send_json("POST", path, body).await
     }
 
+    /// Posts a write under `key`, resending it after the advertised wait
+    /// while the server refuses it with a 503 carrying `Retry-After`, as a
+    /// client of the protocol does.
+    pub async fn post_keyed(&self, path: &str, body: &Value, key: &str) -> Resp {
+        let mut resp = self
+            .send_with("POST", path, body, &[("Idempotency-Key", key)])
+            .await;
+        for _ in 0..30 {
+            let Some(secs) = resp.header("retry-after").filter(|_| resp.status == 503) else {
+                break;
+            };
+            tokio::time::sleep(Duration::from_secs(secs.parse().unwrap())).await;
+            resp = self
+                .send_with("POST", path, body, &[("Idempotency-Key", key)])
+                .await;
+        }
+        resp
+    }
+
     pub async fn patch(&self, path: &str, body: &Value) -> Resp {
         self.send_json("PATCH", path, body).await
     }

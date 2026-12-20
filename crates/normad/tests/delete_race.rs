@@ -1,7 +1,8 @@
 //! Deleting a database with its data while a writer still holds its
 //! committer: the deletion fences the writer without waiting for it, the
 //! writer's commit is refused, no object survives, and the name can be
-//! created again from scratch.
+//! created again from scratch. Writes resend after a refusal that carries
+//! `Retry-After`, since the test write bound is far below a loaded disk's.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -73,7 +74,7 @@ async fn a_deletion_fences_a_writer_holding_the_committer_without_waiting_for_it
         )
         .await
         .ok(201);
-    c.post("/v1/db/t-race/mutate", &node("/us/ny/lab/n1"))
+    c.post_keyed("/v1/db/t-race/mutate", &node("/us/ny/lab/n1"), "n1")
         .await
         .ok(200);
     let handle = server.state().database("t-race").unwrap();
@@ -116,7 +117,7 @@ async fn a_deletion_fences_a_writer_holding_the_committer_without_waiting_for_it
         .await
         .ok(201);
     assert_ne!(fresh["db_id"], old["db_id"]);
-    c.post("/v1/db/t-race/mutate", &node("/us/ny/lab/n2"))
+    c.post_keyed("/v1/db/t-race/mutate", &node("/us/ny/lab/n2"), "n2")
         .await
         .ok(200);
     let head = c.get("/v1/db/t-race/head").await.ok(200);

@@ -108,22 +108,26 @@ impl BatchStatus {
     }
 }
 
-/// Writes a status record (memory and `status.json`).
+/// Writes a status record to `status.json`, then to memory, so a status
+/// read from memory is durable unless its write failed; memory takes the
+/// record either way, since it is what happened in this process.
 ///
 /// # Errors
 ///
 /// Store errors.
 pub async fn save_status(db: &DbHandle, status: &BatchStatus) -> ApiResult<()> {
     let id = BatchId::parse(&status.batch_id)?;
-    let (key, value) = (status.batch_id.clone(), status.clone());
-    db.batches.lock().insert(key, value);
     let bytes = serde_json::to_vec(status)
         .map_err(|e| ApiError::new(ErrorCode::Corrupt, format!("cannot encode status: {e}")))?;
-    db.store
+    let written = db
+        .store
         .client()
         .put_overwrite(&layout::staging_path(&id, STATUS_FILE)?, Bytes::from(bytes))
-        .await?;
-    Ok(())
+        .await;
+    db.batches
+        .lock()
+        .insert(status.batch_id.clone(), status.clone());
+    Ok(written?)
 }
 
 /// Reads the status of a batch: memory first, then `status.json`, then
