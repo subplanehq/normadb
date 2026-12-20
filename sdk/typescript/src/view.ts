@@ -234,7 +234,7 @@ export class ReadView {
   }
 
   protected async read<T>(path: string, json: unknown, call: CallOptions, decode?: (body: unknown) => T): Promise<T> {
-    return this.requester.send({ ...call, method: "POST", path: this.path + path, json, idempotent: true }, decode);
+    return this.requester.send({ ...call, method: "POST", path: this.path + path, json, retry: "idempotent" }, decode);
   }
 
   /** `POST /query`: runs a query and returns its EvidencePack. */
@@ -296,7 +296,7 @@ export class ReadView {
       let cursor = base.page?.cursor ?? null;
       for (;;) {
         const req = { ...base, page: { ...base.page, cursor } };
-        const page = await requester.send<ScanResponse>({ ...call, method: "POST", path: `${path}/scan`, json: req, idempotent: true });
+        const page = await requester.send<ScanResponse>({ ...call, method: "POST", path: `${path}/scan`, json: req, retry: "idempotent" });
         yield* base.target === "edges" ? (page.edges ?? []) : base.target === "mentions" ? (page.mentions ?? []) : page.rows;
         if (!page.next_cursor || page.next_cursor === cursor) return;
         cursor = page.next_cursor;

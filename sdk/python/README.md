@@ -201,9 +201,14 @@ with `status=None`.
 
 `max_retries` (default 2, 0 disables) retries with full-jitter exponential
 backoff from 0.5 s, doubling up to 8 s, or the integer `Retry-After` (at most
-30 s). Reads and writes carrying an `Idempotency-Key` are retried on transport
-errors, timeouts, 429, 502, 503 and 504. Other writes are retried only on 429
-and on 503 `wal_backpressure`. `mutate`, `sync`, `sync_bulk`,
+30 s). A 503 is retried only when it carries `Retry-After`, the server's sign
+that it clears with time (write-ahead-log backpressure, a committer
+starting); a 503 without it (no commit yet, no query role) fails at once.
+Reads and writes carrying an `Idempotency-Key` are retried on transport
+errors, timeouts, 429, 502, such a 503 and 504. Other writes are retried only
+on 429 and on such a 503 with rule `wal_backpressure`, which the server
+refuses before doing any work. 500, other 4xx and `health()` are never
+retried. `mutate`, `sync`, `sync_bulk`,
 `drafts.submit`, `resolve_mention` and `redirect_node` always send an
 `Idempotency-Key` (a new UUIDv4 unless you pass `idempotency_key=`), reused by
 every retry of the call.

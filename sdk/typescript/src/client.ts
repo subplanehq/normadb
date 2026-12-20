@@ -67,7 +67,7 @@ export class NormaClient {
 
   async #probe(path: string, opts: CallOptions): Promise<HealthStatus> {
     try {
-      const res = await this.#requester.transport.request({ ...opts, method: "GET", path });
+      const res = await this.#requester.transport.request({ ...opts, method: "GET", path, retry: "never" });
       return { ok: true, status: res.status, body: parse_loose(res.text) };
     } catch (e) {
       if (e instanceof NormaError && e.status !== null) return { ok: false, status: e.status, body: e.body };

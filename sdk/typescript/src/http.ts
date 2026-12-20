@@ -1,6 +1,6 @@
 /**
  * The HTTP transport: Web-standard `fetch`, `Headers`, `AbortController`
- * and `URL` only, with automatic retries of safe requests.
+ * and `URL` only, with automatic retries of retryable outcomes.
  */
 
 import { NormaError, NormaNetworkError, NormaTimeoutError, code_for_status } from "./errors.ts";
@@ -47,6 +47,13 @@ export interface TransportOptions {
   max_retries?: number;
 }
 
+/**
+ * When a request is retried: `idempotent` (a read or a keyed write) on every
+ * retryable outcome, `refusals` (any other write) only when the server
+ * refused it before doing any work, `never` (a health probe).
+ */
+export type Retry = "idempotent" | "refusals" | "never";
+
 export interface HttpRequest extends CallOptions {
   method: string;
   path: string;
@@ -55,7 +62,8 @@ export interface HttpRequest extends CallOptions {
   body?: string | Uint8Array;
   content_type?: string;
   min_timeout_ms?: number;
-  idempotent?: boolean;
+  /** Default: `idempotent` for a GET or a request carrying an idempotency key, else `refusals`. */
+  retry?: Retry;
 }
 
 export interface HttpResponse {
@@ -69,6 +77,11 @@ export interface HttpResponse {
 const BASE_DELAY_MS = 500;
 const MAX_DELAY_MS = 8_000;
 const MAX_RETRY_AFTER_S = 30;
+
+function parse_retry_after(v: string | null): number | null {
+  const s = v?.trim() ?? "";
+  return /^\d+$/.test(s) ? Math.min(Number(s), MAX_RETRY_AFTER_S) : null;
+}
 
 function parse_tx(v: string | null): Tx | null {
   const s = v?.trim() ?? "";
@@ -116,17 +129,22 @@ function api_error(res: HttpResponse): NormaError {
     details: Array.isArray(e.details) ? e.details : [],
     request_id: res.request_id,
     tx: res.tx,
+    retry_after: parse_retry_after(res.headers.get("retry-after")),
     body,
   });
 }
 
-function retry_delay_ms(failure: NormaError, retry_after: string | null, safe: boolean, attempt: number): number | null {
+/** Whether `failure` warrants another attempt of a request of class `retry`. */
+function retries(retry: Retry, failure: NormaError): boolean {
+  if (retry === "never") return false;
   const s = failure.status;
-  const refused = s === 429 || (s === 503 && failure.rule === "wal_backpressure");
-  const transient = s === null || s === 502 || s === 503 || s === 504;
-  if (!refused && !(safe && transient)) return null;
-  const seconds = retry_after !== null && /^\d+$/.test(retry_after.trim()) ? Number(retry_after.trim()) : null;
-  if (seconds !== null) return Math.min(seconds, MAX_RETRY_AFTER_S) * 1000;
+  if (s === 429) return true;
+  if (s === 503 && failure.retry_after !== null) return retry === "idempotent" || failure.rule === "wal_backpressure";
+  return retry === "idempotent" && (s === null || s === 502 || s === 504);
+}
+
+function retry_delay_ms(failure: NormaError, attempt: number): number {
+  if (failure.retry_after !== null) return failure.retry_after * 1000;
   return Math.random() * Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** attempt);
 }
 
@@ -161,10 +179,11 @@ export class Transport {
   }
 
   /**
-   * Sends a request, retrying retryable outcomes: a safe request (a GET, a
-   * read POST, or one carrying an idempotency key) on transport errors,
-   * timeouts, 429, 502, 503 and 504; any other on 429 and on 503
-   * `wal_backpressure` only.
+   * Sends a request, retrying retryable outcomes. A 503 is retried only
+   * when it carries `Retry-After`. An `idempotent` request (a GET, a read
+   * POST, or one carrying an idempotency key) retries on transport errors,
+   * timeouts, 429, 502, such a 503 and 504; a `refusals` one on 429 and on
+   * such a 503 `wal_backpressure` only; a `never` one (a health probe) never.
    */
   async request(req: HttpRequest): Promise<HttpResponse> {
     const headers = new Headers(this.headers);
@@ -178,22 +197,19 @@ export class Transport {
       headers.set("content-type", req.content_type ?? "application/octet-stream");
     }
     for (const [k, v] of Object.entries(req.headers ?? {})) headers.set(k, v);
-    const safe = req.method === "GET" || req.idempotent === true || headers.has(IDEMPOTENCY_HEADER);
+    const retry = req.retry ?? (req.method === "GET" || headers.has(IDEMPOTENCY_HEADER) ? "idempotent" : "refusals");
     for (let attempt = 0; ; attempt++) {
       let failure: NormaError;
-      let retry_after: string | null = null;
       try {
         const res = await this.attempt(req, headers, body);
         if (res.status >= 200 && res.status < 300) return res;
         failure = api_error(res);
-        retry_after = res.headers.get("retry-after");
       } catch (e) {
         if (!(e instanceof NormaNetworkError || e instanceof NormaTimeoutError)) throw e;
         failure = e;
       }
-      const wait = attempt < this.max_retries ? retry_delay_ms(failure, retry_after, safe, attempt) : null;
-      if (wait === null) throw failure;
-      await sleep(wait, req.signal);
+      if (attempt >= this.max_retries || !retries(retry, failure)) throw failure;
+      await sleep(retry_delay_ms(failure, attempt), req.signal);
     }
   }
 

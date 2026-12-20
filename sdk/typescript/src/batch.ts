@@ -163,7 +163,7 @@ export class BatchSession {
   async #run(action: "build" | "commit", done: (s: BatchStatus) => boolean, opts: WaitOptions): Promise<BatchStatus> {
     const { poll_interval_ms, wait_timeout_ms, ...call } = opts;
     await this.flush(call);
-    const first = await this.#requester.send<BatchStatus | null>({ ...call, method: "POST", path: `${this.#path}/${action}`, json: {}, idempotent: true });
+    const first = await this.#requester.send<BatchStatus | null>({ ...call, method: "POST", path: `${this.#path}/${action}`, json: {}, retry: "idempotent" });
     const interval = Math.max(0, poll_interval_ms ?? 500);
     const limit = wait_timeout_ms ?? 600_000;
     const deadline = Date.now() + limit;

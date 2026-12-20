@@ -307,12 +307,17 @@ impl NormaError {
                 .any(|d| d.rule.as_deref() == Some(rule))
     }
 
-    /// Whether the same request may succeed later: HTTP 429, 502, 503 or
-    /// 504, a timeout, or a transport failure.
+    /// Whether the same request may succeed later: HTTP 429, 502 or 504,
+    /// a 503 carrying `Retry-After` (the server's sign that it clears with
+    /// time), a timeout, or a transport failure.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self.inner.kind {
-            ErrorKind::Api => matches!(self.inner.status, Some(429 | 502 | 503 | 504)),
+            ErrorKind::Api => match self.inner.status {
+                Some(429 | 502 | 504) => true,
+                Some(503) => self.inner.retry_after.is_some(),
+                _ => false,
+            },
             ErrorKind::Timeout | ErrorKind::Transport => true,
             ErrorKind::BatchRejected
             | ErrorKind::Validation
@@ -323,12 +328,14 @@ impl NormaError {
 
     /// Whether the server refused the request before doing any work, so
     /// that even a write without an idempotency key is safe to repeat:
-    /// HTTP 429, or 503 with rule `wal_backpressure`.
+    /// HTTP 429, or 503 with rule `wal_backpressure` and `Retry-After`.
     #[must_use]
     pub(crate) fn is_refused_before_work(&self) -> bool {
         match self.inner.status {
             Some(429) => true,
-            Some(503) => self.rule() == Some("wal_backpressure"),
+            Some(503) => {
+                self.inner.retry_after.is_some() && self.rule() == Some("wal_backpressure")
+            }
             _ => false,
         }
     }

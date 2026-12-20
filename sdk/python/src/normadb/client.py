@@ -87,7 +87,7 @@ class ClientCalls(Surface[M], Generic[M]):
         params: dict[str, Any] = {"prefix": prefix, "limit": limit}
         if scan_root:
             params["scan_root"] = "true"
-        return Pages(Request("GET", "/databases", params=params, safe=True), _db_page, _db_rows, _db_next)
+        return Pages(Request("GET", "/databases", params=params, retry="idempotent"), _db_page, _db_rows, _db_next)
 
     @endpoint
     def mount_database(
@@ -135,13 +135,13 @@ class ClientCalls(Surface[M], Generic[M]):
     def health(self) -> Op[dict[str, Any]]:
         """``GET /readyz``: the readiness report (raises
         :class:`~normadb.UnavailableError` when not ready)."""
-        resp = yield from fetch(Request("GET", "/readyz", safe=True))
+        resp = yield from fetch(Request("GET", "/readyz", retry="never"))
         return resp.body()
 
     @endpoint
     def metrics(self) -> Op[str]:
         """``GET /metrics``: the Prometheus text exposition."""
-        resp = yield from fetch(Request("GET", "/metrics", safe=True))
+        resp = yield from fetch(Request("GET", "/metrics", retry="idempotent"))
         return resp.data if isinstance(resp.data, str) else str(resp.data or "")
 
 
@@ -156,7 +156,7 @@ def _db_rows(pg: DatabaseList) -> list[DatabaseEntry]:
 def _db_next(req: Request, pg: DatabaseList) -> Optional[Request]:
     if not pg.next_cursor or pg.next_cursor == req.params.get("cursor"):
         return None
-    return Request(req.method, req.path, params={**req.params, "cursor": pg.next_cursor}, safe=True)
+    return Request(req.method, req.path, params={**req.params, "cursor": pg.next_cursor}, retry="idempotent")
 
 
 class NormaClient(ClientCalls[Sync]):

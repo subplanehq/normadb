@@ -68,9 +68,9 @@ export class Drafts {
     const path = `/${name_segment(draft_id, "draft_id")}/preview`;
     const merged = typeof text_or_opts === "string" ? { ...opts, text: text_or_opts } : { ...text_or_opts, ...opts };
     const [call, rest] = split_call(merged);
-    if (Object.keys(rest).length === 0) return this.#send({ ...call, method: "POST", path, json: {}, idempotent: true });
+    if (Object.keys(rest).length === 0) return this.#send({ ...call, method: "POST", path, json: {}, retry: "idempotent" });
     const [, query] = query_request(merged, {}, {});
-    return this.#send({ ...call, method: "POST", path, json: { query }, idempotent: true }, (b) => to_pack(b, query));
+    return this.#send({ ...call, method: "POST", path, json: { query }, retry: "idempotent" }, (b) => to_pack(b, query));
   }
 
   /** `POST /drafts/{id}/submit`: commits the draft, keyed like `mutate`. */

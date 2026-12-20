@@ -189,6 +189,45 @@ async fn unkeyed_writes_retry_only_when_refused_before_work() {
 }
 
 #[tokio::test]
+async fn a_503_without_retry_after_is_never_retried() {
+    for rule in [None, Some("wal_backpressure")] {
+        let unclear = || {
+            let (status, _, body) = api_error(503, "unavailable", rule);
+            (status, Vec::new(), body)
+        };
+        let m = flaky(vec![unclear()], pack_json()).await;
+        let e = m.client().database("d").query("x").await.unwrap_err();
+        assert_eq!((e.status(), e.retry_after()), (Some(503), None));
+        assert!(!e.is_retryable());
+        assert_eq!(m.seen().len(), 1, "read, {rule:?}");
+
+        let m = flaky(vec![unclear()], outcome_json(json!({}))).await;
+        assert!(m.client().database("d").mutate(&changeset()).await.is_err());
+        assert_eq!(m.seen().len(), 1, "keyed write, {rule:?}");
+
+        let m = flaky(vec![unclear()], outcome_json(json!({}))).await;
+        assert!(m.client().database("d").retract_version(1).await.is_err());
+        assert_eq!(m.seen().len(), 1, "unkeyed write, {rule:?}");
+    }
+}
+
+#[tokio::test]
+async fn health_probes_never_retry() {
+    let m = flaky(
+        vec![
+            api_error(503, "unavailable", None),
+            api_error(429, "rate_limited", None),
+        ],
+        json!({}),
+    )
+    .await;
+    let c = m.client();
+    assert_eq!(c.ready().await.unwrap().status, 503);
+    assert_eq!(c.ready().await.unwrap().status, 429);
+    assert_eq!(m.seen().len(), 2);
+}
+
+#[tokio::test]
 async fn retry_after_is_honoured() {
     let m = flaky(
         vec![(

@@ -9,10 +9,12 @@ drift.
 Retry contract: ``max_retries`` (default 2) further attempts after the
 first, waiting ``Retry-After`` seconds when the response has an integer one
 (at most 30 s), else full-jitter exponential backoff from 0.5 s doubling to
-at most 8 s. A read, or a write carrying an ``Idempotency-Key``, is retried
-on a transport error, a timeout, 429, 502, 503 and 504. Any other write is
-retried only on 429 and on 503 with ``rule = "wal_backpressure"``, which the
-server refuses before doing any work. Other 4xx and 500 are never retried.
+at most 8 s. A 503 is retried only when it carries ``Retry-After``, the
+server's sign that it clears with time. A read, or a write carrying an
+``Idempotency-Key``, is retried on a transport error, a timeout, 429, 502,
+such a 503 and 504. Any other write is retried only on 429 and on such a 503
+with ``rule = "wal_backpressure"``, which the server refuses before doing
+any work. Other 4xx, 500 and health probes are never retried.
 """
 
 from __future__ import annotations
@@ -23,22 +25,27 @@ import random
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Generic, Mapping, Optional, TypeVar, Union
+from typing import Any, Generic, Literal, Mapping, Optional, TypeVar, Union
 from urllib.parse import quote, urlencode
 
 from ._version import __version__
 from .errors import NormaConnectionError, NormaError, error_from_response, invalid
 from .transport import AsyncTransport, Transport, TransportResponse
 
-__all__ = ["Config", "Request", "Response", "RawResponse", "IDEMPOTENCY_HEADER", "seg", "idempotency_key", "keyed", "write"]
+__all__ = ["Config", "Request", "Response", "RawResponse", "Retry", "IDEMPOTENCY_HEADER", "seg", "idempotency_key",
+           "keyed", "write"]
 
 T = TypeVar("T")
+
+Retry = Literal["idempotent", "refusals", "never"]
+"""When a request is retried: ``idempotent`` (a read or a keyed write) on
+every retryable outcome, ``refusals`` (any other write) only when the server
+refused it before doing any work, ``never`` (a health probe)."""
 
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 BACKOFF_BASE = 0.5
 BACKOFF_CAP = 8.0
 RETRY_AFTER_CAP = 30.0
-RETRY_STATUSES = (429, 502, 503, 504)
 
 
 MAX_IDEMPOTENCY_KEY = 128
@@ -61,13 +68,13 @@ def write(method: str, path: str, body: Any, key: Optional[str]) -> Request:
     retried like a read."""
     if key is None:
         return Request(method, path, json=body)
-    return Request(method, path, json=body, headers={IDEMPOTENCY_HEADER: idempotency_key(key)}, safe=True)
+    return Request(method, path, json=body, headers={IDEMPOTENCY_HEADER: idempotency_key(key)}, retry="idempotent")
 
 
 def keyed(path: str, body: Any, key: Optional[str]) -> Request:
     """A ``POST`` that always carries an ``Idempotency-Key`` (a new UUIDv4
     when ``key`` is ``None``), reused by every retry."""
-    return Request("POST", path, json=body, headers={IDEMPOTENCY_HEADER: idempotency_key(key)}, safe=True)
+    return Request("POST", path, json=body, headers={IDEMPOTENCY_HEADER: idempotency_key(key)}, retry="idempotent")
 
 
 def seg(s: Any) -> str:
@@ -109,8 +116,7 @@ class Config:
 class Request:
     """One HTTP request, before preparation.
 
-    ``safe`` marks a request that may be retried on every retryable outcome:
-    a read, or a write carrying an ``Idempotency-Key``.
+    ``retry`` is its :data:`Retry` class.
     """
 
     method: str
@@ -121,7 +127,7 @@ class Request:
     params: Mapping[str, Any] = field(default_factory=dict)
     headers: Mapping[str, str] = field(default_factory=dict)
     timeout: Optional[float] = None
-    safe: bool = False
+    retry: Retry = "refusals"
 
 
 @dataclass(frozen=True)
@@ -224,22 +230,27 @@ def decode(resp: TransportResponse) -> Union[Response, NormaError]:
 
 
 def _retry_after(v: Optional[str]) -> Optional[float]:
-    secs = _int_header(v)
-    return None if secs is None or secs < 0 else float(min(secs, RETRY_AFTER_CAP))
+    s = (v or "").strip()
+    return float(min(int(s), RETRY_AFTER_CAP)) if s.isascii() and s.isdigit() else None
+
+
+def retries(retry: Retry, outcome: NormaError) -> bool:
+    """Whether ``outcome`` warrants another attempt of a request of class
+    ``retry``."""
+    if retry == "never":
+        return False
+    if outcome.status == 429:
+        return True
+    if outcome.status == 503 and outcome.retry_after is not None:
+        return retry == "idempotent" or outcome.rule == "wal_backpressure"
+    transient = isinstance(outcome, NormaConnectionError) or outcome.status in (502, 504)
+    return retry == "idempotent" and transient
 
 
 def retry_delay(req: Request, outcome: NormaError, attempt: int, max_retries: int) -> Optional[float]:
     """Seconds to wait before retrying ``req`` after ``outcome``, or ``None``
     to give up. ``attempt`` counts the retries already made."""
-    if attempt >= max_retries:
-        return None
-    if isinstance(outcome, NormaConnectionError):
-        retry = req.safe
-    elif outcome.status == 429 or (outcome.status == 503 and outcome.rule == "wal_backpressure"):
-        retry = True
-    else:
-        retry = req.safe and outcome.status in RETRY_STATUSES
-    if not retry:
+    if attempt >= max_retries or not retries(req.retry, outcome):
         return None
     if outcome.retry_after is not None:
         return outcome.retry_after

@@ -208,11 +208,14 @@ Every call returns `NormaError` with `kind()` (`Api`, `BatchRejected`,
 
 Up to `max_retries` (default 2, `0` disables) retries back off from 0.5 s,
 doubling to at most 8 s with full jitter, or wait the server's
-`Retry-After` (at most 30 s). Reads, and writes that carry an
-idempotency key, retry on transport errors, timeouts, 429, 502, 503 and 504.
-Other writes retry only on 429 and on 503 `wal_backpressure`, which the
-server refuses before doing any work. 500 and other 4xx never retry, nor do
-the health probes.
+`Retry-After` (at most 30 s). A 503 is retried only when it carries
+`Retry-After`, the server's sign that it clears with time (write-ahead-log
+backpressure, a committer starting); a 503 without it (no commit yet, no
+query role) fails at once. Reads, and writes that carry an idempotency key,
+retry on transport errors, timeouts, 429, 502, such a 503 and 504. Other
+writes retry only on 429 and on such a 503 with rule `wal_backpressure`,
+which the server refuses before doing any work. 500, other 4xx and the
+health probes never retry; `is_retryable()` follows the same rule.
 
 ## Tests
 

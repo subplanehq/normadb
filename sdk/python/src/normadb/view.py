@@ -108,7 +108,7 @@ class ReadView(Surface[M]):
         return ReadView(self._rt, self._mode, self._name, ctx)
 
     def _read(self, path: str, body: dict[str, Any]) -> Request:
-        return Request("POST", self._path(path), json=body, safe=True)
+        return Request("POST", self._path(path), json=body, retry="idempotent")
 
     def _ctx_for(self, tx: Any, as_of: Any, assertion_cutoff: Any, min_tier: Any, lifecycle: Any,
                  labels: Any) -> ReadContext:
@@ -319,7 +319,7 @@ class ReadView(Surface[M]):
         commits after ``from_tx`` up to ``to_tx`` (the view's ``tx``, else
         the head when the iteration starts)."""
         end = self._ctx.tx if to_tx is UNSET else to_tx
-        req = Request("GET", self._path("changes"), params={"from_tx": from_tx, "limit": limit}, safe=True)
+        req = Request("GET", self._path("changes"), params={"from_tx": from_tx, "limit": limit}, retry="idempotent")
         return Pages(req, _changes_page, lambda pg: _changes_rows(pg, end), lambda r, pg: _changes_next(r, pg, end))
 
     @endpoint

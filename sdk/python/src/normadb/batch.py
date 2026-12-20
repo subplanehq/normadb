@@ -208,7 +208,7 @@ class BatchSession(Surface[M]):
 
     def _status(self) -> Op[BatchStatus]:
         bid = yield from self._open()
-        resp = yield from fetch(Request("GET", self._path("batches", bid), safe=True))
+        resp = yield from fetch(Request("GET", self._path("batches", bid), retry="idempotent"))
         return self._keep(resp.data, resp.tx)
 
     def _poll(self, st: BatchStatus, until: tuple[str, ...]) -> Op[BatchStatus]:
@@ -241,7 +241,7 @@ class BatchSession(Surface[M]):
             raise invalid(f"batch {self.batch_id} is {self.state}")
         yield from self._flush()
         bid = yield from self._open()
-        resp = yield from fetch(Request("POST", self._path("batches", bid, "build"), json={}, safe=True))
+        resp = yield from fetch(Request("POST", self._path("batches", bid, "build"), json={}, retry="idempotent"))
         st = self._keep(resp.data, resp.tx)
         st = yield from self._poll(st if st.state else (yield from self._status()), ("open", "built", "committed"))
         self.state = "built"
@@ -260,7 +260,7 @@ class BatchSession(Surface[M]):
         if self.state in ("new", "open"):
             yield from self._flush()
         bid = yield from self._open()
-        resp = yield from fetch(Request("POST", self._path("batches", bid, "commit"), json={}, safe=True))
+        resp = yield from fetch(Request("POST", self._path("batches", bid, "commit"), json={}, retry="idempotent"))
         st = self._keep(resp.data, resp.tx)
         st = yield from self._poll(st if st.state else (yield from self._status()), ("committed",))
         self.state = "committed"
