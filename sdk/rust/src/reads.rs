@@ -36,7 +36,8 @@ pub(crate) use into_future;
 /// Setters of the opt-in version metadata projection.
 macro_rules! projection_setters {
     () => {
-        /// Projects version attributes into `version.details`.
+        /// Projects version attributes into `version.details` (edge rows
+        /// carry `attrs` always; traverse entries get `attrs`).
         #[must_use = "builder methods return the modified value; chain or assign it"]
         pub fn include_attrs(mut self, on: bool) -> Self {
             self.req.projection.include_attrs = on;
@@ -50,14 +51,16 @@ macro_rules! projection_setters {
             self
         }
 
-        /// Projects reviews into `version.details`.
+        /// Projects reviews into `version.details` (or the edge's
+        /// `details`).
         #[must_use = "builder methods return the modified value; chain or assign it"]
         pub fn include_reviews(mut self, on: bool) -> Self {
             self.req.projection.include_reviews = on;
             self
         }
 
-        /// Projects the creating principal into `version.details`.
+        /// Projects the creating principal into `version.details` (or the
+        /// edge's `details`).
         #[must_use = "builder methods return the modified value; chain or assign it"]
         pub fn include_created_by(mut self, on: bool) -> Self {
             self.req.projection.include_created_by = on;
@@ -69,6 +72,24 @@ macro_rules! projection_setters {
         #[must_use = "builder methods return the modified value; chain or assign it"]
         pub fn include_created_tx(mut self, on: bool) -> Self {
             self.req.projection.include_created_tx = on;
+            self
+        }
+
+        /// Projects `committed_at`, the commit time of `created_tx` and of
+        /// each returned review's `tx`, in microseconds since the Unix
+        /// epoch.
+        #[must_use = "builder methods return the modified value; chain or assign it"]
+        pub fn include_committed_at(mut self, on: bool) -> Self {
+            self.req.projection.include_committed_at = on;
+            self
+        }
+
+        /// Projects `batch_id`, the batch that created each version or
+        /// edge; see [`idempotency_batch_id`](crate::idempotency_batch_id)
+        /// and [`sync_batch_id`](crate::sync_batch_id).
+        #[must_use = "builder methods return the modified value; chain or assign it"]
+        pub fn include_batch_id(mut self, on: bool) -> Self {
+            self.req.projection.include_batch_id = on;
             self
         }
 
@@ -401,11 +422,7 @@ impl<'a, M: ResponseMode> Traverse<'a, M> {
         self
     }
 
-    /// Adds each edge's `attrs` to its entry.
-    pub fn include_attrs(mut self, on: bool) -> Self {
-        self.req.include_attrs = on;
-        self
-    }
+    projection_setters!();
 
     /// Adds each edge's `source` to its entry.
     pub fn include_source(mut self, on: bool) -> Self {
