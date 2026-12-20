@@ -107,7 +107,7 @@ enum Grant {
 }
 
 enum Standing {
-    Valid { renew_soon: bool },
+    Valid { db_id: DbId, renew_soon: bool },
     Lapsed,
     Revoked(Revocation),
 }
@@ -171,7 +171,8 @@ impl WritePermit {
     fn standing(&self, now: Instant) -> Standing {
         match *self.grant.lock() {
             Grant::Unproven => Standing::Lapsed,
-            Grant::Proven { until, .. } if now < until => Standing::Valid {
+            Grant::Proven { db_id, until } if now < until => Standing::Valid {
+                db_id,
                 renew_soon: until.saturating_duration_since(now) < self.timing.permit / 2,
             },
             Grant::Proven { .. } => Standing::Lapsed,
@@ -179,27 +180,28 @@ impl WritePermit {
         }
     }
 
-    /// The deadline of a write issued now, renewing the permit first when
-    /// it lapsed.
-    pub(super) async fn issue(self: &Arc<Self>) -> Result<Instant> {
-        if let Some(deadline) = self.deadline_now()? {
-            return Ok(deadline);
+    /// The deadline of a write issued now and the database the permit is
+    /// proven for, renewing the permit first when it lapsed.
+    pub(super) async fn issue(self: &Arc<Self>) -> Result<(Instant, DbId)> {
+        if let Some(issued) = self.deadline_now()? {
+            return Ok(issued);
         }
         self.renew().await?;
         self.deadline_now()?
             .ok_or_else(|| self.unrenewed("it lapsed during its renewal"))
     }
 
-    fn deadline_now(self: &Arc<Self>) -> Result<Option<Instant>> {
+    fn deadline_now(self: &Arc<Self>) -> Result<Option<(Instant, DbId)>> {
         let now = Instant::now();
         match self.standing(now) {
-            Standing::Valid { renew_soon } => {
+            Standing::Valid { db_id, renew_soon } => {
                 if renew_soon {
                     self.renew_in_background();
                 }
-                Ok(Some(
+                Ok(Some((
                     now.checked_add(self.timing.write_bound).unwrap_or(now),
-                ))
+                    db_id,
+                )))
             }
             Standing::Lapsed => Ok(None),
             Standing::Revoked(why) => Err(self.refused(why)),
@@ -210,7 +212,11 @@ impl WritePermit {
         let _turn = self.renewing.lock().await;
         if !matches!(
             self.standing(Instant::now()),
-            Standing::Lapsed | Standing::Valid { renew_soon: true }
+            Standing::Lapsed
+                | Standing::Valid {
+                    renew_soon: true,
+                    ..
+                }
         ) {
             return Ok(());
         }
@@ -262,6 +268,12 @@ impl WritePermit {
             }
             permit.background.store(false, Ordering::Release);
         });
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refused_for_another_database(&self) -> NormaError {
+        self.refused(Revocation::Replaced)
     }
 
     #[cold]

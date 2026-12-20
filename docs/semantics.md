@@ -101,8 +101,10 @@ maintenance run that still holds the handle.
   by everything on the node that writes there. Renewing it reads
   `_deleting.json`, which must be absent, then `_normadb.json`, which must
   name the database the permit was first granted for; the permit is then
-  valid for `permit_secs` (default 10 s) from just before the first read. A
-  renewal that finds the tombstone, no marker or another database revokes
+  valid for `permit_secs` (default 10 s) from just before the first read.
+  Each opened store also writes only for the database whose manifests it
+  read first, so a store opened before a delete and re-create at the same
+  location never writes into the new database. A renewal that finds the tombstone, no marker or another database revokes
   the permit for good: the node's writes there fail with `not_found` (rule
   `write_permit`), a read that must write its lease fails the same way, and
   the node forgets its handle, so later requests answer like an unknown

@@ -290,6 +290,7 @@ impl DatabaseStore {
     }
 
     fn cache_manifest(&self, m: Arc<Manifest>, sha: Sha256, json_len: usize) {
+        self.inner.client.bind_database(m.db_id);
         let db_id = *self.inner.db_id.get_or_init(|| m.db_id);
         if db_id == m.db_id {
             let tx = m.tx;

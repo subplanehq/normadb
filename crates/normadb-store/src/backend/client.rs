@@ -2,11 +2,11 @@
 //! object operations.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use normadb_types::{ErrorCode, NormaError, Result, Sha256, TimestampUs};
+use normadb_types::{DbId, ErrorCode, NormaError, Result, Sha256, TimestampUs};
 use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
@@ -50,6 +50,7 @@ pub struct ObjectStoreClient {
     pub(super) description: String,
     pub(super) local: Option<Arc<LocalDurable>>,
     pub(super) permit: Option<Arc<WritePermit>>,
+    pub(super) database: Arc<OnceLock<DbId>>,
 }
 
 impl std::fmt::Debug for ObjectStoreClient {
@@ -84,6 +85,7 @@ impl ObjectStoreClient {
             description,
             local: None,
             permit: None,
+            database: Arc::new(OnceLock::new()),
         }
     }
 
@@ -185,8 +187,17 @@ impl ObjectStoreClient {
     pub(super) fn with_permit(self, permit: Arc<WritePermit>) -> Self {
         Self {
             permit: Some(permit),
+            database: Arc::new(OnceLock::new()),
             ..self
         }
+    }
+
+    /// Binds this client's writes to database `db_id` unless they are
+    /// bound already: a fenced client then writes only while its permit is
+    /// proven for that database, so a store opened on one database never
+    /// writes into another created later at the same location.
+    pub(crate) fn bind_database(&self, db_id: DbId) {
+        self.database.get_or_init(|| db_id);
     }
 
     /// The write permit fencing this client's writes, when it is fenced.
@@ -204,7 +215,13 @@ impl ObjectStoreClient {
     pub(super) async fn issue(&self) -> Result<Option<std::time::Instant>> {
         match &self.permit {
             None => Ok(None),
-            Some(permit) => permit.issue().await.map(Some),
+            Some(permit) => {
+                let (deadline, proven) = permit.issue().await?;
+                if *self.database.get_or_init(|| proven) != proven {
+                    return Err(permit.refused_for_another_database());
+                }
+                Ok(Some(deadline))
+            }
         }
     }
 

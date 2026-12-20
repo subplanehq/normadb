@@ -362,7 +362,11 @@ Why F1 and F2 are enough:
 3. In the second case, `_normadb.json` was already gone, because DELETE
    removes it first, so the renewal fails.
 4. A re-created database at the same location has a new `db_id`, so an
-   old node's renewal fails there too.
+   old node's renewal fails there too. Each opened store binds its client
+   to the `db_id` of the first manifest it reads (or, failing that, to the
+   permit's first proof), and refuses to write under a permit proven for
+   another database, so a store opened before a re-creation never writes
+   into the new one.
 
 TLC checks this argument, including the read order and the delete order.
 
@@ -450,7 +454,7 @@ HTTP clients.
 
 Tests: `crates/normadb-store/tests/fence.rs` (a second node, a re-created
 database, shared revocation, background renewal, a local write past its
-bound, the head check) and `crates/normad/tests/delete_fence.rs` (another
+bound, the head check, a store opened before a re-creation) and `crates/normad/tests/delete_fence.rs` (another
 node, an evicted handle's committer, a hung holder, a resumed deletion
 waiting again, a re-created database).
 

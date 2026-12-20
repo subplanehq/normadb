@@ -232,3 +232,33 @@ async fn a_head_this_store_published_is_gone_once_the_log_is_deleted() {
     let e = store.find_head_tx(None).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound, "{e}");
 }
+
+#[tokio::test]
+async fn a_store_never_writes_into_a_database_created_after_it_opened() {
+    let (creator, other) = shared();
+    create(&creator, db_id()).await;
+    commit_chain(&DatabaseStore::new(creator.clone()), 1).await;
+    let node_b = WritePermits::new(timing());
+    let opened = DatabaseStore::new(node_b.fence(LOCATION, other.clone()));
+    assert_eq!(opened.read_head(None).await.unwrap().0.db_id, db_id());
+
+    erase(&creator).await;
+    create(&creator, DbId::generate()).await;
+
+    assert_eq!(
+        refused(
+            opened
+                .client()
+                .put_overwrite("leases/b.json", Bytes::from_static(b"1"))
+                .await
+        ),
+        ErrorCode::NotFound,
+        "a store opened on the first database is refused by a permit proven for the second"
+    );
+    assert!(creator.get_opt("leases/b.json").await.unwrap().is_none());
+    node_b
+        .fence(LOCATION, other)
+        .put_overwrite("leases/b.json", Bytes::from_static(b"2"))
+        .await
+        .unwrap();
+}
