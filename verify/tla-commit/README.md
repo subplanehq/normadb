@@ -214,14 +214,17 @@ safety property.
 | Config | Constants | Result | Distinct states | Depth | Time |
 |---|---|---|---|---|---|
 | `MC.cfg` | `Writes = {b1}`, `ErasedItems = {b1}`, `MaxTx = 5` | no violation | 1,606,514 | 37 | 3m17s |
-| `MCDeep.cfg` | as `MC.cfg`, `MaxTx = 6`, `SYMMETRY Symm` (processes) | no violation | 10,460,103 | 48 | 21m55s |
+| `MCDeep.cfg` | as `MC.cfg`, `MaxTx = 6`, `SYMMETRY Symm` (processes) | no violation | 11,051,400 | 48 | 25m8s |
 | `MCTwoWrites.cfg` | `Writes = {b1, b2}`, `ErasedItems = {}`, `MaxTx = 5`, `SYMMETRY SymmWrites` | no violation | 411,483 | 37 | 59s |
 | `SharedWriterId.cfg` | as `MC.cfg`, `SharedWriterId = TRUE` | no violation with the F1 fix (before: `UniqueEpochOwner` violated, 6 states) | 989,988 | 37 | 2m6s |
 | `SharedWriterIdConsequence.cfg` | as above, without `UniqueEpochOwner` | no violation with the F1 fix (before: `AtMostOneCommitPerBatch` violated, 13 states) | 989,988 | 37 | 2m14s |
 | `SharedWriterIdDurability.cfg` | as above, without both, `MaxTx = 4`, `SYMMETRY Symm` | no violation before the fix: twin committers still lost no acked commit (not re-run) | 1,005,297 | 57 | 1m49s |
 
-`MC.cfg`, `MCTwoWrites.cfg` and both `SharedWriterId` configs were re-run
-after the F1 fix; `MCDeep.cfg` and `Mutation_noloadfence.cfg` were not. Two writes plus an erase at `MaxTx = 5` grew past 4.2M distinct
+`MC.cfg`, `MCDeep.cfg`, `MCTwoWrites.cfg`, both `SharedWriterId` configs
+and `Mutation_noloadfence.cfg` were re-run after the F1 fix, and each run
+was exhaustive. A first `MCDeep.cfg` re-run on a heavily loaded machine
+hit the 30-minute cap at 8,591,555 distinct states with 499,406 queued;
+the table shows the second, complete run. Two writes plus an erase at `MaxTx = 5` grew past 4.2M distinct
 states with a still-growing queue and was stopped, so that combination is
 not covered. `SharedWriterIdDurability` at `MaxTx = 5` was also stopped,
 at 5.2M states.
@@ -231,15 +234,13 @@ at 5.2M states.
 `Mutation` switches one code path to a wrong variant. Each run below uses
 `MC.cfg` with only `Mutation` changed (`Mutation_<name>.cfg`). The default
 `"none"` is the code as it is, so leaving the switch in the spec is the same
-as reverting each planted bug. The violating mutations were re-run after
-the F1 fix. `noloadfence` ran before two edits that left
-behaviour unchanged (a dead `IF FALSE` branch was dropped, and one
-operator was renamed).
+as reverting each planted bug. All mutations, `noloadfence` included, were
+re-run after the F1 fix.
 
 | Mutation | Code changed | Expected | TLC |
 |---|---|---|---|
 | `nofence` | drop both fence checks (`lifecycle.rs:239`, `commits.rs:73`) | stale epoch lands | `EpochMonotone` violated, 9 states |
-| `noloadfence` | drop only the `load_head` check | the store check still fences | no violation: 9,435,450 distinct states, depth 50, 17m18s |
+| `noloadfence` | drop only the `load_head` check | the store check still fences | no violation, exhaustive: 9,653,328 distinct states, depth 50, 24m9s |
 | `staleflush` | `commit_wal_flush` keeps the WAL tail of the snapshot head instead of the reloaded head (`attempt.rs:556`) | acked commit lost | `AckedDurable` violated, 18 states |
 | `nobytecmp` | revert 9fe5422: a create that finds its own bytes is a lost race | duplicate batch | `AtMostOneCommitPerBatch` violated, 9 states |
 | `epochbytecmp` | revert the F1 fix: an epoch create that finds its own bytes wins (`SharedWriterId = TRUE`) | shared epoch, duplicate batch | `UniqueEpochOwner` violated, 6 states; `AtMostOneCommitPerBatch` violated, 13 states (`Mutation_epochbytecmpConsequence.cfg`) |
