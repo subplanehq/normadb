@@ -288,8 +288,15 @@ async fn a_full_write_ahead_log_refuses_before_writing_with_retry_after() {
         "a refused write commits nothing: {found}"
     );
 
+    let refused_head = alice.get("/v1/db/law/head").await.ok(200)["tx"]
+        .as_u64()
+        .unwrap();
+    assert!(refused_head > head, "the refused write reserved its ids");
+
     std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = writer.post("/v1/db/law/mutate", &second).await.ok(200);
+    let mut pinned = second.clone();
+    pinned["expected_head_tx"] = json!(head);
+    let out = writer.post("/v1/db/law/mutate", &pinned).await.ok(200);
     assert!(out["tx"].as_u64().unwrap() > head, "{out}");
     assert_eq!(
         out["assigned"]["nodes"].as_object().unwrap().len(),
