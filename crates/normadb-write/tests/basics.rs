@@ -242,7 +242,15 @@ async fn batch_ids_are_idempotent() {
         .version("v", "/s/1", "Text.", json!({}));
     let o1 = db.ok(&b).await;
     let o2 = db.ok(&b).await;
-    assert_eq!(o1, o2);
+    assert!(!o1.idempotent_replay);
+    assert!(o2.idempotent_replay, "the second commit is a replay");
+    assert_eq!(
+        o2,
+        normadb_write::commit::CommitOutcome {
+            idempotent_replay: true,
+            ..o1.clone()
+        }
+    );
     assert_eq!(db.head().await.tx, o1.tx);
     assert_eq!(db.c.outcome(&b.id()).await, Some(o1));
 }

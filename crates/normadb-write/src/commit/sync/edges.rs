@@ -10,6 +10,7 @@ use normadb_types::{
 use crate::commit::context::edge_alive;
 
 use super::diff::{span_matches, Cur, SpanCmp};
+use super::origins::Origin;
 use super::plan::Planner;
 use super::types::{SyncEdge, SYNC_KEY_ATTR};
 
@@ -104,7 +105,7 @@ impl<'a> Planner<'a> {
     pub(super) fn edges(&mut self, index: &BTreeMap<NodeId, Vec<EdgeId>>) -> Result<()> {
         let req = self.req;
         let mut keys: BTreeSet<(&str, &str, &str, Option<&str>)> = BTreeSet::new();
-        for e in &req.edges {
+        for (i, e) in req.edges.iter().enumerate() {
             let key = (
                 e.kind.as_str(),
                 e.src_uri.as_str(),
@@ -112,12 +113,13 @@ impl<'a> Planner<'a> {
                 e.sync_key.as_deref(),
             );
             if !keys.insert(key) {
-                return Err(NormaError::invalid_request(format!(
+                return Err(Origin::Edge(i).name(NormaError::invalid_request(format!(
                     "edge {:?} from {:?} to {:?} with sync_key {:?} appears twice",
                     e.kind, e.src_uri, e.dst_uri, e.sync_key
-                )));
+                ))));
             }
-            self.edge(e, index)?;
+            self.edge(e, index).map_err(|e| Origin::Edge(i).name(e))?;
+            self.origins.close(Origin::Edge(i), &self.batch);
         }
         Ok(())
     }

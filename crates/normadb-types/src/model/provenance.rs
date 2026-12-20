@@ -70,3 +70,24 @@ pub enum CommitKind {
     /// Committer epoch change.
     Epoch,
 }
+
+impl CommitKind {
+    /// Whether a commit of this kind leaves every row and every rule that
+    /// reads them as they were: a compaction (WAL flushes included), an ID
+    /// reservation or a committer epoch change. A write planned against
+    /// the commit before it plans the same against it.
+    #[must_use]
+    #[inline]
+    pub const fn is_data_neutral(self) -> bool {
+        match self {
+            Self::Compaction | Self::Reserve | Self::Epoch => true,
+            Self::Create
+            | Self::Ingest
+            | Self::State
+            | Self::Erase
+            | Self::Rollback
+            | Self::Pack
+            | Self::Settings => false,
+        }
+    }
+}

@@ -5,8 +5,10 @@
 //!
 //! * [`validate`] checks one commit's rows against the head. Every
 //!   violation in the batch is collected; nothing stops at the first one.
-//!   The result is `invariant_violation` with one detail per violation, or
-//!   `review_required` when the only failures are review rules (K7).
+//!   The result is `invariant_violation` with one detail per violation;
+//!   else `conflict` (rule [`DUPLICATE_REVIEW_RULE`]) when a review repeats
+//!   one already recorded; else `review_required` when the only failures
+//!   are review rules (K7).
 //! * [`validate_database_state`] (in `database`) checks the whole live state
 //!   of a database: K1, K2, K4, K5, K8–K12, K14, K15 and every pack invariant of the
 //!   given pack. K3, K6, K7 and K13 are properties of commits, not of a
@@ -68,6 +70,11 @@ pub(crate) use database::validate_snapshot_invariants_with;
 pub use database::{validate_database_state, validate_snapshot_invariants, StateValidation};
 
 /// Which checks apply to a commit.
+/// The rule of a review that repeats one its principal already recorded on
+/// the same target, with the same verdict and tier, since the target's last
+/// state change, in a commit that changes nothing about the target.
+pub const DUPLICATE_REVIEW_RULE: &str = "duplicate_review";
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ValidationMode {
     /// Every kernel and pack invariant (ingest and state commits).
@@ -194,6 +201,7 @@ pub(super) struct Validator<'a> {
     pub(super) i: &'a ValidationInput<'a>,
     pub(super) errors: Vec<ErrorDetail>,
     pub(super) review_errors: Vec<ErrorDetail>,
+    pub(super) duplicates: Vec<ErrorDetail>,
     pub(super) texts: BTreeMap<VersionId, String>,
     pub(super) new_versions: BTreeSet<VersionId>,
     pub(super) new_edges: BTreeSet<EdgeId>,
@@ -225,6 +233,7 @@ pub(crate) fn validate(i: &ValidationInput<'_>) -> Result<()> {
         i,
         errors: Vec::new(),
         review_errors: Vec::new(),
+        duplicates: Vec::new(),
         texts,
         new_versions: d.versions.iter().map(|x| x.version_id).collect(),
         new_edges: d.edges.iter().map(|x| x.edge_id).collect(),
@@ -238,6 +247,9 @@ pub(crate) fn validate(i: &ValidationInput<'_>) -> Result<()> {
     v.k5_k6();
     if i.mode.full() {
         v.k7();
+    }
+    if i.mode == ValidationMode::Full {
+        v.duplicate_reviews();
     }
     v.k8();
     if i.mode != ValidationMode::Erase {
@@ -262,6 +274,14 @@ pub(crate) fn validate(i: &ValidationInput<'_>) -> Result<()> {
             ErrorCode::InvariantViolation,
             format!("the commit violates {n} invariant(s)"),
             all,
+        ));
+    }
+    if !v.duplicates.is_empty() {
+        let n = v.duplicates.len();
+        return Err(NormaError::with_details(
+            ErrorCode::Conflict,
+            format!("{n} review(s) repeat a review already recorded"),
+            v.duplicates,
         ));
     }
     if !v.review_errors.is_empty() {

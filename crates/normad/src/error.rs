@@ -1,22 +1,51 @@
 //! HTTP error responses: the exact envelope and status of spec 08 §8,
 //! with a short fix for the common rules and `Retry-After` on every
-//! retryable refusal.
+//! refusal that clears with time.
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use normadb_types::{ErrorCode, NormaError};
-use normadb_write::commit::BACKPRESSURE_RULE;
+use normadb_store::WRITE_PERMIT_RULE;
+use normadb_types::{ErrorCode, ErrorDetail, NormaError};
+use normadb_write::commit::{BACKPRESSURE_RULE, DUPLICATE_REVIEW_RULE};
 
 use crate::middleware::TX_HEADER;
 
-/// Seconds a client waits before retrying a retryable (`unavailable`)
-/// refusal: a full write-ahead log waits for the flush the refusal
-/// started, anything else one second.
-fn retry_after_secs(rule: Option<&str>) -> u32 {
+/// The rule of an `unavailable` refusal for a database whose manifest log
+/// holds no commit: only creating the database (or repairing its storage)
+/// clears it.
+pub const NO_COMMIT_RULE: &str = "no_commit";
+
+/// The rule of an `unavailable` refusal of a read by a process configured
+/// without the `query` role: only another node, or a restart with the
+/// role, serves it.
+pub const QUERY_ROLE_RULE: &str = "query_role";
+
+/// Seconds a client waits before retrying an `unavailable` refusal, or
+/// `None` when the refusal cannot clear by itself and must not be retried:
+/// a full write-ahead log waits for the flush the refusal started, every
+/// other refusal that clears with time (a timeout, a store or committer
+/// error, a committer starting, a missing object or stale sidecar under
+/// maintenance) one second.
+fn retry_after_secs(rule: Option<&str>) -> Option<u32> {
     match rule {
-        Some(BACKPRESSURE_RULE) => 2,
-        _ => 1,
+        Some(BACKPRESSURE_RULE) => Some(2),
+        Some(NO_COMMIT_RULE | QUERY_ROLE_RULE) => None,
+        _ => Some(1),
     }
+}
+
+/// The `unavailable` error of database `db`, whose manifest log holds no
+/// commit.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn no_commit(db: &str) -> NormaError {
+    let message = format!("database {db:?} has no commit yet");
+    NormaError::with_details(
+        ErrorCode::Unavailable,
+        message.clone(),
+        vec![ErrorDetail::rule(NO_COMMIT_RULE, message)],
+    )
 }
 
 /// The short imperative fix of a violated rule, for the rules a client can
@@ -42,6 +71,11 @@ fn rule_hint(rule: &str) -> Option<&'static str> {
         "idempotency_key" => "use a new Idempotency-Key for a different request",
         BACKPRESSURE_RULE => "retry after Retry-After seconds; nothing was written",
         "missing_object" => "retry later; if it persists, verify the database",
+        DUPLICATE_REVIEW_RULE => {
+            "drop the repeated review; to verify with the reviews already recorded, PATCH the state"
+        }
+        NO_COMMIT_RULE => "create the database again or repair its storage; retrying does not help",
+        QUERY_ROLE_RULE => "send reads to a node with the query role",
         "stale_sidecar" => "retry later; background maintenance is rebuilding the index",
         "flush_removal" | "group_conflict" => {
             "send the request again; a concurrent commit got in first"
@@ -54,6 +88,23 @@ fn rule_hint(rule: &str) -> Option<&'static str> {
 /// response (read by the metrics middleware).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ErrorCodeExt(pub ErrorCode);
+
+/// A response extension carrying the reason of a `not_found` the storage
+/// layer raised rather than the request (the manifest log is empty or
+/// gone, or the location's write permit refuses), which the request log
+/// reports as a warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageNotFound(pub String);
+
+impl StorageNotFound {
+    /// The extension of `e` when it is a `not_found` of the storage layer.
+    #[must_use]
+    pub fn of(e: &NormaError) -> Option<Self> {
+        let from_store =
+            e.message().starts_with("the manifest log is ") || e.rule() == Some(WRITE_PERMIT_RULE);
+        (e.code() == ErrorCode::NotFound && from_store).then(|| Self(e.message().to_owned()))
+    }
+}
 
 /// An error returned by a handler: a [`NormaError`] plus the commit the
 /// request was served against, when one is known.
@@ -146,11 +197,15 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let Self { error, tx } = self;
         let code = error.code();
-        let retry_after = code.is_retryable().then(|| retry_after_secs(error.rule()));
+        let retry_after = code
+            .is_retryable()
+            .then(|| retry_after_secs(error.rule()))
+            .flatten();
         let error = match (error.hint(), error.rule().and_then(rule_hint)) {
             (None, Some(hint)) => error.with_hint(hint),
             _ => error,
         };
+        let storage = StorageNotFound::of(&error);
         let status =
             StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         if status.is_server_error() {
@@ -175,6 +230,9 @@ impl IntoResponse for ApiError {
                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         resp.extensions_mut().insert(ErrorCodeExt(code));
+        if let Some(storage) = storage {
+            resp.extensions_mut().insert(storage);
+        }
         resp
     }
 }
@@ -184,8 +242,6 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 #[cfg(test)]
 mod tests {
-    use normadb_types::ErrorDetail;
-
     use super::*;
 
     async fn render(e: ApiError) -> (Response, serde_json::Value) {
@@ -200,6 +256,26 @@ mod tests {
         r.headers()
             .get(header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn storage_not_found_is_marked_for_the_request_log() {
+        let empty = NormaError::new(ErrorCode::NotFound, "the manifest log is empty");
+        let (r, v) = render(empty.into()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(v["error"]["message"], "the manifest log is empty");
+        assert_eq!(
+            r.extensions().get::<StorageNotFound>(),
+            Some(&StorageNotFound("the manifest log is empty".to_owned()))
+        );
+        let fenced = NormaError::with_details(
+            ErrorCode::NotFound,
+            "writes are refused",
+            vec![ErrorDetail::rule(WRITE_PERMIT_RULE, "writes are refused")],
+        );
+        assert!(StorageNotFound::of(&fenced).is_some());
+        let (r, _) = render(ApiError::not_found("unknown batch")).await;
+        assert!(r.extensions().get::<StorageNotFound>().is_none());
     }
 
     #[tokio::test]
@@ -218,6 +294,24 @@ mod tests {
         let (r, v) = render(ApiError::new(ErrorCode::Unavailable, "later")).await;
         assert_eq!(retry_after(&r), Some("1"));
         assert!(v["error"].get("hint").is_none(), "{v}");
+
+        for (e, rule) in [
+            (no_commit("law"), NO_COMMIT_RULE),
+            (
+                NormaError::with_details(
+                    ErrorCode::Unavailable,
+                    "no role",
+                    vec![ErrorDetail::rule(QUERY_ROLE_RULE, "no role")],
+                ),
+                QUERY_ROLE_RULE,
+            ),
+        ] {
+            let (r, v) = render(e.into()).await;
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(retry_after(&r), None, "{rule} cannot clear by itself");
+            assert_eq!(v["error"]["rule"], rule);
+            assert!(v["error"]["hint"].is_string(), "{v}");
+        }
 
         let (r, v) = render(NormaError::invariant("K13", "note").into()).await;
         assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);

@@ -7,7 +7,7 @@ use normadb_types::{ErrorCode, Sha256, TimestampUs, Tx};
 use normadb_write::build::{CompactSnapshot, SnapshotView};
 use normadb_write::commit::{Committer, GroupCommitter, GroupConfig, OverlayBase, WalFlushHook};
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{no_commit, ApiError, ApiResult};
 use crate::maintenance::{flush_wal, WalFlusher};
 
 use super::handle::DbHandle;
@@ -323,10 +323,7 @@ impl DbHandle {
     #[cold]
     #[inline(never)]
     fn no_commit_yet(&self) -> ApiError {
-        ApiError::new(
-            ErrorCode::Unavailable,
-            format!("database {:?} has no commit yet", self.name),
-        )
+        no_commit(&self.name).into()
     }
 
     /// The committer of this process when it is running and not fenced,

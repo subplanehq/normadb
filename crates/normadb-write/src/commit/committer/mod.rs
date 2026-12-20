@@ -66,7 +66,7 @@ use crate::commit::group::WalFlushHook;
 use crate::commit::validate::ValidationMode;
 
 pub use planning::{
-    estimate_ids, CommitOutcome, IdCountRequest, StageOptions, MAX_BUILD_ATTEMPTS,
+    estimate_ids, pin_holds, CommitOutcome, IdCountRequest, StageOptions, MAX_BUILD_ATTEMPTS,
     MAX_CACHED_OUTCOMES, MAX_SNAPSHOT_CATCH_UP, RESERVE_BLOCK,
 };
 
@@ -312,7 +312,6 @@ pub struct Committer {
     store: Arc<DatabaseStore>,
     writer_id: String,
     epoch: u64,
-    epoch_tx: Tx,
     fence: AtomicU8,
     /// Closed when the committer is dropped: no one holds it anymore.
     alive: tokio::sync::watch::Sender<()>,

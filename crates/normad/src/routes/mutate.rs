@@ -14,7 +14,7 @@ use normadb_write::build::{
     InputResolution, InputReview, InputSpan, InputState, InputStateChange, InputStatePatchSet,
     InputVector, InputVersion, ItemRef, StagedBatch, TargetId,
 };
-use normadb_write::commit::{request_digest, GroupCommitOutcome, GroupOp};
+use normadb_write::commit::{request_digest, BatchLocator, GroupCommitOutcome, GroupOp};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -183,20 +183,22 @@ impl MutateRequest {
     pub(super) fn locator(&self, root: Option<&'static str>) -> Locator {
         Locator {
             root,
-            nodes: self.nodes.iter().map(|n| n.uri.clone()).collect(),
-            versions: self
-                .versions
-                .iter()
-                .enumerate()
-                .map(|(i, v)| version_ref(i, v))
-                .collect(),
-            edges: self.edges.iter().map(|e| e.ref_.clone()).collect(),
-            mentions: self.mentions.iter().map(|m| m.ref_.clone()).collect(),
-            state_changes: self
-                .state_changes
-                .iter()
-                .map(|c| (c.target.target_type, c.target.id))
-                .collect(),
+            items: BatchLocator {
+                nodes: self.nodes.iter().map(|n| n.uri.clone()).collect(),
+                versions: self
+                    .versions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| version_ref(i, v))
+                    .collect(),
+                edges: self.edges.iter().map(|e| e.ref_.clone()).collect(),
+                mentions: self.mentions.iter().map(|m| m.ref_.clone()).collect(),
+                state_changes: self
+                    .state_changes
+                    .iter()
+                    .map(|c| (c.target.target_type, c.target.id))
+                    .collect(),
+            },
         }
     }
 

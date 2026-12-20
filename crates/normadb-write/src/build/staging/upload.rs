@@ -77,7 +77,7 @@ pub fn parse_upload<T: DeserializeOwned>(content_type: &str, bytes: &[u8]) -> Re
 /// # Errors
 ///
 /// `invalid_request` if the body is not UTF-8 or a line does not parse
-/// (the message names the 1-based line).
+/// (the message names the 1-based line, `param` the 0-based row `[i]`).
 pub fn parse_ndjson<T: DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| NormaError::invalid_request(format!("NDJSON body is not UTF-8: {e}")))?;
@@ -85,8 +85,10 @@ pub fn parse_ndjson<T: DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
         .enumerate()
         .filter(|(_, l)| !l.trim().is_empty())
         .map(|(i, l)| {
-            serde_json::from_str(l)
-                .map_err(|e| NormaError::invalid_request(format!("NDJSON line {}: {e}", i + 1)))
+            serde_json::from_str(l).map_err(|e| {
+                NormaError::invalid_request(format!("NDJSON line {}: {e}", i + 1))
+                    .with_param(format!("[{i}]"))
+            })
         })
         .collect()
 }

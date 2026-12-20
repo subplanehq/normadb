@@ -1107,12 +1107,33 @@ async fn reviews(rec: &mut Rec) {
 
     let (db, v) = setup().await;
     let a = review(&db, &human("bob"), v, "approve").await;
-    let b = review(&db, &human("bob"), v, "approve").await;
+    let again = db
+        .committer
+        .submit_reviews(
+            ReviewsRequest {
+                reviews: vec![ReviewSubmission {
+                    target_type: TargetType::Version,
+                    target_id: v,
+                    verdict: "approve".into(),
+                    tier: Some("reviewed".into()),
+                    note: None,
+                }],
+                apply: true,
+            },
+            &human("bob"),
+        )
+        .await;
+    rec.rejected(
+        "review.duplicate_review",
+        again,
+        ErrorCode::Conflict,
+        "duplicate_review",
+    );
     let c = review(&db, &human("carol"), v, "approve").await;
     rec.check(
         "review.distinct_principals",
-        !a.verified && !b.verified && b.remaining_approvals == 1 && c.verified,
-        "the same principal twice counts once; a second principal verifies",
+        !a.verified && a.remaining_approvals == 1 && c.verified,
+        "one principal counts once; a second principal verifies",
     );
 
     let (db, v) = setup().await;

@@ -10,7 +10,7 @@ use normadb_pack::DomainPack;
 use normadb_store::{CommitSummary, DatabaseStore};
 use normadb_types::{CommitKind, DbSettings, TargetType, TimestampUs};
 use normadb_write::build::{Layered, SegmentBuilder};
-use normadb_write::commit::{estimate_ids, validate_database_state, Committer};
+use normadb_write::commit::{estimate_ids, validate_database_state, CommitOutcome, Committer};
 use serde_json::json;
 
 fn batch() -> B {
@@ -36,7 +36,12 @@ async fn a_batch_committed_before_a_restart_is_not_committed_again() {
     assert_eq!(after_start.kind, CommitKind::Epoch);
 
     let o2 = c2.stage_build_and_commit(&b.0, &alice()).await.unwrap();
-    assert_eq!(o2, o1, "same tx, hash, kind, segments and assigned IDs");
+    assert!(o2.idempotent_replay);
+    let replay = CommitOutcome {
+        idempotent_replay: true,
+        ..o1.clone()
+    };
+    assert_eq!(o2, replay, "same tx, hash, kind, segments and assigned IDs");
     let head = store.read_head(None).await.unwrap().0;
     assert_eq!(head.tx, after_start.tx, "no new commit");
 
@@ -55,7 +60,7 @@ async fn a_batch_committed_before_a_restart_is_not_committed_again() {
         .unwrap();
     assert_ne!(req.assigned.versions, o1.assigned.versions);
     let o3 = c2.commit_request(req).await.unwrap();
-    assert_eq!(o3, o1);
+    assert_eq!(o3, replay);
     let after = store.read_head(None).await.unwrap().0;
     assert_eq!(after.tx, head.tx, "still no new commit");
     assert_eq!(c2.outcome(&b.id()).await, Some(o1));

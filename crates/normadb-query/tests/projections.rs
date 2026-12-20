@@ -266,6 +266,18 @@ async fn overlays_project_identically_in_index_and_reconstructed_modes() {
     assert_eq!(v.details.reviews.as_ref().unwrap().len(), 1);
 }
 
+fn editor(i: usize) -> normadb_types::Identity {
+    ident(
+        &format!("editor-{i}"),
+        &[],
+        &[
+            normadb_types::Permission::Read,
+            normadb_types::Permission::Write,
+            normadb_types::Permission::Review,
+        ],
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reviews_spread_over_many_segments_are_read_only_for_wanted_versions() {
     let db = db(LEGAL).await;
@@ -290,9 +302,11 @@ async fn reviews_spread_over_many_segments_are_read_only_for_wanted_versions() {
             .approve("version", &format!("v{i}"));
         if i > 0 {
             b = b.approve_id("version", versions[0]);
+        }
+        if i > 1 {
             b = b.approve_id("version", versions[i - 1]);
         }
-        let o = db.ok(&b).await;
+        let o = db.c.stage_build_and_commit(&b.0, &editor(i)).await.unwrap();
         let vid_i = vid(&o, &format!("v{i}"));
         versions.push(vid_i.get());
         uris.push(uri);
@@ -319,7 +333,7 @@ async fn reviews_spread_over_many_segments_are_read_only_for_wanted_versions() {
         .iter()
         .map(|r| (r.version.version_id.get(), &r.version))
         .collect();
-    for (index, expected_reviews) in [(0usize, 9usize), (3, 2), (5, 2)] {
+    for (index, expected_reviews) in [(0usize, 8usize), (3, 2), (5, 2)] {
         let row = by_vid[&versions[index]];
         assert_eq!(
             row.details.reviews.as_ref().unwrap().len(),
@@ -334,7 +348,10 @@ async fn reviews_spread_over_many_segments_are_read_only_for_wanted_versions() {
             row.details.attrs.as_ref().unwrap()["population"],
             (100 + index).to_string()
         );
-        assert_eq!(row.details.created_by.as_deref(), Some("alice"));
+        assert_eq!(
+            row.details.created_by.as_deref(),
+            Some(editor(index).principal.as_str())
+        );
     }
 
     let lookup = db

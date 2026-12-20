@@ -19,6 +19,7 @@ mod equivalence;
 mod group;
 mod idempotency;
 mod layout;
+mod locate;
 mod overlay;
 mod patches;
 mod reviews;
@@ -34,8 +35,8 @@ pub use crate::commit::changelog::{
     derive_changes_from_wal, encode_change_rows, stored_wal_changes,
 };
 pub use crate::commit::committer::{
-    estimate_ids, CommitOutcome, Committer, IdCountRequest, StageOptions, MAX_BUILD_ATTEMPTS,
-    MAX_CACHED_OUTCOMES, MAX_SNAPSHOT_CATCH_UP, RESERVE_BLOCK,
+    estimate_ids, pin_holds, CommitOutcome, Committer, IdCountRequest, StageOptions,
+    MAX_BUILD_ATTEMPTS, MAX_CACHED_OUTCOMES, MAX_SNAPSHOT_CATCH_UP, RESERVE_BLOCK,
 };
 pub use crate::commit::conflict::{is_retryable_conflict, touch_set_of, RETRYABLE_CONFLICT_RULES};
 pub use crate::commit::group::{
@@ -46,6 +47,7 @@ pub use crate::commit::idempotency::{
     is_idempotency_key, request_digest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,
     REQUEST_DIGESTS_SUMMARY_KEY,
 };
+pub use crate::commit::locate::{BatchLocator, Located};
 pub use crate::commit::overlay::{
     evaluate_overlay, evaluate_overlay_on, EvaluatedOverlay, OverlayBase,
 };
@@ -60,7 +62,7 @@ pub use crate::commit::sync::{
     SyncScopeFilter, UpdateStrategy, SYNC_KEY_ATTR,
 };
 pub use crate::commit::validate::{
-    validate_database_state, validate_snapshot_invariants, StateValidation,
+    validate_database_state, validate_snapshot_invariants, StateValidation, DUPLICATE_REVIEW_RULE,
 };
 pub use crate::commit::wal::{
     build_wal_segment, wal_needed_edges, wal_needed_mentions, wal_needed_nodes, WalBuildContext,

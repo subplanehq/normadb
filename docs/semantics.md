@@ -55,7 +55,11 @@ over an interval).
   provenance and audit trail: `created_by` and `created_tx` record the
   committing principal and `tx`, their state rows carry that `tx` and the
   batch ID, and any `reviews` rows in the batch are recorded at the same
-  `tx`.
+  `tx`. A review that repeats one its principal already recorded on the same
+  target, with the same verdict and tier, since the target's last state
+  change (or earlier in the same commit) is refused with `conflict` (rule
+  `duplicate_review`) unless its commit also changes the target's state:
+  the review rules would not count it again, so the commit would do nothing.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist. An edge is listed only when the caller can read both its
@@ -147,10 +151,17 @@ A violation by an item that is new in the rejected request names the
 request's `ref` (a node's `uri`) in its target, next to the ID that was
 never committed.
 
-Every `unavailable` (503) response, and every 429, 502 or 504 the server
-produces, carries `Retry-After` in whole seconds: 2 for `wal_backpressure`,
-1 otherwise. Clients retry them with backoff, and never retry other 4xx or
-500 responses.
+Every `unavailable` (503) response that clears with time, and every 429,
+502 or 504 the server produces, carries `Retry-After` in whole seconds: 2
+for `wal_backpressure` (the flush the refusal started frees the log), 1 for
+the rest (a request timeout, a store or committer error, a committer
+starting or restarting, `missing_object` while a reader catches up with
+garbage collection, `stale_sidecar` while maintenance rebuilds an index).
+A 503 that cannot clear by itself carries no `Retry-After`: `no_commit`
+(the database's manifest log holds no commit; only creating the database
+or repairing its storage fixes it) and `query_role` (the process does not
+serve reads; another node must). Clients retry a 503 only when it carries
+`Retry-After`, with backoff, and never retry other 4xx or 500 responses.
 
 - **Pre-work refusal.** `wal_backpressure` is the only 503 that guarantees
   nothing was written. The committer refuses it at the start of a commit
@@ -161,10 +172,13 @@ produces, carries `Retry-After` in whole seconds: 2 for `wal_backpressure`,
 - **Unknown outcome.** Any other 503 (a request timeout, a store error,
   `missing_object`) may arrive after the write committed. Clients retry it
   only for reads and for writes that carry an `Idempotency-Key`.
-- **Head pins.** `expected_head_tx: N` holds while the head is `N`, or the
-  `epoch` commit that a committer adds on top of `N` when it takes over.
-  That commit changes no data, so a client can pin the tx `GET /head`
-  returned, even when its write starts the committer.
+- **Head pins.** `expected_head_tx: N` holds while every commit after `N`
+  is data-neutral: an `epoch` commit a committer adds when it takes over, a
+  `reserve` commit that raises the ID marks, or a `compaction` (WAL flushes
+  included). None of them changes a row or a rule, so a client can pin the
+  tx `GET /head` returned, even when its write starts the committer or is
+  resent after a `wal_backpressure` refusal. Any other commit after `N`
+  fails the pin with a `conflict` (rule `expected_head_tx`).
 
 ### Deleting a database and the write fence
 

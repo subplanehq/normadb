@@ -4,14 +4,13 @@ use crate::build::{CommitRequest, SegmentBuilder, StagedBatch};
 use normadb_types::{ErrorCode, Identity, NormaError, Result};
 
 use crate::commit::conflict::{check_conflicts, is_retryable_conflict};
-use crate::commit::idempotency::{check_replay, record_digests};
+use crate::commit::idempotency::record_digests;
+use crate::commit::locate::name_new_targets;
 use crate::commit::validate::ValidationMode;
 use crate::commit::wal_commit::is_wal_flush_required;
 
-use super::planning::{
-    check_pinned_head, estimate_ids, CommitOutcome, StageOptions, MAX_BUILD_ATTEMPTS,
-};
-use super::replay::AssignedSource;
+use super::planning::{estimate_ids, CommitOutcome, StageOptions, MAX_BUILD_ATTEMPTS};
+use super::replay::{cached_replay, AssignedSource};
 use super::{Committer, FactCommit, MainSegment};
 
 impl Committer {
@@ -35,8 +34,7 @@ impl Committer {
     ) -> Result<CommitOutcome> {
         let digest = opts.request_digest.as_ref();
         let mut st = self.state.lock().await;
-        if let Some((o, recorded)) = st.outcomes.get(req.batch_id.as_str()) {
-            check_replay(req.batch_id.as_str(), recorded.as_ref(), digest)?;
+        if let Some(o) = cached_replay(&mut st, req.batch_id.as_str(), digest)? {
             return Ok(o);
         }
         let (head, sha) = self.load_head(&mut st).await?;
@@ -50,7 +48,7 @@ impl Committer {
         {
             return Ok(o);
         }
-        check_pinned_head(head.tx, opts.expected_head_tx, self.epoch_tx)?;
+        self.check_pin(&head, opts.expected_head_tx).await?;
         let pack = self.store.read_pack(&head.pack).await?;
         let pre = self.head_snapshot(&mut st, &head, sha).await?;
         check_conflicts(&self.store, &req, &head, &*pre, &pack).await?;
@@ -95,13 +93,16 @@ impl Committer {
             run_triggers: true,
             wal: false,
         };
-        let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc)).await?;
+        let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc))
+            .await
+            .map_err(|e| name_new_targets(e, &req.assigned))?;
         let key = req.batch_id.as_str().to_owned();
         let outcome = CommitOutcome {
             batch_id: req.batch_id,
             tx: r.manifest.tx,
             manifest_sha256: r.sha,
             kind: r.manifest.kind,
+            idempotent_replay: false,
             assigned: req.assigned,
             triggered: r.triggered,
             segments: r.segments,
@@ -137,9 +138,10 @@ impl Committer {
 
     /// [`stage_build_and_commit`](Self::stage_build_and_commit) under
     /// `opts`: with `expected_head_tx`, every attempt builds on that head
-    /// and the commit is refused once the head has moved, atomically with
-    /// the commit (a `reserve` commit written for the build's own IDs moves
-    /// the pin along); a `request_digest` is recorded with the batch, and a
+    /// and the commit is refused once a commit after that head changed
+    /// data, atomically with the commit (data-neutral commits on top, such
+    /// as a `reserve` commit written for the build's own IDs, keep the pin);
+    /// a `request_digest` is recorded with the batch, and a
     /// replay of an already committed batch whose recorded digest differs
     /// is refused.
     ///
@@ -154,13 +156,12 @@ impl Committer {
         &self,
         batch: &StagedBatch,
         identity: &Identity,
-        mut opts: StageOptions,
+        opts: StageOptions,
     ) -> Result<CommitOutcome> {
         let digest = opts.request_digest.as_ref();
         {
             let mut st = self.state.lock().await;
-            if let Some((o, recorded)) = st.outcomes.get(batch.meta.batch_id.as_str()) {
-                check_replay(batch.meta.batch_id.as_str(), recorded.as_ref(), digest)?;
+            if let Some(o) = cached_replay(&mut st, batch.meta.batch_id.as_str(), digest)? {
                 return Ok(o);
             }
             self.load_head(&mut st).await?;
@@ -184,10 +185,9 @@ impl Committer {
             if wal_head {
                 return self.stage_through_wal(batch, identity, opts).await;
             }
-            let (reservation, pin) = self
+            let reservation = self
                 .reserve_ids_pinned(estimate_ids(batch), opts.expected_head_tx)
                 .await?;
-            opts.expected_head_tx = pin;
             let (head, snapshot) = {
                 let mut st = self.state.lock().await;
                 let (head, sha) = self.load_head(&mut st).await?;
@@ -195,7 +195,7 @@ impl Committer {
                 drop(st);
                 (head, snap)
             };
-            check_pinned_head(head.tx, opts.expected_head_tx, self.epoch_tx)?;
+            self.check_pin(&head, opts.expected_head_tx).await?;
             let target = head
                 .tx
                 .checked_next()
@@ -242,6 +242,7 @@ impl Committer {
             tx: o.tx,
             manifest_sha256: o.manifest_sha256,
             kind: o.kind,
+            idempotent_replay: o.idempotent_replay,
             assigned: o.assigned,
             triggered: o.triggered,
             segments: Vec::new(),

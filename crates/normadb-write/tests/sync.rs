@@ -22,7 +22,7 @@ use normadb_write::build::{
 use normadb_write::commit::{
     execute_sync_bulk, execute_sync_bulk_with, execute_sync_wal, plan_sync, plan_sync_as,
     sync_batch_id, sync_request_digest, Committer, GroupCommitter, GroupOp, StageOptions,
-    SyncOutcome, SyncRequest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,
+    SyncCounts, SyncOutcome, SyncRequest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,
     REQUEST_DIGESTS_SUMMARY_KEY,
 };
 use serde_json::{json, Value};
@@ -1190,6 +1190,13 @@ async fn a_keyed_bulk_sync_whose_key_commits_meanwhile_returns_that_commit() {
     let out = out.unwrap();
     assert_eq!(attempts, vec![0]);
     assert_eq!(out.batch_id, Some(sync_batch_id(Some("race-1")).unwrap()));
+    assert!(out.idempotent_replay, "{out:?}");
+    assert_eq!(
+        out.counts,
+        SyncCounts::default(),
+        "a replay changes nothing"
+    );
+    assert_eq!(out.tx.map(|t| t.get()), Some(env.head_tx().await));
     assert_eq!(out.assigned.versions.len(), 1, "{out:?}");
     assert_eq!(versions(&*env.snap().await, "/s/1").len(), 1);
 }

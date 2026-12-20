@@ -11,7 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use normadb_types::ErrorCode;
 
-use crate::error::{ApiError, ErrorCodeExt};
+use crate::error::{ApiError, ErrorCodeExt, StorageNotFound};
 use crate::state::AppState;
 
 /// The header naming the commit a response was served against.
@@ -151,6 +151,15 @@ pub async fn response_headers(
         .record_http(route, method.as_str(), status, elapsed);
     if let Some(ErrorCodeExt(code)) = resp.extensions().get::<ErrorCodeExt>() {
         st.metrics.record_error(code.as_str());
+    }
+    if let Some(StorageNotFound(reason)) = resp.extensions().get::<StorageNotFound>() {
+        tracing::warn!(
+            request_id = %request_id,
+            route,
+            %method,
+            reason = reason.as_str(),
+            "storage reported not_found"
+        );
     }
     let headers = resp.headers_mut();
     let mut id_buf = [0u8; ulid::ULID_LEN];

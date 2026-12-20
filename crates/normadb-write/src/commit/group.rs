@@ -53,7 +53,8 @@ pub struct GroupOp {
     pub batch: StagedBatch,
     /// The writing principal.
     pub identity: Identity,
-    /// Commit only while the head is this commit (`expected_head_tx`).
+    /// Commit only while no commit after this one changed data
+    /// (`expected_head_tx`).
     pub expected_head_tx: Option<Tx>,
     /// State-hash preconditions, checked against the state the operation
     /// commits on.

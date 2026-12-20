@@ -256,8 +256,7 @@ impl Committer {
         source: AssignedSource<'_>,
         digest: Option<&Sha256>,
     ) -> Result<Option<CommitOutcome>> {
-        if let Some((o, recorded)) = st.outcomes.get(batch_id.as_str()) {
-            check_replay(batch_id.as_str(), recorded.as_ref(), digest)?;
+        if let Some(o) = cached_replay(st, batch_id.as_str(), digest)? {
             return Ok(Some(o));
         }
         let Some(p) = self.prior_commit(st, batch_id.as_str()).await? else {
@@ -282,11 +281,12 @@ impl Committer {
             (AssignedSource::Request { assigned, .. }, None) => assigned.clone(),
             (AssignedSource::Batch(_), None) => AssignedIds::default(),
         };
-        let outcome = CommitOutcome {
+        let mut outcome = CommitOutcome {
             batch_id: batch_id.clone(),
             tx: p.tx,
             manifest_sha256: p.sha,
             kind: p.kind,
+            idempotent_replay: false,
             assigned,
             triggered: match &p.wal {
                 Some(_) => p
@@ -301,8 +301,28 @@ impl Committer {
         tracing::debug!(batch = %batch_id, tx = %p.tx, "batch already committed");
         st.outcomes
             .insert(batch_id.as_str().to_owned(), outcome.clone(), recorded);
+        outcome.idempotent_replay = true;
         Ok(Some(outcome))
     }
+}
+
+/// The original outcome of `batch_id` from this committer's own record,
+/// marked as a replay, when it has one.
+///
+/// # Errors
+///
+/// `conflict` when `digest` differs from the recorded request digest.
+pub(super) fn cached_replay(
+    st: &mut State,
+    batch_id: &str,
+    digest: Option<&Sha256>,
+) -> Result<Option<CommitOutcome>> {
+    let Some((mut o, recorded)) = st.outcomes.get(batch_id) else {
+        return Ok(None);
+    };
+    check_replay(batch_id, recorded.as_ref(), digest)?;
+    o.idempotent_replay = true;
+    Ok(Some(o))
 }
 
 /// Where the assigned IDs of an already committed batch are recovered from.
