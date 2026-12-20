@@ -24,11 +24,15 @@ use crate::state::AppState;
 
 #[cold]
 #[inline(never)]
-fn too_large(what: &str, limit: usize) -> ApiError {
-    ApiError::invalid(format!(
-        "the sync exceeds the interactive limit of {limit} {what}; \
-         submit it through POST /v1/db/{{db}}/sync/bulk"
-    ))
+fn too_large(what: &str, limit: usize, param: Option<&str>) -> ApiError {
+    ApiError::invalid_with(
+        format!(
+            "the sync exceeds the interactive limit of {limit} {what}; \
+             submit it through POST /v1/db/{{db}}/sync/bulk"
+        ),
+        param,
+        "split the sync or submit it through POST /v1/db/{db}/sync/bulk",
+    )
 }
 
 /// Whether the sync asks for a lifecycle other than `proposed`, which
@@ -107,11 +111,15 @@ pub(super) async fn sync(
 ) -> ApiResult<Reply> {
     let ctx = write_ctx(&st, body.headers(), &db).await?;
     if body.bytes().len() > MAX_INTERACTIVE_BYTES {
-        return Err(ctx.err(too_large("bytes", MAX_INTERACTIVE_BYTES)));
+        return Err(ctx.err(too_large("bytes", MAX_INTERACTIVE_BYTES, None)));
     }
     let req = prepare(&ctx, &body).map_err(|e| ctx.err(e))?;
     if req.items.len().saturating_add(req.edges.len()) > MAX_INTERACTIVE_ROWS {
-        return Err(ctx.err(too_large("items and edges", MAX_INTERACTIVE_ROWS)));
+        return Err(ctx.err(too_large(
+            "items and edges",
+            MAX_INTERACTIVE_ROWS,
+            Some("items"),
+        )));
     }
     let started = Instant::now();
     let out = run_wal(&ctx, &req, &ctx.identity)

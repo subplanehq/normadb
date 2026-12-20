@@ -304,3 +304,143 @@ async fn a_full_write_ahead_log_refuses_before_writing_with_retry_after() {
         "{out}"
     );
 }
+
+fn sync_item(uri: &str, lifecycle: &str) -> serde_json::Value {
+    let text = format!("Text of {uri}.");
+    json!({
+        "uri": uri,
+        "kind": "statute_section",
+        "scope": "us/ny",
+        "variant": "en",
+        "source": source(&format!("https://example.org{uri}")),
+        "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01", "tier": "machine",
+                  "lifecycle": lifecycle},
+        "passages": [{"seq": 0, "byte_start": 0, "byte_len": text.len()}],
+        "text": text,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_errors_name_the_item_and_field() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    create_legal(&anon, "law", None).await;
+    let alice = anon.as_("alice-token");
+    let writer = anon.as_("writer-token");
+
+    for path in ["/v1/db/law/sync", "/v1/db/law/sync/bulk"] {
+        let body = json!({"items": [sync_item(TS1, "proposed"), sync_item(TS2, "verified")]});
+        let e = check_error(&alice.post(path, &body).await, 422, "review_required");
+        assert_eq!(e["rule"], "K7", "{path}: {e}");
+        assert_eq!(e["param"], "items[1].state", "{path}: {e}");
+    }
+
+    let rec = ["/us/ny/rec/a", "/us/ny/rec/b"];
+    let seed = json!({"items": [sync_item(rec[0], "proposed"), sync_item(rec[1], "proposed")]});
+    writer.post("/v1/db/law/sync", &seed).await.ok(200);
+    let close = json!({
+        "mode": "scoped_reconcile",
+        "scope_filter": {"uri_prefix": "/us/ny/rec/"},
+        "missing_policy": {"action": "close_valid_to", "valid_to": "2024-01-01"},
+        "items": [sync_item(rec[0], "proposed")],
+    });
+    let e = check_error(
+        &writer.post("/v1/db/law/sync", &close).await,
+        422,
+        "invariant_violation",
+    );
+    assert_eq!(e["rule"], "K13", "{e}");
+    assert_eq!(e["param"], "missing_policy.correction", "{e}");
+
+    let unbounded = json!({"mode": "scoped_reconcile", "missing_policy": {"action": "retract"}});
+    let e = check_error(
+        &writer.post("/v1/db/law/sync", &unbounded).await,
+        400,
+        "invalid_request",
+    );
+    assert_eq!(e["param"], "scope_filter", "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_errors_name_the_payload_field() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    create_legal(&anon, "law", None).await;
+    let writer = anon.as_("writer-token");
+
+    let mut v = tversion("v1", TS1, T_ORIG, "2020-01-01", None);
+    v["state"]["valid_too"] = json!("2021-01-01");
+    let bad = json!({"payload": {"nodes": [tnode(TS1)], "versions": [v]}});
+    let e = check_error(
+        &writer.post("/v1/db/law/drafts", &bad).await,
+        400,
+        "invalid_request",
+    );
+    assert_eq!(e["param"], "payload.versions[0].state.valid_too", "{e}");
+
+    let payload = json!({"nodes": [tnode(TS1)],
+                         "versions": [tversion("v1", TS1, T_ORIG, "2020-01-01", None)]});
+    let d = writer
+        .post("/v1/db/law/drafts", &json!({"payload": payload}))
+        .await
+        .ok(201);
+    let path = format!("/v1/db/law/drafts/{}", d["draft_id"].as_str().unwrap());
+    let stale = json!({"expect_rev": 7, "payload": payload});
+    let e = check_error(
+        &writer.send_json("PUT", &path, &stale).await,
+        409,
+        "conflict",
+    );
+    assert_eq!(e["param"], "expect_rev", "{e}");
+    assert!(e["hint"].is_string(), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_errors_name_the_field_and_the_staged_row() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    create_legal(&anon, "law", None).await;
+    let alice = anon.as_("alice-token");
+
+    let e = check_error(
+        &alice
+            .post("/v1/db/law/batches", &json!({"producer": ""}))
+            .await,
+        400,
+        "invalid_request",
+    );
+    assert_eq!(e["param"], "producer", "{e}");
+    let e = check_error(
+        &alice
+            .post(
+                "/v1/db/law/batches",
+                &json!({"producer": "p", "batch_id": "not a ulid"}),
+            )
+            .await,
+        400,
+        "invalid_request",
+    );
+    assert_eq!(e["param"], "batch_id", "{e}");
+
+    let mut verified = tversion("v2", TS2, T_REPEAL, "2020-01-01", Some("2019-12-01"));
+    verified["state"]["lifecycle"] = json!("verified");
+    let st = run_batch(
+        &alice,
+        "law",
+        &[
+            ("nodes", vec![tnode(TS1), tnode(TS2)]),
+            (
+                "versions",
+                vec![
+                    tversion("v1", TS1, T_ORIG, "2020-01-01", Some("2019-12-01")),
+                    verified,
+                ],
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(st["state"], "rejected", "{st}");
+    let e = &st["error"];
+    assert_eq!(e["code"], "review_required", "{st}");
+    assert_eq!(e["param"], "versions[1].state", "{st}");
+}

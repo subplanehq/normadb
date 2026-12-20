@@ -1099,8 +1099,11 @@ async fn a_submitted_draft_is_verified_by_two_distinct_reviewers() {
 
     let r = bob.post("/v1/db/law/reviews", &body).await.ok(200);
     assert_progress(&r, false, 1);
-    let r = bob.post("/v1/db/law/reviews", &body).await.ok(200);
-    assert_progress(&r, false, 1);
+    let again = bob.post("/v1/db/law/reviews", &body).await.ok(409)["error"].clone();
+    assert_eq!(again["code"], "conflict", "{again}");
+    assert_eq!(again["rule"], "duplicate_review", "{again}");
+    assert_eq!(again["param"], "reviews[0]", "{again}");
+    assert!(again["hint"].is_string(), "{again}");
     let r = anon
         .as_("carol-token")
         .post("/v1/db/law/reviews", &body)

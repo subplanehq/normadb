@@ -215,6 +215,48 @@ fn tier_ok(pack: &DomainPack, have: &str, want: &str) -> bool {
     }
 }
 
+/// `e` with its `param` set to the review it is about, unless it names one:
+/// the staged `reviews` row its first violated rule names, or else the
+/// first review of the target it names.
+fn locate_review(req: &ReviewsBody, mut e: ApiError) -> ApiError {
+    if e.error.param().is_some() {
+        return e;
+    }
+    let rule = e.error.rule();
+    let Some(target) = e
+        .error
+        .details()
+        .iter()
+        .filter(|d| rule.is_none() || d.rule.as_deref() == rule)
+        .find_map(|d| d.target.as_ref())
+    else {
+        return e;
+    };
+    let row = target
+        .get("row")
+        .filter(|_| target.get("table").and_then(Value::as_str) == Some("reviews"))
+        .and_then(Value::as_u64)
+        .and_then(|r| usize::try_from(r).ok());
+    let named = || {
+        let t: TargetType = target.get("type")?.as_str()?.parse().ok()?;
+        let id = target.get("id")?.as_u64()?;
+        req.reviews
+            .iter()
+            .position(|r| r.target.target_type == t && r.target.id == id)
+    };
+    let Some(i) = row.or_else(named) else {
+        return e;
+    };
+    let field = match (e.error.code(), rule) {
+        (ErrorCode::NotFound, _) => ".target",
+        (_, Some("expect_tx")) => ".expect_tx",
+        (_, Some("expect_state_hash")) => ".expect_state_hash",
+        _ => "",
+    };
+    e.error = e.error.with_param(format!("reviews[{i}]{field}"));
+    e
+}
+
 /// Whether `body` needs the group-commit path.
 fn is_extended(body: &ReviewsBody, key: Option<&String>) -> bool {
     key.is_some()
@@ -243,9 +285,11 @@ pub(super) async fn reviews(
     let header = header_key(body.headers()).map_err(|e| ctx.err(e))?;
     let req: ReviewsBody = body.parse().map_err(|e| ctx.err(e))?;
     if req.reviews.len() > MAX_INTERACTIVE_ROWS {
-        return Err(ctx.err(ApiError::invalid(format!(
-            "the request exceeds the interactive limit of {MAX_INTERACTIVE_ROWS} rows"
-        ))));
+        return Err(ctx.err(ApiError::invalid_with(
+            format!("the request exceeds the interactive limit of {MAX_INTERACTIVE_ROWS} rows"),
+            Some("reviews"),
+            "split the reviews into several requests",
+        )));
     }
     let key = resolve_key(header, req.idempotency_key.clone(), None).map_err(|e| ctx.err(e))?;
     if is_extended(&req, key.as_ref()) {
@@ -259,13 +303,13 @@ async fn plain_reviews(st: &AppState, ctx: &DbCtx, req: ReviewsBody) -> ApiResul
     let request = ReviewsRequest {
         reviews: req
             .reviews
-            .into_iter()
+            .iter()
             .map(|r| ReviewSubmission {
                 target_type: r.target.target_type,
                 target_id: r.target.id,
                 verdict: verdict_name(r.verdict).to_owned(),
-                tier: r.tier,
-                note: r.note,
+                tier: r.tier.clone(),
+                note: r.note.clone(),
             })
             .collect(),
         apply: req.apply,
@@ -279,7 +323,7 @@ async fn plain_reviews(st: &AppState, ctx: &DbCtx, req: ReviewsBody) -> ApiResul
         }
         r => r,
     }
-    .map_err(|e| ctx.err(e))?;
+    .map_err(|e| ctx.err(locate_review(&req, e.into())))?;
     ctx.db.note_wal_written();
     ctx.db.record_commit("reviews", started);
     st.mark_dirty(&ctx.db.name);
@@ -313,7 +357,11 @@ fn plan_reviews(
     key: Option<&str>,
 ) -> ApiResult<Plan> {
     if req.reviews.is_empty() {
-        return Err(ApiError::invalid("no reviews"));
+        return Err(ApiError::invalid_with(
+            "no reviews",
+            Some("reviews"),
+            "send at least one review",
+        ));
     }
     let next_tx = snap
         .as_of()
@@ -321,10 +369,14 @@ fn plan_reviews(
         .ok_or_else(|| ApiError::invalid("tx overflow"))?;
     let mut order: Vec<(TargetType, u64)> = Vec::new();
     let mut seen = BTreeSet::new();
-    for r in &req.reviews {
+    for (i, r) in req.reviews.iter().enumerate() {
         let (t, id) = (r.target.target_type, r.target.id);
         let Some(it) = item(snap, t, id) else {
-            return Err(ApiError::not_found(format!("{t} {id} does not exist")));
+            return Err(
+                NormaError::new(ErrorCode::NotFound, format!("{t} {id} does not exist"))
+                    .with_param(format!("reviews[{i}].target"))
+                    .into(),
+            );
         };
         if let Some(expect) = r.expect_tx {
             if it.state_tx.get() != expect {
@@ -337,6 +389,7 @@ fn plan_reviews(
                     )
                     .with_target(json!({"type": t, "id": id}))],
                 )
+                .with_param(format!("reviews[{i}].expect_tx"))
                 .into());
             }
         }
@@ -448,9 +501,13 @@ fn plan_reviews(
     let mut op = GroupOp::new(batch, identity.clone());
     op.request_digest = digest;
     if let Some(t) = req.expected_head_tx {
-        op = op.with_expected_head_tx(
-            Tx::new(t).ok_or_else(|| ApiError::invalid("expected_head_tx must be at least 1"))?,
-        );
+        op = op.with_expected_head_tx(Tx::new(t).ok_or_else(|| {
+            ApiError::invalid_with(
+                "expected_head_tx must be at least 1",
+                Some("expected_head_tx"),
+                "pass the tx GET /head returns, or omit the field",
+            )
+        })?);
     }
     for r in &req.reviews {
         if let Some(h) = r.expect_state_hash {
@@ -480,7 +537,7 @@ async fn grouped_reviews(
     };
     let out = commit_op(st, ctx, plan.op, "reviews")
         .await
-        .map_err(|e| ctx.err(e))?;
+        .map_err(|e| ctx.err(locate_review(&req, e)))?;
     let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
     let snap = state.snapshot();
     let mut used = BTreeSet::new();

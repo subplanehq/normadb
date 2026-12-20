@@ -8,8 +8,8 @@ use bytes::Bytes;
 use normadb_store::layout;
 use normadb_types::{BatchId, ErrorCode, Identity, NormaError, Sha256};
 use normadb_write::build::staging::{load_staged_batch, save_built};
-use normadb_write::build::{AssignedIds, SegmentBuilder};
-use normadb_write::commit::estimate_ids;
+use normadb_write::build::{AssignedIds, SegmentBuilder, StagedBatch};
+use normadb_write::commit::{estimate_ids, BatchLocator};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiResult};
@@ -277,12 +277,26 @@ async fn run_commit(
     let outcome = match load_staged_batch(&db.store, id).await {
         Ok(batch) => {
             set_state(db, id, BatchState::Committing).await;
-            Box::pin(committer.stage_build_and_commit(&batch, identity)).await
+            Box::pin(committer.stage_build_and_commit(&batch, identity))
+                .await
+                .map_err(|e| locate_in_batch(&batch, e))
         }
         Err(e) => Err(e),
     };
     drop(turn);
     outcome
+}
+
+/// `e` with its `param` set to the staged row its first violated rule is
+/// about (`versions[3].state`), unless it names one.
+fn locate_in_batch(batch: &StagedBatch, e: NormaError) -> NormaError {
+    if e.param().is_some() {
+        return e;
+    }
+    match BatchLocator::of_batch(batch).find(&e) {
+        Some(at) => e.with_param(at.path()),
+        None => e,
+    }
 }
 
 /// Builds `id` without committing and stores `built.json` for overlay
@@ -314,7 +328,8 @@ pub async fn build_overlay(
         .ok_or_else(|| ApiError::invalid("tx overflow"))?;
     let req = SegmentBuilder::new()
         .build_batch(&db.store, &batch, head.tx, target, reservation, identity)
-        .await?;
+        .await
+        .map_err(|e| locate_in_batch(&batch, e))?;
     save_built(&db.store, &req).await?;
     status.overlay_ready = true;
     status.base_tx = Some(head.tx.get());

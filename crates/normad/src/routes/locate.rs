@@ -1,11 +1,10 @@
-//! Points an error's `param` at the item of a mutation request that caused
-//! it: a violation names its target by request `ref` (new items), node
-//! `uri`, `type` and `id` (the target of a state change), or `table` and
-//! `row` (a staged row), and the locator finds that item's position in the
-//! request body.
+//! Points an error's `param` at the item of a mutation request or staged
+//! batch that caused it: [`BatchLocator`] finds the staged row a violation
+//! names, and the request lists mirror the staged tables row for row.
 
-use normadb_types::{NormaError, TargetType};
-use serde_json::Value;
+use normadb_types::NormaError;
+use normadb_write::build::InputTable;
+use normadb_write::commit::BatchLocator;
 
 use crate::error::ApiError;
 
@@ -16,11 +15,8 @@ pub(super) struct Locator {
     /// single item (`versions[0]` for `POST /versions`): its paths are
     /// reported relative to the body.
     pub(super) root: Option<&'static str>,
-    pub(super) nodes: Vec<String>,
-    pub(super) versions: Vec<Option<String>>,
-    pub(super) edges: Vec<Option<String>>,
-    pub(super) mentions: Vec<Option<String>>,
-    pub(super) state_changes: Vec<(TargetType, u64)>,
+    /// The request's items, in the order of the staged tables.
+    pub(super) items: BatchLocator,
 }
 
 impl Locator {
@@ -36,22 +32,11 @@ impl Locator {
     }
 
     fn param(&self, e: &NormaError) -> Option<String> {
-        let rule = e.rule();
-        if rule == Some("expected_head_tx") {
-            return rule.map(str::to_owned);
+        let at = self.items.find(e)?;
+        if at.table == InputTable::Passages {
+            return None;
         }
-        let target = e
-            .details()
-            .iter()
-            .find(|d| d.rule.as_deref() == rule)?
-            .target
-            .as_ref()?;
-        let (list, i) = self.item(target)?;
-        let mut path = format!("{list}[{i}]");
-        if let Some(field) = rule.and_then(|r| field_of(list, r)) {
-            path.push('.');
-            path.push_str(field);
-        }
+        let path = at.path();
         match self.root {
             Some(root) if path == root => None,
             Some(root) => path
@@ -61,70 +46,12 @@ impl Locator {
             None => Some(path),
         }
     }
-
-    fn item(&self, target: &Value) -> Option<(&'static str, usize)> {
-        let name = |key: &str| target.get(key).and_then(Value::as_str);
-        if let Some(table) = name("table") {
-            let list = ROW_TABLES.iter().find(|t| **t == table)?;
-            let row = target.get("row").and_then(Value::as_u64)?;
-            return Some((list, usize::try_from(row).ok()?));
-        }
-        let by_ref = |list: &[Option<String>]| {
-            let r = name("ref")?;
-            list.iter().position(|x| x.as_deref() == Some(r))
-        };
-        let kind = name("type")?;
-        let named = match kind {
-            "node" => {
-                let uri = name("uri")?;
-                return Some(("nodes", self.nodes.iter().position(|n| n == uri)?));
-            }
-            "version" => by_ref(&self.versions).map(|i| ("versions", i)),
-            "edge" => by_ref(&self.edges).map(|i| ("edges", i)),
-            "mention" => by_ref(&self.mentions).map(|i| ("mentions", i)),
-            _ => None,
-        };
-        named.or_else(|| {
-            let t: TargetType = kind.parse().ok()?;
-            let id = target.get("id").and_then(Value::as_u64)?;
-            let i = self.state_changes.iter().position(|c| *c == (t, id))?;
-            Some(("state_changes", i))
-        })
-    }
-}
-
-/// The staged tables whose rows are the request's items in request order
-/// (inline passages are appended to `passages`, so it is not one of them).
-const ROW_TABLES: [&str; 10] = [
-    "nodes",
-    "versions",
-    "vectors",
-    "edges",
-    "mentions",
-    "state_changes",
-    "reviews",
-    "resolutions",
-    "redirects",
-    "erasures",
-];
-
-/// The field of an item a rule is about, where it is one field.
-fn field_of(list: &str, rule: &str) -> Option<&'static str> {
-    match (list, rule) {
-        ("state_changes", "K13") => Some("correction"),
-        ("state_changes", "K5" | "K7" | "K8" | "K14") => Some("set"),
-        ("state_changes", "expect_tx") => Some("expect_tx"),
-        ("state_changes", "expect_state_hash") => Some("expect_state_hash"),
-        ("versions" | "edges", "K5" | "K9" | "K14") => Some("state"),
-        ("versions", "K12") => Some("evidence"),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use normadb_types::{ErrorCode, ErrorDetail};
-    use serde_json::json;
+    use normadb_types::{ErrorCode, ErrorDetail, TargetType};
+    use serde_json::{json, Value};
 
     use super::*;
 
@@ -139,11 +66,14 @@ mod tests {
 
     fn locator() -> Locator {
         Locator {
-            nodes: vec!["/a".to_owned(), "/b".to_owned()],
-            versions: vec![None, Some("v1".to_owned())],
-            edges: vec![Some("e1".to_owned())],
-            state_changes: vec![(TargetType::Edge, 9), (TargetType::Version, 9)],
-            ..Locator::default()
+            root: None,
+            items: BatchLocator {
+                nodes: vec!["/a".to_owned(), "/b".to_owned()],
+                versions: vec![None, Some("v1".to_owned())],
+                edges: vec![Some("e1".to_owned())],
+                state_changes: vec![(TargetType::Edge, 9), (TargetType::Version, 9)],
+                ..BatchLocator::default()
+            },
         }
     }
 
@@ -169,13 +99,6 @@ mod tests {
         assert_eq!(param(&l, edge).as_deref(), Some("state_changes[0].set"));
         let unknown = violation("K9", json!({"type": "version", "id": 77}));
         assert_eq!(param(&l, unknown), None);
-        let moved: ApiError = NormaError::with_details(
-            ErrorCode::Conflict,
-            "moved",
-            vec![ErrorDetail::rule("expected_head_tx", "moved")],
-        )
-        .into();
-        assert_eq!(param(&l, moved).as_deref(), Some("expected_head_tx"));
         let row: ApiError = NormaError::with_details(
             ErrorCode::InvalidRequest,
             "1 invalid row",
@@ -198,8 +121,10 @@ mod tests {
     fn single_item_bodies_report_paths_relative_to_the_body() {
         let l = Locator {
             root: Some("state_changes[0]"),
-            state_changes: vec![(TargetType::Version, 9)],
-            ..Locator::default()
+            items: BatchLocator {
+                state_changes: vec![(TargetType::Version, 9)],
+                ..BatchLocator::default()
+            },
         };
         let k13 = violation("K13", json!({"type": "version", "id": 9}));
         assert_eq!(param(&l, k13).as_deref(), Some("correction"));

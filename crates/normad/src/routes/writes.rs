@@ -5,7 +5,7 @@ use std::time::Instant;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use normadb_store::layout;
-use normadb_types::{BatchId, ErrorCode, Permission};
+use normadb_types::{BatchId, ErrorCode, NormaError, Permission};
 use normadb_write::build::staging::{save_batch_meta, save_upload_part, BUILT_FILE};
 use normadb_write::build::{BatchMetadata, InputTable};
 use normadb_write::commit::is_wal_flush_required;
@@ -34,13 +34,17 @@ pub(super) async fn open_batch(
     let ctx = write_ctx(&st, body.headers(), &db).await?;
     let req: OpenBatchBody = body.parse().map_err(|e| ctx.err(e))?;
     if req.producer.trim().is_empty() {
-        return Err(ctx.err(ApiError::invalid("producer must not be empty")));
+        return Err(ctx.err(ApiError::invalid_with(
+            "producer must not be empty",
+            Some("producer"),
+            "name the producing system",
+        )));
     }
     if req.import && !ctx.identity.has_permission(Permission::Admin) {
         return Err(ctx.err(lacks_permission(&ctx.identity, &[Permission::Admin])));
     }
     let id = match &req.batch_id {
-        Some(s) => BatchId::parse(s).map_err(|e| ctx.err(e))?,
+        Some(s) => BatchId::parse(s).map_err(|e| ctx.err(e.with_param("batch_id")))?,
         None => BatchId::generate(),
     };
     let meta = BatchMetadata {
@@ -57,9 +61,10 @@ pub(super) async fn open_batch(
         .await
         .map_err(|e| ctx.err(e))?
     {
-        return Err(ctx.err(ApiError::new(
-            ErrorCode::Conflict,
-            format!("batch {id} already exists"),
+        return Err(ctx.err(ApiError::from(
+            NormaError::new(ErrorCode::Conflict, format!("batch {id} already exists"))
+                .with_param("batch_id")
+                .with_hint("use a new batch_id, or omit it to have one assigned"),
         )));
     }
     let status = BatchStatus::open(&id);

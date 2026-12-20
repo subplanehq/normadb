@@ -14,8 +14,8 @@ use normadb_types::{
 use normadb_write::build::staging::save_built;
 use normadb_write::build::{CommitRequest, SegmentBuilder, SnapshotView};
 use normadb_write::commit::{
-    current_state_hash, estimate_ids, evaluate_overlay_on, is_wal_flush_required, Committer,
-    GroupOp,
+    current_state_hash, estimate_ids, evaluate_overlay_on, is_wal_flush_required, pin_holds,
+    Committer, GroupOp,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,8 +24,8 @@ use super::idempotency::{header_key, resolve_key};
 use super::mutate::{check_interactive_bytes, commit_op, outcome_json, MutateRequest};
 use super::writes::write_ctx;
 use super::{Reply, St, StrictJson};
-use crate::error::{ApiError, ApiResult};
-use crate::extract::{lacks_permission, DbCtx};
+use crate::error::{no_commit, ApiError, ApiResult};
+use crate::extract::{lacks_permission, parse_json, DbCtx};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,25 +74,43 @@ fn unknown_draft(id: &str) -> ApiError {
     ApiError::not_found(format!("unknown draft {id:?}"))
 }
 
+/// `e` with its `param` moved under the draft's `payload` member; one that
+/// names no field names the whole payload when `whole`.
+fn in_payload(mut e: ApiError, whole: bool) -> ApiError {
+    let param = match e.error.param() {
+        Some(p) => format!("payload.{p}"),
+        None if whole => "payload".to_owned(),
+        None => return e,
+    };
+    e.error = e.error.with_param(param);
+    e
+}
+
 /// Parses and checks a draft payload: a mutation request within the
-/// interactive limits.
+/// interactive limits. An error names the payload field at fault.
 fn check_payload(payload: &Value) -> ApiResult<MutateRequest> {
-    let bytes = serde_json::to_vec(payload)
-        .map_err(|e| ApiError::invalid(format!("invalid draft payload: {e}")))?;
-    check_interactive_bytes(bytes.len())?;
-    let req: MutateRequest = serde_json::from_value(payload.clone())
-        .map_err(|e| ApiError::invalid(format!("invalid draft payload: {e}")))?;
-    if req.row_count() > super::mutate::MAX_INTERACTIVE_ROWS {
-        return Err(ApiError::invalid(format!(
-            "the draft exceeds the interactive limit of {} rows; \
-             submit it as a bulk batch through /batches",
-            super::mutate::MAX_INTERACTIVE_ROWS
-        )));
-    }
-    if let Some(k) = &req.idempotency_key {
-        super::idempotency::check_idempotency_key(k)?;
-    }
-    Ok(req)
+    let parse = || {
+        let bytes = serde_json::to_vec(payload)
+            .map_err(|e| ApiError::invalid(format!("invalid draft payload: {e}")))?;
+        check_interactive_bytes(bytes.len())?;
+        let req: MutateRequest = parse_json(&bytes)?;
+        if req.row_count() > super::mutate::MAX_INTERACTIVE_ROWS {
+            return Err(ApiError::invalid_with(
+                format!(
+                    "the draft exceeds the interactive limit of {} rows; \
+                     submit it as a bulk batch through /batches",
+                    super::mutate::MAX_INTERACTIVE_ROWS
+                ),
+                None,
+                "split the draft or submit it as a bulk batch through /batches",
+            ));
+        }
+        if let Some(k) = &req.idempotency_key {
+            super::idempotency::check_idempotency_key(k)?;
+        }
+        Ok(req)
+    };
+    parse().map_err(|e| in_payload(e, true))
 }
 
 fn draft_json(d: &DraftRecord, payload: bool) -> Value {
@@ -208,17 +226,21 @@ pub(super) async fn save(
     check_payload(&b.payload).map_err(|e| ctx.err(e))?;
     let current = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
     if current.draft_rev != b.expect_rev {
-        return Err(ctx.err(ApiError::from(NormaError::with_details(
-            ErrorCode::Conflict,
-            format!(
-                "draft {id} is at revision {}, expected {}",
-                current.draft_rev, b.expect_rev
-            ),
-            vec![ErrorDetail::rule(
-                "expect_rev",
-                format!("current draft_rev is {}", current.draft_rev),
-            )],
-        ))));
+        return Err(ctx.err(ApiError::from(
+            NormaError::with_details(
+                ErrorCode::Conflict,
+                format!(
+                    "draft {id} is at revision {}, expected {}",
+                    current.draft_rev, b.expect_rev
+                ),
+                vec![ErrorDetail::rule(
+                    "expect_rev",
+                    format!("current draft_rev is {}", current.draft_rev),
+                )],
+            )
+            .with_param("expect_rev")
+            .with_hint("read the draft again and save over its current draft_rev"),
+        )));
     }
     let next = DraftRecord {
         format: DRAFT_FORMAT,
@@ -277,12 +299,18 @@ fn is_finding(e: &NormaError) -> bool {
     )
 }
 
-/// The precondition violations of `op` at the state `snap` (commit `tx`):
-/// `expected_head_tx` and every `expect_state_hash`.
-fn precondition_violations(op: &GroupOp, snap: &dyn SnapshotView, tx: Tx) -> Vec<ErrorDetail> {
+/// The precondition violations of `op` at the state `snap` (commit `tx`,
+/// whose newest data-changing commit is `floor`): `expected_head_tx` and
+/// every `expect_state_hash`.
+fn precondition_violations(
+    op: &GroupOp,
+    snap: &dyn SnapshotView,
+    tx: Tx,
+    floor: Tx,
+) -> Vec<ErrorDetail> {
     let mut out = Vec::new();
     if let Some(t) = op.expected_head_tx {
-        if t != tx {
+        if !pin_holds(tx, t, floor) {
             out.push(ErrorDetail::rule(
                 "expected_head_tx",
                 format!("the head is tx {tx}, expected {t}"),
@@ -330,16 +358,17 @@ async fn evaluate(
 ) -> Result<Evaluated, NormaError> {
     let reservation = committer.reserve_ids(estimate_ids(&op.batch)).await?;
     let snapshot = committer.snapshot().await?;
-    let base_tx = snapshot
-        .as_of()
-        .ok_or_else(|| NormaError::new(ErrorCode::Unavailable, "the database has no commit"))?;
-    let pre = precondition_violations(op, &*snapshot, base_tx);
+    let base_tx = snapshot.as_of().ok_or_else(|| no_commit(&ctx.db.name))?;
+    let (manifest, sha) = ctx.db.store.read_manifest_arc(base_tx).await?;
+    let floor = committer.pin_floor(&manifest).await?;
+    let pre = precondition_violations(op, &*snapshot, base_tx, floor);
     if !pre.is_empty() {
-        return Ok(Evaluated::Invalid(NormaError::with_details(
-            ErrorCode::Conflict,
-            "a precondition no longer holds",
-            pre,
-        )));
+        let e =
+            NormaError::with_details(ErrorCode::Conflict, "a precondition no longer holds", pre);
+        return Ok(Evaluated::Invalid(match e.rule() {
+            Some("expected_head_tx") => e.with_param("expected_head_tx"),
+            _ => e,
+        }));
     }
     let target = base_tx
         .checked_next()
@@ -360,7 +389,6 @@ async fn evaluate(
         Err(e) if is_finding(&e) => return Ok(Evaluated::Invalid(e)),
         Err(e) => return Err(e),
     };
-    let (manifest, sha) = ctx.db.store.read_manifest_arc(base_tx).await?;
     let base = ctx.db.engine.head_overlay_base(&manifest, sha).await?;
     match Box::pin(evaluate_overlay_on(&ctx.db.store, &base, &req)).await {
         Ok(ev) => Ok(Evaluated::Valid {
@@ -398,7 +426,9 @@ pub(super) async fn preview(
     let b: PreviewBody = body.parse_opt().map_err(|e| ctx.err(e))?;
     let d = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
     let req = check_payload(&d.payload).map_err(|e| ctx.err(e))?;
-    let op = req.into_op(&ctx.identity, None).map_err(|e| ctx.err(e))?;
+    let loc = req.locator(None);
+    let located = |e: ApiError| ctx.err(in_payload(loc.locate(e), false));
+    let op = req.into_op(&ctx.identity, None).map_err(located)?;
     let evaluated = Box::pin(evaluate_flushing(&ctx, &op))
         .await
         .map_err(|e| ctx.err(e))?;
@@ -423,7 +453,7 @@ pub(super) async fn preview(
     };
     let (req, base_tx) = match evaluated {
         Evaluated::Valid { req, base_tx, .. } => (req, base_tx),
-        Evaluated::Invalid(e) => return Err(ctx.err(e)),
+        Evaluated::Invalid(e) => return Err(located(e.into())),
     };
     let batch_id = req.batch_id.clone();
     save_built(&ctx.db.store, &req)
@@ -461,12 +491,14 @@ pub(super) async fn submit(
     let fallback = format!("draft:{}:{}", d.draft_id, d.draft_rev);
     let key =
         resolve_key(header, req.idempotency_key.clone(), Some(fallback)).map_err(|e| ctx.err(e))?;
+    let loc = req.locator(None);
+    let located = |e: ApiError| ctx.err(in_payload(loc.locate(e), false));
     let op = req
         .into_op(&ctx.identity, key.as_deref())
-        .map_err(|e| ctx.err(e))?;
+        .map_err(located)?;
     let out = commit_op(&st, &ctx, op, "draft_submit")
         .await
-        .map_err(|e| ctx.err(e))?;
+        .map_err(located)?;
     let deleted = match ctx.db.store.delete_draft(&d.draft_id).await {
         Ok(()) => true,
         Err(e) => {
