@@ -1,10 +1,54 @@
-//! HTTP error responses: the exact envelope and status of spec 08 §8.
+//! HTTP error responses: the exact envelope and status of spec 08 §8,
+//! with a short fix for the common rules and `Retry-After` on every
+//! retryable refusal.
 
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use normadb_types::{ErrorCode, NormaError};
+use normadb_write::commit::BACKPRESSURE_RULE;
 
 use crate::middleware::TX_HEADER;
+
+/// Seconds a client waits before retrying a retryable (`unavailable`)
+/// refusal: a full write-ahead log waits for the flush the refusal
+/// started, anything else one second.
+fn retry_after_secs(rule: Option<&str>) -> u32 {
+    match rule {
+        Some(BACKPRESSURE_RULE) => 2,
+        _ => 1,
+    }
+}
+
+/// The short imperative fix of a violated rule, for the rules a client can
+/// act on.
+fn rule_hint(rule: &str) -> Option<&'static str> {
+    Some(match rule {
+        "K1" => "use a new URI, or the kind and scope the node already has",
+        "K3" => "write a new version or a state change instead of rewriting a committed item",
+        "K4" => "keep every span inside the text and on UTF-8 character boundaries",
+        "K5" => "give real YYYY-MM-DD days with valid_from before valid_to",
+        "K7" => "use a lifecycle transition and tier the domain pack allows",
+        "K8" => "use only the kinds, tiers and flags the domain pack declares",
+        "K9" => {
+            "give overlapping versions distinct known asserted_at days, or end the older one first"
+        }
+        "K11" => "remove the redirect that closes the cycle",
+        "K12" => "add at least one evidence span to the claim version",
+        "K13" => "pass a non-empty `correction` note saying why the dates changed",
+        "K14" => "set end_asserted_at only on a closed edge, on or after its asserted_at",
+        "K15" => "send a void version without text, passages or vectors",
+        "expected_head_tx" => "read GET /head again and retry with its tx",
+        "expect_tx" | "expect_state_hash" => "read the item again and retry with its current state",
+        "idempotency_key" => "use a new Idempotency-Key for a different request",
+        BACKPRESSURE_RULE => "retry after Retry-After seconds; nothing was written",
+        "missing_object" => "retry later; if it persists, verify the database",
+        "stale_sidecar" => "retry later; background maintenance is rebuilding the index",
+        "flush_removal" | "group_conflict" => {
+            "send the request again; a concurrent commit got in first"
+        }
+        _ => return None,
+    })
+}
 
 /// A response extension naming the error envelope code of an error
 /// response (read by the metrics middleware).
@@ -32,6 +76,21 @@ impl ApiError {
     #[must_use]
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidRequest, message)
+    }
+
+    /// An `invalid_request` error naming the field at fault (when there is
+    /// one) and a short fix.
+    #[must_use]
+    pub fn invalid_with(
+        message: impl Into<String>,
+        param: Option<&str>,
+        hint: &'static str,
+    ) -> Self {
+        let error = NormaError::invalid_request(message).with_hint(hint);
+        match param {
+            Some(p) => error.with_param(p).into(),
+            None => error.into(),
+        }
     }
 
     /// A `not_found` error.
@@ -87,6 +146,11 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let Self { error, tx } = self;
         let code = error.code();
+        let retry_after = code.is_retryable().then(|| retry_after_secs(error.rule()));
+        let error = match (error.hint(), error.rule().and_then(rule_hint)) {
+            (None, Some(hint)) => error.with_hint(hint),
+            _ => error,
+        };
         let status =
             StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         if status.is_server_error() {
@@ -106,6 +170,10 @@ impl IntoResponse for ApiError {
         if let Some(tx) = tx {
             resp.headers_mut().insert(TX_HEADER, HeaderValue::from(tx));
         }
+        if let Some(secs) = retry_after {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
         resp.extensions_mut().insert(ErrorCodeExt(code));
         resp
     }
@@ -113,3 +181,51 @@ impl IntoResponse for ApiError {
 
 /// The result type of handlers.
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use normadb_types::ErrorDetail;
+
+    use super::*;
+
+    async fn render(e: ApiError) -> (Response, serde_json::Value) {
+        let resp = e.into_response();
+        let (parts, body) = resp.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let v = serde_json::from_slice(&bytes).unwrap();
+        (Response::from_parts(parts, axum::body::Body::empty()), v)
+    }
+
+    fn retry_after(r: &Response) -> Option<&str> {
+        r.headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn retryable_refusals_carry_retry_after_and_rule_hints() {
+        let full = NormaError::with_details(
+            ErrorCode::Unavailable,
+            "full",
+            vec![ErrorDetail::rule(BACKPRESSURE_RULE, "full")],
+        );
+        let (r, v) = render(full.into()).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after(&r), Some("2"));
+        assert_eq!(v["error"]["rule"], BACKPRESSURE_RULE);
+        assert!(v["error"]["hint"].is_string(), "{v}");
+
+        let (r, v) = render(ApiError::new(ErrorCode::Unavailable, "later")).await;
+        assert_eq!(retry_after(&r), Some("1"));
+        assert!(v["error"].get("hint").is_none(), "{v}");
+
+        let (r, v) = render(NormaError::invariant("K13", "note").into()).await;
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(retry_after(&r), None);
+        assert_eq!(v["error"]["hint"], rule_hint("K13").unwrap());
+
+        let own = NormaError::invariant("K13", "note").with_hint("mine");
+        let (_, v) = render(own.into()).await;
+        assert_eq!(v["error"]["hint"], "mine");
+    }
+}

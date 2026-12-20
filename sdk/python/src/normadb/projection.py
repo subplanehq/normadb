@@ -44,6 +44,7 @@ class VersionDetails:
     attrs: Optional[dict[str, str]] = None
     facets: Optional[dict[str, str]] = None
     created_by: Optional[str] = None
+    created_tx: Optional[int] = None
     reviews: Optional[list[VersionReview]] = None
 
 
@@ -55,5 +56,6 @@ def version_details(d: Mapping[str, Any]) -> dict[str, Any]:
         "attrs": {str(k): str(v) for k, v in attrs.items()} if isinstance(attrs, Mapping) else None,
         "facets": {str(k): str(v) for k, v in facets.items()} if isinstance(facets, Mapping) else None,
         "created_by": d.get("created_by"),
+        "created_tx": d.get("created_tx"),
         "reviews": [VersionReview.from_dict(_d(r)) for r in reviews] if isinstance(reviews, list) else None,
     }

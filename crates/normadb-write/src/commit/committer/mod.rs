@@ -312,6 +312,7 @@ pub struct Committer {
     store: Arc<DatabaseStore>,
     writer_id: String,
     epoch: u64,
+    epoch_tx: Tx,
     fence: AtomicU8,
     /// Closed when the committer is dropped: no one holds it anymore.
     alive: tokio::sync::watch::Sender<()>,

@@ -63,18 +63,23 @@ name is always `asserted_at`, whatever display label the pack uses.
   the cursors. `scan(target="edges" | "mentions", ...)` lists edges or
   mentions instead, in ID order, in `result.edges` / `result.mentions`
   (the review queue: pass `lifecycle=["proposed"]`); edge scans accept
-  `filter={"src_uri": ..., "dst_uri": ...}` equality filters, and
+  `filter={"src_uri": ..., "dst_uri": ...}` equality filters or
+  `filter={"src_uris": [...], "dst_uris": [...]}` lists of up to 100 URIs
+  (any URI of a list matches; source and destination filters intersect), and
   `scan_all_edges(...)` and `scan_all_mentions(...)` follow their cursors.
   `text_max_bytes` is 1 to 65,536 (default 4,096); `None` omits the member,
   never sends `null`.
-- **Traverse attrs.** `traverse(..., include_attrs=True)` adds each edge's
-  `attrs` map to its entries; the default omits it.
+- **Traverse attrs and source.** `traverse(..., include_attrs=True,
+  include_source=True)` adds each edge's `attrs` map and `source` to its
+  entries; the default omits them. Every entry carries the edge's
+  `created_tx`.
 - **Version projections.** `query`, `lookup` (both shapes) and `scan`
-  accept opt-in `include_attrs`, `include_facets`, `include_reviews` and
-  `include_created_by` flags. With them versions carry `attrs`, pack-derived
-  `facets`, canonical `reviews` (`VersionReview`) and `created_by` (the
-  committing principal, or `source.producer` for pre-format-3 rows); default
-  responses are unchanged.
+  accept opt-in `include_attrs`, `include_facets`, `include_reviews`,
+  `include_created_by` and `include_created_tx` flags. With them versions
+  carry `attrs`, pack-derived `facets`, canonical `reviews` (`VersionReview`),
+  `created_by` (the committing principal, or `source.producer` for
+  pre-format-3 rows) and `created_tx` (the commit that created the version);
+  default responses are unchanged.
 - **Lookup history.** `lookup(..., history=True)` returns every visible
   version asserted by the cutoff, void versions included (`v.void`), each
   with `v.effective: list[EffectiveInterval(from_, to)]`. `v.is_history`

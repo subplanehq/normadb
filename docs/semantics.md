@@ -61,13 +61,32 @@ over an interval).
   hidden rows exist. An edge is listed only when the caller can read both its
   ends: an edge scan drops an edge whose endpoint node has versions but none
   the caller may read, or whose target mention sits in such a version, and it
-  omits evidence and target spans on unreadable versions. `explain` counts
+  omits evidence and target spans on unreadable versions. Endpoint filters
+  (`src_uri`/`src_uris`, `dst_uri`/`dst_uris`) and opt-in fields
+  (`include_*` version projections, traverse `include_attrs` and
+  `include_source`) only narrow or annotate rows the caller may already
+  read; they never reveal a hidden row or whether one exists. `explain` counts
   only what the read context sees; its storage-layout counts
   (`segments_total`, `segments_pruned`, `lists_probed`) depend on hidden
   rows too, so they are reported only to callers with the `audit` or
   `admin` permission. Drafts take
   server-assigned IDs, so creating one never reveals whether a draft the
   caller cannot see exists.
+- **Graph reads:** `traverse` walks the graph as the read context sees
+  it, by the rule mandatory closure uses: its start node and every far
+  node must be *visible*, a container or entity node or one with a version
+  eligible under the whole read context (valid time, assertion cutoff,
+  lifecycle filter, minimum tier and labels). A traverse from a node
+  without a visible version answers `node: null` with no entries, and an
+  edge whose far node is not visible is not listed even when the edge
+  passes every filter itself. The lifecycle filter states which versions
+  exist for the reader, so a node whose versions it all excludes is
+  absent, just as one not in force on `as_of` is; this keeps traverse a
+  preview of what closure can reach. An edge scan lists edges as rows
+  instead: time, lifecycle, tier and flag filters apply to the edge, and
+  its endpoints are checked only for labels, as above. An edge scan by
+  `src_uri` can therefore list the edges of a node that traverse answers
+  `null` for. Both list only edges whose ends the caller's labels allow.
 - **Mandatory closure:** Domain Packs declare edges that must accompany an
   item (definitions, exceptions, boxed warnings, negative treatment such as
   overruling). The kernel attaches them automatically within bounded hops.
@@ -94,6 +113,40 @@ the database's own metadata references but the object store does not return
 is `unavailable` (503, retryable) with rule `missing_object`, never
 `not_found`.
 
+### Errors and retries
+
+Every error response of HTTP `/v1` has the body
+`{"error": {"code", "rule"?, "param"?, "message", "hint"?, "details"}}`
+([`schemas/error.schema.json`](../schemas/error.schema.json)). `code` fixes
+the status. `details` lists every violation found. `rule` is the first
+violated rule (the rule of the first detail that names one, such as `K13`,
+`expected_head_tx` or `wal_backpressure`). `param` is the request field at
+fault, as a path into the request body (`state_changes[0].correction`,
+`versions[1].state`, `expected_head_tx`). `hint` is a short imperative fix.
+The server leaves out `rule`, `param` and `hint` when it does not know them.
+A violation by an item that is new in the rejected request names the
+request's `ref` (a node's `uri`) in its target, next to the ID that was
+never committed.
+
+Every `unavailable` (503) response, and every 429, 502 or 504 the server
+produces, carries `Retry-After` in whole seconds: 2 for `wal_backpressure`,
+1 otherwise. Clients retry them with backoff, and never retry other 4xx or
+500 responses.
+
+- **Pre-work refusal.** `wal_backpressure` is the only 503 that guarantees
+  nothing was written. The committer refuses it at the start of a commit
+  attempt, before it plans, uploads or creates a manifest; an earlier
+  attempt of the same commit can only have lost its manifest create, which
+  commits nothing. A write without an `Idempotency-Key` can be retried on
+  it.
+- **Unknown outcome.** Any other 503 (a request timeout, a store error,
+  `missing_object`) may arrive after the write committed. Clients retry it
+  only for reads and for writes that carry an `Idempotency-Key`.
+- **Head pins.** `expected_head_tx: N` holds while the head is `N`, or the
+  `epoch` commit that a committer adds on top of `N` when it takes over.
+  That commit changes no data, so a client can pin the tx `GET /head`
+  returned, even when its write starts the committer.
+
 ### Deleting a database and the write fence
 
 `DELETE /v1/databases/{db}` with `delete_data` promises that once it
@@ -107,7 +160,7 @@ maintenance run that still holds the handle.
   by everything on the node that writes there. Renewing it reads
   `_deleting.json`, which must be absent, then `_normadb.json`, which must
   name the database the permit was first granted for; the permit is then
-  valid for `permit_secs` (default 10 s) from just before the first read.
+  valid for `P = 10 s` from just before the first read.
   Each opened store also writes only for the database whose manifests it
   read first, so a store opened before a delete and re-create at the same
   location never writes into the new database. A renewal that finds the tombstone, no marker or another database revokes
@@ -115,9 +168,10 @@ maintenance run that still holds the handle.
   `write_permit`), a read that must write its lease fails the same way, and
   the node forgets its handle, so later requests answer like an unknown
   database. Renewal runs only while the node writes, in the background
-  before the permit lapses. Every node sharing a store must use the same
-  `permit_secs`, because a `DELETE` waits out its own value only; the
-  `normad` maintenance commands use a 1 s permit, shorter than any server's.
+  before the permit lapses. `P` is a protocol constant, not a setting: a
+  `DELETE` waits out only the permit it knows, so every node (servers and
+  the `normad` maintenance commands alike) uses the same one, and no
+  configuration can make the nodes disagree.
 - **Write bound.** Every mutating store call is issued only under a valid
   permit and abandoned when it has not completed within the write bound
   `W`: the object-store client's retry window plus one more attempt (30 s +
@@ -125,7 +179,7 @@ maintenance run that still holds the handle.
   the `link()` or `rename()` that publishes a file.
 - **DELETE.** It writes `_deleting.json` (or finds it, then the deletion is
   resumed), revokes this node's permit, retires the handle without waiting
-  for anyone holding it, and waits the horizon `H = permit_secs + W + 5 s`
+  for anyone holding it, and waits the horizon `H = P + W + 5 s = 75 s`
   from the tombstone. It then aborts journaled multipart uploads and
   deletes every object, then `_normadb.json`, then `_deleting.json`. The
   request timeout of this route is extended by `H`. A deletion cut short

@@ -75,22 +75,26 @@ await db.withBatch({ producer: "statute-extractor" }, (b) => {
 - Spans are checked against the version's UTF-8 text before upload (inside
   the text, on character boundaries).
 - **Version projections.** `query`, `lookup` (both shapes) and `scan` accept
-  opt-in `include_attrs`, `include_facets`, `include_reviews` and
-  `include_created_by` flags. With them versions carry `attrs`, pack-derived
-  `facets`, canonical `reviews` ({@link VersionReview}) and `created_by` (the
-  committing principal, or `source.producer` for pre-format-3 rows); default
-  responses are unchanged.
+  opt-in `include_attrs`, `include_facets`, `include_reviews`,
+  `include_created_by` and `include_created_tx` flags. With them versions
+  carry `attrs`, pack-derived `facets`, canonical `reviews`
+  ({@link VersionReview}), `created_by` (the committing principal, or
+  `source.producer` for pre-format-3 rows) and `created_tx` (the commit that
+  created the version, a `bigint`); default responses are unchanged.
 - `scan({ target: "edges" | "mentions", lifecycle: ["proposed"] })` lists
   edges or mentions in ID order (the review queue) in `edges` / `mentions`;
-  edge scans accept `filter: { src_uri, dst_uri }` equality filters, and
+  edge scans accept `filter: { src_uri, dst_uri }` equality filters or
+  `filter: { src_uris, dst_uris }` lists of up to 100 URIs (any URI of a list
+  matches; source and destination filters intersect), and
   `scanAllEdges` and `scanAllMentions` follow the cursors.
   `text.max_bytes_per_row` is 1 to 65,536 (default 4,096); omit it for the
   default and never send `null`.
 - `openBatch({ producer, import: true })` opens an import batch (admin
   permission): K7 allows new versions, edges and mentions to start `rejected`
   in that batch; `mutate` has no such opt-in.
-- `traverse({ ..., include_attrs: true })` adds each edge's `attrs` map to its
-  entries; the default omits it.
+- `traverse({ ..., include_attrs: true, include_source: true })` adds each
+  edge's `attrs` map and `source` to its entries; the default omits them.
+  Every entry carries the edge's `created_tx`.
 - `responseMeta(value)` returns the `x-normadb-tx` and `x-normadb-request-id`
   headers of any returned value. API errors throw `NormaApiError` with
   `status`, `code`, `message`, `details`, `requestId`, `tx`.

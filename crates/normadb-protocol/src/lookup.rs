@@ -296,6 +296,9 @@ pub struct TraverseRequest {
     /// Include each edge's `attrs` on its entry.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_attrs: bool,
+    /// Include each edge's `source` on its entry.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_source: bool,
 }
 
 read_builders!(TraverseRequest);
@@ -328,6 +331,13 @@ impl TraverseRequest {
     #[must_use]
     pub fn include_attrs(mut self, on: bool) -> Self {
         self.include_attrs = on;
+        self
+    }
+
+    /// Returns each edge's `source` with its entry.
+    #[must_use]
+    pub fn include_source(mut self, on: bool) -> Self {
+        self.include_source = on;
         self
     }
 }
@@ -373,9 +383,14 @@ pub struct TraverseEntry {
     /// Its evidence span.
     #[serde(default)]
     pub evidence: Option<Span>,
+    /// The commit that created the edge.
+    pub created_tx: Tx,
     /// Its attributes, with `include_attrs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attrs: Option<BTreeMap<String, String>>,
+    /// Its provenance, with `include_source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
 }
 
 /// A traverse response.
@@ -415,14 +430,37 @@ mod tests {
             "edge_id": 1, "kind": "amends", "severity": 0,
             "far": {"uri": "/b", "node_id": 2, "kind": "statute_section", "scope": "us/ny", "authority": 1},
             "state": {"lifecycle": "verified"},
-            "evidence": null, "attrs": {"k": "v"}
+            "evidence": null, "created_tx": 7, "attrs": {"k": "v"}
         }))
         .unwrap();
         let wire = serde_json::to_value(&entry).unwrap();
         assert_eq!(wire["attrs"]["k"], "v");
+        assert_eq!(wire["created_tx"], 7);
+        assert!(wire.get("source").is_none());
         assert_eq!(
             entry.attrs.and_then(|a| a.get("k").cloned()),
             Some("v".to_owned())
+        );
+    }
+
+    #[test]
+    fn traverse_include_source_is_opt_in() {
+        let r = TraverseRequest::new("/a", Direction::Out).include_source(true);
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(wire["include_source"], true);
+        let plain = serde_json::to_value(TraverseRequest::new("/a", Direction::Out)).unwrap();
+        assert!(plain.get("include_source").is_none());
+        let entry: TraverseEntry = serde_json::from_value(serde_json::json!({
+            "edge_id": 1, "kind": "amends", "severity": 0,
+            "far": {"uri": "/b", "node_id": 2, "kind": "statute_section", "scope": "us/ny", "authority": 1},
+            "state": {"lifecycle": "verified"}, "evidence": null, "created_tx": 9007199254740993_u64,
+            "source": {"uri": "https://example.org/e", "producer": "p"}
+        }))
+        .unwrap();
+        assert_eq!(entry.created_tx, 9_007_199_254_740_993);
+        assert_eq!(
+            entry.source.map(|s| s.uri),
+            Some("https://example.org/e".to_owned())
         );
     }
 }

@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
-use normadb_types::{ErrorCode, Identity, Permission};
+use normadb_types::{ErrorCode, Identity, NormaError, Permission};
 use serde::de::DeserializeOwned;
+use serde_json::error::Category;
 
 use crate::auth::may_use_database;
 use crate::config::Role;
@@ -19,9 +20,36 @@ use crate::state::{AppState, DbHandle};
 ///
 /// # Errors
 ///
-/// `invalid_request` on malformed JSON, a type mismatch or an unknown field.
+/// `invalid_request` on malformed JSON, a type mismatch or an unknown field,
+/// with `param` naming the field at fault when there is one.
 pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
-    serde_json::from_slice(bytes).map_err(|e| ApiError::invalid(format!("invalid JSON body: {e}")))
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut de).map_err(|e| {
+        let path = e.path().to_string();
+        body_error(&path, &e.into_inner())
+    })?;
+    de.end().map_err(|e| body_error(".", &e))?;
+    Ok(value)
+}
+
+#[cold]
+#[inline(never)]
+fn body_error(path: &str, inner: &serde_json::Error) -> ApiError {
+    let message = inner.to_string();
+    let hint = match inner.classify() {
+        Category::Data if message.starts_with("unknown field") => {
+            "remove the field: the endpoint does not accept it"
+        }
+        Category::Data if message.starts_with("missing field") => "add the missing required field",
+        Category::Data => "give the field the type and format the API schema states",
+        Category::Syntax | Category::Eof | Category::Io => "send one well-formed JSON object",
+    };
+    let error =
+        NormaError::invalid_request(format!("invalid JSON body: {message}")).with_hint(hint);
+    match path {
+        "." | "" => error.into(),
+        p => error.with_param(p).into(),
+    }
 }
 
 /// Which role an endpoint needs.

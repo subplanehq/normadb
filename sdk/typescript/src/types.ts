@@ -122,8 +122,12 @@ export interface QueryFilter {
   nodes?: string[];
   /** Edge scans only: exact source node URI. */
   src_uri?: string;
+  /** Edge scans only: source node URIs, any of which matches; at most 100, not with `src_uri`. */
+  src_uris?: string[];
   /** Edge scans only: exact destination node URI. */
   dst_uri?: string;
+  /** Edge scans only: destination node URIs, any of which matches; at most 100, not with `dst_uri`. */
+  dst_uris?: string[];
   exclude_flags?: string[];
 }
 
@@ -554,6 +558,8 @@ export interface TraverseRequest extends ReadParams {
   cursor?: string | null;
   /** Include each edge's `attrs` on its entry. */
   include_attrs?: boolean;
+  /** Include each edge's `source` on its entry. */
+  include_source?: boolean;
 }
 
 /** The state of an edge, as returned by traverse. */
@@ -578,8 +584,12 @@ export interface TraverseEntry {
   far: NodeOut;
   state: EdgeStateOut;
   evidence: Span | null;
+  /** The commit that created the edge. */
+  created_tx: Tx;
   /** Present with `include_attrs`. */
   attrs?: Record<string, string>;
+  /** Present with `include_source`. */
+  source?: Source;
 }
 
 /** A traverse response. */

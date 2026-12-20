@@ -367,3 +367,18 @@ fn static_grants_parse() {
         AuthConfig::Oidc(_) => panic!("static expected"),
     }
 }
+
+#[test]
+fn fence_timing_is_the_protocol_and_not_configurable() {
+    let c = ServerConfig::from_toml("").unwrap();
+    assert_eq!(c.fence_timing(), normadb_store::FenceTiming::protocol());
+    assert_eq!(
+        c.fence_timing().horizon(),
+        std::time::Duration::from_secs(75)
+    );
+    assert_eq!(
+        c.request_timeout(true),
+        Some(std::time::Duration::from_secs(60 + 75))
+    );
+    assert!(ServerConfig::from_toml("permit_secs = 1").is_err());
+}

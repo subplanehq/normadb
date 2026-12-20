@@ -40,15 +40,16 @@ mod admin;
 mod delete;
 mod drafts;
 mod dto;
+mod idempotency;
+mod locate;
 mod mutate;
 mod reads;
 mod reviews;
 mod sync;
 mod writes;
 
-pub use mutate::{
-    IDEMPOTENCY_HEADER, MAX_IDEMPOTENCY_KEY, MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS,
-};
+pub use idempotency::{IDEMPOTENCY_HEADER, MAX_IDEMPOTENCY_KEY};
+pub use mutate::{MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS};
 
 pub use admin::{apply_settings_patch, run_compaction};
 

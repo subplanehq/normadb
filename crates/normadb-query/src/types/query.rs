@@ -74,12 +74,34 @@ pub struct QueryFilter {
     /// Edge scans only: exact source node URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src_uri: Option<String>,
+    /// Edge scans only: source node URIs, any of which matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub src_uris: Vec<String>,
     /// Edge scans only: exact destination node URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_uri: Option<String>,
+    /// Edge scans only: destination node URIs, any of which matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst_uris: Vec<String>,
     /// Flags whose versions are excluded.
     #[serde(default)]
     pub exclude_flags: Vec<String>,
+}
+
+impl QueryFilter {
+    /// The name of the first edge endpoint filter set, in declaration
+    /// order.
+    #[must_use]
+    pub fn first_endpoint(&self) -> Option<&'static str> {
+        [
+            (self.src_uri.is_some(), "filter.src_uri"),
+            (!self.src_uris.is_empty(), "filter.src_uris"),
+            (self.dst_uri.is_some(), "filter.dst_uri"),
+            (!self.dst_uris.is_empty(), "filter.dst_uris"),
+        ]
+        .into_iter()
+        .find_map(|(set, name)| set.then_some(name))
+    }
 }
 
 /// `retrieval.vector_mode`.

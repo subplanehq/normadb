@@ -265,6 +265,22 @@ impl ScanRequest {
         self
     }
 
+    /// Restricts an edge scan to edges from any of `uris`.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn src_uris<S: Into<String>>(mut self, uris: impl IntoIterator<Item = S>) -> Self {
+        self.filter.get_or_insert_with(Default::default).src_uris =
+            uris.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Restricts an edge scan to edges to any of `uris`.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn dst_uris<S: Into<String>>(mut self, uris: impl IntoIterator<Item = S>) -> Self {
+        self.filter.get_or_insert_with(Default::default).dst_uris =
+            uris.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Sets the page size.
     #[must_use]
     pub fn limit(mut self, n: u32) -> Self {
@@ -536,5 +552,34 @@ mod tests {
             wire["filter"],
             serde_json::json!({"src_uri": "/a", "dst_uri": "/b"})
         );
+        let lists = ScanRequest::in_force()
+            .target(ScanTarget::Edges)
+            .src_uris(["/a", "/b"])
+            .dst_uris(vec!["/c".to_owned()]);
+        let wire = serde_json::to_value(&lists).unwrap();
+        assert_eq!(
+            wire["filter"],
+            serde_json::json!({"src_uris": ["/a", "/b"], "dst_uris": ["/c"]})
+        );
+        let back: ScanRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, lists);
+    }
+
+    #[test]
+    fn include_created_tx_is_opt_in() {
+        let on = ScanRequest::in_force().include_created_tx(true);
+        assert_eq!(
+            serde_json::to_value(&on).unwrap()["include_created_tx"],
+            true
+        );
+        let off = serde_json::to_value(ScanRequest::in_force()).unwrap();
+        assert!(off.get("include_created_tx").is_none());
+        let row: ScanVersionOut = serde_json::from_value(serde_json::json!({
+            "version_id": 1, "node_id": 2, "variant": "en", "effective": [],
+            "superseded": false, "lifecycle": "verified", "flags": [],
+            "text_sha256": "00", "source": {"uri": "s", "producer": "p"}, "created_tx": 5
+        }))
+        .unwrap();
+        assert_eq!(row.details.created_tx, Some(5));
     }
 }

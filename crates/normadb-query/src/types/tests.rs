@@ -42,6 +42,18 @@ fn edge_reads_accept_projection_and_endpoint_filters() {
     assert_eq!(filter["dst_uri"], "/b");
     let plain = serde_json::to_value(QueryFilter::default()).unwrap();
     assert!(plain.get("src_uri").is_none() && plain.get("dst_uri").is_none());
+    assert!(plain.get("src_uris").is_none() && plain.get("dst_uris").is_none());
+    assert_eq!(QueryFilter::default().first_endpoint(), None);
+    let lists: ScanRequest = serde_json::from_str(
+        r#"{"target":"edges","filter":{"src_uris":["/a","/b"],"dst_uris":["/c"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(lists.filter.src_uris, ["/a", "/b"]);
+    assert_eq!(lists.filter.dst_uris, ["/c"]);
+    assert_eq!(lists.filter.first_endpoint(), Some("filter.src_uris"));
+    let t: TraverseRequest =
+        serde_json::from_str(r#"{"node":"/a","direction":"out","include_source":true}"#).unwrap();
+    assert!(t.include_source && !t.include_attrs);
 }
 
 #[test]

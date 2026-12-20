@@ -92,15 +92,10 @@ pub(crate) fn validate_filter(view: &View, filter: &QueryFilter) -> Result<()> {
             normadb_types::validate_scope(s)?;
         }
     }
-    if filter.src_uri.is_some() {
-        return Err(NormaError::invalid_request(
-            "filter.src_uri applies to edge scans only",
-        ));
-    }
-    if filter.dst_uri.is_some() {
-        return Err(NormaError::invalid_request(
-            "filter.dst_uri applies to edge scans only",
-        ));
+    if let Some(what) = filter.first_endpoint() {
+        return Err(NormaError::invalid_request(format!(
+            "{what} applies to edge scans only"
+        )));
     }
     exclude_mask(view, filter).map(|_| ())
 }

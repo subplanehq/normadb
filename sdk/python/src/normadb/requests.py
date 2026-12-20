@@ -10,7 +10,9 @@ from .errors import NormaValidationError
 Lifecycle = Union[str, Sequence[str]]
 
 _FILTER_KEYS = ("scope", "kinds", "variants", "facets", "nodes", "exclude_flags")
-_SCAN_FILTER_KEYS = _FILTER_KEYS + ("src_uri", "dst_uri")
+_ENDPOINT_KEYS = ("src_uri", "src_uris", "dst_uri", "dst_uris")
+_SCAN_FILTER_KEYS = _FILTER_KEYS + _ENDPOINT_KEYS
+MAX_SCAN_ENDPOINT_URIS = 100
 _SCAN_MODES = ("in_force", "timeline")
 _SCAN_ORDERS = ("valid_from_asc", "valid_from_desc")
 _SCAN_TARGETS = ("versions", "edges", "mentions")
@@ -65,6 +67,7 @@ def _put_projection(
     include_facets: bool,
     include_reviews: bool,
     include_created_by: bool,
+    include_created_tx: bool,
 ) -> None:
     if include_attrs:
         body["include_attrs"] = True
@@ -74,6 +77,8 @@ def _put_projection(
         body["include_reviews"] = True
     if include_created_by:
         body["include_created_by"] = True
+    if include_created_tx:
+        body["include_created_tx"] = True
 
 
 def _bounded_int(name: str, v: Any, lo: int, hi: int) -> int:
@@ -100,6 +105,7 @@ def _scan_request(
     include_facets: bool = False,
     include_reviews: bool = False,
     include_created_by: bool = False,
+    include_created_tx: bool = False,
 ) -> dict[str, Any]:
     if mode not in _SCAN_MODES:
         raise NormaValidationError(f"scan: mode must be 'in_force' or 'timeline', got {mode!r}")
@@ -114,8 +120,10 @@ def _scan_request(
             raise NormaValidationError("scan: include_superseded, text and order apply to target 'versions' only")
         if target == "mentions" and (mode != "in_force" or valid_from is not None):
             raise NormaValidationError("scan: target 'mentions' takes mode 'in_force' and no valid_from")
-        if include_attrs or include_facets or include_reviews or include_created_by:
-            raise NormaValidationError("scan: include_attrs, include_facets, include_reviews and include_created_by apply to target 'versions' only")
+        if include_attrs or include_facets or include_reviews or include_created_by or include_created_tx:
+            raise NormaValidationError(
+                "scan: include_attrs, include_facets, include_reviews, include_created_by and include_created_tx apply to target 'versions' only"
+            )
     page: dict[str, Any] = {"limit": _bounded_int("limit", limit, 1, 1000)}
     if cursor is not None:
         page["cursor"] = cursor
@@ -155,9 +163,20 @@ def _scan_request(
         unknown = set(filter) - set(_SCAN_FILTER_KEYS)
         if unknown:
             raise NormaValidationError(f"scan: unknown filter members {sorted(unknown)}")
-        if target != "edges" and ({"src_uri", "dst_uri"} & set(filter)):
-            raise NormaValidationError("scan: filter.src_uri and filter.dst_uri require target 'edges'")
-        body["filter"] = dict(filter)
+        if target != "edges" and (set(_ENDPOINT_KEYS) & set(filter)):
+            raise NormaValidationError("scan: filter.src_uri(s) and filter.dst_uri(s) require target 'edges'")
+        f = dict(filter)
+        for end in ("src", "dst"):
+            many = f.get(f"{end}_uris")
+            if many is None:
+                continue
+            if f"{end}_uri" in f:
+                raise NormaValidationError(f"scan: give filter.{end}_uri or filter.{end}_uris, not both")
+            uris = [many] if isinstance(many, str) else list(many)
+            if len(uris) > MAX_SCAN_ENDPOINT_URIS:
+                raise NormaValidationError(f"scan: filter.{end}_uris takes at most {MAX_SCAN_ENDPOINT_URIS} URIs")
+            f[f"{end}_uris"] = uris
+        body["filter"] = f
     if count:
         body["count"] = True
     if text_max_bytes is not None:
@@ -170,6 +189,7 @@ def _scan_request(
         include_facets=include_facets,
         include_reviews=include_reviews,
         include_created_by=include_created_by,
+        include_created_tx=include_created_tx,
     )
     return body
 
@@ -202,6 +222,7 @@ def build_query_request(
     include_facets: bool = False,
     include_reviews: bool = False,
     include_created_by: bool = False,
+    include_created_tx: bool = False,
 ) -> dict[str, Any]:
     """Builds the JSON body of a query request (spec 06 §2).
 
@@ -286,5 +307,6 @@ def build_query_request(
         include_facets=include_facets,
         include_reviews=include_reviews,
         include_created_by=include_created_by,
+        include_created_tx=include_created_tx,
     )
     return req

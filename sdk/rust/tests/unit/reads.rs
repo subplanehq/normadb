@@ -102,6 +102,7 @@ async fn version_projections_round_trip() {
         "attrs": {"population": "100"},
         "facets": {"regulator": "fda"},
         "created_by": "alice",
+        "created_tx": BIG + 2,
         "reviews": [{"review_id": BIG, "principal": "bob", "principal_class": "human",
             "verdict": "approve", "tier": "reviewed", "note": "checked", "tx": BIG + 1}]
     });
@@ -134,9 +135,11 @@ async fn version_projections_round_trip() {
         .include_facets(true)
         .include_reviews(true)
         .include_created_by(true)
+        .include_created_tx(true)
         .await
         .unwrap();
     let qv = &pack.items[0].version;
+    assert_eq!(qv.details.created_tx, Some(BIG + 2));
     assert_eq!(qv.details.attrs.as_ref().unwrap()["population"], "100");
     assert_eq!(qv.details.facets.as_ref().unwrap()["regulator"], "fda");
     assert_eq!(qv.details.created_by.as_deref(), Some("alice"));
@@ -150,18 +153,22 @@ async fn version_projections_round_trip() {
         "include_facets",
         "include_reviews",
         "include_created_by",
+        "include_created_tx",
     ] {
         assert_eq!(sent[key], json!(true), "{key}");
     }
     let got = db
         .get("/s")
         .include_created_by(true)
+        .include_created_tx(true)
         .await
         .unwrap()
         .unwrap();
     let lv = &got.versions[0].as_current().unwrap().version;
     assert_eq!(lv.details.created_by.as_deref(), Some("alice"));
+    assert_eq!(lv.details.created_tx, Some(BIG + 2));
     assert_eq!(m.seen()[1].json()["include_created_by"], true);
+    assert_eq!(m.seen()[1].json()["include_created_tx"], true);
 }
 
 #[tokio::test]
@@ -304,7 +311,8 @@ async fn traverse_returns_one_page_with_its_cursor() {
             "state": {"valid_from": null, "valid_to": "2024-10-01", "asserted_at": "2024-09-01",
                       "end_asserted_at": "2025-02-01", "lifecycle": "verified", "tier": null,
                       "flags": []},
-            "evidence": null})
+            "evidence": null, "created_tx": BIG,
+            "source": {"uri": "https://example.org/e", "producer": "p"}})
         };
         if s.json().get("cursor").is_none() {
             ok(
@@ -336,9 +344,15 @@ async fn traverse_returns_one_page_with_its_cursor() {
         .traverse("/s", Direction::In)
         .cursor(next)
         .include_attrs(true)
+        .include_source(true)
         .await
         .unwrap();
     assert_eq!(page.entries[0].edge_id, 2);
+    assert_eq!(page.entries[0].created_tx, BIG);
+    assert_eq!(
+        page.entries[0].source.as_ref().map(|s| s.uri.as_str()),
+        Some("https://example.org/e")
+    );
     assert!(page.next_cursor.is_none());
     let seen = m.seen();
     assert_eq!(
@@ -346,6 +360,7 @@ async fn traverse_returns_one_page_with_its_cursor() {
         json!({"node": "/s", "direction": "in", "edge_kinds": ["cites"], "limit": 1})
     );
     assert_eq!(seen[1].json()["cursor"], "c1");
+    assert_eq!(seen[1].json()["include_source"], true);
 }
 
 #[tokio::test]

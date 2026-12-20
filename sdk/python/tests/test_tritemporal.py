@@ -243,6 +243,11 @@ class Scans(ServerTestCase):
             {"filter": {"attrs": {}}},
             {"target": "versions", "filter": {"src_uri": "/a"}},
             {"target": "mentions", "filter": {"dst_uri": "/b"}},
+            {"target": "versions", "filter": {"src_uris": ["/a"]}},
+            {"target": "mentions", "filter": {"dst_uris": ["/b"]}},
+            {"target": "edges", "filter": {"src_uri": "/a", "src_uris": ["/b"]}},
+            {"target": "edges", "filter": {"dst_uri": "/a", "dst_uris": ["/b"]}},
+            {"target": "edges", "filter": {"src_uris": [f"/n/{i}" for i in range(101)]}},
             {"limit": 0},
             {"limit": 1001},
             {"text_max_bytes": 0},
@@ -323,6 +328,10 @@ class Scans(ServerTestCase):
         edges = self.db.scan_all_edges(limit=1)
         self.assertEqual([r.edge.edge_id for r in edges], [BIG_ID, BIG_ID])
         self.assertEqual(self.last().json["page"], {"limit": 1, "cursor": "c1"})
+        self.db.scan(target="edges", filter={"src_uris": ["/a", "/b"], "dst_uris": "/c"})
+        self.assertEqual(self.last().json["filter"], {"src_uris": ["/a", "/b"], "dst_uris": ["/c"]})
+        self.db.scan(target="edges", filter={"src_uris": [f"/n/{i}" for i in range(100)]})
+        self.assertEqual(len(self.last().json["filter"]["src_uris"]), 100)
         mentions = self.db.scan_all_mentions(limit=5)
         self.assertEqual([m.mention.state.confidence for m in mentions], [9000, 9000])
         self.assertEqual(self.last().json["target"], "mentions")

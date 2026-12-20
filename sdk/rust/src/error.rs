@@ -182,22 +182,8 @@ impl NormaError {
     #[inline(never)]
     pub(crate) fn api(status: u16, body: &str, meta: ResponseMeta) -> Self {
         #[derive(Deserialize)]
-        struct Wire {
-            code: String,
-            #[serde(default)]
-            message: String,
-            #[serde(default)]
-            rule: Option<String>,
-            #[serde(default)]
-            param: Option<String>,
-            #[serde(default)]
-            hint: Option<String>,
-            #[serde(default)]
-            details: Vec<ErrorDetail>,
-        }
-        #[derive(Deserialize)]
         struct Envelope {
-            error: Wire,
+            error: normadb_protocol::ErrorBody,
         }
         let mut e = match serde_json::from_str::<Envelope>(body) {
             Ok(Envelope { error }) => {

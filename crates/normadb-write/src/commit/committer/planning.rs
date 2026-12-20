@@ -79,10 +79,16 @@ fn head_moved(head: Tx, expected: Tx) -> NormaError {
     )
 }
 
-pub(crate) fn check_pinned_head(head: Tx, expected: Option<Tx>) -> Result<()> {
+/// Checks an `expected_head_tx` pin against the head. The epoch commit a
+/// committer stacks on the head it takes over (`epoch_tx`) changes no data,
+/// so while it is the head it still satisfies a pin on its parent: a client
+/// that read the head before the committer started does not see a moved
+/// head.
+pub(crate) fn check_pinned_head(head: Tx, expected: Option<Tx>, epoch_tx: Tx) -> Result<()> {
     match expected {
-        Some(t) if t != head => Err(head_moved(head, t)),
-        _ => Ok(()),
+        Some(t) if t == head || (head == epoch_tx && t.checked_next() == Some(head)) => Ok(()),
+        Some(t) => Err(head_moved(head, t)),
+        None => Ok(()),
     }
 }
 

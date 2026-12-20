@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:normadb:schema:v1:error",
   "title": "ErrorEnvelope",
-  "description": "Body of every error response (spec 08 §8). The HTTP status is determined by the code: invalid_request 400, unauthenticated 401, forbidden 403, not_found 404, conflict 409, invariant_violation 422, review_required 422, pack_change_forbidden 422, trigger_too_large 422, replay_unavailable 410, reconstruction_limit 422, not_committer 421, unavailable 503, corrupt 500.",
+  "description": "Body of every error response (spec 08 §8). The HTTP status is determined by the code: invalid_request 400, unauthenticated 401, forbidden 403, not_found 404, conflict 409, invariant_violation 422, review_required 422, pack_change_forbidden 422, trigger_too_large 422, replay_unavailable 410, reconstruction_limit 422, not_committer 421, unavailable 503, corrupt 500. Every unavailable (503) response carries a Retry-After header in whole seconds; of them only rule wal_backpressure guarantees that nothing was written, so a write without an Idempotency-Key may be retried on it.",
   "$defs": {
     "code": {
       "enum": [
@@ -48,8 +48,20 @@
         "code": {
           "$ref": "#/$defs/code"
         },
+        "rule": {
+          "type": "string",
+          "description": "The first violated rule: the rule of the first detail that names one, e.g. K13, expected_head_tx or wal_backpressure. Omitted when no detail names a rule."
+        },
+        "param": {
+          "type": "string",
+          "description": "The request field at fault, as a path into the request body such as state_changes[0].correction. Omitted when unknown."
+        },
         "message": {
           "type": "string"
+        },
+        "hint": {
+          "type": "string",
+          "description": "A short imperative fix. Omitted when unknown."
         },
         "details": {
           "type": "array",
@@ -80,7 +92,29 @@
     {
       "error": {
         "code": "invariant_violation",
+        "rule": "K13",
+        "param": "state_changes[0].correction",
+        "message": "changing the time coordinates of a version asserted 2019-12-01 ([2020-01-01, ∞) asserted 2019-12-01 to [2020-01-01, 2030-01-01) asserted 2019-12-01) is a correction and needs a correction note",
+        "hint": "pass a non-empty `correction` note saying why the dates changed",
+        "details": [
+          {
+            "rule": "K13",
+            "target": {
+              "type": "version",
+              "id": 1
+            },
+            "message": "changing the time coordinates of a version asserted 2019-12-01 ([2020-01-01, ∞) asserted 2019-12-01 to [2020-01-01, 2030-01-01) asserted 2019-12-01) is a correction and needs a correction note"
+          }
+        ]
+      }
+    },
+    {
+      "error": {
+        "code": "invariant_violation",
+        "rule": "K9",
+        "param": "versions[0].state",
         "message": "overlaps version 220101 with the same asserted_at",
+        "hint": "give overlapping versions distinct known asserted_at days, or end the older one first",
         "details": [
           {
             "rule": "K9",

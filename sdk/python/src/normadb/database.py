@@ -154,6 +154,7 @@ class Database:
         include_facets: bool = False,
         include_reviews: bool = False,
         include_created_by: bool = False,
+        include_created_tx: bool = False,
     ) -> EvidencePack:
         """``POST /query``: runs a query and returns the EvidencePack.
 
@@ -192,6 +193,7 @@ class Database:
             include_facets=include_facets,
             include_reviews=include_reviews,
             include_created_by=include_created_by,
+            include_created_tx=include_created_tx,
         )
         return self.query_raw(req)
 
@@ -271,6 +273,7 @@ class Database:
         include_facets: bool = False,
         include_reviews: bool = False,
         include_created_by: bool = False,
+        include_created_tx: bool = False,
     ) -> LookupResult:
         """``POST /lookup``: resolves URIs or node IDs as of a date.
 
@@ -308,6 +311,7 @@ class Database:
             include_facets=include_facets,
             include_reviews=include_reviews,
             include_created_by=include_created_by,
+            include_created_tx=include_created_tx,
         )
         r = self._request("POST", "lookup", json_body=body)
         return LookupResult.from_dict(r.data if isinstance(r.data, dict) else {}, r.meta)
@@ -358,8 +362,13 @@ class Database:
         labels: Optional[Sequence[str]] = None,
         overlay: Optional[Union[str, Batch]] = None,
         include_attrs: bool = False,
+        include_source: bool = False,
     ) -> TraverseResult:
-        """``POST /traverse``: one hop of adjacency, ``direction`` ``in`` or ``out``; ``include_attrs`` adds edge attrs."""
+        """``POST /traverse``: one hop of adjacency, ``direction`` ``in`` or ``out``.
+
+        Every entry carries the edge's ``created_tx``; ``include_attrs`` and
+        ``include_source`` add its attrs and its source.
+        """
         if direction not in ("in", "out"):
             raise NormaValidationError(f"traverse: direction must be 'in' or 'out', got {direction!r}")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
@@ -376,6 +385,8 @@ class Database:
         body.update({"node": node, "direction": direction, "edge_kinds": list(edge_kinds or []), "limit": limit, "cursor": cursor})
         if include_attrs:
             body["include_attrs"] = True
+        if include_source:
+            body["include_source"] = True
         r = self._request("POST", "traverse", json_body=body)
         return TraverseResult.from_dict(r.data if isinstance(r.data, dict) else {}, r.meta)
 
@@ -404,8 +415,9 @@ class Database:
         include_facets: bool = False,
         include_reviews: bool = False,
         include_created_by: bool = False,
+        include_created_tx: bool = False,
     ) -> ScanResult:
-        """``POST /scan``; ``text_max_bytes`` is 1..=65536 (default 4096, omitted when None); edge scans accept ``src_uri``/``dst_uri``."""
+        """``POST /scan``; ``text_max_bytes`` is 1..=65536 (default 4096, omitted when None); edge scans accept ``src_uri``/``dst_uri`` or ``src_uris``/``dst_uris`` (at most 100 each)."""
         body = _scan_request(
             target=target,
             mode=mode,
@@ -423,6 +435,7 @@ class Database:
             include_facets=include_facets,
             include_reviews=include_reviews,
             include_created_by=include_created_by,
+            include_created_tx=include_created_tx,
         )
         body.update(
             _read_context(

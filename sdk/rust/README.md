@@ -184,6 +184,14 @@ async fn editorial(db: Database) -> Result<()> {
   warnings, verification tags and quoted passages, then what was omitted.
 - `with_raw_response()` on a `Database` or `ReadView` makes every call
   return `RawResponse<T>` (`tx`, `request_id`, `headers`, `data`).
+- `query`, `get` and `lookup` take the opt-in projections `include_attrs`,
+  `include_facets`, `include_reviews`, `include_created_by` and
+  `include_created_tx` (filled into `version.details`); `ScanRequest` has the
+  same builders. Traverse entries always carry `created_tx`;
+  `traverse(..).include_attrs(true)` and `.include_source(true)` add each
+  edge's `attrs` and `source`. `ScanRequest::src_uri` / `dst_uri` restrict an
+  edge scan to exact endpoint URIs, and `src_uris` / `dst_uris` to any of up
+  to 100 URIs per end (not with the single form of the same end).
 - `PatchField<T>` (`Unset` / `Null` / `Set`) separates an omitted field from
   an explicit `null`; `StateUpdate::clear_valid_to` and friends send `null`.
 - Passage vectors are serialized as base64 of little-endian `f32`;

@@ -64,6 +64,14 @@ macro_rules! projection_setters {
             self
         }
 
+        /// Projects the commit that created each version into
+        /// `version.details`.
+        #[must_use = "builder methods return the modified value; chain or assign it"]
+        pub fn include_created_tx(mut self, on: bool) -> Self {
+            self.req.projection.include_created_tx = on;
+            self
+        }
+
         /// Sets the whole projection.
         #[must_use = "builder methods return the modified value; chain or assign it"]
         pub fn projection(mut self, projection: VersionProjection) -> Self {
@@ -395,6 +403,12 @@ impl<'a, M: ResponseMode> Traverse<'a, M> {
     /// Adds each edge's `attrs` to its entry.
     pub fn include_attrs(mut self, on: bool) -> Self {
         self.req.include_attrs = on;
+        self
+    }
+
+    /// Adds each edge's `source` to its entry.
+    pub fn include_source(mut self, on: bool) -> Self {
+        self.req.include_source = on;
         self
     }
 

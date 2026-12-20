@@ -10,7 +10,6 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use normadb_maint::{gc_plan, gc_sweep, store_now, verify, VerifyCheck};
@@ -188,13 +187,10 @@ fn print_json<T: Serialize>(v: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
-const CLI_PERMIT: Duration = Duration::from_secs(1);
-
 /// The database at `storage`, its writes fenced like a server's: the
-/// command is a node of its own, with the shortest permit, so that a
-/// server's `DELETE` waits long enough whatever its `permit_secs`.
+/// command is a node of its own that follows the fence protocol.
 fn open(storage: &str) -> anyhow::Result<Arc<DatabaseStore>> {
-    let permits = WritePermits::new(FenceTiming::with_permit(CLI_PERMIT));
+    let permits = WritePermits::new(FenceTiming::protocol());
     let client = permits.fence(storage, ObjectStoreClient::from_url(storage)?);
     Ok(Arc::new(DatabaseStore::new(client)))
 }

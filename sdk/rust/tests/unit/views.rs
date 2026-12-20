@@ -259,7 +259,11 @@ async fn edge_and_mention_scans_carry_the_target() {
     let edges = db
         .at()
         .lifecycle([Lifecycle::Proposed])
-        .scan_edges(ScanRequest::default())
+        .scan_edges(
+            ScanRequest::default()
+                .src_uris(["/a", "/b"])
+                .dst_uris(["/c"]),
+        )
         .collect_all()
         .await
         .unwrap();
@@ -275,7 +279,8 @@ async fn edge_and_mention_scans_carry_the_target() {
     let seen = m.seen();
     assert_eq!(
         seen[0].json(),
-        json!({"lifecycle": ["proposed"], "target": "edges"})
+        json!({"lifecycle": ["proposed"], "target": "edges",
+            "filter": {"src_uris": ["/a", "/b"], "dst_uris": ["/c"]}})
     );
     assert_eq!(
         seen[1].json(),

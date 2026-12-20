@@ -425,6 +425,63 @@ async fn edge_scans_filter_page_and_count() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn edge_endpoint_lists_match_any_uri_and_intersect_across_ends() {
+    let f = fixture().await;
+    let public = reader(&[]);
+    let sealed = reader(&[SEALED]);
+    let body = |filter: Value| json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY, "filter": filter});
+    let missing = "/us/ny/scan/missing";
+    let cases = [
+        (
+            &sealed,
+            json!({"src_uris": [S1, S2]}),
+            f.e(&["e1", "e2", "e3"]),
+        ),
+        (&public, json!({"src_uris": [S1, S2]}), f.e(&["e1", "e2"])),
+        (
+            &public,
+            json!({"dst_uris": [S1, S2]}),
+            f.e(&["e1", "e4", "e5"]),
+        ),
+        (
+            &sealed,
+            json!({"src_uris": [S1, S3], "dst_uris": [S2]}),
+            f.e(&["e1", "e5"]),
+        ),
+        (
+            &sealed,
+            json!({"src_uri": S1, "dst_uris": [S2, S3]}),
+            f.e(&["e1", "e3"]),
+        ),
+        (&public, json!({"src_uris": [S1, missing]}), f.e(&["e1"])),
+        (&public, json!({"src_uris": [S1, S1]}), f.e(&["e1"])),
+        (&public, json!({"src_uris": [missing]}), Vec::new()),
+        (&sealed, json!({"dst_uris": [TERM, missing]}), f.e(&["e6"])),
+        (
+            &sealed,
+            json!({"src_uris": [S1, S2], "kinds": ["amends"]}),
+            f.e(&["e2", "e3"]),
+        ),
+    ];
+    for (who, filter, want) in cases {
+        check_engines(&f, who, &body(filter), &want).await;
+    }
+    let one = scan(&f.db.engine, &sealed, &body(json!({"src_uri": S1}))).await;
+    let list = scan(&f.db.engine, &sealed, &body(json!({"src_uris": [S1]}))).await;
+    assert_eq!(one.edges, list.edges);
+    let bound: Vec<String> = (0..100).map(|i| format!("/us/ny/scan/n{i}")).collect();
+    let mut at_bound = bound.clone();
+    at_bound[99] = S1.to_owned();
+    check_engines(
+        &f,
+        &public,
+        &body(json!({"src_uris": at_bound})),
+        &f.e(&["e1"]),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn edge_scans_follow_state_changes() {
     let f = fixture().await;
     let public = reader(&[]);
@@ -583,6 +640,8 @@ async fn overlay_item_scans_agree_with_the_reconstructed_path() {
                 "filter": {"src_uri": S2}}),
         json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
                 "filter": {"dst_uri": S1}}),
+        json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uris": [S1, S2], "dst_uris": [S1, S3]}}),
         json!({"target": "mentions", "lifecycle": EVERY}),
     ] {
         let mut body = body;
@@ -618,6 +677,7 @@ async fn item_scans_reject_version_only_members_and_foreign_cursors() {
     let f = fixture().await;
     let public = reader(&[]);
     let e = &f.db.engine;
+    let too_many: Vec<String> = (0..=100).map(|i| format!("/us/ny/scan/n{i}")).collect();
     for bad in [
         json!({"target": "edges", "text": {}}),
         json!({"target": "edges", "order": "valid_from_desc"}),
@@ -626,6 +686,14 @@ async fn item_scans_reject_version_only_members_and_foreign_cursors() {
         json!({"target": "edges", "filter": {"nodes": [S1]}}),
         json!({"target": "edges", "filter": {"kinds": ["statute_section"]}}),
         json!({"target": "mentions", "filter": {"src_uri": S1}}),
+        json!({"target": "mentions", "filter": {"src_uris": [S1]}}),
+        json!({"target": "mentions", "filter": {"dst_uris": [S1]}}),
+        json!({"target": "edges", "filter": {"src_uri": S1, "src_uris": [S2]}}),
+        json!({"target": "edges", "filter": {"dst_uri": S1, "dst_uris": [S2]}}),
+        json!({"target": "edges", "filter": {"src_uris": too_many.clone()}}),
+        json!({"target": "edges", "filter": {"dst_uris": too_many.clone()}}),
+        json!({"filter": {"src_uris": [S1]}}),
+        json!({"filter": {"dst_uris": [S1]}}),
         json!({"target": "mentions", "mode": "timeline"}),
         json!({"target": "mentions", "valid_from": {"gte": "2000-01-01"}}),
         json!({"target": "mentions", "filter": {"kinds": ["amends"]}}),
@@ -787,7 +855,27 @@ async fn edge_scans_hide_edges_whose_ends_the_caller_cannot_read() {
                        "filter": {"dst_uri": S2}});
     let from_s3 = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
                          "filter": {"src_uri": S3}});
+    let from_any = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                          "filter": {"src_uris": [S1, S3]}});
+    let to_any = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                        "filter": {"dst_uris": [S2, S3, TERM]}});
     for engine in [&db.engine, &db.ranged] {
+        check(engine, &public, &from_any, &e(&["open"])).await;
+        check(
+            engine,
+            &insider,
+            &from_any,
+            &e(&["open", "to_hidden", "from_hidden"]),
+        )
+        .await;
+        check(engine, &public, &to_any, &e(&["open", "via_open"])).await;
+        check(
+            engine,
+            &insider,
+            &to_any,
+            &e(&["open", "to_hidden", "from_hidden", "via_open", "via_sealed"]),
+        )
+        .await;
         check(engine, &public, &all, &e(&["open", "via_open"])).await;
         check(
             engine,
@@ -806,7 +894,7 @@ async fn edge_scans_hide_edges_whose_ends_the_caller_cannot_read() {
     let overlay = B::new().edge("late", "special_rule_of", S2, S3, json!({}));
     let batch = build_overlay(&db, &overlay).await;
     for who in [&public, &insider] {
-        for body in [&all, &from_s1, &to_s2] {
+        for body in [&all, &from_s1, &to_s2, &from_any, &to_any] {
             let mut body = body.clone();
             body["overlay"] = json!(batch);
             body["count"] = json!(true);
