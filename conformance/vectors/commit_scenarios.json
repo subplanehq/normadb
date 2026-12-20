@@ -399,8 +399,13 @@
       "outcome": "accepted"
     },
     "review.distinct_principals": {
-      "effect": "the same principal twice counts once; a second principal verifies",
+      "effect": "one principal counts once; a second principal verifies",
       "outcome": "accepted"
+    },
+    "review.duplicate_review": {
+      "code": "conflict",
+      "outcome": "rejected",
+      "rule": "duplicate_review"
     },
     "review.forbid_self_review": {
       "effect": "the committing principal's own approval does not count",
@@ -478,6 +483,6 @@
       "outcome": "accepted"
     }
   },
-  "rejected": 50,
-  "scenarios": 112
+  "rejected": 51,
+  "scenarios": 113
 }

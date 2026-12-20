@@ -52,9 +52,19 @@ async fn distinct_principals_are_required() {
     let t = approve(&db, &bob(), v).await;
     assert!(!t.verified);
     assert_eq!(t.remaining_approvals, 1);
-    let t = approve(&db, &bob(), v).await;
-    assert!(!t.verified);
-    assert_eq!(t.remaining_approvals, 1);
+    let again = db
+        .reviews(
+            &bob(),
+            &[(TargetType::Version, v, "approve", Some("reviewed"))],
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(again.code(), ErrorCode::Conflict, "{again:?}");
+    assert_eq!(
+        again.details()[0].rule.as_deref(),
+        Some(normadb_write::commit::DUPLICATE_REVIEW_RULE)
+    );
     let t = approve(&db, &carol(), v).await;
     assert!(t.verified);
     assert_eq!(t.remaining_approvals, 0);
@@ -62,7 +72,42 @@ async fn distinct_principals_are_required() {
     let s = snap.version_state(ver(v)).unwrap();
     assert_eq!(s.lifecycle, Lifecycle::Verified);
     assert_eq!(s.tier, "reviewed");
-    assert_eq!(snap.reviews(TargetType::Version, v).len(), 3);
+    assert_eq!(snap.reviews(TargetType::Version, v).len(), 2);
+}
+
+#[tokio::test]
+async fn a_principal_may_review_again_after_the_state_changes() {
+    let (db, v) = setup().await;
+    approve(&db, &bob(), v).await;
+    assert!(approve(&db, &carol(), v).await.verified);
+    let again = db
+        .reviews(
+            &bob(),
+            &[(TargetType::Version, v, "approve", Some("reviewed"))],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.review_ids.len(), 1);
+    assert_eq!(db.snap().await.reviews(TargetType::Version, v).len(), 3);
+}
+
+#[tokio::test]
+async fn one_request_may_not_repeat_a_review() {
+    let (db, v) = setup().await;
+    let e = db
+        .reviews(
+            &bob(),
+            &[
+                (TargetType::Version, v, "approve", Some("reviewed")),
+                (TargetType::Version, v, "approve", Some("reviewed")),
+            ],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Conflict, "{e:?}");
+    assert!(db.snap().await.reviews(TargetType::Version, v).is_empty());
 }
 
 #[tokio::test]

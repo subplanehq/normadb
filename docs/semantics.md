@@ -55,7 +55,11 @@ over an interval).
   provenance and audit trail: `created_by` and `created_tx` record the
   committing principal and `tx`, their state rows carry that `tx` and the
   batch ID, and any `reviews` rows in the batch are recorded at the same
-  `tx`.
+  `tx`. A review that repeats one its principal already recorded on the same
+  target, with the same verdict and tier, since the target's last state
+  change (or earlier in the same commit) is refused with `conflict` (rule
+  `duplicate_review`) unless its commit also changes the target's state:
+  the review rules would not count it again, so the commit would do nothing.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist. An edge is listed only when the caller can read both its

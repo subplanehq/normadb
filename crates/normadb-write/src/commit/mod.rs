@@ -62,7 +62,7 @@ pub use crate::commit::sync::{
     SyncScopeFilter, UpdateStrategy, SYNC_KEY_ATTR,
 };
 pub use crate::commit::validate::{
-    validate_database_state, validate_snapshot_invariants, StateValidation,
+    validate_database_state, validate_snapshot_invariants, StateValidation, DUPLICATE_REVIEW_RULE,
 };
 pub use crate::commit::wal::{
     build_wal_segment, wal_needed_edges, wal_needed_mentions, wal_needed_nodes, WalBuildContext,

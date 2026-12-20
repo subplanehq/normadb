@@ -4,14 +4,14 @@ use normadb_canonical::{ReviewRow, VectorRow, VersionRow};
 use normadb_pack::model::VectorMetric;
 use normadb_pack::DomainPack;
 use normadb_types::{
-    Day, ErrorDetail, Lifecycle, NodeClass, NodeId, ResolutionMember, TargetType, Tx, VersionId,
-    VersionKey, MAX_RESOLUTION_SET_SIZE,
+    Day, EdgeId, ErrorDetail, Lifecycle, MentionId, NodeClass, NodeId, ResolutionMember,
+    TargetType, Tx, VersionId, VersionKey, MAX_RESOLUTION_SET_SIZE,
 };
 
 use crate::build::{SegmentData, SnapshotView};
 use crate::commit::context::{kind_supersedes, node_class, node_kind, resolution_members};
 use crate::commit::reviews::{evaluate, ReviewSubject};
-use crate::commit::validate::{day, push, tgt, tgt_node, Validator};
+use crate::commit::validate::{day, push, tgt, tgt_node, Validator, DUPLICATE_REVIEW_RULE};
 
 /// K9: the resolution set of `key` (verified, not withdrawn, erased
 /// included; kinds with `supersession = true`) holds at most
@@ -376,6 +376,72 @@ impl Validator<'_> {
         self.changed_mentions = changed_mentions;
     }
 
+    /// Refuses a review that repeats one its principal already recorded on
+    /// the same target with the same verdict and tier, since the target's
+    /// last state change or earlier in this commit, when this commit changes
+    /// nothing about the target: the review rules would not count it, so
+    /// accepting it would answer success for a review that does nothing.
+    pub(crate) fn duplicate_reviews(&mut self) {
+        let i = self.i;
+        let mut made: BTreeSet<(&str, u64, &str, &str, Option<&str>)> = BTreeSet::new();
+        for (row, r) in i.data.reviews.iter().enumerate() {
+            let Ok(t) = r.target_type.parse::<TargetType>() else {
+                continue;
+            };
+            if self.changes_state_of(t, r.target_id) {
+                continue;
+            }
+            let fresh = made.insert((
+                r.target_type.as_str(),
+                r.target_id,
+                r.principal.as_str(),
+                r.verdict.as_str(),
+                r.tier.as_deref(),
+            ));
+            let since = last_state_tx(i.pre, t, r.target_id);
+            let recorded = i.pre.reviews(t, r.target_id).iter().any(|p| {
+                p.principal == r.principal
+                    && p.verdict == r.verdict
+                    && p.tier == r.tier
+                    && since.is_none_or(|s| p.tx > s)
+            });
+            if fresh && !recorded {
+                continue;
+            }
+            self.duplicates.push(
+                ErrorDetail::rule(
+                    DUPLICATE_REVIEW_RULE,
+                    format!(
+                        "{} already gave {} {} {:?}{} since its last state change",
+                        r.principal,
+                        r.target_type,
+                        r.target_id,
+                        r.verdict,
+                        r.tier
+                            .as_deref()
+                            .map_or_else(String::new, |t| format!(" at tier {t:?}")),
+                    ),
+                )
+                .with_target(serde_json::json!({
+                    "table": "reviews", "row": row, "type": t, "id": r.target_id,
+                })),
+            );
+        }
+    }
+
+    fn changes_state_of(&self, t: TargetType, id: u64) -> bool {
+        match t {
+            TargetType::Version => {
+                VersionId::new(id).is_some_and(|v| self.changed_versions.contains(&v))
+            }
+            TargetType::Edge => EdgeId::new(id).is_some_and(|e| self.changed_edges.contains(&e)),
+            TargetType::Mention => {
+                MentionId::new(id).is_some_and(|m| self.changed_mentions.contains(&m))
+            }
+            TargetType::Node | TargetType::NodeAttrs => false,
+        }
+    }
+
     /// K9 over the post-commit resolution set of every version key the
     /// commit touches (a version added or given a state row).
     pub(crate) fn k9(&mut self) {
@@ -424,5 +490,15 @@ impl Validator<'_> {
             let content = content.get_or_insert_with(|| ContentIndex::new(i.data));
             check_void_version(i.pack, i.post, &mut self.errors, v, content);
         }
+    }
+}
+
+/// The `tx` of the latest state row of a reviewable target in `snap`.
+fn last_state_tx(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Tx> {
+    match t {
+        TargetType::Version => snap.version_state(VersionId::new(id)?).map(|s| s.tx),
+        TargetType::Edge => snap.edge_state(EdgeId::new(id)?).map(|s| s.tx),
+        TargetType::Mention => snap.mention_state(MentionId::new(id)?).map(|s| s.tx),
+        TargetType::Node | TargetType::NodeAttrs => None,
     }
 }
