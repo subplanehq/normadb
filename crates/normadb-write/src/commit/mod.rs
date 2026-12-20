@@ -66,9 +66,10 @@ pub use crate::commit::wal::{
     WalSegment,
 };
 pub use crate::commit::wal_commit::{
-    batch_state_hashes, current_state_hash, edge_row_hash, is_wal_flush_required,
-    recover_assigned_wal, version_row_hash, LexicalStatsDelta, BACKPRESSURE_RULE,
-    GROUP_CONFLICT_RULE, MAX_WAL_ATTEMPTS, WAL_FLUSH_REQUIRED_RULE,
+    batch_state_hashes, current_state_hash, edge_row_hash, is_flush_removal_conflict,
+    is_wal_flush_required, recover_assigned_wal, version_row_hash, LexicalStatsDelta,
+    BACKPRESSURE_RULE, FLUSH_REMOVAL_RULE, GROUP_CONFLICT_RULE, MAX_WAL_ATTEMPTS,
+    WAL_FLUSH_REQUIRED_RULE,
 };
 mod create;
 mod ops;
@@ -179,6 +180,7 @@ mod send_assertions {
             added[0].clone(),
             &crate::commit::LexicalStatsDelta::default(),
             "",
+            |_| true,
         )));
         drop(require_send(c.commit_pack_change(pack, None, None)));
         drop(require_send(c.commit_sidecar_rebuild(

@@ -17,8 +17,8 @@ mod state;
 
 pub(crate) use planning::wal_flush_required;
 pub use planning::{
-    is_wal_flush_required, BACKPRESSURE_RULE, GROUP_CONFLICT_RULE, MAX_WAL_ATTEMPTS,
-    WAL_FLUSH_REQUIRED_RULE,
+    is_flush_removal_conflict, is_wal_flush_required, BACKPRESSURE_RULE, FLUSH_REMOVAL_RULE,
+    GROUP_CONFLICT_RULE, MAX_WAL_ATTEMPTS, WAL_FLUSH_REQUIRED_RULE,
 };
 pub(crate) use state::prior_from_manifest;
 pub use state::{

@@ -140,10 +140,11 @@ retries. The mutation `epochbytecmp` restores the old rule.
 | `WUpload`: `wal_id = max(head.next.segment_id, wal_floor)`; a key conflict raises the floor and reloads | `wal_commit/attempt.rs:76`, `:252-281` |
 | `WPut`: commit, then ack, `last_head` and floor. A lost create raises the floor and calls `load_head` (fence), then re-plans with no new lookup. A response lost after the write but answered by the byte compare counts as success. An error after the write is reported to the client with `last_head = None`. | `attempt.rs:301-317`, `:336-389` |
 | `FPlan`: plan a prefix of the head's WAL without the lock | `normadb-maint/src/wal_flush.rs:139-220`, `normad/src/maintenance.rs:214-237` |
-| `FReserve`/`FReservePut`: reserve commit for the output segment ID (block size 1) | `wal_flush.rs:296-302`, `lifecycle.rs:352-410` |
-| `FSnap`: `head_and_snapshot` under the lock; prefix re-check; read entries; strip items erased in that snapshot; keep erasure records | `wal_flush.rs:303-330`, `committer/snapshot.rs:124-130`, `normadb-maint/src/content.rs:1-28` |
-| `FWrite`: write the output segment | `wal_flush.rs:381-394` |
-| `FCommit`/`FCommitPut`: `commit_wal_flush` under the lock; reload the head; re-check prefix and output ID; new WAL = tail of the **reloaded** head | `wal_commit/attempt.rs:465-573` |
+| `FReserve`/`FReservePut`: reserve commit for the output segment ID (block size 1) | `wal_flush.rs:325-331`, `lifecycle.rs:352-410` |
+| `FSnap`: `head_and_snapshot` under the lock; prefix re-check; read entries; strip items erased in that snapshot; keep erasure records | `wal_flush.rs:332-360`, `committer/snapshot.rs:124-130`, `normadb-maint/src/content.rs:1-28` |
+| `FWrite`: write the output segment | `wal_flush.rs:411-424` |
+| `FCommit`/`FCommitPut`: `commit_wal_flush` under the lock; reload the head; re-check prefix and output ID; new WAL = tail of the **reloaded** head | `wal_commit/attempt.rs:474-593` |
+| Removal re-check in `FCommit` (not modelled): refuse with `flush_removal` when the reloaded head makes more of the output removable than the `FSnap` snapshot did; the flush then deletes its output and goes back to `FReserve` | `attempt.rs:520-529`, `wal_flush.rs:306-321`, `:427-439` |
 | Per-process state lock (`lock`): WAL group, reserve, snapshot and flush commit are mutually exclusive; flush build is not | `committer/mod.rs:311-322`, `lifecycle.rs:144-148` |
 | `Crash(p)`: drops every local variable of `p` at any step; queued client ops fail | laws.md law 8 |
 | `Submit`: a client may resend an unacked batch to any running process at any time (timeouts) | `group.rs:286`, `wal_commit/commit.rs:162-228` |
@@ -181,7 +182,11 @@ erase batch `<<"e", b>>` writes an erasure record for `b`. A WAL file holds
 - Physical scrub of erased content belongs to the erasure pipeline
   (`normadb-maint/src/gc.rs:1007-1060`) and is not checked. The model shows
   that a flush whose snapshot predates an erasure leaves that content
-  physically in the segment while it stays logically hidden.
+  physically in the segment while it stays logically hidden. The code now
+  closes that gap with the removal re-check above, so erased content never
+  enters a committed segment. The model does not include the re-check yet:
+  `FCommit` still commits the stale output, which `FlushPreservesContent`
+  allows because the content stays logically hidden.
 
 ## Properties
 
@@ -240,7 +245,7 @@ operator was renamed).
 |---|---|---|---|
 | `nofence` | drop both fence checks (`lifecycle.rs:239`, `commits.rs:73`) | stale epoch lands | `EpochMonotone` violated, 9 states |
 | `noloadfence` | drop only the `load_head` check | the store check still fences | no violation: 9,435,450 distinct states, depth 50, 17m18s |
-| `staleflush` | `commit_wal_flush` keeps the WAL tail of the snapshot head instead of the reloaded head (`attempt.rs:556`) | acked commit lost | `AckedDurable` violated, 18 states |
+| `staleflush` | `commit_wal_flush` keeps the WAL tail of the snapshot head instead of the reloaded head (`attempt.rs:576`) | acked commit lost | `AckedDurable` violated, 18 states |
 | `nobytecmp` | revert 9fe5422: a create that finds its own bytes is a lost race | duplicate batch | `AtMostOneCommitPerBatch` violated, 9 states |
 | `epochbytecmp` | revert the F1 fix: an epoch create that finds its own bytes wins (`SharedWriterId = TRUE`) | shared epoch, duplicate batch | `UniqueEpochOwner` violated, 6 states; `AtMostOneCommitPerBatch` violated, 13 states (`Mutation_epochbytecmpConsequence.cfg`) |
 
@@ -264,7 +269,7 @@ and commits E again at tx 4. This is the bug 9fe5422 fixed.
 
 - ARCHITECTURE.md §5 lists the **Maintainer** as its own fenced role. In the
   code, `execute_wal_flush` and compaction commit through the process's
-  `Committer` and carry its epoch (`normadb-maint/src/wal_flush.rs:287-399`,
+  `Committer` and carry its epoch (`normadb-maint/src/wal_flush.rs:306-459`,
   `normad/src/maintenance.rs:369-380`). The flush lock `lock_flush`
   serialises flushes within one process only. A process that runs
   maintenance without a committer starts one through `DbHandle::committer`
@@ -283,8 +288,11 @@ and commits E again at tx 4. This is the bug 9fe5422 fixed.
   plus an erasure, longer histories, three processes, and several takeovers
   during one flush were not covered.
 - Delta-patch and state-patch materialization in `commit_wal_flush`
-  (`attempt.rs:510-554`), sidecar rebuild equality (G-REBUILD), and the
-  erasure pipeline's physical scrub.
+  (`attempt.rs:530-574`), sidecar rebuild equality (G-REBUILD), the
+  erasure pipeline's physical scrub, and the flush's removal re-check and
+  rebuild (covered by the test
+  `an_erasure_committed_while_a_flush_builds_never_reaches_its_segment` in
+  `normadb-maint/tests/wal_flush.rs`).
 - The bulk segment-path commit (`stage_build_and_commit`) and its
   `wal_flush_required` interaction, rollback, settings and pack commits.
 - Object-store semantics beyond create-if-absent: listing consistency, and

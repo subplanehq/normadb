@@ -9,7 +9,7 @@ use normadb_types::{
 };
 use serde_json::{json, Value};
 
-use crate::build::{CompactSnapshot, SegmentData};
+use crate::build::{CompactSnapshot, SegmentData, SnapshotView};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::changelog::{
     encode_change_log, encode_view_bytes, put_change_log_best_effort, put_view_bytes, ChangeLog,
@@ -450,12 +450,21 @@ impl Committer {
     /// the head's `wal`, every one at or below `base_tx`) with the level-0
     /// segment `added`, built from their rows and written by maintenance
     /// (spec 07 §3.2). `stats` is applied to the head's `lexical_stats`
-    /// (it differs from zero only when the flush removed erased content). The later entries stay; the state patches of the new
-    /// segment and of every segment a flushed delta patch targets are
-    /// materialized at the commit, so the flushed deltas are folded in.
+    /// (it differs from zero only when the flush removed erased content).
+    /// The later entries stay; the state patches of the new segment and of
+    /// every segment a flushed delta patch targets are materialized at the
+    /// commit, so the flushed deltas are folded in.
+    ///
+    /// `removal_holds` is asked, with the head's snapshot under the commit
+    /// lock, whether `added` already lacks every content that snapshot
+    /// makes removable. Erased or purged content therefore never enters a
+    /// committed segment, even when the erasure commits while the flush
+    /// builds.
     ///
     /// # Errors
     ///
+    /// `conflict` with rule [`FLUSH_REMOVAL_RULE`](crate::commit::FLUSH_REMOVAL_RULE)
+    /// when `removal_holds` answers false (a fresh build resolves it);
     /// `conflict` when an entry of `flushed` is no longer in the head's
     /// write-ahead log (a concurrent flush took it); `invalid_request` when
     /// `flushed` is empty or otherwise not a prefix of the log, or `added`
@@ -469,6 +478,7 @@ impl Committer {
         added: SegmentEntry,
         stats: &LexicalStatsDelta,
         reason: &str,
+        removal_holds: impl FnOnce(&dyn SnapshotView) -> bool + Send,
     ) -> Result<(Manifest, Sha256)> {
         let mut st = self.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
@@ -506,6 +516,16 @@ impl Committer {
                 "added segment {} is live or was never reserved",
                 added.id
             )));
+        }
+        if !removal_holds(&*self.head_snapshot(&mut st, &head, sha).await?) {
+            return Err(rule_error(
+                ErrorCode::Conflict,
+                super::planning::FLUSH_REMOVAL_RULE,
+                format!(
+                    "WAL flush output {} holds content removed since its build",
+                    added.id
+                ),
+            ));
         }
         let pack = store.read_pack(&head.pack).await?;
         let removed: BTreeSet<SegmentId> = flushed.iter().copied().collect();
