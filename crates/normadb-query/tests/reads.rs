@@ -169,6 +169,73 @@ async fn text_spans_cross_blocks_exactly() {
     assert_eq!(r.pack.items[0].passages[0].text, text);
 }
 
+async fn citations(sealed: usize) -> Db {
+    let db = db(LEGAL).await;
+    let mut b = B::new()
+        .node(S1, "statute_section", json!({}))
+        .vp("hub", S1, "Hub.", json!({}));
+    for i in 0..5 {
+        let u = format!("/us/ny/cite/{i}");
+        b = b
+            .node(&u, "statute_section", json!({}))
+            .vp(&format!("v{i}"), &u, "Citing section.", json!({}))
+            .edge(
+                &format!("e{i}"),
+                "cites",
+                &u,
+                S1,
+                json!({"state": {"valid_from": format!("200{}-01-01", 2 * i), "tier": "machine"}}),
+            );
+    }
+    for j in 0..sealed {
+        let u = format!("/us/ny/cite/sealed{j}");
+        b = b
+            .node(&u, "statute_section", json!({}))
+            .vp(
+                &format!("s{j}"),
+                &u,
+                "Sealed citing section.",
+                json!({"state": {"valid_from": "2000-01-01", "tier": "machine",
+                                 "acl": {"allow": ["court:sealed"]}}}),
+            )
+            .edge(
+                &format!("h{j}"),
+                "cites",
+                &u,
+                S1,
+                json!({"state": {"valid_from": format!("200{}-06-01", 2 * j + 3), "tier": "machine"}}),
+            );
+    }
+    db.ok(&b).await;
+    db
+}
+
+async fn traverse_pages(db: &Db) -> Vec<(Vec<String>, Option<String>)> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let req: TraverseRequest = serde_json::from_value(json!({
+            "node": S1, "direction": "in", "limit": 2, "lifecycle": any_life(), "cursor": cursor
+        }))
+        .unwrap();
+        let r = db.engine.traverse(&reader(&[]), &req).await.unwrap();
+        let uris = r.entries.iter().map(|e| e.far.uri.clone()).collect();
+        cursor.clone_from(&r.next_cursor);
+        pages.push((uris, r.next_cursor));
+        if cursor.is_none() {
+            return pages;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn traverse_cursors_do_not_count_hidden_entries() {
+    let open = traverse_pages(&citations(0).await).await;
+    let sealed = traverse_pages(&citations(3).await).await;
+    assert_eq!(open.len(), 3, "{open:?}");
+    assert_eq!(open, sealed);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn traverse_pages_with_a_cursor() {
     let db = db(LEGAL).await;
