@@ -7,6 +7,7 @@
 export {
   NormaClient,
   DatabaseClient,
+  DELETE_DATA_TIMEOUT_MS,
   IDEMPOTENCY_HEADER,
   MAX_IDEMPOTENCY_KEY,
   validateIdempotencyKey,

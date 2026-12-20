@@ -112,6 +112,13 @@ function keyed(opts: WriteOptions, bodyKey: string | undefined, what: string): R
   return { ...rest, headers: { ...(rest.headers ?? {}), [IDEMPOTENCY_HEADER]: validateIdempotencyKey(key) } };
 }
 
+/**
+ * The least timeout of {@link NormaClient.deleteDatabase} with `deleteData`:
+ * the server waits out its write fence (75 s by default) before it deletes
+ * anything.
+ */
+export const DELETE_DATA_TIMEOUT_MS = 300_000;
+
 function databasePath(name: string, suffix = ""): string {
   if (!name) throw new TypeError("database name is required");
   return `/v1/databases/${encodeURIComponent(name)}${suffix}`;
@@ -199,12 +206,21 @@ export class NormaClient {
     return this.transport.json({ ...opts, method: "GET", path: databasePath(name) });
   }
 
+  /**
+   * `DELETE /v1/databases/{db}`: unmounts the database and, with
+   * `deleteData`, deletes its data. Deleting data waits out the server's
+   * write fence first, so the call waits at least
+   * {@link DELETE_DATA_TIMEOUT_MS} unless `opts.timeoutMs` is given. It is
+   * never retried: sending it again after an ambiguous failure resumes the
+   * deletion, and a `404` then means it had already finished.
+   */
   deleteDatabase(name: string, deleteData = false, opts: RequestOptions = {}): Promise<DatabaseDeleted> {
     return this.transport.json({
       ...opts,
       method: "DELETE",
       path: databasePath(name),
       json: { confirm_database: name, delete_data: deleteData },
+      minTimeoutMs: deleteData ? DELETE_DATA_TIMEOUT_MS : undefined,
     });
   }
 

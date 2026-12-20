@@ -12,20 +12,17 @@ use url::Url;
 
 use crate::batch::{BatchClient, BatchOptions};
 use crate::error::{code_for_status, ErrorBody, NormaClientError, Result};
-use crate::system_of_record::ListDatabasesOptions;
 use normadb_protocol::{
     redact_url, AuditRecord, ChangeRow, ChangesResponse, CommitOutcome, CommitResult,
-    CompactReport, CompactRequest, CreateDatabaseRequest, CreateDraftRequest, CreatePinRequest,
-    CreateVersionRequest, DatabaseCreated, DatabaseDeleted, DatabaseEntry, DatabaseInfo,
-    DatabaseList, DatabaseMounted, DatabaseUnmounted, Draft, DraftCreated, DraftDeleted,
-    DraftPreview, DraftSummary, EdgeId, EraseRequest, EvidencePack, HeadResponse, HealthStatus,
-    InteractiveReviewsRequest, LookupCurrentVersion, LookupHistoryVersion, LookupRequest,
-    LookupResponse, MountDatabaseRequest, MutateRequest, MutationOutcome, OpenBatchRequest,
-    PackInfo, Pin, QueryRequest, QueryResult, ReplayRequest, ReplayResponse, RetractRequest,
-    ReviewsOutcome, ReviewsRequest, RollbackRequest, SaveDraftRequest, ScanEdgeRow, ScanMentionRow,
-    ScanRequest, ScanResponse, ScanRow, ScanTarget, SettingsInfo, StatePatchRequest, SyncOutcome,
-    SyncRequest, TextRequest, TextResponse, TraverseEntry, TraverseRequest, TraverseResponse, Tx,
-    VerifyCheck, VerifyReport, VersionId,
+    CompactReport, CompactRequest, CreateDraftRequest, CreatePinRequest, CreateVersionRequest,
+    Draft, DraftCreated, DraftDeleted, DraftPreview, DraftSummary, EdgeId, EraseRequest,
+    EvidencePack, HeadResponse, HealthStatus, InteractiveReviewsRequest, LookupCurrentVersion,
+    LookupHistoryVersion, LookupRequest, LookupResponse, MutateRequest, MutationOutcome,
+    OpenBatchRequest, PackInfo, Pin, QueryRequest, QueryResult, ReplayRequest, ReplayResponse,
+    RetractRequest, ReviewsOutcome, ReviewsRequest, RollbackRequest, SaveDraftRequest, ScanEdgeRow,
+    ScanMentionRow, ScanRequest, ScanResponse, ScanRow, ScanTarget, SettingsInfo,
+    StatePatchRequest, SyncOutcome, SyncRequest, TextRequest, TextResponse, TraverseEntry,
+    TraverseRequest, TraverseResponse, Tx, VerifyCheck, VerifyReport, VersionId,
 };
 
 /// `x-normadb-tx`: the commit served.
@@ -73,6 +70,9 @@ pub(crate) struct Transport {
     /// `Authorization: Bearer …`, marked sensitive.
     auth: Option<HeaderValue>,
     headers: HeaderMap,
+    /// The configured per-request timeout; `None` for a custom HTTP client,
+    /// whose own timeout applies.
+    timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for Transport {
@@ -81,11 +81,18 @@ impl std::fmt::Debug for Transport {
             .field("base", &redact_url(&self.base))
             .field("auth", &self.auth.as_ref().map(|_| REDACTED))
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
 
 impl Transport {
+    /// The configured timeout raised to at least `least`; `None` for a
+    /// custom HTTP client.
+    pub(crate) fn at_least(&self, least: Duration) -> Option<Duration> {
+        self.timeout.map(|t| t.max(least))
+    }
+
     fn url(&self, path: &str, query: &[(&str, String)]) -> Result<Url> {
         let mut joined = String::with_capacity(self.base.len() + path.len());
         joined.push_str(&self.base);
@@ -108,10 +115,11 @@ impl Transport {
         query: &[(&str, String)],
         body: Body,
     ) -> Result<RawResponse> {
-        self.send_keyed(method, path, query, body, None).await
+        self.send_keyed(method, path, query, body, None, None).await
     }
 
-    /// As [`send`](Self::send), with an optional `Idempotency-Key` header.
+    /// As [`send`](Self::send), with an optional `Idempotency-Key` header
+    /// and an optional timeout of this request alone.
     pub(crate) async fn send_keyed(
         &self,
         method: Method,
@@ -119,6 +127,7 @@ impl Transport {
         query: &[(&str, String)],
         body: Body,
         idempotency_key: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<RawResponse> {
         let url = self.url(path, query)?;
         let mut rb = self
@@ -131,6 +140,9 @@ impl Transport {
         }
         if let Some(key) = idempotency_key {
             rb = rb.header(IDEMPOTENCY_HEADER, idempotency_value(key)?);
+        }
+        if let Some(t) = timeout {
+            rb = rb.timeout(t);
         }
         rb = match body {
             Body::None => rb,
@@ -172,10 +184,11 @@ impl Transport {
         query: &[(&str, String)],
         body: Body,
     ) -> Result<T> {
-        self.json_keyed(method, path, query, body, None).await
+        self.json_keyed(method, path, query, body, None, None).await
     }
 
-    /// As [`json`](Self::json), with an optional `Idempotency-Key` header.
+    /// As [`json`](Self::json), with the options of
+    /// [`send_keyed`](Self::send_keyed).
     pub(crate) async fn json_keyed<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -183,9 +196,10 @@ impl Transport {
         query: &[(&str, String)],
         body: Body,
         idempotency_key: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<T> {
         let res = self
-            .send_keyed(method, path, query, body, idempotency_key)
+            .send_keyed(method, path, query, body, idempotency_key, timeout)
             .await?;
         let text = if res.text.trim().is_empty() {
             "null"
@@ -263,7 +277,7 @@ pub(crate) fn api_error(
 }
 
 /// Percent-encodes a path segment (RFC 3986 unreserved characters pass).
-fn enc(seg: &str) -> String {
+pub(crate) fn enc(seg: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
@@ -368,12 +382,16 @@ impl NormaClientBuilder {
             headers.insert(name, value);
         }
         let auth = self.token.as_deref().map(bearer).transpose()?;
-        let http = match self.http {
-            Some(c) => c,
-            None => reqwest::Client::builder()
-                .timeout(self.timeout.unwrap_or(DEFAULT_TIMEOUT))
-                .user_agent(concat!("normadb-client-rust/", env!("CARGO_PKG_VERSION")))
-                .build()?,
+        let (http, timeout) = match self.http {
+            Some(c) => (c, None),
+            None => {
+                let timeout = self.timeout.unwrap_or(DEFAULT_TIMEOUT);
+                let c = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .user_agent(concat!("normadb-client-rust/", env!("CARGO_PKG_VERSION")))
+                    .build()?;
+                (c, Some(timeout))
+            }
         };
         Ok(NormaClient {
             transport: Arc::new(Transport {
@@ -381,6 +399,7 @@ impl NormaClientBuilder {
                 base: base.as_str().trim_end_matches('/').to_owned(),
                 auth,
                 headers,
+                timeout,
             }),
         })
     }
@@ -405,7 +424,7 @@ fn bearer(token: &str) -> Result<HeaderValue> {
 /// Its `Debug` output never shows the bearer token or header values.
 #[derive(Clone, Debug)]
 pub struct NormaClient {
-    transport: Arc<Transport>,
+    pub(crate) transport: Arc<Transport>,
 }
 
 impl NormaClient {
@@ -499,168 +518,6 @@ impl NormaClient {
             .await?
             .text)
     }
-
-    /// `POST /v1/databases`: creates a database with a pack.
-    ///
-    /// # Errors
-    ///
-    /// `Validation` for an empty name or pack; API errors.
-    pub async fn create_database(
-        &self,
-        name: &str,
-        pack_toml: &str,
-        settings: Option<Value>,
-    ) -> Result<DatabaseCreated> {
-        if name.is_empty() || pack_toml.is_empty() {
-            return Err(NormaClientError::Validation(
-                "create_database: name and pack_toml are required".into(),
-            ));
-        }
-        let mut body = serde_json::json!({"name": name, "pack_toml": pack_toml});
-        if let Some(s) = settings {
-            body["settings"] = s;
-        }
-        self.transport
-            .json(Method::POST, "/v1/databases", &[], Body::json(&body)?)
-            .await
-    }
-
-    /// `POST /v1/databases` with every option: `storage_url`, `settings`
-    /// and `start_committer`.
-    ///
-    /// # Errors
-    ///
-    /// `Validation` for an empty name or pack; API errors.
-    pub async fn create_database_with(
-        &self,
-        req: &CreateDatabaseRequest,
-    ) -> Result<DatabaseCreated> {
-        if req.name.is_empty() || req.pack_toml.is_empty() {
-            return Err(NormaClientError::Validation(
-                "create_database: name and pack_toml are required".into(),
-            ));
-        }
-        self.transport
-            .json(Method::POST, "/v1/databases", &[], Body::json(req)?)
-            .await
-    }
-
-    /// `GET /v1/databases`: one page of the databases the caller may use,
-    /// sorted by name.
-    ///
-    /// # Errors
-    ///
-    /// API errors.
-    pub async fn list_databases(&self, opts: &ListDatabasesOptions) -> Result<DatabaseList> {
-        self.transport
-            .json(Method::GET, "/v1/databases", &opts.query(), Body::None)
-            .await
-    }
-
-    /// Every database the caller may use, following `next_cursor`.
-    ///
-    /// # Errors
-    ///
-    /// API errors.
-    pub async fn list_all_databases(
-        &self,
-        opts: &ListDatabasesOptions,
-    ) -> Result<Vec<DatabaseEntry>> {
-        let mut o = opts.clone();
-        let mut out = Vec::new();
-        loop {
-            let page = self.list_databases(&o).await?;
-            out.extend(page.databases);
-            match page.next_cursor {
-                Some(c) if Some(&c) != o.cursor.as_ref() => o.cursor = Some(c),
-                _ => return Ok(out),
-            }
-        }
-    }
-
-    /// `GET /v1/databases/{db}`: the database's head and this process's
-    /// state for it.
-    ///
-    /// # Errors
-    ///
-    /// `not_found` and other API errors.
-    pub async fn get_database(&self, name: &str) -> Result<DatabaseInfo> {
-        self.transport
-            .json(Method::GET, &databases_path(name, ""), &[], Body::None)
-            .await
-    }
-
-    /// `DELETE /v1/databases/{db}`: unmounts the database and, with
-    /// `delete_data`, deletes every object of it (needs a `db_root` with
-    /// `allow_delete`).
-    ///
-    /// # Errors
-    ///
-    /// API errors.
-    pub async fn delete_database(&self, name: &str, delete_data: bool) -> Result<DatabaseDeleted> {
-        let body = serde_json::json!({"confirm_database": name, "delete_data": delete_data});
-        self.transport
-            .json(
-                Method::DELETE,
-                &databases_path(name, ""),
-                &[],
-                Body::json(&body)?,
-            )
-            .await
-    }
-
-    /// `POST /v1/databases/{db}/mount`: serves an existing database.
-    ///
-    /// # Errors
-    ///
-    /// `Validation` for an empty storage URL; API errors.
-    pub async fn mount_database(
-        &self,
-        name: &str,
-        req: &MountDatabaseRequest,
-    ) -> Result<DatabaseMounted> {
-        if req.storage.is_empty() {
-            return Err(NormaClientError::Validation(
-                "mount_database: storage is required".into(),
-            ));
-        }
-        self.transport
-            .json(
-                Method::POST,
-                &databases_path(name, "/mount"),
-                &[],
-                Body::json(req)?,
-            )
-            .await
-    }
-
-    /// `POST /v1/databases/{db}/unmount`: stops serving a database; its data
-    /// stays in the store.
-    ///
-    /// # Errors
-    ///
-    /// API errors.
-    pub async fn unmount_database(&self, name: &str) -> Result<DatabaseUnmounted> {
-        self.transport
-            .json(
-                Method::POST,
-                &databases_path(name, "/unmount"),
-                &[],
-                Body::json(&serde_json::json!({}))?,
-            )
-            .await
-    }
-}
-
-/// `/v1/databases/{name}` followed by `suffix`.
-fn databases_path(name: &str, suffix: &str) -> String {
-    const PREFIX: &str = "/v1/databases/";
-    let encoded = enc(name);
-    let mut p = String::with_capacity(PREFIX.len() + encoded.len() + suffix.len());
-    p.push_str(PREFIX);
-    p.push_str(&encoded);
-    p.push_str(suffix);
-    p
 }
 
 fn parse_loose(text: &str) -> Value {
@@ -723,7 +580,7 @@ impl DatabaseClient {
     ) -> Result<T> {
         let body = Body::json(body)?;
         self.transport
-            .json_keyed(method, &self.path(path), &[], body, idempotency_key)
+            .json_keyed(method, &self.path(path), &[], body, idempotency_key, None)
             .await
     }
 

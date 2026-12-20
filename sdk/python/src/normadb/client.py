@@ -23,10 +23,22 @@ from .transport import Transport, TransportResponse, UrllibTransport
 if TYPE_CHECKING:
     from .database import Database
 
-__all__ = ["Client", "Response", "IDEMPOTENCY_HEADER", "MAX_IDEMPOTENCY_KEY", "validate_idempotency_key"]
+__all__ = [
+    "Client",
+    "Response",
+    "DELETE_DATA_TIMEOUT",
+    "IDEMPOTENCY_HEADER",
+    "MAX_IDEMPOTENCY_KEY",
+    "validate_idempotency_key",
+]
 
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 MAX_IDEMPOTENCY_KEY = 128
+
+DELETE_DATA_TIMEOUT = 300.0
+"""The least timeout, in seconds, of :meth:`Client.delete_database` with
+``delete_data``: the server waits out its write fence (75 s by default)
+before it deletes anything."""
 
 NDJSON = "application/x-ndjson"
 PARQUET = "application/vnd.apache.parquet"
@@ -235,9 +247,26 @@ class Client:
         r = self.request("GET", "/databases/" + _seg(name))
         return DatabaseInfo.from_dict(_data(r), r.meta)
 
-    def delete_database(self, name: str, delete_data: bool = False) -> DatabaseDeleted:
+    def delete_database(
+        self,
+        name: str,
+        delete_data: bool = False,
+        *,
+        timeout: Optional[float] = None,
+    ) -> DatabaseDeleted:
+        """``DELETE /v1/databases/{name}``: unmounts the database and, with
+        ``delete_data``, deletes its data.
+
+        Deleting data waits out the server's write fence first, so unless
+        ``timeout`` is given the call waits at least
+        :data:`DELETE_DATA_TIMEOUT`. The call is never retried; sending it
+        again after an ambiguous failure resumes the deletion, and a
+        ``404`` then means it had already finished.
+        """
         body = {"confirm_database": name, "delete_data": bool(delete_data)}
-        r = self.request("DELETE", "/databases/" + _seg(name), json_body=body)
+        if timeout is None and delete_data and self.timeout is not None:
+            timeout = max(self.timeout, DELETE_DATA_TIMEOUT)
+        r = self.request("DELETE", "/databases/" + _seg(name), json_body=body, timeout=timeout)
         return DatabaseDeleted.from_dict(_data(r), r.meta)
 
     def mount_database(

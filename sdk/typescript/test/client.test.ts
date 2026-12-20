@@ -561,6 +561,14 @@ describe("errors", () => {
     assert.equal((await c.database("ny-law").head({ timeoutMs: 2000 })).tx, 1n);
   });
 
+  test("deleting data waits out the server's fence", async () => {
+    srv.on("DELETE /v1/databases/ny-law", { body: `{"database": "ny-law", "deleted": true}`, delayMs: 300 });
+    const c = new NormaClient({ baseUrl: srv.baseUrl, timeoutMs: 50 });
+    await assert.rejects(() => c.deleteDatabase("ny-law"), NormaTimeoutError);
+    assert.equal((await c.deleteDatabase("ny-law", true)).deleted, true);
+    await assert.rejects(() => c.deleteDatabase("ny-law", true, { timeoutMs: 50 }), NormaTimeoutError);
+  });
+
   test("network failure", async () => {
     const c = new NormaClient({ baseUrl: "http://127.0.0.1:1" });
     await assert.rejects(() => c.database("x").head(), NormaNetworkError);

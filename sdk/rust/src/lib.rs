@@ -70,7 +70,7 @@ pub use normadb_protocol::{
 pub use spans::{
     byte_len, char_span, find_span, is_char_boundary, validate_span, validate_span_bytes,
 };
-pub use system_of_record::ListDatabasesOptions;
+pub use system_of_record::{ListDatabasesOptions, DELETE_DATA_TIMEOUT};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}

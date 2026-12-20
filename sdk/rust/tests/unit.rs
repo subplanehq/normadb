@@ -1887,3 +1887,26 @@ fn scan_text_max_bytes_rejects_null_and_defaults_to_4096() {
         3
     );
 }
+
+#[tokio::test]
+async fn deleting_data_waits_out_the_server_fence() {
+    let app = Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        json!({"database": "law", "deleted": true, "data_deleted": true, "objects_deleted": 3})
+            .to_string()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let c = NormaClient::builder(format!("http://{addr}"))
+        .timeout(Duration::from_millis(150))
+        .build()
+        .unwrap();
+    assert!(DELETE_DATA_TIMEOUT >= Duration::from_secs(300));
+    let deleted = c.delete_database("law", true).await.unwrap();
+    assert_eq!(deleted.objects_deleted, 3);
+    let unmount_only = c.delete_database("law", false).await.unwrap_err();
+    assert_eq!(unmount_only.code(), "timeout", "{unmount_only}");
+}

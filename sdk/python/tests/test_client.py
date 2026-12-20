@@ -450,6 +450,20 @@ class CustomTransport(unittest.TestCase):
         self.assertEqual(head.meta.request_id, "r1")
         self.assertEqual(seen[0][:2], ("GET", "https://normad.example.org/v1/db/d/head"))
 
+    def test_deleting_data_waits_out_the_server_fence(self) -> None:
+        timeouts: list[float | None] = []
+
+        class Fake:
+            def request(self, method, url, *, headers, body, timeout):
+                timeouts.append(timeout)
+                return TransportResponse(200, {}, b'{"database": "d", "deleted": true}')
+
+        c = Client("https://normad.example.org", token="t", timeout=30, transport=Fake())
+        c.delete_database("d")
+        c.delete_database("d", delete_data=True)
+        c.delete_database("d", delete_data=True, timeout=5)
+        self.assertEqual(timeouts, [30, normadb.client.DELETE_DATA_TIMEOUT, 5])
+
 
 if __name__ == "__main__":
     unittest.main()

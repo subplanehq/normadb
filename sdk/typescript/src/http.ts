@@ -40,6 +40,8 @@ export interface RawRequest extends RequestOptions {
   json?: unknown;
   body?: string | Uint8Array;
   contentType?: string;
+  /** The least timeout the client's default may impose on this call. */
+  minTimeoutMs?: number;
 }
 
 export interface RawResponse {
@@ -68,6 +70,10 @@ function parseTxHeader(v: string | null): Tx | null {
   if (v === null) return null;
   const s = v.trim();
   return /^\d+$/.test(s) ? BigInt(s) : null;
+}
+
+function atLeast(timeoutMs: number, least: number | undefined): number {
+  return timeoutMs === 0 || least === undefined ? timeoutMs : Math.max(timeoutMs, least);
 }
 
 export class Transport {
@@ -118,7 +124,7 @@ export class Transport {
     }
     for (const [k, v] of Object.entries(req.headers ?? {})) headers.set(k, v);
 
-    const timeoutMs = req.timeoutMs ?? this.timeoutMs;
+    const timeoutMs = req.timeoutMs ?? atLeast(this.timeoutMs, req.minTimeoutMs);
     const ctrl = new AbortController();
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
