@@ -16,12 +16,14 @@ use crate::build::analyzers::PackAnalyzers;
 use crate::build::resolution::SupersessionPolicy;
 
 #[cfg(test)]
-static SIDECAR_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static SIDECAR_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-/// Count of sidecar encoding jobs run in this test binary.
+/// Count of sidecar encoding jobs started from the calling thread.
 #[cfg(test)]
 pub(crate) fn sidecar_jobs_run() -> usize {
-    SIDECAR_JOBS.load(std::sync::atomic::Ordering::Relaxed)
+    SIDECAR_JOBS.with(std::cell::Cell::get)
 }
 
 use super::data::corrupt;
@@ -275,14 +277,12 @@ fn build_sidecar_files(
     );
     jobs.extend((0..analyzers.fields().len()).map(Job::Lexical));
     jobs.push(Job::Uri);
+    #[cfg(test)]
+    SIDECAR_JOBS.with(|n| n.set(n.get() + jobs.len()));
 
     let built: Vec<(String, SidecarFile, Option<LexicalFieldStats>)> = jobs
         .par_iter()
-        .map(|j| {
-            #[cfg(test)]
-            SIDECAR_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            run_job(j, &shared)
-        })
+        .map(|j| run_job(j, &shared))
         .collect::<Result<_>>()?;
 
     let mut out = StreamedSidecars {
