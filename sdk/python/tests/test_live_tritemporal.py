@@ -173,7 +173,7 @@ class LiveTritemporalTests(unittest.TestCase):
         self.assertEqual(per_call.result_sha256, pu.result_sha256)
         self.assertIs(rdb.replay(wide.audit_record()).match, True)
 
-        lu = _only(rdb.lookup([S], as_of=AS_OF))
+        lu = _only(rdb.lookup([S], as_of=AS_OF, include_text=True))
         self.assertEqual([v.version_id for v in lu], [vid_amd])
         self.assertFalse(lu[0].is_history)
         self.assertIsNone(lu[0].effective)

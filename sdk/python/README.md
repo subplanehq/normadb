@@ -103,7 +103,8 @@ safe by type to hand to an agent tool.
 - **get vs lookup.** `get(uri)` returns one `LookupItem` or `None`;
   `lookup(uris)` always returns the `LookupResult`. `history=True` lists every
   version asserted by the cutoff, void ones included, with `effective`
-  intervals.
+  intervals. Versions carry their full text only with `include_text=True`
+  (off by default in every SDK).
 - **Pagers.** `scan(...)` and `changes(...)` return lazy iterators (async
   iterators on `AsyncNormaClient`) that fetch the next page only when needed
   and stop when the server returns no cursor. `with_raw_response.scan(...)`

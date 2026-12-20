@@ -184,6 +184,8 @@ async fn editorial(db: Database) -> Result<()> {
   warnings, verification tags and quoted passages, then what was omitted.
 - `with_raw_response()` on a `Database` or `ReadView` makes every call
   return `RawResponse<T>` (`tx`, `request_id`, `headers`, `data`).
+- `get` and `lookup` return each version's full text only with
+  `.include_text(true)` (off by default in every SDK).
 - `query`, `get` and `lookup` take the opt-in projections `include_attrs`,
   `include_facets`, `include_reviews`, `include_created_by` and
   `include_created_tx` (filled into `version.details`); `ScanRequest` has the

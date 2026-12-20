@@ -80,6 +80,8 @@ A `ReadView` has no write or admin members. Only `Database` has them.
 - `get(uri)` resolves to one item or `null`. `lookup(uris)` always resolves
   to the full lookup result. Pass `{ history: true }` to get
   `LookupHistoryVersion`s, which `is_history_version()` tells apart.
+  Versions carry their full text only with `{ include_text: true }` (off by
+  default in every SDK).
 - `text(version_id, { byte_start, byte_len })` and
   `traverse(uri, { direction, kinds, limit, cursor })` each fetch one page.
 - `scan(...)` and `changes({ from_tx })` return lazy `Pager`s. Iterate them

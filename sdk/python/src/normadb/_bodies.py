@@ -200,7 +200,7 @@ def lookup_body(
     node_ids: Optional[Sequence[int]] = None,
     variants: Optional[Sequence[str]] = None,
     history: bool = False,
-    include_text: bool = True,
+    include_text: bool = False,
     **projection: bool,
 ) -> dict[str, Any]:
     """The ``POST /lookup`` body."""

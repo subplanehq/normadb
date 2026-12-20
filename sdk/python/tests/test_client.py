@@ -214,7 +214,8 @@ class ReadEndpoints(ServerTestCase):
             "results": [{"node": node(), "versions": [dict(version(), text="Full text")]}, None],
         }
         self.server.route("POST", "/v1/db/ny-law/lookup", body)
-        res = self.db.lookup(["/us/ny/lab/s201", "/nope"], as_of="2024-03-01", variants=["en"], labels=["public"])
+        res = self.db.lookup(["/us/ny/lab/s201", "/nope"], as_of="2024-03-01", variants=["en"], labels=["public"],
+                             include_text=True)
         self.assertEqual(
             self.last().json,
             {
@@ -239,7 +240,7 @@ class ReadEndpoints(ServerTestCase):
         item = self.db.get("/us/ny/lab/s201", history=True)
         assert item is not None
         self.assertEqual(item.node.uri, "/us/ny/lab/s201")
-        self.assertEqual(self.last().json, {"uris": ["/us/ny/lab/s201"], "history": True, "include_text": True})
+        self.assertEqual(self.last().json, {"uris": ["/us/ny/lab/s201"], "history": True, "include_text": False})
         self.server.route("POST", "/v1/db/ny-law/lookup", {"context": context(), "results": [None]})
         self.assertIsNone(self.db.get("/nope"))
 
