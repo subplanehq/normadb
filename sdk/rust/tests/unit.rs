@@ -319,24 +319,28 @@ fn version_projection_builders_and_wire_shape() {
         .include_attrs(true)
         .include_facets(true)
         .include_reviews(true)
-        .include_created_by(true);
+        .include_created_by(true)
+        .include_created_tx(true);
     let v = serde_json::to_value(&q).unwrap();
     assert_eq!(v["include_attrs"], json!(true));
     assert_eq!(v["include_facets"], json!(true));
     assert_eq!(v["include_reviews"], json!(true));
     assert_eq!(v["include_created_by"], json!(true));
+    assert_eq!(v["include_created_tx"], json!(true));
 
     let l = LookupRequest::uris(["/s"])
         .include_attrs(true)
         .include_facets(true)
         .include_reviews(true)
-        .include_created_by(true);
+        .include_created_by(true)
+        .include_created_tx(true);
     let v = serde_json::to_value(&l).unwrap();
     for key in [
         "include_attrs",
         "include_facets",
         "include_reviews",
         "include_created_by",
+        "include_created_tx",
     ] {
         assert_eq!(v[key], json!(true), "{key}");
     }
@@ -345,13 +349,15 @@ fn version_projection_builders_and_wire_shape() {
         .include_attrs(true)
         .include_facets(true)
         .include_reviews(true)
-        .include_created_by(true);
+        .include_created_by(true)
+        .include_created_tx(true);
     let v = serde_json::to_value(&s).unwrap();
     for key in [
         "include_attrs",
         "include_facets",
         "include_reviews",
         "include_created_by",
+        "include_created_tx",
     ] {
         assert_eq!(v[key], json!(true), "{key}");
     }
@@ -363,6 +369,7 @@ async fn version_projections_round_trip() {
         "attrs": {"population": "100"},
         "facets": {"regulator": "fda"},
         "created_by": "alice",
+        "created_tx": 9_007_199_254_740_995u64,
         "reviews": [{
             "review_id": 9_007_199_254_740_993u64,
             "principal": "bob",
@@ -428,9 +435,11 @@ async fn version_projections_round_trip() {
         .include_attrs(true)
         .include_facets(true)
         .include_reviews(true)
-        .include_created_by(true);
+        .include_created_by(true)
+        .include_created_tx(true);
     let pack = db.query(&q).await.unwrap();
     let qv = &pack.items[0].version;
+    assert_eq!(qv.details.created_tx, Some(9_007_199_254_740_995));
     assert_eq!(qv.details.attrs.as_ref().unwrap()["population"], "100");
     assert_eq!(qv.details.facets.as_ref().unwrap()["regulator"], "fda");
     assert_eq!(qv.details.created_by.as_deref(), Some("alice"));
@@ -447,6 +456,7 @@ async fn version_projections_round_trip() {
         "include_facets",
         "include_reviews",
         "include_created_by",
+        "include_created_tx",
     ] {
         assert_eq!(sent[key], json!(true), "{key}");
     }
@@ -462,6 +472,7 @@ async fn version_projections_round_trip() {
         .unwrap()
         .version;
     assert_eq!(lv.details.created_by.as_deref(), Some("alice"));
+    assert_eq!(lv.details.created_tx, Some(9_007_199_254_740_995));
 
     let s = ScanRequest::in_force()
         .include_attrs(true)
@@ -472,6 +483,7 @@ async fn version_projections_round_trip() {
     let sv = &scanned.rows[0].version;
     assert_eq!(sv.details.facets.as_ref().unwrap()["regulator"], "fda");
     assert_eq!(sv.details.reviews.as_ref().unwrap()[0].principal, "bob");
+    assert_eq!(sv.details.created_tx, Some(9_007_199_254_740_995));
 }
 
 #[tokio::test]
@@ -612,10 +624,12 @@ async fn traverse_all_and_changes_all_follow_cursors() {
         let entry = |id: u64| json!({"edge_id": id, "kind": "cites", "severity": 0, "far": node,
             "state": {"valid_from": null, "valid_to": "2024-10-01", "asserted_at": "2024-09-01",
                       "end_asserted_at": "2025-02-01", "lifecycle": "verified", "tier": null, "flags": []},
-            "evidence": null});
+            "evidence": null, "created_tx": 9_007_199_254_740_993u64,
+            "source": {"uri": "https://example.org/e", "producer": "p"}});
         match s.path.as_str() {
             "/v1/db/d/traverse" => {
                 let b: Value = serde_json::from_str(&s.body).unwrap();
+                assert_eq!(b["include_source"], json!(true));
                 if b.get("cursor").is_none() {
                     ok(json!({"context": ctx(Value::Null), "node": null, "entries": [entry(1)], "next_cursor": "c1"}))
                 } else {
@@ -636,9 +650,18 @@ async fn traverse_all_and_changes_all_follow_cursors() {
     .await;
     let db = m.client().database("d");
     let all = db
-        .traverse_all(&TraverseRequest::new("/s", Direction::In).limit(1))
+        .traverse_all(
+            &TraverseRequest::new("/s", Direction::In)
+                .limit(1)
+                .include_source(true),
+        )
         .await
         .unwrap();
+    assert_eq!(all[0].created_tx, 9_007_199_254_740_993);
+    assert_eq!(
+        all[1].source.as_ref().map(|s| s.uri.as_str()),
+        Some("https://example.org/e")
+    );
     assert_eq!(
         all.iter().map(|e| e.edge_id).collect::<Vec<_>>(),
         vec![1, 2]
@@ -1909,4 +1932,26 @@ async fn deleting_data_waits_out_the_server_fence() {
     assert_eq!(deleted.objects_deleted, 3);
     let unmount_only = c.delete_database("law", false).await.unwrap_err();
     assert_eq!(unmount_only.code(), "timeout", "{unmount_only}");
+}
+
+#[test]
+fn edge_scan_uri_lists_serialize_beside_the_single_uri_form() {
+    let lists = ScanRequest::in_force()
+        .target(ScanTarget::Edges)
+        .src_uris(["/a", "/b"])
+        .dst_uris(["/c"]);
+    let v = serde_json::to_value(&lists).unwrap();
+    assert_eq!(
+        v["filter"],
+        json!({"src_uris": ["/a", "/b"], "dst_uris": ["/c"]})
+    );
+    let single = ScanRequest::in_force()
+        .target(ScanTarget::Edges)
+        .src_uri("/a");
+    let v = serde_json::to_value(&single).unwrap();
+    assert_eq!(v["filter"], json!({"src_uri": "/a"}));
+    let parsed: QueryFilter =
+        serde_json::from_value(json!({"src_uris": ["/a"], "dst_uri": "/b"})).unwrap();
+    assert_eq!(parsed.src_uris, ["/a"]);
+    assert_eq!(parsed.dst_uri.as_deref(), Some("/b"));
 }

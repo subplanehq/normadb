@@ -440,3 +440,95 @@ async fn created_by_falls_back_to_the_source_producer_for_legacy_rows() {
         Some(PRODUCER)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn created_tx_is_opt_in_and_names_the_creating_commit() {
+    let db = db(LEGAL).await;
+    let sealed_uri = "/us/ny/lab/proj-sealed";
+    let o = db
+        .ok(&B::new()
+            .node(URI, "statute_section", json!({}))
+            .node(sealed_uri, "statute_section", json!({}))
+            .vp("v1", URI, TEXT, json!({}))
+            .vp(
+                "s1",
+                sealed_uri,
+                "Sealed wages are paid weekly.",
+                json!({"state": {"valid_from": "2000-01-01", "tier": "machine",
+                                 "acl": {"allow": ["court:sealed"]}}}),
+            ))
+        .await;
+    let created = o.tx;
+    db.ok(&B::new().approve_id("version", vid(&o, "v1").get()))
+        .await;
+    let public = reader(&[]);
+    let insider = reader(&["court:sealed"]);
+    let on = |mut v: Value| {
+        v["include_created_tx"] = json!(true);
+        v
+    };
+
+    let q = json!({"query": {"text": "wages weekly"}, "lifecycle": any_life()});
+    let plain = db.query_as(&public, q.clone()).await.unwrap();
+    let mut off = q.clone();
+    off["include_created_tx"] = json!(false);
+    let off = db.query_as(&public, off).await.unwrap();
+    assert_eq!(plain.pack.request_sha256, off.pack.request_sha256);
+    assert_eq!(plain.pack.result_sha256, off.pack.result_sha256);
+    assert!(plain.pack.items[0].version.details.created_tx.is_none());
+    let projected = db.query_as(&public, on(q.clone())).await.unwrap();
+    assert_ne!(projected.pack.request_sha256, plain.pack.request_sha256);
+    assert_eq!(uris(&projected), uris(&plain));
+    assert_eq!(uris(&projected), vec![URI.to_owned()]);
+    for item in &projected.pack.items {
+        assert_eq!(item.version.details.created_tx, Some(created));
+    }
+    let wire = serde_json::to_value(&projected.pack.items[0].version).unwrap();
+    assert_eq!(wire["created_tx"], json!(created.get()));
+    let insider_q = db.query_as(&insider, on(q)).await.unwrap();
+    assert_eq!(insider_q.pack.items.len(), 2);
+
+    for history in [false, true] {
+        let req = lookup_req(on(json!({
+            "uris": [URI, sealed_uri], "history": history, "lifecycle": any_life()
+        })));
+        let r = db.engine.lookup(&public, &req).await.unwrap();
+        assert!(r.results[1].is_none(), "a sealed node stays hidden");
+        let v = &r.results[0].as_ref().unwrap().versions[0];
+        let details = if history {
+            &v.as_history().unwrap().details
+        } else {
+            &v.as_current().unwrap().version.details
+        };
+        assert_eq!(details.created_tx, Some(created));
+        let r = db.engine.lookup(&insider, &req).await.unwrap();
+        assert!(r.results.iter().all(Option::is_some));
+    }
+
+    let sc = json!({"lifecycle": any_life(), "count": true});
+    let plain = db
+        .engine
+        .scan(&public, &scan_req(sc.clone()))
+        .await
+        .unwrap();
+    let projected = db
+        .engine
+        .scan(&public, &scan_req(on(sc.clone())))
+        .await
+        .unwrap();
+    assert_eq!(projected.total_count, plain.total_count);
+    assert_eq!(projected.total_count, Some(1));
+    assert_eq!(projected.rows[0].version.details.created_tx, Some(created));
+    assert!(plain.rows[0].version.details.created_tx.is_none());
+    let insider_scan = db.engine.scan(&insider, &scan_req(on(sc))).await.unwrap();
+    assert_eq!(insider_scan.total_count, Some(2));
+
+    for target in ["edges", "mentions"] {
+        let err = db
+            .engine
+            .scan(&public, &scan_req(on(json!({"target": target}))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), normadb_types::ErrorCode::InvalidRequest);
+    }
+}

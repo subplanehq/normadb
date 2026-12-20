@@ -1,82 +1,27 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{EdgeRow, MentionRow};
-use normadb_pack::model::Direction;
 use normadb_types::jcs::to_jcs_bytes;
-use normadb_types::{
-    Day, EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId, DAY_MAX,
-};
+use normadb_types::{EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId};
 use normadb_write::build::DatabaseSnapshot;
 use serde::Serialize;
 
-use crate::scan::DayBounds;
-use crate::stage1;
 use crate::state::{CatalogMention, EdgeHead, MentionHead, MentionIndex};
 use crate::types::{
     EdgeStateOut, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow, ScanMentionOut,
-    ScanMentionRow, ScanMode, ScanOrder, ScanRequest, ScanTarget,
+    ScanMentionRow, ScanRequest, ScanTarget,
 };
 use crate::view::{Mode, VState, View};
 
+mod filter;
+
+pub(crate) use filter::validate;
+use filter::Filter;
+
 const ROW_CONCURRENCY: usize = 16;
-
-#[cold]
-#[inline(never)]
-fn not_for_target(what: &str) -> NormaError {
-    NormaError::invalid_request(format!("{what} applies to target versions only"))
-}
-
-#[cold]
-#[inline(never)]
-fn not_for_mentions(what: &str) -> NormaError {
-    NormaError::invalid_request(format!(
-        "mentions have no {what} applies to versions and edges"
-    ))
-}
-
-/// Rejects the members of a scan request that have no meaning for an
-/// edge or mention scan.
-pub(crate) fn validate(req: &ScanRequest) -> Result<()> {
-    let f = &req.filter;
-    let version_only = [
-        (req.include_superseded, "include_superseded"),
-        (req.text.is_some(), "text"),
-        (
-            req.order != ScanOrder::ValidFromAsc,
-            "order valid_from_desc",
-        ),
-        (!f.scope.is_empty(), "filter.scope"),
-        (!f.variants.is_empty(), "filter.variants"),
-        (!f.facets.is_empty(), "filter.facets"),
-        (!f.nodes.is_empty(), "filter.nodes"),
-    ];
-    if let Some((_, what)) = version_only.iter().find(|(set, _)| *set) {
-        return Err(not_for_target(what));
-    }
-    if let Some(what) = req.projection.first_requested() {
-        return Err(not_for_target(what));
-    }
-    if req.target == ScanTarget::Mentions {
-        if req.mode == ScanMode::Timeline {
-            return Err(not_for_mentions("valid time; mode timeline"));
-        }
-        if req.valid_from.is_some() {
-            return Err(not_for_mentions("valid time; valid_from"));
-        }
-        if !f.exclude_flags.is_empty() {
-            return Err(not_for_mentions("flags; filter.exclude_flags"));
-        }
-        if f.src_uri.is_some() || f.dst_uri.is_some() {
-            return Err(not_for_mentions(
-                "endpoints; filter.src_uri or filter.dst_uri",
-            ));
-        }
-    }
-    Ok(())
-}
 
 /// One page of an edge or mention scan.
 pub(crate) struct ItemPage {
@@ -86,130 +31,6 @@ pub(crate) struct ItemPage {
     pub more: bool,
     pub total: Option<u64>,
     pub used: u64,
-}
-
-struct Endpoint {
-    survivor: Option<NodeId>,
-    members: BTreeSet<NodeId>,
-}
-
-impl Endpoint {
-    async fn resolve(view: &View, uri: Option<&str>) -> Result<Option<Self>> {
-        let Some(uri) = uri else {
-            return Ok(None);
-        };
-        let Some(n) = view.resolve_uri(uri).await? else {
-            return Ok(Some(Self {
-                survivor: None,
-                members: BTreeSet::new(),
-            }));
-        };
-        let survivor = view.redirects.resolve(n);
-        let members = view.redirects.members_iter(survivor).collect();
-        Ok(Some(Self {
-            survivor: Some(survivor),
-            members,
-        }))
-    }
-
-    fn matches(&self, node: NodeId) -> bool {
-        self.members.contains(&node)
-    }
-}
-
-struct Filter {
-    timeline: bool,
-    bounds: DayBounds,
-    count: bool,
-    kinds: Option<BTreeSet<u16>>,
-    src: Option<Endpoint>,
-    dst: Option<Endpoint>,
-    mask: u32,
-}
-
-#[inline]
-fn overlaps(a_from: Day, a_to: Day, b_from: Day, b_to: Day) -> bool {
-    a_from.max(b_from) < a_to.min(b_to)
-}
-
-impl Filter {
-    async fn new(view: &View, req: &ScanRequest) -> Result<Self> {
-        let pack = view.pack();
-        let kinds = if req.filter.kinds.is_empty() {
-            None
-        } else {
-            let mut ids = BTreeSet::new();
-            for k in &req.filter.kinds {
-                let id = if req.target == ScanTarget::Edges {
-                    pack.edge_kind_by_name(k).map(|d| d.id)
-                } else {
-                    pack.node_kind_index(k).and_then(|i| u16::try_from(i).ok())
-                };
-                let id = id.ok_or_else(|| {
-                    let what = if req.target == ScanTarget::Edges {
-                        "edge"
-                    } else {
-                        "node"
-                    };
-                    NormaError::invalid_request(format!("unknown {what} kind {k:?}"))
-                })?;
-                ids.insert(id);
-            }
-            Some(ids)
-        };
-        let src = Endpoint::resolve(view, req.filter.src_uri.as_deref()).await?;
-        let dst = Endpoint::resolve(view, req.filter.dst_uri.as_deref()).await?;
-        Ok(Self {
-            timeline: req.mode == ScanMode::Timeline,
-            bounds: DayBounds::of(req),
-            count: req.count,
-            kinds,
-            src,
-            dst,
-            mask: stage1::exclude_mask(view, &req.filter)?,
-        })
-    }
-
-    fn kind_ok(&self, kind: Option<u16>) -> bool {
-        self.kinds
-            .as_ref()
-            .is_none_or(|ks| kind.is_some_and(|k| ks.contains(&k)))
-    }
-
-    fn edge_ok(&self, view: &View, e: &EdgeHead) -> bool {
-        let ctx = &view.ctx;
-        let temporal = if self.timeline {
-            let cutoff = ctx.assertion_cutoff;
-            let end = match (cutoff, e.end_asserted_at.as_day()) {
-                (Some(a), Some(ea)) if ea > a => DAY_MAX,
-                _ => e.valid_to,
-            };
-            e.asserted_at.passes_cutoff(cutoff)
-                && overlaps(e.valid_from, end, self.bounds.from, self.bounds.to)
-        } else {
-            ctx.edge_covers(e.valid_from, e.valid_to, e.asserted_at, e.end_asserted_at)
-        };
-        temporal
-            && ctx.lifecycle_ok(e.lifecycle)
-            && ctx.tier_ok(e.tier)
-            && e.flags & self.mask == 0
-            && self.bounds.vf_in_range(e.valid_from)
-            && self.kind_ok(Some(e.kind))
-            && view.satisfied.contains(e.acl)
-    }
-
-    fn mention_ok(
-        &self,
-        view: &View,
-        m: &MentionHead,
-        anchors: &mut BTreeMap<VersionId, bool>,
-    ) -> bool {
-        view.ctx.lifecycle_ok(m.lifecycle)
-            && self.kind_ok(m.kind)
-            && *anchors
-                .entry(m.version)
-                .or_insert_with(|| anchor_visible(view, m.version))
-    }
 }
 
 /// Whether the caller may read both ends of an edge (G-ACL): a scan lists
@@ -390,47 +211,6 @@ pub(crate) async fn run(
     })
 }
 
-async fn heads_for_node(
-    view: &View,
-    survivor: NodeId,
-    dir: Direction,
-    kinds: Option<&BTreeSet<u16>>,
-) -> Result<BTreeMap<EdgeId, EdgeHead>> {
-    let mut cursor = view.adjacency(survivor, dir, kinds).await?;
-    let mut out = BTreeMap::new();
-    while let Some((id, e)) = cursor.next_entry() {
-        out.insert(id, EdgeHead::of_entry(id, &e, survivor, dir));
-    }
-    Ok(out)
-}
-
-async fn adjacency_heads(view: &View, f: &Filter) -> Result<Vec<(EdgeId, EdgeHead)>> {
-    let src_survivor = f.src.as_ref().and_then(|e| e.survivor);
-    let dst_survivor = f.dst.as_ref().and_then(|e| e.survivor);
-    if (f.src.is_some() && src_survivor.is_none()) || (f.dst.is_some() && dst_survivor.is_none()) {
-        return Ok(Vec::new());
-    }
-    match (src_survivor, dst_survivor) {
-        (Some(s), Some(d)) => {
-            let src = heads_for_node(view, s, Direction::Out, f.kinds.as_ref()).await?;
-            let dst = heads_for_node(view, d, Direction::In, f.kinds.as_ref()).await?;
-            Ok(src
-                .into_iter()
-                .filter(|(id, _)| dst.contains_key(id))
-                .collect())
-        }
-        (Some(s), None) => Ok(heads_for_node(view, s, Direction::Out, f.kinds.as_ref())
-            .await?
-            .into_iter()
-            .collect()),
-        (None, Some(d)) => Ok(heads_for_node(view, d, Direction::In, f.kinds.as_ref())
-            .await?
-            .into_iter()
-            .collect()),
-        (None, None) => Ok(Vec::new()),
-    }
-}
-
 async fn index_edges(
     view: &View,
     f: &Filter,
@@ -438,8 +218,8 @@ async fn index_edges(
     after: Option<EdgeId>,
     keep: usize,
 ) -> Result<Hits<EdgeHead>> {
-    if f.src.is_some() || f.dst.is_some() {
-        let heads = adjacency_heads(view, f).await?;
+    if f.has_endpoints() {
+        let heads = f.endpoint_heads(view).await?;
         let mut hits = Hits::new(f, keep);
         for (id, h) in &heads {
             if hits.done() {
@@ -667,12 +447,6 @@ fn edge_state_out(view: &View, s: &EdgeHead) -> EdgeStateOut {
     }
 }
 
-async fn edge_row_of(view: &View, eid: EdgeId) -> Result<Arc<EdgeRow>> {
-    view.edge_row(eid)
-        .await?
-        .ok_or_else(|| NormaError::corrupt(format!("scanned edge {eid} has no row")))
-}
-
 fn readable_span(view: &View, s: &Span) -> bool {
     view.find_version(s.version_id)
         .and_then(|v| view.visible_any_time_vstate(v))
@@ -686,7 +460,7 @@ async fn edge_rows(
     max_bytes: u64,
 ) -> Result<(Vec<ScanEdgeRow>, u64)> {
     let heads = heads.get(..limit.min(heads.len())).unwrap_or_default();
-    let reads: Vec<_> = heads.iter().map(|h| edge_row_of(view, h.id)).collect();
+    let reads: Vec<_> = heads.iter().map(|h| view.edge_row(h.id)).collect();
     let rows: Vec<Arc<EdgeRow>> = futures::stream::iter(reads)
         .buffered(ROW_CONCURRENCY)
         .try_collect()

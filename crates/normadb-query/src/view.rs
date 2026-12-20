@@ -167,7 +167,7 @@ pub(crate) struct View {
     pub entry_limit: bool,
     nodes: Mutex<HashMap<NodeId, Option<Arc<NodeInfo>>>>,
     vrows: Mutex<HashMap<VersionId, Arc<VersionRow>>>,
-    erows: Mutex<HashMap<EdgeId, Option<Arc<EdgeRow>>>>,
+    erows: Mutex<HashMap<EdgeId, Arc<EdgeRow>>>,
     /// The pack's negative edge kinds (see [`View::negative_kinds`]).
     negative_kinds: OnceLock<BTreeSet<u16>>,
     /// This read's bound on concurrent sidecar range reads, shared by
@@ -724,16 +724,17 @@ impl View {
         }
     }
 
-    /// The canonical row of an edge.
-    pub(crate) async fn edge_row(&self, eid: EdgeId) -> Result<Option<Arc<EdgeRow>>> {
+    /// The canonical row of a listed edge; `corrupt` when it has none.
+    pub(crate) async fn edge_row(&self, eid: EdgeId) -> Result<Arc<EdgeRow>> {
+        let missing = || NormaError::corrupt(format!("edge {eid} has no canonical row"));
         if let Mode::Reconstructed(snap) = &self.mode {
-            return Ok(snap.edge(eid).and_then(|e| e.row()).cloned().map(Arc::new));
+            let row = snap.edge(eid).and_then(|e| e.row()).ok_or_else(missing)?;
+            return Ok(Arc::new(row.clone()));
         }
         let cached = self.erows.lock().get(&eid).cloned();
         if let Some(v) = cached {
             return Ok(v);
         }
-        let mut found = None;
         for (i, s) in self.commit.segments.iter().enumerate() {
             if !s.may_hold_edge_row(eid.get()) {
                 continue;
@@ -741,14 +742,13 @@ impl View {
             let plan = s.rows.canonical_edge_pages([eid]);
             let pages = self.commit.eck_pages(i, &plan, &self.fetch_limit).await?;
             if let Some(row) = s.rows.find_canonical_edge_row(eid, &pages)? {
-                let rows: Vec<EdgeRow> =
-                    self.commit.take_rows(i, "edges", &[u64::from(row)]).await?;
-                found = rows.into_iter().next().map(Arc::new);
-                break;
+                let rows = self.commit.take_rows(i, "edges", &[u64::from(row)]).await?;
+                let found: Arc<EdgeRow> = Arc::new(rows.into_iter().next().ok_or_else(missing)?);
+                self.erows.lock().insert(eid, Arc::clone(&found));
+                return Ok(found);
             }
         }
-        self.erows.lock().insert(eid, found.clone());
-        Ok(found)
+        Err(missing())
     }
 
     /// The exact text of a span of an eligible version.

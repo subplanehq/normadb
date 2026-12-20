@@ -118,6 +118,7 @@ impl View {
                 created_by: projection
                     .include_created_by
                     .then(|| row.author().to_owned()),
+                created_tx: projection.include_created_tx.then_some(row.created_tx),
             };
             out.insert(row.version_id, details);
         }

@@ -201,14 +201,18 @@ versions) carries the current state hash of head reads, for
 - Every read request has read-context builders: `tx`, `as_of`,
   `assertion_cutoff`, `lifecycle`, `min_tier`, `labels`, `overlay`, and for
   `QueryRequest`, `LookupRequest` and `ScanRequest` the opt-in
-  `include_attrs`, `include_facets`, `include_reviews` and
-  `include_created_by` builders. Projected fields appear in
-  `version.details` (`VersionDetails`: `attrs`, `facets`, `reviews`,
-  `created_by`); without the flags responses are unchanged. An absent
-  or `None` cutoff is unbounded; both give the same `request_sha256`.
-- `TraverseRequest::include_attrs(true)` adds each edge's `attrs` map to its
-  entries. `ScanRequest::src_uri` / `dst_uri` restrict an edge scan to exact
-  endpoint URIs through the URI and graph sidecars.
+  `include_attrs`, `include_facets`, `include_reviews`,
+  `include_created_by` and `include_created_tx` builders. Projected fields
+  appear in `version.details` (`VersionDetails`: `attrs`, `facets`,
+  `reviews`, `created_by`, `created_tx`); without the flags responses are
+  unchanged. An absent or `None` cutoff is unbounded; both give the same
+  `request_sha256`.
+- Traverse entries always carry the edge's `created_tx`;
+  `TraverseRequest::include_attrs(true)` and `include_source(true)` add each
+  edge's `attrs` map and `source` to its entries. `ScanRequest::src_uri` /
+  `dst_uri` restrict an edge scan to exact endpoint URIs, and `src_uris` /
+  `dst_uris` to any of up to 100 URIs per end (not with the single form of
+  the same end), through the URI and graph sidecars.
 - `ScanRequest::text(n)` sets `text.max_bytes_per_row` (1 to 65,536; default
   4,096). Omit `text` for no prefix, or leave the field out of `ScanTextOptions`
   for the 4,096 default; `null` is rejected at deserialization.

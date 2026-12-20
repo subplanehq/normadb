@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use normadb_pack::model::Direction;
-use normadb_types::{Assertion, BatchId, Day, EdgeId, Lifecycle, Span, TimestampUs, Tx};
+use normadb_types::{Assertion, BatchId, Day, EdgeId, Lifecycle, Source, Span, TimestampUs, Tx};
 use serde::{Deserialize, Serialize};
 
 use super::pack::{NodeOut, ResponseContext};
@@ -56,6 +56,9 @@ pub struct TraverseRequest {
     /// Include each edge's `attrs` on its entry.
     #[serde(default)]
     pub include_attrs: bool,
+    /// Include each edge's `source` on its entry.
+    #[serde(default)]
+    pub include_source: bool,
 }
 
 impl_read_params!(TraverseRequest);
@@ -94,9 +97,14 @@ pub struct TraverseEntry {
     pub state: EdgeStateOut,
     /// The edge's evidence span.
     pub evidence: Option<Span>,
+    /// The commit that created the edge.
+    pub created_tx: Tx,
     /// The edge's attributes, with `include_attrs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attrs: Option<BTreeMap<String, String>>,
+    /// The edge's provenance, with `include_source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
 }
 
 /// A traverse response.

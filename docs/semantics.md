@@ -61,13 +61,32 @@ over an interval).
   hidden rows exist. An edge is listed only when the caller can read both its
   ends: an edge scan drops an edge whose endpoint node has versions but none
   the caller may read, or whose target mention sits in such a version, and it
-  omits evidence and target spans on unreadable versions. `explain` counts
+  omits evidence and target spans on unreadable versions. Endpoint filters
+  (`src_uri`/`src_uris`, `dst_uri`/`dst_uris`) and opt-in fields
+  (`include_*` version projections, traverse `include_attrs` and
+  `include_source`) only narrow or annotate rows the caller may already
+  read; they never reveal a hidden row or whether one exists. `explain` counts
   only what the read context sees; its storage-layout counts
   (`segments_total`, `segments_pruned`, `lists_probed`) depend on hidden
   rows too, so they are reported only to callers with the `audit` or
   `admin` permission. Drafts take
   server-assigned IDs, so creating one never reveals whether a draft the
   caller cannot see exists.
+- **Graph reads:** `traverse` walks the graph as the read context sees
+  it, by the rule mandatory closure uses: its start node and every far
+  node must be *visible*, a container or entity node or one with a version
+  eligible under the whole read context (valid time, assertion cutoff,
+  lifecycle filter, minimum tier and labels). A traverse from a node
+  without a visible version answers `node: null` with no entries, and an
+  edge whose far node is not visible is not listed even when the edge
+  passes every filter itself. The lifecycle filter states which versions
+  exist for the reader, so a node whose versions it all excludes is
+  absent, just as one not in force on `as_of` is; this keeps traverse a
+  preview of what closure can reach. An edge scan lists edges as rows
+  instead: time, lifecycle, tier and flag filters apply to the edge, and
+  its endpoints are checked only for labels, as above. An edge scan by
+  `src_uri` can therefore list the edges of a node that traverse answers
+  `null` for. Both list only edges whose ends the caller's labels allow.
 - **Mandatory closure:** Domain Packs declare edges that must accompany an
   item (definitions, exceptions, boxed warnings, negative treatment such as
   overruling). The kernel attaches them automatically within bounded hops.

@@ -22,6 +22,8 @@ pub const DEFAULT_SCAN_MAX_BYTES: u32 = 4_194_304;
 pub const DEFAULT_SCAN_TEXT_BYTES: u32 = 4_096;
 /// The largest `text.max_bytes_per_row` of a scan.
 pub const MAX_SCAN_TEXT_BYTES: u32 = normadb_types::limits::MAX_TEXT_BLOCK_BYTES_U32;
+/// The most URIs in `filter.src_uris` or `filter.dst_uris` of an edge scan.
+pub const MAX_SCAN_ENDPOINT_URIS: usize = 100;
 
 /// The most UTF-8 bytes of a scan row's text prefix, 1 to 65,536; default 4,096.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
