@@ -542,6 +542,12 @@ async fn legal_pack_lifecycle_over_http() {
     let mut q2 = q.clone();
     q2["explain"] = json!(true);
     let ex = reader.post("/v1/db/law/query", &q2).await.ok(200);
+    assert!(
+        ex["explain"].get("segments_total").is_none(),
+        "storage layout is reported to audit or admin callers only"
+    );
+    assert!(ex["explain"]["graph_entries_read"].as_u64().is_some());
+    let ex = alice.post("/v1/db/law/query", &q2).await.ok(200);
     assert!(ex["explain"]["segments_total"].as_u64().is_some());
     dump("evidence-pack-explain", &ex);
     let mut q3 = q.clone();

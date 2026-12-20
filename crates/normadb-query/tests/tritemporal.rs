@@ -1241,9 +1241,15 @@ async fn undated_versions_are_excluded_and_counted() {
     assert_eq!(r.pack.omitted.undated_versions, 3);
     let r = db.query(q("2015-06-01", None)).await;
     assert_eq!(r.pack.omitted.undated_versions, 0);
-    let pruned = |r: &QueryResponse| r.explain.as_ref().unwrap().segments_pruned;
-    let bounded = db.query(q("2015-06-01", Some("2022-01-01"))).await;
-    let unbounded = db.query(q("2015-06-01", None)).await;
+    let pruned = |r: &QueryResponse| r.explain.as_ref().unwrap().segments_pruned.unwrap();
+    let bounded = db
+        .query_as(&auditor(), q("2015-06-01", Some("2022-01-01")))
+        .await
+        .unwrap();
+    let unbounded = db
+        .query_as(&auditor(), q("2015-06-01", None))
+        .await
+        .unwrap();
     assert!(pruned(&bounded) > pruned(&unbounded));
 
     let commit = db.engine.cached_commit(head.tx).unwrap();

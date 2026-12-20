@@ -287,7 +287,7 @@ async fn query_parses_pack_explain_and_u64_ids() {
         Some("2024-05-01")
     );
     assert_eq!(r.pack.omitted.undated_versions, 2);
-    assert_eq!(r.explain.unwrap().segments_total, 3);
+    assert_eq!(r.explain.unwrap().segments_total, Some(3));
     let it = &r.pack.items[0];
     assert_eq!(it.scores.final_score, -5);
     assert_eq!(it.treatment[0].asserted_at.as_deref(), Some("2024-09-01"));

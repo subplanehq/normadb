@@ -305,8 +305,12 @@ class LiveNormadTests(unittest.TestCase):
         ex = rdb.query("written wage statement", {"default": qvec}, as_of=AS_OF, lifecycle=ANY_LIFE,
                        filter={"nodes": [S1]}, explain=True)
         assert ex.explain is not None
-        self.assertGreaterEqual(ex.explain["segments_total"], 1)
+        self.assertNotIn("segments_total", ex.explain, "storage layout is for audit or admin callers")
         self.assertIn("candidates_per_channel", ex.explain)
+        audited = db.query("written wage statement", {"default": qvec}, as_of=AS_OF, lifecycle=ANY_LIFE,
+                           filter={"nodes": [S1]}, explain=True)
+        assert audited.explain is not None
+        self.assertGreaterEqual(audited.explain["segments_total"], 1)
         self.assertEqual(ex.result_sha256, pack.result_sha256, "explain is outside result_sha256")
 
         early = rdb.query("written wage statement", as_of="2015-01-01", lifecycle=ANY_LIFE, filter={"nodes": [S1]})

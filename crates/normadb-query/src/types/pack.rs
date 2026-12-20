@@ -391,20 +391,29 @@ pub struct EvidencePack {
 }
 
 /// Per-stage counts (spec 06 §10); outside `result_sha256`.
+///
+/// The storage-layout counts (`segments_total`, `segments_pruned`,
+/// `lists_probed`) depend on rows the caller may not see, so they are
+/// reported only to callers with the `audit` or `admin` permission
+/// (G-ACL); every other count covers only what the read context sees.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplainReport {
-    /// Live segments.
-    pub segments_total: u64,
-    /// Segments skipped by zone map or scope.
-    pub segments_pruned: u64,
+    /// Live segments; `audit` or `admin` callers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_total: Option<u64>,
+    /// Segments skipped by zone map or scope; `audit` or `admin` callers
+    /// only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_pruned: Option<u64>,
     /// Versions in `G`, summed over segments.
     pub eligible_versions: u64,
     /// Eligible passages.
     pub eligible_passages: u64,
     /// Candidates per channel.
     pub candidates_per_channel: BTreeMap<String, u64>,
-    /// IVF lists probed.
-    pub lists_probed: u64,
+    /// IVF lists probed; `audit` or `admin` callers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lists_probed: Option<u64>,
     /// Traversable graph entries read in stages 3 and 4; entries the read
     /// context cannot see are never counted.
     pub graph_entries_read: u64,

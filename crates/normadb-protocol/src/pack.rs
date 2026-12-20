@@ -379,12 +379,12 @@ pub struct EvidencePack {
 /// Per-stage counts (spec 06 §10); outside `result_sha256`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExplainReport {
-    /// Live segments.
-    #[serde(default)]
-    pub segments_total: u64,
-    /// Pruned segments.
-    #[serde(default)]
-    pub segments_pruned: u64,
+    /// Live segments; reported to `audit` or `admin` callers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_total: Option<u64>,
+    /// Pruned segments; reported to `audit` or `admin` callers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_pruned: Option<u64>,
     /// Eligible versions.
     #[serde(default)]
     pub eligible_versions: u64,
@@ -394,9 +394,9 @@ pub struct ExplainReport {
     /// Candidates per channel.
     #[serde(default)]
     pub candidates_per_channel: BTreeMap<String, u64>,
-    /// IVF lists probed.
-    #[serde(default)]
-    pub lists_probed: u64,
+    /// IVF lists probed; reported to `audit` or `admin` callers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lists_probed: Option<u64>,
     /// Traversable graph entries read; hidden entries never count.
     #[serde(default)]
     pub graph_entries_read: u64,

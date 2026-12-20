@@ -445,7 +445,7 @@ pub fn any_life() -> Value {
 fn comparable(r: &QueryResponse) -> Vec<u8> {
     let mut r = r.clone();
     if let Some(e) = r.explain.as_mut() {
-        e.segments_pruned = 0;
+        e.segments_pruned = None;
     }
     serde_json::to_vec(&r).unwrap()
 }

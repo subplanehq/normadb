@@ -695,9 +695,12 @@ impl QueryEngine {
             result_sha256: Sha256::digest(b""),
         };
         pack.result_sha256 = result_sha256(&pack)?;
+        let layout = identity.has_permission(Permission::Audit)
+            || identity.has_permission(Permission::Admin);
         let explain = req.explain.then(|| ExplainReport {
-            segments_total: u64::try_from(view.commit.segments.len()).unwrap_or(u64::MAX),
-            segments_pruned: s1.pruned,
+            segments_total: layout
+                .then(|| u64::try_from(view.commit.segments.len()).unwrap_or(u64::MAX)),
+            segments_pruned: layout.then_some(s1.pruned),
             eligible_versions: s1.eligible_versions,
             eligible_passages: s1.eligible_passages,
             candidates_per_channel: s2
@@ -710,7 +713,7 @@ impl QueryEngine {
                     )
                 })
                 .collect(),
-            lists_probed: s2.lists_probed,
+            lists_probed: layout.then_some(s2.lists_probed),
             graph_entries_read: view.counters.graph_entries_read.load(Ordering::Relaxed),
             hint_pruned_nodes: view.counters.untreated_nodes.load(Ordering::Relaxed),
         });

@@ -348,7 +348,9 @@ pub(crate) async fn bench_chain_reads(
                 )
                 .into());
             }
-            pruned += e.segments_pruned;
+            pruned += e
+                .segments_pruned
+                .ok_or("explain reports segments_pruned only to audit callers")?;
             eligible += e.eligible_versions;
         }
     }

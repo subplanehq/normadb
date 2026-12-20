@@ -415,12 +415,15 @@ export interface EvidencePack {
 
 /** Per-stage counts (spec 06 §10); outside `result_sha256`. */
 export interface ExplainReport {
-  segments_total: number;
-  segments_pruned: number;
+  /** Storage layout: present only for callers with the audit or admin permission. */
+  segments_total?: number;
+  /** Storage layout: present only for callers with the audit or admin permission. */
+  segments_pruned?: number;
   eligible_versions: number;
   eligible_passages: number;
   candidates_per_channel: Record<string, number>;
-  lists_probed: number;
+  /** Storage layout: present only for callers with the audit or admin permission. */
+  lists_probed?: number;
   graph_entries_read: number;
   hint_pruned_nodes: number;
 }

@@ -61,7 +61,11 @@ over an interval).
   hidden rows exist. An edge is listed only when the caller can read both its
   ends: an edge scan drops an edge whose endpoint node has versions but none
   the caller may read, or whose target mention sits in such a version, and it
-  omits evidence and target spans on unreadable versions. Drafts take
+  omits evidence and target spans on unreadable versions. `explain` counts
+  only what the read context sees; its storage-layout counts
+  (`segments_total`, `segments_pruned`, `lists_probed`) depend on hidden
+  rows too, so they are reported only to callers with the `audit` or
+  `admin` permission. Drafts take
   server-assigned IDs, so creating one never reveals whether a draft the
   caller cannot see exists.
 - **Mandatory closure:** Domain Packs declare edges that must accompany an

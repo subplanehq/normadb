@@ -749,11 +749,13 @@
       "properties": {
         "segments_total": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Storage layout, which depends on rows the caller may not see: present only for callers with the audit or admin permission."
         },
         "segments_pruned": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Storage layout, which depends on rows the caller may not see: present only for callers with the audit or admin permission."
         },
         "eligible_versions": {
           "type": "integer",
@@ -772,7 +774,8 @@
         },
         "lists_probed": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Storage layout, which depends on rows the caller may not see: present only for callers with the audit or admin permission."
         },
         "graph_entries_read": {
           "type": "integer",

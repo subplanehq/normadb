@@ -715,19 +715,31 @@ async fn vector_and_lexical_channels_fuse() {
     assert_eq!(ch["vector:default"].rank, 1);
     let ex = r.explain.unwrap();
     assert_eq!(ex.candidates_per_channel["vector:default"], 3);
-    let r = db
-        .query(
-            json!({"query": {"text": "pensions", "vectors": {"default": unit(1, dim)}},
-                      "lifecycle": any_life(), "explain": true}),
-        )
-        .await;
+    let fused = json!({"query": {"text": "pensions", "vectors": {"default": unit(1, dim)}},
+              "lifecycle": any_life(), "explain": true});
+    let plain = db.query(fused.clone()).await.explain.unwrap();
+    assert_eq!(
+        (
+            plain.segments_total,
+            plain.segments_pruned,
+            plain.lists_probed
+        ),
+        (None, None, None),
+        "storage layout is reported to audit or admin callers only"
+    );
+    let r = db.query_as(&auditor(), fused).await.unwrap();
+    assert_eq!(
+        r.explain.as_ref().unwrap().candidates_per_channel,
+        plain.candidates_per_channel
+    );
+    assert!(r.explain.as_ref().unwrap().lists_probed.is_some());
     let it = &r.pack.items[0];
     assert_eq!(it.node.uri, S1);
     assert!(it.scores.channels.contains_key("lexical"));
     assert!(it.scores.channels.contains_key("vector:default"));
     let ex = r.explain.unwrap();
     assert_eq!(ex.candidates_per_channel["lexical"], 2);
-    assert_eq!(ex.segments_total, 1);
+    assert_eq!(ex.segments_total, Some(1));
     assert_eq!(ex.eligible_versions, 3);
     let e = db
         .query_as(
@@ -792,9 +804,12 @@ async fn filters_scope_kinds_facets_and_segments() {
     let mut got = uris(&db.query(q(json!({"scope": ["us/ny"]}))).await);
     got.sort();
     assert_eq!(got, vec!["/us/ny/a", "/us/ny/c"]);
-    let r = db.query(q(json!({"scope": ["us"]}))).await;
+    let r = db
+        .query_as(&auditor(), q(json!({"scope": ["us"]})))
+        .await
+        .unwrap();
     assert_eq!(r.pack.items.len(), 3);
-    assert!(r.explain.unwrap().segments_pruned >= 1);
+    assert!(r.explain.unwrap().segments_pruned >= Some(1));
     assert_eq!(
         uris(&db.query(q(json!({"kinds": ["guidance"]}))).await),
         vec!["/us/ny/c"]

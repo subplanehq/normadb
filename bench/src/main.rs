@@ -474,7 +474,7 @@ impl Db {
                     Permission::Admin,
                 ],
             )?,
-            reader: identity("reader", &[Permission::Read])?,
+            reader: identity("reader", &[Permission::Read, Permission::Audit])?,
             next_batch: 1,
         })
     }
