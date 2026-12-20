@@ -87,6 +87,12 @@ over an interval).
   its endpoints are checked only for labels, as above. An edge scan by
   `src_uri` can therefore list the edges of a node that traverse answers
   `null` for. Both list only edges whose ends the caller's labels allow.
+  A traverse cursor records only how many entries the caller was already
+  shown, so hidden entries never move a page boundary or show in the
+  cursor. It is bound to the traversal and to the read context (commit,
+  `as_of`, assertion cutoff, lifecycle filter, minimum tier, labels and
+  overlay): a next page that omits `tx` or `as_of` reads the cursor's, and
+  a cursor sent with another context is refused as `invalid_request`.
 - **Mandatory closure:** Domain Packs declare edges that must accompany an
   item (definitions, exceptions, boxed warnings, negative treatment such as
   overruling). The kernel attaches them automatically within bounded hops.

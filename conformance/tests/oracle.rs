@@ -1129,6 +1129,10 @@ fn oracle_answers(
     a
 }
 
+/// The traverse page size, small so that every traversal with more than
+/// two entries is compared to the oracle across pages.
+const TRAVERSE_PAGE: u32 = 2;
+
 /// The engine's answers for `ctx` (at commit `tx`, optionally over an
 /// overlay batch), and the replay level of the query.
 async fn engine_answers(
@@ -1174,7 +1178,7 @@ async fn engine_answers(
             (Direction::In, vec![], "in"),
             (Direction::In, vec![NEGATIVE.to_owned()], "negative"),
         ] {
-            let req = TraverseRequest {
+            let mut req = TraverseRequest {
                 tx: Some(c.tx),
                 as_of: Some(as_of.clone()),
                 assertion_cutoff: c.cutoff,
@@ -1186,22 +1190,36 @@ async fn engine_answers(
                 node: uri.clone(),
                 direction: dir,
                 edge_kinds: kinds,
-                limit: Some(1_000),
+                limit: Some(TRAVERSE_PAGE),
                 cursor: None,
                 include_attrs: false,
                 include_source: false,
             };
-            let resp = engine
-                .traverse(who, &req)
-                .await
-                .map_err(|e| format!("traverse {uri} {key} failed: {e:?}"))?;
-            a.traversals.insert(
-                (uri.clone(), key),
-                resp.entries
-                    .iter()
-                    .map(|e| (e.edge_id.get(), e.kind.clone(), e.far.node_id.get()))
-                    .collect(),
-            );
+            let mut entries = Vec::new();
+            loop {
+                let resp = engine
+                    .traverse(who, &req)
+                    .await
+                    .map_err(|e| format!("traverse {uri} {key} failed: {e:?}"))?;
+                let n = resp.entries.len();
+                if n > TRAVERSE_PAGE as usize || (n == 0 && resp.next_cursor.is_some()) {
+                    return Err(format!("traverse {uri} {key}: a page of {n} entries"));
+                }
+                entries.extend(
+                    resp.entries
+                        .iter()
+                        .map(|e| (e.edge_id.get(), e.kind.clone(), e.far.node_id.get())),
+                );
+                match resp.next_cursor {
+                    None => break,
+                    Some(next) => req.cursor = Some(next),
+                }
+            }
+            let set: Edges = entries.iter().cloned().collect();
+            if set.len() != entries.len() {
+                return Err(format!("traverse {uri} {key}: an entry on two pages"));
+            }
+            a.traversals.insert((uri.clone(), key), set);
         }
     }
     let q: QueryRequest = serde_json::from_value(json!({
