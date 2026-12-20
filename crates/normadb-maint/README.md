@@ -52,6 +52,8 @@ two committers fencing each other through WAL group commit for
 
 `just check`. Compaction must preserve sidecar bytes and query results, so
 run `just g3` when touching it. The GC and pin protocols are model-checked
-in [`verify/tla-lifecycle`](../../verify/tla-lifecycle/README.md#gc-fixes-gcfixedtla).
+in [`verify/tla-lifecycle`](../../verify/tla-lifecycle/README.md#gc-fixes-gcfixedtla),
+and the WAL flush's removal re-check in
+[`verify/tla-flush-removal`](../../verify/tla-flush-removal/README.md).
 
 Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#5-how-the-pieces-work-together).

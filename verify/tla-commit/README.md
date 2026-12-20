@@ -144,7 +144,7 @@ retries. The mutation `epochbytecmp` restores the old rule.
 | `FSnap`: `head_and_snapshot` under the lock; prefix re-check; read entries; strip items erased in that snapshot; keep erasure records | `wal_flush.rs:332-360`, `committer/snapshot.rs:124-130`, `normadb-maint/src/content.rs:1-28` |
 | `FWrite`: write the output segment | `wal_flush.rs:411-424` |
 | `FCommit`/`FCommitPut`: `commit_wal_flush` under the lock; reload the head; re-check prefix and output ID; new WAL = tail of the **reloaded** head | `wal_commit/attempt.rs:474-593` |
-| Removal re-check in `FCommit` (not modelled): refuse with `flush_removal` when the reloaded head makes more of the output removable than the `FSnap` snapshot did; the flush then deletes its output and goes back to `FReserve` | `attempt.rs:520-529`, `wal_flush.rs:306-321`, `:427-439` |
+| Removal re-check in `FCommit` (not modelled here; see [`verify/tla-flush-removal`](../tla-flush-removal/README.md)): refuse with `flush_removal` when the reloaded head makes more of the output removable than the `FSnap` snapshot did; the flush then deletes its output and goes back to `FReserve` | `attempt.rs:520-529`, `wal_flush.rs:306-321`, `:427-439` |
 | Per-process state lock (`lock`): WAL group, reserve, snapshot and flush commit are mutually exclusive; flush build is not | `committer/mod.rs:311-322`, `lifecycle.rs:144-148` |
 | `Crash(p)`: drops every local variable of `p` at any step; queued client ops fail | laws.md law 8 |
 | `Submit`: a client may resend an unacked batch to any running process at any time (timeouts) | `group.rs:286`, `wal_commit/commit.rs:162-228` |
