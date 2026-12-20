@@ -67,9 +67,13 @@ export class EvidencePack implements EvidencePackData {
     return [...this.items, ...this.attached].some((e) => e.treatment.length > 0);
   }
 
-  /** True when ranked items or closure context were left out. */
+  /** True when ranked items, closure context or undated versions were left out. */
   get has_omissions(): boolean {
-    return this.omitted.items.length > 0 || this.omitted.closure.length > 0;
+    return (
+      this.omitted.items.length > 0 ||
+      this.omitted.closure.length > 0 ||
+      this.omitted.undated_versions > 0
+    );
   }
 
   /** True when an item or attached entry needs verification. */

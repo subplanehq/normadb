@@ -144,10 +144,10 @@ describe("EvidencePack", () => {
     assert.equal(FULL.contains("/us/ny/lab/s100", 3), true, "attached entries count");
     assert.equal(FULL.contains("/x"), false, "omitted entries do not");
     const wire = new EvidencePack(parse_norma_json<EvidencePackData>(PACK_JSON), { query: { text: "x" } });
-    assert.deepEqual([wire.has_warnings, wire.has_omissions, wire.needs_verification], [true, false, true]);
+    assert.deepEqual([wire.has_warnings, wire.has_omissions, wire.needs_verification], [true, true, true]);
     const onlyUndated = pack({ omitted: { items: [], closure: [], undated_versions: 4 } });
-    assert.equal(onlyUndated.has_omissions, false);
-    assert.equal(onlyUndated.format_context().includes("OMITTED"), false);
+    assert.equal(onlyUndated.has_omissions, true, "undated versions left out are an omission");
+    assert.equal(onlyUndated.format_context().endsWith("OMITTED: 0 ranked, 0 closure, 4 undated"), true);
   });
 
   test("audit_record keeps an explicit tx or as_of_tx_time", () => {

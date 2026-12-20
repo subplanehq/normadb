@@ -131,6 +131,31 @@ describe("mutate", () => {
     for (const bad of [[NaN], [Infinity], [1e39]]) assert.throws(() => encode_vector(bad), TypeError);
     for (const bad of ["AAAA*AAA", "AQID", "AAAAA==="]) assert.throws(() => decode_vector(bad), TypeError);
   });
+
+  test("vectors use the platform toBase64 and fromBase64 when present", () => {
+    const proto = Uint8Array.prototype as unknown as Record<string, unknown>;
+    const ctor = Uint8Array as unknown as Record<string, unknown>;
+    const saved = [proto["toBase64"], ctor["fromBase64"]];
+    const calls: string[] = [];
+    proto["toBase64"] = function () {
+      calls.push("to");
+      return "AACAPw==";
+    };
+    ctor["fromBase64"] = (s: string) => {
+      calls.push("from:" + s);
+      return new Uint8Array([0, 0, 128, 63]);
+    };
+    try {
+      assert.equal(encode_vector([1]), "AACAPw==");
+      assert.deepEqual(Array.from(decode_vector("AACAPw==")), [1]);
+    } finally {
+      proto["toBase64"] = saved[0];
+      ctor["fromBase64"] = saved[1];
+      if (saved[0] === undefined) delete proto["toBase64"];
+      if (saved[1] === undefined) delete ctor["fromBase64"];
+    }
+    assert.deepEqual(calls, ["to", "from:AACAPw=="]);
+  });
 });
 
 describe("state writes", () => {

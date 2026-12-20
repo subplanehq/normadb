@@ -15,12 +15,12 @@ const CHUNK = 0x8000;
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 type NativeBase64 = {
-  to_base64?: (this: Uint8Array) => string;
-  from_base64?: (s: string) => Uint8Array;
+  toBase64?: (this: Uint8Array) => string;
+  fromBase64?: (s: string) => Uint8Array;
 };
 
 function to_base64(bytes: Uint8Array): string {
-  const native = (bytes as Uint8Array & NativeBase64).to_base64;
+  const native = (bytes as Uint8Array & NativeBase64).toBase64;
   if (native) return native.call(bytes);
   let binary = "";
   for (let i = 0; i < bytes.length; i += CHUNK) {
@@ -30,7 +30,7 @@ function to_base64(bytes: Uint8Array): string {
 }
 
 function from_base64(encoded: string): Uint8Array {
-  const native = (Uint8Array as unknown as NativeBase64).from_base64;
+  const native = (Uint8Array as unknown as NativeBase64).fromBase64;
   if (native) return native(encoded);
   const body = encoded.replace(/=+$/, "");
   const binary = atob(body + "=".repeat((4 - (body.length % 4)) % 4));
