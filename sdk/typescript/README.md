@@ -4,6 +4,10 @@ Typed client for the NormaDB `/v1` HTTP API: query, lookup, text, traverse,
 scan, changes, replay, interactive writes, NDJSON batches, drafts, sync,
 reviews, pins and admin endpoints.
 
+Server compatibility: this SDK supports `normad` servers of its own NormaDB
+release and later; older servers are not supported, since their responses
+lack fields the SDK requires (such as `created_tx` on traverse entries).
+
 - **No runtime dependencies.** It uses only `fetch`, `Headers`,
   `AbortController`, `URL`, `TextEncoder` and `crypto.randomUUID`, so it runs
   on Node 20+, Bun, Deno, Workers and browsers.
@@ -80,6 +84,8 @@ A `ReadView` has no write or admin members. Only `Database` has them.
 - `get(uri)` resolves to one item or `null`. `lookup(uris)` always resolves
   to the full lookup result. Pass `{ history: true }` to get
   `LookupHistoryVersion`s, which `is_history_version()` tells apart.
+  Versions carry their full text only with `{ include_text: true }` (off by
+  default in every SDK).
 - `text(version_id, { byte_start, byte_len })` and
   `traverse(uri, { direction, kinds, limit, cursor })` each fetch one page.
 - `scan(...)` and `changes({ from_tx })` return lazy `Pager`s. Iterate them
@@ -221,11 +227,16 @@ Each client retries up to `max_retries` times (default 2). The delay is
 exponential with full jitter (0.5 s doubling, capped at 8 s), or the
 server's `Retry-After` in seconds (capped at 30 s).
 
-- Safe requests retry on transport errors, timeouts, 429, 502, 503 and 504.
-  Safe requests are GETs, read POSTs, and any request carrying an
+- A 503 is retried only when it carries `Retry-After`, the server's sign
+  that it clears with time (write-ahead-log backpressure, a committer
+  starting); a 503 without it (no commit yet, no query role) fails at once.
+  `err.retry_after` holds the header's seconds (capped at 30), or `null`.
+- Safe requests retry on transport errors, timeouts, 429, 502, such a 503
+  and 504. Safe requests are GETs, read POSTs, and any request carrying an
   `Idempotency-Key`.
 - Other writes retry only when the server refused before doing any work:
-  429, or 503 with rule `wal_backpressure`.
+  429, or such a 503 with rule `wal_backpressure`.
+- 500, other 4xx and the health probes (`health`, `ready`) never retry.
 - `mutate`, `sync`, `drafts.submit`, `resolve_mention` and `redirect_node`
   send a random UUID `Idempotency-Key` when you pass none, and reuse it
   across retries, so a retry never commits twice. Pass `idempotency_key`
@@ -245,6 +256,20 @@ Every failure is a `NormaError` with these fields:
 
 Subclasses are `NormaTimeoutError`, `NormaNetworkError` and
 `NormaBatchRejectedError`.
+
+Before sending, every SDK refuses the same malformed reads with
+`invalid_request`, no status, and a `param` naming the wire member:
+`as_of` or `assertion_cutoff` not a `YYYY-MM-DD` day; a query without text
+or a vector (`query.text`) or with `retrieval.top_k` outside 1 to 100; a
+lookup without URIs or node IDs (`uris`); a traverse `limit` outside 1 to
+1000; a scan with `page.limit` outside 1 to 1000, a window or
+`include_superseded` outside mode `timeline` (`mode`), `window.from` not
+before `window.to` (`window`), two lower or two upper `valid_from` bounds,
+`text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
+version-only members on another target, or a timeline or `valid_from`
+mention scan (`target`); edge endpoint filters on another target (`filter`);
+and an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`).
 
 ## Raw responses
 

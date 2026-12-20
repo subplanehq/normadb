@@ -34,6 +34,11 @@ def _err(status: int, code: str, rule: Optional[str] = None, headers: Optional[d
     return TransportResponse(status, headers or {}, json.dumps({"error": body}).encode())
 
 
+def _busy(rule: Optional[str] = None) -> TransportResponse:
+    """A 503 that clears with time: it carries ``Retry-After``."""
+    return _err(503, "unavailable", rule, headers={"Retry-After": "1"})
+
+
 def _ok(body: Any = None, tx: int = 7) -> TransportResponse:
     return TransportResponse(200, {"x-normadb-tx": str(tx), "x-normadb-request-id": "rid"},
                              json.dumps(body if body is not None else {"tx": tx}).encode())
@@ -78,7 +83,7 @@ class RetryTests(unittest.TestCase):
 
     def test_reads_retry_on_every_retryable_outcome(self) -> None:
         for outcome in (NormaConnectionError("reset"), NormaTimeoutError("slow"), _err(429, "unavailable"),
-                        _err(502, "unavailable"), _err(503, "unavailable"), _err(504, "unavailable")):
+                        _err(502, "unavailable"), _busy(), _err(504, "unavailable")):
             with self.subTest(outcome=outcome):
                 t = Scripted(outcome, _ok({"tx": 9}))
                 self.assertEqual(self.client(t).database("d").admin.head().tx, 9)
@@ -93,20 +98,43 @@ class RetryTests(unittest.TestCase):
                     self.client(t).database("d").admin.head()
                 self.assertEqual(len(t.calls), 1)
 
+    def test_a_503_without_retry_after_is_never_retried(self) -> None:
+        cases = {
+            "read": lambda db: db.admin.head(),
+            "keyed write": lambda db: db.mutate(_changeset()),
+            "plain write": lambda db: db.retract_version(1),
+        }
+        for name, call in cases.items():
+            for rule in (None, "wal_backpressure"):
+                with self.subTest(call=name, rule=rule):
+                    t = Scripted(_err(503, "unavailable", rule), _ok())
+                    with self.assertRaises(UnavailableError) as cm:
+                        call(self.client(t).database("d"))
+                    self.assertIsNone(cm.exception.retry_after)
+                    self.assertEqual(len(t.calls), 1)
+
+    def test_health_probes_never_retry(self) -> None:
+        for outcome in (_busy(), _err(429, "rate_limited", headers={"Retry-After": "1"}), NormaConnectionError("reset")):
+            with self.subTest(outcome=outcome):
+                t = Scripted(outcome, _ok())
+                with self.assertRaises(NormaError):
+                    self.client(t).health()
+                self.assertEqual(len(t.calls), 1)
+
     def test_max_retries_bounds_attempts_and_zero_disables(self) -> None:
-        t = Scripted(*[_err(503, "unavailable")] * 4)
+        t = Scripted(*[_busy()] * 4)
         with self.assertRaises(UnavailableError) as cm:
             self.client(t).database("d").admin.head()
         self.assertEqual(len(t.calls), 3)
         self.assertEqual(cm.exception.status, 503)
-        t = Scripted(_err(503, "unavailable"), _ok())
+        t = Scripted(_busy(), _ok())
         with self.assertRaises(UnavailableError):
             self.client(t, max_retries=0).database("d").admin.head()
         self.assertEqual(len(t.calls), 1)
 
     def test_backoff_is_full_jitter_doubling_and_capped(self) -> None:
-        req = Request("GET", "/x", safe=True)
-        err = error_from_response(503, {"error": {"code": "unavailable", "message": "m"}})
+        req = Request("GET", "/x", retry="idempotent")
+        err = error_from_response(502, {"error": {"code": "unavailable", "message": "m"}})
         with mock.patch("normadb._http.random.uniform", side_effect=lambda lo, hi: hi):
             delays = [retry_delay(req, err, n, 10) for n in range(7)]
         self.assertEqual(delays, [0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 8.0])
@@ -119,12 +147,12 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.sleeps, [3.0, 30.0])
 
     def test_plain_writes_retry_only_on_429_and_wal_backpressure(self) -> None:
-        t = Scripted(_err(429, "unavailable"), _err(503, "unavailable", rule="wal_backpressure"), _ok({"tx": 5}))
+        t = Scripted(_err(429, "unavailable"), _busy("wal_backpressure"), _ok({"tx": 5}))
         out = self.client(t).database("d").retract_version(1, note="n")
         self.assertEqual(out.tx, 5)
         self.assertEqual(len(t.calls), 3)
-        for outcome in (_err(503, "unavailable"), _err(502, "unavailable"), _err(504, "unavailable"),
-                        NormaConnectionError("reset"), NormaTimeoutError("slow")):
+        for outcome in (_busy(), _err(503, "unavailable", rule="wal_backpressure"), _err(502, "unavailable"),
+                        _err(504, "unavailable"), NormaConnectionError("reset"), NormaTimeoutError("slow")):
             with self.subTest(outcome=outcome):
                 t = Scripted(outcome, _ok())
                 with self.assertRaises(Exception):
@@ -138,7 +166,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual({c[2]["Idempotency-Key"] for c in t.calls}, {"job-1"})
 
     def test_mutate_generates_one_key_reused_across_retries(self) -> None:
-        t = Scripted(NormaConnectionError("reset"), _err(503, "unavailable"), _ok({"tx": 5}))
+        t = Scripted(NormaConnectionError("reset"), _busy(), _ok({"tx": 5}))
         self.client(t).database("d").mutate(_changeset())
         keys = [c[2]["Idempotency-Key"] for c in t.calls]
         self.assertEqual(len(keys), 3)
@@ -211,7 +239,7 @@ class AsyncRetryTests(unittest.TestCase):
             self.assertEqual(len({c[2]["Idempotency-Key"] for c in t.calls}), 1)
             self.assertEqual(len(t.calls), 3)
             self.assertEqual(sleeps[-1], 2.0)
-            t2 = AsyncScripted(_err(503, "unavailable"), _ok())
+            t2 = AsyncScripted(_busy(), _ok())
             with self.assertRaises(UnavailableError):
                 await AsyncNormaClient("http://normad.test", transport=t2).database("d").retract_edge(4)
             self.assertEqual(len(t2.calls), 1)

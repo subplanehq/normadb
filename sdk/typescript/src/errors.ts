@@ -11,6 +11,7 @@ export interface NormaErrorInit {
   details?: NormaErrorDetail[];
   request_id?: string | null;
   tx?: Tx | null;
+  retry_after?: number | null;
   body?: unknown;
   cause?: unknown;
 }
@@ -36,6 +37,8 @@ export class NormaError extends Error {
   readonly request_id: string | null;
   /** `x-normadb-tx` of the response. */
   readonly tx: Tx | null;
+  /** The integer `Retry-After` of the response in seconds, capped at 30, when present. */
+  readonly retry_after: number | null;
   /** The parsed response body, or its raw text when it was not JSON. */
   readonly body: unknown;
 
@@ -50,6 +53,7 @@ export class NormaError extends Error {
     this.details = init.details ?? [];
     this.request_id = init.request_id ?? null;
     this.tx = init.tx ?? null;
+    this.retry_after = init.retry_after ?? null;
     this.body = init.body;
   }
 }

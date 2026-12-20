@@ -9,6 +9,10 @@ before any request: UTF-8 spans (K4), correction notes (K13), edge ends
 Client-side dependencies only (`reqwest` with rustls, `serde`, `serde_json`,
 `tokio` timers, `url`, `uuid`). Rust 1.88+.
 
+Server compatibility: this SDK supports `normad` servers of its own NormaDB
+release and later; older servers are not supported, since their responses
+lack fields the SDK requires (such as `created_tx` on traverse entries).
+
 ```toml
 [dependencies]
 normadb-client = { path = "sdk/rust" }
@@ -76,6 +80,14 @@ context, with only the core reads (`query`, `query_vector`, `get`, `lookup`,
 `replay`). Writes and admin calls exist only on `Database`, so a view cannot
 write by type. Fields left unset keep the parent's value; the `clear_*`
 methods widen a field back to unbounded.
+
+`scan`, `scan_edges` and `scan_mentions` are the one `POST /scan` with
+`target` `versions`, `edges` and `mentions`. Rust keeps three pagers so that
+each yields its own typed row (`ScanRow`, `ScanEdgeRow`, `ScanMentionRow`)
+with no union to match on; the method sets `target`, overriding any on the
+`ScanRequest`. Python's `scan(target=...)` yields the union `ScanRow |
+ScanEdgeRow | ScanMentionRow`, and TypeScript's `scan({ target })` narrows
+its row type by overloads; the requests, checks and pages are the same.
 
 ```rust,no_run
 use normadb_client::*;
@@ -184,6 +196,8 @@ async fn editorial(db: Database) -> Result<()> {
   warnings, verification tags and quoted passages, then what was omitted.
 - `with_raw_response()` on a `Database` or `ReadView` makes every call
   return `RawResponse<T>` (`tx`, `request_id`, `headers`, `data`).
+- `get` and `lookup` return each version's full text only with
+  `.include_text(true)` (off by default in every SDK).
 - `query`, `get` and `lookup` take the opt-in projections `include_attrs`,
   `include_facets`, `include_reviews`, `include_created_by` and
   `include_created_tx` (filled into `version.details`); `ScanRequest` has the
@@ -206,13 +220,30 @@ Every call returns `NormaError` with `kind()` (`Api`, `BatchRejected`,
 `is_retryable()`. Local validation errors use the same type, with code
 `invalid_request` or `invariant_violation` and the rule.
 
+Before sending, every SDK refuses the same malformed reads with
+`invalid_request`, no status, and a `param` naming the wire member:
+`as_of` or `assertion_cutoff` not a `YYYY-MM-DD` day; a query without text
+or a vector (`query.text`) or with `retrieval.top_k` outside 1 to 100; a
+lookup without URIs or node IDs (`uris`); a traverse `limit` outside 1 to
+1000; a scan with `page.limit` outside 1 to 1000, a window or
+`include_superseded` outside mode `timeline` (`mode`), `window.from` not
+before `window.to` (`window`), two lower or two upper `valid_from` bounds,
+`text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
+version-only members on another target, or a timeline or `valid_from`
+mention scan (`target`); edge endpoint filters on another target (`filter`);
+and an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`).
+
 Up to `max_retries` (default 2, `0` disables) retries back off from 0.5 s,
 doubling to at most 8 s with full jitter, or wait the server's
-`Retry-After` (at most 30 s). Reads, and writes that carry an
-idempotency key, retry on transport errors, timeouts, 429, 502, 503 and 504.
-Other writes retry only on 429 and on 503 `wal_backpressure`, which the
-server refuses before doing any work. 500 and other 4xx never retry, nor do
-the health probes.
+`Retry-After` (at most 30 s). A 503 is retried only when it carries
+`Retry-After`, the server's sign that it clears with time (write-ahead-log
+backpressure, a committer starting); a 503 without it (no commit yet, no
+query role) fails at once. Reads, and writes that carry an idempotency key,
+retry on transport errors, timeouts, 429, 502, such a 503 and 504. Other
+writes retry only on 429 and on such a 503 with rule `wal_backpressure`,
+which the server refuses before doing any work. 500, other 4xx and the
+health probes never retry; `is_retryable()` follows the same rule.
 
 ## Tests
 

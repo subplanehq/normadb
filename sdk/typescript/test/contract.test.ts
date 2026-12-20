@@ -59,11 +59,14 @@ interface QueryFixture {
 
 interface ErrorCaseFixture {
   name: string;
-  operation: "query" | "lookup" | "compact";
+  operation: "query" | "lookup" | "compact" | "update_version_state" | "mutate_state_change";
   database: string;
   status: number;
   code: NormaErrorCode;
+  rule?: string | null;
+  param?: string | null;
   segment_ids?: string[];
+  valid_to?: string;
 }
 
 interface ContractFixture {
@@ -172,21 +175,19 @@ class NormadServer {
   }
 }
 
-async function expectApiError(
-  p: Promise<unknown>,
-  status: number,
-  code: NormaErrorCode,
-  label: string,
-): Promise<void> {
+async function expectApiError(p: Promise<unknown>, expected: ErrorCaseFixture): Promise<void> {
+  const label = expected.name;
   try {
     await p;
   } catch (e) {
     assert.ok(e instanceof NormaError, `${label}: expected NormaError, got ${String(e)}`);
-    assert.equal(e.status, status, `${label}: status`);
-    assert.equal(e.code, code, `${label}: code`);
+    assert.equal(e.status, expected.status, `${label}: status`);
+    assert.equal(e.code, expected.code, `${label}: code`);
+    if (expected.rule !== undefined) assert.equal(e.rule, expected.rule, `${label}: rule`);
+    if (expected.param !== undefined) assert.equal(e.param, expected.param, `${label}: param`);
     return;
   }
-  assert.fail(`${label}: expected HTTP ${status} ${code}`);
+  assert.fail(`${label}: expected HTTP ${expected.status} ${expected.code}`);
 }
 
 const server = new NormadServer();
@@ -304,16 +305,17 @@ async function runContract(): Promise<void> {
     const target = admin.database(errorCase.database).at({ as_of: asOf, lifecycle });
     const targetDb = admin.database(errorCase.database);
     if (errorCase.operation === "query") {
-      await expectApiError(target.query(queryText), errorCase.status, errorCase.code, errorCase.name);
+      await expectApiError(target.query(queryText), errorCase);
     } else if (errorCase.operation === "lookup") {
-      await expectApiError(target.lookup([node.uri]), errorCase.status, errorCase.code, errorCase.name);
+      await expectApiError(target.lookup([node.uri]), errorCase);
     } else if (errorCase.operation === "compact") {
-      await expectApiError(
-        targetDb.admin.compact({ all: false, segment_ids: errorCase.segment_ids ?? [] }),
-        errorCase.status,
-        errorCase.code,
-        errorCase.name,
-      );
+      await expectApiError(targetDb.admin.compact({ all: false, segment_ids: errorCase.segment_ids ?? [] }), errorCase);
+    } else if (errorCase.operation === "update_version_state") {
+      await expectApiError(targetDb.update_version_state(versionId, { valid_to: errorCase.valid_to ?? null }), errorCase);
+    } else if (errorCase.operation === "mutate_state_change") {
+      const change = new ChangeSet({ producer: fixture.producer });
+      change.add("state_changes", { target: { type: "version", id: versionId }, set: { valid_to: errorCase.valid_to ?? null } });
+      await expectApiError(targetDb.mutate(change), errorCase);
     } else {
       assert.fail("unknown error operation");
     }

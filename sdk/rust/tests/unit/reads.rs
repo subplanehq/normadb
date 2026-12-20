@@ -387,3 +387,84 @@ async fn text_sends_spans_with_the_view_context() {
         json!({"tx": 41, "spans": [{"version_id": BIG, "byte_start": 0, "byte_len": 5}]})
     );
 }
+
+async fn first_error<T>(mut pager: normadb_client::Pager<T>) -> normadb_client::NormaError {
+    pager.next().await.map(|_| ()).unwrap_err()
+}
+
+#[track_caller]
+fn refused(e: normadb_client::NormaError, param: &str) {
+    assert_eq!(
+        (e.kind(), e.code(), e.param()),
+        (ErrorKind::Validation, "invalid_request", Some(param)),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn local_read_refusals_name_the_wire_member() {
+    use normadb_client::wire::ValidFromRange;
+    use normadb_client::ScanRequest;
+    let db = offline().database("d");
+    refused(db.lookup(Vec::<String>::new()).await.unwrap_err(), "uris");
+    for limit in [0, 1001] {
+        let e = db.traverse("/s", Direction::Out).limit(limit).await;
+        refused(e.unwrap_err(), "limit");
+    }
+    refused(db.query("").await.unwrap_err(), "query.text");
+    for k in [0, 101] {
+        refused(db.query("x").top_k(k).await.unwrap_err(), "retrieval.top_k");
+    }
+    refused(
+        db.at().as_of("2024-5-1").get("/s").await.unwrap_err(),
+        "as_of",
+    );
+    refused(
+        db.at().assertion_cutoff("x").query("x").await.unwrap_err(),
+        "assertion_cutoff",
+    );
+    let lower_twice = ValidFromRange {
+        gte: Some("2020-01-01".into()),
+        gt: Some("2020-01-01".into()),
+        ..ValidFromRange::default()
+    };
+    for (req, param) in [
+        (ScanRequest::in_force().limit(0), "page.limit"),
+        (ScanRequest::in_force().limit(1001), "page.limit"),
+        (ScanRequest::in_force().include_superseded(true), "mode"),
+        (
+            ScanRequest::timeline(Some("2024-01-01"), Some("2023-01-01")),
+            "window",
+        ),
+        (
+            ScanRequest::timeline(Some("2024-1-01"), None),
+            "window.from",
+        ),
+        (
+            ScanRequest::in_force().valid_from(lower_twice),
+            "valid_from",
+        ),
+        (ScanRequest::in_force().text(0), "text.max_bytes_per_row"),
+        (ScanRequest::in_force().max_bytes(0), "budget.max_bytes"),
+        (ScanRequest::in_force().src_uri("/a"), "filter"),
+    ] {
+        refused(first_error(db.scan(req)).await, param);
+    }
+    refused(
+        first_error(db.scan_edges(ScanRequest::in_force().text(64))).await,
+        "target",
+    );
+    refused(
+        first_error(db.scan_mentions(ScanRequest::timeline(None::<String>, None))).await,
+        "target",
+    );
+    refused(
+        first_error(db.scan_edges(ScanRequest::in_force().src_uri("/a").src_uris(["/b"]))).await,
+        "filter.src_uris",
+    );
+    let many = (0..101).map(|i| format!("/n{i}"));
+    refused(
+        first_error(db.scan_edges(ScanRequest::in_force().dst_uris(many))).await,
+        "filter.dst_uris",
+    );
+}

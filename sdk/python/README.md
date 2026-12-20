@@ -4,6 +4,10 @@ Typed client for the NormaDB `normad` HTTP API `/v1`. It uses the same nouns,
 verbs and `snake_case` wire names as the HTTP API and the TypeScript and Rust
 SDKs.
 
+Server compatibility: this SDK supports `normad` servers of its own NormaDB
+release and later; older servers are not supported, since their responses
+lack fields the SDK requires (such as `created_tx` on traverse entries).
+
 - Python 3.10+, fully annotated (`py.typed`). The blocking `NormaClient` has
   no runtime dependency (stdlib `urllib`). Optional extras:
   `normadb[async]` (httpx, for `AsyncNormaClient`), `normadb[arrow]`
@@ -103,7 +107,8 @@ safe by type to hand to an agent tool.
 - **get vs lookup.** `get(uri)` returns one `LookupItem` or `None`;
   `lookup(uris)` always returns the `LookupResult`. `history=True` lists every
   version asserted by the cutoff, void ones included, with `effective`
-  intervals.
+  intervals. Versions carry their full text only with `include_text=True`
+  (off by default in every SDK).
 - **Pagers.** `scan(...)` and `changes(...)` return lazy iterators (async
   iterators on `AsyncNormaClient`) that fetch the next page only when needed
   and stop when the server returns no cursor. `with_raw_response.scan(...)`
@@ -199,11 +204,30 @@ Every error is a `NormaError` with `status`, `code`, `rule`, `param`, `hint`,
 `NotFoundError`, `UnavailableError`, ...). Local checks raise the same types
 with `status=None`.
 
+Before sending, every SDK refuses the same malformed reads with
+`invalid_request`, no status, and a `param` naming the wire member:
+`as_of` or `assertion_cutoff` not a `YYYY-MM-DD` day; a query without text
+or a vector (`query.text`) or with `retrieval.top_k` outside 1 to 100; a
+lookup without URIs or node IDs (`uris`); a traverse `limit` outside 1 to
+1000; a scan with `page.limit` outside 1 to 1000, a window or
+`include_superseded` outside mode `timeline` (`mode`), `window.from` not
+before `window.to` (`window`), two lower or two upper `valid_from` bounds,
+`text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
+version-only members on another target, or a timeline or `valid_from`
+mention scan (`target`); edge endpoint filters on another target (`filter`);
+and an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`).
+
 `max_retries` (default 2, 0 disables) retries with full-jitter exponential
 backoff from 0.5 s, doubling up to 8 s, or the integer `Retry-After` (at most
-30 s). Reads and writes carrying an `Idempotency-Key` are retried on transport
-errors, timeouts, 429, 502, 503 and 504. Other writes are retried only on 429
-and on 503 `wal_backpressure`. `mutate`, `sync`, `sync_bulk`,
+30 s). A 503 is retried only when it carries `Retry-After`, the server's sign
+that it clears with time (write-ahead-log backpressure, a committer
+starting); a 503 without it (no commit yet, no query role) fails at once.
+Reads and writes carrying an `Idempotency-Key` are retried on transport
+errors, timeouts, 429, 502, such a 503 and 504. Other writes are retried only
+on 429 and on such a 503 with rule `wal_backpressure`, which the server
+refuses before doing any work. 500, other 4xx and `health()` are never
+retried. `mutate`, `sync`, `sync_bulk`,
 `drafts.submit`, `resolve_mention` and `redirect_node` always send an
 `Idempotency-Key` (a new UUIDv4 unless you pass `idempotency_key=`), reused by
 every retry of the call.

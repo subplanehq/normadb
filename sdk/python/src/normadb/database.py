@@ -65,7 +65,7 @@ class Database(ReadView[M]):
     ) -> Op[ReadView[M]]:
         """A read-only view pinned to the current head (one ``GET /head``),
         so several reads see the same commit."""
-        resp = yield from fetch(Request("GET", self._path("head"), safe=True))
+        resp = yield from fetch(Request("GET", self._path("head"), retry="idempotent"))
         head = HeadInfo.from_dict(resp.body(), resp.tx)
         return self.at(tx=head.tx, as_of=as_of, assertion_cutoff=assertion_cutoff, min_tier=min_tier,
                        lifecycle=lifecycle, labels=labels)

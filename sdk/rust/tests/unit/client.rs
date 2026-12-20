@@ -57,6 +57,7 @@ async fn maps_api_errors_with_and_without_the_new_fields() {
             .to_string(),
         ),
         "/v1/db/y/head" => (503, vec![], "upstream down".into()),
+        "/v1/db/w/head" => (503, vec![("retry-after", "1".into())], "warming".into()),
         _ => (429, vec![("retry-after", "7".into())], String::new()),
     })
     .await;
@@ -84,6 +85,12 @@ async fn maps_api_errors_with_and_without_the_new_fields() {
     let e = c.database("y").admin().info().await.unwrap_err();
     assert_eq!((e.status(), e.code()), (Some(503), "unavailable"));
     assert_eq!(e.message(), "upstream down");
+    assert!(
+        !e.is_retryable(),
+        "a 503 without Retry-After does not clear with time"
+    );
+    let e = c.database("w").admin().info().await.unwrap_err();
+    assert_eq!(e.retry_after(), Some(Duration::from_secs(1)));
     assert!(e.is_retryable());
     let e = c.database("z").admin().info().await.unwrap_err();
     assert_eq!((e.status(), e.code()), (Some(429), "rate_limited"));

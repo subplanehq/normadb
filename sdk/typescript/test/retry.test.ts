@@ -22,6 +22,8 @@ const err = (status: number, code: string, rule?: string): Reply => ({
   body: JSON.stringify({ error: { code, message: code, ...(rule ? { rule } : {}), details: [] } }),
 });
 
+const unclear = (rule?: string): Reply => ({ ...err(503, "unavailable", rule), headers: {} });
+
 function failThen(failures: Reply[], ok: Reply): (r: unknown) => Reply {
   let n = 0;
   return () => failures[n++] ?? ok;
@@ -44,9 +46,30 @@ describe("retries", () => {
     assert.equal(srv.requests.length, 2);
   });
 
+  test("a 503 without Retry-After is never retried", async () => {
+    const db = client.database("d");
+    for (const rule of [undefined, "wal_backpressure"]) {
+      srv.reset();
+      srv.on("POST /v1/db/d/lookup", failThen([unclear(rule)], { body: LOOKUP }));
+      srv.on("POST /v1/db/d/mutate", failThen([unclear(rule)], { body: OUTCOME }));
+      srv.on("PATCH /v1/db/d/versions/1/state", failThen([unclear(rule)], { body: OUTCOME }));
+      await assert.rejects(() => db.get("/x"), (e: unknown) => e instanceof NormaError && e.status === 503 && e.retry_after === null);
+      await assert.rejects(() => db.mutate({ nodes: [{ uri: "/x", kind: "k" }] }), NormaError);
+      await assert.rejects(() => db.update_version_state(1, { lifecycle: "verified" }), NormaError);
+      assert.equal(srv.requests.length, 3, `rule ${rule}: one attempt each`);
+    }
+  });
+
+  test("health probes never retry", async () => {
+    srv.on("GET /v1/readyz", failThen([err(503, "unavailable"), err(429, "rate_limited")], { body: "{}" }));
+    assert.equal((await client.ready()).status, 503);
+    assert.equal((await client.ready()).status, 429);
+    assert.equal(srv.requests.length, 2);
+  });
+
   test("the default allows two retries, then the last failure is thrown; 0 disables retries", async () => {
     srv.on("POST /v1/db/d/lookup", err(503, "unavailable"));
-    await assert.rejects(() => client.database("d").get("/x"), (e: unknown) => e instanceof NormaError && e.status === 503);
+    await assert.rejects(() => client.database("d").get("/x"), (e: unknown) => e instanceof NormaError && e.status === 503 && e.retry_after === 0);
     assert.equal(srv.requests.length, 3);
     srv.requests.length = 0;
     const none = new NormaClient({ base_url: srv.baseUrl, max_retries: 0 });

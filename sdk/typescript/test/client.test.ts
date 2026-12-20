@@ -149,6 +149,39 @@ describe("reads", () => {
     assert.equal(srv.requests.length, before);
   });
 
+  test("local read refusals name the wire member and send nothing", async () => {
+    const db = client.database("ny-law");
+    const many = Array.from({ length: 101 }, (_, i) => `/n${i}`);
+    const cases: [string, () => Promise<unknown>][] = [
+      ["uris", () => db.lookup([])],
+      ["limit", () => db.traverse("/a", { direction: "out", limit: 0 })],
+      ["limit", () => db.traverse("/a", { direction: "out", limit: 1001 })],
+      ["query.text", () => db.query("")],
+      ["query.text", () => db.query({ vectors: {} })],
+      ["retrieval.top_k", () => db.query("x", { top_k: 0 })],
+      ["retrieval.top_k", () => db.query("x", { retrieval: { top_k: 101 } })],
+      ["as_of", () => db.at({ as_of: "2024-5-1" }).get("/a")],
+      ["assertion_cutoff", () => db.query("x", { assertion_cutoff: "x" })],
+      ["page.limit", async () => db.scan({ page: { limit: 0 } }).collect_all()],
+      ["page.limit", async () => db.scan({ page: { limit: 1001 } }).collect_all()],
+      ["mode", async () => db.scan({ include_superseded: true }).collect_all()],
+      ["window", async () => db.scan({ mode: "timeline", window: { from: "2024-01-01", to: "2023-01-01" } }).collect_all()],
+      ["window.from", async () => db.scan({ mode: "timeline", window: { from: "2024-1-01" } }).collect_all()],
+      ["valid_from", async () => db.scan({ valid_from: { gte: "2020-01-01", gt: "2020-01-01" } }).collect_all()],
+      ["text.max_bytes_per_row", async () => db.scan({ text: { max_bytes_per_row: 0 } }).collect_all()],
+      ["budget.max_bytes", async () => db.scan({ budget: { max_bytes: 0 } }).collect_all()],
+      ["target", async () => db.scan({ target: "edges", text: { max_bytes_per_row: 64 } }).collect_all()],
+      ["target", async () => db.scan({ target: "mentions", mode: "timeline" }).collect_all()],
+      ["filter", async () => db.scan({ filter: { src_uri: "/a" } }).collect_all()],
+      ["filter.src_uris", async () => db.scan({ target: "edges", filter: { src_uri: "/a", src_uris: ["/b"] } }).collect_all()],
+      ["filter.dst_uris", async () => db.scan({ target: "edges", filter: { dst_uris: many } }).collect_all()],
+    ];
+    for (const [param, call] of cases) {
+      await assert.rejects(call, (e: unknown) => e instanceof NormaError && e.status === null && e.code === "invalid_request" && e.param === param, param);
+    }
+    assert.equal(srv.requests.length, 0);
+  });
+
   test("explain is attached to the pack, outside its wire members", async () => {
     const db = client.database("ny-law");
     const explain = `{"segments_total": 4, "eligible_versions": 10, "eligible_passages": 30, "candidates_per_channel": {"lexical": 5}, "lists_probed": 8, "graph_entries_read": 2, "hint_pruned_nodes": 0}`;

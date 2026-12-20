@@ -12,9 +12,18 @@ Rust, Python, and TypeScript SDKs against a live `normad` server.
   state (`valid_from`, `asserted_at`, `tier`), provenance `source`, inline
   passage span, and the explicit `idempotency_key` used to commit it.
 - `query` is the lexical query whose `EvidencePack` is replayed exactly.
-- `errors` lists the negative contract: `query` and `lookup` against a missing
-  database return `404 not_found`; `compact` with a malformed segment ID
-  returns `400 invalid_request`.
+- `errors` lists the negative contract. Each case names an `operation`, the
+  `database` it runs against and the expected `status` and `code`, plus
+  optional `rule` and `param`: when a case has one, the error must carry
+  exactly that value (`null` for none). `query` and `lookup` against a
+  missing database return `404 not_found`; `compact` with a malformed
+  segment ID (`segment_ids`) returns `400 invalid_request`; moving the
+  seeded version's `valid_to` without a correction note returns
+  `422 invariant_violation` with rule `K13` and the correction field as
+  `param`, both through `update_version_state`
+  (`PATCH /versions/{id}/state`, param `correction`) and through a
+  `mutate_state_change` (`POST /mutate` with one state change, param
+  `state_changes[0].correction`).
 
 ## `format_context` golden
 
@@ -41,7 +50,8 @@ Every runner loads `fixtures.json` and performs the same sequence:
 5. `query` under the same read context and verify the `EvidencePack` version
    and seeded node URI, then replay `pack.audit_record()` and require
    `match: true` with the same `result_sha256`.
-6. Execute every `errors` entry and require the typed `status` and `code`.
+6. Execute every `errors` entry and require the typed `status` and `code`,
+   and the `rule` and `param` where the entry gives them.
 
 ## Runners
 

@@ -226,9 +226,10 @@ impl Transport {
         Ok(u)
     }
 
-    /// Sends `call`, retrying per the retry contract: a read or a keyed
-    /// write on transport errors, timeouts, 429, 502, 503 and 504; any
-    /// other write only on 429 and on 503 `wal_backpressure`.
+    /// Sends `call`, retrying per the retry contract: a 503 only when it
+    /// carries `Retry-After`; a read or a keyed write on transport errors,
+    /// timeouts, 429, 502, such a 503 and 504; any other write only on 429
+    /// and on such a 503 `wal_backpressure`; a health probe never.
     pub(crate) async fn send(&self, call: &Call) -> Result<Reply> {
         let mut attempt = 0u32;
         loop {
@@ -278,7 +279,9 @@ impl Transport {
             request_id: header_str(&headers, REQUEST_ID_HEADER).map(str::to_owned),
             tx: header_str(&headers, TX_HEADER).and_then(|s| s.trim().parse().ok()),
             retry_after: header_str(&headers, RETRY_AFTER.as_str())
-                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
                 .map(Duration::from_secs),
         };
         let text = res

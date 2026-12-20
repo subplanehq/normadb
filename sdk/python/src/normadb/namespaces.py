@@ -69,14 +69,14 @@ class Drafts(_Namespace[M]):
     @endpoint
     def list(self) -> Op[list[DraftSummary]]:
         """``GET /drafts``: the drafts the caller may see."""
-        resp = yield from fetch(Request("GET", self._path("drafts"), safe=True))
+        resp = yield from fetch(Request("GET", self._path("drafts"), retry="idempotent"))
         rows = resp.body().get("drafts", [])
         return [DraftSummary.from_dict(d) for d in rows if isinstance(d, dict)]
 
     @endpoint
     def get(self, draft_id: str) -> Op[Draft]:
         """``GET /drafts/{id}``: a draft with its payload."""
-        resp = yield from fetch(Request("GET", self._path("drafts", draft_id), safe=True))
+        resp = yield from fetch(Request("GET", self._path("drafts", draft_id), retry="idempotent"))
         return Draft.from_dict(resp.body())
 
     @endpoint
@@ -93,7 +93,7 @@ class Drafts(_Namespace[M]):
     def preview(self, draft_id: str) -> Op[DraftPreview]:
         """``POST /drafts/{id}/preview``: validates the draft against the head
         without committing."""
-        resp = yield from fetch(Request("POST", self._path("drafts", draft_id, "preview"), json={}, safe=True))
+        resp = yield from fetch(Request("POST", self._path("drafts", draft_id, "preview"), json={}, retry="idempotent"))
         return DraftPreview.from_dict(resp.body())
 
     @endpoint
@@ -116,19 +116,19 @@ class Admin(_Namespace[M]):
     @endpoint
     def info(self) -> Op[DatabaseInfo]:
         """``GET /databases/{name}``: head, mount and committer state."""
-        resp = yield from fetch(Request("GET", "/databases/" + seg(self._name), safe=True))
+        resp = yield from fetch(Request("GET", "/databases/" + seg(self._name), retry="idempotent"))
         return DatabaseInfo.from_dict(resp.body())
 
     @endpoint
     def head(self) -> Op[HeadInfo]:
         """``GET /head`` (read): the head commit, pack and settings."""
-        resp = yield from fetch(Request("GET", self._path("head"), safe=True))
+        resp = yield from fetch(Request("GET", self._path("head"), retry="idempotent"))
         return HeadInfo.from_dict(resp.body(), resp.tx)
 
     @endpoint
     def settings(self) -> Op[dict[str, Any]]:
         """The settings in force (from ``GET /head``)."""
-        resp = yield from fetch(Request("GET", self._path("head"), safe=True))
+        resp = yield from fetch(Request("GET", self._path("head"), retry="idempotent"))
         return HeadInfo.from_dict(resp.body(), resp.tx).settings
 
     @endpoint
@@ -172,13 +172,13 @@ class Admin(_Namespace[M]):
     @endpoint
     def manifest(self, tx: int) -> Op[dict[str, Any]]:
         """``GET /manifests/{tx}`` (audit)."""
-        resp = yield from fetch(Request("GET", self._path("manifests", tx), safe=True))
+        resp = yield from fetch(Request("GET", self._path("manifests", tx), retry="idempotent"))
         return resp.body()
 
     @endpoint
     def view(self, tx: int) -> Op[View]:
         """``GET /views/{tx}`` (audit): the canonical files of commit ``tx``."""
-        resp = yield from fetch(Request("GET", self._path("views", tx), safe=True))
+        resp = yield from fetch(Request("GET", self._path("views", tx), retry="idempotent"))
         return View.from_dict(resp.body())
 
     @endpoint
@@ -188,7 +188,7 @@ class Admin(_Namespace[M]):
         under ``pin_id`` (``sdk-<uuid>`` when omitted)."""
         pid = pin_id or f"sdk-{uuid.uuid4().hex}"
         if tx is None:
-            head = yield from fetch(Request("GET", self._path("head"), safe=True))
+            head = yield from fetch(Request("GET", self._path("head"), retry="idempotent"))
             tx = HeadInfo.from_dict(head.body(), head.tx).tx
         body: dict[str, Any] = {"pin_id": pid, "tx": tx, "reason": reason}
         if expires_at is not None:
@@ -203,7 +203,7 @@ class Admin(_Namespace[M]):
     @endpoint
     def list_pins(self) -> Op[list[Pin]]:
         """``GET /pins``."""
-        resp = yield from fetch(Request("GET", self._path("pins"), safe=True))
+        resp = yield from fetch(Request("GET", self._path("pins"), retry="idempotent"))
         return [Pin.from_dict(p) for p in resp.body().get("pins", []) if isinstance(p, dict)]
 
     @endpoint

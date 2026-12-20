@@ -397,7 +397,7 @@ class LiveNormadTests(unittest.TestCase):
         self.assertEqual(early_view.query("written wage statement", filter={"nodes": [S1]}).items[0].treatment, [])
         self.assertIsNone(snap.at(tx=None).query("written wage statement", filter={"nodes": [S1]}).request.get("tx"))
 
-        lk = rdb.lookup([S1, "/us/ny/lab/none"], as_of=AS_OF, history=True, lifecycle=ANY_LIFE)
+        lk = rdb.lookup([S1, "/us/ny/lab/none"], as_of=AS_OF, history=True, include_text=True, lifecycle=ANY_LIFE)
         assert lk.results[0] is not None
         self.assertIsNone(lk.results[1])
         self.assertEqual(lk.results[0].node.uri, S1)
@@ -651,7 +651,7 @@ class LiveNormadTests(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             raw = await view.with_raw_response.lookup([uri])
             self.assertEqual(raw.data.results[0].versions[0].version_id if raw.data.results[0] else None, handle.id)
-            item = await view.get(uri)
+            item = await view.get(uri, include_text=True)
             assert item is not None
             self.assertEqual(item.versions[0].text, text)
             snap = await db.snapshot(as_of=AS_OF, lifecycle=ANY_LIFE)
