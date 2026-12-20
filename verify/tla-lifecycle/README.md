@@ -12,6 +12,9 @@ Two TLC-checked models derived from the Rust code at `90aa0b7`:
 - `GcLiveness.tla`: two-phase GC (plan, then sweep with a fresh liveness
   check and a last-modified grace check), the retention floor, reader leases
   with expiry, commit pins, and writers whose uploads are in flight.
+- `GcFixed.tla`: `GcLiveness.tla` with the two GC fixes now in the code
+  (GC on store time, pins confirmed after they are written). See
+  [GC fixes](#gc-fixes-gcfixedtla).
 
 Physical erasure is not modelled. See [What is not verified](#what-is-not-verified)
 for what reading the code found about it.
@@ -29,8 +32,8 @@ systemd-run --user --scope -p MemoryMax=2500M -- \
 ```
 
 Use the same command with any `.cfg` below, passing `GcLiveness.tla` for
-the `Gc*.cfg` files and `NormadDeleteFenced.tla` for the `Fixed*.cfg`
-files (add `-lncheck final` for the `FixedLive*.cfg` files: liveness is
+the `Gc*.cfg` files, `GcFixed.tla` for the `FixedGc*.cfg` files and
+`NormadDeleteFenced.tla` for the other `Fixed*.cfg` files (add `-lncheck final` for the `FixedLive*.cfg` files: liveness is
 then checked once, at the end, which is much faster). Every configuration sets `CHECK_DEADLOCK FALSE`
 because both models end in states where nothing more happens (deleted
 database, clock at its bound).
@@ -671,7 +674,10 @@ ReaderChoose tx 1 -> ReaderLease (tx_min 1) -> Commit tx 2 drops file 1
 
 `PlantIgnoreLeases = FALSE` in every other configuration.
 
-### Pin creation races the sweep: REAL (narrow window)
+### Pin creation races the sweep: REAL (narrow window), FIXED
+
+Fixed in the code: see [GC fixes](#gc-fixes-gcfixedtla). The analysis
+below is of the code before the fix.
 
 `GcPinRace`:
 
@@ -711,7 +717,10 @@ while any writer is active. With the 3-day default this is far-fetched. It
 is reachable for databases configured with a small `grace_secs` (the test
 suites use `grace_secs: 0`).
 
-### GC uses the local clock where the code says store time: DOC MISMATCH, real under skew
+### GC uses the local clock where the code says store time: DOC MISMATCH, real under skew, FIXED
+
+Fixed in the code: see [GC fixes](#gc-fixes-gcfixedtla). The analysis
+below is of the code before the fix.
 
 `compute_liveness` documents `now_us` as "the store's notion of now", and
 lease expiry is defined in store time (`records.rs:213`). All callers pass
@@ -743,6 +752,269 @@ left unswept for longer than `retention_secs` (for example, maintenance
 disabled for weeks, then a manual `normad gc sweep`). In every case the
 reader fails loudly (`unavailable`, `missing_object`) and never returns
 wrong data.
+
+## GC fixes (`GcFixed.tla`)
+
+This section covers fixes for two of the GC findings above: the pin race
+and the GC clock. Both are implemented in Rust (`normadb-maint`). The
+model is `GcLiveness.tla` with both fixes applied, each behind a switch.
+`GcLiveness.tla` and its `Gc*.cfg` configurations are unchanged and still
+model the code before the fixes.
+
+### Fix 2: GC judges time by the store's clock
+
+The design:
+
+- **One clock: the store's.** `store_now` (`crates/normadb-maint/src/leases.rs`)
+  writes `leases/_clock.json` (reader ID `_clock`, `tx_min` set to the
+  head) and returns the store's last-modified time of that write.
+  - This is the existing lease mechanism: `LeaseManager::store_now`
+    already documents a lease write as the way to read store time.
+  - The store stamped the write, and the write has completed, so the time
+    is never ahead of the store's clock at any later moment, whatever the
+    caller's own clock says.
+- **Every GC caller uses it.** `gc_run(store)`
+  (`crates/normadb-maint/src/gc/sweep.rs`) takes one `store_now` and then
+  runs `gc_plan` and the sweep with it. `normad`'s background `gc_once`
+  calls `gc_run`. The CLI (`normad gc --plan/--sweep`) calls `store_now`.
+  `run_erasure_pipeline` no longer takes a time and reads `store_now`
+  itself.
+- **What it covers.** Lease expiry, the retention cutoff, plan age
+  (`due`), `settled_by` for uploads in flight, staging and draft ages, and
+  multipart record ages are all compared in store time. No node clock is
+  used.
+
+Why a lower bound is enough: every comparison GC makes is safe when "now"
+is earlier than it really is.
+
+- Leases look younger.
+- The retention floor is lower.
+- Plans come due later.
+- `settled_by` is earlier, so fewer files count as settled.
+
+An old `store_now` only delays collection. A time ahead of the store is
+what breaks safety.
+
+No format change: `_clock` is an ordinary lease record. It protects only
+the head, which is live anyway. A reader ID beginning with `_` is already
+valid (`layout::is_valid_name`). The lease expires and is collected like
+any other, and each GC pass rewrites it.
+
+### Fix 1: a pin is confirmed after it is written
+
+`create_pin` (`crates/normadb-maint/src/pins.rs`) works in five steps:
+
+1. It checks `fully_retained`, as before. This is the fast failure.
+2. It writes the pin (`put_if_absent`, as before).
+3. It reads `store_now`, after the pin write has completed.
+4. It lists the GC plans. If a plan that names a file of the commit is
+   due at that time, it deletes the pin and returns `replay_unavailable`.
+5. It re-checks `fully_retained`. If a file is gone, it deletes the pin
+   and returns `replay_unavailable`.
+
+The sweep's due rule changes in one way. A plan is due once the
+`grace_secs` of the plan's own head (`gc/<tx>.json` names that head) have
+passed since `planned_at`. Before, the sweep used the current head's
+setting. `plan_due` (`crates/normadb-maint/src/gc/sweep.rs`) implements
+the rule, and the sweep and `create_pin` both call it.
+
+Why this is enough. Take a sweep S that deletes a file f of the pinned
+commit after `create_pin` returned `201`. There are two cases.
+
+1. **S computed liveness after the pin was visible.** Then S saw the pin,
+   and f was live. A contradiction.
+2. **S computed liveness before the pin was visible.**
+   1. S judged the plan P naming f to be due at S's `store_now` `s`. So
+      `planned_at + grace(P.tx) <= s`.
+   2. S took `s` before its liveness read. That read ran before the pin
+      write completed. `create_pin` took its time `c` after that write
+      completed. Store timestamps are monotonic, and truncating them to
+      seconds keeps their order, so `s <= c`.
+   3. So P was due at `c` as well. P still existed when `create_pin`
+      listed plans, because a sweep deletes its plan only after its last
+      delete. So `create_pin` refused the pin. A contradiction.
+
+   If S finished, and deleted P, before the listing, then f was already
+   gone at the step 5 re-check, and the pin was refused that way.
+
+Why the due rule had to change. Under the old rule, a sweep could judge P
+due under a low `grace_secs`. An operator could then raise `grace_secs`,
+and the pin's check would see the higher value and judge P not yet due.
+The plan's head never changes, so both sides now judge P alike.
+
+Costs:
+
+- `create_pin` pays one lease write and one `HEAD`, one `LIST gc/`, a
+  `GET` of each plan, and a second `fully_retained`.
+- A sweep pays one manifest read per plan, cached.
+- On-disk format: none. No golden re-bless.
+
+Behaviour changes for users:
+
+- A pin can still save a commit that has left retention while its plan
+  is pending, that is, during `grace_secs` after planning. Once that plan
+  is due, the pin is refused, whether or not a sweep is running.
+- A pin created while a forced sweep (`force_grace_override`, `normad gc
+  sweep --force`) runs is not protected from that sweep.
+- Erasure still overrides pins (D28).
+
+### Model
+
+| Model element | Code |
+|---|---|
+| `StoreClock`: `gt` set by `GcProbe` (`gt' = now`), used by `GcPlan` and `GcSweepStart`; otherwise `now + GcSkew` | `store_now` before `gc_plan` and the sweep in `gc_run` |
+| `GcProbe` may run long before the plan or sweep that uses `gt` | a stale lower bound: covers the delay between `store_now` and the reads |
+| `PinCheck`, `PinPut`, `PinProbe` (`pt' = now`), `PinVerify` | `fully_retained`, `store.create_pin`, `store_now`, then the plan check and the re-check |
+| `PinVerify` removes the pin from `pins` on refusal | `store.delete_pin` |
+| `Acked` (pins whose creation returned, derived) | the pins `create_pin` answered `201` for |
+| `AllowReads`, `MaxPinTries` | bounds: the reader on or off, and pin attempts |
+
+The invariants are those of `GcLiveness`, with two changes:
+
+- `RetainedIntact` takes the retention floor at store time `now`, not at
+  the GC's clock. This is the real guarantee, and it is stronger.
+- `PinnedIntact` is checked for acknowledged pins (`Acked`).
+- `ClockNeverAhead` (`gt <= now`) is added.
+
+`Plant` selects a weakening:
+
+- `noPlanCheck`: the pin is confirmed by the re-check alone.
+- `noRecheck`: the plan check alone.
+- `pinTimeFirst`: the pin's time is read at `PinCheck`, before the write.
+- `leaseNode`: lease expiry is judged by the node's clock.
+- `settleNode`: `settled_by` is taken from the node's clock.
+
+### Results
+
+TLC 2026.12.16, 2 workers, `-Xmx1800m`, `-XX:+UseParallelGC`.
+Compressed scale: `MaxTime = 5`, `Retention = 1`, `Grace = 1`, `Ttl = 2`,
+`MaxRead = 2`, `MaxWriterDelay = 0`. Scaled: `MaxTime = 6`, `Retention =
+3`, `Grace = 2`, `Ttl = 1 = MaxRead`, `MaxWriterDelay = 1`. Every
+configuration has `MaxTx = 3`, `Files = {1, 2, 3}`, `AllowRenew = FALSE`
+and `LeaseCanFail = FALSE`.
+
+| Config | Setup | Expected | Result | Distinct states | Depth | Wall |
+|---|---|---|---|---|---|---|
+| `GcPinRace` (rerun) | the code before fix 1 | violation | `PinnedIntact` violated | 71,721 | 11 | 4 s |
+| `GcScaledLeaseSkew` (rerun) | the code before fix 2 | violation | `ProtectedReadsSafe` violated | 1,226,404 | 15 | 9 s |
+| `FixedGcPins` | compressed, 1 pin attempt, no reader, skew 0 | holds | all invariants hold | 1,312,349 (full) | 26 | 22 s |
+| `FixedGcScaledPins` | scaled, 1 pin attempt, no reader, skew 1 | holds | all invariants hold | 5,556,376 (full) | 24 | 1 min 54 s |
+| `FixedGcSkew` | compressed, reader, skew 1, no pins | holds | all invariants hold | 7,221,667 (full) | 29 | 1 min 40 s |
+| `FixedGcScaledSkew` | scaled, reader, skew 1, no pins | holds | all invariants hold | 24,737,351 (full) | 27 | 4 min 41 s |
+| `FixedGcCombined` | compressed, reader, skew 1, 1 pin attempt | holds | no violation; stopped at the 30 min cap, so not exhaustive | 100,707,553 explored, 22,378,649 still queued | 21 (reached) | 30 min |
+| `FixedGcPlantNoPlanCheck` | as `FixedGcPins`, plant `noPlanCheck` | violation | `PinnedIntact` violated | 319,213 | 15 | 3 s |
+| `FixedGcPlantNoRecheck` | as `FixedGcPins`, plant `noRecheck` | violation | `PinnedIntact` violated | 503,740 | 16 | 5 s |
+| `FixedGcPlantPinTimeFirst` | as `FixedGcPins`, plant `pinTimeFirst` | violation | `PinnedIntact` violated | 707,140 | 15 | 6 s |
+| `FixedGcPinNodeClock` | fix 1 with the node clock for GC (`StoreClock = FALSE`, skew 1), `PinnedIntact` only | violation | `PinnedIntact` violated: fix 1 needs fix 2 | 36,863 | 12 | 2 s |
+| `FixedGcPlantLeaseNode` | as `FixedGcScaledSkew`, plant `leaseNode` | violation | `ProtectedReadsSafe` violated | 6,800,003 | 17 | 1 min 31 s |
+| `FixedGcPlantSettleNode` | as `FixedGcScaledSkew`, plant `settleNode` | violation | `HeadIntact` violated | 9,538 | 9 | 2 s |
+
+Run them with `GcFixed.tla`:
+
+```sh
+systemd-run --user --scope -p MemoryMax=2500M -- \
+  $J -Xmx1800m -XX:+UseParallelGC -cp $T tlc2.TLC -workers 2 -noGenerateSpecTE -config FixedGcPins.cfg GcFixed.tla
+```
+
+The reader is off in the pin configurations. It plays no part in the pin
+race, and with it on, the compressed pin space grows past 100 million
+states. `FixedGcCombined` turns both on and is the only configuration not
+explored in full. Every exhaustive configuration has either pins or the
+reader, not both.
+
+### Traces
+
+`FixedGcPlantNoPlanCheck`: an in-flight sweep beats a re-check-only
+confirmation.
+
+```text
+Commit tx 2 drops file 1 -> PinCheck(1) -> GcProbe -> Tick -> GcPlan {1}
+-> GcProbe -> GcSweepStart (no pin yet) -> PinPut -> PinProbe
+-> PinVerify (file 1 exists: acknowledged) -> GcDelete 1
+```
+
+`FixedGcPlantNoRecheck`: the sweep finishes and deletes its plan before
+the confirmation. With no plan left, only the re-check could see the
+loss.
+
+```text
+... GcSweepStart -> PinPut -> PinProbe -> GcDelete 1 -> GcSweepEnd
+-> PinVerify (no plan: acknowledged) with file 1 gone
+```
+
+`FixedGcPlantPinTimeFirst`: the pin's time is taken at the check (time 2).
+The plan (planned at 2, due at 3) is judged not due, although the sweep
+started at 3.
+
+```text
+PinCheck(1) at 2 -> GcProbe 2 -> Tick -> GcPlan {1} (planned at 2) -> GcProbe 3
+-> GcSweepStart -> PinPut -> PinProbe -> PinVerify (2 < 2 + 1: acknowledged)
+-> GcDelete 1
+```
+
+`FixedGcPinNodeClock`: GC uses its node clock (one tick ahead), so the
+sweep starts one tick before the store says the plan is due. The pin's
+store-time check judges the plan not due and acknowledges the pin.
+
+```text
+Upload -> Commit drops file 1 -> PinCheck(1) -> GcPlan {1} -> Tick
+-> GcSweepStart (due by node clock) -> PinPut -> PinProbe -> PinVerify
+-> GcDelete 1
+```
+
+`FixedGcPlantSettleNode`: an upload is planned under a stale store time,
+then swept with `settled_by` from the node clock. The file is deleted
+just as its commit lands.
+
+```text
+Tick -> Upload 2 at 1 -> Tick -> GcPlan {2} (gt = 0) -> GcProbe 2
+-> GcSweepStart (settled_by = 2 + 1 - 2 = 1 by the node clock; 0 by store time)
+-> Commit names file 2 -> GcDelete 2: the head names a deleted file
+```
+
+`FixedGcPlantLeaseNode` is `GcScaledLeaseSkew` again, with everything but
+lease expiry on store time: a read protected by a fresh lease loses its
+file (depth 17).
+
+### Rust tests
+
+`crates/normadb-maint/tests/gc_races.rs` runs on an in-memory store
+wrapper. The wrapper's clock can lag the processes' clocks, and it can
+hold the first segment delete at a gate.
+
+- `a_pin_created_while_a_sweep_deletes_its_files_is_refused`:
+  1. `gc_run` stops at its first delete.
+  2. `create_pin` runs on the commit being collected. It must fail with
+     `replay_unavailable` and leave no pin.
+  3. The sweep then deletes the files.
+
+  Without the confirmation step, `create_pin` returns the pin and the
+  files are deleted.
+- `a_pin_created_before_a_sweep_starts_keeps_its_files`: the positive
+  case.
+- `gc_on_a_node_ahead_of_the_store_keeps_leases_and_leased_files`: the
+  store's clock lags the node's by twice the lease TTL, and a lease holds
+  the old commit. `gc_run` must keep the lease and the commit's files.
+  With the node's clock (`TimestampUs::now()`, as before) it deletes
+  them.
+- `a_plan_is_due_by_the_grace_of_its_own_head`: lowering `grace_secs`
+  after a plan was made does not make that plan due early. Under the old
+  rule it did.
+
+Each test was checked to fail with its fix reverted.
+
+### What the fixes still assume
+
+- Read-after-write and list-after-write consistency for single keys
+  (F-c above).
+- Store last-modified times that do not go backwards.
+- `committed_at` is stamped by the committer's clock, and retention
+  compares it with store time. A committer clock *behind* the store
+  shortens retention by the skew. Leases and pins do not depend on it.
+- Unchanged from before: writers commit within `grace_secs` of
+  uploading, reads last at most the lease TTL, and lease writes succeed.
+  These are the `GcSlowWriter`, `GcLongRead` and `GcLeaseWriteFails`
+  findings.
 
 ## What is not verified
 

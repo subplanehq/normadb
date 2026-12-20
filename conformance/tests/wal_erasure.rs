@@ -8,7 +8,7 @@ use normadb_maint::{
     check_exact_replay, create_pin, get_pin, run_erasure_pipeline, verify, CompactionReason,
     VerifyCheck,
 };
-use normadb_types::{ErrorCode, TargetType, TimestampUs, VersionId};
+use normadb_types::{ErrorCode, TargetType, VersionId};
 use normadb_write::build::segment::{load_segment_data, LoadScope};
 use serde_json::json;
 
@@ -60,9 +60,7 @@ async fn erasing_logged_content_flushes_it_out_and_deletes_the_wal_files() {
     let (erased, _) = db.head().await.unwrap();
     assert_eq!(erased.wal.len(), 3, "the erase itself is logged");
 
-    let report = run_erasure_pipeline(&db.committer, true, TimestampUs::now())
-        .await
-        .unwrap();
+    let report = run_erasure_pipeline(&db.committer, true).await.unwrap();
     assert_eq!(report.compactions.len(), 1);
     let flush = &report.compactions[0];
     assert_eq!(flush.removed.len(), 1, "only the entry holding the content");

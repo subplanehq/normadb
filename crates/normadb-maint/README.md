@@ -8,8 +8,27 @@ only physical erasure removes content that is already logically erased.
 
 - `compaction`: the compaction policy and procedure, including the rehome
   of vectors added to passages of other segments.
-- `gc`: `gc_plan` and `gc_sweep`, two-phase collection with a grace period.
-- `leases`, `pins`: `LeaseManager`, `create_pin`, `list_active_pins`.
+- `gc`: `gc_plan` and `gc_sweep`, two-phase collection with a grace period;
+  `gc_run`, one pass by the store's clock, as a GC node runs it.
+- `leases`, `pins`: `LeaseManager`, `store_now`, `create_pin`,
+  `list_active_pins`.
+
+## GC rules
+
+- GC compares store time only: lease expiry, retention, plan age, upload
+  and record ages. `store_now` reads it as the last-modified time of
+  `leases/_clock.json`, written just before. A node clock ahead of the
+  store therefore never expires a live lease or shortens retention or
+  grace. Callers that pass a time to `gc_plan`, `gc_sweep` or
+  `compute_liveness` must pass store time that is not ahead of the store.
+- A plan is due once the `grace_secs` of its own head have passed since it
+  was made. A later settings change does not affect plans already made.
+- `create_pin` confirms a pin after writing it. When a plan naming a file
+  of the commit is already due by the store's clock, or a file is gone,
+  the pin is deleted again and creation fails with `replay_unavailable`.
+  A pin it returns keeps its files from every sweep that is not forced.
+  A pin can therefore save a commit that has left retention until its
+  plan comes due, which is `grace_secs` after planning.
 - `wal_flush`: flush log entries into a level-0 segment.
 - `verify`: `verify(store, checks)` with `VerifyCheck` `chain`, `files`,
   `rebuild`, `invariants`, `oracle`; returns a `VerifyReport`.
@@ -21,7 +40,7 @@ only physical erasure removes content that is already logically erased.
 
 ## Tests
 
-`tests/compaction.rs`, `added_vectors.rs`, `gc.rs`, `verify.rs`,
+`tests/compaction.rs`, `added_vectors.rs`, `gc.rs`, `gc_races.rs`, `verify.rs`,
 `pack_migration.rs`, `stale_lexical.rs`, `format_v2.rs`, `tritemporal.rs`. `tests/chaos.rs` runs fault injection,
 against live S3 when `NORMADB_S3_ENDPOINT` is set (`just s3-live`), including
 two committers fencing each other through WAL group commit for
@@ -32,6 +51,7 @@ two committers fencing each other through WAL group commit for
 ## Gates
 
 `just check`. Compaction must preserve sidecar bytes and query results, so
-run `just g3` when touching it.
+run `just g3` when touching it. The GC and pin protocols are model-checked
+in [`verify/tla-lifecycle`](../../verify/tla-lifecycle/README.md#gc-fixes-gcfixedtla).
 
 Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#5-how-the-pieces-work-together).

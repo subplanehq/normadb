@@ -156,9 +156,7 @@ async fn the_erasure_policy_rewrites_the_carrier_once() {
 async fn the_erasure_pipeline_removes_added_vectors() {
     let db = db(LEGAL).await;
     let a = erased_with_added_vector(&db).await;
-    run_erasure_pipeline(&db.c, true, TimestampUs::now())
-        .await
-        .unwrap();
+    run_erasure_pipeline(&db.c, true).await.unwrap();
     assert!(!holds_vector_of(&db, a).await);
 }
 

@@ -10,7 +10,7 @@
 //! clock: a lease expires 300 s after the store's last-modified time of the
 //! object, compared with a "now" that also comes from the store (the
 //! last-modified time of an object just written, see
-//! [`LeaseManager::store_now`]).
+//! [`LeaseManager::store_now`] and [`store_now`]).
 //!
 //! Locking: the shared state sits behind a `parking_lot::Mutex` that is only
 //! ever held for a few field reads or writes, never across an `.await`
@@ -304,6 +304,34 @@ impl LeaseManager {
             }
         })
     }
+}
+
+/// The reader ID of the lease [`store_now`] writes.
+pub const CLOCK_LEASE: &str = "_clock";
+
+/// The store's clock: the last-modified time of `leases/_clock.json`
+/// ([`CLOCK_LEASE`]), written now with `tx_min` set to the head. The store
+/// stamped it on a write that has completed, so it never runs ahead of the
+/// store's clock at any later moment, whatever the caller's own clock says.
+/// GC and pin creation judge time by it. The lease holds only the head,
+/// which is live anyway, and expires like any other lease.
+///
+/// # Errors
+///
+/// `not_found` when the manifest log is empty, and store errors.
+pub async fn store_now(store: &DatabaseStore) -> Result<TimestampUs> {
+    let Some(head) = store.find_head_tx(None).await? else {
+        return Err(NormaError::new(
+            ErrorCode::NotFound,
+            "the manifest log is empty",
+        ));
+    };
+    let lease = ReaderLease {
+        reader_id: CLOCK_LEASE.to_owned(),
+        tx_min: head,
+        written_at: TimestampUs::now(),
+    };
+    Ok(store.write_lease(&lease).await?.last_modified)
 }
 
 /// Every lease in the store, split at `store_now` (a time reported by the

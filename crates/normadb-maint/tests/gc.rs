@@ -392,9 +392,7 @@ async fn erasure_overrides_pins_and_retention() {
     .await
     .unwrap();
 
-    let r = run_erasure_pipeline(&db.c, true, TimestampUs::now())
-        .await
-        .unwrap();
+    let r = run_erasure_pipeline(&db.c, true).await.unwrap();
     assert_eq!(r.compactions.len(), 1);
     assert_eq!(r.compactions[0].removed_content.versions, 1);
     let sweep = r.sweep.unwrap();
@@ -451,9 +449,7 @@ async fn erasure_overrides_pins_and_retention() {
     )
     .await
     .unwrap();
-    let r = run_erasure_pipeline(&db.c, false, TimestampUs::now())
-        .await
-        .unwrap();
+    let r = run_erasure_pipeline(&db.c, false).await.unwrap();
     assert!(r.sweep.is_none());
     assert!(!r.plan.erasure_forced.is_empty());
     let rewritten: BTreeSet<_> = r
@@ -938,9 +934,7 @@ async fn immediate_erasure_reads_only_the_erase_commits_the_head_names() {
     .await
     .unwrap();
     let erase_tx = db.head().await.tx;
-    let r = run_erasure_pipeline(&db.c, false, TimestampUs::now())
-        .await
-        .unwrap();
+    let r = run_erasure_pipeline(&db.c, false).await.unwrap();
     assert_eq!(r.compactions.len(), 1);
     assert!(r.sweep.is_none());
     let head = db.head().await;
