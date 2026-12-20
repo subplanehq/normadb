@@ -1,13 +1,13 @@
 # normadb-client
 
-Official Rust client for the NormaDB `normad` HTTP API (`/v1`, spec 08), at
-feature parity with the Python and TypeScript SDKs. IDs are native `u64`
-(never rounded). Batches are validated locally before upload: UTF-8 spans
-(K4), correction notes (K13), edge ends (K14) and void versions (K15).
+Official Rust client for the NormaDB `normad` HTTP API (`/v1`, spec 08), with
+the same surface as the Python and TypeScript SDKs. IDs are native `u64`
+(never rounded). Writes are built as a `ChangeSet` and validated locally
+before any request: UTF-8 spans (K4), correction notes (K13), edge ends
+(K14) and void versions (K15).
 
 Client-side dependencies only (`reqwest` with rustls, `serde`, `serde_json`,
-`thiserror`, `tokio` timers, `url`). Rust 1.88+ (`with_batch` takes an
-`async` closure).
+`tokio` timers, `url`, `uuid`). Rust 1.88+.
 
 ```toml
 [dependencies]
@@ -24,209 +24,187 @@ use normadb_client::*;
 async fn main() -> Result<()> {
     let client = NormaClient::builder("http://127.0.0.1:8080")
         .token("admin-token")
-        .timeout(std::time::Duration::from_secs(30))
+        .max_retries(2)
         .build()?;
-    client
-        .create_database("ny-law", &std::fs::read_to_string("packs/legal.pack.toml").unwrap(), None)
-        .await?;
+    let pack = std::fs::read_to_string("packs/legal.pack.toml").unwrap_or_default();
+    client.create_database(&CreateDatabaseRequest::new("ny-law", pack)).await?;
     let db = client.database("ny-law");
-    let s201 = "/us/ny/lab/s201";
-    let src = Source::new("https://example.org/gazette", "statute-extractor");
-    let original = "Notice of termination shall be given thirty days in advance.";
-    let amended = "Notice of termination shall be given sixty days in advance.";
 
-    // 1. Tritemporal ingest: the original, valid from 2020, published 2019-12-01.
-    let b1 = db
-        .with_batch(OpenBatchRequest::new("statute-extractor"), async |b: &mut BatchClient| {
-            b.add_node(InputNode::new(s201, "statute_section", "us/ny"))?;
-            let v = b.add_version(
-                InputVersion::new(s201, original, src.clone(),
-                    InputState::tier("machine").valid_from("2020-01-01").asserted_at("2019-12-01"))
-                .with_ref("orig").variant("en"),
-            )?;
-            b.add_passage(InputPassage::new(v, 0, 0, byte_len(original)))?;
-            Ok::<_, NormaClientError>(())
-        })
-        .await?;
+    let text = "Notice of termination shall be given thirty days in advance.\n\n\
+                The notice shall be in writing.";
+    let source = Source::new("https://gazette.example/s201", "statute-extractor");
+    let state = InputState::tier("machine").valid_from("2020-01-01").asserted_at("2019-12-01");
 
-    // 2. A retroactive amendment: valid from 2024-01-01 but published 2024-12-01.
-    //    Repeal another section with a void version (no text, no passages: K15).
-    db.with_batch(OpenBatchRequest::new("statute-extractor"), async |b: &mut BatchClient| {
-        let v = b.add_version(
-            InputVersion::new(s201, amended, src.clone(),
-                InputState::tier("machine").valid_from("2024-01-01").asserted_at("2024-12-01"))
-            .variant("en"),
-        )?;
-        b.add_passage(InputPassage::new(v, 0, 0, byte_len(amended)))?;
-        b.add_void_version(
-            InputVersion::void("/us/ny/lab/s199", src.clone(),
-                InputState::tier("machine").valid_from("2023-01-01").asserted_at("2022-11-15"))
-            .variant("en"),
-        )?;
-        Ok::<_, NormaClientError>(())
-    })
-    .await?;
+    let mut cs = ChangeSet::new("statute-extractor").producer_version("2.0");
+    cs.node("/us/ny/lab/s201", "statute_section", "us/ny")?;
+    let v = cs
+        .version("/us/ny/lab/s201", text, source, state)?
+        .variant("en")
+        .passages(chunk_paragraphs(text))?;
 
-    // 3. Fix a time coordinate of a dated item: K13 requires a correction note.
-    db.with_batch(OpenBatchRequest::new("reviewer"), async |b: &mut BatchClient| {
-        b.add_correction(
-            TargetId::version(b1.version("orig").unwrap()),
-            StatePatchSet { valid_to: PatchField::Null, ..Default::default() }, // explicit null
-            "valid_to was entered by the extractor",
-            None,
-        )
-    })
-    .await?;
+    let out = db.mutate(&cs).await?;
+    let v1 = out.version(&v)?;
+    println!("version {} state {}", v1.id, v1.state_hash);
 
-    // 4. What did the law say on 2024-05-01, as known on 2024-05-01?
-    //    Under this cutoff the amendment is not yet published, so the original wins.
-    let q = QueryRequest::text("notice of termination")
-        .as_of("2024-05-01")
-        .assertion_cutoff(Some("2024-05-01")) // None = unbounded (the default)
+    let snap = db
+        .at()
+        .tx(out.tx)
+        .as_of("2024-03-01")
+        .assertion_cutoff("2024-05-01")
         .lifecycle([Lifecycle::Proposed, Lifecycle::Verified]);
-    let pack = db.query(&q).await?;
-    for item in &pack.items {
-        println!("{} v{} effective {:?}..{:?}", item.node.uri, item.version.version_id,
-            item.version.effective_from, item.version.effective_to);
-    }
-    println!("undated versions excluded: {}", pack.omitted.undated_versions);
-
-    // 5. Full version history of the section under a cutoff, with void
-    //    versions and per-version effective intervals.
-    let hist = db
-        .lookup_history(&LookupRequest::uris([s201]).assertion_cutoff(Some("2025-01-01")))
+    let pack = snap
+        .query("termination without notice")
+        .scope("us/ny")
+        .top_k(10)
+        .send()
         .await?;
-    for v in &hist.results[0].as_ref().unwrap().versions {
-        println!("v{} void={} asserted={:?} effective={:?}", v.version_id, v.void, v.asserted_at, v.effective);
+    println!("{}", pack.format_context());
+    if pack.has_warnings() || pack.needs_verification() {
+        println!("check the cited sources before relying on them");
     }
 
-    // 6. Prove later what the database returned.
-    let record = db.audit_record(&pack, &q); // serde-serializable
-    let replay = db.replay_audit(&record).await?;
-    assert_eq!(replay.matches, Some(true));
+    assert_eq!(db.replay(&pack.audit_record()).await?.matches, Some(true));
     Ok(())
 }
 ```
 
-## System of Record
+## Read views
 
-Interactive writes commit synchronously through the write-ahead log and
-answer with the committed `tx`, assigned IDs and new state hashes. An
-idempotency key (1 to 128 printable ASCII characters) is sent as the
-`Idempotency-Key` header; repeating it returns the original commit with
-`idempotent_replay: true`.
+`db.at()` returns a `ReadView`: a pure value (no request) carrying the read
+context, with only the core reads (`query`, `query_vector`, `get`, `lookup`,
+`text`, `traverse`, `scan`, `scan_edges`, `scan_mentions`, `changes`,
+`replay`). Writes and admin calls exist only on `Database`, so a view cannot
+write by type. Fields left unset keep the parent's value; the `clear_*`
+methods widen a field back to unbounded.
 
 ```rust,no_run
 use normadb_client::*;
 
-async fn editorial(client: NormaClient) -> Result<()> {
-    client
-        .create_database_with(
-            &CreateDatabaseRequest::new("ny-law", "[pack]").start_committer(true),
-        )
-        .await?;
-    let db = client.database("ny-law");
+async fn views(db: Database) -> Result<()> {
+    let snap = db.snapshot().await?;
+    let known_then = snap.at().as_of("2024-05-01").assertion_cutoff("2024-05-01");
+    let known_now = known_then.at().clear_assertion_cutoff();
+    let then = known_then.get("/us/ny/lab/s201").await?;
+    let now = known_now.get("/us/ny/lab/s201").history(true).await?;
+    println!("{then:?} {now:?}");
+
+    let mut rows = db
+        .at()
+        .lifecycle([Lifecycle::Proposed])
+        .scan(ScanRequest::in_force().count(true));
+    while let Some(row) = rows.next().await? {
+        println!("{} {}", row.node.uri, row.version.version_id);
+    }
+    let all = db.changes(0, None).collect_all().await?;
+    println!("{} changes", all.len());
+
+    let raw = db.with_raw_response().query("notice").await?;
+    println!("served tx {:?} request {:?}", raw.tx, raw.request_id);
+    Ok(())
+}
+```
+
+## Writes
+
+Every write builder is awaited directly or sent with `.send()`. `mutate`,
+`sync` and `drafts().submit` send a random UUIDv4 `Idempotency-Key` unless
+one is given, and reuse it on every retry; repeating a key returns the
+original commit with `idempotent_replay: true`.
+
+```rust,no_run
+use normadb_client::*;
+
+async fn editorial(db: Database) -> Result<()> {
     let src = Source::new("https://example.org/s201", "editor");
     let state = InputState::tier("machine").valid_from("2024-01-01");
-    let out = db
-        .mutate(
-            &MutateRequest::new()
-                .idempotency_key("ed-7f3a")
-                .node(InputNode::new("/us/ny/lab/s201", "statute_section", "us/ny"))
-                .version(
-                    MutateVersion::from(
-                        InputVersion::new("/us/ny/lab/s201", "Text.", src.clone(), state.clone())
-                            .with_ref("v1"),
-                    )
-                    .passage(InlinePassage::whole()),
-                ),
-        )
-        .await?;
-    let v1 = out.version("v1").unwrap_or_default();
-    let hash = out.state_hashes.version(v1).unwrap_or_default().to_owned();
-    db.retract_version(v1, &RetractRequest::default().expect_state_hash(hash))
-        .await?;
+    let mut cs = ChangeSet::new("editor");
+    cs.node("/us/ny/lab/s201", "statute_section", "us/ny")?;
+    let v = cs.version("/us/ny/lab/s201", "Text.", src.clone(), state.clone())?.reference();
+    let out = db.mutate(&cs).idempotency_key("ed-7f3a").await?;
+    let v1 = out.version(&v)?;
 
-    let draft = db
-        .create_draft(&CreateDraftRequest::new(MutateRequest::new().node(InputNode::new(
-            "/us/ny/lab/s202",
-            "statute_section",
-            "us/ny",
-        ))))
+    let changed = db
+        .update_version_state(v1.id)
+        .valid_to("2030-01-01")
+        .expect_state_hash(v1.state_hash)
         .await?;
-    if db.preview_draft(&draft.draft_id).await?.valid {
-        db.submit_draft(&draft.draft_id, None).await?;
+    db.retract_version(v1.id)
+        .expect_state_hash(changed.version_state_hash(v1.id)?)
+        .note("withdrawn")
+        .await?;
+    db.review(ReviewItem::approve(TargetId::version(v1.id))).apply(true).await?;
+
+    let drafts = db.drafts();
+    let draft = drafts.create(&cs).await?;
+    if drafts.preview(&draft.draft_id).await?.valid {
+        drafts.submit(draft.draft_id).await?;
     }
 
     let item = SyncItem::node("/us/ny/lab/s203", "statute_section", "us/ny")
         .variant("en")
         .version("Synced text.", src, state);
-    let synced = db
-        .sync(&SyncRequest::upsert(vec![item]).idempotency_key("feed-2024-06-01"))
-        .await?;
+    let synced = db.sync(SyncRequest::upsert(vec![item])).await?;
     println!("{:?}", synced.counts);
 
-    client.unmount_database("ny-law").await?;
-    client
-        .mount_database("ny-law", &MountDatabaseRequest::new("file:///srv/normadb/ny-law"))
+    let committed = db
+        .batch("statute-extractor")
+        .note("nightly")
+        .run(async |b: &mut BatchSession| b.add_changeset(&cs))
         .await?;
-    Ok(())
+    println!("batch tx {}", committed.tx);
+
+    let pinned = db.pin().reason("export").await?;
+    println!("{:?}", pinned.parquet_files("versions"));
+    pinned.release().await
 }
 ```
-
-`LookupVersion::state_hash()` (and `state_hash` on the typed lookup
-versions) carries the current state hash of head reads, for
-`expect_state_hash`.
 
 ## API overview
 
 | Area | Methods |
 |---|---|
-| `NormaClient` | `builder(url).token().timeout().header().build()`, `healthz`, `readyz`, `metrics`, `create_database`, `create_database_with`, `list_databases`, `list_all_databases`, `get_database`, `delete_database`, `mount_database`, `unmount_database`, `database` |
-| Reads | `query`, `query_with_explain`, `lookup`, `lookup_current`, `lookup_history`, `text`, `traverse`, `traverse_all`, `scan`, `scan_all`, `scan_all_edges`, `scan_all_mentions`, `replay`, `replay_audit`, `audit_record` |
-| Inspection | `head`, `changes`, `changes_all`, `manifest`, `view` |
-| Writes | `open_batch`, `attach_batch`, `with_batch`, `submit_reviews`, `reviews`, `rollback`, `erase`, `erase_with_key` |
-| Interactive | `mutate`, `create_version`, `update_version_state`, `update_edge_state`, `retract_version`, `retract_edge` |
-| Drafts | `create_draft`, `list_drafts`, `get_draft`, `save_draft`, `delete_draft`, `preview_draft`, `preview_draft_query`, `submit_draft` |
-| Sync | `sync`, `sync_bulk` |
-| Admin | `list_pins`, `create_pin`, `delete_pin`, `pack`, `update_pack`, `settings`, `update_settings`, `compact`, `verify` |
-| `BatchClient` | `add_node`, `add_alias`, `add_version`, `add_void_version`, `add_passage`, `add_vector`, `add_edge`, `add_mention`, `add_state_change`, `add_correction`, `add_review`, `add_erasure`, `add_resolution`, `add_redirect`, `add_raw`, `flush`, `commit`, `commit_status`, `build`, `status`, `discard` |
+| `NormaClient` | `builder(url).token().timeout().max_retries().header().http_client().build()`, `new`, `health`, `ready`, `metrics`, `create_database`, `list_databases` (follows cursors), `get_database`, `delete_database`, `mount_database`, `unmount_database`, `database` |
+| `ReadView` (`db.at()`, `db.snapshot()`, `db.with_overlay(id)`) | builders `tx`, `as_of_tx_time`, `as_of`, `assertion_cutoff`, `lifecycle`, `min_tier`, `labels` and `clear_*`; reads `query`, `query_vector`, `get`, `lookup`, `text`, `traverse`, `scan`, `scan_edges`, `scan_mentions`, `changes`, `replay`; `with_raw_response` |
+| `Database` | every `ReadView` read, plus `mutate`, `sync`, `batch`, `attach_batch`, `update_version_state`, `update_edge_state`, `retract_version`, `retract_edge`, `review`, `erase`, `resolve_mention`, `redirect_node`, `pin`, `drafts()`, `admin()` |
+| `db.drafts()` | `create`, `create_with_acl`, `get`, `update`, `preview`, `preview_query`, `submit`, `delete`, `list` |
+| `db.admin()` | `info`, `settings`, `update_settings`, `update_pack`, `compact`, `verify`, `rollback`, `manifest`, `view`, `pins` |
+| `ChangeSet` | `node` (`attr`, `alias`), `version` / `void_version` (`variant`, `title`, `attr`, `with_ref`, `evidence`, `passages`, `reference`), `passage`, `vector`, `edge`, `mention`, `state_change`, `correction`, `review`, `resolution`, `redirect`, `erasure`, `validate` |
+| `BatchSession` | `add_changeset`, `flush`, `commit`, `commit_status`, `build`, `status`, `discard`, `pending_ndjson`, `record_counts` |
+| `EvidencePack` | `audit_record`, `format_context`, `has_warnings`, `has_omissions`, `needs_verification`, `contains`, `explain`, `request` |
 
-- Passage vectors (`InlinePassage`, `InputPassage`, `SyncPassage`) are
-  serialized as base64 of little-endian `f32`, about half the bytes of a
-  JSON array and stored identically, and read back in either form;
-  `encode_vector_base64` and `decode_vector_base64` convert.
+- Generated local refs start with `~` (`~v1`, `~e2`, `~m3`); a caller-chosen
+  ref may not. Handles (`VersionRef`, `EdgeRef`, `MentionRef`) name them
+  without strings: `out.version(&v)?` returns the assigned `id` and
+  `state_hash`.
+- `chunk_paragraphs(text)` (and `chunk_paragraphs_with(text, space, embed)`)
+  splits on blank lines and trims each paragraph out of its span;
+  `chunk_text(text, max_bytes)` cuts on character boundaries.
+- `pack.format_context()` renders the shared cross-SDK template: the read
+  context, each item and attached entry with its citation, intervals,
+  warnings, verification tags and quoted passages, then what was omitted.
+- `with_raw_response()` on a `Database` or `ReadView` makes every call
+  return `RawResponse<T>` (`tx`, `request_id`, `headers`, `data`).
 - `PatchField<T>` (`Unset` / `Null` / `Set`) separates an omitted field from
-  an explicit `null` in `state_changes.set`, `closure` and `resolutions.node`.
-- Every read request has read-context builders: `tx`, `as_of`,
-  `assertion_cutoff`, `lifecycle`, `min_tier`, `labels`, `overlay`, and for
-  `QueryRequest`, `LookupRequest` and `ScanRequest` the opt-in
-  `include_attrs`, `include_facets`, `include_reviews` and
-  `include_created_by` builders. Projected fields appear in
-  `version.details` (`VersionDetails`: `attrs`, `facets`, `reviews`,
-  `created_by`); without the flags responses are unchanged. An absent
-  or `None` cutoff is unbounded; both give the same `request_sha256`.
-- `TraverseRequest::include_attrs(true)` adds each edge's `attrs` map to its
-  entries. `ScanRequest::src_uri` / `dst_uri` restrict an edge scan to exact
-  endpoint URIs through the URI and graph sidecars.
-- `ScanRequest::text(n)` sets `text.max_bytes_per_row` (1 to 65,536; default
-  4,096). Omit `text` for no prefix, or leave the field out of `ScanTextOptions`
-  for the 4,096 default; `null` is rejected at deserialization.
-- `NormaClientError`: `Api { status, code, message, details, request_id, tx }`,
-  `BatchRejected`, `Validation`, `Timeout`, `Http`, `Json`, `InvalidUrl`, with
-  helpers `code()`, `status()`, `details()`, `has_rule("K13")` and
-  `is_retryable()` (429, 503, timeouts, connection failures).
-- `with_batch` commits when the closure returns `Ok`; on `Err` it discards
-  the batch and returns the closure's error (any type with
-  `From<NormaClientError>`).
-- `OpenBatchRequest::new(producer).import(true)` opens an import batch (admin
-  permission): K7 allows new versions, edges and mentions to start `rejected`
-  in that batch; `/mutate` has no such opt-in. The discard is best effort and its own error is
-  not reported, because an undiscarded batch is never committed: it expires
-  on the server.
-- `NormaClientError` is returned by value everywhere, so its size is
-  asserted at compile time. `Api` is the largest variant and is not boxed,
-  because its fields are public API.
+  an explicit `null`; `StateUpdate::clear_valid_to` and friends send `null`.
+- Passage vectors are serialized as base64 of little-endian `f32`;
+  `encode_vector_base64` and `decode_vector_base64` convert.
+
+## Errors and retries
+
+Every call returns `NormaError` with `kind()` (`Api`, `BatchRejected`,
+`Validation`, `Timeout`, `Transport`, `Decode`, `Config`), `status()`,
+`code()`, `rule()`, `param()`, `hint()`, `message()`, `details()`,
+`request_id()`, `tx()`, `retry_after()`, `has_rule("K13")` and
+`is_retryable()`. Local validation errors use the same type, with code
+`invalid_request` or `invariant_violation` and the rule.
+
+Up to `max_retries` (default 2, `0` disables) retries back off from 0.5 s,
+doubling to at most 8 s with full jitter, or wait the server's
+`Retry-After` (at most 30 s). Reads, and writes that carry an
+idempotency key, retry on transport errors, timeouts, 429, 502, 503 and 504.
+Other writes retry only on 429 and on 503 `wal_backpressure`, which the
+server refuses before doing any work. 500 and other 4xx never retry, nor do
+the health probes.
 
 ## Tests
 
@@ -238,7 +216,7 @@ NORMAD_BIN=/path/to/normad cargo test -p normadb-client --test live_e2e
 Live tests run the full tritemporal scenario against the legal and clinical
 packs using `$NORMAD_BIN` or `target/debug/normad`, and skip if neither exists.
 
-The clients, their builder, the error and the request and response types are
-asserted `Send + Sync` at compile time, so they can be shared across tasks of
-a work-stealing runtime. The tests check that the futures of the async
-methods are `Send`.
+The client, the database, views, builders, the error and the request and
+response types are asserted `Send + Sync` at compile time, so they can be
+shared across tasks of a work-stealing runtime. The tests check that the
+futures of the async methods are `Send`.

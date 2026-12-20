@@ -1,0 +1,367 @@
+use normadb_client::{
+    AuditRecord, ClosureRef, Direction, EffectiveInterval, ErrorKind, Lifecycle, LookupVersion,
+    PatchField, QueryRequest, Span, Verdict,
+};
+use serde_json::{json, Value};
+
+use crate::{ctx, node_json, not_found, offline, ok, pack_json, version_json, Mock, BIG};
+
+#[tokio::test]
+async fn query_parses_pack_explain_and_u64_ids() {
+    let m = Mock::start(|_| {
+        let mut p = pack_json();
+        p["explain"] = json!({"segments_total": 3, "segments_pruned": 1, "eligible_versions": 2,
+            "eligible_passages": 2, "candidates_per_channel": {"lexical": 2}, "lists_probed": 0,
+            "graph_entries_read": 4, "hint_pruned_nodes": 0});
+        ok(p)
+    })
+    .await;
+    let db = m.client().database("law");
+    let pack = db
+        .at()
+        .as_of("2024-05-01")
+        .assertion_cutoff("2024-05-01")
+        .lifecycle([Lifecycle::Proposed, Lifecycle::Verified])
+        .query("notice")
+        .nodes(["/s"])
+        .explain(true)
+        .await
+        .unwrap();
+    assert_eq!(pack.context.tx, BIG, "IDs above 2^53 are exact");
+    assert_eq!(pack.context.assertion_cutoff.as_deref(), Some("2024-05-01"));
+    assert_eq!(pack.omitted.undated_versions, 2);
+    assert_eq!(pack.explain().unwrap().segments_total, Some(3));
+    let it = &pack.items[0];
+    assert_eq!(it.scores.final_score, -5);
+    assert_eq!(it.treatment[0].asserted_at.as_deref(), Some("2024-09-01"));
+    assert_eq!(it.treatment[0].end_asserted_at, None);
+    assert_eq!(it.version.effective_to, None);
+    assert_eq!(
+        m.seen()[0].json(),
+        json!({"as_of": "2024-05-01", "assertion_cutoff": "2024-05-01",
+        "lifecycle": ["proposed", "verified"], "query": {"text": "notice"},
+        "filter": {"nodes": ["/s"]}, "explain": true})
+    );
+    assert_eq!(pack.request().query.text.as_deref(), Some("notice"));
+
+    let rec = pack.audit_record();
+    assert_eq!(
+        rec.request.read.tx,
+        Some(BIG),
+        "the record pins the served tx"
+    );
+    assert_eq!(rec.request.read.as_of.as_deref(), Some("2024-05-01"));
+    assert_eq!(rec.token, "tok");
+    assert_eq!(rec.expect_result_sha256, "res");
+    let rt: AuditRecord = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+    assert_eq!(rt, rec, "audit records round-trip through JSON");
+}
+
+#[tokio::test]
+async fn query_builders_cover_vectors_closure_and_budget() {
+    let m = Mock::start(|_| ok(pack_json())).await;
+    let db = m.client().database("d");
+    db.query("x")
+        .vector("dense", vec![0.5])
+        .lang("en")
+        .scope("us/ny")
+        .kinds(["statute_section"])
+        .variants(["en"])
+        .top_k(5)
+        .closure("default")
+        .max_tokens(1000)
+        .include_attrs(true)
+        .send()
+        .await
+        .unwrap();
+    db.query_vector("dense", vec![1.0])
+        .no_closure()
+        .max_bytes(2048)
+        .await
+        .unwrap();
+    let seen = m.seen();
+    let first = seen[0].json();
+    assert_eq!(first["query"]["text"], "x");
+    assert_eq!(first["query"]["lang"], "en");
+    assert_eq!(first["query"]["vectors"]["dense"], json!([0.5]));
+    assert_eq!(first["closure"], "default");
+    assert_eq!(first["retrieval"]["top_k"], 5);
+    assert_eq!(first["budget"]["max_tokens"], 1000);
+    assert_eq!(first["filter"]["scope"], json!(["us/ny"]));
+    assert_eq!(first["include_attrs"], true);
+    assert_eq!(first["filter"]["kinds"], json!(["statute_section"]));
+    let second = seen[1].json();
+    assert!(second["query"].get("text").is_none());
+    assert_eq!(second["closure"], Value::Null, "no_closure sends null");
+    assert_eq!(second["budget"]["max_bytes"], 2048);
+}
+
+#[tokio::test]
+async fn version_projections_round_trip() {
+    let details = json!({
+        "attrs": {"population": "100"},
+        "facets": {"regulator": "fda"},
+        "created_by": "alice",
+        "reviews": [{"review_id": BIG, "principal": "bob", "principal_class": "human",
+            "verdict": "approve", "tier": "reviewed", "note": "checked", "tx": BIG + 1}]
+    });
+    let m = Mock::start(move |s| match s.path.as_str() {
+        "/v1/db/d/query" => {
+            let mut p = pack_json();
+            for (k, v) in details.as_object().unwrap() {
+                p["items"][0]["version"][k] = v.clone();
+            }
+            ok(p)
+        }
+        "/v1/db/d/lookup" => {
+            let mut v = version_json(
+                1,
+                json!({"effective_from": "2020-01-01", "effective_to": null}),
+            );
+            for (k, x) in details.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            ok(json!({"context": ctx(Value::Null),
+                "results": [{"node": node_json("/s", 7), "versions": [v]}]}))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let db = m.client().database("d");
+    let pack = db
+        .query("x")
+        .include_attrs(true)
+        .include_facets(true)
+        .include_reviews(true)
+        .include_created_by(true)
+        .await
+        .unwrap();
+    let qv = &pack.items[0].version;
+    assert_eq!(qv.details.attrs.as_ref().unwrap()["population"], "100");
+    assert_eq!(qv.details.facets.as_ref().unwrap()["regulator"], "fda");
+    assert_eq!(qv.details.created_by.as_deref(), Some("alice"));
+    let re = &qv.details.reviews.as_ref().unwrap()[0];
+    assert_eq!(re.review_id, BIG);
+    assert_eq!(re.verdict, Verdict::Approve);
+    assert_eq!(re.tx, BIG + 1);
+    let sent = m.seen()[0].json();
+    for key in [
+        "include_attrs",
+        "include_facets",
+        "include_reviews",
+        "include_created_by",
+    ] {
+        assert_eq!(sent[key], json!(true), "{key}");
+    }
+    let got = db
+        .get("/s")
+        .include_created_by(true)
+        .await
+        .unwrap()
+        .unwrap();
+    let lv = &got.versions[0].as_current().unwrap().version;
+    assert_eq!(lv.details.created_by.as_deref(), Some("alice"));
+    assert_eq!(m.seen()[1].json()["include_created_by"], true);
+}
+
+#[tokio::test]
+async fn query_needs_text_or_vectors_and_valid_cutoff() {
+    let db = offline().database("d");
+    let e = db
+        .query_vector("dense", vec![1.0])
+        .vectors(Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Validation, "{e}");
+    let e = db
+        .at()
+        .assertion_cutoff("2024-5-1")
+        .query("x")
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Validation, "{e}");
+    assert_eq!(e.code(), "invalid_request");
+    let e = db
+        .at()
+        .assertion_cutoff("2024-5-1")
+        .get("/s")
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Validation, "{e}");
+}
+
+#[test]
+fn closure_patch_field_on_query() {
+    let mut q = QueryRequest::text("t");
+    assert!(!serde_json::to_value(&q)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .contains_key("closure"));
+    q.closure = PatchField::Null;
+    assert_eq!(serde_json::to_value(&q).unwrap()["closure"], Value::Null);
+    q.closure = PatchField::Set(ClosureRef::Name("default".into()));
+    assert_eq!(
+        serde_json::to_value(&q).unwrap()["closure"],
+        json!("default")
+    );
+    let back: QueryRequest =
+        serde_json::from_value(json!({"query": {"text": "t"}, "closure": null})).unwrap();
+    assert_eq!(back.closure, PatchField::Null);
+}
+
+#[tokio::test]
+async fn replay_sends_the_record_and_reads_the_match_flag() {
+    let m = Mock::start(|s| {
+        if s.path.ends_with("/query") {
+            return ok(pack_json());
+        }
+        let mut p = pack_json();
+        p["match"] = json!(true);
+        ok(p)
+    })
+    .await;
+    let db = m.client().database("law");
+    let pack = db.at().as_of("2024-05-01").query("x").await.unwrap();
+    let r = db.replay(&pack.audit_record()).await.unwrap();
+    assert_eq!(r.matches, Some(true));
+    assert_eq!(r.pack.result_sha256, "res");
+    let sent = m.seen()[1].json();
+    assert_eq!(m.seen()[1].path, "/v1/db/law/replay");
+    assert_eq!(sent["expect_result_sha256"], "res");
+    assert_eq!(sent["token"], "tok");
+    assert_eq!(sent["request"]["as_of"], "2024-05-01");
+    assert_eq!(sent["request"]["tx"], json!(BIG));
+}
+
+#[tokio::test]
+async fn get_and_lookup_parse_current_and_history() {
+    let m = Mock::start(|s| {
+        let body = s.json();
+        let node = node_json("/s", 7);
+        if body["history"] == json!(true) {
+            ok(json!({"context": ctx(Value::Null), "results": [
+                {"node": node, "versions": [
+                    version_json(1, json!({"void": false,
+                        "effective": [{"from": "2020-01-01", "to": "2024-01-01"}]})),
+                    version_json(2, json!({"void": true, "valid_from": "2024-01-01",
+                        "effective": [{"from": "2024-01-01", "to": null}]})),
+                ]}, null]}))
+        } else if body["uris"] == json!(["/none"]) {
+            ok(json!({"context": ctx(Value::Null), "results": [null]}))
+        } else {
+            ok(json!({"context": ctx(Value::Null), "results": [
+                {"node": node, "versions": [version_json(1, json!({"effective_from": "2020-01-01",
+                    "effective_to": null, "text": "hello", "state_hash": "ab"}))]}]}))
+        }
+    })
+    .await;
+    let db = m.client().database("d");
+    let view = db.at().as_of("2024-05-01");
+
+    let one = view.get("/s").include_text(true).await.unwrap().unwrap();
+    let v = &one.versions[0];
+    assert!(!v.is_history());
+    assert_eq!(v.text(), Some("hello"));
+    assert_eq!(v.state_hash(), Some("ab"));
+    assert_eq!(v.version_id(), 1);
+    assert!(view.get("/none").await.unwrap().is_none());
+
+    let hist = view
+        .lookup(["/s", "/none"])
+        .history(true)
+        .node_ids([7])
+        .await
+        .unwrap();
+    assert!(hist.results[1].is_none());
+    let hv = &hist.results[0].as_ref().unwrap().versions;
+    assert!(hv.iter().all(LookupVersion::is_history));
+    let h0 = hv[0].as_history().unwrap();
+    assert_eq!(
+        h0.effective,
+        vec![EffectiveInterval::new(
+            Some("2020-01-01"),
+            Some("2024-01-01")
+        )]
+    );
+    assert!(hv[1].as_history().unwrap().void);
+
+    let bodies: Vec<Value> = m.seen().iter().map(crate::Seen::json).collect();
+    assert_eq!(
+        bodies[0],
+        json!({"as_of": "2024-05-01", "uris": ["/s"], "include_text": true})
+    );
+    assert_eq!(bodies[2]["history"], json!(true));
+    assert_eq!(bodies[2]["node_ids"], json!([7]));
+}
+
+#[tokio::test]
+async fn traverse_returns_one_page_with_its_cursor() {
+    let m = Mock::start(|s| {
+        let entry = |id: u64| {
+            json!({"edge_id": id, "kind": "cites", "severity": 0,
+            "far": node_json("/f", 2),
+            "state": {"valid_from": null, "valid_to": "2024-10-01", "asserted_at": "2024-09-01",
+                      "end_asserted_at": "2025-02-01", "lifecycle": "verified", "tier": null,
+                      "flags": []},
+            "evidence": null})
+        };
+        if s.json().get("cursor").is_none() {
+            ok(
+                json!({"context": ctx(Value::Null), "node": null, "entries": [entry(1)],
+                "next_cursor": "c1"}),
+            )
+        } else {
+            ok(
+                json!({"context": ctx(Value::Null), "node": null, "entries": [entry(2)],
+                "next_cursor": null}),
+            )
+        }
+    })
+    .await;
+    let db = m.client().database("d");
+    let page = db
+        .traverse("/s", Direction::In)
+        .kinds(["cites"])
+        .limit(1)
+        .await
+        .unwrap();
+    assert_eq!(page.entries[0].edge_id, 1);
+    assert_eq!(
+        page.entries[0].state.end_asserted_at.as_deref(),
+        Some("2025-02-01")
+    );
+    let next = page.next_cursor.clone().unwrap();
+    let page = db
+        .traverse("/s", Direction::In)
+        .cursor(next)
+        .include_attrs(true)
+        .await
+        .unwrap();
+    assert_eq!(page.entries[0].edge_id, 2);
+    assert!(page.next_cursor.is_none());
+    let seen = m.seen();
+    assert_eq!(
+        seen[0].json(),
+        json!({"node": "/s", "direction": "in", "edge_kinds": ["cites"], "limit": 1})
+    );
+    assert_eq!(seen[1].json()["cursor"], "c1");
+}
+
+#[tokio::test]
+async fn text_sends_spans_with_the_view_context() {
+    let m = Mock::start(|_| {
+        ok(
+            json!({"context": ctx(Value::Null), "spans": [{"span": {"version_id": BIG,
+            "byte_start": 0, "byte_len": 5}, "text": "hello"}, null]}),
+        )
+    })
+    .await;
+    let db = m.client().database("d");
+    let r = db.at().tx(41).text([Span::new(BIG, 0, 5)]).await.unwrap();
+    assert_eq!(r.spans[0].as_ref().unwrap().text, "hello");
+    assert_eq!(
+        m.seen()[0].json(),
+        json!({"tx": 41, "spans": [{"version_id": BIG, "byte_start": 0, "byte_len": 5}]})
+    );
+}

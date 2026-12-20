@@ -55,8 +55,6 @@ LEGACY_MAX_LINES: dict[str, int] = {
     "sdk/python/src/normadb/batch.py": 1066,
     "sdk/python/src/normadb/database.py": 1042,
     "sdk/python/src/normadb/models.py": 1861,
-    "sdk/rust/src/batch.rs": 1078,
-    "sdk/rust/src/client.rs": 1374,
     "sdk/typescript/src/types.ts": 1550,
 }
 
