@@ -127,8 +127,8 @@ for v in db.lookup(["/us/ny/lab/s301"], history=True).results[0].versions:
 
 Interactive writes commit synchronously and return a `MutationOutcome`
 (`tx`, assigned IDs, `state_hashes`, `idempotent_replay`). Pass
-`idempotency_key=` (1 to 128 printable ASCII characters, sent as the
-`Idempotency-Key` header) to make a retry return the original commit.
+`idempotency_key=` (1 to 128 printable ASCII characters with no leading or
+trailing space, sent as the `Idempotency-Key` header) to make a retry return the original commit.
 
 ```python
 client = Client("https://normad.example.org", token=token)

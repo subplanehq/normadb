@@ -144,10 +144,14 @@ class InteractiveMutations(ServerTestCase):
         sent = len(self.server.requests)
         with self.assertRaises(NormaValidationError):
             self.db.mutate(req, idempotency_key="k2")
+        with self.assertRaises(NormaValidationError):
+            self.db.mutate({**req, "idempotency_key": "k1 "})
+        with self.assertRaises(NormaValidationError):
+            self.db.sync({"idempotency_key": " k1", "items": []})
         self.assertEqual(len(self.server.requests), sent)
 
     def test_local_validation_sends_nothing(self) -> None:
-        for bad in ["", "tab\there", "é", "k" * 129]:
+        for bad in ["", "tab\there", "é", "k" * 129, " k1", "k1 ", " "]:
             with self.assertRaises(NormaValidationError):
                 self.db.mutate({"nodes": [{"uri": "/x", "kind": "k"}]}, idempotency_key=bad)
         with self.assertRaises(NormaValidationError):

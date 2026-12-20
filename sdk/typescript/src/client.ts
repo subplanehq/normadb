@@ -96,8 +96,10 @@ export const IDEMPOTENCY_HEADER = "Idempotency-Key";
 export const MAX_IDEMPOTENCY_KEY = 128;
 
 export function validateIdempotencyKey(key: string): string {
-  if (typeof key !== "string" || key.length < 1 || key.length > MAX_IDEMPOTENCY_KEY || !/^[\x20-\x7e]+$/.test(key)) {
-    throw new TypeError(`idempotency key must be 1..=${MAX_IDEMPOTENCY_KEY} printable ASCII characters`);
+  if (typeof key !== "string" || key.length > MAX_IDEMPOTENCY_KEY || !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(key)) {
+    throw new TypeError(
+      `idempotency key must be 1..=${MAX_IDEMPOTENCY_KEY} printable ASCII characters without a leading or trailing space`,
+    );
   }
   return key;
 }

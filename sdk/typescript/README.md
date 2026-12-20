@@ -99,8 +99,8 @@ await db.withBatch({ producer: "statute-extractor" }, (b) => {
 
 Interactive writes commit synchronously and resolve to a `MutationOutcome`
 (`tx`, `assigned`, `state_hashes`, `idempotent_replay`). Pass
-`{ idempotencyKey }` (1 to 128 printable ASCII characters, sent as the
-`Idempotency-Key` header) so a retry returns the original commit.
+`{ idempotencyKey }` (1 to 128 printable ASCII characters with no leading or
+trailing space, sent as the `Idempotency-Key` header) so a retry returns the original commit.
 
 ```ts
 const client = new NormaClient({ baseUrl, token });

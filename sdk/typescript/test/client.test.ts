@@ -676,7 +676,9 @@ describe("interactive mutations", () => {
     await db.mutate(req, { idempotencyKey: "k1" });
     const sent = srv.requests.length;
     assert.throws(() => db.mutate(req, { idempotencyKey: "k2" }), TypeError);
-    for (const bad of ["", "tab\there", "é", "k".repeat(129)]) {
+    assert.throws(() => db.mutate({ ...req, idempotency_key: "k1 " }), TypeError);
+    assert.throws(() => db.sync({ idempotency_key: " k1", items: [] }), TypeError);
+    for (const bad of ["", "tab\there", "é", "k".repeat(129), " k1", "k1 ", " "]) {
       assert.throws(() => db.mutate({ nodes: [{ uri: "/x", kind: "k" }] }, { idempotencyKey: bad }), TypeError);
       assert.throws(() => validateIdempotencyKey(bad), TypeError);
     }

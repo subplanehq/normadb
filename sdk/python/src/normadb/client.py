@@ -51,9 +51,15 @@ def _int_header(v: Optional[str]) -> Optional[int]:
 
 
 def validate_idempotency_key(key: str) -> str:
-    if not isinstance(key, str) or not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY or not all(" " <= c <= "~" for c in key):
+    if (
+        not isinstance(key, str)
+        or not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY
+        or not all(" " <= c <= "~" for c in key)
+        or key != key.strip(" ")
+    ):
         raise NormaValidationError(
-            f"idempotency key must be 1..={MAX_IDEMPOTENCY_KEY} printable ASCII characters, got {key!r}"
+            f"idempotency key must be 1..={MAX_IDEMPOTENCY_KEY} printable ASCII characters"
+            f" without a leading or trailing space, got {key!r}"
         )
     return key
 
