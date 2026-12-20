@@ -12,7 +12,7 @@
  * (never quoted strings), so a `bigint` round-trips bit for bit.
  *
  * Only ECMAScript built-ins are used; the module runs in every browser,
- * edge runtime, Deno, Bun and Node 18+.
+ * edge runtime, Deno, Bun and Node 20+.
  */
 
 /** One step of the path from the document root to a value. */
@@ -72,7 +72,7 @@ export const DEFAULT_BIGINT_KEYS: readonly string[] = Object.freeze([
 ]);
 
 /** Compiles a list of key names and dotted patterns into a predicate. */
-export function bigintKeyPredicate(keys: Iterable<string>): BigintPredicate {
+export function bigint_key_predicate(keys: Iterable<string>): BigintPredicate {
   const plain = new Set<string>();
   const patterns: string[][] = [];
   for (const k of keys) {
@@ -104,7 +104,7 @@ export function bigintKeyPredicate(keys: Iterable<string>): BigintPredicate {
   };
 }
 
-const DEFAULT_PREDICATE: BigintPredicate = bigintKeyPredicate(DEFAULT_BIGINT_KEYS);
+const DEFAULT_PREDICATE: BigintPredicate = bigint_key_predicate(DEFAULT_BIGINT_KEYS);
 
 /** Thrown on malformed JSON text. */
 export class NormaJsonSyntaxError extends SyntaxError {
@@ -125,7 +125,7 @@ export class NormaJsonSyntaxError extends SyntaxError {
  *   {@link DEFAULT_BIGINT_KEYS}) or a predicate. Defaults to the NormaDB
  *   key set.
  */
-export function parseNormaJson<T = unknown>(
+export function parse_norma_json<T = unknown>(
   text: string,
   bigintKeys?: Iterable<string> | BigintPredicate,
 ): T {
@@ -134,7 +134,7 @@ export function parseNormaJson<T = unknown>(
       ? DEFAULT_PREDICATE
       : typeof bigintKeys === "function"
         ? bigintKeys
-        : bigintKeyPredicate(bigintKeys);
+        : bigint_key_predicate(bigintKeys);
   return new Parser(text, isBig).parseDocument() as T;
 }
 
@@ -363,7 +363,7 @@ function isDigit(c: number): boolean {
  * arrays, non-finite numbers become `null`. Typed arrays (e.g. a
  * `Float32Array` query vector) are written as arrays of numbers.
  */
-export function stringifyNormaJson(value: unknown): string {
+export function stringify_norma_json(value: unknown): string {
   const out: string[] = [];
   const seen = new Set<object>();
   const ok = write(value, "", out, seen);

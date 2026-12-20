@@ -1,39 +1,80 @@
 /**
  * `@normadb/client`: a typed, dependency-free client for the NormaDB v1
- * HTTP API (spec 08 §10). Runs in Node 18+, Bun, Deno, edge runtimes and
- * browsers; needs nothing beyond `fetch`.
+ * HTTP API. Runs in Node 20+, Bun, Deno, edge runtimes and browsers;
+ * needs nothing beyond `fetch`.
  */
 
+export { NormaClient, type NormaClientOptions } from "./client.ts";
 export {
-  NormaClient,
-  DatabaseClient,
-  DELETE_DATA_TIMEOUT_MS,
-  IDEMPOTENCY_HEADER,
-  MAX_IDEMPOTENCY_KEY,
-  validateIdempotencyKey,
-  type NormaClientOptions,
-} from "./client.ts";
-export { BatchClient, type BatchOptions, type InputVoidVersion, type WaitOptions } from "./batch.ts";
-export { responseMeta, type FetchLike, type RequestOptions, type TokenSource } from "./http.ts";
+  Database,
+  type BatchArgs,
+  type EdgeStateUpdate,
+  type Preconditions,
+  type RawDatabase,
+  type RetractOptions,
+  type ReviewOptions,
+  type StateUpdate,
+  type SyncOptions,
+} from "./database.ts";
 export {
-  NormaError,
-  NormaApiError,
-  NormaTimeoutError,
-  NormaNetworkError,
-  NormaValidationError,
-  NormaBatchRejectedError,
-} from "./errors.ts";
+  ReadView,
+  Pager,
+  UNSET,
+  type AtOptions,
+  type ChangesOptions,
+  type GetOptions,
+  type LookupOptions,
+  type QueryOptions,
+  type ReadContext,
+  type ScanOptions,
+  type Settable,
+  type TraverseOptions,
+} from "./view.ts";
+export { Drafts, Admin } from "./namespaces.ts";
+export { PinnedSnapshot, type PinOptions } from "./pin.ts";
+export { BatchSession, type BatchOptions, type WaitOptions } from "./batch.ts";
 export {
-  parseNormaJson,
-  stringifyNormaJson,
-  bigintKeyPredicate,
+  ChangeSet,
+  MutationOutcome,
+  type ChangeSetOptions,
+  type EdgeArgs,
+  type EdgeRef,
+  type ItemHandle,
+  type MentionArgs,
+  type MentionRef,
+  type PassageArg,
+  type SourceArg,
+  type StateArgs,
+  type VersionArgs,
+  type VersionRef,
+  type VoidVersionArgs,
+} from "./changeset.ts";
+export { EvidencePack, decode_replay_token, type ReplayResult } from "./evidence.ts";
+export type { WriteOptions } from "./writes.ts";
+export { type CallOptions, type FetchLike, type RawMethods, type RawResponse, type TokenSource } from "./http.ts";
+export { NormaError, NormaTimeoutError, NormaNetworkError, NormaBatchRejectedError, type NormaErrorInit } from "./errors.ts";
+export {
+  parse_norma_json,
+  stringify_norma_json,
+  bigint_key_predicate,
   DEFAULT_BIGINT_KEYS,
   NormaJsonSyntaxError,
   type BigintPredicate,
   type PathSegment,
 } from "./json.ts";
-export { toAuditRecord, decodeReplayToken, requestOf, type AuditRecordOptions } from "./audit.ts";
-export { utf8ByteLength, utf8Span, utf8Encode, isCharBoundary, checkSpan } from "./spans.ts";
-export { encodeVector, decodeVector, encodeRequestVectors } from "./vectors.ts";
+export {
+  chunk_paragraphs,
+  chunk_text,
+  check_span,
+  is_char_boundary,
+  utf8_byte_length,
+  utf8_encode,
+  utf8_span,
+  type ByteSpan,
+  type ChunkedPassage,
+  type ChunkOptions,
+  type Embedding,
+} from "./spans.ts";
+export { encode_vector, decode_vector } from "./vectors.ts";
 export * from "./types.ts";
 export * from "./scan.ts";

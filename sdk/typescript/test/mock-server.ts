@@ -142,3 +142,6 @@ export const PACK_JSON = `{
   "budget": {"max_bytes": 24000, "used_bytes": 1232},
   "result_sha256": "ff"
 }`;
+
+/** A read context in wire form. */
+export const CTX_JSON = `{"db_id": "6f1c", "tx": 9007199254740993, "manifest_sha256": "aa", "pack": {"id": "legal", "version": "1.0.0", "sha256": "bb"}, "as_of": "2024-03-01", "assertion_cutoff": null, "lifecycle": ["verified"], "min_tier": null, "labels_sha256": "cc", "overlay": null}`;

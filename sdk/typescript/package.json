@@ -1,7 +1,7 @@
 {
   "name": "@normadb/client",
-  "version": "0.1.0",
-  "description": "Typed, dependency-free client for the NormaDB v1 HTTP API: query, lookup, traverse, replay, NDJSON batches and reviews. Runs in Node, Bun, Deno, edge runtimes and browsers.",
+  "version": "0.2.0",
+  "description": "Typed, dependency-free client for the NormaDB v1 HTTP API: read views, evidence packs, change sets, interactive writes, NDJSON batches, retries and pins. Runs in Node, Bun, Deno, edge runtimes and browsers.",
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
@@ -23,7 +23,7 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

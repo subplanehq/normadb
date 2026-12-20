@@ -20,16 +20,17 @@ import { fileURLToPath } from "node:url";
 
 import { after, before, describe, test as harnessTest } from "./harness.ts";
 import {
-  NormaApiError,
+  ChangeSet,
   NormaBatchRejectedError,
   NormaClient,
-  type BatchClient,
-  type DatabaseClient,
+  NormaError,
+  UNSET,
+  is_history_version,
+  type BatchStatus,
+  type Database,
   type EvidencePack,
-  type LookupCurrentVersion,
-  type MutateRequest,
-  type QueryRequest,
-  isHistoryVersion,
+  type QueryOptions,
+  type VersionRef,
 } from "../src/index.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -48,7 +49,7 @@ const TOKENS: Record<string, [token: string, principal: string, perms: string[]]
 };
 const ANY_LIFE = ["proposed", "verified"] as const;
 const AS_OF = "2024-03-01";
-const POLL = { pollIntervalMs: 20, waitTimeoutMs: 60_000 };
+const POLL = { poll_interval_ms: 20, wait_timeout_ms: 60_000 };
 const TIMEOUT_MS = 120_000;
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
@@ -150,7 +151,7 @@ class NormadServer {
   }
 
   client(who: keyof typeof TOKENS): NormaClient {
-    return new NormaClient({ baseUrl: this.url, token: TOKENS[who]![0], timeoutMs: 60_000 });
+    return new NormaClient({ base_url: this.url, token: TOKENS[who]![0], timeout_ms: 60_000 });
   }
 
   async stop(): Promise<void> {
@@ -165,11 +166,11 @@ class NormadServer {
   }
 }
 
-async function rejects(p: Promise<unknown>, status: number, code?: string): Promise<NormaApiError> {
+async function rejects(p: Promise<unknown>, status: number, code?: string): Promise<NormaError> {
   try {
     await p;
   } catch (e) {
-    assert.ok(e instanceof NormaApiError, `expected NormaApiError, got ${String(e)}`);
+    assert.ok(e instanceof NormaError, `expected NormaError, got ${String(e)}`);
     assert.equal(e.status, status, e.message);
     if (code !== undefined) assert.equal(e.code, code);
     return e;
@@ -178,6 +179,27 @@ async function rejects(p: Promise<unknown>, status: number, code?: string): Prom
 }
 
 const jsonText = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? String(x) : x));
+
+/**
+ * Opens a batch as `producer`, adds the change set `fill` builds, and
+ * commits it; a rejection fails with every violation in the message.
+ */
+async function commitBatch(
+  db: Database,
+  open: { producer: string; producer_version?: string; note?: string },
+  fill: (cs: ChangeSet) => void,
+): Promise<BatchStatus> {
+  const cs = new ChangeSet({ producer: open.producer, producer_version: open.producer_version });
+  fill(cs);
+  const b = await db.batch(open);
+  b.add_changeset(cs);
+  try {
+    return await b.commit(POLL);
+  } catch (e) {
+    if (e instanceof NormaBatchRejectedError) throw new Error(`${e.message}: ${jsonText(e.details)}`);
+    throw e;
+  }
+}
 
 function closureRule(pack: EvidencePack, rank: number, rule: string) {
   const item = pack.items[rank]!;
@@ -207,12 +229,13 @@ interface TriConfig {
 async function approveAll(dbName: string, ids: bigint[]): Promise<void> {
   let todo = ids;
   for (const who of ["bob", "carol"] as const) {
-    if (todo.length === 0) return;
-    const out = await server.client(who).database(dbName).reviews({
-      reviews: todo.map((id) => ({ target: { type: "version" as const, id }, verdict: "approve" as const })),
-      apply: true,
-    });
-    todo = out.targets.filter((t) => !t.verified).map((t) => t.target_id);
+    const db = server.client(who).database(dbName);
+    const left: bigint[] = [];
+    for (const id of todo) {
+      const out = await db.review({ type: "version", id }, { verdict: "approve", apply: true });
+      if (!out.targets[0]!.verified) left.push(id);
+    }
+    todo = left;
   }
   assert.deepEqual(todo, [], "every version verified");
 }
@@ -225,18 +248,8 @@ async function approveAll(dbName: string, ids: bigint[]): Promise<void> {
  */
 async function tritemporalScenario(cfg: TriConfig): Promise<void> {
   const admin = server.client("admin");
-  await admin.createDatabase({ name: cfg.dbName, pack_toml: cfg.pack });
-  const raw = admin.database(cfg.dbName);
-  const db = Object.assign(Object.create(raw) as DatabaseClient, {
-    withBatch: async (...args: Parameters<DatabaseClient["withBatch"]>) => {
-      try {
-        return await raw.withBatch(...args);
-      } catch (e) {
-        if (e instanceof NormaBatchRejectedError) throw new Error(`${e.message}: ${jsonText(e.details)}`);
-        throw e;
-      }
-    },
-  });
+  await admin.create_database({ name: cfg.dbName, pack_toml: cfg.pack });
+  const db = admin.database(cfg.dbName);
   const reader = server.client("reader").database(cfg.dbName);
   const S = `/tri/${cfg.dbName}/amended`;
   const R = `/tri/${cfg.dbName}/repealed`;
@@ -248,51 +261,43 @@ async function tritemporalScenario(cfg: TriConfig): Promise<void> {
   const tNeg = "The authority holds the notice of termination provision unenforceable.";
   const vec = unitVector(4242, cfg.dim);
   const src = { uri: `https://example.org/${cfg.dbName}`, producer: "alice" };
-  const ver = (b: BatchClient, ref: string, node: string, text: string, state: Record<string, unknown>, seed: number) => {
-    b.addVersion({ ref, node, variant: "en", text, source: src, state: { tier: "machine", ...state } });
-    b.addPassages({ version: { ref }, seq: 0, byte_start: 0, byte_len: bytes(text), vectors: { default: blend(vec, unitVector(seed, cfg.dim), 0.3) } });
-  };
+  const ver = (cs: ChangeSet, ref: string, node: string, text: string, state: Record<string, string>, seed: number) =>
+    cs.version(node, { ref, variant: "en", text, source: src, tier: "machine", ...state,
+      passages: [{ vectors: { default: blend(vec, unitVector(seed, cfg.dim), 0.3) } }] });
 
-  const b1 = await db.withBatch({ producer: "alice", note: "original" }, (b) => {
-    b.addNodes([
-      { uri: S, kind: cfg.kind, scope: cfg.scope },
-      { uri: R, kind: cfg.kind, scope: cfg.scope },
-      { uri: U, kind: cfg.kind, scope: cfg.scope },
-      { uri: cfg.negSrc.uri, kind: cfg.negSrc.kind, scope: cfg.scope, attrs: cfg.negSrc.attrs },
-    ]);
-    ver(b, "orig", S, tOrig, { valid_from: "2020-01-01", asserted_at: "2019-12-01" }, 1);
-    ver(b, "rep", R, tRep, { valid_from: "2018-01-01", asserted_at: "2017-12-01" }, 2);
-    ver(b, "und", U, tUnd, { valid_from: "2018-01-01" }, 3);
-    ver(b, "neg", cfg.negSrc.uri, tNeg, { valid_from: "2010-01-01", asserted_at: "2010-01-01" }, 4);
-    b.addEdges({
-      ref: "neg_e", kind: cfg.negSrc.edge, src: cfg.negSrc.uri, dst: S, source: src, severity: 200,
-      evidence: span("neg", 0, 20),
-      state: { valid_from: "2024-03-01", asserted_at: "2024-09-01", tier: "machine" },
+  const b1 = await commitBatch(db, { producer: "alice", note: "original" }, (cs) => {
+    for (const uri of [S, R, U]) cs.node(uri, { kind: cfg.kind, scope: cfg.scope });
+    cs.node(cfg.negSrc.uri, { kind: cfg.negSrc.kind, scope: cfg.scope, attrs: cfg.negSrc.attrs });
+    ver(cs, "orig", S, tOrig, { valid_from: "2020-01-01", asserted_at: "2019-12-01" }, 1);
+    ver(cs, "rep", R, tRep, { valid_from: "2018-01-01", asserted_at: "2017-12-01" }, 2);
+    ver(cs, "und", U, tUnd, { valid_from: "2018-01-01" }, 3);
+    ver(cs, "neg", cfg.negSrc.uri, tNeg, { valid_from: "2010-01-01", asserted_at: "2010-01-01" }, 4);
+    cs.edge(cfg.negSrc.edge, cfg.negSrc.uri, S, {
+      ref: "neg_e", source: src, severity: 200, evidence: span("neg", 0, 20),
+      valid_from: "2024-03-01", asserted_at: "2024-09-01", tier: "machine",
     });
-  }, POLL);
-  let voidRef = "";
-  const b2 = await db.withBatch({ producer: "alice", note: "amendment" }, (b) => {
-    ver(b, "amend", S, tAmend, { valid_from: "2024-01-01", asserted_at: "2024-12-01" }, 5);
-    const v = b.addVoidVersion({ node: R, variant: "en", source: src,
-      state: { valid_from: "2023-01-01", asserted_at: "2022-11-15", tier: "machine" } });
-    voidRef = v.ref;
-    assert.throws(() => b.addPassages({ version: v, seq: 0, byte_start: 0, byte_len: 0 }), /void version/);
-  }, POLL);
+  });
+  let voidRef: VersionRef = { ref: "" };
+  const b2 = await commitBatch(db, { producer: "alice", note: "amendment" }, (cs) => {
+    ver(cs, "amend", S, tAmend, { valid_from: "2024-01-01", asserted_at: "2024-12-01" }, 5);
+    voidRef = cs.void_version(R, { variant: "en", source: src, valid_from: "2023-01-01", asserted_at: "2022-11-15", tier: "machine" });
+    const bad = new ChangeSet({ producer: "alice" });
+    const v = bad.void_version(R, { source: src, tier: "machine" });
+    bad.add("passages", { version: v, seq: 0, byte_start: 0, byte_len: 0 });
+    assert.throws(() => bad.validate(), (e: unknown) => e instanceof NormaError && e.rule === "K15");
+  });
   const vid = { ...b1.assigned!.versions, ...b2.assigned!.versions };
-  const vOrig = vid["orig"]!, vAmend = vid["amend"]!, vRep = vid["rep"]!, vVoid = vid[voidRef]!;
+  const vOrig = vid["orig"]!, vAmend = vid["amend"]!, vRep = vid["rep"]!, vVoid = vid[voidRef.ref]!;
   const eNeg = b1.assigned!.edges["neg_e"]!;
   await approveAll(cfg.dbName, [vOrig, vAmend, vRep, vVoid, vid["und"]!, vid["neg"]!]);
 
   const any = { lifecycle: [...ANY_LIFE] };
   const A = "2024-05-01";
-  const q: QueryRequest = {
-    query: { text: "notice of termination", vectors: { default: vec } },
-    as_of: "2024-05-01",
-    filter: { nodes: [S] },
-    ...any,
-  };
+  const live = reader.at({ as_of: "2024-05-01", ...any });
+  const bounded = live.at({ assertion_cutoff: A });
+  const q: QueryOptions = { text: "notice of termination", vectors: { default: vec }, filter: { nodes: [S] } };
 
-  const unb = await reader.query(q);
+  const unb = await live.query(q);
   assert.equal(unb.context.assertion_cutoff, null);
   assert.equal(unb.omitted.undated_versions, 0);
   assert.deepEqual(unb.items.map((i) => i.version.version_id), [vAmend]);
@@ -306,8 +311,9 @@ async function tritemporalScenario(cfg: TriConfig): Promise<void> {
   assert.equal(tr0[0]!.edge_id, eNeg);
   assert.deepEqual([tr0[0]!.kind, tr0[0]!.category, tr0[0]!.valid_to, tr0[0]!.asserted_at, tr0[0]!.end_asserted_at],
     [cfg.negSrc.edge, cfg.negSrc.category, null, "2024-09-01", null]);
+  assert.equal(unb.has_warnings, true);
 
-  const bnd = await reader.query({ ...q, assertion_cutoff: A });
+  const bnd = await bounded.query(q);
   assert.equal(bnd.context.assertion_cutoff, A);
   assert.equal(bnd.omitted.undated_versions, 0);
   assert.deepEqual(bnd.items.map((i) => i.version.version_id), [vOrig]);
@@ -316,53 +322,55 @@ async function tritemporalScenario(cfg: TriConfig): Promise<void> {
   assert.deepEqual(bnd.items[0]!.treatment, []);
   assert.notEqual(bnd.request_sha256, unb.request_sha256);
 
-  const early = await reader.query({ ...q, as_of: "2023-06-01" });
+  const early = await live.query({ ...q, as_of: "2023-06-01" });
   assert.deepEqual(early.items.map((i) => i.version.version_id), [vOrig]);
   assert.deepEqual([early.items[0]!.version.effective_from, early.items[0]!.version.effective_to], ["2020-01-01", "2024-01-01"]);
   assert.equal(early.items[0]!.version.valid_to, null, "valid_to stays as asserted");
 
-  const nul = await reader.query({ ...q, assertion_cutoff: null });
-  assert.equal(nul.request_sha256, unb.request_sha256);
+  const nul = await bounded.at({ assertion_cutoff: null }).query(q);
+  assert.equal(nul.request_sha256, unb.request_sha256, "null widens the cutoff");
   assert.equal(nul.result_sha256, unb.result_sha256);
+  const kept = await bounded.at({ assertion_cutoff: UNSET }).query(q);
+  assert.equal(kept.request_sha256, bnd.request_sha256, "UNSET keeps the cutoff");
+  assert.equal((await bounded.query({ ...q, assertion_cutoff: null })).request_sha256, unb.request_sha256);
 
-  const uq: QueryRequest = { ...q, filter: { nodes: [S, U] } };
-  const uUnb = await reader.query(uq);
+  const uq: QueryOptions = { ...q, filter: { nodes: [S, U] } };
+  const uUnb = await live.query(uq);
   assert.equal(uUnb.omitted.undated_versions, 0);
   assert.ok(uUnb.items.some((i) => i.node.uri === U));
-  const uBnd = await reader.query({ ...uq, assertion_cutoff: A });
+  const uBnd = await bounded.query(uq);
   assert.equal(uBnd.omitted.undated_versions, 1);
   assert.deepEqual(uBnd.items.map((i) => i.node.uri), [S]);
-  const uFar = await reader.query({ ...uq, assertion_cutoff: "2010-01-01" });
+  const uFar = await live.query({ ...uq, assertion_cutoff: "2010-01-01" });
   assert.equal(uFar.omitted.undated_versions, 1, "counted even when every dated row is after the cutoff");
   assert.deepEqual(uFar.items, []);
 
-  const rec = db.auditRecord(bnd);
+  const rec = bnd.audit_record();
   assert.equal(rec.request.assertion_cutoff, A);
   const rt = JSON.parse(JSON.stringify(rec, (_k, v) => (typeof v === "bigint" ? Number(v) : v)));
   const rp = await reader.replay(rt);
   assert.equal(rp.match, true);
   assert.equal(rp.pack.context.assertion_cutoff, A);
   assert.deepEqual(rp.pack.items.map((i) => i.version.version_id), [vOrig]);
-  const rpNull = await reader.replay(db.auditRecord(nul));
+  const rpNull = await reader.replay(nul.audit_record());
   assert.equal(rpNull.match, true);
   assert.equal(rpNull.pack.request_sha256, unb.request_sha256);
 
-  const lkReq = { uris: [S], as_of: "2024-05-01", include_text: true, ...any };
-  const lu = await reader.lookup(lkReq);
+  const lu = await live.lookup([S], { include_text: true });
   assert.equal(lu.context.assertion_cutoff, null);
   const luV = lu.results[0]!.versions;
   assert.deepEqual(luV.map((v) => v.version_id), [vAmend]);
   assert.deepEqual([luV[0]!.asserted_at, luV[0]!.effective_from, luV[0]!.effective_to, luV[0]!.text], ["2024-12-01", "2024-01-01", null, tAmend]);
-  assert.equal(isHistoryVersion(luV[0]!), false);
-  const lb = await reader.lookup({ ...lkReq, assertion_cutoff: A });
+  assert.equal(is_history_version(luV[0]!), false);
+  const lb = await bounded.lookup([S], { include_text: true });
   assert.equal(lb.context.assertion_cutoff, A);
   assert.deepEqual(lb.results[0]!.versions.map((v) => [v.version_id, v.effective_from, v.effective_to]), [[vOrig, "2020-01-01", null]]);
-  const le = await reader.lookup({ ...lkReq, as_of: "2023-06-01" });
-  assert.deepEqual(le.results[0]!.versions.map((v) => [v.version_id, v.effective_to]), [[vOrig, "2024-01-01"]]);
+  const le = await live.get(S, { as_of: "2023-06-01" });
+  assert.deepEqual(le!.versions.map((v) => [v.version_id, v.effective_to]), [[vOrig, "2024-01-01"]]);
 
-  const hu = await reader.lookup({ uris: [S, R], as_of: "2024-05-01", history: true, ...any });
+  const hu = await live.lookup([S, R], { history: true });
   const huS = hu.results[0]!.versions;
-  assert.ok(huS.every(isHistoryVersion));
+  assert.ok(huS.every(is_history_version));
   assert.deepEqual(
     huS.map((v) => [v.version_id, v.void, v.asserted_at, v.effective]),
     [
@@ -379,79 +387,82 @@ async function tritemporalScenario(cfg: TriConfig): Promise<void> {
       [vVoid, true, "2023-01-01", [{ from: "2023-01-01", to: null }]],
     ],
   );
-  const hb = await reader.lookup({ uris: [S, R], as_of: "2024-05-01", history: true, assertion_cutoff: A, ...any });
+  const hb = await bounded.lookup([S, R], { history: true });
   assert.equal(hb.context.assertion_cutoff, A);
   assert.deepEqual(hb.results[0]!.versions.map((v) => [v.version_id, v.effective]), [[vOrig, [{ from: "2020-01-01", to: null }]]]);
-  const hbR = await reader.lookup({ uris: [R], history: true, assertion_cutoff: "2022-01-01", ...any });
-  assert.deepEqual(hbR.results[0]!.versions.map((v) => [v.version_id, v.void, v.effective]), [[vRep, false, [{ from: "2018-01-01", to: null }]]]);
+  const hbR = await reader.get(R, { history: true, assertion_cutoff: "2022-01-01", ...any });
+  assert.deepEqual(hbR!.versions.map((v) => [v.version_id, v.void, v.effective]), [[vRep, false, [{ from: "2018-01-01", to: null }]]]);
 
-  const rq: QueryRequest = { ...q, filter: { nodes: [R] } };
-  assert.deepEqual((await reader.query(rq)).items, []);
-  const rqOld = await reader.query({ ...rq, assertion_cutoff: "2022-01-01" });
+  const rq: QueryOptions = { ...q, filter: { nodes: [R] } };
+  assert.deepEqual((await live.query(rq)).items, []);
+  const rqOld = await live.query({ ...rq, assertion_cutoff: "2022-01-01" });
   assert.deepEqual(rqOld.items.map((i) => i.version.version_id), [vRep]);
-  const lr = await reader.lookup({ uris: [R], as_of: "2024-05-01", ...any });
-  assert.ok(lr.results[0] === null || lr.results[0]!.versions.length === 0);
+  const lr = await live.get(R);
+  assert.ok(lr === null || lr.versions.length === 0);
 
-  const sp = { version_id: vAmend, byte_start: 0, byte_len: 15 };
-  const txU = await reader.text({ spans: [sp], as_of: "2024-05-01", ...any });
+  const sp = { byte_start: 0, byte_len: 15 };
+  const txU = await live.text(vAmend, sp);
   assert.equal(txU.context.assertion_cutoff, null);
   assert.equal(txU.spans[0]!.text, tAmend.slice(0, 15));
-  const txB = await reader.text({ spans: [sp, { ...sp, version_id: vOrig }], as_of: "2024-05-01", assertion_cutoff: A, ...any });
+  const txB = await bounded.text(vAmend, sp);
   assert.equal(txB.context.assertion_cutoff, A);
   assert.equal(txB.spans[0], null, "the amendment is not asserted by the cutoff");
-  assert.equal(txB.spans[1]!.text, tOrig.slice(0, 15));
+  assert.equal((await bounded.text(vOrig, sp)).spans[0]!.text, tOrig.slice(0, 15));
 
-  const trq = { node: S, direction: "in" as const, edge_kinds: [cfg.negSrc.edge], as_of: "2024-05-01", ...any };
-  const trU = await reader.traverse(trq);
+  const trq = { direction: "in" as const, kinds: [cfg.negSrc.edge] };
+  const trU = await live.traverse(S, trq);
   assert.equal(trU.context.assertion_cutoff, null);
   assert.deepEqual(trU.entries.map((e) => e.edge_id), [eNeg]);
   const st0 = trU.entries[0]!.state;
   assert.deepEqual([st0.valid_from, st0.valid_to, st0.asserted_at, st0.end_asserted_at], ["2024-03-01", null, "2024-09-01", null]);
-  const trB = await reader.traverse({ ...trq, assertion_cutoff: A });
+  const trB = await bounded.traverse(S, trq);
   assert.equal(trB.context.assertion_cutoff, A);
   assert.deepEqual(trB.entries, []);
 
-  await db.withBatch({ producer: "alice" }, (b) => {
-    b.addStateChanges({ target: { type: "edge", id: eNeg }, set: { valid_to: "2024-10-01", end_asserted_at: "2025-02-01" } });
-  }, POLL);
-  const trq2 = { ...trq, as_of: "2024-12-01" };
-  assert.deepEqual((await reader.traverse(trq2)).entries, []);
-  const trEnd = await reader.traverse({ ...trq2, assertion_cutoff: "2025-01-15" });
+  await db.update_edge_state(eNeg, { valid_to: "2024-10-01", end_asserted_at: "2025-02-01" });
+  const later = reader.at({ as_of: "2024-12-01", ...any });
+  assert.deepEqual((await later.traverse(S, trq)).entries, []);
+  const trEnd = await later.at({ assertion_cutoff: "2025-01-15" }).traverse(S, trq);
   assert.deepEqual(trEnd.entries.map((e) => [e.edge_id, e.state.valid_to, e.state.end_asserted_at]), [[eNeg, "2024-10-01", "2025-02-01"]]);
 
-  const noNote = await db.openBatch({ producer: "alice" });
-  noNote.addStateChanges({ target: { type: "version", id: vRep }, set: { valid_to: "2023-01-01" } });
-  const rj = await noNote.commit({ ...POLL, throwOnReject: false });
-  assert.equal(rj.state, "rejected");
-  assert.equal(rj.error?.code, "invariant_violation");
-  assert.ok(rj.error?.details?.some((d) => d.rule === "K13"), jsonText(rj.error));
-  const corr = await db.withBatch({ producer: "alice" }, (b) => {
-    b.addCorrection({ type: "version", id: vRep }, { valid_to: "2023-01-01" }, "valid_to entered open by the extractor");
-  }, POLL);
-  assert.equal(corr.state, "committed");
-  const rows = await db.changes({ from_tx: b2.tx!, limit: 1000 });
-  assert.ok(rows.changes.some((c) => c.op === "correct" && c.entity === "version" && c.id === vRep), "logged as correct");
-  const hr = await reader.lookup({ uris: [R], history: true, ...any });
-  assert.deepEqual(hr.results[0]!.versions.map((v) => [v.version_id, v.valid_to]), [[vRep, "2023-01-01"], [vVoid, null]]);
+  const noNote = await db.batch({ producer: "alice" });
+  const raw = new ChangeSet({ producer: "alice" });
+  raw.add("state_changes", { target: { type: "version", id: vRep }, set: { valid_to: "2023-01-01" } });
+  noNote.add_changeset(raw);
+  const rj = await noNote.commit(POLL).catch((e: unknown) => e);
+  assert.ok(rj instanceof NormaBatchRejectedError, String(rj));
+  assert.equal(rj.batch.state, "rejected");
+  assert.equal(rj.code, "invariant_violation");
+  assert.ok(rj.details.some((d) => d.rule === "K13"), jsonText(rj.details));
+  await assert.rejects(
+    db.update_version_state(vRep, { valid_to: "2023-01-01", correction: "" }),
+    (e: unknown) => e instanceof NormaError && e.rule === "K13" && e.status === null,
+  );
+  const corr = await db.update_version_state(vRep, { valid_to: "2023-01-01", correction: "valid_to entered open by the extractor" });
+  assert.ok(corr.tx > b2.tx!);
+  const rows = await db.changes({ from_tx: b2.tx!, limit: 1000 }).collect_all();
+  assert.ok(rows.some((c) => c.op === "correct" && c.entity === "version" && c.id === vRep), "logged as correct");
+  const hr = await reader.get(R, { history: true, ...any });
+  assert.deepEqual(hr!.versions.map((v) => [v.version_id, v.valid_to]), [[vRep, "2023-01-01"], [vVoid, null]]);
 
-  const ended = await db.withBatch({ producer: "alice" }, (b) => {
-    b.addEdges({
-      ref: "old", kind: cfg.negSrc.edge, src: cfg.negSrc.uri, dst: R, source: src, severity: 100,
+  const ended = await commitBatch(db, { producer: "alice" }, (cs) => {
+    cs.edge(cfg.negSrc.edge, cfg.negSrc.uri, R, {
+      ref: "old", source: src, severity: 100,
       evidence: { version: { id: vid["neg"]! }, byte_start: 0, byte_len: 20 },
-      state: { valid_from: "2019-01-01", valid_to: "2020-01-01", asserted_at: "2019-01-01", end_asserted_at: "2019-12-15", tier: "machine" },
+      valid_from: "2019-01-01", valid_to: "2020-01-01", asserted_at: "2019-01-01", end_asserted_at: "2019-12-15", tier: "machine",
     });
-  }, POLL);
+  });
   const eOld = ended.assigned!.edges["old"]!;
-  const trOldQ = { node: R, direction: "in" as const, edge_kinds: [cfg.negSrc.edge], ...any };
-  const trOld = await reader.traverse({ ...trOldQ, as_of: "2019-06-01" });
+  const old = reader.at(any);
+  const trOld = await old.traverse(R, { ...trq, as_of: "2019-06-01" });
   assert.deepEqual(trOld.entries.map((e) => [e.edge_id, e.state.valid_to, e.state.asserted_at, e.state.end_asserted_at]),
     [[eOld, "2020-01-01", "2019-01-01", "2019-12-15"]]);
-  assert.deepEqual((await reader.traverse({ ...trOldQ, as_of: "2020-06-01" })).entries, []);
-  const trOldB = await reader.traverse({ ...trOldQ, as_of: "2020-06-01", assertion_cutoff: "2019-06-01" });
+  assert.deepEqual((await old.traverse(R, { ...trq, as_of: "2020-06-01" })).entries, []);
+  const trOldB = await old.traverse(R, { ...trq, as_of: "2020-06-01", assertion_cutoff: "2019-06-01" });
   assert.deepEqual(trOldB.entries.map((e) => e.edge_id), [eOld], "an end asserted after the cutoff is ignored");
-  assert.deepEqual((await reader.traverse({ ...trOldQ, as_of: "2019-06-01", assertion_cutoff: "2018-06-01" })).entries, []);
+  assert.deepEqual((await old.traverse(R, { ...trq, as_of: "2019-06-01", assertion_cutoff: "2018-06-01" })).entries, []);
 
-  assert.equal((await db.verify()).passed, true);
+  assert.equal((await db.admin.verify()).passed, true);
 }
 
 
@@ -468,17 +479,17 @@ describe("live normad", () => {
   liveTest("legal pack end to end", async () => {
     const admin = server.client("admin");
     const reader = server.client("reader").database("law");
-    assert.equal((await admin.healthz()).ok, true);
-    assert.equal((await admin.readyz()).ok, true);
+    assert.equal((await admin.health()).ok, true);
+    assert.equal((await admin.ready()).ok, true);
 
-    const created = await admin.createDatabase({ name: "law", pack_toml: LEGAL_PACK });
+    const created = await admin.create_database({ name: "law", pack_toml: LEGAL_PACK });
     assert.equal(created["name"], "law");
     assert.equal((created["pack"] as { id: string }).id, "legal");
     const db = admin.database("law");
-    const head = await db.head();
-    assert.equal(typeof head.tx, "bigint");
-    assert.ok(head.tx >= 1n);
-    assert.equal(head.pack?.id, "legal");
+    const head = await db.snapshot();
+    assert.equal(typeof head.context.tx, "bigint");
+    assert.ok(BigInt(head.context.tx!) >= 1n);
+    assert.equal((await db.admin.info()).pack.id, "legal");
 
     const S1 = "/us/ny/lab/s201";
     const S2 = "/us/ny/lab/s202";
@@ -497,54 +508,39 @@ describe("live normad", () => {
     const dim = 1024;
     const vecMain = unitVector(201, dim);
     const m = { valid_from: "2000-01-01", tier: "machine" };
-    const src = (uri: string) => ({ uri, producer: "alice", producer_version: "3.1" });
+    const j10 = { valid_from: "2010-05-01", tier: "machine" };
+    const j20 = { valid_from: "2020-03-01", asserted_at: "2020-03-01", tier: "machine" };
 
-    const st = await db.withBatch(
-      { producer: "alice", producer_version: "3.1", note: "seed" },
-      (b) => {
-        b.addNodes([
-          { uri: S1, kind: "statute_section", scope: "us/ny", attrs: { instrument: "lab" } },
-          { uri: S2, kind: "statute_section", scope: "us/ny" },
-          { uri: S3, kind: "statute_section", scope: "us/ny" },
-          { uri: TERM, kind: "defined_term", scope: "us/ny" },
-          { uri: J0, kind: "judgment", scope: "us/ny", attrs: { decision_date: "2010-05-01" } },
-          { uri: J1, kind: "judgment", scope: "us/ny", attrs: { decision_date: "2020-03-01" } },
-          { uri: H1, kind: "holding", scope: "us/ny" },
-        ]);
-        const versions: Array<[string, string, string, Record<string, unknown>]> = [
-          ["main", S1, tMain, { title: "Wage statements", state: m }],
-          ["def", S2, tDef, { state: m }],
-          ["exc", S3, tExc, { state: m }],
-          ["j0", J0, tJ0, { state: { valid_from: "2010-05-01", tier: "machine" } }],
-          ["h1", H1, tH1, { evidence: [span("j0", 0, 12)], state: { valid_from: "2010-05-01", tier: "machine" } }],
-          ["j1", J1, tJ1, { state: { valid_from: "2020-03-01", tier: "machine" } }],
-        ];
-        versions.forEach(([ref, node, text, extra], i) => {
-          b.addVersion({ ref, node, variant: "en", text, source: src(`https://example.org${node}`), state: m, ...extra });
-          b.addPassages({
-            version: { ref },
-            seq: 0,
-            byte_start: 0,
-            byte_len: bytes(text),
-            vectors: { default: ref === "main" ? vecMain : unitVector(1000 + i, dim) },
-          });
+    const st = await commitBatch(db, { producer: "alice", producer_version: "3.1", note: "seed" }, (cs) => {
+      cs.node(S1, { kind: "statute_section", scope: "us/ny", attrs: { instrument: "lab" } });
+      cs.node(S2, { kind: "statute_section", scope: "us/ny" });
+      cs.node(S3, { kind: "statute_section", scope: "us/ny" });
+      cs.node(TERM, { kind: "defined_term", scope: "us/ny" });
+      cs.node(J0, { kind: "judgment", scope: "us/ny", attrs: { decision_date: "2010-05-01" } });
+      cs.node(J1, { kind: "judgment", scope: "us/ny", attrs: { decision_date: "2020-03-01" } });
+      cs.node(H1, { kind: "holding", scope: "us/ny" });
+      const versions: Array<[string, string, string, Record<string, unknown>]> = [
+        ["main", S1, tMain, { title: "Wage statements", ...m }],
+        ["def", S2, tDef, m],
+        ["exc", S3, tExc, m],
+        ["j0", J0, tJ0, { valid_from: "2010-05-01" }],
+        ["h1", H1, tH1, { evidence: [span("j0", 0, 12)], valid_from: "2010-05-01" }],
+        ["j1", J1, tJ1, { valid_from: "2020-03-01" }],
+      ];
+      versions.forEach(([ref, node, text, extra], i) => {
+        cs.version(node, {
+          ref, variant: "en", text, source: `https://example.org${node}`, ...m, ...extra,
+          passages: [{ vectors: { default: ref === "main" ? vecMain : unitVector(1000 + i, dim) } }],
         });
-        const e = src("https://example.org/edges");
-        b.addEdges([
-          { ref: "uses", kind: "uses_term", src: S1, dst: TERM, source: e, state: m },
-          { ref: "defby", kind: "defined_by", src: TERM, dst: S2, source: e, state: m,
-            evidence: span("def", at, 10), target_span: span("def", at, 40) },
-          { ref: "exc_to", kind: "exception_to", src: S3, dst: S1, source: e, state: m, evidence: span("exc", 0, 12) },
-          { ref: "dec", kind: "decided_in", src: H1, dst: J0, source: e, evidence: span("h1", 0, 15),
-            state: { valid_from: "2010-05-01", tier: "machine" } },
-          { ref: "ovr", kind: "overrules", src: J1, dst: H1, source: e, severity: 255, evidence: span("j1", 0, 40),
-            state: { valid_from: "2020-03-01", asserted_at: "2020-03-01", tier: "machine" } },
-          { ref: "inv", kind: "invalidates", src: J1, dst: S1, source: e, severity: 200, evidence: span("j1", 0, 73),
-            state: { valid_from: "2020-03-01", asserted_at: "2020-03-01", tier: "machine" } },
-        ]);
-      },
-      POLL,
-    );
+      });
+      const e = "https://example.org/edges";
+      cs.edge("uses_term", S1, TERM, { ref: "uses", source: e, ...m });
+      cs.edge("defined_by", TERM, S2, { ref: "defby", source: e, ...m, evidence: span("def", at, 10), target_span: span("def", at, 40) });
+      cs.edge("exception_to", S3, S1, { ref: "exc_to", source: e, ...m, evidence: span("exc", 0, 12) });
+      cs.edge("decided_in", H1, J0, { ref: "dec", source: e, evidence: span("h1", 0, 15), ...j10 });
+      cs.edge("overrules", J1, H1, { ref: "ovr", source: e, severity: 255, evidence: span("j1", 0, 40), ...j20 });
+      cs.edge("invalidates", J1, S1, { ref: "inv", source: e, severity: 200, evidence: span("j1", 0, 73), ...j20 });
+    });
     assert.equal(st.state, "committed");
     assert.equal(typeof st.tx, "bigint");
     const txSeed = st.tx!;
@@ -555,27 +551,27 @@ describe("live normad", () => {
     for (const r of ["uses", "defby", "exc_to", "dec", "ovr", "inv"]) assert.equal(typeof eid[r], "bigint", r);
 
     const target = { type: "version" as const, id: vidMain };
-    const own = await db.reviews({ reviews: [{ target, verdict: "approve" }], apply: true });
+    const own = await db.review(target, { verdict: "approve", apply: true });
     assert.equal(own.targets[0]!.verified, false);
     assert.equal(own.targets[0]!.remaining_approvals, 2);
     assert.equal(typeof own.tx, "bigint");
     const bob = server.client("bob").database("law");
-    let out = await bob.reviews({ reviews: [{ target, verdict: "approve", tier: "reviewed", note: "gazette" }], apply: true });
+    let out = await bob.review(target, { verdict: "approve", tier: "reviewed", note: "gazette", apply: true });
     assert.equal(out.targets[0]!.remaining_approvals, 1);
     assert.equal(out.targets[0]!.target_id, vidMain);
-    out = await bob.reviews({ reviews: [{ target, verdict: "approve" }], apply: true });
+    out = await bob.review(target, { verdict: "approve", apply: true });
     assert.equal(out.targets[0]!.verified, false, "the same reviewer twice is not two approvals");
-    out = await server.client("carol").database("law").reviews({ reviews: [{ target, verdict: "approve", tier: "reviewed" }], apply: true });
+    out = await server.client("carol").database("law").review(target, { verdict: "approve", tier: "reviewed", apply: true });
     assert.equal(out.targets[0]!.verified, true);
-    await rejects(reader.reviews({ reviews: [{ target, verdict: "approve" }] }), 403, "forbidden");
+    await rejects(reader.review(target, { verdict: "approve" }), 403, "forbidden");
 
-    const q: QueryRequest = {
-      query: { text: "written wage statement", vectors: { default: blend(vecMain, unitVector(7, dim), 0.2) } },
-      as_of: AS_OF,
-      lifecycle: [...ANY_LIFE],
+    const view = reader.at({ as_of: AS_OF, lifecycle: [...ANY_LIFE] });
+    const q: QueryOptions = {
+      text: "written wage statement",
+      vectors: { default: blend(vecMain, unitVector(7, dim), 0.2) },
       filter: { nodes: [S1] },
     };
-    const pack = await reader.query(q);
+    const pack = await view.query(q);
     assert.equal(pack.normadb, "0.1");
     assert.deepEqual(pack.items.map((i) => i.node.uri), [S1]);
     const item = pack.items[0]!;
@@ -610,118 +606,141 @@ describe("live normad", () => {
     assert.equal(item.version.asserted_at, null);
     assert.deepEqual([item.version.effective_from, item.version.effective_to], ["2000-01-01", null]);
     assert.ok(item.scores.final < item.scores.base);
-    assert.equal((pack as unknown as Record<string, unknown>)["explain"], undefined);
+    assert.equal(pack.explain, null);
+    assert.equal(pack.needs_verification, true);
+    assert.equal(pack.has_warnings, true);
+    assert.ok(pack.contains(S1, vidMain));
+    assert.ok(pack.contains(S2), "attached entries count");
+    const ctx = pack.format_context();
+    assert.ok(ctx.startsWith(`NormaDB evidence | tx ${pack.context.tx} |`), ctx);
+    assert.ok(ctx.includes(tMain) && ctx.includes("[A1]"), ctx);
 
-    const ex = await reader.queryWithExplain({ ...q, explain: true });
+    const ex = await view.query({ ...q, explain: true });
     assert.ok(ex.explain, "explain report");
-    assert.equal(ex.pack.result_sha256, pack.result_sha256, "explain is outside result_sha256");
-    assert.equal((ex.pack as unknown as Record<string, unknown>)["explain"], undefined);
+    assert.equal(ex.result_sha256, pack.result_sha256, "explain is outside result_sha256");
+    assert.equal(Object.keys(ex).includes("explain"), false, "explain is not a pack field");
 
-    const early = await reader.query({ ...q, as_of: "2015-01-01" });
+    const early = await view.query({ ...q, as_of: "2015-01-01" });
     assert.deepEqual(early.items[0]!.treatment, []);
 
-    const record = db.auditRecord(pack);
+    const record = pack.audit_record();
     const roundTripped = JSON.parse(JSON.stringify(record, (_k, v) => (typeof v === "bigint" ? Number(v) : v)));
     const replay = await reader.replay(roundTripped);
     assert.equal(replay.match, true);
     assert.equal(replay.pack.result_sha256, pack.result_sha256);
     assert.equal(replay.pack.request_sha256, pack.request_sha256);
     assert.equal(replay.pack.replay.level, "exact");
-    assert.equal((replay.pack as unknown as Record<string, unknown>)["match"], undefined, "match is not part of the pack");
+    assert.equal(Object.keys(replay.pack).includes("match"), false, "match is not part of the pack");
     const replay2 = await db.replay(record);
     assert.equal(replay2.match, true);
     const mismatch = await reader.replay({ ...record, expect_result_sha256: "00".repeat(32) });
     assert.equal(mismatch.match, false);
     await rejects(reader.replay({ ...record, labels: ["group:secret"] }), 403, "forbidden");
 
-    const lk = await reader.lookup({ uris: [S1, "/us/ny/lab/none"], as_of: AS_OF, history: true, include_text: true, lifecycle: [...ANY_LIFE] });
+    const lk = await view.lookup([S1, "/us/ny/lab/none"], { history: true, include_text: true });
     assert.equal(lk.results[1], null);
     assert.equal(lk.results[0]!.node.uri, S1);
     assert.equal(lk.results[0]!.versions[0]!.version_id, vidMain);
     assert.equal(lk.results[0]!.versions[0]!.text, tMain);
-    const tx = await reader.text({ spans: [{ version_id: vidMain, byte_start: 3, byte_len: 8 }], as_of: AS_OF, lifecycle: [...ANY_LIFE] });
+    assert.equal(await view.get("/us/ny/lab/none"), null);
+    const tx = await view.text(vidMain, { byte_start: 3, byte_len: 8 });
     assert.equal(tx.spans[0]!.text, "employee");
-    const tr = await reader.traverse({ node: S1, direction: "in", edge_kinds: ["exception_to", "invalidates"], as_of: AS_OF, lifecycle: [...ANY_LIFE], limit: 10 });
+    const tr = await view.traverse(S1, { direction: "in", kinds: ["exception_to", "invalidates"], limit: 10 });
     assert.deepEqual(tr.entries.map((e) => e.kind).sort(), ["exception_to", "invalidates"]);
     assert.ok(tr.entries.every((e) => typeof e.edge_id === "bigint"));
-    const all: string[] = [];
-    for await (const e of reader.traverseAll({ node: S1, direction: "out", as_of: AS_OF, lifecycle: [...ANY_LIFE], limit: 1 })) all.push(e.kind);
-    assert.deepEqual(all, ["uses_term"]);
+    const first = await view.traverse(S1, { direction: "out", limit: 1 });
+    assert.deepEqual(first.entries.map((e) => e.kind), ["uses_term"]);
+    if (first.next_cursor) {
+      const next = await view.traverse(S1, { direction: "out", limit: 1, cursor: first.next_cursor });
+      assert.deepEqual(next.entries, []);
+    }
 
-    const ch = await reader.changes({ from_tx: 0, limit: 1000 });
-    assert.ok(ch.changes.some((c) => c.op === "add" && c.entity === "version" && c.id === vidMain));
-    assert.ok(ch.changes.some((c) => c.op === "review"));
-    assert.equal(typeof ch.next_from_tx, "bigint");
-    assert.equal(ch.next_from_tx, ch.head_tx);
-    const auditRows = await db.changes({ from_tx: 0, limit: 1000 });
-    assert.ok(auditRows.changes.length >= ch.changes.length);
-    assert.deepEqual((await reader.changes({ from_tx: ch.next_from_tx! })).changes, []);
+    const ch = await reader.changes({ from_tx: 0, limit: 1000 }).collect_all();
+    assert.ok(ch.some((c) => c.op === "add" && c.entity === "version" && c.id === vidMain));
+    assert.ok(ch.some((c) => c.op === "review"));
+    const paged = await reader.changes({ from_tx: 0, limit: 2 }).collect_all();
+    assert.deepEqual(paged.map((c) => [c.tx, c.op, c.id]), ch.map((c) => [c.tx, c.op, c.id]), "auto-paging sees every row");
+    const auditRows = await db.changes({ from_tx: 0, limit: 1000 }).collect_all();
+    assert.ok(auditRows.length >= ch.length);
+    const headTx = (await reader.snapshot()).context.tx!;
+    assert.deepEqual(await reader.changes({ from_tx: headTx }).collect_all(), []);
+    const upToSeed = await db.at({ tx: txSeed }).changes({ from_tx: 0 }).collect_all();
+    assert.ok(upToSeed.length > 0 && upToSeed.every((c) => c.tx <= txSeed), "a pinned view stops at its tx");
 
-    const pin = await db.createPin({ pin_id: "audit-2026-q4", tx: txSeed, reason: "regulatory audit", expires_at: null });
+    const pin = await db.pin({ pin_id: "audit-2026-q4", tx: txSeed, reason: "regulatory audit", expires_at: null });
     assert.equal(pin.pin_id, "audit-2026-q4");
     assert.equal(pin.tx, txSeed);
-    assert.ok((await db.listPins()).some((p) => p.pin_id === "audit-2026-q4"));
-    const view = await db.view(txSeed);
-    const vfiles = (view["tables"] as Record<string, Array<{ path: string }>>)["versions"]!;
-    assert.ok(vfiles.length > 0 && vfiles.every((f) => f.path.endsWith(".parquet")));
-    const manifest = await db.manifest(txSeed);
+    assert.ok((await db.admin.pins()).some((p) => p.pin_id === "audit-2026-q4"));
+    assert.ok(pin.tables().includes("versions"));
+    const vfiles = pin.parquet_files("versions");
+    assert.ok(vfiles.length > 0 && vfiles.every((f) => f.endsWith(".parquet")));
+    assert.ok(pin.parquet_files("versions", "s3://bucket/root/").every((f) => f.startsWith("s3://bucket/root/") && !f.includes("root//")));
+    const manifest = await db.admin.manifest(txSeed);
     assert.equal(manifest.tx, txSeed);
-    await db.deletePin("audit-2026-q4");
-    assert.ok(!(await db.listPins()).some((p) => p.pin_id === "audit-2026-q4"));
-    await rejects(reader.view(txSeed), 403);
-    await rejects(reader.manifest(txSeed), 403);
-    await rejects(reader.listPins(), 403);
+    await pin.release();
+    await pin.release();
+    assert.ok(!(await db.admin.pins()).some((p) => p.pin_id === "audit-2026-q4"));
+    const headPin = await db.pin({ reason: "export" });
+    assert.ok(headPin.pin_id.startsWith("sdk-"));
+    assert.equal(headPin.tx, BigInt(headTx));
+    await headPin.release();
+    await rejects(reader.admin.view(txSeed), 403);
+    await rejects(reader.admin.manifest(txSeed), 403);
+    await rejects(reader.admin.pins(), 403);
+    await rejects(reader.pin({ reason: "nope" }), 403);
 
     const S4 = "/us/ny/lab/s204";
     const t4 = "Holiday pay accrues monthly for seasonal workers.";
-    const fill4 = (b: BatchClient) => {
-      b.addNodes({ uri: S4, kind: "statute_section", scope: "us/ny" });
-      const v = b.addVersion({ node: S4, variant: "en", text: t4, source: src("https://example.org/204"), state: m });
-      b.addPassages({ version: v, seq: 0, byte_start: 0, byte_len: bytes(t4), vectors: { default: unitVector(204, dim) } });
-      return v;
+    const fill4 = (cs: ChangeSet): VersionRef => {
+      cs.node(S4, { kind: "statute_section", scope: "us/ny" });
+      return cs.version(S4, { variant: "en", text: t4, source: "https://example.org/204", ...m,
+        passages: [{ vectors: { default: unitVector(204, dim) } }] });
     };
-    const ob = await db.openBatch({ producer: "overlay-test" });
-    fill4(ob);
+    const ob = await db.batch({ producer: "overlay-test" });
+    const ocs = new ChangeSet({ producer: "overlay-test" });
+    fill4(ocs);
+    ob.add_changeset(ocs);
     const built = await ob.build(POLL);
     assert.equal(built.state, "open");
     assert.equal(built["overlay_ready"], true);
-    const op = await reader.query({ query: { text: "holiday seasonal" }, as_of: AS_OF, lifecycle: [...ANY_LIFE], overlay: ob.batchId });
+    const op = await reader.with_overlay(ob.batch_id).query("holiday seasonal", { as_of: AS_OF, lifecycle: [...ANY_LIFE] });
     assert.equal(op.replay.level, "overlay");
-    assert.equal(op.context.overlay, ob.batchId);
+    assert.equal(op.context.overlay, ob.batch_id);
     assert.equal(op.items[0]!.node.uri, S4);
-    await rejects(reader.replay(db.auditRecord(op)), 400, "invalid_request");
+    await rejects(reader.replay(op.audit_record()), 400, "invalid_request");
     await ob.discard();
 
-    const settings = await db.updateSettings({ hidden_context: "flag", compaction: { fanout: 4 } });
+    const settings = await db.admin.update_settings({ hidden_context: "flag", compaction: { fanout: 4 } });
     assert.equal((settings["settings"] as Record<string, unknown>)["hidden_context"], "flag");
-    const up = await db.updatePack(LEGAL_PACK.replace('version = "1.0.0"', 'version = "1.0.1"'));
+    assert.equal((await db.admin.settings())["hidden_context"], "flag");
+    const up = await db.admin.update_pack(LEGAL_PACK.replace('version = "1.0.0"', 'version = "1.0.1"'));
     assert.equal((up["pack"] as { version: string }).version, "1.0.1");
-    let v4ref = "";
-    const b2 = await db.withBatch({ producer: "statute-extractor" }, (b) => {
-      v4ref = fill4(b).ref;
-    }, POLL);
-    const vid4 = b2.assigned!.versions[v4ref]!;
-    const comp = await db.compact({ all: true });
+    let v4ref: VersionRef = { ref: "" };
+    const b2 = await commitBatch(db, { producer: "statute-extractor" }, (cs) => {
+      v4ref = fill4(cs);
+    });
+    const vid4 = b2.assigned!.versions[v4ref.ref]!;
+    const comp = await db.admin.compact({ all: true });
     assert.equal(comp["compacted"], true);
     assert.ok((comp["removed_segments"] as unknown[]).length >= 2);
-    const rep = await db.verify();
-    assert.equal(rep.passed, true, JSON.stringify(rep, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
+    const rep = await db.admin.verify();
+    assert.equal(rep.passed, true, jsonText(rep));
     assert.equal(rep.checks.length, 5);
     assert.equal((await reader.replay(record)).match, true, "replay still exact after compaction");
 
-    const rb = await db.rollback({ batch_ids: [b2.batch_id], purge: false, reason: "bad extraction" });
+    const rb = await db.admin.rollback([b2.batch_id], { purge: false, reason: "bad extraction" });
     assert.equal(typeof rb.tx, "bigint");
-    const er = await db.erase({ targets: [{ type: "version", id: vid4 }], reason: "gdpr request", immediate: false });
+    const er = await db.erase({ type: "version", id: vid4 }, { reason: "gdpr request", immediate: false });
     assert.ok(er.tx! > rb.tx!);
-    await rejects(reader.erase({ targets: [{ type: "version", id: vidMain }], reason: "nope" }), 403);
-    assert.equal((await db.verify(["chain", "files"])).passed, true);
+    await rejects(reader.erase({ type: "version", id: vidMain }, { reason: "nope" }), 403);
+    assert.equal((await db.admin.verify(["chain", "files"])).passed, true);
   });
 
   liveTest("clinical pack end to end", async () => {
     const admin = server.client("admin");
-    await admin.createDatabase({ name: "clinic", pack_toml: CLINICAL_PACK });
+    await admin.create_database({ name: "clinic", pack_toml: CLINICAL_PACK });
     const db = admin.database("clinic");
-    assert.equal((await db.head()).pack?.id, "clinical");
+    assert.equal((await db.admin.info()).pack.id, "clinical");
     const DOSING = "/label/warfarin/dosing";
     const BOXED = "/label/warfarin/boxed";
     const WARF = "/substance/warfarin";
@@ -739,53 +758,44 @@ describe("live normad", () => {
     const late = { valid_from: "2023-05-01", tier: "machine" };
     const source = { uri: "https://example.org/label", producer: "label-extractor" };
 
-    const st = await db.withBatch({ producer: "label-extractor", producer_version: "2.0" }, (b) => {
-      b.addNodes([
-        { uri: DOSING, kind: "label_section", scope: "us" },
-        { uri: BOXED, kind: "label_section", scope: "us" },
-        { uri: WARF, kind: "substance", scope: "us", attrs: { inn: "warfarin" } },
-        { uri: CI, kind: "contraindication", scope: "us" },
-        { uri: TRIAL, kind: "trial_result", scope: "us", attrs: { registry_id: "NCT000001" } },
-        { uri: COMM, kind: "safety_communication", scope: "us" },
-      ]);
+    const st = await commitBatch(db, { producer: "label-extractor", producer_version: "2.0" }, (cs) => {
+      cs.node(DOSING, { kind: "label_section", scope: "us" });
+      cs.node(BOXED, { kind: "label_section", scope: "us" });
+      cs.node(WARF, { kind: "substance", scope: "us", attrs: { inn: "warfarin" } });
+      cs.node(CI, { kind: "contraindication", scope: "us" });
+      cs.node(TRIAL, { kind: "trial_result", scope: "us", attrs: { registry_id: "NCT000001" } });
+      cs.node(COMM, { kind: "safety_communication", scope: "us" });
       const rows: Array<[string, string, string, Record<string, unknown>]> = [
         ["dose", DOSING, tDose, {}],
         ["boxed", BOXED, tBoxed, {}],
         ["ci", CI, tCi, { evidence: [span("boxed", 0, 22)] }],
         ["trial", TRIAL, tTrial, { evidence: [span("boxed", 0, 9)] }],
-        ["comm", COMM, tComm, { state: late }],
+        ["comm", COMM, tComm, late],
       ];
       rows.forEach(([ref, node, text, extra], i) => {
-        b.addVersion({ ref, node, variant: "en", text, source, state: m, ...extra });
-        b.addPassages({ version: { ref }, seq: 0, byte_start: 0, byte_len: bytes(text),
-          vectors: { default: ref === "dose" ? vecDose : unitVector(500 + i, dim) } });
+        cs.version(node, { ref, variant: "en", text, source, ...m, ...extra,
+          passages: [{ vectors: { default: ref === "dose" ? vecDose : unitVector(500 + i, dim) } }] });
       });
-      b.addEdges([
-        { ref: "d_about", kind: "about_substance", src: DOSING, dst: WARF, source, state: m },
-        { ref: "b_about", kind: "about_substance", src: BOXED, dst: WARF, source, state: m },
-        { ref: "bw", kind: "boxed_warning_for", src: BOXED, dst: WARF, source, state: m, evidence: span("boxed", 0, 22) },
-        { ref: "ci_about", kind: "about_substance", src: CI, dst: WARF, source, state: m },
-        { ref: "ci_with", kind: "contraindicated_with", src: CI, dst: WARF, source, state: m, evidence: span("ci", 0, 30) },
-        { ref: "ci_sup", kind: "supported_by", src: CI, dst: TRIAL, source, state: m, evidence: span("ci", 0, 8) },
-        { ref: "wd", kind: "withdraws", src: COMM, dst: DOSING, source, state: late, severity: 200, evidence: span("comm", 0, 26) },
-      ]);
-    }, POLL);
+      cs.edge("about_substance", DOSING, WARF, { ref: "d_about", source, ...m });
+      cs.edge("about_substance", BOXED, WARF, { ref: "b_about", source, ...m });
+      cs.edge("boxed_warning_for", BOXED, WARF, { ref: "bw", source, ...m, evidence: span("boxed", 0, 22) });
+      cs.edge("about_substance", CI, WARF, { ref: "ci_about", source, ...m });
+      cs.edge("contraindicated_with", CI, WARF, { ref: "ci_with", source, ...m, evidence: span("ci", 0, 30) });
+      cs.edge("supported_by", CI, TRIAL, { ref: "ci_sup", source, ...m, evidence: span("ci", 0, 8) });
+      cs.edge("withdraws", COMM, DOSING, { ref: "wd", source, ...late, severity: 200, evidence: span("comm", 0, 26) });
+    });
     assert.equal(st.state, "committed");
     const eid = st.assigned!.edges;
 
     for (const who of ["bob", "carol"] as const) {
-      const out = await server.client(who).database("clinic").reviews({
-        reviews: [{ target: { type: "edge", id: eid["bw"]! }, verdict: "approve" }],
-        apply: true,
-      });
+      const out = await server.client(who).database("clinic").review({ type: "edge", id: eid["bw"]! }, { verdict: "approve", apply: true });
       assert.equal(out.targets[0]!.verified, who === "carol");
     }
 
-    const reader = server.client("reader").database("clinic");
-    const q: QueryRequest = {
-      query: { text: "warfarin dosing INR", vectors: { default: blend(vecDose, unitVector(9, dim), 0.2) } },
-      as_of: AS_OF,
-      lifecycle: [...ANY_LIFE],
+    const reader = server.client("reader").database("clinic").at({ as_of: AS_OF, lifecycle: [...ANY_LIFE] });
+    const q: QueryOptions = {
+      text: "warfarin dosing INR",
+      vectors: { default: blend(vecDose, unitVector(9, dim), 0.2) },
       filter: { nodes: [DOSING] },
     };
     const pack = await reader.query(q);
@@ -805,12 +815,12 @@ describe("live normad", () => {
     assert.equal(it.treatment[0]!.edge_id, eid["wd"]);
     assert.equal(it.treatment[0]!.excerpt?.text, tComm.slice(0, 26));
 
-    const replay = await reader.replay(db.auditRecord(pack));
+    const replay = await reader.replay(pack.audit_record());
     assert.equal(replay.match, true);
     assert.equal(replay.pack.result_sha256, pack.result_sha256);
     const early = await reader.query({ ...q, as_of: "2022-01-01" });
     assert.deepEqual(early.items[0]!.treatment, []);
-    assert.equal((await db.verify()).passed, true);
+    assert.equal((await db.admin.verify()).passed, true);
   });
 
   liveTest("legal pack tritemporal: amendment, void repeal, corrections, undated rows", async () => {
@@ -835,144 +845,143 @@ describe("live normad", () => {
     });
   });
 
-  liveTest("errors carry status and code", async () => {
-    await rejects(server.client("admin").database("missing-db").head(), 404, "not_found");
-    await rejects(server.client("reader").createDatabase({ name: "nope", pack_toml: LEGAL_PACK }), 403, "forbidden");
-    await rejects(new NormaClient({ baseUrl: server.url, token: "bad" }).database("x").head(), 401, "unauthenticated");
-    await server.client("admin").createDatabase({ name: "errs", pack_toml: LEGAL_PACK });
-    const db: DatabaseClient = server.client("admin").database("errs");
-    await rejects(db.compact({ segment_ids: ["zz"] }), 400, "invalid_request");
+  liveTest("errors carry status, code and request ID", async () => {
+    const missing = await rejects(server.client("admin").database("missing-db").snapshot(), 404, "not_found");
+    assert.ok(missing.request_id, "request ID from the response");
+    await rejects(server.client("reader").create_database({ name: "nope", pack_toml: LEGAL_PACK }), 403, "forbidden");
+    await rejects(new NormaClient({ base_url: server.url, token: "bad" }).database("x").snapshot(), 401, "unauthenticated");
+    await server.client("admin").create_database({ name: "errs", pack_toml: LEGAL_PACK });
+    const db = server.client("admin").database("errs");
+    await rejects(db.admin.compact({ segment_ids: ["zz"] }), 400, "invalid_request");
+    const raw = await db.with_raw_response.lookup(["/none"]);
+    assert.equal(raw.data.results[0], null);
+    assert.ok(raw.request_id);
+    assert.equal(typeof raw.tx, "bigint");
   });
 
   liveTest("system of record: interactive writes, drafts, sync, lifecycle", async () => {
     const admin = server.client("admin");
-    const created = await admin.createDatabase({ name: "sor", pack_toml: LEGAL_PACK, start_committer: true });
+    const created = await admin.create_database({ name: "sor", pack_toml: LEGAL_PACK, start_committer: true });
     assert.equal(created["name"], "sor");
-    const page = await admin.listDatabases({ prefix: "so" });
-    assert.ok(page.databases.some((d) => d.name === "sor"), jsonText(page));
+    const listed = await admin.list_databases({ prefix: "so" }).collect_all();
+    assert.ok(listed.some((d) => d.name === "sor"), jsonText(listed));
     const all: string[] = [];
-    for await (const d of admin.listAllDatabases()) all.push(d.name);
-    assert.ok(all.includes("sor"));
-    const info = await admin.getDatabase("sor");
+    for await (const d of admin.list_databases({ limit: 1 })) all.push(d.name);
+    assert.ok(all.includes("sor") && all.length >= 2, jsonText(all));
+    const db = admin.database("sor");
+    const info = await db.admin.info();
     assert.equal(info.pack.id, "legal");
     assert.ok(info.tx >= 1n);
 
-    const db = admin.database("sor");
     const bob = server.client("bob").database("sor");
     const carol = server.client("carol").database("sor");
     const [s1, s2, s3, instr] = ["/us/ny/lab/s301", "/us/ny/lab/s302", "/us/ny/lab/s303", "/us/ny/lab"] as const;
     const src = (u: string) => ({ uri: `https://example.org${u}`, producer: "extractor" });
-    const m = () => ({ tier: "machine", valid_from: "2020-01-01" });
-    const mutation: MutateRequest = {
-      nodes: [
-        { uri: s1, kind: "statute_section", scope: "us/ny" },
-        { uri: instr, kind: "instrument", scope: "us/ny" },
-      ],
-      versions: [{ ref: "v1", node: s1, text: "Employers shall pay wages at least monthly.", source: src(s1), state: m(),
-        passages: [{ vectors: { default: unitVector(301, 1024) } }] }],
-      edges: [{ ref: "e1", kind: "part_of", src: s1, dst: instr, source: src(s1), state: m() }],
-    };
-    const out = await db.mutate(mutation, { idempotencyKey: "sor-seed" });
+    const m = { tier: "machine", valid_from: "2020-01-01" };
+    const seed = new ChangeSet({ producer: "extractor" });
+    seed.node(s1, { kind: "statute_section", scope: "us/ny" });
+    seed.node(instr, { kind: "instrument", scope: "us/ny" });
+    const r1 = seed.version(s1, { text: "Employers shall pay wages at least monthly.", source: src(s1), ...m,
+      passages: [{ vectors: { default: unitVector(301, 1024) } }] });
+    const re1 = seed.edge("part_of", s1, instr, { source: src(s1), ...m });
+    const out = await db.mutate(seed, { idempotency_key: "sor-seed" });
     assert.equal(out.idempotent_replay, false);
-    const v1 = out.assigned.versions["v1"]!;
-    const e1 = out.assigned.edges["e1"]!;
-    const h1 = out.state_hashes.versions[String(v1)]!;
+    const { id: v1, state_hash: h1 } = out.version(r1);
+    const e1 = out.edge(re1).id;
     assert.ok(h1);
-    const replay = await db.mutate(mutation, { idempotencyKey: "sor-seed" });
+    const replay = await db.mutate(seed, { idempotency_key: "sor-seed" });
     assert.equal(replay.idempotent_replay, true);
     assert.equal(replay.tx, out.tx);
 
-    const looked = await db.lookup({ uris: [s1], as_of: "2024-06-01", lifecycle: [...ANY_LIFE] });
-    const lv = looked.results[0]!.versions[0] as LookupCurrentVersion;
+    const now = db.at({ as_of: "2024-06-01", lifecycle: [...ANY_LIFE] });
+    const lv = (await now.get(s1))!.versions[0]!;
     assert.equal(lv.version_id, v1);
     assert.equal(lv.state_hash, h1);
 
-    const cv = await db.createVersion(
-      {
-        node: { uri: s2, kind: "statute_section", scope: "us/ny" },
-        variant: "en",
-        text: "Overtime is paid at time and a half.",
-        source: src(s2),
-        state: m(),
-      },
-      { idempotencyKey: "sor-cv" },
-    );
-    const v2 = cv.version_id!;
+    const one = new ChangeSet({ producer: "extractor" });
+    one.node(s2, { kind: "statute_section", scope: "us/ny" });
+    const r2 = one.version(s2, { variant: "en", text: "Overtime is paid at time and a half.", source: src(s2), ...m });
+    const cv = await db.mutate(one);
+    const v2 = cv.version(r2).id;
     assert.ok(cv.tx > out.tx);
+    assert.equal((await db.mutate(one)).idempotent_replay, false, "each call gets its own key");
 
-    const patch = { set: { valid_to: "2030-01-01" }, expect_state_hash: h1 };
-    const patched = await db.updateVersionState(v1, patch);
+    const patch = { valid_to: "2030-01-01", expect_state_hash: h1 };
+    const patched = await db.update_version_state(v1, patch);
     const h2 = patched.state_hashes.versions[String(v1)]!;
     assert.notEqual(h2, h1);
-    await rejects(db.updateVersionState(v1, patch), 409, "conflict");
+    await rejects(db.update_version_state(v1, patch), 409, "conflict");
 
-    const review = { reviews: [{ target: { type: "version" as const, id: v1 }, verdict: "approve" as const, expect_state_hash: h2 }], apply: true };
-    const first = await bob.reviews(review, { idempotencyKey: "sor-review-bob" });
+    const target = { type: "version" as const, id: v1 };
+    const review = { verdict: "approve" as const, expect_state_hash: h2, apply: true, idempotency_key: "sor-review-bob" };
+    const first = await bob.review(target, review);
     assert.equal(first.idempotent_replay, false);
     assert.equal(first.targets[0]!.verified, false);
-    const again = await bob.reviews(review, { idempotencyKey: "sor-review-bob" });
+    const again = await bob.review(target, review);
     assert.equal(again.idempotent_replay, true);
     assert.equal(again.tx, first.tx);
-    const done = await carol.reviews({ reviews: [{ target: { type: "version", id: v1 }, verdict: "approve" }], apply: true });
+    const done = await carol.review(target, { verdict: "approve", apply: true });
     assert.equal(done.targets[0]!.verified, true, jsonText(done));
-    const edgeOk = await bob.reviews({ reviews: [{ target: { type: "edge", id: e1 }, verdict: "approve" }], apply: true }, { idempotencyKey: "sor-edge-bob" });
+    const edgeOk = await bob.review({ type: "edge", id: e1 }, { verdict: "approve", apply: true, idempotency_key: "sor-edge-bob" });
     assert.equal(edgeOk.targets[0]!.verified, true, jsonText(edgeOk));
 
-    const retracted = await db.retractVersion(v1, { note: "withdrawn" });
+    const retracted = await db.retract_version(v1, { note: "withdrawn" });
     assert.ok(retracted.tx > done.tx);
-    await db.retractEdge(e1, { idempotency_key: "sor-re" });
-    const gone = await db.lookup({ uris: [s1], as_of: "2024-06-01", lifecycle: ["retracted"] });
-    assert.equal(gone.results[0]!.versions[0]!.lifecycle, "retracted");
+    await db.retract_edge(e1, { idempotency_key: "sor-re" });
+    const gone = await db.get(s1, { as_of: "2024-06-01", lifecycle: ["retracted"] });
+    assert.equal(gone!.versions[0]!.lifecycle, "retracted");
 
-    const erase = { targets: [{ type: "version" as const, id: v2 }], reason: "duplicate" };
-    const eFirst = await db.erase(erase, { idempotencyKey: "sor-erase" });
+    const erase = [{ type: "version" as const, id: v2 }, { reason: "duplicate", idempotency_key: "sor-erase" }] as const;
+    const eFirst = await db.erase(...erase);
     assert.equal(eFirst["idempotent_replay"], false);
-    const eAgain = await db.erase(erase, { idempotencyKey: "sor-erase" });
+    const eAgain = await db.erase(...erase);
     assert.equal(eAgain["idempotent_replay"], true);
     assert.equal(eAgain.tx, eFirst.tx);
 
-    const payload = (text: string): MutateRequest => ({
-      nodes: [{ uri: s3, kind: "statute_section", scope: "us/ny" }],
-      versions: [{ ref: "d1", node: s3, variant: "en", text, source: src(s3), state: m(), passages: [{}] }],
-    });
-    const draft = await db.createDraft({ payload: payload("Rest breaks (draft)") });
+    const payload = (text: string): ChangeSet => {
+      const cs = new ChangeSet({ producer: "extractor" });
+      cs.node(s3, { kind: "statute_section", scope: "us/ny" });
+      cs.version(s3, { ref: "d1", variant: "en", text, source: src(s3), ...m, passages: [{}] });
+      return cs;
+    };
+    const draft = await db.drafts.create(payload("Rest breaks (draft)"));
     assert.equal(draft.draft_rev, 1);
-    assert.ok((await db.listDrafts()).some((d) => d.draft_id === draft.draft_id));
-    const saved = await db.saveDraft(draft.draft_id, { expect_rev: 1, payload: payload("Rest breaks of thirty minutes.") });
+    assert.ok((await db.drafts.list()).some((d) => d.draft_id === draft.draft_id));
+    const saved = await db.drafts.update(draft.draft_id, payload("Rest breaks of thirty minutes."), { expect_rev: 1 });
     assert.equal(saved.draft_rev, 2);
-    await rejects(db.saveDraft(draft.draft_id, { expect_rev: 1, payload: payload("stale") }), 409, "conflict");
-    assert.equal((await db.getDraft(draft.draft_id)).payload.nodes?.[0]?.uri, s3);
-    const preview = await db.previewDraft(draft.draft_id);
+    await rejects(db.drafts.update(draft.draft_id, payload("stale"), { expect_rev: 1 }), 409, "conflict");
+    assert.equal((await db.drafts.get(draft.draft_id)).payload.nodes?.[0]?.uri, s3);
+    const preview = await db.drafts.preview(draft.draft_id);
     assert.equal(preview.valid, true, jsonText(preview));
-    const submitted = await db.submitDraft(draft.draft_id);
+    const submitted = await db.drafts.submit(draft.draft_id);
     assert.equal(submitted.draft_deleted, true);
-    assert.ok(submitted.assigned.versions["d1"] !== undefined);
-    await rejects(db.getDraft(draft.draft_id), 404, "not_found");
+    assert.equal(typeof submitted.version("d1").id, "bigint");
+    await rejects(db.drafts.get(draft.draft_id), 404, "not_found");
 
-    const item = (uri: string, text: string) => ({ uri, kind: "statute_section", scope: "us/ny", variant: "en", text, source: src(uri), state: m() });
+    const item = (uri: string, text: string) => ({ uri, kind: "statute_section", scope: "us/ny", variant: "en", text, source: src(uri), state: m });
     const s310 = "/us/ny/lab/s310";
-    const synced = await db.sync({ mode: "upsert", items: [item(s310, "Synced text.")] }, { idempotencyKey: "sor-sync" });
+    const synced = await db.sync([item(s310, "Synced text.")], { mode: "upsert", idempotency_key: "sor-sync" });
     assert.equal(synced.counts.versions_added, 1, jsonText(synced));
     assert.notEqual(synced.tx, null);
     assert.ok(synced.assigned.versions[`${s310}#en`] !== undefined);
-    const unchanged = await db.sync({ mode: "upsert", items: [item(s310, "Synced text.")] });
+    const unchanged = await db.sync([item(s310, "Synced text.")], { mode: "upsert" });
     assert.equal(unchanged.counts.versions_unchanged, 1, jsonText(unchanged));
-    const dry = await db.sync({ mode: "upsert", dry_run: true, items: [item(s310, "Changed text.")] });
+    const dry = await db.sync([item(s310, "Changed text.")], { mode: "upsert", dry_run: true });
     assert.equal(dry.dry_run, true);
     assert.equal(dry.tx, null);
-    const bulk = await db.syncBulk({ mode: "upsert", items: [item("/us/ny/lab/s311", "Bulk synced.")] });
+    const bulk = await db.sync([item("/us/ny/lab/s311", "Bulk synced.")], { mode: "upsert", bulk: true });
     assert.equal(bulk.counts.versions_added, 1, jsonText(bulk));
 
     const storage = `file://${join(server.dir, "data", "sor")}`;
-    assert.equal((await admin.unmountDatabase("sor")).unmounted, true);
-    const mounted = await admin.mountDatabase("sor", storage);
+    assert.equal((await admin.unmount_database("sor")).unmounted, true);
+    const mounted = await admin.mount_database("sor", { storage });
     assert.equal(mounted.mounted, true);
     assert.equal(mounted.already_mounted, false);
     assert.ok(mounted.tx >= (bulk.tx ?? 0n));
-    assert.equal((await admin.mountDatabase("sor", { storage })).already_mounted, true);
-    const deleted = await admin.deleteDatabase("sor");
+    assert.equal((await admin.mount_database("sor", { storage })).already_mounted, true);
+    const deleted = await admin.delete_database("sor");
     assert.equal(deleted.deleted, true);
     assert.equal(deleted.data_deleted, false);
-    await rejects(admin.unmountDatabase("sor"), 404, "not_found");
+    await rejects(admin.unmount_database("sor"), 404, "not_found");
   });
 });

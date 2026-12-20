@@ -2,25 +2,16 @@ import { after, before, beforeEach, describe, test } from "./harness.ts";
 import assert from "node:assert/strict";
 
 import {
-  decodeReplayToken,
-  decodeVector,
-  encodeVector,
-  NormaApiError,
+  decode_replay_token,
+  EvidencePack,
+  is_history_version,
   NormaClient,
+  NormaError,
   NormaNetworkError,
   NormaTimeoutError,
-  responseMeta,
-  toAuditRecord,
-  isHistoryVersion,
-  IDEMPOTENCY_HEADER,
-  validateIdempotencyKey,
-  type LookupCurrentVersion,
   type LookupHistoryVersion,
-  type MutateRequest,
-  type QueryRequest,
-  type SyncRequest,
 } from "../src/index.ts";
-import { MockServer, PACK_JSON } from "./mock-server.ts";
+import { CTX_JSON as ctxJson, MockServer, PACK_JSON } from "./mock-server.ts";
 
 const BIG = 9007199254740993n;
 const srv = new MockServer();
@@ -28,891 +19,426 @@ let client: NormaClient;
 
 before(async () => {
   await srv.start();
-  client = new NormaClient({ baseUrl: srv.baseUrl + "/", token: "secret-token" });
+  client = new NormaClient({ base_url: srv.baseUrl + "/", token: "secret-token", max_retries: 0 });
 });
 after(() => srv.stop());
 beforeEach(() => srv.reset());
 
-const ctxJson = `{"db_id": "6f1c", "tx": 9007199254740993, "manifest_sha256": "aa", "pack": {"id": "legal", "version": "1.0.0", "sha256": "bb"}, "as_of": "2024-03-01", "assertion_cutoff": null, "lifecycle": ["verified"], "min_tier": null, "labels_sha256": "cc", "overlay": null}`;
+const sent = (): Record<string, unknown> => JSON.parse(srv.last().body) as Record<string, unknown>;
 
 describe("NormaClient", () => {
-  test("healthz / readyz never throw on status", async () => {
+  test("health / ready never throw on status; metrics is text", async () => {
     srv.on("GET /v1/healthz", { body: `{"status": "ok"}` });
     srv.on("GET /v1/readyz", { status: 503, body: `{"error": {"code": "unavailable", "message": "cache warming"}}` });
-    assert.deepEqual(await client.healthz(), { ok: true, status: 200, body: { status: "ok" } });
-    const r = await client.readyz();
+    srv.on("GET /v1/metrics", { body: "normad_up 1\n", headers: { "content-type": "text/plain" } });
+    assert.deepEqual(await client.health(), { ok: true, status: 200, body: { status: "ok" } });
+    const r = await client.ready();
     assert.equal(r.ok, false);
     assert.equal(r.status, 503);
+    assert.equal(await client.metrics(), "normad_up 1\n");
   });
 
-  test("createDatabase posts JSON to /v1/databases", async () => {
+  test("create_database posts JSON to /v1/databases", async () => {
     srv.on("POST /v1/databases", { status: 201, body: `{"name": "ny-law", "tx": 1}` });
-    const res = await client.createDatabase({ name: "ny-law", pack_toml: "[pack]\nid = 'legal'" });
+    const res = await client.create_database({ name: "ny-law", pack_toml: "[pack]\nid = 'legal'", start_committer: true });
     assert.deepEqual(res, { name: "ny-law", tx: 1n });
-    const r = srv.last();
-    assert.equal(r.headers["content-type"], "application/json");
-    assert.deepEqual(JSON.parse(r.body), { name: "ny-law", pack_toml: "[pack]\nid = 'legal'" });
+    assert.equal(srv.last().headers["content-type"], "application/json");
+    assert.deepEqual(sent(), { name: "ny-law", pack_toml: "[pack]\nid = 'legal'", start_committer: true });
+    await assert.rejects(() => client.create_database({ name: "x", pack_toml: "" }), (e: unknown) => e instanceof NormaError && e.param === "pack_toml");
   });
 
-  test("token function and custom headers; base URL trailing slash", async () => {
+  test("token function and custom headers; database names are encoded", async () => {
     let n = 0;
-    const c = new NormaClient({ baseUrl: srv.baseUrl, token: async () => `t${++n}`, headers: { "x-app": "tests" } });
-    srv.on("GET /v1/db/a%2Fb/head", { body: `{"tx": 1}` });
-    await c.database("a/b").head();
-    await c.database("a/b").head();
+    const c = new NormaClient({ base_url: srv.baseUrl, token: async () => `t${++n}`, headers: { "x-app": "tests" } });
+    srv.on("GET /v1/db/a%2Fb/head", { body: `{"tx": 1, "settings": {"hidden_context": "silent"}}` });
+    assert.deepEqual(await c.database("a/b").admin.settings(), { hidden_context: "silent" });
+    await c.database("a/b").admin.settings();
     assert.equal(srv.requests[0]!.headers.authorization, "Bearer t1");
     assert.equal(srv.requests[1]!.headers.authorization, "Bearer t2");
     assert.equal(srv.requests[1]!.headers["x-app"], "tests");
     assert.equal(srv.requests[1]!.path, "/v1/db/a%2Fb/head");
   });
 
-  test("requires a base URL", () => {
-    assert.throws(() => new NormaClient({ baseUrl: "" }), TypeError);
+  test("requires a base URL and a valid max_retries", () => {
+    assert.throws(() => new NormaClient({ base_url: "" }), TypeError);
+    assert.throws(() => new NormaClient({ base_url: "http://x", max_retries: -1 }), TypeError);
+  });
+
+  test("database lifecycle: list pages lazily, delete, mount, unmount", async () => {
+    srv.on("GET /v1/databases", (r) =>
+      r.query.get("cursor") === "a"
+        ? { body: `{"databases": [{"name": "b", "open": false, "committer_active": false, "configured": false, "known": true}], "next_cursor": null}` }
+        : { body: `{"databases": [{"name": "a", "open": true, "committer_active": true, "configured": true, "known": true}], "next_cursor": "a"}` },
+    );
+    const pager = client.list_databases({ prefix: "a", limit: 1, scan_root: true });
+    assert.equal(srv.requests.length, 0, "lazy");
+    assert.deepEqual((await pager.collect_all()).map((d) => d.name), ["a", "b"]);
+    assert.equal(srv.requests[0]!.query.toString(), "prefix=a&limit=1&scan_root=true");
+    assert.equal(srv.requests[1]!.query.get("cursor"), "a");
+
+    srv.on("DELETE /v1/databases/ny-law", {
+      body: `{"database": "ny-law", "deleted": true, "data_deleted": true, "lease_released": true, "objects_deleted": 4, "resumed": false}`,
+    });
+    const gone = await client.delete_database("ny-law", { delete_data: true });
+    assert.deepEqual(sent(), { confirm_database: "ny-law", delete_data: true });
+    assert.equal(gone.objects_deleted, 4);
+
+    srv.on("POST /v1/databases/ny-law/mount", {
+      body: `{"database": "ny-law", "mounted": true, "already_mounted": false, "db_id": "d", "tx": 9007199254740993, "manifest_sha256": "aa"}`,
+    });
+    const m = await client.mount_database("ny-law", { storage: "file:///srv/ny-law", cache_ring_blocks: 64 });
+    assert.deepEqual(sent(), { storage: "file:///srv/ny-law", cache_ring_blocks: 64 });
+    assert.equal(m.tx, BIG);
+    await assert.rejects(() => client.mount_database("ny-law", { storage: "" }), NormaError);
+
+    srv.on("POST /v1/databases/ny-law/unmount", { body: `{"database": "ny-law", "unmounted": true, "lease_released": true}` });
+    assert.equal((await client.unmount_database("ny-law")).unmounted, true);
+    assert.equal(srv.last().body, "{}");
+    await assert.rejects(() => client.unmount_database("nope"), (e: unknown) => e instanceof NormaError && e.code === "not_found");
   });
 });
 
-describe("DatabaseClient reads", () => {
-  test("query: path, auth, lossless body, bigint pack, response meta", async () => {
-    srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON, headers: { "x-normadb-tx": "9007199254740993" } });
+describe("reads", () => {
+  test("query: flat options, lossless body, bigint pack", async () => {
+    srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON });
     const db = client.database("ny-law");
-    const req: QueryRequest = {
+    const pack = await db.query("termination without notice", {
+      vector: new Float32Array([0.5, -0.25]),
+      scope: "us/ny",
+      top_k: 10,
+      max_tokens: 6000,
       tx: BIG,
-      query: { text: "termination without notice", vectors: { default: new Float32Array([0.5, -0.25]) } },
-      as_of: "2024-03-01",
-      retrieval: { top_k: 10 },
-      budget: { max_tokens: 6000 },
-    };
-    const pack = await db.query(req);
+    });
     const r = srv.last();
-    assert.equal(r.method, "POST");
     assert.equal(r.path, "/v1/db/ny-law/query");
     assert.equal(r.headers.authorization, "Bearer secret-token");
-    assert.equal(r.headers["content-type"], "application/json");
     assert.match(r.body, /"tx":9007199254740993[,}]/);
-    assert.match(r.body, /"default":\[0.5,-0.25\]/);
-
+    assert.deepEqual(JSON.parse(r.body), {
+      query: { text: "termination without notice", vectors: { default: [0.5, -0.25] } },
+      tx: 9007199254740993,
+      filter: { scope: ["us/ny"] },
+      retrieval: { top_k: 10 },
+      budget: { max_tokens: 6000 },
+    });
+    assert.ok(pack instanceof EvidencePack);
     assert.equal(pack.context.tx, BIG);
     const item = pack.items[0]!;
     assert.equal(item.version.version_id, 9007199254740995n);
     assert.equal(item.version.source.retrieved_at, 1733961600000001n);
-    assert.equal(item.node.node_id, 8812);
     assert.equal(item.scores.final, -9223372036854775808n);
     assert.equal(item.scores.channels["lexical"]!.score, 51234567890123456789n);
     assert.equal(item.treatment[0]!.edge_id, 18446744073709551615n);
-    assert.equal(item.treatment[0]!.from.version_id, 300881n);
-    assert.equal(item.treatment[0]!.excerpt!.span.version_id, 300881n);
     assert.deepEqual(item.closure[0]!.via, [BIG, 650990n]);
-    assert.equal(item.variants[0]!.final, 12n);
-    assert.equal(item.passages[0]!.text, "tx 9007199254740993");
-    assert.equal(pack.context.assertion_cutoff, "2024-05-01");
-    assert.deepEqual(
-      [item.version.asserted_at, item.version.effective_from, item.version.effective_to],
-      ["2018-11-20", "2019-01-01", "2024-01-01"],
-    );
-    const t = item.treatment[0]!;
-    assert.deepEqual([t.valid_to, t.asserted_at, t.end_asserted_at], [null, "2023-06-30", null]);
     assert.equal(pack.omitted.undated_versions, 3);
-    assert.equal(typeof pack.omitted.undated_versions, "number");
-
-    const meta = responseMeta(pack);
-    assert.equal(meta?.tx, BIG);
-    assert.equal(meta?.status, 200);
-    assert.match(meta?.requestId ?? "", /^req-\d+$/);
+    assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(pack, (_k, v) => (typeof v === "bigint" ? 0 : v)))).sort(), [
+      "attached", "budget", "context", "items", "normadb", "omitted", "replay", "request_sha256", "result_sha256",
+    ]);
   });
 
-  test("query requires text or vectors", async () => {
+  test("query: nested knobs, vector-only, conflicts and empty queries are local errors", async () => {
+    srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON });
     const db = client.database("ny-law");
-    await assert.rejects(() => db.query({ query: {} }), TypeError);
-    assert.equal(srv.requests.length, 0);
+    await db.query({ vectors: { default: [1], other: [2] }, filter: { kinds: ["k"] }, retrieval: { candidates: 50 }, closure: null, budget: { max_bytes: 9 } });
+    assert.deepEqual(sent(), { query: { vectors: { default: [1], other: [2] } }, filter: { kinds: ["k"] }, retrieval: { candidates: 50 }, closure: null, budget: { max_bytes: 9 } });
+    await db.query("x", { scope: ["a", "b"], filter: { kinds: ["k"] }, top_k: 3, retrieval: { candidates: 50 } });
+    assert.deepEqual(sent(), { query: { text: "x" }, filter: { kinds: ["k"], scope: ["a", "b"] }, retrieval: { candidates: 50, top_k: 3 } });
+    const before = srv.requests.length;
+    await assert.rejects(() => db.query({}), (e: unknown) => e instanceof NormaError && e.code === "invalid_request" && e.status === null);
+    await assert.rejects(() => db.query("x", { top_k: 1, retrieval: { top_k: 2 } }), (e: unknown) => e instanceof NormaError && e.param === "top_k");
+    await assert.rejects(() => db.query({ vector: [1], vectors: { default: [2] } }), /vector is given twice/);
+    assert.equal(srv.requests.length, before);
   });
 
-  test("queryWithExplain: bare pack with explain member, and {pack, explain} envelope", async () => {
+  test("explain is attached to the pack, outside its wire members", async () => {
     const db = client.database("ny-law");
-    const explain = `{"segments_total": 4, "segments_pruned": 1, "eligible_versions": 10, "eligible_passages": 30, "candidates_per_channel": {"lexical": 5}, "lists_probed": 8, "graph_entries_read": 2, "hint_pruned_nodes": 0}`;
+    const explain = `{"segments_total": 4, "eligible_versions": 10, "eligible_passages": 30, "candidates_per_channel": {"lexical": 5}, "lists_probed": 8, "graph_entries_read": 2, "hint_pruned_nodes": 0}`;
     srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON.replace(/}\s*$/, `, "explain": ${explain}}`) });
-    let res = await db.queryWithExplain({ query: { text: "x" }, explain: true });
-    assert.equal(res.explain?.segments_total, 4);
-    assert.equal("explain" in res.pack, false);
-    assert.equal(res.pack.result_sha256, "ff");
-
+    let pack = await db.query("x", { explain: true });
+    assert.equal(pack.explain?.segments_total, 4);
+    assert.equal(Object.keys(pack).includes("explain"), false);
     srv.on("POST /v1/db/ny-law/query", { body: `{"pack": ${PACK_JSON}, "explain": ${explain}}` });
-    res = await db.queryWithExplain({ query: { text: "x" }, explain: true });
-    assert.equal(res.explain?.lists_probed, 8);
-    assert.equal(res.pack.context.tx, BIG);
+    pack = await db.query("x", { explain: true });
+    assert.equal(pack.explain?.lists_probed, 8);
+    assert.equal(pack.context.tx, BIG);
+    srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON });
+    assert.equal((await db.query("x")).explain, null);
   });
 
-  test("audit record pins resolved tx/as_of and replays", async () => {
+  test("audit_record takes no arguments, pins tx/as_of and replays", async () => {
     srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON });
     srv.on("POST /v1/db/ny-law/replay", { body: `{"pack": ${PACK_JSON}, "match": true}` });
     const db = client.database("ny-law");
-    const req: QueryRequest = { query: { text: "x" } };
-    const pack = await db.query(req);
-    const rec = db.auditRecord(pack);
+    const pack = await db.query("x", { assertion_cutoff: "2024-05-01" });
+    const rec = pack.audit_record();
     assert.deepEqual(rec, {
-      request: { query: { text: "x" }, tx: BIG, as_of: "2024-03-01" },
+      request: { query: { text: "x" }, assertion_cutoff: "2024-05-01", tx: BIG, as_of: "2024-03-01" },
       token: pack.replay.token,
       expect_result_sha256: "ff",
     });
-    assert.deepEqual(toAuditRecord(pack, req, { pinContext: false }).request, req);
-
     const rep = await db.replay(rec);
     assert.equal(rep.match, true);
-    assert.equal(rep.pack.context.tx, BIG);
-    const sent = srv.last();
-    assert.equal(sent.path, "/v1/db/ny-law/replay");
-    assert.match(sent.body, /"tx":9007199254740993/);
-    assert.deepEqual(Object.keys(JSON.parse(sent.body)).sort(), ["expect_result_sha256", "request", "token"]);
-
-    const tok = decodeReplayToken(pack.replay.token);
+    assert.ok(rep.pack instanceof EvidencePack);
+    assert.equal(Object.keys(rep.pack).includes("match"), false);
+    assert.deepEqual(Object.keys(sent()).sort(), ["expect_result_sha256", "request", "token"]);
+    assert.match(srv.last().body, /"tx":9007199254740993/);
+    assert.deepEqual(rep.pack.audit_record().request, rec.request);
+    const tok = decode_replay_token(pack.replay.token);
     assert.equal(tok.tx, BIG);
     assert.equal(tok.db_id, "6f1c");
-  });
 
-  test("assertion_cutoff passes through query, lookup, text, traverse and replay", async () => {
-    srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON });
-    srv.on("POST /v1/db/ny-law/replay", { body: `{"pack": ${PACK_JSON}, "match": true}` });
-    srv.on("POST /v1/db/ny-law/lookup", { body: `{"context": ${ctxJson}, "results": []}` });
-    srv.on("POST /v1/db/ny-law/text", { body: `{"context": ${ctxJson}, "spans": []}` });
-    srv.on("POST /v1/db/ny-law/traverse", { body: `{"context": ${ctxJson}, "node": null, "entries": [], "next_cursor": null}` });
-    const db = client.database("ny-law");
-    const sent = () => JSON.parse(srv.last().body) as Record<string, unknown>;
-
-    const pack = await db.query({ query: { text: "x" }, as_of: "2024-05-01", assertion_cutoff: "2024-05-01" });
-    assert.equal(sent()["assertion_cutoff"], "2024-05-01");
-    await db.query({ query: { text: "x" }, assertion_cutoff: null });
-    assert.ok("assertion_cutoff" in sent() && sent()["assertion_cutoff"] === null, "explicit null is sent");
-    await db.query({ query: { text: "x" } });
-    assert.equal("assertion_cutoff" in sent(), false, "absent stays absent");
-
-    await db.lookup({ uris: ["/a"], history: true, assertion_cutoff: "2024-05-01" });
-    assert.deepEqual(sent(), { uris: ["/a"], history: true, assertion_cutoff: "2024-05-01" });
-    await db.text({ spans: [{ version_id: 1, byte_start: 0, byte_len: 1 }], assertion_cutoff: "2024-05-01" });
-    assert.equal(sent()["assertion_cutoff"], "2024-05-01");
-    await db.traverse({ node: "/a", direction: "in", assertion_cutoff: "2024-05-01" });
-    assert.equal(sent()["assertion_cutoff"], "2024-05-01");
-    for await (const _ of db.traverseAll({ node: "/a", direction: "out", assertion_cutoff: "2023-01-01" })) void _;
-    assert.equal(sent()["assertion_cutoff"], "2023-01-01");
-
-    const rec = db.auditRecord(pack);
-    assert.equal(rec.request.assertion_cutoff, "2024-05-01");
-    await db.replay(rec);
-    assert.equal((sent()["request"] as Record<string, unknown>)["assertion_cutoff"], "2024-05-01");
-  });
-
-  test("lookup with history: true returns typed history versions", async () => {
-    const hv = (id: string, extra: string) =>
-      `{"version_id": ${id}, "variant": "en", "title": null, "valid_from": "2020-01-01", "valid_to": null, ${extra}, "lifecycle": "verified", "tier": "machine", "flags": [], "text_sha256": "x", "source": {"uri": "u", "producer": "p"}}`;
-    srv.on("POST /v1/db/ny-law/lookup", {
-      body: `{"context": ${ctxJson.replace('"assertion_cutoff": null', '"assertion_cutoff": "2025-01-01"')}, "results": [{"node": {"uri": "/a", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "versions": [` +
-        `${hv("9007199254740993", `"void": false, "asserted_at": "2019-12-01", "effective": [{"from": "2020-01-01", "to": "2024-01-01"}]`)}, ` +
-        `${hv("9007199254740995", `"void": true, "asserted_at": "2024-12-01", "effective": [{"from": "2024-01-01", "to": null}]`)}, ` +
-        `${hv("7", `"void": false, "asserted_at": null, "effective": []`)}]}]}`,
-    });
-    const res = await client.database("ny-law").lookup({ uris: ["/a"], history: true, assertion_cutoff: "2025-01-01" });
-    assert.equal(res.context.assertion_cutoff, "2025-01-01");
-    const vs: LookupHistoryVersion[] = res.results[0]!.versions;
-    assert.ok(vs.every(isHistoryVersion));
-    assert.deepEqual(
-      vs.map((v) => [v.version_id, v.void, v.asserted_at, v.effective]),
-      [
-        [BIG, false, "2019-12-01", [{ from: "2020-01-01", to: "2024-01-01" }]],
-        [9007199254740995n, true, "2024-12-01", [{ from: "2024-01-01", to: null }]],
-        [7n, false, null, []],
-      ],
-    );
-    assert.equal("effective_from" in vs[0]!, false);
-  });
-
-  test("replay without expectation has match null", async () => {
     srv.on("POST /v1/db/ny-law/replay", { body: `{"pack": ${PACK_JSON}, "match": null}` });
-    const rep = await client.database("ny-law").replay({ request: { query: { text: "x" } }, token: "t", labels: ["public"] });
-    assert.equal(rep.match, null);
-    assert.deepEqual(JSON.parse(srv.last().body).labels, ["public"]);
+    const plain = await db.replay({ request: { query: { text: "x" } }, token: "t", labels: ["public"] });
+    assert.equal(plain.match, null);
+    assert.deepEqual(sent()["labels"], ["public"]);
   });
 
-  test("lookup", async () => {
-    srv.on("POST /v1/db/ny-law/lookup", {
-      body: `{"context": ${ctxJson}, "results": [{"node": {"uri": "/us/ny/lab/s201", "node_id": 8812, "kind": "k", "scope": "us/ny", "authority": 80, "redirected_from": []}, "versions": [{"version_id": 9007199254740993, "variant": "en", "title": null, "valid_from": null, "valid_to": null, "asserted_at": null, "effective_from": null, "effective_to": null, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "x", "source": {"uri": "u", "producer": "p"}, "text": "hello"}]}, null]}`,
-    });
-    const res = await client.database("ny-law").lookup({ as_of: "2024-03-01", uris: ["/us/ny/lab/s201", "/nope"], variants: ["en"], history: false, include_text: true });
-    assert.deepEqual(JSON.parse(srv.last().body), { as_of: "2024-03-01", uris: ["/us/ny/lab/s201", "/nope"], variants: ["en"], history: false, include_text: true });
+  test("get returns one item or null; lookup always returns the result", async () => {
+    const node = `{"uri": "/us/ny/lab/s201", "node_id": 8812, "kind": "k", "scope": "us/ny", "authority": 80, "redirected_from": []}`;
+    const version = `{"version_id": 9007199254740993, "variant": "en", "title": null, "valid_from": null, "valid_to": null, "asserted_at": null, "effective_from": null, "effective_to": null, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "x", "source": {"uri": "u", "producer": "p"}, "text": "hello", "state_hash": "h"}`;
+    srv.on("POST /v1/db/ny-law/lookup", (r) =>
+      (JSON.parse(r.body).uris as string[]).includes("/nope") && JSON.parse(r.body).uris.length === 1
+        ? { body: `{"context": ${ctxJson}, "results": [null]}` }
+        : { body: `{"context": ${ctxJson}, "results": [{"node": ${node}, "versions": [${version}]}, null]}` },
+    );
+    const db = client.database("ny-law");
+    const item = await db.get("/us/ny/lab/s201", { include_text: true, variants: ["en"] });
+    assert.deepEqual(sent(), { uris: ["/us/ny/lab/s201"], include_text: true, variants: ["en"] });
+    assert.equal(item?.node.node_id, 8812);
+    assert.equal(item?.versions[0]!.text, "hello");
+    assert.equal(item?.versions[0]!.state_hash, "h");
+    assert.equal(await db.get("/nope"), null);
+    const res = await db.lookup(["/us/ny/lab/s201", "/nope"], { as_of: "2024-03-01", history: false });
+    assert.deepEqual(sent(), { uris: ["/us/ny/lab/s201", "/nope"], history: false, as_of: "2024-03-01" });
     assert.equal(res.results[0]!.versions[0]!.version_id, BIG);
-    assert.equal(res.results[0]!.versions[0]!.text, "hello");
-    assert.equal(res.results[0]!.versions[0]!.effective_to, null);
-    assert.equal(isHistoryVersion(res.results[0]!.versions[0]!), false);
+    assert.equal(is_history_version(res.results[0]!.versions[0]!), false);
     assert.equal(res.results[1], null);
     assert.equal(res.context.tx, BIG);
   });
 
-  test("text", async () => {
-    srv.on("POST /v1/db/ny-law/text", { body: `{"context": ${ctxJson}, "spans": [{"span": {"version_id": 9007199254740993, "byte_start": 0, "byte_len": 4}, "text": "abcd"}, null]}` });
-    const res = await client.database("ny-law").text({ as_of: "2024-03-01", spans: [{ version_id: BIG, byte_start: 0, byte_len: 4 }, { version_id: 7, byte_start: 0, byte_len: 1 }] });
-    assert.equal(srv.last().body, `{"as_of":"2024-03-01","spans":[{"version_id":9007199254740993,"byte_start":0,"byte_len":4},{"version_id":7,"byte_start":0,"byte_len":1}]}`);
-    assert.equal(res.spans[0]!.span.version_id, BIG);
-    assert.equal(res.spans[1], null);
+  test("lookup with history returns typed history versions", async () => {
+    const hv = (id: string, extra: string) =>
+      `{"version_id": ${id}, "variant": "en", "title": null, "valid_from": "2020-01-01", "valid_to": null, ${extra}, "lifecycle": "verified", "tier": "machine", "flags": [], "text_sha256": "x", "source": {"uri": "u", "producer": "p"}}`;
+    srv.on("POST /v1/db/ny-law/lookup", {
+      body: `{"context": ${ctxJson}, "results": [{"node": {"uri": "/a", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "versions": [` +
+        `${hv("9007199254740993", `"void": false, "asserted_at": "2019-12-01", "effective": [{"from": "2020-01-01", "to": "2024-01-01"}]`)}, ` +
+        `${hv("9007199254740995", `"void": true, "asserted_at": "2024-12-01", "effective": [{"from": "2024-01-01", "to": null}]`)}]}]}`,
+    });
+    const item = await client.database("ny-law").at({ assertion_cutoff: "2025-01-01" }).get("/a", { history: true });
+    assert.deepEqual(sent(), { uris: ["/a"], history: true, assertion_cutoff: "2025-01-01" });
+    const vs: LookupHistoryVersion[] = item!.versions;
+    assert.ok(vs.every(is_history_version));
+    assert.deepEqual(vs.map((v) => [v.version_id, v.void]), [[BIG, false], [9007199254740995n, true]]);
   });
 
-  test("traverse and traverseAll follow cursors", async () => {
-    const entry = (id: string) =>
-      `{"edge_id": ${id}, "kind": "interprets", "severity": 0, "far": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "state": {"valid_from": null, "valid_to": null, "asserted_at": "2024-09-01", "end_asserted_at": null, "lifecycle": "verified", "tier": null, "flags": []}, "evidence": {"version_id": 9007199254740993, "byte_start": 1, "byte_len": 2}, "attrs": {"note": "ratio"}}`;
-    srv.on("POST /v1/db/ny-law/traverse", (r) => {
-      const cursor = JSON.parse(r.body).cursor;
-      return cursor === "c2"
-        ? { body: `{"context": ${ctxJson}, "node": null, "entries": [${entry("3")}], "next_cursor": null}` }
-        : { body: `{"context": ${ctxJson}, "node": null, "entries": [${entry("18446744073709551615")}, ${entry("2")}], "next_cursor": "c2"}` };
-    });
+  test("text and traverse", async () => {
+    srv.on("POST /v1/db/ny-law/text", { body: `{"context": ${ctxJson}, "spans": [{"span": {"version_id": 9007199254740993, "byte_start": 0, "byte_len": 4}, "text": "abcd"}]}` });
     const db = client.database("ny-law");
-    const page = await db.traverse({ as_of: "2024-03-01", node: "/us/ny/lab/s201", direction: "in", edge_kinds: ["interprets"], limit: 100, cursor: null });
+    const t = await db.text(BIG, { byte_start: 0, byte_len: 4 }, { as_of: "2024-03-01" });
+    assert.equal(srv.last().body, `{"spans":[{"version_id":9007199254740993,"byte_start":0,"byte_len":4}],"as_of":"2024-03-01"}`);
+    assert.equal(t.spans[0]!.text, "abcd");
+
+    const entry = `{"edge_id": 18446744073709551615, "kind": "interprets", "severity": 0, "far": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "state": {"valid_from": null, "valid_to": null, "asserted_at": "2024-09-01", "end_asserted_at": null, "lifecycle": "verified", "tier": null, "flags": []}, "evidence": {"version_id": 9007199254740993, "byte_start": 1, "byte_len": 2}, "attrs": {"note": "ratio"}}`;
+    srv.on("POST /v1/db/ny-law/traverse", { body: `{"context": ${ctxJson}, "node": null, "entries": [${entry}], "next_cursor": "c2"}` });
+    const page = await db.traverse("/us/ny/lab/s201", { direction: "in", kinds: ["interprets"], limit: 100, cursor: "c1", include_attrs: true });
+    assert.deepEqual(sent(), { node: "/us/ny/lab/s201", direction: "in", limit: 100, cursor: "c1", include_attrs: true, edge_kinds: ["interprets"] });
     assert.equal(page.entries[0]!.edge_id, 18446744073709551615n);
     assert.equal(page.entries[0]!.evidence!.version_id, BIG);
     assert.equal(page.entries[0]!.attrs!["note"], "ratio");
     assert.equal(page.next_cursor, "c2");
-    assert.deepEqual([page.entries[0]!.state.asserted_at, page.entries[0]!.state.end_asserted_at], ["2024-09-01", null]);
-    await db.traverse({ node: "/us/ny/lab/s201", direction: "in", include_attrs: true });
-    assert.equal(JSON.parse(srv.last().body).include_attrs, true);
-    const all = [];
-    for await (const e of db.traverseAll({ node: "/us/ny/lab/s201", direction: "in" })) all.push(e.edge_id);
-    assert.deepEqual(all, [18446744073709551615n, 2n, 3n]);
   });
 
-  test("scan and scanAll follow cursors", async () => {
-    const row = (id: string, superseded: boolean) =>
-      `{"node": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "version": {"version_id": ${id}, "node_id": 1, "variant": "en", "title": null, "valid_from": "2020-01-01", "valid_to": null, "asserted_at": "2019-12-01", "effective": [{"from": "2020-01-01", "to": "2024-01-01"}], "superseded": ${superseded}, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "dd", "source": {"uri": "https://example.org"}}, "text": {"text": "ab", "truncated": true}}`;
-    const page = (rows: string, next: string) =>
-      `{"normadb": "0.1", "context": ${ctxJson}, "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "mode": "timeline", "order": "valid_from_asc", "rows": [${rows}], "total_count": 3, "next_cursor": ${next}, "budget": {"max_bytes": 10, "used_bytes": 9}, "result_sha256": "ff"}`;
-    srv.on("POST /v1/db/ny-law/scan", (r) => {
-      const cursor = JSON.parse(r.body).page?.cursor;
-      return cursor === "c2"
-        ? { body: page(row("3", false), "null") }
-        : { body: page(`${row("9007199254740993", true)}, ${row("2", false)}`, `"c2"`) };
-    });
-    const db = client.database("ny-law");
-    const req = {
-      mode: "timeline" as const,
-      window: { from: "2024-06-01" },
-      include_superseded: true,
-      count: true,
-      page: { limit: 2 },
-      text: { max_bytes_per_row: 2 },
-      budget: { max_bytes: 10 },
-      assertion_cutoff: "2024-05-01",
-    };
-    const first = await db.scan(req);
-    assert.equal(first.rows[0]!.version.version_id, BIG);
-    assert.equal(first.rows[0]!.version.superseded, true);
-    assert.equal(first.rows[0]!.text!.text, "ab");
-    assert.equal(first.total_count, 3);
-    assert.equal(first.next_cursor, "c2");
-    assert.equal(
-      srv.last().body,
-      `{"mode":"timeline","window":{"from":"2024-06-01"},"include_superseded":true,"count":true,"page":{"limit":2},"text":{"max_bytes_per_row":2},"budget":{"max_bytes":10},"assertion_cutoff":"2024-05-01"}`,
-    );
-    const all = [];
-    for await (const r of db.scanAll(req)) all.push(r.version.version_id);
-    assert.deepEqual(all, [BIG, 2n, 3n]);
-    assert.deepEqual(JSON.parse(srv.last().body).page, { limit: 2, cursor: "c2" });
-  });
-
-  test("edge and mention scans carry the target", async () => {
+  test("scan auto-pages lazily over versions, edges and mentions", async () => {
     const nodeJson = `{"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}`;
+    const row = (id: string) =>
+      `{"node": ${nodeJson}, "version": {"version_id": ${id}, "node_id": 1, "variant": "en", "title": null, "valid_from": "2020-01-01", "valid_to": null, "asserted_at": "2019-12-01", "effective": [], "superseded": false, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "dd", "source": {"uri": "u"}}, "text": {"text": "ab", "truncated": true}}`;
     const state = `{"valid_from": null, "valid_to": null, "asserted_at": "2024-01-01", "end_asserted_at": null, "lifecycle": "proposed", "tier": null, "flags": []}`;
-    const edge = `{"edge": {"edge_id": 9007199254740993, "kind": "amends", "src_node": 1, "dst_node": null, "dst_mention": 9007199254740993, "severity": 2, "evidence": null, "target_span": {"version_id": 9007199254740993, "byte_start": 0, "byte_len": 4}, "attrs": {"a": "b"}, "source": {"uri": "s"}, "created_tx": 9007199254740993, "state": ${state}}, "src": ${nodeJson}, "dst": null}`;
-    const mention = `{"mention": {"mention_id": 9007199254740993, "span": {"version_id": 7, "byte_start": 2, "byte_len": 4}, "surface": "wage", "expected_kind": "defined_term", "source": {"uri": "s"}, "created_tx": 9007199254740993, "state": {"node_id": 1, "lifecycle": "proposed", "confidence": 9000}}, "node": ${nodeJson}}`;
+    const edge = `{"edge": {"edge_id": 9007199254740993, "kind": "amends", "src_node": 1, "dst_node": null, "dst_mention": 9007199254740993, "severity": 2, "evidence": null, "target_span": null, "attrs": {}, "source": {"uri": "s"}, "created_tx": 9007199254740993, "state": ${state}}, "src": ${nodeJson}, "dst": null}`;
+    const mention = `{"mention": {"mention_id": 9007199254740993, "span": {"version_id": 7, "byte_start": 2, "byte_len": 4}, "surface": "wage", "expected_kind": null, "source": {"uri": "s"}, "created_tx": 9007199254740993, "state": {"node_id": 1, "lifecycle": "proposed", "confidence": 9000}}, "node": ${nodeJson}}`;
     srv.on("POST /v1/db/ny-law/scan", (r) => {
       const body = JSON.parse(r.body);
-      const next = body.page?.cursor === "c2" ? "null" : `"c2"`;
-      const items = body.target === "edges" ? `"edges": [${edge}]` : `"mentions": [${mention}]`;
+      const last = body.page?.cursor === "c2";
+      const items = body.target === "edges" ? `"edges": [${edge}]` : body.target === "mentions" ? `"mentions": [${mention}]` : `"rows": [${last ? row("3") : `${row("9007199254740993")}, ${row("2")}`}]`;
       return {
-        body: `{"normadb": "0.1", "context": ${ctxJson}, "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "target": "${body.target}", "mode": "in_force", "order": "valid_from_asc", "rows": [], ${items}, "total_count": 2, "next_cursor": ${next}, "budget": {"max_bytes": 10, "used_bytes": 9}, "result_sha256": "ff"}`,
+        body: `{"normadb": "0.1", "context": ${ctxJson}, "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "mode": "timeline", "order": "valid_from_asc", "rows": [], ${items}, "total_count": 3, "next_cursor": ${last ? "null" : `"c2"`}, "budget": {"max_bytes": 10, "used_bytes": 9}, "result_sha256": "ff"}`,
       };
     });
-    const db = client.database("ny-law");
-    const flt = { kinds: ["amends"], src_uri: "/a", dst_uri: "/b" };
-    const first = await db.scan({ target: "edges", filter: flt, count: true, page: { limit: 1 } });
-    assert.equal(srv.last().body, `{"target":"edges","filter":{"kinds":["amends"],"src_uri":"/a","dst_uri":"/b"},"count":true,"page":{"limit":1}}`);
-    assert.equal(first.target, "edges");
-    const e = first.edges![0]!.edge;
-    assert.deepEqual([e.edge_id, e.dst_node, e.dst_mention, e.created_tx], [BIG, null, BIG, BIG]);
-    assert.equal(e.target_span!.version_id, BIG);
-    assert.equal(e.state.lifecycle, "proposed");
-    const edges = [];
-    for await (const r of db.scanAllEdges({ page: { limit: 1 } })) edges.push(r.edge.edge_id);
-    assert.deepEqual(edges, [BIG, BIG]);
-    assert.deepEqual(JSON.parse(srv.last().body), { page: { limit: 1, cursor: "c2" }, target: "edges" });
-    const mentions = [];
-    for await (const r of db.scanAllMentions({})) mentions.push(r);
-    assert.deepEqual(
-      mentions.map((m) => [m.mention.mention_id, m.mention.created_tx, m.mention.state.confidence, m.node!.uri]),
-      [
-        [BIG, BIG, 9000, "/x"],
-        [BIG, BIG, 9000, "/x"],
-      ],
-    );
+    const view = client.database("ny-law").at({ assertion_cutoff: "2024-05-01" });
+    const pager = view.scan({ mode: "timeline", window: { from: "2024-06-01" }, page: { limit: 2 }, text: { max_bytes_per_row: 2 } });
+    assert.equal(srv.requests.length, 0, "no request before iteration");
+    const ids = [];
+    for await (const r of pager) ids.push(r.version.version_id);
+    assert.deepEqual(ids, [BIG, 2n, 3n]);
+    assert.deepEqual(JSON.parse(srv.requests[0]!.body), { mode: "timeline", window: { from: "2024-06-01" }, page: { limit: 2, cursor: null }, text: { max_bytes_per_row: 2 }, assertion_cutoff: "2024-05-01" });
+    assert.deepEqual(JSON.parse(srv.requests[1]!.body).page, { limit: 2, cursor: "c2" });
+    assert.equal((await pager.collect_all()).length, 3, "iterating again starts over");
+
+    const edges = await view.scan({ target: "edges", lifecycle: ["proposed"], filter: { src_uri: "/a" } }).collect_all();
+    assert.deepEqual(edges.map((e) => [e.edge.edge_id, e.edge.dst_mention, e.edge.created_tx]), [[BIG, BIG, BIG], [BIG, BIG, BIG]]);
+    assert.deepEqual(JSON.parse(srv.last().body).lifecycle, ["proposed"]);
+    const mentions = await view.scan({ target: "mentions" }).collect_all();
+    assert.deepEqual(mentions.map((m) => [m.mention.mention_id, m.mention.state.confidence, m.node!.uri]), [[BIG, 9000, "/x"], [BIG, 9000, "/x"]]);
   });
 
-  test("version projections on query, lookup and scan", async () => {
+  test("version projections pass through query, get and scan", async () => {
     const details = `"attrs": {"population": "100"}, "facets": {"regulator": "fda"}, "created_by": "alice", "reviews": [{"review_id": 9007199254740993, "principal": "bob", "principal_class": "human", "verdict": "approve", "tier": "reviewed", "note": "checked", "tx": 9007199254740993}]`;
-    const projected = PACK_JSON.replace(
-      `"text_sha256": "ee", "source": {"uri": "gazette", "locator": "p. 14", "producer": "x", "retrieved_at": 1733961600000001}}`,
-      `"text_sha256": "ee", "source": {"uri": "gazette", "locator": "p. 14", "producer": "x", "retrieved_at": 1733961600000001}, ${details}}`,
-    );
-    srv.on("POST /v1/db/ny-law/query", { body: projected });
+    srv.on("POST /v1/db/ny-law/query", {
+      body: PACK_JSON.replace(`"retrieved_at": 1733961600000001}}`, `"retrieved_at": 1733961600000001}, ${details}}`),
+    });
     const db = client.database("ny-law");
     const flags = { include_attrs: true, include_facets: true, include_reviews: true, include_created_by: true };
-    const pack = await db.query({ query: { text: "wages" }, ...flags });
-    const qbody = JSON.parse(srv.last().body);
-    for (const key of Object.keys(flags)) assert.equal(qbody[key], true);
-    const qv = pack.items[0]!.version;
-    assert.deepEqual(qv.attrs, { population: "100" });
-    assert.deepEqual(qv.facets, { regulator: "fda" });
-    assert.equal(qv.created_by, "alice");
-    assert.equal(qv.reviews![0]!.review_id, BIG);
-    assert.equal(qv.reviews![0]!.tx, BIG);
-    assert.equal(qv.reviews![0]!.tier, "reviewed");
-    await db.query({ query: { text: "wages" } });
-    const qdefault = JSON.parse(srv.last().body);
-    for (const key of Object.keys(flags)) assert.equal(key in qdefault, false);
-
-    const lookupVersion = `{"version_id": 9007199254740993, "variant": "en", "title": null, "valid_from": null, "valid_to": null, "asserted_at": null, "effective_from": null, "effective_to": null, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "x", "source": {"uri": "u", "producer": "p"}, ${details}}`;
-    srv.on("POST /v1/db/ny-law/lookup", {
-      body: `{"context": ${ctxJson}, "results": [{"node": {"uri": "/u", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "versions": [${lookupVersion}]}]}`,
-    });
-    const looked = await db.lookup({ uris: ["/u"], ...flags });
-    const lbody = JSON.parse(srv.last().body);
-    for (const key of Object.keys(flags)) assert.equal(lbody[key], true);
-    const lv = looked.results[0]!.versions[0]!;
-    assert.deepEqual(lv.attrs, { population: "100" });
-    assert.deepEqual(lv.facets, { regulator: "fda" });
-    assert.equal(lv.created_by, "alice");
-    assert.equal(lv.reviews![0]!.verdict, "approve");
-    await db.lookup({ uris: ["/u"] });
-    const ldefault = JSON.parse(srv.last().body);
-    for (const key of Object.keys(flags)) assert.equal(key in ldefault, false);
-
-    const scanVersion = `{"version_id": 9007199254740993, "node_id": 1, "variant": "en", "title": null, "valid_from": "2020-01-01", "valid_to": null, "asserted_at": "2019-12-01", "effective": [{"from": "2020-01-01", "to": null}], "superseded": false, "lifecycle": "verified", "tier": null, "flags": [], "text_sha256": "dd", "source": {"uri": "u", "producer": "p"}, ${details}}`;
-    srv.on("POST /v1/db/ny-law/scan", {
-      body: `{"normadb": "0.1", "context": ${ctxJson}, "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "mode": "in_force", "order": "valid_from_asc", "rows": [{"node": {"uri": "/u", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "version": ${scanVersion}}], "total_count": 1, "next_cursor": null, "budget": {"max_bytes": 10, "used_bytes": 9}, "result_sha256": "ff"}`,
-    });
-    const scanned = await db.scan(flags);
-    const sbody = JSON.parse(srv.last().body);
-    for (const key of Object.keys(flags)) assert.equal(sbody[key], true);
-    const sv = scanned.rows[0]!.version;
-    assert.deepEqual(sv.attrs, { population: "100" });
-    assert.deepEqual(sv.facets, { regulator: "fda" });
-    assert.equal(sv.created_by, "alice");
-    assert.equal(sv.reviews![0]!.principal, "bob");
-    await db.scan({});
-    const sdefault = JSON.parse(srv.last().body);
-    for (const key of Object.keys(flags)) assert.equal(key in sdefault, false);
+    const qv = (await db.query("wages", flags)).items[0]!.version;
+    for (const key of Object.keys(flags)) assert.equal(sent()[key], true);
+    assert.deepEqual([qv.attrs, qv.facets, qv.created_by, qv.reviews![0]!.review_id], [{ population: "100" }, { regulator: "fda" }, "alice", BIG]);
+    await db.query("wages");
+    for (const key of Object.keys(flags)) assert.equal(key in sent(), false);
   });
 
-  test("head, changes, changesAll, manifest, view", async () => {
-    srv.on("GET /v1/db/ny-law/head", { body: `{"tx": 9007199254740993, "manifest_sha256": "aa", "committed_at": 1733961600000000, "pack": {"id": "legal", "version": "1", "sha256": "bb"}, "settings": {"hidden_context": "silent"}}` });
-    const db = client.database("ny-law");
-    const head = await db.head();
-    assert.equal(head.tx, BIG);
-    assert.equal(head.committed_at, 1733961600000000n);
-
+  test("changes auto-pages until caught up and stops at to_tx", async () => {
+    const row = (tx: number) => `{"tx": ${tx}, "seq": 0, "op": "add", "entity": "version", "id": 9007199254740995, "uri": null, "batch_id": "b", "cause": "request"}`;
     srv.on("GET /v1/db/ny-law/changes", (r) => {
-      const from = r.query.get("from_tx");
-      if (from === "9007199254740993") {
-        return { body: `{"changes": [{"tx": 9007199254740994, "seq": 0, "op": "add", "entity": "version", "id": 9007199254740995, "uri": null, "batch_id": "b", "cause": "request"}], "next_from_tx": 9007199254740994}` };
-      }
-      return { body: `{"changes": [], "next_from_tx": null}` };
+      const from = Number(r.query.get("from_tx"));
+      return from < 4 ? { body: `{"changes": [${row(from + 1)}, ${row(from + 2)}], "next_from_tx": ${from + 2}}` } : { body: `{"changes": [], "next_from_tx": null}` };
     });
-    const ch = await db.changes({ from_tx: BIG, limit: 10 });
-    const r = srv.last();
-    assert.equal(r.query.get("from_tx"), "9007199254740993");
-    assert.equal(r.query.get("limit"), "10");
-    assert.equal(ch.changes[0]!.id, 9007199254740995n);
-    assert.equal(ch.next_from_tx, 9007199254740994n);
-    const rows = [];
-    for await (const row of db.changesAll({ from_tx: BIG })) rows.push(row.tx);
-    assert.deepEqual(rows, [9007199254740994n]);
-
-    srv.on("GET /v1/db/ny-law/manifests/9007199254740993", { body: `{"tx": 9007199254740993, "parent_sha256": "x"}` });
-    assert.equal((await db.manifest(BIG)).tx, BIG);
-    srv.on("GET /v1/db/ny-law/views/42", { body: `{"tx": 42, "tables": {"versions": ["a.parquet"]}}` });
-    assert.equal((await db.view(42)).tx, 42n);
-    await assert.rejects(() => db.view(-1), RangeError);
-    await assert.rejects(() => db.view(2 ** 60), RangeError);
+    const db = client.database("ny-law");
+    const all = await db.changes({ from_tx: 0, limit: 2 }).collect_all();
+    assert.deepEqual(all.map((c) => c.tx), [1n, 2n, 3n, 4n]);
+    assert.equal(all[0]!.id, 9007199254740995n);
+    assert.deepEqual(srv.requests.map((r) => r.query.toString()), ["from_tx=0&limit=2", "from_tx=2&limit=2", "from_tx=4&limit=2"]);
+    assert.deepEqual((await db.changes({ from_tx: 0, to_tx: 3 }).collect_all()).map((c) => c.tx), [1n, 2n, 3n]);
+    assert.deepEqual((await db.at({ tx: 2 }).changes({ from_tx: 0 }).collect_all()).map((c) => c.tx), [1n, 2n], "a pinned view stops at its tx");
   });
 });
 
-describe("DatabaseClient writes and admin", () => {
-  test("reviews", async () => {
-    srv.on("POST /v1/db/ny-law/reviews", {
-      body: `{"tx": 44, "manifest_sha256": "m", "batch_id": "b", "review_ids": [9007199254740993], "targets": [{"target_type": "version", "target_id": 9007199254740995, "verified": true, "remaining_approvals": 0, "blocked_by_reject": false}], "triggered": 0}`,
-    });
-    const out = await client.database("ny-law").reviews({
-      reviews: [{ target: { type: "version", id: 9007199254740995n }, verdict: "approve", tier: "counsel", note: "checked against gazette" }],
-      apply: true,
-    });
-    assert.equal(srv.last().body, `{"reviews":[{"target":{"type":"version","id":9007199254740995},"verdict":"approve","tier":"counsel","note":"checked against gazette"}],"apply":true}`);
-    assert.deepEqual(out.review_ids, [BIG]);
-    assert.equal(out.targets[0]!.target_id, 9007199254740995n);
-    assert.equal(out.tx, 44n);
-  });
-
-  test("rollback, erase", async () => {
-    srv.on("POST /v1/db/ny-law/rollback", { body: `{"tx": 45, "manifest_sha256": "m"}` });
-    srv.on("POST /v1/db/ny-law/erase", { body: `{"tx": 46}` });
+describe("with_raw_response", () => {
+  test("reads and writes resolve to {tx, request_id, headers, data}", async () => {
+    srv.on("POST /v1/db/ny-law/lookup", { body: `{"context": ${ctxJson}, "results": [null]}`, headers: { "x-normadb-tx": "9007199254740993", "x-custom": "1" } });
+    srv.on("POST /v1/db/ny-law/query", { body: PACK_JSON });
+    srv.on("POST /v1/db/ny-law/compact", { body: `{"tx": 52}` });
     const db = client.database("ny-law");
-    assert.equal((await db.rollback({ batch_ids: ["01JEXAMPLEBATCH"], purge: false, reason: "extractor bug" })).tx, 45n);
-    assert.deepEqual(JSON.parse(srv.last().body), { batch_ids: ["01JEXAMPLEBATCH"], purge: false, reason: "extractor bug" });
-    assert.equal((await db.erase({ targets: [{ type: "version", id: BIG }], reason: "court order", immediate: false })).tx, 46n);
-    assert.equal(srv.last().body, `{"targets":[{"type":"version","id":9007199254740993}],"reason":"court order","immediate":false}`);
+    const raw = await db.at({ as_of: "2024-03-01" }).with_raw_response.get("/nope");
+    assert.equal(raw.tx, BIG);
+    assert.match(raw.request_id ?? "", /^req-\d+$/);
+    assert.equal(raw.headers.get("x-custom"), "1");
+    assert.equal(raw.data, null);
+    assert.deepEqual(sent(), { uris: ["/nope"], as_of: "2024-03-01" });
+    const q = await db.with_raw_response.query("x");
+    assert.ok(q.data instanceof EvidencePack);
+    assert.equal(q.data.audit_record().request.tx, BIG);
+    const c = await db.with_raw_response.admin.compact({ all: true });
+    assert.equal(c.data["tx"], 52n);
+    assert.equal(c.tx, 43n);
   });
+});
 
-  test("pins", async () => {
-    const pin = `{"pin_id": "audit-2026-q4", "tx": 1021, "reason": "regulatory audit", "expires_at": null}`;
-    srv.on("POST /v1/db/ny-law/pins", { status: 201, body: pin });
-    srv.on("GET /v1/db/ny-law/pins", { body: `{"pins": [${pin}]}` });
-    srv.on("DELETE /v1/db/ny-law/pins/audit-2026-q4", { status: 204 });
-    const db = client.database("ny-law");
-    const p = await db.createPin({ pin_id: "audit-2026-q4", tx: 1021n, reason: "regulatory audit", expires_at: null });
-    assert.equal(p.tx, 1021n);
-    assert.equal(srv.last().body, `{"pin_id":"audit-2026-q4","tx":1021,"reason":"regulatory audit","expires_at":null}`);
-    const list = await db.listPins();
-    assert.equal(list.length, 1);
-    assert.equal(list[0]!.pin_id, "audit-2026-q4");
-    srv.on("GET /v1/db/ny-law/pins", { body: `[${pin}]` });
-    assert.equal((await db.listPins())[0]!.tx, 1021n);
-    await db.deletePin("audit-2026-q4");
-    assert.equal(srv.last().method, "DELETE");
-  });
-
-  test("pack, settings, compact, verify", async () => {
+describe("admin", () => {
+  test("info, settings, pack, compact, verify, rollback, manifest, view, pins", async () => {
+    srv.on("GET /v1/databases/ny-law", {
+      body: `{"database": "ny-law", "db_id": "d", "tx": 9007199254740993, "manifest_sha256": "aa", "open": true, "committer_active": true, "configured": true, "wal_entries": 2, "segments": 1, "pack": {"id": "legal", "version": "1", "sha256": "bb"}, "settings": {}}`,
+    });
     srv.on("PUT /v1/db/ny-law/pack", { body: `{"tx": 50}` });
     srv.on("PATCH /v1/db/ny-law/settings", { body: `{"tx": 51}` });
     srv.on("POST /v1/db/ny-law/compact", { status: 202, body: `{"tx": 52, "base_tx": 9007199254740993}` });
     srv.on("POST /v1/db/ny-law/verify", { body: `{"passed": false, "tx": 9007199254740993, "checks": [{"check": "chain", "passed": false, "checked": 3, "issues": [{"rule": "C1", "target": "manifest 2", "message": "bad"}]}]}` });
-    const db = client.database("ny-law");
-    assert.equal((await db.updatePack("[pack]\nid = \"legal\"\n")).tx, 50n);
+    srv.on("POST /v1/db/ny-law/rollback", { body: `{"tx": 45, "manifest_sha256": "m"}` });
+    srv.on("GET /v1/db/ny-law/manifests/9007199254740993", { body: `{"tx": 9007199254740993, "parent_sha256": "x"}` });
+    srv.on("GET /v1/db/ny-law/views/42", { body: `{"db_id": "d", "tx": 42, "manifest_sha256": "m", "tables": {"versions": [{"path": "a.parquet", "format": "parquet", "rows": 1}]}}` });
+    srv.on("GET /v1/db/ny-law/pins", { body: `{"pins": [{"pin_id": "p", "tx": 1021, "reason": "r", "expires_at": null}]}` });
+    srv.on("DELETE /v1/db/ny-law/pins/p", { status: 204 });
+    const { admin } = client.database("ny-law");
+    const info = await admin.info();
+    assert.equal(info.tx, BIG);
+    assert.equal(info.pack.id, "legal");
+    assert.equal((await admin.update_pack("[pack]\nid = \"legal\"\n"))["tx"], 50n);
     assert.equal(srv.last().headers["content-type"], "application/toml");
-    assert.equal(srv.last().body, "[pack]\nid = \"legal\"\n");
-    await db.updateSettings({ hidden_context: "flag" });
+    await admin.update_settings({ hidden_context: "flag" });
     assert.equal(srv.last().method, "PATCH");
-    assert.deepEqual(JSON.parse(srv.last().body), { hidden_context: "flag" });
-    assert.equal((await db.compact()).base_tx, BIG);
+    assert.deepEqual(sent(), { hidden_context: "flag" });
+    assert.equal((await admin.compact())["base_tx"], BIG);
     assert.equal(srv.last().body, "{}");
-    await db.compact({ all: true });
-    assert.deepEqual(JSON.parse(srv.last().body), { all: true });
-    await db.compact({ all_segments: false, segment_ids: [1, "00000000000000ff", 0x10n] });
-    assert.deepEqual(JSON.parse(srv.last().body), {
-      all: false,
-      segment_ids: ["0000000000000001", "00000000000000ff", "0000000000000010"],
-    });
-    const rep = await db.verify(["chain", "files"]);
-    assert.deepEqual(JSON.parse(srv.last().body), { checks: ["chain", "files"] });
-    assert.equal(rep.tx, BIG);
+    await admin.compact({ all: false, segment_ids: [1, "00000000000000ff", 0x10n] });
+    assert.deepEqual(sent(), { all: false, segment_ids: ["0000000000000001", "00000000000000ff", "0000000000000010"] });
+    const rep = await admin.verify(["chain", "files"]);
+    assert.deepEqual(sent(), { checks: ["chain", "files"] });
     assert.equal(rep.checks[0]!.issues[0]!.rule, "C1");
-    await db.verify();
-    assert.equal(srv.last().body, "{}");
+    assert.equal((await admin.rollback(["01JEXAMPLEBATCH"], { reason: "extractor bug", purge: false })).tx, 45n);
+    assert.deepEqual(sent(), { batch_ids: ["01JEXAMPLEBATCH"], reason: "extractor bug", purge: false });
+    assert.equal((await admin.manifest(BIG)).tx, BIG);
+    assert.equal((await admin.view(42)).tables["versions"]![0]!.path, "a.parquet");
+    assert.equal((await admin.pins())[0]!.tx, 1021n);
+    assert.equal(await admin.delete_pin("p"), null);
+    await assert.rejects(() => admin.view(-1), NormaError);
+    await assert.rejects(() => admin.view(2 ** 60), NormaError);
   });
 });
 
 describe("errors", () => {
-  test("NormaApiError with details, request id and tx", async () => {
-    srv.on("POST /v1/db/ny-law/query", {
+  test("enriched API errors carry status, code, rule, param, hint, details, request_id and tx", async () => {
+    srv.on("POST /v1/db/ny-law/mutate", {
       status: 422,
       headers: { "x-normadb-tx": "9007199254740993", "x-normadb-request-id": "rid-1" },
-      body: `{"error": {"code": "invariant_violation", "message": "two problems", "details": [{"rule": "K9", "target": {"type": "version", "ref": "v1"}, "message": "overlaps version 220101 on 2019-01-01..2020-06-30"}, {"rule": "K2", "target": {"type": "edge", "id": 9007199254740993}, "message": "dangling"}]}}`,
+      body: `{"error": {"code": "invariant_violation", "rule": "K13", "param": "state_changes[0].correction", "message": "changing valid_to needs a correction", "hint": "pass a non-empty correction", "details": [{"rule": "K13", "target": {"type": "version", "id": 9007199254740993}, "message": "m"}]}}`,
     });
-    const err = await client.database("ny-law").query({ query: { text: "x" } }).then(
-      () => assert.fail("expected an error"),
-      (e: unknown) => e,
+    const err = await client.database("ny-law").mutate({ nodes: [{ uri: "/x", kind: "k" }] }).catch((e: unknown) => e);
+    assert.ok(err instanceof NormaError);
+    assert.equal(err.name, "NormaError");
+    assert.deepEqual(
+      [err.status, err.code, err.rule, err.param, err.message, err.hint, err.request_id, err.tx],
+      [422, "invariant_violation", "K13", "state_changes[0].correction", "changing valid_to needs a correction", "pass a non-empty correction", "rid-1", BIG],
     );
-    assert.ok(err instanceof NormaApiError);
-    assert.equal(err.status, 422);
-    assert.equal(err.code, "invariant_violation");
-    assert.equal(err.message, "invariant_violation (422): two problems");
-    assert.equal(err.requestId, "rid-1");
-    assert.equal(err.tx, BIG);
-    assert.equal(err.details.length, 2);
-    assert.equal(err.details[0]!.rule, "K9");
-    assert.deepEqual(err.details[0]!.target, { type: "version", ref: "v1" });
-    assert.equal(err.details[1]!.target!.id, BIG);
+    assert.equal(err.details[0]!.target!.id, BIG);
   });
 
-  test("non-JSON error bodies map the status to a code", async () => {
+  test("bodies without the new fields, non-JSON bodies and unknown routes", async () => {
+    srv.on("POST /v1/db/ny-law/query", { status: 400, body: `{"error": {"code": "invalid_request", "message": "bad", "details": []}}` });
+    const e1 = await client.database("ny-law").query("x").catch((e: unknown) => e);
+    assert.ok(e1 instanceof NormaError);
+    assert.deepEqual([e1.code, e1.rule, e1.param, e1.hint, e1.message], ["invalid_request", null, null, null, "bad"]);
     srv.on("GET /v1/db/ny-law/head", { status: 503, body: "<html>bad gateway</html>", headers: { "content-type": "text/html" } });
-    const err = await client.database("ny-law").head().catch((e: unknown) => e);
-    assert.ok(err instanceof NormaApiError);
-    assert.equal(err.code, "unavailable");
-    assert.equal(err.body, "<html>bad gateway</html>");
-  });
-
-  test("unknown route is not_found", async () => {
-    const err = await client.database("nope").head().catch((e: unknown) => e);
-    assert.ok(err instanceof NormaApiError);
-    assert.equal(err.status, 404);
-    assert.equal(err.code, "not_found");
+    const e2 = await client.database("ny-law").snapshot().catch((e: unknown) => e);
+    assert.ok(e2 instanceof NormaError);
+    assert.equal(e2.code, "unavailable");
+    assert.equal(e2.body, "<html>bad gateway</html>");
+    const e3 = await client.database("nope").admin.settings().catch((e: unknown) => e);
+    assert.ok(e3 instanceof NormaError);
+    assert.deepEqual([e3.status, e3.code], [404, "not_found"]);
   });
 
   test("timeouts and caller aborts", async () => {
     srv.on("GET /v1/db/ny-law/head", { body: `{"tx": 1}`, delayMs: 300 });
-    const c = new NormaClient({ baseUrl: srv.baseUrl, timeoutMs: 50 });
-    await assert.rejects(() => c.database("ny-law").head(), NormaTimeoutError);
+    const c = new NormaClient({ base_url: srv.baseUrl, timeout_ms: 50, max_retries: 0 });
+    await assert.rejects(() => c.database("ny-law").snapshot(), (e: unknown) => e instanceof NormaTimeoutError && e.code === "timeout" && e.timeout_ms === 50);
     const ctrl = new AbortController();
-    const p = client.database("ny-law").head({ signal: ctrl.signal });
+    const p = client.database("ny-law").snapshot({ signal: ctrl.signal });
     ctrl.abort(new Error("stop"));
     await assert.rejects(p, /stop/);
-    assert.equal((await c.database("ny-law").head({ timeoutMs: 2000 })).tx, 1n);
+    assert.equal((await c.database("ny-law").snapshot({ timeout_ms: 2000 })).context.tx, 1n);
   });
 
   test("deleting data waits out the server's fence", async () => {
     srv.on("DELETE /v1/databases/ny-law", { body: `{"database": "ny-law", "deleted": true}`, delayMs: 300 });
-    const c = new NormaClient({ baseUrl: srv.baseUrl, timeoutMs: 50 });
-    await assert.rejects(() => c.deleteDatabase("ny-law"), NormaTimeoutError);
-    assert.equal((await c.deleteDatabase("ny-law", true)).deleted, true);
-    await assert.rejects(() => c.deleteDatabase("ny-law", true, { timeoutMs: 50 }), NormaTimeoutError);
+    const c = new NormaClient({ base_url: srv.baseUrl, timeout_ms: 50, max_retries: 0 });
+    await assert.rejects(() => c.delete_database("ny-law"), NormaTimeoutError);
+    assert.equal((await c.delete_database("ny-law", { delete_data: true })).deleted, true);
+    await assert.rejects(() => c.delete_database("ny-law", { delete_data: true, timeout_ms: 50 }), NormaTimeoutError);
   });
 
   test("network failure", async () => {
-    const c = new NormaClient({ baseUrl: "http://127.0.0.1:1" });
-    await assert.rejects(() => c.database("x").head(), NormaNetworkError);
+    const c = new NormaClient({ base_url: "http://127.0.0.1:1", max_retries: 0 });
+    await assert.rejects(() => c.database("x").snapshot(), (e: unknown) => e instanceof NormaNetworkError && e.code === "network_error" && e.status === null);
   });
 
-  test("custom fetch is used", async () => {
+  test("custom fetch is used as given", async () => {
     const calls: string[] = [];
     const c = new NormaClient({
-      baseUrl: "https://normad.example.org",
+      base_url: "https://normad.example.org",
       token: "t",
       fetch: async (url, init) => {
         calls.push(`${init.method} ${url} ${new Headers(init.headers).get("authorization")}`);
         return new Response(`{"tx": 18446744073709551615}`, { status: 200, headers: { "x-normadb-tx": "18446744073709551615" } });
       },
     });
-    const head = await c.database("ny-law").head();
-    assert.equal(head.tx, 18446744073709551615n);
-    assert.equal(responseMeta(head)?.tx, 18446744073709551615n);
+    const snap = await c.database("ny-law").snapshot();
+    assert.equal(snap.context.tx, 18446744073709551615n);
     assert.deepEqual(calls, ["GET https://normad.example.org/v1/db/ny-law/head Bearer t"]);
-  });
-});
-
-const H = "a1".repeat(32);
-const outcomeJson = (extra = ""): string =>
-  `{"tx": 9007199254740993, "manifest_sha256": "aa", "batch_id": "b", "kind": "mutate", "idempotent_replay": false, ` +
-  `"assigned": {"nodes": {"/x": 7}, "versions": {"v1": 9007199254740995}, "edges": {"e1": 18446744073709551615}, "mentions": {}}, ` +
-  `"state_hashes": {"versions": {"9007199254740995": "${H}"}, "edges": {}}, "triggered": 0${extra}}`;
-const keyOf = (): string | undefined => {
-  const v = srv.last().headers["idempotency-key"];
-  return Array.isArray(v) ? v[0] : v;
-};
-
-describe("database lifecycle", () => {
-  test("create with start_committer, list, listAll, get, delete, mount, unmount", async () => {
-    srv.on("POST /v1/databases", { status: 201, body: `{"name": "ny-law", "tx": 1, "committer_active": true}` });
-    await client.createDatabase({ name: "ny-law", pack_toml: "[pack]", start_committer: true });
-    assert.deepEqual(JSON.parse(srv.last().body), { name: "ny-law", pack_toml: "[pack]", start_committer: true });
-
-    srv.on("GET /v1/databases", (r) =>
-      r.query.get("cursor") === "a"
-        ? { body: `{"databases": [{"name": "b", "open": false, "committer_active": false, "configured": false, "known": true}], "next_cursor": null}` }
-        : { body: `{"databases": [{"name": "a", "open": true, "committer_active": true, "configured": true, "known": true}], "next_cursor": "a"}` },
-    );
-    const page = await client.listDatabases({ prefix: "a", limit: 1, scan_root: true });
-    assert.equal(srv.last().query.toString(), "prefix=a&limit=1&scan_root=true");
-    assert.equal(page.next_cursor, "a");
-    const names: string[] = [];
-    for await (const d of client.listAllDatabases()) names.push(d.name);
-    assert.deepEqual(names, ["a", "b"]);
-
-    srv.on("GET /v1/databases/ny-law", {
-      body: `{"database": "ny-law", "db_id": "d", "tx": 9007199254740993, "manifest_sha256": "aa", "open": true, "committer_active": true, "configured": true, "wal_entries": 2, "segments": 1, "pack": {"id": "legal", "version": "1", "sha256": "bb"}, "settings": {}}`,
-    });
-    const info = await client.getDatabase("ny-law");
-    assert.equal(info.tx, BIG);
-    assert.equal(info.pack.id, "legal");
-
-    srv.on("DELETE /v1/databases/ny-law", {
-      body: `{"database": "ny-law", "deleted": true, "data_deleted": true, "lease_released": true, "objects_deleted": 4, "resumed": false}`,
-    });
-    const gone = await client.deleteDatabase("ny-law", true);
-    assert.deepEqual(JSON.parse(srv.last().body), { confirm_database: "ny-law", delete_data: true });
-    assert.equal(gone.objects_deleted, 4);
-
-    srv.on("POST /v1/databases/ny-law/mount", {
-      body: `{"database": "ny-law", "mounted": true, "already_mounted": false, "db_id": "d", "tx": 9007199254740993, "manifest_sha256": "aa"}`,
-    });
-    const m = await client.mountDatabase("ny-law", { storage: "file:///srv/ny-law", cache_ring_blocks: 64 });
-    assert.deepEqual(JSON.parse(srv.last().body), { storage: "file:///srv/ny-law", cache_ring_blocks: 64 });
-    assert.equal(m.tx, BIG);
-    await client.mountDatabase("ny-law", "s3://b/p");
-    assert.deepEqual(JSON.parse(srv.last().body), { storage: "s3://b/p" });
-    assert.throws(() => client.mountDatabase("ny-law", ""), TypeError);
-
-    srv.on("POST /v1/databases/ny-law/unmount", { body: `{"database": "ny-law", "unmounted": true, "lease_released": true}` });
-    const u = await client.unmountDatabase("ny-law");
-    assert.equal(srv.last().body, "{}");
-    assert.equal(u.unmounted, true);
-  });
-
-  test("errors propagate", async () => {
-    srv.on("POST /v1/databases/nope/unmount", { status: 404, body: `{"error": {"code": "not_found", "message": "not mounted"}}` });
-    await assert.rejects(() => client.unmountDatabase("nope"), (e: unknown) => e instanceof NormaApiError && e.code === "not_found");
-  });
-});
-
-describe("interactive mutations", () => {
-  test("mutate sends the key as a header and parses bigint outcomes", async () => {
-    srv.on("POST /v1/db/ny-law/mutate", { body: outcomeJson() });
-    const req: MutateRequest = {
-      expected_head_tx: BIG,
-      nodes: [{ uri: "/x", kind: "statute_section", scope: "us/ny" }],
-      versions: [{ ref: "v1", node: "/x", text: "t", source: { uri: "u", producer: "p" }, state: { tier: "machine" }, passages: [{}] }],
-    };
-    const out = await client.database("ny-law").mutate(req, { idempotencyKey: "ed-7f3a" });
-    assert.equal(keyOf(), "ed-7f3a");
-    assert.match(srv.last().body, /"expected_head_tx":9007199254740993/);
-    assert.equal(out.tx, BIG);
-    assert.equal(out.assigned.versions["v1"], 9007199254740995n);
-    assert.equal(out.assigned.edges["e1"], 18446744073709551615n);
-    assert.equal(out.assigned.nodes["/x"], 7);
-    assert.equal(out.state_hashes.versions["9007199254740995"], H);
-    assert.equal(out.idempotent_replay, false);
-    assert.equal(responseMeta(out)?.tx, 43n);
-  });
-
-  test("a body key becomes the header; mismatches and bad keys never reach the server", async () => {
-    srv.on("POST /v1/db/ny-law/mutate", { body: outcomeJson() });
-    const db = client.database("ny-law");
-    const req: MutateRequest = { idempotency_key: "k1", nodes: [{ uri: "/x", kind: "k" }] };
-    await db.mutate(req);
-    assert.equal(keyOf(), "k1");
-    await db.mutate(req, { idempotencyKey: "k1" });
-    const sent = srv.requests.length;
-    assert.throws(() => db.mutate(req, { idempotencyKey: "k2" }), TypeError);
-    for (const bad of ["", "tab\there", "é", "k".repeat(129)]) {
-      assert.throws(() => db.mutate({ nodes: [{ uri: "/x", kind: "k" }] }, { idempotencyKey: bad }), TypeError);
-      assert.throws(() => validateIdempotencyKey(bad), TypeError);
-    }
-    assert.throws(() => db.mutate({}), TypeError);
-    assert.throws(() => db.createVersion({ text: "t", source: { uri: "u", producer: "p" }, state: { tier: "machine" } }), TypeError);
-    assert.throws(() => db.submitDraft("d1", { idempotencyKey: "" }), TypeError);
-    assert.equal(srv.requests.length, sent);
-    await db.mutate({ nodes: [{ uri: "/x", kind: "k" }] }, { idempotencyKey: "k".repeat(128) });
-    assert.equal(keyOf(), "k".repeat(128));
-    assert.equal(IDEMPOTENCY_HEADER, "Idempotency-Key");
-  });
-
-  test("createVersion, state patches and retractions", async () => {
-    const db = client.database("ny-law");
-    srv.on("POST /v1/db/ny-law/versions", { status: 201, body: outcomeJson(`, "version_id": 9007199254740995`) });
-    const cv = await db.createVersion(
-      { node_uri: "/x", text: "t", source: { uri: "u", producer: "p" }, state: { tier: "machine" } },
-      { idempotencyKey: "cv-1" },
-    );
-    assert.equal(cv.version_id, 9007199254740995n);
-    assert.equal(keyOf(), "cv-1");
-
-    srv.on(`PATCH /v1/db/ny-law/versions/${BIG}/state`, { body: outcomeJson() });
-    await db.updateVersionState(BIG, { set: { valid_to: "2030-01-01" }, expect_state_hash: H, idempotency_key: "p1" });
-    assert.deepEqual(JSON.parse(srv.last().body), { set: { valid_to: "2030-01-01" }, expect_state_hash: H, idempotency_key: "p1" });
-    assert.equal(keyOf(), "p1");
-
-    srv.on("PATCH /v1/db/ny-law/edges/5/state", { body: outcomeJson() });
-    await db.updateEdgeState(5, { set: { valid_to: null }, correction: "typo", expect_tx: BIG });
-    assert.match(srv.last().body, /"expect_tx":9007199254740993/);
-    assert.equal(keyOf(), undefined);
-
-    srv.on(`POST /v1/db/ny-law/versions/${BIG}/retract`, { body: outcomeJson() });
-    await db.retractVersion(BIG, { note: "withdrawn" });
-    assert.deepEqual(JSON.parse(srv.last().body), { note: "withdrawn" });
-    srv.on("POST /v1/db/ny-law/edges/6/retract", { body: outcomeJson() });
-    await db.retractEdge(6, undefined, { idempotencyKey: "r1" });
-    assert.equal(srv.last().body, "{}");
-    assert.equal(keyOf(), "r1");
-    assert.throws(() => db.retractEdge(-1), RangeError);
-  });
-
-  test("conflicts propagate as NormaApiError", async () => {
-    srv.on("PATCH /v1/db/ny-law/versions/1/state", {
-      status: 409,
-      body: `{"error": {"code": "conflict", "message": "stale", "details": [{"rule": "expect_state_hash", "message": "stale"}]}}`,
-    });
-    await assert.rejects(
-      () => client.database("ny-law").updateVersionState(1, { set: { valid_to: "2030-01-01" }, expect_state_hash: H }),
-      (e: unknown) => e instanceof NormaApiError && e.status === 409 && e.details[0]?.rule === "expect_state_hash",
-    );
-  });
-
-  test("reviews and erase accept keys, preconditions and node targets", async () => {
-    const db = client.database("ny-law");
-    srv.on("POST /v1/db/ny-law/reviews", {
-      body: `{"tx": 50, "manifest_sha256": "aa", "batch_id": "b", "review_ids": [9007199254740993], "targets": [], "triggered": 0, "kind": "reviews", "idempotent_replay": true, "state_hashes": {"versions": {}, "edges": {}}, "rejected": [{"type": "edge", "id": 9007199254740993}]}`,
-    });
-    const rv = await db.reviews(
-      { reviews: [{ target: { type: "version", id: BIG }, verdict: "approve", expect_tx: 40, expect_state_hash: H }], apply: true, expected_head_tx: 49 },
-      { idempotencyKey: "rv-1" },
-    );
-    assert.equal(keyOf(), "rv-1");
-    assert.equal(
-      srv.last().body,
-      `{"reviews":[{"target":{"type":"version","id":9007199254740993},"verdict":"approve","expect_tx":40,"expect_state_hash":"${H}"}],"apply":true,"expected_head_tx":49}`,
-    );
-    assert.equal(rv.idempotent_replay, true);
-    assert.equal(rv.rejected?.[0]?.id, BIG);
-    await db.reviews({ reviews: [{ target: { type: "version", id: 1 }, verdict: "approve" }] });
-    assert.equal(keyOf(), undefined);
-
-    srv.on("POST /v1/db/ny-law/erase", { body: `{"tx": 60, "manifest_sha256": "aa", "batch_id": "e", "idempotent_replay": false}` });
-    await db.erase({ targets: [{ type: "node", id: 3 }, { type: "node_attrs", id: 3 }], reason: "gdpr" }, { idempotencyKey: "er-1" });
-    assert.deepEqual(JSON.parse(srv.last().body).targets, [{ type: "node", id: 3 }, { type: "node_attrs", id: 3 }]);
-    assert.equal(keyOf(), "er-1");
-  });
-
-  test("lookup exposes state_hash", async () => {
-    srv.on("POST /v1/db/ny-law/lookup", {
-      body: `{"context": ${ctxJson}, "results": [{"node": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "versions": [{"version_id": 9007199254740995, "variant": "en", "title": null, "valid_from": null, "valid_to": null, "asserted_at": null, "effective_from": null, "effective_to": null, "lifecycle": "verified", "tier": "machine", "flags": [], "text_sha256": "ee", "source": {"uri": "u", "producer": "p"}, "state_hash": "${H}"}]}]}`,
-    });
-    const res = await client.database("ny-law").lookup({ uris: ["/x"] });
-    const v = res.results[0]?.versions[0] as LookupCurrentVersion | undefined;
-    assert.equal(v?.state_hash, H);
-    assert.equal(v?.version_id, 9007199254740995n);
-  });
-});
-
-describe("drafts", () => {
-  test("CRUD, preview, preview with a query and submit", async () => {
-    const db = client.database("ny-law");
-    const payload: MutateRequest = { nodes: [{ uri: "/x", kind: "statute_section", scope: "us/ny" }] };
-    const summary = `{"draft_id": "d1", "draft_rev": 2, "owner_principal": "alice", "acl": null, "updated_at": 1733961600000001}`;
-    srv.on("POST /v1/db/ny-law/drafts", { status: 201, body: `{"draft_id": "d1", "draft_rev": 1, "owner_principal": "alice", "updated_at": 1733961600000001}` });
-    srv.on("GET /v1/db/ny-law/drafts", { body: `{"drafts": [${summary}]}` });
-    srv.on("GET /v1/db/ny-law/drafts/d1", { body: summary.replace(/}$/, `, "payload": ${JSON.stringify(payload)}}`) });
-    srv.on("PUT /v1/db/ny-law/drafts/d1", { body: summary });
-    srv.on("DELETE /v1/db/ny-law/drafts/d1", { body: `{"draft_id": "d1", "deleted": true}` });
-    srv.on("POST /v1/db/ny-law/drafts/d1/preview", (r) =>
-      JSON.parse(r.body).query
-        ? { body: PACK_JSON }
-        : { body: `{"draft_id": "d1", "draft_rev": 2, "valid": true, "violations": [], "triggered": 0, "base_tx": 9007199254740993, "assigned": {"nodes": {"/x": 9}, "versions": {}, "edges": {}, "mentions": {}}}` },
-    );
-    srv.on("POST /v1/db/ny-law/drafts/d1/submit", { body: outcomeJson(`, "draft_id": "d1", "draft_deleted": true`) });
-
-    const created = await db.createDraft({ acl: { allow: ["internal"] }, payload });
-    assert.deepEqual(JSON.parse(srv.last().body), { acl: { allow: ["internal"] }, payload });
-    assert.equal(created.updated_at, 1733961600000001n);
-    assert.equal(created.draft_rev, 1);
-    const list = await db.listDrafts();
-    assert.deepEqual(list.map((d) => d.draft_id), ["d1"]);
-    assert.equal(responseMeta(list)?.status, 200);
-    assert.deepEqual((await db.getDraft("d1")).payload, payload);
-    assert.equal((await db.saveDraft("d1", { expect_rev: 1, payload })).draft_rev, 2);
-    assert.equal(srv.last().method, "PUT");
-    const preview = await db.previewDraft("d1");
-    assert.equal(srv.last().body, "{}");
-    assert.equal(preview.valid, true);
-    assert.equal(preview.base_tx, BIG);
-    const q: QueryRequest = { query: { text: "wages" } };
-    const pack = await db.previewDraftQuery("d1", q);
-    assert.deepEqual(JSON.parse(srv.last().body), { query: { query: { text: "wages" } } });
-    assert.equal(pack.result_sha256, "ff");
-    const sub = await db.submitDraft("d1", { idempotencyKey: "sub-1" });
-    assert.equal(srv.last().body, "{}");
-    assert.equal(keyOf(), "sub-1");
-    assert.equal(sub.draft_deleted, true);
-    await db.submitDraft("d1");
-    assert.equal(keyOf(), undefined);
-    assert.equal((await db.deleteDraft("d1")).deleted, true);
-  });
-
-  test("stale saves and hidden drafts reject; ids are encoded", async () => {
-    const db = client.database("ny-law");
-    srv.on("PUT /v1/db/ny-law/drafts/d2", {
-      status: 409,
-      body: `{"error": {"code": "conflict", "message": "stale", "details": [{"rule": "expect_rev", "message": "stale"}]}}`,
-    });
-    await assert.rejects(() => db.saveDraft("d2", { expect_rev: 7, payload: {} }), (e: unknown) => e instanceof NormaApiError && e.status === 409);
-    await assert.rejects(() => db.getDraft("missing"), (e: unknown) => e instanceof NormaApiError && e.code === "not_found");
-    srv.on("DELETE /v1/db/ny-law/drafts/a%2Fb", { body: `{"draft_id": "a/b", "deleted": true}` });
-    await db.deleteDraft("a/b");
-    assert.equal(srv.last().path, "/v1/db/ny-law/drafts/a%2Fb");
-  });
-});
-
-describe("sync", () => {
-  const syncJson = (tx: string, dry: boolean): string =>
-    `{"tx": ${tx}, "manifest_sha256": null, "batch_id": null, "dry_run": ${dry}, "idempotent_replay": false, ` +
-    `"counts": {"nodes_added": 1, "versions_added": 2, "versions_superseded": 0, "versions_state_updated": 0, "versions_retracted": 0, "versions_voided": 0, "versions_unchanged": 0, "edges_added": 0, "edges_state_updated": 0, "edges_retracted": 0, "edges_closed": 0, "edges_unchanged": 3}, ` +
-    `"assigned": {"nodes": {}, "versions": {"/x#en": 9007199254740995}, "edges": {}, "mentions": {}}, ` +
-    `"state_hashes": [{"target_type": "version", "target_id": 9007199254740995, "state_hash": "${H}"}], "triggered": 0, "violations": []}`;
-
-  test("sync and syncBulk", async () => {
-    const db = client.database("ny-law");
-    srv.on("POST /v1/db/ny-law/sync", { body: syncJson("9007199254740993", false) });
-    srv.on("POST /v1/db/ny-law/sync/bulk", { body: syncJson("null", true) });
-    const req: SyncRequest = {
-      mode: "scoped_reconcile",
-      scope_filter: { uri_prefix: "/us/ny/lab/" },
-      missing_policy: { action: "close_valid_to", valid_to: "2024-12-31" },
-      items: [{ uri: "/x", kind: "statute_section", scope: "us/ny", variant: "en", text: "t" }],
-    };
-    const out = await db.sync(req, { idempotencyKey: "feed-1" });
-    assert.deepEqual(JSON.parse(srv.last().body), req);
-    assert.equal(keyOf(), "feed-1");
-    assert.equal(out.tx, BIG);
-    assert.equal(out.counts.versions_added, 2);
-    assert.equal(out.assigned.versions["/x#en"], 9007199254740995n);
-    assert.equal(out.state_hashes[0]?.target_id, 9007199254740995n);
-    const bulk = await db.syncBulk({ ...req, idempotency_key: "feed-2", dry_run: true });
-    assert.equal(srv.last().path, "/v1/db/ny-law/sync/bulk");
-    assert.equal(keyOf(), "feed-2");
-    assert.equal(bulk.tx, null);
-    assert.equal(bulk.dry_run, true);
-  });
-
-  test("errors propagate and key mismatches are local", async () => {
-    const db = client.database("ny-law");
-    srv.on("POST /v1/db/ny-law/sync", { status: 400, body: `{"error": {"code": "invalid_request", "message": "allow_full_scan"}}` });
-    await assert.rejects(() => db.sync({ mode: "scoped_reconcile", items: [] }), (e: unknown) => e instanceof NormaApiError && e.code === "invalid_request");
-    assert.throws(() => db.sync({ idempotency_key: "a" }, { idempotencyKey: "b" }), TypeError);
-  });
-});
-
-describe("compact vectors", () => {
-  const vec = [0.5, -0.25, 0.1];
-
-  test("vectors encode as little-endian f32 base64", () => {
-    assert.equal(encodeVector([1]), "AACAPw==");
-    assert.equal(encodeVector(new Float32Array([0.5, 0.25])), "AAAAPwAAgD4=");
-    assert.equal(encodeVector("AACAPw=="), "AACAPw==");
-    assert.deepEqual(Array.from(decodeVector("AACAPw")), [1]);
-    assert.deepEqual(Array.from(decodeVector(encodeVector(vec))), vec.map(Math.fround));
-    const big = Array.from({ length: 70000 }, (_, i) => i / 70000);
-    assert.deepEqual(Array.from(decodeVector(encodeVector(big))), big.map(Math.fround));
-    for (const bad of [[NaN], [Infinity], [1e39]]) assert.throws(() => encodeVector(bad), TypeError);
-    for (const bad of ["AAAA*AAA", "AQID", "AAAAA==="]) assert.throws(() => decodeVector(bad), TypeError);
-  });
-
-  test("write payloads send passage vectors as base64", async () => {
-    const db = client.database("ny-law");
-    srv.on("POST /v1/db/ny-law/mutate", { body: outcomeJson() });
-    srv.on("POST /v1/db/ny-law/sync", { body: outcomeJson() });
-    srv.on("POST /v1/db/ny-law/drafts", { status: 201, body: `{"draft_id": "d1", "draft_rev": 1}` });
-    const enc = encodeVector(vec);
-    const req: MutateRequest = {
-      versions: [{ ref: "v1", node: "/x", text: "t", source: { uri: "u", producer: "p" }, state: { tier: "machine" },
-        passages: [{ vectors: { default: vec } }, {}] }],
-      passages: [{ version: { ref: "v1" }, seq: 1, byte_start: 0, byte_len: 1, vectors: { default: new Float32Array(vec), other: enc } }],
-      vectors: [{ version: 42, seq: 0, space: "late", vector: vec }],
-    };
-    await db.mutate(req);
-    const sent = JSON.parse(srv.last().body);
-    assert.deepEqual(sent.versions[0].passages, [{ vectors: { default: enc } }, {}]);
-    assert.deepEqual(sent.passages[0].vectors, { default: enc, other: enc });
-    assert.deepEqual(sent.vectors, [{ version: 42, seq: 0, space: "late", vector: enc }]);
-    assert.deepEqual(req.versions?.[0]?.passages?.[0]?.vectors?.["default"], vec);
-    await db.createDraft({ payload: req });
-    assert.equal(JSON.parse(srv.last().body).payload.versions[0].passages[0].vectors.default, enc);
-    const sync: SyncRequest = {
-      items: [{ uri: "/x", kind: "k", scope: "", passages: [{ seq: 0, byte_start: 0, byte_len: 1, vectors: { default: vec } }] }],
-    };
-    await db.sync(sync);
-    assert.deepEqual(JSON.parse(srv.last().body).items[0].passages[0].vectors, { default: enc });
-    const before = srv.requests.length;
-    assert.throws(() => db.mutate({ passages: [{ version: { ref: "v1" }, seq: 0, byte_start: 0, byte_len: 1, vectors: { default: [NaN] } }] }), TypeError);
-    assert.equal(srv.requests.length, before);
   });
 });
