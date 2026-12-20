@@ -200,6 +200,20 @@ Every error is a `NormaError` with `status`, `code`, `rule`, `param`, `hint`,
 `NotFoundError`, `UnavailableError`, ...). Local checks raise the same types
 with `status=None`.
 
+Before sending, every SDK refuses the same malformed reads with
+`invalid_request`, no status, and a `param` naming the wire member:
+`as_of` or `assertion_cutoff` not a `YYYY-MM-DD` day; a query without text
+or a vector (`query.text`) or with `retrieval.top_k` outside 1 to 100; a
+lookup without URIs or node IDs (`uris`); a traverse `limit` outside 1 to
+1000; a scan with `page.limit` outside 1 to 1000, a window or
+`include_superseded` outside mode `timeline` (`mode`), `window.from` not
+before `window.to` (`window`), two lower or two upper `valid_from` bounds,
+`text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
+version-only members on another target, or a timeline or `valid_from`
+mention scan (`target`); edge endpoint filters on another target (`filter`);
+and an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`).
+
 `max_retries` (default 2, 0 disables) retries with full-jitter exponential
 backoff from 0.5 s, doubling up to 8 s, or the integer `Retry-After` (at most
 30 s). A 503 is retried only when it carries `Retry-After`, the server's sign

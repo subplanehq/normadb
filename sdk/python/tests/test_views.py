@@ -148,6 +148,43 @@ def _paged_scan(pages: int, target: str = "versions") -> Any:
     return reply
 
 
+class LocalReadRefusalTests(ServerTestCase):
+    def test_local_read_refusals_name_the_wire_member_and_send_nothing(self) -> None:
+        db = self.db
+        many = [f"/n{i}" for i in range(101)]
+        cases: list[tuple[str, Any]] = [
+            ("uris", lambda: db.lookup([])),
+            ("limit", lambda: db.traverse("/a", direction="out", limit=0)),
+            ("limit", lambda: db.traverse("/a", direction="out", limit=1001)),
+            ("query.text", lambda: db.query("")),
+            ("query.text", lambda: db.query(vectors={})),
+            ("retrieval.top_k", lambda: db.query("x", top_k=0)),
+            ("retrieval.top_k", lambda: db.query("x", retrieval={"top_k": 101})),
+            ("as_of", lambda: db.at(as_of="2024-5-1").get("/a")),
+            ("assertion_cutoff", lambda: db.query("x", assertion_cutoff="x")),
+            ("page.limit", lambda: list(db.scan(limit=0))),
+            ("page.limit", lambda: list(db.scan(limit=1001))),
+            ("mode", lambda: list(db.scan(include_superseded=True))),
+            ("window", lambda: list(db.scan(mode="timeline", window={"from": "2024-01-01", "to": "2023-01-01"}))),
+            ("window.from", lambda: list(db.scan(mode="timeline", window={"from": "2024-1-01"}))),
+            ("valid_from", lambda: list(db.scan(valid_from={"gte": "2020-01-01", "gt": "2020-01-01"}))),
+            ("text.max_bytes_per_row", lambda: list(db.scan(text_max_bytes=0))),
+            ("budget.max_bytes", lambda: list(db.scan(max_bytes=0))),
+            ("target", lambda: list(db.scan(target="edges", text_max_bytes=64))),
+            ("target", lambda: list(db.scan(target="mentions", mode="timeline"))),
+            ("filter", lambda: list(db.scan(filter={"src_uri": "/a"}))),
+            ("filter.src_uris", lambda: list(db.scan(target="edges", filter={"src_uri": "/a", "src_uris": ["/b"]}))),
+            ("filter.dst_uris", lambda: list(db.scan(target="edges", filter={"dst_uris": many}))),
+        ]
+        for param, call in cases:
+            with self.subTest(param=param):
+                with self.assertRaises(InvalidRequestError) as cm:
+                    call()
+                self.assertEqual((cm.exception.status, cm.exception.code, cm.exception.param),
+                                 (None, "invalid_request", param))
+        self.assertEqual(self.server.requests, [])
+
+
 class PagingTests(ServerTestCase):
     def test_scan_is_lazy_and_follows_the_cursor(self) -> None:
         self.server.route("POST", "/v1/db/ny-law/scan", _paged_scan(3))

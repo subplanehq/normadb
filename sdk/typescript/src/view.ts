@@ -32,10 +32,12 @@ import type {
   ReplayRequest,
   RetrievalConfig,
   TextResult,
+  TraverseRequest,
   TraverseResult,
   Vector,
   VersionProjection,
 } from "./types.ts";
+import { check_lookup, check_query, check_read, check_scan, check_traverse } from "./validate.ts";
 
 /** Marks an option left out: the derived view keeps the parent's value. */
 export const UNSET: unique symbol = Symbol("normadb.UNSET");
@@ -130,11 +132,11 @@ export function query_request(text_or_opts: string | QueryOptions, more: QueryOp
   if (lang !== undefined) query.lang = lang;
   if (vectors !== undefined) query.vectors = { ...vectors };
   if (vector !== undefined) query.vectors = put(query.vectors, "default", vector, "vector");
-  if (query.text === undefined && query.vectors === undefined) throw invalid("a query needs text, vector or vectors", "text");
   const req = with_context(context, { query, ...rest }) as unknown as QueryRequest;
   if (scope !== undefined) req.filter = put(req.filter, "scope", Array.isArray(scope) ? scope : [scope], "scope");
   if (top_k !== undefined) req.retrieval = put(req.retrieval, "top_k", top_k, "top_k");
   if (max_tokens !== undefined) req.budget = put(req.budget, "max_tokens", max_tokens, "max_tokens");
+  check_query(req);
   return [call, req];
 }
 
@@ -265,6 +267,7 @@ export class ReadView {
   private async lookup_at<T>(uris: string[], opts: LookupOptions, pick: (r: LookupResult) => T): Promise<T> {
     const [call, rest] = split_call(opts);
     const req = with_context(this.context, { uris, ...rest }) as LookupRequest;
+    check_lookup(req);
     return this.read("/lookup", req, call, (b) => pick(b as LookupResult));
   }
 
@@ -272,13 +275,15 @@ export class ReadView {
   async text(version_id: IdInput, span: LocalSpan, opts: ReadParams & CallOptions = {}): Promise<TextResult> {
     const [call, rest] = split_call(opts);
     const req = with_context(this.context, { spans: [{ version_id, byte_start: span.byte_start, byte_len: span.byte_len }], ...rest });
+    check_read(req);
     return this.read("/text", req, call);
   }
 
   /** `POST /traverse`: one page of the edges at the node `uri`. */
   async traverse(uri: string, opts: TraverseOptions): Promise<TraverseResult> {
     const [call, { kinds, ...rest }] = split_call(opts);
-    const req = with_context(this.context, { node: uri, ...rest, ...(kinds !== undefined ? { edge_kinds: kinds } : {}) });
+    const req = with_context(this.context, { node: uri, ...rest, ...(kinds !== undefined ? { edge_kinds: kinds } : {}) }) as unknown as TraverseRequest;
+    check_traverse(req);
     return this.read("/traverse", req, call);
   }
 
@@ -290,6 +295,7 @@ export class ReadView {
   scan(opts: ScanOptions = {}): Pager<ScanRow | ScanEdgeRow | ScanMentionRow> {
     const [call, rest] = split_call(opts);
     const base = with_context(this.context, rest) as ScanRequest;
+    check_scan(base);
     const requester = this.requester.plain();
     const path = this.path;
     return new Pager(async function* () {

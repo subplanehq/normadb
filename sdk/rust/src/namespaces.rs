@@ -13,7 +13,7 @@ use crate::pack::EvidencePack;
 use crate::pin::CanonicalView;
 use crate::reads::into_future;
 use crate::transport::{enc, new_idempotency_key, Body, Call, Safety};
-use crate::validate::check_read;
+use crate::validate::check_query;
 use normadb_protocol::{
     CommitResult, CompactReport, CompactRequest, CreateDraftRequest, Draft, DraftCreated,
     DraftDeleted, DraftPreview, DraftSummary, HeadResponse, InputAcl, PackInfo, Pin, QueryRequest,
@@ -125,7 +125,7 @@ impl<'a, M: ResponseMode> Drafts<'a, M> {
         id: &str,
         query: &QueryRequest,
     ) -> Result<M::Output<EvidencePack>> {
-        check_read(&query.read)?;
+        check_query(query)?;
         let body = Body::json(&serde_json::json!({ "query": query }))?;
         let res = self
             .db

@@ -162,7 +162,7 @@ def query_body(
     if vs:
         q["vectors"] = vs
     if not q.get("text") and not vs:
-        raise invalid("query: give text, a vector or both", param="text")
+        raise invalid("a query needs text or a vector", param="query.text")
     body = ctx.body()
     body["query"] = q
     f = _filter(filter, _FILTER_KEYS, "filter")
@@ -172,9 +172,9 @@ def query_body(
         body["filter"] = f
     r = dict(retrieval or {})
     if top_k is not None:
-        _merge(r, "top_k", uint(top_k, "top_k", 100), "top_k")
-    if "top_k" in r and not 1 <= r["top_k"] <= 100:
-        raise invalid(f"top_k must be 1..100, got {r['top_k']!r}", param="top_k")
+        _merge(r, "top_k", uint(top_k, "retrieval.top_k", 100), "top_k")
+    if "top_k" in r and not 1 <= uint(r["top_k"], "retrieval.top_k") <= 100:
+        raise invalid(f"retrieval.top_k must be 1 to 100, got {r['top_k']!r}", param="retrieval.top_k")
     if r:
         body["retrieval"] = r
     if closure is None:
@@ -207,7 +207,7 @@ def lookup_body(
     if isinstance(uris, str):
         raise invalid("lookup takes a list of URIs; use get(uri) for one", param="uris")
     if not uris and not node_ids:
-        raise invalid("lookup: give uris, node_ids or both", param="uris")
+        raise invalid("a lookup needs at least one URI or node ID", param="uris")
     body = ctx.body()
     if uris:
         body["uris"] = list(uris)
@@ -259,7 +259,7 @@ def traverse_body(
     if direction not in ("in", "out"):
         raise invalid(f"direction must be 'in' or 'out', got {direction!r}", param="direction")
     if not 1 <= uint(limit, "limit") <= 1000:
-        raise invalid(f"limit must be 1..1000, got {limit!r}", param="limit")
+        raise invalid(f"limit must be 1 to 1000, got {limit!r}", param="limit")
     body = ctx.body()
     body.update(node=uri, direction=direction, edge_kinds=str_list(kinds or [], "kinds"), limit=limit)
     if cursor is not None:
@@ -315,8 +315,8 @@ def scan_body(
                       param="target")
     if target == "mentions" and (mode != "in_force" or valid_from is not None):
         raise invalid("target 'mentions' takes mode 'in_force' and no valid_from", param="target")
-    if not 1 <= uint(limit, "limit") <= 1000:
-        raise invalid(f"limit must be 1..1000, got {limit!r}", param="limit")
+    if not 1 <= uint(limit, "page.limit") <= 1000:
+        raise invalid(f"page.limit must be 1 to 1000, got {limit!r}", param="page.limit")
     page: dict[str, Any] = {"limit": limit}
     if cursor is not None:
         page["cursor"] = cursor
@@ -344,12 +344,12 @@ def scan_body(
     if count:
         body["count"] = True
     if text_max_bytes is not None:
-        if not 1 <= uint(text_max_bytes, "text_max_bytes") <= 65536:
-            raise invalid("text_max_bytes must be 1..65536", param="text_max_bytes")
+        if not 1 <= uint(text_max_bytes, "text.max_bytes_per_row") <= 65536:
+            raise invalid("text.max_bytes_per_row must be 1 to 65536", param="text.max_bytes_per_row")
         body["text"] = {"max_bytes_per_row": text_max_bytes}
     if max_bytes is not None:
-        if uint(max_bytes, "max_bytes") < 1:
-            raise invalid("max_bytes must be 1..4294967295", param="max_bytes")
+        if uint(max_bytes, "budget.max_bytes") < 1:
+            raise invalid("budget.max_bytes must be at least 1", param="budget.max_bytes")
         body["budget"] = {"max_bytes": max_bytes}
     return _projection(body, **projection)
 

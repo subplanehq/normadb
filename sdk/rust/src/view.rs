@@ -243,7 +243,7 @@ impl<M: ResponseMode> ReadView<M> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a malformed cutoff; API errors.
+    /// `invalid_request` for a malformed read day; API errors.
     pub async fn text(
         &self,
         spans: impl IntoIterator<Item = Span>,

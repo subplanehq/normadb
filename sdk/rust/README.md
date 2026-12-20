@@ -208,6 +208,20 @@ Every call returns `NormaError` with `kind()` (`Api`, `BatchRejected`,
 `is_retryable()`. Local validation errors use the same type, with code
 `invalid_request` or `invariant_violation` and the rule.
 
+Before sending, every SDK refuses the same malformed reads with
+`invalid_request`, no status, and a `param` naming the wire member:
+`as_of` or `assertion_cutoff` not a `YYYY-MM-DD` day; a query without text
+or a vector (`query.text`) or with `retrieval.top_k` outside 1 to 100; a
+lookup without URIs or node IDs (`uris`); a traverse `limit` outside 1 to
+1000; a scan with `page.limit` outside 1 to 1000, a window or
+`include_superseded` outside mode `timeline` (`mode`), `window.from` not
+before `window.to` (`window`), two lower or two upper `valid_from` bounds,
+`text.max_bytes_per_row` outside 1 to 65536 or `budget.max_bytes` 0;
+version-only members on another target, or a timeline or `valid_from`
+mention scan (`target`); edge endpoint filters on another target (`filter`);
+and an endpoint list over 100 URIs or beside its single URI
+(`filter.src_uris`, `filter.dst_uris`).
+
 Up to `max_retries` (default 2, `0` disables) retries back off from 0.5 s,
 doubling to at most 8 s with full jitter, or wait the server's
 `Retry-After` (at most 30 s). A 503 is retried only when it carries

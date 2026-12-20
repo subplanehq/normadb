@@ -1,11 +1,14 @@
 /**
- * Local validation of write payloads before upload: shapes, UTF-8 spans
+ * Local validation before upload: write payloads (shapes, UTF-8 spans
  * (K4), correction notes (K13), edge end bounds (K14) and void versions
- * (K15). Pure: takes rows, returns violations.
+ * (K15)), and the read refusals every SDK makes, each naming the wire
+ * member at fault. Pure: takes requests, returns violations or throws.
  */
 
+import { invalid } from "./errors.ts";
+import type { ScanRequest } from "./scan.ts";
 import { check_span, utf8_encode } from "./spans.ts";
-import type { MutateRequest, NormaErrorDetail } from "./types.ts";
+import type { LookupRequest, MutateRequest, NormaErrorDetail, QueryRequest, ReadParams, TraverseRequest } from "./types.ts";
 
 /** Batch-local refs already known, with each version's text. */
 export interface KnownRefs {
@@ -257,4 +260,90 @@ export function check_tables(t: Tables, known: KnownRefs = NO_REFS): { details: 
   check_edges(c, t);
   check_other(c, t);
   return { details: c.details, added: { versions: c.versions, edges: c.edges, mentions: c.mentions } };
+}
+
+const MAX_TOP_K = 100;
+const MAX_PAGE = 1_000;
+const MAX_SCAN_TEXT_BYTES = 65_536;
+const MAX_ENDPOINT_URIS = 100;
+const PROJECTIONS = ["include_attrs", "include_facets", "include_reviews", "include_created_by", "include_created_tx"] as const;
+
+function ensure(ok: boolean, param: string, message: string): void {
+  if (!ok) throw invalid(message, param);
+}
+
+function check_day(param: string, v: unknown): void {
+  ensure(v === undefined || v === null || is_day(v), param, `${param} must be a YYYY-MM-DD day`);
+}
+
+function in_range(v: number | null | undefined, max: number): boolean {
+  return v === undefined || v === null || (Number.isInteger(v) && v >= 1 && v <= max);
+}
+
+/** Checks a read's context days locally. */
+export function check_read(read: ReadParams): void {
+  check_day("as_of", read.as_of);
+  check_day("assertion_cutoff", read.assertion_cutoff);
+}
+
+/** Checks a query locally: text or a vector, and `retrieval.top_k`. */
+export function check_query(req: QueryRequest): void {
+  check_read(req);
+  const has_vector = Object.keys(req.query.vectors ?? {}).length > 0;
+  ensure(non_empty(req.query.text) || has_vector, "query.text", "a query needs text or a vector");
+  ensure(in_range(req.retrieval?.top_k, MAX_TOP_K), "retrieval.top_k", "retrieval.top_k must be 1 to 100");
+}
+
+/** Checks a lookup locally: at least one URI or node ID. */
+export function check_lookup(req: LookupRequest): void {
+  check_read(req);
+  ensure((req.uris?.length ?? 0) + (req.node_ids?.length ?? 0) > 0, "uris", "a lookup needs at least one URI or node ID");
+}
+
+/** Checks a traverse locally: its page `limit`. */
+export function check_traverse(req: TraverseRequest): void {
+  check_read(req);
+  ensure(in_range(req.limit, MAX_PAGE), "limit", "limit must be 1 to 1000");
+}
+
+/** Checks a scan locally: page, mode, bounds, budgets and the members that only some targets take. */
+export function check_scan(req: ScanRequest): void {
+  check_read(req);
+  ensure(in_range(req.page?.limit, MAX_PAGE), "page.limit", "page.limit must be 1 to 1000");
+  const timeline = req.mode === "timeline";
+  ensure(timeline || (!req.include_superseded && (req.window ?? null) === null), "mode", "window and include_superseded need mode timeline");
+  const w = req.window;
+  if (w) {
+    check_day("window.from", w.from);
+    check_day("window.to", w.to);
+    if (is_day(w.from) && is_day(w.to)) ensure(w.from < w.to, "window", "window.from must be before window.to");
+  }
+  const r = req.valid_from;
+  if (r) {
+    for (const k of ["gte", "gt", "lte", "lt"] as const) check_day(`valid_from.${k}`, r[k]);
+    const both = (a: unknown, b: unknown): boolean => a !== undefined && b !== undefined;
+    ensure(!both(r.gte, r.gt) && !both(r.lte, r.lt), "valid_from", "valid_from takes one lower and one upper bound");
+  }
+  if (req.text !== undefined) {
+    const max = req.text === null ? 0 : req.text.max_bytes_per_row;
+    ensure(in_range(max, MAX_SCAN_TEXT_BYTES), "text.max_bytes_per_row", "text.max_bytes_per_row must be 1 to 65536");
+  }
+  ensure(req.budget?.max_bytes !== 0, "budget.max_bytes", "budget.max_bytes must be at least 1");
+  const target = req.target ?? "versions";
+  const versions_only =
+    req.include_superseded === true || req.text !== undefined || (req.order ?? "valid_from_asc") !== "valid_from_asc" || PROJECTIONS.some((k) => req[k] === true);
+  ensure(target === "versions" || !versions_only, "target", "include_superseded, text, order and the include_* projections apply to target versions only");
+  ensure(target !== "mentions" || (!timeline && (req.valid_from ?? null) === null), "target", "target mentions takes mode in_force and no valid_from");
+  const f = req.filter;
+  if (f) {
+    const endpoints = f.src_uri !== undefined || (f.src_uris?.length ?? 0) > 0 || f.dst_uri !== undefined || (f.dst_uris?.length ?? 0) > 0;
+    ensure(!endpoints || target === "edges", "filter", "filter.src_uri(s) and filter.dst_uri(s) need target edges");
+    for (const [one, many, param] of [
+      [f.src_uri, f.src_uris, "filter.src_uris"],
+      [f.dst_uri, f.dst_uris, "filter.dst_uris"],
+    ] as const) {
+      ensure((many?.length ?? 0) <= MAX_ENDPOINT_URIS, param, "an endpoint list takes at most 100 URIs");
+      ensure(one === undefined || (many?.length ?? 0) === 0, param, "give one endpoint URI or a list, not both");
+    }
+  }
 }

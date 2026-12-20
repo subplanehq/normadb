@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::mode::ResponseMode;
 use crate::transport::{Body, Call};
-use crate::validate::check_read;
+use crate::validate::check_scan;
 use crate::view::{DbTarget, ReadView};
 use normadb_protocol::{ChangeRow, ChangesResponse, ScanRequest, ScanResponse, ScanTarget, Tx};
 
@@ -79,8 +79,9 @@ impl<T> Pager<T> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a malformed cutoff; API errors. The pager
-    /// can be polled again after an error: it retries the same page.
+    /// `invalid_request` for a scan the SDK refuses locally; API errors.
+    /// The pager can be polled again after an error: it retries the same
+    /// page.
     pub async fn next(&mut self) -> Result<Option<T>> {
         while self.buffer.is_empty() && !self.done {
             self.fetch().await?;
@@ -105,7 +106,7 @@ impl<T> Pager<T> {
     async fn fetch(&mut self) -> Result<()> {
         match &mut self.feed {
             PagerFeed::Scan { req, rows } => {
-                check_read(&req.read)?;
+                check_scan(req)?;
                 let call = Call::read(self.db.path(&["/scan"]), Body::json(&**req)?);
                 let page: ScanResponse = self.db.call(call).await?.data;
                 if self.total_count.is_none() {

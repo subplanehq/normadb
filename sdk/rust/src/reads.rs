@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{NormaError, Result};
+use crate::error::Result;
 use crate::mode::ResponseMode;
 use crate::pack::EvidencePack;
 use crate::transport::{Body, Call};
-use crate::validate::check_read;
+use crate::validate::{check_lookup, check_query, check_traverse};
 use crate::view::ReadView;
 use normadb_protocol::{
     BudgetConfig, ClosureRef, Direction, LookupRequest, LookupResponse, LookupResult, NodeId,
@@ -234,15 +234,10 @@ impl<'a, M: ResponseMode> Query<'a, M> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` without text or vectors, or for a malformed
-    /// cutoff; API errors.
+    /// `invalid_request` without text or vectors, for a `top_k` outside 1
+    /// to 100, or for a malformed read day; API errors.
     pub async fn send(self) -> Result<M::Output<EvidencePack>> {
-        if self.req.query.text.is_none() && self.req.query.vectors.is_empty() {
-            return Err(NormaError::invalid(
-                "query: at least one of query.text and query.vectors is required",
-            ));
-        }
-        check_read(&self.req.read)?;
+        check_query(&self.req)?;
         let call = Call::read(self.view.db.path(&["/query"]), Body::json(&self.req)?);
         let res = self.view.db.call::<QueryResult>(call).await?;
         let request = self.req;
@@ -286,7 +281,7 @@ async fn lookup<M: ResponseMode>(
     view: &ReadView<M>,
     req: &LookupRequest,
 ) -> Result<crate::mode::RawResponse<LookupResponse>> {
-    check_read(&req.read)?;
+    check_lookup(req)?;
     let call = Call::read(view.db.path(&["/lookup"]), Body::json(req)?);
     view.db.call(call).await
 }
@@ -317,7 +312,7 @@ impl<'a, M: ResponseMode> Get<'a, M> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a malformed cutoff; API errors.
+    /// `invalid_request` for a malformed read day; API errors.
     pub async fn send(self) -> Result<M::Output<Option<LookupResult>>> {
         let res = lookup(self.view, &self.req).await?;
         Ok(M::wrap(res.map(|r| r.results.into_iter().next().flatten())))
@@ -358,7 +353,8 @@ impl<'a, M: ResponseMode> Lookup<'a, M> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a malformed cutoff; API errors.
+    /// `invalid_request` without a URI or node ID, or for a malformed read
+    /// day; API errors.
     pub async fn send(self) -> Result<M::Output<LookupResponse>> {
         Ok(M::wrap(lookup(self.view, &self.req).await?))
     }
@@ -421,9 +417,10 @@ impl<'a, M: ResponseMode> Traverse<'a, M> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a malformed cutoff; API errors.
+    /// `invalid_request` for a `limit` outside 1 to 1000 or a malformed
+    /// read day; API errors.
     pub async fn send(self) -> Result<M::Output<TraverseResponse>> {
-        check_read(&self.req.read)?;
+        check_traverse(&self.req)?;
         let call = Call::read(self.view.db.path(&["/traverse"]), Body::json(&self.req)?);
         Ok(M::wrap(self.view.db.call(call).await?))
     }
