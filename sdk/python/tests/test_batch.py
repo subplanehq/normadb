@@ -1,31 +1,44 @@
-"""Batch builder: NDJSON upload, refs, local span validation, commit/poll,
-rejection, discard on exception, overlays and pyarrow uploads."""
+"""Batch sessions: ChangeSet staging, NDJSON upload, refs, local span
+validation, commit/poll, rejection, discard on exception, overlays and
+pyarrow uploads."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 import unittest
 from typing import Any
+from unittest import mock
 
 from _support import BIG_ID, Reply, ServerTestCase
 
 import normadb
 from normadb import (
+    ChangeSet,
     ConflictError,
+    InvalidRequestError,
     InvariantViolationError,
     LocalRef,
+    NormaClient,
     NormaError,
     NormaTimeoutError,
-    NormaValidationError,
-    validate_span,
+    encode_vector,
 )
+from normadb.changeset import TABLES
 
 BATCH = "01JEXAMPLEBATCH"
 P = "/v1/db/ny-law/batches"
 
 ARABIC = "المادة ٢٠١: لا يجوز إنهاء العقد"
 EMOJI = "Notice 📜 required 👩‍⚖️."
+
+
+def version(cs: ChangeSet, node: str, text: str, **kw: Any) -> LocalRef:
+    """A version with the required tier and source filled in."""
+    kw.setdefault("tier", "t")
+    kw.setdefault("source", "u")
+    return cs.version(node, text=text, **kw)
 
 
 class BatchServerMixin(ServerTestCase):
@@ -54,10 +67,16 @@ class BatchServerMixin(ServerTestCase):
             "batch_id": BATCH,
             "state": "committed",
             "tx": 43,
-            "assigned": {"nodes": {"/us/ny/lab/s201": 8812}, "versions": {"v1": BIG_ID}, "edges": {"e1": 771200}},
+            "assigned": {"nodes": {"/us/ny/lab/s201": 8812}, "versions": {"~v1": BIG_ID}, "edges": {"~e1": 771200}},
             "triggered": 3,
             "error": None,
         }
+
+    def batch(self, **kw: Any) -> Any:
+        kw.setdefault("producer", "p")
+        b = self.db.batch(**kw)
+        b.poll_interval = 0.01
+        return b
 
     def uploads(self, table: str) -> list[Any]:
         rows: list[Any] = []
@@ -67,32 +86,36 @@ class BatchServerMixin(ServerTestCase):
 
 
 class BatchHappyPath(BatchServerMixin):
-    def test_spec_example_commit_on_exit(self) -> None:
+    def test_reference_example_commits_on_exit(self) -> None:
         text = "An employer shall not terminate… " + ARABIC
         vec = [0.1, 0.2, 0.3]
-        with self.db.batch(producer="statute-extractor", producer_version="3.1", note="nightly", poll_interval=0.01) as b:
-            uri = b.nodes.add(uri="/us/ny/lab/s201", kind="statute_section", scope="us/ny")
-            v = b.versions.add(
-                node=uri,
+        with self.batch(producer="statute-extractor", producer_version="3.1", note="nightly") as b:
+            cs = b.changeset()
+            uri = cs.node("/us/ny/lab/s201", kind="statute_section", scope="us/ny")
+            v = cs.version(
+                uri,
                 variant="en",
                 text=text,
                 valid_from="2019-01-01",
                 tier="machine",
                 source={"uri": "https://gazette.example/201", "locator": "p. 14"},
+                passages=[normadb.PassageSpec(0, len(text.encode()), {"default": vec})],
             )
-            b.passages.add(version=v, seq=0, byte_start=0, byte_len=len(text.encode()), vectors={"default": vec})
-            e = b.edges.add("interprets", "/us/ny/ca/1", uri, evidence={"version": v, "byte_start": 0, "byte_len": 2}, tier="machine", source="https://x")
+            e = cs.edge("interprets", "/us/ny/ca/1", uri, evidence=(v, 0, 2), tier="machine", source="https://x")
+            b.add_changeset(cs)
         result = b.result
         assert result is not None
 
-        self.assertEqual(v, LocalRef("v1", "versions"))
-        self.assertEqual(e, LocalRef("e1", "edges"))
+        self.assertEqual(v, LocalRef("version", "~v1"))
+        self.assertEqual(e, LocalRef("edge", "~e1"))
         self.assertEqual(result.tx, 43)
         self.assertEqual(result.state, "committed")
-        self.assertEqual(result.id_of(v), BIG_ID)
-        self.assertEqual(result.id_of("/us/ny/lab/s201"), 8812)
+        self.assertEqual(result.version(v).id, BIG_ID)
+        self.assertEqual(result.edge(e).id, 771200)
+        self.assertEqual(result.node("/us/ny/lab/s201"), 8812)
         self.assertEqual(result.triggered, 3)
         self.assertEqual(b.state, "committed")
+        self.assertIs(b.last_status, result)
 
         open_req = self.server.find("POST", P)[0]
         self.assertEqual(open_req.json, {"producer": "statute-extractor", "producer_version": "3.1", "note": "nightly"})
@@ -104,7 +127,7 @@ class BatchHappyPath(BatchServerMixin):
             self.uploads("versions"),
             [
                 {
-                    "ref": "v1",
+                    "ref": "~v1",
                     "node": "/us/ny/lab/s201",
                     "variant": "en",
                     "text": text,
@@ -120,11 +143,19 @@ class BatchHappyPath(BatchServerMixin):
         )
         self.assertEqual(
             self.uploads("passages"),
-            [{"version": {"ref": "v1"}, "seq": 0, "byte_start": 0, "byte_len": len(text.encode()), "vectors": {"default": vec}}],
+            [
+                {
+                    "version": {"ref": "~v1"},
+                    "seq": 0,
+                    "byte_start": 0,
+                    "byte_len": len(text.encode()),
+                    "vectors": {"default": encode_vector(vec)},
+                }
+            ],
         )
         self.assertEqual(self.uploads("nodes"), [{"uri": "/us/ny/lab/s201", "kind": "statute_section", "scope": "us/ny"}])
         edge = self.uploads("edges")[0]
-        self.assertEqual(edge["evidence"], {"version": {"ref": "v1"}, "byte_start": 0, "byte_len": 2})
+        self.assertEqual(edge["evidence"], {"version": {"ref": "~v1"}, "byte_start": 0, "byte_len": 2})
         self.assertEqual(edge["source"], {"uri": "https://x", "producer": "statute-extractor", "producer_version": "3.1"})
 
         calls = self.server.calls()
@@ -136,42 +167,104 @@ class BatchHappyPath(BatchServerMixin):
         self.assertEqual(self.polls, 2)
 
     def test_import_batch_opens_in_import_mode(self) -> None:
-        with self.db.batch(producer="migration", import_=True, poll_interval=0.01) as b:
-            b.nodes.add("/n", "k")
+        with self.batch(producer="migration", import_=True) as b:
+            cs = b.changeset()
+            cs.node("/n", kind="k")
+            b.add_changeset(cs)
         open_req = self.server.find("POST", P)[0]
         self.assertEqual(open_req.json, {"producer": "migration", "import": True})
 
-    def test_auto_refs_skip_user_refs_and_reject_duplicates(self) -> None:
-        b = self.db.batch(producer="p", commit_on_exit=False)
-        self.assertEqual(b.versions.add("/a", "x", ref="v2").ref, "v2")
-        self.assertEqual(b.versions.add("/a", "y").ref, "v1")
-        self.assertEqual(b.versions.add("/a", "z").ref, "v3")
-        self.assertEqual(b.mentions.add(LocalRef("v1"), 0, 1, "y").ref, "m1")
-        with self.assertRaises(NormaValidationError):
-            b.versions.add("/a", "dup", ref="v1")
-        self.assertEqual(len(b.versions), 3)
+    def test_staging_sends_no_request(self) -> None:
+        b = self.batch()
+        cs = b.changeset()
+        cs.node("/n", kind="k")
+        version(cs, "/n", "x")
+        b.add_changeset(cs)
+        self.assertEqual(b.pending_rows, 2)
+        self.assertEqual(b.state, "new")
         self.assertEqual(self.server.requests, [])
 
+    def test_auto_refs_skip_user_refs_and_reject_duplicates(self) -> None:
+        b = self.batch()
+        cs = b.changeset()
+        self.assertEqual(version(cs, "/a", "x", ref="v2").ref, "v2")
+        self.assertEqual(version(cs, "/a", "y").ref, "~v1")
+        self.assertEqual(version(cs, "/a", "z").ref, "~v2")
+        self.assertEqual(cs.mention(LocalRef("version", "~v1"), byte_start=0, byte_len=1, surface="y", source="u").ref, "~m1")
+        with self.assertRaises(InvalidRequestError) as cm:
+            version(cs, "/a", "dup", ref="v2")
+        self.assertEqual(cm.exception.param, "ref")
+        with self.assertRaises(InvalidRequestError) as cm:
+            version(cs, "/a", "reserved", ref="~v9")
+        self.assertEqual(cm.exception.param, "ref")
+        self.assertEqual(len(cs.rows("versions")), 3)
+        self.assertEqual(self.server.requests, [])
+
+    def test_changesets_of_one_batch_share_numbering(self) -> None:
+        b = self.batch()
+        first, second = b.changeset(), b.changeset()
+        self.assertEqual(version(first, "/a", "x").ref, "~v1")
+        self.assertEqual(version(second, "/a", "y").ref, "~v2")
+        b.add_changeset(first)
+        b.add_changeset(second)
+        self.assertEqual(b.pending_rows, 2)
+
+    def test_foreign_changeset_ref_clash_is_refused(self) -> None:
+        b = self.batch()
+        own = b.changeset()
+        version(own, "/a", "x")
+        b.add_changeset(own)
+        foreign = ChangeSet(producer="p")
+        version(foreign, "/a", "y")
+        with self.assertRaises(InvalidRequestError):
+            b.add_changeset(foreign)
+        self.assertEqual(b.pending_rows, 1)
+        other = ChangeSet(producer="p")
+        version(other, "/a", "z", ref="mine")
+        b.add_changeset(other)
+        self.assertEqual(version(b.changeset(), "/a", "w").ref, "~v2")
+
     def test_all_eleven_tables(self) -> None:
-        with self.db.batch(producer="p", poll_interval=0.01) as b:
-            b.nodes.add("/n", "k", attrs={"a": "1"}, aliases=["/alias"])
-            v = b.versions.add("/n", "hello world", "en", lifecycle="proposed", tier="machine", flags=["f"], acl={"allow": ["public"]}, valid_to=None)
-            b.passages.add(v, 0, 0, 5)
-            b.vectors.add(BIG_ID, 0, "default", [0.6, 0.8])
-            m = b.mentions.add(v, 6, 5, "world", expected_kind="k", resolution={"node": "/n", "confidence": 9000})
-            b.edges.add("cites", "/n", dst_mention=m, severity=10, target_span={"version": v, "byte_start": 0, "byte_len": 5})
-            b.state_changes.add(("version", BIG_ID), lifecycle="verified", valid_to=None, flags_set=["x"], expect_tx=40)
-            b.reviews.add(v, "approve", tier="counsel", note="ok")
-            b.reviews.add({"type": "edge", "id": 7}, "reject")
-            b.resolutions.add(BIG_ID, None, confidence=0)
-            b.redirects.add("/old", "/n")
-            b.redirects.add("/split", None)
-            b.erasures.add(("mention", 3), "privacy", immediate=True)
+        with self.batch() as b:
+            cs = b.changeset()
+            cs.node("/n", kind="k", attrs={"a": "1"}, aliases=["/alias"])
+            v = cs.version(
+                "/n",
+                text="hello world",
+                variant="en",
+                lifecycle="proposed",
+                tier="machine",
+                flags=["f"],
+                acl={"allow": ["public"]},
+                source="u",
+                passages=[normadb.PassageSpec(0, 5)],
+            )
+            cs.vector(BIG_ID, seq=0, space="default", vector=[0.6, 0.8])
+            m = cs.mention(v, byte_start=6, byte_len=5, surface="world", source="u", expected_kind="k",
+                           resolution={"node": "/n", "confidence": 9000})
+            cs.edge("cites", "/n", dst_mention=m, severity=10, target_span={"version": v, "byte_start": 0, "byte_len": 5},
+                    tier="machine", source="u")
+            cs.state_change(("version", BIG_ID), lifecycle="verified", valid_to=None, flags_set=["x"], expect_tx=40)
+            cs.review(v, verdict="approve", tier="counsel", note="ok")
+            cs.review({"type": "edge", "id": 7}, verdict="reject")
+            cs.resolution(BIG_ID, node=None, confidence=0)
+            cs.redirect("/old", to="/n")
+            cs.redirect("/split", to=None)
+            cs.erasure(("mention", 3), reason="privacy", immediate=True)
+            b.add_changeset(cs)
         puts = [r.path.rsplit("/", 1)[1] for r in self.server.requests if r.method == "PUT"]
-        self.assertEqual(puts, list(normadb.TABLES))
-        self.assertEqual(self.uploads("versions")[0]["state"], {"valid_to": None, "lifecycle": "proposed", "tier": "machine", "flags": ["f"], "acl": {"allow": ["public"]}})
-        self.assertEqual(self.uploads("vectors"), [{"version": BIG_ID, "seq": 0, "space": "default", "vector": [0.6, 0.8]}])
-        self.assertEqual(self.uploads("edges")[0]["dst_mention"], {"ref": "m1"})
+        self.assertEqual(puts, list(TABLES))
+        self.assertEqual(
+            self.uploads("versions")[0]["state"],
+            {"lifecycle": "proposed", "tier": "machine", "flags": ["f"], "acl": {"allow": ["public"]}},
+        )
+        self.assertEqual(self.uploads("passages"), [{"version": {"ref": "~v1"}, "seq": 0, "byte_start": 0, "byte_len": 5}])
+        self.assertEqual(
+            self.uploads("vectors"),
+            [{"version": BIG_ID, "seq": 0, "space": "default", "vector": encode_vector([0.6, 0.8])}],
+        )
+        self.assertEqual(self.uploads("mentions")[0]["resolution"], {"node": "/n", "confidence": 9000})
+        self.assertEqual(self.uploads("edges")[0]["dst_mention"], {"ref": "~m1"})
         self.assertEqual(
             self.uploads("state_changes"),
             [{"target": {"type": "version", "id": BIG_ID}, "set": {"valid_to": None, "lifecycle": "verified", "flags_set": ["x"]}, "expect_tx": 40}],
@@ -179,7 +272,7 @@ class BatchHappyPath(BatchServerMixin):
         self.assertEqual(
             self.uploads("reviews"),
             [
-                {"target": {"type": "version", "ref": "v1"}, "verdict": "approve", "tier": "counsel", "note": "ok"},
+                {"target": {"type": "version", "ref": "~v1"}, "verdict": "approve", "tier": "counsel", "note": "ok"},
                 {"target": {"type": "edge", "id": 7}, "verdict": "reject"},
             ],
         )
@@ -187,124 +280,198 @@ class BatchHappyPath(BatchServerMixin):
         self.assertEqual(self.uploads("redirects"), [{"node": "/old", "to": "/n"}, {"node": "/split", "to": None}])
         self.assertEqual(self.uploads("erasures"), [{"target": {"type": "mention", "id": 3}, "reason": "privacy", "immediate": True}])
 
+    def test_mutate_only_members_are_refused_by_batches(self) -> None:
+        b = self.batch()
+        cs = b.changeset()
+        cs.state_change(("version", 1), lifecycle="verified", expect_state_hash="ab")
+        with self.assertRaises(InvalidRequestError) as cm:
+            b.add_changeset(cs)
+        self.assertEqual(cm.exception.param, "state_changes[0].expect_state_hash")
+        self.assertEqual(b.pending_rows, 0)
+
     def test_existing_ids_are_not_validated_locally(self) -> None:
-        b = self.db.batch(producer="p", commit_on_exit=False)
-        b.passages.add(BIG_ID, 0, 10_000, 50)
-        b.mentions.add({"id": 5}, 3, 4, "abcd")
+        b = self.batch()
+        cs = b.changeset()
+        cs.passage(BIG_ID, seq=0, byte_start=10_000, byte_len=50)
+        cs.mention({"id": 5}, byte_start=3, byte_len=4, surface="abcd", source="u")
+        b.add_changeset(cs)
         self.assertEqual(b.pending_rows, 2)
 
     def test_commit_is_idempotent(self) -> None:
-        b = self.db.batch(producer="p", poll_interval=0.01)
-        b.nodes.add("/n", "k")
+        b = self.batch()
+        cs = b.changeset()
+        cs.node("/n", kind="k")
+        b.add_changeset(cs)
         first = b.commit()
         n = len(self.server.requests)
         self.assertIs(b.commit(), first)
         self.assertEqual(len(self.server.requests), n)
+        late = b.changeset()
+        late.node("/m", kind="k")
         with self.assertRaises(NormaError):
-            b.nodes.add("/m", "k")
+            b.add_changeset(late)
 
     def test_large_tables_are_split(self) -> None:
-        b = self.db.batch(producer="p", commit_on_exit=False)
-        b.max_upload_bytes = 200
+        b = self.batch()
+        cs = b.changeset()
         for i in range(20):
-            b.nodes.add(f"/n/{i}", "k")
-        b.flush()
+            cs.node(f"/n/{i}", kind="k")
+        b.add_changeset(cs)
+        with mock.patch("normadb.batch.MAX_UPLOAD_BYTES", 200):
+            b.flush()
         puts = self.server.find("PUT", f"{P}/{BATCH}/records/nodes")
         self.assertGreater(len(puts), 1)
+        self.assertTrue(all(len(p.body) <= 200 for p in puts))
         self.assertEqual([r["uri"] for r in self.uploads("nodes")], [f"/n/{i}" for i in range(20)])
         self.assertEqual(b.pending_rows, 0)
 
     def test_attach_to_existing_batch(self) -> None:
-        b = self.db.batch(producer="p", batch_id="01JEXISTING", poll_interval=0.01)
+        b = self.batch(batch_id="01JEXISTING")
         self.server.route("POST", P + "/01JEXISTING/commit", Reply(200, {"batch_id": "01JEXISTING", "state": "committed", "tx": 9, "assigned": {}}))
         st = b.commit()
         self.assertEqual(st.tx, 9)
         self.assertEqual(self.server.find("POST", P), [])
 
+    def test_status_reads_the_batch(self) -> None:
+        b = self.batch()
+        self.assertEqual(b.open(), BATCH)
+        st = b.status()
+        self.assertEqual(st.state, "building")
+        self.assertIs(b.last_status, st)
+        self.assertEqual(self.server.calls()[-1], ("GET", f"{P}/{BATCH}"))
+
+    def test_async_session_commits_on_exit(self) -> None:
+        async def go() -> Any:
+            client = self.async_client()
+            async with client.database("ny-law").batch(producer="p") as b:
+                b.poll_interval = 0.01
+                cs = b.changeset()
+                cs.node("/us/ny/lab/s201", kind="k")
+                b.add_changeset(cs)
+            return b
+
+        b = asyncio.run(go())
+        self.assertEqual(b.state, "committed")
+        self.assertEqual(b.result.node("/us/ny/lab/s201"), 8812)
+        self.assertEqual(self.uploads("nodes"), [{"uri": "/us/ny/lab/s201", "kind": "k"}])
+
 
 class SpanValidation(BatchServerMixin):
     def setUp(self) -> None:
         super().setUp()
-        self.b = self.db.batch(producer="p", commit_on_exit=False)
+        self.b = self.batch()
+        self.cs = self.b.changeset()
 
     def test_out_of_range(self) -> None:
-        v = self.b.versions.add("/a", "hello")
-        self.b.passages.add(v, 0, 0, 5)
-        self.b.passages.add(v, 1, 5, 0)
-        with self.assertRaisesRegex(NormaValidationError, "exceed"):
-            self.b.passages.add(v, 2, 3, 3)
-        with self.assertRaises(NormaValidationError):
-            self.b.passages.add(v, 3, -1, 2)
+        v = version(self.cs, "/a", "hello")
+        self.cs.passage(v, seq=0, byte_start=0, byte_len=5)
+        self.cs.passage(v, seq=1, byte_start=5, byte_len=0)
+        with self.assertRaisesRegex(InvariantViolationError, "exceed") as cm:
+            self.cs.passage(v, seq=2, byte_start=3, byte_len=3)
+        self.assertEqual(cm.exception.rule, "K4")
+        self.assertEqual(cm.exception.code, "invariant_violation")
+        self.assertEqual(cm.exception.param, "passages[2]")
+        self.assertIsNone(cm.exception.status)
+        with self.assertRaises(InvalidRequestError) as bad:
+            self.cs.passage(v, seq=3, byte_start=-1, byte_len=2)
+        self.assertEqual(bad.exception.param, "passages[2].byte_start")
 
     def test_arabic_mid_character(self) -> None:
-        v = self.b.versions.add("/a", ARABIC, "ar")
+        v = version(self.cs, "/a", ARABIC, variant="ar")
         data = ARABIC.encode()
         self.assertEqual(data[0] & 0xE0, 0xC0)
-        self.b.passages.add(v, 0, 0, 2)
-        with self.assertRaisesRegex(NormaValidationError, "byte_start 1 is inside a UTF-8 character"):
-            self.b.passages.add(v, 1, 1, 2)
-        with self.assertRaisesRegex(NormaValidationError, "end 3 .* inside a UTF-8 character"):
-            self.b.passages.add(v, 1, 0, 3)
-        with self.assertRaises(NormaValidationError):
-            self.b.mentions.add(v, 0, 1, "ا")
+        self.cs.passage(v, seq=0, byte_start=0, byte_len=2)
+        with self.assertRaisesRegex(InvariantViolationError, "bytes 1..3 split a UTF-8 character"):
+            self.cs.passage(v, seq=1, byte_start=1, byte_len=2)
+        with self.assertRaisesRegex(InvariantViolationError, "bytes 0..3 split a UTF-8 character"):
+            self.cs.passage(v, seq=1, byte_start=0, byte_len=3)
+        with self.assertRaises(InvariantViolationError):
+            self.cs.mention(v, byte_start=0, byte_len=1, surface="ا", source="u")
 
     def test_emoji_mid_character(self) -> None:
-        v = self.b.versions.add("/a", EMOJI)
+        v = version(self.cs, "/a", EMOJI)
         data = EMOJI.encode()
         start = data.index("📜".encode())
-        self.b.mentions.add(v, start, 4, "📜")
+        self.cs.mention(v, byte_start=start, byte_len=4, surface="📜", source="u")
         for cut in (1, 2, 3):
-            with self.subTest(cut=cut), self.assertRaises(NormaValidationError):
-                self.b.mentions.add(v, start, cut, "x")
-            with self.subTest(start_cut=cut), self.assertRaises(NormaValidationError):
-                self.b.passages.add(v, 0, start + cut, 1)
+            with self.subTest(cut=cut), self.assertRaises(InvariantViolationError):
+                self.cs.mention(v, byte_start=start, byte_len=cut, surface="x", source="u")
+            with self.subTest(start_cut=cut), self.assertRaises(InvariantViolationError):
+                self.cs.passage(v, seq=0, byte_start=start + cut, byte_len=1)
         judge = data.index("👩‍⚖️".encode())
-        self.b.passages.add(v, 1, judge, len("👩‍⚖️".encode()))
+        self.cs.passage(v, seq=1, byte_start=judge, byte_len=len("👩‍⚖️".encode()))
 
     def test_evidence_and_target_span_validated(self) -> None:
-        v = self.b.versions.add("/a", ARABIC)
-        with self.assertRaises(NormaValidationError):
-            self.b.versions.add("/b", "x", evidence=[{"version": v, "byte_start": 1, "byte_len": 2}])
-        with self.assertRaises(NormaValidationError):
-            self.b.edges.add("cites", "/b", "/a", evidence={"version": v, "byte_start": 0, "byte_len": 1})
-        with self.assertRaises(NormaValidationError):
-            self.b.edges.add("cites", "/b", "/a", target_span={"version": "v1", "byte_start": 0, "byte_len": 10_000})
-        self.b.edges.add("cites", "/b", "/a", target_span={"version": "v1", "byte_start": 0, "byte_len": 2})
+        v = version(self.cs, "/a", ARABIC)
+        with self.assertRaises(InvariantViolationError) as cm:
+            version(self.cs, "/b", "x", evidence=[{"version": v, "byte_start": 1, "byte_len": 2}])
+        self.assertEqual(cm.exception.param, "versions[1].evidence[0]")
+        with self.assertRaises(InvariantViolationError):
+            self.cs.edge("cites", "/b", "/a", evidence=(v, 0, 1), tier="t", source="u")
+        with self.assertRaises(InvariantViolationError):
+            self.cs.edge("cites", "/b", "/a", target_span={"version": "~v1", "byte_start": 0, "byte_len": 10_000},
+                         tier="t", source="u")
+        self.cs.edge("cites", "/b", "/a", target_span={"version": "~v1", "byte_start": 0, "byte_len": 2}, tier="t", source="u")
 
-    def test_raw_rows_validated_too(self) -> None:
-        self.b.versions.add_row({"ref": "vx", "node": "/a", "text": EMOJI, "source": {"uri": "u", "producer": "p"}, "state": {"tier": "t"}})
-        with self.assertRaises(NormaValidationError):
-            self.b.passages.add_row({"version": {"ref": "vx"}, "seq": 0, "byte_start": 9, "byte_len": 2})
+    def test_inline_passages_validated_too(self) -> None:
+        with self.assertRaises(InvariantViolationError) as cm:
+            version(self.cs, "/a", EMOJI, passages=[{"byte_start": 0, "byte_len": 6}, {"byte_start": 9, "byte_len": 2}])
+        self.assertEqual(cm.exception.param, "versions[0].passages[1]")
+        self.assertEqual(self.cs.rows("versions"), [])
 
     def test_failed_add_leaves_batch_unchanged(self) -> None:
-        v = self.b.versions.add("/a", "abc")
-        before = self.b.pending_rows
-        with self.assertRaises(NormaValidationError):
-            self.b.passages.add(v, 0, 0, 99)
-        with self.assertRaises(NormaValidationError):
-            self.b.versions.add("/a", "x", evidence=[{"version": v, "byte_start": 0, "byte_len": 99}], ref="vbad")
-        self.assertEqual(self.b.pending_rows, before)
-        self.b.versions.add("/a", "x", ref="vbad")
+        v = version(self.cs, "/a", "abc")
+        with self.assertRaises(InvariantViolationError):
+            self.cs.passage(v, seq=0, byte_start=0, byte_len=99)
+        with self.assertRaises(InvariantViolationError):
+            version(self.cs, "/a", "x", evidence=[(LocalRef("version", "vbad"), 0, 99)], ref="vbad")
+        self.assertEqual(len(self.cs), 1)
+        self.b.add_changeset(self.cs)
+        self.assertEqual(self.b.pending_rows, 1)
+        self.assertEqual(version(self.cs, "/a", "x", ref="vbad").ref, "vbad")
+        self.assertEqual(version(self.cs, "/a", "y").ref, "~v2")
+
+    def test_spans_into_earlier_changesets_are_left_to_the_server(self) -> None:
+        v = version(self.cs, "/a", "abc")
+        self.b.add_changeset(self.cs)
+        later = self.b.changeset()
+        later.passage(v, seq=0, byte_start=0, byte_len=99)
+        self.b.add_changeset(later)
+        self.assertEqual(self.b.pending_rows, 2)
+
+    def test_void_and_edge_end_rules(self) -> None:
+        with self.assertRaises(InvariantViolationError) as cm:
+            version(self.cs, "/a", "text", void=True)
+        self.assertEqual(cm.exception.rule, "K15")
+        v = version(self.cs, "/a", "", void=True)
+        with self.assertRaises(InvariantViolationError) as cm:
+            self.cs.passage(v, seq=0, byte_start=0, byte_len=0)
+        self.assertEqual(cm.exception.rule, "K15")
+        with self.assertRaises(InvariantViolationError) as cm:
+            self.cs.edge("cites", "/a", "/b", tier="t", source="u", end_asserted_at="2020-01-01")
+        self.assertEqual(cm.exception.rule, "K14")
+        with self.assertRaises(InvariantViolationError) as cm:
+            self.cs.edge("cites", "/a", "/b", tier="t", source="u", valid_to="2021-01-01",
+                         asserted_at="2020-06-01", end_asserted_at="2020-01-01")
+        self.assertEqual(cm.exception.rule, "K14")
+        self.cs.edge("cites", "/a", "/b", tier="t", source="u", valid_to="2021-01-01", end_asserted_at="2021-02-01")
 
     def test_other_local_checks(self) -> None:
-        with self.assertRaises(NormaValidationError):
-            self.b.passages.add(LocalRef("v9"), 0, 0, 1, vectors={"default": [float("inf")]})
-        with self.assertRaises(NormaValidationError):
-            self.b.edges.add("k", "/a")
-        with self.assertRaises(NormaValidationError):
-            self.b.reviews.add(LocalRef("v1"), "maybe")
-        with self.assertRaises(NormaValidationError):
-            self.b.state_changes.add(LocalRef("v1"), lifecycle="verified")
-        with self.assertRaises(NormaValidationError):
-            self.b.state_changes.add(("version", 1))
-        with self.assertRaises(NormaValidationError):
-            self.b.versions.add("/a", "\ud800")
-
-    def test_validate_span_helper(self) -> None:
-        validate_span("é", 0, 2)
-        with self.assertRaises(NormaValidationError):
-            validate_span("é", 1, 1)
-        validate_span(b"abc", 3, 0)
+        with self.assertRaises(InvalidRequestError):
+            self.cs.passage(LocalRef("version", "~v9"), seq=0, byte_start=0, byte_len=1, vectors={"default": [float("inf")]})
+        with self.assertRaises(InvalidRequestError):
+            self.cs.edge("k", "/a", tier="t", source="u")
+        with self.assertRaises(InvalidRequestError):
+            self.cs.review(LocalRef("version", "~v1"), verdict="maybe")
+        with self.assertRaises(InvalidRequestError):
+            self.cs.state_change(LocalRef("version", "~v1"), lifecycle="verified")
+        with self.assertRaises(InvalidRequestError):
+            self.cs.state_change(("version", 1))
+        with self.assertRaises(InvalidRequestError):
+            version(self.cs, "/a", "\ud800")
+        with self.assertRaises(InvalidRequestError):
+            ChangeSet().version("/a", text="x", tier="t", source="u")
+        self.assertEqual(len(self.cs), 0)
 
 
 class BatchRejection(BatchServerMixin):
@@ -313,15 +480,17 @@ class BatchRejection(BatchServerMixin):
         "code": "invariant_violation",
         "message": "2 invariants failed",
         "details": [
-            {"rule": "K9", "target": {"type": "version", "ref": "v1"}, "message": "overlaps version 220101 on 2019-01-01..2020-06-30"},
-            {"rule": "P2", "target": {"type": "edge", "ref": "e1"}, "message": "kind not allowed"},
+            {"rule": "K9", "target": {"type": "version", "ref": "~v1"}, "message": "overlaps version 220101 on 2019-01-01..2020-06-30"},
+            {"rule": "P2", "target": {"type": "edge", "ref": "~e1"}, "message": "kind not allowed"},
         ],
     }
 
     def test_rejection_raises_with_details(self) -> None:
         with self.assertRaises(InvariantViolationError) as cm:
-            with self.db.batch(producer="p", poll_interval=0.01) as b:
-                b.nodes.add("/n", "k")
+            with self.batch() as b:
+                cs = b.changeset()
+                cs.node("/n", kind="k")
+                b.add_changeset(cs)
         e = cm.exception
         self.assertEqual(e.status, 422)
         self.assertEqual(e.code, "invariant_violation")
@@ -333,18 +502,24 @@ class BatchRejection(BatchServerMixin):
 
     def test_conflict_rejection_maps_to_conflict_error(self) -> None:
         self.final_error = {"code": "conflict", "message": "expect_tx mismatch", "details": []}
-        b = self.db.batch(producer="p", poll_interval=0.01)
-        b.state_changes.add(("edge", 5), lifecycle="retracted", expect_tx=3)
+        b = self.batch()
+        cs = b.changeset()
+        cs.state_change(("edge", 5), lifecycle="retracted", expect_tx=3)
+        b.add_changeset(cs)
         with self.assertRaises(ConflictError) as cm:
             b.commit()
         self.assertEqual(cm.exception.status, 409)
+        with self.assertRaises(InvalidRequestError):
+            b.commit()
 
 
 class BatchDiscardAndTimeouts(BatchServerMixin):
     def test_exception_inside_with_discards(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "extractor crashed"):
-            with self.db.batch(producer="p") as b:
-                b.nodes.add("/n", "k")
+            with self.batch() as b:
+                cs = b.changeset()
+                cs.node("/n", kind="k")
+                b.add_changeset(cs)
                 b.flush()
                 raise RuntimeError("extractor crashed")
         self.assertEqual(self.server.calls()[-1], ("DELETE", f"{P}/{BATCH}"))
@@ -353,37 +528,44 @@ class BatchDiscardAndTimeouts(BatchServerMixin):
 
     def test_exception_before_open_sends_nothing(self) -> None:
         with self.assertRaises(KeyError):
-            with self.db.batch(producer="p") as b:
-                b.nodes.add("/n", "k")
+            with self.batch() as b:
+                cs = b.changeset()
+                cs.node("/n", kind="k")
+                b.add_changeset(cs)
                 raise KeyError("x")
         self.assertEqual(self.server.requests, [])
         self.assertEqual(b.state, "discarded")
+        self.assertEqual(b.pending_rows, 0)
 
     def test_validation_error_inside_with_discards(self) -> None:
-        with self.assertRaises(NormaValidationError):
-            with self.db.batch(producer="p") as b:
-                _ = b.batch_id
-                v = b.versions.add("/a", ARABIC)
-                b.passages.add(v, 0, 1, 1)
+        with self.assertRaises(InvariantViolationError):
+            with self.batch() as b:
+                b.open()
+                cs = b.changeset()
+                v = version(cs, "/a", ARABIC)
+                cs.passage(v, seq=0, byte_start=1, byte_len=1)
         self.assertEqual(self.server.calls()[-1], ("DELETE", f"{P}/{BATCH}"))
 
     def test_discard_failure_does_not_mask_original(self) -> None:
         self.server.route("DELETE", P + r"/(\w+)", Reply(500, {"error": {"code": "corrupt", "message": "x"}}))
         with self.assertRaisesRegex(ValueError, "original"):
-            with self.db.batch(producer="p") as b:
-                _ = b.batch_id
+            with self.batch() as b:
+                b.open()
                 raise ValueError("original")
 
-    def test_commit_on_exit_false(self) -> None:
-        with self.db.batch(producer="p", commit_on_exit=False) as b:
-            b.nodes.add("/n", "k")
-        self.assertEqual(self.server.requests, [])
+    def test_built_batch_is_not_committed_on_exit(self) -> None:
+        self.server.route("POST", P + r"/(\w+)/build", Reply(200, {"batch_id": BATCH, "state": "built"}))
+        with self.batch() as b:
+            b.build()
+        self.assertEqual(self.server.find("POST", f"{P}/{BATCH}/commit"), [])
         self.assertIsNone(b.result)
 
     def test_poll_timeout(self) -> None:
         self.server.route("GET", P + r"/(\w+)", {"batch_id": BATCH, "state": "building"})
-        b = self.db.batch(producer="p", poll_interval=0.01, poll_timeout=0.05)
-        b.nodes.add("/n", "k")
+        b = self.batch(poll_timeout=0.05)
+        cs = b.changeset()
+        cs.node("/n", kind="k")
+        b.add_changeset(cs)
         with self.assertRaises(NormaTimeoutError):
             b.commit()
 
@@ -398,15 +580,23 @@ class Overlay(BatchServerMixin):
         overlay_pack["replay"]["level"] = "overlay"
         overlay_pack["context"]["overlay"] = BATCH
         self.server.route("POST", "/v1/db/ny-law/query", overlay_pack)
-        with self.db.batch(producer="p", poll_interval=0.01) as b:
-            b.nodes.add("/n", "k")
+        with self.batch() as b:
+            cs = b.changeset()
+            cs.node("/n", kind="k")
+            b.add_changeset(cs)
             b.build()
-            pack = self.db.query(text="x", overlay=b.batch_id)
+            view = self.db.with_overlay(b)
+            pack = view.query("x")
         self.assertEqual(self.last().json["overlay"], BATCH)
+        self.assertEqual(view.context.overlay, BATCH)
+        self.assertEqual(self.db.with_overlay(BATCH).context.overlay, BATCH)
         self.assertEqual(pack.replay.level, "overlay")
         self.assertEqual(pack.context.overlay, BATCH)
         self.assertEqual(b.state, "built")
         self.assertEqual(self.server.find("POST", f"{P}/{BATCH}/commit"), [])
+        with self.assertRaises(InvalidRequestError):
+            self.db.with_overlay(self.batch())
+        self.assertFalse(hasattr(view, "mutate"))
 
 
 class _FakeTable:
@@ -448,11 +638,11 @@ def _fake_pyarrow() -> tuple[types.ModuleType, types.ModuleType]:
     def write_table(table: Any, sink: BufferOutputStream) -> None:
         sink.data = b"PAR1" + repr(table.rows).encode() + b"PAR1"
 
-    pa.Table = Table
-    pa.RecordBatch = _FakeRecordBatch
-    pa.BufferOutputStream = BufferOutputStream
-    pq.write_table = write_table
-    pa.parquet = pq
+    setattr(pa, "Table", Table)
+    setattr(pa, "RecordBatch", _FakeRecordBatch)
+    setattr(pa, "BufferOutputStream", BufferOutputStream)
+    setattr(pq, "write_table", write_table)
+    setattr(pa, "parquet", pq)
     return pa, pq
 
 
@@ -462,7 +652,7 @@ class ArrowUpload(BatchServerMixin):
         self._saved = {k: sys.modules.get(k) for k in ("pyarrow", "pyarrow.parquet")}
         pa, pq = _fake_pyarrow()
         sys.modules["pyarrow"], sys.modules["pyarrow.parquet"] = pa, pq
-        self.pa = pa
+        self.pa: Any = pa
         self.addCleanup(self._restore)
 
     def _restore(self) -> None:
@@ -473,34 +663,33 @@ class ArrowUpload(BatchServerMixin):
                 sys.modules[k] = v
 
     def test_upload_table_as_parquet(self) -> None:
-        b = self.db.batch(producer="p", commit_on_exit=False)
-        b.versions.add("/a", "first")
+        b = self.batch()
+        cs = b.changeset()
+        version(cs, "/a", "first")
+        b.add_changeset(cs)
         table = self.pa.Table([{"ref": "va", "node": "/a", "text": ARABIC, "source": {"uri": "u", "producer": "p"}, "state": {"tier": "t"}}])
         b.upload_table("versions", table)
         puts = self.server.find("PUT", f"{P}/{BATCH}/records/versions")
         self.assertEqual([r.headers["content-type"] for r in puts], ["application/x-ndjson", "application/vnd.apache.parquet"])
         self.assertTrue(puts[1].body.startswith(b"PAR1"))
-        b.passages.add("va", 0, 0, 2)
-        with self.assertRaises(NormaValidationError):
-            b.passages.add("va", 0, 1, 2)
-        with self.assertRaises(NormaValidationError):
-            b.versions.add("/a", "dup", ref="va")
+        self.assertIn(ARABIC.encode(), puts[1].body.decode("utf-8").encode())
+        self.assertEqual(b.pending_rows, 0)
 
-    def test_arrow_spans_validated_before_upload(self) -> None:
-        b = self.db.batch(producer="p", commit_on_exit=False)
-        v = b.versions.add("/a", EMOJI)
-        bad = self.pa.RecordBatch([{"version": {"ref": v.ref, "id": None}, "seq": 0, "byte_start": 0, "byte_len": 8, "vectors": None}])
-        with self.assertRaises(NormaValidationError):
-            b.upload_table("passages", bad)
-        self.assertEqual(self.server.find("PUT", f"{P}/{BATCH}/records/passages"), [])
+    def test_record_batch_is_wrapped_and_other_objects_refused(self) -> None:
+        b = self.batch()
+        b.upload_table("passages", self.pa.RecordBatch([{"version": {"id": 1}, "seq": 0, "byte_start": 0, "byte_len": 1}]))
+        puts = self.server.find("PUT", f"{P}/{BATCH}/records/passages")
+        self.assertEqual([r.headers["content-type"] for r in puts], ["application/vnd.apache.parquet"])
+        with self.assertRaises(InvalidRequestError):
+            b.upload_table("passages", object())
 
     def test_bytes_upload_needs_content_type(self) -> None:
-        b = self.db.batch(producer="p", commit_on_exit=False)
-        with self.assertRaises(NormaValidationError):
+        b = self.batch()
+        with self.assertRaises(InvalidRequestError):
             b.upload_table("nodes", b"{}")
         b.upload_table("nodes", b'{"uri":"/n","kind":"k"}\n', content_type="application/x-ndjson")
         self.assertEqual(self.uploads("nodes"), [{"uri": "/n", "kind": "k"}])
-        with self.assertRaises(NormaValidationError):
+        with self.assertRaises(InvalidRequestError):
             b.upload_table("bogus", b"", content_type="application/x-ndjson")
 
 
@@ -509,8 +698,8 @@ class ArrowMissing(unittest.TestCase):
         saved = {k: sys.modules.get(k) for k in ("pyarrow", "pyarrow.parquet")}
         sys.modules["pyarrow"] = None
         try:
-            db = normadb.Client("http://127.0.0.1:1").database("d")
-            b = db.batch(producer="p", commit_on_exit=False)
+            db = NormaClient("http://127.0.0.1:1", max_retries=0).database("d")
+            b = db.batch(producer="p")
             with self.assertRaisesRegex(ImportError, r"normadb\[arrow\]"):
                 b.upload_table("nodes", object())
         finally:

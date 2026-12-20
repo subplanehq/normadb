@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import _support
-from normadb import InvalidRequestError, NormaApiError, NotFoundError
+from normadb import ChangeSet, InvalidRequestError, NormaError, NotFoundError, PassageSpec
 from test_live_e2e import NORMAD, NormadServer
 
 REPO = Path(__file__).resolve().parents[3]
@@ -40,19 +40,20 @@ class HttpContractTests(unittest.TestCase):
         self,
         expected_status: int,
         expected_code: str,
-        expected_type: type[NormaApiError],
+        expected_type: type[NormaError],
         call: Callable[[], Any],
     ) -> None:
-        with self.assertRaises(NormaApiError) as ctx:
+        with self.assertRaises(NormaError) as ctx:
             call()
         error = ctx.exception
         self.assertIsInstance(error, expected_type)
         self.assertEqual((error.status, error.code), (expected_status, expected_code))
+        self.assertIsNotNone(error.request_id)
 
     def test_http_contract_fixture(self) -> None:
         try:
             self._contract()
-        except NormaApiError as e:
+        except NormaError as e:
             raise AssertionError(f"{e}\n--- normad log ---\n{self.server.log()}") from e
 
     def _contract(self) -> None:
@@ -65,7 +66,7 @@ class HttpContractTests(unittest.TestCase):
         self.assertEqual(created.created.get("pack", {}).get("id"), fixture["pack_id"])
         db = admin.database(fixture["database"])
 
-        head_before = db.head()
+        head_before = db.admin.head()
         self.assertGreaterEqual(head_before.tx, 1)
         self.assertEqual(head_before.pack.get("id"), fixture["pack_id"])
 
@@ -74,68 +75,49 @@ class HttpContractTests(unittest.TestCase):
         version = seed["version"]
         passage = seed["passage"]
         source = version["source"]
-        mutation: dict[str, Any] = {
-            "producer": fixture["producer"],
-            "nodes": [
-                {"uri": node["uri"], "kind": node["kind"], "scope": node["scope"]},
-            ],
-            "versions": [
-                {
-                    "ref": version["ref"],
-                    "node": node["uri"],
-                    "variant": version["variant"],
-                    "title": version["title"],
-                    "text": version["text"],
-                    "source": {"uri": source["uri"], "producer": source["producer"]},
-                    "state": {
-                        "tier": version["tier"],
-                        "valid_from": version["valid_from"],
-                        "asserted_at": version["asserted_at"],
-                    },
-                    "passages": [
-                        {
-                            "seq": passage["seq"],
-                            "byte_start": passage["byte_start"],
-                            "byte_len": passage["byte_len"],
-                        }
-                    ],
-                }
-            ],
-        }
+        cs = ChangeSet(producer=fixture["producer"])
+        cs.node(node["uri"], kind=node["kind"], scope=node["scope"])
+        ref = cs.version(
+            node["uri"],
+            ref=version["ref"],
+            variant=version["variant"],
+            title=version["title"],
+            text=version["text"],
+            source={"uri": source["uri"], "producer": source["producer"]},
+            tier=version["tier"],
+            valid_from=version["valid_from"],
+            asserted_at=version["asserted_at"],
+            passages=[PassageSpec(passage["byte_start"], passage["byte_len"], seq=passage["seq"])],
+        )
+        self.assertEqual(ref.ref, version["ref"])
         key = seed["idempotency_key"]
-        first = db.mutate(mutation, idempotency_key=key)
+        first = db.mutate(cs, idempotency_key=key)
         self.assertFalse(first.idempotent_replay)
         self.assertIsNotNone(first.tx)
         assert first.tx is not None
         self.assertGreater(first.tx, head_before.tx)
-        version_id = first.version(version["ref"])
-        self.assertIsNotNone(version_id)
-        assert version_id is not None
-        state_hash = first.state_hashes.version(version_id)
+        handle = first.version(ref)
+        version_id = handle.id
+        state_hash = handle.state_hash
         self.assertIsNotNone(state_hash)
-        assert state_hash is not None
+        self.assertEqual(first.state_hashes.version(version_id), state_hash)
 
-        head_after = db.head()
+        head_after = db.admin.head()
         self.assertGreaterEqual(head_after.tx, first.tx)
         self.assertGreater(head_after.tx, head_before.tx)
 
-        again = db.mutate(mutation, idempotency_key=key)
+        again = db.mutate(cs, idempotency_key=key)
         self.assertTrue(again.idempotent_replay)
         self.assertEqual(again.tx, first.tx)
-        self.assertEqual(again.version(version["ref"]), version_id)
-        self.assertEqual(db.head().tx, head_after.tx)
+        self.assertEqual(again.version(version["ref"]).id, version_id)
+        self.assertEqual(db.admin.head().tx, head_after.tx)
 
         as_of = fixture["as_of"]
         cutoff = fixture["assertion_cutoff"]
         lifecycle = fixture["lifecycle"]
+        view = db.at(as_of=as_of, assertion_cutoff=cutoff, lifecycle=lifecycle)
 
-        looked = db.lookup(
-            uris=[node["uri"]],
-            as_of=as_of,
-            assertion_cutoff=cutoff,
-            lifecycle=lifecycle,
-            include_text=True,
-        )
+        looked = view.lookup([node["uri"]], include_text=True)
         self.assertEqual(looked.context.as_of, as_of)
         self.assertEqual(looked.context.assertion_cutoff, cutoff)
         self.assertEqual(len(looked.results), 1)
@@ -155,19 +137,11 @@ class HttpContractTests(unittest.TestCase):
         self.assertEqual(found.source.producer, source["producer"])
         self.assertEqual(found.state_hash, state_hash)
         self.assertEqual(found.text, version["text"])
+        got = view.get(node["uri"])
+        assert got is not None
+        self.assertEqual(got.versions[0].version_id, version_id)
 
-        fetched = db.text(
-            [
-                {
-                    "version_id": version_id,
-                    "byte_start": passage["byte_start"],
-                    "byte_len": passage["byte_len"],
-                }
-            ],
-            as_of=as_of,
-            assertion_cutoff=cutoff,
-            lifecycle=lifecycle,
-        )
+        fetched = view.text(version_id, span=(passage["byte_start"], passage["byte_len"]))
         self.assertEqual(fetched.context.as_of, as_of)
         self.assertEqual(len(fetched.spans), 1)
         span = fetched.spans[0]
@@ -179,14 +153,7 @@ class HttpContractTests(unittest.TestCase):
         self.assertEqual(len(span.text.encode("utf-8")), version["byte_len"])
 
         qtext = fixture["query"]["text"]
-        pack = db.query(
-            qtext,
-            as_of=as_of,
-            assertion_cutoff=cutoff,
-            lifecycle=lifecycle,
-            filter={"nodes": [node["uri"]]},
-            top_k=fixture["query"]["top_k"],
-        )
+        pack = view.query(qtext, filter={"nodes": [node["uri"]]}, top_k=fixture["query"]["top_k"])
         self.assertEqual(pack.normadb, fixture["api_version"])
         self.assertEqual(pack.context.as_of, as_of)
         self.assertEqual(pack.context.assertion_cutoff, cutoff)
@@ -205,16 +172,14 @@ class HttpContractTests(unittest.TestCase):
                     case["status"],
                     case["code"],
                     NotFoundError,
-                    lambda target=target: target.query(qtext, as_of=as_of, lifecycle=lifecycle),
+                    lambda target=target: target.at(as_of=as_of, lifecycle=lifecycle).query(qtext),
                 )
             elif operation == "lookup":
                 self._expect_error(
                     case["status"],
                     case["code"],
                     NotFoundError,
-                    lambda target=target: target.lookup(
-                        uris=[node["uri"]], as_of=as_of, lifecycle=lifecycle
-                    ),
+                    lambda target=target: target.lookup([node["uri"]], as_of=as_of, lifecycle=lifecycle),
                 )
             elif operation == "compact":
                 segment_ids = list(case["segment_ids"])
@@ -222,8 +187,8 @@ class HttpContractTests(unittest.TestCase):
                     case["status"],
                     case["code"],
                     InvalidRequestError,
-                    lambda target=target, segment_ids=segment_ids: target.compact(
-                        all_segments=False, segment_ids=segment_ids
+                    lambda target=target, segment_ids=segment_ids: target.admin.compact(
+                        all=False, segment_ids=segment_ids
                     ),
                 )
             else:

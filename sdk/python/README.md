@@ -1,194 +1,213 @@
 # normadb — Python SDK
 
-Typed client for the NormaDB `normad` HTTP API (spec 08 §9), with bulk
-ingestion helpers and direct reads of canonical files.
+Typed client for the NormaDB `normad` HTTP API `/v1`. It uses the same nouns,
+verbs and `snake_case` wire names as the HTTP API and the TypeScript and Rust
+SDKs.
 
-- Python 3.10+, fully annotated (`py.typed`). No runtime dependencies: the
-  default transport is stdlib `urllib`, and a custom `Transport` can be
-  plugged in. `pip install 'normadb[arrow]'` adds `pyarrow` uploads.
+- Python 3.10+, fully annotated (`py.typed`). The blocking `NormaClient` has
+  no runtime dependency (stdlib `urllib`). Optional extras:
+  `normadb[async]` (httpx, for `AsyncNormaClient`), `normadb[arrow]`
+  (pyarrow) and `normadb[polars]`.
 - 64-bit IDs and scores are lossless Python `int`s.
-- The SDK never embeds, chunks or reranks.
+- Builders (`ChangeSet`, `db.at(...)`) never touch the network; every call
+  that does is explicit. The SDK never embeds, and `chunk_paragraphs`,
+  `pack.format_context()` and `pinned.to_polars()` run client-side.
 
 ```python
-from normadb import Client
+from normadb import AsyncNormaClient, ChangeSet, chunk_paragraphs
 
-db = Client("http://127.0.0.1:8080", token=TOKEN).database("ny-law")
+db = AsyncNormaClient("http://127.0.0.1:8080", token=TOKEN).database("ny-law")
 
-pack = db.query(
-    text="termination without notice",
-    vectors={"default": embed(q)},
-    as_of="2024-03-01",
-    assertion_cutoff="2024-05-01",       # None (default) = unbounded
-    filter={"scope": ["us/ny"]},
-    top_k=10,
-    max_tokens=6000,
+cs = ChangeSet(producer="statute-extractor", producer_version="2.0")
+cs.node("/us/ny/lab/s201", kind="statute_section", scope="us/ny")
+v = cs.version(
+    "/us/ny/lab/s201",
+    variant="en",
+    text=text,
+    valid_from="2019-01-01",
+    asserted_at="2018-11-20",
+    tier="machine",
+    source="https://gazette.example/201",
+    passages=chunk_paragraphs(text, embed=embed_fn),
 )
-for item in pack.items:
-    print(item.node.uri, item.verification_required)
-assert db.replay(pack.audit_record()).match   # request, token, result hash
 
-with db.batch(producer="statute-extractor", producer_version="3.1") as b:
-    b.nodes.add(uri="/us/ny/lab/s201", kind="statute_section", scope="us/ny")
-    v = b.versions.add(node="/us/ny/lab/s201", variant="en", text=text,
-                       valid_from="2019-01-01", asserted_at="2018-11-20",
-                       tier="machine", source="https://gazette.example/201")
-    b.passages.add(version=v, seq=0, byte_start=0, byte_len=len(text.encode()),
-                   vectors={"default": vec})
-print(b.result.tx, b.result.id_of(v))   # committed tx and assigned IDs
+out = await db.mutate(cs)          # Idempotency-Key generated, retries are safe
+v1 = out.version(v)                # ItemHandle: .id and .state_hash
 
-with db.pin(reason="monthly analytics") as snapshot:
-    files = snapshot.canonical_files("versions")   # Parquet paths for DuckDB / Polars
+await db.update_version_state(
+    v1.id,
+    valid_to="2030-01-01",
+    correction="Amended by 2025 session law",
+    expect_state_hash=v1.state_hash,
+)
+
+snap = db.at(tx=out.tx, as_of="2024-03-01", assertion_cutoff="2024-05-01", min_tier="reviewed")
+pack = await snap.query("termination without notice", vector=qvec, scope="us/ny", top_k=10, max_tokens=6000)
+prompt = pack.format_context()
+assert (await db.replay(pack.audit_record())).match
+
+item = await snap.get("/us/ny/lab/s201")
+raw = await snap.with_raw_response.lookup(["/us/ny/lab/s201"])
+async for edge in snap.scan(target="edges", lifecycle=["proposed"]):
+    print(edge.edge_id, edge.kind)
+
+async with db.pin(reason="monthly-audit", storage="s3://bucket/ny-law") as pinned:
+    df = pinned.to_polars("versions")
 ```
 
-## Time axes
+The blocking client is the same without `await`:
+`NormaClient(url, token=...).database("ny-law").query("...")`.
 
-Reads use valid time (`as_of`), assertion time (`assertion_cutoff`) and
-transaction time (`tx`). `asserted_at` is the day an outside authority
-published, issued or filed a version or edge (`None` = unknown); the wire
-name is always `asserted_at`, whatever display label the pack uses.
+## Surface
 
-- **Reads.** `query`, `lookup`, `text`, `traverse` and `scan` take
-  `assertion_cutoff` (`"YYYY-MM-DD"` or `datetime.date`). A bounded cutoff
-  hides rows asserted after it — so versions superseded only by later
-  assertions reappear — and excludes undated rows, counted in
-  `pack.omitted.undated_versions`. The value used is echoed as
-  `result.context.assertion_cutoff`; `replay` resends the recorded cutoff.
-- **Responses.** Versions carry `asserted_at`, `valid_from`/`valid_to` as
-  asserted, and `effective_from`/`effective_to` (the effective interval
-  around `as_of`). Treatments and traverse edge states carry `valid_to`,
-  `asserted_at` and `end_asserted_at`.
-- **Scan.** `scan(mode="in_force" | "timeline", ...)` returns one page of
-  every matching version in `(valid_from, node_id, version_id)` order, with
-  `next_cursor` and an optional exact `total_count`; `scan_all(...)` follows
-  the cursors. `scan(target="edges" | "mentions", ...)` lists edges or
-  mentions instead, in ID order, in `result.edges` / `result.mentions`
-  (the review queue: pass `lifecycle=["proposed"]`); edge scans accept
+```text
+NormaClient / AsyncNormaClient
+├── database(name) -> Database
+├── create_database / list_databases (pager) / mount_database / unmount_database / delete_database
+└── health / metrics
+
+Database
+├── at(tx?, as_of?, assertion_cutoff?, min_tier?, lifecycle?, labels?) -> ReadView   (no request)
+├── with_overlay(batch) -> ReadView                                                  (no request)
+├── snapshot(as_of?, ...) -> ReadView                                                (one GET /head)
+├── with_raw_response.<method>(...) -> RawResponse(tx, request_id, headers, data)
+├── query / get / lookup / text / traverse / scan (pager) / changes (pager) / replay
+├── mutate / sync / sync_bulk / batch / update_version_state / update_edge_state
+│   retract_version / retract_edge / review / resolve_mention / redirect_node / erase
+├── pin(reason?, storage?) -> context manager yielding PinnedSnapshot
+├── drafts.{create, get, update, preview, submit, delete, list}
+└── admin.{info, head, settings, update_settings, update_pack, compact, verify,
+           rollback, manifest, view, create_pin, list_pins, delete_pin}
+```
+
+`ReadView` has only the reads, `at` and `with_raw_response`, so a view is
+safe by type to hand to an agent tool.
+
+## Reading
+
+- **Context.** `db.at(...)` returns a view; members left out keep the
+  parent's value and `None` widens one back to the server default
+  (`snap.at(assertion_cutoff=None)` is unbounded). Every read also takes the
+  same members per call, with the same `UNSET`/`None` rules.
+  `db.at(tx=out.tx)` reads your own write; `db.snapshot()` pins the head so
+  several reads cannot skew.
+- **Time axes.** `as_of` is valid time, `assertion_cutoff` assertion time and
+  `tx` transaction time. A bounded cutoff hides rows asserted after it and
+  excludes undated rows, counted in `pack.omitted.undated_versions`.
+- **Query.** `query(text, *, vector, vectors, scope, filter, top_k,
+  max_tokens, max_bytes, lang, retrieval, closure, budget, explain,
+  include_*)`. `vector` is space `default` of `vectors`; `scope`, `top_k`,
+  `max_tokens` and `max_bytes` are shorthands of `filter`, `retrieval` and
+  `budget`. `closure` names a profile (left out: the pack's `default`;
+  `None`: none).
+- **get vs lookup.** `get(uri)` returns one `LookupItem` or `None`;
+  `lookup(uris)` always returns the `LookupResult`. `history=True` lists every
+  version asserted by the cutoff, void ones included, with `effective`
+  intervals.
+- **Pagers.** `scan(...)` and `changes(...)` return lazy iterators (async
+  iterators on `AsyncNormaClient`) that fetch the next page only when needed
+  and stop when the server returns no cursor. `with_raw_response.scan(...)`
+  returns the first page. Scan rows are `ScanRow`, `ScanEdgeRow` or
+  `ScanMentionRow` according to `target`. Edge scans accept
   `filter={"src_uri": ..., "dst_uri": ...}` equality filters or
   `filter={"src_uris": [...], "dst_uris": [...]}` lists of up to 100 URIs
-  (any URI of a list matches; source and destination filters intersect), and
-  `scan_all_edges(...)` and `scan_all_mentions(...)` follow their cursors.
-  `text_max_bytes` is 1 to 65,536 (default 4,096); `None` omits the member,
-  never sends `null`.
-- **Traverse attrs and source.** `traverse(..., include_attrs=True,
-  include_source=True)` adds each edge's `attrs` map and `source` to its
-  entries; the default omits them. Every entry carries the edge's
-  `created_tx`.
-- **Version projections.** `query`, `lookup` (both shapes) and `scan`
-  accept opt-in `include_attrs`, `include_facets`, `include_reviews`,
-  `include_created_by` and `include_created_tx` flags. With them versions
-  carry `attrs`, pack-derived `facets`, canonical `reviews` (`VersionReview`),
-  `created_by` (the committing principal, or `source.producer` for
-  pre-format-3 rows) and `created_tx` (the commit that created the version);
-  default responses are unchanged.
-- **Lookup history.** `lookup(..., history=True)` returns every visible
-  version asserted by the cutoff, void versions included (`v.void`), each
-  with `v.effective: list[EffectiveInterval(from_, to)]`. `v.is_history`
-  distinguishes the shapes; `v.effective_on(day)` works on both.
+  (any URI of a list matches; source and destination filters intersect).
+- **Projections.** `query`, `get`, `lookup` and version `scan` accept opt-in
+  `include_attrs`, `include_facets`, `include_reviews`, `include_created_by`
+  and `include_created_tx`; versions then carry `attrs`, pack-derived
+  `facets`, canonical `reviews`, `created_by` (the committing principal) and
+  `created_tx` (the commit that created them). `traverse(uri, *, direction,
+  kinds, include_attrs, include_source)` adds each edge's `attrs` and
+  `source`; every entry carries the edge's `created_tx`.
+- **EvidencePack.** The pack keeps the exact request it answers, so
+  `pack.audit_record()` takes no arguments and `db.replay(record).match`
+  tells whether a replay is byte-identical. `pack.has_warnings`,
+  `pack.has_omissions`, `pack.needs_verification` and
+  `pack.contains(uri, version_id=None)` are pure helpers.
+  `pack.format_context()` renders the read context, each item's citation,
+  intervals, tier, lifecycle, source, negative treatments
+  (`WARNING: ...`), verification flags and passages, then omissions, in a text
+  identical across the three SDKs.
 
-```python
-# An amendment published 2024-12-01, retroactive to 2024-01-01.
-db.query("overtime premium", as_of="2024-05-01")                              # the amendment
-db.query("overtime premium", as_of="2024-05-01", assertion_cutoff="2024-05-01")  # the original
-for v in db.lookup(["/us/ny/lab/s301"], history=True).results[0].versions:
-    print(v.version_id, v.void, [(e.from_, e.to) for e in v.effective])
-```
+## Writing
 
-- **Writes.** `versions.add(..., asserted_at=...)`;
-  `edges.add(..., asserted_at=..., end_asserted_at=...)` (`end_asserted_at`
-  needs a finite `valid_to`, K14). Some packs require `asserted_at` (`legal`,
-  on negative edge kinds). `versions.add(node, void=True, valid_from=...,
-  asserted_at=...)` records a repeal, annulment or suspension: empty text, no
-  passages or evidence (K15).
-- **Corrections.** `state_changes.add(target, ..., correction="note")`.
-  Changing `valid_from`, `valid_to`, `asserted_at` or `end_asserted_at` of a
-  dated item needs a note (K13), except closing an open edge once with
-  `valid_to` and `end_asserted_at` together. Keywords default to
-  `normadb.UNSET` (keep the value); `None` sends `null` (`asserted_at=None`
-  clears to unknown, `valid_to=None` reopens).
+- **ChangeSet.** `node`, `version`, `passage`, `vector`, `edge`, `mention`,
+  `state_change`, `review`, `resolution`, `redirect` and `erasure` add rows in
+  wire form and return a `LocalRef` for versions, edges and mentions
+  (`~v1`, `~e1`, `~m1`; a caller-chosen `ref` may not start with `~`). A
+  string `source` is the URI; the change set's producer fills in the rest.
+  Each row is checked as it is added, and a refused row leaves the set
+  unchanged:
+  - K4: spans into versions of the set are inside the UTF-8 text and on
+    character boundaries;
+  - K13: a correction note is non-empty, and a state change moving
+    `valid_to` to a date needs one (closing an open edge with `valid_to` and
+    `end_asserted_at` together is exempt);
+  - K14: `end_asserted_at` needs a finite `valid_to` and is not before
+    `asserted_at`;
+  - K15: a void version has empty text, no evidence and no passages.
+- **Chunking.** `chunk_paragraphs(text, embed=None)` makes one passage per
+  paragraph (split on blank lines, surrounding whitespace excluded) and
+  `chunk_text(text, max_bytes)` makes consecutive windows; both compute exact
+  UTF-8 `(byte_start, byte_len)` spans. `embed` returns a vector (space
+  `default`) or a `{space: vector}` mapping.
+- **Outcomes.** `out.version(ref)` / `out.edge(ref)` return an `ItemHandle`
+  with `id` and `state_hash`, and raise `KeyError` for an unknown ref. Pass a
+  handle as a `review`/`erase` target and its `state_hash` as
+  `expect_state_hash`.
+- **State changes.** `update_version_state` / `update_edge_state` take
+  `valid_from`, `valid_to`, `asserted_at` (and `end_asserted_at` for edges)
+  defaulting to `UNSET` (keep); `None` sends `null` (reopen an end, or clear
+  an assertion day to unknown).
+- **Sync.** `sync(items, *, mode="upsert" | "scoped_reconcile", scope=...)`
+  (wire `scope_filter`) reconciles feed items; `sync_bulk` is the same for
+  sets beyond the interactive limits.
+- **Drafts.** `db.drafts.create(cs)`, `preview`, `update(id, cs,
+  expect_rev=...)`, `submit`, `delete`, `list`, `get`.
 
 ## Batches
 
-- One handle per input table: `nodes`, `versions`, `passages`, `edges`,
-  `mentions`, `state_changes`, `reviews`, `resolutions`, `redirects`,
-  `erasures`. Each has a typed `add(...)`, plus `add_row(dict)` and
-  `extend(rows)`.
-- `versions.add`, `edges.add` and `mentions.add` return a `LocalRef`
-  (auto-numbered unless given), usable anywhere a reference or review target
-  is expected.
-- Spans into in-batch versions are checked locally (inside the UTF-8 text,
-  on character boundaries); violations raise `NormaValidationError`.
-- A string `source=` is the URI; producer fields are filled in.
-- `b.upload_table(name, pyarrow_table)` uploads Parquet.
-- `b.build()` builds without committing (query it with `overlay=b.batch_id`);
-  `b.commit()` commits and polls. Rejections raise the typed error
-  (`InvariantViolationError`, `ConflictError`, ...) with every violation in
-  `details`.
-- Leaving the `with` block normally commits; an exception discards the batch.
-- `db.batch(producer=..., import_=True)` opens an import batch (admin
-  permission): K7 allows new versions, edges and mention resolutions to start
-  `rejected` in that batch; `mutate` has no such opt-in.
-
-## System of Record
-
-Interactive writes commit synchronously and return a `MutationOutcome`
-(`tx`, assigned IDs, `state_hashes`, `idempotent_replay`). Pass
-`idempotency_key=` (1 to 128 printable ASCII characters, sent as the
-`Idempotency-Key` header) to make a retry return the original commit.
-
 ```python
-client = Client("https://normad.example.org", token=token)
-db = client.create_database("ny-law", pack_toml, start_committer=True)
-src = {"uri": "https://example.org/s201", "producer": "editor"}
-state = {"tier": "machine", "valid_from": "2024-01-01"}
-out = db.mutate(
-    {
-        "nodes": [{"uri": "/us/ny/lab/s201", "kind": "statute_section", "scope": "us/ny"}],
-        "versions": [{"ref": "v1", "node": "/us/ny/lab/s201", "text": "Text.", "source": src,
-                      "state": state, "passages": [{}]}],
-    },
-    idempotency_key="ed-7f3a",
-)
-v1 = out.version("v1")
-db.update_version_state(v1, {"valid_to": "2030-01-01"}, expect_state_hash=out.state_hashes.version(v1))
-db.reviews([{"target": ("version", v1), "verdict": "approve"}], apply=True, idempotency_key="rv-1")
-db.retract_version(v1, note="withdrawn")
-
-draft = db.create_draft({"nodes": [{"uri": "/us/ny/lab/s202", "kind": "statute_section", "scope": "us/ny"}]})
-if db.preview_draft(draft.draft_id).valid:
-    db.submit_draft(draft.draft_id)
-
-synced = db.sync({"mode": "upsert", "items": [{"uri": "/us/ny/lab/s203", "kind": "statute_section",
-                  "scope": "us/ny", "variant": "en", "text": "Synced.", "source": src, "state": state}]},
-                 idempotency_key="feed-2024-06-01")
-
-client.unmount_database("ny-law")
-client.mount_database("ny-law", "file:///srv/normadb/ny-law")
+with db.batch(producer="statute-extractor", producer_version="3.1") as batch:
+    cs = batch.changeset()            # shares the batch's refs and producer
+    cs.node("/us/ny/lab/s201", kind="statute_section", scope="us/ny")
+    v = cs.version("/us/ny/lab/s201", text=text, tier="machine",
+                   source="https://gazette.example/201", passages=chunk_paragraphs(text))
+    batch.add_changeset(cs)
+print(batch.result.tx, batch.result.version(v).id)
 ```
 
-- Databases: `create_database(..., start_committer=)`, `list_databases`,
-  `list_all_databases`, `get_database`, `delete_database`, `mount_database`,
-  `unmount_database`.
-- Interactive: `mutate`, `create_version`, `update_version_state`,
-  `update_edge_state`, `retract_version`, `retract_edge`; `reviews` takes
-  `idempotency_key=`/`expected_head_tx=` and per-review `expect_tx`/
-  `expect_state_hash`; `erase` takes `idempotency_key=` and `node`/`node_attrs`
-  targets.
-- Drafts: `create_draft`, `list_drafts`, `get_draft`, `save_draft`
-  (`expect_rev`), `delete_draft`, `preview_draft`, `preview_draft_query`,
-  `submit_draft`.
-- Sync: `sync`, `sync_bulk` return a `SyncOutcome` (`counts`, `assigned`,
-  `state_hashes`, `dry_run`).
-- Head lookups carry `LookupVersion.state_hash` for `expect_state_hash`.
-- Passage vectors in `mutate`, `create_version`, `sync`, `sync_bulk` and
-  draft payloads are sent as base64 of little-endian `f32` (about half the
-  bytes of a JSON array; stored identically). Pass lists, NumPy arrays or an
-  already encoded string; `encode_vector` and `decode_vector` convert.
+`add_changeset` stages rows locally; `flush()` uploads them as NDJSON,
+`upload_table(name, pyarrow_table)` uploads Parquet, `build()` builds without
+committing (read it with `db.with_overlay(batch)`) and `commit()` commits and
+polls. A rejection raises the typed error with every violation in `details`.
+Leaving the `with` block normally commits; an exception discards the batch.
+`import_=True` opens an import batch (admin).
 
-## Errors
+## Pins
 
-All errors derive from `NormaError`. Local input problems raise
-`NormaValidationError`; server errors raise a code-specific `NormaApiError`
-subclass carrying `status`, `code`, `message`, `details`, `request_id`, `tx`.
+`with db.pin(reason, storage=...) as pinned:` pins the head (or `tx=`),
+yields a `PinnedSnapshot` and deletes the pin on exit.
+`pinned.parquet_files(table)` lists the canonical files (joined onto
+`storage`), and `to_arrow(table)` / `to_polars(table)` open them with the
+`arrow` / `polars` extras.
+
+## Errors and retries
+
+Every error is a `NormaError` with `status`, `code`, `rule`, `param`, `hint`,
+`message`, `details`, `request_id` and `tx`; the subclass follows `code`
+(`InvalidRequestError`, `InvariantViolationError`, `ConflictError`,
+`NotFoundError`, `UnavailableError`, ...). Local checks raise the same types
+with `status=None`.
+
+`max_retries` (default 2, 0 disables) retries with full-jitter exponential
+backoff from 0.5 s, doubling up to 8 s, or the integer `Retry-After` (at most
+30 s). Reads and writes carrying an `Idempotency-Key` are retried on transport
+errors, timeouts, 429, 502, 503 and 504. Other writes are retried only on 429
+and on 503 `wal_backpressure`. `mutate`, `sync`, `sync_bulk`,
+`drafts.submit`, `resolve_mention` and `redirect_node` always send an
+`Idempotency-Key` (a new UUIDv4 unless you pass `idempotency_key=`), reused by
+every retry of the call.
 
 ## Tests
 
