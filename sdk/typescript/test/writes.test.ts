@@ -180,19 +180,27 @@ describe("state writes", () => {
     await assert.rejects(() => db.update_version_state(BIG, { valid_to: "2030-01-01", correction: "  " }), (e: unknown) => e instanceof NormaError && e.rule === "K13");
   });
 
-  test("update_edge_state, retractions; conflicts propagate", async () => {
+  test("update_edge_state, retractions, withdrawals; conflicts propagate", async () => {
     const db = client.database("ny-law");
     srv.on("PATCH /v1/db/ny-law/edges/5/state", { body: outcomeJson() });
     await db.update_edge_state(5, { valid_to: "2024-10-01", end_asserted_at: "2025-02-01", correction: "typo" });
     assert.deepEqual(sent(), { set: { valid_to: "2024-10-01", end_asserted_at: "2025-02-01" }, correction: "typo" });
     srv.on(`POST /v1/db/ny-law/versions/${BIG}/retract`, { body: outcomeJson() });
-    await db.retract_version(BIG, { note: "withdrawn", expect_state_hash: H });
-    assert.deepEqual(sent(), { note: "withdrawn", expect_state_hash: H });
+    await db.retract_version(BIG, { note: "repealed", expect_state_hash: H });
+    assert.deepEqual(sent(), { note: "repealed", expect_state_hash: H });
     srv.on("POST /v1/db/ny-law/edges/6/retract", { body: outcomeJson() });
     await db.retract_edge(6, { idempotency_key: "r1" });
     assert.equal(srv.last().body, "{}");
     assert.equal(keyOf(), "r1");
     await assert.rejects(() => db.retract_edge(-1), (e: unknown) => e instanceof NormaError && e.param === "edge_id");
+    srv.on(`PATCH /v1/db/ny-law/versions/${BIG}/state`, { body: outcomeJson() });
+    await db.withdraw_version(BIG, { note: "superseded draft", expect_state_hash: H, idempotency_key: "w1" });
+    assert.deepEqual(sent(), { set: { lifecycle: "rejected" }, state_note: "superseded draft", expect_state_hash: H });
+    assert.equal(keyOf(), "w1");
+    srv.on("PATCH /v1/db/ny-law/edges/6/state", { body: outcomeJson() });
+    await db.withdraw_edge(6, { expect_tx: 3 });
+    assert.deepEqual(sent(), { set: { lifecycle: "rejected" }, expect_tx: 3 });
+    await assert.rejects(() => db.withdraw_edge(-1), (e: unknown) => e instanceof NormaError && e.param === "edge_id");
     srv.on("PATCH /v1/db/ny-law/versions/1/state", {
       status: 409,
       body: `{"error": {"code": "conflict", "message": "stale", "details": [{"rule": "expect_state_hash", "message": "stale"}]}}`,

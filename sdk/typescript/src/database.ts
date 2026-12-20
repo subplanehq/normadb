@@ -65,7 +65,7 @@ export interface EdgeStateUpdate extends StateUpdate {
   end_asserted_at?: Settable<Day>;
 }
 
-/** Options of `retract_version` / `retract_edge`. */
+/** Options of `retract_version` / `retract_edge` and `withdraw_version` / `withdraw_edge`. */
 export interface RetractOptions extends Preconditions {
   note?: string;
 }
@@ -203,7 +203,7 @@ export class Database extends ReadView {
     return this.outcome({ ...keyed(call, idempotency_key, undefined, false), method: "POST", path, json: present(rest, PRECONDITION_KEYS) });
   }
 
-  /** `POST /versions/{id}/retract`. */
+  /** `POST /versions/{id}/retract`: retracts a verified version; withdraw a `proposed` one with `withdraw_version`. */
   async retract_version(version_id: IdInput, opts: RetractOptions = {}): Promise<MutationOutcome> {
     return this.retract("versions", version_id, opts);
   }
@@ -211,6 +211,27 @@ export class Database extends ReadView {
   /** `POST /edges/{id}/retract`. */
   async retract_edge(edge_id: IdInput, opts: RetractOptions = {}): Promise<MutationOutcome> {
     return this.retract("edges", edge_id, opts);
+  }
+
+  private async withdraw(kind: "versions" | "edges", id: IdInput, opts: RetractOptions): Promise<MutationOutcome> {
+    const { note, ...rest } = opts;
+    return this.patch_state(kind, id, { ...rest, lifecycle: "rejected", ...(note === undefined ? {} : { state_note: note }) });
+  }
+
+  /**
+   * `PATCH /versions/{id}/state` setting `lifecycle = rejected`, with `note` as the `state_note`:
+   * withdraws a `proposed` version the caller created, which needs only the `write` permission and
+   * records no review. On a version another principal created the same request is a rejection: it
+   * needs the `review` permission (else `forbidden` with rule `reject_needs_review`) and records a
+   * `reject` review.
+   */
+  async withdraw_version(version_id: IdInput, opts: RetractOptions = {}): Promise<MutationOutcome> {
+    return this.withdraw("versions", version_id, opts);
+  }
+
+  /** `PATCH /edges/{id}/state` setting `lifecycle = rejected`: as `withdraw_version`, for an edge. */
+  async withdraw_edge(edge_id: IdInput, opts: RetractOptions = {}): Promise<MutationOutcome> {
+    return this.withdraw("edges", edge_id, opts);
   }
 
   /** `POST /reviews`: reviews one version, edge or mention. */

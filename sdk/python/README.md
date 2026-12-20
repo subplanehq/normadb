@@ -77,7 +77,8 @@ Database
 ├── with_raw_response.<method>(...) -> RawResponse(tx, request_id, headers, data)
 ├── query / get / lookup / text / traverse / scan (pager) / changes (pager) / replay
 ├── mutate / sync / sync_bulk / batch / update_version_state / update_edge_state
-│   retract_version / retract_edge / review / resolve_mention / redirect_node / erase
+│   retract_version / retract_edge / withdraw_version / withdraw_edge / review
+│   resolve_mention / redirect_node / erase
 ├── pin(reason?, storage?) -> context manager yielding PinnedSnapshot
 ├── drafts.{create, get, update, preview, submit, delete, list}
 └── admin.{info, head, settings, update_settings, update_pack, compact, verify,
@@ -163,6 +164,13 @@ safe by type to hand to an agent tool.
   `valid_from`, `valid_to`, `asserted_at` (and `end_asserted_at` for edges)
   defaulting to `UNSET` (keep); `None` sends `null` (reopen an end, or clear
   an assertion day to unknown).
+- **Withdrawing and rejecting.** A `proposed` item cannot be retracted.
+  `withdraw_version(id, note=...)` / `withdraw_edge` set it `rejected`:
+  on an item you created that is a withdrawal, needing only `write` and
+  recording no review. On another principal's item the same call is a
+  rejection: it needs `review` (else `ForbiddenError` with rule
+  `reject_needs_review`) and records a `reject` review. A reviewer can
+  also reject with `review(target, verdict="reject", apply=True)`.
 - **Sync.** `sync(items, *, mode="upsert" | "scoped_reconcile", scope=...)`
   (wire `scope_filter`) reconciles feed items; `sync_bulk` is the same for
   sets beyond the interactive limits.

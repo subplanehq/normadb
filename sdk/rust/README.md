@@ -142,7 +142,7 @@ async fn editorial(db: Database) -> Result<()> {
         .await?;
     db.retract_version(v1.id)
         .expect_state_hash(changed.version_state_hash(v1.id)?)
-        .note("withdrawn")
+        .note("repealed")
         .await?;
     db.review(ReviewItem::approve(TargetId::version(v1.id))).apply(true).await?;
 
@@ -177,7 +177,7 @@ async fn editorial(db: Database) -> Result<()> {
 |---|---|
 | `NormaClient` | `builder(url).token().timeout().max_retries().header().http_client().build()`, `new`, `health`, `ready`, `metrics`, `create_database`, `list_databases` (follows cursors), `get_database`, `delete_database`, `mount_database`, `unmount_database`, `database` |
 | `ReadView` (`db.at()`, `db.snapshot()`, `db.with_overlay(id)`) | builders `tx`, `as_of_tx_time`, `as_of`, `assertion_cutoff`, `lifecycle`, `min_tier`, `labels` and `clear_*`; reads `query`, `query_vector`, `get`, `lookup`, `text`, `traverse`, `scan`, `scan_edges`, `scan_mentions`, `changes`, `replay`; `with_raw_response` |
-| `Database` | every `ReadView` read, plus `mutate`, `sync`, `batch`, `attach_batch`, `update_version_state`, `update_edge_state`, `retract_version`, `retract_edge`, `review`, `erase`, `resolve_mention`, `redirect_node`, `pin`, `drafts()`, `admin()` |
+| `Database` | every `ReadView` read, plus `mutate`, `sync`, `batch`, `attach_batch`, `update_version_state`, `update_edge_state`, `retract_version`, `retract_edge`, `withdraw_version`, `withdraw_edge`, `review`, `erase`, `resolve_mention`, `redirect_node`, `pin`, `drafts()`, `admin()` |
 | `db.drafts()` | `create`, `create_with_acl`, `get`, `update`, `preview`, `preview_query`, `submit`, `delete`, `list` |
 | `db.admin()` | `info`, `settings`, `update_settings`, `update_pack`, `compact`, `verify`, `rollback`, `manifest`, `view`, `pins` |
 | `ChangeSet` | `node` (`attr`, `alias`), `version` / `void_version` (`variant`, `title`, `attr`, `with_ref`, `evidence`, `passages`, `reference`), `passage`, `vector`, `edge`, `mention`, `state_change`, `correction`, `review`, `resolution`, `redirect`, `erasure`, `validate` |
@@ -208,6 +208,13 @@ async fn editorial(db: Database) -> Result<()> {
   to 100 URIs per end (not with the single form of the same end).
 - `PatchField<T>` (`Unset` / `Null` / `Set`) separates an omitted field from
   an explicit `null`; `StateUpdate::clear_valid_to` and friends send `null`.
+- A `proposed` item cannot be retracted. `withdraw_version(id)` /
+  `withdraw_edge(id)` are state updates setting `rejected` (add a note with
+  `.state_note(..)`): on an item you created that is a withdrawal, needing
+  only `write` and recording no review. On another principal's item the
+  same call is a rejection: it needs `review` (else `forbidden` with rule
+  `reject_needs_review`) and records a `reject` review. A reviewer can also
+  reject with `review(ReviewItem::reject(target)).apply(true)`.
 - Passage vectors are serialized as base64 of little-endian `f32`;
   `encode_vector_base64` and `decode_vector_base64` convert.
 

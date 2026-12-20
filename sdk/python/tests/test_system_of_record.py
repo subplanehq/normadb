@@ -210,11 +210,25 @@ class InteractiveMutations(ServerTestCase):
         self.assertNotIn("idempotency-key", rec.headers)
         self.db.update_version_state(BIG_ID, lifecycle="verified")
         self.assertEqual(self.last().json, {"set": {"lifecycle": "verified"}})
-        self.db.retract_version(BIG_ID, note="withdrawn")
-        self.assertEqual((self.last().path, self.last().json), (f"/v1/db/ny-law/versions/{BIG_ID}/retract", {"note": "withdrawn"}))
+        self.db.retract_version(BIG_ID, note="repealed")
+        self.assertEqual((self.last().path, self.last().json), (f"/v1/db/ny-law/versions/{BIG_ID}/retract", {"note": "repealed"}))
         self.db.retract_edge(6, idempotency_key="r1")
         self.assertEqual((self.last().path, self.last().json), ("/v1/db/ny-law/edges/6/retract", {}))
         self.assertEqual(self.last().headers["idempotency-key"], "r1")
+
+    def test_withdrawals_patch_the_lifecycle_to_rejected(self) -> None:
+        self.server.route("PATCH", r"/v1/db/ny-law/versions/(\d+)/state", outcome(kind="state"))
+        self.server.route("PATCH", r"/v1/db/ny-law/edges/(\d+)/state", outcome(kind="state"))
+        self.db.withdraw_version(BIG_ID, note="superseded draft", expect_state_hash=HASH_A, idempotency_key="w1")
+        rec = self.last()
+        self.assertEqual((rec.method, rec.path), ("PATCH", f"/v1/db/ny-law/versions/{BIG_ID}/state"))
+        self.assertEqual(
+            rec.json, {"set": {"lifecycle": "rejected"}, "state_note": "superseded draft", "expect_state_hash": HASH_A}
+        )
+        self.assertEqual(rec.headers["idempotency-key"], "w1")
+        self.db.withdraw_edge(6, expect_tx=3)
+        self.assertEqual((self.last().path, self.last().json),
+                         ("/v1/db/ny-law/edges/6/state", {"set": {"lifecycle": "rejected"}, "expect_tx": 3}))
 
     def test_state_patches_check_k13_and_shape_locally(self) -> None:
         with self.assertRaises(InvariantViolationError) as cm:

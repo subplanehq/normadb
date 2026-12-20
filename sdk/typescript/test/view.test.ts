@@ -18,6 +18,7 @@ const sent = (): Record<string, unknown> => JSON.parse(srv.last().body) as Recor
 
 type Writes =
   | "mutate" | "sync" | "batch" | "update_version_state" | "update_edge_state" | "retract_version" | "retract_edge"
+  | "withdraw_version" | "withdraw_edge"
   | "review" | "resolve_mention" | "redirect_node" | "erase" | "pin" | "drafts" | "admin" | "snapshot" | "with_overlay";
 type Leaked<T> = Extract<keyof T, Writes>;
 type Reads = "query" | "get" | "lookup" | "text" | "traverse" | "scan" | "changes" | "replay" | "at" | "with_raw_response";
