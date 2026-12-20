@@ -266,7 +266,15 @@ const MAX_TOP_K = 100;
 const MAX_PAGE = 1_000;
 const MAX_SCAN_TEXT_BYTES = 65_536;
 const MAX_ENDPOINT_URIS = 100;
-const PROJECTIONS = ["include_attrs", "include_facets", "include_reviews", "include_created_by", "include_created_tx"] as const;
+const PROJECTIONS = [
+  "include_attrs",
+  "include_facets",
+  "include_reviews",
+  "include_created_by",
+  "include_created_tx",
+  "include_committed_at",
+  "include_batch_id",
+] as const;
 
 function ensure(ok: boolean, param: string, message: string): void {
   if (!ok) throw invalid(message, param);
@@ -331,9 +339,13 @@ export function check_scan(req: ScanRequest): void {
   ensure(req.budget?.max_bytes !== 0, "budget.max_bytes", "budget.max_bytes must be at least 1");
   const target = req.target ?? "versions";
   const versions_only =
-    req.include_superseded === true || req.text !== undefined || (req.order ?? "valid_from_asc") !== "valid_from_asc" || PROJECTIONS.some((k) => req[k] === true);
-  ensure(target === "versions" || !versions_only, "target", "include_superseded, text, order and the include_* projections apply to target versions only");
-  ensure(target !== "mentions" || (!timeline && (req.valid_from ?? null) === null), "target", "target mentions takes mode in_force and no valid_from");
+    req.include_superseded === true || req.text !== undefined || (req.order ?? "valid_from_asc") !== "valid_from_asc" || req.include_facets === true;
+  ensure(target === "versions" || !versions_only, "target", "include_superseded, text, order and include_facets apply to target versions only");
+  ensure(
+    target !== "mentions" || (!timeline && (req.valid_from ?? null) === null && !PROJECTIONS.some((k) => req[k] === true)),
+    "target",
+    "target mentions takes mode in_force, no valid_from and no include_* projection",
+  );
   const f = req.filter;
   if (f) {
     const endpoints = f.src_uri !== undefined || (f.src_uris?.length ?? 0) > 0 || f.dst_uri !== undefined || (f.dst_uris?.length ?? 0) > 0;

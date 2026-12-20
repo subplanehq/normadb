@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use normadb_canonical::{ReviewRow, VersionRow};
+use normadb_canonical::{EdgeRow, ReviewRow, VersionRow};
 use normadb_pack::model::FacetTarget;
-use normadb_types::{NodeId, NormaError, Result, TargetType, Verdict, VersionId};
+use normadb_types::{EdgeId, NodeId, NormaError, Result, TargetType, Tx, Verdict, VersionId};
 
-use crate::state::NodeAttrs;
-use crate::types::{day_or_null, VersionDetails, VersionOut, VersionProjection, VersionReviewOut};
+use crate::state::{CommitStamps, Created, NodeAttrs};
+use crate::types::{
+    day_or_null, EdgeDetails, VersionDetails, VersionOut, VersionProjection, VersionReviewOut,
+};
 use crate::view::{VState, View};
 
 fn review_out(row: &ReviewRow) -> Result<VersionReviewOut> {
@@ -30,7 +32,39 @@ fn review_out(row: &ReviewRow) -> Result<VersionReviewOut> {
         tier: row.tier.clone(),
         note: row.note.clone(),
         tx: row.tx,
+        committed_at: None,
     })
+}
+
+/// The reviews, commit times and creating batches of the items of one
+/// response.
+struct ItemMeta {
+    projection: VersionProjection,
+    target: TargetType,
+    reviews: BTreeMap<u64, Vec<VersionReviewOut>>,
+    stamps: CommitStamps,
+}
+
+impl ItemMeta {
+    /// The projected metadata of item `id`, created in `created_tx` by
+    /// `author`.
+    fn details(&mut self, id: u64, created_tx: Tx, author: &str) -> EdgeDetails {
+        let p = self.projection;
+        EdgeDetails {
+            reviews: p
+                .include_reviews
+                .then(|| self.reviews.remove(&id).unwrap_or_default()),
+            created_by: p.include_created_by.then(|| author.to_owned()),
+            committed_at: p
+                .include_committed_at
+                .then(|| self.stamps.committed_at(created_tx))
+                .flatten(),
+            batch_id: p
+                .include_batch_id
+                .then(|| self.stamps.batch_id(self.target, id))
+                .flatten(),
+        }
+    }
 }
 
 impl View {
@@ -60,8 +94,60 @@ impl View {
         }
     }
 
+    /// The reviews, commit times and creating batches of the `items` (ID and
+    /// `created_tx`) of `target` in one response, as `projection` asks: one
+    /// targeted review read, then one commit-metadata resolution.
+    async fn item_meta(
+        &self,
+        target: TargetType,
+        items: &[(u64, Tx)],
+        projection: VersionProjection,
+    ) -> Result<ItemMeta> {
+        let raw = if projection.include_reviews {
+            let wanted: BTreeSet<u64> = items.iter().map(|&(id, _)| id).collect();
+            self.reviews(target, &wanted).await?
+        } else {
+            BTreeMap::new()
+        };
+        let mut times = BTreeSet::new();
+        if projection.include_committed_at {
+            times.extend(items.iter().map(|&(_, tx)| tx));
+            times.extend(raw.values().flatten().map(|r| r.tx));
+        }
+        let created: Vec<Created> = if projection.include_batch_id {
+            items
+                .iter()
+                .map(|&(id, tx)| Created { target, id, tx })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let stamps = if times.is_empty() && created.is_empty() {
+            CommitStamps::default()
+        } else {
+            self.commit.commit_stamps(&times, &created).await?
+        };
+        let mut reviews = BTreeMap::new();
+        for (id, list) in raw {
+            let mut out = Vec::with_capacity(list.len());
+            for r in &list {
+                let mut review = review_out(r)?;
+                review.committed_at = stamps.committed_at(r.tx);
+                out.push(review);
+            }
+            reviews.insert(id, out);
+        }
+        Ok(ItemMeta {
+            projection,
+            target,
+            reviews,
+            stamps,
+        })
+    }
+
     /// The requested metadata fields for every row in one response: one
-    /// targeted review read and one batched node-attribute read at most.
+    /// targeted review read, one batched node-attribute read and one
+    /// commit-metadata resolution at most.
     pub(crate) async fn version_details_batch(
         &self,
         rows: &[Arc<VersionRow>],
@@ -70,17 +156,13 @@ impl View {
         if projection.is_default() || rows.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let wanted: BTreeSet<VersionId> = rows.iter().map(|r| r.version_id).collect();
-        let mut reviews = if projection.include_reviews {
-            let raw = self.version_reviews(&wanted).await?;
-            let mut converted = BTreeMap::new();
-            for (id, list) in raw {
-                converted.insert(id, list.iter().map(review_out).collect::<Result<Vec<_>>>()?);
-            }
-            converted
-        } else {
-            BTreeMap::new()
-        };
+        let items: Vec<(u64, Tx)> = rows
+            .iter()
+            .map(|r| (r.version_id.get(), r.created_tx))
+            .collect();
+        let mut meta = self
+            .item_meta(TargetType::Version, &items, projection)
+            .await?;
         let node_attrs = if projection.include_facets
             && self
                 .pack()
@@ -109,34 +191,57 @@ impl View {
                 }
                 values
             });
+            let item = meta.details(row.version_id.get(), row.created_tx, row.author());
             let details = VersionDetails {
                 attrs: projection.include_attrs.then(|| row.attrs.clone()),
                 facets,
-                reviews: projection
-                    .include_reviews
-                    .then(|| reviews.remove(&row.version_id).unwrap_or_default()),
-                created_by: projection
-                    .include_created_by
-                    .then(|| row.author().to_owned()),
+                reviews: item.reviews,
+                created_by: item.created_by,
                 created_tx: projection.include_created_tx.then_some(row.created_tx),
+                committed_at: item.committed_at,
+                batch_id: item.batch_id,
             };
             out.insert(row.version_id, details);
         }
         Ok(out)
     }
 
-    async fn version_reviews(
+    /// The requested metadata fields of every edge in one response, as
+    /// [`View::version_details_batch`] for versions.
+    pub(crate) async fn edge_details_batch(
         &self,
-        wanted: &BTreeSet<VersionId>,
-    ) -> Result<BTreeMap<VersionId, Vec<ReviewRow>>> {
+        rows: &[Arc<EdgeRow>],
+        projection: VersionProjection,
+    ) -> Result<BTreeMap<EdgeId, EdgeDetails>> {
+        if projection.is_default() || rows.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let items: Vec<(u64, Tx)> = rows
+            .iter()
+            .map(|r| (r.edge_id.get(), r.created_tx))
+            .collect();
+        let mut meta = self.item_meta(TargetType::Edge, &items, projection).await?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            out.entry(row.edge_id)
+                .or_insert_with(|| meta.details(row.edge_id.get(), row.created_tx, row.author()));
+        }
+        Ok(out)
+    }
+
+    async fn reviews(
+        &self,
+        target: TargetType,
+        wanted: &BTreeSet<u64>,
+    ) -> Result<BTreeMap<u64, Vec<ReviewRow>>> {
         let Some(snap) = self.snapshot() else {
-            return self.commit.version_reviews(wanted).await;
+            return self.commit.reviews(target, wanted).await;
         };
         let mut out = BTreeMap::new();
-        for &vid in wanted {
-            let rows = snap.reviews(TargetType::Version, vid.get());
+        for &id in wanted {
+            let rows = snap.reviews(target, id);
             if !rows.is_empty() {
-                out.insert(vid, rows.to_vec());
+                out.insert(id, rows.to_vec());
             }
         }
         Ok(out)

@@ -13,7 +13,7 @@ use normadb_canonical::{
 use normadb_pack::model::Direction;
 use normadb_sidecar::FetchedRanges;
 use normadb_store::{DatabaseStore, FileRef};
-use normadb_types::{EdgeOrd, NodeId, NormaError, Result, TargetType, VersionId, VersionOrd};
+use normadb_types::{EdgeOrd, NodeId, NormaError, Result, TargetType, VersionOrd};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::commit::{LoadedCommit, NodeAttrs};
@@ -196,16 +196,12 @@ pub(super) fn memory_nodes(
 
 fn push_review(
     r: &ReviewRow,
-    wanted: &BTreeSet<VersionId>,
-    out: &mut BTreeMap<VersionId, Vec<ReviewRow>>,
+    target: TargetType,
+    wanted: &BTreeSet<u64>,
+    out: &mut BTreeMap<u64, Vec<ReviewRow>>,
 ) {
-    if r.target_type != TargetType::Version.as_str() {
-        return;
-    }
-    if let Some(v) = VersionId::new(r.target_id) {
-        if wanted.contains(&v) {
-            out.entry(v).or_default().push(r.clone());
-        }
+    if r.target_type == target.as_str() && wanted.contains(&r.target_id) {
+        out.entry(r.target_id).or_default().push(r.clone());
     }
 }
 
@@ -268,26 +264,28 @@ impl LoadedCommit {
         Ok(m)
     }
 
-    /// The reviews of `wanted` versions, read only from the row groups whose
-    /// `target_id` statistics may hold them.
+    /// The reviews of the `wanted` items of `target` (versions or edges), by
+    /// item ID, read only from the row groups whose `target_id` statistics
+    /// may hold them.
     ///
     /// # Errors
     ///
     /// Fails when a `reviews` table cannot be read.
-    pub(crate) async fn version_reviews(
+    pub(crate) async fn reviews(
         &self,
-        wanted: &BTreeSet<VersionId>,
-    ) -> Result<BTreeMap<VersionId, Vec<ReviewRow>>> {
+        target: TargetType,
+        wanted: &BTreeSet<u64>,
+    ) -> Result<BTreeMap<u64, Vec<ReviewRow>>> {
         let Some((&lo, &hi)) = wanted.first().zip(wanted.last()) else {
             return Ok(BTreeMap::new());
         };
-        let predicate = ScanPredicate::new().range("target_id", Some(lo.get()), Some(hi.get()))?;
-        let mut out: BTreeMap<VersionId, Vec<ReviewRow>> = BTreeMap::new();
+        let predicate = ScanPredicate::new().range("target_id", Some(lo), Some(hi))?;
+        let mut out: BTreeMap<u64, Vec<ReviewRow>> = BTreeMap::new();
         let mut reads = Vec::new();
         for s in &self.segments {
             if let Some(data) = &s.memory {
                 for r in &data.reviews {
-                    push_review(r, wanted, &mut out);
+                    push_review(r, target, wanted, &mut out);
                 }
                 continue;
             }
@@ -305,7 +303,7 @@ impl LoadedCommit {
             .try_collect()
             .await?;
         for r in tables.into_iter().flatten() {
-            push_review(&r, wanted, &mut out);
+            push_review(&r, target, wanted, &mut out);
         }
         for rows in out.values_mut() {
             rows.sort_by_key(|r| r.review_id);

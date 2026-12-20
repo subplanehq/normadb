@@ -306,6 +306,16 @@
           "type": "boolean",
           "default": false,
           "description": "Return each version's created_tx, the commit that created it."
+        },
+        "include_committed_at": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return committed_at (microseconds since the Unix epoch, as GET /manifests/{tx}) beside each version's created_tx, and on each returned review for its tx."
+        },
+        "include_batch_id": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return the batch that created each version, as batch_id. A keyed write's batch_id is a pure function of its key (normadb-protocol idempotency_batch_id and sync_batch_id)."
         }
       },
       "additionalProperties": false,
@@ -497,12 +507,37 @@
         "include_attrs": {
           "type": "boolean",
           "default": false,
-          "description": "Include each edge's attrs map on its entry."
+          "description": "Include each edge's attrs on its entry."
         },
         "include_source": {
           "type": "boolean",
           "default": false,
           "description": "Include each edge's source (provenance) on its entry."
+        },
+        "include_reviews": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include each edge's canonical reviews on its entry."
+        },
+        "include_created_by": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include each edge's created_by principal on its entry."
+        },
+        "include_created_tx": {
+          "type": "boolean",
+          "default": false,
+          "description": "Accepted for symmetry with the version projections; every entry already carries created_tx."
+        },
+        "include_committed_at": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include the commit time of each edge's created_tx, and of each returned review's tx, as committed_at."
+        },
+        "include_batch_id": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include the batch that created each edge, as batch_id."
         }
       },
       "additionalProperties": false,
@@ -740,7 +775,7 @@
         "include_attrs": {
           "type": "boolean",
           "default": false,
-          "description": "Return each version's attrs map (target versions only)."
+          "description": "Return each version's attrs map. Edge rows always carry attrs, so the flag changes nothing for target edges; rejected for target mentions."
         },
         "include_facets": {
           "type": "boolean",
@@ -750,17 +785,27 @@
         "include_reviews": {
           "type": "boolean",
           "default": false,
-          "description": "Return each version's canonical reviews (target versions only)."
+          "description": "Return each version's or edge's canonical reviews (not for target mentions)."
         },
         "include_created_by": {
           "type": "boolean",
           "default": false,
-          "description": "Return each version's created_by principal (target versions only)."
+          "description": "Return each version's or edge's created_by principal (not for target mentions)."
         },
         "include_created_tx": {
           "type": "boolean",
           "default": false,
-          "description": "Return each version's created_tx, the commit that created it (target versions only)."
+          "description": "Return each version's created_tx, the commit that created it. Edge rows always carry created_tx; rejected for target mentions."
+        },
+        "include_committed_at": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return committed_at (microseconds since the Unix epoch, as GET /manifests/{tx}) beside each version or edge's created_tx, and on each returned review for its tx."
+        },
+        "include_batch_id": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return the batch that created each version or edge, as batch_id. A keyed write's batch_id is a pure function of its key (normadb-protocol idempotency_batch_id and sync_batch_id)."
         }
       },
       "additionalProperties": false,
@@ -896,6 +941,16 @@
       "type": "boolean",
       "default": false,
       "description": "Return each version's created_tx, the commit that created it."
+    },
+    "include_committed_at": {
+      "type": "boolean",
+      "default": false,
+      "description": "Return committed_at (microseconds since the Unix epoch, as GET /manifests/{tx}) beside each version's created_tx, and on each returned review for its tx."
+    },
+    "include_batch_id": {
+      "type": "boolean",
+      "default": false,
+      "description": "Return the batch that created each version, as batch_id. A keyed write's batch_id is a pure function of its key (normadb-protocol idempotency_batch_id and sync_batch_id)."
     }
   },
   "additionalProperties": false,

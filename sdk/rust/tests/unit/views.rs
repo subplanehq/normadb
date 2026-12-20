@@ -330,3 +330,49 @@ async fn changes_pager_runs_until_caught_up_or_to_tx() {
     assert!(tail.is_empty());
     assert_eq!(m.seen().len(), 5);
 }
+
+#[tokio::test]
+async fn changes_pager_asks_for_created_by_only_when_set() {
+    let m = Mock::start(|s| match s.query.as_deref() {
+        Some("from_tx=0&include_created_by=true") => {
+            let mut row = change_row(1);
+            row["created_by"] = json!("alice");
+            ok(json!({"changes": [row], "next_from_tx": 1, "head_tx": 1}))
+        }
+        _ => ok(json!({"changes": [change_row(1)], "next_from_tx": 1, "head_tx": 1})),
+    })
+    .await;
+    let db = m.client().database("d");
+    let plain = db.changes(0, None).collect_all().await.unwrap();
+    assert_eq!(plain[0].created_by, None);
+    let rows = db
+        .changes(0, None)
+        .include_created_by(true)
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(rows[0].created_by.as_deref(), Some("alice"));
+    assert_eq!(m.seen()[0].query.as_deref(), Some("from_tx=0"));
+}
+
+#[test]
+fn batch_ids_of_keyed_writes_match_the_shared_vectors() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/http-contract/batch-ids.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for c in v["idempotency"].as_array().unwrap() {
+        assert_eq!(
+            normadb_client::idempotency_batch_id(
+                c["principal"].as_str().unwrap(),
+                c["key"].as_str().unwrap()
+            ),
+            c["batch_id"].as_str().unwrap()
+        );
+    }
+    for c in v["sync"].as_array().unwrap() {
+        assert_eq!(
+            normadb_client::sync_batch_id(c["key"].as_str().unwrap()),
+            c["batch_id"].as_str().unwrap()
+        );
+    }
+}

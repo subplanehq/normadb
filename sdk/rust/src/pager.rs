@@ -41,6 +41,7 @@ enum PagerFeed<T> {
     Changes {
         from_tx: Tx,
         to_tx: Option<Tx>,
+        include_created_by: bool,
         map: fn(ChangeRow) -> T,
     },
 }
@@ -124,10 +125,14 @@ impl<T> Pager<T> {
             PagerFeed::Changes {
                 from_tx,
                 to_tx,
+                include_created_by,
                 map,
             } => {
-                let call = Call::get(self.db.path(&["/changes"]))
-                    .query(vec![("from_tx", from_tx.to_string())]);
+                let mut query = vec![("from_tx", from_tx.to_string())];
+                if *include_created_by {
+                    query.push(("include_created_by", "true".to_owned()));
+                }
+                let call = Call::get(self.db.path(&["/changes"])).query(query);
                 let page: ChangesResponse = self.db.call(call).await?.data;
                 let bound = to_tx.unwrap_or(Tx::MAX);
                 let next = page.next_from_tx.unwrap_or(*from_tx);
@@ -151,11 +156,25 @@ impl Pager<ChangeRow> {
             feed: PagerFeed::Changes {
                 from_tx,
                 to_tx,
+                include_created_by: false,
                 map: std::convert::identity,
             },
             buffer: VecDeque::new(),
             done: to_tx.is_some_and(|t| t <= from_tx),
             total_count: None,
         }
+    }
+
+    /// Asks for each row's `created_by`: the principal the canonical rows
+    /// record for the change (`include_created_by=true`).
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn include_created_by(mut self, on: bool) -> Self {
+        if let PagerFeed::Changes {
+            include_created_by, ..
+        } = &mut self.feed
+        {
+            *include_created_by = on;
+        }
+        self
     }
 }

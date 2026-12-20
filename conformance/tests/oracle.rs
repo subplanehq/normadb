@@ -1192,7 +1192,7 @@ async fn engine_answers(
                 edge_kinds: kinds,
                 limit: Some(TRAVERSE_PAGE),
                 cursor: None,
-                include_attrs: false,
+                projection: normadb_query::VersionProjection::default(),
                 include_source: false,
             };
             let mut entries = Vec::new();

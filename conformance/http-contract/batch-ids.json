@@ -1,0 +1,70 @@
+{
+  "idempotency": [
+    {
+      "principal": "alice",
+      "key": "k1",
+      "batch_id": "2KYF181AXAPYMPZBB2T15NQJBK"
+    },
+    {
+      "principal": "bob",
+      "key": "k1",
+      "batch_id": "018E8K1DHZH6V0WP41HYS01FX3"
+    },
+    {
+      "principal": "alice",
+      "key": "k2",
+      "batch_id": "53Z8H1FPPJDE06ZHW9WTCYV5YP"
+    },
+    {
+      "principal": "alice",
+      "key": "order 42/retry-1",
+      "batch_id": "37YKNDCTHM4SD7SBRWQ03W1JNC"
+    },
+    {
+      "principal": "svc:importer@example.org",
+      "key": "550e8400-e29b-41d4-a716-446655440000",
+      "batch_id": "4X3395DA7SHRF8V3Q9P2DGHYH7"
+    },
+    {
+      "principal": "alice",
+      "key": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "batch_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    },
+    {
+      "principal": "alice",
+      "key": "01arz3ndektsv4rrffq69g5fav",
+      "batch_id": "0TW3M76HWGJP2S1HCR75HWPK9S"
+    },
+    {
+      "principal": "alice",
+      "key": "81ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "batch_id": "3H3PDYSRXQKX5E0S6ZVQWJRK3R"
+    }
+  ],
+  "sync": [
+    {
+      "key": "k1",
+      "batch_id": "28DR66C1B8JXEE0DHSFCQ5GFF7"
+    },
+    {
+      "key": "order 42/retry-1",
+      "batch_id": "2X1BHYH8PEY4H4JYNXBPW07HJJ"
+    },
+    {
+      "key": "550e8400-e29b-41d4-a716-446655440000",
+      "batch_id": "34F7DMV1361QH1PAVCVPXCEJTT"
+    },
+    {
+      "key": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "batch_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    },
+    {
+      "key": "01arz3ndektsv4rrffq69g5fav",
+      "batch_id": "2E64PQKNYFDNTZ68DK4BA8JWXT"
+    },
+    {
+      "key": "81ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "batch_id": "6SWH5B4PE87119TNY9PPXP5XPX"
+    }
+  ]
+}

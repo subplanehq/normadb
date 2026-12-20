@@ -254,6 +254,7 @@ def traverse_body(
     cursor: Optional[str],
     include_attrs: bool,
     include_source: bool = False,
+    **projection: bool,
 ) -> dict[str, Any]:
     """The ``POST /traverse`` body; ``kinds`` is wire ``edge_kinds``."""
     if direction not in ("in", "out"):
@@ -264,7 +265,7 @@ def traverse_body(
     body.update(node=uri, direction=direction, edge_kinds=str_list(kinds or [], "kinds"), limit=limit)
     if cursor is not None:
         body["cursor"] = cursor
-    return _projection(body, include_attrs=include_attrs, include_source=include_source)
+    return _projection(body, include_attrs=include_attrs, include_source=include_source, **projection)
 
 
 def _days(v: Optional[Mapping[str, Any]], keys: Sequence[str], param: str) -> Optional[dict[str, str]]:
@@ -310,11 +311,11 @@ def scan_body(
     if mode == "in_force" and (include_superseded or window is not None):
         raise invalid("window and include_superseded need mode 'timeline'", param="mode")
     if target != "versions" and (include_superseded or text_max_bytes is not None or order != "valid_from_asc"
-                                 or any(projection.values())):
-        raise invalid("include_superseded, text_max_bytes, order and include_* apply to versions only",
+                                 or projection.get("include_facets")):
+        raise invalid("include_superseded, text_max_bytes, order and include_facets apply to versions only",
                       param="target")
-    if target == "mentions" and (mode != "in_force" or valid_from is not None):
-        raise invalid("target 'mentions' takes mode 'in_force' and no valid_from", param="target")
+    if target == "mentions" and (mode != "in_force" or valid_from is not None or any(projection.values())):
+        raise invalid("target 'mentions' takes mode 'in_force', no valid_from and no include_*", param="target")
     if not 1 <= uint(limit, "page.limit") <= 1000:
         raise invalid(f"page.limit must be 1 to 1000, got {limit!r}", param="page.limit")
     page: dict[str, Any] = {"limit": limit}

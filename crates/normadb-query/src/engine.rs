@@ -33,8 +33,8 @@ use crate::context::{
 use crate::query_validate::validate_query;
 use crate::state::LoadedCommit;
 use crate::types::{
-    BudgetReport, EvidencePack, ExplainReport, LookupRequest, LookupResponse, PackEcho,
-    QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel, ReplayRequest,
+    BudgetReport, EdgeDetails, EvidencePack, ExplainReport, LookupRequest, LookupResponse,
+    PackEcho, QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel, ReplayRequest,
     ReplayResponse, ReplayToken, ResponseContext, TextRequest, TextResponse, TextSpanOut,
     TraverseEntry, TraverseRequest, TraverseResponse, DEFAULT_TRAVERSE_PAGE, MAX_TRAVERSE_PAGE,
 };
@@ -851,6 +851,11 @@ impl QueryEngine {
                 "limit must be 1 to {MAX_TRAVERSE_PAGE}"
             )));
         }
+        if req.projection.include_facets {
+            return Err(NormaError::invalid_request(
+                "include_facets applies to versions only; edges have no facets",
+            ));
+        }
         let cursor = req.cursor.as_deref().map(decode_cursor).transpose()?;
         let mut params = req.read_params();
         if let Some(c) = &cursor {
@@ -912,6 +917,7 @@ impl QueryEngine {
             .await?;
         let want = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut entries = Vec::with_capacity(want.min(1_024));
+        let mut rows = Vec::with_capacity(want.min(1_024));
         let mut next_cursor = None;
         let mut passed = 0u64;
         while let Some((eid, e)) = cursor.next_entry() {
@@ -949,9 +955,17 @@ impl QueryEngine {
                     .evidence
                     .filter(|s| view.find_eligible_version(s.version_id).is_some()),
                 created_tx: e.created_tx,
-                attrs: req.include_attrs.then(|| e.attrs.clone()),
+                attrs: req.projection.include_attrs.then(|| e.attrs.clone()),
                 source: req.include_source.then(|| e.source.clone()),
+                details: EdgeDetails::default(),
             });
+            rows.push(e);
+        }
+        let mut details = view.edge_details_batch(&rows, req.projection).await?;
+        for entry in &mut entries {
+            if let Some(d) = details.remove(&entry.edge_id) {
+                entry.details = d;
+            }
         }
         Ok(TraverseResponse {
             context,

@@ -93,9 +93,14 @@ A `ReadView` has no write or admin members. Only `Database` has them.
   `changes` stops at the view's `tx` when the view is pinned.
 - `replay(pack.audit_record())` resolves to `{ pack, match }`.
 - `query`, `get`, `lookup` and `scan` take opt-in version projections:
-  `include_attrs`, `include_facets`, `include_reviews`, `include_created_by`
-  and `include_created_tx` (the commit that created the version, a
-  `bigint`).
+  `include_attrs`, `include_facets`, `include_reviews`, `include_created_by`,
+  `include_created_tx` (the commit that created the version, a `bigint`),
+  `include_committed_at` (that commit's time in microseconds, a `bigint`,
+  also set on each review) and `include_batch_id` (the creating batch).
+  Edge scans and `traverse` take the same flags except `include_facets`;
+  edge scan rows always carry `attrs` and `created_tx`, and mention scans
+  take no projection. `changes({ include_created_by: true })` names who
+  wrote each change where the log records it.
 - Edge scans filter by `filter: { src_uri, dst_uri }` or by lists
   `filter: { src_uris, dst_uris }` of up to 100 URIs each (any URI of a list
   matches; source and destination filters intersect).
@@ -243,6 +248,9 @@ server's `Retry-After` in seconds (capped at 30 s).
   (1 to 128 printable ASCII characters, not starting or ending with a
   space) to replay an earlier commit across
   processes.
+- `idempotency_batch_id(principal, key)` and `sync_batch_id(key)` return the
+  `batch_id` the server commits a keyed write or sync under, so
+  `include_batch_id` or `changes()` can find what a key wrote.
 
 ## Errors
 

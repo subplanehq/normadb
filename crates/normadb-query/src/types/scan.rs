@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::lookup::EffectiveInterval;
 use super::pack::{BudgetReport, NodeOut, ReplayInfo, ResponseContext};
-use super::projection::{VersionDetails, VersionProjection};
+use super::projection::{EdgeDetails, VersionDetails, VersionProjection};
 use super::query::{impl_read_params, QueryFilter};
 use super::traverse::EdgeStateOut;
 
@@ -234,7 +234,7 @@ pub struct ScanRequest {
     /// The page byte budget.
     #[serde(default)]
     pub budget: ScanBudget,
-    /// Opt-in version metadata projection.
+    /// Opt-in metadata projection of versions and edges.
     #[serde(flatten)]
     pub projection: VersionProjection,
 }
@@ -319,7 +319,8 @@ pub struct ScanEdgeOut {
     pub evidence: Option<Span>,
     /// The part of the target the edge refers to.
     pub target_span: Option<Span>,
-    /// Attributes.
+    /// Attributes, always (an edge row is returned whole; `include_attrs`
+    /// changes nothing).
     pub attrs: BTreeMap<String, String>,
     /// Provenance.
     pub source: Source,
@@ -327,6 +328,9 @@ pub struct ScanEdgeOut {
     pub created_tx: Tx,
     /// The edge's state at the commit.
     pub state: EdgeStateOut,
+    /// Projected edge metadata.
+    #[serde(flatten)]
+    pub details: EdgeDetails,
 }
 
 /// One edge row of a scan.

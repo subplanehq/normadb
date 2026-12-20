@@ -11,6 +11,7 @@ mod reads;
 mod resolve;
 mod segment;
 mod sidecars;
+mod stamps;
 
 #[cfg(test)]
 mod tests;
@@ -24,3 +25,4 @@ pub use segment::{LoadedSegment, SegmentKey};
 
 pub(crate) use mentions::{CatalogMention, MentionHead};
 pub(crate) use segment::EdgeHead;
+pub(crate) use stamps::{CommitStamps, Created};

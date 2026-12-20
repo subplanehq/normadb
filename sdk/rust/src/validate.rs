@@ -91,6 +91,11 @@ pub(crate) fn check_traverse(req: &TraverseRequest) -> Result<()> {
         in_range(req.limit, MAX_PAGE),
         "limit",
         "limit must be 1 to 1000",
+    )?;
+    ensure(
+        !req.projection.include_facets,
+        "include_facets",
+        "edges have no facets; include_facets applies to versions only",
     )
 }
 
@@ -146,14 +151,15 @@ pub(crate) fn check_scan(req: &ScanRequest) -> Result<()> {
             || (!req.include_superseded
                 && req.text.is_none()
                 && req.order.unwrap_or_default() == ScanOrder::ValidFromAsc
-                && req.projection.is_default()),
+                && !req.projection.include_facets),
         "target",
-        "include_superseded, text, order and the include_* projections apply to target versions only",
+        "include_superseded, text, order and include_facets apply to target versions only",
     )?;
     ensure(
-        target != ScanTarget::Mentions || (!timeline && req.valid_from.is_none()),
+        target != ScanTarget::Mentions
+            || (!timeline && req.valid_from.is_none() && req.projection.is_default()),
         "target",
-        "target mentions takes mode in_force and no valid_from",
+        "target mentions takes mode in_force, no valid_from and no include_* projection",
     )?;
     if let Some(f) = &req.filter {
         let endpoints = f.src_uri.is_some()

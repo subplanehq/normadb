@@ -57,6 +57,12 @@ pub struct ChangeRow {
     pub batch_id: String,
     /// `request`, `trigger:<name>` or `rollback`.
     pub cause: String,
+    /// The principal the canonical rows record for the change, with
+    /// `include_created_by`: the author of the version, edge or mention an
+    /// `add` creates, or the reviewer of a `review` when one principal
+    /// reviewed the item in that commit; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// `GET /changes`.

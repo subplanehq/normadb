@@ -5,6 +5,7 @@ use normadb_types::{Assertion, BatchId, Day, EdgeId, Lifecycle, Source, Span, Ti
 use serde::{Deserialize, Serialize};
 
 use super::pack::{NodeOut, ResponseContext};
+use super::projection::{EdgeDetails, VersionProjection};
 use super::query::impl_read_params;
 
 /// The largest traverse page.
@@ -53,12 +54,16 @@ pub struct TraverseRequest {
     /// The cursor of the previous page.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Include each edge's `attrs` on its entry.
-    #[serde(default)]
-    pub include_attrs: bool,
     /// Include each edge's `source` on its entry.
     #[serde(default)]
     pub include_source: bool,
+    /// Opt-in edge metadata: `include_attrs` adds `attrs`, and
+    /// `include_reviews`, `include_created_by`, `include_committed_at` and
+    /// `include_batch_id` add the [`EdgeDetails`] fields; every entry carries
+    /// `created_tx`, so `include_created_tx` changes nothing, and edges have
+    /// no facets.
+    #[serde(flatten)]
+    pub projection: VersionProjection,
 }
 
 impl_read_params!(TraverseRequest);
@@ -105,6 +110,9 @@ pub struct TraverseEntry {
     /// The edge's provenance, with `include_source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    /// Projected edge metadata.
+    #[serde(flatten)]
+    pub details: EdgeDetails,
 }
 
 /// A traverse response.

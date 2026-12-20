@@ -13,6 +13,7 @@ extend-ignore-re = [
   '\bmis-\w+',
   'eyJ[A-Za-z0-9_=-]+',
   '\b[A-Z]\d{2}[A-Z]{2}\d{2}\b',
+  '\b[0-9A-HJKMNP-TV-Z]{26}\b',
 ]
 
 [default.extend-words]

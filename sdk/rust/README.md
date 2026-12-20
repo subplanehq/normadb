@@ -199,11 +199,19 @@ async fn editorial(db: Database) -> Result<()> {
 - `get` and `lookup` return each version's full text only with
   `.include_text(true)` (off by default in every SDK).
 - `query`, `get` and `lookup` take the opt-in projections `include_attrs`,
-  `include_facets`, `include_reviews`, `include_created_by` and
-  `include_created_tx` (filled into `version.details`); `ScanRequest` has the
-  same builders. Traverse entries always carry `created_tx`;
-  `traverse(..).include_attrs(true)` and `.include_source(true)` add each
-  edge's `attrs` and `source`. `ScanRequest::src_uri` / `dst_uri` restrict an
+  `include_facets`, `include_reviews`, `include_created_by`,
+  `include_created_tx`, `include_committed_at` (the creating commit's time in
+  microseconds, also set on each review) and `include_batch_id` (the
+  creating batch), filled into `version.details`; `ScanRequest` and
+  `traverse(..)` have the same builders. Edges take them all except
+  `include_facets` and fill `EdgeDetails`; edge scan rows always carry
+  `attrs` and `created_tx`, and mention scans take no projection. Traverse
+  entries always carry `created_tx`; `.include_attrs(true)` and
+  `.include_source(true)` add each edge's `attrs` and `source`.
+  `changes(..).include_created_by(true)` names who wrote each change where
+  the log records it.
+- `idempotency_batch_id(principal, key)` and `sync_batch_id(key)` return the
+  `batch_id` the server commits a keyed write or sync under. `ScanRequest::src_uri` / `dst_uri` restrict an
   edge scan to exact endpoint URIs, and `src_uris` / `dst_uris` to any of up
   to 100 URIs per end (not with the single form of the same end).
 - `PatchField<T>` (`Unset` / `Null` / `Set`) separates an omitted field from

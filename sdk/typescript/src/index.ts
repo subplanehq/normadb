@@ -76,5 +76,6 @@ export {
   type Embedding,
 } from "./spans.ts";
 export { encode_vector, decode_vector } from "./vectors.ts";
+export { idempotency_batch_id, sync_batch_id } from "./batch_ids.ts";
 export * from "./types.ts";
 export * from "./scan.ts";

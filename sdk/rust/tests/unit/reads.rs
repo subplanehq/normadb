@@ -368,6 +368,60 @@ async fn traverse_returns_one_page_with_its_cursor() {
     );
     assert_eq!(seen[1].json()["cursor"], "c1");
     assert_eq!(seen[1].json()["include_source"], true);
+    assert_eq!(seen[1].json()["include_attrs"], true);
+}
+
+#[tokio::test]
+async fn edge_reads_send_and_parse_the_edge_metadata_projection() {
+    let review = json!({"review_id": BIG, "principal": "bob", "principal_class": "human",
+        "verdict": "approve", "tier": null, "note": null, "tx": BIG + 1,
+        "committed_at": 1_700_000_000_000_001_i64});
+    let entry = json!({"edge_id": BIG, "kind": "cites", "severity": 0,
+        "far": node_json("/t", 8), "state": {"lifecycle": "verified"}, "evidence": null,
+        "created_tx": BIG, "reviews": [review], "created_by": "alice",
+        "committed_at": 1_700_000_000_000_000_i64, "batch_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"});
+    let m = Mock::start(move |_| {
+        ok(
+            json!({"context": ctx(Value::Null), "node": node_json("/s", 7),
+            "entries": [entry.clone()], "next_cursor": null}),
+        )
+    })
+    .await;
+    let db = m.client().database("d");
+    let page = db
+        .traverse("/s", Direction::Out)
+        .include_reviews(true)
+        .include_created_by(true)
+        .include_committed_at(true)
+        .include_batch_id(true)
+        .await
+        .unwrap();
+    let d = &page.entries[0].details;
+    assert_eq!(d.created_by.as_deref(), Some("alice"));
+    assert_eq!(d.committed_at, Some(1_700_000_000_000_000));
+    assert_eq!(d.batch_id.as_deref(), Some("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+    let r = &d.reviews.as_ref().unwrap()[0];
+    assert_eq!(
+        (r.review_id, r.committed_at),
+        (BIG, Some(1_700_000_000_000_001))
+    );
+    let sent = m.seen()[0].json();
+    for key in [
+        "include_reviews",
+        "include_created_by",
+        "include_committed_at",
+        "include_batch_id",
+    ] {
+        assert_eq!(sent[key], json!(true), "{key}");
+    }
+    assert!(sent.get("include_attrs").is_none());
+    let err = db
+        .traverse("/s", Direction::Out)
+        .include_facets(true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    assert_eq!(m.seen().len(), 1, "rejected before sending");
 }
 
 #[tokio::test]

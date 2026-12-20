@@ -1,6 +1,6 @@
 /** Scan requests and responses. */
 
-import type { VersionDetails, VersionProjection } from "./projection.ts";
+import type { EdgeDetails, VersionDetails, VersionProjection } from "./projection.ts";
 import type {
   BudgetReport,
   Day,
@@ -88,8 +88,8 @@ export interface ScanRow {
   text?: ScanText;
 }
 
-/** An edge as listed by an edge scan. */
-export interface ScanEdgeOut {
+/** An edge as listed by an edge scan: `attrs` and `created_tx` always, the `EdgeDetails` fields with their `include_*` flags. */
+export interface ScanEdgeOut extends EdgeDetails {
   edge_id: EdgeId;
   kind: string;
   src_node: NodeId;

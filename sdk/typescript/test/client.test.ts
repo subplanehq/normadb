@@ -1,14 +1,19 @@
 import { after, before, beforeEach, describe, test } from "./harness.ts";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   decode_replay_token,
   EvidencePack,
+  idempotency_batch_id,
   is_history_version,
   NormaClient,
   NormaError,
   NormaNetworkError,
   NormaTimeoutError,
+  sync_batch_id,
   type LookupHistoryVersion,
 } from "../src/index.ts";
 import { CTX_JSON as ctxJson, MockServer, PACK_JSON } from "./mock-server.ts";
@@ -172,6 +177,8 @@ describe("reads", () => {
       ["budget.max_bytes", async () => db.scan({ budget: { max_bytes: 0 } }).collect_all()],
       ["target", async () => db.scan({ target: "edges", text: { max_bytes_per_row: 64 } }).collect_all()],
       ["target", async () => db.scan({ target: "mentions", mode: "timeline" }).collect_all()],
+      ["target", async () => db.scan({ target: "edges", include_facets: true }).collect_all()],
+      ["target", async () => db.scan({ target: "mentions", include_reviews: true }).collect_all()],
       ["filter", async () => db.scan({ filter: { src_uri: "/a" } }).collect_all()],
       ["filter.src_uris", async () => db.scan({ target: "edges", filter: { src_uri: "/a", src_uris: ["/b"] } }).collect_all()],
       ["filter.dst_uris", async () => db.scan({ target: "edges", filter: { dst_uris: many } }).collect_all()],
@@ -347,6 +354,56 @@ describe("reads", () => {
     assert.deepEqual(srv.requests.map((r) => r.query.toString()), ["from_tx=0&limit=2", "from_tx=2&limit=2", "from_tx=4&limit=2"]);
     assert.deepEqual((await db.changes({ from_tx: 0, to_tx: 3 }).collect_all()).map((c) => c.tx), [1n, 2n, 3n]);
     assert.deepEqual((await db.at({ tx: 2 }).changes({ from_tx: 0 }).collect_all()).map((c) => c.tx), [1n, 2n], "a pinned view stops at its tx");
+  });
+});
+
+describe("read metadata", () => {
+  const state = `{"valid_from": null, "valid_to": null, "asserted_at": "2024-01-01", "end_asserted_at": null, "lifecycle": "proposed", "tier": null, "flags": []}`;
+  const meta = `"reviews": [{"review_id": 4, "principal": "bob", "principal_class": "human", "verdict": "approve", "tier": "reviewed", "note": null, "tx": 9007199254740993, "committed_at": 1733961600000001}], "created_by": "writer", "committed_at": 1733961600000002, "batch_id": "2KYF181AXAPYMPZBB2T15NQJBK"`;
+
+  test("edge scans and traverse carry reviews, author, commit time and batch", async () => {
+    const edge = `{"edge": {"edge_id": 9007199254740993, "kind": "amends", "src_node": 1, "dst_node": 2, "dst_mention": null, "severity": 2, "evidence": null, "target_span": null, "attrs": {}, "source": {"uri": "s"}, "created_tx": 9007199254740993, "state": ${state}, ${meta}}, "src": null, "dst": null}`;
+    srv.on("POST /v1/db/ny-law/scan", {
+      body: `{"normadb": "0.1", "context": ${ctxJson}, "request_sha256": "ee", "replay": {"level": "exact", "token": "t"}, "mode": "current", "order": "valid_from_asc", "rows": [], "edges": [${edge}], "total_count": 1, "next_cursor": null, "budget": {"max_bytes": 10, "used_bytes": 9}, "result_sha256": "ff"}`,
+    });
+    const db = client.database("ny-law");
+    const flags = { include_reviews: true, include_created_by: true, include_committed_at: true, include_batch_id: true };
+    const [e] = await db.scan({ target: "edges", ...flags }).collect_all();
+    for (const key of Object.keys(flags)) assert.equal(sent()[key], true);
+    assert.deepEqual([e!.edge.created_by, e!.edge.committed_at, e!.edge.batch_id], ["writer", 1733961600000002n, "2KYF181AXAPYMPZBB2T15NQJBK"]);
+    assert.deepEqual([e!.edge.reviews![0]!.principal, e!.edge.reviews![0]!.committed_at], ["bob", 1733961600000001n]);
+
+    const entry = `{"edge_id": 7, "kind": "interprets", "severity": 0, "far": null, "state": ${state}, "evidence": null, "created_tx": 9, ${meta}}`;
+    srv.on("POST /v1/db/ny-law/traverse", { body: `{"context": ${ctxJson}, "node": null, "entries": [${entry}], "next_cursor": null}` });
+    const page = await db.traverse("/a", { direction: "out", ...flags });
+    for (const key of Object.keys(flags)) assert.equal(sent()[key], true);
+    const t = page.entries[0]!;
+    assert.deepEqual([t.created_by, t.committed_at, t.batch_id, t.reviews![0]!.verdict], ["writer", 1733961600000002n, "2KYF181AXAPYMPZBB2T15NQJBK", "approve"]);
+    await db.traverse("/a", { direction: "out" });
+    for (const key of Object.keys(flags)) assert.equal(key in sent(), false);
+  });
+
+  test("changes ask for created_by only when told to", async () => {
+    srv.on("GET /v1/db/ny-law/changes", {
+      body: `{"changes": [{"tx": 1, "seq": 0, "op": "add", "entity": "version", "id": 3, "uri": null, "batch_id": "b", "cause": "request", "created_by": "alice"}], "next_from_tx": null}`,
+    });
+    const db = client.database("ny-law");
+    const rows = await db.changes({ from_tx: 0, include_created_by: true }).collect_all();
+    assert.equal(srv.last().query.get("include_created_by"), "true");
+    assert.equal(rows[0]!.created_by, "alice");
+    await db.changes({ from_tx: 0 }).collect_all();
+    assert.equal(srv.last().query.has("include_created_by"), false);
+  });
+
+  test("batch ids match the server derivations", () => {
+    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "conformance", "http-contract", "batch-ids.json");
+    const fx = JSON.parse(readFileSync(path, "utf8")) as {
+      idempotency: { principal: string; key: string; batch_id: string }[];
+      sync: { key: string; batch_id: string }[];
+    };
+    assert.ok(fx.idempotency.length > 0 && fx.sync.length > 0);
+    for (const v of fx.idempotency) assert.equal(idempotency_batch_id(v.principal, v.key), v.batch_id, `${v.principal}/${v.key}`);
+    for (const v of fx.sync) assert.equal(sync_batch_id(v.key), v.batch_id, v.key);
   });
 });
 

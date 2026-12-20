@@ -122,7 +122,16 @@ fn node(uri: &str, attrs: &Value) -> Value {
     json!({"uri": uri, "kind": "statute_section", "scope": "us/ny", "attrs": attrs})
 }
 
-async fn seeded() -> (normad::RunningServer, Client, u64, u64) {
+struct Seeded {
+    server: normad::RunningServer,
+    reader: Client,
+    vid: u64,
+    created: u64,
+    batch_id: String,
+    committed_at: i64,
+}
+
+async fn seeded() -> Seeded {
     let server = start(static_config(standard_tokens())).await;
     let anon = Client::new(server.addr(), None);
     create_legal(&anon, "law", None).await;
@@ -156,6 +165,13 @@ async fn seeded() -> (normad::RunningServer, Client, u64, u64) {
     .await;
     let vid = st["assigned"]["versions"]["v1"].as_u64().unwrap();
     let created = st["tx"].as_u64().unwrap();
+    let batch_id = st["batch_id"].as_str().unwrap().to_owned();
+    let committed_at = alice
+        .get(&format!("/v1/db/law/manifests/{created}"))
+        .await
+        .ok(200)["committed_at"]
+        .as_i64()
+        .unwrap();
     anon.as_("bob-token")
         .post(
             "/v1/db/law/reviews",
@@ -178,7 +194,43 @@ async fn seeded() -> (normad::RunningServer, Client, u64, u64) {
         )
         .await
         .ok(200);
-    (server, anon.as_("reader-token"), vid, created)
+    Seeded {
+        server,
+        reader: anon.as_("reader-token"),
+        vid,
+        created,
+        batch_id,
+        committed_at,
+    }
+}
+
+const ALL_KEYS: [&str; 7] = [
+    "attrs",
+    "facets",
+    "created_by",
+    "created_tx",
+    "reviews",
+    "committed_at",
+    "batch_id",
+];
+
+const ALL_FLAGS: [&str; 7] = [
+    "include_attrs",
+    "include_facets",
+    "include_reviews",
+    "include_created_by",
+    "include_created_tx",
+    "include_committed_at",
+    "include_batch_id",
+];
+
+fn flags(on: bool) -> Value {
+    Value::Object(
+        ALL_FLAGS
+            .iter()
+            .map(|f| ((*f).to_owned(), Value::Bool(on)))
+            .collect(),
+    )
 }
 
 fn maybe_present(v: &Value, key: &str) -> bool {
@@ -187,7 +239,7 @@ fn maybe_present(v: &Value, key: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn projections_are_opt_in_and_default_responses_are_unchanged() {
-    let (server, reader, _, _) = seeded().await;
+    let Seeded { server, reader, .. } = seeded().await;
     let sc = Schemas::load();
     for ep in Endpoint::ALL {
         let default = ep.request(json!({}));
@@ -195,17 +247,11 @@ async fn projections_are_opt_in_and_default_responses_are_unchanged() {
         sc.check_ptr("query-request", ep.request_ptr(), &default);
         ep.check_response(&sc, &r);
         for v in ep.versions(&r) {
-            for key in ["attrs", "facets", "created_by", "created_tx", "reviews"] {
+            for key in ALL_KEYS {
                 assert!(!maybe_present(&v, key), "{ep:?} default leaked {key}: {v}");
             }
         }
-        let explicitly_off = ep.request(json!({
-            "include_attrs": false,
-            "include_facets": false,
-            "include_reviews": false,
-            "include_created_by": false,
-            "include_created_tx": false
-        }));
+        let explicitly_off = ep.request(flags(false));
         let off = reader.post(ep.path(), &explicitly_off).await;
         let off = off.ok(200);
         assert_eq!(
@@ -223,9 +269,16 @@ async fn projections_are_opt_in_and_default_responses_are_unchanged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_projection_flag_projects_on_each_endpoint() {
-    let (server, reader, vid, created) = seeded().await;
+    let Seeded {
+        server,
+        reader,
+        vid,
+        created,
+        batch_id,
+        committed_at,
+    } = seeded().await;
     let sc = Schemas::load();
-    let all_keys = ["attrs", "facets", "created_by", "created_tx", "reviews"];
+    let all_keys = ALL_KEYS;
     let cases = [
         (
             "include_attrs",
@@ -246,6 +299,16 @@ async fn each_projection_flag_projects_on_each_endpoint() {
             "include_created_tx",
             "created_tx",
             json!({ "created_tx": created }),
+        ),
+        (
+            "include_committed_at",
+            "committed_at",
+            json!({ "committed_at": committed_at }),
+        ),
+        (
+            "include_batch_id",
+            "batch_id",
+            json!({ "batch_id": batch_id }),
         ),
     ];
     for ep in Endpoint::ALL {
@@ -277,7 +340,7 @@ async fn each_projection_flag_projects_on_each_endpoint() {
         let versions = ep.versions(&r);
         assert!(!versions.is_empty(), "{ep:?} include_reviews");
         for v in &versions {
-            for other in ["attrs", "facets", "created_by", "created_tx"] {
+            for other in ALL_KEYS.iter().filter(|k| **k != "reviews") {
                 assert!(
                     !maybe_present(v, other),
                     "{ep:?} include_reviews unexpectedly has {other}: {v}"
@@ -302,16 +365,11 @@ async fn each_projection_flag_projects_on_each_endpoint() {
             for review in reviews {
                 assert!(review["review_id"].as_u64().is_some());
                 assert!(review["tx"].as_u64().is_some());
+                assert!(!maybe_present(review, "committed_at"), "{review}");
             }
             assert_eq!(v["version_id"], json!(vid));
         }
-        let body = ep.request(json!({
-            "include_attrs": true,
-            "include_facets": true,
-            "include_reviews": true,
-            "include_created_by": true,
-            "include_created_tx": true
-        }));
+        let body = ep.request(flags(true));
         sc.check_ptr("query-request", ep.request_ptr(), &body);
         let r = reader.post(ep.path(), &body).await.ok(200);
         ep.check_response(&sc, &r);
@@ -322,49 +380,40 @@ async fn each_projection_flag_projects_on_each_endpoint() {
                     "{ep:?} all flags missing {key}: {v}"
                 );
             }
+            assert_eq!(v["reviews"][0]["committed_at"], json!(committed_at));
+            for review in v["reviews"].as_array().unwrap() {
+                assert!(review["committed_at"].as_i64().unwrap() >= committed_at);
+            }
         }
     }
     server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scan_rejects_version_projections_for_other_targets() {
-    let (server, reader, _, _) = seeded().await;
-    for target in ["edges", "mentions"] {
-        for flag in [
-            "include_attrs",
-            "include_facets",
-            "include_reviews",
-            "include_created_by",
-            "include_created_tx",
-        ] {
-            let body = json!({
-                "as_of": "2024-05-01",
-                "target": target,
-                "lifecycle": ["proposed", "verified"],
-                flag: true
-            });
-            let r = reader.post("/v1/db/law/scan", &body).await;
-            assert_eq!(
-                (r.status, r.code().as_str()),
-                (400, "invalid_request"),
-                "{target} {flag}"
-            );
-        }
+async fn scan_rejects_projections_a_target_cannot_carry() {
+    let Seeded { server, reader, .. } = seeded().await;
+    let mentions = ALL_FLAGS.map(|f| ("mentions", f));
+    for (target, flag) in mentions.into_iter().chain([("edges", "include_facets")]) {
+        let body = json!({
+            "as_of": "2024-05-01",
+            "target": target,
+            "lifecycle": ["proposed", "verified"],
+            flag: true
+        });
+        let r = reader.post("/v1/db/law/scan", &body).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (400, "invalid_request"),
+            "{target} {flag}"
+        );
     }
     server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn projected_query_replays_to_the_same_pack() {
-    let (server, reader, _, _) = seeded().await;
-    let body = Endpoint::Query.request(json!({
-        "include_attrs": true,
-        "include_facets": true,
-        "include_reviews": true,
-        "include_created_by": true,
-        "include_created_tx": true
-    }));
+    let Seeded { server, reader, .. } = seeded().await;
+    let body = Endpoint::Query.request(flags(true));
     let pack = reader.post("/v1/db/law/query", &body).await.ok(200);
     let replay = reader
         .post(
@@ -380,5 +429,55 @@ async fn projected_query_replays_to_the_same_pack() {
     assert_eq!(replay["match"], true);
     assert_eq!(replay["items"], pack["items"]);
     assert_eq!(replay["result_sha256"], pack["result_sha256"]);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_name_who_wrote_each_change_only_when_asked() {
+    let Seeded {
+        server,
+        reader,
+        vid,
+        created,
+        ..
+    } = seeded().await;
+    let plain = reader.get("/v1/db/law/changes").await.ok(200);
+    for row in plain["changes"].as_array().unwrap() {
+        assert!(!maybe_present(row, "created_by"), "{row}");
+    }
+    let off = reader
+        .get("/v1/db/law/changes?include_created_by=false")
+        .await
+        .ok(200);
+    assert_eq!(off, plain);
+    let r = reader
+        .get("/v1/db/law/changes?include_created_by=true")
+        .await
+        .ok(200);
+    let rows = r["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), plain["changes"].as_array().unwrap().len());
+    let about = |op: &str| -> Vec<Value> {
+        rows.iter()
+            .filter(|c| c["op"] == op && c["entity"] == "version" && c["id"] == json!(vid))
+            .map(|c| c["created_by"].clone())
+            .collect()
+    };
+    assert_eq!(about("add"), vec![json!("alice")]);
+    let reviewers = about("review");
+    assert!(reviewers.contains(&json!("bob")), "{reviewers:?}");
+    assert!(reviewers.contains(&json!("carol")), "{reviewers:?}");
+    for row in rows {
+        assert!(maybe_present(row, "created_by"), "{row}");
+        if row["op"] == "add" && row["entity"] == "node" {
+            assert_eq!(row["created_by"], Value::Null, "nodes record no principal");
+        }
+        if row["tx"] == json!(created) && row["op"] == "add" && row["entity"] == "version" {
+            assert_eq!(row["created_by"], "alice");
+        }
+    }
+    let bad = reader
+        .get("/v1/db/law/changes?include_created_by=yes")
+        .await;
+    assert_eq!((bad.status, bad.code().as_str()), (400, "invalid_request"));
     server.shutdown().await;
 }
