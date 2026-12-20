@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Instant;
 
 use axum::http::HeaderMap;
 use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet};
@@ -20,8 +21,10 @@ use serde_json::Value;
 use crate::config::{AuthConfig, OidcConfig, StaticGrantEntry, StaticTokenEntry, StaticTokenFile};
 
 mod ceiling;
+mod rejections;
 
 use ceiling::{ceiling_excess, compile_ceiling, CompiledEntry};
+use rejections::{Rejection, RejectionLog};
 
 /// The wildcard database grant.
 pub const ANY_DATABASE: &str = "*";
@@ -247,6 +250,7 @@ fn assign_ceilings(keys: &mut [KeyEntry], config: &OidcConfig) -> anyhow::Result
 pub struct OidcVerifier {
     config: OidcConfig,
     keys: Vec<KeyEntry>,
+    rejections: RejectionLog,
 }
 
 impl std::fmt::Debug for OidcVerifier {
@@ -344,6 +348,7 @@ impl OidcVerifier {
         Ok(Self {
             config: config.clone(),
             keys,
+            rejections: RejectionLog::default(),
         })
     }
 
@@ -369,14 +374,20 @@ impl OidcVerifier {
             _ => true,
         };
         if !self.keys.iter().any(|k| kid_matches(&k)) {
-            tracing::warn!(kid = ?kid, "JWT kid matches no configured OIDC key");
+            if let Some(suppressed) = self.rejections.admit(Rejection::UnknownKid, Instant::now()) {
+                tracing::warn!(
+                    kid = ?kid,
+                    suppressed,
+                    "JWT kid matches no configured OIDC key"
+                );
+            }
             return Err(unauthenticated("JWT kid matches no configured key"));
         }
         let mut candidates = self
             .keys
             .iter()
-            .filter(kid_matches)
-            .filter(|k| k.algorithms.contains(&header.alg))
+            .enumerate()
+            .filter(|(_, k)| kid_matches(k) && k.algorithms.contains(&header.alg))
             .peekable();
         if candidates.peek().is_none() {
             return Err(unauthenticated(format!(
@@ -389,9 +400,9 @@ impl OidcVerifier {
         validation.set_audience(&self.config.audience);
         validation.leeway = self.config.leeway_secs;
         let mut last = None;
-        for k in candidates {
+        for (i, k) in candidates {
             match jsonwebtoken::decode::<Value>(token, &k.key, &validation) {
-                Ok(data) => return self.identity_within_ceiling(k, &data.claims),
+                Ok(data) => return self.identity_within_ceiling(i, k, &data.claims),
                 Err(e) => last = Some(e),
             }
         }
@@ -403,6 +414,7 @@ impl OidcVerifier {
 
     fn identity_within_ceiling(
         &self,
+        index: usize,
         key: &KeyEntry,
         claims: &Value,
     ) -> Result<Identity, NormaError> {
@@ -414,13 +426,17 @@ impl OidcVerifier {
         match excess {
             None => Ok(identity),
             Some(excess) => {
-                tracing::warn!(
-                    kid = ?key.kid,
-                    principal = %identity.principal,
-                    principal_class = %identity.principal_class,
-                    excess = %excess,
-                    "JWT claims exceed the grant ceiling of its signing key"
-                );
+                let cause = Rejection::OverCeiling(index);
+                if let Some(suppressed) = self.rejections.admit(cause, Instant::now()) {
+                    tracing::warn!(
+                        kid = ?key.kid,
+                        principal = %identity.principal,
+                        principal_class = %identity.principal_class,
+                        excess = %excess,
+                        suppressed,
+                        "JWT claims exceed the grant ceiling of its signing key"
+                    );
+                }
                 Err(unauthenticated(
                     "JWT claims exceed the grant ceiling of its signing key",
                 ))

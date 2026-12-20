@@ -702,3 +702,25 @@ fn oidc_default_ceiling_covers_keys_without_entry() {
     let bare = json!({"iss": "https://idp", "aud": "normad", "sub": "bob", "exp": now() + 600});
     assert!(closed.verify(&sign_kid(&bare, None, b"k")).is_err());
 }
+
+#[test]
+fn rejected_token_warnings_are_rate_limited_per_cause() {
+    let v = OidcVerifier::new(&two_key_config()).unwrap();
+    let over = tenant_claims(&json!([{"pattern": "tenant-globex-1", "permissions": ["read"]}]));
+    let over = sign_kid(&over, Some("tenant"), b"tenant-key-secret");
+    let unknown = sign_kid(&tenant_claims(&json!([])), Some("nobody"), b"x");
+    for _ in 0..3 {
+        assert!(v.verify(&unknown).is_err());
+        assert!(v.verify(&over).is_err());
+    }
+    let later = Instant::now() + rejections::REJECTION_WARN_INTERVAL;
+    assert_eq!(v.rejections.admit(Rejection::UnknownKid, later), Some(2));
+    assert_eq!(
+        v.rejections.admit(Rejection::OverCeiling(1), later),
+        Some(2)
+    );
+    assert_eq!(
+        v.rejections.admit(Rejection::OverCeiling(0), later),
+        Some(0)
+    );
+}

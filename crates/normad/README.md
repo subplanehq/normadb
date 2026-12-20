@@ -42,6 +42,11 @@ database pattern or principal class) or widen one to include the other.
 With that rule, the widest entry covering a database bounds everything a
 token holds on it.
 
+A rejected token is logged as a warning at most once a minute per cause
+(an unknown `kid`, or claims beyond a given key's ceiling); the next
+warning of that cause carries `suppressed`, how many rejections of it
+were not logged in between.
+
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,
