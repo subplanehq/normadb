@@ -94,6 +94,40 @@ the database's own metadata references but the object store does not return
 is `unavailable` (503, retryable) with rule `missing_object`, never
 `not_found`.
 
+### Errors and retries
+
+Every error response of HTTP `/v1` has the body
+`{"error": {"code", "rule"?, "param"?, "message", "hint"?, "details"}}`
+([`schemas/error.schema.json`](../schemas/error.schema.json)). `code` fixes
+the status. `details` lists every violation found. `rule` is the first
+violated rule (the rule of the first detail that names one, such as `K13`,
+`expected_head_tx` or `wal_backpressure`). `param` is the request field at
+fault, as a path into the request body (`state_changes[0].correction`,
+`versions[1].state`, `expected_head_tx`). `hint` is a short imperative fix.
+The server leaves out `rule`, `param` and `hint` when it does not know them.
+A violation by an item that is new in the rejected request names the
+request's `ref` (a node's `uri`) in its target, next to the ID that was
+never committed.
+
+Every `unavailable` (503) response, and every 429, 502 or 504 the server
+produces, carries `Retry-After` in whole seconds: 2 for `wal_backpressure`,
+1 otherwise. Clients retry them with backoff, and never retry other 4xx or
+500 responses.
+
+- **Pre-work refusal.** `wal_backpressure` is the only 503 that guarantees
+  nothing was written. The committer refuses it at the start of a commit
+  attempt, before it plans, uploads or creates a manifest; an earlier
+  attempt of the same commit can only have lost its manifest create, which
+  commits nothing. A write without an `Idempotency-Key` can be retried on
+  it.
+- **Unknown outcome.** Any other 503 (a request timeout, a store error,
+  `missing_object`) may arrive after the write committed. Clients retry it
+  only for reads and for writes that carry an `Idempotency-Key`.
+- **Head pins.** `expected_head_tx: N` holds while the head is `N`, or the
+  `epoch` commit that a committer adds on top of `N` when it takes over.
+  That commit changes no data, so a client can pin the tx `GET /head`
+  returned, even when its write starts the committer.
+
 ### Deleting a database and the write fence
 
 `DELETE /v1/databases/{db}` with `delete_data` promises that once it

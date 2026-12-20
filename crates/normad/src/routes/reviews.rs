@@ -33,9 +33,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::dto::{EraseBody, ReviewItem, ReviewsBody};
-use super::mutate::{
-    batch_id_for, check_interactive_bytes, commit_op, header_key, resolve_key, MAX_INTERACTIVE_ROWS,
-};
+use super::idempotency::{batch_id_for, header_key, resolve_key};
+use super::mutate::{check_interactive_bytes, commit_op, MAX_INTERACTIVE_ROWS};
 use super::{sha_hex, Reply, St, StrictJson};
 use crate::config::Role;
 use crate::error::{ApiError, ApiResult};

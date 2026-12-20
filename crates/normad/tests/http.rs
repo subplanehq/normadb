@@ -1084,7 +1084,8 @@ async fn a_missing_storage_object_is_unavailable_not_not_found() {
         "{}",
         r.json()
     );
-    assert_eq!(r.json()["error"]["details"][0]["rule"], "missing_object");
+    assert_eq!(r.json()["error"]["rule"], "missing_object");
+    assert_eq!(r.header("retry-after"), Some("1"));
 
     let r = c.get("/v1/db/missing/head").await;
     assert_eq!((r.status, r.code().as_str()), (404, "not_found"));
