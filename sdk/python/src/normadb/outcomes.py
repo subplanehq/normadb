@@ -230,6 +230,8 @@ class CheckResult:
     passed: bool = False
     checked: int = 0
     issues: list[VerifyIssue] = field(default_factory=list)
+    warnings: list[VerifyIssue] = field(default_factory=list)
+    """Findings that never fail the check, such as ``bucket_versioning``."""
 
     @classmethod
     def from_dict(cls, d: JsonDict) -> "CheckResult":
@@ -238,6 +240,7 @@ class CheckResult:
             passed=bool(d.get("passed", False)),
             checked=d.get("checked", 0),
             issues=[VerifyIssue.from_dict(_d(i)) for i in _l(d.get("issues"))],
+            warnings=[VerifyIssue.from_dict(_d(i)) for i in _l(d.get("warnings"))],
         )
 
 

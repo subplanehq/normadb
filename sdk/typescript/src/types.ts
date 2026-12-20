@@ -1034,6 +1034,8 @@ export interface CheckResult {
   passed: boolean;
   checked: number;
   issues: VerifyIssue[];
+  /** Findings that never fail the check, such as `bucket_versioning`; absent when there are none. */
+  warnings?: VerifyIssue[];
 }
 
 /** The result of `POST /verify`. */

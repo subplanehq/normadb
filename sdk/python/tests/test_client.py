@@ -534,7 +534,8 @@ class AdminAndWriteEndpoints(ServerTestCase):
         self.server.route(
             "POST",
             "/v1/db/ny-law/verify",
-            {"passed": False, "tx": 42, "checks": [{"check": "chain", "passed": False, "checked": 3, "issues": [{"rule": "prev_sha256", "target": "manifest 2", "message": "bad"}]}]},
+            {"passed": False, "tx": 42, "checks": [{"check": "chain", "passed": False, "checked": 3, "issues": [{"rule": "prev_sha256", "target": "manifest 2", "message": "bad"}],
+                         "warnings": [{"rule": "bucket_versioning", "target": None, "message": "versioned"}]}]},
         )
         admin = self.db.admin
         self.assertEqual(admin.update_pack("toml"), {"version": "1.1.0"})
@@ -551,6 +552,7 @@ class AdminAndWriteEndpoints(ServerTestCase):
         chain = rep.check("chain")
         assert chain is not None
         self.assertEqual(chain.issues[0].rule, "prev_sha256")
+        self.assertEqual(chain.warnings[0].rule, "bucket_versioning")
 
     def test_info(self) -> None:
         self.server.route("GET", "/v1/databases/ny-law", {"database": "ny-law", "tx": 42, "open": True, "segments": 3})

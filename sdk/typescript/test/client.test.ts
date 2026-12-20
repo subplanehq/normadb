@@ -379,7 +379,7 @@ describe("admin", () => {
     srv.on("PUT /v1/db/ny-law/pack", { body: `{"tx": 50}` });
     srv.on("PATCH /v1/db/ny-law/settings", { body: `{"tx": 51}` });
     srv.on("POST /v1/db/ny-law/compact", { status: 202, body: `{"tx": 52, "base_tx": 9007199254740993}` });
-    srv.on("POST /v1/db/ny-law/verify", { body: `{"passed": false, "tx": 9007199254740993, "checks": [{"check": "chain", "passed": false, "checked": 3, "issues": [{"rule": "C1", "target": "manifest 2", "message": "bad"}]}]}` });
+    srv.on("POST /v1/db/ny-law/verify", { body: `{"passed": false, "tx": 9007199254740993, "checks": [{"check": "chain", "passed": false, "checked": 3, "issues": [{"rule": "C1", "target": "manifest 2", "message": "bad"}], "warnings": [{"rule": "bucket_versioning", "target": null, "message": "versioned"}]}]}` });
     srv.on("POST /v1/db/ny-law/rollback", { body: `{"tx": 45, "manifest_sha256": "m"}` });
     srv.on("GET /v1/db/ny-law/manifests/9007199254740993", { body: `{"tx": 9007199254740993, "parent_sha256": "x"}` });
     srv.on("GET /v1/db/ny-law/views/42", { body: `{"db_id": "d", "tx": 42, "manifest_sha256": "m", "tables": {"versions": [{"path": "a.parquet", "format": "parquet", "rows": 1}]}}` });
@@ -401,6 +401,7 @@ describe("admin", () => {
     const rep = await admin.verify(["chain", "files"]);
     assert.deepEqual(sent(), { checks: ["chain", "files"] });
     assert.equal(rep.checks[0]!.issues[0]!.rule, "C1");
+    assert.equal(rep.checks[0]!.warnings?.[0]?.rule, "bucket_versioning");
     assert.equal((await admin.rollback(["01JEXAMPLEBATCH"], { reason: "extractor bug", purge: false })).tx, 45n);
     assert.deepEqual(sent(), { batch_ids: ["01JEXAMPLEBATCH"], reason: "extractor bug", purge: false });
     assert.equal((await admin.manifest(BIG)).tx, BIG);
