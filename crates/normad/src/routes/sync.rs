@@ -14,7 +14,8 @@ use normadb_write::commit::{
     execute_sync_bulk, execute_sync_wal, is_wal_flush_required, SyncOutcome, SyncRequest,
 };
 
-use super::mutate::{header_key, resolve_key, MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS};
+use super::idempotency::{header_key, resolve_key};
+use super::mutate::{MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS};
 use super::writes::write_ctx;
 use super::{Reply, St, StrictJson};
 use crate::error::{ApiError, ApiResult};

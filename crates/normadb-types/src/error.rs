@@ -214,14 +214,24 @@ impl ErrorDetail {
 
 /// The error type of every NormaDB crate.
 ///
-/// It carries an [`ErrorCode`], a message and every violation found
-/// (spec 08 §8: "`details` lists every violation found, not only the first").
+/// It carries an [`ErrorCode`], a message, every violation found
+/// (spec 08 §8: "`details` lists every violation found, not only the
+/// first"), and, when known, the request field at fault and a short fix.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct NormaError {
     code: ErrorCode,
-    message: String,
+    message: Box<str>,
     details: Vec<ErrorDetail>,
+    guidance: Option<Box<Guidance>>,
+}
+
+/// The request field at fault and the short fix of a [`NormaError`],
+/// boxed so the error stays small on the `Err` path of every `Result`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Guidance {
+    param: Option<String>,
+    hint: Option<String>,
 }
 
 impl NormaError {
@@ -283,8 +293,9 @@ impl NormaError {
     fn build(code: ErrorCode, message: String, details: Vec<ErrorDetail>) -> Self {
         Self {
             code,
-            message,
+            message: message.into_boxed_str(),
             details,
+            guidance: None,
         }
     }
 
@@ -303,6 +314,21 @@ impl NormaError {
     #[must_use]
     pub fn push_detail(mut self, detail: ErrorDetail) -> Self {
         self.details.push(detail);
+        self
+    }
+
+    /// Names the request field at fault, as a path into the request body
+    /// such as `state_changes[0].correction`.
+    #[must_use]
+    pub fn with_param(mut self, param: impl Into<String>) -> Self {
+        self.guidance.get_or_insert_with(Box::default).param = Some(param.into());
+        self
+    }
+
+    /// Sets a short imperative fix, such as `pass a non-empty correction`.
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.guidance.get_or_insert_with(Box::default).hint = Some(hint.into());
         self
     }
 
@@ -334,28 +360,55 @@ impl NormaError {
         &self.details
     }
 
+    /// Every violation found, to annotate in place.
+    #[must_use]
+    #[inline]
+    pub fn details_mut(&mut self) -> &mut [ErrorDetail] {
+        &mut self.details
+    }
+
+    /// The first violated rule: the rule of the first detail that names
+    /// one.
+    #[must_use]
+    pub fn rule(&self) -> Option<&str> {
+        self.details.iter().find_map(|d| d.rule.as_deref())
+    }
+
+    /// The request field at fault, when known.
+    #[must_use]
+    #[inline]
+    pub fn param(&self) -> Option<&str> {
+        self.guidance.as_ref()?.param.as_deref()
+    }
+
+    /// The short fix, when known.
+    #[must_use]
+    #[inline]
+    pub fn hint(&self) -> Option<&str> {
+        self.guidance.as_ref()?.hint.as_deref()
+    }
+
     /// The JSON body returned by the HTTP API. Clones the message and
     /// details; use [`NormaError::into_envelope`] when the error is no longer
     /// needed.
     #[must_use]
     pub fn to_envelope(&self) -> ErrorEnvelope {
-        ErrorEnvelope {
-            error: ErrorBody {
-                code: self.code,
-                message: self.message.clone(),
-                details: self.details.clone(),
-            },
-        }
+        self.clone().into_envelope()
     }
 
     /// The JSON body returned by the HTTP API, moving the message and details
     /// out of the error without cloning them.
     #[must_use]
     pub fn into_envelope(self) -> ErrorEnvelope {
+        let rule = self.rule().map(str::to_owned);
+        let Guidance { param, hint } = self.guidance.map(|g| *g).unwrap_or_default();
         ErrorEnvelope {
             error: ErrorBody {
                 code: self.code,
-                message: self.message,
+                rule,
+                param,
+                message: self.message.into_string(),
+                hint,
                 details: self.details,
             },
         }
@@ -364,7 +417,20 @@ impl NormaError {
 
 impl From<ErrorEnvelope> for NormaError {
     fn from(e: ErrorEnvelope) -> Self {
-        Self::build(e.error.code, e.error.message, e.error.details)
+        let ErrorBody {
+            code,
+            message,
+            details,
+            param,
+            hint,
+            ..
+        } = e.error;
+        let guidance =
+            (param.is_some() || hint.is_some()).then(|| Box::new(Guidance { param, hint }));
+        Self {
+            guidance,
+            ..Self::build(code, message, details)
+        }
     }
 }
 
@@ -374,7 +440,8 @@ impl From<NormaError> for ErrorEnvelope {
     }
 }
 
-/// The JSON error body: `{"error": {"code", "message", "details"}}`.
+/// The JSON error body:
+/// `{"error": {"code", "rule"?, "param"?, "message", "hint"?, "details"}}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ErrorEnvelope {
     /// The error.
@@ -386,8 +453,17 @@ pub struct ErrorEnvelope {
 pub struct ErrorBody {
     /// The error code.
     pub code: ErrorCode,
+    /// The first violated rule (the rule of the first detail naming one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// The request field at fault, such as `state_changes[0].correction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
     /// A human-readable message.
     pub message: String,
+    /// A short imperative fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// Every violation found; may be empty.
     #[serde(default)]
     pub details: Vec<ErrorDetail>,
@@ -449,6 +525,7 @@ mod tests {
         assert_eq!(
             v,
             serde_json::json!({"error": {"code": "invariant_violation",
+                "rule": "K9",
                 "message": "overlaps version 220101",
                 "details": [
                     {"rule": "K9", "message": "overlaps version 220101"},
@@ -462,5 +539,38 @@ mod tests {
             err.to_string(),
             "invariant_violation: overlaps version 220101"
         );
+    }
+
+    #[test]
+    fn envelope_carries_param_and_hint_and_omits_unknown_members() {
+        let err = NormaError::invariant("K13", "needs a correction note")
+            .with_param("state_changes[0].correction")
+            .with_hint("pass a non-empty correction note");
+        assert_eq!(err.rule(), Some("K13"));
+        let v = serde_json::to_value(err.to_envelope()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"error": {"code": "invariant_violation", "rule": "K13",
+                "param": "state_changes[0].correction",
+                "message": "needs a correction note",
+                "hint": "pass a non-empty correction note",
+                "details": [{"rule": "K13", "message": "needs a correction note"}]}})
+        );
+        let back: ErrorEnvelope = serde_json::from_value(v).unwrap();
+        assert_eq!(NormaError::from(back), err);
+
+        let plain = NormaError::invalid_request("bad");
+        assert_eq!(plain.rule(), None);
+        let v = serde_json::to_value(plain.to_envelope()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"error": {"code": "invalid_request", "message": "bad", "details": []}})
+        );
+        let old: ErrorEnvelope = serde_json::from_value(
+            serde_json::json!({"error": {"code": "unavailable", "message": "later"}}),
+        )
+        .unwrap();
+        assert_eq!(old.error.rule, None);
+        assert!(old.error.details.is_empty());
     }
 }

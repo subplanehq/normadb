@@ -70,7 +70,7 @@ pub async fn execute_sync_wal(
     let mut last = None;
     for _ in 0..MAX_WAL_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
-        check_pinned_head(head.manifest.tx, req.expected_head_tx)?;
+        check_pinned_head(head.manifest.tx, req.expected_head_tx, committer.epoch_tx())?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
             return Ok(SyncOutcome::unchanged(&head, plan.counts));
@@ -156,7 +156,7 @@ where
     let mut last = None;
     for attempt in 0..MAX_BUILD_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
-        check_pinned_head(head.manifest.tx, req.expected_head_tx)?;
+        check_pinned_head(head.manifest.tx, req.expected_head_tx, committer.epoch_tx())?;
         let plan = plan_sync_as(&head.pack, &*head.snap, req, identity, batch_id.clone())?;
         if plan.is_empty {
             return Ok(SyncOutcome::unchanged(&head, plan.counts));
@@ -324,7 +324,7 @@ async fn dry_run(
         drop(st);
         (head, pack, snap, adj, attrs, floor)
     };
-    check_pinned_head(head.tx, req.expected_head_tx)?;
+    check_pinned_head(head.tx, req.expected_head_tx, committer.epoch_tx())?;
     let plan = plan_sync_as(&pack, &*snap, req, identity, batch_id)?;
     let mut out = SyncOutcome::dry(&plan);
     if plan.is_empty {

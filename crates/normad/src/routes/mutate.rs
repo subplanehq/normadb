@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use normadb_types::{BatchId, Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
+use axum::http::StatusCode;
+use normadb_types::{Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
 use normadb_write::build::{
     BatchMetadata, InputEdge, InputErasure, InputMention, InputNode, InputPassage, InputRedirect,
     InputResolution, InputReview, InputSpan, InputState, InputStateChange, InputStatePatchSet,
@@ -18,6 +18,8 @@ use normadb_write::commit::{request_digest, GroupCommitOutcome, GroupOp};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::idempotency::{batch_id_for, header_key, resolve_key};
+use super::locate::Locator;
 use super::writes::write_ctx;
 use super::{sha_hex, Reply, St, StrictJson};
 use crate::error::{ApiError, ApiResult};
@@ -30,10 +32,6 @@ pub const MAX_INTERACTIVE_BYTES: usize = 4 * 1024 * 1024;
 /// Most rows of an interactive request; larger writes go through
 /// `/batches`.
 pub const MAX_INTERACTIVE_ROWS: usize = 1_000;
-/// The idempotency header.
-pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
-/// Longest idempotency key, in bytes.
-pub const MAX_IDEMPOTENCY_KEY: usize = 128;
 
 /// A passage given inline on a version: the whole text unless
 /// `byte_start`/`byte_len` say otherwise.
@@ -134,10 +132,14 @@ pub(super) struct MutateRequest {
 #[cold]
 #[inline(never)]
 fn too_large(what: &str, limit: usize) -> ApiError {
-    ApiError::invalid(format!(
-        "the request exceeds the interactive limit of {limit} {what}; \
-         submit it as a bulk batch through /batches"
-    ))
+    ApiError::invalid_with(
+        format!(
+            "the request exceeds the interactive limit of {limit} {what}; \
+             submit it as a bulk batch through /batches"
+        ),
+        None,
+        "split the write or submit it as a bulk batch through /batches",
+    )
 }
 
 /// Rejects a body over [`MAX_INTERACTIVE_BYTES`].
@@ -152,95 +154,24 @@ pub(super) fn check_interactive_bytes(len: usize) -> ApiResult<()> {
     Ok(())
 }
 
-/// Checks an idempotency key: 1 to [`MAX_IDEMPOTENCY_KEY`] printable
-/// ASCII characters.
-///
-/// # Errors
-///
-/// `invalid_request` for any other key.
-pub(super) fn check_idempotency_key(key: &str) -> ApiResult<()> {
-    let ok = !key.is_empty()
-        && key.len() <= MAX_IDEMPOTENCY_KEY
-        && key.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
-    if ok {
-        Ok(())
-    } else {
-        Err(ApiError::invalid(format!(
-            "an idempotency key is 1 to {MAX_IDEMPOTENCY_KEY} printable ASCII characters"
-        )))
-    }
-}
-
-/// The `Idempotency-Key` header, checked.
-///
-/// # Errors
-///
-/// `invalid_request` for a header that is not a valid key.
-pub(super) fn header_key(headers: &HeaderMap) -> ApiResult<Option<String>> {
-    let Some(v) = headers.get(IDEMPOTENCY_HEADER) else {
-        return Ok(None);
-    };
-    let key = v
-        .to_str()
-        .map_err(|_| ApiError::invalid("the Idempotency-Key header is not ASCII"))?;
-    check_idempotency_key(key)?;
-    Ok(Some(key.to_owned()))
-}
-
-/// The idempotency key of a request: the header or the body field (both
-/// only when equal), else `fallback`.
-///
-/// # Errors
-///
-/// `invalid_request` for an invalid key or a header and body field that
-/// differ.
-pub(super) fn resolve_key(
-    header: Option<String>,
-    body: Option<String>,
-    fallback: Option<String>,
-) -> ApiResult<Option<String>> {
-    if let Some(b) = &body {
-        check_idempotency_key(b)?;
-    }
-    match (header, body) {
-        (Some(h), Some(b)) if h != b => Err(ApiError::invalid(
-            "the Idempotency-Key header and the idempotency_key field differ",
-        )),
-        (Some(k), _) | (None, Some(k)) => Ok(Some(k)),
-        (None, None) => Ok(fallback),
-    }
-}
-
-/// The batch ID an idempotency key maps to: the key itself when it is a
-/// canonical ULID, else a ULID derived from the SHA-256 of the principal
-/// and the key, so retries of one caller replay and keys of different
-/// callers never collide.
-///
-/// # Errors
-///
-/// `invalid_request` when the derived ID does not parse (never for a valid
-/// key).
-pub(super) fn batch_id_for(principal: &str, key: Option<&str>) -> ApiResult<BatchId> {
-    let Some(key) = key else {
-        return Ok(BatchId::generate());
-    };
-    if let Ok(id) = BatchId::parse(key) {
-        return Ok(id);
-    }
-    let mut material = Vec::with_capacity(32 + principal.len() + key.len());
-    material.extend_from_slice(b"normadb:idempotency:v1\n");
-    material.extend_from_slice(principal.as_bytes());
-    material.push(b'\n');
-    material.extend_from_slice(key.as_bytes());
-    let digest = Sha256::digest(&material);
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.as_bytes()[..16]);
-    let ulid = ulid::Ulid(u128::from_be_bytes(bytes));
-    Ok(BatchId::parse(&ulid.to_string())?)
-}
-
 fn tx_of(t: u64) -> ApiResult<Tx> {
-    Tx::new(t).ok_or_else(|| ApiError::invalid("expected_head_tx must be at least 1"))
+    Tx::new(t).ok_or_else(|| {
+        ApiError::invalid_with(
+            "expected_head_tx must be at least 1",
+            Some("expected_head_tx"),
+            "pass the tx GET /head returns, or omit the field",
+        )
+    })
+}
+
+/// The `ref` a version of a mutation commits under: its own, or a
+/// generated one when only its inline passages need to name it.
+fn version_ref(i: usize, v: &MutateVersion) -> Option<String> {
+    match &v.ref_ {
+        Some(r) => Some(r.clone()),
+        None if !v.passages.is_empty() => Some(format!("$versions[{i}]")),
+        None => None,
+    }
 }
 
 fn sets_review_state(set: &InputStatePatchSet) -> bool {
@@ -248,6 +179,27 @@ fn sets_review_state(set: &InputStatePatchSet) -> bool {
 }
 
 impl MutateRequest {
+    /// Where the request's items sit in a body that `root` stands for.
+    pub(super) fn locator(&self, root: Option<&'static str>) -> Locator {
+        Locator {
+            root,
+            nodes: self.nodes.iter().map(|n| n.uri.clone()).collect(),
+            versions: self
+                .versions
+                .iter()
+                .enumerate()
+                .map(|(i, v)| version_ref(i, v))
+                .collect(),
+            edges: self.edges.iter().map(|e| e.ref_.clone()).collect(),
+            mentions: self.mentions.iter().map(|m| m.ref_.clone()).collect(),
+            state_changes: self
+                .state_changes
+                .iter()
+                .map(|c| (c.target.target_type, c.target.id))
+                .collect(),
+        }
+    }
+
     /// Every row the request adds, inline passages included.
     pub(super) fn row_count(&self) -> usize {
         let inline: usize = self.versions.iter().map(|v| v.passages.len()).sum();
@@ -296,7 +248,11 @@ impl MutateRequest {
     pub(super) fn into_op(self, identity: &Identity, key: Option<&str>) -> ApiResult<GroupOp> {
         let rows = self.row_count();
         if rows == 0 {
-            return Err(ApiError::invalid("the mutation adds no row"));
+            return Err(ApiError::invalid_with(
+                "the mutation adds no row",
+                None,
+                "add at least one node, version, edge, mention, state change, review, resolution, redirect or erasure",
+            ));
         }
         if rows > MAX_INTERACTIVE_ROWS {
             return Err(too_large("rows", MAX_INTERACTIVE_ROWS));
@@ -307,7 +263,11 @@ impl MutateRequest {
         }
         let producer = match self.producer {
             Some(p) if p.trim().is_empty() => {
-                return Err(ApiError::invalid("producer must not be empty"))
+                return Err(ApiError::invalid_with(
+                    "producer must not be empty",
+                    Some("producer"),
+                    "name the producing system, or omit producer to use the caller",
+                ))
             }
             Some(p) => p,
             None => identity.principal.clone(),
@@ -327,11 +287,7 @@ impl MutateRequest {
         batch.passages = self.passages;
         batch.vectors = self.vectors;
         for (i, v) in self.versions.into_iter().enumerate() {
-            let ref_ = match v.ref_ {
-                Some(r) => Some(r),
-                None if !v.passages.is_empty() => Some(format!("$versions[{i}]")),
-                None => None,
-            };
+            let ref_ = version_ref(i, &v);
             let text_len = u32::try_from(v.text.len())
                 .map_err(|_| ApiError::invalid("a version text exceeds 4 GiB"))?;
             for (j, p) in v.passages.into_iter().enumerate() {
@@ -451,8 +407,23 @@ pub(super) async fn commit_op(
     Ok(out)
 }
 
-async fn respond(st: &AppState, ctx: &DbCtx, op: GroupOp, kind: &'static str) -> ApiResult<Reply> {
-    let out = commit_op(st, ctx, op, kind).await.map_err(|e| ctx.err(e))?;
+/// Commits `req` and answers with its outcome; an error points at the
+/// item of the body (`root`) that caused it.
+async fn respond(
+    st: &AppState,
+    ctx: &DbCtx,
+    req: MutateRequest,
+    root: Option<&'static str>,
+    key: Option<&str>,
+    kind: &'static str,
+) -> ApiResult<Reply> {
+    let loc = req.locator(root);
+    let op = req
+        .into_op(&ctx.identity, key)
+        .map_err(|e| ctx.err(loc.locate(e)))?;
+    let out = commit_op(st, ctx, op, kind)
+        .await
+        .map_err(|e| ctx.err(loc.locate(e)))?;
     Reply::json(StatusCode::OK, &outcome_json(&out), Some(out.tx.get()))
 }
 
@@ -476,10 +447,7 @@ pub(super) async fn mutate(
     let (ctx, header) = interactive_ctx(&st, &body, &db).await?;
     let req: MutateRequest = body.parse().map_err(|e| ctx.err(e))?;
     let key = resolve_key(header, req.idempotency_key.clone(), None).map_err(|e| ctx.err(e))?;
-    let op = req
-        .into_op(&ctx.identity, key.as_deref())
-        .map_err(|e| ctx.err(e))?;
-    respond(&st, &ctx, op, "mutate").await
+    respond(&st, &ctx, req, None, key.as_deref(), "mutate").await
 }
 
 /// `POST /v1/db/{db}/versions`.
@@ -532,7 +500,13 @@ pub(super) async fn create_version(
             (vec![n], uri)
         }
         (None, Some(u)) => (Vec::new(), u),
-        _ => return Err(ctx.err(ApiError::invalid("give exactly one of node and node_uri"))),
+        _ => {
+            return Err(ctx.err(ApiError::invalid_with(
+                "give exactly one of node and node_uri",
+                Some("node_uri"),
+                "pass node_uri for an existing node, or node to create one",
+            )))
+        }
     };
     let key = resolve_key(header, b.idempotency_key, None).map_err(|e| ctx.err(e))?;
     let req = MutateRequest {
@@ -556,12 +530,13 @@ pub(super) async fn create_version(
         }],
         ..MutateRequest::default()
     };
+    let loc = req.locator(Some("versions[0]"));
     let op = req
         .into_op(&ctx.identity, key.as_deref())
-        .map_err(|e| ctx.err(e))?;
+        .map_err(|e| ctx.err(loc.locate(e)))?;
     let out = commit_op(&st, &ctx, op, "mutate")
         .await
-        .map_err(|e| ctx.err(e))?;
+        .map_err(|e| ctx.err(loc.locate(e)))?;
     let mut v = outcome_json(&out);
     if let (Some(id), Value::Object(o)) = (out.assigned.versions.get(VERSION_REF), &mut v) {
         o.insert("version_id".to_owned(), json!(id));
@@ -611,6 +586,10 @@ fn item_id(t: TargetType, raw: &str) -> ApiResult<u64> {
         .ok_or_else(|| ApiError::not_found(format!("unknown {t} {raw:?}")))
 }
 
+/// The member of a mutation that the body of a single state change
+/// stands for.
+const SINGLE_CHANGE: &str = "state_changes[0]";
+
 fn single_change(change: MutateStateChange, expected_head_tx: Option<u64>) -> MutateRequest {
     MutateRequest {
         expected_head_tx,
@@ -641,10 +620,7 @@ async fn patch_state(
         },
         b.expected_head_tx,
     );
-    let op = req
-        .into_op(&ctx.identity, key.as_deref())
-        .map_err(|e| ctx.err(e))?;
-    respond(st, &ctx, op, "state").await
+    respond(st, &ctx, req, Some(SINGLE_CHANGE), key.as_deref(), "state").await
 }
 
 async fn retract(
@@ -672,10 +648,15 @@ async fn retract(
         },
         b.expected_head_tx,
     );
-    let op = req
-        .into_op(&ctx.identity, key.as_deref())
-        .map_err(|e| ctx.err(e))?;
-    respond(st, &ctx, op, "retract").await
+    respond(
+        st,
+        &ctx,
+        req,
+        Some(SINGLE_CHANGE),
+        key.as_deref(),
+        "retract",
+    )
+    .await
 }
 
 pub(super) async fn patch_version_state(
@@ -708,37 +689,4 @@ pub(super) async fn retract_edge(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     retract(&st, &db, &id, TargetType::Edge, body).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn idempotency_keys_are_checked_and_map_deterministically() {
-        assert!(check_idempotency_key("").is_err());
-        assert!(check_idempotency_key(&"k".repeat(129)).is_err());
-        assert!(check_idempotency_key("tab\there").is_err());
-        assert!(check_idempotency_key("é").is_err());
-        assert!(check_idempotency_key("order 42/retry-1").is_ok());
-        let a = batch_id_for("alice", Some("k1")).unwrap();
-        assert_eq!(a, batch_id_for("alice", Some("k1")).unwrap());
-        assert_ne!(a, batch_id_for("bob", Some("k1")).unwrap());
-        assert_ne!(a, batch_id_for("alice", Some("k2")).unwrap());
-        let ulid = BatchId::generate();
-        assert_eq!(batch_id_for("x", Some(ulid.as_str())).unwrap(), ulid);
-        assert!(resolve_key(Some("a".into()), Some("b".into()), None).is_err());
-        assert_eq!(
-            resolve_key(None, None, Some("f".into()))
-                .unwrap()
-                .as_deref(),
-            Some("f")
-        );
-        assert_eq!(
-            resolve_key(Some("a".into()), Some("a".into()), None)
-                .unwrap()
-                .as_deref(),
-            Some("a")
-        );
-    }
 }

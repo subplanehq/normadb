@@ -86,6 +86,7 @@ impl Committer {
             store,
             pack: &pack,
             head,
+            epoch_tx: self.epoch_tx(),
             tx,
             wal_id,
             tent,

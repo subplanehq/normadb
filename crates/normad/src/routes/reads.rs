@@ -61,8 +61,10 @@ pub(super) fn check_cutoff(cutoff: Option<Day>) -> ApiResult<()> {
     };
     let (year, _, _) = d.to_ymd();
     if d.is_sentinel() || !(0..=9999).contains(&year) {
-        return Err(ApiError::invalid(
+        return Err(ApiError::invalid_with(
             "assertion_cutoff must be a YYYY-MM-DD date or null",
+            Some("assertion_cutoff"),
+            "pass a YYYY-MM-DD date between 0000 and 9999, or null for no cutoff",
         ));
     }
     Ok(())

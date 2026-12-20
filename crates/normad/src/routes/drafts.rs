@@ -20,9 +20,8 @@ use normadb_write::commit::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::mutate::{
-    check_interactive_bytes, commit_op, header_key, outcome_json, resolve_key, MutateRequest,
-};
+use super::idempotency::{header_key, resolve_key};
+use super::mutate::{check_interactive_bytes, commit_op, outcome_json, MutateRequest};
 use super::writes::write_ctx;
 use super::{Reply, St, StrictJson};
 use crate::error::{ApiError, ApiResult};
@@ -91,7 +90,7 @@ fn check_payload(payload: &Value) -> ApiResult<MutateRequest> {
         )));
     }
     if let Some(k) = &req.idempotency_key {
-        super::mutate::check_idempotency_key(k)?;
+        super::idempotency::check_idempotency_key(k)?;
     }
     Ok(req)
 }

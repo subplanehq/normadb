@@ -21,8 +21,17 @@ pub struct ErrorDetail {
 pub struct ErrorBody {
     /// The error code, e.g. `invariant_violation`.
     pub code: String,
+    /// The first violated rule, e.g. `K13` or `wal_backpressure`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// The request field at fault, e.g. `state_changes[0].correction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
     /// A human-readable message.
     pub message: String,
+    /// A short imperative fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// Every violation found, not only the first.
     #[serde(default)]
     pub details: Vec<ErrorDetail>,
@@ -44,8 +53,7 @@ mod tests {
     fn retryable_codes_match_canonical_wire_codes() {
         let body = |code: &str| ErrorBody {
             code: code.to_owned(),
-            message: String::new(),
-            details: Vec::new(),
+            ..ErrorBody::default()
         };
         assert!(body("unavailable").is_retryable());
         for code in [
@@ -66,5 +74,25 @@ mod tests {
         ] {
             assert!(!body(code).is_retryable(), "{code}");
         }
+    }
+
+    #[test]
+    fn bodies_parse_with_or_without_rule_param_and_hint() {
+        let old: ErrorBody =
+            serde_json::from_str(r#"{"code":"conflict","message":"moved"}"#).unwrap();
+        assert_eq!((&old.rule, &old.param, &old.hint), (&None, &None, &None));
+        let new: ErrorBody = serde_json::from_str(
+            r#"{"code":"invariant_violation","rule":"K13","param":"correction",
+                "message":"m","hint":"h","details":[{"rule":"K13","message":"m"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(new.rule.as_deref(), Some("K13"));
+        assert_eq!(new.param.as_deref(), Some("correction"));
+        assert_eq!(new.hint.as_deref(), Some("h"));
+        let back = serde_json::to_value(&old).unwrap();
+        assert_eq!(
+            back,
+            serde_json::json!({"code": "conflict", "message": "moved", "details": []})
+        );
     }
 }
