@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use normadb_types::{NormaError, TargetType};
 use serde_json::Value;
 
-use crate::build::{AssignedIds, InputTable, StagedBatch};
+use crate::build::{AssignedIds, InputTable, StagedBatch, REJECT_NEEDS_REVIEW_RULE};
 
 /// Where the items of one batch sit among its staged rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,6 +128,7 @@ fn field_of(table: InputTable, rule: &str) -> Option<&'static str> {
         (InputTable::StateChanges, "K13") => Some("correction"),
         (InputTable::StateChanges, "K5" | "K7" | "K8" | "K14") => Some("set"),
         (InputTable::StateChanges, "expect_tx") => Some("expect_tx"),
+        (InputTable::StateChanges, REJECT_NEEDS_REVIEW_RULE) => Some("set.lifecycle"),
         (InputTable::StateChanges, "expect_state_hash") => Some("expect_state_hash"),
         (InputTable::Versions | InputTable::Edges, "K5" | "K7" | "K9" | "K14") => Some("state"),
         (InputTable::Versions, "K12") => Some("evidence"),

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use normadb_types::{Identity, Lifecycle, Permission};
+use normadb_types::Identity;
 use normadb_write::commit::{
     execute_sync_bulk, execute_sync_wal, is_wal_flush_required, SyncOutcome, SyncRequest,
 };
@@ -19,7 +19,7 @@ use super::mutate::{MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS};
 use super::writes::write_ctx;
 use super::{Reply, St, StrictJson};
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{lacks_permission, DbCtx};
+use crate::extract::DbCtx;
 use crate::state::AppState;
 
 #[cold]
@@ -35,25 +35,13 @@ fn too_large(what: &str, limit: usize, param: Option<&str>) -> ApiError {
     )
 }
 
-/// Whether the sync asks for a lifecycle other than `proposed`, which
-/// needs the `review` permission.
-fn needs_review(req: &SyncRequest) -> bool {
-    req.items
-        .iter()
-        .filter_map(|i| i.state.as_ref().map(|s| s.lifecycle))
-        .chain(req.edges.iter().map(|e| e.state.lifecycle))
-        .any(|l| l != Lifecycle::Proposed)
-}
-
-/// Parses the body, merges the `Idempotency-Key` header into it and checks
-/// the permissions the request needs beyond `write`.
-fn prepare(ctx: &DbCtx, body: &StrictJson) -> ApiResult<SyncRequest> {
+/// Parses the body and merges the `Idempotency-Key` header into it. The
+/// permissions the planned batch needs beyond `write` are the planner's to
+/// check.
+fn prepare(body: &StrictJson) -> ApiResult<SyncRequest> {
     let header = header_key(body.headers())?;
     let mut req: SyncRequest = body.parse()?;
     req.idempotency_key = resolve_key(header, req.idempotency_key.take(), None)?;
-    if needs_review(&req) && !ctx.identity.has_permission(Permission::Review) {
-        return Err(lacks_permission(&ctx.identity, &[Permission::Review]));
-    }
     Ok(req)
 }
 
@@ -113,7 +101,7 @@ pub(super) async fn sync(
     if body.bytes().len() > MAX_INTERACTIVE_BYTES {
         return Err(ctx.err(too_large("bytes", MAX_INTERACTIVE_BYTES, None)));
     }
-    let req = prepare(&ctx, &body).map_err(|e| ctx.err(e))?;
+    let req = prepare(&body).map_err(|e| ctx.err(e))?;
     if req.items.len().saturating_add(req.edges.len()) > MAX_INTERACTIVE_ROWS {
         return Err(ctx.err(too_large(
             "items and edges",
@@ -140,40 +128,10 @@ pub(super) async fn sync_bulk(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = write_ctx(&st, body.headers(), &db).await?;
-    let req = prepare(&ctx, &body).map_err(|e| ctx.err(e))?;
+    let req = prepare(&body).map_err(|e| ctx.err(e))?;
     let started = Instant::now();
     let out = run_bulk(&ctx, &req, &ctx.identity)
         .await
         .map_err(|e| ctx.err(e))?;
     respond(&st, &ctx, &out, "sync_bulk", started)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn req(v: serde_json::Value) -> SyncRequest {
-        serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn review_is_needed_only_beyond_proposed() {
-        let src = json!({"uri": "https://example.org", "producer": "t", "producer_version": "1"});
-        let proposed = req(json!({"items": [
-            {"uri": "/a", "kind": "k", "source": src, "state": {"tier": "machine"}},
-            {"uri": "/b", "kind": "k"}
-        ]}));
-        assert!(!needs_review(&proposed));
-        let verified = req(json!({"items": [
-            {"uri": "/a", "kind": "k", "source": src,
-             "state": {"tier": "machine", "lifecycle": "verified"}}
-        ]}));
-        assert!(needs_review(&verified));
-        let edge = req(json!({"edges": [
-            {"kind": "k", "src_uri": "/a", "dst_uri": "/b", "source": src,
-             "state": {"tier": "machine", "lifecycle": "verified"}}
-        ]}));
-        assert!(needs_review(&edge));
-    }
 }

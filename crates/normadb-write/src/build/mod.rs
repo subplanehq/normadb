@@ -55,6 +55,7 @@ pub mod view;
 pub use crate::build::analyzers::{LexicalFieldAnalyzers, PackAnalyzers};
 pub use crate::build::builder::{
     invariant_edge_kinds, plan_batch, BatchPlan, CommitRequest, SegmentBuilder, TouchSet,
+    REJECT_NEEDS_REVIEW_RULE,
 };
 pub use crate::build::compact::{
     load_warm_snapshot, read_watermark, save_watermark, ChunkSpillStore, CompactMap,

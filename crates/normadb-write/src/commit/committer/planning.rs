@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use crate::build::{AssignedIds, CompactSnapshot, ReservationRequest, StagedBatch};
 use normadb_store::{LexicalFieldStats, Manifest, NextIds};
-use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
+use normadb_types::{
+    BatchId, CommitKind, ErrorCode, Lifecycle, NormaError, Result, SegmentId, Sha256, Tx,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
@@ -235,16 +237,22 @@ pub(crate) fn add_stats(
     }
 }
 
-/// An upper bound of the IDs a batch can consume.
+/// An upper bound of the IDs a batch can consume: a state change that
+/// sets `rejected` may add a `reject` review.
 #[must_use]
 pub fn estimate_ids(batch: &StagedBatch) -> IdCountRequest {
     let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+    let rejections = batch
+        .state_changes
+        .iter()
+        .filter(|c| c.set.lifecycle == Some(Lifecycle::Rejected))
+        .count();
     ReservationRequest {
         node_id: n(batch.nodes.len()),
         version_id: n(batch.versions.len()),
         edge_id: n(batch.edges.len()),
         mention_id: n(batch.mentions.len()),
-        review_id: n(batch.reviews.len()),
+        review_id: n(batch.reviews.len() + rejections),
         acl_set_id: n(batch.versions.len() + batch.edges.len() + batch.state_changes.len()),
         segment_id: 1,
     }

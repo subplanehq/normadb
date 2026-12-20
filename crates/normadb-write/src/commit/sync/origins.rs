@@ -34,6 +34,7 @@ impl Origin {
             (Self::MissingPolicy, Some("correction")) => Some("correction"),
             (Self::MissingPolicy, _) => None,
             (_, Some("set")) => Some("state"),
+            (_, Some("set.lifecycle")) => Some("state.lifecycle"),
             (_, Some(f @ ("state" | "correction" | "evidence"))) => Some(f),
             (_, _) => None,
         };

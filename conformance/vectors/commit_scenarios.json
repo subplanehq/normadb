@@ -429,6 +429,19 @@
       "outcome": "rejected",
       "rule": "K7"
     },
+    "review.reject_needs_review": {
+      "code": "forbidden",
+      "outcome": "rejected",
+      "rule": "reject_needs_review"
+    },
+    "review.reject_records_a_review": {
+      "effect": "a reject review by the rejecting principal is recorded at the commit",
+      "outcome": "accepted"
+    },
+    "review.withdraw_own_proposal": {
+      "effect": "the creator withdraws with write and no review is recorded",
+      "outcome": "accepted"
+    },
     "rollback.creator_with_later_changes_conflicts": {
       "code": "conflict",
       "outcome": "rejected",
@@ -483,6 +496,6 @@
       "outcome": "accepted"
     }
   },
-  "rejected": 51,
-  "scenarios": 113
+  "rejected": 52,
+  "scenarios": 116
 }
