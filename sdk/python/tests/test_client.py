@@ -171,6 +171,7 @@ class ReadEndpoints(ServerTestCase):
             "attrs": {"population": "100"},
             "facets": {"regulator": "fda"},
             "created_by": "alice",
+            "created_tx": BIG_ID,
             "reviews": [
                 {
                     "review_id": BIG_ID,
@@ -191,16 +192,19 @@ class ReadEndpoints(ServerTestCase):
             include_facets=True,
             include_reviews=True,
             include_created_by=True,
+            include_created_tx=True,
         )
         sent = self.last().json
         self.assertIs(sent["include_attrs"], True)
         self.assertIs(sent["include_facets"], True)
         self.assertIs(sent["include_reviews"], True)
         self.assertIs(sent["include_created_by"], True)
+        self.assertIs(sent["include_created_tx"], True)
         lv = res.results[0].versions[0]
         self.assertEqual(lv.attrs, {"population": "100"})
         self.assertEqual(lv.facets, {"regulator": "fda"})
         self.assertEqual(lv.created_by, "alice")
+        self.assertEqual(lv.created_tx, BIG_ID)
         assert lv.reviews is not None
         self.assertEqual(len(lv.reviews), 1)
         self.assertEqual((lv.reviews[0].review_id, lv.reviews[0].principal, lv.reviews[0].verdict), (BIG_ID, "bob", "approve"))
@@ -208,7 +212,7 @@ class ReadEndpoints(ServerTestCase):
 
         self.db.lookup(["/u"])
         default = self.last().json
-        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by", "include_created_tx"):
             self.assertNotIn(key, default)
         plain = dict(v)
         for key in detail:
@@ -218,6 +222,7 @@ class ReadEndpoints(ServerTestCase):
         self.assertIsNone(plain_v.attrs)
         self.assertIsNone(plain_v.facets)
         self.assertIsNone(plain_v.created_by)
+        self.assertIsNone(plain_v.created_tx)
         self.assertIsNone(plain_v.reviews)
 
         pack = evidence_pack()
@@ -229,14 +234,16 @@ class ReadEndpoints(ServerTestCase):
             include_facets=True,
             include_reviews=True,
             include_created_by=True,
+            include_created_tx=True,
         )
         qsent = self.last().json
-        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by", "include_created_tx"):
             self.assertIs(qsent[key], True)
         qv = out.items[0].version
         self.assertEqual((qv.attrs, qv.facets, qv.created_by), ({"population": "100"}, {"regulator": "fda"}, "alice"))
         assert qv.reviews is not None
         self.assertEqual(qv.reviews[0].review_id, BIG_ID)
+        self.assertEqual(qv.created_tx, BIG_ID)
         self.assertNotIn("include_attrs", normadb.build_query_request("x"))
 
         page = {
@@ -269,19 +276,23 @@ class ReadEndpoints(ServerTestCase):
             include_facets=True,
             include_reviews=True,
             include_created_by=True,
+            include_created_tx=True,
         )
         ssent = self.last().json
-        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by", "include_created_tx"):
             self.assertIs(ssent[key], True)
         sv = scanned.rows[0].version
         self.assertEqual((sv.attrs, sv.facets, sv.created_by), ({"population": "100"}, {"regulator": "fda"}, "alice"))
         assert sv.reviews is not None
         self.assertEqual(sv.reviews[0].principal, "bob")
+        self.assertEqual(sv.created_tx, BIG_ID)
         self.db.scan()
-        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by"):
+        for key in ("include_attrs", "include_facets", "include_reviews", "include_created_by", "include_created_tx"):
             self.assertNotIn(key, self.last().json)
         with self.assertRaises(NormaValidationError):
             self.db.scan(target="edges", include_attrs=True)
+        with self.assertRaises(NormaValidationError):
+            self.db.scan(target="edges", include_created_tx=True)
 
     def test_lookup_requires_target(self) -> None:
         with self.assertRaises(NormaValidationError):
@@ -308,6 +319,8 @@ class ReadEndpoints(ServerTestCase):
             "far": node("/us/ny/ca/1", 9),
             "state": {"valid_from": None, "valid_to": None, "lifecycle": "verified", "tier": "counsel", "flags": []},
             "evidence": {"version_id": 5, "byte_start": 1, "byte_len": 2},
+            "created_tx": BIG_ID,
+            "source": {"uri": "https://example.org/e", "producer": "p"},
         }
         self.server.route(
             "POST", "/v1/db/ny-law/traverse", {"context": context(), "node": node(), "entries": [entry], "next_cursor": "c2"}
@@ -327,7 +340,13 @@ class ReadEndpoints(ServerTestCase):
         self.assertEqual(res.entries[0].edge_id, BIG_ID)
         self.assertEqual(res.entries[0].far.uri, "/us/ny/ca/1")
         self.assertEqual(res.entries[0].state.tier, "counsel")
+        self.assertEqual(res.entries[0].created_tx, BIG_ID)
+        source = res.entries[0].source
+        assert source is not None
+        self.assertEqual((source.uri, source.producer), ("https://example.org/e", "p"))
         self.assertEqual(res.next_cursor, "c2")
+        self.db.traverse("/us/ny/lab/s201", "in", include_source=True)
+        self.assertIs(self.last().json["include_source"], True)
         with self.assertRaises(NormaValidationError):
             self.db.traverse("/x", "sideways")
 

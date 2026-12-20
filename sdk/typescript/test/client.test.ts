@@ -254,7 +254,7 @@ describe("DatabaseClient reads", () => {
 
   test("traverse and traverseAll follow cursors", async () => {
     const entry = (id: string) =>
-      `{"edge_id": ${id}, "kind": "interprets", "severity": 0, "far": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "state": {"valid_from": null, "valid_to": null, "asserted_at": "2024-09-01", "end_asserted_at": null, "lifecycle": "verified", "tier": null, "flags": []}, "evidence": {"version_id": 9007199254740993, "byte_start": 1, "byte_len": 2}, "attrs": {"note": "ratio"}}`;
+      `{"edge_id": ${id}, "kind": "interprets", "severity": 0, "far": {"uri": "/x", "node_id": 1, "kind": "k", "scope": "s", "authority": 1, "redirected_from": []}, "state": {"valid_from": null, "valid_to": null, "asserted_at": "2024-09-01", "end_asserted_at": null, "lifecycle": "verified", "tier": null, "flags": []}, "evidence": {"version_id": 9007199254740993, "byte_start": 1, "byte_len": 2}, "created_tx": 9007199254740993, "attrs": {"note": "ratio"}, "source": {"uri": "https://example.org/e", "producer": "p"}}`;
     srv.on("POST /v1/db/ny-law/traverse", (r) => {
       const cursor = JSON.parse(r.body).cursor;
       return cursor === "c2"
@@ -266,10 +266,16 @@ describe("DatabaseClient reads", () => {
     assert.equal(page.entries[0]!.edge_id, 18446744073709551615n);
     assert.equal(page.entries[0]!.evidence!.version_id, BIG);
     assert.equal(page.entries[0]!.attrs!["note"], "ratio");
+    assert.equal(page.entries[0]!.created_tx, BIG);
+    assert.equal(page.entries[0]!.source!.uri, "https://example.org/e");
     assert.equal(page.next_cursor, "c2");
     assert.deepEqual([page.entries[0]!.state.asserted_at, page.entries[0]!.state.end_asserted_at], ["2024-09-01", null]);
     await db.traverse({ node: "/us/ny/lab/s201", direction: "in", include_attrs: true });
     assert.equal(JSON.parse(srv.last().body).include_attrs, true);
+    await db.traverse({ node: "/us/ny/lab/s201", direction: "in", include_source: true });
+    assert.equal(JSON.parse(srv.last().body).include_source, true);
+    await db.traverse({ node: "/us/ny/lab/s201", direction: "in" });
+    assert.equal("include_source" in JSON.parse(srv.last().body), false);
     const all = [];
     for await (const e of db.traverseAll({ node: "/us/ny/lab/s201", direction: "in" })) all.push(e.edge_id);
     assert.deepEqual(all, [18446744073709551615n, 2n, 3n]);
@@ -335,6 +341,8 @@ describe("DatabaseClient reads", () => {
     assert.deepEqual([e.edge_id, e.dst_node, e.dst_mention, e.created_tx], [BIG, null, BIG, BIG]);
     assert.equal(e.target_span!.version_id, BIG);
     assert.equal(e.state.lifecycle, "proposed");
+    await db.scan({ target: "edges", filter: { src_uris: ["/a", "/b"], dst_uris: ["/c"] } });
+    assert.equal(srv.last().body, `{"target":"edges","filter":{"src_uris":["/a","/b"],"dst_uris":["/c"]}}`);
     const edges = [];
     for await (const r of db.scanAllEdges({ page: { limit: 1 } })) edges.push(r.edge.edge_id);
     assert.deepEqual(edges, [BIG, BIG]);
@@ -351,14 +359,14 @@ describe("DatabaseClient reads", () => {
   });
 
   test("version projections on query, lookup and scan", async () => {
-    const details = `"attrs": {"population": "100"}, "facets": {"regulator": "fda"}, "created_by": "alice", "reviews": [{"review_id": 9007199254740993, "principal": "bob", "principal_class": "human", "verdict": "approve", "tier": "reviewed", "note": "checked", "tx": 9007199254740993}]`;
+    const details = `"attrs": {"population": "100"}, "facets": {"regulator": "fda"}, "created_by": "alice", "created_tx": 9007199254740993, "reviews": [{"review_id": 9007199254740993, "principal": "bob", "principal_class": "human", "verdict": "approve", "tier": "reviewed", "note": "checked", "tx": 9007199254740993}]`;
     const projected = PACK_JSON.replace(
       `"text_sha256": "ee", "source": {"uri": "gazette", "locator": "p. 14", "producer": "x", "retrieved_at": 1733961600000001}}`,
       `"text_sha256": "ee", "source": {"uri": "gazette", "locator": "p. 14", "producer": "x", "retrieved_at": 1733961600000001}, ${details}}`,
     );
     srv.on("POST /v1/db/ny-law/query", { body: projected });
     const db = client.database("ny-law");
-    const flags = { include_attrs: true, include_facets: true, include_reviews: true, include_created_by: true };
+    const flags = { include_attrs: true, include_facets: true, include_reviews: true, include_created_by: true, include_created_tx: true };
     const pack = await db.query({ query: { text: "wages" }, ...flags });
     const qbody = JSON.parse(srv.last().body);
     for (const key of Object.keys(flags)) assert.equal(qbody[key], true);
@@ -366,6 +374,7 @@ describe("DatabaseClient reads", () => {
     assert.deepEqual(qv.attrs, { population: "100" });
     assert.deepEqual(qv.facets, { regulator: "fda" });
     assert.equal(qv.created_by, "alice");
+    assert.equal(qv.created_tx, BIG);
     assert.equal(qv.reviews![0]!.review_id, BIG);
     assert.equal(qv.reviews![0]!.tx, BIG);
     assert.equal(qv.reviews![0]!.tier, "reviewed");
@@ -384,6 +393,7 @@ describe("DatabaseClient reads", () => {
     assert.deepEqual(lv.attrs, { population: "100" });
     assert.deepEqual(lv.facets, { regulator: "fda" });
     assert.equal(lv.created_by, "alice");
+    assert.equal(lv.created_tx, BIG);
     assert.equal(lv.reviews![0]!.verdict, "approve");
     await db.lookup({ uris: ["/u"] });
     const ldefault = JSON.parse(srv.last().body);
@@ -400,6 +410,7 @@ describe("DatabaseClient reads", () => {
     assert.deepEqual(sv.attrs, { population: "100" });
     assert.deepEqual(sv.facets, { regulator: "fda" });
     assert.equal(sv.created_by, "alice");
+    assert.equal(sv.created_tx, BIG);
     assert.equal(sv.reviews![0]!.principal, "bob");
     await db.scan({});
     const sdefault = JSON.parse(srv.last().body);

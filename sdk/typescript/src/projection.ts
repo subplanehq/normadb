@@ -15,6 +15,8 @@ export interface VersionProjection {
   include_reviews?: boolean;
   /** Return each version's committing principal (or `source.producer` for pre-format-3 rows). */
   include_created_by?: boolean;
+  /** Return each version's `created_tx`, the commit that created it. */
+  include_created_tx?: boolean;
 }
 
 /** One canonical `reviews` row of a version. */
@@ -36,6 +38,8 @@ export interface VersionDetails {
   facets?: Record<string, string>;
   /** Present with `include_created_by`. */
   created_by?: string;
+  /** Present with `include_created_tx`. */
+  created_tx?: Tx;
   /** Present with `include_reviews`. */
   reviews?: VersionReview[];
 }

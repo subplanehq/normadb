@@ -869,7 +869,9 @@ class TraverseEntry:
     far: Node = field(default_factory=Node)
     state: EdgeState = field(default_factory=EdgeState)
     evidence: Optional[Span] = None
+    created_tx: int = 0
     attrs: Optional[dict[str, str]] = None
+    source: Optional[Source] = None
 
     @classmethod
     def from_dict(cls, d: JsonDict) -> "TraverseEntry":
@@ -880,7 +882,9 @@ class TraverseEntry:
             far=Node.from_dict(_d(d.get("far"))),
             state=EdgeState.from_dict(_d(d.get("state"))),
             evidence=_opt(Span, d.get("evidence")),
+            created_tx=d.get("created_tx", 0),
             attrs=_str_map(d["attrs"]) if "attrs" in d else None,
+            source=_opt(Source, d.get("source")),
         )
 
 
