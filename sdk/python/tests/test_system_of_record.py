@@ -218,7 +218,7 @@ class InteractiveMutations(ServerTestCase):
 
     def test_state_patches_check_k13_and_shape_locally(self) -> None:
         with self.assertRaises(InvariantViolationError) as cm:
-            self.db.update_version_state(BIG_ID, valid_to="2030-01-01")
+            self.db.update_version_state(BIG_ID, valid_to="2030-01-01", correction="")
         self.assertEqual((cm.exception.code, cm.exception.rule), ("invariant_violation", "K13"))
         with self.assertRaises(InvariantViolationError):
             self.db.update_edge_state(5, valid_to="2030-01-01", correction="  ")

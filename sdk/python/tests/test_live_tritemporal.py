@@ -385,9 +385,9 @@ class LiveTritemporalTests(unittest.TestCase):
                 cs.state_change(("edge", e_open), end_asserted_at="2024-10-01")
                 bad.add_changeset(cs)
         self.assertIn("K13", str(ctx.exception))
-        with self.assertRaises(InvariantViolationError) as local:
+        with self.assertRaises(InvariantViolationError) as server:
             db.update_edge_state(e_open, valid_to="2026-01-01")
-        self.assertEqual((local.exception.status, local.exception.rule), (None, "K13"))
+        self.assertEqual((server.exception.status, server.exception.rule), (422, "K13"))
         with db.batch(producer="label-extractor") as b:
             cs = b.changeset()
             cs.state_change(("edge", e_open), end_asserted_at="2024-10-01",

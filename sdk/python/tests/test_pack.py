@@ -15,8 +15,7 @@ from normadb import AuditRecord, EvidencePack
 
 def _pack() -> dict[str, Any]:
     d = evidence_pack()
-    d["context"]["as_of"] = None
-    d["context"]["tx"] = 0
+    d["context"]["tx"] = 7
     item = d["items"][0]
     item["passages"] = [
         {"seq": 0, "span": {"byte_start": 0, "byte_len": 10}, "text": "line one\nline two", "truncated": True},
@@ -29,13 +28,16 @@ def _pack() -> dict[str, Any]:
     second.update(rank=2, verification_required=False, restricted_context_omitted=False, treatment=[], passages=[])
     second["version"].update(valid_from=None, effective_from=None, tier=None, valid_to="2030-01-01",
                              effective_to="2025-01-01")
-    second["version"]["source"] = {"uri": "https://other.example"}
+    second["version"]["source"] = {"uri": "https://other.example", "producer": "statute-extractor"}
     d["items"].append(second)
     d["omitted"] = {
-        "items": [{"rank": 3, "uri": "/x", "node_id": 1, "version_id": 2}],
+        "items": [{"rank": 3, "uri": "/x", "node_id": 1, "version_id": 2,
+                   "scores": {"final": 1000, "base": 1000, "rrf": 900, "channels": {"lexical": {"rank": 3, "score": 1000}}}}],
         "closure": [
-            {"rank": 1, "rule": "definitions", "required": True, "uri": "/us/ny/lab/s190", "reason": "budget"},
-            {"rank": 1, "rule": "see_also", "required": False, "uri": "/y", "reason": "budget"},
+            {"rank": 1, "rule": "definitions", "required": True, "uri": "/us/ny/lab/s190", "node_id": 10,
+             "version_id": 20, "reason": "budget"},
+            {"rank": 1, "rule": "see_also", "required": False, "uri": "/y", "node_id": 11, "version_id": 21,
+             "reason": "budget"},
         ],
         "undated_versions": 4,
     }
@@ -43,7 +45,7 @@ def _pack() -> dict[str, Any]:
 
 
 EXPECTED = "\n".join([
-    "NormaDB evidence | tx 0 | as_of now | assertion_cutoff none | pack legal@1.0.0",
+    "NormaDB evidence | tx 7 | as_of 2024-03-01 | assertion_cutoff none | pack legal@1.0.0",
     "",
     "[1] /us/ny/lab/s201 | version 9007199254753337 | en | valid 2019-01-01..open | effective 2019-01-01..open"
     " | tier counsel | verified",

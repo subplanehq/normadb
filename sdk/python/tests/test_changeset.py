@@ -93,12 +93,13 @@ class ValidationTests(unittest.TestCase):
         self.assertRule("K13", "state_changes[0].correction",
                         lambda: cs.state_change(("version", 1), valid_to="2030-01-01", correction=" "))
         self.assertRule("K13", "state_changes[0].correction",
-                        lambda: cs.state_change(("version", 1), valid_to="2030-01-01"))
+                        lambda: cs.state_change(("version", 1), valid_to="2030-01-01", correction=""))
+        cs.state_change(("version", 1), valid_to="2030-01-01")
         cs.state_change(("version", 1), valid_to="2030-01-01", correction="Amended by 2025 session law")
         cs.state_change(("version", 1), valid_to=None)
         cs.state_change(("edge", 2), valid_to="2030-01-01", end_asserted_at="2030-02-01")
         cs.state_change(("version", 1), lifecycle="verified")
-        self.assertEqual(len(cs.rows("state_changes")), 4)
+        self.assertEqual(len(cs.rows("state_changes")), 5)
 
     def test_k14_edge_end_bounds(self) -> None:
         cs = _cs()
@@ -242,7 +243,7 @@ class OutcomeTests(ServerTestCase):
 
     def test_update_state_k13_is_local(self) -> None:
         with self.assertRaises(InvariantViolationError) as cm:
-            self.db.update_version_state(1, valid_to="2030-01-01")
+            self.db.update_version_state(1, valid_to="2030-01-01", correction="  ")
         self.assertEqual((cm.exception.rule, cm.exception.status), ("K13", None))
         with self.assertRaises(InvariantViolationError):
             self.db.update_edge_state(1, valid_to="2030-01-01", correction="")

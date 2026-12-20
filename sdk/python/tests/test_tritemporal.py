@@ -528,7 +528,7 @@ class TritemporalWrites(BatchServer):
             cs.state_change(("version", 5), asserted_at="2024-01-01", correction="")
         self.assertEqual(cm.exception.rule, "K13")
         with self.assertRaises(InvariantViolationError) as cm:
-            cs.state_change(("version", 5), valid_to="2025-01-01")
+            cs.state_change(("version", 5), valid_to="2025-01-01", correction=" ")
         self.assertEqual((cm.exception.rule, cm.exception.param), ("K13", "state_changes[0].correction"))
         with self.assertRaisesRegex(InvalidRequestError, "asserted_at"):
             cs.state_change(("version", 5), asserted_at="01/02/2024")

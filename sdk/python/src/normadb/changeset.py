@@ -91,17 +91,13 @@ class _Refs:
             self.next[table] += 1
 
 
-def check_correction(correction: Optional[str], param: str, set_: Optional[Mapping[str, Any]] = None) -> None:
-    """K13: a correction note, when given, is a non-empty string, and a patch
-    moving ``valid_to`` to a date needs one (closing an open edge with
-    ``valid_to`` and ``end_asserted_at`` together is exempt)."""
+def check_correction(correction: Optional[str], param: str) -> None:
+    """K13: a correction note, when given, is a string that is not blank.
+    Whether a change needs a note depends on the item's previous dates, which
+    only the server knows, so that part of K13 is left to the server."""
     hint = "explain why the dates change, e.g. correction='Amended by 2025 session law'"
     if correction is not None and (not isinstance(correction, str) or not correction.strip()):
         raise violation("K13", f"{param} must be a non-empty note, got {correction!r}", param=param, hint=hint)
-    if correction is None and set_ is not None and set_.get("valid_to") is not None \
-            and set_.get("end_asserted_at") is None:
-        raise violation("K13", "changing valid_to to a date requires a non-empty correction note", param=param,
-                        hint=hint)
 
 
 def _acl(v: Optional[Mapping[str, Any]], param: str) -> Optional[dict[str, Any]]:
@@ -510,7 +506,7 @@ class ChangeSet:
                              end_asserted_at=end_asserted_at, lifecycle=lifecycle, tier=tier, acl=acl,
                              flags_set=flags_set, flags_clear=flags_clear),
         }
-        check_correction(correction, f"{param}.correction", row["set"])
+        check_correction(correction, f"{param}.correction")
         for key, v in (("expect_tx", expect_tx), ("correction", correction), ("state_note", state_note),
                        ("expect_state_hash", expect_state_hash)):
             if v is not None:

@@ -221,7 +221,7 @@ impl<M: ResponseMode> ReadView<M> {
 
     /// `POST /query` with a query vector for `space` and no text.
     pub fn query_vector(&self, space: impl Into<String>, vector: Vec<f32>) -> Query<'_, M> {
-        Query::new(self, None).vector(space, vector)
+        Query::new(self, None).vector_in(space, vector)
     }
 
     /// The node `uri` with its versions, or `None` when it does not exist.

@@ -177,6 +177,7 @@ describe("state writes", () => {
     assert.deepEqual(sent(), { set: { lifecycle: "verified", flags_set: ["x"] } });
     assert.equal(keyOf(), "p1");
     await assert.rejects(() => db.update_version_state(BIG, { valid_to: "2030-01-01", correction: "" }), (e: unknown) => e instanceof NormaError && e.param === "correction");
+    await assert.rejects(() => db.update_version_state(BIG, { valid_to: "2030-01-01", correction: "  " }), (e: unknown) => e instanceof NormaError && e.rule === "K13");
   });
 
   test("update_edge_state, retractions; conflicts propagate", async () => {

@@ -117,8 +117,13 @@ impl<'a, M: ResponseMode> Query<'a, M> {
         self
     }
 
+    /// Adds a query vector in the `default` space.
+    pub fn vector(self, vector: Vec<f32>) -> Self {
+        self.vector_in("default", vector)
+    }
+
     /// Adds a query vector for `space`.
-    pub fn vector(mut self, space: impl Into<String>, vector: Vec<f32>) -> Self {
+    pub fn vector_in(mut self, space: impl Into<String>, vector: Vec<f32>) -> Self {
         self.req.query.vectors.insert(space.into(), vector);
         self
     }

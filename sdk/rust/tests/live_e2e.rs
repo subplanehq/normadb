@@ -279,7 +279,7 @@ async fn approve_all(s: &Normad, db: &str, ids: &[u64]) {
 
 fn tri_query<'a>(view: &'a ReadView, vec: &[f32], nodes: &[&str]) -> Query<'a> {
     view.query("notice of termination")
-        .vector("default", vec.to_vec())
+        .vector(vec.to_vec())
         .nodes(nodes.iter().copied())
 }
 
@@ -1075,7 +1075,7 @@ async fn legal_admin_and_errors() {
     let q_vec = blend(&vec_main, &unit_vector(7, dim), 0.2);
     let q = || {
         view.query("written wage statement")
-            .vector("default", q_vec.clone())
+            .vector(q_vec.clone())
             .nodes([s1])
     };
     let ex = q().explain(true).await.unwrap();

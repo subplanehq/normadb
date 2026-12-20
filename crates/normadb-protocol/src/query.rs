@@ -201,7 +201,7 @@ pub struct QueryResult {
 }
 
 /// What a client stores to prove later what the database returned
-/// (spec 06 §9). Replay it with `DatabaseClient::replay_audit`.
+/// (spec 06 §9). Replay it with `POST /replay` (`replay` in the SDKs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditRecord {
     /// The request, with `tx` and `as_of` pinned to the resolved values.

@@ -140,9 +140,8 @@ safe by type to hand to an agent tool.
   unchanged:
   - K4: spans into versions of the set are inside the UTF-8 text and on
     character boundaries;
-  - K13: a correction note is non-empty, and a state change moving
-    `valid_to` to a date needs one (closing an open edge with `valid_to` and
-    `end_asserted_at` together is exempt);
+  - K13: a correction note, when given, is not blank (whether a change needs
+    one depends on the item's earlier dates, so the server checks that);
   - K14: `end_asserted_at` needs a finite `valid_to` and is not before
     `asserted_at`;
   - K15: a void version has empty text, no evidence and no passages.

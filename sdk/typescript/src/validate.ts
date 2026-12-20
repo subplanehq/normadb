@@ -232,7 +232,7 @@ function check_other(c: Checker, t: Tables): void {
     if (is_row(r["set"]) && r["set"]["end_asserted_at"] !== undefined && (r["target"] as Row | undefined)?.["type"] !== "edge") {
       c.add(`${p}.set.end_asserted_at`, "end_asserted_at is for edges only", "K14");
     }
-    if (r["correction"] !== undefined && !non_empty(r["correction"])) c.add(`${p}.correction`, "correction must be a non-empty string", "K13");
+    if (r["correction"] !== undefined && !(typeof r["correction"] === "string" && r["correction"].trim() !== "")) c.add(`${p}.correction`, "correction must be a non-empty string", "K13");
   });
   rows(t, "erasures").forEach((r, i) => {
     const err = target_error(r["target"], false);

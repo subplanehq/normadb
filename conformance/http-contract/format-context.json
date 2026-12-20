@@ -4,14 +4,14 @@
     "normadb": "0.1",
     "context": {
       "db_id": "6f1c0000-0000-4000-8000-000000000000",
-      "tx": 0,
+      "tx": 7,
       "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "pack": {
         "id": "legal",
         "version": "1.0.0",
         "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
-      "as_of": null,
+      "as_of": "2024-03-01",
       "assertion_cutoff": null,
       "lifecycle": [
         "verified"
@@ -51,7 +51,8 @@
           "text_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "source": {
             "uri": "https://gazette.example/201",
-            "locator": "p. 14"
+            "locator": "p. 14",
+            "producer": "statute-extractor"
           }
         },
         "passages": [
@@ -156,7 +157,8 @@
           "flags": [],
           "text_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "source": {
-            "uri": "https://other.example"
+            "uri": "https://other.example",
+            "producer": "statute-extractor"
           }
         },
         "passages": [],
@@ -220,7 +222,8 @@
           "text_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "source": {
             "uri": "https://gazette.example/201",
-            "locator": "p. 14"
+            "locator": "p. 14",
+            "producer": "statute-extractor"
           }
         },
         "excerpt": {
@@ -244,7 +247,18 @@
           "rank": 3,
           "uri": "/x",
           "node_id": 1,
-          "version_id": 2
+          "version_id": 2,
+          "scores": {
+            "final": 1000,
+            "base": 1000,
+            "rrf": 900,
+            "channels": {
+              "lexical": {
+                "rank": 3,
+                "score": 1000
+              }
+            }
+          }
         }
       ],
       "closure": [
@@ -253,14 +267,18 @@
           "rule": "definitions",
           "required": true,
           "uri": "/us/ny/lab/s190",
-          "reason": "budget"
+          "reason": "budget",
+          "node_id": 10,
+          "version_id": 20
         },
         {
           "rank": 1,
           "rule": "see_also",
           "required": false,
           "uri": "/y",
-          "reason": "budget"
+          "reason": "budget",
+          "node_id": 11,
+          "version_id": 21
         }
       ],
       "undated_versions": 4
@@ -272,7 +290,7 @@
     "result_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
   },
   "expected": [
-    "NormaDB evidence | tx 0 | as_of now | assertion_cutoff none | pack legal@1.0.0",
+    "NormaDB evidence | tx 7 | as_of 2024-03-01 | assertion_cutoff none | pack legal@1.0.0",
     "",
     "[1] /us/ny/lab/s201 | version 9007199254753337 | en | valid 2019-01-01..open | effective 2019-01-01..open | tier counsel | verified",
     "source: https://gazette.example/201 (p. 14)",

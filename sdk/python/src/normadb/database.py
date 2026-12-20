@@ -207,7 +207,7 @@ class Database(ReadView[M]):
     def _patch(self, table: str, item_id: int, set_: dict[str, Any], correction: Optional[str],
                state_note: Optional[str], expect_tx: Optional[int], expect_state_hash: Optional[str],
                expected_head_tx: Optional[int], key: Optional[str]) -> Op[MutationOutcome]:
-        check_correction(correction, "correction", set_)
+        check_correction(correction, "correction")
         body = _put({"set": set_}, correction=correction, state_note=state_note, expect_tx=expect_tx,
                     expect_state_hash=expect_state_hash, expected_head_tx=expected_head_tx)
         resp = yield from fetch(write("PATCH", self._path(table, item_id, "state"), body, key))

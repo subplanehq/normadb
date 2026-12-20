@@ -179,7 +179,7 @@ export class Database extends ReadView {
 
   private async patch_state(kind: "versions" | "edges", id: IdInput, upd: EdgeStateUpdate): Promise<MutationOutcome> {
     const [call, { idempotency_key, ...rest }] = split_call(upd);
-    if (rest.correction !== undefined && (typeof rest.correction !== "string" || rest.correction === "")) {
+    if (rest.correction !== undefined && (typeof rest.correction !== "string" || rest.correction.trim() === "")) {
       throw local_error([{ rule: "K13", param: "correction", message: "correction must be a non-empty string" }]);
     }
     const body = { set: present(rest, SET_KEYS), ...present(rest, PRECONDITION_KEYS) };

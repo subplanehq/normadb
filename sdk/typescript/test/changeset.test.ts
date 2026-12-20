@@ -134,7 +134,11 @@ describe("ChangeSet", () => {
     assert.deepEqual([e.code, e.rule, e.param], ["invariant_violation", "K13", "state_changes[0].correction"]);
     const ok = new ChangeSet({ producer: "p" });
     ok.add("state_changes", { target: { type: "version", id: 1 }, set: { valid_to: "2024-01-01" }, correction: "typo" });
+    ok.add("state_changes", { target: { type: "version", id: 2 }, set: { valid_to: "2024-01-01" } });
     ok.validate();
+    const blank = new ChangeSet({ producer: "p" });
+    blank.add("state_changes", { target: { type: "version", id: 1 }, set: {}, correction: " \t" });
+    assert.equal(violation(blank).rule, "K13", "a blank note is no note, as on the server");
   });
 
   test("K14: edge end bounds", () => {

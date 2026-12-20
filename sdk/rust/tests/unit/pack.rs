@@ -130,3 +130,17 @@ fn inspection_helpers() {
     assert_eq!(quiet.request().query.text.as_deref(), Some("notice"));
     assert_eq!(quiet.into_inner().result_sha256, "res");
 }
+
+#[test]
+fn format_context_matches_the_shared_golden() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/http-contract/format-context.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let expected: Vec<&str> = fixture["expected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert_eq!(pack(fixture["pack"].clone()).format_context(), expected.join("\n"));
+}

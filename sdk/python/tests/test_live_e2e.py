@@ -752,7 +752,7 @@ class LiveNormadTests(unittest.TestCase):
         self.assertGreater(cv.tx, resolved.tx)
 
         with self.assertRaises(InvariantViolationError) as k13:
-            db.update_version_state(v1, valid_to="2030-01-01", expect_state_hash=h1)
+            db.update_version_state(v1, valid_to="2030-01-01", correction="  ", expect_state_hash=h1)
         self.assertEqual((k13.exception.status, k13.exception.rule), (None, "K13"))
         patched = db.update_version_state(v1, valid_to="2030-01-01", correction="sunset clause enacted",
                                           expect_state_hash=h1)

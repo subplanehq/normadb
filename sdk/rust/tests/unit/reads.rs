@@ -62,7 +62,7 @@ async fn query_builders_cover_vectors_closure_and_budget() {
     let m = Mock::start(|_| ok(pack_json())).await;
     let db = m.client().database("d");
     db.query("x")
-        .vector("dense", vec![0.5])
+        .vector_in("dense", vec![0.5])
         .lang("en")
         .scope("us/ny")
         .kinds(["statute_section"])
@@ -79,6 +79,7 @@ async fn query_builders_cover_vectors_closure_and_budget() {
         .max_bytes(2048)
         .await
         .unwrap();
+    db.query("y").vector(vec![0.25]).await.unwrap();
     let seen = m.seen();
     let first = seen[0].json();
     assert_eq!(first["query"]["text"], "x");
@@ -94,6 +95,12 @@ async fn query_builders_cover_vectors_closure_and_budget() {
     assert!(second["query"].get("text").is_none());
     assert_eq!(second["closure"], Value::Null, "no_closure sends null");
     assert_eq!(second["budget"]["max_bytes"], 2048);
+    let third = seen[2].json();
+    assert_eq!(
+        third["query"]["vectors"],
+        json!({"default": [0.25]}),
+        "vector() is the default space"
+    );
 }
 
 #[tokio::test]
