@@ -47,6 +47,9 @@ const TOKENS: Record<string, [token: string, principal: string, perms: string[]]
   bob: ["bob-token", "bob", ["read", "review"]],
   carol: ["carol-token", "carol", ["read", "review"]],
   reader: ["reader-token", "reader", ["read"]],
+  wanda: ["wanda-token", "wanda", ["read", "write"]],
+  walt: ["walt-token", "walt", ["read", "write"]],
+  rex: ["rex-token", "rex", ["read", "write", "review"]],
 };
 const ANY_LIFE = ["proposed", "verified"] as const;
 const AS_OF = "2024-03-01";
@@ -860,6 +863,30 @@ describe("live normad", () => {
     assert.equal(typeof raw.tx, "bigint");
   });
 
+  liveTest("only the creator withdraws a proposal; a reviewer's rejection records a review", async () => {
+    await server.client("admin").create_database({ name: "withdrawals", pack_toml: LEGAL_PACK });
+    const [wanda, walt, rex] = (["wanda", "walt", "rex"] as const).map((w) => server.client(w).database("withdrawals"));
+    const propose = async (uri: string) => {
+      const cs = new ChangeSet({ producer: "drafting-desk" });
+      cs.node(uri, { kind: "guidance", scope: "us/ny" });
+      const v = cs.version(uri, { text: "Employers shall post the notice.", source: { uri: `https://example.org${uri}`, producer: "drafting-desk" },
+        tier: "machine", valid_from: "2020-01-01" });
+      return (await wanda!.mutate(cs)).version(v).id;
+    };
+    const reviewsOf = async (uri: string) => {
+      const got = await rex!.get(uri, { as_of: "2024-06-01", lifecycle: ["rejected"], include_reviews: true });
+      return got!.versions[0]!.reviews!.map((r) => [r.principal, r.verdict, r.tx]);
+    };
+    const a = await propose("/g/a");
+    const refused = await rejects(walt!.withdraw_version(a, { note: "not mine" }), 403, "forbidden");
+    assert.deepEqual([refused.rule, refused.param], ["reject_needs_review", "set.lifecycle"]);
+    await wanda!.withdraw_version(a, { note: "superseded draft" });
+    assert.deepEqual(await reviewsOf("/g/a"), []);
+    const b = await propose("/g/b");
+    const out = await rex!.withdraw_version(b);
+    assert.deepEqual(await reviewsOf("/g/b"), [["rex", "reject", out.tx]]);
+  });
+
   liveTest("system of record: interactive writes, drafts, sync, lifecycle", async () => {
     const admin = server.client("admin");
     const created = await admin.create_database({ name: "sor", pack_toml: LEGAL_PACK, start_committer: true });
@@ -936,7 +963,7 @@ describe("live normad", () => {
     const edgeOk = await bob.review({ type: "edge", id: e1 }, { verdict: "approve", apply: true, idempotency_key: "sor-edge-bob" });
     assert.equal(edgeOk.targets[0]!.verified, true, jsonText(edgeOk));
 
-    const retracted = await db.retract_version(v1, { note: "withdrawn" });
+    const retracted = await db.retract_version(v1, { note: "repealed" });
     assert.ok(retracted.tx > done.tx);
     await db.retract_edge(e1, { idempotency_key: "sor-re" });
     const gone = await db.get(s1, { as_of: "2024-06-01", lifecycle: ["retracted"] });

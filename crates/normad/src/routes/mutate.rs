@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use normadb_types::{Identity, Lifecycle, Permission, Sha256, Source, TargetType, Tx};
+use normadb_types::{Identity, Lifecycle, Sha256, Source, TargetType, Tx};
 use normadb_write::build::{
     BatchMetadata, InputEdge, InputErasure, InputMention, InputNode, InputPassage, InputRedirect,
     InputResolution, InputReview, InputSpan, InputState, InputStateChange, InputStatePatchSet,
@@ -23,7 +23,7 @@ use super::locate::Locator;
 use super::writes::write_ctx;
 use super::{sha_hex, Reply, St, StrictJson};
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{lacks_permission, DbCtx};
+use crate::extract::DbCtx;
 use crate::state::AppState;
 
 /// Largest interactive request body, in bytes; larger writes go through
@@ -174,10 +174,6 @@ fn version_ref(i: usize, v: &MutateVersion) -> Option<String> {
     }
 }
 
-fn sets_review_state(set: &InputStatePatchSet) -> bool {
-    set.lifecycle == Some(Lifecycle::Verified) || set.tier.is_some()
-}
-
 impl MutateRequest {
     /// Where the request's items sit in a body that `root` stands for.
     pub(super) fn locator(&self, root: Option<&'static str>) -> Locator {
@@ -219,34 +215,14 @@ impl MutateRequest {
             + self.erasures.len()
     }
 
-    /// The permissions the request needs beyond `write`.
-    fn extra_permissions(&self) -> Vec<Permission> {
-        let mut perms = Vec::new();
-        let non_proposed = self
-            .versions
-            .iter()
-            .map(|v| v.state.lifecycle)
-            .chain(self.edges.iter().map(|e| e.state.lifecycle))
-            .any(|l| l != Lifecycle::Proposed);
-        if non_proposed
-            || !self.reviews.is_empty()
-            || self.state_changes.iter().any(|c| sets_review_state(&c.set))
-        {
-            perms.push(Permission::Review);
-        }
-        if !self.erasures.is_empty() {
-            perms.push(Permission::Erase);
-        }
-        perms
-    }
-
     /// The group commit operation of the request for `identity`, with
     /// idempotency key `key`.
     ///
     /// # Errors
     ///
     /// `invalid_request` for an empty or oversized request or an invalid
-    /// field, `forbidden` when a needed permission is missing.
+    /// field. The permissions the request needs beyond `write` are the
+    /// planner's to check when the operation commits.
     pub(super) fn into_op(self, identity: &Identity, key: Option<&str>) -> ApiResult<GroupOp> {
         let rows = self.row_count();
         if rows == 0 {
@@ -258,10 +234,6 @@ impl MutateRequest {
         }
         if rows > MAX_INTERACTIVE_ROWS {
             return Err(too_large("rows", MAX_INTERACTIVE_ROWS));
-        }
-        let extra = self.extra_permissions();
-        if let Some(p) = extra.iter().find(|p| !identity.has_permission(**p)) {
-            return Err(lacks_permission(identity, std::slice::from_ref(p)));
         }
         let producer = match self.producer {
             Some(p) if p.trim().is_empty() => {

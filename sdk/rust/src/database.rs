@@ -14,8 +14,8 @@ use crate::transport::Call;
 use crate::view::{DbTarget, ReadView};
 use crate::writes::{Erase, Mutate, Retract, Review, StateUpdate, SyncCall};
 use normadb_protocol::{
-    EdgeId, HeadResponse, InputRedirect, InputResolution, MentionId, MutateRequest, PatchField,
-    ReviewItem, SyncRequest, TargetId, VersionId,
+    EdgeId, HeadResponse, InputRedirect, InputResolution, Lifecycle, MentionId, MutateRequest,
+    PatchField, ReviewItem, SyncRequest, TargetId, VersionId,
 };
 
 /// One database: the core reads (it dereferences to a [`ReadView`] with no
@@ -136,7 +136,8 @@ impl<M: ResponseMode> Database<M> {
         StateUpdate::new(self, TargetId::edge(id))
     }
 
-    /// Retracts version `id`.
+    /// Retracts version `id`, a verified version; withdraw a `proposed`
+    /// one with [`withdraw_version`](Self::withdraw_version).
     pub fn retract_version(&self, id: VersionId) -> Retract<'_, M> {
         Retract::new(self, TargetId::version(id))
     }
@@ -144,6 +145,22 @@ impl<M: ResponseMode> Database<M> {
     /// Retracts edge `id`.
     pub fn retract_edge(&self, id: EdgeId) -> Retract<'_, M> {
         Retract::new(self, TargetId::edge(id))
+    }
+
+    /// Withdraws version `id`: a state patch setting `lifecycle =
+    /// rejected` (add a note with [`StateUpdate::state_note`]). On a
+    /// `proposed` version the caller created this is a withdrawal, which
+    /// needs only the `write` permission and records no review. On a
+    /// version another principal created the same request is a rejection:
+    /// it needs the `review` permission (else `forbidden` with rule
+    /// `reject_needs_review`) and records a `reject` review.
+    pub fn withdraw_version(&self, id: VersionId) -> StateUpdate<'_, M> {
+        self.update_version_state(id).lifecycle(Lifecycle::Rejected)
+    }
+
+    /// Withdraws edge `id`, as [`withdraw_version`](Self::withdraw_version).
+    pub fn withdraw_edge(&self, id: EdgeId) -> StateUpdate<'_, M> {
+        self.update_edge_state(id).lifecycle(Lifecycle::Rejected)
     }
 
     /// Reviews an item (`POST /reviews`); add more with

@@ -6,6 +6,7 @@
 //! Covered: kernel invariants K1–K15 (spec 01 §12), the seven pack
 //! invariant types (spec 05 §6), the four trigger events (`version_ended`
 //! included) and `max_targets` (spec 05 §7), review rules (spec 05 §8),
+//! withdrawals of one's own proposals and rejections of others' items,
 //! two-committer writer fencing (spec 03 §12), rollback success and
 //! conflict (spec 03 §10), erasure overriding pins (D28, spec 07 §5), and
 //! the tritemporal scenarios 1–8 of the refactor plan §6 (`T1`–`T8`):
@@ -46,7 +47,7 @@ use normadb_types::{
 use normadb_write::build::{
     build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
     CommitRequest, DatabaseSnapshot, InputVector, LoadScope, SegmentBuilder, SegmentData,
-    SidecarBuildContext,
+    SidecarBuildContext, SnapshotView, REJECT_NEEDS_REVIEW_RULE,
 };
 use normadb_write::commit::{estimate_ids, Committer, ReviewSubmission, ReviewsRequest};
 use serde_json::{json, Value};
@@ -1244,6 +1245,54 @@ async fn reviews(rec: &mut Rec) {
         o.version_state(VersionId::new(db.id("s").unwrap()).unwrap(), head)
             .is_some_and(|s| s.lifecycle == Lifecycle::Verified),
         "the version is verified",
+    );
+
+    let only_write = |n: &str| ident(n, "human", &[Permission::Read, Permission::Write]);
+    let rejection = |db: &mut GoldenDb| {
+        db.batch()
+            .change("version", "s", json!({"lifecycle": "rejected"}))
+    };
+    let (mut db, v) = setup().await;
+    let b = rejection(&mut db);
+    rec.accepted(
+        "review.withdraw_own_proposal",
+        db.commit_as(b, &only_write(writer().principal.as_str()))
+            .await,
+    );
+    let snap = db.committer.snapshot().await.unwrap();
+    rec.check(
+        "review.withdraw_own_proposal",
+        snap.reviews(TargetType::Version, v).is_empty(),
+        "the creator withdraws with write and no review is recorded",
+    );
+    let (mut db, v) = setup().await;
+    let b = rejection(&mut db);
+    rec.rejected(
+        "review.reject_needs_review",
+        db.commit_as(b, &only_write("dave")).await,
+        ErrorCode::Forbidden,
+        REJECT_NEEDS_REVIEW_RULE,
+    );
+    let b = rejection(&mut db);
+    let tx = rec
+        .accepted(
+            "review.reject_records_a_review",
+            db.commit_as(b, &reviewer("bob")).await,
+        )
+        .map(|o| o.tx);
+    let snap = db.committer.snapshot().await.unwrap();
+    let rows = snap.reviews(TargetType::Version, v);
+    rec.check(
+        "review.reject_records_a_review",
+        tx.is_some_and(|t| {
+            rows.len() == 1
+                && (
+                    rows[0].principal.as_str(),
+                    rows[0].verdict.as_str(),
+                    rows[0].tx,
+                ) == ("bob", "reject", t)
+        }),
+        "a reject review by the rejecting principal is recorded at the commit",
     );
 }
 

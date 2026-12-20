@@ -74,6 +74,9 @@ impl Normad {
             ("bob-token", "bob", r#"["read", "review"]"#),
             ("carol-token", "carol", r#"["read", "review"]"#),
             ("reader-token", "reader", r#"["read"]"#),
+            ("wanda-token", "wanda", r#"["read", "write"]"#),
+            ("walt-token", "walt", r#"["read", "write"]"#),
+            ("rex-token", "rex", r#"["read", "write", "review"]"#),
         ]
         .iter()
         .map(|(t, p, perms)| {
@@ -1530,4 +1533,83 @@ async fn system_of_record_apis() {
     let deleted = admin.delete_database("sor", false).await.unwrap();
     assert!(deleted.deleted && !deleted.data_deleted);
     expect_api(admin.unmount_database("sor").await, 404, "not_found").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_creator_withdraws_and_reviewers_reject() {
+    let Some(s) = Normad::start().await else {
+        return;
+    };
+    s.admin()
+        .create_database(&CreateDatabaseRequest::new(
+            "withdrawals",
+            pack("legal.pack.toml"),
+        ))
+        .await
+        .unwrap();
+    let (wanda, walt, rex) = (
+        s.db("wanda-token", "withdrawals"),
+        s.db("walt-token", "withdrawals"),
+        s.db("rex-token", "withdrawals"),
+    );
+    let propose = async |uri: &str| {
+        let mut cs = ChangeSet::new("drafting-desk");
+        cs.node(uri, "guidance", "us/ny").unwrap();
+        let v = cs
+            .version(
+                uri,
+                "Employers shall post the notice.",
+                Source::new(format!("https://example.org{uri}"), "drafting-desk"),
+                InputState::tier("machine").valid_from("2020-01-01"),
+            )
+            .unwrap()
+            .reference();
+        wanda.mutate(&cs).await.unwrap().version(&v).unwrap().id
+    };
+    let reviews_of = async |uri: &str| {
+        let got = rex
+            .at()
+            .as_of("2024-06-01")
+            .lifecycle([Lifecycle::Rejected])
+            .get(uri)
+            .include_reviews(true)
+            .await
+            .unwrap()
+            .unwrap();
+        let v = got.versions[0].as_current().unwrap();
+        v.version
+            .details
+            .reviews
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.principal, r.verdict, r.tx))
+            .collect::<Vec<_>>()
+    };
+    let a = propose("/g/a").await;
+    let e = walt
+        .withdraw_version(a)
+        .state_note("not mine")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.status(), e.rule(), e.param()),
+        (
+            Some(403),
+            Some("reject_needs_review"),
+            Some("set.lifecycle")
+        )
+    );
+    wanda
+        .withdraw_version(a)
+        .state_note("superseded draft")
+        .await
+        .unwrap();
+    assert!(reviews_of("/g/a").await.is_empty());
+    let b = propose("/g/b").await;
+    let out = rex.withdraw_version(b).await.unwrap();
+    assert_eq!(
+        reviews_of("/g/b").await,
+        vec![("rex".to_owned(), Verdict::Reject, out.tx)]
+    );
 }

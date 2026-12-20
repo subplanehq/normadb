@@ -26,11 +26,14 @@
 //!
 //! The builder checks what it needs to build: references, spans over texts
 //! of the batch, pack vocabulary (kinds, tiers, flags, vector spaces) and
-//! permissions to create non-`proposed` items and to erase. Kernel and pack
+//! the permissions the batch needs (`authority`): review decisions,
+//! including rejecting an item another principal created, erasures and
+//! imports. Kernel and pack
 //! invariants over the database as a whole are the committer's
 //! (spec 03 §7 step 3).
 
 mod assemble;
+mod authority;
 mod resolve;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +46,7 @@ use normadb_types::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use authority::REJECT_NEEDS_REVIEW_RULE;
 pub use resolve::{invariant_edge_kinds, plan_batch, BatchPlan};
 
 use crate::build::family::MapFamily;

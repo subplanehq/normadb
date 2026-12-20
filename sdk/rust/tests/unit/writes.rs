@@ -176,6 +176,37 @@ async fn interactive_writes_send_their_shapes() {
 }
 
 #[tokio::test]
+async fn withdrawals_patch_the_lifecycle_to_rejected() {
+    let m = Mock::start(|s| match (s.method.as_str(), s.path.as_str()) {
+        ("PATCH", p) if p.ends_with("/state") => ok(outcome_json(json!({"kind": "state"}))),
+        _ => not_found(),
+    })
+    .await;
+    let db = m.client().database("d");
+    db.withdraw_version(BIG)
+        .state_note("superseded draft")
+        .expect_state_hash("h1")
+        .idempotency_key("w-1")
+        .await
+        .unwrap();
+    db.withdraw_edge(6).expect_tx(3).await.unwrap();
+    let seen = m.seen();
+    assert_eq!(seen[0].method, "PATCH");
+    assert_eq!(seen[0].path, format!("/v1/db/d/versions/{BIG}/state"));
+    assert_eq!(
+        seen[0].json(),
+        json!({"set": {"lifecycle": "rejected"}, "state_note": "superseded draft",
+            "expect_state_hash": "h1", "idempotency_key": "w-1"})
+    );
+    assert_eq!(seen[0].key().as_deref(), Some("w-1"));
+    assert_eq!(seen[1].path, "/v1/db/d/edges/6/state");
+    assert_eq!(
+        seen[1].json(),
+        json!({"set": {"lifecycle": "rejected"}, "expect_tx": 3})
+    );
+}
+
+#[tokio::test]
 async fn writes_validate_locally_before_any_request() {
     let m = Mock::start(|_| {
         (

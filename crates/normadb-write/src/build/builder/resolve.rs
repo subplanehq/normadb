@@ -13,12 +13,13 @@ use normadb_pack::model::InvariantDef;
 use normadb_pack::DomainPack;
 use normadb_types::{
     validate_scope, validate_uri, AclSet, AclSetId, Assertion, CommitKind, Day, EdgeId, ErrorCode,
-    ErrorDetail, Flags, Identity, Lifecycle, LocalSpan, MentionId, NodeId, NormaError, Permission,
-    Result, SegmentId, Sha256, Span, TargetType, Tx, ValidInterval, VersionId, VersionKey, DAY_MAX,
-    DAY_MIN,
+    ErrorDetail, Flags, Identity, Lifecycle, LocalSpan, MentionId, NodeId, NormaError, Result,
+    SegmentId, Sha256, Span, TargetType, Tx, ValidInterval, Verdict, VersionId, VersionKey,
+    DAY_MAX, DAY_MIN,
 };
 use serde_json::json;
 
+use super::authority::{check_permissions, rejections, unrecorded};
 use super::TouchSet;
 use crate::build::erasure::{erasure_closure, erasure_node};
 use crate::build::ids::{AssignedIds, IdAllocator, IdReservation};
@@ -187,6 +188,10 @@ struct Planner<'a> {
     mention_refs: BTreeMap<String, MentionId>,
     mention_ids: Vec<Option<MentionId>>,
     batch_mentions: BTreeSet<MentionId>,
+    /// Items the batch rejects although another principal created them and
+    /// carries no `reject` review of, each with the first state change
+    /// that rejects it.
+    rejections: Vec<(usize, TargetId)>,
 }
 
 fn err_at(table: &str, row: usize, msg: impl Into<String>) -> ErrorDetail {
@@ -1119,12 +1124,29 @@ impl<'a> Planner<'a> {
                 principal: self.principal.principal.clone(),
                 principal_class: self.principal.principal_class.clone(),
                 verdict: match r.verdict {
-                    normadb_types::Verdict::Approve => "approve",
-                    normadb_types::Verdict::Reject => "reject",
+                    Verdict::Approve => "approve",
+                    Verdict::Reject => "reject",
                 }
                 .to_owned(),
                 tier: r.tier.clone(),
                 note: r.note.clone(),
+                tx: self.tx,
+            });
+        }
+        for (row, t) in std::mem::take(&mut self.rejections) {
+            let next = self.ids.review();
+            let Some(review_id) = self.check("state_changes", row, next) else {
+                continue;
+            };
+            self.data.reviews.push(ReviewRow {
+                review_id,
+                target_type: target_type_name(t.target_type).to_owned(),
+                target_id: t.id,
+                principal: self.principal.principal.clone(),
+                principal_class: self.principal.principal_class.clone(),
+                verdict: "reject".to_owned(),
+                tier: None,
+                note: None,
                 tx: self.tx,
             });
         }
@@ -1198,35 +1220,6 @@ impl<'a> Planner<'a> {
         }
     }
 }
-fn check_permissions(batch: &StagedBatch, principal: &Identity) -> Result<()> {
-    if !batch.erasures.is_empty() && !principal.has_permission(Permission::Erase) {
-        return Err(NormaError::new(
-            ErrorCode::Forbidden,
-            "erasure requests require the erase permission",
-        ));
-    }
-    if batch.meta.import && !principal.has_permission(Permission::Admin) {
-        return Err(NormaError::new(
-            ErrorCode::Forbidden,
-            "import batches require the admin permission",
-        ));
-    }
-    if !principal.has_permission(Permission::Review) {
-        let non_proposed = batch
-            .versions
-            .iter()
-            .map(|v| v.state.lifecycle)
-            .chain(batch.edges.iter().map(|e| e.state.lifecycle))
-            .any(|l| l != Lifecycle::Proposed && !(batch.meta.import && l == Lifecycle::Rejected));
-        if non_proposed {
-            return Err(NormaError::new(
-                ErrorCode::Forbidden,
-                "a writer without the review permission may only create proposed items",
-            ));
-        }
-    }
-    Ok(())
-}
 /// Steps 2–4 of spec 03 §6: resolves, assigns IDs and completes state rows.
 ///
 /// The result is a pure function of the arguments. Every input error found
@@ -1247,7 +1240,9 @@ pub fn plan_batch(
     reservation: IdReservation,
     principal: &Identity,
 ) -> Result<BatchPlan> {
-    check_permissions(batch, principal)?;
+    let rejections = rejections(batch, snapshot, principal);
+    check_permissions(batch, &rejections, principal)?;
+    let rejections = unrecorded(batch, rejections);
     let mut ids = IdAllocator::new(reservation);
     let segment_id = ids.segment()?;
     let mut p = Planner {
@@ -1284,6 +1279,7 @@ pub fn plan_batch(
         mention_refs: BTreeMap::new(),
         mention_ids: Vec::with_capacity(batch.mentions.len()),
         batch_mentions: BTreeSet::new(),
+        rejections,
     };
     let mut expect_txs = Vec::new();
     let mut immediate = Vec::new();

@@ -57,6 +57,9 @@ TOKENS = {
     "bob": ("bob-token", "bob", ["read", "review"]),
     "carol": ("carol-token", "carol", ["read", "review"]),
     "reader": ("reader-token", "reader", ["read"]),
+    "wanda": ("wanda-token", "wanda", ["read", "write"]),
+    "walt": ("walt-token", "walt", ["read", "write"]),
+    "rex": ("rex-token", "rex", ["read", "write", "review"]),
 }
 
 ANY_LIFE = ["proposed", "verified"]
@@ -685,6 +688,41 @@ class LiveNormadTests(unittest.TestCase):
         except NormaError as e:
             self._fail_with_log(e)
 
+    def test_only_the_creator_withdraws_and_reviewers_reject(self) -> None:
+        try:
+            self._withdrawals()
+        except NormaError as e:
+            self._fail_with_log(e)
+
+    def _withdrawals(self) -> None:
+        self.server.client("admin").create_database("withdrawals", LEGAL_PACK)
+        wanda, walt, rex = (self.server.client(w).database("withdrawals") for w in ("wanda", "walt", "rex"))
+
+        def propose(uri: str) -> int:
+            cs = ChangeSet(producer="drafting-desk")
+            cs.node(uri, kind="guidance", scope="us/ny")
+            v = cs.version(uri, text="Employers shall post the notice.", source=f"https://example.org{uri}",
+                           tier="machine", valid_from="2020-01-01")
+            return wanda.mutate(cs).version(v).id
+
+        def reviews_of(uri: str) -> list[tuple[str, str, int]]:
+            got = rex.get(uri, as_of="2024-06-01", lifecycle=["rejected"], include_reviews=True)
+            assert got is not None and got.versions[0].reviews is not None
+            return [(r.principal, r.verdict, r.tx) for r in got.versions[0].reviews]
+
+        a = propose("/g/a")
+        with self.assertRaises(ForbiddenError) as refused:
+            walt.withdraw_version(a, note="not mine")
+        self.assertEqual((refused.exception.status, refused.exception.rule), (403, "reject_needs_review"))
+        self.assertEqual(refused.exception.param, "set.lifecycle")
+        wanda.withdraw_version(a, note="superseded draft")
+        self.assertEqual(reviews_of("/g/a"), [])
+
+        b = propose("/g/b")
+        out = rex.withdraw_version(b)
+        assert out.tx is not None
+        self.assertEqual(reviews_of("/g/b"), [("rex", "reject", out.tx)])
+
     def _expect_error(self, status: int, code: str, fn: Any, *args: Any, **kwargs: Any) -> None:
         with self.assertRaises(NormaError) as ctx:
             fn(*args, **kwargs)
@@ -785,7 +823,7 @@ class LiveNormadTests(unittest.TestCase):
         edge_ok = bob.review(he1, verdict="approve", idempotency_key="sor-edge-bob")
         self.assertTrue(edge_ok.targets[0].verified, edge_ok.raw)
 
-        retracted = db.retract_version(v1, note="withdrawn")
+        retracted = db.retract_version(v1, note="repealed")
         assert retracted.tx is not None and done.tx is not None
         self.assertGreater(retracted.tx, done.tx)
         db.retract_edge(e1, idempotency_key="sor-re")

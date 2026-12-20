@@ -290,7 +290,9 @@ class Database(ReadView[M]):
         expected_head_tx: Optional[int] = None,
         idempotency_key: Optional[str] = None,
     ) -> Op[MutationOutcome]:
-        """``POST /versions/{id}/retract``: withdraws a version."""
+        """``POST /versions/{id}/retract``: retracts a verified version. A
+        ``proposed`` version cannot be retracted; withdraw it with
+        :meth:`withdraw_version`."""
         return (yield from self._retract("versions", version_id, note, expect_tx, expect_state_hash,
                                          expected_head_tx, idempotency_key))
 
@@ -305,9 +307,47 @@ class Database(ReadView[M]):
         expected_head_tx: Optional[int] = None,
         idempotency_key: Optional[str] = None,
     ) -> Op[MutationOutcome]:
-        """``POST /edges/{id}/retract``: withdraws an edge."""
+        """``POST /edges/{id}/retract``: retracts a verified edge, as
+        :meth:`retract_version`."""
         return (yield from self._retract("edges", edge_id, note, expect_tx, expect_state_hash, expected_head_tx,
                                          idempotency_key))
+
+    @endpoint
+    def withdraw_version(
+        self,
+        version_id: int,
+        *,
+        note: Optional[str] = None,
+        expect_tx: Optional[int] = None,
+        expect_state_hash: Optional[str] = None,
+        expected_head_tx: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Op[MutationOutcome]:
+        """``PATCH /versions/{id}/state`` setting ``lifecycle = rejected``,
+        with ``note`` as the ``state_note``: withdraws a ``proposed``
+        version the caller created, which needs only the ``write``
+        permission and records no review. On a version another principal
+        created the same request is a rejection: it needs the ``review``
+        permission (else :class:`ForbiddenError` with rule
+        ``reject_needs_review``) and records a ``reject`` review."""
+        return (yield from self._patch("versions", version_id, {"lifecycle": "rejected"}, None, note, expect_tx,
+                                       expect_state_hash, expected_head_tx, idempotency_key))
+
+    @endpoint
+    def withdraw_edge(
+        self,
+        edge_id: int,
+        *,
+        note: Optional[str] = None,
+        expect_tx: Optional[int] = None,
+        expect_state_hash: Optional[str] = None,
+        expected_head_tx: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Op[MutationOutcome]:
+        """``PATCH /edges/{id}/state`` setting ``lifecycle = rejected``: as
+        :meth:`withdraw_version`, for an edge."""
+        return (yield from self._patch("edges", edge_id, {"lifecycle": "rejected"}, None, note, expect_tx,
+                                       expect_state_hash, expected_head_tx, idempotency_key))
 
     @endpoint
     def review(

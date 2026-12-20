@@ -60,6 +60,34 @@ over an interval).
   change (or earlier in the same commit) is refused with `conflict` (rule
   `duplicate_review`) unless its commit also changes the target's state:
   the review rules would not count it again, so the commit would do nothing.
+- **Withdrawal and rejection:** A `proposed` version or edge cannot be
+  retracted (K7), so `rejected` covers two acts, told apart by who sets
+  it. The principal that created the item (`created_by`, or
+  `source.producer` for an item written before format 3, the author review
+  rules use too) *withdraws* it with plain `write`. Anyone else *rejects*
+  it, which is a review decision and needs the `review` permission. This
+  is one rule of the batch planner, so it holds on every write path that
+  can set a lifecycle: state patches, `/mutate`, `/reviews` with `apply`,
+  drafts, batches and both syncs (including a `scoped_reconcile` whose
+  `missing_policy` rejects proposed items). A writer without `review` who
+  sets `rejected` on another principal's item is refused with `forbidden`
+  (rule `reject_needs_review`, `param` the lifecycle field, such as
+  `set.lifecycle`, `state_changes[0].set.lifecycle` or `missing_policy`)
+  and nothing is written. Any `review` holder may reject: a reject review
+  already blocks verification whatever the reviewer's class, so a pack's
+  `allowed_classes` govern only which approvals count. A rejection records
+  a `reject` review by the rejecting principal at the commit's `tx`; when
+  the request carries its own `reject` review of the item (as `/reviews`
+  does) that review is the record, otherwise the planner adds one without
+  tier or note. A withdrawal records no review. A reader therefore sees a
+  withdrawal as a `rejected` state row with no `reject` review at its `tx`
+  (the item's `created_by` names who withdrew it), and a rejection as a
+  `rejected` state row with a `reject` review at the same `tx` naming the
+  reviewer (`include_reviews` on version reads, or the canonical `reviews`
+  table for edges). Setting `rejected` again on an item that is already
+  rejected is neither, and needs no `review`. Verifying an item, changing
+  its tier and recording any review need `review` on every path as well,
+  batches included.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist. An edge is listed only when the caller can read both its

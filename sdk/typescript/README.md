@@ -175,14 +175,22 @@ const out = await db.mutate(cs);
 const { id, state_hash } = out.version(v);
 await db.update_version_state(id, { valid_to: "2030-01-01", expect_state_hash: state_hash });
 await db.update_version_state(id, { asserted_at: null, valid_to: UNSET, correction: "unknown publication day" });
-await db.retract_version(id, { note: "withdrawn" });
+await db.retract_version(id, { note: "repealed" });
+await db.withdraw_version(proposed_id, { note: "superseded draft" });
 await db.review({ type: "version", id }, { verdict: "approve", apply: true });
 await db.erase({ type: "version", id }, { reason: "gdpr request" });
 ```
 
 In `update_*_state`, a field left out or set to `UNSET` keeps its value, and
 `null` is sent and clears it. Other writes are `update_edge_state`,
-`retract_edge`, `resolve_mention` and `redirect_node`.
+`retract_edge`, `withdraw_edge`, `resolve_mention` and `redirect_node`.
+
+A `proposed` item cannot be retracted. `withdraw_version` / `withdraw_edge`
+set it `rejected`: on an item you created that is a withdrawal, needing only
+`write` and recording no review. On another principal's item the same call
+is a rejection: it needs `review` (else `forbidden` with rule
+`reject_needs_review`) and records a `reject` review. A reviewer can also
+reject with `review(target, { verdict: "reject", apply: true })`.
 
 ### Batches
 
