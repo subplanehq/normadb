@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import threading
+import unittest
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
@@ -192,7 +193,7 @@ def version(version_id: int = BIG_ID) -> dict[str, Any]:
 
 
 def evidence_pack(result_sha256: str = "ee" * 32, token: str = "dG9rZW4") -> dict[str, Any]:
-    """The spec 06 §8 example, with a VersionId above 2^53."""
+    """The reference EvidencePack example, with a VersionId above 2^53."""
     return {
         "normadb": "0.1",
         "context": context(),
@@ -252,19 +253,39 @@ def evidence_pack(result_sha256: str = "ee" * 32, token: str = "dG9rZW4") -> dic
     }
 
 
-import unittest
+class ThreadTransport:
+    """An asynchronous transport running the blocking urllib transport in a
+    worker thread, so the asynchronous client is tested without httpx."""
+
+    def __init__(self) -> None:
+        from normadb import UrllibTransport
+
+        self._inner = UrllibTransport()
+
+    async def request(self, method: str, url: str, *, headers: Any, body: Optional[bytes], timeout: Optional[float]) -> Any:
+        import asyncio
+
+        return await asyncio.to_thread(self._inner.request, method, url, headers=headers, body=body, timeout=timeout)
 
 
 class ServerTestCase(unittest.TestCase):
-    """Starts a fresh :class:`MockServer` per test and a client on it."""
+    """Starts a fresh :class:`MockServer` per test and a client on it
+    (``max_retries=0`` unless a test builds its own client)."""
 
     def setUp(self) -> None:
-        from normadb import Client
+        from normadb import NormaClient
 
         self.server = MockServer().start()
         self.addCleanup(self.server.stop)
-        self.client = Client(self.server.url, token=TOKEN, timeout=5.0)
+        self.client = NormaClient(self.server.url, token=TOKEN, timeout=5.0, max_retries=0)
         self.db = self.client.database("ny-law")
+
+    def async_client(self, **kw: Any) -> Any:
+        """An AsyncNormaClient on the mock server over :class:`ThreadTransport`."""
+        from normadb import AsyncNormaClient
+
+        kw.setdefault("max_retries", 0)
+        return AsyncNormaClient(self.server.url, token=TOKEN, timeout=5.0, transport=ThreadTransport(), **kw)
 
     def last(self) -> Recorded:
         return self.server.requests[-1]

@@ -17,6 +17,8 @@ import unittest
 
 from test_live_e2e import LEGAL_PACK, NormadServer
 
+from normadb import PassageSpec
+
 URI = "/us/ny/lab/s201"
 TEXT = "Employers shall pay wages monthly to every employee."
 
@@ -40,24 +42,27 @@ class OpenParquetTests(unittest.TestCase):
         self.assertEqual(db.created["name"], "open")
 
         with db.batch(producer="open-parquet-test", producer_version="1.0") as b:
-            b.nodes.add(URI, "statute_section", "us/ny")
-            version = b.versions.add(
+            cs = b.changeset()
+            cs.node(URI, kind="statute_section", scope="us/ny")
+            version = cs.version(
                 URI,
-                TEXT,
-                "en",
+                text=TEXT,
+                variant="en",
                 ref="v1",
                 title="Wage statements",
                 source="https://example.org/ny/lab/s201",
                 valid_from="2020-01-01",
                 asserted_at="2019-12-01",
                 tier="machine",
+                passages=[PassageSpec(0, len(TEXT.encode("utf-8")))],
             )
-            b.passages.add(version, 0, 0, len(TEXT.encode("utf-8")))
+            b.add_changeset(cs)
 
         result = b.result
         self.assertIsNotNone(result)
         assert result is not None
         self.assertEqual(result.state, "committed", result.raw)
+        self.assertGreater(result.version(version).id, 0)
 
         segments = db_root / "segments"
         canonical = sorted(segments.glob("*/canonical"))

@@ -5,7 +5,8 @@ token file and a temporary data directory, then drives the Legal and
 Clinical reference packs through the public SDK surface: create, batch
 ingest, reviews, hybrid queries with closure and negative treatment,
 replay, lookup, text, traverse, changes, pins, overlays, compaction,
-verification, rollback and erasure.
+verification, rollback and erasure, through the blocking and the
+asynchronous client.
 
 The binary is located at ``$NORMAD_BIN`` or ``<repo>/target/debug/normad``.
 The test is skipped only when that file does not exist (build it with
@@ -14,6 +15,7 @@ The test is skipped only when that file does not exist (build it with
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import random
@@ -29,7 +31,20 @@ from typing import Any, Optional
 
 import _support
 import normadb
-from normadb import Client, NormaApiError
+from normadb import (
+    AsyncNormaClient,
+    AuditRecord,
+    ChangeSet,
+    ConflictError,
+    ForbiddenError,
+    InvariantViolationError,
+    NormaClient,
+    NormaError,
+    NotFoundError,
+    PassageSpec,
+    UnauthenticatedError,
+    chunk_paragraphs,
+)
 
 REPO = Path(__file__).resolve().parents[3]
 NORMAD = Path(os.environ.get("NORMAD_BIN", REPO / "target" / "debug" / "normad"))
@@ -71,6 +86,11 @@ def blend(a: list[float], b: list[float], w: float) -> list[float]:
 
 def span(version: Any, start: int, length: int) -> dict[str, Any]:
     return {"version": version, "byte_start": start, "byte_len": length}
+
+
+def whole(text: str, vector: Optional[list[float]] = None) -> list[PassageSpec]:
+    """One passage covering ``text``, with ``vector`` in space ``default``."""
+    return [PassageSpec(0, len(text.encode()), {"default": vector} if vector is not None else None)]
 
 
 class NormadServer:
@@ -131,8 +151,11 @@ class NormadServer:
         except OSError:
             return ""
 
-    def client(self, who: str) -> Client:
-        return Client(self.url, token=TOKENS[who][0], timeout=60)
+    def client(self, who: str) -> NormaClient:
+        return NormaClient(self.url, token=TOKENS[who][0], timeout=60)
+
+    def async_client(self, who: str) -> AsyncNormaClient:
+        return AsyncNormaClient(self.url, token=TOKENS[who][0], timeout=60, transport=_support.ThreadTransport())
 
     def stop(self) -> None:
         if self.proc.poll() is None:
@@ -161,27 +184,27 @@ class LiveNormadTests(unittest.TestCase):
     def _fail_with_log(self, e: BaseException) -> None:
         raise AssertionError(f"{e}\n--- normad log ---\n{self.server.log()}") from e
 
-
     def test_legal_pack_end_to_end(self) -> None:
         try:
             self._legal()
-        except NormaApiError as e:
+        except NormaError as e:
             self._fail_with_log(e)
 
     def _legal(self) -> None:
         admin = self.server.client("admin")
         reader_c = self.server.client("reader")
-        self.assertTrue(admin.healthz())
-        self.assertTrue(admin.readyz())
+        self.assertEqual(admin.health()["status"], "ready")
 
         db = admin.create_database("law", LEGAL_PACK)
         self.assertEqual(db.created["name"], "law")
         self.assertEqual(db.created["pack"]["id"], "legal")
         self.assertEqual(db.created["tx"], 1)
-        head = db.head()
+        raw_head = db.with_raw_response.admin.head()
+        head = raw_head.data
         self.assertGreaterEqual(head.tx, 1)
         self.assertEqual(head.pack["id"], "legal")
-        self.assertEqual(head.meta.tx, head.tx)
+        self.assertEqual(raw_head.tx, head.tx)
+        self.assertIsNotNone(raw_head.request_id)
 
         S1, S2, S3 = "/us/ny/lab/s201", "/us/ny/lab/s202", "/us/ny/lab/s203"
         TERM, J0, J1, H1 = "/terms/employee", "/j/2010-1", "/j/2020-7", "/h/2010-1-a"
@@ -195,80 +218,83 @@ class LiveNormadTests(unittest.TestCase):
         dim = 1024
         vec_main = unit_vector(201, dim)
 
+        def vec(i: int) -> list[float]:
+            return unit_vector(1000 + i, dim)
+
         with db.batch(producer="alice", producer_version="3.1", note="seed") as b:
-            b.nodes.add(S1, "statute_section", "us/ny", attrs={"instrument": "lab"})
-            b.nodes.add(S2, "statute_section", "us/ny", attrs={"instrument": "lab"})
-            b.nodes.add(S3, "statute_section", "us/ny", attrs={"instrument": "lab"})
-            b.nodes.add(TERM, "defined_term", "us/ny")
-            b.nodes.add(J0, "judgment", "us/ny", attrs={"decision_date": "2010-05-01"})
-            b.nodes.add(J1, "judgment", "us/ny", attrs={"decision_date": "2020-03-01"})
-            b.nodes.add(H1, "holding", "us/ny")
-            common = {"tier": "machine", "valid_from": "2000-01-01"}
-            v_main = b.versions.add(S1, t_main, "en", ref="main", title="Wage statements",
-                                    source="https://example.org/ny/lab/201", **common)
-            v_def = b.versions.add(S2, t_def, "en", ref="def", source="https://example.org/ny/lab/202", **common)
-            v_exc = b.versions.add(S3, t_exc, "en", ref="exc", source="https://example.org/ny/lab/203", **common)
-            v_j0 = b.versions.add(J0, t_j0, "en", ref="j0", source="https://example.org/j/2010-1",
-                                  tier="machine", valid_from="2010-05-01")
-            v_h1 = b.versions.add(H1, t_h1, "en", ref="h1", source="https://example.org/h/2010-1-a",
-                                  evidence=[span(v_j0, 0, 12)], tier="machine", valid_from="2010-05-01")
-            v_j1 = b.versions.add(J1, t_j1, "en", ref="j1", source="https://example.org/j/2020-7",
-                                  tier="machine", valid_from="2020-03-01")
-            for i, (v, t) in enumerate([(v_main, t_main), (v_def, t_def), (v_exc, t_exc),
-                                        (v_j0, t_j0), (v_h1, t_h1), (v_j1, t_j1)]):
-                vec = vec_main if v is v_main else unit_vector(1000 + i, dim)
-                b.passages.add(v, 0, 0, len(t.encode()), vectors={"default": vec})
+            cs = b.changeset()
+            cs.node(S1, kind="statute_section", scope="us/ny", attrs={"instrument": "lab"})
+            cs.node(S2, kind="statute_section", scope="us/ny", attrs={"instrument": "lab"})
+            cs.node(S3, kind="statute_section", scope="us/ny", attrs={"instrument": "lab"})
+            cs.node(TERM, kind="defined_term", scope="us/ny")
+            cs.node(J0, kind="judgment", scope="us/ny", attrs={"decision_date": "2010-05-01"})
+            cs.node(J1, kind="judgment", scope="us/ny", attrs={"decision_date": "2020-03-01"})
+            cs.node(H1, kind="holding", scope="us/ny")
+            common: dict[str, Any] = {"tier": "machine", "valid_from": "2000-01-01"}
+            v_main = cs.version(S1, text=t_main, variant="en", ref="main", title="Wage statements",
+                                source="https://example.org/ny/lab/201", passages=whole(t_main, vec_main), **common)
+            v_def = cs.version(S2, text=t_def, variant="en", ref="def", source="https://example.org/ny/lab/202",
+                               passages=whole(t_def, vec(1)), **common)
+            v_exc = cs.version(S3, text=t_exc, variant="en", ref="exc", source="https://example.org/ny/lab/203",
+                               passages=whole(t_exc, vec(2)), **common)
+            v_j0 = cs.version(J0, text=t_j0, variant="en", ref="j0", source="https://example.org/j/2010-1",
+                              tier="machine", valid_from="2010-05-01", passages=whole(t_j0, vec(3)))
+            v_h1 = cs.version(H1, text=t_h1, variant="en", ref="h1", source="https://example.org/h/2010-1-a",
+                              evidence=[span(v_j0, 0, 12)], tier="machine", valid_from="2010-05-01",
+                              passages=whole(t_h1, vec(4)))
+            v_j1 = cs.version(J1, text=t_j1, variant="en", ref="j1", source="https://example.org/j/2020-7",
+                              tier="machine", valid_from="2020-03-01", passages=whole(t_j1, vec(5)))
             src = "https://example.org/edges"
-            b.edges.add("uses_term", S1, TERM, ref="uses", source=src, **common)
-            b.edges.add("defined_by", TERM, S2, ref="defby", source=src,
-                        evidence=span(v_def, at, 10), target_span=span(v_def, at, 40), **common)
-            b.edges.add("exception_to", S3, S1, ref="exc_to", source=src, evidence=span(v_exc, 0, 12), **common)
-            b.edges.add("decided_in", H1, J0, ref="dec", source=src, evidence=span(v_h1, 0, 15),
-                        tier="machine", valid_from="2010-05-01")
-            b.edges.add("overrules", J1, H1, ref="ovr", source=src, severity=255, evidence=span(v_j1, 0, 40),
-                        tier="machine", valid_from="2020-03-01", asserted_at="2020-03-01")
-            b.edges.add("invalidates", J1, S1, ref="inv", source=src, severity=200, evidence=span(v_j1, 0, 73),
-                        tier="machine", valid_from="2020-03-01", asserted_at="2020-03-01")
+            cs.edge("uses_term", S1, TERM, ref="uses", source=src, **common)
+            cs.edge("defined_by", TERM, S2, ref="defby", source=src,
+                    evidence=span(v_def, at, 10), target_span=span(v_def, at, 40), **common)
+            cs.edge("exception_to", S3, S1, ref="exc_to", source=src, evidence=span(v_exc, 0, 12), **common)
+            cs.edge("decided_in", H1, J0, ref="dec", source=src, evidence=span(v_h1, 0, 15),
+                    tier="machine", valid_from="2010-05-01")
+            cs.edge("overrules", J1, H1, ref="ovr", source=src, severity=255, evidence=span(v_j1, 0, 40),
+                    tier="machine", valid_from="2020-03-01", asserted_at="2020-03-01")
+            inv = cs.edge("invalidates", J1, S1, ref="inv", source=src, severity=200, evidence=span(v_j1, 0, 73),
+                          tier="machine", valid_from="2020-03-01", asserted_at="2020-03-01")
+            b.add_changeset(cs)
         res = b.result
         assert res is not None
         self.assertEqual(res.state, "committed", res.raw)
         tx_seed = res.tx
         assert tx_seed is not None and tx_seed > 1
-        vid_main = res.id_of(v_main)
-        vid_def = res.id_of(v_def)
-        assert vid_main is not None and vid_def is not None
+        vid_main = res.version(v_main).id
+        vid_def = res.version(v_def).id
+        self.assertNotEqual(vid_main, vid_def)
         for r in ("uses", "defby", "exc_to", "dec", "ovr", "inv"):
             self.assertIsInstance(res.assigned["edges"][r], int)
-        eid_uses, eid_defby = res.assigned["edges"]["uses"], res.assigned["edges"]["defby"]
-        eid_inv = res.assigned["edges"]["inv"]
-        self.assertIsInstance(res.id_of(S1), int)
+        eid_uses, eid_defby = res.edge("uses").id, res.edge("defby").id
+        eid_inv = res.edge(inv).id
+        self.assertIsInstance(res.node(S1), int)
 
-        own = admin.database("law").reviews([{"target": ("version", vid_main), "verdict": "approve"}], apply=True)
+        main = ("version", vid_main)
+        own = admin.database("law").review(main, verdict="approve")
         self.assertFalse(own.targets[0].verified)
         self.assertEqual(own.targets[0].remaining_approvals, 2, "a self-review is not counted")
-        out = self.server.client("bob").database("law").reviews(
-            [{"target": ("version", vid_main), "verdict": "approve", "tier": "reviewed", "note": "gazette"}],
-            apply=True,
-        )
+        bob = self.server.client("bob").database("law")
+        out = bob.review(main, verdict="approve", tier="reviewed", note="gazette")
         self.assertFalse(out.targets[0].verified)
         self.assertEqual(out.targets[0].remaining_approvals, 1)
-        again = self.server.client("bob").database("law").reviews(
-            [{"target": ("version", vid_main), "verdict": "approve"}], apply=True
-        )
+        again = bob.review(main, verdict="approve")
         self.assertFalse(again.targets[0].verified)
-        out = self.server.client("carol").database("law").reviews(
-            [{"target": ("version", vid_main), "verdict": "approve", "tier": "reviewed"}], apply=True
+        raw_out = self.server.client("carol").database("law").with_raw_response.review(
+            main, verdict="approve", tier="reviewed"
         )
+        out = raw_out.data
         self.assertTrue(out.targets[0].verified, out)
-        self.assertEqual(out.meta.tx, out.tx)
-        with self.assertRaises(NormaApiError) as ctx:
-            reader_c.database("law").reviews([{"target": ("version", vid_main), "verdict": "approve"}])
+        self.assertEqual(raw_out.tx, out.tx)
+        with self.assertRaises(ForbiddenError) as ctx:
+            reader_c.database("law").review(main, verdict="approve")
         self.assertEqual(ctx.exception.status, 403)
 
         rdb = reader_c.database("law")
         qvec = blend(vec_main, unit_vector(7, dim), 0.2)
-        pack = rdb.query("written wage statement", {"default": qvec}, as_of=AS_OF, lifecycle=ANY_LIFE,
-                         filter={"nodes": [S1]})
+        raw_pack = rdb.with_raw_response.query("written wage statement", vector=qvec, as_of=AS_OF,
+                                               lifecycle=ANY_LIFE, filter={"nodes": [S1]})
+        pack = raw_pack.data
         self.assertEqual(pack.normadb, "0.1")
         self.assertEqual([i.node.uri for i in pack.items], [S1])
         item = pack.items[0]
@@ -299,15 +325,26 @@ class LiveNormadTests(unittest.TestCase):
         self.assertEqual((t.edge_id, t.kind, t.category, t.severity), (eid_inv, "invalidates", 3, 200))
         self.assertEqual(t.from_.uri, J1)
         self.assertLess(item.scores.final, item.scores.base)
-        self.assertEqual(pack.meta.tx, pack.context.tx)
+        self.assertEqual(raw_pack.tx, pack.context.tx)
         self.assertIsNone(pack.explain)
+        self.assertTrue(pack.has_warnings)
+        self.assertTrue(pack.needs_verification)
+        self.assertTrue(pack.contains(S1, vid_main))
+        self.assertTrue(pack.contains(S2))
+        self.assertFalse(pack.contains(S1, vid_def))
+        context = pack.format_context()
+        self.assertTrue(context.startswith(f"NormaDB evidence | tx {pack.context.tx} | as_of {AS_OF} "), context)
+        self.assertIn(f"[1] {S1} | version {vid_main} | en |", context)
+        self.assertIn(f"WARNING: 3 by {J1} (invalidates, 200)", context)
+        self.assertIn("VERIFICATION REQUIRED: negative_treatment", context)
+        self.assertIn(f"[A1] {pack.attached[0].node.uri} |", context)
 
-        ex = rdb.query("written wage statement", {"default": qvec}, as_of=AS_OF, lifecycle=ANY_LIFE,
+        ex = rdb.query("written wage statement", vector=qvec, as_of=AS_OF, lifecycle=ANY_LIFE,
                        filter={"nodes": [S1]}, explain=True)
         assert ex.explain is not None
         self.assertNotIn("segments_total", ex.explain, "storage layout is for audit or admin callers")
         self.assertIn("candidates_per_channel", ex.explain)
-        audited = db.query("written wage statement", {"default": qvec}, as_of=AS_OF, lifecycle=ANY_LIFE,
+        audited = db.query("written wage statement", vectors={"default": qvec}, as_of=AS_OF, lifecycle=ANY_LIFE,
                            filter={"nodes": [S1]}, explain=True)
         assert audited.explain is not None
         self.assertGreaterEqual(audited.explain["segments_total"], 1)
@@ -334,11 +371,31 @@ class LiveNormadTests(unittest.TestCase):
         self.assertNotIn("match", replay.pack.raw.get("items", [{}])[0])
         replay2 = db.replay(pack)
         self.assertIs(replay2.match, True)
-        bad = rdb.replay(record, expect_result_sha256="00" * 32)
+        bad = rdb.replay(AuditRecord(record.request, record.token, "00" * 32))
         self.assertIs(bad.match, False)
-        with self.assertRaises(NormaApiError) as ctx:
+        with self.assertRaises(ForbiddenError) as ctx:
             rdb.replay(record, labels=["group:secret"])
         self.assertEqual(ctx.exception.code, "forbidden")
+
+        view = rdb.at(as_of=AS_OF, lifecycle=ANY_LIFE)
+        self.assertFalse(hasattr(view, "mutate"))
+        self.assertFalse(hasattr(view, "admin"))
+        vp = view.query("written wage statement", filter={"nodes": [S1]})
+        self.assertEqual(vp.request["as_of"], AS_OF)
+        self.assertEqual(vp.context.lifecycle, ANY_LIFE)
+        self.assertIs(rdb.replay(vp.audit_record()).match, True)
+        snap = rdb.snapshot(as_of=AS_OF, lifecycle=ANY_LIFE)
+        self.assertIsNotNone(snap.context.tx)
+        sp = snap.query("written wage statement", filter={"nodes": [S1]})
+        self.assertEqual(sp.context.tx, snap.context.tx)
+        self.assertEqual(sp.request["tx"], snap.context.tx)
+        self.assertIs(rdb.replay(sp.audit_record()).match, True)
+        self.assertEqual(snap.get(S1).versions[0].version_id if snap.get(S1) else None, vid_main)
+        self.assertIsNone(snap.get("/us/ny/lab/none"))
+        early_view = snap.at(as_of="2015-01-01")
+        self.assertEqual(early_view.context.tx, snap.context.tx)
+        self.assertEqual(early_view.query("written wage statement", filter={"nodes": [S1]}).items[0].treatment, [])
+        self.assertIsNone(snap.at(tx=None).query("written wage statement", filter={"nodes": [S1]}).request.get("tx"))
 
         lk = rdb.lookup([S1, "/us/ny/lab/none"], as_of=AS_OF, history=True, lifecycle=ANY_LIFE)
         assert lk.results[0] is not None
@@ -346,101 +403,131 @@ class LiveNormadTests(unittest.TestCase):
         self.assertEqual(lk.results[0].node.uri, S1)
         self.assertEqual(lk.results[0].versions[0].version_id, vid_main)
         self.assertEqual(lk.results[0].versions[0].text, t_main)
-        tx_res = rdb.text([{"version_id": vid_main, "byte_start": 3, "byte_len": 8}], as_of=AS_OF,
-                          lifecycle=ANY_LIFE)
+        tx_res = rdb.text(vid_main, span=(3, 8), as_of=AS_OF, lifecycle=ANY_LIFE)
         assert tx_res.spans[0] is not None
         self.assertEqual(tx_res.spans[0].text, "employee")
-        tr = rdb.traverse(S1, "in", edge_kinds=["exception_to", "invalidates"], as_of=AS_OF, lifecycle=ANY_LIFE)
+        tr = rdb.traverse(S1, direction="in", kinds=["exception_to", "invalidates"], as_of=AS_OF,
+                          lifecycle=ANY_LIFE)
         self.assertEqual(sorted(e.kind for e in tr.entries), ["exception_to", "invalidates"])
         self.assertEqual({e.far.uri for e in tr.entries}, {S3, J1})
-        tr_out = rdb.traverse(S1, "out", as_of=AS_OF, lifecycle=ANY_LIFE, limit=10)
+        tr_out = rdb.traverse(S1, direction="out", as_of=AS_OF, lifecycle=ANY_LIFE, limit=10)
         self.assertEqual([e.kind for e in tr_out.entries], ["uses_term"])
 
-        ch = rdb.changes(from_tx=0, limit=1000)
+        edges = list(view.scan(target="edges", mode="in_force", limit=2))
+        self.assertEqual(sorted(e.kind for e in edges if isinstance(e, normadb.ScanEdgeRow)),
+                         sorted(["uses_term", "defined_by", "exception_to", "decided_in", "overrules", "invalidates"]))
+        first_page = view.with_raw_response.scan(target="edges", limit=2)
+        self.assertEqual(len(first_page.data.edges), 2)
+        self.assertIsNotNone(first_page.data.next_cursor)
+        rows = list(view.scan(limit=1))
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(isinstance(r, normadb.ScanRow) for r in rows))
+
+        first = rdb.with_raw_response.changes(from_tx=0, limit=1000)
+        ch = first.data
         self.assertTrue(any(c.op == "add" and c.entity == "version" and c.id == vid_main for c in ch.changes))
         self.assertTrue(any(c.op == "review" for c in ch.changes))
-        self.assertEqual(ch.next_from_tx, ch.meta.tx if ch.meta else None)
-        self.assertGreaterEqual(len(db.changes(from_tx=0, limit=1000).changes), len(ch.changes))
-        self.assertEqual(rdb.changes(from_tx=ch.next_from_tx or 0).changes, [])
+        self.assertEqual(ch.next_from_tx, first.tx)
+        self.assertEqual(ch.head_tx, first.tx)
+        everything = list(rdb.changes(from_tx=0, limit=1000))
+        self.assertEqual([(c.tx, c.seq) for c in everything], [(c.tx, c.seq) for c in ch.changes])
+        paged_rows = list(rdb.changes(from_tx=0, limit=1))
+        self.assertEqual([(c.tx, c.seq) for c in paged_rows], [(c.tx, c.seq) for c in everything])
+        self.assertGreaterEqual(len(list(db.changes(from_tx=0, limit=1000))), len(everything))
+        self.assertEqual(list(rdb.changes(from_tx=ch.next_from_tx)), [])
+        upto = list(rdb.at(tx=tx_seed).changes(from_tx=0))
+        self.assertTrue(upto and all(c.tx <= tx_seed for c in upto))
 
-        with db.pin(reason="monthly analytics") as snap:
-            files = snap.canonical_files("versions")
+        storage = self.server.dir / "data" / "law"
+        with db.pin(reason="monthly analytics", storage=str(storage)) as pinned:
+            files = pinned.parquet_files("versions")
             self.assertTrue(files and all(f.endswith(".parquet") for f in files), files)
-            self.assertIn("versions", snap.tables())
-            self.assertIn(snap.pin_id, [p.pin_id for p in db.list_pins()])
-        self.assertNotIn(snap.pin_id, [p.pin_id for p in db.list_pins()])
-        pin = db.create_pin(reason="regulatory audit", tx=tx_seed, pin_id="audit-2026-q4")
+            self.assertTrue(all(Path(f).is_file() for f in files), files)
+            self.assertIn("versions", pinned.tables())
+            self.assertEqual(pinned.tx, pinned.pin.tx)
+            pin_id = pinned.pin.pin_id
+            self.assertIn(pin_id, [p.pin_id for p in db.admin.list_pins()])
+        self.assertNotIn(pin_id, [p.pin_id for p in db.admin.list_pins()])
+        pin = db.admin.create_pin("regulatory audit", tx=tx_seed, pin_id="audit-2026-q4")
         self.assertEqual((pin.pin_id, pin.tx), ("audit-2026-q4", tx_seed))
         self.assertEqual(pin.raw.get("created_by"), "alice")
-        db.delete_pin("audit-2026-q4")
-        auto = db.create_pin(reason="head")
+        db.admin.delete_pin("audit-2026-q4")
+        auto = db.admin.create_pin("head")
         self.assertTrue(auto.pin_id.startswith("sdk-"))
-        db.delete_pin(auto.pin_id)
-        for call in (lambda: rdb.manifest(tx_seed), lambda: rdb.view(tx_seed), lambda: rdb.list_pins()):
-            with self.assertRaises(NormaApiError) as ctx:
+        db.admin.delete_pin(auto.pin_id)
+        for call in (lambda: rdb.admin.manifest(tx_seed), lambda: rdb.admin.view(tx_seed),
+                     lambda: rdb.admin.list_pins()):
+            with self.assertRaises(ForbiddenError) as ctx:
                 call()
             self.assertEqual(ctx.exception.status, 403)
-        self.assertEqual(db.manifest(tx_seed)["tx"], tx_seed)
+        self.assertEqual(db.admin.manifest(tx_seed)["tx"], tx_seed)
 
         S4 = "/us/ny/lab/s204"
         t4 = "Holiday pay accrues monthly for seasonal workers."
-        ob = db.batch(producer="overlay-test", commit_on_exit=False)
+        ob = db.batch(producer="overlay-test")
         with ob:
-            ob.nodes.add(S4, "statute_section", "us/ny")
-            v4 = ob.versions.add(S4, t4, "en", tier="machine", valid_from="2000-01-01",
-                                 source="https://example.org/ny/lab/204")
-            ob.passages.add(v4, 0, 0, len(t4.encode()), vectors={"default": unit_vector(204, dim)})
+            ocs = ob.changeset()
+            ocs.node(S4, kind="statute_section", scope="us/ny")
+            ocs.version(S4, text=t4, variant="en", tier="machine", valid_from="2000-01-01",
+                        source="https://example.org/ny/lab/204", passages=whole(t4, unit_vector(204, dim)))
+            ob.add_changeset(ocs)
             st = ob.build()
             self.assertEqual(st.state, "open")
             self.assertTrue(st.raw["overlay_ready"])
-            op = rdb.query("holiday seasonal", as_of=AS_OF, lifecycle=ANY_LIFE, overlay=ob.batch_id)
+            overlay = rdb.with_overlay(ob).at(as_of=AS_OF, lifecycle=ANY_LIFE)
+            self.assertFalse(hasattr(overlay, "mutate"))
+            op = overlay.query("holiday seasonal")
             self.assertEqual(op.replay.level, "overlay")
             self.assertEqual(op.context.overlay, ob.batch_id)
             self.assertEqual(op.items[0].node.uri, S4)
-            with self.assertRaises(NormaApiError):
+            with self.assertRaises(NormaError):
                 rdb.replay(op.audit_record())
+        self.assertEqual(ob.state, "built")
         ob.discard()
+        self.assertEqual(ob.state, "discarded")
 
-        st = db.update_settings({"hidden_context": "flag", "compaction": {"fanout": 4}})
-        self.assertEqual(st["settings"]["hidden_context"], "flag")
-        up = db.update_pack(LEGAL_PACK.replace('version = "1.0.0"', 'version = "1.0.1"', 1))
+        st2 = db.admin.update_settings({"hidden_context": "flag", "compaction": {"fanout": 4}})
+        self.assertEqual(st2["settings"]["hidden_context"], "flag")
+        self.assertEqual(db.admin.settings()["hidden_context"], "flag")
+        up = db.admin.update_pack(LEGAL_PACK.replace('version = "1.0.0"', 'version = "1.0.1"', 1))
         self.assertEqual(up["pack"]["version"], "1.0.1")
         with db.batch(producer="statute-extractor") as b2:
-            b2.nodes.add(S4, "statute_section", "us/ny")
-            v4b = b2.versions.add(S4, t4, "en", tier="machine", valid_from="2000-01-01",
-                                  source="https://example.org/ny/lab/204")
-            b2.passages.add(v4b, 0, 0, len(t4.encode()), vectors={"default": unit_vector(204, dim)})
-        assert b2.result is not None
-        b2_id, vid4 = b2.batch_id, b2.result.id_of(v4b)
-        comp = db.compact(all_segments=True)
+            cs2 = b2.changeset()
+            cs2.node(S4, kind="statute_section", scope="us/ny")
+            v4b = cs2.version(S4, text=t4, variant="en", tier="machine", valid_from="2000-01-01",
+                              source="https://example.org/ny/lab/204", passages=whole(t4, unit_vector(204, dim)))
+            b2.add_changeset(cs2)
+        assert b2.result is not None and b2.batch_id is not None
+        b2_id, vid4 = b2.batch_id, b2.result.version(v4b).id
+        self.assertTrue(v4b.ref.startswith("~v"))
+        comp = db.admin.compact(all=True)
         self.assertTrue(comp["compacted"], comp)
         self.assertGreaterEqual(len(comp["removed_segments"]), 2)
-        rep = db.verify()
+        rep = db.admin.verify()
         self.assertTrue(rep.passed, rep.raw)
         self.assertEqual(len(rep.checks), 5)
         self.assertIs(rdb.replay(record).match, True)
 
-        rb = db.rollback(b2_id, reason="bad extraction")
+        rb = db.admin.rollback(b2_id, reason="bad extraction")
         assert rb.tx is not None
         lk = rdb.lookup([S4], as_of=AS_OF, lifecycle=ANY_LIFE)
         self.assertTrue(lk.results[0] is None or not lk.results[0].versions)
-        er = db.erase([("version", vid4)], reason="gdpr request")
+        er = db.erase(("version", vid4), reason="gdpr request")
         assert er.tx is not None and er.tx > rb.tx
-        with self.assertRaises(NormaApiError):
-            reader_c.database("law").erase([("version", vid_main)], reason="nope")
-        self.assertTrue(db.verify(["chain", "files"]).passed)
-
+        with self.assertRaises(ForbiddenError):
+            reader_c.database("law").erase(("version", vid_main), reason="nope")
+        self.assertTrue(db.admin.verify(["chain", "files"]).passed)
 
     def test_clinical_pack_end_to_end(self) -> None:
         try:
             self._clinical()
-        except NormaApiError as e:
+        except NormaError as e:
             self._fail_with_log(e)
 
     def _clinical(self) -> None:
         admin = self.server.client("admin")
         db = admin.create_database("clinic", CLINICAL_PACK)
-        self.assertEqual(db.head().pack["id"], "clinical")
+        self.assertEqual(db.admin.head().pack["id"], "clinical")
         DOSING, BOXED, WARF = "/label/warfarin/dosing", "/label/warfarin/boxed", "/substance/warfarin"
         CI, TRIAL, COMM = "/ci/warfarin-pregnancy", "/trial/1", "/comm/2023-1"
         t_dose = "Individualize warfarin dosing based on INR response."
@@ -450,44 +537,44 @@ class LiveNormadTests(unittest.TestCase):
         t_comm = "The dosing section is withdrawn pending relabelling."
         dim = 768
         vec_dose = unit_vector(31, dim)
-        m = {"tier": "machine", "valid_from": "2000-01-01"}
+        m: dict[str, Any] = {"tier": "machine", "valid_from": "2000-01-01"}
         src = "https://example.org/label"
         with db.batch(producer="label-extractor", producer_version="2.0") as b:
-            b.nodes.add(DOSING, "label_section", "us")
-            b.nodes.add(BOXED, "label_section", "us")
-            b.nodes.add(WARF, "substance", "us", attrs={"inn": "warfarin"})
-            b.nodes.add(CI, "contraindication", "us")
-            b.nodes.add(TRIAL, "trial_result", "us", attrs={"registry_id": "NCT000001"})
-            b.nodes.add(COMM, "safety_communication", "us")
-            v_dose = b.versions.add(DOSING, t_dose, "en", ref="dose", source=src, **m)
-            v_boxed = b.versions.add(BOXED, t_boxed, "en", ref="boxed", source=src, **m)
-            v_ci = b.versions.add(CI, t_ci, "en", ref="ci", source=src, evidence=[span("boxed", 0, 22)], **m)
-            v_trial = b.versions.add(TRIAL, t_trial, "en", ref="trial", source=src, evidence=[span("boxed", 0, 9)], **m)
-            v_comm = b.versions.add(COMM, t_comm, "en", ref="comm", source=src, tier="machine", valid_from="2023-05-01")
-            for i, (v, t) in enumerate([(v_dose, t_dose), (v_boxed, t_boxed), (v_ci, t_ci),
-                                        (v_trial, t_trial), (v_comm, t_comm)]):
-                b.passages.add(v, 0, 0, len(t.encode()),
-                               vectors={"default": vec_dose if v is v_dose else unit_vector(500 + i, dim)})
-            b.edges.add("about_substance", DOSING, WARF, ref="d_about", source=src, **m)
-            b.edges.add("about_substance", BOXED, WARF, ref="b_about", source=src, **m)
-            b.edges.add("boxed_warning_for", BOXED, WARF, ref="bw", source=src, evidence=span(v_boxed, 0, 22), **m)
-            b.edges.add("about_substance", CI, WARF, ref="ci_about", source=src, **m)
-            b.edges.add("contraindicated_with", CI, WARF, ref="ci_with", source=src, evidence=span(v_ci, 0, 30), **m)
-            b.edges.add("supported_by", CI, TRIAL, ref="ci_sup", source=src, evidence=span(v_ci, 0, 8), **m)
-            b.edges.add("withdraws", COMM, DOSING, ref="wd", source=src, severity=200, evidence=span(v_comm, 0, 26),
-                        tier="machine", valid_from="2023-05-01")
+            cs = b.changeset()
+            cs.node(DOSING, kind="label_section", scope="us")
+            cs.node(BOXED, kind="label_section", scope="us")
+            cs.node(WARF, kind="substance", scope="us", attrs={"inn": "warfarin"})
+            cs.node(CI, kind="contraindication", scope="us")
+            cs.node(TRIAL, kind="trial_result", scope="us", attrs={"registry_id": "NCT000001"})
+            cs.node(COMM, kind="safety_communication", scope="us")
+            cs.version(DOSING, text=t_dose, variant="en", ref="dose", source=src, passages=whole(t_dose, vec_dose), **m)
+            v_boxed = cs.version(BOXED, text=t_boxed, variant="en", ref="boxed", source=src,
+                                 passages=whole(t_boxed, unit_vector(501, dim)), **m)
+            v_ci = cs.version(CI, text=t_ci, variant="en", ref="ci", source=src, evidence=[span("boxed", 0, 22)],
+                              passages=whole(t_ci, unit_vector(502, dim)), **m)
+            cs.version(TRIAL, text=t_trial, variant="en", ref="trial", source=src, evidence=[span("boxed", 0, 9)],
+                       passages=whole(t_trial, unit_vector(503, dim)), **m)
+            v_comm = cs.version(COMM, text=t_comm, variant="en", ref="comm", source=src, tier="machine",
+                                valid_from="2023-05-01", passages=whole(t_comm, unit_vector(504, dim)))
+            cs.edge("about_substance", DOSING, WARF, ref="d_about", source=src, **m)
+            cs.edge("about_substance", BOXED, WARF, ref="b_about", source=src, **m)
+            cs.edge("boxed_warning_for", BOXED, WARF, ref="bw", source=src, evidence=span(v_boxed, 0, 22), **m)
+            cs.edge("about_substance", CI, WARF, ref="ci_about", source=src, **m)
+            cs.edge("contraindicated_with", CI, WARF, ref="ci_with", source=src, evidence=span(v_ci, 0, 30), **m)
+            cs.edge("supported_by", CI, TRIAL, ref="ci_sup", source=src, evidence=span(v_ci, 0, 8), **m)
+            cs.edge("withdraws", COMM, DOSING, ref="wd", source=src, severity=200, evidence=span(v_comm, 0, 26),
+                    tier="machine", valid_from="2023-05-01")
+            b.add_changeset(cs)
         res = b.result
         assert res is not None and res.committed
         eid = res.assigned["edges"]
 
         for who in ("bob", "carol"):
-            out = self.server.client(who).database("clinic").reviews(
-                [{"target": ("edge", eid["bw"]), "verdict": "approve"}], apply=True
-            )
+            out = self.server.client(who).database("clinic").review(("edge", eid["bw"]), verdict="approve")
         self.assertTrue(out.targets[0].verified)
 
         rdb = self.server.client("reader").database("clinic")
-        pack = rdb.query("warfarin dosing INR", {"default": blend(vec_dose, unit_vector(9, dim), 0.2)},
+        pack = rdb.query("warfarin dosing INR", vector=blend(vec_dose, unit_vector(9, dim), 0.2),
                          as_of=AS_OF, lifecycle=ANY_LIFE, filter={"nodes": [DOSING]})
         self.assertEqual([i.node.uri for i in pack.items], [DOSING])
         it = pack.items[0]
@@ -511,34 +598,95 @@ class LiveNormadTests(unittest.TestCase):
         self.assertEqual(it.treatment[0].edge_id, eid["wd"])
         assert it.treatment[0].excerpt is not None
         self.assertEqual(it.treatment[0].excerpt.text, t_comm[:26])
+        self.assertIn(f"WARNING: 1 by {COMM} (withdraws, 200)", pack.format_context())
         replay = rdb.replay(pack.audit_record())
         self.assertIs(replay.match, True)
         self.assertEqual(replay.pack.result_sha256, pack.result_sha256)
         early = rdb.query("warfarin dosing INR", as_of="2022-01-01", lifecycle=ANY_LIFE, filter={"nodes": [DOSING]})
         self.assertEqual(early.items[0].treatment, [])
-        self.assertTrue(db.verify().passed)
-
+        self.assertTrue(db.admin.verify().passed)
 
     def test_errors_carry_codes_and_tx(self) -> None:
         admin = self.server.client("admin")
-        with self.assertRaises(NormaApiError) as ctx:
-            admin.database("missing-db").head()
+        with self.assertRaises(NotFoundError) as ctx:
+            admin.database("missing-db").admin.head()
         self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "not_found"))
-        with self.assertRaises(NormaApiError) as ctx:
+        self.assertIsNotNone(ctx.exception.request_id)
+        with self.assertRaises(ForbiddenError) as forbidden:
             self.server.client("reader").create_database("nope", LEGAL_PACK)
-        self.assertEqual(ctx.exception.status, 403)
-        with self.assertRaises(NormaApiError) as ctx:
-            Client(self.server.url, token="bad").database("x").head()
-        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(forbidden.exception.status, 403)
+        with self.assertRaises(UnauthenticatedError) as unauth:
+            NormaClient(self.server.url, token="bad").database("x").admin.head()
+        self.assertEqual(unauth.exception.status, 401)
+
+    def test_async_client_end_to_end(self) -> None:
+        try:
+            asyncio.run(self._async())
+        except NormaError as e:
+            self._fail_with_log(e)
+
+    async def _async(self) -> None:
+        async with self.server.async_client("admin") as client:
+            self.assertEqual((await client.health())["status"], "ready")
+            db = await client.create_database("async-law", LEGAL_PACK)
+            self.assertEqual(db.created["name"], "async-law")
+            uri = "/us/ny/lab/s501"
+            text = "Employers shall post the notice.\n\nThe notice lists every paid holiday."
+            cs = ChangeSet(producer="async-extractor", producer_version="1.0")
+            cs.node(uri, kind="statute_section", scope="us/ny")
+            v = cs.version(uri, text=text, variant="en", tier="machine", valid_from="2000-01-01",
+                           source="https://example.org/ny/lab/501", passages=chunk_paragraphs(text))
+            cs.node("/us/ny/lab/s502", kind="statute_section", scope="us/ny")
+            cs.version("/us/ny/lab/s502", text="Holiday pay doubles on public holidays.", variant="en",
+                       tier="machine", valid_from="2000-01-01", source="https://example.org/ny/lab/502")
+            out = await db.mutate(cs)
+            handle = out.version(v)
+            self.assertIsNotNone(handle.state_hash)
+            view = db.at(tx=out.tx, as_of=AS_OF, lifecycle=ANY_LIFE)
+            pack = await view.query("paid holiday notice", filter={"nodes": [uri]})
+            self.assertEqual([i.node.uri for i in pack.items], [uri])
+            self.assertEqual(pack.context.tx, out.tx)
+            self.assertIs((await db.replay(pack.audit_record())).match, True)
+            rows = [r async for r in view.scan(limit=1)]
+            self.assertEqual(len(rows), 2)
+            raw = await view.with_raw_response.lookup([uri])
+            self.assertEqual(raw.data.results[0].versions[0].version_id if raw.data.results[0] else None, handle.id)
+            item = await view.get(uri)
+            assert item is not None
+            self.assertEqual(item.versions[0].text, text)
+            snap = await db.snapshot(as_of=AS_OF, lifecycle=ANY_LIFE)
+            self.assertEqual(snap.context.tx, out.tx)
+            changes = [c async for c in db.changes(from_tx=0, limit=1)]
+            self.assertTrue(any(c.id == handle.id and c.entity == "version" for c in changes))
+            patched = await db.update_version_state(handle.id, valid_to="2030-01-01", correction="sunset clause",
+                                                    expect_state_hash=handle.state_hash)
+            self.assertNotEqual(patched.state_hashes.version(handle.id), handle.state_hash)
+            with self.assertRaises(ConflictError):
+                await db.update_version_state(handle.id, valid_to="2031-01-01", correction="again",
+                                              expect_state_hash=handle.state_hash)
+            async with db.pin("async audit") as pinned:
+                self.assertEqual(pinned.tx, pinned.pin.tx)
+                self.assertGreater(pinned.tx, out.tx)
+                self.assertIn(pinned.pin.pin_id, [p.pin_id for p in await db.admin.list_pins()])
+            self.assertNotIn(pinned.pin.pin_id, [p.pin_id for p in await db.admin.list_pins()])
+            async with db.batch(producer="async-batch") as batch:
+                bcs = batch.changeset()
+                bcs.node("/us/ny/lab/s503", kind="statute_section", scope="us/ny")
+                bv = bcs.version("/us/ny/lab/s503", text="Batched via async.", tier="machine",
+                                 valid_from="2000-01-01", source="https://example.org/ny/lab/503")
+                batch.add_changeset(bcs)
+            assert batch.result is not None
+            self.assertIsInstance(batch.result.version(bv).id, int)
+            self.assertTrue((await db.admin.verify(["chain"])).passed)
 
     def test_system_of_record_end_to_end(self) -> None:
         try:
             self._system_of_record()
-        except NormaApiError as e:
+        except NormaError as e:
             self._fail_with_log(e)
 
     def _expect_error(self, status: int, code: str, fn: Any, *args: Any, **kwargs: Any) -> None:
-        with self.assertRaises(NormaApiError) as ctx:
+        with self.assertRaises(NormaError) as ctx:
             fn(*args, **kwargs)
         self.assertEqual((ctx.exception.status, ctx.exception.code), (status, code))
 
@@ -546,150 +694,152 @@ class LiveNormadTests(unittest.TestCase):
         admin = self.server.client("admin")
         created = admin.create_database("sor", LEGAL_PACK, start_committer=True)
         self.assertEqual(created.created["name"], "sor")
-        page = admin.list_databases(prefix="so")
-        self.assertIn("sor", [d.name for d in page.databases])
-        self.assertIn("sor", [d.name for d in admin.list_all_databases()])
-        info = admin.get_database("sor")
+        self.assertIn("sor", [d.name for d in admin.list_databases(prefix="so")])
+        self.assertIn("sor", [d.name for d in admin.list_databases(limit=1)])
+        first_page = admin.with_raw_response.list_databases(prefix="so")
+        self.assertIn("sor", [d.name for d in first_page.data.databases])
+        db = admin.database("sor")
+        info = db.admin.info()
         self.assertEqual(info.pack["id"], "legal")
         self.assertGreaterEqual(info.tx, 1)
 
-        db = admin.database("sor")
         bob = self.server.client("bob").database("sor")
         carol = self.server.client("carol").database("sor")
         s1, s2, s3, instr = "/us/ny/lab/s301", "/us/ny/lab/s302", "/us/ny/lab/s303", "/us/ny/lab"
 
-        def src(u: str) -> dict[str, Any]:
-            return {"uri": f"https://example.org{u}", "producer": "extractor"}
+        def src(u: str) -> str:
+            return f"https://example.org{u}"
 
-        def m() -> dict[str, Any]:
-            return {"tier": "machine", "valid_from": "2020-01-01"}
-
-        mutation = {
-            "nodes": [
-                {"uri": s1, "kind": "statute_section", "scope": "us/ny"},
-                {"uri": instr, "kind": "instrument", "scope": "us/ny"},
-            ],
-            "versions": [
-                {
-                    "ref": "v1",
-                    "node": s1,
-                    "text": "Employers shall pay wages at least monthly.",
-                    "source": src(s1),
-                    "state": m(),
-                    "passages": [{"vectors": {"default": unit_vector(301, 1024)}}],
-                }
-            ],
-            "edges": [{"ref": "e1", "kind": "part_of", "src": s1, "dst": instr, "source": src(s1), "state": m()}],
-        }
-        out = db.mutate(mutation, idempotency_key="sor-seed")
+        m: dict[str, Any] = {"tier": "machine", "valid_from": "2020-01-01"}
+        t1 = "Employers shall pay wages at least monthly."
+        seed = ChangeSet(producer="extractor")
+        seed.node(s1, kind="statute_section", scope="us/ny")
+        seed.node(instr, kind="instrument", scope="us/ny")
+        rv1 = seed.version(s1, ref="v1", text=t1, source=src(s1), passages=whole(t1, unit_vector(301, 1024)), **m)
+        re1 = seed.edge("part_of", s1, instr, ref="e1", source=src(s1), **m)
+        rm1 = seed.mention(rv1, byte_start=0, byte_len=9, surface="Employers", source=src(s1))
+        out = db.mutate(seed, idempotency_key="sor-seed")
         self.assertFalse(out.idempotent_replay)
-        v1, e1 = out.version("v1"), out.edge("e1")
-        assert v1 is not None and e1 is not None
-        h1 = out.state_hashes.version(v1)
+        hv1, he1 = out.version(rv1), out.edge(re1)
+        v1, e1 = hv1.id, he1.id
+        h1 = hv1.state_hash
         assert h1 is not None
-        replay = db.mutate(mutation, idempotency_key="sor-seed")
+        self.assertEqual(out.state_hashes.version(v1), h1)
+        self.assertEqual(out.version("v1"), hv1)
+        mention_id = out.mention(rm1)
+        replay = db.mutate(seed, idempotency_key="sor-seed")
         self.assertTrue(replay.idempotent_replay)
         self.assertEqual(replay.tx, out.tx)
-        near = db.query(vectors={"default": unit_vector(301, 1024)}, as_of="2024-06-01", lifecycle=ANY_LIFE)
+        near = db.query(vector=unit_vector(301, 1024), as_of="2024-06-01", lifecycle=ANY_LIFE)
         self.assertEqual(near.items[0].version.version_id, v1)
 
-        looked = db.lookup(uris=[s1], as_of="2024-06-01", lifecycle=ANY_LIFE).results[0]
+        looked = db.get(s1, as_of="2024-06-01", lifecycle=ANY_LIFE)
         assert looked is not None
         self.assertEqual(looked.versions[0].version_id, v1)
         self.assertEqual(looked.versions[0].state_hash, h1)
 
-        cv = db.create_version(
-            {
-                "node": {"uri": s2, "kind": "statute_section", "scope": "us/ny"},
-                "variant": "en",
-                "text": "Overtime is paid at time and a half.",
-                "source": src(s2),
-                "state": m(),
-            },
-            idempotency_key="sor-cv",
-        )
-        v2 = cv.version_id
-        assert v2 is not None and cv.tx is not None and out.tx is not None
-        self.assertGreater(cv.tx, out.tx)
+        resolved = db.resolve_mention(mention_id, node_uri=instr)
+        assert resolved.tx is not None and out.tx is not None
+        self.assertGreater(resolved.tx, out.tx)
 
-        patched = db.update_version_state(v1, {"valid_to": "2030-01-01"}, expect_state_hash=h1)
+        t2 = "Overtime is paid at time and a half."
+        single = ChangeSet(producer="extractor")
+        single.node(s2, kind="statute_section", scope="us/ny")
+        rv2 = single.version(s2, variant="en", text=t2, source=src(s2), **m)
+        cv = db.mutate(single, idempotency_key="sor-cv")
+        v2 = cv.version(rv2).id
+        assert cv.tx is not None
+        self.assertGreater(cv.tx, resolved.tx)
+
+        with self.assertRaises(InvariantViolationError) as k13:
+            db.update_version_state(v1, valid_to="2030-01-01", expect_state_hash=h1)
+        self.assertEqual((k13.exception.status, k13.exception.rule), (None, "K13"))
+        patched = db.update_version_state(v1, valid_to="2030-01-01", correction="sunset clause enacted",
+                                          expect_state_hash=h1)
         h2 = patched.state_hashes.version(v1)
         assert h2 is not None
         self.assertNotEqual(h1, h2)
-        self._expect_error(409, "conflict", db.update_version_state, v1, {"valid_to": "2030-01-01"}, expect_state_hash=h1)
+        with self.assertRaises(ConflictError) as conflict:
+            db.update_version_state(v1, valid_to="2030-01-01", correction="sunset clause enacted",
+                                    expect_state_hash=h1)
+        self.assertEqual((conflict.exception.status, conflict.exception.code), (409, "conflict"))
 
-        review = [{"target": ("version", v1), "verdict": "approve", "expect_state_hash": h2}]
-        first = bob.reviews(review, apply=True, idempotency_key="sor-review-bob")
+        first = bob.review(("version", v1), verdict="approve", idempotency_key="sor-review-bob")
         self.assertFalse(first.idempotent_replay)
         self.assertFalse(first.targets[0].verified)
-        again = bob.reviews(review, apply=True, idempotency_key="sor-review-bob")
+        again = bob.review(("version", v1), verdict="approve", idempotency_key="sor-review-bob")
         self.assertTrue(again.idempotent_replay)
         self.assertEqual(again.tx, first.tx)
-        done = carol.reviews([{"target": ("version", v1), "verdict": "approve"}], apply=True)
+        done = carol.review(("version", v1), verdict="approve")
         self.assertTrue(done.targets[0].verified, done.raw)
-        edge_ok = bob.reviews([{"target": ("edge", e1), "verdict": "approve"}], apply=True, idempotency_key="sor-edge-bob")
+        edge_ok = bob.review(he1, verdict="approve", idempotency_key="sor-edge-bob")
         self.assertTrue(edge_ok.targets[0].verified, edge_ok.raw)
 
         retracted = db.retract_version(v1, note="withdrawn")
         assert retracted.tx is not None and done.tx is not None
         self.assertGreater(retracted.tx, done.tx)
         db.retract_edge(e1, idempotency_key="sor-re")
-        gone = db.lookup(uris=[s1], as_of="2024-06-01", lifecycle="retracted").results[0]
+        gone = db.get(s1, as_of="2024-06-01", lifecycle="retracted")
         assert gone is not None
         self.assertEqual(gone.versions[0].lifecycle, "retracted")
 
-        e_first = db.erase([("version", v2)], reason="duplicate", idempotency_key="sor-erase")
+        e_first = db.erase(("version", v2), reason="duplicate", idempotency_key="sor-erase")
         self.assertFalse(e_first.idempotent_replay)
-        e_again = db.erase([("version", v2)], reason="duplicate", idempotency_key="sor-erase")
+        e_again = db.erase(("version", v2), reason="duplicate", idempotency_key="sor-erase")
         self.assertTrue(e_again.idempotent_replay)
         self.assertEqual(e_again.tx, e_first.tx)
 
-        def payload(text: str) -> dict[str, Any]:
-            return {
-                "nodes": [{"uri": s3, "kind": "statute_section", "scope": "us/ny"}],
-                "versions": [
-                    {"ref": "d1", "node": s3, "variant": "en", "text": text, "source": src(s3), "state": m(), "passages": [{}]}
-                ],
-            }
+        def payload(text: str) -> ChangeSet:
+            cs = ChangeSet(producer="extractor")
+            cs.node(s3, kind="statute_section", scope="us/ny")
+            cs.version(s3, ref="d1", variant="en", text=text, source=src(s3), passages=whole(text), **m)
+            return cs
 
-        draft = db.create_draft(payload("Rest breaks (draft)"))
+        draft = db.drafts.create(payload("Rest breaks (draft)"))
         self.assertEqual(draft.draft_rev, 1)
-        self.assertIn(draft.draft_id, [d.draft_id for d in db.list_drafts()])
-        saved = db.save_draft(draft.draft_id, payload("Rest breaks of thirty minutes."), expect_rev=1)
+        self.assertIn(draft.draft_id, [d.draft_id for d in db.drafts.list()])
+        saved = db.drafts.update(draft.draft_id, payload("Rest breaks of thirty minutes."), expect_rev=1)
         self.assertEqual(saved.draft_rev, 2)
-        self._expect_error(409, "conflict", db.save_draft, draft.draft_id, payload("stale"), expect_rev=1)
-        got = db.get_draft(draft.draft_id)
+        self._expect_error(409, "conflict", db.drafts.update, draft.draft_id, payload("stale"), expect_rev=1)
+        got = db.drafts.get(draft.draft_id)
         self.assertEqual(got.payload["nodes"][0]["uri"], s3)
-        preview = db.preview_draft(draft.draft_id)
+        preview = db.drafts.preview(draft.draft_id)
         self.assertTrue(preview.valid, preview.raw)
-        submitted = db.submit_draft(draft.draft_id)
+        submitted = db.drafts.submit(draft.draft_id)
         self.assertTrue(submitted.draft_deleted)
-        self.assertIsNotNone(submitted.version("d1"))
-        self._expect_error(404, "not_found", db.get_draft, draft.draft_id)
+        self.assertIsInstance(submitted.version("d1").id, int)
+        self._expect_error(404, "not_found", db.drafts.get, draft.draft_id)
 
         def item(uri: str, text: str) -> dict[str, Any]:
             return {"uri": uri, "kind": "statute_section", "scope": "us/ny", "variant": "en", "text": text,
-                    "source": src(uri), "state": m()}
+                    "source": {"uri": src(uri), "producer": "extractor"}, "state": dict(m)}
 
         s310 = "/us/ny/lab/s310"
-        synced = db.sync({"mode": "upsert", "items": [item(s310, "Synced text.")]}, idempotency_key="sor-sync")
+        synced = db.sync([item(s310, "Synced text.")], mode="upsert", idempotency_key="sor-sync")
         self.assertEqual(synced.counts.versions_added, 1, synced.raw)
         self.assertIsNotNone(synced.tx)
-        self.assertIsNotNone(synced.version(s310, "en"))
-        unchanged = db.sync({"mode": "upsert", "items": [item(s310, "Synced text.")]})
+        self.assertIsInstance(synced.version(s310, "en").id, int)
+        unchanged = db.sync([item(s310, "Synced text.")], mode="upsert")
         self.assertEqual(unchanged.counts.versions_unchanged, 1, unchanged.raw)
-        dry = db.sync({"mode": "upsert", "dry_run": True, "items": [item(s310, "Changed text.")]})
+        dry = db.sync([item(s310, "Changed text.")], mode="upsert", dry_run=True)
         self.assertTrue(dry.dry_run)
         self.assertIsNone(dry.tx)
-        bulk = db.sync_bulk({"mode": "upsert", "items": [item("/us/ny/lab/s311", "Bulk synced.")]})
+        bulk = db.sync_bulk([item("/us/ny/lab/s311", "Bulk synced.")], mode="upsert")
         self.assertEqual(bulk.counts.versions_added, 1, bulk.raw)
+
+        redirected = db.redirect_node("/us/ny/lab/s311", to_uri=s310)
+        assert redirected.tx is not None and bulk.tx is not None
+        self.assertGreater(redirected.tx, bulk.tx)
+        moved = db.get("/us/ny/lab/s311", as_of="2024-06-01", lifecycle=ANY_LIFE)
+        assert moved is not None
+        self.assertEqual(moved.node.uri, s310)
 
         storage = f"file://{self.server.dir / 'data' / 'sor'}"
         self.assertTrue(admin.unmount_database("sor").unmounted)
         mounted = admin.mount_database("sor", storage)
         self.assertTrue(mounted.mounted)
         self.assertFalse(mounted.already_mounted)
-        self.assertGreaterEqual(mounted.tx, bulk.tx or 0)
+        self.assertGreaterEqual(mounted.tx, redirected.tx)
         self.assertTrue(admin.mount_database("sor", storage).already_mounted)
         deleted = admin.delete_database("sor")
         self.assertTrue(deleted.deleted)

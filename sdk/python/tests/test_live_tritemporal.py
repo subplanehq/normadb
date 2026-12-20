@@ -3,7 +3,7 @@
 Drives the assertion-time axis (``asserted_at`` / ``assertion_cutoff``)
 through the public SDK surface on both reference packs:
 
-- the motivating amendment (spec plan §6.1): an original in force from 2020
+- the motivating amendment: an original in force from 2020
   and an amendment asserted 2024-12-01, valid from 2024-01-01, read with an
   unbounded and a bounded cutoff through ``query``, ``lookup`` (current and
   history shapes), ``text``, ``traverse`` and ``replay``;
@@ -23,8 +23,16 @@ import unittest
 from typing import Any
 
 import _support
-from normadb import Client, InvalidRequestError, InvariantViolationError, LookupVersion, NormaApiError
-from test_live_e2e import CLINICAL_PACK, LEGAL_PACK, NORMAD, NormadServer
+from normadb import (
+    AuditRecord,
+    InvalidRequestError,
+    InvariantViolationError,
+    LookupVersion,
+    NormaClient,
+    NormaError,
+    PassageSpec,
+)
+from test_live_e2e import CLINICAL_PACK, LEGAL_PACK, NORMAD, NormadServer, whole
 
 ANY_LIFE = ["proposed", "verified"]
 AS_OF = "2024-05-01"
@@ -33,9 +41,9 @@ CUTOFF = "2024-05-01"
 
 def _approve(server: NormadServer, db_name: str, reviewers: list[str], targets: list[tuple[str, int]]) -> None:
     for who in reviewers:
-        server.client(who).database(db_name).reviews(
-            [{"target": t, "verdict": "approve"} for t in targets], apply=True
-        )
+        db = server.client(who).database(db_name)
+        for t in targets:
+            db.review(t, verdict="approve")
 
 
 def _only(lk: Any) -> list[LookupVersion]:
@@ -59,7 +67,7 @@ class LiveTritemporalTests(unittest.TestCase):
     def _run(self, fn: Any) -> None:
         try:
             fn()
-        except NormaApiError as e:
+        except NormaError as e:
             raise AssertionError(f"{e}\n--- normad log ---\n{self.server.log()}") from e
 
 
@@ -80,39 +88,39 @@ class LiveTritemporalTests(unittest.TestCase):
         src = "https://example.org/gazette"
 
         with db.batch(producer="alice", note="originals") as b:
+            cs = b.changeset()
             for uri in (S, K, U):
-                b.nodes.add(uri, "statute_section", "us/ny")
-            b.nodes.add(J, "judgment", "us/ny", attrs={"decision_date": "2024-03-01"})
-            v_orig = b.versions.add(S, t_orig, "en", valid_from="2020-01-01", asserted_at="2019-12-01",
-                                    tier="machine", source=src)
-            v_k = b.versions.add(K, t_k, "en", valid_from="2015-01-01", asserted_at="2014-12-01",
-                                 tier="machine", source=src)
-            v_u = b.versions.add(U, t_u, "en", valid_from="2000-01-01", tier="machine", source=src)
-            v_j = b.versions.add(J, t_j, "en", valid_from="2024-03-01", asserted_at="2024-06-01",
-                                 tier="machine", source=src)
-            for v, t in ((v_orig, t_orig), (v_k, t_k), (v_u, t_u), (v_j, t_j)):
-                b.passages.add(v, 0, 0, len(t.encode()))
-            b.edges.add("invalidates", J, S, ref="inv", severity=200, source=src,
-                        evidence={"version": v_j, "byte_start": 0, "byte_len": 9},
-                        tier="machine", valid_from="2024-03-01", asserted_at="2024-06-01")
+                cs.node(uri, kind="statute_section", scope="us/ny")
+            cs.node(J, kind="judgment", scope="us/ny", attrs={"decision_date": "2024-03-01"})
+            v_orig = cs.version(S, text=t_orig, variant="en", valid_from="2020-01-01", asserted_at="2019-12-01",
+                                tier="machine", source=src, passages=whole(t_orig))
+            v_k = cs.version(K, text=t_k, variant="en", valid_from="2015-01-01", asserted_at="2014-12-01",
+                             tier="machine", source=src, passages=whole(t_k))
+            v_u = cs.version(U, text=t_u, variant="en", valid_from="2000-01-01", tier="machine", source=src,
+                             passages=whole(t_u))
+            v_j = cs.version(J, text=t_j, variant="en", valid_from="2024-03-01", asserted_at="2024-06-01",
+                             tier="machine", source=src, passages=whole(t_j))
+            cs.edge("invalidates", J, S, ref="inv", severity=200, source=src,
+                    evidence={"version": v_j, "byte_start": 0, "byte_len": 9},
+                    tier="machine", valid_from="2024-03-01", asserted_at="2024-06-01")
+            b.add_changeset(cs)
         r1 = b.result
         assert r1 is not None and r1.committed
-        vid_orig, vid_k, vid_u = r1.id_of(v_orig), r1.id_of(v_k), r1.id_of(v_u)
-        eid_inv = r1.assigned["edges"]["inv"]
-        assert vid_orig is not None and vid_k is not None and vid_u is not None
+        vid_orig, vid_k, vid_u = r1.version(v_orig).id, r1.version(v_k).id, r1.version(v_u).id
+        eid_inv = r1.edge("inv").id
         _approve(self.server, "law-tt", ["bob", "carol"],
                  [("version", vid_orig), ("version", vid_k), ("version", vid_u)])
 
         with db.batch(producer="alice", note="amendment and repeal") as b:
-            v_amd = b.versions.add(S, t_amd, "en", valid_from="2024-01-01", asserted_at="2024-12-01",
-                                   tier="machine", source=src)
-            b.passages.add(v_amd, 0, 0, len(t_amd.encode()))
-            v_rep = b.versions.add(K, "", "en", void=True, valid_from="2023-01-01", asserted_at="2022-11-01",
-                                   tier="machine", source=src)
+            cs = b.changeset()
+            v_amd = cs.version(S, text=t_amd, variant="en", valid_from="2024-01-01", asserted_at="2024-12-01",
+                               tier="machine", source=src, passages=whole(t_amd))
+            v_rep = cs.version(K, text="", variant="en", void=True, valid_from="2023-01-01",
+                               asserted_at="2022-11-01", tier="machine", source=src)
+            b.add_changeset(cs)
         r2 = b.result
         assert r2 is not None and r2.committed
-        vid_amd, vid_rep = r2.id_of(v_amd), r2.id_of(v_rep)
-        assert vid_amd is not None and vid_rep is not None
+        vid_amd, vid_rep = r2.version(v_amd).id, r2.version(v_rep).id
         _approve(self.server, "law-tt", ["bob", "carol"], [("version", vid_amd), ("version", vid_rep)])
 
         q = dict(as_of=AS_OF, lifecycle=ANY_LIFE, filter={"nodes": [S]})
@@ -148,14 +156,22 @@ class LiveTritemporalTests(unittest.TestCase):
         self.assertEqual(rp.pack.context.assertion_cutoff, CUTOFF)
         self.assertEqual(rp.pack.request_sha256, pb.request_sha256)
         self.assertIs(rdb.replay(pu).match, True)
-        raw = dict(pu.request, assertion_cutoff=None)
-        nul = rdb.replay(raw, token=pu.replay.token, expect_result_sha256=pu.result_sha256)
+        nul = rdb.replay(AuditRecord(dict(pu.request, assertion_cutoff=None), pu.replay.token, pu.result_sha256))
         self.assertIs(nul.match, True)
         self.assertEqual(nul.pack.request_sha256, pu.request_sha256)
         with self.assertRaises(InvalidRequestError):
-            rdb.replay(pu.audit_record(), assertion_cutoff=CUTOFF)
-        self.assertIs(rdb.replay(pb.audit_record(), assertion_cutoff=CUTOFF).match, True)
-        self.assertIs(rdb.replay(pu.audit_record(), assertion_cutoff=None).match, True)
+            rdb.replay(AuditRecord(dict(pu.request, assertion_cutoff=CUTOFF), pu.replay.token, pu.result_sha256))
+
+        view = rdb.at(as_of=AS_OF, lifecycle=ANY_LIFE, assertion_cutoff=CUTOFF)
+        vb = view.query("overtime premium regular rate", filter={"nodes": [S]})
+        self.assertEqual(vb.result_sha256, pb.result_sha256)
+        self.assertEqual(vb.request_sha256, pb.request_sha256)
+        wide = view.at(assertion_cutoff=None).query("overtime premium regular rate", filter={"nodes": [S]})
+        self.assertNotIn("assertion_cutoff", wide.request)
+        self.assertEqual(wide.result_sha256, pu.result_sha256)
+        per_call = view.query("overtime premium regular rate", filter={"nodes": [S]}, assertion_cutoff=None)
+        self.assertEqual(per_call.result_sha256, pu.result_sha256)
+        self.assertIs(rdb.replay(wide.audit_record()).match, True)
 
         lu = _only(rdb.lookup([S], as_of=AS_OF))
         self.assertEqual([v.version_id for v in lu], [vid_amd])
@@ -182,23 +198,22 @@ class LiveTritemporalTests(unittest.TestCase):
         self.assertEqual([v.version_id for v in hb], [vid_orig], "the amendment is after the cutoff")
         self.assertEqual([e.to_dict() for e in hb[0].effective or []], [{"from": "2020-01-01", "to": None}])
 
-        def span(vid: int) -> dict[str, int]:
-            return {"version_id": vid, "byte_start": 0, "byte_len": 8}
+        tu_orig = rdb.text(vid_orig, span=(0, 8), as_of=AS_OF)
+        tu_amd = rdb.text(vid_amd, span=[(0, 8)], as_of=AS_OF)
+        self.assertIsNone(tu_orig.spans[0], "the original is superseded on as_of")
+        self.assertEqual(tu_amd.spans[0].text if tu_amd.spans[0] else None, "Overtime")
+        tb_orig = rdb.text(vid_orig, span=(0, 8), as_of=AS_OF, assertion_cutoff=CUTOFF)
+        tb_amd = rdb.text(vid_amd, span=(0, 8), as_of=AS_OF, assertion_cutoff=CUTOFF)
+        self.assertEqual(tb_orig.context.assertion_cutoff, CUTOFF)
+        self.assertEqual(tb_orig.spans[0].text if tb_orig.spans[0] else None, "Overtime")
+        self.assertIsNone(tb_amd.spans[0])
 
-        tu = rdb.text([span(vid_orig), span(vid_amd)], as_of=AS_OF)
-        self.assertIsNone(tu.spans[0], "the original is superseded on as_of")
-        self.assertEqual(tu.spans[1].text if tu.spans[1] else None, "Overtime")
-        tb = rdb.text([span(vid_orig), span(vid_amd)], as_of=AS_OF, assertion_cutoff=CUTOFF)
-        self.assertEqual(tb.context.assertion_cutoff, CUTOFF)
-        self.assertEqual(tb.spans[0].text if tb.spans[0] else None, "Overtime")
-        self.assertIsNone(tb.spans[1])
-
-        xu = rdb.traverse(S, "in", edge_kinds=["invalidates"], as_of=AS_OF, lifecycle=ANY_LIFE)
+        xu = rdb.traverse(S, direction="in", kinds=["invalidates"], as_of=AS_OF, lifecycle=ANY_LIFE)
         self.assertEqual([e.edge_id for e in xu.entries], [eid_inv])
         st = xu.entries[0].state
         self.assertEqual((st.valid_from, st.valid_to, st.asserted_at, st.end_asserted_at),
                          ("2024-03-01", None, "2024-06-01", None))
-        xb = rdb.traverse(S, "in", edge_kinds=["invalidates"], as_of=AS_OF, lifecycle=ANY_LIFE,
+        xb = rdb.traverse(S, direction="in", kinds=["invalidates"], as_of=AS_OF, lifecycle=ANY_LIFE,
                           assertion_cutoff=CUTOFF)
         self.assertEqual(xb.context.assertion_cutoff, CUTOFF)
         self.assertEqual(xb.entries, [])
@@ -222,9 +237,15 @@ class LiveTritemporalTests(unittest.TestCase):
         ub = rdb.query("overtime notice requirement", as_of=AS_OF, assertion_cutoff=CUTOFF, filter={"nodes": [U]})
         self.assertEqual(ub.items, [])
         self.assertEqual(ub.omitted.undated_versions, 1)
+        self.assertTrue(ub.has_omissions)
+        self.assertIn("OMITTED: 0 ranked, 0 closure, 1 undated", ub.format_context())
+        self.assertFalse(uu.has_omissions)
+        self.assertNotIn("OMITTED:", uu.format_context())
         self.assertEqual(_only(rdb.lookup([U], as_of=AS_OF, assertion_cutoff=CUTOFF)), [])
         with db.batch(producer="alice") as b:
-            b.state_changes.add(("version", vid_u), asserted_at="1999-12-01")
+            cs = b.changeset()
+            cs.state_change(("version", vid_u), asserted_at="1999-12-01")
+            b.add_changeset(cs)
         ub2 = rdb.query("overtime notice requirement", as_of=AS_OF, assertion_cutoff=CUTOFF, filter={"nodes": [U]})
         self.assertEqual([i.version.version_id for i in ub2.items], [vid_u])
         self.assertEqual(ub2.omitted.undated_versions, 0)
@@ -232,15 +253,20 @@ class LiveTritemporalTests(unittest.TestCase):
         bad = db.batch(producer="alice")
         with self.assertRaises(InvariantViolationError) as ctx:
             with bad:
-                bad.state_changes.add(("version", vid_amd), asserted_at="2024-11-15")
+                cs = bad.changeset()
+                cs.state_change(("version", vid_amd), asserted_at="2024-11-15")
+                bad.add_changeset(cs)
         self.assertIn("K13", str(ctx.exception))
+        self.assertEqual(bad.state, "rejected")
         with db.batch(producer="alice") as b:
-            b.state_changes.add(("version", vid_amd), asserted_at="2024-11-15",
-                                correction="gazette date entered as 2024-12-01 by the extractor")
+            cs = b.changeset()
+            cs.state_change(("version", vid_amd), asserted_at="2024-11-15",
+                            correction="gazette date entered as 2024-12-01 by the extractor")
+            b.add_changeset(cs)
         assert b.result is not None and b.result.committed
         lc = _only(rdb.lookup([S], as_of=AS_OF))
         self.assertEqual(lc[0].asserted_at, "2024-11-15")
-        changes = db.changes(from_tx=(b.result.tx or 1) - 1, limit=100).changes
+        changes = list(db.changes(from_tx=(b.result.tx or 1) - 1, limit=100))
         self.assertTrue(any(c.op == "correct" and c.id == vid_amd for c in changes),
                         [(c.op, c.entity, c.id) for c in changes])
 
@@ -261,38 +287,38 @@ class LiveTritemporalTests(unittest.TestCase):
         src = "https://example.org/label"
 
         with db.batch(producer="label-extractor") as b:
+            cs = b.changeset()
             for uri in (DOSE, SUSP, UND):
-                b.nodes.add(uri, "label_section", "us")
-            b.nodes.add(WARF, "substance", "us")
-            v0 = b.versions.add(DOSE, t0, "en", valid_from="2020-01-01", asserted_at="2019-12-01",
-                                tier="machine", source=src)
-            vs = b.versions.add(SUSP, t_s, "en", valid_from="2010-01-01", asserted_at="2009-12-01",
-                                tier="machine", source=src)
-            vu = b.versions.add(UND, t_u, "en", valid_from="2000-01-01", tier="machine", source=src)
-            for v, t in ((v0, t0), (vs, t_s), (vu, t_u)):
-                b.passages.add(v, 0, 0, len(t.encode()))
-            b.edges.add("about_substance", DOSE, WARF, ref="hist", source=src, tier="machine",
-                        valid_from="2020-01-01", valid_to="2022-01-01",
-                        asserted_at="2019-12-01", end_asserted_at="2024-06-01")
-            b.edges.add("about_substance", SUSP, WARF, ref="open", source=src, tier="machine",
-                        valid_from="2010-01-01", asserted_at="2009-12-01")
+                cs.node(uri, kind="label_section", scope="us")
+            cs.node(WARF, kind="substance", scope="us")
+            v0 = cs.version(DOSE, text=t0, variant="en", valid_from="2020-01-01", asserted_at="2019-12-01",
+                            tier="machine", source=src, passages=whole(t0))
+            vs = cs.version(SUSP, text=t_s, variant="en", valid_from="2010-01-01", asserted_at="2009-12-01",
+                            tier="machine", source=src, passages=whole(t_s))
+            vu = cs.version(UND, text=t_u, variant="en", valid_from="2000-01-01", tier="machine", source=src,
+                            passages=whole(t_u))
+            cs.edge("about_substance", DOSE, WARF, ref="hist", source=src, tier="machine",
+                    valid_from="2020-01-01", valid_to="2022-01-01",
+                    asserted_at="2019-12-01", end_asserted_at="2024-06-01")
+            cs.edge("about_substance", SUSP, WARF, ref="open", source=src, tier="machine",
+                    valid_from="2010-01-01", asserted_at="2009-12-01")
+            b.add_changeset(cs)
         r1 = b.result
         assert r1 is not None and r1.committed
-        vid0, vids, vidu = r1.id_of(v0), r1.id_of(vs), r1.id_of(vu)
-        assert vid0 is not None and vids is not None and vidu is not None
-        e_hist, e_open = r1.assigned["edges"]["hist"], r1.assigned["edges"]["open"]
+        vid0, vids, vidu = r1.version(v0).id, r1.version(vs).id, r1.version(vu).id
+        e_hist, e_open = r1.edge("hist").id, r1.edge("open").id
         _approve(self.server, "clinic-tt", ["bob"], [("version", vid0), ("version", vids), ("version", vidu)])
 
         with db.batch(producer="label-extractor") as b:
-            v1 = b.versions.add(DOSE, t1, "en", valid_from="2024-01-01", asserted_at="2024-12-01",
-                                tier="machine", source=src)
-            b.passages.add(v1, 0, 0, len(t1.encode()))
-            vv = b.versions.add(SUSP, "", "en", void=True, valid_from="2023-01-01", valid_to="2024-01-01",
-                                asserted_at="2022-12-01", tier="machine", source=src)
+            cs = b.changeset()
+            v1 = cs.version(DOSE, text=t1, variant="en", valid_from="2024-01-01", asserted_at="2024-12-01",
+                            tier="machine", source=src, passages=[PassageSpec(0, len(t1.encode()))])
+            vv = cs.version(SUSP, text="", variant="en", void=True, valid_from="2023-01-01", valid_to="2024-01-01",
+                            asserted_at="2022-12-01", tier="machine", source=src)
+            b.add_changeset(cs)
         r2 = b.result
         assert r2 is not None and r2.committed
-        vid1, vidv = r2.id_of(v1), r2.id_of(vv)
-        assert vid1 is not None and vidv is not None
+        vid1, vidv = r2.version(v1).id, r2.version(vv).id
         _approve(self.server, "clinic-tt", ["bob"], [("version", vid1), ("version", vidv)])
 
         q = dict(as_of=AS_OF, filter={"nodes": [DOSE]})
@@ -316,9 +342,9 @@ class LiveTritemporalTests(unittest.TestCase):
         cur = _only(rdb.lookup([DOSE], as_of="2023-06-01"))
         self.assertEqual((cur[0].version_id, cur[0].effective_to), (vid0, "2024-01-01"))
 
-        sp = [{"version_id": vid1, "byte_start": 0, "byte_len": 7}]
-        self.assertEqual(rdb.text(sp, as_of=AS_OF).spans[0].text, "Initial")
-        self.assertIsNone(rdb.text(sp, as_of=AS_OF, assertion_cutoff=CUTOFF).spans[0])
+        initial = rdb.text(vid1, span=(0, 7), as_of=AS_OF).spans[0]
+        self.assertEqual(initial.text if initial else None, "Initial")
+        self.assertIsNone(rdb.text(vid1, span=(0, 7), as_of=AS_OF, assertion_cutoff=CUTOFF).spans[0])
 
         self.assertEqual(_only(rdb.lookup([SUSP], as_of="2023-06-01")), [])
         self.assertEqual([v.version_id for v in _only(rdb.lookup([SUSP], as_of=AS_OF))], [vids])
@@ -336,30 +362,39 @@ class LiveTritemporalTests(unittest.TestCase):
         self.assertEqual((cs[0].effective_from, cs[0].effective_to), ("2024-01-01", None))
 
         day = "2023-06-01"
-        xu = rdb.traverse(DOSE, "out", edge_kinds=["about_substance"], as_of=day, lifecycle=ANY_LIFE)
+        xu = rdb.traverse(DOSE, direction="out", kinds=["about_substance"], as_of=day, lifecycle=ANY_LIFE)
         self.assertEqual(xu.entries, [], "the edge ended on 2022-01-01")
-        xb = rdb.traverse(DOSE, "out", edge_kinds=["about_substance"], as_of=day, lifecycle=ANY_LIFE,
+        xb = rdb.traverse(DOSE, direction="out", kinds=["about_substance"], as_of=day, lifecycle=ANY_LIFE,
                           assertion_cutoff=CUTOFF)
         self.assertEqual([e.edge_id for e in xb.entries], [e_hist], "its end was published after the cutoff")
         st = xb.entries[0].state
         self.assertEqual((st.valid_to, st.asserted_at, st.end_asserted_at), ("2022-01-01", "2019-12-01", "2024-06-01"))
 
         with db.batch(producer="label-extractor") as b:
-            b.state_changes.add(("edge", e_open), valid_to="2025-01-01", end_asserted_at="2024-11-01")
+            cs = b.changeset()
+            cs.state_change(("edge", e_open), valid_to="2025-01-01", end_asserted_at="2024-11-01")
+            b.add_changeset(cs)
         assert b.result is not None and b.result.committed
-        xo = rdb.traverse(SUSP, "out", edge_kinds=["about_substance"], as_of=AS_OF, lifecycle=ANY_LIFE)
+        xo = rdb.traverse(SUSP, direction="out", kinds=["about_substance"], as_of=AS_OF, lifecycle=ANY_LIFE)
         self.assertEqual((xo.entries[0].state.valid_to, xo.entries[0].state.end_asserted_at),
                          ("2025-01-01", "2024-11-01"))
         bad = db.batch(producer="label-extractor")
         with self.assertRaises(InvariantViolationError) as ctx:
             with bad:
-                bad.state_changes.add(("edge", e_open), end_asserted_at="2024-10-01")
+                cs = bad.changeset()
+                cs.state_change(("edge", e_open), end_asserted_at="2024-10-01")
+                bad.add_changeset(cs)
         self.assertIn("K13", str(ctx.exception))
+        with self.assertRaises(InvariantViolationError) as local:
+            db.update_edge_state(e_open, valid_to="2026-01-01")
+        self.assertEqual((local.exception.status, local.exception.rule), (None, "K13"))
         with db.batch(producer="label-extractor") as b:
-            b.state_changes.add(("edge", e_open), end_asserted_at="2024-10-01",
-                                correction="end notice dated 2024-10-01, not 2024-11-01")
+            cs = b.changeset()
+            cs.state_change(("edge", e_open), end_asserted_at="2024-10-01",
+                            correction="end notice dated 2024-10-01, not 2024-11-01")
+            b.add_changeset(cs)
         assert b.result is not None and b.result.committed and b.result.tx is not None
-        changes = db.changes(from_tx=b.result.tx - 1, limit=100).changes
+        changes = list(db.changes(from_tx=b.result.tx - 1, limit=100))
         self.assertTrue(any(c.op == "correct" and c.entity == "edge" and c.id == e_open for c in changes),
                         [(c.op, c.entity, c.id) for c in changes])
 
@@ -371,14 +406,17 @@ class LiveTritemporalTests(unittest.TestCase):
         self.assertNotIn(vidu, [i.version.version_id for i in ub.items])
         self.assertEqual(ub.omitted.undated_versions, 1)
         self.assertIs(rdb.replay(ub.audit_record()).match, True)
-        self.assertTrue(db.verify().passed)
+        self.assertTrue(db.admin.verify().passed)
 
 
     def test_invalid_cutoff_is_rejected_locally(self) -> None:
-        c: Client = self.server.client("reader")
-        with self.assertRaises(Exception) as ctx:
+        c: NormaClient = self.server.client("reader")
+        with self.assertRaises(InvalidRequestError) as ctx:
             c.database("whatever").lookup(["/x"], assertion_cutoff="May 2024")
         self.assertIn("assertion_cutoff", str(ctx.exception))
+        self.assertEqual((ctx.exception.status, ctx.exception.param), (None, "assertion_cutoff"))
+        with self.assertRaises(InvalidRequestError):
+            c.database("whatever").at(assertion_cutoff="May 2024")
 
 
 if __name__ == "__main__":
