@@ -1,5 +1,8 @@
-//! UTF-8 byte spans (K4). Spans are byte ranges over a version's UTF-8
-//! text and must start and end on character boundaries.
+//! UTF-8 byte spans (K4) and client-side chunking into passages. Spans
+//! are byte ranges over a version's UTF-8 text and must start and end on
+//! character boundaries.
+
+use normadb_protocol::InlinePassage;
 
 /// Checks the span `byte_start .. byte_start + byte_len` against `text`.
 ///
@@ -111,4 +114,106 @@ pub fn find_span(text: &str, needle: &str) -> Option<(u32, u32)> {
 )]
 pub fn byte_len(text: &str) -> u32 {
     u32::try_from(text.len()).expect("text longer than u32::MAX bytes")
+}
+
+/// The paragraphs of `text` as inline passages with exact UTF-8 spans.
+/// Paragraphs are separated by one or more blank lines (lines of only
+/// whitespace); the leading and trailing whitespace of each paragraph is
+/// left out of its span.
+///
+/// ```
+/// use normadb_client::chunk_paragraphs;
+/// let p = chunk_paragraphs("  First line\nsecond line \n\n\n Next.\n");
+/// let spans: Vec<_> = p.iter().map(|x| (x.byte_start, x.byte_len)).collect();
+/// assert_eq!(spans, [(Some(2), Some(22)), (Some(29), Some(5))]);
+/// ```
+#[must_use]
+pub fn chunk_paragraphs(text: &str) -> Vec<InlinePassage> {
+    paragraphs(text)
+        .filter_map(|(start, end)| passage(start, end))
+        .collect()
+}
+
+/// As [`chunk_paragraphs`], with a vector for `space` computed by `embed`
+/// from each paragraph's text.
+pub fn chunk_paragraphs_with(
+    text: &str,
+    space: &str,
+    mut embed: impl FnMut(&str) -> Vec<f32>,
+) -> Vec<InlinePassage> {
+    paragraphs(text)
+        .filter_map(|(start, end)| {
+            let p = passage(start, end)?;
+            Some(p.vector(space, embed(text.get(start..end)?)))
+        })
+        .collect()
+}
+
+/// `text` cut into consecutive inline passages of at most `max_bytes`
+/// UTF-8 bytes each, cut on character boundaries; together they cover the
+/// whole text. A character longer than `max_bytes` gets a passage of its
+/// own.
+///
+/// ```
+/// use normadb_client::chunk_text;
+/// let p = chunk_text("héllo", 3);
+/// let spans: Vec<_> = p.iter().map(|x| (x.byte_start, x.byte_len)).collect();
+/// assert_eq!(spans, [(Some(0), Some(3)), (Some(3), Some(3))]);
+/// ```
+#[must_use]
+pub fn chunk_text(text: &str, max_bytes: usize) -> Vec<InlinePassage> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(text.len() / max_bytes.max(1) + 1);
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = start.saturating_add(max_bytes).min(bytes.len());
+        while end > start && !is_char_boundary(bytes, end) {
+            end -= 1;
+        }
+        if end == start {
+            end = start + 1;
+            while !is_char_boundary(bytes, end) {
+                end += 1;
+            }
+        }
+        if let Some(p) = passage(start, end) {
+            out.push(p);
+        }
+        start = end;
+    }
+    out
+}
+
+/// The byte ranges `(start, end)` of the paragraphs of `text`, trimmed.
+fn paragraphs(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        lines.push((offset, line));
+        offset += line.len() + 1;
+    }
+    let mut out = Vec::new();
+    let mut current: Option<(usize, usize)> = None;
+    for (at, line) in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.extend(current.take());
+            continue;
+        }
+        let lead = line.len() - line.trim_start().len();
+        let start = at + lead;
+        let end = start + trimmed.len();
+        current = Some(match current {
+            Some((s, _)) => (s, end),
+            None => (start, end),
+        });
+    }
+    out.extend(current);
+    out.into_iter()
+}
+
+fn passage(start: usize, end: usize) -> Option<InlinePassage> {
+    let byte_start = u32::try_from(start).ok()?;
+    let byte_len = u32::try_from(end - start).ok()?;
+    Some(InlinePassage::span(byte_start, byte_len))
 }

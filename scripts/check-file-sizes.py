@@ -52,8 +52,6 @@ LEGACY_MAX_LINES: dict[str, int] = {
     "crates/normadb-write/src/commit/context.rs": 863,
     "crates/normadb-write/src/commit/ops.rs": 1117,
     "crates/normadb-write/src/commit/validate/database.rs": 877,
-    "sdk/rust/src/batch.rs": 1078,
-    "sdk/rust/src/client.rs": 1374,
     "sdk/typescript/src/types.ts": 1550,
 }
 

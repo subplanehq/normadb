@@ -16,9 +16,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use normadb_client::{
-    byte_len, CompactRequest, CreateDatabaseRequest, DatabaseClient, InlinePassage, InputNode,
-    InputState, InputVersion, Lifecycle, LookupRequest, MutateRequest, MutateVersion, NormaClient,
-    NormaClientError, QueryRequest, Source, Span, TextRequest, VersionId,
+    byte_len, ChangeSet, CompactRequest, CreateDatabaseRequest, Database, ErrorKind, InlinePassage,
+    InputState, Lifecycle, NormaClient, NormaError, Source, Span, VersionId,
 };
 use serde::Deserialize;
 
@@ -101,7 +100,7 @@ permissions = ["read", "write", "review", "admin", "erase", "audit"]
             if let Some(status) = s.child.try_wait().unwrap() {
                 panic!("normad exited early: {status}");
             }
-            if probe.healthz().await.is_ok_and(|h| h.ok) {
+            if probe.health().await.is_ok_and(|h| h.ok) {
                 return Some(s);
             }
             assert!(Instant::now() < deadline, "normad did not become healthy");
@@ -192,14 +191,14 @@ struct ErrorCase {
 }
 
 struct SeedOutcome {
-    db: DatabaseClient,
+    db: Database,
     version_id: VersionId,
     state_hash: String,
 }
 
-fn expect_api<T: std::fmt::Debug>(result: Result<T, NormaClientError>, status: u16, code: &str) {
+fn expect_api<T: std::fmt::Debug>(result: Result<T, NormaError>, status: u16, code: &str) {
     match result {
-        Err(e @ NormaClientError::Api { .. }) => {
+        Err(e) if e.kind() == ErrorKind::Api => {
             assert_eq!(e.status(), Some(status), "{e}");
             assert_eq!(e.code(), code, "{e}");
         }
@@ -211,7 +210,7 @@ async fn create_and_mutate(s: &Normad, fx: &Fixture) -> SeedOutcome {
     let pack_toml = std::fs::read_to_string(repo().join(fx.pack_path.as_str())).expect("pack file");
     let admin = s.admin();
     let created = admin
-        .create_database_with(
+        .create_database(
             &CreateDatabaseRequest::new(fx.database.clone(), pack_toml).start_committer(true),
         )
         .await
@@ -219,7 +218,7 @@ async fn create_and_mutate(s: &Normad, fx: &Fixture) -> SeedOutcome {
     assert_eq!(created.name, fx.database);
     assert_eq!(created.pack.id, fx.pack_id);
     let db = admin.database(fx.database.as_str());
-    let head_before = db.head().await.unwrap();
+    let head_before = db.admin().info().await.unwrap();
     assert!(head_before.tx >= 1);
     assert_eq!(
         head_before.pack.as_ref().map(|p| p.id.as_str()),
@@ -233,42 +232,42 @@ async fn create_and_mutate(s: &Normad, fx: &Fixture) -> SeedOutcome {
         .valid_from(version.valid_from.clone())
         .asserted_at(version.asserted_at.clone());
     let source = Source::new(version.source.uri.clone(), version.source.producer.clone());
-    let input = InputVersion::new(node.uri.clone(), version.text.clone(), source, state)
-        .with_ref(version.reference.clone())
-        .variant(version.variant.clone())
-        .title(version.title.clone());
     let inline = InlinePassage {
         seq: Some(passage.seq),
         byte_start: Some(passage.byte_start),
         byte_len: Some(passage.byte_len),
         ..InlinePassage::default()
     };
-    let mutation = MutateRequest::new()
-        .idempotency_key(fx.seed.idempotency_key.clone())
-        .producer(fx.producer.clone())
-        .node(InputNode::new(
-            node.uri.clone(),
-            node.kind.clone(),
-            node.scope.clone(),
-        ))
-        .version(MutateVersion::from(input).passage(inline));
-    let first = db.mutate(&mutation).await.unwrap();
+    let mut changes = ChangeSet::new(fx.producer.clone());
+    changes
+        .node(node.uri.clone(), node.kind.clone(), node.scope.clone())
+        .unwrap();
+    let v = changes
+        .version(node.uri.clone(), version.text.clone(), source, state)
+        .unwrap()
+        .with_ref(version.reference.clone())
+        .unwrap()
+        .variant(version.variant.clone())
+        .title(version.title.clone())
+        .passages([inline])
+        .unwrap();
+    let key = fx.seed.idempotency_key.as_str();
+    let first = db.mutate(&changes).idempotency_key(key).await.unwrap();
     assert!(!first.idempotent_replay);
     assert!(first.tx > head_before.tx);
-    let version_id = first.version(&version.reference).unwrap();
-    let state_hash = first.state_hashes.version(version_id).unwrap().to_owned();
-    let head_after = db.head().await.unwrap();
+    let handle = first.version(&v).unwrap();
+    let head_after = db.admin().info().await.unwrap();
     assert!(head_after.tx >= first.tx);
     assert!(head_after.tx > head_before.tx);
-    let again = db.mutate(&mutation).await.unwrap();
+    let again = db.mutate(&changes).idempotency_key(key).await.unwrap();
     assert!(again.idempotent_replay);
     assert_eq!(again.tx, first.tx);
-    assert_eq!(again.version(&version.reference), Some(version_id));
-    assert_eq!(db.head().await.unwrap().tx, head_after.tx);
+    assert_eq!(again.version(&v).unwrap(), handle);
+    assert_eq!(db.admin().info().await.unwrap().tx, head_after.tx);
     SeedOutcome {
         db,
-        version_id,
-        state_hash,
+        version_id: handle.id,
+        state_hash: handle.state_hash,
     }
 }
 
@@ -278,14 +277,14 @@ async fn check_reads(fx: &Fixture, seed: &SeedOutcome) {
     let version = &fx.seed.version;
     let passage = &fx.seed.passage;
     let source = &version.source;
-    let looked = db
-        .lookup_current(
-            &LookupRequest::uris([node.uri.as_str()])
-                .as_of(fx.as_of.clone())
-                .assertion_cutoff(Some(fx.assertion_cutoff.clone()))
-                .lifecycle(fx.lifecycle.clone())
-                .include_text(true),
-        )
+    let view = db
+        .at()
+        .as_of(fx.as_of.clone())
+        .assertion_cutoff(fx.assertion_cutoff.clone())
+        .lifecycle(fx.lifecycle.clone());
+    let looked = view
+        .lookup([node.uri.as_str()])
+        .include_text(true)
         .await
         .unwrap();
     assert_eq!(looked.context.as_of, fx.as_of);
@@ -294,10 +293,15 @@ async fn check_reads(fx: &Fixture, seed: &SeedOutcome) {
         Some(fx.assertion_cutoff.as_str())
     );
     assert_eq!(looked.results.len(), 1);
-    let entry = looked.results[0].as_ref().unwrap();
+    let entry = view
+        .get(node.uri.as_str())
+        .include_text(true)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(entry.node.uri.as_str(), node.uri.as_str());
     assert_eq!(entry.versions.len(), 1);
-    let found = &entry.versions[0];
+    let found = entry.versions[0].as_current().unwrap();
     assert_eq!(found.version.version_id, seed.version_id);
     assert_eq!(found.version.variant.as_str(), version.variant.as_str());
     assert_eq!(found.version.title.as_deref(), Some(version.title.as_str()));
@@ -319,17 +323,12 @@ async fn check_reads(fx: &Fixture, seed: &SeedOutcome) {
     assert_eq!(found.state_hash.as_deref(), Some(seed.state_hash.as_str()));
     assert_eq!(found.text.as_deref(), Some(version.text.as_str()));
 
-    let fetched = db
-        .text(
-            &TextRequest::spans([Span::new(
-                seed.version_id,
-                passage.byte_start,
-                passage.byte_len,
-            )])
-            .as_of(fx.as_of.clone())
-            .assertion_cutoff(Some(fx.assertion_cutoff.clone()))
-            .lifecycle(fx.lifecycle.clone()),
-        )
+    let fetched = view
+        .text([Span::new(
+            seed.version_id,
+            passage.byte_start,
+            passage.byte_len,
+        )])
         .await
         .unwrap();
     assert_eq!(fetched.context.as_of, fx.as_of);
@@ -341,13 +340,12 @@ async fn check_reads(fx: &Fixture, seed: &SeedOutcome) {
     assert_eq!(span.text.as_str(), version.text.as_str());
     assert_eq!(byte_len(&span.text), version.byte_len);
 
-    let query = QueryRequest::text(fx.query.text.clone())
-        .as_of(fx.as_of.clone())
-        .assertion_cutoff(Some(fx.assertion_cutoff.clone()))
-        .lifecycle(fx.lifecycle.clone())
+    let pack = view
+        .query(fx.query.text.clone())
         .nodes([node.uri.as_str()])
-        .top_k(fx.query.top_k);
-    let pack = db.query(&query).await.unwrap();
+        .top_k(fx.query.top_k)
+        .await
+        .unwrap();
     assert_eq!(pack.normadb, fx.api_version);
     assert_eq!(pack.context.as_of, fx.as_of);
     assert_eq!(
@@ -358,8 +356,7 @@ async fn check_reads(fx: &Fixture, seed: &SeedOutcome) {
     assert_eq!(pack.items[0].node.uri.as_str(), node.uri.as_str());
     assert_eq!(pack.items[0].version.version_id, seed.version_id);
     assert_eq!(pack.items[0].version.lifecycle, Lifecycle::Proposed);
-    let record = db.audit_record(&pack, &query);
-    let replay = db.replay_audit(&record).await.unwrap();
+    let replay = db.replay(&pack.audit_record()).await.unwrap();
     assert_eq!(replay.matches, Some(true));
     assert_eq!(replay.pack.result_sha256, pack.result_sha256);
 }
@@ -370,23 +367,28 @@ async fn check_errors(s: &Normad, fx: &Fixture) {
         let db = admin.database(case.database.as_str());
         match case.operation.as_str() {
             "query" => {
-                let query = QueryRequest::text(fx.query.text.clone())
+                let view = db
+                    .at()
                     .as_of(fx.as_of.clone())
                     .lifecycle(fx.lifecycle.clone());
-                expect_api(db.query(&query).await, case.status, case.code.as_str());
+                let res = view.query(fx.query.text.clone()).await;
+                expect_api(res, case.status, case.code.as_str());
             }
             "lookup" => {
-                let lookup = LookupRequest::uris([fx.seed.node.uri.as_str()])
+                let view = db
+                    .at()
                     .as_of(fx.as_of.clone())
                     .lifecycle(fx.lifecycle.clone());
-                expect_api(db.lookup(&lookup).await, case.status, case.code.as_str());
+                let res = view.lookup([fx.seed.node.uri.as_str()]).await;
+                expect_api(res, case.status, case.code.as_str());
             }
             "compact" => {
                 let compact = CompactRequest {
                     all: false,
                     segment_ids: case.segment_ids.clone(),
                 };
-                expect_api(db.compact(&compact).await, case.status, case.code.as_str());
+                let res = db.admin().compact(&compact).await;
+                expect_api(res, case.status, case.code.as_str());
             }
             other => panic!("unknown error operation {other}"),
         }

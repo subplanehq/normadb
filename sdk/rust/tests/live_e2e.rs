@@ -118,7 +118,7 @@ impl Normad {
             if let Some(status) = s.child.try_wait().unwrap() {
                 panic!("normad exited early: {status}");
             }
-            if probe.healthz().await.is_ok_and(|h| h.ok) {
+            if probe.health().await.is_ok_and(|h| h.ok) {
                 return Some(s);
             }
             assert!(Instant::now() < deadline, "normad did not become healthy");
@@ -138,14 +138,16 @@ impl Normad {
         self.client("admin-token")
     }
 
-    fn db(&self, token: &str, name: &str) -> DatabaseClient {
-        self.client(token)
-            .database(name)
-            .with_batch_options(BatchOptions {
-                poll_interval: Duration::from_millis(20),
-                wait_timeout: Duration::from_secs(60),
-                ..Default::default()
-            })
+    fn db(&self, token: &str, name: &str) -> Database {
+        self.client(token).database(name)
+    }
+}
+
+fn opts() -> BatchOptions {
+    BatchOptions {
+        poll_interval: Duration::from_millis(20),
+        wait_timeout: Duration::from_secs(60),
+        ..Default::default()
     }
 }
 
@@ -182,27 +184,11 @@ fn span(r: &str, start: u32, len: u32) -> InputSpan {
     InputSpan::new(ItemRef::local(r), start, len)
 }
 
-fn any_life<T>(req: T) -> T
-where
-    T: AnyLife,
-{
-    req.any_life()
+/// `lifecycle: [proposed, verified]`.
+fn any_life(db: &Database) -> ReadView {
+    db.at()
+        .lifecycle([Lifecycle::Proposed, Lifecycle::Verified])
 }
-
-/// `lifecycle: [proposed, verified]` on any read request.
-trait AnyLife {
-    fn any_life(self) -> Self;
-}
-macro_rules! any_life {
-    ($($t:ty),*) => {$(
-        impl AnyLife for $t {
-            fn any_life(self) -> Self {
-                self.lifecycle([Lifecycle::Proposed, Lifecycle::Verified])
-            }
-        }
-    )*};
-}
-any_life!(QueryRequest, LookupRequest, TextRequest, TraverseRequest);
 
 fn d(s: &str) -> Option<String> {
     Some(s.to_owned())
@@ -210,11 +196,60 @@ fn d(s: &str) -> Option<String> {
 
 async fn expect_api<T: std::fmt::Debug>(r: Result<T>, status: u16, code: &str) {
     match r {
-        Err(e @ NormaClientError::Api { .. }) => {
+        Err(e) if e.kind() == ErrorKind::Api => {
             assert_eq!(e.status(), Some(status), "{e}");
             assert_eq!(e.code(), code, "{e}");
         }
         other => panic!("expected HTTP {status} {code}, got {other:?}"),
+    }
+}
+
+/// The effective versions of result `i` of a current-state lookup.
+fn current(r: &LookupResponse, i: usize) -> Vec<&LookupCurrentVersion> {
+    r.results[i]
+        .as_ref()
+        .unwrap()
+        .versions
+        .iter()
+        .map(|v| v.as_current().unwrap())
+        .collect()
+}
+
+/// The versions of result `i` of a history lookup.
+fn history(r: &LookupResponse, i: usize) -> Vec<&LookupHistoryVersion> {
+    r.results[i]
+        .as_ref()
+        .unwrap()
+        .versions
+        .iter()
+        .map(|v| v.as_history().unwrap())
+        .collect()
+}
+
+/// Every adjacency entry of `uri`, following `next_cursor`.
+async fn traverse_all(
+    view: &ReadView,
+    uri: &str,
+    direction: Direction,
+    kinds: &[&str],
+    limit: u32,
+) -> Vec<TraverseEntry> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut call = view
+            .traverse(uri, direction)
+            .kinds(kinds.iter().copied())
+            .limit(limit);
+        if let Some(c) = cursor.take() {
+            call = call.cursor(c);
+        }
+        let page = call.await.unwrap();
+        out.extend(page.entries);
+        match page.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => return out,
+        }
     }
 }
 
@@ -223,20 +258,15 @@ async fn expect_api<T: std::fmt::Debug>(r: Result<T>, status: u16, code: &str) {
 async fn approve_all(s: &Normad, db: &str, ids: &[u64]) {
     let mut todo: Vec<u64> = ids.to_vec();
     for who in ["bob-token", "carol-token"] {
-        if todo.is_empty() {
+        let Some((&first, rest)) = todo.split_first() else {
             return;
+        };
+        let reviewer = s.db(who, db);
+        let mut call = reviewer.review(ReviewItem::approve(TargetId::version(first)));
+        for &id in rest {
+            call = call.and(ReviewItem::approve(TargetId::version(id)));
         }
-        let out = s
-            .db(who, db)
-            .submit_reviews(&ReviewsRequest {
-                reviews: todo
-                    .iter()
-                    .map(|&id| InputReview::approve(TargetId::version(id)))
-                    .collect(),
-                apply: true,
-            })
-            .await
-            .unwrap();
+        let out = call.apply(true).await.unwrap();
         todo = out
             .targets
             .iter()
@@ -245,6 +275,12 @@ async fn approve_all(s: &Normad, db: &str, ids: &[u64]) {
             .collect();
     }
     assert!(todo.is_empty(), "every version verified: {todo:?}");
+}
+
+fn tri_query<'a>(view: &'a ReadView, vec: &[f32], nodes: &[&str]) -> Query<'a> {
+    view.query("notice of termination")
+        .vector("default", vec.to_vec())
+        .nodes(nodes.iter().copied())
 }
 
 struct TriConfig {
@@ -268,7 +304,7 @@ struct TriConfig {
 async fn tritemporal(s: &Normad, cfg: TriConfig) {
     let created = s
         .admin()
-        .create_database(cfg.db, &cfg.pack, None)
+        .create_database(&CreateDatabaseRequest::new(cfg.db, cfg.pack.clone()))
         .await
         .unwrap();
     assert_eq!(created.name, cfg.db);
@@ -284,109 +320,105 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
     let t_neg = "The authority holds the notice of termination provision unenforceable.";
     let vec = unit_vector(4242, cfg.dim);
     let source = Source::new(format!("https://example.org/{}", cfg.db), "alice");
-    let ver = |b: &mut BatchClient,
+    let ver = |cs: &mut ChangeSet,
                r: &str,
                node: &str,
                text: &str,
                st: InputState,
                seed: u32|
-     -> Result<()> {
-        let v = b.add_version(
-            InputVersion::new(node, text, source.clone(), st)
-                .with_ref(r)
-                .variant("en"),
-        )?;
-        b.add_passage(
-            InputPassage::new(v, 0, 0, byte_len(text))
-                .vector("default", blend(&vec, &unit_vector(seed, cfg.dim), 0.3)),
-        )
+     -> Result<VersionRef> {
+        let p = InlinePassage::span(0, byte_len(text))
+            .vector("default", blend(&vec, &unit_vector(seed, cfg.dim), 0.3));
+        cs.version(node, text, source.clone(), st)?
+            .with_ref(r)?
+            .variant("en")
+            .passages([p])
     };
     let m = || InputState::tier("machine");
 
     let b1 = db
-        .with_batch(
-            OpenBatchRequest::new("alice").note("original"),
-            async |b: &mut BatchClient| {
-                b.add_node(InputNode::new(&sec, cfg.kind, cfg.scope))?;
-                b.add_node(InputNode::new(&rep, cfg.kind, cfg.scope))?;
-                b.add_node(InputNode::new(&und, cfg.kind, cfg.scope))?;
-                let mut neg = InputNode::new(cfg.neg_uri, cfg.neg_kind, cfg.scope);
-                for (k, v) in cfg.neg_attrs {
-                    neg = neg.attr(*k, *v);
-                }
-                b.add_node(neg)?;
-                ver(
-                    b,
-                    "orig",
-                    &sec,
-                    t_orig,
-                    m().valid_from("2020-01-01").asserted_at("2019-12-01"),
-                    1,
-                )?;
-                ver(
-                    b,
-                    "rep",
-                    &rep,
-                    t_rep,
-                    m().valid_from("2018-01-01").asserted_at("2017-12-01"),
-                    2,
-                )?;
-                ver(b, "und", &und, t_und, m().valid_from("2018-01-01"), 3)?;
-                ver(
-                    b,
-                    "neg",
+        .batch("alice")
+        .note("original")
+        .options(opts())
+        .run(async |b: &mut BatchSession| {
+            let mut cs = ChangeSet::new("alice");
+            cs.node(&sec, cfg.kind, cfg.scope)?;
+            cs.node(&rep, cfg.kind, cfg.scope)?;
+            cs.node(&und, cfg.kind, cfg.scope)?;
+            let neg = cs.node(cfg.neg_uri, cfg.neg_kind, cfg.scope)?;
+            let _neg = cfg.neg_attrs.iter().fold(neg, |n, (k, v)| n.attr(*k, *v));
+            ver(
+                &mut cs,
+                "orig",
+                &sec,
+                t_orig,
+                m().valid_from("2020-01-01").asserted_at("2019-12-01"),
+                1,
+            )?;
+            ver(
+                &mut cs,
+                "rep",
+                &rep,
+                t_rep,
+                m().valid_from("2018-01-01").asserted_at("2017-12-01"),
+                2,
+            )?;
+            ver(&mut cs, "und", &und, t_und, m().valid_from("2018-01-01"), 3)?;
+            ver(
+                &mut cs,
+                "neg",
+                cfg.neg_uri,
+                t_neg,
+                m().valid_from("2010-01-01").asserted_at("2010-01-01"),
+                4,
+            )?;
+            cs.edge(
+                InputEdge::new(
+                    cfg.neg_edge,
                     cfg.neg_uri,
-                    t_neg,
-                    m().valid_from("2010-01-01").asserted_at("2010-01-01"),
-                    4,
-                )?;
-                b.add_edge(
-                    InputEdge::new(
-                        cfg.neg_edge,
-                        cfg.neg_uri,
-                        &sec,
-                        source.clone(),
-                        m().valid_from("2024-03-01").asserted_at("2024-09-01"),
-                    )
-                    .with_ref("neg_e")
-                    .severity(200)
-                    .evidence(span("neg", 0, 20)),
-                )?;
-                Ok::<_, NormaClientError>(())
-            },
-        )
+                    &sec,
+                    source.clone(),
+                    m().valid_from("2024-03-01").asserted_at("2024-09-01"),
+                )
+                .with_ref("neg_e")
+                .severity(200)
+                .evidence(span("neg", 0, 20)),
+            )?;
+            b.add_changeset(&cs)
+        })
         .await
         .unwrap();
 
     let mut void_ref = String::new();
     let b2 = db
-        .with_batch(
-            OpenBatchRequest::new("alice").note("amendment"),
-            async |b: &mut BatchClient| {
-                ver(
-                    b,
-                    "amend",
-                    &sec,
-                    t_amend,
-                    m().valid_from("2024-01-01").asserted_at("2024-12-01"),
-                    5,
-                )?;
-                let v = b.add_void_version(
-                    InputVersion::void(
-                        &rep,
-                        source.clone(),
-                        m().valid_from("2023-01-01").asserted_at("2022-11-15"),
-                    )
-                    .variant("en"),
-                )?;
-                let e = b
-                    .add_passage(InputPassage::new(v.clone(), 0, 0, 0))
-                    .unwrap_err();
-                assert!(e.to_string().contains("void version"), "{e}");
-                void_ref = v.as_ref_str().unwrap().to_owned();
-                Ok::<_, NormaClientError>(())
-            },
-        )
+        .batch("alice")
+        .note("amendment")
+        .options(opts())
+        .run(async |b: &mut BatchSession| {
+            let mut cs = ChangeSet::new("alice");
+            ver(
+                &mut cs,
+                "amend",
+                &sec,
+                t_amend,
+                m().valid_from("2024-01-01").asserted_at("2024-12-01"),
+                5,
+            )?;
+            let v = cs
+                .void_version(
+                    &rep,
+                    source.clone(),
+                    m().valid_from("2023-01-01").asserted_at("2022-11-15"),
+                )?
+                .variant("en")
+                .reference();
+            let e = cs
+                .passage(InputPassage::new(v.item(), 0, 0, 0))
+                .unwrap_err();
+            assert!(e.to_string().contains("void version"), "{e}");
+            void_ref = v.as_str().to_owned();
+            b.add_changeset(&cs)
+        })
         .await
         .unwrap();
     let vid = |r: &str| b1.version(r).or_else(|| b2.version(r)).unwrap();
@@ -400,11 +432,11 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
     .await;
 
     let a = "2024-05-01";
-    let q = any_life(QueryRequest::text("notice of termination").vector("default", vec.clone()))
-        .as_of("2024-05-01")
-        .nodes([sec.as_str()]);
+    let base = any_life(&reader);
+    let v = base.at().as_of("2024-05-01");
+    let vb = v.at().assertion_cutoff(a);
 
-    let unb = reader.query(&q).await.unwrap();
+    let unb = tri_query(&v, &vec, &[&sec]).await.unwrap();
     assert_eq!(unb.context.assertion_cutoff, None);
     assert_eq!(unb.omitted.undated_versions, 0);
     assert_eq!(
@@ -450,9 +482,10 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             &None
         )
     );
+    assert!(unb.has_warnings());
+    assert!(unb.format_context().contains("WARNING: "));
 
-    let qb = q.clone().assertion_cutoff(Some(a));
-    let bnd = reader.query(&qb).await.unwrap();
+    let bnd = tri_query(&vb, &vec, &[&sec]).await.unwrap();
     assert_eq!(bnd.context.assertion_cutoff.as_deref(), Some(a));
     assert_eq!(
         bnd.items
@@ -469,7 +502,9 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
     assert!(bnd.items[0].treatment.is_empty());
     assert_ne!(bnd.request_sha256, unb.request_sha256);
 
-    let early = reader.query(&q.clone().as_of("2023-06-01")).await.unwrap();
+    let early = tri_query(&v.at().as_of("2023-06-01"), &vec, &[&sec])
+        .await
+        .unwrap();
     assert_eq!(early.items[0].version.version_id, v_orig);
     assert_eq!(
         (
@@ -483,22 +518,18 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
         "valid_to stays as asserted"
     );
 
-    let mut qnull_json = serde_json::to_value(&q).unwrap();
-    qnull_json["assertion_cutoff"] = serde_json::Value::Null;
-    let qnull: QueryRequest = serde_json::from_value(qnull_json).unwrap();
-    let nul = reader.query(&qnull).await.unwrap();
-    assert_eq!(nul.request_sha256, unb.request_sha256);
+    let widened = vb.at().clear_assertion_cutoff();
+    let nul = tri_query(&widened, &vec, &[&sec]).await.unwrap();
+    assert_eq!(nul.request_sha256, unb.request_sha256, "clear_* widens");
     assert_eq!(nul.result_sha256, unb.result_sha256);
 
-    let uq = q.clone().nodes([sec.as_str(), und.as_str()]);
-    let u_unb = reader.query(&uq).await.unwrap();
+    let both = [sec.as_str(), und.as_str()];
+    let u_unb = tri_query(&v, &vec, &both).await.unwrap();
     assert_eq!(u_unb.omitted.undated_versions, 0);
     assert!(u_unb.items.iter().any(|i| i.node.uri == und));
-    let u_bnd = reader
-        .query(&uq.clone().assertion_cutoff(Some(a)))
-        .await
-        .unwrap();
+    let u_bnd = tri_query(&vb, &vec, &both).await.unwrap();
     assert_eq!(u_bnd.omitted.undated_versions, 1);
+    assert!(u_bnd.has_omissions());
     assert_eq!(
         u_bnd
             .items
@@ -507,8 +538,7 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             .collect::<Vec<_>>(),
         vec![sec.as_str()]
     );
-    let u_far = reader
-        .query(&uq.clone().assertion_cutoff(Some("2010-01-01")))
+    let u_far = tri_query(&v.at().assertion_cutoff("2010-01-01"), &vec, &both)
         .await
         .unwrap();
     assert_eq!(
@@ -517,28 +547,20 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
     );
     assert!(u_far.items.is_empty());
 
-    let rec = db.audit_record(&bnd, &qb);
+    let rec = bnd.audit_record();
     assert_eq!(rec.request.read.assertion_cutoff.as_deref(), Some(a));
     let rt: AuditRecord = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
-    let rp = reader.replay_audit(&rt).await.unwrap();
+    let rp = reader.replay(&rt).await.unwrap();
     assert_eq!(rp.matches, Some(true));
     assert_eq!(rp.pack.context.assertion_cutoff.as_deref(), Some(a));
     assert_eq!(rp.pack.items[0].version.version_id, v_orig);
-    let rp_null = reader
-        .replay_audit(&db.audit_record(&nul, &qnull))
-        .await
-        .unwrap();
+    let rp_null = reader.replay(&nul.audit_record()).await.unwrap();
     assert_eq!(rp_null.matches, Some(true));
     assert_eq!(rp_null.pack.request_sha256, unb.request_sha256);
 
-    let lk = any_life(
-        LookupRequest::uris([sec.as_str()])
-            .as_of("2024-05-01")
-            .include_text(true),
-    );
-    let lu = reader.lookup_current(&lk).await.unwrap();
+    let lu = v.lookup([sec.as_str()]).include_text(true).await.unwrap();
     assert_eq!(lu.context.assertion_cutoff, None);
-    let lv = &lu.results[0].as_ref().unwrap().versions;
+    let lv = current(&lu, 0);
     assert_eq!(lv.len(), 1);
     assert_eq!(lv[0].version.version_id, v_amend);
     assert_eq!(
@@ -550,16 +572,13 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
         (&d("2024-12-01"), &d("2024-01-01"), &None)
     );
     assert_eq!(lv[0].text.as_deref(), Some(t_amend));
-    let untyped = reader.lookup(&lk).await.unwrap();
-    assert!(!untyped.results[0].as_ref().unwrap().versions[0].is_history());
-    let lb = reader
-        .lookup_current(&lk.clone().assertion_cutoff(Some(a)))
-        .await
-        .unwrap();
+    let one = v.get(sec.as_str()).await.unwrap().unwrap();
+    assert!(!one.versions[0].is_history());
+    let lb = vb.lookup([sec.as_str()]).include_text(true).await.unwrap();
     assert_eq!(lb.context.assertion_cutoff.as_deref(), Some(a));
-    let lbv = &lb.results[0].as_ref().unwrap().versions;
     assert_eq!(
-        lbv.iter()
+        current(&lb, 0)
+            .iter()
             .map(|v| (
                 v.version.version_id,
                 v.version.effective_from.clone(),
@@ -568,11 +587,13 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             .collect::<Vec<_>>(),
         vec![(v_orig, d("2020-01-01"), None)]
     );
-    let le = reader
-        .lookup_current(&lk.clone().as_of("2023-06-01"))
+    let le = v
+        .at()
+        .as_of("2023-06-01")
+        .lookup([sec.as_str()])
         .await
         .unwrap();
-    let lev = &le.results[0].as_ref().unwrap().versions;
+    let lev = current(&le, 0);
     assert_eq!(
         (
             lev[0].version.version_id,
@@ -581,11 +602,14 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
         (v_orig, d("2024-01-01"))
     );
 
-    let hreq = any_life(LookupRequest::uris([sec.as_str(), rep.as_str()]).as_of("2024-05-01"));
-    let hu = reader.lookup_history(&hreq).await.unwrap();
-    let hu_s = &hu.results[0].as_ref().unwrap().versions;
+    let hu = v
+        .lookup([sec.as_str(), rep.as_str()])
+        .history(true)
+        .await
+        .unwrap();
     assert_eq!(
-        hu_s.iter()
+        history(&hu, 0)
+            .iter()
             .map(|v| (
                 v.version_id,
                 v.void,
@@ -611,9 +635,9 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             ),
         ]
     );
-    let hu_r = &hu.results[1].as_ref().unwrap().versions;
     assert_eq!(
-        hu_r.iter()
+        history(&hu, 1)
+            .iter()
             .map(|v| (
                 v.version_id,
                 v.void,
@@ -639,21 +663,15 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             ),
         ]
     );
-    let untyped = reader.lookup(&hreq.clone().history(true)).await.unwrap();
-    assert!(untyped.results[0]
-        .as_ref()
-        .unwrap()
-        .versions
-        .iter()
-        .all(LookupVersion::is_history));
-    let hb = reader
-        .lookup_history(&hreq.clone().assertion_cutoff(Some(a)))
+    let hb = vb
+        .lookup([sec.as_str(), rep.as_str()])
+        .history(true)
         .await
         .unwrap();
     assert_eq!(hb.context.assertion_cutoff.as_deref(), Some(a));
-    let hbv = &hb.results[0].as_ref().unwrap().versions;
     assert_eq!(
-        hbv.iter()
+        history(&hb, 0)
+            .iter()
             .map(|v| (v.version_id, v.effective.clone()))
             .collect::<Vec<_>>(),
         vec![(
@@ -661,15 +679,15 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             vec![EffectiveInterval::new(Some("2020-01-01"), None)]
         )]
     );
-    let hb_r = reader
-        .lookup_history(
-            &any_life(LookupRequest::uris([rep.as_str()])).assertion_cutoff(Some("2022-01-01")),
-        )
+    let hb_r = base
+        .at()
+        .assertion_cutoff("2022-01-01")
+        .lookup([rep.as_str()])
+        .history(true)
         .await
         .unwrap();
-    let hb_rv = &hb_r.results[0].as_ref().unwrap().versions;
     assert_eq!(
-        hb_rv
+        history(&hb_r, 0)
             .iter()
             .map(|v| (v.version_id, v.void, v.effective.clone()))
             .collect::<Vec<_>>(),
@@ -680,10 +698,8 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
         )]
     );
 
-    let rq = q.clone().nodes([rep.as_str()]);
-    assert!(reader.query(&rq).await.unwrap().items.is_empty());
-    let rq_old = reader
-        .query(&rq.clone().assertion_cutoff(Some("2022-01-01")))
+    assert!(tri_query(&v, &vec, &[&rep]).await.unwrap().items.is_empty());
+    let rq_old = tri_query(&v.at().assertion_cutoff("2022-01-01"), &vec, &[&rep])
         .await
         .unwrap();
     assert_eq!(
@@ -694,28 +710,14 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             .collect::<Vec<_>>(),
         vec![v_rep]
     );
-    let lr = reader
-        .lookup_current(&any_life(
-            LookupRequest::uris([rep.as_str()]).as_of("2024-05-01"),
-        ))
-        .await
-        .unwrap();
-    assert!(lr.results[0].as_ref().is_none_or(|r| r.versions.is_empty()));
+    let lr = v.get(rep.as_str()).await.unwrap();
+    assert!(lr.is_none_or(|r| r.versions.is_empty()));
 
     let sp = Span::new(v_amend, 0, 15);
-    let tx_u = reader
-        .text(&any_life(TextRequest::spans([sp]).as_of("2024-05-01")))
-        .await
-        .unwrap();
+    let tx_u = v.text([sp]).await.unwrap();
     assert_eq!(tx_u.context.assertion_cutoff, None);
     assert_eq!(tx_u.spans[0].as_ref().unwrap().text, &t_amend[..15]);
-    let tx_b = reader
-        .text(
-            &any_life(TextRequest::spans([sp, Span::new(v_orig, 0, 15)]).as_of("2024-05-01"))
-                .assertion_cutoff(Some(a)),
-        )
-        .await
-        .unwrap();
+    let tx_b = vb.text([sp, Span::new(v_orig, 0, 15)]).await.unwrap();
     assert_eq!(tx_b.context.assertion_cutoff.as_deref(), Some(a));
     assert!(
         tx_b.spans[0].is_none(),
@@ -723,12 +725,11 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
     );
     assert_eq!(tx_b.spans[1].as_ref().unwrap().text, &t_orig[..15]);
 
-    let trq = any_life(
-        TraverseRequest::new(&sec, Direction::In)
-            .edge_kinds([cfg.neg_edge])
-            .as_of("2024-05-01"),
-    );
-    let tr_u = reader.traverse(&trq).await.unwrap();
+    let tr_u = v
+        .traverse(&sec, Direction::In)
+        .kinds([cfg.neg_edge])
+        .await
+        .unwrap();
     assert_eq!(tr_u.context.assertion_cutoff, None);
     assert_eq!(
         tr_u.entries.iter().map(|e| e.edge_id).collect::<Vec<_>>(),
@@ -744,34 +745,46 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
         ),
         (&d("2024-03-01"), &None, &d("2024-09-01"), &None)
     );
-    let tr_b = reader
-        .traverse(&trq.clone().assertion_cutoff(Some(a)))
+    let tr_b = vb
+        .traverse(&sec, Direction::In)
+        .kinds([cfg.neg_edge])
         .await
         .unwrap();
     assert_eq!(tr_b.context.assertion_cutoff.as_deref(), Some(a));
     assert!(tr_b.entries.is_empty());
 
-    db.with_batch(
-        OpenBatchRequest::new("alice"),
-        async |b: &mut BatchClient| {
-            b.add_state_change(InputStateChange::new(
+    db.batch("alice")
+        .options(opts())
+        .run(async |b: &mut BatchSession| {
+            let mut cs = ChangeSet::new("alice");
+            cs.state_change(InputStateChange::new(
                 TargetId::edge(e_neg),
                 StatePatchSet {
                     valid_to: "2024-10-01".into(),
                     end_asserted_at: "2025-02-01".into(),
                     ..Default::default()
                 },
-            ))
-        },
-    )
-    .await
-    .unwrap();
-    let trq2 = trq.clone().as_of("2024-12-01");
-    assert!(reader.traverse(&trq2).await.unwrap().entries.is_empty());
-    let tr_end = reader
-        .traverse_all(&trq2.clone().assertion_cutoff(Some("2025-01-15")))
+            ))?;
+            b.add_changeset(&cs)
+        })
         .await
         .unwrap();
+    let v2 = base.at().as_of("2024-12-01");
+    assert!(v2
+        .traverse(&sec, Direction::In)
+        .kinds([cfg.neg_edge])
+        .await
+        .unwrap()
+        .entries
+        .is_empty());
+    let tr_end = traverse_all(
+        &v2.at().assertion_cutoff("2025-01-15"),
+        &sec,
+        Direction::In,
+        &[cfg.neg_edge],
+        10,
+    )
+    .await;
     assert_eq!(
         tr_end
             .iter()
@@ -784,19 +797,17 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
         vec![(e_neg, d("2024-10-01"), d("2025-02-01"))]
     );
 
-    let mut no_note = db
-        .open_batch(&OpenBatchRequest::new("alice"))
-        .await
-        .unwrap();
-    no_note
-        .add_state_change(InputStateChange::new(
-            TargetId::version(v_rep),
-            StatePatchSet {
-                valid_to: "2023-01-01".into(),
-                ..Default::default()
-            },
-        ))
-        .unwrap();
+    let mut no_note = db.batch("alice").options(opts()).await.unwrap();
+    let mut cs = ChangeSet::new("alice");
+    cs.state_change(InputStateChange::new(
+        TargetId::version(v_rep),
+        StatePatchSet {
+            valid_to: "2023-01-01".into(),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    no_note.add_changeset(&cs).unwrap();
     let rj = no_note.commit_status().await.unwrap();
     assert_eq!(rj.state, BatchState::Rejected);
     let err = rj.error.as_ref().unwrap();
@@ -807,42 +818,36 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
     );
     let e = no_note.commit().await.unwrap_err();
     assert!(
-        matches!(e, NormaClientError::BatchRejected { .. }) && e.has_rule("K13"),
+        e.kind() == ErrorKind::BatchRejected && e.has_rule("K13"),
         "{e}"
     );
     let corr = db
-        .with_batch(
-            OpenBatchRequest::new("alice"),
-            async |b: &mut BatchClient| {
-                b.add_correction(
-                    TargetId::version(v_rep),
-                    StatePatchSet {
-                        valid_to: "2023-01-01".into(),
-                        ..Default::default()
-                    },
-                    "valid_to entered open by the extractor",
-                    None,
-                )
-            },
-        )
+        .batch("alice")
+        .options(opts())
+        .run(async |b: &mut BatchSession| {
+            let mut cs = ChangeSet::new("alice");
+            cs.correction(
+                TargetId::version(v_rep),
+                StatePatchSet {
+                    valid_to: "2023-01-01".into(),
+                    ..Default::default()
+                },
+                "valid_to entered open by the extractor",
+            )?;
+            b.add_changeset(&cs)
+        })
         .await
         .unwrap();
     assert!(corr.tx > b2.tx);
-    let rows = db.changes_all(Some(b2.tx)).await.unwrap();
+    let rows = db.changes(b2.tx, None).collect_all().await.unwrap();
     assert!(
         rows.iter()
             .any(|c| c.op == "correct" && c.entity == "version" && c.id == v_rep),
         "logged as correct"
     );
-    let hr = reader
-        .lookup_history(&any_life(LookupRequest::uris([rep.as_str()])))
-        .await
-        .unwrap();
+    let hr = base.lookup([rep.as_str()]).history(true).await.unwrap();
     assert_eq!(
-        hr.results[0]
-            .as_ref()
-            .unwrap()
-            .versions
+        history(&hr, 0)
             .iter()
             .map(|v| (v.version_id, v.valid_to.clone()))
             .collect::<Vec<_>>(),
@@ -850,33 +855,35 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
     );
 
     let ended = db
-        .with_batch(
-            OpenBatchRequest::new("alice"),
-            async |b: &mut BatchClient| {
-                b.add_edge(
-                    InputEdge::new(
-                        cfg.neg_edge,
-                        cfg.neg_uri,
-                        &rep,
-                        source.clone(),
-                        m().valid_from("2019-01-01")
-                            .valid_to("2020-01-01")
-                            .asserted_at("2019-01-01")
-                            .end_asserted_at("2019-12-15"),
-                    )
-                    .with_ref("old")
-                    .severity(100)
-                    .evidence(InputSpan::new(ItemRef::id(vid("neg")), 0, 20)),
-                )?;
-                Ok::<_, NormaClientError>(())
-            },
-        )
+        .batch("alice")
+        .options(opts())
+        .run(async |b: &mut BatchSession| {
+            let mut cs = ChangeSet::new("alice");
+            cs.edge(
+                InputEdge::new(
+                    cfg.neg_edge,
+                    cfg.neg_uri,
+                    &rep,
+                    source.clone(),
+                    m().valid_from("2019-01-01")
+                        .valid_to("2020-01-01")
+                        .asserted_at("2019-01-01")
+                        .end_asserted_at("2019-12-15"),
+                )
+                .with_ref("old")
+                .severity(100)
+                .evidence(InputSpan::new(ItemRef::id(vid("neg")), 0, 20)),
+            )?;
+            b.add_changeset(&cs)
+        })
         .await
         .unwrap();
     let e_old = ended.edge("old").unwrap();
-    let tr_old_q = any_life(TraverseRequest::new(&rep, Direction::In).edge_kinds([cfg.neg_edge]));
-    let tr_old = reader
-        .traverse(&tr_old_q.clone().as_of("2019-06-01"))
+    let tr_old = base
+        .at()
+        .as_of("2019-06-01")
+        .traverse(&rep, Direction::In)
+        .kinds([cfg.neg_edge])
         .await
         .unwrap();
     assert_eq!(
@@ -892,19 +899,19 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
             .collect::<Vec<_>>(),
         vec![(e_old, d("2020-01-01"), d("2019-01-01"), d("2019-12-15"))]
     );
-    assert!(reader
-        .traverse(&tr_old_q.clone().as_of("2020-06-01"))
+    let later = base.at().as_of("2020-06-01");
+    assert!(later
+        .traverse(&rep, Direction::In)
+        .kinds([cfg.neg_edge])
         .await
         .unwrap()
         .entries
         .is_empty());
-    let tr_old_b = reader
-        .traverse(
-            &tr_old_q
-                .clone()
-                .as_of("2020-06-01")
-                .assertion_cutoff(Some("2019-06-01")),
-        )
+    let tr_old_b = later
+        .at()
+        .assertion_cutoff("2019-06-01")
+        .traverse(&rep, Direction::In)
+        .kinds([cfg.neg_edge])
         .await
         .unwrap();
     assert_eq!(
@@ -917,13 +924,13 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
         "an end asserted after the cutoff is ignored"
     );
 
-    let comp = db.compact(&CompactRequest::all()).await.unwrap();
+    let comp = db.admin().compact(&CompactRequest::all()).await.unwrap();
     assert!(comp.compacted);
     assert!(comp.removed_segments.len() >= 2);
-    let rep_v = db.verify(None).await.unwrap();
+    let rep_v = db.admin().verify(&[]).await.unwrap();
     assert!(rep_v.passed, "{rep_v:?}");
     assert_eq!(
-        reader.replay_audit(&rec).await.unwrap().matches,
+        reader.replay(&rec).await.unwrap().matches,
         Some(true),
         "replay exact after compaction"
     );
@@ -985,27 +992,29 @@ async fn legal_admin_and_errors() {
         return;
     };
     let admin = s.admin();
-    assert!(admin.healthz().await.unwrap().ok);
-    let ready = admin.readyz().await.unwrap();
+    assert!(admin.health().await.unwrap().ok);
+    let ready = admin.ready().await.unwrap();
     assert!(ready.ok);
     assert_eq!(ready.body["status"], "ready");
 
     let legal = pack("legal.pack.toml");
     let created = admin
-        .create_database("law", &legal, Some(json!({"hidden_context": "flag"})))
+        .create_database(
+            &CreateDatabaseRequest::new("law", legal.clone())
+                .settings(json!({"hidden_context": "flag"})),
+        )
         .await
         .unwrap();
     assert_eq!(created.pack.id, "legal");
     let db = s.db("admin-token", "law");
     let reader = s.db("reader-token", "law");
-    let head = db.head().await.unwrap();
+    let head = db.admin().info().await.unwrap();
     assert!(head.tx >= 1);
     assert_eq!(head.pack.as_ref().unwrap().id, "legal");
     assert_eq!(
-        db.settings().await.unwrap().settings["hidden_context"],
+        db.admin().settings().await.unwrap().settings["hidden_context"],
         "flag"
     );
-    assert_eq!(db.pack().await.unwrap().pack.id, "legal");
 
     let (s1, s2, term) = ("/us/ny/lab/s201", "/us/ny/lab/s202", "/terms/employee");
     let t_main = "An employee shall receive a written wage statement with every payment of wages.";
@@ -1016,77 +1025,70 @@ async fn legal_admin_and_errors() {
     let m = || InputState::tier("machine").valid_from("2000-01-01");
     let src = |u: &str| Source::new(format!("https://example.org{u}"), "alice");
     let seed = db
-        .with_batch(
-            OpenBatchRequest::new("alice")
-                .producer_version("3.1")
-                .note("seed"),
-            async |b: &mut BatchClient| {
-                b.add_node(
-                    InputNode::new(s1, "statute_section", "us/ny").attr("instrument", "lab"),
-                )?;
-                b.add_alias(s1, "/us/ny/labor/201")?;
-                b.add_node(InputNode::new(s2, "statute_section", "us/ny"))?;
-                b.add_node(InputNode::new(term, "defined_term", "us/ny"))?;
-                for (r, node, text, seedv) in [("main", s1, t_main, 0u32), ("def", s2, t_def, 1)] {
-                    let v = b.add_version(
-                        InputVersion::new(node, text, src(node), m())
-                            .with_ref(r)
-                            .variant("en"),
-                    )?;
-                    b.add_passage(InputPassage::new(v.clone(), 0, 0, byte_len(text)))?;
-                    let vv = if seedv == 0 {
-                        vec_main.clone()
-                    } else {
-                        unit_vector(1000 + seedv, dim)
-                    };
-                    b.add_vector(&v, 0, "default", vv)?;
-                }
-                b.add_edge(
-                    InputEdge::new("uses_term", s1, term, src("/edges"), m()).with_ref("uses"),
-                )?;
-                b.add_edge(
-                    InputEdge::new("defined_by", term, s2, src("/edges"), m())
-                        .with_ref("defby")
-                        .evidence(span("def", at, 10))
-                        .target_span(span("def", at, 40)),
-                )?;
-                Ok::<_, NormaClientError>(())
-            },
-        )
+        .batch("alice")
+        .producer_version("3.1")
+        .note("seed")
+        .options(opts())
+        .run(async |b: &mut BatchSession| {
+            let mut cs = ChangeSet::new("alice");
+            let _s1 = cs
+                .node(s1, "statute_section", "us/ny")?
+                .attr("instrument", "lab")
+                .alias("/us/ny/labor/201");
+            cs.node(s2, "statute_section", "us/ny")?;
+            cs.node(term, "defined_term", "us/ny")?;
+            for (r, node, text, seedv) in [("main", s1, t_main, 0u32), ("def", s2, t_def, 1)] {
+                let vv = if seedv == 0 {
+                    vec_main.clone()
+                } else {
+                    unit_vector(1000 + seedv, dim)
+                };
+                cs.version(node, text, src(node), m())?
+                    .with_ref(r)?
+                    .variant("en")
+                    .passages([InlinePassage::span(0, byte_len(text)).vector("default", vv)])?;
+            }
+            cs.edge(InputEdge::new("uses_term", s1, term, src("/edges"), m()).with_ref("uses"))?;
+            cs.edge(
+                InputEdge::new("defined_by", term, s2, src("/edges"), m())
+                    .with_ref("defby")
+                    .evidence(span("def", at, 10))
+                    .target_span(span("def", at, 40)),
+            )?;
+            b.add_changeset(&cs)
+        })
         .await
         .unwrap();
     let vid_main = seed.version("main").unwrap();
     approve_all(&s, "law", &[vid_main]).await;
     expect_api(
         reader
-            .submit_reviews(&ReviewsRequest {
-                reviews: vec![InputReview::approve(TargetId::version(vid_main))],
-                apply: true,
-            })
+            .review(ReviewItem::approve(TargetId::version(vid_main)))
+            .apply(true)
             .await,
         403,
         "forbidden",
     )
     .await;
 
-    let q = any_life(
-        QueryRequest::text("written wage statement")
-            .vector("default", blend(&vec_main, &unit_vector(7, dim), 0.2)),
-    )
-    .as_of(AS_OF)
-    .nodes([s1]);
-    let ex = reader
-        .query_with_explain(&q.clone().explain(true))
-        .await
-        .unwrap();
-    assert!(ex.explain.is_some());
-    let pack = reader.query(&q).await.unwrap();
+    let view = any_life(&reader).as_of(AS_OF);
+    let q_vec = blend(&vec_main, &unit_vector(7, dim), 0.2);
+    let q = || {
+        view.query("written wage statement")
+            .vector("default", q_vec.clone())
+            .nodes([s1])
+    };
+    let ex = q().explain(true).await.unwrap();
+    assert!(ex.explain().is_some());
+    let pack = q().await.unwrap();
+    assert!(pack.explain().is_none());
     assert_eq!(
-        pack.result_sha256, ex.pack.result_sha256,
+        pack.result_sha256, ex.result_sha256,
         "explain is outside result_sha256"
     );
     assert_eq!(pack.items[0].version.version_id, vid_main);
     assert_eq!(pack.items[0].version.lifecycle, Lifecycle::Verified);
+    assert!(pack.contains(s1, Some(vid_main)));
     let defs = pack.items[0]
         .closure
         .iter()
@@ -1102,10 +1104,11 @@ async fn legal_admin_and_errors() {
         .find(|a| Some(&a.reference) == defs.reference.as_ref())
         .unwrap();
     assert_eq!(attached.excerpt.text, &t_def[at as usize..at as usize + 40]);
-    let lk = reader
-        .lookup_history(
-            &any_life(LookupRequest::uris(["/us/ny/labor/201", "/none"])).include_text(true),
-        )
+    assert!(pack.format_context().contains("[A1] "));
+    let lk = view
+        .lookup(["/us/ny/labor/201", "/none"])
+        .history(true)
+        .include_text(true)
         .await
         .unwrap();
     assert_eq!(
@@ -1114,89 +1117,78 @@ async fn legal_admin_and_errors() {
         "alias resolves"
     );
     assert!(lk.results[1].is_none());
-    let rec = db.audit_record(&pack, &q);
-    assert_eq!(reader.replay_audit(&rec).await.unwrap().matches, Some(true));
+    let rec = pack.audit_record();
+    assert_eq!(reader.replay(&rec).await.unwrap().matches, Some(true));
     let mut bad = rec.clone();
     bad.expect_result_sha256 = "00".repeat(32);
-    assert_eq!(
-        reader.replay_audit(&bad).await.unwrap().matches,
-        Some(false)
-    );
+    assert_eq!(reader.replay(&bad).await.unwrap().matches, Some(false));
     let mut labelled = rec.clone();
     labelled.labels = Some(vec!["group:secret".into()]);
-    expect_api(reader.replay_audit(&labelled).await, 403, "forbidden").await;
-    let tx = reader
-        .text(&any_life(TextRequest::spans([Span::new(vid_main, 3, 8)])).as_of(AS_OF))
-        .await
-        .unwrap();
+    expect_api(reader.replay(&labelled).await, 403, "forbidden").await;
+    let tx = view.text([Span::new(vid_main, 3, 8)]).await.unwrap();
     assert_eq!(tx.spans[0].as_ref().unwrap().text, "employee");
-    let out = reader
-        .traverse_all(
-            &any_life(TraverseRequest::new(s1, Direction::Out))
-                .as_of(AS_OF)
-                .limit(1),
-        )
-        .await
-        .unwrap();
+    let out = traverse_all(&view, s1, Direction::Out, &[], 1).await;
     assert_eq!(
         out.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
         vec!["uses_term"]
     );
 
-    let ch = reader.changes(Some(0), Some(1000)).await.unwrap();
+    let ch = reader.changes(0, Some(1000)).collect_all().await.unwrap();
     assert!(ch
-        .changes
         .iter()
         .any(|c| c.op == "add" && c.entity == "version" && c.id == vid_main));
-    assert_eq!(ch.next_from_tx, ch.head_tx);
-    assert!(db.changes_all(None).await.unwrap().len() >= ch.changes.len());
-    let pin = db
-        .create_pin(&CreatePinRequest {
-            pin_id: "audit-2026-q4".into(),
-            tx: seed.tx,
-            reason: "regulatory audit".into(),
-            expires_at: None,
-        })
+    assert_eq!(
+        db.changes(0, None).collect_all().await.unwrap().len(),
+        ch.len()
+    );
+    let pinned = db
+        .pin()
+        .tx(seed.tx)
+        .reason("regulatory audit")
         .await
         .unwrap();
-    assert_eq!((pin.pin_id.as_str(), pin.tx), ("audit-2026-q4", seed.tx));
+    assert_eq!(pinned.tx(), seed.tx);
+    let pin_id = pinned.pin().pin_id.clone();
     assert!(db
-        .list_pins()
+        .admin()
+        .pins()
         .await
         .unwrap()
         .iter()
-        .any(|p| p.pin_id == "audit-2026-q4"));
-    let view = db.view(seed.tx).await.unwrap();
-    assert!(!view["tables"]["versions"].as_array().unwrap().is_empty());
-    assert_eq!(db.manifest(seed.tx).await.unwrap()["tx"], json!(seed.tx));
-    db.delete_pin("audit-2026-q4").await.unwrap();
-    assert!(db.list_pins().await.unwrap().is_empty());
-    expect_api(reader.view(seed.tx).await, 403, "forbidden").await;
-    expect_api(reader.list_pins().await, 403, "forbidden").await;
+        .any(|p| p.pin_id == pin_id));
+    assert!(!pinned.parquet_files("versions").is_empty());
+    assert_eq!(
+        db.admin().view(seed.tx).await.unwrap().tables,
+        pinned.view().tables
+    );
+    assert_eq!(
+        db.admin().manifest(seed.tx).await.unwrap()["tx"],
+        json!(seed.tx)
+    );
+    pinned.release().await.unwrap();
+    assert!(db.admin().pins().await.unwrap().is_empty());
+    expect_api(reader.admin().view(seed.tx).await, 403, "forbidden").await;
+    expect_api(reader.admin().pins().await, 403, "forbidden").await;
 
     let s4 = "/us/ny/lab/s204";
     let t4 = "Holiday pay accrues monthly for seasonal workers.";
-    let mut ob = db
-        .open_batch(&OpenBatchRequest::new("overlay-test"))
-        .await
+    let v4_passage =
+        || InlinePassage::span(0, byte_len(t4)).vector("default", unit_vector(204, dim));
+    let mut ob = db.batch("overlay-test").options(opts()).await.unwrap();
+    let mut cs = ChangeSet::new("overlay-test");
+    cs.node(s4, "statute_section", "us/ny").unwrap();
+    cs.version(s4, t4, src(s4), m())
+        .unwrap()
+        .passages([v4_passage()])
         .unwrap();
-    ob.add_node(InputNode::new(s4, "statute_section", "us/ny"))
-        .unwrap();
-    let v4 = ob
-        .add_version(InputVersion::new(s4, t4, src(s4), m()))
-        .unwrap();
-    ob.add_passage(
-        InputPassage::new(v4, 0, 0, byte_len(t4)).vector("default", unit_vector(204, dim)),
-    )
-    .unwrap();
+    ob.add_changeset(&cs).unwrap();
     let built = ob.build().await.unwrap();
     assert!(built.overlay_ready);
     let op = reader
-        .query(
-            &any_life(QueryRequest::text("holiday seasonal"))
-                .as_of(AS_OF)
-                .overlay(ob.batch_id()),
-        )
+        .with_overlay(ob.batch_id())
+        .lifecycle([Lifecycle::Proposed, Lifecycle::Verified])
+        .as_of(AS_OF)
+        .query("holiday seasonal")
         .await
         .unwrap();
     assert_eq!(op.replay.level, "overlay");
@@ -1205,35 +1197,37 @@ async fn legal_admin_and_errors() {
     ob.discard().await.unwrap();
 
     let st = db
+        .admin()
         .update_settings(&json!({"compaction": {"fanout": 4}}))
         .await
         .unwrap();
     assert_eq!(st.settings["compaction"]["fanout"], 4);
     let up = db
+        .admin()
         .update_pack(&legal.replace("version = \"1.0.0\"", "version = \"1.0.1\""))
         .await
         .unwrap();
     assert_eq!(up.pack.version, "1.0.1");
     let b2 = db
-        .with_batch(
-            OpenBatchRequest::new("statute-extractor"),
-            async |b: &mut BatchClient| {
-                b.add_node(InputNode::new(s4, "statute_section", "us/ny"))?;
-                let v = b.add_version(InputVersion::new(s4, t4, src(s4), m()).with_ref("v4"))?;
-                b.add_passage(
-                    InputPassage::new(v, 0, 0, byte_len(t4))
-                        .vector("default", unit_vector(204, dim)),
-                )
-            },
-        )
+        .batch("statute-extractor")
+        .options(opts())
+        .run(async |b: &mut BatchSession| {
+            let mut cs = ChangeSet::new("statute-extractor");
+            cs.node(s4, "statute_section", "us/ny")?;
+            cs.version(s4, t4, src(s4), m())?
+                .with_ref("v4")?
+                .passages([v4_passage()])?;
+            b.add_changeset(&cs)
+        })
         .await
         .unwrap();
-    let comp = db.compact(&CompactRequest::all()).await.unwrap();
+    let comp = db.admin().compact(&CompactRequest::all()).await.unwrap();
     assert!(comp.compacted);
-    let report = db.verify(None).await.unwrap();
+    let report = db.admin().verify(&[]).await.unwrap();
     assert!(report.passed, "{report:?}");
     assert_eq!(report.checks.len(), 5);
     let rb = db
+        .admin()
         .rollback(&RollbackRequest {
             batch_ids: vec![b2.batch_id.clone()],
             purge: false,
@@ -1242,16 +1236,16 @@ async fn legal_admin_and_errors() {
         .await
         .unwrap();
     let er = db
-        .erase(&EraseRequest {
-            targets: vec![TargetId::version(b2.version("v4").unwrap())],
-            reason: "gdpr request".into(),
-            immediate: false,
-        })
+        .erase(
+            [TargetId::version(b2.version("v4").unwrap())],
+            "gdpr request",
+        )
         .await
         .unwrap();
     assert!(er.tx > rb.tx);
     assert!(
-        db.verify(Some(&[VerifyCheck::Chain, VerifyCheck::Files]))
+        db.admin()
+            .verify(&[VerifyCheck::Chain, VerifyCheck::Files])
             .await
             .unwrap()
             .passed
@@ -1261,39 +1255,44 @@ async fn legal_admin_and_errors() {
     assert!(metrics.contains("# TYPE"), "Prometheus exposition");
     assert!(metrics.contains("normad"), "{metrics}");
 
-    expect_api(admin.database("missing-db").head().await, 404, "not_found").await;
+    expect_api(
+        admin.database("missing-db").admin().info().await,
+        404,
+        "not_found",
+    )
+    .await;
     expect_api(
         s.client("reader-token")
-            .create_database("nope", &legal, None)
+            .create_database(&CreateDatabaseRequest::new("nope", legal.clone()))
             .await,
         403,
         "forbidden",
     )
     .await;
     expect_api(
-        s.client("bad").database("law").head().await,
+        s.client("bad").database("law").admin().info().await,
         401,
         "unauthenticated",
     )
     .await;
     expect_api(
-        db.compact(&CompactRequest {
-            all: false,
-            segment_ids: vec!["zz".into()],
-        })
-        .await,
+        db.admin()
+            .compact(&CompactRequest {
+                all: false,
+                segment_ids: vec!["zz".into()],
+            })
+            .await,
         400,
         "invalid_request",
     )
     .await;
     let e = db
-        .query(&QueryRequest::text("x").assertion_cutoff(Some("2024-13-01")))
+        .at()
+        .assertion_cutoff("2024-13-01")
+        .query("x")
         .await
         .unwrap_err();
-    assert!(
-        matches!(e, NormaClientError::Validation(_)),
-        "rejected locally: {e}"
-    );
+    assert_eq!(e.kind(), ErrorKind::Validation, "rejected locally: {e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1307,17 +1306,17 @@ async fn system_of_record_apis() {
     };
     let admin = s.admin();
     let created = admin
-        .create_database_with(
+        .create_database(
             &CreateDatabaseRequest::new("sor", pack("legal.pack.toml")).start_committer(true),
         )
         .await
         .unwrap();
     assert_eq!(created.name, "sor");
-    let page = admin
+    let listed = admin
         .list_databases(&ListDatabasesOptions::default().prefix("so"))
         .await
         .unwrap();
-    assert!(page.databases.iter().any(|d| d.name == "sor"), "{page:?}");
+    assert!(listed.iter().any(|d| d.name == "sor"), "{listed:?}");
     let info = admin.get_database("sor").await.unwrap();
     assert_eq!(info.pack.id, "legal");
     assert!(info.tx >= 1);
@@ -1334,167 +1333,146 @@ async fn system_of_record_apis() {
     let src = |u: &str| Source::new(format!("https://example.org{u}"), "extractor");
     let m = || InputState::tier("machine").valid_from("2020-01-01");
     let t1 = "Employers shall pay wages at least monthly.";
-    let mutation = MutateRequest::new()
-        .idempotency_key("sor-seed")
-        .node(InputNode::new(s1, "statute_section", "us/ny"))
-        .node(InputNode::new(instr, "instrument", "us/ny"))
-        .version(
-            MutateVersion::from(InputVersion::new(s1, t1, src(s1), m()).with_ref("v1"))
-                .passage(InlinePassage::whole()),
-        )
-        .edge(InputEdge::new("part_of", s1, instr, src(s1), m()).with_ref("e1"));
-    let out = db.mutate(&mutation).await.unwrap();
+    let mut seed = ChangeSet::new("extractor");
+    seed.node(s1, "statute_section", "us/ny").unwrap();
+    seed.node(instr, "instrument", "us/ny").unwrap();
+    let v1_ref = seed
+        .version(s1, t1, src(s1), m())
+        .unwrap()
+        .passages(chunk_paragraphs(t1))
+        .unwrap();
+    let e1_ref = seed
+        .edge(InputEdge::new("part_of", s1, instr, src(s1), m()))
+        .unwrap();
+    let out = db.mutate(&seed).idempotency_key("sor-seed").await.unwrap();
     assert!(!out.idempotent_replay);
-    let v1 = out.version("v1").unwrap();
-    let e1 = out.edge("e1").unwrap();
-    let h1 = out.state_hashes.version(v1).unwrap().to_owned();
-    let replay = db.mutate(&mutation).await.unwrap();
+    let v1h = out.version(&v1_ref).unwrap();
+    let (v1, h1) = (v1h.id, v1h.state_hash);
+    let e1 = out.edge(&e1_ref).unwrap().id;
+    let replay = db.mutate(&seed).idempotency_key("sor-seed").await.unwrap();
     assert!(replay.idempotent_replay);
     assert_eq!(replay.tx, out.tx);
 
-    let looked = db
-        .lookup_current(&any_life(LookupRequest::uris([s1]).as_of("2024-06-01")))
-        .await
-        .unwrap();
-    let lv = &looked.results[0].as_ref().unwrap().versions[0];
+    let view = any_life(&db).as_of("2024-06-01");
+    let looked = view.get(s1).await.unwrap().unwrap();
+    let lv = looked.versions[0].as_current().unwrap();
     assert_eq!(lv.version.version_id, v1);
     assert_eq!(lv.state_hash.as_deref(), Some(h1.as_str()));
 
-    let cv = db
-        .create_version(
-            &CreateVersionRequest::for_node(
-                InputNode::new(s2, "statute_section", "us/ny"),
-                "Overtime is paid at time and a half.",
-                src(s2),
-                m(),
-            )
-            .variant("en")
-            .idempotency_key("sor-cv"),
-        )
-        .await
-        .unwrap();
-    let v2 = cv.version_id.unwrap();
+    let mut second = ChangeSet::new("extractor");
+    second.node(s2, "statute_section", "us/ny").unwrap();
+    let v2_ref = second
+        .version(s2, "Overtime is paid at time and a half.", src(s2), m())
+        .unwrap()
+        .variant("en")
+        .reference();
+    let cv = db.mutate(&second).await.unwrap();
+    let v2 = cv.version(&v2_ref).unwrap().id;
     assert!(cv.tx > out.tx);
 
-    let patch = StatePatchRequest::new(StatePatchSet {
-        valid_to: PatchField::Set("2030-01-01".to_owned()),
-        ..Default::default()
-    })
-    .expect_state_hash(h1.clone());
-    let patched = db.update_version_state(v1, &patch).await.unwrap();
-    let h2 = patched.state_hashes.version(v1).unwrap().to_owned();
+    let patch = || {
+        db.update_version_state(v1)
+            .valid_to("2030-01-01")
+            .expect_state_hash(h1.clone())
+    };
+    let patched = patch().await.unwrap();
+    let h2 = patched.version_state_hash(v1).unwrap();
     assert_ne!(h1, h2);
-    expect_api(db.update_version_state(v1, &patch).await, 409, "conflict").await;
+    expect_api(patch().await, 409, "conflict").await;
 
-    let review = InteractiveReviewsRequest::new(vec![
-        ReviewItem::approve(TargetId::version(v1)).expect_state_hash(h2)
-    ])
-    .apply(true)
-    .idempotency_key("sor-review-bob");
-    let first = bob.reviews(&review).await.unwrap();
+    let review = || {
+        bob.review(ReviewItem::approve(TargetId::version(v1)).expect_state_hash(h2.clone()))
+            .apply(true)
+            .idempotency_key("sor-review-bob")
+    };
+    let first = review().await.unwrap();
     assert!(!first.idempotent_replay);
     assert!(!first.targets[0].verified);
-    let again = bob.reviews(&review).await.unwrap();
+    let again = review().await.unwrap();
     assert!(again.idempotent_replay);
     assert_eq!(again.tx, first.tx);
     let done = carol
-        .reviews(
-            &InteractiveReviewsRequest::new(vec![ReviewItem::approve(TargetId::version(v1))])
-                .apply(true),
-        )
+        .review(ReviewItem::approve(TargetId::version(v1)))
+        .apply(true)
         .await
         .unwrap();
     assert!(done.targets[0].verified, "{done:?}");
     let edge_ok = bob
-        .reviews(
-            &InteractiveReviewsRequest::new(vec![ReviewItem::approve(TargetId::edge(e1))])
-                .apply(true)
-                .idempotency_key("sor-edge-bob"),
-        )
+        .review(ReviewItem::approve(TargetId::edge(e1)))
+        .apply(true)
+        .idempotency_key("sor-edge-bob")
         .await
         .unwrap();
     assert!(edge_ok.targets[0].verified, "{edge_ok:?}");
 
-    let retracted = db
-        .retract_version(v1, &RetractRequest::default().note("withdrawn"))
-        .await
-        .unwrap();
+    let retracted = db.retract_version(v1).note("withdrawn").await.unwrap();
     assert!(retracted.tx > done.tx);
-    db.retract_edge(e1, &RetractRequest::default().idempotency_key("sor-re"))
-        .await
-        .unwrap();
+    db.retract_edge(e1).idempotency_key("sor-re").await.unwrap();
     let gone = db
-        .lookup_current(
-            &LookupRequest::uris([s1])
-                .as_of("2024-06-01")
-                .lifecycle([Lifecycle::Retracted]),
-        )
+        .at()
+        .as_of("2024-06-01")
+        .lifecycle([Lifecycle::Retracted])
+        .get(s1)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(
-        gone.results[0].as_ref().unwrap().versions[0]
-            .version
-            .lifecycle,
+        gone.versions[0].as_current().unwrap().version.lifecycle,
         Lifecycle::Retracted
     );
 
-    let erase = EraseRequest {
-        targets: vec![TargetId::version(v2)],
-        reason: "duplicate".into(),
-        immediate: false,
+    let erase = || {
+        db.erase([TargetId::version(v2)], "duplicate")
+            .idempotency_key("sor-erase")
     };
-    let e_first = db.erase_with_key(&erase, Some("sor-erase")).await.unwrap();
+    let e_first = erase().await.unwrap();
     assert_eq!(e_first.extra["idempotent_replay"], json!(false));
-    let e_again = db.erase_with_key(&erase, Some("sor-erase")).await.unwrap();
+    let e_again = erase().await.unwrap();
     assert_eq!(e_again.extra["idempotent_replay"], json!(true));
     assert_eq!(e_again.tx, e_first.tx);
 
     let payload = |text: &str| {
-        MutateRequest::new()
-            .node(InputNode::new(s3, "statute_section", "us/ny"))
-            .version(
-                MutateVersion::from(
-                    InputVersion::new(s3, text, src(s3), m())
-                        .with_ref("d1")
-                        .variant("en"),
-                )
-                .passage(InlinePassage::whole()),
-            )
+        let mut cs = ChangeSet::new("extractor");
+        cs.node(s3, "statute_section", "us/ny").unwrap();
+        let r = cs
+            .version(s3, text, src(s3), m())
+            .unwrap()
+            .with_ref("d1")
+            .unwrap()
+            .variant("en")
+            .passages(chunk_paragraphs(text))
+            .unwrap();
+        (cs, r)
     };
-    let draft = db
-        .create_draft(&CreateDraftRequest::new(payload("Rest breaks (draft)")))
-        .await
-        .unwrap();
+    let drafts = db.drafts();
+    let (first_draft, _) = payload("Rest breaks (draft)");
+    let draft = drafts.create(&first_draft).await.unwrap();
     assert_eq!(draft.draft_rev, 1);
-    assert!(db
-        .list_drafts()
+    assert!(drafts
+        .list()
         .await
         .unwrap()
         .iter()
         .any(|d| d.draft_id == draft.draft_id));
-    let saved = db
-        .save_draft(
-            &draft.draft_id,
-            &SaveDraftRequest::new(1, payload("Rest breaks of thirty minutes.")),
-        )
-        .await
-        .unwrap();
+    let (saved_cs, d1) = payload("Rest breaks of thirty minutes.");
+    let saved = drafts.update(&draft.draft_id, 1, &saved_cs).await.unwrap();
     assert_eq!(saved.draft_rev, 2);
+    let (stale, _) = payload("stale");
     expect_api(
-        db.save_draft(&draft.draft_id, &SaveDraftRequest::new(1, payload("stale")))
-            .await,
+        drafts.update(&draft.draft_id, 1, &stale).await,
         409,
         "conflict",
     )
     .await;
-    let got = db.get_draft(&draft.draft_id).await.unwrap();
-    assert_eq!(got.mutation().unwrap().nodes[0].uri, s3);
-    let preview = db.preview_draft(&draft.draft_id).await.unwrap();
+    let got = drafts.get(&draft.draft_id).await.unwrap();
+    let restored = ChangeSet::try_from(got.mutation().unwrap()).unwrap();
+    assert_eq!(restored.request().nodes[0].uri, s3);
+    let preview = drafts.preview(&draft.draft_id).await.unwrap();
     assert!(preview.valid, "{preview:?}");
-    let submitted = db.submit_draft(&draft.draft_id, None).await.unwrap();
+    let submitted = drafts.submit(draft.draft_id.clone()).await.unwrap();
     assert_eq!(submitted.draft_deleted, Some(true));
-    assert!(submitted.version("d1").is_some());
-    expect_api(db.get_draft(&draft.draft_id).await, 404, "not_found").await;
+    assert!(submitted.version(&d1).is_ok());
+    expect_api(drafts.get(&draft.draft_id).await, 404, "not_found").await;
 
     let item = |text: &str| {
         SyncItem::node("/us/ny/lab/s310", "statute_section", "us/ny")
@@ -1502,31 +1480,32 @@ async fn system_of_record_apis() {
             .version(text, src("/s310"), m())
     };
     let synced = db
-        .sync(&SyncRequest::upsert(vec![item("Synced text.")]).idempotency_key("sor-sync"))
+        .sync(SyncRequest::upsert(vec![item("Synced text.")]).idempotency_key("sor-sync"))
         .await
         .unwrap();
     assert_eq!(synced.counts.versions_added, 1, "{synced:?}");
     assert!(synced.tx.is_some());
     assert!(synced.version("/us/ny/lab/s310", "en").is_some());
     let unchanged = db
-        .sync(&SyncRequest::upsert(vec![item("Synced text.")]))
+        .sync(SyncRequest::upsert(vec![item("Synced text.")]))
         .await
         .unwrap();
     assert_eq!(unchanged.counts.versions_unchanged, 1, "{unchanged:?}");
     let dry = db
-        .sync(&SyncRequest::upsert(vec![item("Changed text.")]).dry_run(true))
+        .sync(SyncRequest::upsert(vec![item("Changed text.")]).dry_run(true))
         .await
         .unwrap();
     assert!(dry.dry_run);
     assert_eq!(dry.tx, None);
     let bulk = db
-        .sync_bulk(&SyncRequest::upsert(vec![SyncItem::node(
+        .sync(SyncRequest::upsert(vec![SyncItem::node(
             "/us/ny/lab/s311",
             "statute_section",
             "us/ny",
         )
         .variant("en")
         .version("Bulk synced.", src("/s311"), m())]))
+        .bulk()
         .await
         .unwrap();
     assert_eq!(bulk.counts.versions_added, 1, "{bulk:?}");
