@@ -229,7 +229,8 @@ server's `Retry-After` in seconds (capped at 30 s).
 - `mutate`, `sync`, `drafts.submit`, `resolve_mention` and `redirect_node`
   send a random UUID `Idempotency-Key` when you pass none, and reuse it
   across retries, so a retry never commits twice. Pass `idempotency_key`
-  (1 to 128 printable ASCII characters) to replay an earlier commit across
+  (1 to 128 printable ASCII characters, not starting or ending with a
+  space) to replay an earlier commit across
   processes.
 
 ## Errors

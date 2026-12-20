@@ -12,7 +12,8 @@ const MAX_IDEMPOTENCY_KEY = 128;
 /** Options of every write that can be replayed by key. */
 export interface WriteOptions extends CallOptions {
   /**
-   * 1 to 128 printable ASCII characters, sent as the `Idempotency-Key`
+   * 1 to 128 printable ASCII characters, not starting or ending with a
+   * space, sent as the `Idempotency-Key`
    * header: a retry with the same key returns the original commit.
    */
   idempotency_key?: string;
@@ -42,8 +43,8 @@ export function keyed(call: CallOptions, given: string | undefined, body_key: st
   }
   const key = given ?? body_key ?? (auto ? crypto.randomUUID() : undefined);
   if (key === undefined) return call;
-  if (typeof key !== "string" || key.length < 1 || key.length > MAX_IDEMPOTENCY_KEY || !/^[\x20-\x7e]+$/.test(key)) {
-    throw invalid(`idempotency_key must be 1 to ${MAX_IDEMPOTENCY_KEY} printable ASCII characters`, "idempotency_key");
+  if (typeof key !== "string" || key.length > MAX_IDEMPOTENCY_KEY || !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(key)) {
+    throw invalid(`idempotency_key must be 1 to ${MAX_IDEMPOTENCY_KEY} printable ASCII characters that do not start or end with a space`, "idempotency_key");
   }
   return { ...call, headers: { ...(call.headers ?? {}), [IDEMPOTENCY_HEADER]: key } };
 }

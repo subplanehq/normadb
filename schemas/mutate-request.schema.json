@@ -9,7 +9,8 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+      "pattern": "^[!-~]([ -~]*[!-~])?$",
+      "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde) that do not start or end with a space, because HTTP strips those from header values. Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
     },
     "expected_head_tx": {
       "oneOf": [
@@ -267,7 +268,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+          "pattern": "^[!-~]([ -~]*[!-~])?$",
+          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde) that do not start or end with a space, because HTTP strips those from header values. Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
         },
         "expected_head_tx": {
           "oneOf": [
@@ -360,7 +362,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+          "pattern": "^[!-~]([ -~]*[!-~])?$",
+          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde) that do not start or end with a space, because HTTP strips those from header values. Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
         },
         "expected_head_tx": {
           "oneOf": [
@@ -434,7 +437,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde). Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
+          "pattern": "^[!-~]([ -~]*[!-~])?$",
+          "description": "Idempotency key: 1 to 128 printable ASCII characters (space through tilde) that do not start or end with a space, because HTTP strips those from header values. Equivalent to the Idempotency-Key header; when both are given they must be equal. A canonical ULID is used as the batch_id; any other key is hashed with the principal into one. Replaying a key returns the original commit with idempotent_replay = true."
         },
         "expected_head_tx": {
           "oneOf": [

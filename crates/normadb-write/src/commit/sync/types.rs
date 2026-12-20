@@ -7,10 +7,7 @@ use normadb_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::commit::group::StateHash;
-use crate::commit::idempotency::value_digest;
-
-/// The most bytes of an `idempotency_key`.
-pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+use crate::commit::idempotency::{is_idempotency_key, value_digest, MAX_IDEMPOTENCY_KEY_BYTES};
 
 /// The edge attribute that stores the `sync_key` of a synced edge.
 pub const SYNC_KEY_ATTR: &str = "sync_key";
@@ -372,18 +369,15 @@ pub struct SyncOutcome {
 ///
 /// # Errors
 ///
-/// `invalid_request` when the key is empty, longer than
-/// [`MAX_IDEMPOTENCY_KEY_BYTES`] or not printable ASCII.
+/// `invalid_request` when [`is_idempotency_key`] rejects the key.
 pub fn sync_batch_id(idempotency_key: Option<&str>) -> Result<BatchId> {
     let Some(key) = idempotency_key else {
         return Ok(BatchId::generate());
     };
-    if key.is_empty()
-        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
-        || !key.bytes().all(|b| (0x20..=0x7e).contains(&b))
-    {
+    if !is_idempotency_key(key) {
         return Err(NormaError::invalid_request(format!(
-            "idempotency_key must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} printable ASCII characters"
+            "idempotency_key must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} printable ASCII characters \
+             that do not start or end with a space"
         )));
     }
     if let Ok(id) = BatchId::parse(key) {

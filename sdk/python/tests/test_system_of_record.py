@@ -466,6 +466,9 @@ class Sync(ServerTestCase):
             self.db.sync(not_a_list, mode="upsert")
         with self.assertRaises(InvalidRequestError):
             self.db.sync([], mode="upsert", idempotency_key="")
+        for edged in (" k1", "k1 "):
+            with self.assertRaises(InvalidRequestError):
+                self.db.sync([], mode="upsert", idempotency_key=edged)
         with self.assertRaises(InvariantViolationError):
             self.db.sync([], mode="upsert", correction="")
         self.assertEqual(len(self.server.requests), sent)

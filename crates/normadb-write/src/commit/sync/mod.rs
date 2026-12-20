@@ -27,5 +27,5 @@ pub use plan::{plan_sync, plan_sync_as};
 pub use types::{
     sync_batch_id, sync_request_digest, MatchBy, MissingPolicy, NodeAttrsMismatch, StateHashMap,
     SyncCounts, SyncEdge, SyncItem, SyncMode, SyncOutcome, SyncPassage, SyncPlan, SyncRequest,
-    SyncScopeFilter, UpdateStrategy, MAX_IDEMPOTENCY_KEY_BYTES, SYNC_KEY_ATTR,
+    SyncScopeFilter, UpdateStrategy, SYNC_KEY_ATTR,
 };

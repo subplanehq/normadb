@@ -17,6 +17,29 @@ pub const REQUEST_DIGESTS_SUMMARY_KEY: &str = "request_digests";
 
 const DIGEST_DOMAIN: &[u8] = b"normadb:request-digest:v1\n";
 
+/// The most bytes of an idempotency key.
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+/// Whether `key` is a valid idempotency key: 1 to
+/// [`MAX_IDEMPOTENCY_KEY_BYTES`] printable ASCII characters that neither
+/// start nor end with a space. HTTP strips those spaces from a header
+/// value, so such a key could not mean the same thing in the
+/// `Idempotency-Key` header and in a body.
+#[must_use]
+#[inline]
+pub fn is_idempotency_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    match (bytes.first(), bytes.last()) {
+        (Some(first), Some(last)) => {
+            bytes.len() <= MAX_IDEMPOTENCY_KEY_BYTES
+                && *first != b' '
+                && *last != b' '
+                && bytes.iter().all(|b| (0x20..=0x7e).contains(b))
+        }
+        _ => false,
+    }
+}
+
 /// The request digest of `body` sent to `endpoint`: the SHA-256 of a
 /// domain tag, the endpoint and the RFC 8785 (JCS) bytes of `body`, so
 /// whitespace and member order do not change it.

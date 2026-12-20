@@ -45,12 +45,14 @@ MAX_IDEMPOTENCY_KEY = 128
 
 
 def idempotency_key(key: Optional[str]) -> str:
-    """``key`` checked (1..=128 printable ASCII characters), or a new UUIDv4."""
+    """``key`` checked (1..=128 printable ASCII characters that do not start
+    or end with a space, since HTTP strips those), or a new UUIDv4."""
     if key is None:
         return str(uuid.uuid4())
-    if not isinstance(key, str) or not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY or not all(" " <= c <= "~" for c in key):
-        raise invalid(f"idempotency_key must be 1..={MAX_IDEMPOTENCY_KEY} printable ASCII characters, got {key!r}",
-                      param="idempotency_key")
+    if not isinstance(key, str) or not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY \
+            or not all(" " <= c <= "~" for c in key) or key != key.strip(" "):
+        raise invalid(f"idempotency_key must be 1..={MAX_IDEMPOTENCY_KEY} printable ASCII characters that do not"
+                      f" start or end with a space, got {key!r}", param="idempotency_key")
     return key
 
 

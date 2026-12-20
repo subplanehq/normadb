@@ -85,7 +85,7 @@ describe("mutate", () => {
     assert.equal(keyOf(), "k1");
     const count = srv.requests.length;
     await assert.rejects(() => db.mutate({ ...rows, idempotency_key: "k1" }, { idempotency_key: "k2" }), NormaError);
-    for (const bad of ["", "tab\there", "é", "k".repeat(129)]) {
+    for (const bad of ["", "tab\there", "é", "k".repeat(129), " k1", "k1 ", " "]) {
       await assert.rejects(() => db.mutate(rows, { idempotency_key: bad }), (e: unknown) => e instanceof NormaError && e.param === "idempotency_key");
     }
     await assert.rejects(() => db.mutate({}), /carries no rows/);

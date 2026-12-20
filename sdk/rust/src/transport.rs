@@ -150,11 +150,14 @@ pub(crate) fn new_idempotency_key() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Checks an idempotency key locally (1 to 128 printable ASCII characters,
-/// spec 08 §6.5) and makes it a header value.
+/// Checks an idempotency key locally (1 to 128 printable ASCII characters
+/// that do not start or end with a space, spec 08 §6.5) and makes it a
+/// header value.
 fn idempotency_value(key: &str) -> Result<HeaderValue> {
     let ok = !key.is_empty()
         && key.len() <= MAX_IDEMPOTENCY_KEY
+        && !key.starts_with(' ')
+        && !key.ends_with(' ')
         && key.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
     if !ok {
         return Err(invalid_key());
@@ -166,7 +169,8 @@ fn idempotency_value(key: &str) -> Result<HeaderValue> {
 #[inline(never)]
 fn invalid_key() -> NormaError {
     NormaError::invalid(format!(
-        "an idempotency key is 1 to {MAX_IDEMPOTENCY_KEY} printable ASCII characters"
+        "an idempotency key is 1 to {MAX_IDEMPOTENCY_KEY} printable ASCII characters \
+         that do not start or end with a space"
     ))
 }
 
@@ -415,6 +419,9 @@ mod tests {
         assert!(idempotency_value("").is_err());
         assert!(idempotency_value(&"k".repeat(129)).is_err());
         assert!(idempotency_value("bad\nkey").is_err());
+        assert!(idempotency_value(" k1").is_err());
+        assert!(idempotency_value("k1 ").is_err());
+        assert!(idempotency_value("order 42").is_ok());
         assert!(idempotency_value("ok key-1").is_ok());
     }
 }

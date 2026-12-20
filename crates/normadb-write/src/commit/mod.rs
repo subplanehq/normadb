@@ -43,7 +43,8 @@ pub use crate::commit::group::{
     GROUP_MAX_BYTES, GROUP_MAX_OPS, GROUP_MAX_REQUEUES, GROUP_QUEUE_CAP,
 };
 pub use crate::commit::idempotency::{
-    request_digest, IDEMPOTENCY_MISMATCH_RULE, REQUEST_DIGESTS_SUMMARY_KEY,
+    is_idempotency_key, request_digest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,
+    REQUEST_DIGESTS_SUMMARY_KEY,
 };
 pub use crate::commit::overlay::{
     evaluate_overlay, evaluate_overlay_on, EvaluatedOverlay, OverlayBase,
@@ -56,7 +57,7 @@ pub use crate::commit::sync::{
     execute_sync_bulk, execute_sync_bulk_with, execute_sync_wal, plan_sync, plan_sync_as,
     sync_batch_id, sync_request_digest, MatchBy, MissingPolicy, NodeAttrsMismatch, StateHashMap,
     SyncCounts, SyncEdge, SyncItem, SyncMode, SyncOutcome, SyncPassage, SyncPlan, SyncRequest,
-    SyncScopeFilter, UpdateStrategy, MAX_IDEMPOTENCY_KEY_BYTES, SYNC_KEY_ATTR,
+    SyncScopeFilter, UpdateStrategy, SYNC_KEY_ATTR,
 };
 pub use crate::commit::validate::{
     validate_database_state, validate_snapshot_invariants, StateValidation,

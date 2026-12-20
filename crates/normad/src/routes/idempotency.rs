@@ -4,30 +4,31 @@
 
 use axum::http::HeaderMap;
 use normadb_types::{BatchId, Sha256};
+use normadb_write::commit::{is_idempotency_key, MAX_IDEMPOTENCY_KEY_BYTES};
 
 use crate::error::{ApiError, ApiResult};
 
 /// The idempotency header.
 pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// Longest idempotency key, in bytes.
-pub const MAX_IDEMPOTENCY_KEY: usize = 128;
+pub const MAX_IDEMPOTENCY_KEY: usize = MAX_IDEMPOTENCY_KEY_BYTES;
 
 /// Checks an idempotency key: 1 to [`MAX_IDEMPOTENCY_KEY`] printable
-/// ASCII characters.
+/// ASCII characters that do not start or end with a space.
 ///
 /// # Errors
 ///
 /// `invalid_request` for any other key.
 pub(super) fn check_idempotency_key(key: &str) -> ApiResult<()> {
-    let ok = !key.is_empty()
-        && key.len() <= MAX_IDEMPOTENCY_KEY
-        && key.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
-    if ok {
+    if is_idempotency_key(key) {
         Ok(())
     } else {
         Err(ApiError::invalid_with(
-            format!("an idempotency key is 1 to {MAX_IDEMPOTENCY_KEY} printable ASCII characters"),
-            None,
+            format!(
+                "an idempotency key is 1 to {MAX_IDEMPOTENCY_KEY} printable ASCII characters \
+                 that do not start or end with a space"
+            ),
+            Some("idempotency_key"),
             "send a key of 1 to 128 printable ASCII characters, such as a UUID",
         ))
     }
@@ -112,6 +113,10 @@ mod tests {
         assert!(check_idempotency_key("tab\there").is_err());
         assert!(check_idempotency_key("é").is_err());
         assert!(check_idempotency_key("order 42/retry-1").is_ok());
+        assert!(check_idempotency_key(" k1").is_err());
+        assert!(check_idempotency_key("k1 ").is_err());
+        assert!(check_idempotency_key(" ").is_err());
+        assert!(check_idempotency_key("!").is_ok());
         let a = batch_id_for("alice", Some("k1")).unwrap();
         assert_eq!(a, batch_id_for("alice", Some("k1")).unwrap());
         assert_ne!(a, batch_id_for("bob", Some("k1")).unwrap());
