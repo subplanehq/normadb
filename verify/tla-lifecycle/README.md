@@ -6,6 +6,9 @@ Two TLC-checked models derived from the Rust code at `90aa0b7`:
   retirement, idle eviction, the `DELETE /v1/databases/{db}` protocol with
   `delete_data`, `create_lock`, request timeouts, and one or two `normad`
   nodes sharing one store prefix.
+- `NormadDeleteFenced.tla`: a proposed fix for the three DELETE gaps (a
+  time-bounded write permit and a fixed DELETE wait). See
+  [Proposed fix](#proposed-fix-a-fenced-delete-normaddeletefencedtla).
 - `GcLiveness.tla`: two-phase GC (plan, then sweep with a fresh liveness
   check and a last-modified grace check), the retention floor, reader leases
   with expiry, commit pins, and writers whose uploads are in flight.
@@ -26,7 +29,9 @@ systemd-run --user --scope -p MemoryMax=2500M -- \
 ```
 
 Use the same command with any `.cfg` below, passing `GcLiveness.tla` for
-the `Gc*.cfg` files. Every configuration sets `CHECK_DEADLOCK FALSE`
+the `Gc*.cfg` files and `NormadDeleteFenced.tla` for the `Fixed*.cfg`
+files (add `-lncheck final` for the `FixedLive*.cfg` files: liveness is
+then checked once, at the end, which is much faster). Every configuration sets `CHECK_DEADLOCK FALSE`
 because both models end in states where nothing more happens (deleted
 database, clock at its bound).
 
@@ -268,6 +273,341 @@ so `retire` neither fences committer 1 nor waits for it.
    The bounded wait therefore costs the guarantee: after a timed-out first
    attempt, a successful retry no longer means that nothing in this
    process can still write.
+
+## Proposed fix: a fenced DELETE (`NormadDeleteFenced.tla`)
+
+This is a design proposal for review. No Rust has changed. The model is
+`NormadLifecycle.tla` with the design applied. The `Lifecycle*.cfg`
+configurations still check the current code.
+
+### Why the simpler candidates fall short
+
+The store offers create-if-absent and conditional PUT on a single key,
+and nothing else: no locks and no condition across keys. A write by node
+`b` to a new key (a lease, a GC plan, a segment, `manifests/<tx+1>.json`)
+therefore cannot be made conditional on `_deleting.json`. Each candidate
+was weighed against that.
+
+- **A terminal "deleted" manifest at `tx+1`, with a new epoch.** This
+  fences only manifest writes, not leases, GC plans or uploads. It holds
+  only while the manifest exists. Once DELETE removes it, the prefix is
+  empty again, and `b`'s `put_if_absent` of `manifests/<tx+1>.json`
+  succeeds, its predecessor being served from the manifest cache. This is
+  the ABA case that `FixedPlantNoMarkerCheck` shows for `_deleting.json`.
+  Keeping the manifest forever burns the location and leaves an object
+  behind. It is also a new manifest kind, so it needs a format version
+  bump and a golden re-bless. Rejected.
+- **Reading `_deleting.json` inside `commit_manifest`/`write_manifest`.**
+  A check followed by a PUT: `b` checks before the tombstone, and its PUT
+  lands after the deletion. It has the same ABA problem once DELETE
+  removes `_deleting.json`. It costs one GET per commit and does not cover
+  leases or GC. Kept, but in a safe form: the permit below.
+- **Never falling back to `published_head` on an empty listing.** This
+  closes the `NoCommitIntoEmptyPrefix` symptom (gap 1, ghost), not the
+  race. Kept as defence in depth (F3).
+- **Idle eviction that waits for the flush, or retires the committer.**
+  This fixes gap 2 on the local node only. It is not needed once every
+  write is fenced (F1). `FixedTwoNodes` keeps today's `is_idle`, with the
+  orphaned flush, and holds. Optional, for failing sooner.
+- **A bounded DELETE wait that fails and keeps the tombstone.** Needed
+  (F2), but bounded by time, not by holders dropping their references:
+  nothing about a holder (another node, a hung task) can bound the wait.
+
+With these primitives, cross-node "nothing is written after DELETE
+returns" needs a time bound. The design states that bound explicitly, in
+the style of the lease TTL and `grace_secs`.
+
+### The design
+
+- **F1: a write permit per node and database location.** Every mutating
+  store call (`put_if_absent*`, `put_overwrite*`, `delete`, multipart
+  part/complete, the local-fs rename or link) needs a valid permit. The
+  permit is held in-process, shared by every handle, store, committer and
+  background task of that location on the node. It is keyed by storage
+  URL, not by handle, so an evicted handle's orphaned committer shares it.
+  - Renewal is two GETs, in this order:
+    1. `_deleting.json` must be absent;
+    2. `_normadb.json` must be present and carry the `db_id` the node
+       opened.
+  - The permit is valid for `P` from the monotonic instant taken *before*
+    the first GET.
+  - A write may be issued only while the permit is valid. It runs under
+    `timeout(W)` from issue. On the local-fs backend, the deadline is
+    re-checked right before the rename or link.
+  - Renewal costs at most two GETs per `P` per location, and only while
+    the node writes to that location.
+- **F2: DELETE waits a fixed horizon `H = P + W + δ`, not for holders.**
+  1. After `_deleting.json` is written, or found already present, DELETE
+     takes its monotonic instant `t_m`.
+  2. It revokes this process's permit for the location (local writes
+     fail at once) and retires the handle's slot and started committers,
+     as now, but does not wait for them to be dropped.
+  3. It sleeps until `t_m + H`.
+  4. It deletes the objects, then `_normadb.json`, then `_deleting.json`,
+     in that order.
+
+  The retry path (no handle, `(None, true)`) waits the same `H`.
+- **F3: `find_head_tx` checks `published_head` instead of trusting it.**
+  When the listing is empty and `published_head = p`, it sends one `HEAD
+  manifests/<p>.json`. A miss means the log is gone, and the error says
+  the database was deleted.
+
+Why F1 and F2 are enough:
+
+1. A renewal that found `_deleting.json` absent either read before the
+   tombstone was written, or after DELETE removed it.
+2. In the first case, the renewal started before `t_m`. So every write
+   under that permit is issued before `t_m + P` and lands before
+   `t_m + P + W`. DELETE waits until after that.
+3. In the second case, `_normadb.json` was already gone, because DELETE
+   removes it first, so the renewal fails.
+4. A re-created database at the same location has a new `db_id`, so an
+   old node's renewal fails there too.
+
+TLC checks this argument, including the read order and the delete order.
+
+#### DELETE, step by step
+
+1. Authorise, validate, take `create_lock` and the `db_root` gate, as
+   now.
+2. Unmount the open handle, or reopen it, or, on a retry, open the root
+   store, as now.
+3. Write `_deleting.json` (`fresh = false` when it already exists). Take
+   `t_m`.
+4. Revoke the local permit. Retire the slot and the started committers
+   without waiting.
+5. Sleep until `t_m + H`.
+6. Delete every object, and abort in-progress multipart uploads under the
+   prefix. Then delete `_normadb.json`, then `_deleting.json`.
+7. Return `200`.
+
+If the request timeout fires at any step, the future is dropped and
+`create_lock` is released. A tombstone already written stays, so the
+database fails closed on every node until a retry finishes.
+
+#### A committer on another node (gap 1)
+
+- Node `b` renews its permit at most `P` after its last renewal. Once the
+  tombstone has landed, renewal fails.
+- `b`'s last permit expires before `t_m + P`. Its writes issued under
+  that permit finish or are abandoned by `t_m + P + W`.
+- After that, `b`'s commits, lease renewals and GC plan writes fail with
+  a "database deleted" error. `b` should then drop the handle; that step
+  is not modelled.
+- F3 makes `b`'s `load_head` on the empty prefix fail as well, instead of
+  reusing the cached head.
+
+#### An evicted handle (gap 2)
+
+The orphaned flush task's committer writes through the node's location
+permit, which is not tied to the evicted handle. Same argument: its write
+lands before `t_m + H` or is refused. `is_idle` is unchanged.
+
+#### A client retry (gap 3)
+
+- **After a `504` mid-wait:** the retry sees no handle and
+  `_deleting.json` present. It runs steps 3 to 7, including the full wait
+  `H`, and returns `200` with `resumed: true`. `FixedPlantNoRetryWait`
+  shows the retry's own wait is needed.
+- **After a `200`:** a further retry gets `404 unknown database`, as
+  today.
+- **Hung holder, no request timeout:** DELETE no longer waits for the
+  holder, so it returns after `H` plus the deletion time. The hung holder
+  fails when it resumes and tries to write.
+
+#### Readers
+
+- **On the DELETE node:** `404` from step 2.
+- **On other nodes, during the window:** a read that needs a lease write
+  fails within `P` of the tombstone, because the lease write needs the
+  permit. It should then fail with a clear error, instead of being served
+  with the failure ignored as `committer.rs:189` does today. Reads served
+  purely from cache may still succeed until the node drops the handle.
+- **On other nodes, after the objects are deleted:** uncached reads fail
+  with `missing_object`.
+
+### Code paths that would change (no code written)
+
+| Change | Where |
+|---|---|
+| Write permit, per location, process-wide: two-GET renewal, monotonic validity, revoke | new type in `normadb-store`, attached in `open_store` `crates/normad/src/state/store.rs:21` through a registry in `AppState` keyed by storage URL |
+| Every mutating call checks the permit and runs under `timeout(W)` | `ObjectStoreClient::put_if_absent` / `put_if_absent_best_effort` / `put_overwrite` / `put_overwrite_best_effort` / `delete` / `make_durable` `crates/normadb-store/src/backend/client.rs:362-503`, `put_immutable_large*` `crates/normadb-store/src/backend/uploads.rs:47`, `:205` (each part and the completion), the local-fs write path |
+| DELETE's own deletions bypass the permit | `delete_database_objects` `crates/normad/src/state/store.rs:81` (an unfenced client); also aborts multipart uploads |
+| Fixed wait `H` instead of waiting for drops, on both paths | `delete_db` `crates/normad/src/routes/admin.rs:304` (after `write_deleting_marker`, and in the `(None, true)` branch `:342`); `DbHandle::retire` `crates/normad/src/state/committer.rs:51` stops awaiting `alive`/`released` |
+| `published_head` verified by `HEAD` | `DatabaseStore::find_head_tx` `crates/normadb-store/src/log/head.rs:20` |
+| Lease write refused by the permit fails the read | `DbHandle::read_lease` / `renew_lease` `crates/normad/src/state/committer.rs:168` |
+| `permit_secs`, `write_bound_secs`; check `H < request_timeout_secs` when the timeout is set | `crates/normad/src/config/server.rs` |
+| Audit: every crate that writes through `.client()` | 24 files, among them `normadb-maint` (GC, pins, scrub, pack migration), `normadb-write` (staging, change log, patches, WAL commit), `normad` (batches, writes) |
+
+Nothing changes in `is_idle`, the epoch rule, `commit_manifest`, or the
+manifest format.
+
+### Costs and format impact
+
+- **On-disk format: none.** `_deleting.json` and `_normadb.json` are used
+  as they are. There is no new manifest kind or field, no format version
+  bump and no golden re-bless. Only new server configuration is added.
+- **Per commit:** no extra round trip while the permit is valid, since
+  the check is local. One renewal (two sequential GETs) per `P` per
+  location while the node writes. It can run in the background before
+  expiry, to keep it off the commit path.
+- **Per idle database:** nothing; there is no renewal without writes.
+- **Per DELETE:** `H` of extra latency, even on a single node, because
+  DELETE cannot know that no other node exists. In exchange, the unbounded
+  wait is gone.
+  - Example values: `P = 10 s`, `W = 30 s` (the object-store
+    `retry_timeout`), `δ = 5 s`, so `H = 45 s`. That is under the default
+    60 s request timeout.
+  - A large database can still exceed the timeout during deletion. The
+    retry resumes it and waits `H` again.
+- **F3:** one `HEAD`, only when the listing is empty and the store has
+  published a head.
+
+### Assumptions the fix rests on
+
+All of these are of the same kind as the lease TTL and `grace_secs`.
+
+- **(F-a) Bounded write latency.** A write issued under a valid permit
+  either lands within `W` of issue or never lands.
+  - On S3, a dropped request that has fully sent its body may still be
+    applied shortly after; `δ` covers that.
+  - Single PUTs are capped by the multipart threshold (64 MiB). Parts are
+    not visible objects, and the completion call is fenced.
+  - A process paused between its deadline check and the send (SIGSTOP, VM
+    suspend) breaks the bound, as it breaks leases.
+- **(F-b) Measured time.** Only durations on monotonic clocks are used,
+  never a wall-clock comparison across nodes. Rate drift is inside `δ`.
+- **(F-c) Read-after-write and read-after-delete consistency for GET and
+  HEAD of a single key.** S3 and `file://` provide it. Listing lag does
+  not matter, because no fence decision lists.
+- **(F-d) Every writer goes through a fenced client.** This includes
+  CLI tools (`normad gc sweep`, erasure) that open a store directly.
+
+### Model
+
+| Model element | Design element |
+|---|---|
+| `nPermit[n]`, `nPend[n]` (relative counters) | the node's permit for the location; a renewal in progress, counted from its first GET |
+| `RenewStart(n)` (requires `~deleting`), `RenewEnd(n)` (requires `marker`) | the two GETs, in order |
+| `ReqIssue`, `ReqUnfencedIssue`, `TaskIssue` (require `nPermit > 0`) followed by `*Land` | the permit check at issue, then the store write |
+| `req[n].d`, `td[c]`; `Tick` is disabled while a write is due (`WriteDue`) | `timeout(W)`: a write lands within `WriteBound` ticks of issue |
+| `dTimer = Horizon` at `DelMark`; `DelWaitOver` needs `dTimer = 0` | DELETE's sleep until `t_m + H` (`δ` is zero in the model) |
+| `DelMarker1` (`_normadb.json`), then `DelMarker2` (`_deleting.json`) | the delete order |
+| `DelAbort` at any step | the request timeout; the tombstone stays |
+| `HeadVisible(h) == data \/ (hGhost[h] /\ ~FixHead)` | F3 on or off |
+
+How the model departs from `NormadLifecycle`:
+
+- Committer starts and manifest writes still use the epoch rule.
+- `DelRetire` retires without waiting.
+- A request can stall anywhere before it issues a write, but in-flight
+  writes are bounded.
+- The model has no local permit revocation, so node `a`'s own holders are
+  treated like a remote node. This is the harder case.
+- `EvictHandle` keeps one spare handle per evicted node, so that a reopen
+  is always possible. That guard only removes runs that hit the model's
+  handle bound; it is not a property of the design.
+
+`Plant` selects a weakening:
+
+- `shortWait`: `H = P + W - 1`.
+- `noMarkerCheck`: renewal reads only `_deleting.json`.
+- `markerOrder`: DELETE removes `_deleting.json` before `_normadb.json`.
+- `noRetryWait`: the `(None, true)` retry skips the wait.
+
+Properties are those of `NormadLifecycle`, plus:
+
+- `DeleteResolves`: DELETE eventually succeeds, or the client's last
+  retry ends in an error;
+- `LockReleased`: `createLock = "del" ~> createLock = "free"`.
+
+Fairness is as in `NormadLifecycle`, plus weak fairness on `Tick`, on
+each issue step, on `ReqUnfencedLand`, on `RenewEnd` and on both marker
+steps. There is no fairness on `RenewStart`, `DelAbort`, `ReqHang`,
+eviction or new requests.
+
+### Results
+
+Common bounds: `MaxHandles = 3`, `WriteBound = 1`, so `Horizon = Permit +
+1`, and `MaxRetries = 1` where request timeouts are on. TLC 2026.12.16, 2
+workers, `-Xmx1800m`; the `FixedLive*` runs use `-lncheck final`.
+
+| Config | Setup | Expected | Result | Distinct states | Wall |
+|---|---|---|---|---|---|
+| `FixedTwoNodesNoTimeout` | 2 nodes, eviction, `Permit = 1`, `MaxCommitters = 2` | holds | the five safety invariants hold | 3,964,140 (full), depth 39 | 2 min 8 s |
+| `FixedTwoNodesNoHeadProbe` | as above, F3 off | holds | `NoWriteAfterDelete`, `NoCommitAfterDelete`, `DeleteLeavesNothing` hold: F1 and F2 alone close gap 1 | 4,012,740 (full), depth 42 | 1 min 50 s |
+| `FixedTwoNodes` | 2 nodes, eviction, request timeout, 1 retry, `Permit = 2`, `MaxCommitters = 2` | holds (bounded) | no violation of the five safety invariants; stopped at the 40 min cap, so not exhaustive | 69,446,957 explored, depth 33, 3,421,329 still queued | 40 min |
+| `FixedLiveHang` | 1 node, eviction, hangs, no request timeout, `Permit = 2`, `MaxCommitters = 2` | holds | safety, `DeleteCompletes`, `LockReleased`, `CreateNotStarved` hold (gap 3, hang form, closed) | 299,248 (full), depth 38 | 2 min 45 s |
+| `FixedLiveTimeout` | as above, request timeout, 1 retry | holds | safety, `DeleteResolves`, `LockReleased`, `CreateNotStarved` hold (gap 3, timeout form, closed) | 1,567,888 (full), depth 46 | 15 min 38 s |
+| `FixedLiveTwoNodes` | 2 nodes, hangs, no eviction, no request timeout, `Permit = 1`, `MaxCommitters = 2` | holds | safety, `DeleteCompletes`, `LockReleased`, `CreateNotStarved` hold | 455,948 (full), depth 38 | 5 min 18 s |
+| `FixedPlantShortWait` | 2 nodes, eviction, `Permit = 2`, `MaxCommitters = 3`, plant `shortWait` | violation | `DeleteLeavesNothing` violated, depth 15 | 92,099 | 3 s |
+| `FixedPlantNoMarkerCheck` | 2 nodes, `MaxCommitters = 3`, plant `noMarkerCheck` | violation | `NoWriteAfterDelete` violated, depth 15 | 24,911 | 1 s |
+| `FixedPlantMarkerOrder` | 2 nodes, `MaxCommitters = 3`, plant `markerOrder` | violation | `DeleteLeavesNothing` violated, depth 16 | 43,733 | 2 s |
+| `FixedPlantNoRetryWait` | 1 node, hangs, request timeout, 1 retry, plant `noRetryWait` | violation | `DeleteLeavesNothing` violated, depth 14 | 5,448 | 1 s |
+
+`FixedTwoNodes` is the only configuration that was not explored in full.
+The exhaustive two-node runs have no request timeout and `Permit = 1`. The
+request-timeout and retry paths are explored in full on one node
+(`FixedLiveTimeout`).
+
+`FixedTwoNodes` does not turn hangs on. For safety a hang adds no
+behaviour, because a hung request takes no step, and plain interleaving
+already covers a request that takes no step. Hangs are on in the liveness
+configurations.
+
+### Planted weakenings
+
+`FixedPlantShortWait` (DELETE waits `P + W - 1`):
+
+```text
+2  ReqStartOpen(a)       a request holds handle 1
+3-4 RenewStart/End(a)    permit valid for 2 ticks (read before the tombstone)
+5  DelStart              create_lock, handle 1 unmounted
+6  DelMark               _deleting.json; DELETE's timer = 2
+7  Tick                  permit 1 left, timer 1
+8  ReqUnfencedIssue(a)   a lease write issued on the last valid tick
+9  Tick                  permit expired, timer 0, write due
+10-12 DelRetire, DelWaitOver, DelObjects   wait over, objects deleted
+13 ReqUnfencedLand(a)    the write lands in the emptied prefix
+14-15 DelMarker1/2       DELETE returns 200 with an object left behind
+```
+
+`FixedPlantNoMarkerCheck` (renewal reads only `_deleting.json`): DELETE
+finishes, and the prefix is empty. Then `RenewStart(a)` finds no
+tombstone and grants a permit. A lease write lands after DELETE returned
+(`NoWriteAfterDelete`, depth 15).
+
+`FixedPlantMarkerOrder` (`_deleting.json` deleted first): between the two
+marker deletes, a renewal reads no tombstone and still finds
+`_normadb.json`. It gets a permit, and its write lands as DELETE returns
+(depth 16).
+
+`FixedPlantNoRetryWait`: a lease write is issued under a valid permit,
+then DELETE starts and times out. The retry deletes at once, and the
+write lands after the objects are gone (depth 14). This is
+`LifecycleGap3Timeout` reproduced against the design.
+
+### Open questions for the owner
+
+1. Is a timing assumption (F-a, F-b) acceptable for cross-node DELETE
+   safety? Without one, the only safe design leaves a permanent tombstone:
+   the location can never be reused, and late objects must be swept up
+   later.
+2. What values for `P`, `W` and `δ`? Every DELETE pays `H`, also on a
+   single node. Should DELETE become asynchronous (`202` and a job) for
+   large databases instead of relying on client retries?
+3. On other nodes, during the window: should reads served from cache be
+   refused as soon as a renewal sees the tombstone (drop the handle), or
+   only once a lease write is needed?
+4. Should a retry after a successful DELETE answer `200` instead of `404`?
+   That would require remembering the deletion, that is, a permanent
+   tombstone.
+5. Should S3-compatible stores without strong per-key read-after-write
+   consistency be declared unsupported (F-c)?
+6. Multipart uploads in progress under the prefix are not deleted today.
+   Should DELETE abort them after the wait?
+7. The epoch-tie fix on `main` is independent of this design. Nothing
+   here relies on epochs being unique.
 
 ## The GC model (`GcLiveness.tla`)
 
