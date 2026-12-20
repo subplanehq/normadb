@@ -397,10 +397,10 @@ pub struct ExplainReport {
     /// IVF lists probed.
     #[serde(default)]
     pub lists_probed: u64,
-    /// Graph entries read.
+    /// Traversable graph entries read; hidden entries never count.
     #[serde(default)]
     pub graph_entries_read: u64,
-    /// Nodes pruned by hints.
+    /// Nodes checked for negative treatment that have none visible.
     #[serde(default)]
     pub hint_pruned_nodes: u64,
 }

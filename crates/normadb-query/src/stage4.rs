@@ -50,7 +50,7 @@ async fn attached_version(
 }
 
 /// Reads the first `limit` traversable negative entries of a node
-/// (spec 06 §6.1).
+/// (spec 06 §6.1), counting the node for explain when it has none.
 pub(crate) async fn treatments(
     view: &View,
     survivor: NodeId,
@@ -59,8 +59,17 @@ pub(crate) async fn treatments(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let out = read_treatments(view, survivor, limit).await?;
+    if out.is_empty() {
+        view.counters
+            .untreated_nodes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(out)
+}
+
+async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<Vec<Treatment>> {
     if matches!(view.mode, Mode::Index) && view.hints_exclude_treatment(survivor) {
-        view.counters.hint_pruned.fetch_add(1, Ordering::Relaxed);
         return Ok(Vec::new());
     }
     let kinds = view.negative_kinds();
@@ -78,6 +87,9 @@ pub(crate) async fn treatments(
             let EntryClass::Traversable(from) = class else {
                 continue;
             };
+            view.counters
+                .graph_entries_read
+                .fetch_add(1, Ordering::Relaxed);
             let def = view
                 .pack()
                 .edge_kind_by_id(e.kind)
@@ -193,6 +205,9 @@ async fn step(
         for (e, class) in page {
             match class {
                 EntryClass::Traversable(far) => {
+                    view.counters
+                        .graph_entries_read
+                        .fetch_add(1, Ordering::Relaxed);
                     if !want(far, e) {
                         return Ok(());
                     }

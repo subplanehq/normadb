@@ -712,7 +712,7 @@ impl QueryEngine {
                 .collect(),
             lists_probed: s2.lists_probed,
             graph_entries_read: view.counters.graph_entries_read.load(Ordering::Relaxed),
-            hint_pruned_nodes: view.counters.hint_pruned.load(Ordering::Relaxed),
+            hint_pruned_nodes: view.counters.untreated_nodes.load(Ordering::Relaxed),
         });
         Ok(QueryResponse { pack, explain })
     }
