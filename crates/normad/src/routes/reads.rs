@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
-use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
+use normadb_canonical::ChangeRow;
 use normadb_query::{
     scan_cursor_tx, LookupRequest, QueryRequest, ReplayRequest, ScanRequest, TextRequest,
     TraverseRequest,
@@ -19,7 +19,7 @@ use normadb_types::{
     Day, EdgeId, ErrorCode, MentionId, NodeId, Permission, Sha256, TargetType, Tx, VersionId,
 };
 use normadb_write::build::SnapshotView;
-use normadb_write::commit::{current_state_hash, stored_wal_changes};
+use normadb_write::commit::{current_state_hash, read_change_rows};
 use serde_json::{json, Value};
 
 use super::{pack_json, parse_tx_path, query_params, sha_hex, Reply, St, StrictJson};
@@ -367,6 +367,39 @@ pub(super) fn change_json(r: &ChangeRow) -> Value {
            "uri": r.uri, "batch_id": r.batch_id, "cause": r.cause})
 }
 
+/// The principal the canonical rows record for a change: the author of the
+/// version, edge or mention an `add` creates, or the reviewer of a `review`
+/// when one principal reviewed the item in that commit; `None` for every
+/// other change (state rows record no principal).
+fn change_author(snap: &dyn SnapshotView, r: &ChangeRow) -> Option<String> {
+    match (r.op.as_str(), r.entity.as_str()) {
+        ("add", "version") => VersionId::new(r.id)
+            .and_then(|id| snap.version_content(id))
+            .map(|v| v.author().to_owned()),
+        ("add", "edge") => EdgeId::new(r.id)
+            .and_then(|id| snap.edge_content(id))
+            .map(|e| e.author().to_owned()),
+        ("add", "mention") => MentionId::new(r.id)
+            .and_then(|id| snap.mention_content(id))
+            .map(|m| m.author().to_owned()),
+        ("review", entity) => {
+            let target = match entity {
+                "version" => TargetType::Version,
+                "edge" => TargetType::Edge,
+                _ => return None,
+            };
+            let reviews = snap.reviews(target, r.id);
+            let mut principals = reviews
+                .iter()
+                .filter(|v| v.tx == r.tx)
+                .map(|v| v.principal.as_str());
+            let first = principals.next()?;
+            principals.all(|p| p == first).then(|| first.to_owned())
+        }
+        _ => None,
+    }
+}
+
 pub(super) async fn changes(
     State(st): St,
     Path(db): Path<String>,
@@ -376,8 +409,20 @@ pub(super) async fn changes(
     let ctx = authorize(&st, &headers, &db, &[Permission::Read], Need::Query).await?;
     let mut from_tx: u64 = 0;
     let mut limit = CHANGES_DEFAULT_LIMIT;
+    let mut include_created_by = false;
     for (k, v) in query_params(raw.as_deref()) {
         match k {
+            "include_created_by" => {
+                include_created_by = match v {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(ctx.err(ApiError::invalid(format!(
+                            "include_created_by must be true or false, not {v:?}"
+                        ))))
+                    }
+                };
+            }
             "from_tx" => {
                 from_tx = v
                     .parse()
@@ -401,18 +446,21 @@ pub(super) async fn changes(
             }
         }
     }
-    read_changes(&ctx, from_tx, limit)
+    read_changes(&ctx, from_tx, limit, include_created_by)
         .await
         .map_err(|e| ctx.err(e))
 }
 
-pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> ApiResult<Reply> {
+pub(super) async fn read_changes(
+    ctx: &DbCtx,
+    from_tx: u64,
+    limit: usize,
+    include_created_by: bool,
+) -> ApiResult<Reply> {
     let state = ctx.db.head_state().await?;
     let head_tx = state.tx().ok_or_else(|| no_commit(&ctx.db.name))?;
     let audit = ctx.identity.has_permission(Permission::Audit);
     let snap = if audit { None } else { Some(&state) };
-    let client = ctx.db.store.client();
-    let format = ParquetFormat::new();
     let mut out: Vec<Value> = Vec::new();
     let mut next = from_tx.min(head_tx.get());
     let mut t = from_tx.saturating_add(1);
@@ -421,32 +469,23 @@ pub(super) async fn read_changes(ctx: &DbCtx, from_tx: u64, limit: usize) -> Api
             t += 1;
             continue;
         };
-        let rows: Option<Vec<ChangeRow>> = match client.get_opt(&layout::change_path(tx)).await? {
-            Some(bytes) => {
-                let parsed = format
-                    .scan(&bytes, None, None)
-                    .and_then(|batches| batches_to_rows(&batches));
-                match parsed {
-                    Ok(rows) => Some(rows),
-                    Err(e) => {
-                        match stored_wal_changes(&ctx.db.store, tx, state.snapshot()).await? {
-                            Some((_, _, rows)) => Some(rows),
-                            None => return Err(e.into()),
-                        }
-                    }
-                }
-            }
-            None => stored_wal_changes(&ctx.db.store, tx, state.snapshot())
-                .await?
-                .map(|(_, _, rows)| rows),
-        };
+        let rows = read_change_rows(&ctx.db.store, tx, state.snapshot()).await?;
         for r in rows.iter().flatten() {
             let visible = match snap {
                 None => true,
                 Some(s) => change_visible(s.snapshot(), r, &ctx.identity.labels),
             };
             if visible {
-                out.push(change_json(r));
+                let mut row = change_json(r);
+                if include_created_by {
+                    if let Value::Object(m) = &mut row {
+                        m.insert(
+                            "created_by".to_owned(),
+                            json!(change_author(state.snapshot(), r)),
+                        );
+                    }
+                }
+                out.push(row);
             }
         }
         next = t;

@@ -274,3 +274,124 @@ async fn edge_scans_filter_by_uri_lists() {
     let r = reader.post("/v1/db/law/query", &q).await;
     assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_reads_return_reviews_author_commit_time_and_the_keyed_batch() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    create_legal(&anon, "law", None).await;
+    seed_amendment(&anon).await;
+    let writer = anon.as_("writer-token");
+    let key = "import/edge-0001";
+    let body = json!({
+        "edges": [{
+            "ref": "e", "kind": "special_rule_of", "src": TS1, "dst": TS3,
+            "attrs": {"weight": "high"},
+            "source": source("https://example.org/edges/keyed"),
+            "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01",
+                      "tier": "machine"}
+        }]
+    });
+    let out = writer
+        .post_keyed("/v1/db/law/mutate", &body, key)
+        .await
+        .ok(200);
+    let e = out["assigned"]["edges"]["e"].as_u64().unwrap();
+    let tx = out["tx"].as_u64().unwrap();
+    anon.as_("bob-token")
+        .post(
+            "/v1/db/law/reviews",
+            &json!({"reviews": [{"target": {"type": "edge", "id": e},
+                                 "verdict": "approve", "note": "bob checked"}]}),
+        )
+        .await
+        .ok(200);
+    let alice = anon.as_("alice-token");
+    let manifest = |t: u64| {
+        let alice = alice.clone();
+        async move {
+            alice
+                .get(&format!("/v1/db/law/manifests/{t}"))
+                .await
+                .ok(200)["committed_at"]
+                .as_i64()
+                .unwrap()
+        }
+    };
+    let committed_at = manifest(tx).await;
+    let batch_id = normadb_protocol::idempotency_batch_id("writer", key);
+    let reader = anon.as_("reader-token");
+    let flags = json!({
+        "include_reviews": true, "include_created_by": true,
+        "include_committed_at": true, "include_batch_id": true
+    });
+    let mut scan = json!({
+        "target": "edges", "as_of": "2024-03-01",
+        "lifecycle": ["proposed", "verified"], "filter": {"src_uri": TS1, "dst_uri": TS3}
+    });
+    let plain = reader.post("/v1/db/law/scan", &scan).await.ok(200);
+    let plain_edge = &plain["edges"][0]["edge"];
+    for k in ["reviews", "created_by", "committed_at", "batch_id"] {
+        assert!(plain_edge.get(k).is_none(), "{k}: {plain_edge}");
+    }
+    scan.as_object_mut()
+        .unwrap()
+        .extend(flags.as_object().unwrap().clone());
+    let full = reader.post("/v1/db/law/scan", &scan).await.ok(200);
+    let edge = full["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["edge"])
+        .find(|r| r["edge_id"] == json!(e))
+        .unwrap()
+        .clone();
+    assert_eq!(edge["created_by"], "writer");
+    assert_eq!(edge["batch_id"], json!(batch_id));
+    assert_eq!(edge["committed_at"], json!(committed_at));
+    assert_eq!(edge["attrs"], json!({"weight": "high"}));
+    let review = &edge["reviews"][0];
+    assert_eq!(review["principal"], "bob");
+    assert_eq!(
+        review["committed_at"],
+        json!(manifest(review["tx"].as_u64().unwrap()).await)
+    );
+    let mut hop = json!({
+        "as_of": "2024-03-01", "lifecycle": ["proposed", "verified"],
+        "node": TS1, "direction": "out", "edge_kinds": ["special_rule_of"]
+    });
+    hop.as_object_mut()
+        .unwrap()
+        .extend(flags.as_object().unwrap().clone());
+    let t = reader.post("/v1/db/law/traverse", &hop).await.ok(200);
+    let entry = t["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["edge_id"] == json!(e))
+        .unwrap();
+    for k in ["reviews", "created_by", "committed_at", "batch_id"] {
+        assert_eq!(entry[k], edge[k], "{k}");
+    }
+    assert!(entry.get("attrs").is_none(), "traverse attrs stay opt-in");
+    let mut facets = hop.clone();
+    facets["include_facets"] = json!(true);
+    let r = reader.post("/v1/db/law/traverse", &facets).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+    let changes = reader
+        .get(&format!(
+            "/v1/db/law/changes?from_tx={}&include_created_by=true",
+            tx - 1
+        ))
+        .await
+        .ok(200);
+    let add = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["op"] == "add" && c["entity"] == "edge" && c["id"] == json!(e))
+        .unwrap();
+    assert_eq!(add["batch_id"], json!(batch_id));
+    assert_eq!(add["created_by"], "writer");
+    server.shutdown().await;
+}

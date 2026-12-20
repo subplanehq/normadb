@@ -170,6 +170,10 @@
         "tx": {
           "type": "integer",
           "minimum": 1
+        },
+        "committed_at": {
+          "type": "integer",
+          "description": "Commit time of the row's tx in microseconds since the Unix epoch, as GET /manifests/{tx}; present with include_committed_at."
         }
       },
       "additionalProperties": false,
@@ -326,6 +330,15 @@
             "$ref": "#/$defs/version_review"
           },
           "description": "Canonical review rows of the version; present with include_reviews."
+        },
+        "committed_at": {
+          "type": "integer",
+          "description": "Commit time of created_tx in microseconds since the Unix epoch; present with include_committed_at (absent for an uncommitted overlay version)."
+        },
+        "batch_id": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "The batch that created the version; present with include_batch_id."
         },
         "state_hash": {
           "type": "string",
@@ -956,6 +969,15 @@
             "$ref": "#/$defs/version_review"
           },
           "description": "Canonical review rows of the version; present with include_reviews."
+        },
+        "committed_at": {
+          "type": "integer",
+          "description": "Commit time of created_tx in microseconds since the Unix epoch; present with include_committed_at (absent for an uncommitted overlay version)."
+        },
+        "batch_id": {
+          "type": "string",
+          "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+          "description": "The batch that created the version; present with include_batch_id."
         }
       },
       "additionalProperties": false,
@@ -1175,6 +1197,26 @@
                 "tier",
                 "flags"
               ]
+            },
+            "reviews": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/version_review"
+              },
+              "description": "Canonical review rows of the edge; present with include_reviews."
+            },
+            "created_by": {
+              "type": "string",
+              "description": "The committing principal (source.producer for pre-format-3 rows); present with include_created_by."
+            },
+            "committed_at": {
+              "type": "integer",
+              "description": "Commit time of created_tx in microseconds since the Unix epoch; present with include_committed_at (absent for an uncommitted overlay edge)."
+            },
+            "batch_id": {
+              "type": "string",
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+              "description": "The batch that created the edge; present with include_batch_id."
             }
           },
           "additionalProperties": false,

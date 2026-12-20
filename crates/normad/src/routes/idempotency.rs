@@ -3,7 +3,7 @@
 //! that a retry replays instead of committing twice.
 
 use axum::http::HeaderMap;
-use normadb_types::{BatchId, Sha256};
+use normadb_types::BatchId;
 use normadb_write::commit::{is_idempotency_key, MAX_IDEMPOTENCY_KEY_BYTES};
 
 use crate::error::{ApiError, ApiResult};
@@ -87,19 +87,9 @@ pub(super) fn batch_id_for(principal: &str, key: Option<&str>) -> ApiResult<Batc
     let Some(key) = key else {
         return Ok(BatchId::generate());
     };
-    if let Ok(id) = BatchId::parse(key) {
-        return Ok(id);
-    }
-    let mut material = Vec::with_capacity(32 + principal.len() + key.len());
-    material.extend_from_slice(b"normadb:idempotency:v1\n");
-    material.extend_from_slice(principal.as_bytes());
-    material.push(b'\n');
-    material.extend_from_slice(key.as_bytes());
-    let digest = Sha256::digest(&material);
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.as_bytes()[..16]);
-    let ulid = ulid::Ulid(u128::from_be_bytes(bytes));
-    Ok(BatchId::parse(&ulid.to_string())?)
+    Ok(BatchId::parse(&normadb_protocol::idempotency_batch_id(
+        principal, key,
+    ))?)
 }
 
 #[cfg(test)]
@@ -136,5 +126,21 @@ mod tests {
                 .as_deref(),
             Some("a")
         );
+    }
+
+    #[test]
+    fn batch_ids_match_the_shared_vectors() {
+        let text = include_str!("../../../../conformance/http-contract/batch-ids.json");
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        let cases = v["idempotency"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let (principal, key) = (c["principal"].as_str().unwrap(), c["key"].as_str().unwrap());
+            assert_eq!(
+                batch_id_for(principal, Some(key)).unwrap().as_str(),
+                c["batch_id"].as_str().unwrap(),
+                "{principal} {key}"
+            );
+        }
     }
 }
