@@ -418,6 +418,12 @@ pub async fn verify_once(db: &DbHandle, checks: &[normadb_maint::VerifyCheck]) -
         Err(e) => return skip_if_empty(e),
     };
     db.observe_tx(report.tx);
+    for c in &report.checks {
+        for w in &c.warnings {
+            tracing::warn!(db = %db.name, check = c.check.as_str(), rule = %w.rule,
+                target = ?w.target, "{}", w.message);
+        }
+    }
     if report.passed {
         return Ok(MaintenanceOutcome::Ok);
     }

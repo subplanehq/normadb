@@ -15,7 +15,7 @@ use sha2::Digest as _;
 
 use crate::is_missing_object;
 use crate::layout;
-use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish, Source};
+use crate::local::{split_staged, Durability, LocalDurable, LocalWriteProbe, Publish, Source};
 use crate::multipart::MultipartConfig;
 
 use super::config::parse_prefix;
@@ -36,6 +36,10 @@ pub struct ObjectMeta {
     pub last_modified: TimestampUs,
     /// The store's entity tag, when it reports one.
     pub e_tag: Option<String>,
+    /// The object version the store reports, when it keeps versions (S3
+    /// with bucket versioning answers `x-amz-version-id`). Listings never
+    /// carry it; `head` does.
+    pub version: Option<String>,
 }
 
 /// An object-store backend rooted at one database prefix.
@@ -324,6 +328,7 @@ impl ObjectStoreClient {
             size: m.size,
             last_modified: TimestampUs(m.last_modified.timestamp_micros()),
             e_tag: m.e_tag,
+            version: m.version,
         }
     }
 
@@ -623,6 +628,60 @@ impl ObjectStoreClient {
             .map_err(|e| task_err("local remove-empty-dirs task failed", &e))?
     }
 
+    /// The staged files of a local directory, sorted by key: `<key>#<n>`
+    /// files that a write cut short by a crash left behind. Listings never
+    /// show them. Empty on backends other than a local directory.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` when the directory cannot be read or the blocking task
+    /// fails.
+    pub async fn list_staged(&self) -> Result<Vec<ObjectMeta>> {
+        let Some(local) = &self.local else {
+            return Ok(Vec::new());
+        };
+        let local = Arc::clone(local);
+        let staged = tokio::task::spawn_blocking(move || local.staged_files())
+            .await
+            .map_err(|e| task_err("local staged listing task failed", &e))??;
+        Ok(staged
+            .into_iter()
+            .map(|f| ObjectMeta {
+                path: f.key,
+                size: f.size,
+                last_modified: system_time_us(f.modified),
+                e_tag: None,
+                version: None,
+            })
+            .collect())
+    }
+
+    /// Deletes a staged file of a local directory, named by its key as
+    /// [`ObjectStoreClient::list_staged`] reports it. A missing file counts
+    /// as deleted.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` when `rel_path` is not a staged key or the client
+    /// is not a local directory, and `unavailable` for local failures.
+    /// On a fenced client, also `not_found` (rule `write_permit`) once the
+    /// permit is revoked, and `unavailable` when it cannot be renewed or the
+    /// call outlives its write bound.
+    pub async fn delete_staged(&self, rel_path: &str) -> Result<()> {
+        let not_staged =
+            || NormaError::invalid_request(format!("{rel_path:?} is not a staged file"));
+        let local = self.local.as_ref().ok_or_else(not_staged)?;
+        let (key, n) = split_staged(rel_path).ok_or_else(not_staged)?;
+        let mut file = local.file_of(&self.full_path(key)?)?.into_os_string();
+        file.push("#");
+        file.push(n);
+        let file = std::path::PathBuf::from(file);
+        let deadline = self.issue().await?;
+        tokio::task::spawn_blocking(move || LocalDurable::delete(&file, deadline))
+            .await
+            .map_err(|e| task_err("local delete task failed", &e))?
+    }
+
     /// Lists every object under `rel_prefix` (a whole-component prefix such
     /// as `manifests` or `segments/00000000000000a1`; empty for the whole
     /// database), sorted by key.
@@ -714,6 +773,14 @@ impl ObjectStoreClient {
         verify_bytes(rel_path, &bytes, expected_size, expected_sha256)?;
         Ok(bytes)
     }
+}
+
+fn system_time_us(t: std::time::SystemTime) -> TimestampUs {
+    let us = match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+        Err(e) => i64::try_from(e.duration().as_micros()).map_or(i64::MIN, |us| -us),
+    };
+    TimestampUs(us)
 }
 
 fn defers_dir_sync(rel_path: &str) -> bool {

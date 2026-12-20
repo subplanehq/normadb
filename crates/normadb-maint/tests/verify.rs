@@ -7,12 +7,21 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use common::*;
+use futures::stream::BoxStream;
 use normadb_maint::{apply_pack_change, verify, VerifyCheck, VerifyReport};
 use normadb_pack::DomainPack;
-use normadb_store::layout;
-use normadb_types::Tx;
+use normadb_store::{layout, DatabaseStore, ObjectStoreClient};
+use normadb_types::{DbSettings, Tx};
+use normadb_write::commit::create_database;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 
 fn rules(r: &VerifyReport, check: VerifyCheck) -> Vec<String> {
     r.check(check)
@@ -142,4 +151,121 @@ async fn a_stricter_pack_exposes_invariant_violations() {
     assert!(r.check(VerifyCheck::Files).unwrap().passed);
     let rb = r.check(VerifyCheck::Rebuild).unwrap();
     assert!(rb.passed, "{rb:#?}");
+}
+
+#[derive(Debug)]
+struct Versioned {
+    inner: object_store::memory::InMemory,
+    version: Option<&'static str>,
+}
+
+impl std::fmt::Display for Versioned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Versioned({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Versioned {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let mut got = self.inner.get_opts(location, options).await?;
+        got.meta.version = self.version.map(str::to_owned);
+        Ok(got)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+async fn versioned_db(version: Option<&'static str>) -> Arc<DatabaseStore> {
+    let backend = Arc::new(Versioned {
+        inner: object_store::memory::InMemory::new(),
+        version,
+    });
+    let client = ObjectStoreClient::new(backend as Arc<dyn ObjectStore>, Path::from("db"));
+    let store = Arc::new(DatabaseStore::new(client));
+    let pack = DomainPack::parse(LEGAL).unwrap();
+    let settings = DbSettings {
+        grace_secs: 600,
+        ..DbSettings::default()
+    };
+    create_database(&store, &pack, Some(settings), "creator")
+        .await
+        .unwrap();
+    store
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_warns_when_the_store_keeps_object_versions() {
+    let store = versioned_db(Some("3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY")).await;
+    let r = verify(&store, &[VerifyCheck::Files]).await.unwrap();
+    assert!(r.passed, "{r:#?}");
+    let files = r.check(VerifyCheck::Files).unwrap();
+    assert!(files.issues.is_empty(), "{files:#?}");
+    let [warning] = files.warnings.as_slice() else {
+        panic!("{files:#?}");
+    };
+    assert_eq!(warning.rule, "bucket_versioning");
+    assert_eq!(warning.target, Some(layout::manifest_path(r.tx)));
+    assert!(
+        warning.message.contains("noncurrent") && warning.message.contains("600 s"),
+        "{}",
+        warning.message
+    );
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(
+        json["checks"][0]["warnings"][0]["rule"],
+        "bucket_versioning"
+    );
+
+    for version in [None, Some("null")] {
+        let store = versioned_db(version).await;
+        let r = verify(&store, &[VerifyCheck::Files]).await.unwrap();
+        let files = r.check(VerifyCheck::Files).unwrap();
+        assert!(r.passed && files.warnings.is_empty(), "{files:#?}");
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json["checks"][0].get("warnings").is_none(), "{json}");
+    }
 }

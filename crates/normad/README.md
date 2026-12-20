@@ -32,6 +32,21 @@ grant of a token, and its flat claims, must fit one entry, or the token
 gets `401`. A key without any ceiling may grant anything and is logged as
 a warning at start-up.
 
+Grants that match one database combine there: the caller holds the union
+of their permissions and labels. So entries of one ceiling that share a
+principal class and can match a common database must be nested, one
+allowing every permission and every label the other allows (each of its
+label prefixes is a prefix of one of the other's). Start-up refuses any
+other overlap with an error naming both entries; make them disjoint (by
+database pattern or principal class) or widen one to include the other.
+With that rule, the widest entry covering a database bounds everything a
+token holds on it.
+
+A rejected token is logged as a warning at most once a minute per cause
+(an unknown `kid`, or claims beyond a given key's ceiling); the next
+warning of that cause carries `suppressed`, how many rejections of it
+were not logged in between.
+
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,

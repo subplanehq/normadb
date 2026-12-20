@@ -237,6 +237,79 @@ async fn traverse_cursors_do_not_count_hidden_entries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn traverse_cursors_pin_their_commit_and_bind_the_read_context() {
+    let db = citations(3).await;
+    let req = |cursor: Option<String>, lifecycle: Value| -> TraverseRequest {
+        serde_json::from_value(json!({
+            "node": S1, "direction": "in", "limit": 2, "lifecycle": lifecycle, "cursor": cursor
+        }))
+        .unwrap()
+    };
+    let first = db
+        .engine
+        .traverse(&reader(&[]), &req(None, any_life()))
+        .await
+        .unwrap();
+    let cursor = first.next_cursor.clone().unwrap();
+    db.ok(&B::new()
+        .node("/us/ny/cite/late", "statute_section", json!({}))
+        .vp(
+            "late",
+            "/us/ny/cite/late",
+            "Late citing section.",
+            json!({}),
+        )
+        .edge(
+            "late-e",
+            "cites",
+            "/us/ny/cite/late",
+            S1,
+            json!({"state": {"valid_from": "2020-01-01", "tier": "machine"}}),
+        ))
+    .await;
+    let mut seen: Vec<String> = first.entries.iter().map(|e| e.far.uri.clone()).collect();
+    let mut next = Some(cursor.clone());
+    while let Some(c) = next {
+        let page = db
+            .engine
+            .traverse(&reader(&[]), &req(Some(c), any_life()))
+            .await
+            .unwrap();
+        assert_eq!(page.context.tx, first.context.tx);
+        seen.extend(page.entries.iter().map(|e| e.far.uri.clone()));
+        next = page.next_cursor;
+    }
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert!(seen
+        .iter()
+        .all(|u| !u.contains("late") && !u.contains("sealed")));
+
+    let foreign = [
+        db.engine
+            .traverse(
+                &reader(&["court:sealed"]),
+                &req(Some(cursor.clone()), any_life()),
+            )
+            .await,
+        db.engine
+            .traverse(
+                &reader(&[]),
+                &req(Some(cursor.clone()), json!(["verified"])),
+            )
+            .await,
+        db.engine
+            .traverse(
+                &reader(&[]),
+                &req(Some("bm90LWEtY3Vyc29y".into()), any_life()),
+            )
+            .await,
+    ];
+    for r in foreign {
+        assert_eq!(r.unwrap_err().code(), ErrorCode::InvalidRequest);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn traverse_pages_with_a_cursor() {
     let db = db(LEGAL).await;
     let mut b = B::new()

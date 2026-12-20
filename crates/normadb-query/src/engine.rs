@@ -16,8 +16,8 @@ use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{is_missing_object, DatabaseStore, Manifest};
 use normadb_types::jcs::jcs_sha256;
 use normadb_types::{
-    Day, ErrorCode, Identity, NodeId, NormaError, Permission, Result, Sha256, StateHistoryPolicy,
-    Tx,
+    BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
+    StateHistoryPolicy, Tx,
 };
 use normadb_write::build::{
     load_segment_data, CommitRequest, DatabaseSnapshot, Layered, LoadScope, SupersessionPolicy,
@@ -831,12 +831,15 @@ impl QueryEngine {
         })
     }
 
-    /// One hop of the graph, paged (spec 06 §10).
+    /// One hop of the graph, paged (spec 06 §10). A cursor is bound to its
+    /// traversal and read context, and pins the commit and valid-time day
+    /// of the first page when the request leaves them out.
     ///
     /// # Errors
     ///
     /// As [`QueryEngine::query`] for the read context; `invalid_request`
-    /// for a bad `limit`, an unknown edge kind or a foreign cursor.
+    /// for a bad `limit`, an unknown edge kind or a cursor of another
+    /// traversal or read context.
     pub async fn traverse(
         &self,
         identity: &Identity,
@@ -848,7 +851,17 @@ impl QueryEngine {
                 "limit must be 1 to {MAX_TRAVERSE_PAGE}"
             )));
         }
-        let opened = self.open(identity, &req.read_params(), None, false).await?;
+        let cursor = req.cursor.as_deref().map(decode_cursor).transpose()?;
+        let mut params = req.read_params();
+        if let Some(c) = &cursor {
+            if params.tx.is_none() && params.as_of_tx_time.is_none() {
+                params.tx = Some(c.key.tx);
+            }
+            if params.as_of.is_none() {
+                params.as_of = Some(c.key.as_of.to_iso_string().ok_or_else(foreign_cursor)?);
+            }
+        }
+        let opened = self.open(identity, &params, None, false).await?;
         let view = &opened.view;
         let context = Self::context(view);
         let mut kinds = BTreeSet::new();
@@ -865,24 +878,31 @@ impl QueryEngine {
             entries: Vec::new(),
             next_cursor: None,
         };
-        let Some(n) = view.resolve_uri(&req.node).await? else {
+        let key = view.resolve_uri(&req.node).await?.map(|n| CursorKey {
+            tx: context.tx,
+            as_of: context.as_of,
+            assertion_cutoff: context.assertion_cutoff,
+            lifecycle: context.lifecycle.clone(),
+            min_tier: context.min_tier.clone(),
+            labels_sha256: context.labels_sha256,
+            overlay: context.overlay.clone(),
+            node: view.redirects.resolve(n),
+            dir: format!("{:?}", req.direction),
+            kinds: kinds.iter().copied().collect(),
+        });
+        let skip = match (cursor, &key) {
+            (None, _) => 0,
+            (Some(c), Some(key)) if c.key == *key => c.after,
+            (Some(_), _) => return Err(foreign_cursor()),
+        };
+        let Some(key) = key else {
             return Ok(empty(context));
         };
-        let survivor = view.redirects.resolve(n);
+        let survivor = key.node;
         let info = view.node_info(survivor).await?;
         if view.visibility(survivor, info.as_deref()) != Visibility::Visible {
             return Ok(empty(context));
         }
-        let key = CursorKey {
-            tx: view.ctx.tx,
-            node: survivor,
-            dir: format!("{:?}", req.direction),
-            kinds: kinds.iter().copied().collect(),
-        };
-        let skip = match &req.cursor {
-            None => 0,
-            Some(c) => decode_cursor(c, &key)?,
-        };
         let mut cursor = view
             .adjacency(
                 survivor,
@@ -1081,23 +1101,30 @@ pub fn decode_token(s: &str) -> Result<ReplayToken> {
         .map_err(|e| NormaError::invalid_request(format!("malformed replay token: {e}")))
 }
 
+/// What a traverse cursor is bound to: the traversal and the resolved
+/// read context, minus anything that depends on rows the caller cannot
+/// see.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct CursorKey {
     tx: Tx,
+    as_of: Day,
+    assertion_cutoff: Option<Day>,
+    lifecycle: Vec<Lifecycle>,
+    min_tier: Option<String>,
+    labels_sha256: Sha256,
+    overlay: Option<BatchId>,
     node: NodeId,
     dir: String,
     kinds: Vec<u16>,
 }
 
-/// A cursor document: the traversal key and the traversable entries
-/// already returned (hidden entries never count). Borrows
-/// the key, so encoding a page cursor copies nothing
-/// (`own-borrow-over-clone`); the canonical (JCS) bytes are unchanged.
-#[derive(serde::Serialize)]
-struct CursorDoc<'a> {
-    #[serde(flatten)]
-    key: &'a CursorKey,
+/// A cursor document: the traversal key and how many traversable entries
+/// were already returned (hidden entries never count).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CursorDoc<K> {
+    key: K,
     after: u64,
 }
 
@@ -1106,17 +1133,13 @@ fn encode_cursor(key: &CursorKey, after: u64) -> Result<String> {
     Ok(b64url(&normadb_types::jcs::to_jcs_bytes(&doc)?))
 }
 
-fn decode_cursor(s: &str, key: &CursorKey) -> Result<u64> {
+#[cold]
+#[inline(never)]
+fn foreign_cursor() -> NormaError {
+    NormaError::invalid_request("the cursor does not belong to this traversal")
+}
+
+fn decode_cursor(s: &str) -> Result<CursorDoc<CursorKey>> {
     let bytes = b64url_decode(s, "cursor")?;
-    let mut doc: BTreeMap<String, Value> = serde_json::from_slice(&bytes)
-        .map_err(|e| NormaError::invalid_request(format!("malformed cursor: {e}")))?;
-    let after = doc.remove("after").as_ref().and_then(Value::as_u64);
-    let k: Option<CursorKey> =
-        serde_json::from_value(Value::Object(doc.into_iter().collect())).ok();
-    match (after, k) {
-        (Some(a), Some(k)) if k == *key => Ok(a),
-        _ => Err(NormaError::invalid_request(
-            "the cursor does not belong to this traversal",
-        )),
-    }
+    serde_json::from_slice(&bytes).map_err(|_| foreign_cursor())
 }

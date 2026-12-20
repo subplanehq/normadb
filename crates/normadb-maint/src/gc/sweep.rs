@@ -1,6 +1,6 @@
 //! Phase 2 of collection: the sweep, its due rule, the abort of stale
-//! multipart uploads, and [`gc_run`], the pass a GC node runs by the
-//! store's clock.
+//! multipart uploads and the removal of stale staged files, and
+//! [`gc_run`], the pass a GC node runs by the store's clock.
 
 use std::collections::BTreeSet;
 
@@ -59,6 +59,49 @@ pub async fn abort_stale_multipart_uploads(
     Ok(report)
 }
 
+/// The youngest a staged local file may be when GC removes it, whatever
+/// `grace_secs` says. Far beyond the write bound, so no write that may
+/// still publish its staged file has one this old, even across a clock
+/// step.
+pub const STAGED_MIN_AGE_SECS: u64 = 3_600;
+
+/// The result of [`remove_stale_staged_files`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedGcReport {
+    /// Keys (`<key>#<n>`) of the staged files removed.
+    pub removed: Vec<String>,
+    /// Staged files younger than the age limit, left alone.
+    pub pending: u64,
+}
+
+/// Removes every staged file of a local directory store (`<key>#<n>`,
+/// left behind by a write a crash cut short) last modified at least
+/// `grace_secs`, and never less than [`STAGED_MIN_AGE_SECS`], before
+/// `now_us` (store time). A write still in progress keeps changing its
+/// staged file or publishes it within the write bound, so only abandoned
+/// files are this old. Other backends have no staged files.
+///
+/// # Errors
+///
+/// Store errors from listing or deleting staged files.
+pub async fn remove_stale_staged_files(
+    store: &DatabaseStore,
+    now_us: TimestampUs,
+    grace_secs: u64,
+) -> Result<StagedGcReport> {
+    let min_age = secs_us(grace_secs.max(STAGED_MIN_AGE_SECS));
+    let mut report = StagedGcReport::default();
+    for staged in store.client().list_staged().await? {
+        if now_us.0.saturating_sub(staged.last_modified.0) < min_age {
+            report.pending += 1;
+            continue;
+        }
+        store.client().delete_staged(&staged.path).await?;
+        report.removed.push(staged.path);
+    }
+    Ok(report)
+}
+
 /// The result of [`gc_sweep`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcSweepReport {
@@ -80,6 +123,12 @@ pub struct GcSweepReport {
     /// Multipart uploads still inside the grace window.
     #[serde(default)]
     pub pending_uploads: u64,
+    /// Stale staged files of a local directory removed, by key.
+    #[serde(default)]
+    pub removed_staged: Vec<String>,
+    /// Staged files of a local directory still too young to remove.
+    #[serde(default)]
+    pub pending_staged: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -197,6 +246,9 @@ pub(super) async fn sweep(
         let uploads = abort_stale_multipart_uploads(store, now_us, lv.grace_secs).await?;
         report.aborted_uploads = uploads.aborted;
         report.pending_uploads = uploads.pending;
+        let staged = remove_stale_staged_files(store, now_us, lv.grace_secs).await?;
+        report.removed_staged = staged.removed;
+        report.pending_staged = staged.pending;
     }
     tracing::info!(
         deleted = report.deleted.len(),
@@ -214,7 +266,9 @@ pub(super) async fn sweep(
 /// are deleted without waiting. Without `force_grace_override`, a planned
 /// data file the store modified less than `grace_secs` before `now_us` is
 /// kept for a later sweep. Multipart uploads journaled more than
-/// `grace_secs` ago are aborted ([`abort_stale_multipart_uploads`]).
+/// `grace_secs` ago are aborted ([`abort_stale_multipart_uploads`]), and
+/// stale staged files of a local directory are removed
+/// ([`remove_stale_staged_files`]).
 /// Idempotent and crash-safe.
 ///
 /// `now_us` is store time and must not run ahead of the store's clock

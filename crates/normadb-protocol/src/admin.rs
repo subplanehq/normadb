@@ -397,6 +397,10 @@ pub struct CheckResult {
     /// Issues.
     #[serde(default)]
     pub issues: Vec<VerifyIssue>,
+    /// Findings that do not fail the check, such as a store that keeps
+    /// object versions (`bucket_versioning`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<VerifyIssue>,
 }
 
 /// The result of `POST /verify`.

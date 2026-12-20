@@ -44,8 +44,8 @@ pub use compaction::{
 };
 pub use gc::{
     abort_stale_multipart_uploads, check_exact_replay, compute_liveness, gc_plan, gc_run, gc_sweep,
-    run_erasure_pipeline, ErasureGcReport, GcPlanReport, GcSweepReport, Liveness,
-    MultipartGcReport,
+    remove_stale_staged_files, run_erasure_pipeline, ErasureGcReport, GcPlanReport, GcSweepReport,
+    Liveness, MultipartGcReport, StagedGcReport, STAGED_MIN_AGE_SECS,
 };
 pub use leases::{list_active_leases, store_now, LeaseGuard, LeaseManager, CLOCK_LEASE};
 pub use pack_migration::{apply_pack_change, rebuild_stale_sidecars, stale_sidecar_segments};

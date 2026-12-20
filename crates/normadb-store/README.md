@@ -12,6 +12,8 @@ backend offers the conditional-write semantics the manifest log needs.
   `file://` writes are durable when they return: staged, `fsync`ed,
   `link()`ed (or renamed for overwrites), then the directory is `fsync`ed
   (the hidden `local_fs_with_probe` observes each step for crash tests).
+  `list_staged` and `delete_staged` let GC remove the staged files a crash
+  leaves behind.
 - `DatabaseStore`: one database's manifest log and files.
 - `WritePermits`, `WritePermit`, `FenceTiming`: the write fence behind
   database deletion. A client fenced by `WritePermits::fence` issues each

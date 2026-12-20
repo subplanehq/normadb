@@ -29,9 +29,17 @@ only physical erasure removes content that is already logically erased.
   A pin it returns keeps its files from every sweep that is not forced.
   A pin can therefore save a commit that has left retention until its
   plan comes due, which is `grace_secs` after planning.
+- A crash during a `file://` write leaves a staged `<key>#<n>` file that
+  listings never show. `gc_sweep` removes each one last modified at least
+  `grace_secs`, and never less than `STAGED_MIN_AGE_SECS` (one hour), ago
+  by store time; a write still in progress is never that old.
 - `wal_flush`: flush log entries into a level-0 segment.
 - `verify`: `verify(store, checks)` with `VerifyCheck` `chain`, `files`,
-  `rebuild`, `invariants`, `oracle`; returns a `VerifyReport`.
+  `rebuild`, `invariants`, `oracle`; returns a `VerifyReport`. Each
+  `CheckResult` lists `issues`, which fail it, and `warnings`, which do
+  not: `files` warns with `bucket_versioning` when the store reports
+  object versions, since erasure is then not physical
+  ([bucket policy](../../docs/semantics.md#3-authority-lifecycle-permissions--closure)).
 - `apply_pack_change`: atomic layout-epoch pack changes.
 - `stale_sidecar_segments`, `rebuild_stale_sidecars`: detect stale derived
   sidecars from their headers and rebuild every live segment at the next
