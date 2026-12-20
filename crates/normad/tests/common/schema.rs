@@ -258,6 +258,13 @@ impl Schemas {
                         }
                     }
                 }
+                "maxItems" => {
+                    if let Value::Array(a) = v {
+                        if (a.len() as u64) > kw.as_u64().unwrap() {
+                            errs.push(format!("{at}: more than {kw} items"));
+                        }
+                    }
+                }
                 other if ANNOTATIONS.contains(&other) => {}
                 other => panic!("unsupported schema keyword {other:?} at {base}"),
             }

@@ -27,7 +27,9 @@ pub use pack::{
     ReplayResponse, ReplayToken, ResponseContext, ScoresOut, TreatmentFrom, TreatmentOut,
     VariantOut, VersionOut,
 };
-pub use projection::{VersionDetails, VersionProjection, VersionReviewOut};
+pub use projection::{
+    AttrSelection, VersionDetails, VersionProjection, VersionReviewOut, MAX_INCLUDE_ATTR_KEYS,
+};
 pub use query::{
     BudgetConfig, ClosureRef, QueryFilter, QueryInput, QueryRequest, ReadParams, RetrievalConfig,
     VectorMode, DEFAULT_BYTES_PER_TOKEN_MILLI, DEFAULT_MAX_BYTES,

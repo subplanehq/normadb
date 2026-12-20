@@ -312,7 +312,7 @@ impl<'a> Plan<'a> {
             filter: &req.filter,
             nodes,
             mask,
-            projection: req.projection,
+            projection: req.projection.clone(),
         })
     }
 
@@ -774,7 +774,7 @@ async fn build_rows(
         states.push(s);
     }
     let vrows = view.version_rows(&refs).await?;
-    let version_details = view.version_details_batch(&vrows, plan.projection).await?;
+    let version_details = view.version_details_batch(&vrows, &plan.projection).await?;
     for start in (0..entries.len()).step_by(ROW_CHUNK) {
         let end = (start + ROW_CHUNK).min(entries.len());
         let chunk_refs = &refs[start..end];

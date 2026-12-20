@@ -5,6 +5,7 @@ use normadb_types::{Assertion, BatchId, Day, EdgeId, Lifecycle, Source, Span, Ti
 use serde::{Deserialize, Serialize};
 
 use super::pack::{NodeOut, ResponseContext};
+use super::projection::AttrSelection;
 use super::query::impl_read_params;
 
 /// The largest traverse page.
@@ -53,9 +54,10 @@ pub struct TraverseRequest {
     /// The cursor of the previous page.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Include each edge's `attrs` on its entry.
+    /// Include each edge's `attrs` on its entry: all of them or the
+    /// listed keys.
     #[serde(default)]
-    pub include_attrs: bool,
+    pub include_attrs: AttrSelection,
     /// Include each edge's `source` on its entry.
     #[serde(default)]
     pub include_source: bool,

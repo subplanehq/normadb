@@ -66,10 +66,11 @@ over an interval).
   ends: an edge scan drops an edge whose endpoint node has versions but none
   the caller may read, or whose target mention sits in such a version, and it
   omits evidence and target spans on unreadable versions. Endpoint filters
-  (`src_uri`/`src_uris`, `dst_uri`/`dst_uris`) and opt-in fields
-  (`include_*` version projections, traverse `include_attrs` and
-  `include_source`) only narrow or annotate rows the caller may already
-  read; they never reveal a hidden row or whether one exists. `explain` counts
+  (`src_uri`/`src_uris`/`src_uri_prefix`, `dst_uri`/`dst_uris`/
+  `dst_uri_prefix`) and opt-in fields (`include_*` version projections,
+  traverse `include_attrs` and `include_source`) only narrow or annotate
+  rows the caller may already read; they never reveal a hidden row or
+  whether one exists. `explain` counts
   only what the read context sees; its storage-layout counts
   (`segments_total`, `segments_pruned`, `lists_probed`) depend on hidden
   rows too, so they are reported only to callers with the `audit` or
@@ -91,6 +92,16 @@ over an interval).
   its endpoints are checked only for labels, as above. An edge scan by
   `src_uri` can therefore list the edges of a node that traverse answers
   `null` for. Both list only edges whose ends the caller's labels allow.
+  Each end of an edge scan takes one of three endpoint forms: an exact
+  URI, a list of at most 100 URIs (any of which matches), or a URI
+  prefix, which matches every node one of whose URIs (canonical or alias;
+  an erased node's tombstone URI) starts with it, byte for byte. Every
+  form follows redirects: it names the survivors of the nodes it matches
+  and every node redirected to them. A prefix is read from the sorted URI
+  index of each segment, only the pages holding the prefix's range, and
+  the edges then from the matched nodes' adjacency lists, so its cost
+  grows with the nodes under the prefix and their edges, not with the
+  database.
   A traverse cursor records only how many entries the caller was already
   shown, so hidden entries never move a page boundary or show in the
   cursor. It is bound to the traversal and to the read context (commit,
@@ -135,6 +146,30 @@ exist: a database, commit, batch, draft, pin or item. A stored object that
 the database's own metadata references but the object store does not return
 is `unavailable` (503, retryable) with rule `missing_object`, never
 `not_found`.
+
+### Read projections and byte budgets
+
+`include_attrs` on a query, lookup, version scan or traverse is `false`
+(the default: no `attrs`), `true` (every attribute) or a list of at most
+100 keys (only those keys the row sets; order and repeats do not matter,
+and an empty list returns `attrs: {}`). A request without it, or with
+`false`, is byte-identical to one that never knew the option, down to
+`request_sha256`.
+
+A query's `budget.max_bytes` bounds the UTF-8 bytes of returned text
+(passages, treatment excerpts and attached excerpts) and, when the request
+asks for attributes, the returned attributes: every returned item (ranked
+or attached) adds the length of the RFC 8785 (JCS) encoding of the `attrs`
+object it returns, so `{"k":"v"}` counts 9 bytes and an empty selection 2.
+`budget.used_bytes` reports that sum. An item is packed only when its text
+and attributes fit, except the first ranked item, which is always
+returned: its attributes are never cut, the remaining texts of its group
+are cut in their usual order to what they leave, and when its attributes
+alone exceed the budget `used_bytes` exceeds `max_bytes`. A required
+context item whose attributes do not fit the first item's remainder is
+omitted for `budget`. Requests without `include_attrs` pack exactly as
+before. A scan's `budget.max_bytes` already counts the JCS bytes of whole
+rows, attributes included.
 
 ### Errors and retries
 

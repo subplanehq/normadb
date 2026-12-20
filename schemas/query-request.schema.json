@@ -22,6 +22,22 @@
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
       "description": "ISO 8601 date."
     },
+    "attr_selection": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 100
+        }
+      ],
+      "default": false,
+      "description": "false (the default) returns no attrs, true every attribute, and a list of at most 100 keys only those of them the row sets (order and repeats do not matter; an empty list returns {}). With a query, the JCS bytes of every returned attrs object count toward budget.max_bytes."
+    },
     "query": {
       "type": "object",
       "properties": {
@@ -93,6 +109,11 @@
           "maxItems": 100,
           "description": "Edge scans only: source node URIs (canonical or alias), any of which matches; an empty list does not filter. Not with src_uri; rejected for other targets and for queries."
         },
+        "src_uri_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Edge scans only: a prefix of the source node's URI or of one of its aliases, at most 1024 bytes, matched byte for byte (an erased node by its tombstone URI); follows redirects like src_uri. Not with src_uri or src_uris; rejected for other targets and for queries."
+        },
         "dst_uri": {
           "type": "string",
           "description": "Edge scans only: exact destination node URI (canonical or alias), resolved through the URI sidecar; rejected for other targets and for queries."
@@ -104,6 +125,11 @@
           },
           "maxItems": 100,
           "description": "Edge scans only: destination node URIs (canonical or alias), any of which matches; an empty list does not filter. Not with dst_uri; rejected for other targets and for queries. With a source filter, an edge must match both."
+        },
+        "dst_uri_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Edge scans only: a prefix of the destination node's URI or of one of its aliases, at most 1024 bytes, matched byte for byte (an erased node by its tombstone URI); follows redirects like dst_uri. Not with dst_uri or dst_uris; rejected for other targets and for queries. With a source filter, an edge must match both."
         },
         "exclude_flags": {
           "type": "array",
@@ -187,7 +213,8 @@
       "properties": {
         "max_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Limit on the UTF-8 bytes of returned text plus, with include_attrs, the JCS bytes of returned attrs objects."
         },
         "max_tokens": {
           "type": "integer",
@@ -283,9 +310,8 @@
           "type": "boolean"
         },
         "include_attrs": {
-          "type": "boolean",
-          "default": false,
-          "description": "Return each version's attrs map."
+          "$ref": "#/$defs/attr_selection",
+          "description": "Return each version's attrs: every key or the listed keys."
         },
         "include_facets": {
           "type": "boolean",
@@ -495,9 +521,8 @@
           ]
         },
         "include_attrs": {
-          "type": "boolean",
-          "default": false,
-          "description": "Include each edge's attrs map on its entry."
+          "$ref": "#/$defs/attr_selection",
+          "description": "Include each edge's attrs on its entry: every key or the listed keys."
         },
         "include_source": {
           "type": "boolean",
@@ -575,7 +600,7 @@
             "mentions"
           ],
           "default": "versions",
-          "description": "What the scan lists: versions (in rows), edges (in edges, by edge_id) or mentions (in mentions, by mention_id). For edges and mentions, filter.kinds names edge kinds or mentions' expected node kinds; text, include_superseded, order valid_from_desc and the scope, variants, facets and nodes filters are rejected. Edge scans accept filter.src_uri and filter.dst_uri equality filters, or filter.src_uris and filter.dst_uris lists of at most 100 URIs (any URI of a list matches; source and destination filters intersect), through the URI and graph sidecars; other targets reject them. Mentions take mode in_force only and no valid_from or exclude_flags (spec 06 §10.1)."
+          "description": "What the scan lists: versions (in rows), edges (in edges, by edge_id) or mentions (in mentions, by mention_id). For edges and mentions, filter.kinds names edge kinds or mentions' expected node kinds; text, include_superseded, order valid_from_desc and the scope, variants, facets and nodes filters are rejected. Edge scans accept filter.src_uri and filter.dst_uri equality filters, filter.src_uris and filter.dst_uris lists of at most 100 URIs (any URI of a list matches), or filter.src_uri_prefix and filter.dst_uri_prefix URI prefixes (one form per end; source and destination filters intersect), through the URI and graph sidecars; other targets reject them. Mentions take mode in_force only and no valid_from or exclude_flags (spec 06 §10.1)."
         },
         "mode": {
           "enum": [
@@ -738,9 +763,8 @@
           "additionalProperties": false
         },
         "include_attrs": {
-          "type": "boolean",
-          "default": false,
-          "description": "Return each version's attrs map (target versions only)."
+          "$ref": "#/$defs/attr_selection",
+          "description": "Return each version's attrs: every key or the listed keys (target versions only)."
         },
         "include_facets": {
           "type": "boolean",
@@ -873,9 +897,8 @@
       "description": "Adds an explain report outside result_sha256."
     },
     "include_attrs": {
-      "type": "boolean",
-      "default": false,
-      "description": "Return each version's attrs map."
+      "$ref": "#/$defs/attr_selection",
+      "description": "Return each version's attrs: every key or the listed keys."
     },
     "include_facets": {
       "type": "boolean",

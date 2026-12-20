@@ -482,6 +482,140 @@ async fn edge_endpoint_lists_match_any_uri_and_intersect_across_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn edge_uri_prefixes_scan_like_the_list_of_every_uri_they_start() {
+    let f = fixture().await;
+    let public = reader(&[]);
+    let sealed = reader(&[SEALED]);
+    let body = |filter: Value| json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY, "filter": filter});
+    let cases = [
+        (
+            &sealed,
+            json!({"src_uri_prefix": "/us/ny/scan/s"}),
+            json!({"src_uris": [S1, S2, S3]}),
+            f.e(&["e1", "e2", "e3", "e4", "e5"]),
+        ),
+        (
+            &public,
+            json!({"src_uri_prefix": "/us/ny/scan/s"}),
+            json!({"src_uris": [S1, S2, S3]}),
+            f.e(&["e1", "e2", "e4", "e5"]),
+        ),
+        (
+            &sealed,
+            json!({"src_uri_prefix": "/us/ny/scan/"}),
+            json!({"src_uris": [S1, S2, S3, G, G2]}),
+            f.e(&["e1", "e2", "e3", "e4", "e5", "e6"]),
+        ),
+        (
+            &sealed,
+            json!({"dst_uri_prefix": "/terms/"}),
+            json!({"dst_uris": [TERM]}),
+            f.e(&["e6"]),
+        ),
+        (
+            &sealed,
+            json!({"src_uri_prefix": "/us/ny/scan/s", "dst_uri_prefix": S2}),
+            json!({"src_uris": [S1, S2, S3], "dst_uri": S2}),
+            f.e(&["e1", "e5"]),
+        ),
+        (
+            &sealed,
+            json!({"src_uri_prefix": S1, "dst_uris": [S2, S3]}),
+            json!({"src_uri": S1, "dst_uris": [S2, S3]}),
+            f.e(&["e1", "e3"]),
+        ),
+        (
+            &sealed,
+            json!({"src_uri_prefix": "/us/ny/scan/s", "kinds": ["amends"]}),
+            json!({"src_uris": [S1, S2, S3], "kinds": ["amends"]}),
+            f.e(&["e2", "e3"]),
+        ),
+        (
+            &sealed,
+            json!({"src_uri_prefix": "/us/ny/scan/s1/"}),
+            json!({"src_uris": ["/us/ny/scan/missing"]}),
+            Vec::new(),
+        ),
+        (
+            &sealed,
+            json!({"dst_uri_prefix": "/zz"}),
+            json!({"dst_uris": ["/us/ny/scan/missing"]}),
+            Vec::new(),
+        ),
+    ];
+    for (who, prefix, list, want) in cases {
+        check_engines(&f, who, &body(prefix.clone()), &want).await;
+        let a = scan(&f.db.engine, who, &body(prefix.clone())).await;
+        let b = scan(&f.db.engine, who, &body(list)).await;
+        assert_eq!(a.edges, b.edges, "{prefix}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edge_uri_prefixes_match_aliases_and_follow_redirects() {
+    let db = db(LEGAL).await;
+    let node = |uri: &str, aliases: &[&str]| json!({"uri": uri, "kind": "statute_section", "scope": "us/ny", "attrs": {}, "aliases": aliases});
+    let (a1, a2, b1, o) = ("/pfx/a/1", "/pfx/a/2", "/pfx/b/1", "/other/o");
+    let b = B::new()
+        .node_raw(node(a1, &["/alias/one"]))
+        .node_raw(node(a2, &[]))
+        .node_raw(node(b1, &[]))
+        .node_raw(node(o, &[]))
+        .vp("v1", a1, "Section a one.", json!({}))
+        .vp("v2", a2, "Section a two.", json!({}))
+        .vp("v3", b1, "Section b one.", json!({}))
+        .vp("v4", o, "Section other.", json!({}))
+        .edge("x1", "special_rule_of", a1, o, json!({}))
+        .edge("x2", "special_rule_of", a2, b1, json!({}))
+        .edge("x3", "special_rule_of", b1, o, json!({}))
+        .edge("x4", "special_rule_of", o, a1, json!({}));
+    let out = db.ok(&b).await;
+    let x = |refs: &[&str]| {
+        let mut v: Vec<u64> = refs.iter().map(|r| eid(&out, r).get()).collect();
+        v.sort_unstable();
+        v
+    };
+    let public = reader(&[]);
+    let body = |filter: Value| json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY, "filter": filter});
+    let before = [
+        (json!({"src_uri_prefix": "/pfx/a/"}), x(&["x1", "x2"])),
+        (json!({"src_uri_prefix": "/alias/"}), x(&["x1"])),
+        (json!({"dst_uri_prefix": "/alias/o"}), x(&["x4"])),
+        (json!({"dst_uri_prefix": "/pfx/"}), x(&["x2", "x4"])),
+        (
+            json!({"src_uri_prefix": "/pfx/", "dst_uri_prefix": "/other/"}),
+            x(&["x1", "x3"]),
+        ),
+        (json!({"src_uri_prefix": "/"}), x(&["x1", "x2", "x3", "x4"])),
+    ];
+    for engine in [&db.engine, &db.ranged] {
+        for (filter, want) in &before {
+            check(engine, &public, &body(filter.clone()), want).await;
+        }
+    }
+    db.ok(&B::new().redirect(b1, Some(o))).await;
+    let after = [
+        (json!({"src_uri_prefix": "/pfx/b/"}), json!({"src_uri": b1})),
+        (json!({"src_uri_prefix": "/other/"}), json!({"src_uri": o})),
+        (json!({"dst_uri_prefix": "/pfx/b"}), json!({"dst_uri": b1})),
+    ];
+    for engine in [&db.engine, &db.ranged] {
+        check(
+            engine,
+            &public,
+            &body(json!({"src_uri_prefix": "/pfx/b/"})),
+            &x(&["x3", "x4"]),
+        )
+        .await;
+        for (prefix, exact) in &after {
+            let a = scan(engine, &public, &body(prefix.clone())).await;
+            let b = scan(engine, &public, &body(exact.clone())).await;
+            assert_eq!(a.edges, b.edges, "{prefix}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn edge_scans_follow_state_changes() {
     let f = fixture().await;
     let public = reader(&[]);
@@ -642,6 +776,8 @@ async fn overlay_item_scans_agree_with_the_reconstructed_path() {
                 "filter": {"dst_uri": S1}}),
         json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
                 "filter": {"src_uris": [S1, S2], "dst_uris": [S1, S3]}}),
+        json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                "filter": {"src_uri_prefix": "/us/ny/scan/s", "dst_uri_prefix": S1}}),
         json!({"target": "mentions", "lifecycle": EVERY}),
     ] {
         let mut body = body;
@@ -694,6 +830,17 @@ async fn item_scans_reject_version_only_members_and_foreign_cursors() {
         json!({"target": "edges", "filter": {"dst_uris": too_many.clone()}}),
         json!({"filter": {"src_uris": [S1]}}),
         json!({"filter": {"dst_uris": [S1]}}),
+        json!({"target": "mentions", "filter": {"src_uri_prefix": "/us/"}}),
+        json!({"target": "mentions", "filter": {"dst_uri_prefix": "/us/"}}),
+        json!({"target": "edges", "filter": {"src_uri": S1, "src_uri_prefix": "/us/"}}),
+        json!({"target": "edges", "filter": {"src_uris": [S1], "src_uri_prefix": "/us/"}}),
+        json!({"target": "edges", "filter": {"dst_uri": S1, "dst_uri_prefix": "/us/"}}),
+        json!({"target": "edges", "filter": {"dst_uris": [S1], "dst_uri_prefix": "/us/"}}),
+        json!({"target": "edges", "filter": {"src_uri_prefix": ""}}),
+        json!({"target": "edges", "filter": {"dst_uri_prefix": "/us /"}}),
+        json!({"target": "edges", "filter": {"src_uri_prefix": "/".repeat(1025)}}),
+        json!({"filter": {"src_uri_prefix": "/us/"}}),
+        json!({"filter": {"dst_uri_prefix": "/us/"}}),
         json!({"target": "mentions", "mode": "timeline"}),
         json!({"target": "mentions", "valid_from": {"gte": "2000-01-01"}}),
         json!({"target": "mentions", "filter": {"kinds": ["amends"]}}),
@@ -859,7 +1006,27 @@ async fn edge_scans_hide_edges_whose_ends_the_caller_cannot_read() {
                           "filter": {"src_uris": [S1, S3]}});
     let to_any = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
                         "filter": {"dst_uris": [S2, S3, TERM]}});
+    let from_prefix = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                             "filter": {"src_uri_prefix": "/us/ny/scan/s"}});
+    let to_prefix = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                           "filter": {"dst_uri_prefix": "/"}});
     for engine in [&db.engine, &db.ranged] {
+        check(engine, &public, &from_prefix, &e(&["open"])).await;
+        check(
+            engine,
+            &insider,
+            &from_prefix,
+            &e(&["open", "to_hidden", "from_hidden"]),
+        )
+        .await;
+        check(engine, &public, &to_prefix, &e(&["open", "via_open"])).await;
+        check(
+            engine,
+            &insider,
+            &to_prefix,
+            &e(&["open", "to_hidden", "from_hidden", "via_open", "via_sealed"]),
+        )
+        .await;
         check(engine, &public, &from_any, &e(&["open"])).await;
         check(
             engine,

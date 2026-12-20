@@ -47,6 +47,10 @@ pub struct QueryFilter {
     /// 100; not with `src_uri`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub src_uris: Vec<String>,
+    /// Edge scans only: a prefix of the source node's URI or of one of its
+    /// aliases (not with `src_uri` or `src_uris`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_uri_prefix: Option<String>,
     /// Edge scans only: exact destination node URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_uri: Option<String>,
@@ -54,6 +58,10 @@ pub struct QueryFilter {
     /// most 100; not with `dst_uri`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dst_uris: Vec<String>,
+    /// Edge scans only: a prefix of the destination node's URI or of one
+    /// of its aliases (not with `dst_uri` or `dst_uris`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_uri_prefix: Option<String>,
     /// Flags to exclude.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_flags: Vec<String>,
@@ -98,7 +106,8 @@ pub enum ClosureRef {
 /// `budget` of a query request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetConfig {
-    /// Limit on the UTF-8 bytes of returned text.
+    /// Limit on the UTF-8 bytes of returned text, plus the JCS bytes of
+    /// returned `attrs` with `include_attrs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u32>,
     /// Limit in tokens.

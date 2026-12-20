@@ -302,7 +302,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Version attributes; present with include_attrs."
+          "description": "Version attributes; present with include_attrs: every attribute, or those of the listed keys the version sets."
         },
         "facets": {
           "type": "object",
@@ -932,7 +932,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Version attributes; present with include_attrs."
+          "description": "Version attributes; present with include_attrs: every attribute, or those of the listed keys the version sets."
         },
         "facets": {
           "type": "object",
@@ -1664,7 +1664,8 @@
         },
         "used_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "UTF-8 bytes of returned text plus, with include_attrs, the JCS bytes of every returned attrs object; above max_bytes only when the first item's attrs alone exceed it."
         }
       },
       "additionalProperties": false,

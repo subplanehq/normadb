@@ -118,7 +118,7 @@ pub(super) fn scan_request_sha256(
         }
     }
     if !req.projection.is_default() {
-        let projection = serde_json::to_value(req.projection)
+        let projection = serde_json::to_value(&req.projection)
             .map_err(|e| NormaError::corrupt(format!("serialising the projection: {e}")))?;
         if let Value::Object(m) = &mut v {
             if let Value::Object(p) = projection {

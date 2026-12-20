@@ -8,7 +8,7 @@ use crate::common::{
     is_false, Day, Direction, EdgeId, Lifecycle, NodeId, ReadParams, Source, Span, Tx, VersionId,
 };
 use crate::pack::{NodeOut, ResponseContext, VersionOut};
-use crate::projection::{VersionDetails, VersionProjection};
+use crate::projection::{AttrSelection, VersionDetails, VersionProjection};
 
 /// A lookup request (spec 08 §5.2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -293,9 +293,10 @@ pub struct TraverseRequest {
     /// The previous page's `next_cursor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
-    /// Include each edge's `attrs` on its entry.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub include_attrs: bool,
+    /// Include each edge's `attrs` on its entry: all of them or the
+    /// listed keys.
+    #[serde(default, skip_serializing_if = "AttrSelection::is_none")]
+    pub include_attrs: AttrSelection,
     /// Include each edge's `source` on its entry.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_source: bool,
@@ -330,7 +331,14 @@ impl TraverseRequest {
     /// Returns each edge's `attrs` with its entry.
     #[must_use]
     pub fn include_attrs(mut self, on: bool) -> Self {
-        self.include_attrs = on;
+        self.include_attrs = on.into();
+        self
+    }
+
+    /// Returns the listed keys of each edge's `attrs` with its entry.
+    #[must_use]
+    pub fn include_attr_keys<S: Into<String>>(mut self, keys: impl IntoIterator<Item = S>) -> Self {
+        self.include_attrs = AttrSelection::keys(keys);
         self
     }
 
@@ -416,12 +424,17 @@ mod tests {
     fn traverse_include_attrs_is_opt_in() {
         let r: TraverseRequest =
             serde_json::from_str(r#"{"node":"/a","direction":"in","include_attrs":true}"#).unwrap();
-        assert!(r.include_attrs);
+        assert_eq!(r.include_attrs, AttrSelection::All);
         let wire = serde_json::to_value(&r).unwrap();
         assert_eq!(wire["include_attrs"], true);
         let plain: TraverseRequest =
             serde_json::from_str(r#"{"node":"/a","direction":"in"}"#).unwrap();
-        assert!(!plain.include_attrs);
+        assert!(plain.include_attrs.is_none());
+        let keys = TraverseRequest::new("/a", Direction::In).include_attr_keys(["b", "a", "b"]);
+        assert_eq!(
+            serde_json::to_value(&keys).unwrap()["include_attrs"],
+            serde_json::json!(["a", "b"])
+        );
         assert!(serde_json::to_value(&plain)
             .unwrap()
             .get("include_attrs")

@@ -363,7 +363,8 @@ pub struct OmittedInfo {
 pub struct BudgetReport {
     /// The byte limit.
     pub max_bytes: u32,
-    /// UTF-8 bytes of returned text.
+    /// UTF-8 bytes of returned text, plus the JCS bytes of returned
+    /// `attrs` with `include_attrs`.
     pub used_bytes: u32,
 }
 

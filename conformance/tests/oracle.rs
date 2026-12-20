@@ -52,15 +52,15 @@ use normadb_conformance::sidecars::{
 use normadb_maint::{compact_all, execute_compaction};
 use normadb_pack::model::Direction;
 use normadb_query::{
-    LookupRequest, QueryEngine, QueryFilter, QueryRequest, ReplayLevel, ScanBudget, ScanMode,
-    ScanOrder, ScanPage, ScanRequest, ScanTarget, ScanTextOptions, ScanWindow, TraverseRequest,
-    ValidFromRange,
+    AttrSelection, LookupRequest, QueryEngine, QueryFilter, QueryRequest, ReplayLevel, ScanBudget,
+    ScanMode, ScanOrder, ScanPage, ScanRequest, ScanTarget, ScanTextOptions, ScanWindow,
+    TraverseRequest, ValidFromRange,
 };
 use normadb_sidecar::{CutoffPath, TemporalSidecar};
 use normadb_store::{layout, DatabaseStore, FileRef, Manifest};
 use normadb_types::{
     BatchId, Day, DbSettings, EdgeId, Identity, Lifecycle, NodeId, StateHistoryPolicy, Tx,
-    VersionId,
+    VersionId, ERASED_URI_PREFIX,
 };
 use normadb_write::build::staging::save_built;
 use normadb_write::build::SegmentBuilder;
@@ -702,7 +702,14 @@ struct Answers {
     scans: BTreeMap<&'static str, (Vec<ScanRowKey>, u64)>,
     edge_scan: (Vec<u64>, u64),
     endpoint_scan: (Vec<u64>, u64),
+    prefix_scans: Vec<(Vec<u64>, u64)>,
 }
+
+/// The `(source, destination)` URI prefixes of the compared prefix edge
+/// scans: a prefix of some document URIs to any node with a slash URI
+/// (never an erased node's tombstone), and any node to an erased node.
+const PREFIX_SCANS: [(Option<&str>, Option<&str>); 2] =
+    [(Some("/doc/1"), Some("/")), (None, Some(ERASED_URI_PREFIX))];
 
 /// The endpoint lists of the compared endpoint edge scan: the URIs at even
 /// positions as sources, at odd positions as destinations.
@@ -1042,6 +1049,12 @@ impl Answers {
                 self.endpoint_scan, other.endpoint_scan
             ));
         }
+        if self.prefix_scans != other.prefix_scans {
+            out.push(format!(
+                "prefix edge scans {PREFIX_SCANS:?}: {a} {:?}, {b} {:?}",
+                self.prefix_scans, other.prefix_scans
+            ));
+        }
         out
     }
 
@@ -1108,6 +1121,33 @@ fn oracle_answers(
         })
         .collect();
     a.endpoint_scan = (ends.clone(), ends.len() as u64);
+    let under = |prefix: Option<&str>| -> Option<BTreeSet<NodeId>> {
+        prefix.map(|p| {
+            o.node_ids()
+                .filter(|&n| o.node(n).is_some_and(|r| r.uri.starts_with(p)))
+                .map(|n| o.resolve(n, ctx.tx))
+                .collect()
+        })
+    };
+    for (src, dst) in PREFIX_SCANS {
+        let (src, dst) = (under(src), under(dst));
+        let hits: Vec<u64> = edges
+            .iter()
+            .copied()
+            .filter(|&e| {
+                o.edge(EdgeId::new(e).unwrap()).is_some_and(|r| {
+                    src.as_ref()
+                        .is_none_or(|s| s.contains(&o.resolve(r.src_node, ctx.tx)))
+                        && dst.as_ref().is_none_or(|d| {
+                            r.dst_node
+                                .is_some_and(|x| d.contains(&o.resolve(x, ctx.tx)))
+                        })
+                })
+            })
+            .collect();
+        let n = hits.len() as u64;
+        a.prefix_scans.push((hits, n));
+    }
     a.edge_scan = (edges, n);
     let all = BTreeSet::new();
     for uri in uris {
@@ -1192,7 +1232,7 @@ async fn engine_answers(
                 edge_kinds: kinds,
                 limit: Some(TRAVERSE_PAGE),
                 cursor: None,
-                include_attrs: false,
+                include_attrs: AttrSelection::None,
                 include_source: false,
             };
             let mut entries = Vec::new();
@@ -1259,6 +1299,15 @@ async fn engine_answers(
         ..QueryFilter::default()
     };
     a.endpoint_scan = Box::pin(engine_edge_scan(engine, who, ctx, overlay, ends)).await?;
+    for (src, dst) in PREFIX_SCANS {
+        let filter = QueryFilter {
+            src_uri_prefix: src.map(str::to_owned),
+            dst_uri_prefix: dst.map(str::to_owned),
+            ..QueryFilter::default()
+        };
+        a.prefix_scans
+            .push(Box::pin(engine_edge_scan(engine, who, ctx, overlay, filter)).await?);
+    }
     Ok((a, resp.pack.replay.level))
 }
 

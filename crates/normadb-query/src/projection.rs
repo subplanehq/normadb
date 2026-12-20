@@ -65,7 +65,7 @@ impl View {
     pub(crate) async fn version_details_batch(
         &self,
         rows: &[Arc<VersionRow>],
-        projection: VersionProjection,
+        projection: &VersionProjection,
     ) -> Result<BTreeMap<VersionId, VersionDetails>> {
         if projection.is_default() || rows.is_empty() {
             return Ok(BTreeMap::new());
@@ -110,7 +110,7 @@ impl View {
                 values
             });
             let details = VersionDetails {
-                attrs: projection.include_attrs.then(|| row.attrs.clone()),
+                attrs: projection.include_attrs.select(&row.attrs),
                 facets,
                 reviews: projection
                     .include_reviews

@@ -665,7 +665,7 @@ impl QueryEngine {
         });
         let s4 = stage4::run(view, &seeds, profile, neg_per_seed).await?;
         let max_bytes = req.budget.resolved_max_bytes();
-        let mut packed = stage5::run(view, &s2, &seeds, &s4, max_bytes, req.projection).await?;
+        let mut packed = stage5::run(view, &s2, &seeds, &s4, max_bytes, &req.projection).await?;
         packed.omitted.undated_versions = s1.undated_versions;
 
         let context = Self::context(view);
@@ -949,7 +949,7 @@ impl QueryEngine {
                     .evidence
                     .filter(|s| view.find_eligible_version(s.version_id).is_some()),
                 created_tx: e.created_tx,
-                attrs: req.include_attrs.then(|| e.attrs.clone()),
+                attrs: req.include_attrs.select(&e.attrs),
                 source: req.include_source.then(|| e.source.clone()),
             });
         }

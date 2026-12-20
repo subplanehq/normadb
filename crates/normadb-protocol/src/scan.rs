@@ -281,6 +281,26 @@ impl ScanRequest {
         self
     }
 
+    /// Restricts an edge scan to edges from nodes with a URI or alias
+    /// starting with `prefix`.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn src_uri_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.filter
+            .get_or_insert_with(Default::default)
+            .src_uri_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Restricts an edge scan to edges to nodes with a URI or alias
+    /// starting with `prefix`.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn dst_uri_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.filter
+            .get_or_insert_with(Default::default)
+            .dst_uri_prefix = Some(prefix.into());
+        self
+    }
+
     /// Sets the page size.
     #[must_use]
     pub fn limit(mut self, n: u32) -> Self {
@@ -563,6 +583,17 @@ mod tests {
         );
         let back: ScanRequest = serde_json::from_value(wire).unwrap();
         assert_eq!(back, lists);
+        let prefixes = ScanRequest::in_force()
+            .target(ScanTarget::Edges)
+            .src_uri_prefix("/us/")
+            .dst_uri_prefix("/eu/");
+        let wire = serde_json::to_value(&prefixes).unwrap();
+        assert_eq!(
+            wire["filter"],
+            serde_json::json!({"src_uri_prefix": "/us/", "dst_uri_prefix": "/eu/"})
+        );
+        let back: ScanRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, prefixes);
     }
 
     #[test]

@@ -39,7 +39,18 @@ macro_rules! projection_setters {
         /// Projects version attributes into `version.details`.
         #[must_use = "builder methods return the modified value; chain or assign it"]
         pub fn include_attrs(mut self, on: bool) -> Self {
-            self.req.projection.include_attrs = on;
+            self.req.projection.include_attrs = on.into();
+            self
+        }
+
+        /// Projects only the listed version attribute keys into
+        /// `version.details` (at most 100).
+        #[must_use = "builder methods return the modified value; chain or assign it"]
+        pub fn include_attr_keys<S: Into<String>>(
+            mut self,
+            keys: impl IntoIterator<Item = S>,
+        ) -> Self {
+            self.req.projection.include_attrs = normadb_protocol::AttrSelection::keys(keys);
             self
         }
 
@@ -403,7 +414,14 @@ impl<'a, M: ResponseMode> Traverse<'a, M> {
 
     /// Adds each edge's `attrs` to its entry.
     pub fn include_attrs(mut self, on: bool) -> Self {
-        self.req.include_attrs = on;
+        self.req.include_attrs = on.into();
+        self
+    }
+
+    /// Adds the listed keys of each edge's `attrs` to its entry (at most
+    /// 100).
+    pub fn include_attr_keys<S: Into<String>>(mut self, keys: impl IntoIterator<Item = S>) -> Self {
+        self.req.include_attrs = normadb_protocol::AttrSelection::keys(keys);
         self
     }
 
