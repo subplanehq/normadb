@@ -18,8 +18,8 @@ use normadb_canonical::ReviewRow;
 use normadb_maint::run_erasure_pipeline;
 use normadb_pack::DomainPack;
 use normadb_types::{
-    EdgeId, ErrorCode, Identity, Lifecycle, MentionId, NormaError, Permission, TargetType,
-    TimestampUs, Tx, Verdict, VersionId,
+    EdgeId, ErrorCode, Identity, Lifecycle, MentionId, NormaError, Permission, TargetType, Tx,
+    Verdict, VersionId,
 };
 use normadb_write::build::{
     BatchMetadata, InputErasure, InputReview, InputStateChange, InputStatePatchSet, ItemRef,
@@ -634,7 +634,7 @@ pub(super) async fn erase(
 /// Runs the immediate erasure pipeline and records its report (or error)
 /// in `out`.
 async fn erasure_gc(ctx: &DbCtx, c: &Committer, out: &mut serde_json::Map<String, Value>) {
-    match Box::pin(run_erasure_pipeline(c, true, TimestampUs::now())).await {
+    match Box::pin(run_erasure_pipeline(c, true)).await {
         Ok(report) => {
             for comp in &report.compactions {
                 ctx.db.observe_tx(comp.tx);

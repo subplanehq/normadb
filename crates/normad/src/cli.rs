@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use normadb_maint::{gc_plan, gc_sweep, verify, VerifyCheck};
+use normadb_maint::{gc_plan, gc_sweep, store_now, verify, VerifyCheck};
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, FenceTiming, ObjectStoreClient, WritePermits};
-use normadb_types::{DbSettings, SegmentId, TimestampUs};
+use normadb_types::{DbSettings, SegmentId};
 use normadb_write::commit::create_database;
 use serde::Serialize;
 
@@ -317,10 +317,11 @@ pub async fn execute(command: Command) -> anyhow::Result<ExitCode> {
             force,
         } => {
             let store = open(&storage)?;
+            let now = store_now(&store).await?;
             if sweep {
-                print_json(&gc_sweep(&store, TimestampUs::now(), force).await?)?;
+                print_json(&gc_sweep(&store, now, force).await?)?;
             } else {
-                print_json(&gc_plan(&store, TimestampUs::now()).await?)?;
+                print_json(&gc_plan(&store, now).await?)?;
             }
             Ok(ExitCode::SUCCESS)
         }

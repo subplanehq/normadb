@@ -43,11 +43,11 @@ pub use compaction::{
     select_compaction_plan, CompactionOutcome, CompactionPlan, CompactionReason,
 };
 pub use gc::{
-    abort_stale_multipart_uploads, check_exact_replay, compute_liveness, gc_plan, gc_sweep,
+    abort_stale_multipart_uploads, check_exact_replay, compute_liveness, gc_plan, gc_run, gc_sweep,
     run_erasure_pipeline, ErasureGcReport, GcPlanReport, GcSweepReport, Liveness,
     MultipartGcReport,
 };
-pub use leases::{list_active_leases, LeaseGuard, LeaseManager};
+pub use leases::{list_active_leases, store_now, LeaseGuard, LeaseManager, CLOCK_LEASE};
 pub use pack_migration::{apply_pack_change, rebuild_stale_sidecars, stale_sidecar_segments};
 pub use pins::{create_pin, delete_pin, get_pin, list_active_pins, list_pins};
 pub use scrub::{scrub_erasure_traces, ScrubReport};
@@ -113,7 +113,7 @@ mod send_tests {
         let now = TimestampUs(0);
         let tx = Tx::MIN;
         assert_send(execute_compaction(committer, plan));
-        assert_send(run_erasure_pipeline(committer, false, now));
+        assert_send(run_erasure_pipeline(committer, false));
         let flush = WalFlushPlan {
             reason: WalFlushReason::Forced,
             entries: vec![SegmentId::MIN],
@@ -129,6 +129,8 @@ mod send_tests {
         assert_send(compute_liveness(store, now));
         assert_send(gc_plan(store, now));
         assert_send(gc_sweep(store, now, false));
+        assert_send(gc_run(store));
+        assert_send(store_now(store));
         assert_send(abort_stale_multipart_uploads(store, now, 0));
         assert_send(check_exact_replay(store, tx));
         assert_send(list_active_leases(store, now));

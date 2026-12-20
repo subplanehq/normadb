@@ -163,9 +163,7 @@ async fn erasing_a_node_leaves_no_trace_in_the_bucket() {
     assert!(r.results[0].is_none());
     assert!(r.results[1].is_some());
 
-    let report = run_erasure_pipeline(&db.c, true, TimestampUs::now())
-        .await
-        .unwrap();
+    let report = run_erasure_pipeline(&db.c, true).await.unwrap();
     assert!(!report.compactions.is_empty());
     assert!(!report.scrub.changes_rewritten.is_empty());
     let hits = bucket_scan(&db.store).await;
@@ -210,9 +208,7 @@ async fn erasing_node_attributes_keeps_the_node() {
     assert!(snap.node(n).unwrap().row.attrs.is_empty());
     assert!(!snap.is_erased(TargetType::Version, vid(&o, "v").get()));
     drop(snap);
-    run_erasure_pipeline(&db.c, true, TimestampUs::now())
-        .await
-        .unwrap();
+    run_erasure_pipeline(&db.c, true).await.unwrap();
     let hits = bucket_scan(&db.store).await;
     assert!(hits.is_empty(), "erased attributes survive in {hits:?}");
     let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();

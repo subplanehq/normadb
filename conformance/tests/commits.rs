@@ -1370,9 +1370,7 @@ async fn erasure_overrides_pins(rec: &mut Rec) {
         )
         .await;
     rec.accepted("D28.erase_pinned_version", r);
-    let report = run_erasure_pipeline(&db.committer, true, normadb_types::TimestampUs::now())
-        .await
-        .unwrap();
+    let report = run_erasure_pipeline(&db.committer, true).await.unwrap();
     let mut gone = true;
     for f in &held {
         gone &= db.store.client().get_opt(f).await.unwrap().is_none();

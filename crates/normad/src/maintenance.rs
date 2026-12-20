@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use normadb_maint::{
-    compact_all, execute_compaction, execute_wal_flush, gc_plan, gc_sweep, plan_wal_flush,
+    compact_all, execute_compaction, execute_wal_flush, gc_run, plan_wal_flush,
     select_compaction_plan, select_wal_flush_plan, verify, WalFlushTrigger,
 };
 use normadb_types::{ErrorCode, NormaError, TimestampUs};
@@ -388,18 +388,18 @@ pub async fn wal_flush_once(db: &DbHandle) -> RunResult {
     Ok(MaintenanceOutcome::Ok)
 }
 
-/// One GC pass over `db`: writes a deletion plan for the head, then sweeps
-/// the plans whose grace window (the database's `grace_secs`) has passed.
+/// One GC pass over `db` by the store's clock ([`gc_run`]): writes a
+/// deletion plan for the head, then sweeps the plans whose grace window
+/// (the database's `grace_secs`) has passed.
 ///
 /// # Errors
 ///
 /// Store errors.
 pub async fn gc_once(db: &DbHandle) -> RunResult {
-    let now = TimestampUs::now();
-    if let Err(e) = gc_plan(&db.store, now).await {
-        return skip_if_empty(e);
-    }
-    let sweep = gc_sweep(&db.store, now, false).await?;
+    let sweep = match gc_run(&db.store).await {
+        Ok(sweep) => sweep,
+        Err(e) => return skip_if_empty(e),
+    };
     if !sweep.deleted.is_empty() {
         tracing::info!(db = %db.name, deleted = sweep.deleted.len(), "background GC swept files");
     }
