@@ -7,8 +7,8 @@
  * `number` for them ({@link IdInput}).
  */
 
-import type { VersionDetails, VersionProjection } from "./projection.ts";
-export type { VersionDetails, VersionProjection, VersionReview } from "./projection.ts";
+import type { EdgeDetails, VersionDetails, VersionProjection } from "./projection.ts";
+export type { EdgeDetails, VersionDetails, VersionProjection, VersionReview } from "./projection.ts";
 
 /** A commit number. */
 export type Tx = bigint;
@@ -549,6 +549,14 @@ export interface TraverseRequest extends ReadParams {
   include_attrs?: boolean;
   /** Include each edge's `source` on its entry. */
   include_source?: boolean;
+  /** Include each edge's canonical reviews on its entry. */
+  include_reviews?: boolean;
+  /** Include each edge's committing principal on its entry. */
+  include_created_by?: boolean;
+  /** Include the commit time of each edge's `created_tx` (and of each returned review's `tx`). */
+  include_committed_at?: boolean;
+  /** Include the batch that created each edge. */
+  include_batch_id?: boolean;
 }
 
 /** The state of an edge, as returned by traverse. */
@@ -565,8 +573,8 @@ export interface EdgeStateOut {
   flags: string[];
 }
 
-/** One traversable entry. */
-export interface TraverseEntry {
+/** One traversable entry; the `EdgeDetails` fields follow the matching `include_*` flags. */
+export interface TraverseEntry extends EdgeDetails {
   edge_id: EdgeId;
   kind: string;
   severity: number;
@@ -619,6 +627,8 @@ export interface ChangeRow {
   batch_id: BatchId;
   /** `request`, `trigger:<name>` or `rollback`. */
   cause: string;
+  /** With `include_created_by`: the author of the version, edge or mention an `add` creates, or the reviewer of a `review`; `null` where no principal is recorded. */
+  created_by?: string | null;
 }
 
 /** `GET /changes`. */

@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, describe, test as harnessTest } from "./harness.ts";
 import {
   ChangeSet,
+  idempotency_batch_id,
   NormaBatchRejectedError,
   NormaClient,
   NormaError,
@@ -892,6 +893,16 @@ describe("live normad", () => {
     const replay = await db.mutate(seed, { idempotency_key: "sor-seed" });
     assert.equal(replay.idempotent_replay, true);
     assert.equal(replay.tx, out.tx);
+    const seedBatch = idempotency_batch_id("alice", "sor-seed");
+    assert.equal(out.batch_id, seedBatch);
+    const keyed = (await db.scan({ lifecycle: [...ANY_LIFE], include_batch_id: true, include_committed_at: true }).collect_all())
+      .filter((r) => r.version.batch_id === seedBatch);
+    assert.deepEqual(keyed.map((r) => r.version.version_id), [v1]);
+    assert.equal(typeof keyed[0]!.version.committed_at, "bigint");
+    const keyedEdges = await db.scan({ target: "edges", lifecycle: [...ANY_LIFE], include_batch_id: true, include_created_by: true }).collect_all();
+    assert.deepEqual(keyedEdges.map((r) => [r.edge.edge_id, r.edge.batch_id, r.edge.created_by]), [[e1, seedBatch, "alice"]]);
+    const adds = (await db.changes({ from_tx: 0, include_created_by: true }).collect_all()).filter((c) => c.batch_id === seedBatch && c.op === "add");
+    assert.ok(adds.some((c) => c.entity === "version" && c.id === v1 && c.created_by === "alice"), jsonText(adds));
 
     const now = db.at({ as_of: "2024-06-01", lifecycle: [...ANY_LIFE] });
     const lv = (await now.get(s1))!.versions[0]!;

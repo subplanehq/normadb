@@ -3,7 +3,7 @@
  * responses (spec 06 §8, spec 08 §5).
  */
 
-import type { ReviewId, Tx, Verdict } from "./types.ts";
+import type { BatchId, ReviewId, TimestampUs, Tx, Verdict } from "./types.ts";
 
 /** The opt-in version metadata fields a read request asks for. */
 export interface VersionProjection {
@@ -17,9 +17,13 @@ export interface VersionProjection {
   include_created_by?: boolean;
   /** Return each version's `created_tx`, the commit that created it. */
   include_created_tx?: boolean;
+  /** Return `committed_at`, the commit time of `created_tx` and of each returned review's `tx`. */
+  include_committed_at?: boolean;
+  /** Return `batch_id`, the batch that created each version (or edge). */
+  include_batch_id?: boolean;
 }
 
-/** One canonical `reviews` row of a version. */
+/** One canonical `reviews` row of a version or edge. */
 export interface VersionReview {
   review_id: ReviewId;
   principal: string;
@@ -28,18 +32,28 @@ export interface VersionReview {
   tier: string | null;
   note: string | null;
   tx: Tx;
+  /** The commit time of `tx` in microseconds since the Unix epoch; present with `include_committed_at`. */
+  committed_at?: TimestampUs;
+}
+
+/** The projected metadata shared by versions, edge scan rows and traverse entries. */
+export interface EdgeDetails {
+  /** Present with `include_created_by`. */
+  created_by?: string;
+  /** Present with `include_reviews`. */
+  reviews?: VersionReview[];
+  /** The commit time of `created_tx` in microseconds since the Unix epoch; present with `include_committed_at` (absent for an uncommitted overlay row). */
+  committed_at?: TimestampUs;
+  /** The batch that created the item; present with `include_batch_id`. */
+  batch_id?: BatchId;
 }
 
 /** The projected version metadata fields present on version responses. */
-export interface VersionDetails {
+export interface VersionDetails extends EdgeDetails {
   /** Present with `include_attrs`. */
   attrs?: Record<string, string>;
   /** Present with `include_facets`. */
   facets?: Record<string, string>;
-  /** Present with `include_created_by`. */
-  created_by?: string;
   /** Present with `include_created_tx`. */
   created_tx?: Tx;
-  /** Present with `include_reviews`. */
-  reviews?: VersionReview[];
 }

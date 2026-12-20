@@ -169,6 +169,14 @@ export interface TraverseOptions extends ReadParams, CallOptions {
   include_attrs?: boolean;
   /** Include each edge's `source` on its entry. */
   include_source?: boolean;
+  /** Include each edge's canonical reviews on its entry. */
+  include_reviews?: boolean;
+  /** Include each edge's committing principal on its entry. */
+  include_created_by?: boolean;
+  /** Include the commit time of each edge's `created_tx` (and of each returned review's `tx`). */
+  include_committed_at?: boolean;
+  /** Include the batch that created each edge. */
+  include_batch_id?: boolean;
 }
 
 /** Options of `scan`. */
@@ -184,6 +192,8 @@ export interface ChangesOptions extends CallOptions {
   to_tx?: IdInput;
   /** Page size. */
   limit?: number;
+  /** Add each row's `created_by`. */
+  include_created_by?: boolean;
 }
 
 /** A lazy, auto-paging sequence: each iteration fetches pages as it goes. */
@@ -312,7 +322,7 @@ export class ReadView {
 
   /** `GET /changes`, lazily: every change-log row after `from_tx`, up to `to_tx`. */
   changes(opts: ChangesOptions): Pager<ChangeRow> {
-    const [call, { from_tx, to_tx, limit }] = split_call(opts);
+    const [call, { from_tx, to_tx, limit, include_created_by }] = split_call(opts);
     const last = to_tx ?? this.context.tx;
     const stop = last === undefined ? undefined : BigInt(last);
     const requester = this.requester.plain();
@@ -320,7 +330,8 @@ export class ReadView {
     return new Pager(async function* () {
       let from = BigInt(from_tx);
       for (;;) {
-        const page = await requester.send<ChangesResponse>({ ...call, method: "GET", path: `${path}/changes`, query: { from_tx: from, limit } });
+        const query = { from_tx: from, limit, ...(include_created_by === true ? { include_created_by: "true" } : {}) };
+        const page = await requester.send<ChangesResponse>({ ...call, method: "GET", path: `${path}/changes`, query });
         for (const row of page.changes) {
           if (stop !== undefined && row.tx > stop) return;
           yield row;
