@@ -280,7 +280,10 @@ pub struct OidcConfig {
 /// One entry of an OIDC signing key's grant ceiling (spec 08 §3). Each
 /// grant of a token, and its flat claims taken as one more grant, must fit
 /// within a single entry of the ceiling of the key that signed it, or the
-/// token is rejected. Empty lists admit nothing.
+/// token is rejected. Empty lists admit nothing. Two entries of one
+/// ceiling that share a principal class and a database must be nested,
+/// one allowing every permission and label the other allows, or start-up
+/// fails: grants matching one database combine there.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CeilingEntry {
