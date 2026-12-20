@@ -48,6 +48,7 @@ fn root_config(root: &Path) -> ServerConfig {
     config.reader_id = Some(READER_ID.to_owned());
     let mut db_root = DbRootConfig::new(format!("file://{}", root.display()));
     db_root.allow_delete = true;
+    config.fence_timing_override = Some(common::quick_fence());
     db_root.negative_cache_secs = 60;
     config.db_root = Some(db_root);
     config

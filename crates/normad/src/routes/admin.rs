@@ -15,7 +15,7 @@ use normadb_maint::{
     list_pins, select_compaction_plan, verify, VerifyCheck,
 };
 use normadb_pack::DomainPack;
-use normadb_store::{DatabaseStore, DeletingMarker, Manifest, ObjectStoreClient, DRAFT_FORMAT};
+use normadb_store::{Manifest, ObjectStoreClient};
 use normadb_types::{
     DbSettings, ErrorCode, Identity, Permission, SegmentId, Sha256, TimestampUs, Tx,
 };
@@ -24,8 +24,7 @@ use normadb_write::commit::{create_database, is_wal_flush_required};
 use serde_json::{json, Value};
 
 use super::dto::{
-    CompactRequest, CreateDatabaseRequest, CreatePinRequest, DeleteDatabaseBody, Empty, PackBody,
-    VerifyBody,
+    CompactRequest, CreateDatabaseRequest, CreatePinRequest, Empty, PackBody, VerifyBody,
 };
 use super::{mime, pack_json, query_params, sha_hex, Reply, St, StrictJson};
 use crate::auth::may_use_database;
@@ -34,9 +33,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::extract::{
     authorize, check_role, holds_any, lacks_permission, not_granted, DbCtx, Need,
 };
-use crate::state::{
-    delete_database_objects, open_store_blocking, AppState, DbHandle, RootProbe, Unmount,
-};
+use crate::state::{open_store_blocking, AppState, DbHandle, RootProbe, Unmount};
 
 /// Default page size of `GET /v1/databases`.
 const LIST_DEFAULT_LIMIT: usize = 100;
@@ -116,9 +113,15 @@ pub(super) async fn create_db(State(st): St, body: StrictJson) -> ApiResult<Repl
             (ObjectStoreClient::from_url(&url)?, url)
         }
     };
-    let store = st.shared_store(client);
-    let (m, sha) = create_database(&store, &pack, settings, st.writer_id()).await?;
+    let (m, sha) = create_database(
+        &st.shared_store(client.clone()),
+        &pack,
+        settings,
+        st.writer_id(),
+    )
+    .await?;
     let config = DatabaseConfig::new(storage.clone());
+    let store = st.fenced_store(&storage, client);
     let handle = Arc::new(
         st.new_handle(&req.name, Some(storage), store)?
             .with_configured(!under_root),
@@ -156,7 +159,7 @@ fn already_exists(db: &str) -> ApiError {
 
 #[cold]
 #[inline(never)]
-fn commit_running(db: &str) -> ApiError {
+pub(super) fn commit_running(db: &str) -> ApiError {
     ApiError::new(
         ErrorCode::Conflict,
         format!("a batch commit is running on database {db:?}"),
@@ -293,132 +296,6 @@ pub(super) async fn get_db(
     )
 }
 
-/// `DELETE /v1/databases/{db}` (`admin` and `erase` on `{db}`), body
-/// `{"confirm_database", "delete_data"}`. Without `delete_data` it unmounts
-/// the database. With it (a `db_root` with `allow_delete` is required) it
-/// unmounts the database and releases its lease, writes `_deleting.json`,
-/// retires the handle (writes in flight fail; it waits until nothing in
-/// this process can write to the database), then deletes every object,
-/// `_normadb.json` and `_deleting.json` last: an interrupted deletion is
-/// resumed by sending it again.
-pub(super) async fn delete_db(
-    State(st): St,
-    Path(db): Path<String>,
-    body: StrictJson,
-) -> ApiResult<Reply> {
-    let identity = st.verifier.verify_headers(body.headers())?;
-    let held = identity.permissions_for(&db);
-    if !held.contains(&Permission::Admin) || !held.contains(&Permission::Erase) {
-        return Err(ApiError::forbidden(format!(
-            "{} may not delete database {db:?} (admin and erase are required)",
-            identity.principal
-        )));
-    }
-    validate_db_name(&db).map_err(ApiError::invalid)?;
-    let req: DeleteDatabaseBody = body.parse()?;
-    if req.confirm_database != db {
-        return Err(ApiError::invalid(format!(
-            "confirm_database must repeat the database name {db:?}"
-        )));
-    }
-    if req.delete_data {
-        if !st.config.db_root.as_ref().is_some_and(|r| r.allow_delete) {
-            return Err(ApiError::forbidden(
-                "deleting a database's data needs a db_root with allow_delete",
-            ));
-        }
-        check_role(&st, Need::Committer)?;
-    }
-    let _guard = st.create_lock.lock().await;
-    let _gate = st.db_root_gate(&db).await;
-    let handle = if st.is_known(&db) {
-        st.open_database(&db).await?
-    } else {
-        None
-    };
-    let store = match (&handle, req.delete_data) {
-        (_, false) => None,
-        (Some(h), true) => Some(Arc::clone(&h.store)),
-        (None, true) => Some(root_store(&st, &db).await?),
-    };
-    let lease_released = match &handle {
-        Some(h) => unmount_open(&st, &db, h)
-            .await?
-            .ok_or_else(|| commit_running(&db))?,
-        None if store.is_none() => return Err(not_mounted(&db)),
-        None => false,
-    };
-    let (fresh, objects_deleted) = match &store {
-        Some(store) => {
-            let marker = DeletingMarker {
-                format: DRAFT_FORMAT,
-                started_at: TimestampUs::now().0,
-                principal: identity.principal.clone(),
-            };
-            let fresh = store.write_deleting_marker(&marker).await?;
-            if let Some(h) = handle {
-                h.retire().await;
-            }
-            let n = delete_database_objects(store).await?;
-            st.remember_absent(&db);
-            (fresh, n)
-        }
-        None => (false, 0),
-    };
-    tracing::info!(db = %db, principal = %identity.principal, data_deleted = req.delete_data,
-        resumed = req.delete_data && !fresh, objects_deleted, lease_released, "database deleted");
-    Reply::json(
-        StatusCode::OK,
-        &json!({"database": db, "deleted": true, "data_deleted": req.delete_data,
-                "lease_released": lease_released, "objects_deleted": objects_deleted,
-                "resumed": req.delete_data && !fresh}),
-        None,
-    )
-}
-
-/// The store of database `db` under `db_root` when a database or a
-/// deletion in progress is there.
-async fn root_store(st: &AppState, db: &str) -> ApiResult<Arc<DatabaseStore>> {
-    if st.probe_db_root(db).await? == RootProbe::Absent {
-        return Err(ApiError::not_found(format!("unknown database {db:?}")));
-    }
-    let url = st
-        .config
-        .db_root_storage_url(db)
-        .ok_or_else(|| ApiError::not_found(format!("unknown database {db:?}")))?;
-    open_store_blocking(
-        DatabaseConfig::new(url),
-        Arc::clone(st.cache()),
-        Arc::clone(st.manifest_cache()),
-    )
-    .await
-    .map_err(ApiError::from)
-}
-
-/// Unmounts the open database `db` once its staging changes are done and
-/// releases its published lease. `None` when a batch commit runs on it;
-/// otherwise whether a lease was released.
-async fn unmount_open(st: &AppState, db: &str, handle: &DbHandle) -> ApiResult<Option<bool>> {
-    let staging = handle.staging_lock.lock().await;
-    let outcome = st.unmount(db);
-    drop(staging);
-    match outcome {
-        Unmount::Busy => return Ok(None),
-        Unmount::NotMounted | Unmount::Unmounted(_) => {}
-    }
-    let released = match handle.published_lease() {
-        None => false,
-        Some(lease) => match lease.release().await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(db = %db, error = %e, "cannot release the lease");
-                false
-            }
-        },
-    };
-    Ok(Some(released))
-}
-
 /// Authenticates a `mount`/`unmount` caller: the `admin` permission and a
 /// grant on `db`, as for `POST /v1/databases`; then checks the name.
 fn mount_identity(st: &AppState, headers: &HeaderMap, db: &str) -> ApiResult<Identity> {
@@ -453,7 +330,7 @@ fn mounted_elsewhere(db: &str) -> ApiError {
 
 #[cold]
 #[inline(never)]
-fn not_mounted(db: &str) -> ApiError {
+pub(super) fn not_mounted(db: &str) -> ApiError {
     ApiError::not_found(format!("database {db:?} is not mounted"))
 }
 
@@ -485,6 +362,7 @@ pub(super) async fn mount_db(
         config.clone(),
         Arc::clone(st.cache()),
         Arc::clone(st.manifest_cache()),
+        Arc::clone(st.write_permits()),
     )
     .await?;
     if store.find_head_tx(None).await?.is_none() {

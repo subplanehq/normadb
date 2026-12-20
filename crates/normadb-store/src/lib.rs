@@ -6,7 +6,8 @@
 //! Modules:
 //!
 //! * [`backend`]: [`ObjectStoreClient`], one database prefix in any object
-//!   store, with create-if-absent, ranged and verified reads (spec 02 §2);
+//!   store, with create-if-absent, ranged and verified reads (spec 02 §2),
+//!   and [`WritePermits`], which fence a node's writes against a deletion;
 //! * [`multipart`]: [`MultipartConfig`], when large segment files are
 //!   uploaded in parts (spec 02 §2.1);
 //! * [`layout`]: every object key of spec 02 §3;
@@ -39,8 +40,10 @@ pub mod records;
 pub mod s3_mock;
 
 pub use backend::{
-    default_retry_config, is_missing_object, verify_bytes, BackoffConfig, ObjectMeta,
-    ObjectStoreClient, RetryConfig, S3ConditionalPut, S3Config, MISSING_OBJECT_RULE,
+    default_retry_config, default_write_bound, is_missing_object, is_write_refused, verify_bytes,
+    BackoffConfig, FenceTiming, ObjectMeta, ObjectStoreClient, RetryConfig, S3ConditionalPut,
+    S3Config, WritePermit, WritePermits, FENCE_SLACK, MISSING_OBJECT_RULE, STORE_REQUEST_TIMEOUT,
+    WRITE_PERMIT_RULE,
 };
 pub use cache::{
     BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, RangeVerifier, TwoTierCache,
@@ -80,6 +83,8 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ObjectStoreClient>();
     assert_send_sync::<S3Config>();
+    assert_send_sync::<WritePermit>();
+    assert_send_sync::<WritePermits>();
     assert_send_sync::<DatabaseStore>();
     assert_send_sync::<TwoTierCache>();
     assert_send_sync::<CachedByteRangeReader>();

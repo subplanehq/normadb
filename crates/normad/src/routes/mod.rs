@@ -37,6 +37,7 @@ use crate::middleware::TX_HEADER;
 use crate::state::AppState;
 
 mod admin;
+mod delete;
 mod drafts;
 mod dto;
 mod mutate;
@@ -281,7 +282,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/databases", post(admin::create_db).get(admin::list_dbs))
         .route(
             "/databases/{db}",
-            get(admin::get_db).delete(admin::delete_db),
+            get(admin::get_db).delete(delete::delete_db),
         )
         .route("/databases/{db}/mount", post(admin::mount_db))
         .route("/databases/{db}/unmount", post(admin::unmount_db))

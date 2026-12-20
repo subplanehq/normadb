@@ -88,6 +88,60 @@ the database's own metadata references but the object store does not return
 is `unavailable` (503, retryable) with rule `missing_object`, never
 `not_found`.
 
+### Deleting a database and the write fence
+
+`DELETE /v1/databases/{db}` with `delete_data` promises that once it
+returns `200`, no write by any `normad` node that shares the store lands in
+the database's prefix: not another node's committer, lease renewal or GC
+plan, not the committer of a handle this node evicted, and not a request or
+maintenance run that still holds the handle.
+
+- **Write permit.** A node writes to a database location only while it
+  holds a valid write permit for it, one per node and storage URL, shared
+  by everything on the node that writes there. Renewing it reads
+  `_deleting.json`, which must be absent, then `_normadb.json`, which must
+  name the database the permit was first granted for; the permit is then
+  valid for `permit_secs` (default 10 s) from just before the first read. A
+  renewal that finds the tombstone, no marker or another database revokes
+  the permit for good: the node's writes there fail with `not_found` (rule
+  `write_permit`), a read that must write its lease fails the same way, and
+  the node forgets its handle, so later requests answer like an unknown
+  database. Renewal runs only while the node writes, in the background
+  before the permit lapses. Every node sharing a store must use the same
+  `permit_secs`, because a `DELETE` waits out its own value only; the
+  `normad` maintenance commands use a 1 s permit, shorter than any server's.
+- **Write bound.** Every mutating store call is issued only under a valid
+  permit and abandoned when it has not completed within the write bound
+  `W`: the object-store client's retry window plus one more attempt (30 s +
+  30 s). On a local directory the deadline is checked again right before
+  the `link()` or `rename()` that publishes a file.
+- **DELETE.** It writes `_deleting.json` (or finds it, then the deletion is
+  resumed), revokes this node's permit, retires the handle without waiting
+  for anyone holding it, and waits the horizon `H = permit_secs + W + 5 s`
+  from the tombstone. It then aborts journaled multipart uploads and
+  deletes every object, then `_normadb.json`, then `_deleting.json`. The
+  request timeout of this route is extended by `H`. A deletion cut short
+  (timeout, crash) leaves the tombstone, so the database stays closed on
+  every node; sending the request again waits `H` again and finishes it
+  (`"resumed": true`). Once a deletion succeeded, the name is unknown and a
+  repeated request answers `404`.
+- **Timing assumption.** The guarantee rests on a write landing within `W`
+  of being issued or never, and on each node measuring `P` and `W` as
+  durations on its own monotonic clock; no wall-clock time is compared
+  across nodes, and rate drift and a request the store applies just after
+  the client abandoned it fall within the 5 s margin. This is the same class
+  of assumption as reader-lease TTLs and the GC grace period. A process
+  paused between its permit check and the store call (a stopped process or
+  suspended VM) breaks it, as it breaks leases.
+- **Store requirement.** The object store must give strong read-after-write
+  and read-after-delete consistency for a single key's GET and HEAD, as
+  create-if-absent already requires. Fence decisions never depend on
+  listings.
+- **Head check.** A store whose listing of `manifests/` comes back empty
+  checks the last commit it published with one `HEAD`; a miss means the
+  database was deleted (`not_found`), never a reason to keep committing on
+  the cached head.
+
 ## 5. Compatibility & versioning
 
 On-disk formats, canonical schemas, sidecars, and HTTP `/v1` are pre-v1 and

@@ -77,6 +77,7 @@ impl AppState {
             config.clone(),
             Arc::clone(&self.cache),
             Arc::clone(&self.manifests),
+            Arc::clone(&self.permits),
         )
         .await?;
         let handle = Arc::new(
@@ -108,6 +109,7 @@ impl AppState {
                     config,
                     Arc::clone(&self.cache),
                     Arc::clone(&self.manifests),
+                    Arc::clone(&self.permits),
                 )
                 .await?;
                 (store, max_cached_commits)

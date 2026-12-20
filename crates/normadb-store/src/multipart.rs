@@ -5,10 +5,6 @@
 //! [`ObjectStoreClient::put_immutable_large`](crate::ObjectStoreClient::put_immutable_large).
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
-use object_store::multipart::{MultipartStore, PartId};
-use object_store::path::Path;
-use object_store::{MultipartId, MultipartUpload, PutPayload, UploadPart};
 
 /// Segment files strictly larger than this many bytes are uploaded in parts
 /// by default (64 MiB).
@@ -96,44 +92,6 @@ pub(crate) fn split_parts(bytes: &Bytes, part_size: usize) -> Vec<Bytes> {
         start = end;
     }
     parts
-}
-
-/// Uploads `parts` of upload `upload_id` through the low-level API and
-/// completes it.
-pub(crate) async fn put_tracked_parts(
-    store: &dyn MultipartStore,
-    location: &Path,
-    upload_id: &MultipartId,
-    parts: Vec<Bytes>,
-    window: usize,
-) -> object_store::Result<()> {
-    let ids: Vec<PartId> = futures::stream::iter(parts.into_iter().enumerate())
-        .map(move |(idx, part)| {
-            store.put_part(location, upload_id, idx, PutPayload::from_bytes(part))
-        })
-        .buffered(window)
-        .try_collect()
-        .await?;
-    store.complete_multipart(location, upload_id, ids).await?;
-    Ok(())
-}
-
-/// Uploads `parts` through a [`MultipartUpload`] and completes it.
-pub(crate) async fn put_untracked_parts(
-    upload: &mut dyn MultipartUpload,
-    parts: Vec<Bytes>,
-    window: usize,
-) -> object_store::Result<()> {
-    let pending: Vec<UploadPart> = parts
-        .into_iter()
-        .map(|part| upload.put_part(PutPayload::from_bytes(part)))
-        .collect();
-    futures::stream::iter(pending)
-        .buffered(window)
-        .try_collect::<Vec<()>>()
-        .await?;
-    upload.complete().await?;
-    Ok(())
 }
 
 #[cfg(test)]

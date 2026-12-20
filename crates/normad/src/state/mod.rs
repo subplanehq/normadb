@@ -16,14 +16,16 @@ pub use handle::DbHandle;
 pub use maintenance::ReapReport;
 pub(crate) use registry::OpenGate;
 pub use registry::{DatabaseEntry, RootProbe, Unmount};
-pub use store::{delete_database_objects, open_store, open_store_blocking};
+pub use store::{delete_database_objects, erase_database, open_store, open_store_blocking};
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use normadb_store::{layout, DatabaseStore, ManifestCache, ObjectStoreClient, TwoTierCache};
+use normadb_store::{
+    layout, DatabaseStore, ManifestCache, ObjectStoreClient, TwoTierCache, WritePermits,
+};
 use normadb_types::NormaError;
 use parking_lot::RwLock;
 
@@ -76,6 +78,7 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     cache: Arc<TwoTierCache>,
     manifests: Arc<ManifestCache>,
+    permits: Arc<WritePermits>,
     registry: Arc<RwLock<Registry>>,
     clock: AtomicU64,
     /// Serialises `POST /v1/databases` and the `mount`/`unmount` routes.
@@ -114,6 +117,7 @@ impl AppState {
         let metrics =
             Arc::new(Metrics::new().with_db_label_mode(config.effective_metrics_db_label_mode()));
         let db_root = config.db_root.clone().map(DbRoot::new);
+        let permits = Arc::new(WritePermits::new(config.fence_timing()));
         Self {
             roles: config.role_set(),
             config,
@@ -121,6 +125,7 @@ impl AppState {
             metrics,
             cache,
             manifests,
+            permits,
             registry: Arc::new(RwLock::new(Registry::default())),
             clock: AtomicU64::new(0),
             create_lock: tokio::sync::Mutex::new(()),
@@ -217,13 +222,28 @@ impl AppState {
         &self.manifests
     }
 
+    /// This process's write permits, one per storage URL.
+    #[must_use]
+    pub fn write_permits(&self) -> &Arc<WritePermits> {
+        &self.permits
+    }
+
     /// A store over `client` that uses the shared read and manifest caches.
+    /// Its writes are not fenced: only a database's creation, before its
+    /// marker exists, uses it.
     #[must_use]
     pub fn shared_store(&self, client: ObjectStoreClient) -> Arc<DatabaseStore> {
         Arc::new(
             DatabaseStore::with_cache(client, Arc::clone(&self.cache))
                 .with_manifest_cache(Arc::clone(&self.manifests)),
         )
+    }
+
+    /// [`AppState::shared_store`] with writes fenced by this process's
+    /// write permit for `storage`.
+    #[must_use]
+    pub fn fenced_store(&self, storage: &str, client: ObjectStoreClient) -> Arc<DatabaseStore> {
+        self.shared_store(self.permits.fence(storage, client))
     }
 
     /// Whether this process holds `role`.
@@ -269,18 +289,46 @@ impl AppState {
             Arc::clone(&entry.handle)
         });
         drop(registry);
-        handle
+        self.unless_fenced_out(handle?)
     }
 
     /// The open handle of `name` without marking it used (background work
     /// must not keep a handle from being evicted).
     #[must_use]
     pub fn peek_database(&self, name: &str) -> Option<Arc<DbHandle>> {
-        self.registry
+        let handle = self
+            .registry
             .read()
             .open
             .get(name)
-            .map(|entry| Arc::clone(&entry.handle))
+            .map(|entry| Arc::clone(&entry.handle));
+        self.unless_fenced_out(handle?)
+    }
+
+    /// `handle`, unless its write permit was revoked: its database was
+    /// deleted or replaced, so the handle is forgotten and retired and the
+    /// name answers like an unknown database.
+    fn unless_fenced_out(&self, handle: Arc<DbHandle>) -> Option<Arc<DbHandle>> {
+        if !handle.is_fenced_out() {
+            return Some(handle);
+        }
+        let mut registry = self.registry.write();
+        let current = registry
+            .open
+            .get(&handle.name)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.handle, &handle));
+        if current {
+            registry.open.remove(&handle.name);
+            registry.known.remove(&handle.name);
+            self.metrics.set_databases_open(registry.open.len());
+        }
+        drop(registry);
+        if current {
+            self.dirty.remove(&handle.name);
+            tracing::info!(db = %handle.name, "forgot a database whose write permit was revoked");
+            handle.retire();
+        }
+        None
     }
 
     /// The storage URL `name` is served from, when it is served and the URL

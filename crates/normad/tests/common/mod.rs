@@ -343,6 +343,16 @@ pub fn static_config(tokens: Vec<StaticTokenEntry>) -> ServerConfig {
     }
 }
 
+/// A delete fence in milliseconds, for tests that delete databases: a
+/// `DELETE` with `delete_data` waits its horizon of 800 ms.
+pub fn quick_fence() -> normadb_store::FenceTiming {
+    normadb_store::FenceTiming {
+        permit: Duration::from_millis(150),
+        write_bound: Duration::from_millis(600),
+        slack: Duration::from_millis(50),
+    }
+}
+
 /// Starts a server on an ephemeral port.
 pub async fn start(config: ServerConfig) -> RunningServer {
     let app = NormadApp::new(config).await.expect("app");

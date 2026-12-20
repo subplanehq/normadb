@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use normadb_types::{NormaError, Result};
-use object_store::aws::S3ConditionalPut;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
-use object_store::{ObjectStore, RetryConfig};
+use object_store::{ClientConfigKey, ClientOptions, ObjectStore, RetryConfig};
 
 use super::client::ObjectStoreClient;
-use super::retry::default_retry_config;
+use super::retry::{default_retry_config, STORE_REQUEST_TIMEOUT};
 
 /// The environment variable that, when set, overrides the conditional-put
 /// mode of S3 clients built from the environment.
@@ -180,8 +180,7 @@ impl S3Config {
         self
     }
 
-    fn builder(&self) -> object_store::aws::AmazonS3Builder {
-        use object_store::aws::AmazonS3Builder;
+    fn builder(&self) -> AmazonS3Builder {
         let mut b = if self.use_env {
             AmazonS3Builder::from_env()
         } else {
@@ -192,6 +191,7 @@ impl S3Config {
             .with_virtual_hosted_style_request(self.virtual_hosted_style)
             .with_conditional_put(self.conditional_put.clone())
             .with_retry(self.retry.clone());
+        b = with_request_timeout(b);
         if let Some(endpoint) = &self.endpoint {
             b = b.with_endpoint(endpoint);
         }
@@ -279,6 +279,9 @@ impl ObjectStoreClient {
                         let store = object_store::http::HttpBuilder::new()
                             .with_url(url_str)
                             .with_retry(retry)
+                            .with_client_options(
+                                ClientOptions::new().with_timeout(STORE_REQUEST_TIMEOUT),
+                            )
                             .build()
                             .map_err(|e| config_err(url_str, &e))?;
                         Ok(Self::new(Arc::new(store), prefix))
@@ -299,6 +302,7 @@ impl ObjectStoreClient {
         let mut builder = object_store::aws::AmazonS3Builder::from_env()
             .with_url(url_str)
             .with_retry(retry);
+        builder = with_request_timeout(builder);
         if std::env::var_os(AWS_CONDITIONAL_PUT_ENV).is_none() {
             builder = builder.with_conditional_put(S3ConditionalPut::ETagMatch);
         }
@@ -357,6 +361,15 @@ impl ObjectStoreClient {
         }
         Self::s3(&cfg)
     }
+}
+
+/// Pins the per-attempt timeout to [`STORE_REQUEST_TIMEOUT`], which the
+/// write bound of fenced writes counts on.
+fn with_request_timeout(builder: AmazonS3Builder) -> AmazonS3Builder {
+    builder.with_config(
+        AmazonS3ConfigKey::Client(ClientConfigKey::Timeout),
+        format!("{}s", STORE_REQUEST_TIMEOUT.as_secs()),
+    )
 }
 
 pub(super) fn parse_prefix(prefix: &str) -> Result<Path> {

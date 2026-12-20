@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use normadb_maint::VerifyCheck;
-use normadb_store::{CacheConfig, DEFAULT_MANIFEST_CACHE_BYTES};
+use normadb_store::{CacheConfig, FenceTiming, DEFAULT_MANIFEST_CACHE_BYTES};
 use serde::{Deserialize, Serialize};
 
 use super::parse::validate_db_name;
@@ -29,6 +31,10 @@ fn default_lease_renew_secs() -> u64 {
 
 fn default_request_timeout_secs() -> u64 {
     60
+}
+
+fn default_permit_secs() -> NonZeroU64 {
+    NonZeroU64::MIN.saturating_add(9)
 }
 
 fn default_verify_checks() -> Vec<VerifyCheck> {
@@ -208,6 +214,20 @@ pub struct ServerConfig {
     /// (default 60 s; 0 disables the limit).
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// How long, in seconds, a write permit stays valid once renewed
+    /// (default 10). A node writes to a database only under a valid
+    /// permit; every `DELETE` with `delete_data` waits this long plus the
+    /// store's write bound and a margin before deleting anything. Every
+    /// node sharing a store must use the same value: a `DELETE` is only
+    /// safe against nodes whose permit is no longer than its own.
+    #[serde(default = "default_permit_secs")]
+    pub permit_secs: NonZeroU64,
+    /// Replaces the whole delete-fence timing (permit, write bound and
+    /// margin) for tests that need it in milliseconds. Never read from a
+    /// configuration file.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub fence_timing_override: Option<FenceTiming>,
     /// Automatic background maintenance (default: disabled).
     #[serde(default)]
     pub maintenance: MaintenanceConfig,
@@ -279,6 +299,8 @@ impl Default for ServerConfig {
             lease_renew_secs: default_lease_renew_secs(),
             metrics_enabled: true,
             request_timeout_secs: default_request_timeout_secs(),
+            permit_secs: default_permit_secs(),
+            fence_timing_override: None,
             maintenance: MaintenanceConfig::default(),
             cache_ring_blocks: None,
             cache_small_file_limit: None,
@@ -305,6 +327,29 @@ impl ServerConfig {
             "{}-{db}",
             self.reader_id.as_deref().unwrap_or(&self.writer_id)
         )
+    }
+
+    /// The timing of the delete fence: permits valid for `permit_secs`,
+    /// the default store client's write bound and the standard margin,
+    /// unless overridden.
+    #[must_use]
+    pub fn fence_timing(&self) -> FenceTiming {
+        self.fence_timing_override.unwrap_or_else(|| {
+            FenceTiming::with_permit(Duration::from_secs(self.permit_secs.get()))
+        })
+    }
+
+    /// How long a request may run: `request_timeout_secs`, plus the fixed
+    /// fence wait for a database `DELETE`; `None` without a limit.
+    #[must_use]
+    pub fn request_timeout(&self, deletes_database: bool) -> Option<Duration> {
+        let base = (self.request_timeout_secs > 0)
+            .then(|| Duration::from_secs(self.request_timeout_secs))?;
+        Some(if deletes_database {
+            base.saturating_add(self.fence_timing().horizon())
+        } else {
+            base
+        })
     }
 
     /// The roles as a set.

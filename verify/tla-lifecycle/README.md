@@ -6,9 +6,9 @@ Two TLC-checked models derived from the Rust code at `90aa0b7`:
   retirement, idle eviction, the `DELETE /v1/databases/{db}` protocol with
   `delete_data`, `create_lock`, request timeouts, and one or two `normad`
   nodes sharing one store prefix.
-- `NormadDeleteFenced.tla`: a proposed fix for the three DELETE gaps (a
-  time-bounded write permit and a fixed DELETE wait). See
-  [Proposed fix](#proposed-fix-a-fenced-delete-normaddeletefencedtla).
+- `NormadDeleteFenced.tla`: the fix for the three DELETE gaps (a
+  time-bounded write permit and a fixed DELETE wait), now implemented. See
+  [The fix](#the-fix-a-fenced-delete-normaddeletefencedtla).
 - `GcLiveness.tla`: two-phase GC (plan, then sweep with a fresh liveness
   check and a last-modified grace check), the retention floor, reader leases
   with expiry, commit pins, and writers whose uploads are in flight.
@@ -274,11 +274,11 @@ so `retire` neither fences committer 1 nor waits for it.
    attempt, a successful retry no longer means that nothing in this
    process can still write.
 
-## Proposed fix: a fenced DELETE (`NormadDeleteFenced.tla`)
+## The fix: a fenced DELETE (`NormadDeleteFenced.tla`)
 
-This is a design proposal for review. No Rust has changed. The model is
-`NormadLifecycle.tla` with the design applied. The `Lifecycle*.cfg`
-configurations still check the current code.
+This design is implemented; see [Where it is implemented](#where-it-is-implemented).
+The model is `NormadLifecycle.tla` with the design applied. The
+`Lifecycle*.cfg` configurations check the code as it was before the fix.
 
 ### Why the simpler candidates fall short
 
@@ -392,8 +392,8 @@ database fails closed on every node until a retry finishes.
 - `b`'s last permit expires before `t_m + P`. Its writes issued under
   that permit finish or are abandoned by `t_m + P + W`.
 - After that, `b`'s commits, lease renewals and GC plan writes fail with
-  a "database deleted" error. `b` should then drop the handle; that step
-  is not modelled.
+  a "database deleted" error. `b` then drops the handle, so its later
+  requests answer like an unknown database; that step is not modelled.
 - F3 makes `b`'s `load_head` on the empty prefix fail as well, instead of
   reusing the cached head.
 
@@ -420,24 +420,39 @@ lands before `t_m + H` or is refused. `is_idle` is unchanged.
 - **On the DELETE node:** `404` from step 2.
 - **On other nodes, during the window:** a read that needs a lease write
   fails within `P` of the tombstone, because the lease write needs the
-  permit. It should then fail with a clear error, instead of being served
-  with the failure ignored as `committer.rs:189` does today. Reads served
-  purely from cache may still succeed until the node drops the handle.
+  permit. It then fails with `not_found` (rule `write_permit`) instead of
+  being served with the failure ignored, as it was before the fix. Reads
+  served purely from cache may still succeed until the node drops the
+  handle.
 - **On other nodes, after the objects are deleted:** uncached reads fail
   with `missing_object`.
 
-### Code paths that would change (no code written)
+### Where it is implemented
 
 | Change | Where |
 |---|---|
-| Write permit, per location, process-wide: two-GET renewal, monotonic validity, revoke | new type in `normadb-store`, attached in `open_store` `crates/normad/src/state/store.rs:21` through a registry in `AppState` keyed by storage URL |
-| Every mutating call checks the permit and runs under `timeout(W)` | `ObjectStoreClient::put_if_absent` / `put_if_absent_best_effort` / `put_overwrite` / `put_overwrite_best_effort` / `delete` / `make_durable` `crates/normadb-store/src/backend/client.rs:362-503`, `put_immutable_large*` `crates/normadb-store/src/backend/uploads.rs:47`, `:205` (each part and the completion), the local-fs write path |
-| DELETE's own deletions bypass the permit | `delete_database_objects` `crates/normad/src/state/store.rs:81` (an unfenced client); also aborts multipart uploads |
-| Fixed wait `H` instead of waiting for drops, on both paths | `delete_db` `crates/normad/src/routes/admin.rs:304` (after `write_deleting_marker`, and in the `(None, true)` branch `:342`); `DbHandle::retire` `crates/normad/src/state/committer.rs:51` stops awaiting `alive`/`released` |
-| `published_head` verified by `HEAD` | `DatabaseStore::find_head_tx` `crates/normadb-store/src/log/head.rs:20` |
-| Lease write refused by the permit fails the read | `DbHandle::read_lease` / `renew_lease` `crates/normad/src/state/committer.rs:168` |
-| `permit_secs`, `write_bound_secs`; check `H < request_timeout_secs` when the timeout is set | `crates/normad/src/config/server.rs` |
-| Audit: every crate that writes through `.client()` | 24 files, among them `normadb-maint` (GC, pins, scrub, pack migration), `normadb-write` (staging, change log, patches, WAL commit), `normad` (batches, writes) |
+| Write permit per node and storage URL: two-GET renewal, monotonic validity, background renewal, revoke | `WritePermit` and the `WritePermits` registry in `crates/normadb-store/src/backend/permit.rs`; one registry per `AppState` (`crates/normad/src/state/mod.rs`), attached in `open_store` and `fenced_store` |
+| Every mutating call needs the permit and runs under `timeout(W)` | `ObjectStoreClient` puts, `delete`, `make_durable`, `remove_empty_dirs` (`crates/normadb-store/src/backend/client.rs`); each multipart step (`crates/normadb-store/src/backend/uploads.rs`); the local-fs deadline is checked again before the link or rename (`crates/normadb-store/src/local.rs`) |
+| DELETE's own deletions bypass the permit; multipart uploads aborted after the wait | `erase_database` and `delete_database_objects` in `crates/normad/src/state/store.rs` (an unfenced client) |
+| Fixed wait `H` instead of waiting for drops, on both paths | `delete_db` in `crates/normad/src/routes/delete.rs` calls `erase_database`; `DbHandle::retire` in `crates/normad/src/state/committer.rs` no longer waits |
+| A revoked permit makes the node drop its handle | `AppState::database` and `peek_database` (`unless_fenced_out`) in `crates/normad/src/state/mod.rs` |
+| `published_head` verified by `HEAD` | `DatabaseStore::find_head_tx` in `crates/normadb-store/src/log/head.rs` |
+| Lease write refused by the permit fails the read | `DbHandle::read_lease` / `renew_lease` in `crates/normad/src/state/committer.rs` |
+| `permit_secs`; the DELETE route's request timeout is extended by `H` | `crates/normad/src/config/server.rs`, `crates/normad/src/middleware.rs` |
+| Writers outside the server | the `normad` maintenance commands fence with a 1 s permit (`crates/normad/src/cli.rs`); `init` creates unfenced, as the marker does not exist yet |
+| SDK timeouts long enough for `H` | `delete_database` with `delete_data` waits at least 300 s in the Rust, Python and TypeScript SDKs |
+
+Every writer goes through the database's `ObjectStoreClient`, so the
+audit of crates that write through `.client()` needed no change in them.
+`W` is not configurable: it is the object-store client's retry window
+(30 s) plus one request timeout (30 s), now set explicitly on the S3 and
+HTTP clients.
+
+Tests: `crates/normadb-store/tests/fence.rs` (a second node, a re-created
+database, shared revocation, background renewal, a local write past its
+bound, the head check) and `crates/normad/tests/delete_fence.rs` (another
+node, an evicted handle's committer, a hung holder, a resumed deletion
+waiting again, a re-created database).
 
 Nothing changes in `is_idle`, the epoch rule, `commit_manifest`, or the
 manifest format.
@@ -455,9 +470,10 @@ manifest format.
 - **Per DELETE:** `H` of extra latency, even on a single node, because
   DELETE cannot know that no other node exists. In exchange, the unbounded
   wait is gone.
-  - Example values: `P = 10 s`, `W = 30 s` (the object-store
-    `retry_timeout`), `δ = 5 s`, so `H = 45 s`. That is under the default
-    60 s request timeout.
+  - Implemented values: `P = 10 s` (`permit_secs`), `W = 60 s` (the
+    object-store `retry_timeout` of 30 s plus one 30 s request timeout),
+    `δ = 5 s`, so `H = 75 s`. That exceeds the default 60 s request
+    timeout, so the DELETE route's timeout is extended by `H`.
   - A large database can still exceed the timeout during deletion. The
     retry resumes it and waits `H` again.
 - **F3:** one `HEAD`, only when the listing is empty and the store has

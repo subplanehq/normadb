@@ -24,7 +24,6 @@ LEGACY_MAX_LINES: dict[str, int] = {
     "conformance/oracle/src/lib.rs": 1140,
     "crates/normad/src/auth.rs": 1355,
     "crates/normad/src/metrics.rs": 917,
-    "crates/normad/src/routes/admin.rs": 819,
     "crates/normadb-canonical/src/convert.rs": 1332,
     "crates/normadb-canonical/src/parquet_backend.rs": 1089,
     "crates/normadb-canonical/src/schema.rs": 871,
@@ -57,7 +56,7 @@ LEGACY_MAX_LINES: dict[str, int] = {
     "sdk/python/src/normadb/database.py": 1042,
     "sdk/python/src/normadb/models.py": 1861,
     "sdk/rust/src/batch.rs": 1078,
-    "sdk/rust/src/client.rs": 1517,
+    "sdk/rust/src/client.rs": 1374,
     "sdk/typescript/src/types.ts": 1550,
 }
 

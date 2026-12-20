@@ -35,7 +35,8 @@ a warning at start-up.
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,
-`multitenant.rs`, `density.rs`, `editorial.rs`, `sync_http.rs` and
+`multitenant.rs`, `delete_race.rs`, `delete_fence.rs` (database deletion
+under the write fence), `density.rs`, `editorial.rs`, `sync_http.rs` and
 `schemas.rs` (responses against `schemas/`). The SDK live E2E tests start
 the built binary from `NORMAD_BIN`.
 

@@ -19,6 +19,7 @@ use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish, Source};
 use crate::multipart::MultipartConfig;
 
 use super::config::parse_prefix;
+use super::permit::{bounded, WritePermit};
 use super::retry::map_err;
 use super::verify::{task_err, verify_bytes};
 
@@ -48,6 +49,7 @@ pub struct ObjectStoreClient {
     pub(super) prefix: Path,
     pub(super) description: String,
     pub(super) local: Option<Arc<LocalDurable>>,
+    pub(super) permit: Option<Arc<WritePermit>>,
 }
 
 impl std::fmt::Debug for ObjectStoreClient {
@@ -59,6 +61,7 @@ impl std::fmt::Debug for ObjectStoreClient {
             .field("prefix", &self.prefix)
             .field("description", &self.description)
             .field("local", &self.local)
+            .field("fenced", &self.permit.is_some())
             .finish()
     }
 }
@@ -80,6 +83,7 @@ impl ObjectStoreClient {
             prefix,
             description,
             local: None,
+            permit: None,
         }
     }
 
@@ -168,6 +172,57 @@ impl ObjectStoreClient {
         })
     }
 
+    /// This client without its write permit. Only a deletion's own writes
+    /// use it: they must land while every permit is refused.
+    #[must_use]
+    pub fn unfenced(&self) -> Self {
+        Self {
+            permit: None,
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn with_permit(self, permit: Arc<WritePermit>) -> Self {
+        Self {
+            permit: Some(permit),
+            ..self
+        }
+    }
+
+    /// The write permit fencing this client's writes, when it is fenced.
+    #[must_use]
+    pub fn write_permit(&self) -> Option<&Arc<WritePermit>> {
+        self.permit.as_ref()
+    }
+
+    /// The deadline of a write issued now: `None` when the client is not
+    /// fenced.
+    ///
+    /// # Errors
+    ///
+    /// The permit's refusal when it is revoked or cannot be renewed.
+    pub(super) async fn issue(&self) -> Result<Option<std::time::Instant>> {
+        match &self.permit {
+            None => Ok(None),
+            Some(permit) => permit.issue().await.map(Some),
+        }
+    }
+
+    /// Runs `op`, a mutating store call not yet polled, once it may be
+    /// issued, and abandons it at its deadline.
+    ///
+    /// # Errors
+    ///
+    /// The permit's refusal, or `unavailable` for an abandoned call.
+    pub(super) async fn fenced<T>(
+        &self,
+        what: &str,
+        op: impl std::future::Future<Output = T>,
+    ) -> Result<T> {
+        let deadline = self.issue().await?;
+        bounded(deadline, what, op).await
+    }
+
     pub(super) async fn write_local(
         &self,
         local: &Arc<LocalDurable>,
@@ -181,10 +236,13 @@ impl ObjectStoreClient {
             Durability::Now if defers_dir_sync(rel_path) => Durability::Deferred,
             other => other,
         };
+        let deadline = self.issue().await?;
         let local = Arc::clone(local);
-        tokio::task::spawn_blocking(move || local.write(&dest, &source, publish, durability))
-            .await
-            .map_err(|e| task_err("local durable write task failed", &e))?
+        tokio::task::spawn_blocking(move || {
+            local.write(&dest, &source, publish, durability, deadline)
+        })
+        .await
+        .map_err(|e| task_err("local durable write task failed", &e))?
     }
 
     /// The underlying backend. Writes made directly through it bypass the
@@ -359,6 +417,9 @@ impl ObjectStoreClient {
     ///
     /// `unavailable` when the backend lacks create-if-absent or fails, and
     /// `invalid_request` for a bad key.
+    /// On a fenced client, also `not_found` (rule `write_permit`) once the
+    /// permit is revoked, and `unavailable` when it cannot be renewed or the
+    /// call outlives its write bound.
     pub async fn put_if_absent(&self, rel_path: &str, bytes: Bytes) -> Result<bool> {
         self.put_if_absent_with(rel_path, bytes, Durability::Now)
             .await
@@ -398,11 +459,10 @@ impl ObjectStoreClient {
             mode: PutMode::Create,
             ..PutOptions::default()
         };
-        match self
+        let put = self
             .store
-            .put_opts(&path, PutPayload::from_bytes(bytes), opts)
-            .await
-        {
+            .put_opts(&path, PutPayload::from_bytes(bytes), opts);
+        match self.fenced(rel_path, put).await? {
             Ok(_) => Ok(true),
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => Ok(false),
@@ -427,6 +487,9 @@ impl ObjectStoreClient {
     ///
     /// `invalid_request` for a bad key, `unavailable` for local directory
     /// failures or a failed blocking task.
+    /// On a fenced client, also `not_found` (rule `write_permit`) once the
+    /// permit is revoked, and `unavailable` when it cannot be renewed or the
+    /// call outlives its write bound.
     pub async fn make_durable(&self, rel_paths: &[String]) -> Result<()> {
         let Some(local) = &self.local else {
             return Ok(());
@@ -438,6 +501,7 @@ impl ObjectStoreClient {
         for rel_path in rel_paths {
             files.push(local.file_of(&self.full_path(rel_path)?)?);
         }
+        self.issue().await?;
         let local = Arc::clone(local);
         tokio::task::spawn_blocking(move || local.make_durable(&files))
             .await
@@ -453,6 +517,9 @@ impl ObjectStoreClient {
     /// # Errors
     ///
     /// `invalid_request` for a bad key, and `unavailable` for backend failures.
+    /// On a fenced client, also `not_found` (rule `write_permit`) once the
+    /// permit is revoked, and `unavailable` when it cannot be renewed or the
+    /// call outlives its write bound.
     pub async fn put_overwrite(&self, rel_path: &str, bytes: Bytes) -> Result<()> {
         self.put_overwrite_with(rel_path, bytes, Durability::Now)
             .await
@@ -488,9 +555,9 @@ impl ObjectStoreClient {
             return Ok(());
         }
         let path = self.full_path(rel_path)?;
-        self.store
-            .put(&path, PutPayload::from_bytes(bytes))
-            .await
+        let put = self.store.put(&path, PutPayload::from_bytes(bytes));
+        self.fenced(rel_path, put)
+            .await?
             .map_err(|e| map_err(e, rel_path))?;
         Ok(())
     }
@@ -500,9 +567,19 @@ impl ObjectStoreClient {
     /// # Errors
     ///
     /// `invalid_request` for a bad key, and `unavailable` for backend failures.
+    /// On a fenced client, also `not_found` (rule `write_permit`) once the
+    /// permit is revoked, and `unavailable` when it cannot be renewed or the
+    /// call outlives its write bound.
     pub async fn delete(&self, rel_path: &str) -> Result<()> {
         let path = self.full_path(rel_path)?;
-        match self.store.delete(&path).await {
+        if let Some(local) = &self.local {
+            let file = local.file_of(&path)?;
+            let deadline = self.issue().await?;
+            return tokio::task::spawn_blocking(move || LocalDurable::delete(&file, deadline))
+                .await
+                .map_err(|e| task_err("local delete task failed", &e))?;
+        }
+        match self.fenced(rel_path, self.store.delete(&path)).await? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(map_err(e, rel_path)),
         }
@@ -515,10 +592,14 @@ impl ObjectStoreClient {
     /// # Errors
     ///
     /// `unavailable` for local directory failures or a failed blocking task.
+    /// On a fenced client, also `not_found` (rule `write_permit`) once the
+    /// permit is revoked, and `unavailable` when it cannot be renewed or the
+    /// call outlives its write bound.
     pub async fn remove_empty_dirs(&self) -> Result<()> {
         let Some(local) = &self.local else {
             return Ok(());
         };
+        self.issue().await?;
         let local = Arc::clone(local);
         tokio::task::spawn_blocking(move || local.remove_empty_dirs())
             .await

@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use normadb_maint::{LeaseGuard, LeaseManager};
-use normadb_store::Manifest;
+use normadb_store::{is_write_refused, Manifest};
 use normadb_types::{ErrorCode, Sha256, TimestampUs, Tx};
 use normadb_write::build::{CompactSnapshot, SnapshotView};
 use normadb_write::commit::{Committer, GroupCommitter, GroupConfig, OverlayBase, WalFlushHook};
@@ -43,30 +43,33 @@ impl DbHandle {
         }
     }
 
-    /// Retires the handle for the deletion of its database, releasing the
-    /// caller's hold: no committer starts on it again and every committer
-    /// it started is retired, so writes in flight fail. Resolves once the
-    /// handle and those committers are held by no one, when nothing this
-    /// process runs can write to the database anymore.
-    pub async fn retire(self: Arc<Self>) {
-        let slot = std::mem::replace(&mut *self.committer.lock().await, CommitterSlot::Retired);
-        if let (CommitterSlot::Running(_), Some(m)) = (&slot, &self.metrics) {
-            m.committer_stopped();
-        }
-        drop(slot);
+    /// Retires the handle for the deletion of its database: every
+    /// committer it started is retired now, so their writes in flight fail,
+    /// and no committer starts on it again once a startup in progress, if
+    /// any, has finished. Returns at once and waits for no holder: the
+    /// write permit and the deletion's fixed wait bound what anyone holding
+    /// the handle can still write.
+    pub fn retire(self: Arc<Self>) {
+        self.retire_started();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            let slot = std::mem::replace(&mut *self.committer.lock().await, CommitterSlot::Retired);
+            if let (CommitterSlot::Running(_), Some(m)) = (&slot, &self.metrics) {
+                m.committer_stopped();
+            }
+            drop(slot);
+            self.retire_started();
+        });
+    }
+
+    fn retire_started(&self) {
         let group = self.group.lock().take();
         drop(group);
         let started = std::mem::take(&mut *self.started.lock());
-        let mut released = Vec::with_capacity(started.len());
         for c in started.iter().filter_map(Weak::upgrade) {
             c.retire();
-            released.push(c.released());
-        }
-        let mut alive = self.alive.subscribe();
-        drop(self);
-        while alive.changed().await.is_ok() {}
-        for committer in released {
-            committer.await;
         }
     }
 
@@ -164,7 +167,9 @@ impl DbHandle {
     /// # Errors
     ///
     /// `unavailable` when the lease went unrenewed for 240 s and the read
-    /// names a commit older than the last verified head.
+    /// names a commit older than the last verified head; the write-permit
+    /// refusal of a lease write (`not_found` once the database was deleted
+    /// or replaced). Other lease write failures are logged, not returned.
     pub async fn read_lease(
         &self,
         tx: Option<Tx>,
@@ -180,24 +185,27 @@ impl DbHandle {
             (None, false) => lease.head(),
         };
         if (lease.last_renewed_store().is_none() || self.lease_released.load(Ordering::Relaxed))
-            && self.renew_lease(lease).await
+            && self.renew_lease(lease).await?
         {
             self.lease_released.store(false, Ordering::Relaxed);
         }
         let guard = lease.acquire_tx(tx)?;
         if lease.needs_write_for(tx, TimestampUs::now()) {
-            self.renew_lease(lease).await;
+            self.renew_lease(lease).await?;
         }
         Ok(Some(guard))
     }
 
-    async fn renew_lease(&self, lease: &LeaseManager) -> bool {
+    /// Writes the lease; whether it was written. A write the permit
+    /// refuses fails the read; other failures are logged.
+    async fn renew_lease(&self, lease: &LeaseManager) -> ApiResult<bool> {
         match lease.renew().await {
-            Ok(_) => true,
+            Ok(_) => Ok(true),
+            Err(e) if is_write_refused(&e) => Err(e.into()),
             Err(e) => {
                 tracing::warn!(db = %self.name, reader = %lease.reader_id(), error = %e,
                     "lease renewal failed");
-                false
+                Ok(false)
             }
         }
     }

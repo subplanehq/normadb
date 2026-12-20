@@ -82,8 +82,6 @@ pub struct DbHandle {
     pub(super) lease_released: AtomicBool,
     /// The queue of databases background maintenance should visit.
     dirty: Option<Arc<DirtyQueue>>,
-    /// Closed when the handle is dropped: no one holds it anymore.
-    pub(super) alive: tokio::sync::watch::Sender<()>,
 }
 
 impl Drop for DbHandle {
@@ -148,7 +146,6 @@ impl DbHandle {
             last_write_at: AtomicU64::new(mono_ms()),
             lease_released: AtomicBool::new(false),
             dirty: None,
-            alive: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -159,6 +156,17 @@ impl DbHandle {
     pub fn with_configured(mut self, configured: bool) -> Self {
         self.configured = configured;
         self
+    }
+
+    /// Whether this process may never write to the database again: its
+    /// write permit was revoked because the database was deleted or
+    /// another one was created at its location.
+    #[must_use]
+    pub fn is_fenced_out(&self) -> bool {
+        self.store
+            .client()
+            .write_permit()
+            .is_some_and(|permit| permit.is_revoked())
     }
 
     /// Whether the database is configured rather than opened from

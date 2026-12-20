@@ -23,6 +23,20 @@ pub fn default_retry_config() -> RetryConfig {
     }
 }
 
+/// The timeout of one attempt of a remote store request, set explicitly on
+/// every remote client built here.
+pub const STORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest a remote write of the default retry policy can take before
+/// the client gives up by itself: the retry window, then one last attempt
+/// started at its end. Fenced writes are abandoned after it (`W`).
+#[must_use]
+pub fn default_write_bound() -> Duration {
+    default_retry_config()
+        .retry_timeout
+        .saturating_add(STORE_REQUEST_TIMEOUT)
+}
+
 /// The rule of the `unavailable` error for an object the store does not have.
 pub const MISSING_OBJECT_RULE: &str = "missing_object";
 

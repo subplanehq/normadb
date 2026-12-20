@@ -1,7 +1,7 @@
 //! Deleting a database with its data while a writer still holds its
-//! committer: the deletion waits for the writer, the writer's commit is
-//! refused, no object survives, and the name can be created again from
-//! scratch.
+//! committer: the deletion fences the writer without waiting for it, the
+//! writer's commit is refused, no object survives, and the name can be
+//! created again from scratch.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -25,6 +25,7 @@ fn root_config(root: &Path) -> ServerConfig {
     let mut config = static_config(standard_tokens());
     let mut db_root = DbRootConfig::new(format!("file://{}", root.display()));
     db_root.allow_delete = true;
+    config.fence_timing_override = Some(common::quick_fence());
     config.db_root = Some(db_root);
     config
 }
@@ -60,7 +61,7 @@ fn late_write() -> GroupOp {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_deletion_fences_and_waits_for_a_writer_holding_the_committer() {
+async fn a_deletion_fences_a_writer_holding_the_committer_without_waiting_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let server = start(root_config(root)).await;
@@ -89,24 +90,22 @@ async fn a_deletion_fences_and_waits_for_a_writer_holding_the_committer() {
             )
             .await
     });
-    for _ in 0..2000 {
-        if writer.is_fenced() || delete.is_finished() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let deleted = tokio::time::timeout(Duration::from_secs(20), delete)
+        .await
+        .unwrap()
+        .unwrap();
+    deleted.ok(200);
     assert!(
-        !delete.is_finished(),
-        "the deletion waits for every holder of the committer"
+        writer.is_fenced(),
+        "the deletion retired the held committer"
     );
     let late = writer.commit_wal_batch(late_write()).await;
     assert_eq!(
         late.as_ref().map_err(normadb_types::NormaError::code).err(),
         Some(ErrorCode::NotFound),
-        "a write racing the deletion is refused: {late:?}"
+        "a write after the deletion is refused: {late:?}"
     );
     drop(writer);
-    delete.await.unwrap().ok(200);
     assert_eq!(files_under(&root.join("t-race")), 0, "no object survives");
 
     let fresh = c

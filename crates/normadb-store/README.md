@@ -13,6 +13,11 @@ backend offers the conditional-write semantics the manifest log needs.
   `link()`ed (or renamed for overwrites), then the directory is `fsync`ed
   (the hidden `local_fs_with_probe` observes each step for crash tests).
 - `DatabaseStore`: one database's manifest log and files.
+- `WritePermits`, `WritePermit`, `FenceTiming`: the write fence behind
+  database deletion. A client fenced by `WritePermits::fence` issues each
+  write only under a permit renewed against `_deleting.json` and
+  `_normadb.json`, and abandons it after the write bound
+  ([semantics](../../docs/semantics.md#deleting-a-database-and-the-write-fence)).
 - `Manifest` and its parts; `ManifestCache`.
 - `TwoTierCache`, `CacheConfig`: the block cache.
 - `MultipartConfig`: multipart upload of large segment files.
@@ -22,7 +27,7 @@ backend offers the conditional-write semantics the manifest log needs.
 ## Tests
 
 `tests/backend.rs`, `tests/cache.rs`, `tests/log.rs`,
-`tests/file_upload.rs`, `tests/disk_ring.rs`. `tests/power_loss.rs` stops
+`tests/file_upload.rs`, `tests/disk_ring.rs`, `tests/fence.rs`. `tests/power_loss.rs` stops
 a child process after every step of every `file://` write, drops what was
 not yet synced, and checks that acknowledged commits survive and
 create-if-absent still admits one writer. `tests/s3_compat.rs` runs the

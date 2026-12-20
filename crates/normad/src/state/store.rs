@@ -1,9 +1,17 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use normadb_store::{layout, DatabaseStore, ManifestCache, ObjectStoreClient, TwoTierCache};
+use bytes::Bytes;
+use normadb_store::records::to_record_bytes;
+use normadb_store::{
+    layout, DatabaseStore, DeletingMarker, ManifestCache, ObjectStoreClient, TwoTierCache,
+    WritePermits,
+};
 use normadb_types::{ErrorCode, NormaError};
 
 use crate::config::DatabaseConfig;
+
+use super::DbHandle;
 
 /// Most object deletions in flight while a database's data is deleted.
 const DELETE_CONCURRENCY: usize = 16;
@@ -11,7 +19,8 @@ const DELETE_CONCURRENCY: usize = 16;
 /// Opens the store of a database configuration over `shared`, the
 /// server's read cache, unless the database sets cache fields of its own
 /// (then it gets a dedicated cache), and over `manifests`, the server's
-/// manifest cache.
+/// manifest cache, with its writes fenced by the process's write permit
+/// for the storage URL.
 ///
 /// # Errors
 ///
@@ -21,8 +30,12 @@ pub fn open_store(
     config: &DatabaseConfig,
     shared: &Arc<TwoTierCache>,
     manifests: &Arc<ManifestCache>,
+    permits: &WritePermits,
 ) -> Result<Arc<DatabaseStore>, NormaError> {
-    let client = ObjectStoreClient::from_url(&config.storage)?;
+    let client = permits.fence(
+        &config.storage,
+        ObjectStoreClient::from_url(&config.storage)?,
+    );
     let cache = match config.dedicated_cache_config() {
         None => Arc::clone(shared),
         Some(dedicated) => {
@@ -59,8 +72,9 @@ pub async fn open_store_blocking(
     config: DatabaseConfig,
     shared: Arc<TwoTierCache>,
     manifests: Arc<ManifestCache>,
+    permits: Arc<WritePermits>,
 ) -> Result<Arc<DatabaseStore>, NormaError> {
-    tokio::task::spawn_blocking(move || open_store(&config, &shared, &manifests))
+    tokio::task::spawn_blocking(move || open_store(&config, &shared, &manifests, &permits))
         .await
         .map_err(|e| {
             NormaError::new(
@@ -70,16 +84,52 @@ pub async fn open_store_blocking(
         })?
 }
 
-/// Deletes every object of the database in `store`, `_normadb.json` and
-/// then `_deleting.json` last, so a deletion interrupted midway is resumed
-/// by running it again, then removes empty local directories. Returns how
-/// many objects were deleted.
+/// Deletes the database in `store`, whose handle in this process, if any,
+/// is `handle`: writes `_deleting.json` (or finds it, then the deletion is
+/// resumed), revokes this process's write permit for the location and
+/// retires the handle without waiting for anyone holding it, waits
+/// `horizon` from the tombstone so that no write any node issued under a
+/// permit can still land, then deletes every object. Returns whether the
+/// tombstone was fresh and how many objects were deleted.
 ///
 /// # Errors
 ///
 /// Store errors; `unavailable` when a deletion task fails.
-pub async fn delete_database_objects(store: &DatabaseStore) -> Result<usize, NormaError> {
-    let client = store.client().clone();
+pub async fn erase_database(
+    store: &DatabaseStore,
+    handle: Option<Arc<DbHandle>>,
+    marker: &DeletingMarker,
+    horizon: Duration,
+) -> Result<(bool, usize), NormaError> {
+    let eraser = store.client().unfenced();
+    let tombstone = Bytes::from(to_record_bytes(marker)?);
+    let fresh = eraser.put_if_absent(layout::DELETING, tombstone).await?;
+    let marked = Instant::now();
+    if let Some(permit) = store.client().write_permit() {
+        permit.revoke();
+    }
+    if let Some(handle) = handle {
+        handle.retire();
+    }
+    tokio::time::sleep(horizon.saturating_sub(marked.elapsed())).await;
+    let deleted = delete_database_objects(&eraser).await?;
+    Ok((fresh, deleted))
+}
+
+/// Aborts the journaled multipart uploads under `client`, then deletes
+/// every object, `_normadb.json` and then `_deleting.json` last, so a
+/// deletion interrupted midway is resumed by running it again, then
+/// removes empty local directories. Returns how many objects were deleted.
+///
+/// # Errors
+///
+/// Store errors; `unavailable` when a deletion task fails.
+pub async fn delete_database_objects(client: &ObjectStoreClient) -> Result<usize, NormaError> {
+    if client.tracks_multipart_uploads() {
+        for upload in client.list_multipart_uploads().await? {
+            client.abort_multipart_upload(&upload).await?;
+        }
+    }
     let metas = client.list_prefix("").await?;
     let mut deleted = 0usize;
     let mut tasks: tokio::task::JoinSet<Result<(), NormaError>> = tokio::task::JoinSet::new();

@@ -20,6 +20,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use bytes::Bytes;
 use normadb_canonical::ByteRangeReader;
@@ -28,7 +29,7 @@ use object_store::local::LocalFileSystem;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use tracing::warn;
 
-use crate::backend::map_err;
+use crate::backend::{map_err, within};
 
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_TRACKED_DURABLE_DIRS: usize = 65_536;
@@ -250,14 +251,17 @@ impl LocalDurable {
 
     /// Writes `source` durably to `dest`. Returns `false` when
     /// `Publish::CreateIfAbsent` found an existing file, which is left
-    /// untouched.
+    /// untouched. A write with a `deadline` neither starts nor publishes
+    /// once it has passed.
     pub(crate) fn write(
         &self,
         dest: &Path,
         source: &Source,
         publish: Publish,
         durability: Durability,
+        deadline: Option<Instant>,
     ) -> Result<bool> {
+        within(deadline, dest)?;
         let parent = dest
             .parent()
             .filter(|p| p.starts_with(&self.root))
@@ -270,11 +274,11 @@ impl LocalDurable {
         self.ensure_dirs(parent)?;
         let staged = self.stage(dest, source, durability != Durability::BestEffort)?;
         let published = match durability {
-            Durability::Now => self
-                .flush()
-                .and_then(|()| self.publish(&staged, dest, publish)),
-            Durability::Deferred | Durability::BestEffort => self.publish(&staged, dest, publish),
-        };
+            Durability::Now => self.flush(),
+            Durability::Deferred | Durability::BestEffort => Ok(()),
+        }
+        .and_then(|()| within(deadline, dest))
+        .and_then(|()| self.publish(&staged, dest, publish));
         if published.is_err() {
             remove_staged(&staged);
         }
@@ -286,6 +290,17 @@ impl LocalDurable {
             }
         }
         Ok(created)
+    }
+
+    /// Deletes the file `path`; a missing file counts as deleted. Nothing is
+    /// deleted once `deadline` has passed.
+    pub(crate) fn delete(path: &Path, deadline: Option<Instant>) -> Result<()> {
+        within(deadline, path)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err("cannot delete", path, &e)),
+        }
     }
 
     /// Removes every empty directory under the database root, bottom-up,

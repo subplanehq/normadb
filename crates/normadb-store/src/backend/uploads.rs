@@ -8,9 +8,9 @@ use bytes::Bytes;
 use futures::StreamExt;
 use normadb_canonical::ByteRangeReader;
 use normadb_types::{ErrorCode, NormaError, Result, Sha256};
-use object_store::multipart::MultipartStore;
+use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
-use object_store::{MultipartUpload, PutMultipartOptions, PutPayload};
+use object_store::{MultipartUpload, PutMultipartOptions, PutPayload, UploadPart};
 use tracing::warn;
 
 use crate::is_missing_object;
@@ -44,6 +44,8 @@ impl ObjectStoreClient {
     /// do not match the expected size or SHA-256, or the stored object has
     /// the wrong size; `unavailable` for backend failures, including a
     /// backend without multipart upload.
+    /// On a fenced client, also the permit's refusal, as for
+    /// [`ObjectStoreClient::put_if_absent`].
     pub async fn put_immutable_large(
         &self,
         rel_path: &str,
@@ -109,11 +111,39 @@ impl ObjectStoreClient {
     ) -> Result<()> {
         let (upload_id, record_key) = self.start_tracked(mp, rel_path, location).await?;
         let window = self.multipart_config.window();
-        let result = multipart::put_tracked_parts(mp, location, &upload_id, parts, window)
-            .await
-            .map_err(|e| map_err(e, rel_path));
+        let result = async {
+            let mut in_flight = futures::stream::FuturesOrdered::new();
+            let mut ids: Vec<PartId> = Vec::with_capacity(parts.len());
+            for (idx, part) in parts.into_iter().enumerate() {
+                let put = mp.put_part(location, &upload_id, idx, PutPayload::from_bytes(part));
+                in_flight.push_back(self.fenced_step(rel_path, put));
+                if in_flight.len() >= window {
+                    if let Some(id) = in_flight.next().await {
+                        ids.push(id?);
+                    }
+                }
+            }
+            while let Some(id) = in_flight.next().await {
+                ids.push(id?);
+            }
+            self.fenced_step(rel_path, mp.complete_multipart(location, &upload_id, ids))
+                .await?;
+            Ok(())
+        }
+        .await;
         self.finish_tracked(mp, rel_path, location, &upload_id, &record_key, result)
             .await
+    }
+
+    /// One mutating step of a multipart upload, fenced like every write.
+    async fn fenced_step<T>(
+        &self,
+        rel_path: &str,
+        step: impl std::future::Future<Output = object_store::Result<T>>,
+    ) -> Result<T> {
+        self.fenced(rel_path, step)
+            .await?
+            .map_err(|e| map_err(e, rel_path))
     }
 
     async fn start_tracked(
@@ -122,17 +152,17 @@ impl ObjectStoreClient {
         rel_path: &str,
         location: &Path,
     ) -> Result<(object_store::MultipartId, String)> {
-        let upload_id = mp
-            .create_multipart(location)
-            .await
-            .map_err(|e| map_err(e, rel_path))?;
+        let upload_id = self
+            .fenced_step(rel_path, mp.create_multipart(location))
+            .await?;
         let record_key = layout::multipart_record_path(rel_path, &upload_id);
         let journaled = match to_record_bytes(&MultipartUploadRecord::new(rel_path, &upload_id)) {
             Ok(b) => self.put_if_absent(&record_key, Bytes::from(b)).await,
             Err(e) => Err(e),
         };
         if let Err(e) = journaled {
-            if let Err(abort) = mp.abort_multipart(location, &upload_id).await {
+            let abort = self.fenced_step(rel_path, mp.abort_multipart(location, &upload_id));
+            if let Err(abort) = abort.await {
                 warn!(path = rel_path, error = %abort, "cannot abort an unjournaled multipart upload");
             }
             return Err(e);
@@ -155,7 +185,8 @@ impl ObjectStoreClient {
                 Ok(())
             }
             Err(err) => {
-                match mp.abort_multipart(location, upload_id).await {
+                let abort = self.fenced_step(rel_path, mp.abort_multipart(location, upload_id));
+                match abort.await {
                     Ok(()) => self.forget_multipart_record(record_key).await,
                     Err(abort) => warn!(
                         path = rel_path,
@@ -174,22 +205,53 @@ impl ObjectStoreClient {
         location: &Path,
         parts: Vec<Bytes>,
     ) -> Result<()> {
-        let mut upload = self
-            .store
-            .put_multipart_opts(location, PutMultipartOptions::default())
-            .await
-            .map_err(|e| map_err(e, rel_path))?;
+        let mut upload = self.start_untracked(rel_path, location).await?;
         let window = self.multipart_config.window();
-        match multipart::put_untracked_parts(upload.as_mut(), parts, window).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let err = map_err(e, rel_path);
-                if let Err(abort) = MultipartUpload::abort(upload.as_mut()).await {
-                    warn!(path = rel_path, error = %abort, "cannot abort a failed multipart upload");
+        let result = async {
+            let mut in_flight = futures::stream::FuturesOrdered::new();
+            for part in parts {
+                let put: UploadPart = upload.put_part(PutPayload::from_bytes(part));
+                in_flight.push_back(self.fenced_step(rel_path, put));
+                if in_flight.len() >= window {
+                    if let Some(done) = in_flight.next().await {
+                        done?;
+                    }
                 }
-                Err(err)
+            }
+            while let Some(done) = in_flight.next().await {
+                done?;
+            }
+            self.fenced_step(rel_path, upload.complete()).await?;
+            Ok(())
+        }
+        .await;
+        self.finish_untracked(rel_path, upload.as_mut(), result)
+            .await
+    }
+
+    async fn start_untracked(
+        &self,
+        rel_path: &str,
+        location: &Path,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        let start = self
+            .store
+            .put_multipart_opts(location, PutMultipartOptions::default());
+        self.fenced_step(rel_path, start).await
+    }
+
+    async fn finish_untracked(
+        &self,
+        rel_path: &str,
+        upload: &mut dyn MultipartUpload,
+        result: Result<()>,
+    ) -> Result<()> {
+        if result.is_err() {
+            if let Err(abort) = self.fenced_step(rel_path, upload.abort()).await {
+                warn!(path = rel_path, error = %abort, "cannot abort a failed multipart upload");
             }
         }
+        result
     }
 
     /// Uploads a large immutable segment file in parts read directly from
@@ -249,10 +311,9 @@ impl ObjectStoreClient {
             Some(mp) => {
                 let mp = mp.as_ref();
                 let (upload_id, record_key) = self.start_tracked(mp, rel_path, &location).await?;
-                let window = self.multipart_config.window();
-                let result =
-                    put_tracked_file_parts(mp, &location, &upload_id, &parts, window, rel_path)
-                        .await;
+                let result = self
+                    .put_tracked_file_parts(mp, &location, &upload_id, &parts, rel_path)
+                    .await;
                 self.finish_tracked(mp, rel_path, &location, &upload_id, &record_key, result)
                     .await?;
             }
@@ -270,21 +331,12 @@ impl ObjectStoreClient {
         location: &Path,
         parts: &FileParts,
     ) -> Result<()> {
-        let mut upload = self
-            .store
-            .put_multipart_opts(location, PutMultipartOptions::default())
+        let mut upload = self.start_untracked(rel_path, location).await?;
+        let result = self
+            .put_untracked_file_parts(upload.as_mut(), parts, rel_path)
+            .await;
+        self.finish_untracked(rel_path, upload.as_mut(), result)
             .await
-            .map_err(|e| map_err(e, rel_path))?;
-        let window = self.multipart_config.window();
-        match put_untracked_file_parts(upload.as_mut(), parts, window, rel_path).await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                if let Err(abort) = MultipartUpload::abort(upload.as_mut()).await {
-                    warn!(path = rel_path, error = %abort, "cannot abort a failed multipart upload");
-                }
-                Err(err)
-            }
-        }
     }
 
     async fn forget_multipart_record(&self, record_key: &str) {
@@ -326,6 +378,8 @@ impl ObjectStoreClient {
     ///
     /// `unavailable` when this client has no low-level multipart API or the
     /// backend fails, `invalid_request` for a bad key in the record.
+    /// On a fenced client, also the permit's refusal, as for
+    /// [`ObjectStoreClient::put_if_absent`].
     pub async fn abort_multipart_upload(&self, upload: &PendingMultipartUpload) -> Result<()> {
         let Some(mp) = &self.multipart else {
             return Err(NormaError::new(
@@ -337,10 +391,8 @@ impl ObjectStoreClient {
             ));
         };
         let location = self.full_path(&upload.record.path)?;
-        match mp
-            .abort_multipart(&location, &upload.record.upload_id)
-            .await
-        {
+        let abort = mp.abort_multipart(&location, &upload.record.upload_id);
+        match self.fenced(&upload.record.path, abort).await? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(map_err(e, &upload.record.path)),
         }
@@ -374,65 +426,64 @@ impl FileParts {
     }
 }
 
-async fn put_tracked_file_parts(
-    mp: &dyn MultipartStore,
-    location: &Path,
-    upload_id: &object_store::MultipartId,
-    parts: &FileParts,
-    window: usize,
-    rel_path: &str,
-) -> Result<()> {
-    let window = window.max(1);
-    let mut read_stream = futures::stream::iter(0..parts.count())
-        .map(|idx| {
-            let parts = parts.clone();
-            async move { Ok::<_, NormaError>((idx, parts.read(idx).await?)) }
-        })
-        .buffered(window);
-    let mut in_flight = futures::stream::FuturesOrdered::new();
-    let mut ids = Vec::with_capacity(parts.count());
-    while let Some(item) = read_stream.next().await {
-        let (idx, bytes) = item?;
-        in_flight.push_back(async move {
-            mp.put_part(location, upload_id, idx, PutPayload::from_bytes(bytes))
-                .await
-                .map_err(|e| map_err(e, rel_path))
-        });
-        if in_flight.len() >= window {
-            if let Some(res) = in_flight.next().await {
-                ids.push(res?);
+impl ObjectStoreClient {
+    async fn put_tracked_file_parts(
+        &self,
+        mp: &dyn MultipartStore,
+        location: &Path,
+        upload_id: &object_store::MultipartId,
+        parts: &FileParts,
+        rel_path: &str,
+    ) -> Result<()> {
+        let window = self.multipart_config.window();
+        let mut read_stream = futures::stream::iter(0..parts.count())
+            .map(|idx| {
+                let parts = parts.clone();
+                async move { Ok::<_, NormaError>((idx, parts.read(idx).await?)) }
+            })
+            .buffered(window);
+        let mut in_flight = futures::stream::FuturesOrdered::new();
+        let mut ids = Vec::with_capacity(parts.count());
+        while let Some(item) = read_stream.next().await {
+            let (idx, bytes) = item?;
+            let put = mp.put_part(location, upload_id, idx, PutPayload::from_bytes(bytes));
+            in_flight.push_back(self.fenced_step(rel_path, put));
+            if in_flight.len() >= window {
+                if let Some(res) = in_flight.next().await {
+                    ids.push(res?);
+                }
             }
         }
+        while let Some(res) = in_flight.next().await {
+            ids.push(res?);
+        }
+        self.fenced_step(rel_path, mp.complete_multipart(location, upload_id, ids))
+            .await?;
+        Ok(())
     }
-    while let Some(res) = in_flight.next().await {
-        ids.push(res?);
-    }
-    mp.complete_multipart(location, upload_id, ids)
-        .await
-        .map_err(|e| map_err(e, rel_path))?;
-    Ok(())
-}
 
-async fn put_untracked_file_parts(
-    upload: &mut dyn MultipartUpload,
-    parts: &FileParts,
-    window: usize,
-    rel_path: &str,
-) -> Result<()> {
-    let window = window.max(1);
-    let mut in_flight = futures::stream::FuturesOrdered::new();
-    for idx in 0..parts.count() {
-        let bytes = parts.read(idx).await?;
-        in_flight.push_back(upload.put_part(PutPayload::from_bytes(bytes)));
-        while in_flight.len() >= window {
-            if let Some(done) = in_flight.next().await {
-                done.map_err(|e| map_err(e, rel_path))?;
+    async fn put_untracked_file_parts(
+        &self,
+        upload: &mut dyn MultipartUpload,
+        parts: &FileParts,
+        rel_path: &str,
+    ) -> Result<()> {
+        let window = self.multipart_config.window();
+        let mut in_flight = futures::stream::FuturesOrdered::new();
+        for idx in 0..parts.count() {
+            let bytes = parts.read(idx).await?;
+            let put = upload.put_part(PutPayload::from_bytes(bytes));
+            in_flight.push_back(self.fenced_step(rel_path, put));
+            while in_flight.len() >= window {
+                if let Some(done) = in_flight.next().await {
+                    done?;
+                }
             }
         }
+        while let Some(done) = in_flight.next().await {
+            done?;
+        }
+        self.fenced_step(rel_path, upload.complete()).await?;
+        Ok(())
     }
-    while let Some(done) = in_flight.next().await {
-        done.map_err(|e| map_err(e, rel_path))?;
-    }
-    upload.complete().await.map_err(|e| map_err(e, rel_path))?;
-    Ok(())
 }

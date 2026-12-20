@@ -23,6 +23,9 @@ pub const REQUEST_ID_HEADER: &str = "x-normadb-request-id";
 /// cardinality bounded whatever paths clients send).
 const UNMATCHED_ROUTE: &str = "unmatched";
 
+/// The route whose `DELETE` deletes a database after its fixed fence wait.
+const DATABASE_ROUTE: &str = "/v1/databases/{db}";
+
 /// Aborts the spawned handler task when the request future is dropped
 /// (client gone, timeout), so abandoned work does not keep running.
 struct AbortOnDrop(tokio::task::JoinHandle<Response>);
@@ -119,7 +122,7 @@ fn ensure_envelope(resp: Response, max_body: usize) -> Response {
 }
 
 /// The per-request middleware: runs the handler under the request timeout
-/// and panic isolation; makes every error response an envelope; adds
+/// (extended by the fence wait for a database `DELETE`) and panic isolation; makes every error response an envelope; adds
 /// `x-normadb-request-id` to every response, and `x-normadb-tx: 0` to
 /// responses that served no commit (health probes, errors before a database
 /// was resolved); records metrics; logs each request.
@@ -133,8 +136,9 @@ pub async fn response_headers(
     let uri = req.uri().clone();
     let route = req.extensions().get::<MatchedPath>().cloned();
     let started = Instant::now();
-    let timeout = (st.config.request_timeout_secs > 0)
-        .then(|| Duration::from_secs(st.config.request_timeout_secs));
+    let deletes_database = method == axum::http::Method::DELETE
+        && route.as_ref().is_some_and(|r| r.as_str() == DATABASE_ROUTE);
+    let timeout = st.config.request_timeout(deletes_database);
     let resp = {
         let _in_flight = st.metrics.track_in_flight();
         run_guarded(req, next, timeout).await

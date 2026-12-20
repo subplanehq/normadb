@@ -95,8 +95,13 @@ impl NormadApp {
         let app = Self { state };
         for (name, db) in &dbs {
             config::validate_db_name(name).map_err(|e| anyhow::anyhow!(e))?;
-            let store = state::open_store(db, app.state.cache(), app.state.manifest_cache())
-                .map_err(|e| anyhow::anyhow!("database {name:?}: {e}"))?;
+            let store = state::open_store(
+                db,
+                app.state.cache(),
+                app.state.manifest_cache(),
+                app.state.write_permits(),
+            )
+            .map_err(|e| anyhow::anyhow!("database {name:?}: {e}"))?;
             app.register_with(name, Some(db.storage.clone()), store, Some(db.clone()))
                 .await?;
         }
@@ -123,7 +128,7 @@ impl NormadApp {
             self.register_with(
                 &name,
                 Some(storage.clone()),
-                self.state.shared_store(client),
+                self.state.fenced_store(&storage, client),
                 Some(DatabaseConfig::new(storage)),
             )
             .await?;

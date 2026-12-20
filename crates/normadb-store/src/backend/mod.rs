@@ -31,6 +31,15 @@
 //! the process environment unless asked to, so parallel tests need no
 //! `std::env::set_var`.
 //!
+//! # Write fencing
+//!
+//! A client fenced by a [`WritePermit`] ([`WritePermits::fence`]) issues
+//! every mutating call (create-if-absent, overwrite, delete, durability
+//! syncs, each multipart step, the local link or rename) only while the
+//! node holds a valid permit for the location, and abandons it when it has
+//! not completed within the write bound. See [`WritePermit`] for the
+//! protocol a deletion relies on.
+//!
 //! # Multipart upload of segment files
 //!
 //! [`ObjectStoreClient::put_immutable_large`] uploads one large segment file
@@ -43,6 +52,7 @@
 
 mod client;
 mod config;
+mod permit;
 mod retry;
 mod uploads;
 mod verify;
@@ -54,7 +64,14 @@ pub use client::{ObjectMeta, ObjectStoreClient};
 pub use config::S3Config;
 pub use object_store::aws::S3ConditionalPut;
 pub use object_store::{BackoffConfig, RetryConfig};
+pub(crate) use permit::within;
+pub use permit::{
+    is_write_refused, FenceTiming, WritePermit, WritePermits, FENCE_SLACK, WRITE_PERMIT_RULE,
+};
 pub(crate) use retry::map_err;
-pub use retry::{default_retry_config, is_missing_object, MISSING_OBJECT_RULE};
+pub use retry::{
+    default_retry_config, default_write_bound, is_missing_object, MISSING_OBJECT_RULE,
+    STORE_REQUEST_TIMEOUT,
+};
 pub(crate) use verify::read_local_file;
 pub use verify::verify_bytes;
