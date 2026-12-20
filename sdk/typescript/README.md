@@ -4,6 +4,10 @@ Typed client for the NormaDB `/v1` HTTP API: query, lookup, text, traverse,
 scan, changes, replay, interactive writes, NDJSON batches, drafts, sync,
 reviews, pins and admin endpoints.
 
+Server compatibility: this SDK supports `normad` servers of its own NormaDB
+release and later; older servers are not supported, since their responses
+lack fields the SDK requires (such as `created_tx` on traverse entries).
+
 - **No runtime dependencies.** It uses only `fetch`, `Headers`,
   `AbortController`, `URL`, `TextEncoder` and `crypto.randomUUID`, so it runs
   on Node 20+, Bun, Deno, Workers and browsers.

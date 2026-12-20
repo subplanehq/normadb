@@ -4,6 +4,10 @@ Typed client for the NormaDB `normad` HTTP API `/v1`. It uses the same nouns,
 verbs and `snake_case` wire names as the HTTP API and the TypeScript and Rust
 SDKs.
 
+Server compatibility: this SDK supports `normad` servers of its own NormaDB
+release and later; older servers are not supported, since their responses
+lack fields the SDK requires (such as `created_tx` on traverse entries).
+
 - Python 3.10+, fully annotated (`py.typed`). The blocking `NormaClient` has
   no runtime dependency (stdlib `urllib`). Optional extras:
   `normadb[async]` (httpx, for `AsyncNormaClient`), `normadb[arrow]`

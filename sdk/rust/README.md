@@ -9,6 +9,10 @@ before any request: UTF-8 spans (K4), correction notes (K13), edge ends
 Client-side dependencies only (`reqwest` with rustls, `serde`, `serde_json`,
 `tokio` timers, `url`, `uuid`). Rust 1.88+.
 
+Server compatibility: this SDK supports `normad` servers of its own NormaDB
+release and later; older servers are not supported, since their responses
+lack fields the SDK requires (such as `created_tx` on traverse entries).
+
 ```toml
 [dependencies]
 normadb-client = { path = "sdk/rust" }
@@ -76,6 +80,14 @@ context, with only the core reads (`query`, `query_vector`, `get`, `lookup`,
 `replay`). Writes and admin calls exist only on `Database`, so a view cannot
 write by type. Fields left unset keep the parent's value; the `clear_*`
 methods widen a field back to unbounded.
+
+`scan`, `scan_edges` and `scan_mentions` are the one `POST /scan` with
+`target` `versions`, `edges` and `mentions`. Rust keeps three pagers so that
+each yields its own typed row (`ScanRow`, `ScanEdgeRow`, `ScanMentionRow`)
+with no union to match on; the method sets `target`, overriding any on the
+`ScanRequest`. Python's `scan(target=...)` yields the union `ScanRow |
+ScanEdgeRow | ScanMentionRow`, and TypeScript's `scan({ target })` narrows
+its row type by overloads; the requests, checks and pages are the same.
 
 ```rust,no_run
 use normadb_client::*;
