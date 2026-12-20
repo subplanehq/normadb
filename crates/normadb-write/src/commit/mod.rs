@@ -19,6 +19,7 @@ mod equivalence;
 mod group;
 mod idempotency;
 mod layout;
+mod locate;
 mod overlay;
 mod patches;
 mod reviews;
@@ -46,6 +47,7 @@ pub use crate::commit::idempotency::{
     is_idempotency_key, request_digest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,
     REQUEST_DIGESTS_SUMMARY_KEY,
 };
+pub use crate::commit::locate::{BatchLocator, Located};
 pub use crate::commit::overlay::{
     evaluate_overlay, evaluate_overlay_on, EvaluatedOverlay, OverlayBase,
 };

@@ -253,9 +253,15 @@ impl Committer {
                 )));
             }
             if item_info(&*pre, r.target_type, r.target_id).is_none() {
-                return Err(NormaError::new(
+                let message = format!("{} {} does not exist", tt_name(r.target_type), r.target_id);
+                let target = serde_json::json!({
+                    "table": "reviews", "row": review_ids.len(),
+                    "type": tt_name(r.target_type), "id": r.target_id,
+                });
+                return Err(NormaError::with_details(
                     ErrorCode::NotFound,
-                    format!("{} {} does not exist", tt_name(r.target_type), r.target_id),
+                    message.clone(),
+                    vec![ErrorDetail::new(message).with_target(target)],
                 ));
             }
             let id = ReviewId::new(next_review)

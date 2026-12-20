@@ -25,6 +25,7 @@ use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::committer::{add_stats, MainSegment};
 use crate::commit::conflict::check_conflicts;
 use crate::commit::context::{load_older_texts, policy_of, Adjacency, AdjacencySpec, IdCursor};
+use crate::commit::locate::name_new_targets;
 use crate::commit::patches::{affected_segments, compute_patches};
 use crate::commit::triggers::{run_triggers, TriggerOutput};
 use crate::commit::validate::{validate, ValidationInput, ValidationMode};
@@ -475,7 +476,8 @@ pub async fn evaluate_overlay_on(
             run_triggers: true,
         },
     )
-    .await?;
+    .await
+    .map_err(|e| name_new_targets(e, &req.assigned))?;
     let mut lexical_stats = head.lexical_stats.clone();
     add_stats(&mut lexical_stats, &ev.lexical);
     let mut patches = BTreeMap::new();

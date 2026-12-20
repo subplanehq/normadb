@@ -6,6 +6,7 @@ use normadb_types::{BatchId, EdgeId, Identity, NodeId, NormaError, Result};
 
 use super::diff::VersionRes;
 use super::edges::edge_index;
+use super::origins::{Origin, RowOrigins};
 use super::types::{
     sync_batch_id, MatchBy, SyncCounts, SyncMode, SyncPlan, SyncRequest, SyncScopeFilter,
 };
@@ -62,9 +63,11 @@ pub fn plan_sync_as(
         present: BTreeMap::new(),
         refs: BTreeMap::new(),
         matched: BTreeSet::new(),
+        origins: RowOrigins::default(),
     };
-    for item in &req.items {
-        p.item(item)?;
+    for (i, item) in req.items.iter().enumerate() {
+        p.item(item).map_err(|e| Origin::Item(i).name(e))?;
+        p.origins.close(Origin::Item(i), &p.batch);
     }
     let reconcile = req.mode == SyncMode::ScopedReconcile;
     let scope = match (&req.scope_filter, reconcile) {
@@ -84,6 +87,7 @@ pub fn plan_sync_as(
     if reconcile {
         p.reconcile_versions(&scope);
         p.reconcile_edges(&scope, &index);
+        p.origins.close(Origin::MissingPolicy, &p.batch);
     }
     let is_empty = InputTable::ALL
         .into_iter()
@@ -92,23 +96,25 @@ pub fn plan_sync_as(
         batch: p.batch,
         counts: p.counts,
         is_empty,
+        origins: p.origins,
     })
 }
 
 fn check_request(req: &SyncRequest) -> Result<()> {
     if req.mode == SyncMode::ScopedReconcile {
-        let f = req
-            .scope_filter
-            .as_ref()
-            .ok_or_else(|| NormaError::invalid_request("scoped_reconcile needs a scope_filter"))?;
+        let f = req.scope_filter.as_ref().ok_or_else(|| {
+            NormaError::invalid_request("scoped_reconcile needs a scope_filter")
+                .with_param("scope_filter")
+        })?;
         if f.uri_prefix.as_deref().is_none_or(str::is_empty) && !f.allow_full_scan {
             return Err(NormaError::invalid_request(
                 "scope_filter.uri_prefix must not be empty unless allow_full_scan is true",
-            ));
+            )
+            .with_param("scope_filter.uri_prefix"));
         }
     }
     let mut keys: BTreeSet<(&str, &str)> = BTreeSet::new();
-    for item in &req.items {
+    for (i, item) in req.items.iter().enumerate() {
         if item.state.is_none() {
             continue;
         }
@@ -116,19 +122,22 @@ fn check_request(req: &SyncRequest) -> Result<()> {
             return Err(NormaError::invalid_request(format!(
                 "item {:?} variant {:?} appears twice",
                 item.uri, item.variant
-            )));
+            ))
+            .with_param(format!("items[{i}]")));
         }
         let Some(source) = &item.source else {
             return Err(NormaError::invalid_request(format!(
                 "item {:?} syncs a version without a source",
                 item.uri
-            )));
+            ))
+            .with_param(format!("items[{i}].source")));
         };
         if req.match_by == MatchBy::SourceSha256 && source.sha256.is_none() {
             return Err(NormaError::invalid_request(format!(
                 "item {:?} has no source.sha256, which match_by = \"source_sha256\" needs",
                 item.uri
-            )));
+            ))
+            .with_param(format!("items[{i}].source.sha256")));
         }
     }
     Ok(())
@@ -186,4 +195,5 @@ pub(super) struct Planner<'a> {
     pub(super) present: BTreeMap<NodeId, BTreeSet<String>>,
     pub(super) refs: BTreeMap<String, VersionRes>,
     pub(super) matched: BTreeSet<EdgeId>,
+    pub(super) origins: RowOrigins,
 }

@@ -19,6 +19,7 @@ use crate::commit::committer::{check_pinned_head, estimate_ids};
 use crate::commit::conflict::touch_set_of;
 use crate::commit::context::{load_older_texts, marks_above, max_next, Adjacency};
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
+use crate::commit::locate::name_new_targets;
 use crate::commit::triggers::run_triggers;
 use crate::commit::validate::{validate, ValidationInput, ValidationMode};
 
@@ -385,38 +386,6 @@ impl Group<'_> {
     }
 }
 
-/// Adds the request `ref` (a node's `uri`) to every violation target that
-/// is an item of the rejected request: its assigned ID is never committed,
-/// so only the name the client gave it identifies it.
-fn name_new_targets(mut e: NormaError, assigned: &AssignedIds) -> NormaError {
-    let mut names: BTreeMap<(&str, u64), (&str, &str)> = BTreeMap::new();
-    for (uri, id) in &assigned.nodes {
-        names.insert(("node", u64::from(id.get())), ("uri", uri));
-    }
-    for (r, id) in &assigned.versions {
-        names.insert(("version", id.get()), ("ref", r));
-    }
-    for (r, id) in &assigned.edges {
-        names.insert(("edge", id.get()), ("ref", r));
-    }
-    for (r, id) in &assigned.mentions {
-        names.insert(("mention", id.get()), ("ref", r));
-    }
-    for d in e.details_mut() {
-        let Some(Value::Object(t)) = d.target.as_mut() else {
-            continue;
-        };
-        let key = t
-            .get("type")
-            .and_then(Value::as_str)
-            .zip(t.get("id").and_then(Value::as_u64));
-        if let Some((k, v)) = key.and_then(|key| names.get(&key)) {
-            t.insert((*k).to_owned(), Value::String((*v).to_owned()));
-        }
-    }
-    e
-}
-
 pub(super) fn group_kind(admitted: &[Admitted]) -> CommitKind {
     let first = admitted.first().map_or(CommitKind::Ingest, |a| a.kind);
     if admitted.iter().all(|a| a.kind == first) {
@@ -489,48 +458,4 @@ pub(super) fn entry_of(
             sha256: p.sha256,
         }),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use normadb_types::{EdgeId, NodeId};
-
-    #[test]
-    fn violations_of_new_items_name_their_request_ref() {
-        let mut assigned = AssignedIds::default();
-        assigned
-            .versions
-            .insert("v1".to_owned(), VersionId::new(7).unwrap());
-        assigned
-            .edges
-            .insert("e1".to_owned(), EdgeId::new(3).unwrap());
-        assigned
-            .nodes
-            .insert("/s/1".to_owned(), NodeId::new(4).unwrap());
-        let e = NormaError::invariant("K5", "bad")
-            .push_detail(
-                ErrorDetail::rule("K9", "x").with_target(json!({"type": "version", "id": 7})),
-            )
-            .push_detail(
-                ErrorDetail::rule("K13", "y").with_target(json!({"type": "version", "id": 2})),
-            )
-            .push_detail(ErrorDetail::rule("K1", "z").with_target(json!({"type": "node", "id": 4})))
-            .push_detail(
-                ErrorDetail::rule("K14", "w").with_target(json!({"type": "edge", "id": 3})),
-            );
-        let named = name_new_targets(e, &assigned);
-        let targets: Vec<Option<&Value>> =
-            named.details().iter().map(|d| d.target.as_ref()).collect();
-        assert_eq!(
-            targets,
-            [
-                None,
-                Some(&json!({"type": "version", "id": 7, "ref": "v1"})),
-                Some(&json!({"type": "version", "id": 2})),
-                Some(&json!({"type": "node", "id": 4, "uri": "/s/1"})),
-                Some(&json!({"type": "edge", "id": 3, "ref": "e1"})),
-            ]
-        );
-    }
 }

@@ -6,6 +6,7 @@ use normadb_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::origins::{RowOrigins, SyncLocator};
 use crate::commit::group::StateHash;
 use crate::commit::idempotency::{is_idempotency_key, value_digest, MAX_IDEMPOTENCY_KEY_BYTES};
 
@@ -329,6 +330,17 @@ pub struct SyncPlan {
     pub counts: SyncCounts,
     /// Whether the batch holds no row (nothing to commit).
     pub is_empty: bool,
+    /// The part of the request each row of `batch` comes from.
+    #[serde(skip)]
+    pub(crate) origins: RowOrigins,
+}
+
+impl SyncPlan {
+    /// Points the errors of committing `batch` at the request field at
+    /// fault.
+    pub(crate) fn locator(&self) -> SyncLocator {
+        SyncLocator::new(&self.batch, &self.origins)
+    }
 }
 
 /// The state hashes of a sync outcome, one per version or edge whose state

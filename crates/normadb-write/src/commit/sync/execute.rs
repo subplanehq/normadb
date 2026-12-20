@@ -84,12 +84,13 @@ pub async fn execute_sync_wal(
         }
         let pinned = req.expected_head_tx.unwrap_or(head.manifest.tx);
         drop(head);
+        let locator = plan.locator();
         let mut op = GroupOp::new(plan.batch, identity.clone()).with_expected_head_tx(pinned);
         op.request_digest = digest;
         match Box::pin(group.submit(op)).await {
             Ok(o) => return Ok(SyncOutcome::committed(o, plan.counts)),
             Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
-            Err(e) => return Err(e),
+            Err(e) => return Err(locator.locate(e)),
         }
     }
     Err(last.unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "sync attempts exhausted")))
