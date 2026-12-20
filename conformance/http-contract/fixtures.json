@@ -61,6 +61,26 @@
       "segment_ids": ["zz"],
       "status": 400,
       "code": "invalid_request"
+    },
+    {
+      "name": "k13_state_patch_without_correction",
+      "operation": "update_version_state",
+      "database": "http-contract",
+      "valid_to": "2030-01-01",
+      "status": 422,
+      "code": "invariant_violation",
+      "rule": "K13",
+      "param": "correction"
+    },
+    {
+      "name": "k13_mutate_state_change_without_correction",
+      "operation": "mutate_state_change",
+      "database": "http-contract",
+      "valid_to": "2030-01-01",
+      "status": 422,
+      "code": "invariant_violation",
+      "rule": "K13",
+      "param": "state_changes[0].correction"
     }
   ]
 }

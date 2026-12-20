@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import _support
-from normadb import ChangeSet, InvalidRequestError, NormaError, NotFoundError, PassageSpec
+from normadb import ChangeSet, InvalidRequestError, InvariantViolationError, NormaError, NotFoundError, PassageSpec
 from test_live_e2e import NORMAD, NormadServer
 
 REPO = Path(__file__).resolve().parents[3]
@@ -36,18 +36,15 @@ class HttpContractTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.stop()
 
-    def _expect_error(
-        self,
-        expected_status: int,
-        expected_code: str,
-        expected_type: type[NormaError],
-        call: Callable[[], Any],
-    ) -> None:
-        with self.assertRaises(NormaError) as ctx:
+    def _expect_error(self, case: dict[str, Any], expected_type: type[NormaError], call: Callable[[], Any]) -> None:
+        with self.assertRaises(NormaError, msg=case["name"]) as ctx:
             call()
         error = ctx.exception
-        self.assertIsInstance(error, expected_type)
-        self.assertEqual((error.status, error.code), (expected_status, expected_code))
+        self.assertIsInstance(error, expected_type, case["name"])
+        self.assertEqual((error.status, error.code), (case["status"], case["code"]), case["name"])
+        for field in ("rule", "param"):
+            if field in case:
+                self.assertEqual(getattr(error, field), case[field], f"{case['name']}: {field}")
         self.assertIsNotNone(error.request_id)
 
     def test_http_contract_fixture(self) -> None:
@@ -168,32 +165,23 @@ class HttpContractTests(unittest.TestCase):
             target = admin.database(case["database"])
             operation = case["operation"]
             if operation == "query":
-                self._expect_error(
-                    case["status"],
-                    case["code"],
-                    NotFoundError,
-                    lambda target=target: target.at(as_of=as_of, lifecycle=lifecycle).query(qtext),
-                )
+                self._expect_error(case, NotFoundError,
+                                   lambda t=target: t.at(as_of=as_of, lifecycle=lifecycle).query(qtext))
             elif operation == "lookup":
-                self._expect_error(
-                    case["status"],
-                    case["code"],
-                    NotFoundError,
-                    lambda target=target: target.lookup([node["uri"]], as_of=as_of, lifecycle=lifecycle),
-                )
+                self._expect_error(case, NotFoundError,
+                                   lambda t=target: t.lookup([node["uri"]], as_of=as_of, lifecycle=lifecycle))
             elif operation == "compact":
-                segment_ids = list(case["segment_ids"])
-                self._expect_error(
-                    case["status"],
-                    case["code"],
-                    InvalidRequestError,
-                    lambda target=target, segment_ids=segment_ids: target.admin.compact(
-                        all=False, segment_ids=segment_ids
-                    ),
-                )
+                self._expect_error(case, InvalidRequestError,
+                                   lambda t=target, c=case: t.admin.compact(all=False, segment_ids=list(c["segment_ids"])))
+            elif operation == "update_version_state":
+                self._expect_error(case, InvariantViolationError,
+                                   lambda t=target, c=case: t.update_version_state(version_id, valid_to=c["valid_to"]))
+            elif operation == "mutate_state_change":
+                change = ChangeSet(producer=fixture["producer"])
+                change.state_change(("version", version_id), valid_to=case["valid_to"])
+                self._expect_error(case, InvariantViolationError, lambda t=target, c=change: t.mutate(c))
             else:
                 self.fail(f"unknown error operation {operation!r}")
-
 
 if __name__ == "__main__":
     unittest.main()

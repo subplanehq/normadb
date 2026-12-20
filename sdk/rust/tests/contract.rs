@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use normadb_client::{
     byte_len, ChangeSet, CompactRequest, CreateDatabaseRequest, Database, ErrorKind, InlinePassage,
-    InputState, Lifecycle, NormaClient, NormaError, Source, Span, VersionId,
+    InputState, InputStateChange, Lifecycle, NormaClient, NormaError, Source, Span, StatePatchSet,
+    TargetId, VersionId,
 };
 use serde::Deserialize;
 
@@ -182,12 +183,24 @@ struct QueryCase {
 
 #[derive(Deserialize)]
 struct ErrorCase {
+    name: String,
     operation: String,
     database: String,
     status: u16,
     code: String,
+    #[serde(default, deserialize_with = "present")]
+    rule: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    param: Option<Option<String>>,
     #[serde(default)]
     segment_ids: Vec<String>,
+    #[serde(default)]
+    valid_to: String,
+}
+
+/// A member that may be absent (`None`), `null` (`Some(None)`) or a value.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 struct SeedOutcome {
@@ -196,13 +209,23 @@ struct SeedOutcome {
     state_hash: String,
 }
 
-fn expect_api<T: std::fmt::Debug>(result: Result<T, NormaError>, status: u16, code: &str) {
+fn expect_api<T: std::fmt::Debug>(result: Result<T, NormaError>, case: &ErrorCase) {
+    let name = &case.name;
     match result {
         Err(e) if e.kind() == ErrorKind::Api => {
-            assert_eq!(e.status(), Some(status), "{e}");
-            assert_eq!(e.code(), code, "{e}");
+            assert_eq!(e.status(), Some(case.status), "{name}: {e}");
+            assert_eq!(e.code(), case.code, "{name}: {e}");
+            if let Some(rule) = &case.rule {
+                assert_eq!(e.rule(), rule.as_deref(), "{name}: rule of {e}");
+            }
+            if let Some(param) = &case.param {
+                assert_eq!(e.param(), param.as_deref(), "{name}: param of {e}");
+            }
         }
-        other => panic!("expected HTTP {status} {code}, got {other:?}"),
+        other => panic!(
+            "{name}: expected HTTP {} {}, got {other:?}",
+            case.status, case.code
+        ),
     }
 }
 
@@ -361,7 +384,7 @@ async fn check_reads(fx: &Fixture, seed: &SeedOutcome) {
     assert_eq!(replay.pack.result_sha256, pack.result_sha256);
 }
 
-async fn check_errors(s: &Normad, fx: &Fixture) {
+async fn check_errors(s: &Normad, fx: &Fixture, seed: &SeedOutcome) {
     let admin = s.admin();
     for case in &fx.errors {
         let db = admin.database(case.database.as_str());
@@ -372,7 +395,7 @@ async fn check_errors(s: &Normad, fx: &Fixture) {
                     .as_of(fx.as_of.clone())
                     .lifecycle(fx.lifecycle.clone());
                 let res = view.query(fx.query.text.clone()).await;
-                expect_api(res, case.status, case.code.as_str());
+                expect_api(res, case);
             }
             "lookup" => {
                 let view = db
@@ -380,7 +403,7 @@ async fn check_errors(s: &Normad, fx: &Fixture) {
                     .as_of(fx.as_of.clone())
                     .lifecycle(fx.lifecycle.clone());
                 let res = view.lookup([fx.seed.node.uri.as_str()]).await;
-                expect_api(res, case.status, case.code.as_str());
+                expect_api(res, case);
             }
             "compact" => {
                 let compact = CompactRequest {
@@ -388,7 +411,26 @@ async fn check_errors(s: &Normad, fx: &Fixture) {
                     segment_ids: case.segment_ids.clone(),
                 };
                 let res = db.admin().compact(&compact).await;
-                expect_api(res, case.status, case.code.as_str());
+                expect_api(res, case);
+            }
+            "update_version_state" => {
+                let res = db
+                    .update_version_state(seed.version_id)
+                    .valid_to(case.valid_to.clone())
+                    .await;
+                expect_api(res, case);
+            }
+            "mutate_state_change" => {
+                let mut cs = ChangeSet::new(fx.producer.clone());
+                cs.state_change(InputStateChange::new(
+                    TargetId::version(seed.version_id),
+                    StatePatchSet {
+                        valid_to: case.valid_to.clone().into(),
+                        ..StatePatchSet::default()
+                    },
+                ))
+                .unwrap();
+                expect_api(db.mutate(&cs).await, case);
             }
             other => panic!("unknown error operation {other}"),
         }
@@ -410,5 +452,5 @@ async fn http_contract_fixture() {
     let fixture: Fixture = serde_json::from_str(&raw).expect("parse contract fixture");
     let seed = create_and_mutate(&s, &fixture).await;
     check_reads(&fixture, &seed).await;
-    check_errors(&s, &fixture).await;
+    check_errors(&s, &fixture, &seed).await;
 }
