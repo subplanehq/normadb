@@ -1661,7 +1661,7 @@ async fn draft_endpoints() {
     let db = m.client().database("d");
     let payload = MutateRequest::new().node(InputNode::new("/s", "k", "us"));
     let created = db
-        .create_draft(&CreateDraftRequest::new(payload.clone()).draft_id("dr 1"))
+        .create_draft(&CreateDraftRequest::new(payload.clone()))
         .await
         .unwrap();
     assert_eq!(created.draft_rev, 1);
@@ -1688,7 +1688,7 @@ async fn draft_endpoints() {
     let seen = m.seen();
     assert_eq!(
         body_of(&seen[0]),
-        json!({"draft_id": "dr 1", "payload": {"nodes": [{"uri": "/s", "kind": "k", "scope": "us"}]}})
+        json!({"payload": {"nodes": [{"uri": "/s", "kind": "k", "scope": "us"}]}})
     );
     assert_eq!(seen[3].method, "PUT");
     assert_eq!(body_of(&seen[3])["expect_rev"], json!(2));

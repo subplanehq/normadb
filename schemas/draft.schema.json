@@ -62,14 +62,8 @@
     },
     "create": {
       "type": "object",
-      "description": "Body of POST /v1/db/{db}/drafts.",
+      "description": "Body of POST /v1/db/{db}/drafts. The server assigns the draft_id, a new ULID; a caller cannot choose one, so creating a draft never reveals whether a draft the caller cannot see exists.",
       "properties": {
-        "draft_id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "description": "Defaults to a new ULID."
-        },
         "acl": {
           "$ref": "#/$defs/acl"
         },

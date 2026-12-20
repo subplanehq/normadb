@@ -679,10 +679,9 @@ class Database:
         self,
         payload: Mapping[str, Any],
         *,
-        draft_id: Optional[str] = None,
         acl: Optional[Mapping[str, Any]] = None,
     ) -> DraftCreated:
-        body = _compact({"draft_id": draft_id, "acl": dict(acl) if acl is not None else None})
+        body = _compact({"acl": dict(acl) if acl is not None else None})
         body["payload"] = _write_payload(payload, "create_draft")
         r = self._request("POST", "drafts", json_body=body)
         return DraftCreated.from_dict(r.data if isinstance(r.data, dict) else {})

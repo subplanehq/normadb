@@ -783,8 +783,8 @@ describe("drafts", () => {
     );
     srv.on("POST /v1/db/ny-law/drafts/d1/submit", { body: outcomeJson(`, "draft_id": "d1", "draft_deleted": true`) });
 
-    const created = await db.createDraft({ draft_id: "d1", acl: { allow: ["internal"] }, payload });
-    assert.deepEqual(JSON.parse(srv.last().body), { draft_id: "d1", acl: { allow: ["internal"] }, payload });
+    const created = await db.createDraft({ acl: { allow: ["internal"] }, payload });
+    assert.deepEqual(JSON.parse(srv.last().body), { acl: { allow: ["internal"] }, payload });
     assert.equal(created.updated_at, 1733961600000001n);
     assert.equal(created.draft_rev, 1);
     const list = await db.listDrafts();
@@ -896,7 +896,7 @@ describe("compact vectors", () => {
     assert.deepEqual(sent.passages[0].vectors, { default: enc, other: enc });
     assert.deepEqual(sent.vectors, [{ version: 42, seq: 0, space: "late", vector: enc }]);
     assert.deepEqual(req.versions?.[0]?.passages?.[0]?.vectors?.["default"], vec);
-    await db.createDraft({ draft_id: "d1", payload: req });
+    await db.createDraft({ payload: req });
     assert.equal(JSON.parse(srv.last().body).payload.versions[0].passages[0].vectors.default, enc);
     const sync: SyncRequest = {
       items: [{ uri: "/x", kind: "k", scope: "", passages: [{ seq: 0, byte_start: 0, byte_len: 1, vectors: { default: vec } }] }],

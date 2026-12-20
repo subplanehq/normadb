@@ -292,8 +292,8 @@ class Drafts(ServerTestCase):
         )
         self.server.route("POST", "/v1/db/ny-law/drafts/d1/submit", outcome(draft_id="d1", draft_deleted=True))
 
-        created = self.db.create_draft(payload, draft_id="d1", acl={"labels": ["internal"]})
-        self.assertEqual(self.last().json, {"draft_id": "d1", "acl": {"labels": ["internal"]}, "payload": payload})
+        created = self.db.create_draft(payload, acl={"labels": ["internal"]})
+        self.assertEqual(self.last().json, {"acl": {"labels": ["internal"]}, "payload": payload})
         self.assertEqual((created.draft_id, created.draft_rev, created.updated_at), ("d1", 1, BIG_ID))
         self.assertEqual([d.draft_id for d in self.db.list_drafts()], ["d1"])
         got = self.db.get_draft("d1")
@@ -433,7 +433,7 @@ class CompactVectors(ServerTestCase):
         self.assertEqual(sent["versions"][0]["passages"], [{"vectors": {"default": enc}}, {}])
         self.assertEqual(sent["passages"][0]["vectors"], {"default": enc, "other": enc})
         self.assertEqual(sent["vectors"], [{"version": BIG_ID, "seq": 0, "space": "late", "vector": enc}])
-        self.db.create_draft(mutate, draft_id="d1")
+        self.db.create_draft(mutate)
         self.assertEqual(self.last().json["payload"]["versions"][0]["passages"][0]["vectors"]["default"], enc)
         sync = {"items": [{"uri": "/x", "kind": "k", "passages": [{"seq": 0, "byte_start": 0, "byte_len": 1,
                                                                  "vectors": {"default": self.VEC}}]}]}
