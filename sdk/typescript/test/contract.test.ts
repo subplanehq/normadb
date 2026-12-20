@@ -8,13 +8,12 @@ import { fileURLToPath } from "node:url";
 
 import { after, before, describe, test as harnessTest } from "./harness.ts";
 import {
-  NormaApiError,
+  ChangeSet,
   NormaClient,
-  utf8ByteLength,
+  NormaError,
+  utf8_byte_length,
   type Lifecycle,
-  type MutateRequest,
   type NormaErrorCode,
-  type QueryRequest,
 } from "../src/index.ts";
 
 interface SeedNode {
@@ -158,7 +157,7 @@ class NormadServer {
   }
 
   client(): NormaClient {
-    return new NormaClient({ baseUrl: this.url, token: TOKEN, timeoutMs: 60_000 });
+    return new NormaClient({ base_url: this.url, token: TOKEN, timeout_ms: 60_000 });
   }
 
   async stop(): Promise<void> {
@@ -182,7 +181,7 @@ async function expectApiError(
   try {
     await p;
   } catch (e) {
-    assert.ok(e instanceof NormaApiError, `${label}: expected NormaApiError, got ${String(e)}`);
+    assert.ok(e instanceof NormaError, `${label}: expected NormaError, got ${String(e)}`);
     assert.equal(e.status, status, `${label}: status`);
     assert.equal(e.code, code, `${label}: code`);
     return;
@@ -197,7 +196,7 @@ async function runContract(): Promise<void> {
   assert.equal(fixture.contract, "http-v1");
   const packToml = readFileSync(join(REPO, fixture.pack_path), "utf8");
   const admin = server.client();
-  const created = await admin.createDatabase({
+  const created = await admin.create_database({
     name: fixture.database,
     pack_toml: packToml,
     start_committer: true,
@@ -207,73 +206,57 @@ async function runContract(): Promise<void> {
   assert.equal(createdPack?.id, fixture.pack_id);
   const db = admin.database(fixture.database);
 
-  const headBefore = await db.head();
-  assert.ok(headBefore.tx >= 1n);
-  assert.equal(headBefore.pack?.id, fixture.pack_id);
+  const txBefore = (await db.snapshot()).context.tx!;
+  assert.ok(BigInt(txBefore) >= 1n);
+  assert.equal((await db.admin.info()).pack.id, fixture.pack_id);
 
   const seed = fixture.seed;
   const node = seed.node;
   const version = seed.version;
   const passage = seed.passage;
   const source = version.source;
-  const mutation: MutateRequest = {
-    producer: fixture.producer,
-    nodes: [{ uri: node.uri, kind: node.kind, scope: node.scope }],
-    versions: [
-      {
-        ref: version.ref,
-        node: node.uri,
-        variant: version.variant,
-        title: version.title,
-        text: version.text,
-        source: { uri: source.uri, producer: source.producer },
-        state: {
-          tier: version.tier,
-          valid_from: version.valid_from,
-          asserted_at: version.asserted_at,
-        },
-        passages: [
-          {
-            seq: passage.seq,
-            byte_start: passage.byte_start,
-            byte_len: passage.byte_len,
-          },
-        ],
-      },
-    ],
-  };
-  const first = await db.mutate(mutation, { idempotencyKey: seed.idempotency_key });
+  const changes = new ChangeSet({ producer: fixture.producer });
+  changes.node(node.uri, { kind: node.kind, scope: node.scope });
+  const ref = changes.version(node.uri, {
+    ref: version.ref,
+    variant: version.variant,
+    title: version.title,
+    text: version.text,
+    source: { uri: source.uri, producer: source.producer },
+    tier: version.tier,
+    valid_from: version.valid_from,
+    asserted_at: version.asserted_at,
+    passages: [{ byte_start: passage.byte_start, byte_len: passage.byte_len }],
+  });
+  assert.equal(passage.seq, 0);
+  const first = await db.mutate(changes, { idempotency_key: seed.idempotency_key });
   assert.equal(first.idempotent_replay, false);
-  assert.ok(first.tx > headBefore.tx);
-  const versionId = first.assigned.versions[version.ref]!;
-  assert.equal(typeof versionId, "bigint");
-  const stateHash = first.state_hashes.versions[String(versionId)]!;
-  assert.ok(stateHash);
+  assert.ok(first.tx > BigInt(txBefore));
+  const handle = first.version(ref);
+  assert.equal(typeof handle.id, "bigint");
+  assert.ok(handle.state_hash);
+  const versionId = handle.id;
+  const stateHash = handle.state_hash;
 
-  const headAfter = await db.head();
-  assert.ok(headAfter.tx >= first.tx);
-  assert.ok(headAfter.tx > headBefore.tx);
-  const again = await db.mutate(mutation, { idempotencyKey: seed.idempotency_key });
+  const txAfter = (await db.snapshot()).context.tx!;
+  assert.ok(BigInt(txAfter) >= first.tx);
+  const again = await db.mutate(changes, { idempotency_key: seed.idempotency_key });
   assert.equal(again.idempotent_replay, true);
   assert.equal(again.tx, first.tx);
-  assert.equal(again.assigned.versions[version.ref], versionId);
-  assert.equal((await db.head()).tx, headAfter.tx);
+  assert.equal(again.version(ref).id, versionId);
+  assert.equal((await db.snapshot()).context.tx, txAfter);
 
   const asOf = fixture.as_of;
   const cutoff = fixture.assertion_cutoff;
   const lifecycle = fixture.lifecycle;
+  const view = db.at({ as_of: asOf, assertion_cutoff: cutoff, lifecycle });
 
-  const looked = await db.lookup({
-    uris: [node.uri],
-    as_of: asOf,
-    assertion_cutoff: cutoff,
-    lifecycle,
-    include_text: true,
-  });
+  const looked = await view.lookup([node.uri], { include_text: true });
   assert.equal(looked.context.as_of, asOf);
   assert.equal(looked.context.assertion_cutoff, cutoff);
   assert.equal(looked.results.length, 1);
-  const entry = looked.results[0]!;
+  const entry = (await view.get(node.uri, { include_text: true }))!;
+  assert.deepEqual(entry, looked.results[0]);
   assert.equal(entry.node.uri, node.uri);
   assert.equal(entry.versions.length, 1);
   const found = entry.versions[0]!;
@@ -289,18 +272,7 @@ async function runContract(): Promise<void> {
   assert.equal(found.state_hash, stateHash);
   assert.equal(found.text, version.text);
 
-  const fetched = await db.text({
-    spans: [
-      {
-        version_id: versionId,
-        byte_start: passage.byte_start,
-        byte_len: passage.byte_len,
-      },
-    ],
-    as_of: asOf,
-    assertion_cutoff: cutoff,
-    lifecycle,
-  });
+  const fetched = await view.text(versionId, { byte_start: passage.byte_start, byte_len: passage.byte_len });
   assert.equal(fetched.context.as_of, asOf);
   assert.equal(fetched.spans.length, 1);
   const span = fetched.spans[0]!;
@@ -308,49 +280,36 @@ async function runContract(): Promise<void> {
   assert.equal(span.span.byte_start, passage.byte_start);
   assert.equal(span.span.byte_len, passage.byte_len);
   assert.equal(span.text, version.text);
-  assert.equal(utf8ByteLength(span.text), version.byte_len);
+  assert.equal(utf8_byte_length(span.text), version.byte_len);
 
-  const query: QueryRequest = {
-    query: { text: fixture.query.text },
-    as_of: asOf,
-    assertion_cutoff: cutoff,
-    lifecycle,
+  const pack = await view.query(fixture.query.text, {
     filter: { nodes: [node.uri] },
-    retrieval: { top_k: fixture.query.top_k },
-  };
-  const pack = await db.query(query);
+    top_k: fixture.query.top_k,
+  });
   assert.equal(pack.normadb, fixture.api_version);
   assert.equal(pack.context.as_of, asOf);
   assert.equal(pack.context.assertion_cutoff, cutoff);
   assert.equal(pack.items.length, 1);
+  assert.ok(pack.contains(node.uri, versionId));
   const item = pack.items[0]!;
   assert.equal(item.node.uri, node.uri);
   assert.equal(item.version.version_id, versionId);
   assert.equal(item.version.lifecycle, "proposed");
-  const replay = await db.replay(db.auditRecord(pack));
+  const replay = await db.replay(pack.audit_record());
   assert.equal(replay.match, true);
   assert.equal(replay.pack.result_sha256, pack.result_sha256);
 
   const queryText = fixture.query.text;
   for (const errorCase of fixture.errors) {
-    const target = admin.database(errorCase.database);
+    const target = admin.database(errorCase.database).at({ as_of: asOf, lifecycle });
+    const targetDb = admin.database(errorCase.database);
     if (errorCase.operation === "query") {
-      await expectApiError(
-        target.query({ query: { text: queryText }, as_of: asOf, lifecycle }),
-        errorCase.status,
-        errorCase.code,
-        errorCase.name,
-      );
+      await expectApiError(target.query(queryText), errorCase.status, errorCase.code, errorCase.name);
     } else if (errorCase.operation === "lookup") {
-      await expectApiError(
-        target.lookup({ uris: [node.uri], as_of: asOf, lifecycle }),
-        errorCase.status,
-        errorCase.code,
-        errorCase.name,
-      );
+      await expectApiError(target.lookup([node.uri]), errorCase.status, errorCase.code, errorCase.name);
     } else if (errorCase.operation === "compact") {
       await expectApiError(
-        target.compact({ all: false, segment_ids: errorCase.segment_ids ?? [] }),
+        targetDb.admin.compact({ all: false, segment_ids: errorCase.segment_ids ?? [] }),
         errorCase.status,
         errorCase.code,
         errorCase.name,

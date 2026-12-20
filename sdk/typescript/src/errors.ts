@@ -1,43 +1,54 @@
 import type { BatchStatus, NormaErrorCode, NormaErrorDetail, Tx } from "./types.ts";
 
-/** Base class of every error thrown by the SDK. */
-export class NormaError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = "NormaError";
-  }
+/** What a {@link NormaError} carries. */
+export interface NormaErrorInit {
+  status?: number | null;
+  code: NormaErrorCode;
+  message: string;
+  rule?: string | null;
+  param?: string | null;
+  hint?: string | null;
+  details?: NormaErrorDetail[];
+  request_id?: string | null;
+  tx?: Tx | null;
+  body?: unknown;
+  cause?: unknown;
 }
 
-/** An error response of the API (spec 08 §8). */
-export class NormaApiError extends NormaError {
-  /** HTTP status. */
-  readonly status: number;
+/**
+ * Every error the SDK throws: API error responses, requests rejected
+ * locally before upload (`status` null), timeouts and network failures.
+ */
+export class NormaError extends Error {
+  /** HTTP status; `null` when no response was received or the check was local. */
+  readonly status: number | null;
   /** Error code, e.g. `invariant_violation`. */
   readonly code: NormaErrorCode;
+  /** The violated rule, e.g. `K13`, when known. */
+  readonly rule: string | null;
+  /** The offending request field, e.g. `state_changes[0].correction`, when known. */
+  readonly param: string | null;
+  /** How to fix the request, when known. */
+  readonly hint: string | null;
   /** Every violation found, not only the first. */
   readonly details: NormaErrorDetail[];
   /** `x-normadb-request-id` of the response. */
-  readonly requestId: string | null;
+  readonly request_id: string | null;
   /** `x-normadb-tx` of the response. */
   readonly tx: Tx | null;
-  /** The parsed body, or its raw text when it was not JSON. */
+  /** The parsed response body, or its raw text when it was not JSON. */
   readonly body: unknown;
 
-  constructor(init: {
-    status: number;
-    code: NormaErrorCode;
-    message: string;
-    details?: NormaErrorDetail[];
-    requestId?: string | null;
-    tx?: Tx | null;
-    body?: unknown;
-  }) {
-    super(`${init.code} (${init.status}): ${init.message}`);
-    this.name = "NormaApiError";
-    this.status = init.status;
+  constructor(init: NormaErrorInit) {
+    super(init.message, init.cause === undefined ? undefined : { cause: init.cause });
+    this.name = new.target.name;
+    this.status = init.status ?? null;
     this.code = init.code;
+    this.rule = init.rule ?? null;
+    this.param = init.param ?? null;
+    this.hint = init.hint ?? null;
     this.details = init.details ?? [];
-    this.requestId = init.requestId ?? null;
+    this.request_id = init.request_id ?? null;
     this.tx = init.tx ?? null;
     this.body = init.body;
   }
@@ -45,49 +56,63 @@ export class NormaApiError extends NormaError {
 
 /** A request that did not complete within its timeout. */
 export class NormaTimeoutError extends NormaError {
-  readonly timeoutMs: number;
-  constructor(message: string, timeoutMs: number) {
-    super(message);
-    this.name = "NormaTimeoutError";
-    this.timeoutMs = timeoutMs;
+  /** The timeout that expired. */
+  readonly timeout_ms: number;
+  constructor(message: string, timeout_ms: number) {
+    super({ code: "timeout", message });
+    this.timeout_ms = timeout_ms;
   }
 }
 
 /** A request that failed before an HTTP response was received. */
 export class NormaNetworkError extends NormaError {
   constructor(message: string, cause: unknown) {
-    super(message, { cause });
-    this.name = "NormaNetworkError";
+    super({ code: "network_error", message, cause });
   }
 }
 
-/** Records rejected locally, before upload. */
-export class NormaValidationError extends NormaError {
-  readonly details: NormaErrorDetail[];
-  constructor(message: string, details: NormaErrorDetail[]) {
-    super(details.length > 0 ? `${message}: ${details.map((d) => d.message).join("; ")}` : message);
-    this.name = "NormaValidationError";
-    this.details = details;
-  }
-}
-
-/** A batch the committer rejected (spec 08 §6.1). */
+/** A batch the committer rejected; `batch` is its final status. */
 export class NormaBatchRejectedError extends NormaError {
-  readonly status: BatchStatus;
-  readonly code: NormaErrorCode;
-  readonly details: NormaErrorDetail[];
-  constructor(status: BatchStatus) {
-    const e = status.error;
-    super(`batch ${status.batch_id} rejected: ${e ? `${e.code}: ${e.message}` : "no error reported"}`);
-    this.name = "NormaBatchRejectedError";
-    this.status = status;
-    this.code = e?.code ?? "rejected";
-    this.details = e?.details ?? [];
+  /** The rejected batch's status. */
+  readonly batch: BatchStatus;
+  constructor(batch: BatchStatus) {
+    const e = batch.error;
+    super({
+      code: e?.code ?? "rejected",
+      message: `batch ${batch.batch_id} rejected: ${e ? e.message : "no error reported"}`,
+      rule: e?.rule,
+      param: e?.param,
+      hint: e?.hint,
+      details: e?.details,
+    });
+    this.batch = batch;
   }
+}
+
+/**
+ * The error for a request rejected locally: `invariant_violation` when a
+ * K rule is broken, `invalid_request` otherwise. `rule` and `param` are
+ * those of the first violation.
+ */
+export function local_error(details: NormaErrorDetail[]): NormaError {
+  const first = details[0];
+  const invariant = details.some((d) => typeof d.rule === "string" && /^K\d+$/.test(d.rule));
+  return new NormaError({
+    code: invariant ? "invariant_violation" : "invalid_request",
+    message: details.map((d) => (d.param ? `${d.param}: ${d.message}` : d.message)).join("; "),
+    rule: first?.rule,
+    param: first?.param,
+    details,
+  });
+}
+
+/** A single local `invalid_request` error. */
+export function invalid(message: string, param?: string): NormaError {
+  return local_error([param === undefined ? { message } : { param, message }]);
 }
 
 /** Default code for an HTTP status whose body carries none. */
-export function codeForStatus(status: number): NormaErrorCode {
+export function code_for_status(status: number): NormaErrorCode {
   switch (status) {
     case 400:
       return "invalid_request";
@@ -105,6 +130,8 @@ export function codeForStatus(status: number): NormaErrorCode {
       return "not_committer";
     case 422:
       return "invariant_violation";
+    case 429:
+      return "rate_limited";
     case 503:
       return "unavailable";
     default:

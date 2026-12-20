@@ -402,8 +402,8 @@ export interface BudgetReport {
   used_bytes: number;
 }
 
-/** The query response document (spec 06 §8). */
-export interface EvidencePack {
+/** The query response document (spec 06 §8), as sent on the wire. */
+export interface EvidencePackData {
   /** `"0.1"`. */
   normadb: string;
   context: EvidenceContext;
@@ -430,12 +430,6 @@ export interface ExplainReport {
   lists_probed?: number;
   graph_entries_read: number;
   hint_pruned_nodes: number;
-}
-
-/** A query result with its explain report, when one was requested. */
-export interface QueryResult {
-  pack: EvidencePack;
-  explain?: ExplainReport;
 }
 
 /**
@@ -500,32 +494,27 @@ export interface LookupHistoryVersion extends VersionBase {
 /**
  * One version in a lookup result: {@link LookupCurrentVersion} with
  * `history: false`, {@link LookupHistoryVersion} with `history: true`.
- * Narrow with {@link isHistoryVersion}.
+ * Narrow with {@link is_history_version}.
  */
 export type LookupVersion = LookupCurrentVersion | LookupHistoryVersion;
 
 /** Whether a lookup version comes from a `history: true` lookup. */
-export function isHistoryVersion(v: LookupVersion): v is LookupHistoryVersion {
+export function is_history_version(v: LookupVersion): v is LookupHistoryVersion {
   return Array.isArray((v as { effective?: unknown }).effective);
 }
 
 /** One resolved node of a lookup. */
-export interface LookupResult<V extends LookupVersion = LookupVersion> {
+export interface LookupItem<V extends LookupVersion = LookupVersion> {
   node: NodeOut;
   versions: V[];
 }
 
 /** A lookup response. */
-export interface LookupResponse<V extends LookupVersion = LookupVersion> {
+export interface LookupResult<V extends LookupVersion = LookupVersion> {
   context: EvidenceContext;
   /** One per URI, then per node ID; `null` when the caller can see none. */
-  results: (LookupResult<V> | null)[];
+  results: (LookupItem<V> | null)[];
 }
-
-/** A lookup request with `history: true`. */
-export type LookupHistoryRequest = LookupRequest & { history: true };
-/** A lookup request without `history` (or with `history: false`). */
-export type LookupCurrentRequest = LookupRequest & { history?: false };
 
 /** A text request (spec 08 §5.3). */
 export interface TextRequest extends ReadParams {
@@ -539,7 +528,7 @@ export interface TextSpanOut {
 }
 
 /** A text response. */
-export interface TextResponse {
+export interface TextResult {
   context: EvidenceContext;
   /** One per requested span; `null` when the version is not eligible. */
   spans: (TextSpanOut | null)[];
@@ -593,7 +582,7 @@ export interface TraverseEntry {
 }
 
 /** A traverse response. */
-export interface TraverseResponse {
+export interface TraverseResult {
   context: EvidenceContext;
   node: NodeOut | null;
   entries: TraverseEntry[];
@@ -608,12 +597,6 @@ export interface ReplayRequest {
   expect_result_sha256?: Sha256;
 }
 
-/** A replay response. */
-export interface ReplayResponse {
-  pack: EvidencePack;
-  /** Set when `expect_result_sha256` was given. */
-  match: boolean | null;
-}
 
 /** `GET /head`. */
 export interface HeadResponse {
@@ -647,19 +630,27 @@ export interface ChangesResponse {
   head_tx?: Tx;
 }
 
-/** Options of `changes()`. */
-export interface ChangesOptions {
-  from_tx?: IdInput;
-  limit?: number;
-}
-
 /** A manifest (spec 03); returned as parsed JSON. */
 export type Manifest = Record<string, unknown> & { tx?: Tx };
 
+/** One canonical file listed by a view. */
+export interface ViewFile {
+  /** Key relative to the database's storage root. */
+  path: string;
+  /** Canonical format, e.g. `parquet`. */
+  format: string;
+  rows: number;
+}
+
 /** `GET /views/{tx}`: canonical file list for external engines. */
 export interface ViewResponse {
-  tx?: Tx;
-  [extra: string]: unknown;
+  db_id: string;
+  tx: Tx;
+  manifest_sha256: Sha256;
+  /** Files per table, in segment order. */
+  tables: Record<string, ViewFile[]>;
+  /** Write-ahead log files live at the commit (omitted when empty). */
+  wal?: ViewFile[];
 }
 
 /** A reference to an item: batch-local `{ref}` or existing `{id}`. */
@@ -1023,8 +1014,6 @@ export interface Pin {
 export interface CompactRequest {
   /** Compact every live segment into one. */
   all?: boolean;
-  /** @deprecated Alias of `all`, renamed on the wire. */
-  all_segments?: boolean;
   /** Compact these segments (16 hex digits each; numbers are converted). */
   segment_ids?: Array<string | number | bigint>;
 }
@@ -1057,10 +1046,8 @@ export interface VerifyReport {
 /** `POST /v1/databases`. */
 export interface CreateDatabaseRequest {
   name: string;
-  /** The pack (TOML source); sent as `pack_toml`. */
-  pack_toml?: string;
-  /** @deprecated Alias of `pack_toml`, renamed on the wire. */
-  pack?: string;
+  /** The pack (TOML source). */
+  pack_toml: string;
   /** Storage URL (`file:///…`, `s3://…`); default the server's `data_dir`. */
   storage_url?: string;
   settings?: Record<string, unknown>;
@@ -1089,11 +1076,16 @@ export type NormaErrorCode =
   | "not_committer"
   | "unavailable"
   | "corrupt"
+  | "rate_limited"
+  | "timeout"
+  | "network_error"
+  | "rejected"
   | (string & {});
 
 /** One violation in an error. */
 export interface NormaErrorDetail {
   rule?: string;
+  param?: string;
   target?: { type: TargetType | (string & {}); id?: bigint; ref?: string } | null;
   message: string;
   [extra: string]: unknown;
@@ -1104,24 +1096,11 @@ export interface NormaErrorBody {
   error: {
     code: NormaErrorCode;
     message: string;
+    rule?: string;
+    param?: string;
+    hint?: string;
     details?: NormaErrorDetail[];
   };
-}
-
-/** Metadata of an HTTP response (spec 08 §1). */
-export interface ResponseMeta {
-  status: number;
-  /** `x-normadb-tx`: the commit served. */
-  tx: Tx | null;
-  /** `x-normadb-request-id`. */
-  requestId: string | null;
-}
-
-export interface WriteOptions {
-  signal?: AbortSignal;
-  timeoutMs?: number;
-  headers?: Record<string, string>;
-  idempotencyKey?: string;
 }
 
 export interface ListDatabasesOptions {
@@ -1262,7 +1241,8 @@ export interface StateHashes {
   edges: Record<string, Sha256>;
 }
 
-export interface MutationOutcome {
+/** The outcome of an interactive write, as sent on the wire. */
+export interface MutationOutcomeData {
   tx: Tx;
   manifest_sha256: Sha256;
   batch_id: BatchId;
