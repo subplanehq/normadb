@@ -4,6 +4,7 @@
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use normadb_store::WRITE_PERMIT_RULE;
 use normadb_types::{ErrorCode, ErrorDetail, NormaError};
 use normadb_write::commit::{BACKPRESSURE_RULE, DUPLICATE_REVIEW_RULE};
 
@@ -87,6 +88,23 @@ fn rule_hint(rule: &str) -> Option<&'static str> {
 /// response (read by the metrics middleware).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ErrorCodeExt(pub ErrorCode);
+
+/// A response extension carrying the reason of a `not_found` the storage
+/// layer raised rather than the request (the manifest log is empty or
+/// gone, or the location's write permit refuses), which the request log
+/// reports as a warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageNotFound(pub String);
+
+impl StorageNotFound {
+    /// The extension of `e` when it is a `not_found` of the storage layer.
+    #[must_use]
+    pub fn of(e: &NormaError) -> Option<Self> {
+        let from_store =
+            e.message().starts_with("the manifest log is ") || e.rule() == Some(WRITE_PERMIT_RULE);
+        (e.code() == ErrorCode::NotFound && from_store).then(|| Self(e.message().to_owned()))
+    }
+}
 
 /// An error returned by a handler: a [`NormaError`] plus the commit the
 /// request was served against, when one is known.
@@ -187,6 +205,7 @@ impl IntoResponse for ApiError {
             (None, Some(hint)) => error.with_hint(hint),
             _ => error,
         };
+        let storage = StorageNotFound::of(&error);
         let status =
             StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         if status.is_server_error() {
@@ -211,6 +230,9 @@ impl IntoResponse for ApiError {
                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         resp.extensions_mut().insert(ErrorCodeExt(code));
+        if let Some(storage) = storage {
+            resp.extensions_mut().insert(storage);
+        }
         resp
     }
 }
@@ -234,6 +256,26 @@ mod tests {
         r.headers()
             .get(header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn storage_not_found_is_marked_for_the_request_log() {
+        let empty = NormaError::new(ErrorCode::NotFound, "the manifest log is empty");
+        let (r, v) = render(empty.into()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(v["error"]["message"], "the manifest log is empty");
+        assert_eq!(
+            r.extensions().get::<StorageNotFound>(),
+            Some(&StorageNotFound("the manifest log is empty".to_owned()))
+        );
+        let fenced = NormaError::with_details(
+            ErrorCode::NotFound,
+            "writes are refused",
+            vec![ErrorDetail::rule(WRITE_PERMIT_RULE, "writes are refused")],
+        );
+        assert!(StorageNotFound::of(&fenced).is_some());
+        let (r, _) = render(ApiError::not_found("unknown batch")).await;
+        assert!(r.extensions().get::<StorageNotFound>().is_none());
     }
 
     #[tokio::test]
