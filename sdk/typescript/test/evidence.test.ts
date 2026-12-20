@@ -1,5 +1,8 @@
 import { describe, test } from "./harness.ts";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { EvidencePack, parse_norma_json, type EvidencePackData } from "../src/index.ts";
 import { PACK_JSON } from "./mock-server.ts";
@@ -153,5 +156,13 @@ describe("EvidencePack", () => {
   test("audit_record keeps an explicit tx or as_of_tx_time", () => {
     const p = new EvidencePack(parse_norma_json<EvidencePackData>(PACK_JSON), { query: { text: "x" }, as_of_tx_time: 5n, as_of: "2020-01-01" });
     assert.deepEqual(p.audit_record().request, { query: { text: "x" }, as_of_tx_time: 5n, as_of: "2020-01-01" });
+  });
+});
+
+describe("format_context golden", () => {
+  test("renders the shared cross-SDK fixture exactly", () => {
+    const path = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "conformance", "http-contract", "format-context.json");
+    const fx = parse_norma_json<{ pack: EvidencePackData; expected: string[] }>(readFileSync(path, "utf8"));
+    assert.equal(new EvidencePack(fx.pack, { query: { text: "x" } }).format_context(), fx.expected.join("\n"));
   });
 });

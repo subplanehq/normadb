@@ -1,0 +1,297 @@
+{
+  "description": "format_context golden: every SDK renders `pack` to exactly `expected` (lines joined with \\n)",
+  "pack": {
+    "normadb": "0.1",
+    "context": {
+      "db_id": "6f1c0000-0000-4000-8000-000000000000",
+      "tx": 0,
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pack": {
+        "id": "legal",
+        "version": "1.0.0",
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "as_of": null,
+      "assertion_cutoff": null,
+      "lifecycle": [
+        "verified"
+      ],
+      "min_tier": "reviewed",
+      "labels_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "overlay": null
+    },
+    "request_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "replay": {
+      "level": "exact",
+      "token": "dG9rZW4"
+    },
+    "items": [
+      {
+        "rank": 1,
+        "node": {
+          "uri": "/us/ny/lab/s201",
+          "node_id": 8812,
+          "kind": "statute_section",
+          "scope": "us/ny",
+          "authority": 80,
+          "redirected_from": []
+        },
+        "version": {
+          "version_id": 9007199254753337,
+          "variant": "en",
+          "title": "§ 201",
+          "valid_from": "2019-01-01",
+          "valid_to": null,
+          "asserted_at": "2018-11-20",
+          "effective_from": "2019-01-01",
+          "effective_to": null,
+          "lifecycle": "verified",
+          "tier": "counsel",
+          "flags": [],
+          "text_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "source": {
+            "uri": "https://gazette.example/201",
+            "locator": "p. 14"
+          }
+        },
+        "passages": [
+          {
+            "seq": 0,
+            "span": {
+              "byte_start": 0,
+              "byte_len": 10
+            },
+            "text": "line one\nline two",
+            "truncated": true
+          },
+          {
+            "seq": 1,
+            "span": {
+              "byte_start": 20,
+              "byte_len": 3
+            },
+            "text": "end",
+            "truncated": false
+          }
+        ],
+        "scores": {
+          "final": 141812345,
+          "base": 141812345,
+          "rrf": 138312345,
+          "channels": {
+            "vector:default": {
+              "rank": 1,
+              "score": 9120
+            },
+            "lexical": {
+              "rank": 3,
+              "score": 51234567890
+            }
+          }
+        },
+        "verification_required": true,
+        "reasons": [],
+        "treatment": [
+          {
+            "edge_id": 9007199254753338,
+            "kind": "invalidates",
+            "category": 3,
+            "severity": 0,
+            "valid_from": "2023-06-30",
+            "valid_to": null,
+            "asserted_at": "2023-07-02",
+            "end_asserted_at": null,
+            "from": {
+              "uri": "/us/ny/ca/2023/45",
+              "kind": "judgment",
+              "version_id": 300881
+            },
+            "excerpt": {
+              "span": {
+                "version_id": 300881,
+                "byte_start": 9040,
+                "byte_len": 380
+              },
+              "text": "…",
+              "truncated": false
+            }
+          }
+        ],
+        "closure": [
+          {
+            "rule": "definitions",
+            "ref": "a1",
+            "required": true,
+            "via": [
+              650012,
+              650990
+            ]
+          }
+        ],
+        "variants": [],
+        "restricted_context_omitted": true,
+        "future_member": "ignored"
+      },
+      {
+        "rank": 2,
+        "node": {
+          "uri": "/us/ny/lab/s201",
+          "node_id": 8812,
+          "kind": "statute_section",
+          "scope": "us/ny",
+          "authority": 80,
+          "redirected_from": []
+        },
+        "version": {
+          "version_id": 9007199254753337,
+          "variant": "en",
+          "title": "§ 201",
+          "valid_from": null,
+          "valid_to": "2030-01-01",
+          "asserted_at": "2018-11-20",
+          "effective_from": null,
+          "effective_to": "2025-01-01",
+          "lifecycle": "verified",
+          "tier": null,
+          "flags": [],
+          "text_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "source": {
+            "uri": "https://other.example"
+          }
+        },
+        "passages": [],
+        "scores": {
+          "final": 141812345,
+          "base": 141812345,
+          "rrf": 138312345,
+          "channels": {
+            "vector:default": {
+              "rank": 1,
+              "score": 9120
+            },
+            "lexical": {
+              "rank": 3,
+              "score": 51234567890
+            }
+          }
+        },
+        "verification_required": false,
+        "reasons": [],
+        "treatment": [],
+        "closure": [
+          {
+            "rule": "definitions",
+            "ref": "a1",
+            "required": true,
+            "via": [
+              650012,
+              650990
+            ]
+          }
+        ],
+        "variants": [],
+        "restricted_context_omitted": false,
+        "future_member": "ignored"
+      }
+    ],
+    "attached": [
+      {
+        "ref": "a1",
+        "node": {
+          "uri": "/us/ny/lab/s190",
+          "node_id": 8790,
+          "kind": "statute_section",
+          "scope": "us/ny",
+          "authority": 80,
+          "redirected_from": []
+        },
+        "version": {
+          "version_id": 220101,
+          "variant": "en",
+          "title": "§ 201",
+          "valid_from": "2019-01-01",
+          "valid_to": null,
+          "asserted_at": "2018-11-20",
+          "effective_from": "2019-01-01",
+          "effective_to": null,
+          "lifecycle": "verified",
+          "tier": "counsel",
+          "flags": [],
+          "text_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "source": {
+            "uri": "https://gazette.example/201",
+            "locator": "p. 14"
+          }
+        },
+        "excerpt": {
+          "mode": "target_span",
+          "span": {
+            "version_id": 220101,
+            "byte_start": 120,
+            "byte_len": 240
+          },
+          "text": "…",
+          "truncated": false
+        },
+        "treatment": [],
+        "verification_required": false,
+        "reasons": []
+      }
+    ],
+    "omitted": {
+      "items": [
+        {
+          "rank": 3,
+          "uri": "/x",
+          "node_id": 1,
+          "version_id": 2
+        }
+      ],
+      "closure": [
+        {
+          "rank": 1,
+          "rule": "definitions",
+          "required": true,
+          "uri": "/us/ny/lab/s190",
+          "reason": "budget"
+        },
+        {
+          "rank": 1,
+          "rule": "see_also",
+          "required": false,
+          "uri": "/y",
+          "reason": "budget"
+        }
+      ],
+      "undated_versions": 4
+    },
+    "budget": {
+      "max_bytes": 24000,
+      "used_bytes": 1232
+    },
+    "result_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "expected": [
+    "NormaDB evidence | tx 0 | as_of now | assertion_cutoff none | pack legal@1.0.0",
+    "",
+    "[1] /us/ny/lab/s201 | version 9007199254753337 | en | valid 2019-01-01..open | effective 2019-01-01..open | tier counsel | verified",
+    "source: https://gazette.example/201 (p. 14)",
+    "WARNING: 3 by /us/ny/ca/2023/45 (invalidates, 0)",
+    "VERIFICATION REQUIRED: -",
+    "NOTE: restricted context omitted",
+    "> line one",
+    "> line two",
+    "> [truncated]",
+    "> end",
+    "",
+    "[2] /us/ny/lab/s201 | version 9007199254753337 | en | valid -..2030-01-01 | effective -..2025-01-01 | tier - | verified",
+    "source: https://other.example",
+    "",
+    "[A1] /us/ny/lab/s190 | version 220101 | en | valid 2019-01-01..open | effective 2019-01-01..open | tier counsel | verified",
+    "source: https://gazette.example/201 (p. 14)",
+    "> …",
+    "",
+    "OMITTED: 1 ranked, 2 closure, 4 undated",
+    "- /us/ny/lab/s190: budget"
+  ]
+}

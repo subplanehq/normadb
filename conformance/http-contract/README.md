@@ -16,6 +16,13 @@ Rust, Python, and TypeScript SDKs against a live `normad` server.
   database return `404 not_found`; `compact` with a malformed segment ID
   returns `400 invalid_request`.
 
+## `format_context` golden
+
+`format-context.json` holds one `EvidencePack` (`pack`) and the exact text
+(`expected`, one entry per line) that `pack.format_context()` must return.
+The Rust, Python, and TypeScript SDKs each render it offline and compare
+byte for byte, so the three surfaces cannot drift.
+
 ## Assertions
 
 Every runner loads `fixtures.json` and performs the same sequence:

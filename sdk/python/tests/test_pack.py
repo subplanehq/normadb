@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import json
 import unittest
+from pathlib import Path
 from typing import Any
 
 from _support import evidence_pack
@@ -68,7 +70,15 @@ EXPECTED = "\n".join([
 ])
 
 
+GOLDEN = Path(__file__).resolve().parents[3] / "conformance" / "http-contract" / "format-context.json"
+
+
 class FormatContextTests(unittest.TestCase):
+    def test_shared_golden_fixture(self) -> None:
+        fixture = json.loads(GOLDEN.read_text(encoding="utf-8"))
+        rendered = EvidencePack.from_dict(fixture["pack"]).format_context()
+        self.assertEqual(rendered, "\n".join(fixture["expected"]))
+
     def test_exact_text(self) -> None:
         self.assertEqual(EvidencePack.from_dict(_pack()).format_context(), EXPECTED)
 
