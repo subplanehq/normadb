@@ -342,7 +342,9 @@ fn segment_eligibility(
     } else {
         eligible_set(view, si, seg, &fixed, mask)?
     };
-    let passages = passages_of(&g, |v| seg.rows.passage_range(VersionOrd::new(v)));
+    let passages = passages_of(&view.with_text(si, &g), |v| {
+        seg.rows.passage_range(VersionOrd::new(v))
+    });
     Ok(Eligibility {
         passages: Arc::new(passages),
         versions: g.len(),

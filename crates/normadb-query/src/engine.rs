@@ -16,7 +16,8 @@ use normadb_types::{
     StateHistoryPolicy, Tx,
 };
 use normadb_write::build::{
-    load_segment_data, CommitRequest, DatabaseSnapshot, Layered, LoadScope, SupersessionPolicy,
+    load_segment_data, removal_reaches, CommitRequest, DatabaseSnapshot, Layered, LoadScope,
+    SupersessionPolicy,
 };
 use normadb_write::commit::{EvaluatedOverlay, OverlayBase};
 use parking_lot::Mutex;
@@ -32,7 +33,7 @@ use crate::query_validate::validate_query;
 use crate::stage1::cache::{
     EligibilityCache, EligibilityCacheStats, DEFAULT_ELIGIBILITY_CACHE_BYTES,
 };
-use crate::state::LoadedCommit;
+use crate::state::{LoadedCommit, Removals};
 use crate::types::{
     BudgetReport, EdgeDetails, EvidencePack, ExplainReport, LookupRequest, LookupResponse,
     PackEcho, QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel, ReplayRequest,
@@ -348,9 +349,24 @@ impl QueryEngine {
         self.commits.load(manifest, sha, Origin::Read).await
     }
 
+    /// The commit at `tx` if it is still exactly replayable: its manifest
+    /// and every file it names are present, and no commit up to `head`
+    /// erases or purges content those files hold (spec 07 §5, D28), which
+    /// logical erasure hides from that commit on.
+    async fn exact(&self, head: &LoadedCommit, tx: Tx) -> Result<Option<Arc<LoadedCommit>>> {
+        let Some(c) = self.retained(tx).await? else {
+            return Ok(None);
+        };
+        let removals = head.removals().await?;
+        if removal_reaches(&self.store, &c.manifest, removals.removed()).await? {
+            return Ok(None);
+        }
+        Ok(Some(c))
+    }
+
     /// The commit at `tx` if its manifest and every file it names are
     /// still present.
-    async fn exact(&self, tx: Tx) -> Result<Option<Arc<LoadedCommit>>> {
+    async fn retained(&self, tx: Tx) -> Result<Option<Arc<LoadedCommit>>> {
         let cached = self.commits.get(tx);
         if let Some(c) = cached {
             return Ok(Some(c));
@@ -455,16 +471,15 @@ impl QueryEngine {
         require(identity, Permission::Read)?;
         let (head, head_sha) = self.head(params).await?;
         let tx = self.resolve_tx(params, &head).await?;
-        let (commit, mut mode, mut level) = if tx == head.tx {
-            (
-                self.load(Arc::clone(&head), head_sha).await?,
-                Mode::Index,
-                ReplayLevel::Exact,
-            )
-        } else if let Some(c) = self.exact(tx).await? {
-            (c, Mode::Index, ReplayLevel::Exact)
+        let head_commit = self.load(Arc::clone(&head), head_sha).await?;
+        let none = Arc::new(Removals::default());
+        let (commit, mut mode, mut level, removed) = if tx == head.tx {
+            (head_commit, Mode::Index, ReplayLevel::Exact, none)
+        } else if let Some(c) = self.exact(&head_commit, tx).await? {
+            (c, Mode::Index, ReplayLevel::Exact, none)
         } else if self.history_covers(&head, tx).await? {
-            let commit = self.load(Arc::clone(&head), head_sha).await?;
+            let commit = head_commit;
+            let removed = Arc::clone(commit.removals().await?);
             let snap = DatabaseSnapshot::load_as_of_with_policy(
                 &self.store,
                 &head,
@@ -476,6 +491,7 @@ impl QueryEngine {
                 commit,
                 Mode::Reconstructed(Arc::new(snap)),
                 ReplayLevel::Reconstructed,
+                removed,
             )
         } else {
             return Err(NormaError::new(
@@ -543,7 +559,7 @@ impl QueryEngine {
             min_tier_rank: resolve_min_tier(&commit.pack, params.min_tier.as_deref())?,
             min_tier: params.min_tier.clone(),
         };
-        let mut view = View::new(commit, ctx, mode);
+        let mut view = View::new(commit, ctx, mode, removed);
         view.entry_limit = level == ReplayLevel::Reconstructed;
         Ok(Opened {
             view: Arc::new(view),

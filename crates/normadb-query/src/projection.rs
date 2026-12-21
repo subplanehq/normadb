@@ -7,6 +7,8 @@ use normadb_canonical::{EdgeRow, ReviewRow, VersionRow};
 use normadb_pack::model::FacetTarget;
 use normadb_types::{EdgeId, NodeId, NormaError, Result, TargetType, Tx, Verdict, VersionId};
 
+use normadb_write::build::blank_review;
+
 use crate::state::{CommitStamps, Created, NodeAttrs};
 use crate::types::{
     day_or_null, EdgeDetails, VersionDetails, VersionOut, VersionProjection, VersionReviewOut,
@@ -239,9 +241,12 @@ impl View {
         };
         let mut out = BTreeMap::new();
         for &id in wanted {
-            let rows = snap.reviews(target, id);
+            let mut rows = snap.reviews(target, id).to_vec();
+            if self.removed.erased(target, id) {
+                rows.iter_mut().for_each(blank_review);
+            }
             if !rows.is_empty() {
-                out.insert(id, rows.to_vec());
+                out.insert(id, rows);
             }
         }
         Ok(out)
@@ -255,9 +260,15 @@ impl View {
             return self.commit.node_attrs_batch(wanted).await;
         };
         let mut out = BTreeMap::new();
+        let erased = self.removed.nodes();
         for &id in wanted {
             if let Some(node) = snap.node(id) {
-                out.insert(id, node.row.attrs.clone());
+                let attrs = if erased.contains_key(&id) {
+                    NodeAttrs::new()
+                } else {
+                    node.row.attrs.clone()
+                };
+                out.insert(id, attrs);
             }
         }
         Ok(out)

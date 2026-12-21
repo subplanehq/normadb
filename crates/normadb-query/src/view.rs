@@ -9,6 +9,7 @@
 //! * **Reconstructed**: state from the canonical state tables as of the
 //!   requested commit (spec 06 §11), over the head's segments.
 
+use std::borrow::Cow;
 #[expect(
     clippy::disallowed_types,
     reason = "row caches are mutex-guarded O(1) lookups by ID; iteration order never escapes"
@@ -25,12 +26,12 @@ use normadb_types::{
     Lifecycle, MentionId, NodeClass, NodeId, NormaError, Result, ShadowRecord, TargetType,
     VersionId, VersionOrd, ERASED_URI_PREFIX,
 };
-use normadb_write::build::DatabaseSnapshot;
+use normadb_write::build::{blank_edge, blank_source, blank_version, DatabaseSnapshot};
 use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 
 use crate::context::{satisfied_acl_sets, ReadContext};
-use crate::state::{FetchLimit, LoadedCommit, RedirectTable, SpanRead};
+use crate::state::{FetchLimit, LoadedCommit, RedirectTable, Removals, SpanRead};
 use crate::types::{EdgeStateOut, NodeOut};
 
 mod adjacency;
@@ -159,6 +160,11 @@ pub(crate) struct View {
     pub ctx: ReadContext,
     pub satisfied: RoaringBitmap,
     pub mode: Mode,
+    /// What a later commit erased or purged: content a reconstructed view
+    /// hides although its rows are still in the files it reads (an
+    /// indexed view serves a commit no later removal reaches, and holds
+    /// none).
+    pub removed: Arc<Removals>,
     pub redirects: Arc<RedirectTable>,
     pub hidden_context: HiddenContextMode,
     pub counters: Counters,
@@ -179,7 +185,12 @@ impl View {
         clippy::disallowed_types,
         reason = "row caches are mutex-guarded O(1) lookups by ID; iteration order never escapes"
     )]
-    pub(crate) fn new(commit: Arc<LoadedCommit>, ctx: ReadContext, mode: Mode) -> Self {
+    pub(crate) fn new(
+        commit: Arc<LoadedCommit>,
+        ctx: ReadContext,
+        mode: Mode,
+        removed: Arc<Removals>,
+    ) -> Self {
         let (satisfied, redirects) = match &mode {
             Mode::Index => (
                 commit.acl_index().satisfied(&ctx.labels),
@@ -205,6 +216,7 @@ impl View {
             ctx,
             satisfied,
             mode,
+            removed,
             redirects,
             hidden_context,
             entry_limit,
@@ -224,6 +236,53 @@ impl View {
             Mode::Index => None,
             Mode::Reconstructed(s) => Some(s),
         }
+    }
+
+    /// Whether the view hides the content of item `(t, id)`: a later
+    /// commit erased it or purged the batch that created it.
+    pub(crate) fn hides(&self, t: TargetType, id: u64) -> bool {
+        let Some(snap) = self.snapshot() else {
+            return false;
+        };
+        let batch = match t {
+            TargetType::Version => VersionId::new(id)
+                .and_then(|v| snap.version(v))
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+            TargetType::Edge => EdgeId::new(id)
+                .and_then(|e| snap.edge(e))
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+            TargetType::Mention => MentionId::new(id)
+                .and_then(|m| snap.mention(m))
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+            TargetType::Node | TargetType::NodeAttrs => None,
+        };
+        self.removed.hides(t, id, batch.as_deref())
+    }
+
+    /// The versions among `vords` of segment `seg` whose text the view
+    /// does not hide ([`View::hides`]): a hidden version has no passages to
+    /// retrieve, although it stays eligible.
+    pub(crate) fn with_text<'a>(
+        &self,
+        seg: usize,
+        vords: &'a RoaringBitmap,
+    ) -> Cow<'a, RoaringBitmap> {
+        let Some(rows) = self
+            .snapshot()
+            .and_then(|_| self.commit.segments.get(seg))
+            .map(|s| &s.rows)
+        else {
+            return Cow::Borrowed(vords);
+        };
+        Cow::Owned(
+            vords
+                .iter()
+                .filter(|&v| {
+                    rows.version_id(VersionOrd::new(v))
+                        .is_none_or(|id| !self.hides(TargetType::Version, id.get()))
+                })
+                .collect(),
+        )
     }
 
     /// The state of the version at `vord` of segment `seg`; `None` when the
@@ -549,13 +608,14 @@ impl View {
                         rows.entry(n).or_insert(row);
                     }
                 }
-                if !rows.is_empty() {
-                    let erased = self.commit.erased_nodes().await?;
-                    for (n, r) in &mut rows {
-                        if erased.get(n) == Some(&true) {
-                            r.uri = erased_node_uri(*n);
-                        }
-                    }
+            }
+        }
+        if !rows.is_empty() {
+            let erased = self.commit.removals().await?.nodes();
+            for (n, r) in &mut rows {
+                if erased.get(n) == Some(&true) {
+                    r.uri = erased_node_uri(*n);
+                    r.attrs.clear();
                 }
             }
         }
@@ -619,8 +679,18 @@ impl View {
     /// erased node whose `urn:normadb:erased:<id>` it is. The one page each paged segment may
     /// hold it on is read, every segment at once.
     pub(crate) async fn resolve_uri(&self, uri: &str) -> Result<Option<NodeId>> {
+        let erased = self.commit.removals().await?.nodes();
+        let tombstone = || {
+            uri.strip_prefix(ERASED_URI_PREFIX)
+                .and_then(|id| id.parse::<u32>().ok())
+                .and_then(NodeId::new)
+                .filter(|n| erased.get(n) == Some(&true) && erased_node_uri(*n) == uri)
+        };
         if let Some(snap) = self.snapshot() {
-            return Ok(snap.resolve_uri(uri));
+            return Ok(snap
+                .resolve_uri(uri)
+                .filter(|n| erased.get(n) != Some(&true))
+                .or_else(tombstone));
         }
         let (commit, limit) = (&self.commit, &self.fetch_limit);
         let mut reads = Vec::new();
@@ -637,7 +707,6 @@ impl View {
             .buffered(URI_LOOKUP_CONCURRENCY)
             .try_collect()
             .await?;
-        let erased = commit.erased_nodes().await?;
         for (si, pages) in &pages {
             let s = commit
                 .segments
@@ -650,12 +719,7 @@ impl View {
                 return Ok(Some(n));
             }
         }
-        let tombstone = uri
-            .strip_prefix(ERASED_URI_PREFIX)
-            .and_then(|id| id.parse::<u32>().ok())
-            .and_then(NodeId::new)
-            .filter(|n| erased.get(n) == Some(&true) && erased_node_uri(*n) == uri);
-        Ok(tombstone)
+        Ok(tombstone())
     }
 
     /// How many URI sidecar pages, summed over the segments, may hold a
@@ -703,30 +767,31 @@ impl View {
     /// node by its tombstone URI): the matching run of each segment's URI
     /// sidecar, read by the pages that hold it.
     pub(crate) async fn nodes_by_uri_prefix(&self, prefix: &str) -> Result<BTreeSet<NodeId>> {
-        if let Some(snap) = self.snapshot() {
-            return Ok(snap
+        let found: Vec<Vec<NodeId>> = if let Some(snap) = self.snapshot() {
+            vec![snap
                 .uris()
                 .range_from(&prefix.to_owned())
                 .take_while(|(uri, _)| uri.starts_with(prefix))
                 .map(|(_, &n)| n)
-                .collect());
-        }
-        let (commit, limit) = (&self.commit, &self.fetch_limit);
-        let mut reads = Vec::new();
-        for (si, s) in commit.segments.iter().enumerate() {
-            let plan = s.uri.prefix_pages(prefix);
-            if !plan.is_empty() {
-                reads.push(async move {
-                    let pages = commit.uri_pages(si, &plan, limit).await?;
-                    s.uri.prefix_nodes(prefix, &pages)
-                });
+                .collect()]
+        } else {
+            let (commit, limit) = (&self.commit, &self.fetch_limit);
+            let mut reads = Vec::new();
+            for (si, s) in commit.segments.iter().enumerate() {
+                let plan = s.uri.prefix_pages(prefix);
+                if !plan.is_empty() {
+                    reads.push(async move {
+                        let pages = commit.uri_pages(si, &plan, limit).await?;
+                        s.uri.prefix_nodes(prefix, &pages)
+                    });
+                }
             }
-        }
-        let found: Vec<Vec<NodeId>> = futures::stream::iter(reads)
-            .buffered(URI_LOOKUP_CONCURRENCY)
-            .try_collect()
-            .await?;
-        let erased = commit.erased_nodes().await?;
+            futures::stream::iter(reads)
+                .buffered(URI_LOOKUP_CONCURRENCY)
+                .try_collect()
+                .await?
+        };
+        let erased = self.commit.removals().await?.nodes();
         let mut out: BTreeSet<NodeId> = found
             .into_iter()
             .flatten()
@@ -775,7 +840,17 @@ impl View {
         refs.iter()
             .zip(out)
             .map(|(r, row)| {
-                row.ok_or_else(|| NormaError::corrupt(format!("version {} has no row", r.vid)))
+                let row = row
+                    .ok_or_else(|| NormaError::corrupt(format!("version {} has no row", r.vid)))?;
+                if !self.hides(TargetType::Version, r.vid.get()) {
+                    return Ok(row);
+                }
+                let mut row = Arc::unwrap_or_clone(row);
+                blank_version(&mut row);
+                if self.removed.erased(TargetType::Version, r.vid.get()) {
+                    blank_source(&mut row.source);
+                }
+                Ok(Arc::new(row))
             })
             .collect()
     }
@@ -851,11 +926,17 @@ impl View {
             return eids
                 .iter()
                 .map(|&eid| {
-                    let row = snap
+                    let mut row = snap
                         .edge(eid)
-                        .and_then(|e| e.row())
+                        .and_then(|e| e.row().cloned())
                         .ok_or_else(|| missing(eid))?;
-                    Ok(Arc::new(row.clone()))
+                    if self.hides(TargetType::Edge, eid.get()) {
+                        blank_edge(&mut row);
+                        if self.removed.erased(TargetType::Edge, eid.get()) {
+                            blank_source(&mut row.source);
+                        }
+                    }
+                    Ok(Arc::new(row))
                 })
                 .collect();
         }

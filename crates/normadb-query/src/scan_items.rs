@@ -6,7 +6,7 @@ use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{EdgeRow, MentionRow};
 use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId};
-use normadb_write::build::DatabaseSnapshot;
+use normadb_write::build::{blank_mention, blank_source, DatabaseSnapshot};
 use serde::Serialize;
 
 use crate::state::{CatalogMention, EdgeHead, MentionHead, MentionIndex};
@@ -626,12 +626,19 @@ async fn mention_rows(
     let mut out = Vec::with_capacity(items.len());
     let mut used = 0u64;
     for (head, loc) in items {
-        let row = match loc {
+        let mut row = match loc {
             MentionLoc::Row(r) => *r,
             MentionLoc::Stored { seg, pos } => stored.remove(&(seg, pos)).ok_or_else(|| {
                 NormaError::corrupt(format!("scanned mention {} has no row", head.id))
             })?,
         };
+        let id = row.mention_id.get();
+        if view.hides(TargetType::Mention, id) {
+            blank_mention(&mut row);
+            if view.removed.erased(TargetType::Mention, id) {
+                blank_source(&mut row.source);
+            }
+        }
         let node = node_out_of(view, head.node).await?;
         let r = ScanMentionRow {
             mention: ScanMentionOut {
