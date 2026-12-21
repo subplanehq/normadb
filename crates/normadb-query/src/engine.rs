@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{is_missing_object, DatabaseStore, Head, Manifest};
-use normadb_types::jcs::{jcs_sha256, to_jcs_bytes};
+use normadb_types::jcs::{jcs_sha256, prefixed_jcs_sha256, to_jcs_bytes};
 use normadb_types::{
     BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
     StateHistoryPolicy, Tx,
@@ -1159,7 +1159,7 @@ fn request_sha256(
             .and_then(Day::to_iso_string)
             .map_or(Value::Null, Value::String),
     );
-    jcs_sha256(&v)
+    prefixed_jcs_sha256(b"", &v)
 }
 /// The `result_sha256` of a pack: the RFC 8785 hash of the pack without
 /// its `result_sha256` member.
