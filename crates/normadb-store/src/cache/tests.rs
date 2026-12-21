@@ -1,9 +1,15 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use bytes::Bytes;
 use normadb_types::Sha256;
 
+use crate::manifest::FileRef;
+
+use super::digests::DigestIndex;
 use super::ring::ClockRing;
-use super::verified::verify_hash;
-use super::{assemble, block_count, block_range, covering_blocks, BLOCK_SIZE};
+use super::verified::{verify_hash, StreamedFile};
+use super::{assemble, block_count, block_range, covering_blocks, FileKey, BLOCK_SIZE};
 
 #[test]
 fn clock_eviction_order() {
@@ -54,4 +60,97 @@ fn verified_bytes_require_matching_hash() {
     assert_eq!(ok.into_bytes(), data);
     assert!(verify_hash("k", 3, &Sha256::digest(b"other"), data.clone()).is_err());
     assert!(verify_hash("k", 4, &expected, data).is_err());
+}
+
+#[test]
+fn verified_digest_is_known_and_slices_keep_it_only_whole() {
+    let data = Bytes::from_static(b"abcdef");
+    let v = verify_hash("k", 6, &Sha256::digest(&data), data.clone()).unwrap();
+    assert_eq!(v.digest(), Sha256::digest(&data));
+    let whole = v.slice(0..6).unwrap();
+    assert_eq!(whole.digest(), Sha256::digest(&data));
+    let part = v.slice(2..5).unwrap();
+    assert_eq!(part.as_bytes(), b"cde");
+    assert_eq!(part.digest(), Sha256::digest(b"cde"));
+    assert!(v.slice(4..7).is_none());
+}
+
+fn file_ref(path: &str, data: &[u8]) -> FileRef {
+    FileRef {
+        path: path.into(),
+        size: u64::try_from(data.len()).unwrap(),
+        sha256: Sha256::digest(data),
+    }
+}
+
+#[test]
+fn streamed_file_hashes_each_block_and_checks_the_whole() {
+    let data: Vec<u8> = (0..23u8).collect();
+    let file = file_ref("f", &data);
+    for chunk in [1usize, 3, 4, 5, 23] {
+        let mut s = StreamedFile::new(4, [0u64, 2, 5].into_iter().collect(), 6);
+        for c in data.chunks(chunk) {
+            s.push(Bytes::copy_from_slice(c));
+        }
+        assert_eq!(s.total(), 23);
+        let (digests, kept) = s.finish(&file).unwrap();
+        let expected: Vec<Sha256> = data.chunks(4).map(Sha256::digest).collect();
+        assert_eq!(digests, expected);
+        let got: Vec<(u64, Vec<u8>, Sha256)> = kept
+            .iter()
+            .map(|(b, v)| (*b, v.as_bytes().to_vec(), v.digest()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, data[0..4].to_vec(), expected[0]),
+                (2, data[8..12].to_vec(), expected[2]),
+                (5, data[20..23].to_vec(), expected[5]),
+            ]
+        );
+    }
+    let mut bad = StreamedFile::new(4, [0u64].into_iter().collect(), 6);
+    let mut tampered = data.clone();
+    tampered[9] ^= 1;
+    bad.push(Bytes::from(tampered));
+    assert!(bad.finish(&file).is_err());
+    let mut short = StreamedFile::new(4, BTreeSet::new(), 6);
+    short.push(Bytes::copy_from_slice(&data[..22]));
+    assert!(short.finish(&file).is_err());
+}
+
+fn key(n: u8) -> FileKey {
+    FileKey {
+        path: format!("f{n}"),
+        sha256: Sha256::digest(&[n]),
+    }
+}
+
+fn digests(n: usize) -> Arc<[Sha256]> {
+    (0..n).map(|i| Sha256::digest(&i.to_le_bytes())).collect()
+}
+
+#[test]
+fn digest_index_is_bounded_and_evicts_oldest_first() {
+    let mut idx = DigestIndex::new(10);
+    idx.insert(key(1), digests(4));
+    idx.insert(key(2), digests(4));
+    assert_eq!(idx.held(), 8);
+    idx.insert(key(3), digests(4));
+    assert!(idx.get(&key(1)).is_none());
+    assert_eq!(idx.get(&key(2)).unwrap(), digests(4));
+    assert_eq!(idx.get(&key(3)).unwrap(), digests(4));
+    assert_eq!(idx.held(), 8);
+    idx.insert(key(2), digests(2));
+    assert_eq!(idx.held(), 6);
+    idx.insert(key(4), digests(5));
+    assert!(idx.get(&key(3)).is_none());
+    assert_eq!(idx.get(&key(2)).unwrap(), digests(2));
+    assert_eq!(idx.held(), 7);
+    idx.insert(key(5), digests(11));
+    assert!(idx.get(&key(5)).is_none());
+    assert_eq!(idx.held(), 7);
+    idx.clear();
+    assert_eq!(idx.held(), 0);
+    assert!(idx.get(&key(4)).is_none());
 }

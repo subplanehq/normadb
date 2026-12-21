@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use bytes::Bytes;
 use normadb_types::{ErrorCode, NormaError, Result, Sha256};
@@ -16,6 +15,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::manifest::FileRef;
 
+use super::digests::{DigestIndex, DIGEST_BLOCKS_MAX};
 use super::disk::{block_path, prepare_ring_dir, remove_block_file, RingState};
 use super::flight::FlightMap;
 use super::verified::{verify_hash, VerifiedBytes};
@@ -38,7 +38,7 @@ pub struct TwoTierCache {
     pub(super) ring_dir: Option<PathBuf>,
     pub(super) pinned: RwLock<HashMap<FileKey, PinnedEntry>>,
     pub(super) ring: Mutex<RingState>,
-    pub(super) digests: RwLock<HashMap<FileKey, Arc<[Sha256]>>>,
+    pub(super) digests: RwLock<DigestIndex>,
     pub(super) flights: FlightMap,
     pub(super) flight_seq: AtomicU64,
     pub(super) pinned_bytes: AtomicU64,
@@ -116,7 +116,7 @@ impl TwoTierCache {
             ring_dir,
             pinned: RwLock::new(HashMap::new()),
             ring: Mutex::new(RingState::new(ring_blocks)),
-            digests: RwLock::new(HashMap::new()),
+            digests: RwLock::new(DigestIndex::new(DIGEST_BLOCKS_MAX)),
             flights: Mutex::new(BTreeMap::new()),
             flight_seq: AtomicU64::new(0),
             pinned_bytes: AtomicU64::new(0),
