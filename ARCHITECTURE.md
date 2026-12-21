@@ -155,7 +155,9 @@ stages under that same context:
 
 1. **Eligibility** — gate candidates by time, lifecycle, tier, and ACLs.
 2. **Hybrid retrieval** — fuse lexical (BM25), vector, and graph candidates
-   deterministically.
+   deterministically. A `query.phrase` restricts lexical candidates to
+   passages holding the phrase consecutively in a field with stored token
+   positions (`positions = true`, lexical sidecar kind version 3).
 3. **Authority reranking** — apply domain pack tiers, flags, and treatment.
 4. **Mandatory closure** — attach required context (definitions, exceptions,
    warnings, overrulings) within bounded hops.

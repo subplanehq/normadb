@@ -114,6 +114,19 @@ over an interval).
   `admin` permission. Drafts take
   server-assigned IDs, so creating one never reveals whether a draft the
   caller cannot see exists.
+- **Phrase search:** `query.phrase` (exclusive with `query.text`) matches a
+  passage only when the phrase's analysed tokens occur consecutively, in
+  order, within one lexical field whose pack marks `positions = true`. A
+  token's position is its index among the field's kept tokens of the
+  passage, so positions are a pure function of canonical text and the pack
+  (G-REBUILD). Matching passages are scored by the same BM25 over the
+  phrase's distinct terms, with no proximity boost, and ranked with the
+  usual total order and tie-breaking. A phrase on a pack with no positions
+  field answers `invalid_request` with rule `phrase_positions` and param
+  `query.phrase`; it never falls back to term matching. Turning `positions`
+  on or off is a layout change of that field: applying the pack rebuilds
+  its lexical sidecars at the next layout epoch, at kind version 3 with
+  positions or kind version 2 without.
 - **Graph reads:** `traverse` walks the graph as the read context sees
   it, by the rule mandatory closure uses: its start node and every far
   node must be *visible*, a container or entity node or one with a version
