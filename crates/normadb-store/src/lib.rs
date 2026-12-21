@@ -54,7 +54,8 @@ pub use backend::{
 pub use backend::{RequestCounts, RequestTally};
 pub use cache::{
     BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, TwoTierCache, BLOCK_SIZE,
-    COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR, DEFAULT_SMALL_FILE_LIMIT,
+    COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR, DEFAULT_RAM_BLOCKS, DEFAULT_RESIDENT_BYTES,
+    DEFAULT_SMALL_FILE_LIMIT, RESIDENT_AFTER_READS, RESIDENT_FILE_DIVISOR,
 };
 #[doc(hidden)]
 pub use local::{LocalWriteProbe, LocalWriteStep};

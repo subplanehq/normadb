@@ -42,7 +42,10 @@ backend offers the conditional-write semantics the manifest log needs.
     verification.
 - `TwoTierCache`, `CacheConfig`: the block cache (256 KiB blocks). A disk
   ring keeps its block files across restarts and adopts them again by
-  digest instead of wiping them.
+  digest instead of wiping them. A RAM tier above it (`ram_blocks`) holds
+  blocks verified once, on promotion from disk, so hits hash nothing. A
+  resident tier (`resident_bytes`) holds hot whole files contiguously, so
+  ranges crossing blocks are zero-copy slices.
 - `MultipartConfig`: multipart upload of large segment files.
 - Feature `s3-mock`: `s3_mock::MockS3Server`, an in-process S3 server for
   other crates' tests.

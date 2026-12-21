@@ -1,5 +1,5 @@
-//! Disk-backed ring I/O: content-addressed block files, atomic writes,
-//! digest-checked reads, and blocking-pool dispatch.
+//! Disk-backed ring state and I/O: content-addressed block files, atomic
+//! writes, digest-checked positional reads, and blocking-pool dispatch.
 
 #[expect(
     clippy::disallowed_types,
@@ -10,56 +10,89 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
 use normadb_types::Sha256;
+use parking_lot::Mutex;
 
 use super::ring::ClockRing;
-use super::{len_u64, BlockKey};
+use super::verified::{verify_hash, VerifiedBytes};
+use super::BlockKey;
 
-/// One ring block: its bytes, or where they are on local disk.
-#[derive(Clone, Debug)]
-pub(super) enum RingBlock {
-    /// Held in memory.
-    Mem(Bytes),
-    /// Held in the content-addressed file named by `digest`.
-    Disk { digest: Sha256, len: u64 },
+/// A block held in the content-addressed file named by its digest.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiskBlock {
+    pub(super) digest: Sha256,
+    pub(super) len: u64,
 }
 
-impl RingBlock {
-    pub(super) fn len(&self) -> u64 {
-        match self {
-            Self::Mem(b) => len_u64(b),
-            Self::Disk { len, .. } => *len,
-        }
-    }
+/// The disk-backed ring: its directory and state.
+pub(super) struct DiskRing {
+    pub(super) dir: PathBuf,
+    pub(super) state: Mutex<DiskState>,
 }
 
-/// The ring and, for a disk-backed ring, the reference count of every block
-/// file (identical blocks share one file) and the orphan block files: files
-/// left by an earlier process, by digest and length, not yet adopted. The
-/// files on disk never outnumber the ring's capacity:
+/// The ring's blocks, the bytes they hold, the reference count of every
+/// block file (identical blocks share one file) and the orphan block files:
+/// files left by an earlier process, by digest and length, not yet adopted.
+/// The files on disk never outnumber the ring's capacity:
 /// `file_refs.len() + orphans.len() <= capacity`.
 #[expect(
     clippy::disallowed_types,
     reason = "O(1) cache membership indexes; iteration order never affects output"
 )]
-pub(super) struct RingState {
-    pub(super) clock: ClockRing<BlockKey, RingBlock>,
+pub(super) struct DiskState {
+    pub(super) clock: ClockRing<BlockKey, DiskBlock>,
+    pub(super) bytes: u64,
     pub(super) file_refs: HashMap<Sha256, usize>,
     pub(super) orphans: BTreeMap<Sha256, u64>,
 }
 
-impl RingState {
+impl DiskRing {
     #[expect(
         clippy::disallowed_types,
         reason = "O(1) cache membership indexes; iteration order never affects output"
     )]
-    pub(super) fn new(ring_blocks: usize) -> Self {
+    pub(super) fn new(dir: PathBuf, ring_blocks: usize, orphans: BTreeMap<Sha256, u64>) -> Self {
         Self {
-            clock: ClockRing::new(ring_blocks),
-            file_refs: HashMap::new(),
-            orphans: BTreeMap::new(),
+            dir,
+            state: Mutex::new(DiskState {
+                clock: ClockRing::new(ring_blocks),
+                bytes: 0,
+                file_refs: HashMap::new(),
+                orphans,
+            }),
         }
+    }
+
+    pub(super) fn path(&self, digest: &Sha256) -> PathBuf {
+        block_path(&self.dir, digest)
+    }
+
+    /// Drops one reference to a block's file. Returns the file to delete
+    /// when no ring entry uses it any more; the caller deletes it after
+    /// releasing the lock.
+    pub(super) fn release(&self, state: &mut DiskState, block: &DiskBlock) -> Option<PathBuf> {
+        match state.file_refs.get_mut(&block.digest) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                None
+            }
+            _ => {
+                state.file_refs.remove(&block.digest);
+                Some(self.path(&block.digest))
+            }
+        }
+    }
+
+    /// Unlinks a block found damaged or gone, so a later read refetches it.
+    /// Returns the file to delete after the lock is released.
+    #[must_use]
+    pub(super) fn unlink(&self, key: &BlockKey) -> Option<PathBuf> {
+        let mut state = self.state.lock();
+        let old = state.clock.remove(key)?;
+        state.bytes = state.bytes.saturating_sub(old.len);
+        let doomed = self.release(&mut state, &old);
+        drop(state);
+        doomed
     }
 }
 
@@ -149,33 +182,65 @@ pub(super) fn write_block_file(path: &Path, data: &[u8]) -> std::io::Result<()> 
 /// What reading a disk block file back found.
 pub(super) enum DiskRead {
     /// The file holds exactly the recorded bytes.
-    Hit(Bytes),
+    Hit(VerifiedBytes),
     /// The file is gone (evicted meanwhile, or removed behind our back).
     Missing,
     /// The file could not be read.
     Unreadable(std::io::Error),
-    /// The file holds other bytes than recorded.
-    Mismatch { got: Sha256, got_len: usize },
+    /// The file holds other bytes than recorded (`corrupt`).
+    Mismatch(normadb_types::NormaError),
 }
 
-/// Reads a block file and checks it against its recorded digest and length.
-/// Pure blocking I/O and hashing: takes no lock.
-pub(super) fn read_block_file(path: &Path, digest: &Sha256, len: u64) -> DiskRead {
-    match std::fs::read(path) {
-        Ok(data) => {
-            let got = Sha256::digest(&data);
-            if len_u64(&data) == len && got == *digest {
-                DiskRead::Hit(Bytes::from(data))
-            } else {
-                DiskRead::Mismatch {
-                    got,
-                    got_len: data.len(),
-                }
-            }
+/// Reads a block file with one positional read of its recorded length and
+/// checks it against its recorded digest. Pure blocking I/O and hashing:
+/// takes no lock.
+pub(super) fn read_block_file(path: &Path, block: DiskBlock, label: &str) -> DiskRead {
+    let read = (|| -> std::io::Result<std::result::Result<Vec<u8>, u64>> {
+        let file = std::fs::File::open(path)?;
+        let on_disk = file.metadata()?.len();
+        if on_disk != block.len {
+            return Ok(Err(on_disk));
         }
+        let len = usize::try_from(block.len).map_err(std::io::Error::other)?;
+        let mut buf = vec![0u8; len];
+        read_exact_at(&file, &mut buf, 0)?;
+        Ok(Ok(buf))
+    })();
+    match read {
+        Ok(Ok(buf)) => match verify_hash(label, block.len, &block.digest, buf.into()) {
+            Ok(v) => DiskRead::Hit(v),
+            Err(e) => DiskRead::Mismatch(e),
+        },
+        Ok(Err(on_disk)) => DiskRead::Mismatch(normadb_types::NormaError::corrupt(format!(
+            "{label}: size {on_disk} does not match the recorded size {}",
+            block.len
+        ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskRead::Missing,
         Err(e) => DiskRead::Unreadable(e),
     }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                offset = u64::try_from(n)
+                    .ok()
+                    .and_then(|n| offset.checked_add(n))
+                    .ok_or_else(|| std::io::Error::other("file offset overflows u64"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs blocking file-system work on Tokio's blocking pool, so async worker

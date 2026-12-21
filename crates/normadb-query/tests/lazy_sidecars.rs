@@ -225,6 +225,8 @@ async fn damaged_ranges_are_corrupt() {
         small_file_limit: 0,
         ring_blocks: 0,
         ring_dir: None,
+        ram_blocks: 0,
+        resident_bytes: 0,
     };
     let (store, engine) = engine_with(&db, no_ring.clone());
     run(&engine, &hybrid(true)).await.unwrap();
@@ -280,6 +282,8 @@ async fn damaged_postings_and_resident_sections_are_corrupt() {
         small_file_limit: 0,
         ring_blocks: 0,
         ring_dir: None,
+        ram_blocks: 0,
+        resident_bytes: 0,
     };
     let text: QueryRequest = serde_json::from_value(json!({
         "query": {"text": "tipped workers minimum wage"}, "lifecycle": any_life(),
@@ -400,6 +404,8 @@ async fn damaged_paged_light_pages_are_corrupt() {
         small_file_limit: 0,
         ring_blocks: 0,
         ring_dir: None,
+        ram_blocks: 0,
+        resident_bytes: 0,
     };
     let lookup = filtered(&[S1]);
     let (_, engine) = engine_with(&db, no_ring.clone());
