@@ -18,7 +18,7 @@ use crate::acl::AclIndex;
 use super::commit::LoadedCommit;
 use super::load::{load_segment, memory_segment, scan_table, FetchLimit};
 use super::resolve::EffectivePatch;
-use super::segment::LoadedSegment;
+use super::segment::{Layering, LoadedSegment};
 
 impl LoadedCommit {
     async fn wal_edge_row(&self, eid: EdgeId) -> Result<Option<EdgeRow>> {
@@ -154,9 +154,13 @@ impl LoadedCommit {
                     continue;
                 }
                 let mut c = LoadedSegment::clone(&s);
-                if c.unlayered.is_none() {
-                    c.unlayered = Some(Arc::clone(&s));
-                }
+                c.layering
+                    .get_or_insert_with(|| Layering {
+                        base: Arc::clone(&s),
+                        patches: Vec::new(),
+                    })
+                    .patches
+                    .push(p.sha256);
                 for o in parsed.overrides_for_segment(target) {
                     let ord = c.rows.find_version_ord(o.version_id).ok_or_else(|| {
                         NormaError::corrupt(format!(

@@ -227,9 +227,17 @@ pub struct LoadedSegment {
     /// The hash of `wal/<id>.parquet` when the segment is a write-ahead
     /// log entry built in memory at adoption.
     pub(super) wal_sha: Option<Sha256>,
-    /// The segment before the delta patches of the write-ahead log were
-    /// layered onto it, when they were.
-    pub(super) unlayered: Option<Arc<Self>>,
+    /// The delta patches of the write-ahead log layered onto the segment,
+    /// when they were.
+    pub(super) layering: Option<Layering>,
+}
+
+/// The delta patches of the write-ahead log layered onto a segment: the
+/// segment before them and their file hashes, in log order.
+#[derive(Clone, Debug)]
+pub(super) struct Layering {
+    pub(super) base: Arc<LoadedSegment>,
+    pub(super) patches: Vec<Sha256>,
 }
 
 /// The key under which a loaded segment can be reused by a later commit:
@@ -257,7 +265,20 @@ impl LoadedSegment {
     /// segment.
     #[must_use]
     pub fn is_layered(&self) -> bool {
-        self.unlayered.is_some()
+        self.layering.is_some()
+    }
+
+    /// The segment's identity as far as eligibility under one read is
+    /// concerned: its reuse key and the delta patches layered onto it, in
+    /// log order (which change its effective patch but not its key).
+    #[must_use]
+    pub(crate) fn eligibility_identity(&self) -> (SegmentKey, Vec<Sha256>) {
+        (
+            self.key(),
+            self.layering
+                .as_ref()
+                .map_or_else(Vec::new, |l| l.patches.clone()),
+        )
     }
 
     /// The versions shadowed on their whole valid interval at an unbounded

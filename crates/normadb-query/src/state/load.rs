@@ -415,7 +415,7 @@ pub(super) async fn load_segment(
         nodes: NodeTable::Stored(Arc::new(StoredNodeTable::default())),
         fully_shadowed: Arc::new(OnceLock::new()),
         wal_sha: None,
-        unlayered: None,
+        layering: None,
     };
     seg.acl_rows = Arc::new(scan_table(store, &seg, "acl_sets").await?);
     Ok(seg)
@@ -496,6 +496,6 @@ pub(crate) fn memory_segment(
         memory: Some(Arc::new(data)),
         fully_shadowed: Arc::new(OnceLock::new()),
         wal_sha: None,
-        unlayered: None,
+        layering: None,
     })
 }

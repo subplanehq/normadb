@@ -31,6 +31,9 @@ use crate::context::{
     utc_today, ReadContext,
 };
 use crate::query_validate::validate_query;
+use crate::stage1::cache::{
+    EligibilityCache, EligibilityCacheStats, DEFAULT_ELIGIBILITY_CACHE_BYTES,
+};
 use crate::state::{LoadedCommit, RowCache};
 use crate::types::{
     BudgetReport, EdgeDetails, EvidencePack, ExplainReport, LookupRequest, LookupResponse,
@@ -125,6 +128,8 @@ pub struct QueryEngine {
     store: Arc<DatabaseStore>,
     commits: Mutex<CommitCache>,
     row_cache: Arc<RowCache>,
+    /// Segment eligibilities shared by every query (stage 1).
+    eligibility: Arc<EligibilityCache>,
     max_cached_commits: usize,
     today: Option<Day>,
     /// The head state the last overlay was evaluated on, shared by every
@@ -168,6 +173,7 @@ impl QueryEngine {
             store,
             commits: Mutex::new(CommitCache::default()),
             row_cache: Arc::new(RowCache::default()),
+            eligibility: Arc::new(EligibilityCache::new(DEFAULT_ELIGIBILITY_CACHE_BYTES)),
             max_cached_commits: DEFAULT_MAX_CACHED_COMMITS,
             today: None,
             overlay_base: Mutex::new(None),
@@ -206,6 +212,21 @@ impl QueryEngine {
         self
     }
 
+    /// Bounds the bytes of the stage 1 cache, which keeps the eligibility
+    /// of each segment under each read for every later query (zero
+    /// disables it).
+    #[must_use]
+    pub fn with_eligibility_cache_bytes(mut self, max_bytes: u64) -> Self {
+        self.eligibility = Arc::new(EligibilityCache::new(max_bytes));
+        self
+    }
+
+    /// The counters of the stage 1 cache.
+    #[must_use]
+    pub fn eligibility_cache_stats(&self) -> EligibilityCacheStats {
+        self.eligibility.stats()
+    }
+
     /// The number of adopted commits currently kept.
     pub fn cached_commits(&self) -> usize {
         self.commits.lock().entries.len()
@@ -239,6 +260,7 @@ impl QueryEngine {
             let mut cache = self.commits.lock();
             cache.entries.drain().map(|(_, (c, _))| c).collect()
         };
+        self.eligibility.clear();
         for c in dropped {
             self.store.cache().unpin_manifest_set(c.manifest_sha256);
         }
@@ -678,9 +700,10 @@ impl QueryEngine {
         };
         let s1 = {
             let (view, filter) = (Arc::clone(view), req.filter.clone());
+            let cache = Arc::clone(&self.eligibility);
             Arc::new(
                 off_worker("stage 1", move || {
-                    stage1::run(&view, &filter, nodes.as_ref())
+                    stage1::run(&view, &filter, nodes.as_ref(), &cache)
                 })
                 .await?,
             )

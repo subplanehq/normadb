@@ -24,7 +24,16 @@ mandatory closure and evidence packing, over a pinned manifest.
   lookup and scan responses and for edges in scans and traverse; commit
   times and batches come from `state/stamps.rs`, one manifest (and at most
   one change log) per distinct commit in the response.
-- `stage1.rs` to `stage5.rs`: the five stages.
+- `stage1.rs` to `stage5.rs`: the five stages. `stage1/cache.rs` keeps
+  each segment's eligibility (passages, eligible and undated counts) per
+  engine, shared by every query: keyed by the segment (`SegmentKey`, with
+  its state patch hash, plus the WAL delta patches layered onto it) and a
+  digest of the read (pack, `as_of`, assertion cutoff, satisfied ACL sets,
+  lifecycle, `min_tier`, excluded flags, fixed filter and resolved node
+  set), so unchanged segments stay warm across commits. Overlay and
+  reconstructed views bypass it. At most `DEFAULT_ELIGIBILITY_CACHE_BYTES`
+  (64 MiB, serialized bitmap plus a fixed per-entry overhead), least
+  recently used out first.
 
 ## Tests
 

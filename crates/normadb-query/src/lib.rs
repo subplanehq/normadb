@@ -31,6 +31,7 @@ pub(crate) mod view;
 pub use context::ReadContext;
 pub use engine::{decode_token, encode_token, result_sha256, QueryEngine, PACK_FORMAT};
 pub use scan::scan_cursor_tx;
+pub use stage1::cache::{EligibilityCacheStats, DEFAULT_ELIGIBILITY_CACHE_BYTES};
 pub use state::LoadedCommit;
 pub use types::*;
 pub use view::RECONSTRUCTION_MAX_ENTRIES;
