@@ -22,8 +22,27 @@ backend offers the conditional-write semantics the manifest log needs.
   ([semantics](../../docs/semantics.md#deleting-a-database-and-the-write-fence)).
   Every node follows `FenceTiming::protocol()`; other timings are for
   tests only.
-- `Manifest` and its parts; `ManifestCache`.
-- `TwoTierCache`, `CacheConfig`: the block cache.
+- `Manifest` and its parts. Format 4 manifests are stored as a root over
+  content-addressed segment lists (`lists/<sha256>.json`, 64 entries
+  each; `manifest::root`):
+  - `PreparedManifest::after` (through `DatabaseStore::prepare_manifest`)
+    re-encodes only the lists a commit changes.
+  - `read_manifest_header` reads a root alone, for commits whose lists GC
+    already collected.
+  - `read_manifest_uncached` reads for verification, bypassing every cache.
+- `ManifestCache`: decoded manifests and segment lists (keyed by hash),
+  within one byte budget.
+- `SegmentDigests`, `FileDigests`: the per-segment block digests sidecar
+  (`segments/<id>/digests/e<epoch>.bin`). It holds the SHA-256 of each
+  256 KiB block of every canonical and sidecar file.
+  - `write_segment_digests` writes it.
+  - `adopt_segment_digests` pins it for a manifest, so each block fetched
+    by a ranged read is verified against it.
+  - Segments without a digests sidecar fall back to whole-file
+    verification.
+- `TwoTierCache`, `CacheConfig`: the block cache (256 KiB blocks). A disk
+  ring keeps its block files across restarts and adopts them again by
+  digest instead of wiping them.
 - `MultipartConfig`: multipart upload of large segment files.
 - Feature `s3-mock`: `s3_mock::MockS3Server`, an in-process S3 server for
   other crates' tests.
@@ -31,7 +50,9 @@ backend offers the conditional-write semantics the manifest log needs.
 ## Tests
 
 `tests/backend.rs`, `tests/cache.rs`, `tests/log.rs`,
-`tests/file_upload.rs`, `tests/disk_ring.rs`, `tests/fence.rs`. `tests/power_loss.rs` stops
+`tests/file_upload.rs`, `tests/disk_ring.rs`, `tests/fence.rs`,
+`tests/segment_lists.rs`. `tests/manifest_cost.rs` (manual, `--release
+-- --ignored --nocapture`) prints the manifest prepare cost per commit. `tests/power_loss.rs` stops
 a child process after every step of every `file://` write, drops what was
 not yet synced, and checks that acknowledged commits survive and
 create-if-absent still admits one writer. `tests/s3_compat.rs` runs the

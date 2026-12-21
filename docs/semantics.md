@@ -208,8 +208,8 @@ over an interval).
 | **G-REPLAY** | Re-running a request against a retained or pinned commit with the same read context returns a byte-identical `EvidencePack` across hardware and SIMD targets. Older commits within state-history retention return a clearly labelled *reconstructed* replay with exact eligibility. |
 | **G-TIME** | Zero temporal leakage across valid, assertion, and transaction time (corpus-wide stats like BM25 `df` reflect the commit, never changing eligibility). |
 | **G-ACL** | Zero permission leakage across retrieval, closure hops, excerpts, and scans. |
-| **G-DRIFT** | Zero cross-index drift: every reader loads one manifest, and every canonical and sidecar file it reads is named and hash-verified by that manifest. |
-| **G-REBUILD** | Any `.nrmx` sidecar can be deleted and rebuilt byte-for-byte from canonical Parquet files and the manifest's Domain Pack. |
+| **G-DRIFT** | Zero cross-index drift: every reader loads one manifest, and every canonical and sidecar file it reads is named and hash-verified by that manifest, whole or block by block against the segment's digests sidecar, which the manifest names by hash. |
+| **G-REBUILD** | Any `.nrmx` sidecar can be deleted and rebuilt byte-for-byte from canonical Parquet files and the manifest's Domain Pack; a segment's block digests sidecar is a pure function of its file bytes. |
 | **G-IMMUTABLE** | Committed text and vectors never change; only state evolves through append-only history. |
 | **G-OPEN** | Every canonical fact is readable directly from open Parquet files by external engines; no fact exists only inside a sidecar. |
 | **G-LINEAR** | Each manifest carries the hash of its predecessor, forming a single tamper-evident linear history. |
@@ -389,6 +389,41 @@ evolve alongside the code. Any intentional format or determinism change bumps
 the relevant version field in code and explicitly updates
 `conformance/vectors/golden_*.json` with justification; any unexpected golden
 hash change is treated as a determinism bug.
+
+Manifest format 4, the current format, adds two things:
+
+- **Block digests.** A segment entry may name a `digests` sidecar
+  (`segments/<id>/digests/e<epoch>.bin`). For every canonical and sidecar
+  file of the segment, it holds the SHA-256 of each 256 KiB block, with the
+  block size recorded per file.
+  - Readers pin the sidecar along with the light sidecars.
+  - Every block fetched from the store is verified against it, so a cold
+    range read costs one verified ranged GET.
+  - Flush, compaction, bulk import and layout rebuilds write it.
+  - `normad verify` (the `rebuild` check) recomputes it from the file bytes.
+- **Segment lists.** The manifest root names its segments in
+  content-addressed lists.
+  - The leading full chunks of 64 entries are stored as
+    `lists/<sha256>.json` (canonical `{"segments":[...]}`).
+  - The root keeps the shorter tail and a `segment_lists` reference to each
+    list. Its hash is still the SHA-256 of the root bytes, a pure function
+    of the manifest.
+  - A commit encodes, hashes and uploads only the lists it changes, then
+    the root.
+  - `GET /v1/db/{db}/manifests/{tx}` returns the stored root bytes.
+
+Manifests of formats 1–3 and segments without a digests sidecar stay
+readable and are never rewritten:
+
+- Such a segment's files are verified whole on first read, as before.
+- Compaction replaces those segments over time.
+
+Garbage collection keeps a list while a retained or pinned manifest names
+it. Below the retention floor, a manifest's lists may be collected, just
+like its segment files:
+
+- Its root stays readable for chain verification and timestamp resolution.
+- A whole read of it answers `replay_unavailable`.
 
 Derived sidecars at a known older `kind_version` (for example lexical
 sidecars at kind version 1 after the kind version 2 analyzer change) are
