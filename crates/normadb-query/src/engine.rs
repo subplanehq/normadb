@@ -261,8 +261,10 @@ impl QueryEngine {
 
     /// The state at the head `manifest` (stored hash `sha`), shared with
     /// overlay evaluation: the base kept from the last overlay or head read
-    /// when it is the same head, loaded (O(database), off the Tokio
-    /// workers) otherwise.
+    /// when it is the same head, advanced from it with the rows of the
+    /// commits in between (O(those rows)) when it is an older head of the
+    /// same chain, and loaded (O(database)) otherwise, off the Tokio
+    /// workers.
     ///
     /// # Errors
     ///
@@ -277,7 +279,9 @@ impl QueryEngine {
     }
 
     /// The overlay base of the head `manifest` (hash `sha`): kept from the
-    /// last overlay when it is the same head, loaded otherwise.
+    /// last overlay when it is the same head, advanced from it across the
+    /// commits in between when it is an older head of the same chain
+    /// ([`OverlayBase::advanced`]), loaded otherwise.
     async fn overlay_base(
         &self,
         manifest: &Arc<Manifest>,
@@ -288,20 +292,28 @@ impl QueryEngine {
             match slot.as_mut() {
                 Some((b, used)) if b.tx() == manifest.tx && b.manifest_sha256() == sha => {
                     *used = Instant::now();
-                    Some(Arc::clone(b))
+                    return Ok(Arc::clone(b));
                 }
-                _ => None,
+                Some((b, _)) => Some(Arc::clone(b)),
+                None => None,
             }
         };
-        if let Some(b) = kept {
-            return Ok(b);
-        }
         let store = Arc::clone(&self.store);
         let m = Arc::clone(manifest);
         let handle = tokio::runtime::Handle::current();
         let base = Arc::new(
             off_workers("overlay base load", move || {
-                handle.block_on(OverlayBase::load(&store, &m, sha))
+                handle.block_on(async {
+                    let advanced = match &kept {
+                        Some(prev) => prev.advanced(&store, &m, sha).await?,
+                        None => None,
+                    };
+                    drop(kept);
+                    match advanced {
+                        Some(next) => Ok(next),
+                        None => OverlayBase::load(&store, &m, sha).await,
+                    }
+                })
             })
             .await?,
         );

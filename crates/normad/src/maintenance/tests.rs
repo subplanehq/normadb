@@ -1,10 +1,13 @@
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, ObjectStoreClient};
-use normadb_types::{BatchId, CommitKind, DbSettings, Identity, Permission, WalSettings};
-use normadb_write::build::{
-    BatchMetadata, DatabaseSnapshot, Layered, StagedBatch, SupersessionPolicy,
+use normadb_types::{
+    BatchId, CommitKind, DbSettings, Identity, Permission, Sha256, TargetType, VersionId,
+    WalSettings,
 };
-use normadb_write::commit::GroupOp;
+use normadb_write::build::{
+    BatchMetadata, DatabaseSnapshot, Layered, SnapshotView, StagedBatch, SupersessionPolicy,
+};
+use normadb_write::commit::{current_state_hash, GroupOp};
 use serde_json::json;
 
 use super::*;
@@ -267,4 +270,76 @@ async fn background_maintenance_rebuilds_stale_lexical_sidecars() {
     assert!(!handle.take_sidecar_check());
     handle.note_stale_sidecar();
     assert!(handle.take_sidecar_check());
+}
+
+fn version_state_hashes(snap: &dyn SnapshotView, ids: &[VersionId]) -> Vec<Option<Sha256>> {
+    ids.iter()
+        .map(|v| current_state_hash(snap, TargetType::Version, v.get()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_advances_its_head_state_across_commits_with_the_same_state_hashes() {
+    let store = Arc::new(DatabaseStore::new(
+        ObjectStoreClient::in_memory("db").unwrap(),
+    ));
+    let pack = DomainPack::parse(KT).unwrap();
+    normadb_write::commit::create_database(&store, &pack, None, "creator")
+        .await
+        .unwrap();
+    let writer = DbHandle::new("db", None, Arc::clone(&store), "w");
+    let reader = DbHandle::new("db", None, Arc::clone(&store), "r");
+    let policy = SupersessionPolicy::from_pack(&pack);
+    let who = Identity::new(
+        "alice",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [Permission::Read, Permission::Write],
+    )
+    .unwrap();
+    let c = writer.committer().await.unwrap();
+    c.stage_build_and_commit(&batch(1), &who).await.unwrap();
+
+    let HeadState::Engine(first) = reader.head_state().await.unwrap() else {
+        panic!("a reader without a committer reads the engine's head state");
+    };
+    let ids: Vec<VersionId> = first.snapshot().versions().map(|(v, _)| v).collect();
+    assert!(!ids.is_empty());
+    let before = version_state_hashes(first.snapshot(), &ids);
+    assert!(before.iter().all(Option::is_some));
+
+    let mut prev = first;
+    for step in 0..2 {
+        if step == 0 {
+            for n in 2..=3 {
+                c.stage_build_and_commit(&batch(n), &who).await.unwrap();
+            }
+        } else {
+            assert_eq!(
+                compact_once(&writer, Some(2)).await.unwrap(),
+                MaintenanceOutcome::Ok
+            );
+        }
+        let (head, sha) = reader.head().await.unwrap();
+        let advanced = prev
+            .advanced(&store, &head, sha)
+            .await
+            .unwrap()
+            .expect("the newer head is reached by advancing, without a load");
+        let HeadState::Engine(base) = reader.head_state().await.unwrap() else {
+            panic!("a reader without a committer reads the engine's head state");
+        };
+        assert_eq!(base.tx(), head.tx);
+        assert!(!Arc::ptr_eq(&base, &prev));
+        let loaded = DatabaseSnapshot::load_with_policy(&store, &head, policy.clone())
+            .await
+            .unwrap();
+        assert!(base.snapshot().convert::<Layered>() == loaded);
+        assert!(advanced.snapshot().convert::<Layered>() == loaded);
+        assert_eq!(version_state_hashes(base.snapshot(), &ids), before);
+        assert_eq!(version_state_hashes(&loaded, &ids), before);
+        prev = base;
+    }
+    assert!(reader.running_committer().is_none());
 }

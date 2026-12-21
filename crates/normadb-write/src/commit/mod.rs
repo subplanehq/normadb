@@ -9,6 +9,7 @@
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+mod advance;
 mod attrs;
 mod changelog;
 mod committer;

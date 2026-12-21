@@ -2,12 +2,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::build::{
-    load_segment_data, load_warm_snapshot, read_watermark, save_watermark, segment::load_wal_data,
-    ChunkSpillStore, CompactSnapshot, LoadScope, SegmentData, SpillConfig, Watermark,
+    load_segment_data, load_warm_snapshot, read_watermark, save_watermark, ChunkSpillStore,
+    CompactSnapshot, LoadScope, SegmentData, SpillConfig, Watermark,
 };
 use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
-use normadb_types::{CommitKind, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
+use normadb_types::{ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
 
+use crate::commit::advance::{live_ids, step_commit};
 use crate::commit::context::policy_of;
 
 use super::planning::MAX_SNAPSHOT_CATCH_UP;
@@ -331,54 +332,17 @@ impl Committer {
         if base_sha != c.sha {
             return Ok(None);
         }
-        let mut live: BTreeSet<SegmentId> = base
-            .segments
-            .iter()
-            .map(|s| s.id)
-            .chain(base.wal.iter().map(|w| w.id))
-            .collect();
+        let mut live = live_ids(&base);
         let mut prev_sha = c.sha;
         let snap = Arc::make_mut(&mut c.snap);
         for t in c.tx.get() + 1..=head.tx.get() {
             let tx = Tx::try_new(t)?;
-            let (m, m_sha) = store.read_manifest_arc(tx).await?;
-            if m.prev_sha256 != Some(prev_sha) || m.writer.epoch != self.epoch {
+            let Some(step) = step_commit(store, snap, tx, prev_sha, &live, self.epoch).await?
+            else {
                 return Ok(None);
-            }
-            let now: BTreeSet<SegmentId> = m
-                .segments
-                .iter()
-                .map(|s| s.id)
-                .chain(m.wal.iter().map(|w| w.id))
-                .collect();
-            let compaction = m.kind == CommitKind::Compaction;
-            if !compaction && !live.is_subset(&now) {
-                return Ok(None);
-            }
-            snap.advance_as_of(tx)?;
-            let added: Vec<SegmentEntry> = m
-                .segments
-                .iter()
-                .filter(|s| !live.contains(&s.id))
-                .cloned()
-                .collect();
-            if compaction {
-                let removed: BTreeSet<SegmentId> = live.difference(&now).copied().collect();
-                let data = load_metadata(store, &added).await?;
-                let rows: Vec<(SegmentId, &SegmentData)> =
-                    data.iter().map(|(id, d)| (*id, d)).collect();
-                snap.remap_compacted_segments(&removed, &rows);
-            } else {
-                for entry in &added {
-                    snap.apply_segment_from_store(store, entry).await?;
-                }
-            }
-            for w in m.wal.iter().filter(|w| !live.contains(&w.id)) {
-                let data = load_wal_data(store, w).await?;
-                snap.apply_segment_data(w.id, &data);
-            }
-            live = now;
-            prev_sha = m_sha;
+            };
+            live = step.live;
+            prev_sha = step.sha;
         }
         if prev_sha != sha {
             return Ok(None);
