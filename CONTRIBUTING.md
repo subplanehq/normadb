@@ -57,8 +57,8 @@ instead of skipping.
 ## Gates
 
 Run `just check` before marking a pull request ready (runs `fmt`, `clippy`,
-`doc`, `test`, `doctest`, and `lint`, including comments, ignored tests, pins,
-docs, and typos). Run additional recipes from [`justfile`](justfile) based on
+`doc`, `test`, `doctest`, `schemas-check`, and `lint`, including comments,
+ignored tests, pins, docs, and typos). Run additional recipes from [`justfile`](justfile) based on
 what changed:
 
 | You changed | Also run |
@@ -66,6 +66,7 @@ what changed:
 | Arithmetic, analyzers, canonical encoding, sidecars, builder, committer or query | `just g3` (portable `x86-64` vs `-C target-cpu=native`) |
 | `normadb-arith` | `just miri` |
 | HTTP API or an SDK | `just sdk-python` and `just sdk-ts` |
+| `schemas/` or a `normadb-protocol` type | `just schemas-check` (part of `just check`) |
 | Dependencies, `Cargo.toml` or `Cargo.lock` | `just deny` and `just msrv` |
 
 `just ci-local` runs every CI gate that needs no external service. Gate
@@ -73,10 +74,24 @@ integrity, code-comment, and ignored-test rules live in
 [AGENTS.md](AGENTS.md#1-mandatory-check-gate) and
 [AGENTS.md §3](AGENTS.md#3-code-invariants).
 
+### Published schemas
+
+`schemas/*.schema.json` are the wire contract and stay hand-written: they carry
+the patterns, bounds, descriptions, examples and `additionalProperties: false`
+the server enforces. `just schemas-check` generates a JSON Schema for every
+`normadb-protocol` wire type (the optional `schemars` feature) and compares
+each published definition with it structurally: the same property names, the
+required fields each side relies on, and types and enum values compatible in
+the direction the type travels (what the SDK sends must be accepted, what the
+server sends must parse). The contract table and the few reasoned, exact
+exceptions (`KNOWN`) live in
+[`crates/normadb-protocol/tests/schemas/main.rs`](crates/normadb-protocol/tests/schemas/main.rs);
+an exception nothing matches any more fails the check.
+
 ### MSRV and `mypy` on their own
 
-`just msrv` checks the workspace and `normadb-store --features s3-mock` on the
-MSRV toolchain. `just sdk-python-mypy` runs `mypy --strict src` without
+`just msrv` checks the workspace, `normadb-store --features s3-mock` and
+`normadb-protocol --features schemars` on the MSRV toolchain. `just sdk-python-mypy` runs `mypy --strict src` without
 building `normad`.
 
 Without a system `rustup`, install into a private directory so neither your

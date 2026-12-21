@@ -5,6 +5,7 @@ use serde_json::Value;
 
 /// One violation reported by the server (or found locally).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ErrorDetail {
     /// The rule that failed, e.g. `K9`, `K13`, `span`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -18,6 +19,7 @@ pub struct ErrorDetail {
 
 /// The `error` member of an error body.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ErrorBody {
     /// The error code, e.g. `invariant_violation`.
     pub code: String,

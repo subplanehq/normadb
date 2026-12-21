@@ -98,8 +98,29 @@ impl<'de> Deserialize<'de> for AttrSelection {
     }
 }
 
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for AttrSelection {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AttrSelection".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "oneOf": [
+                {"type": "boolean"},
+                {"type": "array", "items": {"type": "string"}, "maxItems": MAX_INCLUDE_ATTR_KEYS}
+            ]
+        })
+    }
+}
+
 /// The opt-in version metadata fields a read request asks for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct VersionProjection {
     /// Return each version's `attrs`: all of them or the listed keys.
     #[serde(default, skip_serializing_if = "AttrSelection::is_none")]
@@ -198,6 +219,7 @@ impl VersionProjection {
 
 /// The projected version metadata fields, flattened into version responses.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct VersionDetails {
     /// Present with `include_attrs`: every attribute, or those of the
     /// listed keys that are set.
@@ -228,6 +250,7 @@ pub struct VersionDetails {
 /// The projected metadata of an edge, flattened into edge scan rows and
 /// traverse entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EdgeDetails {
     /// Present with `include_reviews`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,6 +270,7 @@ pub struct EdgeDetails {
 
 /// One canonical `reviews` row of a version or edge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct VersionReviewOut {
     /// The review's ID.
     pub review_id: u64,

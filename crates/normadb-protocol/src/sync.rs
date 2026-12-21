@@ -11,6 +11,7 @@ use crate::input::{InputSpan, InputState};
 
 /// What a sync does with the items it leaves out.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SyncMode {
     /// Adds and updates the items of the request.
@@ -23,6 +24,7 @@ pub enum SyncMode {
 
 /// How an item is matched against the current version of its key.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MatchBy {
     /// Text hash and `void`.
@@ -36,6 +38,7 @@ pub enum MatchBy {
 
 /// What replaces a current version whose content changed.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateStrategy {
     /// A new version superseding the current one.
@@ -49,6 +52,7 @@ pub enum UpdateStrategy {
 
 /// What happens when an existing node has other attributes than its item.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NodeAttrsMismatch {
     /// The sync fails (K3).
@@ -61,6 +65,7 @@ pub enum NodeAttrsMismatch {
 /// What a `scoped_reconcile` sync does with an active item in scope that
 /// the request leaves out.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum MissingPolicy {
     /// Leaves it untouched.
@@ -91,6 +96,7 @@ pub enum MissingPolicy {
 
 /// The part of the database a `scoped_reconcile` sync owns.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SyncScopeFilter {
     /// Canonical URI prefix of the nodes in scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +131,7 @@ impl SyncScopeFilter {
 
 /// A passage of a synced version.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SyncPassage {
     /// Sequence number.
     pub seq: u32,
@@ -139,12 +146,17 @@ pub struct SyncPassage {
         serialize_with = "crate::vector::serialize_vectors",
         deserialize_with = "crate::vector::deserialize_vectors"
     )]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(schema_with = "crate::vector::vectors_schema")
+    )]
     pub vectors: BTreeMap<String, Vec<f32>>,
 }
 
 /// One node of a sync, with the version of one of its keys when `state`
 /// is present.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SyncItem {
     /// Canonical URI (or an alias of an existing node).
     pub uri: String,
@@ -232,6 +244,7 @@ impl SyncItem {
 
 /// One edge of a sync, matched by `(kind, src_uri, dst_uri, sync_key)`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SyncEdge {
     /// Edge kind.
     pub kind: String,
@@ -296,6 +309,7 @@ impl SyncEdge {
 
 /// A declarative sync request (`POST /v1/db/{db}/sync` and `/sync/bulk`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SyncRequest {
     /// Makes the sync idempotent (also sent as `Idempotency-Key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -402,6 +416,7 @@ impl SyncRequest {
 
 /// What a sync changes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct SyncCounts {
     /// New nodes.
@@ -433,6 +448,7 @@ pub struct SyncCounts {
 
 /// The state hash of one version or edge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StateHashEntry {
     /// `version` or `edge`.
     pub target_type: TargetType,
@@ -444,6 +460,7 @@ pub struct StateHashEntry {
 
 /// The result of a sync.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SyncOutcome {
     /// The commit holding the sync; the head when nothing changed; `None`
     /// for a dry run.

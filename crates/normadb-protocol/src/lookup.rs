@@ -13,6 +13,7 @@ use crate::scan::ScanBudget;
 
 /// A lookup request (spec 08 §5.2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LookupRequest {
     /// The read context.
     #[serde(flatten)]
@@ -66,6 +67,7 @@ impl LookupRequest {
 
 /// A half-open day interval `[from, to)`; `None` ends are `DAY_MIN`/`DAY_MAX`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EffectiveInterval {
     /// Start; `None` for `DAY_MIN`.
     #[serde(default)]
@@ -87,6 +89,7 @@ impl EffectiveInterval {
 
 /// One version of a lookup with `history: false`: an effective version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LookupCurrentVersion {
     /// The version, with `effective_from` / `effective_to`.
     #[serde(flatten)]
@@ -101,6 +104,7 @@ pub struct LookupCurrentVersion {
 
 /// One version of a lookup with `history: true` (spec 06 §10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LookupHistoryVersion {
     /// Version ID.
     pub version_id: VersionId,
@@ -147,6 +151,7 @@ pub struct LookupHistoryVersion {
 
 /// One version in a lookup result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum LookupVersion {
     /// From a `history: true` lookup (has `void` and `effective`).
@@ -219,6 +224,7 @@ impl LookupVersion {
 
 /// One resolved node of a lookup.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LookupResult<V = LookupVersion> {
     /// The node.
     pub node: NodeOut,
@@ -228,6 +234,7 @@ pub struct LookupResult<V = LookupVersion> {
 
 /// A lookup response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LookupResponse<V = LookupVersion> {
     /// The resolved read context.
     pub context: ResponseContext,
@@ -237,6 +244,7 @@ pub struct LookupResponse<V = LookupVersion> {
 
 /// A text request (spec 08 §5.3).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TextRequest {
     /// The read context.
     #[serde(flatten)]
@@ -259,6 +267,7 @@ impl TextRequest {
 
 /// One fetched span.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TextSpanOut {
     /// The span.
     pub span: Span,
@@ -268,6 +277,7 @@ pub struct TextSpanOut {
 
 /// A text response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TextResponse {
     /// The resolved read context.
     pub context: ResponseContext,
@@ -277,6 +287,7 @@ pub struct TextResponse {
 
 /// A traverse request (spec 08 §5.3).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TraverseRequest {
     /// The read context.
     #[serde(flatten)]
@@ -353,6 +364,7 @@ impl TraverseRequest {
 
 /// The state of an edge, as returned by traverse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EdgeStateOut {
     /// Start of validity.
     #[serde(default)]
@@ -378,6 +390,7 @@ pub struct EdgeStateOut {
 
 /// One traversable entry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TraverseEntry {
     /// The edge.
     pub edge_id: EdgeId,
@@ -407,6 +420,7 @@ pub struct TraverseEntry {
 
 /// A traverse response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TraverseResponse {
     /// The resolved read context.
     pub context: ResponseContext,

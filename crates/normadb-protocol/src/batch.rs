@@ -10,6 +10,7 @@ use crate::error::ErrorBody;
 
 /// The state of a batch (spec 08 §6.1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BatchState {
     /// Accepting uploads.
@@ -33,7 +34,11 @@ pub enum BatchState {
 
 /// `POST /batches`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct OpenBatchRequest {
+    /// The batch ID to open, a ULID; default one the server assigns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// The producer.
     pub producer: String,
     /// The producer's version.
@@ -55,6 +60,13 @@ impl OpenBatchRequest {
             producer: producer.into(),
             ..Default::default()
         }
+    }
+
+    /// Sets the batch ID (a ULID) instead of letting the server assign one.
+    #[must_use = "builder methods return the modified value; chain or assign it"]
+    pub fn batch_id(mut self, id: impl Into<String>) -> Self {
+        self.batch_id = Some(id.into());
+        self
     }
 
     /// Sets the producer version.
@@ -81,6 +93,7 @@ impl OpenBatchRequest {
 
 /// IDs assigned to batch-local names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AssignedIds {
     /// New node URI → node ID.
     #[serde(default)]
@@ -98,6 +111,7 @@ pub struct AssignedIds {
 
 /// `GET /batches/{id}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct BatchStatus {
     /// The batch.
     pub batch_id: String,
@@ -134,6 +148,7 @@ fn null_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
 
 /// The result of a committed batch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CommitOutcome {
     /// The batch.
     pub batch_id: String,

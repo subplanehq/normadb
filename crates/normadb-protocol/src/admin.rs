@@ -9,6 +9,7 @@ use crate::common::{is_false, redact_url, PackEcho, TimestampUs, Tx, VerifyCheck
 ///
 /// Its `Debug` output never shows a password in `storage_url`.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateDatabaseRequest {
     /// The database name.
@@ -74,6 +75,7 @@ impl CreateDatabaseRequest {
 
 /// One database of `GET /v1/databases`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DatabaseEntry {
     /// The name.
     pub name: String,
@@ -93,6 +95,7 @@ pub struct DatabaseEntry {
 
 /// The result of `GET /v1/databases`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DatabaseList {
     /// One page, sorted by name.
     pub databases: Vec<DatabaseEntry>,
@@ -103,6 +106,7 @@ pub struct DatabaseList {
 
 /// The result of `GET /v1/databases/{db}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DatabaseInfo {
     /// The name.
     pub database: String,
@@ -137,6 +141,7 @@ pub struct DatabaseInfo {
 
 /// The result of `DELETE /v1/databases/{db}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DatabaseDeleted {
     /// The name.
     pub database: String,
@@ -160,6 +165,7 @@ pub struct DatabaseDeleted {
 ///
 /// Its `Debug` output never shows a password in `storage`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct MountDatabaseRequest {
     /// The storage URL: `file:///…`, `memory:///…`, `s3://bucket/prefix`.
     pub storage: String,
@@ -230,6 +236,7 @@ impl MountDatabaseRequest {
 
 /// The result of `POST /v1/databases/{db}/mount`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DatabaseMounted {
     /// The name.
     pub database: String,
@@ -249,6 +256,7 @@ pub struct DatabaseMounted {
 
 /// The result of `POST /v1/databases/{db}/unmount`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DatabaseUnmounted {
     /// The name.
     pub database: String,
@@ -261,6 +269,7 @@ pub struct DatabaseUnmounted {
 
 /// `POST /pins`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreatePinRequest {
     /// The pin ID.
@@ -276,6 +285,7 @@ pub struct CreatePinRequest {
 
 /// A pin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Pin {
     /// The pin ID.
     pub pin_id: String,
@@ -296,6 +306,7 @@ pub struct Pin {
 
 /// The result of `PUT /pack`, and the database's pack.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PackInfo {
     /// The commit (absent when read from `head`).
     #[serde(default)]
@@ -312,6 +323,7 @@ pub struct PackInfo {
 
 /// The result of `PATCH /settings`, and the database's settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SettingsInfo {
     /// The commit (absent when read from `head`).
     #[serde(default)]
@@ -325,6 +337,7 @@ pub struct SettingsInfo {
 
 /// `POST /compact`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CompactRequest {
     /// Compact every live segment into one.
@@ -348,6 +361,7 @@ impl CompactRequest {
 
 /// The result of `POST /compact`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CompactReport {
     /// Whether anything was compacted.
     pub compacted: bool,
@@ -375,6 +389,7 @@ pub struct CompactReport {
 
 /// One issue found by a check.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct VerifyIssue {
     /// The rule.
     pub rule: String,
@@ -387,6 +402,7 @@ pub struct VerifyIssue {
 
 /// The result of one check.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CheckResult {
     /// The check.
     pub check: VerifyCheck,
@@ -405,6 +421,7 @@ pub struct CheckResult {
 
 /// The result of `POST /verify`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct VerifyReport {
     /// Whether every check passed.
     pub passed: bool,
@@ -416,6 +433,7 @@ pub struct VerifyReport {
 
 /// The result of `POST /v1/databases`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DatabaseCreated {
     /// The name.
     pub name: String,
@@ -438,6 +456,7 @@ pub struct DatabaseCreated {
 
 /// Liveness / readiness result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct HealthStatus {
     /// Whether the probe returned 2xx.
     pub ok: bool,

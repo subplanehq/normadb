@@ -15,6 +15,7 @@ use crate::rows::{
 /// A passage given inline on a version: the whole text unless
 /// `byte_start` / `byte_len` say otherwise.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InlinePassage {
     /// Sequence number (default: its position).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,6 +32,10 @@ pub struct InlinePassage {
         skip_serializing_if = "BTreeMap::is_empty",
         serialize_with = "crate::vector::serialize_vectors",
         deserialize_with = "crate::vector::deserialize_vectors"
+    )]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(schema_with = "crate::vector::vectors_schema")
     )]
     pub vectors: BTreeMap<String, Vec<f32>>,
 }
@@ -62,6 +67,7 @@ impl InlinePassage {
 
 /// A version of a mutation: a `versions` row plus inline passages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct MutateVersion {
     /// The version row.
     #[serde(flatten)]
@@ -92,6 +98,7 @@ impl MutateVersion {
 /// A state change of a mutation: a `state_changes` row plus
 /// `state_note` and `expect_state_hash`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct MutateStateChange {
     /// The state change row.
     #[serde(flatten)]
@@ -132,6 +139,7 @@ impl MutateStateChange {
 
 /// `POST /v1/db/{db}/mutate`, and the payload of a draft.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct MutateRequest {
     /// Makes the request idempotent (also sent as `Idempotency-Key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +301,7 @@ impl MutateRequest {
 /// `POST /v1/db/{db}/versions`: one version of a new node (`node`) or an
 /// existing one (`node_uri`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CreateVersionRequest {
     /// Makes the request idempotent (also sent as `Idempotency-Key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,6 +421,7 @@ impl CreateVersionRequest {
 
 /// `PATCH /v1/db/{db}/versions/{id}/state` and `…/edges/{id}/state`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StatePatchRequest {
     /// What to change.
     pub set: StatePatchSet,
@@ -490,6 +500,7 @@ impl StatePatchRequest {
 
 /// `POST /v1/db/{db}/versions/{id}/retract` and `…/edges/{id}/retract`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct RetractRequest {
     /// Audit note of the state row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,6 +551,7 @@ impl RetractRequest {
 
 /// `POST /rollback`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RollbackRequest {
     /// Batches to withdraw.
@@ -553,6 +565,7 @@ pub struct RollbackRequest {
 
 /// `POST /erase`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EraseRequest {
     /// Items to erase.
     pub targets: Vec<TargetId>,
@@ -565,6 +578,7 @@ pub struct EraseRequest {
 
 /// The result of a commit made by an admin endpoint (rollback, erase).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CommitResult {
     /// The commit.
     pub tx: Tx,

@@ -19,6 +19,7 @@ pub const MAX_SCAN_TEXT_BYTES: u32 = 65_536;
 
 /// The most UTF-8 bytes of a scan row's text prefix, 1 to 65,536; default 4,096.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct ScanTextMaxBytes(u32);
 
@@ -61,6 +62,7 @@ impl<'de> Deserialize<'de> for ScanTextMaxBytes {
 
 /// `mode` of a scan request.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ScanMode {
     /// The versions eligible on `as_of`.
@@ -72,6 +74,7 @@ pub enum ScanMode {
 
 /// `target` of a scan request: what the scan lists.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ScanTarget {
     /// Versions, in `rows`.
@@ -85,6 +88,7 @@ pub enum ScanTarget {
 
 /// `order` of a scan request: by `(valid_from, node_id, version_id)`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ScanOrder {
     /// Ascending.
@@ -96,6 +100,7 @@ pub enum ScanOrder {
 
 /// `window` of a timeline scan: `[from, to)`; `None` ends are unbounded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanWindow {
     /// Inclusive start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +112,7 @@ pub struct ScanWindow {
 
 /// `valid_from` of a scan request: bounds on each version's `valid_from`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ValidFromRange {
     /// `valid_from ≥ gte`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +130,7 @@ pub struct ValidFromRange {
 
 /// `page` of a scan request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanPage {
     /// Rows per page, 1 to 1,000; default 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +142,7 @@ pub struct ScanPage {
 
 /// `text` of a scan request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanTextOptions {
     /// The most UTF-8 bytes per row, 1 to 65,536; default 4,096; `null` is rejected.
     #[serde(default)]
@@ -143,6 +151,7 @@ pub struct ScanTextOptions {
 
 /// `budget` of a scan request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanBudget {
     /// The most bytes of canonical row JSON per page; default 4 MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,6 +161,7 @@ pub struct ScanBudget {
 /// A scan request (spec 08 §5.5): every matching version, ordered and
 /// paged.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanRequest {
     /// The read context.
     #[serde(flatten)]
@@ -341,6 +351,7 @@ impl ScanRequest {
 
 /// A version as returned by a scan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanVersionOut {
     /// Version ID.
     pub version_id: VersionId,
@@ -383,6 +394,7 @@ pub struct ScanVersionOut {
 
 /// The text prefix of a scan row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanText {
     /// The text, cut on a character boundary.
     pub text: String,
@@ -392,6 +404,7 @@ pub struct ScanText {
 
 /// One scan row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanRow {
     /// The node (survivor identity).
     pub node: NodeOut,
@@ -404,6 +417,7 @@ pub struct ScanRow {
 
 /// An edge as returned by a scan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanEdgeOut {
     /// Edge ID.
     pub edge_id: EdgeId,
@@ -441,6 +455,7 @@ pub struct ScanEdgeOut {
 
 /// One edge row of a scan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanEdgeRow {
     /// The edge.
     pub edge: ScanEdgeOut,
@@ -454,6 +469,7 @@ pub struct ScanEdgeRow {
 
 /// The state of a mention.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct MentionStateOut {
     /// The resolved node, before redirects.
     #[serde(default)]
@@ -466,6 +482,7 @@ pub struct MentionStateOut {
 
 /// A mention as returned by a scan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanMentionOut {
     /// Mention ID.
     pub mention_id: MentionId,
@@ -486,6 +503,7 @@ pub struct ScanMentionOut {
 
 /// One mention row of a scan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanMentionRow {
     /// The mention.
     pub mention: ScanMentionOut,
@@ -496,6 +514,7 @@ pub struct ScanMentionRow {
 
 /// A scan response (spec 08 §5.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScanResponse {
     /// `"0.1"`.
     pub normadb: String,

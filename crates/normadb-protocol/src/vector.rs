@@ -154,6 +154,24 @@ pub(crate) fn deserialize_vectors<'de, D: Deserializer<'de>>(
     d.deserialize_map(VectorsVisitor)
 }
 
+#[cfg(feature = "schemars")]
+pub(crate) fn vector_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "oneOf": [
+            {"type": "array", "items": {"type": "number"}},
+            {"type": "string", "contentEncoding": "base64"}
+        ]
+    })
+}
+
+#[cfg(feature = "schemars")]
+pub(crate) fn vectors_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": vector_schema(generator)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
