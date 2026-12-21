@@ -19,6 +19,17 @@ them.
 
 Run `normad --help` and `normad <command> --help` for flags.
 
+## Memory
+
+On glibc the binary re-executes itself once with `GLIBC_TUNABLES` set to
+`malloc::MALLOC_TUNABLES` (4 arenas, fixed 128 KiB trim and `mmap`
+thresholds), so memory freed after a burst of writes or evictions goes back
+to the kernel instead of holding the peak resident set. A `GLIBC_TUNABLES`
+that already sets a `glibc.malloc` tunable is kept as it is. Background
+maintenance (periodic and dirty-database runs, soft-threshold flushes, a
+stopped committer's last flush) runs at most `maintenance_concurrency` at a
+time across the process.
+
 ## Authentication
 
 `[auth]` selects one verifier, `mode = "static"` or `mode = "oidc"`, read
