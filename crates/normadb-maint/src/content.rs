@@ -41,8 +41,9 @@ use normadb_types::{
 use normadb_write::build::segment::{load_segment_data, load_wal_data, LoadScope};
 use normadb_write::build::snapshot::{parse_target_type, ItemEntry};
 use normadb_write::build::{
-    blank_review, blank_source, erasure_node, load_passage_keys, review_is_blank, source_is_blank,
-    DatabaseSnapshot, SegmentData, SnapshotView, SupersessionPolicy,
+    blank_edge, blank_mention, blank_review, blank_source, blank_version, erasure_node,
+    load_passage_keys, review_is_blank, source_is_blank, DatabaseSnapshot, SegmentData,
+    SnapshotView, SupersessionPolicy,
 };
 
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
@@ -400,25 +401,6 @@ pub(crate) fn edge_has_content(e: &EdgeRow) -> bool {
 /// Whether a mention row still carries removable content.
 pub(crate) fn mention_has_content(m: &MentionRow) -> bool {
     !m.surface.is_empty() || m.expected_kind.is_some()
-}
-
-fn blank_version(v: &mut VersionRow) {
-    v.title = None;
-    v.text_len = 0;
-    v.text_sha256 = Sha256::digest(b"");
-    v.attrs.clear();
-    v.evidence.clear();
-}
-
-fn blank_edge(e: &mut EdgeRow) {
-    e.evidence = None;
-    e.target_span = None;
-    e.attrs.clear();
-}
-
-fn blank_mention(m: &mut MentionRow) {
-    m.surface.clear();
-    m.expected_kind = None;
 }
 
 /// Whether a version row still carries what `removal` removes.
