@@ -41,9 +41,8 @@ impl DatabaseStore {
     }
 
     /// Commits an already validated and encoded manifest (see
-    /// [`PreparedManifest`]): checks its predecessor and fencing, creates
-    /// `manifests/<tx>.json` with create-if-absent, records it as this
-    /// store's known head, and updates `_head.json` best-effort.
+    /// [`PreparedManifest`]): [`DatabaseStore::publish_prepared_manifest`],
+    /// then [`DatabaseStore::sync_published`].
     ///
     /// # Errors
     ///
@@ -52,9 +51,46 @@ impl DatabaseStore {
         &self,
         prepared: &PreparedManifest,
     ) -> Result<Option<Sha256>> {
+        let Some(sha) = self.publish_prepared_manifest(prepared).await? else {
+            return Ok(None);
+        };
+        self.sync_published(prepared.manifest().tx).await?;
+        Ok(Some(sha))
+    }
+
+    /// Publishes an already validated and encoded manifest: checks its
+    /// predecessor and fencing, creates `manifests/<tx>.json` with
+    /// create-if-absent and records it as this store's known head, without
+    /// waiting for a local directory to sync its new entry. The commit is
+    /// visible from here on but must not be acknowledged before
+    /// [`DatabaseStore::sync_published`] returns. Every pending directory,
+    /// the predecessor's entry included, is synced before the create, so a
+    /// manifest is never published before its predecessor is durable.
+    ///
+    /// # Errors
+    ///
+    /// As [`DatabaseStore::commit_manifest`].
+    pub async fn publish_prepared_manifest(
+        &self,
+        prepared: &PreparedManifest,
+    ) -> Result<Option<Sha256>> {
         self.validate_manifest_predecessor(prepared.manifest())
             .await?;
         self.write_manifest(prepared).await
+    }
+
+    /// Makes every manifest this store published durable, then points
+    /// `_head.json` at `tx` best-effort.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` when a local directory cannot be synced.
+    pub async fn sync_published(&self, tx: Tx) -> Result<()> {
+        self.client().sync_published().await?;
+        if let Err(e) = self.write_head_hint(tx).await {
+            warn!(tx = %tx, error = %e, "head hint update failed (commit is durable)");
+        }
+        Ok(())
     }
 
     async fn validate_manifest_predecessor(&self, manifest: &Manifest) -> Result<()> {
@@ -95,7 +131,10 @@ impl DatabaseStore {
         }))
         .await?;
         let issued_at = Instant::now();
-        if !self.client().put_if_absent(&path, bytes.clone()).await?
+        if !self
+            .client()
+            .put_if_absent_published(&path, bytes.clone())
+            .await?
             && (manifest.kind == CommitKind::Epoch
                 || self.client().get_opt(&path).await?.as_ref() != Some(bytes))
         {
@@ -108,9 +147,6 @@ impl DatabaseStore {
             .fold(bytes.len(), usize::saturating_add);
         self.cache_manifest(Arc::clone(manifest), sha, lists, list_len);
         self.advance_head((Arc::clone(manifest), sha), issued_at);
-        if let Err(e) = self.write_head_hint(manifest.tx).await {
-            warn!(tx = %manifest.tx, error = %e, "head hint update failed (commit is durable)");
-        }
         Ok(Some(sha))
     }
 }
