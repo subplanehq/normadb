@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use normadb_types::{PassageOrd, Result};
+use normadb_types::{NormaError, PassageOrd, Result};
 use roaring::RoaringBitmap;
 
 use crate::container::SidecarKind;
@@ -13,6 +13,33 @@ use crate::paged::{
 use super::cursor::PostingsCursor;
 use super::dict::{dlen_mismatch, dlen_sum, for_each_eligible, posting_bounds, LexicalDict};
 use super::types::TermInfo;
+
+/// One walk of a term's posting list over an eligible set, as
+/// [`LazyLexicalSidecar::doc_len_pages`] made it.
+#[derive(Clone, Debug)]
+pub struct WalkedPostings {
+    /// `(passage, tf)` of every eligible posting before the walk stopped,
+    /// in passage order.
+    pub postings: Vec<(PassageOrd, u32)>,
+    /// The error that stopped the walk.
+    pub error: Option<NormaError>,
+}
+
+impl WalkedPostings {
+    /// Calls `f` on the walked postings as
+    /// [`LazyLexicalSidecar::for_each_eligible_posting`] did, then returns
+    /// the error that stopped the walk.
+    ///
+    /// # Errors
+    ///
+    /// The first error `f` returns, else the walk's error.
+    pub fn replay(&self, mut f: impl FnMut(PassageOrd, u32) -> Result<()>) -> Result<()> {
+        for &(p, tf) in &self.postings {
+            f(p, tf)?;
+        }
+        self.error.clone().map_or(Ok(()), Err)
+    }
+}
 
 /// A lexical sidecar whose `post` section may stay in the file
 /// ([`crate::lazy`]) and whose `dlen` may be read by pages
@@ -157,30 +184,37 @@ impl LazyLexicalSidecar {
 
     /// The `dlen` pages holding the document lengths of every posting of
     /// `terms` whose passage is in `eligible`, walking the posting lists in
-    /// `fetched`; none when `dlen` is resident. A posting list that cannot
-    /// be walked stops its walk: the pages planned so far are kept, and the
-    /// scoring walk reports the error.
+    /// `fetched`, with what each walk found so scoring need not walk the
+    /// lists again; none when `dlen` is resident. A posting list that
+    /// cannot be walked stops the walks: its error is kept in its
+    /// [`WalkedPostings`], and later terms are not walked.
     #[must_use]
     pub fn doc_len_pages(
         &self,
         terms: &[TermInfo],
         eligible: &RoaringBitmap,
         fetched: &FetchedRanges,
-    ) -> PagePlan {
+    ) -> (PagePlan, Vec<WalkedPostings>) {
         let mut plan = PagePlan::new();
+        let mut walks = Vec::new();
         if self.dlen.is_resident() || eligible.is_empty() {
-            return plan;
+            return (plan, walks);
         }
         for info in terms {
-            let walked = self.for_each_eligible_posting(info, eligible, fetched, |p, _| {
+            let mut postings = Vec::new();
+            let walked = self.for_each_eligible_posting(info, eligible, fetched, |p, tf| {
                 self.dlen.plan_index(&mut plan, p.index());
+                postings.push((p, tf));
                 Ok(())
             });
-            if walked.is_err() {
+            let error = walked.err();
+            let stop = error.is_some();
+            walks.push(WalkedPostings { postings, error });
+            if stop {
                 break;
             }
         }
-        plan
+        (plan, walks)
     }
 
     /// The file ranges of planned `dlen` pages; empty when `dlen` is

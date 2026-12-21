@@ -14,10 +14,10 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 use normadb_arith::vector::quantize_sq8;
 use normadb_sidecar::{
-    Bm25Params, Bm25Stats, Bm25TermScorer, FetchedRanges, LazyVectorSidecar, PagePlan, PageSet,
-    TermInfo, VectorSearchOptions, VectorSearchPlan,
+    FetchedRanges, LazyVectorSidecar, PagePlan, PageSet, TermInfo, VectorSearchOptions,
+    VectorSearchPlan, WalkedPostings,
 };
-use normadb_types::{NormaError, PassageOrd, Result, VersionId, VersionOrd};
+use normadb_types::{NormaError, Result, VersionId, VersionOrd};
 use rayon::prelude::*;
 
 use crate::stage1::{SegmentEligibility, Stage1};
@@ -26,7 +26,10 @@ use crate::types::{QueryInput, RetrievalConfig, VectorMode};
 use crate::util::off_worker;
 use crate::view::{VRef, View};
 
+mod lexical;
 mod vector;
+
+use lexical::{lexical_channel, lexical_terms, plan_lexical, LexicalTerm};
 
 /// One scored passage.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -119,14 +122,17 @@ struct VectorPrefetch {
 }
 
 /// What [`prepare`] made for stage 2 to score over: per vector space and
-/// segment, the search plan and its range-read codes; per lexical field and
-/// segment, the range-read posting lists and the paged document lengths of
-/// the passages they score.
+/// segment, the search plan and its range-read codes; the query's lexical
+/// terms; per lexical field and segment, the range-read posting lists and
+/// the paged document lengths of the passages they score, with the
+/// eligible postings the paging plan walked.
 #[derive(Debug, Default)]
 pub(crate) struct Prefetched {
     vectors: BTreeMap<String, BTreeMap<usize, VectorPrefetch>>,
+    lexical_terms: Option<Result<Vec<LexicalTerm>>>,
     lexical: BTreeMap<String, BTreeMap<usize, FetchedRanges>>,
     dlen: BTreeMap<String, BTreeMap<usize, PageSet>>,
+    walked: BTreeMap<(usize, usize), WalkedPostings>,
 }
 
 /// Nothing fetched (a resident sidecar, or nothing to read).
@@ -213,8 +219,16 @@ pub(crate) async fn prepare(
             .or_default()
             .insert(seg, VectorPrefetch { plan, fetched });
     }
-    let mut term_infos: BTreeMap<(String, usize), Vec<TermInfo>> = BTreeMap::new();
-    for ((field, seg), (ranges, infos)) in plan_lexical(view, s1, query) {
+    if let Some(text) = query.text.as_deref().filter(|t| !t.is_empty()) {
+        let lang = query.lang.as_deref().unwrap_or("");
+        out.lexical_terms = Some(lexical_terms(view, text, lang));
+    }
+    let mut term_infos: BTreeMap<(String, usize), Vec<(usize, TermInfo)>> = BTreeMap::new();
+    let terms = match &out.lexical_terms {
+        Some(Ok(terms)) => terms.as_slice(),
+        Some(Err(_)) | None => &[],
+    };
+    for ((field, seg), (ranges, infos)) in plan_lexical(view, s1, terms) {
         if !ranges.is_empty() {
             wanted.push((SidecarFamily::Lexical, field.clone(), seg, ranges));
         }
@@ -250,7 +264,12 @@ pub(crate) async fn prepare(
         }
     }
     let mut reads = Vec::new();
-    for (field, seg, plan) in plan_doc_lengths(view, s1, &out, term_infos).await? {
+    for (field, seg, plan, walks) in plan_doc_lengths(view, s1, &out, term_infos).await? {
+        out.walked
+            .extend(walks.into_iter().map(|(t, w)| ((t, seg), w)));
+        if plan.is_empty() {
+            continue;
+        }
         reads.push(async move {
             let pages = commit.dlen_pages(seg, &field, &plan, limit).await?;
             Ok::<_, NormaError>((field, seg, pages))
@@ -266,14 +285,18 @@ pub(crate) async fn prepare(
     Ok(out)
 }
 
-type DocLengthWork = (String, usize, Vec<TermInfo>, FetchedRanges);
+type DocLengthWork = (String, usize, Vec<(usize, TermInfo)>, FetchedRanges);
+
+/// Per `(field, segment)` with paged `dlen`, the pages to read and, per
+/// term index, the eligible postings the planning walk found.
+type DocLengthPlans = Vec<(String, usize, PagePlan, Vec<(usize, WalkedPostings)>)>;
 
 async fn plan_doc_lengths(
     view: &View,
     s1: &Arc<Stage1>,
     pre: &Prefetched,
-    term_infos: BTreeMap<(String, usize), Vec<TermInfo>>,
-) -> Result<Vec<(String, usize, PagePlan)>> {
+    term_infos: BTreeMap<(String, usize), Vec<(usize, TermInfo)>>,
+) -> Result<DocLengthPlans> {
     let mut work: Vec<DocLengthWork> = Vec::new();
     let mut units = 0u64;
     for ((field, seg), infos) in term_infos {
@@ -286,7 +309,7 @@ async fn plan_doc_lengths(
         if paged && !infos.is_empty() {
             units = infos
                 .iter()
-                .fold(units, |u, i| u.saturating_add(u64::from(i.df)));
+                .fold(units, |u, (_, i)| u.saturating_add(u64::from(i.df)));
             let fetched = pre.lexical(&field, seg).clone();
             work.push((field, seg, infos, fetched));
         }
@@ -300,8 +323,10 @@ async fn plan_doc_lengths(
         map_ordered(&work, units, |(field, seg, infos, fetched)| {
             let lx = commit.segments.get(*seg)?.lexical_loaded(field)?;
             let eligible = &s1.of(*seg)?.passages;
-            let plan = lx.doc_len_pages(infos, eligible, fetched);
-            (!plan.is_empty()).then(|| (field.clone(), *seg, plan))
+            let only: Vec<TermInfo> = infos.iter().map(|&(_, i)| i).collect();
+            let (plan, walks) = lx.doc_len_pages(&only, eligible, fetched);
+            let walks = infos.iter().map(|&(t, _)| t).zip(walks).collect();
+            Some((field.clone(), *seg, plan, walks))
         })
         .into_iter()
         .flatten()
@@ -431,55 +456,6 @@ fn plan_vector_searches(
     .collect()
 }
 
-/// Per `(field, segment)`, the posting-list ranges stage 2 scores over
-/// and the entries of the terms found. Mirrors the reads of
-/// [`lexical_channel`]; anything it would fail on is skipped. Term lookups
-/// in the resident dictionaries are cheap, so this runs inline.
-fn plan_lexical(view: &View, s1: &Stage1, query: &QueryInput) -> LexicalPlans {
-    let mut plan = LexicalPlans::new();
-    let Some(text) = query.text.as_deref().filter(|t| !t.is_empty()) else {
-        return plan;
-    };
-    let segments = &view.commit.segments;
-    let lang = query.lang.as_deref().unwrap_or("");
-    for field in &view.pack().definition().lexical_field {
-        let Some(analyzer) = view.commit.analyzers.analyzer_for_field(&field.name, lang) else {
-            continue;
-        };
-        let terms = analyzer.analyze_query_terms(text);
-        let docs = view
-            .commit
-            .lexical_stats
-            .get(&field.name)
-            .map_or(0, |s| s.docs);
-        if docs == 0 || terms.is_empty() {
-            continue;
-        }
-        for (si, seg) in segments.iter().enumerate() {
-            if s1.of(si).is_none_or(|e| e.passages.is_empty()) {
-                continue;
-            }
-            let Some(lx) = seg.lexical_loaded(&field.name) else {
-                continue;
-            };
-            for term in &terms {
-                let Ok(Some(info)) = lx.lookup_term(term.as_bytes()) else {
-                    continue;
-                };
-                let Ok(range) = lx.posting_fetch_range(&info) else {
-                    continue;
-                };
-                let (ranges, infos) = plan.entry((field.name.clone(), si)).or_default();
-                ranges.extend(range);
-                infos.push(info);
-            }
-        }
-    }
-    plan
-}
-
-type LexicalPlans = BTreeMap<(String, usize), (Vec<Range<u64>>, Vec<TermInfo>)>;
-
 /// Step 1 of [`prepare`]: the heavy sidecars, resident sections only.
 async fn load_sidecars(view: &View, s1: &Stage1, query: &QueryInput) -> Result<()> {
     let commit = &view.commit;
@@ -565,166 +541,6 @@ fn search_options(cfg: &RetrievalConfig) -> VectorSearchOptions {
     }
 }
 
-/// One `(field, term)` with its boost, scorer index and per-segment
-/// dictionary entries.
-type TermPlan<'a> = (&'a str, u64, usize, Vec<(usize, TermInfo)>);
-
-/// One `(field, term)` to score in one segment.
-struct TermWork<'a> {
-    field: &'a str,
-    boost: u64,
-    /// Computed once per `(field, term)`; an error is raised only when a
-    /// posting is actually scored, as per-posting scoring did.
-    scorer: &'a Result<Bm25TermScorer>,
-    info: TermInfo,
-}
-
-fn lexical_channel(
-    view: &View,
-    s1: &Stage1,
-    (text, lang): (&str, &str),
-    cfg: &RetrievalConfig,
-    pre: &Prefetched,
-) -> Result<Channel> {
-    let pack = view.pack();
-    let bm = pack.definition().bm25;
-    let params = Bm25Params {
-        k1_milli: bm.k1_milli,
-        b_milli: bm.b_milli,
-    };
-    let segments = &view.commit.segments;
-    let lexical = |si: usize, field: &str| {
-        segments
-            .get(si)
-            .and_then(|seg| seg.lexical_loaded(field))
-            .ok_or_else(|| NormaError::corrupt("lexical sidecar not loaded before stage 2"))
-    };
-    let mut scorers: Vec<Result<Bm25TermScorer>> = Vec::new();
-    let mut plan: Vec<TermPlan<'_>> = Vec::new();
-    for field in &pack.definition().lexical_field {
-        let Some(analyzer) = view.commit.analyzers.analyzer_for_field(&field.name, lang) else {
-            continue;
-        };
-        let terms = analyzer.analyze_query_terms(text);
-        let stats = view
-            .commit
-            .lexical_stats
-            .get(&field.name)
-            .copied()
-            .unwrap_or_default();
-        if stats.docs == 0 || terms.is_empty() {
-            continue;
-        }
-        for term in &terms {
-            let mut df = 0u64;
-            let mut infos = Vec::new();
-            for (si, seg) in segments.iter().enumerate() {
-                if !seg.heavy_has_lexical(&field.name) {
-                    continue;
-                }
-                if let Some(info) = lexical(si, &field.name)?.lookup_term(term.as_bytes())? {
-                    df += u64::from(info.df);
-                    infos.push((si, info));
-                }
-            }
-            if df == 0 {
-                continue;
-            }
-            let st = Bm25Stats {
-                docs: stats.docs,
-                total_len: stats.total_len,
-                df: df.min(stats.docs),
-            };
-            scorers.push(Bm25TermScorer::new(st, params));
-            plan.push((
-                &field.name,
-                u64::from(field.boost),
-                scorers.len() - 1,
-                infos,
-            ));
-        }
-    }
-    let mut per_seg: BTreeMap<usize, Vec<TermWork<'_>>> = BTreeMap::new();
-    for (field, boost, sc, infos) in &plan {
-        for (si, info) in infos {
-            let Some(elig) = s1.of(*si) else {
-                continue;
-            };
-            if elig.passages.is_empty() {
-                continue;
-            }
-            per_seg.entry(*si).or_default().push(TermWork {
-                field,
-                boost: *boost,
-                scorer: &scorers[*sc],
-                info: *info,
-            });
-        }
-    }
-    let work: Vec<(usize, Vec<TermWork<'_>>)> = per_seg.into_iter().collect();
-    let units: u64 = work
-        .iter()
-        .flat_map(|(_, terms)| terms.iter().map(|t| u64::from(t.info.df)))
-        .sum();
-    let per_segment = map_ordered(&work, units, |(si, terms)| -> Result<Vec<PassageHit>> {
-        let si = *si;
-        let elig = &s1
-            .of(si)
-            .ok_or_else(|| NormaError::corrupt("segment without eligibility"))?
-            .passages;
-        let mut scores: BTreeMap<u32, u64> = BTreeMap::new();
-        for t in terms {
-            let lx = lexical(si, t.field)?;
-            let dlen = pre.dlen(t.field, si);
-            let add_posting = |p: PassageOrd, tf: u32| -> Result<()> {
-                let scorer = t.scorer.as_ref().map_err(Clone::clone)?;
-                let dl = lx
-                    .doc_len(p, dlen)?
-                    .ok_or_else(|| NormaError::corrupt("posting past the passage count"))?;
-                let add = scorer
-                    .score(tf, dl)?
-                    .checked_mul(t.boost)
-                    .ok_or_else(|| NormaError::arithmetic("lexical score overflow"))?;
-                let slot = scores.entry(p.get()).or_insert(0);
-                *slot = slot
-                    .checked_add(add)
-                    .ok_or_else(|| NormaError::arithmetic("lexical score overflow"))?;
-                Ok(())
-            };
-            lx.for_each_eligible_posting(&t.info, elig, pre.lexical(t.field, si), add_posting)?;
-        }
-        let mut hits = Vec::with_capacity(scores.len());
-        for (p, score) in scores {
-            let (vid, vord, seqrank) = passage_ids(view, si, p)
-                .ok_or_else(|| NormaError::corrupt("posting outside the rows sidecar"))?;
-            hits.push(PassageHit {
-                seg: si,
-                pord: p,
-                vid,
-                vord,
-                seqrank,
-                score: i128::from(score),
-            });
-        }
-        Ok(hits)
-    });
-    let per_segment = per_segment.into_iter().collect::<Result<Vec<_>>>()?;
-    let mut hits = Vec::with_capacity(per_segment.iter().map(Vec::len).sum());
-    for h in per_segment {
-        hits.extend(h);
-    }
-    top_hits(
-        &mut hits,
-        usize::try_from(cfg.candidates).unwrap_or(usize::MAX),
-    );
-    Ok(Channel {
-        name: "lexical".to_owned(),
-        weight: pack.definition().rerank.lexical_weight,
-        hits,
-        version_rank: BTreeMap::new(),
-    })
-}
-
 /// Runs stage 2 over the bytes [`prepare`] fetched.
 pub(crate) fn run(
     view: &View,
@@ -748,10 +564,8 @@ pub(crate) fn run(
             &mut lists,
         )?);
     }
-    if let Some(text) = query.text.as_deref().filter(|t| !t.is_empty()) {
-        let lang = query.lang.as_deref().unwrap_or("");
-        out.channels
-            .push(lexical_channel(view, s1, (text, lang), cfg, pre)?);
+    if query.text.as_deref().is_some_and(|t| !t.is_empty()) {
+        out.channels.push(lexical_channel(view, s1, cfg, pre)?);
     }
     out.lists_probed = lists;
 
