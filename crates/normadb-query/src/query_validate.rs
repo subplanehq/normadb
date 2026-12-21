@@ -8,10 +8,10 @@ const MAX_TOP_K: u32 = 100;
 const MAX_CANDIDATES: u32 = 2_000;
 
 pub(crate) fn validate_query(req: &QueryRequest) -> Result<()> {
-    let has_text = req.query.text.as_deref().is_some_and(|t| !t.is_empty());
-    if !has_text && req.query.vectors.is_empty() {
+    let given = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.is_empty());
+    if !given(&req.query.text) && !given(&req.query.phrase) && req.query.vectors.is_empty() {
         return Err(NormaError::invalid_request(
-            "a query needs query.text or query.vectors",
+            "a query needs query.text, query.phrase or query.vectors",
         ));
     }
     let r = &req.retrieval;

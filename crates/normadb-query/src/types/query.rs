@@ -43,6 +43,10 @@ pub struct QueryInput {
     /// Enables the lexical channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Enables the lexical channel in phrase mode, over the lexical fields
+    /// with `positions = true`; not with `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phrase: Option<String>,
     /// Selects per-language analyzers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,

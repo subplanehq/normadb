@@ -67,14 +67,21 @@ fn check_attrs(sel: &AttrSelection) -> Result<()> {
     )
 }
 
-/// Checks a query locally: text or a vector, and `retrieval.top_k`.
+/// Checks a query locally: text, a phrase or a vector (text and phrase
+/// exclusive), and `retrieval.top_k`.
 pub(crate) fn check_query(req: &QueryRequest) -> Result<()> {
     check_read(&req.read)?;
-    let has_text = req.query.text.as_deref().is_some_and(|t| !t.is_empty());
+    let given = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.is_empty());
+    let (has_text, has_phrase) = (given(&req.query.text), given(&req.query.phrase));
     ensure(
-        has_text || !req.query.vectors.is_empty(),
+        !(has_text && has_phrase),
+        "query.phrase",
+        "give text or phrase, not both",
+    )?;
+    ensure(
+        has_text || has_phrase || !req.query.vectors.is_empty(),
         "query.text",
-        "a query needs text or a vector",
+        "a query needs text, a phrase or a vector",
     )?;
     ensure(
         in_range(req.retrieval.as_ref().and_then(|r| r.top_k), MAX_TOP_K),

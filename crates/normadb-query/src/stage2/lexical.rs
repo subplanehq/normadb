@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 
@@ -10,7 +10,7 @@ use normadb_types::{NormaError, PassageOrd, Result};
 use roaring::RoaringBitmap;
 
 use crate::stage1::Stage1;
-use crate::types::RetrievalConfig;
+use crate::types::{QueryInput, RetrievalConfig};
 use crate::view::View;
 
 use super::{
@@ -18,13 +18,14 @@ use super::{
 };
 
 /// Per `(field, segment)`, the posting-list ranges stage 2 scores over
-/// and the entries of the terms found, with their index in `terms`. A
-/// posting list whose range cannot be computed is skipped: scoring reports
-/// its error. Runs inline.
-pub(super) fn plan_lexical(view: &View, s1: &Stage1, terms: &[LexicalTerm]) -> LexicalPlans {
+/// (and, for a phrase, the positions ranges it matches with) and the
+/// entries of the terms found, with their index in `terms`. A list whose
+/// range cannot be computed is skipped: scoring or matching reports its
+/// error. Runs inline.
+pub(super) fn plan_lexical(view: &View, s1: &Stage1, terms: &LexicalTerms) -> LexicalPlans {
     let mut plan = LexicalPlans::new();
     let segments = &view.commit.segments;
-    for (t, term) in terms.iter().enumerate() {
+    for (t, term) in terms.terms.iter().enumerate() {
         for &(si, info) in &term.infos {
             if s1.of(si).is_none_or(|e| e.passages.is_empty()) {
                 continue;
@@ -37,6 +38,9 @@ pub(super) fn plan_lexical(view: &View, s1: &Stage1, terms: &[LexicalTerm]) -> L
             };
             let (ranges, infos) = plan.entry((term.field.clone(), si)).or_default();
             ranges.extend(range);
+            if terms.mode == LexicalMode::Phrase {
+                ranges.extend(lx.positions_fetch_range(&info).ok().flatten());
+            }
             infos.push((t, info));
         }
     }
@@ -49,12 +53,53 @@ pub(super) type LexicalPlans = BTreeMap<(String, usize), (Vec<Range<u64>>, Vec<(
 /// per-segment dictionary entries.
 #[derive(Debug)]
 pub(super) struct LexicalTerm {
-    field: String,
+    pub(super) field: String,
     boost: u64,
     /// Computed once per `(field, term)`; an error is raised only when a
     /// posting is actually scored, as per-posting scoring did.
     scorer: Result<Bm25TermScorer>,
-    infos: Vec<(usize, TermInfo)>,
+    pub(super) infos: Vec<(usize, TermInfo)>,
+}
+
+/// What the lexical channel searches for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LexicalMode {
+    /// The distinct analysed query terms, in every lexical field.
+    Terms,
+    /// The analysed phrase, in the lexical fields with positions: only the
+    /// passages where its tokens occur consecutively score.
+    Phrase,
+}
+
+impl LexicalMode {
+    /// The lexical search of a query and its text; `None` without one.
+    pub(crate) fn of(query: &QueryInput) -> Option<(Self, &str)> {
+        fn given(t: &Option<String>) -> Option<&str> {
+            t.as_deref().filter(|t| !t.is_empty())
+        }
+        match (given(&query.text), given(&query.phrase)) {
+            (Some(text), _) => Some((Self::Terms, text)),
+            (None, Some(phrase)) => Some((Self::Phrase, phrase)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// The phrase of one lexical field: per phrase token, in order, the index
+/// of its term in [`LexicalTerms::terms`].
+#[derive(Debug)]
+pub(super) struct FieldPhrase {
+    pub(super) field: String,
+    pub(super) tokens: Vec<usize>,
+}
+
+/// The analysed query: its terms in field then term order, and in phrase
+/// mode the phrase of every field that can match it.
+#[derive(Debug)]
+pub(super) struct LexicalTerms {
+    pub(super) mode: LexicalMode,
+    pub(super) terms: Vec<LexicalTerm>,
+    pub(super) phrases: Vec<FieldPhrase>,
 }
 
 /// One `(field, term)` to score in one segment.
@@ -75,10 +120,16 @@ fn loaded_lexical<'v>(view: &'v View, si: usize, field: &str) -> Result<&'v Lazy
         .ok_or_else(|| NormaError::corrupt("lexical sidecar not loaded before stage 2"))
 }
 
-/// The query's terms in every lexical field, in field then term order,
-/// with the dictionary entries of every segment holding them (document
-/// frequencies are global).
-pub(super) fn lexical_terms(view: &View, text: &str, lang: &str) -> Result<Vec<LexicalTerm>> {
+/// The query's terms in every lexical field it searches, in field then
+/// term order, with the dictionary entries of every segment holding them
+/// (document frequencies are global). In phrase mode a field's terms are
+/// the phrase's distinct tokens, and a field where one of them occurs
+/// nowhere is left out, as no passage can match it.
+pub(super) fn lexical_terms(
+    view: &View,
+    (mode, text): (LexicalMode, &str),
+    lang: &str,
+) -> Result<LexicalTerms> {
     let pack = view.pack();
     let bm = pack.definition().bm25;
     let params = Bm25Params {
@@ -86,12 +137,22 @@ pub(super) fn lexical_terms(view: &View, text: &str, lang: &str) -> Result<Vec<L
         b_milli: bm.b_milli,
     };
     let segments = &view.commit.segments;
-    let mut out = Vec::new();
+    let mut out = LexicalTerms {
+        mode,
+        terms: Vec::new(),
+        phrases: Vec::new(),
+    };
     for field in &pack.definition().lexical_field {
+        if mode == LexicalMode::Phrase && !field.positions {
+            continue;
+        }
         let Some(analyzer) = view.commit.analyzers.analyzer_for_field(&field.name, lang) else {
             continue;
         };
-        let terms = analyzer.analyze_query_terms(text);
+        let (terms, tokens) = match mode {
+            LexicalMode::Terms => (analyzer.analyze_query_terms(text), Vec::new()),
+            LexicalMode::Phrase => phrase_terms(analyzer.analyze_phrase(text)),
+        };
         let stats = view
             .commit
             .lexical_stats
@@ -101,6 +162,8 @@ pub(super) fn lexical_terms(view: &View, text: &str, lang: &str) -> Result<Vec<L
         if stats.docs == 0 || terms.is_empty() {
             continue;
         }
+        let first = out.terms.len();
+        let mut missing = false;
         for term in &terms {
             let mut df = 0u64;
             let mut infos = Vec::new();
@@ -116,6 +179,7 @@ pub(super) fn lexical_terms(view: &View, text: &str, lang: &str) -> Result<Vec<L
                 }
             }
             if df == 0 {
+                missing = true;
                 continue;
             }
             let st = Bm25Stats {
@@ -123,15 +187,42 @@ pub(super) fn lexical_terms(view: &View, text: &str, lang: &str) -> Result<Vec<L
                 total_len: stats.total_len,
                 df: df.min(stats.docs),
             };
-            out.push(LexicalTerm {
+            out.terms.push(LexicalTerm {
                 field: field.name.clone(),
                 boost: u64::from(field.boost),
                 scorer: Bm25TermScorer::new(st, params),
                 infos,
             });
         }
+        if mode == LexicalMode::Phrase {
+            if missing {
+                out.terms.truncate(first);
+            } else {
+                out.phrases.push(FieldPhrase {
+                    field: field.name.clone(),
+                    tokens: tokens.iter().map(|t| first + t).collect(),
+                });
+            }
+        }
     }
     Ok(out)
+}
+
+/// The distinct tokens of a phrase in order of first occurrence, and per
+/// token the index of its distinct token.
+fn phrase_terms(tokens: Vec<String>) -> (Vec<String>, Vec<usize>) {
+    let mut terms: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut order = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        match terms.iter().position(|d| *d == t) {
+            Some(i) => order.push(i),
+            None => {
+                order.push(terms.len());
+                terms.push(t);
+            }
+        }
+    }
+    (terms, order)
 }
 
 /// Per-passage score sums of one segment, sorted by passage. A term's
@@ -226,17 +317,17 @@ pub(super) fn lexical_channel(
     pre: &Prefetched,
 ) -> Result<Channel> {
     let terms: &[LexicalTerm] = match &pre.lexical_terms {
-        Some(Ok(terms)) => terms,
+        Some(Ok(terms)) => &terms.terms,
         Some(Err(e)) => return Err(e.clone()),
         None => &[],
     };
     let mut per_seg: BTreeMap<usize, Vec<TermWork<'_>>> = BTreeMap::new();
     for (t, term) in terms.iter().enumerate() {
         for &(si, info) in &term.infos {
-            let Some(elig) = s1.of(si) else {
-                continue;
-            };
-            if elig.passages.is_empty() {
+            if pre
+                .eligible(s1, &term.field, si)
+                .is_none_or(|e| e.is_empty())
+            {
                 continue;
             }
             per_seg.entry(si).or_default().push(TermWork {
@@ -314,13 +405,17 @@ fn score_chunk(
     c: &Chunk<'_>,
 ) -> std::result::Result<Vec<PassageHit>, ChunkError> {
     let (si, start) = (c.si, *c.passages.start());
-    let elig = &s1
-        .of(si)
-        .ok_or_else(|| (0, start, NormaError::corrupt("segment without eligibility")))?
-        .passages;
-    let within: OnceCell<Cow<'_, RoaringBitmap>> = OnceCell::new();
+    let mut within: BTreeMap<Option<&str>, Cow<'_, RoaringBitmap>> = BTreeMap::new();
     let mut scores = ScoreSums::default();
     for (ti, t) in c.terms.iter().enumerate() {
+        let elig = pre.eligible(s1, t.field, si).ok_or_else(|| {
+            (
+                ti,
+                start,
+                NormaError::corrupt("segment without eligibility"),
+            )
+        })?;
+        let key = pre.phrase.as_ref().map(|_| t.field);
         let reached = Cell::new(start);
         let lx = loaded_lexical(view, si, t.field).map_err(|e| (ti, start, e))?;
         let dlen = pre.dlen(t.field, si);
@@ -346,7 +441,9 @@ fn score_chunk(
             Some(walked) => walked.replay(c.passages.clone(), add_posting),
             None => lx.for_each_eligible_posting(
                 &t.info,
-                within.get_or_init(|| eligible_within(elig, &c.passages)),
+                within
+                    .entry(key)
+                    .or_insert_with(|| eligible_within(elig, &c.passages)),
                 pre.lexical(t.field, si),
                 add_posting,
             ),

@@ -16,6 +16,7 @@ executable source of truth for determinism and replay guarantees
 | Commit scenarios | `vectors/commit_scenarios.json`, `tests/commits.rs` |
 | Oracle and property tests | `oracle/src/lib.rs` (crate `normadb-oracle`), `tests/oracle.rs`, `tests/wal_*.rs`, `tests/sync_conformance.rs` |
 | Cross-SDK HTTP contract | [HTTP contract fixture](http-contract/README.md), `http-contract/fixtures.json`, SDK contract tests |
+| Phrase queries | `vectors/phrase.pack.toml`, `vectors/phrase_queries.json`, `tests/phrase.rs`, oracle `phrase_passages` |
 | Gate checks | `tests/gates.rs` |
 | Request-count gate | `tests/requests.rs` |
 | Broad URI prefix edge scans | `tests/broad_prefix.rs` |

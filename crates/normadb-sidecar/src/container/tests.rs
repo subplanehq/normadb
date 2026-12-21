@@ -312,24 +312,41 @@ fn kind_versions_are_checked_per_kind() {
     for kind in SidecarKind::ALL {
         let accepted = accepted_kind_versions(kind);
         let expected: &[u32] = if kind == SidecarKind::Lexical {
-            &[2]
+            &[2, 3]
         } else {
             &[1]
         };
         assert_eq!(accepted, expected);
         assert!(accepted.contains(&kind.current_kind_version()));
+        for &v in accepted {
+            assert_eq!(kind.classify_kind_version(v), Some(KindVersion::Current));
+            assert!(kind.sections_at(v).is_some());
+        }
         assert_eq!(
-            kind.classify_kind_version(kind.current_kind_version()),
-            Some(KindVersion::Current)
+            kind.sections_at(kind.current_kind_version()),
+            Some(kind.section_names())
         );
     }
+    assert_eq!(
+        SidecarKind::Lexical.sections_at(LEXICAL_POSITIONS_KIND_VERSION),
+        Some(&["meta", "dlen", "tidx", "tdir", "post", "pidx", "pos"][..])
+    );
+    assert_eq!(
+        SidecarKind::Lexical.sections_at(1),
+        Some(SidecarKind::Lexical.section_names())
+    );
+    assert_eq!(SidecarKind::Lexical.sections_at(4), None);
     assert_eq!(SidecarKind::Lexical.stale_kind_versions(), &[1]);
     assert_eq!(
         SidecarKind::Lexical.classify_kind_version(1),
         Some(KindVersion::Stale)
     );
     assert_eq!(SidecarKind::Lexical.classify_kind_version(0), None);
-    assert_eq!(SidecarKind::Lexical.classify_kind_version(3), None);
+    assert_eq!(
+        SidecarKind::Lexical.classify_kind_version(3),
+        Some(KindVersion::Current)
+    );
+    assert_eq!(SidecarKind::Lexical.classify_kind_version(4), None);
     assert_eq!(SidecarKind::Rows.classify_kind_version(2), None);
     assert_eq!(
         SidecarKind::from_sidecar_name("lexical.body"),
@@ -361,8 +378,12 @@ fn kind_versions_are_checked_per_kind() {
 
 #[test]
 fn lexical_kind_version_one_is_stale_not_corrupt() {
-    let f =
-        crate::lexical::build_lexical(ContainerParams::default(), &[vec![b"a".to_vec()]]).unwrap();
+    let f = crate::lexical::build_lexical(
+        ContainerParams::default(),
+        &[vec![b"a".to_vec()]],
+        crate::LexicalFormat::Plain,
+    )
+    .unwrap();
     assert_eq!(rd_u32(&f, 8), LEXICAL_KIND_VERSION);
     assert!(NrmxReader::open(f.clone()).is_ok());
     let mut old = f.clone();
@@ -388,13 +409,46 @@ fn lexical_kind_version_one_is_stale_not_corrupt() {
     let e = crate::LazyLexicalSidecar::open(old.clone()).unwrap_err();
     assert_eq!(e.code(), normadb_types::ErrorCode::Unavailable);
     assert!(is_stale_sidecar(&e));
-    let future = LEXICAL_KIND_VERSION + 1;
+    let future = LEXICAL_POSITIONS_KIND_VERSION + 1;
     let mut unknown = f;
     unknown[8..12].copy_from_slice(&future.to_le_bytes());
     let e = NrmxReader::open(unknown.clone()).unwrap_err();
     assert_eq!(e.code(), normadb_types::ErrorCode::Corrupt);
     assert!(!is_stale_sidecar(&e));
     assert!(NrmxLayout::parse_header(&unknown).is_err());
+}
+
+#[test]
+fn lexical_positions_select_kind_version_three_and_back() {
+    let passages = [vec![b"a".to_vec(), b"b".to_vec()]];
+    let plain = crate::lexical::build_lexical(
+        ContainerParams::default(),
+        &passages,
+        crate::LexicalFormat::Plain,
+    )
+    .unwrap();
+    let with = crate::lexical::build_lexical(
+        ContainerParams::default(),
+        &passages,
+        crate::LexicalFormat::Positions,
+    )
+    .unwrap();
+    assert_eq!(rd_u32(&plain, 8), LEXICAL_KIND_VERSION);
+    assert_eq!(rd_u32(&with, 8), LEXICAL_POSITIONS_KIND_VERSION);
+    let r = NrmxReader::open(with.clone()).unwrap();
+    assert_eq!(r.header().version_state(), KindVersion::Current);
+    assert_eq!(r.header().stale(), None);
+    let mut mislabelled = with;
+    mislabelled[8..12].copy_from_slice(&LEXICAL_KIND_VERSION.to_le_bytes());
+    assert_eq!(
+        NrmxReader::open(mislabelled).unwrap_err().code(),
+        normadb_types::ErrorCode::Corrupt
+    );
+    let mut w = NrmxWriter::new(SidecarKind::Lexical, ContainerParams::default());
+    for name in ["meta", "dlen", "tidx", "tdir", "post", "pidx"] {
+        w.section(name, Vec::new()).unwrap();
+    }
+    assert!(w.finish().is_err());
 }
 
 #[test]

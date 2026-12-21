@@ -18,7 +18,7 @@ fn toks(s: &str) -> Vec<Vec<u8>> {
 #[test]
 fn small_round_trip_and_block_layout() {
     let passages = vec![toks("a b a"), toks(""), toks("b c"), toks("a")];
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f.clone()).unwrap();
     assert_eq!(l.docs(), 4);
     assert_eq!(l.term_count(), 3);
@@ -60,7 +60,7 @@ fn lazy_postings_equal_whole_file_postings() {
                 .collect()
         })
         .collect();
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let whole = LexicalSidecar::open(f.clone()).unwrap();
     let lazy = LazyLexicalSidecar::from_sections(&lazy_sections(&f)).unwrap();
     let resident = LazyLexicalSidecar::open(f.clone()).unwrap();
@@ -141,7 +141,7 @@ fn many_terms_and_long_lists() {
             v
         })
         .collect();
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f.clone()).unwrap();
     assert_eq!(l.term_count(), 300);
     let all = l.terms().unwrap();
@@ -176,14 +176,14 @@ fn many_terms_and_long_lists() {
             v
         })
         .collect();
-    let g = build_lexical(ContainerParams::default(), &shuffled).unwrap();
+    let g = build_lexical(ContainerParams::default(), &shuffled, LexicalFormat::Plain).unwrap();
     assert_eq!(sha256(&f), sha256(&g));
 }
 
 #[test]
 fn advance_skips_blocks_without_decoding() {
     let passages: Vec<Vec<Vec<u8>>> = (0..1000).map(|_| toks("x")).collect();
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f).unwrap();
     let info = l.lookup_term(b"x").unwrap().unwrap();
     let mut c = l.postings(&info).unwrap();
@@ -206,7 +206,7 @@ fn long_tokens_are_discarded() {
     let long = vec![b'a'; 256];
     let ok = vec![b'b'; 255];
     let passages = vec![vec![long.clone(), ok.clone(), b"c".to_vec()]];
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f).unwrap();
     assert_eq!(l.term_count(), 2);
     assert_eq!(l.doc_len(PassageOrd::new(0)), Some(2));
@@ -226,7 +226,7 @@ fn bm25_matches_spec_vectors() {
         42_107_205_675
     );
     let passages = vec![toks("q q z"), toks("z")];
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f).unwrap();
     let info = l.lookup_term(b"z").unwrap().unwrap();
     let st = Bm25Stats {
@@ -245,7 +245,8 @@ fn bm25_matches_spec_vectors() {
 
 #[test]
 fn empty_field() {
-    let f = build_lexical::<Vec<u8>>(ContainerParams::default(), &[]).unwrap();
+    let f =
+        build_lexical::<Vec<u8>>(ContainerParams::default(), &[], LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f).unwrap();
     assert!(l.lookup_term(b"a").unwrap().is_none());
 }
@@ -284,7 +285,7 @@ fn eligible_postings_match_filtered_read() {
             v
         })
         .collect();
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f).unwrap();
     let mut sets: Vec<RoaringBitmap> = vec![
         RoaringBitmap::new(),
@@ -400,7 +401,7 @@ fn term_scorer_is_bit_identical() {
 #[test]
 fn a_failed_block_decode_is_not_left_half_loaded() {
     let passages: Vec<Vec<Vec<u8>>> = (0..300).map(|_| toks("t")).collect();
-    let f = build_lexical(ContainerParams::default(), &passages).unwrap();
+    let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LexicalSidecar::open(f).unwrap();
     let info = l.lookup_term(b"t").unwrap().unwrap();
     let start = info.post_off as usize;
@@ -435,7 +436,7 @@ fn many_passages() -> (Vec<u8>, Vec<String>, usize) {
         })
         .collect();
     (
-        build_lexical(ContainerParams::default(), &passages).unwrap(),
+        build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap(),
         terms,
         p_count,
     )

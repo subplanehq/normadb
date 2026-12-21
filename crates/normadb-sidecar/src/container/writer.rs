@@ -11,8 +11,8 @@ use crate::spool::{
 };
 
 use super::types::{
-    align_up, checked_align_up, encode_name, ContainerParams, SectionEntry, SidecarKind, ALIGN,
-    CONTAINER_VERSION, HEADER_LEN, MAGIC, SECTION_ENTRY_LEN,
+    align_up, checked_align_up, encode_name, kind_version_of, ContainerParams, SectionEntry,
+    SidecarKind, ALIGN, CONTAINER_VERSION, HEADER_LEN, MAGIC, SECTION_ENTRY_LEN,
 };
 
 /// Builds a container's bytes deterministically.
@@ -56,14 +56,14 @@ impl NrmxWriter {
     /// `invalid_request` when the sections added are not exactly the kind's section list, in order.
     pub fn finish(self) -> Result<Vec<u8>> {
         let names: Vec<[u8; 8]> = self.sections.iter().map(|(n, _)| *n).collect();
-        check_section_names(self.kind, &names)?;
+        let version = kind_version_of(self.kind, &names)?;
         let (entries, end) = place_sections(
             self.sections
                 .iter()
                 .map(|(n, b)| (*n, to_u64(b.len()), crc32c(b))),
         )?;
         let total = u64_to_usize(end)?;
-        let mut out = encode_prefix(self.kind, &self.params, &entries)?;
+        let mut out = encode_prefix(self.kind, version, &self.params, &entries)?;
         out.reserve(total.saturating_sub(out.len()));
         for (e, (_, bytes)) in entries.iter().zip(&self.sections) {
             out.resize(u64_to_usize(e.offset)?, 0);
@@ -72,20 +72,6 @@ impl NrmxWriter {
         out.resize(total, 0);
         Ok(out)
     }
-}
-
-fn check_section_names(kind: SidecarKind, names: &[[u8; 8]]) -> Result<()> {
-    let expected = kind.section_names();
-    let want: Vec<[u8; 8]> = expected
-        .iter()
-        .map(|n| encode_name(n))
-        .collect::<Result<_>>()?;
-    if want.as_slice() != names {
-        return Err(invalid(format!(
-            "sections of a {kind:?} sidecar must be exactly {expected:?}"
-        )));
-    }
-    Ok(())
 }
 
 fn place_sections(
@@ -111,6 +97,7 @@ fn place_sections(
 
 fn encode_prefix(
     kind: SidecarKind,
+    version: u32,
     params: &ContainerParams,
     entries: &[SectionEntry],
 ) -> Result<Vec<u8>> {
@@ -119,7 +106,7 @@ fn encode_prefix(
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
     out.extend_from_slice(&kind.code().to_le_bytes());
-    out.extend_from_slice(&kind.current_kind_version().to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&params.layout_epoch.to_le_bytes());
     out.extend_from_slice(&params.segment_id.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
@@ -333,10 +320,10 @@ impl StreamingNrmxWriter {
     /// cannot be written or read.
     pub fn finish(self) -> Result<StreamedFile> {
         let names: Vec<[u8; 8]> = self.sections.iter().map(|(n, _)| *n).collect();
-        check_section_names(self.kind, &names)?;
+        let version = kind_version_of(self.kind, &names)?;
         let (entries, end) =
             place_sections(self.sections.iter().map(|(n, p)| (*n, p.len(), p.crc32c())))?;
-        let prefix = encode_prefix(self.kind, &self.params, &entries)?;
+        let prefix = encode_prefix(self.kind, version, &self.params, &entries)?;
         let mut out = StreamedFileWriter::create(&self.location)?;
         out.write_bytes(&prefix)?;
         let mut pos = to_u64(prefix.len());

@@ -201,6 +201,22 @@ impl CompiledAnalyzer {
         out
     }
 
+    /// Analyzes a phrase query: its tokens in occurrence order, duplicates
+    /// kept, at most the first [`MAX_QUERY_TERMS`].
+    #[must_use]
+    pub fn analyze_phrase(&self, text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        self.for_each_token(text, |t| {
+            out.push(t.to_owned());
+            if out.len() < MAX_QUERY_TERMS {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
+        out
+    }
+
     /// Analyzes a passage for the lexical sidecar: `(doc_len, term → tf)`,
     /// where `doc_len` is the token count and terms iterate in ascending
     /// UTF-8 byte order (the sidecar's dictionary order). Counts saturate
@@ -291,5 +307,8 @@ mod tests {
             [("a".into(), 3), ("b".into(), 2), ("c".into(), 1)]
         );
         assert_eq!(a.analyze_query_terms("b A a B c a"), ["b", "a", "c"]);
+        assert_eq!(a.analyze_phrase("b A a B"), ["b", "a", "a", "b"]);
+        let long = "x ".repeat(MAX_QUERY_TERMS + 5);
+        assert_eq!(a.analyze_phrase(&long).len(), MAX_QUERY_TERMS);
     }
 }

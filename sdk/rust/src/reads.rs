@@ -125,14 +125,11 @@ pub struct Query<'a, M: ResponseMode = crate::mode::Plain> {
 }
 
 impl<'a, M: ResponseMode> Query<'a, M> {
-    pub(crate) fn new(view: &'a ReadView<M>, text: Option<String>) -> Self {
+    pub(crate) fn new(view: &'a ReadView<M>, query: QueryInput) -> Self {
         Self {
             req: QueryRequest {
                 read: view.read.clone(),
-                query: QueryInput {
-                    text,
-                    ..QueryInput::default()
-                },
+                query,
                 ..QueryRequest::default()
             },
             view,
@@ -146,6 +143,12 @@ impl<'a, M: ResponseMode> Query<'a, M> {
     /// Sets the query language (selects per-variant analyzers).
     pub fn lang(mut self, lang: impl Into<String>) -> Self {
         self.req.query.lang = Some(lang.into());
+        self
+    }
+
+    /// Sets `query.phrase`; the server rejects it together with text.
+    pub fn phrase(mut self, phrase: impl Into<String>) -> Self {
+        self.req.query.phrase = Some(phrase.into());
         self
     }
 

@@ -90,7 +90,10 @@ impl NrmxLayout {
     /// not canonically placed.
     pub fn parse(prefix: &[u8]) -> Result<Self> {
         let header = Self::parse_header(prefix)?;
-        let names = header.kind.section_names();
+        let names = header
+            .kind
+            .sections_at(header.kind_version)
+            .ok_or_else(|| corrupt("unsupported kind version"))?;
         if crate::le::ux(header.section_count) != names.len() {
             return Err(corrupt(format!(
                 "{:?} sidecar has {} sections; expected {}",

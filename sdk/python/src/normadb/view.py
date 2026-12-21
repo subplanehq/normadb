@@ -120,6 +120,7 @@ class ReadView(Surface[M]):
         self,
         text: Optional[str] = None,
         *,
+        phrase: Optional[str] = None,
         vector: Any = None,
         vectors: Optional[dict[str, Any]] = None,
         scope: Optional[Union[str, Sequence[str]]] = None,
@@ -148,6 +149,11 @@ class ReadView(Surface[M]):
     ) -> Op[EvidencePack]:
         """``POST /query``: the EvidencePack for ``text`` and/or a vector.
 
+        ``phrase`` (instead of ``text``) matches only passages where the
+        analysed phrase occurs as consecutive tokens of a lexical field with
+        ``positions = true``; a pack without one answers 400 with rule
+        ``phrase_positions``.
+
         ``vector`` is space ``default``; ``scope``, ``top_k``, ``max_tokens``
         and ``max_bytes`` are shorthands of ``filter``, ``retrieval`` and
         ``budget``. ``closure`` names a profile; left out, the pack's
@@ -157,8 +163,8 @@ class ReadView(Surface[M]):
         keys; the JCS bytes of returned attrs count toward ``max_bytes``.
         """
         ctx = self._ctx_for(tx, as_of, assertion_cutoff, min_tier, lifecycle, labels)
-        body = query_body(ctx, text, vector=vector, vectors=vectors, scope=scope, filter=filter, top_k=top_k,
-                          max_tokens=max_tokens, max_bytes=max_bytes, lang=lang, retrieval=retrieval,
+        body = query_body(ctx, text, phrase=phrase, vector=vector, vectors=vectors, scope=scope, filter=filter,
+                          top_k=top_k, max_tokens=max_tokens, max_bytes=max_bytes, lang=lang, retrieval=retrieval,
                           closure=closure, budget=budget, explain=explain, include_attrs=include_attrs,
                           include_facets=include_facets, include_reviews=include_reviews,
                           include_created_by=include_created_by, include_created_tx=include_created_tx,

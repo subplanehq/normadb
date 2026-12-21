@@ -288,7 +288,7 @@ fn build_all() -> Vec<(&'static str, SidecarKind, Vec<u8>)> {
             ]
         })
         .collect();
-    let lexical = build_lexical(prm, &passages).unwrap();
+    let lexical = build_lexical(prm, &passages, LexicalFormat::Plain).unwrap();
     let uris: Vec<(String, NodeId)> = (1..=70u32)
         .map(|n| (format!("urn:node:{n}"), NodeId::new(n).unwrap()))
         .collect();
@@ -1433,16 +1433,19 @@ fn lexical_hostile_term_info_is_bounded() {
             df: u32::MAX,
             post_off: 0,
             post_len: 8,
+            ordinal: 0,
         },
         TermInfo {
             df: u32::MAX,
             post_off: u64::MAX,
             post_len: u32::MAX,
+            ordinal: 0,
         },
         TermInfo {
             df: 1,
             post_off: 1,
             post_len: 3,
+            ordinal: 0,
         },
     ] {
         let r = guarded(|| {

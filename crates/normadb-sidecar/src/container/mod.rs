@@ -8,7 +8,7 @@
 //!   0   4   magic              "NRMX"
 //!   4   2   container_version  = 1
 //!   6   2   kind
-//!   8   4   kind_version       current_kind_version or a known stale version
+//!   8   4   kind_version       a current_kind_versions entry or a known stale version
 //!   12  4   layout_epoch
 //!   16  8   segment_id
 //!   24  4   section_count
@@ -53,6 +53,7 @@ pub use reader::{NrmxLayout, NrmxReader};
 pub use types::{
     accepted_kind_versions, is_stale_sidecar, stale_error, ContainerParams, KindVersion,
     NrmxHeader, SectionEntry, SidecarKind, StaleSidecar, ALIGN, CONTAINER_VERSION, HEADER_LEN,
-    KIND_VERSION, LEXICAL_KIND_VERSION, MAGIC, MAX_NAME_LEN, SECTION_ENTRY_LEN, STALE_SIDECAR_RULE,
+    KIND_VERSION, LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION, MAGIC, MAX_NAME_LEN,
+    SECTION_ENTRY_LEN, STALE_SIDECAR_RULE,
 };
 pub use writer::{NrmxWriter, SectionSpool, StreamingNrmxWriter};

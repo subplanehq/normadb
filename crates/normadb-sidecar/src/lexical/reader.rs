@@ -2,11 +2,14 @@ use bytes::Bytes;
 use normadb_types::{PassageOrd, Result};
 use roaring::RoaringBitmap;
 
-use crate::container::{NrmxReader, SidecarKind};
+use crate::container::{NrmxReader, SidecarKind, LEXICAL_POSITIONS_KIND_VERSION};
 use crate::le::{corrupt, u32_at, ux};
 
 use super::cursor::PostingsCursor;
-use super::dict::{dlen_mismatch, dlen_sum, for_each_eligible, posting_bounds, LexicalDict};
+use super::dict::{
+    dlen_mismatch, dlen_sum, for_each_eligible, no_positions, posting_bounds, LexicalDict,
+};
+use super::positions::{all_positions, phrase_passages, PositionsIndex};
 use super::types::{
     Bm25Params, Bm25Stats, Bm25TermScorer, TermInfo, BLOCK_HEADER_LEN, POSTING_BLOCK,
 };
@@ -17,6 +20,7 @@ pub struct LexicalSidecar {
     dict: LexicalDict,
     dlen: Bytes,
     pub(super) post: Bytes,
+    positions: Option<(PositionsIndex, Bytes)>,
 }
 
 impl LexicalSidecar {
@@ -49,7 +53,63 @@ impl LexicalSidecar {
         if dlen_sum(&dlen) != dict.total_len {
             return Err(dlen_mismatch());
         }
-        Ok(Self { dict, dlen, post })
+        let positions = if reader.header().kind_version == LEXICAL_POSITIONS_KIND_VERSION {
+            let pos = reader.section("pos")?;
+            let index = PositionsIndex::validate(reader.section("pidx")?, dict.terms, pos.len())?;
+            Some((index, pos))
+        } else {
+            None
+        };
+        Ok(Self {
+            dict,
+            dlen,
+            post,
+            positions,
+        })
+    }
+
+    /// Whether the sidecar stores token positions.
+    #[must_use]
+    #[inline]
+    pub fn has_positions(&self) -> bool {
+        self.positions.is_some()
+    }
+
+    fn term_positions(&self, info: &TermInfo) -> Result<&[u8]> {
+        let (index, pos) = self.positions.as_ref().ok_or_else(no_positions)?;
+        pos.get(index.bounds(info)?)
+            .ok_or_else(|| corrupt("positions out of bounds"))
+    }
+
+    /// A term's postings with the position of each occurrence, ascending.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the sidecar stores no positions, or the postings or
+    /// positions are malformed.
+    pub fn read_positions(&self, info: &TermInfo) -> Result<Vec<(PassageOrd, Vec<u32>)>> {
+        all_positions(
+            self.postings(info)?,
+            self.term_positions(info)?,
+            self.dict.docs,
+        )
+    }
+
+    /// The passages of `eligible` in which the terms of `phrase` occur at
+    /// consecutive positions, in order.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the sidecar stores no positions, or a posting list or
+    /// its positions are malformed.
+    pub fn phrase_passages(
+        &self,
+        phrase: &[TermInfo],
+        eligible: &RoaringBitmap,
+    ) -> Result<RoaringBitmap> {
+        phrase_passages(phrase, eligible, |info| {
+            Ok((self.postings(info)?, self.term_positions(info)?))
+        })
     }
 
     /// `docs` (`P`).
@@ -99,8 +159,8 @@ impl LexicalSidecar {
         let mut out = Vec::with_capacity(ux(self.dict.terms));
         let mut cur: Vec<u8> = Vec::new();
         let mut pos = 0;
-        for _ in 0..ux(self.dict.terms) {
-            let e = self.dict.entry(pos)?;
+        for i in 0..self.dict.terms {
+            let e = self.dict.entry(pos, i)?;
             cur.truncate(e.shared);
             cur.extend_from_slice(e.suffix);
             out.push((cur.clone(), e.info));

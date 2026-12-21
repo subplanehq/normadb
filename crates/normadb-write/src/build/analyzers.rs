@@ -12,6 +12,7 @@ use std::sync::Arc;
 use normadb_pack::analyzers::{AnalyzerConfig, AtomicPatternSpec, CompiledAnalyzer, NormalizeMode};
 use normadb_pack::model::{LexicalSource, PatternNormalize};
 use normadb_pack::DomainPack;
+use normadb_sidecar::LexicalFormat;
 use normadb_types::{NormaError, Result};
 
 /// The analyzer assignment of one lexical field.
@@ -21,6 +22,8 @@ pub struct LexicalFieldAnalyzers {
     pub name: String,
     /// What the field indexes: passage text or the version title.
     pub source: LexicalSource,
+    /// Whether its sidecar stores token positions (`positions = true`).
+    pub format: LexicalFormat,
     /// The default analyzer.
     default: Arc<CompiledAnalyzer>,
     /// Per-variant (or per query language) overrides.
@@ -119,6 +122,11 @@ impl PackAnalyzers {
             fields.push(LexicalFieldAnalyzers {
                 name: f.name.clone(),
                 source: f.source,
+                format: if f.positions {
+                    LexicalFormat::Positions
+                } else {
+                    LexicalFormat::Plain
+                },
                 default,
                 by_variant,
             });

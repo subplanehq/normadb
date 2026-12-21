@@ -19,6 +19,23 @@ pub struct TermInfo {
     pub post_off: u64,
     /// Length of the posting list in bytes.
     pub post_len: u32,
+    /// The term's number in dictionary order, which locates its positions
+    /// in a sidecar that stores them.
+    pub ordinal: u32,
+}
+
+/// Whether a lexical sidecar stores token positions: a field with
+/// `positions = true` is written at
+/// [`LEXICAL_POSITIONS_KIND_VERSION`](crate::container::LEXICAL_POSITIONS_KIND_VERSION),
+/// every other field at
+/// [`LEXICAL_KIND_VERSION`](crate::container::LEXICAL_KIND_VERSION).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum LexicalFormat {
+    /// Terms, document frequencies and term frequencies only.
+    #[default]
+    Plain,
+    /// Also the position of every token occurrence, for phrase matching.
+    Positions,
 }
 
 /// Global statistics of a field over the live segments (spec 04 §9).

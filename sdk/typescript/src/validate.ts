@@ -303,11 +303,13 @@ function check_attrs(v: AttrSelection | undefined): void {
   ensure(!Array.isArray(v) || v.length <= MAX_INCLUDE_ATTR_KEYS, "include_attrs", "include_attrs takes at most 100 keys");
 }
 
-/** Checks a query locally: text or a vector, and `retrieval.top_k`. */
+/** Checks a query locally: text, a phrase or a vector (text and phrase exclusive), and `retrieval.top_k`. */
 export function check_query(req: QueryRequest): void {
   check_read(req);
   const has_vector = Object.keys(req.query.vectors ?? {}).length > 0;
-  ensure(non_empty(req.query.text) || has_vector, "query.text", "a query needs text or a vector");
+  const has_text = non_empty(req.query.text);
+  ensure(!(has_text && non_empty(req.query.phrase)), "query.phrase", "give text or phrase, not both");
+  ensure(has_text || non_empty(req.query.phrase) || has_vector, "query.text", "a query needs text, a phrase or a vector");
   ensure(in_range(req.retrieval?.top_k, MAX_TOP_K), "retrieval.top_k", "retrieval.top_k must be 1 to 100");
   check_attrs(req.include_attrs);
 }

@@ -1,0 +1,123 @@
+[pack]
+id = "phrase"
+version = "1.0.0"
+description = "Conformance phrase pack: phrase queries over lexical fields with token positions, compared against the direct-canonical oracle"
+normadb = "0.1"
+
+[[tier]]
+name = "machine"
+rank = 10
+
+[[tier]]
+name = "reviewed"
+rank = 20
+
+[[tier]]
+name = "expert"
+rank = 30
+
+[[principal_class]]
+name = "human"
+
+[assertion]
+label = "published_at"
+
+[[flag]]
+name = "disputed"
+bit = 8
+
+[[node_kind]]
+name = "doc"
+class = "authority"
+authority = 50
+supersession = true
+assertion = "optional"
+
+[[node_kind]]
+name = "memo"
+class = "authority"
+authority = 30
+supersession = false
+
+[[node_kind]]
+name = "ent"
+class = "entity"
+authority = 0
+text = "optional"
+
+[[node_kind]]
+name = "box"
+class = "container"
+authority = 0
+text = "none"
+
+[[edge_kind]]
+name = "refs"
+id = 1
+from = ["doc", "ent", "memo"]
+to = ["doc"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "attacks"
+id = 2
+from = ["doc", "ent"]
+to = ["doc"]
+negative = true
+category = 1
+evidence = "optional"
+assertion = "optional"
+
+[[edge_kind]]
+name = "within"
+id = 3
+from = ["doc"]
+to = ["box"]
+evidence = "optional"
+
+[[edge_kind]]
+name = "about"
+id = 4
+from = ["doc"]
+to = ["ent"]
+evidence = "optional"
+
+[graph]
+priority = ["verified_first", "negative_first", "severity_desc",
+            "authority_desc", "asserted_at_desc", "valid_from_desc"]
+
+[[vector_space]]
+name = "default"
+dim = 8
+metric = "cosine"
+clip = "auto"
+
+[[analyzer]]
+name = "exact"
+tokenizer = "unicode_v1"
+filters = ["nfkc_v1", "lowercase_v1"]
+
+[[analyzer]]
+name = "stem"
+tokenizer = "unicode_v1"
+filters = ["nfkc_v1", "lowercase_v1", "en_porter2_v1"]
+
+[[lexical_field]]
+name = "body"
+source = "passage"
+analyzer = "exact"
+boost = 100
+positions = true
+
+[[lexical_field]]
+name = "body_stem"
+source = "passage"
+analyzer = "stem"
+boost = 60
+positions = true
+
+[[lexical_field]]
+name = "title"
+source = "title"
+analyzer = "exact"
+boost = 150

@@ -5,7 +5,8 @@ use normadb_types::Result;
 use crate::container::{ContainerParams, NrmxWriter, SidecarKind};
 use crate::le::{bit_width, invalid, pack_bits, to_u32, to_u64, u32s, u64_to_usize};
 
-use super::types::{MAX_TERM_BYTES, POSTING_BLOCK, TERM_BLOCK};
+use super::positions::put_positions;
+use super::types::{LexicalFormat, MAX_TERM_BYTES, POSTING_BLOCK, TERM_BLOCK};
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -44,7 +45,9 @@ fn encode_postings(postings: &[(u32, u32)], out: &mut Vec<u8>) -> Result<()> {
 
 /// Builds a lexical sidecar from the analyzed tokens of every passage, by
 /// `PassageOrd` (the slice length is `P`). Tokens longer than 255 bytes are
-/// discarded and not counted in `dlen`.
+/// discarded and not counted in `dlen`. A token's position is its index
+/// among the passage's kept tokens; [`LexicalFormat::Positions`] stores
+/// them, at the positions kind version.
 ///
 /// # Errors
 ///
@@ -52,27 +55,35 @@ fn encode_postings(postings: &[(u32, u32)], out: &mut Vec<u8>) -> Result<()> {
 pub fn build_lexical<T: AsRef<[u8]>>(
     params: ContainerParams,
     passages: &[Vec<T>],
+    format: LexicalFormat,
 ) -> Result<Vec<u8>> {
     let docs = to_u32(passages.len(), "passage count")?;
     let mut dlen = Vec::with_capacity(passages.len());
     let mut index: BTreeMap<&[u8], Vec<(u32, u32)>> = BTreeMap::new();
+    let mut positions: BTreeMap<&[u8], Vec<u8>> = BTreeMap::new();
     let mut total_len = 0u64;
     for (p, tokens) in passages.iter().enumerate() {
         let p = to_u32(p, "passage ordinal")?;
-        let mut tf: BTreeMap<&[u8], u32> = BTreeMap::new();
+        let mut occurrences: BTreeMap<&[u8], Vec<u32>> = BTreeMap::new();
         let mut len = 0u32;
         for t in tokens {
             let t = t.as_ref();
             if t.len() > MAX_TERM_BYTES {
                 continue;
             }
+            occurrences.entry(t).or_default().push(len);
             len = len
                 .checked_add(1)
                 .ok_or_else(|| invalid("passage token count exceeds u32"))?;
-            *tf.entry(t).or_insert(0) += 1;
         }
-        for (t, f) in tf {
-            index.entry(t).or_default().push((p, f));
+        for (t, at) in occurrences {
+            index
+                .entry(t)
+                .or_default()
+                .push((p, to_u32(at.len(), "term frequency")?));
+            if format == LexicalFormat::Positions {
+                put_positions(positions.entry(t).or_default(), &at);
+            }
         }
         dlen.push(len);
         total_len += u64::from(len);
@@ -113,5 +124,15 @@ pub fn build_lexical<T: AsRef<[u8]>>(
     w.section("tidx", tidx)?;
     w.section("tdir", tdir)?;
     w.section("post", post)?;
+    if format == LexicalFormat::Positions {
+        let mut pidx = Vec::with_capacity(positions.len() * 8);
+        let mut pos = Vec::with_capacity(positions.values().map(Vec::len).sum());
+        for bytes in positions.values() {
+            pidx.extend_from_slice(&to_u64(pos.len()).to_le_bytes());
+            pos.extend_from_slice(bytes);
+        }
+        w.section("pidx", pidx)?;
+        w.section("pos", pos)?;
+    }
     w.finish()
 }

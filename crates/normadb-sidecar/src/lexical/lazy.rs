@@ -4,7 +4,7 @@ use bytes::Bytes;
 use normadb_types::{NormaError, PassageOrd, Result};
 use roaring::RoaringBitmap;
 
-use crate::container::SidecarKind;
+use crate::container::{SidecarKind, LEXICAL_POSITIONS_KIND_VERSION};
 use crate::lazy::{FetchedRanges, NrmxSections, Section};
 use crate::le::{corrupt, to_u64, ux};
 use crate::paged::{
@@ -13,7 +13,10 @@ use crate::paged::{
 };
 
 use super::cursor::PostingsCursor;
-use super::dict::{dlen_mismatch, dlen_sum, for_each_eligible, posting_bounds, LexicalDict};
+use super::dict::{
+    dlen_mismatch, dlen_sum, for_each_eligible, no_positions, posting_bounds, LexicalDict,
+};
+use super::positions::{phrase_passages, PositionsIndex};
 use super::types::TermInfo;
 
 /// One walk of a term's posting list over an eligible set, as
@@ -78,6 +81,7 @@ pub struct LazyLexicalSidecar {
     dict: LexicalDict,
     pub(super) dlen: PagedU32,
     post: Section,
+    positions: Option<(PositionsIndex, Section)>,
 }
 
 /// [`LazyLexicalSidecar`] being opened: a remote `dlen` is streamed once.
@@ -85,6 +89,7 @@ pub struct LazyLexicalSidecar {
 pub struct LazyLexicalOpener {
     dict: LexicalDict,
     post: Section,
+    positions: Option<(PositionsIndex, Section)>,
     stream: PagedStream,
     sum: u64,
 }
@@ -119,6 +124,7 @@ impl PagedOpen for LazyLexicalOpener {
             dict: self.dict,
             dlen: PagedU32::new(dlen, docs),
             post: self.post,
+            positions: self.positions,
         })
     }
 }
@@ -143,6 +149,13 @@ impl LazyLexicalSidecar {
             s.resident("tdir")?,
             post.len(),
         )?;
+        let positions = if s.layout().header.kind_version == LEXICAL_POSITIONS_KIND_VERSION {
+            let pos = s.section("pos")?;
+            let index = PositionsIndex::validate(s.resident("pidx")?, dict.terms, pos.len())?;
+            Some((index, pos))
+        } else {
+            None
+        };
         let mut stream = PagedStream::default();
         let b = stream.push(PagedBuild::new(
             s,
@@ -157,6 +170,7 @@ impl LazyLexicalSidecar {
         Ok(LazyLexicalOpener {
             dict,
             post,
+            positions,
             stream,
             sum,
         })
@@ -290,6 +304,57 @@ impl LazyLexicalSidecar {
             + 32
             + self.dlen.resident_bytes()
             + self.post.resident_len()
+            + self.positions.as_ref().map_or(0, |(index, pos)| {
+                to_u64(index.resident_bytes()).saturating_add(pos.resident_len())
+            })
+    }
+
+    /// Whether the sidecar stores token positions.
+    #[must_use]
+    #[inline]
+    pub fn has_positions(&self) -> bool {
+        self.positions.is_some()
+    }
+
+    fn positions_section(&self, info: &TermInfo) -> Result<(&Section, std::ops::Range<usize>)> {
+        let (index, pos) = self.positions.as_ref().ok_or_else(no_positions)?;
+        Ok((pos, index.bounds(info)?))
+    }
+
+    /// The file range holding a term's positions; `None` when `pos` is
+    /// resident.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the sidecar stores no positions or the term's
+    /// positions lie outside `pos`.
+    pub fn positions_fetch_range(&self, info: &TermInfo) -> Result<Option<std::ops::Range<u64>>> {
+        let (pos, bounds) = self.positions_section(info)?;
+        pos.fetch_range(bounds)
+    }
+
+    /// As [`LexicalSidecar::phrase_passages`](crate::lexical::LexicalSidecar::phrase_passages),
+    /// reading a remote `post` and `pos` from `fetched` (the ranges of
+    /// [`Self::posting_fetch_range`] and [`Self::positions_fetch_range`] of
+    /// every term of `phrase`, verified by the caller).
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the sidecar stores no positions, or a posting list or
+    /// its positions were not fetched or are malformed.
+    pub fn phrase_passages(
+        &self,
+        phrase: &[TermInfo],
+        eligible: &RoaringBitmap,
+        fetched: &FetchedRanges,
+    ) -> Result<RoaringBitmap> {
+        phrase_passages(phrase, eligible, |info| {
+            let post = self
+                .post
+                .get(posting_bounds(info, self.post.len())?, fetched)?;
+            let (pos, bounds) = self.positions_section(info)?;
+            Ok((PostingsCursor::over(post, info), pos.get(bounds, fetched)?))
+        })
     }
 
     /// The file range holding a term's posting list; `None` when `post` is

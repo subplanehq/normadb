@@ -10,8 +10,14 @@ pub const MAGIC: [u8; 4] = *b"NRMX";
 pub const CONTAINER_VERSION: u16 = 1;
 /// The kind version every sidecar kind except [`SidecarKind::Lexical`] is written with today.
 pub const KIND_VERSION: u32 = 1;
-/// The kind version of [`SidecarKind::Lexical`] sidecars.
+/// The kind version of [`SidecarKind::Lexical`] sidecars without token positions.
 pub const LEXICAL_KIND_VERSION: u32 = 2;
+/// The kind version of [`SidecarKind::Lexical`] sidecars with token positions
+/// (the `pidx` and `pos` sections), written for fields with `positions = true`.
+pub const LEXICAL_POSITIONS_KIND_VERSION: u32 = 3;
+/// The sections of a lexical sidecar with token positions.
+const LEXICAL_POSITIONS_SECTIONS: &[&str] =
+    &["meta", "dlen", "tidx", "tdir", "post", "pidx", "pos"];
 /// The rule of the error detail on a stale-sidecar error.
 pub const STALE_SIDECAR_RULE: &str = "stale_sidecar";
 
@@ -154,7 +160,8 @@ impl SidecarKind {
         })
     }
 
-    /// The section names of this kind, in their required order.
+    /// The section names of this kind at [`Self::current_kind_version`], in
+    /// their required order.
     #[must_use]
     pub const fn section_names(self) -> &'static [&'static str] {
         match self {
@@ -179,13 +186,24 @@ impl SidecarKind {
         }
     }
 
-    /// The kind version this kind is written with.
+    /// The base kind version of this kind: the one it is written with when
+    /// it carries no optional sections, and the one a stale sidecar is
+    /// rebuilt to.
     #[must_use]
     #[inline]
     pub const fn current_kind_version(self) -> u32 {
         match self {
             Self::Lexical => LEXICAL_KIND_VERSION,
             _ => KIND_VERSION,
+        }
+    }
+
+    /// Every kind version this kind is written with today, oldest first.
+    #[must_use]
+    pub const fn current_kind_versions(self) -> &'static [u32] {
+        match self {
+            Self::Lexical => &[LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION],
+            _ => &[KIND_VERSION],
         }
     }
 
@@ -201,18 +219,28 @@ impl SidecarKind {
     /// Whether `version` is current, a known stale version, or unknown.
     #[must_use]
     pub const fn classify_kind_version(self, version: u32) -> Option<KindVersion> {
-        if version == self.current_kind_version() {
-            return Some(KindVersion::Current);
+        if contains(self.current_kind_versions(), version) {
+            Some(KindVersion::Current)
+        } else if contains(self.stale_kind_versions(), version) {
+            Some(KindVersion::Stale)
+        } else {
+            None
         }
-        let stale = self.stale_kind_versions();
-        let mut i = 0;
-        while i < stale.len() {
-            if stale[i] == version {
-                return Some(KindVersion::Stale);
+    }
+
+    /// The section names of this kind at kind version `version`, in their
+    /// required order; `None` for a version this reader does not know.
+    #[must_use]
+    pub const fn sections_at(self, version: u32) -> Option<&'static [&'static str]> {
+        match self.classify_kind_version(version) {
+            None => None,
+            Some(_)
+                if matches!(self, Self::Lexical) && version == LEXICAL_POSITIONS_KIND_VERSION =>
+            {
+                Some(LEXICAL_POSITIONS_SECTIONS)
             }
-            i += 1;
+            Some(_) => Some(self.section_names()),
         }
-        None
     }
 
     /// The sidecar kind of an index file `name`, for example `lexical.body`.
@@ -235,10 +263,18 @@ impl SidecarKind {
 /// The `kind_version` values a reader uses for `kind`, oldest first.
 #[must_use]
 pub const fn accepted_kind_versions(kind: SidecarKind) -> &'static [u32] {
-    match kind {
-        SidecarKind::Lexical => &[LEXICAL_KIND_VERSION],
-        _ => &[KIND_VERSION],
+    kind.current_kind_versions()
+}
+
+const fn contains(versions: &[u32], version: u32) -> bool {
+    let mut i = 0;
+    while i < versions.len() {
+        if versions[i] == version {
+            return true;
+        }
+        i += 1;
     }
+    false
 }
 
 /// The identity fields of a container header that the builder supplies.
@@ -353,6 +389,27 @@ pub(super) fn align_up(v: u64) -> u64 {
 /// fit in a `u64`.
 pub(super) fn checked_align_up(v: u64) -> Option<u64> {
     v.div_ceil(ALIGN as u64).checked_mul(ALIGN as u64)
+}
+
+/// The current kind version of `kind` whose section list is exactly
+/// `names`, in order.
+pub(super) fn kind_version_of(kind: SidecarKind, names: &[[u8; 8]]) -> Result<u32> {
+    for &version in kind.current_kind_versions() {
+        let Some(expected) = kind.sections_at(version) else {
+            continue;
+        };
+        let want: Vec<[u8; 8]> = expected
+            .iter()
+            .map(|n| encode_name(n))
+            .collect::<Result<_>>()?;
+        if want.as_slice() == names {
+            return Ok(version);
+        }
+    }
+    Err(invalid(format!(
+        "sections of a {kind:?} sidecar must be exactly {:?}",
+        kind.section_names()
+    )))
 }
 
 pub(super) fn encode_name(name: &str) -> Result<[u8; 8]> {

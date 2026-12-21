@@ -1,0 +1,26 @@
+{
+  "normadb": "0.1",
+  "description": "Phrase query vectors (query.phrase) over vectors/phrase.pack.toml: body and body_stem store positions, title does not. Each document is one node with one version whose passages are the listed strings joined by one space. expected lists the matching passages as ref#seq, in any field with positions.",
+  "documents": [
+    {"ref": "d0", "title": "Minimum wage order", "passages": ["Tipped workers earn the minimum wage under this rule.", "Overtime is paid at one and a half times the rate."]},
+    {"ref": "d1", "title": "Wage floor", "passages": ["The wage floor is a minimum for tipped workers."]},
+    {"ref": "d2", "title": "Repeated rule", "passages": ["Minimum wage minimum wage: tipped workers again.", "A very very small employer is exempt."]},
+    {"ref": "d3", "title": "Payment of workers", "passages": ["The employer pays each worker weekly.", "Paying workers late is a violation."]},
+    {"ref": "d4", "title": "Holiday pay for seasonal workers", "passages": ["Seasonal staff receive holiday pay.", "Holiday", "pay is due in December."]}
+  ],
+  "queries": [
+    {"name": "two words in order", "phrase": "minimum wage", "expected": ["d0#0", "d2#0"]},
+    {"name": "reversed order matches only where it occurs", "phrase": "wage minimum", "expected": ["d2#0"]},
+    {"name": "case and punctuation are analysed away", "phrase": "Minimum, WAGE!", "expected": ["d0#0", "d2#0"]},
+    {"name": "long phrase", "phrase": "workers earn the minimum wage", "expected": ["d0#0"]},
+    {"name": "a gap breaks the phrase", "phrase": "wage floor minimum", "expected": []},
+    {"name": "repeated token", "phrase": "very very small", "expected": ["d2#1"]},
+    {"name": "repeated token needs both occurrences", "phrase": "very very very", "expected": []},
+    {"name": "stemmed field matches inflected forms", "phrase": "pay workers", "expected": ["d3#1"]},
+    {"name": "single token", "phrase": "overtime", "expected": ["d0#1"]},
+    {"name": "title has no positions and never matches", "phrase": "wage order", "expected": []},
+    {"name": "a phrase does not cross passages", "phrase": "holiday pay is due", "expected": []},
+    {"name": "within one passage after a split", "phrase": "receive holiday pay", "expected": ["d4#0"]},
+    {"name": "absent word", "phrase": "minimum salary", "expected": []}
+  ]
+}

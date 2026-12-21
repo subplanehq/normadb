@@ -76,7 +76,7 @@ pub use hints::{build_hints, HintEntry, HintsBuilder, HintsSidecar, HAST_UNDATED
 pub use lazy::{coalesce_ranges, paged_sections, remote_sections, FetchedRanges, NrmxSections};
 pub use lexical::{
     bm25_idf, bm25_term_score, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer,
-    LazyLexicalOpener, LazyLexicalSidecar, LexicalSidecar, PostingsCursor, TermInfo,
+    LazyLexicalOpener, LazyLexicalSidecar, LexicalFormat, LexicalSidecar, PostingsCursor, TermInfo,
     WalkedPostings,
 };
 pub use paged::{open_resident, PagePlan, PageSet, PagedOpen, U32_PAGE_ENTRIES, U64_PAGE_ENTRIES};
@@ -151,7 +151,7 @@ const _: () = {
     assert!(size_of::<HintEntry>() == 16);
     assert!(size_of::<VersionStateOverride>() == 24);
     assert!(size_of::<DeltaEdgeTombstone>() == 16);
-    assert!(size_of::<TermInfo>() == 16);
+    assert!(size_of::<TermInfo>() == 24);
     assert!(size_of::<VectorHit>() == 24);
     assert!(size_of::<Redirect>() == 16);
     assert!(size_of::<SectionEntry>() == 32);
