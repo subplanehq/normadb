@@ -268,8 +268,7 @@ async fn a_full_write_ahead_log_refuses_before_writing_with_retry_after() {
     let writer = anon.as_("writer-token");
     let first = json!({"nodes": [tnode(TS1)],
                        "versions": [tversion("v1", TS1, T_ORIG, "2020-01-01", None)]});
-    writer.post("/v1/db/law/mutate", &first).await.ok(200);
-    let head = alice.get("/v1/db/law/head").await.ok(200)["tx"]
+    let head = writer.post("/v1/db/law/mutate", &first).await.ok(200)["tx"]
         .as_u64()
         .unwrap();
 
