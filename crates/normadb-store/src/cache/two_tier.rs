@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use normadb_types::{ErrorCode, NormaError, Result, Sha256};
@@ -27,6 +28,12 @@ pub(super) struct PinnedEntry {
     holders: BTreeSet<Sha256>,
 }
 
+/// The persisted block digests of one file and the holders keeping them.
+pub(super) struct PinnedDigests {
+    pub(super) digests: Arc<[Sha256]>,
+    holders: BTreeSet<Sha256>,
+}
+
 /// The two-tier cache. Thread-safe; share it behind an `Arc`.
 #[expect(
     clippy::disallowed_types,
@@ -37,6 +44,7 @@ pub struct TwoTierCache {
     /// The ring directory in use (`None`: in-memory ring).
     pub(super) ring_dir: Option<PathBuf>,
     pub(super) pinned: RwLock<HashMap<FileKey, PinnedEntry>>,
+    pub(super) pinned_digests: RwLock<BTreeMap<FileKey, PinnedDigests>>,
     pub(super) ring: Mutex<RingState>,
     pub(super) digests: RwLock<DigestIndex>,
     pub(super) flights: FlightMap,
@@ -64,8 +72,12 @@ impl Default for TwoTierCache {
 }
 
 impl Drop for TwoTierCache {
+    /// An in-memory ring is simply freed. A disk-backed ring keeps its
+    /// block files: the next cache opened on the directory adopts them.
     fn drop(&mut self) {
-        self.clear_ring();
+        if self.ring_dir.is_none() {
+            self.clear_ring();
+        }
     }
 }
 
@@ -84,25 +96,29 @@ impl TwoTierCache {
     }
 
     /// An empty cache; fails when [`CacheConfig::ring_dir`] is set and the
-    /// directory cannot be created or cleaned.
+    /// directory cannot be created or cleaned. Block files already in the
+    /// directory are kept as orphans for adoption, at most
+    /// [`CacheConfig::ring_blocks`] of them.
     ///
     /// # Errors
     ///
     /// `unavailable` when the ring directory cannot be created or cleaned.
     pub fn try_new(config: CacheConfig) -> Result<Self> {
-        let dir = match &config.ring_dir {
+        let (dir, orphans) = match &config.ring_dir {
             Some(d) => {
-                prepare_ring_dir(d).map_err(|e| {
+                let orphans = prepare_ring_dir(d, config.ring_blocks).map_err(|e| {
                     NormaError::new(
                         ErrorCode::Unavailable,
                         format!("ring directory {}: {e}", d.display()),
                     )
                 })?;
-                Some(d.clone())
+                (Some(d.clone()), orphans)
             }
-            None => None,
+            None => (None, BTreeMap::new()),
         };
-        Ok(Self::build(config, dir))
+        let cache = Self::build(config, dir);
+        cache.ring.lock().orphans = orphans;
+        Ok(cache)
     }
 
     #[expect(
@@ -115,6 +131,7 @@ impl TwoTierCache {
             config,
             ring_dir,
             pinned: RwLock::new(HashMap::new()),
+            pinned_digests: RwLock::new(BTreeMap::new()),
             ring: Mutex::new(RingState::new(ring_blocks)),
             digests: RwLock::new(DigestIndex::new(DIGEST_BLOCKS_MAX)),
             flights: Mutex::new(BTreeMap::new()),
@@ -155,17 +172,24 @@ impl TwoTierCache {
         }
     }
 
-    /// Drops every unpinned entry (ring blocks and block digests). Pinned
-    /// entries in use are kept.
+    /// Drops every unpinned entry (ring blocks, orphan block files and
+    /// recorded block digests). Pinned entries and pinned block digests in
+    /// use are kept.
     pub fn clear_ring(&self) {
         let doomed: Vec<PathBuf> = {
             let mut ring = self.ring.lock();
             ring.clock.clear();
             let doomed = match &self.ring_dir {
-                Some(dir) => ring.file_refs.keys().map(|d| block_path(dir, d)).collect(),
+                Some(dir) => ring
+                    .file_refs
+                    .keys()
+                    .chain(ring.orphans.keys())
+                    .map(|d| block_path(dir, d))
+                    .collect(),
                 None => Vec::new(),
             };
             ring.file_refs.clear();
+            ring.orphans.clear();
             self.ring_bytes.store(0, Ordering::Relaxed);
             drop(ring);
             doomed
@@ -226,9 +250,32 @@ impl TwoTierCache {
         }
     }
 
-    /// Releases every entry held by `holder`; entries no longer held by
-    /// anyone are dropped. Returns the number of entries dropped.
+    /// Pins the persisted block digests of `key` (one per [`BLOCK_SIZE`]
+    /// block, from a verified block digests sidecar) on behalf of
+    /// `holder`. Range reads of the file then fetch only the blocks they
+    /// need and check each against its digest.
+    ///
+    /// [`BLOCK_SIZE`]: super::BLOCK_SIZE
+    pub fn pin_block_digests(&self, holder: Sha256, key: FileKey, digests: Arc<[Sha256]>) {
+        self.pinned_digests
+            .write()
+            .entry(key)
+            .or_insert_with(|| PinnedDigests {
+                digests,
+                holders: BTreeSet::new(),
+            })
+            .holders
+            .insert(holder);
+    }
+
+    /// Releases every entry held by `holder`, pinned files and pinned block
+    /// digests; entries no longer held by anyone are dropped. Returns the
+    /// number of pinned files dropped.
     pub fn unpin_manifest_set(&self, holder: Sha256) -> usize {
+        self.pinned_digests.write().retain(|_, e| {
+            e.holders.remove(&holder);
+            !e.holders.is_empty()
+        });
         let mut pinned = self.pinned.write();
         let mut freed = 0u64;
         let before = pinned.len();

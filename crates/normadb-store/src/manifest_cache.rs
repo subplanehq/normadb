@@ -1,6 +1,6 @@
 //! [`ManifestCache`]: decoded manifests, keyed by database and commit,
-//! held within a byte budget that one server shares across every database
-//! it opens.
+//! and decoded segment lists, keyed by hash, held within one byte budget
+//! that one server shares across every database it opens.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,7 +8,8 @@ use std::sync::Arc;
 use normadb_types::{DbId, Sha256, Tx};
 use parking_lot::Mutex;
 
-use crate::manifest::Manifest;
+use crate::manifest::root::SegmentListRef;
+use crate::manifest::{Manifest, SegmentEntry};
 
 /// The budget of the manifest cache a server shares across its databases.
 pub const DEFAULT_MANIFEST_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -33,7 +34,7 @@ pub fn estimate_manifest_bytes(json_len: usize) -> usize {
 /// Counters of a [`ManifestCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ManifestCacheMetrics {
-    /// Manifests held.
+    /// Manifests and segment lists held.
     pub entries: usize,
     /// Estimated bytes held.
     pub used_bytes: usize,
@@ -47,18 +48,33 @@ pub struct ManifestCacheMetrics {
     pub evictions: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Manifest(DbId, Tx),
+    List(Sha256),
+}
+
+#[derive(Debug)]
+enum Value {
+    Manifest {
+        manifest: Arc<Manifest>,
+        sha: Sha256,
+        lists: Arc<[SegmentListRef]>,
+    },
+    List(Arc<[SegmentEntry]>),
+}
+
 #[derive(Debug)]
 struct Entry {
-    manifest: Arc<Manifest>,
-    sha: Sha256,
+    value: Value,
     bytes: usize,
     used: u64,
 }
 
 #[derive(Debug, Default)]
 struct Lru {
-    entries: BTreeMap<(DbId, Tx), Entry>,
-    order: BTreeMap<u64, (DbId, Tx)>,
+    entries: BTreeMap<Key, Entry>,
+    order: BTreeMap<u64, Key>,
     clock: u64,
     used: usize,
     hits: u64,
@@ -72,11 +88,31 @@ impl Lru {
         self.clock
     }
 
-    fn remove(&mut self, key: &(DbId, Tx)) -> Option<Entry> {
+    fn remove(&mut self, key: &Key) -> Option<Entry> {
         let e = self.entries.remove(key)?;
         self.order.remove(&e.used);
         self.used = self.used.saturating_sub(e.bytes);
         Some(e)
+    }
+
+    fn touch(&mut self, key: Key) -> Option<&Entry> {
+        let now = self.tick();
+        let before = self
+            .entries
+            .get_mut(&key)
+            .map(|e| std::mem::replace(&mut e.used, now));
+        match before {
+            Some(before) => {
+                self.order.remove(&before);
+                self.order.insert(now, key);
+                self.hits += 1;
+                self.entries.get(&key)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
     }
 }
 
@@ -128,7 +164,7 @@ impl ManifestCache {
         self.lru.lock().used
     }
 
-    /// The number of manifests held.
+    /// The number of manifests and segment lists held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.lru.lock().entries.len()
@@ -159,48 +195,80 @@ impl ManifestCache {
     /// Manifest `tx` of database `db_id` and its stored hash, marked most
     /// recently used.
     pub fn get(&self, db_id: DbId, tx: Tx) -> Option<(Arc<Manifest>, Sha256)> {
+        self.get_with_lists(db_id, tx).map(|(m, sha, _)| (m, sha))
+    }
+
+    /// As [`ManifestCache::get`], with the segment lists the manifest's
+    /// root names.
+    pub fn get_with_lists(
+        &self,
+        db_id: DbId,
+        tx: Tx,
+    ) -> Option<(Arc<Manifest>, Sha256, Arc<[SegmentListRef]>)> {
         let mut lru = self.lru.lock();
-        let now = lru.tick();
-        let found = lru.entries.get_mut(&(db_id, tx)).map(|e| {
-            let before = std::mem::replace(&mut e.used, now);
-            (before, Arc::clone(&e.manifest), e.sha)
-        });
-        let out = match found {
-            Some((before, manifest, sha)) => {
-                lru.order.remove(&before);
-                lru.order.insert(now, (db_id, tx));
-                lru.hits += 1;
-                Some((manifest, sha))
-            }
-            None => {
-                lru.misses += 1;
-                None
-            }
+        let out = match lru.touch(Key::Manifest(db_id, tx)).map(|e| &e.value) {
+            Some(Value::Manifest {
+                manifest,
+                sha,
+                lists,
+            }) => Some((Arc::clone(manifest), *sha, Arc::clone(lists))),
+            _ => None,
         };
         drop(lru);
         out
     }
 
-    /// Holds `manifest` (stored hash `sha`, estimated at `bytes` in memory)
-    /// as manifest `tx` of database `db_id`, then drops the least recently
-    /// used manifests beyond the budget. A manifest larger than the whole
-    /// budget is not held.
-    pub fn insert(&self, db_id: DbId, tx: Tx, manifest: Arc<Manifest>, sha: Sha256, bytes: usize) {
+    /// The entries of the segment list with hash `sha256`, marked most
+    /// recently used. Lists are content-addressed, so one entry serves
+    /// every manifest and database that names it.
+    pub fn list(&self, sha256: &Sha256) -> Option<Arc<[SegmentEntry]>> {
+        let mut lru = self.lru.lock();
+        let out = match lru.touch(Key::List(*sha256)).map(|e| &e.value) {
+            Some(Value::List(entries)) => Some(Arc::clone(entries)),
+            _ => None,
+        };
+        drop(lru);
+        out
+    }
+
+    /// Holds `manifest` (stored hash `sha`, root naming `lists`, estimated
+    /// at `bytes` in memory) as manifest `tx` of database `db_id`, then
+    /// drops the least recently used entries beyond the budget. A manifest
+    /// larger than the whole budget is not held.
+    pub fn insert(
+        &self,
+        db_id: DbId,
+        tx: Tx,
+        manifest: Arc<Manifest>,
+        sha: Sha256,
+        lists: Arc<[SegmentListRef]>,
+        bytes: usize,
+    ) {
+        self.hold(
+            Key::Manifest(db_id, tx),
+            Value::Manifest {
+                manifest,
+                sha,
+                lists,
+            },
+            bytes,
+        );
+    }
+
+    /// Holds the entries of the segment list with hash `sha256`, estimated
+    /// at `bytes` in memory, within the same budget as the manifests.
+    pub fn insert_list(&self, sha256: Sha256, entries: Arc<[SegmentEntry]>, bytes: usize) {
+        self.hold(Key::List(sha256), Value::List(entries), bytes);
+    }
+
+    fn hold(&self, key: Key, value: Value, bytes: usize) {
         let mut evicted = Vec::new();
         let mut lru = self.lru.lock();
-        evicted.extend(lru.remove(&(db_id, tx)));
+        evicted.extend(lru.remove(&key));
         if bytes <= self.budget {
             let used = lru.tick();
-            lru.entries.insert(
-                (db_id, tx),
-                Entry {
-                    manifest,
-                    sha,
-                    bytes,
-                    used,
-                },
-            );
-            lru.order.insert(used, (db_id, tx));
+            lru.entries.insert(key, Entry { value, bytes, used });
+            lru.order.insert(used, key);
             lru.used = lru.used.saturating_add(bytes);
         }
         while lru.used > self.budget {
@@ -249,22 +317,50 @@ mod tests {
         let db = DbId::generate();
         let cache = ManifestCache::new(1_000);
         for n in 1..=3 {
-            cache.insert(db, tx(n), manifest(db, n), Sha256::digest(b"m"), 300);
+            cache.insert(
+                db,
+                tx(n),
+                manifest(db, n),
+                Sha256::digest(b"m"),
+                Arc::default(),
+                300,
+            );
         }
         assert_eq!((cache.len(), cache.used_bytes()), (3, 900));
         assert!(cache.get(db, tx(1)).is_some());
-        cache.insert(db, tx(4), manifest(db, 4), Sha256::digest(b"m"), 300);
+        cache.insert(
+            db,
+            tx(4),
+            manifest(db, 4),
+            Sha256::digest(b"m"),
+            Arc::default(),
+            300,
+        );
         assert_eq!((cache.len(), cache.used_bytes()), (3, 900));
         assert!(cache.get(db, tx(2)).is_none(), "least recently used");
         assert!(cache.get(db, tx(1)).is_some());
         assert!(cache.get(db, tx(3)).is_some());
         assert!(cache.get(db, tx(4)).is_some());
 
-        cache.insert(db, tx(3), manifest(db, 3), Sha256::digest(b"m"), 500);
+        cache.insert(
+            db,
+            tx(3),
+            manifest(db, 3),
+            Sha256::digest(b"m"),
+            Arc::default(),
+            500,
+        );
         assert_eq!(cache.used_bytes(), 800, "replaced, not added");
         assert!(cache.get(db, tx(1)).is_none());
 
-        cache.insert(db, tx(9), manifest(db, 9), Sha256::digest(b"m"), 2_000);
+        cache.insert(
+            db,
+            tx(9),
+            manifest(db, 9),
+            Sha256::digest(b"m"),
+            Arc::default(),
+            2_000,
+        );
         assert!(cache.get(db, tx(9)).is_none(), "larger than the budget");
         assert!(cache.used_bytes() <= cache.budget_bytes());
 
@@ -283,15 +379,15 @@ mod tests {
         let cache = Arc::new(ManifestCache::new(1_000));
         let sha_a = Sha256::digest(b"a");
         let sha_b = Sha256::digest(b"b");
-        cache.insert(a, tx(1), manifest(a, 1), sha_a, 400);
-        cache.insert(b, tx(1), manifest(b, 1), sha_b, 400);
+        cache.insert(a, tx(1), manifest(a, 1), sha_a, Arc::default(), 400);
+        cache.insert(b, tx(1), manifest(b, 1), sha_b, Arc::default(), 400);
         let (ma, ha) = cache.get(a, tx(1)).unwrap();
         let (mb, hb) = cache.get(b, tx(1)).unwrap();
         assert_eq!((ma.db_id, ha), (a, sha_a));
         assert_eq!((mb.db_id, hb), (b, sha_b));
         assert_eq!(cache.used_bytes(), 800);
 
-        cache.insert(b, tx(2), manifest(b, 2), sha_b, 400);
+        cache.insert(b, tx(2), manifest(b, 2), sha_b, Arc::default(), 400);
         assert!(
             cache.get(a, tx(1)).is_none(),
             "evicted by the other database"

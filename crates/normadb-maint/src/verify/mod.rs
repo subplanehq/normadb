@@ -4,7 +4,7 @@
 //! |---|---|
 //! | `chain` | Every manifest `1..=head` exists, links to its predecessor's hash, and `committed_at`, `writer.epoch`, `layout_epoch` and the ID marks never decrease |
 //! | `files` | Every file the head names exists with the recorded size and SHA-256; warns when the store keeps object versions, which keeps erased content readable |
-//! | `rebuild` | Every sidecar and every live state patch rebuilt from canonical data has the recorded hash; no segment lacks a patch it needs or holds a stale one, and no sidecar is at a known older kind version (`stale`, needs rebuild) (G-REBUILD) |
+//! | `rebuild` | Every sidecar and every live state patch rebuilt from canonical data, and every block digests sidecar rebuilt from the files it covers, has the recorded hash; no segment lacks a patch it needs or holds a stale one, and no sidecar is at a known older kind version (`stale`, needs rebuild) (G-REBUILD) |
 //! | `invariants` | Kernel invariants K1, K2, K4, K5, K8–K12, K14, K15 and every pack invariant hold over the whole current state |
 //! | `oracle` | Sampled read contexts `(D, A)` return the same eligible sets through `lookup`, and the same `omitted.undated_versions`, as a direct evaluation over the canonical tables (G-TIME, G-ACL) |
 //!
@@ -25,8 +25,8 @@
 
 use std::sync::Arc;
 
-use normadb_store::{layout, DatabaseStore, Manifest};
-use normadb_types::{ErrorCode, NormaError, Result, Sha256, Tx};
+use normadb_store::{DatabaseStore, Manifest, SegmentListRef};
+use normadb_types::{ErrorCode, NormaError, Result, Tx};
 use serde::{Deserialize, Serialize};
 
 mod chain;
@@ -158,14 +158,14 @@ impl Issues {
     }
 }
 
-/// Reads and parses manifest `tx` straight from the store.
-async fn read_raw_manifest(store: &DatabaseStore, tx: Tx) -> Result<(Manifest, Sha256)> {
-    let path = layout::manifest_path(tx);
-    let bytes = store.client().get(&path).await?;
-    let sha = Sha256::digest(&bytes);
-    let m = Manifest::from_bytes(&bytes)
-        .map_err(|e| NormaError::corrupt(format!("{path}: {}", e.message())))?;
-    Ok((m, sha))
+/// Reads manifest `tx` whole straight from the store, with the segment
+/// lists its root names.
+async fn read_raw_manifest(
+    store: &DatabaseStore,
+    tx: Tx,
+) -> Result<(Manifest, Arc<[SegmentListRef]>)> {
+    let (header, _, manifest) = store.read_manifest_uncached(tx).await?;
+    Ok((manifest?, header.segment_lists))
 }
 
 /// Runs the requested checks against the current head.
@@ -200,7 +200,9 @@ pub async fn verify(store: &Arc<DatabaseStore>, checks: &[VerifyCheck]) -> Resul
                 );
                 i.finish(check)
             }
-            (VerifyCheck::Files, Ok((m, _))) => Box::pin(files::check_files(store, m)).await,
+            (VerifyCheck::Files, Ok((m, lists))) => {
+                Box::pin(files::check_files(store, m, lists)).await
+            }
             (VerifyCheck::Rebuild, Ok((m, _))) => Box::pin(rebuild::check_rebuild(store, m)).await,
             (VerifyCheck::Invariants, Ok((m, _))) => {
                 Box::pin(invariants::check_invariants(store, m)).await

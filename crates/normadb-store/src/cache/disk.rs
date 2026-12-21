@@ -5,7 +5,7 @@
     clippy::disallowed_types,
     reason = "O(1) cache membership indexes; iteration order never affects output"
 )]
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +35,10 @@ impl RingBlock {
 }
 
 /// The ring and, for a disk-backed ring, the reference count of every block
-/// file (identical blocks share one file).
+/// file (identical blocks share one file) and the orphan block files: files
+/// left by an earlier process, by digest and length, not yet adopted. The
+/// files on disk never outnumber the ring's capacity:
+/// `file_refs.len() + orphans.len() <= capacity`.
 #[expect(
     clippy::disallowed_types,
     reason = "O(1) cache membership indexes; iteration order never affects output"
@@ -43,6 +46,7 @@ impl RingBlock {
 pub(super) struct RingState {
     pub(super) clock: ClockRing<BlockKey, RingBlock>,
     pub(super) file_refs: HashMap<Sha256, usize>,
+    pub(super) orphans: BTreeMap<Sha256, u64>,
 }
 
 impl RingState {
@@ -54,6 +58,7 @@ impl RingState {
         Self {
             clock: ClockRing::new(ring_blocks),
             file_refs: HashMap::new(),
+            orphans: BTreeMap::new(),
         }
     }
 }
@@ -65,32 +70,52 @@ pub(super) fn block_path(dir: &Path, digest: &Sha256) -> PathBuf {
     dir.join(format!("{digest}.{BLOCK_EXT}"))
 }
 
-/// Whether `name` is a block file (or a temporary one) this cache wrote.
-fn is_block_file_name(name: &str) -> bool {
-    let stem = name
-        .strip_suffix(".blk")
-        .or_else(|| name.strip_suffix(".tmp"))
-        .map(|s| s.split('.').next().unwrap_or(s));
-    stem.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+/// The digest a block file name `<sha256>.blk` carries.
+fn block_file_digest(name: &str) -> Option<Sha256> {
+    let stem = name.strip_suffix(".blk")?;
+    Sha256::from_hex(stem).ok()
 }
 
-/// Creates `dir` and removes block files left by an earlier process (their
-/// metadata was in that process's memory).
-pub(super) fn prepare_ring_dir(dir: &Path) -> std::io::Result<()> {
+/// Whether `name` is a temporary block file this cache wrote
+/// (`<sha256>.<pid>.<seq>.tmp`).
+fn is_temp_block_file_name(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .map(|s| s.split('.').next().unwrap_or(s))
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Creates `dir`, removes temporary block files left by an earlier process
+/// and returns its block files as orphans, at most `keep` of them (the
+/// rest, in digest order, are removed).
+pub(super) fn prepare_ring_dir(dir: &Path, keep: usize) -> std::io::Result<BTreeMap<Sha256, u64>> {
     std::fs::create_dir_all(dir)?;
+    let mut orphans = BTreeMap::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
         let name = entry.file_name();
-        if name.to_str().is_some_and(is_block_file_name) && entry.file_type()?.is_file() {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(digest) = block_file_digest(name) {
+            orphans.insert(digest, entry.metadata()?.len());
+        } else if is_temp_block_file_name(name) {
             remove_block_file(&entry.path());
         }
     }
-    Ok(())
+    while orphans.len() > keep {
+        if let Some((digest, _)) = orphans.pop_last() {
+            remove_block_file(&block_path(dir, &digest));
+        }
+    }
+    Ok(orphans)
 }
 
-/// Deletes a block file. Failure only leaves a stray file behind (removed at
-/// the next start-up), so it is logged, never propagated; a file that is
-/// already gone is not an error.
+/// Deletes a block file. Failure only leaves a stray file behind (an
+/// orphan at the next start-up), so it is logged, never propagated; a file
+/// that is already gone is not an error.
 pub(super) fn remove_block_file(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}

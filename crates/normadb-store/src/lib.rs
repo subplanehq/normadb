@@ -20,6 +20,8 @@
 //!   byte budget shared across databases;
 //! * [`reader`]: [`CachedByteRangeReader`], a synchronous verified
 //!   `ByteRangeReader` for `normadb-canonical`;
+//! * [`segment_digests`]: [`SegmentDigests`], the per-segment block digests
+//!   sidecar that lets cold range reads fetch only the blocks they need;
 //! * `ObjectStoreClient::counted` (feature `request-counts`): backend
 //!   requests by kind and downloaded bytes, for request-count gates;
 //! * `s3_mock` (feature `s3-mock`): an in-process S3-compatible HTTP server
@@ -40,6 +42,7 @@ pub mod reader;
 pub mod records;
 #[cfg(feature = "s3-mock")]
 pub mod s3_mock;
+pub mod segment_digests;
 
 pub use backend::{
     default_retry_config, default_write_bound, is_missing_object, is_write_refused, verify_bytes,
@@ -50,19 +53,19 @@ pub use backend::{
 #[cfg(feature = "request-counts")]
 pub use backend::{RequestCounts, RequestTally};
 pub use cache::{
-    BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, RangeVerifier, TwoTierCache,
-    Verification, BLOCK_SIZE, COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR,
-    DEFAULT_SMALL_FILE_LIMIT,
+    BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, TwoTierCache, BLOCK_SIZE,
+    COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR, DEFAULT_SMALL_FILE_LIMIT,
 };
 #[doc(hidden)]
 pub use local::{LocalWriteProbe, LocalWriteStep};
-pub use log::{DatabaseStore, Head};
+pub use log::{DatabaseStore, Head, UncachedManifest};
 pub use manifest::prepared::PreparedManifest;
+pub use manifest::root::{ManifestHeader, SegmentListRef, SEGMENT_LIST_CHUNK};
 pub use manifest::{
     CanonicalFileRef, CommitSummary, FileRef, IndexFileRef, LexicalFieldStats, Manifest, NextIds,
     PackRef, PatchFileRef, SegmentEntry, SegmentIdRanges, SegmentRowCounts, SegmentZoneMap,
     WalEntry, WalPatchRef, WriterInfo, ACCEPTED_MANIFEST_FORMATS, MANIFEST_FORMAT,
-    MANIFEST_FORMAT_V1, MANIFEST_FORMAT_V2,
+    MANIFEST_FORMAT_V1, MANIFEST_FORMAT_V2, MANIFEST_FORMAT_V3,
 };
 pub use manifest_cache::{
     estimate_manifest_bytes, ManifestCache, ManifestCacheMetrics,
@@ -79,6 +82,7 @@ pub use records::{
     ViewFileEntry, DRAFT_FORMAT, LEASE_RENEW_SECS, LEASE_STOP_SECS, LEASE_TTL_SECS,
     MULTIPART_RECORD_FORMAT,
 };
+pub use segment_digests::{FileDigests, SegmentDigests};
 
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -92,9 +96,11 @@ const _: () = {
     assert_send_sync::<DatabaseStore>();
     assert_send_sync::<TwoTierCache>();
     assert_send_sync::<CachedByteRangeReader>();
-    assert_send_sync::<Verification>();
+    assert_send_sync::<SegmentDigests>();
     assert_send_sync::<ClockRing<BlockKey, bytes::Bytes>>();
     assert_send_sync::<Manifest>();
+    assert_send_sync::<ManifestHeader>();
+    assert_send_sync::<PreparedManifest>();
     assert_send_sync::<ManifestCache>();
     assert_send_sync::<ManifestCacheMetrics>();
     assert_send_sync::<FileRef>();
@@ -137,7 +143,7 @@ mod send_tests {
         assert_send(&store.read_file(&file));
         assert_send(&store.pin_files(Sha256::digest(b"h"), Vec::new()));
         assert_send(&cache.read_file(&client, &file));
-        assert_send(&cache.read_range(&client, &file, 0..1, &Verification::FullFile));
+        assert_send(&cache.read_range(&client, &file, 0..1));
         assert_send(&cache.load_pinned(&client, Sha256::digest(b"h"), &file));
         assert_send(&client.put_if_absent("k", bytes::Bytes::new()));
         assert_send(&client.get_verified("k", 0, Sha256::digest(b"")));

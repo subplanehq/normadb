@@ -6,14 +6,18 @@
 //! bytes are a pure function of the value.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use normadb_types::{
-    jcs, BatchId, CommitKind, Day, DbId, DbSettings, LayoutEpoch, NormaError, Result, SegmentId,
-    Sha256, TimestampUs, Tx,
+    BatchId, CommitKind, Day, DbId, DbSettings, LayoutEpoch, NormaError, Result, SegmentId, Sha256,
+    TimestampUs, Tx,
 };
 use serde::{Deserialize, Serialize};
 
 pub mod prepared;
+pub mod root;
+
+use root::{ManifestHeader, ManifestRoot};
 
 /// The manifest format of v0.1: no `wal` and no `prev_drop_tx`.
 pub const MANIFEST_FORMAT_V1: u32 = 1;
@@ -22,14 +26,23 @@ pub const MANIFEST_FORMAT_V1: u32 = 1;
 /// `prev_drop_tx`.
 pub const MANIFEST_FORMAT_V2: u32 = 2;
 
-/// The manifest format written by this version: the format 2 fields over
-/// canonical files of schema version 3 (`created_by` and vectors for
-/// passages of earlier segments).
-pub const MANIFEST_FORMAT: u32 = 3;
+/// The manifest format of the format 2 fields over canonical files of
+/// schema version 3 (`created_by` and vectors for passages of earlier
+/// segments).
+pub const MANIFEST_FORMAT_V3: u32 = 3;
+
+/// The manifest format written by this version: the format 3 fields, a
+/// block digests sidecar per segment, and a root over content-addressed
+/// segment lists (see [`root`]).
+pub const MANIFEST_FORMAT: u32 = 4;
 
 /// Every manifest format a reader accepts, oldest first.
-pub const ACCEPTED_MANIFEST_FORMATS: [u32; 3] =
-    [MANIFEST_FORMAT_V1, MANIFEST_FORMAT_V2, MANIFEST_FORMAT];
+pub const ACCEPTED_MANIFEST_FORMATS: [u32; 4] = [
+    MANIFEST_FORMAT_V1,
+    MANIFEST_FORMAT_V2,
+    MANIFEST_FORMAT_V3,
+    MANIFEST_FORMAT,
+];
 
 /// The committer that wrote a manifest (spec 03 §12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +294,11 @@ pub struct SegmentEntry {
     pub index: Vec<IndexFileRef>,
     /// Current state patch, or `null`.
     pub patch: Option<PatchFileRef>,
+    /// The block digests sidecar ([`SegmentDigests`](crate::SegmentDigests))
+    /// of the canonical and index files (format 4; omitted when the
+    /// segment has none, as every segment written before format 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digests: Option<FileRef>,
 }
 
 /// One write-ahead log entry (spec 03 §2, format 2): a canonical
@@ -331,7 +349,8 @@ impl WalEntry {
 }
 
 /// A file named by a manifest, with its recorded size and hash.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileRef {
     /// Root-relative key.
     pub path: String,
@@ -364,8 +383,21 @@ impl FileRef {
 }
 
 impl SegmentEntry {
-    /// Every file of the segment: canonical files, sidecars and the patch.
+    /// Every file of the segment: canonical files, sidecars, the block
+    /// digests sidecar and the patch.
     pub fn files(&self) -> impl Iterator<Item = FileRef> + '_ {
+        let patch = self
+            .patch
+            .iter()
+            .map(|p| FileRef::new(p.path.clone(), p.size, p.sha256));
+        self.digested_files()
+            .chain(self.digests.iter().cloned())
+            .chain(patch)
+    }
+
+    /// The files the block digests sidecar covers: canonical files and
+    /// sidecars, in manifest order.
+    pub fn digested_files(&self) -> impl Iterator<Item = FileRef> + '_ {
         let canonical = self
             .canonical
             .iter()
@@ -374,11 +406,7 @@ impl SegmentEntry {
             .index
             .iter()
             .map(|f| FileRef::new(f.path.clone(), f.size, f.sha256));
-        let patch = self
-            .patch
-            .iter()
-            .map(|p| FileRef::new(p.path.clone(), p.size, p.sha256));
-        canonical.chain(index).chain(patch)
+        canonical.chain(index)
     }
 }
 
@@ -443,24 +471,36 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// The canonical (RFC 8785) bytes stored at `manifests/<tx>.json`.
+    /// The canonical (RFC 8785) root bytes stored at `manifests/<tx>.json`
+    /// (see [`root`]); the segment lists they name are encoded and hashed
+    /// on the way.
     ///
     /// # Errors
     ///
     /// `invalid_request` when the manifest cannot be serialized canonically
-    /// (see [`jcs::to_jcs_bytes`]).
+    /// (see [`normadb_types::jcs::to_jcs_bytes`]).
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>> {
-        jcs::to_jcs_bytes(self)
+        Ok(root::encode(self, None)?.0)
     }
 
-    /// Parses stored manifest bytes.
+    /// Parses stored manifest bytes of a root that names no segment list;
+    /// a root that does is read through
+    /// [`DatabaseStore::read_manifest_arc`](crate::DatabaseStore::read_manifest_arc).
     ///
     /// # Errors
     ///
-    /// `corrupt` when `bytes` do not parse as a manifest.
+    /// `corrupt` when `bytes` do not parse as a manifest root or name a
+    /// segment list.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes)
-            .map_err(|e| NormaError::corrupt(format!("manifest does not parse: {e}")))
+        let root = ManifestRoot::from_bytes(bytes)?;
+        if !root.lists.is_empty() {
+            return Err(NormaError::corrupt(format!(
+                "manifest {} names {} segment lists",
+                root.manifest.tx,
+                root.lists.len()
+            )));
+        }
+        Ok(root.manifest)
     }
 
     /// Every file named by this manifest: every segment file and every
@@ -487,11 +527,7 @@ impl Manifest {
     /// step-by-step walk at that point.
     #[must_use]
     pub fn successor_prev_drop_tx(prev: &Self, prev_dropped: bool) -> Option<Tx> {
-        if prev.format == MANIFEST_FORMAT_V1 || prev_dropped {
-            Some(prev.tx)
-        } else {
-            prev.prev_drop_tx
-        }
+        successor_drop(prev.format, prev.tx, prev.prev_drop_tx, prev_dropped)
     }
 
     /// The write-ahead log entry with `id`, by binary search.
@@ -531,6 +567,12 @@ impl Manifest {
             && (!self.wal.is_empty() || self.prev_drop_tx.is_some())
         {
             errs.push("format 1 carries no wal and no prev_drop_tx".to_owned());
+        }
+        if self.format <= MANIFEST_FORMAT_V3 && self.segments.iter().any(|s| s.digests.is_some()) {
+            errs.push(format!(
+                "format {} carries no block digests sidecar",
+                self.format
+            ));
         }
         if let Some(d) = self.prev_drop_tx {
             if d >= self.tx {
@@ -630,6 +672,26 @@ impl Manifest {
     /// [`DatabaseStore::read_manifest_arc`](crate::DatabaseStore::read_manifest_arc)
     /// or prepared by [`PreparedManifest::new`](crate::PreparedManifest::new)).
     pub(crate) fn validate_link(&self, prev: &Self, prev_sha256: Sha256) -> Result<()> {
+        self.header(Arc::default())
+            .validate_link(&prev.header(Arc::default()), prev_sha256)
+    }
+}
+
+impl ManifestHeader {
+    /// The `prev_drop_tx` of the manifest that follows this one (see
+    /// [`Manifest::successor_prev_drop_tx`]).
+    #[must_use]
+    pub fn successor_prev_drop_tx(&self, dropped: bool) -> Option<Tx> {
+        successor_drop(self.format, self.tx, self.prev_drop_tx, dropped)
+    }
+
+    /// The successor rules of [`Manifest::validate_successor`], which read
+    /// only header fields.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` describing every successor rule that is broken.
+    pub fn validate_link(&self, prev: &Self, prev_sha256: Sha256) -> Result<()> {
         let mut errs = Vec::new();
         if self.db_id != prev.db_id {
             errs.push(format!(
@@ -701,6 +763,14 @@ impl Manifest {
     }
 }
 
+fn successor_drop(format: u32, tx: Tx, prev_drop_tx: Option<Tx>, dropped: bool) -> Option<Tx> {
+    if format == MANIFEST_FORMAT_V1 || dropped {
+        Some(tx)
+    } else {
+        prev_drop_tx
+    }
+}
+
 fn opt_tx(t: Option<Tx>) -> String {
     t.map_or_else(|| "null".to_owned(), |t| t.to_string())
 }
@@ -725,529 +795,4 @@ mod day_number_opt {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    /// A minimal valid manifest for tests.
-    pub(crate) fn sample(tx: u64, prev: Option<Sha256>) -> Manifest {
-        let db_id = DbId::parse("6f1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d").unwrap();
-        let pack_sha = Sha256::digest(b"pack");
-        Manifest {
-            format: MANIFEST_FORMAT,
-            db_id,
-            tx: Tx::new(tx).unwrap(),
-            prev_sha256: prev,
-            committed_at: TimestampUs(1_765_500_000_000_000 + i64::try_from(tx).unwrap()),
-            writer: WriterInfo {
-                epoch: 1,
-                id: "committer-test".into(),
-            },
-            kind: if tx == 1 {
-                CommitKind::Create
-            } else {
-                CommitKind::Ingest
-            },
-            batches: vec![],
-            pack: PackRef {
-                id: "legal".into(),
-                version: "1.0.0".into(),
-                sha256: pack_sha,
-                path: format!("packs/{}.toml", pack_sha.to_hex()),
-            },
-            layout_epoch: LayoutEpoch::MIN,
-            next: NextIds::default(),
-            settings: DbSettings::default(),
-            lexical_stats: BTreeMap::new(),
-            segments: vec![],
-            wal: vec![],
-            prev_drop_tx: None,
-            summary: CommitSummary::default(),
-        }
-    }
-
-    #[test]
-    fn spec_example_round_trips() {
-        let h = |c: char| c.to_string().repeat(64);
-        let text = format!(
-            r#"{{
-  "format": 1,
-  "db_id": "6f1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d",
-  "tx": 42,
-  "prev_sha256": "{a}",
-  "committed_at": 1765500000000000,
-  "writer": {{"epoch": 3, "id": "committer-eu-1"}},
-  "kind": "ingest",
-  "batches": ["01JF0000000000000000000000"],
-  "pack": {{"id": "legal", "version": "1.2.0", "sha256": "{c}",
-           "path": "packs/{c}.toml"}},
-  "layout_epoch": 2,
-  "next": {{"node_id": 100001, "version_id": 250001, "edge_id": 900001,
-           "mention_id": 40001, "review_id": 7001, "acl_set_id": 13,
-           "segment_id": 162}},
-  "settings": {{"retention_secs": 2592000, "grace_secs": 259200,
-               "state_history": "forever", "hidden_context": "silent"}},
-  "lexical_stats": {{"body": {{"docs": 1200000, "total_len": 96000000}}}},
-  "segments": [
-    {{
-      "id": "00000000000000a1",
-      "level": 0,
-      "tx_min": 42, "tx_max": 42,
-      "rows": {{"nodes": 120, "versions": 4000, "passages": 9000, "edges": 15000}},
-      "ids": {{"node": [99881, 100000], "version": [246001, 250000],
-              "edge": [885001, 900000]}},
-      "zone": {{"min_valid_from": 7305, "max_valid_to": 2147483647,
-               "min_asserted_at": 7330, "has_undated": false,
-               "scopes": ["sa"]}},
-      "canonical": [
-        {{"table": "versions", "format": "parquet",
-         "path": "segments/00000000000000a1/canonical/versions.parquet",
-         "rows": 4000, "size": 181234, "sha256": "{d}"}}
-      ],
-      "index": [
-        {{"name": "rows",
-         "path": "segments/00000000000000a1/index/e2/rows.nrmx",
-         "size": 40960, "sha256": "{e}"}}
-      ],
-      "patch": null
-    }}
-  ],
-  "summary": {{"added": {{"versions": 4000, "edges": 15000}},
-              "state_changes": 12, "triggered": 3}}
-}}"#,
-            a = h('a'),
-            c = h('c'),
-            d = h('d'),
-            e = h('e'),
-        );
-        let m = Manifest::from_bytes(text.as_bytes()).unwrap();
-        assert_eq!(m.tx.get(), 42);
-        assert_eq!(m.writer.epoch, 3);
-        assert_eq!(m.next.segment_id, 162);
-        let seg = &m.segments[0];
-        assert_eq!(seg.zone.min_valid_from, Some(Day(7305)));
-        assert_eq!(seg.zone.max_valid_to, Some(normadb_types::DAY_MAX));
-        assert_eq!(seg.zone.min_asserted_at, Some(Day(7330)));
-        assert!(!seg.zone.has_undated);
-        assert_eq!(seg.ids.node, Some([99881, 100000]));
-        assert_eq!(m.files().count(), 2);
-        m.validate_self().unwrap();
-        let bytes = m.to_canonical_bytes().unwrap();
-        let back = Manifest::from_bytes(&bytes).unwrap();
-        assert_eq!(back, m);
-        assert_eq!(back.to_canonical_bytes().unwrap(), bytes);
-        let s = String::from_utf8(bytes).unwrap();
-        assert!(s.starts_with(r#"{"batches":["01JF0000000000000000000000"],"committed_at":"#));
-        assert!(s.contains(
-            r#""zone":{"has_undated":false,"max_valid_to":2147483647,"min_asserted_at":7330,"min_valid_from":7305,"scopes":["sa"]}"#
-        ));
-        assert!(s.contains(r#""patch":null"#));
-        assert!(m.segment(SegmentId::new(0xa1).unwrap()).is_some());
-    }
-
-    #[test]
-    fn unknown_fields_are_rejected() {
-        let mut v = serde_json::to_value(sample(1, None)).unwrap();
-        v["surprise"] = serde_json::json!(1);
-        let bytes = serde_json::to_vec(&v).unwrap();
-        assert_eq!(
-            Manifest::from_bytes(&bytes).unwrap_err().code(),
-            normadb_types::ErrorCode::Corrupt
-        );
-    }
-
-    #[test]
-    fn successor_rules() {
-        let m1 = sample(1, None);
-        let h1 = m1.sha256().unwrap();
-        let good = sample(2, Some(h1));
-        good.validate_successor(&m1, h1).unwrap();
-
-        let mut bad = good.clone();
-        bad.prev_sha256 = Some(Sha256::digest(b"other"));
-        assert!(bad.validate_successor(&m1, h1).is_err());
-
-        let mut bad = good.clone();
-        bad.committed_at = TimestampUs(0);
-        assert!(bad.validate_successor(&m1, h1).is_err());
-
-        let mut prev = m1.clone();
-        prev.writer.epoch = 5;
-        let hp = prev.sha256().unwrap();
-        let mut bad = good.clone();
-        bad.prev_sha256 = Some(hp);
-        let err = bad.validate_successor(&prev, hp).unwrap_err();
-        assert!(err.message().contains("writer.epoch"), "{err}");
-
-        let mut bad = good.clone();
-        bad.tx = Tx::new(3).unwrap();
-        assert!(bad.validate_successor(&m1, h1).is_err());
-
-        let mut prev = m1.clone();
-        prev.next.edge_id = 10;
-        let hp = prev.sha256().unwrap();
-        let mut bad = good.clone();
-        bad.prev_sha256 = Some(hp);
-        let err = bad.validate_successor(&prev, hp).unwrap_err();
-        assert!(err.message().contains("next.edge_id"), "{err}");
-
-        let mut bad = good;
-        bad.db_id = DbId::generate();
-        assert!(bad.validate_successor(&m1, h1).is_err());
-
-        let mut bad = sample(1, Some(h1));
-        assert!(bad.validate_self().is_err());
-        bad.prev_sha256 = None;
-        bad.format = 4;
-        assert!(bad.validate_self().is_err());
-        bad.format = 0;
-        assert!(bad.validate_self().is_err());
-    }
-
-    fn wal_entry(id: u64, tx: u64, patch: bool) -> WalEntry {
-        let sid = SegmentId::new(id).unwrap();
-        WalEntry {
-            id: sid,
-            tx: Tx::new(tx).unwrap(),
-            rows: SegmentRowCounts {
-                nodes: 1,
-                versions: 2,
-                passages: 4,
-                edges: 3,
-            },
-            ids: SegmentIdRanges {
-                node: Some([100_001, 100_001]),
-                version: Some([250_001, 250_002]),
-                edge: None,
-                added_vectors: None,
-            },
-            zone: SegmentZoneMap::default(),
-            data: CanonicalFileRef {
-                table: "wal".into(),
-                format: "parquet".into(),
-                path: crate::layout::wal_path(sid),
-                rows: 14,
-                size: 4820,
-                sha256: Sha256::digest(&id.to_be_bytes()),
-            },
-            delta_patch: patch.then(|| WalPatchRef {
-                path: crate::layout::wal_patch_path(sid),
-                size: 512,
-                sha256: Sha256::digest(b"patch"),
-            }),
-        }
-    }
-
-    #[test]
-    fn format_2_wal_and_prev_drop_tx() {
-        let mut m = sample(43, Some(Sha256::digest(b"prev")));
-        m.next.segment_id = 0xa4;
-        m.wal = vec![wal_entry(0xa2, 42, false), wal_entry(0xa3, 43, true)];
-        m.prev_drop_tx = Some(Tx::new(30).unwrap());
-        m.validate_self().unwrap();
-        let files: Vec<String> = m.files().map(|f| f.path).collect();
-        assert_eq!(
-            files,
-            [
-                "wal/00000000000000a2.parquet",
-                "wal/00000000000000a3.parquet",
-                "wal/00000000000000a3.patch.nrmx"
-            ]
-        );
-        let bytes = m.to_canonical_bytes().unwrap();
-        let text = std::str::from_utf8(&bytes).unwrap();
-        assert!(text.contains(r#""format":3"#));
-        assert!(text.contains(r#""prev_drop_tx":30"#));
-        assert!(text.contains(r#""delta_patch":null"#));
-        assert_eq!(Manifest::from_bytes(&bytes).unwrap(), m);
-        assert!(m.wal_entry(SegmentId::new(0xa3).unwrap()).is_some());
-        assert!(m.wal_entry(SegmentId::new(0xa1).unwrap()).is_none());
-
-        let empty = sample(2, Some(Sha256::digest(b"p")));
-        let text = String::from_utf8(empty.to_canonical_bytes().unwrap()).unwrap();
-        assert!(!text.contains("\"wal\"") && !text.contains("prev_drop_tx"));
-
-        let mut bad = m.clone();
-        bad.wal.swap(0, 1);
-        assert!(bad.validate_self().is_err());
-        let mut bad = m.clone();
-        bad.prev_drop_tx = Some(Tx::new(43).unwrap());
-        assert!(bad.validate_self().is_err());
-        let mut bad = m.clone();
-        bad.next.segment_id = 0xa3;
-        assert!(bad.validate_self().is_err());
-        let mut bad = m.clone();
-        bad.wal[1].tx = Tx::new(44).unwrap();
-        assert!(bad.validate_self().is_err());
-        let mut bad = m.clone();
-        bad.wal[0].tx = Tx::new(43).unwrap();
-        bad.wal[1].tx = Tx::new(42).unwrap();
-        assert!(bad.validate_self().is_err());
-        let mut bad = m.clone();
-        bad.segments.push(SegmentEntry {
-            id: SegmentId::new(0xa2).unwrap(),
-            level: 0,
-            tx_min: Tx::MIN,
-            tx_max: Tx::MIN,
-            rows: SegmentRowCounts::default(),
-            ids: SegmentIdRanges::default(),
-            zone: SegmentZoneMap::default(),
-            canonical: vec![],
-            index: vec![],
-            patch: None,
-        });
-        let err = bad.validate_self().unwrap_err();
-        assert!(err.message().contains("reuses a segment id"), "{err}");
-        let mut bad = m;
-        bad.format = MANIFEST_FORMAT_V1;
-        assert!(bad.validate_self().is_err());
-    }
-
-    #[test]
-    fn unknown_format_is_corrupt() {
-        let mut v = serde_json::to_value(sample(1, None)).unwrap();
-        v["format"] = serde_json::json!(4);
-        let m = Manifest::from_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
-        assert_eq!(
-            m.validate_self().unwrap_err().code(),
-            normadb_types::ErrorCode::Corrupt
-        );
-    }
-
-    #[test]
-    fn v1_manifests_still_read() {
-        let mut v1 = sample(1, None);
-        v1.format = MANIFEST_FORMAT_V1;
-        let bytes = v1.to_canonical_bytes().unwrap();
-        let back = Manifest::from_bytes(&bytes).unwrap();
-        back.validate_self().unwrap();
-        assert!(back.wal.is_empty() && back.prev_drop_tx.is_none());
-        let h1 = back.sha256().unwrap();
-
-        let mut v1b = sample(2, Some(h1));
-        v1b.format = MANIFEST_FORMAT_V1;
-        v1b.validate_successor(&back, h1).unwrap();
-
-        let mut v2 = sample(2, Some(h1));
-        assert!(v2.validate_successor(&back, h1).is_err());
-        v2.prev_drop_tx = Manifest::successor_prev_drop_tx(&back, false);
-        assert_eq!(v2.prev_drop_tx, Some(Tx::MIN));
-        v2.validate_successor(&back, h1).unwrap();
-
-        let h2 = v2.sha256().unwrap();
-        let mut back_to_v1 = sample(3, Some(h2));
-        back_to_v1.format = MANIFEST_FORMAT_V1;
-        assert!(back_to_v1.validate_successor(&v2, h2).is_err());
-    }
-
-    #[test]
-    fn format_3_follows_format_2_and_never_precedes_it() {
-        let mut v2 = sample(1, None);
-        v2.format = MANIFEST_FORMAT_V2;
-        v2.validate_self().unwrap();
-        let h2 = v2.sha256().unwrap();
-        let mut v3 = sample(2, Some(h2));
-        v3.prev_drop_tx = Manifest::successor_prev_drop_tx(&v2, false);
-        assert_eq!(v3.format, 3);
-        v3.validate_successor(&v2, h2).unwrap();
-
-        let h3 = v3.sha256().unwrap();
-        let mut back_to_v2 = sample(3, Some(h3));
-        back_to_v2.format = MANIFEST_FORMAT_V2;
-        back_to_v2.prev_drop_tx = v3.prev_drop_tx;
-        let err = back_to_v2.validate_successor(&v3, h3).unwrap_err();
-        assert!(
-            err.message().contains("format 2 cannot follow format 3"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn prev_drop_tx_follows_drops() {
-        let seg = |id: u64, patch: Option<u64>| SegmentEntry {
-            id: SegmentId::new(id).unwrap(),
-            level: 0,
-            tx_min: Tx::MIN,
-            tx_max: Tx::MIN,
-            rows: SegmentRowCounts::default(),
-            ids: SegmentIdRanges::default(),
-            zone: SegmentZoneMap::default(),
-            canonical: vec![],
-            index: vec![IndexFileRef {
-                name: "rows".into(),
-                path: format!("segments/{id:016x}/index/e1/rows.nrmx"),
-                size: 1,
-                sha256: Sha256::digest(b"r"),
-            }],
-            patch: patch.map(|t| PatchFileRef {
-                tx: Tx::new(t).unwrap(),
-                path: format!("patches/{id:016x}/{t:020}.nrmx"),
-                size: 1,
-                sha256: Sha256::digest(b"p"),
-            }),
-        };
-        let mut a = sample(5, Some(Sha256::digest(b"4")));
-        a.next.segment_id = 10;
-        a.segments = vec![seg(1, None)];
-        a.prev_drop_tx = Some(Tx::new(3).unwrap());
-        let ha = a.sha256().unwrap();
-
-        let mut b = sample(6, Some(ha));
-        b.next.segment_id = 10;
-        b.segments = vec![seg(1, None), seg(2, None)];
-        assert!(!b.drops_files_from(&a));
-        b.prev_drop_tx = Manifest::successor_prev_drop_tx(&a, false);
-        assert_eq!(b.prev_drop_tx, Some(Tx::new(3).unwrap()));
-        b.validate_successor(&a, ha).unwrap();
-        let hb = b.sha256().unwrap();
-
-        let mut c = sample(7, Some(hb));
-        c.next.segment_id = 10;
-        c.segments = vec![seg(1, Some(7)), seg(2, None)];
-        assert!(!c.drops_files_from(&b));
-        c.prev_drop_tx = b.prev_drop_tx;
-        let hc = c.sha256().unwrap();
-
-        let mut d = sample(8, Some(hc));
-        d.next.segment_id = 10;
-        d.segments = vec![seg(1, Some(8)), seg(2, None)];
-        assert!(d.drops_files_from(&c));
-        d.prev_drop_tx = c.prev_drop_tx;
-        let hd = d.sha256().unwrap();
-
-        let mut e = sample(9, Some(hd));
-        e.next.segment_id = 10;
-        e.segments = d.segments.clone();
-        e.prev_drop_tx = Manifest::successor_prev_drop_tx(&d, true);
-        assert_eq!(e.prev_drop_tx, Some(Tx::new(8).unwrap()));
-        e.validate_successor(&d, hd).unwrap();
-
-        let mut bad = e;
-        bad.prev_drop_tx = Some(Tx::new(2).unwrap());
-        assert!(bad.validate_successor(&d, hd).is_err());
-        bad.prev_drop_tx = None;
-        assert!(bad.validate_successor(&d, hd).is_err());
-    }
-
-    #[test]
-    fn segments_must_be_sorted() {
-        let mut m = sample(1, None);
-        m.next.segment_id = 10;
-        let seg = |id: u64| SegmentEntry {
-            id: SegmentId::new(id).unwrap(),
-            level: 0,
-            tx_min: Tx::MIN,
-            tx_max: Tx::MIN,
-            rows: SegmentRowCounts::default(),
-            ids: SegmentIdRanges::default(),
-            zone: SegmentZoneMap::default(),
-            canonical: vec![],
-            index: vec![],
-            patch: None,
-        };
-        m.segments = vec![seg(1), seg(3)];
-        m.validate_self().unwrap();
-        m.segments = vec![seg(3), seg(1)];
-        assert!(m.validate_self().is_err());
-        m.segments = vec![seg(3), seg(3)];
-        assert!(m.validate_self().is_err());
-        m.segments = vec![seg(10)];
-        assert!(m.validate_self().is_err());
-    }
-
-    fn zone(min_asserted_at: Option<Day>, has_undated: bool) -> SegmentZoneMap {
-        SegmentZoneMap {
-            min_valid_from: Some(Day(7305)),
-            max_valid_to: Some(normadb_types::DAY_MAX),
-            min_asserted_at,
-            has_undated,
-            scopes: vec!["sa".into()],
-        }
-    }
-
-    #[test]
-    fn zone_map_serializes_asserted_fields() {
-        let z = zone(Some(Day(7330)), false);
-        let bytes = jcs::to_jcs_bytes(&z).unwrap();
-        assert_eq!(
-            std::str::from_utf8(&bytes).unwrap(),
-            r#"{"has_undated":false,"max_valid_to":2147483647,"min_asserted_at":7330,"min_valid_from":7305,"scopes":["sa"]}"#
-        );
-        let back: SegmentZoneMap = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(back, z);
-
-        let z = zone(None, true);
-        let bytes = jcs::to_jcs_bytes(&z).unwrap();
-        assert_eq!(
-            std::str::from_utf8(&bytes).unwrap(),
-            r#"{"has_undated":true,"max_valid_to":2147483647,"min_asserted_at":null,"min_valid_from":7305,"scopes":["sa"]}"#
-        );
-        let back: SegmentZoneMap = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(back, z);
-
-        for missing in ["min_asserted_at", "has_undated"] {
-            let mut v = serde_json::to_value(zone(Some(Day(1)), false)).unwrap();
-            v.as_object_mut().unwrap().remove(missing);
-            assert!(
-                serde_json::from_value::<SegmentZoneMap>(v).is_err(),
-                "{missing} must be required"
-            );
-        }
-        let mut v = serde_json::to_value(zone(None, false)).unwrap();
-        v["max_asserted_at"] = serde_json::json!(9);
-        assert!(serde_json::from_value::<SegmentZoneMap>(v).is_err());
-    }
-
-    #[test]
-    fn manifest_hash_covers_asserted_fields() {
-        let mut m = sample(1, None);
-        m.next.segment_id = 2;
-        m.segments.push(SegmentEntry {
-            id: SegmentId::new(1).unwrap(),
-            level: 0,
-            tx_min: Tx::MIN,
-            tx_max: Tx::MIN,
-            rows: SegmentRowCounts::default(),
-            ids: SegmentIdRanges::default(),
-            zone: zone(Some(Day(7330)), false),
-            canonical: vec![],
-            index: vec![],
-            patch: None,
-        });
-        m.validate_self().unwrap();
-        let bytes = m.to_canonical_bytes().unwrap();
-        let back = Manifest::from_bytes(&bytes).unwrap();
-        assert_eq!(back, m);
-        assert_eq!(back.to_canonical_bytes().unwrap(), bytes);
-        let h = m.sha256().unwrap();
-
-        let mut other = m.clone();
-        other.segments[0].zone.has_undated = true;
-        assert_ne!(other.sha256().unwrap(), h);
-        let mut other = m.clone();
-        other.segments[0].zone.min_asserted_at = None;
-        assert_ne!(other.sha256().unwrap(), h);
-    }
-
-    #[test]
-    fn cutoff_pruning_rules() {
-        let a = Day(7330);
-        for z in [
-            zone(None, false),
-            zone(Some(Day(9000)), false),
-            zone(None, true),
-        ] {
-            assert!(z.may_match_cutoff(None, false));
-            assert!(z.may_match_cutoff(None, true));
-        }
-        assert!(zone(None, false).may_match_cutoff(Some(a), true));
-        assert!(zone(Some(Day(9000)), false).may_match_cutoff(Some(a), true));
-        assert!(zone(None, true).may_match_cutoff(Some(a), false));
-        assert!(zone(Some(Day(9000)), true).may_match_cutoff(Some(a), false));
-        assert!(!zone(None, false).may_match_cutoff(Some(a), false));
-        assert!(!zone(None, false).may_match_cutoff(Some(normadb_types::DAY_MAX), false));
-        assert!(!zone(Some(Day(7331)), false).may_match_cutoff(Some(a), false));
-        assert!(zone(Some(a), false).may_match_cutoff(Some(a), false));
-        assert!(zone(Some(Day(7000)), false).may_match_cutoff(Some(a), false));
-        assert!(!SegmentZoneMap::default().may_match_cutoff(Some(a), false));
-    }
-}
+pub(crate) mod tests;

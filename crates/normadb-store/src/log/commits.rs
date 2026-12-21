@@ -12,8 +12,9 @@ use crate::PreparedManifest;
 use super::{conflict, DatabaseStore};
 
 impl DatabaseStore {
-    /// Commits `manifest`: create-if-absent of `manifests/<tx>.json` with its
-    /// canonical bytes (spec 03 §7 step 7).
+    /// Commits `manifest`: writes the segment lists its root names, then
+    /// create-if-absent of `manifests/<tx>.json` with its canonical root
+    /// bytes (spec 03 §7 step 7).
     ///
     /// Before writing, the manifest is checked against its predecessor; a
     /// writer epoch below the predecessor's is `not_committer` (spec 03 §12:
@@ -35,7 +36,7 @@ impl DatabaseStore {
     /// when fenced by a later writer epoch, `conflict` when the predecessor is
     /// not committed, and store errors.
     pub async fn commit_manifest(&self, manifest: &Manifest) -> Result<Option<Sha256>> {
-        self.commit_prepared_manifest(&PreparedManifest::new(manifest.clone())?)
+        self.commit_prepared_manifest(&self.prepare_manifest(manifest.clone())?)
             .await
     }
 
@@ -87,6 +88,12 @@ impl DatabaseStore {
         let manifest = prepared.manifest();
         let (bytes, sha) = (prepared.bytes(), prepared.sha256());
         let path = layout::manifest_path(manifest.tx);
+        futures::future::try_join_all(prepared.new_lists().map(|(list, b)| async move {
+            self.client()
+                .put_overwrite(&layout::list_path(&list.sha256), b.clone())
+                .await
+        }))
+        .await?;
         let issued_at = Instant::now();
         if !self.client().put_if_absent(&path, bytes.clone()).await?
             && (manifest.kind == CommitKind::Epoch
@@ -94,7 +101,12 @@ impl DatabaseStore {
         {
             return Ok(None);
         }
-        self.cache_manifest(Arc::clone(manifest), sha, bytes.len());
+        let lists = prepared.lists();
+        let list_len = lists
+            .iter()
+            .map(|l| usize::try_from(l.size).unwrap_or(usize::MAX))
+            .fold(bytes.len(), usize::saturating_add);
+        self.cache_manifest(Arc::clone(manifest), sha, lists, list_len);
         self.advance_head((Arc::clone(manifest), sha), issued_at);
         if let Err(e) = self.write_head_hint(manifest.tx).await {
             warn!(tx = %manifest.tx, error = %e, "head hint update failed (commit is durable)");

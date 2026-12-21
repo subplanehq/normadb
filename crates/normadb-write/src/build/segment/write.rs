@@ -12,8 +12,8 @@ use normadb_canonical::{
 use normadb_pack::DomainPack;
 use normadb_sidecar::{StreamedFile, StreamedFileWriter, TempLocation};
 use normadb_store::{
-    layout, CanonicalFileRef, DatabaseStore, FileRef, IndexFileRef, Manifest, SegmentEntry,
-    SegmentIdRanges, SegmentRowCounts, SegmentZoneMap,
+    layout, CanonicalFileRef, DatabaseStore, FileDigests, FileRef, IndexFileRef, Manifest,
+    SegmentEntry, SegmentIdRanges, SegmentRowCounts, SegmentZoneMap,
 };
 use normadb_types::{DbId, ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Tx};
 use rayon::prelude::*;
@@ -37,10 +37,30 @@ fn push_table<R: CanonicalRow>(out: &mut Vec<(TableKind, RecordBatch)>, rows: &[
     Ok(())
 }
 
-/// Uploads one immutable segment file; returns its path and reference.
-async fn upload(store: DatabaseStore, path: String, bytes: Bytes) -> Result<(String, FileRef)> {
-    let file = store.put_segment_file(&path, bytes).await?;
-    Ok((path, file))
+/// A stored segment file: its path, reference and block digests.
+type Stored = (String, FileRef, FileDigests);
+
+/// Uploads one immutable segment file whose block digests are `digests`.
+async fn upload(store: DatabaseStore, digests: FileDigests, bytes: Bytes) -> Result<Stored> {
+    let file = store.put_segment_file(&digests.path, bytes).await?;
+    Ok((digests.path.clone(), file, digests))
+}
+
+/// Writes the block digests sidecar of `entry` from the digests of its
+/// stored files and returns the entry naming it.
+async fn with_digests(
+    store: &DatabaseStore,
+    layout_epoch: LayoutEpoch,
+    mut entry: SegmentEntry,
+    digests: impl IntoIterator<Item = FileDigests>,
+) -> Result<SegmentEntry> {
+    let known = digests.into_iter().map(|d| (d.path.clone(), d)).collect();
+    entry.digests = Some(
+        store
+            .write_segment_digests(&entry, layout_epoch, known)
+            .await?,
+    );
+    Ok(entry)
 }
 
 fn u32_count(n: usize, what: &str) -> Result<u32> {
@@ -48,8 +68,9 @@ fn u32_count(n: usize, what: &str) -> Result<u32> {
 }
 
 /// Writes every non-empty canonical table of `data` as Parquet and every
-/// sidecar of `sidecars` under `segments/<segment_id>/`, and returns the
-/// segment's manifest entry (spec 02 §4.2, spec 03 §2).
+/// sidecar of `sidecars` under `segments/<segment_id>/`, then the block
+/// digests sidecar of them all, and returns the segment's manifest entry
+/// (spec 02 §4.2, spec 03 §2).
 ///
 /// Files are written with create-if-absent, or by multipart upload above the
 /// store's multipart threshold (spec 02 §2.1); rewriting identical bytes is
@@ -112,34 +133,44 @@ pub async fn write_segment_to_store(
     push_table(&mut tables_in_canonical_order, &data.withdrawals)?;
 
     let format = ParquetFormat::new();
-    let encoded_in_table_order: Vec<(TableKind, u64, Bytes)> = tables_in_canonical_order
-        .into_par_iter()
-        .map(|(table, batch)| {
-            let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-            let meta = FileWriteMeta::segment(table.clone(), segment_id, db_id);
-            let bytes = format.write_table(&meta, batch.schema(), &[batch])?;
-            Ok((table, rows, bytes))
+    let encoded_in_table_order: Vec<(TableKind, u64, Bytes, FileDigests)> =
+        tables_in_canonical_order
+            .into_par_iter()
+            .map(|(table, batch)| {
+                let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
+                let meta = FileWriteMeta::segment(table.clone(), segment_id, db_id);
+                let bytes = format.write_table(&meta, batch.schema(), &[batch])?;
+                let path = layout::canonical_path(segment_id, &table.name())?;
+                let digests = FileDigests::of_bytes(path, &bytes);
+                Ok((table, rows, bytes, digests))
+            })
+            .collect::<Result<_>>()?;
+    let sidecar_digests: Vec<(Bytes, FileDigests)> = sidecars
+        .files
+        .par_iter()
+        .map(|(name, bytes)| {
+            let path = layout::index_path(segment_id, layout_epoch, name)?;
+            let bytes = Bytes::copy_from_slice(bytes);
+            let digests = FileDigests::of_bytes(path, &bytes);
+            Ok((bytes, digests))
         })
         .collect::<Result<_>>()?;
 
     let mut uploads = Vec::with_capacity(encoded_in_table_order.len() + sidecars.files.len());
     let mut canonical_meta = Vec::with_capacity(encoded_in_table_order.len());
-    for (table, rows, bytes) in encoded_in_table_order {
-        let name = table.name();
-        let path = layout::canonical_path(segment_id, &name)?;
-        canonical_meta.push((name.into_owned(), rows));
-        uploads.push(upload(store.clone(), path, bytes));
+    for (table, rows, bytes, digests) in encoded_in_table_order {
+        canonical_meta.push((table.name().into_owned(), rows));
+        uploads.push(upload(store.clone(), digests, bytes));
     }
-    for (name, bytes) in &sidecars.files {
-        let path = layout::index_path(segment_id, layout_epoch, name)?;
-        uploads.push(upload(store.clone(), path, Bytes::copy_from_slice(bytes)));
+    for (bytes, digests) in sidecar_digests {
+        uploads.push(upload(store.clone(), digests, bytes));
     }
     let stored = OrderedTasks::new(uploads, WRITE_CONCURRENCY)
         .collect()
         .await?;
     let index_names: Vec<String> = sidecars.files.keys().cloned().collect();
-    let (canonical, index) = stored_refs(canonical_meta, index_names, stored);
-    segment_entry(
+    let (canonical, index, digests) = stored_refs(canonical_meta, index_names, stored);
+    let entry = segment_entry(
         SegmentHead {
             id: segment_id,
             level,
@@ -150,7 +181,8 @@ pub async fn write_segment_to_store(
         sidecars.zone.clone(),
         canonical,
         index,
-    )
+    )?;
+    with_digests(store, layout_epoch, entry, digests).await
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -164,8 +196,12 @@ struct SegmentHead {
 fn stored_refs(
     canonical_meta: Vec<(String, u64)>,
     index_names: Vec<String>,
-    stored: Vec<(String, FileRef)>,
-) -> (Vec<CanonicalFileRef>, Vec<IndexFileRef>) {
+    stored: Vec<Stored>,
+) -> (Vec<CanonicalFileRef>, Vec<IndexFileRef>, Vec<FileDigests>) {
+    let (stored, digests): (Vec<(String, FileRef)>, Vec<FileDigests>) = stored
+        .into_iter()
+        .map(|(path, file, d)| ((path, file), d))
+        .unzip();
     let mut stored = stored.into_iter();
     let canonical: Vec<CanonicalFileRef> = canonical_meta
         .into_iter()
@@ -189,7 +225,7 @@ fn stored_refs(
             sha256: file.sha256,
         })
         .collect();
-    (canonical, index)
+    (canonical, index, digests)
 }
 
 fn segment_entry(
@@ -230,6 +266,7 @@ fn segment_entry(
         canonical,
         index,
         patch: None,
+        digests: None,
     })
 }
 
@@ -376,21 +413,38 @@ pub fn write_canonical_tables_streamed(
     jobs.into_par_iter().map(|job| job()).collect()
 }
 
-async fn upload_file(
-    store: DatabaseStore,
-    path: String,
-    file: SidecarFile,
-) -> Result<(String, FileRef)> {
-    let stored = match file {
-        SidecarFile::Memory(bytes) => store.put_segment_file(&path, Bytes::from(bytes)).await?,
+async fn upload_file(store: DatabaseStore, path: String, file: SidecarFile) -> Result<Stored> {
+    match file {
+        SidecarFile::Memory(bytes) => {
+            let bytes = Bytes::from(bytes);
+            let digests =
+                off_tokio(move || Ok(FileDigests::of_bytes(path, &bytes)).map(|d| (d, bytes)));
+            let (digests, bytes) = digests.await?;
+            upload(store, digests, bytes).await
+        }
         SidecarFile::Streamed(f) => {
             let (file, size, sha256) = f.into_parts();
-            store
-                .put_segment_file_from_file(&path, Arc::new(file), size, sha256)
-                .await?
+            let file = Arc::new(file);
+            let reader = Arc::clone(&file);
+            let digest_path = path.clone();
+            let digests =
+                off_tokio(move || FileDigests::of_reader(digest_path, reader.as_ref())).await?;
+            let stored = store
+                .put_segment_file_from_file(&path, file, size, sha256)
+                .await?;
+            Ok((path, stored, digests))
         }
-    };
-    Ok((path, stored))
+    }
+}
+
+/// Runs CPU-heavy or blocking work on Tokio's blocking pool.
+async fn off_tokio<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        NormaError::new(
+            ErrorCode::Unavailable,
+            format!("a block digest task failed: {e}"),
+        )
+    })?
 }
 
 /// [`write_segment_to_store`] for out-of-core builds: canonical tables are
@@ -452,8 +506,8 @@ pub async fn write_segment_to_store_streamed(
     let stored = OrderedTasks::new(uploads, WRITE_CONCURRENCY)
         .collect()
         .await?;
-    let (canonical, index) = stored_refs(canonical_meta, index_names, stored);
-    segment_entry(
+    let (canonical, index, digests) = stored_refs(canonical_meta, index_names, stored);
+    let entry = segment_entry(
         SegmentHead {
             id: segment_id,
             level,
@@ -464,7 +518,8 @@ pub async fn write_segment_to_store_streamed(
         zone,
         canonical,
         index,
-    )
+    )?;
+    with_digests(store, layout_epoch, entry, digests).await
 }
 
 /// Rebuilds every sidecar of a live segment from canonical files alone

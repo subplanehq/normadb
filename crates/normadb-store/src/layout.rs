@@ -10,6 +10,7 @@
 //! _batches/<shard>.json                 sharded batch_id index checkpoint
 //! _deleting.json                        database deletion tombstone
 //! manifests/<tx>.json                   <tx> is 20 decimal digits
+//! lists/<sha256>.json                   segment list of a manifest root (format 4)
 //! packs/<pack_hash>.toml
 //! segments/<segment_id>/canonical/<table>.parquet
 //! segments/<segment_id>/index/e<layout_epoch>/<name>.nrmx
@@ -56,6 +57,8 @@ pub const DRAFTS: &str = "drafts";
 
 /// Prefix of the manifest log.
 pub const MANIFESTS: &str = "manifests";
+/// Prefix of the content-addressed segment lists of manifest roots.
+pub const LISTS: &str = "lists";
 /// Prefix of Domain Pack files.
 pub const PACKS: &str = "packs";
 /// Prefix of segment directories.
@@ -99,6 +102,13 @@ pub fn parse_tx_digits(s: &str) -> Option<Tx> {
 #[inline]
 pub fn manifest_key_before(tx: Tx) -> String {
     format!("{MANIFESTS}/{:020}.json", tx.get().saturating_sub(1))
+}
+
+/// `lists/<sha256>.json`: a segment list named by its hash.
+#[must_use]
+#[inline]
+pub fn list_path(sha256: &Sha256) -> String {
+    format!("{LISTS}/{}.json", sha256.to_hex())
 }
 
 /// `manifests/<tx:020>.json`.
@@ -151,6 +161,15 @@ pub fn index_path(segment: SegmentId, layout_epoch: LayoutEpoch, name: &str) -> 
         "{SEGMENTS}/{segment}/index/e{}/{name}.nrmx",
         layout_epoch.get()
     ))
+}
+
+/// `segments/<segment_id:016x>/digests/e<layout_epoch>.bin`: the block
+/// digests of the segment's canonical files and of its sidecars at
+/// `layout_epoch`.
+#[must_use]
+#[inline]
+pub fn digests_path(segment: SegmentId, layout_epoch: LayoutEpoch) -> String {
+    format!("{SEGMENTS}/{segment}/digests/e{}.bin", layout_epoch.get())
 }
 
 /// `patches/<segment_id:016x>/<tx:020>.nrmx`.

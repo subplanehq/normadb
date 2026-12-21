@@ -219,7 +219,7 @@ pub struct ServerConfig {
     /// Automatic background maintenance (default: disabled).
     #[serde(default)]
     pub maintenance: MaintenanceConfig,
-    /// Ring capacity, in 1 `MiB` blocks, of the read cache shared by every
+    /// Ring capacity, in 256 `KiB` blocks, of the read cache shared by every
     /// database without cache settings of its own (default: the store's).
     #[serde(default)]
     pub cache_ring_blocks: Option<usize>,

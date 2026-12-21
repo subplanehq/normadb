@@ -817,6 +817,7 @@ async fn views_round_trip_and_verify() {
         }],
         index: vec![],
         patch: None,
+        digests: None,
     });
     let h2 = m2.sha256().unwrap();
     let view = ViewDocument::from_manifest(&m2, h2);

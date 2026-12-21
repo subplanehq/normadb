@@ -82,6 +82,9 @@ fn light_files(m: &normadb_store::Manifest) -> BTreeSet<FileKey> {
         if let Some(p) = &s.patch {
             out.insert(FileKey::of(&FileRef::new(p.path.clone(), p.size, p.sha256)));
         }
+        if let Some(d) = &s.digests {
+            out.insert(FileKey::of(d));
+        }
     }
     out
 }

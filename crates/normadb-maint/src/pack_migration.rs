@@ -35,7 +35,7 @@ use bytes::Bytes;
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
 use normadb_sidecar::container::SidecarKind;
 use normadb_store::{
-    layout, DatabaseStore, IndexFileRef, LexicalFieldStats, Manifest, SegmentEntry,
+    layout, DatabaseStore, FileDigests, IndexFileRef, LexicalFieldStats, Manifest, SegmentEntry,
 };
 use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Sha256};
 use normadb_write::build::segment::{rebuild_segment_sidecars_from_canonical, BuiltSidecars};
@@ -68,26 +68,44 @@ async fn rebuild_all_segments(
             .into_iter()
             .map(|(name, bytes)| async move {
                 let path = layout::index_path(seg.id, target, &name)?;
+                let digests = FileDigests::of_bytes(path.clone(), &bytes);
                 let file = store.put_immutable(&path, Bytes::from(bytes)).await?;
-                Ok::<_, NormaError>(IndexFileRef {
-                    name,
-                    path,
-                    size: file.size,
-                    sha256: file.sha256,
-                })
+                Ok::<_, NormaError>((
+                    IndexFileRef {
+                        name,
+                        path,
+                        size: file.size,
+                        sha256: file.sha256,
+                    },
+                    digests,
+                ))
             })
             .collect();
-        let index = try_join_ordered(uploads, IO_CONCURRENCY).await?;
+        let (index, new_digests): (Vec<IndexFileRef>, Vec<FileDigests>) =
+            try_join_ordered(uploads, IO_CONCURRENCY)
+                .await?
+                .into_iter()
+                .unzip();
         for (field, s) in lexical_stats {
             let e = stats.entry(field).or_default();
             e.docs = e.docs.saturating_add(s.docs);
             e.total_len = e.total_len.saturating_add(s.total_len);
         }
-        rebuilt.push(SegmentEntry {
+        let mut entry = SegmentEntry {
             index,
             zone,
+            digests: None,
             ..seg.clone()
-        });
+        };
+        let known = store
+            .read_segment_digests(seg)
+            .await?
+            .into_iter()
+            .chain(new_digests)
+            .map(|d| (d.path.clone(), d))
+            .collect();
+        entry.digests = Some(store.write_segment_digests(&entry, target, known).await?);
+        rebuilt.push(entry);
     }
     Ok((rebuilt, stats))
 }

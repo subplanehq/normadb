@@ -55,6 +55,7 @@ impl Committer {
             let mut e = s.clone();
             e.index = rebuilt.index;
             e.zone = rebuilt.zone;
+            e.digests = rebuilt.digests;
             segments.push(e);
         }
         let affected: BTreeSet<SegmentId> = head

@@ -4,10 +4,10 @@
 //!   SHA-256 the manifest records for the file. Files are immutable, so an
 //!   entry is never stale.
 //! * **Verified on admission.** Bytes enter the cache only after a check:
-//!   the whole-file SHA-256 (and size), a per-block digest derived from a
-//!   verified whole-file read, or a caller-supplied check such as a sidecar
-//!   section CRC32C ([`RangeVerifier`]). Unverified bytes are never served
-//!   and never cached.
+//!   the whole-file SHA-256 (and size), or a per-block digest, either
+//!   persisted in the segment's block digests sidecar (itself verified
+//!   whole against the manifest) or derived from a verified whole-file
+//!   read. Unverified bytes are never served and never cached.
 //! * **Never authoritative.** Dropping the cache changes latency only.
 //!
 //! Tiers:
@@ -15,25 +15,34 @@
 //! * **Pinned**: whole files held by one or more *holders* (the hash of an
 //!   adopted manifest). An entry is never evicted while any holder uses it;
 //!   [`TwoTierCache::unpin_manifest_set`] releases a holder and drops the
-//!   entries no one holds any more.
-//! * **Ring**: a fixed number of aligned 1 MiB blocks with CLOCK eviction
-//!   ([`ClockRing`]). By default the blocks live in memory. With
+//!   entries no one holds any more. Persisted block digests
+//!   ([`TwoTierCache::pin_block_digests`]) are held the same way.
+//! * **Ring**: a fixed number of aligned [`BLOCK_SIZE`] blocks with CLOCK
+//!   eviction ([`ClockRing`]). By default the blocks live in memory. With
 //!   [`CacheConfig::ring_dir`] set, each admitted block is written to a
 //!   content-addressed file `<dir>/<sha256>.blk` (named by the block's
 //!   SHA-256) and only the block's key, length and digest stay in RAM. A hit
 //!   reads the file back and checks its SHA-256 before serving it (a
 //!   mismatch is `corrupt` and drops the block); CLOCK eviction deletes the
 //!   file. Identical blocks of different files share one file (reference
-//!   counted). The directory must not be shared with another cache.
+//!   counted). The directory must not be shared with another cache. Block
+//!   files found there at start-up are kept, up to the ring's capacity, as
+//!   *orphans*: a block whose persisted digest names an orphan is read back
+//!   from it, verified, and adopted into the ring instead of fetched.
 //!
-//! Block verification for files read by range: the first cold miss on a file
-//! larger than the small-file limit streams the whole file once, checking its
-//! SHA-256 and recording a SHA-256 per 1 MiB block. Later misses fetch only
-//! the missing blocks and check each against its recorded digest. The
-//! recorded digests are bounded and evicted oldest first; losing them only
-//! makes the next cold miss on that file stream it whole again. A file at
-//! or below the small-file limit (4 MiB by default) is read whole and all its
-//! blocks are admitted.
+//! Block verification for files read by range: a file whose segment has a
+//! block digests sidecar ([`SegmentDigests`](crate::SegmentDigests)) has
+//! its digests pinned when the segment is adopted, and every cold miss
+//! fetches only the missing blocks, one ranged GET per run of adjacent
+//! blocks, checking each block against its persisted digest. Without
+//! persisted digests (WAL files, segments written before format 4), the
+//! first cold miss on a file larger than the small-file limit streams the
+//! whole file once, checking its SHA-256 and recording a SHA-256 per
+//! block. Later misses fetch only the missing blocks and check each against
+//! its recorded digest. The recorded digests are bounded and evicted oldest
+//! first; losing them only makes the next cold miss on that file stream it
+//! whole again. A file at or below the small-file limit (4 MiB by default)
+//! without persisted digests is read whole and all its blocks are admitted.
 //!
 //! Cold downloads are single-flight per [`FileKey`]: while one caller reads a
 //! file whole from the store, concurrent callers for the same file wait for
@@ -56,7 +65,6 @@ mod tests;
 
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use normadb_types::{NormaError, Result, Sha256};
@@ -67,20 +75,22 @@ pub use fetch::warm_pinned;
 pub use ring::ClockRing;
 pub use two_tier::TwoTierCache;
 
-/// Ring block size: 1 MiB, aligned (spec 07 §6.2).
-pub const BLOCK_SIZE: u64 = 1_048_576;
+/// Ring and digest block size: 256 KiB, aligned (spec 07 §6.2). Also the
+/// block size the block digests sidecar records for every file it writes.
+pub const BLOCK_SIZE: u64 = 262_144;
 
-/// Files at or below this size are read and verified whole on a cold miss.
-pub const DEFAULT_SMALL_FILE_LIMIT: u64 = 4 * BLOCK_SIZE;
+/// Files at or below this size, when no persisted block digests cover
+/// them, are read and verified whole on a cold miss: 4 MiB.
+pub const DEFAULT_SMALL_FILE_LIMIT: u64 = 4 * 1_048_576;
 
-/// Default ring capacity: 1024 blocks (1 GiB).
-pub const DEFAULT_RING_BLOCKS: usize = 1024;
+/// Default ring capacity: 4096 blocks of [`BLOCK_SIZE`] (1 GiB).
+pub const DEFAULT_RING_BLOCKS: usize = 4096;
 
 /// Largest file whose every block a filling cold read
 /// ([`TwoTierCache::read_range_filling`]) admits to the ring: 64 MiB. The
 /// blocks are held in memory until the whole-file hash verifies, so this
 /// also bounds that buffer.
-pub const COLD_FILL_MAX_BYTES: u64 = 64 * BLOCK_SIZE;
+pub const COLD_FILL_MAX_BYTES: u64 = 64 * 1_048_576;
 
 /// A filling cold read admits a whole file only when it takes at most
 /// `1 / COLD_FILL_RING_DIVISOR` of the ring's capacity, so one file never
@@ -142,42 +152,10 @@ pub const fn block_count(size: u64) -> u64 {
     size.div_ceil(BLOCK_SIZE)
 }
 
-/// A caller-supplied check of bytes read by range, for example a sidecar
-/// section CRC32C.
-pub trait RangeVerifier: Send + Sync {
-    /// Verifies `bytes`, read from `range` of `file`. `range` is one aligned
-    /// ring block. Return `corrupt` to refuse admission.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` to refuse the bytes.
-    fn verify(&self, file: &FileRef, range: Range<u64>, bytes: &[u8]) -> Result<()>;
-}
-
-/// How bytes read by range are verified before admission.
-#[derive(Clone, Default)]
-pub enum Verification {
-    /// Against the whole-file SHA-256 (directly for small files, through
-    /// recorded per-block digests for large ones).
-    #[default]
-    FullFile,
-    /// By a caller-supplied check of each block.
-    Caller(Arc<dyn RangeVerifier>),
-}
-
-impl std::fmt::Debug for Verification {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::FullFile => f.write_str("FullFile"),
-            Self::Caller(_) => f.write_str("Caller(..)"),
-        }
-    }
-}
-
 /// Cache sizing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheConfig {
-    /// Ring capacity in 1 MiB blocks.
+    /// Ring capacity in [`BLOCK_SIZE`] blocks.
     pub ring_blocks: usize,
     /// Files at or below this size are verified whole on a cold miss.
     pub small_file_limit: u64,
@@ -185,7 +163,9 @@ pub struct CacheConfig {
     /// memory; `Some(dir)` stores each block as a content-addressed file
     /// under `dir` (created if missing; local `NVMe` recommended), keeping
     /// only metadata and digests in RAM. The directory belongs to this
-    /// cache: stale block files found there at start-up are removed.
+    /// cache: block files found there at start-up are kept for adoption
+    /// (up to the ring's capacity) and every other file this cache wrote
+    /// is removed.
     pub ring_dir: Option<PathBuf>,
 }
 

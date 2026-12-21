@@ -102,10 +102,9 @@ impl LoadedCommit {
 
     /// Reads verified byte ranges of the heavy sidecar `name` (`graph.out`,
     /// `vector.<space>`, …) of segment `seg`, for a lazy reader: neighbouring
-    /// ranges are coalesced, and every byte is checked against the file's
-    /// SHA-256 through the cache
-    /// ([`Verification::FullFile`](normadb_store::Verification::FullFile)) before it is
-    /// returned. No ranges, no read (always the case for a segment built in
+    /// ranges are coalesced, and every byte is checked through the cache,
+    /// against the segment's persisted block digests or the file's SHA-256,
+    /// before it is returned. No ranges, no read (always the case for a segment built in
     /// memory, whose sidecars are resident). Every read waits for its
     /// permits from `limit`, the calling query's bound on concurrent reads.
     ///

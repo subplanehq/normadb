@@ -163,7 +163,7 @@ pub struct DatabaseDeleted {
 pub struct MountDatabaseRequest {
     /// The storage URL: `file:///…`, `memory:///…`, `s3://bucket/prefix`.
     pub storage: String,
-    /// Read-cache ring capacity in 1 `MiB` blocks.
+    /// Read-cache ring capacity in 256 `KiB` blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ring_blocks: Option<u64>,
     /// Files at or below this size are verified whole on a cold miss.

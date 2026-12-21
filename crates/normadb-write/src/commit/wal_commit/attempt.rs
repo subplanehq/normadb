@@ -259,9 +259,10 @@ impl Committer {
             })
             .await
         };
+        let prepare_store = Arc::clone(self.store());
         let manifest_task =
             tokio::task::spawn_blocking(move || -> Result<(PreparedManifest, Option<Bytes>)> {
-                let prepared = PreparedManifest::new(m)?;
+                let prepared = prepare_store.prepare_manifest(m)?;
                 let view = encode_view_bytes(prepared.manifest(), prepared.sha256()).ok();
                 Ok((prepared, view))
             });

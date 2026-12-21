@@ -15,7 +15,7 @@ use normadb_sidecar::{
 };
 use normadb_store::{
     DatabaseStore, FileKey, FileRef, IndexFileRef, SegmentEntry, SegmentIdRanges, SegmentRowCounts,
-    Verification, BLOCK_SIZE,
+    BLOCK_SIZE,
 };
 use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::{BuiltSidecars, SegmentData};
@@ -34,7 +34,7 @@ pub(super) const EDGE_HEAD_CHUNK: usize = 65_536;
 /// request: the header plus a table of 16 sections (every kind has fewer).
 const SIDECAR_PREFIX_READ: u64 = 64 + 16 * 32;
 
-const PAGED_OPEN_CHUNK: u64 = 8 * BLOCK_SIZE;
+const PAGED_OPEN_CHUNK: u64 = 8 * 1_048_576;
 
 const PAGED_OPEN_CONCURRENCY: usize = 4;
 
@@ -154,14 +154,17 @@ pub(super) async fn scan_table<R: CanonicalRow + Send + 'static>(
 /// the cache and against its table CRC32C, and copied out so it does not
 /// keep a cache block alive.
 ///
-/// The first read of a file larger than the cache's small-file limit
-/// streams it whole once to record its block digests (spec 07 §6). That
-/// read is a filling one ([`DatabaseStore::read_range_filling`]): when the
-/// file fits the cache's fill budget, every verified block of the stream
-/// goes to the cache ring, so the range reads that follow (one per stage-4
-/// step of a graph traversal, say) are ring hits instead of one
-/// object-store round trip each. Over budget, only the blocks read stay in
-/// the ring. Either way the reader holds only its resident sections.
+/// A file of a segment with a block digests sidecar is read block by
+/// block, each verified against its persisted digest. Without one (a
+/// segment written before format 4), the first read of a file larger than
+/// the cache's small-file limit streams it whole once to record its block
+/// digests (spec 07 §6). That read is a filling one
+/// ([`DatabaseStore::read_range_filling`]): when the file fits the cache's
+/// fill budget, every verified block of the stream goes to the cache ring,
+/// so the range reads that follow (one per stage-4 step of a graph
+/// traversal, say) are ring hits instead of one object-store round trip
+/// each. Over budget, only the blocks read stay in the ring. Either way the
+/// reader holds only its resident sections.
 ///
 /// With `page`, the sections a lazy reader pages ([`paged_sections`]) stay
 /// in the file too, for [`open_paged`] to stream.
@@ -170,7 +173,7 @@ pub(super) async fn open_sections(
     f: &FileRef,
     page: bool,
 ) -> Result<NrmxSections> {
-    let read = |r: Range<u64>| store.read_range(f, r, &Verification::FullFile);
+    let read = |r: Range<u64>| store.read_range(f, r);
     let head = store
         .read_range_filling(f, 0..f.size.min(SIDECAR_PREFIX_READ))
         .await?;
@@ -230,9 +233,7 @@ pub(super) async fn open_paged<O: PagedOpen>(
     let mut reads = Vec::with_capacity(ranges.len());
     for r in ranges {
         reads.push(async move {
-            let b = store
-                .read_range(f, r.clone(), &Verification::FullFile)
-                .await?;
+            let b = store.read_range(f, r.clone()).await?;
             Ok::<_, NormaError>((r, b))
         });
     }
@@ -298,9 +299,7 @@ pub(super) async fn fetch_ranges(
     if store.cache().block_digests(&FileKey::of(f)).is_none() {
         if let Some(r) = rest.next() {
             let _permit = limit.acquire(&r).await?;
-            let b = store
-                .read_range(f, r.clone(), &Verification::FullFile)
-                .await?;
+            let b = store.read_range(f, r.clone()).await?;
             pieces.push((r, b));
         }
     }
@@ -308,9 +307,7 @@ pub(super) async fn fetch_ranges(
     for r in rest {
         reads.push(async move {
             let _permit = limit.acquire(&r).await?;
-            let b = store
-                .read_range(f, r.clone(), &Verification::FullFile)
-                .await?;
+            let b = store.read_range(f, r.clone()).await?;
             Ok::<_, NormaError>((r, b))
         });
     }
@@ -322,13 +319,14 @@ pub(super) async fn fetch_ranges(
     FetchedRanges::from_pieces(pieces)
 }
 
-/// Pins a reused segment's light files under `holder` (re-reading any the
-/// cache has already dropped).
+/// Pins a reused segment's light files and persisted block digests under
+/// `holder` (re-reading any the cache has already dropped).
 pub(super) async fn repin(
     store: &DatabaseStore,
     holder: Sha256,
     seg: &LoadedSegment,
 ) -> Result<()> {
+    store.adopt_segment_digests(holder, &seg.entry).await?;
     for f in seg.light_files() {
         if !store.cache().pin_key(holder, &FileKey::of(&f)) {
             store
@@ -387,6 +385,7 @@ pub(super) async fn load_segment(
             store.cache().load_pinned(store.client(), holder, &f).await
         }
     };
+    store.adopt_segment_digests(holder, entry).await?;
     let (rows, temporal, bitmaps, hints, uri, patch) = tokio::try_join!(
         load_rows(store, holder, entry),
         read("temporal"),
@@ -477,6 +476,7 @@ pub(crate) fn memory_segment(
         canonical: Vec::new(),
         index: Vec::new(),
         patch: None,
+        digests: None,
     };
     let mut nodes = data.nodes.clone();
     nodes.sort_by_key(|r| r.node_id);
