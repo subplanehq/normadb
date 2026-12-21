@@ -6,6 +6,8 @@
 //!   fit, so the split is a pure function of the text.
 //! * A version with empty text has no blocks.
 
+use std::borrow::Borrow;
+
 use normadb_types::VersionId;
 
 use crate::error::{CanonicalError, Result};
@@ -170,14 +172,14 @@ pub fn blocks_for_span(
 ///
 /// [`CanonicalError::InvalidInput`] if the blocks are not contiguous, do not
 /// cover the span, or the span splits a character.
-pub fn extract_span_from_blocks(
-    blocks: &[TextBlockRow],
+pub fn extract_span_from_blocks<B: Borrow<TextBlockRow>>(
+    blocks: &[B],
     byte_start: u32,
     byte_len: u32,
 ) -> Result<String> {
     let start = u64::from(byte_start);
     let end = start + u64::from(byte_len);
-    let Some(first) = blocks.first() else {
+    let Some(first) = blocks.first().map(Borrow::borrow) else {
         return if byte_len == 0 {
             Ok(String::new())
         } else {
@@ -186,6 +188,7 @@ pub fn extract_span_from_blocks(
     };
     for w in blocks.windows(2) {
         let [a, b] = w else { continue };
+        let (a, b) = (a.borrow(), b.borrow());
         let contiguous = a.version_id == b.version_id
             && a.block_no.checked_add(1) == Some(b.block_no)
             && u64::from(a.byte_offset).saturating_add(len64(&a.text)) == u64::from(b.byte_offset);
@@ -197,7 +200,7 @@ pub fn extract_span_from_blocks(
         }
     }
     let covered_start = u64::from(first.byte_offset);
-    let last = blocks.last().unwrap_or(first);
+    let last = blocks.last().map_or(first, Borrow::borrow);
     let covered_end = u64::from(last.byte_offset).saturating_add(len64(&last.text));
     if start < covered_start || end > covered_end {
         return Err(CanonicalError::invalid(format!(
@@ -205,7 +208,7 @@ pub fn extract_span_from_blocks(
         )));
     }
     let mut out = String::with_capacity(usize::try_from(byte_len).unwrap_or(0));
-    for b in blocks {
+    for b in blocks.iter().map(Borrow::borrow) {
         let b_start = u64::from(b.byte_offset);
         let b_end = b_start.saturating_add(len64(&b.text));
         let lo = start.max(b_start);

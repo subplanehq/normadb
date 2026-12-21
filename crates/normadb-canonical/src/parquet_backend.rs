@@ -43,18 +43,15 @@ use arrow::array::{Array, RecordBatch, StringArray, UInt64Array};
 use arrow::compute::{concat_batches, take_record_batch};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::error::ArrowError;
-use bytes::{Buf, Bytes};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelectionPolicy, RowSelector,
 };
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::errors::ParquetError;
 use parquet::file::metadata::{KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 
 use crate::error::{CanonicalError, Result};
@@ -70,6 +67,10 @@ use crate::schema::{
 /// The key-value metadata key naming a file's canonical table.
 const TABLE_KEY: &str = "normadb.table";
 use crate::table::TableKind;
+
+mod io;
+
+use io::{FooterReader, SparseReader};
 
 /// Maximum rows per row group.
 pub const MAX_ROW_GROUP_ROWS: usize = 1_048_576;
@@ -160,6 +161,21 @@ impl ParquetFileMetadata {
     #[must_use]
     pub fn num_row_groups(&self) -> usize {
         self.meta.metadata().num_row_groups()
+    }
+
+    /// The indices, in file order, of the file's columns named in `names`;
+    /// a name the file lacks (a column added by a later schema version) is
+    /// left out.
+    #[must_use]
+    pub fn columns(&self, names: &[&str]) -> Vec<usize> {
+        self.meta
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| names.contains(&f.name().as_str()))
+            .map(|(i, _)| i)
+            .collect()
     }
 }
 
@@ -751,113 +767,6 @@ fn intersect_ranges(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>>
     out
 }
 
-fn to_parquet_err(e: CanonicalError) -> ParquetError {
-    ParquetError::External(Box::new(e))
-}
-
-/// Serves footer and page-index reads straight from a [`ByteRangeReader`].
-struct FooterReader<'a>(&'a dyn ByteRangeReader);
-
-impl Length for FooterReader<'_> {
-    fn len(&self) -> u64 {
-        self.0.len()
-    }
-}
-
-impl ChunkReader for FooterReader<'_> {
-    type T = bytes::buf::Reader<Bytes>;
-
-    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        Ok(self
-            .0
-            .read_range(start..self.0.len())
-            .map_err(to_parquet_err)?
-            .reader())
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        let len = u64::try_from(length).map_err(|e| ParquetError::External(Box::new(e)))?;
-        let end = end_of(start, len).map_err(to_parquet_err)?;
-        self.0.read_range(start..end).map_err(to_parquet_err)
-    }
-}
-
-/// The byte ranges a read plan fetched, served to the decoder. Any request
-/// outside them is an error, which guarantees reads stay within the plan.
-struct SparseReader {
-    len: u64,
-    chunks: Vec<(u64, Bytes)>,
-}
-
-impl SparseReader {
-    fn fetch(reader: &dyn ByteRangeReader, mut ranges: Vec<Range<u64>>) -> Result<Self> {
-        ranges.retain(|r| r.start < r.end);
-        ranges.sort_unstable_by_key(|r| (r.start, r.end));
-        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
-        for r in ranges {
-            match merged.last_mut() {
-                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-                _ => merged.push(r),
-            }
-        }
-        let chunks = merged
-            .into_iter()
-            .map(|r| Ok((r.start, reader.read_range(r)?)))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            len: reader.len(),
-            chunks,
-        })
-    }
-
-    fn chunk_at(&self, start: u64) -> parquet::errors::Result<&(u64, Bytes)> {
-        let i = self.chunks.partition_point(|(s, _)| *s <= start);
-        i.checked_sub(1)
-            .and_then(|i| self.chunks.get(i))
-            .filter(|(s, b)| {
-                u64::try_from(b.len())
-                    .ok()
-                    .and_then(|n| s.checked_add(n))
-                    .is_some_and(|end| start < end)
-            })
-            .ok_or_else(|| {
-                ParquetError::General(format!("read at offset {start} outside the read plan"))
-            })
-    }
-}
-
-impl Length for SparseReader {
-    fn len(&self) -> u64 {
-        self.len
-    }
-}
-
-impl ChunkReader for SparseReader {
-    type T = bytes::buf::Reader<Bytes>;
-
-    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        let (s, b) = self.chunk_at(start)?;
-        let off = usize::try_from(start - s).map_err(|e| ParquetError::External(Box::new(e)))?;
-        Ok(b.slice(off..).reader())
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        if length == 0 {
-            return Ok(Bytes::new());
-        }
-        let (s, b) = self.chunk_at(start)?;
-        let off = usize::try_from(start - s).map_err(|e| ParquetError::External(Box::new(e)))?;
-        off.checked_add(length)
-            .filter(|end| *end <= b.len())
-            .map(|end| b.slice(off..end))
-            .ok_or_else(|| {
-                ParquetError::General(format!(
-                    "read of {length} bytes at {start} outside the read plan"
-                ))
-            })
-    }
-}
-
 struct ParquetTableWriter<'w> {
     inner: ArrowWriter<Box<dyn Write + Send + 'w>>,
     table: TableKind,
@@ -983,7 +892,35 @@ impl CanonicalFormat for ParquetFormat {
         row_indices: &[u64],
         projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
-        let meta = Self::load(reader, true)?;
+        self.take_loaded(reader, &Self::load(reader, true)?, row_indices, projection)
+    }
+}
+
+impl ParquetFormat {
+    /// [`CanonicalFormat::take`] over a file whose footer and page index
+    /// `metadata` were loaded from the same bytes `reader` serves: only the
+    /// data pages holding the rows are read.
+    ///
+    /// # Errors
+    ///
+    /// As [`CanonicalFormat::take`].
+    pub fn take_with_metadata(
+        &self,
+        reader: &dyn ByteRangeReader,
+        metadata: &ParquetFileMetadata,
+        row_indices: &[u64],
+        projection: Option<&[usize]>,
+    ) -> Result<Vec<RecordBatch>> {
+        self.take_loaded(reader, &metadata.meta, row_indices, projection)
+    }
+
+    fn take_loaded(
+        &self,
+        reader: &dyn ByteRangeReader,
+        meta: &ArrowReaderMetadata,
+        row_indices: &[u64],
+        projection: Option<&[usize]>,
+    ) -> Result<Vec<RecordBatch>> {
         let (roots, order) = resolve_projection(meta.schema(), projection)?;
         let md = meta.metadata();
         let projected = Arc::new(meta.schema().project(&roots)?);
@@ -1041,7 +978,7 @@ impl CanonicalFormat for ParquetFormat {
             }
         }
 
-        let batches = self.read_plan(reader, &meta, &plan, &roots)?;
+        let batches = self.read_plan(reader, meta, &plan, &roots)?;
         let schema = batches.first().map_or(projected, RecordBatch::schema);
         let all = concat_batches(&schema, &batches)?;
         if all.num_rows() != sorted.len() {
