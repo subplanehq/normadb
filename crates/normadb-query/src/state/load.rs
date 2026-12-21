@@ -111,10 +111,14 @@ pub(super) fn file_ref(f: &IndexFileRef) -> FileRef {
 pub(super) fn memory_batch(data: &SegmentData, table: &str) -> Result<Option<RecordBatch>> {
     Ok(Some(match table {
         "nodes" => rows_to_batch(&data.nodes)?,
+        "uri_aliases" => rows_to_batch(&data.uri_aliases)?,
+        "node_state" => rows_to_batch(&data.node_state)?,
         "versions" => rows_to_batch(&data.versions)?,
         "text_blocks" => rows_to_batch(&data.text_blocks)?,
+        "version_state" => rows_to_batch(&data.version_state)?,
         "passages" => rows_to_batch(&data.passages)?,
         "edges" => rows_to_batch(&data.edges)?,
+        "edge_state" => rows_to_batch(&data.edge_state)?,
         "mentions" => rows_to_batch(&data.mentions)?,
         "mention_state" => rows_to_batch(&data.mention_state)?,
         "reviews" => rows_to_batch(&data.reviews)?,
