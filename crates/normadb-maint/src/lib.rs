@@ -16,6 +16,7 @@
 //! * [`gc`]: liveness, two-phase garbage collection and physical erasure
 //!   (spec 07 §4, §5);
 //! * [`verify`](mod@verify): the five checks of `normad verify` (spec 07 §7);
+//! * [`repair`]: the operator repair of state patches that `verify` reports;
 //! * [`wal_flush`]: the background write-ahead log flush (spec 07 §3.2).
 //!
 //! Layering: this crate may depend only on the `normadb-*` crates listed in
@@ -26,6 +27,7 @@ pub mod gc;
 pub mod leases;
 pub mod pack_migration;
 pub mod pins;
+pub mod repair;
 pub mod scrub;
 pub mod verify;
 pub mod wal_flush;
@@ -52,6 +54,7 @@ pub use leases::{
 };
 pub use pack_migration::{apply_pack_change, rebuild_stale_sidecars, stale_sidecar_segments};
 pub use pins::{create_pin, delete_pin, get_pin, list_active_pins, list_pins};
+pub use repair::{repair_patches, PatchRepair};
 pub use scrub::{scrub_erasure_traces, ScrubReport};
 pub use verify::{verify, CheckResult, VerifyCheck, VerifyIssue, VerifyReport};
 pub use wal_flush::{

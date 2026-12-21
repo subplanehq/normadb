@@ -2,10 +2,20 @@
 
 The NormaDB server binary: the `/v1` HTTP API, authentication, Prometheus
 metrics, background maintenance, and the offline maintenance subcommands
-(`init`, `verify`, `check`, `compact`, `gc`). Background maintenance detects
-stale derived sidecars from their headers and rebuilds them at the next
-layout epoch; `verify` reports stale sidecars as `stale` and never repairs
-them.
+(`init`, `verify`, `check`, `repair`, `compact`, `gc`). Background
+maintenance detects stale derived sidecars from their headers and rebuilds
+them at the next layout epoch; `verify` reports stale sidecars as `stale` and
+never repairs them.
+
+`normad repair --storage <url>` is the operator action for a state patch
+that `verify` (check `rebuild`, rule `patch`) reports as corrupt, missing,
+wrong or stale. It flushes the write-ahead log (a corrupt WAL delta patch
+leaves the head with its entry), then rewrites every live segment patch that
+does not hold at the head from canonical rows in one fenced commit: the new
+patch goes to `patches/<segment_id>/<tx>.nrmx` of the new commit and its
+manifest names the new hash; no file is overwritten, and the old patch is
+left to GC. It prints `{"repaired": [segment IDs], "tx", "manifest_sha256"}`;
+`repaired` is empty and nothing is committed when every patch holds.
 
 ## Entry points
 

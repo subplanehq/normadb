@@ -41,6 +41,13 @@ only physical erasure removes content that is already logically erased.
   object versions, since erasure is then not physical
   ([bucket policy](../../docs/semantics.md#3-authority-lifecycle-permissions--closure)).
 - `apply_pack_change`: atomic layout-epoch pack changes.
+- `repair_patches`: the operator repair behind `normad repair`. Needs an
+  empty write-ahead log (`wal_flush_required` otherwise). Rewrites every
+  live segment's state patch that is unreadable, does not hash to its
+  record, does not rebuild to its record from canonical rows at the head,
+  or is missing although the head state needs one, in one fenced commit
+  (`Committer::commit_patch_repair`) at new paths; returns `PatchRepair`.
+  `verify` itself never repairs.
 - `stale_sidecar_segments`, `rebuild_stale_sidecars`: detect stale derived
   sidecars from their headers and rebuild every live segment at the next
   layout epoch in one fenced commit.
@@ -49,7 +56,7 @@ only physical erasure removes content that is already logically erased.
 ## Tests
 
 `tests/compaction.rs`, `added_vectors.rs`, `gc.rs`, `gc_races.rs`, `verify.rs`,
-`pack_migration.rs`, `stale_lexical.rs`, `format_v2.rs`, `tritemporal.rs`. `tests/chaos.rs` runs fault injection,
+`pack_migration.rs`, `patch_repair.rs`, `stale_lexical.rs`, `format_v2.rs`, `tritemporal.rs`. `tests/chaos.rs` runs fault injection,
 against live S3 when `NORMADB_S3_ENDPOINT` is set (`just s3-live`), including
 two committers fencing each other through WAL group commit for
 `NORMADB_FENCING_ROUNDS` groups.

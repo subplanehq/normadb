@@ -400,3 +400,11 @@ segment's sidecars at the next layout epoch from canonical rows in one
 fenced commit (recomputing lexical statistics and state patches), and
 `normad verify` reports stale sidecars as `stale` issues needing a rebuild
 without repairing them.
+
+`normad verify` never repairs anything. A corrupt, missing, wrong or stale
+state patch it reports is repaired by the explicit operator action
+`normad repair`: the write-ahead log is flushed, and every state patch that
+does not hold at the head is rebuilt from canonical rows (G-REBUILD) and
+published at a new path by one fenced commit whose manifest names its hash
+(G-DRIFT). No stored file is ever overwritten; the replaced patch file is left
+for GC.

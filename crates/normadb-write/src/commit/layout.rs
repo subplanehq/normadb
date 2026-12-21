@@ -1,6 +1,6 @@
-//! Layout-epoch rebuilds of every live segment's sidecars: layout changes
+//! Layout-epoch rebuilds of every live segment's sidecars (layout changes
 //! from a Domain Pack update and stale derived sidecars rebuilt under the
-//! current pack (spec 05 §11).
+//! current pack, spec 05 §11) and operator repairs of state patches.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,29 +63,58 @@ impl Committer {
             .filter(|s| s.patch.is_some())
             .map(|s| s.id)
             .collect();
-        if !affected.is_empty() {
-            let store = &**self.store();
-            let head_snap = self.head_snapshot(st, head, head_sha).await?;
-            let mut post = CompactSnapshot::clone(&head_snap);
-            drop(head_snap);
-            post.set_supersession_policy(policy_of(pack));
-            post.advance_as_of(m.tx)?;
-            materialize_patches(
-                store,
-                pack,
-                m.layout_epoch,
-                &post,
-                &mut segments,
-                &affected,
-                m.tx,
-            )
-            .await?;
-        }
         m.segments = segments;
+        self.rewrite_patches(
+            st,
+            LayoutRebuild {
+                head,
+                head_sha,
+                pack,
+                m: &mut *m,
+            },
+            &affected,
+        )
+        .await?;
         if let Some(stats) = new_lexical_stats {
             m.lexical_stats = stats;
         }
         Ok(())
+    }
+
+    /// Rewrites the cumulative state patch of every segment of `target.m`
+    /// listed in `affected` from canonical rows, as of the new commit
+    /// `target.m.tx`, at the new path `patches/<segment_id>/<tx>.nrmx`.
+    async fn rewrite_patches(
+        &self,
+        st: &mut State,
+        target: LayoutRebuild<'_>,
+        affected: &BTreeSet<SegmentId>,
+    ) -> Result<()> {
+        let LayoutRebuild {
+            head,
+            head_sha,
+            pack,
+            m,
+        } = target;
+        if affected.is_empty() {
+            return Ok(());
+        }
+        let store = &**self.store();
+        let head_snap = self.head_snapshot(st, head, head_sha).await?;
+        let mut post = CompactSnapshot::clone(&head_snap);
+        drop(head_snap);
+        post.set_supersession_policy(policy_of(pack));
+        post.advance_as_of(m.tx)?;
+        materialize_patches(
+            store,
+            pack,
+            m.layout_epoch,
+            &post,
+            &mut m.segments,
+            affected,
+            m.tx,
+        )
+        .await
     }
 
     /// Changes the Domain Pack (spec 05 §11). A forbidden change is
@@ -201,6 +230,59 @@ impl Committer {
         m.summary
             .extra
             .insert("sidecar_rebuild".to_owned(), json!(true));
+        let sha = self.finish_commit(&mut st, &mut m, None).await?;
+        drop(st);
+        Ok((m, sha))
+    }
+
+    /// Rewrites the state patches of the live segments listed in
+    /// `segments` from canonical rows in one fenced commit, without
+    /// changing any row, sidecar or the layout epoch: each patch is
+    /// rebuilt as of the new commit at a new path and the manifest names
+    /// its hash; the old patch file is never written. Segments that are no
+    /// longer live are skipped. A segment whose state needs no override
+    /// gets `patch = null`.
+    ///
+    /// # Errors
+    ///
+    /// `wal_flush_required` when the write-ahead log is not empty,
+    /// `not_committer` when fenced out, and store errors.
+    pub async fn commit_patch_repair(
+        &self,
+        segments: &BTreeSet<SegmentId>,
+    ) -> Result<(Manifest, Sha256)> {
+        let mut st = self.lock().await;
+        let (head, sha) = self.load_head(&mut st).await?;
+        if !head.wal.is_empty() {
+            return Err(crate::commit::wal_commit::wal_flush_required(format!(
+                "the write-ahead log holds {} entries; flush it before repairing patches",
+                head.wal.len()
+            )));
+        }
+        let store = &**self.store();
+        let pack = store.read_pack(&head.pack).await?;
+        let mut m = self.successor(&head, sha, CommitKind::Compaction)?;
+        let affected: BTreeSet<SegmentId> = head
+            .segments
+            .iter()
+            .map(|s| s.id)
+            .filter(|id| segments.contains(id))
+            .collect();
+        self.rewrite_patches(
+            &mut st,
+            LayoutRebuild {
+                head: &head,
+                head_sha: sha,
+                pack: &pack,
+                m: &mut m,
+            },
+            &affected,
+        )
+        .await?;
+        m.summary.extra.insert(
+            "patch_repair".to_owned(),
+            json!(affected.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        );
         let sha = self.finish_commit(&mut st, &mut m, None).await?;
         drop(st);
         Ok((m, sha))

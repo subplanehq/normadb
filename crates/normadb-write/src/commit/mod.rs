@@ -71,9 +71,9 @@ pub use crate::commit::wal::{
 };
 pub use crate::commit::wal_commit::{
     batch_state_hashes, current_state_hash, edge_row_hash, is_flush_removal_conflict,
-    is_wal_flush_required, recover_assigned_wal, version_row_hash, LexicalStatsDelta,
-    BACKPRESSURE_RULE, FLUSH_REMOVAL_RULE, GROUP_CONFLICT_RULE, MAX_WAL_ATTEMPTS,
-    WAL_FLUSH_REQUIRED_RULE,
+    is_wal_flush_required, recover_assigned_wal, version_row_hash, wal_flush_required,
+    LexicalStatsDelta, BACKPRESSURE_RULE, FLUSH_REMOVAL_RULE, GROUP_CONFLICT_RULE,
+    MAX_WAL_ATTEMPTS, WAL_FLUSH_REQUIRED_RULE,
 };
 mod create;
 mod ops;
