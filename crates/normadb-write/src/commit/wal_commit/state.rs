@@ -8,7 +8,7 @@ use normadb_types::{
 };
 use serde_json::Value;
 
-use crate::commit::committer::PriorCommit;
+use crate::commit::committer::{add_stats, PriorCommit};
 use crate::commit::group::StateHash;
 
 fn state_input(s: &VersionStateRow) -> StateHashInput<'_> {
@@ -240,18 +240,26 @@ pub(crate) fn append_rows(dst: &mut SegmentData, src: SegmentData) {
     dst.withdrawals.extend(src.withdrawals);
 }
 
-/// What a write-ahead log flush removes from and adds to the head's
-/// `lexical_stats`: the flushed entries' contribution and the new
-/// segment's.
+/// What a write-ahead log flush or a compaction removes from and adds to
+/// the head's `lexical_stats`: the contributions of the replaced rows and
+/// of their replacement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LexicalStatsDelta {
-    /// Statistics the flushed entries contributed.
+    /// Statistics the replaced entries or segments contributed.
     pub removed: BTreeMap<String, LexicalFieldStats>,
-    /// Statistics of the new segment.
+    /// Statistics of the new segments.
     pub added: BTreeMap<String, LexicalFieldStats>,
 }
 
-pub(super) fn sub_stats(
+impl LexicalStatsDelta {
+    /// Applies the change to the totals of the head it commits on.
+    pub(crate) fn apply(&self, totals: &mut BTreeMap<String, LexicalFieldStats>) {
+        sub_stats(totals, &self.removed);
+        add_stats(totals, &self.added);
+    }
+}
+
+fn sub_stats(
     into: &mut BTreeMap<String, LexicalFieldStats>,
     delta: &BTreeMap<String, LexicalFieldStats>,
 ) {

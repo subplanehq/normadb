@@ -10,16 +10,16 @@ use normadb_write::build::segment::{
     SidecarBuildContext, DEFAULT_MAX_SEGMENT_PASSAGES,
 };
 use normadb_write::build::{PackAnalyzers, ReservationRequest};
-use normadb_write::commit::Committer;
+use normadb_write::commit::{Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::content::{
-    load_segment_map, snapshot_of, strip_removed_content, Removal, RemovedContent,
+    add_stats, load_segment_map, snapshot_of, strip_removed_content, Removal, RemovedContent,
 };
 use crate::fanout::{try_join_ordered, REBUILD_CONCURRENCY};
 use crate::kway::load_inputs_streamed;
 
-use super::fold::{add_stats, further_homes, rehome_vectors, row_txs, sub_stats, Protected};
+use super::fold::{further_homes, rehome_vectors, row_txs, Protected};
 use super::plan::{effective_max_segment_passages, is_merge, CompactionPlan, CompactionReason};
 use super::prune::prune_state_history;
 
@@ -138,15 +138,13 @@ async fn write_output(
     Ok(Some((entry, stats)))
 }
 
-/// The head's lexical statistics once `inputs` are replaced by outputs
-/// contributing `out_stats`: what each input contributed is recomputed by
-/// rebuilding its sidecars from canonical rows at `base`.
-async fn lexical_stats_after(
+/// What `inputs` contributed to the head's lexical statistics, recomputed
+/// by rebuilding their sidecars from canonical rows at `base`.
+async fn lexical_stats_of(
     store: &DatabaseStore,
     base: &Manifest,
     pack: &DomainPack,
     inputs: &[SegmentId],
-    out_stats: &BTreeMap<String, LexicalFieldStats>,
 ) -> Result<BTreeMap<String, LexicalFieldStats>> {
     let rebuilds: Vec<_> = inputs
         .iter()
@@ -161,12 +159,7 @@ async fn lexical_stats_after(
     for s in &per_input {
         add_stats(&mut in_stats, s);
     }
-    let (fresh, _) = store.read_head(None).await?;
-    let mut stats = fresh.lexical_stats.clone();
-    drop(fresh);
-    sub_stats(&mut stats, &in_stats);
-    add_stats(&mut stats, out_stats);
-    Ok(stats)
+    Ok(in_stats)
 }
 
 /// Runs a compaction (spec 07 §2.2, §2.3) and commits it.
@@ -177,10 +170,10 @@ async fn lexical_stats_after(
 /// 2. Builds one output segment: removes erased and purged content, prunes
 ///    state history, sorts rows (spec 02 §4.1) and builds every sidecar from
 ///    scratch (see the module documentation).
-/// 3. Recomputes `lexical_stats`: the head's, minus what the inputs
-///    contributed, plus the output's.
-/// 4. Submits a `compaction` commit; the committer writes the output's state
-///    patch for every state change after the output's `tx_max`.
+/// 3. Submits a `compaction` commit; the committer takes what the inputs
+///    contributed out of `lexical_stats`, adds the output's, and writes the
+///    output's state patch for every state change after the output's
+///    `tx_max`.
 ///
 /// A plan whose inputs are no longer live is `conflict`.
 ///
@@ -313,10 +306,13 @@ pub async fn execute_compaction(
         added.push(entry);
     }
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
-    let stats = lexical_stats_after(store, &base, &pack, &removed, &out_stats).await?;
+    let stats = LexicalStatsDelta {
+        removed: lexical_stats_of(store, &base, &pack, &removed).await?,
+        added: out_stats,
+    };
 
     let (m, sha) = committer
-        .commit_compaction(b, &removed, added, Some(stats))
+        .commit_compaction(b, &removed, added, &stats)
         .await?;
     tracing::info!(
         tx = %m.tx,
@@ -350,8 +346,8 @@ pub async fn execute_compaction(
 /// compaction output's, against the other live segments after the commit
 /// (the other outputs included), so the moved vectors get slots in the
 /// vector sidecar of their passages' segment. An output left without rows is
-/// dropped. `lexical_stats` is recomputed only when stripping changed a
-/// passage or a title.
+/// dropped. `lexical_stats` change only when stripping changed a passage or
+/// a title.
 async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<CompactionOutcome> {
     let store: &DatabaseStore = committer.store();
     let (base, _) = store.read_head(None).await?;
@@ -455,13 +451,16 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     drop(meta);
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
     let stats = if lexical_changed {
-        Some(lexical_stats_after(store, &base, &pack, &removed, &out_stats).await?)
+        LexicalStatsDelta {
+            removed: lexical_stats_of(store, &base, &pack, &removed).await?,
+            added: out_stats,
+        }
     } else {
-        None
+        LexicalStatsDelta::default()
     };
     let outs: Vec<(SegmentId, Tx)> = added.iter().map(|s| (s.id, s.tx_max)).collect();
     let (m, sha) = committer
-        .commit_compaction(b, &removed, added, stats)
+        .commit_compaction(b, &removed, added, &stats)
         .await?;
     tracing::info!(
         tx = %m.tx,

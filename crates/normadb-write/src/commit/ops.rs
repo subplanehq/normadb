@@ -11,7 +11,7 @@ use normadb_canonical::{
     WithdrawalRow,
 };
 use normadb_pack::DomainPack;
-use normadb_store::{LexicalFieldStats, Manifest, SegmentEntry};
+use normadb_store::{Manifest, SegmentEntry};
 use normadb_types::{
     BatchId, CommitKind, DbSettings, ErrorCode, ErrorDetail, Identity, Lifecycle, NormaError,
     Permission, Result, ReviewId, SegmentId, Sha256, TargetType, Tx,
@@ -25,6 +25,7 @@ use crate::commit::context::{edge_alive, node_kind, version_alive};
 use crate::commit::patches::materialize_patches;
 use crate::commit::reviews::{evaluate, ReviewSubject};
 use crate::commit::validate::ValidationMode;
+use crate::commit::wal_commit::LexicalStatsDelta;
 
 /// One review in a `POST /reviews` request (spec 08 §6.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -843,7 +844,9 @@ impl Committer {
     /// segments must be live with `tx_max <= base_tx`; the added segments
     /// must be new, with IDs below `next.segment_id` (reserved earlier).
     /// State patches are computed for the added segments; there is no
-    /// change log because no fact changes.
+    /// change log because no fact changes. `stats` is applied to the
+    /// `lexical_stats` of the head the commit lands on, so the totals of a
+    /// commit made during the build are kept.
     ///
     /// # Errors
     ///
@@ -857,7 +860,7 @@ impl Committer {
         base_tx: Tx,
         removed_segment_ids: &[SegmentId],
         added_segments: Vec<SegmentEntry>,
-        new_lexical_stats: Option<BTreeMap<String, LexicalFieldStats>>,
+        stats: &LexicalStatsDelta,
     ) -> Result<(Manifest, Sha256)> {
         let mut st = self.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
@@ -927,9 +930,7 @@ impl Committer {
         )
         .await?;
         m.segments = segments;
-        if let Some(stats) = new_lexical_stats {
-            m.lexical_stats = stats;
-        }
+        stats.apply(&mut m.lexical_stats);
         m.summary.extra.insert(
             "compaction".to_owned(),
             json!({

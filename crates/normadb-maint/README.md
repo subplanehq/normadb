@@ -50,7 +50,8 @@ only physical erasure removes content that is already logically erased.
   - `chain` checks links from manifest roots and drop history wherever
     both manifests still have their segment lists.
   - `files` also checks every segment list of the head.
-  - `rebuild` also recomputes each segment's block digests sidecar. Each
+  - `rebuild` also recomputes each segment's block digests sidecar and the
+  head's lexical totals (`lexical_stats`). Each
   `CheckResult` lists `issues`, which fail it, and `warnings`, which do
   not: `files` warns with `bucket_versioning` when the store reports
   an object version for the head manifest or the pack file, since erasure

@@ -33,7 +33,7 @@ use normadb_canonical::{
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::RowsSidecar;
-use normadb_store::{layout, DatabaseStore, Manifest, SegmentEntry};
+use normadb_store::{layout, DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{
     erased_node_uri, EdgeId, MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType,
     Tx, VersionId,
@@ -47,6 +47,18 @@ use normadb_write::build::{
 };
 
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
+
+/// Adds the statistics `from` to `into`.
+pub(crate) fn add_stats(
+    into: &mut BTreeMap<String, LexicalFieldStats>,
+    from: &BTreeMap<String, LexicalFieldStats>,
+) {
+    for (f, s) in from {
+        let e = into.entry(f.clone()).or_default();
+        e.docs = e.docs.saturating_add(s.docs);
+        e.total_len = e.total_len.saturating_add(s.total_len);
+    }
+}
 
 /// Loads `scope` of every segment concurrently (bounded), in input order.
 /// On failure, returns the ID and error of the earliest failing segment in

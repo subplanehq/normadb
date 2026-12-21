@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
+use common::pausing::pausing_db;
 use common::*;
 use normadb_maint::{
     compact_all, compact_segments, execute_compaction, select_compaction_plan, verify,
@@ -292,5 +293,54 @@ async fn a_logged_state_change_after_compaction_tombstones_only_the_segments_ind
         )
         .await;
     assert!(r.is_ok(), "{r:?}");
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+fn section(i: usize) -> B {
+    let uri = format!("/s/reg/{i}");
+    B::new()
+        .node(&uri, "statute_section", json!({"issuer": "agency"}))
+        .vp(
+            "v",
+            &uri,
+            &format!("Rule {i} on wages and hours."),
+            json!({}),
+        )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bulk_commit_landing_before_the_compaction_commit_keeps_its_lexical_totals() {
+    let (db, paused) = pausing_db(LEGAL).await;
+    db.ok(&section(0)).await;
+    db.ok(&section(1)).await;
+    let plan = compact_all(&db.head().await).unwrap();
+    let (building, finish_build) = paused.hold_next("segments/");
+    let race = async {
+        building.await.unwrap();
+        let (committing, land) = paused.hold_next("manifests/");
+        let b = section(2);
+        let bulk = async {
+            tokio::join!(db.ok(&b), async {
+                committing.await.unwrap();
+                finish_build.send(()).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                land.send(()).unwrap();
+            })
+        };
+        bulk.await;
+    };
+    let (compacted, ()) = tokio::join!(execute_compaction(&db.c, &plan), race);
+    compacted.unwrap();
+    let head = db.head().await;
+    assert_eq!(head.segments.len(), 2);
+    let passages: u64 = head
+        .segments
+        .iter()
+        .map(|s| u64::from(s.rows.passages))
+        .sum();
+    assert!(!head.lexical_stats.is_empty());
+    for (field, stats) in &head.lexical_stats {
+        assert_eq!(stats.docs, passages, "{field}: {:?}", head.lexical_stats);
+    }
     assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
 }

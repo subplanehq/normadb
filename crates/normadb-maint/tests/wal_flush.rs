@@ -7,32 +7,18 @@
 
 mod common;
 
-use std::ops::Range;
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use bytes::Bytes;
+use common::pausing::pausing_db;
 use common::*;
-use futures::stream::BoxStream;
 use normadb_maint::{
     execute_wal_flush, select_wal_flush_plan, verify, VerifyCheck, WalFlushTrigger,
 };
-use normadb_pack::DomainPack;
-use normadb_query::QueryEngine;
-use normadb_store::{DatabaseStore, ObjectStoreClient};
 use normadb_types::TimestampUs;
 use normadb_write::build::segment::{load_segment_data, LoadScope};
 use normadb_write::build::SegmentBuilder;
-use normadb_write::commit::{create_database, estimate_ids, Committer, GroupOp};
-use object_store::memory::InMemory;
+use normadb_write::commit::{estimate_ids, GroupOp};
 use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-};
-use parking_lot::Mutex;
+use object_store::{ObjectMeta, ObjectStore};
 use serde_json::json;
-use tokio::sync::oneshot;
 
 async fn flush_all(db: &Db) {
     let head = db.head().await;
@@ -274,136 +260,9 @@ async fn a_flush_scrubs_a_context_node_erased_by_a_segment_between_its_entries()
         .any(|w| w == b"Ada Lovelace-Byron"));
 }
 
-type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
-
-/// An in-memory store that, once armed, holds the next segment write until
-/// released.
-#[derive(Clone, Debug)]
-struct PausingStore {
-    inner: Arc<InMemory>,
-    armed: Arc<Mutex<Option<Pause>>>,
-}
-
-impl std::fmt::Display for PausingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PausingStore({})", self.inner)
-    }
-}
-
-impl PausingStore {
-    async fn hold(&self, location: &Path) {
-        if !location.as_ref().contains("segments/") {
-            return;
-        }
-        let armed = self.armed.lock().take();
-        if let Some((reached, release)) = armed {
-            reached.send(()).unwrap();
-            release.await.unwrap();
-        }
-    }
-}
-
-#[async_trait]
-impl ObjectStore for PausingStore {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.hold(location).await;
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.hold(location).await;
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(location, options).await
-    }
-
-    async fn get_ranges(
-        &self,
-        location: &Path,
-        ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
-        self.inner.get_ranges(location, ranges).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: RenameOptions,
-    ) -> object_store::Result<()> {
-        self.inner.rename_opts(from, to, options).await
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_erasure_committed_while_a_flush_builds_never_reaches_its_segment() {
-    let paused = PausingStore {
-        inner: Arc::new(InMemory::new()),
-        armed: Arc::default(),
-    };
-    let store = Arc::new(DatabaseStore::new(ObjectStoreClient::new(
-        Arc::new(paused.clone()),
-        Path::from("db"),
-    )));
-    let pack = DomainPack::parse(LEGAL).unwrap();
-    create_database(&store, &pack, None, "creator")
-        .await
-        .unwrap();
-    let db = Db {
-        c: Committer::start(Arc::clone(&store), "writer-1")
-            .await
-            .unwrap(),
-        engine: QueryEngine::new(Arc::clone(&store)).with_today(today()),
-        store,
-        pack,
-    };
+    let (db, paused) = pausing_db(LEGAL).await;
     let secret = "Ada Lovelace-Byron sealed wage rule.";
     let written =
         db.c.commit_wal_batch(GroupOp::new(
@@ -418,9 +277,7 @@ async fn an_erasure_committed_while_a_flush_builds_never_reaches_its_segment() {
     let version = written.assigned.versions["v"];
     let head = db.head().await;
     let plan = select_wal_flush_plan(&head, WalFlushTrigger::Force, TimestampUs::now()).unwrap();
-    let (reached, building) = oneshot::channel();
-    let (release, held) = oneshot::channel();
-    *paused.armed.lock() = Some((reached, held));
+    let (building, release) = paused.hold_next("segments/");
     let erase = async {
         building.await.unwrap();
         db.c.commit_wal_batch(GroupOp::new(

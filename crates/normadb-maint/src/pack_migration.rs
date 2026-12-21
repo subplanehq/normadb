@@ -41,6 +41,7 @@ use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Sha25
 use normadb_write::build::segment::{rebuild_segment_sidecars_from_canonical, BuiltSidecars};
 use normadb_write::commit::Committer;
 
+use crate::content::add_stats;
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
 
 /// How many times a layout rebuild is prepared again when the head moved
@@ -86,11 +87,7 @@ async fn rebuild_all_segments(
                 .await?
                 .into_iter()
                 .unzip();
-        for (field, s) in lexical_stats {
-            let e = stats.entry(field).or_default();
-            e.docs = e.docs.saturating_add(s.docs);
-            e.total_len = e.total_len.saturating_add(s.total_len);
-        }
+        add_stats(&mut stats, &lexical_stats);
         let mut entry = SegmentEntry {
             index,
             zone,

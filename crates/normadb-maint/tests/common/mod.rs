@@ -19,6 +19,8 @@
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
 )]
 
+pub mod pausing;
+
 use std::sync::Arc;
 
 use normadb_pack::DomainPack;
@@ -217,7 +219,11 @@ pub fn today() -> Day {
 }
 
 pub async fn db(pack_toml: &str) -> Db {
-    let store = new_store();
+    db_on(new_store(), pack_toml).await
+}
+
+/// A test database created in `store`.
+pub async fn db_on(store: Arc<DatabaseStore>, pack_toml: &str) -> Db {
     let pack = DomainPack::parse(pack_toml).unwrap();
     create_database(&store, &pack, None, "creator")
         .await

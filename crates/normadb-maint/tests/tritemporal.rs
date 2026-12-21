@@ -727,7 +727,7 @@ async fn verify_rebuilds_every_sidecar_and_patch_and_detects_tampering() {
     assert_passed(&r);
     assert_eq!(
         r.check(VerifyCheck::Rebuild).unwrap().checked,
-        sidecars + 3 * segments
+        sidecars + 3 * segments + 1
     );
 
     execute_compaction(&db.c, &compact_all(&head).unwrap())
