@@ -52,5 +52,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+proptest.workspace = true
 arrow.workspace = true
 parquet.workspace = true
