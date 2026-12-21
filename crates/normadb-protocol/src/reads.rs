@@ -7,6 +7,7 @@ use crate::common::{PackEcho, TimestampUs, Tx};
 
 /// `GET /head`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct HeadResponse {
     /// The database ID.
     #[serde(default)]
@@ -38,6 +39,7 @@ pub struct HeadResponse {
 
 /// A change-log row (spec 03 §9).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ChangeRow {
     /// The commit.
     pub tx: Tx,
@@ -69,6 +71,7 @@ pub struct ChangeRow {
 
 /// `GET /changes`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ChangesResponse {
     /// Rows.
     pub changes: Vec<ChangeRow>,

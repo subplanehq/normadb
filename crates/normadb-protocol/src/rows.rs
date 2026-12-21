@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::{is_false, Lifecycle, MentionId, PatchField, Source, Tx, Verdict};
+use crate::common::{is_false, Lifecycle, MentionId, Source, Tx, Verdict};
 use crate::input::{InputSpan, InputState, ItemRef, StatePatchSet, TargetId, TargetRef};
 
 /// A row of the `nodes` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputNode {
     /// URI.
     pub uri: String,
@@ -46,6 +47,7 @@ impl InputNode {
 
 /// A row of the `versions` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputVersion {
     /// Batch-local ref (assigned by `add_version` when `None`).
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +139,7 @@ impl InputVersion {
 /// version, in a space where the passage has none yet. An existing vector
 /// is never replaced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputVector {
     /// The existing version's ID.
     pub version: u64,
@@ -148,6 +151,10 @@ pub struct InputVector {
     #[serde(
         serialize_with = "crate::vector::serialize_vector",
         deserialize_with = "crate::vector::deserialize_vector"
+    )]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(schema_with = "crate::vector::vector_schema")
     )]
     pub vector: Vec<f32>,
 }
@@ -167,6 +174,7 @@ impl InputVector {
 
 /// A row of the `passages` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputPassage {
     /// The version.
     pub version: ItemRef,
@@ -182,6 +190,10 @@ pub struct InputPassage {
         skip_serializing_if = "BTreeMap::is_empty",
         serialize_with = "crate::vector::serialize_vectors",
         deserialize_with = "crate::vector::deserialize_vectors"
+    )]
+    #[cfg_attr(
+        feature = "schemars",
+        schemars(schema_with = "crate::vector::vectors_schema")
     )]
     pub vectors: BTreeMap<String, Vec<f32>>,
 }
@@ -209,6 +221,7 @@ impl InputPassage {
 
 /// A row of the `edges` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputEdge {
     /// Batch-local ref (assigned by `add_edge` when `None`).
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +304,7 @@ impl InputEdge {
 
 /// `resolution` of a new mention.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputMentionResolution {
     /// The node URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +319,7 @@ pub struct InputMentionResolution {
 
 /// A row of the `mentions` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputMention {
     /// Batch-local ref (assigned by `add_mention` when `None`).
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +366,7 @@ impl InputMention {
 
 /// A row of the `state_changes` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputStateChange {
     /// The item.
     pub target: TargetId,
@@ -379,6 +395,7 @@ impl InputStateChange {
 
 /// A row of the `reviews` table (and of `POST /reviews`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputReview {
     /// The item.
     pub target: TargetRef,
@@ -416,12 +433,13 @@ impl InputReview {
 
 /// A row of the `resolutions` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputResolution {
     /// Mention ID.
     pub mention: MentionId,
-    /// Node URI, or `Null` to unresolve.
-    #[serde(default, skip_serializing_if = "PatchField::is_unset")]
-    pub node: PatchField<String>,
+    /// Node URI, or `None` to unresolve; always sent, `null` when `None`.
+    #[serde(default)]
+    pub node: Option<String>,
     /// Confidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<u32>,
@@ -432,6 +450,7 @@ pub struct InputResolution {
 
 /// A row of the `redirects` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputRedirect {
     /// The node URI.
     pub node: String,
@@ -442,6 +461,7 @@ pub struct InputRedirect {
 
 /// A row of the `erasures` table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputErasure {
     /// The item.
     pub target: TargetId,

@@ -11,6 +11,7 @@ use crate::projection::VersionDetails;
 
 /// The resolved read context, echoed in every read response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ResponseContext {
     /// The database ID.
     pub db_id: String,
@@ -39,6 +40,7 @@ pub struct ResponseContext {
 
 /// `replay` of an `EvidencePack`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReplayInfo {
     /// `exact`, `reconstructed` or `overlay`.
     pub level: String,
@@ -48,6 +50,7 @@ pub struct ReplayInfo {
 
 /// A node as presented in a response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct NodeOut {
     /// Canonical URI.
     pub uri: String,
@@ -67,6 +70,7 @@ pub struct NodeOut {
 /// A version as presented in a response (`EvidenceItem`, `AttachedItem`,
 /// `lookup` with `history: false`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct VersionOut {
     /// Version ID.
     pub version_id: VersionId,
@@ -109,6 +113,7 @@ pub struct VersionOut {
 
 /// A returned passage.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PassageOut {
     /// Sequence number.
     pub seq: u32,
@@ -122,6 +127,7 @@ pub struct PassageOut {
 
 /// One channel's view of an item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ChannelScore {
     /// Rank in the channel.
     pub rank: u32,
@@ -131,6 +137,7 @@ pub struct ChannelScore {
 
 /// Scores of an item (fixed-point i64).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ScoresOut {
     /// Final score.
     #[serde(rename = "final")]
@@ -146,6 +153,7 @@ pub struct ScoresOut {
 
 /// An excerpt with its span.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ExcerptOut {
     /// The span.
     pub span: Span,
@@ -157,6 +165,7 @@ pub struct ExcerptOut {
 
 /// The source of a treatment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TreatmentFrom {
     /// URI.
     pub uri: String,
@@ -169,6 +178,7 @@ pub struct TreatmentFrom {
 
 /// A negative treatment (spec 06 §6.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Treatment {
     /// The edge.
     pub edge_id: EdgeId,
@@ -199,6 +209,7 @@ pub struct Treatment {
 
 /// A closure reference of an item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ClosureEntry {
     /// The rule.
     pub rule: String,
@@ -214,6 +225,7 @@ pub struct ClosureEntry {
 
 /// Another eligible version of a collapsed node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct VariantOut {
     /// Version ID.
     pub version_id: VersionId,
@@ -226,6 +238,7 @@ pub struct VariantOut {
 
 /// A seed item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EvidenceItem {
     /// Rank.
     pub rank: u32,
@@ -259,6 +272,7 @@ pub struct EvidenceItem {
 
 /// The excerpt of an attached node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AttachedExcerpt {
     /// `target_span`, `first_passage` or `full`.
     pub mode: String,
@@ -272,6 +286,7 @@ pub struct AttachedExcerpt {
 
 /// An attached closure node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AttachedItem {
     /// `a<n>`.
     #[serde(rename = "ref")]
@@ -294,6 +309,7 @@ pub struct AttachedItem {
 
 /// A seed listed without text.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct OmittedItem {
     /// Rank.
     pub rank: u32,
@@ -309,6 +325,7 @@ pub struct OmittedItem {
 
 /// Closure context listed without text.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct OmittedClosure {
     /// Rank of the seed.
     pub rank: u32,
@@ -328,6 +345,7 @@ pub struct OmittedClosure {
 
 /// `omitted` of an `EvidencePack`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Omitted {
     /// Seeds without text.
     #[serde(default)]
@@ -343,6 +361,7 @@ pub struct Omitted {
 
 /// `budget` of an `EvidencePack`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct BudgetReport {
     /// The limit.
     pub max_bytes: u32,
@@ -352,6 +371,7 @@ pub struct BudgetReport {
 
 /// The query response document (spec 06 §8).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EvidencePack {
     /// `"0.1"`.
     pub normadb: String,
@@ -378,6 +398,7 @@ pub struct EvidencePack {
 
 /// Per-stage counts (spec 06 §10); outside `result_sha256`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ExplainReport {
     /// Live segments; reported to `audit` or `admin` callers only.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -107,8 +107,24 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
     }
 }
 
+#[cfg(feature = "schemars")]
+impl<T: schemars::JsonSchema> schemars::JsonSchema for PatchField<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        Option::<T>::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        Option::<T>::json_schema(generator)
+    }
+}
+
 /// Lifecycle state of a version, edge or mention (spec 01 §7).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Lifecycle {
     /// Proposed (the default for new items).
@@ -123,6 +139,7 @@ pub enum Lifecycle {
 
 /// The kind of a reviewable or stateful item, or of an erasure target.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TargetType {
     /// A version.
@@ -139,6 +156,7 @@ pub enum TargetType {
 
 /// A review outcome.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// Approve.
@@ -149,6 +167,7 @@ pub enum Verdict {
 
 /// A traverse direction.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     /// Edges into the node.
@@ -160,6 +179,7 @@ pub enum Direction {
 
 /// A verification check (`POST /verify`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyCheck {
     /// Manifest hash chain.
@@ -176,6 +196,7 @@ pub enum VerifyCheck {
 
 /// Provenance of a version, edge or mention (spec 01 §10).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Source {
     /// Where it came from.
     pub uri: String,
@@ -208,6 +229,7 @@ impl Source {
 
 /// A span inside one version's text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LocalSpan {
     /// Start, in UTF-8 bytes.
     pub byte_start: u32,
@@ -217,6 +239,7 @@ pub struct LocalSpan {
 
 /// A span over a version's text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Span {
     /// The version.
     pub version_id: VersionId,
@@ -240,6 +263,7 @@ impl Span {
 
 /// The pack in force.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PackEcho {
     /// Pack ID, e.g. `legal`.
     pub id: String,
@@ -251,6 +275,7 @@ pub struct PackEcho {
 
 /// The read-context fields every read request accepts.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReadParams {
     /// The commit to read; default the head.
     #[serde(default, skip_serializing_if = "Option::is_none")]

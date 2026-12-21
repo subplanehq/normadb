@@ -11,6 +11,7 @@ use crate::mutate::MutateRequest;
 
 /// `POST /v1/db/{db}/drafts`. The server assigns the draft ID.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CreateDraftRequest {
     /// Who else may see it (default: the owner only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +40,7 @@ impl CreateDraftRequest {
 
 /// `PUT /v1/db/{db}/drafts/{id}`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SaveDraftRequest {
     /// The revision being replaced.
     pub expect_rev: u64,
@@ -70,6 +72,7 @@ impl SaveDraftRequest {
 
 /// The result of `POST /drafts`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DraftCreated {
     /// The draft ID.
     pub draft_id: String,
@@ -83,6 +86,7 @@ pub struct DraftCreated {
 
 /// A draft without its payload (`GET /drafts`, `PUT /drafts/{id}`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DraftSummary {
     /// The draft ID.
     pub draft_id: String,
@@ -98,6 +102,7 @@ pub struct DraftSummary {
 
 /// A draft with its payload (`GET /drafts/{id}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Draft {
     /// The draft ID.
     pub draft_id: String,
@@ -126,6 +131,7 @@ impl Draft {
 
 /// The result of `DELETE /drafts/{id}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DraftDeleted {
     /// The draft ID.
     pub draft_id: String,
@@ -135,6 +141,7 @@ pub struct DraftDeleted {
 
 /// The result of `POST /drafts/{id}/preview` without a query.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DraftPreview {
     /// The draft ID.
     pub draft_id: String,

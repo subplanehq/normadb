@@ -15,7 +15,7 @@ use crate::view::{DbTarget, ReadView};
 use crate::writes::{Erase, Mutate, Retract, Review, StateUpdate, SyncCall};
 use normadb_protocol::{
     EdgeId, HeadResponse, InputRedirect, InputResolution, Lifecycle, MentionId, MutateRequest,
-    PatchField, ReviewItem, SyncRequest, TargetId, VersionId,
+    ReviewItem, SyncRequest, TargetId, VersionId,
 };
 
 /// One database: the core reads (it dereferences to a [`ReadView`] with no
@@ -196,7 +196,7 @@ impl<M: ResponseMode> Database<M> {
         let cs = ChangeSet::try_from(MutateRequest {
             resolutions: vec![InputResolution {
                 mention,
-                node: PatchField::Set(node_uri.into()),
+                node: Some(node_uri.into()),
                 confidence: None,
                 lifecycle: None,
             }],

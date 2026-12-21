@@ -11,6 +11,7 @@ use crate::rows::InputReview;
 
 /// One review of `POST /reviews` with preconditions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReviewItem {
     /// The item.
     pub target: TargetId,
@@ -85,6 +86,7 @@ impl ReviewItem {
 /// `POST /reviews` with an idempotency key and preconditions (spec 08
 /// §6.3), committed atomically with its checks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InteractiveReviewsRequest {
     /// The reviews.
     pub reviews: Vec<ReviewItem>,
@@ -134,6 +136,7 @@ impl InteractiveReviewsRequest {
 /// New state hashes by ID (decimal string) of the versions and edges whose
 /// state a commit wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StateHashes {
     /// Version ID → state hash.
     #[serde(default)]
@@ -159,6 +162,7 @@ impl StateHashes {
 
 /// The synchronous result of an interactive write (spec 08 §6.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct MutationOutcome {
     /// The commit.
     pub tx: Tx,
@@ -215,6 +219,7 @@ impl MutationOutcome {
 
 /// `POST /reviews` (spec 08 §6.3).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReviewsRequest {
     /// The reviews.
     pub reviews: Vec<InputReview>,
@@ -225,6 +230,7 @@ pub struct ReviewsRequest {
 
 /// What happened to one reviewed target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReviewTargetOutcome {
     /// The type.
     pub target_type: TargetType,
@@ -240,6 +246,7 @@ pub struct ReviewTargetOutcome {
 
 /// The result of `POST /reviews`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReviewsOutcome {
     /// The commit.
     pub tx: Tx,

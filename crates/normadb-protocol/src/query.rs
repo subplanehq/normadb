@@ -10,6 +10,7 @@ use crate::projection::VersionProjection;
 
 /// `query` of a query request. At least one of `text` and `vectors`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct QueryInput {
     /// Enables the lexical channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,6 +25,7 @@ pub struct QueryInput {
 
 /// `filter` of a query request.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct QueryFilter {
     /// Scope paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -69,6 +71,7 @@ pub struct QueryFilter {
 
 /// `retrieval` of a query request.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct RetrievalConfig {
     /// 1 to 100; default 10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +95,7 @@ pub struct RetrievalConfig {
 
 /// `closure`: a profile by name or as `{profile}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum ClosureRef {
     /// `"name"`.
@@ -105,6 +109,7 @@ pub enum ClosureRef {
 
 /// `budget` of a query request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct BudgetConfig {
     /// Limit on the UTF-8 bytes of returned text, plus the JCS bytes of
     /// returned `attrs` with `include_attrs`.
@@ -120,6 +125,7 @@ pub struct BudgetConfig {
 
 /// A query request (spec 06 §2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct QueryRequest {
     /// The read context.
     #[serde(flatten)]
@@ -200,6 +206,7 @@ impl QueryRequest {
 
 /// A query result with its explain report, when one was requested.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct QueryResult {
     /// The pack.
     #[serde(flatten)]
@@ -212,6 +219,7 @@ pub struct QueryResult {
 /// What a client stores to prove later what the database returned
 /// (spec 06 §9). Replay it with `POST /replay` (`replay` in the SDKs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AuditRecord {
     /// The request, with `tx` and `as_of` pinned to the resolved values.
     pub request: QueryRequest,
@@ -271,6 +279,7 @@ impl From<AuditRecord> for ReplayRequest {
 
 /// A replay request (spec 08 §5.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReplayRequest {
     /// The original query request.
     pub request: QueryRequest,
@@ -286,6 +295,7 @@ pub struct ReplayRequest {
 
 /// A replay response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReplayResponse {
     /// The re-run pack.
     #[serde(flatten)]

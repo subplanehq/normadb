@@ -74,6 +74,7 @@ impl InputTable {
 
 /// A reference to an item: batch-local `{ref}` or existing `{id}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum ItemRef {
     /// `{"ref": "v1"}`.
@@ -115,6 +116,7 @@ impl ItemRef {
 
 /// A version, edge or mention by ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TargetId {
     /// The item type.
     #[serde(rename = "type")]
@@ -168,6 +170,7 @@ impl TargetId {
 
 /// A version, edge or mention by ID or batch-local ref (reviews).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TargetRef {
     /// The item type.
     #[serde(rename = "type")]
@@ -192,6 +195,7 @@ impl From<TargetId> for TargetRef {
 
 /// A span naming its version by reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputSpan {
     /// The version.
     pub version: ItemRef,
@@ -215,6 +219,7 @@ impl InputSpan {
 
 /// An ACL on a new item.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputAcl {
     /// Labels any of which grants access.
     pub allow: Vec<String>,
@@ -225,6 +230,7 @@ pub struct InputAcl {
 
 /// `state` of a new version or edge.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputState {
     /// Start of validity; `None`: `DAY_MIN`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +300,7 @@ impl InputState {
 /// `set` of a state change. `Unset` fields keep their value; `Null` is
 /// sent as `null`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StatePatchSet {
     /// Start of validity.
     #[serde(default, skip_serializing_if = "PatchField::is_unset")]
