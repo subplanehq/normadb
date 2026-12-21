@@ -151,7 +151,11 @@ describe("reads", () => {
     await assert.rejects(() => db.query({}), (e: unknown) => e instanceof NormaError && e.code === "invalid_request" && e.status === null);
     await assert.rejects(() => db.query("x", { top_k: 1, retrieval: { top_k: 2 } }), (e: unknown) => e instanceof NormaError && e.param === "top_k");
     await assert.rejects(() => db.query({ vector: [1], vectors: { default: [2] } }), /vector is given twice/);
+    await assert.rejects(() => db.query("x", { phrase: "x y" }), (e: unknown) => e instanceof NormaError && e.param === "query.phrase");
+    await assert.rejects(() => db.query({ phrase: "" }), (e: unknown) => e instanceof NormaError && e.param === "query.text");
     assert.equal(srv.requests.length, before);
+    await db.query({ phrase: "minimum wage", lang: "en", top_k: 3 });
+    assert.deepEqual(sent(), { query: { phrase: "minimum wage", lang: "en" }, retrieval: { top_k: 3 } });
   });
 
   test("local read refusals name the wire member and send nothing", async () => {

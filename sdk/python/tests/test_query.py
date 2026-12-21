@@ -66,6 +66,15 @@ class QueryRequestBuilding(ServerTestCase):
             with self.subTest(kw=kw), self.assertRaises(InvalidRequestError):
                 self.db.query("x", **kw)
 
+    def test_phrase(self) -> None:
+        self.db.query(phrase="minimum wage", lang="en", top_k=3)
+        self.assertEqual(
+            self.sent(),
+            {"query": {"phrase": "minimum wage", "lang": "en"}, "retrieval": {"top_k": 3}},
+        )
+        self.db.query(phrase="minimum wage", vector=[0.5])
+        self.assertEqual(self.sent()["query"], {"phrase": "minimum wage", "vectors": {"default": [0.5]}})
+
     def test_defaults_leave_server_defaults(self) -> None:
         self.db.query("x")
         self.assertEqual(self.sent(), {"query": {"text": "x"}})
@@ -103,6 +112,8 @@ class QueryRequestBuilding(ServerTestCase):
             dict(vector=[]),
             dict(text="x", as_of="2024-3-1"),
             dict(text="x", assertion_cutoff="soon"),
+            dict(text="x", phrase="x y"),
+            dict(phrase=""),
         ]
         for kw in bad:
             with self.subTest(kw=kw), self.assertRaises(InvalidRequestError) as cm:

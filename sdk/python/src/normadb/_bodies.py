@@ -149,6 +149,7 @@ def query_body(
     ctx: ReadContext,
     text: Optional[str],
     *,
+    phrase: Optional[str] = None,
     vector: Any = None,
     vectors: Optional[Mapping[str, Any]] = None,
     scope: Optional[Union[str, Sequence[str]]] = None,
@@ -166,10 +167,15 @@ def query_body(
     """The ``POST /query`` body. Flat shorthands merge into the nested knobs:
     ``vector`` is space ``default`` of ``vectors``, ``scope`` is
     ``filter.scope``, ``top_k`` is ``retrieval.top_k`` and
-    ``max_tokens``/``max_bytes`` are ``budget`` members."""
+    ``max_tokens``/``max_bytes`` are ``budget`` members. ``phrase`` is
+    ``query.phrase``, exclusive with ``text``."""
     q: dict[str, Any] = {}
     if text is not None:
         q["text"] = text
+    if phrase is not None:
+        if text and phrase:
+            raise invalid("give text or phrase, not both", param="query.phrase")
+        q["phrase"] = phrase
     if lang is not None:
         q["lang"] = lang
     vs = {s: _floats(v, f"vectors[{s!r}]") for s, v in (vectors or {}).items()}
@@ -177,8 +183,8 @@ def query_body(
         _merge(vs, DEFAULT_SPACE, _floats(vector, "vector"), "vector")
     if vs:
         q["vectors"] = vs
-    if not q.get("text") and not vs:
-        raise invalid("a query needs text or a vector", param="query.text")
+    if not q.get("text") and not q.get("phrase") and not vs:
+        raise invalid("a query needs text, a phrase or a vector", param="query.text")
     body = ctx.body()
     body["query"] = q
     f = _filter(filter, _FILTER_KEYS, "filter")

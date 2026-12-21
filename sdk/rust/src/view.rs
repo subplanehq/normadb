@@ -13,9 +13,9 @@ use crate::reads::{Get, Lookup, Query, Traverse};
 use crate::transport::{join, Call, Transport};
 use crate::validate::check_read;
 use normadb_protocol::{
-    AuditRecord, ChangeRow, Direction, Lifecycle, ReadParams, ReplayResponse, ScanEdgeRow,
-    ScanMentionRow, ScanRequest, ScanRow, ScanTarget, Span, TextRequest, TextResponse, TimestampUs,
-    Tx,
+    AuditRecord, ChangeRow, Direction, Lifecycle, QueryInput, ReadParams, ReplayResponse,
+    ScanEdgeRow, ScanMentionRow, ScanRequest, ScanRow, ScanTarget, Span, TextRequest, TextResponse,
+    TimestampUs, Tx,
 };
 
 /// One database of one deployment.
@@ -216,12 +216,32 @@ impl<M: ResponseMode> ReadView<M> {
     /// `POST /query` for `text`; finish with [`send`](Query::send) or
     /// `.await`.
     pub fn query(&self, text: impl Into<String>) -> Query<'_, M> {
-        Query::new(self, Some(text.into()))
+        Query::new(
+            self,
+            QueryInput {
+                text: Some(text.into()),
+                ..QueryInput::default()
+            },
+        )
+    }
+
+    /// `POST /query` for `phrase` (`query.phrase`): only passages where the
+    /// analysed phrase occurs as consecutive tokens of a lexical field with
+    /// `positions = true` match. A pack without one answers 400 with rule
+    /// `phrase_positions`.
+    pub fn query_phrase(&self, phrase: impl Into<String>) -> Query<'_, M> {
+        Query::new(
+            self,
+            QueryInput {
+                phrase: Some(phrase.into()),
+                ..QueryInput::default()
+            },
+        )
     }
 
     /// `POST /query` with a query vector for `space` and no text.
     pub fn query_vector(&self, space: impl Into<String>, vector: Vec<f32>) -> Query<'_, M> {
-        Query::new(self, None).vector_in(space, vector)
+        Query::new(self, QueryInput::default()).vector_in(space, vector)
     }
 
     /// The node `uri` with its versions, or `None` when it does not exist.

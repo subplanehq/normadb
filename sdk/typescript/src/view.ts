@@ -96,6 +96,12 @@ function with_context<T extends object>(context: ReadContext, opts: T): Record<s
 export interface QueryOptions extends ReadParams, VersionProjection, CallOptions {
   /** Enables the lexical channel. */
   text?: string;
+  /**
+   * Phrase mode of the lexical channel, instead of `text`: only passages where the analysed phrase occurs as
+   * consecutive tokens of a lexical field with `positions = true` match. A pack without one answers 400 with rule
+   * `phrase_positions`.
+   */
+  phrase?: string;
   lang?: string;
   /** A query vector in the `default` space. */
   vector?: Vector;
@@ -127,9 +133,10 @@ function put<T extends object>(obj: T | undefined, key: keyof T, value: unknown,
 export function query_request(text_or_opts: string | QueryOptions, more: QueryOptions, context: ReadContext): [CallOptions, QueryRequest] {
   const opts = typeof text_or_opts === "string" ? { ...more, text: text_or_opts } : { ...text_or_opts, ...more };
   const [call, all] = split_call(opts);
-  const { text, lang, vector, vectors, scope, top_k, max_tokens, ...rest } = all;
+  const { text, phrase, lang, vector, vectors, scope, top_k, max_tokens, ...rest } = all;
   const query: QueryRequest["query"] = {};
   if (text !== undefined) query.text = text;
+  if (phrase !== undefined) query.phrase = phrase;
   if (lang !== undefined) query.lang = lang;
   if (vectors !== undefined) query.vectors = { ...vectors };
   if (vector !== undefined) query.vectors = put(query.vectors, "default", vector, "vector");

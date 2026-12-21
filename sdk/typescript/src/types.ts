@@ -102,10 +102,12 @@ export interface ReadParams {
 /** A query vector: plain numbers or a typed array. */
 export type Vector = number[] | Float32Array | Float64Array;
 
-/** `query` of a query request. At least one of `text` and `vectors`. */
+/** `query` of a query request. At least one of `text`, `phrase` and `vectors`. */
 export interface QueryInput {
   /** Enables the lexical channel. */
   text?: string;
+  /** Phrase mode of the lexical channel (not with `text`): matches consecutive tokens of `positions = true` fields. */
+  phrase?: string;
   /** Selects per-variant analyzers. */
   lang?: string;
   /** One query vector per vector space; each enables a vector channel. */

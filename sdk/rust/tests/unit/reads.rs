@@ -209,6 +209,22 @@ async fn query_needs_text_or_vectors_and_valid_cutoff() {
     assert_eq!(e.kind(), ErrorKind::Validation, "{e}");
 }
 
+#[tokio::test]
+async fn query_phrase_sends_phrase_and_is_exclusive_with_text() {
+    let m = Mock::start(|_| ok(pack_json())).await;
+    let db = m.client().database("d");
+    db.query_phrase("pay workers").lang("en").await.unwrap();
+    let sent = m.seen()[0].json();
+    assert_eq!(sent["query"]["phrase"], "pay workers");
+    assert!(sent["query"].get("text").is_none());
+    let offline = offline().database("d");
+    let e = offline.query("x").phrase("x y").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Validation, "{e}");
+    assert_eq!(e.param(), Some("query.phrase"));
+    let e = offline.query_phrase("").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Validation, "{e}");
+}
+
 #[test]
 fn closure_patch_field_on_query() {
     let mut q = QueryRequest::text("t");
