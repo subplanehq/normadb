@@ -2,7 +2,8 @@
 //! storage and query layers. Each gate prints its measurement.
 //!
 //! * G1 — fetching one excerpt from a multi-hundred-block `text_blocks`
-//!   file reads < 256 KiB.
+//!   file through the verified cache reads < 256 KiB, and a warm repeat
+//!   makes no store request.
 //! * G2 — exact SQ8 search over 2,000 normalized, clustered vectors has
 //!   Recall@10 ≥ 0.98 against float32 cosine, at dims 128, 384 and 768.
 //! * G3 — the golden databases and golden queries are byte-identical under
@@ -20,6 +21,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use normadb_arith::vector::{auto_clip, dot_i8, quantize_sq8};
 use normadb_canonical::{
@@ -31,6 +33,9 @@ use normadb_conformance::golden::{build, empty_db_with_pack, reader, GoldenDb, G
 use normadb_conformance::queries::golden_queries;
 use normadb_conformance::sidecars::manifest_sidecar_hashes;
 use normadb_query::QueryRequest;
+use normadb_store::{
+    CachedByteRangeReader, FileRef, ObjectStoreClient, RequestTally, TwoTierCache,
+};
 use normadb_types::{DbId, Lifecycle, SegmentId, VersionId};
 use serde_json::json;
 
@@ -95,8 +100,8 @@ fn words(bytes: usize, seed: u64) -> String {
     s
 }
 
-#[test]
-fn g1_one_excerpt_reads_under_256_kib() {
+#[tokio::test(flavor = "multi_thread")]
+async fn g1_one_excerpt_reads_under_256_kib() {
     let mut rows: Vec<TextBlockRow> = Vec::new();
     let mut texts = Vec::new();
     for v in 0..4u64 {
@@ -114,7 +119,18 @@ fn g1_one_excerpt_reads_under_256_kib() {
     );
     let file = fmt.write_table(&meta, batch.schema(), &[batch]).unwrap();
     let file_len = file.len() as u64;
-    let reader = CountingReader::new(file);
+    let dir = tempfile::tempdir().unwrap();
+    let backend = ObjectStoreClient::local_fs(dir.path()).unwrap();
+    let file_ref = FileRef::of_bytes(
+        "segments/0000000000000007/canonical/text_blocks.parquet",
+        &file,
+    );
+    assert!(backend
+        .put_if_absent(&file_ref.path, file.clone())
+        .await
+        .unwrap());
+    let (client, counts) = backend.counted();
+    let cache = Arc::new(TwoTierCache::default());
 
     let v = 2usize;
     let text = &texts[v];
@@ -135,16 +151,35 @@ fn g1_one_excerpt_reads_under_256_kib() {
         len,
     );
     let ords: Vec<u64> = (bs..be).map(|b| (first + b) as u64).collect();
-    let taken = fmt.take(&reader, &ords, None).unwrap();
-    let got = batches_to_rows::<TextBlockRow>(&taken).unwrap();
-    let excerpt = extract_span_from_blocks(&got, u32::try_from(start).unwrap(), len).unwrap();
-    assert_eq!(excerpt, &text[start..start + 600]);
-    let bytes = reader.bytes_read();
+    let excerpt_once = || {
+        let reader = CountingReader::new(CachedByteRangeReader::new(
+            Arc::clone(&cache),
+            client.clone(),
+            file_ref.clone(),
+        ));
+        let t0 = std::time::Instant::now();
+        let taken = fmt.take(&reader, &ords, None).unwrap();
+        let got = batches_to_rows::<TextBlockRow>(&taken).unwrap();
+        let excerpt = extract_span_from_blocks(&got, u32::try_from(start).unwrap(), len).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(excerpt, &text[start..start + 600]);
+        (reader.bytes_read(), reader.reads(), elapsed, counts.take())
+    };
+    let (bytes, reads, cold_time, cold) = excerpt_once();
+    let (warm_bytes, _, warm_time, warm) = excerpt_once();
     println!(
-        "G1: one 600-byte excerpt from a 320-block, {file_len}-byte text_blocks.parquet read {bytes} bytes in {} range reads",
-        reader.reads()
+        "G1: one 600-byte excerpt from a 320-block, {file_len}-byte text_blocks.parquet read {bytes} bytes in {reads} range reads through the cache; cold {cold_time:?} with {} store requests downloading {} bytes, warm {warm_time:?} with {} store requests",
+        cold.requests(),
+        cold.downloaded_bytes,
+        warm.requests()
     );
     assert!(bytes < 256 * 1024, "G1: read {bytes} bytes");
+    assert_eq!(warm_bytes, bytes, "G1: warm reads the same ranges");
+    assert_eq!(
+        warm,
+        RequestTally::default(),
+        "G1: a warm excerpt touches the store"
+    );
 }
 
 fn normalize(v: &mut [f64]) -> Vec<f32> {

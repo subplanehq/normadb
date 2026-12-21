@@ -567,7 +567,7 @@ impl GoldenBatch {
 pub struct GoldenDb {
     /// Which pack.
     pub kind: GoldenKind,
-    /// The in-memory store.
+    /// The store.
     pub store: Arc<DatabaseStore>,
     /// The committer.
     pub committer: Committer,
@@ -676,7 +676,29 @@ pub async fn empty_db_with_pack(
     pack_toml: &str,
     fixed_clock: bool,
 ) -> Result<GoldenDb> {
-    let store = Arc::new(DatabaseStore::new(ObjectStoreClient::in_memory("golden")?));
+    empty_db_on(
+        ObjectStoreClient::in_memory("golden")?,
+        kind,
+        pack_toml,
+        fixed_clock,
+    )
+    .await
+}
+
+/// An empty database like [`empty_db_with_pack`] at an empty location of
+/// `client` (a local directory, S3, ...).
+///
+/// # Errors
+///
+/// As [`empty_db_with_pack`], and `invalid_request` when a database already
+/// exists there.
+pub async fn empty_db_on(
+    client: ObjectStoreClient,
+    kind: GoldenKind,
+    pack_toml: &str,
+    fixed_clock: bool,
+) -> Result<GoldenDb> {
+    let store = Arc::new(DatabaseStore::new(client));
     let pack = DomainPack::parse(pack_toml)?;
     let at = if fixed_clock {
         GOLDEN_COMMITTED_AT

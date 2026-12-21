@@ -1,0 +1,319 @@
+//! Request-count gate: what one read costs against object storage.
+//!
+//! Every read goes through a counting layer over the real backend
+//! (`ObjectStoreClient::counted`), under the real `TwoTierCache`, reader
+//! and query engine. Each scenario prints its requests by kind and the
+//! bytes downloaded, and must stay under the ceiling written next to it.
+//! Run `cargo test -p normadb-conformance --test requests -- --nocapture`
+//! for the table. With `NORMADB_S3_ENDPOINT` and `NORMADB_S3_BUCKET` set
+//! (plus `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optionally
+//! `AWS_REGION`) the database lives on that S3 endpoint under a unique
+//! prefix instead of a local directory.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use normadb_conformance::golden::{
+    empty_db_on, golden_today, golden_vector, reader, GoldenDb, GoldenKind,
+};
+use normadb_query::{LookupRequest, QueryEngine, QueryRequest, TextRequest};
+use normadb_store::{
+    DatabaseStore, ObjectStoreClient, RequestCounts, RequestTally, S3Config,
+    DEFAULT_SMALL_FILE_LIMIT,
+};
+use normadb_types::Lifecycle;
+use serde_json::{json, Value};
+
+const ORACLE_PACK: &str = include_str!("../vectors/oracle.pack.toml");
+const DOCS: usize = 40;
+const BIG_TEXT_BYTES: usize = 6 * 1024 * 1024;
+const EXCERPT_AT: usize = 3 * 1024 * 1024;
+const VECTOR_DIM: usize = 8;
+
+const fn ceiling(
+    get: u64,
+    ranged_get: u64,
+    list: u64,
+    head: u64,
+    downloaded_bytes: u64,
+) -> RequestTally {
+    RequestTally {
+        get,
+        ranged_get,
+        list,
+        head,
+        put: 0,
+        delete: 0,
+        downloaded_bytes,
+    }
+}
+
+fn s3_target() -> Option<ObjectStoreClient> {
+    let endpoint = std::env::var("NORMADB_S3_ENDPOINT")
+        .ok()
+        .filter(|e| !e.is_empty())?;
+    let get =
+        |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("NORMADB_S3_ENDPOINT needs {k}"));
+    let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+    let config = S3Config::new(get("NORMADB_S3_BUCKET"))
+        .with_endpoint(endpoint)
+        .with_prefix(unique_prefix())
+        .with_credentials(get("AWS_ACCESS_KEY_ID"), get("AWS_SECRET_ACCESS_KEY"))
+        .with_region(region);
+    Some(ObjectStoreClient::s3(&config).unwrap())
+}
+
+#[expect(clippy::disallowed_methods, reason = "test harness wall clock")]
+fn unique_prefix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("normadb-it/requests/{nanos:x}-{}", std::process::id())
+}
+
+/// Printable, poorly compressible text, so its `text_blocks.parquet`
+/// stays above the 4 MiB small-file limit after zstd.
+fn noise(bytes: usize) -> String {
+    const ALPHABET: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .";
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut out = Vec::with_capacity(bytes);
+    while out.len() < bytes {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        for shift in (0..60).step_by(6) {
+            out.push(ALPHABET[usize::try_from((z >> shift) & 63).unwrap()]);
+        }
+    }
+    out.truncate(bytes);
+    String::from_utf8(out).unwrap()
+}
+
+struct Fixture {
+    client: ObjectStoreClient,
+    head_tx: u64,
+    text_blocks_bytes: u64,
+    big_version: u64,
+    _db: GoldenDb,
+    _dir: Option<tempfile::TempDir>,
+}
+
+async fn fixture() -> Fixture {
+    let (client, dir) = match s3_target() {
+        Some(client) => (client, None),
+        None => {
+            let dir = tempfile::tempdir().unwrap();
+            (ObjectStoreClient::local_fs(dir.path()).unwrap(), Some(dir))
+        }
+    };
+    let mut db = empty_db_on(client.clone(), GoldenKind::Legal, ORACLE_PACK, true)
+        .await
+        .unwrap();
+    let mut b = db.batch().scope("g");
+    for i in 0..DOCS {
+        let uri = format!("/doc/{i}");
+        let text = format!("Document {i} on employer liability and notice.");
+        let len = text.len();
+        let r = format!("v{i}");
+        b = b
+            .node(&uri, "doc", json!({}))
+            .version(&r, &uri, &text, json!({}))
+            .passage_at(&r, 0, 0, len, Some((i as u64 + 1, VECTOR_DIM)));
+    }
+    db.commit(b).await.unwrap();
+    let b = db
+        .batch()
+        .scope("g")
+        .node("/doc/big", "doc", json!({}))
+        .version("big", "/doc/big", &noise(BIG_TEXT_BYTES), json!({}))
+        .passage_at("big", 0, 0, 64, None);
+    let big = db.commit(b).await.unwrap();
+    let big_version = big.assigned.versions["big"].get();
+    let b = db
+        .batch()
+        .scope("g")
+        .change("version", "v1", json!({"tier": "reviewed"}));
+    db.commit(b).await.unwrap();
+    let (head, _) = db.head().await.unwrap();
+    let largest_text_blocks = head
+        .segments
+        .iter()
+        .flat_map(|s| &s.canonical)
+        .filter(|c| c.table == "text_blocks")
+        .map(|c| c.size)
+        .max()
+        .unwrap();
+    assert!(
+        largest_text_blocks > DEFAULT_SMALL_FILE_LIMIT,
+        "text_blocks.parquet is {largest_text_blocks} bytes, not above the small-file limit"
+    );
+    Fixture {
+        client,
+        head_tx: head.tx.get(),
+        text_blocks_bytes: largest_text_blocks,
+        big_version,
+        _db: db,
+        _dir: dir,
+    }
+}
+
+fn fresh_engine(client: &ObjectStoreClient) -> QueryEngine {
+    QueryEngine::new(Arc::new(DatabaseStore::new(client.clone()))).with_today(golden_today())
+}
+
+fn request<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+async fn lookup(engine: &QueryEngine, req: &LookupRequest) {
+    let r = Box::pin(engine.lookup(&reader(&[]).unwrap(), req))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.results.iter().flatten().count(),
+        1,
+        "lookup found its node"
+    );
+}
+
+async fn excerpt(engine: &QueryEngine, req: &TextRequest) -> usize {
+    let r = Box::pin(engine.text(&reader(&[]).unwrap(), req))
+        .await
+        .unwrap();
+    r.spans.iter().flatten().map(|s| s.text.len()).sum()
+}
+
+async fn hybrid(engine: &QueryEngine, req: &QueryRequest) {
+    let r = Box::pin(engine.query(&reader(&[]).unwrap(), req))
+        .await
+        .unwrap();
+    assert!(!r.pack.items.is_empty(), "hybrid query returned items");
+}
+
+#[derive(Default)]
+struct Table {
+    rows: Vec<(&'static str, RequestTally, RequestTally)>,
+}
+
+impl Table {
+    fn record(&mut self, counts: &RequestCounts, scenario: &'static str, max: RequestTally) {
+        self.rows.push((scenario, counts.take(), max));
+    }
+
+    fn render(&self) -> String {
+        let mut s = String::new();
+        writeln!(
+            s,
+            "| scenario | GET | ranged GET | LIST | HEAD | PUT | DELETE | requests | downloaded bytes |"
+        )
+        .unwrap();
+        writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|").unwrap();
+        for (name, t, _) in &self.rows {
+            writeln!(
+                s,
+                "| {name} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                t.get,
+                t.ranged_get,
+                t.list,
+                t.head,
+                t.put,
+                t.delete,
+                t.requests(),
+                t.downloaded_bytes
+            )
+            .unwrap();
+        }
+        s
+    }
+
+    fn over_ceiling(&self) -> Vec<String> {
+        let mut over = Vec::new();
+        for (name, t, max) in &self.rows {
+            let fields = [
+                ("GET", t.get, max.get),
+                ("ranged GET", t.ranged_get, max.ranged_get),
+                ("LIST", t.list, max.list),
+                ("HEAD", t.head, max.head),
+                ("PUT", t.put, max.put),
+                ("DELETE", t.delete, max.delete),
+                ("downloaded bytes", t.downloaded_bytes, max.downloaded_bytes),
+            ];
+            for (field, got, cap) in fields {
+                if got > cap {
+                    over.push(format!("{name}: {field} {got} > ceiling {cap}"));
+                }
+            }
+        }
+        over
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_stay_under_request_ceilings() {
+    let f = fixture().await;
+    let (client, counts) = f.client.counted();
+    let mut table = Table::default();
+
+    let at_latest: LookupRequest =
+        request(json!({"uris": ["/doc/7"], "lifecycle": Lifecycle::ALL}));
+    let at_tx: LookupRequest =
+        request(json!({"uris": ["/doc/7"], "tx": f.head_tx, "lifecycle": Lifecycle::ALL}));
+    let text: TextRequest = request(json!({
+        "lifecycle": Lifecycle::ALL,
+        "spans": [{"version_id": f.big_version, "byte_start": EXCERPT_AT, "byte_len": 600}]
+    }));
+    let query: QueryRequest = request(json!({
+        "query": {"text": "employer liability", "vectors": {"default": golden_vector(8, VECTOR_DIM)}},
+        "lifecycle": Lifecycle::ALL,
+    }));
+
+    let engine = fresh_engine(&client);
+    counts.take();
+    lookup(&engine, &at_latest).await;
+    table.record(&counts, "cold point lookup", ceiling(24, 1, 1, 1, 44_000));
+    lookup(&engine, &at_latest).await;
+    table.record(&counts, "warm lookup at latest", ceiling(2, 0, 1, 1, 64));
+    lookup(&engine, &at_tx).await;
+    table.record(
+        &counts,
+        "warm lookup at explicit tx",
+        ceiling(2, 0, 1, 1, 64),
+    );
+
+    let engine = fresh_engine(&client);
+    counts.take();
+    assert_eq!(excerpt(&engine, &text).await, 600, "excerpt length");
+    table.record(
+        &counts,
+        "cold excerpt, text_blocks > 4 MiB",
+        ceiling(24, 3, 1, 1, 7_200_000),
+    );
+
+    let engine = fresh_engine(&client);
+    hybrid(&engine, &query).await;
+    counts.take();
+    hybrid(&engine, &query).await;
+    table.record(&counts, "warm hybrid query", ceiling(2, 0, 1, 1, 64));
+
+    let rendered = table.render();
+    println!(
+        "request-count gate on {}, excerpt from a {}-byte text_blocks.parquet:\n{rendered}",
+        client.inner(),
+        f.text_blocks_bytes
+    );
+    let over = table.over_ceiling();
+    assert!(
+        over.is_empty(),
+        "over ceiling:\n{}\n{rendered}",
+        over.join("\n")
+    );
+}

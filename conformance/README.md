@@ -17,6 +17,7 @@ executable source of truth for determinism and replay guarantees
 | Oracle and property tests | `oracle/src/lib.rs` (crate `normadb-oracle`), `tests/oracle.rs`, `tests/wal_*.rs`, `tests/sync_conformance.rs` |
 | Cross-SDK HTTP contract | [HTTP contract fixture](http-contract/README.md), `http-contract/fixtures.json`, SDK contract tests |
 | Gate checks | `tests/gates.rs` |
+| Request-count gate | `tests/requests.rs` |
 
 The oracle computes eligibility, supersession and closure by brute force
 from canonical tables. It lives in its own `normadb-oracle` crate
@@ -46,3 +47,40 @@ spec or format version bump, and say so in the commit message.
 ## Gates
 
 `just check` and `just g3` (release blocker).
+
+## Request-count gate
+
+`tests/requests.rs` measures what one read costs against object storage.
+Reads go through `ObjectStoreClient::counted` (feature `request-counts` of
+`normadb-store`), a counting layer over the real backend, beneath the real
+`TwoTierCache`, reader and query engine. Print the table with:
+
+```sh
+cargo test -p normadb-conformance --test requests -- --nocapture
+```
+
+The database lives in a temporary local directory. With
+`NORMADB_S3_ENDPOINT` and `NORMADB_S3_BUCKET` set (plus `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and optionally `AWS_REGION`, as for
+`normadb-store`'s `s3_compat` test), it lives on that S3 endpoint under a
+unique prefix instead. "Cold" uses a fresh cache; "warm" repeats a read on
+the same engine. The excerpt comes from a 4.75 MB `text_blocks.parquet`,
+above the 4 MiB small-file limit.
+
+Baseline on `file://`:
+
+| scenario | GET | ranged GET | LIST | HEAD | PUT | DELETE | requests | downloaded bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold point lookup | 23 | 0 | 1 | 1 | 0 | 0 | 25 | 40067 |
+| warm lookup at latest | 1 | 0 | 1 | 1 | 0 | 0 | 3 | 8 |
+| warm lookup at explicit tx | 1 | 0 | 1 | 1 | 0 | 0 | 3 | 8 |
+| cold excerpt, text_blocks > 4 MiB | 23 | 2 | 1 | 1 | 0 | 0 | 27 | 6886466 |
+| warm hybrid query | 1 | 0 | 1 | 1 | 0 | 0 | 3 | 8 |
+
+Every warm read still discovers the head: a `GET` of `_head.json`, a `LIST`
+of `manifests/` and a `HEAD` of the head manifest, even when the request
+names a `tx`. The cold excerpt streams the whole file once, then fetches
+two 1 MiB blocks again by range. Each scenario's ceiling (measured value
+plus a little headroom) is the `ceiling(...)` call next to it in
+`reads_stay_under_request_ceilings`. A change that cuts requests or bytes
+lowers that one number.
