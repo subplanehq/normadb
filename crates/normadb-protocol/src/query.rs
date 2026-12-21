@@ -8,13 +8,20 @@ use crate::common::{Lifecycle, PatchField, ReadParams, Tx};
 use crate::pack::{EvidencePack, ExplainReport};
 use crate::projection::VersionProjection;
 
-/// `query` of a query request. At least one of `text` and `vectors`.
+/// `query` of a query request. At least one of `text`, `phrase` and
+/// `vectors`; `text` and `phrase` are exclusive.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct QueryInput {
     /// Enables the lexical channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Enables the lexical channel in phrase mode: a passage matches when
+    /// the analyzed phrase occurs as consecutive tokens of one lexical field
+    /// with `positions = true`, and scores by BM25 over the phrase terms in
+    /// that field. Not with `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phrase: Option<String>,
     /// Selects per-variant analyzers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
@@ -161,6 +168,17 @@ impl QueryRequest {
         Self {
             query: QueryInput {
                 text: Some(text.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A phrase query.
+    pub fn phrase(phrase: impl Into<String>) -> Self {
+        Self {
+            query: QueryInput {
+                phrase: Some(phrase.into()),
                 ..Default::default()
             },
             ..Default::default()

@@ -596,6 +596,7 @@ impl QueryEngine {
             .await?;
         let view = &opened.view;
         stage1::validate_filter(view, &req.filter)?;
+        stage2::validate_lexical(view, &req.query)?;
         let profile = resolve_profile(view, req)?;
 
         let nodes = if req.filter.nodes.is_empty() {

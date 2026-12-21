@@ -1,7 +1,7 @@
 //! Stage 2: hybrid retrieval (spec 06 §4, spec 04 §8–§9, spec 09 §5–§6).
 //!
 //! One vector channel per query vector and one lexical channel when the
-//! query has text. Each channel returns up to `candidates` passages of `G`
+//! query has text or a phrase ([`phrase`]). Each channel returns up to `candidates` passages of `G`
 //! in `(score desc, version_id asc, seq asc)` order. Within one segment the
 //! passages of a version are stored in `seq` order, so the passage's offset
 //! inside its version's passage range orders exactly like `seq`.
@@ -19,6 +19,7 @@ use normadb_sidecar::{
 };
 use normadb_types::{NormaError, Result, VersionId, VersionOrd};
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 
 use crate::stage1::{SegmentEligibility, Stage1};
 use crate::state::LoadedCommit;
@@ -27,9 +28,11 @@ use crate::util::off_worker;
 use crate::view::{VRef, View};
 
 mod lexical;
+mod phrase;
 mod vector;
 
-use lexical::{lexical_channel, lexical_terms, plan_lexical, LexicalTerm};
+use lexical::{lexical_channel, lexical_terms, plan_lexical, LexicalMode, LexicalTerms};
+pub(crate) use phrase::validate_lexical;
 
 /// One scored passage.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -123,13 +126,17 @@ struct VectorPrefetch {
 
 /// What [`prepare`] made for stage 2 to score over: per vector space and
 /// segment, the search plan and its range-read codes; the query's lexical
-/// terms; per lexical field and segment, the range-read posting lists and
-/// the paged document lengths of the passages they score, with the
-/// eligible postings the paging plan walked.
+/// terms; per lexical field and segment, the range-read posting lists (and
+/// positions, for a phrase), the passages a phrase matches, and the paged
+/// document lengths of the passages they score, with the eligible postings
+/// the paging plan walked.
 #[derive(Debug, Default)]
 pub(crate) struct Prefetched {
     vectors: BTreeMap<String, BTreeMap<usize, VectorPrefetch>>,
-    lexical_terms: Option<Result<Vec<LexicalTerm>>>,
+    lexical_terms: Option<Result<LexicalTerms>>,
+    /// For a phrase query, per `(field, segment)`, the eligible passages
+    /// where the phrase occurs.
+    phrase: Option<BTreeMap<(String, usize), Arc<RoaringBitmap>>>,
     lexical: BTreeMap<String, BTreeMap<usize, FetchedRanges>>,
     dlen: BTreeMap<String, BTreeMap<usize, PageSet>>,
     walked: BTreeMap<(usize, usize), WalkedPostings>,
@@ -150,6 +157,20 @@ impl Prefetched {
             .get(field)
             .and_then(|m| m.get(&seg))
             .unwrap_or(&NOTHING)
+    }
+
+    /// The passages the lexical channel scores in `field` of `seg`: the
+    /// segment's eligible passages, or for a phrase those it matches.
+    fn eligible<'a>(
+        &'a self,
+        s1: &'a Stage1,
+        field: &str,
+        seg: usize,
+    ) -> Option<&'a Arc<RoaringBitmap>> {
+        match &self.phrase {
+            None => s1.of(seg).map(|e| &e.passages),
+            Some(m) => m.get(&(field.to_owned(), seg)),
+        }
     }
 
     fn dlen(&self, field: &str, seg: usize) -> &PageSet {
@@ -219,20 +240,18 @@ pub(crate) async fn prepare(
             .or_default()
             .insert(seg, VectorPrefetch { plan, fetched });
     }
-    if let Some(text) = query.text.as_deref().filter(|t| !t.is_empty()) {
+    if let Some(search) = LexicalMode::of(query) {
         let lang = query.lang.as_deref().unwrap_or("");
-        out.lexical_terms = Some(lexical_terms(view, text, lang));
+        out.lexical_terms = Some(lexical_terms(view, search, lang));
     }
     let mut term_infos: BTreeMap<(String, usize), Vec<(usize, TermInfo)>> = BTreeMap::new();
-    let terms = match &out.lexical_terms {
-        Some(Ok(terms)) => terms.as_slice(),
-        Some(Err(_)) | None => &[],
-    };
-    for ((field, seg), (ranges, infos)) in plan_lexical(view, s1, terms) {
-        if !ranges.is_empty() {
-            wanted.push((SidecarFamily::Lexical, field.clone(), seg, ranges));
+    if let Some(Ok(terms)) = &out.lexical_terms {
+        for ((field, seg), (ranges, infos)) in plan_lexical(view, s1, terms) {
+            if !ranges.is_empty() {
+                wanted.push((SidecarFamily::Lexical, field.clone(), seg, ranges));
+            }
+            term_infos.insert((field, seg), infos);
         }
-        term_infos.insert((field, seg), infos);
     }
     let (commit, limit) = (&view.commit, &view.fetch_limit);
     let mut fetches = Vec::with_capacity(wanted.len());
@@ -263,6 +282,9 @@ pub(crate) async fn prepare(
             }
         }
     }
+    if let Some(Ok(terms)) = &out.lexical_terms {
+        out.phrase = phrase::match_phrases(view, s1, terms, &out).await?;
+    }
     let mut reads = Vec::new();
     for (field, seg, plan, walks) in plan_doc_lengths(view, s1, &out, term_infos).await? {
         out.walked
@@ -285,7 +307,13 @@ pub(crate) async fn prepare(
     Ok(out)
 }
 
-type DocLengthWork = (String, usize, Vec<(usize, TermInfo)>, FetchedRanges);
+type DocLengthWork = (
+    String,
+    usize,
+    Vec<(usize, TermInfo)>,
+    Arc<RoaringBitmap>,
+    FetchedRanges,
+);
 
 /// Per `(field, segment)` with paged `dlen`, the pages to read and, per
 /// term index, the eligible postings the planning walk found.
@@ -306,23 +334,22 @@ async fn plan_doc_lengths(
             .get(seg)
             .and_then(|s| s.lexical_loaded(&field))
             .is_some_and(normadb_sidecar::LazyLexicalSidecar::is_dlen_paged);
-        if paged && !infos.is_empty() {
+        let eligible = pre.eligible(s1, &field, seg).filter(|e| !e.is_empty());
+        if let (true, false, Some(eligible)) = (paged, infos.is_empty(), eligible) {
             units = infos
                 .iter()
                 .fold(units, |u, (_, i)| u.saturating_add(u64::from(i.df)));
             let fetched = pre.lexical(&field, seg).clone();
-            work.push((field, seg, infos, fetched));
+            work.push((field, seg, infos, Arc::clone(eligible), fetched));
         }
     }
     if work.is_empty() {
         return Ok(Vec::new());
     }
     let commit = Arc::clone(&view.commit);
-    let s1 = Arc::clone(s1);
     let plan = move || {
-        map_ordered(&work, units, |(field, seg, infos, fetched)| {
+        map_ordered(&work, units, |(field, seg, infos, eligible, fetched)| {
             let lx = commit.segments.get(*seg)?.lexical_loaded(field)?;
-            let eligible = &s1.of(*seg)?.passages;
             let only: Vec<TermInfo> = infos.iter().map(|&(_, i)| i).collect();
             let (plan, walks) = lx.doc_len_pages(&only, eligible, fetched);
             let walks = infos.iter().map(|&(t, _)| t).zip(walks).collect();
@@ -471,7 +498,7 @@ async fn load_sidecars(view: &View, s1: &Stage1, query: &QueryInput) -> Result<(
         carriers.push(async move { commit.load_carriers(space).await });
     }
     let mut lexical = Vec::new();
-    if query.text.as_deref().is_some_and(|t| !t.is_empty()) {
+    if LexicalMode::of(query).is_some() {
         for field in &view.pack().definition().lexical_field {
             for si in 0..commit.segments.len() {
                 let name = &field.name;
@@ -564,7 +591,7 @@ pub(crate) fn run(
             &mut lists,
         )?);
     }
-    if query.text.as_deref().is_some_and(|t| !t.is_empty()) {
+    if LexicalMode::of(query).is_some() {
         out.channels.push(lexical_channel(view, s1, cfg, pre)?);
     }
     out.lists_probed = lists;
