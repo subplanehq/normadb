@@ -100,8 +100,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use normadb_store::{
-    is_missing_object, layout, CommitSummary, DatabaseStore, FileRef, GcPlan, Manifest,
-    SegmentEntry, SegmentListRef, WalEntry,
+    is_missing_object, layout, CommitSummary, DatabaseStore, GcPlan, Manifest, SegmentEntry,
+    SegmentListRef, WalEntry,
 };
 use normadb_types::{
     ErrorCode, ErrorDetail, MentionId, NormaError, Result, SegmentId, TimestampUs, Tx,
@@ -924,60 +924,47 @@ pub async fn run_erasure_pipeline(
     })
 }
 
-/// Whether the segment or log entry of `m` that names `path` holds an
-/// item erased or purged at the head, judged by its ID ranges since its
-/// files may be gone.
-async fn lost_to_erasure(store: &DatabaseStore, m: &Manifest, path: &str) -> Result<bool> {
-    let names = |f: FileRef| f.path == path;
-    let ids = m
-        .segments
-        .iter()
-        .find(|s| s.files().any(names))
-        .map(|s| &s.ids)
-        .or_else(|| m.wal.iter().find(|w| w.files().any(names)).map(|w| &w.ids));
-    let Some(ids) = ids else {
-        return Ok(false);
-    };
-    let Some(head_tx) = store.find_head_tx(None).await? else {
-        return Ok(false);
-    };
-    let (head, _) = store.read_manifest_arc(head_tx).await?;
-    let (removal, _) = head_removal(store, &head).await?;
-    let within = |range: Option<[u64; 2]>, id: u64| range.is_some_and(|[a, b]| a <= id && id <= b);
-    Ok(removal
-        .versions
-        .iter()
-        .any(|v| within(ids.version, v.get()))
-        || removal.edges.iter().any(|e| within(ids.edge, e.get()))
-        || removal
-            .nodes_erased
-            .iter()
-            .any(|n| ids.node.is_some_and(|[a, b]| a <= n.get() && n.get() <= b)))
+/// Which of the head's erasures and purges count as reaching a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Only those committed after the commit: from each on, logical
+    /// erasure hides content the commit's files still hold.
+    Later,
+    /// Every one, whenever committed: physical erasure collects the files
+    /// that hold removed content of an item the commit holds, so each is
+    /// counted as if committed right after the commit.
+    Any,
 }
 
-/// Whether a commit after `m` erases or purges content `m` holds
-/// ([`removal_reaches`]): from that commit on, logical erasure hides the
-/// content `m`'s files still hold, so `m` is no longer replayed exactly.
-async fn reached_by_removal(store: &DatabaseStore, m: &Manifest) -> Result<bool> {
-    let Some(head_tx) = store.find_head_tx(None).await? else {
-        return Ok(false);
-    };
-    if head_tx <= m.tx {
-        return Ok(false);
-    }
+/// The head's snapshot, which records every erasure and purge.
+async fn head_snapshot(store: &DatabaseStore, head_tx: Tx) -> Result<DatabaseSnapshot> {
     let (head, _) = store.read_manifest_arc(head_tx).await?;
-    let snap = DatabaseSnapshot::load_without_shadows(store, &head).await?;
-    let erasures: Vec<_> = snap.erasures().collect();
-    let withdrawals: Vec<_> = snap.withdrawals().filter(|w| w.purge).collect();
-    let removed = erasures
-        .iter()
+    DatabaseSnapshot::load_without_shadows(store, &head).await
+}
+
+/// Whether an erasure or purge recorded in `head` reaches content `m`
+/// holds, in any of its rows, state rows included ([`removal_reaches`]),
+/// counting the removals that `reach` names.
+async fn reached_by_removal(
+    store: &DatabaseStore,
+    m: &Manifest,
+    head: &DatabaseSnapshot,
+    reach: Reach,
+) -> Result<bool> {
+    let after = m.tx.checked_next();
+    let at = |tx: Tx| match (reach, after) {
+        (Reach::Any, Some(a)) => tx.max(a),
+        (Reach::Any | Reach::Later, _) => tx,
+    };
+    let removed = head
+        .erasures()
         .filter_map(|e| {
-            parse_target_type(&e.target_type).map(|t| Removed::Item(t, e.target_id, e.tx))
+            parse_target_type(&e.target_type).map(|t| Removed::Item(t, e.target_id, at(e.tx)))
         })
         .chain(
-            withdrawals
-                .iter()
-                .map(|w| Removed::Batch(w.batch_id.as_str(), w.tx)),
+            head.withdrawals()
+                .filter(|w| w.purge)
+                .map(|w| Removed::Batch(w.batch_id.as_str(), at(w.tx))),
         );
     removal_reaches(store, m, removed).await
 }
@@ -985,15 +972,14 @@ async fn reached_by_removal(store: &DatabaseStore, m: &Manifest) -> Result<bool>
 /// Whether commit `tx` is still exactly replayable: its manifest and every
 /// file it names exist, and no later commit erases or purges content it
 /// holds. Otherwise `replay_unavailable`, with the reason `erased` when a
-/// later erasure or purge reaches the commit, or when the segment or log
-/// entry that lost the file holds an item the head erases or purges, so
-/// that erasure forced its collection (spec 07 §5, D28), else
-/// `retention`.
+/// later erasure or purge reaches the commit, or when a file is gone and
+/// any erasure or purge the head records reaches it, so that erasure may
+/// have forced the collection (spec 07 §5, D28), else `retention`.
 ///
 /// # Errors
 ///
 /// `replay_unavailable` as described above; any other store error while
-/// reading the manifest or probing its files.
+/// reading the manifests or the head's snapshot or probing the files.
 pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
     let manifest = match store.read_manifest_arc(tx).await {
         Ok((m, _)) => m,
@@ -1013,12 +999,18 @@ pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
-    if reached_by_removal(store, &manifest).await? {
-        return Err(NormaError::with_details(
+    let head_tx = store.find_head_tx(None).await?.map_or(tx, |h| h.max(tx));
+    let mut head = None;
+    if head_tx > tx {
+        let snap = head_snapshot(store, head_tx).await?;
+        if reached_by_removal(store, &manifest, &snap, Reach::Later).await? {
+            return Err(NormaError::with_details(
             ErrorCode::ReplayUnavailable,
             format!("commit {tx} cannot be replayed exactly: a later commit erases or purges content it holds"),
-            vec![ErrorDetail::rule("erased", "a later erasure or purge reaches it")],
-        ));
+                vec![ErrorDetail::rule("erased", "a later erasure or purge reaches it")],
+            ));
+        }
+        head = Some(snap);
     }
     let probes: Vec<_> = manifest
         .files()
@@ -1035,7 +1027,11 @@ pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
     let Some(path) = first.transpose()?.flatten() else {
         return Ok(());
     };
-    let reason = if lost_to_erasure(store, &manifest, &path).await? {
+    let head = match head {
+        Some(snap) => snap,
+        None => head_snapshot(store, head_tx).await?,
+    };
+    let reason = if reached_by_removal(store, &manifest, &head, Reach::Any).await? {
         "erased"
     } else {
         "retention"

@@ -14,6 +14,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  KANI_VERSION: 0.68.0
+  TLC_JAR_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+  TLC_JAR_SHA256: b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
 
 jobs:
   slow-checks:
@@ -63,3 +66,317 @@ jobs:
           name: junit-nightly-ignored
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
+
+  tla-commit:
+    name: TLA+ (tla-commit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      TLC_FLAGS: "-deadlock"
+      TLC_EXCLUDED: "SharedWriterIdDurability.cfg"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Fetch TLC (checksum-pinned)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" "$TLC_JAR_URL"
+          echo "$TLC_JAR_SHA256  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+          test -x "$JAVA_HOME_21_X64/bin/java"
+      - name: TLC, every configuration against its expected result
+        shell: bash
+        run: |
+          export TLC_JAVA="$JAVA_HOME_21_X64/bin/java" TLC_JAR="$RUNNER_TEMP/tla2tools.jar"
+          scripts/run-tlc.sh verify/tla-commit <<'EOF'
+          MC.cfg CommitWal.tla pass
+          MCDeep.cfg CommitWal.tla pass
+          MCTwoWrites.cfg CommitWal.tla pass
+          SharedWriterId.cfg CommitWal.tla pass
+          SharedWriterIdConsequence.cfg CommitWal.tla pass
+          Mutation_noloadfence.cfg CommitWal.tla pass
+          Mutation_nofence.cfg CommitWal.tla invariant:EpochMonotone
+          Mutation_staleflush.cfg CommitWal.tla invariant:AckedDurable
+          Mutation_nobytecmp.cfg CommitWal.tla invariant:AtMostOneCommitPerBatch
+          Mutation_epochbytecmp.cfg CommitWal.tla invariant:UniqueEpochOwner
+          Mutation_epochbytecmpConsequence.cfg CommitWal.tla invariant:AtMostOneCommitPerBatch
+          EOF
+
+  tla-flush-removal:
+    name: TLA+ (tla-flush-removal)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TLC_FLAGS: "-deadlock"
+      TLC_EXCLUDED: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Fetch TLC (checksum-pinned)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" "$TLC_JAR_URL"
+          echo "$TLC_JAR_SHA256  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+          test -x "$JAVA_HOME_21_X64/bin/java"
+      - name: TLC, every configuration against its expected result
+        shell: bash
+        run: |
+          export TLC_JAVA="$JAVA_HOME_21_X64/bin/java" TLC_JAR="$RUNNER_TEMP/tla2tools.jar"
+          scripts/run-tlc.sh verify/tla-flush-removal <<'EOF'
+          MC.cfg FlushRemoval.tla pass
+          MCGiveUp.cfg FlushRemoval.tla pass
+          MCDeep.cfg FlushRemoval.tla pass
+          Witness_refusal.cfg FlushRemoval.tla invariant:NoRefusal
+          Witness_giveup.cfg FlushRemoval.tla invariant:NoGiveUp
+          Mutation_nocheck.cfg FlushRemoval.tla invariant:NoErasedInCommittedSegment
+          Mutation_checkatwrite.cfg FlushRemoval.tla invariant:NoErasedInCommittedSegment
+          Mutation_unlockedcheck.cfg FlushRemoval.tla invariant:NoErasedInCommittedSegment
+          Mutation_nodiscard.cfg FlushRemoval.tla invariant:NoSilentOrphan
+          Mutation_discardanyerror.cfg FlushRemoval.tla invariant:ReferencedOutputStored
+          EOF
+
+  tla-lifecycle:
+    name: TLA+ (tla-lifecycle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      TLC_FLAGS: ""
+      TLC_EXCLUDED: "FixedTwoNodes.cfg FixedGcCombined.cfg"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Fetch TLC (checksum-pinned)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" "$TLC_JAR_URL"
+          echo "$TLC_JAR_SHA256  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+          test -x "$JAVA_HOME_21_X64/bin/java"
+      - name: TLC, every configuration against its expected result
+        shell: bash
+        run: |
+          export TLC_JAVA="$JAVA_HOME_21_X64/bin/java" TLC_JAR="$RUNNER_TEMP/tla2tools.jar"
+          scripts/run-tlc.sh verify/tla-lifecycle <<'EOF'
+          LifecycleSingle.cfg NormadLifecycle.tla pass
+          LifecyclePlanted.cfg NormadLifecycle.tla invariant:DeleteLeavesNothing
+          LifecycleGap1.cfg NormadLifecycle.tla invariant:NoCommitAfterDelete
+          LifecycleGap1Ghost.cfg NormadLifecycle.tla invariant:NoCommitIntoEmptyPrefix
+          LifecycleGap2.cfg NormadLifecycle.tla invariant:NoCommitAfterDelete
+          LifecycleGap3Hang.cfg NormadLifecycle.tla temporal
+          LifecycleGap3Timeout.cfg NormadLifecycle.tla invariant:NoWriteAfterDelete
+          GcBaseline.cfg GcLiveness.tla pass
+          GcScaledBaseline.cfg GcLiveness.tla pass
+          GcPlantedIgnoreLeases.cfg GcLiveness.tla invariant:ProtectedReadsSafe
+          GcPinRace.cfg GcLiveness.tla invariant:PinnedIntact
+          GcPinRaceAtomic.cfg GcLiveness.tla invariant:PinnedIntact
+          GcScaledPinRace.cfg GcLiveness.tla invariant:PinnedIntact
+          GcSlowWriter.cfg GcLiveness.tla invariant:HeadIntact
+          GcLeaseSkew.cfg GcLiveness.tla invariant:ProtectedReadsSafe
+          GcScaledLeaseSkew.cfg GcLiveness.tla invariant:ProtectedReadsSafe
+          GcLongRead.cfg GcLiveness.tla invariant:ProtectedReadsSafe
+          GcScaledLongRead.cfg GcLiveness.tla invariant:ProtectedReadsSafe
+          GcLeaseWriteFails.cfg GcLiveness.tla invariant:ProtectedReadsSafe
+          GcScaledLeaseWriteFails.cfg GcLiveness.tla invariant:ProtectedReadsSafe
+          FixedTwoNodesNoTimeout.cfg NormadDeleteFenced.tla pass
+          FixedTwoNodesNoHeadProbe.cfg NormadDeleteFenced.tla pass
+          FixedTwoNodesView.cfg MCNormadDeleteFenced.tla pass
+          FixedLiveHang.cfg NormadDeleteFenced.tla pass -lncheck final
+          FixedLiveTimeout.cfg NormadDeleteFenced.tla pass -lncheck final
+          FixedLiveTwoNodes.cfg NormadDeleteFenced.tla pass -lncheck final
+          FixedPlantShortWait.cfg NormadDeleteFenced.tla invariant:DeleteLeavesNothing
+          FixedPlantNoMarkerCheck.cfg NormadDeleteFenced.tla invariant:NoWriteAfterDelete
+          FixedPlantMarkerOrder.cfg NormadDeleteFenced.tla invariant:DeleteLeavesNothing
+          FixedPlantNoRetryWait.cfg NormadDeleteFenced.tla invariant:DeleteLeavesNothing
+          ViewPlantShortWait.cfg MCNormadDeleteFenced.tla invariant:DeleteLeavesNothing
+          ViewPlantNoMarkerCheck.cfg MCNormadDeleteFenced.tla invariant:NoWriteAfterDelete
+          ViewPlantMarkerOrder.cfg MCNormadDeleteFenced.tla invariant:DeleteLeavesNothing
+          ViewPlantNoRetryWait.cfg MCNormadDeleteFenced.tla invariant:DeleteLeavesNothing
+          FixedGcPins.cfg GcFixed.tla pass
+          FixedGcScaledPins.cfg GcFixed.tla pass
+          FixedGcSkew.cfg GcFixed.tla pass
+          FixedGcScaledSkew.cfg GcFixed.tla pass
+          FixedGcPlantNoPlanCheck.cfg GcFixed.tla invariant:PinnedIntact
+          FixedGcPlantNoRecheck.cfg GcFixed.tla invariant:PinnedIntact
+          FixedGcPlantPinTimeFirst.cfg GcFixed.tla invariant:PinnedIntact
+          FixedGcPinNodeClock.cfg GcFixed.tla invariant:PinnedIntact
+          FixedGcPlantLeaseNode.cfg GcFixed.tla invariant:ProtectedReadsSafe
+          FixedGcPlantSettleNode.cfg GcFixed.tla invariant:HeadIntact
+          EOF
+
+  kani-acl:
+    name: Kani (kani-acl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KANI_FLAGS: "-Z stubbing"
+      PROVED: >-
+        types::validate_label_public_exactly
+      UNPROVED: >-
+        types::validate_label_matches_spec_short
+        types::validate_label_length_bound
+    defaults:
+      run:
+        working-directory: verify/kani-acl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Every harness is either gated or named as unproved
+        shell: bash
+        run: |
+          found=$(for f in src/*.rs; do
+            awk -v m="$(basename "$f" .rs)" '
+              /kani::proof\]/ { p = 1; next }
+              p && /^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]/ {
+                sub(/^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+/, ""); sub(/[(<].*$/, ""); print m "::" $0; p = 0
+              }' "$f"
+          done | sort)
+          listed=$(printf '%s\n' $PROVED $UNPROVED | sort)
+          test -n "$found"
+          diff -u <(printf '%s\n' "$listed") <(printf '%s\n' "$found")
+          test -z "$(printf '%s\n' "$listed" | uniq -d)"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - name: Install Kani ${{ env.KANI_VERSION }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Kani, one proved harness at a time
+        shell: bash
+        run: |
+          failed=()
+          for h in $PROVED; do
+            echo "::group::$h"
+            if ! cargo kani $KANI_FLAGS --harness "$h" --exact; then
+              failed+=("$h")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "::error::Kani harnesses failed: ${failed[*]}"
+            exit 1
+          fi
+      - name: Exhaustive checks (cargo test)
+        run: cargo test
+
+  kani-codecs:
+    name: Kani (kani-codecs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KANI_FLAGS: "-Z stubbing"
+      PROVED: >-
+        varint::get_var_accepts_only_put_var_bytes
+        varint::put_var_then_get_var_round_trips_and_leaves_the_tail
+        arith::dot_i8_scalar_equals_the_exact_sum
+        arith::div_floor_i64_fails_on_min_over_minus_one
+        arith::div_round_i64_rejects_non_positive_divisors
+        arith::div_round_extremes_do_not_overflow
+        arith::checked_shl_u128_fails_exactly_when_a_bit_is_lost
+        arith::isqrt_u32_is_floor_square_root
+        nrmx::header_parse_never_panics
+      UNPROVED: >-
+        arith::div_floor_i64_is_floor_division_on_i32_range_operands
+        arith::div_round_i64_rounds_half_away_from_zero_on_i32_range_operands
+        nrmx::layout_parse_never_panics_and_places_sections_canonically
+        nrmx::reader_open_never_panics
+        roaring_canon::decoders_never_panic_and_canonical_decode_accepts_only_canonical_bytes
+        roaring_canon::canonical_encoding_round_trips_sets_of_at_most_two_values
+        roaring_canon::canonical_encoding_round_trips_four_consecutive_values
+        jcs::write_jcs_string_escapes_exactly_what_rfc8785_requires
+        jcs::write_jcs_string_parses_back_to_the_same_string
+        jcs::cmp_utf16_equals_utf16_code_unit_order
+    defaults:
+      run:
+        working-directory: verify/kani-codecs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Every harness is either gated or named as unproved
+        shell: bash
+        run: |
+          found=$(for f in src/*.rs; do
+            awk -v m="$(basename "$f" .rs)" '
+              /kani::proof\]/ { p = 1; next }
+              p && /^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]/ {
+                sub(/^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+/, ""); sub(/[(<].*$/, ""); print m "::" $0; p = 0
+              }' "$f"
+          done | sort)
+          listed=$(printf '%s\n' $PROVED $UNPROVED | sort)
+          test -n "$found"
+          diff -u <(printf '%s\n' "$listed") <(printf '%s\n' "$found")
+          test -z "$(printf '%s\n' "$listed" | uniq -d)"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - name: Install Kani ${{ env.KANI_VERSION }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Kani, one proved harness at a time
+        shell: bash
+        run: |
+          failed=()
+          for h in $PROVED; do
+            echo "::group::$h"
+            if ! cargo kani $KANI_FLAGS --harness "$h" --exact; then
+              failed+=("$h")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "::error::Kani harnesses failed: ${failed[*]}"
+            exit 1
+          fi
+
+  kani-temporal:
+    name: Kani (kani-temporal)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      KANI_FLAGS: ""
+      PROVED: >-
+        time::passes_cutoff_spec
+        time::cmp_nulls_last_spec
+        time::valid_interval_new_spec
+        time::valid_interval_spec
+        time::edge_covers_spec
+        visibility::is_superseded_matches_linear_scan
+        visibility::is_effective_pointwise
+        visibility::effective_intervals_pointwise_1
+        visibility::effective_intervals_shape_1
+        visibility::effective_interval_around_is_maximal_1
+        visibility::effective_end_unbounded_matches_doc
+        visibility::pointwise_matches_brute_force_4
+      UNPROVED: >-
+        visibility::pointwise_matches_brute_force_k9_doc_4
+        shadows::member_shadows_canonical_pointwise_2
+        shadows::compute_shadows_equals_per_member_2
+        visibility::effective_matches_brute_force_2
+    defaults:
+      run:
+        working-directory: verify/kani-temporal
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Every harness is either gated or named as unproved
+        shell: bash
+        run: |
+          found=$(for f in src/*.rs; do
+            awk -v m="$(basename "$f" .rs)" '
+              /kani::proof\]/ { p = 1; next }
+              p && /^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]/ {
+                sub(/^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+/, ""); sub(/[(<].*$/, ""); print m "::" $0; p = 0
+              }' "$f"
+          done | sort)
+          listed=$(printf '%s\n' $PROVED $UNPROVED | sort)
+          test -n "$found"
+          diff -u <(printf '%s\n' "$listed") <(printf '%s\n' "$found")
+          test -z "$(printf '%s\n' "$listed" | uniq -d)"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - name: Install Kani ${{ env.KANI_VERSION }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Kani, one proved harness at a time
+        shell: bash
+        run: |
+          failed=()
+          for h in $PROVED; do
+            echo "::group::$h"
+            if ! cargo kani $KANI_FLAGS --harness "$h" --exact; then
+              failed+=("$h")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "::error::Kani harnesses failed: ${failed[*]}"
+            exit 1
+          fi
+      - name: Exhaustive checks (cargo test)
+        run: cargo test

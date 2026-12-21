@@ -406,6 +406,60 @@ async fn every_commit_naming_content_erased_by_a_batch_loses_exact_replay_to_era
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_commit_losing_only_state_rows_of_an_erased_item_reports_erased() {
+    let db = db(LEGAL).await;
+    let o = db
+        .ok(&B::new()
+            .node("/s/1", "statute_section", json!({}))
+            .vp("secret", "/s/1", "Confidential rule on wages.", json!({}))
+            .node("/s/2", "statute_section", json!({}))
+            .vp("keep", "/s/2", "Public rule on wages.", json!({})))
+        .await;
+    let secret = vid(&o, "secret");
+    let created = db.head().await;
+    db.ok(&B::new().correct(
+        "version",
+        secret.get(),
+        json!({"valid_from": "2001-01-01"}),
+        "Moved at the request of the author",
+    ))
+    .await;
+    let corrected = db.head().await;
+    let state_only: Vec<SegmentEntry> = corrected
+        .segments
+        .iter()
+        .filter(|s| created.segment(s.id).is_none())
+        .cloned()
+        .collect();
+    assert_eq!(state_only.len(), 1);
+    assert!(state_only[0]
+        .ids
+        .version
+        .is_none_or(|[a, b]| secret.get() < a || b < secret.get()));
+    db.c.commit_erase(
+        &[(TargetType::Version, secret.get())],
+        "court order",
+        false,
+        &alice(),
+    )
+    .await
+    .unwrap();
+
+    let r = run_erasure_pipeline(&db.c, true).await.unwrap();
+    assert_eq!(r.compactions.len(), 2);
+    assert_eq!(r.compactions[1].removed, vec![state_only[0].id]);
+    let between = r.compactions[0].tx;
+    let m = db.store.read_manifest_arc(between).await.unwrap().0;
+    assert!(m.segment(state_only[0].id).is_some());
+    for f in files(&state_only) {
+        assert!(!exists(&db, &f).await, "{f} still holds the erased note");
+    }
+    let e = check_exact_replay(&db.store, between).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::ReplayUnavailable);
+    assert_eq!(e.details()[0].rule.as_deref(), Some("erased"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn erasure_overrides_pins_and_retention() {
     let db = db(LEGAL).await;
     let o = db

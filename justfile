@@ -46,6 +46,7 @@ s3-live:
     : "${NORMADB_S3_BUCKET:?set NORMADB_S3_BUCKET to an existing bucket}"
     cargo test --locked -p normadb-store --test s3_compat
     cargo test --locked -p normadb-maint --test chaos
+    cargo test --locked -p normadb-conformance --test requests -- --nocapture
 
 [doc("Regenerate JSON Schemas from the normadb-protocol types and diff them against schemas/")]
 schemas-check:
