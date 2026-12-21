@@ -18,6 +18,7 @@ executable source of truth for determinism and replay guarantees
 | Cross-SDK HTTP contract | [HTTP contract fixture](http-contract/README.md), `http-contract/fixtures.json`, SDK contract tests |
 | Gate checks | `tests/gates.rs` |
 | Request-count gate | `tests/requests.rs` |
+| Broad URI prefix edge scans | `tests/broad_prefix.rs` |
 
 The oracle computes eligibility, supersession and closure by brute force
 from canonical tables. It lives in its own `normadb-oracle` crate

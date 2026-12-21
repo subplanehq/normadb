@@ -134,11 +134,18 @@ over an interval).
   prefix, which matches every node one of whose URIs (canonical or alias;
   an erased node's tombstone URI) starts with it, byte for byte. Every
   form follows redirects: it names the survivors of the nodes it matches
-  and every node redirected to them. A prefix is read from the sorted URI
-  index of each segment, only the pages holding the prefix's range, and
-  the edges then from the matched nodes' adjacency lists, so its cost
-  grows with the nodes under the prefix and their edges, not with the
-  database.
+  and every node redirected to them. A prefix whose range fills at most
+  two URI index pages (summed over the segments, about 4,096 URIs) is
+  read from the sorted URI index of each segment, only the pages holding
+  the range, and the edges then from the matched nodes' adjacency lists,
+  so its cost grows with the nodes under the prefix and their edges, not
+  with the database. A broader prefix is never expanded: the scan walks
+  the edges in ID order and tests each edge end against the prefix
+  (through its redirect class's URIs and aliases), so a page examines at
+  most 4,096 edges. A page that reaches that bound before it fills ends
+  early, possibly empty, with a cursor at the last edge examined; the
+  answer is the same as an expanded prefix's, in the same order, and
+  `count` still examines every edge.
   A traverse cursor records only how many entries the caller was already
   shown, so hidden entries never move a page boundary or show in the
   cursor. It is bound to the traversal and to the read context (commit,

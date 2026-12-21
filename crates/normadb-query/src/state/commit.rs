@@ -21,6 +21,9 @@ use super::segment::{LoadedSegment, SegmentKey};
 
 pub(crate) type NodeAttrs = BTreeMap<String, String>;
 
+/// The URI aliases of each node, sorted.
+pub(crate) type NodeAliases = BTreeMap<NodeId, Vec<String>>;
+
 /// One adopted commit, ready to serve reads.
 #[derive(Clone, Debug)]
 pub struct LoadedCommit {
@@ -50,6 +53,9 @@ pub struct LoadedCommit {
     /// Erased nodes (`true`: the whole node, `false`: its attributes),
     /// read from the `erasures` rows on first use.
     pub(super) erased_nodes: Arc<OnceCell<Arc<BTreeMap<NodeId, bool>>>>,
+    /// The URI aliases of each node, read from the `uri_aliases` rows on
+    /// first use.
+    pub(super) node_aliases: Arc<OnceCell<Arc<NodeAliases>>>,
     pub(super) store: Arc<DatabaseStore>,
     /// Carrier vectors per vector space, loaded on first use.
     pub(super) carrier_spaces: Arc<CarrierCells>,
@@ -165,6 +171,7 @@ impl LoadedCommit {
             mentions: Arc::new(OnceCell::new()),
             mention_catalog: Arc::new(OnceCell::new()),
             erased_nodes: Arc::new(OnceCell::new()),
+            node_aliases: Arc::new(OnceCell::new()),
             store,
             carrier_spaces,
             row_cache,
