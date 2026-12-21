@@ -257,6 +257,15 @@ impl BitmapsSidecar {
         self.dir.get(key.as_bytes())
     }
 
+    /// The bitmap of a key, decoded once and memoized; `None` when absent.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the stored bitmap does not deserialize.
+    pub fn decoded(&self, key: &str) -> Result<Option<&RoaringBitmap>> {
+        self.dir.decoded(key.as_bytes())
+    }
+
     /// The bitmap of a key, or the empty bitmap.
     ///
     /// # Errors

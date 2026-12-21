@@ -248,6 +248,13 @@ fn bitmap_directory_round_trip() {
     assert_eq!(a.iter().collect::<Vec<_>>(), vec![1, 70_000]);
     assert!(d.get(b"c").unwrap().is_none());
     assert!(d.get(b"").unwrap().is_none());
+    for key in [&b"a"[..], b"ab", b"b", b"c", b""] {
+        let first = d.decoded(key).unwrap().cloned();
+        assert_eq!(first, d.get(key).unwrap());
+        assert_eq!(d.clone().decoded(key).unwrap().cloned(), first);
+    }
+    let cached = d.decoded(b"a").unwrap().unwrap();
+    assert!(std::ptr::eq(cached, d.decoded(b"a").unwrap().unwrap()));
 }
 
 #[test]
