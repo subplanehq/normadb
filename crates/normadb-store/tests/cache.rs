@@ -962,7 +962,19 @@ async fn hot_files_become_resident_and_serve_zero_copy_slices() {
     let data = pattern(3 * BLK + 5, 31);
     let f = put(&client, "seg/hot.bin", &data).await;
     let across = r(BLK - 9, BLK + 9);
-    for _ in 1..RESIDENT_AFTER_READS {
+    for _ in 0..2 * RESIDENT_AFTER_READS {
+        cache.read_range(&client, &f, across.clone()).await.unwrap();
+    }
+    assert_eq!(
+        cache.metrics().resident_files,
+        0,
+        "a file read only in part is never fetched whole"
+    );
+    cache
+        .read_range(&client, &f, r(0, data.len()))
+        .await
+        .unwrap();
+    for _ in 2..RESIDENT_AFTER_READS {
         cache.read_range(&client, &f, across.clone()).await.unwrap();
     }
     assert_eq!(cache.metrics().resident_files, 0);
@@ -999,10 +1011,7 @@ async fn resident_tier_stays_within_its_budget() {
     let big = put(&client, "seg/big.bin", &pattern(size + 1, 9)).await;
     for f in files.iter().chain([&big]) {
         for _ in 0..RESIDENT_AFTER_READS {
-            cache
-                .read_range(&client, f, r(BLK - 1, BLK + 1))
-                .await
-                .unwrap();
+            cache.read_range(&client, f, 0..f.size).await.unwrap();
         }
     }
     let m = cache.metrics();

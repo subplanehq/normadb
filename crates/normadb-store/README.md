@@ -51,7 +51,8 @@ backend offers the conditional-write semantics the manifest log needs.
   digest instead of wiping them. A RAM tier above it (`ram_blocks`) holds
   blocks verified once, on promotion from disk, so hits hash nothing. A
   resident tier (`resident_bytes`) holds hot whole files contiguously, so
-  ranges crossing blocks are zero-copy slices.
+  ranges crossing blocks are zero-copy slices. It promotes only files
+  whose every block is already cached, so it never fetches.
 - `MultipartConfig`: multipart upload of large segment files.
 - Feature `s3-mock`: `s3_mock::MockS3Server`, an in-process S3 server for
   other crates' tests.

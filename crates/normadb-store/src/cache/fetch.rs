@@ -208,7 +208,7 @@ impl TwoTierCache {
         fill: bool,
     ) -> Result<Bytes> {
         if self.is_hot(file) {
-            self.promote(client, file).await;
+            self.promote(file).await;
         }
         if let Some(b) = self.lookup_range_async(file, &range).await? {
             return Ok(b);
@@ -238,12 +238,16 @@ impl TwoTierCache {
         !self.pinned.read().contains_key(&key) && self.resident.lock().note_read(&key, file.size)
     }
 
-    /// Makes a hot file resident: read whole through the verified paths
-    /// ([`Self::read_file`]) and held under the resident budget. A failed
-    /// promotion costs only latency; the range read goes on without it.
-    async fn promote(&self, client: &ObjectStoreClient, file: &FileRef) {
-        match Box::pin(self.read_file(client, file)).await {
-            Ok(bytes) => self.resident.lock().admit(FileKey::of(file), bytes),
+    /// Makes a hot file resident when every block of it is cached: its
+    /// verified blocks are joined once and held under the resident budget.
+    /// Promotion never fetches, so a file read only in part (a lazily
+    /// searched sidecar) stays served block by block from the RAM tier and
+    /// the ring. A failed promotion costs only latency; the range read goes
+    /// on without it.
+    async fn promote(&self, file: &FileRef) {
+        match self.lookup_range_async(file, &(0..file.size)).await {
+            Ok(Some(bytes)) => self.resident.lock().admit(FileKey::of(file), bytes),
+            Ok(None) => {}
             Err(e) => {
                 tracing::debug!(error = %e, path = %file.path, "cannot make a hot file resident");
             }
