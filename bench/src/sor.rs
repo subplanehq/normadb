@@ -123,7 +123,12 @@ impl WalRig {
         writer: Identity,
         reader: Identity,
     ) -> Self {
-        let hook: Arc<dyn WalFlushHook> = Arc::new(WalFlusher::new(&committer, None, "bench"));
+        let hook: Arc<dyn WalFlushHook> = Arc::new(WalFlusher::new(
+            &committer,
+            None,
+            "bench",
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
         let group = Arc::new(GroupCommitter::with_config(
             Arc::clone(&committer),
             GroupConfig::default(),

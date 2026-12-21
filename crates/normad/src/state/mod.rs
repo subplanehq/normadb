@@ -85,6 +85,7 @@ pub struct AppState {
     pub(crate) create_lock: tokio::sync::Mutex<()>,
     db_root: Option<DbRoot>,
     dirty: Arc<DirtyQueue>,
+    maintenance: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -118,6 +119,9 @@ impl AppState {
             Arc::new(Metrics::new().with_db_label_mode(config.effective_metrics_db_label_mode()));
         let db_root = config.db_root.clone().map(DbRoot::new);
         let permits = Arc::new(WritePermits::new(config.fence_timing()));
+        let maintenance = Arc::new(tokio::sync::Semaphore::new(
+            config.effective_maintenance_concurrency(),
+        ));
         Self {
             roles: config.role_set(),
             config,
@@ -131,6 +135,7 @@ impl AppState {
             create_lock: tokio::sync::Mutex::new(()),
             db_root,
             dirty: Arc::new(DirtyQueue::default()),
+            maintenance,
         }
     }
 
@@ -138,6 +143,13 @@ impl AppState {
     #[must_use]
     pub fn dirty_queue(&self) -> &Arc<DirtyQueue> {
         &self.dirty
+    }
+
+    /// The process's background maintenance permits
+    /// (`maintenance_concurrency`): every background run holds one.
+    #[must_use]
+    pub fn maintenance_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.maintenance
     }
 
     /// Queues database `name` for background maintenance.
@@ -392,7 +404,8 @@ impl AppState {
     ) -> Result<DbHandle, NormaError> {
         let mut h = DbHandle::new(name, storage, store, self.writer_id().to_owned())
             .with_metrics(Arc::clone(&self.metrics))
-            .with_dirty_queue(Arc::clone(&self.dirty));
+            .with_dirty_queue(Arc::clone(&self.dirty))
+            .with_maintenance_permits(Arc::clone(&self.maintenance));
         if let Some(n) = max_cached_commits.or(self.config.default_max_cached_commits) {
             h = h.with_max_cached_commits(n);
         }

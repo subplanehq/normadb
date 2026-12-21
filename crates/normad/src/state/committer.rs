@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
-use normadb_maint::{LeaseGuard, LeaseManager};
+use normadb_maint::{LeaseGuard, LeaseManager, WalFlushTrigger};
 use normadb_store::{is_write_refused, Manifest};
 use normadb_types::{ErrorCode, Sha256, TimestampUs, Tx};
 use normadb_write::build::{CompactSnapshot, SnapshotView};
@@ -119,7 +119,8 @@ impl DbHandle {
 
     /// Stops an evicted committer and its group committer: the group
     /// committer drains first, then, when this process left unflushed
-    /// write-ahead log entries, the log is flushed once, best effort. Runs
+    /// write-ahead log entries, the log is flushed once, best effort, on
+    /// one of the handle's maintenance permits. Runs
     /// in the background on the current runtime (without one, both are
     /// dropped at once and the entries wait for the next committer).
     fn stop_committer(&self, committer: Arc<Committer>, group: Option<Arc<GroupCommitter>>) {
@@ -134,12 +135,22 @@ impl DbHandle {
         let name = self.name.clone();
         let label = self.metrics_db_label().to_owned();
         let metrics = self.metrics.clone();
+        let permits = Arc::clone(&self.maintenance);
         rt.spawn(async move {
             if let Some(g) = group.and_then(|g| Arc::try_unwrap(g).ok()) {
                 g.shutdown().await;
             }
             if flush {
-                match flush_wal(&committer, metrics.as_deref(), &label).await {
+                let turn = permits.acquire_owned().await;
+                let flushed = flush_wal(
+                    &committer,
+                    WalFlushTrigger::Force,
+                    metrics.as_deref(),
+                    &label,
+                )
+                .await;
+                drop(turn);
+                match flushed {
                     Ok(n) => {
                         tracing::debug!(db = %name, flushes = n,
                             "flushed the write-ahead log of a stopped committer");
@@ -255,6 +266,7 @@ impl DbHandle {
             &c,
             self.metrics.clone(),
             self.metrics_db_label(),
+            Arc::clone(&self.maintenance),
         ));
         c.install_flush_hook(hook);
         *held_across_startup_guard = CommitterSlot::Running(Arc::clone(&c));
@@ -291,6 +303,7 @@ impl DbHandle {
                         &c,
                         self.metrics.clone(),
                         self.metrics_db_label(),
+                        Arc::clone(&self.maintenance),
                     ));
                     let g = Arc::new(GroupCommitter::with_config(
                         c,
