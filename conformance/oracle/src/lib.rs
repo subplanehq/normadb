@@ -9,7 +9,9 @@
 //! resolution under `(T, D, A)`), §5.6 (supersession), §5.7 (void
 //! versions), §8 (labels and ACL sets), §9.2 (redirects), §11 (erasure,
 //! including the URI and attributes of erased nodes) and spec 03 §10
-//! (withdrawal). It shares no code with the query engine, the
+//! (withdrawal), and phrase matching (`query.phrase`) from the canonical
+//! text with the pack's analyzers ([`phrase_passages`]). It shares no code
+//! with the query engine, the
 //! builder's snapshot or the committer; it is the definition of G-TIME and
 //! G-ACL that the indexed, overlay and reconstructed read paths are checked
 //! against.
@@ -29,6 +31,9 @@
 mod acl;
 mod cutoff;
 mod identity;
+mod phrase;
+
+pub use phrase::{phrase_passages, PhraseMatches};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,8 +41,8 @@ use cutoff::passes_cutoff;
 
 use normadb_canonical::{
     batches_to_rows, decode_wal_parquet, AclSetRow, CanonicalFormat, CanonicalRow, EdgeRow,
-    EdgeStateRow, ErasureRow, NodeRow, NodeStateRow, ParquetFormat, UriAliasRow, VersionRow,
-    VersionStateRow, WithdrawalRow,
+    EdgeStateRow, ErasureRow, NodeRow, NodeStateRow, ParquetFormat, PassageRow, TextBlockRow,
+    UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, FileRef, Manifest, SegmentEntry, WalEntry};
@@ -61,6 +66,10 @@ pub struct SegmentTables {
     pub node_state: Vec<NodeStateRow>,
     /// `versions`.
     pub versions: Vec<VersionRow>,
+    /// `text_blocks`.
+    pub text_blocks: Vec<TextBlockRow>,
+    /// `passages`.
+    pub passages: Vec<PassageRow>,
     /// `version_state`.
     pub version_state: Vec<VersionStateRow>,
     /// `edges`.
@@ -105,6 +114,8 @@ pub async fn load_segment(store: &DatabaseStore, seg: &SegmentEntry) -> Result<S
                 | "uri_aliases"
                 | "node_state"
                 | "versions"
+                | "text_blocks"
+                | "passages"
                 | "version_state"
                 | "edges"
                 | "edge_state"
@@ -123,6 +134,8 @@ pub async fn load_segment(store: &DatabaseStore, seg: &SegmentEntry) -> Result<S
             "uri_aliases" => t.uri_aliases = decode(&bytes)?,
             "node_state" => t.node_state = decode(&bytes)?,
             "versions" => t.versions = decode(&bytes)?,
+            "text_blocks" => t.text_blocks = decode(&bytes)?,
+            "passages" => t.passages = decode(&bytes)?,
             "version_state" => t.version_state = decode(&bytes)?,
             "edges" => t.edges = decode(&bytes)?,
             "edge_state" => t.edge_state = decode(&bytes)?,
@@ -161,6 +174,8 @@ pub async fn load_wal(store: &DatabaseStore, entry: &WalEntry) -> Result<Segment
         uri_aliases: w.uri_aliases,
         node_state: w.node_state,
         versions: w.versions,
+        text_blocks: w.text_blocks,
+        passages: w.passages,
         version_state: w.version_state,
         edges: w.edges,
         edge_state: w.edge_state,
