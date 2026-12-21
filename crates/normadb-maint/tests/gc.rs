@@ -29,7 +29,9 @@ use normadb_store::{
     is_missing_object, layout, DatabaseStore, FileRef, Manifest, MultipartConfig,
     ObjectStoreClient, ReaderLease, SegmentEntry,
 };
-use normadb_types::{DbSettings, ErrorCode, StateHistoryPolicy, TargetType, TimestampUs, Tx};
+use normadb_types::{
+    CommitKind, DbSettings, ErrorCode, StateHistoryPolicy, TargetType, TimestampUs, Tx,
+};
 use normadb_write::build::segment::{load_segment_data, LoadScope};
 use normadb_write::commit::{create_database, Committer};
 use object_store::memory::InMemory;
@@ -365,6 +367,42 @@ async fn sweep_rechecks_liveness_and_resumes_after_a_crash() {
     assert!(fresh.plan.files.iter().all(|f| !obsolete.contains(f)));
     gc_sweep(&db.store, far, true).await.unwrap();
     assert!(verify(&db.store, &VerifyCheck::ALL).await.unwrap().passed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_commit_naming_content_erased_by_a_batch_loses_exact_replay_to_erasure() {
+    let db = db(LEGAL).await;
+    let o = db
+        .ok(&B::new()
+            .node("/s/1", "statute_section", json!({}))
+            .vp("secret", "/s/1", "Confidential rule on wages.", json!({}))
+            .node("/s/2", "statute_section", json!({}))
+            .vp("keep", "/s/2", "Public rule on wages.", json!({})))
+        .await;
+    let before = db.head().await;
+    let erasing = db
+        .ok(&B::new()
+            .node("/s/3", "statute_section", json!({}))
+            .vp("later", "/s/3", "Another rule on wages.", json!({}))
+            .erase("version", vid(&o, "secret").get(), false))
+        .await;
+    let erased = db.head().await;
+    assert_eq!(erased.tx, erasing.tx);
+    assert_ne!(erased.kind, CommitKind::Erase);
+    let r = run_erasure_pipeline(&db.c, true).await.unwrap();
+    assert_eq!(r.compactions.len(), 1);
+    for t in [before.tx, erased.tx] {
+        let e = check_exact_replay(&db.store, t).await.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::ReplayUnavailable, "commit {t}");
+        assert_eq!(
+            e.details()[0].rule.as_deref(),
+            Some("erased"),
+            "commit {t}: {e}"
+        );
+    }
+    check_exact_replay(&db.store, db.head().await.tx)
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

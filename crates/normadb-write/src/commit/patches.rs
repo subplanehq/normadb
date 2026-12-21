@@ -551,9 +551,10 @@ fn wal_candidates(
 /// * Every own version whose current shadows or visibility differ from the
 ///   standalone build of the entry ([`WalBuildContext`]) gets a
 ///   self-override keyed by `wal_id`.
-/// * Every edge indexed by an older segment or WAL entry at a state the rows
-///   supersede, and every erased or withdrawn edge, is tombstoned in each
-///   segment that indexes it.
+/// * Every edge with a state row in an older segment or WAL entry at a
+///   state the rows supersede, and every erased or withdrawn edge, is
+///   tombstoned in each segment holding a state row of it; a segment that
+///   holds one but does not index the edge ignores the tombstone.
 ///
 /// No `rows` sidecar is read: overrides are keyed by permanent IDs.
 ///

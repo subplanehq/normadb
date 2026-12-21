@@ -259,3 +259,38 @@ async fn state_history_prunes_old_superseded_rows_only() {
     assert_same(&before, &read_fingerprint(&fresh_engine(&db), &uris).await);
     assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logged_state_change_after_compaction_tombstones_only_the_segments_indexing_its_edge() {
+    use normadb_write::commit::GroupOp;
+    let db = db(LEGAL).await;
+    let o = db
+        .ok(&B::new()
+            .node("/s/0", "statute_section", json!({"issuer": "agency"}))
+            .node("/s/1", "statute_section", json!({"issuer": "agency"}))
+            .vp("a", "/s/0", "Rule zero on wages.", json!({}))
+            .vp("b", "/s/1", "Rule one on hours.", json!({}))
+            .edge("c", "cites", "/s/0", "/s/1", json!({})))
+        .await;
+    let e = eid(&o, "c").get();
+    let logged = |b: B| db.c.commit_wal_batch(GroupOp::new(b.0, alice()));
+    logged(B::new().change("edge", e, json!({"tier": "reviewed"})))
+        .await
+        .unwrap();
+    let plan = compact_all(&db.head().await).unwrap();
+    execute_compaction(&db.c, &plan).await.unwrap();
+    let head = db.head().await;
+    assert!(head.wal.is_empty());
+    assert!(head.segments.len() >= 2, "{:?}", head.segments);
+    logged(B::new().change("edge", e, json!({"tier": "machine"})))
+        .await
+        .unwrap();
+    let r = fresh_engine(&db)
+        .lookup(
+            &reader(&[]),
+            &serde_json::from_value(json!({"uris": ["/s/0"]})).unwrap(),
+        )
+        .await;
+    assert!(r.is_ok(), "{r:?}");
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}

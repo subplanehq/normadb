@@ -616,6 +616,46 @@ async fn edge_uri_prefixes_match_aliases_and_follow_redirects() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn edge_uri_prefixes_match_an_alias_logged_for_an_older_node() {
+    use normadb_write::commit::GroupOp;
+    let db = db(LEGAL).await;
+    let node = |uri: &str, aliases: &[&str]| json!({"uri": uri, "kind": "statute_section", "scope": "us/ny", "attrs": {}, "aliases": aliases});
+    let (a, o) = ("/pfx/a", "/other/o");
+    let out = db
+        .ok(&B::new()
+            .node_raw(node(a, &[]))
+            .node_raw(node(o, &["/alias/doc/o"]))
+            .vp("v1", a, "Section a.", json!({}))
+            .vp("v2", o, "Section other.", json!({}))
+            .edge("x", "special_rule_of", a, o, json!({})))
+        .await;
+    for i in 0..3 {
+        let (before, after) = (format!("/alias/a/{i}"), format!("/z/{i}"));
+        db.ok(&B::new()
+            .node_raw(node(&before, &[]))
+            .node_raw(node(&after, &[]))
+            .vp("b", &before, "Section before.", json!({}))
+            .vp("a", &after, "Section after.", json!({})))
+            .await;
+    }
+    db.c.commit_wal_batch(GroupOp::new(
+        B::new().node_raw(node(o, &["/alias/late/o"])).0,
+        alice(),
+    ))
+    .await
+    .unwrap();
+    let public = reader(&[]);
+    let body = json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY,
+                      "filter": {"dst_uri_prefix": "/alias/late/"}});
+    let want = [eid(&out, "x").get()];
+    for engine in [&db.engine, &db.ranged] {
+        check(engine, &public, &body, &want).await;
+    }
+    let cold = QueryEngine::new(std::sync::Arc::clone(&db.store));
+    check(&cold, &public, &body, &want).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn edge_scans_follow_state_changes() {
     let f = fixture().await;
     let public = reader(&[]);

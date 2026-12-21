@@ -68,6 +68,9 @@ use normadb_write::commit::estimate_ids;
 use proptest::prelude::*;
 use serde_json::{json, Value};
 
+#[path = "oracle/simulation.rs"]
+mod simulation;
+
 const PACK: &str = include_str!("../vectors/oracle.pack.toml");
 const DAYS: [&str; 8] = [
     "1990-01-01",
@@ -517,15 +520,9 @@ struct Built {
     committed: usize,
 }
 
-/// Builds the random database of `seed`.
-async fn random_db(seed: u64) -> Built {
-    let mut r = Mix(seed);
-    let mut db = empty_db_with_pack(GoldenKind::Legal, PACK, false)
-        .await
-        .unwrap();
-    let mut m = Model::default();
-    let (mut attempted, mut committed) = (0, 0);
-
+/// The first batch of a random database: its nodes, their first
+/// versions and edges between them.
+fn base_batch(r: &mut Mix, m: &mut Model, db: &mut GoldenDb) -> GoldenBatch {
     let mut b = db.batch().scope("o");
     for i in 0..(10 + r.below(5)) {
         let uri = format!("/doc/{i}");
@@ -535,7 +532,7 @@ async fn random_db(seed: u64) -> Built {
         }
         m.docs.push(uri.clone());
         for _ in 0..(1 + r.below(3)) {
-            b = add_version(&mut r, &mut m, b, &uri);
+            b = add_version(r, m, b, &uri);
         }
     }
     for i in 0..3 {
@@ -543,7 +540,7 @@ async fn random_db(seed: u64) -> Built {
         b = b.node(&uri, "memo", json!({}));
         m.memos.push(uri.clone());
         for _ in 0..(1 + r.below(3)) {
-            b = add_version(&mut r, &mut m, b, &uri);
+            b = add_version(r, m, b, &uri);
         }
     }
     for i in 0..3 {
@@ -557,8 +554,20 @@ async fn random_db(seed: u64) -> Built {
         m.others.push((uri, "box"));
     }
     for _ in 0..(12 + r.below(10)) {
-        b = add_edge(&mut r, &mut m, b);
+        b = add_edge(r, m, b);
     }
+    b
+}
+
+/// Builds the random database of `seed`.
+async fn random_db(seed: u64) -> Built {
+    let mut r = Mix(seed);
+    let mut db = empty_db_with_pack(GoldenKind::Legal, PACK, false)
+        .await
+        .unwrap();
+    let mut m = Model::default();
+    let (mut attempted, mut committed) = (0, 0);
+    let b = base_batch(&mut r, &mut m, &mut db);
     db.commit(b).await.expect("base batch");
 
     let mut last: Option<(BatchId, Vec<String>)> = None;

@@ -65,7 +65,7 @@ mod tests;
 pub use client::{ObjectMeta, ObjectStoreClient};
 pub use config::S3Config;
 #[cfg(feature = "request-counts")]
-pub use counting::{ListHold, RequestCounts, RequestTally};
+pub use counting::{Fault, FaultHook, ListHold, RequestCounts, RequestKind, RequestTally};
 pub use object_store::aws::S3ConditionalPut;
 pub use object_store::{BackoffConfig, RetryConfig};
 pub(crate) use permit::within;
