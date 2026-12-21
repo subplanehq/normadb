@@ -458,6 +458,20 @@ fn check_take(reader: &CachedByteRangeReader, rows: &[TextBlockRow]) {
     assert_eq!(got, vec![rows[5].clone(), rows[0].clone(), rows[5].clone()]);
     let all: Vec<TextBlockRow> = batches_to_rows(&fmt.scan(reader, None, None).unwrap()).unwrap();
     assert_eq!(all, rows);
+    let metadata = ParquetFormat::load_metadata(reader).unwrap();
+    let projected = metadata.columns(&["text", "byte_offset"]);
+    assert_eq!(projected, vec![2, 3]);
+    let same = fmt
+        .take_with_metadata(reader, &metadata, &[5, 0, 5], Some(&[0, 1, 2, 3]))
+        .unwrap();
+    assert_eq!(same, batches);
+    let ranges = [10..20, 0..4, 10..20, 7..7];
+    let each: Vec<_> = ranges
+        .iter()
+        .map(|r| reader.read_range(r.clone()).unwrap())
+        .collect();
+    assert_eq!(reader.read_ranges(&ranges).unwrap(), each);
+    assert!(reader.read_ranges(&[0..reader.len() + 1]).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
