@@ -20,6 +20,8 @@
 //!   byte budget shared across databases;
 //! * [`reader`]: [`CachedByteRangeReader`], a synchronous verified
 //!   `ByteRangeReader` for `normadb-canonical`;
+//! * `ObjectStoreClient::counted` (feature `request-counts`): backend
+//!   requests by kind and downloaded bytes, for request-count gates;
 //! * `s3_mock` (feature `s3-mock`): an in-process S3-compatible HTTP server
 //!   for tests.
 //!
@@ -45,6 +47,8 @@ pub use backend::{
     S3Config, WritePermit, WritePermits, FENCE_PERMIT, FENCE_SLACK, MISSING_OBJECT_RULE,
     STORE_REQUEST_TIMEOUT, WRITE_PERMIT_RULE,
 };
+#[cfg(feature = "request-counts")]
+pub use backend::{RequestCounts, RequestTally};
 pub use cache::{
     BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, RangeVerifier, TwoTierCache,
     Verification, BLOCK_SIZE, COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR,

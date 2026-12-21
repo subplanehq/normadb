@@ -33,6 +33,7 @@ chrono = { workspace = true, optional = true }
 
 [features]
 s3-mock = ["dep:axum", "dep:chrono"]
+request-counts = []
 
 [dev-dependencies]
 tempfile.workspace = true

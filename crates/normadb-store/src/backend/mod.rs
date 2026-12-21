@@ -52,6 +52,8 @@
 
 mod client;
 mod config;
+#[cfg(feature = "request-counts")]
+mod counting;
 mod permit;
 mod retry;
 mod uploads;
@@ -62,6 +64,8 @@ mod tests;
 
 pub use client::{ObjectMeta, ObjectStoreClient};
 pub use config::S3Config;
+#[cfg(feature = "request-counts")]
+pub use counting::{RequestCounts, RequestTally};
 pub use object_store::aws::S3ConditionalPut;
 pub use object_store::{BackoffConfig, RetryConfig};
 pub(crate) use permit::within;
