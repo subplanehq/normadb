@@ -18,12 +18,13 @@ use normadb_canonical::{
     batch_to_vector_rows, FormatRegistry, PassageRow, ScanPredicate, TableKind, VectorRow,
 };
 use normadb_pack::DomainPack;
-use normadb_types::{ErrorCode, NormaError, PassageOrd, Result, VersionId};
+use normadb_types::{NormaError, PassageOrd, Result, VersionId};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::commit::LoadedCommit;
 use super::segment::LoadedSegment;
+use crate::util::off_worker;
 
 /// Per-space carrier overlays of a commit, loaded on first use.
 pub(super) type CarrierCells = BTreeMap<String, OnceCell<Arc<CarrierSpace>>>;
@@ -252,20 +253,6 @@ async fn carrier_codes(
     .await
 }
 
-async fn off_worker<T: Send + 'static>(
-    what: &str,
-    f: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(r) => r,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(e) => Err(NormaError::new(
-            ErrorCode::Unavailable,
-            format!("{what} was cancelled: {e}"),
-        )),
-    }
-}
-
 async fn load_passage_pords(
     commit: &LoadedCommit,
     home: usize,
@@ -286,7 +273,7 @@ async fn load_passage_pords(
     }
     wanted.sort_unstable_by_key(|(pord, _)| *pord);
     let positions: Vec<u64> = wanted.iter().map(|(pord, _)| u64::from(*pord)).collect();
-    let rows: Vec<PassageRow> = commit.take_rows(home, "passages", &positions).await?;
+    let rows: Vec<Arc<PassageRow>> = commit.take_rows(home, "passages", &positions).await?;
     if rows.len() != wanted.len() {
         return Err(NormaError::corrupt(format!(
             "segment {}: asked for {} passages, read {}",

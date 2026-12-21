@@ -31,14 +31,14 @@ use crate::context::{
     utc_today, ReadContext,
 };
 use crate::query_validate::validate_query;
-use crate::state::LoadedCommit;
+use crate::state::{LoadedCommit, RowCache};
 use crate::types::{
     BudgetReport, EdgeDetails, EvidencePack, ExplainReport, LookupRequest, LookupResponse,
     PackEcho, QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel, ReplayRequest,
     ReplayResponse, ReplayToken, ResponseContext, TextRequest, TextResponse, TextSpanOut,
     TraverseEntry, TraverseRequest, TraverseResponse, DEFAULT_TRAVERSE_PAGE, MAX_TRAVERSE_PAGE,
 };
-use crate::util::{b64url, b64url_decode};
+use crate::util::{b64url, b64url_decode, off_worker};
 use crate::view::{EntryClass, Mode, View, Visibility};
 use crate::{stage1, stage2, stage3, stage4, stage5};
 
@@ -57,7 +57,7 @@ pub const DEFAULT_MAX_CACHED_COMMITS: usize = 4;
 
 /// A view opened for one request.
 pub(crate) struct Opened {
-    pub(crate) view: View,
+    pub(crate) view: Arc<View>,
     pub(crate) level: ReplayLevel,
 }
 
@@ -124,6 +124,7 @@ impl CommitCache {
 pub struct QueryEngine {
     store: Arc<DatabaseStore>,
     commits: Mutex<CommitCache>,
+    row_cache: Arc<RowCache>,
     max_cached_commits: usize,
     today: Option<Day>,
     /// The head state the last overlay was evaluated on, shared by every
@@ -162,6 +163,7 @@ impl QueryEngine {
         Self {
             store,
             commits: Mutex::new(CommitCache::default()),
+            row_cache: Arc::new(RowCache::default()),
             max_cached_commits: DEFAULT_MAX_CACHED_COMMITS,
             today: None,
             overlay_base: Mutex::new(None),
@@ -302,7 +304,7 @@ impl QueryEngine {
         let m = Arc::clone(manifest);
         let handle = tokio::runtime::Handle::current();
         let base = Arc::new(
-            off_workers("overlay base load", move || {
+            off_worker("overlay base load", move || {
                 handle.block_on(async {
                     let advanced = match &kept {
                         Some(prev) => prev.advanced(&store, &m, sha).await?,
@@ -380,6 +382,7 @@ impl QueryEngine {
                 sha,
                 &prior_segments,
                 prior_pack,
+                Arc::clone(&self.row_cache),
             )
             .await?,
         );
@@ -588,7 +591,10 @@ impl QueryEngine {
         };
         let mut view = View::new(commit, ctx, mode);
         view.entry_limit = level == ReplayLevel::Reconstructed;
-        Ok(Opened { view, level })
+        Ok(Opened {
+            view: Arc::new(view),
+            level,
+        })
     }
 
     pub(crate) fn context(view: &View) -> ResponseContext {
@@ -653,9 +659,24 @@ impl QueryEngine {
             }
             Some(set)
         };
-        let s1 = Arc::new(stage1::run(view, &req.filter, nodes.as_ref())?);
+        let s1 = {
+            let (view, filter) = (Arc::clone(view), req.filter.clone());
+            Arc::new(
+                off_worker("stage 1", move || {
+                    stage1::run(&view, &filter, nodes.as_ref())
+                })
+                .await?,
+            )
+        };
         let fetched = stage2::prepare(view, &s1, &req.query, &req.retrieval).await?;
-        let s2 = stage2::run(view, &s1, &req.query, &req.retrieval, &fetched)?;
+        let s2 = {
+            let (view, s1) = (Arc::clone(view), Arc::clone(&s1));
+            let (query, retrieval) = (req.query.clone(), req.retrieval.clone());
+            off_worker("stage 2", move || {
+                stage2::run(&view, &s1, &query, &retrieval, &fetched)
+            })
+            .await?
+        };
         let mut cands = stage3::score(view, &s2).await?;
         cands.truncate(stage3::window_len(&req.retrieval, cands.len()));
         let mut memo: HashMap<NodeId, bool> = HashMap::new();
@@ -988,22 +1009,6 @@ impl QueryEngine {
     }
 }
 
-/// Runs `f` on a blocking thread, off the async workers. A panic in `f` is
-/// resumed here.
-async fn off_workers<T: Send + 'static>(
-    what: &'static str,
-    f: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(r) => r,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(e) => Err(NormaError::new(
-            ErrorCode::Unavailable,
-            format!("{what} was cancelled: {e}"),
-        )),
-    }
-}
-
 /// [`normadb_write::commit::evaluate_overlay_on`] on owned inputs, driven on a
 /// blocking thread. Its future is not `Send` for every lifetime of its
 /// borrowed arguments (a rustc limitation with higher-ranked lifetimes), so
@@ -1016,7 +1021,7 @@ async fn evaluate_overlay_sendable(
     req: CommitRequest,
 ) -> Result<EvaluatedOverlay> {
     let handle = tokio::runtime::Handle::current();
-    off_workers("overlay evaluation", move || {
+    off_worker("overlay evaluation", move || {
         handle.block_on(normadb_write::commit::evaluate_overlay_on(
             &store, &base, &req,
         ))

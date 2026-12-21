@@ -11,7 +11,12 @@ mandatory closure and evidence packing, over a pinned manifest.
   and row filters (including endpoint URI lists) in `scan_items/filter.rs`.
 - `ReadContext`: the pinned `(tx, as_of, assertion_cutoff, acl_labels,
   lifecycle)`.
-- `LoadedCommit`: a manifest loaded with its sidecars.
+- `LoadedCommit`: a manifest loaded with its sidecars. Point reads of
+  canonical rows (`take_rows`) parse each segment table's Parquet footer
+  once, decode on the blocking pool, and share a `RowCache` across the
+  engine's commits: at most `ROW_CACHE_BYTES` (64 MiB) of decoded rows,
+  keyed by canonical file SHA-256 and row position, least recently used
+  out first. It holds raw rows; ACL and state filtering run on every read.
 - `result_sha256`, `encode_token`, `decode_token`: result hashing and replay
   tokens.
 - `projection.rs`: opt-in metadata (`attrs`, `facets`, `created_by`,

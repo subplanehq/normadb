@@ -40,6 +40,7 @@ pub(crate) struct HeavySidecars {
     pub(super) lexical: BTreeMap<String, OnceCell<LazyLexicalSidecar>>,
     pub(super) edge_heads: OnceCell<Box<[EdgeHead]>>,
     pub(super) mentions: OnceCell<SegmentMentions>,
+    footers: parking_lot::Mutex<BTreeMap<String, Arc<OnceCell<ParquetFileMetadata>>>>,
 }
 
 impl HeavySidecars {
@@ -49,6 +50,7 @@ impl HeavySidecars {
             graph_in: OnceCell::new(),
             edge_heads: OnceCell::new(),
             mentions: OnceCell::new(),
+            footers: parking_lot::Mutex::default(),
             vectors: pack
                 .definition()
                 .vector_space
@@ -87,6 +89,20 @@ impl HeavySidecars {
             let _ = cell.set(LazyLexicalSidecar::open(get(&format!("lexical.{field}"))?)?);
         }
         Ok(heavy)
+    }
+
+    /// The parsed footer and page index of the segment's canonical `table`,
+    /// loaded on first use and then shared by every commit that keeps the
+    /// segment: at most one per canonical table, freed with the segment.
+    pub(super) fn footer(&self, table: &str) -> Arc<OnceCell<ParquetFileMetadata>> {
+        let mut footers = self.footers.lock();
+        if let Some(cell) = footers.get(table) {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(OnceCell::new());
+        footers.insert(table.to_owned(), Arc::clone(&cell));
+        drop(footers);
+        cell
     }
 
     fn loaded(&self) -> usize {
@@ -130,7 +146,6 @@ pub(super) struct CachedNodeGroup {
 
 #[derive(Debug, Default)]
 pub(super) struct StoredNodeTable {
-    pub(super) footer: OnceCell<ParquetFileMetadata>,
     recent_groups: parking_lot::Mutex<VecDeque<(usize, CachedNodeGroup)>>,
 }
 

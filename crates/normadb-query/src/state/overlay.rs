@@ -30,8 +30,8 @@ impl LoadedCommit {
             let plan = s.rows.canonical_edge_pages([eid]);
             let pages = self.eck_pages(i, &plan, &limit).await?;
             if let Some(row) = s.rows.find_canonical_edge_row(eid, &pages)? {
-                let rows: Vec<EdgeRow> = self.take_rows(i, "edges", &[u64::from(row)]).await?;
-                return Ok(rows.into_iter().next());
+                let rows: Vec<Arc<EdgeRow>> = self.take_rows(i, "edges", &[u64::from(row)]).await?;
+                return Ok(rows.into_iter().next().map(Arc::unwrap_or_clone));
             }
         }
         Ok(None)
