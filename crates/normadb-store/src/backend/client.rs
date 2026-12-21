@@ -448,20 +448,6 @@ impl ObjectStoreClient {
             .await
     }
 
-    /// Like [`ObjectStoreClient::put_if_absent`], except that on a local
-    /// directory the new entry is visible but not yet durable when this
-    /// returns: [`ObjectStoreClient::sync_published`] makes it durable. The
-    /// staged bytes and every earlier pending directory are synced before it
-    /// is published. Elsewhere the object is durable on return.
-    ///
-    /// # Errors
-    ///
-    /// As [`ObjectStoreClient::put_if_absent`].
-    pub async fn put_if_absent_published(&self, rel_path: &str, bytes: Bytes) -> Result<bool> {
-        self.put_if_absent_with(rel_path, bytes, Durability::Published)
-            .await
-    }
-
     /// Like [`ObjectStoreClient::put_if_absent`] for a hint or derived
     /// object whose absence or damage on a local filesystem is tolerated by
     /// its readers. A local write skips file and directory fsyncs.

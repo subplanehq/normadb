@@ -14,7 +14,7 @@ use super::verify::task_err;
 
 impl ObjectStoreClient {
     /// Makes every object this process published on a local directory
-    /// durable (see [`ObjectStoreClient::put_if_absent_published`]), sharing
+    /// durable (see [`ObjectStoreClient::publish_staged`]), sharing
     /// the directory syncs with concurrent callers. A no-op elsewhere.
     ///
     /// # Errors

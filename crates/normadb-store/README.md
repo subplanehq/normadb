@@ -12,12 +12,14 @@ backend offers the conditional-write semantics the manifest log needs.
   `file://` writes are durable when they return: staged, `fsync`ed,
   `link()`ed (or renamed for overwrites), then the directory is `fsync`ed
   (the hidden `local_fs_with_probe` observes each step for crash tests
-  and can fail a sync). The one exception is
-  `DatabaseStore::publish_prepared_manifest`: the manifest is visible
-  when it returns and durable once `sync_published` returns, which the
-  committer awaits before it acknowledges the commit. Every pending
-  directory, the previous manifest's included, is synced before a
-  manifest is linked, so the log never has a gap.
+  and can fail a sync). The one exception is the manifest:
+  `DatabaseStore::stage_manifest` writes and syncs it under a hidden name
+  while the files it names are still being written, and
+  `DatabaseStore::publish_manifest` links it. It is visible when that
+  returns and durable once `sync_published` returns, which the committer
+  awaits before it acknowledges the commit. Every pending directory, the
+  previous manifest's included, is synced before a manifest is linked, so
+  the log never has a gap.
   `list_staged` and `delete_staged` let GC remove the staged files a crash
   leaves behind.
 - `DatabaseStore`: one database's manifest log and files.
