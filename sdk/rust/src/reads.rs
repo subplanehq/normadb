@@ -9,9 +9,9 @@ use crate::transport::{Body, Call};
 use crate::validate::{check_lookup, check_query, check_traverse};
 use crate::view::ReadView;
 use normadb_protocol::{
-    BudgetConfig, ClosureRef, Direction, LookupRequest, LookupResponse, LookupResult, NodeId,
-    PatchField, QueryFilter, QueryInput, QueryRequest, QueryResult, RetrievalConfig, ScanBudget,
-    TraverseRequest, TraverseResponse, VersionProjection,
+    BudgetConfig, ClosureRef, Direction, EdgeProjection, LookupRequest, LookupResponse,
+    LookupResult, NodeId, PatchField, QueryFilter, QueryInput, QueryRequest, QueryResult,
+    RetrievalConfig, ScanBudget, TraverseRequest, TraverseResponse, VersionProjection,
 };
 
 /// A boxed, `Send` future, the [`IntoFuture`](std::future::IntoFuture)
@@ -33,9 +33,23 @@ macro_rules! into_future {
 }
 pub(crate) use into_future;
 
-/// Setters of the opt-in version metadata projection.
+/// Setters of the opt-in metadata projection: a [`VersionProjection`],
+/// or an [`EdgeProjection`] for `edges` (no `include_facets`).
 macro_rules! projection_setters {
     () => {
+        projection_setters!(@common VersionProjection);
+
+        /// Projects version facets into `version.details`.
+        #[must_use = "builder methods return the modified value; chain or assign it"]
+        pub fn include_facets(mut self, on: bool) -> Self {
+            self.req.projection.include_facets = on;
+            self
+        }
+    };
+    (edges) => {
+        projection_setters!(@common EdgeProjection);
+    };
+    (@common $projection:ty) => {
         /// Projects version attributes into `version.details` (edge rows
         /// carry `attrs` always; traverse entries get `attrs`).
         #[must_use = "builder methods return the modified value; chain or assign it"]
@@ -52,13 +66,6 @@ macro_rules! projection_setters {
             keys: impl IntoIterator<Item = S>,
         ) -> Self {
             self.req.projection.include_attrs = normadb_protocol::AttrSelection::keys(keys);
-            self
-        }
-
-        /// Projects version facets into `version.details`.
-        #[must_use = "builder methods return the modified value; chain or assign it"]
-        pub fn include_facets(mut self, on: bool) -> Self {
-            self.req.projection.include_facets = on;
             self
         }
 
@@ -106,7 +113,7 @@ macro_rules! projection_setters {
 
         /// Sets the whole projection.
         #[must_use = "builder methods return the modified value; chain or assign it"]
-        pub fn projection(mut self, projection: VersionProjection) -> Self {
+        pub fn projection(mut self, projection: $projection) -> Self {
             self.req.projection = projection;
             self
         }
@@ -443,7 +450,7 @@ impl<'a, M: ResponseMode> Traverse<'a, M> {
         self
     }
 
-    projection_setters!();
+    projection_setters!(edges);
 
     /// Adds each edge's `source` to its entry.
     pub fn include_source(mut self, on: bool) -> Self {

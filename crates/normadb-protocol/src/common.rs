@@ -137,7 +137,7 @@ pub enum Lifecycle {
     Retracted,
 }
 
-/// The kind of a reviewable or stateful item, or of an erasure target.
+/// The kind of a reviewable or stateful item.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -148,10 +148,35 @@ pub enum TargetType {
     Edge,
     /// A mention.
     Mention,
-    /// A node (erasure targets only).
+}
+
+/// The kind of an erasure target: a reviewable item, a node or a node's
+/// attributes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ErasureTargetType {
+    /// A version.
+    Version,
+    /// An edge.
+    Edge,
+    /// A mention.
+    Mention,
+    /// A node, with its versions, incident edges and resolved mentions.
     Node,
-    /// The attributes of a node (erasure targets only).
+    /// The attributes of a node.
     NodeAttrs,
+}
+
+impl From<TargetType> for ErasureTargetType {
+    #[inline]
+    fn from(t: TargetType) -> Self {
+        match t {
+            TargetType::Version => Self::Version,
+            TargetType::Edge => Self::Edge,
+            TargetType::Mention => Self::Mention,
+        }
+    }
 }
 
 /// A review outcome.
@@ -357,7 +382,7 @@ macro_rules! read_builders {
 /// Builder methods for the version metadata projection, on every read
 /// request that supports it.
 macro_rules! projection_builders {
-    ($t:ty) => {
+    (edges $t:ty) => {
         impl $t {
             /// Sets `include_attrs` to every key (`true`) or none.
             #[must_use = "builder methods return the modified value; chain or assign it"]
@@ -372,12 +397,6 @@ macro_rules! projection_builders {
                 keys: impl IntoIterator<Item = S>,
             ) -> Self {
                 self.projection.include_attrs = $crate::projection::AttrSelection::keys(keys);
-                self
-            }
-            /// Sets `include_facets`.
-            #[must_use = "builder methods return the modified value; chain or assign it"]
-            pub fn include_facets(mut self, on: bool) -> Self {
-                self.projection.include_facets = on;
                 self
             }
             /// Sets `include_reviews`.
@@ -408,6 +427,17 @@ macro_rules! projection_builders {
             #[must_use = "builder methods return the modified value; chain or assign it"]
             pub fn include_batch_id(mut self, on: bool) -> Self {
                 self.projection.include_batch_id = on;
+                self
+            }
+        }
+    };
+    ($t:ty) => {
+        projection_builders!(edges $t);
+        impl $t {
+            /// Sets `include_facets`.
+            #[must_use = "builder methods return the modified value; chain or assign it"]
+            pub fn include_facets(mut self, on: bool) -> Self {
+                self.projection.include_facets = on;
                 self
             }
         }

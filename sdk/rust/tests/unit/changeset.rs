@@ -1,8 +1,8 @@
 use normadb_client::{
     byte_len, char_span, chunk_paragraphs, chunk_paragraphs_with, chunk_text, find_span,
-    validate_span, ChangeSet, ErrorKind, InputEdge, InputMention, InputPassage, InputReview,
-    InputSpan, InputState, InputStateChange, InputVector, InputVersion, ItemRef, MutateRequest,
-    MutateVersion, PatchField, StatePatchSet, TargetId,
+    validate_span, ChangeSet, ErrorKind, InputEdge, InputEdgeState, InputMention, InputPassage,
+    InputReview, InputSpan, InputState, InputStateChange, InputVector, InputVersion, ItemRef,
+    MutateRequest, MutateVersion, PatchField, StatePatchSet, TargetId,
 };
 use serde_json::json;
 
@@ -202,7 +202,8 @@ fn void_version_rules_k15() {
 #[test]
 fn edge_rules_k14_and_days() {
     let mut cs = ChangeSet::new("alice");
-    let e = |st: InputState| InputEdge::new("invalidates", "/j", "/s", src(), st);
+    let e = |st: InputEdgeState| InputEdge::new("invalidates", "/j", "/s", src(), st);
+    let tier = || InputEdgeState::tier("machine");
     let err = cs
         .edge(e(tier()
             .asserted_at("2024-01-01")
@@ -226,11 +227,6 @@ fn edge_rules_k14_and_days() {
         .asserted_at("2019-01-01")
         .end_asserted_at("2019-12-15")))
         .unwrap();
-    let err = cs
-        .version("/s", "t", src(), tier().end_asserted_at("2020-01-01"))
-        .err()
-        .unwrap();
-    assert!(err.to_string().contains("edges only"), "{err}");
 
     let err = cs
         .state_change(InputStateChange::new(
@@ -291,9 +287,6 @@ fn other_rows_check_their_required_members() {
         .is_err());
     cs.vector(InputVector::new(1, 0, "dense", vec![1.0]))
         .unwrap();
-    let mut both = InputReview::approve(TargetId::edge(3));
-    both.target.reference = Some("e1".into());
-    assert!(cs.review(both).is_err());
     cs.review(InputReview::approve(TargetId::edge(3))).unwrap();
     let e = cs
         .version("/s", "t", Default::default(), tier())

@@ -182,7 +182,7 @@ async fn unkeyed_writes_retry_only_when_refused_before_work() {
     .await;
     m.client()
         .database("d")
-        .erase([normadb_client::TargetId::node(1)], "gdpr")
+        .erase([normadb_client::ErasureTarget::node(1)], "gdpr")
         .await
         .unwrap();
     assert_eq!(m.seen().len(), 3);

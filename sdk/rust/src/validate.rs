@@ -111,11 +111,6 @@ pub(crate) fn check_traverse(req: &TraverseRequest) -> Result<()> {
         "limit must be 1 to 1000",
     )?;
     ensure(
-        !req.projection.include_facets,
-        "include_facets",
-        "edges have no facets; include_facets applies to versions only",
-    )?;
-    ensure(
         req.budget.as_ref().and_then(|b| b.max_bytes) != Some(0),
         "budget.max_bytes",
         "budget.max_bytes must be at least 1",

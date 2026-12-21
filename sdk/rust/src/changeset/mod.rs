@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{NormaError, Result};
 use crate::validate::Problems;
 use normadb_protocol::{
-    InputEdge, InputErasure, InputMention, InputNode, InputPassage, InputRedirect, InputResolution,
-    InputReview, InputSpan, InputState, InputVector, InputVersion, ItemRef, MutateRequest,
-    MutateStateChange, MutateVersion, Source, StatePatchSet, TargetId, TargetType, Tx,
+    InputEdge, InputEdgeState, InputErasure, InputMention, InputNode, InputPassage, InputRedirect,
+    InputResolution, InputReview, InputSpan, InputState, InputVector, InputVersion, ItemRef,
+    MutateRequest, MutateStateChange, MutateVersion, Source, StatePatchSet, TargetId, TargetType,
+    Tx,
 };
 
 mod entry;
@@ -206,8 +207,7 @@ impl ChangeSet {
     ///
     /// # Errors
     ///
-    /// `invalid_request` on a missing node, source or tier or a bad day;
-    /// `invariant_violation` (K14) for `end_asserted_at` on a version.
+    /// `invalid_request` on a missing node, source or tier or a bad day.
     pub fn version(
         &mut self,
         node: impl Into<String>,
@@ -251,7 +251,7 @@ impl ChangeSet {
         let iv = &v.version;
         p.require(!iv.node.is_empty(), &at, "node (URI)");
         source(&mut p, &at, &iv.source);
-        state(&mut p, &at, &iv.state, false);
+        version_state(&mut p, &at, &iv.state);
         if iv.void {
             if iv.text.as_deref().is_some_and(|t| !t.is_empty()) {
                 p.push("K15", format!("{at}: a void version has empty text"));
@@ -369,7 +369,7 @@ impl ChangeSet {
             );
         }
         source(&mut p, &at, &edge.source);
-        state(&mut p, &at, &edge.state, true);
+        edge_state(&mut p, &at, &edge.state);
         for (what, s) in [
             ("evidence", &edge.evidence),
             ("target_span", &edge.target_span),
@@ -471,15 +471,8 @@ impl ChangeSet {
     ///
     /// # Errors
     ///
-    /// `invalid_request` unless the target has exactly one of `id` and
-    /// `ref`.
+    /// None today; kept fallible like every other row.
     pub fn review(&mut self, review: InputReview) -> Result<()> {
-        if review.target.id.is_some() == review.target.reference.is_some() {
-            return Err(NormaError::invalid(format!(
-                "reviews[{}].target needs exactly one of id and ref",
-                self.req.reviews.len()
-            )));
-        }
         self.req.reviews.push(review);
         Ok(())
     }
@@ -685,7 +678,14 @@ fn source(p: &mut Problems, at: &str, s: &Source) {
     );
 }
 
-fn state(p: &mut Problems, at: &str, st: &InputState, is_edge: bool) {
+fn version_state(p: &mut Problems, at: &str, st: &InputState) {
+    p.require(!st.tier.is_empty(), at, "state.tier");
+    p.day(at, "state.valid_from", st.valid_from.as_deref());
+    p.day(at, "state.valid_to", st.valid_to.as_deref());
+    p.day(at, "state.asserted_at", st.asserted_at.as_deref());
+}
+
+fn edge_state(p: &mut Problems, at: &str, st: &InputEdgeState) {
     p.require(!st.tier.is_empty(), at, "state.tier");
     p.day(at, "state.valid_from", st.valid_from.as_deref());
     p.day(at, "state.valid_to", st.valid_to.as_deref());
@@ -694,12 +694,7 @@ fn state(p: &mut Problems, at: &str, st: &InputState, is_edge: bool) {
     let Some(end) = st.end_asserted_at.as_deref() else {
         return;
     };
-    if !is_edge {
-        p.push(
-            "K14",
-            format!("{at}.state: end_asserted_at is for edges only"),
-        );
-    } else if st.valid_to.is_none() {
+    if st.valid_to.is_none() {
         p.push(
             "K14",
             format!("{at}.state: end_asserted_at needs a finite valid_to"),

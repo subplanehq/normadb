@@ -868,7 +868,8 @@ async fn tritemporal(s: &Normad, cfg: TriConfig) {
                     cfg.neg_uri,
                     &rep,
                     source.clone(),
-                    m().valid_from("2019-01-01")
+                    InputEdgeState::tier("machine")
+                        .valid_from("2019-01-01")
                         .valid_to("2020-01-01")
                         .asserted_at("2019-01-01")
                         .end_asserted_at("2019-12-15"),

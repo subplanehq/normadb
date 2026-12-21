@@ -202,8 +202,9 @@ async fn editorial(db: Database) -> Result<()> {
   `include_facets`, `include_reviews`, `include_created_by`,
   `include_created_tx`, `include_committed_at` (the creating commit's time in
   microseconds, also set on each review) and `include_batch_id` (the
-  creating batch), filled into `version.details`; `ScanRequest` and
-  `traverse(..)` have the same builders. Edges take them all except
+  creating batch), filled into `version.details`; `ScanRequest` has the
+  same builders and `traverse(..)` all but `include_facets` (its
+  `EdgeProjection` has none). Edges take them all except
   `include_facets` and fill `EdgeDetails`; edge scan rows always carry
   `attrs` (narrowed by a key list) and `created_tx`, and mention scans take no projection. Traverse
   entries always carry `created_tx`; `.include_attrs(true)` and

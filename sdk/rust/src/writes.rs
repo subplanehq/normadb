@@ -12,9 +12,9 @@ use crate::reads::into_future;
 use crate::transport::{new_idempotency_key, Body, Call};
 use crate::validate::Problems;
 use normadb_protocol::{
-    CommitResult, EraseRequest, InputAcl, InteractiveReviewsRequest, Lifecycle, PatchField,
-    RetractRequest, ReviewItem, ReviewsOutcome, StatePatchRequest, SyncOutcome, SyncRequest,
-    TargetId, Tx,
+    CommitResult, EraseRequest, ErasureTarget, InputAcl, InteractiveReviewsRequest, Lifecycle,
+    PatchField, RetractRequest, ReviewItem, ReviewsOutcome, StatePatchRequest, SyncOutcome,
+    SyncRequest, TargetId, Tx,
 };
 
 /// `db.mutate(&changeset)` being built: commits the set synchronously.
@@ -441,7 +441,7 @@ pub struct Erase<'a, M: ResponseMode = crate::mode::Plain> {
 }
 
 impl<'a, M: ResponseMode> Erase<'a, M> {
-    pub(crate) fn new(db: &'a Database<M>, targets: Vec<TargetId>, reason: String) -> Self {
+    pub(crate) fn new(db: &'a Database<M>, targets: Vec<ErasureTarget>, reason: String) -> Self {
         Self {
             db,
             req: EraseRequest {
