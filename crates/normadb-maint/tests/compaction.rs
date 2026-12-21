@@ -8,11 +8,13 @@ use std::collections::BTreeSet;
 use common::pausing::pausing_db;
 use common::*;
 use normadb_maint::{
-    compact_all, compact_segments, execute_compaction, select_compaction_plan, verify,
-    CompactionReason, VerifyCheck, VerifyReport,
+    apply_pack_change, compact_all, compact_segments, execute_compaction, select_compaction_plan,
+    verify, CompactionReason, VerifyCheck, VerifyReport,
 };
+use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
 use normadb_types::{DbSettings, StateHistoryPolicy, TargetType, TimestampUs, VersionId};
 use normadb_write::build::DatabaseSnapshot;
+use normadb_write::commit::is_retryable_conflict;
 use serde_json::json;
 
 fn assert_passed(r: &VerifyReport) {
@@ -342,5 +344,35 @@ async fn a_bulk_commit_landing_before_the_compaction_commit_keeps_its_lexical_to
     for (field, stats) in &head.lexical_stats {
         assert_eq!(stats.docs, passages, "{field}: {:?}", head.lexical_stats);
     }
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_change_during_a_compaction_build_refuses_its_output() {
+    let (db, paused) = pausing_db(LEGAL).await;
+    db.ok(&section(0)).await;
+    db.ok(&section(1)).await;
+    let plan = compact_all(&db.head().await).unwrap();
+    let new_pack = DomainPack::parse(&LEGAL.replace("authority = 80", "authority = 85")).unwrap();
+    assert!(matches!(
+        classify_pack_change(&db.pack, &new_pack).unwrap(),
+        PackChangeResult::Layout { .. }
+    ));
+    let (building, finish_build) = paused.hold_next("segments/");
+    let change = async {
+        building.await.unwrap();
+        apply_pack_change(&db.c, &new_pack).await.unwrap();
+        finish_build.send(()).unwrap();
+    };
+    let (compacted, ()) = tokio::join!(execute_compaction(&db.c, &plan), change);
+    let e = compacted.unwrap_err();
+    assert!(is_retryable_conflict(&e), "{e:?}");
+    let head = db.head().await;
+    assert_eq!(head.pack.sha256, new_pack.hash());
+    assert_eq!(head.segments.len(), 2);
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+
+    execute_compaction(&db.c, &plan).await.unwrap();
+    assert_eq!(db.head().await.segments.len(), 1);
     assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
 }

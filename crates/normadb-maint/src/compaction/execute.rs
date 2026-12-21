@@ -175,7 +175,9 @@ async fn lexical_stats_of(
 ///    output's state patch for every state change after the output's
 ///    `tx_max`.
 ///
-/// A plan whose inputs are no longer live is `conflict`.
+/// A plan whose inputs are no longer live is `conflict`, and so is a pack or
+/// layout change committed during the build: the output's sidecars were built
+/// under the old one.
 ///
 /// # Errors
 ///
@@ -312,7 +314,7 @@ pub async fn execute_compaction(
     };
 
     let (m, sha) = committer
-        .commit_compaction(b, &removed, added, &stats)
+        .commit_compaction(&base, &removed, added, &stats)
         .await?;
     tracing::info!(
         tx = %m.tx,
@@ -460,7 +462,7 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     };
     let outs: Vec<(SegmentId, Tx)> = added.iter().map(|s| (s.id, s.tx_max)).collect();
     let (m, sha) = committer
-        .commit_compaction(b, &removed, added, &stats)
+        .commit_compaction(&base, &removed, added, &stats)
         .await?;
     tracing::info!(
         tx = %m.tx,

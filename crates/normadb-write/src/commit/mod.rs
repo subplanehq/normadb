@@ -193,7 +193,7 @@ mod send_assertions {
         )));
         drop(require_send(c.commit_settings(DbSettings::default())));
         drop(require_send(c.commit_compaction(
-            Tx::MIN,
+            head,
             removed,
             added.to_vec(),
             &crate::commit::LexicalStatsDelta::default(),

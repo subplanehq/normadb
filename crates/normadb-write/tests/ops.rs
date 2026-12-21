@@ -513,9 +513,10 @@ async fn compaction_swaps_segments() {
     .unwrap();
 
     let same = LexicalStatsDelta::default();
+    let (older, _) = db.store.read_manifest(s1.tx_max).await.unwrap();
     let ghost = SegmentId::new(999_999).unwrap();
     assert_eq!(
-        db.c.commit_compaction(head.tx, &[ghost], vec![entry.clone()], &same)
+        db.c.commit_compaction(&head, &[ghost], vec![entry.clone()], &same)
             .await
             .unwrap_err()
             .code(),
@@ -524,14 +525,14 @@ async fn compaction_swaps_segments() {
     let mut unreserved = entry.clone();
     unreserved.id = SegmentId::new(db.head().await.next.segment_id + 5).unwrap();
     assert_eq!(
-        db.c.commit_compaction(head.tx, &[s1.id], vec![unreserved], &same)
+        db.c.commit_compaction(&head, &[s1.id], vec![unreserved], &same)
             .await
             .unwrap_err()
             .code(),
         ErrorCode::InvalidRequest
     );
     assert_eq!(
-        db.c.commit_compaction(s1.tx_max, &[s1.id, s2.id], vec![entry.clone()], &same)
+        db.c.commit_compaction(&older, &[s1.id, s2.id], vec![entry.clone()], &same)
             .await
             .unwrap_err()
             .code(),
@@ -540,7 +541,7 @@ async fn compaction_swaps_segments() {
     );
 
     let (m, _) =
-        db.c.commit_compaction(head.tx, &[s1.id, s2.id], vec![entry], &same)
+        db.c.commit_compaction(&head, &[s1.id, s2.id], vec![entry], &same)
             .await
             .unwrap();
     assert_eq!(m.kind, CommitKind::Compaction);

@@ -457,7 +457,7 @@ async fn a_compaction_remaps_the_head_state_without_reading_untouched_segments()
     store.cache().clear_ring();
 
     let (m, sha) = c
-        .commit_compaction(head.tx, &ids, vec![entry], &LexicalStatsDelta::default())
+        .commit_compaction(&head, &ids, vec![entry], &LexicalStatsDelta::default())
         .await
         .unwrap();
     {
@@ -565,7 +565,7 @@ async fn an_overlay_base_advanced_across_commits_and_a_compaction_equals_a_load(
         .collect();
     let entry = merge_segments(&c, &pack, &removed).await;
     let ids: Vec<SegmentId> = removed.iter().map(|s| s.id).collect();
-    c.commit_compaction(head.tx, &ids, vec![entry], &LexicalStatsDelta::default())
+    c.commit_compaction(&head, &ids, vec![entry], &LexicalStatsDelta::default())
         .await
         .unwrap();
     c.stage_build_and_commit(&growing_batch(5), &who)
