@@ -7,7 +7,8 @@
 //!   three nodes up, reading the segments from disk for the first time.
 //!
 //! The ceilings are the measured peaks plus about 40% headroom; every phase
-//! prints its peak.
+//! prints its peak. The supernode reads stream a bounded prefix of the
+//! node's slices, so their peaks do not grow with its degree.
 
 #![expect(
     clippy::unwrap_used,
@@ -29,13 +30,14 @@ use serde_json::json;
 static HEAP: CountingAlloc = CountingAlloc::new();
 
 const ORACLE_PACK: &str = include_str!("../vectors/oracle.pack.toml");
+const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 const SEGMENTS: usize = 4;
 const EDGES_PER_SEGMENT: usize = 25_000;
 const TARGET: &str = "/doc/target";
 
-const SUPERNODE_QUERY_CEILING: usize = 16 * MIB;
-const SUPERNODE_TRAVERSE_CEILING: usize = 20 * MIB;
+const SUPERNODE_QUERY_CEILING: usize = 140 * KIB;
+const SUPERNODE_TRAVERSE_CEILING: usize = 7_680 * KIB;
 const COLD_READ_CEILING: usize = 16 * MIB;
 
 async fn peak_heap<F: Future>(work: Pin<Box<F>>) -> (F::Output, usize) {

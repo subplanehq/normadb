@@ -240,13 +240,13 @@ async fn walk_chain(store: &DatabaseStore, f: &FileRef) -> Vec<u32> {
     let mut node = n(1);
     let mut path = vec![node.get()];
     loop {
-        let ranges = g.node_fetch_ranges(node, &[]).unwrap();
+        let ranges = g.node_fetch_ranges(node, &[], 0..usize::MAX).unwrap();
         if ranges.is_empty() {
             return path;
         }
         let fetched = fetch_ranges(store, f, ranges, &limit).await.unwrap();
         let next = g
-            .node_entries(node, &[], &fetched)
+            .node_entries(node, &[], 0..usize::MAX, &fetched)
             .unwrap()
             .iter()
             .find_map(|e| e.neighbour_id().filter(|m| m.get() == node.get() + 1));

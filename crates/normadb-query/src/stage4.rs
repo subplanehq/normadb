@@ -49,62 +49,94 @@ async fn attached_version(
     Ok(elig.into_iter().next())
 }
 
-/// Reads the first `limit` traversable negative entries of a node
-/// (spec 06 §6.1), counting the node for explain when it has none.
+/// Reads the first `limit` traversable negative entries of each node of
+/// `survivors` (spec 06 §6.1), counting for explain the nodes that have
+/// none. The nodes are read together, a page of each per round, so each
+/// round reads the edge rows and evidence texts of all of them at once.
 pub(crate) async fn treatments(
     view: &View,
-    survivor: NodeId,
+    survivors: &[NodeId],
     limit: usize,
-) -> Result<Vec<Treatment>> {
+) -> Result<Vec<Vec<Treatment>>> {
+    let mut out: Vec<Vec<Treatment>> = survivors.iter().map(|_| Vec::new()).collect();
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok(out);
     }
-    let out = read_treatments(view, survivor, limit).await?;
-    if out.is_empty() {
-        view.counters
-            .untreated_nodes
-            .fetch_add(1, Ordering::Relaxed);
-    }
+    read_treatments(view, survivors, limit, &mut out).await?;
+    let untreated = out.iter().filter(|t| t.is_empty()).count();
+    view.counters.untreated_nodes.fetch_add(
+        u64::try_from(untreated).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     Ok(out)
 }
 
-async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<Vec<Treatment>> {
-    if matches!(view.mode, Mode::Index) && view.hints_exclude_treatment(survivor) {
-        return Ok(Vec::new());
-    }
+/// A traversable negative entry taken for the treatments of `out[at]`.
+struct Taken {
+    at: usize,
+    entry: RawEntry,
+    from: NodeId,
+    kind: String,
+    category: u8,
+}
+
+async fn read_treatments(
+    view: &View,
+    survivors: &[NodeId],
+    limit: usize,
+    out: &mut [Vec<Treatment>],
+) -> Result<()> {
     let kinds = view.negative_kinds();
     if kinds.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut cursor = view.adjacency(survivor, Direction::In, Some(kinds)).await?;
-    let mut out = Vec::new();
-    loop {
-        let page = view.next_entries(survivor, &mut cursor, PAGE).await?;
-        if page.is_empty() {
-            break;
+    let mut open = Vec::with_capacity(survivors.len());
+    for (at, &survivor) in survivors.iter().enumerate() {
+        if matches!(view.mode, Mode::Index) && view.hints_exclude_treatment(survivor) {
+            continue;
         }
-        let mut todo = Vec::with_capacity(page.len());
-        for (e, class) in page {
-            if out.len() + todo.len() >= limit {
-                break;
-            }
-            let EntryClass::Traversable(from) = class else {
+        let cursor = view.adjacency(survivor, Direction::In, Some(kinds)).await?;
+        open.push((at, survivor, cursor));
+    }
+    while !open.is_empty() {
+        let mut todo = Vec::new();
+        let mut reading = Vec::with_capacity(open.len());
+        for (at, survivor, mut cursor) in open {
+            let page = view.next_entries(survivor, &mut cursor, PAGE).await?;
+            if page.is_empty() {
                 continue;
-            };
-            view.counters
-                .graph_entries_read
-                .fetch_add(1, Ordering::Relaxed);
-            let def = view
-                .pack()
-                .edge_kind_by_id(e.kind)
-                .ok_or_else(|| NormaError::corrupt(format!("unknown edge kind {}", e.kind)))?;
-            todo.push((e, from, def.name.clone(), def.category.unwrap_or(0)));
+            }
+            let have = out.get(at).map_or(limit, Vec::len);
+            let mut taken = 0usize;
+            for (entry, class) in page {
+                if have + taken >= limit {
+                    break;
+                }
+                let EntryClass::Traversable(from) = class else {
+                    continue;
+                };
+                view.counters
+                    .graph_entries_read
+                    .fetch_add(1, Ordering::Relaxed);
+                let def = view.pack().edge_kind_by_id(entry.kind).ok_or_else(|| {
+                    NormaError::corrupt(format!("unknown edge kind {}", entry.kind))
+                })?;
+                todo.push(Taken {
+                    at,
+                    entry,
+                    from,
+                    kind: def.name.clone(),
+                    category: def.category.unwrap_or(0),
+                });
+                taken += 1;
+            }
+            reading.push((at, survivor, cursor));
         }
-        let eids: Vec<EdgeId> = todo.iter().map(|(e, ..)| e.edge_id).collect();
+        let eids: Vec<EdgeId> = todo.iter().map(|t| t.entry.edge_id).collect();
         let rows = view.edge_rows(&eids).await?;
         let mut spans = Vec::new();
         let mut found = Vec::with_capacity(todo.len());
-        for ((_, from, ..), row) in todo.iter().zip(&rows) {
+        for (t, row) in todo.iter().zip(&rows) {
             let mut evidence = None;
             let mut from_version = None;
             if let Some(span) = row.evidence {
@@ -114,7 +146,7 @@ async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<
                         .segments
                         .get(vr.seg)
                         .and_then(|seg| seg.rows.node_id(vr.vord));
-                    if node.map(|n| view.redirects.resolve(n)) == Some(*from) {
+                    if node.map(|n| view.redirects.resolve(n)) == Some(t.from) {
                         from_version = Some((vr, vs));
                     }
                     evidence = Some((span, spans.len()));
@@ -129,7 +161,7 @@ async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<
             .into_iter()
             .map(Some)
             .collect();
-        for ((e, from, kind, category), (evidence, from_version)) in todo.into_iter().zip(found) {
+        for (t, (evidence, from_version)) in todo.into_iter().zip(found) {
             let evidence = match evidence {
                 Some((span, k)) => {
                     let text = texts
@@ -142,22 +174,25 @@ async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<
             };
             let from_version = match from_version {
                 Some(v) => Some(v),
-                None => attached_version(view, from, None).await?,
+                None => attached_version(view, t.from, None).await?,
             };
-            out.push(Treatment {
-                kind,
-                category,
-                entry: e,
-                from,
-                from_version,
-                evidence,
-            });
-            if out.len() >= limit {
-                return Ok(out);
+            if let Some(list) = out.get_mut(t.at) {
+                list.push(Treatment {
+                    kind: t.kind,
+                    category: t.category,
+                    entry: t.entry,
+                    from: t.from,
+                    from_version,
+                    evidence,
+                });
             }
         }
+        open = reading
+            .into_iter()
+            .filter(|(at, ..)| out.get(*at).is_some_and(|t| t.len() < limit))
+            .collect();
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Where a closure link points.
@@ -393,20 +428,32 @@ pub(crate) async fn run(
     let mut attached_at: BTreeMap<NodeId, usize> = BTreeMap::new();
     let max_nodes = profile.map_or(0, |p| usize::try_from(p.max_nodes).unwrap_or(usize::MAX));
     let flag = view.hidden_context == HiddenContextMode::Flag;
-    for seed in seeds {
+    let survivors: Vec<NodeId> = seeds.iter().map(|s| s.cand.survivor).collect();
+    let mut seed_treatments = treatments(view, &survivors, negative_per_seed)
+        .await?
+        .into_iter();
+    let Some(profile) = profile else {
+        out.seeds = seed_treatments
+            .map(|treatments| SeedClosure {
+                treatments,
+                ..SeedClosure::default()
+            })
+            .collect();
+        return Ok(out);
+    };
+    let infos = view.node_infos(&survivors).await?;
+    let vrefs: Vec<VRef> = seeds.iter().map(|s| s.cand.vref).collect();
+    let rows = view.version_rows(&vrefs).await?;
+    for (seed, row) in seeds.iter().zip(&rows) {
         let mut sc = SeedClosure {
-            treatments: treatments(view, seed.cand.survivor, negative_per_seed).await?,
+            treatments: seed_treatments.next().unwrap_or_default(),
             ..SeedClosure::default()
         };
-        let Some(profile) = profile else {
-            out.seeds.push(sc);
-            continue;
-        };
-        let info = view
-            .node_info(seed.cand.survivor)
-            .await?
+        let info = infos
+            .get(&seed.cand.survivor)
+            .and_then(Option::as_ref)
             .ok_or_else(|| NormaError::corrupt("seed without a node row"))?;
-        let variant = view.version_row(seed.cand.vref).await?.variant.clone();
+        let variant = row.variant.clone();
         let mut restricted = false;
         for (ri, rule) in profile.rule.iter().enumerate() {
             if !rule.seed_kinds.iter().any(|k| *k == info.kind) {
@@ -428,7 +475,6 @@ pub(crate) async fn run(
                         Target::Omitted { node: f.node, vref }
                     } else {
                         let (mode, span, text) = excerpt(view, vref, rule.excerpt, &f.last).await?;
-                        let treatment = treatments(view, f.node, 1).await?;
                         attached_at.insert(f.node, out.attached.len());
                         out.attached.push(Attached {
                             node: f.node,
@@ -437,7 +483,7 @@ pub(crate) async fn run(
                             mode,
                             span,
                             text,
-                            treatment,
+                            treatment: Vec::new(),
                         });
                         Target::Attached(out.attached.len() - 1)
                     }
@@ -454,10 +500,22 @@ pub(crate) async fn run(
         sc.restricted = restricted && flag;
         out.seeds.push(sc);
     }
+    let attached: Vec<NodeId> = out.attached.iter().map(|a| a.node).collect();
+    for (a, t) in out
+        .attached
+        .iter_mut()
+        .zip(treatments(view, &attached, 1).await?)
+    {
+        a.treatment = t;
+    }
     Ok(out)
 }
 
-/// Whether a candidate's node has traversable negative treatment.
-pub(crate) async fn has_negative(view: &View, survivor: NodeId) -> Result<bool> {
-    Ok(!treatments(view, survivor, 1).await?.is_empty())
+/// Whether each node of `survivors` has traversable negative treatment.
+pub(crate) async fn has_negative(view: &View, survivors: &[NodeId]) -> Result<Vec<bool>> {
+    Ok(treatments(view, survivors, 1)
+        .await?
+        .iter()
+        .map(|t| !t.is_empty())
+        .collect())
 }

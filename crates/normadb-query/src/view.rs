@@ -1076,7 +1076,7 @@ impl View {
     ) -> Result<Vec<(RawEntry, EntryClass)>> {
         let mut raw = Vec::with_capacity(n.min(1_024));
         while raw.len() < n {
-            let Some((eid, e)) = cursor.next_entry() else {
+            let Some((eid, e)) = cursor.next_entry(self).await? else {
                 break;
             };
             if let Some(r) = self.raw_entry(eid, &e) {

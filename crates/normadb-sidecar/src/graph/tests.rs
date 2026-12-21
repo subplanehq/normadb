@@ -252,18 +252,43 @@ fn lazy_entries_equal_whole_file_entries() {
                     whole.node_entries_filtered(n, ks, &[])
                 };
                 assert_eq!(lazy.node_len(n), whole.node_entries(n).len());
-                let ranges = lazy.node_fetch_ranges(n, ks).unwrap();
+                let ranges = lazy.node_fetch_ranges(n, ks, 0..usize::MAX).unwrap();
                 let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
                 assert!(bytes <= to_u64(whole.node_entries(n).len() * ENTRY_LEN));
                 let fetched = fetch(&f, ranges);
-                assert_eq!(lazy.node_entries(n, ks, &fetched).unwrap(), want);
-                assert!(resident.node_fetch_ranges(n, ks).unwrap().is_empty());
                 assert_eq!(
-                    resident.node_entries(n, ks, &FetchedRanges::new()).unwrap(),
+                    lazy.node_entries(n, ks, 0..usize::MAX, &fetched).unwrap(),
+                    want
+                );
+                let positions = lazy.node_run_len(n, ks);
+                assert!(positions <= lazy.node_len(n));
+                for step in [1usize, 3, 64] {
+                    let mut windowed = Vec::new();
+                    let mut window_bytes = 0u64;
+                    for a in (0..positions).step_by(step) {
+                        let w = a..a + step;
+                        let ranges = lazy.node_fetch_ranges(n, ks, w.clone()).unwrap();
+                        window_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+                        let fetched = fetch(&f, ranges);
+                        windowed.extend(lazy.node_entries(n, ks, w, &fetched).unwrap());
+                    }
+                    assert_eq!(windowed, want, "step {step}");
+                    assert_eq!(window_bytes, bytes);
+                }
+                assert!(resident
+                    .node_fetch_ranges(n, ks, 0..usize::MAX)
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(
+                    resident
+                        .node_entries(n, ks, 0..usize::MAX, &FetchedRanges::new())
+                        .unwrap(),
                     want
                 );
                 if !want.is_empty() {
-                    assert_unfetched(|| lazy.node_entries(n, ks, &FetchedRanges::new()));
+                    assert_unfetched(|| {
+                        lazy.node_entries(n, ks, 0..usize::MAX, &FetchedRanges::new())
+                    });
                     let pieces: Vec<_> = fetched
                         .pieces()
                         .map(|(s, b)| {
@@ -273,7 +298,7 @@ fn lazy_entries_equal_whole_file_entries() {
                         })
                         .collect();
                     let bad = FetchedRanges::from_pieces(pieces).unwrap();
-                    let err = lazy.node_entries(n, ks, &bad).unwrap_err();
+                    let err = lazy.node_entries(n, ks, 0..usize::MAX, &bad).unwrap_err();
                     assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
                 }
             }
@@ -281,13 +306,13 @@ fn lazy_entries_equal_whole_file_entries() {
         if let Some(runs) = whole.skip_runs(nid(7)) {
             assert!(!runs.is_empty());
             let all: u64 = lazy
-                .node_fetch_ranges(nid(7), &[])
+                .node_fetch_ranges(nid(7), &[], 0..usize::MAX)
                 .unwrap()
                 .iter()
                 .map(|r| r.end - r.start)
                 .sum();
             let one: u64 = lazy
-                .node_fetch_ranges(nid(7), &[12])
+                .node_fetch_ranges(nid(7), &[12], 0..usize::MAX)
                 .unwrap()
                 .iter()
                 .map(|r| r.end - r.start)
