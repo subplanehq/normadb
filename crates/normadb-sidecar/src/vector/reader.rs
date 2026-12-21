@@ -318,6 +318,31 @@ impl LazyVectorSidecar {
         })
     }
 
+    /// Cuts `plan` into consecutive plans scoring about `slots_per_part`
+    /// slots each: an exact scan by passage range, an IVF probe by runs of
+    /// lists. Searching every part with [`Self::search_planned`] scores
+    /// exactly the slots of `plan`, part by part in its scoring order, and
+    /// reads only bytes [`Self::plan_fetch_ranges`] named for `plan`; each
+    /// part keeps its own best `candidate_count`, so the best of all the
+    /// parts' hits are the hits of `plan`. The cut depends only on `plan`
+    /// and `eligible`.
+    #[must_use]
+    pub fn split_plan(
+        &self,
+        plan: &VectorSearchPlan,
+        eligible: &RoaringBitmap,
+        slots_per_part: u64,
+    ) -> Vec<VectorSearchPlan> {
+        self.head
+            .split(&plan.slots, eligible, slots_per_part)
+            .into_iter()
+            .map(|slots| VectorSearchPlan {
+                slots,
+                candidate_count: plan.candidate_count,
+            })
+            .collect()
+    }
+
     /// The file ranges [`Self::search_planned`] reads for `plan`: the codes
     /// of every slot it scores, adjacent slots merged. Empty when `codes` is
     /// resident.

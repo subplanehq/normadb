@@ -312,6 +312,23 @@ impl LazyGraphSidecar {
         Ok(GraphSlice { bytes }.iter().collect())
     }
 
+    /// The number of entry positions a read of the node covers: its whole
+    /// slice when `kinds` is empty, else the runs [`Self::node_entries`]
+    /// reads for `kinds` (the whole slice when the node has no skip table).
+    /// Positions are counted before kind filtering; 0 when the node is
+    /// absent.
+    #[must_use]
+    pub fn node_run_len(&self, nid: NodeId, kinds: &[u16]) -> usize {
+        self.idx.node_index(nid).map_or(0, |ni| {
+            self.node_ranges(ni, kinds)
+                .0
+                .iter()
+                .map(Range::len)
+                .sum::<usize>()
+                / ENTRY_LEN
+        })
+    }
+
     /// The file ranges [`Self::node_entries`] reads for the same arguments.
     /// Empty when `ents` is resident or the node is absent.
     ///
@@ -322,12 +339,13 @@ impl LazyGraphSidecar {
         &self,
         nid: NodeId,
         kinds: &[u16],
+        window: Range<usize>,
     ) -> Result<Vec<std::ops::Range<u64>>> {
         let Some(ni) = self.idx.node_index(nid) else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        for r in self.node_ranges(ni, kinds) {
+        for r in self.window_ranges(ni, kinds, window).0 {
             if let Some(fr) = self.ents.fetch_range(r)? {
                 out.push(fr);
             }
@@ -335,21 +353,53 @@ impl LazyGraphSidecar {
         Ok(out)
     }
 
-    /// The byte ranges of `ents` to read: the whole slice unfiltered, the
-    /// matching runs (or the whole slice) filtered.
-    fn node_ranges(&self, ni: usize, kinds: &[u16]) -> Vec<std::ops::Range<usize>> {
+    /// The byte ranges of `ents` a read covers, whole slice unfiltered, the
+    /// matching runs (or the whole slice) filtered, and whether their
+    /// entries must still be filtered by kind.
+    fn node_ranges(&self, ni: usize, kinds: &[u16]) -> (Vec<std::ops::Range<usize>>, bool) {
         if kinds.is_empty() {
-            vec![self.idx.slice_range(ni)]
+            (vec![self.idx.slice_range(ni)], false)
         } else {
-            self.idx.filtered_ranges(ni, kinds, &[]).0
+            self.idx.filtered_ranges(ni, kinds, &[])
         }
     }
 
-    /// The node's entries in slice order: every entry when `kinds` is
+    /// [`Self::node_ranges`] cut to the entry positions `window`.
+    fn window_ranges(
+        &self,
+        ni: usize,
+        kinds: &[u16],
+        window: Range<usize>,
+    ) -> (Vec<std::ops::Range<usize>>, bool) {
+        let (ranges, filter) = self.node_ranges(ni, kinds);
+        let (mut skip, mut take) = (window.start, window.len());
+        let mut out = Vec::new();
+        for r in ranges {
+            if take == 0 {
+                break;
+            }
+            let n = r.len() / ENTRY_LEN;
+            if skip >= n {
+                skip -= n;
+                continue;
+            }
+            let k = take.min(n - skip);
+            let a = r.start + skip * ENTRY_LEN;
+            out.push(a..a + k * ENTRY_LEN);
+            take -= k;
+            skip = 0;
+        }
+        (out, filter)
+    }
+
+    /// The node's entries at positions `window` of its read (see
+    /// [`Self::node_run_len`]), in slice order: every entry when `kinds` is
     /// empty (as [`GraphSidecar::node_entries`]), else those of a kind in
     /// `kinds` (as [`GraphSidecar::node_entries_filtered`] with no
-    /// lifecycle filter). A remote `ents` is read from `fetched` (the
-    /// ranges of [`Self::node_fetch_ranges`], verified by the caller).
+    /// lifecycle filter). A slice is stored in priority order, so any
+    /// window holds a run of that order. A remote `ents` is read from
+    /// `fetched` (the ranges of [`Self::node_fetch_ranges`], verified by
+    /// the caller).
     ///
     /// # Errors
     ///
@@ -359,16 +409,13 @@ impl LazyGraphSidecar {
         &self,
         nid: NodeId,
         kinds: &[u16],
+        window: Range<usize>,
         fetched: &FetchedRanges,
     ) -> Result<Vec<GraphEntry>> {
         let Some(ni) = self.idx.node_index(nid) else {
             return Ok(Vec::new());
         };
-        let (ranges, filter) = if kinds.is_empty() {
-            (vec![self.idx.slice_range(ni)], false)
-        } else {
-            self.idx.filtered_ranges(ni, kinds, &[])
-        };
+        let (ranges, filter) = self.window_ranges(ni, kinds, window);
         let mut out = Vec::new();
         for r in ranges {
             let bytes = self.ents.get(r, fetched)?;

@@ -1,16 +1,21 @@
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use normadb_sidecar::{
     Bm25Params, Bm25Stats, Bm25TermScorer, LazyLexicalSidecar, TermInfo, WalkedPostings,
 };
 use normadb_types::{NormaError, PassageOrd, Result};
+use roaring::RoaringBitmap;
 
 use crate::stage1::Stage1;
 use crate::types::RetrievalConfig;
 use crate::view::View;
 
-use super::{map_ordered, passage_ids, top_hits, Channel, PassageHit, Prefetched};
+use super::{
+    map_ordered, passage_ids, top_hits, Channel, PassageHit, Prefetched, PARALLEL_MIN_WORK,
+};
 
 /// Per `(field, segment)`, the posting-list ranges stage 2 scores over
 /// and the entries of the terms found, with their index in `terms`. A
@@ -176,6 +181,44 @@ impl ScoreSums {
     }
 }
 
+/// One passage range of one segment, scored over every term of the
+/// segment.
+struct Chunk<'a> {
+    si: usize,
+    terms: &'a [TermWork<'a>],
+    passages: RangeInclusive<u32>,
+}
+
+/// Where a chunk's scoring failed: the segment's term index and the
+/// passage it reached, which order its failures as a serial scan meets
+/// them (term by term, each in passage order), and the error.
+type ChunkError = (usize, u32, NormaError);
+
+/// Most chunks one segment is cut into.
+const MAX_CHUNKS: u64 = 64;
+
+/// Cuts a segment's eligible passages into consecutive ranges holding
+/// about the same number of eligible passages, one per
+/// [`PARALLEL_MIN_WORK`] postings to score (at most [`MAX_CHUNKS`]), so a
+/// large segment spreads over the pool like several small ones. The cut
+/// depends only on the data, never on the pool.
+fn passage_ranges(eligible: &RoaringBitmap, postings: u64) -> Vec<RangeInclusive<u32>> {
+    let n = eligible.len();
+    let per = crate::tuning::piece_work(PARALLEL_MIN_WORK);
+    let chunks = (postings / per).clamp(1, MAX_CHUNKS).min(n.max(1));
+    let mut out = Vec::new();
+    let mut from = 0u32;
+    for i in 1..chunks {
+        let at = u32::try_from(i * n / chunks).ok();
+        if let Some(cut) = at.and_then(|r| eligible.select(r)) {
+            out.push(from..=cut - 1);
+            from = cut;
+        }
+    }
+    out.push(from..=u32::MAX);
+    out
+}
+
 pub(super) fn lexical_channel(
     view: &View,
     s1: &Stage1,
@@ -205,63 +248,37 @@ pub(super) fn lexical_channel(
             });
         }
     }
-    let work: Vec<(usize, Vec<TermWork<'_>>)> = per_seg.into_iter().collect();
-    let units: u64 = work
-        .iter()
-        .flat_map(|(_, terms)| terms.iter().map(|t| u64::from(t.info.df)))
-        .sum();
-    let per_segment = map_ordered(&work, units, |(si, terms)| -> Result<Vec<PassageHit>> {
-        let si = *si;
-        let elig = &s1
-            .of(si)
-            .ok_or_else(|| NormaError::corrupt("segment without eligibility"))?
-            .passages;
-        let mut scores = ScoreSums::default();
-        for t in terms {
-            let lx = loaded_lexical(view, si, t.field)?;
-            let dlen = pre.dlen(t.field, si);
-            scores.begin_term();
-            let add_posting = |p: PassageOrd, tf: u32| -> Result<()> {
-                let scorer = t.scorer.as_ref().map_err(Clone::clone)?;
-                let dl = lx
-                    .doc_len(p, dlen)?
-                    .ok_or_else(|| NormaError::corrupt("posting past the passage count"))?;
-                let add = scorer
-                    .score(tf, dl)?
-                    .checked_mul(t.boost)
-                    .ok_or_else(|| NormaError::arithmetic("lexical score overflow"))?;
-                scores.add(p.get(), add)
-            };
-            match t.walked {
-                Some(walked) => walked.replay(add_posting)?,
-                None => lx.for_each_eligible_posting(
-                    &t.info,
-                    elig,
-                    pre.lexical(t.field, si),
-                    add_posting,
-                )?,
-            }
-            scores.end_term();
-        }
-        let mut hits = Vec::with_capacity(scores.sums.len());
-        for (p, score) in scores.sums {
-            let (vid, vord, seqrank) = passage_ids(view, si, p)
-                .ok_or_else(|| NormaError::corrupt("posting outside the rows sidecar"))?;
-            hits.push(PassageHit {
-                seg: si,
-                pord: p,
-                vid,
-                vord,
-                seqrank,
-                score: i128::from(score),
+    let mut chunks = Vec::new();
+    let mut units = 0u64;
+    for (&si, terms) in &per_seg {
+        let postings: u64 = terms.iter().map(|t| u64::from(t.info.df)).sum();
+        units = units.saturating_add(postings);
+        let Some(elig) = s1.of(si) else {
+            continue;
+        };
+        for passages in passage_ranges(&elig.passages, postings) {
+            chunks.push(Chunk {
+                si,
+                terms,
+                passages,
             });
         }
-        Ok(hits)
-    });
-    let per_segment = per_segment.into_iter().collect::<Result<Vec<_>>>()?;
-    let mut hits = Vec::with_capacity(per_segment.iter().map(Vec::len).sum());
-    for h in per_segment {
-        hits.extend(h);
+    }
+    let scored = map_ordered(&chunks, units, |c| score_chunk(view, s1, pre, c));
+    let mut hits = Vec::with_capacity(scored.iter().map(|r| r.as_ref().map_or(0, Vec::len)).sum());
+    let mut failed: Option<(usize, ChunkError)> = None;
+    for (c, res) in chunks.iter().zip(scored) {
+        match (res, &failed) {
+            (Ok(h), _) => hits.extend(h),
+            (Err(e), None) => failed = Some((c.si, e)),
+            (Err(e), Some((si, first))) if *si == c.si && (e.0, e.1) < (first.0, first.1) => {
+                failed = Some((c.si, e));
+            }
+            (Err(_), Some(_)) => {}
+        }
+    }
+    if let Some((_, (_, _, err))) = failed {
+        return Err(err);
     }
     top_hits(
         &mut hits,
@@ -273,6 +290,89 @@ pub(super) fn lexical_channel(
         hits,
         version_rank: BTreeMap::new(),
     })
+}
+
+/// The eligible passages of a segment within `passages`; borrowed when
+/// the range holds them all.
+fn eligible_within<'e>(
+    eligible: &'e RoaringBitmap,
+    passages: &RangeInclusive<u32>,
+) -> Cow<'e, RoaringBitmap> {
+    if *passages.start() == 0 && *passages.end() == u32::MAX {
+        Cow::Borrowed(eligible)
+    } else {
+        Cow::Owned(eligible.range(passages.clone()).collect())
+    }
+}
+
+/// Scores the postings of every term of a chunk's segment within its
+/// passage range, term by term, and resolves the summed passages.
+fn score_chunk(
+    view: &View,
+    s1: &Stage1,
+    pre: &Prefetched,
+    c: &Chunk<'_>,
+) -> std::result::Result<Vec<PassageHit>, ChunkError> {
+    let (si, start) = (c.si, *c.passages.start());
+    let elig = &s1
+        .of(si)
+        .ok_or_else(|| (0, start, NormaError::corrupt("segment without eligibility")))?
+        .passages;
+    let within: OnceCell<Cow<'_, RoaringBitmap>> = OnceCell::new();
+    let mut scores = ScoreSums::default();
+    for (ti, t) in c.terms.iter().enumerate() {
+        let reached = Cell::new(start);
+        let lx = loaded_lexical(view, si, t.field).map_err(|e| (ti, start, e))?;
+        let dlen = pre.dlen(t.field, si);
+        scores.begin_term();
+        let mut memo = t
+            .scorer
+            .as_ref()
+            .map(|s| s.memo(t.info.df))
+            .map_err(Clone::clone);
+        let add_posting = |p: PassageOrd, tf: u32| -> Result<()> {
+            reached.set(p.get());
+            let memo = memo.as_mut().map_err(|e| e.clone())?;
+            let dl = lx
+                .doc_len(p, dlen)?
+                .ok_or_else(|| NormaError::corrupt("posting past the passage count"))?;
+            let add = memo
+                .score(tf, dl)?
+                .checked_mul(t.boost)
+                .ok_or_else(|| NormaError::arithmetic("lexical score overflow"))?;
+            scores.add(p.get(), add)
+        };
+        let walked = match t.walked {
+            Some(walked) => walked.replay(c.passages.clone(), add_posting),
+            None => lx.for_each_eligible_posting(
+                &t.info,
+                within.get_or_init(|| eligible_within(elig, &c.passages)),
+                pre.lexical(t.field, si),
+                add_posting,
+            ),
+        };
+        walked.map_err(|e| (ti, reached.get(), e))?;
+        scores.end_term();
+    }
+    let mut hits = Vec::with_capacity(scores.sums.len());
+    for (p, score) in scores.sums {
+        let (vid, vord, seqrank) = passage_ids(view, si, p).ok_or_else(|| {
+            (
+                c.terms.len(),
+                p,
+                NormaError::corrupt("posting outside the rows sidecar"),
+            )
+        })?;
+        hits.push(PassageHit {
+            seg: si,
+            pord: p,
+            vid,
+            vord,
+            seqrank,
+            score: i128::from(score),
+        });
+    }
+    Ok(hits)
 }
 
 #[cfg(test)]

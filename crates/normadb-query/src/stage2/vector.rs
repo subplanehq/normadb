@@ -1,15 +1,61 @@
 use std::collections::BTreeMap;
 
+use normadb_sidecar::{FetchedRanges, LazyVectorSidecar, VectorSearchPlan};
 use normadb_types::{NormaError, PassageOrd, Result, VersionId};
 
 use crate::stage1::{SegmentEligibility, Stage1};
+use crate::state::CarrierVectors;
 use crate::types::RetrievalConfig;
 use crate::view::View;
 
 use super::{
     map_ordered, passage_ids, query_code, search_options, top_hits, Channel, PassageHit,
-    Prefetched, NOTHING,
+    Prefetched, NOTHING, PARALLEL_MIN_WORK,
 };
+
+/// One piece of a vector channel's scoring, in the order a serial scan
+/// meets it: per segment, the parts of its planned search, then its
+/// carrier vectors.
+enum Part<'a> {
+    Search {
+        e: &'a SegmentEligibility,
+        sidecar: &'a LazyVectorSidecar,
+        plan: VectorSearchPlan,
+        fetched: &'a FetchedRanges,
+    },
+    Unplanned(NormaError),
+    Carriers {
+        e: &'a SegmentEligibility,
+        vectors: &'a CarrierVectors,
+    },
+}
+
+/// The parts of one segment's search: its plan, made by stage 2's
+/// `prepare` or here, cut into runs of about [`PARALLEL_MIN_WORK`] slots so
+/// one large segment spreads over the pool like several small ones.
+fn search_parts<'a>(
+    e: &'a SegmentEligibility,
+    sidecar: &'a LazyVectorSidecar,
+    planned: Option<(&VectorSearchPlan, &'a FetchedRanges)>,
+    replan: impl FnOnce() -> Result<VectorSearchPlan>,
+    out: &mut Vec<Part<'a>>,
+) {
+    let (plan, fetched) = match planned {
+        Some((plan, fetched)) => (plan.clone(), fetched),
+        None => match replan() {
+            Ok(plan) => (plan, &NOTHING),
+            Err(err) => return out.push(Part::Unplanned(err)),
+        },
+    };
+    let per = crate::tuning::piece_work(PARALLEL_MIN_WORK);
+    let parts = sidecar.split_plan(&plan, &e.passages, per);
+    out.extend(parts.into_iter().map(|plan| Part::Search {
+        e,
+        sidecar,
+        plan,
+        fetched,
+    }));
+}
 
 pub(super) fn vector_channel(
     view: &View,
@@ -23,83 +69,33 @@ pub(super) fn vector_channel(
     let candidates = usize::try_from(cfg.candidates).unwrap_or(usize::MAX);
     let options = search_options(cfg);
     let carriers = view.commit.carrier_vectors(space);
-    let work: Vec<&SegmentEligibility> = s1
-        .segs
-        .iter()
-        .filter(|e| !e.passages.is_empty())
-        .filter(|e| {
-            view.commit
-                .segments
-                .get(e.seg)
-                .is_some_and(|seg| seg.vector_loaded(space).is_some())
-                || carriers.and_then(|c| c.get(e.seg)).is_some()
-        })
-        .collect();
-    let units: u64 = work
-        .iter()
-        .map(|e| {
-            let base = e.passages.len();
-            let extra = carriers
-                .and_then(|c| c.get(e.seg))
-                .map_or(0, |cv| u64::try_from(cv.point_count()).unwrap_or(u64::MAX));
-            base.saturating_add(extra)
-        })
-        .sum();
-    let per_segment = map_ordered(&work, units, |e| -> Result<(Vec<PassageHit>, u64)> {
-        let si = e.seg;
-        let mut hits = Vec::new();
-        let mut probed = 0u64;
-        if let Some(vs) = view
+    let mut parts = Vec::new();
+    let mut units = 0u64;
+    for e in s1.segs.iter().filter(|e| !e.passages.is_empty()) {
+        let sidecar = view
             .commit
             .segments
-            .get(si)
-            .and_then(|seg| seg.vector_loaded(space))
-        {
-            let ids = |p: PassageOrd| {
-                passage_ids(view, si, p.get())
-                    .map_or((VersionId::MAX, u32::MAX), |(vid, _, r)| (vid, r))
-            };
-            let res = match pre.vector(space, si) {
-                Some(p) => vs.search_planned(&p.plan, &code, &e.passages, &p.fetched, ids)?,
-                None => {
-                    vs.search_with_stats(&code, &e.passages, candidates, options, &NOTHING, ids)?
-                }
-            };
-            probed = res.lists_probed;
-            for h in res.hits {
-                let (vid, vord, seqrank) = passage_ids(view, si, h.passage.get())
-                    .ok_or_else(|| NormaError::corrupt("vector hit outside the rows sidecar"))?;
-                hits.push(PassageHit {
-                    seg: si,
-                    pord: h.passage.get(),
-                    vid,
-                    vord,
-                    seqrank,
-                    score: i128::from(h.score),
-                });
-            }
+            .get(e.seg)
+            .and_then(|seg| seg.vector_loaded(space));
+        let vectors = carriers.and_then(|c| c.get(e.seg));
+        if sidecar.is_none() && vectors.is_none() {
+            continue;
         }
-        if let Some(cv) = carriers.and_then(|c| c.get(si)) {
-            for (passage, score) in cv.hits(&code, &e.passages) {
-                let (vid, vord, seqrank) =
-                    passage_ids(view, si, passage.get()).ok_or_else(|| {
-                        NormaError::corrupt("carrier vector hit outside the rows sidecar")
-                    })?;
-                hits.push(PassageHit {
-                    seg: si,
-                    pord: passage.get(),
-                    vid,
-                    vord,
-                    seqrank,
-                    score: i128::from(score),
-                });
-            }
+        units = units.saturating_add(e.passages.len());
+        if let Some(sidecar) = sidecar {
+            let planned = pre.vector(space, e.seg).map(|p| (&p.plan, &p.fetched));
+            let replan = || sidecar.plan(&code, &e.passages, candidates, options);
+            search_parts(e, sidecar, planned, replan, &mut parts);
         }
-        Ok((hits, probed))
-    });
-    let per_segment = per_segment.into_iter().collect::<Result<Vec<_>>>()?;
-    let mut hits = Vec::with_capacity(per_segment.iter().map(|(h, _)| h.len()).sum());
-    for (h, probed) in per_segment {
+        if let Some(vectors) = vectors {
+            units = units.saturating_add(u64::try_from(vectors.point_count()).unwrap_or(u64::MAX));
+            parts.push(Part::Carriers { e, vectors });
+        }
+    }
+    let scored = map_ordered(&parts, units, |part| score_part(view, &code, part));
+    let scored = scored.into_iter().collect::<Result<Vec<_>>>()?;
+    let mut hits = Vec::with_capacity(scored.iter().map(|(h, _)| h.len()).sum());
+    for (h, probed) in scored {
         *lists_probed = lists_probed.saturating_add(probed);
         hits.extend(h);
     }
@@ -110,4 +106,50 @@ pub(super) fn vector_channel(
         hits,
         version_rank: BTreeMap::new(),
     })
+}
+
+/// The hits of one part, with the IVF lists it probed.
+fn score_part(view: &View, code: &[i8], part: &Part<'_>) -> Result<(Vec<PassageHit>, u64)> {
+    let hit = |si: usize, passage: PassageOrd, score: i32, what: &str| {
+        let (vid, vord, seqrank) = passage_ids(view, si, passage.get())
+            .ok_or_else(|| NormaError::corrupt(format!("{what} outside the rows sidecar")))?;
+        Ok(PassageHit {
+            seg: si,
+            pord: passage.get(),
+            vid,
+            vord,
+            seqrank,
+            score: i128::from(score),
+        })
+    };
+    match part {
+        Part::Unplanned(err) => Err(err.clone()),
+        Part::Search {
+            e,
+            sidecar,
+            plan,
+            fetched,
+        } => {
+            let si = e.seg;
+            let ids = |p: PassageOrd| {
+                passage_ids(view, si, p.get())
+                    .map_or((VersionId::MAX, u32::MAX), |(vid, _, r)| (vid, r))
+            };
+            let res = sidecar.search_planned(plan, code, &e.passages, fetched, ids)?;
+            let hits = res
+                .hits
+                .iter()
+                .map(|h| hit(si, h.passage, h.score, "vector hit"))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((hits, res.lists_probed))
+        }
+        Part::Carriers { e, vectors } => {
+            let hits = vectors
+                .hits(code, &e.passages)
+                .into_iter()
+                .map(|(passage, score)| hit(e.seg, passage, score, "carrier vector hit"))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((hits, 0))
+        }
+    }
 }

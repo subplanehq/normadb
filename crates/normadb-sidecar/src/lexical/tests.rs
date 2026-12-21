@@ -507,7 +507,7 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
             assert_eq!(got, want, "{t}");
             let mut replayed = Vec::new();
             walks[0]
-                .replay(|p, tf| {
+                .replay(0..=u32::MAX, |p, tf| {
                     let dl = lazy.doc_len(p, &pages)?.unwrap();
                     replayed.push((p, scorer.score(tf, dl)?));
                     Ok(())
@@ -568,4 +568,51 @@ fn damaged_doc_length_pages_are_corrupt() {
     assert!(
         LazyLexicalSidecar::from_sections(&crate::lazy::testing::paged_lazy_sections(&f)).is_err()
     );
+}
+
+#[test]
+fn ranged_replays_in_turn_equal_one_whole_replay() {
+    let postings: Vec<(PassageOrd, u32)> = [2u32, 3, 9, 40, 41, 77]
+        .iter()
+        .map(|&p| (PassageOrd::new(p), p % 4 + 1))
+        .collect();
+    let cuts: [&[u32]; 4] = [&[], &[3], &[9, 41], &[1, 2, 40, 78, 79]];
+    for error in [
+        None,
+        Some(normadb_types::NormaError::corrupt("walk stopped")),
+    ] {
+        let walk = WalkedPostings {
+            postings: postings.clone(),
+            error,
+        };
+        let mut whole = Vec::new();
+        let want = walk.replay(0..=u32::MAX, |p, tf| {
+            whole.push((p, tf));
+            Ok(())
+        });
+        assert_eq!(whole, postings);
+        for cut in cuts {
+            let mut bounds = vec![0u32];
+            bounds.extend_from_slice(cut);
+            let mut got = Vec::new();
+            let mut errors = Vec::new();
+            for (i, &from) in bounds.iter().enumerate() {
+                let to = bounds.get(i + 1).map_or(u32::MAX, |&b| b - 1);
+                if let Err(e) = walk.replay(from..=to, |p, tf| {
+                    got.push((p, tf));
+                    Ok(())
+                }) {
+                    errors.push(e.to_string());
+                }
+            }
+            assert_eq!(got, postings, "{cut:?}");
+            let want: Vec<String> = want
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .into_iter()
+                .collect();
+            assert_eq!(errors, want);
+        }
+    }
 }

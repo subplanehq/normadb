@@ -52,7 +52,7 @@ pub(crate) async fn score(view: &View, s2: &Stage2) -> Result<Vec<Candidate>> {
             penalties.push((m, f.penalty));
         }
     }
-    let mut out = Vec::with_capacity(acc.len());
+    let mut ranked = Vec::with_capacity(acc.len());
     for (vid, (rrf, channels)) in acc {
         let vref = *s2
             .location
@@ -67,10 +67,15 @@ pub(crate) async fn score(view: &View, s2: &Stage2) -> Result<Vec<Candidate>> {
             .get(vref.seg)
             .and_then(|seg| seg.rows.node_id(vref.vord))
             .ok_or_else(|| NormaError::corrupt("candidate version without a node"))?;
-        let survivor = view.redirects.resolve(node);
-        let info = view
-            .node_info(survivor)
-            .await?
+        ranked.push((vref, state, view.redirects.resolve(node), rrf, channels));
+    }
+    let survivors: Vec<NodeId> = ranked.iter().map(|r| r.2).collect();
+    let infos = view.node_infos(&survivors).await?;
+    let mut out = Vec::with_capacity(ranked.len());
+    for (vref, state, survivor, rrf, channels) in ranked {
+        let info = infos
+            .get(&survivor)
+            .and_then(Option::as_ref)
             .ok_or_else(|| NormaError::corrupt(format!("node {survivor} has no row")))?;
         let mut base = ck(rrf.checked_add(rr.authority_bonus(info.authority)))?;
         if state.valid_from != DAY_MIN {

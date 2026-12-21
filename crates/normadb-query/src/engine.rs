@@ -587,10 +587,6 @@ impl QueryEngine {
         self.run_query(identity, req, None, false).await
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "LRU cache and request memo are O(1) lookups; iteration order never affects output"
-    )]
     async fn run_query(
         &self,
         identity: &Identity,
@@ -638,17 +634,19 @@ impl QueryEngine {
         };
         let mut cands = stage3::score(view, &s2).await?;
         cands.truncate(stage3::window_len(&req.retrieval, cands.len()));
-        let mut memo: HashMap<NodeId, bool> = HashMap::new();
+        let mut seen = BTreeSet::new();
+        let survivors: Vec<NodeId> = cands
+            .iter()
+            .map(|c| c.survivor)
+            .filter(|&n| seen.insert(n))
+            .collect();
+        let negative: BTreeMap<NodeId, bool> = survivors
+            .iter()
+            .copied()
+            .zip(stage4::has_negative(view, &survivors).await?)
+            .collect();
         for c in &mut cands {
-            let neg = match memo.get(&c.survivor) {
-                Some(&n) => n,
-                None => {
-                    let n = stage4::has_negative(view, c.survivor).await?;
-                    memo.insert(c.survivor, n);
-                    n
-                }
-            };
-            c.negative = neg;
+            c.negative = negative.get(&c.survivor).copied().unwrap_or(false);
         }
         stage3::apply_negative(view, &mut cands)?;
         let seeds = stage3::seeds(cands, &req.retrieval);
@@ -924,7 +922,7 @@ impl QueryEngine {
         let mut rows = Vec::with_capacity(want.min(1_024));
         let mut next_cursor = None;
         let mut passed = 0u64;
-        while let Some((eid, e)) = cursor.next_entry() {
+        while let Some((eid, e)) = cursor.next_entry(view).await? {
             let Some(raw) = view.raw_entry(eid, &e) else {
                 continue;
             };

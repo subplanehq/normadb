@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt};
-use normadb_canonical::{EdgeRow, PassageRow, VersionRow};
+use normadb_canonical::{EdgeRow, NodeRow, PassageRow, VersionRow};
 use normadb_sidecar::{FetchedRanges, GraphEntry, PageSet, HAST_UNDATED};
 use normadb_types::{
     effective_interval_around, erased_node_uri, Assertion, Day, EdgeId, HiddenContextMode,
@@ -497,54 +497,93 @@ impl View {
 
     /// A node's identity (not following redirects).
     pub(crate) async fn node_info(&self, node: NodeId) -> Result<Option<Arc<NodeInfo>>> {
-        let cached = self.nodes.lock().get(&node).cloned();
-        if let Some(v) = cached {
-            return Ok(v);
+        Ok(self.node_infos(&[node]).await?.remove(&node).flatten())
+    }
+
+    /// The identities of `nodes` (not following redirects), keyed by node.
+    /// The nodes not yet memoised are looked up together: one row read per
+    /// segment that may hold any of them, segment by segment, each node
+    /// taking its row from the first segment holding it.
+    pub(crate) async fn node_infos(
+        &self,
+        nodes: &[NodeId],
+    ) -> Result<BTreeMap<NodeId, Option<Arc<NodeInfo>>>> {
+        let mut out = BTreeMap::new();
+        let mut missing = BTreeSet::new();
+        {
+            let memo = self.nodes.lock();
+            for &n in nodes {
+                match memo.get(&n) {
+                    Some(v) => {
+                        out.insert(n, v.clone());
+                    }
+                    None => {
+                        missing.insert(n);
+                    }
+                }
+            }
         }
-        let row = match &self.mode {
-            Mode::Reconstructed(snap) => snap.node(node).map(|n| n.row.clone()),
+        if missing.is_empty() {
+            return Ok(out);
+        }
+        let mut rows: BTreeMap<NodeId, NodeRow> = BTreeMap::new();
+        match &self.mode {
+            Mode::Reconstructed(snap) => {
+                for &n in &missing {
+                    if let Some(e) = snap.node(n) {
+                        rows.insert(n, e.row.clone());
+                    }
+                }
+            }
             Mode::Index => {
-                let mut found = None;
                 for (i, seg) in self.commit.segments.iter().enumerate() {
-                    if !seg.may_hold_node_row(node) {
+                    let wanted: Vec<NodeId> = missing
+                        .iter()
+                        .copied()
+                        .filter(|&n| !rows.contains_key(&n) && seg.may_hold_node_row(n))
+                        .collect();
+                    if wanted.is_empty() {
                         continue;
                     }
-                    let mut rows = self.commit.read_nodes(i, &[node]).await?;
-                    if let Some(row) = rows.remove(&node) {
-                        found = Some(row);
-                        break;
+                    for (n, row) in self.commit.read_nodes(i, &wanted).await? {
+                        rows.entry(n).or_insert(row);
                     }
                 }
-                found
-            }
-        };
-        let row = match (&self.mode, row) {
-            (Mode::Index, Some(mut r)) => {
-                if self.commit.erased_nodes().await?.get(&node) == Some(&true) {
-                    r.uri = erased_node_uri(node);
+                if !rows.is_empty() {
+                    let erased = self.commit.erased_nodes().await?;
+                    for (n, r) in &mut rows {
+                        if erased.get(n) == Some(&true) {
+                            r.uri = erased_node_uri(*n);
+                        }
+                    }
                 }
-                Some(r)
             }
-            (_, row) => row,
-        };
-        let info = match row {
-            None => None,
-            Some(r) => {
-                let kind = self.pack().node_kind_by_name(&r.kind).ok_or_else(|| {
-                    NormaError::corrupt(format!("node {node} has undeclared kind {}", r.kind))
-                })?;
-                Some(Arc::new(NodeInfo {
-                    node_id: r.node_id,
-                    uri: r.uri,
-                    kind: r.kind,
-                    scope: r.scope,
-                    class: kind.class,
-                    authority: kind.authority,
-                }))
-            }
-        };
-        self.nodes.lock().insert(node, info.clone());
-        Ok(info)
+        }
+        let mut found = Vec::with_capacity(missing.len());
+        for n in missing {
+            let info = match rows.remove(&n) {
+                None => None,
+                Some(r) => {
+                    let kind = self.pack().node_kind_by_name(&r.kind).ok_or_else(|| {
+                        NormaError::corrupt(format!("node {n} has undeclared kind {}", r.kind))
+                    })?;
+                    Some(Arc::new(NodeInfo {
+                        node_id: r.node_id,
+                        uri: r.uri,
+                        kind: r.kind,
+                        scope: r.scope,
+                        class: kind.class,
+                        authority: kind.authority,
+                    }))
+                }
+            };
+            found.push((n, info));
+        }
+        self.nodes
+            .lock()
+            .extend(found.iter().map(|(n, info)| (*n, info.clone())));
+        out.extend(found);
+        Ok(out)
     }
 
     /// A node's identity from the memo (after [`View::node_info`]).
@@ -1037,19 +1076,18 @@ impl View {
     ) -> Result<Vec<(RawEntry, EntryClass)>> {
         let mut raw = Vec::with_capacity(n.min(1_024));
         while raw.len() < n {
-            let Some((eid, e)) = cursor.next_entry() else {
+            let Some((eid, e)) = cursor.next_entry(self).await? else {
                 break;
             };
             if let Some(r) = self.raw_entry(eid, &e) {
                 raw.push(r);
             }
         }
-        for r in &raw {
-            if let Some(nb) = r.neighbour {
-                let far = self.redirects.resolve(nb);
-                self.node_info(far).await?;
-            }
-        }
+        let far: Vec<NodeId> = raw
+            .iter()
+            .filter_map(|r| r.neighbour.map(|nb| self.redirects.resolve(nb)))
+            .collect();
+        self.node_infos(&far).await?;
         Ok(raw
             .into_iter()
             .map(|r| {

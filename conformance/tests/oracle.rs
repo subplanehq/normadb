@@ -1943,9 +1943,9 @@ async fn run_seed(seed: u64, contexts: usize, prune: bool, tally: &mut Tally) ->
                 *tally.paths.entry(format!("{p:?}")).or_default() += 1;
             }
         }
-        compare(
+        Box::pin(compare(
             &engine, &who, &built.db, &before, &ctx, None, tally, &mut bad,
-        )
+        ))
         .await;
         kept.push(ctx);
     }
@@ -2018,12 +2018,12 @@ async fn run_seed(seed: u64, contexts: usize, prune: bool, tally: &mut Tally) ->
             ));
         }
         if !prune {
-            compare(
+            Box::pin(compare(
                 &engine, &who, &built.db, &before, ctx, None, tally, &mut bad,
-            )
+            ))
             .await;
         }
-        compare(
+        Box::pin(compare(
             &engine,
             &who,
             &built.db,
@@ -2032,7 +2032,7 @@ async fn run_seed(seed: u64, contexts: usize, prune: bool, tally: &mut Tally) ->
             Some(ReplayLevel::Exact),
             tally,
             &mut bad,
-        )
+        ))
         .await;
     }
 
@@ -2042,7 +2042,7 @@ async fn run_seed(seed: u64, contexts: usize, prune: bool, tally: &mut Tally) ->
         let engine = QueryEngine::new(store).with_today(golden_today());
         for ctx in kept.iter().filter(|c| c.o.tx < after_head.tx) {
             tally.reconstructed_contexts += 1;
-            compare(
+            Box::pin(compare(
                 &engine,
                 &who,
                 &built.db,
@@ -2051,7 +2051,7 @@ async fn run_seed(seed: u64, contexts: usize, prune: bool, tally: &mut Tally) ->
                 Some(ReplayLevel::Reconstructed),
                 tally,
                 &mut bad,
-            )
+            ))
             .await;
         }
     }
