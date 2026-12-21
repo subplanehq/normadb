@@ -11,9 +11,7 @@ use serde_json::{json, Value};
 
 use crate::build::{CompactSnapshot, SegmentData, SnapshotView};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
-use crate::commit::changelog::{
-    encode_change_log, encode_view_bytes, put_change_log_best_effort, put_view_bytes, ChangeLog,
-};
+use crate::commit::changelog::{encode_change_log, encode_view_bytes, ChangeLog};
 use crate::commit::committer::{
     add_stats, head_adjacency, head_attrs, take_spill_fault, CachedSnapshot, CommitOutcome,
     Committer, FactCommit, FactResult, MainSegment, State, FOLD_DELTA_CAP,
@@ -24,6 +22,7 @@ use crate::commit::idempotency::record_digests;
 use crate::commit::patches::compute_wal_delta_patch;
 use crate::commit::wal::WalBuildContext;
 
+use super::commit::Published;
 use super::planning::{
     entry_of, group_kind, rule_error, wal_bytes, Admitted, AttemptEnd, FreshOp, Group, WalInput,
     BACKPRESSURE_RULE, MAX_WAL_ATTEMPTS,
@@ -53,8 +52,8 @@ impl Committer {
                 "the write-ahead log holds {entries} entries ({} bytes); flush it first",
                 wal_bytes(head)
             );
-            return Ok(AttemptEnd::Done(
-                pending
+            return Ok(AttemptEnd::Done {
+                outs: pending
                     .iter()
                     .map(|&i| {
                         (
@@ -67,7 +66,8 @@ impl Committer {
                         )
                     })
                     .collect(),
-            ));
+                published: None,
+            });
         }
         let pack = store.read_pack(&head.pack).await?;
         let pre = self.head_snapshot(st, head, sha).await?;
@@ -107,7 +107,10 @@ impl Committer {
             }
         }
         if admitted.is_empty() {
-            return Ok(AttemptEnd::Done(outs));
+            return Ok(AttemptEnd::Done {
+                outs,
+                published: None,
+            });
         }
         let Group {
             tent,
@@ -300,7 +303,7 @@ impl Committer {
                 None
             }
         };
-        let new_sha = match store.commit_prepared_manifest(&prepared).await {
+        let new_sha = match store.publish_prepared_manifest(&prepared).await {
             Ok(Some(h)) => h,
             Ok(None) => {
                 st.wal_floor = st.wal_floor.max(floor);
@@ -317,24 +320,6 @@ impl Committer {
                 return Err(e);
             }
         };
-        let store_arc = Arc::clone(self.store());
-        let log_handle = tokio::spawn(async move {
-            if let Some(bytes) = log_bytes {
-                if let Err(e) = put_change_log_best_effort(&store_arc, tx, bytes).await {
-                    tracing::warn!(tx = %tx, error = %e, "change log write failed (recoverable from the WAL)");
-                }
-            }
-        });
-        let view_store = Arc::clone(self.store());
-        let view_handle = tokio::spawn(async move {
-            if let Some(bytes) = view_bytes {
-                if let Err(e) = put_view_bytes(&view_store, tx, bytes).await {
-                    tracing::warn!(tx = %tx, error = %e, "view write failed (commit is durable)");
-                }
-            } else {
-                tracing::warn!(tx = %tx, "view not encoded (commit is durable)");
-            }
-        });
         st.last_head = Some((tx, new_sha));
         st.drop_chain = Some((tx, next_drop_tx));
         st.wal_floor = st.wal_floor.max(floor);
@@ -390,14 +375,15 @@ impl Committer {
             );
             outs.push((a.index, Ok(o)));
         }
-        if let Err(e) = log_handle.await {
-            tracing::warn!(tx = %tx, error = %e, "change log write task failed");
-        }
-        if let Err(e) = view_handle.await {
-            tracing::warn!(tx = %tx, error = %e, "view write task failed");
-        }
-        tracing::info!(tx = %m.tx, wal = %wal_id, ops = outs.len(), "committed to the write-ahead log");
-        Ok(AttemptEnd::Done(outs))
+        tracing::info!(tx = %m.tx, wal = %wal_id, ops = outs.len(), "published to the write-ahead log");
+        Ok(AttemptEnd::Done {
+            outs,
+            published: Some(Published {
+                tx,
+                view: view_bytes,
+                change_log: log_bytes,
+            }),
+        })
     }
 
     /// Commits a fact commit the committer produced itself through the
@@ -429,11 +415,15 @@ impl Committer {
         }))];
         for _ in 0..MAX_WAL_ATTEMPTS {
             match Box::pin(self.wal_attempt(st, head, sha, &inputs, &[0])).await? {
-                AttemptEnd::Done(mut outs) => {
+                AttemptEnd::Done {
+                    mut outs,
+                    published,
+                } => {
                     let (_, r) = outs
                         .pop()
                         .ok_or_else(|| NormaError::new(ErrorCode::Unavailable, "no outcome"))?;
                     let o = r?;
+                    self.make_durable(published).await?;
                     let (m, _) = self.store().read_manifest_arc(o.tx).await?;
                     return Ok(FactResult {
                         manifest: (*m).clone(),

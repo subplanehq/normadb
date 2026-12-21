@@ -54,6 +54,7 @@ mod client;
 mod config;
 #[cfg(feature = "request-counts")]
 mod counting;
+mod local_dir;
 mod permit;
 mod retry;
 mod uploads;

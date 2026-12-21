@@ -42,7 +42,7 @@ pub use crate::commit::committer::{
 pub use crate::commit::conflict::{is_retryable_conflict, touch_set_of, RETRYABLE_CONFLICT_RULES};
 pub use crate::commit::group::{
     GroupCommitOutcome, GroupCommitter, GroupConfig, GroupOp, StateHash, WalFlushHook,
-    GROUP_MAX_BYTES, GROUP_MAX_OPS, GROUP_MAX_REQUEUES, GROUP_QUEUE_CAP,
+    GROUP_MAX_BYTES, GROUP_MAX_OPS, GROUP_MAX_REQUEUES, GROUP_PIPELINE_DEPTH, GROUP_QUEUE_CAP,
 };
 pub use crate::commit::idempotency::{
     is_idempotency_key, request_digest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,

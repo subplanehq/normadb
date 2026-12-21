@@ -11,9 +11,16 @@
 //! Directory syncs are coalesced per database root: a segment, patch or WAL
 //! file only marks its directories dirty, and the next commit-visible write
 //! (a manifest, or any other key) syncs every dirty directory once before it
-//! publishes, so a group commit pays one directory sync per directory per
-//! group. Nothing names a segment, patch or WAL file before a manifest does,
-//! so a manifest never becomes durable before the files it names.
+//! publishes, while its own staged file is synced, so a group commit pays
+//! one directory sync per directory per group. Nothing names a segment,
+//! patch or WAL file before a manifest does, so a manifest never becomes
+//! durable before the files it names.
+//!
+//! A manifest may be published before its own directory entry is synced
+//! ([`Durability::Published`]); the caller then makes it durable with
+//! [`LocalDurable::flush`] before acknowledging it. The next manifest's
+//! pre-publish sync covers that directory too, so a manifest is never
+//! linked before its predecessor is durable and the log never has a gap.
 //!
 //! A write cut short by a crash leaves its staged file behind.
 //! [`LocalDurable::staged_files`] finds such files for garbage collection,
@@ -68,10 +75,21 @@ pub enum LocalWriteStep<'a> {
 }
 
 /// Observes the steps of durable local writes; used by crash tests to stop
-/// the process, or simulate power loss, between any two steps.
+/// the process, or simulate power loss, between any two steps, and by fault
+/// tests to fail a sync.
 pub trait LocalWriteProbe: Send + Sync + std::fmt::Debug {
     /// Called after each step completes.
     fn observe(&self, step: &LocalWriteStep<'_>);
+
+    /// Called before each file or directory sync of `path`; an error fails
+    /// that sync as the operating system's would.
+    ///
+    /// # Errors
+    ///
+    /// The injected sync failure.
+    fn before_sync(&self, _path: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Where the bytes of a durable write come from.
@@ -92,6 +110,10 @@ pub(crate) enum Publish {
 pub(crate) enum Durability {
     /// Sync the staged bytes and the parent directory before returning.
     Now,
+    /// Sync the staged bytes and every pending directory before publishing,
+    /// and leave the parent directory to the next [`LocalDurable::flush`]:
+    /// the published file is visible but not yet durable.
+    Published,
     /// Sync the staged bytes now and the parent directory before the next
     /// commit-visible write.
     Deferred,
@@ -155,6 +177,12 @@ fn io_err(what: &str, path: &Path, e: &std::io::Error) -> NormaError {
         ErrorCode::Unavailable,
         format!("{what} {}: {e}", path.display()),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn sync_thread_panicked() -> NormaError {
+    NormaError::new(ErrorCode::Unavailable, "a sync thread panicked")
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -265,9 +293,7 @@ impl LocalDurable {
                     ))
                 })?;
             let file = File::open(path).map_err(|e| io_err("cannot open", path, &e))?;
-            file.sync_all()
-                .map_err(|e| io_err("cannot sync", path, &e))?;
-            self.observe(&LocalWriteStep::FileSynced(path));
+            self.sync_file(&file, path)?;
             self.mark_dirty(parent);
         }
         self.flush()
@@ -296,13 +322,12 @@ impl LocalDurable {
                 ))
             })?;
         self.ensure_dirs(parent)?;
-        let staged = self.stage(dest, source, durability != Durability::BestEffort)?;
-        let published = match durability {
-            Durability::Now => self.flush(),
-            Durability::Deferred | Durability::BestEffort => Ok(()),
-        }
-        .and_then(|()| within(deadline, dest))
-        .and_then(|()| self.publish(&staged, dest, publish));
+        let staged = match durability {
+            Durability::Now | Durability::Published => self.stage_while_flushing(dest, source)?,
+            Durability::Deferred => self.stage(dest, source, true)?,
+            Durability::BestEffort => self.stage(dest, source, false)?,
+        };
+        let published = within(deadline, dest).and_then(|()| self.publish(&staged, dest, publish));
         if published.is_err() {
             remove_staged(&staged);
         }
@@ -383,14 +408,41 @@ impl LocalDurable {
         Ok(())
     }
 
+    /// Stages `source` with its contents synced while every pending
+    /// directory is synced: both must finish before the file is published,
+    /// and neither waits for the other.
+    fn stage_while_flushing(&self, dest: &Path, source: &Source) -> Result<PathBuf> {
+        let pending = {
+            let state = self.domain.state.lock();
+            state.running || !state.dirty.is_empty()
+        };
+        if !pending {
+            return self.stage(dest, source, true);
+        }
+        std::thread::scope(|s| {
+            let flushing = s.spawn(|| self.flush());
+            let staged = self.stage(dest, source, true);
+            let flushed = flushing
+                .join()
+                .unwrap_or_else(|_| Err(sync_thread_panicked()));
+            match (staged, flushed) {
+                (Ok(staged), Ok(())) => Ok(staged),
+                (Ok(staged), Err(e)) => {
+                    remove_staged(&staged);
+                    Err(e)
+                }
+                (Err(e), _) => Err(e),
+            }
+        })
+    }
+
     fn stage(&self, dest: &Path, source: &Source, sync_contents: bool) -> Result<PathBuf> {
         let (mut file, staged) = create_staged(dest)?;
         let written = write_source(&mut file, source, &staged);
         let synced = written.and_then(|()| {
             self.observe(&LocalWriteStep::FileWritten(&staged));
             if sync_contents {
-                file.sync_all()
-                    .map_err(|e| io_err("cannot sync", &staged, &e))
+                self.sync_file(&file, &staged)
             } else {
                 Ok(())
             }
@@ -400,10 +452,19 @@ impl LocalDurable {
             remove_staged(&staged);
             return Err(e);
         }
-        if sync_contents {
-            self.observe(&LocalWriteStep::FileSynced(&staged));
-        }
         Ok(staged)
+    }
+
+    fn before_sync(&self, path: &Path) -> std::io::Result<()> {
+        self.probe.as_ref().map_or(Ok(()), |p| p.before_sync(path))
+    }
+
+    fn sync_file(&self, file: &File, path: &Path) -> Result<()> {
+        self.before_sync(path)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| io_err("cannot sync", path, &e))?;
+        self.observe(&LocalWriteStep::FileSynced(path));
+        Ok(())
     }
 
     fn publish(&self, staged: &Path, dest: &Path, publish: Publish) -> Result<bool> {
@@ -436,8 +497,9 @@ impl LocalDurable {
     }
 
     /// Syncs every directory marked dirty before this call, sharing the
-    /// work with concurrent callers.
-    fn flush(&self) -> Result<()> {
+    /// work with concurrent callers: once it returns, every file published
+    /// before the call is durable.
+    pub(crate) fn flush(&self) -> Result<()> {
         let mut state = self.domain.state.lock();
         state.requested += 1;
         let target = state.requested;
@@ -476,15 +538,32 @@ impl LocalDurable {
         }
     }
 
+    /// Syncs `dirs` concurrently, the first on this thread.
     fn sync_dirs(&self, dirs: &BTreeSet<PathBuf>) -> Result<()> {
-        for dir in dirs {
-            match sync_dir(dir) {
-                Ok(()) => self.observe(&LocalWriteStep::DirSynced(dir)),
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(io_err("cannot sync directory", dir, &e)),
+        std::thread::scope(|s| {
+            let mut dirs = dirs.iter();
+            let first = dirs.next();
+            let others: Vec<_> = dirs
+                .map(|d| s.spawn(move || self.sync_one_dir(d)))
+                .collect();
+            let mut result = first.map_or(Ok(()), |d| self.sync_one_dir(d));
+            for other in others {
+                let joined = other.join().unwrap_or_else(|_| Err(sync_thread_panicked()));
+                result = result.and(joined);
             }
+            result
+        })
+    }
+
+    fn sync_one_dir(&self, dir: &Path) -> Result<()> {
+        match self.before_sync(dir).and_then(|()| sync_dir(dir)) {
+            Ok(()) => {
+                self.observe(&LocalWriteStep::DirSynced(dir));
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err("cannot sync directory", dir, &e)),
         }
-        Ok(())
     }
 }
 

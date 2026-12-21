@@ -9,7 +9,7 @@ use normadb_store::{layout, Head};
 use normadb_types::{ErrorCode, NormaError, Result, Tx};
 
 use crate::commit::changelog::{
-    derive_changes_from_wal, encode_change_rows, put_change_log_best_effort,
+    derive_changes_from_wal, encode_change_rows, put_change_log_best_effort, put_view_bytes,
 };
 use crate::commit::committer::{Committer, State};
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
@@ -17,6 +17,15 @@ use crate::commit::idempotency::check_replay;
 
 use super::planning::{group_conflict, AttemptEnd, WalInput, MAX_WAL_ATTEMPTS};
 use super::state::{append_rows, batch_state_hashes, recover_assigned_wal};
+
+/// A write-ahead log commit whose manifest is published, though its
+/// directory entry may not be durable yet, with the records derived from
+/// it that are written once it is.
+pub(crate) struct Published {
+    pub(super) tx: Tx,
+    pub(super) view: Option<bytes::Bytes>,
+    pub(super) change_log: Option<bytes::Bytes>,
+}
 
 impl Committer {
     /// The coalescing wait of the head the committer last committed on
@@ -27,7 +36,8 @@ impl Committer {
     }
 
     /// Commits a group of operations as one write-ahead log commit (spec 03
-    /// §7.3). Each operation gets its own result, in order: an operation
+    /// §7.3) and returns once every successful outcome is durable. Each
+    /// operation gets its own result, in order: an operation
     /// that is already committed returns its original outcome with
     /// `idempotent_replay`; one that fails (a violation, a precondition, a
     /// conflict with an earlier operation of the group) fails alone, and
@@ -43,9 +53,27 @@ impl Committer {
     /// with rule [`crate::commit::GROUP_CONFLICT_RULE`] when it touches what an earlier
     /// operation of the group touches (retry it), `unavailable` with rule
     /// [`crate::commit::BACKPRESSURE_RULE`] when the write-ahead log is full,
-    /// `not_committer` when fenced out, and store errors.
+    /// `not_committer` when fenced out, and store errors, among them
+    /// `unavailable` when the commit could not be made durable (it may
+    /// still be committed).
     pub async fn commit_wal_group(&self, ops: &[GroupOp]) -> Vec<Result<GroupCommitOutcome>> {
+        let (mut results, published) = Box::pin(self.publish_wal_group(ops)).await;
+        self.acknowledge(&mut results, published).await;
+        results
+    }
+
+    /// Commits a group as [`commit_wal_group`](Self::commit_wal_group)
+    /// does, but returns as soon as the manifest is published and the
+    /// commit lock is released, so the next group can be planned and
+    /// written while this one's last directory sync runs. Its outcomes
+    /// must pass through [`acknowledge`](Self::acknowledge) before any
+    /// caller sees them.
+    pub(crate) async fn publish_wal_group(
+        &self,
+        ops: &[GroupOp],
+    ) -> (Vec<Result<GroupCommitOutcome>>, Option<Published>) {
         let mut st = self.lock().await;
+        let mut published = None;
         let inputs: Vec<WalInput<'_>> = ops.iter().map(WalInput::Staged).collect();
         let mut results: Vec<Option<Result<GroupCommitOutcome>>> =
             (0..ops.len()).map(|_| None).collect();
@@ -82,10 +110,11 @@ impl Committer {
                 fast = false;
                 match Box::pin(self.wal_attempt(&mut st, &head.0, head.1, &inputs, &pending)).await
                 {
-                    Ok(AttemptEnd::Done(outs)) => {
+                    Ok(AttemptEnd::Done { outs, published: p }) => {
                         for (i, r) in outs {
                             results[i] = Some(r);
                         }
+                        published = p;
                         done = true;
                         break;
                     }
@@ -109,7 +138,7 @@ impl Committer {
             }
         }
         drop(st);
-        results
+        let results = results
             .into_iter()
             .map(|r| {
                 r.unwrap_or_else(|| {
@@ -119,7 +148,58 @@ impl Committer {
                     ))
                 })
             })
-            .collect()
+            .collect();
+        (results, published)
+    }
+
+    /// Waits until every successful outcome of `results` is durable: the
+    /// published commit, and the earlier commit an idempotent replay names.
+    /// One shared directory sync covers both, since a commit is published
+    /// only after its predecessor is durable. Then writes the published
+    /// commit's head hint, change log and view. When the sync fails, every
+    /// successful outcome becomes that `unavailable` error: the commit is
+    /// not acknowledged, though it may survive.
+    pub(crate) async fn acknowledge(
+        &self,
+        results: &mut [Result<GroupCommitOutcome>],
+        published: Option<Published>,
+    ) {
+        if published.is_none() && !results.iter().any(Result::is_ok) {
+            return;
+        }
+        if let Err(e) = self.make_durable(published).await {
+            for r in results.iter_mut().filter(|r| r.is_ok()) {
+                *r = Err(e.clone());
+            }
+        }
+    }
+
+    pub(super) async fn make_durable(&self, published: Option<Published>) -> Result<()> {
+        let store = &**self.store();
+        let Some(p) = published else {
+            return store.client().sync_published().await;
+        };
+        store.sync_published(p.tx).await?;
+        let tx = p.tx;
+        let change_log = async {
+            if let Some(bytes) = p.change_log {
+                if let Err(e) = put_change_log_best_effort(store, tx, bytes).await {
+                    tracing::warn!(tx = %tx, error = %e, "change log write failed (recoverable from the WAL)");
+                }
+            }
+        };
+        let view = async {
+            match p.view {
+                Some(bytes) => {
+                    if let Err(e) = put_view_bytes(store, tx, bytes).await {
+                        tracing::warn!(tx = %tx, error = %e, "view write failed (commit is durable)");
+                    }
+                }
+                None => tracing::warn!(tx = %tx, "view not encoded (commit is durable)"),
+            }
+        };
+        futures::join!(change_log, view);
+        Ok(())
     }
 
     /// Commits a staged batch through the write-ahead log alone.
