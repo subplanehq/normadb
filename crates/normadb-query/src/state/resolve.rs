@@ -5,6 +5,7 @@ use normadb_pack::DomainPack;
 use normadb_sidecar::bitmaps::{key_acl, key_flag, key_lifecycle, key_tier};
 use normadb_sidecar::{BitmapsSidecar, PatchOverride, PatchSidecar, VersionStateOverride};
 use normadb_types::{Lifecycle, NodeId, NormaError, Result, Tx};
+use normadb_write::build::SnapshotView;
 use roaring::RoaringBitmap;
 
 use crate::acl::{vord_acl_table, SegmentAclLayout, VORD_ACL_TABLE_MIN_SETS};
@@ -155,6 +156,16 @@ pub struct RedirectTable {
 }
 
 impl RedirectTable {
+    /// The table of the nodes of `snap` (one pass over them).
+    #[must_use]
+    pub fn of_snapshot(snap: &dyn SnapshotView) -> Self {
+        let targets = snap
+            .nodes()
+            .filter_map(|n| Some((n.row.node_id, n.states.last()?.row.redirect_to?)))
+            .collect();
+        Self::from_targets(&targets)
+    }
+
     /// Builds the table from each node's current `redirect_to`. Chains
     /// resolve to the final node; a cycle (never admitted by the committer)
     /// stops at the first repeated node.

@@ -104,8 +104,9 @@ over an interval).
   the caller may read, or whose target mention sits in such a version, and it
   omits evidence and target spans on unreadable versions. A mention is
   listed only when the caller can read the version holding it and, by the
-  same rule, the node it resolves to. Endpoint filters
-  (`src_uri`/`src_uris`/`src_uri_prefix`, `dst_uri`/`dst_uris`/
+  same rule, the node it resolves to. `/changes` applies the same rules, at
+  the head, to every row about a node, an edge or a mention. Endpoint
+  filters (`src_uri`/`src_uris`/`src_uri_prefix`, `dst_uri`/`dst_uris`/
   `dst_uri_prefix`) and opt-in fields (`include_*` projections on versions
   and edges, traverse `include_source`, `/changes` `include_created_by`)
   only narrow or annotate rows the caller may already read; they never
@@ -209,7 +210,8 @@ over an interval).
 - **Erasure:** Logical erasure hides content immediately at commit, at every
   read context: a read at an older `tx` no longer sees the content of an
   item erased, or created by a batch withdrawn with `purge`, by any commit
-  up to the head. An older commit whose files still hold such content is
+  up to the head, and `/changes` answers `uri: null` in every row that named
+  an erased node. An older commit whose files still hold such content is
   therefore no longer replayed exactly from the removing commit on: reads
   at it are served *reconstructed* from the head, and `check_exact_replay`
   reports it `replay_unavailable` with reason `erased`. Background

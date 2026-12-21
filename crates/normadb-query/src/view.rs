@@ -196,18 +196,10 @@ impl View {
                 commit.acl_index().satisfied(&ctx.labels),
                 Arc::clone(&commit.redirects),
             ),
-            Mode::Reconstructed(snap) => {
-                let mut targets = BTreeMap::new();
-                for n in snap.nodes() {
-                    if let Some(t) = snap.redirect_target(n.row.node_id) {
-                        targets.insert(n.row.node_id, t);
-                    }
-                }
-                (
-                    satisfied_acl_sets(snap.acl_sets(), &ctx.labels),
-                    Arc::new(RedirectTable::from_targets(&targets)),
-                )
-            }
+            Mode::Reconstructed(snap) => (
+                satisfied_acl_sets(snap.acl_sets(), &ctx.labels),
+                Arc::new(RedirectTable::of_snapshot(&**snap)),
+            ),
         };
         let hidden_context = commit.settings().hidden_context;
         let entry_limit = matches!(mode, Mode::Reconstructed(_));

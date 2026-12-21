@@ -10,13 +10,16 @@ use std::time::Instant;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use normadb_canonical::ChangeRow;
+use normadb_maint::names_erased_node;
+use normadb_query::state::RedirectTable;
 use normadb_query::{
     scan_cursor_tx, LookupRequest, QueryRequest, ReplayRequest, ScanRequest, TextRequest,
     TraverseRequest,
 };
 use normadb_store::{is_missing_object, layout, Manifest};
 use normadb_types::{
-    Day, EdgeId, ErrorCode, MentionId, NodeId, Permission, Sha256, TargetType, Tx, VersionId,
+    AclSetId, Day, EdgeId, ErrorCode, MentionId, NodeId, Permission, Sha256, TargetType, Tx,
+    VersionId,
 };
 use normadb_write::build::SnapshotView;
 use normadb_write::commit::{current_state_hash, read_change_rows};
@@ -25,6 +28,7 @@ use serde_json::{json, Value};
 use super::{pack_json, parse_tx_path, query_params, sha_hex, Reply, St, StrictJson};
 use crate::error::{no_commit, ApiError, ApiResult};
 use crate::extract::{authorize, DbCtx, Need};
+use crate::state::HeadState;
 
 pub(super) fn head_json(m: &Manifest, sha: &Sha256) -> Value {
     json!({
@@ -300,66 +304,157 @@ pub(super) async fn scan(
 const CHANGES_DEFAULT_LIMIT: usize = 1000;
 const CHANGES_MAX_LIMIT: usize = 10_000;
 
-pub(super) fn acl_ok(
-    snap: &dyn SnapshotView,
-    acl: normadb_types::AclSetId,
-    labels: &BTreeSet<String>,
-) -> bool {
+fn acl_ok(snap: &dyn SnapshotView, acl: AclSetId, labels: &BTreeSet<String>) -> bool {
     snap.acl_set(acl).is_some_and(|s| s.satisfies(labels))
 }
 
-pub(super) fn version_visible(snap: &dyn SnapshotView, id: u64, labels: &BTreeSet<String>) -> bool {
-    let Some(vid) = VersionId::new(id) else {
-        return false;
-    };
-    !snap.is_erased(TargetType::Version, id)
+fn version_visible(snap: &dyn SnapshotView, v: VersionId, labels: &BTreeSet<String>) -> bool {
+    !snap.is_erased(TargetType::Version, v.get())
         && snap
-            .version_state(vid)
+            .version_state(v)
             .is_some_and(|s| acl_ok(snap, s.acl_set_id, labels))
 }
 
+/// Whether `labels` allow a version, `None` when it is erased, withdrawn
+/// or unknown.
+fn version_allowed(
+    snap: &dyn SnapshotView,
+    v: VersionId,
+    labels: &BTreeSet<String>,
+) -> Option<bool> {
+    if snap.is_erased(TargetType::Version, v.get()) || snap.version_withdrawn(v) {
+        return None;
+    }
+    let state = snap.version_state(v)?;
+    Some(acl_ok(snap, state.acl_set_id, labels))
+}
+
+/// The nodes a caller's labels withhold, decided once per survivor.
+#[derive(Default)]
+struct WithheldNodes {
+    /// Built (one pass over every node) for the first node without a
+    /// version of its own the labels allow.
+    redirects: Option<RedirectTable>,
+    by_survivor: BTreeMap<NodeId, bool>,
+}
+
+impl WithheldNodes {
+    /// Whether `labels` withhold node `n`, by the rule of edge scans: the
+    /// nodes merged with it have a version, neither erased nor withdrawn,
+    /// and the labels allow none.
+    fn contains(&mut self, snap: &dyn SnapshotView, n: NodeId, labels: &BTreeSet<String>) -> bool {
+        let allowed = |m| {
+            snap.versions_of_node(m)
+                .filter_map(|v| version_allowed(snap, v, labels))
+        };
+        if allowed(n).any(|ok| ok) {
+            return false;
+        }
+        let redirects = self
+            .redirects
+            .get_or_insert_with(|| RedirectTable::of_snapshot(snap));
+        let survivor = redirects.resolve(n);
+        *self.by_survivor.entry(survivor).or_insert_with(|| {
+            let mut class = redirects
+                .members(survivor)
+                .into_iter()
+                .flat_map(allowed)
+                .peekable();
+            class.peek().is_some() && !class.any(|ok| ok)
+        })
+    }
+}
+
 /// Whether a change-log row is about an item the caller can see at the
-/// head (spec 08 §5.5).
-pub(super) fn change_visible(
+/// head (spec 08 §5.5): an edge needs what an edge scan needs, a mention
+/// what a mention scan needs of its version and its resolved node.
+fn change_visible(
     snap: &dyn SnapshotView,
     row: &ChangeRow,
     labels: &BTreeSet<String>,
+    withheld: &mut WithheldNodes,
 ) -> bool {
     match row.entity.as_str() {
-        "version" => version_visible(snap, row.id, labels),
+        "version" => VersionId::new(row.id).is_some_and(|v| version_visible(snap, v, labels)),
         "edge" => {
-            let Some(eid) = EdgeId::new(row.id) else {
+            let Some(id) = EdgeId::new(row.id) else {
                 return false;
             };
+            let (Some(edge), Some(state)) = (snap.edge_content(id), snap.edge_state(id)) else {
+                return false;
+            };
+            let target = edge.dst_mention;
+            let dst = edge
+                .dst_node
+                .or_else(|| target.and_then(|m| snap.mention_target(m)));
+            let anchor = target
+                .and_then(|m| snap.mention_content(m))
+                .map(|m| m.span.version_id);
             !snap.is_erased(TargetType::Edge, row.id)
-                && snap
-                    .edge_state(eid)
-                    .is_some_and(|s| acl_ok(snap, s.acl_set_id, labels))
+                && acl_ok(snap, state.acl_set_id, labels)
+                && anchor.is_none_or(|v| version_allowed(snap, v, labels) != Some(false))
+                && !withheld.contains(snap, edge.src_node, labels)
+                && dst.is_none_or(|n| !withheld.contains(snap, n, labels))
         }
         "mention" => {
-            let Some(mid) = MentionId::new(row.id) else {
+            let Some(id) = MentionId::new(row.id) else {
                 return false;
             };
             !snap.is_erased(TargetType::Mention, row.id)
                 && snap
-                    .mention_content(mid)
-                    .is_some_and(|m| version_visible(snap, m.span.version_id.get(), labels))
+                    .mention_content(id)
+                    .is_some_and(|m| version_visible(snap, m.span.version_id, labels))
+                && snap
+                    .mention_target(id)
+                    .is_none_or(|n| !withheld.contains(snap, n, labels))
         }
-        "node" => {
-            let Some(nid) = u32::try_from(row.id).ok().and_then(NodeId::new) else {
-                return false;
-            };
-            if snap.node(nid).is_none() {
-                return false;
-            }
-            let mut versions = snap.versions_of_node(nid).peekable();
-            versions.peek().is_none() || versions.any(|v| version_visible(snap, v.get(), labels))
-        }
+        "node" => u32::try_from(row.id)
+            .ok()
+            .and_then(NodeId::new)
+            .is_some_and(|n| snap.node(n).is_some() && !withheld.contains(snap, n, labels)),
         _ => false,
     }
 }
 
-pub(super) fn change_json(r: &ChangeRow) -> Value {
+/// The change log as one caller reads it at the head.
+struct ChangeReader {
+    state: HeadState,
+    /// `None` for an auditor, who reads every row.
+    labels: Option<BTreeSet<String>>,
+    withheld: WithheldNodes,
+}
+
+impl ChangeReader {
+    /// The rows of one commit the caller can see, without the URIs of
+    /// erased nodes, as the scrub leaves them.
+    fn read(&mut self, mut rows: Vec<ChangeRow>, include_created_by: bool) -> Vec<Value> {
+        let Self {
+            state,
+            labels,
+            withheld,
+        } = self;
+        let snap = state.snapshot();
+        if let Some(labels) = labels {
+            rows.retain(|r| change_visible(snap, r, labels, withheld));
+        }
+        for r in &mut rows {
+            if names_erased_node(snap, r) {
+                r.uri = None;
+            }
+        }
+        let mut out: Vec<Value> = rows.iter().map(change_json).collect();
+        if include_created_by {
+            for (row, author) in out.iter_mut().zip(created_by(snap, &rows)) {
+                if let Value::Object(m) = row {
+                    m.insert("created_by".to_owned(), json!(author));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn change_json(r: &ChangeRow) -> Value {
     json!({"tx": r.tx, "seq": r.seq, "op": r.op, "entity": r.entity, "id": r.id,
            "uri": r.uri, "batch_id": r.batch_id, "cause": r.cause})
 }
@@ -432,7 +527,7 @@ fn change_author(snap: &dyn SnapshotView, r: &ChangeRow) -> Option<Author> {
 /// batch. A batch is one principal's write, so any row of the same batch
 /// that records a principal names it for the batch's state, node and
 /// other rows; a batch no readable row names stays `None`.
-fn created_by(snap: &dyn SnapshotView, rows: &[&ChangeRow]) -> Vec<Option<String>> {
+fn created_by(snap: &dyn SnapshotView, rows: &[ChangeRow]) -> Vec<Option<String>> {
     let own: Vec<Option<Author>> = rows.iter().map(|r| change_author(snap, r)).collect();
     let mut batches: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     for (r, a) in rows.iter().zip(&own) {
@@ -520,7 +615,11 @@ pub(super) async fn read_changes(
     let state = ctx.db.head_state().await?;
     let head_tx = state.tx().ok_or_else(|| no_commit(&ctx.db.name))?;
     let audit = ctx.identity.has_permission(Permission::Audit);
-    let snap = if audit { None } else { Some(&state) };
+    let mut reader = ChangeReader {
+        state: state.clone(),
+        labels: (!audit).then(|| ctx.identity.labels.clone()),
+        withheld: WithheldNodes::default(),
+    };
     let mut out: Vec<Value> = Vec::new();
     let mut next = from_tx.min(head_tx.get());
     let mut t = from_tx.saturating_add(1);
@@ -529,26 +628,19 @@ pub(super) async fn read_changes(
             t += 1;
             continue;
         };
-        let rows = read_change_rows(&ctx.db.store, tx, state.snapshot()).await?;
-        let visible: Vec<&ChangeRow> = rows
-            .iter()
-            .flatten()
-            .filter(|r| snap.is_none_or(|s| change_visible(s.snapshot(), r, &ctx.identity.labels)))
-            .collect();
-        let authors = if include_created_by {
-            created_by(state.snapshot(), &visible)
-                .into_iter()
-                .map(Some)
-                .collect()
-        } else {
-            vec![None; visible.len()]
-        };
-        for (r, author) in visible.into_iter().zip(authors) {
-            let mut row = change_json(r);
-            if let (Some(author), Value::Object(m)) = (author, &mut row) {
-                m.insert("created_by".to_owned(), json!(author));
-            }
-            out.push(row);
+        if let Some(rows) = read_change_rows(&ctx.db.store, tx, state.snapshot()).await? {
+            let read = tokio::task::spawn_blocking(move || {
+                let page = reader.read(rows, include_created_by);
+                (reader, page)
+            });
+            let (back, page) = read.await.map_err(|e| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!("cannot read the change log: {e}"),
+                )
+            })?;
+            reader = back;
+            out.extend(page);
         }
         next = t;
         t += 1;
