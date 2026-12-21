@@ -122,6 +122,17 @@ any process loses zero committed data:
 - **Maintainer** (one active, fenced): flushes WAL entries into segments,
   compacts levels, runs two-phase GC, and applies physical erasures.
 
+### Request routing
+
+A load balancer in front of several query processes should hash
+consistently on the `{db}` path segment of `/v1/db/{db}/...`, so each
+database keeps hitting the process whose cache, adopted commits and head
+are already warm. The affinity is soft: any process serves any database
+from object storage, so a rebalanced or failed-over database only costs a
+cold start. Routing on scope buys little: scope travels in the JSON
+body, and segments are not partitioned by scope, so every scope of a
+database reads the same files.
+
 ### Write paths
 
 Both paths end in a new immutable manifest and produce identical query answers:
