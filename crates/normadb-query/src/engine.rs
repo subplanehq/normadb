@@ -2,11 +2,7 @@
 //! reconstructed and overlay views) and the read endpoints
 //! (spec 06, spec 08 §5).
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "LRU cache and request memo are O(1) lookups; iteration order never affects output"
-)]
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
