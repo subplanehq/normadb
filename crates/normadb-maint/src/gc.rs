@@ -107,7 +107,8 @@ use normadb_types::{
     ErrorCode, ErrorDetail, MentionId, NormaError, Result, SegmentId, TimestampUs, Tx,
 };
 use normadb_write::build::segment::{load_segment_data, load_wal_data, LoadScope, SegmentData};
-use normadb_write::build::DatabaseSnapshot;
+use normadb_write::build::snapshot::parse_target_type;
+use normadb_write::build::{removal_reaches, DatabaseSnapshot, Removed};
 use normadb_write::commit::Committer;
 use serde::{Deserialize, Serialize};
 
@@ -954,11 +955,40 @@ async fn lost_to_erasure(store: &DatabaseStore, m: &Manifest, path: &str) -> Res
             .any(|n| ids.node.is_some_and(|[a, b]| a <= n.get() && n.get() <= b)))
 }
 
+/// Whether a commit after `m` erases or purges content `m` holds
+/// ([`removal_reaches`]): from that commit on, logical erasure hides the
+/// content `m`'s files still hold, so `m` is no longer replayed exactly.
+async fn reached_by_removal(store: &DatabaseStore, m: &Manifest) -> Result<bool> {
+    let Some(head_tx) = store.find_head_tx(None).await? else {
+        return Ok(false);
+    };
+    if head_tx <= m.tx {
+        return Ok(false);
+    }
+    let (head, _) = store.read_manifest_arc(head_tx).await?;
+    let snap = DatabaseSnapshot::load_without_shadows(store, &head).await?;
+    let erasures: Vec<_> = snap.erasures().collect();
+    let withdrawals: Vec<_> = snap.withdrawals().filter(|w| w.purge).collect();
+    let removed = erasures
+        .iter()
+        .filter_map(|e| {
+            parse_target_type(&e.target_type).map(|t| Removed::Item(t, e.target_id, e.tx))
+        })
+        .chain(
+            withdrawals
+                .iter()
+                .map(|w| Removed::Batch(w.batch_id.as_str(), w.tx)),
+        );
+    removal_reaches(store, m, removed).await
+}
+
 /// Whether commit `tx` is still exactly replayable: its manifest and every
-/// file it names exist. Otherwise `replay_unavailable`, with the reason
-/// `erased` when the segment or log entry that lost the file holds an item
-/// the head erases or purges, so that erasure forced its collection
-/// (spec 07 §5, D28), else `retention`.
+/// file it names exist, and no later commit erases or purges content it
+/// holds. Otherwise `replay_unavailable`, with the reason `erased` when a
+/// later erasure or purge reaches the commit, or when the segment or log
+/// entry that lost the file holds an item the head erases or purges, so
+/// that erasure forced its collection (spec 07 §5, D28), else
+/// `retention`.
 ///
 /// # Errors
 ///
@@ -983,6 +1013,13 @@ pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    if reached_by_removal(store, &manifest).await? {
+        return Err(NormaError::with_details(
+            ErrorCode::ReplayUnavailable,
+            format!("commit {tx} cannot be replayed exactly: a later commit erases or purges content it holds"),
+            vec![ErrorDetail::rule("erased", "a later erasure or purge reaches it")],
+        ));
+    }
     let probes: Vec<_> = manifest
         .files()
         .map(|f| async move {
