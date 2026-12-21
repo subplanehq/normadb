@@ -9,6 +9,9 @@ atomic commits advance the manifest log through one fenced writer.
   canonical Parquet files and `.nrmx` sidecars, and returns a `CommitRequest`.
 - `commit`: committer. Validates kernel and pack invariants, applies triggers,
   patches, reviews, and group WAL entries, and advances the manifest.
+  `GroupCommitter` pipelines groups: the next group is planned and written
+  while the previous group's last directory sync runs, and each group is
+  answered in commit order once it is durable.
 
 ## Entry points
 

@@ -138,8 +138,13 @@ pub(super) struct Admitted {
 }
 
 pub(super) enum AttemptEnd {
-    Done(Vec<(usize, Result<GroupCommitOutcome>)>),
-    Retry { stale: bool },
+    Done {
+        outs: Vec<(usize, Result<GroupCommitOutcome>)>,
+        published: Option<super::commit::Published>,
+    },
+    Retry {
+        stale: bool,
+    },
 }
 
 pub(super) struct Group<'a> {

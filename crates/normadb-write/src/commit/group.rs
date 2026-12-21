@@ -8,6 +8,15 @@
 //! trips are in flight waits in the channel and joins the next group, up to
 //! [`GroupConfig::max_ops`] operations and [`GroupConfig::max_bytes`] bytes.
 //! Each operation gets its own result: a sibling's failure never fails it.
+//!
+//! Commits are pipelined across full groups. The coordinator hands a group
+//! whose manifest is published to an acknowledger that runs beside it in
+//! the same task. When the queue already holds a full next group, it plans
+//! that group at once, so group N+1 is validated, encoded and written while
+//! group N's last directory sync runs; otherwise it waits until group N is
+//! answered, so N's callers can join N+1 and groups stay large. The acknowledger answers groups one
+//! at a time, in commit order, each only once it is durable; group N+1's
+//! manifest is itself published only after group N is durable.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -30,6 +39,9 @@ pub const GROUP_QUEUE_CAP: usize = 1024;
 pub const GROUP_MAX_OPS: usize = 128;
 /// Most staged bytes (estimated) in one group commit.
 pub const GROUP_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Published groups that may wait for the acknowledger before the
+/// coordinator stops planning new ones.
+pub const GROUP_PIPELINE_DEPTH: usize = 2;
 /// How often an operation that conflicted with a sibling of its group is
 /// retried in a later group before its conflict is returned.
 pub const GROUP_MAX_REQUEUES: u32 = 8;
@@ -203,11 +215,37 @@ impl Default for GroupConfig {
     }
 }
 
+type Reply = oneshot::Sender<Result<GroupCommitOutcome>>;
+
 struct Request {
     op: GroupOp,
     bytes: usize,
     requeues: u32,
-    reply: oneshot::Sender<Result<GroupCommitOutcome>>,
+    reply: Reply,
+}
+
+struct PublishedGroup {
+    replies: Vec<Reply>,
+    results: Vec<Result<GroupCommitOutcome>>,
+    commit: Option<crate::commit::wal_commit::Published>,
+    answered: oneshot::Sender<()>,
+}
+
+fn is_full(pending: &VecDeque<Request>, config: &GroupConfig) -> bool {
+    pending.len() >= config.max_ops
+        || pending
+            .iter()
+            .fold(0usize, |b, r| b.saturating_add(r.bytes))
+            >= config.max_bytes
+}
+
+fn fill(pending: &mut VecDeque<Request>, rx: &mut mpsc::Receiver<Request>, config: &GroupConfig) {
+    while !is_full(pending, config) {
+        match rx.try_recv() {
+            Ok(r) => pending.push_back(r),
+            Err(_) => break,
+        }
+    }
 }
 
 /// The group committer of one database; see the module documentation.
@@ -318,14 +356,47 @@ impl Drop for GroupCommitter {
     }
 }
 
+async fn acknowledge(committer: &Committer, mut rx: mpsc::Receiver<PublishedGroup>) {
+    while let Some(mut p) = rx.recv().await {
+        committer.acknowledge(&mut p.results, p.commit).await;
+        for (reply, result) in p.replies.into_iter().zip(p.results) {
+            if reply.send(result).is_err() {
+                tracing::debug!("a group commit caller went away");
+            }
+        }
+        drop(p.answered);
+    }
+}
+
 async fn coordinate(
     committer: Arc<Committer>,
     config: GroupConfig,
     flush_hook: Option<Arc<dyn WalFlushHook>>,
+    rx: mpsc::Receiver<Request>,
+) {
+    let (acks, acks_rx) = mpsc::channel(GROUP_PIPELINE_DEPTH);
+    tokio::join!(
+        plan(&committer, config, flush_hook, rx, acks),
+        acknowledge(&committer, acks_rx),
+    );
+}
+
+async fn plan(
+    committer: &Committer,
+    config: GroupConfig,
+    flush_hook: Option<Arc<dyn WalFlushHook>>,
     mut rx: mpsc::Receiver<Request>,
+    acks: mpsc::Sender<PublishedGroup>,
 ) {
     let mut pending: VecDeque<Request> = VecDeque::new();
+    let mut answered: Option<oneshot::Receiver<()>> = None;
     loop {
+        if let Some(previous) = answered.take() {
+            fill(&mut pending, &mut rx, &config);
+            if !is_full(&pending, &config) {
+                previous.await.unwrap_or(());
+            }
+        }
         if pending.is_empty() {
             match rx.recv().await {
                 Some(r) => pending.push_back(r),
@@ -340,23 +411,13 @@ async fn coordinate(
             }
         }
         for _ in 0..4 {
-            while pending.len() < config.max_ops {
-                match rx.try_recv() {
-                    Ok(r) => pending.push_back(r),
-                    Err(_) => break,
-                }
-            }
-            if pending.len() >= config.max_ops {
+            fill(&mut pending, &mut rx, &config);
+            if is_full(&pending, &config) {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        while pending.len() < config.max_ops {
-            match rx.try_recv() {
-                Ok(r) => pending.push_back(r),
-                Err(_) => break,
-            }
-        }
+        fill(&mut pending, &mut rx, &config);
         let mut group: Vec<Request> = Vec::new();
         let mut bytes = 0usize;
         while let Some(r) = pending.pop_front() {
@@ -371,18 +432,26 @@ async fn coordinate(
             group.push(r);
         }
         let ops: Vec<GroupOp> = group.iter().map(|r| r.op.clone()).collect();
-        let mut results = Box::pin(committer.commit_wal_group(&ops)).await;
+        let (mut results, mut commit) = Box::pin(committer.publish_wal_group(&ops)).await;
         if let Some(hook) = &flush_hook {
             if results
                 .iter()
                 .any(|r| r.as_ref().err().is_some_and(is_backpressure))
             {
                 match hook.flush().await {
-                    Ok(()) => results = Box::pin(committer.commit_wal_group(&ops)).await,
+                    Ok(()) => (results, commit) = Box::pin(committer.publish_wal_group(&ops)).await,
                     Err(e) => tracing::warn!(error = %e, "back-pressure flush failed"),
                 }
             }
         }
+        let (answered_tx, answered_rx) = oneshot::channel();
+        answered = Some(answered_rx);
+        let mut published = PublishedGroup {
+            replies: Vec::with_capacity(group.len()),
+            results: Vec::with_capacity(group.len()),
+            commit,
+            answered: answered_tx,
+        };
         let mut requeue = Vec::new();
         for (mut r, result) in group.into_iter().zip(results) {
             match result {
@@ -391,11 +460,13 @@ async fn coordinate(
                     requeue.push(r);
                 }
                 result => {
-                    if r.reply.send(result).is_err() {
-                        tracing::debug!("a group commit caller went away");
-                    }
+                    published.replies.push(r.reply);
+                    published.results.push(result);
                 }
             }
+        }
+        if acks.send(published).await.is_err() {
+            tracing::warn!("the group commit acknowledger stopped; outcomes dropped");
         }
         for r in requeue.into_iter().rev() {
             pending.push_front(r);
