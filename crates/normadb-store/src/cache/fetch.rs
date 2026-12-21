@@ -14,11 +14,10 @@ use crate::backend::ObjectStoreClient;
 use crate::manifest::FileRef;
 
 use super::flight::{await_cold_fetch, ColdFetch, ColdFetchRole};
-use super::verified::{verify_hash, verify_with, StreamedBlocks, StreamedFile};
+use super::verified::{verify_hash, StreamedBlocks, StreamedFile};
 use super::{
     assemble, block_capacity, block_count, block_range, covering_blocks, len_u64, usize_of,
-    BlockKey, FileKey, RangeVerifier, TwoTierCache, Verification, BLOCK_SIZE, COLD_FILL_MAX_BYTES,
-    COLD_FILL_RING_DIVISOR,
+    BlockKey, FileKey, TwoTierCache, BLOCK_SIZE, COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR,
 };
 
 fn slice_blocks(file: &FileRef, bytes: &Bytes, blocks: &[u64]) -> Result<Vec<(u64, Bytes)>> {
@@ -150,33 +149,33 @@ impl TwoTierCache {
         }
     }
 
-    /// Reads `range` of `file`, verified as `verification` says before any
-    /// byte is admitted or returned.
+    /// Reads `range` of `file`, verified before any byte is admitted or
+    /// returned: against persisted or recorded block digests, or against
+    /// the whole-file SHA-256 (see the module docs).
     ///
     /// # Errors
     ///
-    /// `corrupt` when the bytes fail `verification`, `invalid_request` for a
+    /// `corrupt` when the bytes fail verification, `invalid_request` for a
     /// range outside the file, and store errors.
     pub async fn read_range(
         &self,
         client: &ObjectStoreClient,
         file: &FileRef,
         range: Range<u64>,
-        verification: &Verification,
     ) -> Result<Bytes> {
-        self.read_range_with(client, file, range, verification, false)
-            .await
+        self.read_range_with(client, file, range, false).await
     }
 
-    /// [`TwoTierCache::read_range`] with [`Verification::FullFile`], for a
-    /// reader that will go on to read much of the file range by range (a
-    /// lazily opened sidecar): when this read is the first touch of a large
-    /// file, and so streams it whole to record its block digests, it admits
-    /// every verified block to the ring instead of only those covering
-    /// `range`, provided the file fits [`TwoTierCache::fills_whole_file`].
-    /// The later range reads are then served from the ring rather than each
-    /// paying an object-store round trip for one block. Otherwise it is
-    /// exactly [`TwoTierCache::read_range`].
+    /// [`TwoTierCache::read_range`] for a reader that will go on to read
+    /// much of the file range by range (a lazily opened sidecar): when no
+    /// block digests are known for a large file, so this read streams it
+    /// whole to record them, it admits every verified block to the ring
+    /// instead of only those covering `range`, provided the file fits
+    /// [`TwoTierCache::fills_whole_file`]. The later range reads are then
+    /// served from the ring rather than each paying an object-store round
+    /// trip for one block. With block digests known (persisted, or
+    /// recorded earlier), only the covering blocks are fetched, exactly as
+    /// [`TwoTierCache::read_range`] does.
     ///
     /// # Errors
     ///
@@ -187,8 +186,7 @@ impl TwoTierCache {
         file: &FileRef,
         range: Range<u64>,
     ) -> Result<Bytes> {
-        self.read_range_with(client, file, range, &Verification::FullFile, true)
-            .await
+        self.read_range_with(client, file, range, true).await
     }
 
     /// Whether a filling cold read ([`TwoTierCache::read_range_filling`])
@@ -207,7 +205,6 @@ impl TwoTierCache {
         client: &ObjectStoreClient,
         file: &FileRef,
         range: Range<u64>,
-        verification: &Verification,
         fill: bool,
     ) -> Result<Bytes> {
         if let Some(b) = self.lookup_range_async(file, &range).await? {
@@ -218,18 +215,10 @@ impl TwoTierCache {
         loop {
             let (mut parts, missing) = self.ring_parts(&key, &range).await?;
             if !missing.is_empty() {
-                let fetched = match verification {
-                    Verification::Caller(v) => {
-                        self.fetch_blocks_caller(client, file, &missing, v).await?
-                    }
-                    Verification::FullFile => {
-                        match self.fetch_blocks_full(client, file, &missing, fill).await? {
-                            Some(fetched) => fetched,
-                            None => continue,
-                        }
-                    }
-                };
-                parts.extend(fetched);
+                match self.fetch_blocks(client, file, &missing, fill).await? {
+                    Some(fetched) => parts.extend(fetched),
+                    None => continue,
+                }
             }
             parts.sort_unstable_by_key(|(b, _)| *b);
             return assemble(&range, &parts);
@@ -258,47 +247,15 @@ impl TwoTierCache {
         Ok((parts, missing))
     }
 
-    async fn fetch_blocks_caller(
-        &self,
-        client: &ObjectStoreClient,
-        file: &FileRef,
-        missing: &[u64],
-        verifier: &Arc<dyn RangeVerifier>,
-    ) -> Result<Vec<(u64, Bytes)>> {
-        let key = FileKey::of(file);
-        let fetched = futures::future::try_join_all(missing.iter().map(|&b| {
-            let r = block_range(b, file.size);
-            async move {
-                let data = client.get_range(&file.path, r.clone()).await?;
-                let verified = verify_with(verifier.as_ref(), file, r, data)?;
-                Ok::<_, NormaError>((b, verified))
-            }
-        }))
-        .await?;
-        let mut out = Vec::with_capacity(fetched.len());
-        for (b, verified) in fetched {
-            let data = verified.clone().into_bytes();
-            self.ring_admit(
-                BlockKey {
-                    file: key.clone(),
-                    block: b,
-                },
-                verified,
-            )
-            .await;
-            out.push((b, data));
-        }
-        Ok(out)
-    }
-
-    /// Fetches the `missing` blocks of `file`, verified against its
-    /// whole-file SHA-256. On the first touch of a large file, `fill` asks
+    /// Fetches the `missing` blocks of `file`, verified against its block
+    /// digests when they are known, else against its whole-file SHA-256.
+    /// On the first touch of a large file without digests, `fill` asks
     /// to admit every block of the streamed file (see
     /// [`TwoTierCache::read_range_filling`]). `Ok(None)` asks the caller to
     /// look the blocks up again: another caller's first touch has just
     /// recorded the file's block digests and admitted blocks, or was
     /// cancelled.
-    async fn fetch_blocks_full(
+    async fn fetch_blocks(
         &self,
         client: &ObjectStoreClient,
         file: &FileRef,
@@ -306,7 +263,7 @@ impl TwoTierCache {
         fill: bool,
     ) -> Result<Option<Vec<(u64, Bytes)>>> {
         let key = FileKey::of(file);
-        if let Some(digests) = self.block_digests(&key) {
+        if let Some(digests) = self.range_digests(file) {
             return self
                 .fetch_blocks_by_digest(client, file, missing, &digests)
                 .await
@@ -325,7 +282,7 @@ impl TwoTierCache {
                 };
             }
         };
-        if self.block_digests(&key).is_some() {
+        if self.range_digests(file).is_some() {
             drop(guard);
             return Ok(None);
         }
@@ -382,6 +339,18 @@ impl TwoTierCache {
         ))
     }
 
+    /// The block digests a range read of `file` is verified against: none
+    /// for a file of one block, which is read whole in one request instead.
+    fn range_digests(&self, file: &FileRef) -> Option<Arc<[Sha256]>> {
+        (file.size > BLOCK_SIZE)
+            .then(|| self.block_digests(&FileKey::of(file)))
+            .flatten()
+    }
+
+    /// Fetches the `missing` blocks of `file` (sorted) and checks each
+    /// against its digest in `digests`. A block whose digest names an
+    /// orphan block file of a disk-backed ring is read back from it;
+    /// every other run of adjacent blocks costs one ranged GET.
     async fn fetch_blocks_by_digest(
         &self,
         client: &ObjectStoreClient,
@@ -390,29 +359,61 @@ impl TwoTierCache {
         digests: &Arc<[Sha256]>,
     ) -> Result<Vec<(u64, Bytes)>> {
         let key = FileKey::of(file);
-        let fetched = futures::future::try_join_all(missing.iter().map(|&b| {
+        let want = |b: u64| {
+            usize_of(b)
+                .ok()
+                .and_then(|i| digests.get(i).copied())
+                .ok_or_else(|| {
+                    NormaError::corrupt(format!("{}: block {b} has no digest", file.path))
+                })
+        };
+        let mut out = Vec::with_capacity(missing.len());
+        let mut to_fetch = Vec::with_capacity(missing.len());
+        for &b in missing {
+            let digest = want(b)?;
             let r = block_range(b, file.size);
-            let digests = Arc::clone(digests);
-            async move {
-                let want = usize_of(b)
-                    .ok()
-                    .and_then(|i| digests.get(i).copied())
-                    .ok_or_else(|| {
-                        NormaError::corrupt(format!("{}: block {b} out of range", file.path))
-                    })?;
-                let data = client.get_range(&file.path, r.clone()).await?;
-                let verified = verify_hash(
-                    &format!("{}: block {b} ({r:?})", file.path),
-                    r.end - r.start,
-                    &want,
-                    data,
-                )?;
-                Ok::<_, NormaError>((b, verified))
+            match self.adopt_orphan(&digest, r.end - r.start).await {
+                Some(verified) => {
+                    let block = BlockKey {
+                        file: key.clone(),
+                        block: b,
+                    };
+                    self.ring_admit(block, verified.clone()).await;
+                    out.push((b, verified.into_bytes()));
+                }
+                None => to_fetch.push(b),
             }
-        }))
+        }
+        let fetched = futures::future::try_join_all(block_runs(&to_fetch).into_iter().map(
+            |run| async move {
+                let first = block_range(run.start, file.size);
+                let last = block_range(run.end - 1, file.size);
+                let data = client.get_range(&file.path, first.start..last.end).await?;
+                if len_u64(&data) != last.end - first.start {
+                    return Err(NormaError::corrupt(format!(
+                        "{}: ranged read returned {} bytes, expected {}",
+                        file.path,
+                        data.len(),
+                        last.end - first.start
+                    )));
+                }
+                let mut blocks = Vec::with_capacity(block_capacity(run.end - run.start));
+                for b in run {
+                    let r = block_range(b, file.size);
+                    let at = usize_of(r.start - first.start)?..usize_of(r.end - first.start)?;
+                    let verified = verify_hash(
+                        &format!("{}: block {b} ({r:?})", file.path),
+                        r.end - r.start,
+                        &want(b)?,
+                        data.slice(at),
+                    )?;
+                    blocks.push((b, verified));
+                }
+                Ok::<_, NormaError>(blocks)
+            },
+        ))
         .await?;
-        let mut out = Vec::with_capacity(fetched.len());
-        for (b, verified) in fetched {
+        for (b, verified) in fetched.into_iter().flatten() {
             let data = verified.clone().into_bytes();
             self.ring_admit(
                 BlockKey {
@@ -426,6 +427,18 @@ impl TwoTierCache {
         }
         Ok(out)
     }
+}
+
+/// The runs of adjacent block indexes in sorted `blocks`.
+fn block_runs(blocks: &[u64]) -> Vec<Range<u64>> {
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    for &b in blocks {
+        match runs.last_mut() {
+            Some(run) if run.end == b => run.end = b + 1,
+            _ => runs.push(b..b + 1),
+        }
+    }
+    runs
 }
 
 /// Streams `file`, verifying its size and SHA-256, and returns the per-block

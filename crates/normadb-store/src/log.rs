@@ -27,11 +27,11 @@ pub use head::Head;
 use head::HeadState;
 
 use crate::backend::{read_local_file, verify_bytes, ObjectMeta, ObjectStoreClient};
-use crate::cache::{warm_pinned, TwoTierCache, Verification};
+use crate::cache::{warm_pinned, TwoTierCache};
 use crate::is_missing_object;
 use crate::layout;
-use crate::manifest::{FileRef, Manifest, PackRef, ACCEPTED_MANIFEST_FORMATS};
-use crate::manifest_cache::{estimate_manifest_bytes, ManifestCache};
+use crate::manifest::{FileRef, PackRef};
+use crate::manifest_cache::ManifestCache;
 use crate::reader::CachedByteRangeReader;
 use crate::records::{
     from_record_bytes, to_record_bytes, CommitPin, DbMarker, DeletingMarker, DraftRecord, GcPlan,
@@ -39,10 +39,11 @@ use crate::records::{
 };
 
 mod commits;
+mod digests;
+mod manifests;
 
-const CHAIN_CAPACITY_HINT: usize = 4096;
-/// Concurrent manifest reads during chain verification.
-const CHAIN_READ_CONCURRENCY: usize = 16;
+pub use manifests::UncachedManifest;
+
 /// Concurrent small-record reads (leases, pins) and staging deletes.
 const RECORD_IO_CONCURRENCY: usize = 16;
 /// Concurrent pinned-tier loads when warming a manifest's files.
@@ -236,144 +237,6 @@ impl DatabaseStore {
             .await?;
         self.inner.hint_tx.fetch_max(tx.get(), Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Reads manifest `tx` and its hash, shared. Checks that `tx` matches
-    /// the key and that the manifest is individually valid (`format = 1`,
-    /// segment order, ...). Missing is `not_found`; invalid is `corrupt`.
-    ///
-    /// # Errors
-    ///
-    /// `not_found` when manifest `tx` is missing, `corrupt` when it is invalid
-    /// or names another `tx`, and store errors.
-    pub async fn read_manifest_arc(&self, tx: Tx) -> Result<(Arc<Manifest>, Sha256)> {
-        if let Some(hit) = self.cached_manifest(tx) {
-            return Ok(hit);
-        }
-        let path = layout::manifest_path(tx);
-        let bytes = self.client().get(&path).await?;
-        let sha = Sha256::digest(&bytes);
-        let m = Manifest::from_bytes(&bytes)
-            .map_err(|e| NormaError::corrupt(format!("{path}: {}", e.message())))?;
-        if m.tx != tx {
-            return Err(NormaError::corrupt(format!(
-                "{path} holds manifest for tx {}",
-                m.tx
-            )));
-        }
-        if !ACCEPTED_MANIFEST_FORMATS.contains(&m.format) {
-            return Err(NormaError::corrupt(format!(
-                "{path}: unsupported format {}",
-                m.format
-            )));
-        }
-        m.validate_self()?;
-        let m = Arc::new(m);
-        self.cache_manifest(Arc::clone(&m), sha, bytes.len());
-        Ok((m, sha))
-    }
-
-    /// Reads manifest `tx` and its hash (see
-    /// [`DatabaseStore::read_manifest_arc`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`DatabaseStore::read_manifest_arc`].
-    pub async fn read_manifest(&self, tx: Tx) -> Result<(Manifest, Sha256)> {
-        let (m, h) = self.read_manifest_arc(tx).await?;
-        Ok(((*m).clone(), h))
-    }
-
-    /// Manifest `tx` and its hash when the shared manifest cache holds
-    /// it, without reading the object store.
-    #[must_use]
-    pub fn cached_manifest(&self, tx: Tx) -> Option<(Arc<Manifest>, Sha256)> {
-        let db = self.inner.db_id.get()?;
-        self.inner.manifests.get(*db, tx)
-    }
-
-    fn cache_manifest(&self, m: Arc<Manifest>, sha: Sha256, json_len: usize) {
-        self.inner.client.bind_database(m.db_id);
-        let db_id = *self.inner.db_id.get_or_init(|| m.db_id);
-        if db_id == m.db_id {
-            let tx = m.tx;
-            self.inner
-                .manifests
-                .insert(db_id, tx, m, sha, estimate_manifest_bytes(json_len));
-        }
-    }
-
-    /// Verifies the chain `from_tx..=to_tx`: every manifest exists (no gaps)
-    /// and each is a valid successor of the one before (hash link,
-    /// `committed_at`, `writer.epoch`, ID marks). Returns `(tx, hash)` for
-    /// each.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when `from_tx > to_tx`, `corrupt` for a gap or a
-    /// broken link, and store errors.
-    pub async fn verify_chain(&self, from_tx: Tx, to_tx: Tx) -> Result<Vec<(Tx, Sha256)>> {
-        if from_tx > to_tx {
-            return Err(NormaError::invalid_request(format!(
-                "empty chain range {from_tx}..={to_tx}"
-            )));
-        }
-        let span = to_tx.get().saturating_sub(from_tx.get()).saturating_add(1);
-        let mut out = Vec::with_capacity(
-            usize::try_from(span).map_or(CHAIN_CAPACITY_HINT, |n| n.min(CHAIN_CAPACITY_HINT)),
-        );
-        let mut prev: Option<(Arc<Manifest>, Sha256)> = None;
-        let mut stream = futures::stream::iter(from_tx.get()..=to_tx.get())
-            .map(|t| async move {
-                let tx = Tx::try_new(t)?;
-                match self.read_manifest_arc(tx).await {
-                    Err(e) if is_missing_object(&e) => Err(NormaError::corrupt(format!(
-                        "manifest {tx} is missing: the log has a gap"
-                    ))),
-                    r => r,
-                }
-            })
-            .buffered(CHAIN_READ_CONCURRENCY);
-        while let Some(r) = stream.next().await {
-            let (m, h) = r?;
-            if let Some((p, ph)) = &prev {
-                m.validate_link(p, *ph)?;
-            }
-            out.push((m.tx, h));
-            prev = Some((m, h));
-        }
-        Ok(out)
-    }
-
-    /// The greatest `tx` with `committed_at <= ts` (spec 01 §5.3), by binary
-    /// search over `1..=head`; `None` if every commit is later than `ts` or
-    /// the log is empty.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`DatabaseStore::read_manifest_arc`] for the probed
-    /// manifests, and store errors.
-    pub async fn resolve_tx_at_timestamp(&self, ts: TimestampUs) -> Result<Option<Tx>> {
-        let Some(head) = self.find_head_tx(None).await? else {
-            return Ok(None);
-        };
-        let at = |t: u64| async move {
-            let (m, _) = self.read_manifest_arc(Tx::try_new(t)?).await?;
-            Ok::<_, NormaError>(m.committed_at)
-        };
-        if at(1).await? > ts {
-            return Ok(None);
-        }
-        let (mut lo, mut hi) = (1u64, head.get());
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if at(mid).await? <= ts {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        Ok(Tx::new(lo))
     }
 
     /// Writes `packs/<pack_hash>.toml` (the pack's TOML text) if absent and
@@ -583,17 +446,10 @@ impl DatabaseStore {
     ///
     /// # Errors
     ///
-    /// `corrupt` when the bytes fail `verification`, `invalid_request` for a
+    /// `corrupt` when the bytes fail verification, `invalid_request` for a
     /// range outside the file, and store errors.
-    pub async fn read_range(
-        &self,
-        file: &FileRef,
-        range: Range<u64>,
-        verification: &Verification,
-    ) -> Result<Bytes> {
-        self.cache()
-            .read_range(self.client(), file, range, verification)
-            .await
+    pub async fn read_range(&self, file: &FileRef, range: Range<u64>) -> Result<Bytes> {
+        self.cache().read_range(self.client(), file, range).await
     }
 
     /// Reads `range` of a manifest-named file, verified against its

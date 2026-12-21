@@ -29,13 +29,28 @@ only physical erasure removes content that is already logically erased.
   A pin it returns keeps its files from every sweep that is not forced.
   A pin can therefore save a commit that has left retention until its
   plan comes due, which is `grace_secs` after planning.
+- A segment list (`lists/<sha256>.json`, manifest format 4) is live
+  while the root of a retained or pinned manifest names it, and is swept
+  like any other unreferenced file once none does. Erasure never forces a
+  list, because lists hold no item content.
+  - A commit rewrites only the lists it changes, by overwrite before its
+    root, which refreshes their grace window.
+  - A changed list makes the commit a drop commit, so the `prev_drop_tx`
+    walk still reaches every manifest that named it.
+  - Below the floor, the floor search reads a manifest's root alone once
+    its lists are gone, and the erase-commit lookup always reads roots
+    only.
 - A crash during a `file://` write leaves a staged `<key>#<n>` file that
   listings never show. `gc_sweep` removes each one last modified at least
   `grace_secs`, and never less than `STAGED_MIN_AGE_SECS` (one hour), ago
   by store time; a write still in progress is never that old.
 - `wal_flush`: flush log entries into a level-0 segment.
 - `verify`: `verify(store, checks)` with `VerifyCheck` `chain`, `files`,
-  `rebuild`, `invariants`, `oracle`; returns a `VerifyReport`. Each
+  `rebuild`, `invariants`, `oracle`; returns a `VerifyReport`.
+  - `chain` checks links from manifest roots and drop history wherever
+    both manifests still have their segment lists.
+  - `files` also checks every segment list of the head.
+  - `rebuild` also recomputes each segment's block digests sidecar. Each
   `CheckResult` lists `issues`, which fail it, and `warnings`, which do
   not: `files` warns with `bucket_versioning` when the store reports
   object versions, since erasure is then not physical
@@ -48,7 +63,7 @@ only physical erasure removes content that is already logically erased.
 
 ## Tests
 
-`tests/compaction.rs`, `added_vectors.rs`, `gc.rs`, `gc_races.rs`, `verify.rs`,
+`tests/compaction.rs`, `added_vectors.rs`, `gc.rs`, `gc_lists.rs`, `gc_races.rs`, `verify.rs`,
 `pack_migration.rs`, `stale_lexical.rs`, `format_v2.rs`, `tritemporal.rs`. `tests/chaos.rs` runs fault injection,
 against live S3 when `NORMADB_S3_ENDPOINT` is set (`just s3-live`), including
 two committers fencing each other through WAL group commit for

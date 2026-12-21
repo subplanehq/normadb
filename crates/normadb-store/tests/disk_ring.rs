@@ -1,6 +1,7 @@
-//! The optional disk-backed ring tier (spec 07 §6.2): admitted 1 MiB blocks
-//! live in content-addressed files on local disk, verified on admission
-//! and again on every read back.
+//! The optional disk-backed ring tier (spec 07 §6.2): admitted blocks live
+//! in content-addressed files on local disk, verified on admission and
+//! again on every read back, and adopted again by the next cache opened on
+//! the directory.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -12,7 +13,7 @@ use bytes::Bytes;
 use normadb_store::*;
 use normadb_types::ErrorCode;
 
-const MIB: usize = 1 << 20;
+const BLK: usize = 256 * 1024;
 
 fn pattern(len: usize, seed: u8) -> Bytes {
     Bytes::from(
@@ -62,7 +63,7 @@ async fn disk_ring_admits_and_hits_from_local_files() {
     assert!(dir.is_dir(), "the ring directory is created");
     assert_eq!(cache.ring_dir(), Some(dir.as_path()));
 
-    let data = pattern(2 * MIB + 17, 3);
+    let data = pattern(2 * BLK + 17, 3);
     let f = put(&client, "seg/a.bin", &data).await;
     assert_eq!(cache.read_file(&client, &f).await.unwrap(), data);
     let m = cache.metrics();
@@ -82,10 +83,7 @@ async fn disk_ring_admits_and_hits_from_local_files() {
     assert_eq!(cache.read_file(&client, &f).await.unwrap(), data);
     let mid = BLOCK_SIZE - 5..BLOCK_SIZE + 9;
     assert_eq!(
-        cache
-            .read_range(&client, &f, mid.clone(), &Verification::FullFile)
-            .await
-            .unwrap(),
+        cache.read_range(&client, &f, mid.clone()).await.unwrap(),
         data.slice(usize::try_from(mid.start).unwrap()..usize::try_from(mid.end).unwrap())
     );
     assert_eq!(cache.metrics().hits, 2);
@@ -132,17 +130,76 @@ async fn disk_ring_clock_eviction_deletes_files() {
     assert_eq!(block_files(&dir).len(), 3, "disk use stays bounded");
 
     std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+    std::fs::write(dir.join(format!("{}.1.2.tmp", files[0].sha256)), b"t").unwrap();
+    let kept = block_files(&dir);
     drop(cache);
-    assert!(
-        block_files(&dir).is_empty(),
-        "dropping the cache removes its files"
+    assert_eq!(
+        block_files(&dir),
+        kept,
+        "dropping the cache keeps its files"
     );
     let stale = format!("{}.blk", normadb_types::Sha256::digest(b"stale"));
     std::fs::write(dir.join(&stale), b"stale").unwrap();
     let again = disk_cache(&dir, 3, 4 * BLOCK_SIZE);
-    assert!(block_files(&dir).is_empty());
+    assert_eq!(
+        block_files(&dir).len(),
+        3,
+        "orphans never exceed the capacity"
+    );
     assert!(dir.join("keep.txt").is_file());
-    drop(again);
+    assert!(
+        std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")),
+        "temporary files are removed"
+    );
+    again.clear_ring();
+    assert!(block_files(&dir).is_empty(), "clearing removes orphans too");
+}
+
+#[tokio::test]
+async fn a_restarted_cache_adopts_block_files_by_persisted_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let client = ObjectStoreClient::in_memory("db").unwrap();
+    let data = pattern(3 * BLK + 11, 9);
+    let f = put(
+        &client,
+        "segments/0000000000000001/canonical/t.parquet",
+        &data,
+    )
+    .await;
+    let digests: std::sync::Arc<[normadb_types::Sha256]> =
+        FileDigests::of_bytes(f.path.clone(), &data).blocks.into();
+    let holder = normadb_types::Sha256::digest(b"manifest");
+    let range = BLK as u64 - 3..BLK as u64 + 3;
+
+    let cache = disk_cache(&dir, 8, BLOCK_SIZE);
+    cache.pin_block_digests(holder, FileKey::of(&f), digests.clone());
+    cache.read_range(&client, &f, range.clone()).await.unwrap();
+    assert_eq!(block_files(&dir).len(), 2, "only the two covering blocks");
+    drop(cache);
+
+    client.delete(&f.path).await.unwrap();
+    let restarted = disk_cache(&dir, 8, BLOCK_SIZE);
+    restarted.pin_block_digests(holder, FileKey::of(&f), digests);
+    let got = restarted
+        .read_range(&client, &f, range.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        data.slice(BLK - 3..BLK + 3),
+        "served from adopted files"
+    );
+    assert_eq!(restarted.metrics().ring_blocks, 2);
+    let far = 3 * BLK as u64..3 * BLK as u64 + 1;
+    assert!(
+        restarted.read_range(&client, &f, far).await.is_err(),
+        "a block never cached needs the store"
+    );
 }
 
 #[tokio::test]
@@ -151,23 +208,17 @@ async fn disk_ring_detects_tampering() {
     let dir = tmp.path().to_path_buf();
     let client = ObjectStoreClient::in_memory("db").unwrap();
     let cache = disk_cache(&dir, 8, BLOCK_SIZE);
-    let data = pattern(3 * MIB + 11, 7);
+    let data = pattern(3 * BLK + 11, 7);
     let f = put(&client, "seg/big.bin", &data).await;
     let r1 = BLOCK_SIZE + 10..BLOCK_SIZE + 20;
-    let got = cache
-        .read_range(&client, &f, r1.clone(), &Verification::FullFile)
-        .await
-        .unwrap();
-    assert_eq!(&got[..], &data[MIB + 10..MIB + 20]);
+    let got = cache.read_range(&client, &f, r1.clone()).await.unwrap();
+    assert_eq!(&got[..], &data[BLK + 10..BLK + 20]);
     let p = cache.ring_block_path(&key(&f, 1)).unwrap();
 
     let mut bytes = std::fs::read(&p).unwrap();
     bytes[3] ^= 0xFF;
     std::fs::write(&p, &bytes).unwrap();
-    let e = cache
-        .read_range(&client, &f, r1.clone(), &Verification::FullFile)
-        .await
-        .unwrap_err();
+    let e = cache.read_range(&client, &f, r1.clone()).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
     let e = cache.lookup_range(&f, r1.clone());
     assert!(
@@ -175,11 +226,8 @@ async fn disk_ring_detects_tampering() {
         "the damaged block was dropped from the ring"
     );
     assert!(!p.exists(), "the damaged file is removed");
-    let got = cache
-        .read_range(&client, &f, r1.clone(), &Verification::FullFile)
-        .await
-        .unwrap();
-    assert_eq!(&got[..], &data[MIB + 10..MIB + 20]);
+    let got = cache.read_range(&client, &f, r1.clone()).await.unwrap();
+    assert_eq!(&got[..], &data[BLK + 10..BLK + 20]);
     assert!(cache.ring_block_path(&key(&f, 1)).unwrap().is_file());
 
     let p = cache.ring_block_path(&key(&f, 1)).unwrap();
@@ -187,10 +235,7 @@ async fn disk_ring_detects_tampering() {
     let e = cache.lookup_range(&f, r1.clone()).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
 
-    cache
-        .read_range(&client, &f, r1.clone(), &Verification::FullFile)
-        .await
-        .unwrap();
+    cache.read_range(&client, &f, r1.clone()).await.unwrap();
     std::fs::remove_file(cache.ring_block_path(&key(&f, 1)).unwrap()).unwrap();
     assert!(matches!(cache.lookup_range(&f, r1.clone()), Ok(None)));
 

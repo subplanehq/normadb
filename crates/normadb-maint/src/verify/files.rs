@@ -1,5 +1,6 @@
-//! The `files` check: every live file's size and SHA-256, and whether the
-//! store keeps object versions.
+//! The `files` check: the size and SHA-256 of every live file and of every
+//! segment list the head's root names, and whether the store keeps object
+//! versions.
 //!
 //! Physical erasure deletes objects; a store that keeps versions (S3 with
 //! bucket versioning on) keeps every deleted object readable as a
@@ -18,12 +19,16 @@
 //! in memory) and findings are reported in manifest order, exactly as a
 //! sequential scan reports them.
 
-use normadb_store::{backend::verify_bytes, layout, DatabaseStore, Manifest};
+use normadb_store::{backend::verify_bytes, layout, DatabaseStore, Manifest, SegmentListRef};
 
 use super::{CheckResult, Issues, VerifyCheck};
 use crate::fanout::{join_ordered, IO_CONCURRENCY};
 
-pub(super) async fn check_files(store: &DatabaseStore, head: &Manifest) -> CheckResult {
+pub(super) async fn check_files(
+    store: &DatabaseStore,
+    head: &Manifest,
+    lists: &[SegmentListRef],
+) -> CheckResult {
     let mut is = Issues::default();
     let head_path = layout::manifest_path(head.tx);
     match store.client().head(&head_path).await {
@@ -59,8 +64,10 @@ pub(super) async fn check_files(store: &DatabaseStore, head: &Manifest) -> Check
         },
         Err(e) => is.add("missing", head.pack.path.clone(), e.message().to_owned()),
     }
-    let fetches: Vec<_> = head
-        .files()
+    let fetches: Vec<_> = lists
+        .iter()
+        .map(SegmentListRef::file)
+        .chain(head.files())
         .map(|f| async move {
             let finding = match store.client().get(&f.path).await {
                 Ok(bytes) => verify_bytes(&f.path, &bytes, f.size, f.sha256)

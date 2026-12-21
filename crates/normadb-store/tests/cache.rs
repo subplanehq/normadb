@@ -27,6 +27,7 @@ use object_store::{
 use tokio::sync::watch;
 
 const MIB: usize = 1 << 20;
+const BLK: usize = 256 * 1024;
 
 fn pattern(len: usize, seed: u8) -> Bytes {
     Bytes::from(
@@ -72,10 +73,7 @@ async fn pinned_tier_retention() {
     client.delete(&fa.path).await.unwrap();
     assert_eq!(cache.read_file(&client, &fa).await.unwrap(), a);
     assert_eq!(
-        cache
-            .read_range(&client, &fa, 10..20, &Verification::FullFile)
-            .await
-            .unwrap(),
+        cache.read_range(&client, &fa, 10..20).await.unwrap(),
         a.slice(10..20)
     );
 
@@ -159,7 +157,7 @@ async fn corrupted_bytes_are_rejected_and_never_cached() {
     let e = cache.read_file(&client, &file).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
     let e = cache
-        .read_range(&client, &file, r(0, 10), &Verification::FullFile)
+        .read_range(&client, &file, r(0, 10))
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
@@ -177,12 +175,7 @@ async fn corrupted_bytes_are_rejected_and_never_cached() {
     put(&client, &file.path, &good).await;
     assert_eq!(
         cache
-            .read_range(
-                &client,
-                &file,
-                r(MIB + 10, MIB + 20),
-                &Verification::FullFile
-            )
+            .read_range(&client, &file, r(MIB + 10, MIB + 20))
             .await
             .unwrap(),
         good.slice(MIB + 10..MIB + 20)
@@ -194,13 +187,14 @@ async fn corrupted_bytes_are_rejected_and_never_cached() {
 /// them against those digests, so tampering after the first read is caught.
 #[tokio::test]
 async fn large_file_block_verification() {
+    assert_eq!(u64::try_from(BLK).unwrap(), BLOCK_SIZE);
     let client = ObjectStoreClient::in_memory("db").unwrap();
     let cache = TwoTierCache::new(CacheConfig {
         ring_blocks: 2,
         small_file_limit: MIB as u64,
         ..CacheConfig::default()
     });
-    let data = pattern(5 * MIB + 123, 4);
+    let data = pattern(5 * BLK + 123, 4);
     let file = put(
         &client,
         "segments/0000000000000002/index/e1/postings.nrmx",
@@ -209,46 +203,31 @@ async fn large_file_block_verification() {
     .await;
 
     let got = cache
-        .read_range(
-            &client,
-            &file,
-            r(2 * MIB - 5, 2 * MIB + 5),
-            &Verification::FullFile,
-        )
+        .read_range(&client, &file, r(2 * BLK - 5, 2 * BLK + 5))
         .await
         .unwrap();
-    assert_eq!(got, data.slice(2 * MIB - 5..2 * MIB + 5));
+    assert_eq!(got, data.slice(2 * BLK - 5..2 * BLK + 5));
     let digests = cache.block_digests(&FileKey::of(&file)).unwrap();
     assert_eq!(digests.len(), 6);
     assert_eq!(cache.metrics().ring_blocks, 2);
 
     assert!(cache
-        .lookup_range(&file, r(2 * MIB, 2 * MIB + 1))
+        .lookup_range(&file, r(2 * BLK, 2 * BLK + 1))
         .unwrap()
         .is_some());
 
     let got = cache
-        .read_range(
-            &client,
-            &file,
-            r(5 * MIB, 5 * MIB + 123),
-            &Verification::FullFile,
-        )
+        .read_range(&client, &file, r(5 * BLK, 5 * BLK + 123))
         .await
         .unwrap();
-    assert_eq!(got, data.slice(5 * MIB..));
+    assert_eq!(got, data.slice(5 * BLK..));
 
     let mut bad = data.to_vec();
-    bad[3 * MIB + 1] ^= 1;
+    bad[3 * BLK + 1] ^= 1;
     put(&client, &file.path, &Bytes::from(bad)).await;
     let before = cache.metrics().ring_bytes;
     let e = cache
-        .read_range(
-            &client,
-            &file,
-            r(3 * MIB, 3 * MIB + 10),
-            &Verification::FullFile,
-        )
+        .read_range(&client, &file, r(3 * BLK, 3 * BLK + 10))
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
@@ -264,7 +243,7 @@ async fn large_file_block_verification() {
 /// store round trip; over budget it keeps only the blocks asked for.
 #[tokio::test]
 async fn filling_cold_read_admits_the_whole_file_within_budget() {
-    let data = pattern(5 * MIB + 123, 7);
+    let data = pattern(5 * BLK + 123, 7);
     let path = "segments/0000000000000003/index/e1/graph.nrmx";
     let config = |ring_blocks| CacheConfig {
         ring_blocks,
@@ -286,12 +265,12 @@ async fn filling_cold_read_admits_the_whole_file_within_budget() {
     assert_eq!(cache.block_digests(&FileKey::of(&file)).unwrap().len(), 6);
     client.delete(&file.path).await.unwrap();
     for b in 0..6 {
-        let range = r(b * MIB, (b * MIB + 100).min(data.len()));
+        let range = r(b * BLK, (b * BLK + 100).min(data.len()));
         let got = cache
-            .read_range(&client, &file, range.clone(), &Verification::FullFile)
+            .read_range(&client, &file, range.clone())
             .await
             .unwrap();
-        assert_eq!(got, data.slice(b * MIB..(b * MIB + 100).min(data.len())));
+        assert_eq!(got, data.slice(b * BLK..(b * BLK + 100).min(data.len())));
     }
     assert_eq!(cache.metrics().misses, 1, "no read after the first");
 
@@ -305,12 +284,7 @@ async fn filling_cold_read_admits_the_whole_file_within_budget() {
         .unwrap();
     assert_eq!(cache.metrics().ring_blocks, 1);
     cache
-        .read_range(
-            &client,
-            &file,
-            r(3 * MIB, 3 * MIB + 1),
-            &Verification::FullFile,
-        )
+        .read_range(&client, &file, r(3 * BLK, 3 * BLK + 1))
         .await
         .unwrap();
     assert_eq!(cache.metrics().misses, 2);
@@ -320,14 +294,11 @@ async fn filling_cold_read_admits_the_whole_file_within_budget() {
     let client = ObjectStoreClient::in_memory("db").unwrap();
     let file = put(&client, path, &data).await;
     let cache = TwoTierCache::new(config(24));
-    cache
-        .read_range(&client, &file, r(10, 20), &Verification::FullFile)
-        .await
-        .unwrap();
+    cache.read_range(&client, &file, r(10, 20)).await.unwrap();
     assert_eq!(cache.metrics().ring_blocks, 1);
 
     let mut bad = data.to_vec();
-    bad[4 * MIB + 7] ^= 1;
+    bad[4 * BLK + 7] ^= 1;
     let client = ObjectStoreClient::in_memory("db").unwrap();
     put(&client, path, &Bytes::from(bad)).await;
     let cache = TwoTierCache::new(config(24));
@@ -340,62 +311,40 @@ async fn filling_cold_read_admits_the_whole_file_within_budget() {
     assert!(cache.block_digests(&FileKey::of(&file)).is_none());
 }
 
-struct CountingVerifier {
-    calls: AtomicUsize,
-    reject: bool,
-}
-
-impl RangeVerifier for CountingVerifier {
-    fn verify(&self, _file: &FileRef, _range: Range<u64>, _bytes: &[u8]) -> Result<()> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.reject {
-            Err(NormaError::corrupt("section crc32c mismatch"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[tokio::test]
-async fn caller_verification() {
+async fn persisted_digests_verify_each_block_without_a_whole_file_read() {
     let client = ObjectStoreClient::in_memory("db").unwrap();
     let cache = TwoTierCache::default();
+    let block = usize::try_from(BLOCK_SIZE).unwrap();
     let data = pattern(3 * MIB, 5);
-    let file = FileRef::new("x.nrmx", data.len() as u64, Sha256::digest(b"unused"));
-    put(&client, "x.nrmx", &data).await;
+    let file = put(&client, "x.parquet", &data).await;
+    let holder = Sha256::digest(b"manifest");
+    let digests = FileDigests::of_bytes("x.parquet", &data);
+    cache.pin_block_digests(holder, FileKey::of(&file), digests.blocks.clone().into());
 
-    let rejecting = Arc::new(CountingVerifier {
-        calls: AtomicUsize::new(0),
-        reject: true,
-    });
+    let got = cache
+        .read_range(&client, &file, r(block - 1, block + 1))
+        .await
+        .unwrap();
+    assert_eq!(got, data.slice(block - 1..block + 1));
+    assert_eq!(cache.metrics().ring_blocks, 2, "only the covering blocks");
+
+    let mut bad = data.to_vec();
+    bad[2 * block + 3] ^= 1;
+    put(&client, "x.parquet", &Bytes::from(bad)).await;
     let e = cache
-        .read_range(
-            &client,
-            &file,
-            r(10, 20),
-            &Verification::Caller(rejecting.clone()),
-        )
+        .read_range(&client, &file, r(2 * block, 2 * block + 10))
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
-    assert_eq!(cache.metrics().ring_blocks, 0);
+    assert_eq!(
+        cache.metrics().ring_blocks,
+        2,
+        "a damaged block is never admitted"
+    );
 
-    let accepting = Arc::new(CountingVerifier {
-        calls: AtomicUsize::new(0),
-        reject: false,
-    });
-    let v = Verification::Caller(accepting.clone());
-    let got = cache
-        .read_range(&client, &file, r(MIB - 1, MIB + 1), &v)
-        .await
-        .unwrap();
-    assert_eq!(got, data.slice(MIB - 1..MIB + 1));
-    assert_eq!(accepting.calls.load(Ordering::SeqCst), 2);
-    cache
-        .read_range(&client, &file, r(MIB, MIB + 1), &v)
-        .await
-        .unwrap();
-    assert_eq!(accepting.calls.load(Ordering::SeqCst), 2);
+    cache.unpin_manifest_set(holder);
+    assert!(cache.block_digests(&FileKey::of(&file)).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -416,7 +365,7 @@ async fn concurrent_reads_are_consistent() {
             let start = (i * 197_003) % (6 * MIB);
             let end = (start + 300_000).min(data.len());
             let got = cache
-                .read_range(&client, &file, r(start, end), &Verification::FullFile)
+                .read_range(&client, &file, r(start, end))
                 .await
                 .unwrap();
             assert_eq!(got, data.slice(start..end));
@@ -773,11 +722,7 @@ async fn mixed_cold_reads_of_a_small_file_share_one_download() {
                 let got = match i % 4 {
                     0 => cache.read_file(&client, &file).await?,
                     1 => cache.load_pinned(&client, holder, &file).await?,
-                    2 => {
-                        cache
-                            .read_range(&client, &file, r(start, end), &Verification::FullFile)
-                            .await?
-                    }
+                    2 => cache.read_range(&client, &file, r(start, end)).await?,
                     _ => {
                         cache
                             .read_range_filling(&client, &file, r(start, end))
@@ -813,7 +758,7 @@ async fn concurrent_cold_range_reads_of_a_large_file_stream_it_once() {
         small_file_limit: MIB as u64,
         ..CacheConfig::default()
     }));
-    let data = pattern(5 * MIB + 123, 23);
+    let data = pattern(5 * BLK + 123, 23);
     let file = put(
         &client,
         "segments/00000000000000b3/index/e1/postings.nrmx",
@@ -828,11 +773,9 @@ async fn concurrent_cold_range_reads_of_a_large_file_stream_it_once() {
             let (cache, client, file, len) =
                 (Arc::clone(&cache), client.clone(), file.clone(), data.len());
             tokio::spawn(async move {
-                let start = (i * 345_679) % (5 * MIB);
+                let start = (i * 345_679) % (5 * BLK);
                 let end = (start + 200_000).min(len);
-                let got = cache
-                    .read_range(&client, &file, r(start, end), &Verification::FullFile)
-                    .await?;
+                let got = cache.read_range(&client, &file, r(start, end)).await?;
                 Ok::<_, NormaError>((start, end, got))
             })
         })
@@ -858,7 +801,7 @@ async fn concurrent_filling_cold_reads_stream_once_and_fill_the_ring() {
         small_file_limit: MIB as u64,
         ..CacheConfig::default()
     }));
-    let data = pattern(5 * MIB + 123, 24);
+    let data = pattern(5 * BLK + 123, 24);
     let file = put(
         &client,
         "segments/00000000000000b4/index/e1/graph.nrmx",
@@ -874,7 +817,7 @@ async fn concurrent_filling_cold_reads_stream_once_and_fill_the_ring() {
             let (cache, client, file, len) =
                 (Arc::clone(&cache), client.clone(), file.clone(), data.len());
             tokio::spawn(async move {
-                let start = (i * 345_679) % (5 * MIB);
+                let start = (i * 345_679) % (5 * BLK);
                 let end = (start + 200_000).min(len);
                 let got = cache
                     .read_range_filling(&client, &file, r(start, end))

@@ -23,7 +23,12 @@
 //! length, nor the length of the log.
 //!
 //! Write-ahead log files (`wal/`) are live like segment files; `drafts/`
-//! records older than `draft_ttl_secs` are collected.
+//! records older than `draft_ttl_secs` are collected. A segment list
+//! (`lists/<sha256>.json`, format 4) is live while the root of a retained
+//! or pinned manifest names it; lists hold no item content, so erasure
+//! never forces them. Below the floor a manifest may have lost its lists:
+//! the floor search then reads its root alone, and the erase-commit lookup
+//! always does ([`DatabaseStore::read_manifest_header`]).
 //!
 //! `manifests/`, `packs/`, `changes/`, `pins/`, `gc/`, `_batches/`,
 //! `_normadb.json`, `_deleting.json` and `_head.json` are never collected
@@ -95,7 +100,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use normadb_store::{
-    is_missing_object, layout, DatabaseStore, GcPlan, Manifest, SegmentEntry, WalEntry,
+    is_missing_object, layout, CommitSummary, DatabaseStore, GcPlan, Manifest, SegmentEntry,
+    SegmentListRef, WalEntry,
 };
 use normadb_types::{
     CommitKind, ErrorCode, ErrorDetail, MentionId, NormaError, Result, SegmentId, TimestampUs, Tx,
@@ -202,19 +208,29 @@ fn prev_tx(tx: Tx) -> Option<Tx> {
     tx.get().checked_sub(1).and_then(Tx::new)
 }
 
-/// Reads the manifests of `txs` concurrently (bounded), in input order.
-async fn read_manifests(store: &DatabaseStore, txs: &[Tx]) -> Result<Vec<(Tx, Arc<Manifest>)>> {
+type Lists = Arc<[SegmentListRef]>;
+
+/// Reads the manifests of `txs` and their segment lists concurrently
+/// (bounded), in input order.
+async fn read_listed(store: &DatabaseStore, txs: &[Tx]) -> Result<Vec<(Tx, Arc<Manifest>, Lists)>> {
     let reads: Vec<_> = txs
         .iter()
-        .map(|&tx| async move { store.read_manifest_arc(tx).await.map(|(m, _)| (tx, m)) })
+        .map(|&tx| async move {
+            store
+                .read_manifest_with_lists(tx)
+                .await
+                .map(|(m, _, l)| (tx, m, l))
+        })
         .collect();
     try_join_ordered(reads, IO_CONCURRENCY).await
 }
 
-/// The manifests read by one liveness computation, each read at most once.
+/// The manifests read by one liveness computation, each read at most once,
+/// with the segment lists their roots name.
 #[derive(Default)]
 struct ManifestCache {
     read: BTreeMap<Tx, Arc<Manifest>>,
+    lists: BTreeMap<Tx, Lists>,
 }
 
 impl ManifestCache {
@@ -222,8 +238,9 @@ impl ManifestCache {
         if let Some(m) = self.read.get(&tx) {
             return Ok(Arc::clone(m));
         }
-        let (m, _) = store.read_manifest_arc(tx).await?;
+        let (m, _, lists) = store.read_manifest_with_lists(tx).await?;
         self.read.insert(tx, Arc::clone(&m));
+        self.lists.insert(tx, lists);
         Ok(m)
     }
 
@@ -233,10 +250,24 @@ impl ManifestCache {
             .copied()
             .filter(|t| !self.read.contains_key(t))
             .collect();
-        for (tx, m) in read_manifests(store, &missing).await? {
+        for (tx, m, lists) in read_listed(store, &missing).await? {
             self.read.insert(tx, m);
+            self.lists.insert(tx, lists);
         }
         Ok(())
+    }
+
+    /// The commit time of `tx`. The floor search probes commits below
+    /// the floor, whose segment lists may be gone: such a commit is read
+    /// from its root alone.
+    async fn committed_at(&mut self, store: &DatabaseStore, tx: Tx) -> Result<TimestampUs> {
+        match self.get(store, tx).await {
+            Ok(m) => Ok(m.committed_at),
+            Err(e) if e.code() == ErrorCode::ReplayUnavailable => {
+                Ok(store.read_manifest_header(tx).await?.0.committed_at)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -251,7 +282,7 @@ async fn find_floor(
     start: Tx,
     cutoff: TimestampUs,
 ) -> Result<Tx> {
-    if cache.get(store, start).await?.committed_at < cutoff {
+    if cache.committed_at(store, start).await? < cutoff {
         return Ok(start);
     }
     let mut good = start;
@@ -264,12 +295,12 @@ async fn find_floor(
             if first == good {
                 return Ok(good);
             }
-            if cache.get(store, first).await?.committed_at < cutoff {
+            if cache.committed_at(store, first).await? < cutoff {
                 break first;
             }
             return Ok(first);
         };
-        if cache.get(store, probe).await?.committed_at < cutoff {
+        if cache.committed_at(store, probe).await? < cutoff {
             break probe;
         }
         good = probe;
@@ -282,7 +313,7 @@ async fn find_floor(
         let Some(t) = Tx::new(mid) else {
             break;
         };
-        if cache.get(store, t).await?.committed_at < cutoff {
+        if cache.committed_at(store, t).await? < cutoff {
             lo = mid;
         } else {
             hi = mid;
@@ -337,7 +368,7 @@ async fn liveness_commits(
 /// pinned commit whose manifest is missing names no file.
 async fn read_pinned(
     store: &DatabaseStore,
-    retained: &mut BTreeMap<Tx, Arc<Manifest>>,
+    retained: &mut BTreeMap<Tx, (Arc<Manifest>, Lists)>,
     pinned: &BTreeSet<Tx>,
 ) -> Result<()> {
     let reads: Vec<_> = pinned
@@ -345,8 +376,8 @@ async fn read_pinned(
         .copied()
         .filter(|tx| !retained.contains_key(tx))
         .map(|tx| async move {
-            match store.read_manifest_arc(tx).await {
-                Ok((m, _)) => Ok(Some((tx, m))),
+            match store.read_manifest_with_lists(tx).await {
+                Ok((m, _, lists)) => Ok(Some((tx, (m, lists)))),
                 Err(e) if is_missing_object(&e) => Ok(None),
                 Err(e) => Err(e),
             }
@@ -362,9 +393,8 @@ async fn read_pinned(
     Ok(())
 }
 
-fn collect_immediate(m: &Manifest, out: &mut BTreeSet<(String, u64)>) {
-    let Some(list) = m
-        .summary
+fn collect_immediate(summary: &CommitSummary, out: &mut BTreeSet<(String, u64)>) {
+    let Some(list) = summary
         .extra
         .get("immediate_erasures")
         .and_then(|v| v.as_array())
@@ -398,12 +428,16 @@ async fn immediate_erasures(
     let mut unread = Vec::with_capacity(erase_txs.len());
     for tx in erase_txs {
         match known.get(&tx) {
-            Some(m) => collect_immediate(m, &mut out),
+            Some(m) => collect_immediate(&m.summary, &mut out),
             None => unread.push(tx),
         }
     }
-    for (_, m) in read_manifests(store, &unread).await? {
-        collect_immediate(&m, &mut out);
+    let reads: Vec<_> = unread
+        .iter()
+        .map(|&tx| async move { store.read_manifest_header(tx).await })
+        .collect();
+    for (h, _) in try_join_ordered(reads, IO_CONCURRENCY).await? {
+        collect_immediate(&h.summary, &mut out);
     }
     Ok(out)
 }
@@ -565,7 +599,7 @@ pub async fn compute_liveness(store: &DatabaseStore, now_us: TimestampUs) -> Res
     let Some(head_tx) = store.find_head_tx(None).await? else {
         return Ok(Liveness::default());
     };
-    let (head, _) = store.read_manifest_arc(head_tx).await?;
+    let (head, _, head_lists) = store.read_manifest_with_lists(head_tx).await?;
     let settings = &head.settings;
     let cutoff = TimestampUs(now_us.0.saturating_sub(secs_us(settings.retention_secs)));
     let (leases, expired_leases) = list_active_leases(store, now_us).await?;
@@ -577,6 +611,7 @@ pub async fn compute_liveness(store: &DatabaseStore, now_us: TimestampUs) -> Res
 
     let mut cache = ManifestCache::default();
     cache.read.insert(head_tx, Arc::clone(&head));
+    cache.lists.insert(head_tx, head_lists);
     let floor = find_floor(store, &mut cache, lease_floor, cutoff).await?;
     let walked = liveness_commits(store, &mut cache, floor, head_tx).await?;
 
@@ -590,9 +625,13 @@ pub async fn compute_liveness(store: &DatabaseStore, now_us: TimestampUs) -> Res
             pinned.insert(p.tx);
         }
     }
-    let mut manifests: BTreeMap<Tx, Arc<Manifest>> = walked
+    let mut manifests: BTreeMap<Tx, (Arc<Manifest>, Lists)> = walked
         .iter()
-        .filter_map(|t| cache.read.get(t).map(|m| (*t, Arc::clone(m))))
+        .filter_map(|t| {
+            let m = cache.read.get(t)?;
+            let lists = cache.lists.get(t)?;
+            Some((*t, (Arc::clone(m), Arc::clone(lists))))
+        })
         .collect();
     read_pinned(store, &mut manifests, &pinned).await?;
     let mut retained: BTreeSet<Tx> = (floor.get()..=head_tx.get()).filter_map(Tx::new).collect();
@@ -607,7 +646,8 @@ pub async fn compute_liveness(store: &DatabaseStore, now_us: TimestampUs) -> Res
     for tx in &retained {
         live.insert(layout::view_path(*tx));
     }
-    for m in manifests.values() {
+    for (m, lists) in manifests.values() {
+        live.extend(lists.iter().map(|l| l.file().path));
         for s in &m.segments {
             live.extend(s.files().map(|f| f.path));
             if !head_ids.contains(&s.id) {
@@ -724,6 +764,7 @@ pub async fn gc_plan(store: &DatabaseStore, now_us: TimestampUs) -> Result<GcPla
         layout::PATCHES,
         layout::VIEWS,
         layout::WAL,
+        layout::LISTS,
     ] {
         for m in store.client().list_prefix(prefix).await? {
             if !lv.is_live(&m.path) && !is_protected_prefix(&m.path) {
@@ -901,6 +942,13 @@ pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
                 vec![ErrorDetail::rule("retention", "manifest missing")],
             ))
         }
+        Err(e) if e.code() == ErrorCode::ReplayUnavailable => {
+            return Err(NormaError::with_details(
+                ErrorCode::ReplayUnavailable,
+                e.message().to_owned(),
+                vec![ErrorDetail::rule("retention", "segment list collected")],
+            ))
+        }
         Err(e) => return Err(e),
     };
     let probes: Vec<_> = manifest
@@ -922,7 +970,7 @@ pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
     let mut erased = false;
     let mut t = tx.checked_next();
     while let Some(cur) = t.filter(|c| *c <= head) {
-        if let Ok((m, _)) = store.read_manifest_arc(cur).await {
+        if let Ok((m, _)) = store.read_manifest_header(cur).await {
             if matches!(m.kind, CommitKind::Erase | CommitKind::Rollback) {
                 erased = true;
                 break;

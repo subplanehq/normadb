@@ -332,6 +332,30 @@
               "type": "null"
             }
           ]
+        },
+        "digests": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Lowercase hex SHA-256."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "size",
+            "sha256"
+          ],
+          "description": "The block digests sidecar segments/<id>/digests/e<layout_epoch>.bin: the SHA-256 of every 256 KiB block of each canonical and sidecar file (format 4; omitted when the segment has none)."
         }
       },
       "additionalProperties": false,
@@ -588,9 +612,10 @@
       "enum": [
         1,
         2,
-        3
+        3,
+        4
       ],
-      "description": "Manifest format. Readers accept 1, 2 and 3 and refuse any other value; format 2 adds wal and prev_drop_tx; format 3 adds ids.added_vectors and canonical files of schema version \"3\" (created_by, vectors for passages of earlier segments)."
+      "description": "Manifest format. Readers accept 1, 2, 3 and 4 and refuse any other value; format 2 adds wal and prev_drop_tx; format 3 adds ids.added_vectors and canonical files of schema version \"3\" (created_by, vectors for passages of earlier segments); format 4 adds segment digests and keeps the leading full chunks of 64 segments in content-addressed segment lists (segment_lists), leaving the shorter tail in segments."
     },
     "db_id": {
       "type": "string",
@@ -757,7 +782,37 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/segment"
-      }
+      },
+      "description": "Live segments ordered by id. In format 4 only the entries after the last full segment list (fewer than 64)."
+    },
+    "segment_lists": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "segments": {
+            "type": "integer",
+            "const": 64,
+            "description": "Segment entries in the list."
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Lowercase hex SHA-256 of lists/<sha256>.json, the canonical JSON {\"segments\":[...]}."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "segments",
+          "size",
+          "sha256"
+        ]
+      },
+      "description": "The segment lists that come before segments, in order (format 4; omitted when empty)."
     },
     "wal": {
       "type": "array",

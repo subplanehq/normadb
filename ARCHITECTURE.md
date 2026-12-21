@@ -97,7 +97,7 @@ normad (server + CLI)
 | [normadb-pack](crates/normadb-pack/README.md) | Domain Pack parsing, validation, canonical hash, built-in analyzers | Declarative rules plus frozen pure tokenizers and filters; no executable code |
 | [normadb-canonical](crates/normadb-canonical/README.md) | Open Parquet schemas and canonical table I/O | Source of truth; no sidecar dependencies |
 | [normadb-sidecar](crates/normadb-sidecar/README.md) | `.nrmx` sidecar codecs and index readers/writers | Pure function of canonical rows + pack + layout epoch |
-| [normadb-store](crates/normadb-store/README.md) | Object-store abstraction, manifest log, local cache | Conditional-write fencing; content-verified reads |
+| [normadb-store](crates/normadb-store/README.md) | Object-store abstraction, manifest log (roots over content-addressed segment lists), local cache | Conditional-write fencing; content-verified reads, block by block against each segment's digests sidecar |
 | [normadb-write](crates/normadb-write/README.md) | Segment building, snapshots, atomic manifest commits, group WAL, invariants, triggers | Writes canonical files + sidecars; single fenced writer validates all kernel & pack rules |
 | [normadb-query](crates/normadb-query/README.md) | 5-stage query execution, lookups, scans, replay | Stateless over a pinned manifest |
 | [normadb-maint](crates/normadb-maint/README.md) | Compaction, WAL flush, leases, pins, GC, verify, pack migration | Never alters committed facts (only physical erasure of erased rows) |

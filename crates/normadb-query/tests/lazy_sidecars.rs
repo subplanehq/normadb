@@ -2,8 +2,9 @@
 //! `vector.*`, `lexical.*` and `graph.*` are resident, while vector
 //! `codes`, lexical `post` and graph `ents` are range-read per query
 //! through the verified cache. Results equal the whole-file reads, a cold
-//! first touch records block digests and warm reads are served from the
-//! cache, and a damaged range is `corrupt`, never served.
+//! first touch verifies each block against the segment's persisted block
+//! digests, warm reads are served from the cache, and a damaged range is
+//! `corrupt`, never served.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -88,8 +89,8 @@ fn engine_with(db: &Db, config: CacheConfig) -> (Arc<DatabaseStore>, QueryEngine
 }
 
 /// Every file named by `config`'s small-file limit 0 is read as a large
-/// file: the first touch streams it whole and records block digests; later
-/// reads fetch single blocks.
+/// file: each read fetches the blocks it covers, verified against the
+/// segment's persisted block digests.
 fn large_file_path() -> CacheConfig {
     CacheConfig {
         small_file_limit: 0,

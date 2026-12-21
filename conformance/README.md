@@ -67,20 +67,24 @@ unique prefix instead. "Cold" uses a fresh cache; "warm" repeats a read on
 the same engine. The excerpt comes from a 4.75 MB `text_blocks.parquet`,
 above the 4 MiB small-file limit.
 
-Baseline on `file://`:
+Measured on `file://`:
 
 | scenario | GET | ranged GET | LIST | HEAD | PUT | DELETE | requests | downloaded bytes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| cold point lookup | 23 | 0 | 1 | 1 | 0 | 0 | 25 | 40067 |
-| warm lookup at latest | 1 | 0 | 1 | 1 | 0 | 0 | 3 | 8 |
-| warm lookup at explicit tx | 1 | 0 | 1 | 1 | 0 | 0 | 3 | 8 |
-| cold excerpt, text_blocks > 4 MiB | 23 | 2 | 1 | 1 | 0 | 0 | 27 | 6886466 |
-| warm hybrid query | 1 | 0 | 1 | 1 | 0 | 0 | 3 | 8 |
+| cold point lookup | 26 | 0 | 1 | 0 | 0 | 0 | 27 | 46537 |
+| warm lookup at latest | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| 4 concurrent warm lookups at latest | 0 | 0 | 2 | 0 | 0 | 0 | 2 | 0 |
+| warm lookup at explicit tx | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| warm lookup at latest, max_staleness 1 h | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| cold excerpt, text_blocks > 4 MiB | 25 | 3 | 1 | 0 | 0 | 0 | 29 | 601480 |
+| warm hybrid query | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
 
-Every warm read still discovers the head: a `GET` of `_head.json`, a `LIST`
-of `manifests/` and a `HEAD` of the head manifest, even when the request
-names a `tx`. The cold excerpt streams the whole file once, then fetches
-two 1 MiB blocks again by range. Each scenario's ceiling (measured value
+Adopting a commit reads each segment's block digests sidecar with its
+other light sidecars (one `GET` per segment). The cold excerpt then reads
+the `text_blocks.parquet` footer and the one 64 KiB data page it needs as
+verified 256 KiB blocks, one ranged `GET` each, instead of streaming the
+whole file (before the digests sidecar: 26 requests, 6,886,466 bytes; with
+1 MiB blocks: 2,698,184 bytes). Each scenario's ceiling (measured value
 plus a little headroom) is the `ceiling(...)` call next to it in
 `reads_stay_under_request_ceilings`. A change that cuts requests or bytes
 lowers that one number.

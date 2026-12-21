@@ -10,8 +10,6 @@ use normadb_types::{NormaError, Result, Sha256};
 
 use crate::manifest::FileRef;
 
-use super::RangeVerifier;
-
 /// Bytes whose length and SHA-256 matched an expected value, or a part of
 /// such bytes, with their own SHA-256 when it is already known.
 #[derive(Clone)]
@@ -93,23 +91,6 @@ pub(crate) fn verify_hash(
         )));
     }
     Ok(VerifiedBytes::with_digest(bytes, actual))
-}
-
-/// Checks `bytes`, read from `range` of `file`, with a caller-supplied
-/// verifier and returns them with their SHA-256 hashed once.
-///
-/// # Errors
-///
-/// The verifier's error.
-pub(crate) fn verify_with(
-    verifier: &dyn RangeVerifier,
-    file: &FileRef,
-    range: Range<u64>,
-    bytes: Bytes,
-) -> Result<VerifiedBytes> {
-    verifier.verify(file, range, &bytes)?;
-    let digest = Sha256::digest(&bytes);
-    Ok(VerifiedBytes::with_digest(bytes, digest))
 }
 
 /// The per-block digests of a streamed file and its kept blocks.

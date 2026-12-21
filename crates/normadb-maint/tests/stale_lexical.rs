@@ -38,6 +38,7 @@ async fn stale_lexical_sidecars_are_rejected_then_rebuilt() {
     let mut modified = old.clone();
     let mut changed = 0usize;
     for seg in &mut modified.segments {
+        seg.digests = None;
         for f in &mut seg.index {
             if !f.name.starts_with("lexical.") {
                 continue;

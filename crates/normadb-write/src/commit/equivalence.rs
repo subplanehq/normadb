@@ -97,6 +97,7 @@ fn entry(id: SegmentId, t: Tx) -> SegmentEntry {
         canonical: Vec::new(),
         index: Vec::new(),
         patch: None,
+        digests: None,
     }
 }
 

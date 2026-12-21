@@ -18,6 +18,10 @@
 //!   need none at the head. A patch written at commit `t` covers the
 //!   write-ahead log entries at or below `t`; later entries' changes are
 //!   carried by their delta patches.
+//! * **Block digests.** Every live segment's block digests sidecar is
+//!   rebuilt from the bytes of the canonical files and sidecars it covers,
+//!   read straight from the store, and compared with the recorded hash. A
+//!   segment written before format 4 has none and is not reported.
 //! * **Delta patches.** Every live WAL entry's delta patch is rebuilt with
 //!   [`normadb_write::commit::rebuild_wal_delta_patch`] from the canonical rows of
 //!   the manifest that wrote it and compared byte for byte (D44); an entry
@@ -34,7 +38,9 @@ use std::collections::BTreeMap;
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
 use normadb_sidecar::RowsSidecar;
-use normadb_store::{is_missing_object, layout, DatabaseStore, Manifest, SegmentEntry};
+use normadb_store::{
+    is_missing_object, layout, DatabaseStore, FileDigests, Manifest, SegmentDigests, SegmentEntry,
+};
 use normadb_types::{LayoutEpoch, NormaError, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::segment::{
     load_segment_data, load_wal_data, rebuild_segment_sidecars_from_canonical, LoadScope,
@@ -596,7 +602,49 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
         {
             is.add(rule, path, msg);
         }
+        check_digests(store, seg, &mut is).await;
     }
     check_patches(store, head, &mut packs, &mut is).await;
     is.finish(VerifyCheck::Rebuild)
+}
+
+/// Rebuilds the block digests sidecar of `seg` from the files it covers,
+/// read straight from the store, and compares it with the recorded hash.
+async fn check_digests(store: &DatabaseStore, seg: &SegmentEntry, is: &mut Issues) {
+    let Some(recorded) = &seg.digests else {
+        return;
+    };
+    is.checked += 1;
+    let reads: Vec<_> = seg
+        .digested_files()
+        .map(|f| async move {
+            let bytes = store.client().get(&f.path).await?;
+            tokio::task::spawn_blocking(move || FileDigests::of_bytes(f.path, &bytes))
+                .await
+                .map_err(|e| NormaError::corrupt(format!("block digest task failed: {e}")))
+        })
+        .collect();
+    let mut files = Vec::with_capacity(reads.len());
+    for r in join_ordered(reads, IO_CONCURRENCY).await {
+        match r {
+            Ok(d) => files.push(d),
+            Err(e) => {
+                is.add("digests", recorded.path.clone(), e.message().to_owned());
+                return;
+            }
+        }
+    }
+    let rebuilt = SegmentDigests::new(files).and_then(|d| d.to_bytes());
+    match rebuilt.map(|b| Sha256::digest(&b)) {
+        Ok(h) if h == recorded.sha256 => {}
+        Ok(h) => is.add(
+            "digests",
+            recorded.path.clone(),
+            format!(
+                "rebuilt block digests have sha256 {h}, the manifest records {}",
+                recorded.sha256
+            ),
+        ),
+        Err(e) => is.add("digests", recorded.path.clone(), e.message().to_owned()),
+    }
 }

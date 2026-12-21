@@ -26,7 +26,7 @@ use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::backend::ObjectStoreClient;
-use crate::cache::{TwoTierCache, Verification};
+use crate::cache::TwoTierCache;
 use crate::manifest::FileRef;
 
 /// A verified, cached, synchronous byte-range reader over one object.
@@ -35,7 +35,6 @@ pub struct CachedByteRangeReader {
     cache: Arc<TwoTierCache>,
     client: ObjectStoreClient,
     file: FileRef,
-    verification: Verification,
     handle: Option<Handle>,
     prefetched: Option<Bytes>,
 }
@@ -44,7 +43,6 @@ impl std::fmt::Debug for CachedByteRangeReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedByteRangeReader")
             .field("file", &self.file)
-            .field("verification", &self.verification)
             .field("prefetched", &self.prefetched.is_some())
             .finish()
     }
@@ -59,7 +57,6 @@ impl CachedByteRangeReader {
             cache,
             client,
             file,
-            verification: Verification::FullFile,
             handle: Handle::try_current().ok(),
             prefetched: None,
         }
@@ -69,13 +66,6 @@ impl CachedByteRangeReader {
     #[must_use]
     pub fn with_handle(mut self, handle: Handle) -> Self {
         self.handle = Some(handle);
-        self
-    }
-
-    /// Sets how range reads are verified before admission.
-    #[must_use]
-    pub fn with_verification(mut self, verification: Verification) -> Self {
-        self.verification = verification;
         self
     }
 
@@ -107,9 +97,7 @@ impl CachedByteRangeReader {
         if let Some(b) = &self.prefetched {
             return slice_of(&self.file, b, range);
         }
-        self.cache
-            .read_range(&self.client, &self.file, range, &self.verification)
-            .await
+        self.cache.read_range(&self.client, &self.file, range).await
     }
 
     fn read_range_blocking(&self, range: Range<u64>) -> Result<Bytes> {
@@ -119,9 +107,7 @@ impl CachedByteRangeReader {
         if let Some(b) = self.cache.lookup_range(&self.file, range.clone())? {
             return Ok(b);
         }
-        let fut = self
-            .cache
-            .read_range(&self.client, &self.file, range, &self.verification);
+        let fut = self.cache.read_range(&self.client, &self.file, range);
         block_on_safely(self.handle.as_ref(), fut)?
     }
 }
@@ -237,10 +223,7 @@ impl CachedByteRangeReader {
         }
         if !misses.is_empty() {
             let fetches = misses.into_iter().map(|(i, r)| async move {
-                let b = self
-                    .cache
-                    .read_range(&self.client, &self.file, r, &self.verification)
-                    .await?;
+                let b = self.cache.read_range(&self.client, &self.file, r).await?;
                 Ok::<_, NormaError>((i, b))
             });
             let fetched: Vec<(usize, Bytes)> = block_on_safely(

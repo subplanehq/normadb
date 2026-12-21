@@ -69,7 +69,7 @@ impl FromStr for Role {
 pub struct DatabaseConfig {
     /// The storage URL: `file:///…`, `memory:///…`, `s3://bucket/prefix`.
     pub storage: String,
-    /// Read-cache ring capacity in 1 `MiB` blocks (default: the store's).
+    /// Read-cache ring capacity in 256 `KiB` blocks (default: the store's).
     #[serde(default)]
     pub cache_ring_blocks: Option<usize>,
     /// Files at or below this size are verified whole on a cold miss.

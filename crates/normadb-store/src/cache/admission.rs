@@ -15,7 +15,7 @@ use super::disk::{
     block_path, read_block_file, remove_block_file, remove_block_files_async, run_blocking,
     write_block_file, DiskRead, RingBlock, RingState,
 };
-use super::verified::VerifiedBytes;
+use super::verified::{verify_hash, VerifiedBytes};
 use super::{block_count, block_range, len_u64, usize_of, BlockKey, FileKey, TwoTierCache};
 
 impl TwoTierCache {
@@ -40,6 +40,7 @@ impl TwoTierCache {
                 return;
             }
             ring.file_refs.get(&digest).copied().unwrap_or(0) == 0
+                && !ring.orphans.contains_key(&digest)
         };
         if wrote_file {
             let bytes = data.into_bytes();
@@ -82,10 +83,25 @@ impl TwoTierCache {
         let mut doomed = Vec::new();
         let mut ring = self.ring.lock();
         let refs = ring.file_refs.get(&digest).copied().unwrap_or(0);
-        if ring.clock.capacity() == 0 || ring.clock.contains(&key) || (refs == 0 && !wrote_file) {
+        let adopted = refs == 0 && ring.orphans.remove(&digest).is_some();
+        if ring.clock.capacity() == 0 || ring.clock.contains(&key) {
+            if adopted {
+                ring.orphans.insert(digest, len);
+            }
+            return doomed;
+        }
+        if refs == 0 && !wrote_file && !adopted {
             return doomed;
         }
         ring.file_refs.insert(digest, refs.saturating_add(1));
+        if let Some(dir) = &self.ring_dir {
+            while ring.file_refs.len() + ring.orphans.len() > ring.clock.capacity() {
+                let Some((oldest, _)) = ring.orphans.pop_first() else {
+                    break;
+                };
+                doomed.push(block_path(dir, &oldest));
+            }
+        }
         let block = RingBlock::Disk { digest, len };
         if let Some((_, old)) = ring.clock.insert(key, block) {
             self.ring_bytes.fetch_sub(old.len(), Ordering::Relaxed);
@@ -228,11 +244,41 @@ impl TwoTierCache {
         }
     }
 
-    /// The recorded per-block digests of a file, if a verified whole-file
-    /// read has happened.
+    /// The per-block digests of a file: pinned persisted digests, or those
+    /// recorded by a verified whole-file read.
     #[must_use]
     pub fn block_digests(&self, key: &FileKey) -> Option<Arc<[Sha256]>> {
+        if let Some(p) = self.pinned_digests.read().get(key) {
+            return Some(Arc::clone(&p.digests));
+        }
         self.digests.read().get(key)
+    }
+
+    /// The bytes of the orphan block file named by `digest`, read back on
+    /// the blocking pool and verified against `digest` and `len`. A file
+    /// that is gone or holds other bytes is forgotten (and deleted).
+    pub(super) async fn adopt_orphan(&self, digest: &Sha256, len: u64) -> Option<VerifiedBytes> {
+        let dir = self.ring_dir.as_ref()?;
+        if self.ring.lock().orphans.get(digest) != Some(&len) {
+            return None;
+        }
+        let path = block_path(dir, digest);
+        let (want, read_path) = (*digest, path.clone());
+        let read = run_blocking(move || read_block_file(&read_path, &want, len))
+            .await
+            .unwrap_or_else(DiskRead::Unreadable);
+        match read {
+            DiskRead::Hit(bytes) => {
+                verify_hash(&path.display().to_string(), len, digest, bytes).ok()
+            }
+            DiskRead::Missing | DiskRead::Unreadable(_) | DiskRead::Mismatch { .. } => {
+                let forgotten = self.ring.lock().orphans.remove(digest).is_some();
+                if forgotten {
+                    remove_block_files_async(vec![path]).await;
+                }
+                None
+            }
+        }
     }
 
     pub(super) fn record_digests(&self, key: FileKey, digests: Vec<Sha256>) {
