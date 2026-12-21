@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use normadb_store::{layout, CommitSummary, FileRef, Manifest, PreparedManifest, SegmentEntry};
+use normadb_store::{layout, CommitSummary, FileRef, Manifest, SegmentEntry};
 use normadb_types::{
     BatchId, CommitKind, ErrorCode, ErrorDetail, NormaError, Result, SegmentId, Sha256, Tx,
 };
@@ -263,35 +263,37 @@ impl Committer {
             .await
         };
         let prepare_store = Arc::clone(self.store());
-        let manifest_task =
-            tokio::task::spawn_blocking(move || -> Result<(PreparedManifest, Option<Bytes>)> {
-                let prepared = prepare_store.prepare_manifest(m)?;
-                let view = encode_view_bytes(prepared.manifest(), prepared.sha256()).ok();
-                Ok((prepared, view))
-            });
+        let staging = async {
+            let prepared = tokio::task::spawn_blocking(move || prepare_store.prepare_manifest(m))
+                .await
+                .map_err(|e| {
+                    NormaError::new(
+                        ErrorCode::Unavailable,
+                        format!("the manifest prepare task failed: {e}"),
+                    )
+                })??;
+            let (manifest, sha) = (Arc::clone(prepared.manifest()), prepared.sha256());
+            let view = tokio::task::spawn_blocking(move || encode_view_bytes(&manifest, sha).ok());
+            let staged = store.stage_manifest(&prepared).await?;
+            Ok::<_, NormaError>((prepared, staged, view.await.ok().flatten()))
+        };
         let log_task =
             tokio::task::spawn_blocking(move || encode_change_log(db_id, tx, &log, uris));
-        let (uploaded, prepared_res, log_res) = tokio::join!(upload, manifest_task, log_task);
-        match uploaded {
-            Ok(_) => {}
-            Err(e) if e.code() == ErrorCode::Conflict => {
-                st.wal_floor = st.wal_floor.max(floor);
+        let (uploaded, staged_res, log_res) = tokio::join!(upload, staging, log_task);
+        if let Err(e) = uploaded {
+            if let Ok((_, staged, _)) = staged_res {
+                store.client().discard_staged(staged).await;
+            }
+            st.wal_floor = st.wal_floor.max(floor);
+            if e.code() == ErrorCode::Conflict {
                 tracing::debug!(wal = %wal_id, "WAL key taken by an orphan; retrying above it");
                 return Ok(AttemptEnd::Retry { stale: false });
             }
-            Err(e) => {
-                st.wal_floor = st.wal_floor.max(floor);
-                return Err(e);
-            }
+            return Err(e);
         }
-        let (prepared, view_bytes) = prepared_res
-            .map_err(|e| {
-                NormaError::new(
-                    ErrorCode::Unavailable,
-                    format!("the manifest prepare task failed: {e}"),
-                )
-            })
-            .and_then(|r| r)?;
+        let (prepared, staged, view_bytes) = staged_res.inspect_err(|_| {
+            st.wal_floor = st.wal_floor.max(floor);
+        })?;
         let log_bytes = match log_res {
             Ok(Ok(bytes)) => Some(bytes),
             Ok(Err(e)) => {
@@ -303,7 +305,7 @@ impl Committer {
                 None
             }
         };
-        let new_sha = match store.publish_prepared_manifest(&prepared).await {
+        let new_sha = match store.publish_manifest(&prepared, staged).await {
             Ok(Some(h)) => h,
             Ok(None) => {
                 st.wal_floor = st.wal_floor.max(floor);

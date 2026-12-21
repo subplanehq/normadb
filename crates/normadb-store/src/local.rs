@@ -16,8 +16,11 @@
 //! patch or WAL file before a manifest does, so a manifest never becomes
 //! durable before the files it names.
 //!
-//! A manifest may be published before its own directory entry is synced
-//! ([`Durability::Published`]); the caller then makes it durable with
+//! A manifest is staged with its contents synced while the files it names
+//! are still being written ([`LocalDurable::stage_synced`]), and published
+//! once they are ([`LocalDurable::publish_staged`]): every pending
+//! directory is synced, then the manifest is linked before its own
+//! directory entry is synced. The caller makes it durable with
 //! [`LocalDurable::flush`] before acknowledging it. The next manifest's
 //! pre-publish sync covers that directory too, so a manifest is never
 //! linked before its predecessor is durable and the log never has a gap.
@@ -110,10 +113,6 @@ pub(crate) enum Publish {
 pub(crate) enum Durability {
     /// Sync the staged bytes and the parent directory before returning.
     Now,
-    /// Sync the staged bytes and every pending directory before publishing,
-    /// and leave the parent directory to the next [`LocalDurable::flush`]:
-    /// the published file is visible but not yet durable.
-    Published,
     /// Sync the staged bytes now and the parent directory before the next
     /// commit-visible write.
     Deferred,
@@ -283,15 +282,7 @@ impl LocalDurable {
             return Ok(());
         }
         for path in files {
-            let parent = path
-                .parent()
-                .filter(|p| p.starts_with(&self.root))
-                .ok_or_else(|| {
-                    NormaError::invalid_request(format!(
-                        "{} is outside the database directory",
-                        path.display()
-                    ))
-                })?;
+            let parent = self.parent_of(path)?;
             let file = File::open(path).map_err(|e| io_err("cannot open", path, &e))?;
             self.sync_file(&file, path)?;
             self.mark_dirty(parent);
@@ -312,18 +303,10 @@ impl LocalDurable {
         deadline: Option<Instant>,
     ) -> Result<bool> {
         within(deadline, dest)?;
-        let parent = dest
-            .parent()
-            .filter(|p| p.starts_with(&self.root))
-            .ok_or_else(|| {
-                NormaError::invalid_request(format!(
-                    "{} is outside the database directory",
-                    dest.display()
-                ))
-            })?;
+        let parent = self.parent_of(dest)?;
         self.ensure_dirs(parent)?;
         let staged = match durability {
-            Durability::Now | Durability::Published => self.stage_while_flushing(dest, source)?,
+            Durability::Now => self.stage_while_flushing(dest, source)?,
             Durability::Deferred => self.stage(dest, source, true)?,
             Durability::BestEffort => self.stage(dest, source, false)?,
         };
@@ -339,6 +322,63 @@ impl LocalDurable {
             }
         }
         Ok(created)
+    }
+
+    /// Writes `source` to a staged name beside `dest`, hidden from
+    /// listings, with its contents synced, for
+    /// [`LocalDurable::publish_staged`]. Nothing is staged once `deadline`
+    /// has passed.
+    pub(crate) fn stage_synced(
+        &self,
+        dest: &Path,
+        source: &Source,
+        deadline: Option<Instant>,
+    ) -> Result<PathBuf> {
+        within(deadline, dest)?;
+        self.ensure_dirs(self.parent_of(dest)?)?;
+        self.stage(dest, source, true)
+    }
+
+    /// Publishes the file `staged` by [`LocalDurable::stage_synced`] at
+    /// `dest` with create-if-absent once every pending directory is synced,
+    /// and leaves its own directory entry to the next
+    /// [`LocalDurable::flush`]: the file is visible but not yet durable.
+    /// Returns `false` when `dest` already exists, which is left untouched.
+    /// The staged file is gone afterwards, and nothing is published once
+    /// `deadline` has passed.
+    pub(crate) fn publish_staged(
+        &self,
+        staged: &Path,
+        dest: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let published = self.parent_of(dest).and_then(|parent| {
+            self.flush()?;
+            within(deadline, dest)?;
+            let created = self.publish(staged, dest, Publish::CreateIfAbsent)?;
+            self.mark_dirty(parent);
+            Ok(created)
+        });
+        if published.is_err() {
+            remove_staged(staged);
+        }
+        published
+    }
+
+    /// Removes a staged file that will not be published.
+    pub(crate) fn discard_staged(staged: &Path) {
+        remove_staged(staged);
+    }
+
+    fn parent_of<'a>(&self, dest: &'a Path) -> Result<&'a Path> {
+        dest.parent()
+            .filter(|p| p.starts_with(&self.root))
+            .ok_or_else(|| {
+                NormaError::invalid_request(format!(
+                    "{} is outside the database directory",
+                    dest.display()
+                ))
+            })
     }
 
     /// Deletes the file `path`; a missing file counts as deleted. Nothing is

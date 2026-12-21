@@ -7,7 +7,7 @@ use tracing::warn;
 use crate::is_missing_object;
 use crate::layout;
 use crate::manifest::Manifest;
-use crate::PreparedManifest;
+use crate::{PreparedManifest, StagedObject};
 
 use super::{conflict, DatabaseStore};
 
@@ -41,8 +41,9 @@ impl DatabaseStore {
     }
 
     /// Commits an already validated and encoded manifest (see
-    /// [`PreparedManifest`]): [`DatabaseStore::publish_prepared_manifest`],
-    /// then [`DatabaseStore::sync_published`].
+    /// [`PreparedManifest`]): [`DatabaseStore::stage_manifest`],
+    /// [`DatabaseStore::publish_manifest`], then
+    /// [`DatabaseStore::sync_published`].
     ///
     /// # Errors
     ///
@@ -51,32 +52,78 @@ impl DatabaseStore {
         &self,
         prepared: &PreparedManifest,
     ) -> Result<Option<Sha256>> {
-        let Some(sha) = self.publish_prepared_manifest(prepared).await? else {
+        let staged = self.stage_manifest(prepared).await?;
+        let Some(sha) = self.publish_manifest(prepared, staged).await? else {
             return Ok(None);
         };
         self.sync_published(prepared.manifest().tx).await?;
         Ok(Some(sha))
     }
 
-    /// Publishes an already validated and encoded manifest: checks its
-    /// predecessor and fencing, creates `manifests/<tx>.json` with
-    /// create-if-absent and records it as this store's known head, without
-    /// waiting for a local directory to sync its new entry. The commit is
-    /// visible from here on but must not be acknowledged before
-    /// [`DatabaseStore::sync_published`] returns. Every pending directory,
-    /// the predecessor's entry included, is synced before the create, so a
-    /// manifest is never published before its predecessor is durable.
+    /// Stages an already validated and encoded manifest for
+    /// [`DatabaseStore::publish_manifest`]: checks its predecessor and
+    /// fencing, writes the segment lists its root names, and stages
+    /// `manifests/<tx>.json` (on a local directory its bytes are written
+    /// and synced under a hidden name). Nothing is visible yet, so the
+    /// files the manifest names may still be in flight.
     ///
     /// # Errors
     ///
     /// As [`DatabaseStore::commit_manifest`].
-    pub async fn publish_prepared_manifest(
-        &self,
-        prepared: &PreparedManifest,
-    ) -> Result<Option<Sha256>> {
+    pub async fn stage_manifest(&self, prepared: &PreparedManifest) -> Result<StagedObject> {
         self.validate_manifest_predecessor(prepared.manifest())
             .await?;
-        self.write_manifest(prepared).await
+        futures::future::try_join_all(prepared.new_lists().map(|(list, b)| async move {
+            self.client()
+                .put_overwrite(&layout::list_path(&list.sha256), b.clone())
+                .await
+        }))
+        .await?;
+        self.client()
+            .stage_if_absent(
+                &layout::manifest_path(prepared.manifest().tx),
+                prepared.bytes().clone(),
+            )
+            .await
+    }
+
+    /// Publishes a manifest staged by [`DatabaseStore::stage_manifest`],
+    /// once every file it names is written: creates `manifests/<tx>.json`
+    /// with create-if-absent and records it as this store's known head,
+    /// without waiting for a local directory to sync its new entry. The
+    /// commit is visible from here on but must not be acknowledged before
+    /// [`DatabaseStore::sync_published`] returns. Every pending directory,
+    /// the predecessor's entry included, is synced before the create, so a
+    /// manifest is never published before its predecessor is durable.
+    ///
+    /// Returns as [`DatabaseStore::commit_manifest`] does.
+    ///
+    /// # Errors
+    ///
+    /// Store errors.
+    pub async fn publish_manifest(
+        &self,
+        prepared: &PreparedManifest,
+        staged: StagedObject,
+    ) -> Result<Option<Sha256>> {
+        let manifest = prepared.manifest();
+        let (bytes, sha) = (prepared.bytes(), prepared.sha256());
+        let path = layout::manifest_path(manifest.tx);
+        let issued_at = Instant::now();
+        if !self.client().publish_staged(staged).await?
+            && (manifest.kind == CommitKind::Epoch
+                || self.client().get_opt(&path).await?.as_ref() != Some(bytes))
+        {
+            return Ok(None);
+        }
+        let lists = prepared.lists();
+        let list_len = lists
+            .iter()
+            .map(|l| usize::try_from(l.size).unwrap_or(usize::MAX))
+            .fold(bytes.len(), usize::saturating_add);
+        self.cache_manifest(Arc::clone(manifest), sha, lists, list_len);
+        self.advance_head((Arc::clone(manifest), sha), issued_at);
+        Ok(Some(sha))
     }
 
     /// Makes every manifest this store published durable, then points
@@ -118,35 +165,5 @@ impl DatabaseStore {
                 .map_err(|e| NormaError::invalid_request(e.message().to_owned()))?;
         }
         Ok(())
-    }
-
-    async fn write_manifest(&self, prepared: &PreparedManifest) -> Result<Option<Sha256>> {
-        let manifest = prepared.manifest();
-        let (bytes, sha) = (prepared.bytes(), prepared.sha256());
-        let path = layout::manifest_path(manifest.tx);
-        futures::future::try_join_all(prepared.new_lists().map(|(list, b)| async move {
-            self.client()
-                .put_overwrite(&layout::list_path(&list.sha256), b.clone())
-                .await
-        }))
-        .await?;
-        let issued_at = Instant::now();
-        if !self
-            .client()
-            .put_if_absent_published(&path, bytes.clone())
-            .await?
-            && (manifest.kind == CommitKind::Epoch
-                || self.client().get_opt(&path).await?.as_ref() != Some(bytes))
-        {
-            return Ok(None);
-        }
-        let lists = prepared.lists();
-        let list_len = lists
-            .iter()
-            .map(|l| usize::try_from(l.size).unwrap_or(usize::MAX))
-            .fold(bytes.len(), usize::saturating_add);
-        self.cache_manifest(Arc::clone(manifest), sha, lists, list_len);
-        self.advance_head((Arc::clone(manifest), sha), issued_at);
-        Ok(Some(sha))
     }
 }

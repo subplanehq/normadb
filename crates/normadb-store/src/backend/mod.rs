@@ -57,6 +57,7 @@ mod counting;
 mod local_dir;
 mod permit;
 mod retry;
+mod staged;
 mod uploads;
 mod verify;
 
@@ -79,5 +80,6 @@ pub use retry::{
     default_retry_config, default_write_bound, is_missing_object, MISSING_OBJECT_RULE,
     STORE_REQUEST_TIMEOUT, UNSUPPORTED_STORE_RULE,
 };
+pub use staged::StagedObject;
 pub(crate) use verify::read_local_file;
 pub use verify::verify_bytes;

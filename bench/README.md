@@ -81,6 +81,72 @@ lexical p99 about 30%. The supernode reads are served by the pinned and
 resident tiers, which touch no block file. One run each of (a) and (c)
 had a lexical p50 near 1 ms; the other runs agree within 2%.
 
+### WAL group commit: G11 throughput and G10 latency
+
+Release build, L1/12 (`--profile l1 --scale-divisor 12 --metadata-only`,
+60,957 versions), `file://` store on ext4 over NVMe, Intel i5-10500T
+(12 logical CPUs) with `intel_pstate` in `powersave` and EPP `power`,
+2026-12-21. No other job ran; the 1-minute load average stayed between
+1.3 and 2.2 (the bench's own data generation). Three runs of each binary,
+interleaved; median and, in brackets, range.
+
+```sh
+B=target/release/normadb-bench
+P="gates --profile l1 --scale-divisor 12 --metadata-only"
+$B $P --gates g10,g11 --store-url "file://$DIR/a"
+$B $P --gates g11 --g11-clients 256 --g11-ops 32 --store-url "file://$DIR/b"
+```
+
+Time inside the commit lock per group, before the change (timing spans,
+G11 at 32 clients, 278 groups of about 26 writes; G10 commits one write
+per group):
+
+| phase | G11 ms/group | G10 ms/write |
+|---|---|---|
+| lock held, total | 23.9 | 15.4 |
+| replay check | 0.26 | 0.02 |
+| pack, head snapshot, adjacency | 0.31 | 0.31 |
+| validate and build rows (plan, validate, triggers) | 4.41 | 0.26 |
+| build WAL entry | 1.11 | 0.21 |
+| tables, delta patch, summary | 0.63 | 0.18 |
+| change log, WAL Parquet encode wait | 1.45 | 0.97 |
+| WAL and patch upload (file fsyncs) | 5.00 | 4.88 |
+| manifest prepare and view (beside the upload) | 4.05 | 2.86 |
+| manifest publish: file fsync beside the directory syncs | 8.36 | 8.12 |
+| settle snapshot, head update, outcomes | 1.96 | 0.17 |
+| after the lock: manifest directory sync, head hint | 4.53 | 4.60 |
+
+Each fsync costs about 4 ms on this disk, and two concurrent ones often
+take two journal commits (the manifest file fsync beside the directory
+syncs took 7.5 ms). The CPU phases run near 800 MHz: the governor does not
+raise the clock for these short bursts, so they take 4 to 5 times their
+full-clock time (manifest prepare costs 0.6 ms in a tight loop and 3.5 ms
+here), and `RAYON_NUM_THREADS=1` changes nothing. About 60% of manifest
+prepare is SHA-256 of the 47 to 58 KB root: the CPU lacks SHA-NI.
+
+The manifest is now staged (written and fsynced under a hidden name)
+while the WAL files upload, and only the directory sync and the link
+follow them. File and directory sync counts per group are unchanged.
+
+| measure | before | after |
+|---|---|---|
+| G11 32 clients, ops/s | 925 (911–1029) | 997 (970–1001) |
+| G11 32 clients, groups / WAL flushes | 279 / 9 | 279 / 9 |
+| G11 32 clients, p95 ms | 59.7 (57.8–60.5) | 58.1 (56.4–58.3) |
+| G11 256 clients, ops/s | 2270 (2245–2275) | 2446 (2416–2450) |
+| G11 256 clients, groups / WAL flushes | 64 / 2 | 64 / 2 |
+| G10 p50 ms | 19.9 (17.4–20.3) | 20.2 (20.0–20.3) |
+
+Two earlier interleaved batches agree: base at 32 clients 912 to 947
+ops/s, staged manifest 977 to 996. At 256 clients every group holds 128
+operations, so full-group pipelining engages; at 32 clients groups hold
+about 26 and never pipeline. After the change the prepare (about 3.7 ms
+here) plus the manifest fsync is the longer leg beside the 5 ms upload,
+which is why G10 p50 does not move. Reusing the encoded text of unchanged
+WAL and segment entries halved prepare in isolation but did not improve
+G11 or G10 and was dropped, as was starting the post-publish directory
+sync before the snapshot settles.
+
 ## Tests
 
 Unit tests in `src/` cover argument parsing and the generators, and run

@@ -126,6 +126,83 @@ async fn a_wal_commit_syncs_file_contents_and_each_parent_dir_once() {
 }
 
 #[tokio::test]
+async fn a_manifest_staged_before_its_wal_file_links_after_the_wal_directory_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let probe: Arc<dyn LocalWriteProbe> = recorder.clone();
+    let store =
+        DatabaseStore::new(ObjectStoreClient::local_fs_with_probe(dir.path(), probe).unwrap());
+    let h1 = store
+        .commit_manifest(&manifest(1, None))
+        .await
+        .unwrap()
+        .unwrap();
+    let m2 = manifest(2, Some(h1));
+    let prepared = store.prepare_manifest(m2.clone()).unwrap();
+
+    recorder.clear();
+    let staged = store.stage_manifest(&prepared).await.unwrap();
+    assert!(store
+        .client()
+        .get_opt(&layout::manifest_path(tx(2)))
+        .await
+        .unwrap()
+        .is_none());
+    store
+        .put_wal_file("wal/00000000000000a1.parquet", pattern(200, 1))
+        .await
+        .unwrap();
+    let h2 = store.publish_manifest(&prepared, staged).await.unwrap();
+    assert_eq!(h2, Some(m2.sha256().unwrap()));
+    store.sync_published(tx(2)).await.unwrap();
+
+    let steps = recorder.snapshot();
+    let at = |want: &dyn Fn(&Observed) -> bool| steps.iter().position(want).unwrap();
+    let manifest_synced = at(
+        &|s| matches!(s, Observed::FileSynced(p) if ends_with(p, "manifests/00000000000000000002.json#1")),
+    );
+    let wal_linked = at(
+        &|s| matches!(s, Observed::Published(p) if ends_with(p, "wal/00000000000000a1.parquet")),
+    );
+    let wal_dir_synced = at(&|s| matches!(s, Observed::DirSynced(p) if ends_with(p, "/wal")));
+    let manifest_linked = at(
+        &|s| matches!(s, Observed::Published(p) if ends_with(p, "manifests/00000000000000000002.json")),
+    );
+    let manifests_dir_synced =
+        at(&|s| matches!(s, Observed::DirSynced(p) if ends_with(p, "/manifests")));
+    assert!(manifest_synced < wal_linked, "{steps:?}");
+    assert!(wal_linked < wal_dir_synced, "{steps:?}");
+    assert!(wal_dir_synced < manifest_linked, "{steps:?}");
+    assert!(manifest_linked < manifests_dir_synced, "{steps:?}");
+    assert_eq!(
+        store.read_manifest(tx(2)).await.unwrap().1,
+        m2.sha256().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_discarded_staged_manifest_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DatabaseStore::new(ObjectStoreClient::local_fs(dir.path()).unwrap());
+    let h1 = store
+        .commit_manifest(&manifest(1, None))
+        .await
+        .unwrap()
+        .unwrap();
+    let prepared = store.prepare_manifest(manifest(2, Some(h1))).unwrap();
+    let staged = store.stage_manifest(&prepared).await.unwrap();
+    assert_eq!(store.client().list_staged().await.unwrap().len(), 1);
+    store.client().discard_staged(staged).await;
+    assert!(store.client().list_staged().await.unwrap().is_empty());
+    assert!(store
+        .client()
+        .get_opt(&layout::manifest_path(tx(2)))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn best_effort_writes_never_sync_files_or_directories() {
     let dir = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
