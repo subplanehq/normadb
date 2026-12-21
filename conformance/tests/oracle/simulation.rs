@@ -61,6 +61,8 @@ use normadb_types::{
     BatchId, CommitKind, EdgeId, ErrorCode, Identity, Lifecycle, NormaError, SegmentId, Sha256,
     TargetType, TimestampUs, Tx, VersionId,
 };
+use normadb_write::build::snapshot::parse_target_type;
+use normadb_write::build::{removal_reaches, Removed};
 use serde_json::json;
 
 use super::{
@@ -863,7 +865,7 @@ impl Sim {
                     .push(format!("step {step}: {path} cannot be probed: {e}")),
             }
         }
-        let lost: BTreeSet<Tx> = self
+        let mut lost: BTreeSet<Tx> = self
             .named
             .iter()
             .filter(|(_, files)| files.iter().any(|f| missing.contains(f)))
@@ -874,6 +876,33 @@ impl Sim {
                 self.bad.push(format!(
                     "step {step}: commit {t} can no longer be replayed exactly: {why}"
                 ));
+            }
+        }
+        let erasures: Vec<_> = o.segments.iter().flat_map(|t| &t.erasures).collect();
+        let purges: Vec<_> = o
+            .segments
+            .iter()
+            .flat_map(|t| &t.withdrawals)
+            .filter(|w| w.purge)
+            .collect();
+        let removed = || {
+            erasures
+                .iter()
+                .filter_map(|e| {
+                    parse_target_type(&e.target_type).map(|t| Removed::Item(t, e.target_id, e.tx))
+                })
+                .chain(purges.iter().map(|w| Removed::Batch(&w.batch_id, w.tx)))
+        };
+        let kept: Vec<Tx> = self
+            .named
+            .keys()
+            .copied()
+            .filter(|t| !lost.contains(t))
+            .collect();
+        for t in kept {
+            let (m, _) = store.read_manifest(t).await.unwrap();
+            if removal_reaches(&store, &m, removed()).await.unwrap() {
+                lost.insert(t);
             }
         }
         self.records

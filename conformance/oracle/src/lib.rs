@@ -32,6 +32,7 @@ mod acl;
 mod cutoff;
 mod identity;
 mod phrase;
+mod removal;
 
 pub use phrase::{phrase_passages, PhraseMatches};
 
@@ -427,6 +428,7 @@ impl CanonicalOracle {
                 }
             }
         }
+        o.remove_content(&segments);
         o.segments = segments;
         o
     }
