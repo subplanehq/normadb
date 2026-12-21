@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use bytes::Bytes;
 use normadb_arith::vector::{bytes_as_i8, dot_i8, dot_i8_bytes, MAX_DIM};
 use normadb_types::{PassageOrd, Result, VersionId};
@@ -32,8 +34,8 @@ pub(super) struct VectorHead {
 pub(super) enum SearchPlan {
     /// Nothing (no candidates requested, or no vectors).
     Empty,
-    /// Every eligible passage with a vector.
-    Exact,
+    /// Every eligible passage with a vector in this passage range.
+    Exact(RangeInclusive<u32>),
     /// The eligible slots of these IVF lists, in probe order.
     Lists(Vec<usize>),
 }
@@ -61,7 +63,7 @@ impl VectorSearchPlan {
     pub fn lists_probed(&self) -> u64 {
         match &self.slots {
             SearchPlan::Lists(l) => to_u64(l.len()),
-            SearchPlan::Empty | SearchPlan::Exact => 0,
+            SearchPlan::Empty | SearchPlan::Exact(_) => 0,
         }
     }
 }
@@ -205,7 +207,7 @@ impl VectorHead {
                 .nth(options.exact_threshold)
                 .is_none();
         if exact {
-            return SearchPlan::Exact;
+            return SearchPlan::Exact(0..=u32::MAX);
         }
         let d = self.dim();
         let nprobe = options
@@ -226,10 +228,74 @@ impl VectorHead {
         &'a self,
         eligible: &'a RoaringBitmap,
     ) -> impl Iterator<Item = usize> + 'a {
+        self.eligible_slots_in(eligible, 0..=u32::MAX)
+    }
+
+    fn eligible_slots_in<'a>(
+        &'a self,
+        eligible: &'a RoaringBitmap,
+        passages: RangeInclusive<u32>,
+    ) -> impl Iterator<Item = usize> + 'a {
         eligible
-            .iter()
+            .range(passages)
             .take_while(|&p| ux(p) < self.p)
             .filter_map(|p| self.slot_of(PassageOrd::new(p)))
+    }
+
+    /// Cuts `plan` into consecutive parts that score about
+    /// `slots_per_part` slots each (at least one), in scoring order: an
+    /// exact scan by passage range, an IVF probe by runs of lists. Scoring
+    /// the parts in turn scores exactly the slots of `plan`, in the same
+    /// order. The cut depends only on the plan and `eligible`.
+    pub(super) fn split(
+        &self,
+        plan: &SearchPlan,
+        eligible: &RoaringBitmap,
+        slots_per_part: u64,
+    ) -> Vec<SearchPlan> {
+        let per = slots_per_part.max(1);
+        match plan {
+            SearchPlan::Empty => vec![SearchPlan::Empty],
+            SearchPlan::Exact(passages) => {
+                let (start, end) = (*passages.start(), *passages.end());
+                let first = start.checked_sub(1).map_or(0, |p| eligible.rank(p));
+                let last = end.min(u32::try_from(self.p).unwrap_or(u32::MAX).saturating_sub(1));
+                let n = if self.p == 0 || last < start {
+                    0
+                } else {
+                    eligible.rank(last) - first
+                };
+                let parts = n.div_ceil(per).max(1);
+                let mut out = Vec::new();
+                let mut from = start;
+                for i in 1..parts {
+                    let at = u32::try_from(first + i * n / parts).ok();
+                    if let Some(cut) = at.and_then(|r| eligible.select(r)) {
+                        out.push(SearchPlan::Exact(from..=cut - 1));
+                        from = cut;
+                    }
+                }
+                out.push(SearchPlan::Exact(from..=end));
+                out
+            }
+            SearchPlan::Lists(lists) => {
+                let mut out = Vec::new();
+                let mut run = Vec::new();
+                let mut slots = 0u64;
+                for &j in lists {
+                    run.push(j);
+                    slots = slots.saturating_add(to_u64(self.list_slots(j).len()));
+                    if slots >= per {
+                        out.push(SearchPlan::Lists(std::mem::take(&mut run)));
+                        slots = 0;
+                    }
+                }
+                if !run.is_empty() || out.is_empty() {
+                    out.push(SearchPlan::Lists(run));
+                }
+                out
+            }
+        }
     }
 
     /// Calls `f` on every slot `plan` scores, in scoring order.
@@ -241,8 +307,8 @@ impl VectorHead {
     ) -> Result<()> {
         match plan {
             SearchPlan::Empty => {}
-            SearchPlan::Exact => {
-                for s in self.eligible_slots(eligible) {
+            SearchPlan::Exact(passages) => {
+                for s in self.eligible_slots_in(eligible, passages.clone()) {
                     f(s)?;
                 }
             }
@@ -274,7 +340,7 @@ impl VectorHead {
             hits: Vec::new(),
             lists_probed: match plan {
                 SearchPlan::Lists(l) => to_u64(l.len()),
-                SearchPlan::Empty | SearchPlan::Exact => 0,
+                SearchPlan::Empty | SearchPlan::Exact(_) => 0,
             },
         };
         let mut best = BestScores::new(candidate_count);

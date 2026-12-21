@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use bytes::Bytes;
 use normadb_types::{NormaError, PassageOrd, Result};
 use roaring::RoaringBitmap;
@@ -26,18 +28,37 @@ pub struct WalkedPostings {
 }
 
 impl WalkedPostings {
-    /// Calls `f` on the walked postings as
+    /// Calls `f` on the walked postings whose passage is `within`, as
     /// [`LazyLexicalSidecar::for_each_eligible_posting`] did, then returns
-    /// the error that stopped the walk.
+    /// the error that stopped the walk when it stopped `within`: the walk
+    /// stops just past its last posting, so replaying consecutive ranges
+    /// in turn reports the error once, as one replay of every passage does.
     ///
     /// # Errors
     ///
     /// The first error `f` returns, else the walk's error.
-    pub fn replay(&self, mut f: impl FnMut(PassageOrd, u32) -> Result<()>) -> Result<()> {
-        for &(p, tf) in &self.postings {
+    pub fn replay(
+        &self,
+        within: RangeInclusive<u32>,
+        mut f: impl FnMut(PassageOrd, u32) -> Result<()>,
+    ) -> Result<()> {
+        let lo = self
+            .postings
+            .partition_point(|(p, _)| p.get() < *within.start());
+        let hi = self
+            .postings
+            .partition_point(|(p, _)| p.get() <= *within.end());
+        for &(p, tf) in self.postings.get(lo..hi).unwrap_or_default() {
             f(p, tf)?;
         }
-        self.error.clone().map_or(Ok(()), Err)
+        let stop = self
+            .postings
+            .last()
+            .map_or(0, |(p, _)| p.get().saturating_add(1));
+        match &self.error {
+            Some(e) if within.contains(&stop) => Err(e.clone()),
+            _ => Ok(()),
+        }
     }
 }
 

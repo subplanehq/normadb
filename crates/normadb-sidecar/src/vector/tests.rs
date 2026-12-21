@@ -729,3 +729,59 @@ fn streaming_build_rejects_bad_sources() {
     }
     assert!(try_stream(ok.as_slice(), 0, 64, 1, SPILL_BUCKET_BYTES).is_err());
 }
+
+#[test]
+fn split_plan_parts_score_exactly_the_whole_plan() {
+    use crate::lazy::testing::{fetch, lazy_sections};
+    let v = data(900, 12, 19);
+    for threshold in [1usize, IVF_THRESHOLD] {
+        let f = build_vector_with_ivf_threshold(
+            ContainerParams::default(),
+            space(12),
+            900,
+            &v,
+            threshold,
+        )
+        .unwrap();
+        let lazy = LazyVectorSidecar::from_sections(&lazy_sections(&f)).unwrap();
+        let mut seed = 23u64;
+        let mut cut = false;
+        for round in 0..30usize {
+            let q: Vec<i8> = v[(lcg(&mut seed) as usize) % v.len()].1.clone();
+            let g: RoaringBitmap = (0..900u32)
+                .filter(|p| (u64::from(*p) + lcg(&mut seed)).is_multiple_of(to_u64(round) % 3 + 1))
+                .collect();
+            let options = VectorSearchOptions {
+                exact_mode: round % 3 == 0,
+                exact_threshold: [0, 8192][round % 2],
+                nprobe: [None, Some(1), Some(5)][round % 3],
+            };
+            let cand = [0usize, 1, 10, 2000][round % 4];
+            let plan = lazy.plan(&q, &g, cand, options).unwrap();
+            let fetched = fetch(&f, lazy.plan_fetch_ranges(&plan, &g).unwrap());
+            let want = lazy.search_planned(&plan, &q, &g, &fetched, ids).unwrap();
+            for per in [1u64, 7, 100, 1 << 20] {
+                let parts = lazy.split_plan(&plan, &g, per);
+                assert!(!parts.is_empty());
+                if per == 1 << 20 {
+                    assert_eq!(parts, vec![plan.clone()]);
+                }
+                cut |= parts.len() > 1;
+                let mut hits = Vec::new();
+                let mut probed = 0u64;
+                for part in &parts {
+                    let got = lazy.search_planned(part, &q, &g, &fetched, ids).unwrap();
+                    probed += got.lists_probed;
+                    hits.extend(got.hits);
+                }
+                top_k_sorted(&mut hits, cand, hit_order);
+                assert_eq!(
+                    hits, want.hits,
+                    "threshold {threshold}, round {round}, per {per}"
+                );
+                assert_eq!(probed, want.lists_probed);
+            }
+        }
+        assert!(cut);
+    }
+}

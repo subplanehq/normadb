@@ -26,6 +26,7 @@ pub use resolve::{EffectivePatch, RedirectTable, StateBitmaps};
 pub use row_cache::{RowCache, ROW_CACHE_BYTES};
 pub use segment::{LoadedSegment, SegmentKey};
 
+pub(crate) use carriers::CarrierVectors;
 pub(crate) use mentions::{CatalogMention, MentionHead};
 pub(crate) use segment::EdgeHead;
 pub(crate) use stamps::{CommitStamps, Created};

@@ -1,7 +1,13 @@
 //! Parallel and sequential execution of stages 1 and 2 return the same
 //! evidence packs, byte for byte (spec 09 §3: thread count never changes
-//! results). Small databases normally run sequentially, so this forces
-//! each mode.
+//! results). Small databases normally run sequentially in one piece per
+//! segment, so this forces each mode, and runs the forced mode in child
+//! processes whose rayon pools have 1 and 4 threads.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
 
 mod common;
 
@@ -9,6 +15,9 @@ use common::*;
 use normadb_query::tuning::force_parallel;
 use normadb_query::EvidencePack;
 use serde_json::{json, Value};
+
+const CHILD: &str = "NORMADB_PARALLEL_TEST_CHILD";
+const PACK_LINE: &str = "PACK ";
 
 const DIM: usize = 1024;
 
@@ -21,8 +30,8 @@ async fn packs(db: &Db, queries: &[Value]) -> Vec<EvidencePack> {
     out
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn thread_mode_does_not_change_packs() {
+/// A six-segment database and the queries every test here runs on it.
+async fn corpus() -> (Db, Vec<Value>) {
     let db = db(LEGAL).await;
     let words = [
         "pension",
@@ -75,6 +84,12 @@ async fn thread_mode_does_not_change_packs() {
         json!({"query": {"text": "wage"}, "lifecycle": any_life(), "as_of": "2000-06-01"}),
         json!({"query": {"text": "pension"}, "lifecycle": any_life(), "tx": o.tx.get()}),
     ];
+    (db, queries)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_mode_does_not_change_packs() {
+    let (db, queries) = corpus().await;
     force_parallel(Some(false));
     let seq = packs(&db, &queries).await;
     force_parallel(Some(true));
@@ -87,4 +102,58 @@ async fn thread_mode_does_not_change_packs() {
         assert_eq!(s.result_sha256, p.result_sha256);
         assert_eq!(s, a);
     }
+}
+
+/// The packs a child process printed, one serialised pack per query
+/// without the fields naming its own database (its random ID, and the
+/// manifest, token and result digest that cover it).
+fn child_packs(rayon_threads: &str) -> Vec<String> {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "thread_count_does_not_change_packs",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(CHILD, "1")
+        .env("RAYON_NUM_THREADS", rayon_threads)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once(PACK_LINE).map(|(_, p)| p.to_owned()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_count_does_not_change_packs() {
+    if std::env::var_os(CHILD).is_some() {
+        let (db, queries) = corpus().await;
+        force_parallel(Some(false));
+        let seq = packs(&db, &queries).await;
+        force_parallel(Some(true));
+        let cut = packs(&db, &queries).await;
+        assert_eq!(seq, cut);
+        for p in &cut {
+            let mut v = serde_json::to_value(p).unwrap();
+            let obj = v.as_object_mut().unwrap();
+            for per_database in ["context", "replay", "result_sha256"] {
+                obj.remove(per_database);
+            }
+            println!("{PACK_LINE}{}", serde_json::to_string(&v).unwrap());
+        }
+        return;
+    }
+    let one = child_packs("1");
+    let four = child_packs("4");
+    assert_eq!(one.len(), 6);
+    assert_eq!(one, four);
 }
