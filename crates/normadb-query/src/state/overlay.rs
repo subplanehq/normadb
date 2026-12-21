@@ -124,7 +124,10 @@ impl LoadedCommit {
     /// Layers the delta patch of every write-ahead log entry, in log
     /// order, onto the segments it targets (spec 04 §12): a target that
     /// is no longer live is skipped, and so is a stored segment whose own
-    /// cumulative patch is at or after the entry's commit.
+    /// cumulative patch is at or after the entry's commit. A tombstone of
+    /// an edge that the target holds a state row of but does not index
+    /// (its state was already superseded when the target was built) hides
+    /// nothing.
     pub(super) async fn layer_wal_patches(&mut self) -> Result<()> {
         let manifest = Arc::clone(&self.manifest);
         let limit = FetchLimit::default();
@@ -183,13 +186,9 @@ impl LoadedCommit {
                     let plan = c.rows.edge_ord_pages(tombs.iter().map(|t| t.edge_id));
                     let pages = self.eid_pages(i, &plan, &limit).await?;
                     for t in tombs {
-                        let ord = c.rows.find_edge_ord(t.edge_id, &pages)?.ok_or_else(|| {
-                            NormaError::corrupt(format!(
-                                "delta patch of WAL entry {} names edge {} absent from segment {target}",
-                                w.id, t.edge_id
-                            ))
-                        })?;
-                        c.patch.tombstones.insert(ord.get());
+                        if let Some(ord) = c.rows.find_edge_ord(t.edge_id, &pages)? {
+                            c.patch.tombstones.insert(ord.get());
+                        }
                     }
                 }
                 self.segments[i] = Arc::new(c);
