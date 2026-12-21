@@ -273,7 +273,7 @@ async fn load_passage_pords(
     }
     wanted.sort_unstable_by_key(|(pord, _)| *pord);
     let positions: Vec<u64> = wanted.iter().map(|(pord, _)| u64::from(*pord)).collect();
-    let rows: Vec<Arc<PassageRow>> = commit.take_rows(home, "passages", &positions).await?;
+    let rows: Vec<Arc<PassageRow>> = commit.take_rows(home, &positions).await?;
     if rows.len() != wanted.len() {
         return Err(NormaError::corrupt(format!(
             "segment {}: asked for {} passages, read {}",

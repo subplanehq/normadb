@@ -802,8 +802,7 @@ impl View {
             futures::future::try_join_all(by_seg.into_iter().map(|(seg, idx)| async move {
                 let positions: Vec<u64> =
                     idx.iter().map(|&i| u64::from(refs[i].vord.get())).collect();
-                let rows: Vec<Arc<VersionRow>> =
-                    self.commit.take_rows(seg, "versions", &positions).await?;
+                let rows: Vec<Arc<VersionRow>> = self.commit.take_rows(seg, &positions).await?;
                 Ok::<_, NormaError>((idx, rows))
             }))
             .await?;
@@ -950,7 +949,7 @@ impl View {
                     positions.push(u64::from(row));
                 }
             }
-            let rows: Vec<Arc<EdgeRow>> = self.commit.take_rows(i, "edges", &positions).await?;
+            let rows: Vec<Arc<EdgeRow>> = self.commit.take_rows(i, &positions).await?;
             for (eid, row) in held.into_iter().zip(rows) {
                 left.remove(&eid);
                 found.insert(eid, row);
@@ -1011,7 +1010,7 @@ impl View {
         pords: &[u32],
     ) -> Result<Vec<Arc<PassageRow>>> {
         let positions: Vec<u64> = pords.iter().copied().map(u64::from).collect();
-        self.commit.take_rows(seg, "passages", &positions).await
+        self.commit.take_rows(seg, &positions).await
     }
 
     /// Converts a cursor entry to the view's state (reconstructed reads

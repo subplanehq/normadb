@@ -363,9 +363,9 @@ impl LoadedCommit {
         for s in &self.segments {
             reads.push(s.heavy.mention_states.get_or_try_init(move || async move {
                 let (heads, withdrawals, erasures) = futures::future::try_join3(
-                    scan_table::<MentionStateRow>(&self.store, s, "mention_state"),
-                    scan_table::<WithdrawalRow>(&self.store, s, "withdrawals"),
-                    scan_table::<ErasureRow>(&self.store, s, "erasures"),
+                    scan_table::<MentionStateRow>(&self.store, s),
+                    scan_table::<WithdrawalRow>(&self.store, s),
+                    scan_table::<ErasureRow>(&self.store, s),
                 )
                 .await?;
                 Ok::<_, NormaError>(MentionStates::new(&heads, withdrawals, &erasures))
@@ -383,7 +383,7 @@ impl LoadedCommit {
         let mut reads = Vec::with_capacity(self.segments.len());
         for s in &self.segments {
             reads.push(s.heavy.mentions.get_or_try_init(move || async move {
-                let rows = scan_table::<MentionRow>(&self.store, s, "mentions").await?;
+                let rows = scan_table::<MentionRow>(&self.store, s).await?;
                 Ok::<_, NormaError>(MentionContents::new(&rows))
             }));
         }

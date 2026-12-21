@@ -642,7 +642,7 @@ async fn mention_rows(
     for (seg, mut positions) in wanted {
         positions.sort_unstable();
         positions.dedup();
-        let rows: Vec<Arc<MentionRow>> = view.commit.take_rows(seg, "mentions", &positions).await?;
+        let rows: Vec<Arc<MentionRow>> = view.commit.take_rows(seg, &positions).await?;
         stored.extend(
             positions
                 .into_iter()

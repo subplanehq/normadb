@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::array::UInt64Array;
-use arrow::compute::take_record_batch;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
     batch_to_rows, batches_to_rows, extract_span_from_blocks, CanonicalRow, ErasureRow,
@@ -17,9 +15,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::OnceCell;
 
 use super::commit::{LoadedCommit, NodeAliases, NodeAttrs};
-use super::load::{
-    memory_batch, scan_table, FetchLimit, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY,
-};
+use super::load::{scan_table, FetchLimit, SegmentRow, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY};
 use super::removals::Removals;
 use super::segment::{CachedNodeGroup, EdgeHead, LoadedSegment, NodeTable, StoredNodeTable};
 use crate::util::off_worker;
@@ -261,9 +257,8 @@ impl LoadedCommit {
                 for s in &self.segments {
                     let store = &self.store;
                     scans.push(async move {
-                        let erasures = scan_table::<ErasureRow>(store, s, "erasures").await?;
-                        let withdrawals =
-                            scan_table::<WithdrawalRow>(store, s, "withdrawals").await?;
+                        let erasures = scan_table::<ErasureRow>(store, s).await?;
+                        let withdrawals = scan_table::<WithdrawalRow>(store, s).await?;
                         Ok::<_, NormaError>((erasures, withdrawals))
                     });
                 }
@@ -295,9 +290,7 @@ impl LoadedCommit {
                 let mut scans = Vec::with_capacity(self.segments.len());
                 for s in &self.segments {
                     let store = &self.store;
-                    scans.push(
-                        async move { scan_table::<UriAliasRow>(store, s, "uri_aliases").await },
-                    );
+                    scans.push(async move { scan_table::<UriAliasRow>(store, s).await });
                 }
                 let tables: Vec<Vec<UriAliasRow>> = futures::stream::iter(scans)
                     .buffered(SEGMENT_LOAD_CONCURRENCY)
@@ -475,8 +468,8 @@ impl LoadedCommit {
         Ok(heads.into_boxed_slice())
     }
 
-    /// Reads the rows at `positions` of `table` in segment `seg`, in the
-    /// order requested (duplicates allowed).
+    /// Reads the rows at `positions` of the table of `R` in segment `seg`,
+    /// in the order requested (duplicates allowed).
     ///
     /// A row of a stored table is served from the commit's [`RowCache`]
     /// when it holds it; the others are read with one `take` of only the
@@ -489,31 +482,30 @@ impl LoadedCommit {
     ///
     /// `corrupt` when the segment has no such table or returns another
     /// number of rows; store and format errors otherwise.
-    pub async fn take_rows<R: CanonicalRow + Send + Sync + 'static>(
+    pub(crate) async fn take_rows<R: SegmentRow>(
         &self,
         seg: usize,
-        table: &str,
         positions: &[u64],
     ) -> Result<Vec<Arc<R>>> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
+        let table = R::TABLE;
         let segment = self.segment(seg)?;
         if let Some(data) = &segment.memory {
-            let batch = memory_batch(data, table)?.ok_or_else(|| {
-                NormaError::corrupt(format!("in-memory segment has no {table} rows"))
-            })?;
-            let n = batch.num_rows() as u64;
-            if positions.iter().any(|&p| p >= n) {
-                return Err(NormaError::corrupt(format!(
-                    "{table}: row position past the {n} rows of an in-memory segment"
-                )));
-            }
-            let idx = UInt64Array::from(positions.to_vec());
-            let taken = take_record_batch(&batch, &idx)
-                .map_err(|e| NormaError::corrupt(format!("{table}: {e}")))?;
-            let rows: Vec<R> = batch_to_rows(&taken)?;
-            return Ok(rows.into_iter().map(Arc::new).collect());
+            let rows = R::rows(data);
+            return positions
+                .iter()
+                .map(|&p| {
+                    let row = usize::try_from(p).ok().and_then(|p| rows.get(p));
+                    row.cloned().map(Arc::new).ok_or_else(|| {
+                        NormaError::corrupt(format!(
+                            "{table}: row {p} is past the {} rows of an in-memory segment",
+                            rows.len()
+                        ))
+                    })
+                })
+                .collect();
         }
         let (file, format) = segment.canonical_file(table).ok_or_else(|| {
             NormaError::corrupt(format!(
@@ -537,7 +529,7 @@ impl LoadedCommit {
         missing.dedup();
         let mut read: BTreeMap<u64, Arc<R>> = BTreeMap::new();
         if !missing.is_empty() {
-            let rows = read_rows::<R>(&self.store, segment, table, &file, missing.clone()).await?;
+            let rows = read_rows::<R>(&self.store, segment, &file, missing.clone()).await?;
             if rows.len() != missing.len() {
                 return Err(NormaError::corrupt(format!(
                     "{table}: asked for {} rows, read {}",
@@ -650,8 +642,7 @@ impl LoadedCommit {
             blocks.push(start..list.len());
         }
         let reads = by_seg.into_iter().map(|(seg, positions)| async move {
-            let rows: Vec<Arc<TextBlockRow>> =
-                self.take_rows(seg, "text_blocks", &positions).await?;
+            let rows: Vec<Arc<TextBlockRow>> = self.take_rows(seg, &positions).await?;
             Ok::<_, NormaError>((seg, rows))
         });
         let rows: BTreeMap<usize, Vec<Arc<TextBlockRow>>> = futures::future::try_join_all(reads)
@@ -735,7 +726,7 @@ impl LoadedCommit {
         let min = max.saturating_sub(3).max(1);
         let hi = ((want - 1) / min).min(count - 1);
         let positions: Vec<u64> = (0..=hi).map(|i| u64::from(blocks.start + i)).collect();
-        let rows: Vec<Arc<TextBlockRow>> = self.take_rows(seg, "text_blocks", &positions).await?;
+        let rows: Vec<Arc<TextBlockRow>> = self.take_rows(seg, &positions).await?;
         let want = want as usize;
         let mut out = String::with_capacity(want.saturating_add(4));
         for b in &rows {
@@ -756,18 +747,17 @@ impl LoadedCommit {
     }
 }
 
-/// Reads the rows at sorted, distinct `positions` of a stored Parquet
-/// `table`, projected on the columns `R` decodes, each with an estimate of
-/// its decoded bytes.
-async fn read_rows<R: CanonicalRow + Send + Sync + 'static>(
+/// Reads the rows at sorted, distinct `positions` of the stored Parquet
+/// table of `R`, projected on the columns `R` decodes, each with an
+/// estimate of its decoded bytes.
+async fn read_rows<R: SegmentRow>(
     store: &DatabaseStore,
     segment: &LoadedSegment,
-    table: &str,
     file: &FileRef,
     positions: Vec<u64>,
 ) -> Result<Vec<(Arc<R>, u64)>> {
     let reader = canonical_reader(store, file).await?;
-    let metadata = load_footer(&segment.heavy.footer(table), &reader).await?;
+    let metadata = load_footer(&segment.heavy.footer(R::TABLE), &reader).await?;
     off_worker("canonical point read", move || {
         let schema = R::schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
