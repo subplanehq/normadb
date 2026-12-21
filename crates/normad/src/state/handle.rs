@@ -59,7 +59,8 @@ pub struct DbHandle {
     /// The commit whose write-ahead log length `normad_wal_entries` last
     /// reported.
     wal_gauge_tx: parking_lot::Mutex<u64>,
-    /// Batch statuses known to this process.
+    /// The statuses of batches this process has not finished, and final
+    /// ones the store refused.
     pub(crate) batches: parking_lot::Mutex<HashMap<String, BatchStatus>>,
     /// Batches with a commit task running in this process.
     pub(crate) running: parking_lot::Mutex<HashSet<String>>,
