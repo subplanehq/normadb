@@ -2,10 +2,12 @@
 //! keyed and unkeyed syncs, lookups, unmounts, mounts, deletions and
 //! `expect_state_hash` patch races against one server. Every step checks
 //! that no response is a 5xx (a 503 carrying `Retry-After` is resent, as a
-//! client of the protocol does), that a lookup returns the last
+//! client of the protocol does), that an unmount answers 200 while the
+//! database is served and 404 once it is not, that a lookup returns the last
 //! acknowledged text of each key (no lost writes), that a replayed
 //! idempotency key returns the first commit's `tx` and a reused one with a
-//! different body is refused, and that exactly one of the racing patches
+//! different body is refused (a sync that changes nothing commits no batch
+//! and leaves its key unused), and that exactly one of the racing patches
 //! wins.
 
 mod common;
@@ -58,6 +60,7 @@ fn op() -> impl Strategy<Value = Op> {
 struct Model {
     texts: BTreeMap<usize, usize>,
     keys: BTreeMap<u8, (Value, u64)>,
+    served: bool,
 }
 
 struct Case<'a> {
@@ -123,7 +126,10 @@ impl Case<'_> {
         check(r.status == 201, || {
             format!("create {}: {} {}", self.db, r.status, r.json())
         })?;
-        self.model = Model::default();
+        self.model = Model {
+            served: true,
+            ..Model::default()
+        };
         Ok(())
     }
 
@@ -144,6 +150,9 @@ impl Case<'_> {
 
     async fn apply(&mut self, op: &Op) -> Step {
         self.step += 1;
+        if matches!(op, Op::Sync { .. } | Op::Lookup { .. } | Op::Race { .. }) {
+            self.model.served = true;
+        }
         match *op {
             Op::Sync { uri, text, key } => self.sync(uri, text, key).await,
             Op::Lookup { uri } => {
@@ -163,8 +172,10 @@ impl Case<'_> {
                         None,
                     )
                     .await;
-                check(matches!(r.status, 200 | 409), || {
-                    format!("unmount: {} {}", r.status, r.json())
+                let want = if self.model.served { 200 } else { 404 };
+                self.model.served = false;
+                check(r.status == want, || {
+                    format!("unmount: {} (expected {want}) {}", r.status, r.json())
                 })
             }
             Op::Mount => {
@@ -179,7 +190,9 @@ impl Case<'_> {
                     .await;
                 check(r.status == 200, || {
                     format!("mount: {} {}", r.status, r.json())
-                })
+                })?;
+                self.model.served = true;
+                Ok(())
             }
             Op::Delete => {
                 let body = json!({"confirm_database": self.db, "delete_data": true});
@@ -223,7 +236,11 @@ impl Case<'_> {
                 check(out["idempotent_replay"] != true, || {
                     format!("first use replayed: {out}")
                 })?;
-                if let Some(k) = key {
+                if out["batch_id"].is_null() {
+                    check(self.model.texts.get(&uri) == Some(&text), || {
+                        format!("a sync of new text committed no batch: {out}")
+                    })?;
+                } else if let Some(k) = key {
                     let tx = out["tx"].as_u64().unwrap_or_else(|| r.tx());
                     self.model.keys.insert(k, (body, tx));
                 }
