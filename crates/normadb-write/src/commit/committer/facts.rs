@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use crate::build::{write_segment_to_store, SegmentData, SnapshotView};
 use normadb_store::{CommitSummary, Manifest, SegmentEntry};
-use normadb_types::{CommitKind, NormaError, Result, Sha256};
+use normadb_types::{NormaError, Result, Sha256};
 
 use crate::commit::attrs::AttrIndexSpec;
-use crate::commit::changelog::ChangeLog;
+use crate::commit::changelog::{cause_of, has_changes, ChangeLog};
 use crate::commit::context::{marks_above, max_next, AdjacencySpec};
 use crate::commit::overlay::{evaluate, EvalRequest};
 use crate::commit::patches::write_patches;
@@ -110,7 +110,7 @@ impl Committer {
             .map(|(r, c)| (r.edge_id.get(), c))
             .collect();
         let mut log = ChangeLog::default();
-        log.record_segment(&main_sorted, &post, &fc.batch_id, fc.cause);
+        log.record_segment(&main_sorted, &post, &fc.batch_id, cause_of(fc.kind));
         for e in &mut log.entries {
             if e.op == "state" && e.entity == "edge" {
                 if let Some(c) = reindex_causes.get(&e.id) {
@@ -168,13 +168,8 @@ impl Committer {
                     .collect::<Vec<_>>()),
             );
         }
-        let fact = matches!(
-            m.kind,
-            CommitKind::Ingest | CommitKind::State | CommitKind::Erase | CommitKind::Rollback
-        );
-        let sha = self
-            .finish_commit(st, &mut m, if fact { Some(&log) } else { None })
-            .await?;
+        let log = has_changes(m.kind).then_some(&log);
+        let sha = self.finish_commit(st, &mut m, log).await?;
         let mut post = post;
         post.fold_if_unshared(FOLD_DELTA_CAP);
         let post = Box::pin(self.settle(st, m.tx, sha, Arc::new(post))).await;

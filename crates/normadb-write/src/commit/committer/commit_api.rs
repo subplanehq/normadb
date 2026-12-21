@@ -88,7 +88,6 @@ impl Committer {
             added_counts: req.added_counts,
             state_change_count: req.state_change_count,
             extra_summary,
-            cause: "request",
             extra_changes: Vec::new(),
             run_triggers: true,
             wal: false,

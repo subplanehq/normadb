@@ -5,8 +5,9 @@ use crate::build::{
 };
 use bytes::Bytes;
 use normadb_store::{is_missing_object, layout, DatabaseStore, SegmentEntry};
-use normadb_types::{BatchId, CommitKind, NormaError, Result, Sha256, Tx};
+use normadb_types::{BatchId, NormaError, Result, Sha256, Tx};
 
+use crate::commit::changelog::has_changes;
 use crate::commit::idempotency::check_replay;
 
 use super::planning::CommitOutcome;
@@ -78,15 +79,7 @@ impl Committer {
             let tx = Tx::try_new(h.scanned + 1)?;
             h.reads += 1;
             match store.read_manifest_header(tx).await {
-                Ok((m, _))
-                    if matches!(
-                        m.kind,
-                        CommitKind::Ingest
-                            | CommitKind::State
-                            | CommitKind::Erase
-                            | CommitKind::Rollback
-                    ) =>
-                {
+                Ok((m, _)) if has_changes(m.kind) => {
                     for b in &m.batches {
                         if !h.batches.contains_key(b.as_str()) {
                             h.batches.insert(b.as_str().to_owned(), tx);
