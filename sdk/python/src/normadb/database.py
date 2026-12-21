@@ -292,7 +292,11 @@ class Database(ReadView[M]):
     ) -> Op[MutationOutcome]:
         """``POST /versions/{id}/retract``: retracts a verified version. A
         ``proposed`` version cannot be retracted; withdraw it with
-        :meth:`withdraw_version`."""
+        :meth:`withdraw_version`. Retracting a version the caller created
+        needs only the ``write`` permission and records no review;
+        retracting another principal's version needs the ``review``
+        permission (else :class:`ForbiddenError` with rule
+        ``reject_needs_review``) and records a ``reject`` review."""
         return (yield from self._retract("versions", version_id, note, expect_tx, expect_state_hash,
                                          expected_head_tx, idempotency_key))
 

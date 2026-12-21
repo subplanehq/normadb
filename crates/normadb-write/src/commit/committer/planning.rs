@@ -237,22 +237,29 @@ pub(crate) fn add_stats(
     }
 }
 
-/// An upper bound of the IDs a batch can consume: a state change that
-/// sets `rejected` may add a `reject` review.
+/// An upper bound of the IDs a batch can consume: a state change or
+/// resolution that sets `rejected` or `retracted` may add a `reject`
+/// review.
 #[must_use]
 pub fn estimate_ids(batch: &StagedBatch) -> IdCountRequest {
     let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
-    let rejections = batch
+    let ends = |l: Option<Lifecycle>| l.is_some_and(Lifecycle::is_terminal);
+    let refusals = batch
         .state_changes
         .iter()
-        .filter(|c| c.set.lifecycle == Some(Lifecycle::Rejected))
-        .count();
+        .filter(|c| ends(c.set.lifecycle))
+        .count()
+        + batch
+            .resolutions
+            .iter()
+            .filter(|r| ends(r.lifecycle))
+            .count();
     ReservationRequest {
         node_id: n(batch.nodes.len()),
         version_id: n(batch.versions.len()),
         edge_id: n(batch.edges.len()),
         mention_id: n(batch.mentions.len()),
-        review_id: n(batch.reviews.len() + rejections),
+        review_id: n(batch.reviews.len() + refusals),
         acl_set_id: n(batch.versions.len() + batch.edges.len() + batch.state_changes.len()),
         segment_id: 1,
     }

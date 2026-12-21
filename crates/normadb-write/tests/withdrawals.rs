@@ -1,7 +1,8 @@
-//! Withdrawals and rejections: the creator of a proposed item withdraws it
-//! with `write`, while rejecting an item another principal created is a
-//! review that needs `review` and records a `reject` review row, on the
-//! bulk path, the write-ahead log and sync alike.
+//! Withdrawals, rejections and retractions: the creator of an item
+//! withdraws or retracts it with `write`, while rejecting or retracting an
+//! item another principal created is a review that needs `review` and
+//! records a `reject` review row, on the bulk path, the write-ahead log and
+//! sync alike, for versions, edges and mention resolutions.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -16,7 +17,7 @@ use normadb_types::{
     EdgeId, ErrorCode, Identity, Lifecycle, Permission, Result, TargetType, Tx, VersionId,
 };
 use normadb_write::build::{SnapshotView, REJECT_NEEDS_REVIEW_RULE};
-use normadb_write::commit::{execute_sync_wal, GroupCommitter, GroupOp, SyncRequest};
+use normadb_write::commit::{execute_sync_wal, BatchLocator, GroupCommitter, GroupOp, SyncRequest};
 use serde_json::json;
 
 fn principal(name: &str, perms: &[Permission]) -> Identity {
@@ -134,7 +135,7 @@ async fn another_writer_may_not_reject() {
             assert!(err.hint().is_some(), "{err:?}");
             assert_eq!(
                 err.details()[0].target,
-                Some(json!({"type": ty, "id": id})),
+                Some(json!({"table": "state_changes", "row": 0, "type": ty, "id": id})),
                 "{path:?}"
             );
             assert_eq!(lifecycle(&db, t, id).await, Lifecycle::Proposed);
@@ -311,4 +312,172 @@ async fn sync_withdraws_the_callers_own_proposals_with_write() {
         .unwrap()
         .reviews(TargetType::Version, v)
         .is_empty());
+}
+
+/// [`setup`], with both items verified by `rex`.
+async fn verified_setup() -> (Db, u64, u64) {
+    let (db, v, e) = setup().await;
+    let verify = B::new()
+        .approve_id("version", v)
+        .approve_id("edge", e)
+        .change("version", v, json!({"lifecycle": "verified"}))
+        .change("edge", e, json!({"lifecycle": "verified"}));
+    commit_as(&db, Path::Wal, &verify, &rex()).await.unwrap();
+    (db, v, e)
+}
+
+/// The path of the staged field `err` is about.
+fn located(b: &B, err: &normadb_types::NormaError) -> Option<String> {
+    BatchLocator::of_batch(&b.0).find(err).map(|l| l.path())
+}
+
+fn retract(ty: &str, id: u64) -> B {
+    B::new().change(ty, id, json!({"lifecycle": "retracted"}))
+}
+
+fn reject_reviews(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Vec<(String, Tx)> {
+    snap.reviews(t, id)
+        .iter()
+        .filter(|r| r.verdict == "reject")
+        .map(|r| (r.principal.clone(), r.tx))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_creator_retracts_a_verified_item_with_write() {
+    for path in PATHS {
+        let (db, v, e) = verified_setup().await;
+        for (ty, t, id) in [
+            ("version", TargetType::Version, v),
+            ("edge", TargetType::Edge, e),
+        ] {
+            commit_as(&db, path, &retract(ty, id), &writer("wanda"))
+                .await
+                .unwrap_or_else(|err| panic!("{path:?} {ty}: {err:?}"));
+            assert_eq!(lifecycle(&db, t, id).await, Lifecycle::Retracted);
+            let snap = db.c.snapshot().await.unwrap();
+            assert!(
+                reject_reviews(&*snap, t, id).is_empty(),
+                "retracting one's own item records no review"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_writer_may_not_retract() {
+    for path in PATHS {
+        let (db, v, e) = verified_setup().await;
+        for (ty, t, id) in [
+            ("version", TargetType::Version, v),
+            ("edge", TargetType::Edge, e),
+        ] {
+            let r = commit_as(&db, path, &retract(ty, id), &writer("walt")).await;
+            let err = assert_rule(r, ErrorCode::Forbidden, REJECT_NEEDS_REVIEW_RULE);
+            assert!(err.hint().is_some(), "{err:?}");
+            assert_eq!(
+                located(&retract(ty, id), &err).as_deref(),
+                Some("state_changes[0].set.lifecycle")
+            );
+            assert_eq!(lifecycle(&db, t, id).await, Lifecycle::Verified);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reviewer_retracts_with_a_reject_review() {
+    for path in PATHS {
+        let (db, v, e) = verified_setup().await;
+        for (ty, t, id) in [
+            ("version", TargetType::Version, v),
+            ("edge", TargetType::Edge, e),
+        ] {
+            let tx = commit_as(&db, path, &retract(ty, id), &rex())
+                .await
+                .unwrap();
+            assert_eq!(lifecycle(&db, t, id).await, Lifecycle::Retracted);
+            let snap = db.c.snapshot().await.unwrap();
+            assert_eq!(
+                reject_reviews(&*snap, t, id),
+                vec![("rex".to_owned(), tx)],
+                "{path:?} {ty}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_illegal_retraction_is_a_kernel_refusal_not_a_review() {
+    let (db, v, _) = setup().await;
+    let r = commit_as(&db, Path::Wal, &retract("version", v), &writer("walt")).await;
+    assert_rule(r, ErrorCode::InvariantViolation, "K7");
+}
+
+/// A rule version by `wanda` with a mention she proposed, resolved to a
+/// section.
+async fn mention_setup() -> (Db, u64) {
+    let db = db(KT).await;
+    let text = "See the first section.";
+    let b = B::new()
+        .node("/s/1", "section", json!({}))
+        .node("/r/1", "rule", json!({}))
+        .version("s", "/s/1", "Section one.", json!({}))
+        .version("r", "/r/1", text, json!({}))
+        .mention(json!({
+            "ref": "m", "version": {"ref": "r"}, "byte_start": 8, "byte_len": 13,
+            "surface": "first section", "source": source("https://example.org/r"),
+            "resolution": {"node": "/s/1", "confidence": 5000, "lifecycle": "proposed"}
+        }));
+    let o =
+        db.c.stage_build_and_commit(&b.0, &writer("wanda"))
+            .await
+            .unwrap();
+    (db, o.assigned.mentions["m"].get())
+}
+
+fn reject_mention(m: u64) -> B {
+    let mut b = B::new();
+    b.0.resolutions.push(
+        serde_json::from_value(json!({"mention": m, "node": "/s/1", "lifecycle": "rejected"}))
+            .unwrap(),
+    );
+    b
+}
+
+#[tokio::test]
+async fn mention_rejections_follow_the_same_rule() {
+    let (db, m) = mention_setup().await;
+    let r = commit_as(&db, Path::Wal, &reject_mention(m), &writer("walt")).await;
+    let err = assert_rule(r, ErrorCode::Forbidden, REJECT_NEEDS_REVIEW_RULE);
+    assert_eq!(
+        located(&reject_mention(m), &err).as_deref(),
+        Some("resolutions[0].lifecycle")
+    );
+    assert_eq!(
+        err.details()[0].target,
+        Some(json!({"table": "resolutions", "row": 0, "type": "mention", "id": m}))
+    );
+    let tx = commit_as(&db, Path::Wal, &reject_mention(m), &rex())
+        .await
+        .unwrap();
+    let snap = db.c.snapshot().await.unwrap();
+    let id = normadb_types::MentionId::new(m).unwrap();
+    assert_eq!(
+        snap.mention_state(id).unwrap().lifecycle,
+        Lifecycle::Rejected
+    );
+    assert_eq!(
+        reject_reviews(&*snap, TargetType::Mention, m),
+        vec![("rex".to_owned(), tx)]
+    );
+}
+
+#[tokio::test]
+async fn the_mention_creator_withdraws_its_resolution_with_write() {
+    let (db, m) = mention_setup().await;
+    commit_as(&db, Path::Bulk, &reject_mention(m), &writer("wanda"))
+        .await
+        .unwrap();
+    let snap = db.c.snapshot().await.unwrap();
+    assert!(reject_reviews(&*snap, TargetType::Mention, m).is_empty());
 }

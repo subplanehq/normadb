@@ -4,13 +4,14 @@
 //! * Erasures need `erase`; an import batch needs `admin`.
 //! * Review decisions need `review`: a new item that does not start
 //!   `proposed` (an import may also start it `rejected`), any review row,
-//!   a state change that sets `verified` or a tier, and a state change that
-//!   sets `rejected` on an item another principal created.
-//! * A state change that sets `rejected` on an item the principal created
-//!   is a withdrawal and needs only `write`. The creator is the item's
-//!   `created_by`, or its `source.producer` for an item written before
-//!   format 3 (the author review rules use too).
-//! * A rejection of another principal's item is recorded as a `reject`
+//!   a state change that sets `verified` or a tier, and a refusal: a state
+//!   change or mention resolution that rejects a `proposed` item or
+//!   retracts a `verified` one another principal created.
+//! * The same move on an item the principal created is a withdrawal (or a
+//!   retraction of its own item) and needs only `write`. The creator is the
+//!   item's `created_by`, or its `source.producer` for an item written
+//!   before format 3 (the author review rules use too).
+//! * A refusal of another principal's item is recorded as a `reject`
 //!   review by the principal at the commit's `tx`, unless the batch
 //!   already carries one for the item, so a reader tells it from a
 //!   withdrawal by that review.
@@ -18,66 +19,114 @@
 use std::collections::BTreeSet;
 
 use normadb_types::{
-    EdgeId, ErrorCode, ErrorDetail, Identity, Lifecycle, NormaError, Permission, Result,
+    EdgeId, ErrorCode, ErrorDetail, Identity, Lifecycle, MentionId, NormaError, Permission, Result,
     TargetType, Verdict, VersionId,
 };
 use serde_json::json;
 
 use crate::build::snapshot::target_type_name;
-use crate::build::staging::{ItemRef, StagedBatch, TargetId};
+use crate::build::staging::{InputTable, ItemRef, StagedBatch, TargetId};
 use crate::build::view::SnapshotView;
 
-/// The rule of a state change that sets `rejected` on an item another
-/// principal created, by a principal without the `review` permission.
+/// The rule of a refusal of an item another principal created, by a
+/// principal without the `review` permission.
 pub const REJECT_NEEDS_REVIEW_RULE: &str = "reject_needs_review";
 
-/// Whether `target` exists, is not yet `rejected` and was created by
-/// someone other than `principal`.
-fn rejects_foreign(snap: &dyn SnapshotView, target: TargetId, principal: &str) -> bool {
-    let open = |l: Lifecycle| l != Lifecycle::Rejected;
+/// A staged row that ends an item another principal created: a state
+/// change that rejects or retracts a version or edge, or a resolution that
+/// rejects or retracts a mention.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct Refusal {
+    /// The staged table of the row.
+    pub table: InputTable,
+    /// The row within it.
+    pub row: usize,
+    /// The refused item.
+    pub target: TargetId,
+}
+
+/// The creator and lifecycle of `target` at the snapshot.
+fn creator_and_lifecycle(snap: &dyn SnapshotView, target: TargetId) -> Option<(String, Lifecycle)> {
     match target.target_type {
-        TargetType::Version => VersionId::new(target.id).is_some_and(|id| {
-            snap.version_state(id).is_some_and(|s| open(s.lifecycle))
-                && snap
-                    .version_content(id)
-                    .is_some_and(|r| r.author() != principal)
-        }),
-        TargetType::Edge => EdgeId::new(target.id).is_some_and(|id| {
-            snap.edge_state(id).is_some_and(|s| open(s.lifecycle))
-                && snap
-                    .edge_content(id)
-                    .is_some_and(|r| r.author() != principal)
-        }),
-        TargetType::Mention | TargetType::Node | TargetType::NodeAttrs => false,
+        TargetType::Version => {
+            let id = VersionId::new(target.id)?;
+            let lifecycle = snap.version_state(id)?.lifecycle;
+            Some((snap.version_content(id)?.author().to_owned(), lifecycle))
+        }
+        TargetType::Edge => {
+            let id = EdgeId::new(target.id)?;
+            let lifecycle = snap.edge_state(id)?.lifecycle;
+            Some((snap.edge_content(id)?.author().to_owned(), lifecycle))
+        }
+        TargetType::Mention => {
+            let id = MentionId::new(target.id)?;
+            let lifecycle = snap
+                .mention_state(id)
+                .map_or(Lifecycle::Proposed, |s| s.lifecycle);
+            Some((snap.mention_content(id)?.author().to_owned(), lifecycle))
+        }
+        TargetType::Node | TargetType::NodeAttrs => None,
     }
 }
 
-/// The items the batch's state changes reject on behalf of `principal`
-/// although another principal created them, each with the first state
-/// change that does, in batch order.
-pub(super) fn rejections(
+/// Whether setting `to` on `target` ends an item someone other than
+/// `principal` created: a legal move into `rejected` or `retracted`.
+fn refuses_foreign(
+    snap: &dyn SnapshotView,
+    target: TargetId,
+    to: Option<Lifecycle>,
+    principal: &str,
+) -> bool {
+    to.is_some_and(|to| {
+        to.is_terminal()
+            && creator_and_lifecycle(snap, target)
+                .is_some_and(|(creator, from)| creator != principal && from.can_transition_to(to))
+    })
+}
+
+/// The items the batch rejects or retracts on behalf of `principal`
+/// although another principal created them, each with the first row that
+/// does, state changes before resolutions.
+pub(super) fn refusals(
     batch: &StagedBatch,
     snap: &dyn SnapshotView,
     principal: &Identity,
-) -> Vec<(usize, TargetId)> {
+) -> Vec<Refusal> {
+    let changes = batch.state_changes.iter().enumerate().map(|(row, c)| {
+        (
+            Refusal {
+                table: InputTable::StateChanges,
+                row,
+                target: c.target,
+            },
+            c.set.lifecycle,
+        )
+    });
+    let resolutions = batch.resolutions.iter().enumerate().map(|(row, r)| {
+        (
+            Refusal {
+                table: InputTable::Resolutions,
+                row,
+                target: TargetId {
+                    target_type: TargetType::Mention,
+                    id: r.mention,
+                },
+            },
+            r.lifecycle,
+        )
+    });
     let mut seen = BTreeSet::new();
-    batch
-        .state_changes
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.set.lifecycle == Some(Lifecycle::Rejected))
-        .filter(|(_, c)| rejects_foreign(snap, c.target, &principal.principal))
-        .filter(|(_, c)| seen.insert(c.target))
-        .map(|(i, c)| (i, c.target))
+    changes
+        .chain(resolutions)
+        .filter(|(r, to)| refuses_foreign(snap, r.target, *to, &principal.principal))
+        .filter(|(r, _)| seen.insert(r.target))
+        .map(|(r, _)| r)
         .collect()
 }
 
-/// The `rejections` whose `reject` review the batch does not carry
-/// already, so the planner records one for each.
-pub(super) fn unrecorded(
-    batch: &StagedBatch,
-    rejections: Vec<(usize, TargetId)>,
-) -> Vec<(usize, TargetId)> {
+/// The `refusals` whose `reject` review the batch does not carry already,
+/// so the planner records one for each.
+pub(super) fn unrecorded(batch: &StagedBatch, refusals: Vec<Refusal>) -> Vec<Refusal> {
     let reviewed = |t: TargetId| {
         batch.reviews.iter().any(|r| {
             r.verdict == Verdict::Reject
@@ -85,9 +134,9 @@ pub(super) fn unrecorded(
                 && r.target.item == ItemRef::Id(t.id)
         })
     };
-    rejections
+    refusals
         .into_iter()
-        .filter(|(_, t)| !reviewed(*t))
+        .filter(|r| !reviewed(r.target))
         .collect()
 }
 
@@ -99,45 +148,46 @@ fn forbidden(message: &str) -> NormaError {
 
 #[cold]
 #[inline(never)]
-fn foreign_rejection(rejections: &[(usize, TargetId)]) -> NormaError {
-    let details = rejections
+fn foreign_refusal(refusals: &[Refusal]) -> NormaError {
+    let details = refusals
         .iter()
-        .map(|(_, t)| {
-            let name = target_type_name(t.target_type);
+        .map(|r| {
+            let name = target_type_name(r.target.target_type);
+            let id = r.target.id;
             ErrorDetail::rule(
                 REJECT_NEEDS_REVIEW_RULE,
                 format!(
-                    "{name} {} was created by another principal: rejecting it is a review \
-                     and needs the review permission",
-                    t.id
+                    "{name} {id} was created by another principal: rejecting or retracting it \
+                     is a review and needs the review permission"
                 ),
             )
-            .with_target(json!({"type": name, "id": t.id}))
+            .with_target(json!({"table": r.table.name(), "row": r.row, "type": name, "id": id}))
         })
         .collect();
     NormaError::with_details(
         ErrorCode::Forbidden,
-        "only an item's creator may withdraw it with the write permission; rejecting another \
-         principal's item needs the review permission",
+        "only an item's creator may withdraw or retract it with the write permission; \
+         rejecting or retracting another principal's item needs the review permission",
         details,
     )
     .with_hint(
-        "withdraw only items you created, or ask a principal with the review permission to \
-         reject the item",
+        "withdraw or retract only items you created, or ask a principal with the review \
+         permission to reject or retract the item",
     )
 }
 
 /// Checks that `principal` holds every permission `batch` needs, where
-/// `rejections` are the batch's rejections of other principals' items.
+/// `refusals` are the batch's rejections and retractions of other
+/// principals' items.
 ///
 /// # Errors
 ///
-/// `forbidden` naming the first missing permission; for rejections of
-/// other principals' items, one detail per item (rule
+/// `forbidden` naming the first missing permission; for refusals of other
+/// principals' items, one detail per item (rule
 /// [`REJECT_NEEDS_REVIEW_RULE`]).
 pub(super) fn check_permissions(
     batch: &StagedBatch,
-    rejections: &[(usize, TargetId)],
+    refusals: &[Refusal],
     principal: &Identity,
 ) -> Result<()> {
     if !batch.erasures.is_empty() && !principal.has_permission(Permission::Erase) {
@@ -172,8 +222,8 @@ pub(super) fn check_permissions(
             "verifying an item or changing its tier requires the review permission",
         ));
     }
-    if !rejections.is_empty() {
-        return Err(foreign_rejection(rejections));
+    if !refusals.is_empty() {
+        return Err(foreign_refusal(refusals));
     }
     Ok(())
 }

@@ -1294,6 +1294,65 @@ async fn reviews(rec: &mut Rec) {
         }),
         "a reject review by the rejecting principal is recorded at the commit",
     );
+
+    let verified = || async {
+        let mut db = scenario_db(SCENARIO_PACK).await;
+        let b = db.batch().scope("x").node("/r/1", "rule", json!({})).version(
+            "r",
+            "/r/1",
+            "Rule.",
+            json!({"state": {"valid_from": "2000-01-01", "lifecycle": "verified", "tier": "machine"}}),
+        );
+        db.commit(b.approve_local("version", "r")).await.unwrap();
+        let id = db.id("r").unwrap();
+        (db, id)
+    };
+    let retraction = |db: &mut GoldenDb| {
+        db.batch()
+            .change("version", "r", json!({"lifecycle": "retracted"}))
+    };
+    let (mut db, v) = verified().await;
+    let b = retraction(&mut db);
+    rec.accepted(
+        "review.retract_own_verified",
+        db.commit_as(b, &only_write(writer().principal.as_str()))
+            .await,
+    );
+    rec.check(
+        "review.retract_own_verified",
+        rejects(&db, v).await.is_empty(),
+        "the creator retracts with write and no review is recorded",
+    );
+    let (mut db, v) = verified().await;
+    let b = retraction(&mut db);
+    rec.rejected(
+        "review.retract_needs_review",
+        db.commit_as(b, &only_write("dave")).await,
+        ErrorCode::Forbidden,
+        REJECT_NEEDS_REVIEW_RULE,
+    );
+    let b = retraction(&mut db);
+    let tx = rec
+        .accepted(
+            "review.retract_records_a_review",
+            db.commit_as(b, &reviewer("bob")).await,
+        )
+        .map(|o| o.tx);
+    rec.check(
+        "review.retract_records_a_review",
+        tx.map(|t| vec![("bob".to_owned(), t)]) == Some(rejects(&db, v).await),
+        "a reject review by the retracting principal is recorded at the commit",
+    );
+}
+
+/// The principal and `tx` of each `reject` review of version `v`.
+async fn rejects(db: &GoldenDb, v: u64) -> Vec<(String, Tx)> {
+    let snap = db.committer.snapshot().await.unwrap();
+    snap.reviews(TargetType::Version, v)
+        .iter()
+        .filter(|r| r.verdict == "reject")
+        .map(|r| (r.principal.clone(), r.tx))
+        .collect()
 }
 
 async fn operations(rec: &mut Rec) {

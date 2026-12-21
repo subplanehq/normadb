@@ -137,12 +137,17 @@ impl<M: ResponseMode> Database<M> {
     }
 
     /// Retracts version `id`, a verified version; withdraw a `proposed`
-    /// one with [`withdraw_version`](Self::withdraw_version).
+    /// one with [`withdraw_version`](Self::withdraw_version). Retracting a
+    /// version the caller created needs only the `write` permission and
+    /// records no review; retracting another principal's version needs
+    /// the `review` permission (else `forbidden` with rule
+    /// `reject_needs_review`) and records a `reject` review.
     pub fn retract_version(&self, id: VersionId) -> Retract<'_, M> {
         Retract::new(self, TargetId::version(id))
     }
 
-    /// Retracts edge `id`.
+    /// Retracts edge `id`, under the same rule as
+    /// [`retract_version`](Self::retract_version).
     pub fn retract_edge(&self, id: EdgeId) -> Retract<'_, M> {
         Retract::new(self, TargetId::edge(id))
     }

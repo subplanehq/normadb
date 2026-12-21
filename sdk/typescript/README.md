@@ -195,6 +195,9 @@ set it `rejected`: on an item you created that is a withdrawal, needing only
 is a rejection: it needs `review` (else `forbidden` with rule
 `reject_needs_review`) and records a `reject` review. A reviewer can also
 reject with `review(target, { verdict: "reject", apply: true })`.
+`retract_version` / `retract_edge` follow the same rule for a `verified`
+item: its creator retracts it with `write` and no review; anyone else needs
+`review` and records a `reject` review.
 
 ### Batches
 

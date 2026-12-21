@@ -227,6 +227,9 @@ async fn editorial(db: Database) -> Result<()> {
   same call is a rejection: it needs `review` (else `forbidden` with rule
   `reject_needs_review`) and records a `reject` review. A reviewer can also
   reject with `review(ReviewItem::reject(target)).apply(true)`.
+  `retract_version(id)` / `retract_edge(id)` follow the same rule for a
+  `verified` item: its creator retracts it with `write` and no review;
+  anyone else needs `review` and records a `reject` review.
 - Passage vectors are serialized as base64 of little-endian `f32`;
   `encode_vector_base64` and `decode_vector_base64` convert.
 

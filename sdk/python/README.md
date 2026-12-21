@@ -188,6 +188,9 @@ safe by type to hand to an agent tool.
   rejection: it needs `review` (else `ForbiddenError` with rule
   `reject_needs_review`) and records a `reject` review. A reviewer can
   also reject with `review(target, verdict="reject", apply=True)`.
+  `retract_version` / `retract_edge` follow the same rule for a `verified`
+  item: its creator retracts it with `write` and no review; anyone else
+  needs `review` and records a `reject` review.
 - **Sync.** `sync(items, *, mode="upsert" | "scoped_reconcile", scope=...)`
   (wire `scope_filter`) reconciles feed items; `sync_bulk` is the same for
   sets beyond the interactive limits.

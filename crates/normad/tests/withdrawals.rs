@@ -1,7 +1,8 @@
-//! End-to-end tests of who may set `rejected` over HTTP: the creator of a
-//! proposed version withdraws it with `write`, while rejecting a version
-//! another principal created is a review that needs `review` and records a
-//! `reject` review, on every write path that can set a lifecycle.
+//! End-to-end tests of who may set `rejected` or `retracted` over HTTP:
+//! the creator of a version withdraws or retracts it with `write`, while
+//! rejecting or retracting a version another principal created is a review
+//! that needs `review` and records a `reject` review, on every write path
+//! that can set a lifecycle.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -200,4 +201,49 @@ async fn drafts_batches_and_syncs_follow_the_same_rule() {
     assert_eq!(out["counts"]["versions_retracted"], 1, "{out}");
     assert_rejected(&version(&anon, "/g/c").await, None);
     assert_eq!(c, version(&anon, "/g/c").await["version_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_creator_retracts_with_write() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    create_legal(&anon, "law", None).await;
+    let wanda = anon.as_("wanda-token");
+    let writer = anon.as_("writer-token");
+    let rex = anon.as_("rex-token");
+    let rejects = |v: &Value| -> Vec<(Value, Value)> {
+        v["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["verdict"] == "reject")
+            .map(|r| (r["principal"].clone(), r["tx"].clone()))
+            .collect()
+    };
+
+    let a = propose(&wanda, "/g/a").await;
+    let b = propose(&wanda, "/g/b").await;
+    approve_all(&anon, "law", &[("version", a), ("version", b)]).await;
+    let retract = |id: u64| format!("/v1/db/law/versions/{id}/retract");
+    let note = json!({"note": "superseded"});
+
+    refused(
+        &writer.post(&retract(a), &note).await,
+        Some("set.lifecycle"),
+    );
+    assert_eq!(version(&anon, "/g/a").await["lifecycle"], "verified");
+    let tx = rex.post(&retract(a), &note).await.ok(200)["tx"]
+        .as_u64()
+        .unwrap();
+    let v = version(&anon, "/g/a").await;
+    assert_eq!(v["lifecycle"], "retracted", "{v}");
+    assert_eq!(rejects(&v), vec![(json!("rex"), json!(tx))], "{v}");
+
+    wanda.post(&retract(b), &note).await.ok(200);
+    let v = version(&anon, "/g/b").await;
+    assert_eq!(v["lifecycle"], "retracted", "{v}");
+    assert!(
+        rejects(&v).is_empty(),
+        "retracting one's own item records no review: {v}"
+    );
 }

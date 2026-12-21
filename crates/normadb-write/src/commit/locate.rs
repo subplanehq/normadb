@@ -129,6 +129,7 @@ fn field_of(table: InputTable, rule: &str) -> Option<&'static str> {
         (InputTable::StateChanges, "K5" | "K7" | "K8" | "K14") => Some("set"),
         (InputTable::StateChanges, "expect_tx") => Some("expect_tx"),
         (InputTable::StateChanges, REJECT_NEEDS_REVIEW_RULE) => Some("set.lifecycle"),
+        (InputTable::Resolutions, REJECT_NEEDS_REVIEW_RULE) => Some("lifecycle"),
         (InputTable::StateChanges, "expect_state_hash") => Some("expect_state_hash"),
         (InputTable::Versions | InputTable::Edges, "K5" | "K7" | "K9" | "K14") => Some("state"),
         (InputTable::Versions, "K12") => Some("evidence"),
