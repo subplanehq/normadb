@@ -305,7 +305,7 @@ class Scans(ServerTestCase):
             {"target": "edges", "filter": {"dst_uris": ["/a"], "dst_uri_prefix": "/b"}},
             {"target": "edges", "filter": {"src_uri_prefix": ""}},
             {"target": "edges", "filter": {"dst_uri_prefix": ["/a"]}},
-            {"target": "edges", "include_attrs": []},
+            {"target": "edges", "include_attrs": [f"k{i}" for i in range(101)]},
             {"include_attrs": [f"k{i}" for i in range(101)]},
             {"limit": 0},
             {"limit": 1001},
