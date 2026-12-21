@@ -619,6 +619,47 @@ impl View {
         Ok(tombstone)
     }
 
+    /// How many URI sidecar pages, summed over the segments, may hold a
+    /// URI starting with `prefix`: what expanding it would read. Reads only
+    /// the resident page fences.
+    pub(crate) fn uri_prefix_pages(&self, prefix: &str) -> usize {
+        self.commit
+            .segments
+            .iter()
+            .map(|s| s.uri.prefix_pages(prefix).len())
+            .sum()
+    }
+
+    /// Whether a node of `survivor`'s redirect class (`survivor` and every
+    /// node redirected to it) has a URI or alias starting with `prefix`,
+    /// an erased node by its tombstone URI: membership in
+    /// [`Self::nodes_by_uri_prefix`] tested node by node, without reading
+    /// the prefix's range of the URI index.
+    pub(crate) async fn class_has_uri_prefix(
+        &self,
+        survivor: NodeId,
+        prefix: &str,
+    ) -> Result<bool> {
+        let aliases = self.commit.node_aliases().await?;
+        let members: Vec<NodeId> = self.redirects.members_iter(survivor).collect();
+        for n in members {
+            if aliases
+                .get(&n)
+                .is_some_and(|a| a.iter().any(|u| u.starts_with(prefix)))
+            {
+                return Ok(true);
+            }
+            if self
+                .node_info(n)
+                .await?
+                .is_some_and(|i| i.uri.starts_with(prefix))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Every node with a URI or alias starting with `prefix` (an erased
     /// node by its tombstone URI): the matching run of each segment's URI
     /// sidecar, read by the pages that hold it.

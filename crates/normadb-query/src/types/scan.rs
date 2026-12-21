@@ -336,8 +336,8 @@ pub struct ScanEdgeOut {
     pub evidence: Option<Span>,
     /// The part of the target the edge refers to.
     pub target_span: Option<Span>,
-    /// Attributes, always (an edge row is returned whole; `include_attrs`
-    /// changes nothing).
+    /// Attributes, always: every attribute, or only the keys of an
+    /// `include_attrs` key list.
     pub attrs: BTreeMap<String, String>,
     /// Provenance.
     pub source: Source,

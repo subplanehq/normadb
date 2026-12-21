@@ -157,6 +157,7 @@ async fn a_stricter_pack_exposes_invariant_violations() {
 struct Versioned {
     inner: object_store::memory::InMemory,
     version: Option<&'static str>,
+    under: &'static str,
 }
 
 impl std::fmt::Display for Versioned {
@@ -190,7 +191,11 @@ impl ObjectStore for Versioned {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let mut got = self.inner.get_opts(location, options).await?;
-        got.meta.version = self.version.map(str::to_owned);
+        got.meta.version = if location.as_ref().contains(self.under) {
+            self.version.map(str::to_owned)
+        } else {
+            Some("null".to_owned())
+        };
         Ok(got)
     }
 
@@ -219,10 +224,11 @@ impl ObjectStore for Versioned {
     }
 }
 
-async fn versioned_db(version: Option<&'static str>) -> Arc<DatabaseStore> {
+async fn versioned_db(version: Option<&'static str>, under: &'static str) -> Arc<DatabaseStore> {
     let backend = Arc::new(Versioned {
         inner: object_store::memory::InMemory::new(),
         version,
+        under,
     });
     let client = ObjectStoreClient::new(backend as Arc<dyn ObjectStore>, Path::from("db"));
     let store = Arc::new(DatabaseStore::new(client));
@@ -239,7 +245,7 @@ async fn versioned_db(version: Option<&'static str>) -> Arc<DatabaseStore> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn files_warns_when_the_store_keeps_object_versions() {
-    let store = versioned_db(Some("3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY")).await;
+    let store = versioned_db(Some("3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY"), "").await;
     let r = verify(&store, &[VerifyCheck::Files]).await.unwrap();
     assert!(r.passed, "{r:#?}");
     let files = r.check(VerifyCheck::Files).unwrap();
@@ -250,7 +256,9 @@ async fn files_warns_when_the_store_keeps_object_versions() {
     assert_eq!(warning.rule, "bucket_versioning");
     assert_eq!(warning.target, Some(layout::manifest_path(r.tx)));
     assert!(
-        warning.message.contains("noncurrent") && warning.message.contains("600 s"),
+        warning.message.contains("noncurrent")
+            && warning.message.contains("600 s")
+            && warning.message.contains("lifecycle configuration"),
         "{}",
         warning.message
     );
@@ -260,8 +268,17 @@ async fn files_warns_when_the_store_keeps_object_versions() {
         "bucket_versioning"
     );
 
+    let store = versioned_db(Some("3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY"), "packs/").await;
+    let r = verify(&store, &[VerifyCheck::Files]).await.unwrap();
+    let files = r.check(VerifyCheck::Files).unwrap();
+    let head = store.read_head(None).await.unwrap().0;
+    let [warning] = files.warnings.as_slice() else {
+        panic!("a suspended bucket keeps the pack's version: {files:#?}");
+    };
+    assert_eq!(warning.target.as_deref(), Some(head.pack.path.as_str()));
+
     for version in [None, Some("null")] {
-        let store = versioned_db(version).await;
+        let store = versioned_db(version, "").await;
         let r = verify(&store, &[VerifyCheck::Files]).await.unwrap();
         let files = r.check(VerifyCheck::Files).unwrap();
         assert!(r.passed && files.warnings.is_empty(), "{files:#?}");

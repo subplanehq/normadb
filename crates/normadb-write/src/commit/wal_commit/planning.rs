@@ -72,9 +72,12 @@ pub(super) fn group_conflict(msg: String) -> NormaError {
     rule_error(ErrorCode::Conflict, GROUP_CONFLICT_RULE, msg)
 }
 
+/// The `unavailable` error with rule [`WAL_FLUSH_REQUIRED_RULE`]: the
+/// write-ahead log must be flushed before the operation.
 #[cold]
 #[inline(never)]
-pub(crate) fn wal_flush_required(msg: String) -> NormaError {
+#[must_use]
+pub fn wal_flush_required(msg: String) -> NormaError {
     rule_error(ErrorCode::Unavailable, WAL_FLUSH_REQUIRED_RULE, msg)
 }
 

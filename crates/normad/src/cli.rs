@@ -1,5 +1,5 @@
-//! The `normad` command line: `serve`, `init`, `verify`, `check`, `compact`
-//! and `gc`.
+//! The `normad` command line: `serve`, `init`, `verify`, `check`, `repair`,
+//! `compact` and `gc`.
 
 #![expect(
     clippy::print_stdout,
@@ -64,6 +64,14 @@ pub enum Command {
     },
     /// Check kernel and pack invariants (spec 05 §6); exits 1 on a violation.
     Check {
+        /// Storage URL.
+        #[arg(long)]
+        storage: String,
+    },
+    /// Repair the state patches that `verify` reports: flush the
+    /// write-ahead log, then rewrite every state patch that does not hold
+    /// from canonical rows in one new commit. Never overwrites a file.
+    Repair {
         /// Storage URL.
         #[arg(long)]
         storage: String,
@@ -288,6 +296,19 @@ pub async fn execute(command: Command) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
+        Command::Repair { storage } => {
+            let handle = DbHandle::new(
+                "cli",
+                Some(storage.clone()),
+                open(&storage)?,
+                "normad-repair",
+            );
+            let report = crate::routes::run_patch_repair(&handle)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            print_json(&report)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Compact {
             storage,
             all,
@@ -381,5 +402,7 @@ mod tests {
         assert!(
             Cli::try_parse_from(["normad", "gc", "--storage", "x", "--plan", "--sweep"]).is_err()
         );
+        let c = Cli::parse_from(["normad", "repair", "--storage", "file:///x"]);
+        assert!(matches!(c.command, Command::Repair { ref storage } if storage == "file:///x"));
     }
 }

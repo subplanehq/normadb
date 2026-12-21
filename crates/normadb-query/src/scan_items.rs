@@ -19,9 +19,15 @@ use crate::view::{Mode, VState, View};
 mod filter;
 
 pub(crate) use filter::validate;
-use filter::Filter;
+use filter::{EndMatches, Filter};
 
 const ROW_CONCURRENCY: usize = 16;
+
+/// The most edges one page of an edge scan examines when it walks every
+/// edge in ID order for an unexpanded prefix endpoint, unless it counts
+/// them all: the page then ends early, with a cursor at the last edge
+/// examined.
+const PREFIX_WALK_EDGES: usize = 4_096;
 
 /// One page of an edge or mention scan.
 pub(crate) struct ItemPage {
@@ -136,6 +142,9 @@ struct Hits<T> {
     count: bool,
     total: u64,
     out: Vec<T>,
+    /// The last item examined when the walk stopped at its work bound
+    /// with items left to examine.
+    stopped: Option<u64>,
 }
 
 impl<T> Hits<T> {
@@ -145,6 +154,7 @@ impl<T> Hits<T> {
             count: f.count,
             total: 0,
             out: Vec::with_capacity(keep.min(1_024)),
+            stopped: None,
         }
     }
 
@@ -195,11 +205,12 @@ pub(crate) async fn run(
     let after = after.and_then(EdgeId::new);
     let mut ends = Ends::new(view).await?;
     let hits = match view.snapshot() {
-        Some(_) => snapshot_edges(view, &f, &mut ends, after, keep)?,
+        Some(_) => snapshot_edges(view, &f, &mut ends, after, keep).await?,
         None => index_edges(view, &f, &mut ends, after, keep).await?,
     };
     let total = hits.total();
     let found = hits.out.len();
+    let stopped = hits.stopped;
     let (rows, used) = Box::pin(edge_rows(
         view,
         &hits.out,
@@ -208,9 +219,16 @@ pub(crate) async fn run(
         max_bytes,
     ))
     .await?;
+    let (last, more) = match stopped {
+        Some(at) if found == rows.len() => (Some(at), true),
+        _ => (
+            rows.last().map(|r| r.edge.edge_id.get()),
+            found > rows.len(),
+        ),
+    };
     Ok(ItemPage {
-        last: rows.last().map(|r| r.edge.edge_id.get()),
-        more: found > rows.len(),
+        last,
+        more,
         edges: Some(rows),
         mentions: None,
         total,
@@ -225,19 +243,25 @@ async fn index_edges(
     after: Option<EdgeId>,
     keep: usize,
 ) -> Result<Hits<EdgeHead>> {
-    if f.has_endpoints() {
-        let heads = f.endpoint_heads(view).await?;
+    let mut seen = EndMatches::default();
+    if let Some(heads) = f.member_heads(view).await? {
         let mut hits = Hits::new(f, keep);
         for (id, h) in &heads {
             if hits.done() {
                 break;
             }
-            if !f.edge_ok(view, h) || !ends.readable(h) {
+            if !f.edge_ok(view, h)
+                || !ends.readable(h)
+                || !f.prefixes_match(view, h, &mut seen).await?
+            {
                 continue;
             }
             hits.add(after.is_none_or(|a| *id > a), || *h);
         }
         return Ok(hits);
+    }
+    if f.has_endpoints() {
+        return prefix_walk(view, f, ends, &mut seen, after, keep).await;
     }
     let tables = view.commit.edge_heads().await?;
     let mut total = 0u64;
@@ -269,14 +293,78 @@ async fn index_edges(
         count: f.count,
         total,
         out: merged.into_iter().map(|(_, _, h)| h).collect(),
+        stopped: None,
     })
+}
+
+/// The edges matching an endpoint filter whose every filtered end is an
+/// unexpanded prefix: every live edge in ID order (the newest segment's
+/// copy of an edge first), each end tested against its prefix, until the
+/// page is full or, unless counting, [`PREFIX_WALK_EDGES`] edges were
+/// examined. The work is bounded by the page, never by the URIs under the
+/// prefix.
+async fn prefix_walk(
+    view: &View,
+    f: &Filter,
+    ends: &mut Ends<'_>,
+    seen: &mut EndMatches,
+    after: Option<EdgeId>,
+    keep: usize,
+) -> Result<Hits<EdgeHead>> {
+    let tables = view.commit.edge_heads().await?;
+    let segs = &view.commit.segments;
+    let mut pos: Vec<usize> = tables
+        .iter()
+        .map(|heads| match after {
+            Some(a) if !f.count => heads.partition_point(|h| h.id <= a),
+            _ => 0,
+        })
+        .collect();
+    let mut hits = Hits::new(f, keep);
+    let mut examined = 0usize;
+    let mut last: Option<EdgeId> = None;
+    while !hits.done() {
+        let next = tables
+            .iter()
+            .zip(&pos)
+            .filter_map(|(heads, &p)| heads.get(p).map(|h| h.id))
+            .min();
+        let Some(id) = next else {
+            break;
+        };
+        if !f.count && examined >= PREFIX_WALK_EDGES {
+            hits.stopped = last.map(EdgeId::get);
+            break;
+        }
+        examined += 1;
+        let mut taken = false;
+        for ((heads, seg), p) in tables.iter().zip(segs).zip(pos.iter_mut()).rev() {
+            let Some(h) = heads.get(*p).filter(|h| h.id == id) else {
+                continue;
+            };
+            *p += 1;
+            if taken
+                || seg.patch.tombstones.contains(h.ord)
+                || !f.edge_ok(view, h)
+                || !ends.readable(h)
+            {
+                continue;
+            }
+            taken = true;
+            if f.ends_match(view, h, seen).await? {
+                hits.add(after.is_none_or(|a| id > a), || *h);
+            }
+        }
+        last = Some(id);
+    }
+    Ok(hits)
 }
 
 fn snapshot_gone(snap: &DatabaseSnapshot, t: TargetType, id: u64, first: Option<&str>) -> bool {
     snap.is_erased(t, id) || first.is_some_and(|b| snap.is_withdrawn(b))
 }
 
-fn snapshot_edges(
+async fn snapshot_edges(
     view: &View,
     f: &Filter,
     ends: &mut Ends<'_>,
@@ -288,6 +376,7 @@ fn snapshot_edges(
         .ok_or_else(|| NormaError::corrupt("a reconstructed scan has no snapshot"))?;
     let pack = view.pack();
     let mut hits = Hits::new(f, keep);
+    let mut seen = EndMatches::default();
     for (id, entry) in snap.edges() {
         if hits.done() {
             break;
@@ -299,19 +388,9 @@ fn snapshot_edges(
         if snapshot_gone(snap, TargetType::Edge, id.get(), first) {
             continue;
         }
-        if let Some(ep) = &f.src {
-            if !ep.matches(row.src_node) {
-                continue;
-            }
-        }
         let dst = row
             .dst_node
             .or_else(|| row.dst_mention.and_then(|m| snap.mention_target(m)));
-        if let Some(ep) = &f.dst {
-            if !dst.is_some_and(|n| ep.matches(n)) {
-                continue;
-            }
-        }
         let Some(kind) = pack.edge_kind_by_name(&row.kind) else {
             continue;
         };
@@ -330,7 +409,10 @@ fn snapshot_edges(
             lifecycle: st.lifecycle,
             tier: pack.tier_by_name(&st.tier).unwrap_or(0),
         };
-        if f.edge_ok(view, &head) && ends.readable(&head) {
+        if f.edge_ok(view, &head)
+            && ends.readable(&head)
+            && f.ends_match(view, &head, &mut seen).await?
+        {
             hits.add(after.is_none_or(|a| id > a), || head);
         }
     }

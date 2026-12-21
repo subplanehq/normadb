@@ -39,7 +39,7 @@ use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
 use normadb_sidecar::RowsSidecar;
 use normadb_store::{
-    is_missing_object, layout, DatabaseStore, FileDigests, Manifest, SegmentDigests, SegmentEntry,
+    is_missing_object, DatabaseStore, FileDigests, Manifest, SegmentDigests, SegmentEntry,
 };
 use normadb_types::{LayoutEpoch, NormaError, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::segment::{
@@ -51,7 +51,7 @@ use normadb_write::commit::{
 };
 
 use super::{CheckResult, Issues, VerifyCheck};
-use crate::content::{load_segments_ordered, snapshot_of};
+use crate::content::{load_segments_ordered, pack_for, read_pack_by_hash, rows_of, snapshot_of};
 use crate::fanout::{join_ordered, IO_CONCURRENCY};
 
 /// The most sidecar bytes a stale check reads: one header.
@@ -72,42 +72,6 @@ async fn build_pack_of(store: &DatabaseStore, seg: &SegmentEntry) -> Option<Sha2
         }
     }
     None
-}
-
-/// Reads `packs/<sha>.toml` and checks that it hashes to `sha`.
-async fn read_pack_by_hash(store: &DatabaseStore, sha: Sha256) -> Result<DomainPack> {
-    let path = layout::pack_path(&sha);
-    let bytes = store.client().get(&path).await?;
-    let text =
-        std::str::from_utf8(&bytes).map_err(|e| NormaError::corrupt(format!("{path}: {e}")))?;
-    let pack = DomainPack::parse(text)?;
-    if pack.hash() != sha {
-        return Err(NormaError::corrupt(format!(
-            "{path} does not hash to {sha}"
-        )));
-    }
-    Ok(pack)
-}
-
-/// The pack named by `sha`, read once.
-async fn pack_for<'a>(
-    store: &DatabaseStore,
-    packs: &'a mut BTreeMap<Sha256, DomainPack>,
-    sha: Sha256,
-) -> Result<&'a DomainPack> {
-    if let std::collections::btree_map::Entry::Vacant(slot) = packs.entry(sha) {
-        slot.insert(read_pack_by_hash(store, sha).await?);
-    }
-    Ok(&packs[&sha])
-}
-
-/// The `rows` sidecar of a segment, read straight from the store.
-async fn rows_of(store: &DatabaseStore, seg: &SegmentEntry) -> Result<RowsSidecar> {
-    let f =
-        seg.index.iter().find(|f| f.name == "rows").ok_or_else(|| {
-            NormaError::corrupt(format!("segment {} has no rows sidecar", seg.id))
-        })?;
-    RowsSidecar::open(store.client().get(&f.path).await?)
 }
 
 /// Rebuilds every live state patch and checks that no segment lacks one it

@@ -261,6 +261,7 @@ impl LoadedCommit {
             mentions: Arc::new(OnceCell::new()),
             mention_catalog: Arc::new(OnceCell::new()),
             erased_nodes: Arc::new(OnceCell::new()),
+            node_aliases: Arc::new(OnceCell::new()),
             ..self.clone()
         };
         commit.acl_sets = commit.merge_acl_sets()?;

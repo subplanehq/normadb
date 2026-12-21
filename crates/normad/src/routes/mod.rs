@@ -51,7 +51,7 @@ mod writes;
 pub use idempotency::{IDEMPOTENCY_HEADER, MAX_IDEMPOTENCY_KEY};
 pub use mutate::{MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS};
 
-pub use admin::{apply_settings_patch, run_compaction};
+pub use admin::{apply_settings_patch, run_compaction, run_patch_repair};
 
 type St = State<Arc<AppState>>;
 

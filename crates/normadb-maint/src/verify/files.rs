@@ -5,14 +5,25 @@
 //! Physical erasure deletes objects; a store that keeps versions (S3 with
 //! bucket versioning on) keeps every deleted object readable as a
 //! noncurrent version, so erasure is physical only when a lifecycle rule
-//! expires noncurrent versions within `grace_secs`. The check asks the
-//! store for the head manifest's metadata, the newest object written, and
-//! warns when it carries a version ID. The S3 client offers no call to read
-//! a bucket's versioning or lifecycle configuration, so a lifecycle rule
-//! cannot be confirmed (the warning stays), and versioning turned on after
-//! the head was written shows only from the next commit. A suspended
-//! bucket reports the version `null` for new objects and is not warned
-//! about, though versions kept while it was enabled remain.
+//! expires noncurrent versions within `grace_secs`. The check reads the
+//! metadata (one `HEAD` each) of the head manifest, the newest object
+//! written, and of the head's pack file, usually the oldest live object,
+//! and warns once, naming the first of them that carries a version ID
+//! other than `null`.
+//!
+//! What it cannot see: the `object_store` S3 client has no call for a
+//! bucket's versioning state (`GetBucketVersioning`) or lifecycle rules,
+//! so the check infers versioning from object metadata only.
+//!
+//! * A lifecycle rule that expires noncurrent versions (and removes the
+//!   delete markers) within `grace_secs` cannot be confirmed: the warning
+//!   still appears, and is then safe to ignore.
+//! * Versioning turned on after both objects were written shows only once
+//!   a later commit writes a new head.
+//! * A bucket whose versioning is suspended reports the version `null` for
+//!   objects written since; it is warned about only while the pack file
+//!   (or head manifest) was written while versioning was on. The versions
+//!   kept from then remain readable either way.
 //!
 //! Files are fetched concurrently in a bounded window; each fetch reduces to
 //! its finding inside its own future (so at most a window of file bodies is
@@ -33,15 +44,29 @@ pub(super) async fn check_files(
     let head_path = layout::manifest_path(head.tx);
     match store.client().head(&head_path).await {
         Ok(meta) => {
-            if let Some(version) = meta.version.filter(|v| v != "null") {
+            let versioned = match meta.version.filter(|v| v != "null") {
+                Some(v) => Some((head_path, v)),
+                None => match store.client().head(&head.pack.path).await {
+                    Ok(pack) => pack
+                        .version
+                        .filter(|v| v != "null")
+                        .map(|v| (head.pack.path.clone(), v)),
+                    Err(_) => None,
+                },
+            };
+            if let Some((target, version)) = versioned {
                 is.warn(
                     "bucket_versioning",
-                    head_path,
+                    target,
                     format!(
                         "the store reports version {version:?} for this object, so it keeps \
-                         object versions and every erased or collected object stays readable \
-                         as a noncurrent version; turn bucket versioning off, or expire \
-                         noncurrent versions within grace_secs ({} s) with a lifecycle rule",
+                         (or kept) object versions and every erased or collected object stays \
+                         readable as a noncurrent version; turn bucket versioning off, or \
+                         expire noncurrent versions and their delete markers within \
+                         grace_secs ({} s) with a lifecycle rule. verify reads object \
+                         metadata only, not the bucket's versioning or lifecycle \
+                         configuration: when such a rule is in place this warning is safe \
+                         to ignore",
                         head.settings.grace_secs
                     ),
                 );

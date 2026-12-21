@@ -9,7 +9,12 @@ use crate::scan::DayBounds;
 use crate::stage1;
 use crate::state::{EdgeHead, MentionHead};
 use crate::types::{ScanMode, ScanOrder, ScanRequest, ScanTarget, MAX_SCAN_ENDPOINT_URIS};
-use crate::view::View;
+use crate::view::{Mode, View};
+
+/// The most URI sidecar pages (summed over the segments) a prefix endpoint
+/// is expanded from: a prefix that may span more is matched edge by edge
+/// instead, so its cost never grows with the URIs under it.
+pub(super) const PREFIX_EXPAND_PAGES: usize = 2;
 
 #[cold]
 #[inline(never)]
@@ -104,11 +109,16 @@ pub(crate) fn validate(req: &ScanRequest) -> Result<()> {
     )
 }
 
-/// One end of an edge scan's endpoint filter: the nodes its URIs, or the
-/// URIs starting with its prefix, name: each one's survivor and every
-/// node redirected to it.
-pub(super) struct Endpoint {
-    members: BTreeSet<NodeId>,
+/// One end of an edge scan's endpoint filter.
+pub(super) enum Endpoint {
+    /// The nodes its URIs, or the URIs starting with its prefix, name:
+    /// each one's survivor and every node redirected to it.
+    Members(BTreeSet<NodeId>),
+    /// An index read's prefix that may span more than
+    /// [`PREFIX_EXPAND_PAGES`] URI pages: an edge end matches when a node
+    /// of its redirect class has a URI starting with it, tested edge by
+    /// edge; never expanded.
+    Prefix(String),
 }
 
 impl Endpoint {
@@ -126,6 +136,9 @@ impl Endpoint {
             nodes.extend(view.resolve_uri(uri).await?);
         }
         if let Some(p) = prefix {
+            if matches!(view.mode, Mode::Index) && view.uri_prefix_pages(p) > PREFIX_EXPAND_PAGES {
+                return Ok(Some(Self::Prefix(p.clone())));
+            }
             nodes.extend(view.nodes_by_uri_prefix(p).await?);
         }
         let survivors: BTreeSet<NodeId> = nodes
@@ -136,21 +149,41 @@ impl Endpoint {
             .into_iter()
             .flat_map(|s| view.redirects.members_iter(s))
             .collect();
-        Ok(Some(Self { members }))
+        Ok(Some(Self::Members(members)))
     }
 
-    pub(super) fn matches(&self, node: NodeId) -> bool {
-        self.members.contains(&node)
-    }
-
-    async fn heads(
+    /// Whether `node` (an edge end, `None` for none) matches; `classes`
+    /// caches prefix matches by survivor.
+    async fn matches(
         &self,
         view: &View,
-        dir: Direction,
-        kinds: Option<&BTreeSet<u16>>,
-    ) -> Result<BTreeMap<EdgeId, EdgeHead>> {
-        view.adjacency_heads(&self.members, dir, kinds).await
+        node: Option<NodeId>,
+        classes: &mut BTreeMap<NodeId, bool>,
+    ) -> Result<bool> {
+        let Some(node) = node else {
+            return Ok(false);
+        };
+        match self {
+            Self::Members(m) => Ok(m.contains(&node)),
+            Self::Prefix(p) => {
+                let s = view.redirects.resolve(node);
+                if let Some(&hit) = classes.get(&s) {
+                    return Ok(hit);
+                }
+                let hit = view.class_has_uri_prefix(s, p).await?;
+                classes.insert(s, hit);
+                Ok(hit)
+            }
+        }
     }
+}
+
+/// The prefix matches of the edge ends an edge scan has tested, by end
+/// (source, destination) and survivor.
+#[derive(Default)]
+pub(super) struct EndMatches {
+    src: BTreeMap<NodeId, bool>,
+    dst: BTreeMap<NodeId, bool>,
 }
 
 pub(super) struct Filter {
@@ -223,24 +256,76 @@ impl Filter {
         self.src.is_some() || self.dst.is_some()
     }
 
-    /// The edges touching the endpoint filter's nodes, from their
-    /// adjacency lists: any source node's outgoing edges, any destination
-    /// node's incoming edges, and both when both ends are filtered.
-    pub(super) async fn endpoint_heads(&self, view: &View) -> Result<Vec<(EdgeId, EdgeHead)>> {
+    /// The edges touching the member nodes of the endpoint filter, from
+    /// their adjacency lists: any source node's outgoing edges, any
+    /// destination node's incoming edges, and both when both ends list
+    /// members. `None` when no end lists members (every filtered end is
+    /// an unexpanded prefix): the caller walks every edge instead.
+    pub(super) async fn member_heads(
+        &self,
+        view: &View,
+    ) -> Result<Option<Vec<(EdgeId, EdgeHead)>>> {
         let kinds = self.kinds.as_ref();
         let src = match &self.src {
-            Some(ep) => Some(ep.heads(view, Direction::Out, kinds).await?),
-            None => None,
+            Some(Endpoint::Members(m)) => {
+                Some(view.adjacency_heads(m, Direction::Out, kinds).await?)
+            }
+            _ => None,
         };
         let dst = match &self.dst {
-            Some(ep) => Some(ep.heads(view, Direction::In, kinds).await?),
-            None => None,
+            Some(Endpoint::Members(m)) => {
+                Some(view.adjacency_heads(m, Direction::In, kinds).await?)
+            }
+            _ => None,
         };
         Ok(match (src, dst) {
-            (Some(s), Some(d)) => s.into_iter().filter(|(id, _)| d.contains_key(id)).collect(),
-            (Some(one), None) | (None, Some(one)) => one.into_iter().collect(),
-            (None, None) => Vec::new(),
+            (Some(s), Some(d)) => {
+                Some(s.into_iter().filter(|(id, _)| d.contains_key(id)).collect())
+            }
+            (Some(one), None) | (None, Some(one)) => Some(one.into_iter().collect()),
+            (None, None) => None,
         })
+    }
+
+    /// Whether both ends of `h` match the endpoint filter (an end it does
+    /// not filter always matches).
+    pub(super) async fn ends_match(
+        &self,
+        view: &View,
+        h: &EdgeHead,
+        seen: &mut EndMatches,
+    ) -> Result<bool> {
+        self.ends_match_where(view, h, seen, |_| true).await
+    }
+
+    /// Whether the unexpanded prefix ends of `h` match: for an edge from
+    /// [`Self::member_heads`], whose member ends hold by construction.
+    pub(super) async fn prefixes_match(
+        &self,
+        view: &View,
+        h: &EdgeHead,
+        seen: &mut EndMatches,
+    ) -> Result<bool> {
+        self.ends_match_where(view, h, seen, |ep| matches!(ep, Endpoint::Prefix(_)))
+            .await
+    }
+
+    async fn ends_match_where(
+        &self,
+        view: &View,
+        h: &EdgeHead,
+        seen: &mut EndMatches,
+        tested: fn(&Endpoint) -> bool,
+    ) -> Result<bool> {
+        if let Some(ep) = self.src.as_ref().filter(|ep| tested(ep)) {
+            if !ep.matches(view, h.src, &mut seen.src).await? {
+                return Ok(false);
+            }
+        }
+        match self.dst.as_ref().filter(|ep| tested(ep)) {
+            Some(ep) => ep.matches(view, h.dst, &mut seen.dst).await,
+            None => Ok(true),
+        }
     }
 
     fn kind_ok(&self, kind: Option<u16>) -> bool {

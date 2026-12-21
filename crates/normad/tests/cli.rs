@@ -28,7 +28,7 @@ fn normad(args: &[&str]) -> (i32, Value) {
 }
 
 #[test]
-fn init_verify_check_compact_gc() {
+fn init_verify_check_repair_compact_gc() {
     let dir = tempfile::tempdir().unwrap();
     let pack = dir.path().join("legal.pack.toml");
     std::fs::write(&pack, LEGAL).unwrap();
@@ -66,6 +66,11 @@ fn init_verify_check_compact_gc() {
         report["compacted"], false,
         "an empty database has nothing to compact"
     );
+
+    let (code, report) = normad(&["repair", "--storage", &url]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["repaired"], serde_json::json!([]), "{report}");
+    assert!(report["manifest_sha256"].is_null(), "{report}");
 
     let (code, plan) = normad(&["gc", "--storage", &url, "--plan"]);
     assert_eq!(code, 0);

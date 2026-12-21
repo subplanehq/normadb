@@ -1,7 +1,7 @@
 //! An independent oracle over the canonical tables (spec 09 §9 part 6).
 //!
 //! The oracle reads **only** the canonical Parquet files a manifest names
-//! (`nodes`, `node_state`, `versions`, `version_state`, `edges`,
+//! (`nodes`, `uri_aliases`, `node_state`, `versions`, `version_state`, `edges`,
 //! `edge_state`, `acl_sets`, `erasures`, `withdrawals`, and the unified
 //! `wal/<id>.parquet` of each write-ahead log entry), decodes them with
 //! the reference Parquet backend and evaluates eligibility, traversability
@@ -28,6 +28,7 @@
 
 mod acl;
 mod cutoff;
+mod identity;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,8 +36,8 @@ use cutoff::passes_cutoff;
 
 use normadb_canonical::{
     batches_to_rows, decode_wal_parquet, AclSetRow, CanonicalFormat, CanonicalRow, EdgeRow,
-    EdgeStateRow, ErasureRow, NodeRow, NodeStateRow, ParquetFormat, VersionRow, VersionStateRow,
-    WithdrawalRow,
+    EdgeStateRow, ErasureRow, NodeRow, NodeStateRow, ParquetFormat, UriAliasRow, VersionRow,
+    VersionStateRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, FileRef, Manifest, SegmentEntry, WalEntry};
@@ -54,6 +55,8 @@ pub struct SegmentTables {
     pub tx_max: Option<Tx>,
     /// `nodes`.
     pub nodes: Vec<NodeRow>,
+    /// `uri_aliases`.
+    pub uri_aliases: Vec<UriAliasRow>,
     /// `node_state`.
     pub node_state: Vec<NodeStateRow>,
     /// `versions`.
@@ -99,6 +102,7 @@ pub async fn load_segment(store: &DatabaseStore, seg: &SegmentEntry) -> Result<S
         let wanted = matches!(
             f.table.as_str(),
             "nodes"
+                | "uri_aliases"
                 | "node_state"
                 | "versions"
                 | "version_state"
@@ -116,6 +120,7 @@ pub async fn load_segment(store: &DatabaseStore, seg: &SegmentEntry) -> Result<S
             .await?;
         match f.table.as_str() {
             "nodes" => t.nodes = decode(&bytes)?,
+            "uri_aliases" => t.uri_aliases = decode(&bytes)?,
             "node_state" => t.node_state = decode(&bytes)?,
             "versions" => t.versions = decode(&bytes)?,
             "version_state" => t.version_state = decode(&bytes)?,
@@ -153,6 +158,7 @@ pub async fn load_wal(store: &DatabaseStore, entry: &WalEntry) -> Result<Segment
         id: Some(entry.id),
         tx_max: Some(entry.tx),
         nodes: w.nodes,
+        uri_aliases: w.uri_aliases,
         node_state: w.node_state,
         versions: w.versions,
         version_state: w.version_state,
@@ -271,6 +277,7 @@ pub struct CanonicalOracle {
     /// Per segment, in manifest order.
     pub segments: Vec<SegmentTables>,
     nodes: BTreeMap<NodeId, NodeRow>,
+    aliases: BTreeMap<String, UriAliasRow>,
     node_states: BTreeMap<NodeId, Vec<NodeStateRow>>,
     versions: BTreeMap<VersionId, (SegmentId, VersionRow)>,
     /// Version keys, node first so that a lookup borrows the variant
@@ -328,6 +335,9 @@ impl CanonicalOracle {
             let seg = t.id.unwrap_or(SegmentId::MIN);
             for n in &t.nodes {
                 o.nodes.insert(n.node_id, n.clone());
+            }
+            for a in &t.uri_aliases {
+                o.aliases.insert(a.uri.clone(), a.clone());
             }
             for s in &t.node_state {
                 o.node_states.entry(s.node_id).or_default().push(s.clone());
@@ -396,6 +406,7 @@ impl CanonicalOracle {
                 if let Some(row) = o.nodes.get_mut(&n) {
                     if whole {
                         row.uri = erased_node_uri(n);
+                        o.aliases.retain(|_, a| a.node_id != n);
                     }
                     row.attrs.clear();
                 }
@@ -424,15 +435,6 @@ impl CanonicalOracle {
     #[must_use]
     pub fn node(&self, n: NodeId) -> Option<&NodeRow> {
         self.nodes.get(&n)
-    }
-
-    /// The node with this URI.
-    #[must_use]
-    pub fn node_by_uri(&self, uri: &str) -> Option<NodeId> {
-        self.nodes
-            .values()
-            .find(|n| n.uri == uri)
-            .map(|n| n.node_id)
     }
 
     /// A version row.
@@ -495,7 +497,9 @@ impl CanonicalOracle {
             .map(|s| s.batch_id.as_str())
     }
 
-    fn edge_created_batch(&self, e: EdgeId) -> Option<&str> {
+    /// The batch that created an edge: its state row at `created_tx`.
+    #[must_use]
+    pub fn edge_created_batch(&self, e: EdgeId) -> Option<&str> {
         let created = self.edge(e)?.created_tx;
         self.edge_states
             .get(&e)?
@@ -933,39 +937,6 @@ impl CanonicalOracle {
             }
         }
         o
-    }
-
-    fn node_exists(&self, n: NodeId, t: Tx) -> bool {
-        self.node(n).is_some_and(|r| r.created_tx <= t)
-    }
-
-    /// The redirect target of `n` at `t`, if any.
-    fn redirect(&self, n: NodeId, t: Tx) -> Option<NodeId> {
-        state_at(self.node_states.get(&n)?, t, |s| s.tx).and_then(|s| s.redirect_to)
-    }
-
-    /// The survivor of `n` at `t`: redirects followed to the end (spec 01
-    /// §9.2). Cycles are impossible (K11); a bound guards anyway.
-    #[must_use]
-    pub fn resolve(&self, n: NodeId, t: Tx) -> NodeId {
-        let mut cur = n;
-        for _ in 0..=self.nodes.len() {
-            match self.redirect(cur, t) {
-                Some(next) => cur = next,
-                None => return cur,
-            }
-        }
-        cur
-    }
-
-    /// Every node whose survivor at `t` is `s` (including `s`).
-    #[must_use]
-    pub fn members(&self, s: NodeId, t: Tx) -> BTreeSet<NodeId> {
-        self.nodes
-            .keys()
-            .copied()
-            .filter(|&n| self.node_exists(n, t) && self.resolve(n, t) == s)
-            .collect()
     }
 
     /// The class of a node, by its kind in `pack`.

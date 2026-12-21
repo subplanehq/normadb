@@ -134,11 +134,18 @@ over an interval).
   prefix, which matches every node one of whose URIs (canonical or alias;
   an erased node's tombstone URI) starts with it, byte for byte. Every
   form follows redirects: it names the survivors of the nodes it matches
-  and every node redirected to them. A prefix is read from the sorted URI
-  index of each segment, only the pages holding the prefix's range, and
-  the edges then from the matched nodes' adjacency lists, so its cost
-  grows with the nodes under the prefix and their edges, not with the
-  database.
+  and every node redirected to them. A prefix whose range fills at most
+  two URI index pages (summed over the segments, about 4,096 URIs) is
+  read from the sorted URI index of each segment, only the pages holding
+  the range, and the edges then from the matched nodes' adjacency lists,
+  so its cost grows with the nodes under the prefix and their edges, not
+  with the database. A broader prefix is never expanded: the scan walks
+  the edges in ID order and tests each edge end against the prefix
+  (through its redirect class's URIs and aliases), so a page examines at
+  most 4,096 edges. A page that reaches that bound before it fills ends
+  early, possibly empty, with a cursor at the last edge examined; the
+  answer is the same as an expanded prefix's, in the same order, and
+  `count` still examines every edge.
   A traverse cursor records only how many entries the caller was already
   shown, so hidden entries never move a page boundary or show in the
   cursor. It is bound to the traversal and to the read context (commit,
@@ -194,12 +201,17 @@ over an interval).
   left behind, within `grace_secs`; otherwise every erased or collected
   file stays readable as a noncurrent version. `normad verify` (the
   `files` check) warns with rule `bucket_versioning`, without failing,
-  when the store reports a version ID for the head manifest. The S3
-  client cannot read a bucket's versioning or lifecycle configuration, so
-  the warning also appears when a compliant lifecycle rule exists, and a
-  bucket whose versioning is suspended (new objects report the version
-  `null`) is not detected although the versions it kept while enabled
-  remain.
+  when the store reports a version ID other than `null` for the head
+  manifest or, failing that, for the head's pack file (usually the oldest
+  live object). Verify infers versioning from object metadata only: the
+  S3 client has no call for a bucket's versioning state or lifecycle
+  rules. So the warning also appears when a compliant lifecycle rule
+  exists (it is then safe to ignore); versioning turned on after both
+  objects were written shows from the next commit; and a bucket whose
+  versioning is suspended (objects written since report the version
+  `null`) is detected only while the pack file or head manifest dates
+  from when versioning was on, although the versions it kept remain
+  either way.
 
 ## 4. System guarantees
 
@@ -435,3 +447,11 @@ segment's sidecars at the next layout epoch from canonical rows in one
 fenced commit (recomputing lexical statistics and state patches), and
 `normad verify` reports stale sidecars as `stale` issues needing a rebuild
 without repairing them.
+
+`normad verify` never repairs anything. A corrupt, missing, wrong or stale
+state patch it reports is repaired by the explicit operator action
+`normad repair`: the write-ahead log is flushed, and every state patch that
+does not hold at the head is rebuilt from canonical rows (G-REBUILD) and
+published at a new path by one fenced commit whose manifest names its hash
+(G-DRIFT). No stored file is ever overwritten; the replaced patch file is left
+for GC.

@@ -32,7 +32,8 @@ use normadb_canonical::{
     EdgeRow, EdgeStateRow, MentionRow, MentionStateRow, NodeRow, ReviewRow, TableKind, VersionRow,
 };
 use normadb_pack::DomainPack;
-use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
+use normadb_sidecar::RowsSidecar;
+use normadb_store::{layout, DatabaseStore, Manifest, SegmentEntry};
 use normadb_types::{
     erased_node_uri, EdgeId, MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType,
     Tx, VersionId,
@@ -642,4 +643,40 @@ pub(crate) fn strip_removed_content(d: &mut SegmentData, removal: &Removal) -> R
         .retain(|a| !removal.nodes_erased.contains(&a.node_id));
     out.nodes += count(before - d.uri_aliases.len());
     out
+}
+
+/// Reads `packs/<sha>.toml` and checks that it hashes to `sha`.
+pub(crate) async fn read_pack_by_hash(store: &DatabaseStore, sha: Sha256) -> Result<DomainPack> {
+    let path = layout::pack_path(&sha);
+    let bytes = store.client().get(&path).await?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|e| NormaError::corrupt(format!("{path}: {e}")))?;
+    let pack = DomainPack::parse(text)?;
+    if pack.hash() != sha {
+        return Err(NormaError::corrupt(format!(
+            "{path} does not hash to {sha}"
+        )));
+    }
+    Ok(pack)
+}
+
+/// The pack named by `sha`, read once.
+pub(crate) async fn pack_for<'a>(
+    store: &DatabaseStore,
+    packs: &'a mut BTreeMap<Sha256, DomainPack>,
+    sha: Sha256,
+) -> Result<&'a DomainPack> {
+    if let std::collections::btree_map::Entry::Vacant(slot) = packs.entry(sha) {
+        slot.insert(read_pack_by_hash(store, sha).await?);
+    }
+    Ok(&packs[&sha])
+}
+
+/// The `rows` sidecar of a segment, read straight from the store.
+pub(crate) async fn rows_of(store: &DatabaseStore, seg: &SegmentEntry) -> Result<RowsSidecar> {
+    let f =
+        seg.index.iter().find(|f| f.name == "rows").ok_or_else(|| {
+            NormaError::corrupt(format!("segment {} has no rows sidecar", seg.id))
+        })?;
+    RowsSidecar::open(store.client().get(&f.path).await?)
 }

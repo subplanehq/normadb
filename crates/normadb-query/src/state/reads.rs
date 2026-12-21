@@ -7,7 +7,7 @@ use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
     batch_to_rows, batches_to_rows, extract_span_from_blocks, CanonicalRow, ErasureRow,
     FormatRegistry, NodeRow, ParquetFileMetadata, ParquetFormat, ReviewRow, ScanPredicate,
-    TextBlockRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
+    TextBlockRow, UriAliasRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
 };
 use normadb_pack::model::Direction;
 use normadb_sidecar::FetchedRanges;
@@ -16,7 +16,7 @@ use normadb_types::{EdgeOrd, NodeId, NormaError, Result, TargetType, VersionOrd}
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::OnceCell;
 
-use super::commit::{LoadedCommit, NodeAttrs};
+use super::commit::{LoadedCommit, NodeAliases, NodeAttrs};
 use super::load::{
     memory_batch, scan_table, FetchLimit, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY,
 };
@@ -277,6 +277,45 @@ impl LoadedCommit {
                         let slot = out.entry(n).or_insert(false);
                         *slot |= whole;
                     }
+                }
+                Ok::<_, NormaError>(Arc::new(out))
+            })
+            .await?;
+        Ok(m)
+    }
+
+    /// The URI aliases of every node that is not erased as a whole (an
+    /// erased node's aliases stop resolving), sorted. Read once from the
+    /// `uri_aliases` rows of every segment.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a `uri_aliases` or `erasures` table cannot be read.
+    pub(crate) async fn node_aliases(&self) -> Result<&NodeAliases> {
+        let m = self
+            .node_aliases
+            .get_or_try_init(|| async {
+                let mut scans = Vec::with_capacity(self.segments.len());
+                for s in &self.segments {
+                    let store = &self.store;
+                    scans.push(
+                        async move { scan_table::<UriAliasRow>(store, s, "uri_aliases").await },
+                    );
+                }
+                let tables: Vec<Vec<UriAliasRow>> = futures::stream::iter(scans)
+                    .buffered(SEGMENT_LOAD_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                let erased = self.erased_nodes().await?;
+                let mut out = NodeAliases::new();
+                for a in tables.into_iter().flatten() {
+                    if erased.get(&a.node_id) != Some(&true) {
+                        out.entry(a.node_id).or_default().push(a.uri);
+                    }
+                }
+                for uris in out.values_mut() {
+                    uris.sort_unstable();
+                    uris.dedup();
                 }
                 Ok::<_, NormaError>(Arc::new(out))
             })

@@ -12,7 +12,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use normadb_maint::{
     apply_pack_change, compact_all, compact_segments, create_pin, delete_pin, execute_compaction,
-    list_pins, select_compaction_plan, verify, VerifyCheck,
+    list_pins, repair_patches, select_compaction_plan, verify, PatchRepair, VerifyCheck,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{Manifest, ObjectStoreClient};
@@ -669,6 +669,27 @@ pub async fn run_compaction(
         "added_segments": o.added.into_iter().chain(o.extra_outputs).collect::<Vec<_>>(),
         "rows": o.rows,
     }))
+}
+
+/// Repairs the state patches that `verify` reports (operator action):
+/// flushes the write-ahead log, then rewrites every live segment's patch
+/// that does not hold at the head from canonical rows in one fenced commit.
+///
+/// # Errors
+///
+/// Store, rebuild, flush and commit errors.
+pub async fn run_patch_repair(db: &DbHandle) -> ApiResult<PatchRepair> {
+    let c = db.committer().await?;
+    if !db.head().await?.0.wal.is_empty() {
+        db.flush_wal_now(&c).await?;
+    }
+    let started = Instant::now();
+    let out = repair_patches(&c).await?;
+    if out.manifest_sha256.is_some() {
+        db.record_commit("patch_repair", started);
+        db.observe_tx(out.tx);
+    }
+    Ok(out)
 }
 
 pub(super) async fn verify_h(

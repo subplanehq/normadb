@@ -1,0 +1,96 @@
+//! `repair_patches`: a corrupt state patch that `verify` reports is rebuilt
+//! from canonical rows and published by a new commit, never in place.
+
+mod common;
+
+use bytes::Bytes;
+use common::*;
+use normadb_maint::{repair_patches, verify, VerifyCheck};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_patch_is_reported_then_repaired_by_a_new_commit() {
+    let db = db(LEGAL).await;
+    let uris = rich_dataset(&db).await;
+    let head = db.head().await;
+    assert!(head.wal.is_empty());
+    assert!(verify(&db.store, &VerifyCheck::ALL).await.unwrap().passed);
+    let clean = repair_patches(&db.c).await.unwrap();
+    assert!(clean.repaired.is_empty() && clean.manifest_sha256.is_none());
+    assert_eq!(clean.tx, head.tx);
+    let before = read_fingerprint(&fresh_engine(&db), &uris).await;
+
+    let seg = head.segments.iter().find(|s| s.patch.is_some()).unwrap();
+    let target = seg.patch.clone().unwrap();
+    let mut bytes = db.store.client().get(&target.path).await.unwrap().to_vec();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    let corrupt = Bytes::from(bytes);
+    db.store
+        .client()
+        .put_overwrite(&target.path, corrupt.clone())
+        .await
+        .unwrap();
+    let r = verify(&db.store, &[VerifyCheck::Rebuild]).await.unwrap();
+    assert!(!r.passed);
+    assert!(r
+        .check(VerifyCheck::Rebuild)
+        .unwrap()
+        .issues
+        .iter()
+        .any(|i| i.rule == "patch" && i.target.as_deref() == Some(target.path.as_str())));
+    assert_eq!(
+        db.store.client().get(&target.path).await.unwrap(),
+        corrupt,
+        "verify never repairs"
+    );
+
+    let out = repair_patches(&db.c).await.unwrap();
+    assert_eq!(out.repaired, vec![seg.id]);
+    assert!(out.manifest_sha256.is_some());
+    let after = db.head().await;
+    assert_eq!(after.tx, out.tx);
+    assert!(after.tx > head.tx);
+    let fixed = after.segment(seg.id).unwrap().patch.clone().unwrap();
+    assert_ne!(fixed.path, target.path, "a new file, never an overwrite");
+    assert_eq!(fixed.tx, after.tx);
+    assert_eq!(
+        db.store.client().get(&target.path).await.unwrap(),
+        corrupt,
+        "the old patch file is left to GC"
+    );
+    for s in &head.segments {
+        if s.id != seg.id {
+            assert_eq!(after.segment(s.id).unwrap().patch, s.patch);
+        }
+        assert_eq!(after.segment(s.id).unwrap().index, s.index);
+    }
+    let r = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
+    assert!(r.passed, "{r:#?}");
+    assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, before);
+    let again = repair_patches(&db.c).await.unwrap();
+    assert!(again.repaired.is_empty() && again.manifest_sha256.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_patch_record_is_repaired() {
+    let db = db(LEGAL).await;
+    let uris = rich_dataset(&db).await;
+    let before = read_fingerprint(&fresh_engine(&db), &uris).await;
+    let head = db.head().await;
+    let seg = head.segments.iter().find(|s| s.patch.is_some()).unwrap();
+    db.store
+        .client()
+        .delete(&seg.patch.as_ref().unwrap().path)
+        .await
+        .unwrap();
+    assert!(
+        !verify(&db.store, &[VerifyCheck::Rebuild])
+            .await
+            .unwrap()
+            .passed
+    );
+    let out = repair_patches(&db.c).await.unwrap();
+    assert_eq!(out.repaired, vec![seg.id]);
+    assert!(verify(&db.store, &VerifyCheck::ALL).await.unwrap().passed);
+    assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, before);
+}
