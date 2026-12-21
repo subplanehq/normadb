@@ -471,7 +471,7 @@ fn check_take(reader: &CachedByteRangeReader, rows: &[TextBlockRow]) {
         .map(|r| reader.read_range(r.clone()).unwrap())
         .collect();
     assert_eq!(reader.read_ranges(&ranges).unwrap(), each);
-    assert!(reader.read_ranges(&[0..reader.len() + 1]).is_err());
+    assert!(reader.read_ranges(&[0..4, 0..reader.len() + 1]).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
