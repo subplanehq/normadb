@@ -1234,6 +1234,7 @@ async fn engine_answers(
                 cursor: None,
                 projection: normadb_query::VersionProjection::default(),
                 include_source: false,
+                budget: normadb_query::ScanBudget::default(),
             };
             let mut entries = Vec::new();
             loop {

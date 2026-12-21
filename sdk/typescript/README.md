@@ -87,7 +87,9 @@ A `ReadView` has no write or admin members. Only `Database` has them.
   Versions carry their full text only with `{ include_text: true }` (off by
   default in every SDK).
 - `text(version_id, { byte_start, byte_len })` and
-  `traverse(uri, { direction, kinds, limit, cursor })` each fetch one page.
+  `traverse(uri, { direction, kinds, limit, cursor, budget })` each fetch one
+  page; a traverse's `budget.max_bytes` counts whole entries, attrs
+  included, as edge scans do, and a page it cuts short carries a cursor.
 - `scan(...)` and `changes({ from_tx })` return lazy `Pager`s. Iterate them
   with `for await`, or call `collect_all()`; they follow the cursors.
   `changes` stops at the view's `tx` when the view is pinned.

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{is_missing_object, DatabaseStore, Manifest};
-use normadb_types::jcs::jcs_sha256;
+use normadb_types::jcs::{jcs_sha256, to_jcs_bytes};
 use normadb_types::{
     BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
     StateHistoryPolicy, Tx,
@@ -856,6 +856,7 @@ impl QueryEngine {
                 "include_facets applies to versions only; edges have no facets",
             ));
         }
+        let max_bytes = req.budget.resolved()?;
         let cursor = req.cursor.as_deref().map(decode_cursor).transpose()?;
         let mut params = req.read_params();
         if let Some(c) = &cursor {
@@ -967,6 +968,12 @@ impl QueryEngine {
                 entry.details = d;
             }
         }
+        let fit = fitting(&entries, max_bytes)?;
+        if fit < entries.len() {
+            entries.truncate(fit);
+            let after = skip.saturating_add(u64::try_from(fit).unwrap_or(u64::MAX));
+            next_cursor = Some(encode_cursor(&key, after)?);
+        }
         Ok(TraverseResponse {
             context,
             node: Some(view.node_out(survivor).await?),
@@ -974,6 +981,21 @@ impl QueryEngine {
             next_cursor,
         })
     }
+}
+
+/// How many leading `rows` fit `max_bytes` of canonical row JSON together
+/// (the first row always fits), the accounting of edge scan pages.
+fn fitting<T: serde::Serialize>(rows: &[T], max_bytes: u32) -> Result<usize> {
+    let max = u64::from(max_bytes);
+    let mut used = 0u64;
+    for (i, row) in rows.iter().enumerate() {
+        let size = to_jcs_bytes(row)?.len() as u64;
+        used = used.saturating_add(size);
+        if i > 0 && used > max {
+            return Ok(i);
+        }
+    }
+    Ok(rows.len())
 }
 
 /// Runs `f` on a blocking thread, off the async workers. A panic in `f` is

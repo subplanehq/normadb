@@ -262,6 +262,7 @@ class ReadView(Surface[M]):
         kinds: Optional[Sequence[str]] = None,
         limit: int = 100,
         cursor: Optional[str] = None,
+        max_bytes: Optional[int] = None,
         include_attrs: AttrKeys = False,
         include_source: bool = False,
         include_reviews: bool = False,
@@ -280,10 +281,13 @@ class ReadView(Surface[M]):
         the edge's ``created_tx``; ``include_attrs`` (``True`` or a list of
         keys) and ``include_source`` add its attrs and its source, and
         ``include_reviews``, ``include_created_by``, ``include_committed_at``
-        and ``include_batch_id`` its :class:`EdgeDetails` fields."""
+        and ``include_batch_id`` its :class:`EdgeDetails` fields. Entries
+        count toward ``max_bytes`` (``budget.max_bytes``, default 4 MiB) at
+        their canonical JSON length, attrs included, as edge scan rows do; a
+        page the budget cuts short carries ``next_cursor``."""
         ctx = self._ctx_for(tx, as_of, assertion_cutoff, min_tier, lifecycle, labels)
         body = traverse_body(ctx, uri, direction=direction, kinds=kinds, limit=limit, cursor=cursor,
-                             include_attrs=include_attrs, include_source=include_source,
+                             max_bytes=max_bytes, include_attrs=include_attrs, include_source=include_source,
                              include_reviews=include_reviews, include_created_by=include_created_by,
                              include_committed_at=include_committed_at, include_batch_id=include_batch_id)
         resp = yield from fetch(self._read("traverse", body))

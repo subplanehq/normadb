@@ -5,8 +5,7 @@ use normadb_types::{Day, NormaError, Result, Sha256};
 use serde_json::{json, Value};
 
 use crate::types::{
-    ScanMode, ScanRequest, ScanResponse, DEFAULT_SCAN_MAX_BYTES, DEFAULT_SCAN_PAGE, MAX_SCAN_PAGE,
-    MAX_SCAN_TEXT_BYTES,
+    ScanMode, ScanRequest, ScanResponse, DEFAULT_SCAN_PAGE, MAX_SCAN_PAGE, MAX_SCAN_TEXT_BYTES,
 };
 use crate::view::View;
 
@@ -71,12 +70,7 @@ pub(super) fn validate(req: &ScanRequest) -> Result<Limits> {
             Some(m)
         }
     };
-    let max_bytes = req.budget.max_bytes.unwrap_or(DEFAULT_SCAN_MAX_BYTES);
-    if max_bytes == 0 {
-        return Err(NormaError::invalid_request(
-            "budget.max_bytes must be at least 1",
-        ));
-    }
+    let max_bytes = req.budget.resolved()?;
     Ok(Limits {
         limit,
         text,

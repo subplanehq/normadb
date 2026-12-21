@@ -135,7 +135,9 @@ safe by type to hand to an agent tool.
   `traverse(uri, *, direction, kinds, include_attrs, include_source,
   include_reviews, include_created_by, include_committed_at,
   include_batch_id)` adds the same edge metadata (`attrs` all or the listed
-  keys); every entry carries the edge's `created_tx`.
+  keys); every entry carries the edge's `created_tx`. Its `max_bytes`
+  (`budget.max_bytes`) counts whole entries, attrs included, as edge scans
+  do; a page the budget cuts short carries `next_cursor`.
   `changes(include_created_by=True)` names who wrote each change where the
   log records it.
 - **Batch IDs.** `idempotency_batch_id(principal, key)` and

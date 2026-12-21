@@ -242,7 +242,11 @@ alone exceed the budget `used_bytes` exceeds `max_bytes`. A required
 context item whose attributes do not fit the first item's remainder is
 omitted for `budget`. Requests without `include_attrs` pack exactly as
 before. A scan's `budget.max_bytes` already counts the JCS bytes of whole
-rows, attributes included.
+rows, attributes included, and a traverse takes the same `budget.max_bytes`
+(default 4 MiB) and counts its entries the same way: a page ends before
+the first entry that would push the JCS bytes of its entries past the
+budget, with a `next_cursor` that resumes at that entry, and always holds
+at least one entry.
 
 ### Errors and retries
 

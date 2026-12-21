@@ -1,5 +1,6 @@
 //! HTTP reads over edges: traverse attrs and source opt-ins, `created_tx`,
-//! and endpoint URI, URI list and URI prefix filters.
+//! traverse byte budgets, and endpoint URI, URI list and URI prefix
+//! filters.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -478,5 +479,84 @@ async fn edge_scans_filter_by_uri_prefixes() {
     let q = json!({"query": {"text": "wages"}, "as_of": "2024-03-01",
                    "filter": {"dst_uri_prefix": "/us/"}});
     let r = reader.post("/v1/db/law/query", &q).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn traverse_pages_charge_attrs_to_the_byte_budget() {
+    let server = start(static_config(standard_tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let reader = anon.as_("reader-token");
+    let (_, _, e3, _) = seed(&anon).await;
+    let st = committed(
+        &anon.as_("alice-token"),
+        "law",
+        &[(
+            "edges",
+            vec![json!({
+                "ref": "big", "kind": "special_rule_of", "src": TS1, "dst": TS2,
+                "attrs": {"blob": "x".repeat(3_000)},
+                "source": source("https://example.org/edges/big"),
+                "state": {"valid_from": "2020-01-01", "asserted_at": "2019-12-01",
+                          "tier": "machine"}
+            })],
+        )],
+    )
+    .await;
+    let big = st["assigned"]["edges"]["big"].as_u64().unwrap();
+    let base = json!({
+        "as_of": "2024-03-01", "lifecycle": ["proposed", "verified"],
+        "node": TS1, "direction": "out", "edge_kinds": ["special_rule_of"]
+    });
+    let traverse = |extra: Value| {
+        let mut body = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let reader = reader.clone();
+        async move { reader.post("/v1/db/law/traverse", &body).await.ok(200) }
+    };
+    let entries = |page: &Value| page["entries"].as_array().unwrap().clone();
+    let size = |e: &Value| serde_json::to_vec(e).unwrap().len();
+    let bare = traverse(json!({})).await;
+    let full = traverse(json!({"include_attrs": true})).await;
+    let ids: Vec<Value> = entries(&full)
+        .iter()
+        .map(|e| e["edge_id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 2, "{full}");
+    assert!(
+        ids.contains(&json!(e3)) && ids.contains(&json!(big)),
+        "{full}"
+    );
+    assert!(full["next_cursor"].is_null(), "{full}");
+
+    let budget: usize = entries(&bare).iter().map(size).sum();
+    let fits = traverse(json!({"budget": {"max_bytes": budget}})).await;
+    assert_eq!(entries(&fits), entries(&bare), "{fits}");
+    assert!(fits["next_cursor"].is_null(), "{fits}");
+
+    let first = traverse(json!({"include_attrs": true, "budget": {"max_bytes": budget}})).await;
+    assert_eq!(
+        entries(&first).len(),
+        1,
+        "attrs count toward the budget: {first}"
+    );
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let rest = traverse(json!({
+        "include_attrs": true, "budget": {"max_bytes": budget}, "cursor": cursor
+    }))
+    .await;
+    let mut paged = entries(&first);
+    paged.extend(entries(&rest));
+    assert_eq!(paged, entries(&full), "{rest}");
+    assert!(rest["next_cursor"].is_null(), "{rest}");
+
+    let one = traverse(json!({"include_attrs": true, "budget": {"max_bytes": 1}})).await;
+    assert_eq!(entries(&one).len(), 1, "a page always holds one entry");
+
+    let mut zero = base.clone();
+    zero["budget"] = json!({"max_bytes": 0});
+    let r = reader.post("/v1/db/law/traverse", &zero).await;
     assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
 }

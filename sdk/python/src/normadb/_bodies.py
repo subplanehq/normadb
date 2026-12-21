@@ -270,9 +270,11 @@ def traverse_body(
     cursor: Optional[str],
     include_attrs: AttrKeys,
     include_source: bool = False,
+    max_bytes: Optional[int] = None,
     **projection: bool,
 ) -> dict[str, Any]:
-    """The ``POST /traverse`` body; ``kinds`` is wire ``edge_kinds``."""
+    """The ``POST /traverse`` body; ``kinds`` is wire ``edge_kinds`` and
+    ``max_bytes`` is ``budget.max_bytes``."""
     if direction not in ("in", "out"):
         raise invalid(f"direction must be 'in' or 'out', got {direction!r}", param="direction")
     if not 1 <= uint(limit, "limit") <= 1000:
@@ -281,6 +283,10 @@ def traverse_body(
     body.update(node=uri, direction=direction, edge_kinds=str_list(kinds or [], "kinds"), limit=limit)
     if cursor is not None:
         body["cursor"] = cursor
+    if max_bytes is not None:
+        if uint(max_bytes, "budget.max_bytes") < 1:
+            raise invalid("budget.max_bytes must be at least 1", param="budget.max_bytes")
+        body["budget"] = {"max_bytes": max_bytes}
     return _projection(body, include_attrs=include_attrs, include_source=include_source, **projection)
 
 

@@ -530,6 +530,24 @@
             }
           ]
         },
+        "budget": {
+          "type": "object",
+          "properties": {
+            "max_bytes": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Most bytes of canonical entry JSON per page (every returned field, attrs included, at its JCS length, as edge scan rows count); default 4194304. A page always holds at least one entry; a page cut short by the budget carries next_cursor."
+            }
+          },
+          "additionalProperties": false
+        },
         "include_attrs": {
           "$ref": "#/$defs/attr_selection",
           "description": "Include each edge's attrs on its entry: every key or the listed keys."
