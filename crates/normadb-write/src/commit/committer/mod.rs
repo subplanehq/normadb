@@ -47,7 +47,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -146,13 +146,12 @@ struct BatchHistory {
     /// Whether the persisted checkpoint was looked at.
     loaded: bool,
     scanned: u64,
-    /// The `scanned` of the last checkpoint read or written (0: none).
+    /// The `scanned` of the last checkpoint read or written (0: none, or
+    /// one in an older format, which the next checkpoint replaces whole).
     saved: u64,
     /// Manifests read to index the log, since this committer started.
     reads: u64,
     batches: BTreeMap<String, Tx>,
-    /// Shards with a `batch_id` indexed since the last checkpoint.
-    dirty: BTreeSet<String>,
     /// Every shard of the checkpoint, with the hash of its bytes.
     shards: BTreeMap<String, Sha256>,
 }
@@ -183,7 +182,8 @@ struct BatchShardIndex {
     shards: BTreeMap<String, Sha256>,
 }
 
-/// One shard of the checkpoint, `_batches/<shard>.json`.
+/// One shard of the checkpoint, `_batches/<shard>.json`: the batches of
+/// one window of `2^BATCH_SHARD_BITS` commits, named by its number.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchShard {
@@ -193,7 +193,16 @@ struct BatchShard {
 }
 
 /// The format of `_batches/`.
-const BATCH_SHARD_FORMAT: u32 = 3;
+const BATCH_SHARD_FORMAT: u32 = 4;
+
+/// The format of a `_batches/` whose shards are named by the first two
+/// characters of their `batch_id`s: read, and replaced whole.
+const BATCH_SHARD_FORMAT_BY_ID: u32 = 3;
+
+/// The width of a shard's window of commits, in bits of `tx`: a checkpoint
+/// rewrites at most the last window and those after it, and a restart
+/// reads one shard per window.
+const BATCH_SHARD_BITS: u32 = 12;
 
 /// How many newly indexed commits trigger a rewrite of the batch index
 /// checkpoint.

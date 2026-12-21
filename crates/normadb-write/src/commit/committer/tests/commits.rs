@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -7,13 +8,14 @@ use crate::build::{
 use bytes::Bytes;
 use normadb_pack::DomainPack;
 use normadb_store::{
-    layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient, SEGMENT_LIST_CHUNK,
+    layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, Manifest, ObjectStoreClient,
+    SEGMENT_LIST_CHUNK,
 };
 use normadb_types::{BatchId, CommitKind, ErrorCode, Identity, Permission, Sha256, Tx, VersionId};
 
 use crate::commit::committer::{
-    check_pinned_head, BatchIndexCheckpoint, CommitOutcome, Committer, OutcomeCache, StageOptions,
-    BATCH_INDEX_FORMAT, MAX_CACHED_OUTCOMES,
+    check_pinned_head, BatchIndexCheckpoint, BatchShard, BatchShardIndex, CommitOutcome, Committer,
+    OutcomeCache, StageOptions, BATCH_INDEX_FORMAT, MAX_CACHED_OUTCOMES,
 };
 
 use super::{batch, growing_batch};
@@ -135,11 +137,7 @@ async fn a_restarted_committer_reads_only_the_log_above_the_batch_index_checkpoi
     );
     drop(c2);
     let root = layout::batch_shard_path(layout::BATCH_SHARD_INDEX).unwrap();
-    for b in &batches {
-        let shard =
-            layout::batch_shard_path(&layout::batch_shard(b.meta.batch_id.as_str())).unwrap();
-        assert!(store.client().get_opt(&shard).await.unwrap().is_some());
-    }
+    assert_eq!(sharded(&store).await.len(), batches.len());
     assert!(store
         .client()
         .get_opt(layout::BATCH_INDEX)
@@ -325,6 +323,113 @@ async fn the_batch_index_is_rebuilt_over_commits_whose_segment_lists_were_collec
     h.assert_replays(&c, 0).await;
 }
 
+/// Every batch in the shards under `_batches/`, with its commit.
+async fn sharded(store: &DatabaseStore) -> BTreeMap<String, Tx> {
+    let client = store.client();
+    let root = layout::batch_shard_path(layout::BATCH_SHARD_INDEX).unwrap();
+    let mut out = BTreeMap::new();
+    for f in client.list_prefix(layout::BATCH_SHARDS).await.unwrap() {
+        if f.path != root {
+            let bytes = client.get(&f.path).await.unwrap();
+            let shard: BatchShard = serde_json::from_slice(&bytes).unwrap();
+            out.extend(shard.batches);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_checkpoint_writes_no_batch_below_the_window_of_the_last_one_again() {
+    let h = history(3).await;
+    let c = h.restart().await;
+    let head = c.store().read_head(None).await.unwrap().0;
+    let mut st = c.lock().await;
+    c.catch_up_batches(&mut st.history, head.tx).await.unwrap();
+    assert!(st.history.saved > 0, "the history is checkpointed");
+    for (tx, window) in [
+        (9_000, 0),
+        (9_100, 8_192),
+        (20_000, 8_192),
+        (20_100, 16_384),
+    ] {
+        h.store
+            .delete_prefix_all(layout::BATCH_SHARDS)
+            .await
+            .unwrap();
+        let tx = Tx::new(tx).unwrap();
+        let mut m = Manifest::clone(&head);
+        m.tx = tx;
+        m.kind = CommitKind::Ingest;
+        m.batches = vec![BatchId::generate()];
+        let prepared = h.store.prepare_manifest(m).unwrap();
+        let path = layout::manifest_path(tx);
+        let client = h.store.client();
+        client
+            .put_overwrite(&path, prepared.bytes().clone())
+            .await
+            .unwrap();
+        c.catch_up_batches(&mut st.history, tx).await.unwrap();
+        c.save_batch_index(&mut st.history).await;
+        assert_eq!(st.history.saved, tx.get());
+        let mut written = st.history.batches.clone();
+        written.retain(|_, t| t.get() >= window);
+        assert_eq!(sharded(&h.store).await, written, "at {tx}");
+    }
+    drop(st);
+}
+
+#[tokio::test]
+async fn a_checkpoint_sharded_by_batch_id_is_adopted_and_rewritten() {
+    let h = history(3).await;
+    let client = h.store.client();
+    let index = |shard: &str| layout::batch_shard_path(shard).unwrap();
+    let (head, sha256) = h.store.read_head(None).await.unwrap();
+    let batches: BTreeMap<String, Tx> = h
+        .outcomes
+        .iter()
+        .map(|o| (o.batch_id.as_str().to_owned(), o.tx))
+        .collect();
+    h.store
+        .delete_prefix_all(layout::BATCH_SHARDS)
+        .await
+        .unwrap();
+    let shard = BatchShard {
+        format: 3,
+        shard: "01".to_owned(),
+        batches: batches.clone(),
+    };
+    let bytes = Bytes::from(serde_json::to_vec(&shard).unwrap());
+    let root = BatchShardIndex {
+        format: 3,
+        scanned: head.tx.get(),
+        sha256,
+        shards: BTreeMap::from([("01".to_owned(), Sha256::digest(&bytes))]),
+    };
+    client.put_overwrite(&index("01"), bytes).await.unwrap();
+    client
+        .put_overwrite(
+            &index(layout::BATCH_SHARD_INDEX),
+            Bytes::from(serde_json::to_vec(&root).unwrap()),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let c = h.restart().await;
+        for i in 0..3 {
+            h.assert_replays(&c, i).await;
+        }
+        let st = c.lock().await;
+        assert!(
+            st.history.reads <= 2,
+            "only the epoch commits above the checkpoint are read"
+        );
+        assert!(st.history.saved > head.tx.get());
+        drop(st);
+        client.delete(&index("01")).await.unwrap();
+        assert_eq!(sharded(&h.store).await, batches, "every batch is rewritten");
+    }
+}
+
 #[derive(Debug, Default)]
 struct StepLog(std::sync::Mutex<Vec<(&'static str, std::path::PathBuf)>>);
 
@@ -411,21 +516,8 @@ async fn a_checkpoint_root_over_a_shard_reverted_by_power_loss_does_not_commit_a
         [Permission::Read, Permission::Write],
     )
     .unwrap();
-    let named = |n: usize, id: &str| {
-        let mut b = batch(n);
-        b.meta.batch_id = BatchId::parse(id).unwrap();
-        b
-    };
-    let (first, second) = (
-        named(1, "01J00000000000000000000001"),
-        named(2, "01J00000000000000000000002"),
-    );
-    let shard_key =
-        layout::batch_shard_path(&layout::batch_shard("01J00000000000000000000001")).unwrap();
-    assert_eq!(
-        shard_key,
-        layout::batch_shard_path(&layout::batch_shard("01J00000000000000000000002")).unwrap()
-    );
+    let (first, second) = (batch(1), batch(2));
+    let shard_key = layout::batch_shard_path(&format!("{:020}", 0)).unwrap();
     let shard_file = dir.path().canonicalize().unwrap().join(&shard_key);
     let root_file = dir
         .path()

@@ -43,8 +43,6 @@ pub const BATCH_INDEX: &str = "_batches.json";
 
 /// Prefix of the sharded `batch_id` index checkpoint.
 pub const BATCH_SHARDS: &str = "_batches";
-/// The shard of `batch_id`s that do not start with two ASCII alphanumerics.
-pub const BATCH_SHARD_MISC: &str = "_misc";
 /// The name of the sharded index's root record, `_batches/_index.json`,
 /// which lists the shards and the commit they are complete up to.
 pub const BATCH_SHARD_INDEX: &str = "_index";
@@ -273,21 +271,6 @@ pub fn parse_draft_path(path: &str) -> Option<&str> {
     json_stem(DRAFTS, path).filter(|s| is_valid_name(s))
 }
 
-/// The shard of the `batch_id` index that holds `batch_id`: its first two
-/// characters when both are ASCII alphanumerics, else [`BATCH_SHARD_MISC`].
-#[must_use]
-pub fn batch_shard(batch_id: &str) -> String {
-    match batch_id.as_bytes() {
-        [a, b, ..] if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() => {
-            let mut shard = String::with_capacity(2);
-            shard.push(char::from(*a));
-            shard.push(char::from(*b));
-            shard
-        }
-        _ => BATCH_SHARD_MISC.to_owned(),
-    }
-}
-
 /// `_batches/<shard>.json`.
 ///
 /// # Errors
@@ -478,15 +461,7 @@ mod tests {
         assert_eq!(parse_draft_path("drafts/d-1.json"), Some("d-1"));
         assert!(draft_path("../x").is_err());
         assert_eq!(parse_draft_path("drafts/a/b.json"), None);
-        assert_eq!(batch_shard("01JREQ1"), "01");
-        assert_eq!(batch_shard("x"), BATCH_SHARD_MISC);
-        assert_eq!(batch_shard("é1"), BATCH_SHARD_MISC);
-        assert_eq!(batch_shard("-a"), BATCH_SHARD_MISC);
         assert_eq!(batch_shard_path("01").unwrap(), "_batches/01.json");
-        assert_eq!(
-            batch_shard_path(BATCH_SHARD_MISC).unwrap(),
-            "_batches/_misc.json"
-        );
         assert_eq!(parse_batch_shard_path("_batches/01.json"), Some("01"));
         assert_eq!(parse_batch_shard_path(BATCH_INDEX), None);
         assert_eq!(DELETING, "_deleting.json");

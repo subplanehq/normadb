@@ -13,7 +13,8 @@ use crate::commit::idempotency::check_replay;
 use super::planning::CommitOutcome;
 use super::{
     BatchHistory, BatchIndexCheckpoint, BatchShard, BatchShardIndex, Committer, PriorCommit, State,
-    BATCH_INDEX_CHECKPOINT_EVERY, BATCH_INDEX_FORMAT, BATCH_SHARD_FORMAT,
+    BATCH_INDEX_CHECKPOINT_EVERY, BATCH_INDEX_FORMAT, BATCH_SHARD_BITS, BATCH_SHARD_FORMAT,
+    BATCH_SHARD_FORMAT_BY_ID,
 };
 
 impl Committer {
@@ -63,15 +64,16 @@ impl Committer {
     pub(super) async fn catch_up_batches(&self, h: &mut BatchHistory, head_tx: Tx) -> Result<()> {
         let store = &*self.store;
         if !h.loaded {
-            if let Some((scanned, shards, batches)) = self.load_batch_shards(head_tx).await? {
-                h.scanned = scanned;
-                h.saved = scanned;
-                h.shards = shards;
+            if let Some((ix, batches)) = self.load_batch_shards(head_tx).await? {
+                h.scanned = ix.scanned;
                 h.batches = batches;
+                if ix.format == BATCH_SHARD_FORMAT {
+                    h.saved = ix.scanned;
+                    h.shards = ix.shards;
+                }
             } else if let Some(cp) = self.load_batch_index(head_tx).await? {
                 h.scanned = cp.scanned;
                 h.batches = cp.batches;
-                h.dirty = h.batches.keys().map(|b| layout::batch_shard(b)).collect();
             }
             h.loaded = true;
         }
@@ -81,10 +83,7 @@ impl Committer {
             match store.read_manifest_header(tx).await {
                 Ok((m, _)) if has_changes(m.kind) => {
                     for b in &m.batches {
-                        if !h.batches.contains_key(b.as_str()) {
-                            h.batches.insert(b.as_str().to_owned(), tx);
-                            h.dirty.insert(layout::batch_shard(b.as_str()));
-                        }
+                        h.batches.entry(b.as_str().to_owned()).or_insert(tx);
                     }
                 }
                 Ok(_) => {}
@@ -101,15 +100,13 @@ impl Committer {
         Ok(())
     }
 
-    /// The sharded checkpoint of the batch index (its `scanned`, shards and
-    /// entries), when its root is readable and verifies against the log at
-    /// or below `head_tx` and every shard it lists has the hash it records.
-    /// A shard may hold entries above `scanned` (written before a root that
-    /// was never written): they are true, since manifests never change.
+    /// The sharded checkpoint of the batch index (its root and entries),
+    /// when its root is readable and verifies against the log at or below
+    /// `head_tx` and every shard it lists has the hash it records.
     async fn load_batch_shards(
         &self,
         head_tx: Tx,
-    ) -> Result<Option<(u64, BTreeMap<String, Sha256>, BTreeMap<String, Tx>)>> {
+    ) -> Result<Option<(BatchShardIndex, BTreeMap<String, Tx>)>> {
         let root = layout::batch_shard_path(layout::BATCH_SHARD_INDEX)?;
         let Some(bytes) = self.store.client().get_opt(&root).await? else {
             return Ok(None);
@@ -121,7 +118,8 @@ impl Committer {
                 return Ok(None);
             }
         };
-        if ix.format != BATCH_SHARD_FORMAT || ix.scanned > head_tx.get() {
+        let known = [BATCH_SHARD_FORMAT, BATCH_SHARD_FORMAT_BY_ID].contains(&ix.format);
+        if !known || ix.scanned > head_tx.get() {
             return Ok(None);
         }
         let Some(tx) = Tx::new(ix.scanned) else {
@@ -146,7 +144,7 @@ impl Committer {
             };
             batches.extend(s.batches);
         }
-        Ok(Some((ix.scanned, ix.shards, batches)))
+        Ok(Some((ix, batches)))
     }
 
     /// The legacy checkpoint `_batches.json`, when it is readable and
@@ -177,10 +175,10 @@ impl Committer {
     }
 
     /// Writes the checkpoint of `h`, best-effort: a failure only costs a
-    /// later committer more reads. Only the shards that gained entries since
-    /// the last checkpoint are rewritten, then the root with every shard's
-    /// hash: nothing is synced, since a reader drops a checkpoint whose
-    /// shards do not match their hashes.
+    /// later committer more reads. Only the windows above the last
+    /// checkpoint are written, the one it ended in included, then the root
+    /// with every shard's hash: nothing is synced, since a reader drops a
+    /// checkpoint whose shards do not match their hashes.
     pub(super) async fn save_batch_index(&self, h: &mut BatchHistory) {
         let Some(tx) = Tx::new(h.scanned) else {
             return;
@@ -188,20 +186,18 @@ impl Committer {
         let mut shards = h.shards.clone();
         let written: Result<()> = async {
             let (_, sha256) = self.store.read_manifest_header(tx).await?;
-            let mut by_shard: BTreeMap<String, BTreeMap<String, Tx>> = h
-                .dirty
-                .iter()
-                .map(|s| (s.clone(), BTreeMap::new()))
-                .collect();
+            let window = |tx: u64| tx >> BATCH_SHARD_BITS;
+            let mut windows: BTreeMap<u64, BTreeMap<String, Tx>> = BTreeMap::new();
             for (b, t) in &h.batches {
-                if let Some(m) = by_shard.get_mut(&layout::batch_shard(b)) {
-                    m.insert(b.clone(), *t);
+                if window(t.get()) >= window(h.saved + 1) {
+                    let w = windows.entry(window(t.get())).or_default();
+                    w.insert(b.clone(), *t);
                 }
             }
-            for (shard, batches) in by_shard {
+            for (w, batches) in windows {
                 let record = BatchShard {
                     format: BATCH_SHARD_FORMAT,
-                    shard,
+                    shard: format!("{w:020}"),
                     batches,
                 };
                 let bytes = serde_json::to_vec(&record).map_err(|e| {
@@ -237,7 +233,6 @@ impl Committer {
         match written {
             Ok(()) => {
                 h.saved = h.scanned;
-                h.dirty.clear();
                 h.shards = shards;
             }
             Err(e) => tracing::warn!(error = %e, "batch index checkpoint not written"),
