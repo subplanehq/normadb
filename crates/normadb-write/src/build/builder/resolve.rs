@@ -1151,38 +1151,32 @@ impl<'a> Planner<'a> {
             });
         }
     }
+    /// Erases every target of the batch and everything its closure
+    /// reaches, each item once, for the first target that reaches it.
     fn erasures(&mut self, immediate: &mut Vec<(TargetType, u64)>) {
         let batch = self.batch;
-        let mut seen = BTreeSet::new();
-        let mut cascades: Vec<(u64, usize)> = Vec::new();
-        for (i, e) in batch.erasures.iter().enumerate() {
-            let t = "erasures";
-            let tt = e.target.target_type;
-            if !self.snap.exists(tt, e.target.id) {
+        let targets: Vec<(TargetType, u64)> = batch
+            .erasures
+            .iter()
+            .map(|e| (e.target.target_type, e.target.id))
+            .collect();
+        for (i, &(tt, id)) in targets.iter().enumerate() {
+            if !self.snap.exists(tt, id) {
                 self.fail(
-                    t,
+                    "erasures",
                     i,
-                    format!("unknown {} {}", target_type_name(tt), e.target.id),
+                    format!("unknown {} {id}", target_type_name(tt)),
                 );
-                continue;
-            }
-            if !seen.insert((tt, e.target.id)) || self.snap.is_erased(tt, e.target.id) {
-                continue;
-            }
-            self.push_erasure(tt, e.target.id, &e.reason, e.immediate, immediate);
-            if tt == TargetType::Node {
-                cascades.push((e.target.id, i));
             }
         }
-        for (node, i) in cascades {
+        let mut seen = BTreeSet::new();
+        let closure = erasure_closure(self.snap, &targets);
+        for (i, (tt, id)) in targets.iter().copied().enumerate().chain(closure) {
             let Some(e) = batch.erasures.get(i) else {
                 continue;
             };
-            let one = BTreeSet::from([(TargetType::Node, node)]);
-            for (tt, id) in erasure_closure(self.snap, &one, false) {
-                if seen.insert((tt, id)) {
-                    self.push_erasure(tt, id, &e.reason, e.immediate, immediate);
-                }
+            if !self.snap.is_erased(tt, id) && seen.insert((tt, id)) {
+                self.push_erasure(tt, id, &e.reason, e.immediate, immediate);
             }
         }
     }

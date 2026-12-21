@@ -98,14 +98,7 @@ async fn dataset(db: &Db) -> Vec<VersionId> {
             .unwrap();
         }
     }
-    db.c.commit_erase(
-        &[(TargetType::Version, ids[9].get())],
-        "test",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", ids[9].get(), false)).await;
     ids
 }
 

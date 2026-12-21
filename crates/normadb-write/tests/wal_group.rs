@@ -571,7 +571,7 @@ async fn reviews_and_erasures_go_through_the_log_once_it_holds_entries() {
     assert_eq!(head.tx, r.tx);
     assert!(head.wal.iter().any(|w| w.tx == r.tx), "a WAL commit");
     let e =
-        d.c.commit_erase_wal(&[(TargetType::Version, vid.get())], "test", false, &alice())
+        d.c.commit_wal_batch(op(&B::new().erase("version", vid.get(), false)))
             .await
             .unwrap();
     let head = d.head().await;

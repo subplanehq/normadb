@@ -536,6 +536,81 @@ async fn upgraded_reviews_and_erase() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn every_erase_route_erases_the_mentions_inside_an_erased_version() {
+    let server = start(static_config(tokens())).await;
+    let anon = Client::new(server.addr(), None);
+    let writer = anon.as_("writer-token");
+    let alice = anon.as_("alice-token");
+    create_legal(&anon, "law", None).await;
+    let texts = ["Pay wage one.", "Pay wage two.", "Pay wage three."];
+    let uris = [TS1, TS2, TS3];
+    let mention = |r: &str| {
+        json!({"ref": format!("m{r}"), "version": {"ref": r}, "byte_start": 4, "byte_len": 4,
+               "surface": "wage", "expected_kind": "defined_term",
+               "source": source("https://example.org/m"),
+               "resolution": {"node": "/terms/wage", "confidence": 8000,
+                              "lifecycle": "proposed"}})
+    };
+    let refs = ["a", "b", "c"];
+    let mut nodes: Vec<Value> = uris.iter().map(|u| tnode(u)).collect();
+    nodes.push(json!({"uri": "/terms/wage", "kind": "defined_term", "scope": "us/ny"}));
+    let versions: Vec<Value> = refs
+        .iter()
+        .zip(uris.iter().zip(texts))
+        .map(|(r, (u, t))| version(r, u, t, "2020-01-01", "2019-12-01"))
+        .collect();
+    let mentions: Vec<Value> = refs.iter().map(|r| mention(r)).collect();
+    let out = check_outcome(
+        &writer
+            .post(
+                "/v1/db/law/mutate",
+                &json!({"nodes": nodes, "versions": versions, "mentions": mentions}),
+            )
+            .await,
+    );
+    let ids = refs.map(|r| out["assigned"]["versions"][r].as_u64().unwrap());
+    let readable = || async {
+        let page = json!({"target": "mentions", "as_of": "2024-06-01", "tx": out["tx"],
+                          "lifecycle": ["proposed"]});
+        let r = alice.post("/v1/db/law/scan", &page).await.ok(200);
+        let rows = r["mentions"].as_array().unwrap();
+        rows.iter()
+            .filter(|m| m["mention"]["surface"] == "wage")
+            .count()
+    };
+    assert_eq!(readable().await, 3);
+
+    let target = |id: u64| json!([{"type": "version", "id": id}]);
+    let plain = json!({"targets": target(ids[0]), "reason": "court order"});
+    let r = alice.post("/v1/db/law/erase", &plain).await;
+    let e = r.ok(200);
+    assert_eq!(r.tx(), e["tx"].as_u64().unwrap());
+    assert_eq!(e["idempotent_replay"], false, "{e}");
+    assert!(e["batch_id"].is_string() && e["manifest_sha256"].is_string());
+    assert_eq!(e.as_object().unwrap().len(), 4, "{e}");
+    assert_eq!(readable().await, 2, "without a key");
+
+    let keyed = json!({"targets": target(ids[1]), "reason": "court order",
+                       "idempotency_key": "erase-b"});
+    alice.post("/v1/db/law/erase", &keyed).await.ok(200);
+    assert_eq!(readable().await, 1, "with a key");
+
+    let batch = json!({"erasures": [{"target": {"type": "version", "id": ids[2]},
+                                     "reason": "court order"}]});
+    alice.post("/v1/db/law/mutate", &batch).await.ok(200);
+    assert_eq!(readable().await, 0, "in a batch");
+
+    let r = alice.post("/v1/db/law/erase", &plain).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+    let unknown = json!({"targets": target(9_999), "reason": "court order"});
+    let r = alice.post("/v1/db/law/erase", &unknown).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "not_found"));
+    let none = json!({"targets": [], "reason": "court order"});
+    let r = alice.post("/v1/db/law/erase", &none).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "invalid_request"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn draft_lifecycle_from_autosave_to_verified() {
     let server = start(static_config(tokens())).await;
     let anon = Client::new(server.addr(), None);

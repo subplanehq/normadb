@@ -85,8 +85,6 @@ pub(crate) enum ValidationMode {
     /// A rollback restores earlier states: lifecycle transitions may run
     /// backwards, so K7 and the pack invariants are skipped.
     Rollback,
-    /// An erase commit only adds erasure records.
-    Erase,
 }
 
 impl ValidationMode {
@@ -252,9 +250,7 @@ pub(crate) fn validate(i: &ValidationInput<'_>) -> Result<()> {
         v.duplicate_reviews();
     }
     v.k8();
-    if i.mode != ValidationMode::Erase {
-        v.k9();
-    }
+    v.k9();
     v.k10();
     v.k11();
     v.k12();
