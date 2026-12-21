@@ -9,10 +9,11 @@
 //! straddling segments) and a 1,000-version single key. Every
 //! input (vectors, texts, graph shapes) comes from a fixed `SplitMix64`
 //! generator seeded by `--seed`, and every database lives in an in-memory
-//! object store, so runs are reproducible and touch no disk.
+//! object store, so runs are reproducible. The read cache's block ring is
+//! in RAM unless `--ring-dir` puts it on disk (module [`ring`]).
 //!
 //! Each workload runs warmup iterations, then measured iterations, and
-//! reports `p50_ms`, `p95_ms`, `mean_ms` and a throughput. `--json-out`
+//! reports `p50_ms`, `p95_ms`, `p99_ms`, `mean_ms` and a throughput. `--json-out`
 //! writes the same results as structured JSON.
 //!
 //! The `gates` subcommand generates a seeded spec 10 §3 scale profile
@@ -31,6 +32,7 @@
 mod gates;
 mod generator;
 mod recall;
+mod ring;
 mod sor;
 mod tritemporal;
 
@@ -104,6 +106,8 @@ struct Cli {
     /// smoke runs and CI. Results are not comparable to a full run.
     #[arg(long)]
     quick: bool,
+    #[command(flatten)]
+    ring: ring::RingArgs,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -118,12 +122,13 @@ enum Command {
 
 /// What every workload receives from the command line.
 #[derive(Clone, Copy, Debug)]
-struct Ctx {
+struct Ctx<'a> {
     seed: u64,
     quick: bool,
+    ring: &'a ring::RingArgs,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     /// `full` measured iterations, or a fifth of them (at least 3) with
     /// `--quick`.
     fn iters(self, full: usize) -> usize {
@@ -442,6 +447,7 @@ struct Db {
     writer: Identity,
     reader: Identity,
     next_batch: u32,
+    _ring_dir: Option<tempfile::TempDir>,
 }
 
 impl std::fmt::Debug for Db {
@@ -455,8 +461,12 @@ impl std::fmt::Debug for Db {
 }
 
 impl Db {
-    async fn new(pack_toml: &str) -> BenchResult<Self> {
-        let store = Arc::new(DatabaseStore::new(ObjectStoreClient::in_memory("bench")?));
+    async fn new(pack_toml: &str, ring: &ring::RingArgs) -> BenchResult<Self> {
+        let (cache, ring_dir) = ring.cache()?;
+        let store = Arc::new(DatabaseStore::with_cache(
+            ObjectStoreClient::in_memory("bench")?,
+            cache,
+        ));
         let pack = DomainPack::parse(pack_toml)?;
         create_database(&store, &pack, None, "creator").await?;
         let committer = Committer::start(Arc::clone(&store), "bench-writer").await?;
@@ -476,6 +486,7 @@ impl Db {
             )?,
             reader: identity("reader", &[Permission::Read, Permission::Audit])?,
             next_batch: 1,
+            _ring_dir: ring_dir,
         })
     }
 
@@ -577,6 +588,7 @@ struct WorkloadResult {
     iterations: usize,
     p50_ms: f64,
     p95_ms: f64,
+    p99_ms: f64,
     mean_ms: f64,
     min_ms: f64,
     max_ms: f64,
@@ -644,6 +656,7 @@ fn summarize(
         iterations: v.len(),
         p50_ms: percentile(&v, 50.0),
         p95_ms: percentile(&v, 95.0),
+        p99_ms: percentile(&v, 99.0),
         mean_ms: mean,
         min_ms: v.first().copied().unwrap_or(0.0),
         max_ms: v.last().copied().unwrap_or(0.0),
@@ -654,7 +667,7 @@ fn summarize(
     }
 }
 
-fn bench_dot(ctx: Ctx) -> BenchResult<WorkloadResult> {
+fn bench_dot(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const DIM: usize = 1024;
     const POOL: usize = 1024;
@@ -705,7 +718,7 @@ fn bench_dot(ctx: Ctx) -> BenchResult<WorkloadResult> {
     ))
 }
 
-fn bench_ivf(ctx: Ctx) -> BenchResult<WorkloadResult> {
+fn bench_ivf(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const N: usize = 8_192;
     const DIM: usize = 256;
@@ -749,7 +762,7 @@ fn bench_ivf(ctx: Ctx) -> BenchResult<WorkloadResult> {
     ))
 }
 
-async fn bench_lexical(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_lexical(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const SEGMENTS: usize = 8;
     const VERSIONS_PER_SEGMENT: usize = 250;
@@ -757,7 +770,7 @@ async fn bench_lexical(ctx: Ctx) -> BenchResult<WorkloadResult> {
     const ONE_IN_N_VERSIONS_IN_SELECTIVE_SCOPE: usize = 10;
     let t0 = Instant::now();
     let mut r = Mix(seed ^ 0x1E81);
-    let mut db = Db::new(LEGAL_PACK).await?;
+    let mut db = Db::new(LEGAL_PACK, ctx.ring).await?;
     let mut selective = 0usize;
     let mut passages = 0usize;
     for s in 0..SEGMENTS {
@@ -807,6 +820,7 @@ async fn bench_lexical(ctx: Ctx) -> BenchResult<WorkloadResult> {
     let iters = ctx.iters(50);
     let mut samples = Vec::with_capacity(iters);
     let mut hits = 0usize;
+    let cache_before = db.store.cache().metrics();
     for q in queries.iter().cycle().take(iters) {
         let t = Instant::now();
         let resp = black_box(db.query(black_box(q)).await?);
@@ -822,6 +836,7 @@ async fn bench_lexical(ctx: Ctx) -> BenchResult<WorkloadResult> {
         json!(selective as f64 / (SEGMENTS * VERSIONS_PER_SEGMENT) as f64),
     );
     notes.insert("mean_items".into(), json!(hits as f64 / iters as f64));
+    ring::cache_notes(cache_before, db.store.cache().metrics(), &mut notes);
     db.heavy_sidecar_notes(&mut notes).await?;
     Ok(summarize(
         Spec {
@@ -842,7 +857,7 @@ async fn bench_lexical(ctx: Ctx) -> BenchResult<WorkloadResult> {
 
 const LEGAL_DIM: usize = 1024;
 
-async fn bench_hybrid(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_hybrid(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const SEGMENTS: usize = 8;
     const STATUTES: usize = 95;
@@ -850,7 +865,7 @@ async fn bench_hybrid(ctx: Ctx) -> BenchResult<WorkloadResult> {
     const TERMS: usize = 4;
     let t0 = Instant::now();
     let mut r = Mix(seed ^ 0x4B1D);
-    let mut db = Db::new(LEGAL_PACK).await?;
+    let mut db = Db::new(LEGAL_PACK, ctx.ring).await?;
     let mut passages = 0usize;
     let mut edges = 0usize;
     let mut vseed = 1u64;
@@ -1002,6 +1017,7 @@ async fn bench_hybrid(ctx: Ctx) -> BenchResult<WorkloadResult> {
     let iters = ctx.iters(queries.len());
     let mut samples = Vec::with_capacity(iters);
     let mut items = 0usize;
+    let cache_before = db.store.cache().metrics();
     let mut context = 0usize;
     for q in queries.iter().take(iters) {
         let t = Instant::now();
@@ -1020,6 +1036,7 @@ async fn bench_hybrid(ctx: Ctx) -> BenchResult<WorkloadResult> {
         "mean_attached_closure".into(),
         json!(context as f64 / iters as f64),
     );
+    ring::cache_notes(cache_before, db.store.cache().metrics(), &mut notes);
     db.heavy_sidecar_notes(&mut notes).await?;
     Ok(summarize(
         Spec {
@@ -1038,14 +1055,14 @@ async fn bench_hybrid(ctx: Ctx) -> BenchResult<WorkloadResult> {
     ))
 }
 
-async fn bench_supernode(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_supernode(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const SEGMENTS: usize = 8;
     const PER_SEGMENT: usize = 1_250;
     const LANDMARK: &str = "/us/scotus/landmark";
     let t0 = Instant::now();
     let mut r = Mix(seed ^ 0x5AE4);
-    let mut db = Db::new(LEGAL_PACK).await?;
+    let mut db = Db::new(LEGAL_PACK, ctx.ring).await?;
     let mut b = Batch::default();
     b.node(
         LANDMARK,
@@ -1138,6 +1155,7 @@ async fn bench_supernode(ctx: Ctx) -> BenchResult<WorkloadResult> {
     let mut samples = Vec::with_capacity(iters);
     let mut severities = Vec::new();
     let mut entries_read = 0u64;
+    let cache_before = db.store.cache().metrics();
     for _ in 0..iters {
         let t = Instant::now();
         let resp = black_box(db.query(black_box(&req)).await?);
@@ -1153,6 +1171,7 @@ async fn bench_supernode(ctx: Ctx) -> BenchResult<WorkloadResult> {
     notes.insert("negative_edges".into(), json!(negatives));
     notes.insert("treatment_severities".into(), json!(severities));
     notes.insert("graph_entries_read".into(), json!(entries_read));
+    ring::cache_notes(cache_before, db.store.cache().metrics(), &mut notes);
     db.heavy_sidecar_notes(&mut notes).await?;
     Ok(summarize(
         Spec {
@@ -1171,14 +1190,14 @@ async fn bench_supernode(ctx: Ctx) -> BenchResult<WorkloadResult> {
     ))
 }
 
-async fn bench_commit_state(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_commit_state(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const SEGMENTS: usize = 8;
     const PER_SEGMENT: usize = 250;
     const BATCH: usize = 500;
     let t0 = Instant::now();
     let mut r = Mix(seed ^ 0xC0FF);
-    let mut db = Db::new(LEGAL_PACK).await?;
+    let mut db = Db::new(LEGAL_PACK, ctx.ring).await?;
     let mut ids: Vec<u64> = Vec::with_capacity(SEGMENTS * PER_SEGMENT);
     for s in 0..SEGMENTS {
         let mut b = Batch::default();
@@ -1275,14 +1294,14 @@ fn small_segment(r: &mut Mix, first: usize, count: usize) -> Batch {
     b
 }
 
-async fn bench_commit_adopt(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_commit_adopt(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const SEGMENTS: usize = 16;
     const PER_SEGMENT: usize = 100;
     const DELTA: usize = 20;
     let t0 = Instant::now();
     let mut r = Mix(seed ^ 0xAD07);
-    let mut db = Db::new(LEGAL_PACK).await?;
+    let mut db = Db::new(LEGAL_PACK, ctx.ring).await?;
     let mut next = 0usize;
     for _ in 0..SEGMENTS {
         let b = small_segment(&mut r, next, PER_SEGMENT);
@@ -1341,7 +1360,7 @@ async fn bench_commit_adopt(ctx: Ctx) -> BenchResult<WorkloadResult> {
     ))
 }
 
-async fn bench_bulk_build(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_bulk_build(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let seed = ctx.seed;
     const DIM: usize = 256;
     const VERSIONS: usize = 1_000;
@@ -1349,7 +1368,7 @@ async fn bench_bulk_build(ctx: Ctx) -> BenchResult<WorkloadResult> {
     let t0 = Instant::now();
     let pack = LEGAL_PACK.replacen("dim = 1024", &format!("dim = {DIM}"), 1);
     let mut r = Mix(seed ^ 0xB01D);
-    let mut db = Db::new(&pack).await?;
+    let mut db = Db::new(&pack, ctx.ring).await?;
     let mut b = Batch::default();
     let mut vseed = 0u64;
     for n in 0..VERSIONS {
@@ -1436,7 +1455,7 @@ async fn bench_bulk_build(ctx: Ctx) -> BenchResult<WorkloadResult> {
     ))
 }
 
-fn wal_settings(ctx: Ctx) -> WalSettings {
+fn wal_settings(ctx: Ctx<'_>) -> WalSettings {
     if ctx.quick {
         sor::quick_wal_settings()
     } else {
@@ -1444,7 +1463,7 @@ fn wal_settings(ctx: Ctx) -> WalSettings {
     }
 }
 
-async fn bench_wal_interactive(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_wal_interactive(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let t0 = Instant::now();
     let client = ObjectStoreClient::in_memory("bench-g10")?;
     let rig = sor::WalRig::fresh(client, wal_settings(ctx)).await?;
@@ -1471,7 +1490,7 @@ async fn bench_wal_interactive(ctx: Ctx) -> BenchResult<WorkloadResult> {
     ))
 }
 
-async fn bench_wal_concurrent(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_wal_concurrent(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let t0 = Instant::now();
     let client = ObjectStoreClient::in_memory("bench-g11")?;
     let rig = sor::WalRig::fresh(client, wal_settings(ctx)).await?;
@@ -1502,7 +1521,7 @@ async fn bench_wal_concurrent(ctx: Ctx) -> BenchResult<WorkloadResult> {
     Ok(result)
 }
 
-async fn bench_sync(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_sync(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let cfg = if ctx.quick {
         sor::SyncConfig::quick(ctx.seed)
     } else {
@@ -1540,7 +1559,7 @@ async fn bench_sync(ctx: Ctx) -> BenchResult<WorkloadResult> {
     Ok(result)
 }
 
-async fn bench_density(ctx: Ctx) -> BenchResult<WorkloadResult> {
+async fn bench_density(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     let cfg = if ctx.quick {
         sor::DensityConfig::quick(ctx.seed)
     } else {
@@ -1572,7 +1591,7 @@ async fn bench_density(ctx: Ctx) -> BenchResult<WorkloadResult> {
 
 async fn run(
     name: &str,
-    ctx: Ctx,
+    ctx: Ctx<'_>,
     chain: &mut tritemporal::ChainCache,
 ) -> BenchResult<WorkloadResult> {
     match name {
@@ -1618,10 +1637,10 @@ fn fmt_throughput(v: f64) -> String {
 fn print_table(results: &[WorkloadResult]) {
     println!();
     println!(
-        "{:<24} {:>5} {:>11} {:>11} {:>11} {:>22}",
-        "workload", "iters", "p50_ms", "p95_ms", "mean_ms", "throughput"
+        "{:<24} {:>5} {:>11} {:>11} {:>11} {:>11} {:>22}",
+        "workload", "iters", "p50_ms", "p95_ms", "p99_ms", "mean_ms", "throughput"
     );
-    println!("{}", "-".repeat(89));
+    println!("{}", "-".repeat(101));
     let mut tp = String::with_capacity(32);
     for r in results {
         tp.clear();
@@ -1629,8 +1648,8 @@ fn print_table(results: &[WorkloadResult]) {
         tp.push(' ');
         tp.push_str(&r.throughput_unit);
         println!(
-            "{:<24} {:>5} {:>11.3} {:>11.3} {:>11.3} {:>22}",
-            r.name, r.iterations, r.p50_ms, r.p95_ms, r.mean_ms, tp
+            "{:<24} {:>5} {:>11.3} {:>11.3} {:>11.3} {:>11.3} {:>22}",
+            r.name, r.iterations, r.p50_ms, r.p95_ms, r.p99_ms, r.mean_ms, tp
         );
     }
     println!();
@@ -1660,12 +1679,14 @@ async fn main() -> BenchResult<()> {
     let ctx = Ctx {
         seed: cli.seed,
         quick: cli.quick,
+        ring: &cli.ring,
     };
     println!(
-        "normadb-bench {} (seed {}{}, {} {}, {} logical CPUs)",
+        "normadb-bench {} (seed {}{}, {}, {} {}, {} logical CPUs)",
         env!("CARGO_PKG_VERSION"),
         cli.seed,
         if cli.quick { ", quick" } else { "" },
+        cli.ring.label(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         logical_cpus
@@ -1676,9 +1697,10 @@ async fn main() -> BenchResult<()> {
         println!("running {name} ...");
         let r = run(name, ctx, &mut chain).await?;
         println!(
-            "  {name}: p50 {:.3} ms, p95 {:.3} ms, mean {:.3} ms, {} {} (setup {:.0} ms)",
+            "  {name}: p50 {:.3} ms, p95 {:.3} ms, p99 {:.3} ms, mean {:.3} ms, {} {} (setup {:.0} ms)",
             r.p50_ms,
             r.p95_ms,
+            r.p99_ms,
             r.mean_ms,
             fmt_throughput(r.throughput),
             r.throughput_unit,
@@ -1693,6 +1715,7 @@ async fn main() -> BenchResult<()> {
             "version": env!("CARGO_PKG_VERSION"),
             "seed": cli.seed,
             "quick": cli.quick,
+            "cache": cli.ring.label(),
             "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
             "host": {
                 "os": std::env::consts::OS,
