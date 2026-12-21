@@ -415,5 +415,9 @@ fn lexical_sidecar(s: &Shared<'_>, field: usize) -> Result<(String, Vec<u8>, Lex
         .ok_or_else(|| corrupt(format!("lexical field #{field} is not compiled")))?;
     let tokens = lexical_tokens(f, s.data, &s.texts, &s.variants)?;
     let stats = lexical_field_stats(&tokens);
-    Ok((f.name.clone(), build_lexical(s.params, &tokens)?, stats))
+    Ok((
+        f.name.clone(),
+        build_lexical(s.params, &tokens, f.format)?,
+        stats,
+    ))
 }

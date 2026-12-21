@@ -151,7 +151,7 @@ fn build_all() -> Vec<(SidecarKind, Vec<u8>)> {
     let passages: Vec<Vec<String>> = (0..2 * V)
         .map(|i| vec![format!("w{}", i % 7), "common".to_string()])
         .collect();
-    let lexical = build_lexical(prm, &passages).unwrap();
+    let lexical = build_lexical(prm, &passages, LexicalFormat::Plain).unwrap();
     let uris: Vec<(String, NodeId)> = (1..=10u32)
         .map(|n| (format!("urn:node:{n}"), NodeId::new(n).unwrap()))
         .collect();

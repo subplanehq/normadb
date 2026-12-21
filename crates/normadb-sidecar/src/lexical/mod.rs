@@ -20,14 +20,31 @@
 //!
 //! `docs` is `P`, the number of passages in the segment, and `total_len`
 //! the sum of `dlen`.
+//!
+//! **Positions** (kind version 3, fields with `positions = true`): two more
+//! sections follow `post`.
+//!
+//! | Section | Content |
+//! |---|---|
+//! | `pidx` | for every term, `offset: u64` into `pos` (strictly ascending from 0) |
+//! | `pos` | per term in dictionary order, per posting in passage order, the term's `tf` positions |
+//!
+//! A position is the token's index among the passage's kept tokens. The
+//! positions of one posting are unsigned LEB128 varints, minimal: the
+//! first position, then each gap to the previous one minus 1. A term's
+//! positions end where the next term's begin (the last term's at the end of
+//! `pos`). Kind version 2 is the same file without these two sections.
 
 mod build;
 mod cursor;
 mod dict;
 mod lazy;
+mod positions;
 mod reader;
 mod types;
 
+#[cfg(test)]
+mod positions_tests;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +53,6 @@ pub use cursor::PostingsCursor;
 pub use lazy::{LazyLexicalOpener, LazyLexicalSidecar, WalkedPostings};
 pub use reader::LexicalSidecar;
 pub use types::{
-    bm25_idf, bm25_term_score, Bm25Params, Bm25Stats, Bm25TermScorer, TermInfo, BLOCK_HEADER_LEN,
-    MAX_TERM_BYTES, POSTING_BLOCK, TERM_BLOCK,
+    bm25_idf, bm25_term_score, Bm25Params, Bm25Stats, Bm25TermScorer, LexicalFormat, TermInfo,
+    BLOCK_HEADER_LEN, MAX_TERM_BYTES, POSTING_BLOCK, TERM_BLOCK,
 };

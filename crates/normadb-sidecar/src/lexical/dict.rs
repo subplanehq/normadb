@@ -3,8 +3,8 @@ use normadb_types::{PassageOrd, Result};
 use roaring::RoaringBitmap;
 
 use crate::le::{
-    check_sorted, corrupt, element_count, expect_len_of, partition_point, rd_u32, rd_u64, to_u64,
-    u64_at, u64_to_usize, ux,
+    check_sorted, corrupt, element_count, expect_len_of, partition_point, rd_u32, rd_u64, to_u32,
+    to_u64, u64_at, u64_to_usize, ux,
 };
 
 use super::cursor::PostingsCursor;
@@ -14,6 +14,13 @@ use super::types::{TermInfo, MAX_TERM_BYTES, TERM_BLOCK};
 #[inline(never)]
 fn tdir_truncated() -> normadb_types::NormaError {
     corrupt("tdir truncated")
+}
+
+/// Phrase matching on a lexical sidecar written without positions.
+#[cold]
+#[inline(never)]
+pub(super) fn no_positions() -> normadb_types::NormaError {
+    corrupt("the lexical sidecar stores no token positions")
 }
 
 #[cold]
@@ -87,7 +94,7 @@ impl LexicalDict {
             if i % TERM_BLOCK == 0 && u64_to_usize(u64_at(&s.tidx, i / TERM_BLOCK))? != pos {
                 return Err(corrupt("tidx does not match tdir blocks"));
             }
-            let e = s.entry(pos)?;
+            let e = s.entry(pos, 0)?;
             if (i % TERM_BLOCK == 0 && e.shared != 0) || e.shared > prev.len() {
                 return Err(corrupt("bad front coding in tdir"));
             }
@@ -110,10 +117,11 @@ impl LexicalDict {
         Ok(s)
     }
 
-    /// The dictionary entry at byte `pos` of `tdir`. Every read is checked,
-    /// so an offset from a damaged index cannot panic or overflow.
+    /// The dictionary entry at byte `pos` of `tdir`, the term numbered
+    /// `ordinal` in dictionary order. Every read is checked, so an offset
+    /// from a damaged index cannot panic or overflow.
     #[inline]
-    pub(super) fn entry(&self, pos: usize) -> Result<DirEntry<'_>> {
+    pub(super) fn entry(&self, pos: usize, ordinal: u32) -> Result<DirEntry<'_>> {
         let b: &[u8] = &self.tdir;
         let Some(&[shared, len]) = b.get(pos..).and_then(<[u8]>::first_chunk::<2>) else {
             return Err(tdir_truncated());
@@ -134,6 +142,7 @@ impl LexicalDict {
                 df: rd_u32(fixed, 0),
                 post_off: rd_u64(fixed, 4),
                 post_len: rd_u32(fixed, 12),
+                ordinal,
             },
             next: end + 16,
         })
@@ -147,7 +156,7 @@ impl LexicalDict {
         let mut err = None;
         let n = partition_point(blocks, |b| {
             let pos = usize::try_from(u64_at(&self.tidx, b)).unwrap_or(usize::MAX);
-            match self.entry(pos) {
+            match self.entry(pos, 0) {
                 Ok(e) => e.suffix <= term,
                 Err(e) => {
                     err = Some(e);
@@ -165,8 +174,8 @@ impl LexicalDict {
         let mut pos = u64_to_usize(u64_at(&self.tidx, block))?;
         let count = (ux(self.terms) - block * TERM_BLOCK).min(TERM_BLOCK);
         let mut cur: Vec<u8> = Vec::with_capacity(MAX_TERM_BYTES);
-        for _ in 0..count {
-            let e = self.entry(pos)?;
+        for k in 0..count {
+            let e = self.entry(pos, to_u32(block * TERM_BLOCK + k, "term ordinal")?)?;
             if e.shared > cur.len() {
                 return Err(corrupt("bad front coding in tdir"));
             }

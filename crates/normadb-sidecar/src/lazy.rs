@@ -22,14 +22,14 @@ use crate::container::{NrmxLayout, NrmxReader, SidecarKind};
 use crate::le::{corrupt, invalid, to_u64, u64_to_usize};
 
 /// The sections a lazy reader of `kind` leaves in the file and range-reads
-/// per operation: vector `codes`, graph `ents` and lexical `post`. Every
-/// other section is held resident.
+/// per operation: vector `codes`, graph `ents`, and lexical `post` and
+/// `pos`. Every other section is held resident.
 #[must_use]
 pub const fn remote_sections(kind: SidecarKind) -> &'static [&'static str] {
     match kind {
         SidecarKind::Vector => &["codes"],
         SidecarKind::Graph => &["ents"],
-        SidecarKind::Lexical => &["post"],
+        SidecarKind::Lexical => &["post", "pos"],
         _ => &[],
     }
 }
