@@ -208,7 +208,7 @@ async fn background_maintenance_rebuilds_stale_lexical_sidecars() {
     }
     let (old, _) = store.read_head(None).await.unwrap();
     let client = store.client().clone();
-    let mut modified = old.clone();
+    let mut modified = (*old).clone();
     let mut changed = 0usize;
     for seg in &mut modified.segments {
         for f in &mut seg.index {

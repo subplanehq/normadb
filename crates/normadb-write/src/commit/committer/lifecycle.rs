@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::build::{IdRange, IdReservation};
-use normadb_store::{CommitSummary, DatabaseStore, Manifest, WriterInfo};
+use normadb_store::{CommitSummary, DatabaseStore, Head, Manifest, WriterInfo};
 use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, Sha256, TimestampUs, Tx};
 
 use crate::commit::changelog::{encode_change_log, put_change_log, write_view, ChangeLog};
@@ -65,7 +65,7 @@ impl Committer {
         for _ in 0..16 {
             let (head, sha) = store.read_head(None).await?;
             let epoch = head.writer.epoch + 1;
-            let mut m = head.clone();
+            let mut m = (*head).clone();
             m.tx = head
                 .tx
                 .checked_next()
@@ -266,7 +266,7 @@ impl Committer {
     }
 
     /// Reloads the head and enforces fencing (spec 03 §7 step 1, §12).
-    pub(crate) async fn load_head(&self, st: &mut State) -> Result<(Manifest, Sha256)> {
+    pub(crate) async fn load_head(&self, st: &mut State) -> Result<Head> {
         if self.is_fenced() {
             return Err(self.fenced_out());
         }

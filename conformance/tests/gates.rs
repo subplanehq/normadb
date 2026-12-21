@@ -444,7 +444,7 @@ async fn g7_manifest_stays_small_across_history() {
             let (head, _) = db.head().await.unwrap();
             sizes.push((
                 head.segments.len(),
-                serde_json::to_vec(&head).unwrap().len(),
+                serde_json::to_vec(&*head).unwrap().len(),
             ));
         }
     }
@@ -453,7 +453,7 @@ async fn g7_manifest_stays_small_across_history() {
     let discovery = t0.elapsed();
     let legal = build(GoldenKind::Legal).await.unwrap();
     let (lh, _) = legal.head().await.unwrap();
-    let legal_size = serde_json::to_vec(&lh).unwrap().len();
+    let legal_size = serde_json::to_vec(&*lh).unwrap().len();
     let (segs, last) = *sizes.last().unwrap();
     println!(
         "G7: manifest JSON bytes by live segments {sizes:?}; at {segs} segments {last} bytes = {:.1}% of 4 MiB; head discovery {discovery:?} (in-memory store); golden legal head {legal_size} bytes ({} segments)",

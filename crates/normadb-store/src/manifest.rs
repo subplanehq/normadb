@@ -622,6 +622,14 @@ impl Manifest {
     pub fn validate_successor(&self, prev: &Self, prev_sha256: Sha256) -> Result<()> {
         self.validate_self()?;
         prev.validate_self()?;
+        self.validate_link(prev, prev_sha256)
+    }
+
+    /// The successor rules of [`Manifest::validate_successor`] alone, for
+    /// two manifests already individually valid (both read through
+    /// [`DatabaseStore::read_manifest_arc`](crate::DatabaseStore::read_manifest_arc)
+    /// or prepared by [`PreparedManifest::new`](crate::PreparedManifest::new)).
+    pub(crate) fn validate_link(&self, prev: &Self, prev_sha256: Sha256) -> Result<()> {
         let mut errs = Vec::new();
         if self.db_id != prev.db_id {
             errs.push(format!(

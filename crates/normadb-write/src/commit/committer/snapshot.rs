@@ -122,7 +122,7 @@ impl Committer {
     ///
     /// `not_committer` when fenced out, and store errors reading the head,
     /// the pack or segments.
-    pub async fn head_and_snapshot(&self) -> Result<(Manifest, Sha256, Arc<CompactSnapshot>)> {
+    pub async fn head_and_snapshot(&self) -> Result<(Arc<Manifest>, Sha256, Arc<CompactSnapshot>)> {
         let mut st = self.state.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
         let snap = self.head_snapshot(&mut st, &head, sha).await?;

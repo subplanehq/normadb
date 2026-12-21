@@ -280,7 +280,7 @@ impl Db {
     }
 
     pub async fn head(&self) -> Manifest {
-        self.store.read_head(None).await.unwrap().0
+        (*self.store.read_head(None).await.unwrap().0).clone()
     }
 
     /// The full state at the head.

@@ -1,9 +1,10 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use normadb_maint::{LeaseGuard, LeaseManager};
-use normadb_store::{is_write_refused, Manifest};
-use normadb_types::{ErrorCode, Sha256, TimestampUs, Tx};
+use normadb_store::{is_write_refused, Head};
+use normadb_types::{ErrorCode, TimestampUs, Tx};
 use normadb_write::build::{CompactSnapshot, SnapshotView};
 use normadb_write::commit::{Committer, GroupCommitter, GroupConfig, OverlayBase, WalFlushHook};
 
@@ -215,11 +216,12 @@ impl DbHandle {
     /// # Errors
     ///
     /// `unavailable` when the database has no commit yet; store errors.
-    pub async fn head(&self) -> ApiResult<(Manifest, Sha256)> {
-        if self.store.find_head_tx(None).await?.is_none() {
-            return Err(self.no_commit_yet());
-        }
-        let (m, sha) = self.store.read_head(None).await.map_err(ApiError::from)?;
+    pub async fn head(&self) -> ApiResult<Head> {
+        let (m, sha) = self
+            .store
+            .latest_head(Instant::now())
+            .await?
+            .ok_or_else(|| self.no_commit_yet())?;
         self.observe_tx(m.tx);
         Ok((m, sha))
     }
@@ -357,7 +359,7 @@ impl DbHandle {
             }
         }
         let (head, sha) = self.head().await?;
-        let base = self.engine.head_overlay_base(&Arc::new(head), sha).await?;
+        let base = self.engine.head_overlay_base(&head, sha).await?;
         Ok(HeadState::Engine(base))
     }
 }

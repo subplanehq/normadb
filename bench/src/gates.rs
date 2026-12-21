@@ -630,7 +630,7 @@ impl Database {
         Ok(Box::pin(self.committer.stage_build_and_commit(staged, &self.writer)).await?)
     }
 
-    async fn head(&self) -> BenchResult<(Manifest, Sha256)> {
+    async fn head(&self) -> BenchResult<(std::sync::Arc<Manifest>, Sha256)> {
         Ok(self.store.read_head(None).await?)
     }
 

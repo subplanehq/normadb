@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::ClosureProfileDef;
-use normadb_store::{is_missing_object, DatabaseStore, Manifest};
+use normadb_store::{is_missing_object, DatabaseStore, Head, Manifest};
 use normadb_types::jcs::jcs_sha256;
 use normadb_types::{
     BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
@@ -132,6 +132,9 @@ pub struct QueryEngine {
     /// Serve overlays from a post-batch snapshot (`Mode::Reconstructed`)
     /// instead of the index (tests comparing both).
     reconstructed_overlays: bool,
+    /// How long before a request a head confirmed by a listing or a local
+    /// commit still serves it as the latest (zero: every latest read lists).
+    max_staleness: Duration,
 }
 
 impl std::fmt::Debug for QueryEngine {
@@ -140,6 +143,7 @@ impl std::fmt::Debug for QueryEngine {
             .field("commits", &self.commits.lock().entries.len())
             .field("max_cached_commits", &self.max_cached_commits)
             .field("today", &self.today)
+            .field("max_staleness", &self.max_staleness)
             .finish_non_exhaustive()
     }
 }
@@ -166,7 +170,18 @@ impl QueryEngine {
             today: None,
             overlay_base: Mutex::new(None),
             reconstructed_overlays: false,
+            max_staleness: Duration::ZERO,
         }
+    }
+
+    /// Lets a read without `tx` serve the newest head this engine's store
+    /// confirmed (by a listing or by committing it) up to `max` before the
+    /// request, without listing the manifest log again. Zero, the default,
+    /// lists on every such read; every response names the `tx` it served.
+    #[must_use]
+    pub fn with_max_staleness(mut self, max: Duration) -> Self {
+        self.max_staleness = max;
+        self
     }
 
     /// Serves overlay reads from a full post-batch snapshot
@@ -424,20 +439,23 @@ impl QueryEngine {
         }
     }
 
-    /// The head manifest, checked against its predecessor when that is
-    /// still retained.
-    async fn read_head(&self) -> Result<(Manifest, Sha256)> {
-        match self.store.read_head(None).await {
-            Ok(h) => Ok(h),
-            Err(e) if is_missing_object(&e) => {
-                let tx = self.store.find_head_tx(None).await?.ok_or_else(|| {
-                    NormaError::new(ErrorCode::NotFound, "the manifest log is empty")
-                })?;
-                let (m, h) = self.store.read_manifest_arc(tx).await?;
-                Ok(((*m).clone(), h))
+    /// The head a read of `params` resolves against: the known head when
+    /// the request names a commit at or below it (no discovery), else the
+    /// store's latest head, confirmed no earlier than `max_staleness`
+    /// before this request (one listing shared by concurrent reads, or
+    /// none within that window).
+    async fn head(&self, params: &ReadParams) -> Result<Head> {
+        let started = Instant::now();
+        if let (Some(tx), Some(known)) = (params.tx, self.store.known_head()) {
+            if tx <= known.0.tx {
+                return Ok(known);
             }
-            Err(e) => Err(e),
         }
+        let fresh_since = started.checked_sub(self.max_staleness).unwrap_or(started);
+        self.store
+            .latest_head(fresh_since)
+            .await?
+            .ok_or_else(|| NormaError::new(ErrorCode::NotFound, "the manifest log is empty"))
     }
 
     async fn resolve_tx(&self, params: &ReadParams, head: &Manifest) -> Result<Tx> {
@@ -495,8 +513,7 @@ impl QueryEngine {
         audit_replay: bool,
     ) -> Result<Opened> {
         require(identity, Permission::Read)?;
-        let (head, head_sha) = self.read_head().await?;
-        let head = Arc::new(head);
+        let (head, head_sha) = self.head(params).await?;
         let tx = self.resolve_tx(params, &head).await?;
         let (commit, mut mode, mut level) = if tx == head.tx {
             (

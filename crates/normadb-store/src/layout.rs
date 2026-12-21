@@ -93,6 +93,14 @@ pub fn parse_tx_digits(s: &str) -> Option<Tx> {
     s.parse::<u64>().ok().and_then(Tx::new)
 }
 
+/// The manifest key just below `manifests/<tx:020>.json`: listing the
+/// keys after it lists the manifest log from `tx` on.
+#[must_use]
+#[inline]
+pub fn manifest_key_before(tx: Tx) -> String {
+    format!("{MANIFESTS}/{:020}.json", tx.get().saturating_sub(1))
+}
+
 /// `manifests/<tx:020>.json`.
 #[must_use]
 #[inline]
