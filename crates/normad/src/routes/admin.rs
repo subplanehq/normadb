@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use normadb_maint::{
     apply_pack_change, compact_all, compact_segments, create_pin, delete_pin, execute_compaction,
     list_pins, repair_patches, select_compaction_plan, verify, PatchRepair, VerifyCheck,
@@ -27,11 +27,10 @@ use super::dto::{
     CompactRequest, CreateDatabaseRequest, CreatePinRequest, Empty, PackBody, VerifyBody,
 };
 use super::{mime, pack_json, query_params, sha_hex, Reply, St, StrictJson};
-use crate::auth::may_use_database;
 use crate::config::{redact_url, validate_db_name, DatabaseConfig, Role};
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{
-    authorize, check_role, holds_any, lacks_permission, not_granted, DbCtx, Need,
+    authorize, check_role, holds_any, lacks_permission, AuthHeaders, DbCtx, Need,
 };
 use crate::state::{open_store_blocking, AppState, DbHandle, RootProbe, Unmount};
 
@@ -55,7 +54,7 @@ pub(super) async fn readyz(State(st): St) -> ApiResult<Reply> {
 }
 
 pub(super) async fn create_db(State(st): St, body: StrictJson) -> ApiResult<Reply> {
-    let identity = st.verifier.verify_headers(body.headers())?;
+    let identity = &body.headers().identity;
     let req: CreateDatabaseRequest = body.parse()?;
     validate_db_name(&req.name).map_err(ApiError::invalid)?;
     if !identity
@@ -174,9 +173,9 @@ pub(super) fn commit_running(db: &str) -> ApiError {
 pub(super) async fn list_dbs(
     State(st): St,
     RawQuery(raw): RawQuery,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let identity = st.verifier.verify_headers(&headers)?;
+    let identity = &headers.identity;
     let mut prefix = "";
     let mut cursor: Option<&str> = None;
     let mut limit = LIST_DEFAULT_LIMIT;
@@ -267,19 +266,15 @@ pub(super) async fn list_dbs(
 pub(super) async fn get_db(
     State(st): St,
     Path(db): Path<String>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let identity = st.verifier.verify_headers(&headers)?;
-    if !may_use_database(&identity, &db) {
-        return Err(not_granted(&identity, &db));
-    }
     let handle = st
         .open_database(&db)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("unknown database {db:?}")))?;
     let wanted = [Permission::Read, Permission::Admin];
-    if !holds_any(&identity.permissions_for(&db), &wanted) {
-        return Err(lacks_permission(&identity, &wanted).with_tx(handle.last_tx()));
+    if !holds_any(&headers.identity.permissions_for(&db), &wanted) {
+        return Err(lacks_permission(&headers.identity, &wanted).with_tx(handle.last_tx()));
     }
     let (m, sha) = handle
         .head()
@@ -296,10 +291,10 @@ pub(super) async fn get_db(
     )
 }
 
-/// Authenticates a `mount`/`unmount` caller: the `admin` permission and a
-/// grant on `db`, as for `POST /v1/databases`; then checks the name.
-fn mount_identity(st: &AppState, headers: &HeaderMap, db: &str) -> ApiResult<Identity> {
-    let identity = st.verifier.verify_headers(headers)?;
+/// The caller of `mount`/`unmount`, once it holds `admin` on `db`, as for
+/// `POST /v1/databases`, and the name is valid.
+fn mount_identity<'a>(headers: &'a AuthHeaders, db: &str) -> ApiResult<&'a Identity> {
+    let identity = &headers.identity;
     if !identity.permissions_for(db).contains(&Permission::Admin) {
         return Err(ApiError::forbidden(format!(
             "{} may not mount or unmount database {db:?}",
@@ -341,7 +336,7 @@ pub(super) async fn mount_db(
     Path(db): Path<String>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let identity = mount_identity(&st, body.headers(), &db)?;
+    let identity = mount_identity(body.headers(), &db)?;
     let config: DatabaseConfig = body.parse()?;
     let _guard = st.create_lock.lock().await;
     if let Some(storage) = st.storage_of(&db) {
@@ -395,7 +390,7 @@ pub(super) async fn unmount_db(
     Path(db): Path<String>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let identity = mount_identity(&st, body.headers(), &db)?;
+    let identity = mount_identity(body.headers(), &db)?;
     body.parse_opt::<Empty>()?;
     let _guard = st.create_lock.lock().await;
     let open = st.database(&db);
@@ -429,7 +424,7 @@ pub(super) async fn unmount_db(
     )
 }
 
-pub(super) async fn admin_ctx(st: &AppState, headers: &HeaderMap, db: &str) -> ApiResult<DbCtx> {
+pub(super) async fn admin_ctx(st: &AppState, headers: &AuthHeaders, db: &str) -> ApiResult<DbCtx> {
     authorize(st, headers, db, &[Permission::Admin], Need::Committer).await
 }
 
@@ -457,7 +452,7 @@ pub(super) async fn create_pin_h(
 pub(super) async fn list_pins_h(
     State(st): St,
     Path(db): Path<String>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, &headers, &db).await?;
     let pins = list_pins(&ctx.db.store).await.map_err(|e| ctx.err(e))?;
@@ -471,7 +466,7 @@ pub(super) async fn list_pins_h(
 pub(super) async fn delete_pin_h(
     State(st): St,
     Path((db, id)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, &headers, &db).await?;
     delete_pin(&ctx.db.store, &id)

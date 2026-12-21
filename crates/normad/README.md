@@ -40,6 +40,14 @@ maintenance (periodic and dirty-database runs, soft-threshold flushes, a
 stopped committer's last flush) runs at most `maintenance_concurrency` at a
 time across the process.
 
+Request bodies share one memory budget of twice `max_body_bytes` (default
+256 MiB). The token, and the grant on the database the path names, are
+checked before any of a body is read. A request then reserves its
+`Content-Length` (`max_body_bytes` when it sends none) until its handler
+ends. One that does not fit is refused at once with a retryable
+`unavailable` (503, `Retry-After`); requests without a body, the health
+probes and `/metrics` among them, reserve nothing.
+
 ## Read cache
 
 Each database reads through a verified block cache (256 KiB blocks), shared
@@ -111,6 +119,7 @@ keeping it resident or reopening it.
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,
+`body_budget.rs` (request bodies: who is read, and how much at once),
 `multitenant.rs`, `delete_race.rs`, `delete_fence.rs` (database deletion
 under the write fence), `density.rs`, `editorial.rs`, `sync_http.rs` and
 `schemas.rs` (responses against `schemas/`). The SDK live E2E tests start

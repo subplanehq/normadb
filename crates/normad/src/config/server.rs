@@ -192,7 +192,8 @@ pub struct ServerConfig {
     /// The token verifier.
     #[serde(default)]
     pub auth: AuthConfig,
-    /// Largest accepted request body, in bytes (default 256 MiB).
+    /// Largest accepted request body, in bytes (default 256 MiB). The bodies
+    /// the process holds at once take at most twice as much.
     #[serde(default = "default_max_body")]
     pub max_body_bytes: usize,
     /// The writer ID recorded in manifests by this process's committer.

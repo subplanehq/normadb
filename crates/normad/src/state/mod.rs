@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 use normadb_store::{
     layout, DatabaseStore, ManifestCache, ObjectStoreClient, TwoTierCache, WritePermits,
 };
-use normadb_types::NormaError;
+use normadb_types::{ErrorCode, NormaError};
 use parking_lot::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::Verifier;
 use crate::config::{validate_db_name, Role, ServerConfig};
@@ -59,6 +60,12 @@ pub const REAPER_MAX_INTERVAL: Duration = Duration::from_secs(15);
 /// Most names the `db_root` negative cache remembers.
 pub const NEGATIVE_CACHE_CAPACITY: usize = 4096;
 
+/// How many request bodies of `max_body_bytes` the process holds at once.
+const BODY_BUDGET_BODIES: usize = 2;
+
+/// Bytes per permit of the body budget.
+const BODY_BUDGET_UNIT: usize = 1024;
+
 /// Whether `url` names an in-memory store, whose data lives only in its
 /// opened client.
 fn is_memory_url(url: &str) -> bool {
@@ -85,7 +92,8 @@ pub struct AppState {
     pub(crate) create_lock: tokio::sync::Mutex<()>,
     db_root: Option<DbRoot>,
     dirty: Arc<DirtyQueue>,
-    maintenance: Arc<tokio::sync::Semaphore>,
+    maintenance: Arc<Semaphore>,
+    bodies: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -119,8 +127,13 @@ impl AppState {
             Arc::new(Metrics::new().with_db_label_mode(config.effective_metrics_db_label_mode()));
         let db_root = config.db_root.clone().map(DbRoot::new);
         let permits = Arc::new(WritePermits::new(config.fence_timing()));
-        let maintenance = Arc::new(tokio::sync::Semaphore::new(
-            config.effective_maintenance_concurrency(),
+        let maintenance = Arc::new(Semaphore::new(config.effective_maintenance_concurrency()));
+        let bodies = Arc::new(Semaphore::new(
+            config
+                .max_body_bytes
+                .div_ceil(BODY_BUDGET_UNIT)
+                .saturating_mul(BODY_BUDGET_BODIES)
+                .min(Semaphore::MAX_PERMITS),
         ));
         Self {
             roles: config.role_set(),
@@ -136,7 +149,32 @@ impl AppState {
             db_root,
             dirty: Arc::new(DirtyQueue::default()),
             maintenance,
+            bodies,
         }
+    }
+
+    /// Reserves the memory of a request body of up to `size` bytes (unknown:
+    /// `max_body_bytes`, which also caps it) from the budget every request
+    /// shares, twice `max_body_bytes`, until the reservation is dropped. It
+    /// never waits: one large upload would hold up every request behind it.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` when the budget is used up.
+    pub fn reserve_body(&self, size: Option<u64>) -> ApiResult<OwnedSemaphorePermit> {
+        let max = self.config.max_body_bytes;
+        let bytes = size
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(max, |n| n.min(max));
+        let units = u32::try_from(bytes.div_ceil(BODY_BUDGET_UNIT)).unwrap_or(u32::MAX);
+        Arc::clone(&self.bodies)
+            .try_acquire_many_owned(units)
+            .map_err(|_| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    "the server holds as many request bodies as its memory budget allows",
+                )
+            })
     }
 
     /// The queue of databases background maintenance should visit.
@@ -148,7 +186,7 @@ impl AppState {
     /// The process's background maintenance permits
     /// (`maintenance_concurrency`): every background run holds one.
     #[must_use]
-    pub fn maintenance_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+    pub fn maintenance_permits(&self) -> &Arc<Semaphore> {
         &self.maintenance
     }
 

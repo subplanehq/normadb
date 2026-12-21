@@ -33,7 +33,7 @@ pub(super) async fn delete_db(
     Path(db): Path<String>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let identity = st.verifier.verify_headers(body.headers())?;
+    let identity = &body.headers().identity;
     let held = identity.permissions_for(&db);
     if !held.contains(&Permission::Admin) || !held.contains(&Permission::Erase) {
         return Err(ApiError::forbidden(format!(

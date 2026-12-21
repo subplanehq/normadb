@@ -21,8 +21,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{FromRequest, Request, State};
+use axum::body::{Bytes, HttpBody};
+use axum::extract::{FromRequest, FromRequestParts, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -30,9 +30,10 @@ use axum::Router;
 use normadb_types::{jcs, ErrorCode, Identity, Permission, Sha256, Tx};
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::error::{ApiError, ApiResult};
-use crate::extract::parse_json;
+use crate::extract::{parse_json, AuthHeaders};
 use crate::middleware::TX_HEADER;
 use crate::state::AppState;
 
@@ -199,20 +200,23 @@ fn pack_json(p: &normadb_store::PackRef) -> Value {
     json!({"id": p.id, "version": p.version, "sha256": sha_hex(&p.sha256)})
 }
 
-/// A request body kept raw until the handler has authorized the caller, then
-/// parsed as strict JSON (unknown fields are `invalid_request`, spec 08 §1).
-/// Deferring the parse keeps the error order of spec 08 §3: authentication
-/// and grants are checked before the body.
+/// A request body, read only for an authenticated caller ([`AuthHeaders`])
+/// and only within the process's body budget
+/// ([`AppState::reserve_body`]), which it holds until dropped. It is kept
+/// raw until the handler has authorized the caller, then parsed as strict
+/// JSON (unknown fields are `invalid_request`, spec 08 §1), so
+/// authentication and grants are checked before the body (spec 08 §3).
 #[derive(Debug)]
 pub struct StrictJson {
-    headers: HeaderMap,
+    headers: AuthHeaders,
     body: Bytes,
+    _reserved: OwnedSemaphorePermit,
 }
 
 impl StrictJson {
-    /// The request headers.
+    /// The request headers and the verified identity.
     #[must_use]
-    pub fn headers(&self) -> &HeaderMap {
+    pub fn headers(&self) -> &AuthHeaders {
         &self.headers
     }
 
@@ -242,16 +246,25 @@ impl StrictJson {
     }
 }
 
-impl<S: Send + Sync> FromRequest<S> for StrictJson {
+impl FromRequest<Arc<AppState>> for StrictJson {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Response> {
         let (mut parts, body) = req.into_parts();
-        let headers = std::mem::take(&mut parts.headers);
+        let headers = AuthHeaders::from_request_parts(&mut parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let reserved = state
+            .reserve_body(body.size_hint().upper())
+            .map_err(IntoResponse::into_response)?;
         let body = Bytes::from_request(Request::from_parts(parts, body), state)
             .await
             .map_err(IntoResponse::into_response)?;
-        Ok(Self { headers, body })
+        Ok(Self {
+            headers,
+            body,
+            _reserved: reserved,
+        })
     }
 }
 
