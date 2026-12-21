@@ -676,8 +676,9 @@ impl View {
 
     /// The node a URI names (canonical or alias), before redirects: the
     /// first segment that holds it for a node that is not erased, or the
-    /// erased node whose `urn:normadb:erased:<id>` it is. The one page each paged segment may
-    /// hold it on is read, every segment at once.
+    /// erased node whose `urn:normadb:erased:<id>` it is. Every segment is
+    /// searched at once, a paged one reading only the blocks its search
+    /// touches.
     pub(crate) async fn resolve_uri(&self, uri: &str) -> Result<Option<NodeId>> {
         let erased = self.commit.removals().await?.nodes();
         let tombstone = || {
@@ -693,44 +694,40 @@ impl View {
                 .or_else(tombstone));
         }
         let (commit, limit) = (&self.commit, &self.fetch_limit);
-        let mut reads = Vec::new();
+        let mut reads = Vec::with_capacity(commit.segments.len());
         for (si, s) in commit.segments.iter().enumerate() {
-            let plan = s.uri.lookup_pages(uri);
-            if !plan.is_empty() {
-                reads.push(async move {
-                    let pages = commit.uri_pages(si, &plan, limit).await?;
-                    Ok::<_, NormaError>((si, pages))
-                });
-            }
+            reads.push(commit.search(si, "uri", limit, move |k, g| s.uri.lookup(uri, k, g)));
         }
-        let pages: Vec<(usize, PageSet)> = futures::stream::iter(reads)
+        let found: Vec<Option<NodeId>> = futures::stream::iter(reads)
             .buffered(URI_LOOKUP_CONCURRENCY)
             .try_collect()
             .await?;
-        for (si, pages) in &pages {
-            let s = commit
-                .segments
-                .get(*si)
-                .ok_or_else(|| NormaError::corrupt("segment index out of range"))?;
-            if let Some(n) = s.uri.lookup(uri, pages)? {
-                if erased.get(&n) == Some(&true) {
-                    continue;
-                }
-                return Ok(Some(n));
-            }
+        if let Some(n) = found
+            .into_iter()
+            .flatten()
+            .find(|n| erased.get(n) != Some(&true))
+        {
+            return Ok(Some(n));
         }
         Ok(tombstone())
     }
 
     /// How many URI sidecar pages, summed over the segments, may hold a
     /// URI starting with `prefix`: what expanding it would read. Reads only
-    /// the resident page fences.
-    pub(crate) fn uri_prefix_pages(&self, prefix: &str) -> usize {
-        self.commit
-            .segments
-            .iter()
-            .map(|s| s.uri.prefix_pages(prefix).len())
-            .sum()
+    /// the blocks that bound the prefix's run of URIs.
+    pub(crate) async fn uri_prefix_pages(&self, prefix: &str) -> Result<usize> {
+        let (commit, limit) = (&self.commit, &self.fetch_limit);
+        let mut reads = Vec::with_capacity(commit.segments.len());
+        for (si, s) in commit.segments.iter().enumerate() {
+            reads.push(commit.search(si, "uri", limit, move |k, g| {
+                s.uri.prefix_page_count(prefix, k, g)
+            }));
+        }
+        let pages: Vec<usize> = futures::stream::iter(reads)
+            .buffered(URI_LOOKUP_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(pages.into_iter().sum())
     }
 
     /// Whether a node of `survivor`'s redirect class (`survivor` and every
@@ -776,15 +773,11 @@ impl View {
                 .collect()]
         } else {
             let (commit, limit) = (&self.commit, &self.fetch_limit);
-            let mut reads = Vec::new();
+            let mut reads = Vec::with_capacity(commit.segments.len());
             for (si, s) in commit.segments.iter().enumerate() {
-                let plan = s.uri.prefix_pages(prefix);
-                if !plan.is_empty() {
-                    reads.push(async move {
-                        let pages = commit.uri_pages(si, &plan, limit).await?;
-                        s.uri.prefix_nodes(prefix, &pages)
-                    });
-                }
+                reads.push(commit.search(si, "uri", limit, move |k, g| {
+                    s.uri.prefix_nodes(prefix, k, g)
+                }));
             }
             futures::stream::iter(reads)
                 .buffered(URI_LOOKUP_CONCURRENCY)
@@ -951,12 +944,16 @@ impl View {
             if here.is_empty() {
                 continue;
             }
-            let plan = s.rows.canonical_edge_pages(here.iter().copied());
-            let pages = self.commit.eck_pages(i, &plan, &self.fetch_limit).await?;
+            let at = self
+                .commit
+                .search(i, "rows", &self.fetch_limit, |k, g| {
+                    s.rows.find_canonical_edge_rows(&here, k, g)
+                })
+                .await?;
             let mut held = Vec::with_capacity(here.len());
             let mut positions = Vec::with_capacity(here.len());
-            for eid in here {
-                if let Some(row) = s.rows.find_canonical_edge_row(eid, &pages)? {
+            for (eid, row) in here.into_iter().zip(at) {
+                if let Some(row) = row {
                     held.push(eid);
                     positions.push(u64::from(row));
                 }

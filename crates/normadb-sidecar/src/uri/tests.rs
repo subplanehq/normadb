@@ -1,4 +1,6 @@
 use super::*;
+use crate::lazy::FetchedRanges;
+use crate::paged::Search;
 use normadb_arith::hash::sha256;
 
 fn sample() -> Vec<(String, NodeId)> {
@@ -132,23 +134,15 @@ fn many_uris() -> Vec<(String, NodeId)> {
         .collect()
 }
 
-fn paged(f: &[u8], chunk: u64) -> LazyUriSidecar {
-    use crate::lazy::testing::{paged_lazy_sections, stream_open};
-    stream_open(
-        f,
-        LazyUriSidecar::opener(&paged_lazy_sections(f)).unwrap(),
-        chunk,
-    )
-    .unwrap()
+fn paged(f: &[u8]) -> LazyUriSidecar {
+    LazyUriSidecar::from_sections(&crate::lazy::testing::paged_lazy_sections(f)).unwrap()
 }
 
-fn paged_lookup(u: &LazyUriSidecar, f: &[u8], uri: &str) -> Option<NodeId> {
-    let plan = u.lookup_pages(uri);
-    assert!(plan.len() <= 1);
-    let fetched = crate::lazy::testing::fetch(f, u.fetch_ranges(&plan).unwrap());
-    let pages = u.load_pages(&plan, &fetched).unwrap();
-    u.lookup(uri, &pages).unwrap()
+fn paged_lookup(u: &LazyUriSidecar, f: &[u8], uri: &str, granule: u64) -> (Option<NodeId>, usize) {
+    crate::lazy::testing::drive(f, |k| u.lookup(uri, k, granule)).unwrap()
 }
+
+const GRANULES: [u64; 4] = [1, 97, 4096, 262_144];
 
 #[test]
 fn paged_uri_lookups_match_the_whole_file() {
@@ -162,8 +156,8 @@ fn paged_uri_lookups_match_the_whole_file() {
     let per_page = URI_BLOCK * URI_PAGE_BLOCKS;
     let mut probes: Vec<String> = Vec::new();
     for (i, u) in sorted.iter().enumerate() {
-        probes.push(u.clone());
-        if i % per_page == 0 || i % per_page == per_page - 1 || i % 97 == 0 {
+        if i % 7 == 0 || i % URI_BLOCK == 0 || i % per_page == per_page - 1 {
+            probes.push(u.clone());
             probes.push(format!("{u}~"));
             probes.push(format!("{u}\u{0}"));
             let mut short = u.clone();
@@ -183,36 +177,81 @@ fn paged_uri_lookups_match_the_whole_file() {
         ]
         .map(String::from),
     );
-    for chunk in [1, 50_000, u64::MAX] {
-        let u = paged(&f, chunk);
-        assert!(u.is_paged());
-        assert_eq!(u.page_count(), sorted.len().div_ceil(per_page));
+    let u = paged(&f);
+    assert!(u.is_paged());
+    let ustr = NrmxReader::open(f.clone())
+        .unwrap()
+        .section("ustr")
+        .unwrap()
+        .len() as u64;
+    assert!(
+        u.resident_bytes() * 20 < ustr,
+        "{} vs {ustr}",
+        u.resident_bytes()
+    );
+    for granule in GRANULES {
         for p in &probes {
             let want = whole.lookup(p).unwrap();
-            assert_eq!(paged_lookup(&u, &f, p), want, "{p:?}");
-            assert_eq!(resident.lookup(p, &PageSet::new()).unwrap(), want, "{p:?}");
+            assert_eq!(paged_lookup(&u, &f, p, granule).0, want, "{p:?} {granule}");
+            assert_eq!(
+                crate::lazy::testing::drive(&f, |k| resident.lookup(p, k, granule)).unwrap(),
+                (want, 0),
+                "{p:?}"
+            );
         }
-        let ustr = NrmxReader::open(f.clone())
-            .unwrap()
-            .section("ustr")
-            .unwrap()
-            .len() as u64;
-        assert!(
-            u.resident_bytes() * 50 < ustr,
-            "{} vs {ustr}",
-            u.resident_bytes()
-        );
     }
     for (uri, n) in &uris {
-        assert_eq!(paged_lookup(&paged(&f, u64::MAX), &f, uri), Some(*n));
+        let (got, rounds) = paged_lookup(&u, &f, uri, 4096);
+        assert_eq!(got, Some(*n));
+        assert!(rounds <= 12, "{rounds} rounds for {uri}");
     }
 }
 
-fn paged_prefix(u: &LazyUriSidecar, f: &[u8], prefix: &str) -> Vec<NodeId> {
-    let plan = u.prefix_pages(prefix);
-    let fetched = crate::lazy::testing::fetch(f, u.fetch_ranges(&plan).unwrap());
-    let pages = u.load_pages(&plan, &fetched).unwrap();
-    u.prefix_nodes(prefix, &pages).unwrap()
+#[test]
+fn a_uri_lookup_fetches_only_the_granules_it_reads() {
+    let uris = many_uris();
+    let f = build_uri(ContainerParams::default(), &uris).unwrap();
+    let u = paged(&f);
+    let ustr = crate::container::NrmxLayout::parse(&f)
+        .unwrap()
+        .section_range("ustr")
+        .unwrap();
+    let granule = 2048;
+    for (uri, n) in uris.iter().step_by(611) {
+        let mut known = FetchedRanges::new();
+        let mut fetched = 0u64;
+        let got = loop {
+            match u.lookup(uri, &known, granule).unwrap() {
+                Search::Done(got) => break got,
+                Search::Fetch(ranges) => {
+                    for r in &ranges {
+                        assert!(r.start >= ustr.start && r.end <= ustr.end, "{r:?}");
+                        fetched += r.end - r.start;
+                    }
+                    known
+                        .merge(crate::lazy::testing::fetch(&f, ranges))
+                        .unwrap();
+                }
+            }
+        };
+        assert_eq!(got, Some(*n));
+        assert!(
+            fetched * 4 < ustr.end - ustr.start,
+            "{fetched} bytes for {uri}"
+        );
+    }
+}
+
+fn paged_prefix(u: &LazyUriSidecar, f: &[u8], prefix: &str, granule: u64) -> Vec<NodeId> {
+    crate::lazy::testing::drive(f, |k| u.prefix_nodes(prefix, k, granule))
+        .unwrap()
+        .0
+}
+
+fn page_count(u: &LazyUriSidecar, f: &[u8], prefix: &str, granule: u64) -> usize {
+    crate::lazy::testing::drive(f, |k| u.prefix_page_count(prefix, k, granule))
+        .unwrap()
+        .0
 }
 
 #[test]
@@ -222,9 +261,10 @@ fn prefix_reads_match_a_filter_of_every_uri() {
     let mut sorted = uris;
     sorted.sort();
     let resident = LazyUriSidecar::open(f.clone()).unwrap();
-    let u = paged(&f, 50_000);
+    let u = paged(&f);
     let per_page = URI_BLOCK * URI_PAGE_BLOCKS;
     let mut probes: Vec<String> = [
+        "",
         "a",
         "ab",
         "abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -251,64 +291,54 @@ fn prefix_reads_match_a_filter_of_every_uri() {
             .filter(|(uri, _)| uri.starts_with(p.as_str()))
             .map(|(_, n)| *n)
             .collect();
-        assert_eq!(paged_prefix(&u, &f, p), want, "{p:?}");
-        let plan = resident.prefix_pages(p);
-        assert_eq!(
-            resident.prefix_nodes(p, &PageSet::new()).unwrap(),
-            want,
-            "{p:?}"
-        );
-        assert!(want.is_empty() || !plan.is_empty(), "{p:?}");
+        let pages = page_count(&resident, &f, p, 1);
+        assert!(want.is_empty() || pages > 0, "{p:?}");
+        assert!(pages <= sorted.len().div_ceil(per_page), "{p:?}");
+        assert_eq!(paged_prefix(&resident, &f, p, 1), want, "{p:?}");
+        for granule in GRANULES {
+            assert_eq!(paged_prefix(&u, &f, p, granule), want, "{p:?} {granule}");
+            assert_eq!(page_count(&u, &f, p, granule), pages, "{p:?} {granule}");
+        }
     }
-    assert!(u.prefix_pages("zzzz").is_empty());
+    assert_eq!(page_count(&u, &f, "zzzz", 64), 0);
+    assert_eq!(page_count(&u, &f, "", 64), sorted.len().div_ceil(per_page));
     let empty = build_uri(ContainerParams::default(), &[]).unwrap();
-    assert!(paged(&empty, 1).prefix_pages("a").is_empty());
+    assert_eq!(page_count(&paged(&empty), &empty, "a", 1), 0);
 }
 
 #[test]
-fn damaged_uri_pages_are_corrupt() {
+fn damaged_uri_blocks_are_corrupt() {
     let uris = many_uris();
     let f = build_uri(ContainerParams::default(), &uris).unwrap();
-    let u = paged(&f, u64::MAX);
-    let probe = &uris[1234].0;
-    let plan = u.lookup_pages(probe);
-    let range = u.fetch_ranges(&plan).unwrap()[0].clone();
-    let mut b = f[range.start as usize..range.end as usize].to_vec();
-    b[100] ^= 0x20;
-    let bad = FetchedRanges::from_pieces(vec![(range, Bytes::from(b))]).unwrap();
-    let err = u.load_pages(&plan, &bad).unwrap_err();
-    assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
-    let err = u.lookup(probe, &PageSet::new()).unwrap_err();
-    assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
-
     let layout = crate::container::NrmxLayout::parse(&f).unwrap();
-    let start = layout.section_range("ustr").unwrap().start as usize;
+    let ustr = layout.section_range("ustr").unwrap();
+    let mut g = f.clone();
+    g[ustr.start as usize + 1] ^= 0x04;
+    let u = paged(&g);
+    let first = sorted_first(&uris);
+    let err = crate::lazy::testing::drive(&g, |k| u.lookup(&first, k, 64)).unwrap_err();
+    assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
     for at in [0usize, 5, 40_000, 70_000] {
         let mut g = f.clone();
-        g[start + at] ^= 0x04;
-        let sections = crate::lazy::testing::paged_lazy_sections(&g);
-        let err = crate::lazy::testing::stream_open(
-            &g,
-            LazyUriSidecar::opener(&sections).unwrap(),
-            50_000,
-        )
-        .unwrap_err();
+        g[ustr.start as usize + at] ^= 0x04;
+        let err = LazyUriSidecar::open(g).unwrap_err();
         assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt, "{at}");
     }
+}
+
+fn sorted_first(uris: &[(String, NodeId)]) -> String {
+    uris.iter().map(|(u, _)| u.clone()).min().unwrap()
 }
 
 #[test]
 fn empty_and_tiny_paged_uri() {
     let f = build_uri(ContainerParams::default(), &[]).unwrap();
-    let u = paged(&f, 1);
-    assert_eq!(u.page_count(), 0);
-    assert!(u.lookup_pages("x").is_empty());
-    assert_eq!(u.lookup("x", &PageSet::new()).unwrap(), None);
+    let u = paged(&f);
+    assert_eq!(paged_lookup(&u, &f, "x", 1), (None, 0));
     let s = sample();
     let f = build_uri(ContainerParams::default(), &s).unwrap();
-    let u = paged(&f, 1);
-    assert_eq!(u.page_count(), 1);
+    let u = paged(&f);
     for (uri, n) in &s {
-        assert_eq!(paged_lookup(&u, &f, uri), Some(*n));
+        assert_eq!(paged_lookup(&u, &f, uri, 1).0, Some(*n));
     }
 }

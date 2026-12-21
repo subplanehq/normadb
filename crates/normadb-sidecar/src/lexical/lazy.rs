@@ -6,11 +6,8 @@ use roaring::RoaringBitmap;
 
 use crate::container::{SidecarKind, LEXICAL_POSITIONS_KIND_VERSION};
 use crate::lazy::{FetchedRanges, NrmxSections, Section};
-use crate::le::{corrupt, to_u64, ux};
-use crate::paged::{
-    fixed_starts, open_resident, PagePlan, PageSet, PagedBuild, PagedOpen, PagedStream, PagedU32,
-    U32_PAGE_ENTRIES,
-};
+use crate::le::{to_u64, ux};
+use crate::paged::{PagePlan, PageSet, PagedSection, PagedU32, U32_PAGE_ENTRIES};
 
 use super::cursor::PostingsCursor;
 use super::dict::{
@@ -84,71 +81,32 @@ pub struct LazyLexicalSidecar {
     positions: Option<(PositionsIndex, Section)>,
 }
 
-/// [`LazyLexicalSidecar`] being opened: a remote `dlen` is streamed once.
-#[derive(Debug)]
-pub struct LazyLexicalOpener {
-    dict: LexicalDict,
-    post: Section,
-    positions: Option<(PositionsIndex, Section)>,
-    stream: PagedStream,
-    sum: u64,
-}
-
-impl PagedOpen for LazyLexicalOpener {
-    type Reader = LazyLexicalSidecar;
-
-    fn stream_ranges(&self, max_chunk: u64) -> Vec<std::ops::Range<u64>> {
-        self.stream.stream_ranges(max_chunk)
-    }
-
-    fn feed(&mut self, range: std::ops::Range<u64>, bytes: &[u8]) -> Result<()> {
-        let Self { stream, sum, .. } = self;
-        stream.feed(range, bytes, |_, _, page| {
-            *sum = sum.saturating_add(dlen_sum(page));
-            Ok(())
-        })
-    }
-
-    fn finish(self) -> Result<LazyLexicalSidecar> {
-        if self.sum != self.dict.total_len {
-            return Err(dlen_mismatch());
-        }
-        let dlen = self
-            .stream
-            .finish()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| corrupt("lexical sidecar without dlen"))?;
-        let docs = ux(self.dict.docs);
-        Ok(LazyLexicalSidecar {
-            dict: self.dict,
-            dlen: PagedU32::new(dlen, docs),
-            post: self.post,
-            positions: self.positions,
-        })
-    }
-}
-
 impl LazyLexicalSidecar {
-    /// Starts opening a partially resident container: `meta`, `tidx` and
+    /// A reader over a partially resident container: `meta`, `tidx` and
     /// `tdir` must be resident and are validated here; `dlen` is validated
-    /// here when resident, else as it is streamed; `post` may be remote.
+    /// here when resident (its sum against the total length), else left in
+    /// the file and read by pages; `post` may be remote.
     ///
     /// # Errors
     ///
     /// `corrupt` when the container is of another kind, a needed section
     /// is not resident, or any resident section fails validation.
-    pub fn opener(s: &NrmxSections) -> Result<LazyLexicalOpener> {
+    pub fn from_sections(s: &NrmxSections) -> Result<Self> {
         s.expect_kind(SidecarKind::Lexical)?;
         let post = s.section("post")?;
-        let dlen_len = PagedBuild::section_len(s, "dlen")?;
+        let dlen = PagedSection::new(s, "dlen", U32_PAGE_ENTRIES * 4)?;
         let dict = LexicalDict::validate(
             &s.resident("meta")?,
-            dlen_len,
+            dlen.section().len(),
             s.resident("tidx")?,
             s.resident("tdir")?,
             post.len(),
         )?;
+        if let Section::Resident(b) = dlen.section() {
+            if dlen_sum(b) != dict.total_len {
+                return Err(dlen_mismatch());
+            }
+        }
         let positions = if s.layout().header.kind_version == LEXICAL_POSITIONS_KIND_VERSION {
             let pos = s.section("pos")?;
             let index = PositionsIndex::validate(s.resident("pidx")?, dict.terms, pos.len())?;
@@ -156,35 +114,13 @@ impl LazyLexicalSidecar {
         } else {
             None
         };
-        let mut stream = PagedStream::default();
-        let b = stream.push(PagedBuild::new(
-            s,
-            "dlen",
-            fixed_starts(dlen_len, U32_PAGE_ENTRIES * 4),
-        )?);
-        let mut sum = 0u64;
-        stream.build_mut(b)?.feed_resident(|_, page| {
-            sum = sum.saturating_add(dlen_sum(page));
-            Ok(())
-        })?;
-        Ok(LazyLexicalOpener {
+        let docs = ux(dict.docs);
+        Ok(Self {
             dict,
+            dlen: PagedU32::new(dlen, docs),
             post,
             positions,
-            stream,
-            sum,
         })
-    }
-
-    /// A reader over a partially resident container whose `dlen` is
-    /// resident. Every section but `post` must be resident; `post` may be.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the container is of another kind, a needed section
-    /// is not resident, or any section fails validation.
-    pub fn from_sections(s: &NrmxSections) -> Result<Self> {
-        open_resident(Self::opener(s)?)
     }
 
     /// Opens and validates a whole file, every section resident.

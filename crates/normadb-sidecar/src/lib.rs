@@ -76,18 +76,16 @@ pub use hints::{build_hints, HintEntry, HintsBuilder, HintsSidecar, HAST_UNDATED
 pub use lazy::{coalesce_ranges, paged_sections, remote_sections, FetchedRanges, NrmxSections};
 pub use lexical::{
     bm25_idf, bm25_term_score, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer,
-    LazyLexicalOpener, LazyLexicalSidecar, LexicalFormat, LexicalSidecar, PostingsCursor, TermInfo,
-    WalkedPostings,
+    LazyLexicalSidecar, LexicalFormat, LexicalSidecar, PostingsCursor, TermInfo, WalkedPostings,
 };
-pub use paged::{open_resident, PagePlan, PageSet, PagedOpen, U32_PAGE_ENTRIES, U64_PAGE_ENTRIES};
+pub use paged::{PagePlan, PageSet, Search, U32_PAGE_ENTRIES, U64_PAGE_ENTRIES};
 pub use patch::{build_patch, PatchOverride, PatchReader, PatchSidecar, VersionStateOverride};
 pub use rows::{
-    build_rows, LazyRowsOpener, LazyRowsSidecar, Redirect, RedirectRow, RowsInput, RowsSidecar,
-    RowsVersion,
+    build_rows, LazyRowsSidecar, Redirect, RedirectRow, RowsInput, RowsSidecar, RowsVersion,
 };
 pub use spool::{StreamedFile, StreamedFileWriter, TempLocation};
 pub use temporal::{build_temporal, CutoffPath, InForceSet, TemporalSidecar, TemporalVersion};
-pub use uri::{build_uri, LazyUriOpener, LazyUriSidecar, UriSidecar, URI_PAGE_BLOCKS};
+pub use uri::{build_uri, LazyUriSidecar, UriSidecar, URI_PAGE_BLOCKS};
 pub use vector::{
     build_vector, build_vector_streaming, build_vector_streaming_with_ivf_threshold,
     build_vector_with_ivf_threshold, LazyVectorSidecar, VectorCodeSource, VectorHit, VectorMetric,
@@ -113,9 +111,9 @@ const _: () = {
     assert_send_sync::<BitmapDirectoryBuilder>();
     assert_send_sync::<RowsSidecar>();
     assert_send_sync::<LazyRowsSidecar>();
-    assert_send_sync::<LazyRowsOpener>();
     assert_send_sync::<PagePlan>();
     assert_send_sync::<PageSet>();
+    assert_send_sync::<Search<Vec<u64>>>();
     assert_send_sync::<TemporalSidecar>();
     assert_send_sync::<InForceSet>();
     assert_send_sync::<BitmapsSidecar>();
@@ -129,7 +127,6 @@ const _: () = {
     assert_send_sync::<PostingsCursor<'static>>();
     assert_send_sync::<UriSidecar>();
     assert_send_sync::<LazyUriSidecar>();
-    assert_send_sync::<LazyUriOpener>();
     assert_send_sync::<PatchSidecar>();
     assert_send_sync::<DeltaPatchSidecar>();
     assert_send_sync::<DeltaPatchInput>();
@@ -141,7 +138,6 @@ const _: () = {
     assert_send_sync::<LazyVectorSidecar>();
     assert_send_sync::<VectorSearchPlan>();
     assert_send_sync::<LazyLexicalSidecar>();
-    assert_send_sync::<LazyLexicalOpener>();
 };
 
 const _: () = {

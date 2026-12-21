@@ -442,14 +442,8 @@ fn many_passages() -> (Vec<u8>, Vec<String>, usize) {
     )
 }
 
-fn paged_lexical(f: &[u8], chunk: u64) -> LazyLexicalSidecar {
-    use crate::lazy::testing::{paged_lazy_sections, stream_open};
-    stream_open(
-        f,
-        LazyLexicalSidecar::opener(&paged_lazy_sections(f)).unwrap(),
-        chunk,
-    )
-    .unwrap()
+fn paged_lexical(f: &[u8]) -> LazyLexicalSidecar {
+    LazyLexicalSidecar::from_sections(&crate::lazy::testing::paged_lazy_sections(f)).unwrap()
 }
 
 #[test]
@@ -463,8 +457,8 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
         df: 1,
     };
     let params = Bm25Params::default();
-    for chunk in [1, 20_000, u64::MAX] {
-        let lazy = paged_lexical(&f, chunk);
+    {
+        let lazy = paged_lexical(&f);
         assert!(lazy.is_dlen_paged());
         let dlen_bytes = 4 * p_count as u64;
         assert!(
@@ -534,17 +528,15 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
 }
 
 #[test]
-fn damaged_doc_length_pages_are_corrupt() {
+fn doc_length_pages_must_be_fetched_and_resident_ones_checked() {
     use crate::lazy::testing::fetch;
     let (f, _, _) = many_passages();
-    let lazy = paged_lexical(&f, u64::MAX);
+    let lazy = paged_lexical(&f);
     let mut plan = PagePlan::new();
     lazy.dlen.plan_index(&mut plan, 5000);
-    let range = lazy.dlen_fetch_ranges(&plan).unwrap()[0].clone();
-    let mut b = f[range.start as usize..range.end as usize].to_vec();
-    b[44] ^= 0x01;
-    let bad = FetchedRanges::from_pieces(vec![(range, Bytes::from(b))]).unwrap();
-    let err = lazy.load_dlen_pages(&plan, &bad).unwrap_err();
+    let err = lazy
+        .load_dlen_pages(&plan, &FetchedRanges::new())
+        .unwrap_err();
     assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
     let err = lazy
         .doc_len(PassageOrd::new(5000), &PageSet::new())
@@ -556,19 +548,11 @@ fn damaged_doc_length_pages_are_corrupt() {
     assert!(lazy.doc_len(PassageOrd::new(10), &pages).is_err());
 
     let layout = crate::container::NrmxLayout::parse(&f).unwrap();
-    let mut g = f.clone();
-    g[layout.section_range("dlen").unwrap().start as usize + 4 * 6000] ^= 0x02;
-    let sections = crate::lazy::testing::paged_lazy_sections(&g);
-    let err = crate::lazy::testing::stream_open(
-        &g,
-        LazyLexicalSidecar::opener(&sections).unwrap(),
-        20_000,
-    )
-    .unwrap_err();
+    let dlen = layout.section_range("dlen").unwrap().start as usize;
+    let mut g = f;
+    g[dlen + 4 * 6000] ^= 0x02;
+    let err = LazyLexicalSidecar::open(g).unwrap_err();
     assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
-    assert!(
-        LazyLexicalSidecar::from_sections(&crate::lazy::testing::paged_lazy_sections(&f)).is_err()
-    );
 }
 
 #[test]

@@ -27,9 +27,12 @@ impl LoadedCommit {
             if !s.may_hold_edge_row(eid.get()) {
                 continue;
             }
-            let plan = s.rows.canonical_edge_pages([eid]);
-            let pages = self.eck_pages(i, &plan, &limit).await?;
-            if let Some(row) = s.rows.find_canonical_edge_row(eid, &pages)? {
+            let rows = self
+                .search(i, "rows", &limit, |k, g| {
+                    s.rows.find_canonical_edge_rows(&[eid], k, g)
+                })
+                .await?;
+            if let Some(row) = rows.into_iter().flatten().next() {
                 let rows: Vec<Arc<EdgeRow>> = self.take_rows(i, "edges", &[u64::from(row)]).await?;
                 return Ok(rows.into_iter().next().map(Arc::unwrap_or_clone));
             }
@@ -183,12 +186,13 @@ impl LoadedCommit {
                 }
                 let tombs = parsed.tombstones_for_segment(target);
                 if !tombs.is_empty() {
-                    let plan = c.rows.edge_ord_pages(tombs.iter().map(|t| t.edge_id));
-                    let pages = self.eid_pages(i, &plan, &limit).await?;
-                    for t in tombs {
-                        if let Some(ord) = c.rows.find_edge_ord(t.edge_id, &pages)? {
-                            c.patch.tombstones.insert(ord.get());
-                        }
+                    let eids: Vec<EdgeId> = tombs.iter().map(|t| t.edge_id).collect();
+                    let rows = &c.rows;
+                    let ords = self
+                        .search(i, "rows", &limit, |k, g| rows.find_edge_ords(&eids, k, g))
+                        .await?;
+                    for ord in ords.into_iter().flatten() {
+                        c.patch.tombstones.insert(ord.get());
                     }
                 }
                 self.segments[i] = Arc::new(c);

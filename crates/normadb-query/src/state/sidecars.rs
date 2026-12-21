@@ -5,14 +5,12 @@ use normadb_pack::model::Direction;
 use normadb_sidecar::container::LEXICAL_KIND_VERSION;
 use normadb_sidecar::{
     is_stale_sidecar, stale_error, FetchedRanges, LazyGraphSidecar, LazyLexicalSidecar,
-    LazyVectorSidecar, NrmxSections, PagePlan, PageSet,
+    LazyVectorSidecar, NrmxSections, PagePlan, PageSet, Search,
 };
 use normadb_types::{NormaError, Result};
 
 use super::commit::LoadedCommit;
-use super::load::{
-    file_ref, index_file, open_paged, open_sections, FetchLimit, SEGMENT_LOAD_CONCURRENCY,
-};
+use super::load::{file_ref, index_file, open_sections, FetchLimit, SEGMENT_LOAD_CONCURRENCY};
 use super::segment::LoadedSegment;
 
 impl LoadedCommit {
@@ -37,42 +35,6 @@ impl LoadedCommit {
         let ranges = s.rows.eid_fetch_ranges(plan)?;
         let fetched = self.fetch_ranges(seg, "rows", ranges, limit).await?;
         s.rows.load_eid_pages(plan, &fetched)
-    }
-
-    /// The verified `eck` pages of segment `seg` that `plan` names.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a page cannot be read or fails verification, and
-    /// store errors.
-    pub async fn eck_pages(
-        &self,
-        seg: usize,
-        plan: &PagePlan,
-        limit: &FetchLimit,
-    ) -> Result<PageSet> {
-        let s = self.segment(seg)?;
-        let ranges = s.rows.eck_fetch_ranges(plan)?;
-        let fetched = self.fetch_ranges(seg, "rows", ranges, limit).await?;
-        s.rows.load_eck_pages(plan, &fetched)
-    }
-
-    /// The verified `ustr` pages of segment `seg` that `plan` names.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a page cannot be read or fails verification, and
-    /// store errors.
-    pub async fn uri_pages(
-        &self,
-        seg: usize,
-        plan: &PagePlan,
-        limit: &FetchLimit,
-    ) -> Result<PageSet> {
-        let s = self.segment(seg)?;
-        let ranges = s.uri.fetch_ranges(plan)?;
-        let fetched = self.fetch_ranges(seg, "uri", ranges, limit).await?;
-        s.uri.load_pages(plan, &fetched)
     }
 
     /// The verified `dlen` pages of the lexical sidecar of `field` in
@@ -126,6 +88,28 @@ impl LoadedCommit {
         let s = self.segment(seg)?;
         let f = file_ref(index_file(&s.entry, name)?);
         super::load::fetch_ranges(&self.store, &f, ranges, limit).await
+    }
+
+    /// Runs a lazy read by key over the heavy sidecar `name` of segment
+    /// `seg` to completion: each round, `step` reads what it can from the
+    /// ranges fetched so far and names the [`BLOCK_SIZE`](normadb_store::BLOCK_SIZE)-aligned ranges
+    /// it needs next, which are fetched as [`Self::fetch_ranges`] fetches,
+    /// verified, and added to them. A resident sidecar never asks for one.
+    ///
+    /// # Errors
+    ///
+    /// The first error of `step` or of a fetch; `corrupt` when the segment
+    /// has no such sidecar to fetch from or a round asks only for ranges
+    /// already fetched.
+    pub async fn search<T>(
+        &self,
+        seg: usize,
+        name: &str,
+        limit: &FetchLimit,
+        step: impl FnMut(&FetchedRanges, u64) -> Result<Search<T>>,
+    ) -> Result<T> {
+        let file = index_file(&self.segment(seg)?.entry, name).map(file_ref);
+        super::load::search(&self.store, file.as_ref(), limit, step).await
     }
 
     /// A graph sidecar of segment `seg`, read and decoded on first use.
@@ -211,11 +195,9 @@ impl LoadedCommit {
         cell.get_or_try_init(|| async {
             let f = file_ref(index_file(&s.entry, &format!("lexical.{field}"))?);
             let page = f.size > self.store.cache().config().small_file_limit;
-            let opened = async {
-                let sections = open_sections(&self.store, &f, page).await?;
-                open_paged(&self.store, &f, LazyLexicalSidecar::opener(&sections)?).await
-            }
-            .await;
+            let opened = open_sections(&self.store, &f, page)
+                .await
+                .and_then(|sections| LazyLexicalSidecar::from_sections(&sections));
             opened.map_err(|e| {
                 if is_stale_sidecar(&e) {
                     stale_lexical_error(s.entry.id)

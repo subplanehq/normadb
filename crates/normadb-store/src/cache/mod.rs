@@ -39,9 +39,11 @@
 //! * **Resident**: whole files promoted after [`RESIDENT_AFTER_READS`]
 //!   reads, held contiguously under [`CacheConfig::resident_bytes`] (least
 //!   recently used evicted first; files over a quarter of the budget are
-//!   never promoted). A promoted file is read through the verified paths
-//!   above, so a range of it, even one crossing block boundaries, is a
-//!   zero-copy slice instead of being assembled from blocks on each read.
+//!   never promoted). A file is promoted only when every block of it is
+//!   already cached: its verified blocks are joined once, so a range of
+//!   it, even one crossing block boundaries, is a zero-copy slice instead
+//!   of being assembled from blocks on each read. Promotion never fetches,
+//!   so a file read only in part stays served block by block.
 //!
 //! Block verification for files read by range: a file whose segment has a
 //! block digests sidecar ([`SegmentDigests`](crate::SegmentDigests)) has

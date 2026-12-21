@@ -1,25 +1,23 @@
-//! Paged sections: large sections of a lazily opened sidecar that stay in
-//! the file and are read page by page through a sparse fence index held in
-//! memory. The file format is unchanged.
+//! Paged and searched sections: large sections of a lazily opened sidecar
+//! that stay in the file. The file format is unchanged, and opening reads
+//! none of their bytes.
 //!
-//! Opening streams each paged section once, in file order ([`PagedOpen`]):
-//! the reader validates every page exactly as its whole-file form does,
-//! checks the section's table CRC32C, and keeps per page only its start,
-//! its CRC32C and a reader-specific fence key. A lookup plans the pages it
-//! needs ([`PagePlan`]), the caller fetches their file ranges, and a
-//! [`PageSet`] holds the fetched pages once each has passed its CRC32C.
+//! A column read by position is cut into fixed pages: a read plans the
+//! pages it needs ([`PagePlan`]), the caller fetches their file ranges,
+//! and a [`PageSet`] holds the fetched pages. A sorted section read by key
+//! is binary searched in place ([`Search`]): each step reads one key, from
+//! the resident bytes or from ranges the caller already fetched, and when
+//! a key is not there yet the search asks for the granule-aligned file
+//! range that holds it. Every fetched byte was verified by the caller.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::Arc;
 
 use bytes::Bytes;
-use crc32c::crc32c_append;
-use normadb_arith::hash::crc32c;
 use normadb_types::Result;
 
-use crate::lazy::{FetchedRanges, NrmxSections, Section};
-use crate::le::{corrupt, invalid, partition_point, rd_u32, rd_u64, to_u64, u64_at};
+use crate::lazy::{coalesce_ranges, FetchedRanges, NrmxSections, Section};
+use crate::le::{check_sorted, corrupt, element_count_len, rd_u32, rd_u64, to_u64, u64_at};
 
 /// Entries per page of a paged `u64` column (32 KiB pages).
 pub const U64_PAGE_ENTRIES: usize = 4096;
@@ -27,44 +25,107 @@ pub const U64_PAGE_ENTRIES: usize = 4096;
 /// Entries per page of a paged `u32` column (16 KiB pages).
 pub const U32_PAGE_ENTRIES: usize = 4096;
 
-/// A lazy reader being opened: its paged sections are streamed once, in
-/// file order, and validated page by page.
-pub trait PagedOpen {
-    /// The reader this opens.
-    type Reader;
-
-    /// The file ranges still to stream, in order: runs of whole pages of at
-    /// most `max_chunk` bytes, or one page when a page is larger.
-    fn stream_ranges(&self, max_chunk: u64) -> Vec<Range<u64>>;
-
-    /// Feeds the next range of [`Self::stream_ranges`], verified by the
-    /// caller.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when `range` is not the next range to stream or
-    /// `bytes` does not match it; `corrupt` when a page fails validation.
-    fn feed(&mut self, range: Range<u64>, bytes: &[u8]) -> Result<()>;
-
-    /// The opened reader.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a paged section was not fully streamed, fails its
-    /// table CRC32C, or fails a whole-section check.
-    fn finish(self) -> Result<Self::Reader>;
+/// Where a lazy read by key stands: its result, or the file ranges it
+/// needs fetched before it can go on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Search<T> {
+    /// The read is complete.
+    Done(T),
+    /// Fetch these ranges, verified, add them to the ranges already
+    /// fetched ([`FetchedRanges::merge`]), and run the read again.
+    Fetch(Vec<Range<u64>>),
 }
 
-/// Opens a reader whose paged sections are all resident: nothing to stream.
-///
-/// # Errors
-///
-/// As [`PagedOpen::finish`]; `corrupt` when a paged section is remote.
-pub fn open_resident<O: PagedOpen>(opener: O) -> Result<O::Reader> {
-    if !opener.stream_ranges(u64::MAX).is_empty() {
-        return Err(corrupt("a paged section must be streamed before use"));
+impl<T> Search<T> {
+    /// The result mapped by `f`; the ranges to fetch unchanged.
+    #[must_use]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Search<U> {
+        match self {
+            Self::Done(t) => Search::Done(f(t)),
+            Self::Fetch(r) => Search::Fetch(r),
+        }
     }
-    opener.finish()
+}
+
+/// One step of a key search: reads keys of a section from its resident
+/// bytes or the ranges already fetched, and collects the granule-aligned
+/// file ranges of those it cannot read yet.
+pub(crate) struct Probe<'a> {
+    known: &'a FetchedRanges,
+    granule: u64,
+    fetch: Vec<Range<u64>>,
+}
+
+impl<'a> Probe<'a> {
+    pub(crate) fn new(known: &'a FetchedRanges, granule: u64) -> Self {
+        Self {
+            known,
+            granule: granule.max(1),
+            fetch: Vec::new(),
+        }
+    }
+
+    /// Bytes `r` of `section`; `None` when they are not fetched yet, in
+    /// which case the file range holding them, widened to whole granules
+    /// within the section, is queued for fetching.
+    pub(crate) fn bytes<'s>(
+        &mut self,
+        section: &'s Section,
+        r: Range<usize>,
+    ) -> Result<Option<&'s [u8]>>
+    where
+        'a: 's,
+    {
+        let known: &'a FetchedRanges = self.known;
+        match section {
+            Section::Resident(b) => b
+                .get(r)
+                .map(Some)
+                .ok_or_else(|| corrupt("section range out of bounds")),
+            Section::Remote { offset, len } => {
+                let Some(fr) = section.fetch_range(r)? else {
+                    return Ok(None);
+                };
+                if let Some(b) = known.get(fr.clone()) {
+                    return Ok(Some(b));
+                }
+                let g = self.granule;
+                let end = offset.saturating_add(to_u64(*len));
+                let start = (fr.start / g).saturating_mul(g).max(*offset);
+                let stop = fr.end.div_ceil(g).saturating_mul(g).min(end);
+                self.fetch.push(start..stop);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The number of `i` in `0..n` for which `pred` holds, `pred` being
+    /// true then false; `None` when a step needs a key not fetched yet.
+    pub(crate) fn partition(
+        &mut self,
+        n: usize,
+        mut pred: impl FnMut(&mut Self, usize) -> Result<Option<bool>>,
+    ) -> Result<Option<usize>> {
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match pred(self, mid)? {
+                Some(true) => lo = mid + 1,
+                Some(false) => hi = mid,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(lo))
+    }
+
+    /// `done`, unless some key was missing: then the ranges to fetch.
+    pub(crate) fn finish<T>(self, done: T) -> Search<T> {
+        if self.fetch.is_empty() {
+            Search::Done(done)
+        } else {
+            Search::Fetch(coalesce_ranges(self.fetch, 0))
+        }
+    }
 }
 
 /// The pages of one paged section a lookup needs.
@@ -107,7 +168,7 @@ impl PagePlan {
     }
 }
 
-/// Fetched pages of one paged section, each checked against its CRC32C.
+/// Fetched pages of one paged section.
 #[derive(Clone, Debug, Default)]
 pub struct PageSet {
     section: Option<u64>,
@@ -162,16 +223,28 @@ fn page_not_loaded(name: &str, page: usize) -> normadb_types::NormaError {
     ))
 }
 
+/// A section read by position in fixed-size pages.
 #[derive(Clone, Debug)]
 pub(crate) struct PagedSection {
     name: &'static str,
-    offset: u64,
     section: Section,
-    starts: Arc<[usize]>,
-    crcs: Arc<[u32]>,
+    page_len: usize,
 }
 
 impl PagedSection {
+    pub(crate) fn new(s: &NrmxSections, name: &'static str, page_len: usize) -> Result<Self> {
+        Ok(Self {
+            name,
+            section: s.section(name)?,
+            page_len: page_len.max(1),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn section(&self) -> &Section {
+        &self.section
+    }
+
     #[inline]
     pub(crate) fn is_resident(&self) -> bool {
         matches!(self.section, Section::Resident(_))
@@ -179,55 +252,51 @@ impl PagedSection {
 
     #[inline]
     pub(crate) fn page_count(&self) -> usize {
-        self.starts.len()
+        self.section.len().div_ceil(self.page_len)
     }
 
     fn bounds(&self, page: usize) -> Result<Range<usize>> {
-        let s = *self
-            .starts
-            .get(page)
-            .ok_or_else(|| corrupt(format!("no page {page} in section `{}`", self.name)))?;
-        let e = self
-            .starts
-            .get(page + 1)
-            .copied()
-            .unwrap_or(self.section.len());
-        Ok(s..e)
+        if page >= self.page_count() {
+            return Err(corrupt(format!(
+                "no page {page} in section `{}`",
+                self.name
+            )));
+        }
+        let s = page * self.page_len;
+        Ok(s..s.saturating_add(self.page_len).min(self.section.len()))
     }
 
-    fn file_range(&self, r: &Range<usize>) -> Range<u64> {
-        self.offset.saturating_add(to_u64(r.start))..self.offset.saturating_add(to_u64(r.end))
+    fn file_range(&self, page: usize) -> Result<Option<Range<u64>>> {
+        self.section.fetch_range(self.bounds(page)?)
     }
 
     pub(crate) fn fetch_ranges(&self, plan: &PagePlan) -> Result<Vec<Range<u64>>> {
-        if self.is_resident() {
-            return Ok(Vec::new());
+        let mut out = Vec::with_capacity(if self.is_resident() { 0 } else { plan.len() });
+        for p in plan.pages() {
+            out.extend(self.file_range(p)?);
         }
-        plan.pages()
-            .map(|p| Ok(self.file_range(&self.bounds(p)?)))
-            .collect()
+        Ok(out)
     }
 
-    pub(crate) fn load(&self, plan: &PagePlan, fetched: &FetchedRanges) -> Result<PageSet> {
+    pub(crate) fn load(
+        &self,
+        plan: &PagePlan,
+        fetched: &FetchedRanges,
+        check: impl Fn(&[u8]) -> Result<()>,
+    ) -> Result<PageSet> {
         let mut pages = Vec::with_capacity(if self.is_resident() { 0 } else { plan.len() });
-        if !self.is_resident() {
-            for p in plan.pages() {
-                let fr = self.file_range(&self.bounds(p)?);
-                let bytes = fetched
-                    .get_bytes(fr)
-                    .ok_or_else(|| page_not_loaded(self.name, p))?;
-                let want = self.crcs.get(p).copied();
-                if want != Some(crc32c(&bytes)) {
-                    return Err(corrupt(format!(
-                        "page {p} of section `{}` fails its CRC32C",
-                        self.name
-                    )));
-                }
-                pages.push((p, bytes));
-            }
+        for p in plan.pages() {
+            let Some(fr) = self.file_range(p)? else {
+                continue;
+            };
+            let bytes = fetched
+                .get_bytes(fr)
+                .ok_or_else(|| page_not_loaded(self.name, p))?;
+            check(&bytes)?;
+            pages.push((p, bytes));
         }
         Ok(PageSet {
-            section: Some(self.offset),
+            section: self.section.offset(),
             pages,
         })
     }
@@ -237,296 +306,37 @@ impl PagedSection {
             Section::Resident(b) => b
                 .get(self.bounds(page)?)
                 .ok_or_else(|| corrupt("page out of bounds")),
-            Section::Remote { .. } => pages
-                .get(self.offset, page)
+            Section::Remote { offset, .. } => pages
+                .get(*offset, page)
                 .ok_or_else(|| page_not_loaded(self.name, page)),
         }
     }
 
-    pub(crate) fn resident_bytes(&self) -> u64 {
-        self.section
-            .resident_len()
-            .saturating_add(to_u64(self.starts.len().saturating_mul(8)))
-            .saturating_add(to_u64(self.crcs.len().saturating_mul(4)))
-    }
-}
-
-pub(crate) fn fixed_starts(len: usize, page_len: usize) -> Vec<usize> {
-    (0..len).step_by(page_len.max(1)).collect()
-}
-
-fn check_starts(starts: &[usize], len: usize, name: &str) -> Result<()> {
-    let bad = match starts.first() {
-        None => len != 0,
-        Some(&first) => {
-            first != 0
-                || starts.windows(2).any(|w| w[0] >= w[1])
-                || starts.last().is_some_and(|&l| l >= len)
-        }
-    };
-    if bad {
-        return Err(corrupt(format!(
-            "section `{name}` cannot be cut into pages at its index offsets"
-        )));
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-pub(crate) struct PagedBuild {
-    name: &'static str,
-    offset: u64,
-    expected_crc: u32,
-    section: Section,
-    starts: Vec<usize>,
-    crcs: Vec<u32>,
-    running: u32,
-    next: usize,
-}
-
-impl PagedBuild {
-    pub(crate) fn section_len(s: &NrmxSections, name: &str) -> Result<usize> {
-        Ok(s.section(name)?.len())
-    }
-
-    pub(crate) fn new(s: &NrmxSections, name: &'static str, starts: Vec<usize>) -> Result<Self> {
-        let entry = *s.layout().entry(name)?;
-        let section = s.section(name)?;
-        check_starts(&starts, section.len(), name)?;
-        Ok(Self {
-            name,
-            offset: entry.offset,
-            expected_crc: entry.crc32c,
-            section,
-            crcs: Vec::with_capacity(starts.len()),
-            starts,
-            running: 0,
-            next: 0,
-        })
-    }
-
     #[inline]
-    fn is_remote(&self) -> bool {
-        matches!(self.section, Section::Remote { .. })
-    }
-
-    fn bounds(&self, page: usize) -> Option<Range<usize>> {
-        let s = *self.starts.get(page)?;
-        Some(
-            s..self
-                .starts
-                .get(page + 1)
-                .copied()
-                .unwrap_or(self.section.len()),
-        )
-    }
-
-    fn accept(&mut self, page: &[u8]) {
-        self.crcs.push(crc32c(page));
-        self.running = crc32c_append(self.running, page);
-        self.next += 1;
-    }
-
-    pub(crate) fn feed_resident(
-        &mut self,
-        mut on_page: impl FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let Section::Resident(bytes) = &self.section else {
-            return Ok(());
-        };
-        let bytes = bytes.clone();
-        while let Some(r) = self.bounds(self.next) {
-            let page = bytes.get(r).ok_or_else(|| corrupt("page out of bounds"))?;
-            on_page(self.next, page)?;
-            self.accept(page);
-        }
-        Ok(())
-    }
-
-    fn push_ranges(&self, max: u64, out: &mut Vec<Range<u64>>) {
-        if !self.is_remote() {
-            return;
-        }
-        let mut p = self.next;
-        while let Some(first) = self.bounds(p) {
-            let mut end = first.end;
-            p += 1;
-            while let Some(b) = self.bounds(p) {
-                if to_u64(b.end - first.start) > max {
-                    break;
-                }
-                end = b.end;
-                p += 1;
-            }
-            out.push(
-                self.offset.saturating_add(to_u64(first.start))
-                    ..self.offset.saturating_add(to_u64(end)),
-            );
-        }
-    }
-
-    fn expects(&self, start: u64) -> bool {
-        self.is_remote()
-            && self
-                .bounds(self.next)
-                .is_some_and(|b| self.offset.checked_add(to_u64(b.start)) == Some(start))
-    }
-
-    fn feed(
-        &mut self,
-        bytes: &[u8],
-        mut on_page: impl FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let mut at = 0usize;
-        while at < bytes.len() {
-            let b = self
-                .bounds(self.next)
-                .ok_or_else(|| invalid("a streamed range runs past its section"))?;
-            let page = bytes
-                .get(at..at + b.len())
-                .ok_or_else(|| invalid("a streamed range ends inside a page"))?;
-            on_page(self.next, page)?;
-            self.accept(page);
-            at += b.len();
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<PagedSection> {
-        if self.next != self.starts.len() {
-            return Err(corrupt(format!(
-                "section `{}` was not fully streamed",
-                self.name
-            )));
-        }
-        if self.running != self.expected_crc {
-            return Err(corrupt(format!("section `{}` fails its CRC32C", self.name)));
-        }
-        Ok(PagedSection {
-            name: self.name,
-            offset: self.offset,
-            section: self.section,
-            starts: self.starts.into(),
-            crcs: self.crcs.into(),
-        })
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.section.resident_len()
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct PagedStream {
-    builds: Vec<PagedBuild>,
-}
-
-impl PagedStream {
-    pub(crate) fn push(&mut self, build: PagedBuild) -> usize {
-        self.builds.push(build);
-        self.builds.len() - 1
-    }
-
-    pub(crate) fn build_mut(&mut self, i: usize) -> Result<&mut PagedBuild> {
-        self.builds
-            .get_mut(i)
-            .ok_or_else(|| invalid("no such paged section"))
-    }
-
-    pub(crate) fn stream_ranges(&self, max: u64) -> Vec<Range<u64>> {
-        let mut out = Vec::new();
-        for b in &self.builds {
-            b.push_ranges(max, &mut out);
-        }
-        out.sort_unstable_by_key(|r| r.start);
-        out
-    }
-
-    pub(crate) fn feed(
-        &mut self,
-        range: Range<u64>,
-        bytes: &[u8],
-        mut on_page: impl FnMut(usize, usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
-        if range.end.checked_sub(range.start) != Some(to_u64(bytes.len())) {
-            return Err(invalid(format!(
-                "streamed range {range:?} has {} bytes",
-                bytes.len()
-            )));
-        }
-        let i = self
-            .builds
-            .iter()
-            .position(|b| b.expects(range.start))
-            .ok_or_else(|| invalid(format!("{range:?} is not the next range to stream")))?;
-        self.build_mut(i)?
-            .feed(bytes, |p, page| on_page(i, p, page))
-    }
-
-    pub(crate) fn finish(self) -> Result<Vec<PagedSection>> {
-        self.builds.into_iter().map(PagedBuild::finish).collect()
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct SortedU64Check {
-    name: &'static str,
-    fences: Vec<u64>,
-    last: Option<u64>,
-    count: usize,
-}
-
-impl SortedU64Check {
-    pub(crate) fn new(name: &'static str, count: usize) -> Self {
-        Self {
-            name,
-            fences: Vec::with_capacity(count.div_ceil(U64_PAGE_ENTRIES)),
-            last: None,
-            count: 0,
-        }
-    }
-
-    pub(crate) fn check(&mut self, page: &[u8]) -> Result<()> {
-        let mut first = true;
-        for c in page.chunks_exact(8) {
-            let x = rd_u64(c, 0);
-            if self.last.is_some_and(|l| l >= x) {
-                return Err(corrupt(format!(
-                    "section `{}` is not sorted at position {}",
-                    self.name, self.count
-                )));
-            }
-            if first {
-                self.fences.push(x);
-                first = false;
-            }
-            self.last = Some(x);
-            self.count += 1;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn finish(self, paged: PagedSection) -> Result<PagedU64> {
-        if self.fences.len() != paged.page_count() {
-            return Err(corrupt(format!(
-                "section `{}` has a page without entries",
-                self.name
-            )));
-        }
-        Ok(PagedU64 {
-            paged,
-            fences: self.fences.into(),
-            count: self.count,
-            last: self.last,
-        })
-    }
-}
-
+/// A strictly ascending `u64` column, read by position in pages or by key
+/// through a [`Search`].
 #[derive(Clone, Debug)]
 pub(crate) struct PagedU64 {
     paged: PagedSection,
-    fences: Arc<[u64]>,
     count: usize,
-    last: Option<u64>,
 }
 
 impl PagedU64 {
+    /// The column `name` of `s`, checked whole when resident.
+    pub(crate) fn new(s: &NrmxSections, name: &'static str) -> Result<Self> {
+        let paged = PagedSection::new(s, name, U64_PAGE_ENTRIES * 8)?;
+        let count = element_count_len(paged.section.len(), 8, name)?;
+        if let Section::Resident(b) = &paged.section {
+            check_sorted(count, true, |i| u64_at(b, i), name)?;
+        }
+        Ok(Self { paged, count })
+    }
+
     #[inline]
     pub(crate) fn count(&self) -> usize {
         self.count
@@ -543,25 +353,15 @@ impl PagedU64 {
         }
     }
 
-    pub(crate) fn plan_key(&self, plan: &mut PagePlan, k: u64) {
-        if let Some(p) = self.page_of_key(k) {
-            plan.insert(p);
-        }
-    }
-
-    fn page_of_key(&self, k: u64) -> Option<usize> {
-        if self.last.is_none_or(|l| k > l) {
-            return None;
-        }
-        self.fences.partition_point(|&f| f <= k).checked_sub(1)
-    }
-
     pub(crate) fn fetch_ranges(&self, plan: &PagePlan) -> Result<Vec<Range<u64>>> {
         self.paged.fetch_ranges(plan)
     }
 
     pub(crate) fn load(&self, plan: &PagePlan, fetched: &FetchedRanges) -> Result<PageSet> {
-        self.paged.load(plan, fetched)
+        let name = self.paged.name;
+        self.paged.load(plan, fetched, |page| {
+            check_sorted(page.len() / 8, true, |i| u64_at(page, i), name)
+        })
     }
 
     pub(crate) fn get(&self, i: usize, pages: &PageSet) -> Result<Option<u64>> {
@@ -576,23 +376,40 @@ impl PagedU64 {
             .ok_or_else(|| corrupt("paged column shorter than its count"))
     }
 
-    pub(crate) fn find(&self, k: u64, pages: &PageSet) -> Result<Option<usize>> {
-        let Some(p) = self.page_of_key(k) else {
-            return Ok(None);
-        };
-        let page = self.paged.page(p, pages)?;
-        let n = page.len() / 8;
-        let j = partition_point(n, |j| u64_at(page, j) < k);
-        Ok((j < n && u64_at(page, j) == k).then_some(p * U64_PAGE_ENTRIES + j))
+    fn key(&self, probe: &mut Probe<'_>, i: usize) -> Result<Option<u64>> {
+        Ok(probe
+            .bytes(&self.paged.section, i * 8..i * 8 + 8)?
+            .map(|b| rd_u64(b, 0)))
     }
 
+    /// The position of every key of `keys` in the column, `None` when
+    /// absent, searched in the resident bytes or `known`.
+    pub(crate) fn find_all(
+        &self,
+        keys: impl IntoIterator<Item = u64>,
+        known: &FetchedRanges,
+        granule: u64,
+    ) -> Result<Search<Vec<Option<usize>>>> {
+        let mut probe = Probe::new(known, granule);
+        let mut out = Vec::new();
+        for k in keys {
+            let at = probe.partition(self.count, |p, i| Ok(self.key(p, i)?.map(|x| x <= k)))?;
+            let found = match at.and_then(|c| c.checked_sub(1)) {
+                Some(i) => self.key(&mut probe, i)?.filter(|&x| x == k).map(|_| i),
+                None => None,
+            };
+            out.push(found);
+        }
+        Ok(probe.finish(out))
+    }
+
+    #[inline]
     pub(crate) fn resident_bytes(&self) -> u64 {
-        self.paged
-            .resident_bytes()
-            .saturating_add(to_u64(self.fences.len().saturating_mul(8)))
+        self.paged.resident_bytes()
     }
 }
 
+/// A `u32` column read by position in pages.
 #[derive(Clone, Debug)]
 pub(crate) struct PagedU32 {
     paged: PagedSection,
@@ -620,7 +437,7 @@ impl PagedU32 {
     }
 
     pub(crate) fn load(&self, plan: &PagePlan, fetched: &FetchedRanges) -> Result<PageSet> {
-        self.paged.load(plan, fetched)
+        self.paged.load(plan, fetched, |_| Ok(()))
     }
 
     pub(crate) fn get(&self, i: usize, pages: &PageSet) -> Result<Option<u32>> {
@@ -635,6 +452,7 @@ impl PagedU32 {
         Ok(Some(rd_u32(page, j)))
     }
 
+    #[inline]
     pub(crate) fn resident_bytes(&self) -> u64 {
         self.paged.resident_bytes()
     }
