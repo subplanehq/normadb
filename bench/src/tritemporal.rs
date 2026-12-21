@@ -25,6 +25,7 @@ use normadb_query::{LookupRequest, QueryRequest};
 use normadb_types::Day;
 use serde_json::{json, Value};
 
+use crate::ring::RingArgs;
 use crate::{
     all_lifecycles, iso, iso_opt, ms, request, sentence, summarize, text_with_parts, Batch,
     BenchResult, Ctx, Db, Mix, Spec, WorkloadResult, LEGAL_PACK,
@@ -99,7 +100,7 @@ pub(crate) struct ChainScale {
 }
 
 impl ChainScale {
-    fn for_ctx(ctx: Ctx) -> Self {
+    fn for_ctx(ctx: Ctx<'_>) -> Self {
         if ctx.quick {
             Self {
                 keys: 1_500,
@@ -129,10 +130,10 @@ pub(crate) struct ChainDb {
     queries: Vec<(String, i32)>,
 }
 
-pub(crate) async fn build_chain(seed: u64, scale: ChainScale) -> BenchResult<ChainDb> {
+pub(crate) async fn build_chain(ctx: Ctx<'_>, scale: ChainScale) -> BenchResult<ChainDb> {
     let t0 = Instant::now();
-    let mut r = Mix(seed ^ 0xC4A1);
-    let mut db = Db::new(LEGAL_PACK).await?;
+    let mut r = Mix(ctx.seed ^ 0xC4A1);
+    let mut db = Db::new(LEGAL_PACK, ctx.ring).await?;
     let d1990 = ymd(1990, 1, 1)?;
     let d2000 = ymd(2000, 1, 1)?;
     let total_days = ymd(2000 + i64::from(YEARS), 1, 1)? - d2000;
@@ -301,10 +302,10 @@ fn check_items(resp: &normadb_query::QueryResponse, cutoff: Option<i32>) -> Benc
     Ok(())
 }
 
-async fn chain(ctx: Ctx, cache: &mut ChainCache) -> BenchResult<(&ChainDb, bool)> {
+async fn chain<'c>(ctx: Ctx<'_>, cache: &'c mut ChainCache) -> BenchResult<(&'c ChainDb, bool)> {
     let cached = cache.chain.is_some();
     if !cached {
-        cache.chain = Some(build_chain(ctx.seed, ChainScale::for_ctx(ctx)).await?);
+        cache.chain = Some(build_chain(ctx, ChainScale::for_ctx(ctx)).await?);
     }
     let c = cache
         .chain
@@ -314,7 +315,7 @@ async fn chain(ctx: Ctx, cache: &mut ChainCache) -> BenchResult<(&ChainDb, bool)
 }
 
 pub(crate) async fn bench_chain_reads(
-    ctx: Ctx,
+    ctx: Ctx<'_>,
     cache: &mut ChainCache,
     mode: CutoffMode,
 ) -> BenchResult<WorkloadResult> {
@@ -466,9 +467,9 @@ fn key_version(
     Ok(())
 }
 
-pub(crate) async fn build_key() -> BenchResult<KeyDb> {
+pub(crate) async fn build_key(ring: &RingArgs) -> BenchResult<KeyDb> {
     let t0 = Instant::now();
-    let db = Db::new(LEGAL_PACK).await?;
+    let db = Db::new(LEGAL_PACK, ring).await?;
     let mut k = KeyDb {
         db,
         build: Duration::ZERO,
@@ -539,10 +540,10 @@ impl KeyDb {
     }
 }
 
-async fn key(cache: &mut ChainCache) -> BenchResult<(&mut KeyDb, bool)> {
+async fn key<'c>(ctx: Ctx<'_>, cache: &'c mut ChainCache) -> BenchResult<(&'c mut KeyDb, bool)> {
     let cached = cache.key.is_some();
     if !cached {
-        cache.key = Some(build_key().await?);
+        cache.key = Some(build_key(ctx.ring).await?);
     }
     let k = cache
         .key
@@ -552,11 +553,11 @@ async fn key(cache: &mut ChainCache) -> BenchResult<(&mut KeyDb, bool)> {
 }
 
 pub(crate) async fn bench_key_commit(
-    ctx: Ctx,
+    ctx: Ctx<'_>,
     cache: &mut ChainCache,
 ) -> BenchResult<WorkloadResult> {
     let t0 = Instant::now();
-    let (k, cached) = key(cache).await?;
+    let (k, cached) = key(ctx, cache).await?;
     let setup = if cached { t0.elapsed() } else { k.build };
     let start_members = k.hot_members;
     let warmup = 1;
@@ -652,11 +653,11 @@ where
 }
 
 pub(crate) async fn bench_key_read(
-    ctx: Ctx,
+    ctx: Ctx<'_>,
     cache: &mut ChainCache,
 ) -> BenchResult<WorkloadResult> {
     let t0 = Instant::now();
-    let (k, cached) = key(cache).await?;
+    let (k, cached) = key(ctx, cache).await?;
     let setup = if cached { t0.elapsed() } else { k.build };
     let k: &KeyDb = k;
     let db = &k.db;
@@ -764,19 +765,21 @@ mod tests {
 
     use super::{
         bench_chain_reads, build_chain, hot_days, ymd, BenchResult, ChainCache, ChainScale, Ctx,
-        CutoffMode, HOT_MEMBERS,
+        CutoffMode, RingArgs, HOT_MEMBERS,
     };
 
     #[tokio::test(flavor = "multi_thread")]
     async fn small_chain_reads_hold_g_time() -> BenchResult<()> {
+        let ring = RingArgs::default();
         let ctx = Ctx {
             seed: 7,
             quick: true,
+            ring: &ring,
         };
         let mut cache = ChainCache {
             chain: Some(
                 build_chain(
-                    ctx.seed,
+                    ctx,
                     ChainScale {
                         keys: 60,
                         segments: 3,
