@@ -3,7 +3,9 @@
 //! cache and single-flight probes; the database lifecycle endpoints;
 //! crash-safe deletion; committers evicted independently of handles;
 //! read-idle lease release; per-database scoped grants in static and OIDC
-//! tokens; and a bounded metrics `db` label.
+//! tokens; and a bounded metrics `db` label. Writes resend after a refusal
+//! that carries `Retry-After`, since the test write bound is far below a
+//! loaded disk's.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -14,7 +16,10 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{committed, standard_tokens, start, static_config, token, Client, ALL_PERMS, LEGAL};
+use common::{
+    committed_resent, resent, standard_tokens, start, static_config, token, Client, ALL_PERMS,
+    LEGAL,
+};
 use normad::metrics::{MaintenanceOutcome, MaintenanceTask};
 use normad::{
     AuthConfig, DbRootConfig, MaintenanceConfig, MetricsDbLabelMode, OidcConfig, ServerConfig,
@@ -282,7 +287,7 @@ async fn deleting_a_database_prunes_its_file_directory() {
         c.post("/v1/databases", &json!({"name": name, "pack_toml": LEGAL}))
             .await
             .ok(201);
-        let st = committed(
+        let st = committed_resent(
             &c,
             name,
             &[(
@@ -481,8 +486,8 @@ async fn check_scoped_access(c: &Client, admin: &Client, tenant: &Client) {
         .post("/v1/db/public-law/batches", &json!({"producer": "acme"}))
         .await;
     assert_eq!((r.status, r.code().as_str()), (403, "forbidden"));
-    tenant
-        .post("/v1/db/tenant-acme-1/batches", &json!({"producer": "acme"}))
+    let acme = json!({"producer": "acme"});
+    resent(|| tenant.post("/v1/db/tenant-acme-1/batches", &acme))
         .await
         .ok(201);
     tenant
@@ -636,7 +641,8 @@ async fn dirty_databases_are_maintained_and_idle_ones_skipped() {
     assert_eq!(server.maintenance_loops_running(), 1);
     let c = Client::new(server.addr(), Some("alice-token"));
     c.post("/v1/db/t14/lookup", &lookup_body()).await.ok(200);
-    c.patch("/v1/db/t13/settings", &json!({"hidden_context": "flag"}))
+    let flag = json!({"hidden_context": "flag"});
+    resent(|| c.patch("/v1/db/t13/settings", &flag))
         .await
         .ok(200);
     let mut visited = false;
