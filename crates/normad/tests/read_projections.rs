@@ -486,8 +486,11 @@ async fn changes_name_who_wrote_each_change_only_when_asked() {
     assert!(reviewers.contains(&json!("carol")), "{reviewers:?}");
     for row in rows {
         assert!(maybe_present(row, "created_by"), "{row}");
-        if row["op"] == "add" && row["entity"] == "node" {
-            assert_eq!(row["created_by"], Value::Null, "nodes record no principal");
+        if row["tx"] == json!(created) && row["op"] == "add" && row["entity"] == "node" {
+            assert_eq!(
+                row["created_by"], "alice",
+                "a node is named by the batch that created it with a version"
+            );
         }
         if row["tx"] == json!(created) && row["op"] == "add" && row["entity"] == "version" {
             assert_eq!(row["created_by"], "alice");
@@ -497,5 +500,64 @@ async fn changes_name_who_wrote_each_change_only_when_asked() {
         .get("/v1/db/law/changes?include_created_by=yes")
         .await;
     assert_eq!((bad.status, bad.code().as_str()), (400, "invalid_request"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_rows_name_their_batch_s_principal_when_the_commit_shows_it() {
+    let Seeded {
+        server,
+        reader,
+        vid,
+        ..
+    } = seeded().await;
+    let anon = Client::new(server.addr(), None);
+    let target = json!({"type": "version", "id": vid});
+    let reviewed = json!({
+        "state_changes": [{"target": target, "set": {"flags_set": ["translation"]}}],
+        "reviews": [{"target": target, "verdict": "approve", "note": "flagged"}]
+    });
+    let by_alice = anon
+        .as_("alice-token")
+        .post("/v1/db/law/mutate", &reviewed)
+        .await
+        .ok(200)["tx"]
+        .as_u64()
+        .unwrap();
+    let bare =
+        json!({"state_changes": [{"target": target, "set": {"flags_clear": ["translation"]}}]});
+    let by_writer = anon
+        .as_("writer-token")
+        .post("/v1/db/law/mutate", &bare)
+        .await
+        .ok(200)["tx"]
+        .as_u64()
+        .unwrap();
+    let r = reader
+        .get(&format!(
+            "/v1/db/law/changes?from_tx={}&include_created_by=true",
+            by_alice - 1
+        ))
+        .await
+        .ok(200);
+    let state_at = |tx: u64| -> Value {
+        r["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["tx"] == json!(tx) && c["op"] == "state" && c["id"] == json!(vid))
+            .unwrap()["created_by"]
+            .clone()
+    };
+    assert_eq!(
+        state_at(by_alice),
+        "alice",
+        "the batch's review names it: {r}"
+    );
+    assert_eq!(
+        state_at(by_writer),
+        Value::Null,
+        "a batch of state changes alone records no principal: {r}"
+    );
     server.shutdown().await;
 }

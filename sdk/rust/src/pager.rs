@@ -166,7 +166,9 @@ impl Pager<ChangeRow> {
     }
 
     /// Asks for each row's `created_by`: the principal the canonical rows
-    /// record for the change (`include_created_by=true`).
+    /// record for the change, or for a state, node or other row the
+    /// principal of its batch when another readable row of the batch names
+    /// it (`include_created_by=true`).
     #[must_use = "builder methods return the modified value; chain or assign it"]
     pub fn include_created_by(mut self, on: bool) -> Self {
         if let PagerFeed::Changes {

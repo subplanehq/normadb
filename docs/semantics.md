@@ -161,9 +161,16 @@ over an interval).
   traverse adds `attrs` only when asked. `include_facets` applies to versions only, and a
   mention scan takes no projection. `/changes?include_created_by=true`
   adds `created_by` to each row: the item's author on an `add` of a
-  version, edge or mention, the reviewer on a `review` row when exactly one
-  principal reviewed that target in that commit, and `null` otherwise
-  (state and node rows record no principal). A write's batch ID is a pure
+  version, edge or mention, and the reviewer on a `review` row (of a
+  version, edge or mention) when exactly one principal reviewed that target
+  in that commit. Every other row (state, correction, node, resolution,
+  redirect, erasure, withdrawal) records no principal of its own, so it
+  names the principal of its batch: a batch is one principal's write, and
+  any row of the same batch the caller may read that names a principal (an
+  `add` whose item records `created_by`, or such a `review`) names it for
+  the whole batch. A row whose batch no readable row names (for example a
+  batch of state patches alone, or of items written before format 3 that
+  record only a producer) carries `null`. A write's batch ID is a pure
   function of its idempotency key, so a client that resends with stable
   keys can find what a key wrote. An interactive write (`mutate`, `review`
   and the other single-call writes) sent with key `k` by principal `p`
