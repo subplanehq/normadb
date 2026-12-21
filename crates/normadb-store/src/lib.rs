@@ -51,7 +51,7 @@ pub use backend::{
     STORE_REQUEST_TIMEOUT, UNSUPPORTED_STORE_RULE, WRITE_PERMIT_RULE,
 };
 #[cfg(feature = "request-counts")]
-pub use backend::{RequestCounts, RequestTally};
+pub use backend::{ListHold, RequestCounts, RequestTally};
 pub use cache::{
     BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, TwoTierCache, BLOCK_SIZE,
     COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR, DEFAULT_RAM_BLOCKS, DEFAULT_RESIDENT_BYTES,
@@ -59,7 +59,7 @@ pub use cache::{
 };
 #[doc(hidden)]
 pub use local::{LocalWriteProbe, LocalWriteStep};
-pub use log::{DatabaseStore, Head, UncachedManifest};
+pub use log::{DatabaseStore, Head, HeadWatch, UncachedManifest};
 pub use manifest::prepared::PreparedManifest;
 pub use manifest::root::{ManifestHeader, SegmentListRef, SEGMENT_LIST_CHUNK};
 pub use manifest::{

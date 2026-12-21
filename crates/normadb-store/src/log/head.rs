@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use normadb_types::{ErrorCode, NormaError, Result, Sha256, Tx};
-use parking_lot::Mutex;
+use tokio::sync::watch;
 use tracing::warn;
 
 use crate::is_missing_object;
@@ -14,12 +14,45 @@ use super::DatabaseStore;
 /// A head manifest with its stored hash.
 pub type Head = (Arc<Manifest>, Sha256);
 
-/// The newest head a store verified or committed, shared by its clones,
-/// and the lock that lets concurrent reads share one refresh.
-#[derive(Default)]
+/// The newest head a store verified or committed, shared by its clones and
+/// published to every [`HeadWatch`] when it advances, and the lock that
+/// lets concurrent reads share one refresh.
 pub(super) struct HeadState {
-    known: Mutex<Option<Known>>,
+    known: watch::Sender<Option<Known>>,
     refresh: tokio::sync::Mutex<()>,
+}
+
+impl Default for HeadState {
+    fn default() -> Self {
+        Self {
+            known: watch::Sender::new(None),
+            refresh: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+/// Follows the newest head a store knows: woken each time it advances to a
+/// newer commit, whether this process committed it or a listing found it.
+pub struct HeadWatch(watch::Receiver<Option<Known>>);
+
+impl HeadWatch {
+    /// Waits until the head advanced past the one last returned by
+    /// [`HeadWatch::newest`]; false once the store is gone.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+
+    /// The newest known head, marking it seen: advances that happened
+    /// before this call wake [`HeadWatch::changed`] no more.
+    pub fn newest(&mut self) -> Option<Head> {
+        self.0.borrow_and_update().as_ref().map(Known::head)
+    }
+}
+
+impl std::fmt::Debug for HeadWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadWatch").finish_non_exhaustive()
+    }
 }
 
 struct Known {
@@ -48,7 +81,14 @@ impl DatabaseStore {
     /// The newest head this store verified or committed, without I/O.
     #[must_use]
     pub fn known_head(&self) -> Option<Head> {
-        self.inner.head.known.lock().as_ref().map(Known::head)
+        self.inner.head.known.borrow().as_ref().map(Known::head)
+    }
+
+    /// A watch woken whenever the known head advances to a newer commit,
+    /// starting from the head known now.
+    #[must_use]
+    pub fn watch_head(&self) -> HeadWatch {
+        HeadWatch(self.inner.head.known.subscribe())
     }
 
     /// The head for a read: at least as new as every commit that completed
@@ -150,7 +190,7 @@ impl DatabaseStore {
         self.inner
             .head
             .known
-            .lock()
+            .borrow()
             .as_ref()
             .filter(|k| k.seen_at >= fresh_since)
             .map(Known::head)
@@ -233,11 +273,12 @@ impl DatabaseStore {
     /// Records `head`, seen to be the newest commit at `seen_at`, unless a
     /// newer head is known; returns the newest known head.
     pub(super) fn advance_head(&self, head: Head, seen_at: Instant) -> Head {
-        let mut known = self.inner.head.known.lock();
-        match known.as_mut() {
+        let mut newest = None;
+        self.inner.head.known.send_if_modified(|known| match known {
             Some(k) if k.manifest.tx >= head.0.tx => {
                 k.seen_at = k.seen_at.max(seen_at);
-                k.head()
+                newest = Some(k.head());
+                false
             }
             _ => {
                 *known = Some(Known {
@@ -245,9 +286,10 @@ impl DatabaseStore {
                     sha: head.1,
                     seen_at,
                 });
-                head
+                true
             }
-        }
+        });
+        newest.unwrap_or(head)
     }
 }
 
