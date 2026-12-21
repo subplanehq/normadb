@@ -22,10 +22,30 @@ use std::sync::Arc;
 use normadb_store::{
     layout, DatabaseStore, ReaderLease, StoredLease, LEASE_RENEW_SECS, LEASE_STOP_SECS,
 };
-use normadb_types::{ErrorCode, NormaError, Result, TimestampUs, Tx};
+use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result, TimestampUs, Tx};
 use parking_lot::Mutex;
 
 const MICROS: i64 = 1_000_000;
+
+/// The rule of the `unavailable` refusal to serve a commit older than the
+/// last verified head while this node's lease is stale (spec 07 §3.1):
+/// retrying the same commit on this node does not help, reading at the
+/// head or from another node does.
+pub const STALE_LEASE_RULE: &str = "stale_lease";
+
+#[cold]
+#[inline(never)]
+fn stale_lease(reader_id: &str, tx: Tx, head: Tx) -> NormaError {
+    let message = format!(
+        "lease {reader_id} has not been renewed for {LEASE_STOP_SECS} s; commit {tx} is older \
+         than the last verified head {head}"
+    );
+    NormaError::with_details(
+        ErrorCode::Unavailable,
+        message.clone(),
+        vec![ErrorDetail::rule(STALE_LEASE_RULE, message)],
+    )
+}
 
 #[derive(Debug)]
 struct State {
@@ -179,14 +199,7 @@ impl LeaseManager {
             (st.head, Self::stale(&st, now))
         };
         if tx < head && stale {
-            return Err(NormaError::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "lease {} has not been renewed for {LEASE_STOP_SECS} s; commit {tx} is older \
-                     than the last verified head {head}",
-                    self.reader_id
-                ),
-            ));
+            return Err(stale_lease(&self.reader_id, tx, head));
         }
         Ok(())
     }
@@ -389,7 +402,8 @@ mod tests {
         assert!(lease.can_serve_historical_at(t60));
         let t241 = TimestampUs(t0.0 + (LEASE_STOP_SECS + 1) * MICROS);
         assert!(!lease.can_serve_historical_at(t241));
-        assert!(lease.check_serving_at(tx(4), t241).is_err());
+        let e = lease.check_serving_at(tx(4), t241).unwrap_err();
+        assert_eq!(e.rule(), Some(STALE_LEASE_RULE));
         assert!(lease.check_serving_at(tx(5), t241).is_ok());
     }
 }

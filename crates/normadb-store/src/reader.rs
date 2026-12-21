@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use normadb_canonical::{ByteRangeReader, CanonicalError};
-use normadb_types::{ErrorCode, NormaError, Result};
+use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::backend::ObjectStoreClient;
@@ -139,28 +139,43 @@ fn slice_of(file: &FileRef, bytes: &Bytes, range: Range<u64>) -> Result<Bytes> {
     Ok(bytes.slice(s..e))
 }
 
+/// The rule of the `unavailable` error for object-store I/O blocked on
+/// from a thread that cannot block (a current-thread Tokio runtime, or no
+/// runtime and no fallback handle): a defect of the caller that retrying
+/// never clears.
+pub const BLOCKING_RUNTIME_RULE: &str = "blocking_runtime";
+
+#[cold]
+#[inline(never)]
+fn cannot_block(message: &str) -> NormaError {
+    NormaError::with_details(
+        ErrorCode::Unavailable,
+        message,
+        vec![ErrorDetail::rule(BLOCKING_RUNTIME_RULE, message)],
+    )
+}
+
 /// Runs `fut` to completion from synchronous code without panicking:
 /// `block_in_place` in a multi-thread runtime, the fallback `handle` outside
 /// any runtime, and an `unavailable` error in a current-thread runtime.
 ///
 /// # Errors
 ///
-/// `unavailable` when called inside a current-thread Tokio runtime, or outside
-/// any runtime without a fallback `handle`.
+/// `unavailable` (rule [`BLOCKING_RUNTIME_RULE`]) when called inside a
+/// current-thread Tokio runtime, or outside any runtime without a fallback
+/// `handle`.
 pub fn block_on_safely<F: Future>(handle: Option<&Handle>, fut: F) -> Result<F::Output> {
     match Handle::try_current() {
         Ok(current) => match current.runtime_flavor() {
             RuntimeFlavor::MultiThread => Ok(tokio::task::block_in_place(|| current.block_on(fut))),
-            _ => Err(NormaError::new(
-                ErrorCode::Unavailable,
+            _ => Err(cannot_block(
                 "cannot block on object-store I/O inside a current-thread Tokio runtime; \
                  prefetch the file or use the async read path",
             )),
         },
         Err(_) => match handle {
             Some(h) => Ok(h.block_on(fut)),
-            None => Err(NormaError::new(
-                ErrorCode::Unavailable,
+            None => Err(cannot_block(
                 "no Tokio runtime available for object-store I/O",
             )),
         },
@@ -181,5 +196,23 @@ impl ByteRangeReader for CachedByteRangeReader {
         }
         self.read_range_blocking(range)
             .map_err(CanonicalError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_in_a_current_thread_runtime_is_a_defect_not_an_outage() {
+        let e = block_on_safely(None, async {}).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Unavailable);
+        assert_eq!(e.rule(), Some(BLOCKING_RUNTIME_RULE));
+    }
+
+    #[test]
+    fn blocking_without_a_runtime_or_handle_is_a_defect() {
+        let e = block_on_safely(None, async {}).unwrap_err();
+        assert_eq!(e.rule(), Some(BLOCKING_RUNTIME_RULE));
     }
 }

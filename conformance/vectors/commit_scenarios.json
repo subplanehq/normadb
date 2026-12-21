@@ -438,6 +438,19 @@
       "effect": "a reject review by the rejecting principal is recorded at the commit",
       "outcome": "accepted"
     },
+    "review.retract_needs_review": {
+      "code": "forbidden",
+      "outcome": "rejected",
+      "rule": "reject_needs_review"
+    },
+    "review.retract_own_verified": {
+      "effect": "the creator retracts with write and no review is recorded",
+      "outcome": "accepted"
+    },
+    "review.retract_records_a_review": {
+      "effect": "a reject review by the retracting principal is recorded at the commit",
+      "outcome": "accepted"
+    },
     "review.withdraw_own_proposal": {
       "effect": "the creator withdraws with write and no review is recorded",
       "outcome": "accepted"
@@ -496,6 +509,6 @@
       "outcome": "accepted"
     }
   },
-  "rejected": 52,
-  "scenarios": 116
+  "rejected": 53,
+  "scenarios": 119
 }

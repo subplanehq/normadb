@@ -203,12 +203,17 @@ export class Database extends ReadView {
     return this.outcome({ ...keyed(call, idempotency_key, undefined, false), method: "POST", path, json: present(rest, PRECONDITION_KEYS) });
   }
 
-  /** `POST /versions/{id}/retract`: retracts a verified version; withdraw a `proposed` one with `withdraw_version`. */
+  /**
+   * `POST /versions/{id}/retract`: retracts a verified version; withdraw a `proposed` one with
+   * `withdraw_version`. Retracting a version the caller created needs only the `write` permission
+   * and records no review; retracting another principal's version needs the `review` permission
+   * (else `forbidden` with rule `reject_needs_review`) and records a `reject` review.
+   */
   async retract_version(version_id: IdInput, opts: RetractOptions = {}): Promise<MutationOutcome> {
     return this.retract("versions", version_id, opts);
   }
 
-  /** `POST /edges/{id}/retract`. */
+  /** `POST /edges/{id}/retract`, under the same rule as `retract_version`. */
   async retract_edge(edge_id: IdInput, opts: RetractOptions = {}): Promise<MutationOutcome> {
     return this.retract("edges", edge_id, opts);
   }

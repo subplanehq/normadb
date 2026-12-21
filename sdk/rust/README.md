@@ -227,6 +227,9 @@ async fn editorial(db: Database) -> Result<()> {
   same call is a rejection: it needs `review` (else `forbidden` with rule
   `reject_needs_review`) and records a `reject` review. A reviewer can also
   reject with `review(ReviewItem::reject(target)).apply(true)`.
+  `retract_version(id)` / `retract_edge(id)` follow the same rule for a
+  `verified` item: its creator retracts it with `write` and no review;
+  anyone else needs `review` and records a `reject` review.
 - Passage vectors are serialized as base64 of little-endian `f32`;
   `encode_vector_base64` and `decode_vector_base64` convert.
 
@@ -260,7 +263,8 @@ doubling to at most 8 s with full jitter, or wait the server's
 `Retry-After` (at most 30 s). A 503 is retried only when it carries
 `Retry-After`, the server's sign that it clears with time (write-ahead-log
 backpressure, a committer starting); a 503 without it (no commit yet, no
-query role) fails at once. Reads, and writes that carry an idempotency key,
+query role, a stale lease) fails at once, as do the 500 and 501 of a server
+defect or an unsupported store. Reads, and writes that carry an idempotency key,
 retry on transport errors, timeouts, 429, 502, such a 503 and 504. Other
 writes retry only on 429 and on such a 503 with rule `wal_backpressure`,
 which the server refuses before doing any work. 500, other 4xx and the

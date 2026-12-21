@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use normadb_types::{
-    Assertion, BatchId, Day, EdgeId, Lifecycle, MentionId, NodeId, Sha256, Source, Span,
-    TimestampUs, Tx, VersionId,
+    Assertion, BatchId, Day, EdgeId, Lifecycle, MentionId, NodeId, NormaError, Result, Sha256,
+    Source, Span, TimestampUs, Tx, VersionId,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -163,13 +163,30 @@ pub struct ScanTextOptions {
     pub max_bytes_per_row: ScanTextMaxBytes,
 }
 
-/// `budget` of a scan request.
+/// `budget` of a scan or traverse request.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanBudget {
     /// The most bytes of canonical row JSON per page; default 4 MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u32>,
+}
+
+impl ScanBudget {
+    /// The page's byte budget: `max_bytes`, default
+    /// [`DEFAULT_SCAN_MAX_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a `max_bytes` of 0.
+    pub fn resolved(self) -> Result<u32> {
+        match self.max_bytes.unwrap_or(DEFAULT_SCAN_MAX_BYTES) {
+            0 => Err(NormaError::invalid_request(
+                "budget.max_bytes must be at least 1",
+            )),
+            n => Ok(n),
+        }
+    }
 }
 
 /// A scan request (spec 06 §10.1, spec 08 §5.5).

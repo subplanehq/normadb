@@ -60,34 +60,43 @@ over an interval).
   change (or earlier in the same commit) is refused with `conflict` (rule
   `duplicate_review`) unless its commit also changes the target's state:
   the review rules would not count it again, so the commit would do nothing.
-- **Withdrawal and rejection:** A `proposed` version or edge cannot be
-  retracted (K7), so `rejected` covers two acts, told apart by who sets
-  it. The principal that created the item (`created_by`, or
+- **Withdrawal, rejection and retraction:** A `proposed` version or edge
+  cannot be retracted (K7), so `rejected` covers two acts, told apart by
+  who sets it. The principal that created the item (`created_by`, or
   `source.producer` for an item written before format 3, the author review
   rules use too) *withdraws* it with plain `write`. Anyone else *rejects*
-  it, which is a review decision and needs the `review` permission. This
-  is one rule of the batch planner, so it holds on every write path that
-  can set a lifecycle: state patches, `/mutate`, `/reviews` with `apply`,
-  drafts, batches and both syncs (including a `scoped_reconcile` whose
-  `missing_policy` rejects proposed items). A writer without `review` who
-  sets `rejected` on another principal's item is refused with `forbidden`
+  it, which is a review decision and needs the `review` permission.
+  Retracting a `verified` item follows the same rule: its creator retracts
+  it with `write`, anyone else needs `review`. A mention resolution set to
+  `rejected` or `retracted` follows it too, with the mention's creator as
+  the creator. This is one rule of the batch planner, so it holds on every
+  write path that can set a lifecycle: state patches, `/retract`,
+  `/mutate`, `/reviews` with `apply`, drafts, batches, resolutions and both
+  syncs (including a `scoped_reconcile` whose `missing_policy` rejects
+  proposed or retracts verified items). A writer without `review` who
+  rejects or retracts another principal's item is refused with `forbidden`
   (rule `reject_needs_review`, `param` the lifecycle field, such as
-  `set.lifecycle`, `state_changes[0].set.lifecycle` or `missing_policy`)
-  and nothing is written. Any `review` holder may reject: a reject review
-  already blocks verification whatever the reviewer's class, so a pack's
-  `allowed_classes` govern only which approvals count. A rejection records
-  a `reject` review by the rejecting principal at the commit's `tx`; when
-  the request carries its own `reject` review of the item (as `/reviews`
-  does) that review is the record, otherwise the planner adds one without
-  tier or note. A withdrawal records no review. A reader therefore sees a
-  withdrawal as a `rejected` state row with no `reject` review at its `tx`
-  (the item's `created_by` names who withdrew it), and a rejection as a
-  `rejected` state row with a `reject` review at the same `tx` naming the
-  reviewer (`include_reviews` on version reads, or the canonical `reviews`
-  table for edges). Setting `rejected` again on an item that is already
-  rejected is neither, and needs no `review`. Verifying an item, changing
-  its tier and recording any review need `review` on every path as well,
-  batches included.
+  `set.lifecycle`, `state_changes[0].set.lifecycle`,
+  `resolutions[0].lifecycle` or `missing_policy`) and nothing is written.
+  Any `review` holder may reject or retract: a reject review already blocks
+  verification whatever the reviewer's class, so a pack's
+  `allowed_classes` govern only which approvals count. A rejection or a
+  retraction of another principal's item records a `reject` review by the
+  refusing principal at the commit's `tx`; there is no separate retract
+  verdict, since the state row's lifecycle (`rejected` or `retracted`)
+  already tells the two acts apart. When the request carries its own
+  `reject` review of the item (as `/reviews` does) that review is the
+  record, otherwise the planner adds one without tier or note. A
+  withdrawal, or a creator's retraction of their own item, records no
+  review. A reader therefore sees a withdrawal as a `rejected` (or
+  `retracted`) state row with no `reject` review at its `tx` (the item's
+  `created_by` names who withdrew it), and a rejection or retraction by a
+  reviewer as such a state row with a `reject` review at the same `tx`
+  naming the reviewer (`include_reviews` on version reads, or the
+  canonical `reviews` table for edges and mentions). Setting `rejected`
+  again on an item that is already rejected is neither, and needs no
+  `review`. Verifying an item, changing its tier and recording any review
+  need `review` on every path as well, batches included.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist. An edge is listed only when the caller can read both its
@@ -152,9 +161,16 @@ over an interval).
   traverse adds `attrs` only when asked. `include_facets` applies to versions only, and a
   mention scan takes no projection. `/changes?include_created_by=true`
   adds `created_by` to each row: the item's author on an `add` of a
-  version, edge or mention, the reviewer on a `review` row when exactly one
-  principal reviewed that target in that commit, and `null` otherwise
-  (state and node rows record no principal). A write's batch ID is a pure
+  version, edge or mention, and the reviewer on a `review` row (of a
+  version, edge or mention) when exactly one principal reviewed that target
+  in that commit. Every other row (state, correction, node, resolution,
+  redirect, erasure, withdrawal) records no principal of its own, so it
+  names the principal of its batch: a batch is one principal's write, and
+  any row of the same batch the caller may read that names a principal (an
+  `add` whose item records `created_by`, or such a `review`) names it for
+  the whole batch. A row whose batch no readable row names (for example a
+  batch of state patches alone, or of items written before format 3 that
+  record only a producer) carries `null`. A write's batch ID is a pure
   function of its idempotency key, so a client that resends with stable
   keys can find what a key wrote. An interactive write (`mutate`, `review`
   and the other single-call writes) sent with key `k` by principal `p`
@@ -226,7 +242,11 @@ alone exceed the budget `used_bytes` exceeds `max_bytes`. A required
 context item whose attributes do not fit the first item's remainder is
 omitted for `budget`. Requests without `include_attrs` pack exactly as
 before. A scan's `budget.max_bytes` already counts the JCS bytes of whole
-rows, attributes included.
+rows, attributes included, and a traverse takes the same `budget.max_bytes`
+(default 4 MiB) and counts its entries the same way: a page ends before
+the first entry that would push the JCS bytes of its entries past the
+budget, with a `next_cursor` that resumes at that entry, and always holds
+at least one entry.
 
 ### Errors and retries
 
@@ -251,9 +271,18 @@ starting or restarting, `missing_object` while a reader catches up with
 garbage collection, `stale_sidecar` while maintenance rebuilds an index).
 A 503 that cannot clear by itself carries no `Retry-After`: `no_commit`
 (the database's manifest log holds no commit; only creating the database
-or repairing its storage fixes it) and `query_role` (the process does not
-serve reads; another node must). Clients retry a 503 only when it carries
-`Retry-After`, with backoff, and never retry other 4xx or 500 responses.
+or repairing its storage fixes it), `query_role` (the process does not
+serve reads; another node must) and `stale_lease` (the node's maintenance
+lease went unrenewed, so it stops serving commits older than the head it
+last verified; read at the head or from another node). An `unavailable`
+refusal that is a missing capability or a defect of the server is not a
+503 at all and carries no `Retry-After`: 501 with rule `unsupported_store`
+(the object store lacks create-if-absent, or the client lacks the
+multipart API to abort an upload; only another store configuration fixes
+it) and 500 with rule `blocking_runtime` (object-store I/O was blocked on
+from a runtime that cannot block). Clients retry a 503 only when it carries
+`Retry-After`, with backoff, and never retry other 4xx, 500 or 501
+responses.
 
 - **Pre-work refusal.** `wal_backpressure` is the only 503 that guarantees
   nothing was written. The committer refuses it at the start of a commit

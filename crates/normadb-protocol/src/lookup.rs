@@ -9,6 +9,7 @@ use crate::common::{
 };
 use crate::pack::{NodeOut, ResponseContext, VersionOut};
 use crate::projection::{EdgeDetails, VersionDetails, VersionProjection};
+use crate::scan::ScanBudget;
 
 /// A lookup request (spec 08 §5.2).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -296,6 +297,10 @@ pub struct TraverseRequest {
     /// Include each edge's `source` on its entry.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_source: bool,
+    /// The page's byte budget: entries count toward `max_bytes` at their
+    /// canonical JSON length, as edge scan rows do; default 4 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<ScanBudget>,
     /// Opt-in edge metadata: `include_attrs` adds `attrs`, and
     /// `include_reviews`, `include_created_by`, `include_committed_at` and
     /// `include_batch_id` add the [`EdgeDetails`] fields. Every entry carries
@@ -321,6 +326,13 @@ impl TraverseRequest {
     #[must_use = "builder methods return the modified value; chain or assign it"]
     pub fn edge_kinds<S: Into<String>>(mut self, kinds: impl IntoIterator<Item = S>) -> Self {
         self.edge_kinds = kinds.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets `budget.max_bytes`.
+    #[must_use]
+    pub fn max_bytes(mut self, n: u32) -> Self {
+        self.budget = Some(ScanBudget { max_bytes: Some(n) });
         self
     }
 

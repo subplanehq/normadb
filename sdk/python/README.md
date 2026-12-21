@@ -135,7 +135,9 @@ safe by type to hand to an agent tool.
   `traverse(uri, *, direction, kinds, include_attrs, include_source,
   include_reviews, include_created_by, include_committed_at,
   include_batch_id)` adds the same edge metadata (`attrs` all or the listed
-  keys); every entry carries the edge's `created_tx`.
+  keys); every entry carries the edge's `created_tx`. Its `max_bytes`
+  (`budget.max_bytes`) counts whole entries, attrs included, as edge scans
+  do; a page the budget cuts short carries `next_cursor`.
   `changes(include_created_by=True)` names who wrote each change where the
   log records it.
 - **Batch IDs.** `idempotency_batch_id(principal, key)` and
@@ -188,6 +190,9 @@ safe by type to hand to an agent tool.
   rejection: it needs `review` (else `ForbiddenError` with rule
   `reject_needs_review`) and records a `reject` review. A reviewer can
   also reject with `review(target, verdict="reject", apply=True)`.
+  `retract_version` / `retract_edge` follow the same rule for a `verified`
+  item: its creator retracts it with `write` and no review; anyone else
+  needs `review` and records a `reject` review.
 - **Sync.** `sync(items, *, mode="upsert" | "scoped_reconcile", scope=...)`
   (wire `scope_filter`) reconciles feed items; `sync_bulk` is the same for
   sets beyond the interactive limits.
@@ -249,7 +254,9 @@ and an `include_attrs` list over 100 keys (`include_attrs`).
 backoff from 0.5 s, doubling up to 8 s, or the integer `Retry-After` (at most
 30 s). A 503 is retried only when it carries `Retry-After`, the server's sign
 that it clears with time (write-ahead-log backpressure, a committer
-starting); a 503 without it (no commit yet, no query role) fails at once.
+starting); a 503 without it (no commit yet, no query role, a stale lease)
+fails at once, as do the 500 and 501 of a server defect or an unsupported
+store.
 Reads and writes carrying an `Idempotency-Key` are retried on transport
 errors, timeouts, 429, 502, such a 503 and 504. Other writes are retried only
 on 429 and on such a 503 with rule `wal_backpressure`, which the server

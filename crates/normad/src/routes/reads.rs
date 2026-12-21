@@ -4,7 +4,7 @@
 //! they read for as long as they run (spec 07 §3.1).
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use axum::extract::{Path, RawQuery, State};
@@ -367,25 +367,53 @@ pub(super) fn change_json(r: &ChangeRow) -> Value {
            "uri": r.uri, "batch_id": r.batch_id, "cause": r.cause})
 }
 
-/// The principal the canonical rows record for a change: the author of the
-/// version, edge or mention an `add` creates, or the reviewer of a `review`
-/// when one principal reviewed the item in that commit; `None` for every
-/// other change (state rows record no principal).
-fn change_author(snap: &dyn SnapshotView, r: &ChangeRow) -> Option<String> {
+/// Who the canonical rows record as the author of a change of their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Author {
+    /// A principal: the `created_by` of the version, edge or mention an
+    /// `add` creates, or the reviewer of a `review`.
+    Principal(String),
+    /// The `source.producer` of an item written before format 3, which
+    /// stands for its author but need not be the batch's principal.
+    Producer(String),
+}
+
+impl Author {
+    fn of(created_by: Option<&String>, producer: &str) -> Self {
+        created_by.map_or_else(
+            || Self::Producer(producer.to_owned()),
+            |p| Self::Principal(p.clone()),
+        )
+    }
+
+    fn into_name(self) -> String {
+        match self {
+            Self::Principal(p) | Self::Producer(p) => p,
+        }
+    }
+}
+
+/// The author the canonical rows record for a change of its own: the
+/// author of the version, edge or mention an `add` creates, or the
+/// reviewer of a `review` when one principal reviewed the item in that
+/// commit; `None` for every other change (state, node, resolution,
+/// redirect, erasure and withdrawal rows record no principal).
+fn change_author(snap: &dyn SnapshotView, r: &ChangeRow) -> Option<Author> {
     match (r.op.as_str(), r.entity.as_str()) {
         ("add", "version") => VersionId::new(r.id)
             .and_then(|id| snap.version_content(id))
-            .map(|v| v.author().to_owned()),
+            .map(|v| Author::of(v.created_by.as_ref(), &v.source.producer)),
         ("add", "edge") => EdgeId::new(r.id)
             .and_then(|id| snap.edge_content(id))
-            .map(|e| e.author().to_owned()),
+            .map(|e| Author::of(e.created_by.as_ref(), &e.source.producer)),
         ("add", "mention") => MentionId::new(r.id)
             .and_then(|id| snap.mention_content(id))
-            .map(|m| m.author().to_owned()),
+            .map(|m| Author::of(m.created_by.as_ref(), &m.source.producer)),
         ("review", entity) => {
             let target = match entity {
                 "version" => TargetType::Version,
                 "edge" => TargetType::Edge,
+                "mention" => TargetType::Mention,
                 _ => return None,
             };
             let reviews = snap.reviews(target, r.id);
@@ -394,10 +422,45 @@ fn change_author(snap: &dyn SnapshotView, r: &ChangeRow) -> Option<String> {
                 .filter(|v| v.tx == r.tx)
                 .map(|v| v.principal.as_str());
             let first = principals.next()?;
-            principals.all(|p| p == first).then(|| first.to_owned())
+            principals
+                .all(|p| p == first)
+                .then(|| Author::Principal(first.to_owned()))
         }
         _ => None,
     }
+}
+
+/// The `created_by` of each of `rows`, the changes of one commit a caller
+/// may read: a row's own [`change_author`], else the principal of its
+/// batch. A batch is one principal's write, so any row of the same batch
+/// that records a principal names it for the batch's state, node and
+/// other rows; a batch no readable row names stays `None`.
+fn created_by(snap: &dyn SnapshotView, rows: &[&ChangeRow]) -> Vec<Option<String>> {
+    let own: Vec<Option<Author>> = rows.iter().map(|r| change_author(snap, r)).collect();
+    let mut batches: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for (r, a) in rows.iter().zip(&own) {
+        if let Some(Author::Principal(p)) = a {
+            batches
+                .entry(r.batch_id.as_str())
+                .and_modify(|seen| {
+                    if *seen != Some(p.as_str()) {
+                        *seen = None;
+                    }
+                })
+                .or_insert(Some(p.as_str()));
+        }
+    }
+    let batch_principal = |r: &ChangeRow| {
+        batches
+            .get(r.batch_id.as_str())
+            .copied()
+            .flatten()
+            .map(str::to_owned)
+    };
+    rows.iter()
+        .zip(own.iter().cloned())
+        .map(|(r, a)| a.map(Author::into_name).or_else(|| batch_principal(r)))
+        .collect()
 }
 
 pub(super) async fn changes(
@@ -470,23 +533,25 @@ pub(super) async fn read_changes(
             continue;
         };
         let rows = read_change_rows(&ctx.db.store, tx, state.snapshot()).await?;
-        for r in rows.iter().flatten() {
-            let visible = match snap {
-                None => true,
-                Some(s) => change_visible(s.snapshot(), r, &ctx.identity.labels),
-            };
-            if visible {
-                let mut row = change_json(r);
-                if include_created_by {
-                    if let Value::Object(m) = &mut row {
-                        m.insert(
-                            "created_by".to_owned(),
-                            json!(change_author(state.snapshot(), r)),
-                        );
-                    }
-                }
-                out.push(row);
+        let visible: Vec<&ChangeRow> = rows
+            .iter()
+            .flatten()
+            .filter(|r| snap.is_none_or(|s| change_visible(s.snapshot(), r, &ctx.identity.labels)))
+            .collect();
+        let authors = if include_created_by {
+            created_by(state.snapshot(), &visible)
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            vec![None; visible.len()]
+        };
+        for (r, author) in visible.into_iter().zip(authors) {
+            let mut row = change_json(r);
+            if let (Some(author), Value::Object(m)) = (author, &mut row) {
+                m.insert("created_by".to_owned(), json!(author));
             }
+            out.push(row);
         }
         next = t;
         t += 1;

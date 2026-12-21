@@ -1,7 +1,10 @@
 use bytes::Bytes;
 use normadb_types::ErrorCode;
 
-use super::{default_retry_config, map_err, ObjectStoreClient, S3ConditionalPut, S3Config};
+use super::{
+    default_retry_config, map_err, ObjectStoreClient, S3ConditionalPut, S3Config,
+    UNSUPPORTED_STORE_RULE,
+};
 
 fn generic(msg: &str) -> object_store::Error {
     object_store::Error::Generic {
@@ -93,4 +96,5 @@ async fn disabled_conditional_put_is_unavailable() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Unavailable);
+    assert_eq!(e.rule(), Some(UNSUPPORTED_STORE_RULE));
 }

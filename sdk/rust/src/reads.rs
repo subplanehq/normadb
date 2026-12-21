@@ -10,7 +10,7 @@ use crate::validate::{check_lookup, check_query, check_traverse};
 use crate::view::ReadView;
 use normadb_protocol::{
     BudgetConfig, ClosureRef, Direction, LookupRequest, LookupResponse, LookupResult, NodeId,
-    PatchField, QueryFilter, QueryInput, QueryRequest, QueryResult, RetrievalConfig,
+    PatchField, QueryFilter, QueryInput, QueryRequest, QueryResult, RetrievalConfig, ScanBudget,
     TraverseRequest, TraverseResponse, VersionProjection,
 };
 
@@ -430,6 +430,13 @@ impl<'a, M: ResponseMode> Traverse<'a, M> {
     /// Continues after a previous page's `next_cursor`.
     pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
         self.req.cursor = Some(cursor.into());
+        self
+    }
+
+    /// Sets `budget.max_bytes`: entries count toward it at their canonical
+    /// JSON length (attrs included), and a page cut short carries a cursor.
+    pub fn max_bytes(mut self, n: u32) -> Self {
+        self.req.budget = Some(ScanBudget { max_bytes: Some(n) });
         self
     }
 

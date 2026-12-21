@@ -20,8 +20,9 @@
 
 pub mod schema;
 
+use std::future::Future;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use normad::{AuthConfig, NormadApp, RunningServer, ServerConfig, StaticTokenEntry};
 use normadb_types::Permission;
@@ -245,23 +246,11 @@ impl Client {
         self.send_json("POST", path, body).await
     }
 
-    /// Posts a write under `key`, resending it after the advertised wait
-    /// while the server refuses it with a 503 carrying `Retry-After`, as a
-    /// client of the protocol does.
+    /// Posts a write under `key`, [`resent`] while the server refuses it
+    /// with a 503 carrying `Retry-After`.
     pub async fn post_keyed(&self, path: &str, body: &Value, key: &str) -> Resp {
-        let mut resp = self
-            .send_with("POST", path, body, &[("Idempotency-Key", key)])
-            .await;
-        for _ in 0..30 {
-            let Some(secs) = resp.header("retry-after").filter(|_| resp.status == 503) else {
-                break;
-            };
-            tokio::time::sleep(Duration::from_secs(secs.parse().unwrap())).await;
-            resp = self
-                .send_with("POST", path, body, &[("Idempotency-Key", key)])
-                .await;
-        }
-        resp
+        let header = [("Idempotency-Key", key)];
+        resent(|| self.send_with("POST", path, body, &header)).await
     }
 
     pub async fn patch(&self, path: &str, body: &Value) -> Resp {
@@ -290,6 +279,68 @@ impl Client {
             }
         }
         panic!("batch {id} did not finish");
+    }
+}
+
+/// How long [`resent`] keeps resending a refused request.
+const RESEND_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Sends a request again after the advertised wait while the server
+/// refuses it with a 503 carrying `Retry-After`, as a client of the
+/// protocol does, until [`RESEND_DEADLINE`]. A server under the tests'
+/// short fence timing bounds each fenced write far below a loaded disk's
+/// fsync latency, so any write it fences may be refused that way; only a
+/// request whose repeat is harmless (keyed, or idempotent) is resent.
+pub async fn resent<F, Fut>(send: F) -> Resp
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Resp>,
+{
+    let deadline = Instant::now() + RESEND_DEADLINE;
+    loop {
+        let resp = send().await;
+        let wait = resp
+            .header("retry-after")
+            .filter(|_| resp.status == 503)
+            .and_then(|s| s.parse().ok());
+        match wait {
+            Some(secs) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            }
+            _ => return resp,
+        }
+    }
+}
+
+/// [`committed`] on a server under the tests' short fence timing: each
+/// step is [`resent`], and a batch whose commit is rejected `unavailable`
+/// (a fenced write outlived its bound; nothing of it is committed) runs
+/// again from a new batch, until [`RESEND_DEADLINE`].
+pub async fn committed_resent(c: &Client, db: &str, tables: &[(&str, Vec<Value>)]) -> Value {
+    let deadline = Instant::now() + RESEND_DEADLINE;
+    loop {
+        let producer = serde_json::json!({"producer": "http-test"});
+        let batches = format!("/v1/db/{db}/batches");
+        let id = resent(|| c.post(&batches, &producer)).await.ok(201)["batch_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for (t, rows) in tables {
+            let path = format!("/v1/db/{db}/batches/{id}/records/{t}");
+            let body = ndjson(rows);
+            resent(|| c.put_raw(&path, "application/x-ndjson", &body))
+                .await
+                .ok(200);
+        }
+        let commit = format!("/v1/db/{db}/batches/{id}/commit");
+        let empty = serde_json::json!({});
+        resent(|| c.post(&commit, &empty)).await.ok(202);
+        let st = c.wait_batch(db, &id).await;
+        let transient = st["state"] == "rejected" && st["error"]["code"] == "unavailable";
+        if !(transient && Instant::now() < deadline) {
+            assert_eq!(st["state"], "committed", "{st}");
+            return st;
+        }
     }
 }
 

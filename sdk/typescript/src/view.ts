@@ -166,6 +166,8 @@ export interface TraverseOptions extends ReadParams, CallOptions {
   limit?: number | null;
   /** The previous page's `next_cursor`. */
   cursor?: string | null;
+  /** The page's byte budget: entries count toward `max_bytes` at their JCS length, attrs included; default 4 MiB. */
+  budget?: { max_bytes?: number | null };
   /** Include each edge's `attrs` on its entry: every key or the listed keys. */
   include_attrs?: AttrSelection;
   /** Include each edge's `source` on its entry. */

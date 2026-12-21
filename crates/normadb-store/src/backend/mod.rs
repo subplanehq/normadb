@@ -76,7 +76,7 @@ pub use permit::{
 pub(crate) use retry::map_err;
 pub use retry::{
     default_retry_config, default_write_bound, is_missing_object, MISSING_OBJECT_RULE,
-    STORE_REQUEST_TIMEOUT,
+    STORE_REQUEST_TIMEOUT, UNSUPPORTED_STORE_RULE,
 };
 pub(crate) use verify::read_local_file;
 pub use verify::verify_bytes;

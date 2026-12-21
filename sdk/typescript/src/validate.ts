@@ -319,10 +319,11 @@ export function check_lookup(req: LookupRequest): void {
   check_attrs(req.include_attrs);
 }
 
-/** Checks a traverse locally: its page `limit`. */
+/** Checks a traverse locally: its page `limit` and byte budget. */
 export function check_traverse(req: TraverseRequest): void {
   check_read(req);
   ensure(in_range(req.limit, MAX_PAGE), "limit", "limit must be 1 to 1000");
+  ensure(req.budget?.max_bytes !== 0, "budget.max_bytes", "budget.max_bytes must be at least 1");
   check_attrs(req.include_attrs);
 }
 

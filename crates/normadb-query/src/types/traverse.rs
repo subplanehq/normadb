@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::pack::{NodeOut, ResponseContext};
 use super::projection::{EdgeDetails, VersionProjection};
 use super::query::impl_read_params;
+use super::scan::ScanBudget;
 
 /// The largest traverse page.
 pub const MAX_TRAVERSE_PAGE: u32 = 1_000;
@@ -57,6 +58,12 @@ pub struct TraverseRequest {
     /// Include each edge's `source` on its entry.
     #[serde(default)]
     pub include_source: bool,
+    /// The page's byte budget: entries count toward `max_bytes` at their
+    /// canonical JSON length, as edge scan rows do, so a page ends early
+    /// (with a cursor) when the next entry would not fit; a page always
+    /// holds at least one entry.
+    #[serde(default)]
+    pub budget: ScanBudget,
     /// Opt-in edge metadata: `include_attrs` adds `attrs`, and
     /// `include_reviews`, `include_created_by`, `include_committed_at` and
     /// `include_batch_id` add the [`EdgeDetails`] fields; every entry carries

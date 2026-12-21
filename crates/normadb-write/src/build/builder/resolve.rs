@@ -19,7 +19,7 @@ use normadb_types::{
 };
 use serde_json::json;
 
-use super::authority::{check_permissions, rejections, unrecorded};
+use super::authority::{check_permissions, refusals, unrecorded, Refusal};
 use super::TouchSet;
 use crate::build::erasure::{erasure_closure, erasure_node};
 use crate::build::ids::{AssignedIds, IdAllocator, IdReservation};
@@ -188,10 +188,10 @@ struct Planner<'a> {
     mention_refs: BTreeMap<String, MentionId>,
     mention_ids: Vec<Option<MentionId>>,
     batch_mentions: BTreeSet<MentionId>,
-    /// Items the batch rejects although another principal created them and
-    /// carries no `reject` review of, each with the first state change
-    /// that rejects it.
-    rejections: Vec<(usize, TargetId)>,
+    /// Items the batch rejects or retracts although another principal
+    /// created them and carries no `reject` review of, each with the first
+    /// row that does.
+    refusals: Vec<Refusal>,
 }
 
 fn err_at(table: &str, row: usize, msg: impl Into<String>) -> ErrorDetail {
@@ -1133,15 +1133,15 @@ impl<'a> Planner<'a> {
                 tx: self.tx,
             });
         }
-        for (row, t) in std::mem::take(&mut self.rejections) {
+        for r in std::mem::take(&mut self.refusals) {
             let next = self.ids.review();
-            let Some(review_id) = self.check("state_changes", row, next) else {
+            let Some(review_id) = self.check(r.table.name(), r.row, next) else {
                 continue;
             };
             self.data.reviews.push(ReviewRow {
                 review_id,
-                target_type: target_type_name(t.target_type).to_owned(),
-                target_id: t.id,
+                target_type: target_type_name(r.target.target_type).to_owned(),
+                target_id: r.target.id,
                 principal: self.principal.principal.clone(),
                 principal_class: self.principal.principal_class.clone(),
                 verdict: "reject".to_owned(),
@@ -1240,9 +1240,9 @@ pub fn plan_batch(
     reservation: IdReservation,
     principal: &Identity,
 ) -> Result<BatchPlan> {
-    let rejections = rejections(batch, snapshot, principal);
-    check_permissions(batch, &rejections, principal)?;
-    let rejections = unrecorded(batch, rejections);
+    let refusals = refusals(batch, snapshot, principal);
+    check_permissions(batch, &refusals, principal)?;
+    let refusals = unrecorded(batch, refusals);
     let mut ids = IdAllocator::new(reservation);
     let segment_id = ids.segment()?;
     let mut p = Planner {
@@ -1279,7 +1279,7 @@ pub fn plan_batch(
         mention_refs: BTreeMap::new(),
         mention_ids: Vec::with_capacity(batch.mentions.len()),
         batch_mentions: BTreeSet::new(),
-        rejections,
+        refusals,
     };
     let mut expect_txs = Vec::new();
     let mut immediate = Vec::new();

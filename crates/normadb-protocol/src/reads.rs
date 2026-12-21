@@ -60,7 +60,9 @@ pub struct ChangeRow {
     /// The principal the canonical rows record for the change, with
     /// `include_created_by`: the author of the version, edge or mention an
     /// `add` creates, or the reviewer of a `review` when one principal
-    /// reviewed the item in that commit; `None` otherwise.
+    /// reviewed the item in that commit. Any other row (state, node and
+    /// the rest record no principal) carries the principal of its batch
+    /// when another readable row of the batch names it; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
 }

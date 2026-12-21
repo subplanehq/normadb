@@ -549,6 +549,8 @@ export interface TraverseRequest extends ReadParams {
   limit?: number | null;
   /** The previous page's `next_cursor`. */
   cursor?: string | null;
+  /** The page's byte budget: entries count toward `max_bytes` at their JCS length, attrs included; default 4 MiB. */
+  budget?: { max_bytes?: number | null };
   /** Include each edge's `attrs` on its entry: every key or the listed keys. */
   include_attrs?: AttrSelection;
   /** Include each edge's `source` on its entry. */
@@ -631,7 +633,11 @@ export interface ChangeRow {
   batch_id: BatchId;
   /** `request`, `trigger:<name>` or `rollback`. */
   cause: string;
-  /** With `include_created_by`: the author of the version, edge or mention an `add` creates, or the reviewer of a `review`; `null` where no principal is recorded. */
+  /**
+   * With `include_created_by`: the author of the version, edge or mention an `add` creates, or the
+   * reviewer of a `review`; any other row (state, node and the rest) carries the principal of its
+   * batch when another readable row of the batch names it, and `null` otherwise.
+   */
   created_by?: string | null;
 }
 

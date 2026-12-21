@@ -54,6 +54,24 @@ pub fn is_missing_object(e: &NormaError) -> bool {
             .any(|d| d.rule.as_deref() == Some(MISSING_OBJECT_RULE))
 }
 
+/// The rule of the `unavailable` error for an operation the configured
+/// object store does not support (create-if-absent, or aborting a
+/// multipart upload without the store's multipart API): retrying never
+/// clears it, only another store configuration does.
+pub const UNSUPPORTED_STORE_RULE: &str = "unsupported_store";
+
+/// The `unavailable` error, rule [`UNSUPPORTED_STORE_RULE`], for an
+/// operation the store does not support.
+#[cold]
+#[inline(never)]
+pub(crate) fn unsupported(message: String) -> NormaError {
+    NormaError::with_details(
+        ErrorCode::Unavailable,
+        message.clone(),
+        vec![ErrorDetail::rule(UNSUPPORTED_STORE_RULE, message)],
+    )
+}
+
 #[cold]
 #[inline(never)]
 fn missing_object(what: &str) -> NormaError {

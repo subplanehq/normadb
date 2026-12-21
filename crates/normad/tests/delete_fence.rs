@@ -3,7 +3,8 @@
 //! node or an evicted handle's committer, even into a database created
 //! again at the same location; a holder that never lets go does not stall
 //! the deletion, and a deletion resumed after an interruption waits the
-//! fence again.
+//! fence again. Writes that must land resend after a refusal that carries
+//! `Retry-After`, since the test write bound is far below a loaded disk's.
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -88,7 +89,7 @@ async fn another_node_cannot_write_after_a_deletion() {
     let ca = Client::new(a.addr(), Some("alice-token"));
     let cb = Client::new(b.addr(), Some("alice-token"));
     create(&ca, "t-two").await;
-    cb.post("/v1/db/t-two/mutate", &node("/us/ny/lab/b1"))
+    cb.post_keyed("/v1/db/t-two/mutate", &node("/us/ny/lab/b1"), "b1")
         .await
         .ok(200);
 
@@ -116,7 +117,7 @@ async fn a_database_created_again_refuses_the_old_one_s_writer() {
     let ca = Client::new(a.addr(), Some("alice-token"));
     let cb = Client::new(b.addr(), Some("alice-token"));
     let old = create(&ca, "t-again").await;
-    cb.post("/v1/db/t-again/mutate", &node("/us/ny/lab/b1"))
+    cb.post_keyed("/v1/db/t-again/mutate", &node("/us/ny/lab/b1"), "b1")
         .await
         .ok(200);
 
@@ -149,7 +150,7 @@ async fn an_evicted_handle_s_committer_cannot_write_after_a_deletion() {
     let server = start(config).await;
     let c = Client::new(server.addr(), Some("alice-token"));
     create(&c, "t-orphan").await;
-    c.post("/v1/db/t-orphan/mutate", &node("/us/ny/lab/n1"))
+    c.post_keyed("/v1/db/t-orphan/mutate", &node("/us/ny/lab/n1"), "n1")
         .await
         .ok(200);
     let handle = server.state().database("t-orphan").unwrap();
@@ -191,7 +192,7 @@ async fn a_deletion_completes_while_a_holder_never_lets_go() {
     let server = start(config).await;
     let c = Client::new(server.addr(), Some("alice-token"));
     create(&c, "t-hang").await;
-    c.post("/v1/db/t-hang/mutate", &node("/us/ny/lab/n1"))
+    c.post_keyed("/v1/db/t-hang/mutate", &node("/us/ny/lab/n1"), "n1")
         .await
         .ok(200);
     let held = server.state().database("t-hang").unwrap();

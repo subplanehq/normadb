@@ -87,7 +87,9 @@ A `ReadView` has no write or admin members. Only `Database` has them.
   Versions carry their full text only with `{ include_text: true }` (off by
   default in every SDK).
 - `text(version_id, { byte_start, byte_len })` and
-  `traverse(uri, { direction, kinds, limit, cursor })` each fetch one page.
+  `traverse(uri, { direction, kinds, limit, cursor, budget })` each fetch one
+  page; a traverse's `budget.max_bytes` counts whole entries, attrs
+  included, as edge scans do, and a page it cuts short carries a cursor.
 - `scan(...)` and `changes({ from_tx })` return lazy `Pager`s. Iterate them
   with `for await`, or call `collect_all()`; they follow the cursors.
   `changes` stops at the view's `tx` when the view is pinned.
@@ -195,6 +197,9 @@ set it `rejected`: on an item you created that is a withdrawal, needing only
 is a rejection: it needs `review` (else `forbidden` with rule
 `reject_needs_review`) and records a `reject` review. A reviewer can also
 reject with `review(target, { verdict: "reject", apply: true })`.
+`retract_version` / `retract_edge` follow the same rule for a `verified`
+item: its creator retracts it with `write` and no review; anyone else needs
+`review` and records a `reject` review.
 
 ### Batches
 
@@ -246,7 +251,9 @@ server's `Retry-After` in seconds (capped at 30 s).
 
 - A 503 is retried only when it carries `Retry-After`, the server's sign
   that it clears with time (write-ahead-log backpressure, a committer
-  starting); a 503 without it (no commit yet, no query role) fails at once.
+  starting); a 503 without it (no commit yet, no query role, a stale lease)
+  fails at once, as do the 500 and 501 of a server defect or an unsupported
+  store.
   `err.retry_after` holds the header's seconds (capped at 30), or `null`.
 - Safe requests retry on transport errors, timeouts, 429, 502, such a 503
   and 504. Safe requests are GETs, read POSTs, and any request carrying an

@@ -1,10 +1,13 @@
 //! HTTP error responses: the exact envelope and status of spec 08 §8,
 //! with a short fix for the common rules and `Retry-After` on every
-//! refusal that clears with time.
+//! refusal that clears with time. An `unavailable` refusal that never
+//! clears by itself carries no `Retry-After`, and one that is a defect or
+//! a missing capability of the server answers 500 or 501, not 503.
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use normadb_store::WRITE_PERMIT_RULE;
+use normadb_maint::STALE_LEASE_RULE;
+use normadb_store::{BLOCKING_RUNTIME_RULE, UNSUPPORTED_STORE_RULE, WRITE_PERMIT_RULE};
 use normadb_types::{ErrorCode, ErrorDetail, NormaError};
 use normadb_write::commit::{BACKPRESSURE_RULE, DUPLICATE_REVIEW_RULE};
 
@@ -20,17 +23,25 @@ pub const NO_COMMIT_RULE: &str = "no_commit";
 /// role, serves it.
 pub const QUERY_ROLE_RULE: &str = "query_role";
 
-/// Seconds a client waits before retrying an `unavailable` refusal, or
-/// `None` when the refusal cannot clear by itself and must not be retried:
-/// a full write-ahead log waits for the flush the refusal started, every
-/// other refusal that clears with time (a timeout, a store or committer
-/// error, a committer starting, a missing object or stale sidecar under
-/// maintenance) one second.
-fn retry_after_secs(rule: Option<&str>) -> Option<u32> {
+/// The status of an `unavailable` refusal and the seconds a client waits
+/// before retrying it, or `None` when it cannot clear by itself and must
+/// not be retried. A full write-ahead log waits for the flush the refusal
+/// started; every other refusal that clears with time (a timeout, a store
+/// or committer error, a committer starting, a missing object or stale
+/// sidecar under maintenance) one second. A database without a commit, a
+/// node without the query role and a stale lease stay 503 without
+/// `Retry-After` (another node, or another request, is the way on); a
+/// store that lacks an operation NormaDB needs is 501 and blocking I/O in
+/// the wrong runtime, a server defect, 500.
+fn unavailable_refusal(rule: Option<&str>) -> (StatusCode, Option<u32>) {
     match rule {
-        Some(BACKPRESSURE_RULE) => Some(2),
-        Some(NO_COMMIT_RULE | QUERY_ROLE_RULE) => None,
-        _ => Some(1),
+        Some(BACKPRESSURE_RULE) => (StatusCode::SERVICE_UNAVAILABLE, Some(2)),
+        Some(NO_COMMIT_RULE | QUERY_ROLE_RULE | STALE_LEASE_RULE) => {
+            (StatusCode::SERVICE_UNAVAILABLE, None)
+        }
+        Some(UNSUPPORTED_STORE_RULE) => (StatusCode::NOT_IMPLEMENTED, None),
+        Some(BLOCKING_RUNTIME_RULE) => (StatusCode::INTERNAL_SERVER_ERROR, None),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, Some(1)),
     }
 }
 
@@ -76,6 +87,14 @@ fn rule_hint(rule: &str) -> Option<&'static str> {
         }
         NO_COMMIT_RULE => "create the database again or repair its storage; retrying does not help",
         QUERY_ROLE_RULE => "send reads to a node with the query role",
+        STALE_LEASE_RULE => {
+            "read at the current head, or from another node; retrying this commit here does not help"
+        }
+        UNSUPPORTED_STORE_RULE => {
+            "configure an object store with create-if-absent and multipart support; retrying does \
+             not help"
+        }
+        BLOCKING_RUNTIME_RULE => "report this server defect; retrying does not help",
         "stale_sidecar" => "retry later; background maintenance is rebuilding the index",
         "flush_removal" | "group_conflict" => {
             "send the request again; a concurrent commit got in first"
@@ -197,17 +216,18 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let Self { error, tx } = self;
         let code = error.code();
-        let retry_after = code
-            .is_retryable()
-            .then(|| retry_after_secs(error.rule()))
-            .flatten();
+        let fallback =
+            StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let (status, retry_after) = if code == ErrorCode::Unavailable {
+            unavailable_refusal(error.rule())
+        } else {
+            (fallback, None)
+        };
         let error = match (error.hint(), error.rule().and_then(rule_hint)) {
             (None, Some(hint)) => error.with_hint(hint),
             _ => error,
         };
         let storage = StorageNotFound::of(&error);
-        let status =
-            StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         if status.is_server_error() {
             tracing::warn!(%code, message = error.message(), "request failed");
         } else {
@@ -310,6 +330,26 @@ mod tests {
             assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(retry_after(&r), None, "{rule} cannot clear by itself");
             assert_eq!(v["error"]["rule"], rule);
+            assert!(v["error"]["hint"].is_string(), "{v}");
+        }
+
+        let permanent = |rule: &str| {
+            NormaError::with_details(
+                ErrorCode::Unavailable,
+                "permanent",
+                vec![ErrorDetail::rule(rule, "permanent")],
+            )
+        };
+        for (rule, status) in [
+            (UNSUPPORTED_STORE_RULE, StatusCode::NOT_IMPLEMENTED),
+            (BLOCKING_RUNTIME_RULE, StatusCode::INTERNAL_SERVER_ERROR),
+            (STALE_LEASE_RULE, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let (r, v) = render(permanent(rule).into()).await;
+            assert_eq!(r.status(), status, "{rule}");
+            assert_eq!(retry_after(&r), None, "{rule} cannot clear by itself");
+            assert_eq!(v["error"]["code"], "unavailable", "{v}");
+            assert_eq!(v["error"]["rule"], rule, "{v}");
             assert!(v["error"]["hint"].is_string(), "{v}");
         }
 

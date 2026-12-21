@@ -692,7 +692,9 @@ class HeadInfo:
 class Change:
     """A change-log row. ``created_by`` is set with ``include_created_by``:
     the author of the version, edge or mention an ``add`` creates, or the
-    reviewer of a ``review``; ``None`` where no principal is recorded."""
+    reviewer of a ``review``; any other row (state, node and the rest)
+    carries the principal of its batch when another readable row of the
+    batch names it, and ``None`` otherwise."""
 
     tx: int = 0
     seq: int = 0
