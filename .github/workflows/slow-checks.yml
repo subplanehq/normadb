@@ -70,6 +70,7 @@ jobs:
         run: |
           cargo test --locked --no-run -p normadb-store --test s3_compat
           cargo test --locked --no-run -p normadb-maint --test chaos
+          cargo test --locked --no-run -p normadb-conformance --test requests
       - name: Wait for RustFS (health check on :9000)
         run: |
           for _ in $(seq 1 60); do
@@ -90,6 +91,8 @@ jobs:
         run: cargo test --locked -p normadb-store --test s3_compat
       - name: normadb-maint chaos (live RustFS)
         run: cargo test --locked -p normadb-maint --test chaos
+      - name: normadb-conformance request-count gate (live RustFS)
+        run: cargo test --locked -p normadb-conformance --test requests -- --nocapture
       - name: RustFS logs
         if: failure()
         run: docker logs rustfs

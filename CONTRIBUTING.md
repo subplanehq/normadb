@@ -113,8 +113,9 @@ cd sdk/python && uvx --python 3.12 mypy==2.4.1 --strict src
 
 ### Live S3 suites
 
-`just s3-live` runs `s3_compat` and `chaos` against `NORMADB_S3_ENDPOINT`
-(without it they run against an in-process mock). Start RustFS with Docker or
+`just s3-live` runs `s3_compat`, `chaos` and the conformance request-count
+gate (`requests`) against `NORMADB_S3_ENDPOINT` (without it they run against
+an in-process mock, or a local directory for `requests`). Start RustFS with Docker or
 the standalone binary, then create the bucket:
 
 ```sh
