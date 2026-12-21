@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use normadb_maint::LeaseManager;
 use normadb_query::QueryEngine;
@@ -358,8 +358,20 @@ impl DbHandle {
 
     /// Bounds how many commits' query state the engine caches.
     #[must_use]
-    pub fn with_max_cached_commits(mut self, max: usize) -> Self {
-        self.engine = QueryEngine::new(Arc::clone(&self.store)).with_max_cached_commits(max);
+    pub fn with_max_cached_commits(self, max: usize) -> Self {
+        self.with_engine(|e| e.with_max_cached_commits(max))
+    }
+
+    /// Lets reads without `tx` serve the newest head confirmed up to `max`
+    /// ago ([`QueryEngine::with_max_staleness`]).
+    #[must_use]
+    pub fn with_read_max_staleness(self, max: Duration) -> Self {
+        self.with_engine(|e| e.with_max_staleness(max))
+    }
+
+    fn with_engine(mut self, configure: impl FnOnce(QueryEngine) -> QueryEngine) -> Self {
+        let engine = std::mem::replace(&mut self.engine, QueryEngine::new(Arc::clone(&self.store)));
+        self.engine = configure(engine);
         self
     }
 

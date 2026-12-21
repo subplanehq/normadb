@@ -259,6 +259,12 @@ pub struct ServerConfig {
     /// read, keeping the handle open. Default: never.
     #[serde(default)]
     pub lease_idle_secs: Option<u64>,
+    /// How long, in milliseconds, a read without `tx` may serve the newest
+    /// head this process confirmed (by listing the manifest log or by
+    /// committing) instead of listing again. Responses name the `tx` they
+    /// served. Default 0: every such read lists the log.
+    #[serde(default)]
+    pub read_max_staleness_ms: u64,
     /// How many commits' query state each database without its own
     /// `max_cached_commits` caches (default: the engine's).
     #[serde(default)]
@@ -299,6 +305,7 @@ impl Default for ServerConfig {
             committer_idle_secs: None,
             handle_idle_secs: None,
             lease_idle_secs: None,
+            read_max_staleness_ms: 0,
             default_max_cached_commits: None,
             maintenance_concurrency: None,
             metrics_db_label_mode: None,

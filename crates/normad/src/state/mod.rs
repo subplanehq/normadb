@@ -392,7 +392,8 @@ impl AppState {
     ) -> Result<DbHandle, NormaError> {
         let mut h = DbHandle::new(name, storage, store, self.writer_id().to_owned())
             .with_metrics(Arc::clone(&self.metrics))
-            .with_dirty_queue(Arc::clone(&self.dirty));
+            .with_dirty_queue(Arc::clone(&self.dirty))
+            .with_read_max_staleness(Duration::from_millis(self.config.read_max_staleness_ms));
         if let Some(n) = max_cached_commits.or(self.config.default_max_cached_commits) {
             h = h.with_max_cached_commits(n);
         }
