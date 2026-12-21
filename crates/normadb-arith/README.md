@@ -13,11 +13,13 @@ here; no floating point reaches a persisted or compared value.
   and a scalar path that must agree exactly.
 - `hash`: SHA-256, CRC32C and xxHash64 helpers.
 - `bloom`, `roaring_canon`: Bloom filters and canonical Roaring bitmaps.
+- `heap`: `CountingAlloc`, a `System` wrapper counting live heap bytes and
+  their peak, installed by tests that hold a path to a memory ceiling.
 
 ## Unsafe
 
-This crate holds the only `unsafe` in the workspace: the AVX2 dot kernel and
-`bytes_as_i8`. Each site carries `#[expect(unsafe_code, reason = "...")]`
+This crate holds the only `unsafe` in the workspace: the AVX2 dot kernel,
+`bytes_as_i8` and the `GlobalAlloc` impl of `CountingAlloc`. Each site carries `#[expect(unsafe_code, reason = "...")]`
 and a `// SAFETY:` comment. New `unsafe` needs a design decision.
 
 ## Tests
