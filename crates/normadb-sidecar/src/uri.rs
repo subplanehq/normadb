@@ -10,21 +10,14 @@
 //! `shared` is 0 for the first URI of every block of 32, so a block can be
 //! decoded from its index offset alone.
 
-use std::ops::Range;
-use std::sync::Arc;
-
 use bytes::Bytes;
 use normadb_arith::bloom::BloomFilter;
 use normadb_types::{NodeId, Result};
 
 use crate::container::{ContainerParams, NrmxReader, NrmxWriter, SidecarKind};
-use crate::lazy::{FetchedRanges, NrmxSections};
 use crate::le::{
     check_sorted, corrupt, element_count, invalid, partition_point, rd_u16, to_u64, try_rd_u16,
     u64_at, u64_to_usize,
-};
-use crate::paged::{
-    open_resident, PagePlan, PageSet, PagedBuild, PagedOpen, PagedSection, PagedStream,
 };
 
 /// URIs per index block.
@@ -169,36 +162,7 @@ impl UriSidecar {
             ufilt,
             blocks,
         };
-        let mut pos = 0usize;
-        let mut i = 0usize;
-        let mut prev: Vec<u8> = Vec::new();
-        let mut cur: Vec<u8> = Vec::new();
-        while pos < s.ustr.len() {
-            if i.is_multiple_of(URI_BLOCK) {
-                if i / URI_BLOCK >= blocks || u64_to_usize(u64_at(&s.uidx, i / URI_BLOCK))? != pos {
-                    return Err(corrupt("uidx does not match ustr blocks"));
-                }
-                if try_rd_u16(&s.ustr, pos).ok_or_else(|| corrupt("ustr truncated"))? != 0 {
-                    return Err(corrupt("ustr block does not start with shared = 0"));
-                }
-            }
-            let d = decode_from(&s.ustr, pos, &prev, &mut cur)?;
-            if d.node == 0 {
-                return Err(corrupt("URI maps to node 0"));
-            }
-            if std::str::from_utf8(&cur).is_err() {
-                return Err(corrupt("URI is not UTF-8"));
-            }
-            if i > 0 && cur <= prev {
-                return Err(corrupt("ustr is not strictly ascending"));
-            }
-            std::mem::swap(&mut prev, &mut cur);
-            pos = d.next;
-            i += 1;
-        }
-        if i.div_ceil(URI_BLOCK) != blocks {
-            return Err(corrupt("uidx has the wrong number of blocks"));
-        }
+        validate_ustr(&s.uidx, blocks, &s.ustr)?;
         Ok(s)
     }
 
@@ -290,369 +254,41 @@ impl UriSidecar {
 /// Index blocks per page of a paged `ustr` (2,048 URIs).
 pub const URI_PAGE_BLOCKS: usize = 64;
 
-#[derive(Debug, Default)]
-struct UriFences {
-    bytes: Vec<u8>,
-    ends: Vec<usize>,
-    last: Vec<u8>,
-}
-
-impl UriFences {
-    #[inline]
-    fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    fn first(&self, page: usize) -> &[u8] {
-        let start = page
-            .checked_sub(1)
-            .and_then(|p| self.ends.get(p).copied())
-            .unwrap_or(0);
-        let end = self.ends.get(page).copied().unwrap_or(start);
-        self.bytes.get(start..end).unwrap_or_default()
-    }
-
-    fn push(&mut self, uri: &[u8]) {
-        self.bytes.extend_from_slice(uri);
-        self.ends.push(self.bytes.len());
-    }
-
-    fn heap_bytes(&self) -> u64 {
-        to_u64(
-            self.bytes
-                .len()
-                .saturating_add(self.ends.len().saturating_mul(8))
-                .saturating_add(self.last.len()),
-        )
-    }
-}
-
-#[derive(Debug)]
-struct UriPageCheck {
-    uidx: Bytes,
-    blocks: usize,
-    starts: Vec<usize>,
-    prev: Vec<u8>,
-    cur: Vec<u8>,
-    entries: usize,
-    fences: UriFences,
-}
-
-impl UriPageCheck {
-    fn check(&mut self, page_index: usize, page: &[u8]) -> Result<()> {
-        let page_start = self
-            .starts
-            .get(page_index)
-            .copied()
-            .ok_or_else(|| corrupt("no such ustr page"))?;
-        let mut pos = 0usize;
-        while pos < page.len() {
-            let i = self.entries;
-            if i.is_multiple_of(URI_BLOCK) {
-                let b = i / URI_BLOCK;
-                if b >= self.blocks || u64_to_usize(u64_at(&self.uidx, b))? != page_start + pos {
-                    return Err(corrupt("uidx does not match ustr blocks"));
-                }
-                if try_rd_u16(page, pos).ok_or_else(|| corrupt("ustr truncated"))? != 0 {
-                    return Err(corrupt("ustr block does not start with shared = 0"));
-                }
+/// Checks a whole `ustr` against `uidx`: every index block starts at its
+/// offset with `shared = 0`, every URI is UTF-8, maps to a node and sorts
+/// strictly after the one before.
+fn validate_ustr(uidx: &[u8], blocks: usize, ustr: &[u8]) -> Result<()> {
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    let mut prev: Vec<u8> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    while pos < ustr.len() {
+        if i.is_multiple_of(URI_BLOCK) {
+            if i / URI_BLOCK >= blocks || u64_to_usize(u64_at(uidx, i / URI_BLOCK))? != pos {
+                return Err(corrupt("uidx does not match ustr blocks"));
             }
-            let d = decode_from(page, pos, &self.prev, &mut self.cur)?;
-            if d.node == 0 {
-                return Err(corrupt("URI maps to node 0"));
-            }
-            if std::str::from_utf8(&self.cur).is_err() {
-                return Err(corrupt("URI is not UTF-8"));
-            }
-            if i > 0 && self.cur <= self.prev {
-                return Err(corrupt("ustr is not strictly ascending"));
-            }
-            if pos == 0 {
-                self.fences.push(&self.cur);
-            }
-            std::mem::swap(&mut self.prev, &mut self.cur);
-            pos = d.next;
-            self.entries += 1;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<UriFences> {
-        if self.entries.div_ceil(URI_BLOCK) != self.blocks {
-            return Err(corrupt("uidx has the wrong number of blocks"));
-        }
-        self.fences.last = self.prev;
-        self.fences.bytes.shrink_to_fit();
-        self.fences.ends.shrink_to_fit();
-        Ok(self.fences)
-    }
-}
-
-/// A URI sidecar whose `ustr` may stay in the file and be read by pages of
-/// [`URI_PAGE_BLOCKS`] index blocks ([`crate::paged`]). Only the first URI
-/// of every page, and the last URI, are held; `uidx` is read while opening
-/// and dropped, and `ufilt` is used only when resident. A lookup reads one
-/// page.
-#[derive(Clone, Debug)]
-pub struct LazyUriSidecar {
-    ustr: PagedSection,
-    fences: Arc<UriFences>,
-    ufilt: Option<Arc<BloomFilter>>,
-}
-
-/// [`LazyUriSidecar`] being opened: `ustr` is streamed once.
-#[derive(Debug)]
-pub struct LazyUriOpener {
-    stream: PagedStream,
-    check: UriPageCheck,
-    ufilt: Option<BloomFilter>,
-}
-
-impl PagedOpen for LazyUriOpener {
-    type Reader = LazyUriSidecar;
-
-    fn stream_ranges(&self, max_chunk: u64) -> Vec<Range<u64>> {
-        self.stream.stream_ranges(max_chunk)
-    }
-
-    fn feed(&mut self, range: Range<u64>, bytes: &[u8]) -> Result<()> {
-        let Self { stream, check, .. } = self;
-        stream.feed(range, bytes, |_, p, page| check.check(p, page))
-    }
-
-    fn finish(self) -> Result<LazyUriSidecar> {
-        let ustr = self
-            .stream
-            .finish()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| corrupt("URI sidecar without ustr"))?;
-        Ok(LazyUriSidecar {
-            ustr,
-            fences: Arc::new(self.check.finish()?),
-            ufilt: self.ufilt.map(Arc::new),
-        })
-    }
-}
-
-impl LazyUriSidecar {
-    /// Starts opening a partially resident container: `uidx` must be
-    /// resident; `ustr` is validated here when resident, else as it is
-    /// streamed; `ufilt` is validated and used when resident.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the container is of another kind, `uidx` is not
-    /// resident, or a resident section fails validation.
-    pub fn opener(s: &NrmxSections) -> Result<LazyUriOpener> {
-        s.expect_kind(SidecarKind::Uri)?;
-        let uidx = s.resident("uidx")?;
-        let blocks = element_count(&uidx, 8, "uidx")?;
-        check_sorted(blocks, true, |i| u64_at(&uidx, i), "uidx")?;
-        let ufilt = match s.resident("ufilt") {
-            Ok(b) => Some(BloomFilter::from_bytes(&b)?),
-            Err(_) => None,
-        };
-        let starts = (0..blocks)
-            .step_by(URI_PAGE_BLOCKS)
-            .map(|b| u64_to_usize(u64_at(&uidx, b)))
-            .collect::<Result<Vec<usize>>>()?;
-        let mut stream = PagedStream::default();
-        let b = stream.push(PagedBuild::new(s, "ustr", starts.clone())?);
-        let mut check = UriPageCheck {
-            uidx,
-            blocks,
-            fences: UriFences {
-                ends: Vec::with_capacity(starts.len()),
-                ..UriFences::default()
-            },
-            starts,
-            prev: Vec::new(),
-            cur: Vec::new(),
-            entries: 0,
-        };
-        stream
-            .build_mut(b)?
-            .feed_resident(|p, page| check.check(p, page))?;
-        Ok(LazyUriOpener {
-            stream,
-            check,
-            ufilt,
-        })
-    }
-
-    /// Opens and validates a whole file, every section resident.
-    ///
-    /// # Errors
-    ///
-    /// As [`UriSidecar::open`].
-    pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
-        open_resident(Self::opener(&NrmxSections::open(bytes)?)?)
-    }
-
-    /// Whether `ustr` stays in the file.
-    #[must_use]
-    #[inline]
-    pub fn is_paged(&self) -> bool {
-        !self.ustr.is_resident()
-    }
-
-    /// The number of `ustr` pages.
-    #[must_use]
-    #[inline]
-    pub fn page_count(&self) -> usize {
-        self.ustr.page_count()
-    }
-
-    /// The bytes held in memory: the fences, plus `ustr` and `ufilt` when
-    /// resident.
-    #[must_use]
-    pub fn resident_bytes(&self) -> u64 {
-        self.ustr
-            .resident_bytes()
-            .saturating_add(self.fences.heap_bytes())
-            .saturating_add(
-                self.ufilt
-                    .as_ref()
-                    .map_or(0, |f| to_u64(f.as_bytes().len())),
-            )
-    }
-
-    fn page_of(&self, key: &[u8]) -> Option<usize> {
-        let n = self.fences.len();
-        if n == 0
-            || key > self.fences.last.as_slice()
-            || self
-                .ufilt
-                .as_ref()
-                .is_some_and(|f| !f.may_contain_bytes(key))
-        {
-            return None;
-        }
-        partition_point(n, |p| self.fences.first(p) <= key).checked_sub(1)
-    }
-
-    /// The page a lookup of `uri` reads: none when the URI is certainly
-    /// absent.
-    #[must_use]
-    pub fn lookup_pages(&self, uri: &str) -> PagePlan {
-        let mut plan = PagePlan::new();
-        if let Some(p) = self.page_of(uri.as_bytes()) {
-            plan.insert(p);
-        }
-        plan
-    }
-
-    /// The pages a prefix read of `prefix` reads: every page that may hold
-    /// a URI starting with it, a contiguous run of pages since URIs are
-    /// sorted; none when no URI can.
-    #[must_use]
-    pub fn prefix_pages(&self, prefix: &str) -> PagePlan {
-        let key = prefix.as_bytes();
-        let n = self.fences.len();
-        let mut plan = PagePlan::new();
-        if n == 0 || self.fences.last.as_slice() < key {
-            return plan;
-        }
-        let start = partition_point(n, |p| self.fences.first(p) < key).saturating_sub(1);
-        let end = partition_point(n, |p| {
-            let first = self.fences.first(p);
-            first < key || first.starts_with(key)
-        });
-        for p in start..end {
-            plan.insert(p);
-        }
-        plan
-    }
-
-    /// The node of every URI starting with `prefix`, in URI order, from the
-    /// pages of [`Self::prefix_pages`].
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a page was not loaded or is malformed, or a URI maps
-    /// to node 0.
-    pub fn prefix_nodes(&self, prefix: &str, pages: &PageSet) -> Result<Vec<NodeId>> {
-        let key = prefix.as_bytes();
-        let mut out = Vec::new();
-        let mut buf = Vec::new();
-        for p in self.prefix_pages(prefix).pages() {
-            let page = self.ustr.page(p, pages)?;
-            buf.clear();
-            let mut pos = 0usize;
-            while pos < page.len() {
-                let d = decode(page, pos, &mut buf)?;
-                if buf.starts_with(key) {
-                    out.push(NodeId::new(d.node).ok_or_else(|| corrupt("URI maps to node 0"))?);
-                } else if buf.as_slice() > key {
-                    return Ok(out);
-                }
-                pos = d.next;
+            if try_rd_u16(ustr, pos).ok_or_else(|| corrupt("ustr truncated"))? != 0 {
+                return Err(corrupt("ustr block does not start with shared = 0"));
             }
         }
-        Ok(out)
-    }
-
-    /// The file ranges of planned pages; empty when `ustr` is resident.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a planned page does not exist.
-    pub fn fetch_ranges(&self, plan: &PagePlan) -> Result<Vec<Range<u64>>> {
-        self.ustr.fetch_ranges(plan)
-    }
-
-    /// The planned pages, from `fetched`, each checked against its CRC32C.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a page was not fetched or fails its CRC32C.
-    pub fn load_pages(&self, plan: &PagePlan, fetched: &FetchedRanges) -> Result<PageSet> {
-        self.ustr.load(plan, fetched)
-    }
-
-    /// The node a URI resolves to in this segment, from the page of
-    /// [`Self::lookup_pages`].
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the page was not loaded or is malformed.
-    pub fn lookup(&self, uri: &str, pages: &PageSet) -> Result<Option<NodeId>> {
-        let key = uri.as_bytes();
-        let Some(p) = self.page_of(key) else {
-            return Ok(None);
-        };
-        let page = self.ustr.page(p, pages)?;
-        let (mut pos, mut i, mut block) = (0usize, 0usize, 0usize);
-        while pos < page.len() {
-            let (shared, suffix, d) = raw_entry(page, pos)?;
-            if i % URI_BLOCK == 0 {
-                if shared != 0 {
-                    return Err(entry_out_of_bounds());
-                }
-                if suffix > key {
-                    break;
-                }
-                block = pos;
-            }
-            pos = d.next;
-            i += 1;
+        let d = decode_from(ustr, pos, &prev, &mut cur)?;
+        if d.node == 0 {
+            return Err(corrupt("URI maps to node 0"));
         }
-        let mut buf = Vec::new();
-        let mut pos = block;
-        for _ in 0..URI_BLOCK {
-            if pos >= page.len() {
-                break;
-            }
-            let d = decode(page, pos, &mut buf)?;
-            match buf.as_slice().cmp(key) {
-                std::cmp::Ordering::Equal => return Ok(NodeId::new(d.node)),
-                std::cmp::Ordering::Greater => return Ok(None),
-                std::cmp::Ordering::Less => pos = d.next,
-            }
+        if std::str::from_utf8(&cur).is_err() {
+            return Err(corrupt("URI is not UTF-8"));
         }
-        Ok(None)
+        if i > 0 && cur <= prev {
+            return Err(corrupt("ustr is not strictly ascending"));
+        }
+        std::mem::swap(&mut prev, &mut cur);
+        pos = d.next;
+        i += 1;
     }
+    if i.div_ceil(URI_BLOCK) != blocks {
+        return Err(corrupt("uidx has the wrong number of blocks"));
+    }
+    Ok(())
 }
 
 #[cold]
@@ -660,6 +296,10 @@ impl LazyUriSidecar {
 fn entry_out_of_bounds() -> normadb_types::NormaError {
     corrupt("ustr entry out of bounds")
 }
+
+mod lazy;
+
+pub use lazy::LazyUriSidecar;
 
 #[cfg(test)]
 mod tests;

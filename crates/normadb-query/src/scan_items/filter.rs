@@ -136,7 +136,9 @@ impl Endpoint {
             nodes.extend(view.resolve_uri(uri).await?);
         }
         if let Some(p) = prefix {
-            if matches!(view.mode, Mode::Index) && view.uri_prefix_pages(p) > PREFIX_EXPAND_PAGES {
+            if matches!(view.mode, Mode::Index)
+                && view.uri_prefix_pages(p).await? > PREFIX_EXPAND_PAGES
+            {
                 return Ok(Some(Self::Prefix(p.clone())));
             }
             nodes.extend(view.nodes_by_uri_prefix(p).await?);

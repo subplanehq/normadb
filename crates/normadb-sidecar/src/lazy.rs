@@ -202,6 +202,15 @@ impl Section {
         }
     }
 
+    /// The file offset of a remote section; `None` when resident.
+    #[inline]
+    pub(crate) fn offset(&self) -> Option<u64> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Remote { offset, .. } => Some(*offset),
+        }
+    }
+
     /// The bytes held in memory.
     #[inline]
     pub(crate) fn resident_len(&self) -> u64 {
@@ -359,6 +368,38 @@ impl FetchedRanges {
         (b <= bytes.len()).then(|| bytes.slice(a..b))
     }
 
+    /// Adds the pieces of `other`, joining pieces that overlap or touch
+    /// into one, so a range across them reads as one piece. Both hold
+    /// verified bytes of the same file, so where they overlap they agree.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when a joined piece would not fit in the address space.
+    pub fn merge(&mut self, other: Self) -> Result<()> {
+        let mut all = std::mem::take(&mut self.pieces);
+        all.extend(other.pieces);
+        all.sort_unstable_by_key(|(s, b)| (*s, std::cmp::Reverse(b.len())));
+        let mut out: Vec<(u64, Bytes)> = Vec::with_capacity(all.len());
+        for (start, bytes) in all {
+            let end = start.saturating_add(to_u64(bytes.len()));
+            match out.last_mut() {
+                Some((s, b)) if start <= s.saturating_add(to_u64(b.len())) => {
+                    let have = s.saturating_add(to_u64(b.len()));
+                    if end > have {
+                        let skip = u64_to_usize(have - start)?;
+                        let mut joined = Vec::with_capacity(u64_to_usize(end - *s)?);
+                        joined.extend_from_slice(b);
+                        joined.extend_from_slice(bytes.get(skip..).unwrap_or_default());
+                        *b = Bytes::from(joined);
+                    }
+                }
+                _ => out.push((start, bytes)),
+            }
+        }
+        self.pieces = out;
+        Ok(())
+    }
+
     /// The fetched pieces, by start offset.
     pub fn pieces(&self) -> impl ExactSizeIterator<Item = (u64, &[u8])> + '_ {
         self.pieces.iter().map(|(s, b)| (*s, &b[..]))
@@ -462,16 +503,27 @@ pub(crate) mod testing {
         NrmxSections::new(layout, resident).unwrap()
     }
 
-    pub(crate) fn stream_open<O: crate::paged::PagedOpen>(
+    /// Runs a lazy read by key to completion, "fetching" each range it
+    /// asks for from `file`; the result and the number of fetch rounds.
+    pub(crate) fn drive<T>(
         file: &[u8],
-        mut opener: O,
-        chunk: u64,
-    ) -> Result<O::Reader> {
-        for r in opener.stream_ranges(chunk) {
-            let b = file[r.start as usize..r.end as usize].to_vec();
-            opener.feed(r, &b)?;
+        mut step: impl FnMut(&FetchedRanges) -> Result<crate::paged::Search<T>>,
+    ) -> Result<(T, usize)> {
+        let mut known = FetchedRanges::new();
+        let mut rounds = 0;
+        loop {
+            match step(&known)? {
+                crate::paged::Search::Done(t) => return Ok((t, rounds)),
+                crate::paged::Search::Fetch(ranges) => {
+                    assert!(!ranges.is_empty() && rounds < 64, "{ranges:?}");
+                    for r in &ranges {
+                        assert!(known.get(r.clone()).is_none(), "{r:?} fetched twice");
+                    }
+                    known.merge(fetch(file, ranges))?;
+                    rounds += 1;
+                }
+            }
         }
-        opener.finish()
     }
 
     /// The coalesced `ranges` of `file`, as a caller would fetch them.

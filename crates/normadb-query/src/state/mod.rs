@@ -18,6 +18,9 @@ mod stamps;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod paged_tests;
+
 pub(crate) use commit::NodeAttrs;
 pub use commit::{LoadedCommit, PriorPack};
 pub use load::{FetchLimit, QUERY_RANGE_FETCH_CONCURRENCY};

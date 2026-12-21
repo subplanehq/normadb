@@ -10,7 +10,7 @@ use normadb_canonical::{
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
     coalesce_ranges, paged_sections, remote_sections, BitmapsSidecar, FetchedRanges, HintsSidecar,
-    LazyRowsSidecar, LazyUriSidecar, NrmxLayout, NrmxSections, PagedOpen, PatchSidecar,
+    LazyRowsSidecar, LazyUriSidecar, NrmxLayout, NrmxSections, PatchSidecar, Search,
     TemporalSidecar,
 };
 use normadb_store::{
@@ -33,10 +33,6 @@ pub(super) const EDGE_HEAD_CHUNK: usize = 65_536;
 /// Bytes read to parse a heavy sidecar's header and section table in one
 /// request: the header plus a table of 16 sections (every kind has fewer).
 const SIDECAR_PREFIX_READ: u64 = 64 + 16 * 32;
-
-const PAGED_OPEN_CHUNK: u64 = 8 * 1_048_576;
-
-const PAGED_OPEN_CONCURRENCY: usize = 4;
 
 /// Ranges of one heavy sidecar closer than this are fetched as one.
 const RANGE_COALESCE_GAP: u64 = 4096;
@@ -170,8 +166,13 @@ pub(super) async fn scan_table<R: CanonicalRow + Send + 'static>(
 /// each. Over budget, only the blocks read stay in the ring. Either way the
 /// reader holds only its resident sections.
 ///
-/// With `page`, the sections a lazy reader pages ([`paged_sections`]) stay
-/// in the file too, for [`open_paged`] to stream.
+/// With `page`, the sections a lazy reader pages or searches
+/// ([`paged_sections`]) stay in the file too: none of their bytes is read
+/// here, and each later read fetches only the blocks it touches
+/// ([`LoadedCommit::search`](crate::state::LoadedCommit::search)), each
+/// verified like every other range read. A segment without block digests
+/// streams the file whole on its first range read, as above, so its paged
+/// reads are served from the cache after that one read.
 pub(super) async fn open_sections(
     store: &DatabaseStore,
     f: &FileRef,
@@ -228,26 +229,6 @@ pub(super) async fn open_sections(
     NrmxSections::new(layout, resident)
 }
 
-pub(super) async fn open_paged<O: PagedOpen>(
-    store: &DatabaseStore,
-    f: &FileRef,
-    mut opener: O,
-) -> Result<O::Reader> {
-    let ranges = opener.stream_ranges(PAGED_OPEN_CHUNK);
-    let mut reads = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        reads.push(async move {
-            let b = store.read_range(f, r.clone()).await?;
-            Ok::<_, NormaError>((r, b))
-        });
-    }
-    let mut stream = futures::stream::iter(reads).buffered(PAGED_OPEN_CONCURRENCY);
-    while let Some((r, b)) = stream.try_next().await? {
-        opener.feed(r, &b)?;
-    }
-    opener.finish()
-}
-
 fn pages_light(store: &DatabaseStore, f: &FileRef) -> bool {
     f.size > store.cache().config().small_file_limit
 }
@@ -265,8 +246,7 @@ async fn load_rows(
             .await?;
         return LazyRowsSidecar::open(bytes);
     }
-    let sections = open_sections(store, &f, true).await?;
-    open_paged(store, &f, LazyRowsSidecar::opener(&sections)?).await
+    LazyRowsSidecar::from_sections(&open_sections(store, &f, true).await?)
 }
 
 async fn load_uri(
@@ -282,8 +262,7 @@ async fn load_uri(
             .await?;
         return LazyUriSidecar::open(bytes);
     }
-    let sections = open_sections(store, &f, true).await?;
-    open_paged(store, &f, LazyUriSidecar::opener(&sections)?).await
+    LazyUriSidecar::from_sections(&open_sections(store, &f, true).await?)
 }
 
 /// Reads verified, coalesced `ranges` of `f` (see
@@ -321,6 +300,35 @@ pub(super) async fn fetch_ranges(
         .await?;
     pieces.extend(read);
     FetchedRanges::from_pieces(pieces)
+}
+
+/// Runs a lazy read by key over `file` to completion (see
+/// [`LoadedCommit::search`](crate::state::LoadedCommit::search)): `step`
+/// reads from the ranges fetched so far and names the [`BLOCK_SIZE`]-aligned
+/// ranges it needs next, read as [`fetch_ranges`] reads them. `file` is
+/// needed only once a round asks for ranges.
+pub(super) async fn search<T>(
+    store: &DatabaseStore,
+    file: std::result::Result<&FileRef, &NormaError>,
+    limit: &FetchLimit,
+    mut step: impl FnMut(&FetchedRanges, u64) -> Result<Search<T>>,
+) -> Result<T> {
+    let mut known = FetchedRanges::new();
+    loop {
+        let ranges = match step(&known, BLOCK_SIZE)? {
+            Search::Done(t) => return Ok(t),
+            Search::Fetch(ranges) => ranges,
+        };
+        let f = file.map_err(Clone::clone)?;
+        let held = known.byte_len();
+        known.merge(fetch_ranges(store, f, ranges, limit).await?)?;
+        if known.byte_len() <= held {
+            return Err(NormaError::corrupt(format!(
+                "a search of {} asked again for ranges it holds",
+                f.path
+            )));
+        }
+    }
 }
 
 /// Pins a reused segment's light files and persisted block digests under

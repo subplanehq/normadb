@@ -39,6 +39,8 @@ const DOCS: usize = 40;
 const BIG_TEXT_BYTES: usize = 6 * 1024 * 1024;
 const EXCERPT_AT: usize = 3 * 1024 * 1024;
 const VECTOR_DIM: usize = 8;
+const PAGED_URIS: usize = 64_000;
+const PAGED_TARGET: usize = PAGED_URIS / 3;
 
 const fn ceiling(
     get: u64,
@@ -390,6 +392,92 @@ async fn reads_stay_under_request_ceilings() {
         "request-count gate on {}, excerpt from a {}-byte text_blocks.parquet:\n{rendered}",
         client.inner(),
         f.text_blocks_bytes
+    );
+    let over = table.over_ceiling();
+    assert!(
+        over.is_empty(),
+        "over ceiling:\n{}\n{rendered}",
+        over.join("\n")
+    );
+}
+
+fn uri_tail() -> String {
+    noise(PAGED_URIS * 64).replace([' ', '.'], "-")
+}
+
+async fn paged_uri_fixture() -> (Fixture, u64) {
+    let (client, dir) = match s3_target() {
+        Some(client) => (client, None),
+        None => {
+            let dir = tempfile::tempdir().unwrap();
+            (ObjectStoreClient::local_fs(dir.path()).unwrap(), Some(dir))
+        }
+    };
+    let (client, counts) = client.counted();
+    let mut db = empty_db_on(client.clone(), GoldenKind::Legal, ORACLE_PACK, true)
+        .await
+        .unwrap();
+    let tail = uri_tail();
+    let mut b = db.batch().scope("g");
+    for i in 0..PAGED_URIS {
+        let uri = format!("/many/{i:05}/{}", &tail[i * 64..(i + 1) * 64]);
+        b = b.node(&uri, "doc", json!({}));
+        if i == PAGED_TARGET {
+            b = b.version("target", &uri, "The looked-up document.", json!({}));
+        }
+    }
+    db.commit(b).await.unwrap();
+    let (head, _) = db.head().await.unwrap();
+    let uri_bytes = head
+        .segments
+        .iter()
+        .flat_map(|s| &s.index)
+        .filter(|f| f.name == "uri")
+        .map(|f| f.size)
+        .max()
+        .unwrap();
+    assert!(
+        uri_bytes > DEFAULT_SMALL_FILE_LIMIT,
+        "the URI sidecar is {uri_bytes} bytes, not above the small-file limit"
+    );
+    let fixture = Fixture {
+        client,
+        counts,
+        head_tx: head.tx.get(),
+        text_blocks_bytes: 0,
+        big_version: 0,
+        db,
+        _dir: dir,
+    };
+    (fixture, uri_bytes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_lookup_reads_only_touched_uri_blocks() {
+    let (f, uri_bytes) = paged_uri_fixture().await;
+    let tail = uri_tail();
+    let i = PAGED_TARGET;
+    let uri = format!("/many/{i:05}/{}", &tail[i * 64..(i + 1) * 64]);
+    let req: LookupRequest = request(json!({"uris": [uri], "lifecycle": Lifecycle::ALL}));
+    let mut table = Table::default();
+    let engine = fresh_engine(&f.client);
+    f.counts.take();
+    lookup(&engine, &req).await;
+    table.record(
+        &f.counts,
+        "cold point lookup, paged URI sidecar",
+        ceiling(12, 8, 1, 0, 4_700_000),
+    );
+    lookup(&engine, &req).await;
+    table.record(
+        &f.counts,
+        "warm point lookup, paged URI sidecar",
+        ceiling(0, 0, 1, 0, 0),
+    );
+    let rendered = table.render();
+    println!(
+        "request-count gate on {}, lookup in a {uri_bytes}-byte URI sidecar:\n{rendered}",
+        f.client.inner()
     );
     let over = table.over_ceiling();
     assert!(
