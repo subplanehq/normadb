@@ -139,6 +139,21 @@ A rejected token is logged as a warning at most once a minute per cause
 warning of that cause carries `suppressed`, how many rejections of it
 were not logged in between.
 
+## Metrics
+
+`GET /metrics` (also `/v1/metrics`) needs no token, as the health probes do
+not, so anyone who can reach the port can read it. Its `db` label names
+databases unless `metrics_db_label_mode` says otherwise:
+
+| Value | `db` label |
+| --- | --- |
+| `all` (default without a `db_root`) | Every database by name. |
+| `configured_only` (default with a `db_root`) | Databases of `[databases]` by name, those opened from the `db_root` as `__dynamic__`. |
+| `aggregate` | `__all__` for every database. |
+
+Set `aggregate` when the names are confidential, or `metrics_enabled = false`
+to answer `404`.
+
 ## Read freshness
 
 A read that names a `tx` at or below the newest head this process knows
