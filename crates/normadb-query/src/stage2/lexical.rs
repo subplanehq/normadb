@@ -221,12 +221,17 @@ pub(super) fn lexical_channel(
             let lx = loaded_lexical(view, si, t.field)?;
             let dlen = pre.dlen(t.field, si);
             scores.begin_term();
+            let mut memo = t
+                .scorer
+                .as_ref()
+                .map(|s| s.memo(t.info.df))
+                .map_err(Clone::clone);
             let add_posting = |p: PassageOrd, tf: u32| -> Result<()> {
-                let scorer = t.scorer.as_ref().map_err(Clone::clone)?;
+                let memo = memo.as_mut().map_err(|e| e.clone())?;
                 let dl = lx
                     .doc_len(p, dlen)?
                     .ok_or_else(|| NormaError::corrupt("posting past the passage count"))?;
-                let add = scorer
+                let add = memo
                     .score(tf, dl)?
                     .checked_mul(t.boost)
                     .ok_or_else(|| NormaError::arithmetic("lexical score overflow"))?;

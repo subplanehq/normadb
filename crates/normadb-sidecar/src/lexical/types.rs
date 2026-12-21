@@ -1,4 +1,4 @@
-use normadb_arith::bm25::{bm25_idf_q, bm25_score_q, Bm25FieldConstants};
+use normadb_arith::bm25::{bm25_idf_q, bm25_score_q, Bm25FieldConstants, Bm25TermMemo};
 use normadb_types::Result;
 
 /// Terms per dictionary block.
@@ -122,5 +122,11 @@ impl Bm25TermScorer {
     #[inline]
     pub fn score(&self, tf: u32, dl: u32) -> Result<u64> {
         self.field.term_from_idf(self.idf_q, tf, dl)
+    }
+
+    /// A memo of [`Self::score`] for scoring about `postings` postings.
+    #[must_use]
+    pub fn memo(&self, postings: u32) -> Bm25TermMemo {
+        Bm25TermMemo::new(self.idf_q, self.field, postings)
     }
 }

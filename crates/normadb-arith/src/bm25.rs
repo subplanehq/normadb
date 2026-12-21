@@ -177,6 +177,67 @@ impl Bm25FieldConstants {
     }
 }
 
+/// Most slots of a [`Bm25TermMemo`].
+const MEMO_MAX_SLOTS: usize = 1 << 10;
+
+/// Fewest slots of a [`Bm25TermMemo`].
+const MEMO_MIN_SLOTS: usize = 1 << 4;
+
+/// The term scores of one term, memoised by `(tf, dl)`: postings of a term
+/// repeat few distinct `(tf, dl)` pairs, so most postings skip the two
+/// 128-bit divisions of [`Bm25FieldConstants::tfn_q`].
+///
+/// A direct-mapped table of `(key, score)` slots: a lookup either finds the
+/// exact key or computes the score as [`Bm25FieldConstants::term_from_idf`]
+/// does and stores it, so every score is bit-identical to the unmemoised
+/// one. Errors are returned, never stored.
+#[derive(Clone, Debug)]
+pub struct Bm25TermMemo {
+    idf_q: u64,
+    field: Bm25FieldConstants,
+    slots: Vec<Option<(u64, u64)>>,
+}
+
+impl Bm25TermMemo {
+    /// A memo for a term with `idf_q` over a field with constants `field`,
+    /// sized for about `postings` postings.
+    #[must_use]
+    pub fn new(idf_q: u64, field: Bm25FieldConstants, postings: u32) -> Self {
+        let want = usize::try_from(postings).unwrap_or(MEMO_MAX_SLOTS);
+        let len = want
+            .clamp(MEMO_MIN_SLOTS, MEMO_MAX_SLOTS)
+            .next_power_of_two();
+        Self {
+            idf_q,
+            field,
+            slots: vec![None; len],
+        }
+    }
+
+    /// `term_q` for one posting, as [`Bm25FieldConstants::term_from_idf`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Bm25FieldConstants::term_from_idf`].
+    #[inline]
+    pub fn score(&mut self, tf: u32, dl: u32) -> Result<u64> {
+        let key = (u64::from(tf) << 32) | u64::from(dl);
+        let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        let at = usize::try_from(mixed).unwrap_or(0) & (self.slots.len() - 1);
+        let slot = self.slots.get_mut(at);
+        if let Some(Some((k, v))) = slot.as_deref() {
+            if *k == key {
+                return Ok(*v);
+            }
+        }
+        let v = self.field.term_from_idf(self.idf_q, tf, dl)?;
+        if let Some(s) = slot {
+            *s = Some((key, v));
+        }
+        Ok(v)
+    }
+}
+
 /// The BM25 term-frequency factor in Q32.32 (spec 09 §6.2):
 ///
 /// ```text
@@ -484,5 +545,71 @@ mod tests {
             }
         }
         assert!(compared > 1_000);
+    }
+
+    fn memo_agrees(c: Bm25FieldConstants, idf: u64, memo: &mut Bm25TermMemo, tf: u32, dl: u32) {
+        assert_eq!(
+            memo.score(tf, dl).ok(),
+            c.term_from_idf(idf, tf, dl).ok(),
+            "tf={tf} dl={dl}"
+        );
+    }
+
+    #[test]
+    fn memo_equals_unmemoised_scores_exhaustively_on_a_small_grid() {
+        let (n, l) = (1_000_000u64, 80_000_000u64);
+        for (k1, b) in [(1200u32, 750u32), (0, 750), (1200, 0), (10_000, 1000)] {
+            let c = Bm25FieldConstants::new(n, l, k1, b).unwrap();
+            let idf = bm25_idf_q(n, 17).unwrap();
+            for postings in [1u32, 40, 5_000] {
+                let mut memo = Bm25TermMemo::new(idf, c, postings);
+                for round in 0..2 {
+                    for tf in 0..24u32 {
+                        for dl in 0..600u32 {
+                            let dl = if round == 0 { dl } else { 599 - dl };
+                            memo_agrees(c, idf, &mut memo, tf, dl);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn memo_equals_unmemoised_scores_on_random_inputs() {
+        let mut s = 0x6d65_6d6f_u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            s >> 11
+        };
+        for i in 0..200u64 {
+            let n = next() % ((1u64 << 31) - 1) + 1;
+            let l = if i % 5 == 0 {
+                0
+            } else {
+                next() % (u64::from(u32::MAX) * n) + 1
+            };
+            let k1 = u32::try_from(next() % 10_001).unwrap();
+            let b = u32::try_from(next() % 1_001).unwrap();
+            let c = Bm25FieldConstants::new(n, l, k1, b).unwrap();
+            let idf = bm25_idf_q(n, next() % n + 1).unwrap();
+            let mut memo = Bm25TermMemo::new(idf, c, u32::try_from(next() % 4_000).unwrap());
+            for _ in 0..2_000 {
+                let wide = next() % 9 == 0;
+                let tf = if wide {
+                    u32::try_from(next() >> 21).unwrap()
+                } else {
+                    u32::try_from(next() % 8).unwrap()
+                };
+                let dl = if wide {
+                    u32::try_from(next() >> 21).unwrap()
+                } else {
+                    u32::try_from(next() % 300).unwrap()
+                };
+                memo_agrees(c, idf, &mut memo, tf, dl);
+            }
+        }
     }
 }
