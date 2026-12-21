@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 
 use crate::context::{satisfied_acl_sets, ReadContext};
-use crate::state::{FetchLimit, LoadedCommit, RedirectTable};
+use crate::state::{FetchLimit, LoadedCommit, RedirectTable, SpanRead};
 use crate::types::{EdgeStateOut, NodeOut};
 
 mod adjacency;
@@ -166,8 +166,6 @@ pub(crate) struct View {
     /// (reconstructed replays).
     pub entry_limit: bool,
     nodes: Mutex<HashMap<NodeId, Option<Arc<NodeInfo>>>>,
-    vrows: Mutex<HashMap<VersionId, Arc<VersionRow>>>,
-    erows: Mutex<HashMap<EdgeId, Arc<EdgeRow>>>,
     /// The pack's negative edge kinds (see [`View::negative_kinds`]).
     negative_kinds: OnceLock<BTreeSet<u16>>,
     /// This read's bound on concurrent sidecar range reads, shared by
@@ -212,8 +210,6 @@ impl View {
             entry_limit,
             counters: Counters::default(),
             nodes: Mutex::new(HashMap::new()),
-            vrows: Mutex::new(HashMap::new()),
-            erows: Mutex::new(HashMap::new()),
             negative_kinds: OnceLock::new(),
             fetch_limit: FetchLimit::default(),
         }
@@ -665,32 +661,26 @@ impl View {
         Ok(out)
     }
 
-    /// The canonical row of versions, read with one `take` per segment.
+    /// The canonical rows of versions, in order, read with one `take` per
+    /// segment.
     pub(crate) async fn version_rows(&self, refs: &[VRef]) -> Result<Vec<Arc<VersionRow>>> {
-        let mut missing: BTreeMap<usize, Vec<VRef>> = BTreeMap::new();
-        {
-            let memo = self.vrows.lock();
-            for r in refs {
-                if !memo.contains_key(&r.vid) {
-                    missing.entry(r.seg).or_default().push(*r);
-                }
-            }
-        }
-        if missing.is_empty() {
-            let memo = self.vrows.lock();
-            return refs.iter().map(|r| memo_row(&memo, r.vid)).collect();
+        let mut by_seg: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, r) in refs.iter().enumerate() {
+            by_seg.entry(r.seg).or_default().push(i);
         }
         let fetched =
-            futures::future::try_join_all(missing.into_iter().map(|(seg, list)| async move {
-                let positions: Vec<u64> = list.iter().map(|r| u64::from(r.vord.get())).collect();
-                let rows: Vec<VersionRow> =
+            futures::future::try_join_all(by_seg.into_iter().map(|(seg, idx)| async move {
+                let positions: Vec<u64> =
+                    idx.iter().map(|&i| u64::from(refs[i].vord.get())).collect();
+                let rows: Vec<Arc<VersionRow>> =
                     self.commit.take_rows(seg, "versions", &positions).await?;
-                Ok::<_, NormaError>((list, rows))
+                Ok::<_, NormaError>((idx, rows))
             }))
             .await?;
-        let mut wrapped = Vec::with_capacity(fetched.iter().map(|(l, _)| l.len()).sum());
-        for (list, rows) in fetched {
-            for (r, row) in list.iter().zip(rows) {
+        let mut out: Vec<Option<Arc<VersionRow>>> = vec![None; refs.len()];
+        for (idx, rows) in fetched {
+            for (i, row) in idx.into_iter().zip(rows) {
+                let r = &refs[i];
                 if row.version_id != r.vid {
                     return Err(NormaError::corrupt(format!(
                         "versions row {} holds version {}, expected {}",
@@ -699,22 +689,19 @@ impl View {
                         r.vid
                     )));
                 }
-                wrapped.push((r.vid, Arc::new(row)));
+                out[i] = Some(row);
             }
         }
-        let mut memo = self.vrows.lock();
-        memo.extend(wrapped);
-        let out = refs.iter().map(|r| memo_row(&memo, r.vid)).collect();
-        drop(memo);
-        out
+        refs.iter()
+            .zip(out)
+            .map(|(r, row)| {
+                row.ok_or_else(|| NormaError::corrupt(format!("version {} has no row", r.vid)))
+            })
+            .collect()
     }
 
     /// One version row.
     pub(crate) async fn version_row(&self, r: VRef) -> Result<Arc<VersionRow>> {
-        let cached = self.vrows.lock().get(&r.vid).cloned();
-        if let Some(row) = cached {
-            return Ok(row);
-        }
         self.version_rows(&[r])
             .await?
             .into_iter()
@@ -768,29 +755,63 @@ impl View {
 
     /// The canonical row of a listed edge; `corrupt` when it has none.
     pub(crate) async fn edge_row(&self, eid: EdgeId) -> Result<Arc<EdgeRow>> {
-        let missing = || NormaError::corrupt(format!("edge {eid} has no canonical row"));
+        self.edge_rows(&[eid])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NormaError::corrupt(format!("edge {eid} has no canonical row")))
+    }
+
+    /// The canonical rows of listed edges, in order: each from the first
+    /// segment holding it, read with one `take` per segment; `corrupt` when
+    /// one has none.
+    pub(crate) async fn edge_rows(&self, eids: &[EdgeId]) -> Result<Vec<Arc<EdgeRow>>> {
+        let missing = |eid: EdgeId| NormaError::corrupt(format!("edge {eid} has no canonical row"));
         if let Mode::Reconstructed(snap) = &self.mode {
-            let row = snap.edge(eid).and_then(|e| e.row()).ok_or_else(missing)?;
-            return Ok(Arc::new(row.clone()));
+            return eids
+                .iter()
+                .map(|&eid| {
+                    let row = snap
+                        .edge(eid)
+                        .and_then(|e| e.row())
+                        .ok_or_else(|| missing(eid))?;
+                    Ok(Arc::new(row.clone()))
+                })
+                .collect();
         }
-        let cached = self.erows.lock().get(&eid).cloned();
-        if let Some(v) = cached {
-            return Ok(v);
-        }
+        let mut found: BTreeMap<EdgeId, Arc<EdgeRow>> = BTreeMap::new();
+        let mut left: BTreeSet<EdgeId> = eids.iter().copied().collect();
         for (i, s) in self.commit.segments.iter().enumerate() {
-            if !s.may_hold_edge_row(eid.get()) {
+            let here: Vec<EdgeId> = left
+                .iter()
+                .copied()
+                .filter(|e| s.may_hold_edge_row(e.get()))
+                .collect();
+            if here.is_empty() {
                 continue;
             }
-            let plan = s.rows.canonical_edge_pages([eid]);
+            let plan = s.rows.canonical_edge_pages(here.iter().copied());
             let pages = self.commit.eck_pages(i, &plan, &self.fetch_limit).await?;
-            if let Some(row) = s.rows.find_canonical_edge_row(eid, &pages)? {
-                let rows = self.commit.take_rows(i, "edges", &[u64::from(row)]).await?;
-                let found: Arc<EdgeRow> = Arc::new(rows.into_iter().next().ok_or_else(missing)?);
-                self.erows.lock().insert(eid, Arc::clone(&found));
-                return Ok(found);
+            let mut held = Vec::with_capacity(here.len());
+            let mut positions = Vec::with_capacity(here.len());
+            for eid in here {
+                if let Some(row) = s.rows.find_canonical_edge_row(eid, &pages)? {
+                    held.push(eid);
+                    positions.push(u64::from(row));
+                }
+            }
+            let rows: Vec<Arc<EdgeRow>> = self.commit.take_rows(i, "edges", &positions).await?;
+            for (eid, row) in held.into_iter().zip(rows) {
+                left.remove(&eid);
+                found.insert(eid, row);
+            }
+            if left.is_empty() {
+                break;
             }
         }
-        Err(missing())
+        eids.iter()
+            .map(|eid| found.get(eid).cloned().ok_or_else(|| missing(*eid)))
+            .collect()
     }
 
     /// The exact text of a span of an eligible version.
@@ -800,24 +821,45 @@ impl View {
         byte_start: u32,
         byte_len: u32,
     ) -> Result<String> {
-        let row = self.version_row(r).await?;
-        self.commit
-            .read_span(r.seg, r.vord, row.text_len, byte_start, byte_len)
-            .await
+        self.span_texts(&[(r, byte_start, byte_len)])
+            .await?
+            .pop()
+            .ok_or_else(|| NormaError::corrupt("span read returned no text"))
+    }
+
+    /// The exact texts of spans `(version, byte_start, byte_len)` of
+    /// eligible versions, in order, read with one `take` of version rows
+    /// and one of text blocks per segment.
+    pub(crate) async fn span_texts(&self, spans: &[(VRef, u32, u32)]) -> Result<Vec<String>> {
+        let refs: Vec<VRef> = spans.iter().map(|(r, _, _)| *r).collect();
+        let rows = self.version_rows(&refs).await?;
+        let reads: Vec<SpanRead> = spans
+            .iter()
+            .zip(&rows)
+            .map(|(&(r, byte_start, byte_len), row)| SpanRead {
+                seg: r.seg,
+                vord: r.vord,
+                text_len: row.text_len,
+                byte_start,
+                byte_len,
+            })
+            .collect();
+        self.commit.read_spans(&reads).await
     }
 
     /// The whole text of a version.
     pub(crate) async fn full_text(&self, r: VRef) -> Result<(String, u32)> {
         let row = self.version_row(r).await?;
-        let t = self
-            .commit
-            .read_span(r.seg, r.vord, row.text_len, 0, row.text_len)
-            .await?;
+        let t = self.span_text(r, 0, row.text_len).await?;
         Ok((t, row.text_len))
     }
 
     /// The first passage rows of a version (by `PassageOrd`).
-    pub(crate) async fn passage_rows(&self, seg: usize, pords: &[u32]) -> Result<Vec<PassageRow>> {
+    pub(crate) async fn passage_rows(
+        &self,
+        seg: usize,
+        pords: &[u32],
+    ) -> Result<Vec<Arc<PassageRow>>> {
         let positions: Vec<u64> = pords.iter().copied().map(u64::from).collect();
         self.commit.take_rows(seg, "passages", &positions).await
     }
@@ -1019,15 +1061,3 @@ const _: () = {
     assert_send_sync::<View>();
     assert_send_sync::<AdjCursor>();
 };
-
-/// A memoised version row (present for every requested ref once
-/// `version_rows` has published its reads).
-#[expect(
-    clippy::disallowed_types,
-    reason = "row caches are mutex-guarded O(1) lookups by ID; iteration order never escapes"
-)]
-fn memo_row(memo: &HashMap<VersionId, Arc<VersionRow>>, vid: VersionId) -> Result<Arc<VersionRow>> {
-    memo.get(&vid)
-        .cloned()
-        .ok_or_else(|| NormaError::corrupt(format!("version {vid} has no row")))
-}

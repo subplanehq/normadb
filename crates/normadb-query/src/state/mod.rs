@@ -9,6 +9,7 @@ mod mentions;
 mod overlay;
 mod reads;
 mod resolve;
+mod row_cache;
 mod segment;
 mod sidecars;
 mod stamps;
@@ -20,7 +21,9 @@ pub(crate) use commit::NodeAttrs;
 pub use commit::{LoadedCommit, PriorPack};
 pub use load::{FetchLimit, QUERY_RANGE_FETCH_CONCURRENCY};
 pub use mentions::{MentionGate, MentionIndex};
+pub use reads::SpanRead;
 pub use resolve::{EffectivePatch, RedirectTable, StateBitmaps};
+pub use row_cache::{RowCache, ROW_CACHE_BYTES};
 pub use segment::{LoadedSegment, SegmentKey};
 
 pub(crate) use mentions::{CatalogMention, MentionHead};

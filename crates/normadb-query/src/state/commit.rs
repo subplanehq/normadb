@@ -16,6 +16,7 @@ use super::carriers::{empty_cells, CarrierCells};
 use super::load::{load_segment, repatch_segment, repin, SEGMENT_LOAD_CONCURRENCY};
 use super::mentions::{CatalogMention, MentionIndex};
 use super::resolve::RedirectTable;
+use super::row_cache::RowCache;
 use super::segment::{LoadedSegment, SegmentKey};
 
 pub(crate) type NodeAttrs = BTreeMap<String, String>;
@@ -52,6 +53,8 @@ pub struct LoadedCommit {
     pub(super) store: Arc<DatabaseStore>,
     /// Carrier vectors per vector space, loaded on first use.
     pub(super) carrier_spaces: Arc<CarrierCells>,
+    /// Decoded canonical rows, shared with every commit of the same engine.
+    pub(super) row_cache: Arc<RowCache>,
 }
 
 /// The pack and analyzers of an earlier commit, reused when the pack hash
@@ -73,7 +76,15 @@ impl LoadedCommit {
         manifest: Arc<Manifest>,
         manifest_sha256: Sha256,
     ) -> Result<Self> {
-        Self::load_incremental(store, manifest, manifest_sha256, &BTreeMap::new(), None).await
+        Self::load_incremental(
+            store,
+            manifest,
+            manifest_sha256,
+            &BTreeMap::new(),
+            None,
+            Arc::new(RowCache::default()),
+        )
+        .await
     }
 
     /// Adopts `manifest`, reusing every segment of `prior_segments` whose
@@ -82,7 +93,8 @@ impl LoadedCommit {
     /// never drops them), and `prior_pack` when the pack hash is unchanged.
     /// Only new or newly patched segments are read and decoded; a segment
     /// whose only change is its patch keeps its sidecars and reads the new
-    /// patch alone.
+    /// patch alone. Canonical rows are cached in `row_cache`, which the
+    /// commits of one engine share.
     ///
     /// # Errors
     ///
@@ -93,6 +105,7 @@ impl LoadedCommit {
         manifest_sha256: Sha256,
         prior_segments: &BTreeMap<SegmentKey, Arc<LoadedSegment>>,
         prior_pack: Option<PriorPack>,
+        row_cache: Arc<RowCache>,
     ) -> Result<Self> {
         let (pack, analyzers, pack_reused) = match prior_pack {
             Some((p, a)) if p.hash() == manifest.pack.sha256 => (p, a, true),
@@ -154,6 +167,7 @@ impl LoadedCommit {
             erased_nodes: Arc::new(OnceCell::new()),
             store,
             carrier_spaces,
+            row_cache,
         };
         let wal = commit.manifest.wal.clone();
         for w in &wal {

@@ -20,6 +20,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{ByteRangeReader, CanonicalError};
 use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -196,6 +197,67 @@ impl ByteRangeReader for CachedByteRangeReader {
         }
         self.read_range_blocking(range)
             .map_err(CanonicalError::from)
+    }
+
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> normadb_canonical::Result<Vec<Bytes>> {
+        if let Some(bad) = ranges
+            .iter()
+            .find(|r| r.start > r.end || r.end > self.file.size)
+        {
+            return Err(CanonicalError::InvalidInput(format!(
+                "byte range {bad:?} outside a file of {} bytes",
+                self.file.size
+            )));
+        }
+        self.read_ranges_blocking(ranges)
+            .map_err(CanonicalError::from)
+    }
+}
+
+/// Range fetches one [`CachedByteRangeReader::read_ranges`] call keeps in
+/// flight at once.
+const RANGE_FETCH_CONCURRENCY: usize = 8;
+
+impl CachedByteRangeReader {
+    fn read_ranges_blocking(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        if let Some(b) = &self.prefetched {
+            return ranges
+                .iter()
+                .map(|r| slice_of(&self.file, b, r.clone()))
+                .collect();
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        let mut misses = Vec::new();
+        for (i, r) in ranges.iter().enumerate() {
+            let hit = self.cache.lookup_range(&self.file, r.clone())?;
+            if hit.is_none() {
+                misses.push((i, r.clone()));
+            }
+            out.push(hit);
+        }
+        if !misses.is_empty() {
+            let fetches = misses.into_iter().map(|(i, r)| async move {
+                let b = self
+                    .cache
+                    .read_range(&self.client, &self.file, r, &self.verification)
+                    .await?;
+                Ok::<_, NormaError>((i, b))
+            });
+            let fetched: Vec<(usize, Bytes)> = block_on_safely(
+                self.handle.as_ref(),
+                futures::stream::iter(fetches)
+                    .buffered(RANGE_FETCH_CONCURRENCY)
+                    .try_collect(),
+            )??;
+            for (i, b) in fetched {
+                if let Some(slot) = out.get_mut(i) {
+                    *slot = Some(b);
+                }
+            }
+        }
+        out.into_iter()
+            .map(|b| b.ok_or_else(|| NormaError::corrupt("a range read returned no bytes")))
+            .collect()
     }
 }
 

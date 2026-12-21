@@ -22,6 +22,7 @@ use normadb_write::build::{BuiltSidecars, SegmentData};
 
 use super::resolve::{EffectivePatch, StateBitmaps};
 use super::segment::{HeavySidecars, LoadedSegment, NodeTable, StoredNodeTable};
+use crate::util::off_worker;
 
 /// Segments (or per-segment sidecar reads) adopted at once; bounds the
 /// concurrent object-store requests of a many-segment manifest.
@@ -125,7 +126,7 @@ pub(super) fn memory_batch(data: &SegmentData, table: &str) -> Result<Option<Rec
 }
 
 /// Every row of `table` of a segment (empty when the segment has none).
-pub(super) async fn scan_table<R: CanonicalRow>(
+pub(super) async fn scan_table<R: CanonicalRow + Send + 'static>(
     store: &DatabaseStore,
     seg: &LoadedSegment,
     table: &str,
@@ -140,8 +141,11 @@ pub(super) async fn scan_table<R: CanonicalRow>(
         return Ok(Vec::new());
     };
     let bytes = store.read_file(&file).await?;
-    let fmt = FormatRegistry::default().get(&format)?;
-    Ok(batches_to_rows(&fmt.scan(&bytes, None, None)?)?)
+    off_worker("canonical table scan", move || {
+        let fmt = FormatRegistry::default().get(&format)?;
+        Ok(batches_to_rows(&fmt.scan(&bytes, None, None)?)?)
+    })
+    .await
 }
 
 /// Opens a heavy sidecar lazily: reads and parses its header and section

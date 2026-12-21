@@ -3,29 +3,76 @@ use std::sync::Arc;
 
 use arrow::array::UInt64Array;
 use arrow::compute::take_record_batch;
-use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
-    batch_to_rows, batches_to_rows, extract_span_from_blocks, ByteRangeReader, CanonicalRow,
-    ErasureRow, FormatRegistry, NodeRow, ParquetFormat, ReviewRow, ScanPredicate, TextBlockRow,
-    FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
+    batch_to_rows, batches_to_rows, extract_span_from_blocks, CanonicalRow, ErasureRow,
+    FormatRegistry, NodeRow, ParquetFileMetadata, ParquetFormat, ReviewRow, ScanPredicate,
+    TextBlockRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
 };
 use normadb_pack::model::Direction;
 use normadb_sidecar::FetchedRanges;
-use normadb_store::{DatabaseStore, FileRef};
+use normadb_store::{CachedByteRangeReader, DatabaseStore, FileRef};
 use normadb_types::{EdgeOrd, NodeId, NormaError, Result, TargetType, VersionOrd};
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::OnceCell;
 
 use super::commit::{LoadedCommit, NodeAttrs};
 use super::load::{
     memory_batch, scan_table, FetchLimit, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY,
 };
-use super::segment::{CachedNodeGroup, EdgeHead, NodeTable, StoredNodeTable};
+use super::segment::{CachedNodeGroup, EdgeHead, LoadedSegment, NodeTable, StoredNodeTable};
+use crate::util::off_worker;
 
 #[cfg(test)]
-use normadb_canonical::ParquetFileMetadata;
-#[cfg(test)]
-use tokio::sync::OnceCell;
+use normadb_canonical::ByteRangeReader;
+
+/// A span of a version's text to read: the version at `vord` in segment
+/// `seg`, whose text is `text_len` bytes long, from `byte_start` for
+/// `byte_len` bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct SpanRead {
+    /// The segment index.
+    pub seg: usize,
+    /// The version's ordinal in the segment.
+    pub vord: VersionOrd,
+    /// The length of the version's text.
+    pub text_len: u32,
+    /// The first byte of the span.
+    pub byte_start: u32,
+    /// The span's length in bytes.
+    pub byte_len: u32,
+}
+
+/// A synchronous reader of a canonical file for the blocking pool. Inside a
+/// current-thread runtime, which cannot block on a fetch, the whole file is
+/// read first.
+pub(super) async fn canonical_reader(
+    store: &DatabaseStore,
+    file: &FileRef,
+) -> Result<CachedByteRangeReader> {
+    let reader = store.reader(file.clone());
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread) {
+        return reader.prefetch().await;
+    }
+    Ok(reader)
+}
+
+/// The footer and page index of the file `reader` serves, parsed on the
+/// blocking pool the first time `cell` is asked.
+async fn load_footer(
+    cell: &OnceCell<ParquetFileMetadata>,
+    reader: &CachedByteRangeReader,
+) -> Result<ParquetFileMetadata> {
+    let metadata = cell
+        .get_or_try_init(|| {
+            let reader = reader.clone();
+            off_worker("parquet footer read", move || {
+                Ok(ParquetFormat::load_metadata(&reader)?)
+            })
+        })
+        .await?;
+    Ok(metadata.clone())
+}
 
 fn pick_nodes_from_group(
     group: &CachedNodeGroup,
@@ -55,7 +102,8 @@ async fn read_node_rows_cached(
     format: &str,
     store: &DatabaseStore,
     file: &FileRef,
-    table: &StoredNodeTable,
+    table: &Arc<StoredNodeTable>,
+    footer: &OnceCell<ParquetFileMetadata>,
     wanted: &BTreeSet<NodeId>,
 ) -> Result<BTreeMap<NodeId, NodeRow>> {
     let (Some(lo), Some(hi)) = (wanted.first(), wanted.last()) else {
@@ -63,23 +111,11 @@ async fn read_node_rows_cached(
     };
     let predicate = ScanPredicate::new().range("node_id", Some(lo.get()), Some(hi.get()))?;
     if format != FORMAT_PARQUET {
-        let current_thread =
-            Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread);
-        let batches = if current_thread {
-            let bytes: Bytes = store.read_file(file).await?;
-            FormatRegistry::default()
-                .get(format)?
-                .scan(&bytes, None, Some(&predicate))?
-        } else {
-            let reader = store.reader(file.clone());
-            FormatRegistry::default()
-                .get(format)?
-                .scan(&reader, None, Some(&predicate))?
-        };
-        return Ok(pick_nodes(batches_to_rows(&batches)?, wanted));
+        let rows: Vec<NodeRow> = scan_rows_where(store, file, format, &predicate).await?;
+        return Ok(pick_nodes(rows, wanted));
     }
 
-    if let Some(metadata) = table.footer.get() {
+    if let Some(metadata) = footer.get() {
         let groups = ParquetFormat::matching_row_groups(metadata, Some(&predicate))?;
         if groups.is_empty() {
             return Ok(BTreeMap::new());
@@ -103,45 +139,31 @@ async fn read_node_rows_cached(
         }
     }
 
-    let current_thread =
-        Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread);
-    let bytes = if current_thread {
-        Some(store.read_file(file).await?)
-    } else {
-        None
-    };
-    let store_reader = if current_thread {
-        None
-    } else {
-        Some(store.reader(file.clone()))
-    };
-    let reader: &dyn ByteRangeReader = match (&bytes, &store_reader) {
-        (Some(b), _) => b,
-        (None, Some(r)) => r,
-        (None, None) => return Err(NormaError::corrupt("missing node reader")),
-    };
-    let metadata = table
-        .footer
-        .get_or_try_init(|| async { ParquetFormat::load_metadata(reader) })
-        .await?;
-    let groups = ParquetFormat::matching_row_groups(metadata, Some(&predicate))?;
+    let reader = canonical_reader(store, file).await?;
+    let metadata = load_footer(footer, &reader).await?;
+    let groups = ParquetFormat::matching_row_groups(&metadata, Some(&predicate))?;
     if groups.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let fmt = ParquetFormat::new();
-    let mut out = BTreeMap::new();
-    for rg in groups {
-        let group = match table.get_group(rg) {
-            Some(g) => g,
-            None => {
-                let batches = fmt.scan_row_group(reader, metadata, rg, None)?;
-                let rows: Vec<NodeRow> = batches_to_rows(&batches)?;
-                table.insert_group(rg, rows)
-            }
-        };
-        pick_nodes_from_group(&group, wanted, &mut out);
-    }
-    Ok(out)
+    let table = Arc::clone(table);
+    let wanted = wanted.clone();
+    off_worker("node row read", move || {
+        let fmt = ParquetFormat::new();
+        let mut out = BTreeMap::new();
+        for rg in groups {
+            let group = match table.get_group(rg) {
+                Some(g) => g,
+                None => {
+                    let batches = fmt.scan_row_group(&reader, &metadata, rg, None)?;
+                    let rows: Vec<NodeRow> = batches_to_rows(&batches)?;
+                    table.insert_group(rg, rows)
+                }
+            };
+            pick_nodes_from_group(&group, &wanted, &mut out);
+        }
+        Ok(out)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -205,24 +227,22 @@ fn push_review(
     }
 }
 
-async fn scan_rows_where<R: CanonicalRow>(
+async fn scan_rows_where<R: CanonicalRow + Send + 'static>(
     store: &DatabaseStore,
     file: &FileRef,
     format: &str,
     predicate: &ScanPredicate,
 ) -> Result<Vec<R>> {
-    let formats = FormatRegistry::default();
-    let fmt = formats.get(format)?;
-    let current_thread =
-        Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread);
-    let batches = if current_thread {
-        let bytes: Bytes = store.read_file(file).await?;
-        fmt.scan(&bytes, None, Some(predicate))?
-    } else {
-        let reader = store.reader(file.clone());
-        fmt.scan(&reader, None, Some(predicate))?
-    };
-    Ok(batches_to_rows(&batches)?)
+    let reader = canonical_reader(store, file).await?;
+    let (format, predicate) = (format.to_owned(), predicate.clone());
+    off_worker("canonical scan", move || {
+        let batches =
+            FormatRegistry::default()
+                .get(&format)?
+                .scan(&reader, None, Some(&predicate))?;
+        Ok(batches_to_rows(&batches)?)
+    })
+    .await
 }
 
 impl LoadedCommit {
@@ -420,19 +440,25 @@ impl LoadedCommit {
     }
 
     /// Reads the rows at `positions` of `table` in segment `seg`, in the
-    /// order requested, through the format's `take` (only the pages that
-    /// hold them are read).
+    /// order requested (duplicates allowed).
+    ///
+    /// A row of a stored table is served from the commit's [`RowCache`]
+    /// when it holds it; the others are read with one `take` of only the
+    /// pages that hold them and only the columns `R` decodes, through the
+    /// footer parsed once per segment, and decoded on the blocking pool.
+    ///
+    /// [`RowCache`]: crate::state::RowCache
     ///
     /// # Errors
     ///
     /// `corrupt` when the segment has no such table or returns another
     /// number of rows; store and format errors otherwise.
-    pub async fn take_rows<R: CanonicalRow>(
+    pub async fn take_rows<R: CanonicalRow + Send + Sync + 'static>(
         &self,
         seg: usize,
         table: &str,
         positions: &[u64],
-    ) -> Result<Vec<R>> {
+    ) -> Result<Vec<Arc<R>>> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -450,7 +476,8 @@ impl LoadedCommit {
             let idx = UInt64Array::from(positions.to_vec());
             let taken = take_record_batch(&batch, &idx)
                 .map_err(|e| NormaError::corrupt(format!("{table}: {e}")))?;
-            return Ok(batch_to_rows(&taken)?);
+            let rows: Vec<R> = batch_to_rows(&taken)?;
+            return Ok(rows.into_iter().map(Arc::new).collect());
         }
         let (file, format) = segment.canonical_file(table).ok_or_else(|| {
             NormaError::corrupt(format!(
@@ -458,25 +485,50 @@ impl LoadedCommit {
                 segment.entry.id
             ))
         })?;
-        let fmt = FormatRegistry::default().get(&format)?;
-        let current_thread =
-            Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread);
-        let batches = if current_thread {
-            let bytes: Bytes = self.store.read_file(&file).await?;
-            fmt.take(&bytes, positions, None)?
-        } else {
-            let reader = self.store.reader(file);
-            fmt.take(&reader, positions, None)?
-        };
-        let rows: Vec<R> = batches_to_rows(&batches)?;
-        if rows.len() != positions.len() {
+        if format != FORMAT_PARQUET {
             return Err(NormaError::corrupt(format!(
-                "{table}: asked for {} rows, read {}",
-                positions.len(),
-                rows.len()
+                "{table}: no point reads for canonical format {format:?}"
             )));
         }
-        Ok(rows)
+        let cached = self.row_cache.get::<R>(file.sha256, positions);
+        let mut missing: Vec<u64> = positions
+            .iter()
+            .zip(&cached)
+            .filter(|(_, c)| c.is_none())
+            .map(|(&p, _)| p)
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        let mut read: BTreeMap<u64, Arc<R>> = BTreeMap::new();
+        if !missing.is_empty() {
+            let rows = read_rows::<R>(&self.store, segment, table, &file, missing.clone()).await?;
+            if rows.len() != missing.len() {
+                return Err(NormaError::corrupt(format!(
+                    "{table}: asked for {} rows, read {}",
+                    missing.len(),
+                    rows.len()
+                )));
+            }
+            self.row_cache.insert(
+                file.sha256,
+                missing
+                    .iter()
+                    .zip(&rows)
+                    .map(|(&p, (row, bytes))| (p, Arc::clone(row), *bytes)),
+            );
+            read = missing
+                .into_iter()
+                .zip(rows.into_iter().map(|(r, _)| r))
+                .collect();
+        }
+        positions
+            .iter()
+            .zip(cached)
+            .map(|(p, c)| {
+                c.or_else(|| read.get(p).cloned())
+                    .ok_or_else(|| NormaError::corrupt(format!("{table}: row {p} was not read")))
+            })
+            .collect()
     }
 
     /// The `nodes` rows of `ids` in segment `seg`, by node; duplicate IDs
@@ -508,21 +560,16 @@ impl LoadedCommit {
         let Some((file, format)) = segment.canonical_file("nodes") else {
             return Ok(BTreeMap::new());
         };
-        read_node_rows_cached(&format, &self.store, &file, table, &wanted).await
+        let footer = segment.heavy.footer("nodes");
+        read_node_rows_cached(&format, &self.store, &file, table, &footer, &wanted).await
     }
 
     /// The exact text `[byte_start, byte_start + byte_len)` of the version
     /// at `vord` in segment `seg`, whose text is `text_len` bytes long.
     ///
-    /// Only the one or two text blocks that cover the span are read
-    /// (spec 02 §8): blocks hold at most 65,536 bytes and every block but
-    /// the last at least 65,533, so the covering blocks are found from the
-    /// byte offsets alone.
-    ///
     /// # Errors
     ///
-    /// `invalid_request` for a span outside the text; `corrupt` when the
-    /// segment has no such version or blocks; store errors otherwise.
+    /// As [`LoadedCommit::read_spans`].
     pub async fn read_span(
         &self,
         seg: usize,
@@ -531,33 +578,97 @@ impl LoadedCommit {
         byte_start: u32,
         byte_len: u32,
     ) -> Result<String> {
-        if byte_len == 0 {
-            return Ok(String::new());
+        let span = SpanRead {
+            seg,
+            vord,
+            text_len,
+            byte_start,
+            byte_len,
+        };
+        self.read_spans(&[span])
+            .await?
+            .pop()
+            .ok_or_else(|| NormaError::corrupt("span read returned no text"))
+    }
+
+    /// The exact texts of `spans`, in order, read with one `take` of text
+    /// blocks per segment.
+    ///
+    /// Only the one or two text blocks that cover each span are read
+    /// (spec 02 §8): blocks hold at most 65,536 bytes and every block but
+    /// the last at least 65,533, so the covering blocks are found from the
+    /// byte offsets alone.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a span outside its text; `corrupt` when a
+    /// segment has no such version or blocks; store errors otherwise.
+    pub async fn read_spans(&self, spans: &[SpanRead]) -> Result<Vec<String>> {
+        let mut blocks: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
+        let mut by_seg: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        for span in spans {
+            let positions = self.span_blocks(span)?;
+            let list = by_seg.entry(span.seg).or_default();
+            let start = list.len();
+            list.extend(positions);
+            blocks.push(start..list.len());
         }
-        let end = byte_start
-            .checked_add(byte_len)
-            .filter(|&e| e <= text_len)
+        let reads = by_seg.into_iter().map(|(seg, positions)| async move {
+            let rows: Vec<Arc<TextBlockRow>> =
+                self.take_rows(seg, "text_blocks", &positions).await?;
+            Ok::<_, NormaError>((seg, rows))
+        });
+        let rows: BTreeMap<usize, Vec<Arc<TextBlockRow>>> = futures::future::try_join_all(reads)
+            .await?
+            .into_iter()
+            .collect();
+        spans
+            .iter()
+            .zip(blocks)
+            .map(|(span, range)| {
+                let end = span.byte_start.saturating_add(span.byte_len);
+                let covering: Vec<&TextBlockRow> = rows
+                    .get(&span.seg)
+                    .and_then(|r| r.get(range))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|b| &**b)
+                    .filter(|b| {
+                        let b_end = u64::from(b.byte_offset) + b.text.len() as u64;
+                        b_end > u64::from(span.byte_start)
+                            && u64::from(b.byte_offset) < u64::from(end)
+                    })
+                    .collect();
+                Ok(extract_span_from_blocks(
+                    &covering,
+                    span.byte_start,
+                    span.byte_len,
+                )?)
+            })
+            .collect()
+    }
+
+    /// The `text_blocks` positions covering `span`; none for an empty span.
+    fn span_blocks(&self, span: &SpanRead) -> Result<Vec<u64>> {
+        if span.byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = span
+            .byte_start
+            .checked_add(span.byte_len)
+            .filter(|&e| e <= span.text_len)
             .ok_or_else(|| NormaError::invalid_request("span lies outside the text"))?;
-        let segment = self.segment(seg)?;
-        let blocks = segment.rows.block_range(vord);
+        let segment = self.segment(span.seg)?;
+        let blocks = segment.rows.block_range(span.vord);
         let count = blocks.end.saturating_sub(blocks.start);
         if count == 0 {
             return Err(NormaError::corrupt("version has text but no blocks"));
         }
         let max = u32::try_from(MAX_TEXT_BLOCK_BYTES).unwrap_or(u32::MAX);
         let min = max.saturating_sub(3).max(1);
-        let lo = (byte_start / max).min(count - 1);
+        let lo = (span.byte_start / max).min(count - 1);
         let hi = ((end - 1) / min).min(count - 1);
-        let positions: Vec<u64> = (lo..=hi).map(|i| u64::from(blocks.start + i)).collect();
-        let rows: Vec<TextBlockRow> = self.take_rows(seg, "text_blocks", &positions).await?;
-        let covering: Vec<TextBlockRow> = rows
-            .into_iter()
-            .filter(|b| {
-                let b_end = u64::from(b.byte_offset) + b.text.len() as u64;
-                b_end > u64::from(byte_start) && u64::from(b.byte_offset) < u64::from(end)
-            })
-            .collect();
-        Ok(extract_span_from_blocks(&covering, byte_start, byte_len)?)
+        Ok((lo..=hi).map(|i| u64::from(blocks.start + i)).collect())
     }
 
     /// The first bytes of a version's text, at most `max_bytes` and cut on a
@@ -588,7 +699,7 @@ impl LoadedCommit {
         let min = max.saturating_sub(3).max(1);
         let hi = ((want - 1) / min).min(count - 1);
         let positions: Vec<u64> = (0..=hi).map(|i| u64::from(blocks.start + i)).collect();
-        let rows: Vec<TextBlockRow> = self.take_rows(seg, "text_blocks", &positions).await?;
+        let rows: Vec<Arc<TextBlockRow>> = self.take_rows(seg, "text_blocks", &positions).await?;
         let want = want as usize;
         let mut out = String::with_capacity(want.saturating_add(4));
         for b in &rows {
@@ -607,4 +718,38 @@ impl LoadedCommit {
         let truncated = out.len() < text_len as usize;
         Ok((out, truncated))
     }
+}
+
+/// Reads the rows at sorted, distinct `positions` of a stored Parquet
+/// `table`, projected on the columns `R` decodes, each with an estimate of
+/// its decoded bytes.
+async fn read_rows<R: CanonicalRow + Send + Sync + 'static>(
+    store: &DatabaseStore,
+    segment: &LoadedSegment,
+    table: &str,
+    file: &FileRef,
+    positions: Vec<u64>,
+) -> Result<Vec<(Arc<R>, u64)>> {
+    let reader = canonical_reader(store, file).await?;
+    let metadata = load_footer(&segment.heavy.footer(table), &reader).await?;
+    off_worker("canonical point read", move || {
+        let schema = R::schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let projection = metadata.columns(&names);
+        let batches = ParquetFormat::new().take_with_metadata(
+            &reader,
+            &metadata,
+            &positions,
+            Some(&projection),
+        )?;
+        let mut out = Vec::with_capacity(positions.len());
+        for batch in &batches {
+            let rows: Vec<R> = batch_to_rows(batch)?;
+            let shared = batch.get_array_memory_size() / rows.len().max(1);
+            let bytes = (shared + std::mem::size_of::<R>()) as u64;
+            out.extend(rows.into_iter().map(|r| (Arc::new(r), bytes)));
+        }
+        Ok(out)
+    })
+    .await
 }

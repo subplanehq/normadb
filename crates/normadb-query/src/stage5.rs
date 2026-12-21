@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use normadb_canonical::PassageRow;
 use normadb_types::jcs::to_jcs_bytes;
-use normadb_types::{LocalSpan, Result, FLAG_REVERIFY_NEEDED};
+use normadb_types::{LocalSpan, NormaError, Result, FLAG_REVERIFY_NEEDED};
 
 use crate::stage2::Stage2;
 use crate::stage3::{Candidate, Seed};
@@ -101,37 +102,70 @@ async fn attrs_bytes(view: &View, vref: VRef, projection: &VersionProjection) ->
     Ok(to_jcs_bytes(&attrs.unwrap_or_default())?.len())
 }
 
-/// Passage texts of a seed: `(seq, span, text)`.
+/// Passage texts of every seed, by seed: `(seq, span, text)`. Reads the
+/// version rows of the seeds and of `also` (the attached versions whose
+/// [`attrs_bytes`] packing needs), then the passage rows and their text
+/// blocks, each with one `take` per segment.
 async fn seed_passages(
     view: &View,
     s2: &Stage2,
-    seed: &Seed,
-) -> Result<Vec<(u32, LocalSpan, String)>> {
-    let Some(list) = s2.passages.get(&seed.cand.vref.vid) else {
-        return Ok(Vec::new());
-    };
-    let pords: Vec<u32> = list.iter().map(|&(p, _)| p).collect();
-    let rows = view.passage_rows(seed.cand.vref.seg, &pords).await?;
-    view.version_row(seed.cand.vref).await?;
-    let mut reads = Vec::with_capacity(rows.len());
-    for r in &rows {
-        reads.push(view.span_text(seed.cand.vref, r.byte_start, r.byte_len));
+    seeds: &[Seed],
+    also: impl Iterator<Item = VRef>,
+) -> Result<Vec<Vec<(u32, LocalSpan, String)>>> {
+    let refs: Vec<VRef> = seeds.iter().map(|s| s.cand.vref).chain(also).collect();
+    view.version_rows(&refs).await?;
+    let mut by_seg: BTreeMap<usize, (Vec<usize>, Vec<u32>)> = BTreeMap::new();
+    for (i, seed) in seeds.iter().enumerate() {
+        if let Some(list) = s2.passages.get(&seed.cand.vref.vid) {
+            let (owners, pords) = by_seg.entry(seed.cand.vref.seg).or_default();
+            for &(p, _) in list {
+                owners.push(i);
+                pords.push(p);
+            }
+        }
     }
-    let texts = futures::future::try_join_all(reads).await?;
-    Ok(rows
+    let reads = by_seg.into_iter().map(|(seg, (owners, pords))| async move {
+        let rows = view.passage_rows(seg, &pords).await?;
+        Ok::<_, NormaError>(owners.into_iter().zip(rows))
+    });
+    let mut rows: Vec<Vec<Arc<PassageRow>>> = vec![Vec::new(); seeds.len()];
+    for (i, row) in futures::future::try_join_all(reads)
+        .await?
         .into_iter()
-        .zip(texts)
-        .map(|(r, text)| {
-            (
+        .flatten()
+    {
+        if let Some(list) = rows.get_mut(i) {
+            list.push(row);
+        }
+    }
+    let spans: Vec<(VRef, u32, u32)> = seeds
+        .iter()
+        .zip(&rows)
+        .flat_map(|(seed, list)| {
+            list.iter()
+                .map(move |r| (seed.cand.vref, r.byte_start, r.byte_len))
+        })
+        .collect();
+    let mut texts = view.span_texts(&spans).await?.into_iter();
+    let mut out = Vec::with_capacity(seeds.len());
+    for list in rows {
+        let mut passages = Vec::with_capacity(list.len());
+        for r in list {
+            let text = texts
+                .next()
+                .ok_or_else(|| NormaError::corrupt("passage span has no text"))?;
+            passages.push((
                 r.seq,
                 LocalSpan {
                     byte_start: r.byte_start,
                     byte_len: r.byte_len,
                 },
                 text,
-            )
-        })
-        .collect())
+            ));
+        }
+        out.push(passages);
+    }
+    Ok(out)
 }
 
 /// Packs the seeds within `max_bytes` and builds the presented items.
@@ -149,6 +183,12 @@ pub(crate) async fn run(
     let mut packed_attached: BTreeMap<usize, (String, bool)> = BTreeMap::new();
     let mut packed_seeds: Vec<usize> = Vec::new();
     let mut seed_bodies: Vec<Option<SeedBody>> = vec![None; seeds.len()];
+    let attrs_of: &[Attached] = if projection.include_attrs.is_none() {
+        &[]
+    } else {
+        &s4.attached
+    };
+    let mut seed_texts = seed_passages(view, s2, seeds, attrs_of.iter().map(|a| a.vref)).await?;
 
     for (i, (seed, sc)) in seeds.iter().zip(&s4.seeds).enumerate() {
         let mut treat_texts: Vec<Option<(String, bool)>> = sc
@@ -173,7 +213,10 @@ pub(crate) async fn run(
                 }
             }
         }
-        let mut passages = seed_passages(view, s2, seed).await?;
+        let mut passages = seed_texts
+            .get_mut(i)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let seed_attrs = attrs_bytes(view, seed.cand.vref, projection).await?;
         let total: usize = treat_texts
             .iter()

@@ -75,6 +75,16 @@ pub trait ByteRangeReader: Send + Sync {
     /// the end of the file, and [`CanonicalError::Io`] (or a backend-specific
     /// error) if the read itself fails.
     fn read_range(&self, range: Range<u64>) -> Result<Bytes>;
+
+    /// Reads every range of `ranges`, in order. A reader over a remote store
+    /// overrides this to fetch them concurrently.
+    ///
+    /// # Errors
+    ///
+    /// As [`ByteRangeReader::read_range`], for any of the ranges.
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        ranges.iter().map(|r| self.read_range(r.clone())).collect()
+    }
 }
 
 fn check_range(range: &Range<u64>, len: u64) -> Result<()> {

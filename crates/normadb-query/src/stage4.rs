@@ -83,7 +83,11 @@ async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<
         if page.is_empty() {
             break;
         }
+        let mut todo = Vec::with_capacity(page.len());
         for (e, class) in page {
+            if out.len() + todo.len() >= limit {
+                break;
+            }
             let EntryClass::Traversable(from) = class else {
                 continue;
             };
@@ -94,7 +98,13 @@ async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<
                 .pack()
                 .edge_kind_by_id(e.kind)
                 .ok_or_else(|| NormaError::corrupt(format!("unknown edge kind {}", e.kind)))?;
-            let row = view.edge_row(e.edge_id).await?;
+            todo.push((e, from, def.name.clone(), def.category.unwrap_or(0)));
+        }
+        let eids: Vec<EdgeId> = todo.iter().map(|(e, ..)| e.edge_id).collect();
+        let rows = view.edge_rows(&eids).await?;
+        let mut spans = Vec::new();
+        let mut found = Vec::with_capacity(todo.len());
+        for ((_, from, ..), row) in todo.iter().zip(&rows) {
             let mut evidence = None;
             let mut from_version = None;
             if let Some(span) = row.evidence {
@@ -104,19 +114,39 @@ async fn read_treatments(view: &View, survivor: NodeId, limit: usize) -> Result<
                         .segments
                         .get(vr.seg)
                         .and_then(|seg| seg.rows.node_id(vr.vord));
-                    if node.map(|n| view.redirects.resolve(n)) == Some(from) {
+                    if node.map(|n| view.redirects.resolve(n)) == Some(*from) {
                         from_version = Some((vr, vs));
                     }
-                    let text = view.span_text(vr, span.byte_start, span.byte_len).await?;
-                    evidence = Some((span, text));
+                    evidence = Some((span, spans.len()));
+                    spans.push((vr, span.byte_start, span.byte_len));
                 }
             }
-            if from_version.is_none() {
-                from_version = attached_version(view, from, None).await?;
-            }
+            found.push((evidence, from_version));
+        }
+        let mut texts: Vec<Option<String>> = view
+            .span_texts(&spans)
+            .await?
+            .into_iter()
+            .map(Some)
+            .collect();
+        for ((e, from, kind, category), (evidence, from_version)) in todo.into_iter().zip(found) {
+            let evidence = match evidence {
+                Some((span, k)) => {
+                    let text = texts
+                        .get_mut(k)
+                        .and_then(Option::take)
+                        .ok_or_else(|| NormaError::corrupt("evidence span has no text"))?;
+                    Some((span, text))
+                }
+                None => None,
+            };
+            let from_version = match from_version {
+                Some(v) => Some(v),
+                None => attached_version(view, from, None).await?,
+            };
             out.push(Treatment {
-                kind: def.name.clone(),
-                category: def.category.unwrap_or(0),
+                kind,
+                category,
                 entry: e,
                 from,
                 from_version,

@@ -17,13 +17,13 @@ use normadb_sidecar::{
     Bm25Params, Bm25Stats, Bm25TermScorer, FetchedRanges, LazyVectorSidecar, PagePlan, PageSet,
     TermInfo, VectorSearchOptions, VectorSearchPlan,
 };
-use normadb_types::{ErrorCode, NormaError, PassageOrd, Result, VersionId, VersionOrd};
+use normadb_types::{NormaError, PassageOrd, Result, VersionId, VersionOrd};
 use rayon::prelude::*;
-use tokio::runtime::Handle;
 
 use crate::stage1::{SegmentEligibility, Stage1};
 use crate::state::LoadedCommit;
 use crate::types::{QueryInput, RetrievalConfig, VectorMode};
+use crate::util::off_worker;
 use crate::view::{VRef, View};
 
 mod vector;
@@ -310,7 +310,7 @@ async fn plan_doc_lengths(
     if units < PARALLEL_MIN_WORK {
         return Ok(plan());
     }
-    off_worker(plan).await
+    off_worker("stage 2 planning", move || Ok(plan())).await
 }
 
 /// Per `(space, segment)`, a vector search's plan and the file ranges of
@@ -353,7 +353,7 @@ async fn plan_vectors(
     if work < PARALLEL_MIN_WORK {
         return Ok(plan());
     }
-    off_worker(plan).await
+    off_worker("stage 2 planning", move || Ok(plan())).await
 }
 
 /// One vector search to plan: a space's query code over one segment.
@@ -429,27 +429,6 @@ fn plan_vector_searches(
     .into_iter()
     .flatten()
     .collect()
-}
-
-/// Runs CPU-bound `f` on Tokio's blocking pool, off the async workers
-/// (inline when there is no runtime).
-///
-/// # Errors
-///
-/// `unavailable` when the task is cancelled (runtime shutdown); a panic in
-/// `f` resumes on the caller.
-async fn off_worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    if Handle::try_current().is_err() {
-        return Ok(f());
-    }
-    match tokio::task::spawn_blocking(f).await {
-        Ok(v) => Ok(v),
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(e) => Err(NormaError::new(
-            ErrorCode::Unavailable,
-            format!("stage 2 planning was cancelled: {e}"),
-        )),
-    }
 }
 
 /// Per `(field, segment)`, the posting-list ranges stage 2 scores over

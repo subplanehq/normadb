@@ -533,8 +533,13 @@ async fn mention_rows(
     for (seg, mut positions) in wanted {
         positions.sort_unstable();
         positions.dedup();
-        let rows: Vec<MentionRow> = view.commit.take_rows(seg, "mentions", &positions).await?;
-        stored.extend(positions.into_iter().map(|p| (seg, p)).zip(rows));
+        let rows: Vec<Arc<MentionRow>> = view.commit.take_rows(seg, "mentions", &positions).await?;
+        stored.extend(
+            positions
+                .into_iter()
+                .map(|p| (seg, p))
+                .zip(rows.into_iter().map(Arc::unwrap_or_clone)),
+        );
     }
     let mut out = Vec::with_capacity(items.len());
     let mut used = 0u64;
