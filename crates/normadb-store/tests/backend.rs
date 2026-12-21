@@ -417,3 +417,47 @@ async fn a_plain_backend_cannot_abort_journaled_uploads() {
     assert_eq!(e.rule(), Some(UNSUPPORTED_STORE_RULE));
     assert_eq!(plain.list_multipart_uploads().await.unwrap(), orphans);
 }
+
+#[cfg(feature = "request-counts")]
+#[tokio::test]
+async fn a_fault_hook_fails_loses_and_delays_requests_until_cleared() {
+    let (c, counts) = ObjectStoreClient::in_memory("db").unwrap().counted();
+    for name in ["a/1", "a/2", "a/3"] {
+        c.put_overwrite(name, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+    }
+    let hook: Arc<FaultHook> = Arc::new(|kind, path: &str| match (kind, path) {
+        (RequestKind::Get, p) if p.ends_with("a/1") => Some(Fault::Fail),
+        (RequestKind::Put, p) if p.ends_with("b/lost") => Some(Fault::LoseResponse),
+        (RequestKind::Put, p) if p.ends_with("b/failed") => Some(Fault::Fail),
+        (RequestKind::List, _) => Some(Fault::LoseResponse),
+        (RequestKind::Head | RequestKind::Delete, _) => Some(Fault::Delay(3)),
+        _ => None,
+    });
+    counts.set_faults(Some(hook));
+    let failed = c.get("a/1").await.unwrap_err();
+    assert_eq!(failed.code(), ErrorCode::Unavailable);
+    assert_eq!(&c.get("a/2").await.unwrap()[..], b"x");
+    let lost = c.put_overwrite("b/lost", Bytes::from_static(b"y")).await;
+    assert_eq!(lost.unwrap_err().code(), ErrorCode::Unavailable);
+    let refused = c.put_overwrite("b/failed", Bytes::from_static(b"z")).await;
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Unavailable);
+    assert_eq!(
+        c.list_prefix("a/").await.unwrap_err().code(),
+        ErrorCode::Unavailable
+    );
+    assert_eq!(c.head("a/3").await.unwrap().size, 1);
+    c.delete("a/3").await.unwrap();
+    counts.set_faults(None);
+    assert_eq!(&c.get("b/lost").await.unwrap()[..], b"y");
+    assert!(is_missing_object(&c.get("b/failed").await.unwrap_err()));
+    let listed: Vec<String> = c
+        .list_prefix("a/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.path)
+        .collect();
+    assert_eq!(listed, ["a/1", "a/2"]);
+}
