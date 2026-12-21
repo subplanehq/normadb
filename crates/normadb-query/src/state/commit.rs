@@ -50,7 +50,7 @@ pub struct LoadedCommit {
     /// The mention index, built on the first graph read.
     pub(super) mentions: Arc<OnceCell<Option<Arc<MentionIndex>>>>,
     /// Every mention with its state, built on the first mention scan.
-    pub(super) mention_catalog: Arc<OnceCell<Box<[CatalogMention]>>>,
+    pub(super) mention_catalog: Arc<OnceCell<Arc<[CatalogMention]>>>,
     /// What the commit's erasures and purges remove, read from the
     /// `erasures` and `withdrawals` rows on first use.
     pub(super) removals: Arc<OnceCell<Arc<Removals>>>,

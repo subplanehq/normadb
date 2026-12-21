@@ -226,7 +226,7 @@ fn build_mention_catalog(
     pack: &DomainPack,
     contents: &[&MentionContents],
     states: &[&MentionStates],
-) -> Box<[CatalogMention]> {
+) -> Arc<[CatalogMention]> {
     let mut content: BTreeMap<MentionId, (usize, MentionContent, Option<u16>)> = BTreeMap::new();
     for (seg, s) in contents.iter().enumerate() {
         let kinds: Vec<Option<u16>> = s
@@ -270,12 +270,12 @@ impl LoadedCommit {
     ///
     /// Fails when a `graph.out` sidecar or a mention table cannot be read
     /// or holds an invalid record.
-    pub async fn mention_index(&self) -> Result<Option<&MentionIndex>> {
+    pub async fn mention_index(&self) -> Result<Option<&Arc<MentionIndex>>> {
         let idx = self
             .mentions
             .get_or_try_init(|| self.build_mention_index())
             .await?;
-        Ok(idx.as_deref())
+        Ok(idx.as_ref())
     }
 
     /// The mention index, if already built.
@@ -396,16 +396,14 @@ impl LoadedCommit {
     /// Every mention of the commit with its state (spec 01 §9.1), sorted
     /// by ID, built on first use from the `mentions`, `mention_state`,
     /// `withdrawals` and `erasures` rows of every segment.
-    pub(crate) async fn mention_catalog(&self) -> Result<&[CatalogMention]> {
-        let c = self
-            .mention_catalog
+    pub(crate) async fn mention_catalog(&self) -> Result<&Arc<[CatalogMention]>> {
+        self.mention_catalog
             .get_or_try_init(|| async {
                 let (contents, states) =
                     futures::future::try_join(self.mention_contents(), self.mention_states())
                         .await?;
                 Ok::<_, NormaError>(build_mention_catalog(&self.pack, &contents, &states))
             })
-            .await?;
-        Ok(c)
+            .await
     }
 }

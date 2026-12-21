@@ -1189,3 +1189,67 @@ async fn mention_kind_filters_follow_a_pack_that_adds_a_node_kind() {
     f.db.c.commit_pack_change(&pack, None, None).await.unwrap();
     check(&f.db.engine, &reader(&[]), &terms, &want).await;
 }
+
+/// With every blocking thread held, a scan that reads no row cannot
+/// finish: its walk waits for one of them instead of running on the worker.
+#[test]
+fn scans_walk_off_the_async_workers() {
+    const BLOCKING: usize = 8;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(BLOCKING)
+        .build()
+        .unwrap();
+    let empty = |r: &ScanResponse| {
+        r.rows.is_empty()
+            && r.edges.iter().flatten().count() == 0
+            && r.mentions.iter().flatten().count() == 0
+    };
+    rt.block_on(async {
+        let f = fixture().await;
+        let who = reader(&[]);
+        let overlay = B::new().edge("late", "special_rule_of", S1, S2, json!({}));
+        let overlay = build_overlay(&f.db, &overlay).await;
+        let mut bodies = vec![json!({"lifecycle": ["rejected"], "count": true})];
+        for body in [
+            json!({"target": "mentions", "lifecycle": ["rejected"], "count": true}),
+            json!({"target": "edges", "lifecycle": ["rejected"], "count": true}),
+            json!({"target": "edges", "lifecycle": ["rejected"], "filter": {"src_uri": S1}}),
+        ] {
+            bodies.push(body.clone());
+            let mut over = body;
+            over["overlay"] = json!(overlay);
+            bodies.push(over);
+        }
+        for body in bodies {
+            let engine = if body["overlay"].is_null() {
+                &f.db.engine
+            } else {
+                &f.db.reconstructed
+            };
+            assert!(empty(&scan(engine, &who, &body).await), "{body}");
+            let (started, running) = std::sync::mpsc::channel::<()>();
+            let mut holds = Vec::new();
+            for _ in 0..BLOCKING {
+                let started = started.clone();
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    held.recv().unwrap_err();
+                });
+                holds.push(release);
+            }
+            for _ in 0..BLOCKING {
+                running.recv().unwrap();
+            }
+            let req = req(&body);
+            let mut walk = std::pin::pin!(engine.scan(&who, &req));
+            for _ in 0..200 {
+                assert!(futures::poll!(walk.as_mut()).is_pending(), "{body}");
+                tokio::task::yield_now().await;
+            }
+            drop(holds);
+            assert!(empty(&walk.await.unwrap()), "{body}");
+        }
+    });
+}

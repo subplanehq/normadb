@@ -154,29 +154,36 @@ impl Endpoint {
         Ok(Some(Self::Members(members)))
     }
 
-    /// Whether `node` (an edge end, `None` for none) matches; `classes`
-    /// caches prefix matches by survivor.
-    async fn matches(
+    /// Whether `node` (an edge end, `None` for none) is one of the members
+    /// (always for an unexpanded prefix).
+    fn holds(&self, node: Option<NodeId>) -> bool {
+        match self {
+            Self::Members(m) => node.is_some_and(|n| m.contains(&n)),
+            Self::Prefix(_) => true,
+        }
+    }
+
+    /// Whether the class of `node` matches the unexpanded prefix (always
+    /// for members); `classes` caches the answers by survivor.
+    async fn prefix_matches(
         &self,
         view: &View,
         node: Option<NodeId>,
         classes: &mut BTreeMap<NodeId, bool>,
     ) -> Result<bool> {
+        let Self::Prefix(p) = self else {
+            return Ok(true);
+        };
         let Some(node) = node else {
             return Ok(false);
         };
-        match self {
-            Self::Members(m) => Ok(m.contains(&node)),
-            Self::Prefix(p) => {
-                let s = view.redirects.resolve(node);
-                if let Some(&hit) = classes.get(&s) {
-                    return Ok(hit);
-                }
-                let hit = view.class_has_uri_prefix(s, p).await?;
-                classes.insert(s, hit);
-                Ok(hit)
-            }
+        let s = view.redirects.resolve(node);
+        if let Some(&hit) = classes.get(&s) {
+            return Ok(hit);
         }
+        let hit = view.class_has_uri_prefix(s, p).await?;
+        classes.insert(s, hit);
+        Ok(hit)
     }
 }
 
@@ -289,43 +296,26 @@ impl Filter {
         })
     }
 
-    /// Whether both ends of `h` match the endpoint filter (an end it does
-    /// not filter always matches).
-    pub(super) async fn ends_match(
-        &self,
-        view: &View,
-        h: &EdgeHead,
-        seen: &mut EndMatches,
-    ) -> Result<bool> {
-        self.ends_match_where(view, h, seen, |_| true).await
+    /// Whether the ends of `h` are members of the ends that list them.
+    pub(super) fn members_match(&self, h: &EdgeHead) -> bool {
+        self.src.as_ref().is_none_or(|ep| ep.holds(h.src))
+            && self.dst.as_ref().is_none_or(|ep| ep.holds(h.dst))
     }
 
-    /// Whether the unexpanded prefix ends of `h` match: for an edge from
-    /// [`Self::member_heads`], whose member ends hold by construction.
+    /// Whether the ends of `h` match the unexpanded prefixes.
     pub(super) async fn prefixes_match(
         &self,
         view: &View,
         h: &EdgeHead,
         seen: &mut EndMatches,
     ) -> Result<bool> {
-        self.ends_match_where(view, h, seen, |ep| matches!(ep, Endpoint::Prefix(_)))
-            .await
-    }
-
-    async fn ends_match_where(
-        &self,
-        view: &View,
-        h: &EdgeHead,
-        seen: &mut EndMatches,
-        tested: fn(&Endpoint) -> bool,
-    ) -> Result<bool> {
-        if let Some(ep) = self.src.as_ref().filter(|ep| tested(ep)) {
-            if !ep.matches(view, h.src, &mut seen.src).await? {
+        if let Some(ep) = &self.src {
+            if !ep.prefix_matches(view, h.src, &mut seen.src).await? {
                 return Ok(false);
             }
         }
-        match self.dst.as_ref().filter(|ep| tested(ep)) {
-            Some(ep) => ep.matches(view, h.dst, &mut seen.dst).await,
+        match &self.dst {
+            Some(ep) => ep.prefix_matches(view, h.dst, &mut seen.dst).await,
             None => Ok(true),
         }
     }

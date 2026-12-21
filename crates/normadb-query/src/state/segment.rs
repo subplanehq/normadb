@@ -38,7 +38,7 @@ pub(crate) struct HeavySidecars {
     pub(super) graph_in: OnceCell<LazyGraphSidecar>,
     pub(super) vectors: BTreeMap<String, OnceCell<LazyVectorSidecar>>,
     pub(super) lexical: BTreeMap<String, OnceCell<LazyLexicalSidecar>>,
-    pub(super) edge_heads: OnceCell<Box<[EdgeHead]>>,
+    pub(super) edge_heads: OnceCell<Arc<[EdgeHead]>>,
     pub(super) mentions: OnceCell<MentionContents>,
     pub(super) mention_states: OnceCell<MentionStates>,
     footers: parking_lot::Mutex<BTreeMap<String, Arc<OnceCell<ParquetFileMetadata>>>>,

@@ -409,7 +409,7 @@ impl LoadedCommit {
     /// # Errors
     ///
     /// Fails when a sidecar cannot be read or holds an unknown `EdgeOrd`.
-    pub(crate) async fn edge_heads(&self) -> Result<Vec<&[EdgeHead]>> {
+    pub(crate) async fn edge_heads(&self) -> Result<Vec<Arc<[EdgeHead]>>> {
         let mut loads = Vec::with_capacity(self.segments.len());
         for si in 0..self.segments.len() {
             loads.push(async move {
@@ -419,7 +419,7 @@ impl LoadedCommit {
                     .edge_heads
                     .get_or_try_init(|| self.build_edge_heads(si))
                     .await?;
-                Ok::<_, NormaError>(&**heads)
+                Ok::<_, NormaError>(Arc::clone(heads))
             });
         }
         futures::stream::iter(loads)
@@ -428,7 +428,7 @@ impl LoadedCommit {
             .await
     }
 
-    async fn build_edge_heads(&self, si: usize) -> Result<Box<[EdgeHead]>> {
+    async fn build_edge_heads(&self, si: usize) -> Result<Arc<[EdgeHead]>> {
         let g = self.graph(si, Direction::Out).await?;
         let s = self.segment(si)?;
         let limit = FetchLimit::default();
@@ -465,7 +465,7 @@ impl LoadedCommit {
             start = end;
         }
         heads.sort_unstable_by_key(|h| h.id);
-        Ok(heads.into_boxed_slice())
+        Ok(heads.into())
     }
 
     /// Reads the rows at `positions` of the table of `R` in segment `seg`,
