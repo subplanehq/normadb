@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{is_missing_object, DatabaseStore, Head, Manifest};
-use normadb_types::jcs::{jcs_sha256, prefixed_jcs_sha256, to_jcs_bytes};
+use normadb_types::jcs::{prefixed_jcs_sha256, to_jcs_bytes, CanonicalObject};
 use normadb_types::{
     BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
     StateHistoryPolicy, Tx,
@@ -767,7 +767,9 @@ impl QueryEngine {
             },
             result_sha256: Sha256::digest(b""),
         };
-        pack.result_sha256 = result_sha256(&pack)?;
+        let mut canonical = canonical_pack(&pack)?;
+        pack.result_sha256 = canonical.sha256();
+        canonical.insert("result_sha256", &json_of(&pack.result_sha256)?)?;
         let layout = identity.has_permission(Permission::Audit)
             || identity.has_permission(Permission::Admin);
         let explain = req.explain.then(|| ExplainReport {
@@ -790,7 +792,11 @@ impl QueryEngine {
             graph_entries_read: view.counters.graph_entries_read.load(Ordering::Relaxed),
             hint_pruned_nodes: view.counters.untreated_nodes.load(Ordering::Relaxed),
         });
-        Ok(QueryResponse { pack, explain })
+        Ok(QueryResponse {
+            pack,
+            explain,
+            canonical,
+        })
     }
 
     /// Replays a query with its token (spec 06 §9, spec 08 §5.4).
@@ -820,8 +826,9 @@ impl QueryEngine {
         }
         q.as_of_tx_time = None;
         let labels = req.labels.as_deref().or(q.labels.as_deref());
-        let resp = self.run_query(identity, &q, labels, true).await?;
-        let pack = resp.pack;
+        let QueryResponse {
+            pack, canonical, ..
+        } = self.run_query(identity, &q, labels, true).await?;
         if pack.context.db_id != token.db_id {
             return Err(NormaError::invalid_request(
                 "the token names another database",
@@ -847,7 +854,11 @@ impl QueryEngine {
             ));
         }
         let matches = req.expect_result_sha256.map(|h| h == pack.result_sha256);
-        Ok(ReplayResponse { pack, matches })
+        Ok(ReplayResponse {
+            pack,
+            matches,
+            canonical,
+        })
     }
 
     /// Resolves URIs and node IDs to their versions (spec 06 §10).
@@ -1168,12 +1179,21 @@ fn request_sha256(
 ///
 /// `corrupt` when the pack cannot be serialised or canonicalised.
 pub fn result_sha256(pack: &EvidencePack) -> Result<Sha256> {
-    let mut v = serde_json::to_value(pack)
-        .map_err(|e| NormaError::corrupt(format!("serialising the pack: {e}")))?;
-    if let Value::Object(m) = &mut v {
-        m.remove("result_sha256");
-    }
-    jcs_sha256(&v)
+    Ok(canonical_pack(pack)?.sha256())
+}
+
+/// The canonical members of a pack, without `result_sha256`.
+fn canonical_pack(pack: &EvidencePack) -> Result<CanonicalObject> {
+    let Value::Object(mut m) = json_of(pack)? else {
+        return Err(NormaError::corrupt("the pack is not an object"));
+    };
+    m.remove("result_sha256");
+    CanonicalObject::new(&m)
+}
+
+fn json_of<T: serde::Serialize>(value: &T) -> Result<Value> {
+    serde_json::to_value(value)
+        .map_err(|e| NormaError::corrupt(format!("serialising the pack: {e}")))
 }
 /// Encodes a replay token.
 ///

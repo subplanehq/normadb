@@ -547,8 +547,10 @@ async fn legal_pack_lifecycle_over_http() {
         "storage layout is reported to audit or admin callers only"
     );
     assert!(ex["explain"]["graph_entries_read"].as_u64().is_some());
-    let ex = alice.post("/v1/db/law/query", &q2).await.ok(200);
+    let r = alice.post("/v1/db/law/query", &q2).await;
+    let ex = r.ok(200);
     assert!(ex["explain"]["segments_total"].as_u64().is_some());
+    assert_eq!(normadb_types::jcs::to_jcs_bytes(&ex).unwrap(), r.body);
     dump("evidence-pack-explain", &ex);
     let mut q3 = q.clone();
     q3["labels"] = json!(["group:secret"]);
@@ -558,7 +560,9 @@ async fn legal_pack_lifecycle_over_http() {
 
     let rp = json!({"request": q, "token": pack["replay"]["token"],
                     "expect_result_sha256": pack["result_sha256"]});
-    let r = reader.post("/v1/db/law/replay", &rp).await.ok(200);
+    let raw = reader.post("/v1/db/law/replay", &rp).await;
+    let r = raw.ok(200);
+    assert_eq!(normadb_types::jcs::to_jcs_bytes(&r).unwrap(), raw.body);
     assert_eq!(r["match"], true);
     dump("evidence-pack-replay", &r);
     assert_eq!(r["result_sha256"], pack["result_sha256"]);

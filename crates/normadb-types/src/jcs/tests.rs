@@ -443,6 +443,24 @@ fn write_f64_matches_reference_long() {
 }
 
 #[test]
+fn canonical_object_matches_whole_serialisation() {
+    let v = json!({"\u{1f600}": 1, "b": [1.5, {"z": null}], "a": "x", "\u{fb33}": true});
+    let map = v.as_object().unwrap();
+    let mut obj = CanonicalObject::new(map).unwrap();
+    assert_eq!(obj.to_jcs_bytes(), to_jcs_string(&v).unwrap().into_bytes());
+    assert_eq!(obj.sha256(), jcs_sha256(&v).unwrap());
+    let mut whole = map.clone();
+    for (k, val) in [("c", json!(2e-7)), ("a", json!({"q": 1})), ("", json!([]))] {
+        obj.insert(k, &val).unwrap();
+        whole.insert(k.to_owned(), val);
+        let w = Value::Object(whole.clone());
+        assert_eq!(obj.to_jcs_bytes(), to_jcs_string(&w).unwrap().into_bytes());
+        assert_eq!(obj.sha256(), jcs_sha256(&w).unwrap());
+    }
+    assert_eq!(CanonicalObject::default().to_jcs_bytes(), b"{}");
+}
+
+#[test]
 fn nested_and_hash() {
     let v = json!({"b": [1, {"z": null, "a": true}], "a": {}, "c": []});
     assert_eq!(

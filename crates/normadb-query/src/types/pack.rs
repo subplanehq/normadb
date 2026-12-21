@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use normadb_types::jcs::CanonicalObject;
 use normadb_types::{
     Assertion, BatchId, Day, DbId, EdgeId, Lifecycle, LocalSpan, NodeId, Sha256, Source, Span, Tx,
     VersionId,
@@ -431,6 +432,10 @@ pub struct QueryResponse {
     /// Explain counts, when `explain` was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<ExplainReport>,
+    /// The pack's canonical members, serialised once for both
+    /// `result_sha256` and a response body.
+    #[serde(skip)]
+    pub canonical: CanonicalObject,
 }
 
 /// A replay request (spec 08 §5.4).
@@ -458,4 +463,7 @@ pub struct ReplayResponse {
     /// Whether `result_sha256` equals `expect_result_sha256`, when given.
     #[serde(rename = "match")]
     pub matches: Option<bool>,
+    /// The pack's canonical members, as [`QueryResponse::canonical`].
+    #[serde(skip)]
+    pub canonical: CanonicalObject,
 }

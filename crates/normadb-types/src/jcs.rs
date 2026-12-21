@@ -23,7 +23,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use serde::Serialize;
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::error::{NormaError, Result};
 use crate::id::Sha256;
@@ -129,6 +129,82 @@ pub fn prefixed_jcs_sha256(prefix: &[u8], value: &Value) -> Result<Sha256> {
 /// As [`to_jcs_bytes`].
 pub fn jcs_sha256<T: Serialize + ?Sized>(value: &T) -> Result<Sha256> {
     prefixed_jcs_sha256(b"", &to_json_value(value)?)
+}
+
+/// A JSON object held as its RFC 8785 members, each serialised once, so a
+/// member can be added without serialising the others again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CanonicalObject {
+    members: Vec<(String, String)>,
+}
+
+impl CanonicalObject {
+    /// The canonical members of `map`.
+    ///
+    /// # Errors
+    ///
+    /// As [`to_jcs_string`].
+    pub fn new(map: &Map<String, Value>) -> Result<Self> {
+        let mut members = Vec::with_capacity(map.len());
+        for (key, value) in map {
+            members.push((key.clone(), member_text(key, value)?));
+        }
+        members.sort_unstable_by(|a, b| cmp_utf16(&a.0, &b.0));
+        Ok(Self { members })
+    }
+
+    /// Sets member `key` to `value`.
+    ///
+    /// # Errors
+    ///
+    /// As [`to_jcs_string`].
+    pub fn insert(&mut self, key: &str, value: &Value) -> Result<()> {
+        let text = member_text(key, value)?;
+        match self.members.binary_search_by(|(k, _)| cmp_utf16(k, key)) {
+            Ok(i) => self.members[i].1 = text,
+            Err(i) => self.members.insert(i, (key.to_owned(), text)),
+        }
+        Ok(())
+    }
+
+    /// The object in canonical form.
+    #[must_use]
+    pub fn to_jcs_bytes(&self) -> Vec<u8> {
+        let len = self.members.iter().map(|(_, t)| t.len() + 1).sum::<usize>() + 2;
+        let mut out = Vec::with_capacity(len);
+        out.push(b'{');
+        for (i, (_, text)) in self.members.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(text.as_bytes());
+        }
+        out.push(b'}');
+        out
+    }
+
+    /// The SHA-256 of [`Self::to_jcs_bytes`].
+    #[must_use]
+    pub fn sha256(&self) -> Sha256 {
+        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut hasher, b"{");
+        for (i, (_, text)) in self.members.iter().enumerate() {
+            if i > 0 {
+                sha2::Digest::update(&mut hasher, b",");
+            }
+            sha2::Digest::update(&mut hasher, text.as_bytes());
+        }
+        sha2::Digest::update(&mut hasher, b"}");
+        Sha256(sha2::Digest::finalize(hasher).into())
+    }
+}
+
+fn member_text(key: &str, value: &Value) -> Result<String> {
+    let mut text = String::new();
+    write_string(&mut text, key);
+    text.push(':');
+    write_value(&mut text, value)?;
+    Ok(text)
 }
 
 /// Compares two strings by UTF-16 code units (RFC 8785 §3.2.3).

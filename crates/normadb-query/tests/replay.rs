@@ -65,6 +65,10 @@ async fn pack_hash_and_token_are_well_formed() {
     let mut v = serde_json::to_value(p).unwrap();
     v.as_object_mut().unwrap().remove("result_sha256");
     assert_eq!(normadb_types::jcs::jcs_sha256(&v).unwrap(), p.result_sha256);
+    assert_eq!(
+        r.canonical.to_jcs_bytes(),
+        normadb_types::jcs::to_jcs_bytes(p).unwrap()
+    );
     let t = decode_token(&p.replay.token).unwrap();
     assert_eq!(t.tx, p.context.tx);
     assert_eq!(t.db_id, p.context.db_id);
