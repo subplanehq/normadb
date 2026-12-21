@@ -56,13 +56,8 @@ pub(super) async fn delete_db(
         }
         check_role(&st, Need::Committer)?;
     }
-    let _guard = st.create_lock.lock().await;
-    let _gate = st.db_root_gate(&db).await;
-    let handle = if st.is_known(&db) {
-        st.open_database(&db).await?
-    } else {
-        None
-    };
+    let _turn = st.gates.enter(&db).await;
+    let handle = st.open_known(&db).await?;
     let store = match (&handle, req.delete_data) {
         (_, false) => None,
         (Some(h), true) => Some(Arc::clone(&h.store)),

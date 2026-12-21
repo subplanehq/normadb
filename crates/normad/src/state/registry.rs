@@ -101,22 +101,43 @@ pub enum RootProbe {
     Deleting,
 }
 
-type Gates = parking_lot::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>;
+/// One gate per database name: whatever makes a name known or unknown to
+/// this process (create, delete, mount, unmount, a cold open under
+/// `db_root`) takes the name's turn first, so none of them ever waits for
+/// another name.
+#[derive(Default)]
+pub(crate) struct NameGates(parking_lot::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
-/// A turn of the per-name single-flight opener: concurrent cold opens of
-/// one name wait for each other instead of each probing the store. The map
-/// entry is removed by the last holder.
-pub(crate) struct OpenGate<'a> {
-    gates: &'a Gates,
+impl NameGates {
+    /// The turn of `name`, held until dropped. A holder that enters the same
+    /// name again waits for itself.
+    pub(crate) async fn enter(&self, name: &str) -> NameTurn<'_> {
+        let gate = {
+            let mut gates = self.0.lock();
+            Arc::clone(gates.entry(name.to_owned()).or_default())
+        };
+        let turn = Arc::clone(&gate).lock_owned().await;
+        NameTurn {
+            gates: self,
+            name: name.to_owned(),
+            gate,
+            turn: Some(turn),
+        }
+    }
+}
+
+/// A turn of one name's gate. The gate is removed by its last holder.
+pub(crate) struct NameTurn<'a> {
+    gates: &'a NameGates,
     name: String,
     gate: Arc<tokio::sync::Mutex<()>>,
     turn: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-impl Drop for OpenGate<'_> {
+impl Drop for NameTurn<'_> {
     fn drop(&mut self) {
         drop(self.turn.take());
-        let mut gates = self.gates.lock();
+        let mut gates = self.gates.0.lock();
         let last = gates
             .get(&self.name)
             .is_some_and(|g| Arc::ptr_eq(g, &self.gate))
@@ -128,14 +149,12 @@ impl Drop for OpenGate<'_> {
     }
 }
 
-/// The `db_root` of a process: its client (opened on first use), the
-/// negative cache of probes that found no database, and the single-flight
-/// gates.
+/// The `db_root` of a process: its client (opened on first use) and the
+/// negative cache of probes that found no database.
 pub(super) struct DbRoot {
     pub(super) config: DbRootConfig,
     client: OnceLock<ObjectStoreClient>,
     negative: parking_lot::Mutex<BTreeMap<String, Instant>>,
-    gates: Gates,
     pub(super) probes: AtomicU64,
 }
 
@@ -145,7 +164,6 @@ impl DbRoot {
             config,
             client: OnceLock::new(),
             negative: parking_lot::Mutex::new(BTreeMap::new()),
-            gates: parking_lot::Mutex::new(BTreeMap::new()),
             probes: AtomicU64::new(0),
         }
     }
@@ -206,19 +224,5 @@ impl DbRoot {
 
     pub(super) fn forget_negative(&self, name: &str) {
         self.negative.lock().remove(name);
-    }
-
-    pub(super) async fn gate(&self, name: &str) -> OpenGate<'_> {
-        let gate = {
-            let mut gates = self.gates.lock();
-            Arc::clone(gates.entry(name.to_owned()).or_default())
-        };
-        let turn = Arc::clone(&gate).lock_owned().await;
-        OpenGate {
-            gates: &self.gates,
-            name: name.to_owned(),
-            gate,
-            turn: Some(turn),
-        }
     }
 }

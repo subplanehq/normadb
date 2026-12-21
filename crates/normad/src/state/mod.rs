@@ -14,7 +14,6 @@ mod tests;
 pub use committer::HeadState;
 pub use handle::DbHandle;
 pub use maintenance::ReapReport;
-pub(crate) use registry::OpenGate;
 pub use registry::{DatabaseEntry, RootProbe, Unmount};
 pub use store::{delete_database_objects, erase_database, open_store, open_store_blocking};
 
@@ -35,7 +34,7 @@ use crate::config::{validate_db_name, Role, ServerConfig};
 use crate::error::{ApiError, ApiResult};
 use crate::maintenance::DirtyQueue;
 use crate::metrics::Metrics;
-use registry::{DbRoot, Registry};
+use registry::{DbRoot, NameGates, Registry};
 
 /// The process's monotonic time origin.
 fn boot() -> Instant {
@@ -88,8 +87,7 @@ pub struct AppState {
     permits: Arc<WritePermits>,
     registry: Arc<RwLock<Registry>>,
     clock: AtomicU64,
-    /// Serialises `POST /v1/databases` and the `mount`/`unmount` routes.
-    pub(crate) create_lock: tokio::sync::Mutex<()>,
+    pub(crate) gates: NameGates,
     db_root: Option<DbRoot>,
     dirty: Arc<DirtyQueue>,
     maintenance: Arc<Semaphore>,
@@ -145,7 +143,7 @@ impl AppState {
             permits,
             registry: Arc::new(RwLock::new(Registry::default())),
             clock: AtomicU64::new(0),
-            create_lock: tokio::sync::Mutex::new(()),
+            gates: NameGates::default(),
             db_root,
             dirty: Arc::new(DirtyQueue::default()),
             maintenance,
@@ -221,15 +219,6 @@ impl AppState {
     pub fn forget_absent(&self, name: &str) {
         if let Some(r) = &self.db_root {
             r.forget_negative(name);
-        }
-    }
-
-    /// The single-flight turn for `name` under `db_root`, when one is
-    /// configured.
-    pub(crate) async fn db_root_gate(&self, name: &str) -> Option<OpenGate<'_>> {
-        match &self.db_root {
-            Some(r) => Some(r.gate(name).await),
-            None => None,
         }
     }
 
@@ -379,17 +368,6 @@ impl AppState {
             handle.retire();
         }
         None
-    }
-
-    /// The storage URL `name` is served from, when it is served and the URL
-    /// is known.
-    #[must_use]
-    pub fn storage_of(&self, name: &str) -> Option<Option<String>> {
-        self.registry
-            .read()
-            .known
-            .get(name)
-            .map(|known| known.storage.clone())
     }
 
     /// Whether `name` is served by this process, open or evicted.

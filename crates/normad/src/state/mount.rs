@@ -21,17 +21,25 @@ impl AppState {
     ///
     /// Store errors opening the database.
     pub async fn open_database(&self, name: &str) -> ApiResult<Option<Arc<DbHandle>>> {
-        if let Some(handle) = self.database(name) {
-            return Ok(Some(handle));
-        }
-        match Box::pin(self.reopen(name)).await? {
+        match self.open_known(name).await? {
             Some(handle) => Ok(Some(handle)),
             None => Box::pin(self.open_from_db_root(name)).await,
         }
     }
 
+    /// [`AppState::open_database`] of a database this process already
+    /// serves, without looking under `db_root`. It takes no turn at the
+    /// name's gate, so a holder of that turn may call it.
+    pub(crate) async fn open_known(&self, name: &str) -> ApiResult<Option<Arc<DbHandle>>> {
+        match self.database(name) {
+            Some(handle) => Ok(Some(handle)),
+            None => Box::pin(self.reopen(name)).await,
+        }
+    }
+
     /// Opens database `name` under `db_root` on demand: checks the name and
-    /// the negative cache, takes the name's single-flight turn, probes the
+    /// the negative cache, takes the name's turn (concurrent cold opens wait
+    /// for the first one instead of each probing the store), probes the
     /// markers and registers a handle that has read only the head.
     async fn open_from_db_root(&self, name: &str) -> ApiResult<Option<Arc<DbHandle>>> {
         let Some(root) = self.db_root.as_ref().filter(|r| r.config.auto_open) else {
@@ -40,23 +48,14 @@ impl AppState {
         if validate_db_name(name).is_err() || root.is_negative(name) {
             return Ok(None);
         }
-        let gate = root.gate(name).await;
-        if let Some(handle) = self.database(name) {
-            drop(gate);
+        let _turn = self.gates.enter(name).await;
+        if let Some(handle) = self.open_known(name).await? {
             return Ok(Some(handle));
         }
-        if self.is_known(name) {
-            let reopened = Box::pin(self.reopen(name)).await;
-            drop(gate);
-            return reopened;
-        }
         if root.is_negative(name) {
-            drop(gate);
             return Ok(None);
         }
-        let opened = Box::pin(self.open_root_handle(root, name)).await;
-        drop(gate);
-        opened
+        Box::pin(self.open_root_handle(root, name)).await
     }
 
     async fn open_root_handle(

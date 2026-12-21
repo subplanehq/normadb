@@ -82,12 +82,7 @@ pub(super) async fn create_db(State(st): St, body: StrictJson) -> ApiResult<Repl
         None => None,
         Some(v) => Some(apply_settings_patch(&DbSettings::default(), v)?),
     };
-    let _guard = st.create_lock.lock().await;
-    let _gate = if under_root {
-        st.db_root_gate(&req.name).await
-    } else {
-        None
-    };
+    let _turn = st.gates.enter(&req.name).await;
     if st.is_known(&req.name) {
         return Err(already_exists(&req.name));
     }
@@ -338,15 +333,11 @@ pub(super) async fn mount_db(
 ) -> ApiResult<Reply> {
     let identity = mount_identity(body.headers(), &db)?;
     let config: DatabaseConfig = body.parse()?;
-    let _guard = st.create_lock.lock().await;
-    if let Some(storage) = st.storage_of(&db) {
-        if storage.as_deref() != Some(config.storage.as_str()) {
+    let _turn = st.gates.enter(&db).await;
+    if let Some(handle) = st.open_known(&db).await? {
+        if handle.storage.as_deref() != Some(config.storage.as_str()) {
             return Err(mounted_elsewhere(&db));
         }
-        let handle = st
-            .open_database(&db)
-            .await?
-            .ok_or_else(|| not_mounted(&db))?;
         let (m, sha) = handle
             .head()
             .await
@@ -392,7 +383,7 @@ pub(super) async fn unmount_db(
 ) -> ApiResult<Reply> {
     let identity = mount_identity(body.headers(), &db)?;
     body.parse_opt::<Empty>()?;
-    let _guard = st.create_lock.lock().await;
+    let _turn = st.gates.enter(&db).await;
     let open = st.database(&db);
     let staging = match &open {
         Some(handle) => Some(handle.staging_lock.lock().await),
