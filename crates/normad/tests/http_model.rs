@@ -6,7 +6,8 @@
 //! database is served and 404 once it is not, that a lookup returns the last
 //! acknowledged text of each key (no lost writes), that a replayed
 //! idempotency key returns the first commit's `tx` and a reused one with a
-//! different body is refused, and that exactly one of the racing patches
+//! different body is refused (a sync that changes nothing commits no batch
+//! and leaves its key unused), and that exactly one of the racing patches
 //! wins.
 
 mod common;
@@ -235,7 +236,11 @@ impl Case<'_> {
                 check(out["idempotent_replay"] != true, || {
                     format!("first use replayed: {out}")
                 })?;
-                if let Some(k) = key {
+                if out["batch_id"].is_null() {
+                    check(self.model.texts.get(&uri) == Some(&text), || {
+                        format!("a sync of new text committed no batch: {out}")
+                    })?;
+                } else if let Some(k) = key {
                     let tx = out["tx"].as_u64().unwrap_or_else(|| r.tx());
                     self.model.keys.insert(k, (body, tx));
                 }
