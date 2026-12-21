@@ -21,8 +21,9 @@ use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{NormaError, Result, SegmentId, Sha256, Tx, VersionId};
 
+use crate::commit::advance::{live_ids, step_commit};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
-use crate::commit::committer::{add_stats, MainSegment};
+use crate::commit::committer::{add_stats, MainSegment, FOLD_DELTA_CAP, MAX_SNAPSHOT_CATCH_UP};
 use crate::commit::conflict::check_conflicts;
 use crate::commit::context::{load_older_texts, policy_of, Adjacency, AdjacencySpec, IdCursor};
 use crate::commit::locate::name_new_targets;
@@ -351,6 +352,82 @@ impl OverlayBase {
             adj: Arc::new(adj),
             attrs: Arc::new(attrs),
         })
+    }
+
+    /// The base at `head_manifest` (stored hash `head_sha256`), advanced
+    /// from `self` across the commits in between with the rows they added:
+    /// O(those rows) instead of O(database), and equal to
+    /// [`OverlayBase::load`] of that head. `None` when advancing is not
+    /// exact or not worth it: the head is not ahead of `self`, more than
+    /// [`MAX_SNAPSHOT_CATCH_UP`] commits ahead, on another pack, or not
+    /// reached by a hash chain of one writer epoch whose segments are only
+    /// added or compacted. The caller then loads it instead.
+    ///
+    /// # Errors
+    ///
+    /// Store errors reading the manifests, segments or log entries.
+    pub async fn advanced(
+        &self,
+        store: &DatabaseStore,
+        head_manifest: &Manifest,
+        head_sha256: Sha256,
+    ) -> Result<Option<Self>> {
+        let (from, to) = (self.head.tx.get(), head_manifest.tx.get());
+        if to <= from || to - from > MAX_SNAPSHOT_CATCH_UP || head_manifest.pack != self.head.pack {
+            return Ok(None);
+        }
+        let mut snap = CompactSnapshot::clone(&self.snap);
+        let mut adj = Adjacency::clone(&self.adj);
+        let mut attrs = AttrIndex::clone(&self.attrs);
+        let mut live = live_ids(&self.head);
+        let mut prev_sha = self.sha;
+        for t in from + 1..=to {
+            let pre = snap.clone();
+            let tx = Tx::try_new(t)?;
+            let Some(step) = step_commit(
+                store,
+                &mut snap,
+                tx,
+                prev_sha,
+                &live,
+                self.head.writer.epoch,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let added: Vec<&SegmentData> = step.added.iter().map(|(_, d)| d).collect();
+            adj.apply(&pre, &snap, &added);
+            let touched: Vec<&SegmentData> = step
+                .compacted
+                .iter()
+                .chain(&step.added)
+                .map(|(_, d)| d)
+                .collect();
+            attrs.apply(&pre, &snap, &touched);
+            live = step.live;
+            prev_sha = step.sha;
+        }
+        if prev_sha != head_sha256 {
+            return Ok(None);
+        }
+        snap.fold_if_unshared(FOLD_DELTA_CAP);
+        adj.fold();
+        attrs.fold_if_unshared(FOLD_DELTA_CAP);
+        Ok(Some(Self {
+            head: head_manifest.clone(),
+            sha: head_sha256,
+            pack: self.pack.clone(),
+            snap: Arc::new(snap),
+            adj: Arc::new(adj),
+            attrs: Arc::new(attrs),
+        }))
+    }
+
+    /// The adjacency and attribute index of the base.
+    #[cfg(test)]
+    pub(crate) fn indexes(&self) -> (&Adjacency, &AttrIndex) {
+        (&self.adj, &self.attrs)
     }
 
     /// The head commit.

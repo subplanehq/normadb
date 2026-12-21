@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use normadb_types::{NormaError, Result, Sha256};
 
@@ -14,7 +14,7 @@ use crate::backend::ObjectStoreClient;
 use crate::manifest::FileRef;
 
 use super::flight::{await_cold_fetch, ColdFetch, ColdFetchRole};
-use super::verified::verify_hash;
+use super::verified::{verify_hash, verify_with, StreamedBlocks, StreamedFile};
 use super::{
     assemble, block_capacity, block_count, block_range, covering_blocks, len_u64, usize_of,
     BlockKey, FileKey, RangeVerifier, TwoTierCache, Verification, BLOCK_SIZE, COLD_FILL_MAX_BYTES,
@@ -270,15 +270,13 @@ impl TwoTierCache {
             let r = block_range(b, file.size);
             async move {
                 let data = client.get_range(&file.path, r.clone()).await?;
-                verifier.verify(file, r.clone(), &data)?;
-                let digest = Sha256::digest(&data);
-                let verified = verify_hash(&file.path, r.end - r.start, &digest, data)?;
-                Ok::<_, NormaError>((b, verified, digest))
+                let verified = verify_with(verifier.as_ref(), file, r, data)?;
+                Ok::<_, NormaError>((b, verified))
             }
         }))
         .await?;
         let mut out = Vec::with_capacity(fetched.len());
-        for (b, verified, digest) in fetched {
+        for (b, verified) in fetched {
             let data = verified.clone().into_bytes();
             self.ring_admit(
                 BlockKey {
@@ -286,7 +284,6 @@ impl TwoTierCache {
                     block: b,
                 },
                 verified,
-                Some(digest),
             )
             .await;
             out.push((b, data));
@@ -358,22 +355,13 @@ impl TwoTierCache {
                 return Err(e);
             }
         };
-        for (b, d) in &kept {
-            let want = usize_of(*b)
-                .ok()
-                .and_then(|i| digests.get(i).copied())
-                .ok_or_else(|| {
-                    NormaError::corrupt(format!("{}: block {b} out of range", file.path))
-                })?;
-            let range = block_range(*b, file.size);
-            let verified = verify_hash(&file.path, range.end - range.start, &want, d.clone())?;
+        for (b, verified) in &kept {
             self.ring_admit(
                 BlockKey {
                     file: key.clone(),
                     block: *b,
                 },
-                verified,
-                Some(want),
+                verified.clone(),
             )
             .await;
         }
@@ -385,10 +373,13 @@ impl TwoTierCache {
             return Ok(Some(
                 kept.into_iter()
                     .filter(|(b, _)| wanted.contains(b))
+                    .map(|(b, v)| (b, v.into_bytes()))
                     .collect(),
             ));
         }
-        Ok(Some(kept))
+        Ok(Some(
+            kept.into_iter().map(|(b, v)| (b, v.into_bytes())).collect(),
+        ))
     }
 
     async fn fetch_blocks_by_digest(
@@ -416,12 +407,12 @@ impl TwoTierCache {
                     &want,
                     data,
                 )?;
-                Ok::<_, NormaError>((b, verified, want))
+                Ok::<_, NormaError>((b, verified))
             }
         }))
         .await?;
         let mut out = Vec::with_capacity(fetched.len());
-        for (b, verified, want) in fetched {
+        for (b, verified) in fetched {
             let data = verified.clone().into_bytes();
             self.ring_admit(
                 BlockKey {
@@ -429,7 +420,6 @@ impl TwoTierCache {
                     block: b,
                 },
                 verified,
-                Some(want),
             )
             .await;
             out.push((b, data));
@@ -445,65 +435,23 @@ async fn stream_and_verify(
     client: &ObjectStoreClient,
     file: &FileRef,
     wanted: &[u64],
-) -> Result<(Vec<Sha256>, Vec<(u64, Bytes)>)> {
-    use sha2::Digest as _;
-    let wanted: BTreeSet<u64> = wanted.iter().copied().collect();
-    let block_len = usize_of(BLOCK_SIZE)?;
-    let mut whole = sha2::Sha256::new();
-    let mut digests = Vec::with_capacity(block_capacity(block_count(file.size)));
-    let mut kept = Vec::with_capacity(wanted.len());
-    let mut chunk_straddling_block = BytesMut::new();
-    let mut total = 0u64;
+) -> Result<StreamedBlocks> {
+    let mut streamed = StreamedFile::new(
+        usize_of(BLOCK_SIZE)?,
+        wanted.iter().copied().collect(),
+        block_capacity(block_count(file.size)),
+    );
     let mut stream = client.get_stream(&file.path).await?;
-    let mut finish_block = |data: Bytes| {
-        let idx = u64::try_from(digests.len()).unwrap_or(u64::MAX);
-        digests.push(Sha256::digest(&data));
-        if wanted.contains(&idx) {
-            kept.push((idx, data));
-        }
-    };
     while let Some(chunk) = stream.next().await {
-        let mut chunk = chunk?;
-        whole.update(&chunk);
-        total = total.saturating_add(len_u64(&chunk));
-        if total > file.size {
+        streamed.push(chunk?);
+        if streamed.total() > file.size {
             return Err(NormaError::corrupt(format!(
                 "{}: larger than the recorded size {}",
                 file.path, file.size
             )));
         }
-        while !chunk.is_empty() {
-            if chunk_straddling_block.is_empty() && chunk.len() >= block_len {
-                finish_block(chunk.split_to(block_len));
-                continue;
-            }
-            if chunk_straddling_block.capacity() == 0 {
-                chunk_straddling_block.reserve(block_len);
-            }
-            let take = (block_len - chunk_straddling_block.len()).min(chunk.len());
-            chunk_straddling_block.extend_from_slice(&chunk.split_to(take));
-            if chunk_straddling_block.len() == block_len {
-                finish_block(chunk_straddling_block.split().freeze());
-            }
-        }
     }
-    if !chunk_straddling_block.is_empty() {
-        finish_block(chunk_straddling_block.freeze());
-    }
-    if total != file.size {
-        return Err(NormaError::corrupt(format!(
-            "{}: size {total} does not match the recorded size {}",
-            file.path, file.size
-        )));
-    }
-    let actual = Sha256(whole.finalize().into());
-    if actual != file.sha256 {
-        return Err(NormaError::corrupt(format!(
-            "{}: sha256 {actual} does not match the recorded sha256 {}",
-            file.path, file.sha256
-        )));
-    }
-    Ok((digests, kept))
+    streamed.finish(file)
 }
 
 /// Collects a stream of verified reads; helper for callers that warm many

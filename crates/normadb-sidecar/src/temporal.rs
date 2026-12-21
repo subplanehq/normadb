@@ -613,24 +613,24 @@ impl TemporalSidecar {
         let a = self.vfrom_prefix(day);
         let p = partition_point(self.c, |i| i32_at(&self.cto, i) <= d);
         let j = p / CHECKPOINT_INTERVAL;
-        let mut ended = if j == 0 {
-            RoaringBitmap::new()
-        } else {
-            let mut key = [0u8; 20];
-            self.checkpoints
-                .get(decimal_key(j, &mut key))?
-                .ok_or_else(|| corrupt(format!("missing temporal checkpoint {j}")))?
-        };
         let residual = self
             .cord
             .get(j * CHECKPOINT_INTERVAL * 4..p * 4)
             .ok_or_else(|| corrupt("temporal residual past cord"))?;
-        ended.extend(residual.chunks_exact(4).map(|c| u32_at(c, 0)));
         let mut inforce = RoaringBitmap::new();
         if a > 0 {
             inforce.insert_range(0..a);
         }
-        inforce -= ended;
+        if j > 0 {
+            let mut key = [0u8; 20];
+            inforce -= self
+                .checkpoints
+                .decoded(decimal_key(j, &mut key))?
+                .ok_or_else(|| corrupt(format!("missing temporal checkpoint {j}")))?;
+        }
+        for c in residual.chunks_exact(4) {
+            inforce.remove(u32_at(c, 0));
+        }
         Ok(inforce)
     }
 

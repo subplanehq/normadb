@@ -15,30 +15,25 @@ use super::disk::{
     block_path, read_block_file, remove_block_file, remove_block_files_async, run_blocking,
     write_block_file, DiskRead, RingBlock, RingState,
 };
-use super::verified::{verify_hash, VerifiedBytes};
+use super::verified::VerifiedBytes;
 use super::{block_count, block_range, len_u64, usize_of, BlockKey, FileKey, TwoTierCache};
 
 impl TwoTierCache {
-    /// Admits verified block bytes. `digest`, when known, is the block's
-    /// SHA-256 (it names the block file of a disk-backed ring).
+    /// Admits verified block bytes. Their SHA-256 names the block file of a
+    /// disk-backed ring.
     ///
     /// The ring lock is never held across file-system I/O or an `.await`
     /// (`async-no-lock-await`): a disk-backed admission decides under the
     /// lock whether a block file must be written, writes it on the blocking
     /// pool with no lock held, then takes the lock again only to link the
     /// block in. Evicted files are deleted after the lock is released.
-    pub(super) async fn ring_admit(
-        &self,
-        key: BlockKey,
-        data: VerifiedBytes,
-        digest: Option<Sha256>,
-    ) {
+    pub(super) async fn ring_admit(&self, key: BlockKey, data: VerifiedBytes) {
         let Some(dir) = &self.ring_dir else {
             self.ring_insert_mem(key, data);
             return;
         };
         let len = len_u64(data.as_bytes());
-        let digest = digest.unwrap_or_else(|| Sha256::digest(data.as_bytes()));
+        let digest = data.digest();
         let wrote_file = {
             let ring = self.ring.lock();
             if ring.clock.capacity() == 0 || ring.clock.contains(&key) {
@@ -237,7 +232,7 @@ impl TwoTierCache {
     /// read has happened.
     #[must_use]
     pub fn block_digests(&self, key: &FileKey) -> Option<Arc<[Sha256]>> {
-        self.digests.read().get(key).cloned()
+        self.digests.read().get(key)
     }
 
     pub(super) fn record_digests(&self, key: FileKey, digests: Vec<Sha256>) {
@@ -256,21 +251,21 @@ impl TwoTierCache {
         let n = block_count(file.size);
         let mut digests = Vec::with_capacity(usize_of(n)?);
         let admit = file.size <= self.config.small_file_limit;
-        let bytes = bytes.into_bytes();
         for b in 0..n {
             let r = block_range(b, file.size);
-            let data = bytes.slice(usize_of(r.start)?..usize_of(r.end)?);
-            let d = Sha256::digest(&data);
-            digests.push(d);
+            let data = bytes
+                .slice(usize_of(r.start)?..usize_of(r.end)?)
+                .ok_or_else(|| {
+                    NormaError::corrupt(format!("{}: block {b} out of range", file.path))
+                })?;
+            digests.push(data.digest());
             if admit {
-                let verified = verify_hash(&file.path, r.end - r.start, &d, data)?;
                 self.ring_admit(
                     BlockKey {
                         file: key.clone(),
                         block: b,
                     },
-                    verified,
-                    Some(d),
+                    data,
                 )
                 .await;
             }

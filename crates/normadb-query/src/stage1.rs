@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use normadb_sidecar::bitmaps::{key_facet, key_kind, key_lifecycle, key_scope, key_variant};
+use normadb_sidecar::bitmaps::{key_facet, key_kind, key_scope, key_variant};
 use normadb_types::{NodeId, NormaError, Result, VersionOrd};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -110,7 +110,9 @@ fn union_keys<K: AsRef<str>>(
 ) -> Result<RoaringBitmap> {
     let mut out = RoaringBitmap::new();
     for k in keys {
-        out |= seg.bitmaps.get_or_empty(k.as_ref())?;
+        if let Some(bm) = seg.bitmaps.decoded(k.as_ref())? {
+            out |= bm;
+        }
     }
     Ok(out)
 }
@@ -222,7 +224,13 @@ pub(crate) fn state_candidates(
 ) -> Result<RoaringBitmap> {
     let ctx = &view.ctx;
     let mut cand = fixed.clone();
-    cand &= union_keys(seg, ctx.lifecycle.iter().map(|l| key_lifecycle(*l)))?;
+    let mut life = RoaringBitmap::new();
+    for l in &ctx.lifecycle {
+        if let Some(bm) = seg.state_bitmaps.lifecycle.get(usize::from(l.as_u8())) {
+            life |= bm;
+        }
+    }
+    cand &= life;
     if ctx.min_tier.is_some() {
         let mut tiers = RoaringBitmap::new();
         for (_, rank, bm) in &seg.state_bitmaps.tiers {
@@ -334,18 +342,37 @@ fn segment_eligibility(
     } else {
         eligible_set(view, si, seg, &fixed, mask)?
     };
-    let mut passages = RoaringBitmap::new();
-    for v in &g {
-        let r = seg.rows.passage_range(VersionOrd::new(v));
-        if r.start < r.end {
-            passages.insert_range(r);
-        }
-    }
+    let passages = passages_of(&g, |v| seg.rows.passage_range(VersionOrd::new(v)));
     Ok(Some((
         SegmentEligibility { seg: si, passages },
         g.len(),
         undated,
     )))
+}
+
+/// The union of the passage ranges of `versions`, inserted one contiguous
+/// run at a time.
+fn passages_of(
+    versions: &RoaringBitmap,
+    range_of: impl Fn(u32) -> std::ops::Range<u32>,
+) -> RoaringBitmap {
+    let mut passages = RoaringBitmap::new();
+    let mut run = 0u32..0u32;
+    for v in versions {
+        let r = range_of(v);
+        if r.start == run.end {
+            run.end = run.end.max(r.end);
+            continue;
+        }
+        if run.start < run.end {
+            passages.insert_range(run);
+        }
+        run = r;
+    }
+    if run.start < run.end {
+        passages.insert_range(run);
+    }
+    passages
 }
 
 /// Runs stage 1. `nodes` is the resolved node filter (survivors and the
@@ -387,4 +414,32 @@ pub(crate) fn run(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passage_runs_match_per_version_insertion() {
+        let bounds: Vec<u32> = vec![0, 2, 2, 5, 9, 9, 9, 10, 14, 20, 21];
+        let range_of = |v: u32| {
+            let i = v as usize;
+            match (bounds.get(i), bounds.get(i + 1)) {
+                (Some(&a), Some(&b)) => a..b,
+                _ => 0..0,
+            }
+        };
+        for mask in 0u32..(1 << 12) {
+            let versions: RoaringBitmap = (0u32..12).filter(|v| mask & (1 << v) != 0).collect();
+            let mut expected = RoaringBitmap::new();
+            for v in &versions {
+                let r = range_of(v);
+                if r.start < r.end {
+                    expected.insert_range(r);
+                }
+            }
+            assert_eq!(passages_of(&versions, range_of), expected, "mask {mask:#b}");
+        }
+    }
 }

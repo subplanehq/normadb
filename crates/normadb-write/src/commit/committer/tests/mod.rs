@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::context::{Adjacency, AdjacencySpec};
+use crate::commit::OverlayBase;
 
 use super::*;
 
@@ -498,4 +499,79 @@ async fn a_compaction_remaps_the_head_state_without_reading_untouched_segments()
     assert_eq!((cached.tx, cached.sha), (head.tx, sha));
     assert!(cached.snap.delta_len() > 0, "advanced, not rebuilt");
     drop(st);
+}
+
+/// `prev` advanced to the current head equals a fresh load of that head:
+/// snapshot, adjacency and attribute index.
+async fn advance_to_head(store: &DatabaseStore, prev: &OverlayBase) -> OverlayBase {
+    let (head, sha) = store.read_head(None).await.unwrap();
+    let advanced = prev
+        .advanced(store, &head, sha)
+        .await
+        .unwrap()
+        .expect("advanced, not loaded");
+    let loaded = OverlayBase::load(store, &head, sha).await.unwrap();
+    assert_eq!((advanced.tx(), advanced.manifest_sha256()), (head.tx, sha));
+    assert_eq!(
+        advanced.snapshot().convert::<Layered>(),
+        loaded.snapshot().convert::<Layered>(),
+        "tx {}",
+        head.tx
+    );
+    assert_eq!(advanced.indexes(), loaded.indexes(), "tx {}", head.tx);
+    advanced
+}
+
+#[tokio::test]
+async fn an_overlay_base_advanced_across_commits_and_a_compaction_equals_a_load() {
+    let store = Arc::new(DatabaseStore::new(
+        ObjectStoreClient::in_memory("db").unwrap(),
+    ));
+    let pack = DomainPack::parse(include_str!("../../../../tests/common/kt.pack.toml")).unwrap();
+    crate::commit::create_database(&store, &pack, None, "creator")
+        .await
+        .unwrap();
+    let c = Committer::start(Arc::clone(&store), "w").await.unwrap();
+    let who = Identity::new(
+        "alice",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [Permission::Read, Permission::Write],
+    )
+    .unwrap();
+    let mut outs = vec![c
+        .stage_build_and_commit(&growing_batch(1), &who)
+        .await
+        .unwrap()];
+    let (head, sha) = store.read_head(None).await.unwrap();
+    let mut base = OverlayBase::load(&store, &head, sha).await.unwrap();
+    assert!(base.advanced(&store, &head, sha).await.unwrap().is_none());
+    for n in 2..=4 {
+        outs.push(
+            c.stage_build_and_commit(&growing_batch(n), &who)
+                .await
+                .unwrap(),
+        );
+        if n != 3 {
+            base = advance_to_head(&store, &base).await;
+        }
+    }
+    let head = store.read_head(None).await.unwrap().0;
+    let removed: Vec<SegmentEntry> = outs[..2]
+        .iter()
+        .flat_map(|o| o.segments.iter())
+        .map(|id| head.segment(*id).unwrap().clone())
+        .collect();
+    let entry = merge_segments(&c, &pack, &removed).await;
+    let ids: Vec<SegmentId> = removed.iter().map(|s| s.id).collect();
+    c.commit_compaction(head.tx, &ids, vec![entry], None)
+        .await
+        .unwrap();
+    c.stage_build_and_commit(&growing_batch(5), &who)
+        .await
+        .unwrap();
+    base = advance_to_head(&store, &base).await;
+    c.commit_settings(DbSettings::default()).await.unwrap();
+    advance_to_head(&store, &base).await;
 }

@@ -29,7 +29,9 @@
 //! Block verification for files read by range: the first cold miss on a file
 //! larger than the small-file limit streams the whole file once, checking its
 //! SHA-256 and recording a SHA-256 per 1 MiB block. Later misses fetch only
-//! the missing blocks and check each against its recorded digest. A file at
+//! the missing blocks and check each against its recorded digest. The
+//! recorded digests are bounded and evicted oldest first; losing them only
+//! makes the next cold miss on that file stream it whole again. A file at
 //! or below the small-file limit (4 MiB by default) is read whole and all its
 //! blocks are admitted.
 //!
@@ -40,6 +42,7 @@
 //! or panics wakes them, and one of them takes over the download.
 
 mod admission;
+mod digests;
 mod disk;
 mod fetch;
 mod flight;

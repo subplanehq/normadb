@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use normadb_arith::roaring_canon::{deserialize_portable_roaring, serialize_canonical_roaring};
@@ -87,11 +88,16 @@ struct DirEntry {
 }
 
 /// A parsed bitmap directory over its `dir` and `data` sections.
+///
+/// Each bitmap is decoded at most once through [`BitmapDirectory::decoded`]
+/// and kept beside its bytes, so the memo is bounded by the directory
+/// itself; clones share it.
 #[derive(Clone, Debug)]
 pub struct BitmapDirectory {
     dir: Bytes,
     data: Bytes,
     entries: Vec<DirEntry>,
+    memo: Arc<[OnceLock<RoaringBitmap>]>,
 }
 
 impl BitmapDirectory {
@@ -143,7 +149,13 @@ impl BitmapDirectory {
         if expected_off != to_u64(data.len()) {
             return Err(corrupt("bitmap directory does not cover its data section"));
         }
-        Ok(Self { dir, data, entries })
+        let memo = entries.iter().map(|_| OnceLock::new()).collect();
+        Ok(Self {
+            dir,
+            data,
+            entries,
+            memo,
+        })
     }
 
     /// The number of keys.
@@ -171,14 +183,39 @@ impl BitmapDirectory {
         self.entries.iter().map(|e| self.key_of(e))
     }
 
+    fn index_of(&self, key: &[u8]) -> Option<usize> {
+        self.entries
+            .binary_search_by(|e| self.key_of(e).cmp(key))
+            .ok()
+    }
+
+    fn raw_at(&self, i: usize) -> Option<&[u8]> {
+        self.data.get(self.entries.get(i)?.data.clone())
+    }
+
     /// The serialized bitmap of a key, without decoding it.
     #[must_use]
     pub fn get_raw(&self, key: &[u8]) -> Option<&[u8]> {
-        let i = self
-            .entries
-            .binary_search_by(|e| self.key_of(e).cmp(key))
-            .ok()?;
-        self.data.get(self.entries.get(i)?.data.clone())
+        self.raw_at(self.index_of(key)?)
+    }
+
+    /// The bitmap of a key, decoded on first use and memoized.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the stored bitmap does not deserialize.
+    pub fn decoded(&self, key: &[u8]) -> Result<Option<&RoaringBitmap>> {
+        let Some(i) = self.index_of(key) else {
+            return Ok(None);
+        };
+        let (Some(cell), Some(raw)) = (self.memo.get(i), self.raw_at(i)) else {
+            return Ok(None);
+        };
+        if let Some(bm) = cell.get() {
+            return Ok(Some(bm));
+        }
+        let bm = deserialize_portable_roaring(raw)?;
+        Ok(Some(cell.get_or_init(|| bm)))
     }
 
     /// The bitmap of a key.
