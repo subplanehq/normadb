@@ -36,9 +36,9 @@ On glibc the binary re-executes itself once with `GLIBC_TUNABLES` set to
 thresholds), so memory freed after a burst of writes or evictions goes back
 to the kernel instead of holding the peak resident set. A `GLIBC_TUNABLES`
 that already sets a `glibc.malloc` tunable is kept as it is. Background
-maintenance (periodic and dirty-database runs, soft-threshold flushes, a
-stopped committer's last flush) runs at most `maintenance_concurrency` at a
-time across the process.
+maintenance (every task's runs, soft-threshold flushes, a stopped
+committer's last flush) runs at most `maintenance_concurrency` at a time
+across the process.
 
 Request bodies share one memory budget of twice `max_body_bytes` (default
 256 MiB). The token, and the grant on the database the path names, are
@@ -81,7 +81,15 @@ verify_interval_secs = 86400
 | `maintenance_concurrency` (top level) | 4 | Background runs at once across the process. |
 
 Each `*_secs` interval has an `*_ms` twin that takes precedence; 0 turns the
-task off. Without a schedule, run `normad compact`, then `normad gc` and,
+task off. A task visits every open configured database at each interval. A
+database under `db_root`, or one whose handle was evicted, is visited only
+while it has work: every commit this process makes on it queues it for every
+task, and a failed run, a deletion still inside its grace or a log too young
+to flush keeps it queued. Once nothing is left it costs no store request
+until its next commit. This queue is in memory: after a restart such a
+database is visited again once it commits.
+
+Without a schedule, run `normad compact`, then `normad gc` and,
 once the grace has passed, `normad gc --sweep` on the storage URL.
 
 ## Read cache

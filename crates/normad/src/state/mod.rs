@@ -32,7 +32,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::auth::Verifier;
 use crate::config::{validate_db_name, Role, ServerConfig};
 use crate::error::{ApiError, ApiResult};
-use crate::maintenance::DirtyQueue;
+use crate::maintenance::{enabled_tasks, DirtyQueue};
 use crate::metrics::Metrics;
 use registry::{DbRoot, NameGates, Registry};
 
@@ -125,6 +125,7 @@ impl AppState {
             Arc::new(Metrics::new().with_db_label_mode(config.effective_metrics_db_label_mode()));
         let db_root = config.db_root.clone().map(DbRoot::new);
         let permits = Arc::new(WritePermits::new(config.fence_timing()));
+        let dirty = DirtyQueue::new(enabled_tasks(&config).into_iter().map(|(task, _)| task));
         let maintenance = Arc::new(Semaphore::new(config.effective_maintenance_concurrency()));
         let bodies = Arc::new(Semaphore::new(
             config
@@ -145,7 +146,7 @@ impl AppState {
             clock: AtomicU64::new(0),
             gates: NameGates::default(),
             db_root,
-            dirty: Arc::new(DirtyQueue::default()),
+            dirty: Arc::new(dirty),
             maintenance,
             bodies,
         }
@@ -175,7 +176,7 @@ impl AppState {
             })
     }
 
-    /// The queue of databases background maintenance should visit.
+    /// The databases queued for background maintenance.
     #[must_use]
     pub fn dirty_queue(&self) -> &Arc<DirtyQueue> {
         &self.dirty

@@ -33,7 +33,20 @@ impl AppState {
     pub(crate) async fn open_known(&self, name: &str) -> ApiResult<Option<Arc<DbHandle>>> {
         match self.database(name) {
             Some(handle) => Ok(Some(handle)),
-            None => Box::pin(self.reopen(name)).await,
+            None => Box::pin(self.reopen(name, self.tick())).await,
+        }
+    }
+
+    /// The handle of a database this process already serves, opened for
+    /// background work: it is not marked used, and one that had to be
+    /// reopened is the first to be evicted again.
+    pub(crate) async fn open_for_maintenance(
+        &self,
+        name: &str,
+    ) -> ApiResult<Option<Arc<DbHandle>>> {
+        match self.peek_database(name) {
+            Some(handle) => Ok(Some(handle)),
+            None => Box::pin(self.reopen(name, 0)).await,
         }
     }
 
@@ -95,8 +108,9 @@ impl AppState {
         Ok(Some(handle))
     }
 
-    /// Opens the handle of a known database that is not open.
-    async fn reopen(&self, name: &str) -> ApiResult<Option<Arc<DbHandle>>> {
+    /// Opens the handle of a known database that is not open, last used at
+    /// `stamp`.
+    async fn reopen(&self, name: &str, stamp: u64) -> ApiResult<Option<Arc<DbHandle>>> {
         let known = self.registry.read().known.get(name).cloned();
         let Some(known) = known else {
             return Ok(None);
@@ -124,7 +138,6 @@ impl AppState {
             Ok(None) => {}
             Err(e) => tracing::warn!(db = %name, error = %e, "cannot read the head yet"),
         }
-        let stamp = self.tick();
         let mut registry = self.registry.write();
         if !registry.known.contains_key(name) {
             drop(registry);

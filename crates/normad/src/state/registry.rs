@@ -29,7 +29,7 @@ impl OpenDatabase {
     }
 
     pub(super) fn touch(&self, stamp: u64) {
-        self.last_used.store(stamp, Ordering::Relaxed);
+        self.last_used.fetch_max(stamp, Ordering::Relaxed);
         self.touched_ms.store(mono_ms(), Ordering::Relaxed);
     }
 

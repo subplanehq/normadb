@@ -13,12 +13,12 @@
 
 mod common;
 
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use common::{
-    committed_resent, resent, standard_tokens, start, static_config, token, Client, ALL_PERMS,
-    LEGAL,
+    committed_resent, resent, standard_tokens, start, static_config, tnode, token, tpassage,
+    tversion, Client, ALL_PERMS, LEGAL, TS1, TS2, T_ORIG, T_OVERTIME,
 };
 use normad::metrics::{MaintenanceOutcome, MaintenanceTask};
 use normad::{
@@ -75,6 +75,19 @@ fn files_under(dir: &Path) -> usize {
         .map(|e| e.unwrap().path())
         .map(|p| if p.is_dir() { files_under(&p) } else { 1 })
         .sum()
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files_in(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }
 
 fn lookup_body() -> Value {
@@ -607,20 +620,137 @@ async fn dynamic_databases_share_one_metrics_label() {
     server.shutdown().await;
 }
 
-fn verify_runs(server: &normad::RunningServer, db: &str) -> u64 {
+fn runs(server: &normad::RunningServer, db: &str, task: MaintenanceTask) -> u64 {
     [
         MaintenanceOutcome::Ok,
         MaintenanceOutcome::Skipped,
         MaintenanceOutcome::Error,
     ]
     .into_iter()
-    .map(|o| {
-        server
-            .state()
-            .metrics
-            .maintenance_runs(db, MaintenanceTask::Verify, o)
-    })
+    .map(|o| server.state().metrics.maintenance_runs(db, task, o))
     .sum()
+}
+
+fn maintained_config(root: &Path, maintenance: MaintenanceConfig) -> ServerConfig {
+    let mut config = root_config(root);
+    config.metrics_db_label_mode = Some(MetricsDbLabelMode::All);
+    config.maintenance = maintenance;
+    config
+}
+
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn commit_two_and_erase_one(c: &Client, root: &Path, db: &str) -> Vec<PathBuf> {
+    c.post(
+        "/v1/databases",
+        &json!({"name": db, "pack_toml": LEGAL, "settings": {"grace_secs": 1}}),
+    )
+    .await
+    .ok(201);
+    let versions = vec![
+        tversion("v1", TS1, T_ORIG, "2020-01-01", None),
+        tversion("v2", TS2, T_OVERTIME, "2020-01-01", None),
+    ];
+    let tables = [
+        ("nodes", vec![tnode(TS1), tnode(TS2)]),
+        ("versions", versions),
+        (
+            "passages",
+            vec![tpassage("v1", T_ORIG), tpassage("v2", T_OVERTIME)],
+        ),
+    ];
+    let id = committed_resent(c, db, &tables).await["assigned"]["versions"]["v1"].clone();
+    let holding = files_in(&root.join(db).join("segments"));
+    assert!(!holding.is_empty());
+    let erase = json!({"targets": [{"type": "version", "id": id}], "reason": "request"});
+    let path = format!("/v1/db/{db}/erase");
+    resent(|| c.post(&path, &erase)).await.ok(200);
+    holding
+}
+
+fn compact_and_gc() -> MaintenanceConfig {
+    MaintenanceConfig {
+        compact_interval_ms: Some(50),
+        gc_interval_ms: Some(50),
+        ..MaintenanceConfig::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erased_tenant_is_swept_after_the_grace_and_then_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(maintained_config(dir.path(), compact_and_gc())).await;
+    let c = Client::new(server.addr(), Some("alice-token"));
+    let erased = commit_two_and_erase_one(&c, dir.path(), "t15").await;
+    eventually("the erased content is still stored", || {
+        erased.iter().all(|f| !f.exists())
+    })
+    .await;
+    eventually("the swept tenant is still queued", || {
+        !server.state().dirty_queue().contains("t15")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let settled = runs(&server, "t15", MaintenanceTask::Gc);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(runs(&server, "t15", MaintenanceTask::Gc), settled);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erased_tenant_is_swept_after_its_handle_was_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = maintained_config(dir.path(), compact_and_gc());
+    config.max_open_databases = Some(1);
+    let server = start(config).await;
+    let c = Client::new(server.addr(), Some("alice-token"));
+    let erased = commit_two_and_erase_one(&c, dir.path(), "t16").await;
+    let mut evicted = false;
+    for n in 0..20 {
+        let other = json!({"name": format!("other{n}"), "pack_toml": LEGAL});
+        c.post("/v1/databases", &other).await.ok(201);
+        evicted = !server.state().is_open("t16");
+        if evicted {
+            break;
+        }
+    }
+    assert!(evicted, "opening other databases evicts an idle handle");
+    eventually("the erased content is still stored", || {
+        erased.iter().all(|f| !f.exists())
+    })
+    .await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_task_visits_a_tenant_at_its_own_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed(root, "t18").await;
+    let maintenance = MaintenanceConfig {
+        wal_flush_interval_ms: Some(50),
+        verify_interval_secs: Some(3600),
+        ..MaintenanceConfig::default()
+    };
+    let server = start(maintained_config(root, maintenance)).await;
+    let c = Client::new(server.addr(), Some("alice-token"));
+    let flag = json!({"hidden_context": "flag"});
+    resent(|| c.patch("/v1/db/t18/settings", &flag))
+        .await
+        .ok(200);
+    eventually("the flush task never ran", || {
+        runs(&server, "t18", MaintenanceTask::WalFlush) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(runs(&server, "t18", MaintenanceTask::Verify), 0);
+    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -630,14 +760,11 @@ async fn dirty_databases_are_maintained_and_idle_ones_skipped() {
     for name in ["t13", "t14"] {
         seed(root, name).await;
     }
-    let mut config = root_config(root);
-    config.metrics_db_label_mode = Some(MetricsDbLabelMode::All);
-    config.maintenance = MaintenanceConfig {
+    let maintenance = MaintenanceConfig {
         verify_interval_ms: Some(50),
         ..MaintenanceConfig::default()
     };
-    let server = start(config).await;
-    assert!(server.dirty_worker_running());
+    let server = start(maintained_config(root, maintenance)).await;
     assert_eq!(server.maintenance_loops_running(), 1);
     let c = Client::new(server.addr(), Some("alice-token"));
     c.post("/v1/db/t14/lookup", &lookup_body()).await.ok(200);
@@ -645,18 +772,13 @@ async fn dirty_databases_are_maintained_and_idle_ones_skipped() {
     resent(|| c.patch("/v1/db/t13/settings", &flag))
         .await
         .ok(200);
-    let mut visited = false;
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if verify_runs(&server, "t13") > 0 {
-            visited = true;
-            break;
-        }
-    }
-    assert!(visited, "the dirty database was not maintained");
+    eventually("the dirty database was not maintained", || {
+        runs(&server, "t13", MaintenanceTask::Verify) > 0
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        verify_runs(&server, "t14"),
+        runs(&server, "t14", MaintenanceTask::Verify),
         0,
         "an idle tenant is never visited"
     );
