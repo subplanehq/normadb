@@ -100,11 +100,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use normadb_store::{
-    is_missing_object, layout, CommitSummary, DatabaseStore, GcPlan, Manifest, SegmentEntry,
-    SegmentListRef, WalEntry,
+    is_missing_object, layout, CommitSummary, DatabaseStore, FileRef, GcPlan, Manifest,
+    SegmentEntry, SegmentListRef, WalEntry,
 };
 use normadb_types::{
-    CommitKind, ErrorCode, ErrorDetail, MentionId, NormaError, Result, SegmentId, TimestampUs, Tx,
+    ErrorCode, ErrorDetail, MentionId, NormaError, Result, SegmentId, TimestampUs, Tx,
 };
 use normadb_write::build::segment::{load_segment_data, load_wal_data, LoadScope, SegmentData};
 use normadb_write::build::DatabaseSnapshot;
@@ -923,10 +923,42 @@ pub async fn run_erasure_pipeline(
     })
 }
 
+/// Whether the segment or log entry of `m` that names `path` holds an
+/// item erased or purged at the head, judged by its ID ranges since its
+/// files may be gone.
+async fn lost_to_erasure(store: &DatabaseStore, m: &Manifest, path: &str) -> Result<bool> {
+    let names = |f: FileRef| f.path == path;
+    let ids = m
+        .segments
+        .iter()
+        .find(|s| s.files().any(names))
+        .map(|s| &s.ids)
+        .or_else(|| m.wal.iter().find(|w| w.files().any(names)).map(|w| &w.ids));
+    let Some(ids) = ids else {
+        return Ok(false);
+    };
+    let Some(head_tx) = store.find_head_tx(None).await? else {
+        return Ok(false);
+    };
+    let (head, _) = store.read_manifest_arc(head_tx).await?;
+    let (removal, _) = head_removal(store, &head).await?;
+    let within = |range: Option<[u64; 2]>, id: u64| range.is_some_and(|[a, b]| a <= id && id <= b);
+    Ok(removal
+        .versions
+        .iter()
+        .any(|v| within(ids.version, v.get()))
+        || removal.edges.iter().any(|e| within(ids.edge, e.get()))
+        || removal
+            .nodes_erased
+            .iter()
+            .any(|n| ids.node.is_some_and(|[a, b]| a <= n.get() && n.get() <= b)))
+}
+
 /// Whether commit `tx` is still exactly replayable: its manifest and every
 /// file it names exist. Otherwise `replay_unavailable`, with the reason
-/// `erased` when a later erase or rollback commit explains the loss
-/// (spec 07 §5), else `retention`.
+/// `erased` when the segment or log entry that lost the file holds an item
+/// the head erases or purges, so that erasure forced its collection
+/// (spec 07 §5, D28), else `retention`.
 ///
 /// # Errors
 ///
@@ -966,19 +998,11 @@ pub async fn check_exact_replay(store: &DatabaseStore, tx: Tx) -> Result<()> {
     let Some(path) = first.transpose()?.flatten() else {
         return Ok(());
     };
-    let head = store.find_head_tx(None).await?.unwrap_or(tx);
-    let mut erased = false;
-    let mut t = tx.checked_next();
-    while let Some(cur) = t.filter(|c| *c <= head) {
-        if let Ok((m, _)) = store.read_manifest_header(cur).await {
-            if matches!(m.kind, CommitKind::Erase | CommitKind::Rollback) {
-                erased = true;
-                break;
-            }
-        }
-        t = cur.checked_next();
-    }
-    let reason = if erased { "erased" } else { "retention" };
+    let reason = if lost_to_erasure(store, &manifest, &path).await? {
+        "erased"
+    } else {
+        "retention"
+    };
     Err(NormaError::with_details(
         ErrorCode::ReplayUnavailable,
         format!("commit {tx} cannot be replayed exactly: {path} was deleted ({reason})"),
