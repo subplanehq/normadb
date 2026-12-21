@@ -7,8 +7,9 @@
 
 use std::collections::BTreeSet;
 
-use normadb_canonical::ReviewRow;
-use normadb_types::{NodeId, Source, TargetType};
+use normadb_canonical::{EdgeRow, MentionRow, ReviewRow, VersionRow};
+use normadb_store::{is_missing_object, DatabaseStore, Manifest, NextIds};
+use normadb_types::{ErrorCode, NodeId, Result, Sha256, Source, TargetType, Tx};
 
 use crate::build::view::SnapshotView;
 
@@ -42,6 +43,99 @@ pub fn review_is_blank(r: &ReviewRow) -> bool {
 pub fn blank_review(r: &mut ReviewRow) {
     r.principal.clear();
     r.note = None;
+}
+
+/// Blanks what removing a version's content removes from its row: title,
+/// text, attributes and evidence (spec 01 §11, spec 03 §10). The row stays
+/// self-consistent: `text_len = 0` with the digest of the empty text.
+pub fn blank_version(v: &mut VersionRow) {
+    v.title = None;
+    v.text_len = 0;
+    v.text_sha256 = Sha256::digest(b"");
+    v.attrs.clear();
+    v.evidence.clear();
+}
+
+/// Blanks what removing an edge's content removes from its row: its
+/// attributes and spans (spec 01 §11).
+pub fn blank_edge(e: &mut EdgeRow) {
+    e.evidence = None;
+    e.target_span = None;
+    e.attrs.clear();
+}
+
+/// Blanks what removing a mention's content removes from its row: its
+/// surface text and expected kind.
+pub fn blank_mention(m: &mut MentionRow) {
+    m.surface.clear();
+    m.expected_kind = None;
+}
+
+/// One removal of content: an erased item, or a batch withdrawn with
+/// `purge = true`, with the commit that removed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removed<'a> {
+    /// An erasure of `(target type, id)`.
+    Item(TargetType, u64, Tx),
+    /// A purge of the batch.
+    Batch(&'a str, Tx),
+}
+
+/// The first ID not yet allocated for items of type `t` by the commit
+/// whose next IDs are `next`.
+#[inline]
+fn next_id(next: &NextIds, t: TargetType) -> u64 {
+    match t {
+        TargetType::Node | TargetType::NodeAttrs => u64::from(next.node_id),
+        TargetType::Version => next.version_id,
+        TargetType::Edge => next.edge_id,
+        TargetType::Mention => next.mention_id,
+    }
+}
+
+/// Whether a removal committed after commit `at` reaches content `at`
+/// holds: an erasure of an item `at` had allocated, or a purge of a batch
+/// committed at or before `at`. Such a commit can no longer be replayed
+/// exactly (spec 07 §5, D28): its files still hold content that logical
+/// erasure hides from the removal's commit on. A purged batch's commit is
+/// found among the manifests after `at`; a manifest that is gone counts as
+/// reaching `at`.
+///
+/// # Errors
+///
+/// Any store error but a missing manifest.
+pub async fn removal_reaches<'a>(
+    store: &DatabaseStore,
+    at: &Manifest,
+    removed: impl IntoIterator<Item = Removed<'a>>,
+) -> Result<bool> {
+    let mut purged: BTreeSet<&str> = BTreeSet::new();
+    let mut until = at.tx;
+    for r in removed {
+        match r {
+            Removed::Item(t, id, tx) if tx > at.tx && id < next_id(&at.next, t) => return Ok(true),
+            Removed::Batch(b, tx) if tx > at.tx => {
+                purged.insert(b);
+                until = until.max(tx);
+            }
+            Removed::Item(..) | Removed::Batch(..) => {}
+        }
+    }
+    let mut t = at.tx.checked_next();
+    while let Some(cur) = t.filter(|&c| c < until && !purged.is_empty()) {
+        let m = match store.read_manifest_arc(cur).await {
+            Ok((m, _)) => m,
+            Err(e) if is_missing_object(&e) || e.code() == ErrorCode::ReplayUnavailable => {
+                return Ok(true)
+            }
+            Err(e) => return Err(e),
+        };
+        for b in &m.batches {
+            purged.remove(b.as_str());
+        }
+        t = cur.checked_next();
+    }
+    Ok(!purged.is_empty())
 }
 
 /// The node a `node` or `node_attrs` erasure target names.

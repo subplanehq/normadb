@@ -62,8 +62,8 @@ pub use crate::build::compact::{
     SpillCacheStats, SpillConfig, SpillStats, Watermark, CHUNK_ROWS, SPILL_FORMAT,
 };
 pub use crate::build::erasure::{
-    blank_review, blank_source, erasure_closure, erasure_node, review_is_blank, source_is_blank,
-    ERASED_SOURCE_URI,
+    blank_edge, blank_mention, blank_review, blank_source, blank_version, erasure_closure,
+    erasure_node, removal_reaches, review_is_blank, source_is_blank, Removed, ERASED_SOURCE_URI,
 };
 pub use crate::build::family::{Compact, Layered, MapFamily, MapStore};
 pub use crate::build::ids::{AssignedIds, IdAllocator, IdRange, IdReservation, ReservationRequest};

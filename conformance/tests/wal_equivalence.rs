@@ -11,11 +11,10 @@
 )]
 
 use normadb_conformance::golden::{build, build_through_wal, GoldenDb, GoldenKind};
-use normadb_conformance::queries::{golden_queries, summarize, GoldenQuery};
+use normadb_conformance::queries::{expected_level, golden_queries, summarize, GoldenQuery};
 use normadb_maint::{
     execute_wal_flush, select_wal_flush_plan, verify, VerifyCheck, WalFlushTrigger,
 };
-use normadb_query::ReplayLevel;
 use normadb_types::{CommitKind, Tx};
 use serde_json::Value;
 
@@ -75,7 +74,8 @@ async fn answers(seg: &GoldenDb, db: &GoldenDb, kind: GoldenKind) -> Vec<(String
             .replay(db, &r)
             .await
             .unwrap_or_else(|e| panic!("{} replay: {e:?}", q.name));
-        assert_eq!(replay.pack.replay.level, ReplayLevel::Exact, "{}", q.name);
+        let level = expected_level(db, r.pack.context.tx).await.unwrap();
+        assert_eq!(replay.pack.replay.level, level, "{}", q.name);
         out.push((q.name.to_owned(), normalized(summarize(&r))));
     }
     out

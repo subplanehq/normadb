@@ -15,6 +15,7 @@ use crate::acl::AclIndex;
 use super::carriers::{empty_cells, CarrierCells};
 use super::load::{load_segment, repatch_segment, repin, SEGMENT_LOAD_CONCURRENCY};
 use super::mentions::{CatalogMention, MentionIndex};
+use super::removals::Removals;
 use super::resolve::RedirectTable;
 use super::row_cache::RowCache;
 use super::segment::{LoadedSegment, SegmentKey};
@@ -50,9 +51,9 @@ pub struct LoadedCommit {
     pub(super) mentions: Arc<OnceCell<Option<Arc<MentionIndex>>>>,
     /// Every mention with its state, built on the first mention scan.
     pub(super) mention_catalog: Arc<OnceCell<Box<[CatalogMention]>>>,
-    /// Erased nodes (`true`: the whole node, `false`: its attributes),
-    /// read from the `erasures` rows on first use.
-    pub(super) erased_nodes: Arc<OnceCell<Arc<BTreeMap<NodeId, bool>>>>,
+    /// What the commit's erasures and purges remove, read from the
+    /// `erasures` and `withdrawals` rows on first use.
+    pub(super) removals: Arc<OnceCell<Arc<Removals>>>,
     /// The URI aliases of each node, read from the `uri_aliases` rows on
     /// first use.
     pub(super) node_aliases: Arc<OnceCell<Arc<NodeAliases>>>,
@@ -170,7 +171,7 @@ impl LoadedCommit {
             overlay: None,
             mentions: Arc::new(OnceCell::new()),
             mention_catalog: Arc::new(OnceCell::new()),
-            erased_nodes: Arc::new(OnceCell::new()),
+            removals: Arc::new(OnceCell::new()),
             node_aliases: Arc::new(OnceCell::new()),
             store,
             carrier_spaces,

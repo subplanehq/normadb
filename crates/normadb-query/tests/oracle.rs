@@ -12,8 +12,11 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
+use normadb_query::ReplayLevel;
+use normadb_store::Manifest;
 use normadb_types::{Day, Lifecycle, Permission, TargetType, VersionId};
-use normadb_write::build::DatabaseSnapshot;
+use normadb_write::build::snapshot::parse_target_type;
+use normadb_write::build::{removal_reaches, DatabaseSnapshot, Removed};
 use normadb_write::commit::{ReviewSubmission, ReviewsRequest};
 use serde_json::json;
 
@@ -221,6 +224,29 @@ async fn indexed_reads_match_the_canonical_oracle() {
     );
 }
 
+/// The level of a read at commit `t` while its files are retained:
+/// `Exact` unless a removal up to `head` reaches content `t` holds, which
+/// logical erasure hides from the removing commit on.
+async fn exact_level(db: &Db, head: &Manifest, t: u64) -> ReplayLevel {
+    let snap = DatabaseSnapshot::load_without_shadows(&db.store, head)
+        .await
+        .unwrap();
+    let erasures: Vec<_> = snap.erasures().collect();
+    let purges: Vec<_> = snap.withdrawals().filter(|w| w.purge).collect();
+    let removed = erasures
+        .iter()
+        .filter_map(|e| {
+            parse_target_type(&e.target_type).map(|k| Removed::Item(k, e.target_id, e.tx))
+        })
+        .chain(purges.iter().map(|w| Removed::Batch(&w.batch_id, w.tx)));
+    let (m, _) = db.store.read_manifest(tx(t)).await.unwrap();
+    if removal_reaches(&db.store, &m, removed).await.unwrap() {
+        ReplayLevel::Reconstructed
+    } else {
+        ReplayLevel::Exact
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn exact_and_reconstructed_paths_agree_on_eligibility() {
     let db = db(LEGAL).await;
@@ -239,7 +265,11 @@ async fn exact_and_reconstructed_paths_agree_on_eligibility() {
             )
             .await
             .unwrap();
-        assert_eq!(r.pack.replay.level, normadb_query::ReplayLevel::Exact);
+        assert_eq!(
+            r.pack.replay.level,
+            exact_level(&db, &head, t).await,
+            "tx {t}"
+        );
         exact.push(
             r.pack
                 .items

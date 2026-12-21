@@ -204,7 +204,13 @@ over an interval).
 - **Mandatory closure:** Domain Packs declare edges that must accompany an
   item (definitions, exceptions, boxed warnings, negative treatment such as
   overruling). The kernel attaches them automatically within bounded hops.
-- **Erasure:** Logical erasure hides content immediately at commit; background
+- **Erasure:** Logical erasure hides content immediately at commit, at every
+  read context: a read at an older `tx` no longer sees the content of an
+  item erased, or created by a batch withdrawn with `purge`, by any commit
+  up to the head. An older commit whose files still hold such content is
+  therefore no longer replayed exactly from the removing commit on: reads
+  at it are served *reconstructed* from the head, and `check_exact_replay`
+  reports it `replay_unavailable` with reason `erased`. Background
   compaction and GC physically scrub erased payloads without breaking the
   hash-chained commit log.
 - **Bucket policy for physical erasure:** GC erases by deleting objects, so
@@ -230,7 +236,7 @@ over an interval).
 
 | Guarantee | Promise |
 |---|---|
-| **G-REPLAY** | Re-running a request against a retained or pinned commit with the same read context returns a byte-identical `EvidencePack` across hardware and SIMD targets. Older commits within state-history retention return a clearly labelled *reconstructed* replay with exact eligibility. |
+| **G-REPLAY** | Re-running a request against a retained or pinned commit with the same read context returns a byte-identical `EvidencePack` across hardware and SIMD targets. Older commits within state-history retention return a clearly labelled *reconstructed* replay with exact eligibility. A commit reached by a later erasure or purge (an item it holds is erased, or created by a batch withdrawn with `purge`) replays as *reconstructed* from that commit on, with the removed content hidden, and its exact replay reports `replay_unavailable` with reason `erased`. |
 | **G-TIME** | Zero temporal leakage across valid, assertion, and transaction time (corpus-wide stats like BM25 `df` reflect the commit, never changing eligibility). |
 | **G-ACL** | Zero permission leakage across retrieval, closure hops, excerpts, and scans. |
 | **G-DRIFT** | Zero cross-index drift: every reader loads one manifest, and every canonical and sidecar file it reads is named and hash-verified by that manifest, whole or block by block against the segment's digests sidecar, which the manifest names by hash. |

@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use normadb_conformance::golden::{self, clinical, legal, GoldenDb, GoldenKind};
-use normadb_conformance::queries::{golden_queries, summarize, GoldenQuery};
+use normadb_conformance::queries::{expected_level, golden_queries, summarize, GoldenQuery};
 use normadb_conformance::vectors::check_vector_file;
-use normadb_query::{QueryEngine, QueryResponse, ReplayLevel};
+use normadb_query::{QueryEngine, QueryResponse};
 use normadb_store::{CacheConfig, DatabaseStore, TwoTierCache};
 use serde_json::{json, Value};
 
@@ -291,7 +291,8 @@ async fn golden_queries_return_the_published_hashes_and_replay_exactly() {
             Ok(r) => r,
             Err(e) => panic!("{}: {e:?}", q.name),
         };
-        assert_eq!(r.pack.replay.level, ReplayLevel::Exact, "{}", q.name);
+        let level = expected_level(db, r.pack.context.tx).await.unwrap();
+        assert_eq!(r.pack.replay.level, level, "{}", q.name);
         let rp = q.replay(db, &r).await.unwrap();
         assert_eq!(rp.matches, Some(true), "{}", q.name);
         assert_eq!(rp.pack, r.pack, "{}: replay differs", q.name);

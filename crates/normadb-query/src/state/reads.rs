@@ -7,7 +7,7 @@ use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
     batch_to_rows, batches_to_rows, extract_span_from_blocks, CanonicalRow, ErasureRow,
     FormatRegistry, NodeRow, ParquetFileMetadata, ParquetFormat, ReviewRow, ScanPredicate,
-    TextBlockRow, UriAliasRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
+    TextBlockRow, UriAliasRow, WithdrawalRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
 };
 use normadb_pack::model::Direction;
 use normadb_sidecar::FetchedRanges;
@@ -20,6 +20,7 @@ use super::commit::{LoadedCommit, NodeAliases, NodeAttrs};
 use super::load::{
     memory_batch, scan_table, FetchLimit, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY,
 };
+use super::removals::Removals;
 use super::segment::{CachedNodeGroup, EdgeHead, LoadedSegment, NodeTable, StoredNodeTable};
 use crate::util::off_worker;
 
@@ -246,42 +247,38 @@ async fn scan_rows_where<R: CanonicalRow + Send + 'static>(
 }
 
 impl LoadedCommit {
-    /// The erased nodes of the commit (W9): `true` when the whole node is
-    /// erased (its URI reads `urn:normadb:erased:<id>` and its aliases stop
-    /// resolving), `false` when only its attributes are. Read once from the
-    /// `erasures` rows of every segment.
+    /// What the commit's erasures and batches withdrawn with `purge`
+    /// remove (W9, spec 03 §10). Read once from the `erasures` and
+    /// `withdrawals` rows of every segment.
     ///
     /// # Errors
     ///
-    /// Fails when an `erasures` table cannot be read.
-    pub async fn erased_nodes(&self) -> Result<&BTreeMap<NodeId, bool>> {
-        let m = self
-            .erased_nodes
+    /// Fails when an `erasures` or `withdrawals` table cannot be read.
+    pub(crate) async fn removals(&self) -> Result<&Arc<Removals>> {
+        self.removals
             .get_or_try_init(|| async {
                 let mut scans = Vec::with_capacity(self.segments.len());
                 for s in &self.segments {
                     let store = &self.store;
-                    scans.push(async move { scan_table::<ErasureRow>(store, s, "erasures").await });
+                    scans.push(async move {
+                        let erasures = scan_table::<ErasureRow>(store, s, "erasures").await?;
+                        let withdrawals =
+                            scan_table::<WithdrawalRow>(store, s, "withdrawals").await?;
+                        Ok::<_, NormaError>((erasures, withdrawals))
+                    });
                 }
-                let tables: Vec<Vec<ErasureRow>> = futures::stream::iter(scans)
-                    .buffered(SEGMENT_LOAD_CONCURRENCY)
-                    .try_collect()
-                    .await?;
-                let mut out: BTreeMap<NodeId, bool> = BTreeMap::new();
-                for e in tables.into_iter().flatten() {
-                    let whole = e.target_type == TargetType::Node.as_str();
-                    if !whole && e.target_type != TargetType::NodeAttrs.as_str() {
-                        continue;
-                    }
-                    if let Some(n) = u32::try_from(e.target_id).ok().and_then(NodeId::new) {
-                        let slot = out.entry(n).or_insert(false);
-                        *slot |= whole;
-                    }
-                }
-                Ok::<_, NormaError>(Arc::new(out))
+                let tables: Vec<(Vec<ErasureRow>, Vec<WithdrawalRow>)> =
+                    futures::stream::iter(scans)
+                        .buffered(SEGMENT_LOAD_CONCURRENCY)
+                        .try_collect()
+                        .await?;
+                let (erasures, withdrawals): (Vec<_>, Vec<_>) = tables.into_iter().unzip();
+                Ok::<_, NormaError>(Arc::new(Removals::from_rows(
+                    erasures.iter().flatten(),
+                    withdrawals.iter().flatten(),
+                )))
             })
-            .await?;
-        Ok(m)
+            .await
     }
 
     /// The URI aliases of every node that is not erased as a whole (an
@@ -306,7 +303,7 @@ impl LoadedCommit {
                     .buffered(SEGMENT_LOAD_CONCURRENCY)
                     .try_collect()
                     .await?;
-                let erased = self.erased_nodes().await?;
+                let erased = self.removals().await?.nodes();
                 let mut out = NodeAliases::new();
                 for a in tables.into_iter().flatten() {
                     if erased.get(&a.node_id) != Some(&true) {
@@ -401,7 +398,7 @@ impl LoadedCommit {
             }
         }
         if !out.is_empty() {
-            let erased = self.erased_nodes().await?;
+            let erased = self.removals().await?.nodes();
             for (id, attrs) in &mut out {
                 if erased.contains_key(id) {
                     attrs.clear();

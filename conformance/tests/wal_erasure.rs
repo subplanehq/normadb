@@ -2,15 +2,29 @@
 //! content erased while it lives in `wal/` is flushed into a level-0
 //! segment without it, and the WAL files are collected at once, pins and
 //! retention notwithstanding.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
 
-use normadb_conformance::golden::{empty_db_with_pack, writer, GoldenKind, LEGAL_PACK};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use normadb_conformance::golden::{
+    empty_db_with_pack, golden_today, reader, writer, GoldenKind, LEGAL_PACK,
+};
 use normadb_maint::{
     check_exact_replay, create_pin, get_pin, run_erasure_pipeline, verify, CompactionReason,
     VerifyCheck,
 };
-use normadb_types::{ErrorCode, TargetType, VersionId};
+use normadb_query::{
+    AttrSelection, QueryEngine, ReplayLevel, ScanRequest, ScanTarget, VersionProjection,
+};
+use normadb_types::{ErrorCode, Lifecycle, TargetType, Tx, VersionId};
 use normadb_write::build::segment::{load_segment_data, LoadScope};
 use serde_json::json;
+
+const ORACLE_PACK: &str = include_str!("../vectors/oracle.pack.toml");
 
 #[tokio::test]
 async fn erasing_logged_content_flushes_it_out_and_deletes_the_wal_files() {
@@ -100,5 +114,126 @@ async fn erasing_logged_content_flushes_it_out_and_deletes_the_wal_files() {
     assert_eq!(
         normadb_maint::WalFlushReason::Erasure.compaction_reason(),
         CompactionReason::Erasure
+    );
+}
+
+/// Every edge an edge scan at `tx` lists, by ID, with its attributes, and
+/// the replay level the scan was served at.
+async fn edge_attrs_at(
+    engine: &QueryEngine,
+    tx: Tx,
+) -> (BTreeMap<u64, BTreeMap<String, String>>, ReplayLevel) {
+    let req = ScanRequest {
+        target: ScanTarget::Edges,
+        tx: Some(tx),
+        lifecycle: Some(Lifecycle::ALL.to_vec()),
+        projection: VersionProjection {
+            include_attrs: AttrSelection::All,
+            ..VersionProjection::default()
+        },
+        ..ScanRequest::default()
+    };
+    let resp = engine.scan(&reader(&[]).unwrap(), &req).await.unwrap();
+    assert!(resp.next_cursor.is_none());
+    let edges = resp
+        .edges
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.edge.edge_id.get(), r.edge.attrs))
+        .collect();
+    (edges, resp.replay.level)
+}
+
+#[tokio::test]
+async fn purged_and_erased_content_is_hidden_at_older_commits_from_the_removal_on() {
+    let mut db = empty_db_with_pack(GoldenKind::Legal, ORACLE_PACK, false)
+        .await
+        .unwrap();
+    db.wal = true;
+    let b = db.batch().scope("o").node("/before", "doc", json!({}));
+    db.commit(b).await.unwrap();
+    let (before, _) = db.head().await.unwrap();
+    let b = db
+        .batch()
+        .scope("o")
+        .node("/a", "doc", json!({}))
+        .node("/b", "doc", json!({}))
+        .edge("kept", "refs", "/a", "/b", json!({"attrs": {"w": "1"}}))
+        .edge("erased", "refs", "/b", "/a", json!({"attrs": {"w": "2"}}));
+    db.commit(b).await.unwrap();
+    let b = db.batch().scope("o").edge(
+        "purged",
+        "refs",
+        "/a",
+        "/before",
+        json!({"attrs": {"w": "3"}}),
+    );
+    let purged_batch = db.commit(b).await.unwrap().batch_id;
+    let (old, _) = db.head().await.unwrap();
+    let id = |r: &str| db.id(r).unwrap();
+    let (kept, erased, purged) = (id("kept"), id("erased"), id("purged"));
+    let attrs = |w: &str| BTreeMap::from([("w".to_owned(), w.to_owned())]);
+
+    let engine = QueryEngine::new(Arc::clone(&db.store)).with_today(golden_today());
+    let (at_old, level) = edge_attrs_at(&engine, old.tx).await;
+    assert_eq!(level, ReplayLevel::Exact);
+    assert_eq!(
+        at_old,
+        BTreeMap::from([
+            (kept, attrs("1")),
+            (erased, attrs("2")),
+            (purged, attrs("3"))
+        ])
+    );
+
+    db.committer
+        .commit_rollback(
+            std::slice::from_ref(&purged_batch),
+            true,
+            "wrong source",
+            &writer(),
+        )
+        .await
+        .unwrap();
+    db.committer
+        .commit_erase(
+            &[(TargetType::Edge, erased)],
+            "court order",
+            false,
+            &writer(),
+        )
+        .await
+        .unwrap();
+    let hidden = BTreeMap::from([
+        (kept, attrs("1")),
+        (erased, BTreeMap::new()),
+        (purged, BTreeMap::new()),
+    ]);
+    for engine in [
+        &engine,
+        &QueryEngine::new(Arc::clone(&db.store)).with_today(golden_today()),
+    ] {
+        assert_eq!(
+            edge_attrs_at(engine, old.tx).await,
+            (hidden.clone(), ReplayLevel::Reconstructed),
+            "the old commit's files still hold the content, unflushed"
+        );
+    }
+    let e = check_exact_replay(&db.store, old.tx).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::ReplayUnavailable);
+    assert_eq!(e.details()[0].rule.as_deref(), Some("erased"));
+    check_exact_replay(&db.store, before.tx).await.unwrap();
+    assert_eq!(
+        edge_attrs_at(&engine, before.tx).await,
+        (BTreeMap::new(), ReplayLevel::Exact),
+        "no removal reaches a commit older than the removed items"
+    );
+
+    run_erasure_pipeline(&db.committer, false).await.unwrap();
+    let cold = QueryEngine::new(Arc::clone(&db.store)).with_today(golden_today());
+    assert_eq!(
+        edge_attrs_at(&cold, old.tx).await,
+        (hidden, ReplayLevel::Reconstructed),
+        "flushing the log changes nothing a read sees"
     );
 }
