@@ -109,7 +109,7 @@
     },
     "summary": {
       "type": "object",
-      "description": "One entry of GET /v1/db/{db}/drafts and the response of create and save.",
+      "description": "One entry of GET /v1/db/{db}/drafts and the response of create and save. List and save include the acl; create omits it.",
       "properties": {
         "draft_id": {
           "type": "string"
@@ -120,6 +120,9 @@
         },
         "owner_principal": {
           "type": "string"
+        },
+        "acl": {
+          "$ref": "#/$defs/acl"
         },
         "updated_at": {
           "type": "integer"

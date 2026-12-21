@@ -9,7 +9,7 @@ default:
     @just --list
 
 [doc("Mandatory local gate: mirrors the CI rust and lint jobs")]
-check: fmt clippy doc test doctest lint
+check: fmt clippy doc test doctest schemas-check lint
 
 [doc("Everything CI runs that works locally: check, deny, msrv, g3, miri and both SDKs")]
 ci-local: check deny msrv g3 miri sdk-python sdk-ts
@@ -18,10 +18,11 @@ ci-local: check deny msrv g3 miri sdk-python sdk-ts
 fmt:
     cargo fmt --all -- --check
 
-[doc("Clippy with warnings denied (workspace and the normadb-store s3-mock feature)")]
+[doc("Clippy with warnings denied (workspace, the normadb-store s3-mock and normadb-protocol schemars features)")]
 clippy:
     cargo dev-clippy
     cargo dev-clippy-store
+    cargo dev-clippy-protocol
 
 [doc("Rustdoc with warnings denied")]
 doc:
@@ -45,6 +46,10 @@ s3-live:
     : "${NORMADB_S3_BUCKET:?set NORMADB_S3_BUCKET to an existing bucket}"
     cargo test --locked -p normadb-store --test s3_compat
     cargo test --locked -p normadb-maint --test chaos
+
+[doc("Regenerate JSON Schemas from the normadb-protocol types and diff them against schemas/")]
+schemas-check:
+    cargo dev-schemas-check
 
 [doc("Repository lint checks run across the CI lint and rust jobs")]
 lint: pins lint-comments ignored-tests pr-title docs typos boundaries file-sizes
@@ -99,6 +104,7 @@ g3:
 msrv:
     cargo +{{msrv_toolchain}} check --workspace --all-targets --locked
     cargo +{{msrv_toolchain}} check -p normadb-store --all-targets --features s3-mock --locked
+    cargo +{{msrv_toolchain}} check -p normadb-protocol --all-targets --features schemars --locked
 
 [doc("Miri over the crates containing unsafe, on the pinned nightly")]
 miri:

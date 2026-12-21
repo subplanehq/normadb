@@ -19,11 +19,14 @@ Rust SDK (`normadb-client`) and the server (`normad`).
   base64 vector wire codec.
 
 No NormaDB crate dependencies: only `serde`, `serde_json`, `base64`, `url`
-(for credential redaction in `Debug`), and `sha2` and `ulid` (batch IDs).
+(for credential redaction in `Debug`), and `sha2` and `ulid` (batch IDs). The
+optional `schemars` feature derives `JsonSchema` for every wire type.
 
 ## Gates
 
 `just check`. Wire changes must keep the `schemas/*.json` contracts and the
-server's `deny_unknown_fields` validation intact.
+server's `deny_unknown_fields` validation intact; `just schemas-check`
+(`tests/schemas/`) fails when a published schema and the type it describes
+drift apart. See [CONTRIBUTING.md](../../CONTRIBUTING.md#published-schemas).
 
 Overview: [ARCHITECTURE.md](../../ARCHITECTURE.md#4-module-map--dependency-boundaries).

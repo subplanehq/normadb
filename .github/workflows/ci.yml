@@ -81,6 +81,10 @@ jobs:
         run: cargo dev-clippy
       - name: cargo clippy (normadb-store, s3-mock)
         run: cargo dev-clippy-store
+      - name: cargo clippy (normadb-protocol, schemars)
+        run: cargo dev-clippy-protocol
+      - name: Schemas match the protocol types
+        run: cargo dev-schemas-check
       - name: cargo doc (deny warnings)
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -131,6 +135,10 @@ jobs:
         env:
           MSRV_TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
         run: cargo "+$MSRV_TOOLCHAIN" check -p normadb-store --all-targets --features s3-mock --locked
+      - name: cargo check (normadb-protocol, schemars)
+        env:
+          MSRV_TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
+        run: cargo "+$MSRV_TOOLCHAIN" check -p normadb-protocol --all-targets --features schemars --locked
 
   slow-checks:
     name: Slow checks

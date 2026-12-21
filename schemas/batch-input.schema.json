@@ -941,7 +941,29 @@
       "type": "object",
       "properties": {
         "target": {
-          "$ref": "#/$defs/target_id"
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "version",
+                "edge",
+                "mention",
+                "node",
+                "node_attrs"
+              ],
+              "description": "node erases the node (it keeps only urn:normadb:erased:<id> and empty attributes) with its versions, incident edges and resolved mentions; node_attrs empties only its attributes."
+            },
+            "id": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A 64-bit ID; SDKs must parse losslessly."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ]
         },
         "reason": {
           "type": "string"
