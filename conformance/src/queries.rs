@@ -4,8 +4,9 @@
 
 use serde::Deserialize as _;
 
-use normadb_query::{QueryRequest, QueryResponse, ReplayRequest, ReplayResponse};
-use normadb_types::{NormaError, Result};
+use normadb_maint::check_exact_replay;
+use normadb_query::{QueryRequest, QueryResponse, ReplayLevel, ReplayRequest, ReplayResponse};
+use normadb_types::{ErrorCode, NormaError, Result, Tx};
 use serde_json::{json, Value};
 
 use crate::golden::{clinical, golden_vector, legal, reader, GoldenDb, GoldenKind};
@@ -478,6 +479,21 @@ impl GoldenQuery {
             expect_result_sha256: Some(resp.pack.result_sha256),
         };
         db.engine.replay(&reader(&self.labels)?, &req).await
+    }
+}
+
+/// The replay level a read at commit `tx` of `db` is served at: `Exact`
+/// while the commit is exactly replayable, `Reconstructed` once a later
+/// erasure or purge reaches content it holds (docs/semantics.md, D28).
+///
+/// # Errors
+///
+/// Any error of [`check_exact_replay`] but `replay_unavailable`.
+pub async fn expected_level(db: &GoldenDb, tx: Tx) -> Result<ReplayLevel> {
+    match check_exact_replay(&db.store, tx).await {
+        Ok(()) => Ok(ReplayLevel::Exact),
+        Err(e) if e.code() == ErrorCode::ReplayUnavailable => Ok(ReplayLevel::Reconstructed),
+        Err(e) => Err(e),
     }
 }
 
