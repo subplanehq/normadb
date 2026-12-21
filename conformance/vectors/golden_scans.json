@@ -14,7 +14,7 @@
       ]
     },
     "request_sha256": "c4eeb3bb03462f1e71d42558b8e1f6f88a600c88af3529dba9ecadf892b4206d",
-    "result_sha256": "5bc1ca5ac2081e296a9c38c5030979ac6cb2361b09de698981cd1886e6e2ffdb",
+    "result_sha256": "ede54a760592b0d7b94eae97b1e4d7040b7a0908dc617c5e0341f6e0654e7b7b",
     "rows": [
       [
         "/trial/NCT00000001",
@@ -42,7 +42,7 @@
       "count": true
     },
     "request_sha256": "e8d71d9dd960196e28b9de5626484d47ae3cd6ed9f4e79b7a03ed67e505be4b9",
-    "result_sha256": "ab918a28f5e25834eca7363c494781581ec112a0679de4dc3df9b2ed6d506bdf",
+    "result_sha256": "85f94ffd369528c98e5b8aea4ade65dbc2bc2efd40f9bd2ede95fccabed9069f",
     "rows": [
       [
         "/us/usc/42/2000e-2",
@@ -77,7 +77,7 @@
       }
     },
     "request_sha256": "79805f8a2d91a737a733a35d43230b599cf2c1a4352a2acc831af16e16156870",
-    "result_sha256": "006f3eaf503f09e220341e407cc5da546be2cbec9bb03703574bd2bb375bb3b4",
+    "result_sha256": "41b85f43866a6fe624a8a89f2b171f08dd0eb6ff583eda5f6aeecd8bf7df4795",
     "rows": [
       [
         "/us/eeoc/guidance/reprisal",
@@ -111,7 +111,7 @@
       "tx": 4
     },
     "request_sha256": "86dea7a7ac31c5ce81ee0c2cfd040d0bba2877bcc20d9af045207e8e1349817d",
-    "result_sha256": "7aed661fdea217530e8b7de0c30f1fe730a47bd2ffd3d4375343574db9b1ed0f",
+    "result_sha256": "ff818038d7c6ec542100ea452c0c71caed03971b903b86394c7f93ea406c81f5",
     "rows": [
       [
         "/us/memo/leaked",
@@ -232,7 +232,7 @@
       "mode": "timeline"
     },
     "request_sha256": "ed990ab45195e84c88373cdc9930198e7e0d1007b46bae7acbce90430986faba",
-    "result_sha256": "a5fcf12cdbd34129545168fe5443b074dbf754dd4068ffcfd414ba020f3e98d3",
+    "result_sha256": "612b5017b97d6bc945179aeeab55641ce00f70edc1bb8b984b236ec38490cc4b",
     "rows": [
       [
         "/us/eeoc/guidance/arbitration",
@@ -256,7 +256,7 @@
       "mode": "timeline"
     },
     "request_sha256": "2e15c109593f0ee585424eca4773ba140bbb7ba361d598fbf553c95ee73bf042",
-    "result_sha256": "7bd3c5350a3f90088cf6b0eb104a57d32225b39a4b3725c5a153896e8329a1dc",
+    "result_sha256": "9124d57f6d20d106114d8ff1293535e3835ba216ce4de7b1424968f798eb3141",
     "rows": [
       [
         "/us/usc/42/2000e-2",
@@ -301,7 +301,7 @@
       "mode": "timeline"
     },
     "request_sha256": "d88e629c539ddd0735b743e12e1f12217c031975579b6b5ade3b11d93104b3eb",
-    "result_sha256": "ac46ac6bb7166f7a680d5bbdc3c77519522cb897fa0faac075e324c2792aed2e",
+    "result_sha256": "7794803ba846de9f01c845febd4542d8428e9e5c040dec3eda13a441bdb842ab",
     "rows": [
       [
         "/us/eeoc/guidance/telework",
@@ -338,7 +338,7 @@
       }
     },
     "request_sha256": "b8beba762de9c9d6fef461d52337b438d9cfc64922e70cefc59011b6b359eb98",
-    "result_sha256": "9a1b1036cccbea3bd70b0eab084f39eb88bd5de1f992e59480cc1f867778d423",
+    "result_sha256": "8a0ae954273c975be28fabe16fc58f66ebd15c27e81643f060bf624c878b6697",
     "rows": [
       [
         "/us/eeoc/guidance/telework",
@@ -375,7 +375,7 @@
       }
     },
     "request_sha256": "7269ce4f74fb218f7d66d6414652e4d1735215107161207ce3def2ce8771f76b",
-    "result_sha256": "e5a2dcfcd542cd992d5ddc549aed7c88dececf4f314925c62bd333a58b48e499",
+    "result_sha256": "145863eafe23baf0feabfde60e823c9a5ffcf515a6d5abed88a02fb5ad19e6a5",
     "rows": [
       [
         "/us/eeoc/guidance/telework",

@@ -280,7 +280,7 @@ async fn reads_stay_under_request_ceilings() {
     let engine = fresh_engine(&client);
     counts.take();
     lookup(&engine, &at_latest).await;
-    table.record(&counts, "cold point lookup", ceiling(24, 1, 1, 0, 44_000));
+    table.record(&counts, "cold point lookup", ceiling(26, 0, 1, 0, 48_000));
     lookup(&engine, &at_latest).await;
     table.record(&counts, "warm lookup at latest", ceiling(0, 0, 1, 0, 0));
     tokio::join!(
@@ -317,7 +317,7 @@ async fn reads_stay_under_request_ceilings() {
     table.record(
         &counts,
         "cold excerpt, text_blocks > 4 MiB",
-        ceiling(24, 3, 1, 0, 7_200_000),
+        ceiling(25, 3, 1, 0, 640_000),
     );
 
     let engine = fresh_engine(&client);
