@@ -39,63 +39,26 @@ pub(crate) struct ItemPage {
     pub used: u64,
 }
 
-/// Whether the caller may read both ends of an edge (G-ACL): a scan lists
-/// an edge only when its caller's labels withhold neither endpoint node nor
-/// the version anchoring its target mention, so rows and counts never
-/// reveal that a hidden node or mention exists. A node is withheld when it
-/// has a [`known`] version and the labels satisfy the ACL of none.
-struct Ends<'v> {
+/// The nodes and versions the caller's labels withhold (G-ACL), decided
+/// once each. A version is withheld when it is [`known`] and the labels do
+/// not satisfy its ACL; a node when it has a known version and the labels
+/// satisfy the ACL of none.
+struct Withheld<'v> {
     view: &'v View,
-    mentions: Option<&'v MentionIndex>,
-    catalog: &'v [CatalogMention],
     nodes: BTreeMap<NodeId, bool>,
     versions: BTreeMap<VersionId, bool>,
 }
 
-impl<'v> Ends<'v> {
-    async fn new(view: &'v View) -> Result<Self> {
-        let mentions = match view.mode {
-            Mode::Index => view.commit.mention_index().await?,
-            Mode::Reconstructed(_) => None,
-        };
-        let catalog = match mentions {
-            Some(idx) if idx.has_edge_mentions() => view.commit.mention_catalog().await?,
-            _ => &[],
-        };
-        Ok(Self {
+impl<'v> Withheld<'v> {
+    fn new(view: &'v View) -> Self {
+        Self {
             view,
-            mentions,
-            catalog,
             nodes: BTreeMap::new(),
             versions: BTreeMap::new(),
-        })
-    }
-
-    fn readable(&mut self, h: &EdgeHead) -> bool {
-        [h.src, h.dst]
-            .into_iter()
-            .flatten()
-            .all(|n| !self.node_withheld(n))
-            && self
-                .mention_anchor(h.id)
-                .is_none_or(|v| !self.version_withheld(v))
-    }
-
-    fn mention_anchor(&self, edge: EdgeId) -> Option<VersionId> {
-        match &self.view.mode {
-            Mode::Reconstructed(snap) => {
-                let m = snap.edge(edge)?.row()?.dst_mention?;
-                Some(snap.mention(m)?.row()?.span.version_id)
-            }
-            Mode::Index => {
-                let m = self.mentions?.edge_mention(edge)?;
-                let i = self.catalog.binary_search_by_key(&m, |c| c.head.id).ok()?;
-                self.catalog.get(i).map(|c| c.head.version)
-            }
         }
     }
 
-    fn node_withheld(&mut self, n: NodeId) -> bool {
+    fn node(&mut self, n: NodeId) -> bool {
         let view = self.view;
         let survivor = view.redirects.resolve(n);
         *self.nodes.entry(survivor).or_insert_with(|| {
@@ -112,13 +75,67 @@ impl<'v> Ends<'v> {
         })
     }
 
-    fn version_withheld(&mut self, vid: VersionId) -> bool {
+    fn version(&mut self, vid: VersionId) -> bool {
         let view = self.view;
         *self.versions.entry(vid).or_insert_with(|| {
             view.find_version(vid)
                 .and_then(|v| view.vstate_where(v.seg, v.vord, |s| known(view, s)))
                 .is_some_and(|s| !view.satisfied.contains(s.acl))
         })
+    }
+}
+
+/// Whether the caller may read both ends of an edge (G-ACL): a scan lists
+/// an edge only when its caller's labels withhold neither endpoint node nor
+/// the version anchoring its target mention, so rows and counts never
+/// reveal that a hidden node or mention exists.
+struct Ends<'v> {
+    view: &'v View,
+    mentions: Option<&'v MentionIndex>,
+    catalog: &'v [CatalogMention],
+    withheld: Withheld<'v>,
+}
+
+impl<'v> Ends<'v> {
+    async fn new(view: &'v View) -> Result<Self> {
+        let mentions = match view.mode {
+            Mode::Index => view.commit.mention_index().await?,
+            Mode::Reconstructed(_) => None,
+        };
+        let catalog = match mentions {
+            Some(idx) if idx.has_edge_mentions() => view.commit.mention_catalog().await?,
+            _ => &[],
+        };
+        Ok(Self {
+            view,
+            mentions,
+            catalog,
+            withheld: Withheld::new(view),
+        })
+    }
+
+    fn readable(&mut self, h: &EdgeHead) -> bool {
+        [h.src, h.dst]
+            .into_iter()
+            .flatten()
+            .all(|n| !self.withheld.node(n))
+            && self
+                .mention_anchor(h.id)
+                .is_none_or(|v| !self.withheld.version(v))
+    }
+
+    fn mention_anchor(&self, edge: EdgeId) -> Option<VersionId> {
+        match &self.view.mode {
+            Mode::Reconstructed(snap) => {
+                let m = snap.edge(edge)?.row()?.dst_mention?;
+                Some(snap.mention(m)?.row()?.span.version_id)
+            }
+            Mode::Index => {
+                let m = self.mentions?.edge_mention(edge)?;
+                let i = self.catalog.binary_search_by_key(&m, |c| c.head.id).ok()?;
+                self.catalog.get(i).map(|c| c.head.version)
+            }
+        }
     }
 }
 
@@ -424,6 +441,8 @@ enum MentionLoc {
     Row(Box<MentionRow>),
 }
 
+/// The mentions a scan lists: those `f` accepts whose version the caller
+/// may read and whose resolved node, if any, is not [`Withheld`].
 async fn mention_hits(
     view: &View,
     f: &Filter,
@@ -431,6 +450,14 @@ async fn mention_hits(
     keep: usize,
 ) -> Result<Hits<(MentionHead, MentionLoc)>> {
     let mut anchors = BTreeMap::new();
+    let mut withheld = Withheld::new(view);
+    let mut listed = |m: &MentionHead| {
+        f.mention_ok(view, m)
+            && *anchors
+                .entry(m.version)
+                .or_insert_with(|| anchor_visible(view, m.version))
+            && m.node.is_none_or(|n| !withheld.node(n))
+    };
     let mut hits = Hits::new(f, keep);
     let past = |id: MentionId| after.is_none_or(|a| id > a);
     if let Some(snap) = view.snapshot() {
@@ -458,7 +485,7 @@ async fn mention_hits(
                 lifecycle: st.lifecycle,
                 confidence: st.confidence,
             };
-            if f.mention_ok(view, &head, &mut anchors) {
+            if listed(&head) {
                 hits.add(past(id), || (head, MentionLoc::Row(Box::new(row.clone()))));
             }
         }
@@ -473,7 +500,7 @@ async fn mention_hits(
         if hits.done() {
             break;
         }
-        if f.mention_ok(view, &m.head, &mut anchors) {
+        if listed(&m.head) {
             hits.add(past(m.head.id), || {
                 (
                     m.head,

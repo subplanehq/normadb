@@ -1117,3 +1117,59 @@ async fn edge_scans_hide_edges_whose_ends_the_caller_cannot_read() {
     let snap = scan(&db.reconstructed, &public, &body).await;
     assert_eq!(ids(&snap), e(&["open", "via_open"]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mention_scans_hide_mentions_resolved_to_nodes_the_caller_cannot_read() {
+    let db = db(LEGAL).await;
+    let sealed = json!({"acl": {"allow": [SEALED]}});
+    let mut b = B::new()
+        .node(S1, "statute_section", json!({}))
+        .node(S2, "statute_section", json!({}))
+        .node(S3, "statute_section", json!({}))
+        .node(G, "guidance", json!({}))
+        .node(G2, "guidance", json!({}))
+        .node(TERM, "defined_term", json!({}))
+        .vp("v1", S1, "Section one on wages.", json!({}))
+        .vp("v2", S2, "Sealed section two.", state(sealed.clone()))
+        .vp("v3", S3, "Sealed section three.", state(sealed))
+        .vp("g", G, GTEXT, json!({}));
+    for (r, needle, node) in [
+        ("open", "wage", Some(S1)),
+        ("merged", "term", Some(S2)),
+        ("hidden", "paid", Some(S3)),
+        ("alias", "monthly", Some(G2)),
+        ("bare", "on the", Some(TERM)),
+        ("unresolved", "Guidance", None),
+    ] {
+        let extra = node.map_or_else(
+            || json!({}),
+            |n| json!({"resolution": {"node": n, "confidence": 9000, "lifecycle": "proposed"}}),
+        );
+        mention(&mut b, r, json!({"ref": "g"}), GTEXT, needle, extra);
+    }
+    let o = db.ok(&b).await;
+    db.ok(&B::new().redirect(S2, Some(S1)).redirect(G2, Some(S3)))
+        .await;
+    let m = |refs: &[&str]| {
+        let mut v: Vec<u64> = refs.iter().map(|r| o.assigned.mentions[*r].get()).collect();
+        v.sort_unstable();
+        v
+    };
+    let readable = m(&["open", "merged", "bare", "unresolved"]);
+    let every = m(&["open", "merged", "hidden", "alias", "bare", "unresolved"]);
+    let public = reader(&[]);
+    let insider = reader(&[SEALED]);
+    let all = json!({"target": "mentions", "lifecycle": EVERY});
+    for engine in [&db.engine, &db.ranged] {
+        check(engine, &public, &all, &readable).await;
+        check(engine, &insider, &all, &every).await;
+    }
+
+    let overlay = B::new().edge("late", "special_rule_of", S1, S2, json!({}));
+    let mut body = all;
+    body["overlay"] = json!(build_overlay(&db, &overlay).await);
+    for (who, want) in [(&public, &readable), (&insider, &every)] {
+        check(&db.engine, who, &body, want).await;
+        check(&db.reconstructed, who, &body, want).await;
+    }
+}

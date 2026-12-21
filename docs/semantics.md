@@ -102,7 +102,9 @@ over an interval).
   hidden rows exist. An edge is listed only when the caller can read both its
   ends: an edge scan drops an edge whose endpoint node has versions but none
   the caller may read, or whose target mention sits in such a version, and it
-  omits evidence and target spans on unreadable versions. Endpoint filters
+  omits evidence and target spans on unreadable versions. A mention is
+  listed only when the caller can read the version holding it and, by the
+  same rule, the node it resolves to. Endpoint filters
   (`src_uri`/`src_uris`/`src_uri_prefix`, `dst_uri`/`dst_uris`/
   `dst_uri_prefix`) and opt-in fields (`include_*` projections on versions
   and edges, traverse `include_source`, `/changes` `include_created_by`)

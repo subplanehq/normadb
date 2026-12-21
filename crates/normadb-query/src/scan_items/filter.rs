@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::model::Direction;
-use normadb_types::{validate_uri, Day, EdgeId, NodeId, NormaError, Result, VersionId, DAY_MAX};
+use normadb_types::{validate_uri, Day, EdgeId, NodeId, NormaError, Result, DAY_MAX};
 
 use crate::scan::DayBounds;
 use crate::stage1;
@@ -358,16 +358,7 @@ impl Filter {
             && view.satisfied.contains(e.acl)
     }
 
-    pub(super) fn mention_ok(
-        &self,
-        view: &View,
-        m: &MentionHead,
-        anchors: &mut BTreeMap<VersionId, bool>,
-    ) -> bool {
-        view.ctx.lifecycle_ok(m.lifecycle)
-            && self.kind_ok(m.kind)
-            && *anchors
-                .entry(m.version)
-                .or_insert_with(|| super::anchor_visible(view, m.version))
+    pub(super) fn mention_ok(&self, view: &View, m: &MentionHead) -> bool {
+        view.ctx.lifecycle_ok(m.lifecycle) && self.kind_ok(m.kind)
     }
 }
