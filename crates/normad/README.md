@@ -40,6 +40,25 @@ maintenance (periodic and dirty-database runs, soft-threshold flushes, a
 stopped committer's last flush) runs at most `maintenance_concurrency` at a
 time across the process.
 
+## Read cache
+
+Each database reads through a verified block cache (256 KiB blocks), shared
+by every database without cache settings of its own. Top-level keys set the
+shared cache; the same keys under `[databases.<name>]` give that database
+its own.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `cache_ring_blocks` | 4096 (1 GiB) | Ring capacity in blocks: in RAM, or on disk with `ring_dir`. |
+| `cache_small_file_limit` | 4 MiB | Files up to this size without block digests are read and verified whole. |
+| `ring_dir` | unset | Keep ring blocks as content-addressed files here (local NVMe). |
+| `cache_ram_blocks` | 512 (128 MiB) | RAM tier above a disk ring. A block read from disk is checked against its SHA-256 digest once, when promoted, and then served from RAM with no hashing; 0 reads and checks the file on every hit. Not used without `ring_dir`. |
+| `cache_resident_bytes` | 256 MiB | Budget for hot whole files, each read through the verified paths after 8 range reads and held contiguously, so a range crossing blocks is not copied. Files above a quarter of the budget are never promoted. 0 disables it. |
+
+The cache never maps files into memory: block files are read with
+positional reads on the blocking pool, so an I/O error is a typed error and
+never stalls an async worker.
+
 ## Authentication
 
 `[auth]` selects one verifier, `mode = "static"` or `mode = "oidc"`, read

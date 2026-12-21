@@ -1,8 +1,9 @@
-//! Ring admission and read-back: every admitted block arrives as
-//! [`VerifiedBytes`], and disk blocks are re-checked against their digest on
-//! every read.
+//! Ring admission and promotion: every admitted block arrives as
+//! [`VerifiedBytes`] and enters the RAM tier; a block found only in a
+//! disk-backed ring is read back and verified against its digest once, as
+//! it is promoted to the RAM tier.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -12,183 +13,176 @@ use normadb_types::{NormaError, Result, Sha256};
 use crate::manifest::FileRef;
 
 use super::disk::{
-    block_path, read_block_file, remove_block_file, remove_block_files_async, run_blocking,
-    write_block_file, DiskRead, RingBlock, RingState,
+    read_block_file, remove_block_file, remove_block_files_async, run_blocking, write_block_file,
+    DiskBlock, DiskRead, DiskRing,
 };
-use super::verified::{verify_hash, VerifiedBytes};
+use super::verified::VerifiedBytes;
 use super::{block_count, block_range, len_u64, usize_of, BlockKey, FileKey, TwoTierCache};
 
+/// Where a ring block was found, before a disk block is promoted.
+pub(super) enum Found<'a> {
+    /// In the RAM tier.
+    Ram(Bytes),
+    /// Only in the disk-backed ring.
+    Disk(&'a DiskRing, DiskBlock),
+}
+
+fn disk_label(key: &BlockKey) -> String {
+    format!("{}: ring block {} on local disk", key.file.path, key.block)
+}
+
 impl TwoTierCache {
-    /// Admits verified block bytes. Their SHA-256 names the block file of a
-    /// disk-backed ring.
+    /// Admits verified block bytes to the RAM tier and, when the ring is
+    /// disk-backed, to the disk ring. Their SHA-256 names the block file.
     ///
-    /// The ring lock is never held across file-system I/O or an `.await`
+    /// The ring locks are never held across file-system I/O or an `.await`
     /// (`async-no-lock-await`): a disk-backed admission decides under the
     /// lock whether a block file must be written, writes it on the blocking
     /// pool with no lock held, then takes the lock again only to link the
     /// block in. Evicted files are deleted after the lock is released.
     pub(super) async fn ring_admit(&self, key: BlockKey, data: VerifiedBytes) {
-        let Some(dir) = &self.ring_dir else {
-            self.ring_insert_mem(key, data);
+        let evicted = self.ram.lock().insert(key.clone(), data.clone());
+        let Some(disk) = &self.disk else {
+            if evicted {
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
-        let len = len_u64(data.as_bytes());
-        let digest = data.digest();
+        let block = DiskBlock {
+            digest: data.digest(),
+            len: len_u64(data.as_bytes()),
+        };
         let wrote_file = {
-            let ring = self.ring.lock();
-            if ring.clock.capacity() == 0 || ring.clock.contains(&key) {
+            let state = disk.state.lock();
+            if state.clock.capacity() == 0 || state.clock.contains(&key) {
                 return;
             }
-            ring.file_refs.get(&digest).copied().unwrap_or(0) == 0
-                && !ring.orphans.contains_key(&digest)
+            state.file_refs.get(&block.digest).copied().unwrap_or(0) == 0
+                && !state.orphans.contains_key(&block.digest)
         };
         if wrote_file {
             let bytes = data.into_bytes();
-            let path = block_path(dir, &digest);
+            let path = disk.path(&block.digest);
             let write = run_blocking(move || write_block_file(&path, &bytes)).await;
             if let Err(e) = write.and_then(|r| r) {
-                tracing::warn!(error = %e, block = %digest, "cannot write ring block file");
+                tracing::warn!(error = %e, block = %block.digest, "cannot write ring block file");
                 return;
             }
         }
-        let doomed = self.ring_link_disk(key, digest, len, wrote_file);
+        let doomed = self.ring_link_disk(disk, key, block, wrote_file);
         remove_block_files_async(doomed).await;
     }
 
-    /// Admits an in-memory block (no I/O).
-    fn ring_insert_mem(&self, key: BlockKey, data: VerifiedBytes) {
-        let added = len_u64(data.as_bytes());
-        let mut ring = self.ring.lock();
-        if ring.clock.capacity() == 0 || ring.clock.contains(&key) {
-            return;
-        }
-        if let Some((_, old)) = ring.clock.insert(key, RingBlock::Mem(data.into_bytes())) {
-            self.ring_bytes.fetch_sub(old.len(), Ordering::Relaxed);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-        }
-        self.ring_bytes.fetch_add(added, Ordering::Relaxed);
-        drop(ring);
-    }
-
     /// Links a disk block whose file exists (or, with `wrote_file` false,
-    /// was referenced by another entry at phase 1) into the ring. Returns
-    /// the block files to delete once the lock is released.
+    /// was referenced by another entry at phase 1) into the disk ring.
+    /// Returns the block files to delete once the lock is released.
     fn ring_link_disk(
         &self,
+        disk: &DiskRing,
         key: BlockKey,
-        digest: Sha256,
-        len: u64,
+        block: DiskBlock,
         wrote_file: bool,
     ) -> Vec<PathBuf> {
         let mut doomed = Vec::new();
-        let mut ring = self.ring.lock();
-        let refs = ring.file_refs.get(&digest).copied().unwrap_or(0);
-        let adopted = refs == 0 && ring.orphans.remove(&digest).is_some();
-        if ring.clock.capacity() == 0 || ring.clock.contains(&key) {
+        let mut state = disk.state.lock();
+        let refs = state.file_refs.get(&block.digest).copied().unwrap_or(0);
+        let adopted = refs == 0 && state.orphans.remove(&block.digest).is_some();
+        if state.clock.capacity() == 0 || state.clock.contains(&key) {
             if adopted {
-                ring.orphans.insert(digest, len);
+                state.orphans.insert(block.digest, block.len);
             }
             return doomed;
         }
         if refs == 0 && !wrote_file && !adopted {
             return doomed;
         }
-        ring.file_refs.insert(digest, refs.saturating_add(1));
-        if let Some(dir) = &self.ring_dir {
-            while ring.file_refs.len() + ring.orphans.len() > ring.clock.capacity() {
-                let Some((oldest, _)) = ring.orphans.pop_first() else {
-                    break;
-                };
-                doomed.push(block_path(dir, &oldest));
-            }
+        state.file_refs.insert(block.digest, refs.saturating_add(1));
+        while state.file_refs.len() + state.orphans.len() > state.clock.capacity() {
+            let Some((oldest, _)) = state.orphans.pop_first() else {
+                break;
+            };
+            doomed.push(disk.path(&oldest));
         }
-        let block = RingBlock::Disk { digest, len };
-        if let Some((_, old)) = ring.clock.insert(key, block) {
-            self.ring_bytes.fetch_sub(old.len(), Ordering::Relaxed);
+        if let Some((_, old)) = state.clock.insert(key, block) {
+            state.bytes = state.bytes.saturating_sub(old.len);
             self.evictions.fetch_add(1, Ordering::Relaxed);
-            doomed.extend(self.release_block(&mut ring, &old));
+            doomed.extend(disk.release(&mut state, &old));
         }
-        self.ring_bytes.fetch_add(len, Ordering::Relaxed);
-        drop(ring);
+        state.bytes = state.bytes.saturating_add(block.len);
+        drop(state);
         doomed
     }
 
-    /// Drops one reference to a disk block's file. Returns the file to
-    /// delete when no ring entry uses it any more; the caller deletes it
-    /// after releasing the ring lock.
-    fn release_block(&self, ring: &mut RingState, block: &RingBlock) -> Option<PathBuf> {
-        let (Some(dir), RingBlock::Disk { digest, .. }) = (&self.ring_dir, block) else {
-            return None;
+    /// Finds a block in the RAM tier, else in the disk ring, setting its
+    /// reference bit in both, so a block hot in RAM also stays on disk.
+    pub(super) fn find_block(&self, key: &BlockKey) -> Option<Found<'_>> {
+        let hit = self.ram.lock().get(key);
+        let Some(disk) = &self.disk else {
+            return hit.map(Found::Ram);
         };
-        match ring.file_refs.get_mut(digest) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
-                None
-            }
-            _ => {
-                ring.file_refs.remove(digest);
-                Some(block_path(dir, digest))
-            }
+        let block = disk.state.lock().clock.get(key).copied();
+        match (hit, block) {
+            (Some(b), _) => Some(Found::Ram(b)),
+            (None, Some(block)) => Some(Found::Disk(disk, block)),
+            (None, None) => None,
         }
-    }
-
-    /// Unlinks a block found damaged on disk, so a later read refetches it.
-    /// Returns the file to delete after the lock is released.
-    #[must_use]
-    fn unlink_ring_block(&self, key: &BlockKey) -> Option<PathBuf> {
-        let mut ring = self.ring.lock();
-        let old = ring.clock.remove(key)?;
-        self.ring_bytes.fetch_sub(old.len(), Ordering::Relaxed);
-        let doomed = self.release_block(&mut ring, &old);
-        drop(ring);
-        doomed
     }
 
     /// Turns the outcome of reading a disk block back into a result: a hit
-    /// is served, a missing or unreadable file is a miss (`Ok(None)`), and
-    /// different bytes are `corrupt`. Every failure unlinks the block;
-    /// the returned path, if any, is the file to delete (lock released).
+    /// is promoted to the RAM tier and served, a missing or unreadable file
+    /// is a miss (`Ok(None)`), and different bytes are `corrupt`. Every
+    /// failure unlinks the block; the returned path, if any, is the file to
+    /// delete (lock released).
     fn settle_disk_read(
         &self,
+        disk: &DiskRing,
         key: &BlockKey,
-        path: &Path,
-        digest: Sha256,
-        len: u64,
         read: DiskRead,
     ) -> (Result<Option<Bytes>>, Option<PathBuf>) {
         match read {
-            DiskRead::Hit(b) => (Ok(Some(b)), None),
-            DiskRead::Missing => (Ok(None), self.unlink_ring_block(key)),
-            DiskRead::Unreadable(e) => {
-                tracing::warn!(error = %e, path = %path.display(), "cannot read ring block file");
-                (Ok(None), self.unlink_ring_block(key))
+            DiskRead::Hit(v) => {
+                self.ram.lock().insert(key.clone(), v.clone());
+                (Ok(Some(v.into_bytes())), None)
             }
-            DiskRead::Mismatch { got, got_len } => (
-                Err(NormaError::corrupt(format!(
-                    "{}: ring block {} on local disk ({got_len} bytes, sha256 {got}) does not \
-                     match its digest {digest} ({len} bytes)",
-                    key.file.path, key.block,
-                ))),
-                self.unlink_ring_block(key),
-            ),
+            DiskRead::Missing => (Ok(None), disk.unlink(key)),
+            DiskRead::Unreadable(e) => {
+                tracing::warn!(error = %e, block = %disk_label(key), "cannot read ring block file");
+                (Ok(None), disk.unlink(key))
+            }
+            DiskRead::Mismatch(e) => (Err(e), disk.unlink(key)),
         }
     }
 
-    /// The bytes of a ring block, synchronously. A disk block is read back
-    /// and verified against its digest: a missing file (evicted meanwhile)
-    /// is a miss (`Ok(None)`), different bytes are `corrupt` and drop the
-    /// block. Used only by the synchronous [`TwoTierCache::lookup_range`].
-    pub(super) fn materialize(&self, key: &BlockKey, block: RingBlock) -> Result<Option<Bytes>> {
-        let (digest, len) = match block {
-            RingBlock::Mem(b) => return Ok(Some(b)),
-            RingBlock::Disk { digest, len } => (digest, len),
+    /// Reads a disk block file back and verifies it, on the calling thread.
+    fn read_disk_block(&self, disk: &DiskRing, block: DiskBlock, label: &str) -> DiskRead {
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+        read_block_file(&disk.path(&block.digest), block, label)
+    }
+
+    /// [`Self::read_disk_block`] on the blocking pool.
+    async fn read_disk_block_async(
+        &self,
+        disk: &DiskRing,
+        block: DiskBlock,
+        label: String,
+    ) -> DiskRead {
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+        let path = disk.path(&block.digest);
+        run_blocking(move || read_block_file(&path, block, &label))
+            .await
+            .unwrap_or_else(DiskRead::Unreadable)
+    }
+
+    /// The bytes of a found block, synchronously: a disk block is promoted
+    /// (read back and verified on the calling thread). Used only by the
+    /// synchronous [`TwoTierCache::lookup_range`].
+    pub(super) fn materialize(&self, key: &BlockKey, found: Found<'_>) -> Result<Option<Bytes>> {
+        let (disk, block) = match found {
+            Found::Ram(b) => return Ok(Some(b)),
+            Found::Disk(disk, block) => (disk, block),
         };
-        let Some(dir) = &self.ring_dir else {
-            return Ok(None);
-        };
-        let path = block_path(dir, &digest);
-        let read = read_block_file(&path, &digest, len);
-        let (res, doomed) = self.settle_disk_read(key, &path, digest, len, read);
+        let read = self.read_disk_block(disk, block, &disk_label(key));
+        let (res, doomed) = self.settle_disk_read(disk, key, read);
         if let Some(p) = doomed {
             remove_block_file(&p);
         }
@@ -200,48 +194,44 @@ impl TwoTierCache {
     pub(super) async fn materialize_async(
         &self,
         key: &BlockKey,
-        block: RingBlock,
+        found: Found<'_>,
     ) -> Result<Option<Bytes>> {
-        let (digest, len) = match block {
-            RingBlock::Mem(b) => return Ok(Some(b)),
-            RingBlock::Disk { digest, len } => (digest, len),
+        let (disk, block) = match found {
+            Found::Ram(b) => return Ok(Some(b)),
+            Found::Disk(disk, block) => (disk, block),
         };
-        let Some(dir) = &self.ring_dir else {
-            return Ok(None);
-        };
-        let path = block_path(dir, &digest);
-        let read_path = path.clone();
-        let read = run_blocking(move || read_block_file(&read_path, &digest, len))
-            .await
-            .unwrap_or_else(DiskRead::Unreadable);
-        let (res, doomed) = self.settle_disk_read(key, &path, digest, len, read);
+        let read = self
+            .read_disk_block_async(disk, block, disk_label(key))
+            .await;
+        let (res, doomed) = self.settle_disk_read(disk, key, read);
         remove_block_files_async(doomed.into_iter().collect()).await;
         res
     }
 
     pub(super) async fn ring_get(&self, key: &BlockKey) -> Result<Option<Bytes>> {
-        let block = self.ring.lock().clock.get(key).cloned();
-        match block {
-            Some(b) => self.materialize_async(key, b).await,
+        match self.find_block(key) {
+            Some(found) => self.materialize_async(key, found).await,
             None => Ok(None),
         }
     }
 
-    /// Whether a block is in the ring (does not touch its reference bit).
+    /// Whether a block is in the ring: the disk ring when there is one,
+    /// else the RAM tier (does not touch its reference bit).
     #[must_use]
     pub fn ring_contains(&self, key: &BlockKey) -> bool {
-        self.ring.lock().clock.contains(key)
+        match &self.disk {
+            Some(disk) => disk.state.lock().clock.contains(key),
+            None => self.ram.lock().contains(key),
+        }
     }
 
     /// The local file holding a ring block, when the ring is disk-backed
     /// and the block is admitted (for diagnostics and tests).
     #[must_use]
     pub fn ring_block_path(&self, key: &BlockKey) -> Option<PathBuf> {
-        let dir = self.ring_dir.as_ref()?;
-        match self.ring.lock().clock.index_get(key)? {
-            RingBlock::Disk { digest, .. } => Some(block_path(dir, digest)),
-            RingBlock::Mem(_) => None,
-        }
+        let disk = self.disk.as_ref()?;
+        let block = disk.state.lock().clock.index_get(key).copied()?;
+        Some(disk.path(&block.digest))
     }
 
     /// The per-block digests of a file: pinned persisted digests, or those
@@ -258,23 +248,21 @@ impl TwoTierCache {
     /// the blocking pool and verified against `digest` and `len`. A file
     /// that is gone or holds other bytes is forgotten (and deleted).
     pub(super) async fn adopt_orphan(&self, digest: &Sha256, len: u64) -> Option<VerifiedBytes> {
-        let dir = self.ring_dir.as_ref()?;
-        if self.ring.lock().orphans.get(digest) != Some(&len) {
+        let disk = self.disk.as_ref()?;
+        if disk.state.lock().orphans.get(digest) != Some(&len) {
             return None;
         }
-        let path = block_path(dir, digest);
-        let (want, read_path) = (*digest, path.clone());
-        let read = run_blocking(move || read_block_file(&read_path, &want, len))
-            .await
-            .unwrap_or_else(DiskRead::Unreadable);
-        match read {
-            DiskRead::Hit(bytes) => {
-                verify_hash(&path.display().to_string(), len, digest, bytes).ok()
-            }
-            DiskRead::Missing | DiskRead::Unreadable(_) | DiskRead::Mismatch { .. } => {
-                let forgotten = self.ring.lock().orphans.remove(digest).is_some();
+        let block = DiskBlock {
+            digest: *digest,
+            len,
+        };
+        let label = format!("orphan ring block {digest}");
+        match self.read_disk_block_async(disk, block, label).await {
+            DiskRead::Hit(verified) => Some(verified),
+            DiskRead::Missing | DiskRead::Unreadable(_) | DiskRead::Mismatch(_) => {
+                let forgotten = disk.state.lock().orphans.remove(digest).is_some();
                 if forgotten {
-                    remove_block_files_async(vec![path]).await;
+                    remove_block_files_async(vec![disk.path(digest)]).await;
                 }
                 None
             }

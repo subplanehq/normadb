@@ -234,6 +234,16 @@ pub struct ServerConfig {
     /// directory instead of in memory.
     #[serde(default)]
     pub ring_dir: Option<PathBuf>,
+    /// Blocks (256 `KiB` each) of the shared read cache's RAM tier above a
+    /// disk ring (`ring_dir`): blocks served without re-reading or
+    /// re-hashing their files (default: the store's, 512 blocks).
+    #[serde(default)]
+    pub cache_ram_blocks: Option<usize>,
+    /// Byte budget of the shared read cache's resident tier: hot whole
+    /// files held contiguously, 0 to disable (default: the store's,
+    /// 256 `MiB`).
+    #[serde(default)]
+    pub cache_resident_bytes: Option<u64>,
     /// Most database handles kept open at once (at least 1). Beyond it the
     /// least recently used idle handles are evicted and reopened on their
     /// next request. Default: no limit.
@@ -304,6 +314,8 @@ impl Default for ServerConfig {
             cache_ring_blocks: None,
             cache_small_file_limit: None,
             ring_dir: None,
+            cache_ram_blocks: None,
+            cache_resident_bytes: None,
             max_open_databases: None,
             shared_manifest_cache_bytes: None,
             db_root: None,
@@ -368,6 +380,12 @@ impl ServerConfig {
             cache.small_file_limit = n;
         }
         cache.ring_dir.clone_from(&self.ring_dir);
+        if let Some(n) = self.cache_ram_blocks {
+            cache.ram_blocks = n;
+        }
+        if let Some(n) = self.cache_resident_bytes {
+            cache.resident_bytes = n;
+        }
         cache
     }
 

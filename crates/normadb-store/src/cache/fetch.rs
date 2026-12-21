@@ -207,6 +207,9 @@ impl TwoTierCache {
         range: Range<u64>,
         fill: bool,
     ) -> Result<Bytes> {
+        if self.is_hot(file) {
+            self.promote(client, file).await;
+        }
         if let Some(b) = self.lookup_range_async(file, &range).await? {
             return Ok(b);
         }
@@ -222,6 +225,28 @@ impl TwoTierCache {
             }
             parts.sort_unstable_by_key(|(b, _)| *b);
             return assemble(&range, &parts);
+        }
+    }
+
+    /// Counts a range read of `file` that the pinned and resident tiers do
+    /// not hold; whether this is its [`RESIDENT_AFTER_READS`]th, which
+    /// promotes it.
+    ///
+    /// [`RESIDENT_AFTER_READS`]: super::RESIDENT_AFTER_READS
+    fn is_hot(&self, file: &FileRef) -> bool {
+        let key = FileKey::of(file);
+        !self.pinned.read().contains_key(&key) && self.resident.lock().note_read(&key, file.size)
+    }
+
+    /// Makes a hot file resident: read whole through the verified paths
+    /// ([`Self::read_file`]) and held under the resident budget. A failed
+    /// promotion costs only latency; the range read goes on without it.
+    async fn promote(&self, client: &ObjectStoreClient, file: &FileRef) {
+        match Box::pin(self.read_file(client, file)).await {
+            Ok(bytes) => self.resident.lock().admit(FileKey::of(file), bytes),
+            Err(e) => {
+                tracing::debug!(error = %e, path = %file.path, "cannot make a hot file resident");
+            }
         }
     }
 

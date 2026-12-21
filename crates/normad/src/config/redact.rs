@@ -53,6 +53,8 @@ impl fmt::Debug for DatabaseConfig {
             .field("cache_ring_blocks", &self.cache_ring_blocks)
             .field("cache_small_file_limit", &self.cache_small_file_limit)
             .field("ring_dir", &self.ring_dir)
+            .field("cache_ram_blocks", &self.cache_ram_blocks)
+            .field("cache_resident_bytes", &self.cache_resident_bytes)
             .field("max_cached_commits", &self.max_cached_commits)
             .finish()
     }

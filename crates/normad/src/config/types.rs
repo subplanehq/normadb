@@ -79,6 +79,14 @@ pub struct DatabaseConfig {
     /// recommended) instead of in memory.
     #[serde(default)]
     pub ring_dir: Option<PathBuf>,
+    /// Blocks (256 `KiB` each) of the read cache's RAM tier above a disk
+    /// ring (`ring_dir`) (default: the store's, 512 blocks).
+    #[serde(default)]
+    pub cache_ram_blocks: Option<usize>,
+    /// Byte budget of the read cache's resident tier of hot whole files, 0
+    /// to disable (default: the store's, 256 `MiB`).
+    #[serde(default)]
+    pub cache_resident_bytes: Option<u64>,
     /// How many commits' query state the engine keeps cached (default: the
     /// engine's).
     #[serde(default)]
@@ -94,6 +102,8 @@ impl DatabaseConfig {
             cache_ring_blocks: None,
             cache_small_file_limit: None,
             ring_dir: None,
+            cache_ram_blocks: None,
+            cache_resident_bytes: None,
             max_cached_commits: None,
         }
     }
@@ -105,6 +115,8 @@ impl DatabaseConfig {
         if self.cache_ring_blocks.is_none()
             && self.cache_small_file_limit.is_none()
             && self.ring_dir.is_none()
+            && self.cache_ram_blocks.is_none()
+            && self.cache_resident_bytes.is_none()
         {
             return None;
         }
@@ -116,6 +128,12 @@ impl DatabaseConfig {
             cache.small_file_limit = n;
         }
         cache.ring_dir.clone_from(&self.ring_dir);
+        if let Some(n) = self.cache_ram_blocks {
+            cache.ram_blocks = n;
+        }
+        if let Some(n) = self.cache_resident_bytes {
+            cache.resident_bytes = n;
+        }
         Some(cache)
     }
 }

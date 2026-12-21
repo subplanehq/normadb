@@ -61,11 +61,16 @@ fn shared_and_dedicated_cache_configs() {
         cache_ring_blocks = 256
         cache_small_file_limit = 1024
         ring_dir = "/tmp/shared-ring"
+        cache_ram_blocks = 32
+        cache_resident_bytes = 4096
         [databases.law]
         storage = "memory:///law"
         [databases.tax]
         storage = "memory:///tax"
         cache_ring_blocks = 8
+        [databases.pat]
+        storage = "memory:///pat"
+        cache_resident_bytes = 0
         "#,
     )
     .unwrap();
@@ -76,7 +81,11 @@ fn shared_and_dedicated_cache_configs() {
         shared.ring_dir.as_deref(),
         Some(Path::new("/tmp/shared-ring"))
     );
+    assert_eq!((shared.ram_blocks, shared.resident_bytes), (32, 4096));
     assert_eq!(c.databases["law"].dedicated_cache_config(), None);
+    let pat = c.databases["pat"].dedicated_cache_config().unwrap();
+    assert_eq!(pat.resident_bytes, 0);
+    assert_eq!(pat.ram_blocks, CacheConfig::default().ram_blocks);
     let tax = c.databases["tax"].dedicated_cache_config().unwrap();
     assert_eq!(tax.ring_blocks, 8);
     assert_eq!(

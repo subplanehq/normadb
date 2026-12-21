@@ -280,6 +280,8 @@ async fn cold_graph_closure_reads_the_store_once() {
             ring_blocks,
             small_file_limit: 0,
             ring_dir: None,
+            ram_blocks: 0,
+            resident_bytes: 0,
         }));
         DatabaseStore::with_cache(client.clone(), cache)
     };

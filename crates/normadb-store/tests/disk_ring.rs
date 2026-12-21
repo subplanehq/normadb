@@ -1,7 +1,7 @@
 //! The optional disk-backed ring tier (spec 07 §6.2): admitted blocks live
 //! in content-addressed files on local disk, verified on admission and
-//! again on every read back, and adopted again by the next cache opened on
-//! the directory.
+//! again when promoted back to the RAM tier above it, and adopted again by
+//! the next cache opened on the directory.
 #![expect(
     clippy::unwrap_used,
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
@@ -29,10 +29,21 @@ async fn put(client: &ObjectStoreClient, path: &str, bytes: &Bytes) -> FileRef {
 }
 
 fn disk_cache(dir: &Path, ring_blocks: usize, small_file_limit: u64) -> TwoTierCache {
+    disk_cache_with_ram(dir, ring_blocks, small_file_limit, DEFAULT_RAM_BLOCKS)
+}
+
+fn disk_cache_with_ram(
+    dir: &Path,
+    ring_blocks: usize,
+    small_file_limit: u64,
+    ram_blocks: usize,
+) -> TwoTierCache {
     TwoTierCache::try_new(CacheConfig {
         ring_blocks,
         small_file_limit,
         ring_dir: Some(dir.to_path_buf()),
+        ram_blocks,
+        resident_bytes: 0,
     })
     .unwrap()
 }
@@ -203,11 +214,11 @@ async fn a_restarted_cache_adopts_block_files_by_persisted_digest() {
 }
 
 #[tokio::test]
-async fn disk_ring_detects_tampering() {
+async fn disk_ring_without_a_ram_tier_detects_tampering_on_every_hit() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
     let client = ObjectStoreClient::in_memory("db").unwrap();
-    let cache = disk_cache(&dir, 8, BLOCK_SIZE);
+    let cache = disk_cache_with_ram(&dir, 8, BLOCK_SIZE, 0);
     let data = pattern(3 * BLK + 11, 7);
     let f = put(&client, "seg/big.bin", &data).await;
     let r1 = BLOCK_SIZE + 10..BLOCK_SIZE + 20;
@@ -264,4 +275,89 @@ async fn in_memory_ring_is_the_default() {
     cache.read_file(&client, &f).await.unwrap();
     assert!(cache.ring_contains(&key(&f, 0)));
     assert!(cache.ring_block_path(&key(&f, 0)).is_none());
+}
+
+#[tokio::test]
+async fn ram_tier_reads_and_hashes_each_disk_block_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let client = ObjectStoreClient::in_memory("db").unwrap();
+    let data = pattern(4 * BLK + 11, 5);
+    let f = put(&client, "segments/0000000000000001/vector.bin", &data).await;
+    let digests: std::sync::Arc<[normadb_types::Sha256]> =
+        FileDigests::of_bytes(f.path.clone(), &data).blocks.into();
+    let holder = normadb_types::Sha256::digest(b"manifest");
+    let across = BLK as u64 - 7..BLK as u64 + 7;
+    let want = data.slice(BLK - 7..BLK + 7);
+
+    let cache = disk_cache_with_ram(&dir, 8, BLOCK_SIZE, 2);
+    cache.pin_block_digests(holder, FileKey::of(&f), digests.clone());
+    assert_eq!(
+        cache.read_range(&client, &f, across.clone()).await.unwrap(),
+        want
+    );
+    let later = 3 * BLK as u64 - 7..3 * BLK as u64 + 7;
+    cache.read_range(&client, &f, later).await.unwrap();
+    let m = cache.metrics();
+    assert_eq!((m.ring_blocks, m.ram_blocks, m.disk_reads), (4, 2, 0));
+    for _ in 0..10 {
+        assert_eq!(
+            cache.read_range(&client, &f, across.clone()).await.unwrap(),
+            want
+        );
+    }
+    assert_eq!(
+        cache.metrics().disk_reads,
+        2,
+        "one read and one hash per promoted block, not per hit"
+    );
+    drop(cache);
+
+    let restarted = disk_cache(&dir, 8, BLOCK_SIZE);
+    restarted.pin_block_digests(holder, FileKey::of(&f), digests);
+    for _ in 0..10 {
+        assert_eq!(
+            restarted
+                .read_range(&client, &f, across.clone())
+                .await
+                .unwrap(),
+            want
+        );
+    }
+    let m = restarted.metrics();
+    assert_eq!(m.disk_reads, 2, "adopted files are read and hashed once");
+    assert_eq!(m.misses, 1, "nothing is fetched from the store");
+}
+
+#[tokio::test]
+async fn tampered_block_file_is_rejected_at_promotion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let client = ObjectStoreClient::in_memory("db").unwrap();
+    let cache = disk_cache_with_ram(&dir, 8, BLOCK_SIZE, 1);
+    let data = pattern(3 * BLK + 11, 8);
+    let f = put(&client, "seg/tamper.bin", &data).await;
+    let r1 = BLOCK_SIZE + 10..BLOCK_SIZE + 20;
+    let r2 = 2 * BLOCK_SIZE + 10..2 * BLOCK_SIZE + 20;
+    cache.read_range(&client, &f, r1.clone()).await.unwrap();
+    cache.read_range(&client, &f, r2).await.unwrap();
+    assert_eq!(cache.metrics().ram_blocks, 1, "block 1 left the RAM tier");
+    let p = cache.ring_block_path(&key(&f, 1)).unwrap();
+    let mut bytes = std::fs::read(&p).unwrap();
+    bytes[5] ^= 0x55;
+    std::fs::write(&p, &bytes).unwrap();
+
+    let e = cache.read_range(&client, &f, r1.clone()).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Corrupt);
+    assert_eq!(cache.metrics().disk_reads, 1);
+    assert!(!cache.ring_contains(&key(&f, 1)), "the block is dropped");
+    assert!(!p.exists(), "the damaged file is removed");
+    let got = cache.read_range(&client, &f, r1.clone()).await.unwrap();
+    assert_eq!(&got[..], &data[BLK + 10..BLK + 20]);
+    cache.read_range(&client, &f, r1).await.unwrap();
+    assert_eq!(
+        cache.metrics().disk_reads,
+        1,
+        "the refetched block is in RAM"
+    );
 }

@@ -6,7 +6,7 @@ use normadb_types::Sha256;
 
 use crate::manifest::FileRef;
 
-use super::digests::DigestIndex;
+use super::aged::AgedIndex;
 use super::ring::ClockRing;
 use super::verified::{verify_hash, StreamedFile};
 use super::{assemble, block_count, block_range, covering_blocks, FileKey, BLOCK_SIZE};
@@ -132,7 +132,7 @@ fn digests(n: usize) -> Arc<[Sha256]> {
 
 #[test]
 fn digest_index_is_bounded_and_evicts_oldest_first() {
-    let mut idx = DigestIndex::new(10);
+    let mut idx: AgedIndex<Arc<[Sha256]>> = AgedIndex::new(10);
     idx.insert(key(1), digests(4));
     idx.insert(key(2), digests(4));
     assert_eq!(idx.held(), 8);

@@ -756,6 +756,7 @@ async fn concurrent_cold_range_reads_of_a_large_file_stream_it_once() {
     let cache = Arc::new(TwoTierCache::new(CacheConfig {
         ring_blocks: 64,
         small_file_limit: MIB as u64,
+        resident_bytes: 0,
         ..CacheConfig::default()
     }));
     let data = pattern(5 * BLK + 123, 23);
@@ -948,4 +949,65 @@ async fn cold_downloads_of_different_files_run_concurrently() {
         assert_eq!(t.await.unwrap().unwrap(), b);
     }
     assert_eq!(store.full_gets(), 2);
+}
+
+#[tokio::test]
+async fn hot_files_become_resident_and_serve_zero_copy_slices() {
+    let client = ObjectStoreClient::in_memory("db").unwrap();
+    let cache = TwoTierCache::new(CacheConfig {
+        ring_blocks: 16,
+        small_file_limit: BLOCK_SIZE,
+        ..CacheConfig::default()
+    });
+    let data = pattern(3 * BLK + 5, 31);
+    let f = put(&client, "seg/hot.bin", &data).await;
+    let across = r(BLK - 9, BLK + 9);
+    for _ in 1..RESIDENT_AFTER_READS {
+        cache.read_range(&client, &f, across.clone()).await.unwrap();
+    }
+    assert_eq!(cache.metrics().resident_files, 0);
+    cache.read_range(&client, &f, across.clone()).await.unwrap();
+    let m = cache.metrics();
+    assert_eq!((m.resident_files, m.resident_bytes), (1, data.len() as u64));
+    let a = cache.read_range(&client, &f, across.clone()).await.unwrap();
+    let b = cache.read_range(&client, &f, across.clone()).await.unwrap();
+    assert_eq!(a, data.slice(BLK - 9..BLK + 9));
+    assert_eq!(a.as_ptr(), b.as_ptr(), "a cross-block range is not copied");
+    client.delete(&f.path).await.unwrap();
+    let far = cache
+        .read_range(&client, &f, r(3 * BLK, 3 * BLK + 5))
+        .await
+        .unwrap();
+    assert_eq!(far, data.slice(3 * BLK..3 * BLK + 5));
+}
+
+#[tokio::test]
+async fn resident_tier_stays_within_its_budget() {
+    let client = ObjectStoreClient::in_memory("db").unwrap();
+    let size = 2 * BLK + 10;
+    let budget = RESIDENT_FILE_DIVISOR * size as u64;
+    let cache = TwoTierCache::new(CacheConfig {
+        ring_blocks: 64,
+        small_file_limit: BLOCK_SIZE,
+        resident_bytes: budget,
+        ..CacheConfig::default()
+    });
+    let mut files = Vec::new();
+    for i in 0..6u8 {
+        files.push(put(&client, &format!("seg/{i}.bin"), &pattern(size, i)).await);
+    }
+    let big = put(&client, "seg/big.bin", &pattern(size + 1, 9)).await;
+    for f in files.iter().chain([&big]) {
+        for _ in 0..RESIDENT_AFTER_READS {
+            cache
+                .read_range(&client, f, r(BLK - 1, BLK + 1))
+                .await
+                .unwrap();
+        }
+    }
+    let m = cache.metrics();
+    assert_eq!(m.resident_files, RESIDENT_FILE_DIVISOR);
+    assert!(m.resident_bytes <= budget);
+    cache.clear_ring();
+    assert_eq!(cache.metrics().resident_files, 0);
 }
