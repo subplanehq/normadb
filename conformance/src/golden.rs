@@ -349,6 +349,17 @@ impl GoldenBatch {
         self
     }
 
+    /// Declares node `uri` (of this batch or committed) again, adding the
+    /// URI `aliases` to it.
+    #[must_use]
+    pub fn aliases(mut self, uri: &str, kind: &str, aliases: &[&str]) -> Self {
+        let v = json!({"uri": uri, "kind": kind, "scope": self.scope, "aliases": aliases});
+        if let Some(n) = self.parse(&v) {
+            self.staged.nodes.push(n);
+        }
+        self
+    }
+
     /// A version; `extra` is merged into the default object.
     #[must_use]
     pub fn version(mut self, r: &str, node: &str, text: &str, extra: Value) -> Self {

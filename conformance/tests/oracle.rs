@@ -52,15 +52,15 @@ use normadb_conformance::sidecars::{
 use normadb_maint::{compact_all, execute_compaction};
 use normadb_pack::model::Direction;
 use normadb_query::{
-    LookupRequest, QueryEngine, QueryFilter, QueryRequest, ReplayLevel, ScanBudget, ScanMode,
-    ScanOrder, ScanPage, ScanRequest, ScanTarget, ScanTextOptions, ScanWindow, TraverseRequest,
-    ValidFromRange,
+    AttrSelection, EdgeDetails, LookupRequest, QueryEngine, QueryFilter, QueryRequest, ReplayLevel,
+    ScanBudget, ScanEdgeRow, ScanMode, ScanOrder, ScanPage, ScanRequest, ScanTarget,
+    ScanTextOptions, ScanWindow, TraverseRequest, ValidFromRange, VersionProjection,
 };
 use normadb_sidecar::{CutoffPath, TemporalSidecar};
 use normadb_store::{layout, DatabaseStore, FileRef, Manifest};
 use normadb_types::{
-    BatchId, Day, DbSettings, EdgeId, Identity, Lifecycle, NodeId, StateHistoryPolicy, Tx,
-    VersionId, ERASED_URI_PREFIX,
+    BatchId, Day, DbSettings, EdgeId, Identity, Lifecycle, NodeId, StateHistoryPolicy, TimestampUs,
+    Tx, VersionId, ERASED_URI_PREFIX,
 };
 use normadb_write::build::staging::save_built;
 use normadb_write::build::SegmentBuilder;
@@ -304,6 +304,11 @@ fn add_edge(r: &mut Mix, m: &mut Model, b: GoldenBatch) -> GoldenBatch {
     };
     let (state, from, open, end) = random_state(r, verified, asserted, true);
     let mut extra = json!({"state": state});
+    match m.n % 3 {
+        0 => {}
+        1 => extra["attrs"] = json!({"w": m.n.to_string()}),
+        _ => extra["attrs"] = json!({"w": m.n.to_string(), "k": kind}),
+    }
     if kind == "attacks" {
         extra["severity"] = json!(*r.pick(&[60u8, 120, 180, 255]));
     }
@@ -497,6 +502,10 @@ fn random_batch(r: &mut Mix, m: &Model, db: &mut GoldenDb) -> (GoldenBatch, Mode
             }
         }
     }
+    if next.n.is_multiple_of(2) {
+        let doc = next.docs[next.n % next.docs.len()].clone();
+        b = b.aliases(&doc, "doc", &[&format!("/alias/late/{}", next.n)]);
+    }
     (b, next, id)
 }
 
@@ -521,6 +530,9 @@ async fn random_db(seed: u64) -> Built {
     for i in 0..(10 + r.below(5)) {
         let uri = format!("/doc/{i}");
         b = b.node(&uri, "doc", json!({}));
+        if i % 4 == 0 {
+            b = b.aliases(&uri, "doc", &[&format!("/alias/doc/{i}")]);
+        }
         m.docs.push(uri.clone());
         for _ in 0..(1 + r.below(3)) {
             b = add_version(&mut r, &mut m, b, &uri);
@@ -703,13 +715,110 @@ struct Answers {
     edge_scan: (Vec<u64>, u64),
     endpoint_scan: (Vec<u64>, u64),
     prefix_scans: Vec<(Vec<u64>, u64)>,
+    projected: BTreeMap<String, Vec<Projected>>,
+}
+
+/// One edge as a projected read returns it: ID, attributes, author, commit
+/// time of its creation and creating batch.
+type Projected = (
+    u64,
+    Option<BTreeMap<String, String>>,
+    Option<String>,
+    Option<TimestampUs>,
+    Option<String>,
+);
+
+/// The commit time of every commit, read from the manifests.
+type Stamps = BTreeMap<Tx, TimestampUs>;
+
+/// The compared edge projections: every attribute and every metadata
+/// field, and an attribute key list (one key never set) with the author.
+fn projections() -> [(&'static str, VersionProjection); 2] {
+    [
+        (
+            "all",
+            VersionProjection {
+                include_attrs: AttrSelection::All,
+                include_created_by: true,
+                include_committed_at: true,
+                include_batch_id: true,
+                ..VersionProjection::default()
+            },
+        ),
+        (
+            "keys",
+            VersionProjection {
+                include_attrs: AttrSelection::Keys(BTreeSet::from([
+                    "w".to_owned(),
+                    "absent".to_owned(),
+                ])),
+                include_created_by: true,
+                ..VersionProjection::default()
+            },
+        ),
+    ]
+}
+
+/// Edge `e` as a read with projection `p` must return it: an edge scan
+/// row (`scan_row`) always carries `attrs`, every attribute unless a key
+/// list narrows them.
+fn oracle_projected(
+    o: &CanonicalOracle,
+    e: EdgeId,
+    p: &VersionProjection,
+    stamps: &Stamps,
+    scan_row: bool,
+) -> Projected {
+    let row = o.edge(e).unwrap();
+    let attrs = match &p.include_attrs {
+        AttrSelection::None if !scan_row => None,
+        AttrSelection::None | AttrSelection::All => Some(row.attrs.clone()),
+        AttrSelection::Keys(keys) => Some(
+            row.attrs
+                .iter()
+                .filter(|(k, _)| keys.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+    };
+    (
+        e.get(),
+        attrs,
+        p.include_created_by.then(|| row.author().to_owned()),
+        p.include_committed_at
+            .then(|| stamps.get(&row.created_tx).copied())
+            .flatten(),
+        p.include_batch_id
+            .then(|| o.edge_created_batch(e).map(str::to_owned))
+            .flatten(),
+    )
+}
+
+/// The projected fields of an engine response entry.
+fn engine_projected(
+    edge_id: EdgeId,
+    attrs: Option<BTreeMap<String, String>>,
+    d: &EdgeDetails,
+) -> Projected {
+    (
+        edge_id.get(),
+        attrs,
+        d.created_by.clone(),
+        d.committed_at,
+        d.batch_id.as_ref().map(|b| b.as_str().to_owned()),
+    )
 }
 
 /// The `(source, destination)` URI prefixes of the compared prefix edge
 /// scans: a prefix of some document URIs to any node with a slash URI
-/// (never an erased node's tombstone), and any node to an erased node.
-const PREFIX_SCANS: [(Option<&str>, Option<&str>); 2] =
-    [(Some("/doc/1"), Some("/")), (None, Some(ERASED_URI_PREFIX))];
+/// (never an erased node's tombstone), any node to an erased node, and
+/// prefixes only URI aliases (some created after their node) match.
+const PREFIX_SCANS: [(Option<&str>, Option<&str>); 4] = [
+    (Some("/doc/1"), Some("/")),
+    (None, Some(ERASED_URI_PREFIX)),
+    (Some("/alias/"), None),
+    (None, Some("/alias/late/")),
+];
 
 /// The endpoint lists of the compared endpoint edge scan: the URIs at even
 /// positions as sources, at odd positions as destinations.
@@ -959,6 +1068,35 @@ async fn engine_edge_scan(
     overlay: Option<&BatchId>,
     filter: QueryFilter,
 ) -> Result<(Vec<u64>, u64), String> {
+    let (rows, total) = engine_edge_rows(
+        engine,
+        who,
+        ctx,
+        overlay,
+        filter,
+        &VersionProjection::default(),
+    )
+    .await?;
+    if let Some(r) = rows
+        .iter()
+        .find(|r| r.edge.details != EdgeDetails::default())
+    {
+        return Err(format!(
+            "edge scan: unrequested details {:?}",
+            r.edge.details
+        ));
+    }
+    Ok((rows.iter().map(|r| r.edge.edge_id.get()).collect(), total))
+}
+
+async fn engine_edge_rows(
+    engine: &QueryEngine,
+    who: &Identity,
+    ctx: &Ctx,
+    overlay: Option<&BatchId>,
+    filter: QueryFilter,
+    projection: &VersionProjection,
+) -> Result<(Vec<ScanEdgeRow>, u64), String> {
     let c = &ctx.o;
     let mut ids = Vec::new();
     let mut total = None;
@@ -979,6 +1117,7 @@ async fn engine_edge_scan(
             },
             count: true,
             filter: filter.clone(),
+            projection: projection.clone(),
             ..ScanRequest::default()
         };
         let resp = engine
@@ -996,7 +1135,7 @@ async fn engine_edge_scan(
             ));
         }
         total = resp.total_count;
-        ids.extend(edges.iter().map(|r| r.edge.edge_id.get()));
+        ids.extend(edges);
         match resp.next_cursor {
             None => return Ok((ids, total.unwrap_or(u64::MAX))),
             Some(next) => cursor = Some(next),
@@ -1055,6 +1194,15 @@ impl Answers {
                 self.prefix_scans, other.prefix_scans
             ));
         }
+        for k in self.projected.keys().chain(other.projected.keys()) {
+            if self.projected.get(k) != other.projected.get(k) {
+                out.push(format!(
+                    "projected {k}: {a} {:?}, {b} {:?}",
+                    self.projected.get(k),
+                    other.projected.get(k)
+                ));
+            }
+        }
         out
     }
 
@@ -1066,12 +1214,18 @@ impl Answers {
 
 const NEGATIVE: &str = "attacks";
 
-/// The URIs of every node created at or before `tx`.
+/// The URIs of every node created at or before `tx`, then every URI alias
+/// created at or before `tx`.
 fn uris_at(o: &CanonicalOracle, tx: Tx) -> Vec<String> {
     o.node_ids()
         .filter_map(|n| o.node(n))
         .filter(|r| r.created_tx <= tx)
         .map(|r| r.uri.clone())
+        .chain(
+            o.aliases()
+                .filter(|a| a.created_tx <= tx)
+                .map(|a| a.uri.clone()),
+        )
         .collect()
 }
 
@@ -1080,6 +1234,7 @@ fn oracle_answers(
     o: &CanonicalOracle,
     ctx: &OracleContext,
     uris: &[String],
+    stamps: Option<&Stamps>,
 ) -> Answers {
     let pack = &db.pack;
     let mut a = Answers {
@@ -1104,7 +1259,7 @@ fn oracle_answers(
     let (srcs, dsts) = endpoint_lists(uris);
     let survivors = |list: &[String]| -> BTreeSet<NodeId> {
         list.iter()
-            .filter_map(|u| o.node_by_uri(u))
+            .filter_map(|u| o.node_by_uri_at(u, ctx.tx))
             .map(|n| o.resolve(n, ctx.tx))
             .collect()
     };
@@ -1124,7 +1279,7 @@ fn oracle_answers(
     let under = |prefix: Option<&str>| -> Option<BTreeSet<NodeId>> {
         prefix.map(|p| {
             o.node_ids()
-                .filter(|&n| o.node(n).is_some_and(|r| r.uri.starts_with(p)))
+                .filter(|&n| o.uris_at(n, ctx.tx).any(|u| u.starts_with(p)))
                 .map(|n| o.resolve(n, ctx.tx))
                 .collect()
         })
@@ -1148,10 +1303,32 @@ fn oracle_answers(
         let n = hits.len() as u64;
         a.prefix_scans.push((hits, n));
     }
+    if let Some(stamps) = stamps {
+        for (name, p) in projections() {
+            a.projected.insert(
+                format!("edge scan {name}"),
+                edges
+                    .iter()
+                    .map(|&e| oracle_projected(o, EdgeId::new(e).unwrap(), &p, stamps, true))
+                    .collect(),
+            );
+        }
+    }
     a.edge_scan = (edges, n);
     let all = BTreeSet::new();
     for uri in uris {
-        let n = o.node_by_uri(uri).unwrap();
+        let n = o.node_by_uri_at(uri, ctx.tx).unwrap();
+        if let Some(stamps) = stamps {
+            let out = o.traversable(pack, ctx, n, true, &all);
+            for (name, p) in projections() {
+                a.projected.insert(
+                    format!("traverse out {uri} {name}"),
+                    out.iter()
+                        .map(|e| oracle_projected(o, e.edge_id, &p, stamps, false))
+                        .collect(),
+                );
+            }
+        }
         a.lookups.insert(uri.clone(), o.lookup(pack, ctx, n));
         a.traversals.insert(
             (uri.clone(), "out"),
@@ -1181,6 +1358,7 @@ async fn engine_answers(
     ctx: &Ctx,
     overlay: Option<&BatchId>,
     uris: &[String],
+    project: bool,
 ) -> Result<(Answers, ReplayLevel), String> {
     let c = &ctx.o;
     let as_of = iso(c.as_of);
@@ -1246,6 +1424,13 @@ async fn engine_answers(
                 if n > TRAVERSE_PAGE as usize || (n == 0 && resp.next_cursor.is_some()) {
                     return Err(format!("traverse {uri} {key}: a page of {n} entries"));
                 }
+                if let Some(e) = resp
+                    .entries
+                    .iter()
+                    .find(|e| e.attrs.is_some() || e.details != EdgeDetails::default())
+                {
+                    return Err(format!("traverse {uri} {key}: unrequested metadata {e:?}"));
+                }
                 entries.extend(
                     resp.entries
                         .iter()
@@ -1261,6 +1446,16 @@ async fn engine_answers(
                 return Err(format!("traverse {uri} {key}: an entry on two pages"));
             }
             a.traversals.insert((uri.clone(), key), set);
+        }
+        if project {
+            for (name, p) in projections() {
+                let got = Box::pin(engine_traverse_projected(
+                    engine, who, ctx, overlay, uri, &p,
+                ))
+                .await?;
+                a.projected
+                    .insert(format!("traverse out {uri} {name}"), got);
+            }
         }
     }
     let q: QueryRequest = serde_json::from_value(json!({
@@ -1293,6 +1488,25 @@ async fn engine_answers(
         QueryFilter::default(),
     ))
     .await?;
+    if project {
+        for (name, p) in projections() {
+            let (rows, _) = Box::pin(engine_edge_rows(
+                engine,
+                who,
+                ctx,
+                overlay,
+                QueryFilter::default(),
+                &p,
+            ))
+            .await?;
+            let mut got: Vec<Projected> = rows
+                .into_iter()
+                .map(|r| engine_projected(r.edge.edge_id, Some(r.edge.attrs), &r.edge.details))
+                .collect();
+            got.sort();
+            a.projected.insert(format!("edge scan {name}"), got);
+        }
+    }
     let (src_uris, dst_uris) = endpoint_lists(uris);
     let ends = QueryFilter {
         src_uris,
@@ -1310,6 +1524,57 @@ async fn engine_answers(
             .push(Box::pin(engine_edge_scan(engine, who, ctx, overlay, filter)).await?);
     }
     Ok((a, resp.pack.replay.level))
+}
+
+/// The outgoing traversal of `uri` with projection `p`, every page, sorted
+/// by edge ID.
+async fn engine_traverse_projected(
+    engine: &QueryEngine,
+    who: &Identity,
+    ctx: &Ctx,
+    overlay: Option<&BatchId>,
+    uri: &str,
+    p: &VersionProjection,
+) -> Result<Vec<Projected>, String> {
+    let c = &ctx.o;
+    let mut req = TraverseRequest {
+        tx: Some(c.tx),
+        as_of: Some(iso(c.as_of)),
+        assertion_cutoff: c.cutoff,
+        as_of_tx_time: None,
+        lifecycle: Some(c.lifecycle.clone()),
+        min_tier: ctx.min_tier.map(str::to_owned),
+        labels: Some(ctx.labels.clone()),
+        overlay: overlay.cloned(),
+        node: uri.to_owned(),
+        direction: Direction::Out,
+        edge_kinds: vec![],
+        limit: Some(TRAVERSE_PAGE),
+        cursor: None,
+        projection: p.clone(),
+        include_source: false,
+        budget: ScanBudget::default(),
+    };
+    let mut out = Vec::new();
+    for _ in 0..5_000 {
+        let resp = engine
+            .traverse(who, &req)
+            .await
+            .map_err(|e| format!("projected traverse {uri} failed: {e:?}"))?;
+        out.extend(
+            resp.entries
+                .into_iter()
+                .map(|e| engine_projected(e.edge_id, e.attrs, &e.details)),
+        );
+        match resp.next_cursor {
+            None => {
+                out.sort();
+                return Ok(out);
+            }
+            Some(next) => req.cursor = Some(next),
+        }
+    }
+    Err(format!("projected traverse {uri}: too many pages"))
 }
 
 /// Uniqueness: at most one eligible verified version per version key of a
@@ -1369,8 +1634,8 @@ fn check_truncation(
             "truncation: eligible at cutoff {want:?} != truncated {got:?}"
         ));
     }
-    let mut x = oracle_answers(db, o, ctx, uris);
-    let mut y = oracle_answers(db, &t, &unbounded, uris);
+    let mut x = oracle_answers(db, o, ctx, uris, None);
+    let mut y = oracle_answers(db, &t, &unbounded, uris, None);
     x.undated = 0;
     y.undated = 0;
     bad.extend(
@@ -1487,7 +1752,12 @@ async fn compare(
                 && !o.version(*v).is_some_and(|r| r.void)
         })
         .count();
-    let want = oracle_answers(db, o, &ctx.o, &uris);
+    let stamps = if want_level == Some(ReplayLevel::Reconstructed) {
+        None
+    } else {
+        Some(commit_stamps(db, ctx.o.tx).await)
+    };
+    let want = oracle_answers(db, o, &ctx.o, &uris, stamps.as_ref());
     tally.undated_nonzero += usize::from(want.undated > 0);
     bad.extend(check_uniqueness(db, o, &ctx.o).iter().map(|b| tag(b)));
     bad.extend(
@@ -1495,7 +1765,7 @@ async fn compare(
             .iter()
             .map(|b| tag(b)),
     );
-    match engine_answers(engine, who, ctx, None, &uris).await {
+    match engine_answers(engine, who, ctx, None, &uris, stamps.is_some()).await {
         Err(e) => bad.push(tag(&e)),
         Ok((got, level)) => {
             bad.extend(got.diff(&want).iter().map(|d| tag(d)));
@@ -1506,6 +1776,17 @@ async fn compare(
             }
         }
     }
+}
+
+/// The commit time of every commit up to `tx`, from the manifests.
+async fn commit_stamps(db: &GoldenDb, tx: Tx) -> Stamps {
+    let mut out = Stamps::new();
+    for t in 1..=tx.get() {
+        let t = Tx::new(t).unwrap();
+        let (m, _) = db.store.read_manifest(t).await.unwrap();
+        out.insert(t, m.committed_at);
+    }
+    out
 }
 
 /// Builds `b` on the head without committing it (an overlay batch).
@@ -1577,7 +1858,7 @@ async fn overlay_phase(
     for _ in 0..contexts {
         let ctx = random_ctx(&mut built.rng, base.tx, true);
         for (mode, engine) in &engines {
-            match engine_answers(engine, who, &ctx, Some(&id), &uris).await {
+            match engine_answers(engine, who, &ctx, Some(&id), &uris, false).await {
                 Ok((a, level)) => {
                     if level != ReplayLevel::Overlay {
                         bad.push(format!("overlay read at replay level {level:?}"));
@@ -1610,7 +1891,7 @@ async fn overlay_phase(
     let (post, _) = db.head().await.unwrap();
     let o = CanonicalOracle::load(&db.store, &post).await.unwrap();
     for (mode, ctx, got) in seen {
-        let want = oracle_answers(db, &o, &ctx.at(post.tx).o, &uris);
+        let want = oracle_answers(db, &o, &ctx.at(post.tx).o, &uris, None);
         if mode == "index" {
             tally.overlay_contexts += 1;
         }
