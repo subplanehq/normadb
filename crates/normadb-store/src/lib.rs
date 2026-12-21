@@ -51,7 +51,7 @@ pub use backend::{
     STORE_REQUEST_TIMEOUT, UNSUPPORTED_STORE_RULE, WRITE_PERMIT_RULE,
 };
 #[cfg(feature = "request-counts")]
-pub use backend::{RequestCounts, RequestTally};
+pub use backend::{ListHold, RequestCounts, RequestTally};
 pub use cache::{
     BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, TwoTierCache, BLOCK_SIZE,
     COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR, DEFAULT_SMALL_FILE_LIMIT,

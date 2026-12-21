@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::channel::oneshot;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
@@ -15,6 +16,7 @@ use object_store::{
     ObjectMeta as StoreMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions,
 };
+use parking_lot::Mutex;
 
 use super::ObjectStoreClient;
 
@@ -46,9 +48,11 @@ impl RequestTally {
     }
 }
 
-/// Live counters shared by a counted client and its observer.
+/// Live counters shared by a counted client and its observer, and the
+/// hold on the next `LIST`, when one is set.
 #[derive(Debug, Default)]
 pub struct RequestCounts {
+    held_list: Mutex<Option<oneshot::Receiver<()>>>,
     get: AtomicU64,
     ranged_get: AtomicU64,
     list: AtomicU64,
@@ -73,9 +77,51 @@ impl RequestCounts {
         }
     }
 
+    /// Holds the next `LIST` (counted when it is sent) without results
+    /// until the returned hold is released, so a test can line up other
+    /// requests behind a listing in flight.
+    #[must_use]
+    pub fn hold_next_list(self: &Arc<Self>) -> ListHold {
+        let (release, held) = oneshot::channel();
+        *self.held_list.lock() = Some(held);
+        ListHold {
+            counts: Arc::clone(self),
+            release,
+        }
+    }
+
     #[inline]
     fn bump(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn held<T: Send + 'static>(&self, listing: BoxStream<'static, T>) -> BoxStream<'static, T> {
+        match self.held_list.lock().take() {
+            Some(held) => futures::stream::once(async move {
+                let _ = held.await;
+                listing
+            })
+            .flatten()
+            .boxed(),
+            None => listing,
+        }
+    }
+}
+
+/// A `LIST` held by [`RequestCounts::hold_next_list`].
+#[derive(Debug)]
+pub struct ListHold {
+    counts: Arc<RequestCounts>,
+    release: oneshot::Sender<()>,
+}
+
+impl ListHold {
+    /// Lets the held `LIST` return; false when no `LIST` was sent since
+    /// the hold was set (the hold is then dropped).
+    pub fn release(self) -> bool {
+        let reached = self.counts.held_list.lock().take().is_none();
+        let _ = self.release.send(());
+        reached
     }
 }
 
@@ -191,7 +237,7 @@ impl ObjectStore for Counting {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<StoreMeta>> {
         RequestCounts::bump(&self.counts.list);
-        self.inner.list(prefix)
+        self.counts.held(self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -200,11 +246,16 @@ impl ObjectStore for Counting {
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<StoreMeta>> {
         RequestCounts::bump(&self.counts.list);
-        self.inner.list_with_offset(prefix, offset)
+        self.counts
+            .held(self.inner.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         RequestCounts::bump(&self.counts.list);
+        let held = self.counts.held_list.lock().take();
+        if let Some(held) = held {
+            let _ = held.await;
+        }
         self.inner.list_with_delimiter(prefix).await
     }
 

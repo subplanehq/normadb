@@ -17,7 +17,9 @@
 )]
 
 use std::fmt::Write as _;
+use std::future::Future as _;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use normadb_conformance::golden::{
@@ -206,8 +208,15 @@ struct Table {
 }
 
 impl Table {
-    fn record(&mut self, counts: &RequestCounts, scenario: &'static str, max: RequestTally) {
-        self.rows.push((scenario, counts.take(), max));
+    fn record(
+        &mut self,
+        counts: &RequestCounts,
+        scenario: &'static str,
+        max: RequestTally,
+    ) -> RequestTally {
+        let tally = counts.take();
+        self.rows.push((scenario, tally, max));
+        tally
     }
 
     fn render(&self) -> String {
@@ -283,16 +292,27 @@ async fn reads_stay_under_request_ceilings() {
     table.record(&counts, "cold point lookup", ceiling(26, 0, 1, 0, 48_000));
     lookup(&engine, &at_latest).await;
     table.record(&counts, "warm lookup at latest", ceiling(0, 0, 1, 0, 0));
-    tokio::join!(
-        lookup(&engine, &at_latest),
-        lookup(&engine, &at_latest),
-        lookup(&engine, &at_latest),
-        lookup(&engine, &at_latest),
-    );
-    table.record(
+    let hold = counts.hold_next_list();
+    let [a, b, c, d] = std::array::from_fn(|_| Box::pin(lookup(&engine, &at_latest)));
+    let mut reads = [a, b, c, d];
+    for read in &mut reads {
+        let polled = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+        assert!(
+            polled.is_pending(),
+            "each read arrives behind the held listing"
+        );
+    }
+    assert!(hold.release(), "the first read's listing was held");
+    let [a, b, c, d] = reads;
+    tokio::join!(a, b, c, d);
+    let concurrent = table.record(
         &counts,
         "4 concurrent warm lookups at latest",
         ceiling(0, 0, 2, 0, 0),
+    );
+    assert_eq!(
+        concurrent.list, 2,
+        "one listing for the first read, one shared by the three that arrived during it"
     );
     lookup(&engine, &at_tx).await;
     table.record(
