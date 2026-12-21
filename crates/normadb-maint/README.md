@@ -38,7 +38,11 @@ only physical erasure removes content that is already logically erased.
   `rebuild`, `invariants`, `oracle`; returns a `VerifyReport`. Each
   `CheckResult` lists `issues`, which fail it, and `warnings`, which do
   not: `files` warns with `bucket_versioning` when the store reports
-  object versions, since erasure is then not physical
+  an object version for the head manifest or the pack file, since erasure
+  is then not physical; it reads object metadata only, never the
+  bucket's versioning or lifecycle configuration, so it cannot confirm a
+  lifecycle rule and misses a suspended bucket whose probed objects were
+  written after suspension
   ([bucket policy](../../docs/semantics.md#3-authority-lifecycle-permissions--closure)).
 - `apply_pack_change`: atomic layout-epoch pack changes.
 - `repair_patches`: the operator repair behind `normad repair`. Needs an

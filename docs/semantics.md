@@ -201,12 +201,17 @@ over an interval).
   left behind, within `grace_secs`; otherwise every erased or collected
   file stays readable as a noncurrent version. `normad verify` (the
   `files` check) warns with rule `bucket_versioning`, without failing,
-  when the store reports a version ID for the head manifest. The S3
-  client cannot read a bucket's versioning or lifecycle configuration, so
-  the warning also appears when a compliant lifecycle rule exists, and a
-  bucket whose versioning is suspended (new objects report the version
-  `null`) is not detected although the versions it kept while enabled
-  remain.
+  when the store reports a version ID other than `null` for the head
+  manifest or, failing that, for the head's pack file (usually the oldest
+  live object). Verify infers versioning from object metadata only: the
+  S3 client has no call for a bucket's versioning state or lifecycle
+  rules. So the warning also appears when a compliant lifecycle rule
+  exists (it is then safe to ignore); versioning turned on after both
+  objects were written shows from the next commit; and a bucket whose
+  versioning is suspended (objects written since report the version
+  `null`) is detected only while the pack file or head manifest dates
+  from when versioning was on, although the versions it kept remain
+  either way.
 
 ## 4. System guarantees
 
