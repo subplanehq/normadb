@@ -23,8 +23,8 @@ use tracing::warn;
 
 mod head;
 
-pub use head::Head;
 use head::HeadState;
+pub use head::{Head, HeadWatch};
 
 use crate::backend::{read_local_file, verify_bytes, ObjectMeta, ObjectStoreClient};
 use crate::cache::{warm_pinned, TwoTierCache};

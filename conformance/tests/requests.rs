@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::future::Future as _;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use normadb_conformance::golden::{
     empty_db_on, golden_today, golden_vector, reader, GoldenDb, GoldenKind,
@@ -32,6 +32,7 @@ use normadb_store::{
 };
 use normadb_types::Lifecycle;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 const ORACLE_PACK: &str = include_str!("../vectors/oracle.pack.toml");
 const DOCS: usize = 40;
@@ -103,10 +104,11 @@ fn noise(bytes: usize) -> String {
 
 struct Fixture {
     client: ObjectStoreClient,
+    counts: Arc<RequestCounts>,
     head_tx: u64,
     text_blocks_bytes: u64,
     big_version: u64,
-    _db: GoldenDb,
+    db: GoldenDb,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -118,6 +120,7 @@ async fn fixture() -> Fixture {
             (ObjectStoreClient::local_fs(dir.path()).unwrap(), Some(dir))
         }
     };
+    let (client, counts) = client.counted();
     let mut db = empty_db_on(client.clone(), GoldenKind::Legal, ORACLE_PACK, true)
         .await
         .unwrap();
@@ -161,10 +164,11 @@ async fn fixture() -> Fixture {
     );
     Fixture {
         client,
+        counts,
         head_tx: head.tx.get(),
         text_blocks_bytes: largest_text_blocks,
         big_version,
-        _db: db,
+        db,
         _dir: dir,
     }
 }
@@ -269,8 +273,8 @@ impl Table {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_stay_under_request_ceilings() {
-    let f = fixture().await;
-    let (client, counts) = f.client.counted();
+    let mut f = fixture().await;
+    let (client, counts) = (f.client.clone(), Arc::clone(&f.counts));
     let mut table = Table::default();
 
     let at_latest: LookupRequest =
@@ -345,6 +349,41 @@ async fn reads_stay_under_request_ceilings() {
     counts.take();
     hybrid(&engine, &query).await;
     table.record(&counts, "warm hybrid query", ceiling(0, 0, 1, 0, 0));
+
+    let engine = QueryEngine::new(Arc::clone(&f.db.store))
+        .with_today(golden_today())
+        .with_background_adoption(Arc::new(Semaphore::new(1)));
+    lookup(&engine, &at_latest).await;
+    let b =
+        f.db.batch()
+            .scope("g")
+            .change("version", "v2", json!({"tier": "reviewed"}));
+    let tx = f.db.commit(b).await.unwrap().tx;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while engine.cached_commit(tx).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "commit {tx} was not adopted in the background"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let adopted = engine.adoption_stats();
+    assert_eq!(
+        adopted.background, 1,
+        "the local commit was adopted in the background"
+    );
+    counts.take();
+    lookup(&engine, &at_latest).await;
+    table.record(
+        &counts,
+        "lookup at latest after a local commit, adopted in background",
+        ceiling(0, 0, 1, 0, 0),
+    );
+    assert_eq!(
+        engine.adoption_stats().on_read,
+        adopted.on_read,
+        "the read after the commit did no adoption work of its own"
+    );
 
     let rendered = table.render();
     println!(

@@ -79,6 +79,16 @@ this process confirmed up to that many milliseconds earlier without any
 store request; every response still names the `tx` it served. See
 [docs/semantics.md](../../docs/semantics.md#head-discovery-and-read-freshness).
 
+With `background_adoption` (default true), a database whose engine already
+holds an adopted commit adopts every new head the node learns of, from its
+own committer or a read's listing, in the background: one adoption at a
+time per database, newer heads coalesced, on the blocking pool and the
+maintenance permits. A read that needs the commit sooner awaits that same
+adoption. It is safe for memory: it only advances the commits a reading
+engine already caches (bounded by `max_cached_commits`), never warms a
+database no read touched, and stops when the handle is evicted, never
+keeping it resident or reopening it.
+
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,

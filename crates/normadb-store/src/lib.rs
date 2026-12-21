@@ -58,7 +58,7 @@ pub use cache::{
 };
 #[doc(hidden)]
 pub use local::{LocalWriteProbe, LocalWriteStep};
-pub use log::{DatabaseStore, Head, UncachedManifest};
+pub use log::{DatabaseStore, Head, HeadWatch, UncachedManifest};
 pub use manifest::prepared::PreparedManifest;
 pub use manifest::root::{ManifestHeader, SegmentListRef, SEGMENT_LIST_CHUNK};
 pub use manifest::{

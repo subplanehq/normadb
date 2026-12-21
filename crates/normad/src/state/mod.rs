@@ -407,6 +407,9 @@ impl AppState {
             .with_dirty_queue(Arc::clone(&self.dirty))
             .with_read_max_staleness(Duration::from_millis(self.config.read_max_staleness_ms))
             .with_maintenance_permits(Arc::clone(&self.maintenance));
+        if self.config.background_adoption {
+            h = h.with_background_adoption(Arc::clone(&self.maintenance));
+        }
         if let Some(n) = max_cached_commits.or(self.config.default_max_cached_commits) {
             h = h.with_max_cached_commits(n);
         }

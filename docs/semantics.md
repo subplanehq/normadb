@@ -330,6 +330,10 @@ responses.
   The default, 0, keeps the rule above. With it, a read may miss commits
   that other processes made within the window; it never misses this
   process's own commits, and the response names the `tx` it served.
+- **Adoption.** A process adopts each commit at most once at a time:
+  every read and background adoption that needs it while it loads awaits
+  the same work. Background adoption changes when a commit is loaded,
+  never which head or `tx` a read serves.
 
 ### Deleting a database and the write fence
 

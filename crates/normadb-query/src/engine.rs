@@ -6,9 +6,9 @@
     clippy::disallowed_types,
     reason = "LRU cache and request memo are O(1) lookups; iteration order never affects output"
 )]
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
@@ -25,7 +25,9 @@ use normadb_write::build::{
 use normadb_write::commit::{EvaluatedOverlay, OverlayBase};
 use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
+use crate::adopt::{spawn_adopter, AbortOnDrop, AdoptionStats, Commits, Origin};
 use crate::context::{
     resolve_as_of, resolve_assertion_cutoff, resolve_labels, resolve_lifecycle, resolve_min_tier,
     utc_today, ReadContext,
@@ -34,7 +36,7 @@ use crate::query_validate::validate_query;
 use crate::stage1::cache::{
     EligibilityCache, EligibilityCacheStats, DEFAULT_ELIGIBILITY_CACHE_BYTES,
 };
-use crate::state::{LoadedCommit, RowCache};
+use crate::state::LoadedCommit;
 use crate::types::{
     BudgetReport, EdgeDetails, EvidencePack, ExplainReport, LookupRequest, LookupResponse,
     PackEcho, QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel, ReplayRequest,
@@ -64,73 +66,16 @@ pub(crate) struct Opened {
     pub(crate) level: ReplayLevel,
 }
 
-/// The adopted commits, bounded, least recently used first out.
-#[derive(Debug, Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "LRU cache and request memo are O(1) lookups; iteration order never affects output"
-)]
-struct CommitCache {
-    entries: HashMap<Tx, (Arc<LoadedCommit>, u64)>,
-    clock: u64,
-}
-
-impl CommitCache {
-    fn get(&mut self, tx: Tx) -> Option<Arc<LoadedCommit>> {
-        self.clock += 1;
-        let clock = self.clock;
-        self.entries.get_mut(&tx).map(|(c, used)| {
-            *used = clock;
-            Arc::clone(c)
-        })
-    }
-
-    /// Inserts `commit` and returns the commits evicted to stay within
-    /// `max` (the one replaced at the same `tx` included).
-    fn insert(&mut self, commit: &Arc<LoadedCommit>, max: usize) -> Vec<Arc<LoadedCommit>> {
-        self.clock += 1;
-        let mut evicted = Vec::new();
-        if let Some((old, _)) = self
-            .entries
-            .insert(commit.tx(), (Arc::clone(commit), self.clock))
-        {
-            if !Arc::ptr_eq(&old, commit) {
-                evicted.push(old);
-            }
-        }
-        while self.entries.len() > max.max(1) {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(tx, _)| *tx)
-            else {
-                break;
-            };
-            if let Some((c, _)) = self.entries.remove(&oldest) {
-                evicted.push(c);
-            }
-        }
-        evicted
-    }
-
-    /// The most recently used commit.
-    fn latest(&self) -> Option<&Arc<LoadedCommit>> {
-        self.entries
-            .values()
-            .max_by_key(|(_, used)| *used)
-            .map(|(c, _)| c)
-    }
-}
-
 /// Serves reads of one database.
 pub struct QueryEngine {
     store: Arc<DatabaseStore>,
-    commits: Mutex<CommitCache>,
-    row_cache: Arc<RowCache>,
+    commits: Arc<Commits>,
+    /// The permits background adoption takes turns on, when it is on.
+    background_adoption: Option<Arc<Semaphore>>,
+    /// The background adopter, started with the first adoption.
+    adopter: OnceLock<Option<AbortOnDrop>>,
     /// Segment eligibilities shared by every query (stage 1).
     eligibility: Arc<EligibilityCache>,
-    max_cached_commits: usize,
     today: Option<Day>,
     /// The head state the last overlay was evaluated on, shared by every
     /// overlay of that head (spec 03 §13), with when it was last used.
@@ -146,8 +91,9 @@ pub struct QueryEngine {
 impl std::fmt::Debug for QueryEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QueryEngine")
-            .field("commits", &self.commits.lock().entries.len())
-            .field("max_cached_commits", &self.max_cached_commits)
+            .field("commits", &self.commits.len())
+            .field("max_cached_commits", &self.commits.max())
+            .field("background_adoption", &self.background_adoption.is_some())
             .field("today", &self.today)
             .field("max_staleness", &self.max_staleness)
             .finish_non_exhaustive()
@@ -170,11 +116,11 @@ impl QueryEngine {
     #[must_use]
     pub fn new(store: Arc<DatabaseStore>) -> Self {
         Self {
+            commits: Arc::new(Commits::new(Arc::clone(&store), DEFAULT_MAX_CACHED_COMMITS)),
             store,
-            commits: Mutex::new(CommitCache::default()),
-            row_cache: Arc::new(RowCache::default()),
+            background_adoption: None,
+            adopter: OnceLock::new(),
             eligibility: Arc::new(EligibilityCache::new(DEFAULT_ELIGIBILITY_CACHE_BYTES)),
-            max_cached_commits: DEFAULT_MAX_CACHED_COMMITS,
             today: None,
             overlay_base: Mutex::new(None),
             reconstructed_overlays: false,
@@ -207,9 +153,27 @@ impl QueryEngine {
     /// recently used commit beyond the bound is dropped and its manifest's
     /// pinned files are released.
     #[must_use]
-    pub fn with_max_cached_commits(mut self, max: usize) -> Self {
-        self.max_cached_commits = max.max(1);
+    pub fn with_max_cached_commits(self, max: usize) -> Self {
+        self.commits.set_max(max);
         self
+    }
+
+    /// Adopts each new head the store learns of (from this process's own
+    /// commits or a read's listing) in the background, one at a time on
+    /// one of `permits`, so the next read finds it adopted; a read that
+    /// needs it sooner awaits the same adoption. Only an engine that
+    /// already holds an adopted commit is kept warm this way, and the
+    /// adopter stops when the engine is dropped.
+    #[must_use]
+    pub fn with_background_adoption(mut self, permits: Arc<Semaphore>) -> Self {
+        self.background_adoption = Some(permits);
+        self
+    }
+
+    /// How this engine's commits were adopted.
+    #[must_use]
+    pub fn adoption_stats(&self) -> AdoptionStats {
+        self.commits.stats()
     }
 
     /// Bounds the bytes of the stage 1 cache, which keeps the eligibility
@@ -229,16 +193,12 @@ impl QueryEngine {
 
     /// The number of adopted commits currently kept.
     pub fn cached_commits(&self) -> usize {
-        self.commits.lock().entries.len()
+        self.commits.len()
     }
 
     /// The adopted commit at `tx`, if kept (does not count as a use).
     pub fn cached_commit(&self, tx: Tx) -> Option<Arc<LoadedCommit>> {
-        self.commits
-            .lock()
-            .entries
-            .get(&tx)
-            .map(|(c, _)| Arc::clone(c))
+        self.commits.peek(tx)
     }
 
     /// Fixes the date used when a request has no `as_of` (tests).
@@ -256,14 +216,8 @@ impl QueryEngine {
     /// Drops every adopted commit and releases their manifests' pinned
     /// files.
     pub fn clear_cache(&self) {
-        let dropped: Vec<Arc<LoadedCommit>> = {
-            let mut cache = self.commits.lock();
-            cache.entries.drain().map(|(_, (c, _))| c).collect()
-        };
+        self.commits.clear();
         self.eligibility.clear();
-        for c in dropped {
-            self.store.cache().unpin_manifest_set(c.manifest_sha256);
-        }
         drop(self.overlay_base.lock().take());
     }
 
@@ -391,52 +345,17 @@ impl QueryEngine {
     }
 
     async fn load(&self, manifest: Arc<Manifest>, sha: Sha256) -> Result<Arc<LoadedCommit>> {
-        let tx = manifest.tx;
-        let (prior_segments, prior_pack) = {
-            let mut cache = self.commits.lock();
-            if let Some(c) = cache.get(tx) {
-                if c.manifest_sha256 == sha {
-                    return Ok(c);
-                }
-            }
-            let mut segs = BTreeMap::new();
-            for (c, _) in cache.entries.values() {
-                for (k, s) in c.segment_map() {
-                    segs.entry(k).or_insert_with(|| Arc::clone(s));
-                }
-            }
-            let pack = cache
-                .latest()
-                .filter(|c| c.pack.hash() == manifest.pack.sha256)
-                .map(|c| (Arc::clone(&c.pack), Arc::clone(&c.analyzers)));
-            drop(cache);
-            (segs, pack)
-        };
-        let c = Arc::new(
-            LoadedCommit::load_incremental(
-                Arc::clone(&self.store),
-                manifest,
-                sha,
-                &prior_segments,
-                prior_pack,
-                Arc::clone(&self.row_cache),
-            )
-            .await?,
-        );
-        drop(prior_segments);
-        let evicted = self.commits.lock().insert(&c, self.max_cached_commits);
-        for old in evicted {
-            if old.manifest_sha256 != c.manifest_sha256 {
-                self.store.cache().unpin_manifest_set(old.manifest_sha256);
-            }
+        if let Some(permits) = &self.background_adoption {
+            self.adopter
+                .get_or_init(|| spawn_adopter(&self.commits, Arc::clone(permits)));
         }
-        Ok(c)
+        self.commits.load(manifest, sha, Origin::Read).await
     }
 
     /// The commit at `tx` if its manifest and every file it names are
     /// still present.
     async fn exact(&self, tx: Tx) -> Result<Option<Arc<LoadedCommit>>> {
-        let cached = self.commits.lock().get(tx);
+        let cached = self.commits.get(tx);
         if let Some(c) = cached {
             return Ok(Some(c));
         }

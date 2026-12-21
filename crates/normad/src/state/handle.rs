@@ -388,6 +388,13 @@ impl DbHandle {
         self.with_engine(|e| e.with_max_staleness(max))
     }
 
+    /// Adopts each new head in the background on `permits`
+    /// ([`QueryEngine::with_background_adoption`]).
+    #[must_use]
+    pub fn with_background_adoption(self, permits: Arc<Semaphore>) -> Self {
+        self.with_engine(|e| e.with_background_adoption(permits))
+    }
+
     fn with_engine(mut self, configure: impl FnOnce(QueryEngine) -> QueryEngine) -> Self {
         let engine = std::mem::replace(&mut self.engine, QueryEngine::new(Arc::clone(&self.store)));
         self.engine = configure(engine);

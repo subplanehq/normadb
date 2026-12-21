@@ -10,6 +10,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod acl;
+pub(crate) mod adopt;
 pub mod context;
 pub mod engine;
 mod lookup;
@@ -28,6 +29,7 @@ pub mod types;
 pub(crate) mod util;
 pub(crate) mod view;
 
+pub use adopt::AdoptionStats;
 pub use context::ReadContext;
 pub use engine::{decode_token, encode_token, result_sha256, QueryEngine, PACK_FORMAT};
 pub use scan::scan_cursor_tx;

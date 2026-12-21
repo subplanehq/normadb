@@ -269,6 +269,13 @@ pub struct ServerConfig {
     /// served. Default 0: every such read lists the log.
     #[serde(default)]
     pub read_max_staleness_ms: u64,
+    /// Whether each database whose engine holds an adopted commit adopts
+    /// every new head this process learns of (from its own commits or a
+    /// read's listing) in the background, on the maintenance permits, so
+    /// the next read finds it ready. Evicted databases stop with their
+    /// handle. Default true.
+    #[serde(default = "default_true")]
+    pub background_adoption: bool,
     /// How many commits' query state each database without its own
     /// `max_cached_commits` caches (default: the engine's).
     #[serde(default)]
@@ -312,6 +319,7 @@ impl Default for ServerConfig {
             handle_idle_secs: None,
             lease_idle_secs: None,
             read_max_staleness_ms: 0,
+            background_adoption: true,
             default_max_cached_commits: None,
             maintenance_concurrency: None,
             metrics_db_label_mode: None,
