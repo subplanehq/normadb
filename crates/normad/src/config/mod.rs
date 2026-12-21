@@ -11,7 +11,7 @@ mod types;
 
 pub use parse::{parse_roles, validate_db_name};
 pub use redact::redact_url;
-pub use server::{MaintenanceConfig, ServerConfig};
+pub use server::{MaintenanceConfig, ServerConfig, DEFAULT_MAINTENANCE_CONCURRENCY};
 pub use types::{
     AuthConfig, CeilingEntry, DatabaseConfig, DbRootConfig, MetricsDbLabelMode, OidcConfig, Role,
     StaticGrantEntry, StaticTokenEntry, StaticTokenFile,

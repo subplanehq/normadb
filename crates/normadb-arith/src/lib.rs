@@ -16,11 +16,13 @@
 //! * [`rrf`]: reciprocal-rank fusion (spec 09 §7);
 //! * [`hash`]: SHA-256, CRC32C, xxHash64 (spec 09 §2);
 //! * [`bloom`]: the sidecar Bloom filter (spec 04 §2);
-//! * [`roaring_canon`]: canonical Roaring serialization (spec 04 §2).
+//! * [`roaring_canon`]: canonical Roaring serialization (spec 04 §2);
+//! * [`heap`]: a counting global allocator for peak-memory tests (law 7).
 
 pub mod bloom;
 pub mod bm25;
 pub mod hash;
+pub mod heap;
 pub mod int;
 pub mod roaring_canon;
 pub mod rrf;

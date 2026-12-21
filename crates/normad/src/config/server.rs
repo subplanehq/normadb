@@ -12,6 +12,10 @@ use super::types::{
     default_true, AuthConfig, DatabaseConfig, DbRootConfig, MetricsDbLabelMode, Role,
 };
 
+/// How many background maintenance runs a process runs at once unless
+/// `maintenance_concurrency` says otherwise.
+pub const DEFAULT_MAINTENANCE_CONCURRENCY: usize = 4;
+
 pub(super) fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8080))
 }
@@ -269,8 +273,10 @@ pub struct ServerConfig {
     /// `max_cached_commits` caches (default: the engine's).
     #[serde(default)]
     pub default_max_cached_commits: Option<usize>,
-    /// How many dirty databases background maintenance processes at once
-    /// (default 4).
+    /// How many background maintenance runs (maintenance passes, the
+    /// final flush of a stopped committer, soft-threshold flushes) the
+    /// process runs at once (default
+    /// [`DEFAULT_MAINTENANCE_CONCURRENCY`]).
     #[serde(default)]
     pub maintenance_concurrency: Option<usize>,
     /// How the `db` metric label is filled (default `configured_only` with
@@ -394,10 +400,12 @@ impl ServerConfig {
         })
     }
 
-    /// How many dirty databases background maintenance processes at once
-    /// (at least 1).
+    /// How many background maintenance runs the process runs at once (at
+    /// least 1).
     #[must_use]
     pub fn effective_maintenance_concurrency(&self) -> usize {
-        self.maintenance_concurrency.unwrap_or(4).max(1)
+        self.maintenance_concurrency
+            .unwrap_or(DEFAULT_MAINTENANCE_CONCURRENCY)
+            .max(1)
     }
 }

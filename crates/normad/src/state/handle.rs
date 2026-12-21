@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use normadb_maint::LeaseManager;
+use normadb_maint::{LeaseManager, WalFlushTrigger};
 use normadb_query::QueryEngine;
 use normadb_store::DatabaseStore;
 use normadb_types::{NormaError, Tx};
 use normadb_write::commit::{Committer, GroupCommitOutcome, GroupCommitter};
+use tokio::sync::Semaphore;
 
 use crate::batches::BatchStatus;
+use crate::config::DEFAULT_MAINTENANCE_CONCURRENCY;
 use crate::error::ApiResult;
 use crate::maintenance::{flush_wal, DirtyQueue};
 use crate::metrics::Metrics;
@@ -82,6 +84,9 @@ pub struct DbHandle {
     pub(super) lease_released: AtomicBool,
     /// The queue of databases background maintenance should visit.
     dirty: Option<Arc<DirtyQueue>>,
+    /// The background maintenance permits this handle's background flushes
+    /// take turns on: the process's when the handle belongs to a server.
+    pub(super) maintenance: Arc<Semaphore>,
 }
 
 impl Drop for DbHandle {
@@ -146,6 +151,7 @@ impl DbHandle {
             last_write_at: AtomicU64::new(mono_ms()),
             lease_released: AtomicBool::new(false),
             dirty: None,
+            maintenance: Arc::new(Semaphore::new(DEFAULT_MAINTENANCE_CONCURRENCY)),
         }
     }
 
@@ -181,6 +187,13 @@ impl DbHandle {
     #[must_use]
     pub fn with_dirty_queue(mut self, queue: Arc<DirtyQueue>) -> Self {
         self.dirty = Some(queue);
+        self
+    }
+
+    /// Takes turns with every other background run on `permits`.
+    #[must_use]
+    pub fn with_maintenance_permits(mut self, permits: Arc<Semaphore>) -> Self {
+        self.maintenance = permits;
         self
     }
 
@@ -315,7 +328,13 @@ impl DbHandle {
     ///
     /// Store, planning and commit errors of a flush.
     pub async fn flush_wal_now(&self, committer: &Committer) -> ApiResult<usize> {
-        let n = flush_wal(committer, self.metrics.as_deref(), self.metrics_db_label()).await?;
+        let n = flush_wal(
+            committer,
+            WalFlushTrigger::Force,
+            self.metrics.as_deref(),
+            self.metrics_db_label(),
+        )
+        .await?;
         self.note_wal_flushed();
         if let Ok((head, _)) = self.store.read_head(None).await {
             self.observe_tx(head.tx);

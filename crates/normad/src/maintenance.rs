@@ -12,6 +12,12 @@
 //! committer's back-pressure hook ([`WalFlusher`]) when the log is full, and
 //! once more, best effort, when an idle committer with unflushed entries is
 //! stopped.
+//!
+//! Every background run (a periodic or dirty-database run on one database,
+//! a soft-threshold flush, a stopped committer's last flush) holds one of
+//! the process's `maintenance_concurrency` permits, so the segments being
+//! written at once, and the memory they take, stay bounded however many
+//! databases go idle together.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -204,24 +210,25 @@ pub async fn compact_once(db: &DbHandle, min_segments: Option<usize>) -> RunResu
     Ok(MaintenanceOutcome::Ok)
 }
 
-/// Flushes the whole write-ahead log of `committer`'s database to level-0
-/// segments, one capped prefix per round, recording each flush in
-/// `metrics` under `db_label`. A round that conflicts with a concurrent
-/// flush plans again. Returns how many flushes committed.
+/// Flushes the write-ahead log of `committer`'s database to level-0
+/// segments while `trigger` selects a flush, one capped prefix per round,
+/// recording each flush in `metrics` under `db_label`. With
+/// [`WalFlushTrigger::Force`] that is the whole log. A round that conflicts
+/// with a concurrent flush plans again. Returns how many flushes committed.
 ///
 /// # Errors
 ///
 /// Store, planning and commit errors of a flush.
 pub async fn flush_wal(
     committer: &Committer,
+    trigger: WalFlushTrigger,
     metrics: Option<&Metrics>,
     db_label: &str,
 ) -> Result<usize, NormaError> {
     let mut flushed = 0usize;
     for _ in 0..MAX_FORCED_FLUSH_ROUNDS {
         let (head, _) = committer.store().read_head(None).await?;
-        let Some(plan) = select_wal_flush_plan(&head, WalFlushTrigger::Force, TimestampUs::now())
-        else {
+        let Some(plan) = select_wal_flush_plan(&head, trigger, TimestampUs::now()) else {
             break;
         };
         drop(head);
@@ -239,12 +246,15 @@ pub async fn flush_wal(
 }
 
 /// The back-pressure hook of a database's group committer: flushes the
-/// whole write-ahead log through the committer it was made for.
+/// whole write-ahead log through the committer it was made for, and
+/// flushes in the background, one maintenance permit at a time, once the
+/// soft thresholds are met.
 pub struct WalFlusher {
     committer: Weak<Committer>,
     metrics: Option<Arc<Metrics>>,
     db_label: String,
     background: Arc<AtomicBool>,
+    permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for WalFlusher {
@@ -257,18 +267,21 @@ impl std::fmt::Debug for WalFlusher {
 
 impl WalFlusher {
     /// A hook flushing through `committer` (held weakly, so the hook never
-    /// keeps a stopped committer alive).
+    /// keeps a stopped committer alive), its background flushes taking
+    /// turns on `permits`.
     #[must_use]
     pub fn new(
         committer: &Arc<Committer>,
         metrics: Option<Arc<Metrics>>,
         db_label: impl Into<String>,
+        permits: Arc<Semaphore>,
     ) -> Self {
         Self {
             committer: Arc::downgrade(committer),
             metrics,
             db_label: db_label.into(),
             background: Arc::new(AtomicBool::new(false)),
+            permits,
         }
     }
 }
@@ -291,7 +304,13 @@ impl WalFlushHook for WalFlusher {
             let committer = self.committer.upgrade().ok_or_else(|| {
                 NormaError::new(ErrorCode::Unavailable, "the committer was stopped")
             })?;
-            let n = flush_wal(&committer, self.metrics.as_deref(), &self.db_label).await?;
+            let n = flush_wal(
+                &committer,
+                WalFlushTrigger::Force,
+                self.metrics.as_deref(),
+                &self.db_label,
+            )
+            .await?;
             tracing::info!(db = %self.db_label, flushes = n,
                 "write-ahead log flushed under back-pressure");
             Ok(())
@@ -310,38 +329,22 @@ impl WalFlushHook for WalFlusher {
         let metrics = self.metrics.clone();
         let db_label = self.db_label.clone();
         let background = Arc::clone(&self.background);
+        let permits = Arc::clone(&self.permits);
         rt.spawn(async move {
-            let result: normadb_types::Result<usize> = async {
-                let committer = committer.upgrade().ok_or_else(|| {
-                    NormaError::new(ErrorCode::Unavailable, "the committer was stopped")
-                })?;
-                let mut flushed = 0usize;
-                for _ in 0..MAX_FORCED_FLUSH_ROUNDS {
-                    let (head, _) = committer.store().read_head(None).await?;
-                    let Some(plan) = select_wal_flush_plan(
-                        &head,
-                        WalFlushTrigger::Thresholds {
-                            oldest_committed_at: None,
-                        },
-                        TimestampUs::now(),
-                    ) else {
-                        break;
+            let turn = permits.acquire_owned().await;
+            let result = match committer.upgrade() {
+                Some(committer) => {
+                    let trigger = WalFlushTrigger::Thresholds {
+                        oldest_committed_at: None,
                     };
-                    drop(head);
-                    match Box::pin(execute_wal_flush(&committer, &plan)).await {
-                        Ok(_) => {
-                            if let Some(m) = metrics.as_deref() {
-                                m.record_wal_flush(&db_label, plan.reason.as_str());
-                            }
-                            flushed += 1;
-                        }
-                        Err(e) if e.code() == ErrorCode::Conflict => continue,
-                        Err(e) => return Err(e),
-                    }
+                    flush_wal(&committer, trigger, metrics.as_deref(), &db_label).await
                 }
-                Ok(flushed)
-            }
-            .await;
+                None => Err(NormaError::new(
+                    ErrorCode::Unavailable,
+                    "the committer was stopped",
+                )),
+            };
+            drop(turn);
             match result {
                 Ok(n) => tracing::info!(db = %db_label, flushes = n,
                     "write-ahead log flushed in the background"),
@@ -505,7 +508,11 @@ fn spawn_loop(
                 if !db.is_configured() {
                     continue;
                 }
+                let Ok(turn) = state.maintenance_permits().acquire().await else {
+                    break;
+                };
                 run_task(&state, &db, task, &cfg).await;
+                drop(turn);
             }
         }
         tracing::info!(task = task.as_str(), "background maintenance loop stopped");
@@ -554,25 +561,22 @@ fn enabled_tasks(cfg: &MaintenanceConfig) -> (Vec<MaintenanceTask>, Option<Durat
 }
 
 /// Visits once every dirty database opened from `db_root` that is still
-/// open, running `tasks` on at most `concurrency` databases at a time, and
+/// open, each database's `tasks` taking one of the process's maintenance
+/// permits ([`AppState::maintenance_permits`]), and
 /// waits for every run. Configured databases are left to the periodic
 /// loops. Returns how many databases were visited.
-pub async fn run_dirty_pass(
-    state: &Arc<AppState>,
-    tasks: &[MaintenanceTask],
-    concurrency: usize,
-) -> usize {
+pub async fn run_dirty_pass(state: &Arc<AppState>, tasks: &[MaintenanceTask]) -> usize {
     let names = state.dirty_queue().take();
     if names.is_empty() || tasks.is_empty() {
         return 0;
     }
-    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    let permits = state.maintenance_permits();
     let cfg = Arc::new(state.config.maintenance.clone());
     let tasks: Arc<[MaintenanceTask]> = Arc::from(tasks);
     let mut runs = JoinSet::new();
     let mut visited = 0usize;
     for name in names {
-        let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+        let Ok(permit) = Arc::clone(permits).acquire_owned().await else {
             break;
         };
         let Some(db) = state.peek_database(&name) else {
@@ -628,7 +632,7 @@ pub fn spawn_dirty_worker(
                 _ = stop.wait_for(|s| *s) => break,
                 _ = tick.tick() => {}
             }
-            run_dirty_pass(&state, &tasks, concurrency).await;
+            run_dirty_pass(&state, &tasks).await;
         }
         tracing::info!("dirty-database maintenance worker stopped");
     }))

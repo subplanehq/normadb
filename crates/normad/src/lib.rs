@@ -25,6 +25,7 @@ pub mod config;
 pub mod error;
 pub mod extract;
 pub mod maintenance;
+pub mod malloc;
 pub mod metrics;
 pub mod middleware;
 pub mod routes;
