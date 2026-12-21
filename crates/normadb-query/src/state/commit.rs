@@ -218,7 +218,7 @@ impl LoadedCommit {
         self.segments
             .iter()
             .filter(|s| !s.is_in_memory() || s.is_wal())
-            .map(|s| (s.key(), s.unlayered.as_ref().unwrap_or(s)))
+            .map(|s| (s.key(), s.layering.as_ref().map_or(s, |l| &l.base)))
     }
 
     /// The live write-ahead log entries, as adopted.

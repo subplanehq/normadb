@@ -10,13 +10,17 @@
 //!
 //! `G` is the only gate: later stages read no version outside it.
 
+pub(crate) mod cache;
+
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use normadb_sidecar::bitmaps::{key_facet, key_kind, key_scope, key_variant};
 use normadb_types::{NodeId, NormaError, Result, VersionOrd};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
+use self::cache::{Eligibility, EligibilityCache, ReadKey};
 use crate::state::LoadedSegment;
 use crate::types::QueryFilter;
 use crate::view::{Mode, View};
@@ -32,7 +36,7 @@ const PARALLEL_MIN_VERSIONS_RECONSTRUCTED: u64 = 4_096;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SegmentEligibility {
     pub seg: usize,
-    pub passages: RoaringBitmap,
+    pub passages: Arc<RoaringBitmap>,
 }
 
 /// The result of stage 1.
@@ -322,8 +326,7 @@ pub(crate) fn eligible_set(
     }
 }
 
-/// The eligibility of one segment and its undated count; `None` when
-/// pruned.
+/// The eligibility of one unpruned segment.
 fn segment_eligibility(
     view: &View,
     si: usize,
@@ -331,10 +334,7 @@ fn segment_eligibility(
     filter: &QueryFilter,
     nodes: Option<&BTreeSet<NodeId>>,
     mask: u32,
-) -> Result<Option<(SegmentEligibility, u64, u64)>> {
-    if pruned(view, seg, filter) {
-        return Ok(None);
-    }
+) -> Result<Eligibility> {
     let mut fixed = fixed_set(seg, filter, nodes)?;
     fixed -= &seg.state_bitmaps.void;
     let (g, undated) = if fixed.is_empty() {
@@ -343,11 +343,11 @@ fn segment_eligibility(
         eligible_set(view, si, seg, &fixed, mask)?
     };
     let passages = passages_of(&g, |v| seg.rows.passage_range(VersionOrd::new(v)));
-    Ok(Some((
-        SegmentEligibility { seg: si, passages },
-        g.len(),
+    Ok(Eligibility {
+        passages: Arc::new(passages),
+        versions: g.len(),
         undated,
-    )))
+    })
 }
 
 /// The union of the passage ranges of `versions`, inserted one contiguous
@@ -376,7 +376,9 @@ fn passages_of(
 }
 
 /// Runs stage 1. `nodes` is the resolved node filter (survivors and the
-/// nodes redirected to them), `None` when the filter is empty.
+/// nodes redirected to them), `None` when the filter is empty. The
+/// eligibility of each unpruned segment comes from `cache` when the same
+/// segment was evaluated under the same read before.
 ///
 /// Segments are evaluated in parallel when there are several; the result
 /// keeps manifest segment order.
@@ -384,18 +386,27 @@ pub(crate) fn run(
     view: &View,
     filter: &QueryFilter,
     nodes: Option<&BTreeSet<NodeId>>,
+    cache: &EligibilityCache,
 ) -> Result<Stage1> {
     let mask = exclude_mask(view, filter)?;
+    let read = ReadKey::of(view, filter, nodes, mask);
     let segments = &view.commit.segments;
-    let eval = |(si, seg): (usize, &std::sync::Arc<LoadedSegment>)| {
-        segment_eligibility(view, si, seg, filter, nodes, mask)
+    let eval = |(si, seg): (usize, &Arc<LoadedSegment>)| -> Result<Option<(usize, Eligibility)>> {
+        if pruned(view, seg, filter) {
+            return Ok(None);
+        }
+        cache
+            .get_or_compute(read, seg, || {
+                segment_eligibility(view, si, seg, filter, nodes, mask)
+            })
+            .map(|e| Some((si, e)))
     };
     let versions: u64 = segments.iter().map(|s| s.rows.version_count() as u64).sum();
     let threshold = match view.mode {
         Mode::Index => PARALLEL_MIN_VERSIONS_INDEX,
         Mode::Reconstructed(_) => PARALLEL_MIN_VERSIONS_RECONSTRUCTED,
     };
-    let results: Vec<Result<Option<(SegmentEligibility, u64, u64)>>> =
+    let results: Vec<Result<Option<(usize, Eligibility)>>> =
         if crate::tuning::parallel(segments.len(), versions >= threshold) {
             segments.par_iter().enumerate().map(eval).collect()
         } else {
@@ -405,11 +416,14 @@ pub(crate) fn run(
     for r in results {
         match r? {
             None => out.pruned += 1,
-            Some((e, versions, undated)) => {
-                out.eligible_versions += versions;
-                out.undated_versions += undated;
+            Some((seg, e)) => {
+                out.eligible_versions += e.versions;
+                out.undated_versions += e.undated;
                 out.eligible_passages += e.passages.len();
-                out.segs.push(e);
+                out.segs.push(SegmentEligibility {
+                    seg,
+                    passages: e.passages,
+                });
             }
         }
     }
