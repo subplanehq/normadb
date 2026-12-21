@@ -277,21 +277,76 @@ impl VectorHead {
                 SearchPlan::Empty | SearchPlan::Exact => 0,
             },
         };
-        let hits = &mut res.hits;
+        let mut best = BestScores::new(candidate_count);
         self.for_each_slot(plan, eligible, |slot| {
-            let passage = PassageOrd::new(u32_at(&self.pord, slot));
-            let score = dot_i8_bytes(query_code, code(slot)?);
-            let (version_id, seq) = passage_ids(passage);
-            hits.push(VectorHit {
-                passage,
-                version_id,
-                seq,
-                score,
-            });
+            best.offer(dot_i8_bytes(query_code, code(slot)?), slot);
             Ok(())
         })?;
+        res.hits = best
+            .contenders()
+            .map(|(score, slot)| {
+                let passage = PassageOrd::new(u32_at(&self.pord, slot));
+                let (version_id, seq) = passage_ids(passage);
+                VectorHit {
+                    passage,
+                    version_id,
+                    seq,
+                    score,
+                }
+            })
+            .collect();
         top_k_sorted(&mut res.hits, candidate_count, hit_order);
         Ok(res)
+    }
+}
+
+/// The scored slots that can still be among the best `k` in [`hit_order`]:
+/// every slot scoring at least the `k`-th best score seen so far. Ties at
+/// that score are all kept, since only the ids resolved for them break
+/// the tie, so ids are resolved for the contenders alone.
+struct BestScores {
+    k: usize,
+    kept: Vec<(i32, usize)>,
+    floor: i32,
+    compact_at: usize,
+}
+
+impl BestScores {
+    fn new(k: usize) -> Self {
+        let k = k.max(1);
+        Self {
+            k,
+            kept: Vec::new(),
+            floor: i32::MIN,
+            compact_at: k.saturating_mul(2).max(64),
+        }
+    }
+
+    #[inline]
+    fn offer(&mut self, score: i32, slot: usize) {
+        if score >= self.floor {
+            self.kept.push((score, slot));
+            if self.kept.len() >= self.compact_at {
+                self.compact();
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.kept.len() > self.k {
+            let k = self.k;
+            self.kept
+                .select_nth_unstable_by(k - 1, |a, b| b.0.cmp(&a.0));
+            self.floor = self.kept[k - 1].0;
+            let floor = self.floor;
+            self.kept.retain(|&(score, _)| score >= floor);
+        }
+        self.compact_at = self.compact_at.max(self.kept.len().saturating_mul(2));
+    }
+
+    fn contenders(mut self) -> impl Iterator<Item = (i32, usize)> {
+        self.compact();
+        self.kept.into_iter()
     }
 }
 

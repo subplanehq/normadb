@@ -472,9 +472,8 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
                     .unwrap()
                     .resident_bytes()
         );
-        assert!(lazy
-            .doc_len_pages(&[], &RoaringBitmap::new(), &FetchedRanges::new())
-            .is_empty());
+        let (plan, walks) = lazy.doc_len_pages(&[], &RoaringBitmap::new(), &FetchedRanges::new());
+        assert!(plan.is_empty() && walks.is_empty());
         for (k, t) in terms.iter().enumerate() {
             let Some(info) = whole.lookup_term(t.as_bytes()).unwrap() else {
                 continue;
@@ -494,7 +493,7 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
                 .collect();
             let post = lazy.posting_fetch_range(&info).unwrap().unwrap();
             let post = fetch(&f, vec![post]);
-            let plan = lazy.doc_len_pages(&[info], &eligible, &post);
+            let (plan, walks) = lazy.doc_len_pages(&[info], &eligible, &post);
             let dlen = fetch(&f, lazy.dlen_fetch_ranges(&plan).unwrap());
             let pages = lazy.load_dlen_pages(&plan, &dlen).unwrap();
             let scorer = Bm25TermScorer::new(st, params).unwrap();
@@ -506,6 +505,15 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
             })
             .unwrap();
             assert_eq!(got, want, "{t}");
+            let mut replayed = Vec::new();
+            walks[0]
+                .replay(|p, tf| {
+                    let dl = lazy.doc_len(p, &pages)?.unwrap();
+                    replayed.push((p, scorer.score(tf, dl)?));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(replayed, want, "{t}");
         }
         for p in [0u32, 1, 4095, 4096, 8191, 8192, p_count as u32 - 1] {
             let p = PassageOrd::new(p);

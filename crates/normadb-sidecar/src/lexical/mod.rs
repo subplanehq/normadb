@@ -33,7 +33,7 @@ mod tests;
 
 pub use build::build_lexical;
 pub use cursor::PostingsCursor;
-pub use lazy::{LazyLexicalOpener, LazyLexicalSidecar};
+pub use lazy::{LazyLexicalOpener, LazyLexicalSidecar, WalkedPostings};
 pub use reader::LexicalSidecar;
 pub use types::{
     bm25_idf, bm25_term_score, Bm25Params, Bm25Stats, Bm25TermScorer, TermInfo, BLOCK_HEADER_LEN,

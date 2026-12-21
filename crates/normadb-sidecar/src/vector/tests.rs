@@ -473,6 +473,81 @@ fn top_k_selection_equals_full_sort_and_truncate() {
     }
 }
 
+/// The bounded selection resolves ids only for slots at or above the
+/// running `k`-th best score; on random codes with heavy score ties, flat
+/// and IVF, it returns exactly what scoring every slot, sorting and
+/// truncating returns.
+#[test]
+fn bounded_top_k_equals_scoring_every_slot() {
+    let mut st = 11u64;
+    for (n, dim, spread) in [(2000u32, 2usize, 3u64), (1500, 4, 5), (700, 8, 255)] {
+        let v: Vec<(PassageOrd, Vec<i8>)> = (0..n)
+            .filter(|p| p % 7 != 2)
+            .map(|p| {
+                let c = (0..dim)
+                    .map(|_| {
+                        let x = i64::try_from(lcg(&mut st) % spread).unwrap();
+                        i8::try_from(x - i64::try_from(spread / 2).unwrap()).unwrap()
+                    })
+                    .collect();
+                (PassageOrd::new(p), c)
+            })
+            .collect();
+        let flat = VectorSidecar::open(
+            build_vector(
+                ContainerParams::default(),
+                space(u32::try_from(dim).unwrap()),
+                n,
+                &v,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ivf = VectorSidecar::open(
+            build_vector_with_ivf_threshold(
+                ContainerParams::default(),
+                space(u32::try_from(dim).unwrap()),
+                n,
+                &v,
+                1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let approx = VectorSearchOptions {
+            exact_mode: false,
+            exact_threshold: 0,
+            nprobe: Some(3),
+        };
+        for round in 0..6u32 {
+            let q: Vec<i8> = v[usize::try_from(lcg(&mut st)).unwrap() % v.len()]
+                .1
+                .clone();
+            let g: RoaringBitmap = (0..n)
+                .filter(|p| (p + round).is_multiple_of(round + 1))
+                .collect();
+            for k in [1usize, 2, 3, 7, 31, 64, 65, 200, 5000] {
+                for (s, opts) in [
+                    (&flat, VectorSearchOptions::default()),
+                    (&ivf, VectorSearchOptions::default()),
+                    (&ivf, approx),
+                ] {
+                    let got = s.search(&q, &g, k, opts, ids).unwrap();
+                    let mut every = s.search(&q, &g, usize::MAX, opts, ids).unwrap();
+                    assert!(every.windows(2).all(|w| hit_order(&w[0], &w[1]).is_lt()));
+                    every.truncate(k);
+                    assert_eq!(got, every, "n = {n}, k = {k}, round = {round}");
+                }
+                assert_eq!(
+                    flat.search(&q, &g, k, VectorSearchOptions::default(), ids)
+                        .unwrap(),
+                    brute(&v, &q, &g, k)
+                );
+            }
+        }
+    }
+}
+
 fn assert_same_file(got: &StreamedFile, want: &[u8]) {
     assert_eq!(got.size(), want.len() as u64);
     assert_eq!(got.sha256(), sha256(want));

@@ -87,6 +87,11 @@ impl Reply {
         })
     }
 
+    /// A canonical object as a `200 OK` body.
+    fn canonical(body: &jcs::CanonicalObject, tx: Option<u64>) -> Self {
+        Self::raw_json(Bytes::from(body.to_jcs_bytes()), tx)
+    }
+
     fn raw_json(body: Bytes, tx: Option<u64>) -> Self {
         Self {
             status: StatusCode::OK,

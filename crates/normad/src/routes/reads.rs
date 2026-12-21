@@ -93,15 +93,13 @@ pub(super) async fn query(
     ctx.db.record_query("query", started);
     let tx = resp.pack.context.tx;
     ctx.db.observe_tx(tx);
-    let mut v = serde_json::to_value(&resp.pack)
-        .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
-    if let (Some(ex), Value::Object(o)) = (&resp.explain, &mut v) {
-        o.insert(
-            "explain".to_owned(),
-            serde_json::to_value(ex).unwrap_or(Value::Null),
-        );
+    let mut body = resp.canonical;
+    if let Some(ex) = &resp.explain {
+        let ex = serde_json::to_value(ex)
+            .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
+        body.insert("explain", &ex)?;
     }
-    Reply::jcs(StatusCode::OK, &v, Some(tx.get()))
+    Ok(Reply::canonical(&body, Some(tx.get())))
 }
 
 pub(super) async fn replay(
@@ -142,12 +140,11 @@ pub(super) async fn replay(
         .map_err(|e| ctx.err(e))?;
     ctx.db.record_query("replay", started);
     let tx = resp.pack.context.tx;
-    let mut v = serde_json::to_value(&resp.pack)
-        .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
-    if let (Some(m), Value::Object(o)) = (resp.matches, &mut v) {
-        o.insert("match".to_owned(), Value::Bool(m));
+    let mut body = resp.canonical;
+    if let Some(m) = resp.matches {
+        body.insert("match", &Value::Bool(m))?;
     }
-    Reply::jcs(StatusCode::OK, &v, Some(tx.get()))
+    Ok(Reply::canonical(&body, Some(tx.get())))
 }
 
 pub(super) async fn lookup(

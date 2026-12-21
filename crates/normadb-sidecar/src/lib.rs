@@ -77,6 +77,7 @@ pub use lazy::{coalesce_ranges, paged_sections, remote_sections, FetchedRanges, 
 pub use lexical::{
     bm25_idf, bm25_term_score, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer,
     LazyLexicalOpener, LazyLexicalSidecar, LexicalSidecar, PostingsCursor, TermInfo,
+    WalkedPostings,
 };
 pub use paged::{open_resident, PagePlan, PageSet, PagedOpen, U32_PAGE_ENTRIES, U64_PAGE_ENTRIES};
 pub use patch::{build_patch, PatchOverride, PatchReader, PatchSidecar, VersionStateOverride};

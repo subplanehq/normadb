@@ -23,7 +23,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use serde::Serialize;
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::error::{NormaError, Result};
 use crate::id::Sha256;
@@ -128,7 +128,83 @@ pub fn prefixed_jcs_sha256(prefix: &[u8], value: &Value) -> Result<Sha256> {
 ///
 /// As [`to_jcs_bytes`].
 pub fn jcs_sha256<T: Serialize + ?Sized>(value: &T) -> Result<Sha256> {
-    Ok(Sha256::digest(&to_jcs_bytes(value)?))
+    prefixed_jcs_sha256(b"", &to_json_value(value)?)
+}
+
+/// A JSON object held as its RFC 8785 members, each serialised once, so a
+/// member can be added without serialising the others again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CanonicalObject {
+    members: Vec<(String, String)>,
+}
+
+impl CanonicalObject {
+    /// The canonical members of `map`.
+    ///
+    /// # Errors
+    ///
+    /// As [`to_jcs_string`].
+    pub fn new(map: &Map<String, Value>) -> Result<Self> {
+        let mut members = Vec::with_capacity(map.len());
+        for (key, value) in map {
+            members.push((key.clone(), member_text(key, value)?));
+        }
+        members.sort_unstable_by(|a, b| cmp_utf16(&a.0, &b.0));
+        Ok(Self { members })
+    }
+
+    /// Sets member `key` to `value`.
+    ///
+    /// # Errors
+    ///
+    /// As [`to_jcs_string`].
+    pub fn insert(&mut self, key: &str, value: &Value) -> Result<()> {
+        let text = member_text(key, value)?;
+        match self.members.binary_search_by(|(k, _)| cmp_utf16(k, key)) {
+            Ok(i) => self.members[i].1 = text,
+            Err(i) => self.members.insert(i, (key.to_owned(), text)),
+        }
+        Ok(())
+    }
+
+    /// The object in canonical form.
+    #[must_use]
+    pub fn to_jcs_bytes(&self) -> Vec<u8> {
+        let len = self.members.iter().map(|(_, t)| t.len() + 1).sum::<usize>() + 2;
+        let mut out = Vec::with_capacity(len);
+        out.push(b'{');
+        for (i, (_, text)) in self.members.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(text.as_bytes());
+        }
+        out.push(b'}');
+        out
+    }
+
+    /// The SHA-256 of [`Self::to_jcs_bytes`].
+    #[must_use]
+    pub fn sha256(&self) -> Sha256 {
+        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut hasher, b"{");
+        for (i, (_, text)) in self.members.iter().enumerate() {
+            if i > 0 {
+                sha2::Digest::update(&mut hasher, b",");
+            }
+            sha2::Digest::update(&mut hasher, text.as_bytes());
+        }
+        sha2::Digest::update(&mut hasher, b"}");
+        Sha256(sha2::Digest::finalize(hasher).into())
+    }
+}
+
+fn member_text(key: &str, value: &Value) -> Result<String> {
+    let mut text = String::new();
+    write_string(&mut text, key);
+    text.push(':');
+    write_value(&mut text, value)?;
+    Ok(text)
 }
 
 /// Compares two strings by UTF-16 code units (RFC 8785 §3.2.3).
@@ -277,11 +353,12 @@ fn write_f64_to<S: Sink>(out: &mut S, f: f64) -> Result<()> {
     if f < 0.0 {
         out.put_char('-');
     }
-    let (digits, exp) = shortest_digits(f.abs());
+    let decimal = Decimal::shortest(f.abs());
+    let digits = decimal.digits();
     let digit_count = i64::try_from(digits.len()).unwrap_or(i64::MAX);
-    let decimal_point_pos = exp + 1;
+    let decimal_point_pos = decimal.point;
     if digit_count <= decimal_point_pos && decimal_point_pos <= 21 {
-        out.put(&digits);
+        out.put(digits);
         put_zeros(out, decimal_point_pos - digit_count);
     } else if 0 < decimal_point_pos && decimal_point_pos <= 21 {
         let split = usize::try_from(decimal_point_pos).unwrap_or(0);
@@ -291,7 +368,7 @@ fn write_f64_to<S: Sink>(out: &mut S, f: f64) -> Result<()> {
     } else if -6 < decimal_point_pos && decimal_point_pos <= 0 {
         out.put("0.");
         put_zeros(out, -decimal_point_pos);
-        out.put(&digits);
+        out.put(digits);
     } else {
         let e = decimal_point_pos - 1;
         out.put(&digits[..1]);
@@ -312,78 +389,55 @@ fn put_zeros<S: Sink>(out: &mut S, n: i64) {
     }
 }
 
-/// Splits Rust's `{:e}` output `d[.ddd]e<exp>` into its digits and exponent.
-fn split_sci(sci: &str) -> (String, i64) {
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((sci, "0"));
-    let digits = mantissa.chars().filter(char::is_ascii_digit).collect();
-    (digits, exp.parse().unwrap_or(0))
+/// The shortest decimal `0.d₁d₂…dₖ × 10^point` that round-trips to a
+/// finite positive double, chosen as ECMA-262 §7.1.12.1 requires: closest
+/// to the value, and on an exact tie the even digit string. Ryū makes the
+/// same choice, so its digits are only reshaped here, on the stack.
+struct Decimal {
+    digits: [u8; 24],
+    len: usize,
+    point: i64,
 }
 
-/// The shortest decimal digits `s` and exponent `e` with
-/// `s[0].s[1..] × 10^e` round-tripping to `a` (finite, positive), chosen as
-/// ECMA-262 requires: closest to `a`, and on an exact tie the even one.
-///
-/// Rust's `{:e}` yields the shortest round-tripping digits closest to `a` but
-/// resolves an exact tie upward, so ties are detected from the exact decimal
-/// expansion of `a` (at most 767 significant digits) and re-resolved.
-fn shortest_digits(a: f64) -> (String, i64) {
-    let (digits, exp) = split_sci(&format!("{a:e}"));
-    if !may_be_tie(a, digits.len(), exp) {
-        return (digits, exp);
-    }
-    let (exact, exact_exp) = split_sci(&format!("{a:.800e}"));
-    let exact = exact.trim_end_matches('0');
-    let k = digits.len();
-    if exact_exp != exp || exact.len() != k + 1 || !exact.ends_with('5') {
-        return (digits, exp);
-    }
-    let low = &exact[..k];
-    let mut high = low.as_bytes().to_vec();
-    let mut i = k;
-    while i > 0 {
-        i -= 1;
-        if high[i] == b'9' {
-            high[i] = b'0';
-        } else {
-            high[i] += 1;
-            break;
+impl Decimal {
+    fn shortest(a: f64) -> Self {
+        let mut buffer = ryu::Buffer::new();
+        let text = buffer.format_finite(a);
+        let (mantissa, exp) = match text.split_once('e') {
+            Some((m, e)) => (m, e.parse::<i64>().unwrap_or(0)),
+            None => (text, 0),
+        };
+        let mut d = Self {
+            digits: [0; 24],
+            len: 0,
+            point: exp,
+        };
+        let mut fraction = false;
+        for b in mantissa.bytes() {
+            if b == b'.' {
+                fraction = true;
+                continue;
+            }
+            if !fraction {
+                d.point += 1;
+            }
+            if d.len == 0 && b == b'0' {
+                d.point -= 1;
+            } else if let Some(slot) = d.digits.get_mut(d.len) {
+                *slot = b;
+                d.len += 1;
+            }
         }
+        while d.len > 1 && d.digits[d.len - 1] == b'0' {
+            d.len -= 1;
+        }
+        d
     }
-    let carried_into_new_digit = high.first() == Some(&b'0');
-    if carried_into_new_digit {
-        return (digits, exp);
-    }
-    let high = String::from_utf8(high).unwrap_or_default();
-    let even = if low.as_bytes()[k - 1] % 2 == 0 {
-        low.to_owned()
-    } else {
-        high
-    };
-    if even == digits {
-        return (digits, exp);
-    }
-    let k_exp = i64::try_from(k).unwrap_or(0) - 1;
-    let candidate = format!("{even}e{}", exp - k_exp);
-    if candidate.parse::<f64>() == Ok(a) {
-        (even, exp)
-    } else {
-        (digits, exp)
-    }
-}
 
-/// A cheap necessary condition for the exact tie test of [`shortest_digits`].
-///
-/// A tie needs the exact expansion of `a` to have exactly `k + 1 ≤ 18`
-/// significant digits (shortest digits of a double number at most 17). Any
-/// value with at most 20 significant digits prints exactly, with no
-/// rounding, at 20 significant digits (`{:.19e}`), so a true tie always
-/// passes this filter. A rounded non-tie may pass too; the caller then runs
-/// the exact (800-digit) test, so the result never changes, only the cost
-/// for the common case.
-fn may_be_tie(a: f64, k: usize, exp: i64) -> bool {
-    let (approx, approx_exp) = split_sci(&format!("{a:.19e}"));
-    let approx = approx.trim_end_matches('0');
-    approx_exp == exp && approx.len() == k + 1 && approx.ends_with('5')
+    #[inline]
+    fn digits(&self) -> &str {
+        std::str::from_utf8(&self.digits[..self.len]).unwrap_or_default()
+    }
 }
 
 /// A serializer that produces nothing and fails on a non-finite float.
@@ -627,354 +681,4 @@ mod finite {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn num(bits: u64) -> String {
-        let mut s = String::new();
-        write_f64(&mut s, f64::from_bits(bits)).unwrap();
-        s
-    }
-
-    /// RFC 8785 Appendix B.
-    #[test]
-    fn rfc8785_number_vectors() {
-        let vectors: &[(u64, &str)] = &[
-            (0x0000000000000000, "0"),
-            (0x8000000000000000, "0"),
-            (0x0000000000000001, "5e-324"),
-            (0x8000000000000001, "-5e-324"),
-            (0x7fefffffffffffff, "1.7976931348623157e+308"),
-            (0xffefffffffffffff, "-1.7976931348623157e+308"),
-            (0x4340000000000000, "9007199254740992"),
-            (0xc340000000000000, "-9007199254740992"),
-            (0x4430000000000000, "295147905179352830000"),
-            (0x44b52d02c7e14af5, "9.999999999999997e+22"),
-            (0x44b52d02c7e14af6, "1e+23"),
-            (0x44b52d02c7e14af7, "1.0000000000000001e+23"),
-            (0x444b1ae4d6e2ef4e, "999999999999999700000"),
-            (0x444b1ae4d6e2ef4f, "999999999999999900000"),
-            (0x444b1ae4d6e2ef50, "1e+21"),
-            (0x3eb0c6f7a0b5ed8c, "9.999999999999997e-7"),
-            (0x3eb0c6f7a0b5ed8d, "0.000001"),
-            (0x41b3de4355555553, "333333333.3333332"),
-            (0x41b3de4355555554, "333333333.33333325"),
-            (0x41b3de4355555555, "333333333.3333333"),
-            (0x41b3de4355555556, "333333333.3333334"),
-            (0x41b3de4355555557, "333333333.33333343"),
-            (0xbecbf647612f3696, "-0.0000033333333333333333"),
-            (0x43143ff3c1cb0959, "1424953923781206.2"),
-        ];
-        for &(bits, expected) in vectors {
-            assert_eq!(num(bits), expected, "{bits:#018x}");
-        }
-        for bits in [
-            0x7fffffffffffffff_u64,
-            0x7ff0000000000000,
-            0xfff0000000000000,
-        ] {
-            assert!(write_f64(&mut String::new(), f64::from_bits(bits)).is_err());
-        }
-    }
-
-    #[test]
-    fn more_numbers() {
-        assert_eq!(num(1.0f64.to_bits()), "1");
-        assert_eq!(num(1.5f64.to_bits()), "1.5");
-        assert_eq!(num(0.1f64.to_bits()), "0.1");
-        assert_eq!(num(1e21f64.to_bits()), "1e+21");
-        assert_eq!(num(1e-7f64.to_bits()), "1e-7");
-        assert_eq!(num(123e-20f64.to_bits()), "1.23e-18");
-        assert_eq!(
-            to_jcs_string(&json!([-0.0, 4.50, 2e-3, 1e30, 56])).unwrap(),
-            "[0,4.5,0.002,1e+30,56]"
-        );
-        assert_eq!(
-            to_jcs_string(&json!(9007199254740992u64)).unwrap(),
-            "9007199254740992"
-        );
-        assert_eq!(
-            to_jcs_string(&json!(-9007199254740992i64)).unwrap(),
-            "-9007199254740992"
-        );
-        assert_eq!(
-            to_jcs_string(&json!(9007199254740993u64)).unwrap(),
-            "9007199254740993"
-        );
-        assert_eq!(
-            to_jcs_string(&json!(i64::MIN)).unwrap(),
-            "-9223372036854775808"
-        );
-    }
-
-    #[test]
-    fn non_finite_rejected_through_serialize() {
-        assert!(to_jcs_bytes(&f64::NAN).is_err());
-        assert!(to_jcs_bytes(&vec![1.0f32, f32::INFINITY]).is_err());
-        #[derive(Serialize)]
-        struct S {
-            x: Option<f64>,
-        }
-        assert!(to_jcs_bytes(&S {
-            x: Some(f64::NEG_INFINITY)
-        })
-        .is_err());
-        assert_eq!(to_jcs_bytes(&S { x: Some(2.0) }).unwrap(), br#"{"x":2}"#);
-    }
-
-    /// RFC 8785 §3.2.3 sorting example.
-    #[test]
-    fn utf16_key_order() {
-        let v = json!({
-            "\u{20ac}": "Euro Sign",
-            "\r": "Carriage Return",
-            "\u{fb33}": "Hebrew Letter Dalet With Dagesh",
-            "1": "One",
-            "\u{1f600}": "Emoji: Grinning Face",
-            "\u{80}": "Control",
-            "\u{f6}": "Latin Small Letter O With Diaeresis"
-        });
-        let s = to_jcs_string(&v).unwrap();
-        let expected = "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u{80}\":\"Control\",\
-                        \"\u{f6}\":\"Latin Small Letter O With Diaeresis\",\
-                        \"\u{20ac}\":\"Euro Sign\",\"\u{1f600}\":\"Emoji: Grinning Face\",\
-                        \"\u{fb33}\":\"Hebrew Letter Dalet With Dagesh\"}";
-        assert_eq!(s, expected);
-        assert_eq!(cmp_utf16("\u{1f600}", "\u{fb33}"), Ordering::Less);
-        assert!("\u{1f600}".as_bytes() > "\u{fb33}".as_bytes());
-        assert_eq!(cmp_utf16("a", "ab"), Ordering::Less);
-    }
-
-    /// RFC 8785 §3.2.2 / Appendix example "structures".
-    #[test]
-    fn rfc8785_main_example() {
-        let v: Value = serde_json::from_str(
-            r#"{
-              "numbers": [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001],
-              "string": "\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/",
-              "literals": [null, true, false]
-            }"#,
-        )
-        .unwrap();
-        let expected = "{\"literals\":[null,true,false],\
-            \"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27],\
-            \"string\":\"\u{20ac}$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}";
-        assert_eq!(to_jcs_string(&v).unwrap(), expected);
-    }
-
-    #[test]
-    fn string_escapes() {
-        let v = json!("\u{0}\u{1f}\u{7f}\u{8}\u{c}\t\n\r\"\\/\u{2028}é");
-        assert_eq!(
-            to_jcs_string(&v).unwrap(),
-            "\"\\u0000\\u001f\u{7f}\\b\\f\\t\\n\\r\\\"\\\\/\u{2028}é\""
-        );
-    }
-
-    /// A tiny deterministic generator, so the equivalence tests below need no
-    /// extra dependency and are reproducible.
-    fn xorshift(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
-
-    /// The original definitions, kept as references for the optimized ones.
-    mod reference {
-        use super::super::split_sci;
-        use std::cmp::Ordering;
-        use std::fmt::Write as _;
-
-        pub(super) fn cmp_utf16(a: &str, b: &str) -> Ordering {
-            a.encode_utf16().cmp(b.encode_utf16())
-        }
-
-        pub(super) fn write_string(out: &mut String, s: &str) {
-            out.push('"');
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\u{08}' => out.push_str("\\b"),
-                    '\u{0C}' => out.push_str("\\f"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if u32::from(c) < 0x20 => {
-                        let _ = write!(out, "\\u{:04x}", u32::from(c));
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
-        }
-
-        /// `shortest_digits` without the `may_be_tie` pre-filter.
-        pub(super) fn shortest_digits(a: f64) -> (String, i64) {
-            let (digits, exp) = split_sci(&format!("{a:e}"));
-            let (exact, exact_exp) = split_sci(&format!("{a:.800e}"));
-            let exact = exact.trim_end_matches('0');
-            let k = digits.len();
-            if exact_exp != exp || exact.len() != k + 1 || !exact.ends_with('5') {
-                return (digits, exp);
-            }
-            let low = &exact[..k];
-            let mut high = low.as_bytes().to_vec();
-            let mut i = k;
-            while i > 0 {
-                i -= 1;
-                if high[i] == b'9' {
-                    high[i] = b'0';
-                } else {
-                    high[i] += 1;
-                    break;
-                }
-            }
-            if high.first() == Some(&b'0') {
-                return (digits, exp);
-            }
-            let high = String::from_utf8(high).unwrap();
-            let even = if low.as_bytes()[k - 1] % 2 == 0 {
-                low.to_owned()
-            } else {
-                high
-            };
-            if even == digits {
-                return (digits, exp);
-            }
-            let k_exp = i64::try_from(k).unwrap() - 1;
-            let candidate = format!("{even}e{}", exp - k_exp);
-            if candidate.parse::<f64>() == Ok(a) {
-                (even, exp)
-            } else {
-                (digits, exp)
-            }
-        }
-    }
-
-    #[test]
-    fn cmp_utf16_matches_reference() {
-        let alphabet = [
-            "",
-            "a",
-            "b",
-            "z",
-            "\u{7f}",
-            "é",
-            "\u{7ff}",
-            "\u{800}",
-            "\u{d7ff}",
-            "\u{e000}",
-            "\u{ffff}",
-            "\u{10000}",
-            "\u{1f600}",
-            "\u{10ffff}",
-            "ab",
-            "a\u{e000}",
-            "a\u{10000}",
-        ];
-        for x in alphabet {
-            for y in alphabet {
-                for z in ["", "a", "\u{fffd}", "\u{1f600}"] {
-                    let (a, b) = (format!("{x}{z}"), format!("{y}{z}"));
-                    assert_eq!(
-                        cmp_utf16(&a, &b),
-                        reference::cmp_utf16(&a, &b),
-                        "{a:?} {b:?}"
-                    );
-                    let (a, b) = (format!("{z}{x}"), format!("{z}{y}"));
-                    assert_eq!(
-                        cmp_utf16(&a, &b),
-                        reference::cmp_utf16(&a, &b),
-                        "{a:?} {b:?}"
-                    );
-                }
-            }
-        }
-        assert_eq!(cmp_utf16("\u{10000}", "\u{e000}"), Ordering::Less);
-    }
-
-    #[test]
-    fn write_string_matches_reference() {
-        let mut state = 0x9e37_79b9_7f4a_7c15;
-        let pieces = [
-            'a',
-            '"',
-            '\\',
-            '\u{0}',
-            '\u{8}',
-            '\u{c}',
-            '\n',
-            '\r',
-            '\t',
-            '\u{1f}',
-            '\u{7f}',
-            'é',
-            '\u{2028}',
-            '\u{1f600}',
-            '/',
-        ];
-        for len in 0..40 {
-            let s: String = (0..len)
-                .map(|_| pieces[usize::try_from(xorshift(&mut state) % 15).unwrap()])
-                .collect();
-            let (mut fast, mut slow) = (String::new(), String::new());
-            write_string(&mut fast, &s);
-            reference::write_string(&mut slow, &s);
-            assert_eq!(fast, slow, "{s:?}");
-        }
-    }
-
-    #[test]
-    fn shortest_digits_matches_reference() {
-        let mut state = 0x2545_f491_4f6c_dd1d;
-        let mut filter_hits = 0u32;
-        let mut check = |a: f64| {
-            if a.is_finite() && a > 0.0 {
-                assert_eq!(shortest_digits(a), reference::shortest_digits(a), "{a:e}");
-                let (digits, exp) = split_sci(&format!("{a:e}"));
-                filter_hits += u32::from(may_be_tie(a, digits.len(), exp));
-            }
-        };
-        for _ in 0..4000 {
-            check(f64::from_bits(xorshift(&mut state)));
-        }
-        for n in 1..2000u32 {
-            check(f64::from(n) / 1000.0);
-            check(f64::from(n) * 0.5f64.powi(i32::try_from(n % 60).unwrap()));
-            check(f64::from(n) * 2f64.powi(i32::try_from(n % 80).unwrap() + 40));
-        }
-        for bits in [1u64, 2, 3, 0x0010_0000_0000_0000, 0x7fef_ffff_ffff_ffff] {
-            check(f64::from_bits(bits));
-        }
-        assert!(filter_hits > 0);
-    }
-
-    #[test]
-    fn nested_and_hash() {
-        let v = json!({"b": [1, {"z": null, "a": true}], "a": {}, "c": []});
-        assert_eq!(
-            to_jcs_string(&v).unwrap(),
-            r#"{"a":{},"b":[1,{"a":true,"z":null}],"c":[]}"#
-        );
-        let h1 = jcs_sha256(&v).unwrap();
-        let reordered: Value =
-            serde_json::from_str(r#"{ "c": [], "a": {}, "b": [1, {"a": true, "z": null}] }"#)
-                .unwrap();
-        assert_eq!(jcs_sha256(&reordered).unwrap(), h1);
-        assert_eq!(
-            h1,
-            Sha256::digest(br#"{"a":{},"b":[1,{"a":true,"z":null}],"c":[]}"#)
-        );
-        assert_eq!(prefixed_jcs_sha256(b"", &v).unwrap(), h1);
-        let odd = json!({"s": "tab\t\u{1}\"é", "n": [-0.0, 1e21, 1.5e-7, 123_456_789_012_u64, -3]});
-        let mut prefixed = b"tag\n".to_vec();
-        prefixed.extend_from_slice(to_jcs_string(&odd).unwrap().as_bytes());
-        assert_eq!(
-            prefixed_jcs_sha256(b"tag\n", &odd).unwrap(),
-            Sha256::digest(&prefixed)
-        );
-    }
-}
+mod tests;
