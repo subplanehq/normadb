@@ -376,13 +376,9 @@ async fn failed_multipart_uploads_are_aborted() {
     assert_eq!(orphans[0].record.path, SEGMENT_FILE);
     assert_eq!(orphans[0].record.format, MULTIPART_RECORD_FORMAT);
     assert!(orphans[0].record_key.starts_with("multipart/"));
-    assert_eq!(
-        c.abort_multipart_upload(&orphans[0])
-            .await
-            .unwrap_err()
-            .code(),
-        ErrorCode::Unavailable
-    );
+    let e = c.abort_multipart_upload(&orphans[0]).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable);
+    assert_eq!(e.rule(), None, "a failed abort is transient: {e:?}");
     assert_eq!(c.list_multipart_uploads().await.unwrap(), orphans);
 
     flip(&flaky.fail_complete, false);
@@ -416,13 +412,8 @@ async fn a_plain_backend_cannot_abort_journaled_uploads() {
     let plain = ObjectStoreClient::new(store, "db".into());
     let orphans = plain.list_multipart_uploads().await.unwrap();
     assert_eq!(orphans.len(), 1);
-    assert_eq!(
-        plain
-            .abort_multipart_upload(&orphans[0])
-            .await
-            .unwrap_err()
-            .code(),
-        ErrorCode::Unavailable
-    );
+    let e = plain.abort_multipart_upload(&orphans[0]).await.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unavailable);
+    assert_eq!(e.rule(), Some(UNSUPPORTED_STORE_RULE));
     assert_eq!(plain.list_multipart_uploads().await.unwrap(), orphans);
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use normadb_types::{DbId, ErrorCode, NormaError, Result, Sha256, TimestampUs};
+use normadb_types::{DbId, NormaError, Result, Sha256, TimestampUs};
 use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
@@ -20,7 +20,7 @@ use crate::multipart::MultipartConfig;
 
 use super::config::parse_prefix;
 use super::permit::{bounded, WritePermit};
-use super::retry::map_err;
+use super::retry::{map_err, unsupported};
 use super::verify::{task_err, verify_bytes};
 
 /// Metadata of one stored object, with its key relative to the database root.
@@ -437,7 +437,8 @@ impl ObjectStoreClient {
     ///
     /// # Errors
     ///
-    /// `unavailable` when the backend lacks create-if-absent or fails, and
+    /// `unavailable` when the backend fails, or lacks create-if-absent (rule
+    /// [`UNSUPPORTED_STORE_RULE`](crate::UNSUPPORTED_STORE_RULE)), and
     /// `invalid_request` for a bad key.
     /// On a fenced client, also `not_found` (rule `write_permit`) once the
     /// permit is revoked, and `unavailable` when it cannot be renewed or the
@@ -489,14 +490,11 @@ impl ObjectStoreClient {
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => Ok(false),
             Err(e @ object_store::Error::NotImplemented { .. })
-            | Err(e @ object_store::Error::NotSupported { .. }) => Err(NormaError::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "{}: object store does not support create-if-absent, which NormaDB \
-                     requires (spec 02 §2): {e}",
-                    self.description
-                ),
-            )),
+            | Err(e @ object_store::Error::NotSupported { .. }) => Err(unsupported(format!(
+                "{}: object store does not support create-if-absent, which NormaDB requires \
+                 (spec 02 §2): {e}",
+                self.description
+            ))),
             Err(e) => Err(map_err(e, rel_path)),
         }
     }

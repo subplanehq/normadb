@@ -47,7 +47,9 @@ pub use gc::{
     remove_stale_staged_files, run_erasure_pipeline, ErasureGcReport, GcPlanReport, GcSweepReport,
     Liveness, MultipartGcReport, StagedGcReport, STAGED_MIN_AGE_SECS,
 };
-pub use leases::{list_active_leases, store_now, LeaseGuard, LeaseManager, CLOCK_LEASE};
+pub use leases::{
+    list_active_leases, store_now, LeaseGuard, LeaseManager, CLOCK_LEASE, STALE_LEASE_RULE,
+};
 pub use pack_migration::{apply_pack_change, rebuild_stale_sidecars, stale_sidecar_segments};
 pub use pins::{create_pin, delete_pin, get_pin, list_active_pins, list_pins};
 pub use scrub::{scrub_erasure_traces, ScrubReport};

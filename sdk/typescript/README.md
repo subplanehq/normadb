@@ -249,7 +249,9 @@ server's `Retry-After` in seconds (capped at 30 s).
 
 - A 503 is retried only when it carries `Retry-After`, the server's sign
   that it clears with time (write-ahead-log backpressure, a committer
-  starting); a 503 without it (no commit yet, no query role) fails at once.
+  starting); a 503 without it (no commit yet, no query role, a stale lease)
+  fails at once, as do the 500 and 501 of a server defect or an unsupported
+  store.
   `err.retry_after` holds the header's seconds (capped at 30), or `null`.
 - Safe requests retry on transport errors, timeouts, 429, 502, such a 503
   and 504. Safe requests are GETs, read POSTs, and any request carrying an

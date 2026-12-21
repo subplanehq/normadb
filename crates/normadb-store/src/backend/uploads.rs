@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt;
 use normadb_canonical::ByteRangeReader;
-use normadb_types::{ErrorCode, NormaError, Result, Sha256};
+use normadb_types::{NormaError, Result, Sha256};
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{MultipartUpload, PutMultipartOptions, PutPayload, UploadPart};
@@ -22,7 +22,7 @@ use crate::records::{
 };
 
 use super::client::ObjectStoreClient;
-use super::retry::map_err;
+use super::retry::{map_err, unsupported};
 use super::verify::{task_err, verify_bytes, verify_file};
 
 impl ObjectStoreClient {
@@ -376,19 +376,17 @@ impl ObjectStoreClient {
     ///
     /// # Errors
     ///
-    /// `unavailable` when this client has no low-level multipart API or the
-    /// backend fails, `invalid_request` for a bad key in the record.
+    /// `unavailable` when the backend fails or this client has no low-level
+    /// multipart API (rule
+    /// [`UNSUPPORTED_STORE_RULE`](crate::UNSUPPORTED_STORE_RULE)), `invalid_request` for a bad key in the record.
     /// On a fenced client, also the permit's refusal, as for
     /// [`ObjectStoreClient::put_if_absent`].
     pub async fn abort_multipart_upload(&self, upload: &PendingMultipartUpload) -> Result<()> {
         let Some(mp) = &self.multipart else {
-            return Err(NormaError::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "{}: cannot abort multipart upload of {} without the store's multipart API",
-                    self.description, upload.record.path
-                ),
-            ));
+            return Err(unsupported(format!(
+                "{}: cannot abort multipart upload of {} without the store's multipart API",
+                self.description, upload.record.path
+            )));
         };
         let location = self.full_path(&upload.record.path)?;
         let abort = mp.abort_multipart(&location, &upload.record.upload_id);

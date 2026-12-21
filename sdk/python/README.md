@@ -252,7 +252,9 @@ and an `include_attrs` list over 100 keys (`include_attrs`).
 backoff from 0.5 s, doubling up to 8 s, or the integer `Retry-After` (at most
 30 s). A 503 is retried only when it carries `Retry-After`, the server's sign
 that it clears with time (write-ahead-log backpressure, a committer
-starting); a 503 without it (no commit yet, no query role) fails at once.
+starting); a 503 without it (no commit yet, no query role, a stale lease)
+fails at once, as do the 500 and 501 of a server defect or an unsupported
+store.
 Reads and writes carrying an `Idempotency-Key` are retried on transport
 errors, timeouts, 429, 502, such a 503 and 504. Other writes are retried only
 on 429 and on such a 503 with rule `wal_backpressure`, which the server

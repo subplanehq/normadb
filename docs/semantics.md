@@ -260,9 +260,18 @@ starting or restarting, `missing_object` while a reader catches up with
 garbage collection, `stale_sidecar` while maintenance rebuilds an index).
 A 503 that cannot clear by itself carries no `Retry-After`: `no_commit`
 (the database's manifest log holds no commit; only creating the database
-or repairing its storage fixes it) and `query_role` (the process does not
-serve reads; another node must). Clients retry a 503 only when it carries
-`Retry-After`, with backoff, and never retry other 4xx or 500 responses.
+or repairing its storage fixes it), `query_role` (the process does not
+serve reads; another node must) and `stale_lease` (the node's maintenance
+lease went unrenewed, so it stops serving commits older than the head it
+last verified; read at the head or from another node). An `unavailable`
+refusal that is a missing capability or a defect of the server is not a
+503 at all and carries no `Retry-After`: 501 with rule `unsupported_store`
+(the object store lacks create-if-absent, or the client lacks the
+multipart API to abort an upload; only another store configuration fixes
+it) and 500 with rule `blocking_runtime` (object-store I/O was blocked on
+from a runtime that cannot block). Clients retry a 503 only when it carries
+`Retry-After`, with backoff, and never retry other 4xx, 500 or 501
+responses.
 
 - **Pre-work refusal.** `wal_backpressure` is the only 503 that guarantees
   nothing was written. The committer refuses it at the start of a commit
