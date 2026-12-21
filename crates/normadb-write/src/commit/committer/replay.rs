@@ -56,10 +56,12 @@ impl Committer {
 
     /// Indexes the manifest log up to `head_tx`: from the checkpoint on the
     /// first call when it verifies, then from where the last call stopped.
+    /// `scanned` and `loaded` move only past what was read, so a call that
+    /// fails or is dropped leaves no commit out. Manifests are read from
+    /// their roots alone, which outlive their segment lists.
     pub(super) async fn catch_up_batches(&self, h: &mut BatchHistory, head_tx: Tx) -> Result<()> {
         let store = &*self.store;
         if !h.loaded {
-            h.loaded = true;
             if let Some((scanned, shards, batches)) = self.load_batch_shards(head_tx).await? {
                 h.scanned = scanned;
                 h.saved = scanned;
@@ -70,29 +72,33 @@ impl Committer {
                 h.batches = cp.batches;
                 h.dirty = h.batches.keys().map(|b| layout::batch_shard(b)).collect();
             }
+            h.loaded = true;
         }
         while h.scanned < head_tx.get() {
-            let t = h.scanned + 1;
-            h.scanned = t;
-            let tx = Tx::try_new(t)?;
+            let tx = Tx::try_new(h.scanned + 1)?;
             h.reads += 1;
-            let m = match store.read_manifest_arc(tx).await {
-                Ok((m, _)) => m,
-                Err(e) if is_missing_object(&e) => continue,
-                Err(e) => return Err(e),
-            };
-            if !matches!(
-                m.kind,
-                CommitKind::Ingest | CommitKind::State | CommitKind::Erase | CommitKind::Rollback
-            ) {
-                continue;
-            }
-            for b in &m.batches {
-                if !h.batches.contains_key(b.as_str()) {
-                    h.batches.insert(b.as_str().to_owned(), tx);
-                    h.dirty.insert(layout::batch_shard(b.as_str()));
+            match store.read_manifest_header(tx).await {
+                Ok((m, _))
+                    if matches!(
+                        m.kind,
+                        CommitKind::Ingest
+                            | CommitKind::State
+                            | CommitKind::Erase
+                            | CommitKind::Rollback
+                    ) =>
+                {
+                    for b in &m.batches {
+                        if !h.batches.contains_key(b.as_str()) {
+                            h.batches.insert(b.as_str().to_owned(), tx);
+                            h.dirty.insert(layout::batch_shard(b.as_str()));
+                        }
+                    }
                 }
+                Ok(_) => {}
+                Err(e) if is_missing_object(&e) => {}
+                Err(e) => return Err(e),
             }
+            h.scanned = tx.get();
         }
         tracing::debug!(
             scanned = h.scanned,
@@ -128,7 +134,7 @@ impl Committer {
         let Some(tx) = Tx::new(ix.scanned) else {
             return Ok(None);
         };
-        match self.store.read_manifest_arc(tx).await {
+        match self.store.read_manifest_header(tx).await {
             Ok((_, sha)) if sha == ix.sha256 => {}
             Ok(_) => return Ok(None),
             Err(e) if is_missing_object(&e) => return Ok(None),
@@ -169,7 +175,7 @@ impl Committer {
         let Some(tx) = Tx::new(cp.scanned) else {
             return Ok(None);
         };
-        match self.store.read_manifest_arc(tx).await {
+        match self.store.read_manifest_header(tx).await {
             Ok((_, sha)) if sha == cp.sha256 => Ok(Some(cp)),
             Ok(_) => Ok(None),
             Err(e) if is_missing_object(&e) => Ok(None),
@@ -188,7 +194,7 @@ impl Committer {
         };
         let mut shards = h.shards.clone();
         let written: Result<()> = async {
-            let (_, sha256) = self.store.read_manifest_arc(tx).await?;
+            let (_, sha256) = self.store.read_manifest_header(tx).await?;
             let mut by_shard: BTreeMap<String, BTreeMap<String, Tx>> = h
                 .dirty
                 .iter()

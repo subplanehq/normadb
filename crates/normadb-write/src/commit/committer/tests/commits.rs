@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::build::{
@@ -5,7 +6,9 @@ use crate::build::{
 };
 use bytes::Bytes;
 use normadb_pack::DomainPack;
-use normadb_store::{layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
+use normadb_store::{
+    layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient, SEGMENT_LIST_CHUNK,
+};
 use normadb_types::{BatchId, CommitKind, ErrorCode, Identity, Permission, Sha256, Tx, VersionId};
 
 use crate::commit::committer::{
@@ -173,6 +176,153 @@ async fn checkpoint(store: &DatabaseStore, c: &Committer) {
     let saved = st.history.saved;
     drop(st);
     assert_eq!(saved, head.tx.get());
+}
+
+struct History {
+    store: Arc<DatabaseStore>,
+    who: Identity,
+    batches: Vec<StagedBatch>,
+    outcomes: Vec<CommitOutcome>,
+}
+
+/// A database holding `n` committed batches and no committer.
+async fn history(n: usize) -> History {
+    let store = Arc::new(DatabaseStore::new(
+        ObjectStoreClient::in_memory("db").unwrap(),
+    ));
+    let pack = DomainPack::parse(include_str!("../../../../tests/common/kt.pack.toml")).unwrap();
+    crate::commit::create_database(&store, &pack, None, "creator")
+        .await
+        .unwrap();
+    let who = Identity::new(
+        "alice",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [Permission::Read, Permission::Write],
+    )
+    .unwrap();
+    let c = Committer::start(Arc::clone(&store), "w").await.unwrap();
+    let batches: Vec<StagedBatch> = (1..=n).map(batch).collect();
+    let mut outcomes = Vec::with_capacity(n);
+    for b in &batches {
+        outcomes.push(c.stage_build_and_commit(b, &who).await.unwrap());
+    }
+    checkpoint(&store, &c).await;
+    History {
+        store,
+        who,
+        batches,
+        outcomes,
+    }
+}
+
+impl History {
+    /// A committer on a store that caches nothing yet.
+    async fn restart(&self) -> Committer {
+        let store = Arc::new(DatabaseStore::new(self.store.client().clone()));
+        Committer::start(store, "w2").await.unwrap()
+    }
+
+    /// Runs `during` while `manifests/<tx>.json` does not parse.
+    async fn with_unreadable_manifest(&self, tx: Tx, during: impl Future<Output = ()>) {
+        let path = layout::manifest_path(tx);
+        let client = self.store.client();
+        let bytes = client.get(&path).await.unwrap();
+        client
+            .put_overwrite(&path, Bytes::from_static(b"{"))
+            .await
+            .unwrap();
+        during.await;
+        client.put_overwrite(&path, bytes).await.unwrap();
+    }
+
+    async fn assert_replays(&self, c: &Committer, i: usize) {
+        assert_eq!(
+            c.stage_build_and_commit(&self.batches[i], &self.who)
+                .await
+                .unwrap(),
+            replayed(&self.outcomes[i]),
+            "batch {i} is not committed twice"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_manifest_read_never_drops_its_commit_from_the_batch_index() {
+    let h = history(3).await;
+    h.store
+        .delete_prefix_all(layout::BATCH_SHARDS)
+        .await
+        .unwrap();
+    let c = h.restart().await;
+    h.with_unreadable_manifest(h.outcomes[0].tx, async {
+        c.stage_build_and_commit(&h.batches[0], &h.who)
+            .await
+            .unwrap_err();
+    })
+    .await;
+    h.assert_replays(&c, 0).await;
+    checkpoint(&h.store, &c).await;
+    drop(c);
+    h.assert_replays(&h.restart().await, 0).await;
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_load_is_tried_again_instead_of_scanning_the_log() {
+    let h = history(1).await;
+    let c = h.restart().await;
+    for n in 2..=4 {
+        c.stage_build_and_commit(&batch(n), &h.who).await.unwrap();
+    }
+    drop(c);
+    let c = h.restart().await;
+    let checkpointed = h.outcomes[0].tx;
+    h.with_unreadable_manifest(checkpointed, async {
+        c.stage_build_and_commit(&h.batches[0], &h.who)
+            .await
+            .unwrap_err();
+    })
+    .await;
+    h.assert_replays(&c, 0).await;
+    let head = h.store.read_head(None).await.unwrap().0;
+    assert_eq!(
+        c.lock().await.history.reads,
+        head.tx.get() - checkpointed.get(),
+        "only the commits above the checkpoint are read"
+    );
+}
+
+#[tokio::test]
+async fn the_batch_index_is_rebuilt_over_commits_whose_segment_lists_were_collected() {
+    let h = history(SEGMENT_LIST_CHUNK).await;
+    let c = h.restart().await;
+    for b in [growing_batch(SEGMENT_LIST_CHUNK + 1), batch(0)] {
+        c.stage_build_and_commit(&b, &h.who).await.unwrap();
+    }
+    drop(c);
+    let client = h.store.client();
+    let head = h.store.read_head(None).await.unwrap().0;
+    let header = h.store.read_manifest_header(head.tx).await.unwrap().0;
+    let kept: Vec<String> = header
+        .segment_lists
+        .iter()
+        .map(|l| layout::list_path(&l.sha256))
+        .collect();
+    let lists = client.list_prefix(layout::LISTS).await.unwrap();
+    assert!(
+        lists.len() > kept.len(),
+        "an older commit named other lists"
+    );
+    for l in lists.iter().filter(|l| !kept.contains(&l.path)) {
+        client.delete(&l.path).await.unwrap();
+    }
+    h.store
+        .delete_prefix_all(layout::BATCH_SHARDS)
+        .await
+        .unwrap();
+    let c = h.restart().await;
+    h.assert_replays(&c, 0).await;
 }
 
 #[derive(Debug, Default)]
