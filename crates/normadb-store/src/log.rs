@@ -23,6 +23,9 @@ use tracing::warn;
 
 mod head;
 
+pub use head::Head;
+use head::HeadState;
+
 use crate::backend::{read_local_file, verify_bytes, ObjectMeta, ObjectStoreClient};
 use crate::cache::{warm_pinned, TwoTierCache, Verification};
 use crate::is_missing_object;
@@ -51,7 +54,7 @@ struct Inner {
     manifests: Arc<ManifestCache>,
     db_id: OnceLock<DbId>,
     packs: RwLock<BTreeMap<Sha256, Arc<DomainPack>>>,
-    published_head: Arc<AtomicU64>,
+    head: Arc<HeadState>,
     hint_tx: AtomicU64,
 }
 
@@ -92,7 +95,7 @@ impl DatabaseStore {
                 manifests: Arc::new(ManifestCache::default()),
                 db_id: OnceLock::new(),
                 packs: RwLock::new(BTreeMap::new()),
-                published_head: Arc::new(AtomicU64::new(0)),
+                head: Arc::default(),
                 hint_tx: AtomicU64::new(0),
             }),
         }
@@ -111,7 +114,7 @@ impl DatabaseStore {
                 manifests,
                 db_id: shared.db_id.clone(),
                 packs: RwLock::new(shared.packs.read().clone()),
-                published_head: Arc::clone(&shared.published_head),
+                head: Arc::clone(&shared.head),
                 hint_tx: AtomicU64::new(shared.hint_tx.load(Ordering::Relaxed)),
             },
         };
@@ -300,60 +303,6 @@ impl DatabaseStore {
         }
     }
 
-    /// Reads the head manifest, verified.
-    ///
-    /// * With `last_known = (tx, sha)`: the head must not be behind `tx`;
-    ///   if it is `tx`, its hash must be `sha`; otherwise the chain from `tx`
-    ///   to the head is verified link by link, starting from `sha`.
-    /// * Without: the head is checked against its predecessor (hash link,
-    ///   monotonic time, fencing).
-    ///
-    /// An empty log is `not_found`. Any violation is `corrupt`.
-    ///
-    /// # Errors
-    ///
-    /// `not_found` for an empty log, `corrupt` for any chain or hash violation,
-    /// and store errors.
-    pub async fn read_head(&self, last_known: Option<(Tx, Sha256)>) -> Result<(Manifest, Sha256)> {
-        let head = self
-            .find_head_tx(last_known.map(|(t, _)| t))
-            .await?
-            .ok_or_else(|| NormaError::new(ErrorCode::NotFound, "the manifest log is empty"))?;
-        match last_known {
-            Some((lt, lsha)) => {
-                if head < lt {
-                    return Err(NormaError::corrupt(format!(
-                        "head {head} is behind the last known commit {lt}"
-                    )));
-                }
-                if head == lt {
-                    let (m, h) = self.read_manifest(lt).await?;
-                    if h != lsha {
-                        return Err(NormaError::corrupt(format!(
-                            "manifest {lt} changed: hash {h}, previously {lsha}"
-                        )));
-                    }
-                    return Ok((m, h));
-                }
-                let chain = self.verify_chain(lt, head).await?;
-                if chain.first().map(|(_, h)| *h) != Some(lsha) {
-                    return Err(NormaError::corrupt(format!(
-                        "manifest {lt} changed since it was last verified"
-                    )));
-                }
-                self.read_manifest(head).await
-            }
-            None => {
-                let (m, h) = self.read_manifest_arc(head).await?;
-                if let Some(prev_tx) = head.get().checked_sub(1).and_then(Tx::new) {
-                    let (p, ph) = self.read_manifest_arc(prev_tx).await?;
-                    m.validate_successor(&p, ph)?;
-                }
-                Ok(((*m).clone(), h))
-            }
-        }
-    }
-
     /// Verifies the chain `from_tx..=to_tx`: every manifest exists (no gaps)
     /// and each is a valid successor of the one before (hash link,
     /// `committed_at`, `writer.epoch`, ID marks). Returns `(tx, hash)` for
@@ -388,7 +337,7 @@ impl DatabaseStore {
         while let Some(r) = stream.next().await {
             let (m, h) = r?;
             if let Some((p, ph)) = &prev {
-                m.validate_successor(p, *ph)?;
+                m.validate_link(p, *ph)?;
             }
             out.push((m.tx, h));
             prev = Some((m, h));

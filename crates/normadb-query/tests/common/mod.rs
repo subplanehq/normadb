@@ -295,7 +295,7 @@ impl Db {
     }
 
     pub async fn head(&self) -> Manifest {
-        self.store.read_head(None).await.unwrap().0
+        (*self.store.read_head(None).await.unwrap().0).clone()
     }
 
     pub async fn tampered(&self, b: &B, f: impl FnOnce(&mut SegmentData)) -> CommitRequest {

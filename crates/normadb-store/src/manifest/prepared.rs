@@ -1,5 +1,7 @@
 //! Prepared canonical manifests and manifest file-set comparison.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use normadb_types::{NormaError, Result, Sha256};
@@ -9,7 +11,7 @@ use super::{Manifest, SegmentEntry, WalEntry};
 /// A manifest with its canonical bytes and hash, ready to commit.
 #[derive(Clone, Debug)]
 pub struct PreparedManifest {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     bytes: Bytes,
     sha256: Sha256,
 }
@@ -27,15 +29,15 @@ impl PreparedManifest {
         let bytes = Bytes::from(manifest.to_canonical_bytes()?);
         let sha256 = Sha256::digest(&bytes);
         Ok(Self {
-            manifest,
+            manifest: Arc::new(manifest),
             bytes,
             sha256,
         })
     }
 
-    /// The manifest.
+    /// The manifest, shared.
     #[must_use]
-    pub fn manifest(&self) -> &Manifest {
+    pub fn manifest(&self) -> &Arc<Manifest> {
         &self.manifest
     }
 

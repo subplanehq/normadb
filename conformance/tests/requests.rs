@@ -18,6 +18,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use normadb_conformance::golden::{
     empty_db_on, golden_today, golden_vector, reader, GoldenDb, GoldenKind,
@@ -279,14 +280,35 @@ async fn reads_stay_under_request_ceilings() {
     let engine = fresh_engine(&client);
     counts.take();
     lookup(&engine, &at_latest).await;
-    table.record(&counts, "cold point lookup", ceiling(24, 1, 1, 1, 44_000));
+    table.record(&counts, "cold point lookup", ceiling(24, 1, 1, 0, 44_000));
     lookup(&engine, &at_latest).await;
-    table.record(&counts, "warm lookup at latest", ceiling(2, 0, 1, 1, 64));
+    table.record(&counts, "warm lookup at latest", ceiling(0, 0, 1, 0, 0));
+    tokio::join!(
+        lookup(&engine, &at_latest),
+        lookup(&engine, &at_latest),
+        lookup(&engine, &at_latest),
+        lookup(&engine, &at_latest),
+    );
+    table.record(
+        &counts,
+        "4 concurrent warm lookups at latest",
+        ceiling(0, 0, 2, 0, 0),
+    );
     lookup(&engine, &at_tx).await;
     table.record(
         &counts,
         "warm lookup at explicit tx",
-        ceiling(2, 0, 1, 1, 64),
+        ceiling(0, 0, 0, 0, 0),
+    );
+
+    let engine = fresh_engine(&client).with_max_staleness(Duration::from_secs(3600));
+    lookup(&engine, &at_latest).await;
+    counts.take();
+    lookup(&engine, &at_latest).await;
+    table.record(
+        &counts,
+        "warm lookup at latest, max_staleness 1 h",
+        ceiling(0, 0, 0, 0, 0),
     );
 
     let engine = fresh_engine(&client);
@@ -295,14 +317,14 @@ async fn reads_stay_under_request_ceilings() {
     table.record(
         &counts,
         "cold excerpt, text_blocks > 4 MiB",
-        ceiling(24, 3, 1, 1, 7_200_000),
+        ceiling(24, 3, 1, 0, 7_200_000),
     );
 
     let engine = fresh_engine(&client);
     hybrid(&engine, &query).await;
     counts.take();
     hybrid(&engine, &query).await;
-    table.record(&counts, "warm hybrid query", ceiling(2, 0, 1, 1, 64));
+    table.record(&counts, "warm hybrid query", ceiling(0, 0, 1, 0, 0));
 
     let rendered = table.render();
     println!(

@@ -140,7 +140,7 @@ async fn starts_sharing_a_writer_id_get_distinct_epochs() {
         let Db { store, c, .. } = db(KT).await;
         drop(c);
         let (head, sha) = store.read_head(None).await.unwrap();
-        let mut ahead = head.clone();
+        let mut ahead = (*head).clone();
         ahead.tx = head.tx.checked_next().unwrap();
         ahead.prev_sha256 = Some(sha);
         ahead.committed_at = TimestampUs(TimestampUs::now().0 + 3_600_000_000);

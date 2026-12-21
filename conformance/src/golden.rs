@@ -24,8 +24,8 @@ use std::sync::{Arc, OnceLock};
 use normadb_pack::DomainPack;
 use normadb_query::QueryEngine;
 use normadb_store::{
-    CommitSummary, DatabaseStore, Manifest, NextIds, ObjectStoreClient, PackRef, ViewDocument,
-    WriterInfo, MANIFEST_FORMAT,
+    CommitSummary, DatabaseStore, Head, Manifest, NextIds, ObjectStoreClient, PackRef,
+    ViewDocument, WriterInfo, MANIFEST_FORMAT,
 };
 use normadb_types::model::PUBLIC_LABEL;
 use normadb_types::{
@@ -803,7 +803,7 @@ impl GoldenDb {
     /// # Errors
     ///
     /// Any store error reading the head.
-    pub async fn head(&self) -> Result<(Manifest, Sha256)> {
+    pub async fn head(&self) -> Result<Head> {
         self.store.read_head(None).await
     }
 }

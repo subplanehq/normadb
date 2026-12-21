@@ -47,6 +47,17 @@ A rejected token is logged as a warning at most once a minute per cause
 warning of that cause carries `suppressed`, how many rejections of it
 were not logged in between.
 
+## Read freshness
+
+A read that names a `tx` at or below the newest head this process knows
+does no head discovery. A read without `tx` lists the manifest log once
+per burst of concurrent reads, from the head it knows; reads on a node
+whose committer just published a commit start from that commit. Set
+`read_max_staleness_ms` (default 0, off) to let such reads serve a head
+this process confirmed up to that many milliseconds earlier without any
+store request; every response still names the `tx` it served. See
+[docs/semantics.md](../../docs/semantics.md#head-discovery-and-read-freshness).
+
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,

@@ -192,6 +192,7 @@ async fn marker_is_written_once() {
 struct LaggingList {
     inner: InMemory,
     armed: Arc<AtomicBool>,
+    blind: Arc<AtomicBool>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -201,6 +202,7 @@ impl LaggingList {
         Self {
             inner: InMemory::new(),
             armed: Arc::new(AtomicBool::new(false)),
+            blind: Arc::new(AtomicBool::new(false)),
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
         }
@@ -208,6 +210,21 @@ impl LaggingList {
 
     fn arm(&self) {
         self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn blind(&self, on: bool) {
+        self.blind.store(on, Ordering::SeqCst);
+    }
+
+    fn listing(
+        &self,
+        listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if self.blind.load(Ordering::SeqCst) {
+            stream::empty().boxed()
+        } else {
+            listed
+        }
     }
 }
 
@@ -260,7 +277,7 @@ impl ObjectStore for LaggingList {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        self.listing(self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -268,7 +285,7 @@ impl ObjectStore for LaggingList {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let inner_stream = self.inner.list_with_offset(prefix, offset);
+        let inner_stream = self.listing(self.inner.list_with_offset(prefix, offset));
         if !self.armed.swap(false, Ordering::SeqCst) {
             return inner_stream;
         }
@@ -328,6 +345,108 @@ async fn a_head_read_does_not_fall_behind_an_acknowledged_commit() {
     let (head, hash) = reader.await.unwrap();
     assert_eq!(head.tx, tx(2));
     assert_eq!(hash, committed);
+}
+
+fn lagging_store(lagging: &Arc<LaggingList>) -> DatabaseStore {
+    DatabaseStore::new(ObjectStoreClient::new(
+        Arc::clone(lagging) as Arc<dyn ObjectStore>,
+        Path::from("db"),
+    ))
+}
+
+#[tokio::test]
+async fn a_listing_that_misses_a_just_written_manifest_never_loses_the_known_head() {
+    let lagging = Arc::new(LaggingList::new());
+    let writer = lagging_store(&lagging);
+    let reader = lagging_store(&lagging);
+    let hashes = commit_chain(&writer, 2).await;
+    let now = std::time::Instant::now;
+    assert_eq!(
+        reader.latest_head(now()).await.unwrap().unwrap().0.tx,
+        tx(2)
+    );
+
+    let third = writer
+        .commit_manifest(&manifest(3, Some(hashes[1])))
+        .await
+        .unwrap()
+        .unwrap();
+    lagging.blind(true);
+    let (head, sha) = writer.latest_head(now()).await.unwrap().unwrap();
+    assert_eq!((head.tx, sha), (tx(3), third));
+    assert_eq!(writer.find_head_tx(None).await.unwrap(), Some(tx(3)));
+    assert_eq!(writer.read_head(None).await.unwrap().0.tx, tx(3));
+    assert_eq!(
+        writer.read_head(Some((tx(3), third))).await.unwrap().1,
+        third
+    );
+    assert_eq!(
+        reader.latest_head(now()).await.unwrap().unwrap().0.tx,
+        tx(2)
+    );
+    assert_eq!(reader.find_head_tx(None).await.unwrap(), Some(tx(2)));
+
+    lagging.blind(false);
+    assert_eq!(
+        reader.latest_head(now()).await.unwrap().unwrap().0.tx,
+        tx(3)
+    );
+
+    for meta in writer.client().list_prefix("").await.unwrap() {
+        writer.client().delete(&meta.path).await.unwrap();
+    }
+    lagging.blind(true);
+    for store in [&writer, &reader] {
+        let e = store.latest_head(now()).await.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::NotFound, "{e}");
+    }
+}
+
+#[cfg(feature = "request-counts")]
+#[tokio::test]
+async fn a_head_confirmed_since_the_request_began_is_served_without_listing() {
+    let (client, counts) = ObjectStoreClient::in_memory("db").unwrap().counted();
+    let store = DatabaseStore::new(client);
+    let hashes = commit_chain(&store, 2).await;
+    let before = std::time::Instant::now();
+    counts.take();
+    assert_eq!(
+        store.latest_head(before).await.unwrap().unwrap().0.tx,
+        tx(2)
+    );
+    let listed = counts.take();
+    assert_eq!(
+        (listed.list, listed.get, listed.head),
+        (1, 0, 0),
+        "{listed:?}"
+    );
+    assert_eq!(
+        store.latest_head(before).await.unwrap().unwrap().0.tx,
+        tx(2)
+    );
+    assert_eq!(counts.take().requests(), 0);
+
+    let committed = std::time::Instant::now();
+    store
+        .commit_manifest(&manifest(3, Some(hashes[1])))
+        .await
+        .unwrap()
+        .unwrap();
+    counts.take();
+    assert_eq!(
+        store.latest_head(committed).await.unwrap().unwrap().0.tx,
+        tx(3)
+    );
+    assert_eq!(counts.take().requests(), 0);
+
+    let (head, _) = store.read_head(None).await.unwrap();
+    assert_eq!(head.tx, tx(3));
+    let probed = counts.take();
+    assert_eq!(
+        (probed.list, probed.get, probed.head),
+        (1, 0, 1),
+        "{probed:?}"
+    );
 }
 
 #[tokio::test]
@@ -840,7 +959,7 @@ async fn prepared_manifest_commits_identical_bytes_and_hash() {
     let (head, sha) = store.read_head(None).await.unwrap();
     assert_eq!(head.tx, tx(2));
     assert_eq!(sha, prepared.sha256());
-    assert_eq!(head, m2);
+    assert_eq!(*head, m2);
 }
 
 #[tokio::test]

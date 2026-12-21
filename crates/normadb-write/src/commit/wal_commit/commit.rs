@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crate::build::segment::load_wal_data;
 use crate::build::{load_segment_data, AssignedIds, LoadScope, PackAnalyzers, SegmentData};
 use normadb_pack::DomainPack;
-use normadb_store::{layout, Manifest};
-use normadb_types::{ErrorCode, NormaError, Result, Sha256, Tx};
+use normadb_store::{layout, Head};
+use normadb_types::{ErrorCode, NormaError, Result, Tx};
 
 use crate::commit::changelog::{
     derive_changes_from_wal, encode_change_rows, put_change_log_best_effort,
@@ -133,14 +133,15 @@ impl Committer {
             .unwrap_or_else(|| Err(NormaError::new(ErrorCode::Unavailable, "no outcome")))
     }
 
-    async fn wal_head(&self, st: &mut State, fast: bool) -> Result<(Manifest, Sha256)> {
+    async fn wal_head(&self, st: &mut State, fast: bool) -> Result<Head> {
         if fast && !self.is_fenced() {
-            if let (Some((tx, sha)), Some(c)) = (st.last_head, st.cached_snapshot.as_ref()) {
-                if c.tx == tx && c.sha == sha {
-                    let (m, h) = self.store().read_manifest_arc(tx).await?;
-                    if h == sha {
-                        return Ok(((*m).clone(), sha));
-                    }
+            if let (Some(last), Some(c), Some(known)) = (
+                st.last_head,
+                st.cached_snapshot.as_ref(),
+                self.store().known_head(),
+            ) {
+                if (c.tx, c.sha) == last && (known.0.tx, known.1) == last {
+                    return Ok(known);
                 }
             }
         }

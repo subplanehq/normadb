@@ -1,6 +1,6 @@
 use std::sync::Arc;
+use std::time::Instant;
 
-use bytes::Bytes;
 use normadb_types::{CommitKind, ErrorCode, NormaError, Result, Sha256, Tx};
 use tracing::warn;
 
@@ -35,19 +35,14 @@ impl DatabaseStore {
     /// when fenced by a later writer epoch, `conflict` when the predecessor is
     /// not committed, and store errors.
     pub async fn commit_manifest(&self, manifest: &Manifest) -> Result<Option<Sha256>> {
-        manifest
-            .validate_self()
-            .map_err(|e| NormaError::invalid_request(e.message().to_owned()))?;
-        self.validate_manifest_predecessor(manifest).await?;
-        let bytes = Bytes::from(manifest.to_canonical_bytes()?);
-        let sha = Sha256::digest(&bytes);
-        self.write_manifest(manifest, bytes, sha).await
+        self.commit_prepared_manifest(&PreparedManifest::new(manifest.clone())?)
+            .await
     }
 
-    /// Commits a already validated and encoded manifest (see
-    /// [`PreparedManifest`]): checks its
-    /// predecessor and fencing, creates `manifests/<tx>.json` with
-    /// create-if-absent, and updates `_head.json` best-effort.
+    /// Commits an already validated and encoded manifest (see
+    /// [`PreparedManifest`]): checks its predecessor and fencing, creates
+    /// `manifests/<tx>.json` with create-if-absent, records it as this
+    /// store's known head, and updates `_head.json` best-effort.
     ///
     /// # Errors
     ///
@@ -56,10 +51,9 @@ impl DatabaseStore {
         &self,
         prepared: &PreparedManifest,
     ) -> Result<Option<Sha256>> {
-        let manifest = prepared.manifest();
-        self.validate_manifest_predecessor(manifest).await?;
-        self.write_manifest(manifest, prepared.bytes().clone(), prepared.sha256())
-            .await
+        self.validate_manifest_predecessor(prepared.manifest())
+            .await?;
+        self.write_manifest(prepared).await
     }
 
     async fn validate_manifest_predecessor(&self, manifest: &Manifest) -> Result<()> {
@@ -83,28 +77,25 @@ impl DatabaseStore {
                 ));
             }
             manifest
-                .validate_successor(&prev, ph)
+                .validate_link(&prev, ph)
                 .map_err(|e| NormaError::invalid_request(e.message().to_owned()))?;
         }
         Ok(())
     }
 
-    async fn write_manifest(
-        &self,
-        manifest: &Manifest,
-        bytes: Bytes,
-        sha: Sha256,
-    ) -> Result<Option<Sha256>> {
-        let json_len = bytes.len();
+    async fn write_manifest(&self, prepared: &PreparedManifest) -> Result<Option<Sha256>> {
+        let manifest = prepared.manifest();
+        let (bytes, sha) = (prepared.bytes(), prepared.sha256());
         let path = layout::manifest_path(manifest.tx);
+        let issued_at = Instant::now();
         if !self.client().put_if_absent(&path, bytes.clone()).await?
             && (manifest.kind == CommitKind::Epoch
-                || self.client().get_opt(&path).await?.as_ref() != Some(&bytes))
+                || self.client().get_opt(&path).await?.as_ref() != Some(bytes))
         {
             return Ok(None);
         }
-        self.cache_manifest(Arc::new(manifest.clone()), sha, json_len);
-        self.publish_head(manifest.tx);
+        self.cache_manifest(Arc::clone(manifest), sha, bytes.len());
+        self.advance_head((Arc::clone(manifest), sha), issued_at);
         if let Err(e) = self.write_head_hint(manifest.tx).await {
             warn!(tx = %manifest.tx, error = %e, "head hint update failed (commit is durable)");
         }

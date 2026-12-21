@@ -301,6 +301,24 @@ responses.
   resent after a `wal_backpressure` refusal. Any other commit after `N`
   fails the pin with a `conflict` (rule `expected_head_tx`).
 
+### Head discovery and read freshness
+
+- **Pinned reads.** A read whose `tx` is at or below the newest head the
+  serving process knows does no head discovery: committed manifests never
+  change, and the response names its `tx`.
+- **Latest reads.** A read without `tx` serves a head at least as new as
+  every commit that completed before the request arrived. The process
+  lists `manifests/` from the head it knows, once for every read waiting
+  meanwhile, and reads only manifests it has not seen. A commit made by
+  the process itself counts as seen when its create was sent.
+- **`max_staleness`.** `read_max_staleness_ms` in the `normad`
+  configuration (`QueryEngine::with_max_staleness`) lets a latest read
+  serve the newest head the process confirmed, by a listing or by
+  committing it, up to that long before the request, without listing.
+  The default, 0, keeps the rule above. With it, a read may miss commits
+  that other processes made within the window; it never misses this
+  process's own commits, and the response names the `tx` it served.
+
 ### Deleting a database and the write fence
 
 `DELETE /v1/databases/{db}` with `delete_data` promises that once it
@@ -353,10 +371,16 @@ maintenance run that still holds the handle.
   and read-after-delete consistency for a single key's GET and HEAD, as
   create-if-absent already requires. Fence decisions never depend on
   listings.
-- **Head check.** A store whose listing of `manifests/` comes back empty
-  checks the last commit it published with one `HEAD`; a miss means the
-  database was deleted (`not_found`), never a reason to keep committing on
-  the cached head.
+- **Head check.** A committer's store whose listing of `manifests/` names
+  nothing after the newest head it knows (one it published or verified)
+  checks that head with one `HEAD`, whatever the listing names; a miss
+  means the database was deleted (`not_found`), never a reason to keep
+  committing on the cached head. Reads trust a listing that names the
+  known head and send the `HEAD` only when it does not, so a stale or
+  empty listing never turns a known head into `not_found`: only a `HEAD`
+  miss does. A read that does no discovery (below) does not see a
+  deletion; it is fenced instead by the reader lease it writes under the
+  write permit, whose renewal finds the tombstone.
 
 ## 5. Compatibility & versioning
 

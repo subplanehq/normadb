@@ -247,7 +247,7 @@ impl Db {
     }
 
     pub async fn head(&self) -> Manifest {
-        self.store.read_head(None).await.unwrap().0
+        (*self.store.read_head(None).await.unwrap().0).clone()
     }
 
     /// Runs a query given as JSON, as `who`.

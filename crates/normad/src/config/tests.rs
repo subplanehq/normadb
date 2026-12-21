@@ -39,6 +39,7 @@ fn parses_full_config() {
     assert!(c.metrics_enabled);
     assert_eq!(c.request_timeout_secs, 60);
     assert_eq!(c.max_open_databases, None);
+    assert_eq!(c.read_max_staleness_ms, 0);
     assert!(!c.maintenance.any_enabled());
     match &c.auth {
         AuthConfig::Static { tokens, .. } => {
@@ -269,6 +270,7 @@ fn db_root_and_pool_settings() {
         lease_idle_secs = 180
         default_max_cached_commits = 4
         maintenance_concurrency = 2
+        read_max_staleness_ms = 250
         [db_root]
         storage = "s3://bucket/tenants/"
         allow_delete = true
@@ -283,6 +285,7 @@ fn db_root_and_pool_settings() {
     assert_eq!(c.handle_idle_secs, Some(900));
     assert_eq!(c.lease_idle_secs, Some(180));
     assert_eq!(c.default_max_cached_commits, Some(4));
+    assert_eq!(c.read_max_staleness_ms, 250);
     assert_eq!(c.effective_maintenance_concurrency(), 2);
     assert_eq!(
         c.effective_metrics_db_label_mode(),

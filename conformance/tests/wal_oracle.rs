@@ -17,7 +17,7 @@ use normadb_write::build::{load_segment_data, LoadScope};
 async fn as_wal(db: &normadb_conformance::golden::GoldenDb) -> (Manifest, Manifest) {
     let (head, _) = db.store.read_head(None).await.unwrap();
     assert!(head.segments.len() >= 2);
-    let mut wal_manifest = head.clone();
+    let mut wal_manifest = (*head).clone();
     wal_manifest.format = MANIFEST_FORMAT;
     let mut keep = wal_manifest.segments.len() - 1;
     while keep > 1 && wal_manifest.segments[keep - 1].tx_max <= wal_manifest.segments[keep].tx_max {
@@ -56,7 +56,7 @@ async fn as_wal(db: &normadb_conformance::golden::GoldenDb) -> (Manifest, Manife
         });
     }
     wal_manifest.validate_self().unwrap();
-    (head, wal_manifest)
+    ((*head).clone(), wal_manifest)
 }
 
 async fn same_rows(kind: GoldenKind) {
