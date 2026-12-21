@@ -27,6 +27,12 @@ cargo run --release -p normadb-bench -- gates --profile l1 --metadata-only \
   --max-batches 1 --gates g12-doc --g12-doc-root file:///var/tmp/g12doc
 ```
 
+The G1 gate's cold reads count store requests and downloaded bytes through
+`ObjectStoreClient::counted` (`cold_requests_mean`,
+`cold_downloaded_bytes_mean`, `cold_downloaded_bytes_max`). For fixed
+per-read request ceilings see the conformance
+[request-count gate](../conformance/README.md#request-count-gate).
+
 ## Tests
 
 Unit tests in `src/` cover argument parsing and the generators. Bench

@@ -20,7 +20,7 @@ normadb-types.workspace = true
 normadb-arith.workspace = true
 normadb-pack.workspace = true
 normadb-sidecar.workspace = true
-normadb-store.workspace = true
+normadb-store = { workspace = true, features = ["request-counts"] }
 normadb-write.workspace = true
 normadb-query.workspace = true
 normadb-maint.workspace = true

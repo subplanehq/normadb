@@ -8,7 +8,7 @@ use normadb_pack::DomainPack;
 use normadb_query::{LookupRequest, QueryEngine, QueryRequest, TextRequest};
 use normadb_store::{
     CommitSummary, DatabaseStore, LocalWriteProbe, Manifest, NextIds, ObjectStoreClient, PackRef,
-    ViewDocument, WriterInfo, MANIFEST_FORMAT,
+    RequestCounts, RequestTally, ViewDocument, WriterInfo, MANIFEST_FORMAT,
 };
 use normadb_types::{
     BatchId, CommitKind, Day, DbId, DbSettings, Identity, LayoutEpoch, Lifecycle, Permission,
@@ -366,8 +366,9 @@ pub(crate) struct G1Report {
     pub(crate) warm: Latency,
     pub(crate) cold: Latency,
     pub(crate) excerpt_bytes_mean: f64,
-    pub(crate) cold_cache_bytes_mean: f64,
-    pub(crate) cold_cache_bytes_max: u64,
+    pub(crate) cold_requests_mean: f64,
+    pub(crate) cold_downloaded_bytes_mean: f64,
+    pub(crate) cold_downloaded_bytes_max: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -637,9 +638,10 @@ impl Database {
         Ok(self.head().await?.0.segments.len())
     }
 
-    fn cold_engine(&self) -> QueryEngine {
-        let store = Arc::new(DatabaseStore::new(self.store.client().clone()));
-        QueryEngine::new(store).with_today(self.today)
+    fn cold_engine(&self) -> (QueryEngine, Arc<RequestCounts>) {
+        let (client, counts) = self.store.client().counted();
+        let store = Arc::new(DatabaseStore::new(client));
+        (QueryEngine::new(store).with_today(self.today), counts)
     }
 
     fn state_batch_id(&mut self) -> BenchResult<BatchId> {
@@ -794,18 +796,21 @@ async fn warm(
     Ok((Latency::of(&times), outcomes))
 }
 
-async fn cold(db: &Database, ops: &[ReadOp], samples: usize) -> BenchResult<(Latency, Vec<u64>)> {
+async fn cold(
+    db: &Database,
+    ops: &[ReadOp],
+    samples: usize,
+) -> BenchResult<(Latency, Vec<RequestTally>)> {
     let mut times = Vec::with_capacity(samples);
-    let mut bytes = Vec::with_capacity(samples);
+    let mut tallies = Vec::with_capacity(samples);
     for op in ops.iter().cycle().take(samples) {
-        let engine = db.cold_engine();
+        let (engine, counts) = db.cold_engine();
         let t = Instant::now();
         black_box(read_once(&engine, &db.reader, op).await?);
         times.push(t.elapsed());
-        let m = engine.store().cache().metrics();
-        bytes.push(m.ring_bytes + m.pinned_bytes);
+        tallies.push(counts.take());
     }
-    Ok((Latency::of(&times), bytes))
+    Ok((Latency::of(&times), tallies))
 }
 
 fn lifecycles() -> Value {
@@ -965,9 +970,10 @@ async fn g1(l: &Loaded, samples: usize) -> BenchResult<G1Report> {
         .map(text_op)
         .collect();
     let (warm_latency, outcomes) = warm(&l.db.engine, &l.db.reader, &ops, samples).await?;
-    let (cold_latency, bytes) = cold(&l.db, &ops, samples.min(MAX_COLD)).await?;
+    let (cold_latency, tallies) = cold(&l.db, &ops, samples.min(MAX_COLD)).await?;
     let excerpts: Vec<f64> = outcomes.iter().map(|o| o.text_bytes as f64).collect();
-    let cached: Vec<f64> = bytes.iter().map(|&b| b as f64).collect();
+    let requests: Vec<f64> = tallies.iter().map(|t| t.requests() as f64).collect();
+    let downloaded: Vec<f64> = tallies.iter().map(|t| t.downloaded_bytes as f64).collect();
     Ok(G1Report {
         criterion: "one span: p95 <= 40 ms cold, <= 2 ms warm on L100",
         probes: ops.len(),
@@ -975,8 +981,13 @@ async fn g1(l: &Loaded, samples: usize) -> BenchResult<G1Report> {
         warm: warm_latency,
         cold: cold_latency,
         excerpt_bytes_mean: mean(&excerpts),
-        cold_cache_bytes_mean: mean(&cached),
-        cold_cache_bytes_max: bytes.iter().copied().max().unwrap_or(0),
+        cold_requests_mean: mean(&requests),
+        cold_downloaded_bytes_mean: mean(&downloaded),
+        cold_downloaded_bytes_max: tallies
+            .iter()
+            .map(|t| t.downloaded_bytes)
+            .max()
+            .unwrap_or(0),
     })
 }
 
@@ -1433,8 +1444,8 @@ fn print_report(r: &GateReport) {
     let g = &r.gates;
     if let Some(x) = &g.g1 {
         println!(
-            "G1 excerpt: warm p95 {:.3} ms, cold p95 {:.3} ms, cold cache {:.0} bytes",
-            x.warm.p95_ms, x.cold.p95_ms, x.cold_cache_bytes_mean
+            "G1 excerpt: warm p95 {:.3} ms, cold p95 {:.3} ms, cold {:.1} store requests downloading {:.0} bytes",
+            x.warm.p95_ms, x.cold.p95_ms, x.cold_requests_mean, x.cold_downloaded_bytes_mean
         );
     }
     if let Some(x) = &g.g2 {
