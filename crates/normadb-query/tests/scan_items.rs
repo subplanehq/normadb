@@ -11,6 +11,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
+use normadb_pack::DomainPack;
 use normadb_query::{QueryEngine, ScanRequest, ScanResponse};
 use normadb_types::{BatchId, ErrorCode, Identity};
 use normadb_write::build::staging::save_built;
@@ -1172,4 +1173,19 @@ async fn mention_scans_hide_mentions_resolved_to_nodes_the_caller_cannot_read() 
         check(&db.engine, who, &body, want).await;
         check(&db.reconstructed, who, &body, want).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mention_kind_filters_follow_a_pack_that_adds_a_node_kind() {
+    let f = fixture().await;
+    let terms = json!({"target": "mentions", "lifecycle": EVERY,
+                       "filter": {"kinds": ["defined_term"]}});
+    let want: Vec<u64> = ["m1"].iter().map(|r| f.mentions[r]).collect();
+    check(&f.db.engine, &reader(&[]), &terms, &want).await;
+    let first = "[[node_kind]]\n";
+    let added = "[[node_kind]]\nname = \"ordinance\"\nclass = \"authority\"\nauthority = 10\n\n";
+    let pack = LEGAL.replacen(first, &format!("{added}{first}"), 1);
+    let pack = DomainPack::parse(&pack).unwrap();
+    f.db.c.commit_pack_change(&pack, None, None).await.unwrap();
+    check(&f.db.engine, &reader(&[]), &terms, &want).await;
 }

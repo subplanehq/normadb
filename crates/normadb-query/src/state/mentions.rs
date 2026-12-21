@@ -8,6 +8,7 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{ErasureRow, MentionRow, MentionStateRow, WithdrawalRow};
 use normadb_pack::model::Direction;
+use normadb_pack::DomainPack;
 use normadb_sidecar::PageSet;
 use normadb_types::{
     EdgeId, EdgeOrd, Lifecycle, MentionId, NodeId, NormaError, Result, TargetType, Tx, VersionId,
@@ -64,7 +65,13 @@ impl MentionIndex {
 
 /// The `mentions` rows of one segment, reduced to what a mention scan
 /// filters on.
-pub(super) type MentionContents = Box<[MentionContent]>;
+#[derive(Debug, Default)]
+pub(crate) struct MentionContents {
+    rows: Vec<MentionContent>,
+    /// The `expected_kind`s `rows` name, sorted: commits with different
+    /// packs share the segment, and a pack may add a node kind anywhere.
+    kinds: Vec<String>,
+}
 
 /// The `mention_state`, `withdrawals` and mention `erasures` rows of one
 /// segment, reduced to what the state of a mention derives from.
@@ -78,11 +85,11 @@ pub(crate) struct MentionStates {
 }
 
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct MentionContent {
+struct MentionContent {
     id: MentionId,
     pos: u64,
     version: VersionId,
-    kind: Option<u16>,
+    kind: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -95,14 +102,42 @@ struct MentionStateHead {
     batch: usize,
 }
 
+/// The distinct `names`, sorted.
+fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let names: BTreeSet<&str> = names.collect();
+    names.into_iter().map(str::to_owned).collect()
+}
+
+/// The position of `name` in the sorted `names` that hold it.
+fn position(names: &[String], name: &str) -> usize {
+    names.partition_point(|n| n.as_str() < name)
+}
+
+impl MentionContents {
+    fn new(rows: &[MentionRow]) -> Self {
+        let kinds = distinct(rows.iter().filter_map(|r| r.expected_kind.as_deref()));
+        Self {
+            rows: (0u64..)
+                .zip(rows)
+                .map(|(pos, r)| MentionContent {
+                    id: r.mention_id,
+                    pos,
+                    version: r.span.version_id,
+                    kind: r.expected_kind.as_deref().map(|k| position(&kinds, k)),
+                })
+                .collect(),
+            kinds,
+        }
+    }
+}
+
 impl MentionStates {
     fn new(
         rows: &[MentionStateRow],
         withdrawals: Vec<WithdrawalRow>,
         erasures: &[ErasureRow],
     ) -> Self {
-        let batches: BTreeSet<&str> = rows.iter().map(|r| r.batch_id.as_str()).collect();
-        let batches: Vec<String> = batches.into_iter().map(str::to_owned).collect();
+        let batches = distinct(rows.iter().map(|r| r.batch_id.as_str()));
         Self {
             heads: rows
                 .iter()
@@ -112,7 +147,7 @@ impl MentionStates {
                     node: r.node_id,
                     lifecycle: r.lifecycle,
                     confidence: r.confidence,
-                    batch: batches.partition_point(|b| *b < r.batch_id),
+                    batch: position(&batches, &r.batch_id),
                 })
                 .collect(),
             batches,
@@ -188,25 +223,32 @@ fn merge_states(
 }
 
 fn build_mention_catalog(
+    pack: &DomainPack,
     contents: &[&MentionContents],
     states: &[&MentionStates],
 ) -> Box<[CatalogMention]> {
-    let mut content: BTreeMap<MentionId, (usize, MentionContent)> = BTreeMap::new();
-    for (seg, rows) in contents.iter().enumerate() {
-        for c in &**rows {
-            content.entry(c.id).or_insert((seg, *c));
+    let mut content: BTreeMap<MentionId, (usize, MentionContent, Option<u16>)> = BTreeMap::new();
+    for (seg, s) in contents.iter().enumerate() {
+        let kinds: Vec<Option<u16>> = s
+            .kinds
+            .iter()
+            .map(|k| pack.node_kind_index(k).and_then(|i| u16::try_from(i).ok()))
+            .collect();
+        for c in &s.rows {
+            let kind = c.kind.and_then(|k| kinds.get(k).copied().flatten());
+            content.entry(c.id).or_insert((seg, *c, kind));
         }
     }
     let states = merge_states(states, |_| true);
     content
         .into_iter()
-        .filter_map(|(id, (seg, c))| {
+        .filter_map(|(id, (seg, c, kind))| {
             let &(st, gone) = states.get(&id)?;
             (!gone).then_some(CatalogMention {
                 head: MentionHead {
                     id,
                     version: c.version,
-                    kind: c.kind,
+                    kind,
                     node: st.node,
                     lifecycle: st.lifecycle,
                     confidence: st.confidence,
@@ -338,26 +380,11 @@ impl LoadedCommit {
     /// The mentions of every segment, each read once and kept with its
     /// segment.
     async fn mention_contents(&self) -> Result<Vec<&MentionContents>> {
-        let kind = |name: &String| {
-            let i = self.pack.node_kind_index(name)?;
-            u16::try_from(i).ok()
-        };
-        let kind = &kind;
         let mut reads = Vec::with_capacity(self.segments.len());
         for s in &self.segments {
             reads.push(s.heavy.mentions.get_or_try_init(move || async move {
                 let rows = scan_table::<MentionRow>(&self.store, s, "mentions").await?;
-                Ok::<_, NormaError>(
-                    (0u64..)
-                        .zip(rows)
-                        .map(|(pos, r)| MentionContent {
-                            id: r.mention_id,
-                            pos,
-                            version: r.span.version_id,
-                            kind: r.expected_kind.as_ref().and_then(kind),
-                        })
-                        .collect(),
-                )
+                Ok::<_, NormaError>(MentionContents::new(&rows))
             }));
         }
         futures::stream::iter(reads)
@@ -376,7 +403,7 @@ impl LoadedCommit {
                 let (contents, states) =
                     futures::future::try_join(self.mention_contents(), self.mention_states())
                         .await?;
-                Ok::<_, NormaError>(build_mention_catalog(&contents, &states))
+                Ok::<_, NormaError>(build_mention_catalog(&self.pack, &contents, &states))
             })
             .await?;
         Ok(c)
