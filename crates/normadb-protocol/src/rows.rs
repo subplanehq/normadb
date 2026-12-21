@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{is_false, Lifecycle, MentionId, Source, Tx, Verdict};
-use crate::input::{InputSpan, InputState, ItemRef, StatePatchSet, TargetId, TargetRef};
+use crate::input::{
+    ErasureTarget, InputEdgeState, InputSpan, InputState, ItemRef, StatePatchSet, TargetId,
+    TargetRef,
+};
 
 /// A row of the `nodes` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -250,8 +253,8 @@ pub struct InputEdge {
     pub attrs: BTreeMap<String, String>,
     /// Provenance.
     pub source: Source,
-    /// State (may carry `end_asserted_at`).
-    pub state: InputState,
+    /// State.
+    pub state: InputEdgeState,
 }
 
 impl InputEdge {
@@ -261,14 +264,14 @@ impl InputEdge {
         src: impl Into<String>,
         dst: impl Into<String>,
         source: Source,
-        state: InputState,
+        state: impl Into<InputEdgeState>,
     ) -> Self {
         Self {
             kind: kind.into(),
             src: src.into(),
             dst: Some(dst.into()),
             source,
-            state,
+            state: state.into(),
             ..Default::default()
         }
     }
@@ -464,7 +467,7 @@ pub struct InputRedirect {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InputErasure {
     /// The item.
-    pub target: TargetId,
+    pub target: ErasureTarget,
     /// Why.
     pub reason: String,
     /// Run the erasure pipeline now.

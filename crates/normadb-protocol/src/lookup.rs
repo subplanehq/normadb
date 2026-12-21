@@ -8,7 +8,7 @@ use crate::common::{
     is_false, Day, Direction, EdgeId, Lifecycle, NodeId, ReadParams, Source, Span, Tx, VersionId,
 };
 use crate::pack::{NodeOut, ResponseContext, VersionOut};
-use crate::projection::{EdgeDetails, VersionDetails, VersionProjection};
+use crate::projection::{EdgeDetails, EdgeProjection, VersionDetails, VersionProjection};
 use crate::scan::ScanBudget;
 
 /// A lookup request (spec 08 §5.2).
@@ -315,13 +315,13 @@ pub struct TraverseRequest {
     /// Opt-in edge metadata: `include_attrs` adds `attrs`, and
     /// `include_reviews`, `include_created_by`, `include_committed_at` and
     /// `include_batch_id` add the [`EdgeDetails`] fields. Every entry carries
-    /// `created_tx`; `include_facets` is rejected (edges have no facets).
+    /// `created_tx`.
     #[serde(flatten)]
-    pub projection: VersionProjection,
+    pub projection: EdgeProjection,
 }
 
 read_builders!(TraverseRequest);
-projection_builders!(TraverseRequest);
+projection_builders!(edges TraverseRequest);
 
 impl TraverseRequest {
     /// A traverse of `node` in `direction`.

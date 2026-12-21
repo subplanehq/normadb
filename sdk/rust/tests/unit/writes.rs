@@ -1,7 +1,7 @@
 use normadb_client::{
-    chunk_paragraphs, ChangeSet, CompactRequest, ErrorKind, InputEdge, InputState, Lifecycle,
-    MissingPolicy, MutateStateChange, ReviewItem, RollbackRequest, StatePatchSet, SyncEdge,
-    SyncItem, SyncRequest, SyncScopeFilter, TargetId, VerifyCheck,
+    chunk_paragraphs, ChangeSet, CompactRequest, ErasureTarget, ErrorKind, InputEdge, InputState,
+    Lifecycle, MissingPolicy, MutateStateChange, ReviewItem, RollbackRequest, StatePatchSet,
+    SyncEdge, SyncItem, SyncRequest, SyncScopeFilter, TargetId, VerifyCheck,
 };
 use serde_json::{json, Value};
 
@@ -128,7 +128,10 @@ async fn interactive_writes_send_their_shapes() {
     assert_eq!(rv.review_ids, vec![BIG]);
     assert_eq!(rv.rejected, vec![TargetId::edge(5)]);
     let er = db
-        .erase([TargetId::node(7), TargetId::node_attrs(8)], "gdpr")
+        .erase(
+            [ErasureTarget::node(7), ErasureTarget::node_attrs(8)],
+            "gdpr",
+        )
         .idempotency_key("er-1")
         .await
         .unwrap();
@@ -248,7 +251,7 @@ async fn writes_validate_locally_before_any_request() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), "invariant_violation");
-    assert!(db.erase([TargetId::node(1)], " ").await.is_err());
+    assert!(db.erase([ErasureTarget::node(1)], " ").await.is_err());
     assert!(m.seen().is_empty());
 
     let e = db

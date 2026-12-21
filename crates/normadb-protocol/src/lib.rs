@@ -36,9 +36,9 @@ pub use admin::{
 pub use batch::{AssignedIds, BatchState, BatchStatus, CommitOutcome, OpenBatchRequest};
 pub use batch_ids::{idempotency_batch_id, sync_batch_id};
 pub use common::{
-    redact_url, Day, Direction, EdgeId, Lifecycle, LocalSpan, MentionId, NodeId, PackEcho,
-    PatchField, ReadParams, Source, Span, TargetType, TimestampUs, Tx, Verdict, VerifyCheck,
-    VersionId,
+    redact_url, Day, Direction, EdgeId, ErasureTargetType, Lifecycle, LocalSpan, MentionId, NodeId,
+    PackEcho, PatchField, ReadParams, Source, Span, TargetType, TimestampUs, Tx, Verdict,
+    VerifyCheck, VersionId,
 };
 pub use drafts::{
     CreateDraftRequest, Draft, DraftCreated, DraftDeleted, DraftPreview, DraftSummary,
@@ -46,7 +46,8 @@ pub use drafts::{
 };
 pub use error::{ErrorBody, ErrorDetail};
 pub use input::{
-    InputAcl, InputSpan, InputState, InputTable, ItemRef, StatePatchSet, TargetId, TargetRef,
+    ErasureTarget, InputAcl, InputEdgeState, InputSpan, InputState, InputTable, ItemRef,
+    StatePatchSet, TargetId, TargetRef,
 };
 pub use lookup::{
     EdgeStateOut, EffectiveInterval, LookupCurrentVersion, LookupHistoryVersion, LookupRequest,
@@ -64,8 +65,8 @@ pub use pack::{
     VersionOut,
 };
 pub use projection::{
-    AttrSelection, EdgeDetails, VersionDetails, VersionProjection, VersionReviewOut,
-    MAX_INCLUDE_ATTR_KEYS,
+    AttrSelection, EdgeDetails, EdgeProjection, VersionDetails, VersionProjection,
+    VersionReviewOut, MAX_INCLUDE_ATTR_KEYS,
 };
 pub use query::{
     AuditRecord, BudgetConfig, ClosureRef, QueryFilter, QueryInput, QueryRequest, QueryResult,

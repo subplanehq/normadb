@@ -436,13 +436,6 @@ async fn edge_reads_send_and_parse_the_edge_metadata_projection() {
         assert_eq!(sent[key], json!(true), "{key}");
     }
     assert!(sent.get("include_attrs").is_none());
-    let err = db
-        .traverse("/s", Direction::Out)
-        .include_facets(true)
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Validation);
-    assert_eq!(m.seen().len(), 1, "rejected before sending");
 }
 
 #[tokio::test]

@@ -14,8 +14,8 @@ use crate::transport::Call;
 use crate::view::{DbTarget, ReadView};
 use crate::writes::{Erase, Mutate, Retract, Review, StateUpdate, SyncCall};
 use normadb_protocol::{
-    EdgeId, HeadResponse, InputRedirect, InputResolution, Lifecycle, MentionId, MutateRequest,
-    ReviewItem, SyncRequest, TargetId, VersionId,
+    EdgeId, ErasureTarget, HeadResponse, InputRedirect, InputResolution, Lifecycle, MentionId,
+    MutateRequest, ReviewItem, SyncRequest, TargetId, VersionId,
 };
 
 /// One database: the core reads (it dereferences to a [`ReadView`] with no
@@ -174,13 +174,18 @@ impl<M: ResponseMode> Database<M> {
         Review::new(self, item)
     }
 
-    /// Erases items (`POST /erase`).
-    pub fn erase(
+    /// Erases items (`POST /erase`): versions, edges and mentions by
+    /// [`TargetId`], nodes and node attributes by [`ErasureTarget`].
+    pub fn erase<T: Into<ErasureTarget>>(
         &self,
-        targets: impl IntoIterator<Item = TargetId>,
+        targets: impl IntoIterator<Item = T>,
         reason: impl Into<String>,
     ) -> Erase<'_, M> {
-        Erase::new(self, targets.into_iter().collect(), reason.into())
+        Erase::new(
+            self,
+            targets.into_iter().map(Into::into).collect(),
+            reason.into(),
+        )
     }
 
     /// Resolves mention `mention` to node `node_uri`, as a one-row mutation.

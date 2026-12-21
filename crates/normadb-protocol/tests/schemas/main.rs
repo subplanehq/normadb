@@ -61,7 +61,8 @@ fn contracts() -> Vec<(&'static str, &'static str, Generated)> {
         "batch-input" "/$defs/target_ref" => TargetRef Send,
         "batch-input" "/$defs/span" => InputSpan Send,
         "batch-input" "/$defs/acl" => InputAcl Send,
-        "batch-input" "/$defs/edge_state" => InputState Send,
+        "batch-input" "/$defs/state" => InputState Send,
+        "batch-input" "/$defs/edge_state" => InputEdgeState Send,
         "batch-input" "/$defs/source" => Source Send,
         "batch-input" "/$defs/open_batch" => OpenBatchRequest Send,
         "batch-input" "/$defs/nodes" => InputNode Send,
@@ -75,6 +76,7 @@ fn contracts() -> Vec<(&'static str, &'static str, Generated)> {
         "batch-input" "/$defs/resolutions" => InputResolution Send,
         "batch-input" "/$defs/redirects" => InputRedirect Send,
         "batch-input" "/$defs/erasures" => InputErasure Send,
+        "batch-input" "/$defs/erasures/properties/target" => ErasureTarget Send,
         "batch-input" "/$defs/batch_status" => BatchStatus Receive,
         "database-admin" "/$defs/pack" => PackEcho Receive,
         "database-admin" "/$defs/create_request" => CreateDatabaseRequest Send,
@@ -166,39 +168,14 @@ fn published() -> BTreeMap<String, Value> {
 /// schemas: the published location, the exact difference and why.
 const KNOWN: &[(&str, &str, &str)] = &[
     (
-        "batch-input#/$defs/state",
-        r#"properties differ: only generated ["end_asserted_at"], only published []"#,
-        "InputState serves version and edge rows; end_asserted_at belongs to edge_state only",
-    ),
-    (
-        "batch-input#/$defs/target_id/properties/type",
-        r#"the SDK sends ["\"node\"", "\"node_attrs\""], outside the other side's enum"#,
-        "TargetType is shared with erasure targets; reviews and state changes take version, edge or mention",
-    ),
-    (
-        "batch-input#/$defs/target_ref",
-        r#"generated alternative {id,ref,type} has no published counterpart"#,
-        "TargetRef keeps id and ref optional; the wire takes exactly one of them",
-    ),
-    (
-        "batch-input#/$defs/target_ref",
-        r#"published alternative {id,type} has no generated counterpart"#,
-        "TargetRef keeps id and ref optional; the wire takes exactly one of them",
-    ),
-    (
-        "batch-input#/$defs/target_ref",
-        r#"published alternative {ref,type} has no generated counterpart"#,
-        "TargetRef keeps id and ref optional; the wire takes exactly one of them",
-    ),
-    (
         "draft#/$defs/summary",
         r#"properties differ: only generated [], only published ["acl"]"#,
-        "DraftCreated is the create response, which omits acl",
+        "the published summary covers create, list and save; DraftCreated is the create response, which never carries acl",
     ),
     (
         "draft#/$defs/summary",
         r#"the SDK requires ["acl"], which the server may omit"#,
-        "DraftSummary is the list and save response, which always carry acl",
+        "the published summary covers create, list and save; DraftSummary is the list and save response, which always carries acl",
     ),
     (
         "evidence-pack#",
@@ -213,17 +190,17 @@ const KNOWN: &[(&str, &str, &str)] = &[
     (
         "evidence-pack#/$defs/version",
         r#"properties differ: only generated ["text"], only published []"#,
-        "lookup adds text to the published version under include_text",
+        "the published version is the pack version; lookup adds text under include_text outside it (LookupCurrentVersion)",
     ),
     (
         "evidence-pack#/$defs/version",
         r#"properties differ: only generated [], only published ["state_hash"]"#,
-        "state_hash is returned by lookup at the head only (LookupCurrentVersion)",
+        "the published version also covers lookup at the head, which adds state_hash; pack versions never carry it (VersionOut)",
     ),
     (
-        "query-request#/$defs/traverse_request",
-        r#"properties differ: only generated ["include_facets"], only published []"#,
-        "TraverseRequest shares VersionProjection; traverse answers include_facets with 400",
+        "sync-request#/$defs/state_hash/properties/target_type",
+        r#"the server sends ["\"node\"", "\"node_attrs\""], outside the other side's enum"#,
+        "the published enum lists every engine target type; only versions and edges have state, so the server never hashes a node",
     ),
 ];
 

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::common::{is_false, Source, Tx};
-use crate::input::{InputSpan, InputState, StatePatchSet, TargetId};
+use crate::input::{ErasureTarget, InputSpan, InputState, StatePatchSet};
 use crate::rows::{
     InputEdge, InputErasure, InputMention, InputNode, InputPassage, InputRedirect, InputResolution,
     InputReview, InputStateChange, InputVector, InputVersion,
@@ -568,7 +568,7 @@ pub struct RollbackRequest {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EraseRequest {
     /// Items to erase.
-    pub targets: Vec<TargetId>,
+    pub targets: Vec<ErasureTarget>,
     /// Why.
     pub reason: String,
     /// Run the erasure pipeline now.

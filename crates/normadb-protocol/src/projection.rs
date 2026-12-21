@@ -217,6 +217,34 @@ impl VersionProjection {
     }
 }
 
+/// The opt-in edge metadata fields a traverse asks for: a
+/// [`VersionProjection`] without `include_facets`, since edges have no
+/// facets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct EdgeProjection {
+    /// Return each edge's `attrs`: all of them or the listed keys.
+    #[serde(default, skip_serializing_if = "AttrSelection::is_none")]
+    pub include_attrs: AttrSelection,
+    /// Return each edge's `reviews`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_reviews: bool,
+    /// Return each edge's `created_by`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_created_by: bool,
+    /// Accepted for symmetry with versions; every entry carries
+    /// `created_tx`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_created_tx: bool,
+    /// Return the commit time of each edge's `created_tx` and of each
+    /// returned review's `tx`, as `committed_at`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_committed_at: bool,
+    /// Return the batch that created each edge, as `batch_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_batch_id: bool,
+}
+
 /// The projected version metadata fields, flattened into version responses.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

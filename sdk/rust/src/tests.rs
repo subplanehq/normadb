@@ -45,7 +45,7 @@ fn futures_are_send() -> Result<()> {
     assert_send(&db.update_version_state(1).valid_to("2030-01-01").send());
     assert_send(&db.retract_edge(1).send());
     assert_send(&db.review(ReviewItem::approve(TargetId::version(1))).send());
-    assert_send(&db.erase([TargetId::node(1)], "r").send());
+    assert_send(&db.erase([ErasureTarget::node(1)], "r").send());
     assert_send(&db.resolve_mention(1, "/a"));
     assert_send(&db.redirect_node("/a", "/b"));
     assert_send(&db.pin().send());

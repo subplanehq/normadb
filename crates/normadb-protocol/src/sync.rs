@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::AssignedIds;
 use crate::common::{is_false, Day, Source, TargetType, Tx, VersionId};
 use crate::error::ErrorDetail;
-use crate::input::{InputSpan, InputState};
+use crate::input::{InputEdgeState, InputSpan, InputState};
 
 /// What a sync does with the items it leaves out.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,8 +266,8 @@ pub struct SyncEdge {
     pub attrs: BTreeMap<String, String>,
     /// Provenance.
     pub source: Source,
-    /// The desired state (may carry `end_asserted_at`).
-    pub state: InputState,
+    /// The desired state.
+    pub state: InputEdgeState,
     /// Distinguishes parallel edges of one kind between two nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_key: Option<String>,
@@ -287,14 +287,14 @@ impl SyncEdge {
         src_uri: impl Into<String>,
         dst_uri: impl Into<String>,
         source: Source,
-        state: InputState,
+        state: impl Into<InputEdgeState>,
     ) -> Self {
         Self {
             kind: kind.into(),
             src_uri: src_uri.into(),
             dst_uri: dst_uri.into(),
             source,
-            state,
+            state: state.into(),
             ..Self::default()
         }
     }
