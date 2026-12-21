@@ -1405,6 +1405,7 @@ dependencies = [
  "normadb-write",
  "parking_lot",
  "parquet",
+ "proptest",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1661,6 +1662,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "hex",
+ "proptest",
  "ryu",
  "serde",
  "serde_json",
