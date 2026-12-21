@@ -519,8 +519,27 @@ fn spawn_loop(
     })
 }
 
+/// Logs one warning naming the intervals without which nothing merges
+/// segments or deletes files.
+fn warn_if_nothing_reclaims(cfg: &MaintenanceConfig) {
+    let unset: Vec<&str> = [
+        ("compact_interval_secs", cfg.compact_interval()),
+        ("gc_interval_secs", cfg.gc_interval()),
+    ]
+    .into_iter()
+    .filter_map(|(key, every)| every.is_none().then_some(key))
+    .collect();
+    if !unset.is_empty() {
+        tracing::warn!(
+            unset = unset.join(", "),
+            "[maintenance] leaves these intervals unset: storage grows and erased content stays in its files until compaction and GC run"
+        );
+    }
+}
+
 /// Spawns one loop per enabled task. Returns no task without the committer
-/// role or when every interval is disabled.
+/// role or when every interval is disabled; with the role, a missing
+/// compaction or GC interval is logged as a warning.
 ///
 /// Each loop stops once `stop` turns `true` (the server's cancellation
 /// signal); a run in progress finishes first, so join the handles to wait
@@ -528,9 +547,10 @@ fn spawn_loop(
 #[must_use = "join the handles on shutdown to wait for runs in progress"]
 pub fn spawn(state: &Arc<AppState>, stop: &watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
     let cfg = &state.config.maintenance;
-    if !state.has_role(crate::config::Role::Committer) || !cfg.any_enabled() {
+    if !state.has_role(crate::config::Role::Committer) {
         return Vec::new();
     }
+    warn_if_nothing_reclaims(cfg);
     [
         (MaintenanceTask::WalFlush, cfg.wal_flush_interval()),
         (MaintenanceTask::Compact, cfg.compact_interval()),

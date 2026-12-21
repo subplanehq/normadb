@@ -48,6 +48,42 @@ ends. One that does not fit is refused at once with a retryable
 `unavailable` (503, `Retry-After`); requests without a body, the health
 probes and `/metrics` among them, reserve nothing.
 
+## Maintenance
+
+Compaction, garbage collection and verification run in the background only
+when `[maintenance]` sets their interval, and only in a process with the
+`committer` role. **Every interval is off by default**: segments then pile
+up, and replaced files and erased content stay in the store. Such a process
+logs one warning at start-up when the compaction or the GC interval is
+missing. They are not on by default because GC deletes the files of commits
+older than the database's `retention_secs`, and because a compaction starts a
+committer, which takes over from one running in another process: with several
+processes on one database, set the intervals only on the one that commits.
+
+```toml
+maintenance_concurrency = 4
+
+[maintenance]
+wal_flush_interval_secs = 60
+compact_interval_secs = 300
+gc_interval_secs = 3600
+verify_interval_secs = 86400
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `wal_flush_interval_secs` | off | Flush the write-ahead log to a segment once a `wal.flush_max_*` threshold of the database is met. |
+| `compact_interval_secs` | off | Run the database's compaction policy, which also rewrites segments that hold erased content. |
+| `gc_interval_secs` | off | Plan the deletion of unreferenced files, and delete those of plans older than the database's `grace_secs`. |
+| `verify_interval_secs` | off | Run `verify_checks` and log an error on a failure. |
+| `compact_min_segments` | unset | Also compact everything into one segment when the policy picks nothing and at least this many (2 or more) are live. |
+| `verify_checks` | `["chain", "files", "invariants"]` | `rebuild` and `oracle` are expensive and opt-in. |
+| `maintenance_concurrency` (top level) | 4 | Background runs at once across the process. |
+
+Each `*_secs` interval has an `*_ms` twin that takes precedence; 0 turns the
+task off. Without a schedule, run `normad compact`, then `normad gc` and,
+once the grace has passed, `normad gc --sweep` on the storage URL.
+
 ## Read cache
 
 Each database reads through a verified block cache (256 KiB blocks), shared

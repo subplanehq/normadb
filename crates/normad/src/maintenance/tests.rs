@@ -11,6 +11,8 @@ use normadb_write::commit::{current_state_hash, GroupOp};
 use serde_json::json;
 
 use super::*;
+use crate::auth::Verifier;
+use crate::config::{Role, ServerConfig};
 use crate::state::HeadState;
 
 const KT: &str = include_str!("../../../normadb-write/tests/common/kt.pack.toml");
@@ -342,4 +344,52 @@ async fn a_reader_advances_its_head_state_across_commits_with_the_same_state_has
         prev = base;
     }
     assert!(reader.running_committer().is_none());
+}
+
+fn warnings_at_start(roles: &[Role], maintenance: MaintenanceConfig) -> Vec<String> {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+        .finish();
+    let config = ServerConfig {
+        roles: roles.to_vec(),
+        maintenance,
+        ..ServerConfig::default()
+    };
+    let verifier = Verifier::from_config(&config.auth).unwrap();
+    let state = Arc::new(AppState::new(config, verifier));
+    let (_stop, stopped) = watch::channel(false);
+    tracing::subscriber::with_default(subscriber, || drop(spawn(&state, &stopped)));
+    std::fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_committer_without_compaction_or_gc_warns_once_at_start() {
+    let hour = Some(3600);
+    let compact_only = MaintenanceConfig {
+        compact_interval_secs: hour,
+        ..MaintenanceConfig::default()
+    };
+    let both = MaintenanceConfig {
+        gc_interval_secs: hour,
+        ..compact_only.clone()
+    };
+    let none = warnings_at_start(&[Role::Committer], MaintenanceConfig::default());
+    assert_eq!(none.len(), 1, "{none:?}");
+    assert!(none[0].contains("compact_interval_secs") && none[0].contains("gc_interval_secs"));
+    let no_gc = warnings_at_start(&[Role::Committer], compact_only);
+    assert_eq!(no_gc.len(), 1, "{no_gc:?}");
+    assert!(!no_gc[0].contains("compact_interval_secs") && no_gc[0].contains("gc_interval_secs"));
+    let nothing: [String; 0] = [];
+    assert_eq!(warnings_at_start(&[Role::Committer], both), nothing);
+    assert_eq!(
+        warnings_at_start(&[Role::Query], MaintenanceConfig::default()),
+        nothing
+    );
 }
