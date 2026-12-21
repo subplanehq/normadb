@@ -35,7 +35,6 @@ pub mod wal_flush;
 mod content;
 mod fanout;
 mod gc_delete;
-mod kway;
 mod wal_context;
 
 pub use content::RemovedContent;

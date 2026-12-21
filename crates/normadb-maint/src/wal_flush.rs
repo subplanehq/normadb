@@ -31,7 +31,7 @@ use normadb_write::commit::{is_flush_removal_conflict, Committer, LexicalStatsDe
 use serde::{Deserialize, Serialize};
 
 use crate::compaction::{effective_max_segment_passages, CompactionOutcome, CompactionReason};
-use crate::content::{strip_removed_content, Removal};
+use crate::content::{merge_into, strip_removed_content, Removal};
 use crate::wal_context::SegmentsContext;
 
 /// What asks for a write-ahead log flush.
@@ -231,27 +231,6 @@ pub async fn run_wal_flush(
     Box::pin(execute_wal_flush(committer, &plan))
         .await
         .map(Some)
-}
-
-fn merge_into(into: &mut SegmentData, d: SegmentData) {
-    into.nodes.extend(d.nodes);
-    into.uri_aliases.extend(d.uri_aliases);
-    into.node_state.extend(d.node_state);
-    into.versions.extend(d.versions);
-    into.text_blocks.extend(d.text_blocks);
-    into.version_state.extend(d.version_state);
-    into.passages.extend(d.passages);
-    for (space, rows) in d.vectors {
-        into.vectors.entry(space).or_default().extend(rows);
-    }
-    into.edges.extend(d.edges);
-    into.edge_state.extend(d.edge_state);
-    into.mentions.extend(d.mentions);
-    into.mention_state.extend(d.mention_state);
-    into.reviews.extend(d.reviews);
-    into.acl_sets.extend(d.acl_sets);
-    into.erasures.extend(d.erasures);
-    into.withdrawals.extend(d.withdrawals);
 }
 
 /// Deletes the files of a flush output that will never be committed, so

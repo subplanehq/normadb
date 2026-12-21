@@ -5,18 +5,18 @@ use normadb_sidecar::TempLocation;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry, SegmentRowCounts};
 use normadb_types::{ErrorCode, MentionId, NormaError, Result, SegmentId, Sha256, TimestampUs, Tx};
 use normadb_write::build::segment::{
-    build_all_sidecars_streamed, check_segment_passages, lexical_stats_only, sort_segment_data,
-    write_segment_to_store_streamed, EmptyContext, LoadScope, SegmentData, SidecarBuildContext,
-    DEFAULT_MAX_SEGMENT_PASSAGES,
+    build_all_sidecars_streamed, check_segment_passages, lexical_stats_only, load_segment_data,
+    sort_segment_data, write_segment_to_store_streamed, EmptyContext, LoadScope, SegmentData,
+    SidecarBuildContext, DEFAULT_MAX_SEGMENT_PASSAGES,
 };
 use normadb_write::build::{PackAnalyzers, ReservationRequest};
 use normadb_write::commit::{Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::content::{
-    add_stats, load_segment_map, snapshot_of, strip_removed_content, Removal, RemovedContent,
+    add_stats, load_segment_map, merge_into, snapshot_of, strip_removed_content, Removal,
+    RemovedContent,
 };
-use crate::kway::load_inputs_streamed;
 
 use super::fold::{further_homes, rehome_vectors, row_txs, Protected};
 use super::plan::{effective_max_segment_passages, is_merge, CompactionPlan, CompactionReason};
@@ -238,18 +238,14 @@ pub async fn execute_compaction(
             }
         }
     }
-    let input_entries: Vec<SegmentEntry> = base
-        .segments
-        .iter()
-        .filter(|s| inputs.contains(&s.id))
-        .cloned()
-        .collect();
-    let mut data = Box::pin(load_inputs_streamed(store, &input_entries)).await?;
     let analyzers = PackAnalyzers::compile(&pack)?;
-    let mut stats = LexicalStatsDelta {
-        removed: lexical_stats_only(&analyzers, &data)?,
-        ..LexicalStatsDelta::default()
-    };
+    let mut stats = LexicalStatsDelta::default();
+    let mut data = SegmentData::default();
+    for s in base.segments.iter().filter(|s| inputs.contains(&s.id)) {
+        let d = load_segment_data(store, s, LoadScope::All).await?;
+        add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, &d)?);
+        merge_into(&mut data, d);
+    }
     let removed_content = strip_removed_content(&mut data, &removal);
     if is_merge(plan.reason, inputs.len()) {
         check_segment_passages(data.passages.len(), DEFAULT_MAX_SEGMENT_PASSAGES)?;
