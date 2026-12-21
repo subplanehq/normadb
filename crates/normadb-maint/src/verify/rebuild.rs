@@ -21,7 +21,8 @@
 //! * **Lexical totals.** Once every sidecar matches, the head's
 //!   `lexical_stats` must equal the sum of what each live segment and
 //!   write-ahead log entry contributes, computed from its rows. Lexical
-//!   scores use these totals, and a layout rebuild recomputes them.
+//!   scores use these totals. Compacting every segment while the log is
+//!   empty, or a layout rebuild, corrects totals that are too low.
 //! * **Block digests.** Every live segment's block digests sidecar is
 //!   rebuilt from the bytes of the canonical files and sidecars it covers,
 //!   read straight from the store, and compared with the recorded hash. A

@@ -12,11 +12,14 @@ use std::sync::Arc;
 use bytes::Bytes;
 use common::*;
 use futures::stream::BoxStream;
-use normadb_maint::{apply_pack_change, verify, VerifyCheck, VerifyReport};
+use normadb_maint::{
+    apply_pack_change, compact_all, execute_compaction, execute_wal_flush, select_wal_flush_plan,
+    verify, VerifyCheck, VerifyReport, WalFlushTrigger,
+};
 use normadb_pack::DomainPack;
 use normadb_store::{layout, DatabaseStore, ObjectStoreClient};
-use normadb_types::{DbSettings, Tx};
-use normadb_write::commit::{create_database, GroupOp};
+use normadb_types::{DbSettings, TimestampUs, Tx};
+use normadb_write::commit::{create_database, Committer, GroupOp};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -149,6 +152,16 @@ async fn lexical_totals_that_differ_from_the_rows_are_reported() {
     let issues = &r.check(VerifyCheck::Rebuild).unwrap().issues;
     assert_eq!(rules(&r, VerifyCheck::Rebuild), ["lexical_stats"]);
     assert_eq!(issues[0].target.as_deref(), Some("body"), "{issues:#?}");
+
+    let c = Committer::start(Arc::clone(&store), "writer-2")
+        .await
+        .unwrap();
+    let flush = select_wal_flush_plan(&head, WalFlushTrigger::Force, TimestampUs::now()).unwrap();
+    execute_wal_flush(&c, &flush).await.unwrap();
+    let all = compact_all(&store.read_head(None).await.unwrap().0).unwrap();
+    execute_compaction(&c, &all).await.unwrap();
+    let r = verify(&store, &VerifyCheck::ALL).await.unwrap();
+    assert!(r.passed, "compacting every segment recounts them: {r:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

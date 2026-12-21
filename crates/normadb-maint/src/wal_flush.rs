@@ -19,14 +19,11 @@
 //! byte. The committer materializes the state patches of the output and of
 //! every segment a flushed delta patch targets.
 
-use std::collections::BTreeMap;
-
-use normadb_pack::DomainPack;
 use normadb_sidecar::TempLocation;
 use normadb_store::{is_missing_object, DatabaseStore, Manifest, WalEntry};
-use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, TimestampUs, Tx};
+use normadb_types::{ErrorCode, NormaError, Result, SegmentId, TimestampUs, Tx};
 use normadb_write::build::segment::{
-    build_all_sidecars_streamed, build_all_sidecars_with, load_wal_data, sort_segment_data,
+    build_all_sidecars_streamed, lexical_stats_only, load_wal_data, sort_segment_data,
     write_segment_to_store_streamed, EmptyContext, SegmentData, SidecarBuildContext,
 };
 use normadb_write::build::{PackAnalyzers, ReservationRequest};
@@ -257,18 +254,6 @@ fn merge_into(into: &mut SegmentData, d: SegmentData) {
     into.withdrawals.extend(d.withdrawals);
 }
 
-fn lexical_stats_of(
-    mut data: SegmentData,
-    ctx: &SidecarBuildContext,
-    pack: &DomainPack,
-    analyzers: &PackAnalyzers,
-    epoch: LayoutEpoch,
-    id: SegmentId,
-) -> Result<BTreeMap<String, normadb_store::LexicalFieldStats>> {
-    sort_segment_data(&mut data, &ctx.valid_from_map())?;
-    Ok(build_all_sidecars_with(&data, ctx, pack, analyzers, epoch, id)?.lexical_stats)
-}
-
 /// Deletes the files of a flush output that will never be committed, so
 /// content removed during its build does not wait for GC. A failed delete
 /// leaves the file to GC.
@@ -355,10 +340,13 @@ async fn build_and_commit(committer: &Committer, plan: &WalFlushPlan) -> Result<
         merge_into(&mut data, load_wal_data(store, w).await?);
     }
     let removal = Removal::for_rows(&data, &*snap);
-    let unstripped = data.clone();
+    let analyzers = PackAnalyzers::compile(&pack)?;
+    let mut stats = LexicalStatsDelta::default();
+    if !removal.is_empty() {
+        stats.removed = lexical_stats_only(&analyzers, &data)?;
+    }
     let removed_content = strip_removed_content(&mut data, &removal);
     let stripped = Removal::for_rows(&data, &*snap);
-    let analyzers = PackAnalyzers::compile(&pack)?;
     let mut others = base
         .get()
         .checked_sub(1)
@@ -383,29 +371,9 @@ async fn build_and_commit(committer: &Committer, plan: &WalFlushPlan) -> Result<
         &location,
     )?;
     drop(ctx);
-    let added_stats = std::mem::take(&mut sidecars.lexical_stats);
-    let stats = if removed_content == crate::RemovedContent::default() {
-        LexicalStatsDelta::default()
-    } else {
-        let removed = {
-            let ctx = match &others {
-                Some(o) => SidecarBuildContext::derive(&unstripped, o)?,
-                None => SidecarBuildContext::derive(&unstripped, &EmptyContext)?,
-            };
-            lexical_stats_of(
-                unstripped,
-                &ctx,
-                &pack,
-                &analyzers,
-                head.layout_epoch,
-                out_id,
-            )?
-        };
-        LexicalStatsDelta {
-            removed,
-            added: added_stats,
-        }
-    };
+    if !removal.is_empty() {
+        stats.added = std::mem::take(&mut sidecars.lexical_stats);
+    }
     drop(others);
     drop(snap);
     let entry = Box::pin(write_segment_to_store_streamed(

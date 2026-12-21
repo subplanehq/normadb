@@ -5,9 +5,9 @@ use normadb_sidecar::TempLocation;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry, SegmentRowCounts};
 use normadb_types::{ErrorCode, MentionId, NormaError, Result, SegmentId, Sha256, TimestampUs, Tx};
 use normadb_write::build::segment::{
-    build_all_sidecars_streamed, check_segment_passages, rebuild_segment_sidecars_from_canonical,
-    sort_segment_data, write_segment_to_store_streamed, EmptyContext, LoadScope, SegmentData,
-    SidecarBuildContext, DEFAULT_MAX_SEGMENT_PASSAGES,
+    build_all_sidecars_streamed, check_segment_passages, lexical_stats_only, sort_segment_data,
+    write_segment_to_store_streamed, EmptyContext, LoadScope, SegmentData, SidecarBuildContext,
+    DEFAULT_MAX_SEGMENT_PASSAGES,
 };
 use normadb_write::build::{PackAnalyzers, ReservationRequest};
 use normadb_write::commit::{Committer, LexicalStatsDelta};
@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use crate::content::{
     add_stats, load_segment_map, snapshot_of, strip_removed_content, Removal, RemovedContent,
 };
-use crate::fanout::{try_join_ordered, REBUILD_CONCURRENCY};
 use crate::kway::load_inputs_streamed;
 
 use super::fold::{further_homes, rehome_vectors, row_txs, Protected};
@@ -94,6 +93,7 @@ async fn write_output(
     store: &DatabaseStore,
     base: &Manifest,
     pack: &DomainPack,
+    analyzers: &PackAnalyzers,
     data: &mut SegmentData,
     others: &[(SegmentId, &SegmentData)],
     out: OutputSpec,
@@ -109,13 +109,12 @@ async fn write_output(
         None => SidecarBuildContext::derive(data, &EmptyContext)?,
     };
     sort_segment_data(data, &ctx.valid_from_map())?;
-    let analyzers = PackAnalyzers::compile(pack)?;
     let location = TempLocation::system();
     let mut sidecars = build_all_sidecars_streamed(
         data,
         &ctx,
         pack,
-        &analyzers,
+        analyzers,
         base.layout_epoch,
         out.id,
         &location,
@@ -136,30 +135,6 @@ async fn write_output(
     ))
     .await?;
     Ok(Some((entry, stats)))
-}
-
-/// What `inputs` contributed to the head's lexical statistics, recomputed
-/// by rebuilding their sidecars from canonical rows at `base`.
-async fn lexical_stats_of(
-    store: &DatabaseStore,
-    base: &Manifest,
-    pack: &DomainPack,
-    inputs: &[SegmentId],
-) -> Result<BTreeMap<String, LexicalFieldStats>> {
-    let rebuilds: Vec<_> = inputs
-        .iter()
-        .map(|&id| async move {
-            rebuild_segment_sidecars_from_canonical(store, base, pack, id, base.layout_epoch)
-                .await
-                .map(|built| built.lexical_stats)
-        })
-        .collect();
-    let per_input = try_join_ordered(rebuilds, REBUILD_CONCURRENCY).await?;
-    let mut in_stats = BTreeMap::new();
-    for s in &per_input {
-        add_stats(&mut in_stats, s);
-    }
-    Ok(in_stats)
 }
 
 /// Runs a compaction (spec 07 §2.2, §2.3) and commits it.
@@ -270,6 +245,11 @@ pub async fn execute_compaction(
         .cloned()
         .collect();
     let mut data = Box::pin(load_inputs_streamed(store, &input_entries)).await?;
+    let analyzers = PackAnalyzers::compile(&pack)?;
+    let mut stats = LexicalStatsDelta {
+        removed: lexical_stats_only(&analyzers, &data)?,
+        ..LexicalStatsDelta::default()
+    };
     let removed_content = strip_removed_content(&mut data, &removal);
     if is_merge(plan.reason, inputs.len()) {
         check_segment_passages(data.passages.len(), DEFAULT_MAX_SEGMENT_PASSAGES)?;
@@ -295,24 +275,18 @@ pub async fn execute_compaction(
         tx_max,
     };
     let built = Box::pin(write_output(
-        store, &base, &pack, &mut data, &others, output,
+        store, &base, &pack, &analyzers, &mut data, &others, output,
     ))
     .await?;
     drop(others);
     let mut added = Vec::new();
-    let mut out_stats = BTreeMap::new();
     let mut rows = SegmentRowCounts::default();
-    if let Some((entry, stats)) = built {
-        out_stats = stats;
+    if let Some((entry, contributed)) = built {
+        stats.added = contributed;
         rows = entry.rows;
         added.push(entry);
     }
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
-    let stats = LexicalStatsDelta {
-        removed: lexical_stats_of(store, &base, &pack, &removed).await?,
-        added: out_stats,
-    };
-
     let (m, sha) = committer
         .commit_compaction(&base, &removed, added, &stats)
         .await?;
@@ -348,8 +322,7 @@ pub async fn execute_compaction(
 /// compaction output's, against the other live segments after the commit
 /// (the other outputs included), so the moved vectors get slots in the
 /// vector sidecar of their passages' segment. An output left without rows is
-/// dropped. `lexical_stats` change only when stripping changed a passage or
-/// a title.
+/// dropped.
 async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<CompactionOutcome> {
     let store: &DatabaseStore = committer.store();
     let (base, _) = store.read_head(None).await?;
@@ -394,13 +367,13 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
         data.extend(load_segment_map(store, &further, LoadScope::All).await?);
     }
 
-    let passages_in: usize = data.values().map(|d| d.passages.len()).sum();
+    let analyzers = PackAnalyzers::compile(&pack)?;
+    let mut stats = LexicalStatsDelta::default();
     let mut removed_content = RemovedContent::default();
     for d in data.values_mut() {
+        add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, d)?);
         removed_content.absorb(strip_removed_content(d, &removal));
     }
-    let lexical_changed = removed_content.versions > 0
-        || data.values().map(|d| d.passages.len()).sum::<usize>() != passages_in;
     let moved = rehome_vectors(&mut data);
 
     let reservation = committer
@@ -426,7 +399,6 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
         outputs.push((spec, d));
     }
     let mut added = Vec::with_capacity(outputs.len());
-    let mut out_stats = BTreeMap::new();
     let mut rows = SegmentRowCounts::default();
     for i in 0..outputs.len() {
         let (before, rest) = outputs.split_at_mut(i);
@@ -439,9 +411,12 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
             .chain(before.iter().chain(after.iter()).map(|(o, d)| (o.id, d)))
             .collect();
         others.sort_by_key(|(id, _)| *id);
-        let built = Box::pin(write_output(store, &base, &pack, cur, &others, *spec)).await?;
-        if let Some((entry, stats)) = built {
-            add_stats(&mut out_stats, &stats);
+        let built = Box::pin(write_output(
+            store, &base, &pack, &analyzers, cur, &others, *spec,
+        ))
+        .await?;
+        if let Some((entry, contributed)) = built {
+            add_stats(&mut stats.added, &contributed);
             rows.nodes = rows.nodes.saturating_add(entry.rows.nodes);
             rows.versions = rows.versions.saturating_add(entry.rows.versions);
             rows.passages = rows.passages.saturating_add(entry.rows.passages);
@@ -452,14 +427,6 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     drop(outputs);
     drop(meta);
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
-    let stats = if lexical_changed {
-        LexicalStatsDelta {
-            removed: lexical_stats_of(store, &base, &pack, &removed).await?,
-            added: out_stats,
-        }
-    } else {
-        LexicalStatsDelta::default()
-    };
     let outs: Vec<(SegmentId, Tx)> = added.iter().map(|s| (s.id, s.tx_max)).collect();
     let (m, sha) = committer
         .commit_compaction(&base, &removed, added, &stats)
