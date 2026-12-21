@@ -310,7 +310,8 @@ impl Committer {
     }
 
     /// Writes the change log (if any), creates the manifest and writes the
-    /// view (spec 03 §7 steps 6–8).
+    /// view (spec 03 §7 steps 6–8). Once the manifest exists nothing fails
+    /// the commit: it is durable, and only the view is still to come.
     pub(crate) async fn finish_commit(
         &self,
         st: &mut State,
@@ -324,11 +325,9 @@ impl Committer {
         let (prev_drop_tx, next_drop_tx) = self.drop_history(st, m).await?;
         m.prev_drop_tx = prev_drop_tx;
         let m: &Manifest = m;
-        let log_bytes = log
-            .map(|log| encode_change_log(m.db_id, m.tx, log, m.settings.changelog_uris))
-            .transpose()?;
-        if let Some(bytes) = &log_bytes {
-            put_change_log(&self.store, m.tx, bytes.clone()).await?;
+        if let Some(log) = log {
+            let bytes = encode_change_log(m.db_id, m.tx, log, m.settings.changelog_uris)?;
+            put_change_log(&self.store, m.tx, bytes).await?;
         }
         match self.store.commit_manifest(m).await {
             Ok(Some(sha)) => {
@@ -340,9 +339,6 @@ impl Committer {
                 roll_snapshot(st, m, sha);
                 if let Err(e) = write_view(&self.store, m, sha).await {
                     tracing::warn!(tx = %m.tx, error = %e, "view write failed (commit is durable)");
-                }
-                if let Some(bytes) = log_bytes {
-                    put_change_log(&self.store, m.tx, bytes).await?;
                 }
                 Ok(sha)
             }

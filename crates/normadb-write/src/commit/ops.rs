@@ -410,7 +410,7 @@ impl Committer {
         let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc)).await?;
         drop(st);
         Ok(ReviewsOutcome {
-            tx: r.manifest.tx,
+            tx: r.tx,
             manifest_sha256: r.sha,
             batch_id,
             review_ids,
@@ -678,9 +678,9 @@ impl Committer {
         drop(st);
         Ok(CommitOutcome {
             batch_id: rb,
-            tx: r.manifest.tx,
+            tx: r.tx,
             manifest_sha256: r.sha,
-            kind: r.manifest.kind,
+            kind: r.kind,
             idempotent_replay: false,
             assigned: AssignedIds::default(),
             triggered: r.triggered,

@@ -456,8 +456,7 @@ pub fn encode_change_rows(db_id: DbId, rows: &[ChangeRow]) -> Result<Bytes> {
 
 /// Encodes the change log of commit `tx` as the bytes of
 /// `changes/<tx>.parquet`, with node URIs only when `uris`
-/// (`changelog_uris`). The encoding is deterministic, so the bytes can be
-/// written more than once (see [`put_change_log`]).
+/// (`changelog_uris`).
 pub(crate) fn encode_change_log(db_id: DbId, tx: Tx, log: &ChangeLog, uris: bool) -> Result<Bytes> {
     let rows = log.rows(tx, uris);
     let batch = rows_to_batch(&rows)?;
@@ -469,11 +468,11 @@ pub(crate) fn encode_change_log(db_id: DbId, tx: Tx, log: &ChangeLog, uris: bool
     Ok(bytes)
 }
 
-/// Writes already encoded change-log `bytes` to `changes/<tx>.parquet`.
-/// Written before the manifest create; a file left by a writer that lost
-/// the race for `tx` is garbage and is replaced. `Bytes` clones are
-/// reference-counted, so re-asserting the file after the create does not
-/// re-encode it.
+/// Writes already encoded change-log `bytes` to `changes/<tx>.parquet`,
+/// durably and before the manifest create. It replaces what a commit that
+/// was never published left there. No other writer replaces it in turn:
+/// one that still tries for this `tx` was fenced out by the epoch commit
+/// that took it, which has no change log.
 pub(crate) async fn put_change_log(store: &DatabaseStore, tx: Tx, bytes: Bytes) -> Result<()> {
     store
         .client()

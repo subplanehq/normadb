@@ -447,9 +447,9 @@ impl Committer {
                         .ok_or_else(|| NormaError::new(ErrorCode::Unavailable, "no outcome"))?;
                     let o = r?;
                     self.make_durable(published).await?;
-                    let (m, _) = self.store().read_manifest_arc(o.tx).await?;
                     return Ok(FactResult {
-                        manifest: (*m).clone(),
+                        tx: o.tx,
+                        kind: o.kind,
                         sha: o.manifest_sha256,
                         triggered: o.triggered,
                         segments: Vec::new(),

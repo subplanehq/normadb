@@ -340,6 +340,59 @@ impl LocalWriteProbe for StepLog {
     }
 }
 
+/// Fails every sync under `changes/` once the manifest of a commit that
+/// wrote its change log there is published.
+#[derive(Debug, Default)]
+struct FullDisk(std::sync::Mutex<(bool, bool)>);
+
+impl LocalWriteProbe for FullDisk {
+    fn observe(&self, step: &LocalWriteStep<'_>) {
+        if let LocalWriteStep::Renamed { dest, .. } | LocalWriteStep::Linked { dest, .. } = step {
+            let (logged, published) = &mut *self.0.lock().unwrap();
+            let under = |dir: &str| dest.parent().is_some_and(|d| d.ends_with(dir));
+            *logged |= under(layout::CHANGES);
+            *published |= *logged && under(layout::MANIFESTS);
+        }
+    }
+
+    fn before_sync(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.0.lock().unwrap().1 && path.iter().any(|c| c == layout::CHANGES) {
+            return Err(std::io::Error::other("no space left on device"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_durable_commit_is_never_answered_with_a_change_log_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(FullDisk::default());
+    let client =
+        ObjectStoreClient::local_fs_with_probe(dir.path(), Arc::clone(&disk) as _).unwrap();
+    let store = Arc::new(DatabaseStore::new(client));
+    let pack = DomainPack::parse(include_str!("../../../../tests/common/kt.pack.toml")).unwrap();
+    crate::commit::create_database(&store, &pack, None, "creator")
+        .await
+        .unwrap();
+    let who = Identity::new(
+        "alice",
+        "human",
+        Vec::<String>::new(),
+        ["db"],
+        [Permission::Read, Permission::Write],
+    )
+    .unwrap();
+    let c = Committer::start(Arc::clone(&store), "w").await.unwrap();
+    let o = c.stage_build_and_commit(&batch(1), &who).await.unwrap();
+    assert!(
+        disk.0.lock().unwrap().1,
+        "the disk was full after the commit"
+    );
+    assert_eq!(store.read_head(None).await.unwrap().0.tx, o.tx);
+    let log = layout::change_path(o.tx);
+    assert!(store.client().get_opt(&log).await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn a_checkpoint_root_over_a_shard_reverted_by_power_loss_does_not_commit_a_batch_twice() {
     let dir = tempfile::tempdir().unwrap();

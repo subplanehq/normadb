@@ -189,7 +189,8 @@ impl Committer {
         segs.extend(trig_seg.as_ref().map(|(e, _)| e.id));
         tracing::info!(tx = %m.tx, kind = ?m.kind, triggered, "committed");
         Ok(FactResult {
-            manifest: m,
+            tx: m.tx,
+            kind: m.kind,
             sha,
             triggered,
             segments: segs,

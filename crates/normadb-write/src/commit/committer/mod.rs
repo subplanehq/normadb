@@ -54,7 +54,7 @@ use std::sync::Arc;
 use crate::build::{
     ChunkSpillStore, CompactSnapshot, IdReservation, PackAnalyzers, SegmentData, SpillConfig,
 };
-use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry, WalEntry};
+use normadb_store::{DatabaseStore, LexicalFieldStats, SegmentEntry, WalEntry};
 use normadb_types::{BatchId, CommitKind, DbId, NormaError, SegmentId, Sha256, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -280,7 +280,8 @@ pub(crate) struct FactCommit {
 
 /// What a fact commit produced.
 pub(crate) struct FactResult {
-    pub(crate) manifest: Manifest,
+    pub(crate) tx: Tx,
+    pub(crate) kind: CommitKind,
     pub(crate) sha: Sha256,
     pub(crate) triggered: u64,
     pub(crate) segments: Vec<SegmentId>,
