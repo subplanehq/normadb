@@ -32,8 +32,7 @@ use normadb_write::build::{
     SidecarBuildContext, StagedBatch, SupersessionPolicy,
 };
 use normadb_write::commit::{
-    create_database, estimate_ids, CommitOutcome, Committer, ReviewSubmission, ReviewsOutcome,
-    ReviewsRequest,
+    create_database, estimate_ids, CommitOutcome, Committer, GroupOp, ReviewMode, ReviewsOutcome,
 };
 use serde_json::{json, Value};
 
@@ -291,21 +290,7 @@ impl Db {
 
     /// The full state at the head.
     pub async fn snap(&self) -> DatabaseSnapshot {
-        let head = self.head().await;
-        let mut datas = Vec::new();
-        for s in &head.segments {
-            datas.push((
-                s.id,
-                load_segment_data(&self.store, s, LoadScope::Metadata)
-                    .await
-                    .unwrap(),
-            ));
-        }
-        DatabaseSnapshot::from_segments_with_policy(
-            Some(head.tx),
-            datas.iter().map(|(i, d)| (*i, d)),
-            SupersessionPolicy::from_pack(&self.pack),
-        )
+        self.loaded(&self.head().await).await
     }
 
     /// [`DatabaseSnapshot::load`] of `head`, under the pack's supersession
@@ -326,19 +311,19 @@ impl Db {
         items: &[(TargetType, u64, &str, Option<&str>)],
         apply: bool,
     ) -> Result<ReviewsOutcome> {
-        let reviews = items
+        let b = items
             .iter()
-            .map(|(t, id, verdict, tier)| ReviewSubmission {
-                target_type: *t,
-                target_id: *id,
-                verdict: (*verdict).to_owned(),
-                tier: tier.map(str::to_owned),
-                note: None,
-            })
-            .collect();
-        self.c
-            .submit_reviews(ReviewsRequest { reviews, apply }, who)
-            .await
+            .fold(B::new(), |b, (target_type, id, verdict, tier)| {
+                b.review(json!({"target": {"type": target_type, "id": id},
+                                "verdict": verdict, "tier": tier}))
+            });
+        let mode = if apply {
+            ReviewMode::Apply
+        } else {
+            ReviewMode::Record
+        };
+        let op = GroupOp::new(b.0, who.clone()).with_reviews(mode);
+        Ok(self.c.commit_wal_batch(op).await?.reviews.unwrap())
     }
 
     /// Builds `b` on the head like the committer would, then lets `f`

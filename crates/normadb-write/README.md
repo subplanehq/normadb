@@ -18,7 +18,9 @@ atomic commits advance the manifest log through one fenced writer.
 - Build: `SegmentBuilder`, `plan_batch`, `CommitRequest`, `staging`,
   `DatabaseSnapshot`, `CompactSnapshot`.
 - Commit: `Committer`, `GroupCommitter`, `GroupOp`, `create_database`,
-  `validate_database_state`, `ReviewsRequest`, `plan_sync`, `evaluate_overlay`.
+  `validate_database_state`, `plan_sync`, `evaluate_overlay`. A `GroupOp` with
+  a `ReviewMode` is a review request: the commit decides it (`ReviewsOutcome`)
+  on the state it lands on.
 
 ## Tests
 

@@ -360,6 +360,7 @@ impl Committer {
                 assigned: a.assigned,
                 triggered: a.triggered,
                 wal_id: Some(wal_id),
+                reviews: a.reviews,
             };
             st.wal_outcomes
                 .insert(a.batch_id.clone(), o.clone(), a.digest);

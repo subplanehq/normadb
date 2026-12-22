@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use normadb_canonical::{ReviewRow, VectorRow, VersionRow};
+use normadb_canonical::{VectorRow, VersionRow};
 use normadb_pack::model::VectorMetric;
 use normadb_pack::DomainPack;
 use normadb_types::{
@@ -10,7 +10,7 @@ use normadb_types::{
 
 use crate::build::{SegmentData, SnapshotView};
 use crate::commit::context::{kind_supersedes, node_class, node_kind, resolution_members};
-use crate::commit::reviews::{evaluate, ReviewSubject};
+use crate::commit::reviews::{evaluate, ReviewSubject, Vote};
 use crate::commit::validate::{day, push, tgt, tgt_node, Validator, DUPLICATE_REVIEW_RULE};
 
 /// K9: the resolution set of `key` (verified, not withdrawn, erased
@@ -290,7 +290,7 @@ impl Validator<'_> {
             return;
         }
         let all = self.i.post.reviews(tt, id);
-        let reviews: Vec<&ReviewRow> = all.iter().collect();
+        let reviews: Vec<Vote<'_>> = all.iter().map(Vote::from).collect();
         let subject = ReviewSubject {
             target_type: tt,
             kind,

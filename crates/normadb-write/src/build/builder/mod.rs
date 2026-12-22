@@ -48,6 +48,7 @@ use normadb_types::{
 use serde::{Deserialize, Serialize};
 
 pub use authority::REJECT_NEEDS_REVIEW_RULE;
+pub(crate) use resolve::verdict_name;
 pub use resolve::{invariant_edge_kinds, plan_batch, BatchPlan};
 
 use crate::build::family::MapFamily;

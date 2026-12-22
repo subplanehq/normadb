@@ -28,7 +28,7 @@ impl Committer {
         head_sha: Sha256,
         fc: FactCommit,
     ) -> Result<FactResult> {
-        if matches!(fc.main, MainSegment::Fresh { .. }) && (fc.wal || !head.wal.is_empty()) {
+        if matches!(fc.main, MainSegment::Fresh { .. }) && !head.wal.is_empty() {
             return Box::pin(self.commit_fresh_wal(st, head, head_sha, fc)).await;
         }
         let store = &*self.store;

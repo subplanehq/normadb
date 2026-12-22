@@ -21,6 +21,7 @@ use crate::commit::conflict::touch_set_of;
 use crate::commit::context::{load_older_texts, marks_above, max_next, Adjacency};
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
 use crate::commit::locate::name_new_targets;
+use crate::commit::reviews::{decide, ReviewsOutcome};
 use crate::commit::triggers::run_triggers;
 use crate::commit::validate::{validate, ValidationInput, ValidationMode};
 
@@ -137,6 +138,7 @@ pub(super) struct Admitted {
     pub(super) immediate: Vec<(TargetType, u64)>,
     pub(super) extra: BTreeMap<String, Value>,
     pub(super) digest: Option<Sha256>,
+    pub(super) reviews: Option<ReviewsOutcome>,
 }
 
 pub(super) enum AttemptEnd {
@@ -208,16 +210,14 @@ impl Group<'_> {
         let (mut data, touch, mut a, mode, triggers) = match input {
             WalInput::Staged(op) => {
                 check_pinned_head(self.head.tx, op.expected_head_tx, self.pin_floor)?;
-                let est = estimate_ids(&op.batch);
+                let decision = op
+                    .reviews
+                    .map(|mode| decide(pack, &self.tent, op, self.tx, mode))
+                    .transpose()?;
+                let batch = decision.as_ref().map_or(&op.batch, |d| &d.batch);
+                let est = estimate_ids(batch);
                 let reservation = reservation_from(&self.cursor, &est, self.wal_id)?;
-                let plan = plan_batch(
-                    &op.batch,
-                    pack,
-                    &self.tent,
-                    self.tx,
-                    reservation,
-                    &op.identity,
-                )?;
+                let plan = plan_batch(batch, pack, &self.tent, self.tx, reservation, &op.identity)?;
                 if self.touches.iter().any(|t| t.intersects(&plan.touch_set)) {
                     return Err(group_conflict(format!(
                         "batch {} touches what an earlier operation of its group touches",
@@ -225,9 +225,9 @@ impl Group<'_> {
                     )));
                 }
                 let mut details = Vec::new();
-                for (tt, id, expect) in &plan.expect_txs {
+                for (tt, id, expect) in &op.expect_txs {
                     let cur = self.tent.state_tx(*tt, *id);
-                    if cur != Some(*expect) {
+                    if cur.map(Tx::get) != Some(*expect) {
                         details.push(
                             ErrorDetail::rule(
                                 "expect_tx",
@@ -268,6 +268,11 @@ impl Group<'_> {
                         details,
                     ));
                 }
+                let reviews = decision.map(|d| ReviewsOutcome {
+                    review_ids: plan.data.reviews.iter().map(|r| r.review_id).collect(),
+                    targets: d.targets,
+                    rejected: d.rejected,
+                });
                 let a = Admitted {
                     index,
                     batch_id: op.batch_id().as_str().to_owned(),
@@ -281,6 +286,7 @@ impl Group<'_> {
                     immediate: plan.immediate_erasures,
                     extra: BTreeMap::new(),
                     digest: op.request_digest,
+                    reviews,
                 };
                 let mode = if op.batch.meta.import {
                     ValidationMode::Import
@@ -310,6 +316,7 @@ impl Group<'_> {
                     immediate: Vec::new(),
                     extra: f.extra_summary.clone(),
                     digest: None,
+                    reviews: None,
                 };
                 (f.data.clone(), touch, a, f.mode, f.run_triggers)
             }

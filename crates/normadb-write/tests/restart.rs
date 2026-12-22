@@ -91,10 +91,6 @@ async fn the_head_snapshot_follows_every_kind_of_commit() {
     let o = db.ok(&batch()).await;
     check("ingest").await;
     let v1 = o.assigned.versions["v1"].get();
-    db.reviews(&bob(), &[(TargetType::Version, v1, "approve", None)], false)
-        .await
-        .unwrap();
-    check("reviews").await;
     db.ok(&B::new().change("version", v1, json!({"tier": "reviewed"})))
         .await;
     check("state change").await;
@@ -115,6 +111,10 @@ async fn the_head_snapshot_follows_every_kind_of_commit() {
         .await
         .unwrap();
     check("rollback").await;
+    db.reviews(&bob(), &[(TargetType::Version, v1, "approve", None)], false)
+        .await
+        .unwrap();
+    check("reviews").await;
     db.ok(&B::new().erase("version", v1, false)).await;
     check("erase").await;
 

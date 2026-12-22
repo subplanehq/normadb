@@ -138,6 +138,15 @@ pub struct BatchPlan {
     pub expect_txs: Vec<(TargetType, u64, Tx)>,
 }
 
+/// The name of a verdict in a `reviews` row.
+#[inline]
+pub(crate) const fn verdict_name(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Approve => "approve",
+        Verdict::Reject => "reject",
+    }
+}
+
 /// Edge kinds named by any pack invariant, or declared acyclic.
 #[must_use]
 pub fn invariant_edge_kinds(pack: &DomainPack) -> BTreeSet<String> {
@@ -1124,11 +1133,7 @@ impl<'a> Planner<'a> {
                 target_id,
                 principal: self.principal.principal.clone(),
                 principal_class: self.principal.principal_class.clone(),
-                verdict: match r.verdict {
-                    Verdict::Approve => "approve",
-                    Verdict::Reject => "reject",
-                }
-                .to_owned(),
+                verdict: verdict_name(r.verdict).to_owned(),
                 tier: r.tier.clone(),
                 note: r.note.clone(),
                 tx: self.tx,

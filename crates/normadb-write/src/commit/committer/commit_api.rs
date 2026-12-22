@@ -90,7 +90,6 @@ impl Committer {
             extra_summary,
             extra_changes: Vec::new(),
             run_triggers: true,
-            wal: false,
         };
         let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc))
             .await

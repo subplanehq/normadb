@@ -412,59 +412,77 @@ async fn a_reviewer_needs_the_review_permission() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn both_forms_answer_the_same_request_differently() {
+async fn both_forms_follow_the_same_rules() {
     let law = Law::start().await;
-    let (g, m) = (law.version("g"), law.mention());
-    let error = |r: Resp, status: u16| r.ok(status)["error"].clone();
-
-    let missing = body(&[review("version", 999, "approve")], true);
-    let e = error(law.bob.post(PATH, &missing).await, 404);
-    assert_eq!(e["details"][0]["target"]["row"], 0, "{e}");
-    let e = error(law.bob.post_keyed(PATH, &missing, "k").await, 404);
-    assert_eq!(e["details"], json!([]), "{e}");
-
-    let e = error(law.bob.post(PATH, &body(&[], true)).await, 400);
-    assert_eq!(
-        e,
-        json!({"code": "invalid_request", "message": "no reviews", "details": []})
-    );
-    let e = error(law.bob.post_keyed(PATH, &body(&[], true), "k").await, 400);
-    assert_eq!(e["param"], "reviews", "{e}");
-
+    let g = law.version("g");
     let nope = with(review("version", g, "approve"), "tier", json!("nope"));
-    let nope = body(&[nope], true);
-    let e = error(law.bob.post(PATH, &nope).await, 422);
-    assert_eq!(e["rule"], "K8", "{e}");
-    assert_eq!(e["param"], "reviews[0]", "{e}");
-    let e = error(law.bob.post_keyed(PATH, &nope, "k").await, 400);
-    assert_eq!(e["code"], "invalid_request", "{e}");
-    assert!(e.get("param").is_none(), "{e}");
+    for (b, status, code, param) in [
+        (body(&[], true), 400, "invalid_request", "reviews"),
+        (body(&[nope], true), 400, "invalid_request", "reviews[0]"),
+        (
+            body(&[review("version", 999, "approve")], true),
+            404,
+            "not_found",
+            "reviews[0].target",
+        ),
+    ] {
+        let mut plain = law.bob.post(PATH, &b).await.ok(status)["error"].clone();
+        let mut keyed = law.bob.post_keyed(PATH, &b, "k").await.ok(status)["error"].clone();
+        for e in [&mut plain, &mut keyed] {
+            assert_eq!(e["code"], code, "{e}");
+            assert_eq!(e["param"], param, "{e}");
+            if code == "invalid_request" {
+                e.as_object_mut().unwrap().remove("message");
+            }
+        }
+        assert_eq!(plain, keyed);
+    }
 
-    let approve = body(&[review("mention", m, "approve")], true);
-    let out = law.bob.post_keyed(PATH, &approve, "m1").await.ok(200);
+    let approve = body(&[review("mention", law.mention(), "approve")], true);
+    let out = law.bob.post_keyed(PATH, &approve, "m").await.ok(200);
     assert_eq!(
         out["targets"],
-        json!([target("mention", m, false, 0, false)])
+        json!([target("mention", law.mention(), true, 0, false)])
     );
-    assert_eq!(law.mention_lifecycle().await, "proposed");
+    assert_eq!(law.mention_lifecycle().await, "verified");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_mention_is_listed() {
+    let law = Law::start().await;
+    let m = law.mention();
     let reject = body(&[review("mention", m, "reject")], true);
     let out = law.bob.post(PATH, &reject).await.ok(200);
     assert_eq!(
         out["targets"],
         json!([target("mention", m, false, 1, true)])
     );
-    assert_eq!(out["rejected"], json!([]), "{out}");
-    assert_eq!(law.mention_lifecycle().await, "proposed");
+    assert_eq!(
+        out["rejected"],
+        json!([{"type": "mention", "id": m}]),
+        "{out}"
+    );
+    assert_eq!(law.mention_lifecycle().await, "rejected");
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_ignores_the_state_its_first_request_changed() {
+    let law = Law::start().await;
+    let v = law.version("g");
     let once = with(
-        review("version", g, "approve"),
+        review("version", v, "approve"),
         "expect_tx",
         law.out["tx"].clone(),
     );
     let once = body(&[once], true);
-    law.bob.post_keyed(PATH, &once, "once").await.ok(200);
-    let e = error(law.bob.post_keyed(PATH, &once, "once").await, 409);
-    assert_eq!(e["rule"], "expect_tx", "{e}");
+    let first = law.bob.post_keyed(PATH, &once, "once").await.ok(200);
+    let again = law.bob.post_keyed(PATH, &once, "once").await.ok(200);
+    assert_eq!(again, with(first, "idempotent_replay", json!(true)));
+
+    let erase = json!({"targets": [{"type": "version", "id": v}], "reason": "court order"});
+    law.alice.post("/v1/db/law/erase", &erase).await.ok(200);
+    let r = law.bob.post_keyed(PATH, &once, "once").await;
+    assert_eq!(r.ok(404)["error"]["param"], "reviews[0].target");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -503,5 +521,48 @@ async fn a_plain_review_commit_records_its_batch_and_counts() {
             row(0, "state", json!("/g/1")),
             row(1, "review", json!(null))
         ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_keyed_approvals_verify_without_a_conflict() {
+    let law = Law::start().await;
+    let writer = law.alice.as_("writer-token");
+    for i in 0..40 {
+        let uri = format!("/us/ny/lab/race-{i}");
+        let new = json!({"nodes": [tnode(&uri)],
+                         "versions": [tversion("v", &uri, T_ORIG, "2020-01-01", None)]});
+        let out = writer.post("/v1/db/law/mutate", &new).await.ok(200);
+        let v = out["assigned"]["versions"]["v"].as_u64().unwrap();
+        let approve = body(&[review("version", v, "approve")], true);
+        let (kb, kc) = (format!("b{i}"), format!("c{i}"));
+        let (b, c) = tokio::join!(
+            law.bob.post_keyed(PATH, &approve, &kb),
+            law.carol.post_keyed(PATH, &approve, &kc)
+        );
+        let verified = [b.ok(200), c.ok(200)].map(|o| o["targets"][0]["verified"] == true);
+        assert!(
+            verified.contains(&true),
+            "two approvals of {v} did not verify it"
+        );
+        assert_ne!(
+            verified,
+            [true, true],
+            "{v} was verified by the first approval"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_request_records_the_same_digest_as_ever() {
+    let law = Law::start().await;
+    let approve = with(review("version", 1, "approve"), "tier", json!("reviewed"));
+    let approve = body(&[with(approve, "note", json!("checked"))], true);
+    let out = law.bob.post_keyed(PATH, &approve, "digest").await.ok(200);
+    let path = format!("/v1/db/law/manifests/{}", out["tx"]);
+    let manifest = law.alice.get(&path).await.ok(200);
+    assert_eq!(
+        manifest["summary"]["request_digests"],
+        json!({"5MQ3DT0FA56DQDGNBYHQDM5M7K": "2f12b4fc0cbf362a71c92e5cb71afa09eb521305b6437191a3316559f96f4cc2"})
     );
 }
