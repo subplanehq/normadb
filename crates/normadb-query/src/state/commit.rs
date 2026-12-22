@@ -7,7 +7,6 @@ use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest};
 use normadb_types::{
     AclSet, AclSetId, BatchId, DbSettings, NodeId, NormaError, Result, Sha256, Tx,
 };
-use normadb_write::build::PackAnalyzers;
 use tokio::sync::OnceCell;
 
 use crate::acl::AclIndex;
@@ -34,8 +33,6 @@ pub struct LoadedCommit {
     pub manifest_sha256: Sha256,
     /// The pack in force.
     pub pack: Arc<DomainPack>,
-    /// The pack's compiled analyzers.
-    pub analyzers: Arc<PackAnalyzers>,
     /// Live segments, in manifest order.
     pub segments: Vec<Arc<LoadedSegment>>,
     /// Every ACL set.
@@ -64,10 +61,6 @@ pub struct LoadedCommit {
     pub(super) row_cache: Arc<RowCache>,
 }
 
-/// The pack and analyzers of an earlier commit, reused when the pack hash
-/// is unchanged.
-pub type PriorPack = (Arc<DomainPack>, Arc<PackAnalyzers>);
-
 impl LoadedCommit {
     /// Adopts `manifest`: reads the pack, verifies and pins the light
     /// sidecars of every live segment under the manifest's hash, decodes
@@ -77,8 +70,8 @@ impl LoadedCommit {
     /// Reuses every segment of `prior_segments` whose `(id, patch hash,
     /// layout epoch)` is unchanged (its files are pinned again under the
     /// new manifest's hash, so releasing the old manifest never drops
-    /// them), and `prior_pack` when the pack hash is unchanged.
-    /// Only new or newly patched segments are read and decoded; a segment
+    /// them). The pack changes only while the write-ahead log is empty, so a
+    /// log entry with the same key was built under the same pack. Only new or newly patched segments are read and decoded; a segment
     /// whose only change is its patch keeps its sidecars and reads the new
     /// patch alone. Canonical rows are cached in `row_cache`, which the
     /// commits of one engine share.
@@ -92,17 +85,9 @@ impl LoadedCommit {
         manifest: Arc<Manifest>,
         manifest_sha256: Sha256,
         prior_segments: &BTreeMap<SegmentKey, Arc<LoadedSegment>>,
-        prior_pack: Option<PriorPack>,
         row_cache: Arc<RowCache>,
     ) -> Result<Self> {
-        let (pack, analyzers, pack_reused) = match prior_pack {
-            Some((p, a)) if p.hash() == manifest.pack.sha256 => (p, a, true),
-            _ => {
-                let pack = Arc::new(store.read_pack(&manifest.pack).await?);
-                let analyzers = Arc::new(PackAnalyzers::compile(&pack)?);
-                (pack, analyzers, false)
-            }
-        };
+        let pack = store.read_pack(&manifest.pack).await?;
         let epoch = manifest.layout_epoch;
         let mut loads = Vec::with_capacity(manifest.segments.len());
         for entry in &manifest.segments {
@@ -144,7 +129,6 @@ impl LoadedCommit {
             manifest,
             manifest_sha256,
             pack,
-            analyzers,
             segments,
             acl_sets: BTreeMap::new(),
             acl_index: Arc::new(AclIndex::default()),
@@ -162,7 +146,7 @@ impl LoadedCommit {
         for w in &wal {
             let key = (w.id, Some(w.data.sha256), epoch);
             let seg = match prior_segments.get(&key) {
-                Some(prior) if pack_reused && prior.is_wal() => Arc::clone(prior),
+                Some(prior) if prior.is_wal() => Arc::clone(prior),
                 _ => Arc::new(Box::pin(commit.adopt_wal(w)).await?),
             };
             let pos = commit.segments.partition_point(|s| s.entry.id < w.id);

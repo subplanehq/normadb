@@ -8,7 +8,6 @@
 //!
 //! * [`staging`]: the batch input schema (spec 08 §6.2), NDJSON / Arrow IPC
 //!   / Parquet upload parsers and the `staging/<batch_id>/` area;
-//! * [`analyzers`]: pack analyzers and lexical fields, compiled once;
 //! * [`ids`]: ID reservations and assigned IDs;
 //! * [`snapshot`]: [`Snapshot`], the head state at one commit, with per-key
 //!   resolution sets and shadow records maintained incrementally, over the
@@ -37,7 +36,6 @@
 //! (object-store reads and writes) is always folded back in a fixed order,
 //! and every map whose iteration order reaches an output is ordered.
 
-pub mod analyzers;
 pub mod builder;
 pub mod compact;
 mod concurrent;
@@ -51,7 +49,6 @@ pub mod snapshot;
 pub mod staging;
 pub mod view;
 
-pub use crate::build::analyzers::{LexicalFieldAnalyzers, PackAnalyzers};
 pub use crate::build::builder::{
     invariant_edge_kinds, plan_batch, BatchPlan, CommitRequest, SegmentBuilder, TouchSet,
     REJECT_NEEDS_REVIEW_RULE,
@@ -69,13 +66,12 @@ pub use crate::build::resolution::SupersessionPolicy;
 pub(crate) use crate::build::segment::sidecar_jobs_run;
 pub(crate) use crate::build::segment::wal_entry_metadata;
 pub use crate::build::segment::{
-    build_all_sidecars, build_all_sidecars_streamed, build_all_sidecars_with,
-    check_segment_passages, load_passage_keys, load_segment_data, load_version_texts,
-    rebuild_segment_sidecars_from_canonical, sort_segment_data, write_canonical_table_streamed,
-    write_canonical_tables_streamed, write_segment_to_store, write_segment_to_store_streamed,
-    BuiltSidecars, ContextSource, EmptyContext, IndexedEdge, KeyVersion, LoadScope, NodeMeta,
-    SegmentData, SidecarBuildContext, SidecarFile, StreamedSidecars, StreamedTable,
-    DEFAULT_MAX_SEGMENT_PASSAGES, STREAM_BATCH_ROWS,
+    build_all_sidecars, build_all_sidecars_streamed, check_segment_passages, load_passage_keys,
+    load_segment_data, load_version_texts, rebuild_segment_sidecars_from_canonical,
+    sort_segment_data, write_canonical_table_streamed, write_canonical_tables_streamed,
+    write_segment_to_store, write_segment_to_store_streamed, BuiltSidecars, ContextSource,
+    EmptyContext, IndexedEdge, KeyVersion, LoadScope, NodeMeta, SegmentData, SidecarBuildContext,
+    SidecarFile, StreamedSidecars, StreamedTable, DEFAULT_MAX_SEGMENT_PASSAGES, STREAM_BATCH_ROWS,
 };
 pub use crate::build::snapshot::{CompactSnapshot, DatabaseSnapshot, Snapshot};
 pub use crate::build::staging::{decode_vector_base64, deserialize_vector, deserialize_vectors};
@@ -96,8 +92,6 @@ pub(crate) fn is_false(b: &bool) -> bool {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<PackAnalyzers>();
-    assert_send_sync::<LexicalFieldAnalyzers>();
     assert_send_sync::<SegmentBuilder>();
     assert_send_sync::<CommitRequest>();
     assert_send_sync::<TouchSet>();

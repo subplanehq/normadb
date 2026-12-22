@@ -104,7 +104,6 @@ impl Committer {
                             cached_snapshot: None,
                             drop_chain: Some((m.tx, next_drop_tx)),
                             wal_floor: 0,
-                            analyzers: None,
                         }),
                         flush: tokio::sync::Mutex::new(()),
                         compaction: tokio::sync::Mutex::new(()),

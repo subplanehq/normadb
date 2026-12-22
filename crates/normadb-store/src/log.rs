@@ -254,10 +254,6 @@ impl DatabaseStore {
                 )));
             }
         }
-        self.inner
-            .packs
-            .write()
-            .insert(pack.hash(), Arc::new(pack.clone()));
         Ok(path)
     }
 
@@ -269,7 +265,7 @@ impl DatabaseStore {
     /// `corrupt` when the pack's path, hash, `id` or `version` do not match
     /// `pack_ref` or it does not parse, `not_found` when it is missing, and
     /// store errors.
-    pub async fn read_pack(&self, pack_ref: &PackRef) -> Result<DomainPack> {
+    pub async fn read_pack(&self, pack_ref: &PackRef) -> Result<Arc<DomainPack>> {
         let expected_path = layout::pack_path(&pack_ref.sha256);
         if pack_ref.path != expected_path {
             return Err(NormaError::corrupt(format!(
@@ -314,7 +310,7 @@ impl DatabaseStore {
                 pack_ref.version
             )));
         }
-        Ok((*pack).clone())
+        Ok(pack)
     }
 
     /// Writes an immutable file with create-if-absent and returns its

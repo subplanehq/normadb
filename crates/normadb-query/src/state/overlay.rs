@@ -102,19 +102,17 @@ impl LoadedCommit {
         let nodes = wal_needed_nodes(&data, &ctx.edges, &ctx.mention_states);
         ctx.nodes = self.wal_node_rows(&nodes).await?;
         let pack = Arc::clone(&self.pack);
-        let analyzers = Arc::clone(&self.analyzers);
         let epoch = self.manifest.layout_epoch;
         let id = w.id;
-        let built = tokio::task::spawn_blocking(move || {
-            build_wal_segment(&pack, &analyzers, epoch, id, data, &ctx)
-        })
-        .await
-        .map_err(|e| {
-            NormaError::new(
-                ErrorCode::Unavailable,
-                format!("the WAL build task failed: {e}"),
-            )
-        })??;
+        let built =
+            tokio::task::spawn_blocking(move || build_wal_segment(&pack, epoch, id, data, &ctx))
+                .await
+                .map_err(|e| {
+                    NormaError::new(
+                        ErrorCode::Unavailable,
+                        format!("the WAL build task failed: {e}"),
+                    )
+                })??;
         if built.sidecars.zone != w.zone {
             tracing::warn!(wal = %w.id, "the zone map built for a WAL entry differs from its manifest entry");
         }

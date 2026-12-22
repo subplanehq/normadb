@@ -1,8 +1,8 @@
 //! The compiled, validated pack: [`DomainPack`].
 //!
 //! A `DomainPack` holds the validated [`PackDefinition`], its pack hash, the
-//! TOML text it was parsed from, and O(1) lookup maps used by the committer,
-//! the sidecar builders and the query engine. It also owns the single
+//! TOML text it was parsed from, its compiled analyzers, and O(1) lookup maps
+//! used by the committer, the sidecar builders and the query engine. It also owns the single
 //! implementation of the graph priority order (spec 05 §5), shared by
 //! `normadb-sidecar` (which sorts adjacency slices) and `normadb-query`
 //! (which merges them across segments).
@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use normadb_types::{Assertion, Day, Lifecycle, NormaError, Result, Sha256, TargetType};
 
+use crate::analyzers::{CompiledAnalyzer, CompiledPattern};
 use crate::hash;
 use crate::model::{
     AnalyzerDef, ClosureProfileDef, EdgeKindDef, FacetDef, FacetTarget, GraphPriorityComponent,
@@ -54,6 +55,8 @@ pub struct DomainPack {
     lexical_field_by_name: HashMap<String, usize>,
     analyzer_by_name: HashMap<String, usize>,
     pattern_by_name: HashMap<String, usize>,
+    /// The compiled analyzers, in declaration order.
+    analyzers: Vec<CompiledAnalyzer>,
     closure_profile_by_name: HashMap<String, usize>,
     principal_classes: BTreeSet<String>,
     /// Per edge kind (by position): admitted source / target node kinds.
@@ -96,15 +99,20 @@ impl DomainPack {
         let def: PackDefinition = toml::from_str(toml_text).map_err(|e| {
             NormaError::invalid_request(format!("pack does not match the schema: {e}"))
         })?;
-        validate_definition(&def)?;
-        Ok(Self::compile(def, hash, toml_text.to_owned()))
+        let patterns = validate_definition(&def)?;
+        Self::compile(def, &patterns, hash, toml_text.to_owned())
     }
 
     #[expect(
         clippy::disallowed_types,
         reason = "O(1) pack lookup tables; iteration order never affects output"
     )]
-    fn compile(def: PackDefinition, hash: Sha256, toml: String) -> Self {
+    fn compile(
+        def: PackDefinition,
+        patterns: &[CompiledPattern],
+        hash: Sha256,
+        toml: String,
+    ) -> Result<Self> {
         #[expect(
             clippy::disallowed_types,
             reason = "O(1) pack lookup tables; iteration order never affects output"
@@ -139,7 +147,13 @@ impl DomainPack {
             .iter()
             .map(|e| nodes.resolve(&e.to).0)
             .collect();
-        Self {
+        let pattern_by_name = index(&def.pattern, |p| &p.name);
+        let analyzers = def
+            .analyzer
+            .iter()
+            .map(|a| compile_analyzer(a, &pattern_by_name, patterns))
+            .collect::<Result<_>>()?;
+        Ok(Self {
             node_kind_by_name: index(&def.node_kind, |k| &k.name),
             edge_kind_by_name: index(&def.edge_kind, |k| &k.name),
             edge_kind_by_id: def
@@ -163,7 +177,8 @@ impl DomainPack {
             vector_space_by_name: index(&def.vector_space, |v| &v.name),
             lexical_field_by_name: index(&def.lexical_field, |f| &f.name),
             analyzer_by_name: index(&def.analyzer, |a| &a.name),
-            pattern_by_name: index(&def.pattern, |p| &p.name),
+            pattern_by_name,
+            analyzers,
             closure_profile_by_name: index(&def.closure_profile, |p| &p.name),
             principal_classes: def.principal_class.iter().map(|c| c.name.clone()).collect(),
             edge_src,
@@ -171,7 +186,7 @@ impl DomainPack {
             def,
             hash,
             toml,
-        }
+        })
     }
 
     /// The validated definition.
@@ -437,13 +452,29 @@ impl DomainPack {
             .map(|&i| &self.def.lexical_field[i])
     }
 
-    /// An analyzer by name.
+    /// An analyzer's definition by name.
     #[must_use]
     #[inline]
     pub fn analyzer_by_name(&self, name: &str) -> Option<&AnalyzerDef> {
         self.analyzer_by_name
             .get(name)
             .map(|&i| &self.def.analyzer[i])
+    }
+
+    /// The compiled analyzer of a lexical field for a version variant (index
+    /// time) or a query language (query time): the field's default when the
+    /// variant has none of its own. `None` if the field is not declared.
+    #[must_use]
+    pub fn field_analyzer(&self, field: &str, variant_or_lang: &str) -> Option<&CompiledAnalyzer> {
+        let field = self.lexical_field_by_name(field)?;
+        self.compiled_analyzer(field.analyzer_for(variant_or_lang))
+    }
+
+    /// A compiled analyzer by name.
+    #[must_use]
+    #[inline]
+    pub fn compiled_analyzer(&self, name: &str) -> Option<&CompiledAnalyzer> {
+        self.analyzer_by_name.get(name).map(|&i| &self.analyzers[i])
     }
 
     /// An atomic pattern by name.
@@ -539,6 +570,39 @@ impl DomainPack {
             }
         }
     }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "O(1) pack lookup tables; iteration order never affects output"
+)]
+fn compile_analyzer(
+    def: &AnalyzerDef,
+    pattern_by_name: &HashMap<String, usize>,
+    patterns: &[CompiledPattern],
+) -> Result<CompiledAnalyzer> {
+    let atomic = def
+        .atomic
+        .iter()
+        .map(|p| {
+            pattern_by_name
+                .get(p)
+                .and_then(|&i| patterns.get(i))
+                .cloned()
+                .ok_or_else(|| {
+                    NormaError::invalid_request(format!(
+                        "analyzer {:?} names unknown pattern {p:?}",
+                        def.name
+                    ))
+                })
+        })
+        .collect::<Result<_>>()?;
+    Ok(CompiledAnalyzer::with_patterns(
+        &def.name,
+        &def.tokenizer,
+        atomic,
+        &def.filters,
+    )?)
 }
 
 /// `Day` mapped to `u32` preserving order.

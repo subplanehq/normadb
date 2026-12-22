@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use crate::build::{CompactSnapshot, IdReservation, PackAnalyzers, SegmentData};
+use crate::build::{CompactSnapshot, IdReservation, SegmentData};
 use normadb_store::{DatabaseStore, LexicalFieldStats, SegmentEntry, WalEntry};
 use normadb_types::{BatchId, CommitKind, SegmentId, Sha256, Tx};
 use serde::{Deserialize, Serialize};
@@ -220,8 +220,6 @@ pub(crate) struct State {
     /// The least WAL ID this committer may still use: above every WAL key
     /// it uploaded without a winning manifest.
     pub(crate) wal_floor: u64,
-    /// The analyzers of the last pack a WAL entry was built for.
-    pub(crate) analyzers: Option<(Sha256, Arc<PackAnalyzers>)>,
 }
 
 /// The committer's main segment for a fact commit.

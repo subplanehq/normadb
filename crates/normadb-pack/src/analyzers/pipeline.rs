@@ -44,29 +44,37 @@ impl CompiledAnalyzer {
     /// the registry, or if an atomic pattern is too long, not RE2 syntax,
     /// uses a disallowed inline flag or can match the empty string.
     pub fn compile(config: &AnalyzerConfig) -> Result<Self> {
-        let tokenizer = Tokenizer::from_name(&config.tokenizer).ok_or_else(|| {
-            AnalyzerError::UnknownTokenizer {
-                analyzer: config.name.clone(),
-                name: config.tokenizer.clone(),
-            }
-        })?;
-        let filters = config
-            .filters
-            .iter()
-            .map(|f| {
-                Filter::from_name(f).ok_or_else(|| AnalyzerError::UnknownFilter {
-                    analyzer: config.name.clone(),
-                    name: f.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let atomic = config
             .atomic
             .iter()
             .map(compile_pattern)
             .collect::<Result<Vec<_>>>()?;
+        Self::with_patterns(&config.name, &config.tokenizer, atomic, &config.filters)
+    }
+
+    /// An analyzer over patterns that are already compiled.
+    pub(crate) fn with_patterns(
+        name: &str,
+        tokenizer: &str,
+        atomic: Vec<CompiledPattern>,
+        filters: &[String],
+    ) -> Result<Self> {
+        let tokenizer =
+            Tokenizer::from_name(tokenizer).ok_or_else(|| AnalyzerError::UnknownTokenizer {
+                analyzer: name.to_owned(),
+                name: tokenizer.to_owned(),
+            })?;
+        let filters = filters
+            .iter()
+            .map(|f| {
+                Filter::from_name(f).ok_or_else(|| AnalyzerError::UnknownFilter {
+                    analyzer: name.to_owned(),
+                    name: f.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            name: config.name.clone(),
+            name: name.to_owned(),
             tokenizer,
             atomic,
             filters,

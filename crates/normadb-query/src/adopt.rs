@@ -102,14 +102,6 @@ impl CommitCache {
         evicted
     }
 
-    /// The most recently used commit.
-    fn latest(&self) -> Option<&Arc<LoadedCommit>> {
-        self.entries
-            .values()
-            .max_by_key(|(_, used)| *used)
-            .map(|(c, _)| c)
-    }
-
     fn holds(&self, sha: Sha256) -> bool {
         self.entries.values().any(|(c, _)| c.manifest_sha256 == sha)
     }
@@ -243,10 +235,6 @@ impl Commits {
                 prior_segments.entry(k).or_insert_with(|| Arc::clone(s));
             }
         }
-        let prior_pack = cache
-            .latest()
-            .filter(|c| c.pack.hash() == manifest.pack.sha256)
-            .map(|c| (Arc::clone(&c.pack), Arc::clone(&c.analyzers)));
         let (cancel, cancelled) = oneshot::channel::<()>();
         let commits = Arc::downgrade(self);
         let store = Arc::clone(&self.store);
@@ -259,7 +247,6 @@ impl Commits {
                 manifest,
                 sha,
                 &prior_segments,
-                prior_pack,
                 row_cache,
             );
             let loaded = match runtime.block_on(future::select(Box::pin(load), cancelled)) {
