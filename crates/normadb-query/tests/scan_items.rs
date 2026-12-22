@@ -11,6 +11,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
+use normadb_pack::DomainPack;
 use normadb_query::{QueryEngine, ScanRequest, ScanResponse};
 use normadb_types::{BatchId, ErrorCode, Identity};
 use normadb_write::build::staging::save_built;
@@ -1116,4 +1117,139 @@ async fn edge_scans_hide_edges_whose_ends_the_caller_cannot_read() {
     body["overlay"] = json!(batch);
     let snap = scan(&db.reconstructed, &public, &body).await;
     assert_eq!(ids(&snap), e(&["open", "via_open"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mention_scans_hide_mentions_resolved_to_nodes_the_caller_cannot_read() {
+    let db = db(LEGAL).await;
+    let sealed = json!({"acl": {"allow": [SEALED]}});
+    let mut b = B::new()
+        .node(S1, "statute_section", json!({}))
+        .node(S2, "statute_section", json!({}))
+        .node(S3, "statute_section", json!({}))
+        .node(G, "guidance", json!({}))
+        .node(G2, "guidance", json!({}))
+        .node(TERM, "defined_term", json!({}))
+        .vp("v1", S1, "Section one on wages.", json!({}))
+        .vp("v2", S2, "Sealed section two.", state(sealed.clone()))
+        .vp("v3", S3, "Sealed section three.", state(sealed))
+        .vp("g", G, GTEXT, json!({}));
+    for (r, needle, node) in [
+        ("open", "wage", Some(S1)),
+        ("merged", "term", Some(S2)),
+        ("hidden", "paid", Some(S3)),
+        ("alias", "monthly", Some(G2)),
+        ("bare", "on the", Some(TERM)),
+        ("unresolved", "Guidance", None),
+    ] {
+        let extra = node.map_or_else(
+            || json!({}),
+            |n| json!({"resolution": {"node": n, "confidence": 9000, "lifecycle": "proposed"}}),
+        );
+        mention(&mut b, r, json!({"ref": "g"}), GTEXT, needle, extra);
+    }
+    let o = db.ok(&b).await;
+    db.ok(&B::new().redirect(S2, Some(S1)).redirect(G2, Some(S3)))
+        .await;
+    let m = |refs: &[&str]| {
+        let mut v: Vec<u64> = refs.iter().map(|r| o.assigned.mentions[*r].get()).collect();
+        v.sort_unstable();
+        v
+    };
+    let readable = m(&["open", "merged", "bare", "unresolved"]);
+    let every = m(&["open", "merged", "hidden", "alias", "bare", "unresolved"]);
+    let public = reader(&[]);
+    let insider = reader(&[SEALED]);
+    let all = json!({"target": "mentions", "lifecycle": EVERY});
+    for engine in [&db.engine, &db.ranged] {
+        check(engine, &public, &all, &readable).await;
+        check(engine, &insider, &all, &every).await;
+    }
+
+    let overlay = B::new().edge("late", "special_rule_of", S1, S2, json!({}));
+    let mut body = all;
+    body["overlay"] = json!(build_overlay(&db, &overlay).await);
+    for (who, want) in [(&public, &readable), (&insider, &every)] {
+        check(&db.engine, who, &body, want).await;
+        check(&db.reconstructed, who, &body, want).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mention_kind_filters_follow_a_pack_that_adds_a_node_kind() {
+    let f = fixture().await;
+    let terms = json!({"target": "mentions", "lifecycle": EVERY,
+                       "filter": {"kinds": ["defined_term"]}});
+    let want: Vec<u64> = ["m1"].iter().map(|r| f.mentions[r]).collect();
+    check(&f.db.engine, &reader(&[]), &terms, &want).await;
+    let first = "[[node_kind]]\n";
+    let added = "[[node_kind]]\nname = \"ordinance\"\nclass = \"authority\"\nauthority = 10\n\n";
+    let pack = LEGAL.replacen(first, &format!("{added}{first}"), 1);
+    let pack = DomainPack::parse(&pack).unwrap();
+    f.db.c.commit_pack_change(&pack, None, None).await.unwrap();
+    check(&f.db.engine, &reader(&[]), &terms, &want).await;
+}
+
+/// With every blocking thread held, a scan that reads no row cannot
+/// finish: its walk waits for one of them instead of running on the worker.
+#[test]
+fn scans_walk_off_the_async_workers() {
+    const BLOCKING: usize = 8;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(BLOCKING)
+        .build()
+        .unwrap();
+    let empty = |r: &ScanResponse| {
+        r.rows.is_empty()
+            && r.edges.iter().flatten().count() == 0
+            && r.mentions.iter().flatten().count() == 0
+    };
+    rt.block_on(async {
+        let f = fixture().await;
+        let who = reader(&[]);
+        let overlay = B::new().edge("late", "special_rule_of", S1, S2, json!({}));
+        let overlay = build_overlay(&f.db, &overlay).await;
+        let mut bodies = vec![json!({"lifecycle": ["rejected"], "count": true})];
+        for body in [
+            json!({"target": "mentions", "lifecycle": ["rejected"], "count": true}),
+            json!({"target": "edges", "lifecycle": ["rejected"], "count": true}),
+            json!({"target": "edges", "lifecycle": ["rejected"], "filter": {"src_uri": S1}}),
+        ] {
+            bodies.push(body.clone());
+            let mut over = body;
+            over["overlay"] = json!(overlay);
+            bodies.push(over);
+        }
+        for body in bodies {
+            let engine = if body["overlay"].is_null() {
+                &f.db.engine
+            } else {
+                &f.db.reconstructed
+            };
+            assert!(empty(&scan(engine, &who, &body).await), "{body}");
+            let (started, running) = std::sync::mpsc::channel::<()>();
+            let mut holds = Vec::new();
+            for _ in 0..BLOCKING {
+                let started = started.clone();
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    held.recv().unwrap_err();
+                });
+                holds.push(release);
+            }
+            for _ in 0..BLOCKING {
+                running.recv().unwrap();
+            }
+            let req = req(&body);
+            let mut walk = std::pin::pin!(engine.scan(&who, &req));
+            for _ in 0..200 {
+                assert!(futures::poll!(walk.as_mut()).is_pending(), "{body}");
+                tokio::task::yield_now().await;
+            }
+            drop(holds);
+            assert!(empty(&walk.await.unwrap()), "{body}");
+        }
+    });
 }

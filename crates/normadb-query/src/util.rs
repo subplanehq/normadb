@@ -2,7 +2,9 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{ErrorCode, NormaError, Result};
+use serde::Serialize;
 use tokio::runtime::Handle;
 
 /// Cuts `s` to at most `max` bytes, ending on a character boundary.
@@ -40,6 +42,38 @@ pub(crate) async fn off_worker<T: Send + 'static>(
             ErrorCode::Unavailable,
             format!("{what} was cancelled: {e}"),
         )),
+    }
+}
+
+/// The byte budget of one page of rows, counted in canonical row JSON.
+pub(crate) struct PageBudget {
+    max: u64,
+    used: u64,
+}
+
+impl PageBudget {
+    pub(crate) fn new(max_bytes: u32) -> Self {
+        Self {
+            max: u64::from(max_bytes),
+            used: 0,
+        }
+    }
+
+    /// Whether `row` fits after the rows admitted before it, and counts it
+    /// if so. The first row always fits.
+    pub(crate) fn admit(&mut self, row: &impl Serialize) -> Result<bool> {
+        let size = to_jcs_bytes(row)?.len() as u64;
+        let used = self.used.saturating_add(size);
+        if self.used > 0 && used > self.max {
+            return Ok(false);
+        }
+        self.used = used;
+        Ok(true)
+    }
+
+    /// The bytes of the admitted rows.
+    pub(crate) fn used(&self) -> u32 {
+        u32::try_from(self.used).unwrap_or(u32::MAX)
     }
 }
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{is_missing_object, DatabaseStore, Head, Manifest};
-use normadb_types::jcs::{prefixed_jcs_sha256, to_jcs_bytes, CanonicalObject};
+use normadb_types::jcs::{prefixed_jcs_sha256, CanonicalObject};
 use normadb_types::{
     BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
     StateHistoryPolicy, Tx,
@@ -33,14 +33,14 @@ use crate::query_validate::validate_query;
 use crate::stage1::cache::{
     EligibilityCache, EligibilityCacheStats, DEFAULT_ELIGIBILITY_CACHE_BYTES,
 };
-use crate::state::{LoadedCommit, Removals};
+use crate::state::{EdgeHead, LoadedCommit, Removals};
 use crate::types::{
     BudgetReport, EdgeDetails, EvidencePack, ExplainReport, LookupRequest, LookupResponse,
     PackEcho, QueryRequest, QueryResponse, ReadParams, ReplayInfo, ReplayLevel, ReplayRequest,
     ReplayResponse, ReplayToken, ResponseContext, TextRequest, TextResponse, TextSpanOut,
     TraverseEntry, TraverseRequest, TraverseResponse, DEFAULT_TRAVERSE_PAGE, MAX_TRAVERSE_PAGE,
 };
-use crate::util::{b64url, b64url_decode, off_worker};
+use crate::util::{b64url, b64url_decode, off_worker, PageBudget};
 use crate::view::{EntryClass, Mode, View, Visibility};
 use crate::{stage1, stage2, stage3, stage4, stage5};
 
@@ -559,10 +559,8 @@ impl QueryEngine {
             min_tier_rank: resolve_min_tier(&commit.pack, params.min_tier.as_deref())?,
             min_tier: params.min_tier.clone(),
         };
-        let mut view = View::new(commit, ctx, mode, removed);
-        view.entry_limit = level == ReplayLevel::Reconstructed;
         Ok(Opened {
-            view: Arc::new(view),
+            view: Arc::new(View::new(commit, ctx, mode, removed)),
             level,
         })
     }
@@ -615,17 +613,7 @@ impl QueryEngine {
         stage2::validate_lexical(view, &req.query)?;
         let profile = resolve_profile(view, req)?;
 
-        let nodes = if req.filter.nodes.is_empty() {
-            None
-        } else {
-            let mut set = BTreeSet::new();
-            for uri in &req.filter.nodes {
-                if let Some(n) = view.resolve_uri(uri).await? {
-                    set.extend(view.redirects.members(view.redirects.resolve(n)));
-                }
-            }
-            Some(set)
-        };
+        let nodes = stage1::filter_nodes(view, &req.filter).await?;
         let s1 = {
             let (view, filter) = (Arc::clone(view), req.filter.clone());
             let cache = Arc::clone(&self.eligibility);
@@ -936,9 +924,7 @@ impl QueryEngine {
         let mut next_cursor = None;
         let mut passed = 0u64;
         while let Some((eid, e)) = cursor.next_entry(view).await? {
-            let Some(raw) = view.raw_entry(eid, &e) else {
-                continue;
-            };
+            let raw = view.raw_entry(eid, &e);
             if let Some(nb) = raw.neighbour {
                 view.node_info(view.redirects.resolve(nb)).await?;
             }
@@ -959,13 +945,14 @@ impl QueryEngine {
                 .edge_kind_by_id(raw.kind)
                 .map(|k| k.name.clone())
                 .unwrap_or_default();
+            let state = view.edge_state_out(&EdgeHead::of_entry(eid, &e, survivor, req.direction));
             let e = view.edge_row(eid).await?;
             entries.push(TraverseEntry {
                 edge_id: eid,
                 kind,
                 severity: raw.severity,
                 far: view.node_out(far).await?,
-                state: view.edge_state_out(&raw),
+                state,
                 evidence: e
                     .evidence
                     .filter(|s| view.find_eligible_version(s.version_id).is_some()),
@@ -982,7 +969,14 @@ impl QueryEngine {
                 entry.details = d;
             }
         }
-        let fit = fitting(&entries, max_bytes)?;
+        let mut budget = PageBudget::new(max_bytes);
+        let mut fit = 0;
+        for entry in &entries {
+            if !budget.admit(entry)? {
+                break;
+            }
+            fit += 1;
+        }
         if fit < entries.len() {
             entries.truncate(fit);
             let after = skip.saturating_add(u64::try_from(fit).unwrap_or(u64::MAX));
@@ -995,21 +989,6 @@ impl QueryEngine {
             next_cursor,
         })
     }
-}
-
-/// How many leading `rows` fit `max_bytes` of canonical row JSON together
-/// (the first row always fits), the accounting of edge scan pages.
-fn fitting<T: serde::Serialize>(rows: &[T], max_bytes: u32) -> Result<usize> {
-    let max = u64::from(max_bytes);
-    let mut used = 0u64;
-    for (i, row) in rows.iter().enumerate() {
-        let size = to_jcs_bytes(row)?.len() as u64;
-        used = used.saturating_add(size);
-        if i > 0 && used > max {
-            return Ok(i);
-        }
-    }
-    Ok(rows.len())
 }
 
 /// [`normadb_write::commit::evaluate_overlay_on`] on owned inputs, driven on a

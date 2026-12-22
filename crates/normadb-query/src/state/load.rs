@@ -1,11 +1,11 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
-    batch_to_rows, batches_to_rows, rows_to_batch, CanonicalRow, FormatRegistry,
+    batches_to_rows, AclSetRow, CanonicalRow, EdgeRow, ErasureRow, FormatRegistry, MentionRow,
+    MentionStateRow, PassageRow, TextBlockRow, UriAliasRow, VersionRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
@@ -103,41 +103,49 @@ pub(super) fn file_ref(f: &IndexFileRef) -> FileRef {
     FileRef::new(f.path.clone(), f.size, f.sha256)
 }
 
-/// The rows of `table` of an in-memory segment as one record batch.
-pub(super) fn memory_batch(data: &SegmentData, table: &str) -> Result<Option<RecordBatch>> {
-    Ok(Some(match table {
-        "nodes" => rows_to_batch(&data.nodes)?,
-        "uri_aliases" => rows_to_batch(&data.uri_aliases)?,
-        "node_state" => rows_to_batch(&data.node_state)?,
-        "versions" => rows_to_batch(&data.versions)?,
-        "text_blocks" => rows_to_batch(&data.text_blocks)?,
-        "version_state" => rows_to_batch(&data.version_state)?,
-        "passages" => rows_to_batch(&data.passages)?,
-        "edges" => rows_to_batch(&data.edges)?,
-        "edge_state" => rows_to_batch(&data.edge_state)?,
-        "mentions" => rows_to_batch(&data.mentions)?,
-        "mention_state" => rows_to_batch(&data.mention_state)?,
-        "reviews" => rows_to_batch(&data.reviews)?,
-        "acl_sets" => rows_to_batch(&data.acl_sets)?,
-        "erasures" => rows_to_batch(&data.erasures)?,
-        "withdrawals" => rows_to_batch(&data.withdrawals)?,
-        _ => return Ok(None),
-    }))
+/// A canonical row read from segments, with the table that holds it.
+pub(crate) trait SegmentRow: CanonicalRow + Clone + Send + Sync + 'static {
+    /// The table's name.
+    const TABLE: &'static str;
+
+    /// The table's rows in an in-memory segment.
+    fn rows(data: &SegmentData) -> &[Self];
 }
 
-/// Every row of `table` of a segment (empty when the segment has none).
-pub(super) async fn scan_table<R: CanonicalRow + Send + 'static>(
+macro_rules! segment_rows {
+    ($($row:ident: $table:ident),+ $(,)?) => {$(
+        impl SegmentRow for $row {
+            const TABLE: &'static str = stringify!($table);
+
+            fn rows(data: &SegmentData) -> &[Self] {
+                &data.$table
+            }
+        }
+    )+};
+}
+
+segment_rows! {
+    AclSetRow: acl_sets,
+    EdgeRow: edges,
+    ErasureRow: erasures,
+    MentionRow: mentions,
+    MentionStateRow: mention_state,
+    PassageRow: passages,
+    TextBlockRow: text_blocks,
+    UriAliasRow: uri_aliases,
+    VersionRow: versions,
+    WithdrawalRow: withdrawals,
+}
+
+/// Every row of a segment's table of `R` (empty when the segment has none).
+pub(super) async fn scan_table<R: SegmentRow>(
     store: &DatabaseStore,
     seg: &LoadedSegment,
-    table: &str,
 ) -> Result<Vec<R>> {
     if let Some(data) = &seg.memory {
-        return match memory_batch(data, table)? {
-            Some(b) => Ok(batch_to_rows(&b)?),
-            None => Ok(Vec::new()),
-        };
+        return Ok(R::rows(data).to_vec());
     }
-    let Some((file, format)) = seg.canonical_file(table) else {
+    let Some((file, format)) = seg.canonical_file(R::TABLE) else {
         return Ok(Vec::new());
     };
     let bytes = store.read_file(&file).await?;
@@ -428,7 +436,7 @@ pub(super) async fn load_segment(
         wal_sha: None,
         layering: None,
     };
-    seg.acl_rows = Arc::new(scan_table(store, &seg, "acl_sets").await?);
+    seg.acl_rows = Arc::new(scan_table(store, &seg).await?);
     Ok(seg)
 }
 

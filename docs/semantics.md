@@ -102,8 +102,11 @@ over an interval).
   hidden rows exist. An edge is listed only when the caller can read both its
   ends: an edge scan drops an edge whose endpoint node has versions but none
   the caller may read, or whose target mention sits in such a version, and it
-  omits evidence and target spans on unreadable versions. Endpoint filters
-  (`src_uri`/`src_uris`/`src_uri_prefix`, `dst_uri`/`dst_uris`/
+  omits evidence and target spans on unreadable versions. A mention is
+  listed only when the caller can read the version holding it and, by the
+  same rule, the node it resolves to. `/changes` applies the same rules, at
+  the head, to every row about a node, an edge or a mention. Endpoint
+  filters (`src_uri`/`src_uris`/`src_uri_prefix`, `dst_uri`/`dst_uris`/
   `dst_uri_prefix`) and opt-in fields (`include_*` projections on versions
   and edges, traverse `include_source`, `/changes` `include_created_by`)
   only narrow or annotate rows the caller may already read; they never
@@ -207,16 +210,18 @@ over an interval).
 - **Erasure:** Logical erasure hides content immediately at commit, at every
   read context: a read at an older `tx` no longer sees the content of an
   item erased, or created by a batch withdrawn with `purge`, by any commit
-  up to the head. Every way to erase cascades alike: a version takes the
+  up to the head, and `/changes` answers `uri: null` in every row that named
+  an erased node. Every way to erase cascades alike: a version takes the
   mentions inside it with it, and a node its versions, its incident edges
-  and the mentions resolved to it. An older commit whose files still hold such content is
-  therefore no longer replayed exactly from the removing commit on: reads
-  at it are served *reconstructed* from the head, and `check_exact_replay`
-  reports it `replay_unavailable` with reason `erased`. Compaction, then GC,
-  physically scrub erased payloads without breaking the hash-chained commit
-  log. Neither is on by default: `normad` runs them in the background only
-  at the intervals its [`[maintenance]`](../crates/normad/README.md#maintenance)
-  settings give; until they run, erased payloads stay in the store.
+  and the mentions resolved to it. An older commit whose files still hold
+  such content is therefore no longer replayed exactly from the removing
+  commit on: reads at it are served *reconstructed* from the head, and
+  `check_exact_replay` reports it `replay_unavailable` with reason `erased`.
+  Compaction, then GC, physically scrub erased payloads without breaking the
+  hash-chained commit log. Neither is on by default: `normad` runs them in
+  the background only at the intervals its
+  [`[maintenance]`](../crates/normad/README.md#maintenance) settings give;
+  until they run, erased payloads stay in the store.
 - **Bucket policy for physical erasure:** GC erases by deleting objects, so
   erasure is physical only when the object store forgets what it deletes.
   An S3 bucket must have versioning off (never enabled), or a lifecycle

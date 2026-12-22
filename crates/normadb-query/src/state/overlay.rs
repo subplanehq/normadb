@@ -33,7 +33,7 @@ impl LoadedCommit {
                 })
                 .await?;
             if let Some(row) = rows.into_iter().flatten().next() {
-                let rows: Vec<Arc<EdgeRow>> = self.take_rows(i, "edges", &[u64::from(row)]).await?;
+                let rows: Vec<Arc<EdgeRow>> = self.take_rows(i, &[u64::from(row)]).await?;
                 return Ok(rows.into_iter().next().map(Arc::unwrap_or_clone));
             }
         }
@@ -71,7 +71,7 @@ impl LoadedCommit {
             return Ok(out);
         }
         for s in &self.segments {
-            for r in scan_table::<MentionStateRow>(&self.store, s, "mention_state").await? {
+            for r in scan_table::<MentionStateRow>(&self.store, s).await? {
                 if r.tx >= below || !ids.contains(&r.mention_id) {
                     continue;
                 }

@@ -21,7 +21,7 @@ use crate::types::{
     ScanOrder, ScanRequest, ScanResponse, ScanRow, ScanText, ScanVersionOut, VersionDetails,
     VersionProjection,
 };
-use crate::util::{b64url, b64url_decode};
+use crate::util::{b64url, b64url_decode, off_worker, PageBudget};
 use crate::view::{Mode, VRef, VState, View};
 mod request;
 use request::{scan_request_sha256, scan_result_sha256, validate};
@@ -142,7 +142,7 @@ impl DayBounds {
     }
 }
 
-struct Plan<'a> {
+struct Plan {
     mode: ScanMode,
     desc: bool,
     include_superseded: bool,
@@ -153,7 +153,7 @@ struct Plan<'a> {
     vf_lo: Option<Day>,
     vf_hi: Option<Day>,
     phys_hi: Option<Day>,
-    filter: &'a QueryFilter,
+    filter: QueryFilter,
     nodes: Option<BTreeSet<NodeId>>,
     mask: u32,
     projection: VersionProjection,
@@ -189,8 +189,9 @@ struct Merger<'a> {
     heap: BinaryHeap<(HeapKey, Reverse<usize>)>,
 }
 
+/// Whether two half-open day intervals share a day.
 #[inline]
-fn overlaps(a_from: Day, a_to: Day, b_from: Day, b_to: Day) -> bool {
+pub(crate) fn overlaps(a_from: Day, a_to: Day, b_from: Day, b_to: Day) -> bool {
     a_from.max(b_from) < a_to.min(b_to)
 }
 
@@ -270,19 +271,9 @@ fn position_listed(listed: &mut Vec<Entry>, after: &ScanKey, desc: bool) {
     }
 }
 
-impl<'a> Plan<'a> {
-    async fn new(view: &View, req: &'a ScanRequest) -> Result<Self> {
-        let nodes = if req.filter.nodes.is_empty() {
-            None
-        } else {
-            let mut set = BTreeSet::new();
-            for uri in &req.filter.nodes {
-                if let Some(n) = view.resolve_uri(uri).await? {
-                    set.extend(view.redirects.members(view.redirects.resolve(n)));
-                }
-            }
-            Some(set)
-        };
+impl Plan {
+    async fn new(view: &View, req: &ScanRequest) -> Result<Self> {
+        let nodes = stage1::filter_nodes(view, &req.filter).await?;
         let mask = stage1::exclude_mask(view, &req.filter)?;
         let window = req.window.unwrap_or_default();
         let timeline = req.mode == ScanMode::Timeline;
@@ -309,7 +300,7 @@ impl<'a> Plan<'a> {
             vf_lo,
             vf_hi,
             phys_hi,
-            filter: &req.filter,
+            filter: req.filter.clone(),
             nodes,
             mask,
             projection: req.projection.clone(),
@@ -449,15 +440,15 @@ impl<'a> Plan<'a> {
 
     fn plan_segment(&self, view: &View, si: usize, seg: &LoadedSegment) -> Result<Option<SegPlan>> {
         let pruned = match self.mode {
-            ScanMode::InForce => stage1::pruned(view, seg, self.filter),
+            ScanMode::InForce => stage1::pruned(view, seg, &self.filter),
             ScanMode::Timeline => {
-                stage1::pruned_any_day(view, seg, self.filter) || self.window_pruned(view, seg)
+                stage1::pruned_any_day(view, seg, &self.filter) || self.window_pruned(view, seg)
             }
         };
         if pruned {
             return Ok(None);
         }
-        let mut fixed = stage1::fixed_set(seg, self.filter, self.nodes.as_ref())?;
+        let mut fixed = stage1::fixed_set(seg, &self.filter, self.nodes.as_ref())?;
         fixed -= &seg.state_bitmaps.void;
         if fixed.is_empty() {
             return Ok(None);
@@ -642,7 +633,7 @@ impl<'a> Plan<'a> {
 }
 
 impl Stream<'_> {
-    fn next(&mut self, plan: &Plan<'_>, cutoff: Option<Day>) -> Result<Option<Entry>> {
+    fn next(&mut self, plan: &Plan, cutoff: Option<Day>) -> Result<Option<Entry>> {
         match self {
             Self::Physical {
                 seg,
@@ -683,7 +674,7 @@ impl HeapKey {
 }
 
 impl<'a> Merger<'a> {
-    fn new(plan: &Plan<'_>, mut streams: Vec<Stream<'a>>, cutoff: Option<Day>) -> Result<Self> {
+    fn new(plan: &Plan, mut streams: Vec<Stream<'a>>, cutoff: Option<Day>) -> Result<Self> {
         let mut heads = Vec::with_capacity(streams.len());
         let mut heap = BinaryHeap::with_capacity(streams.len());
         for (i, s) in streams.iter_mut().enumerate() {
@@ -700,7 +691,7 @@ impl<'a> Merger<'a> {
         })
     }
 
-    fn next(&mut self, plan: &Plan<'_>, cutoff: Option<Day>) -> Result<Option<Entry>> {
+    fn next(&mut self, plan: &Plan, cutoff: Option<Day>) -> Result<Option<Entry>> {
         let Some((_, Reverse(i))) = self.heap.pop() else {
             return Ok(None);
         };
@@ -753,13 +744,12 @@ fn encode_cursor<C: Serialize>(c: &C) -> Result<String> {
 
 async fn build_rows(
     view: &View,
-    plan: &Plan<'_>,
+    plan: &Plan,
     entries: &[Entry],
     limits: Limits,
-) -> Result<(Vec<ScanRow>, u64)> {
+) -> Result<(Vec<ScanRow>, u32)> {
     let mut rows = Vec::with_capacity(entries.len());
-    let mut used = 0u64;
-    let max = u64::from(limits.max_bytes);
+    let mut budget = PageBudget::new(limits.max_bytes);
     let mut states = Vec::with_capacity(entries.len());
     let mut refs = Vec::with_capacity(entries.len());
     for e in entries {
@@ -812,15 +802,13 @@ async fn build_rows(
                 ),
                 text,
             };
-            let size = to_jcs_bytes(&out)?.len() as u64;
-            if !rows.is_empty() && used.saturating_add(size) > max {
-                return Ok((rows, used));
+            if !budget.admit(&out)? {
+                return Ok((rows, budget.used()));
             }
-            used = used.saturating_add(size);
             rows.push(out);
         }
     }
-    Ok((rows, used))
+    Ok((rows, budget.used()))
 }
 
 impl QueryEngine {
@@ -890,7 +878,7 @@ impl QueryEngine {
                 req,
                 after,
                 limit,
-                u64::from(limits.max_bytes),
+                limits.max_bytes,
             ))
             .await?;
             let next_cursor = match page.last {
@@ -919,7 +907,7 @@ impl QueryEngine {
                 next_cursor,
                 budget: BudgetReport {
                     max_bytes: limits.max_bytes,
-                    used_bytes: u32::try_from(page.used).unwrap_or(u32::MAX),
+                    used_bytes: page.used,
                 },
                 result_sha256: Sha256::digest(b""),
             };
@@ -935,12 +923,16 @@ impl QueryEngine {
             }),
             Some(AnyCursor::Item(_)) => return Err(foreign_cursor()),
         };
-        let plan = Plan::new(view, req).await?;
-        let segs = plan.plan_segments(view)?;
-        let total_count = plan
-            .count
-            .then(|| segs.iter().map(|s| s.count).sum::<u64>());
-        let (entries, more) = plan.page(view, segs, after.as_ref(), limit)?;
+        let plan = Arc::new(Plan::new(view, req).await?);
+        let (total_count, (entries, more)) = {
+            let (view, plan) = (Arc::clone(view), Arc::clone(&plan));
+            off_worker("scan planning", move || {
+                let segs = plan.plan_segments(&view)?;
+                let total = plan.count.then(|| segs.iter().map(|s| s.count).sum());
+                Ok((total, plan.page(&view, segs, after.as_ref(), limit)?))
+            })
+            .await?
+        };
         let (rows, used) = Box::pin(build_rows(view, &plan, &entries, limits)).await?;
         let next_cursor = match rows.len().checked_sub(1).and_then(|i| entries.get(i)) {
             Some(last) if more || rows.len() < entries.len() => Some(encode_cursor(&ScanCursor {
@@ -970,7 +962,7 @@ impl QueryEngine {
             next_cursor,
             budget: BudgetReport {
                 max_bytes: limits.max_bytes,
-                used_bytes: u32::try_from(used).unwrap_or(u32::MAX),
+                used_bytes: used,
             },
             result_sha256: Sha256::digest(b""),
         };

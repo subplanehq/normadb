@@ -55,7 +55,7 @@ pub use leases::{
 pub use pack_migration::{apply_pack_change, rebuild_stale_sidecars, stale_sidecar_segments};
 pub use pins::{create_pin, delete_pin, get_pin, list_active_pins, list_pins};
 pub use repair::{repair_patches, PatchRepair};
-pub use scrub::{scrub_erasure_traces, ScrubReport};
+pub use scrub::{names_erased_node, scrub_erasure_traces, ScrubReport};
 pub use verify::{verify, CheckResult, VerifyCheck, VerifyIssue, VerifyReport};
 pub use wal_flush::{
     execute_wal_flush, plan_wal_flush, run_wal_flush, select_wal_flush_plan, WalFlushPlan,

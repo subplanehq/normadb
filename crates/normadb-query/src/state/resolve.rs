@@ -3,8 +3,9 @@ use std::sync::{Arc, OnceLock};
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::bitmaps::{key_acl, key_flag, key_lifecycle, key_tier};
-use normadb_sidecar::{BitmapsSidecar, PatchOverride, PatchSidecar, VersionStateOverride};
+use normadb_sidecar::{BitmapsSidecar, PatchOverride, PatchSidecar};
 use normadb_types::{Lifecycle, NodeId, NormaError, Result, Tx};
+use normadb_write::build::SnapshotView;
 use roaring::RoaringBitmap;
 
 use crate::acl::{vord_acl_table, SegmentAclLayout, VORD_ACL_TABLE_MIN_SETS};
@@ -127,18 +128,6 @@ impl EffectivePatch {
         }
     }
 
-    /// The overridden `VersionOrd`s.
-    #[must_use]
-    pub fn overridden(&self) -> RoaringBitmap {
-        self.vords.clone()
-    }
-
-    /// The override of `vord`'s state, if any.
-    #[must_use]
-    pub fn state(&self, vord: u32) -> Option<&VersionStateOverride> {
-        self.overrides.get(&vord).map(|o| &o.state)
-    }
-
     /// Whether the segment has any patch content.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -155,6 +144,16 @@ pub struct RedirectTable {
 }
 
 impl RedirectTable {
+    /// The table of the nodes of `snap` (one pass over them).
+    #[must_use]
+    pub fn of_snapshot(snap: &dyn SnapshotView) -> Self {
+        let targets = snap
+            .nodes()
+            .filter_map(|n| Some((n.row.node_id, n.states.last()?.row.redirect_to?)))
+            .collect();
+        Self::from_targets(&targets)
+    }
+
     /// Builds the table from each node's current `redirect_to`. Chains
     /// resolve to the final node; a cycle (never admitted by the committer)
     /// stops at the first repeated node.
@@ -214,11 +213,5 @@ impl RedirectTable {
     #[inline]
     pub(crate) fn members_iter(&self, survivor: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         std::iter::once(survivor).chain(self.redirected_from(survivor).iter().copied())
-    }
-
-    /// Whether any redirect exists.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.survivor.is_empty()
     }
 }

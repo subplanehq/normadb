@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 
 use crate::context::{satisfied_acl_sets, ReadContext};
-use crate::state::{FetchLimit, LoadedCommit, RedirectTable, Removals, SpanRead};
+use crate::state::{EdgeHead, FetchLimit, LoadedCommit, RedirectTable, Removals, SpanRead};
 use crate::types::{EdgeStateOut, NodeOut};
 
 mod adjacency;
@@ -168,9 +168,6 @@ pub(crate) struct View {
     pub redirects: Arc<RedirectTable>,
     pub hidden_context: HiddenContextMode,
     pub counters: Counters,
-    /// Whether graph reads are bounded by [`RECONSTRUCTION_MAX_ENTRIES`]
-    /// (reconstructed replays).
-    pub entry_limit: bool,
     nodes: Mutex<HashMap<NodeId, Option<Arc<NodeInfo>>>>,
     /// The pack's negative edge kinds (see [`View::negative_kinds`]).
     negative_kinds: OnceLock<BTreeSet<u16>>,
@@ -196,21 +193,12 @@ impl View {
                 commit.acl_index().satisfied(&ctx.labels),
                 Arc::clone(&commit.redirects),
             ),
-            Mode::Reconstructed(snap) => {
-                let mut targets = BTreeMap::new();
-                for n in snap.nodes() {
-                    if let Some(t) = snap.redirect_target(n.row.node_id) {
-                        targets.insert(n.row.node_id, t);
-                    }
-                }
-                (
-                    satisfied_acl_sets(snap.acl_sets(), &ctx.labels),
-                    Arc::new(RedirectTable::from_targets(&targets)),
-                )
-            }
+            Mode::Reconstructed(snap) => (
+                satisfied_acl_sets(snap.acl_sets(), &ctx.labels),
+                Arc::new(RedirectTable::of_snapshot(&**snap)),
+            ),
         };
         let hidden_context = commit.settings().hidden_context;
-        let entry_limit = matches!(mode, Mode::Reconstructed(_));
         Self {
             commit,
             ctx,
@@ -219,7 +207,6 @@ impl View {
             removed,
             redirects,
             hidden_context,
-            entry_limit,
             counters: Counters::default(),
             nodes: Mutex::new(HashMap::new()),
             negative_kinds: OnceLock::new(),
@@ -810,8 +797,7 @@ impl View {
             futures::future::try_join_all(by_seg.into_iter().map(|(seg, idx)| async move {
                 let positions: Vec<u64> =
                     idx.iter().map(|&i| u64::from(refs[i].vord.get())).collect();
-                let rows: Vec<Arc<VersionRow>> =
-                    self.commit.take_rows(seg, "versions", &positions).await?;
+                let rows: Vec<Arc<VersionRow>> = self.commit.take_rows(seg, &positions).await?;
                 Ok::<_, NormaError>((idx, rows))
             }))
             .await?;
@@ -888,8 +874,8 @@ impl View {
         out
     }
 
-    /// The presented state of an edge entry.
-    pub(crate) fn edge_state_out(&self, e: &RawEntry) -> EdgeStateOut {
+    /// The presented state of an edge.
+    pub(crate) fn edge_state_out(&self, e: &EdgeHead) -> EdgeStateOut {
         EdgeStateOut {
             valid_from: e.valid_from,
             valid_to: e.valid_to,
@@ -958,7 +944,7 @@ impl View {
                     positions.push(u64::from(row));
                 }
             }
-            let rows: Vec<Arc<EdgeRow>> = self.commit.take_rows(i, "edges", &positions).await?;
+            let rows: Vec<Arc<EdgeRow>> = self.commit.take_rows(i, &positions).await?;
             for (eid, row) in held.into_iter().zip(rows) {
                 left.remove(&eid);
                 found.insert(eid, row);
@@ -1019,64 +1005,35 @@ impl View {
         pords: &[u32],
     ) -> Result<Vec<Arc<PassageRow>>> {
         let positions: Vec<u64> = pords.iter().copied().map(u64::from).collect();
-        self.commit.take_rows(seg, "passages", &positions).await
+        self.commit.take_rows(seg, &positions).await
     }
 
-    /// Converts a cursor entry to the view's state (reconstructed reads
-    /// take the edge's state at the requested commit); `None` when the
-    /// edge does not exist under the view.
-    pub(crate) fn raw_entry(&self, eid: EdgeId, e: &GraphEntry) -> Option<RawEntry> {
-        match &self.mode {
-            Mode::Index => Some(RawEntry {
-                edge_id: eid,
-                kind: e.kind,
-                neighbour: e.neighbour_id(),
-                valid_from: e.valid_from,
-                valid_to: e.valid_to,
-                asserted_at: e.asserted_at,
-                end_asserted_at: e.end_asserted_at,
-                acl: e.acl_set_id,
-                flags: e.flags,
-                lifecycle: e.lifecycle_state(),
-                tier: e.tier,
-                severity: e.severity,
-                mention: self
-                    .commit
-                    .mention_index_cached()
-                    .and_then(|m| m.edge_mention(eid)),
-            }),
-            Mode::Reconstructed(snap) => {
-                let entry = snap.edge(eid)?;
-                let row = entry.row()?;
-                let st = entry.state()?;
-                if snap.is_erased(TargetType::Edge, eid.get())
-                    || entry
-                        .states
-                        .first()
-                        .is_some_and(|f| snap.is_withdrawn(&f.row.batch_id))
-                {
-                    return None;
-                }
-                let neighbour = match row.dst_mention {
-                    Some(m) if e.neighbour_id() != Some(row.src_node) => snap.mention_target(m),
-                    _ => e.neighbour_id(),
-                };
-                Some(RawEntry {
-                    edge_id: eid,
-                    kind: e.kind,
-                    neighbour,
-                    valid_from: st.valid_from,
-                    valid_to: st.valid_to,
-                    asserted_at: st.asserted_at,
-                    end_asserted_at: st.end_asserted_at,
-                    acl: st.acl_set_id.get(),
-                    flags: st.flags.bits(),
-                    lifecycle: st.lifecycle,
-                    tier: self.pack().tier_by_name(&st.tier).unwrap_or(0),
-                    severity: row.severity,
-                    mention: row.dst_mention,
-                })
-            }
+    /// A cursor entry with its edge ID and the mention the edge targets.
+    pub(crate) fn raw_entry(&self, eid: EdgeId, e: &GraphEntry) -> RawEntry {
+        let mention = match &self.mode {
+            Mode::Index => self
+                .commit
+                .mention_index_cached()
+                .and_then(|m| m.edge_mention(eid)),
+            Mode::Reconstructed(snap) => snap
+                .edge(eid)
+                .and_then(|x| x.row())
+                .and_then(|r| r.dst_mention),
+        };
+        RawEntry {
+            edge_id: eid,
+            kind: e.kind,
+            neighbour: e.neighbour_id(),
+            valid_from: e.valid_from,
+            valid_to: e.valid_to,
+            asserted_at: e.asserted_at,
+            end_asserted_at: e.end_asserted_at,
+            acl: e.acl_set_id,
+            flags: e.flags,
+            lifecycle: e.lifecycle_state(),
+            tier: e.tier,
+            severity: e.severity,
+            mention,
         }
     }
 
@@ -1157,9 +1114,7 @@ impl View {
             let Some((eid, e)) = cursor.next_entry(self).await? else {
                 break;
             };
-            if let Some(r) = self.raw_entry(eid, &e) {
-                raw.push(r);
-            }
+            raw.push(self.raw_entry(eid, &e));
         }
         let far: Vec<NodeId> = raw
             .iter()

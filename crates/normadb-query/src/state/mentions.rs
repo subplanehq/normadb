@@ -8,6 +8,7 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{ErasureRow, MentionRow, MentionStateRow, WithdrawalRow};
 use normadb_pack::model::Direction;
+use normadb_pack::DomainPack;
 use normadb_sidecar::PageSet;
 use normadb_types::{
     EdgeId, EdgeOrd, Lifecycle, MentionId, NodeId, NormaError, Result, TargetType, Tx, VersionId,
@@ -15,7 +16,6 @@ use normadb_types::{
 
 use super::commit::LoadedCommit;
 use super::load::{scan_table, FetchLimit, SEGMENT_LOAD_CONCURRENCY};
-use super::segment::LoadedSegment;
 
 /// The state of a mention as indexed graph reads gate on it (spec 01 §9.1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -64,12 +64,21 @@ impl MentionIndex {
 }
 
 /// The `mentions` rows of one segment, reduced to what a mention scan
-/// filters on, with the segment's `mention_state`, `withdrawals` and
-/// mention `erasures` rows.
+/// filters on.
 #[derive(Debug, Default)]
-pub(crate) struct SegmentMentions {
-    content: Vec<MentionContent>,
-    states: Vec<MentionStateHead>,
+pub(crate) struct MentionContents {
+    rows: Vec<MentionContent>,
+    /// The `expected_kind`s `rows` name, sorted: commits with different
+    /// packs share the segment, and a pack may add a node kind anywhere.
+    kinds: Vec<String>,
+}
+
+/// The `mention_state`, `withdrawals` and mention `erasures` rows of one
+/// segment, reduced to what the state of a mention derives from.
+#[derive(Debug, Default)]
+pub(crate) struct MentionStates {
+    heads: Vec<MentionStateHead>,
+    /// The batches `heads` name, sorted.
     batches: Vec<String>,
     withdrawn: Vec<String>,
     erased: Vec<MentionId>,
@@ -80,7 +89,7 @@ struct MentionContent {
     id: MentionId,
     pos: u64,
     version: VersionId,
-    kind: Option<u16>,
+    kind: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -91,6 +100,65 @@ struct MentionStateHead {
     lifecycle: Lifecycle,
     confidence: u16,
     batch: usize,
+}
+
+/// The distinct `names`, sorted.
+fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let names: BTreeSet<&str> = names.collect();
+    names.into_iter().map(str::to_owned).collect()
+}
+
+/// The position of `name` in the sorted `names` that hold it.
+fn position(names: &[String], name: &str) -> usize {
+    names.partition_point(|n| n.as_str() < name)
+}
+
+impl MentionContents {
+    fn new(rows: &[MentionRow]) -> Self {
+        let kinds = distinct(rows.iter().filter_map(|r| r.expected_kind.as_deref()));
+        Self {
+            rows: (0u64..)
+                .zip(rows)
+                .map(|(pos, r)| MentionContent {
+                    id: r.mention_id,
+                    pos,
+                    version: r.span.version_id,
+                    kind: r.expected_kind.as_deref().map(|k| position(&kinds, k)),
+                })
+                .collect(),
+            kinds,
+        }
+    }
+}
+
+impl MentionStates {
+    fn new(
+        rows: &[MentionStateRow],
+        withdrawals: Vec<WithdrawalRow>,
+        erasures: &[ErasureRow],
+    ) -> Self {
+        let batches = distinct(rows.iter().map(|r| r.batch_id.as_str()));
+        Self {
+            heads: rows
+                .iter()
+                .map(|r| MentionStateHead {
+                    id: r.mention_id,
+                    tx: r.tx,
+                    node: r.node_id,
+                    lifecycle: r.lifecycle,
+                    confidence: r.confidence,
+                    batch: position(&batches, &r.batch_id),
+                })
+                .collect(),
+            batches,
+            withdrawn: withdrawals.into_iter().map(|w| w.batch_id).collect(),
+            erased: erasures
+                .iter()
+                .filter(|e| e.target_type == TargetType::Mention.as_str())
+                .filter_map(|e| MentionId::new(e.target_id))
+                .collect(),
+        }
+    }
 }
 
 /// A mention as a mention scan filters it: the version its span lies in,
@@ -113,42 +181,74 @@ pub(crate) struct CatalogMention {
     pub pos: u64,
 }
 
-fn build_mention_catalog(tables: &[&SegmentMentions]) -> Box<[CatalogMention]> {
-    let mut content: BTreeMap<MentionId, (usize, MentionContent)> = BTreeMap::new();
-    let mut first: BTreeMap<MentionId, (Tx, usize, &str)> = BTreeMap::new();
-    let mut latest: BTreeMap<MentionId, (Tx, usize, MentionStateHead)> = BTreeMap::new();
+/// The state at a commit of every mention that `wanted` accepts and a
+/// segment holds a state row of: its latest row, by commit then segment,
+/// and whether it is gone (erased, or created by a withdrawn batch).
+fn merge_states(
+    segments: &[&MentionStates],
+    wanted: impl Fn(MentionId) -> bool,
+) -> BTreeMap<MentionId, (MentionStateHead, bool)> {
+    struct Merged<'a> {
+        first: ((Tx, usize), &'a str),
+        latest: ((Tx, usize), MentionStateHead),
+    }
+    let mut merged: BTreeMap<MentionId, Merged<'_>> = BTreeMap::new();
     let mut withdrawn: BTreeSet<&str> = BTreeSet::new();
     let mut erased: BTreeSet<MentionId> = BTreeSet::new();
-    for (si, t) in tables.iter().enumerate() {
-        for c in &t.content {
-            content.entry(c.id).or_insert((si, *c));
-        }
-        for r in &t.states {
-            let batch = t.batches.get(r.batch).map_or("", String::as_str);
-            let f = first.entry(r.id).or_insert((r.tx, si, batch));
-            if (r.tx, si) < (f.0, f.1) {
-                *f = (r.tx, si, batch);
+    for (si, s) in segments.iter().enumerate() {
+        for r in s.heads.iter().filter(|r| wanted(r.id)) {
+            let at = (r.tx, si);
+            let batch = s.batches.get(r.batch).map_or("", String::as_str);
+            let m = merged.entry(r.id).or_insert(Merged {
+                first: (at, batch),
+                latest: (at, *r),
+            });
+            if at < m.first.0 {
+                m.first = (at, batch);
             }
-            let l = latest.entry(r.id).or_insert((r.tx, si, *r));
-            if (r.tx, si) >= (l.0, l.1) {
-                *l = (r.tx, si, *r);
+            if at >= m.latest.0 {
+                m.latest = (at, *r);
             }
         }
-        withdrawn.extend(t.withdrawn.iter().map(String::as_str));
-        erased.extend(t.erased.iter().copied());
+        withdrawn.extend(s.withdrawn.iter().map(String::as_str));
+        erased.extend(s.erased.iter().copied());
     }
+    merged
+        .into_iter()
+        .map(|(id, m)| {
+            let gone = erased.contains(&id) || withdrawn.contains(m.first.1);
+            (id, (m.latest.1, gone))
+        })
+        .collect()
+}
+
+fn build_mention_catalog(
+    pack: &DomainPack,
+    contents: &[&MentionContents],
+    states: &[&MentionStates],
+) -> Arc<[CatalogMention]> {
+    let mut content: BTreeMap<MentionId, (usize, MentionContent, Option<u16>)> = BTreeMap::new();
+    for (seg, s) in contents.iter().enumerate() {
+        let kinds: Vec<Option<u16>> = s
+            .kinds
+            .iter()
+            .map(|k| pack.node_kind_index(k).and_then(|i| u16::try_from(i).ok()))
+            .collect();
+        for c in &s.rows {
+            let kind = c.kind.and_then(|k| kinds.get(k).copied().flatten());
+            content.entry(c.id).or_insert((seg, *c, kind));
+        }
+    }
+    let states = merge_states(states, |_| true);
     content
         .into_iter()
-        .filter_map(|(id, (seg, c))| {
-            let &(_, _, st) = latest.get(&id)?;
-            if erased.contains(&id) || first.get(&id).is_some_and(|f| withdrawn.contains(f.2)) {
-                return None;
-            }
-            Some(CatalogMention {
+        .filter_map(|(id, (seg, c, kind))| {
+            let &(st, gone) = states.get(&id)?;
+            (!gone).then_some(CatalogMention {
                 head: MentionHead {
                     id,
                     version: c.version,
-                    kind: c.kind,
+                    kind,
                     node: st.node,
                     lifecycle: st.lifecycle,
                     confidence: st.confidence,
@@ -170,12 +270,12 @@ impl LoadedCommit {
     ///
     /// Fails when a `graph.out` sidecar or a mention table cannot be read
     /// or holds an invalid record.
-    pub async fn mention_index(&self) -> Result<Option<&MentionIndex>> {
+    pub async fn mention_index(&self) -> Result<Option<&Arc<MentionIndex>>> {
         let idx = self
             .mentions
             .get_or_try_init(|| self.build_mention_index())
             .await?;
-        Ok(idx.as_deref())
+        Ok(idx.as_ref())
     }
 
     /// The mention index, if already built.
@@ -239,65 +339,15 @@ impl LoadedCommit {
             return Ok(None);
         }
         let wanted: BTreeSet<MentionId> = edge_mention.values().copied().collect();
-        let mut first: BTreeMap<MentionId, (Tx, usize, String)> = BTreeMap::new();
-        let mut latest: BTreeMap<MentionId, (Tx, usize, MentionStateRow)> = BTreeMap::new();
-        let mut withdrawn: BTreeSet<String> = BTreeSet::new();
-        let mut erased: BTreeSet<u64> = BTreeSet::new();
-        let mut scans = Vec::with_capacity(self.segments.len());
-        for s in &self.segments {
-            let store = &self.store;
-            scans.push(async move {
-                futures::future::try_join3(
-                    scan_table::<MentionStateRow>(store, s, "mention_state"),
-                    scan_table::<WithdrawalRow>(store, s, "withdrawals"),
-                    scan_table::<ErasureRow>(store, s, "erasures"),
-                )
-                .await
-            });
-        }
-        let tables: Vec<(Vec<MentionStateRow>, Vec<WithdrawalRow>, Vec<ErasureRow>)> =
-            futures::stream::iter(scans)
-                .buffered(SEGMENT_LOAD_CONCURRENCY)
-                .try_collect()
-                .await?;
-        for (si, (rows, ws, es)) in tables.into_iter().enumerate() {
-            for r in rows {
-                if !wanted.contains(&r.mention_id) {
-                    continue;
-                }
-                let f = first
-                    .entry(r.mention_id)
-                    .or_insert_with(|| (r.tx, si, r.batch_id.clone()));
-                if (r.tx, si) < (f.0, f.1) {
-                    *f = (r.tx, si, r.batch_id.clone());
-                }
-                match latest.get(&r.mention_id) {
-                    Some(l) if (l.0, l.1) > (r.tx, si) => {}
-                    _ => {
-                        latest.insert(r.mention_id, (r.tx, si, r));
-                    }
-                }
-            }
-            withdrawn.extend(ws.into_iter().map(|w| w.batch_id));
-            erased.extend(
-                es.into_iter()
-                    .filter(|e| e.target_type == "mention")
-                    .map(|e| e.target_id),
-            );
-        }
-        let state = latest
+        let state = merge_states(&self.mention_states().await?, |m| wanted.contains(&m))
             .into_iter()
-            .map(|(m, (_, _, row))| {
-                let gone = erased.contains(&m.get())
-                    || first.get(&m).is_some_and(|f| withdrawn.contains(&f.2));
-                (
-                    m,
-                    MentionGate {
-                        node: row.node_id,
-                        lifecycle: row.lifecycle,
-                        gone,
-                    },
-                )
+            .map(|(m, (st, gone))| {
+                let gate = MentionGate {
+                    node: st.node,
+                    lifecycle: st.lifecycle,
+                    gone,
+                };
+                (m, gate)
             })
             .collect();
         Ok(Some(Arc::new(MentionIndex {
@@ -306,82 +356,54 @@ impl LoadedCommit {
         })))
     }
 
-    async fn segment_mentions<'a>(&self, seg: &'a LoadedSegment) -> Result<&'a SegmentMentions> {
-        seg.heavy
-            .mentions
-            .get_or_try_init(|| async {
-                let (content, states, ws, es) = futures::future::try_join4(
-                    scan_table::<MentionRow>(&self.store, seg, "mentions"),
-                    scan_table::<MentionStateRow>(&self.store, seg, "mention_state"),
-                    scan_table::<WithdrawalRow>(&self.store, seg, "withdrawals"),
-                    scan_table::<ErasureRow>(&self.store, seg, "erasures"),
+    /// The mention state rows of every segment, each read once and kept
+    /// with its segment, which later commits share.
+    async fn mention_states(&self) -> Result<Vec<&MentionStates>> {
+        let mut reads = Vec::with_capacity(self.segments.len());
+        for s in &self.segments {
+            reads.push(s.heavy.mention_states.get_or_try_init(move || async move {
+                let (heads, withdrawals, erasures) = futures::future::try_join3(
+                    scan_table::<MentionStateRow>(&self.store, s),
+                    scan_table::<WithdrawalRow>(&self.store, s),
+                    scan_table::<ErasureRow>(&self.store, s),
                 )
                 .await?;
-                let kind = |name: Option<&str>| {
-                    name.and_then(|k| self.pack.node_kind_index(k))
-                        .and_then(|i| u16::try_from(i).ok())
-                };
-                let mut batch_ids: BTreeMap<String, usize> = BTreeMap::new();
-                let mut heads = Vec::with_capacity(states.len());
-                for r in states {
-                    let next = batch_ids.len();
-                    heads.push(MentionStateHead {
-                        id: r.mention_id,
-                        tx: r.tx,
-                        node: r.node_id,
-                        lifecycle: r.lifecycle,
-                        confidence: r.confidence,
-                        batch: *batch_ids.entry(r.batch_id).or_insert(next),
-                    });
-                }
-                let mut batches = vec![String::new(); batch_ids.len()];
-                for (b, i) in batch_ids {
-                    if let Some(slot) = batches.get_mut(i) {
-                        *slot = b;
-                    }
-                }
-                Ok::<_, NormaError>(SegmentMentions {
-                    content: (0u64..)
-                        .zip(content)
-                        .map(|(pos, r)| MentionContent {
-                            id: r.mention_id,
-                            pos,
-                            version: r.span.version_id,
-                            kind: kind(r.expected_kind.as_deref()),
-                        })
-                        .collect(),
-                    states: heads,
-                    batches,
-                    withdrawn: ws.into_iter().map(|w| w.batch_id).collect(),
-                    erased: es
-                        .into_iter()
-                        .filter(|e| e.target_type == TargetType::Mention.as_str())
-                        .filter_map(|e| MentionId::new(e.target_id))
-                        .collect(),
-                })
-            })
+                Ok::<_, NormaError>(MentionStates::new(&heads, withdrawals, &erasures))
+            }));
+        }
+        futures::stream::iter(reads)
+            .buffered(SEGMENT_LOAD_CONCURRENCY)
+            .try_collect()
+            .await
+    }
+
+    /// The mentions of every segment, each read once and kept with its
+    /// segment.
+    async fn mention_contents(&self) -> Result<Vec<&MentionContents>> {
+        let mut reads = Vec::with_capacity(self.segments.len());
+        for s in &self.segments {
+            reads.push(s.heavy.mentions.get_or_try_init(move || async move {
+                let rows = scan_table::<MentionRow>(&self.store, s).await?;
+                Ok::<_, NormaError>(MentionContents::new(&rows))
+            }));
+        }
+        futures::stream::iter(reads)
+            .buffered(SEGMENT_LOAD_CONCURRENCY)
+            .try_collect()
             .await
     }
 
     /// Every mention of the commit with its state (spec 01 §9.1), sorted
     /// by ID, built on first use from the `mentions`, `mention_state`,
-    /// `withdrawals` and `erasures` rows of every segment; each segment's
-    /// rows are read once and kept, reduced, with the segment.
-    pub(crate) async fn mention_catalog(&self) -> Result<&[CatalogMention]> {
-        let c = self
-            .mention_catalog
+    /// `withdrawals` and `erasures` rows of every segment.
+    pub(crate) async fn mention_catalog(&self) -> Result<&Arc<[CatalogMention]>> {
+        self.mention_catalog
             .get_or_try_init(|| async {
-                let mut reads = Vec::with_capacity(self.segments.len());
-                for s in &self.segments {
-                    reads.push(self.segment_mentions(s));
-                }
-                let tables: Vec<&SegmentMentions> = futures::stream::iter(reads)
-                    .buffered(SEGMENT_LOAD_CONCURRENCY)
-                    .try_collect()
-                    .await?;
-                Ok::<_, NormaError>(build_mention_catalog(&tables))
+                let (contents, states) =
+                    futures::future::try_join(self.mention_contents(), self.mention_states())
+                        .await?;
+                Ok::<_, NormaError>(build_mention_catalog(&self.pack, &contents, &states))
             })
-            .await?;
-        Ok(c)
+            .await
     }
 }

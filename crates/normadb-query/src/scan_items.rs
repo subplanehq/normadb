@@ -4,16 +4,15 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{EdgeRow, MentionRow};
-use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId};
 use normadb_write::build::{blank_mention, blank_source, DatabaseSnapshot};
-use serde::Serialize;
 
 use crate::state::{CatalogMention, EdgeHead, MentionHead, MentionIndex};
 use crate::types::{
-    AttrSelection, EdgeStateOut, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow,
-    ScanMentionOut, ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
+    AttrSelection, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow, ScanMentionOut,
+    ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
 };
+use crate::util::{off_worker, PageBudget};
 use crate::view::{Mode, VState, View};
 
 mod filter;
@@ -36,67 +35,21 @@ pub(crate) struct ItemPage {
     pub last: Option<u64>,
     pub more: bool,
     pub total: Option<u64>,
-    pub used: u64,
+    pub used: u32,
 }
 
-/// Whether the caller may read both ends of an edge (G-ACL): a scan lists
-/// an edge only when its caller's labels withhold neither endpoint node nor
-/// the version anchoring its target mention, so rows and counts never
-/// reveal that a hidden node or mention exists. A node is withheld when it
-/// has a [`known`] version and the labels satisfy the ACL of none.
-struct Ends<'v> {
-    view: &'v View,
-    mentions: Option<&'v MentionIndex>,
-    catalog: &'v [CatalogMention],
+/// The nodes and versions the caller's labels withhold (G-ACL), decided
+/// once each. A version is withheld when it is [`known`] and the labels do
+/// not satisfy its ACL; a node when it has a known version and the labels
+/// satisfy the ACL of none.
+#[derive(Default)]
+struct Withheld {
     nodes: BTreeMap<NodeId, bool>,
     versions: BTreeMap<VersionId, bool>,
 }
 
-impl<'v> Ends<'v> {
-    async fn new(view: &'v View) -> Result<Self> {
-        let mentions = match view.mode {
-            Mode::Index => view.commit.mention_index().await?,
-            Mode::Reconstructed(_) => None,
-        };
-        let catalog = match mentions {
-            Some(idx) if idx.has_edge_mentions() => view.commit.mention_catalog().await?,
-            _ => &[],
-        };
-        Ok(Self {
-            view,
-            mentions,
-            catalog,
-            nodes: BTreeMap::new(),
-            versions: BTreeMap::new(),
-        })
-    }
-
-    fn readable(&mut self, h: &EdgeHead) -> bool {
-        [h.src, h.dst]
-            .into_iter()
-            .flatten()
-            .all(|n| !self.node_withheld(n))
-            && self
-                .mention_anchor(h.id)
-                .is_none_or(|v| !self.version_withheld(v))
-    }
-
-    fn mention_anchor(&self, edge: EdgeId) -> Option<VersionId> {
-        match &self.view.mode {
-            Mode::Reconstructed(snap) => {
-                let m = snap.edge(edge)?.row()?.dst_mention?;
-                Some(snap.mention(m)?.row()?.span.version_id)
-            }
-            Mode::Index => {
-                let m = self.mentions?.edge_mention(edge)?;
-                let i = self.catalog.binary_search_by_key(&m, |c| c.head.id).ok()?;
-                self.catalog.get(i).map(|c| c.head.version)
-            }
-        }
-    }
-
-    fn node_withheld(&mut self, n: NodeId) -> bool {
-        let view = self.view;
+impl Withheld {
+    fn node(&mut self, view: &View, n: NodeId) -> bool {
         let survivor = view.redirects.resolve(n);
         *self.nodes.entry(survivor).or_insert_with(|| {
             let mut live = false;
@@ -112,13 +65,64 @@ impl<'v> Ends<'v> {
         })
     }
 
-    fn version_withheld(&mut self, vid: VersionId) -> bool {
-        let view = self.view;
+    fn version(&mut self, view: &View, vid: VersionId) -> bool {
         *self.versions.entry(vid).or_insert_with(|| {
             view.find_version(vid)
                 .and_then(|v| view.vstate_where(v.seg, v.vord, |s| known(view, s)))
                 .is_some_and(|s| !view.satisfied.contains(s.acl))
         })
+    }
+}
+
+/// Whether the caller may read both ends of an edge (G-ACL): a scan lists
+/// an edge only when its caller's labels withhold neither endpoint node nor
+/// the version anchoring its target mention, so rows and counts never
+/// reveal that a hidden node or mention exists.
+#[derive(Default)]
+struct Ends {
+    /// The mentions edges target, on the index path when there are any.
+    mentions: Option<(Arc<MentionIndex>, Arc<[CatalogMention]>)>,
+    withheld: Withheld,
+}
+
+impl Ends {
+    async fn load(view: &View) -> Result<Self> {
+        let index = match view.mode {
+            Mode::Index => view.commit.mention_index().await?,
+            Mode::Reconstructed(_) => None,
+        };
+        let mentions = match index {
+            Some(i) => Some((
+                Arc::clone(i),
+                Arc::clone(view.commit.mention_catalog().await?),
+            )),
+            None => None,
+        };
+        Ok(Self {
+            mentions,
+            withheld: Withheld::default(),
+        })
+    }
+
+    fn readable(&mut self, view: &View, h: &EdgeHead) -> bool {
+        [h.src, h.dst]
+            .into_iter()
+            .flatten()
+            .all(|n| !self.withheld.node(view, n))
+            && self
+                .mention_anchor(view, h.id)
+                .is_none_or(|v| !self.withheld.version(view, v))
+    }
+
+    fn mention_anchor(&self, view: &View, edge: EdgeId) -> Option<VersionId> {
+        if let Some(snap) = view.snapshot() {
+            let m = snap.edge(edge)?.row()?.dst_mention?;
+            return Some(snap.mention(m)?.row()?.span.version_id);
+        }
+        let (index, catalog) = self.mentions.as_ref()?;
+        let m = index.edge_mention(edge)?;
+        let i = catalog.binary_search_by_key(&m, |c| c.head.id).ok()?;
+        catalog.get(i).map(|c| c.head.version)
     }
 }
 
@@ -176,20 +180,42 @@ impl<T> Hits<T> {
     }
 }
 
+/// Runs `walk`, the CPU work of a scan, off the async workers.
+async fn walk<T: Send + 'static>(
+    view: &Arc<View>,
+    f: &Arc<Filter>,
+    walk: impl FnOnce(&View, &Filter) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (view, f) = (Arc::clone(view), Arc::clone(f));
+    off_worker("edge or mention scan", move || walk(&view, &f)).await
+}
+
 /// Runs an edge or mention scan: every matching item after `after` (an
 /// `edge_id` or `mention_id`), in ID order, up to `limit` rows and
 /// `max_bytes` of row JSON.
 pub(crate) async fn run(
-    view: &View,
+    view: &Arc<View>,
     req: &ScanRequest,
     after: Option<u64>,
     limit: usize,
-    max_bytes: u64,
+    max_bytes: u32,
 ) -> Result<ItemPage> {
-    let f = Filter::new(view, req).await?;
+    let f = Arc::new(Filter::new(view, req).await?);
     let keep = limit.saturating_add(1);
     if req.target == ScanTarget::Mentions {
-        let hits = mention_hits(view, &f, after.and_then(MentionId::new), keep).await?;
+        let after = after.and_then(MentionId::new);
+        let hits = if view.snapshot().is_some() {
+            walk(view, &f, move |view, f| {
+                snapshot_mentions(view, f, after, keep)
+            })
+            .await?
+        } else {
+            let catalog = Arc::clone(view.commit.mention_catalog().await?);
+            walk(view, &f, move |view, f| {
+                Ok(catalog_mentions(view, f, &catalog, after, keep))
+            })
+            .await?
+        };
         let total = hits.total();
         let found = hits.out.len();
         let (rows, used) = Box::pin(mention_rows(view, hits.out, limit, max_bytes)).await?;
@@ -203,10 +229,14 @@ pub(crate) async fn run(
         });
     }
     let after = after.and_then(EdgeId::new);
-    let mut ends = Ends::new(view).await?;
-    let hits = match view.snapshot() {
-        Some(_) => snapshot_edges(view, &f, &mut ends, after, keep).await?,
-        None => index_edges(view, &f, &mut ends, after, keep).await?,
+    let mut ends = Ends::load(view).await?;
+    let hits = if view.snapshot().is_some() {
+        walk(view, &f, move |view, f| {
+            snapshot_edges(view, f, &mut ends, after, keep)
+        })
+        .await?
+    } else {
+        index_edges(view, &f, ends, after, keep).await?
     };
     let total = hits.total();
     let found = hits.out.len();
@@ -237,33 +267,82 @@ pub(crate) async fn run(
 }
 
 async fn index_edges(
-    view: &View,
-    f: &Filter,
-    ends: &mut Ends<'_>,
+    view: &Arc<View>,
+    f: &Arc<Filter>,
+    mut ends: Ends,
     after: Option<EdgeId>,
     keep: usize,
 ) -> Result<Hits<EdgeHead>> {
     let mut seen = EndMatches::default();
+    let mut hits = Hits::new(f, keep);
     if let Some(heads) = f.member_heads(view).await? {
-        let mut hits = Hits::new(f, keep);
-        for (id, h) in &heads {
-            if hits.done() {
-                break;
-            }
-            if !f.edge_ok(view, h)
-                || !ends.readable(h)
-                || !f.prefixes_match(view, h, &mut seen).await?
-            {
-                continue;
-            }
-            hits.add(after.is_none_or(|a| *id > a), || *h);
-        }
+        let listed = walk(view, f, move |view, f| {
+            let heads = heads.into_iter().map(|(_, h)| h);
+            Ok(heads
+                .filter(|h| f.edge_ok(view, h) && ends.readable(view, h))
+                .collect())
+        })
+        .await?;
+        add_prefixed(view, f, listed, after, &mut seen, &mut hits).await?;
         return Ok(hits);
     }
-    if f.has_endpoints() {
-        return prefix_walk(view, f, ends, &mut seen, after, keep).await;
-    }
     let tables = view.commit.edge_heads().await?;
+    if !f.has_endpoints() {
+        return walk(view, f, move |view, f| {
+            Ok(all_edges(view, f, &tables, &mut ends, after, keep))
+        })
+        .await;
+    }
+    let mut edges = PrefixWalk::new(tables, ends, after.filter(|_| !f.count));
+    loop {
+        let (back, listed, last) = walk(view, f, move |view, f| {
+            let (listed, last) = edges.step(view, f);
+            Ok((edges, listed, last))
+        })
+        .await?;
+        edges = back;
+        add_prefixed(view, f, listed, after, &mut seen, &mut hits).await?;
+        if hits.done() || edges.ended() {
+            return Ok(hits);
+        }
+        if !f.count {
+            hits.stopped = last.map(EdgeId::get);
+            return Ok(hits);
+        }
+    }
+}
+
+/// Adds the edges of `listed` whose ends match the unexpanded prefixes,
+/// until `hits` has enough.
+async fn add_prefixed(
+    view: &View,
+    f: &Filter,
+    listed: Vec<EdgeHead>,
+    after: Option<EdgeId>,
+    seen: &mut EndMatches,
+    hits: &mut Hits<EdgeHead>,
+) -> Result<()> {
+    for h in listed {
+        if hits.done() {
+            break;
+        }
+        if f.prefixes_match(view, &h, seen).await? {
+            hits.add(after.is_none_or(|a| h.id > a), || h);
+        }
+    }
+    Ok(())
+}
+
+/// The edges matching a filter without endpoints, from the edge tables of
+/// every segment.
+fn all_edges(
+    view: &View,
+    f: &Filter,
+    tables: &[Arc<[EdgeHead]>],
+    ends: &mut Ends,
+    after: Option<EdgeId>,
+    keep: usize,
+) -> Hits<EdgeHead> {
     let mut total = 0u64;
     let mut merged: Vec<(EdgeId, Reverse<usize>, EdgeHead)> = Vec::new();
     for (si, (heads, seg)) in tables.iter().zip(&view.commit.segments).enumerate() {
@@ -277,7 +356,7 @@ async fn index_edges(
             if hits.done() {
                 break;
             }
-            if tombs.contains(h.ord) || !f.edge_ok(view, h) || !ends.readable(h) {
+            if tombs.contains(h.ord) || !f.edge_ok(view, h) || !ends.readable(view, h) {
                 continue;
             }
             hits.add(after.is_none_or(|a| h.id > a), || *h);
@@ -288,86 +367,88 @@ async fn index_edges(
     merged.sort_unstable_by_key(|&(id, si, _)| (id, si));
     merged.dedup_by_key(|m| m.0);
     merged.truncate(keep);
-    Ok(Hits {
+    Hits {
         keep,
         count: f.count,
         total,
         out: merged.into_iter().map(|(_, _, h)| h).collect(),
         stopped: None,
-    })
+    }
 }
 
-/// The edges matching an endpoint filter whose every filtered end is an
-/// unexpanded prefix: every live edge in ID order (the newest segment's
-/// copy of an edge first), each end tested against its prefix, until the
-/// page is full or, unless counting, [`PREFIX_WALK_EDGES`] edges were
-/// examined. The work is bounded by the page, never by the URIs under the
-/// prefix.
-async fn prefix_walk(
-    view: &View,
-    f: &Filter,
-    ends: &mut Ends<'_>,
-    seen: &mut EndMatches,
-    after: Option<EdgeId>,
-    keep: usize,
-) -> Result<Hits<EdgeHead>> {
-    let tables = view.commit.edge_heads().await?;
-    let segs = &view.commit.segments;
-    let mut pos: Vec<usize> = tables
-        .iter()
-        .map(|heads| match after {
-            Some(a) if !f.count => heads.partition_point(|h| h.id <= a),
-            _ => 0,
-        })
-        .collect();
-    let mut hits = Hits::new(f, keep);
-    let mut examined = 0usize;
-    let mut last: Option<EdgeId> = None;
-    while !hits.done() {
-        let next = tables
+/// The edges to test against an endpoint filter whose every filtered end
+/// is an unexpanded prefix: every live edge in ID order (the newest
+/// segment's copy of an edge first), [`PREFIX_WALK_EDGES`] at a time. A
+/// page that does not count takes one step, so its work is bounded by the
+/// page, never by the URIs under the prefix.
+struct PrefixWalk {
+    tables: Vec<Arc<[EdgeHead]>>,
+    pos: Vec<usize>,
+    ends: Ends,
+}
+
+impl PrefixWalk {
+    fn new(tables: Vec<Arc<[EdgeHead]>>, ends: Ends, after: Option<EdgeId>) -> Self {
+        let pos = tables
             .iter()
-            .zip(&pos)
-            .filter_map(|(heads, &p)| heads.get(p).map(|h| h.id))
-            .min();
-        let Some(id) = next else {
-            break;
-        };
-        if !f.count && examined >= PREFIX_WALK_EDGES {
-            hits.stopped = last.map(EdgeId::get);
-            break;
-        }
-        examined += 1;
-        let mut taken = false;
-        for ((heads, seg), p) in tables.iter().zip(segs).zip(pos.iter_mut()).rev() {
-            let Some(h) = heads.get(*p).filter(|h| h.id == id) else {
-                continue;
-            };
-            *p += 1;
-            if taken
-                || seg.patch.tombstones.contains(h.ord)
-                || !f.edge_ok(view, h)
-                || !ends.readable(h)
-            {
-                continue;
-            }
-            taken = true;
-            if f.ends_match(view, h, seen).await? {
-                hits.add(after.is_none_or(|a| id > a), || *h);
-            }
-        }
-        last = Some(id);
+            .map(|heads| after.map_or(0, |a| heads.partition_point(|h| h.id <= a)))
+            .collect();
+        Self { tables, pos, ends }
     }
-    Ok(hits)
+
+    /// Whether every edge was examined.
+    fn ended(&self) -> bool {
+        self.next().is_none()
+    }
+
+    fn next(&self) -> Option<EdgeId> {
+        self.tables
+            .iter()
+            .zip(&self.pos)
+            .filter_map(|(heads, &p)| heads.get(p).map(|h| h.id))
+            .min()
+    }
+
+    /// Examines the next edges: those the filter and the labels let
+    /// through, and the last examined.
+    fn step(&mut self, view: &View, f: &Filter) -> (Vec<EdgeHead>, Option<EdgeId>) {
+        let mut listed = Vec::new();
+        let mut last = None;
+        for _ in 0..PREFIX_WALK_EDGES {
+            let Some(id) = self.next() else {
+                break;
+            };
+            last = Some(id);
+            let mut taken = false;
+            let segs = &view.commit.segments;
+            let copies = self.tables.iter().zip(segs).zip(self.pos.iter_mut());
+            for ((heads, seg), p) in copies.rev() {
+                let Some(h) = heads.get(*p).filter(|h| h.id == id) else {
+                    continue;
+                };
+                *p += 1;
+                if !taken
+                    && !seg.patch.tombstones.contains(h.ord)
+                    && f.edge_ok(view, h)
+                    && self.ends.readable(view, h)
+                {
+                    taken = true;
+                    listed.push(*h);
+                }
+            }
+        }
+        (listed, last)
+    }
 }
 
 fn snapshot_gone(snap: &DatabaseSnapshot, t: TargetType, id: u64, first: Option<&str>) -> bool {
     snap.is_erased(t, id) || first.is_some_and(|b| snap.is_withdrawn(b))
 }
 
-async fn snapshot_edges(
+fn snapshot_edges(
     view: &View,
     f: &Filter,
-    ends: &mut Ends<'_>,
+    ends: &mut Ends,
     after: Option<EdgeId>,
     keep: usize,
 ) -> Result<Hits<EdgeHead>> {
@@ -376,7 +457,6 @@ async fn snapshot_edges(
         .ok_or_else(|| NormaError::corrupt("a reconstructed scan has no snapshot"))?;
     let pack = view.pack();
     let mut hits = Hits::new(f, keep);
-    let mut seen = EndMatches::default();
     for (id, entry) in snap.edges() {
         if hits.done() {
             break;
@@ -409,10 +489,7 @@ async fn snapshot_edges(
             lifecycle: st.lifecycle,
             tier: pack.tier_by_name(&st.tier).unwrap_or(0),
         };
-        if f.edge_ok(view, &head)
-            && ends.readable(&head)
-            && f.ends_match(view, &head, &mut seen).await?
-        {
+        if f.members_match(&head) && f.edge_ok(view, &head) && ends.readable(view, &head) {
             hits.add(after.is_none_or(|a| id > a), || head);
         }
     }
@@ -424,47 +501,34 @@ enum MentionLoc {
     Row(Box<MentionRow>),
 }
 
-async fn mention_hits(
+/// Whether the caller may read a mention (G-ACL): the version holding it
+/// is [`anchor_visible`] and its resolved node, if any, is not
+/// [`Withheld`].
+#[derive(Default)]
+struct Mentions {
+    anchors: BTreeMap<VersionId, bool>,
+    withheld: Withheld,
+}
+
+impl Mentions {
+    fn readable(&mut self, view: &View, m: &MentionHead) -> bool {
+        *self
+            .anchors
+            .entry(m.version)
+            .or_insert_with(|| anchor_visible(view, m.version))
+            && m.node.is_none_or(|n| !self.withheld.node(view, n))
+    }
+}
+
+fn catalog_mentions(
     view: &View,
     f: &Filter,
+    catalog: &[CatalogMention],
     after: Option<MentionId>,
     keep: usize,
-) -> Result<Hits<(MentionHead, MentionLoc)>> {
-    let mut anchors = BTreeMap::new();
+) -> Hits<(MentionHead, MentionLoc)> {
+    let mut mentions = Mentions::default();
     let mut hits = Hits::new(f, keep);
-    let past = |id: MentionId| after.is_none_or(|a| id > a);
-    if let Some(snap) = view.snapshot() {
-        let pack = view.pack();
-        for (id, entry) in snap.mentions() {
-            if hits.done() {
-                break;
-            }
-            let (Some(row), Some(st)) = (entry.row(), entry.state()) else {
-                continue;
-            };
-            let first = entry.states.first().map(|s| s.row.batch_id.as_str());
-            if snapshot_gone(snap, TargetType::Mention, id.get(), first) {
-                continue;
-            }
-            let head = MentionHead {
-                id,
-                version: row.span.version_id,
-                kind: row
-                    .expected_kind
-                    .as_deref()
-                    .and_then(|k| pack.node_kind_index(k))
-                    .and_then(|i| u16::try_from(i).ok()),
-                node: st.node_id,
-                lifecycle: st.lifecycle,
-                confidence: st.confidence,
-            };
-            if f.mention_ok(view, &head, &mut anchors) {
-                hits.add(past(id), || (head, MentionLoc::Row(Box::new(row.clone()))));
-            }
-        }
-        return Ok(hits);
-    }
-    let catalog = view.commit.mention_catalog().await?;
     let from = match after {
         Some(a) if !f.count => catalog.partition_point(|m| m.head.id <= a),
         _ => 0,
@@ -473,8 +537,8 @@ async fn mention_hits(
         if hits.done() {
             break;
         }
-        if f.mention_ok(view, &m.head, &mut anchors) {
-            hits.add(past(m.head.id), || {
+        if f.mention_ok(view, &m.head) && mentions.readable(view, &m.head) {
+            hits.add(after.is_none_or(|a| m.head.id > a), || {
                 (
                     m.head,
                     MentionLoc::Stored {
@@ -485,19 +549,51 @@ async fn mention_hits(
             });
         }
     }
-    Ok(hits)
+    hits
 }
 
-/// Appends `row` when it fits `max_bytes` of row JSON with the rows
-/// before it (the first row always fits); `false` when it does not.
-fn admit<T: Serialize>(out: &mut Vec<T>, used: &mut u64, max_bytes: u64, row: T) -> Result<bool> {
-    let size = to_jcs_bytes(&row)?.len() as u64;
-    if !out.is_empty() && used.saturating_add(size) > max_bytes {
-        return Ok(false);
+fn snapshot_mentions(
+    view: &View,
+    f: &Filter,
+    after: Option<MentionId>,
+    keep: usize,
+) -> Result<Hits<(MentionHead, MentionLoc)>> {
+    let snap = view
+        .snapshot()
+        .ok_or_else(|| NormaError::corrupt("a reconstructed scan has no snapshot"))?;
+    let pack = view.pack();
+    let mut mentions = Mentions::default();
+    let mut hits = Hits::new(f, keep);
+    for (id, entry) in snap.mentions() {
+        if hits.done() {
+            break;
+        }
+        let (Some(row), Some(st)) = (entry.row(), entry.state()) else {
+            continue;
+        };
+        let first = entry.states.first().map(|s| s.row.batch_id.as_str());
+        if snapshot_gone(snap, TargetType::Mention, id.get(), first) {
+            continue;
+        }
+        let head = MentionHead {
+            id,
+            version: row.span.version_id,
+            kind: row
+                .expected_kind
+                .as_deref()
+                .and_then(|k| pack.node_kind_index(k))
+                .and_then(|i| u16::try_from(i).ok()),
+            node: st.node_id,
+            lifecycle: st.lifecycle,
+            confidence: st.confidence,
+        };
+        if f.mention_ok(view, &head) && mentions.readable(view, &head) {
+            hits.add(after.is_none_or(|a| id > a), || {
+                (head, MentionLoc::Row(Box::new(row.clone())))
+            });
+        }
     }
-    *used = used.saturating_add(size);
-    out.push(row);
-    Ok(true)
+    Ok(hits)
 }
 
 async fn node_out_of(view: &View, node: Option<NodeId>) -> Result<Option<NodeOut>> {
@@ -524,18 +620,6 @@ async fn mention_target(view: &View, m: MentionId) -> Result<Option<NodeId>> {
     }
 }
 
-fn edge_state_out(view: &View, s: &EdgeHead) -> EdgeStateOut {
-    EdgeStateOut {
-        valid_from: s.valid_from,
-        valid_to: s.valid_to,
-        asserted_at: s.asserted_at,
-        end_asserted_at: s.end_asserted_at,
-        lifecycle: s.lifecycle,
-        tier: view.pack().tier_by_rank(s.tier).map(|t| t.name.clone()),
-        flags: view.flag_names(s.flags),
-    }
-}
-
 fn readable_span(view: &View, s: &Span) -> bool {
     view.find_version(s.version_id)
         .and_then(|v| view.visible_any_time_vstate(v))
@@ -547,8 +631,8 @@ async fn edge_rows(
     heads: &[EdgeHead],
     projection: &VersionProjection,
     limit: usize,
-    max_bytes: u64,
-) -> Result<(Vec<ScanEdgeRow>, u64)> {
+    max_bytes: u32,
+) -> Result<(Vec<ScanEdgeRow>, u32)> {
     let heads = heads.get(..limit.min(heads.len())).unwrap_or_default();
     let reads: Vec<_> = heads.iter().map(|h| view.edge_row(h.id)).collect();
     let rows: Vec<Arc<EdgeRow>> = futures::stream::iter(reads)
@@ -557,7 +641,7 @@ async fn edge_rows(
         .await?;
     let mut details = view.edge_details_batch(&rows, projection).await?;
     let mut out = Vec::with_capacity(heads.len());
-    let mut used = 0u64;
+    let mut budget = PageBudget::new(max_bytes);
     for (h, row) in heads.iter().zip(rows) {
         let dst_node = match (row.dst_node, row.dst_mention) {
             (Some(n), _) => Some(n),
@@ -585,25 +669,26 @@ async fn edge_rows(
                 },
                 source: row.source.clone(),
                 created_tx: row.created_tx,
-                state: edge_state_out(view, h),
+                state: view.edge_state_out(h),
                 details: details.remove(&row.edge_id).unwrap_or_default(),
             },
             src,
             dst,
         };
-        if !admit(&mut out, &mut used, max_bytes, r)? {
+        if !budget.admit(&r)? {
             break;
         }
+        out.push(r);
     }
-    Ok((out, used))
+    Ok((out, budget.used()))
 }
 
 async fn mention_rows(
     view: &View,
     mut items: Vec<(MentionHead, MentionLoc)>,
     limit: usize,
-    max_bytes: u64,
-) -> Result<(Vec<ScanMentionRow>, u64)> {
+    max_bytes: u32,
+) -> Result<(Vec<ScanMentionRow>, u32)> {
     items.truncate(limit);
     let mut wanted: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     for (_, loc) in &items {
@@ -615,7 +700,7 @@ async fn mention_rows(
     for (seg, mut positions) in wanted {
         positions.sort_unstable();
         positions.dedup();
-        let rows: Vec<Arc<MentionRow>> = view.commit.take_rows(seg, "mentions", &positions).await?;
+        let rows: Vec<Arc<MentionRow>> = view.commit.take_rows(seg, &positions).await?;
         stored.extend(
             positions
                 .into_iter()
@@ -624,7 +709,7 @@ async fn mention_rows(
         );
     }
     let mut out = Vec::with_capacity(items.len());
-    let mut used = 0u64;
+    let mut budget = PageBudget::new(max_bytes);
     for (head, loc) in items {
         let mut row = match loc {
             MentionLoc::Row(r) => *r,
@@ -656,9 +741,10 @@ async fn mention_rows(
             },
             node,
         };
-        if !admit(&mut out, &mut used, max_bytes, r)? {
+        if !budget.admit(&r)? {
             break;
         }
+        out.push(r);
     }
-    Ok((out, used))
+    Ok((out, budget.used()))
 }

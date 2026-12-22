@@ -18,7 +18,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::load::{file_ref, index_file};
-use super::mentions::SegmentMentions;
+use super::mentions::{MentionContents, MentionStates};
 use super::resolve::{EffectivePatch, StateBitmaps};
 
 /// The heavy sidecars of a segment, read and decoded on first use only, so
@@ -38,8 +38,9 @@ pub(crate) struct HeavySidecars {
     pub(super) graph_in: OnceCell<LazyGraphSidecar>,
     pub(super) vectors: BTreeMap<String, OnceCell<LazyVectorSidecar>>,
     pub(super) lexical: BTreeMap<String, OnceCell<LazyLexicalSidecar>>,
-    pub(super) edge_heads: OnceCell<Box<[EdgeHead]>>,
-    pub(super) mentions: OnceCell<SegmentMentions>,
+    pub(super) edge_heads: OnceCell<Arc<[EdgeHead]>>,
+    pub(super) mentions: OnceCell<MentionContents>,
+    pub(super) mention_states: OnceCell<MentionStates>,
     footers: parking_lot::Mutex<BTreeMap<String, Arc<OnceCell<ParquetFileMetadata>>>>,
 }
 
@@ -50,6 +51,7 @@ impl HeavySidecars {
             graph_in: OnceCell::new(),
             edge_heads: OnceCell::new(),
             mentions: OnceCell::new(),
+            mention_states: OnceCell::new(),
             footers: parking_lot::Mutex::default(),
             vectors: pack
                 .definition()

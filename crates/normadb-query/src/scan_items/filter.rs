@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::model::Direction;
-use normadb_types::{validate_uri, Day, EdgeId, NodeId, NormaError, Result, VersionId, DAY_MAX};
+use normadb_types::{validate_uri, EdgeId, NodeId, NormaError, Result, DAY_MAX};
 
-use crate::scan::DayBounds;
+use crate::scan::{overlaps, DayBounds};
 use crate::stage1;
 use crate::state::{EdgeHead, MentionHead};
 use crate::types::{ScanMode, ScanOrder, ScanRequest, ScanTarget, MAX_SCAN_ENDPOINT_URIS};
@@ -154,29 +154,36 @@ impl Endpoint {
         Ok(Some(Self::Members(members)))
     }
 
-    /// Whether `node` (an edge end, `None` for none) matches; `classes`
-    /// caches prefix matches by survivor.
-    async fn matches(
+    /// Whether `node` (an edge end, `None` for none) is one of the members
+    /// (always for an unexpanded prefix).
+    fn holds(&self, node: Option<NodeId>) -> bool {
+        match self {
+            Self::Members(m) => node.is_some_and(|n| m.contains(&n)),
+            Self::Prefix(_) => true,
+        }
+    }
+
+    /// Whether the class of `node` matches the unexpanded prefix (always
+    /// for members); `classes` caches the answers by survivor.
+    async fn prefix_matches(
         &self,
         view: &View,
         node: Option<NodeId>,
         classes: &mut BTreeMap<NodeId, bool>,
     ) -> Result<bool> {
+        let Self::Prefix(p) = self else {
+            return Ok(true);
+        };
         let Some(node) = node else {
             return Ok(false);
         };
-        match self {
-            Self::Members(m) => Ok(m.contains(&node)),
-            Self::Prefix(p) => {
-                let s = view.redirects.resolve(node);
-                if let Some(&hit) = classes.get(&s) {
-                    return Ok(hit);
-                }
-                let hit = view.class_has_uri_prefix(s, p).await?;
-                classes.insert(s, hit);
-                Ok(hit)
-            }
+        let s = view.redirects.resolve(node);
+        if let Some(&hit) = classes.get(&s) {
+            return Ok(hit);
         }
+        let hit = view.class_has_uri_prefix(s, p).await?;
+        classes.insert(s, hit);
+        Ok(hit)
     }
 }
 
@@ -196,11 +203,6 @@ pub(super) struct Filter {
     pub(super) src: Option<Endpoint>,
     pub(super) dst: Option<Endpoint>,
     mask: u32,
-}
-
-#[inline]
-fn overlaps(a_from: Day, a_to: Day, b_from: Day, b_to: Day) -> bool {
-    a_from.max(b_from) < a_to.min(b_to)
 }
 
 impl Filter {
@@ -289,43 +291,26 @@ impl Filter {
         })
     }
 
-    /// Whether both ends of `h` match the endpoint filter (an end it does
-    /// not filter always matches).
-    pub(super) async fn ends_match(
-        &self,
-        view: &View,
-        h: &EdgeHead,
-        seen: &mut EndMatches,
-    ) -> Result<bool> {
-        self.ends_match_where(view, h, seen, |_| true).await
+    /// Whether the ends of `h` are members of the ends that list them.
+    pub(super) fn members_match(&self, h: &EdgeHead) -> bool {
+        self.src.as_ref().is_none_or(|ep| ep.holds(h.src))
+            && self.dst.as_ref().is_none_or(|ep| ep.holds(h.dst))
     }
 
-    /// Whether the unexpanded prefix ends of `h` match: for an edge from
-    /// [`Self::member_heads`], whose member ends hold by construction.
+    /// Whether the ends of `h` match the unexpanded prefixes.
     pub(super) async fn prefixes_match(
         &self,
         view: &View,
         h: &EdgeHead,
         seen: &mut EndMatches,
     ) -> Result<bool> {
-        self.ends_match_where(view, h, seen, |ep| matches!(ep, Endpoint::Prefix(_)))
-            .await
-    }
-
-    async fn ends_match_where(
-        &self,
-        view: &View,
-        h: &EdgeHead,
-        seen: &mut EndMatches,
-        tested: fn(&Endpoint) -> bool,
-    ) -> Result<bool> {
-        if let Some(ep) = self.src.as_ref().filter(|ep| tested(ep)) {
-            if !ep.matches(view, h.src, &mut seen.src).await? {
+        if let Some(ep) = &self.src {
+            if !ep.prefix_matches(view, h.src, &mut seen.src).await? {
                 return Ok(false);
             }
         }
-        match self.dst.as_ref().filter(|ep| tested(ep)) {
-            Some(ep) => ep.matches(view, h.dst, &mut seen.dst).await,
+        match &self.dst {
+            Some(ep) => ep.prefix_matches(view, h.dst, &mut seen.dst).await,
             None => Ok(true),
         }
     }
@@ -358,16 +343,7 @@ impl Filter {
             && view.satisfied.contains(e.acl)
     }
 
-    pub(super) fn mention_ok(
-        &self,
-        view: &View,
-        m: &MentionHead,
-        anchors: &mut BTreeMap<VersionId, bool>,
-    ) -> bool {
-        view.ctx.lifecycle_ok(m.lifecycle)
-            && self.kind_ok(m.kind)
-            && *anchors
-                .entry(m.version)
-                .or_insert_with(|| super::anchor_visible(view, m.version))
+    pub(super) fn mention_ok(&self, view: &View, m: &MentionHead) -> bool {
+        view.ctx.lifecycle_ok(m.lifecycle) && self.kind_ok(m.kind)
     }
 }

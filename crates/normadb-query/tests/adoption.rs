@@ -431,6 +431,49 @@ async fn indexed_traversal_respects_the_mention_lifecycle() {
     assert!(pc.mention_index().await.unwrap().is_none());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_commit_reads_the_mention_state_of_its_new_segments_only() {
+    let db = db(LEGAL).await;
+    let store = Arc::new(DatabaseStore::new(db.store.client().clone()));
+    let engine = QueryEngine::new(Arc::clone(&store)).with_today(today());
+    let text = "Guidance on the term wage.";
+    db.ok(&B::new().node("/terms/wage", "defined_term", json!({})))
+        .await;
+    let mut reads = Vec::new();
+    for i in 0..4 {
+        let uri = format!("/us/ny/g/{i}");
+        let mut b = B::new()
+            .node(&uri, "guidance", json!({}))
+            .vp("g", &uri, text, json!({}))
+            .edge(
+                "u",
+                "uses_term",
+                &uri,
+                "unused",
+                json!({"dst": null, "dst_mention": {"ref": "m"}}),
+            );
+        b.0.mentions.push(
+            serde_json::from_value(json!({
+                "ref": "m", "version": {"ref": "g"}, "byte_start": 21, "byte_len": 4,
+                "surface": "wage", "source": source("https://example.org/g"),
+                "resolution": {"node": "/terms/wage", "confidence": 9000, "lifecycle": "proposed"}
+            }))
+            .unwrap(),
+        );
+        db.ok(&b).await;
+        engine.lookup(&reader(&[]), &lookup(&uri)).await.unwrap();
+        let c = engine.cached_commit(db.head().await.tx).unwrap();
+        let count = || {
+            let m = store.cache().metrics();
+            m.hits + m.misses
+        };
+        let before = count();
+        assert!(c.mention_index().await.unwrap().is_some());
+        reads.push(count() - before);
+    }
+    assert!(reads.iter().skip(1).all(|r| *r == reads[1]), "{reads:?}");
+}
+
 /// Every read endpoint's future is `Send` (servers run them on a
 /// multi-threaded runtime), overlays included.
 #[test]

@@ -51,6 +51,14 @@ fn row_node(snap: &dyn SnapshotView, r: &ChangeRow) -> Option<NodeId> {
     }
 }
 
+/// Whether the `uri` of a change row names a node erased in `snap`: the
+/// scrub removes it, and a reader must not show it before then.
+#[must_use]
+pub fn names_erased_node(snap: &dyn SnapshotView, r: &ChangeRow) -> bool {
+    r.uri.is_some()
+        && row_node(snap, r).is_some_and(|n| snap.is_erased(TargetType::Node, u64::from(n.get())))
+}
+
 /// The commits that wrote a row about an erased node, and the batches that
 /// created or changed an erased item.
 fn traces(snap: &dyn SnapshotView, nodes: &BTreeSet<NodeId>) -> (BTreeSet<Tx>, BTreeSet<String>) {
@@ -145,7 +153,7 @@ pub async fn scrub_erasure_traces(
         let mut rows: Vec<ChangeRow> = batches_to_rows(&batches)?;
         let mut changed = false;
         for r in &mut rows {
-            if r.uri.is_some() && row_node(snap, r).is_some_and(|n| nodes.contains(&n)) {
+            if names_erased_node(snap, r) {
                 r.uri = None;
                 changed = true;
             }

@@ -77,6 +77,24 @@ pub(crate) fn exclude_mask(view: &View, filter: &QueryFilter) -> Result<u32> {
     Ok(mask)
 }
 
+/// The nodes `filter.nodes` names: each URI's survivor and every node
+/// redirected to it. `None` when the filter names none.
+pub(crate) async fn filter_nodes(
+    view: &View,
+    filter: &QueryFilter,
+) -> Result<Option<BTreeSet<NodeId>>> {
+    if filter.nodes.is_empty() {
+        return Ok(None);
+    }
+    let mut set = BTreeSet::new();
+    for uri in &filter.nodes {
+        if let Some(n) = view.resolve_uri(uri).await? {
+            set.extend(view.redirects.members_iter(view.redirects.resolve(n)));
+        }
+    }
+    Ok(Some(set))
+}
+
 /// Checks the filter's names against the pack.
 pub(crate) fn validate_filter(view: &View, filter: &QueryFilter) -> Result<()> {
     for k in &filter.kinds {
