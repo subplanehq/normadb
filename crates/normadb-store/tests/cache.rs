@@ -88,9 +88,11 @@ async fn pinned_tier_retention() {
         &cache.read_file(&client, &fa).await.unwrap_err()
     ));
 
-    let e = cache
-        .insert_pinned(m1, &fb, Bytes::from_static(b"tampered"))
-        .unwrap_err();
+    client
+        .put_overwrite(&fb.path, Bytes::from_static(b"tampered"))
+        .await
+        .unwrap();
+    let e = cache.load_pinned(&client, m1, &fb).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
     assert_eq!(cache.metrics().pinned_files, 0);
     assert!(!cache.pin_key(m1, &FileKey::of(&fb)));
@@ -489,7 +491,6 @@ async fn reader_in_current_thread_runtime_needs_prefetch() {
     let reader = store.reader(file.clone());
     let e = reader.read_range(0..4).unwrap_err();
     assert_eq!(NormaError::from(e).code(), ErrorCode::Unavailable);
-    assert_eq!(&reader.read_range_async(0..4).await.unwrap()[..], b"PAR1");
     let reader = reader.prefetch().await.unwrap();
     check_take(&reader, &rows);
     let other = store.reader(file);
@@ -497,30 +498,6 @@ async fn reader_in_current_thread_runtime_needs_prefetch() {
         Ok(b) => assert_eq!(&b[..], b"PAR1"),
         Err(e) => assert_eq!(NormaError::from(e).code(), ErrorCode::Unavailable),
     }
-}
-
-#[tokio::test]
-async fn pin_and_release_through_database_store() {
-    let store = DatabaseStore::new(ObjectStoreClient::in_memory("db").unwrap());
-    let a = store
-        .put_immutable("p/a.bin", pattern(10, 1))
-        .await
-        .unwrap();
-    let b = store
-        .put_immutable("p/b.bin", pattern(20, 2))
-        .await
-        .unwrap();
-    let holder = Sha256::digest(b"m");
-    assert_eq!(
-        store
-            .pin_files(holder, [a.clone(), b.clone()])
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(store.cache().metrics().pinned_bytes, 30);
-    assert_eq!(store.release_manifest(holder), 2);
-    assert_eq!(store.cache().metrics().pinned_bytes, 0);
 }
 
 #[derive(Debug)]
@@ -1019,4 +996,52 @@ async fn resident_tier_stays_within_its_budget() {
     assert!(m.resident_bytes <= budget);
     cache.clear_ring();
     assert_eq!(cache.metrics().resident_files, 0);
+}
+
+#[tokio::test]
+async fn cached_bytes_do_not_keep_the_downloaded_buffer_alive() {
+    let holder = Sha256::digest(b"manifest");
+    for case in ["whole file", "ranged get", "streamed file", "pinned file"] {
+        let client = ObjectStoreClient::in_memory("db").unwrap();
+        let cache = TwoTierCache::new(CacheConfig {
+            small_file_limit: if case == "whole file" {
+                BLOCK_SIZE * 8
+            } else {
+                0
+            },
+            ..CacheConfig::default()
+        });
+        let buffer = pattern(5 * BLK + 9, 3);
+        let file = put(
+            &client,
+            "segments/0000000000000001/index/e1/x.nrmx",
+            &buffer,
+        )
+        .await;
+        assert!(!buffer.is_unique(), "the store serves this very buffer");
+        let range = r(BLK, 3 * BLK);
+        match case {
+            "whole file" => drop(cache.read_file(&client, &file).await.unwrap()),
+            "pinned file" => drop(cache.load_pinned(&client, holder, &file).await.unwrap()),
+            _ => {
+                if case == "ranged get" {
+                    let digests = FileDigests::of_bytes(file.path.clone(), &buffer).blocks;
+                    cache.pin_block_digests(holder, FileKey::of(&file), digests.into());
+                }
+                drop(
+                    cache
+                        .read_range(&client, &file, range.clone())
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        client.delete(&file.path).await.unwrap();
+        let cached = cache.lookup_range(&file, range).unwrap().unwrap();
+        assert_eq!(cached, buffer.slice(BLK..3 * BLK), "{case}");
+        assert!(
+            buffer.is_unique(),
+            "{case}: the cache still holds the buffer"
+        );
+    }
 }

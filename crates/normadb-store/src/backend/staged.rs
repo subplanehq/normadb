@@ -9,7 +9,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use normadb_types::{NormaError, Result};
 
-use crate::local::{LocalDurable, Source};
+use crate::local::LocalDurable;
 
 use super::client::ObjectStoreClient;
 use super::verify::task_err;
@@ -51,7 +51,7 @@ impl ObjectStoreClient {
                 let dest = local.file_of(&full)?;
                 let deadline = self.issue().await?;
                 let local = Arc::clone(local);
-                let source = Source::Bytes(bytes.clone());
+                let source = bytes.clone();
                 let staged = tokio::task::spawn_blocking(move || {
                     local.stage_synced(&dest, &source, deadline)
                 })

@@ -22,18 +22,15 @@ fn clock_eviction_order() {
     assert_eq!(r.insert('e', 5), Some(('c', 3)));
     assert_eq!(r.insert('f', 6), Some(('a', 1)));
     assert_eq!(r.len(), 3);
-    let mut keys: Vec<char> = r.keys().copied().collect();
-    keys.sort_unstable();
-    assert_eq!(keys, vec!['d', 'e', 'f']);
     for k in ['d', 'e', 'f'] {
-        r.get(&k);
+        assert!(r.get(&k).is_some());
     }
     let ev = r.insert('g', 7).unwrap();
     assert!(['d', 'e', 'f'].contains(&ev.0));
     assert_eq!(r.len(), 3);
     let mut z: ClockRing<u8, u8> = ClockRing::new(0);
     assert_eq!(z.insert(1, 1), Some((1, 1)));
-    assert!(z.is_empty());
+    assert_eq!(z.len(), 0);
 }
 
 #[test]

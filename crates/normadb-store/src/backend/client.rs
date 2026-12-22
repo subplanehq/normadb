@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use normadb_canonical::ByteRangeReader;
 use normadb_types::{DbId, NormaError, Result, Sha256, TimestampUs};
 use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
@@ -15,13 +16,13 @@ use sha2::Digest as _;
 
 use crate::is_missing_object;
 use crate::layout;
-use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish, Source};
+use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish};
 use crate::multipart::MultipartConfig;
 
 use super::config::parse_prefix;
 use super::permit::{bounded, WritePermit};
 use super::retry::{map_err, unsupported};
-use super::verify::{task_err, verify_bytes};
+use super::verify::task_err;
 
 /// Metadata of one stored object, with its key relative to the database root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,10 +75,9 @@ impl std::fmt::Debug for ObjectStoreClient {
 impl ObjectStoreClient {
     /// Wraps an existing backend with a root prefix (may be empty).
     ///
-    /// Large segment files are uploaded through the backend's
-    /// [`ObjectStore::put_multipart_opts`] without a journal; use
-    /// [`ObjectStoreClient::new_with_multipart`] for a backend whose orphaned
-    /// uploads garbage collection must be able to abort.
+    /// The client cannot upload files in parts; use
+    /// [`ObjectStoreClient::new_with_multipart`] for a backend that must
+    /// take segment files above [`MultipartConfig::threshold`].
     #[must_use]
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path) -> Self {
         let description = format!("{store}/{prefix}");
@@ -121,7 +121,8 @@ impl ObjectStoreClient {
         self.multipart_config
     }
 
-    /// Whether large segment-file uploads are journaled and abortable.
+    /// Whether this client has a multipart API to upload, and abort,
+    /// segment files in parts.
     #[must_use]
     pub fn tracks_multipart_uploads(&self) -> bool {
         self.multipart.is_some()
@@ -248,7 +249,7 @@ impl ObjectStoreClient {
         &self,
         local: &Arc<LocalDurable>,
         rel_path: &str,
-        source: Source,
+        source: Arc<dyn ByteRangeReader>,
         publish: Publish,
         durability: Durability,
     ) -> Result<bool> {
@@ -260,7 +261,7 @@ impl ObjectStoreClient {
         let deadline = self.issue().await?;
         let local = Arc::clone(local);
         tokio::task::spawn_blocking(move || {
-            local.write(&dest, &source, publish, durability, deadline)
+            local.write(&dest, source.as_ref(), publish, durability, deadline)
         })
         .await
         .map_err(|e| task_err("local durable write task failed", &e))?
@@ -471,7 +472,7 @@ impl ObjectStoreClient {
                 .write_local(
                     local,
                     rel_path,
-                    Source::Bytes(bytes),
+                    Arc::new(bytes),
                     Publish::CreateIfAbsent,
                     durability,
                 )
@@ -538,7 +539,7 @@ impl ObjectStoreClient {
             self.write_local(
                 local,
                 rel_path,
-                Source::Bytes(bytes),
+                Arc::new(bytes),
                 Publish::Overwrite,
                 durability,
             )
@@ -648,24 +649,6 @@ impl ObjectStoreClient {
             hasher.update(&chunk);
         }
         Ok((size, Sha256(hasher.finalize().into())))
-    }
-
-    /// Reads a whole object and verifies its size and SHA-256 (spec 02 §1).
-    /// A mismatch is `corrupt`.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`ObjectStoreClient::get`], and `corrupt` when the size or
-    /// SHA-256 does not match.
-    pub async fn get_verified(
-        &self,
-        rel_path: &str,
-        expected_size: u64,
-        expected_sha256: Sha256,
-    ) -> Result<Bytes> {
-        let bytes = self.get(rel_path).await?;
-        verify_bytes(rel_path, &bytes, expected_size, expected_sha256)?;
-        Ok(bytes)
     }
 }
 

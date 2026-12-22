@@ -37,7 +37,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime};
 
-use bytes::Bytes;
 use normadb_canonical::ByteRangeReader;
 use normadb_types::{ErrorCode, NormaError, Result};
 use object_store::local::LocalFileSystem;
@@ -45,6 +44,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use tracing::warn;
 
 use crate::backend::{map_err, within};
+use crate::multipart::part_ranges;
 
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_TRACKED_DURABLE_DIRS: usize = 65_536;
@@ -93,12 +93,6 @@ pub trait LocalWriteProbe: Send + Sync + std::fmt::Debug {
     fn before_sync(&self, _path: &Path) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-/// Where the bytes of a durable write come from.
-pub(crate) enum Source {
-    Bytes(Bytes),
-    File { file: Arc<File>, len: u64 },
 }
 
 /// How a staged file is published.
@@ -297,7 +291,7 @@ impl LocalDurable {
     pub(crate) fn write(
         &self,
         dest: &Path,
-        source: &Source,
+        source: &dyn ByteRangeReader,
         publish: Publish,
         durability: Durability,
         deadline: Option<Instant>,
@@ -331,7 +325,7 @@ impl LocalDurable {
     pub(crate) fn stage_synced(
         &self,
         dest: &Path,
-        source: &Source,
+        source: &dyn ByteRangeReader,
         deadline: Option<Instant>,
     ) -> Result<PathBuf> {
         within(deadline, dest)?;
@@ -451,7 +445,7 @@ impl LocalDurable {
     /// Stages `source` with its contents synced while every pending
     /// directory is synced: both must finish before the file is published,
     /// and neither waits for the other.
-    fn stage_while_flushing(&self, dest: &Path, source: &Source) -> Result<PathBuf> {
+    fn stage_while_flushing(&self, dest: &Path, source: &dyn ByteRangeReader) -> Result<PathBuf> {
         let pending = {
             let state = self.domain.state.lock();
             state.running || !state.dirty.is_empty()
@@ -476,7 +470,12 @@ impl LocalDurable {
         })
     }
 
-    fn stage(&self, dest: &Path, source: &Source, sync_contents: bool) -> Result<PathBuf> {
+    fn stage(
+        &self,
+        dest: &Path,
+        source: &dyn ByteRangeReader,
+        sync_contents: bool,
+    ) -> Result<PathBuf> {
         let (mut file, staged) = create_staged(dest)?;
         let written = write_source(&mut file, source, &staged);
         let synced = written.and_then(|()| {
@@ -687,21 +686,10 @@ fn create_staged(dest: &Path) -> Result<(File, PathBuf)> {
     }
 }
 
-fn write_source(file: &mut File, source: &Source, staged: &Path) -> Result<()> {
-    match source {
-        Source::Bytes(bytes) => file
-            .write_all(bytes)
-            .map_err(|e| io_err("cannot write", staged, &e)),
-        Source::File { file: from, len } => {
-            let mut offset = 0u64;
-            while offset < *len {
-                let end = offset.saturating_add(COPY_CHUNK).min(*len);
-                let chunk = from.read_range(offset..end)?;
-                file.write_all(&chunk)
-                    .map_err(|e| io_err("cannot write", staged, &e))?;
-                offset = end;
-            }
-            Ok(())
-        }
+fn write_source(file: &mut File, source: &dyn ByteRangeReader, staged: &Path) -> Result<()> {
+    for chunk in part_ranges(source.len(), COPY_CHUNK) {
+        file.write_all(&source.read_range(chunk)?)
+            .map_err(|e| io_err("cannot write", staged, &e))?;
     }
+    Ok(())
 }

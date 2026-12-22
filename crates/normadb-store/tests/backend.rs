@@ -34,16 +34,11 @@ async fn exercise(c: &ObjectStoreClient) {
     assert!(meta.last_modified.0 > 0);
 
     let sha = Sha256::digest(b"hello world");
-    assert_eq!(
-        &c.get_verified("a/x.bin", 11, sha).await.unwrap()[..],
-        b"hello world"
-    );
-    let e = c
-        .get_verified("a/x.bin", 11, Sha256::digest(b"x"))
-        .await
-        .unwrap_err();
+    let stored = c.get("a/x.bin").await.unwrap();
+    verify_bytes("a/x.bin", &stored, 11, sha).unwrap();
+    let e = verify_bytes("a/x.bin", &stored, 11, Sha256::digest(b"x")).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
-    let e = c.get_verified("a/x.bin", 12, sha).await.unwrap_err();
+    let e = verify_bytes("a/x.bin", &stored, 12, sha).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
 
     c.put_overwrite("_head.json", Bytes::from_static(b"{\"tx\":1}"))
@@ -395,7 +390,7 @@ async fn failed_multipart_uploads_are_aborted() {
 }
 
 #[tokio::test]
-async fn a_plain_backend_cannot_abort_journaled_uploads() {
+async fn a_plain_backend_can_neither_abort_nor_run_multipart_uploads() {
     let flaky = Arc::new(FlakyMultipart::default());
     let journaled = flaky
         .client("db")
@@ -416,6 +411,11 @@ async fn a_plain_backend_cannot_abort_journaled_uploads() {
     assert_eq!(e.code(), ErrorCode::Unavailable);
     assert_eq!(e.rule(), Some(UNSUPPORTED_STORE_RULE));
     assert_eq!(plain.list_multipart_uploads().await.unwrap(), orphans);
+    let e = plain
+        .put_immutable_large(SEGMENT_FILE, body.clone(), 100, Sha256::digest(&body))
+        .await
+        .unwrap_err();
+    assert_eq!(e.rule(), Some(UNSUPPORTED_STORE_RULE));
 }
 
 #[cfg(feature = "request-counts")]

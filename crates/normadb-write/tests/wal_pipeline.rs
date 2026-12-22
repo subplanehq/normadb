@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use normadb_pack::DomainPack;
-use normadb_store::{layout, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient};
+use normadb_store::{
+    layout, verify_bytes, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient,
+};
 use normadb_types::{BatchId, ErrorCode, Tx};
 use normadb_write::commit::{create_database, Committer, GroupCommitter, GroupConfig, GroupOp};
 use serde_json::json;
@@ -270,8 +272,9 @@ async fn committed_batches(dir: &Path) -> BTreeMap<BatchId, Tx> {
         for file in m.files() {
             let stored = store
                 .client()
-                .get_verified(&file.path, file.size, file.sha256)
-                .await;
+                .get(&file.path)
+                .await
+                .and_then(|b| verify_bytes(&file.path, &b, file.size, file.sha256));
             assert!(stored.is_ok(), "tx {tx} names {}: {stored:?}", file.path);
         }
         for b in m.batches {

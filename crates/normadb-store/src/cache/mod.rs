@@ -18,7 +18,7 @@
 //!   entries no one holds any more. Persisted block digests
 //!   ([`TwoTierCache::pin_block_digests`]) are held the same way.
 //! * **Ring**: a fixed number of aligned [`BLOCK_SIZE`] blocks with CLOCK
-//!   eviction ([`ClockRing`]). By default the blocks live in memory: the
+//!   eviction. By default the blocks live in memory: the
 //!   ring is the RAM tier. With [`CacheConfig::ring_dir`] set, each
 //!   admitted block is written to a content-addressed file
 //!   `<dir>/<sha256>.blk` (named by the block's SHA-256) and only the
@@ -27,7 +27,9 @@
 //!   counted). The directory must not be shared with another cache. Block
 //!   files found there at start-up are kept, up to the ring's capacity, as
 //!   *orphans*: a block whose persisted digest names an orphan is read back
-//!   from it, verified, and adopted into the ring instead of fetched.
+//!   from it, verified, and adopted into the ring instead of fetched. An
+//!   orphan whose bytes do not match is deleted, and a block fetched under
+//!   an orphan's name overwrites its file, so no unread file is ever linked.
 //! * **RAM tier** above a disk-backed ring: [`CacheConfig::ram_blocks`]
 //!   blocks with CLOCK eviction. Every admitted block enters it. A block
 //!   found only on disk is *promoted*: its file is read with one positional
@@ -88,9 +90,7 @@ use normadb_types::{NormaError, Result, Sha256};
 
 use crate::manifest::FileRef;
 
-pub use fetch::warm_pinned;
 pub use resident::{RESIDENT_AFTER_READS, RESIDENT_FILE_DIVISOR};
-pub use ring::ClockRing;
 pub use two_tier::TwoTierCache;
 
 /// Ring and digest block size: 256 KiB, aligned (spec 07 §6.2). Also the
