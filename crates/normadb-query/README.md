@@ -22,6 +22,12 @@ mandatory closure and evidence packing, over a pinned manifest.
   of the cache; a caller that needs many nodes asks for them together
   (`View::node_infos`). The cache holds raw rows; ACL and state filtering
   run on every read.
+- A read at an older commit that is no longer served exactly
+  (*reconstructed*) loads that commit's state from the head's canonical
+  tables. The engine keeps the last such state, keyed by the head
+  manifest's hash and the commit, for the next page or caller, and drops
+  it when a read finds another head. It holds no labels and no decision:
+  ACL filtering and what the head erased or purged apply in every view.
 - `result_sha256`, `encode_token`, `decode_token`: result hashing and replay
   tokens.
 - `projection.rs`: opt-in metadata (`attrs`, `facets`, `created_by`,
@@ -44,7 +50,7 @@ mandatory closure and evidence packing, over a pinned manifest.
 
 `tests/legal.rs`, `clinical.rs`, `tritemporal.rs`, `replay.rs`, `reads.rs`,
 `parallel.rs`, `lazy_sidecars.rs`, `lookup_hot_key.rs`, `node_rows.rs`,
-`adoption.rs`,
+`reconstruction.rs`, `adoption.rs`,
 `scan_items.rs` (edge and mention scans on the index, range-read and
 reconstructed paths), `traverse.rs` (entry provenance and how traverse and
 edge scans treat node visibility), `read_metadata.rs` (commit times and

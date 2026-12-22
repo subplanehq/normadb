@@ -22,7 +22,7 @@ use normadb_write::build::{
 use normadb_write::commit::{EvaluatedOverlay, OverlayBase};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::adopt::{spawn_adopter, AbortOnDrop, AdoptionStats, Commits, Origin};
 use crate::context::{
@@ -66,6 +66,18 @@ pub(crate) struct Opened {
     pub(crate) level: ReplayLevel,
 }
 
+/// The state at commit `tx` as reconstructed from the head `head` (a
+/// manifest hash, which also names the pack and so the supersession
+/// policy). It holds what the commit held, whoever reads it: labels and
+/// later removals are applied by each view. The first read loads it and
+/// concurrent ones await that load.
+struct Reconstruction {
+    head: Sha256,
+    tx: Tx,
+    snapshot: Arc<OnceCell<Arc<DatabaseSnapshot>>>,
+    used: Instant,
+}
+
 /// Serves reads of one database.
 pub struct QueryEngine {
     store: Arc<DatabaseStore>,
@@ -80,6 +92,9 @@ pub struct QueryEngine {
     /// The head state the last overlay was evaluated on, shared by every
     /// overlay of that head (spec 03 §13), with when it was last used.
     overlay_base: Mutex<Option<(Arc<OverlayBase>, Instant)>>,
+    /// The last commit reconstructed from the current head, dropped with
+    /// that head.
+    reconstruction: Mutex<Option<Reconstruction>>,
     /// Serve overlays from a post-batch snapshot (`Mode::Reconstructed`)
     /// instead of the index (tests comparing both).
     reconstructed_overlays: bool,
@@ -123,6 +138,7 @@ impl QueryEngine {
             eligibility: Arc::new(EligibilityCache::new(DEFAULT_ELIGIBILITY_CACHE_BYTES)),
             today: None,
             overlay_base: Mutex::new(None),
+            reconstruction: Mutex::new(None),
             reconstructed_overlays: false,
             max_staleness: Duration::ZERO,
         }
@@ -219,6 +235,7 @@ impl QueryEngine {
         self.commits.clear();
         self.eligibility.clear();
         drop(self.overlay_base.lock().take());
+        drop(self.reconstruction.lock().take());
     }
 
     /// Drops the kept overlay base (the head state shared by overlays and
@@ -230,9 +247,15 @@ impl QueryEngine {
     }
 
     /// Drops the kept overlay base when it has not been used for
-    /// `max_idle`, releasing its memory on an idle engine. Returns whether
-    /// it was dropped.
+    /// `max_idle`, and the kept reconstruction of an older commit on the
+    /// same terms, releasing their memory on an idle engine. Returns
+    /// whether the overlay base was dropped.
     pub fn evict_idle_overlay_base(&self, max_idle: Duration) -> bool {
+        let reconstruction = self
+            .reconstruction
+            .lock()
+            .take_if(|r| r.used.elapsed() >= max_idle);
+        drop(reconstruction);
         let dropped = {
             let mut slot = self.overlay_base.lock();
             if slot
@@ -342,6 +365,45 @@ impl QueryEngine {
             snap.apply_segment_data(*id, data);
         }
         Ok(snap)
+    }
+
+    /// The state at commit `tx` reconstructed from `head`, kept from the
+    /// last read of the same commit under the same head.
+    async fn reconstructed(&self, head: &LoadedCommit, tx: Tx) -> Result<Arc<DatabaseSnapshot>> {
+        let (snapshot, replaced) = {
+            let mut slot = self.reconstruction.lock();
+            match slot.as_mut() {
+                Some(r) if r.head == head.manifest_sha256 && r.tx == tx => {
+                    r.used = Instant::now();
+                    (Arc::clone(&r.snapshot), None)
+                }
+                _ => {
+                    let snapshot = Arc::new(OnceCell::new());
+                    let replaced = slot.replace(Reconstruction {
+                        head: head.manifest_sha256,
+                        tx,
+                        snapshot: Arc::clone(&snapshot),
+                        used: Instant::now(),
+                    });
+                    drop(slot);
+                    (snapshot, replaced)
+                }
+            }
+        };
+        drop(replaced);
+        let loaded = snapshot
+            .get_or_try_init(|| async {
+                DatabaseSnapshot::load_as_of_with_policy(
+                    &self.store,
+                    &head.manifest,
+                    tx,
+                    SupersessionPolicy::from_pack(&head.pack),
+                )
+                .await
+                .map(Arc::new)
+            })
+            .await?;
+        Ok(Arc::clone(loaded))
     }
 
     async fn load(&self, manifest: Arc<Manifest>, sha: Sha256) -> Result<Arc<LoadedCommit>> {
@@ -473,6 +535,8 @@ impl QueryEngine {
     ) -> Result<Opened> {
         require(identity, Permission::Read)?;
         let (head, head_sha) = self.head(params).await?;
+        let stale = self.reconstruction.lock().take_if(|r| r.head != head_sha);
+        drop(stale);
         let tx = self.resolve_tx(params, &head).await?;
         let head_commit = self.load(Arc::clone(&head), head_sha).await?;
         let none = Arc::new(Removals::default());
@@ -483,16 +547,10 @@ impl QueryEngine {
         } else if self.history_covers(&head, tx).await? {
             let commit = head_commit;
             let removed = Arc::clone(commit.removals().await?);
-            let snap = DatabaseSnapshot::load_as_of_with_policy(
-                &self.store,
-                &head,
-                tx,
-                SupersessionPolicy::from_pack(&commit.pack),
-            )
-            .await?;
+            let snap = self.reconstructed(&commit, tx).await?;
             (
                 commit,
-                Mode::Reconstructed(Arc::new(snap)),
+                Mode::Reconstructed(snap),
                 ReplayLevel::Reconstructed,
                 removed,
             )
