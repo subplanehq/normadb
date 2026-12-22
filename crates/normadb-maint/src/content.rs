@@ -33,6 +33,7 @@ use normadb_canonical::{
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::RowsSidecar;
+use normadb_store::offload::in_place;
 use normadb_store::{layout, DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{
     erased_node_uri, EdgeId, MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType,
@@ -58,28 +59,6 @@ pub(crate) fn add_stats(
         e.docs = e.docs.saturating_add(s.docs);
         e.total_len = e.total_len.saturating_add(s.total_len);
     }
-}
-
-/// Appends the rows `d` to `into`, table by table.
-pub(crate) fn merge_into(into: &mut SegmentData, d: SegmentData) {
-    into.nodes.extend(d.nodes);
-    into.uri_aliases.extend(d.uri_aliases);
-    into.node_state.extend(d.node_state);
-    into.versions.extend(d.versions);
-    into.text_blocks.extend(d.text_blocks);
-    into.version_state.extend(d.version_state);
-    into.passages.extend(d.passages);
-    for (space, rows) in d.vectors {
-        into.vectors.entry(space).or_default().extend(rows);
-    }
-    into.edges.extend(d.edges);
-    into.edge_state.extend(d.edge_state);
-    into.mentions.extend(d.mentions);
-    into.mention_state.extend(d.mention_state);
-    into.reviews.extend(d.reviews);
-    into.acl_sets.extend(d.acl_sets);
-    into.erasures.extend(d.erasures);
-    into.withdrawals.extend(d.withdrawals);
 }
 
 /// Loads `scope` of every segment concurrently (bounded), in input order.
@@ -152,11 +131,14 @@ pub(crate) fn snapshot_of<'a>(
     as_of: Option<Tx>,
     segments: impl IntoIterator<Item = (SegmentId, &'a SegmentData)>,
 ) -> DatabaseSnapshot {
-    let mut snap = DatabaseSnapshot::empty_with_policy(as_of, SupersessionPolicy::from_pack(pack));
-    for (id, data) in segments {
-        snap.apply_segment_data(id, data);
-    }
-    snap
+    in_place(|| {
+        let mut snap =
+            DatabaseSnapshot::empty_with_policy(as_of, SupersessionPolicy::from_pack(pack));
+        for (id, data) in segments {
+            snap.apply_segment_data(id, data);
+        }
+        snap
+    })
 }
 
 /// The batch that created an item: the `batch_id` of its state row written

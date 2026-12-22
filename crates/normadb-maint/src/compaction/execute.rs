@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::TempLocation;
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry, SegmentRowCounts};
 use normadb_types::{ErrorCode, MentionId, NormaError, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::segment::{
@@ -14,8 +15,8 @@ use normadb_write::commit::{Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::content::{
-    add_stats, load_live_map, load_segment_map, merge_into, snapshot_of, strip_removed_content,
-    Removal, RemovedContent,
+    add_stats, load_live_map, load_segment_map, snapshot_of, strip_removed_content, Removal,
+    RemovedContent,
 };
 use crate::wal_flush::discard_output;
 
@@ -160,24 +161,26 @@ async fn write_output(
     if data.is_empty() {
         return Ok(None);
     }
-    let ctx = match out.tx_max.get().checked_sub(1).and_then(Tx::new) {
-        Some(as_of) => {
-            let others = snapshot_of(pack, Some(as_of), others.iter().copied());
-            SidecarBuildContext::derive(data, &others)?
-        }
-        None => SidecarBuildContext::derive(data, &EmptyContext)?,
-    };
-    sort_segment_data(data, &ctx.valid_from_map())?;
     let location = TempLocation::system();
-    let mut sidecars = build_all_sidecars_streamed(
-        data,
-        &ctx,
-        pack,
-        analyzers,
-        base.layout_epoch,
-        out.id,
-        &location,
-    )?;
+    let mut sidecars = in_place(|| {
+        let ctx = match out.tx_max.get().checked_sub(1).and_then(Tx::new) {
+            Some(as_of) => {
+                let others = snapshot_of(pack, Some(as_of), others.iter().copied());
+                SidecarBuildContext::derive(data, &others)?
+            }
+            None => SidecarBuildContext::derive(data, &EmptyContext)?,
+        };
+        sort_segment_data(data, &ctx.valid_from_map())?;
+        build_all_sidecars_streamed(
+            data,
+            &ctx,
+            pack,
+            analyzers,
+            base.layout_epoch,
+            out.id,
+            &location,
+        )
+    })?;
     let stats = std::mem::take(&mut sidecars.lexical_stats);
     let entry = Box::pin(write_segment_to_store_streamed(
         store,
@@ -264,18 +267,23 @@ pub async fn execute_compaction(
     let removal = Removal::from_snapshot(&snap, mention_ids);
 
     let mut protected = Protected::default();
-    for (_, d) in meta.iter().filter(|(id, _)| !inputs.contains(id)) {
-        protected.add(d, &snap);
-    }
+    in_place(|| {
+        for (_, d) in meta.iter().filter(|(id, _)| !inputs.contains(id)) {
+            protected.add(d, &snap);
+        }
+    });
     let analyzers = PackAnalyzers::compile(&pack)?;
     let mut stats = LexicalStatsDelta::default();
     let mut data = SegmentData::default();
     for s in base.segments.iter().filter(|s| inputs.contains(&s.id)) {
         let d = load_segment_data(store, s, LoadScope::All).await?;
-        add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, &d)?);
-        merge_into(&mut data, d);
+        in_place(|| {
+            add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, &d)?);
+            data.append(d);
+            Ok::<_, NormaError>(())
+        })?;
     }
-    let removed_content = strip_removed_content(&mut data, &removal);
+    let removed_content = in_place(|| strip_removed_content(&mut data, &removal));
     if is_merge(plan.reason, inputs.len()) {
         check_segment_passages(data.passages.len(), DEFAULT_MAX_SEGMENT_PASSAGES)?;
     }
@@ -304,6 +312,7 @@ pub async fn execute_compaction(
     ))
     .await?;
     drop(others);
+    in_place(|| drop((data, meta, snap)));
     let mut added = Vec::new();
     let mut rows = SegmentRowCounts::default();
     if let Some((entry, contributed)) = built {
@@ -375,7 +384,7 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
         &inputs,
         effective_max_segment_passages(&base.settings),
     );
-    drop(snap);
+    in_place(|| drop(snap));
     inputs.extend(further.iter().map(|s| s.id));
     data.extend(load_segment_map(store, &further, LoadScope::All).await?);
     meta.retain(|id, _| !inputs.contains(id));
@@ -384,8 +393,11 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     let mut stats = LexicalStatsDelta::default();
     let mut removed_content = RemovedContent::default();
     for d in data.values_mut() {
-        add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, d)?);
-        removed_content.absorb(strip_removed_content(d, &removal));
+        in_place(|| {
+            add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, d)?);
+            removed_content.absorb(strip_removed_content(d, &removal));
+            Ok::<_, NormaError>(())
+        })?;
     }
     let moved = rehome_vectors(&mut data);
 
@@ -437,8 +449,7 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
             added.push(entry);
         }
     }
-    drop(outputs);
-    drop(meta);
+    in_place(|| drop((outputs, meta)));
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
     let outs: Vec<(SegmentId, Tx)> = added.iter().map(|s| (s.id, s.tx_max)).collect();
     let (m, sha) = Box::pin(commit_outputs(committer, &base, &removed, added, &stats)).await?;
