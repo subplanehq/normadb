@@ -45,8 +45,9 @@ impl Committer {
     /// the others still commit together.
     ///
     /// The fast path assumes the head is the commit this committer last
-    /// made and creates `tx + 1` directly; a lost create re-plans the group
-    /// on the new head.
+    /// made and creates `tx + 1` directly; a lost create re-plans on the new
+    /// head the operations it does not already hold (an earlier create of
+    /// theirs may have landed late).
     ///
     /// # Errors
     ///
@@ -88,16 +89,24 @@ impl Committer {
                 ))));
                 continue;
             }
-            match Box::pin(self.wal_replay(&mut st, op)).await {
-                Ok(Some(o)) => results[i] = Some(Ok(o)),
-                Ok(None) => pending.push(i),
-                Err(e) => results[i] = Some(Err(e)),
-            }
+            pending.push(i);
         }
         if !pending.is_empty() {
             let mut fast = true;
             let mut done = false;
             for _ in 0..MAX_WAL_ATTEMPTS {
+                let mut uncommitted = Vec::with_capacity(pending.len());
+                for i in pending {
+                    match Box::pin(self.wal_replay(&mut st, &ops[i])).await {
+                        Ok(Some(o)) => results[i] = Some(Ok(o)),
+                        Ok(None) => uncommitted.push(i),
+                        Err(e) => results[i] = Some(Err(e)),
+                    }
+                }
+                pending = uncommitted;
+                if pending.is_empty() {
+                    break;
+                }
                 let head = match self.wal_head(&mut st, fast).await {
                     Ok(h) => h,
                     Err(e) => {

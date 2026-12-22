@@ -281,6 +281,47 @@ async fn a_commit_that_landed_without_an_answer_is_returned_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_that_lands_during_the_next_commit_is_found() {
+    for logged in [false, true] {
+        let raw = ObjectStoreClient::in_memory("db").unwrap();
+        let (client, counts) = raw.counted();
+        let db = database_on(client).await;
+        committed(&db, "/s/1").await;
+        if logged {
+            log_an_entry(&db).await;
+        }
+        let id = staged(&db, InputTable::Versions, &version_row("/s/1")).await;
+        reserve_ids_of(&db, &id).await;
+        let (base, _) = db.store.read_head(None).await.unwrap();
+        let late = layout::manifest_path(base.tx.checked_next().unwrap());
+
+        let lose = |k, p: &str| manifests(k, p, Fault::LoseResponse);
+        counts.set_faults(Some(Arc::new(lose)));
+        assert_failed_for_now(&commit(&db, &id).await);
+        let manifest = raw.get(&late).await.unwrap();
+        raw.delete(&late).await.unwrap();
+
+        let (key, body) = (late.clone(), manifest.clone());
+        let store = raw.clone();
+        counts.set_faults(Some(Arc::new(move |kind, path: &str| {
+            if kind == RequestKind::Put && path.ends_with(&key) {
+                let landing = store.put_if_absent(&key, body.clone());
+                let runtime = tokio::runtime::Handle::current();
+                tokio::task::block_in_place(|| runtime.block_on(landing)).unwrap();
+            }
+            None
+        })));
+        let status = commit(&db, &id).await;
+        counts.set_faults(None);
+        assert_eq!(raw.get(&late).await.unwrap(), manifest, "it landed late");
+        assert_eq!(status.state, BatchState::Committed, "{logged}: {status:?}");
+        let landed = base.tx.checked_next().unwrap().get();
+        assert_eq!(status.tx, Some(landed), "logged: {logged}");
+        assert_eq!(versions_of(&db, "/s/1").await, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_batch_builds_and_is_discarded_like_an_open_one() {
     let (client, counts) = ObjectStoreClient::in_memory("db").unwrap().counted();
     let db = database_on(client).await;
