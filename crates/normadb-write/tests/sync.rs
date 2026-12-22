@@ -518,6 +518,55 @@ async fn dry_run_reports_counts_and_violations_without_committing() {
 }
 
 #[tokio::test]
+async fn a_dry_run_says_what_the_commit_then_says() {
+    let env = Env::new().await;
+    env.ok(&req(json!({
+        "items": [
+            item("/s/1", "Original.", json!({"asserted_at": "2005-01-01"})),
+            merged(item("/r/1", "A rule.", json!({})), json!({"kind": "rule"}))
+        ],
+        "edges": [edge("implements", "/r/1", "/s/1", json!({}))]
+    })))
+    .await;
+    let head = env.head_tx().await;
+    let amended = |from: &str, asserted: &str| {
+        let dates = json!({"valid_from": from, "asserted_at": asserted});
+        json!({"items": [item("/s/1", "Amended.", dates)]})
+    };
+    let dry = |body: &Value| req(merged(body.clone(), json!({"dry_run": true})));
+
+    let bad = amended("2006-01-01", "2005-01-01");
+    let said = env.ok(&dry(&bad)).await;
+    assert_eq!(said.assigned.versions.len(), 1);
+    let refused = env.sync(&req(bad)).await.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::InvariantViolation);
+    assert_eq!(said.violations, refused.details());
+    let target = said.violations[0].target.as_ref().unwrap();
+    assert_eq!(target["ref"], "/s/1#", "{target}");
+
+    let unplannable = json!({
+        "items": [item("/s/3", "New.", json!({"tier": "no-such-tier"}))]
+    });
+    let said = env.sync(&dry(&unplannable)).await.unwrap_err();
+    let refused = env.sync(&req(unplannable)).await.unwrap_err();
+    assert_eq!(said.param(), Some("items[0]"));
+    assert_eq!(
+        (said.code(), said.param(), said.details()),
+        (refused.code(), refused.param(), refused.details())
+    );
+    assert_eq!(env.head_tx().await, head);
+
+    let good = amended("2006-01-01", "2006-01-01");
+    let said = env.ok(&dry(&good)).await;
+    let done = env.ok(&req(good)).await;
+    assert_eq!(said.triggered, 1);
+    assert_eq!(
+        (said.triggered, said.assigned),
+        (done.triggered, done.assigned)
+    );
+}
+
+#[tokio::test]
 async fn source_sha256_matching_dedups_on_the_source_hash() {
     let env = Env::new().await;
     let with_sha = |text: &str, sha: &str| {

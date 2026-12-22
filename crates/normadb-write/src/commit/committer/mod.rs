@@ -250,7 +250,6 @@ pub(crate) struct FactCommit {
     pub(crate) extra_summary: BTreeMap<String, Value>,
     /// Changes no row of the commit records, logged after those that are.
     pub(crate) extra_changes: Vec<ChangeEntry>,
-    pub(crate) run_triggers: bool,
 }
 
 /// What a fact commit produced.

@@ -70,11 +70,6 @@ impl Committer {
             &mut extra_summary,
             digest.map(|d| (req.batch_id.as_str(), d)),
         );
-        let mode = if req.import {
-            ValidationMode::Import
-        } else {
-            ValidationMode::Full
-        };
         let fc = FactCommit {
             kind: req.kind,
             batch_id: req.batch_id.as_str().to_owned(),
@@ -83,13 +78,12 @@ impl Committer {
                 entry: req.segment,
                 lexical: req.lexical_stats_delta,
             },
-            mode,
+            mode: ValidationMode::of_batch(req.import),
             reservation: Some(req.reservation),
             added_counts: req.added_counts,
             state_change_count: req.state_change_count,
             extra_summary,
             extra_changes: Vec::new(),
-            run_triggers: true,
         };
         let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc))
             .await

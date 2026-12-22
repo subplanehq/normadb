@@ -83,12 +83,23 @@ pub(crate) enum ValidationMode {
     /// (explicit import batches).
     Import,
     /// A rollback restores earlier states: lifecycle transitions may run
-    /// backwards, so K7 and the pack invariants are skipped.
+    /// backwards, so K7, the pack invariants and the triggers are skipped.
     Rollback,
 }
 
 impl ValidationMode {
-    /// Whether every kernel and pack invariant runs.
+    /// The mode of a batch: `Import` for an explicit import, else `Full`.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn of_batch(import: bool) -> Self {
+        if import {
+            Self::Import
+        } else {
+            Self::Full
+        }
+    }
+
+    /// Whether every kernel and pack invariant and the commit triggers run.
     #[must_use]
     #[inline]
     pub(crate) const fn full(self) -> bool {

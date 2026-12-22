@@ -14,39 +14,22 @@ use std::sync::Arc;
 
 use crate::build::{
     build_all_sidecars, load_segment_data, sort_segment_data, BuiltSidecars, CommitRequest,
-    CompactSnapshot, IdReservation, LoadScope, MapFamily, SegmentData, SidecarBuildContext,
-    Snapshot,
+    CompactSnapshot, LoadScope, MapFamily, SegmentData, SidecarBuildContext, Snapshot,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
-use normadb_types::{NormaError, Result, SegmentId, Sha256, Tx, VersionId};
+use normadb_types::{NormaError, Result, SegmentId, Sha256, Tx};
 
 use crate::commit::advance::{live_ids, step_commit};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
+use crate::commit::check::{CheckedRows, RowCheck};
 use crate::commit::committer::{add_stats, MainSegment, FOLD_DELTA_CAP, MAX_SNAPSHOT_CATCH_UP};
 use crate::commit::conflict::check_conflicts;
-use crate::commit::context::{load_older_texts, policy_of, Adjacency, AdjacencySpec, IdCursor};
+use crate::commit::context::{policy_of, Adjacency, AdjacencySpec, IdCursor};
 use crate::commit::locate::name_new_targets;
 use crate::commit::patches::{affected_segments, compute_patches};
-use crate::commit::triggers::{run_triggers, TriggerOutput};
-use crate::commit::validate::{validate, ValidationInput, ValidationMode};
-
-/// What a commit's evaluation needs besides the store.
-pub(crate) struct EvalRequest<'a, M: MapFamily> {
-    pub(crate) pack: &'a DomainPack,
-    pub(crate) head: &'a Manifest,
-    /// The state at `head`.
-    pub(crate) pre: &'a Snapshot<M>,
-    /// The adjacency of `pre`.
-    pub(crate) pre_adj: &'a Adjacency,
-    /// The attribute index of `pre` for the keys of `pack`.
-    pub(crate) pre_attrs: &'a AttrIndex,
-    pub(crate) main: MainSegment,
-    pub(crate) mode: ValidationMode,
-    pub(crate) reservation: Option<&'a IdReservation>,
-    pub(crate) batch_id: &'a str,
-    pub(crate) run_triggers: bool,
-}
+use crate::commit::triggers::TriggerOutput;
+use crate::commit::validate::ValidationMode;
 
 /// A segment built in memory: its ID, sorted rows and sidecars.
 pub(crate) struct NewSegment {
@@ -103,40 +86,18 @@ pub(crate) fn build_segment_in_memory<M: MapFamily>(
     Ok(NewSegment { id, data, sidecars })
 }
 
-/// `pre` advanced to `tx` with the in-memory segments `extra` applied,
-/// under the supersession policy of `pack`. The clone of `pre` is shallow
-/// (its maps are shared), so this costs O(`extra`) when `pre` already runs
-/// the pack's policy: the rows land in private deltas over `pre`'s maps.
-fn advanced<M: MapFamily>(
-    pack: &DomainPack,
-    pre: &Snapshot<M>,
-    tx: Tx,
-    extra: &[(SegmentId, &SegmentData)],
-) -> Result<Snapshot<M>> {
-    let mut s = pre.clone();
-    s.set_supersession_policy(policy_of(pack));
-    s.advance_as_of(tx)?;
-    for (id, d) in extra {
-        s.apply_segment_data(*id, d);
-    }
-    Ok(s)
-}
-
 /// Steps 3–5 of spec 03 §7 in memory; see the module documentation. Reads
 /// the main segment (when built by a builder), the texts of older versions
 /// its spans point into and the `rows` sidecars of affected segments.
 pub(crate) async fn evaluate<M: MapFamily>(
     store: &DatabaseStore,
-    r: EvalRequest<'_, M>,
+    check: &RowCheck<'_, M>,
+    main: MainSegment,
 ) -> Result<Evaluation<M>> {
-    let (pack, head, pre) = (r.pack, r.head, r.pre);
-    let tx = head
-        .tx
-        .checked_next()
-        .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
+    let (pack, head, pre) = (check.pack, check.head, check.pre);
     let mut ids = IdCursor::new(head.next);
 
-    let (main_id, main_data, built_entry, mut lexical) = match r.main {
+    let (main_id, mut main_data, built_entry, mut lexical) = match main {
         MainSegment::Built { entry, lexical } => {
             let data = load_segment_data(store, &entry, LoadScope::All).await?;
             (entry.id, data, Some(entry), lexical)
@@ -149,61 +110,16 @@ pub(crate) async fn evaluate<M: MapFamily>(
         )));
     }
 
-    let post0 = advanced(pack, pre, tx, &[(main_id, &main_data)])?;
-    let own: BTreeSet<VersionId> = main_data.versions.iter().map(|v| v.version_id).collect();
-    let mut span_versions: BTreeSet<VersionId> = BTreeSet::new();
-    for v in &main_data.versions {
-        span_versions.extend(v.evidence.iter().map(|s| s.version_id));
-    }
-    for e in &main_data.edges {
-        span_versions.extend(
-            e.evidence
-                .iter()
-                .chain(e.target_span.iter())
-                .map(|s| s.version_id),
-        );
-    }
-    span_versions.extend(main_data.mentions.iter().map(|m| m.span.version_id));
-    span_versions.retain(|v| !own.contains(v));
-    let older = load_older_texts(store, pre, &head.segments, &head.wal, &span_versions).await?;
-    let existing = crate::commit::context::load_existing_passages(
-        store,
-        &head.segments,
-        &head.wal,
-        None,
-        &main_data,
-    )
-    .await?;
-    let adj0 = r.pre_adj.advanced(pre, &post0, &[&main_data]);
-    let attrs0 = r.pre_attrs.advanced(pre, &post0, &[&main_data]);
-    validate(&ValidationInput {
-        pack,
-        pre,
-        post: &post0,
-        adj: &adj0,
-        pre_attrs: r.pre_attrs,
-        attrs: &attrs0,
-        data: &main_data,
+    let CheckedRows {
         tx,
-        head_next: &head.next,
-        reservation: r.reservation,
-        segment_id: main_id,
-        older_texts: &older,
-        existing: &existing,
-        mode: r.mode,
-    })?;
-
-    let trig = if r.run_triggers {
-        run_triggers(pack, pre, &post0, &adj0, &main_data, tx, r.batch_id)?
-    } else {
-        TriggerOutput::default()
-    };
+        mut post,
+        adj,
+        attrs,
+        trig,
+    } = check.run(store, main_id, &main_data).await?;
 
     let rebuild = built_entry.is_none() || !trig.reindexed.is_empty();
-    let mut main_data = main_data;
-    main_data
-        .edge_state
-        .extend(trig.reindexed.iter().map(|(row, _)| row.clone()));
+    main_data.edge_state.extend(trig.reindex_rows());
     let (main_entry, main_id, main_data, main_sidecars) = if rebuild {
         let id = if built_entry.is_some() {
             ids.segment()?
@@ -216,42 +132,20 @@ pub(crate) async fn evaluate<M: MapFamily>(
     } else {
         (built_entry, main_id, main_data, None)
     };
+    if !trig.reindexed.is_empty() {
+        post = check.state_with(tx, main_id, &main_data)?;
+    }
 
     let mut trigger = None;
-    if !trig.version_states.is_empty() || !trig.edge_states.is_empty() {
-        let d = SegmentData {
-            version_state: trig
-                .version_states
-                .iter()
-                .map(|(row, _)| row.clone())
-                .collect(),
-            edge_state: trig
-                .edge_states
-                .iter()
-                .map(|(row, _)| row.clone())
-                .collect(),
-            ..Default::default()
-        };
+    let flags = trig.flag_rows();
+    if flags.row_count() > 0 {
         let id = ids.segment()?;
-        let built = build_segment_in_memory(pack, head, id, d, pre)?;
+        let built = build_segment_in_memory(pack, head, id, flags, pre)?;
         add_stats(&mut lexical, &built.sidecars.lexical_stats);
+        post.apply_segment_data(built.id, &built.data);
         trigger = Some(built);
     }
 
-    let (post, adj, attrs) = if main_sidecars.is_none() && trigger.is_none() {
-        (post0, adj0, attrs0)
-    } else {
-        drop((post0, adj0, attrs0));
-        let mut extra: Vec<(SegmentId, &SegmentData)> = vec![(main_id, &main_data)];
-        if let Some(t) = &trigger {
-            extra.push((t.id, &t.data));
-        }
-        let post = advanced(pack, pre, tx, &extra)?;
-        let rows: Vec<&SegmentData> = extra.iter().map(|(_, d)| *d).collect();
-        let adj = r.pre_adj.advanced(pre, &post, &rows);
-        let attrs = r.pre_attrs.advanced(pre, &post, &rows);
-        (post, adj, attrs)
-    };
     let mut new_ids = BTreeSet::from([main_id]);
     let mut new_data: Vec<&SegmentData> = vec![&main_data];
     if let Some(t) = &trigger {
@@ -530,27 +424,22 @@ pub async fn evaluate_overlay_on(
     let pack = &base.pack;
     let pre: &CompactSnapshot = &base.snap;
     check_conflicts(store, req, head, pre, pack).await?;
-    let mode = if req.import {
-        ValidationMode::Import
-    } else {
-        ValidationMode::Full
-    };
     let ev = evaluate(
         store,
-        EvalRequest {
+        &RowCheck {
             pack,
             head,
             pre,
             pre_adj: &base.adj,
             pre_attrs: &base.attrs,
-            main: MainSegment::Built {
-                entry: req.segment.clone(),
-                lexical: req.lexical_stats_delta.clone(),
-            },
-            mode,
+            pending: None,
+            mode: ValidationMode::of_batch(req.import),
             reservation: Some(&req.reservation),
             batch_id: req.batch_id.as_str(),
-            run_triggers: true,
+        },
+        MainSegment::Built {
+            entry: req.segment.clone(),
+            lexical: req.lexical_stats_delta.clone(),
         },
     )
     .await

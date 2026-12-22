@@ -16,6 +16,7 @@ mod planning;
 mod state;
 
 pub(crate) use commit::Published;
+pub(crate) use planning::WalInput;
 pub use planning::{
     is_flush_removal_conflict, is_wal_flush_required, wal_flush_required, BACKPRESSURE_RULE,
     FLUSH_REMOVAL_RULE, GROUP_CONFLICT_RULE, MAX_WAL_ATTEMPTS, WAL_FLUSH_REQUIRED_RULE,

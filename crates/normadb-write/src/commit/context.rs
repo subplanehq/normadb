@@ -1,6 +1,6 @@
 //! Shared commit context: an adjacency index over a head state, small
 //! helpers over a [`SnapshotView`] (eligibility, edge targets, kinds) and
-//! point reads of older versions' texts.
+//! point reads of the passages a commit adds vectors to.
 //!
 //! The committer keeps no copy of segment rows besides its head state:
 //! segments are read when a commit needs them and dropped after.
@@ -10,16 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::build::compact::KeyCodec;
 use crate::build::resolution::{is_resolution_member, resolution_member};
+use crate::build::segment::load_wal_data;
 use crate::build::snapshot::ItemEntry;
 use crate::build::{
-    load_passage_keys, load_version_texts, row_of, slice_of, CompactMap, SegmentData, SnapshotView,
-    SupersessionPolicy,
+    load_passage_keys, row_of, slice_of, CompactMap, SegmentData, SnapshotView, SupersessionPolicy,
 };
 use futures::{StreamExt as _, TryStreamExt as _};
 use normadb_canonical::{EdgeRow, EdgeStateRow, MentionStateRow};
 use normadb_pack::model::{Direction, InvariantDef};
 use normadb_pack::DomainPack;
-use normadb_store::{CanonicalFileRef, DatabaseStore, NextIds, SegmentEntry, WalEntry};
+use normadb_store::{CanonicalFileRef, DatabaseStore, Manifest, NextIds, SegmentEntry};
 use normadb_types::{
     compute_member_shadows, effective_intervals, Day, EdgeId, Lifecycle, MentionId, NodeClass,
     NodeId, ResolutionMember, Result, SegmentId, ShadowRecord, TargetType, Tx, VersionId,
@@ -549,41 +549,6 @@ pub(crate) fn marks_above(d: &SegmentData, segment: SegmentId) -> NextIds {
     n
 }
 
-/// Texts of `versions` that live in older segments, read point-wise from
-/// their canonical `text_blocks` (see [`load_version_texts`]): only the
-/// blocks of the requested versions are decoded. Versions without a live
-/// content row are skipped.
-pub(crate) async fn load_older_texts(
-    store: &DatabaseStore,
-    snap: &dyn SnapshotView,
-    segments: &[SegmentEntry],
-    wal: &[WalEntry],
-    versions: &BTreeSet<VersionId>,
-) -> Result<BTreeMap<VersionId, String>> {
-    let mut by_segment: BTreeMap<SegmentId, Vec<VersionId>> = BTreeMap::new();
-    for v in versions {
-        if let Some(seg) = snap.version(*v).and_then(|e| e.segment()) {
-            by_segment.entry(seg).or_default().push(*v);
-        }
-    }
-    let mut out = BTreeMap::new();
-    for (seg, vids) in by_segment {
-        if let Some(entry) = segments.iter().find(|s| s.id == seg) {
-            out.extend(load_version_texts(store, entry, &vids).await?);
-        } else if let Some(entry) = wal.iter().find(|w| w.id == seg) {
-            let mut texts = crate::build::segment::load_wal_data(store, entry)
-                .await?
-                .version_texts()?;
-            for v in vids {
-                if let Some(t) = texts.remove(&v) {
-                    out.insert(v, t);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// What the head already holds for the passages that a commit adds vectors
 /// to (vectors for passages of earlier segments, format 3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -642,7 +607,7 @@ async fn keys_of(
 /// Files read at once by [`load_existing_passages`].
 const EXISTING_READ_CONCURRENCY: usize = 8;
 
-/// The passages and vectors of the head (`segments` and `wal`, plus the
+/// The passages and vectors of `head` (its segments and log, plus the
 /// rows of earlier operations of the same group commit in `pending`) for
 /// the versions that `data` adds vectors to without holding them. Reads
 /// nothing when `data` adds no such vector. A segment is read only for the
@@ -652,8 +617,7 @@ const EXISTING_READ_CONCURRENCY: usize = 8;
 /// row groups pruned by `version_id`; the files are read concurrently.
 pub(crate) async fn load_existing_passages(
     store: &DatabaseStore,
-    segments: &[SegmentEntry],
-    wal: &[WalEntry],
+    head: &Manifest,
     pending: Option<&SegmentData>,
     data: &SegmentData,
 ) -> Result<ExistingPassages> {
@@ -668,7 +632,7 @@ pub(crate) async fn load_existing_passages(
         .map(|space| (space.clone(), BTreeSet::new()))
         .collect();
     let mut wanted: Vec<(&SegmentEntry, BTreeSet<VersionId>, BTreeSet<VersionId>)> = Vec::new();
-    for s in segments {
+    for s in &head.segments {
         let home = targets_in(&targets, s.ids.version);
         let mut any = targets_in(&targets, s.ids.added_vectors);
         if home.is_empty() && any.is_empty() {
@@ -703,11 +667,11 @@ pub(crate) async fn load_existing_passages(
             None => out.passages.extend(k),
         }
     }
-    for w in wal {
+    for w in &head.wal {
         if !targets_in(&targets, w.ids.version).is_empty()
             || !targets_in(&targets, w.ids.added_vectors).is_empty()
         {
-            let d = crate::build::segment::load_wal_data(store, w).await?;
+            let d = load_wal_data(store, w).await?;
             out.add_rows(&d, &targets);
         }
     }
