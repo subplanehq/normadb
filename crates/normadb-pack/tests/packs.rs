@@ -298,3 +298,24 @@ fn assertion_table_and_kind_requirements_are_optional() {
         None
     );
 }
+
+#[test]
+fn a_parsed_pack_answers_with_compiled_analyzers() {
+    let p = DomainPack::parse(LEGAL).unwrap();
+    for (field, variant, want) in [
+        ("body_stem", "ar", "ar_stem"),
+        ("body_stem", "fr", "fr_stem"),
+        ("body_stem", "en", "en_stem"),
+        ("body_stem", "", "en_stem"),
+        ("body", "ar", "exact"),
+    ] {
+        assert_eq!(p.field_analyzer(field, variant).unwrap().name(), want);
+    }
+    assert!(p.field_analyzer("nope", "en").is_none());
+    let tokens = p
+        .field_analyzer("body_stem", "en")
+        .unwrap()
+        .analyze("See 42 U.S.C. § 1983 and the running courts");
+    assert!(tokens.iter().any(|t| t == "42 U.S.C. § 1983"), "{tokens:?}");
+    assert!(tokens.iter().any(|t| t == "run"), "{tokens:?}");
+}

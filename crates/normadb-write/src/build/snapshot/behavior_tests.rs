@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use normadb_canonical::WithdrawalRow;
 use normadb_types::{EdgeId, NodeId, SegmentId, TargetType, VersionId};
 
 use crate::build::family::{Compact, Layered, MapFamily, MapStore};
@@ -9,8 +10,8 @@ use crate::build::snapshot::{CompactSnapshot, DatabaseSnapshot, Snapshot};
 use crate::build::view::SnapshotView;
 
 use super::tests::{
-    alias, compaction_fixture, eid, mid, nid, node, redirect, reference, review, seg, tx, version,
-    vid, vstate,
+    alias, blank, compaction_fixture, edge, eid, erasure, estate, mention, mid, mstate, nid, node,
+    redirect, reference, review, rich_version, seg, tx, verified, version, vid, vstate,
 };
 
 #[test]
@@ -162,6 +163,111 @@ fn remapping_matches_across_storages() {
         compact, again,
         "removing an unknown segment changes nothing"
     );
+}
+
+fn check_rehome<M: MapFamily>() {
+    let s1 = SegmentData {
+        nodes: vec![node(1, "/law/a", 1), node(2, "/law/b", 1)],
+        uri_aliases: vec![alias("/law/a-alias", 1, 1)],
+        node_state: vec![
+            redirect(9, None, 1),
+            redirect(8, None, 1),
+            redirect(3, None, 1),
+        ],
+        versions: vec![rich_version(10, 1, 1), rich_version(11, 2, 1)],
+        version_state: vec![verified(10, 1, "first"), verified(11, 1, "first")],
+        mentions: vec![mention(200, 10, 1), mention(201, 11, 1)],
+        mention_state: vec![mstate(200, 2, 1), mstate(201, 1, 1)],
+        ..Default::default()
+    };
+    let s2 = SegmentData {
+        node_state: vec![redirect(9, None, 2), redirect(8, None, 2)],
+        version_state: vec![verified(11, 2, "second"), verified(30, 2, "stray")],
+        edges: vec![edge(100, 1, 2, 2), edge(101, 2, 1, 2)],
+        edge_state: vec![estate(100, 2), estate(101, 2)],
+        ..Default::default()
+    };
+    let kept = SegmentData {
+        nodes: vec![node(3, "/law/c", 3)],
+        versions: vec![version(12, 1, 3), version(30, 3, 3)],
+        version_state: vec![verified(12, 3, "first"), verified(30, 3, "kept")],
+        edge_state: vec![estate(101, 3)],
+        ..Default::default()
+    };
+    let late = SegmentData {
+        node_state: vec![redirect(9, None, 5)],
+        version_state: vec![verified(10, 5, "late")],
+        erasures: vec![
+            erasure(TargetType::Node, 1, 5),
+            erasure(TargetType::Mention, 200, 5),
+            erasure(TargetType::Mention, 201, 4),
+        ],
+        withdrawals: vec![WithdrawalRow {
+            batch_id: "b1".into(),
+            tx: tx(5),
+            principal: "p".into(),
+            reason: "r".into(),
+            purge: true,
+        }],
+        ..Default::default()
+    };
+    let out1 = SegmentData {
+        node_state: vec![redirect(9, None, 1), redirect(3, None, 1)],
+        versions: vec![rich_version(10, 1, 1), blank(rich_version(11, 2, 1))],
+        version_state: vec![verified(10, 1, "first")],
+        mentions: vec![mention(200, 10, 1)],
+        ..s1.clone()
+    };
+    let as_of = Some(tx(5));
+    let pre_segs = [
+        (seg(1), &s1),
+        (seg(2), &s2),
+        (seg(3), &kept),
+        (seg(21), &late),
+    ];
+    let post_segs = [
+        (seg(3), &kept),
+        (seg(19), &out1),
+        (seg(20), &s2),
+        (seg(21), &late),
+    ];
+    let removed: BTreeSet<SegmentId> = [seg(1), seg(2)].into();
+    let mut got = Snapshot::<M>::from_segments(as_of, pre_segs);
+    got.remap_compacted_segments(&removed, &[(seg(19), &out1), (seg(20), &s2)]);
+    let states = |s: &Snapshot<M>, id: u32| -> Vec<(u64, u64)> {
+        s.orphan_node_states
+            .get(&nid(id))
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|l| (l.row.tx.get(), l.segment.get()))
+            .collect()
+    };
+    assert_eq!(states(&got, 9), [(1, 19), (2, 20), (5, 21)]);
+    assert_eq!(states(&got, 8), [(2, 20)], "a pruned orphan row is gone");
+    let n1 = SnapshotView::node(&got, nid(1)).unwrap();
+    assert_eq!(n1.segment, seg(19));
+    assert!(n1.aliases.is_empty() && n1.row.attrs.is_empty());
+    assert_eq!(SnapshotView::resolve_uri(&got, "/law/a"), None);
+    assert_eq!(SnapshotView::resolve_uri(&got, "/law/a-alias"), None);
+    assert!(SnapshotView::mention(&got, mid(200))
+        .unwrap()
+        .content
+        .is_some());
+    assert!(SnapshotView::mention(&got, mid(201))
+        .unwrap()
+        .content
+        .is_none());
+    assert_eq!(
+        SnapshotView::version(&got, vid(11)).unwrap().states.len(),
+        1
+    );
+    assert_eq!(got, Snapshot::<M>::from_segments(as_of, post_segs));
+}
+
+#[test]
+fn remapping_a_rehome_with_late_erasures_equals_a_fresh_load() {
+    check_rehome::<Layered>();
+    check_rehome::<Compact>();
 }
 
 fn prefix_scan<M: MapFamily>(s: &Snapshot<M>, prefix: &str) -> Vec<(String, u32)> {

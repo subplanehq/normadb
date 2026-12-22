@@ -197,7 +197,7 @@ pub(crate) async fn evaluate<M: MapFamily>(
 pub struct OverlayBase {
     head: Manifest,
     sha: Sha256,
-    pack: DomainPack,
+    pack: Arc<DomainPack>,
     snap: Arc<CompactSnapshot>,
     adj: Arc<Adjacency>,
     attrs: Arc<AttrIndex>,
@@ -311,7 +311,7 @@ impl OverlayBase {
         Ok(Some(Self {
             head: head_manifest.clone(),
             sha: head_sha256,
-            pack: self.pack.clone(),
+            pack: Arc::clone(&self.pack),
             snap: Arc::new(snap),
             adj: Arc::new(adj),
             attrs: Arc::new(attrs),

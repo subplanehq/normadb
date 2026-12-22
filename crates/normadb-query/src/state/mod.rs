@@ -21,8 +21,8 @@ mod tests;
 #[cfg(test)]
 mod paged_tests;
 
+pub use commit::LoadedCommit;
 pub(crate) use commit::NodeAttrs;
-pub use commit::{LoadedCommit, PriorPack};
 pub use load::{FetchLimit, QUERY_RANGE_FETCH_CONCURRENCY};
 pub use mentions::{MentionGate, MentionIndex};
 pub use reads::SpanRead;

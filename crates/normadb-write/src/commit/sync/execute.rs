@@ -249,7 +249,7 @@ impl SyncOutcome {
 struct Head {
     manifest: Arc<Manifest>,
     sha: Sha256,
-    pack: DomainPack,
+    pack: Arc<DomainPack>,
     snap: Arc<CompactSnapshot>,
 }
 

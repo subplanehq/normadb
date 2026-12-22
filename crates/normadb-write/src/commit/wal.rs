@@ -15,8 +15,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::build::{
-    build_all_sidecars_with, sort_segment_data, wal_entry_metadata, BuiltSidecars, ContextSource,
-    KeyVersion, PackAnalyzers, SegmentData, SidecarBuildContext,
+    build_all_sidecars, sort_segment_data, wal_entry_metadata, BuiltSidecars, ContextSource,
+    KeyVersion, SegmentData, SidecarBuildContext,
 };
 use normadb_canonical::{EdgeRow, EdgeStateRow, MentionStateRow, NodeRow, VersionStateRow};
 use normadb_pack::DomainPack;
@@ -194,13 +194,13 @@ pub(crate) struct WalEntryBuild {
 /// `corrupt` when a row references a node or edge `ctx` does not hold, or a
 /// version has no state row; build errors otherwise.
 pub(crate) fn build_wal_entry(
-    analyzers: &PackAnalyzers,
+    pack: &DomainPack,
     mut data: SegmentData,
     ctx: &WalBuildContext,
 ) -> Result<WalEntryBuild> {
     let context = SidecarBuildContext::derive(&data, ctx)?;
     sort_segment_data(&mut data, &context.valid_from_map())?;
-    let (zone, lexical_stats) = wal_entry_metadata(analyzers, &data, &context)?;
+    let (zone, lexical_stats) = wal_entry_metadata(pack, &data, &context)?;
     Ok(WalEntryBuild {
         data,
         zone,
@@ -216,7 +216,6 @@ pub(crate) fn build_wal_entry(
 /// version has no state row; build errors otherwise.
 pub fn build_wal_segment(
     pack: &DomainPack,
-    analyzers: &PackAnalyzers,
     layout_epoch: LayoutEpoch,
     wal_id: SegmentId,
     mut data: SegmentData,
@@ -224,7 +223,7 @@ pub fn build_wal_segment(
 ) -> Result<WalSegment> {
     let context = SidecarBuildContext::derive(&data, ctx)?;
     sort_segment_data(&mut data, &context.valid_from_map())?;
-    let sidecars = build_all_sidecars_with(&data, &context, pack, analyzers, layout_epoch, wal_id)?;
+    let sidecars = build_all_sidecars(&data, &context, pack, layout_epoch, wal_id)?;
     Ok(WalSegment {
         data,
         sidecars,
@@ -240,10 +239,9 @@ mod tests {
     };
     use normadb_types::{BatchId, Identity, Permission};
 
-    fn sample_plan() -> (DomainPack, PackAnalyzers, SegmentData, WalBuildContext) {
+    fn sample_plan() -> (DomainPack, SegmentData, WalBuildContext) {
         let pack = DomainPack::parse(include_str!("../../tests/common/kt.pack.toml"))
             .expect("test pack parses");
-        let analyzers = PackAnalyzers::compile(&pack).expect("test pack analyzers compile");
         let batch: StagedBatch = serde_json::from_value(serde_json::json!({
             "meta": {"batch_id": BatchId::generate(), "producer": "test-extractor"},
             "nodes": [{"uri": "/s/1", "kind": "section", "scope": "x", "attrs": {}}],
@@ -277,18 +275,17 @@ mod tests {
         let tx = Tx::try_new(2).expect("tx");
         let plan = plan_batch(&batch, &pack, &snap, tx, reservation, &identity).expect("plan");
         let ctx = WalBuildContext::from_source(&plan.data, &snap);
-        (pack, analyzers, plan.data, ctx)
+        (pack, plan.data, ctx)
     }
 
     #[test]
     fn wal_entry_build_skips_sidecar_jobs_and_matches_full_build() {
-        let (pack, analyzers, data, ctx) = sample_plan();
+        let (pack, data, ctx) = sample_plan();
         let before = sidecar_jobs_run();
-        let entry = build_wal_entry(&analyzers, data.clone(), &ctx).expect("entry build");
+        let entry = build_wal_entry(&pack, data.clone(), &ctx).expect("entry build");
         assert_eq!(sidecar_jobs_run(), before, "entry build encoded sidecars");
         let full = build_wal_segment(
             &pack,
-            &analyzers,
             LayoutEpoch::MIN,
             SegmentId::try_new(1).expect("segment id"),
             data,
@@ -306,12 +303,11 @@ mod tests {
 
     #[test]
     fn sidecar_job_count_ignores_builds_on_other_threads() {
-        let (pack, analyzers, data, ctx) = sample_plan();
+        let (pack, data, ctx) = sample_plan();
         let before = sidecar_jobs_run();
         let other = std::thread::spawn(move || {
             build_wal_segment(
                 &pack,
-                &analyzers,
                 LayoutEpoch::MIN,
                 SegmentId::try_new(1).expect("segment id"),
                 data,

@@ -118,7 +118,10 @@ pub(super) fn reference(as_of: Option<Tx>, segs: &[(SegmentId, &SegmentData)]) -
     for (seg, d) in segs {
         for n in d.nodes.iter().filter(|n| vis(n.created_tx)) {
             uris.insert(n.uri.clone(), n.node_id);
-            let states = orphans.remove(&n.node_id).unwrap_or_default();
+            let states = match nodes.remove(&n.node_id) {
+                Some(old) => old.states,
+                None => orphans.remove(&n.node_id).unwrap_or_default(),
+            };
             nodes.insert(
                 n.node_id,
                 NodeEntry {

@@ -95,21 +95,23 @@ impl Committer {
             ..
         } = g;
         let ctx = WalBuildContext::from_source(&rows, &*pre);
-        let analyzers = Self::analyzers_for(st, &pack)?;
         let epoch = head.layout_epoch;
         let db_id = head.db_id;
         let WalEntryBuild {
             data,
             zone,
             lexical_stats,
-        } = tokio::task::spawn_blocking(move || build_wal_entry(&analyzers, rows, &ctx))
-            .await
-            .map_err(|e| {
-                NormaError::new(
-                    ErrorCode::Unavailable,
-                    format!("the WAL build task failed: {e}"),
-                )
-            })??;
+        } = tokio::task::spawn_blocking({
+            let pack = Arc::clone(&pack);
+            move || build_wal_entry(&pack, rows, &ctx)
+        })
+        .await
+        .map_err(|e| {
+            NormaError::new(
+                ErrorCode::Unavailable,
+                format!("the WAL build task failed: {e}"),
+            )
+        })??;
         let data = Arc::new(data);
         let encoded = Arc::clone(&data);
         let encode_task = tokio::task::spawn_blocking(move || {

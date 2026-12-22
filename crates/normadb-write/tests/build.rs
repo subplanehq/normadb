@@ -518,7 +518,6 @@ async fn builds_are_deterministic_across_runs_and_thread_counts() {
     assert_eq!(da, db, "logical canonical rows are identical");
 
     let pack = legal_pack();
-    let analyzers = PackAnalyzers::compile(&pack).unwrap();
     let snapshot = DatabaseSnapshot::empty(Some(tx(1)));
     let (res, _) = reserve(&a.m1);
     let run = |threads: usize| {
@@ -531,8 +530,7 @@ async fn builds_are_deterministic_across_runs_and_thread_counts() {
             let mut data = plan.data;
             let ctx = SidecarBuildContext::derive(&data, &snapshot).unwrap();
             sort_segment_data(&mut data, &ctx.valid_from_map()).unwrap();
-            build_all_sidecars_with(&data, &ctx, &pack, &analyzers, epoch(), plan.segment_id)
-                .unwrap()
+            build_all_sidecars(&data, &ctx, &pack, epoch(), plan.segment_id).unwrap()
         })
     };
     let one = run(1);

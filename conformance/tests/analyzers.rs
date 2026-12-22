@@ -15,7 +15,6 @@ use normadb_pack::analyzers::{
     UNICODE_VERSION,
 };
 use normadb_pack::DomainPack;
-use normadb_write::build::PackAnalyzers;
 use serde_json::{json, Value};
 
 const FILE: &str = "analyzers.json";
@@ -211,9 +210,8 @@ fn analyzer_vectors_match_the_published_file() {
                        "cases": cases(&a, pattern_inputs(&p.name))}),
             );
         }
-        let compiled = PackAnalyzers::compile(&pack).unwrap();
         for def in &pack.definition().analyzer {
-            let a = compiled.analyzer(&def.name).unwrap();
+            let a = pack.compiled_analyzer(&def.name).unwrap();
             analyzers.insert(
                 format!("{}.{}", pack.id(), def.name),
                 json!({"tokenizer": def.tokenizer, "atomic": def.atomic, "filters": def.filters,
@@ -266,8 +264,7 @@ fn hand_checked_expectations() {
         vec!["a,b", "c"]
     );
     let legal = DomainPack::parse(LEGAL_PACK).unwrap();
-    let a = PackAnalyzers::compile(&legal).unwrap();
-    let exact = a.analyzer("exact").unwrap();
+    let exact = legal.compiled_analyzer("exact").unwrap();
     let t = exact.analyze("See 42 U.S.C. § 1981a(b)(3) now");
     assert_eq!(
         t,
@@ -287,7 +284,7 @@ fn hand_checked_expectations() {
         t,
         vec!["42 U.S.C. § 2000e", "42", "u.s.c", "2000e", "2", "a"]
     );
-    let ar = a.analyzer("ar_stem").unwrap();
+    let ar = legal.compiled_analyzer("ar_stem").unwrap();
     let t = ar.analyze("المادة  3 من النظام");
     assert_eq!(
         t,
@@ -295,7 +292,9 @@ fn hand_checked_expectations() {
         "collapse_space keeps one space: {t:?}"
     );
     let clinical = DomainPack::parse(CLINICAL_PACK).unwrap();
-    let c = PackAnalyzers::compile(&clinical).unwrap();
-    let t = c.analyzer("exact").unwrap().analyze("Give 2.5 mg daily");
+    let t = clinical
+        .compiled_analyzer("exact")
+        .unwrap()
+        .analyze("Give 2.5 mg daily");
     assert!(t.contains(&"2.5mg".to_owned()), "remove_space: {t:?}");
 }
