@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -8,14 +8,16 @@ use parking_lot::Mutex;
 /// The decoded size [`RowCache::default`] holds at most.
 pub const ROW_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
-type RowKey = (Sha256, u64);
+type RowKey = (Sha256, TypeId, u64);
 type Row = Arc<dyn Any + Send + Sync>;
 
 /// Decoded canonical rows kept across requests and commits, keyed by the
-/// SHA-256 of their canonical file and their row position. Canonical files
-/// are immutable and content-addressed, so a key always names the same
-/// raw row: an entry can never be stale, and callers filter the rows it
-/// returns exactly as rows they read themselves.
+/// SHA-256 of their canonical file, their type and their row position.
+/// Canonical files are immutable and content-addressed, so a key always
+/// names the same raw row: an entry can never be stale, and callers filter
+/// the rows it returns exactly as rows they read themselves. The node IDs
+/// of a `nodes` file, which find a node's row, are one entry of their own
+/// type.
 ///
 /// Bounded by an estimate of the decoded bytes: inserting past the bound
 /// evicts the least recently used rows first, and a row larger than the
@@ -105,7 +107,11 @@ impl RowCache {
         let mut inner = self.inner.lock();
         positions
             .iter()
-            .map(|&p| inner.touch((file, p)).and_then(|r| r.downcast::<R>().ok()))
+            .map(|&p| {
+                inner
+                    .touch((file, TypeId::of::<R>(), p))
+                    .and_then(|r| r.downcast::<R>().ok())
+            })
             .collect()
     }
 
@@ -120,7 +126,7 @@ impl RowCache {
             if bytes > self.capacity {
                 continue;
             }
-            let key = (file, pos);
+            let key = (file, TypeId::of::<R>(), pos);
             inner.remove(&key);
             while inner.bytes.saturating_add(bytes) > self.capacity {
                 let Some((_, oldest)) = inner.order.pop_first() else {
@@ -159,6 +165,16 @@ mod tests {
         cache.insert(sha(2), [(0, Arc::new(20u32), 101)]);
         assert_eq!(cache.get::<u32>(sha(2), &[0]), vec![None]);
         assert_eq!(cache.get::<u64>(sha(1), &[0]), vec![None]);
+    }
+
+    #[test]
+    fn rows_of_two_types_at_one_position_are_two_entries() {
+        let cache = RowCache::new(100);
+        cache.insert(sha(1), [(0, Arc::new(1u8), 10)]);
+        cache.insert(sha(1), [(0, Arc::new(2u32), 20)]);
+        assert_eq!(cache.bytes(), 30);
+        assert_eq!(cache.get::<u8>(sha(1), &[0]), vec![Some(Arc::new(1))]);
+        assert_eq!(cache.get::<u32>(sha(1), &[0]), vec![Some(Arc::new(2))]);
     }
 
     #[test]

@@ -138,6 +138,12 @@ pub(crate) async fn results(
     targets: Vec<Option<NodeId>>,
     req: &LookupRequest,
 ) -> Result<Vec<Option<LookupResult>>> {
+    let survivors: Vec<NodeId> = targets
+        .iter()
+        .flatten()
+        .map(|&n| view.redirects.resolve(n))
+        .collect();
+    view.node_infos(&survivors).await?;
     let mut prepared = Vec::with_capacity(targets.len());
     for target in targets {
         prepared.push(match target {

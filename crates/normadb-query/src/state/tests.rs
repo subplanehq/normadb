@@ -1,17 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
-use normadb_canonical::{rows_to_batch, CanonicalRow, NodeRow, ParquetFormat, ScanPredicate};
+use normadb_canonical::NodeRow;
 use normadb_pack::DomainPack;
 use normadb_sidecar::LazyGraphSidecar;
 use normadb_store::{DatabaseStore, FileRef, BLOCK_SIZE};
-use normadb_types::{Lifecycle, NodeId, SegmentId, Tx};
-use tokio::sync::OnceCell;
+use normadb_types::{Lifecycle, NodeId, Tx};
 
 use super::load::{fetch_ranges, open_sections, FetchLimit};
-use super::reads::{memory_nodes, pick_nodes, read_node_rows};
+use super::reads::{memory_nodes, NodeIds};
 use super::resolve::RedirectTable;
 
 fn n(x: u32) -> NodeId {
@@ -45,20 +43,6 @@ fn node_rows(count: u32) -> Vec<NodeRow> {
         .collect()
 }
 
-fn nodes_file(rows: &[NodeRow], rows_per_group: usize) -> Bytes {
-    use normadb_canonical::{FileWriteMeta, TableKind};
-    let meta = FileWriteMeta::segment(
-        TableKind::Nodes,
-        SegmentId::new(1).unwrap(),
-        normadb_types::DbId::parse("6f1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d").unwrap(),
-    );
-    ParquetFormat::new()
-        .with_max_row_group_rows(rows_per_group)
-        .unwrap()
-        .write_table(&meta, NodeRow::schema(), &[rows_to_batch(rows).unwrap()])
-        .unwrap()
-}
-
 fn full_scan(rows: &[NodeRow], ids: &[NodeId]) -> BTreeMap<NodeId, NodeRow> {
     rows.iter()
         .filter(|r| ids.contains(&r.node_id))
@@ -79,74 +63,6 @@ fn id_cases() -> Vec<Vec<NodeId>> {
     ]
 }
 
-#[tokio::test]
-async fn node_reads_prune_row_groups_and_match_a_full_scan() {
-    use normadb_canonical::CountingReader;
-
-    let rows = node_rows(1000);
-    let file = nodes_file(&rows, 100);
-    let file_len = u64::try_from(file.len()).unwrap();
-    let reader = CountingReader::new(file);
-    let footer = OnceCell::new();
-    for ids in id_cases() {
-        let wanted: BTreeSet<NodeId> = ids.iter().copied().collect();
-        let got = read_node_rows(&reader, &footer, &wanted).await.unwrap();
-        assert_eq!(got, full_scan(&rows, &ids), "{ids:?}");
-    }
-
-    let metadata = footer.get().unwrap();
-    assert_eq!(metadata.num_row_groups(), 10);
-    let one = ScanPredicate::new().equals("node_id", 1500u32).unwrap();
-    assert_eq!(
-        ParquetFormat::matching_row_groups(metadata, Some(&one)).unwrap(),
-        vec![4]
-    );
-
-    reader.reset();
-    let got = read_node_rows(&reader, &footer, &BTreeSet::from([n(1500)]))
-        .await
-        .unwrap();
-    assert_eq!(got.len(), 1);
-    let pruned = reader.bytes_read();
-    assert!(pruned > 0);
-    assert!(
-        pruned * 5 < file_len,
-        "a point read took {pruned} of {file_len} bytes"
-    );
-    reader.reset();
-    let all = ParquetFormat::new().scan(&reader, None, None).unwrap();
-    assert_eq!(all.iter().map(RecordBatch::num_rows).sum::<usize>(), 1000);
-    assert!(pruned < reader.bytes_read());
-
-    reader.reset();
-    let got = read_node_rows(&reader, &footer, &BTreeSet::from([n(1501)]))
-        .await
-        .unwrap();
-    assert!(got.is_empty());
-    assert_eq!(reader.reads(), 0, "a gap between row groups reads nothing");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn node_reads_through_the_verified_cache_match_a_full_scan() {
-    use normadb_store::ObjectStoreClient;
-
-    let rows = node_rows(1000);
-    let file = nodes_file(&rows, 100);
-    let store = DatabaseStore::new(ObjectStoreClient::in_memory("db").unwrap());
-    let f = store
-        .put_immutable("segments/0000000000000001/canonical/nodes.parquet", file)
-        .await
-        .unwrap();
-    let reader = store.reader(f);
-    let footer = OnceCell::new();
-    for ids in id_cases() {
-        let wanted: BTreeSet<NodeId> = ids.iter().copied().collect();
-        let got = read_node_rows(&reader, &footer, &wanted).await.unwrap();
-        assert_eq!(got, full_scan(&rows, &ids), "{ids:?}");
-    }
-    assert!(footer.initialized());
-}
-
 #[test]
 fn in_memory_node_reads_match_a_full_scan() {
     let rows = node_rows(1000);
@@ -161,15 +77,12 @@ fn in_memory_node_reads_match_a_full_scan() {
 }
 
 #[test]
-fn picked_nodes_keep_the_first_row_of_each_wanted_id() {
-    let mut rows = node_rows(4);
-    let mut dup = rows[1].clone();
-    dup.uri = "norma://tn/law/dup".into();
-    rows.insert(2, dup);
-    let got = pick_nodes(rows.clone(), &BTreeSet::from([n(6), n(12), n(99)]));
-    assert_eq!(got.len(), 2);
-    assert_eq!(got[&n(6)], rows[1]);
-    assert_eq!(got[&n(12)], rows[4]);
+fn a_node_is_found_at_its_first_row() {
+    let sorted = NodeIds::new([3, 6, 6, 9].map(n).to_vec());
+    let unsorted = NodeIds::new([9, 6, 3, 6].map(n).to_vec());
+    let at = |ids: &NodeIds| [3, 6, 9, 1, 7, 12].map(|id| ids.position(n(id)));
+    assert_eq!(at(&sorted), [Some(0), Some(1), Some(3), None, None, None]);
+    assert_eq!(at(&unsorted), [Some(2), Some(1), Some(0), None, None, None]);
 }
 
 /// Nodes of the chain [`chain_graph`] builds; each continues to the next.

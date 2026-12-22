@@ -2,7 +2,7 @@
 //! reconstructed and overlay views) and the read endpoints
 //! (spec 06, spec 08 §5).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{is_missing_object, DatabaseStore, Head, Manifest};
 use normadb_types::jcs::{prefixed_jcs_sha256, CanonicalObject};
 use normadb_types::{
-    BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
-    StateHistoryPolicy, Tx,
+    BatchId, Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result,
+    Sha256, StateHistoryPolicy, Tx,
 };
 use normadb_write::build::{
     load_segment_data, removal_reaches, CommitRequest, DatabaseSnapshot, Layered, LoadScope,
@@ -22,7 +22,7 @@ use normadb_write::build::{
 use normadb_write::commit::{EvaluatedOverlay, OverlayBase};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::adopt::{spawn_adopter, AbortOnDrop, AdoptionStats, Commits, Origin};
 use crate::context::{
@@ -50,6 +50,9 @@ pub const PACK_FORMAT: &str = "0.1";
 const DEFAULT_NEGATIVE_PER_SEED: usize = 3;
 /// The most spans a text request reads at once.
 const TEXT_SPAN_CONCURRENCY: usize = 16;
+/// The most graph entries a traversal reads before classifying them; it
+/// never reads more than the page still needs.
+const TRAVERSE_READ_ENTRIES: usize = 1_024;
 /// The most object `HEAD`s issued at once when checking that a retained
 /// commit's files are all still present.
 const RETAINED_CHECK_CONCURRENCY: usize = 32;
@@ -61,6 +64,18 @@ pub const DEFAULT_MAX_CACHED_COMMITS: usize = 4;
 pub(crate) struct Opened {
     pub(crate) view: Arc<View>,
     pub(crate) level: ReplayLevel,
+}
+
+/// The state at commit `tx` as reconstructed from the head `head` (a
+/// manifest hash, which also names the pack and so the supersession
+/// policy). It holds what the commit held, whoever reads it: labels and
+/// later removals are applied by each view. The first read loads it and
+/// concurrent ones await that load.
+struct Reconstruction {
+    head: Sha256,
+    tx: Tx,
+    snapshot: Arc<OnceCell<Arc<DatabaseSnapshot>>>,
+    used: Instant,
 }
 
 /// Serves reads of one database.
@@ -77,6 +92,9 @@ pub struct QueryEngine {
     /// The head state the last overlay was evaluated on, shared by every
     /// overlay of that head (spec 03 §13), with when it was last used.
     overlay_base: Mutex<Option<(Arc<OverlayBase>, Instant)>>,
+    /// The last commit reconstructed from the current head, dropped with
+    /// that head.
+    reconstruction: Mutex<Option<Reconstruction>>,
     /// Serve overlays from a post-batch snapshot (`Mode::Reconstructed`)
     /// instead of the index (tests comparing both).
     reconstructed_overlays: bool,
@@ -120,6 +138,7 @@ impl QueryEngine {
             eligibility: Arc::new(EligibilityCache::new(DEFAULT_ELIGIBILITY_CACHE_BYTES)),
             today: None,
             overlay_base: Mutex::new(None),
+            reconstruction: Mutex::new(None),
             reconstructed_overlays: false,
             max_staleness: Duration::ZERO,
         }
@@ -216,6 +235,7 @@ impl QueryEngine {
         self.commits.clear();
         self.eligibility.clear();
         drop(self.overlay_base.lock().take());
+        drop(self.reconstruction.lock().take());
     }
 
     /// Drops the kept overlay base (the head state shared by overlays and
@@ -227,9 +247,15 @@ impl QueryEngine {
     }
 
     /// Drops the kept overlay base when it has not been used for
-    /// `max_idle`, releasing its memory on an idle engine. Returns whether
-    /// it was dropped.
+    /// `max_idle`, and the kept reconstruction of an older commit on the
+    /// same terms, releasing their memory on an idle engine. Returns
+    /// whether the overlay base was dropped.
     pub fn evict_idle_overlay_base(&self, max_idle: Duration) -> bool {
+        let reconstruction = self
+            .reconstruction
+            .lock()
+            .take_if(|r| r.used.elapsed() >= max_idle);
+        drop(reconstruction);
         let dropped = {
             let mut slot = self.overlay_base.lock();
             if slot
@@ -339,6 +365,45 @@ impl QueryEngine {
             snap.apply_segment_data(*id, data);
         }
         Ok(snap)
+    }
+
+    /// The state at commit `tx` reconstructed from `head`, kept from the
+    /// last read of the same commit under the same head.
+    async fn reconstructed(&self, head: &LoadedCommit, tx: Tx) -> Result<Arc<DatabaseSnapshot>> {
+        let (snapshot, replaced) = {
+            let mut slot = self.reconstruction.lock();
+            match slot.as_mut() {
+                Some(r) if r.head == head.manifest_sha256 && r.tx == tx => {
+                    r.used = Instant::now();
+                    (Arc::clone(&r.snapshot), None)
+                }
+                _ => {
+                    let snapshot = Arc::new(OnceCell::new());
+                    let replaced = slot.replace(Reconstruction {
+                        head: head.manifest_sha256,
+                        tx,
+                        snapshot: Arc::clone(&snapshot),
+                        used: Instant::now(),
+                    });
+                    drop(slot);
+                    (snapshot, replaced)
+                }
+            }
+        };
+        drop(replaced);
+        let loaded = snapshot
+            .get_or_try_init(|| async {
+                DatabaseSnapshot::load_as_of_with_policy(
+                    &self.store,
+                    &head.manifest,
+                    tx,
+                    SupersessionPolicy::from_pack(&head.pack),
+                )
+                .await
+                .map(Arc::new)
+            })
+            .await?;
+        Ok(Arc::clone(loaded))
     }
 
     async fn load(&self, manifest: Arc<Manifest>, sha: Sha256) -> Result<Arc<LoadedCommit>> {
@@ -470,6 +535,8 @@ impl QueryEngine {
     ) -> Result<Opened> {
         require(identity, Permission::Read)?;
         let (head, head_sha) = self.head(params).await?;
+        let stale = self.reconstruction.lock().take_if(|r| r.head != head_sha);
+        drop(stale);
         let tx = self.resolve_tx(params, &head).await?;
         let head_commit = self.load(Arc::clone(&head), head_sha).await?;
         let none = Arc::new(Removals::default());
@@ -480,16 +547,10 @@ impl QueryEngine {
         } else if self.history_covers(&head, tx).await? {
             let commit = head_commit;
             let removed = Arc::clone(commit.removals().await?);
-            let snap = DatabaseSnapshot::load_as_of_with_policy(
-                &self.store,
-                &head,
-                tx,
-                SupersessionPolicy::from_pack(&commit.pack),
-            )
-            .await?;
+            let snap = self.reconstructed(&commit, tx).await?;
             (
                 commit,
-                Mode::Reconstructed(Arc::new(snap)),
+                Mode::Reconstructed(snap),
                 ReplayLevel::Reconstructed,
                 removed,
             )
@@ -919,15 +980,28 @@ impl QueryEngine {
             )
             .await?;
         let want = usize::try_from(limit).unwrap_or(usize::MAX);
-        let mut entries = Vec::with_capacity(want.min(1_024));
-        let mut rows = Vec::with_capacity(want.min(1_024));
+        let mut listed = Vec::with_capacity(want.min(1_024));
         let mut next_cursor = None;
         let mut passed = 0u64;
-        while let Some((eid, e)) = cursor.next_entry(view).await? {
-            let raw = view.raw_entry(eid, &e);
-            if let Some(nb) = raw.neighbour {
-                view.node_info(view.redirects.resolve(nb)).await?;
+        let mut read = VecDeque::new();
+        loop {
+            if read.is_empty() {
+                let left = usize::try_from(skip - passed.min(skip)).unwrap_or(usize::MAX);
+                let need = left.saturating_add(want + 1 - listed.len());
+                let mut far = Vec::new();
+                while read.len() < need.min(TRAVERSE_READ_ENTRIES) {
+                    let Some((eid, e)) = cursor.next_entry(view).await? else {
+                        break;
+                    };
+                    far.extend(e.neighbour_id().map(|n| view.redirects.resolve(n)));
+                    read.push_back((eid, e));
+                }
+                view.node_infos(&far).await?;
             }
+            let Some((eid, e)) = read.pop_front() else {
+                break;
+            };
+            let raw = view.raw_entry(eid, &e);
             let EntryClass::Traversable(far) = view.classify(survivor, &raw) else {
                 continue;
             };
@@ -935,20 +1009,25 @@ impl QueryEngine {
                 passed += 1;
                 continue;
             }
-            if entries.len() >= want {
+            if listed.len() >= want {
                 next_cursor = Some(encode_cursor(&key, passed)?);
                 break;
             }
             passed += 1;
+            let state = view.edge_state_out(&EdgeHead::of_entry(eid, &e, survivor, req.direction));
+            listed.push((raw, far, state));
+        }
+        let ids: Vec<EdgeId> = listed.iter().map(|(raw, ..)| raw.edge_id).collect();
+        let rows = view.edge_rows(&ids).await?;
+        let mut entries = Vec::with_capacity(listed.len());
+        for ((raw, far, state), e) in listed.into_iter().zip(&rows) {
             let kind = view
                 .pack()
                 .edge_kind_by_id(raw.kind)
                 .map(|k| k.name.clone())
                 .unwrap_or_default();
-            let state = view.edge_state_out(&EdgeHead::of_entry(eid, &e, survivor, req.direction));
-            let e = view.edge_row(eid).await?;
             entries.push(TraverseEntry {
-                edge_id: eid,
+                edge_id: raw.edge_id,
                 kind,
                 severity: raw.severity,
                 far: view.node_out(far).await?,
@@ -961,7 +1040,6 @@ impl QueryEngine {
                 source: req.include_source.then(|| e.source.clone()),
                 details: EdgeDetails::default(),
             });
-            rows.push(e);
         }
         let mut details = view.edge_details_batch(&rows, &req.projection).await?;
         for entry in &mut entries {

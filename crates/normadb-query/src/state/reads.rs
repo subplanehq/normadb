@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use arrow::array::AsArray;
+use arrow::datatypes::UInt32Type;
+use arrow::record_batch::RecordBatch;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
     batch_to_rows, batches_to_rows, extract_span_from_blocks, CanonicalRow, ErasureRow, NodeRow,
@@ -17,11 +20,8 @@ use tokio::sync::OnceCell;
 use super::commit::{LoadedCommit, NodeAliases, NodeAttrs};
 use super::load::{scan_table, FetchLimit, SegmentRow, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY};
 use super::removals::Removals;
-use super::segment::{CachedNodeGroup, EdgeHead, LoadedSegment, NodeTable, StoredNodeTable};
+use super::segment::{EdgeHead, LoadedSegment};
 use crate::util::off_worker;
-
-#[cfg(test)]
-use normadb_canonical::ByteRangeReader;
 
 /// A span of a version's text to read: the version at `vord` in segment
 /// `seg`, whose text is `text_len` bytes long, from `byte_start` for
@@ -71,124 +71,47 @@ async fn load_footer(
     Ok(metadata.clone())
 }
 
-fn pick_nodes_from_group(
-    group: &CachedNodeGroup,
-    wanted: &BTreeSet<NodeId>,
-    out: &mut BTreeMap<NodeId, NodeRow>,
-) {
-    if group.sorted {
-        for &id in wanted {
-            if out.contains_key(&id) {
-                continue;
-            }
-            let pos = group.rows.partition_point(|r| r.node_id < id);
-            if let Some(row) = group.rows.get(pos).filter(|r| r.node_id == id) {
-                out.insert(id, row.clone());
-            }
-        }
-    } else {
-        for row in group.rows.iter() {
-            if wanted.contains(&row.node_id) {
-                out.entry(row.node_id).or_insert_with(|| row.clone());
-            }
-        }
-    }
+/// The node of every row of a `nodes` file, by row position.
+pub(super) struct NodeIds {
+    ids: Vec<NodeId>,
+    sorted: bool,
 }
 
-async fn read_node_rows_cached(
-    format: &str,
-    store: &DatabaseStore,
-    file: &FileRef,
-    table: &Arc<StoredNodeTable>,
-    footer: &OnceCell<ParquetFileMetadata>,
-    wanted: &BTreeSet<NodeId>,
-) -> Result<BTreeMap<NodeId, NodeRow>> {
-    let (Some(lo), Some(hi)) = (wanted.first(), wanted.last()) else {
-        return Ok(BTreeMap::new());
-    };
-    let predicate = ScanPredicate::new().range("node_id", Some(lo.get()), Some(hi.get()))?;
-    let fmt = ParquetFormat::for_manifest(format)?;
+impl NodeIds {
+    pub(super) fn new(ids: Vec<NodeId>) -> Self {
+        let sorted = ids.is_sorted();
+        Self { ids, sorted }
+    }
 
-    if let Some(metadata) = footer.get() {
-        let groups = ParquetFormat::matching_row_groups(metadata, Some(&predicate))?;
-        if groups.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let mut cached = Vec::with_capacity(groups.len());
-        let mut all_hit = true;
-        for &rg in &groups {
-            if let Some(group) = table.get_group(rg) {
-                cached.push(group);
-            } else {
-                all_hit = false;
-                break;
+    fn from_batches(batches: &[RecordBatch]) -> Result<Self> {
+        let invalid = || NormaError::corrupt("nodes: node_id is not a column of node IDs");
+        let mut ids = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+        for batch in batches {
+            let column = batch
+                .column_by_name("node_id")
+                .and_then(|c| c.as_primitive_opt::<UInt32Type>())
+                .ok_or_else(invalid)?;
+            for id in column {
+                ids.push(id.and_then(NodeId::new).ok_or_else(invalid)?);
             }
         }
-        if all_hit {
-            let mut out = BTreeMap::new();
-            for group in &cached {
-                pick_nodes_from_group(group, wanted, &mut out);
-            }
-            return Ok(out);
-        }
+        Ok(Self::new(ids))
     }
 
-    let reader = canonical_reader(store, file).await?;
-    let metadata = load_footer(footer, &reader).await?;
-    let groups = ParquetFormat::matching_row_groups(&metadata, Some(&predicate))?;
-    if groups.is_empty() {
-        return Ok(BTreeMap::new());
+    /// The position of the first row of `id`.
+    pub(super) fn position(&self, id: NodeId) -> Option<u64> {
+        let at = if self.sorted {
+            let at = self.ids.partition_point(|&n| n < id);
+            (self.ids.get(at) == Some(&id)).then_some(at)
+        } else {
+            self.ids.iter().position(|&n| n == id)
+        };
+        at.and_then(|at| u64::try_from(at).ok())
     }
-    let table = Arc::clone(table);
-    let wanted = wanted.clone();
-    off_worker("node row read", move || {
-        let mut out = BTreeMap::new();
-        for rg in groups {
-            let group = match table.get_group(rg) {
-                Some(g) => g,
-                None => {
-                    let batches = fmt.scan_row_group(&reader, &metadata, rg, None)?;
-                    let rows: Vec<NodeRow> = batches_to_rows(&batches)?;
-                    table.insert_group(rg, rows)
-                }
-            };
-            pick_nodes_from_group(&group, &wanted, &mut out);
-        }
-        Ok(out)
-    })
-    .await
-}
 
-#[cfg(test)]
-pub(super) async fn read_node_rows(
-    reader: &dyn ByteRangeReader,
-    footer: &OnceCell<ParquetFileMetadata>,
-    wanted: &BTreeSet<NodeId>,
-) -> Result<BTreeMap<NodeId, NodeRow>> {
-    let (Some(lo), Some(hi)) = (wanted.first(), wanted.last()) else {
-        return Ok(BTreeMap::new());
-    };
-    let predicate = ScanPredicate::new().range("node_id", Some(lo.get()), Some(hi.get()))?;
-    let metadata = footer
-        .get_or_try_init(|| async { ParquetFormat::load_metadata(reader) })
-        .await?;
-    let batches =
-        ParquetFormat::new().scan_with_metadata(reader, metadata, None, Some(&predicate))?;
-    Ok(pick_nodes(batches_to_rows(&batches)?, wanted))
-}
-
-#[cfg(test)]
-pub(super) fn pick_nodes(
-    rows: Vec<NodeRow>,
-    wanted: &BTreeSet<NodeId>,
-) -> BTreeMap<NodeId, NodeRow> {
-    let mut out = BTreeMap::new();
-    for r in rows {
-        if wanted.contains(&r.node_id) {
-            out.entry(r.node_id).or_insert(r);
-        }
+    fn bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() + std::mem::size_of_val(self.ids.as_slice())) as u64
     }
-    out
 }
 
 pub(super) fn memory_nodes(
@@ -551,10 +474,11 @@ impl LoadedCommit {
     /// The `nodes` rows of `ids` in segment `seg`, by node; duplicate IDs
     /// are read once and IDs the segment does not hold are absent.
     ///
-    /// A stored table is never loaded whole: its footer is parsed once per
-    /// segment, and each call reads through the verified cache only the row
-    /// groups and pages whose `node_id` statistics may hold an ID between
-    /// the least and the greatest of `ids`.
+    /// A stored table is never loaded whole: the rows are found in its
+    /// `node_id` column, kept in the commit's [`RowCache`], and read as
+    /// any point read of rows is: only the pages that hold them.
+    ///
+    /// [`RowCache`]: crate::state::RowCache
     ///
     /// # Errors
     ///
@@ -570,15 +494,47 @@ impl LoadedCommit {
         if wanted.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let table = match &segment.nodes {
-            NodeTable::Memory(rows) => return Ok(memory_nodes(rows, &wanted)),
-            NodeTable::Stored(table) => table,
-        };
-        let Some((file, format)) = segment.canonical_file("nodes") else {
+        if let Some(rows) = &segment.memory_nodes {
+            return Ok(memory_nodes(rows, &wanted));
+        }
+        let Some((file, format)) = segment.canonical_file(NodeRow::TABLE) else {
             return Ok(BTreeMap::new());
         };
-        let footer = segment.heavy.footer("nodes");
-        read_node_rows_cached(&format, &self.store, &file, table, &footer, &wanted).await
+        let table = self.node_ids(segment, &file, &format).await?;
+        let (found, positions): (Vec<NodeId>, Vec<u64>) = wanted
+            .into_iter()
+            .filter_map(|id| table.position(id).map(|p| (id, p)))
+            .unzip();
+        let rows: Vec<Arc<NodeRow>> = self.take_rows(seg, &positions).await?;
+        Ok(found
+            .into_iter()
+            .zip(rows.into_iter().map(Arc::unwrap_or_clone))
+            .collect())
+    }
+
+    /// The node IDs of the stored `nodes` table `file` of `segment`.
+    async fn node_ids(
+        &self,
+        segment: &LoadedSegment,
+        file: &FileRef,
+        format: &str,
+    ) -> Result<Arc<NodeIds>> {
+        if let Some(ids) = self.row_cache.get(file.sha256, &[0]).pop().flatten() {
+            return Ok(ids);
+        }
+        let format = ParquetFormat::for_manifest(format)?;
+        let reader = canonical_reader(&self.store, file).await?;
+        let metadata = load_footer(&segment.heavy.footer(NodeRow::TABLE), &reader).await?;
+        let ids = off_worker("node ID read", move || {
+            let projection = metadata.columns(&["node_id"]);
+            let batches = format.scan_with_metadata(&reader, &metadata, Some(&projection), None)?;
+            Ok(Arc::new(NodeIds::from_batches(&batches)?))
+        })
+        .await?;
+        let bytes = ids.bytes();
+        self.row_cache
+            .insert(file.sha256, [(0, Arc::clone(&ids), bytes)]);
+        Ok(ids)
     }
 
     /// The exact texts of `spans`, in order, read with one `take` of text
