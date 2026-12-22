@@ -146,8 +146,9 @@ impl ObjectStoreClient {
         uploaded.map(drop)
     }
 
-    /// Uploads every part of `source` in order, reading each only when a slot
-    /// of the window is free for it.
+    /// Uploads every part of `source`, reading each only when a slot of the
+    /// window is free for it. Parts are sent in order, which the in-memory
+    /// store requires.
     async fn put_parts(
         &self,
         mp: &dyn MultipartStore,
