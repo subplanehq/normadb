@@ -7,7 +7,10 @@ only physical erasure removes content that is already logically erased.
 ## Entry points
 
 - `compaction`: the compaction policy and procedure, including the rehome
-  of vectors added to passages of other segments.
+  of vectors added to passages of other segments. A compaction needs no
+  empty write-ahead log, and writes, flushes and erasures may commit while
+  it builds; content erased meanwhile stays hidden and the next erasure
+  pass removes it. Compactions of one database run one at a time.
 - `gc`: `gc_plan` and `gc_sweep`, two-phase collection with a grace period;
   `gc_run`, one pass by the store's clock, as a GC node runs it.
 - `leases`, `pins`: `LeaseManager`, `store_now`, `create_pin`,

@@ -108,6 +108,7 @@ impl Committer {
                             analyzers: None,
                         }),
                         flush: tokio::sync::Mutex::new(()),
+                        compaction: tokio::sync::Mutex::new(()),
                         flush_hook: parking_lot::RwLock::new(None),
                     });
                 }
@@ -145,6 +146,14 @@ impl Committer {
     /// plan verification through its build and commit.
     pub async fn lock_flush(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.flush.lock().await
+    }
+
+    /// Serialises compactions of this database: a compaction holds the
+    /// guard from reading its base through its commit, or until the files
+    /// of a refused output are deleted. Whoever holds it knows that no
+    /// other build still writes content read before.
+    pub async fn lock_compaction(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.compaction.lock().await
     }
 
     /// The newest commit at or below `head` that is not data-neutral

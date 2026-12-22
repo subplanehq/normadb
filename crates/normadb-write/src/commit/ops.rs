@@ -848,7 +848,10 @@ impl Committer {
     /// State patches are computed for the added segments; there is no
     /// change log because no fact changes. `stats` is applied to the
     /// `lexical_stats` of the head the commit lands on, so the totals of a
-    /// commit made during the build are kept.
+    /// commit made during the build are kept. The write-ahead log stays as
+    /// it is: the patches of the added segments hold every change its
+    /// entries make to their rows, and a delta patch naming a removed
+    /// segment no longer applies.
     ///
     /// # Errors
     ///
@@ -867,12 +870,6 @@ impl Committer {
     ) -> Result<(Manifest, Sha256)> {
         let mut st = self.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
-        if !head.wal.is_empty() {
-            return Err(crate::commit::wal_commit::wal_flush_required(format!(
-                "the write-ahead log holds {} entries; flush it before compacting segments",
-                head.wal.len()
-            )));
-        }
         let store = &**self.store();
         let base_tx = base.tx;
         if base_tx > head.tx {

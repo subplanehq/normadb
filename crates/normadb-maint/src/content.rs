@@ -131,6 +131,18 @@ pub(crate) async fn load_segment_map(
         .map_err(|(_, e)| e)
 }
 
+/// As [`load_live_ordered`], by ID; a failure returns the error alone.
+pub(crate) async fn load_live_map(
+    store: &DatabaseStore,
+    head: &Manifest,
+    scope: LoadScope,
+) -> Result<BTreeMap<SegmentId, SegmentData>> {
+    load_live_ordered(store, head, scope)
+        .await
+        .map(|v| v.into_iter().collect())
+        .map_err(|(_, e)| e)
+}
+
 /// A snapshot of in-memory segments (in manifest order) under the
 /// supersession policy of `pack`, so resolution sets and shadow records
 /// follow the pack's `supersession` flags (spec 01 §5.6). Every snapshot

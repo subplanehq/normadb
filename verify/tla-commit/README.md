@@ -173,9 +173,13 @@ erase batch `<<"e", b>>` writes an erasure record for `b`. A WAL file holds
   head's), so this hides no landing.
 - Response loss is modelled for the WAL `put` and the epoch commit. A lost
   response on reserve and flush commits counts as a plain lost race.
-- Compaction is not modelled: `commit_compaction` refuses to run while the
-  WAL holds entries (`commit/ops.rs:856`). Otherwise it uses the same "inputs
-  still live" swap as the flush check.
+- Compaction is not modelled. `commit_compaction` (`commit/ops.rs`) commits
+  beside WAL entries and leaves the log as the reloaded head has it. It uses
+  the same "inputs still live" swap as the flush check, on segments only, so
+  it races with WAL commits and flushes for the next tx but never removes
+  their entries. What is specific to it (state patches that cover the log's
+  changes, and an erasure that commits during a build) is tested in
+  `normadb-maint/tests/compaction.rs`, not model-checked.
 - GC, leases, pins and physical deletion are out of scope (another agent
   covers them). Files are never deleted, so `NoDanglingRefs` checks only
   that every file is written before any manifest names it.
@@ -294,6 +298,8 @@ and commits E again at tx 4. This is the bug 9fe5422 fixed.
   rebuild (covered by the test
   `an_erasure_committed_while_a_flush_builds_never_reaches_its_segment` in
   `normadb-maint/tests/wal_flush.rs`).
+- Compaction beside WAL commits and flushes (see
+  [Abstractions and omissions](#abstractions-and-omissions)).
 - The bulk segment-path commit (`stage_build_and_commit`) and its
   `wal_flush_required` interaction, rollback, settings and pack commits.
 - Object-store semantics beyond create-if-absent: listing consistency, and

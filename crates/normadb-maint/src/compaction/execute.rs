@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use normadb_pack::DomainPack;
 use normadb_sidecar::TempLocation;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry, SegmentRowCounts};
-use normadb_types::{ErrorCode, MentionId, NormaError, Result, SegmentId, Sha256, TimestampUs, Tx};
+use normadb_types::{ErrorCode, MentionId, NormaError, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::segment::{
     build_all_sidecars_streamed, check_segment_passages, lexical_stats_only, load_segment_data,
     sort_segment_data, write_segment_to_store_streamed, EmptyContext, LoadScope, SegmentData,
@@ -14,9 +14,10 @@ use normadb_write::commit::{Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
 use crate::content::{
-    add_stats, load_segment_map, merge_into, snapshot_of, strip_removed_content, Removal,
-    RemovedContent,
+    add_stats, load_live_map, load_segment_map, merge_into, snapshot_of, strip_removed_content,
+    Removal, RemovedContent,
 };
+use crate::wal_flush::discard_output;
 
 use super::fold::{further_homes, rehome_vectors, row_txs, Protected};
 use super::plan::{effective_max_segment_passages, is_merge, CompactionPlan, CompactionReason};
@@ -50,21 +51,6 @@ pub struct CompactionOutcome {
     pub extra_outputs: Vec<SegmentId>,
 }
 
-/// Flushes the whole write-ahead log: compaction reads segments only.
-async fn flush_wal(committer: &Committer) -> Result<()> {
-    loop {
-        let (head, _) = committer.store().read_head(None).await?;
-        let Some(flush_plan) = crate::wal_flush::select_wal_flush_plan(
-            &head,
-            crate::wal_flush::WalFlushTrigger::Force,
-            TimestampUs::now(),
-        ) else {
-            return Ok(());
-        };
-        Box::pin(crate::wal_flush::execute_wal_flush(committer, &flush_plan)).await?;
-    }
-}
-
 fn check_inputs_live(base: &Manifest, inputs: &BTreeSet<SegmentId>) -> Result<()> {
     match inputs.iter().find(|id| base.segment(**id).is_none()) {
         Some(id) => Err(NormaError::new(
@@ -73,6 +59,79 @@ fn check_inputs_live(base: &Manifest, inputs: &BTreeSet<SegmentId>) -> Result<()
         )),
         None => Ok(()),
     }
+}
+
+/// The output's `tx_max` (`T` of the module documentation) for a build at
+/// `base`, given the commits every live entry carries rows of and the
+/// `tx_max` of every segment. Segments whose rows take every candidate
+/// commit join `inputs`; a write-ahead log entry never does, so its commit
+/// is never `T`.
+pub(super) fn choose_tx_max(
+    base: Tx,
+    txs_of: &BTreeMap<SegmentId, BTreeSet<Tx>>,
+    ends: &BTreeMap<SegmentId, Tx>,
+    inputs: &mut BTreeSet<SegmentId>,
+) -> Result<Tx> {
+    loop {
+        let max_in = inputs
+            .iter()
+            .filter_map(|id| ends.get(id))
+            .max()
+            .copied()
+            .unwrap_or(base);
+        let latest_free_of = |blocks: &dyn Fn(&SegmentId) -> bool| {
+            let taken: BTreeSet<Tx> = txs_of
+                .iter()
+                .filter(|(id, _)| blocks(id))
+                .flat_map(|(_, txs)| txs.range(max_in..=base).copied())
+                .collect();
+            (max_in.get()..=base.get())
+                .rev()
+                .filter_map(Tx::new)
+                .find(|t| !taken.contains(t))
+        };
+        if let Some(t) = latest_free_of(&|id| !inputs.contains(id)) {
+            return Ok(t);
+        }
+        let top = latest_free_of(&|id| !ends.contains_key(id));
+        let joining: Vec<SegmentId> = txs_of
+            .iter()
+            .filter(|(id, txs)| !inputs.contains(id) && top.is_some_and(|t| txs.contains(&t)))
+            .map(|(id, _)| *id)
+            .collect();
+        if joining.is_empty() {
+            return Err(NormaError::corrupt(format!(
+                "cannot choose a tx_max for compaction at base {base}"
+            )));
+        }
+        inputs.extend(joining);
+    }
+}
+
+/// Commits `added` in place of `removed`. The files of outputs the
+/// committer refuses are deleted: content erased during their build must
+/// not wait for GC.
+async fn commit_outputs(
+    committer: &Committer,
+    base: &Manifest,
+    removed: &[SegmentId],
+    added: Vec<SegmentEntry>,
+    stats: &LexicalStatsDelta,
+) -> Result<(Manifest, Sha256)> {
+    let written: Vec<String> = added
+        .iter()
+        .flat_map(|s| s.files().map(|f| f.path))
+        .collect();
+    let committed = committer
+        .commit_compaction(base, removed, added, stats)
+        .await;
+    if committed
+        .as_ref()
+        .is_err_and(|e| e.code() == ErrorCode::Conflict)
+    {
+        discard_output(committer.store(), &written).await;
+    }
+    committed
 }
 
 /// The ID, level and commit range of one output segment.
@@ -141,7 +200,8 @@ async fn write_output(
 ///
 /// 1. Reserves the output's segment ID, then pins the current head as the
 ///    base commit `B` and reads the inputs' canonical tables (all of them)
-///    and the metadata of every other live segment.
+///    and the metadata of every other live segment and write-ahead log
+///    entry.
 /// 2. Builds one output segment: removes erased and purged content, prunes
 ///    state history, sorts rows (spec 02 §4.1) and builds every sidecar from
 ///    scratch (see the module documentation).
@@ -152,16 +212,18 @@ async fn write_output(
 ///
 /// A plan whose inputs are no longer live is `conflict`, and so is a pack or
 /// layout change committed during the build: the output's sidecars were built
-/// under the old one.
+/// under the old one. Other commits during the build do not refuse it (see
+/// the module documentation).
 ///
 /// # Errors
 ///
 /// `invalid_request` for a plan without inputs or for a fanout or forced
 /// merge whose output would exceed [`DEFAULT_MAX_SEGMENT_PASSAGES`];
-/// `conflict` when an input is no longer live (or the commit loses a race);
-/// `corrupt` when no output
-/// `tx_max` can be chosen; any store, build or commit error otherwise. A
-/// failed run leaves the head untouched (orphan files are collected by GC).
+/// `conflict` when an input is no longer live, the pack or layout changed or
+/// the commit loses a race (the output's files are deleted); `corrupt` when
+/// no output `tx_max` can be chosen; any store, build or commit error
+/// otherwise. A failed run leaves the head untouched (orphan files are
+/// collected by GC).
 pub async fn execute_compaction(
     committer: &Committer,
     plan: &CompactionPlan,
@@ -170,7 +232,7 @@ pub async fn execute_compaction(
     if plan.inputs.is_empty() {
         return Err(NormaError::invalid_request("compaction plan has no input"));
     }
-    flush_wal(committer).await?;
+    let _compaction = committer.lock_compaction().await;
     if plan.reason == CompactionReason::Rehome {
         return Box::pin(execute_rehome(committer, plan)).await;
     }
@@ -187,41 +249,12 @@ pub async fn execute_compaction(
     let mut inputs: BTreeSet<SegmentId> = plan.inputs.iter().copied().collect();
     check_inputs_live(&base, &inputs)?;
     let pack = store.read_pack(&base.pack).await?;
-    let meta = load_segment_map(store, &base.segments, LoadScope::Metadata).await?;
+    let meta = load_live_map(store, &base, LoadScope::Metadata).await?;
     let txs_of: BTreeMap<SegmentId, BTreeSet<Tx>> =
         meta.iter().map(|(id, d)| (*id, row_txs(d))).collect();
 
-    let tx_max = loop {
-        let max_in = inputs
-            .iter()
-            .filter_map(|id| base.segment(*id))
-            .map(|s| s.tx_max)
-            .max()
-            .unwrap_or(b);
-        let used: BTreeSet<Tx> = txs_of
-            .iter()
-            .filter(|(id, _)| !inputs.contains(id))
-            .flat_map(|(_, txs)| txs.range(max_in..=b).copied())
-            .collect();
-        let found = (max_in.get()..=b.get())
-            .rev()
-            .filter_map(Tx::new)
-            .find(|t| !used.contains(t));
-        if let Some(t) = found {
-            break t;
-        }
-        let joining: Vec<SegmentId> = txs_of
-            .iter()
-            .filter(|(id, txs)| !inputs.contains(id) && txs.contains(&b))
-            .map(|(id, _)| *id)
-            .collect();
-        if joining.is_empty() {
-            return Err(NormaError::corrupt(format!(
-                "cannot choose a tx_max for compaction at base {b}"
-            )));
-        }
-        inputs.extend(joining);
-    };
+    let ends: BTreeMap<SegmentId, Tx> = base.segments.iter().map(|s| (s.id, s.tx_max)).collect();
+    let tx_max = choose_tx_max(b, &txs_of, &ends, &mut inputs)?;
 
     let snap = snapshot_of(&pack, Some(b), meta.iter().map(|(id, d)| (*id, d)));
     let mention_ids: BTreeSet<MentionId> = meta
@@ -231,12 +264,8 @@ pub async fn execute_compaction(
     let removal = Removal::from_snapshot(&snap, mention_ids);
 
     let mut protected = Protected::default();
-    for s in &base.segments {
-        if !inputs.contains(&s.id) {
-            if let Some(d) = meta.get(&s.id) {
-                protected.add(d, &snap);
-            }
-        }
+    for (_, d) in meta.iter().filter(|(id, _)| !inputs.contains(id)) {
+        protected.add(d, &snap);
     }
     let analyzers = PackAnalyzers::compile(&pack)?;
     let mut stats = LexicalStatsDelta::default();
@@ -283,9 +312,7 @@ pub async fn execute_compaction(
         added.push(entry);
     }
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
-    let (m, sha) = committer
-        .commit_compaction(&base, &removed, added, &stats)
-        .await?;
+    let (m, sha) = Box::pin(commit_outputs(committer, &base, &removed, added, &stats)).await?;
     tracing::info!(
         tx = %m.tx,
         base = %b,
@@ -326,27 +353,21 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     let mut inputs: BTreeSet<SegmentId> = plan.inputs.iter().copied().collect();
     check_inputs_live(&base, &inputs)?;
     let pack = store.read_pack(&base.pack).await?;
-    let (input_entries, other_entries): (Vec<SegmentEntry>, Vec<SegmentEntry>) = base
-        .segments
-        .iter()
-        .cloned()
-        .partition(|s| inputs.contains(&s.id));
-    let mut meta = load_segment_map(store, &other_entries, LoadScope::Metadata).await?;
-    drop(other_entries);
-    let mut data = load_segment_map(store, &input_entries, LoadScope::All).await?;
-    drop(input_entries);
-    let snap = {
-        let mut all: Vec<(SegmentId, &SegmentData)> =
-            meta.iter().chain(&data).map(|(id, d)| (*id, d)).collect();
-        all.sort_by_key(|(id, _)| *id);
-        snapshot_of(&pack, Some(b), all)
-    };
+    let mut meta = load_live_map(store, &base, LoadScope::Metadata).await?;
+    let snap = snapshot_of(&pack, Some(b), meta.iter().map(|(id, d)| (*id, d)));
     let mention_ids: BTreeSet<MentionId> = meta
         .values()
-        .chain(data.values())
         .flat_map(|d| d.mentions.iter().map(|m| m.mention_id))
         .collect();
     let removal = Removal::from_snapshot(&snap, mention_ids);
+    let input_entries: Vec<SegmentEntry> = base
+        .segments
+        .iter()
+        .filter(|s| inputs.contains(&s.id))
+        .cloned()
+        .collect();
+    let mut data = load_segment_map(store, &input_entries, LoadScope::All).await?;
+    drop(input_entries);
     let further = further_homes(
         &base,
         &snap,
@@ -355,13 +376,9 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
         effective_max_segment_passages(&base.settings),
     );
     drop(snap);
-    if !further.is_empty() {
-        for s in &further {
-            meta.remove(&s.id);
-            inputs.insert(s.id);
-        }
-        data.extend(load_segment_map(store, &further, LoadScope::All).await?);
-    }
+    inputs.extend(further.iter().map(|s| s.id));
+    data.extend(load_segment_map(store, &further, LoadScope::All).await?);
+    meta.retain(|id, _| !inputs.contains(id));
 
     let analyzers = PackAnalyzers::compile(&pack)?;
     let mut stats = LexicalStatsDelta::default();
@@ -424,9 +441,7 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     drop(meta);
     let removed: Vec<SegmentId> = inputs.iter().copied().collect();
     let outs: Vec<(SegmentId, Tx)> = added.iter().map(|s| (s.id, s.tx_max)).collect();
-    let (m, sha) = committer
-        .commit_compaction(&base, &removed, added, &stats)
-        .await?;
+    let (m, sha) = Box::pin(commit_outputs(committer, &base, &removed, added, &stats)).await?;
     tracing::info!(
         tx = %m.tx,
         base = %b,

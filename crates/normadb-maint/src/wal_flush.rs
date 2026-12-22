@@ -233,13 +233,13 @@ pub async fn run_wal_flush(
         .map(Some)
 }
 
-/// Deletes the files of a flush output that will never be committed, so
-/// content removed during its build does not wait for GC. A failed delete
-/// leaves the file to GC.
-async fn discard_output(store: &DatabaseStore, files: &[String]) {
+/// Deletes the files of a flush or compaction output that will never be
+/// committed, so content removed during its build does not wait for GC. A
+/// failed delete leaves the file to GC.
+pub(crate) async fn discard_output(store: &DatabaseStore, files: &[String]) {
     for path in files {
         if let Err(e) = store.client().delete(path).await {
-            tracing::warn!(path = %path, error = %e, "could not delete a discarded flush output");
+            tracing::warn!(path = %path, error = %e, "could not delete a discarded output");
         }
     }
 }
