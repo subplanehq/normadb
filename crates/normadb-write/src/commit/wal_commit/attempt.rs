@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use normadb_store::{layout, CommitSummary, FileRef, Manifest, SegmentEntry};
-use normadb_types::{
-    BatchId, CommitKind, ErrorCode, ErrorDetail, NormaError, Result, SegmentId, Sha256, Tx,
-};
+use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
 use serde_json::{json, Value};
 
 use crate::build::SnapshotView;
@@ -15,6 +13,7 @@ use crate::commit::committer::{
     add_stats, CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult, MainSegment,
     State, FOLD_DELTA_CAP,
 };
+use crate::commit::conflict::stale_base;
 use crate::commit::context::max_next;
 use crate::commit::group::GroupCommitOutcome;
 use crate::commit::idempotency::record_digests;
@@ -415,10 +414,13 @@ impl Committer {
                     });
                 }
                 AttemptEnd::Retry { stale: false } => {}
-                AttemptEnd::Retry { stale: true } => return Err(stale_base(head.tx)),
+                AttemptEnd::Retry { stale: true } => break,
             }
         }
-        Err(stale_base(head.tx))
+        Err(stale_base(format!(
+            "another writer committed above tx {} first",
+            head.tx
+        )))
     }
 
     /// Replaces the oldest write-ahead log entries `flushed` (a prefix of
@@ -570,17 +572,4 @@ impl Committer {
 #[inline]
 fn floor_of(wal_id: SegmentId) -> u64 {
     wal_id.get().saturating_add(1)
-}
-
-#[cold]
-#[inline(never)]
-fn stale_base(tx: Tx) -> NormaError {
-    NormaError::with_details(
-        ErrorCode::Conflict,
-        format!("another writer committed above tx {tx} first"),
-        vec![ErrorDetail::rule(
-            "stale_base",
-            "the head moved during the commit",
-        )],
-    )
 }

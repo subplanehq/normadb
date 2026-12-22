@@ -62,6 +62,22 @@ fn conflict(rule: &str, msg: String) -> NormaError {
     )
 }
 
+/// The conflict of a commit that lost its race for the head to other
+/// writers. Nothing was written and nothing is wrong with the request, so
+/// it is retryable ([`is_retryable_conflict`]).
+#[cold]
+#[inline(never)]
+pub(crate) fn stale_base(msg: impl Into<String>) -> NormaError {
+    NormaError::with_details(
+        ErrorCode::Conflict,
+        msg,
+        vec![ErrorDetail::rule(
+            "stale_base",
+            "the head moved during the commit",
+        )],
+    )
+}
+
 /// The touch set of the rows `d` of one committed segment, with `snap` (the
 /// state as of that commit) resolving version keys and edge endpoints
 /// (spec 03 §7 step 2): created URIs; the version keys of versions added,

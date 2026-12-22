@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::build::{CommitRequest, SegmentBuilder, StagedBatch};
-use normadb_types::{ErrorCode, Identity, NormaError, Result};
+use normadb_types::{Identity, Result};
 
-use crate::commit::conflict::{check_conflicts, is_retryable_conflict};
+use crate::commit::conflict::{check_conflicts, is_retryable_conflict, stale_base};
 use crate::commit::idempotency::record_digests;
 use crate::commit::locate::name_new_targets;
 use crate::commit::validate::ValidationMode;
@@ -209,8 +209,7 @@ impl Committer {
                 Err(e) => return Err(e),
             }
         }
-        Err(last
-            .unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "commit attempts exhausted")))
+        Err(last.unwrap_or_else(|| stale_base("commit attempts exhausted")))
     }
 
     async fn stage_through_wal(

@@ -9,6 +9,7 @@ use normadb_types::{
 };
 
 use crate::commit::committer::{CommitOutcome, Committer, StageOptions, MAX_BUILD_ATTEMPTS};
+use crate::commit::conflict::stale_base;
 use crate::commit::group::{GroupCommitOutcome, GroupCommitter, GroupOp, StateHash};
 use crate::commit::wal_commit::{current_state_hash, WalInput, MAX_WAL_ATTEMPTS};
 
@@ -31,7 +32,8 @@ use super::types::{
 /// another committer; `conflict` with rule `expected_head_tx` when the head
 /// is not `expected_head_tx`, and with rule
 /// [`IDEMPOTENCY_MISMATCH_RULE`](crate::commit::IDEMPOTENCY_MISMATCH_RULE) when the
-/// key was committed with another request; and the commit's own errors
+/// key was committed with another request; `conflict` with rule `stale_base`
+/// when the head moved during every attempt; and the commit's own errors
 /// (invariant or review violations, `unavailable`, store errors).
 pub async fn execute_sync_wal(
     group: &GroupCommitter,
@@ -59,7 +61,6 @@ pub async fn execute_sync_wal(
     if keyed_commit_exists(committer, req, &batch_id).await? {
         return Box::pin(replay(batch_id)).await;
     }
-    let mut last = None;
     for _ in 0..MAX_WAL_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
         committer
@@ -80,11 +81,11 @@ pub async fn execute_sync_wal(
         op.request_digest = digest;
         match Box::pin(group.submit(op)).await {
             Ok(o) => return Ok(SyncOutcome::committed(o, plan.counts)),
-            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
+            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => {}
             Err(e) => return Err(locator.locate(e)),
         }
     }
-    Err(last.unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "sync attempts exhausted")))
+    Err(stale_base("sync attempts exhausted"))
 }
 
 /// Runs a sync through the staged segment path
@@ -99,8 +100,8 @@ pub async fn execute_sync_wal(
 /// # Errors
 ///
 /// The errors of [`plan_sync_as`]; `conflict` with rule `expected_head_tx`
-/// when the head is not `expected_head_tx` (or still moves after the last
-/// attempt), and with rule
+/// when the head is not `expected_head_tx`, with rule `stale_base` when the
+/// head moved during every attempt, and with rule
 /// [`IDEMPOTENCY_MISMATCH_RULE`](crate::commit::IDEMPOTENCY_MISMATCH_RULE) when the
 /// key was committed with another request; and the errors of
 /// [`Committer::stage_build_and_commit_with`].
@@ -150,7 +151,6 @@ where
     if keyed_commit_exists(committer, req, &batch_id).await? {
         return Box::pin(replay(batch_id)).await;
     }
-    let mut last = None;
     for attempt in 0..MAX_BUILD_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
         committer
@@ -177,11 +177,11 @@ where
                 drop(snap);
                 return Ok(SyncOutcome::bulk(o, plan.counts, hashes));
             }
-            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
+            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => {}
             Err(e) => return Err(plan.locator().locate(e)),
         }
     }
-    Err(last.unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "sync attempts exhausted")))
+    Err(stale_base("sync attempts exhausted"))
 }
 
 impl SyncOutcome {
