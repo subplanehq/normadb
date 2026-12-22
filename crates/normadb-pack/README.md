@@ -7,6 +7,9 @@ document that gives a database its domain rules.
 
 - `DomainPack::parse(toml)`: parse and validate into a compiled pack;
   `DomainPack::hash()` is the canonical hash that pins a database to a pack.
+- `DomainPack::field_analyzer(field, variant_or_lang)`: the compiled analyzer
+  of a lexical field. `parse` compiles every analyzer once and the pack carries
+  them, so share a pack (`Arc`) instead of parsing or cloning it again.
 - `DomainPack::review_rules_for(entity, kind, variant, tier)`: the review
   rules governing a subject. A rule with `variants` matches only those
   variants and overrides unscoped rules for the same subject; an unscoped

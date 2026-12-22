@@ -12,7 +12,6 @@ use normadb_store::{LexicalFieldStats, SegmentZoneMap};
 use normadb_types::{Day, LayoutEpoch, NodeId, NormaError, Result, SegmentId, VersionId};
 use rayon::prelude::*;
 
-use crate::build::analyzers::PackAnalyzers;
 use crate::build::resolution::SupersessionPolicy;
 
 #[cfg(test)]
@@ -134,25 +133,7 @@ impl StreamedSidecars {
     }
 }
 
-/// Builds every sidecar of a segment (spec 04 §3–§10). See
-/// [`build_all_sidecars_with`].
-///
-/// # Errors
-///
-/// As [`build_all_sidecars_with`], and an error if the pack's analyzers do
-/// not compile.
-pub fn build_all_sidecars(
-    data: &SegmentData,
-    ctx: &SidecarBuildContext,
-    pack: &DomainPack,
-    layout_epoch: LayoutEpoch,
-    segment_id: SegmentId,
-) -> Result<BuiltSidecars> {
-    let analyzers = PackAnalyzers::compile(pack)?;
-    build_all_sidecars_with(data, ctx, pack, &analyzers, layout_epoch, segment_id)
-}
-
-/// Builds every sidecar of a segment with precompiled analyzers.
+/// Builds every sidecar of a segment (spec 04 §3–§10).
 ///
 /// `data` must be in the row order of
 /// [`sort_segment_data`](crate::build::segment::sort_segment_data). Sidecars are
@@ -165,51 +146,40 @@ pub fn build_all_sidecars(
 /// node kind or edge kind the pack does not declare, or yields a duplicate
 /// sidecar name; `corrupt` if `data` and `ctx` disagree (a version, node or
 /// passage missing from one of them); any error of a sidecar encoder.
-pub fn build_all_sidecars_with(
+pub fn build_all_sidecars(
     data: &SegmentData,
     ctx: &SidecarBuildContext,
     pack: &DomainPack,
-    analyzers: &PackAnalyzers,
     layout_epoch: LayoutEpoch,
     segment_id: SegmentId,
 ) -> Result<BuiltSidecars> {
-    build_sidecar_files(data, ctx, pack, analyzers, layout_epoch, segment_id, None)?.into_built()
+    build_sidecar_files(data, ctx, pack, layout_epoch, segment_id, None)?.into_built()
 }
 
-/// Builds every sidecar of a segment as [`build_all_sidecars_with`] does,
+/// Builds every sidecar of a segment as [`build_all_sidecars`] does,
 /// byte for byte, except that vector sidecars are built out of core
 /// ([`build_vector_streaming`](normadb_sidecar::build_vector_streaming))
 /// into temporary files under `location` instead of in memory.
 ///
 /// # Errors
 ///
-/// As [`build_all_sidecars_with`], and `unavailable` when a temporary file
+/// As [`build_all_sidecars`], and `unavailable` when a temporary file
 /// fails.
 pub fn build_all_sidecars_streamed(
     data: &SegmentData,
     ctx: &SidecarBuildContext,
     pack: &DomainPack,
-    analyzers: &PackAnalyzers,
     layout_epoch: LayoutEpoch,
     segment_id: SegmentId,
     location: &TempLocation,
 ) -> Result<StreamedSidecars> {
-    build_sidecar_files(
-        data,
-        ctx,
-        pack,
-        analyzers,
-        layout_epoch,
-        segment_id,
-        Some(location),
-    )
+    build_sidecar_files(data, ctx, pack, layout_epoch, segment_id, Some(location))
 }
 
 fn build_sidecar_files(
     data: &SegmentData,
     ctx: &SidecarBuildContext,
     pack: &DomainPack,
-    analyzers: &PackAnalyzers,
     layout_epoch: LayoutEpoch,
     segment_id: SegmentId,
     vector_location: Option<&TempLocation>,
@@ -252,7 +222,6 @@ fn build_sidecar_files(
         data,
         ctx,
         pack,
-        analyzers,
         params,
         texts,
         graph,
@@ -275,7 +244,7 @@ fn build_sidecar_files(
             .iter()
             .map(|s| Job::Vector(s.name.clone())),
     );
-    jobs.extend((0..analyzers.fields().len()).map(Job::Lexical));
+    jobs.extend(pack.definition().lexical_field.iter().map(Job::Lexical));
     jobs.push(Job::Uri);
     #[cfg(test)]
     SIDECAR_JOBS.with(|n| n.set(n.get() + jobs.len()));
@@ -310,12 +279,12 @@ fn build_sidecar_files(
 }
 
 pub(crate) fn wal_entry_metadata(
-    analyzers: &PackAnalyzers,
+    pack: &DomainPack,
     data: &SegmentData,
     ctx: &SidecarBuildContext,
 ) -> Result<(SegmentZoneMap, BTreeMap<String, LexicalFieldStats>)> {
     let zone = zone_map(data, ctx);
-    let lexical = super::jobs::lexical_stats_only(analyzers, data)?;
+    let lexical = super::jobs::lexical_stats_only(pack, data)?;
     Ok((zone, lexical))
 }
 

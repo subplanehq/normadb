@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_types::{NormaError, Result};
 
-use crate::analyzers::{compile_pattern, AnalyzerError, AtomicPatternSpec, NormalizeMode};
-use crate::model::{NodeClass, PackDefinition, CLASS_PREFIX};
+use crate::analyzers::{
+    compile_pattern, AnalyzerError, AtomicPatternSpec, CompiledPattern, NormalizeMode,
+};
+use crate::model::{NodeClass, PackDefinition, PatternDef, PatternNormalize, CLASS_PREFIX};
 
 /// The only `normadb` format version this crate accepts.
 pub(crate) const NORMADB_FORMAT: &str = "0.1";
@@ -124,7 +126,7 @@ pub(crate) fn check_semver(s: &str) -> Result<()> {
     check_idents(build, false)
 }
 
-/// Checks an atomic pattern with the analyzer compiler
+/// Compiles an atomic pattern with the analyzer compiler
 /// ([`crate::analyzers::compile_pattern`]), so a pack validates exactly the
 /// patterns the engine can compile: at most [`MAX_PATTERN_BYTES`] bytes,
 /// RE2 syntax, no inline flag other than `i`, and no empty match.
@@ -133,13 +135,17 @@ pub(crate) fn check_semver(s: &str) -> Result<()> {
 ///
 /// A human-readable message when the pattern is too long, not RE2, uses a
 /// disallowed inline flag, or can match the empty string.
-pub(crate) fn check_pattern(src: &str) -> std::result::Result<(), String> {
+pub(crate) fn check_pattern(def: &PatternDef) -> std::result::Result<CompiledPattern, String> {
     let spec = AtomicPatternSpec {
-        name: String::new(),
-        regex: src.to_owned(),
-        normalize: NormalizeMode::None,
+        name: def.name.clone(),
+        regex: def.regex.clone(),
+        normalize: match def.normalize {
+            PatternNormalize::None => NormalizeMode::None,
+            PatternNormalize::CollapseSpace => NormalizeMode::CollapseSpace,
+            PatternNormalize::RemoveSpace => NormalizeMode::RemoveSpace,
+        },
     };
-    compile_pattern(&spec).map(drop).map_err(|e| match e {
+    compile_pattern(&spec).map_err(|e| match e {
         AnalyzerError::PatternTooLong { len, .. } => {
             format!("pattern is {len} bytes; the limit is {MAX_PATTERN_BYTES}")
         }
@@ -216,6 +222,15 @@ impl<'a> NodeKindIndex<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_pattern(src: &str) -> std::result::Result<(), String> {
+        let def = PatternDef {
+            name: "p".to_owned(),
+            regex: src.to_owned(),
+            normalize: PatternNormalize::None,
+        };
+        super::check_pattern(&def).map(drop)
+    }
 
     #[test]
     fn names() {

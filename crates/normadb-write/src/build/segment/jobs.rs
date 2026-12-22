@@ -3,18 +3,16 @@
 use std::collections::BTreeMap;
 
 use normadb_canonical::VectorRow;
-use normadb_pack::model::{LexicalSource, VectorMetric as PackMetric};
+use normadb_pack::model::{LexicalFieldDef, LexicalSource, VectorMetric as PackMetric};
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
     build_bitmaps, build_graph_direction, build_hints, build_lexical, build_rows, build_temporal,
     build_uri, build_vector, build_vector_streaming, ContainerParams, GraphDirection,
-    GraphEdgeInput, RedirectRow, RowsInput, RowsVersion, TempLocation, TemporalVersion,
-    VectorCodeSource, VectorMetric, VectorSpaceParams, VersionAttrs,
+    GraphEdgeInput, LexicalFormat, RedirectRow, RowsInput, RowsVersion, TempLocation,
+    TemporalVersion, VectorCodeSource, VectorMetric, VectorSpaceParams, VersionAttrs,
 };
 use normadb_store::LexicalFieldStats;
 use normadb_types::{NodeClass, NodeId, NormaError, PassageOrd, Result, ShadowRecord, VersionId};
-
-use crate::build::analyzers::{LexicalFieldAnalyzers, PackAnalyzers};
 
 use super::data::corrupt;
 use super::sidecar::build_state;
@@ -29,14 +27,14 @@ fn class_name(c: NodeClass) -> &'static str {
     }
 }
 
-pub(super) enum Job {
+pub(super) enum Job<'a> {
     Rows,
     Temporal,
     Bitmaps,
     Graph(GraphDirection),
     Hints,
     Vector(String),
-    Lexical(usize),
+    Lexical(&'a LexicalFieldDef),
     Uri,
 }
 
@@ -44,7 +42,6 @@ pub(super) struct Shared<'a> {
     pub(super) data: &'a SegmentData,
     pub(super) ctx: &'a SidecarBuildContext,
     pub(super) pack: &'a DomainPack,
-    pub(super) analyzers: &'a PackAnalyzers,
     pub(super) params: ContainerParams,
     pub(super) texts: BTreeMap<VersionId, String>,
     pub(super) graph: Vec<GraphEdgeInput>,
@@ -54,7 +51,7 @@ pub(super) struct Shared<'a> {
 }
 
 pub(super) fn run_job(
-    job: &Job,
+    job: &Job<'_>,
     s: &Shared<'_>,
 ) -> Result<(String, SidecarFile, Option<LexicalFieldStats>)> {
     if let Job::Vector(space) = job {
@@ -65,7 +62,7 @@ pub(super) fn run_job(
 }
 
 fn run_memory_job(
-    job: &Job,
+    job: &Job<'_>,
     s: &Shared<'_>,
 ) -> Result<(String, Vec<u8>, Option<LexicalFieldStats>)> {
     Ok(match job {
@@ -110,8 +107,8 @@ fn run_memory_job(
             vector_sidecar_in_memory(s, space)?,
             None,
         ),
-        Job::Lexical(i) => {
-            let (name, bytes, stats) = lexical_sidecar(s, *i)?;
+        Job::Lexical(f) => {
+            let (name, bytes, stats) = lexical_sidecar(s, f)?;
             (format!("lexical.{name}"), bytes, Some(stats))
         }
         Job::Uri => {
@@ -338,7 +335,8 @@ fn vector_sidecar(s: &Shared<'_>, space: &str) -> Result<SidecarFile> {
 }
 
 fn lexical_tokens(
-    f: &LexicalFieldAnalyzers,
+    pack: &DomainPack,
+    f: &LexicalFieldDef,
     data: &SegmentData,
     texts: &BTreeMap<VersionId, String>,
     variants: &BTreeMap<VersionId, (&str, Option<&str>)>,
@@ -349,7 +347,9 @@ fn lexical_tokens(
             .get(&p.version_id)
             .copied()
             .ok_or_else(|| corrupt(format!("passage of unknown version {}", p.version_id)))?;
-        let analyzer = f.analyzer_for(variant);
+        let analyzer = pack
+            .field_analyzer(&f.name, variant)
+            .ok_or_else(|| corrupt(format!("lexical field {:?} is not in the pack", f.name)))?;
         let toks = match f.source {
             LexicalSource::Passage => {
                 let text = texts
@@ -397,7 +397,7 @@ fn lexical_field_stats(tokens: &[Vec<String>]) -> LexicalFieldStats {
 ///
 /// `corrupt` for a passage without its version, its text or a valid span.
 pub fn lexical_stats_only(
-    analyzers: &PackAnalyzers,
+    pack: &DomainPack,
     data: &SegmentData,
 ) -> Result<BTreeMap<String, LexicalFieldStats>> {
     let texts = data.version_texts()?;
@@ -407,24 +407,27 @@ pub fn lexical_stats_only(
         .map(|v| (v.version_id, (v.variant.as_str(), v.title.as_deref())))
         .collect();
     let mut out = BTreeMap::new();
-    for f in analyzers.fields() {
-        let tokens = lexical_tokens(f, data, &texts, &variants)?;
+    for f in &pack.definition().lexical_field {
+        let tokens = lexical_tokens(pack, f, data, &texts, &variants)?;
         out.insert(f.name.clone(), lexical_field_stats(&tokens));
     }
     Ok(out)
 }
 
-fn lexical_sidecar(s: &Shared<'_>, field: usize) -> Result<(String, Vec<u8>, LexicalFieldStats)> {
-    let f = s
-        .analyzers
-        .fields()
-        .get(field)
-        .ok_or_else(|| corrupt(format!("lexical field #{field} is not compiled")))?;
-    let tokens = lexical_tokens(f, s.data, &s.texts, &s.variants)?;
+fn lexical_sidecar(
+    s: &Shared<'_>,
+    f: &LexicalFieldDef,
+) -> Result<(String, Vec<u8>, LexicalFieldStats)> {
+    let tokens = lexical_tokens(s.pack, f, s.data, &s.texts, &s.variants)?;
     let stats = lexical_field_stats(&tokens);
+    let format = if f.positions {
+        LexicalFormat::Positions
+    } else {
+        LexicalFormat::Plain
+    };
     Ok((
         f.name.clone(),
-        build_lexical(s.params, &tokens, f.format)?,
+        build_lexical(s.params, &tokens, format)?,
         stats,
     ))
 }

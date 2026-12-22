@@ -127,7 +127,6 @@ async fn adoption_reuses_segments_and_the_commit_cache_is_bounded() {
                 }
             }
             assert!(Arc::ptr_eq(&p.pack, &cur.pack), "the pack is reused");
-            assert!(Arc::ptr_eq(&p.analyzers, &cur.analyzers));
         }
         let mut want = BTreeSet::new();
         for tx in 1..=head.tx.get() {

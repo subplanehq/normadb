@@ -39,6 +39,7 @@
 //! holds a whole segment in memory.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
@@ -52,7 +53,7 @@ use normadb_write::build::segment::{
     lexical_stats_only, load_segment_data, load_wal_data, rebuild_segment_sidecars_from_canonical,
     LoadScope,
 };
-use normadb_write::build::{DatabaseSnapshot, PackAnalyzers};
+use normadb_write::build::DatabaseSnapshot;
 use normadb_write::commit::{
     rebuild_segment_patch, rebuild_wal_delta_patch, segment_patch_overrides,
 };
@@ -88,7 +89,7 @@ async fn build_pack_of(store: &DatabaseStore, seg: &SegmentEntry) -> Option<Sha2
 async fn check_patches(
     store: &DatabaseStore,
     head: &Manifest,
-    packs: &mut BTreeMap<Sha256, DomainPack>,
+    packs: &mut BTreeMap<Sha256, Arc<DomainPack>>,
     is: &mut Issues,
 ) {
     let meta = match load_segments_ordered(store, &head.segments, LoadScope::Metadata).await {
@@ -164,7 +165,7 @@ struct PatchContext<'a> {
 /// prefetched `rows` sidecar and stored patch bytes.
 async fn check_patch(
     cx: &PatchContext<'_>,
-    packs: &mut BTreeMap<Sha256, DomainPack>,
+    packs: &mut BTreeMap<Sha256, Arc<DomainPack>>,
     snaps: &mut BTreeMap<Tx, DatabaseSnapshot>,
     seg: &SegmentEntry,
     rows: Result<RowsSidecar>,
@@ -450,8 +451,8 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
             return is.finish(VerifyCheck::Rebuild);
         }
     };
-    let mut packs: BTreeMap<Sha256, DomainPack> = BTreeMap::new();
-    packs.insert(head.pack.sha256, head_pack.clone());
+    let mut packs: BTreeMap<Sha256, Arc<DomainPack>> = BTreeMap::new();
+    packs.insert(head.pack.sha256, Arc::clone(&head_pack));
     let mut totals = BTreeMap::new();
     for seg in &head.segments {
         let target = format!("segment {}", seg.id);
@@ -603,10 +604,9 @@ async fn check_lexical_totals(
     is: &mut Issues,
 ) {
     let logged = async {
-        let analyzers = PackAnalyzers::compile(pack)?;
         for w in &head.wal {
             let data = load_wal_data(store, w).await?;
-            add_stats(&mut totals, &lexical_stats_only(&analyzers, &data)?);
+            add_stats(&mut totals, &lexical_stats_only(pack, &data)?);
         }
         Ok::<_, NormaError>(())
     };

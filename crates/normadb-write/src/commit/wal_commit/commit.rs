@@ -1,10 +1,8 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use crate::build::segment::load_wal_data;
-use crate::build::{load_segment_data, AssignedIds, LoadScope, PackAnalyzers, SegmentData};
-use normadb_pack::DomainPack;
+use crate::build::{load_segment_data, AssignedIds, LoadScope, SegmentData};
 use normadb_store::{layout, Head};
 use normadb_types::{ErrorCode, NormaError, Result, Tx};
 
@@ -239,18 +237,6 @@ impl Committer {
             }
         }
         self.load_head(st).await
-    }
-
-    pub(super) fn analyzers_for(st: &mut State, pack: &DomainPack) -> Result<Arc<PackAnalyzers>> {
-        let hash = pack.hash();
-        if let Some((h, a)) = &st.analyzers {
-            if *h == hash {
-                return Ok(Arc::clone(a));
-            }
-        }
-        let a = Arc::new(PackAnalyzers::compile(pack)?);
-        st.analyzers = Some((hash, Arc::clone(&a)));
-        Ok(a)
     }
 
     /// `o`, the outcome a replay of `op` found, with the targets of a

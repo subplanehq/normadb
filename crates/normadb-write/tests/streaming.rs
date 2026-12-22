@@ -21,10 +21,10 @@ use normadb_sidecar::TempLocation;
 use normadb_store::{Manifest, SegmentEntry};
 use normadb_types::{SegmentId, Sha256};
 use normadb_write::build::{
-    build_all_sidecars_streamed, build_all_sidecars_with, load_segment_data, plan_batch,
+    build_all_sidecars, build_all_sidecars_streamed, load_segment_data, plan_batch,
     sort_segment_data, write_canonical_table_streamed, write_segment_to_store,
-    write_segment_to_store_streamed, DatabaseSnapshot, LoadScope, PackAnalyzers, SegmentData,
-    SidecarBuildContext, SidecarFile, StreamedSidecars, STREAM_BATCH_ROWS,
+    write_segment_to_store_streamed, DatabaseSnapshot, LoadScope, SegmentData, SidecarBuildContext,
+    SidecarFile, StreamedSidecars, STREAM_BATCH_ROWS,
 };
 
 struct Planned {
@@ -50,21 +50,12 @@ fn planned(m1: &Manifest) -> Planned {
 
 fn streamed_sidecars(p: &Planned, location: &TempLocation, threads: usize) -> StreamedSidecars {
     let pack = legal_pack();
-    let analyzers = PackAnalyzers::compile(&pack).unwrap();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .unwrap();
     pool.install(|| {
-        build_all_sidecars_streamed(
-            &p.data,
-            &p.ctx,
-            &pack,
-            &analyzers,
-            epoch(),
-            p.segment_id,
-            location,
-        )
+        build_all_sidecars_streamed(&p.data, &p.ctx, &pack, epoch(), p.segment_id, location)
     })
     .unwrap()
 }
@@ -108,9 +99,7 @@ async fn streamed_sidecars_equal_in_memory_sidecars_at_any_thread_count() {
     let (_, m1) = create_db().await;
     let p = planned(&m1);
     let pack = legal_pack();
-    let analyzers = PackAnalyzers::compile(&pack).unwrap();
-    let memory =
-        build_all_sidecars_with(&p.data, &p.ctx, &pack, &analyzers, epoch(), p.segment_id).unwrap();
+    let memory = build_all_sidecars(&p.data, &p.ctx, &pack, epoch(), p.segment_id).unwrap();
     assert!(memory.files.contains_key("vector.default"));
     let dir = tempfile::tempdir().unwrap();
     let location = TempLocation::in_dir(dir.path());
@@ -172,9 +161,7 @@ async fn streamed_segment_loads_back_like_an_in_memory_segment() {
     let (store_b, _) = create_db().await;
     let p = planned(&m1);
     let pack = legal_pack();
-    let analyzers = PackAnalyzers::compile(&pack).unwrap();
-    let memory =
-        build_all_sidecars_with(&p.data, &p.ctx, &pack, &analyzers, epoch(), p.segment_id).unwrap();
+    let memory = build_all_sidecars(&p.data, &p.ctx, &pack, epoch(), p.segment_id).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let location = TempLocation::in_dir(dir.path());
 

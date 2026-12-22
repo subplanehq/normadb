@@ -12,6 +12,7 @@
 //! `verify` stays read-only.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
@@ -86,8 +87,8 @@ pub async fn repair_patches(committer: &Committer) -> Result<PatchRepair> {
 /// hold at `head`.
 async fn broken_patches(committer: &Committer, head: &Manifest) -> Result<Vec<SegmentId>> {
     let store = committer.store();
-    let mut packs: BTreeMap<Sha256, DomainPack> = BTreeMap::new();
-    let head_pack = pack_for(store, &mut packs, head.pack.sha256).await?.clone();
+    let mut packs: BTreeMap<Sha256, Arc<DomainPack>> = BTreeMap::new();
+    let head_pack = Arc::clone(pack_for(store, &mut packs, head.pack.sha256).await?);
     let meta = load_segments_ordered(store, &head.segments, LoadScope::Metadata)
         .await
         .map_err(|(_, e)| e)?;
