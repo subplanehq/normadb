@@ -1,41 +1,23 @@
-//! The format-neutral canonical file interface (spec 02 §7).
+//! What the canonical file reader and writer share (spec 02 §7): byte-range
+//! access to a file ([`ByteRangeReader`]), the identity written into it
+//! ([`FileWriteMeta`]) and the ranges a scan prunes by ([`ScanPredicate`]).
 //!
-//! The rest of NormaDB touches canonical files only through
-//! [`CanonicalFormat`]. A backend must:
-//!
-//! 1. write Arrow record batches with the schemas of spec 02 §5 to one
-//!    immutable file, preserving row order ([`CanonicalFormat::writer`],
-//!    [`CanonicalFormat::write_table`]);
-//! 2. read any subset of columns for any set of row positions without reading
-//!    the whole file ([`CanonicalFormat::take`]);
-//! 3. scan with column projection and min/max pruning on the columns of
-//!    §7.1 ([`CanonicalFormat::scan`], [`ScanPredicate`]);
-//! 4. expose the row count without reading data pages
-//!    ([`CanonicalFormat::read_row_count`]);
-//! 5. work over byte-range reads ([`ByteRangeReader`]);
-//! 6. be readable by a general-purpose engine without NormaDB.
-//!
-//! v0.1 registers one backend, [`crate::parquet_backend::ParquetFormat`],
-//! under the manifest format name [`FORMAT_PARQUET`].
+//! [`crate::parquet_backend::ParquetFormat`] reads and writes the files.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use normadb_types::{DbId, SegmentId};
 
 use crate::error::{CanonicalError, Result};
 use crate::table::TableKind;
 
-/// The manifest `format` value of the Parquet backend.
+/// The manifest `format` value of a Parquet file.
 pub const FORMAT_PARQUET: &str = "parquet";
 
 /// Columns that carry min/max statistics and support pruning (spec 02 §7.1).
@@ -314,26 +296,8 @@ impl FileWriteMeta {
 pub struct WrittenFile {
     /// Rows written.
     pub rows: u64,
-    /// Row groups (or the backend's equivalent unit).
+    /// Row groups.
     pub row_groups: usize,
-}
-
-/// A streaming writer of one canonical file.
-pub trait TableWriter: Send {
-    /// Appends a batch; row order is preserved.
-    ///
-    /// # Errors
-    ///
-    /// [`CanonicalError::Schema`] if the batch does not have the file's
-    /// canonical schema, or a backend error if encoding or writing fails.
-    fn write(&mut self, batch: &RecordBatch) -> Result<()>;
-
-    /// Writes the footer and flushes the sink.
-    ///
-    /// # Errors
-    ///
-    /// A backend error if the footer cannot be encoded or the sink fails.
-    fn finish(self: Box<Self>) -> Result<WrittenFile>;
 }
 
 /// An inclusive range on one §7.1 column. Values are compared as integers:
@@ -415,181 +379,10 @@ impl ScanPredicate {
     }
 }
 
-/// A canonical file format backend (spec 02 §7).
-pub trait CanonicalFormat: Send + Sync + fmt::Debug {
-    /// The manifest `format` value, e.g. `"parquet"`.
-    fn name(&self) -> &'static str;
-
-    /// Opens a streaming writer over `out`. `schema` must be the canonical
-    /// schema of `meta.table`.
-    ///
-    /// # Errors
-    ///
-    /// [`CanonicalError::Schema`] if `schema` is not the canonical schema of
-    /// `meta.table`, or a backend error if the writer cannot be created.
-    fn writer<'w>(
-        &self,
-        meta: &FileWriteMeta,
-        schema: SchemaRef,
-        out: Box<dyn Write + Send + 'w>,
-    ) -> Result<Box<dyn TableWriter + 'w>>;
-
-    /// Writes `batches` to one in-memory file.
-    ///
-    /// # Errors
-    ///
-    /// As [`CanonicalFormat::writer`], [`TableWriter::write`] and
-    /// [`TableWriter::finish`].
-    fn write_table(
-        &self,
-        meta: &FileWriteMeta,
-        schema: SchemaRef,
-        batches: &[RecordBatch],
-    ) -> Result<Bytes> {
-        let mut buf = Vec::new();
-        {
-            let mut w = self.writer(meta, schema, Box::new(&mut buf))?;
-            for b in batches {
-                w.write(b)?;
-            }
-            w.finish()?;
-        }
-        Ok(Bytes::from(buf))
-    }
-
-    /// Writes `batches` to a new file at `path` (which must not exist; files
-    /// are immutable), syncs it and returns its length.
-    ///
-    /// # Errors
-    ///
-    /// [`CanonicalError::Io`] if `path` already exists or the file cannot be
-    /// written or synced, and the errors of [`CanonicalFormat::write_table`].
-    fn write_table_to_path(
-        &self,
-        meta: &FileWriteMeta,
-        schema: SchemaRef,
-        batches: &[RecordBatch],
-        path: &Path,
-    ) -> Result<u64> {
-        let file = File::create_new(path)?;
-        {
-            let mut w = self.writer(meta, schema, Box::new(&file))?;
-            for b in batches {
-                w.write(b)?;
-            }
-            w.finish()?;
-        }
-        file.sync_all()?;
-        Ok(file.metadata()?.len())
-    }
-
-    /// The file's Arrow schema, from the footer only.
-    ///
-    /// # Errors
-    ///
-    /// A read error from `reader`, or a backend error if the footer is
-    /// malformed.
-    fn read_schema(&self, reader: &dyn ByteRangeReader) -> Result<SchemaRef>;
-
-    /// The file's `normadb.*` and other key-value metadata, from the footer.
-    ///
-    /// # Errors
-    ///
-    /// As [`CanonicalFormat::read_schema`].
-    fn read_key_values(&self, reader: &dyn ByteRangeReader) -> Result<BTreeMap<String, String>>;
-
-    /// The row count, read from the footer without touching data pages.
-    ///
-    /// # Errors
-    ///
-    /// As [`CanonicalFormat::read_schema`], and [`CanonicalError::Corrupt`]
-    /// if the count is negative.
-    fn read_row_count(&self, reader: &dyn ByteRangeReader) -> Result<u64>;
-
-    /// Reads the columns `projection` (top-level field indices, in the order
-    /// given; `None` for all) of the rows that may satisfy `predicate`, in
-    /// file order.
-    ///
-    /// # Errors
-    ///
-    /// [`CanonicalError::InvalidInput`] if `projection` repeats or exceeds a
-    /// column, a read error from `reader`, or a backend error if the file is
-    /// corrupt.
-    fn scan(
-        &self,
-        reader: &dyn ByteRangeReader,
-        projection: Option<&[usize]>,
-        predicate: Option<&ScanPredicate>,
-    ) -> Result<Vec<RecordBatch>>;
-
-    /// Reads the columns `projection` of the rows at `row_indices`, in the
-    /// order requested (duplicates allowed), reading only the data pages
-    /// that hold them. Returns a single batch.
-    ///
-    /// # Errors
-    ///
-    /// [`CanonicalError::InvalidInput`] if a row index is out of range or the
-    /// projection is invalid, a read error from `reader`, or
-    /// [`CanonicalError::Corrupt`] (or a backend error) if the file is
-    /// corrupt.
-    fn take(
-        &self,
-        reader: &dyn ByteRangeReader,
-        row_indices: &[u64],
-        projection: Option<&[usize]>,
-    ) -> Result<Vec<RecordBatch>>;
-}
-
-/// The backends known to this process, by manifest format name.
-#[derive(Clone, Debug)]
-pub struct FormatRegistry {
-    formats: BTreeMap<&'static str, Arc<dyn CanonicalFormat>>,
-}
-
-impl Default for FormatRegistry {
-    /// A registry holding the Parquet reference backend.
-    fn default() -> Self {
-        let mut r = Self::empty();
-        r.register(Arc::new(crate::parquet_backend::ParquetFormat::new()));
-        r
-    }
-}
-
-impl FormatRegistry {
-    /// A registry with no backends.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            formats: BTreeMap::new(),
-        }
-    }
-
-    /// Registers (or replaces) a backend under its [`CanonicalFormat::name`].
-    pub fn register(&mut self, format: Arc<dyn CanonicalFormat>) {
-        self.formats.insert(format.name(), format);
-    }
-
-    /// The backend for a manifest `format` value.
-    ///
-    /// # Errors
-    ///
-    /// [`CanonicalError::UnknownFormat`] if no backend is registered as `name`.
-    pub fn get(&self, name: &str) -> Result<Arc<dyn CanonicalFormat>> {
-        self.formats
-            .get(name)
-            .cloned()
-            .ok_or_else(|| CanonicalError::UnknownFormat(name.to_owned()))
-    }
-
-    /// Registered format names, sorted.
-    #[must_use]
-    pub fn names(&self) -> Vec<&'static str> {
-        self.formats.keys().copied().collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -628,16 +421,5 @@ mod tests {
         assert!(r.overlaps(20, 30));
         assert!(!r.overlaps(21, 30));
         assert!(!r.overlaps(0, 9));
-    }
-
-    #[test]
-    fn registry() {
-        let r = FormatRegistry::default();
-        assert_eq!(r.names(), vec![FORMAT_PARQUET]);
-        assert!(r.get("parquet").is_ok());
-        assert!(matches!(
-            r.get("orc"),
-            Err(CanonicalError::UnknownFormat(_))
-        ));
     }
 }

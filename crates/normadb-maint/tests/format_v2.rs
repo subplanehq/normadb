@@ -14,9 +14,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use common::*;
 use normadb_canonical::{
-    batches_to_rows, AclSetRow, CanonicalFormat, CanonicalRow, ChangeRow, EdgeRow, EdgeStateRow,
-    ErasureRow, MentionRow, MentionStateRow, NodeRow, NodeStateRow, ParquetFormat, PassageRow,
-    ReviewRow, TextBlockRow, UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
+    batches_to_rows, AclSetRow, CanonicalRow, ChangeRow, EdgeRow, EdgeStateRow, ErasureRow,
+    MentionRow, MentionStateRow, NodeRow, NodeStateRow, ParquetFormat, PassageRow, ReviewRow,
+    TextBlockRow, UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
 };
 use normadb_maint::{
     compact_all, compute_liveness, execute_compaction, run_erasure_pipeline, verify, VerifyCheck,

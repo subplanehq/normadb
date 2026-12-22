@@ -12,9 +12,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use bytes::Bytes;
 use common::*;
-use normadb_canonical::schema::{
-    legacy_schema, version_state_schema_v1, CREATED_BY_COLUMN, STATE_NOTE_COLUMN,
-};
+use normadb_canonical::schema::{legacy_schema, CREATED_BY_COLUMN, STATE_NOTE_COLUMN};
 use normadb_canonical::*;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
@@ -63,7 +61,8 @@ fn a_version_1_state_file_reads_without_state_note() {
     let rows = version_state();
     assert!(rows.iter().any(|r| r.state_note.is_some()));
     let v1 = without_state_note(&rows_to_batch(&rows).unwrap());
-    assert_eq!(v1.schema().fields(), version_state_schema_v1().fields());
+    let schema = legacy_schema(&TableKind::VersionState, "1").unwrap();
+    assert_eq!(v1.schema().fields(), schema.fields());
     let file = raw("version_state", "1", &v1);
     let fmt = ParquetFormat::new();
     let read: Vec<VersionStateRow> =

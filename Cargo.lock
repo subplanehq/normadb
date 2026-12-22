@@ -1466,6 +1466,7 @@ dependencies = [
  "normadb-arith",
  "normadb-types",
  "parquet",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

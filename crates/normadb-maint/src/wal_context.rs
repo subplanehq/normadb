@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_canonical::{
-    batches_to_rows, EdgeRow, EdgeStateRow, FormatRegistry, MentionStateRow, NodeRow,
-    ScanPredicate, TableKind, VersionStateRow,
+    batches_to_rows, EdgeRow, EdgeStateRow, MentionStateRow, NodeRow, ParquetFormat, ScanPredicate,
+    TableKind, VersionStateRow,
 };
 use normadb_store::{CanonicalFileRef, DatabaseStore, FileRef, Manifest, SegmentEntry};
 use normadb_types::{
@@ -53,8 +53,7 @@ async fn scan_file<R: normadb_canonical::CanonicalRow>(
     f: &CanonicalFileRef,
     predicate: Option<&ScanPredicate>,
 ) -> Result<Vec<R>> {
-    let registry = FormatRegistry::default();
-    let format = registry.get(&f.format)?;
+    let format = ParquetFormat::for_manifest(&f.format)?;
     let current_thread = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
     let batches = if current_thread {

@@ -4,9 +4,7 @@
 use crate::build::segment::load_wal_data;
 use crate::build::{SegmentData, SnapshotView};
 use bytes::Bytes;
-use normadb_canonical::{
-    batches_to_rows, rows_to_batch, CanonicalFormat, ChangeRow, FileWriteMeta, ParquetFormat,
-};
+use normadb_canonical::{batches_to_rows, rows_to_batch, ChangeRow, FileWriteMeta, ParquetFormat};
 use normadb_store::records::to_record_bytes;
 use normadb_store::{is_missing_object, layout, DatabaseStore, Manifest, ViewDocument};
 use normadb_types::{BatchId, CommitKind, DbId, NormaError, Result, SegmentId, Sha256, Tx};

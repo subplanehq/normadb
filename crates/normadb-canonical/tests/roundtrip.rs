@@ -103,7 +103,7 @@ fn changes_round_trip() {
     let batch = rows_to_batch(&rows).unwrap();
     let meta = FileWriteMeta::changes(common::meta(TableKind::Changes).db_id);
     let file = fmt
-        .write_table(&meta, schema::changes_schema(), &[batch])
+        .write_table(&meta, ChangeRow::schema(), &[batch])
         .unwrap();
     let kv = fmt.read_key_values(&file).unwrap();
     assert_eq!(kv["normadb.table"], "changes");
@@ -193,7 +193,7 @@ fn writer_rejects_wrong_schema() {
         )
         .is_err());
     assert!(fmt
-        .write_table(&meta(TableKind::Nodes), schema::edges_schema(), &[batch])
+        .write_table(&meta(TableKind::Nodes), EdgeRow::schema(), &[batch])
         .is_err());
 }
 
@@ -214,14 +214,14 @@ fn file_backed_write_and_read() {
     let len = fmt
         .write_table_to_path(
             &m,
-            schema::versions_schema(),
+            VersionRow::schema(),
             std::slice::from_ref(&batch),
             &path,
         )
         .unwrap();
     assert_eq!(len, std::fs::metadata(&path).unwrap().len());
     assert!(fmt
-        .write_table_to_path(&m, schema::versions_schema(), &[batch], &path)
+        .write_table_to_path(&m, VersionRow::schema(), &[batch], &path)
         .is_err());
     let file = std::fs::File::open(&path).unwrap();
     assert_eq!(fmt.read_row_count(&file).unwrap(), rows.len() as u64);
@@ -246,11 +246,7 @@ fn streaming_writer_preserves_row_order_across_batches() {
     let mut buf = Vec::new();
     {
         let mut w = fmt
-            .writer(
-                &meta(TableKind::Passages),
-                schema::passages_schema(),
-                Box::new(&mut buf),
-            )
+            .writer(&meta(TableKind::Passages), PassageRow::schema(), &mut buf)
             .unwrap();
         for chunk in rows.chunks(4) {
             w.write(&rows_to_batch(chunk).unwrap()).unwrap();

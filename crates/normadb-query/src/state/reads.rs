@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
-    batch_to_rows, batches_to_rows, extract_span_from_blocks, CanonicalRow, ErasureRow,
-    FormatRegistry, NodeRow, ParquetFileMetadata, ParquetFormat, ReviewRow, ScanPredicate,
-    TextBlockRow, UriAliasRow, WithdrawalRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
+    batch_to_rows, batches_to_rows, extract_span_from_blocks, CanonicalRow, ErasureRow, NodeRow,
+    ParquetFileMetadata, ParquetFormat, ReviewRow, ScanPredicate, TextBlockRow, UriAliasRow,
+    WithdrawalRow, FORMAT_PARQUET, MAX_TEXT_BLOCK_BYTES,
 };
 use normadb_pack::model::Direction;
 use normadb_sidecar::FetchedRanges;
@@ -107,10 +107,7 @@ async fn read_node_rows_cached(
         return Ok(BTreeMap::new());
     };
     let predicate = ScanPredicate::new().range("node_id", Some(lo.get()), Some(hi.get()))?;
-    if format != FORMAT_PARQUET {
-        let rows: Vec<NodeRow> = scan_rows_where(store, file, format, &predicate).await?;
-        return Ok(pick_nodes(rows, wanted));
-    }
+    let fmt = ParquetFormat::for_manifest(format)?;
 
     if let Some(metadata) = footer.get() {
         let groups = ParquetFormat::matching_row_groups(metadata, Some(&predicate))?;
@@ -145,7 +142,6 @@ async fn read_node_rows_cached(
     let table = Arc::clone(table);
     let wanted = wanted.clone();
     off_worker("node row read", move || {
-        let fmt = ParquetFormat::new();
         let mut out = BTreeMap::new();
         for rg in groups {
             let group = match table.get_group(rg) {
@@ -165,7 +161,6 @@ async fn read_node_rows_cached(
 
 #[cfg(test)]
 pub(super) async fn read_node_rows(
-    format: &str,
     reader: &dyn ByteRangeReader,
     footer: &OnceCell<ParquetFileMetadata>,
     wanted: &BTreeSet<NodeId>,
@@ -174,19 +169,15 @@ pub(super) async fn read_node_rows(
         return Ok(BTreeMap::new());
     };
     let predicate = ScanPredicate::new().range("node_id", Some(lo.get()), Some(hi.get()))?;
-    let batches = if format == FORMAT_PARQUET {
-        let metadata = footer
-            .get_or_try_init(|| async { ParquetFormat::load_metadata(reader) })
-            .await?;
-        ParquetFormat::new().scan_with_metadata(reader, metadata, None, Some(&predicate))?
-    } else {
-        FormatRegistry::default()
-            .get(format)?
-            .scan(reader, None, Some(&predicate))?
-    };
+    let metadata = footer
+        .get_or_try_init(|| async { ParquetFormat::load_metadata(reader) })
+        .await?;
+    let batches =
+        ParquetFormat::new().scan_with_metadata(reader, metadata, None, Some(&predicate))?;
     Ok(pick_nodes(batches_to_rows(&batches)?, wanted))
 }
 
+#[cfg(test)]
 pub(super) fn pick_nodes(
     rows: Vec<NodeRow>,
     wanted: &BTreeSet<NodeId>,
@@ -234,9 +225,7 @@ async fn scan_rows_where<R: CanonicalRow + Send + 'static>(
     let (format, predicate) = (format.to_owned(), predicate.clone());
     off_worker("canonical scan", move || {
         let batches =
-            FormatRegistry::default()
-                .get(&format)?
-                .scan(&reader, None, Some(&predicate))?;
+            ParquetFormat::for_manifest(&format)?.scan(&reader, None, Some(&predicate))?;
         Ok(batches_to_rows(&batches)?)
     })
     .await

@@ -23,9 +23,7 @@ EXTENSIONS = (".rs", ".py", ".ts")
 LEGACY_MAX_LINES: dict[str, int] = {
     "conformance/oracle/src/lib.rs": 1140,
     "crates/normad/src/metrics.rs": 917,
-    "crates/normadb-canonical/src/convert.rs": 1332,
-    "crates/normadb-canonical/src/parquet_backend.rs": 1026,
-    "crates/normadb-canonical/src/schema.rs": 871,
+    "crates/normadb-canonical/src/parquet_backend.rs": 996,
     "crates/normadb-maint/src/gc.rs": 1154,
     "crates/normadb-pack/src/analyzers/filters.rs": 1074,
     "crates/normadb-pack/src/model.rs": 985,

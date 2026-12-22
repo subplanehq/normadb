@@ -26,8 +26,7 @@ use std::sync::Arc;
 use normadb_arith::vector::{auto_clip, dot_i8, quantize_sq8};
 use normadb_canonical::{
     batches_to_rows, blocks_for_span, chunk_text, extract_span_from_blocks, rows_to_batch,
-    CanonicalFormat, CountingReader, FileWriteMeta, ParquetFormat, TableKind, TextBlockRow,
-    MAX_TEXT_BLOCK_BYTES,
+    CountingReader, FileWriteMeta, ParquetFormat, TableKind, TextBlockRow, MAX_TEXT_BLOCK_BYTES,
 };
 use normadb_conformance::golden::{build, empty_db_with_pack, reader, GoldenDb, GoldenKind};
 use normadb_conformance::queries::golden_queries;

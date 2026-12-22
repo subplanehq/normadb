@@ -12,7 +12,6 @@ use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 
 use crate::error::CanonicalError;
-use crate::format::CanonicalFormat;
 use crate::parquet_backend::ParquetFormat;
 use crate::rows::VectorRow;
 use crate::schema::{vector_item_field, wal_schema};
@@ -67,6 +66,12 @@ fn rejects_bad_rows_on_encode() {
     let mut t = sample();
     t.acl_sets[0].deny = vec!["wall:x".into(), "wall:x".into()];
     assert!(encode_wal_parquet(db(), wal_id(), tx(9), &t).is_err());
+    let mut t = sample();
+    t.reviews[0].target_type = "node".into();
+    assert!(encode_wal_parquet(db(), wal_id(), tx(9), &t).is_err());
+    let mut t = sample();
+    t.erasures[0].target_type = "review".into();
+    assert!(encode_wal_parquet(db(), wal_id(), tx(9), &t).is_err());
 }
 
 #[test]
@@ -87,11 +92,11 @@ fn rejects_tampered_payloads() {
     let bytes = encode(&sample());
     assert_corrupt(
         with_payload(&bytes, 0, |p| p[..p.len() - 1].to_owned()),
-        "not JSON",
+        "EOF",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |p| format!("{},\"zzz\":1}}", &p[..p.len() - 1])),
-        "unknown field `zzz`",
+        "not the canonical encoding",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |p| p.replace("\"created_tx\":7,", "")),
@@ -105,15 +110,15 @@ fn rejects_tampered_payloads() {
         with_payload(&bytes, 0, |p| {
             p.replace("\"created_tx\":7", "\"created_tx\":7.0")
         }),
-        "expected",
+        "expected a nonzero u64",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |p| p.replace("\"node_id\":1", "\"node_id\":0")),
-        "non-zero",
+        "nonzero",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |_| "[]".to_owned()),
-        "not a JSON object",
+        "invalid length",
     );
     let vs = record_types(&bytes)
         .iter()
@@ -127,7 +132,7 @@ fn rejects_tampered_payloads() {
     );
     assert_corrupt(
         with_payload(&bytes, vs, |p| p.replace("\"locator\":", "\"loc\":")),
-        "missing field `locator`",
+        "not the canonical encoding",
     );
     let st = record_types(&bytes)
         .iter()
@@ -135,7 +140,7 @@ fn rejects_tampered_payloads() {
         .unwrap();
     assert_corrupt(
         with_payload(&bytes, st, |p| p.replace("\"proposed\"", "\"pending\"")),
-        "lifecycle",
+        "unknown variant",
     );
     assert_corrupt(
         with_payload(&bytes, st, |p| p.replace("\"01JREQ1\"", "\"01JREQX\"")),
@@ -324,11 +329,20 @@ fn raw_file(kv: &[(&str, &str)]) -> Bytes {
     raw_batch_file(&batch_of(&encode(&sample())), kv)
 }
 
-fn raw_batch_file(batch: &RecordBatch, kv: &[(&str, &str)]) -> Bytes {
+pub(super) fn wal_key_values(version: &str) -> [(&'static str, String); 4] {
+    [
+        ("normadb.table", "wal".to_owned()),
+        ("normadb.schema_version", version.to_owned()),
+        ("normadb.segment_id", "00000000000000a1".to_owned()),
+        ("normadb.db_id", db().to_string()),
+    ]
+}
+
+pub(super) fn raw_batch_file(batch: &RecordBatch, kv: &[(&str, impl ToString)]) -> Bytes {
     let props = WriterProperties::builder()
         .set_key_value_metadata(Some(
             kv.iter()
-                .map(|(k, v)| KeyValue::new((*k).to_owned(), (*v).to_owned()))
+                .map(|(k, v)| KeyValue::new((*k).to_owned(), v.to_string()))
                 .collect(),
         ))
         .build();
@@ -421,31 +435,22 @@ fn reads_a_v2_file_whose_payloads_lack_created_by() {
         .collect();
     cols[5] = Arc::new(StringArray::from(payloads));
     let v2 = RecordBatch::try_new(wal_schema(), cols).unwrap();
-    let dbs = db().to_string();
-    let kv = |version| {
-        [
-            ("normadb.table", "wal"),
-            ("normadb.schema_version", version),
-            ("normadb.segment_id", "00000000000000a1"),
-            ("normadb.db_id", dbs.as_str()),
-        ]
-    };
     let mut legacy = t.clone();
     legacy.versions[0].created_by = None;
     legacy.edges[0].created_by = None;
-    let back = decode_wal_parquet(raw_batch_file(&v2, &kv("2"))).unwrap();
+    let back = decode_wal_parquet(raw_batch_file(&v2, &wal_key_values("2"))).unwrap();
     assert_same(&legacy, &back);
     assert!(back.versions.iter().all(|r| r.created_by.is_none()));
     assert!(matches!(
-        decode_wal_parquet(raw_batch_file(&v2, &kv("3"))),
+        decode_wal_parquet(raw_batch_file(&v2, &wal_key_values("3"))),
         Err(CanonicalError::Corrupt(_))
     ));
     assert!(matches!(
-        decode_wal_parquet(raw_batch_file(&v3, &kv("2"))),
+        decode_wal_parquet(raw_batch_file(&v3, &wal_key_values("2"))),
         Err(CanonicalError::Corrupt(_))
     ));
     assert_same(
         &t,
-        &decode_wal_parquet(raw_batch_file(&v3, &kv("3"))).unwrap(),
+        &decode_wal_parquet(raw_batch_file(&v3, &wal_key_values("3"))).unwrap(),
     );
 }

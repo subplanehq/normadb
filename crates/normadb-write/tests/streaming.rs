@@ -15,8 +15,7 @@ use std::collections::BTreeMap;
 
 use common::{batch1, create_db, db_id, epoch, legal_pack, reserve, tx, writer};
 use normadb_canonical::{
-    batches_to_rows, rows_to_batch, CanonicalFormat, CanonicalRow, FileWriteMeta, NodeRow,
-    ParquetFormat, TableKind,
+    batches_to_rows, rows_to_batch, CanonicalRow, FileWriteMeta, NodeRow, ParquetFormat, TableKind,
 };
 use normadb_sidecar::TempLocation;
 use normadb_store::{Manifest, SegmentEntry};

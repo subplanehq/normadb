@@ -4,8 +4,8 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
-    batches_to_rows, AclSetRow, CanonicalRow, EdgeRow, ErasureRow, FormatRegistry, MentionRow,
-    MentionStateRow, PassageRow, TextBlockRow, UriAliasRow, VersionRow, WithdrawalRow,
+    batches_to_rows, AclSetRow, CanonicalRow, EdgeRow, ErasureRow, MentionRow, MentionStateRow,
+    ParquetFormat, PassageRow, TextBlockRow, UriAliasRow, VersionRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
@@ -149,7 +149,7 @@ pub(super) async fn scan_table<R: SegmentRow>(
     };
     let bytes = store.read_file(&file).await?;
     off_worker("canonical table scan", move || {
-        let fmt = FormatRegistry::default().get(&format)?;
+        let fmt = ParquetFormat::for_manifest(&format)?;
         Ok(batches_to_rows(&fmt.scan(&bytes, None, None)?)?)
     })
     .await

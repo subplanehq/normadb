@@ -8,16 +8,58 @@
 //!
 //! `attrs` maps are [`BTreeMap`]s, so keys are always serialized in sorted
 //! order and the logical rows of a file are deterministic.
+//!
+//! The serde form of a row is the payload of its write-ahead log record
+//! ([`crate::wal`]): every field but `text` and `vector`, `null` for an
+//! absent one, days as numbers.
 
 use std::collections::BTreeMap;
 
 use normadb_types::{
     AclSetId, Assertion, Day, EdgeId, Flags, Lifecycle, MentionId, NodeId, ReviewId, Sha256,
-    Source, Span, Tx, VersionId,
+    Source, Span, TargetType, TimestampUs, Tx, VersionId,
 };
+use serde::{Deserialize, Serialize};
+
+use crate::text_blocks::MAX_TEXT_BLOCK_BYTES;
 
 /// A string-to-string attribute map, sorted by key.
 pub type Attrs = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Day")]
+struct DayNumber(i32);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Source")]
+struct FullSource {
+    uri: String,
+    locator: Option<String>,
+    retrieved_at: Option<TimestampUs>,
+    sha256: Option<Sha256>,
+    producer: String,
+    producer_version: Option<String>,
+}
+
+mod assertion {
+    use normadb_types::{Assertion, Day};
+    use serde::{de, ser, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(a: &Assertion, s: S) -> Result<S::Ok, S::Error> {
+        if !a.is_valid() {
+            return Err(ser::Error::custom("DAY_MAX is not a valid assertion day"));
+        }
+        a.as_day().map(|d| d.0).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Assertion, D::Error> {
+        match Option::<i32>::deserialize(d)? {
+            None => Ok(Assertion::UNKNOWN),
+            Some(day) => Assertion::try_known(Day(day))
+                .ok_or_else(|| de::Error::custom("a sentinel is not an assertion day")),
+        }
+    }
+}
 
 /// SHA-256 of the empty string: the `text_sha256` of a void version (§5.4).
 pub const EMPTY_TEXT_SHA256: Sha256 = Sha256([
@@ -26,7 +68,7 @@ pub const EMPTY_TEXT_SHA256: Sha256 = Sha256([
 ]);
 
 /// A row of `nodes` (§5.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRow {
     /// The node.
     pub node_id: NodeId,
@@ -43,7 +85,7 @@ pub struct NodeRow {
 }
 
 /// A row of `uri_aliases` (§5.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UriAliasRow {
     /// The alias URI.
     pub uri: String,
@@ -54,7 +96,7 @@ pub struct UriAliasRow {
 }
 
 /// A row of `node_state` (§5.3).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStateRow {
     /// The node.
     pub node_id: NodeId,
@@ -67,7 +109,7 @@ pub struct NodeStateRow {
 }
 
 /// A row of `versions` (§5.4). The text itself is in `text_blocks`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionRow {
     /// The version.
     pub version_id: VersionId,
@@ -86,6 +128,7 @@ pub struct VersionRow {
     /// Evidence spans.
     pub evidence: Vec<Span>,
     /// Provenance.
+    #[serde(with = "FullSource")]
     pub source: Source,
     /// Whether this is a void version (spec 01 §5.7): no content over its
     /// valid interval. A void version has `text_len = 0`,
@@ -143,7 +186,7 @@ impl VersionRow {
 }
 
 /// A row of `text_blocks` (§5.5). See [`crate::text_blocks`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextBlockRow {
     /// The version whose text this block belongs to.
     pub version_id: VersionId,
@@ -152,21 +195,40 @@ pub struct TextBlockRow {
     /// UTF-8 byte offset of this block in the version's text.
     pub byte_offset: u32,
     /// The block's text: at most 65,536 bytes.
+    #[serde(skip)]
     pub text: String,
 }
 
+impl TextBlockRow {
+    /// Checks the block size.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.text.len() > MAX_TEXT_BLOCK_BYTES {
+            return Err(format!(
+                "block {} of version {} has {} bytes (max {MAX_TEXT_BLOCK_BYTES})",
+                self.block_no,
+                self.version_id,
+                self.text.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A row of `version_state` (§5.6).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionStateRow {
     /// The version.
     pub version_id: VersionId,
     /// The commit that set this state.
     pub tx: Tx,
     /// Start of validity, inclusive.
+    #[serde(with = "DayNumber")]
     pub valid_from: Day,
     /// End of validity, exclusive.
+    #[serde(with = "DayNumber")]
     pub valid_to: Day,
     /// Assertion day; [`Assertion::UNKNOWN`] is stored as `null`.
+    #[serde(with = "assertion")]
     pub asserted_at: Assertion,
     /// Lifecycle state.
     pub lifecycle: Lifecycle,
@@ -188,7 +250,7 @@ pub struct VersionStateRow {
 }
 
 /// A row of `passages` (§5.7).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassageRow {
     /// The version.
     pub version_id: VersionId,
@@ -201,18 +263,19 @@ pub struct PassageRow {
 }
 
 /// A row of `vectors.<space>` (§5.8).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VectorRow {
     /// The version of the passage.
     pub version_id: VersionId,
     /// The passage's `seq`.
     pub seq: u32,
     /// The vector; every row of a table has the same dimension.
+    #[serde(skip)]
     pub vector: Vec<f32>,
 }
 
 /// A row of `edges` (§5.9).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeRow {
     /// The edge.
     pub edge_id: EdgeId,
@@ -233,6 +296,7 @@ pub struct EdgeRow {
     /// Free-form attributes.
     pub attrs: Attrs,
     /// Provenance.
+    #[serde(with = "FullSource")]
     pub source: Source,
     /// The commit that created the edge.
     pub created_tx: Tx,
@@ -242,6 +306,17 @@ pub struct EdgeRow {
 }
 
 impl EdgeRow {
+    /// Checks that the edge has exactly one target.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.dst_node.is_some() == self.dst_mention.is_some() {
+            return Err(format!(
+                "edge {}: exactly one of dst_node, dst_mention must be set",
+                self.edge_id
+            ));
+        }
+        Ok(())
+    }
+
     /// The principal that `forbid_self_review` compares reviewers with:
     /// `created_by`, or `source.producer` for an item written before
     /// schema version 3.
@@ -254,20 +329,24 @@ impl EdgeRow {
 
 /// A row of `edge_state` (§5.10): the columns of `version_state` with
 /// `edge_id` in place of `version_id`, plus `end_asserted_at`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeStateRow {
     /// The edge.
     pub edge_id: EdgeId,
     /// The commit that set this state.
     pub tx: Tx,
     /// Start of validity, inclusive.
+    #[serde(with = "DayNumber")]
     pub valid_from: Day,
     /// End of validity, exclusive.
+    #[serde(with = "DayNumber")]
     pub valid_to: Day,
     /// Assertion day; [`Assertion::UNKNOWN`] is stored as `null`.
+    #[serde(with = "assertion")]
     pub asserted_at: Assertion,
     /// When the end of validity became known (spec 01 §5.8);
     /// [`Assertion::UNKNOWN`] ("none") is stored as `null`.
+    #[serde(with = "assertion")]
     pub end_asserted_at: Assertion,
     /// Lifecycle state.
     pub lifecycle: Lifecycle,
@@ -289,7 +368,7 @@ pub struct EdgeStateRow {
 }
 
 /// A row of `mentions` (§5.11).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MentionRow {
     /// The mention.
     pub mention_id: MentionId,
@@ -300,6 +379,7 @@ pub struct MentionRow {
     /// Expected node kind, if known.
     pub expected_kind: Option<String>,
     /// Provenance.
+    #[serde(with = "FullSource")]
     pub source: Source,
     /// The commit that created the mention.
     pub created_tx: Tx,
@@ -320,7 +400,7 @@ impl MentionRow {
 }
 
 /// A row of `mention_state` (§5.12).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MentionStateRow {
     /// The mention.
     pub mention_id: MentionId,
@@ -336,8 +416,16 @@ pub struct MentionStateRow {
     pub batch_id: String,
 }
 
+fn check_target(allowed: &[TargetType], name: &str) -> Result<(), String> {
+    if allowed.iter().any(|t| t.as_str() == name) {
+        Ok(())
+    } else {
+        Err(format!("unknown target_type {name:?}"))
+    }
+}
+
 /// A row of `reviews` (§5.13).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRow {
     /// The review.
     pub review_id: ReviewId,
@@ -359,8 +447,15 @@ pub struct ReviewRow {
     pub tx: Tx,
 }
 
+impl ReviewRow {
+    /// Checks that `target_type` is a reviewable item.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        check_target(&TargetType::V1, &self.target_type)
+    }
+}
+
 /// A row of `acl_sets` (§5.14). `allow` and `deny` are sorted and distinct.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclSetRow {
     /// The ACL set.
     pub acl_set_id: AclSetId,
@@ -372,8 +467,23 @@ pub struct AclSetRow {
     pub created_tx: Tx,
 }
 
+impl AclSetRow {
+    /// Checks that the labels are sorted and distinct.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        for (what, labels) in [("allow", &self.allow), ("deny", &self.deny)] {
+            if !labels.windows(2).all(|w| w[0] < w[1]) {
+                return Err(format!(
+                    "acl set {}: {what} labels are not sorted and distinct",
+                    self.acl_set_id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A row of `erasures` (§5.15).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErasureRow {
     /// `version`, `edge` or `mention`; schema version 2 adds `node` and
     /// `node_attrs`.
@@ -388,8 +498,15 @@ pub struct ErasureRow {
     pub principal: String,
 }
 
+impl ErasureRow {
+    /// Checks that `target_type` is an erasable entity.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        check_target(&TargetType::ALL, &self.target_type)
+    }
+}
+
 /// A row of `withdrawals` (§5.16, spec 03 §10).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WithdrawalRow {
     /// The withdrawn batch.
     pub batch_id: String,

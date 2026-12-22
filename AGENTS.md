@@ -68,7 +68,7 @@ just check
   bit-identical across portable `x86-64` and `-C target-cpu=native` (SIMD == scalar).
 - Never re-bless `conformance/vectors/golden_*.json` (`NORMADB_BLESS=1`)
   without an intentional format version bump noted in the commit.
-- Keep `VersionRow::check_void_shape()` out of Parquet `to_columns`/`from_batch`
+- Keep `VersionRow::check_void_shape()` out of `rows_to_batch`/`batch_to_rows`
   so K15 can inspect untrusted void rows.
 - `conformance` oracle must never import `normadb-query` sidecar/index paths.
 - No wall-clock, randomness, thread-count, or locale in canonical bytes/hashes.

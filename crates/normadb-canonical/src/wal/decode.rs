@@ -7,19 +7,14 @@ use arrow::array::{
 use arrow::datatypes::Int8Type;
 use bytes::Bytes;
 use normadb_types::{DbId, SegmentId, Tx};
-use serde_json::Value;
 
 use crate::error::Result;
-use crate::format::CanonicalFormat;
 use crate::parquet_backend::ParquetFormat;
-use crate::rows::VectorRow;
-use crate::schema::{
-    check_schema, CREATED_BY_COLUMN, SCHEMA_VERSION, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V2,
-};
+use crate::rows::{TextBlockRow, VectorRow};
+use crate::schema::{check_schema, SCHEMA_VERSION, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V2};
 use crate::table::{validate_space, TableKind, WAL_TABLE};
 
-use super::fields::{corrupt, jcs, vector_payload, Fields};
-use super::record::WalRecord;
+use super::record::{corrupt, decode_payload};
 use super::{WalRecordType, WalTables};
 
 fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
@@ -77,69 +72,7 @@ fn check_key_values(kv: &BTreeMap<String, String>) -> Result<bool> {
     Ok(version == SCHEMA_VERSION_V2)
 }
 
-fn decode_record<R: WalRecord>(
-    payload: &str,
-    text: Option<String>,
-    entity_id: u64,
-    batch_id: &str,
-    v2: bool,
-) -> Result<R> {
-    let what = R::TYPE.as_str();
-    let has_text = text.is_some();
-    if has_text != (R::TYPE == WalRecordType::TextBlock) {
-        return Err(corrupt(format!(
-            "{what}: text column is {}",
-            if has_text { "set" } else { "null" }
-        )));
-    }
-    let mut f = Fields::parse(payload, what)?;
-    let legacy = v2 && R::HAS_CREATED_BY;
-    if legacy
-        && f.map
-            .insert(CREATED_BY_COLUMN.to_owned(), Value::Null)
-            .is_some()
-    {
-        return Err(corrupt(format!(
-            "{what}: unknown field `{CREATED_BY_COLUMN}`"
-        )));
-    }
-    let row = R::from_payload(&mut f, text)?;
-    f.finish()?;
-    if row.entity_id() != entity_id {
-        return Err(corrupt(format!(
-            "{what}: entity_id {entity_id} does not match the payload ({})",
-            row.entity_id()
-        )));
-    }
-    if row.batch_id() != batch_id {
-        return Err(corrupt(format!(
-            "{what}: batch_id column does not match the payload"
-        )));
-    }
-    let mut canonical = row.payload().map_err(|e| corrupt(e.to_string()))?;
-    if legacy {
-        if let Value::Object(m) = &mut canonical {
-            m.remove(CREATED_BY_COLUMN);
-        }
-    }
-    if jcs(&canonical)? != payload {
-        return Err(corrupt(format!(
-            "{what}: payload is not the canonical encoding of its row"
-        )));
-    }
-    Ok(row)
-}
-
-fn decode_vector(
-    payload: &str,
-    entity_id: u64,
-    batch_id: &str,
-    list: &ListArray,
-    i: usize,
-) -> Result<VectorRow> {
-    if !batch_id.is_empty() {
-        return Err(corrupt("vector: batch_id is not empty"));
-    }
+fn vector_components(list: &ListArray, i: usize) -> Result<Vec<f32>> {
     if list.is_null(i) {
         return Err(corrupt("vector: null vector"));
     }
@@ -151,26 +84,10 @@ fn decode_vector(
     if floats.null_count() != 0 {
         return Err(corrupt("vector: null component"));
     }
-    let vector: Vec<f32> = floats.values().to_vec();
-    if let Some(at) = vector.iter().position(|x| !x.is_finite()) {
+    if let Some(at) = floats.values().iter().position(|x| !x.is_finite()) {
         return Err(corrupt(format!("vector: component {at} is not finite")));
     }
-    let mut f = Fields::parse(payload, "vector")?;
-    let row = VectorRow {
-        version_id: f.version_id("version_id")?,
-        seq: f.u32("seq")?,
-        vector,
-    };
-    f.finish()?;
-    if row.version_id.get() != entity_id {
-        return Err(corrupt("vector: entity_id does not match the payload"));
-    }
-    if jcs(&vector_payload(&row))? != payload {
-        return Err(corrupt(
-            "vector: payload is not the canonical encoding of its row",
-        ));
-    }
-    Ok(row)
+    Ok(floats.values().to_vec())
 }
 
 struct Cursor {
@@ -256,28 +173,36 @@ fn decode_batch(
         if t != WalRecordType::Vector && vectors.is_valid(i) {
             return Err(corrupt(format!("row {i} ({name}): vector is set")));
         }
+        if texts.is_valid(i) != (t == WalRecordType::TextBlock) {
+            return Err(corrupt(format!(
+                "row {i} ({name}): text column is {}",
+                if texts.is_valid(i) { "set" } else { "null" }
+            )));
+        }
         cur.advance(seq.value(i), txs.value(i), t, space)?;
         let p = payloads.value(i);
         let e = entity_ids.value(i);
         let b = batch_ids.value(i);
-        let text = texts.is_valid(i).then(|| texts.value(i).to_owned());
         match t {
-            WalRecordType::Node => out.nodes.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::UriAlias => out.uri_aliases.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::NodeState => out.node_state.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::Version => out.versions.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::TextBlock => out.text_blocks.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Node => out.nodes.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::UriAlias => out.uri_aliases.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::NodeState => out.node_state.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::Version => out.versions.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::TextBlock => out.text_blocks.push(TextBlockRow {
+                text: texts.value(i).to_owned(),
+                ..decode_payload(p, e, b, v2)?
+            }),
             WalRecordType::VersionState => {
-                out.version_state.push(decode_record(p, text, e, b, v2)?);
+                out.version_state.push(decode_payload(p, e, b, v2)?);
             }
-            WalRecordType::Passage => out.passages.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Passage => out.passages.push(decode_payload(p, e, b, v2)?),
             WalRecordType::Vector => {
-                if text.is_some() {
-                    return Err(corrupt(format!("row {i} (vector): text is set")));
-                }
                 let space = space.unwrap_or_default();
                 validate_space(space).map_err(|e| corrupt(e.to_string()))?;
-                let row = decode_vector(p, e, b, vectors, i)?;
+                let row = VectorRow {
+                    vector: vector_components(vectors, i)?,
+                    ..decode_payload(p, e, b, v2)?
+                };
                 let rows = out.vectors.entry(space.to_owned()).or_default();
                 if rows
                     .first()
@@ -289,16 +214,16 @@ fn decode_batch(
                 }
                 rows.push(row);
             }
-            WalRecordType::Edge => out.edges.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::EdgeState => out.edge_state.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::Mention => out.mentions.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Edge => out.edges.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::EdgeState => out.edge_state.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::Mention => out.mentions.push(decode_payload(p, e, b, v2)?),
             WalRecordType::MentionState => {
-                out.mention_state.push(decode_record(p, text, e, b, v2)?);
+                out.mention_state.push(decode_payload(p, e, b, v2)?);
             }
-            WalRecordType::Review => out.reviews.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::AclSet => out.acl_sets.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::Erasure => out.erasures.push(decode_record(p, text, e, b, v2)?),
-            WalRecordType::Withdrawal => out.withdrawals.push(decode_record(p, text, e, b, v2)?),
+            WalRecordType::Review => out.reviews.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::AclSet => out.acl_sets.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::Erasure => out.erasures.push(decode_payload(p, e, b, v2)?),
+            WalRecordType::Withdrawal => out.withdrawals.push(decode_payload(p, e, b, v2)?),
         }
     }
     Ok(())

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use normadb_arith::vector::{dot_i8, quantize_sq8};
 use normadb_canonical::{
-    batch_to_vector_rows, FormatRegistry, PassageRow, ScanPredicate, TableKind, VectorRow,
+    batch_to_vector_rows, ParquetFormat, PassageRow, ScanPredicate, TableKind, VectorRow,
 };
 use normadb_pack::DomainPack;
 use normadb_types::{NormaError, PassageOrd, Result, VersionId};
@@ -212,7 +212,7 @@ async fn carrier_codes(
         let bytes = commit.store.read_file(&file).await?;
         let predicate = ScanPredicate::new().range("version_id", Some(lo), Some(hi))?;
         off_worker("carrier vector decoding", move || {
-            let fmt = FormatRegistry::default().get(&format)?;
+            let fmt = ParquetFormat::for_manifest(&format)?;
             let batches = fmt.scan(&bytes, None, Some(&predicate))?;
             let mut out = Vec::new();
             for batch in &batches {

@@ -1,4 +1,4 @@
-//! Canonical Arrow schemas, the table-format interface and the Parquet backend.
+//! Canonical Arrow schemas and the Parquet files that hold them.
 //!
 //! Defines the canonical tables, their Arrow schemas and the Parquet profile
 //! of spec 02 §8 (format 2.6+, data page V2, Zstandard level 3, page indexes,
@@ -11,14 +11,15 @@
 //! * [`schema`]: the normative Arrow schemas;
 //! * [`convert`]: rows ⇄ Arrow record batches;
 //! * [`text_blocks`]: splitting text into 64 KiB blocks and span extraction;
-//! * [`format`](mod@format): the format-neutral interface of spec 02 §7
-//!   ([`CanonicalFormat`], [`ByteRangeReader`], [`ScanPredicate`]);
-//! * [`parquet_backend`]: the Parquet reference backend ([`ParquetFormat`]);
+//! * [`format`](mod@format): byte-range access, file identity and pruning
+//!   ranges ([`ByteRangeReader`], [`FileWriteMeta`], [`ScanPredicate`]);
+//! * [`parquet_backend`]: reading and writing the files ([`ParquetFormat`]);
 //! * [`wal`]: write-ahead log entries `wal/<wal_id>.parquet` (schema version 2).
 //!
 //! Layering: this crate may depend only on the NormaDB crates listed in its
 //! `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 
+mod columns;
 pub mod convert;
 pub mod error;
 pub mod format;
@@ -35,10 +36,10 @@ pub use convert::{
 };
 pub use error::{CanonicalError, Result};
 pub use format::{
-    ByteRangeReader, CanonicalFormat, ColumnRange, CountingReader, FileWriteMeta, FormatRegistry,
-    ScanPredicate, TableWriter, WrittenFile, FORMAT_PARQUET, STATS_COLUMNS,
+    ByteRangeReader, ColumnRange, CountingReader, FileWriteMeta, ScanPredicate, WrittenFile,
+    FORMAT_PARQUET, STATS_COLUMNS,
 };
-pub use parquet_backend::{ParquetFileMetadata, ParquetFormat};
+pub use parquet_backend::{ParquetFileMetadata, ParquetFormat, ParquetTableWriter};
 pub use rows::{
     AclSetRow, Attrs, ChangeRow, EdgeRow, EdgeStateRow, ErasureRow, MentionRow, MentionStateRow,
     NodeRow, NodeStateRow, PassageRow, ReviewRow, TextBlockRow, UriAliasRow, VectorRow, VersionRow,
@@ -63,13 +64,11 @@ const _: () = {
     assert_send_sync::<TableKind>();
     assert_send_sync::<ParquetFormat>();
     assert_send_sync::<ParquetFileMetadata>();
-    assert_send_sync::<FormatRegistry>();
     assert_send_sync::<ScanPredicate>();
     assert_send_sync::<ColumnRange>();
     assert_send_sync::<FileWriteMeta>();
     assert_send_sync::<WrittenFile>();
     assert_send_sync::<CountingReader<bytes::Bytes>>();
-    assert_send_sync::<std::sync::Arc<dyn CanonicalFormat>>();
     assert_send_sync::<NodeRow>();
     assert_send_sync::<UriAliasRow>();
     assert_send_sync::<NodeStateRow>();
