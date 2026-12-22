@@ -12,9 +12,9 @@ use normadb_canonical::{
 use normadb_pack::model::InvariantDef;
 use normadb_pack::DomainPack;
 use normadb_types::{
-    validate_scope, validate_uri, AclSet, AclSetId, Assertion, CommitKind, Day, EdgeId, ErrorCode,
-    ErrorDetail, Flags, Identity, Lifecycle, LocalSpan, MentionId, NodeId, NormaError, Result,
-    SegmentId, Sha256, Span, TargetType, Tx, ValidInterval, VersionId, VersionKey, DAY_MAX,
+    validate_interval, validate_scope, validate_uri, AclSet, AclSetId, Assertion, CommitKind, Day,
+    EdgeId, ErrorCode, ErrorDetail, Flags, Identity, Lifecycle, LocalSpan, MentionId, NodeId,
+    NormaError, Result, SegmentId, Sha256, Span, TargetType, Tx, VersionId, VersionKey, DAY_MAX,
     DAY_MIN,
 };
 use serde_json::json;
@@ -270,7 +270,7 @@ impl<'a> Planner<'a> {
     fn new_state(&mut self, st: NewStateInput<'_>) -> Result<StateFields> {
         let vf = Self::day(st.valid_from, DAY_MIN)?;
         let vt = Self::day(st.valid_to, DAY_MAX)?;
-        ValidInterval::new(vf, vt)?;
+        validate_interval(vf, vt)?;
         self.tier(st.tier)?;
         let flags = Flags(self.flag_mask(st.flags)?);
         let acl = self.acl(st.acl)?;
@@ -296,7 +296,7 @@ impl<'a> Planner<'a> {
         if let Some(v) = &set.valid_to {
             f.valid_to = Self::day(v.as_deref(), DAY_MAX)?;
         }
-        ValidInterval::new(f.valid_from, f.valid_to)?;
+        validate_interval(f.valid_from, f.valid_to)?;
         if let Some(a) = set.asserted_at {
             f.asserted_at = a;
         }

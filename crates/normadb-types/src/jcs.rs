@@ -28,9 +28,6 @@ use serde_json::{Map, Number, Value};
 use crate::error::{NormaError, Result};
 use crate::id::Sha256;
 
-/// The largest integer magnitude a double represents exactly (2^53).
-pub const MAX_SAFE_INTEGER: u64 = 1 << 53;
-
 trait Sink: fmt::Write {
     fn put(&mut self, s: &str) {
         let _ = self.write_str(s);
@@ -212,7 +209,7 @@ fn member_text(key: &str, value: &Value) -> Result<String> {
 /// Equal to `a.encode_utf16().cmp(b.encode_utf16())`, but skips the common
 /// prefix byte-wise and transcodes only the first differing characters.
 #[must_use]
-pub fn cmp_utf16(a: &str, b: &str) -> Ordering {
+fn cmp_utf16(a: &str, b: &str) -> Ordering {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     let common = ab.iter().zip(bb).take_while(|(x, y)| x == y).count();
     let mut first_diff_char_start = common;
@@ -277,7 +274,7 @@ fn write_value<S: Sink>(out: &mut S, v: &Value) -> Result<()> {
 
 /// Appends `s` as an RFC 8785 canonical JSON string (quotes included).
 #[inline]
-pub fn write_jcs_string(out: &mut String, s: &str) {
+pub(crate) fn write_jcs_string(out: &mut String, s: &str) {
     write_string(out, s);
 }
 
@@ -323,7 +320,7 @@ fn write_number<S: Sink>(out: &mut S, n: &Number) -> Result<()> {
         return Ok(());
     }
     match n.as_f64() {
-        Some(f) => write_f64_to(out, f),
+        Some(f) => write_f64(out, f),
         None => Err(NormaError::invalid_request(format!(
             "unsupported JSON number {n}"
         ))),
@@ -336,11 +333,7 @@ fn write_number<S: Sink>(out: &mut S, n: &Number) -> Result<()> {
 /// # Errors
 ///
 /// `invalid_request` when `f` is NaN or infinite; nothing is written then.
-pub fn write_f64(out: &mut String, f: f64) -> Result<()> {
-    write_f64_to(out, f)
-}
-
-fn write_f64_to<S: Sink>(out: &mut S, f: f64) -> Result<()> {
+fn write_f64<S: Sink>(out: &mut S, f: f64) -> Result<()> {
     if !f.is_finite() {
         return Err(NormaError::invalid_request(format!(
             "{f} is not allowed in canonical JSON"

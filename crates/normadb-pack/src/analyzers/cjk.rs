@@ -15,8 +15,7 @@ use crate::analyzers::tokenizer::is_letter_or_digit;
 /// ranges are fixed code point intervals, independent of the toolchain's
 /// Unicode data.
 #[inline]
-#[must_use]
-pub fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(
         c,
         '\u{1100}'..='\u{11FF}'

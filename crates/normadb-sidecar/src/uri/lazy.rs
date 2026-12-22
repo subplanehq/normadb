@@ -67,7 +67,7 @@ impl LazyUriSidecar {
     ///
     /// # Errors
     ///
-    /// As [`NrmxSections::open`] and [`Self::from_sections`].
+    /// As [`NrmxReader::open`](crate::container::NrmxReader::open) and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }
@@ -187,7 +187,7 @@ impl LazyUriSidecar {
         Ok(Some(below.saturating_sub(1)..within))
     }
 
-    /// How many pages of [`URI_PAGE_BLOCKS`] blocks may hold a URI starting
+    /// How many pages of 64 blocks may hold a URI starting
     /// with `prefix`: what expanding it would read.
     ///
     /// # Errors

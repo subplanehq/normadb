@@ -787,6 +787,11 @@ async fn build_rows(
                     .await?
             }
         };
+        let nodes: Vec<NodeId> = chunk_rows
+            .iter()
+            .map(|r| view.redirects.resolve(r.node_id))
+            .collect();
+        view.node_infos(&nodes).await?;
         for ((s, row), text) in chunk_states.iter().zip(chunk_rows).zip(texts) {
             let node = view.node_out(view.redirects.resolve(row.node_id)).await?;
             let out = ScanRow {

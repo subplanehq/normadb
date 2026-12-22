@@ -1100,6 +1100,20 @@ impl View {
         }
     }
 
+    /// The node mention `m` resolves to at the commit, if any.
+    pub(crate) async fn mention_target(&self, m: MentionId) -> Result<Option<NodeId>> {
+        match &self.mode {
+            Mode::Reconstructed(snap) => Ok(snap.mention_target(m)),
+            Mode::Index => Ok(self
+                .commit
+                .mention_index()
+                .await?
+                .and_then(|idx| idx.gate(m))
+                .filter(|g| !g.gone)
+                .and_then(|g| g.node)),
+        }
+    }
+
     /// Pulls up to `n` entries from `cursor` and classifies them.
     pub(crate) async fn next_entries(
         &self,

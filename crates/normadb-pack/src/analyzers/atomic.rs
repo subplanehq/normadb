@@ -49,15 +49,9 @@ impl NormalizeMode {
             .ok_or_else(|| AnalyzerError::UnknownNormalizeMode(name.to_owned()))
     }
 
-    /// Applies the mode to a matched text.
-    #[must_use = "the normalized text is returned, the input is not modified"]
-    pub fn apply(self, matched: &str) -> String {
-        self.apply_cow(matched).into_owned()
-    }
-
-    /// [`NormalizeMode::apply`], borrowing `matched` whenever the mode
-    /// leaves it unchanged.
-    pub(crate) fn apply_cow(self, matched: &str) -> Cow<'_, str> {
+    /// Applies the mode to a matched text, borrowing `matched` whenever the
+    /// mode leaves it unchanged.
+    pub(crate) fn apply(self, matched: &str) -> Cow<'_, str> {
         match self {
             Self::None => Cow::Borrowed(matched),
             Self::RemoveSpace => {
@@ -114,25 +108,12 @@ pub struct AtomicPatternSpec {
 
 /// A validated, compiled atomic pattern.
 #[derive(Clone, Debug)]
-pub struct CompiledPattern {
-    name: String,
+pub(crate) struct CompiledPattern {
     regex: Regex,
     normalize: NormalizeMode,
 }
 
 impl CompiledPattern {
-    /// The pattern's name.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The normalize mode.
-    #[must_use]
-    pub fn normalize(&self) -> NormalizeMode {
-        self.normalize
-    }
-
     /// The leftmost-first non-empty match starting at or after byte `at`.
     fn first_match(&self, text: &str, mut at: usize) -> Option<(usize, usize)> {
         loop {
@@ -165,7 +146,7 @@ impl CompiledPattern {
 /// Returns [`AnalyzerError::PatternTooLong`], [`AnalyzerError::DisallowedFlag`],
 /// [`AnalyzerError::InvalidPattern`] or [`AnalyzerError::MatchesEmpty`] when
 /// the corresponding rule above is violated.
-pub fn compile_pattern(spec: &AtomicPatternSpec) -> Result<CompiledPattern> {
+pub(crate) fn compile_pattern(spec: &AtomicPatternSpec) -> Result<CompiledPattern> {
     let len = spec.regex.len();
     if len > MAX_PATTERN_BYTES {
         return Err(AnalyzerError::PatternTooLong {
@@ -189,7 +170,6 @@ pub fn compile_pattern(spec: &AtomicPatternSpec) -> Result<CompiledPattern> {
         });
     }
     Ok(CompiledPattern {
-        name: spec.name.clone(),
         regex,
         normalize: spec.normalize,
     })
@@ -364,7 +344,7 @@ pub(crate) fn segment<'a>(patterns: &[CompiledPattern], text: &'a str) -> Vec<Se
         let matched = &text[start..end];
         out.push(Segment::Atomic {
             matched,
-            token: p.normalize.apply_cow(matched),
+            token: p.normalize.apply(matched),
         });
         pos = end;
     }
@@ -549,7 +529,7 @@ mod tests {
         assert_eq!(segment(&[p], "ab x"), [Segment::Gap("ab "), atomic("x")]);
     }
 
-    /// The original `NormalizeMode::apply`.
+    /// `NormalizeMode::apply` without its borrowing fast paths.
     fn reference_normalize(mode: NormalizeMode, matched: &str) -> String {
         match mode {
             NormalizeMode::None => matched.to_owned(),
@@ -583,7 +563,7 @@ mod tests {
         for s in cases {
             for m in NormalizeMode::ALL {
                 assert_eq!(m.apply(s), reference_normalize(m, s), "{} {s:?}", m.name());
-                let borrowed = matches!(m.apply_cow(s), Cow::Borrowed(_));
+                let borrowed = matches!(m.apply(s), Cow::Borrowed(_));
                 assert_eq!(borrowed, m.apply(s) == s, "{} {s:?}", m.name());
             }
         }

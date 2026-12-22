@@ -121,19 +121,14 @@ pub struct Flags(pub u32);
 
 /// Bit 0: set by commit triggers; makes `verification_required` true.
 pub const FLAG_REVERIFY_NEEDED: u32 = 1 << 0;
-/// Bits 1–7: reserved, must be zero.
-pub const RESERVED_MASK: u32 = 0xFE;
 /// Bits 8–31: declared by the pack.
-pub const PACK_FLAGS_MASK: u32 = 0xFFFF_FF00;
+const PACK_FLAGS_MASK: u32 = 0xFFFF_FF00;
 /// The lowest bit position available to packs.
 pub const FIRST_PACK_FLAG_BIT: u8 = 8;
 /// The highest bit position available to packs.
 pub const LAST_PACK_FLAG_BIT: u8 = 31;
 
 impl Flags {
-    /// No flags.
-    pub const EMPTY: Self = Self(0);
-
     /// The raw bits.
     #[must_use]
     #[inline]
@@ -162,48 +157,11 @@ impl Flags {
         Self(self.0 & !mask)
     }
 
-    /// True when `reverify_needed` is set.
-    #[must_use]
-    #[inline]
-    pub const fn reverify_needed(self) -> bool {
-        self.contains(FLAG_REVERIFY_NEEDED)
-    }
-
     /// The pack-declared bits only.
     #[must_use]
     #[inline]
     pub const fn pack_bits(self) -> u32 {
         self.0 & PACK_FLAGS_MASK
-    }
-
-    /// Fails when a reserved bit is set.
-    ///
-    /// # Errors
-    ///
-    /// `invariant_violation` (K8) when any of bits 1–7 is set.
-    pub fn validate(self) -> Result<()> {
-        if self.0 & RESERVED_MASK != 0 {
-            return Err(NormaError::invariant(
-                "K8",
-                format!("flags {:#010x} set reserved bits 1-7", self.0),
-            ));
-        }
-        Ok(())
-    }
-
-    /// The mask of the pack flag at bit position `bit` (8..=31).
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when `bit` is outside 8..=31.
-    pub fn pack_flag_mask(bit: u8) -> Result<u32> {
-        if (FIRST_PACK_FLAG_BIT..=LAST_PACK_FLAG_BIT).contains(&bit) {
-            Ok(1u32 << bit)
-        } else {
-            Err(NormaError::invalid_request(format!(
-                "pack flag bit {bit} is outside {FIRST_PACK_FLAG_BIT}..={LAST_PACK_FLAG_BIT}"
-            )))
-        }
     }
 }
 

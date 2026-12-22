@@ -30,10 +30,10 @@ use crate::container::{
 use crate::le::corrupt;
 
 /// The key of the void versions (immutable).
-pub const KEY_VOID: &str = "void";
+pub(crate) const KEY_VOID: &str = "void";
 /// The key of the versions whose `asserted_at` is unknown (state at the
 /// build commit; corrected by patches).
-pub const KEY_ASSERTION_UNKNOWN: &str = "assertion/unknown";
+pub(crate) const KEY_ASSERTION_UNKNOWN: &str = "assertion/unknown";
 
 /// The `kind/` key.
 #[must_use]
@@ -107,19 +107,19 @@ pub struct VersionAttrs {
 
 /// Collects the bitmaps of one segment.
 #[derive(Clone, Debug, Default)]
-pub struct BitmapsBuilder {
+pub(crate) struct BitmapsBuilder {
     dir: BitmapDirectoryBuilder,
 }
 
 impl BitmapsBuilder {
     /// An empty builder.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Adds a version to a raw key.
-    pub fn insert(&mut self, key: &str, vord: VersionOrd) {
+    pub(crate) fn insert(&mut self, key: &str, vord: VersionOrd) {
         self.dir.insert(key, vord.get());
     }
 
@@ -142,7 +142,7 @@ impl BitmapsBuilder {
     /// # Errors
     ///
     /// `invalid_request` when the scope path is not valid.
-    pub fn add_version(&mut self, vord: VersionOrd, a: &VersionAttrs) -> Result<()> {
+    pub(crate) fn add_version(&mut self, vord: VersionOrd, a: &VersionAttrs) -> Result<()> {
         use std::fmt::Write as _;
 
         validate_scope(&a.scope)?;
@@ -185,7 +185,7 @@ impl BitmapsBuilder {
     /// # Errors
     ///
     /// `invalid_request` when a key is longer than 65,535 bytes or there are more than `u32::MAX` keys.
-    pub fn build(&self, params: ContainerParams) -> Result<Vec<u8>> {
+    pub(crate) fn build(&self, params: ContainerParams) -> Result<Vec<u8>> {
         let (dir, data) = self.dir.encode()?;
         let mut w = NrmxWriter::new(SidecarKind::Bitmaps, params);
         w.section("dir", dir)?;
@@ -199,7 +199,8 @@ impl BitmapsBuilder {
 ///
 /// # Errors
 ///
-/// `invalid_request` when a version's scope is not valid, or as [`BitmapsBuilder::build`].
+/// `invalid_request` when a version's scope is not valid, a key is longer
+/// than 65,535 bytes or there are more than `u32::MAX` keys.
 pub fn build_bitmaps(params: ContainerParams, versions: &[VersionAttrs]) -> Result<Vec<u8>> {
     let mut b = BitmapsBuilder::new();
     for (i, a) in versions.iter().enumerate() {
@@ -229,7 +230,7 @@ impl BitmapsSidecar {
     /// # Errors
     ///
     /// `corrupt` when the container is of another kind or any section fails validation.
-    pub fn from_reader(reader: &NrmxReader) -> Result<Self> {
+    pub(crate) fn from_reader(reader: &NrmxReader) -> Result<Self> {
         reader.expect_kind(SidecarKind::Bitmaps)?;
         let dir = BitmapDirectory::parse(reader.section("dir")?, reader.section("data")?)?;
         if dir.keys().any(|k| std::str::from_utf8(k).is_err()) {
@@ -289,13 +290,6 @@ impl BitmapsSidecar {
         self.dir
             .keys()
             .map(|k| std::str::from_utf8(k).unwrap_or(""))
-    }
-
-    /// The underlying directory.
-    #[must_use]
-    #[inline]
-    pub fn directory(&self) -> &BitmapDirectory {
-        &self.dir
     }
 }
 

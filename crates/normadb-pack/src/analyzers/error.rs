@@ -30,7 +30,7 @@ pub enum AnalyzerError {
     /// The `normalize` value is not `none`, `collapse_space` or `remove_space`.
     #[error("unknown atomic pattern normalize mode `{0}`")]
     UnknownNormalizeMode(String),
-    /// The pattern source exceeds [`crate::analyzers::MAX_PATTERN_BYTES`].
+    /// The pattern source exceeds 1024 bytes.
     #[error("pattern `{pattern}`: {len} bytes exceeds the limit of {max}", max = crate::analyzers::MAX_PATTERN_BYTES)]
     PatternTooLong {
         /// The pattern name.

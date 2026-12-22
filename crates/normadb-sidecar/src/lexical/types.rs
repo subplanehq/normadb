@@ -2,13 +2,13 @@ use normadb_arith::bm25::{bm25_idf_q, Bm25FieldConstants, Bm25TermMemo};
 use normadb_types::Result;
 
 /// Terms per dictionary block.
-pub const TERM_BLOCK: usize = 64;
+pub(crate) const TERM_BLOCK: usize = 64;
 /// Postings per block.
-pub const POSTING_BLOCK: usize = 128;
+pub(crate) const POSTING_BLOCK: usize = 128;
 /// Longest term kept, in bytes.
-pub const MAX_TERM_BYTES: usize = normadb_types::limits::MAX_TOKEN_BYTES;
+pub(crate) const MAX_TERM_BYTES: usize = normadb_types::limits::MAX_TOKEN_BYTES;
 /// Size of a posting block header.
-pub const BLOCK_HEADER_LEN: usize = 8;
+pub(crate) const BLOCK_HEADER_LEN: usize = 8;
 
 /// A dictionary entry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -67,22 +67,11 @@ impl Default for Bm25Params {
     }
 }
 
-/// The fixed-point BM25 `idf_q` of a term with global statistics `stats`
-/// (spec 09 §6.2). It depends only on `(N, df)`, so it is computed once per
-/// query term, not once per posting.
-///
-/// # Errors
-///
-/// Propagates the fixed-point BM25 arithmetic errors of `normadb_arith::bm25`.
-pub fn bm25_idf(stats: Bm25Stats) -> Result<u64> {
-    bm25_idf_q(stats.docs, stats.df)
-}
-
 /// A BM25 scorer for one `(field, term)`: the IDF and the field invariants
 /// are computed once, so each posting costs only the `tf`/`dl` part.
 ///
-/// [`Bm25TermScorer::score`] is bit-identical to
-/// [`normadb_arith::bm25::bm25_score_q`].
+/// Its scores are bit-identical to the unhoisted formula of
+/// [`normadb_arith::bm25`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bm25TermScorer {
     idf_q: u64,
@@ -97,7 +86,7 @@ impl Bm25TermScorer {
     /// Propagates the fixed-point BM25 arithmetic errors of `normadb_arith::bm25`.
     pub fn new(stats: Bm25Stats, params: Bm25Params) -> Result<Self> {
         Ok(Self {
-            idf_q: bm25_idf(stats)?,
+            idf_q: bm25_idf_q(stats.docs, stats.df)?,
             field: Bm25FieldConstants::new(
                 stats.docs,
                 stats.total_len,
@@ -107,25 +96,8 @@ impl Bm25TermScorer {
         })
     }
 
-    /// The term's `idf_q`.
-    #[must_use]
-    #[inline]
-    pub fn idf_q(&self) -> u64 {
-        self.idf_q
-    }
-
-    /// `term_q` of one posting with term frequency `tf` in a passage of
-    /// length `dl`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the fixed-point BM25 arithmetic errors of `normadb_arith::bm25`.
-    #[inline]
-    pub fn score(&self, tf: u32, dl: u32) -> Result<u64> {
-        self.field.term_from_idf(self.idf_q, tf, dl)
-    }
-
-    /// A memo of [`Self::score`] for scoring about `postings` postings.
+    /// The scores of the term's postings, `(tf, dl)` to `term_q`, memoised for
+    /// scoring about `postings` postings.
     #[must_use]
     pub fn memo(&self, postings: u32) -> Bm25TermMemo {
         Bm25TermMemo::new(self.idf_q, self.field, postings)

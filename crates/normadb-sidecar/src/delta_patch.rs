@@ -31,7 +31,7 @@ use crate::shadow::{
 };
 
 /// Size of the `meta` section.
-pub const DELTA_META_LEN: usize = 32;
+pub(crate) const DELTA_META_LEN: usize = 32;
 
 /// One overridden version of an older segment: its current state and its
 /// complete current shadow list.
@@ -52,7 +52,7 @@ impl DeltaVersionOverride {
     /// The sort key `(segment_id, version_id)`.
     #[must_use]
     #[inline]
-    pub fn key(&self) -> (SegmentId, VersionId) {
+    pub(crate) fn key(&self) -> (SegmentId, VersionId) {
         (self.segment_id, self.version_id)
     }
 }
@@ -276,27 +276,6 @@ impl DeltaPatchSidecar {
         self.wal_id
     }
 
-    /// True when the patch overrides no version and tombstones no edge.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.overrides.is_empty() && self.tombstones.is_empty()
-    }
-
-    /// Every override, ascending by `(segment_id, version_id)`.
-    #[must_use]
-    #[inline]
-    pub fn version_overrides(&self) -> &[DeltaVersionOverride] {
-        &self.overrides
-    }
-
-    /// Every tombstone, ascending by `(segment_id, edge_id)`.
-    #[must_use]
-    #[inline]
-    pub fn edge_tombstones(&self) -> &[DeltaEdgeTombstone] {
-        &self.tombstones
-    }
-
     /// Every segment with an override or a tombstone.
     #[must_use]
     pub fn touched_segments(&self) -> BTreeSet<SegmentId> {
@@ -321,26 +300,6 @@ impl DeltaPatchSidecar {
         let lo = self.tombstones.partition_point(|t| t.segment_id < segment);
         let hi = self.tombstones.partition_point(|t| t.segment_id <= segment);
         self.tombstones.get(lo..hi).unwrap_or_default()
-    }
-
-    /// The override of `version` in `segment`, if any.
-    #[must_use]
-    pub fn get(&self, segment: SegmentId, version: VersionId) -> Option<&DeltaVersionOverride> {
-        self.overrides
-            .binary_search_by_key(&(segment, version), DeltaVersionOverride::key)
-            .ok()
-            .and_then(|i| self.overrides.get(i))
-    }
-
-    /// True when `edge` of `segment` is tombstoned.
-    #[must_use]
-    pub fn is_edge_tombstoned(&self, segment: SegmentId, edge: EdgeId) -> bool {
-        self.tombstones
-            .binary_search(&DeltaEdgeTombstone {
-                segment_id: segment,
-                edge_id: edge,
-            })
-            .is_ok()
     }
 }
 
@@ -467,22 +426,16 @@ mod tests {
         let p = parse(f.clone()).unwrap();
         assert_eq!(p.tx(), input.tx);
         assert_eq!(p.wal_id(), input.wal_id);
-        assert!(!p.is_empty());
 
         let keys: Vec<(u64, u64)> = p
-            .version_overrides()
+            .overrides
             .iter()
             .map(|o| (o.segment_id.get(), o.version_id.get()))
             .collect();
         assert_eq!(keys, [(0x10, 2), (0x10, 9), (0x20, 5), (0x30, u64::MAX)]);
-        for o in &input.version_overrides {
-            assert_eq!(p.get(o.segment_id, o.version_id), Some(o));
-        }
-        assert!(p.get(seg(0x10), VersionId::new(5).unwrap()).is_none());
-        assert!(p.get(seg(0x20), VersionId::new(2).unwrap()).is_none());
 
         let tombs: Vec<(u64, u64)> = p
-            .edge_tombstones()
+            .tombstones
             .iter()
             .map(|t| (t.segment_id.get(), t.edge_id.get()))
             .collect();
@@ -490,10 +443,6 @@ mod tests {
             tombs,
             [(0x10, 1), (0x10, 100_000), (0x30, 4), (0x40, u64::MAX)]
         );
-        for t in &input.edge_tombstones {
-            assert!(p.is_edge_tombstoned(t.segment_id, t.edge_id));
-        }
-        assert!(!p.is_edge_tombstoned(seg(0x20), EdgeId::new(4).unwrap()));
 
         assert_eq!(
             p.touched_segments()
@@ -534,7 +483,7 @@ mod tests {
         let f = build_delta_patch(params(0x90), &input).unwrap();
         let sorted: Vec<PatchOverride> = parse(f.clone())
             .unwrap()
-            .version_overrides()
+            .overrides
             .iter()
             .enumerate()
             .map(|(i, o)| {
@@ -584,9 +533,8 @@ mod tests {
         };
         let f = build_delta_patch(params(1), &input).unwrap();
         let p = parse(f).unwrap();
-        assert!(p.is_empty());
-        assert!(p.version_overrides().is_empty());
-        assert!(p.edge_tombstones().is_empty());
+        assert!(p.overrides.is_empty());
+        assert!(p.tombstones.is_empty());
         assert!(p.touched_segments().is_empty());
         assert!(p.overrides_for_segment(seg(1)).is_empty());
         assert!(p.tombstones_for_segment(seg(1)).is_empty());

@@ -7,6 +7,10 @@ use normadb_pack::model::*;
 use normadb_pack::DomainPack;
 use normadb_types::ErrorCode;
 
+fn edge_allows(p: &DomainPack, edge: &str, src: &str, dst: &str) -> bool {
+    p.edge_allows_src(edge, src) && p.edge_allows_dst(edge, dst)
+}
+
 #[test]
 fn legal_pack_parses_and_validates() {
     let p = DomainPack::parse(LEGAL).unwrap();
@@ -55,8 +59,8 @@ fn legal_pack_parses_and_validates() {
     assert_eq!(p.tier_by_name("counsel"), Some(30));
     assert_eq!(p.tier_by_rank(20).unwrap().name, "reviewed");
     assert!(p.tier_by_rank(25).is_none());
-    assert_eq!(p.flag_bit_by_name("translation"), Some(8));
-    assert_eq!(p.flag_bit_by_name("reverify_needed"), Some(0));
+    assert_eq!(p.flag_mask("translation"), Some(1 << 8));
+    assert_eq!(p.flag_mask("reverify_needed"), Some(1));
     assert_eq!(p.flag_name_by_bit(9), Some("transitional"));
     assert_eq!(p.flag_name_by_bit(0), Some("reverify_needed"));
     assert_eq!(p.flag_mask("transitional"), Some(1 << 9));
@@ -90,15 +94,15 @@ fn legal_pack_parses_and_validates() {
     assert_eq!(vs.clip, ClipSpec::Auto);
     assert_eq!(vs.resolved_clip().to_bits(), 0.125f32.to_bits());
 
-    assert!(p.edge_allows_endpoints("part_of", "statute_section", "instrument"));
-    assert!(p.edge_allows_endpoints("part_of", "judgment", "instrument"));
-    assert!(p.edge_allows_endpoints("part_of", "instrument", "instrument"));
-    assert!(!p.edge_allows_endpoints("part_of", "holding", "instrument"));
-    assert!(!p.edge_allows_endpoints("part_of", "statute_section", "court"));
-    assert!(p.edge_allows_endpoints("cites", "holding", "guidance"));
-    assert!(!p.edge_allows_endpoints("cites", "court", "guidance"));
-    assert!(!p.edge_allows_endpoints("nope", "holding", "guidance"));
-    assert!(!p.edge_allows_endpoints("cites", "nope", "guidance"));
+    assert!(edge_allows(&p, "part_of", "statute_section", "instrument"));
+    assert!(edge_allows(&p, "part_of", "judgment", "instrument"));
+    assert!(edge_allows(&p, "part_of", "instrument", "instrument"));
+    assert!(!edge_allows(&p, "part_of", "holding", "instrument"));
+    assert!(!edge_allows(&p, "part_of", "statute_section", "court"));
+    assert!(edge_allows(&p, "cites", "holding", "guidance"));
+    assert!(!edge_allows(&p, "cites", "court", "guidance"));
+    assert!(!edge_allows(&p, "nope", "holding", "guidance"));
+    assert!(!edge_allows(&p, "cites", "nope", "guidance"));
 
     let r = &d.rerank;
     assert_eq!(r.authority_bonus(100), 4_000_000);
@@ -107,10 +111,6 @@ fn legal_pack_parses_and_validates() {
     assert_eq!(r.recency_bonus(10), 500_000);
     assert_eq!(r.recency_bonus(731), 0);
 
-    assert_eq!(
-        p.storage_path(),
-        format!("packs/{}.toml", p.hash().to_hex())
-    );
     assert_eq!(p.toml(), LEGAL);
 }
 
@@ -149,7 +149,12 @@ fn clinical_pack_parses_and_validates() {
     );
     assert_eq!(d.rerank.recency_bonus(400), 500_000);
     assert_eq!(d.rerank.recency_bonus(365), 1_500_000);
-    assert!(p.edge_allows_endpoints("withdraws", "safety_communication", "product"));
+    assert!(edge_allows(
+        &p,
+        "withdraws",
+        "safety_communication",
+        "product"
+    ));
     assert_ne!(p.hash(), DomainPack::parse(LEGAL).unwrap().hash());
 }
 
@@ -214,8 +219,14 @@ fn toml_syntax_error_is_invalid_request() {
 fn reference_packs_declare_assertion() {
     let legal = DomainPack::parse(LEGAL).unwrap();
     let clinical = DomainPack::parse(CLINICAL).unwrap();
-    assert_eq!(legal.assertion_label(), Some("published_at"));
-    assert_eq!(clinical.assertion_label(), Some("published_at"));
+    assert_eq!(
+        legal.definition().assertion.label.as_deref(),
+        Some("published_at")
+    );
+    assert_eq!(
+        clinical.definition().assertion.label.as_deref(),
+        Some("published_at")
+    );
 
     for e in &legal.definition().edge_kind {
         assert_eq!(
@@ -225,15 +236,8 @@ fn reference_packs_declare_assertion() {
             e.name
         );
     }
-    assert_eq!(
-        legal.edge_assertion("overrules"),
-        Some(AssertionRequirement::Required)
-    );
-    assert_eq!(
-        legal.edge_assertion("cites"),
-        Some(AssertionRequirement::Optional)
-    );
-    assert_eq!(legal.edge_assertion("nope"), None);
+    assert!(legal.is_edge_assertion_required("overrules"));
+    assert!(!legal.is_edge_assertion_required("cites"));
     assert!(!legal.is_edge_assertion_required("nope"));
 
     for k in &legal.definition().node_kind {
@@ -245,16 +249,13 @@ fn reference_packs_declare_assertion() {
     assert_eq!(legal.supersession("nope"), None);
     assert_eq!(clinical.supersession("safety_communication"), Some(false));
     assert_eq!(clinical.supersession("label_section"), Some(true));
-    assert_eq!(
-        clinical.node_assertion("label_section"),
-        Some(AssertionRequirement::Optional)
-    );
+    assert!(!clinical.is_node_assertion_required("label_section"));
 }
 
 #[test]
 fn assertion_table_and_kind_requirements_are_optional() {
     let p = DomainPack::parse(MINIMAL).unwrap();
-    assert_eq!(p.assertion_label(), None);
+    assert_eq!(p.definition().assertion.label.as_deref(), None);
     assert!(p.definition().assertion.is_default());
     assert!(!p.is_node_assertion_required("section"));
     assert!(!p.is_edge_assertion_required("overrules"));
@@ -275,7 +276,7 @@ fn assertion_table_and_kind_requirements_are_optional() {
         "normadb = \"0.1\"\n\n[assertion]\nlabel = \"filed_at\"\n",
     );
     let p = DomainPack::parse(&text).unwrap();
-    assert_eq!(p.assertion_label(), Some("filed_at"));
+    assert_eq!(p.definition().assertion.label.as_deref(), Some("filed_at"));
     assert!(p.is_node_assertion_required("section"));
     assert!(!p.is_node_assertion_required("term"));
     assert_eq!(p.supersession("section"), Some(false));
@@ -287,5 +288,13 @@ fn assertion_table_and_kind_requirements_are_optional() {
         "normadb = \"0.1\"\n",
         "normadb = \"0.1\"\n\n[assertion]\n",
     );
-    assert_eq!(DomainPack::parse(&empty).unwrap().assertion_label(), None);
+    assert_eq!(
+        DomainPack::parse(&empty)
+            .unwrap()
+            .definition()
+            .assertion
+            .label
+            .as_deref(),
+        None
+    );
 }

@@ -23,6 +23,7 @@ from normadb import (
     NormaClient,
     NormaError,
     NormaTimeoutError,
+    UnavailableError,
     encode_vector,
 )
 from normadb.changeset import TABLES
@@ -511,6 +512,70 @@ class BatchRejection(BatchServerMixin):
         self.assertEqual(cm.exception.status, 409)
         with self.assertRaises(InvalidRequestError):
             b.commit()
+
+
+class BatchCommitFailure(BatchServerMixin):
+    """The first commit fails ``unavailable`` and leaves the batch open; the
+    second one lands."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.commits = 0
+        self.server.route("POST", P + r"/(\w+)/commit", self._commit)
+
+    def _commit(self, _rec: Any, _m: Any) -> Any:
+        self.commits += 1
+        self.polls = 0
+        return Reply(202, {"batch_id": BATCH, "state": "queued", "error": None})
+
+    def _status(self, rec: Any, m: Any) -> Any:
+        if self.commits == 1:
+            return {"batch_id": BATCH, "state": "open", "tx": None, "assigned": {}, "triggered": 0,
+                    "error": {"code": "unavailable", "message": "timed out", "details": []}}
+        return super()._status(rec, m)
+
+    def staged(self, b: Any, uri: str = "/n") -> None:
+        cs = b.changeset()
+        cs.node(uri, kind="k")
+        b.add_changeset(cs)
+
+    def test_commit_raises_at_once_and_can_be_repeated(self) -> None:
+        b = self.batch()
+        self.staged(b)
+        with self.assertRaises(UnavailableError) as cm:
+            b.commit()
+        self.assertEqual((cm.exception.status, cm.exception.message), (503, "timed out"))
+        self.assertEqual(b.state, "open")
+        assert b.last_status is not None
+        self.assertTrue(b.last_status.commit_failed and b.last_status.done)
+        with self.assertRaisesRegex(InvalidRequestError, "commit it again or discard it"):
+            self.staged(b, "/late")
+        self.assertEqual(b.pending_rows, 0)
+        self.assertEqual(b.commit().tx, 43)
+        self.assertEqual(b.state, "committed")
+        self.assertEqual(len(self.uploads("nodes")), 1)
+
+    def test_leaving_the_block_keeps_the_batch(self) -> None:
+        for inside in (True, False):
+            with self.subTest(inside=inside):
+                self.commits = 0
+                with self.assertRaises(UnavailableError):
+                    with self.batch() as b:
+                        self.staged(b)
+                        if inside:
+                            b.commit()
+                self.assertEqual(self.server.find("DELETE", f"{P}/{BATCH}"), [])
+                self.assertEqual(self.commits, 1)
+                self.assertEqual(b.commit().tx, 43)
+
+    def test_discard_still_works(self) -> None:
+        b = self.batch()
+        self.staged(b)
+        with self.assertRaises(UnavailableError):
+            b.commit()
+        b.discard()
+        self.assertEqual(self.server.calls()[-1], ("DELETE", f"{P}/{BATCH}"))
+        self.assertEqual(b.state, "discarded")
 
 
 class BatchDiscardAndTimeouts(BatchServerMixin):

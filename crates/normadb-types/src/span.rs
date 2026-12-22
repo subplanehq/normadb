@@ -25,29 +25,6 @@ impl LocalSpan {
         }
     }
 
-    /// The exclusive end offset; `None` if it overflows `u32`.
-    #[must_use]
-    #[inline]
-    pub const fn checked_end(&self) -> Option<u32> {
-        self.byte_start.checked_add(self.byte_len)
-    }
-
-    /// The byte range as `usize` offsets.
-    ///
-    /// # Errors
-    ///
-    /// `invariant_violation` (K4) when the end overflows `u32`.
-    pub fn range(&self) -> Result<std::ops::Range<usize>> {
-        let end = self
-            .checked_end()
-            .ok_or_else(|| NormaError::invariant("K4", "span end overflows u32"))?;
-        let start = usize::try_from(self.byte_start)
-            .map_err(|_| NormaError::invariant("K4", "span start exceeds usize"))?;
-        let end = usize::try_from(end)
-            .map_err(|_| NormaError::invariant("K4", "span end exceeds usize"))?;
-        Ok(start..end)
-    }
-
     /// Checks K4: the span lies within `text` and both ends fall on UTF-8
     /// character boundaries.
     ///
@@ -56,13 +33,15 @@ impl LocalSpan {
     /// `invariant_violation` (K4) when the span overflows, ends past the
     /// text, or splits a UTF-8 character.
     pub fn validate_against_text(&self, text: &str) -> Result<()> {
-        self.checked_range(text).map(drop)
-    }
-
-    /// The K4-checked range of the span within `text`.
-    fn checked_range(&self, text: &str) -> Result<std::ops::Range<usize>> {
-        let r = self.range()?;
-        if r.end > text.len() {
+        let end = self
+            .byte_start
+            .checked_add(self.byte_len)
+            .ok_or_else(|| NormaError::invariant("K4", "span end overflows u32"))?;
+        let start = usize::try_from(self.byte_start)
+            .map_err(|_| NormaError::invariant("K4", "span start exceeds usize"))?;
+        let end = usize::try_from(end)
+            .map_err(|_| NormaError::invariant("K4", "span end exceeds usize"))?;
+        if end > text.len() {
             return Err(NormaError::invariant(
                 "K4",
                 format!(
@@ -73,7 +52,7 @@ impl LocalSpan {
                 ),
             ));
         }
-        if !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
             return Err(NormaError::invariant(
                 "K4",
                 format!(
@@ -82,18 +61,7 @@ impl LocalSpan {
                 ),
             ));
         }
-        Ok(r)
-    }
-
-    /// The text the span covers, after checking K4.
-    ///
-    /// # Errors
-    ///
-    /// As [`LocalSpan::validate_against_text`].
-    pub fn slice<'a>(&self, text: &'a str) -> Result<&'a str> {
-        let r = self.checked_range(text)?;
-        text.get(r)
-            .ok_or_else(|| NormaError::invariant("K4", "span is not a valid slice of the text"))
+        Ok(())
     }
 }
 
@@ -120,32 +88,13 @@ impl Span {
         }
     }
 
-    /// The byte range without the version.
-    #[must_use]
-    #[inline]
-    pub const fn local(&self) -> LocalSpan {
-        LocalSpan {
-            byte_start: self.byte_start,
-            byte_len: self.byte_len,
-        }
-    }
-
     /// Checks K4 against the text of `version_id`.
     ///
     /// # Errors
     ///
     /// As [`LocalSpan::validate_against_text`].
     pub fn validate_against_text(&self, text: &str) -> Result<()> {
-        self.local().validate_against_text(text)
-    }
-
-    /// The text the span covers, after checking K4.
-    ///
-    /// # Errors
-    ///
-    /// As [`LocalSpan::validate_against_text`].
-    pub fn slice<'a>(&self, text: &'a str) -> Result<&'a str> {
-        self.local().slice(text)
+        LocalSpan::new(self.byte_start, self.byte_len).validate_against_text(text)
     }
 }
 
@@ -157,9 +106,11 @@ mod tests {
     fn k4_bounds_and_boundaries() {
         let text = "aé€😀";
         let v = VersionId::new(1).unwrap();
-        assert_eq!(Span::new(v, 0, 10).slice(text).unwrap(), text);
-        assert_eq!(Span::new(v, 1, 2).slice(text).unwrap(), "é");
-        assert_eq!(Span::new(v, 10, 0).slice(text).unwrap(), "");
+        for (start, len) in [(0, 10), (1, 2), (3, 3), (10, 0)] {
+            Span::new(v, start, len)
+                .validate_against_text(text)
+                .unwrap();
+        }
         assert!(Span::new(v, 2, 1).validate_against_text(text).is_err());
         assert!(Span::new(v, 0, 2).validate_against_text(text).is_err());
         assert!(Span::new(v, 0, 11).validate_against_text(text).is_err());
@@ -168,7 +119,6 @@ mod tests {
             .validate_against_text(text)
             .unwrap_err();
         assert_eq!(e.details()[0].rule.as_deref(), Some("K4"));
-        assert_eq!(LocalSpan::new(3, 3).slice(text).unwrap(), "€");
     }
 
     #[test]

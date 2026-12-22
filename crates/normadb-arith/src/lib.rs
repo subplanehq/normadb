@@ -9,8 +9,8 @@
 //!
 //! Modules:
 //!
-//! * [`int`]: checked integer arithmetic, floor division, `div_round`, `isqrt`
-//!   (spec 09 §4);
+//! * [`int`]: floor division, `div_round`, `isqrt` and the checked arithmetic
+//!   the other modules use (spec 09 §4);
 //! * [`vector`]: SQ8 quantization and integer dot products (spec 09 §5);
 //! * [`bm25`]: Q32.32 logarithm and fixed-point BM25 (spec 09 §6);
 //! * [`rrf`]: reciprocal-rank fusion (spec 09 §7);

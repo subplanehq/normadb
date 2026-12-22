@@ -36,13 +36,6 @@ pub struct ShadowRecord {
 }
 
 impl ShadowRecord {
-    /// `from ≤ day < to`.
-    #[must_use]
-    #[inline]
-    pub const fn contains(&self, day: Day) -> bool {
-        self.from.0 <= day.0 && day.0 < self.to.0
-    }
-
     /// Whether the record is active under `cutoff`: always when unbounded,
     /// otherwise when `a ≤ cutoff`.
     #[must_use]
@@ -75,7 +68,7 @@ impl ResolutionMember {
     /// `valid_from ≤ day < valid_to`.
     #[must_use]
     #[inline]
-    pub const fn covers(&self, day: Day) -> bool {
+    const fn covers(&self, day: Day) -> bool {
         self.valid_from.0 <= day.0 && day.0 < self.valid_to.0
     }
 
@@ -259,7 +252,7 @@ fn paint_cover(cov: &mut BTreeMap<Day, Option<Day>>, vf: Day, vt: Day, a: Day) {
 /// superseded on `day` under `cutoff`.
 #[must_use]
 #[inline]
-pub fn is_superseded(shadows: &[ShadowRecord], day: Day, cutoff: Option<Day>) -> bool {
+fn is_superseded(shadows: &[ShadowRecord], day: Day, cutoff: Option<Day>) -> bool {
     let i = shadows.partition_point(|r| r.to <= day);
     shadows
         .get(i)
@@ -419,22 +412,6 @@ pub fn brute_force_winner(
     }
 }
 
-/// [`brute_force_winner`], but `None` when the winner is void: the version
-/// of the key that is eligible-by-time on `day`, if any.
-#[must_use]
-pub fn brute_force_eligible_winner(
-    members: &[ResolutionMember],
-    day: Day,
-    cutoff: Option<Day>,
-) -> Option<VersionId> {
-    let id = brute_force_winner(members, day, cutoff)?;
-    members
-        .iter()
-        .find(|m| m.version_id == id)
-        .filter(|m| !m.void)
-        .map(|m| m.version_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,13 +520,9 @@ mod tests {
             [(Day(0), Day(10)), (Day(20), DAY_MAX)]
         );
         assert_eq!(brute_force_winner(&set, Day(15), None), Some(vid(2)));
-        assert_eq!(brute_force_eligible_winner(&set, Day(15), None), None);
+        assert_eq!(brute_force_winner(&set, Day(25), None), Some(vid(1)));
         assert_eq!(
-            brute_force_eligible_winner(&set, Day(25), None),
-            Some(vid(1))
-        );
-        assert_eq!(
-            brute_force_eligible_winner(&set, Day(15), Some(Day(4))),
+            brute_force_winner(&set, Day(15), Some(Day(4))),
             Some(vid(1))
         );
         assert!(is_effective(
@@ -582,19 +555,17 @@ mod tests {
             effective_end_unbounded(Day(0), DAY_MAX, &sh[1]),
             (Day(30), false)
         );
-        assert_eq!(
-            brute_force_eligible_winner(&set, Day(5), Some(Day(5))),
-            Some(vid(1))
-        );
-        assert_eq!(brute_force_eligible_winner(&set, Day(5), None), None);
-        assert_eq!(
-            brute_force_eligible_winner(&set, Day(35), None),
-            Some(vid(3))
-        );
-        assert_eq!(
-            brute_force_eligible_winner(&set, Day(35), Some(Day(15))),
-            None
-        );
+        for (day, cutoff, winner) in [
+            (5, Some(Day(5)), 1),
+            (5, None, 2),
+            (35, None, 3),
+            (35, Some(Day(15)), 2),
+        ] {
+            assert_eq!(
+                brute_force_winner(&set, Day(day), cutoff),
+                Some(vid(winner))
+            );
+        }
     }
 
     #[test]
@@ -815,11 +786,6 @@ mod tests {
                         brute_force_winner(&set, d, c),
                         "{set:?} day {d:?} cutoff {c:?}"
                     );
-                    let eligible = winners
-                        .first()
-                        .filter(|id| set.iter().any(|m| m.version_id == **id && !m.void))
-                        .copied();
-                    assert_eq!(eligible, brute_force_eligible_winner(&set, d, c));
                 }
                 for (m, s) in set.iter().zip(&sh) {
                     let iv = effective_intervals(m.valid_from, m.valid_to, m.asserted_at, s, c);
@@ -852,7 +818,9 @@ mod tests {
                 for &d in &days {
                     let exact = is_effective(m.valid_from, m.valid_to, m.asserted_at, s, d, None);
                     let fast = if frag {
-                        m.valid_from <= d && d < m.valid_to && !s.iter().any(|r| r.contains(d))
+                        m.valid_from <= d
+                            && d < m.valid_to
+                            && !s.iter().any(|r| r.from <= d && d < r.to)
                     } else {
                         m.valid_from <= d && d < eto
                     };

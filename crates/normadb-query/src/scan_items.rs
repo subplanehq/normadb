@@ -3,8 +3,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt};
-use normadb_canonical::{EdgeRow, MentionRow};
+use normadb_canonical::MentionRow;
 use normadb_types::{EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId};
 use normadb_write::build::{blank_mention, blank_source, DatabaseSnapshot};
 
@@ -21,7 +20,8 @@ mod filter;
 pub(crate) use filter::validate;
 use filter::{EndMatches, Filter};
 
-const ROW_CONCURRENCY: usize = 16;
+/// Edges whose ends' nodes are read together to test an unexpanded prefix.
+const PREFIX_EDGE_CHUNK: usize = 1_024;
 
 /// The most edges one page of an edge scan examines when it walks every
 /// edge in ID order for an unexpanded prefix endpoint, unless it counts
@@ -337,12 +337,18 @@ async fn add_prefixed(
     seen: &mut EndMatches,
     hits: &mut Hits<EdgeHead>,
 ) -> Result<()> {
-    for h in listed {
+    for chunk in listed.chunks(PREFIX_EDGE_CHUNK) {
         if hits.done() {
             break;
         }
-        if f.prefixes_match(view, &h, seen).await? {
-            hits.add(after.is_none_or(|a| h.id > a), || h);
+        view.node_infos(&f.prefix_nodes(view, chunk)).await?;
+        for h in chunk {
+            if hits.done() {
+                break;
+            }
+            if f.prefixes_match(view, h, seen).await? {
+                hits.add(after.is_none_or(|a| h.id > a), || *h);
+            }
         }
     }
     Ok(())
@@ -654,19 +660,6 @@ async fn node_out_of(view: &View, node: Option<NodeId>) -> Result<Option<NodeOut
     view.node_out(survivor).await.map(Some)
 }
 
-async fn mention_target(view: &View, m: MentionId) -> Result<Option<NodeId>> {
-    match &view.mode {
-        Mode::Reconstructed(snap) => Ok(snap.mention_target(m)),
-        Mode::Index => Ok(view
-            .commit
-            .mention_index()
-            .await?
-            .and_then(|idx| idx.gate(m))
-            .filter(|g| !g.gone)
-            .and_then(|g| g.node)),
-    }
-}
-
 fn readable_span(view: &View, s: &Span) -> bool {
     view.find_version(s.version_id)
         .and_then(|v| view.visible_any_time_vstate(v))
@@ -681,20 +674,27 @@ async fn edge_rows(
     max_bytes: u32,
 ) -> Result<(Vec<ScanEdgeRow>, u32)> {
     let heads = heads.get(..limit.min(heads.len())).unwrap_or_default();
-    let reads: Vec<_> = heads.iter().map(|h| view.edge_row(h.id)).collect();
-    let rows: Vec<Arc<EdgeRow>> = futures::stream::iter(reads)
-        .buffered(ROW_CONCURRENCY)
-        .try_collect()
-        .await?;
+    let ids: Vec<EdgeId> = heads.iter().map(|h| h.id).collect();
+    let rows = view.edge_rows(&ids).await?;
     let mut details = view.edge_details_batch(&rows, projection).await?;
+    let mut dst_nodes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        dst_nodes.push(match (row.dst_node, row.dst_mention) {
+            (Some(n), _) => Some(n),
+            (None, Some(m)) => view.mention_target(m).await?,
+            (None, None) => None,
+        });
+    }
+    let ends: Vec<NodeId> = rows
+        .iter()
+        .map(|r| r.src_node)
+        .chain(dst_nodes.iter().copied().flatten())
+        .map(|n| view.redirects.resolve(n))
+        .collect();
+    view.node_infos(&ends).await?;
     let mut out = Vec::with_capacity(heads.len());
     let mut budget = PageBudget::new(max_bytes);
-    for (h, row) in heads.iter().zip(rows) {
-        let dst_node = match (row.dst_node, row.dst_mention) {
-            (Some(n), _) => Some(n),
-            (None, Some(m)) => mention_target(view, m).await?,
-            (None, None) => None,
-        };
+    for ((h, row), dst_node) in heads.iter().zip(rows).zip(dst_nodes) {
         let src = view.node_out(view.redirects.resolve(row.src_node)).await?;
         let dst = node_out_of(view, dst_node).await?;
         let r = ScanEdgeRow {
@@ -755,6 +755,11 @@ async fn mention_rows(
                 .zip(rows.into_iter().map(Arc::unwrap_or_clone)),
         );
     }
+    let nodes: Vec<NodeId> = items
+        .iter()
+        .filter_map(|(head, _)| head.node.map(|n| view.redirects.resolve(n)))
+        .collect();
+    view.node_infos(&nodes).await?;
     let mut out = Vec::with_capacity(items.len());
     let mut budget = PageBudget::new(max_bytes);
     for (head, loc) in items {

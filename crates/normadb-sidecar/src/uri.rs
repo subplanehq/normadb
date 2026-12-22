@@ -17,7 +17,7 @@ use crate::container::{ContainerParams, NrmxWriter, SidecarKind};
 use crate::le::{corrupt, invalid, rd_u16, to_u64, try_rd_u16, u64_at, u64_to_usize};
 
 /// URIs per index block.
-pub const URI_BLOCK: usize = 32;
+pub(crate) const URI_BLOCK: usize = 32;
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -121,7 +121,7 @@ fn decode_from(b: &[u8], pos: usize, prev: &[u8], cur: &mut Vec<u8>) -> Result<D
 }
 
 /// Index blocks per page of a paged `ustr` (2,048 URIs).
-pub const URI_PAGE_BLOCKS: usize = 64;
+pub(crate) const URI_PAGE_BLOCKS: usize = 64;
 
 /// Checks a whole `ustr` against `uidx`: every index block starts at its
 /// offset with `shared = 0`, every URI is UTF-8, maps to a node and sorts

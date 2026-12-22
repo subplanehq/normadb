@@ -1,7 +1,7 @@
 //! Power loss during a write-ahead log commit on a `file://` store: a child
 //! commits through the WAL and a probe stops it after every durable and
-//! best-effort write step, first dropping every effect not yet synced. The
-//! reopened store must expose either the last acknowledged commit or that
+//! best-effort write step. Once it is gone, every effect it had not synced
+//! is dropped. The reopened store must expose either the last acknowledged commit or that
 //! commit plus the single in-flight one, with every file the manifest names
 //! durable and every view and change log readable. A rollback syncs its
 //! change log beside its WAL files, so how many steps a run takes varies by
@@ -38,6 +38,8 @@ const CUT_EXIT_CODE: i32 = 86;
 const ACK_MARKER: &str = "wal-power-loss-ack=";
 const BASELINE_MARKER: &str = "wal-power-loss-baseline=";
 const STEPS_MARKER: &str = "wal-power-loss-steps=";
+const LOST_CONTENT_MARKER: &str = "wal-power-loss-content=";
+const LOST_ENTRY_MARKER: &str = "wal-power-loss-entry=";
 const COMMITS: u64 = 4;
 
 #[derive(Debug, Default)]
@@ -80,19 +82,12 @@ impl Unsynced {
         }
     }
 
-    fn lose(&self) {
+    fn report(&self) {
         for file in &self.contents {
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(file) {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                f.set_len(len / 2).unwrap();
-            }
+            report(&format!("{LOST_CONTENT_MARKER}{}", file.display()));
         }
-        for entry in self.entries.iter().rev() {
-            if entry.is_dir() {
-                std::fs::remove_dir_all(entry).unwrap();
-            } else if entry.exists() {
-                std::fs::remove_file(entry).unwrap();
-            }
+        for entry in &self.entries {
+            report(&format!("{LOST_ENTRY_MARKER}{}", entry.display()));
         }
     }
 }
@@ -123,10 +118,10 @@ impl LocalWriteProbe for PowerCut {
         state.apply(step);
         state.steps += 1;
         if Some(state.steps) == state.cut_after {
-            state.lose();
-            drop(state);
+            state.report();
             std::process::exit(CUT_EXIT_CODE);
         }
+        drop(state);
     }
 }
 
@@ -214,6 +209,27 @@ struct ChildRun {
     acked: Vec<u64>,
     baseline: u64,
     steps: Option<u64>,
+    lost_contents: Vec<PathBuf>,
+    lost_entries: Vec<PathBuf>,
+    stderr: String,
+}
+
+impl ChildRun {
+    fn lose_unsynced(&self) {
+        for file in &self.lost_contents {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(file) {
+                let len = f.metadata().unwrap().len();
+                f.set_len(len / 2).unwrap();
+            }
+        }
+        for entry in self.lost_entries.iter().rev() {
+            if entry.is_dir() {
+                std::fs::remove_dir_all(entry).unwrap();
+            } else if entry.exists() {
+                std::fs::remove_file(entry).unwrap();
+            }
+        }
+    }
 }
 
 fn run_child(dir: &Path, cut_after: Option<u64>) -> ChildRun {
@@ -229,6 +245,8 @@ fn run_child(dir: &Path, cut_after: Option<u64>) -> ChildRun {
     let mut acked = Vec::new();
     let mut baseline = None;
     let mut steps = None;
+    let mut lost_contents = Vec::new();
+    let mut lost_entries = Vec::new();
     for line in stdout.lines() {
         if let Some((_, n)) = line.split_once(ACK_MARKER) {
             acked.push(n.trim().parse().unwrap());
@@ -236,6 +254,10 @@ fn run_child(dir: &Path, cut_after: Option<u64>) -> ChildRun {
             baseline = Some(n.trim().parse().unwrap());
         } else if let Some((_, n)) = line.split_once(STEPS_MARKER) {
             steps = Some(n.trim().parse().unwrap());
+        } else if let Some((_, file)) = line.split_once(LOST_CONTENT_MARKER) {
+            lost_contents.push(PathBuf::from(file));
+        } else if let Some((_, entry)) = line.split_once(LOST_ENTRY_MARKER) {
+            lost_entries.push(PathBuf::from(entry));
         }
     }
     ChildRun {
@@ -243,6 +265,9 @@ fn run_child(dir: &Path, cut_after: Option<u64>) -> ChildRun {
         acked,
         baseline: baseline.expect("the child reports its setup head"),
         steps,
+        lost_contents,
+        lost_entries,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
 }
 
@@ -338,8 +363,12 @@ fn acknowledged_wal_commits_survive_power_loss_after_every_write_step() {
         let run = run_child(dir.path(), Some(cut));
         assert!(
             run.code == Some(CUT_EXIT_CODE) || run.steps.is_some_and(|s| s < cut),
-            "cut {cut}: the child did not stop at the cut"
+            "cut {cut}: the child exited with {:?} after {:?} steps: {}",
+            run.code,
+            run.steps,
+            run.stderr
         );
+        run.lose_unsynced();
         runtime.block_on(verify_visible_log(
             dir.path(),
             cut,

@@ -38,22 +38,8 @@ impl BitmapDirectoryBuilder {
     }
 
     /// Sets the bitmap named `key` (replacing any previous one).
-    pub fn set(&mut self, key: impl Into<Vec<u8>>, bitmap: RoaringBitmap) {
+    pub(crate) fn set(&mut self, key: impl Into<Vec<u8>>, bitmap: RoaringBitmap) {
         self.entries.insert(key.into(), bitmap);
-    }
-
-    /// The number of keys.
-    #[must_use]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// True if there are no keys.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     /// Encodes `(dir, data)`.
@@ -89,9 +75,9 @@ struct DirEntry {
 
 /// A parsed bitmap directory over its `dir` and `data` sections.
 ///
-/// Each bitmap is decoded at most once through [`BitmapDirectory::decoded`]
-/// and kept beside its bytes, so the memo is bounded by the directory
-/// itself; clones share it.
+/// A bitmap that queries read repeatedly is decoded at most once and kept
+/// beside its bytes, so the memo is bounded by the directory itself; clones
+/// share it.
 #[derive(Clone, Debug)]
 pub struct BitmapDirectory {
     dir: Bytes,
@@ -204,7 +190,7 @@ impl BitmapDirectory {
     /// # Errors
     ///
     /// `corrupt` when the stored bitmap does not deserialize.
-    pub fn decoded(&self, key: &[u8]) -> Result<Option<&RoaringBitmap>> {
+    pub(crate) fn decoded(&self, key: &[u8]) -> Result<Option<&RoaringBitmap>> {
         let Some(i) = self.index_of(key) else {
             return Ok(None);
         };

@@ -10,7 +10,7 @@ use normadb_types::{NormaError, Result};
 pub const MAX_DIM: usize = normadb_types::limits::MAX_VECTOR_DIM;
 
 /// Allowed deviation of a cosine-space vector's norm from 1 (K10).
-pub const COSINE_NORM_TOLERANCE: f64 = 1e-3;
+const COSINE_NORM_TOLERANCE: f64 = 1e-3;
 
 /// `clip = "auto"`: `4.0f32 / sqrt(dim as f32)` in single precision.
 ///

@@ -31,7 +31,8 @@ pub struct LexicalFieldDef {
     /// Analyzer per version variant / query `lang`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub analyzer_by_variant: BTreeMap<String, String>,
-    /// Field boost, at most 1000; default 100.
+    /// Field boost, at most 1000; default 100. Applied when a query is
+    /// scored: changing it rebuilds no sidecar.
     #[serde(default = "default_boost")]
     pub boost: u32,
     /// Store token positions so phrase queries can match the field;

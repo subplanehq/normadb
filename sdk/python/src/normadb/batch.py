@@ -13,7 +13,9 @@ numbering and producer), or whole tables with ``upload_table``::
     print(batch.result.tx, batch.result.version(v).id)
 
 Leaving the block normally commits (unless the batch was already committed);
-leaving it with an exception discards the batch.
+leaving it with an exception discards the batch, unless a commit of it failed
+for a reason that is not its own (:attr:`BatchStatus.commit_failed`): the server
+keeps that batch, and ``commit()`` tries again.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ PARQUET = "application/vnd.apache.parquet"
 ARROW_STREAM = "application/vnd.apache.arrow.stream"
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 
-_REJECTED_STATUS = {
+_ERROR_STATUS = {
     "invalid_request": 400,
     "unauthenticated": 401,
     "forbidden": 403,
@@ -100,6 +102,11 @@ class BatchSession(Surface[M]):
     def _mutable(self) -> None:
         if self.state not in ("new", "open"):
             raise invalid(f"batch {self.batch_id} is {self.state}; no more rows can be added")
+        if self._commit_failed():
+            raise invalid(f"a commit of batch {self.batch_id} failed; commit it again or discard it")
+
+    def _commit_failed(self) -> bool:
+        return self.last_status is not None and self.last_status.commit_failed
 
     @property
     def pending_rows(self) -> int:
@@ -214,18 +221,19 @@ class BatchSession(Surface[M]):
     def _poll(self, st: BatchStatus, until: tuple[str, ...]) -> Op[BatchStatus]:
         deadline = time.monotonic() + self.poll_timeout
         delay = self.poll_interval
-        while st.state not in until and st.state != "rejected":
+        while st.state not in until and not st.done:
             if time.monotonic() >= deadline:
                 raise NormaTimeoutError(f"batch {self.batch_id} still {st.state!r} after {self.poll_timeout}s; "
                                         "call status() or commit() again")
             yield Sleep(delay)
             delay = min(delay * 1.5, 1.0)
             st = yield from self._status()
-        if st.state == "rejected":
-            self.state = "rejected"
+        if st.state not in until:
+            if st.state == "rejected":
+                self.state = "rejected"
             err = st.error or {"code": "invariant_violation", "message": f"batch {st.batch_id} was rejected"}
             code = err.get("code") if isinstance(err.get("code"), str) else "invariant_violation"
-            raise error_from_response(_REJECTED_STATUS.get(str(code), 422), {"error": err}, tx=st.tx)
+            raise error_from_response(_ERROR_STATUS.get(str(code), 422), {"error": err}, tx=st.tx)
         return st
 
     @endpoint
@@ -252,7 +260,10 @@ class BatchSession(Surface[M]):
         """Uploads staged rows, commits and waits until the batch is
         ``committed`` (returning :attr:`result`) or ``rejected`` (raising the
         typed error with every violation). Committing again returns the
-        result again."""
+        result again. A failure that is not the batch's own (such as
+        ``unavailable``) raises its typed error too, and keeps the uploaded
+        rows: call ``commit()`` again, or ``discard()``. Repeating a commit
+        never writes the rows twice."""
         if self.state == "committed" and self.result is not None:
             return self.result
         if self.state in ("discarded", "rejected"):
@@ -279,7 +290,7 @@ class BatchSession(Surface[M]):
 
     def _exit(self, failing: bool) -> Op[None]:
         if failing:
-            if self.state in ("new", "open", "built"):
+            if self.state in ("new", "open", "built") and not self._commit_failed():
                 try:
                     yield from BatchSession.discard.op(self)
                 except NormaError:

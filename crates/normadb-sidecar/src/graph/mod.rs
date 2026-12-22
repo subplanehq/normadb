@@ -25,6 +25,4 @@ mod tests;
 
 pub use build::build_graph_direction;
 pub use reader::LazyGraphSidecar;
-pub use types::{
-    GraphDirection, GraphEdgeInput, GraphEntry, ENTRY_LEN, SKIP_MAX_RUNS, SKIP_MIN_ENTRIES,
-};
+pub use types::{GraphDirection, GraphEdgeInput, GraphEntry};

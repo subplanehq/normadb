@@ -9,9 +9,8 @@
 //! JSON form: an ISO 8601 date string `YYYY-MM-DD`. Years outside
 //! `0000..=9999` use the ISO 8601 expanded form with an explicit sign
 //! (`+12345-01-01`, `-0001-12-31`). The sentinels [`DAY_MIN`] ("unknown or
-//! unbounded start") and [`DAY_MAX`] ("still valid") are `null`; because
-//! `null` alone is ambiguous, fields deserialize it through
-//! [`serde_valid_from`] (as `DAY_MIN`) or [`serde_valid_to`] (as `DAY_MAX`).
+//! unbounded start") and [`DAY_MAX`] ("still valid") serialize as `null`; because
+//! `null` alone is ambiguous, a [`Day`] refuses to deserialize from it.
 //!
 //! [`Assertion`] is an assertion day or unknown; [`edge_covers`] is the edge
 //! coverage test under an assertion cutoff (spec 01 §5.8).
@@ -94,9 +93,6 @@ const fn days_in_month(y: i64, m: u32) -> u32 {
 }
 
 impl Day {
-    /// 1970-01-01.
-    pub const UNIX_EPOCH: Self = Self(0);
-
     /// True for [`DAY_MIN`] and [`DAY_MAX`].
     #[must_use]
     #[inline]
@@ -216,17 +212,6 @@ impl Day {
         Self::from_ymd(i64::from(date.year()), date.month(), date.day()).unwrap_or(DAY_MIN)
     }
 
-    /// Converts to a chrono date; `None` for sentinels and days outside
-    /// chrono's range.
-    #[must_use]
-    pub fn to_naive_date(self) -> Option<chrono::NaiveDate> {
-        if self.is_sentinel() {
-            return None;
-        }
-        let (y, m, d) = self.to_ymd();
-        chrono::NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, m, d)
-    }
-
     /// Adds a number of days, failing on overflow or on reaching a sentinel.
     #[must_use]
     #[inline]
@@ -287,175 +272,27 @@ impl Serialize for Day {
 }
 
 impl<'de> Deserialize<'de> for Day {
-    /// An ISO date string. `null` is rejected as ambiguous; use
-    /// [`serde_valid_from`] or [`serde_valid_to`] for fields that allow it.
+    /// An ISO date string. `null` is rejected as ambiguous.
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
         Self::parse_iso(&s).map_err(serde::de::Error::custom)
     }
 }
 
-fn deserialize_day_or<'de, D: Deserializer<'de>>(
-    d: D,
-    sentinel: Day,
-) -> std::result::Result<Day, D::Error> {
-    let s = Option::<std::borrow::Cow<'de, str>>::deserialize(d)?;
-    match s {
-        None => Ok(sentinel),
-        Some(s) => Day::parse_iso(&s).map_err(serde::de::Error::custom),
+/// Checks K5: a valid interval is half-open, `valid_from ≤ d < valid_to`,
+/// with `valid_from < valid_to`.
+///
+/// # Errors
+///
+/// `invariant_violation` (K5) unless `valid_from < valid_to`.
+pub fn validate_interval(valid_from: Day, valid_to: Day) -> Result<()> {
+    if valid_from < valid_to {
+        return Ok(());
     }
-}
-
-/// Serde adapter for a `valid_from` field: `null` (or a missing field with
-/// `#[serde(default = ...)]`) is [`DAY_MIN`].
-pub mod serde_valid_from {
-    use super::{deserialize_day_or, Day, Deserializer, Serialize, Serializer, DAY_MIN};
-
-    /// Serializes a day; sentinels as `null`.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the serializer `s` reports.
-    pub fn serialize<S: Serializer>(d: &Day, s: S) -> std::result::Result<S::Ok, S::Error> {
-        d.serialize(s)
-    }
-
-    /// Deserializes an ISO date or `null` (as [`DAY_MIN`]).
-    ///
-    /// # Errors
-    ///
-    /// A deserializer error when the value is neither `null` nor an ISO
-    /// `YYYY-MM-DD` date.
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Day, D::Error> {
-        deserialize_day_or(d, DAY_MIN)
-    }
-}
-
-/// Serde adapter for a `valid_to` field: `null` is [`DAY_MAX`].
-pub mod serde_valid_to {
-    use super::{deserialize_day_or, Day, Deserializer, Serialize, Serializer, DAY_MAX};
-
-    /// Serializes a day; sentinels as `null`.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the serializer `s` reports.
-    pub fn serialize<S: Serializer>(d: &Day, s: S) -> std::result::Result<S::Ok, S::Error> {
-        d.serialize(s)
-    }
-
-    /// Deserializes an ISO date or `null` (as [`DAY_MAX`]).
-    ///
-    /// # Errors
-    ///
-    /// A deserializer error when the value is neither `null` nor an ISO
-    /// `YYYY-MM-DD` date.
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Day, D::Error> {
-        deserialize_day_or(d, DAY_MAX)
-    }
-}
-
-const fn default_valid_from() -> Day {
-    DAY_MIN
-}
-
-const fn default_valid_to() -> Day {
-    DAY_MAX
-}
-
-/// A half-open valid interval `valid_from ≤ d < valid_to` with
-/// `valid_from < valid_to` (K5).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "RawInterval")]
-pub struct ValidInterval {
-    #[serde(with = "serde_valid_from")]
-    valid_from: Day,
-    #[serde(with = "serde_valid_to")]
-    valid_to: Day,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawInterval {
-    #[serde(with = "serde_valid_from", default = "default_valid_from")]
-    valid_from: Day,
-    #[serde(with = "serde_valid_to", default = "default_valid_to")]
-    valid_to: Day,
-}
-
-impl TryFrom<RawInterval> for ValidInterval {
-    type Error = NormaError;
-
-    fn try_from(r: RawInterval) -> Result<Self> {
-        Self::new(r.valid_from, r.valid_to)
-    }
-}
-
-impl ValidInterval {
-    /// Every day: `[DAY_MIN, DAY_MAX)`.
-    pub const ALL: Self = Self {
-        valid_from: DAY_MIN,
-        valid_to: DAY_MAX,
-    };
-
-    /// An interval; fails with an invariant violation (K5) unless
-    /// `valid_from < valid_to`.
-    ///
-    /// # Errors
-    ///
-    /// `invariant_violation` (K5) unless `valid_from < valid_to`.
-    pub fn new(valid_from: Day, valid_to: Day) -> Result<Self> {
-        if valid_from < valid_to {
-            Ok(Self {
-                valid_from,
-                valid_to,
-            })
-        } else {
-            Err(NormaError::invariant(
-                "K5",
-                format!("valid_from {valid_from} must be before valid_to {valid_to}"),
-            ))
-        }
-    }
-
-    /// The inclusive start.
-    #[must_use]
-    #[inline]
-    pub const fn valid_from(&self) -> Day {
-        self.valid_from
-    }
-
-    /// The exclusive end.
-    #[must_use]
-    #[inline]
-    pub const fn valid_to(&self) -> Day {
-        self.valid_to
-    }
-
-    /// `valid_from ≤ day < valid_to`.
-    #[must_use]
-    #[inline]
-    pub const fn contains(&self, day: Day) -> bool {
-        self.valid_from.0 <= day.0 && day.0 < self.valid_to.0
-    }
-
-    /// True when the two intervals share at least one day.
-    #[must_use]
-    #[inline]
-    pub const fn overlaps(&self, other: &Self) -> bool {
-        self.valid_from.0 < other.valid_to.0 && other.valid_from.0 < self.valid_to.0
-    }
-
-    /// The common days of two intervals, if any.
-    #[must_use]
-    pub fn intersection(&self, other: &Self) -> Option<Self> {
-        let from = self.valid_from.max(other.valid_from);
-        let to = self.valid_to.min(other.valid_to);
-        (from < to).then_some(Self {
-            valid_from: from,
-            valid_to: to,
-        })
-    }
+    Err(NormaError::invariant(
+        "K5",
+        format!("valid_from {valid_from} must be before valid_to {valid_to}"),
+    ))
 }
 
 /// An assertion day (spec 01 §5.5): when the outside authority published,
@@ -471,8 +308,7 @@ impl ValidInterval {
 ///
 /// `Ord` is the raw `i32` order, so unknown sorts **first**. It exists for
 /// keyed containers and binary layouts only; result ordering uses
-/// [`Assertion::cmp_asc_nulls_last`] or [`Assertion::cmp_desc_nulls_last`],
-/// and supersession compares known days only.
+/// [`Assertion::cmp_asc_nulls_last`], and supersession compares known days only.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Assertion(i32);
 
@@ -594,18 +430,6 @@ impl Assertion {
             (None, None) => Ordering::Equal,
         }
     }
-
-    /// Descending by day, unknown last (`NULLS LAST`).
-    #[must_use]
-    #[inline]
-    pub fn cmp_desc_nulls_last(self, other: Self) -> Ordering {
-        match (self.as_day(), other.as_day()) {
-            (Some(a), Some(b)) => b.cmp(&a),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        }
-    }
 }
 
 impl From<Option<Day>> for Assertion {
@@ -694,25 +518,6 @@ impl TimestampUs {
     pub fn now() -> Self {
         Self(chrono::Utc::now().timestamp_micros())
     }
-
-    /// The raw microsecond count.
-    #[must_use]
-    #[inline]
-    pub const fn as_micros(self) -> i64 {
-        self.0
-    }
-
-    /// Converts to a chrono UTC timestamp, if in range.
-    #[must_use]
-    pub fn to_datetime(self) -> Option<chrono::DateTime<chrono::Utc>> {
-        chrono::DateTime::from_timestamp_micros(self.0)
-    }
-
-    /// Converts from a chrono UTC timestamp.
-    #[must_use]
-    pub fn from_datetime(dt: chrono::DateTime<chrono::Utc>) -> Self {
-        Self(dt.timestamp_micros())
-    }
 }
 
 #[cfg(test)]
@@ -772,7 +577,6 @@ mod tests {
         while d < 3_000_000 {
             let nd = epoch + chrono::Duration::days(i64::from(d));
             assert_eq!(Day::from_naive_date(nd), Day(d));
-            assert_eq!(Day(d).to_naive_date().unwrap(), nd);
             assert_eq!(
                 Day(d).to_iso_string().unwrap(),
                 nd.format("%Y-%m-%d").to_string()
@@ -787,48 +591,23 @@ mod tests {
         assert_eq!(DAY_MAX.to_iso_string(), None);
         assert_eq!(serde_json::to_string(&DAY_MAX).unwrap(), "null");
         assert!(serde_json::from_str::<Day>("null").is_err());
-        assert_eq!(DAY_MAX.to_naive_date(), None);
         assert_eq!(Day(i32::MAX - 1).checked_add_days(1), None);
     }
 
     #[test]
     fn intervals() {
-        let a = ValidInterval::new(Day(10), Day(20)).unwrap();
-        assert!(a.contains(Day(10)) && a.contains(Day(19)) && !a.contains(Day(20)));
-        assert!(!a.contains(Day(9)));
-        let b = ValidInterval::new(Day(20), DAY_MAX).unwrap();
-        assert!(!a.overlaps(&b) && !b.overlaps(&a));
-        let c = ValidInterval::new(Day(19), Day(21)).unwrap();
-        assert!(a.overlaps(&c) && c.overlaps(&b));
-        assert_eq!(
-            a.intersection(&c),
-            Some(ValidInterval::new(Day(19), Day(20)).unwrap())
-        );
-        assert_eq!(a.intersection(&b), None);
-        let e = ValidInterval::new(Day(5), Day(5)).unwrap_err();
-        assert_eq!(e.details()[0].rule.as_deref(), Some("K5"));
-        assert!(ValidInterval::ALL.contains(DAY_MIN) && !ValidInterval::ALL.contains(DAY_MAX));
-    }
-
-    #[test]
-    fn interval_serde() {
-        let a = ValidInterval::new(Day::parse_iso("2019-01-01").unwrap(), DAY_MAX).unwrap();
-        let j = serde_json::to_string(&a).unwrap();
-        assert_eq!(j, r#"{"valid_from":"2019-01-01","valid_to":null}"#);
-        assert_eq!(serde_json::from_str::<ValidInterval>(&j).unwrap(), a);
-        let open: ValidInterval = serde_json::from_str(r#"{"valid_from":null}"#).unwrap();
-        assert_eq!(open, ValidInterval::ALL);
-        assert!(serde_json::from_str::<ValidInterval>(
-            r#"{"valid_from":"2020-01-01","valid_to":"2019-01-01"}"#
-        )
-        .is_err());
+        validate_interval(DAY_MIN, DAY_MAX).unwrap();
+        validate_interval(Day(5), Day(6)).unwrap();
+        for (from, to) in [(5, 5), (6, 5)] {
+            let e = validate_interval(Day(from), Day(to)).unwrap_err();
+            assert_eq!(e.details()[0].rule.as_deref(), Some("K5"));
+        }
     }
 
     #[test]
     fn timestamps() {
         let t = TimestampUs(1_765_500_000_000_000);
         assert_eq!(serde_json::to_string(&t).unwrap(), "1765500000000000");
-        assert_eq!(TimestampUs::from_datetime(t.to_datetime().unwrap()), t);
         assert!(TimestampUs::now() > t);
     }
 
@@ -884,12 +663,8 @@ mod tests {
         let mut v = vec![u, b, a, u, b];
         v.sort_by(|x, y| x.cmp_asc_nulls_last(*y));
         assert_eq!(v, [a, b, b, u, u]);
-        v.sort_by(|x, y| x.cmp_desc_nulls_last(*y));
-        assert_eq!(v, [b, b, a, u, u]);
         assert_eq!(u.cmp_asc_nulls_last(u), Ordering::Equal);
-        assert_eq!(u.cmp_desc_nulls_last(u), Ordering::Equal);
         assert_eq!(a.cmp_asc_nulls_last(u), Ordering::Less);
-        assert_eq!(a.cmp_desc_nulls_last(u), Ordering::Less);
         assert!(u < a);
     }
 

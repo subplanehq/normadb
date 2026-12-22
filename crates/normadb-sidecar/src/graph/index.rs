@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use normadb_arith::bloom::BloomFilter;
-use normadb_types::{EdgeOrd, MentionId, NodeId, Result};
+use normadb_types::{NodeId, Result};
 
 use crate::le::{
     check_sorted, corrupt, element_count, expect_len, partition_point, rd_u16, rd_u32, rd_u64,
@@ -178,18 +178,5 @@ impl GraphIndex {
             return (ranges, false);
         }
         (vec![slice], true)
-    }
-
-    pub(super) fn mention_edges(&self, mention: MentionId) -> Vec<EdgeOrd> {
-        let n = self.ment.len() / 12;
-        let k = mention.get();
-        let lo = partition_point(n, |i| rd_u64(&self.ment, i * 12) < k);
-        self.ment
-            .get(lo * 12..)
-            .unwrap_or_default()
-            .chunks_exact(12)
-            .take_while(|c| rd_u64(c, 0) == k)
-            .map(|c| EdgeOrd::new(rd_u32(c, 8)))
-            .collect()
     }
 }

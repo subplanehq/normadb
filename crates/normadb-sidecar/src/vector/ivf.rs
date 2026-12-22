@@ -10,7 +10,7 @@ use super::types::{IVF_ITERATIONS, IVF_MAX_K, IVF_MIN_K, IVF_PAR_CHUNK, IVF_SAMP
 /// `k` for `n` vectors: the smallest power of two not less than
 /// `isqrt(n)`, clamped to `[64, 65536]`.
 #[must_use]
-pub fn ivf_k(n: usize) -> usize {
+pub(crate) fn ivf_k(n: usize) -> usize {
     let r = usize::try_from(isqrt_u64(to_u64(n))).unwrap_or(usize::MAX);
     r.checked_next_power_of_two()
         .unwrap_or(IVF_MAX_K)
@@ -34,7 +34,7 @@ pub(super) fn best_centroid(v: &[i8], cent: &[i8], dim: usize) -> usize {
 /// IVF training sample (spec 04 §8.2): every vector when
 /// `n <= IVF_SAMPLE_MAX`, else `i * n / IVF_SAMPLE_MAX`.
 #[must_use]
-pub fn ivf_sample_position(i: usize, n: usize) -> usize {
+pub(crate) fn ivf_sample_position(i: usize, n: usize) -> usize {
     if n <= IVF_SAMPLE_MAX {
         return i;
     }
@@ -44,7 +44,7 @@ pub fn ivf_sample_position(i: usize, n: usize) -> usize {
 
 /// The number of IVF training samples among `n` vectors.
 #[must_use]
-pub fn ivf_sample_len(n: usize) -> usize {
+pub(crate) fn ivf_sample_len(n: usize) -> usize {
     n.min(IVF_SAMPLE_MAX)
 }
 

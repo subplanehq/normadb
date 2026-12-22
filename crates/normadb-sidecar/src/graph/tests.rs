@@ -6,10 +6,11 @@ use normadb_types::{Assertion, Day, EdgeId, EdgeOrd, Lifecycle, MentionId, NodeI
 
 use crate::container::ContainerParams;
 use crate::lazy::FetchedRanges;
-use crate::le::to_u64;
+use crate::le::{rd_u32, rd_u64, to_u64};
 
 use super::build::SkipRun;
 use super::slice::decode_entries;
+use super::types::ENTRY_LEN;
 
 struct GraphFiles {
     out: Vec<u8>,
@@ -96,6 +97,14 @@ fn skip_runs(g: &LazyGraphSidecar, n: NodeId) -> Option<Vec<SkipRun>> {
         .map(Iterator::collect)
 }
 
+fn mention_edges(s: &LazyGraphSidecar, mention: u64) -> Vec<EdgeOrd> {
+    s.mention_records()
+        .chunks_exact(12)
+        .filter(|c| rd_u64(c, 0) == mention)
+        .map(|c| EdgeOrd::new(rd_u32(c, 8)))
+        .collect()
+}
+
 #[test]
 fn entry_layout() {
     let e = GraphEntry {
@@ -126,7 +135,7 @@ fn entry_layout() {
     assert_eq!(&b[32..34], &[12, 0]);
     assert_eq!(&b[34..36], &[80, 0]);
     assert_eq!(&b[36..40], &[255, 1, 2, 0]);
-    assert_eq!(GraphEntry::decode(&b), e);
+    assert_eq!(GraphEntry::decode_array(&b), e);
     assert!(e.covers(Day(0), None));
     assert!(e.covers(Day(0), Some(Day(0x0A0B))));
     assert!(!e.covers(Day(0), Some(Day(0x0A0A))));
@@ -209,10 +218,10 @@ fn slices_are_in_priority_order() {
     assert_eq!(unresolved.authority, 0);
     assert_eq!(s[0].authority, 80);
     assert_eq!(
-        out.mention_edges(MentionId::new(77).unwrap()),
+        mention_edges(&out, 77),
         vec![EdgeOrd::new(5), EdgeOrd::new(6)]
     );
-    assert!(out.mention_edges(MentionId::new(78).unwrap()).is_empty());
+    assert!(mention_edges(&out, 78).is_empty());
     assert!(read(&out, nid(99), &[]).is_empty());
 
     let inb = LazyGraphSidecar::open(files.inbound).unwrap();
@@ -220,7 +229,7 @@ fn slices_are_in_priority_order() {
     assert_eq!(s2.len(), 2);
     assert!(s2.iter().all(|e| e.authority == 10));
     assert_eq!(inb.entry_count(), 6);
-    assert!(inb.mention_edges(MentionId::new(77).unwrap()).is_empty());
+    assert!(mention_edges(&inb, 77).is_empty());
     let f = read(&inb, nid(3), &[12]);
     assert!(f.iter().all(|e| e.lifecycle_state() == Lifecycle::Verified));
     assert_eq!(f.iter().map(|e| e.edge_ord).collect::<Vec<_>>(), vec![4, 1]);
@@ -328,10 +337,7 @@ fn range_read_entries_equal_resident_entries() {
             assert_eq!(one * 4, all);
             skip_checked += 1;
         }
-        assert_eq!(
-            lazy.mention_edges(MentionId::new(77).unwrap()),
-            resident.mention_edges(MentionId::new(77).unwrap())
-        );
+        assert_eq!(lazy.mention_records(), resident.mention_records());
     }
     assert_eq!(skip_checked, 1, "node 7 of graph.out has a skip table");
 }
@@ -392,7 +398,7 @@ fn skip_table() {
 }
 
 #[test]
-fn array_decoders_agree_with_slice_decoder() {
+fn encoded_entries_decode_to_themselves() {
     let e = GraphEntry {
         neighbour: 7,
         edge_ord: 0xDEAD_BEEF,
@@ -409,20 +415,8 @@ fn array_decoders_agree_with_slice_decoder() {
         tier: 9,
     };
     let enc = e.encode();
-    assert_eq!(GraphEntry::decode(&enc), e);
     assert_eq!(GraphEntry::decode_array(&enc), e);
-    assert_eq!(GraphEntry::try_decode(&enc), Some(e));
-    let mut long = enc.to_vec();
-    long.extend_from_slice(&[0xFF; 5]);
-    assert_eq!(GraphEntry::decode(&long), e);
-    assert_eq!(GraphEntry::try_decode(&enc[..39]), None);
     let mut two = enc.to_vec();
     two.extend_from_slice(&enc);
     assert_eq!(decode_entries(&two).collect::<Vec<_>>(), vec![e, e]);
-}
-
-#[test]
-#[should_panic(expected = "GraphEntry::decode needs 40 bytes")]
-fn short_slice_decode_panics_with_context() {
-    let _ = GraphEntry::decode(&[0u8; 12]);
 }

@@ -15,6 +15,9 @@ pub enum ErrorKind {
     Api,
     /// A batch the committer rejected.
     BatchRejected,
+    /// A batch whose commit failed for a reason that is not its own (such
+    /// as `unavailable`): it is still open and can be committed again.
+    BatchCommitFailed,
     /// Records or arguments rejected locally, before anything was sent.
     Validation,
     /// A request or a wait that did not complete in time.
@@ -160,13 +163,14 @@ impl NormaError {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn batch_rejected(
+    pub(crate) fn batch(
+        kind: ErrorKind,
         batch_id: String,
         code: String,
         message: String,
         details: Vec<ErrorDetail>,
     ) -> Self {
-        let mut e = Self::new(ErrorKind::BatchRejected, "rejected", message);
+        let mut e = Self::new(kind, "rejected", message);
         if !code.is_empty() {
             e.inner.code = code;
         }
@@ -225,7 +229,7 @@ impl NormaError {
     }
 
     /// The error code: the API code (`invariant_violation`, `conflict`,
-    /// …), a rejected batch's code, or a local code (`invalid_request`,
+    /// …), the code of a batch's failure, or a local code (`invalid_request`,
     /// `invariant_violation`, `timeout`, `transport`, `decode`,
     /// `invalid_config`).
     #[must_use]
@@ -290,7 +294,8 @@ impl NormaError {
         self.inner.retry_after
     }
 
-    /// The batch of a [`BatchRejected`](ErrorKind::BatchRejected) error.
+    /// The batch of a [`BatchRejected`](ErrorKind::BatchRejected) or
+    /// [`BatchCommitFailed`](ErrorKind::BatchCommitFailed) error.
     #[must_use]
     #[inline]
     pub fn batch_id(&self) -> Option<&str> {
@@ -309,7 +314,8 @@ impl NormaError {
 
     /// Whether the same request may succeed later: HTTP 429, 502 or 504,
     /// a 503 carrying `Retry-After` (the server's sign that it clears with
-    /// time), a timeout, or a transport failure.
+    /// time), a timeout, a transport failure, or a batch commit that failed
+    /// for a reason that is not the batch's own.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self.inner.kind {
@@ -318,7 +324,7 @@ impl NormaError {
                 Some(503) => self.inner.retry_after.is_some(),
                 _ => false,
             },
-            ErrorKind::Timeout | ErrorKind::Transport => true,
+            ErrorKind::Timeout | ErrorKind::Transport | ErrorKind::BatchCommitFailed => true,
             ErrorKind::BatchRejected
             | ErrorKind::Validation
             | ErrorKind::Decode

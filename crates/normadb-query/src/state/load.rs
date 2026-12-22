@@ -5,7 +5,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{
     batches_to_rows, AclSetRow, CanonicalRow, EdgeRow, ErasureRow, MentionRow, MentionStateRow,
-    ParquetFormat, PassageRow, TextBlockRow, UriAliasRow, VersionRow, WithdrawalRow,
+    NodeRow, ParquetFormat, PassageRow, TextBlockRow, UriAliasRow, VersionRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
@@ -20,7 +20,7 @@ use normadb_types::{ErrorCode, LayoutEpoch, NormaError, Result, SegmentId, Sha25
 use normadb_write::build::{BuiltSidecars, SegmentData};
 
 use super::resolve::{EffectivePatch, StateBitmaps};
-use super::segment::{HeavySidecars, LoadedSegment, NodeTable, StoredNodeTable};
+use super::segment::{HeavySidecars, LoadedSegment};
 use crate::util::off_worker;
 
 /// Segments (or per-segment sidecar reads) adopted at once; bounds the
@@ -129,6 +129,7 @@ segment_rows! {
     ErasureRow: erasures,
     MentionRow: mentions,
     MentionStateRow: mention_state,
+    NodeRow: nodes,
     PassageRow: passages,
     TextBlockRow: text_blocks,
     UriAliasRow: uri_aliases,
@@ -430,7 +431,7 @@ pub(super) async fn load_segment(
         heavy: Arc::new(HeavySidecars::for_pack(pack)),
         memory: None,
         acl_rows: Arc::new(Vec::new()),
-        nodes: NodeTable::Stored(Arc::new(StoredNodeTable::default())),
+        memory_nodes: None,
         fully_shadowed: Arc::new(OnceLock::new()),
         wal_sha: None,
         layering: None,
@@ -511,7 +512,7 @@ pub(crate) fn memory_segment(
         layout_epoch,
         heavy: Arc::new(heavy),
         acl_rows: Arc::new(data.acl_sets.clone()),
-        nodes: NodeTable::Memory(Arc::new(nodes)),
+        memory_nodes: Some(Arc::new(nodes)),
         memory: Some(Arc::new(data)),
         fully_shadowed: Arc::new(OnceLock::new()),
         wal_sha: None,

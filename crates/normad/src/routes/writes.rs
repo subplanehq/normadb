@@ -13,7 +13,7 @@ use serde_json::json;
 use super::admin::admin_ctx;
 use super::dto::{Empty, OpenBatchBody, RollbackRequest};
 use super::{mime, sha_hex, Reply, St, StrictJson};
-use crate::batches::{self, parse_batch_id, BatchState, BatchStatus};
+use crate::batches::{self, parse_batch_id, BatchStatus};
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{authorize, lacks_permission, AuthHeaders, DbCtx, Need};
 use crate::state::AppState;
@@ -88,12 +88,7 @@ pub(super) async fn upload_records(
     let db_h = &ctx.db;
     let _guard = db_h.staging_lock.lock().await;
     let mut status = batches::load_status(db_h, &id).await?;
-    if status.state != BatchState::Open {
-        return Err(ApiError::new(
-            ErrorCode::Conflict,
-            format!("batch {id} is not open"),
-        ));
-    }
+    status.check_accepts_rows()?;
     let prefix = format!("{}/{}.", layout::staging_dir(&id), table.name());
     let mut part: u32 = 0;
     for m in db_h.store.list_staging(&id).await? {

@@ -34,16 +34,16 @@ use crate::le::{
 };
 use crate::shadow::{
     check_input, check_offsets, check_shadow_list, offset_at, push_record, records, records_into,
-    records_iter, superseded_in,
+    superseded_in,
 };
 
 /// The checkpoint interval (spec 04 §4).
-pub const CHECKPOINT_INTERVAL: usize = 65_536;
+pub(crate) const CHECKPOINT_INTERVAL: usize = 65_536;
 
 /// `assert_lo` of a segment with no known assertion day.
-pub const EMPTY_ASSERT_LO: i32 = i32::MAX;
+pub(crate) const EMPTY_ASSERT_LO: i32 = i32::MAX;
 /// `assert_hi` of a segment with no known assertion day.
-pub const EMPTY_ASSERT_HI: i32 = i32::MIN;
+pub(crate) const EMPTY_ASSERT_HI: i32 = i32::MIN;
 
 /// The temporal input of one version, by `VersionOrd`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -260,7 +260,7 @@ impl TemporalSidecar {
     /// # Errors
     ///
     /// `corrupt` when the container is of another kind or any section fails validation.
-    pub fn from_reader(reader: &NrmxReader) -> Result<Self> {
+    pub(crate) fn from_reader(reader: &NrmxReader) -> Result<Self> {
         reader.expect_kind(SidecarKind::Temporal)?;
         let vfrom = reader.section("vfrom")?;
         let v = element_count(&vfrom, 4, "vfrom")?;
@@ -466,19 +466,6 @@ impl TemporalSidecar {
         records(&self.srec, a, b)
     }
 
-    /// The shadow records of version `ord`, read in place.
-    pub fn shadows_iter(&self, ord: u32) -> impl ExactSizeIterator<Item = ShadowRecord> + '_ {
-        let (a, b) = self.shadow_range(ord);
-        records_iter(&self.srec, a, b)
-    }
-
-    /// The total number of shadow records.
-    #[must_use]
-    #[inline]
-    pub fn shadow_record_count(&self) -> usize {
-        self.srec.len() / crate::shadow::SHADOW_RECORD_LEN
-    }
-
     /// The sorted `VersionOrd`s whose shadow union is not a single suffix
     /// (`frag`); they are tested one by one.
     #[must_use]
@@ -526,25 +513,10 @@ impl TemporalSidecar {
         )
     }
 
-    /// `assert_lo` as a day (`DAY_MAX` when no day is known).
-    #[must_use]
-    #[inline]
-    pub fn assert_lo(&self) -> Day {
-        Day(self.assert_lo)
-    }
-
-    /// `assert_hi` as a day (`DAY_MIN` when no day is known).
-    #[must_use]
-    #[inline]
-    pub fn assert_hi(&self) -> Day {
-        Day(self.assert_hi)
-    }
-
     /// `(assert_lo, assert_hi)`, or `None` when the segment has no known
     /// assertion day (in its `vast` or its shadow records).
-    #[must_use]
     #[inline]
-    pub fn assert_bounds(&self) -> Option<(Day, Day)> {
+    fn assert_bounds(&self) -> Option<(Day, Day)> {
         (self.assert_lo <= self.assert_hi).then_some((Day(self.assert_lo), Day(self.assert_hi)))
     }
 
@@ -867,15 +839,14 @@ mod tests {
         assert_eq!(t.asserted_at(2), Assertion::UNKNOWN);
         assert_eq!(t.effective_to(0), Day(5));
         assert_eq!(t.shadows(1), vec![rec(2, 4, 7), rec(10, 12, 8)]);
-        assert_eq!(t.shadows_iter(0).collect::<Vec<_>>(), vec![rec(5, 10, 9)]);
+        assert_eq!(t.shadows(0), vec![rec(5, 10, 9)]);
         assert!(t.shadows(2).is_empty());
         assert!(t.shadows(99).is_empty());
         assert_eq!(t.frag(), &[1]);
         let shadowed: Vec<u32> = (0..4).filter(|&v| !t.shadows(v).is_empty()).collect();
         assert_eq!((t.s, shadowed), (2, vec![0, 1]));
-        assert_eq!(t.shadow_record_count(), 3);
         assert_eq!(t.undated().iter().collect::<Vec<_>>(), vec![2]);
-        assert_eq!((t.assert_lo(), t.assert_hi()), (Day(2), Day(9)));
+        assert_eq!(t.assert_bounds(), Some((Day(2), Day(9))));
         assert_eq!(t.vfrom_prefix(Day(2)), 2);
         assert_eq!(t.vfrom_prefix(Day(-1)), 0);
         assert_eq!(t.cutoff_path(None), CutoffPath::Unbounded);
@@ -899,8 +870,6 @@ mod tests {
         ];
         let t = build(&v);
         assert_eq!(t.assert_bounds(), None);
-        assert_eq!(t.assert_lo(), DAY_MAX);
-        assert_eq!(t.assert_hi(), Day(i32::MIN));
         assert_eq!(t.cutoff_path(Some(Day(i32::MAX - 1))), CutoffPath::Before);
         let d = t.in_force_detailed(Day(7), Some(Day(100)), None).unwrap();
         assert!(d.in_force.is_empty());

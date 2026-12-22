@@ -2,8 +2,6 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::error::{NormaError, Result};
-
 /// How permission-hidden context is reported (spec 06 §6.3).
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -94,11 +92,6 @@ impl Default for CompactionSettings {
     }
 }
 
-/// The smallest accepted [`WalSettings::flush_max_age_secs`].
-pub const MIN_WAL_FLUSH_AGE_SECS: u64 = 1;
-/// The largest accepted [`WalSettings::group_coalesce_ms`].
-pub const MAX_WAL_GROUP_COALESCE_MS: u32 = 1_000;
-
 /// Write-ahead log flush and back-pressure thresholds (system-of-record v2,
 /// spec 07 §1). Missing fields take their defaults; unknown fields are
 /// rejected.
@@ -142,57 +135,13 @@ impl Default for WalSettings {
 impl WalSettings {
     /// True when every field has its default value.
     #[must_use]
-    pub fn is_default(&self) -> bool {
+    fn is_default(&self) -> bool {
         *self == Self::default()
     }
-
-    /// Checks the thresholds: every `flush_max_*` is positive, each
-    /// `hard_max_*` is at least its `flush_max_*`, and `group_coalesce_ms` is
-    /// at most [`MAX_WAL_GROUP_COALESCE_MS`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` naming the first threshold that breaks a rule.
-    pub fn validate(&self) -> Result<()> {
-        if self.flush_max_entries == 0 {
-            return Err(bad_wal_setting("flush_max_entries must be positive"));
-        }
-        if self.flush_max_bytes == 0 {
-            return Err(bad_wal_setting("flush_max_bytes must be positive"));
-        }
-        if self.flush_max_passages == 0 {
-            return Err(bad_wal_setting("flush_max_passages must be positive"));
-        }
-        if self.flush_max_age_secs < MIN_WAL_FLUSH_AGE_SECS {
-            return Err(bad_wal_setting("flush_max_age_secs must be positive"));
-        }
-        if self.hard_max_entries < self.flush_max_entries {
-            return Err(bad_wal_setting(
-                "hard_max_entries must be at least flush_max_entries",
-            ));
-        }
-        if self.hard_max_bytes < self.flush_max_bytes {
-            return Err(bad_wal_setting(
-                "hard_max_bytes must be at least flush_max_bytes",
-            ));
-        }
-        if self.group_coalesce_ms > MAX_WAL_GROUP_COALESCE_MS {
-            return Err(bad_wal_setting(
-                "group_coalesce_ms exceeds MAX_WAL_GROUP_COALESCE_MS",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn bad_wal_setting(msg: &str) -> NormaError {
-    NormaError::invalid_request(format!("wal settings: {msg}"))
 }
 
 /// The default [`DbSettings::draft_ttl_secs`]: 30 days.
-pub const DEFAULT_DRAFT_TTL_SECS: u64 = 2_592_000;
+pub(super) const DEFAULT_DRAFT_TTL_SECS: u64 = 2_592_000;
 
 fn is_default_draft_ttl(v: &u64) -> bool {
     *v == DEFAULT_DRAFT_TTL_SECS

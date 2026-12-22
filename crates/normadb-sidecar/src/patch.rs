@@ -28,7 +28,7 @@
 use bytes::Bytes;
 use normadb_arith::roaring_canon::{deserialize_canonical_roaring, serialize_canonical_roaring};
 use normadb_types::{
-    is_effective, Assertion, Day, EdgeOrd, Lifecycle, Result, ShadowRecord, Tx, VersionOrd,
+    is_effective, Assertion, Day, Lifecycle, Result, ShadowRecord, Tx, VersionOrd,
 };
 use roaring::RoaringBitmap;
 
@@ -42,7 +42,7 @@ use crate::shadow::{
 };
 
 /// Size of an override record.
-pub const VSTATE_LEN: usize = 24;
+pub(crate) const VSTATE_LEN: usize = 24;
 
 /// A `chunks_exact(VSTATE_LEN)` chunk as a fixed-size array.
 #[inline]
@@ -238,7 +238,7 @@ impl PatchSidecar {
     /// # Errors
     ///
     /// `corrupt` when the container is of another kind or any section fails validation.
-    pub fn from_reader(reader: &NrmxReader) -> Result<Self> {
+    pub(crate) fn from_reader(reader: &NrmxReader) -> Result<Self> {
         reader.expect_kind(SidecarKind::StatePatch)?;
         let meta = reader.section("meta")?;
         if meta.len() != 32 || meta[8..].iter().any(|&b| b != 0) {
@@ -347,26 +347,9 @@ impl PatchSidecar {
         self.index_of(vord).map(|i| self.override_at(i))
     }
 
-    /// The shadow list of an overridden version (empty when it has none or
-    /// is not overridden).
-    #[must_use]
-    #[inline]
-    pub fn shadows(&self, vord: VersionOrd) -> Vec<ShadowRecord> {
-        self.index_of(vord)
-            .map(|i| self.shadows_at(i))
-            .unwrap_or_default()
-    }
-
     /// Every override with its shadow list, in `VersionOrd` order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = PatchOverride> + '_ {
         (0..self.n).map(|i| self.override_at(i))
-    }
-
-    /// Every override (state only), in `VersionOrd` order.
-    pub fn overrides(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (VersionOrd, VersionStateOverride)> + '_ {
-        (0..self.n).map(|i| (VersionOrd::new(u32_at(&self.vord, i)), self.record(i)))
     }
 
     /// The tombstoned `EdgeOrd`s.
@@ -374,13 +357,6 @@ impl PatchSidecar {
     #[inline]
     pub fn tombstoned_edges(&self) -> &RoaringBitmap {
         &self.etomb
-    }
-
-    /// True if the edge is tombstoned.
-    #[must_use]
-    #[inline]
-    pub fn is_edge_tombstoned(&self, eord: EdgeOrd) -> bool {
-        self.etomb.contains(eord.get())
     }
 }
 
@@ -458,23 +434,14 @@ mod tests {
         assert_eq!(p.vord_bitmap().iter().collect::<Vec<_>>(), vec![2, 4, 9]);
         for o in &overrides {
             assert_eq!(p.get(o.ord).as_ref(), Some(o));
-            assert_eq!(p.shadows(o.ord), o.shadows);
         }
         assert!(p.get(VersionOrd::new(3)).is_none());
-        assert!(p.shadows(VersionOrd::new(3)).is_empty());
         let all: Vec<PatchOverride> = p.iter().collect();
         assert_eq!(
             all.iter().map(|o| o.ord.get()).collect::<Vec<_>>(),
             vec![2, 4, 9]
         );
         assert_eq!(all[1], overrides[2]);
-        let states: Vec<_> = p.overrides().collect();
-        assert_eq!(
-            states,
-            all.iter().map(|o| (o.ord, o.state)).collect::<Vec<_>>()
-        );
-        assert!(p.is_edge_tombstoned(EdgeOrd::new(100_000)));
-        assert!(!p.is_edge_tombstoned(EdgeOrd::new(5)));
         assert_eq!(p.tombstoned_edges(), &tomb);
 
         let mut rev = overrides;

@@ -126,7 +126,7 @@ fn encode_prefix(
 /// One section's bytes written to a temporary file, with its running
 /// length and CRC32C, so a section never has to be held in memory.
 #[derive(Debug)]
-pub struct SectionSpool {
+pub(crate) struct SectionSpool {
     out: BufWriter<File>,
     len: u64,
     crc: u32,
@@ -138,7 +138,7 @@ impl SectionSpool {
     /// # Errors
     ///
     /// `unavailable` when the file cannot be created.
-    pub fn create(location: &TempLocation) -> Result<Self> {
+    pub(crate) fn create(location: &TempLocation) -> Result<Self> {
         Ok(Self {
             out: BufWriter::with_capacity(IO_BUFFER_BYTES, location.create()?),
             len: 0,
@@ -149,21 +149,14 @@ impl SectionSpool {
     /// Bytes written so far.
     #[must_use]
     #[inline]
-    pub fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.len
-    }
-
-    /// Whether nothing was written yet.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// The CRC32C of the bytes written so far.
     #[must_use]
     #[inline]
-    pub fn crc32c(&self) -> u32 {
+    pub(crate) fn crc32c(&self) -> u32 {
         self.crc
     }
 
@@ -172,7 +165,7 @@ impl SectionSpool {
     /// # Errors
     ///
     /// `unavailable` when the write fails.
-    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.write_all(bytes)
             .map_err(|e| io_error("cannot write a section spool", &e))
     }
@@ -248,7 +241,7 @@ fn write_zeros(out: &mut StreamedFileWriter, mut n: u64) -> Result<()> {
 /// to [`SectionSpool`]s and copied once into the output, which is hashed
 /// with SHA-256 as it is written.
 #[derive(Debug)]
-pub struct StreamingNrmxWriter {
+pub(crate) struct StreamingNrmxWriter {
     kind: SidecarKind,
     params: ContainerParams,
     location: TempLocation,
@@ -259,7 +252,7 @@ impl StreamingNrmxWriter {
     /// A writer for a sidecar of `kind` whose temporary files live under
     /// `location`.
     #[must_use]
-    pub fn new(kind: SidecarKind, params: ContainerParams, location: TempLocation) -> Self {
+    pub(crate) fn new(kind: SidecarKind, params: ContainerParams, location: TempLocation) -> Self {
         Self {
             kind,
             params,
@@ -271,7 +264,7 @@ impl StreamingNrmxWriter {
     /// Where the temporary files live.
     #[must_use]
     #[inline]
-    pub fn location(&self) -> &TempLocation {
+    pub(crate) fn location(&self) -> &TempLocation {
         &self.location
     }
 
@@ -280,7 +273,7 @@ impl StreamingNrmxWriter {
     /// # Errors
     ///
     /// `unavailable` when the file cannot be created.
-    pub fn spool(&self) -> Result<SectionSpool> {
+    pub(crate) fn spool(&self) -> Result<SectionSpool> {
         SectionSpool::create(&self.location)
     }
 
@@ -299,7 +292,7 @@ impl StreamingNrmxWriter {
     /// # Errors
     ///
     /// As [`NrmxWriter::section`].
-    pub fn section(&mut self, name: &str, bytes: Vec<u8>) -> Result<&mut Self> {
+    pub(crate) fn section(&mut self, name: &str, bytes: Vec<u8>) -> Result<&mut Self> {
         self.push(name, SectionPayload::Bytes(bytes))
     }
 
@@ -308,7 +301,7 @@ impl StreamingNrmxWriter {
     /// # Errors
     ///
     /// As [`NrmxWriter::section`].
-    pub fn section_spool(&mut self, name: &str, spool: SectionSpool) -> Result<&mut Self> {
+    pub(crate) fn section_spool(&mut self, name: &str, spool: SectionSpool) -> Result<&mut Self> {
         self.push(name, SectionPayload::Spool(spool))
     }
 
@@ -318,7 +311,7 @@ impl StreamingNrmxWriter {
     ///
     /// As [`NrmxWriter::finish`], and `unavailable` when a temporary file
     /// cannot be written or read.
-    pub fn finish(self) -> Result<StreamedFile> {
+    pub(crate) fn finish(self) -> Result<StreamedFile> {
         let names: Vec<[u8; 8]> = self.sections.iter().map(|(n, _)| *n).collect();
         let version = kind_version_of(self.kind, &names)?;
         let (entries, end) =

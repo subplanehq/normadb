@@ -122,7 +122,7 @@ fn positions_add_two_sections_and_change_nothing_else() {
                 want.insert(u32::try_from(p).unwrap(), at);
             }
         }
-        assert_eq!(read_positions(&with, l.term_count(), &info), want, "{word}");
+        assert_eq!(read_positions(&with, l.dict.terms, &info), want, "{word}");
     }
 }
 
