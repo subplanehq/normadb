@@ -11,8 +11,6 @@ use normadb_store::{BLOCKING_RUNTIME_RULE, UNSUPPORTED_STORE_RULE, WRITE_PERMIT_
 use normadb_types::{ErrorCode, ErrorDetail, NormaError};
 use normadb_write::commit::{BACKPRESSURE_RULE, DUPLICATE_REVIEW_RULE};
 
-use crate::middleware::TX_HEADER;
-
 /// The rule of an `unavailable` refusal for a database whose manifest log
 /// holds no commit: only creating the database (or repairing its storage)
 /// clears it.
@@ -125,14 +123,16 @@ impl StorageNotFound {
     }
 }
 
-/// An error returned by a handler: a [`NormaError`] plus the commit the
-/// request was served against, when one is known.
+/// A response extension marking an error that met a stale derived sidecar.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StaleSidecar;
+
+/// An error returned by a handler. The response middleware adds the last
+/// commit of the database that served the request.
 #[derive(Clone, Debug)]
 pub struct ApiError {
     /// The error.
     pub error: NormaError,
-    /// The commit served (`x-normadb-tx`), when known.
-    pub tx: Option<u64>,
 }
 
 impl ApiError {
@@ -174,20 +174,11 @@ impl ApiError {
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Forbidden, message)
     }
-
-    /// Records the commit served.
-    #[must_use]
-    pub fn with_tx(mut self, tx: u64) -> Self {
-        if self.tx.is_none() && tx > 0 {
-            self.tx = Some(tx);
-        }
-        self
-    }
 }
 
 impl From<NormaError> for ApiError {
     fn from(error: NormaError) -> Self {
-        Self { error, tx: None }
+        Self { error }
     }
 }
 
@@ -214,7 +205,7 @@ impl std::fmt::Display for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let Self { error, tx } = self;
+        let Self { error } = self;
         let code = error.code();
         let fallback =
             StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -228,6 +219,7 @@ impl IntoResponse for ApiError {
             _ => error,
         };
         let storage = StorageNotFound::of(&error);
+        let stale_sidecar = normadb_sidecar::is_stale_sidecar(&error);
         if status.is_server_error() {
             tracing::warn!(%code, message = error.message(), "request failed");
         } else {
@@ -242,9 +234,6 @@ impl IntoResponse for ApiError {
             body,
         )
             .into_response();
-        if let Some(tx) = tx {
-            resp.headers_mut().insert(TX_HEADER, HeaderValue::from(tx));
-        }
         if let Some(secs) = retry_after {
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
@@ -252,6 +241,9 @@ impl IntoResponse for ApiError {
         resp.extensions_mut().insert(ErrorCodeExt(code));
         if let Some(storage) = storage {
             resp.extensions_mut().insert(storage);
+        }
+        if stale_sidecar {
+            resp.extensions_mut().insert(StaleSidecar);
         }
         resp
     }

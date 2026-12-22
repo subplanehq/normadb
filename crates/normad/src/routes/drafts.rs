@@ -14,8 +14,7 @@ use normadb_types::{
 use normadb_write::build::staging::save_built;
 use normadb_write::build::{CommitRequest, SegmentBuilder, SnapshotView};
 use normadb_write::commit::{
-    current_state_hash, estimate_ids, evaluate_overlay_on, is_wal_flush_required, pin_holds,
-    Committer, GroupOp,
+    current_state_hash, estimate_ids, evaluate_overlay_on, pin_holds, Committer, GroupOp,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -137,26 +136,18 @@ async fn load_accessible(ctx: &DbCtx, id: &str) -> ApiResult<DraftRecord> {
     }
 }
 
-async fn draft_ctx(
-    st: &crate::state::AppState,
-    headers: &AuthHeaders,
-    db: &str,
-) -> ApiResult<DbCtx> {
-    write_ctx(st, headers, db).await
-}
-
 pub(super) async fn create(
     State(st): St,
     Path(db): Path<String>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
-    check_interactive_bytes(body.bytes().len()).map_err(|e| ctx.err(e))?;
-    let b: CreateDraftBody = body.parse().map_err(|e| ctx.err(e))?;
-    check_payload(&b.payload).map_err(|e| ctx.err(e))?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
+    check_interactive_bytes(body.bytes().len())?;
+    let b: CreateDraftBody = body.parse()?;
+    check_payload(&b.payload)?;
     let acl = match b.acl {
         Some(a) => a,
-        None => owner_only().map_err(|e| ctx.err(e))?,
+        None => owner_only()?,
     };
     let d = DraftRecord {
         format: DRAFT_FORMAT,
@@ -167,11 +158,7 @@ pub(super) async fn create(
         updated_at: TimestampUs::now().0,
         payload: b.payload,
     };
-    ctx.db
-        .store
-        .put_draft_if_rev(&d, None)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    ctx.db.store.put_draft_if_rev(&d, None).await?;
     Reply::json(
         StatusCode::CREATED,
         &json!({"draft_id": d.draft_id, "draft_rev": d.draft_rev,
@@ -185,8 +172,8 @@ pub(super) async fn list(
     Path(db): Path<String>,
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, &headers, &db).await?;
-    let keys = ctx.db.store.list_drafts().await.map_err(|e| ctx.err(e))?;
+    let ctx = write_ctx(&st, &headers, &db).await?;
+    let keys = ctx.db.store.list_drafts().await?;
     let mut out = Vec::with_capacity(keys.len());
     for (id, _) in keys {
         match ctx.db.store.read_draft(&id).await {
@@ -195,7 +182,7 @@ pub(super) async fn list(
             Err(e) if e.code() == ErrorCode::Corrupt => {
                 tracing::warn!(db = %ctx.db.name, draft = %id, error = %e, "skipping an unreadable draft");
             }
-            Err(e) => return Err(ctx.err(e)),
+            Err(e) => return Err(e.into()),
         }
     }
     Reply::json(
@@ -210,8 +197,8 @@ pub(super) async fn get_draft(
     Path((db, id)): Path<(String, String)>,
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, &headers, &db).await?;
-    let d = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
+    let ctx = write_ctx(&st, &headers, &db).await?;
+    let d = load_accessible(&ctx, &id).await?;
     Reply::json(
         StatusCode::OK,
         &draft_json(&d, true),
@@ -224,13 +211,13 @@ pub(super) async fn save(
     Path((db, id)): Path<(String, String)>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
-    check_interactive_bytes(body.bytes().len()).map_err(|e| ctx.err(e))?;
-    let b: SaveDraftBody = body.parse().map_err(|e| ctx.err(e))?;
-    check_payload(&b.payload).map_err(|e| ctx.err(e))?;
-    let current = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
+    check_interactive_bytes(body.bytes().len())?;
+    let b: SaveDraftBody = body.parse()?;
+    check_payload(&b.payload)?;
+    let current = load_accessible(&ctx, &id).await?;
     if current.draft_rev != b.expect_rev {
-        return Err(ctx.err(ApiError::from(
+        return Err(ApiError::from(
             NormaError::with_details(
                 ErrorCode::Conflict,
                 format!(
@@ -244,7 +231,7 @@ pub(super) async fn save(
             )
             .with_param("expect_rev")
             .with_hint("read the draft again and save over its current draft_rev"),
-        )));
+        ));
     }
     let next = DraftRecord {
         format: DRAFT_FORMAT,
@@ -252,7 +239,7 @@ pub(super) async fn save(
         draft_rev: current
             .draft_rev
             .checked_add(1)
-            .ok_or_else(|| ctx.err(ApiError::invalid("draft revision overflow")))?,
+            .ok_or_else(|| ApiError::invalid("draft revision overflow"))?,
         owner_principal: current.owner_principal,
         acl: b.acl.unwrap_or(current.acl),
         updated_at: TimestampUs::now().0,
@@ -261,8 +248,7 @@ pub(super) async fn save(
     ctx.db
         .store
         .put_draft_if_rev(&next, Some(b.expect_rev))
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .await?;
     Reply::json(
         StatusCode::OK,
         &draft_json(&next, false),
@@ -275,13 +261,9 @@ pub(super) async fn delete_draft(
     Path((db, id)): Path<(String, String)>,
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, &headers, &db).await?;
-    let d = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
-    ctx.db
-        .store
-        .delete_draft(&d.draft_id)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let ctx = write_ctx(&st, &headers, &db).await?;
+    let d = load_accessible(&ctx, &id).await?;
+    ctx.db.store.delete_draft(&d.draft_id).await?;
     Reply::json(
         StatusCode::OK,
         &json!({"draft_id": d.draft_id, "deleted": true}),
@@ -400,37 +382,24 @@ async fn evaluate(
     }
 }
 
-/// [`evaluate`], flushing the write-ahead log and trying once more when
-/// the draft changes items of an unflushed WAL entry.
-async fn evaluate_flushing(ctx: &DbCtx, op: &GroupOp) -> ApiResult<Evaluated> {
-    let committer = ctx.db.committer().await?;
-    match Box::pin(evaluate(ctx, &committer, op)).await {
-        Err(e) if is_wal_flush_required(&e) => {
-            ctx.db.flush_wal_now(&committer).await?;
-            Ok(Box::pin(evaluate(ctx, &committer, op)).await?)
-        }
-        r => Ok(r?),
-    }
-}
-
 pub(super) async fn preview(
     State(st): St,
     Path((db, id)): Path<(String, String)>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
     if !ctx.identity.has_permission(Permission::Read) {
-        return Err(ctx.err(lacks_permission(&ctx.identity, &[Permission::Read])));
+        return Err(lacks_permission(&ctx.identity, &[Permission::Read]));
     }
-    let b: PreviewBody = body.parse_opt().map_err(|e| ctx.err(e))?;
-    let d = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
-    let req = check_payload(&d.payload).map_err(|e| ctx.err(e))?;
+    let b: PreviewBody = body.parse_opt()?;
+    let d = load_accessible(&ctx, &id).await?;
+    let req = check_payload(&d.payload)?;
     let loc = req.locator(None);
-    let located = |e: ApiError| ctx.err(in_payload(loc.locate(e), false));
+    let located = |e: ApiError| in_payload(loc.locate(e), false);
     let op = req.into_op(&ctx.identity, None).map_err(located)?;
-    let evaluated = Box::pin(evaluate_flushing(&ctx, &op))
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let committer = ctx.db.committer().await?;
+    let evaluate = || evaluate(&ctx, &committer, &op);
+    let evaluated = ctx.db.flush_and_retry(&committer, evaluate).await?;
     let Some(query) = b.query else {
         let v = match evaluated {
             Evaluated::Valid {
@@ -455,9 +424,7 @@ pub(super) async fn preview(
         Evaluated::Invalid(e) => return Err(located(e.into())),
     };
     let batch_id = req.batch_id.clone();
-    save_built(&ctx.db.store, &req)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    save_built(&ctx.db.store, &req).await?;
     let q = QueryRequest {
         tx: Some(base_tx),
         overlay: Some(batch_id.clone()),
@@ -469,11 +436,11 @@ pub(super) async fn preview(
         tracing::warn!(db = %ctx.db.name, batch = %batch_id, error = %e,
             "cannot delete a draft preview's staging files");
     }
-    let resp = resp.map_err(|e| ctx.err(e))?;
+    let resp = resp?;
     ctx.db.record_query("draft_preview", started);
     let tx = resp.pack.context.tx;
     let v = serde_json::to_value(&resp.pack)
-        .map_err(|e| ctx.err(ApiError::new(ErrorCode::Corrupt, e.to_string())))?;
+        .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
     Reply::jcs(StatusCode::OK, &v, Some(tx.get()))
 }
 
@@ -482,16 +449,15 @@ pub(super) async fn submit(
     Path((db, id)): Path<(String, String)>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
-    let _: super::dto::Empty = body.parse_opt().map_err(|e| ctx.err(e))?;
-    let header = header_key(body.headers()).map_err(|e| ctx.err(e))?;
-    let d = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
-    let req = check_payload(&d.payload).map_err(|e| ctx.err(e))?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
+    let _: super::dto::Empty = body.parse_opt()?;
+    let header = header_key(body.headers())?;
+    let d = load_accessible(&ctx, &id).await?;
+    let req = check_payload(&d.payload)?;
     let fallback = format!("draft:{}:{}", d.draft_id, d.draft_rev);
-    let key =
-        resolve_key(header, req.idempotency_key.clone(), Some(fallback)).map_err(|e| ctx.err(e))?;
+    let key = resolve_key(header, req.idempotency_key.clone(), Some(fallback))?;
     let loc = req.locator(None);
-    let located = |e: ApiError| ctx.err(in_payload(loc.locate(e), false));
+    let located = |e: ApiError| in_payload(loc.locate(e), false);
     let op = req
         .into_op(&ctx.identity, key.as_deref())
         .map_err(located)?;

@@ -295,9 +295,15 @@ async fn run_commit(
     let outcome = match load_staged_batch(&db.store, id).await {
         Ok(batch) => {
             set_state(db, id, BatchState::Committing).await;
-            Box::pin(committer.stage_build_and_commit(&batch, identity))
+            let commit = || async {
+                committer
+                    .stage_build_and_commit(&batch, identity)
+                    .await
+                    .map_err(|e| locate_in_batch(&batch, e))
+            };
+            db.flush_and_retry(committer, commit)
                 .await
-                .map_err(|e| locate_in_batch(&batch, e))
+                .map_err(|e| e.error)
         }
         Err(e) => Err(e),
     };

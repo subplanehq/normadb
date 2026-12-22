@@ -392,12 +392,10 @@ async fn respond(
     kind: &'static str,
 ) -> ApiResult<Reply> {
     let loc = req.locator(root);
-    let op = req
-        .into_op(&ctx.identity, key)
-        .map_err(|e| ctx.err(loc.locate(e)))?;
+    let op = req.into_op(&ctx.identity, key).map_err(|e| loc.locate(e))?;
     let out = commit_op(st, ctx, op, kind)
         .await
-        .map_err(|e| ctx.err(loc.locate(e)))?;
+        .map_err(|e| loc.locate(e))?;
     Reply::json(StatusCode::OK, &outcome_json(&out), Some(out.tx.get()))
 }
 
@@ -408,8 +406,8 @@ async fn interactive_ctx(
     db: &str,
 ) -> ApiResult<(DbCtx, Option<String>)> {
     let ctx = write_ctx(st, body.headers(), db).await?;
-    check_interactive_bytes(body.bytes().len()).map_err(|e| ctx.err(e))?;
-    let key = header_key(body.headers()).map_err(|e| ctx.err(e))?;
+    check_interactive_bytes(body.bytes().len())?;
+    let key = header_key(body.headers())?;
     Ok((ctx, key))
 }
 
@@ -419,8 +417,8 @@ pub(super) async fn mutate(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let (ctx, header) = interactive_ctx(&st, &body, &db).await?;
-    let req: MutateRequest = body.parse().map_err(|e| ctx.err(e))?;
-    let key = resolve_key(header, req.idempotency_key.clone(), None).map_err(|e| ctx.err(e))?;
+    let req: MutateRequest = body.parse()?;
+    let key = resolve_key(header, req.idempotency_key.clone(), None)?;
     respond(&st, &ctx, req, None, key.as_deref(), "mutate").await
 }
 
@@ -467,7 +465,7 @@ pub(super) async fn create_version(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let (ctx, header) = interactive_ctx(&st, &body, &db).await?;
-    let b: CreateVersionBody = body.parse().map_err(|e| ctx.err(e))?;
+    let b: CreateVersionBody = body.parse()?;
     let (nodes, uri) = match (b.node, b.node_uri) {
         (Some(n), None) => {
             let uri = n.uri.clone();
@@ -475,14 +473,14 @@ pub(super) async fn create_version(
         }
         (None, Some(u)) => (Vec::new(), u),
         _ => {
-            return Err(ctx.err(ApiError::invalid_with(
+            return Err(ApiError::invalid_with(
                 "give exactly one of node and node_uri",
                 Some("node_uri"),
                 "pass node_uri for an existing node, or node to create one",
-            )))
+            ))
         }
     };
-    let key = resolve_key(header, b.idempotency_key, None).map_err(|e| ctx.err(e))?;
+    let key = resolve_key(header, b.idempotency_key, None)?;
     let req = MutateRequest {
         idempotency_key: None,
         expected_head_tx: b.expected_head_tx,
@@ -507,10 +505,10 @@ pub(super) async fn create_version(
     let loc = req.locator(Some("versions[0]"));
     let op = req
         .into_op(&ctx.identity, key.as_deref())
-        .map_err(|e| ctx.err(loc.locate(e)))?;
+        .map_err(|e| loc.locate(e))?;
     let out = commit_op(&st, &ctx, op, "mutate")
         .await
-        .map_err(|e| ctx.err(loc.locate(e)))?;
+        .map_err(|e| loc.locate(e))?;
     let mut v = outcome_json(&out);
     if let (Some(id), Value::Object(o)) = (out.assigned.versions.get(VERSION_REF), &mut v) {
         o.insert("version_id".to_owned(), json!(id));
@@ -580,9 +578,9 @@ async fn patch_state(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let (ctx, header) = interactive_ctx(st, &body, db).await?;
-    let id = item_id(target_type, raw_id).map_err(|e| ctx.err(e))?;
-    let b: StatePatchBody = body.parse().map_err(|e| ctx.err(e))?;
-    let key = resolve_key(header, b.idempotency_key, None).map_err(|e| ctx.err(e))?;
+    let id = item_id(target_type, raw_id)?;
+    let b: StatePatchBody = body.parse()?;
+    let key = resolve_key(header, b.idempotency_key, None)?;
     let req = single_change(
         MutateStateChange {
             target: TargetId { target_type, id },
@@ -605,9 +603,9 @@ async fn retract(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let (ctx, header) = interactive_ctx(st, &body, db).await?;
-    let id = item_id(target_type, raw_id).map_err(|e| ctx.err(e))?;
-    let b: RetractBody = body.parse_opt().map_err(|e| ctx.err(e))?;
-    let key = resolve_key(header, b.idempotency_key, None).map_err(|e| ctx.err(e))?;
+    let id = item_id(target_type, raw_id)?;
+    let b: RetractBody = body.parse_opt()?;
+    let key = resolve_key(header, b.idempotency_key, None)?;
     let req = single_change(
         MutateStateChange {
             target: TargetId { target_type, id },
