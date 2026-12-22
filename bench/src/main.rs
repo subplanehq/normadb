@@ -1404,8 +1404,6 @@ async fn bench_bulk_build(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     }
     let passages = VERSIONS * PASSAGES_PER_VERSION;
     let staged = db.stage(b)?;
-    let head = db.store.read_head(None).await?.0;
-    let target = head.tx.checked_next().ok_or("tx overflow")?;
     let setup = t0.elapsed();
 
     let builder = SegmentBuilder::new();
@@ -1416,18 +1414,18 @@ async fn bench_bulk_build(ctx: Ctx<'_>) -> BenchResult<WorkloadResult> {
     for i in 0..warmup + iters {
         let reservation = db.committer.reserve_ids(estimate_ids(&staged)).await?;
         let t = Instant::now();
-        let req = builder
+        let snapshot = db.committer.snapshot().await?;
+        let built = builder
             .build_batch(
                 &db.store,
                 black_box(&staged),
-                head.tx,
-                target,
                 reservation,
                 &db.writer,
+                &snapshot,
             )
             .await?;
         let elapsed = t.elapsed();
-        let req = black_box(req);
+        let (req, _) = black_box(built);
         files = req.segment.index.len();
         if i >= warmup {
             samples.push(elapsed);

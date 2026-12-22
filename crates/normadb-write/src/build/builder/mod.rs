@@ -3,7 +3,8 @@
 //!
 //! [`SegmentBuilder::build_batch`] runs the seven steps of spec 03 §6:
 //!
-//! 1. load the manifest at `base_tx`, its pack and a [`DatabaseSnapshot`];
+//! 1. load the manifest at `base_tx`, the commit the caller's [`Snapshot`]
+//!    reflects, and its pack;
 //! 2. resolve URIs, batch-local references and existing IDs, deduplicating
 //!    ACL sets against the stored ones;
 //! 3. assign IDs from the reservation in batch row order;
@@ -53,7 +54,7 @@ use crate::build::family::MapFamily;
 use crate::build::ids::{AssignedIds, IdReservation};
 use crate::build::is_false;
 use crate::build::segment::{BuiltSidecars, DEFAULT_MAX_SEGMENT_PASSAGES};
-use crate::build::snapshot::{DatabaseSnapshot, Snapshot};
+use crate::build::snapshot::Snapshot;
 use crate::build::staging::StagedBatch;
 
 /// The keys a commit touches, for conflict detection (spec 03 §7 step 2).
@@ -195,135 +196,37 @@ impl SegmentBuilder {
         self
     }
 
-    /// Builds `batch` on commit `base_tx` (spec 03 §6) and writes the
-    /// segment's files. Nothing is committed.
+    /// Builds `batch` on the head state `snapshot` (spec 03 §6) and writes
+    /// the segment's files. Nothing is committed. The request's `base_tx` is
+    /// the commit the snapshot reflects, and `target_tx` the one after it.
     ///
-    /// Loads the head state at `base_tx` from the canonical tables; a
-    /// caller that already holds it (the committer's cached snapshot) uses
-    /// [`build_batch_with_snapshot`](Self::build_batch_with_snapshot).
-    ///
-    /// Sidecars are built on the current rayon pool; their bytes do not
-    /// depend on its size.
+    /// Also returns the sidecars it wrote. They are built on the current
+    /// rayon pool; their bytes do not depend on its size.
     ///
     /// # Errors
     ///
-    /// `invalid_request` if `target_tx` is not `base_tx + 1`, the batch
-    /// has invalid rows (one detail per row) or its segment would hold more
-    /// than `max_segment_passages` passages; `forbidden` for a missing
+    /// `invalid_request` if the snapshot reflects no commit, the batch has
+    /// invalid rows (one detail per row) or its segment would hold more than
+    /// `max_segment_passages` passages; `forbidden` for a missing
     /// permission; `conflict` for an `expect_tx` mismatch or an exhausted
     /// reservation; any object-store, decoding or encoding error.
-    pub async fn build_batch(
+    pub async fn build_batch<M: MapFamily>(
         &self,
         store: &DatabaseStore,
         batch: &StagedBatch,
-        base_tx: Tx,
-        target_tx: Tx,
-        reservation: IdReservation,
-        principal: &Identity,
-    ) -> Result<CommitRequest> {
-        Ok(self
-            .build_batch_with_sidecars(store, batch, base_tx, target_tx, reservation, principal)
-            .await?
-            .0)
-    }
-
-    /// [`build_batch`](Self::build_batch), also returning the sidecars.
-    ///
-    /// # Errors
-    ///
-    /// As [`build_batch`](Self::build_batch).
-    pub async fn build_batch_with_sidecars(
-        &self,
-        store: &DatabaseStore,
-        batch: &StagedBatch,
-        base_tx: Tx,
-        target_tx: Tx,
-        reservation: IdReservation,
-        principal: &Identity,
-    ) -> Result<(CommitRequest, BuiltSidecars)> {
-        check_tx_pair(base_tx, target_tx)?;
-        let (manifest, _) = store.read_manifest_arc(base_tx).await?;
-        let (snapshot, pack) = tokio::try_join!(
-            DatabaseSnapshot::load_without_shadows(store, &manifest),
-            store.read_pack(&manifest.pack),
-        )?;
-        check_snapshot_at(&snapshot, base_tx)?;
-        let job = BuildJob {
-            store,
-            manifest: &manifest,
-            pack: &pack,
-            batch,
-            base_tx,
-            target_tx,
-            reservation,
-            principal,
-            level: self.level,
-            max_segment_passages: self.max_segment_passages,
-        };
-        job.run(&snapshot).await
-    }
-
-    /// [`build_batch`](Self::build_batch) over a snapshot the caller already
-    /// holds. `snapshot` must be the head state at `base_tx`
-    /// (`snapshot.as_of() == Some(base_tx)`), as [`DatabaseSnapshot::load`]
-    /// returns it; no canonical table is scanned.
-    ///
-    /// # Errors
-    ///
-    /// As [`build_batch`](Self::build_batch), and `invalid_request` if the
-    /// snapshot is not at `base_tx`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "public API: the build inputs are independent values"
-    )]
-    pub async fn build_batch_with_snapshot<M: MapFamily>(
-        &self,
-        store: &DatabaseStore,
-        batch: &StagedBatch,
-        base_tx: Tx,
-        target_tx: Tx,
-        reservation: IdReservation,
-        principal: &Identity,
-        snapshot: &Snapshot<M>,
-    ) -> Result<CommitRequest> {
-        Ok(self
-            .build_batch_with_snapshot_and_sidecars(
-                store,
-                batch,
-                base_tx,
-                target_tx,
-                reservation,
-                principal,
-                snapshot,
-            )
-            .await?
-            .0)
-    }
-
-    /// [`build_batch_with_snapshot`](Self::build_batch_with_snapshot), also
-    /// returning the sidecars.
-    ///
-    /// # Errors
-    ///
-    /// As [`build_batch_with_snapshot`](Self::build_batch_with_snapshot).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "public API: the build inputs are independent values"
-    )]
-    pub async fn build_batch_with_snapshot_and_sidecars<M: MapFamily>(
-        &self,
-        store: &DatabaseStore,
-        batch: &StagedBatch,
-        base_tx: Tx,
-        target_tx: Tx,
         reservation: IdReservation,
         principal: &Identity,
         snapshot: &Snapshot<M>,
     ) -> Result<(CommitRequest, BuiltSidecars)> {
-        check_tx_pair(base_tx, target_tx)?;
-        check_snapshot_at(snapshot, base_tx)?;
+        let base_tx = snapshot
+            .as_of()
+            .ok_or_else(|| NormaError::invalid_request("the snapshot reflects no commit"))?;
+        let target_tx = base_tx
+            .checked_next()
+            .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
         let (manifest, _) = store.read_manifest_arc(base_tx).await?;
         let pack = store.read_pack(&manifest.pack).await?;
+        let plan = plan_batch(batch, &pack, snapshot, target_tx, reservation, principal)?;
         let job = BuildJob {
             store,
             manifest: &manifest,
@@ -336,11 +239,11 @@ impl SegmentBuilder {
             level: self.level,
             max_segment_passages: self.max_segment_passages,
         };
-        job.run(snapshot).await
+        assemble::assemble(job, snapshot, plan).await
     }
 }
 
-/// The inputs of one build once the manifest and pack are known.
+/// The inputs of steps 5–7 (`assemble`).
 #[derive(Clone, Copy)]
 struct BuildJob<'a> {
     store: &'a DatabaseStore,
@@ -353,43 +256,6 @@ struct BuildJob<'a> {
     principal: &'a Identity,
     level: u32,
     max_segment_passages: u64,
-}
-
-impl BuildJob<'_> {
-    /// Steps 2–7 over `snapshot`, the state at `base_tx`.
-    async fn run<M: MapFamily>(
-        self,
-        snapshot: &Snapshot<M>,
-    ) -> Result<(CommitRequest, BuiltSidecars)> {
-        let plan = plan_batch(
-            self.batch,
-            self.pack,
-            snapshot,
-            self.target_tx,
-            self.reservation,
-            self.principal,
-        )?;
-        assemble::assemble(self, snapshot, plan).await
-    }
-}
-
-fn check_snapshot_at<M: MapFamily>(snapshot: &Snapshot<M>, base_tx: Tx) -> Result<()> {
-    if snapshot.as_of() != Some(base_tx) {
-        return Err(NormaError::invalid_request(format!(
-            "the snapshot reflects tx {:?}, not the base tx {base_tx}",
-            snapshot.as_of().map(Tx::get)
-        )));
-    }
-    Ok(())
-}
-
-fn check_tx_pair(base_tx: Tx, target_tx: Tx) -> Result<()> {
-    if base_tx.checked_next() != Some(target_tx) {
-        return Err(NormaError::invalid_request(format!(
-            "target_tx {target_tx} must be base_tx + 1 (base_tx {base_tx})"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

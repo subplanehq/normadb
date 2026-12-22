@@ -13,9 +13,7 @@ use common::*;
 use normadb_query::{QueryEngine, ScanRequest, ScanResponse, TraverseRequest};
 use normadb_store::layout;
 use normadb_types::{ErrorCode, TimestampUs, Tx};
-use normadb_write::build::staging::save_built;
-use normadb_write::build::SegmentBuilder;
-use normadb_write::commit::{estimate_ids, GroupOp};
+use normadb_write::commit::GroupOp;
 use serde_json::{json, Value};
 
 const A: &str = "/s/a";
@@ -144,14 +142,7 @@ async fn overlay_rows_carry_the_overlay_batch_and_no_commit_time() {
     let b = B::new()
         .node(B1, "section", json!({}))
         .vp("b", B1, "Section b.", json!({}));
-    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    let target = head.tx.checked_next().unwrap();
-    let built = SegmentBuilder::new()
-        .build_batch(&db.store, &b.0, head.tx, target, reservation, &alice())
-        .await
-        .unwrap();
-    save_built(&db.store, &built).await.unwrap();
+    db.build_overlay(&b, &alice()).await;
     let overlay = b.id().to_string();
     let r = version_scan(&db.engine, json!({"overlay": overlay})).await;
     let mine: Vec<_> = r
