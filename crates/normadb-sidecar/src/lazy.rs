@@ -444,10 +444,9 @@ pub fn coalesce_ranges(mut ranges: Vec<Range<u64>>, gap: u64) -> Vec<Range<u64>>
 pub(crate) mod testing {
     use super::*;
 
-    /// `file` with every section but [`remote_sections`] resident.
-    pub(crate) fn lazy_sections(file: &[u8]) -> NrmxSections {
+    /// `file` with every section resident but those in `remote`.
+    pub(crate) fn sections_without(file: &[u8], remote: &[&str]) -> NrmxSections {
         let layout = NrmxLayout::parse(file).unwrap();
-        let remote = remote_sections(layout.header.kind);
         let resident = layout
             .sections
             .iter()
@@ -461,6 +460,12 @@ pub(crate) mod testing {
             })
             .collect();
         NrmxSections::new(layout, resident).unwrap()
+    }
+
+    /// `file` with every section but [`remote_sections`] resident.
+    pub(crate) fn lazy_sections(file: &[u8]) -> NrmxSections {
+        let kind = NrmxLayout::parse(file).unwrap().header.kind;
+        sections_without(file, remote_sections(kind))
     }
 
     /// Runs a read that needs ranges its caller never fetched: an internal
@@ -482,25 +487,22 @@ pub(crate) mod testing {
         }
     }
 
+    /// `file` with neither [`remote_sections`] nor [`paged_sections`]
+    /// resident, as a query opens a large file.
     pub(crate) fn paged_lazy_sections(file: &[u8]) -> NrmxSections {
-        let layout = NrmxLayout::parse(file).unwrap();
-        let kind = layout.header.kind;
-        let resident = layout
-            .sections
-            .iter()
-            .filter(|e| {
-                !remote_sections(kind).contains(&e.name_str())
-                    && !paged_sections(kind).contains(&e.name_str())
-            })
-            .map(|e| {
-                let r = e.range();
-                (
-                    e.name_str().to_owned(),
-                    Bytes::copy_from_slice(&file[r.start as usize..r.end as usize]),
-                )
-            })
-            .collect();
-        NrmxSections::new(layout, resident).unwrap()
+        let kind = NrmxLayout::parse(file).unwrap().header.kind;
+        sections_without(
+            file,
+            &[remote_sections(kind), paged_sections(kind)].concat(),
+        )
+    }
+
+    /// The bytes of section `name` of `file`.
+    pub(crate) fn section(file: &[u8], name: &str) -> Bytes {
+        NrmxReader::open(file.to_vec())
+            .unwrap()
+            .section(name)
+            .unwrap()
     }
 
     /// Runs a lazy read by key to completion, "fetching" each range it

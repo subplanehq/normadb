@@ -32,6 +32,7 @@
 )]
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Once;
 
@@ -449,50 +450,79 @@ fn exercise_bitmaps(s: &BitmapsSidecar) {
     let _ = s.directory().len();
 }
 
-fn exercise_graph(s: &GraphSidecar, rows: &RowsSidecar, pack: &DomainPack) {
-    let m = s.node_count();
-    let _ = s.entry_count();
-    for i in probes(m) {
-        let _ = s.node_at(i as usize);
+/// The parts of `file` a caller fetches for `ranges`.
+fn fetch(file: &[u8], ranges: impl IntoIterator<Item = Range<u64>>) -> FetchedRanges {
+    let pieces = coalesce_ranges(ranges.into_iter().collect(), 0)
+        .into_iter()
+        .map(|r| {
+            let b = Bytes::copy_from_slice(&file[r.start as usize..r.end as usize]);
+            (r, b)
+        })
+        .collect();
+    FetchedRanges::from_pieces(pieces).unwrap()
+}
+
+/// Runs a read by key to its end, fetching what it asks for from `file`.
+fn drive<T>(
+    file: &[u8],
+    step: impl Fn(&FetchedRanges) -> normadb_types::Result<Search<T>>,
+) -> normadb_types::Result<T> {
+    let mut known = FetchedRanges::new();
+    for _ in 0..64 {
+        match step(&known)? {
+            Search::Done(t) => return Ok(t),
+            Search::Fetch(ranges) => known.merge(fetch(file, ranges))?,
+        }
     }
-    let tomb: RoaringBitmap = [1u32, 3, 9].into_iter().collect();
+    panic!("a read by key did not finish in 64 rounds")
+}
+
+/// The container with only the sections a query holds in memory; the others
+/// are fetched from the file by range.
+fn ranged(r: &NrmxReader) -> normadb_types::Result<NrmxSections> {
+    let kind = r.header().kind;
+    let resident = r
+        .layout()
+        .sections
+        .iter()
+        .map(SectionEntry::name_str)
+        .filter(|n| !remote_sections(kind).contains(n) && !paged_sections(kind).contains(n))
+        .map(|n| (n.to_owned(), r.section(n).unwrap()))
+        .collect();
+    NrmxSections::new(r.layout().clone(), resident)
+}
+
+fn exercise_graph(s: &LazyGraphSidecar, file: &[u8]) {
+    let _ = (s.node_count(), s.entry_count(), s.resident_bytes());
+    for (_, r) in s.node_slices().filter(|(_, r)| !r.is_empty()) {
+        if let Ok(range) = s.entries_fetch_range(r.clone()) {
+            let _ = s.entries(r, &fetch(file, range));
+        }
+    }
     for raw in [1u32, 2, 3, 5, 10, 11, u32::MAX] {
         let nid = NodeId::new(raw).unwrap();
-        let _ = s.may_contain_node(nid);
-        let _ = s.node_index(nid);
-        let slice = s.node_entries(nid);
-        for e in slice.iter() {
-            let _ = (e.neighbour_id(), e.edge_ord(), e.lifecycle_state());
-            let _ = e.priority_input();
-            for d in [Day(0), Day(30), DAY_MAX] {
-                for c in [None, Some(Day(230))] {
-                    let _ = e.covers(d, c);
+        let _ = (s.may_contain_node(nid), s.node_len(nid));
+        for kinds in [&[][..], &[12, 13]] {
+            let _ = s.node_run_len(nid, kinds);
+            for window in [0..usize::MAX, 1..3, usize::MAX - 1..usize::MAX] {
+                let Ok(ranges) = s.node_fetch_ranges(nid, kinds, window.clone()) else {
+                    continue;
+                };
+                let fetched = fetch(file, ranges);
+                let entries = s.node_entries(nid, kinds, window, &fetched);
+                for e in entries.unwrap_or_default() {
+                    let _ = (e.neighbour_id(), e.edge_ord(), e.lifecycle_state());
+                    let _ = e.priority_input();
+                    for d in [Day(0), Day(30), DAY_MAX] {
+                        for c in [None, Some(Day(230))] {
+                            let _ = e.covers(d, c);
+                        }
+                    }
                 }
             }
         }
-        let _ = slice.get(0);
-        let _ = slice.get(usize::MAX);
-        let _ = slice.sub(1, usize::MAX).len();
-        let _ = s.skip_runs(nid);
-        let _ = s.node_entries_filtered(nid, &[], &[]);
-        let _ = s.node_entries_filtered(nid, &[12, 13], &[Lifecycle::Verified]);
-        let _ = merge_graph_slices(
-            pack,
-            vec![
-                MergeSource {
-                    slice,
-                    edge_ids: rows,
-                    tombstones: Some(&tomb),
-                },
-                MergeSource {
-                    slice,
-                    edge_ids: rows,
-                    tombstones: None,
-                },
-            ],
-            7,
-        );
     }
+    let _ = s.mention_records().len();
     for raw in [1u64, 13, 17, 26, 34, u64::MAX] {
         let _ = s.mention_edges(MentionId::new(raw).unwrap());
     }
@@ -515,18 +545,9 @@ fn exercise_hints(s: &HintsSidecar) {
     }
 }
 
-fn exercise_vector(s: &VectorSidecar) {
+fn exercise_vector(s: &LazyVectorSidecar, file: &[u8]) {
     let space = s.space();
-    let _ = (s.len(), s.is_empty(), s.list_count(), s.passage_count());
-    for o in probes(s.passage_count()) {
-        let _ = s.slot_of(PassageOrd::new(o));
-        let _ = s.code(PassageOrd::new(o));
-        let _ = s.passage_at(o as usize);
-    }
-    let _ = s.centroids();
-    for j in probes(s.list_count()) {
-        let _ = s.list_slots(j as usize);
-    }
+    let _ = (s.len(), s.is_empty(), s.list_count(), s.resident_bytes());
     let dim = space.dim as usize;
     if dim > 4096 {
         return;
@@ -553,35 +574,86 @@ fn exercise_vector(s: &VectorSidecar) {
                 nprobe: Some(0),
             },
         ] {
-            let _ = s.search_with_stats(&q, elig, 10, opts, |p| {
-                (VersionId::new(u64::from(p.get()) + 1).unwrap(), 0)
-            });
+            let plan = s.plan(&q, elig, 10, opts).unwrap();
+            let Ok(ranges) = s.plan_fetch_ranges(&plan, elig) else {
+                continue;
+            };
+            let fetched = fetch(file, ranges);
+            for part in s.split_plan(&plan, elig, 7).iter().chain([&plan]) {
+                let _ = s.search_planned(part, &q, elig, &fetched, |p| {
+                    (VersionId::new(u64::from(p.get()) + 1).unwrap(), 0)
+                });
+            }
         }
     }
-    let _ = s.search(
-        &[1, 2],
-        &everything,
-        3,
-        VectorSearchOptions::default(),
-        |_| (VersionId::new(1).unwrap(), 0),
-    );
+    let opts = VectorSearchOptions::default();
+    assert!(dim == 2 || s.plan(&[1, 2], &everything, 3, opts).is_err());
 }
 
-fn exercise_lexical(s: &LexicalSidecar) {
-    let _ = (s.docs(), s.term_count(), s.total_len());
-    for o in probes(s.docs() as usize) {
-        let _ = s.doc_len(PassageOrd::new(o));
+/// Every dictionary entry of a lexical file, as far as `tdir` decodes.
+fn term_infos(file: &[u8]) -> Vec<TermInfo> {
+    let tdir = NrmxReader::open(file.to_vec())
+        .and_then(|r| r.section("tdir"))
+        .unwrap();
+    let mut out = Vec::new();
+    let mut rest = &tdir[..];
+    while let [_, len, tail @ ..] = rest {
+        let Some(fixed) = tail.get(usize::from(*len)..usize::from(*len) + 16) else {
+            break;
+        };
+        out.push(TermInfo {
+            df: u32::from_le_bytes(fixed[..4].try_into().unwrap()),
+            post_off: u64::from_le_bytes(fixed[4..12].try_into().unwrap()),
+            post_len: u32::from_le_bytes(fixed[12..].try_into().unwrap()),
+            ordinal: out.len() as u32,
+        });
+        rest = &tail[usize::from(*len) + 16..];
     }
+    out
+}
+
+/// Reads a term as a scorer does: its postings, then the lengths of the
+/// passages they name.
+fn score_term(
+    s: &LazyLexicalSidecar,
+    file: &[u8],
+    info: &TermInfo,
+    eligible: &RoaringBitmap,
+) -> normadb_types::Result<Vec<u64>> {
+    let post = fetch(file, s.posting_fetch_range(info)?);
+    let (plan, walks) = s.doc_len_pages(&[*info], eligible, &post);
+    let dlen = fetch(file, s.dlen_fetch_ranges(&plan)?);
+    let pages = s.load_dlen_pages(&plan, &dlen)?;
     let stats = Bm25Stats {
         docs: u64::from(s.docs()).max(1),
-        total_len: s.total_len().max(1),
-        df: 1,
+        total_len: 900,
+        df: u64::from(info.df).max(1),
     };
-    let elig: RoaringBitmap = (0..400u32).step_by(2).collect();
-    let mut infos = Vec::new();
-    if let Ok(terms) = s.terms() {
-        infos.extend(terms.into_iter().map(|(_, i)| i));
+    let scorer = Bm25TermScorer::new(stats, Bm25Params::default())?;
+    for walk in &walks {
+        let _ = walk.replay(0..=u32::MAX, |_, _| Ok(()));
     }
+    let mut out = Vec::new();
+    s.for_each_eligible_posting(info, eligible, &post, |p, tf| {
+        if let Some(dl) = s.doc_len(p, &pages)? {
+            out.push(scorer.score(tf, dl)?);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn exercise_lexical(s: &LazyLexicalSidecar, file: &[u8]) {
+    let _ = (s.docs(), s.term_count(), s.resident_bytes());
+    if !s.is_dlen_paged() {
+        for o in probes(s.docs() as usize) {
+            let _ = s.doc_len(PassageOrd::new(o), &PageSet::new());
+        }
+    }
+    let mut every = RoaringBitmap::new();
+    every.insert_range(0..100_000);
+    let some: RoaringBitmap = (0..400u32).step_by(2).collect();
+    let mut infos = term_infos(file);
     for t in [
         &b"common"[..],
         b"w3",
@@ -595,26 +667,20 @@ fn exercise_lexical(s: &LexicalSidecar) {
         }
     }
     for info in infos.iter().take(64) {
-        let _ = s.read_postings(info);
-        if let Ok(mut c) = s.postings(info) {
-            let _ = c.advance_to(PassageOrd::new(5));
-            let _ = c.advance_to(PassageOrd::new(u32::MAX));
-            let _ = c.next_posting();
+        for elig in [&every, &some] {
+            let _ = score_term(s, file, info, elig);
         }
-        if let Ok(c) = s.postings(info) {
-            let _ = c.take(1000).count();
+        let _ = s.positions_fetch_range(info);
+        if let Ok(range) = s.posting_fetch_range(info) {
+            assert!(s
+                .phrase_passages(&[*info], &some, &fetch(file, range))
+                .is_err());
         }
-        let _ = s.for_each_eligible_posting(info, &elig, |_, _| Ok(()));
-        let st = Bm25Stats {
-            df: u64::from(info.df).max(1),
-            ..stats
-        };
-        let _ = s.score_term(info, st, Bm25Params::default());
     }
 }
 
-fn exercise_uri(s: &UriSidecar) {
-    let _ = s.block_count();
+fn exercise_uri(s: &LazyUriSidecar, file: &[u8]) {
+    let _ = (s.is_paged(), s.resident_bytes());
     for u in [
         "urn:node:1",
         "urn:node:33",
@@ -624,9 +690,12 @@ fn exercise_uri(s: &UriSidecar) {
         "\u{10FFFF}",
         "a",
     ] {
-        let _ = s.lookup(u);
+        for granule in [1, 4096] {
+            let _ = drive(file, |k| s.lookup(u, k, granule));
+            let _ = drive(file, |k| s.prefix_page_count(u, k, granule));
+            let _ = drive(file, |k| s.prefix_nodes(u, k, granule));
+        }
     }
-    let _ = s.entries();
 }
 
 fn exercise_patch(s: &PatchSidecar) {
@@ -655,19 +724,16 @@ fn exercise_patch(s: &PatchSidecar) {
     let _ = s.overrides().count();
 }
 
-/// The reference rows sidecar, for graph merges.
-fn reference_rows() -> RowsSidecar {
-    RowsSidecar::open(build_all().swap_remove(0).2).unwrap()
-}
-
 /// Every rejection of untrusted bytes must be a `Corrupt` error.
 fn expect_corrupt(e: &normadb_types::NormaError) {
     assert_eq!(e.code(), normadb_types::ErrorCode::Corrupt, "{e:?}");
 }
 
 /// Opens `bytes` with every opener (the matching one first) and exercises
-/// whatever opens. Returns whether the matching opener accepted it.
-fn open_all(bytes: &[u8], rows: &RowsSidecar, pack: &DomainPack) -> bool {
+/// whatever opens, the lazy readers also over a container whose large
+/// sections stay in the file. Returns whether the matching opener accepted
+/// it.
+fn open_all(bytes: &[u8]) -> bool {
     let b = Bytes::copy_from_slice(bytes);
     let mut opened = false;
     if let Ok(r) = NrmxReader::open(b.clone()) {
@@ -676,17 +742,20 @@ fn open_all(bytes: &[u8], rows: &RowsSidecar, pack: &DomainPack) -> bool {
             let _ = r.section(name);
         }
         let _ = r.section("nope");
-        if let Ok(h) = NrmxLayout::parse_header(bytes) {
-            let n = NrmxLayout::prefix_len(&h).min(bytes.len());
-            if let Ok(layout) = NrmxLayout::parse(&bytes[..n]) {
-                let _ = layout.file_len();
-                let secs: Vec<Bytes> = layout
-                    .sections
-                    .iter()
-                    .map(|e| r.section(e.name_str()).unwrap_or_default())
-                    .collect();
-                let _ = NrmxReader::from_sections(layout, secs);
-            }
+        let n = NrmxLayout::prefix_len(r.header());
+        assert_eq!(&NrmxLayout::parse(&bytes[..n]).unwrap(), r.layout());
+        let part = ranged(&r).unwrap();
+        if let Ok(s) = LazyGraphSidecar::from_sections(&part) {
+            exercise_graph(&s, bytes);
+        }
+        if let Ok(s) = LazyVectorSidecar::from_sections(&part) {
+            exercise_vector(&s, bytes);
+        }
+        if let Ok(s) = LazyLexicalSidecar::from_sections(&part) {
+            exercise_lexical(&s, bytes);
+        }
+        if let Ok(s) = LazyUriSidecar::from_sections(&part) {
+            exercise_uri(&s, bytes);
         }
     }
     match RowsSidecar::open(b.clone()) {
@@ -710,10 +779,10 @@ fn open_all(bytes: &[u8], rows: &RowsSidecar, pack: &DomainPack) -> bool {
         }
         Err(e) => expect_corrupt(&e),
     }
-    match GraphSidecar::open(b.clone()) {
+    match LazyGraphSidecar::open(b.clone()) {
         Ok(s) => {
             opened = true;
-            exercise_graph(&s, rows, pack);
+            exercise_graph(&s, bytes);
         }
         Err(e) => expect_corrupt(&e),
     }
@@ -724,24 +793,24 @@ fn open_all(bytes: &[u8], rows: &RowsSidecar, pack: &DomainPack) -> bool {
         }
         Err(e) => expect_corrupt(&e),
     }
-    match VectorSidecar::open(b.clone()) {
+    match LazyVectorSidecar::open(b.clone()) {
         Ok(s) => {
             opened = true;
-            exercise_vector(&s);
+            exercise_vector(&s, bytes);
         }
         Err(e) => expect_corrupt(&e),
     }
-    match LexicalSidecar::open(b.clone()) {
+    match LazyLexicalSidecar::open(b.clone()) {
         Ok(s) => {
             opened = true;
-            exercise_lexical(&s);
+            exercise_lexical(&s, bytes);
         }
         Err(e) => expect_corrupt(&e),
     }
-    match UriSidecar::open(b.clone()) {
+    match LazyUriSidecar::open(b.clone()) {
         Ok(s) => {
             opened = true;
-            exercise_uri(&s);
+            exercise_uri(&s, bytes);
         }
         Err(e) => expect_corrupt(&e),
     }
@@ -907,15 +976,13 @@ fn mutate_section(rng: &mut Rng, s: &mut Vec<u8>, others: &[Vec<u8>]) -> String 
 
 #[test]
 fn reference_files_open_and_exercise() {
-    let p = pack();
-    let rows = reference_rows();
     let mut f = Failures::default();
     for (label, kind, bytes) in build_all() {
         let r = NrmxReader::open(bytes.clone()).unwrap();
         assert_eq!(r.header().kind, kind);
         f.check(
             || label.to_string(),
-            || assert!(open_all(&bytes, &rows, &p), "{label} must open"),
+            || assert!(open_all(&bytes), "{label} must open"),
         );
     }
     f.assert_none("reference");
@@ -923,15 +990,13 @@ fn reference_files_open_and_exercise() {
 
 #[test]
 fn truncation_at_every_prefix_is_rejected() {
-    let p = pack();
-    let rows = reference_rows();
     let mut f = Failures::default();
     for (label, _, bytes) in build_all() {
         for n in 0..bytes.len() {
             let t = &bytes[..n];
             f.check(
                 || format!("{label} truncated to {n}"),
-                || assert!(!open_all(t, &rows, &p), "a truncated file opened"),
+                || assert!(!open_all(t), "a truncated file opened"),
             );
         }
         let table = bytes.len().min(1024);
@@ -950,8 +1015,6 @@ fn truncation_at_every_prefix_is_rejected() {
 
 #[test]
 fn random_garbage_is_rejected() {
-    let p = pack();
-    let rows = reference_rows();
     let refs = build_all();
     let mut rng = Rng(0x5EED_0001);
     let mut f = Failures::default();
@@ -960,10 +1023,7 @@ fn random_garbage_is_rejected() {
     for &n in &sizes {
         for _ in 0..4 {
             let g = rng.bytes(n);
-            f.check(
-                || format!("garbage {n}"),
-                || assert!(!open_all(&g, &rows, &p)),
-            );
+            f.check(|| format!("garbage {n}"), || assert!(!open_all(&g)));
             let (_, _, base) = &refs[rng.below(refs.len())];
             let keep = [4usize, 8, 32, 64, 96, 192][rng.below(6)].min(base.len());
             let mut h = base[..keep].to_vec();
@@ -971,7 +1031,7 @@ fn random_garbage_is_rejected() {
             f.check(
                 || format!("header {keep} + garbage {n}"),
                 || {
-                    let _ = open_all(&h, &rows, &p);
+                    let _ = open_all(&h);
                 },
             );
         }
@@ -981,8 +1041,6 @@ fn random_garbage_is_rejected() {
 
 #[test]
 fn raw_bit_flips_are_rejected() {
-    let p = pack();
-    let rows = reference_rows();
     let mut rng = Rng(0x5EED_0002);
     let mut f = Failures::default();
     for (label, _, bytes) in build_all() {
@@ -996,7 +1054,7 @@ fn raw_bit_flips_are_rejected() {
                 f.check(
                     || format!("{label} flip byte {at} bit {bit}"),
                     || {
-                        let _ = open_all(&t, &rows, &p);
+                        let _ = open_all(&t);
                     },
                 );
             }
@@ -1010,7 +1068,7 @@ fn raw_bit_flips_are_rejected() {
                     t[at + field..at + field + 8].copy_from_slice(&v.to_le_bytes());
                     f.check(
                         || format!("{label} section {i} field {field} = {v:#x}"),
-                        || assert!(!open_all(&t, &rows, &p) || v == 0),
+                        || assert!(!open_all(&t) || v == 0),
                     );
                 }
             }
@@ -1020,7 +1078,7 @@ fn raw_bit_flips_are_rejected() {
             t[24..28].copy_from_slice(&v.to_le_bytes());
             f.check(
                 || format!("{label} section_count {v}"),
-                || assert!(!open_all(&t, &rows, &p)),
+                || assert!(!open_all(&t)),
             );
         }
     }
@@ -1032,8 +1090,6 @@ const PER_SECTION: usize = 220;
 
 #[test]
 fn section_mutations_with_valid_crcs_never_panic() {
-    let p = pack();
-    let rows = reference_rows();
     let mut f = Failures::default();
     let mut opened = 0usize;
     let mut total = 0usize;
@@ -1064,7 +1120,7 @@ fn section_mutations_with_valid_crcs_never_panic() {
                 f.check(
                     || format!("{label} `{name}` #{it}: {what}"),
                     || {
-                        if open_all(&file, &rows, &p) {
+                        if open_all(&file) {
                             opened += 1;
                         }
                     },
@@ -1082,8 +1138,6 @@ fn section_mutations_with_valid_crcs_never_panic() {
 
 #[test]
 fn cross_kind_section_swaps_never_panic() {
-    let p = pack();
-    let rows = reference_rows();
     let all = build_all();
     let mut f = Failures::default();
     for (la, _, a) in &all {
@@ -1098,7 +1152,7 @@ fn cross_kind_section_swaps_never_panic() {
                 f.check(
                     || format!("{la} with sections of {lb} shifted {shift}"),
                     || {
-                        let _ = open_all(&file, &rows, &p);
+                        let _ = open_all(&file);
                     },
                 );
             }
@@ -1327,18 +1381,18 @@ fn graph_rejects_bad_entries() {
     ] {
         rejects(
             what,
-            GraphSidecar::open,
+            LazyGraphSidecar::open,
             with_section(&f, "ents", |s| s[at] = v),
         );
     }
     rejects(
         "DAY_MAX asserted_at",
-        GraphSidecar::open,
+        LazyGraphSidecar::open,
         with_section(&f, "ents", |s| put_i32(s, 16, i32::MAX)),
     );
     rejects(
         "offs u64::MAX",
-        GraphSidecar::open,
+        LazyGraphSidecar::open,
         with_section(&f, "offs", |s| {
             let n = s.len();
             s[n - 8..].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -1346,7 +1400,7 @@ fn graph_rejects_bad_entries() {
     );
     rejects(
         "skip runs u32::MAX",
-        GraphSidecar::open,
+        LazyGraphSidecar::open,
         with_section(&f, "skip", |s| {
             s.clear();
             s.extend_from_slice(&0u32.to_le_bytes());
@@ -1355,7 +1409,7 @@ fn graph_rejects_bad_entries() {
     );
     rejects(
         "node 0",
-        GraphSidecar::open,
+        LazyGraphSidecar::open,
         with_section(&f, "nodes", |s| put_u32(s, 0, 0)),
     );
 }
@@ -1385,49 +1439,52 @@ fn vector_rejects_non_canonical_meta_and_codes() {
         for clip in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
             rejects(
                 &format!("{label} clip {clip}"),
-                VectorSidecar::open,
+                LazyVectorSidecar::open,
                 with_section(&f, "meta", |s| put_u32(s, 12, clip.to_bits())),
             );
         }
         rejects(
             "code -128",
-            VectorSidecar::open,
+            LazyVectorSidecar::open,
             with_section(&f, "codes", |s| s[0] = 0x80),
         );
         for (at, v) in [(0usize, 0u32), (0, u32::MAX), (4, u32::MAX), (8, u32::MAX)] {
             rejects(
                 &format!("{label} meta@{at} = {v:#x}"),
-                VectorSidecar::open,
+                LazyVectorSidecar::open,
                 with_section(&f, "meta", |s| put_u32(s, at, v)),
             );
         }
         rejects(
             "metric",
-            VectorSidecar::open,
+            LazyVectorSidecar::open,
             with_section(&f, "meta", |s| s[16] = 9),
         );
         rejects(
             "reserved meta",
-            VectorSidecar::open,
+            LazyVectorSidecar::open,
             with_section(&f, "meta", |s| s[31] = 1),
         );
     }
     let f = reference("vector.ivf");
     rejects(
         "centroid -128",
-        VectorSidecar::open,
+        LazyVectorSidecar::open,
         with_section(&f, "cent", |s| s[0] = 0x80),
     );
     rejects(
         "loff",
-        VectorSidecar::open,
+        LazyVectorSidecar::open,
         with_section(&f, "loff", |s| put_u32(s, 4, u32::MAX)),
     );
 }
 
 #[test]
 fn lexical_hostile_term_info_is_bounded() {
-    let s = LexicalSidecar::open(reference("lexical")).unwrap();
+    let f = reference("lexical");
+    let s = LazyLexicalSidecar::open(f.clone()).unwrap();
+    let mut every = RoaringBitmap::new();
+    every.insert_range(0..100_000);
     for info in [
         TermInfo {
             df: u32::MAX,
@@ -1449,33 +1506,27 @@ fn lexical_hostile_term_info_is_bounded() {
         },
     ] {
         let r = guarded(|| {
-            assert!(s.read_postings(&info).is_err());
-            let _ = s.score_term(
-                &info,
-                Bm25Stats {
-                    docs: 1,
-                    total_len: 1,
-                    df: 1,
-                },
-                Bm25Params::default(),
-            );
+            let none = FetchedRanges::new();
+            assert!(s
+                .for_each_eligible_posting(&info, &every, &none, |_, _| Ok(()))
+                .is_err());
+            assert!(score_term(&s, &f, &info, &every).is_err());
         });
         assert!(r.is_none(), "{info:?}: {r:?}");
     }
-    let f = reference("lexical");
     rejects(
         "terms u32::MAX",
-        LexicalSidecar::open,
+        LazyLexicalSidecar::open,
         with_section(&f, "meta", |s| put_u32(s, 4, u32::MAX)),
     );
     rejects(
         "docs u32::MAX",
-        LexicalSidecar::open,
+        LazyLexicalSidecar::open,
         with_section(&f, "meta", |s| put_u32(s, 0, u32::MAX)),
     );
     rejects(
         "front coding",
-        LexicalSidecar::open,
+        LazyLexicalSidecar::open,
         with_section(&f, "tdir", |s| s[0] = 1),
     );
 }
@@ -1500,14 +1551,14 @@ fn uri_rejects_non_utf8_and_node_zero() {
     };
     rejects(
         "non-UTF-8 URI",
-        UriSidecar::open,
+        LazyUriSidecar::open,
         file(entry(b"\xff\xfe", 1)),
     );
-    rejects("node 0", UriSidecar::open, file(entry(b"urn:x", 0)));
-    UriSidecar::open(file(entry(b"urn:x", 1))).unwrap();
+    rejects("node 0", LazyUriSidecar::open, file(entry(b"urn:x", 0)));
+    LazyUriSidecar::open(file(entry(b"urn:x", 1))).unwrap();
     rejects(
         "suffix past the end",
-        UriSidecar::open,
+        LazyUriSidecar::open,
         file({
             let mut e = entry(b"urn:x", 1);
             e[2..4].copy_from_slice(&u16::MAX.to_le_bytes());

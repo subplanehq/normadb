@@ -1,19 +1,17 @@
 use bytes::Bytes;
 use normadb_arith::bloom::BloomFilter;
-use normadb_types::{EdgeOrd, Lifecycle, MentionId, NodeId, Result};
+use normadb_types::{EdgeOrd, MentionId, NodeId, Result};
 
 use crate::le::{
     check_sorted, corrupt, element_count, expect_len, partition_point, rd_u16, rd_u32, rd_u64,
     u32_at, u64_at, u64_to_usize, ux,
 };
 
+use super::build::SkipRun;
 use super::slice::check_entries;
 use super::types::{ENTRY_LEN, SKIP_RUN_LEN};
-use crate::SkipRun;
 
 /// The resident part of a graph file: every section but `ents`, validated.
-/// Shared by [`GraphSidecar`](crate::graph::GraphSidecar) (whole file) and [`LazyGraphSidecar`](crate::graph::LazyGraphSidecar) (`ents`
-/// range-read).
 #[derive(Clone, Debug)]
 pub(super) struct GraphIndex {
     pub(super) m: usize,
@@ -157,23 +155,19 @@ impl GraphIndex {
     }
 
     /// The byte ranges of `ents` holding the node's entries that pass the
-    /// kind and lifecycle filters (empty lists admit everything), in slice
-    /// order, and whether each entry must still be filtered. With a skip
-    /// table, the ranges are the matching runs (already filtered); without
-    /// one, the whole slice.
+    /// kind filter, in slice order, and whether each entry must still be
+    /// filtered. With a skip table, the ranges are the matching runs
+    /// (already filtered); without one, the whole slice.
     pub(super) fn filtered_ranges(
         &self,
         node_index: usize,
         kinds: &[u16],
-        lifecycles: &[Lifecycle],
     ) -> (Vec<std::ops::Range<usize>>, bool) {
         let slice = self.slice_range(node_index);
-        let kind_ok = |k: u16| kinds.is_empty() || kinds.contains(&k);
-        let life_ok = |l: u8| lifecycles.is_empty() || lifecycles.iter().any(|x| x.as_u8() == l);
         if let Some(runs) = self.skip_runs_at(node_index) {
             let len = slice.len() / ENTRY_LEN;
             let ranges = runs
-                .filter(|r| kind_ok(r.kind) && life_ok(r.lifecycle))
+                .filter(|r| kinds.contains(&r.kind))
                 .map(|r| {
                     let first = ux(r.first);
                     let end = first.saturating_add(ux(r.count)).min(len);

@@ -11,7 +11,7 @@ use super::types::{
     GraphDirection, GraphEdgeInput, GraphEntry, ENTRY_LEN, SKIP_MAX_RUNS, SKIP_MIN_ENTRIES,
 };
 
-pub(super) fn entry_for(e: &GraphEdgeInput, edge_ord: u32, dir: GraphDirection) -> GraphEntry {
+fn entry_for(e: &GraphEdgeInput, edge_ord: u32, dir: GraphDirection) -> GraphEntry {
     let (neighbour, authority) = match dir {
         GraphDirection::Out => match e.dst {
             Some(d) => (d.get(), e.dst_authority),
@@ -168,15 +168,15 @@ pub fn build_graph_direction(
 
 /// A maximal run of equal `(kind, lifecycle)` in a slice.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SkipRun {
+pub(super) struct SkipRun {
     /// Edge kind `id`.
-    pub kind: u16,
+    pub(super) kind: u16,
     /// Lifecycle code.
-    pub lifecycle: u8,
+    pub(super) lifecycle: u8,
     /// First entry of the run, relative to the slice.
-    pub first: u32,
+    pub(super) first: u32,
     /// Number of entries.
-    pub count: u32,
+    pub(super) count: u32,
 }
 
 fn runs_of(list: &[GraphEntry]) -> Vec<SkipRun> {

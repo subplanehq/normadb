@@ -67,7 +67,7 @@ impl LazyUriSidecar {
     ///
     /// # Errors
     ///
-    /// As [`super::UriSidecar::open`].
+    /// As [`NrmxSections::open`] and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }

@@ -23,7 +23,9 @@ use normadb_canonical::{
     EdgeStateRow, ErasureRow, NodeRow, VersionRow, VersionStateRow, WithdrawalRow,
     EMPTY_TEXT_SHA256,
 };
-use normadb_sidecar::{BitmapsSidecar, GraphSidecar, RowsSidecar, TemporalSidecar};
+use normadb_sidecar::{
+    BitmapsSidecar, FetchedRanges, LazyGraphSidecar, RowsSidecar, TemporalSidecar,
+};
 use normadb_store::{DatabaseStore, Manifest, NextIds};
 use normadb_types::{
     compute_shadows, AclSetId, Assertion, BatchId, Day, EdgeId, Flags, Lifecycle, NodeId,
@@ -273,9 +275,12 @@ async fn void_and_assertion_reach_bitmaps_graph_and_rows() {
     assert_eq!(es(e("cite_dated")).end_asserted_at, a("2007-12-01"));
     assert!(es(e("cite_undated")).asserted_at.is_unknown());
     assert!(es(e("cite_undated")).end_asserted_at.is_unknown());
-    let out = GraphSidecar::open(bytes::Bytes::from(db.side.files["graph.out"].clone())).unwrap();
+    let out =
+        LazyGraphSidecar::open(bytes::Bytes::from(db.side.files["graph.out"].clone())).unwrap();
     let src = db.req.assigned.nodes["/us/act/2"];
-    let entries: Vec<_> = out.node_entries(src).iter().collect();
+    let entries = out
+        .node_entries(src, &[], 0..usize::MAX, &FetchedRanges::new())
+        .unwrap();
     assert_eq!(entries.len(), 1);
     assert!(!entries[0].covers(d("2010-01-01"), None));
     assert!(entries[0].covers(d("2010-01-01"), Some(d("2007-01-01"))));

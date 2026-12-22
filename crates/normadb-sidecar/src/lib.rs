@@ -19,7 +19,7 @@
 //! * [`rows`]: kind 1, ID ↔ ordinal maps (§3);
 //! * [`temporal`]: kind 2, in-force sets (§4);
 //! * [`bitmaps`]: kind 3, named attribute bitmaps (§5);
-//! * [`graph`]: kind 4, adjacency slices and the cross-segment merge (§6);
+//! * [`graph`]: kind 4, adjacency slices (§6);
 //! * [`hints`]: kind 5, negative-treatment pruning hints (§7);
 //! * [`vector`]: kind 6, flat and IVF vector search (§8);
 //! * [`lexical`]: kind 7, term dictionary and postings (§9);
@@ -68,15 +68,14 @@ pub use delta_patch::{
     build_delta_patch, DeltaEdgeTombstone, DeltaPatchInput, DeltaPatchSidecar, DeltaVersionOverride,
 };
 pub use graph::{
-    build_graph, build_graph_direction, merge_graph_slices, EdgeIdLookup, GraphDirection,
-    GraphEdgeInput, GraphEntry, GraphFiles, GraphMerge, GraphSidecar, GraphSlice, LazyGraphSidecar,
-    MergeSource, MergedEntry, SkipRun,
+    build_graph, build_graph_direction, GraphDirection, GraphEdgeInput, GraphEntry, GraphFiles,
+    LazyGraphSidecar,
 };
 pub use hints::{build_hints, HintEntry, HintsBuilder, HintsSidecar, HAST_UNDATED};
 pub use lazy::{coalesce_ranges, paged_sections, remote_sections, FetchedRanges, NrmxSections};
 pub use lexical::{
     bm25_idf, bm25_term_score, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer,
-    LazyLexicalSidecar, LexicalFormat, LexicalSidecar, PostingsCursor, TermInfo, WalkedPostings,
+    LazyLexicalSidecar, LexicalFormat, TermInfo, WalkedPostings,
 };
 pub use paged::{PagePlan, PageSet, Search, U32_PAGE_ENTRIES, U64_PAGE_ENTRIES};
 pub use patch::{build_patch, PatchOverride, PatchReader, PatchSidecar, VersionStateOverride};
@@ -85,11 +84,11 @@ pub use rows::{
 };
 pub use spool::{StreamedFile, StreamedFileWriter, TempLocation};
 pub use temporal::{build_temporal, CutoffPath, InForceSet, TemporalSidecar, TemporalVersion};
-pub use uri::{build_uri, LazyUriSidecar, UriSidecar, URI_PAGE_BLOCKS};
+pub use uri::{build_uri, LazyUriSidecar, URI_PAGE_BLOCKS};
 pub use vector::{
     build_vector, build_vector_streaming, build_vector_streaming_with_ivf_threshold,
     build_vector_with_ivf_threshold, LazyVectorSidecar, VectorCodeSource, VectorHit, VectorMetric,
-    VectorSearchOptions, VectorSearchPlan, VectorSearchResult, VectorSidecar, VectorSpaceParams,
+    VectorSearchOptions, VectorSearchPlan, VectorSearchResult, VectorSpaceParams,
 };
 
 /// The version of this crate, as set in the workspace manifest.
@@ -118,14 +117,8 @@ const _: () = {
     assert_send_sync::<InForceSet>();
     assert_send_sync::<BitmapsSidecar>();
     assert_send_sync::<BitmapsBuilder>();
-    assert_send_sync::<GraphSidecar>();
-    assert_send_sync::<GraphSlice<'static>>();
     assert_send_sync::<HintsSidecar>();
     assert_send_sync::<HintsBuilder>();
-    assert_send_sync::<VectorSidecar>();
-    assert_send_sync::<LexicalSidecar>();
-    assert_send_sync::<PostingsCursor<'static>>();
-    assert_send_sync::<UriSidecar>();
     assert_send_sync::<LazyUriSidecar>();
     assert_send_sync::<PatchSidecar>();
     assert_send_sync::<DeltaPatchSidecar>();
@@ -143,7 +136,6 @@ const _: () = {
 const _: () = {
     use std::mem::size_of;
     assert!(size_of::<GraphEntry>() == 40);
-    assert!(size_of::<SkipRun>() == 12);
     assert!(size_of::<HintEntry>() == 16);
     assert!(size_of::<VersionStateOverride>() == 24);
     assert!(size_of::<DeltaEdgeTombstone>() == 16);
@@ -152,6 +144,3 @@ const _: () = {
     assert!(size_of::<Redirect>() == 16);
     assert!(size_of::<SectionEntry>() == 32);
 };
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<MergedEntry>() == 56);

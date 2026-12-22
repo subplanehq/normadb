@@ -40,7 +40,6 @@ mod cursor;
 mod dict;
 mod lazy;
 mod positions;
-mod reader;
 mod types;
 
 #[cfg(test)]
@@ -49,9 +48,7 @@ mod positions_tests;
 mod tests;
 
 pub use build::build_lexical;
-pub use cursor::PostingsCursor;
 pub use lazy::{LazyLexicalSidecar, WalkedPostings};
-pub use reader::LexicalSidecar;
 pub use types::{
     bm25_idf, bm25_term_score, Bm25Params, Bm25Stats, Bm25TermScorer, LexicalFormat, TermInfo,
     BLOCK_HEADER_LEN, MAX_TERM_BYTES, POSTING_BLOCK, TERM_BLOCK,

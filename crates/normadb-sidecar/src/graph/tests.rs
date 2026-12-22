@@ -1,15 +1,15 @@
 use super::*;
 use bytes::Bytes;
 use normadb_arith::hash::sha256;
-use normadb_pack::{DomainPack, GraphPriorityKey};
+use normadb_pack::DomainPack;
 use normadb_types::{Assertion, Day, EdgeId, EdgeOrd, Lifecycle, MentionId, NodeId};
-use roaring::RoaringBitmap;
 
 use crate::container::ContainerParams;
 use crate::lazy::FetchedRanges;
 use crate::le::to_u64;
 
-use super::build::entry_for;
+use super::build::SkipRun;
+use super::slice::decode_entries;
 
 fn pack() -> DomainPack {
     DomainPack::parse(include_str!("../../../../packs/legal.pack.toml")).unwrap()
@@ -61,6 +61,23 @@ fn sample() -> Vec<GraphEdgeInput> {
         ..edge(16, 3, 2, 16, Lifecycle::Verified, 0)
     });
     v
+}
+
+/// The node's entries whose kind is in `kinds` (all when empty), read with
+/// every section resident.
+fn read(g: &LazyGraphSidecar, n: NodeId, kinds: &[u16]) -> Vec<GraphEntry> {
+    assert!(g
+        .node_fetch_ranges(n, kinds, 0..usize::MAX)
+        .unwrap()
+        .is_empty());
+    g.node_entries(n, kinds, 0..usize::MAX, &FetchedRanges::new())
+        .unwrap()
+}
+
+fn skip_runs(g: &LazyGraphSidecar, n: NodeId) -> Option<Vec<SkipRun>> {
+    g.idx
+        .skip_runs_at(g.idx.node_index(n)?)
+        .map(Iterator::collect)
 }
 
 #[test]
@@ -134,8 +151,8 @@ fn asserted_at_priority_nulls_last() {
     ] {
         let p = pack_with_priority(prio);
         let files = build_graph(&p, ContainerParams::default(), &edges).unwrap();
-        let out = GraphSidecar::open(files.out.clone()).unwrap();
-        let s: Vec<GraphEntry> = out.node_entries(nid(1)).iter().collect();
+        let out = LazyGraphSidecar::open(files.out.clone()).unwrap();
+        let s = read(&out, nid(1), &[]);
         assert_eq!(
             s.iter().map(|e| e.edge_ord).collect::<Vec<_>>(),
             want,
@@ -144,21 +161,6 @@ fn asserted_at_priority_nulls_last() {
         for e in &s {
             assert_eq!(e.asserted_at, edges[e.edge_ord as usize].asserted_at);
         }
-        let ids: Vec<EdgeId> = edges.iter().map(|e| e.edge_id).collect();
-        let merged = merge_graph_slices(
-            &p,
-            vec![MergeSource {
-                slice: out.node_entries(nid(1)),
-                edge_ids: &ids,
-                tombstones: None,
-            }],
-            usize::MAX,
-        )
-        .unwrap();
-        assert_eq!(
-            merged.iter().map(|m| m.entry.edge_ord).collect::<Vec<_>>(),
-            want
-        );
         let mut rev = edges.clone();
         rev.reverse();
         let again = build_graph(&p, ContainerParams::default(), &rev).unwrap();
@@ -182,8 +184,8 @@ fn rejects_day_max_assertion() {
 fn slices_are_in_priority_order() {
     let p = pack();
     let files = build_graph(&p, ContainerParams::default(), &sample()).unwrap();
-    let out = GraphSidecar::open(files.out).unwrap();
-    let s: Vec<GraphEntry> = out.node_entries(nid(1)).iter().collect();
+    let out = LazyGraphSidecar::open(files.out).unwrap();
+    let s = read(&out, nid(1), &[]);
     let ords: Vec<u32> = s.iter().map(|e| e.edge_ord).collect();
     assert_eq!(ords, vec![4, 1, 0, 5, 2]);
     let unresolved = s.iter().find(|e| e.edge_ord == 5).unwrap();
@@ -195,15 +197,16 @@ fn slices_are_in_priority_order() {
         vec![EdgeOrd::new(5), EdgeOrd::new(6)]
     );
     assert!(out.mention_edges(MentionId::new(78).unwrap()).is_empty());
-    assert!(out.node_entries(nid(99)).is_empty());
+    assert!(read(&out, nid(99), &[]).is_empty());
 
-    let inb = GraphSidecar::open(files.inbound).unwrap();
-    let s2: Vec<GraphEntry> = inb.node_entries(nid(2)).iter().collect();
+    let inb = LazyGraphSidecar::open(files.inbound).unwrap();
+    let s2 = read(&inb, nid(2), &[]);
     assert_eq!(s2.len(), 2);
     assert!(s2.iter().all(|e| e.authority == 10));
     assert_eq!(inb.entry_count(), 6);
     assert!(inb.mention_edges(MentionId::new(77).unwrap()).is_empty());
-    let f = inb.node_entries_filtered(nid(3), &[12], &[Lifecycle::Verified]);
+    let f = read(&inb, nid(3), &[12]);
+    assert!(f.iter().all(|e| e.lifecycle_state() == Lifecycle::Verified));
     assert_eq!(f.iter().map(|e| e.edge_ord).collect::<Vec<_>>(), vec![4, 1]);
 }
 
@@ -219,12 +222,12 @@ fn deterministic_rebuild_from_shuffled_input() {
     assert_eq!(sha256(&a.inbound), sha256(&b.inbound));
 }
 
-/// A lazy graph read (`ents` range-read) returns exactly the
-/// whole-file entries, unfiltered and filtered by kind (with and without
-/// a skip table), reads only the node's slice (or matching runs), and
+/// A graph read that range-reads `ents` returns exactly the entries of an
+/// all-resident read, unfiltered and filtered by kind (with and without a
+/// skip table), reads only the node's slice (or matching runs), and
 /// rejects a missing or invalid fetched entry as `corrupt`.
 #[test]
-fn lazy_entries_equal_whole_file_entries() {
+fn range_read_entries_equal_resident_entries() {
     use crate::lazy::testing::{assert_unfetched, fetch, lazy_sections};
     let p = pack();
     let mut edges = sample();
@@ -238,23 +241,22 @@ fn lazy_entries_equal_whole_file_entries() {
     let files = build_graph(&p, ContainerParams::default(), &edges).unwrap();
     let mut skip_checked = 0;
     for f in [files.out, files.inbound] {
-        let whole = GraphSidecar::open(f.clone()).unwrap();
         let lazy = LazyGraphSidecar::from_sections(&lazy_sections(&f)).unwrap();
         let resident = LazyGraphSidecar::open(f.clone()).unwrap();
-        assert_eq!(lazy.entry_count(), whole.entry_count());
+        assert_eq!(lazy.entry_count(), resident.entry_count());
         assert!(lazy.resident_bytes() < to_u64(f.len()));
         for n in 0..60u32 {
             let Some(n) = NodeId::new(n) else { continue };
             for ks in [&[][..], &[12][..], &[16, 13][..], &[99][..]] {
-                let want: Vec<GraphEntry> = if ks.is_empty() {
-                    whole.node_entries(n).iter().collect()
-                } else {
-                    whole.node_entries_filtered(n, ks, &[])
-                };
-                assert_eq!(lazy.node_len(n), whole.node_entries(n).len());
+                let every = read(&resident, n, &[]);
+                let mut want = every.clone();
+                want.retain(|e| ks.is_empty() || ks.contains(&e.kind));
+                assert_eq!(read(&resident, n, ks), want);
+                assert_eq!(lazy.node_len(n), every.len());
+                assert_eq!(resident.node_len(n), every.len());
                 let ranges = lazy.node_fetch_ranges(n, ks, 0..usize::MAX).unwrap();
                 let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-                assert!(bytes <= to_u64(whole.node_entries(n).len() * ENTRY_LEN));
+                assert!(bytes <= to_u64(every.len() * ENTRY_LEN));
                 let fetched = fetch(&f, ranges);
                 assert_eq!(
                     lazy.node_entries(n, ks, 0..usize::MAX, &fetched).unwrap(),
@@ -275,16 +277,6 @@ fn lazy_entries_equal_whole_file_entries() {
                     assert_eq!(windowed, want, "step {step}");
                     assert_eq!(window_bytes, bytes);
                 }
-                assert!(resident
-                    .node_fetch_ranges(n, ks, 0..usize::MAX)
-                    .unwrap()
-                    .is_empty());
-                assert_eq!(
-                    resident
-                        .node_entries(n, ks, 0..usize::MAX, &FetchedRanges::new())
-                        .unwrap(),
-                    want
-                );
                 if !want.is_empty() {
                     assert_unfetched(|| {
                         lazy.node_entries(n, ks, 0..usize::MAX, &FetchedRanges::new())
@@ -303,7 +295,7 @@ fn lazy_entries_equal_whole_file_entries() {
                 }
             }
         }
-        if let Some(runs) = whole.skip_runs(nid(7)) {
+        if let Some(runs) = skip_runs(&lazy, nid(7)) {
             assert!(!runs.is_empty());
             let all: u64 = lazy
                 .node_fetch_ranges(nid(7), &[], 0..usize::MAX)
@@ -322,7 +314,7 @@ fn lazy_entries_equal_whole_file_entries() {
         }
         assert_eq!(
             lazy.mention_edges(MentionId::new(77).unwrap()),
-            whole.mention_edges(MentionId::new(77).unwrap())
+            resident.mention_edges(MentionId::new(77).unwrap())
         );
     }
     assert_eq!(skip_checked, 1, "node 7 of graph.out has a skip table");
@@ -359,109 +351,28 @@ fn skip_table() {
         edges.push(e);
     }
     let files = build_graph(&p, ContainerParams::default(), &edges).unwrap();
-    let g = GraphSidecar::open(files.out).unwrap();
-    let runs = g.skip_runs(nid(1)).expect("node 1 has a skip table");
+    let g = LazyGraphSidecar::open(files.out).unwrap();
+    let runs = skip_runs(&g, nid(1)).expect("node 1 has a skip table");
     assert_eq!(runs.len(), 8);
     assert_eq!(runs.iter().map(|r| r.count).sum::<u32>(), 2000);
-    let slice = g.node_entries(nid(1));
+    let slice = read(&g, nid(1), &[]);
     for r in &runs {
         for i in r.first..r.first + r.count {
-            let e = slice.get(i as usize).unwrap();
+            let e = slice[i as usize];
             assert_eq!((e.kind, e.lifecycle), (r.kind, r.lifecycle));
         }
     }
     assert!(runs
         .windows(2)
         .all(|w| (w[0].kind, w[0].lifecycle) != (w[1].kind, w[1].lifecycle)));
-    assert!(g.skip_runs(nid(5)).is_none());
+    assert!(skip_runs(&g, nid(5)).is_none());
     for node in [1u32, 5] {
-        for (ks, ls) in [
-            (vec![12u16], vec![Lifecycle::Verified]),
-            (vec![16, 1], vec![]),
-            (vec![], vec![Lifecycle::Proposed]),
-            (vec![99], vec![]),
-        ] {
-            let got = g.node_entries_filtered(nid(node), &ks, &ls);
-            let want: Vec<GraphEntry> = g
-                .node_entries(nid(node))
-                .iter()
-                .filter(|e| ks.is_empty() || ks.contains(&e.kind))
-                .filter(|e| ls.is_empty() || ls.iter().any(|l| l.as_u8() == e.lifecycle))
-                .collect();
-            assert_eq!(got, want);
+        for ks in [&[12u16][..], &[16, 1], &[99]] {
+            let mut want = read(&g, nid(node), &[]);
+            want.retain(|e| ks.contains(&e.kind));
+            assert_eq!(read(&g, nid(node), ks), want);
         }
     }
-}
-
-#[test]
-fn bounded_cross_segment_merge() {
-    let p = pack();
-    let mk = |range: std::ops::RangeInclusive<u64>| -> Vec<GraphEdgeInput> {
-        range
-            .map(|i| {
-                let kind = if i % 3 == 0 { 12 } else { 16 };
-                let l = if i % 5 == 0 {
-                    Lifecycle::Proposed
-                } else {
-                    Lifecycle::Verified
-                };
-                edge(i, 1, 2 + (i % 4) as u32, kind, l, (i % 4) as u8 * 60)
-            })
-            .collect()
-    };
-    let segs = [mk(1..=40), mk(41..=80), mk(81..=90)];
-    let files: Vec<GraphSidecar> = segs
-        .iter()
-        .map(|s| {
-            GraphSidecar::open(build_graph(&p, ContainerParams::default(), s).unwrap().out).unwrap()
-        })
-        .collect();
-    let ids: Vec<Vec<EdgeId>> = segs
-        .iter()
-        .map(|s| {
-            let mut v: Vec<EdgeId> = s.iter().map(|e| e.edge_id).collect();
-            v.sort_unstable();
-            v
-        })
-        .collect();
-    let tomb: RoaringBitmap = [0u32, 5].into_iter().collect();
-    let sources = |limit_tomb: bool| -> Vec<MergeSource<'_>> {
-        (0..3)
-            .map(|i| MergeSource {
-                slice: files[i].node_entries(nid(1)),
-                edge_ids: &ids[i],
-                tombstones: if i == 1 && limit_tomb {
-                    Some(&tomb)
-                } else {
-                    None
-                },
-            })
-            .collect()
-    };
-    let all: Vec<&GraphEdgeInput> = segs.iter().flatten().collect();
-    let mut want: Vec<(GraphPriorityKey, EdgeId)> = all
-        .iter()
-        .filter(|e| ![41u64, 46].contains(&e.edge_id.get()))
-        .map(|e| {
-            let ge = entry_for(e, 0, GraphDirection::Out);
-            (p.graph_priority_key(&ge.priority_input()), e.edge_id)
-        })
-        .collect();
-    want.sort();
-    let got = merge_graph_slices(&p, sources(true), usize::MAX).unwrap();
-    assert_eq!(
-        got.iter().map(|m| m.edge_id).collect::<Vec<_>>(),
-        want.iter().map(|w| w.1).collect::<Vec<_>>()
-    );
-    for limit in [0usize, 1, 7, 30] {
-        let pre = merge_graph_slices(&p, sources(true), limit).unwrap();
-        assert_eq!(pre.len(), limit);
-        assert_eq!(&got[..limit], &pre[..]);
-    }
-    let mut it = GraphMerge::new(&p, sources(false), 3).unwrap();
-    assert!(it.heap.len() <= 3);
-    assert_eq!(it.by_ref().count(), 3);
-    assert!(it.next().is_none());
 }
 
 #[test]
@@ -491,12 +402,7 @@ fn array_decoders_agree_with_slice_decoder() {
     assert_eq!(GraphEntry::try_decode(&enc[..39]), None);
     let mut two = enc.to_vec();
     two.extend_from_slice(&enc);
-    let s = GraphSlice { bytes: &two };
-    assert_eq!(s.iter().collect::<Vec<_>>(), vec![e, e]);
-    assert_eq!(s.get(1), Some(e));
-    assert_eq!(s.get(2), None);
-    assert_eq!(s.get(usize::MAX), None);
-    assert_eq!(s.sub(1, 99).len(), 1);
+    assert_eq!(decode_entries(&two).collect::<Vec<_>>(), vec![e, e]);
 }
 
 #[test]

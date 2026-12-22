@@ -12,13 +12,10 @@
 //!
 //! Entries of a node are sorted by the pack's priority tuple, then by
 //! `edge_ord` ascending, so the controlling entries of any node are a prefix
-//! of its slice. [`GraphMerge`] merges slices of several segments in
-//! `(priority, edge_id)` order, skipping tombstoned entries, bounded by the
-//! number of entries requested.
+//! of its slice.
 
 mod build;
 mod index;
-mod merge;
 mod reader;
 mod slice;
 mod types;
@@ -26,10 +23,8 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use build::{build_graph, build_graph_direction, GraphFiles, SkipRun};
-pub use merge::{merge_graph_slices, EdgeIdLookup, GraphMerge, MergeSource, MergedEntry};
-pub use reader::{GraphSidecar, LazyGraphSidecar};
-pub use slice::GraphSlice;
+pub use build::{build_graph, build_graph_direction, GraphFiles};
+pub use reader::LazyGraphSidecar;
 pub use types::{
     GraphDirection, GraphEdgeInput, GraphEntry, ENTRY_LEN, ENTRY_SIZE, SKIP_MAX_RUNS,
     SKIP_MIN_ENTRIES,

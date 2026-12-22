@@ -3,6 +3,7 @@ use bytes::Bytes;
 use normadb_arith::hash::crc32c;
 use normadb_types::Sha256;
 
+use crate::lazy::NrmxSections;
 use crate::le::{rd_u16, rd_u32, rd_u64};
 use crate::spool::{StreamedFile, TempLocation, IO_BUFFER_BYTES};
 
@@ -108,16 +109,19 @@ fn range_read() {
     let mask = fetch("hmask");
     layout.verify_section("hmask", &mask).unwrap();
     assert!(layout.verify_section("hmask", &mask[1..]).is_err());
-    let sections = vec![fetch("hnode"), fetch("hday"), mask, fetch("hast")];
-    let r = NrmxReader::from_sections(layout.clone(), sections).unwrap();
-    assert_eq!(&r.section("hnode").unwrap()[..], &[1, 2, 3]);
-    let bad = vec![
-        Bytes::from_static(&[1, 2, 4]),
-        fetch("hday"),
-        fetch("hmask"),
-        fetch("hast"),
-    ];
-    assert!(NrmxReader::from_sections(layout, bad).is_err());
+    let with_hnode = |hnode: Bytes| {
+        let sections = vec![
+            ("hnode".to_owned(), hnode),
+            ("hday".to_owned(), fetch("hday")),
+            ("hmask".to_owned(), mask.clone()),
+            ("hast".to_owned(), fetch("hast")),
+        ];
+        NrmxSections::new(layout.clone(), sections)
+    };
+    let s = with_hnode(fetch("hnode")).unwrap();
+    assert_eq!(&s.resident("hnode").unwrap()[..], &[1, 2, 3]);
+    assert_eq!(s.resident("hmask").unwrap(), mask);
+    assert!(with_hnode(Bytes::from_static(&[1, 2, 4])).is_err());
 }
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {

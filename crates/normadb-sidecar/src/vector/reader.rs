@@ -1,189 +1,13 @@
 use bytes::Bytes;
-use normadb_arith::vector::bytes_as_i8;
 use normadb_types::{PassageOrd, Result, VersionId};
 use roaring::RoaringBitmap;
 
-use crate::container::{NrmxReader, SidecarKind};
+use crate::container::SidecarKind;
 use crate::lazy::{FetchedRanges, NrmxSections, Section};
 use crate::le::{corrupt, to_u64};
 
 use super::head::{VectorHead, VectorSearchPlan};
 use super::types::{VectorHit, VectorSearchOptions, VectorSpaceParams, SQ8_CODE_NEVER_WRITTEN};
-
-/// A validated vector sidecar.
-#[derive(Clone, Debug)]
-pub struct VectorSidecar {
-    head: VectorHead,
-    codes: Bytes,
-}
-
-fn as_i8(b: &[u8]) -> Vec<i8> {
-    bytes_as_i8(b).to_vec()
-}
-
-impl VectorSidecar {
-    /// Opens and validates a whole file.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when `bytes` is not a valid container of this kind or any section fails validation.
-    pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
-        Self::from_reader(&NrmxReader::open(bytes)?)
-    }
-
-    /// Validates the sections of an opened container.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the container is of another kind or any section fails validation.
-    pub fn from_reader(reader: &NrmxReader) -> Result<Self> {
-        reader.expect_kind(SidecarKind::Vector)?;
-        let meta = reader.section("meta")?;
-        let codes = reader.section("codes")?;
-        let head = VectorHead::validate(
-            &meta,
-            reader.section("pord")?,
-            codes.len(),
-            Some(&codes),
-            reader.section("slot")?,
-            reader.section("cent")?,
-            reader.section("loff")?,
-        )?;
-        Ok(Self { head, codes })
-    }
-
-    /// The space parameters stored in `meta`.
-    #[must_use]
-    #[inline]
-    pub fn space(&self) -> VectorSpaceParams {
-        self.head.space
-    }
-
-    /// `n`: passages with a vector.
-    #[must_use]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.head.n
-    }
-
-    /// True if no passage has a vector.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.head.n == 0
-    }
-
-    /// `k`: the number of IVF lists (0 for flat).
-    #[must_use]
-    #[inline]
-    pub fn list_count(&self) -> usize {
-        self.head.k
-    }
-
-    /// `P`: passages in the segment.
-    #[must_use]
-    #[inline]
-    pub fn passage_count(&self) -> usize {
-        self.head.p
-    }
-
-    /// The stored code bytes of a slot, in place (`slot < n`, validated by
-    /// every caller; `get` keeps a logic error from panicking).
-    #[inline]
-    fn code_bytes(&self, slot: usize) -> &[u8] {
-        self.codes
-            .get(self.head.code_range(slot))
-            .unwrap_or_default()
-    }
-
-    fn code_at(&self, slot: usize) -> Vec<i8> {
-        as_i8(self.code_bytes(slot))
-    }
-
-    /// The slot of a passage, if it has a vector.
-    #[must_use]
-    pub fn slot_of(&self, p: PassageOrd) -> Option<usize> {
-        self.head.slot_of(p)
-    }
-
-    /// The code of a passage, if it has a vector.
-    #[must_use]
-    #[inline]
-    pub fn code(&self, p: PassageOrd) -> Option<Vec<i8>> {
-        self.slot_of(p).map(|s| self.code_at(s))
-    }
-
-    /// The passage of a slot.
-    #[must_use]
-    #[inline]
-    pub fn passage_at(&self, slot: usize) -> Option<PassageOrd> {
-        self.head.passage_at(slot)
-    }
-
-    /// The centroid codes (empty when flat).
-    #[must_use]
-    #[inline]
-    pub fn centroids(&self) -> Vec<i8> {
-        as_i8(&self.head.cent)
-    }
-
-    /// The slots of list `j`.
-    #[must_use]
-    #[inline]
-    pub fn list_slots(&self, j: usize) -> std::ops::Range<usize> {
-        self.head.list_slots(j)
-    }
-
-    /// Searches one segment (spec 04 §8.3) and returns the best
-    /// `candidate_count` eligible passages by `(score desc, version_id asc,
-    /// seq asc)`. `passage_ids` maps a passage to its `(version_id, seq)`.
-    ///
-    /// [`Self::search_with_stats`] without the statistics.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when `query_code` does not have `dim` components.
-    pub fn search(
-        &self,
-        query_code: &[i8],
-        eligible: &RoaringBitmap,
-        candidate_count: usize,
-        options: VectorSearchOptions,
-        passage_ids: impl Fn(PassageOrd) -> (VersionId, u32),
-    ) -> Result<Vec<VectorHit>> {
-        let res =
-            self.search_with_stats(query_code, eligible, candidate_count, options, passage_ids)?;
-        Ok(res.hits)
-    }
-
-    /// [`Self::search`], also reporting how many IVF lists were probed: 0
-    /// for a flat sidecar or an exact scan, else the effective `nprobe`.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when `query_code` does not have `dim` components.
-    pub fn search_with_stats(
-        &self,
-        query_code: &[i8],
-        eligible: &RoaringBitmap,
-        candidate_count: usize,
-        options: VectorSearchOptions,
-        passage_ids: impl Fn(PassageOrd) -> (VersionId, u32),
-    ) -> Result<VectorSearchResult> {
-        self.head.check_query(query_code)?;
-        let plan = self
-            .head
-            .plan(query_code, eligible, candidate_count, options);
-        self.head.search(
-            &plan,
-            query_code,
-            eligible,
-            candidate_count,
-            passage_ids,
-            |slot| Ok(self.code_bytes(slot)),
-        )
-    }
-}
 
 /// A vector sidecar whose `codes` section may stay in the file
 /// ([`crate::lazy`]): `meta`, `pord`, `slot`, `cent` and `loff` are
@@ -193,10 +17,7 @@ impl VectorSidecar {
 /// A search is three calls: [`Self::plan`] decides which slots it scores,
 /// [`Self::plan_fetch_ranges`] names the file ranges holding their codes,
 /// and, once the caller has fetched them, [`Self::search_planned`] scores
-/// over those bytes. One plan drives both the fetch and the scoring, and
-/// the scoring is [`VectorSidecar`]'s, so results are identical to a
-/// whole-file search. [`Self::search_fetch_ranges`] and
-/// [`Self::search_with_stats`] do the same, each making its own plan.
+/// over those bytes. One plan drives both the fetch and the scoring.
 ///
 /// Opening validates the resident sections fully, but of a remote `codes`
 /// only its length: a malformed code (the value -128) is detected when a
@@ -206,8 +27,8 @@ impl VectorSidecar {
 /// is never read cannot affect any result.
 #[derive(Clone, Debug)]
 pub struct LazyVectorSidecar {
-    head: VectorHead,
-    codes: Section,
+    pub(super) head: VectorHead,
+    pub(super) codes: Section,
 }
 
 impl LazyVectorSidecar {
@@ -241,7 +62,7 @@ impl LazyVectorSidecar {
     ///
     /// # Errors
     ///
-    /// As [`VectorSidecar::open`].
+    /// As [`NrmxSections::open`] and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }
@@ -374,7 +195,8 @@ impl LazyVectorSidecar {
     /// Runs a planned search: scores the slots of `plan`, reading a remote
     /// `codes` section from `fetched` (the ranges of
     /// [`Self::plan_fetch_ranges`], verified by the caller), and keeps the
-    /// best `candidate_count` hits as [`VectorSidecar::search`] does.
+    /// best `candidate_count` hits by `(score desc, version_id asc, seq
+    /// asc)`. `passage_ids` maps a passage to its `(version_id, seq)`.
     /// `query_code` and `eligible` must be those the plan was made with.
     ///
     /// # Errors
@@ -407,59 +229,12 @@ impl LazyVectorSidecar {
             },
         )
     }
-
-    /// The file ranges [`Self::search_with_stats`] reads for the same
-    /// arguments ([`Self::plan`], then [`Self::plan_fetch_ranges`]). Empty
-    /// when `codes` is resident, or when the arguments are invalid (the
-    /// search reports the error).
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a slot's code lies outside `codes`.
-    pub fn search_fetch_ranges(
-        &self,
-        query_code: &[i8],
-        eligible: &RoaringBitmap,
-        candidate_count: usize,
-        options: VectorSearchOptions,
-    ) -> Result<Vec<std::ops::Range<u64>>> {
-        if matches!(self.codes, Section::Resident(_)) {
-            return Ok(Vec::new());
-        }
-        let Ok(plan) = self.plan(query_code, eligible, candidate_count, options) else {
-            return Ok(Vec::new());
-        };
-        self.plan_fetch_ranges(&plan, eligible)
-    }
-
-    /// [`VectorSidecar::search_with_stats`], reading the codes of a remote
-    /// `codes` section from `fetched` (the ranges of
-    /// [`Self::search_fetch_ranges`], verified by the caller):
-    /// [`Self::plan`], then [`Self::search_planned`].
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when `query_code` does not have `dim` components;
-    /// `corrupt` when a needed code was not fetched, or a scored code is
-    /// outside the SQ8 range.
-    pub fn search_with_stats(
-        &self,
-        query_code: &[i8],
-        eligible: &RoaringBitmap,
-        candidate_count: usize,
-        options: VectorSearchOptions,
-        fetched: &FetchedRanges,
-        passage_ids: impl Fn(PassageOrd) -> (VersionId, u32),
-    ) -> Result<VectorSearchResult> {
-        let plan = self.plan(query_code, eligible, candidate_count, options)?;
-        self.search_planned(&plan, query_code, eligible, fetched, passage_ids)
-    }
 }
 
-/// The result of [`VectorSidecar::search_with_stats`].
+/// The result of [`LazyVectorSidecar::search_planned`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VectorSearchResult {
-    /// The best hits, as [`VectorSidecar::search`] returns them.
+    /// The best hits, best first.
     pub hits: Vec<VectorHit>,
     /// IVF lists probed: 0 for a flat sidecar or an exact scan.
     pub lists_probed: u64,

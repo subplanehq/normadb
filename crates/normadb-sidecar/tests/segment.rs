@@ -225,14 +225,18 @@ fn every_sidecar_has_a_valid_container() {
         }
         let header = NrmxLayout::parse_header(&bytes[..64]).unwrap();
         let layout = NrmxLayout::parse(&bytes[..NrmxLayout::prefix_len(&header)]).unwrap();
-        let sections: Vec<Bytes> = layout
+        let sections = layout
             .sections
             .iter()
             .map(|e| {
-                Bytes::copy_from_slice(&bytes[e.offset as usize..(e.offset + e.length) as usize])
+                let r = e.offset as usize..(e.offset + e.length) as usize;
+                (e.name_str().to_owned(), Bytes::copy_from_slice(&bytes[r]))
             })
             .collect();
-        NrmxReader::from_sections(layout, sections).unwrap();
+        let fetched = NrmxSections::new(layout, sections).unwrap();
+        for name in names {
+            assert_eq!(fetched.resident(name).unwrap(), r.section(name).unwrap());
+        }
         if let Some(e) = r.layout().sections.iter().find(|e| e.length > 0) {
             let mut t = bytes.clone();
             t[e.offset as usize] ^= 0x40;
@@ -257,12 +261,13 @@ fn sidecars_agree_with_each_other() {
     let rows = RowsSidecar::open(get(0)).unwrap();
     let temporal = TemporalSidecar::open(get(1)).unwrap();
     let bitmaps = BitmapsSidecar::open(get(2)).unwrap();
-    let out = GraphSidecar::open(get(3)).unwrap();
-    let inb = GraphSidecar::open(get(4)).unwrap();
+    let out = LazyGraphSidecar::open(get(3)).unwrap();
+    let inb = LazyGraphSidecar::open(get(4)).unwrap();
+    let none = FetchedRanges::new();
     let hints = HintsSidecar::open(get(5)).unwrap();
-    let vector = VectorSidecar::open(get(6)).unwrap();
-    let lexical = LexicalSidecar::open(get(7)).unwrap();
-    let uri = UriSidecar::open(get(8)).unwrap();
+    let vector = LazyVectorSidecar::open(get(6)).unwrap();
+    let lexical = LazyLexicalSidecar::open(get(7)).unwrap();
+    let uri = LazyUriSidecar::open(get(8)).unwrap();
     let patch = PatchSidecar::open(get(9)).unwrap();
 
     assert_eq!(rows.version_count(), temporal.version_count());
@@ -321,26 +326,15 @@ fn sidecars_agree_with_each_other() {
         assert_eq!(rows.edge_id(ord), Some(e.edge_id));
     }
     let node = NodeId::new(2).unwrap();
-    let merged = merge_graph_slices(
-        &pack(),
-        vec![MergeSource {
-            slice: out.node_entries(node),
-            edge_ids: &rows,
-            tombstones: Some(patch.tombstoned_edges()),
-        }],
-        usize::MAX,
-    )
-    .unwrap();
-    assert_eq!(
-        merged.len(),
-        out.node_entries(node)
-            .iter()
-            .filter(|e| !patch.is_edge_tombstoned(EdgeOrd::new(e.edge_ord)))
-            .count()
-    );
-    for m in &merged {
-        let e = es.iter().find(|e| e.edge_id == m.edge_id).unwrap();
+    let outgoing = out.node_entries(node, &[], 0..usize::MAX, &none).unwrap();
+    assert_eq!(outgoing.len(), es.iter().filter(|e| e.src == node).count());
+    for g in &outgoing {
+        let edge_id = rows.edge_id(g.edge_ord()).unwrap();
+        let e = es.iter().find(|e| e.edge_id == edge_id).unwrap();
         assert_eq!(e.src, node);
+    }
+    for ord in patch.tombstoned_edges() {
+        assert!(rows.edge_id(EdgeOrd::new(ord)).is_some());
     }
 
     let p = pack();
@@ -361,8 +355,11 @@ fn sidecars_agree_with_each_other() {
             }
         }
         let incoming = es.iter().filter(|e| e.dst == Some(nid)).count();
-        assert_eq!(inb.node_entries(nid).len(), incoming);
-        assert_eq!(uri.lookup(&format!("urn:node:{n}")).unwrap(), Some(nid));
+        assert_eq!(inb.node_len(nid), incoming);
+        let Search::Done(found) = uri.lookup(&format!("urn:node:{n}"), &none, 1).unwrap() else {
+            panic!("a resident lookup asked for a fetch");
+        };
+        assert_eq!(found, Some(nid));
     }
 
     let info = lexical.lookup_term(b"common").unwrap().unwrap();

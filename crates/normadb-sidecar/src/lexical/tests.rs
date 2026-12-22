@@ -4,7 +4,10 @@ use normadb_arith::hash::sha256;
 use normadb_types::PassageOrd;
 use roaring::RoaringBitmap;
 
-use crate::container::{ContainerParams, NrmxReader};
+use super::cursor::PostingsCursor;
+use super::dict::posting_bounds;
+use crate::container::ContainerParams;
+use crate::lazy::testing::section;
 use crate::lazy::FetchedRanges;
 use crate::le::{corrupt, to_u64};
 use crate::paged::{PagePlan, PageSet, U32_PAGE_ENTRIES};
@@ -15,24 +18,87 @@ fn toks(s: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
+static NOTHING_FETCHED: FetchedRanges = FetchedRanges::new();
+
+fn doc_len(l: &LazyLexicalSidecar, p: u32) -> Option<u32> {
+    l.doc_len(PassageOrd::new(p), &PageSet::new()).unwrap()
+}
+
+fn postings<'a>(l: &'a LazyLexicalSidecar, info: &TermInfo) -> PostingsCursor<'a> {
+    let bounds = posting_bounds(info, l.post.len()).unwrap();
+    PostingsCursor::over(l.post.get(bounds, &NOTHING_FETCHED).unwrap(), info)
+}
+
+fn eligible_pairs(
+    l: &LazyLexicalSidecar,
+    info: &TermInfo,
+    g: &RoaringBitmap,
+    fetched: &FetchedRanges,
+) -> Vec<(PassageOrd, u32)> {
+    let mut out = Vec::new();
+    l.for_each_eligible_posting(info, g, fetched, |p, tf| {
+        out.push((p, tf));
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+fn read_postings(l: &LazyLexicalSidecar, info: &TermInfo) -> Vec<(PassageOrd, u32)> {
+    let mut c = postings(l, info);
+    let all: Vec<_> = std::iter::from_fn(|| c.next_posting().unwrap()).collect();
+    assert_eq!(all.len(), info.df as usize);
+    all
+}
+
+fn score_term(
+    l: &LazyLexicalSidecar,
+    info: &TermInfo,
+    stats: Bm25Stats,
+    params: Bm25Params,
+) -> Vec<(PassageOrd, u64)> {
+    let scorer = Bm25TermScorer::new(stats, params).unwrap();
+    read_postings(l, info)
+        .into_iter()
+        .map(|(p, tf)| {
+            let dl = doc_len(l, p.get()).unwrap();
+            (p, scorer.score(tf, dl).unwrap())
+        })
+        .collect()
+}
+
+fn dictionary(l: &LazyLexicalSidecar) -> Vec<Vec<u8>> {
+    let mut cur: Vec<u8> = Vec::new();
+    let mut pos = 0;
+    (0..l.term_count())
+        .map(|i| {
+            let e = l.dict.entry(pos, i).unwrap();
+            cur.truncate(e.shared);
+            cur.extend_from_slice(e.suffix);
+            pos = e.next;
+            cur.clone()
+        })
+        .collect()
+}
+
 #[test]
 fn small_round_trip_and_block_layout() {
     let passages = vec![toks("a b a"), toks(""), toks("b c"), toks("a")];
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f.clone()).unwrap();
+    let l = LazyLexicalSidecar::open(f.clone()).unwrap();
     assert_eq!(l.docs(), 4);
     assert_eq!(l.term_count(), 3);
-    assert_eq!(l.total_len(), 6);
-    assert_eq!(l.doc_len(PassageOrd::new(0)), Some(3));
-    assert_eq!(l.doc_len(PassageOrd::new(1)), Some(0));
+    assert_eq!(l.dict.total_len, 6);
+    assert_eq!(doc_len(&l, 0), Some(3));
+    assert_eq!(doc_len(&l, 1), Some(0));
+    assert_eq!(doc_len(&l, 4), None);
     let a = l.lookup_term(b"a").unwrap().unwrap();
     assert_eq!(a.df, 2);
     assert_eq!(
-        l.read_postings(&a).unwrap(),
+        read_postings(&l, &a),
         vec![(PassageOrd::new(0), 2), (PassageOrd::new(3), 1)]
     );
-    let r = NrmxReader::open(f).unwrap();
-    let post = r.section("post").unwrap();
+    let post = section(&f, "post");
     let blk = &post[a.post_off as usize..(a.post_off + u64::from(a.post_len)) as usize];
     assert_eq!(blk, &[3, 0, 0, 0, 1, 2, 1, 0, 0b1101, 0b01]);
     let c = l.lookup_term(b"c").unwrap().unwrap();
@@ -42,11 +108,11 @@ fn small_round_trip_and_block_layout() {
     assert!(l.lookup_term(b"").unwrap().is_none());
 }
 
-/// A lazy lexical read (`post` range-read) visits exactly the postings
-/// of the whole-file read, fetches only the term's posting list, and
-/// rejects a missing or damaged posting list as `corrupt`.
+/// A lexical read that range-reads `post` visits exactly the postings of an
+/// all-resident read, fetches only the term's posting list, and rejects a
+/// missing or damaged posting list as `corrupt`.
 #[test]
-fn lazy_postings_equal_whole_file_postings() {
+fn range_read_postings_equal_resident_postings() {
     use crate::lazy::testing::{assert_unfetched, fetch, lazy_sections};
     let p_count = 700usize;
     let terms: Vec<String> = (0..150).map(|k| format!("t{k:03}")).collect();
@@ -61,52 +127,32 @@ fn lazy_postings_equal_whole_file_postings() {
         })
         .collect();
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let whole = LexicalSidecar::open(f.clone()).unwrap();
     let lazy = LazyLexicalSidecar::from_sections(&lazy_sections(&f)).unwrap();
     let resident = LazyLexicalSidecar::open(f.clone()).unwrap();
     assert!(lazy.resident_bytes() < to_u64(f.len()));
-    assert_eq!(lazy.docs(), whole.docs());
-    let collect = |l: &LexicalSidecar, info: &TermInfo, g: &RoaringBitmap| {
-        let mut v = Vec::new();
-        l.for_each_eligible_posting(info, g, |p, tf| {
-            v.push((p, tf));
-            Ok(())
-        })
-        .unwrap();
-        v
-    };
+    assert_eq!(lazy.docs() as usize, p_count);
+    assert_eq!(resident.docs() as usize, p_count);
+    for (p, tokens) in passages.iter().enumerate() {
+        let want = Some(tokens.len() as u32);
+        assert_eq!(doc_len(&lazy, p as u32), want);
+        assert_eq!(doc_len(&resident, p as u32), want);
+    }
     for (k, t) in terms.iter().enumerate() {
-        let info = whole.lookup_term(t.as_bytes()).unwrap().unwrap();
+        let info = resident.lookup_term(t.as_bytes()).unwrap().unwrap();
         assert_eq!(lazy.lookup_term(t.as_bytes()).unwrap(), Some(info));
         let g: RoaringBitmap = (0..p_count as u32)
             .filter(|p| !(p + k as u32).is_multiple_of(4))
             .collect();
-        let want = collect(&whole, &info, &g);
+        let want: Vec<(PassageOrd, u32)> = (0..p_count)
+            .filter(|p| p % (k % 9 + 1) == 0 && g.contains(*p as u32))
+            .map(|p| (PassageOrd::new(p as u32), 1 + ((p + k) % 3) as u32))
+            .collect();
         let r = lazy.posting_fetch_range(&info).unwrap().unwrap();
         assert_eq!(r.end - r.start, u64::from(info.post_len));
         let fetched = fetch(&f, vec![r.clone()]);
-        let mut got = Vec::new();
-        lazy.for_each_eligible_posting(&info, &g, &fetched, |p, tf| {
-            got.push((p, tf));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(got, want, "{t}");
+        assert_eq!(eligible_pairs(&lazy, &info, &g, &fetched), want, "{t}");
         assert_eq!(resident.posting_fetch_range(&info).unwrap(), None);
-        let mut res = Vec::new();
-        resident
-            .for_each_eligible_posting(&info, &g, &FetchedRanges::new(), |p, tf| {
-                res.push((p, tf));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(res, want);
-        for i in 0..p_count as u32 {
-            assert_eq!(
-                lazy.doc_len(PassageOrd::new(i), &PageSet::new()).unwrap(),
-                whole.doc_len(PassageOrd::new(i))
-            );
-        }
+        assert_eq!(eligible_pairs(&resident, &info, &g, &NOTHING_FETCHED), want);
         assert_unfetched(|| {
             lazy.for_each_eligible_posting(&info, &g, &FetchedRanges::new(), |_, _| Ok(()))
         });
@@ -142,10 +188,9 @@ fn many_terms_and_long_lists() {
         })
         .collect();
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f.clone()).unwrap();
+    let l = LazyLexicalSidecar::open(f.clone()).unwrap();
     assert_eq!(l.term_count(), 300);
-    let all = l.terms().unwrap();
-    assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(dictionary(&l).windows(2).all(|w| w[0] < w[1]));
     for (k, t) in terms.iter().enumerate() {
         let info = l.lookup_term(t.as_bytes()).unwrap().unwrap();
         let want: Vec<(PassageOrd, u32)> = (0..p_count)
@@ -157,8 +202,8 @@ fn many_terms_and_long_lists() {
             .collect();
         assert!(want.len() > POSTING_BLOCK);
         assert_eq!(info.df as usize, want.len());
-        assert_eq!(l.read_postings(&info).unwrap(), want, "{t}");
-        let mut c = l.postings(&info).unwrap();
+        assert_eq!(read_postings(&l, &info), want, "{t}");
+        let mut c = postings(&l, &info);
         for target in [0u32, 1, 127, 128, 129, 500, 777, 998, 999] {
             let expect = want.iter().find(|x| x.0.get() >= target).copied();
             assert_eq!(c.advance_to(PassageOrd::new(target)).unwrap(), expect);
@@ -184,9 +229,9 @@ fn many_terms_and_long_lists() {
 fn advance_skips_blocks_without_decoding() {
     let passages: Vec<Vec<Vec<u8>>> = (0..1000).map(|_| toks("x")).collect();
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f).unwrap();
     let info = l.lookup_term(b"x").unwrap().unwrap();
-    let mut c = l.postings(&info).unwrap();
+    let mut c = postings(&l, &info);
     assert_eq!(
         c.advance_to(PassageOrd::new(900)).unwrap(),
         Some((PassageOrd::new(900), 1))
@@ -198,7 +243,11 @@ fn advance_skips_blocks_without_decoding() {
     );
     assert_eq!(c.next_posting().unwrap(), Some((PassageOrd::new(900), 1)));
     assert_eq!(c.next_posting().unwrap(), Some((PassageOrd::new(901), 1)));
-    assert_eq!(c.count(), 98);
+    let mut rest = 0;
+    while c.next_posting().unwrap().is_some() {
+        rest += 1;
+    }
+    assert_eq!(rest, 98);
 }
 
 #[test]
@@ -207,9 +256,9 @@ fn long_tokens_are_discarded() {
     let ok = vec![b'b'; 255];
     let passages = vec![vec![long.clone(), ok.clone(), b"c".to_vec()]];
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f).unwrap();
     assert_eq!(l.term_count(), 2);
-    assert_eq!(l.doc_len(PassageOrd::new(0)), Some(2));
+    assert_eq!(doc_len(&l, 0), Some(2));
     assert!(l.lookup_term(&long).unwrap().is_none());
     assert_eq!(l.lookup_term(&ok).unwrap().unwrap().df, 1);
 }
@@ -227,14 +276,14 @@ fn bm25_matches_spec_vectors() {
     );
     let passages = vec![toks("q q z"), toks("z")];
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f).unwrap();
     let info = l.lookup_term(b"z").unwrap().unwrap();
     let st = Bm25Stats {
         docs: 2,
         total_len: 4,
         df: 2,
     };
-    let s = l.score_term(&info, st, Bm25Params::default()).unwrap();
+    let s = score_term(&l, &info, st, Bm25Params::default());
     assert_eq!(s.len(), 2);
     assert_eq!(
         s[0].1,
@@ -247,22 +296,8 @@ fn bm25_matches_spec_vectors() {
 fn empty_field() {
     let f =
         build_lexical::<Vec<u8>>(ContainerParams::default(), &[], LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f).unwrap();
     assert!(l.lookup_term(b"a").unwrap().is_none());
-}
-
-fn eligible_pairs(
-    l: &LexicalSidecar,
-    info: &TermInfo,
-    g: &RoaringBitmap,
-) -> Vec<(PassageOrd, u32)> {
-    let mut out = Vec::new();
-    l.for_each_eligible_posting(info, g, |p, tf| {
-        out.push((p, tf));
-        Ok(())
-    })
-    .unwrap();
-    out
 }
 
 #[test]
@@ -286,7 +321,7 @@ fn eligible_postings_match_filtered_read() {
         })
         .collect();
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f).unwrap();
     let mut sets: Vec<RoaringBitmap> = vec![
         RoaringBitmap::new(),
         (0..p_count).collect(),
@@ -313,19 +348,19 @@ fn eligible_postings_match_filtered_read() {
     }
     for term in [&b"d"[..], b"s", b"m", b"o"] {
         let info = l.lookup_term(term).unwrap().unwrap();
-        let all = l.read_postings(&info).unwrap();
+        let all = read_postings(&l, &info);
         for g in &sets {
             let want: Vec<(PassageOrd, u32)> = all
                 .iter()
                 .copied()
                 .filter(|(p, _)| g.contains(p.get()))
                 .collect();
-            assert_eq!(eligible_pairs(&l, &info, g), want);
+            assert_eq!(eligible_pairs(&l, &info, g, &NOTHING_FETCHED), want);
         }
     }
     let info = l.lookup_term(b"d").unwrap().unwrap();
     let mut seen = 0;
-    let r = l.for_each_eligible_posting(&info, &sets[1], |_, _| {
+    let r = l.for_each_eligible_posting(&info, &sets[1], &NOTHING_FETCHED, |_, _| {
         seen += 1;
         if seen == 3 {
             Err(corrupt("stop"))
@@ -402,10 +437,10 @@ fn term_scorer_is_bit_identical() {
 fn a_failed_block_decode_is_not_left_half_loaded() {
     let passages: Vec<Vec<Vec<u8>>> = (0..300).map(|_| toks("t")).collect();
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f.clone()).unwrap();
     let info = l.lookup_term(b"t").unwrap().unwrap();
     let start = info.post_off as usize;
-    let mut post = l.post[start..start + info.post_len as usize].to_vec();
+    let mut post = section(&f, "post")[start..start + info.post_len as usize].to_vec();
     post[0] ^= 1;
     let mut c = PostingsCursor {
         data: &post,
@@ -447,13 +482,13 @@ fn paged_lexical(f: &[u8]) -> LazyLexicalSidecar {
 }
 
 #[test]
-fn paged_doc_lengths_score_exactly_like_the_whole_file() {
+fn paged_doc_lengths_score_exactly_like_resident_ones() {
     use crate::lazy::testing::fetch;
     let (f, terms, p_count) = many_passages();
-    let whole = LexicalSidecar::open(f.clone()).unwrap();
+    let resident = LazyLexicalSidecar::open(f.clone()).unwrap();
     let stats = Bm25Stats {
-        docs: u64::from(whole.docs()),
-        total_len: whole.total_len(),
+        docs: u64::from(resident.docs()),
+        total_len: resident.dict.total_len,
         df: 1,
     };
     let params = Bm25Params::default();
@@ -461,16 +496,11 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
         let lazy = paged_lexical(&f);
         assert!(lazy.is_dlen_paged());
         let dlen_bytes = 4 * p_count as u64;
-        assert!(
-            lazy.resident_bytes() + dlen_bytes / 2
-                < LazyLexicalSidecar::open(f.clone())
-                    .unwrap()
-                    .resident_bytes()
-        );
+        assert!(lazy.resident_bytes() + dlen_bytes / 2 < resident.resident_bytes());
         let (plan, walks) = lazy.doc_len_pages(&[], &RoaringBitmap::new(), &FetchedRanges::new());
         assert!(plan.is_empty() && walks.is_empty());
         for (k, t) in terms.iter().enumerate() {
-            let Some(info) = whole.lookup_term(t.as_bytes()).unwrap() else {
+            let Some(info) = resident.lookup_term(t.as_bytes()).unwrap() else {
                 continue;
             };
             let st = Bm25Stats {
@@ -480,9 +510,7 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
             let eligible: RoaringBitmap = (0..p_count as u32)
                 .filter(|p| !(p + k as u32).is_multiple_of(5))
                 .collect();
-            let want: Vec<(PassageOrd, u64)> = whole
-                .score_term(&info, st, params)
-                .unwrap()
+            let want: Vec<(PassageOrd, u64)> = score_term(&resident, &info, st, params)
                 .into_iter()
                 .filter(|(p, _)| eligible.contains(p.get()))
                 .collect();
@@ -517,7 +545,10 @@ fn paged_doc_lengths_score_exactly_like_the_whole_file() {
             let pages = lazy
                 .load_dlen_pages(&plan, &fetch(&f, lazy.dlen_fetch_ranges(&plan).unwrap()))
                 .unwrap();
-            assert_eq!(lazy.doc_len(p, &pages).unwrap(), whole.doc_len(p));
+            assert_eq!(
+                lazy.doc_len(p, &pages).unwrap(),
+                doc_len(&resident, p.get())
+            );
         }
         assert_eq!(
             lazy.doc_len(PassageOrd::new(p_count as u32), &PageSet::new())

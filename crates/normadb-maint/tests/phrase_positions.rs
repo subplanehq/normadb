@@ -14,7 +14,7 @@ use common::*;
 use normadb_maint::{apply_pack_change, verify, VerifyCheck};
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
 use normadb_sidecar::container::{LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION};
-use normadb_sidecar::{LexicalSidecar, NrmxLayout};
+use normadb_sidecar::{LazyLexicalSidecar, NrmxLayout};
 use normadb_types::ErrorCode;
 use serde_json::{json, Value};
 
@@ -39,7 +39,7 @@ async fn lexical_versions(db: &Db) -> Vec<(String, u32)> {
             let bytes = db.store.client().get(&f.path).await.unwrap();
             let header = NrmxLayout::parse_header(&bytes).unwrap();
             if f.name == "lexical.body" && header.kind_version == LEXICAL_POSITIONS_KIND_VERSION {
-                assert!(LexicalSidecar::open(bytes).unwrap().has_positions());
+                assert!(LazyLexicalSidecar::open(bytes).unwrap().has_positions());
             }
             out.push((f.name.clone(), header.kind_version));
         }

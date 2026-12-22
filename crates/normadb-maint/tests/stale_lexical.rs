@@ -8,7 +8,7 @@ use bytes::Bytes;
 use common::*;
 use normadb_maint::{rebuild_stale_sidecars, stale_sidecar_segments, verify, VerifyCheck};
 use normadb_sidecar::container::LEXICAL_KIND_VERSION;
-use normadb_sidecar::{KindVersion, LexicalSidecar, NrmxLayout};
+use normadb_sidecar::{KindVersion, LazyLexicalSidecar, NrmxLayout};
 use normadb_store::{layout, DatabaseStore};
 use normadb_types::{CommitKind, ErrorCode, Sha256};
 use normadb_write::commit::Committer;
@@ -137,7 +137,7 @@ async fn stale_lexical_sidecars_are_rejected_then_rebuilt() {
             assert_eq!(header.kind_version, LEXICAL_KIND_VERSION);
             assert_eq!(header.version_state(), KindVersion::Current);
             if f.name == "lexical.body" {
-                let lx = LexicalSidecar::open(bytes).unwrap();
+                let lx = LazyLexicalSidecar::open(bytes).unwrap();
                 component_seen |= lx.lookup_term(b"0").unwrap().is_some();
             }
         }

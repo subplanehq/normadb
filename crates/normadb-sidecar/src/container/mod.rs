@@ -38,7 +38,8 @@
 //! prefix of the file (its length is [`NrmxLayout::prefix_len`]); the caller
 //! then fetches only the sections it needs with
 //! [`NrmxLayout::section_range`] and assembles them with
-//! [`NrmxReader::from_sections`], which verifies the CRC32C of each one.
+//! [`NrmxSections::new`](crate::lazy::NrmxSections::new), which verifies
+//! the CRC32C of each one.
 
 mod bitmaps;
 mod reader;
