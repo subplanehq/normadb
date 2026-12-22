@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use crate::build::{
     load_segment_data, segment::load_wal_data, CompactSnapshot, LoadScope, SegmentData,
 };
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, Manifest};
 use normadb_types::{CommitKind, Result, SegmentId, Sha256, Tx};
 
@@ -69,12 +70,14 @@ pub(crate) async fn step_commit(
     let (mut added, compacted) = if compaction {
         let removed: BTreeSet<SegmentId> = live.difference(&now).copied().collect();
         let rows: Vec<(SegmentId, &SegmentData)> = fresh.iter().map(|(id, d)| (*id, d)).collect();
-        snap.remap_compacted_segments(&removed, &rows);
+        in_place(|| snap.remap_compacted_segments(&removed, &rows));
         (Vec::new(), fresh)
     } else {
-        for (id, data) in &fresh {
-            snap.apply_segment_data(*id, data);
-        }
+        in_place(|| {
+            for (id, data) in &fresh {
+                snap.apply_segment_data(*id, data);
+            }
+        });
         (fresh, Vec::new())
     };
     for w in m.wal.iter().filter(|w| !live.contains(&w.id)) {

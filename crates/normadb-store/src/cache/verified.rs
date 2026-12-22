@@ -3,19 +3,19 @@
 //! that did.
 
 use std::collections::BTreeSet;
-use std::ops::Range;
 
 use bytes::{Bytes, BytesMut};
 use normadb_types::{NormaError, Result, Sha256};
 
 use crate::manifest::FileRef;
+use crate::offload::hash_in_place;
 
 /// Bytes whose length and SHA-256 matched an expected value, or a part of
-/// such bytes, with their own SHA-256 when it is already known.
+/// such bytes, with their own SHA-256.
 #[derive(Clone)]
 pub(crate) struct VerifiedBytes {
     bytes: Bytes,
-    digest: Option<Sha256>,
+    digest: Sha256,
 }
 
 impl std::fmt::Debug for VerifiedBytes {
@@ -28,10 +28,7 @@ impl std::fmt::Debug for VerifiedBytes {
 
 impl VerifiedBytes {
     fn with_digest(bytes: Bytes, digest: Sha256) -> Self {
-        Self {
-            bytes,
-            digest: Some(digest),
-        }
+        Self { bytes, digest }
     }
 
     /// Consumes the token and returns the verified bytes.
@@ -55,22 +52,24 @@ impl VerifiedBytes {
         &self.bytes
     }
 
-    /// The SHA-256 of the bytes, hashed only when not already known.
+    /// The SHA-256 of the bytes.
     #[must_use]
     pub(crate) fn digest(&self) -> Sha256 {
-        self.digest.unwrap_or_else(|| Sha256::digest(&self.bytes))
+        self.digest
     }
 
-    /// The part `range` of the verified bytes (zero-copy); the whole range
-    /// keeps the known digest. `None` when `range` is out of bounds.
+    /// The verified bytes cut into blocks of `block_len` bytes (zero-copy),
+    /// each with its own SHA-256; a single block keeps the known one.
     #[must_use]
-    pub(crate) fn slice(&self, range: Range<usize>) -> Option<Self> {
-        if range == (0..self.bytes.len()) {
-            return Some(self.clone());
+    pub(crate) fn blocks(&self, block_len: usize) -> Vec<Self> {
+        if self.bytes.len() <= block_len {
+            return vec![self.clone()];
         }
-        (range.start <= range.end && range.end <= self.bytes.len()).then(|| Self {
-            bytes: self.bytes.slice(range),
-            digest: None,
+        hash_in_place(&self.bytes, |bytes| {
+            bytes
+                .chunks(block_len)
+                .map(|b| Self::with_digest(self.bytes.slice_ref(b), Sha256::digest(b)))
+                .collect()
         })
     }
 }
@@ -93,7 +92,7 @@ pub(crate) fn verify_hash(
             "{rel_path}: size {size} does not match the recorded size {expected_size}"
         )));
     }
-    let actual = Sha256::digest(&bytes);
+    let actual = hash_in_place(&bytes, Sha256::digest);
     if actual != *expected {
         return Err(NormaError::corrupt(format!(
             "{rel_path}: sha256 {actual} does not match the recorded sha256 {expected}"

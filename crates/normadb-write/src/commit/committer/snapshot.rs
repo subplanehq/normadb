@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::build::{load_segment_data, CompactSnapshot, LoadScope, SegmentData};
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
 use normadb_types::{Result, SegmentId, Sha256, Tx};
 
@@ -155,7 +156,7 @@ impl Committer {
         let rows: Vec<(SegmentId, &SegmentData)> = data.iter().map(|(id, d)| (*id, d)).collect();
         let mut snap = CompactSnapshot::clone(&pre);
         snap.advance_as_of(tx)?;
-        snap.remap_compacted_segments(removed, &rows);
+        in_place(|| snap.remap_compacted_segments(removed, &rows));
         let (adj, attrs) = match st
             .cached_snapshot
             .as_ref()
@@ -163,7 +164,10 @@ impl Committer {
         {
             Some(c) => {
                 let segs: Vec<&SegmentData> = data.iter().map(|(_, d)| d).collect();
-                let attrs = c.attrs.as_ref().map(|a| a.advanced(&*pre, &snap, &segs));
+                let attrs = c
+                    .attrs
+                    .as_ref()
+                    .map(|a| in_place(|| a.advanced(&*pre, &snap, &segs)));
                 (c.adj.clone(), attrs)
             }
             None => (None, None),
@@ -181,9 +185,9 @@ impl CompactedHead {
             adj,
             attrs,
         } = self;
-        snap.fold_if_unshared(FOLD_DELTA_CAP);
+        in_place(|| snap.fold_if_unshared(FOLD_DELTA_CAP));
         let attrs = attrs.map(|mut a| {
-            a.fold_if_unshared(FOLD_DELTA_CAP);
+            in_place(|| a.fold_if_unshared(FOLD_DELTA_CAP));
             Arc::new(a)
         });
         st.cached_snapshot = Some(CachedSnapshot {

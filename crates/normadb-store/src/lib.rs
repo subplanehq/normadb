@@ -22,6 +22,9 @@
 //!   `ByteRangeReader` for `normadb-canonical`;
 //! * [`segment_digests`]: [`SegmentDigests`], the per-segment block digests
 //!   sidecar that lets cold range reads fetch only the blocks they need;
+//! * [`offload`]: [`off_worker`](offload::off_worker) and
+//!   [`in_place`](offload::in_place), which keep heavy work off the async
+//!   workers;
 //! * `ObjectStoreClient::counted` (feature `request-counts`): backend
 //!   requests by kind and downloaded bytes, for request-count gates;
 //! * `s3_mock` (feature `s3-mock`): an in-process S3-compatible HTTP server
@@ -38,6 +41,7 @@ pub mod log;
 pub mod manifest;
 pub mod manifest_cache;
 pub mod multipart;
+pub mod offload;
 pub mod reader;
 pub mod records;
 #[cfg(feature = "s3-mock")]

@@ -29,7 +29,7 @@ use crate::commit::locate::name_new_targets;
 use crate::commit::reviews::{decide, ReviewsOutcome};
 use crate::commit::validate::ValidationMode;
 
-use super::state::{added_counts, append_rows};
+use super::state::added_counts;
 
 /// Rule of the retryable conflict between two operations of one group.
 pub const GROUP_CONFLICT_RULE: &str = "group_conflict";
@@ -349,10 +349,10 @@ impl Group<'_> {
         self.adj = checked.adj;
         self.adj.seal_delta();
         self.attrs = checked.attrs;
-        append_rows(&mut data, fired_rows);
+        data.append(fired_rows);
         self.cursor = max_next(&self.cursor, &marks_above(&data, self.wal_id));
         self.touches.push(touch);
-        append_rows(&mut self.rows, data);
+        self.rows.append(data);
         Ok(admitted)
     }
 }

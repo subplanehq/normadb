@@ -9,6 +9,7 @@ use normadb_types::{ErrorCode, NormaError, Result, Sha256};
 use sha2::Digest as _;
 
 use crate::multipart::part_ranges;
+use crate::offload::hash_in_place;
 
 /// Checks `bytes` against a recorded size and SHA-256; a mismatch is
 /// `corrupt`.
@@ -28,7 +29,7 @@ pub fn verify_bytes(
             "{rel_path}: size {size} does not match the recorded size {expected_size}"
         )));
     }
-    let actual = Sha256::digest(bytes);
+    let actual = hash_in_place(bytes, Sha256::digest);
     if actual != expected_sha256 {
         return Err(NormaError::corrupt(format!(
             "{rel_path}: sha256 {actual} does not match the recorded sha256 {expected_sha256}"

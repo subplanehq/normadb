@@ -1,5 +1,6 @@
 //! Asynchronous loading and persistence hooks for snapshots.
 
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, Manifest, SegmentEntry, WalEntry};
 use normadb_types::{Result, SegmentId, Tx};
 
@@ -218,8 +219,10 @@ impl<M: MapFamily> Snapshot<M> {
         let mut segments = OrderedTasks::new(loads, SEGMENT_PREFETCH);
         while let Some(loaded) = segments.next().await {
             let (id, data) = loaded?;
-            snap.apply_owned_segment(id, data);
-            snap.fold_if_unshared(usize::MAX);
+            in_place(|| {
+                snap.apply_owned_segment(id, data);
+                snap.fold_if_unshared(usize::MAX);
+            });
         }
         Ok(snap)
     }
@@ -237,7 +240,7 @@ impl<M: MapFamily> Snapshot<M> {
         entry: &SegmentEntry,
     ) -> Result<()> {
         let data = load_segment_data(store, entry, LoadScope::Metadata).await?;
-        self.apply_owned_segment(entry.id, data);
+        in_place(|| self.apply_owned_segment(entry.id, data));
         Ok(())
     }
 

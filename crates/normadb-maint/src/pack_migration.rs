@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
 use normadb_sidecar::container::SidecarKind;
+use normadb_store::offload::hash_in_place;
 use normadb_store::{
     layout, DatabaseStore, FileDigests, IndexFileRef, LexicalFieldStats, Manifest, SegmentEntry,
 };
@@ -69,7 +70,7 @@ async fn rebuild_all_segments(
             .into_iter()
             .map(|(name, bytes)| async move {
                 let path = layout::index_path(seg.id, target, &name)?;
-                let digests = FileDigests::of_bytes(path.clone(), &bytes);
+                let digests = hash_in_place(&bytes, |b| FileDigests::of_bytes(path.clone(), b));
                 let file = store.put_immutable(&path, Bytes::from(bytes)).await?;
                 Ok::<_, NormaError>((
                     IndexFileRef {

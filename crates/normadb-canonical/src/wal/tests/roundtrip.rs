@@ -173,7 +173,7 @@ fn empty_entry_round_trips() {
 }
 
 #[test]
-fn each_table_round_trips_alone() {
+fn each_table_round_trips_alone_and_appends_to_the_others() {
     let full = sample();
     let mut singles: Vec<SegmentData> = Vec::new();
     macro_rules! single {
@@ -205,6 +205,13 @@ fn each_table_round_trips_alone() {
         let back = decode_wal_parquet(Bytes::from(encode(t))).unwrap();
         assert_same(t, &back);
     }
+    let mut joined = SegmentData::default();
+    for t in singles {
+        joined.append(t);
+    }
+    assert_same(&full, &joined);
+    joined.append(full.clone());
+    assert_eq!(joined.row_count(), 2 * full.row_count());
 }
 
 #[test]

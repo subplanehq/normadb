@@ -17,6 +17,7 @@ use normadb_sidecar::{
     FetchedRanges, LazyVectorSidecar, TermInfo, VectorSearchOptions, VectorSearchPlan,
     WalkedPostings,
 };
+use normadb_store::offload::off_worker;
 use normadb_types::{NormaError, Result, VersionId, VersionOrd};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -24,7 +25,6 @@ use roaring::RoaringBitmap;
 use crate::stage1::{SegmentEligibility, Stage1};
 use crate::state::LoadedCommit;
 use crate::types::{QueryInput, RetrievalConfig, VectorMode};
-use crate::util::off_worker;
 use crate::view::{VRef, View};
 
 mod lexical;

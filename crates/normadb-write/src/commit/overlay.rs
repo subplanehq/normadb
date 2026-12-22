@@ -17,6 +17,7 @@ use crate::build::{
     CompactSnapshot, LoadScope, MapFamily, SegmentData, SidecarBuildContext, Snapshot,
 };
 use normadb_pack::DomainPack;
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{NormaError, Result, SegmentId, Sha256, Tx};
 
@@ -126,21 +127,21 @@ pub(crate) async fn evaluate<M: MapFamily>(
         } else {
             main_id
         };
-        let built = build_segment_in_memory(pack, head, id, main_data, pre)?;
+        let built = in_place(|| build_segment_in_memory(pack, head, id, main_data, pre))?;
         lexical.clone_from(&built.sidecars.lexical_stats);
         (None, built.id, built.data, Some(built.sidecars))
     } else {
         (built_entry, main_id, main_data, None)
     };
     if !trig.reindexed.is_empty() {
-        post = check.state_with(tx, main_id, &main_data)?;
+        post = in_place(|| check.state_with(tx, main_id, &main_data))?;
     }
 
     let mut trigger = None;
     let flags = trig.flag_rows();
     if flags.row_count() > 0 {
         let id = ids.segment()?;
-        let built = build_segment_in_memory(pack, head, id, flags, pre)?;
+        let built = in_place(|| build_segment_in_memory(pack, head, id, flags, pre))?;
         add_stats(&mut lexical, &built.sidecars.lexical_stats);
         post.apply_segment_data(built.id, &built.data);
         trigger = Some(built);
@@ -152,7 +153,7 @@ pub(crate) async fn evaluate<M: MapFamily>(
         new_ids.insert(t.id);
         new_data.push(&t.data);
     }
-    let affected = affected_segments(pack, &post, &new_data, &new_ids);
+    let affected = in_place(|| affected_segments(pack, &post, &new_data, &new_ids));
     if let Some(w) = head.wal.iter().find(|w| affected.contains(&w.id)) {
         return Err(crate::commit::wal_commit::wal_flush_required(format!(
             "the commit changes items of write-ahead log entry {}; it goes through the log",

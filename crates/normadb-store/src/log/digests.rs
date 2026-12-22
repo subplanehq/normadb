@@ -8,6 +8,7 @@ use normadb_types::{LayoutEpoch, NormaError, Result, Sha256};
 use crate::cache::{FileKey, BLOCK_SIZE};
 use crate::layout;
 use crate::manifest::{FileRef, SegmentEntry};
+use crate::offload::off_worker;
 use crate::segment_digests::{FileDigests, SegmentDigests};
 
 use super::{DatabaseStore, RECORD_IO_CONCURRENCY};
@@ -38,7 +39,10 @@ impl DatabaseStore {
                     Some(d) => Ok(d),
                     None => {
                         let bytes = self.read_file(&f).await?;
-                        Ok::<_, NormaError>(digest_off_worker(f.path, bytes).await?)
+                        off_worker("block digests", move || {
+                            Ok(FileDigests::of_bytes(f.path, &bytes))
+                        })
+                        .await
                     }
                 }
             }
@@ -104,16 +108,4 @@ impl DatabaseStore {
         }
         Ok(())
     }
-}
-
-/// Digests `bytes` on the blocking pool, off the async workers.
-async fn digest_off_worker(path: String, bytes: Bytes) -> Result<FileDigests> {
-    tokio::task::spawn_blocking(move || FileDigests::of_bytes(path, &bytes))
-        .await
-        .map_err(|e| {
-            NormaError::new(
-                normadb_types::ErrorCode::Unavailable,
-                format!("block digest task failed: {e}"),
-            )
-        })
 }

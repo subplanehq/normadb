@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use normadb_canonical::{batches_to_rows, ChangeRow, ParquetFormat};
+use normadb_store::offload::in_place;
 use normadb_store::{is_missing_object, layout, DatabaseStore};
-use normadb_types::{ErrorCode, NormaError, Result, TimestampUs, Tx};
+use normadb_types::{Result, TimestampUs, Tx};
 use normadb_write::build::DatabaseSnapshot;
 use normadb_write::commit::{encode_change_rows, stored_wal_changes};
 
@@ -106,14 +107,8 @@ async fn ensure_wal_change_logs(store: &DatabaseStore, paths: &BTreeSet<String>)
             Err(e) if is_missing_object(&e) => continue,
             Err(e) => return Err(e),
         };
-        let decoded = tokio::task::spawn_blocking(move || {
-            normadb_canonical::decode_wal_parquet_with_tx(bytes)
-        })
-        .await
-        .map_err(|e| {
-            NormaError::new(ErrorCode::Unavailable, format!("decoding a WAL entry: {e}"))
-        })??;
-        if let Some(tx) = decoded.0 {
+        let (tx, _) = in_place(|| normadb_canonical::decode_wal_parquet_with_tx(bytes))?;
+        if let Some(tx) = tx {
             txs.insert(tx);
         }
     }

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::build::{write_segment_to_store, SegmentData, SnapshotView};
+use normadb_store::offload::in_place;
 use normadb_store::{CommitSummary, Manifest, SegmentEntry};
 use normadb_types::{NormaError, Result, Sha256};
 
@@ -111,7 +112,7 @@ impl Committer {
             .map(|(r, c)| (r.edge_id.get(), c))
             .collect();
         let mut log = ChangeLog::default();
-        log.record_segment(&main_sorted, &post, &fc.batch_id, cause_of(fc.kind));
+        in_place(|| log.record_segment(&main_sorted, &post, &fc.batch_id, cause_of(fc.kind)));
         for e in &mut log.entries {
             if e.op == "state" && e.entity == "edge" {
                 if let Some(c) = reindex_causes.get(&e.id) {
@@ -171,12 +172,13 @@ impl Committer {
         }
         let log = has_changes(m.kind).then_some(&log);
         let sha = self.finish_commit(st, &mut m, log).await?;
-        let mut post = post;
-        post.fold_if_unshared(FOLD_DELTA_CAP);
-        let mut adj = ev.adj;
-        adj.fold();
-        let mut attrs = ev.attrs;
-        attrs.fold_if_unshared(FOLD_DELTA_CAP);
+        let (mut post, mut adj, mut attrs) = (post, ev.adj, ev.attrs);
+        in_place(|| {
+            drop(main_sorted);
+            post.fold_if_unshared(FOLD_DELTA_CAP);
+            adj.fold();
+            attrs.fold_if_unshared(FOLD_DELTA_CAP);
+        });
         st.cached_snapshot = Some(CachedSnapshot {
             tx: m.tx,
             sha,

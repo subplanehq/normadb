@@ -12,6 +12,7 @@ use normadb_sidecar::{
     coalesce_ranges, paged_sections, remote_sections, BitmapsSidecar, FetchedRanges, HintsSidecar,
     LazyUriSidecar, NrmxLayout, NrmxSections, PatchSidecar, RowsSidecar, Search, TemporalSidecar,
 };
+use normadb_store::offload::off_worker;
 use normadb_store::{
     DatabaseStore, FileKey, FileRef, IndexFileRef, SegmentEntry, SegmentIdRanges, SegmentRowCounts,
     BLOCK_SIZE,
@@ -21,7 +22,6 @@ use normadb_write::build::{BuiltSidecars, SegmentData};
 
 use super::resolve::{EffectivePatch, StateBitmaps};
 use super::segment::{HeavySidecars, LoadedSegment};
-use crate::util::off_worker;
 
 /// Segments (or per-segment sidecar reads) adopted at once; bounds the
 /// concurrent object-store requests of a many-segment manifest.

@@ -10,6 +10,7 @@ use normadb_canonical::{
     WithdrawalRow,
 };
 use normadb_sidecar::RowsSidecar;
+use normadb_store::offload::in_place;
 use normadb_store::{CanonicalFileRef, DatabaseStore, FileRef, SegmentEntry, WalEntry};
 use normadb_types::{Result, SegmentId, VersionId};
 
@@ -49,10 +50,7 @@ pub async fn load_wal_data(store: &DatabaseStore, entry: &WalEntry) -> Result<Se
     }
     let file = file_ref(&entry.data);
     let bytes = store.read_file(&file).await?;
-    let data = tokio::task::spawn_blocking(move || normadb_canonical::decode_wal_parquet(bytes))
-        .await
-        .map_err(|e| corrupt(format!("decoding wal entry: {e}")))??;
-    Ok(data)
+    Ok(in_place(|| normadb_canonical::decode_wal_parquet(bytes))?)
 }
 
 /// Reads the logical rows of a segment from its canonical files.
@@ -88,15 +86,14 @@ pub async fn load_segment_data(
                 )));
             }
             let bytes = store.read_file(&file).await?;
-            let batches = format?.scan(&bytes, None, None)?;
-            Ok((table, batches))
+            let format = format?;
+            in_place(|| decode_table(table, &format.scan(&bytes, None, None)?, segment))
         });
     }
     let mut tasks = OrderedTasks::new(reads, READ_CONCURRENCY);
     let mut d = SegmentData::default();
-    while let Some(read) = tasks.next().await {
-        let (table, b) = read?;
-        append_table(&mut d, table, &b, segment)?;
+    while let Some(rows) = tasks.next().await {
+        d.append(rows?);
     }
     Ok(d)
 }
@@ -209,7 +206,7 @@ pub async fn load_passage_keys(
         format.scan(&bytes, Some(&projection), Some(&predicate))?
     } else {
         let reader = store.reader(file_ref(file));
-        format.scan(&reader, Some(&projection), Some(&predicate))?
+        in_place(|| format.scan(&reader, Some(&projection), Some(&predicate)))?
     };
     for b in &batches {
         let (Some(vid), Some(seq)) = (
@@ -247,11 +244,13 @@ async fn load_version_texts_whole(
     versions: &[VersionId],
 ) -> Result<BTreeMap<VersionId, String>> {
     let data = load_segment_data(store, entry, LoadScope::All).await?;
-    let mut texts = data.version_texts()?;
-    Ok(versions
-        .iter()
-        .filter_map(|v| texts.remove(v).map(|t| (*v, t)))
-        .collect())
+    in_place(move || {
+        let mut texts = data.version_texts()?;
+        Ok(versions
+            .iter()
+            .filter_map(|v| texts.remove(v).map(|t| (*v, t)))
+            .collect())
+    })
 }
 
 /// The rows at `positions` of one canonical file. Inside a current-thread
@@ -265,51 +264,44 @@ async fn take_canonical_rows<R: CanonicalRow>(
     let format = ParquetFormat::for_manifest(&file.format)?;
     let current_thread = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
-    let batches = if current_thread {
+    if current_thread {
         let bytes = store.read_file(&file_ref(file)).await?;
-        format.take(&bytes, positions, None)?
+        Ok(batches_to_rows(&format.take(&bytes, positions, None)?)?)
     } else {
         let reader = store.reader(file_ref(file));
-        format.take(&reader, positions, None)?
-    };
-    Ok(batches_to_rows(&batches)?)
+        in_place(|| Ok(batches_to_rows(&format.take(&reader, positions, None)?)?))
+    }
 }
 
-/// Appends the rows of one decoded canonical file to `d`.
-fn append_table(
-    d: &mut SegmentData,
-    table: TableKind,
-    b: &[RecordBatch],
-    segment: SegmentId,
-) -> Result<()> {
+/// The rows of one decoded canonical file.
+fn decode_table(table: TableKind, b: &[RecordBatch], segment: SegmentId) -> Result<SegmentData> {
+    let mut d = SegmentData::default();
     match table {
-        TableKind::Nodes => d.nodes.extend(batches_to_rows::<NodeRow>(b)?),
-        TableKind::UriAliases => d.uri_aliases.extend(batches_to_rows::<UriAliasRow>(b)?),
-        TableKind::NodeState => d.node_state.extend(batches_to_rows::<NodeStateRow>(b)?),
-        TableKind::Versions => d.versions.extend(batches_to_rows::<VersionRow>(b)?),
-        TableKind::TextBlocks => d.text_blocks.extend(batches_to_rows::<TextBlockRow>(b)?),
+        TableKind::Nodes => d.nodes = batches_to_rows::<NodeRow>(b)?,
+        TableKind::UriAliases => d.uri_aliases = batches_to_rows::<UriAliasRow>(b)?,
+        TableKind::NodeState => d.node_state = batches_to_rows::<NodeStateRow>(b)?,
+        TableKind::Versions => d.versions = batches_to_rows::<VersionRow>(b)?,
+        TableKind::TextBlocks => d.text_blocks = batches_to_rows::<TextBlockRow>(b)?,
         TableKind::VersionState => {
-            d.version_state
-                .extend(batches_to_rows::<VersionStateRow>(b)?);
+            d.version_state = batches_to_rows::<VersionStateRow>(b)?;
         }
-        TableKind::Passages => d.passages.extend(batches_to_rows::<PassageRow>(b)?),
+        TableKind::Passages => d.passages = batches_to_rows::<PassageRow>(b)?,
         TableKind::Vectors(space) => {
             let rows = d.vectors.entry(space).or_default();
             for batch in b {
                 rows.extend(batch_to_vector_rows(batch)?);
             }
         }
-        TableKind::Edges => d.edges.extend(batches_to_rows::<EdgeRow>(b)?),
-        TableKind::EdgeState => d.edge_state.extend(batches_to_rows::<EdgeStateRow>(b)?),
-        TableKind::Mentions => d.mentions.extend(batches_to_rows::<MentionRow>(b)?),
+        TableKind::Edges => d.edges = batches_to_rows::<EdgeRow>(b)?,
+        TableKind::EdgeState => d.edge_state = batches_to_rows::<EdgeStateRow>(b)?,
+        TableKind::Mentions => d.mentions = batches_to_rows::<MentionRow>(b)?,
         TableKind::MentionState => {
-            d.mention_state
-                .extend(batches_to_rows::<MentionStateRow>(b)?);
+            d.mention_state = batches_to_rows::<MentionStateRow>(b)?;
         }
-        TableKind::Reviews => d.reviews.extend(batches_to_rows::<ReviewRow>(b)?),
-        TableKind::AclSets => d.acl_sets.extend(batches_to_rows::<AclSetRow>(b)?),
-        TableKind::Erasures => d.erasures.extend(batches_to_rows::<ErasureRow>(b)?),
-        TableKind::Withdrawals => d.withdrawals.extend(batches_to_rows::<WithdrawalRow>(b)?),
+        TableKind::Reviews => d.reviews = batches_to_rows::<ReviewRow>(b)?,
+        TableKind::AclSets => d.acl_sets = batches_to_rows::<AclSetRow>(b)?,
+        TableKind::Erasures => d.erasures = batches_to_rows::<ErasureRow>(b)?,
+        TableKind::Withdrawals => d.withdrawals = batches_to_rows::<WithdrawalRow>(b)?,
         TableKind::Changes => {
             return Err(corrupt(format!(
                 "segment {segment} lists a change-log file"
@@ -317,5 +309,5 @@ fn append_table(
         }
         TableKind::Wal => return Err(corrupt(format!("segment {segment} lists a WAL file"))),
     }
-    Ok(())
+    Ok(d)
 }

@@ -55,6 +55,11 @@ backend offers the conditional-write semantics the manifest log needs.
   resident tier (`resident_bytes`) holds hot whole files contiguously, so
   ranges crossing blocks are zero-copy slices. It promotes only files
   whose every block is already cached, so it never fetches.
+- `offload`: keeps heavy work off the async workers. `off_worker` runs owned
+  work on Tokio's blocking pool, for several jobs at once within one task;
+  `in_place` runs borrowed work on the calling thread while another thread
+  takes over the worker, and never waits for the blocking pool. Every crate
+  above uses these two.
 - `MultipartConfig`: multipart upload of large segment files, from memory
   or read part by part from a local file. An upload holds at most
   `concurrency` parts in memory (32 MiB by default).

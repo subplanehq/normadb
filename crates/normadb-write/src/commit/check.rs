@@ -9,6 +9,7 @@ use crate::build::{
     load_version_texts, IdReservation, MapFamily, SegmentData, Snapshot, SnapshotView,
 };
 use normadb_pack::DomainPack;
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, Manifest};
 use normadb_types::{NormaError, Result, SegmentId, Tx, VersionId};
 
@@ -81,36 +82,38 @@ impl<M: MapFamily> RowCheck<'_, M> {
             .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
         let older_texts = load_older_texts(store, pre, head, self.pending, data).await?;
         let existing = load_existing_passages(store, head, self.pending, data).await?;
-        let post = self.state_with(tx, id, data)?;
-        let adj = self.pre_adj.advanced(pre, &post, &[data]);
-        let attrs = self.pre_attrs.advanced(pre, &post, &[data]);
-        validate(&ValidationInput {
-            pack,
-            pre,
-            post: &post,
-            adj: &adj,
-            pre_attrs: self.pre_attrs,
-            attrs: &attrs,
-            data,
-            tx,
-            head_next: &head.next,
-            reservation: self.reservation,
-            segment_id: id,
-            older_texts: &older_texts,
-            existing: &existing,
-            mode: self.mode,
-        })?;
-        let trig = if self.mode.full() {
-            run_triggers(pack, pre, &post, &adj, data, tx, self.batch_id)?
-        } else {
-            TriggerOutput::default()
-        };
-        Ok(CheckedRows {
-            tx,
-            post,
-            adj,
-            attrs,
-            trig,
+        in_place(|| {
+            let post = self.state_with(tx, id, data)?;
+            let adj = self.pre_adj.advanced(pre, &post, &[data]);
+            let attrs = self.pre_attrs.advanced(pre, &post, &[data]);
+            validate(&ValidationInput {
+                pack,
+                pre,
+                post: &post,
+                adj: &adj,
+                pre_attrs: self.pre_attrs,
+                attrs: &attrs,
+                data,
+                tx,
+                head_next: &head.next,
+                reservation: self.reservation,
+                segment_id: id,
+                older_texts: &older_texts,
+                existing: &existing,
+                mode: self.mode,
+            })?;
+            let trig = if self.mode.full() {
+                run_triggers(pack, pre, &post, &adj, data, tx, self.batch_id)?
+            } else {
+                TriggerOutput::default()
+            };
+            Ok(CheckedRows {
+                tx,
+                post,
+                adj,
+                attrs,
+                trig,
+            })
         })
     }
 }

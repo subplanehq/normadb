@@ -11,6 +11,7 @@ use normadb_canonical::{
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::{StreamedFile, StreamedFileWriter, TempLocation};
+use normadb_store::offload::{hash_in_place, in_place};
 use normadb_store::{
     layout, CanonicalFileRef, DatabaseStore, FileDigests, FileRef, IndexFileRef, Manifest,
     SegmentEntry, SegmentIdRanges, SegmentRowCounts, SegmentZoneMap,
@@ -67,6 +68,77 @@ fn u32_count(n: usize, what: &str) -> Result<u32> {
     u32::try_from(n).map_err(|_| NormaError::invalid_request(format!("{what} count exceeds u32")))
 }
 
+/// Encodes every non-empty canonical table of `data` as Parquet, in table
+/// order, in parallel on the current rayon pool.
+fn encode_tables(
+    data: &SegmentData,
+    pack: &DomainPack,
+    segment_id: SegmentId,
+    db_id: DbId,
+) -> Result<Vec<(TableKind, u64, Bytes, FileDigests)>> {
+    let mut tables_in_canonical_order: Vec<(TableKind, RecordBatch)> =
+        Vec::with_capacity(16 + data.vectors.len());
+    push_table(&mut tables_in_canonical_order, &data.nodes)?;
+    push_table(&mut tables_in_canonical_order, &data.uri_aliases)?;
+    push_table(&mut tables_in_canonical_order, &data.node_state)?;
+    push_table(&mut tables_in_canonical_order, &data.versions)?;
+    push_table(&mut tables_in_canonical_order, &data.text_blocks)?;
+    push_table(&mut tables_in_canonical_order, &data.version_state)?;
+    push_table(&mut tables_in_canonical_order, &data.passages)?;
+    for (space, rows) in &data.vectors {
+        if rows.is_empty() {
+            continue;
+        }
+        let Some(def) = pack.vector_space_by_name(space) else {
+            return Err(NormaError::invalid_request(format!(
+                "vectors for undeclared space {space:?}"
+            )));
+        };
+        let dim = usize::try_from(def.dim).unwrap_or(usize::MAX);
+        let batch = vector_rows_to_batch(rows, dim)?;
+        tables_in_canonical_order.push((TableKind::vectors(space.clone())?, batch));
+    }
+    push_table(&mut tables_in_canonical_order, &data.edges)?;
+    push_table(&mut tables_in_canonical_order, &data.edge_state)?;
+    push_table(&mut tables_in_canonical_order, &data.mentions)?;
+    push_table(&mut tables_in_canonical_order, &data.mention_state)?;
+    push_table(&mut tables_in_canonical_order, &data.reviews)?;
+    push_table(&mut tables_in_canonical_order, &data.acl_sets)?;
+    push_table(&mut tables_in_canonical_order, &data.erasures)?;
+    push_table(&mut tables_in_canonical_order, &data.withdrawals)?;
+
+    let format = ParquetFormat::new();
+    tables_in_canonical_order
+        .into_par_iter()
+        .map(|(table, batch)| {
+            let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
+            let meta = FileWriteMeta::segment(table.clone(), segment_id, db_id);
+            let bytes = format.write_table(&meta, batch.schema(), &[batch])?;
+            let path = layout::canonical_path(segment_id, &table.name())?;
+            let digests = FileDigests::of_bytes(path, &bytes);
+            Ok((table, rows, bytes, digests))
+        })
+        .collect()
+}
+
+/// The bytes and block digests of every sidecar, in name order.
+fn digest_sidecars(
+    sidecars: &BuiltSidecars,
+    segment_id: SegmentId,
+    layout_epoch: LayoutEpoch,
+) -> Result<Vec<(Bytes, FileDigests)>> {
+    sidecars
+        .files
+        .par_iter()
+        .map(|(name, bytes)| {
+            let path = layout::index_path(segment_id, layout_epoch, name)?;
+            let bytes = Bytes::copy_from_slice(bytes);
+            let digests = FileDigests::of_bytes(path, &bytes);
+            Ok((bytes, digests))
+        })
+        .collect()
+}
+
 /// Writes every non-empty canonical table of `data` as Parquet and every
 /// sidecar of `sidecars` under `segments/<segment_id>/`, then the block
 /// digests sidecar of them all, and returns the segment's manifest entry
@@ -101,60 +173,12 @@ pub async fn write_segment_to_store(
     sidecars: &BuiltSidecars,
     pack: &DomainPack,
 ) -> Result<SegmentEntry> {
-    let mut tables_in_canonical_order: Vec<(TableKind, RecordBatch)> =
-        Vec::with_capacity(16 + data.vectors.len());
-    push_table(&mut tables_in_canonical_order, &data.nodes)?;
-    push_table(&mut tables_in_canonical_order, &data.uri_aliases)?;
-    push_table(&mut tables_in_canonical_order, &data.node_state)?;
-    push_table(&mut tables_in_canonical_order, &data.versions)?;
-    push_table(&mut tables_in_canonical_order, &data.text_blocks)?;
-    push_table(&mut tables_in_canonical_order, &data.version_state)?;
-    push_table(&mut tables_in_canonical_order, &data.passages)?;
-    for (space, rows) in &data.vectors {
-        if rows.is_empty() {
-            continue;
-        }
-        let Some(def) = pack.vector_space_by_name(space) else {
-            return Err(NormaError::invalid_request(format!(
-                "vectors for undeclared space {space:?}"
-            )));
-        };
-        let dim = usize::try_from(def.dim).unwrap_or(usize::MAX);
-        let batch = vector_rows_to_batch(rows, dim)?;
-        tables_in_canonical_order.push((TableKind::vectors(space.clone())?, batch));
-    }
-    push_table(&mut tables_in_canonical_order, &data.edges)?;
-    push_table(&mut tables_in_canonical_order, &data.edge_state)?;
-    push_table(&mut tables_in_canonical_order, &data.mentions)?;
-    push_table(&mut tables_in_canonical_order, &data.mention_state)?;
-    push_table(&mut tables_in_canonical_order, &data.reviews)?;
-    push_table(&mut tables_in_canonical_order, &data.acl_sets)?;
-    push_table(&mut tables_in_canonical_order, &data.erasures)?;
-    push_table(&mut tables_in_canonical_order, &data.withdrawals)?;
-
-    let format = ParquetFormat::new();
-    let encoded_in_table_order: Vec<(TableKind, u64, Bytes, FileDigests)> =
-        tables_in_canonical_order
-            .into_par_iter()
-            .map(|(table, batch)| {
-                let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-                let meta = FileWriteMeta::segment(table.clone(), segment_id, db_id);
-                let bytes = format.write_table(&meta, batch.schema(), &[batch])?;
-                let path = layout::canonical_path(segment_id, &table.name())?;
-                let digests = FileDigests::of_bytes(path, &bytes);
-                Ok((table, rows, bytes, digests))
-            })
-            .collect::<Result<_>>()?;
-    let sidecar_digests: Vec<(Bytes, FileDigests)> = sidecars
-        .files
-        .par_iter()
-        .map(|(name, bytes)| {
-            let path = layout::index_path(segment_id, layout_epoch, name)?;
-            let bytes = Bytes::copy_from_slice(bytes);
-            let digests = FileDigests::of_bytes(path, &bytes);
-            Ok((bytes, digests))
-        })
-        .collect::<Result<_>>()?;
+    let (encoded_in_table_order, sidecar_digests) = in_place(|| {
+        Ok::<_, NormaError>((
+            encode_tables(data, pack, segment_id, db_id)?,
+            digest_sidecars(sidecars, segment_id, layout_epoch)?,
+        ))
+    })?;
 
     let mut uploads = Vec::with_capacity(encoded_in_table_order.len() + sidecars.files.len());
     let mut canonical_meta = Vec::with_capacity(encoded_in_table_order.len());
@@ -170,18 +194,13 @@ pub async fn write_segment_to_store(
         .await?;
     let index_names: Vec<String> = sidecars.files.keys().cloned().collect();
     let (canonical, index, digests) = stored_refs(canonical_meta, index_names, stored);
-    let entry = segment_entry(
-        SegmentHead {
-            id: segment_id,
-            level,
-            tx_min,
-            tx_max,
-        },
-        data,
-        sidecars.zone.clone(),
-        canonical,
-        index,
-    )?;
+    let head = SegmentHead {
+        id: segment_id,
+        level,
+        tx_min,
+        tx_max,
+    };
+    let entry = in_place(|| segment_entry(head, data, sidecars.zone.clone(), canonical, index))?;
     with_digests(store, layout_epoch, entry, digests).await
 }
 
@@ -417,34 +436,19 @@ async fn upload_file(store: DatabaseStore, path: String, file: SidecarFile) -> R
     match file {
         SidecarFile::Memory(bytes) => {
             let bytes = Bytes::from(bytes);
-            let digests =
-                off_tokio(move || Ok(FileDigests::of_bytes(path, &bytes)).map(|d| (d, bytes)));
-            let (digests, bytes) = digests.await?;
+            let digests = hash_in_place(&bytes, |b| FileDigests::of_bytes(path, b));
             upload(store, digests, bytes).await
         }
         SidecarFile::Streamed(f) => {
             let (file, size, sha256) = f.into_parts();
             let file = Arc::new(file);
-            let reader = Arc::clone(&file);
-            let digest_path = path.clone();
-            let digests =
-                off_tokio(move || FileDigests::of_reader(digest_path, reader.as_ref())).await?;
+            let digests = in_place(|| FileDigests::of_reader(path.clone(), file.as_ref()))?;
             let stored = store
                 .put_segment_file_from_file(&path, file, size, sha256)
                 .await?;
             Ok((path, stored, digests))
         }
     }
-}
-
-/// Runs CPU-heavy or blocking work on Tokio's blocking pool.
-async fn off_tokio<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| {
-        NormaError::new(
-            ErrorCode::Unavailable,
-            format!("a block digest task failed: {e}"),
-        )
-    })?
 }
 
 /// [`write_segment_to_store`] for out-of-core builds: canonical tables are
@@ -479,7 +483,8 @@ pub async fn write_segment_to_store_streamed(
     pack: &DomainPack,
     location: &TempLocation,
 ) -> Result<SegmentEntry> {
-    let tables = write_canonical_tables_streamed(data, pack, segment_id, db_id, location)?;
+    let tables =
+        in_place(|| write_canonical_tables_streamed(data, pack, segment_id, db_id, location))?;
     let StreamedSidecars {
         files,
         lexical_stats: _,
@@ -507,18 +512,13 @@ pub async fn write_segment_to_store_streamed(
         .collect()
         .await?;
     let (canonical, index, digests) = stored_refs(canonical_meta, index_names, stored);
-    let entry = segment_entry(
-        SegmentHead {
-            id: segment_id,
-            level,
-            tx_min,
-            tx_max,
-        },
-        data,
-        zone,
-        canonical,
-        index,
-    )?;
+    let head = SegmentHead {
+        id: segment_id,
+        level,
+        tx_min,
+        tx_max,
+    };
+    let entry = in_place(|| segment_entry(head, data, zone, canonical, index))?;
     with_digests(store, layout_epoch, entry, digests).await
 }
 
@@ -551,7 +551,9 @@ pub async fn rebuild_segment_sidecars_from_canonical(
     })?;
     let mut data = load_segment_data(store, entry, LoadScope::All).await?;
     let others = DatabaseSnapshot::load_for_segment_without_shadows(store, manifest, entry).await?;
-    let ctx = SidecarBuildContext::derive(&data, &others)?;
-    sort_segment_data(&mut data, &ctx.valid_from_map())?;
-    build_all_sidecars(&data, &ctx, pack, target_layout_epoch, segment_id)
+    in_place(move || {
+        let ctx = SidecarBuildContext::derive(&data, &others)?;
+        sort_segment_data(&mut data, &ctx.valid_from_map())?;
+        build_all_sidecars(&data, &ctx, pack, target_layout_epoch, segment_id)
+    })
 }

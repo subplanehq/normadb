@@ -13,12 +13,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use normadb_sidecar::{FetchedRanges, TermInfo};
+use normadb_store::offload::off_worker;
 use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use roaring::RoaringBitmap;
 
 use crate::stage1::Stage1;
 use crate::types::QueryInput;
-use crate::util::off_worker;
 use crate::view::View;
 
 use super::lexical::{LexicalMode, LexicalTerms};

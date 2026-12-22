@@ -17,6 +17,7 @@ use std::sync::Arc;
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
 use normadb_sidecar::RowsSidecar;
+use normadb_store::offload::in_place;
 use normadb_store::{Manifest, PatchFileRef, SegmentEntry};
 use normadb_types::{LayoutEpoch, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::segment::LoadScope;
@@ -114,7 +115,8 @@ async fn broken_patches(committer: &Committer, head: &Manifest) -> Result<Vec<Se
             let rows = rows?;
             let holds = match &seg.patch {
                 None => {
-                    let (overrides, tomb) = segment_patch_overrides(&head_pack, &snap, seg, &rows)?;
+                    let (overrides, tomb) =
+                        in_place(|| segment_patch_overrides(&head_pack, &snap, seg, &rows))?;
                     overrides.is_empty() && tomb.is_empty()
                 }
                 Some(p) => match stored.filter(|b| Sha256::digest(b) == p.sha256) {
@@ -157,8 +159,10 @@ fn rebuilds_to(
     rows: &RowsSidecar,
     p: &PatchFileRef,
 ) -> bool {
-    matches!(
-        rebuild_segment_patch(pack, epoch, snap, seg, rows, p.tx),
-        Ok(Some(bytes)) if Sha256::digest(&bytes) == p.sha256
-    )
+    in_place(|| {
+        matches!(
+            rebuild_segment_patch(pack, epoch, snap, seg, rows, p.tx),
+            Ok(Some(bytes)) if Sha256::digest(&bytes) == p.sha256
+        )
+    })
 }

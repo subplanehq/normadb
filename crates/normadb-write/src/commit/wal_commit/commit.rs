@@ -16,7 +16,7 @@ use crate::commit::idempotency::check_replay;
 use crate::commit::reviews::{decide, recorded_ids, ReviewMode, ReviewsOutcome};
 
 use super::planning::{group_conflict, AttemptEnd, WalInput, MAX_WAL_ATTEMPTS};
-use super::state::{append_rows, batch_state_hashes, recover_assigned_wal};
+use super::state::{batch_state_hashes, recover_assigned_wal};
 
 /// A write-ahead log commit whose manifest is published, though its
 /// directory entry may not be durable yet, with the records derived from
@@ -300,10 +300,7 @@ impl Committer {
                         crate::commit::committer::recover_assigned(store, &op.batch, main).await;
                     let mut all = SegmentData::default();
                     for s in &p.segments {
-                        append_rows(
-                            &mut all,
-                            load_segment_data(store, s, LoadScope::Metadata).await?,
-                        );
+                        all.append(load_segment_data(store, s, LoadScope::Metadata).await?);
                     }
                     all.version_state.sort_by_key(|s| (s.version_id, s.tx));
                     all.edge_state.sort_by_key(|s| (s.edge_id, s.tx));

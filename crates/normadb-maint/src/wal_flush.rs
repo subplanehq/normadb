@@ -20,6 +20,7 @@
 //! every segment a flushed delta patch targets.
 
 use normadb_sidecar::TempLocation;
+use normadb_store::offload::in_place;
 use normadb_store::{is_missing_object, DatabaseStore, Manifest, WalEntry};
 use normadb_types::{ErrorCode, NormaError, Result, SegmentId, TimestampUs, Tx};
 use normadb_write::build::segment::{
@@ -31,7 +32,7 @@ use normadb_write::commit::{is_flush_removal_conflict, Committer, LexicalStatsDe
 use serde::{Deserialize, Serialize};
 
 use crate::compaction::{effective_max_segment_passages, CompactionOutcome, CompactionReason};
-use crate::content::{merge_into, strip_removed_content, Removal};
+use crate::content::{strip_removed_content, Removal};
 use crate::wal_context::SegmentsContext;
 
 /// What asks for a write-ahead log flush.
@@ -316,7 +317,7 @@ async fn build_and_commit(committer: &Committer, plan: &WalFlushPlan) -> Result<
     let pack = store.read_pack(&head.pack).await?;
     let mut data = SegmentData::default();
     for w in flushed {
-        merge_into(&mut data, load_wal_data(store, w).await?);
+        data.append(load_wal_data(store, w).await?);
     }
     let removal = Removal::for_rows(&data, &*snap);
     let mut stats = LexicalStatsDelta::default();
@@ -333,15 +334,15 @@ async fn build_and_commit(committer: &Committer, plan: &WalFlushPlan) -> Result<
     if let Some(o) = &mut others {
         o.prepare_nodes(store, &data).await?;
     }
-    let ctx = match &others {
-        Some(o) => SidecarBuildContext::derive(&data, o)?,
-        None => SidecarBuildContext::derive(&data, &EmptyContext)?,
-    };
-    sort_segment_data(&mut data, &ctx.valid_from_map())?;
     let location = TempLocation::system();
-    let mut sidecars =
-        build_all_sidecars_streamed(&data, &ctx, &pack, head.layout_epoch, out_id, &location)?;
-    drop(ctx);
+    let mut sidecars = in_place(|| {
+        let ctx = match &others {
+            Some(o) => SidecarBuildContext::derive(&data, o)?,
+            None => SidecarBuildContext::derive(&data, &EmptyContext)?,
+        };
+        sort_segment_data(&mut data, &ctx.valid_from_map())?;
+        build_all_sidecars_streamed(&data, &ctx, &pack, head.layout_epoch, out_id, &location)
+    })?;
     if !removal.is_empty() {
         stats.added = std::mem::take(&mut sidecars.lexical_stats);
     }

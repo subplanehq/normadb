@@ -44,6 +44,7 @@ use std::sync::Arc;
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
 use normadb_sidecar::RowsSidecar;
+use normadb_store::offload::{hash_in_place, in_place, off_worker};
 use normadb_store::{
     is_missing_object, DatabaseStore, FileDigests, LexicalFieldStats, Manifest, SegmentDigests,
     SegmentEntry,
@@ -149,6 +150,7 @@ async fn check_patches(
             check_patch(&cx, packs, &mut snaps, seg, rows, stored, is).await;
         }
     }
+    in_place(|| drop((snaps, head_snap, meta, wal)));
 }
 
 /// What every segment's patch check shares (read-only).
@@ -206,13 +208,14 @@ async fn check_patch(
     };
     let Some(p) = &seg.patch else {
         is.checked += 1;
-        let (overrides, tomb) = match segment_patch_overrides(head_pack, head_snap, seg, &rows) {
-            Ok(needed) => needed,
-            Err(e) => {
-                is.add("patch", target, e.message().to_owned());
-                return;
-            }
-        };
+        let (overrides, tomb) =
+            match in_place(|| segment_patch_overrides(head_pack, head_snap, seg, &rows)) {
+                Ok(needed) => needed,
+                Err(e) => {
+                    is.add("patch", target, e.message().to_owned());
+                    return;
+                }
+            };
         if !overrides.is_empty() || !tomb.is_empty() {
             is.add(
                 "patch",
@@ -268,7 +271,7 @@ async fn check_patch(
         }
     };
     let snap = snaps.entry(p.tx).or_insert_with(|| at(p.tx));
-    match rebuild_segment_patch(pack, epoch, snap, seg, &rows, p.tx) {
+    match in_place(|| rebuild_segment_patch(pack, epoch, snap, seg, &rows, p.tx)) {
         Err(e) => is.add(
             "patch",
             p.path.clone(),
@@ -303,7 +306,7 @@ async fn check_patch(
     } else {
         head_snap
     };
-    match rebuild_segment_patch(pack, epoch, current, seg, &rows, p.tx) {
+    match in_place(|| rebuild_segment_patch(pack, epoch, current, seg, &rows, p.tx)) {
         Ok(Some(bytes)) if Sha256::digest(&bytes) == p.sha256 => {}
         Ok(_) | Err(_) => is.add(
             "patch",
@@ -388,8 +391,9 @@ async fn check_wal_patches(
         is.checked += 1;
         let post = snapshot_of(pack, Some(*tx), rows.iter().map(|(i, d)| (*i, d)));
         drop(rows);
-        let rebuilt = match rebuild_wal_delta_patch(pack, head.layout_epoch, &post, *id, data, *tx)
-        {
+        let rebuilt = match in_place(|| {
+            rebuild_wal_delta_patch(pack, head.layout_epoch, &post, *id, data, *tx)
+        }) {
             Ok(r) => r,
             Err(e) => {
                 is.add(
@@ -505,7 +509,7 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
                 ),
             );
         }
-        let rebuilt = built.hashes();
+        let rebuilt = in_place(|| built.hashes());
         add_stats(&mut totals, &built.lexical_stats);
         drop(built);
         let recorded: BTreeMap<&str, _> = seg.index.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -558,7 +562,7 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
                         }
                         Some(h) => match store.client().get(&f.path).await {
                             Ok(bytes) => {
-                                let stored = Sha256::digest(&bytes);
+                                let stored = hash_in_place(&bytes, Sha256::digest);
                                 if stored == h {
                                     return None;
                                 }
@@ -640,9 +644,10 @@ async fn check_digests(store: &DatabaseStore, seg: &SegmentEntry, is: &mut Issue
         .digested_files()
         .map(|f| async move {
             let bytes = store.client().get(&f.path).await?;
-            tokio::task::spawn_blocking(move || FileDigests::of_bytes(f.path, &bytes))
-                .await
-                .map_err(|e| NormaError::corrupt(format!("block digest task failed: {e}")))
+            off_worker("block digests", move || {
+                Ok(FileDigests::of_bytes(f.path, &bytes))
+            })
+            .await
         })
         .collect();
     let mut files = Vec::with_capacity(reads.len());

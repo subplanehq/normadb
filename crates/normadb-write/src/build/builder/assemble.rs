@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use normadb_store::offload::in_place;
 use normadb_types::Result;
 
 use super::{BatchPlan, BuildJob, CommitRequest};
@@ -34,9 +35,11 @@ pub(super) async fn assemble<M: MapFamily>(
     } = job;
     check_segment_passages(plan.data.passages.len(), max_segment_passages)?;
     let mut data = plan.data;
-    let ctx = SidecarBuildContext::derive(&data, snapshot)?;
-    sort_segment_data(&mut data, &ctx.valid_from_map())?;
-    let sidecars = build_all_sidecars(&data, &ctx, pack, manifest.layout_epoch, plan.segment_id)?;
+    let sidecars = in_place(|| {
+        let ctx = SidecarBuildContext::derive(&data, snapshot)?;
+        sort_segment_data(&mut data, &ctx.valid_from_map())?;
+        build_all_sidecars(&data, &ctx, pack, manifest.layout_epoch, plan.segment_id)
+    })?;
     let segment = write_segment_to_store(
         store,
         manifest.db_id,
@@ -77,6 +80,7 @@ pub(super) async fn assemble<M: MapFamily>(
         expect_txs: plan.expect_txs,
         import: batch.meta.import,
     };
+    in_place(|| drop(data));
     Ok((request, sidecars))
 }
 
