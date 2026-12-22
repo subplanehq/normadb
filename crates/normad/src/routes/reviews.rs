@@ -282,17 +282,17 @@ pub(super) async fn reviews(
         Need::Committer,
     )
     .await?;
-    check_interactive_bytes(body.bytes().len()).map_err(|e| ctx.err(e))?;
-    let header = header_key(body.headers()).map_err(|e| ctx.err(e))?;
-    let req: ReviewsBody = body.parse().map_err(|e| ctx.err(e))?;
+    check_interactive_bytes(body.bytes().len())?;
+    let header = header_key(body.headers())?;
+    let req: ReviewsBody = body.parse()?;
     if req.reviews.len() > MAX_INTERACTIVE_ROWS {
-        return Err(ctx.err(ApiError::invalid_with(
+        return Err(ApiError::invalid_with(
             format!("the request exceeds the interactive limit of {MAX_INTERACTIVE_ROWS} rows"),
             Some("reviews"),
             "split the reviews into several requests",
-        )));
+        ));
     }
-    let key = resolve_key(header, req.idempotency_key.clone(), None).map_err(|e| ctx.err(e))?;
+    let key = resolve_key(header, req.idempotency_key.clone(), None)?;
     if is_extended(&req, key.as_ref()) {
         Box::pin(grouped_reviews(&st, &ctx, req, key.as_deref())).await
     } else {
@@ -316,21 +316,21 @@ async fn plain_reviews(st: &AppState, ctx: &DbCtx, req: ReviewsBody) -> ApiResul
         apply: req.apply,
     };
     let started = Instant::now();
-    let c = ctx.db.committer().await.map_err(|e| ctx.err(e))?;
+    let c = ctx.db.committer().await?;
     let out = match Box::pin(c.submit_reviews_wal(request.clone(), &ctx.identity)).await {
         Err(e) if needs_flush(&e) => {
-            ctx.db.flush_wal_now(&c).await.map_err(|e| ctx.err(e))?;
+            ctx.db.flush_wal_now(&c).await?;
             Box::pin(c.submit_reviews_wal(request, &ctx.identity)).await
         }
         r => r,
     }
-    .map_err(|e| ctx.err(locate_review(&req, e.into())))?;
+    .map_err(|e| locate_review(&req, e.into()))?;
     ctx.db.note_wal_written();
     ctx.db.record_commit("reviews", started);
     st.mark_dirty(&ctx.db.name);
     ctx.db.observe_tx(out.tx);
-    let mut v = serde_json::to_value(&out)
-        .map_err(|e| ctx.err(ApiError::new(ErrorCode::Corrupt, e.to_string())))?;
+    let mut v =
+        serde_json::to_value(&out).map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
     if let Value::Object(o) = &mut v {
         o.insert("idempotent_replay".to_owned(), Value::Bool(false));
     }
@@ -524,22 +524,17 @@ async fn grouped_reviews(
     req: ReviewsBody,
     key: Option<&str>,
 ) -> ApiResult<Reply> {
-    let (head, _) = ctx.db.head().await.map_err(|e| ctx.err(e))?;
-    let pack = ctx
-        .db
-        .store
-        .read_pack(&head.pack)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let (head, _) = ctx.db.head().await?;
+    let pack = ctx.db.store.read_pack(&head.pack).await?;
     drop(head);
     let plan = {
-        let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
-        plan_reviews(&pack, state.snapshot(), &ctx.identity, &req, key).map_err(|e| ctx.err(e))?
+        let state = ctx.db.head_state().await?;
+        plan_reviews(&pack, state.snapshot(), &ctx.identity, &req, key)?
     };
     let out = commit_op(st, ctx, plan.op, "reviews")
         .await
-        .map_err(|e| ctx.err(locate_review(&req, e)))?;
-    let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
+        .map_err(|e| locate_review(&req, e))?;
+    let state = ctx.db.head_state().await?;
     let snap = state.snapshot();
     let mut used = BTreeSet::new();
     let mut review_ids = Vec::with_capacity(req.reviews.len());
@@ -627,17 +622,17 @@ pub(super) async fn erase(
         Need::Committer,
     )
     .await?;
-    check_interactive_bytes(body.bytes().len()).map_err(|e| ctx.err(e))?;
-    let header = header_key(body.headers()).map_err(|e| ctx.err(e))?;
-    let req: EraseBody = body.parse().map_err(|e| ctx.err(e))?;
+    check_interactive_bytes(body.bytes().len())?;
+    let header = header_key(body.headers())?;
+    let req: EraseBody = body.parse()?;
     if req.targets.len() > MAX_INTERACTIVE_ROWS {
-        return Err(ctx.err(ApiError::invalid(format!(
+        return Err(ApiError::invalid(format!(
             "the request exceeds the interactive limit of {MAX_INTERACTIVE_ROWS} rows"
-        ))));
+        )));
     }
-    let key = resolve_key(header, req.idempotency_key.clone(), None).map_err(|e| ctx.err(e))?;
+    let key = resolve_key(header, req.idempotency_key.clone(), None)?;
     let mut batch = StagedBatch::new(BatchMetadata {
-        batch_id: batch_id_for(&ctx.identity.principal, key.as_deref()).map_err(|e| ctx.err(e))?,
+        batch_id: batch_id_for(&ctx.identity.principal, key.as_deref())?,
         producer: ctx.identity.principal.clone(),
         producer_version: None,
         note: None,
@@ -658,24 +653,22 @@ pub(super) async fn erase(
         })
         .collect();
     let digest = if key.is_some() {
-        Some(request_digest("erase", &batch).map_err(|e| ctx.err(e))?)
+        Some(request_digest("erase", &batch)?)
     } else {
-        let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
-        check_erasable(state.snapshot(), &req.targets).map_err(|e| ctx.err(e))?;
+        let state = ctx.db.head_state().await?;
+        check_erasable(state.snapshot(), &req.targets)?;
         None
     };
     let mut op = GroupOp::new(batch, ctx.identity.clone());
     op.request_digest = digest;
-    let o = commit_op(&st, &ctx, op, "erase")
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let o = commit_op(&st, &ctx, op, "erase").await?;
     let mut out = serde_json::Map::with_capacity(6);
     out.insert("tx".to_owned(), json!(o.tx));
     out.insert("manifest_sha256".to_owned(), sha_hex(&o.manifest_sha256));
     out.insert("batch_id".to_owned(), json!(o.batch_id));
     out.insert("idempotent_replay".to_owned(), json!(o.idempotent_replay));
     if req.immediate && st.has_role(Role::Maintainer) {
-        let c = ctx.db.committer().await.map_err(|e| ctx.err(e))?;
+        let c = ctx.db.committer().await?;
         erasure_gc(&ctx, &c, &mut out).await;
     }
     Reply::json(StatusCode::OK, &out, Some(o.tx.get()))

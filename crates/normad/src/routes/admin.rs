@@ -267,14 +267,12 @@ pub(super) async fn get_db(
         .open_database(&db)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("unknown database {db:?}")))?;
+    headers.served_by(&handle);
     let wanted = [Permission::Read, Permission::Admin];
     if !holds_any(&headers.identity.permissions_for(&db), &wanted) {
-        return Err(lacks_permission(&headers.identity, &wanted).with_tx(handle.last_tx()));
+        return Err(lacks_permission(&headers.identity, &wanted));
     }
-    let (m, sha) = handle
-        .head()
-        .await
-        .map_err(|e| e.with_tx(handle.last_tx()))?;
+    let (m, sha) = handle.head().await?;
     Reply::json(
         StatusCode::OK,
         &json!({"database": db, "db_id": m.db_id, "tx": m.tx, "manifest_sha256": sha_hex(&sha),
@@ -338,10 +336,8 @@ pub(super) async fn mount_db(
         if handle.storage.as_deref() != Some(config.storage.as_str()) {
             return Err(mounted_elsewhere(&db));
         }
-        let (m, sha) = handle
-            .head()
-            .await
-            .map_err(|e| e.with_tx(handle.last_tx()))?;
+        body.headers().served_by(&handle);
+        let (m, sha) = handle.head().await?;
         return mounted_reply(&db, &m, &sha, true);
     }
     let store = open_store_blocking(
@@ -425,8 +421,8 @@ pub(super) async fn create_pin_h(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, body.headers(), &db).await?;
-    let req: CreatePinRequest = body.parse().map_err(|e| ctx.err(e))?;
-    let tx = Tx::new(req.tx).ok_or_else(|| ctx.err(ApiError::invalid("tx must be at least 1")))?;
+    let req: CreatePinRequest = body.parse()?;
+    let tx = Tx::new(req.tx).ok_or_else(|| ApiError::invalid("tx must be at least 1"))?;
     let pin = create_pin(
         &ctx.db.store,
         &req.pin_id,
@@ -435,8 +431,7 @@ pub(super) async fn create_pin_h(
         &req.reason,
         req.expires_at.map(TimestampUs),
     )
-    .await
-    .map_err(|e| ctx.err(e))?;
+    .await?;
     Reply::json(StatusCode::CREATED, &pin, Some(tx.get()))
 }
 
@@ -446,7 +441,7 @@ pub(super) async fn list_pins_h(
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, &headers, &db).await?;
-    let pins = list_pins(&ctx.db.store).await.map_err(|e| ctx.err(e))?;
+    let pins = list_pins(&ctx.db.store).await?;
     Reply::json(
         StatusCode::OK,
         &json!({ "pins": pins }),
@@ -460,9 +455,7 @@ pub(super) async fn delete_pin_h(
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, &headers, &db).await?;
-    delete_pin(&ctx.db.store, &id)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    delete_pin(&ctx.db.store, &id).await?;
     Ok(Reply::no_content(Some(ctx.db.last_tx())))
 }
 
@@ -474,32 +467,31 @@ pub(super) async fn put_pack(
     let ctx = admin_ctx(&st, body.headers(), &db).await?;
     let toml_text: Cow<'_, str> = match mime(body.headers()).as_deref() {
         Some("application/json") => {
-            let b: PackBody = body.parse().map_err(|e| ctx.err(e))?;
+            let b: PackBody = body.parse()?;
             Cow::Owned(b.pack_toml)
         }
         None | Some("text/plain" | "application/toml" | "text/toml" | "text/x-toml") => {
             Cow::Borrowed(
                 std::str::from_utf8(body.bytes())
-                    .map_err(|_| ctx.err(ApiError::invalid("the pack must be UTF-8")))?,
+                    .map_err(|_| ApiError::invalid("the pack must be UTF-8"))?,
             )
         }
         Some(other) => {
-            return Err(ctx.err(ApiError::invalid(format!(
+            return Err(ApiError::invalid(format!(
                 "unsupported Content-Type {other:?} (expected application/toml, text/plain or application/json)"
-            ))))
+            )))
         }
     };
-    let pack = DomainPack::parse(&toml_text).map_err(|e| ctx.err(e))?;
+    let pack = DomainPack::parse(&toml_text)?;
     let started = Instant::now();
-    let c = ctx.db.committer().await.map_err(|e| ctx.err(e))?;
+    let c = ctx.db.committer().await?;
     let (m, sha) = match Box::pin(apply_pack_change(&c, &pack)).await {
         Err(e) if is_wal_flush_required(&e) => {
-            ctx.db.flush_wal_now(&c).await.map_err(|e| ctx.err(e))?;
+            ctx.db.flush_wal_now(&c).await?;
             Box::pin(apply_pack_change(&c, &pack)).await
         }
         r => r,
-    }
-    .map_err(|e| ctx.err(e))?;
+    }?;
     ctx.db.record_commit("pack", started);
     ctx.db.observe_tx(m.tx);
     Reply::json(
@@ -568,12 +560,12 @@ pub(super) async fn patch_settings(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, body.headers(), &db).await?;
-    let patch: Value = body.parse().map_err(|e| ctx.err(e))?;
-    let (head, _) = ctx.db.head().await.map_err(|e| ctx.err(e))?;
-    let settings = apply_settings_patch(&head.settings, &patch).map_err(|e| ctx.err(e))?;
+    let patch: Value = body.parse()?;
+    let (head, _) = ctx.db.head().await?;
+    let settings = apply_settings_patch(&head.settings, &patch)?;
     let started = Instant::now();
-    let c = ctx.db.committer().await.map_err(|e| ctx.err(e))?;
-    let (m, sha) = c.commit_settings(settings).await.map_err(|e| ctx.err(e))?;
+    let c = ctx.db.committer().await?;
+    let (m, sha) = c.commit_settings(settings).await?;
     ctx.db.record_commit("settings", started);
     ctx.db.observe_tx(m.tx);
     Reply::json(
@@ -589,16 +581,13 @@ pub(super) async fn compact(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, body.headers(), &db).await?;
-    let req: CompactRequest = body.parse_opt().map_err(|e| ctx.err(e))?;
+    let req: CompactRequest = body.parse_opt()?;
     let segment_ids = req
         .segment_ids
         .iter()
         .map(|s| SegmentId::from_hex(s))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ctx.err(e))?;
-    let report = run_compaction(&ctx.db, req.all, &segment_ids)
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .collect::<Result<Vec<_>, _>>()?;
+    let report = run_compaction(&ctx.db, req.all, &segment_ids).await?;
     let tx = report.get("tx").and_then(Value::as_u64);
     Reply::json(StatusCode::OK, &report, tx)
 }
@@ -684,14 +673,12 @@ pub(super) async fn verify_h(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = admin_ctx(&st, body.headers(), &db).await?;
-    let req: VerifyBody = body.parse_opt().map_err(|e| ctx.err(e))?;
+    let req: VerifyBody = body.parse_opt()?;
     let checks = req.checks.unwrap_or_else(|| VerifyCheck::ALL.to_vec());
     if checks.is_empty() {
-        return Err(ctx.err(ApiError::invalid("checks must not be empty")));
+        return Err(ApiError::invalid("checks must not be empty"));
     }
-    let report = verify(&ctx.db.store, &checks)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let report = verify(&ctx.db.store, &checks).await?;
     ctx.db.observe_tx(report.tx);
     Reply::json(StatusCode::OK, &report, Some(report.tx.get()))
 }

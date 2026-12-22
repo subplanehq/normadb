@@ -99,20 +99,18 @@ pub(super) async fn sync(
 ) -> ApiResult<Reply> {
     let ctx = write_ctx(&st, body.headers(), &db).await?;
     if body.bytes().len() > MAX_INTERACTIVE_BYTES {
-        return Err(ctx.err(too_large("bytes", MAX_INTERACTIVE_BYTES, None)));
+        return Err(too_large("bytes", MAX_INTERACTIVE_BYTES, None));
     }
-    let req = prepare(&body).map_err(|e| ctx.err(e))?;
+    let req = prepare(&body)?;
     if req.items.len().saturating_add(req.edges.len()) > MAX_INTERACTIVE_ROWS {
-        return Err(ctx.err(too_large(
+        return Err(too_large(
             "items and edges",
             MAX_INTERACTIVE_ROWS,
             Some("items"),
-        )));
+        ));
     }
     let started = Instant::now();
-    let out = run_wal(&ctx, &req, &ctx.identity)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let out = run_wal(&ctx, &req, &ctx.identity).await?;
     if committed(&out) {
         ctx.db.note_wal_written();
         if let Some(m) = ctx.db.metrics() {
@@ -128,10 +126,8 @@ pub(super) async fn sync_bulk(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = write_ctx(&st, body.headers(), &db).await?;
-    let req = prepare(&body).map_err(|e| ctx.err(e))?;
+    let req = prepare(&body)?;
     let started = Instant::now();
-    let out = run_bulk(&ctx, &req, &ctx.identity)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let out = run_bulk(&ctx, &req, &ctx.identity).await?;
     respond(&st, &ctx, &out, "sync_bulk", started)
 }

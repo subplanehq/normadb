@@ -50,7 +50,7 @@ pub(super) async fn head(
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Read], Need::Query).await?;
-    let (m, sha) = ctx.db.head().await.map_err(|e| ctx.err(e))?;
+    let (m, sha) = ctx.db.head().await?;
     Reply::json(StatusCode::OK, &head_json(&m, &sha), Some(m.tx.get()))
 }
 
@@ -80,20 +80,14 @@ pub(super) async fn query(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
-    let req: QueryRequest = body.parse().map_err(|e| ctx.err(e))?;
-    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let req: QueryRequest = body.parse()?;
+    check_cutoff(req.assertion_cutoff)?;
     let _lease = ctx
         .db
         .read_lease(req.tx, req.as_of_tx_time.is_some())
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .await?;
     let started = Instant::now();
-    let resp = ctx
-        .db
-        .engine
-        .query(&ctx.identity, &req)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let resp = ctx.db.engine.query(&ctx.identity, &req).await?;
     ctx.db.record_query("query", started);
     let tx = resp.pack.context.tx;
     ctx.db.observe_tx(tx);
@@ -119,13 +113,12 @@ pub(super) async fn replay(
         Need::Query,
     )
     .await?;
-    let req: ReplayRequest = body.parse().map_err(|e| ctx.err(e))?;
-    check_cutoff(req.request.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let req: ReplayRequest = body.parse()?;
+    check_cutoff(req.request.assertion_cutoff)?;
     let _lease = ctx
         .db
         .read_lease(req.request.tx, req.request.as_of_tx_time.is_some())
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .await?;
     let identity = if ctx.identity.has_permission(Permission::Audit)
         && !ctx.identity.permissions.contains(&Permission::Read)
     {
@@ -136,12 +129,7 @@ pub(super) async fn replay(
         Cow::Borrowed(&ctx.identity)
     };
     let started = Instant::now();
-    let resp = ctx
-        .db
-        .engine
-        .replay(&identity, &req)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let resp = ctx.db.engine.replay(&identity, &req).await?;
     ctx.db.record_query("replay", started);
     let tx = resp.pack.context.tx;
     let mut body = resp.canonical;
@@ -157,10 +145,10 @@ pub(super) async fn lookup(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
-    let mut req: LookupRequest = body.parse().map_err(|e| ctx.err(e))?;
-    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let mut req: LookupRequest = body.parse()?;
+    check_cutoff(req.assertion_cutoff)?;
     let pinned = if req.tx.is_none() && req.as_of_tx_time.is_none() {
-        let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
+        let state = ctx.db.head_state().await?;
         state.tx().map(|tx| (state, tx))
     } else {
         None
@@ -169,23 +157,17 @@ pub(super) async fn lookup(
     let _lease = ctx
         .db
         .read_lease(lease_tx, req.as_of_tx_time.is_some())
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .await?;
     if let Some((_, tx)) = &pinned {
         req.tx = Some(*tx);
     }
     let started = Instant::now();
-    let resp = ctx
-        .db
-        .engine
-        .lookup(&ctx.identity, &req)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let resp = ctx.db.engine.lookup(&ctx.identity, &req).await?;
     ctx.db.record_query("lookup", started);
     let tx = resp.context.tx;
     ctx.db.observe_tx(tx);
     let mut v = serde_json::to_value(&resp)
-        .map_err(|e| ctx.err(ApiError::new(ErrorCode::Corrupt, e.to_string())))?;
+        .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
     if let Some((state, pinned_tx)) = &pinned {
         if *pinned_tx == tx {
             add_state_hashes(&mut v, state.snapshot());
@@ -223,20 +205,14 @@ pub(super) async fn text(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
-    let req: TextRequest = body.parse().map_err(|e| ctx.err(e))?;
-    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let req: TextRequest = body.parse()?;
+    check_cutoff(req.assertion_cutoff)?;
     let _lease = ctx
         .db
         .read_lease(req.tx, req.as_of_tx_time.is_some())
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .await?;
     let started = Instant::now();
-    let resp = ctx
-        .db
-        .engine
-        .text(&ctx.identity, &req)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let resp = ctx.db.engine.text(&ctx.identity, &req).await?;
     ctx.db.record_query("text", started);
     ctx.db.observe_tx(resp.context.tx);
     Reply::jcs(StatusCode::OK, &resp, Some(resp.context.tx.get()))
@@ -248,20 +224,14 @@ pub(super) async fn traverse(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
-    let req: TraverseRequest = body.parse().map_err(|e| ctx.err(e))?;
-    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let req: TraverseRequest = body.parse()?;
+    check_cutoff(req.assertion_cutoff)?;
     let _lease = ctx
         .db
         .read_lease(req.tx, req.as_of_tx_time.is_some())
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .await?;
     let started = Instant::now();
-    let resp = ctx
-        .db
-        .engine
-        .traverse(&ctx.identity, &req)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let resp = ctx.db.engine.traverse(&ctx.identity, &req).await?;
     ctx.db.record_query("traverse", started);
     ctx.db.observe_tx(resp.context.tx);
     Reply::jcs(StatusCode::OK, &resp, Some(resp.context.tx.get()))
@@ -273,28 +243,22 @@ pub(super) async fn scan(
     body: StrictJson,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, body.headers(), &db, &[Permission::Read], Need::Query).await?;
-    let req: ScanRequest = body.parse().map_err(|e| ctx.err(e))?;
-    check_cutoff(req.assertion_cutoff).map_err(|e| ctx.err(e))?;
+    let req: ScanRequest = body.parse()?;
+    check_cutoff(req.assertion_cutoff)?;
     let lease_tx = match (
         req.tx,
         req.as_of_tx_time.is_some(),
         req.page.cursor.as_deref(),
     ) {
-        (None, false, Some(c)) => Some(scan_cursor_tx(c).map_err(|e| ctx.err(e))?),
+        (None, false, Some(c)) => Some(scan_cursor_tx(c)?),
         (tx, _, _) => tx,
     };
     let _lease = ctx
         .db
         .read_lease(lease_tx, req.as_of_tx_time.is_some())
-        .await
-        .map_err(|e| ctx.err(e))?;
+        .await?;
     let started = Instant::now();
-    let resp = ctx
-        .db
-        .engine
-        .scan(&ctx.identity, &req)
-        .await
-        .map_err(|e| ctx.err(e))?;
+    let resp = ctx.db.engine.scan(&ctx.identity, &req).await?;
     ctx.db.record_query("scan", started);
     ctx.db.observe_tx(resp.context.tx);
     Reply::jcs(StatusCode::OK, &resp, Some(resp.context.tx.get()))
@@ -572,16 +536,16 @@ pub(super) async fn changes(
                     "true" => true,
                     "false" => false,
                     _ => {
-                        return Err(ctx.err(ApiError::invalid(format!(
+                        return Err(ApiError::invalid(format!(
                             "include_created_by must be true or false, not {v:?}"
-                        ))))
+                        )))
                     }
                 };
             }
             "from_tx" => {
                 from_tx = v
                     .parse()
-                    .map_err(|_| ctx.err(ApiError::invalid(format!("bad from_tx {v:?}"))))?;
+                    .map_err(|_| ApiError::invalid(format!("bad from_tx {v:?}")))?;
             }
             "limit" => {
                 limit = v
@@ -589,21 +553,17 @@ pub(super) async fn changes(
                     .ok()
                     .filter(|n| (1..=CHANGES_MAX_LIMIT).contains(n))
                     .ok_or_else(|| {
-                        ctx.err(ApiError::invalid(format!(
-                            "limit must be 1 to {CHANGES_MAX_LIMIT}"
-                        )))
+                        ApiError::invalid(format!("limit must be 1 to {CHANGES_MAX_LIMIT}"))
                     })?;
             }
             other => {
-                return Err(ctx.err(ApiError::invalid(format!(
+                return Err(ApiError::invalid(format!(
                     "unknown query parameter {other:?}"
-                ))))
+                )))
             }
         }
     }
-    read_changes(&ctx, from_tx, limit, include_created_by)
-        .await
-        .map_err(|e| ctx.err(e))
+    read_changes(&ctx, from_tx, limit, include_created_by).await
 }
 
 pub(super) async fn read_changes(
@@ -658,15 +618,14 @@ pub(super) async fn manifest(
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Audit], Need::Query).await?;
-    let tx = parse_tx_path(&tx).map_err(|e| ctx.err(e))?;
+    let tx = parse_tx_path(&tx)?;
     let bytes = ctx
         .db
         .store
         .client()
         .get_opt(&layout::manifest_path(tx))
-        .await
-        .map_err(|e| ctx.err(e))?
-        .ok_or_else(|| ctx.err(ApiError::not_found(format!("no manifest for commit {tx}"))))?;
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("no manifest for commit {tx}")))?;
     Ok(Reply::raw_json(bytes, Some(tx.get())))
 }
 
@@ -676,12 +635,12 @@ pub(super) async fn view(
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Audit], Need::Query).await?;
-    let tx = parse_tx_path(&tx).map_err(|e| ctx.err(e))?;
+    let tx = parse_tx_path(&tx)?;
     let view = ctx.db.store.read_view(tx).await.map_err(|e| {
         if is_missing_object(&e) {
-            ctx.err(ApiError::not_found(format!("no manifest for commit {tx}")))
+            ApiError::not_found(format!("no manifest for commit {tx}"))
         } else {
-            ctx.err(e)
+            e.into()
         }
     })?;
     Reply::jcs(StatusCode::OK, &view, Some(tx.get()))
