@@ -35,7 +35,6 @@
 //! being fetched or decoded.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -47,7 +46,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelectionPolicy, RowSelector,
 };
-use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, ProjectionMask};
+use parquet::arrow::{ArrowSchemaConverter, ProjectionMask};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::{KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
@@ -55,13 +54,10 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::file::statistics::Statistics;
 
 use crate::error::{CanonicalError, Result};
-use crate::format::{
-    ByteRangeReader, CanonicalFormat, ColumnRange, FileWriteMeta, ScanPredicate, TableWriter,
-    WrittenFile, FORMAT_PARQUET,
-};
+use crate::format::{ByteRangeReader, ColumnRange, FileWriteMeta, ScanPredicate, FORMAT_PARQUET};
 use crate::schema::{
-    check_erasure_target, check_fields, check_schema, check_schema_version, check_versioned_schema,
-    legacy_schema, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V1, TEXT_COLUMN, VECTOR_COLUMN,
+    check_erasure_target, check_schema_version, check_versioned_schema, legacy_schema,
+    SCHEMA_VERSION_KEY, SCHEMA_VERSION_V1, TEXT_COLUMN, VECTOR_COLUMN,
 };
 
 /// The key-value metadata key naming a file's canonical table.
@@ -69,8 +65,10 @@ const TABLE_KEY: &str = "normadb.table";
 use crate::table::TableKind;
 
 mod io;
+mod writer;
 
 use io::{FooterReader, SparseReader};
+pub use writer::ParquetTableWriter;
 
 /// Maximum rows per row group.
 pub const MAX_ROW_GROUP_ROWS: usize = 1_048_576;
@@ -212,6 +210,20 @@ impl ParquetFormat {
         }
     }
 
+    /// The backend for a manifest `format` value.
+    ///
+    /// # Errors
+    ///
+    /// [`CanonicalError::UnknownFormat`] unless `format` is
+    /// [`FORMAT_PARQUET`].
+    pub fn for_manifest(format: &str) -> Result<Self> {
+        if format == FORMAT_PARQUET {
+            Ok(Self::new())
+        } else {
+            Err(CanonicalError::UnknownFormat(format.to_owned()))
+        }
+    }
+
     /// Lowers the row-group row limit (`1..=1_048_576`), e.g. to exercise
     /// pruning in tests.
     ///
@@ -343,13 +355,13 @@ impl ParquetFormat {
             .collect())
     }
 
-    /// [`CanonicalFormat::scan`] over a file whose footer `metadata` was
+    /// [`ParquetFormat::scan`] over a file whose footer `metadata` was
     /// loaded from the same bytes `reader` serves: only the data pages the
     /// plan needs are read.
     ///
     /// # Errors
     ///
-    /// As [`CanonicalFormat::scan`].
+    /// As [`ParquetFormat::scan`].
     pub fn scan_with_metadata(
         &self,
         reader: &dyn ByteRangeReader,
@@ -365,7 +377,7 @@ impl ParquetFormat {
     ///
     /// # Errors
     ///
-    /// As [`CanonicalFormat::scan`], or [`CanonicalError::Corrupt`] when
+    /// As [`ParquetFormat::scan`], or [`CanonicalError::Corrupt`] when
     /// `row_group` is out of range.
     pub fn scan_row_group(
         &self,
@@ -767,100 +779,26 @@ fn intersect_ranges(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>>
     out
 }
 
-struct ParquetTableWriter<'w> {
-    inner: ArrowWriter<Box<dyn Write + Send + 'w>>,
-    table: TableKind,
-    schema: SchemaRef,
-    max_rows: usize,
-    max_bytes: usize,
-    group_rows: usize,
-    group_bytes: usize,
-}
-
-impl ParquetTableWriter<'_> {
-    fn flush_group(&mut self) -> Result<()> {
-        if self.group_rows > 0 {
-            self.inner.flush()?;
-        }
-        self.group_rows = 0;
-        self.group_bytes = 0;
-        Ok(())
-    }
-}
-
-impl TableWriter for ParquetTableWriter<'_> {
-    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        check_fields(&self.table, &self.schema, batch.schema_ref(), true)?;
-        let rows = batch.num_rows();
-        if rows == 0 {
-            return Ok(());
-        }
-        let est_uncompressed_row_bytes = batch.get_array_memory_size().div_ceil(rows).max(1);
-        let mut offset = 0;
-        while offset < rows {
-            let by_rows = self.max_rows - self.group_rows;
-            let by_bytes = (self.max_bytes.saturating_sub(self.group_bytes)
-                / est_uncompressed_row_bytes)
-                .max(usize::from(self.group_rows == 0));
-            let n = (rows - offset).min(by_rows).min(by_bytes);
-            if n == 0 {
-                self.flush_group()?;
-                continue;
-            }
-            self.inner.write(&batch.slice(offset, n))?;
-            offset += n;
-            self.group_rows += n;
-            self.group_bytes = self
-                .group_bytes
-                .saturating_add(n.saturating_mul(est_uncompressed_row_bytes));
-            if self.group_rows >= self.max_rows
-                || self.group_bytes.saturating_add(est_uncompressed_row_bytes) > self.max_bytes
-            {
-                self.flush_group()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>) -> Result<WrittenFile> {
-        let md = self.inner.close()?;
-        Ok(WrittenFile {
-            rows: row_count(&md)?,
-            row_groups: md.num_row_groups(),
-        })
-    }
-}
-
-impl CanonicalFormat for ParquetFormat {
-    fn name(&self) -> &'static str {
-        FORMAT_PARQUET
-    }
-
-    fn writer<'w>(
-        &self,
-        meta: &FileWriteMeta,
-        schema: SchemaRef,
-        out: Box<dyn Write + Send + 'w>,
-    ) -> Result<Box<dyn TableWriter + 'w>> {
-        check_schema(&meta.table, &schema)?;
-        let props = self.writer_properties(meta, &schema)?;
-        let inner = ArrowWriter::try_new(out, schema.clone(), Some(props))?;
-        Ok(Box::new(ParquetTableWriter {
-            inner,
-            table: meta.table.clone(),
-            schema,
-            max_rows: self.max_row_group_rows,
-            max_bytes: self.max_row_group_bytes,
-            group_rows: 0,
-            group_bytes: 0,
-        }))
-    }
-
-    fn read_schema(&self, reader: &dyn ByteRangeReader) -> Result<SchemaRef> {
+impl ParquetFormat {
+    /// The file's Arrow schema, from the footer only.
+    ///
+    /// # Errors
+    ///
+    /// A read error from `reader`, or a backend error if the footer is
+    /// malformed.
+    pub fn read_schema(&self, reader: &dyn ByteRangeReader) -> Result<SchemaRef> {
         Ok(Self::load(reader, false)?.schema().clone())
     }
 
-    fn read_key_values(&self, reader: &dyn ByteRangeReader) -> Result<BTreeMap<String, String>> {
+    /// The file's `normadb.*` and other key-value metadata, from the footer.
+    ///
+    /// # Errors
+    ///
+    /// As [`ParquetFormat::read_schema`].
+    pub fn read_key_values(
+        &self,
+        reader: &dyn ByteRangeReader,
+    ) -> Result<BTreeMap<String, String>> {
         let md = Self::footer(reader)?;
         Ok(md
             .file_metadata()
@@ -871,11 +809,26 @@ impl CanonicalFormat for ParquetFormat {
             .collect())
     }
 
-    fn read_row_count(&self, reader: &dyn ByteRangeReader) -> Result<u64> {
+    /// The row count, read from the footer without touching data pages.
+    ///
+    /// # Errors
+    ///
+    /// As [`ParquetFormat::read_schema`], and [`CanonicalError::Corrupt`]
+    /// if the count is negative.
+    pub fn read_row_count(&self, reader: &dyn ByteRangeReader) -> Result<u64> {
         row_count(&Self::footer(reader)?)
     }
 
-    fn scan(
+    /// Reads the columns `projection` (top-level field indices, in the order
+    /// given; `None` for all) of the rows that may satisfy `predicate`, in
+    /// file order.
+    ///
+    /// # Errors
+    ///
+    /// [`CanonicalError::InvalidInput`] if `projection` repeats or exceeds a
+    /// column, a read error from `reader`, or a backend error if the file is
+    /// corrupt.
+    pub fn scan(
         &self,
         reader: &dyn ByteRangeReader,
         projection: Option<&[usize]>,
@@ -886,7 +839,17 @@ impl CanonicalFormat for ParquetFormat {
         self.scan_loaded(reader, &meta, projection, predicate)
     }
 
-    fn take(
+    /// Reads the columns `projection` of the rows at `row_indices`, in the
+    /// order requested (duplicates allowed), reading only the data pages
+    /// that hold them. Returns a single batch.
+    ///
+    /// # Errors
+    ///
+    /// [`CanonicalError::InvalidInput`] if a row index is out of range or the
+    /// projection is invalid, a read error from `reader`, or
+    /// [`CanonicalError::Corrupt`] (or a backend error) if the file is
+    /// corrupt.
+    pub fn take(
         &self,
         reader: &dyn ByteRangeReader,
         row_indices: &[u64],
@@ -894,16 +857,14 @@ impl CanonicalFormat for ParquetFormat {
     ) -> Result<Vec<RecordBatch>> {
         self.take_loaded(reader, &Self::load(reader, true)?, row_indices, projection)
     }
-}
 
-impl ParquetFormat {
-    /// [`CanonicalFormat::take`] over a file whose footer and page index
+    /// [`ParquetFormat::take`] over a file whose footer and page index
     /// `metadata` were loaded from the same bytes `reader` serves: only the
     /// data pages holding the rows are read.
     ///
     /// # Errors
     ///
-    /// As [`CanonicalFormat::take`].
+    /// As [`ParquetFormat::take`].
     pub fn take_with_metadata(
         &self,
         reader: &dyn ByteRangeReader,
@@ -1003,6 +964,15 @@ impl ParquetFormat {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_parquet_is_a_known_manifest_format() {
+        assert!(ParquetFormat::for_manifest("parquet").is_ok());
+        let refused = ParquetFormat::for_manifest("orc").unwrap_err();
+        assert!(matches!(&refused, CanonicalError::UnknownFormat(name) if name == "orc"));
+        let code = normadb_types::NormaError::from(refused).code();
+        assert_eq!(code, normadb_types::ErrorCode::InvalidRequest);
+    }
 
     #[test]
     fn range_helpers() {

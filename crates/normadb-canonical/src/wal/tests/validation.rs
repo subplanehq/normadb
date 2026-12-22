@@ -12,7 +12,6 @@ use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 
 use crate::error::CanonicalError;
-use crate::format::CanonicalFormat;
 use crate::parquet_backend::ParquetFormat;
 use crate::rows::VectorRow;
 use crate::schema::{vector_item_field, wal_schema};

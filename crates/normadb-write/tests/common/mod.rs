@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
+use normadb_canonical::{batches_to_rows, ChangeRow, ParquetFormat};
 use normadb_pack::DomainPack;
 use normadb_store::{layout, DatabaseStore, Manifest, ObjectStoreClient};
 use normadb_types::{

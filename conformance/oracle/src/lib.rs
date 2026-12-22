@@ -43,9 +43,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use cutoff::passes_cutoff;
 
 use normadb_canonical::{
-    batches_to_rows, decode_wal_parquet, AclSetRow, CanonicalFormat, CanonicalRow, EdgeRow,
-    EdgeStateRow, ErasureRow, MentionRow, MentionStateRow, NodeRow, NodeStateRow, ParquetFormat,
-    PassageRow, TextBlockRow, UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
+    batches_to_rows, decode_wal_parquet, AclSetRow, CanonicalRow, EdgeRow, EdgeStateRow,
+    ErasureRow, MentionRow, MentionStateRow, NodeRow, NodeStateRow, ParquetFormat, PassageRow,
+    TextBlockRow, UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, FileRef, Manifest, SegmentEntry, WalEntry};

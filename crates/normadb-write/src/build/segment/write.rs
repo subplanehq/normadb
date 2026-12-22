@@ -6,8 +6,8 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
 use normadb_canonical::{
-    rows_to_batch, vector_rows_to_batch, CanonicalFormat, CanonicalRow, FileWriteMeta,
-    ParquetFormat, TableKind, FORMAT_PARQUET,
+    rows_to_batch, vector_rows_to_batch, CanonicalRow, FileWriteMeta, ParquetFormat, TableKind,
+    FORMAT_PARQUET,
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::{StreamedFile, StreamedFileWriter, TempLocation};
@@ -287,15 +287,15 @@ pub struct StreamedTable {
 
 /// Writes one canonical file to a temporary file under `location`, one
 /// record batch at a time: `batches` is pulled lazily, so only one batch
-/// (and the backend's open row group) is in memory at once. The file is
+/// (and the writer's open row group) is in memory at once. The file is
 /// hashed with SHA-256 as it is written.
 ///
 /// # Errors
 ///
-/// The first error of `batches`, of [`CanonicalFormat::writer`] or of the
+/// The first error of `batches`, of [`ParquetFormat::writer`] or of the
 /// table writer, and `unavailable` when the temporary file fails.
 pub fn write_canonical_table_streamed<I>(
-    format: &dyn CanonicalFormat,
+    format: &ParquetFormat,
     meta: &FileWriteMeta,
     schema: SchemaRef,
     batches: I,
@@ -306,7 +306,7 @@ where
 {
     let mut sink = StreamedFileWriter::create(location)?;
     let written = {
-        let mut writer = format.writer(meta, schema, Box::new(&mut sink))?;
+        let mut writer = format.writer(meta, schema, &mut sink)?;
         for batch in batches {
             writer.write(&batch?)?;
         }

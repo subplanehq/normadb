@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use normadb_canonical::{
-    batches_to_rows, chunk_text, rows_to_batch, ByteRangeReader, CanonicalFormat, CanonicalRow,
-    FileWriteMeta, ParquetFormat, TableKind, TextBlockRow,
+    batches_to_rows, chunk_text, rows_to_batch, ByteRangeReader, CanonicalRow, FileWriteMeta,
+    ParquetFormat, TableKind, TextBlockRow,
 };
 use normadb_store::*;
 use normadb_types::{DbId, ErrorCode, NormaError, Result, SegmentId, Sha256, VersionId};

@@ -1,6 +1,6 @@
 [package]
 name = "normadb-canonical"
-description = "Canonical Arrow schemas, the table-format interface and the Parquet backend."
+description = "Canonical Arrow schemas and the Parquet files that hold them."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -11,9 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use normadb_canonical::{
-    batches_to_rows, rows_to_batch, CanonicalFormat, ChangeRow, FileWriteMeta, ParquetFormat,
-};
+use normadb_canonical::{batches_to_rows, rows_to_batch, ChangeRow, FileWriteMeta, ParquetFormat};
 use normadb_store::{layout, DatabaseStore, Manifest};
 use normadb_types::{EdgeId, MentionId, NodeId, Result, TargetType, Tx, VersionId};
 use normadb_write::build::{erasure_node as erasure_node_id, SnapshotView};

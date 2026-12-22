@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
-use normadb_canonical::{
-    rows_to_batch, CanonicalRow, NodeRow, ParquetFormat, ScanPredicate, FORMAT_PARQUET,
-};
+use normadb_canonical::{rows_to_batch, CanonicalRow, NodeRow, ParquetFormat, ScanPredicate};
 use normadb_pack::DomainPack;
 use normadb_sidecar::LazyGraphSidecar;
 use normadb_store::{DatabaseStore, FileRef, BLOCK_SIZE};
@@ -48,7 +46,7 @@ fn node_rows(count: u32) -> Vec<NodeRow> {
 }
 
 fn nodes_file(rows: &[NodeRow], rows_per_group: usize) -> Bytes {
-    use normadb_canonical::{CanonicalFormat, FileWriteMeta, TableKind};
+    use normadb_canonical::{FileWriteMeta, TableKind};
     let meta = FileWriteMeta::segment(
         TableKind::Nodes,
         SegmentId::new(1).unwrap(),
@@ -83,7 +81,7 @@ fn id_cases() -> Vec<Vec<NodeId>> {
 
 #[tokio::test]
 async fn node_reads_prune_row_groups_and_match_a_full_scan() {
-    use normadb_canonical::{CanonicalFormat, CountingReader};
+    use normadb_canonical::CountingReader;
 
     let rows = node_rows(1000);
     let file = nodes_file(&rows, 100);
@@ -92,9 +90,7 @@ async fn node_reads_prune_row_groups_and_match_a_full_scan() {
     let footer = OnceCell::new();
     for ids in id_cases() {
         let wanted: BTreeSet<NodeId> = ids.iter().copied().collect();
-        let got = read_node_rows(FORMAT_PARQUET, &reader, &footer, &wanted)
-            .await
-            .unwrap();
+        let got = read_node_rows(&reader, &footer, &wanted).await.unwrap();
         assert_eq!(got, full_scan(&rows, &ids), "{ids:?}");
     }
 
@@ -107,7 +103,7 @@ async fn node_reads_prune_row_groups_and_match_a_full_scan() {
     );
 
     reader.reset();
-    let got = read_node_rows(FORMAT_PARQUET, &reader, &footer, &BTreeSet::from([n(1500)]))
+    let got = read_node_rows(&reader, &footer, &BTreeSet::from([n(1500)]))
         .await
         .unwrap();
     assert_eq!(got.len(), 1);
@@ -123,7 +119,7 @@ async fn node_reads_prune_row_groups_and_match_a_full_scan() {
     assert!(pruned < reader.bytes_read());
 
     reader.reset();
-    let got = read_node_rows(FORMAT_PARQUET, &reader, &footer, &BTreeSet::from([n(1501)]))
+    let got = read_node_rows(&reader, &footer, &BTreeSet::from([n(1501)]))
         .await
         .unwrap();
     assert!(got.is_empty());
@@ -145,9 +141,7 @@ async fn node_reads_through_the_verified_cache_match_a_full_scan() {
     let footer = OnceCell::new();
     for ids in id_cases() {
         let wanted: BTreeSet<NodeId> = ids.iter().copied().collect();
-        let got = read_node_rows(FORMAT_PARQUET, &reader, &footer, &wanted)
-            .await
-            .unwrap();
+        let got = read_node_rows(&reader, &footer, &wanted).await.unwrap();
         assert_eq!(got, full_scan(&rows, &ids), "{ids:?}");
     }
     assert!(footer.initialized());

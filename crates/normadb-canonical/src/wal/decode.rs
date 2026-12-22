@@ -9,7 +9,6 @@ use bytes::Bytes;
 use normadb_types::{DbId, SegmentId, Tx};
 
 use crate::error::Result;
-use crate::format::CanonicalFormat;
 use crate::parquet_backend::ParquetFormat;
 use crate::rows::{TextBlockRow, VectorRow};
 use crate::schema::{check_schema, SCHEMA_VERSION, SCHEMA_VERSION_KEY, SCHEMA_VERSION_V2};

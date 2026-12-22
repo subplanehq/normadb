@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use normadb_canonical::{batches_to_rows, CanonicalFormat, ParquetFormat};
+use normadb_canonical::{batches_to_rows, ParquetFormat};
 use normadb_maint::{execute_wal_flush, gc_plan, gc_sweep, select_wal_flush_plan, WalFlushTrigger};
 use normadb_pack::DomainPack;
 use normadb_store::{

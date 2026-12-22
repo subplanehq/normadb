@@ -56,7 +56,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common::*;
 use futures::stream::{self, BoxStream, StreamExt};
-use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
+use normadb_canonical::{batches_to_rows, ChangeRow, ParquetFormat};
 use normadb_maint::{
     check_exact_replay, compact_all, compute_liveness, execute_compaction, execute_wal_flush,
     gc_plan, gc_sweep, plan_wal_flush, select_wal_flush_plan, verify, GcPlanReport, GcSweepReport,

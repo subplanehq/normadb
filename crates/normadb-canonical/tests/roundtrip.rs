@@ -246,11 +246,7 @@ fn streaming_writer_preserves_row_order_across_batches() {
     let mut buf = Vec::new();
     {
         let mut w = fmt
-            .writer(
-                &meta(TableKind::Passages),
-                PassageRow::schema(),
-                Box::new(&mut buf),
-            )
+            .writer(&meta(TableKind::Passages), PassageRow::schema(), &mut buf)
             .unwrap();
         for chunk in rows.chunks(4) {
             w.write(&rows_to_batch(chunk).unwrap()).unwrap();

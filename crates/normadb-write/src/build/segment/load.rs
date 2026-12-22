@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use arrow::array::RecordBatch;
 use normadb_canonical::{
     batch_to_vector_rows, batches_to_rows, reassemble_text, AclSetRow, CanonicalRow, EdgeRow,
-    EdgeStateRow, ErasureRow, FormatRegistry, MentionRow, MentionStateRow, NodeRow, NodeStateRow,
+    EdgeStateRow, ErasureRow, MentionRow, MentionStateRow, NodeRow, NodeStateRow, ParquetFormat,
     PassageRow, ReviewRow, TableKind, TextBlockRow, UriAliasRow, VersionRow, VersionStateRow,
     WithdrawalRow,
 };
@@ -70,7 +70,6 @@ pub async fn load_segment_data(
     entry: &SegmentEntry,
     scope: LoadScope,
 ) -> Result<SegmentData> {
-    let formats = FormatRegistry::default();
     let segment = entry.id;
     let mut reads = Vec::with_capacity(entry.canonical.len());
     for f in &entry.canonical {
@@ -80,7 +79,7 @@ pub async fn load_segment_data(
         }
         let store = store.clone();
         let file = file_ref(f);
-        let format = formats.get(&f.format);
+        let format = ParquetFormat::for_manifest(&f.format);
         reads.push(async move {
             let table = parsed?;
             if table == TableKind::Changes {
@@ -196,7 +195,7 @@ pub async fn load_passage_keys(
     let (Some(lo), Some(hi)) = (versions.first(), versions.last()) else {
         return Ok(out);
     };
-    let format = FormatRegistry::default().get(&file.format)?;
+    let format = ParquetFormat::for_manifest(&file.format)?;
     let predicate = normadb_canonical::ScanPredicate::new().range(
         "version_id",
         Some(lo.get()),
@@ -263,7 +262,7 @@ async fn take_canonical_rows<R: CanonicalRow>(
     file: &CanonicalFileRef,
     positions: &[u64],
 ) -> Result<Vec<R>> {
-    let format = FormatRegistry::default().get(&file.format)?;
+    let format = ParquetFormat::for_manifest(&file.format)?;
     let current_thread = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
     let batches = if current_thread {

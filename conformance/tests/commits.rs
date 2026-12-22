@@ -28,9 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use normadb_canonical::{
-    batches_to_rows, CanonicalFormat, ChangeRow, NodeRow, NodeStateRow, ParquetFormat,
-};
+use normadb_canonical::{batches_to_rows, ChangeRow, NodeRow, NodeStateRow, ParquetFormat};
 use normadb_conformance::golden::{
     empty_db_with_pack, golden_vector, reader, reviewer, writer, GoldenBatch, GoldenDb, GoldenKind,
     CLINICAL_PACK, LEGAL_PACK, PRODUCER,

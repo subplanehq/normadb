@@ -8,7 +8,7 @@ use arrow::datatypes::Int8Type;
 use normadb_types::{DbId, SegmentId, Tx};
 
 use crate::error::Result;
-use crate::format::{CanonicalFormat, FileWriteMeta};
+use crate::format::FileWriteMeta;
 use crate::parquet_backend::ParquetFormat;
 use crate::rows::VectorRow;
 use crate::schema::{vector_item_field, wal_schema};

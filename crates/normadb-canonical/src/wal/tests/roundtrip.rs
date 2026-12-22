@@ -2,7 +2,6 @@ use arrow::array::{Array, Float32Array, ListArray, RecordBatch, UInt32Array, UIn
 use bytes::Bytes;
 
 use crate::error::CanonicalError;
-use crate::format::CanonicalFormat;
 use crate::parquet_backend::ParquetFormat;
 use crate::schema::check_schema;
 use crate::table::TableKind;

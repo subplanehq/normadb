@@ -10,7 +10,7 @@ use normadb_types::{
 };
 
 use crate::error::CanonicalError;
-use crate::format::{CanonicalFormat, FileWriteMeta};
+use crate::format::FileWriteMeta;
 use crate::parquet_backend::ParquetFormat;
 use crate::rows::{
     AclSetRow, Attrs, EdgeRow, EdgeStateRow, ErasureRow, MentionRow, MentionStateRow, NodeRow,

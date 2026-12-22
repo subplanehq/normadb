@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use normadb_canonical::{batches_to_rows, CanonicalFormat, ChangeRow, ParquetFormat};
+use normadb_canonical::{batches_to_rows, ChangeRow, ParquetFormat};
 use normadb_store::{is_missing_object, layout, DatabaseStore};
 use normadb_types::{ErrorCode, NormaError, Result, TimestampUs, Tx};
 use normadb_write::build::DatabaseSnapshot;

@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use common::*;
-use normadb_canonical::CanonicalFormat;
 use normadb_store::{layout, DatabaseStore, FileRef, Manifest};
 use normadb_types::{CommitKind, ErrorCode, SegmentId, TargetType};
 use normadb_write::build::segment::load_wal_data;
