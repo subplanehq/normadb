@@ -23,12 +23,10 @@ impl CanonicalOracle {
             .filter(|w| w.purge)
             .map(|w| w.batch_id.as_str())
             .collect();
-        let erased =
-            |o: &Self, ty: &str, id: u64| o.erasures.get(ty).is_some_and(|m| m.contains_key(&id));
         let versions: Vec<(VersionId, bool)> = self
             .versions
             .keys()
-            .map(|&v| (v, erased(self, "version", v.get())))
+            .map(|&v| (v, self.erased("version", v.get())))
             .filter(|&(v, e)| {
                 e || self
                     .version_created_batch(v)
@@ -38,7 +36,7 @@ impl CanonicalOracle {
         let edges: Vec<(EdgeId, bool)> = self
             .edges
             .keys()
-            .map(|&e| (e, erased(self, "edge", e.get())))
+            .map(|&e| (e, self.erased("edge", e.get())))
             .filter(|&(e, x)| {
                 x || self
                     .edge_created_batch(e)
