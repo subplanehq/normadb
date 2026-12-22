@@ -24,7 +24,8 @@ pub const STATUS_FILE: &str = "status.json";
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchState {
-    /// Accepting uploads.
+    /// Accepting uploads, unless `error` says why its last commit failed:
+    /// then it waits to be committed again or discarded.
     Open,
     /// Waiting for the committer.
     Queued,
@@ -34,7 +35,7 @@ pub enum BatchState {
     Committing,
     /// Committed.
     Committed,
-    /// Rejected; `error` says why.
+    /// Rejected for good; `error` says why.
     Rejected,
 }
 
@@ -68,7 +69,7 @@ impl BatchState {
     }
 }
 
-/// The error recorded on a rejected batch (spec 08 §8 body).
+/// The error of a batch's last commit (spec 08 §8 body).
 pub type BatchError = normadb_types::error::ErrorBody;
 
 /// The status of a batch (spec 08 §6.1).
@@ -89,7 +90,8 @@ pub struct BatchStatus {
     /// State rows produced by triggers.
     #[serde(default)]
     pub triggered: u64,
-    /// Every violation, when rejected.
+    /// Every violation, when rejected; why the last commit failed, when
+    /// open.
     pub error: Option<BatchError>,
     /// Whether a build is staged for overlay queries (spec 08 §7).
     #[serde(default)]
@@ -115,12 +117,46 @@ impl BatchStatus {
             base_tx: None,
         }
     }
+
+    /// Records a commit that failed with `e`: a failure that is not the
+    /// batch's own (the store was unavailable, this process lost the
+    /// committer role) leaves it open to be committed again, any other
+    /// rejects it.
+    fn fail(&mut self, e: NormaError) {
+        let server_side = e.code().is_retryable() || e.code() == ErrorCode::NotCommitter;
+        self.state = if server_side {
+            BatchState::Open
+        } else {
+            BatchState::Rejected
+        };
+        self.error = Some(e.into_envelope().error);
+    }
+
+    /// Refuses an upload unless the batch is open and no commit of it
+    /// failed: that commit may have landed, and committing the batch again
+    /// then returns it without the rows uploaded since.
+    ///
+    /// # Errors
+    ///
+    /// `conflict` when the batch takes no more rows.
+    pub fn check_accepts_rows(&self) -> ApiResult<()> {
+        let id = &self.batch_id;
+        let why = match (self.state, &self.error) {
+            (BatchState::Open, None) => return Ok(()),
+            (BatchState::Open, Some(_)) => {
+                format!("a commit of batch {id} failed; commit it again or discard it")
+            }
+            _ => format!("batch {id} is not open"),
+        };
+        Err(ApiError::new(ErrorCode::Conflict, why))
+    }
 }
 
 /// Writes a status record to `status.json`, then to memory, so a status
 /// read from memory is durable unless its write failed. Memory takes the
 /// record either way, since it is what happened in this process, but keeps
-/// no final status the store holds: it carries every assigned ID.
+/// no final status the store holds: it carries every assigned ID. A batch
+/// not in flight leaves the running ones at the moment its status shows.
 ///
 /// # Errors
 ///
@@ -135,6 +171,9 @@ pub async fn save_status(db: &DbHandle, status: &BatchStatus) -> ApiResult<()> {
         .put_overwrite(&layout::staging_path(&id, STATUS_FILE)?, Bytes::from(bytes))
         .await;
     let mut known = db.batches.lock();
+    if !status.state.in_flight() {
+        db.running.lock().remove(&status.batch_id);
+    }
     if written.is_ok() && status.state.is_final() {
         known.remove(&status.batch_id);
     } else {
@@ -186,11 +225,6 @@ pub fn parse_batch_id(s: &str) -> ApiResult<BatchId> {
     BatchId::parse(s).map_err(|_| ApiError::not_found(format!("unknown batch {s:?}")))
 }
 
-/// The envelope body of a rejection, moved out of `e` without cloning.
-fn error_body(e: NormaError) -> BatchError {
-    e.into_envelope().error
-}
-
 /// The conflict error of a batch that is not in the state an operation
 /// needs. The message is lowercased as a whole, as it always was.
 #[cold]
@@ -207,7 +241,9 @@ fn state_conflict(id: &BatchId, state: BatchState, what: &str) -> ApiError {
 }
 
 /// Starts committing `id` in the background unless it is committed, in
-/// flight or rejected; returns the status after the transition.
+/// flight or rejected; returns the status after the transition. A batch
+/// whose earlier commit landed is not written again: the committer returns
+/// that commit.
 ///
 /// # Errors
 ///
@@ -218,8 +254,8 @@ pub async fn start_commit(
     identity: &Identity,
 ) -> ApiResult<BatchStatus> {
     let _guard = db.staging_lock.lock().await;
-    let status = load_status(db, id).await?;
     let running = db.running.lock().contains(id.as_str());
+    let status = load_status(db, id).await?;
     let resume = status.state.in_flight() && !running;
     if status.state != BatchState::Open && !resume {
         return Ok(status);
@@ -262,15 +298,13 @@ pub async fn start_commit(
                 tracing::info!(db = %db2.name, batch = %id2, tx = %o.tx, "batch committed");
             }
             Err(e) => {
-                tracing::info!(db = %db2.name, batch = %id2, error = %e, "batch rejected");
-                st.state = BatchState::Rejected;
-                st.error = Some(error_body(e));
+                tracing::info!(db = %db2.name, batch = %id2, error = %e, "batch commit failed");
+                st.fail(e);
             }
         }
         if let Err(e) = save_status(&db2, &st).await {
             tracing::warn!(db = %db2.name, batch = %id2, error = %e, "cannot save batch status");
         }
-        db2.running.lock().remove(id2.as_str());
     });
     Ok(queued)
 }
