@@ -97,6 +97,10 @@ over an interval).
   again on an item that is already rejected is neither, and needs no
   `review`. Verifying an item, changing its tier and recording any review
   need `review` on every path as well, batches included.
+  `/reviews` with `apply` decides every target (version, edge or mention) on
+  the state its commit lands on: `verified` when its review rules are then
+  satisfied, else `rejected` when the request rejects it. A mention keeps the
+  node it resolves to.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist. An edge is listed only when the caller can read both its

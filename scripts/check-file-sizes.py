@@ -40,7 +40,6 @@ LEGACY_MAX_LINES: dict[str, int] = {
     "crates/normadb-write/src/build/compact/codec.rs": 1188,
     "crates/normadb-write/src/build/staging/types.rs": 807,
     "crates/normadb-write/src/commit/context.rs": 854,
-    "crates/normadb-write/src/commit/ops.rs": 1117,
     "crates/normadb-write/src/commit/validate/database.rs": 877,
     "sdk/typescript/src/types.ts": 1550,
 }

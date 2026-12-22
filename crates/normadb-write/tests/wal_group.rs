@@ -14,16 +14,16 @@ use std::sync::Arc;
 use bytes::Bytes;
 use common::*;
 use normadb_store::{layout, DatabaseStore, FileRef, Manifest};
-use normadb_types::{CommitKind, ErrorCode, SegmentId, TargetType};
+use normadb_types::{CommitKind, ErrorCode, Identity, Lifecycle, SegmentId, TargetType, VersionId};
 use normadb_write::build::segment::load_wal_data;
 use normadb_write::build::{
     build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
     DatabaseSnapshot, Layered, LoadScope, ReservationRequest, SegmentData, SidecarBuildContext,
-    SupersessionPolicy,
+    SnapshotView, SupersessionPolicy,
 };
 use normadb_write::commit::{
     derive_changes_from_wal, stored_wal_changes, Committer, GroupCommitter, GroupConfig, GroupOp,
-    GROUP_CONFLICT_RULE,
+    ReviewMode, GROUP_CONFLICT_RULE,
 };
 use serde_json::json;
 
@@ -637,17 +637,17 @@ async fn reviews_and_erasures_go_through_the_log_once_it_holds_entries() {
     let d = db(KT).await;
     let o = d.c.commit_wal_batch(op(&section(1))).await.unwrap();
     let vid = *o.assigned.versions.get("v").unwrap();
-    let r = d
-        .reviews(
-            &bob(),
-            &[(TargetType::Version, vid.get(), "approve", None)],
-            false,
-        )
-        .await
-        .unwrap();
+    let before = d.head().await.tx;
+    d.reviews(
+        &bob(),
+        &[(TargetType::Version, vid.get(), "approve", None)],
+        false,
+    )
+    .await
+    .unwrap();
     let head = d.head().await;
-    assert_eq!(head.tx, r.tx);
-    assert!(head.wal.iter().any(|w| w.tx == r.tx), "a WAL commit");
+    assert!(head.tx > before);
+    assert_eq!(head.wal.last().unwrap().tx, head.tx, "a WAL commit");
     let e =
         d.c.commit_wal_batch(op(&B::new().erase("version", vid.get(), false)))
             .await
@@ -784,4 +784,58 @@ async fn sixteen_operations_with_four_failures_report_every_rule() {
         }
     }
     assert_eq!(d.head().await.tx, head.tx, "nothing new commits");
+}
+
+fn review_op(who: Identity, v: u64, verdict: &str, mode: ReviewMode) -> GroupOp {
+    let b = B::new().review(
+        json!({"target": {"type": "version", "id": v}, "verdict": verdict,
+                                   "tier": "reviewed"}),
+    );
+    GroupOp::new(b.0, who).with_reviews(mode)
+}
+
+#[tokio::test]
+async fn reviews_of_one_group_count_each_other() {
+    let d = db(KT).await;
+    let o = d.c.commit_wal_batch(op(&section(1))).await.unwrap();
+    let v = o.assigned.versions["v"].get();
+    let ops = [bob(), carol()].map(|who| review_op(who, v, "approve", ReviewMode::Apply));
+    let outs = d.c.commit_wal_group(&ops).await;
+    let targets: Vec<_> = outs
+        .into_iter()
+        .map(|o| o.unwrap().reviews.unwrap().targets.remove(0))
+        .collect();
+    assert!(!targets[0].verified && targets[0].remaining_approvals == 1);
+    assert!(targets[1].verified && targets[1].remaining_approvals == 0);
+    let snap = d.c.snapshot().await.unwrap();
+    let s = snap.version_state(VersionId::new(v).unwrap()).unwrap();
+    assert_eq!(
+        (s.lifecycle, s.tier.as_str()),
+        (Lifecycle::Verified, "reviewed")
+    );
+    assert_eq!(d.head().await.summary.state_changes, 1);
+}
+
+#[tokio::test]
+async fn a_review_waits_for_the_next_group_when_a_sibling_changes_its_target() {
+    let d = db(KT).await;
+    let o = d.c.commit_wal_batch(op(&section(1))).await.unwrap();
+    let v = o.assigned.versions["v"].get();
+    let patch = op(&B::new().change("version", v, json!({"valid_to": "2030-01-01"})));
+    let reject = review_op(bob(), v, "reject", ReviewMode::Record);
+    let mut outs = d.c.commit_wal_group(&[patch, reject.clone()]).await;
+    let e = outs.pop().unwrap().unwrap_err();
+    outs.pop().unwrap().unwrap();
+    assert_eq!(
+        e.details()[0].rule.as_deref(),
+        Some(GROUP_CONFLICT_RULE),
+        "{e:?}"
+    );
+    d.c.commit_wal_batch(reject).await.unwrap();
+    let approve = review_op(carol(), v, "approve", ReviewMode::Record);
+    let o = d.c.commit_wal_batch(approve).await.unwrap();
+    assert!(
+        o.reviews.unwrap().targets[0].blocked_by_reject,
+        "the reject came after the state change"
+    );
 }

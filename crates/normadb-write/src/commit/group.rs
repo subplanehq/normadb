@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commit::committer::Committer;
+use crate::commit::reviews::{ReviewMode, ReviewsOutcome};
 
 /// Capacity of the ingress channel.
 pub const GROUP_QUEUE_CAP: usize = 1024;
@@ -68,12 +69,19 @@ pub struct GroupOp {
     /// Commit only while no commit after this one changed data
     /// (`expected_head_tx`).
     pub expected_head_tx: Option<Tx>,
+    /// State `tx` preconditions: the `tx` of the state row each item must
+    /// still have, checked like the state hashes.
+    pub expect_txs: Vec<(TargetType, u64, u64)>,
     /// State-hash preconditions, checked against the state the operation
     /// commits on.
     pub expect_state_hashes: Vec<StateHash>,
     /// The request digest recorded with the batch and compared when the
     /// batch is replayed (see [`request_digest`](crate::commit::request_digest)).
     pub request_digest: Option<Sha256>,
+    /// Set for a review request (`POST /reviews`): the batch holds only its
+    /// reviews, and the commit adds the lifecycle changes they earn on the
+    /// state it lands on and answers what became of every target.
+    pub reviews: Option<ReviewMode>,
 }
 
 impl GroupOp {
@@ -84,9 +92,18 @@ impl GroupOp {
             batch,
             identity,
             expected_head_tx: None,
+            expect_txs: Vec::new(),
             expect_state_hashes: Vec::new(),
             request_digest: None,
+            reviews: None,
         }
+    }
+
+    /// Makes the operation a review request.
+    #[must_use]
+    pub fn with_reviews(mut self, mode: ReviewMode) -> Self {
+        self.reviews = Some(mode);
+        self
     }
 
     /// Records `digest` as the request digest of the batch: a replay of
@@ -102,6 +119,13 @@ impl GroupOp {
     #[must_use]
     pub fn with_expected_head_tx(mut self, tx: Tx) -> Self {
         self.expected_head_tx = Some(tx);
+        self
+    }
+
+    /// Adds an `expect_tx` precondition.
+    #[must_use]
+    pub fn with_expect_tx(mut self, target_type: TargetType, target_id: u64, tx: u64) -> Self {
+        self.expect_txs.push((target_type, target_id, tx));
         self
     }
 
@@ -178,6 +202,8 @@ pub struct GroupCommitOutcome {
     /// The WAL entry holding the batch's rows, when it was committed
     /// through the write-ahead log.
     pub wal_id: Option<SegmentId>,
+    /// What a review request did; on a replay, its targets as they are now.
+    pub reviews: Option<ReviewsOutcome>,
 }
 
 /// Flushes the write-ahead log when commits meet back-pressure (installed

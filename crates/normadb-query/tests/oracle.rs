@@ -17,7 +17,7 @@ use normadb_store::Manifest;
 use normadb_types::{Day, Lifecycle, Permission, TargetType, VersionId};
 use normadb_write::build::snapshot::parse_target_type;
 use normadb_write::build::{removal_reaches, DatabaseSnapshot, Removed};
-use normadb_write::commit::{ReviewSubmission, ReviewsRequest};
+use normadb_write::commit::{GroupOp, ReviewMode};
 use serde_json::json;
 
 const TIERS: [&str; 2] = ["machine", "reviewed"];
@@ -81,21 +81,11 @@ async fn dataset(db: &Db) -> Vec<VersionId> {
     for v in [ids[2], ids[5]] {
         for who in ["bob", "carol"] {
             let id = ident(who, &[], &[Permission::Read, Permission::Review]);
-            db.c.submit_reviews(
-                ReviewsRequest {
-                    reviews: vec![ReviewSubmission {
-                        target_type: TargetType::Version,
-                        target_id: v.get(),
-                        verdict: "approve".into(),
-                        tier: Some("reviewed".into()),
-                        note: None,
-                    }],
-                    apply: true,
-                },
-                &id,
-            )
-            .await
-            .unwrap();
+            let mut approve = B::new().approve_id("version", v.get()).0;
+            approve.reviews[0].tier = Some("reviewed".into());
+            db.c.commit_wal_batch(GroupOp::new(approve, id).with_reviews(ReviewMode::Apply))
+                .await
+                .unwrap();
         }
     }
     db.ok(&B::new().erase("version", ids[9].get(), false)).await;

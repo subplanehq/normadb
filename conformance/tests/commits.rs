@@ -39,15 +39,15 @@ use normadb_conformance::vectors::check_vector_file;
 use normadb_query::{LookupRequest, LookupVersion, QueryRequest, QueryResponse};
 use normadb_store::layout;
 use normadb_types::{
-    Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, Permission, Result, SegmentId, TargetType,
-    Tx, VersionId, FLAG_REVERIFY_NEEDED,
+    BatchId, Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, Permission, Result, SegmentId,
+    TargetType, Tx, VersionId, FLAG_REVERIFY_NEEDED,
 };
 use normadb_write::build::{
     build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
-    CommitRequest, DatabaseSnapshot, InputVector, LoadScope, SegmentBuilder, SegmentData,
-    SidecarBuildContext, SnapshotView, REJECT_NEEDS_REVIEW_RULE,
+    BatchMetadata, CommitRequest, DatabaseSnapshot, InputVector, LoadScope, SegmentBuilder,
+    SegmentData, SidecarBuildContext, SnapshotView, StagedBatch, REJECT_NEEDS_REVIEW_RULE,
 };
-use normadb_write::commit::{estimate_ids, Committer, ReviewSubmission, ReviewsRequest};
+use normadb_write::commit::{estimate_ids, Committer, GroupOp, ReviewMode};
 use serde_json::{json, Value};
 
 const SCENARIO_PACK: &str = include_str!("../vectors/scenario.pack.toml");
@@ -1071,51 +1071,38 @@ async fn reviews(rec: &mut Rec) {
         let id = db.id("s").unwrap();
         (db, id)
     }
+    async fn try_review(
+        db: &GoldenDb,
+        who: &Identity,
+        v: u64,
+        verdict: &str,
+    ) -> Result<normadb_write::commit::ReviewTargetOutcome> {
+        let mut batch = StagedBatch::new(BatchMetadata::new(BatchId::generate(), PRODUCER));
+        let review = json!({"target": {"type": "version", "id": v}, "verdict": verdict,
+                            "tier": "reviewed"});
+        batch.reviews.push(serde_json::from_value(review).unwrap());
+        let mode = if verdict == "reject" {
+            ReviewMode::Record
+        } else {
+            ReviewMode::Apply
+        };
+        let op = GroupOp::new(batch, who.clone()).with_reviews(mode);
+        let o = db.committer.commit_wal_batch(op).await?;
+        Ok(o.reviews.unwrap().targets.remove(0))
+    }
     async fn review(
         db: &GoldenDb,
         who: &Identity,
         v: u64,
         verdict: &str,
     ) -> normadb_write::commit::ReviewTargetOutcome {
-        let r = db
-            .committer
-            .submit_reviews(
-                ReviewsRequest {
-                    reviews: vec![ReviewSubmission {
-                        target_type: TargetType::Version,
-                        target_id: v,
-                        verdict: verdict.into(),
-                        tier: Some("reviewed".into()),
-                        note: None,
-                    }],
-                    apply: true,
-                },
-                who,
-            )
-            .await
-            .unwrap();
-        r.targets[0].clone()
+        try_review(db, who, v, verdict).await.unwrap()
     }
     let human = |n: &str| ident(n, "human", &[Permission::Read, Permission::Review]);
 
     let (db, v) = setup().await;
     let a = review(&db, &human("bob"), v, "approve").await;
-    let again = db
-        .committer
-        .submit_reviews(
-            ReviewsRequest {
-                reviews: vec![ReviewSubmission {
-                    target_type: TargetType::Version,
-                    target_id: v,
-                    verdict: "approve".into(),
-                    tier: Some("reviewed".into()),
-                    note: None,
-                }],
-                apply: true,
-            },
-            &human("bob"),
-        )
-        .await;
+    let again = try_review(&db, &human("bob"), v, "approve").await;
     rec.rejected(
         "review.duplicate_review",
         again,

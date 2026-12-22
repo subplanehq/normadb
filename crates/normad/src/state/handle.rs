@@ -316,8 +316,8 @@ impl DbHandle {
         }
     }
 
-    /// Records that this process committed write-ahead log entries outside
-    /// the group committer (reviews, erasures).
+    /// Records that this process committed write-ahead log entries that
+    /// [`DbHandle::record_wal_commit`] does not see (a sync).
     pub fn note_wal_written(&self) {
         self.wal_dirty.store(true, Ordering::Relaxed);
     }
