@@ -215,7 +215,11 @@ print(batch.result.tx, batch.result.version(v).id)
 `upload_table(name, pyarrow_table)` uploads Parquet, `build()` builds without
 committing (read it with `db.with_overlay(batch)`) and `commit()` commits and
 polls. A rejection raises the typed error with every violation in `details`.
-Leaving the `with` block normally commits; an exception discards the batch.
+A commit that failed for a reason that is not the batch's own raises its typed
+error (`UnavailableError`, `NotCommitterError`) and keeps the uploaded rows:
+`commit()` tries again, never writing them twice, but no row can be added.
+Leaving the `with` block normally commits; an exception discards the batch,
+except one whose commit failed that way: `discard()` it or commit it again.
 `import_=True` opens an import batch (admin).
 
 ## Pins

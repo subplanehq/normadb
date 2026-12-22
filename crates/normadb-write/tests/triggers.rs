@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use normadb_types::{EdgeId, ErrorCode, TargetType, VersionId, FLAG_REVERIFY_NEEDED};
+use normadb_types::{EdgeId, ErrorCode, VersionId, FLAG_REVERIFY_NEEDED};
 use normadb_write::build::{load_segment_data, LoadScope};
 use serde_json::{json, Value};
 
@@ -22,6 +22,24 @@ fn eid(o: &normadb_write::commit::CommitOutcome, r: &str) -> EdgeId {
 
 fn vid(o: &normadb_write::commit::CommitOutcome, r: &str) -> VersionId {
     o.assigned.versions[r]
+}
+
+/// Verifies an item with the staged approvals of two reviewers, as
+/// segments; the first one changes no state.
+#[expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+async fn verify_staged(db: &Db, ty: &str, id: u64) -> normadb_write::commit::CommitOutcome {
+    let approve = B::new().approve_id(ty, id);
+    let first = db.c.stage_build_and_commit(&approve.0, &bob()).await;
+    assert_eq!(first.unwrap().triggered, 0);
+    let verify = B::new()
+        .approve_id(ty, id)
+        .change(ty, id, json!({"lifecycle": "verified"}));
+    db.c.stage_build_and_commit(&verify.0, &carol())
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -64,22 +82,7 @@ async fn legal_verifying_an_amendment_flags_prior_interpretations() {
     let o = db.ok(&b).await;
     let amends = eid(&o, "a").get();
 
-    let r1 = db
-        .reviews(&bob(), &[(TargetType::Edge, amends, "approve", None)], true)
-        .await
-        .unwrap();
-    assert!(!r1.targets[0].verified);
-    assert_eq!(r1.targets[0].remaining_approvals, 1);
-    assert_eq!(r1.triggered, 0);
-    let r2 = db
-        .reviews(
-            &carol(),
-            &[(TargetType::Edge, amends, "approve", None)],
-            true,
-        )
-        .await
-        .unwrap();
-    assert!(r2.targets[0].verified, "{r2:?}");
+    let r2 = verify_staged(&db, "edge", amends).await;
     assert_eq!(r2.triggered, 2);
 
     let snap = db.snap().await;
@@ -155,14 +158,7 @@ async fn clinical_closing_a_label_section_flags_supported_claims() {
         .approve("edge", "about");
     let o = db.ok(&b).await;
     let c = vid(&o, "C").get();
-    db.reviews(&bob(), &[(TargetType::Version, c, "approve", None)], true)
-        .await
-        .unwrap();
-    let r = db
-        .reviews(&carol(), &[(TargetType::Version, c, "approve", None)], true)
-        .await
-        .unwrap();
-    assert!(r.targets[0].verified, "{r:?}");
+    verify_staged(&db, "version", c).await;
 
     let l = vid(&o, "L").get();
     let closed = db

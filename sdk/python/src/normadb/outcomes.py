@@ -104,8 +104,15 @@ class BatchStatus:
         return self.state == "committed"
 
     @property
+    def commit_failed(self) -> bool:
+        """Whether the last commit failed for a reason that is not the
+        batch's own (``error`` says which): ``commit()`` tries again."""
+        return self.state == "open" and self.error is not None
+
+    @property
     def done(self) -> bool:
-        return self.state in self.TERMINAL
+        """Whether a commit has ended: committed, rejected or failed."""
+        return self.state in self.TERMINAL or self.commit_failed
 
     def node(self, uri: str) -> int:
         """The node ID assigned to ``uri``; ``KeyError`` when absent."""

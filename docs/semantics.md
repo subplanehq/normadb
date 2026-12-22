@@ -97,6 +97,10 @@ over an interval).
   again on an item that is already rejected is neither, and needs no
   `review`. Verifying an item, changing its tier and recording any review
   need `review` on every path as well, batches included.
+  `/reviews` with `apply` decides every target (version, edge or mention) on
+  the state its commit lands on: `verified` when its review rules are then
+  satisfied, else `rejected` when the request rejects it. A mention keeps the
+  node it resolves to.
 - **ACLs:** Every read, closure hop, excerpt, and scan filters by the caller's
   labels against each row's ACL set. By default, responses do not leak whether
   hidden rows exist. An edge is listed only when the caller can read both its
@@ -337,6 +341,18 @@ responses.
 - **Unknown outcome.** Any other 503 (a request timeout, a store error,
   `missing_object`) may arrive after the write committed. Clients retry it
   only for reads and for writes that carry an `Idempotency-Key`.
+- **Batch commits.** `POST /batches/{id}/commit` answers before the commit
+  runs, so its result is the batch's status. `rejected` is final: the
+  rows broke a rule or conflict with the head. A failure that is not the
+  batch's own leaves the batch `open` with `error` set: `unavailable`, a
+  lost committer role (`not_committer`: the next commit takes the role
+  over), or a head that moved during every attempt (`conflict` with rule
+  `stale_base`, `touch_set` or `pack_changed`). Its outcome is unknown,
+  like any other 503. Committing the batch again is safe: a batch ID
+  commits once, so if the failed commit landed, its `tx` and assigned IDs
+  are returned. Such a batch takes no more rows (`conflict`), because a
+  commit that landed does not hold them; it can still be built or
+  discarded, and discarding it does not undo a commit that landed.
 - **Head pins.** `expected_head_tx: N` holds while every commit after `N`
   is data-neutral: an `epoch` commit a committer adds when it takes over, a
   `reserve` commit that raises the ID marks, or a `compaction` (WAL flushes

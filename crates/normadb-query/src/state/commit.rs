@@ -71,10 +71,11 @@ impl LoadedCommit {
     /// layout epoch)` is unchanged (its files are pinned again under the
     /// new manifest's hash, so releasing the old manifest never drops
     /// them). The pack changes only while the write-ahead log is empty, so a
-    /// log entry with the same key was built under the same pack. Only new or newly patched segments are read and decoded; a segment
-    /// whose only change is its patch keeps its sidecars and reads the new
-    /// patch alone. Canonical rows are cached in `row_cache`, which the
-    /// commits of one engine share.
+    /// log entry with the same key was built under the same pack. Only new
+    /// or newly patched segments are read and decoded; a segment whose only
+    /// change is its patch keeps its sidecars and reads the new patch alone.
+    /// Canonical rows are cached in `row_cache`, which the commits of one
+    /// engine share.
     ///
     /// # Errors
     ///

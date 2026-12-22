@@ -174,6 +174,52 @@ async fn rejected_batch_is_an_error_with_details() {
     );
 }
 
+#[tokio::test]
+async fn a_failed_commit_is_an_error_at_once_and_can_be_repeated() {
+    let commits = Arc::new(AtomicUsize::new(0));
+    let seen_commits = Arc::clone(&commits);
+    let m = Mock::start(move |s| match (s.method.as_str(), s.path.as_str()) {
+        ("POST", "/v1/db/d/batches") => ok(json!({"batch_id": "01JB"})),
+        ("PUT", _) => ok(json!({"rows_added": 1})),
+        ("POST", _) => {
+            seen_commits.fetch_add(1, Ordering::SeqCst);
+            (202, vec![], status("queued", json!({})).to_string())
+        }
+        ("GET", _) if seen_commits.load(Ordering::SeqCst) == 1 => ok(status(
+            "open",
+            json!({"error": {"code": "unavailable", "message": "timed out", "details": []}}),
+        )),
+        ("GET", _) => ok(status("committed", json!({"tx": 43}))),
+        _ => not_found(),
+    })
+    .await;
+    let opts = BatchOptions {
+        poll_interval: Duration::from_millis(5),
+        wait_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let nodes = |uri: &str| {
+        let mut cs = ChangeSet::new("alice");
+        cs.node(uri, "statute_section", "us/ny").unwrap();
+        cs
+    };
+    let db = m.client().database("d");
+    let mut b = db.batch("alice").options(opts).await.unwrap();
+    b.add_changeset(&nodes("/a")).unwrap();
+    let e = b.commit().await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::BatchCommitFailed);
+    assert_eq!((e.code(), e.batch_id()), ("unavailable", Some("01JB")));
+    assert!(e.is_retryable());
+    let late = b.add_changeset(&nodes("/late")).unwrap_err();
+    assert_eq!(late.kind(), ErrorKind::Validation);
+    assert_eq!(b.pending_count(), 0);
+    assert_eq!(b.commit().await.unwrap().tx, 43);
+    assert_eq!(commits.load(Ordering::SeqCst), 2);
+    let seen = m.seen();
+    assert_eq!(seen.iter().filter(|s| s.method == "PUT").count(), 1);
+    assert!(seen.iter().all(|s| s.method != "DELETE"));
+}
+
 #[derive(Debug)]
 enum AppError {
     Norma(NormaError),

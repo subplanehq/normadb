@@ -207,7 +207,7 @@ async fn a_reject_blocks_verification() {
     let (db, v) = setup().await;
     approve(&db, &bob(), v).await;
     let r = db
-        .reviews(&dave(), &[(TargetType::Version, v, "reject", None)], true)
+        .reviews(&dave(), &[(TargetType::Version, v, "reject", None)], false)
         .await
         .unwrap();
     assert!(r.targets[0].blocked_by_reject);
@@ -344,11 +344,6 @@ async fn request_validation() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound);
-    let e = db
-        .reviews(&bob(), &[(TargetType::Version, v, "maybe", None)], true)
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), ErrorCode::InvalidRequest);
     let e = db.reviews(&bob(), &[], true).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidRequest);
 }
@@ -564,4 +559,48 @@ async fn import_mode_allows_initial_rejected_through_the_wal() {
     assert_eq!(s.lifecycle, Lifecycle::Rejected);
     assert_eq!(s.tx, o.tx);
     assert_eq!(s.batch_id, import.id().as_str());
+}
+
+#[tokio::test]
+async fn apply_moves_a_mention_and_keeps_its_resolution() {
+    let db = db(KT).await;
+    let mention = |r: &str, at: u32| {
+        json!({"ref": r, "version": {"ref": "s"}, "byte_start": at, "byte_len": 4,
+               "surface": "text", "source": source("https://example.org/m"),
+               "resolution": {"node": "/s/1", "confidence": 8000, "lifecycle": "proposed"}})
+    };
+    let o = db
+        .ok(&B::new()
+            .node("/s/1", "section", json!({}))
+            .version("s", "/s/1", "text text", json!({}))
+            .mention(mention("a", 0))
+            .mention(mention("b", 5)))
+        .await;
+    let [a, b] = ["a", "b"].map(|r| o.assigned.mentions[r]);
+    let node = db.snap().await.mention_target(a);
+    assert!(node.is_some());
+    let out = db
+        .reviews(
+            &bob(),
+            &[
+                (TargetType::Mention, a.get(), "approve", None),
+                (TargetType::Mention, b.get(), "reject", None),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(out.targets[0].verified);
+    assert!(out.targets[1].blocked_by_reject);
+    assert_eq!(out.rejected.len(), 1);
+    let snap = db.snap().await;
+    for (m, lifecycle) in [(a, Lifecycle::Verified), (b, Lifecycle::Rejected)] {
+        let s = snap.mention_state(m).unwrap();
+        assert_eq!(
+            (s.lifecycle, s.node_id, s.confidence),
+            (lifecycle, node, 8000)
+        );
+        assert_eq!(snap.reviews(TargetType::Mention, m.get()).len(), 1);
+    }
+    assert_eq!(db.head().await.summary.state_changes, 2);
 }

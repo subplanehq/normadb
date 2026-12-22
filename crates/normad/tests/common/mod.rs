@@ -269,12 +269,13 @@ impl Client {
         .await
     }
 
-    /// Polls a batch until it is committed or rejected.
+    /// Polls a batch until its commit has succeeded or failed.
     pub async fn wait_batch(&self, db: &str, id: &str) -> Value {
         for _ in 0..1200 {
             let s = self.get(&format!("/v1/db/{db}/batches/{id}")).await.ok(200);
             match s["state"].as_str() {
                 Some("committed" | "rejected") => return s,
+                Some("open") if !s["error"].is_null() => return s,
                 _ => tokio::time::sleep(Duration::from_millis(25)).await,
             }
         }
@@ -313,31 +314,29 @@ where
 }
 
 /// [`committed`] on a server under the tests' short fence timing: each
-/// step is [`resent`], and a batch whose commit is rejected `unavailable`
-/// (a fenced write outlived its bound; nothing of it is committed) runs
-/// again from a new batch, until [`RESEND_DEADLINE`].
+/// step is [`resent`], and a batch a failed commit left open (a fenced
+/// write outlived its bound) is committed again, until [`RESEND_DEADLINE`].
 pub async fn committed_resent(c: &Client, db: &str, tables: &[(&str, Vec<Value>)]) -> Value {
     let deadline = Instant::now() + RESEND_DEADLINE;
+    let producer = serde_json::json!({"producer": "http-test"});
+    let batches = format!("/v1/db/{db}/batches");
+    let id = resent(|| c.post(&batches, &producer)).await.ok(201)["batch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (t, rows) in tables {
+        let path = format!("/v1/db/{db}/batches/{id}/records/{t}");
+        let body = ndjson(rows);
+        resent(|| c.put_raw(&path, "application/x-ndjson", &body))
+            .await
+            .ok(200);
+    }
+    let commit = format!("/v1/db/{db}/batches/{id}/commit");
+    let empty = serde_json::json!({});
     loop {
-        let producer = serde_json::json!({"producer": "http-test"});
-        let batches = format!("/v1/db/{db}/batches");
-        let id = resent(|| c.post(&batches, &producer)).await.ok(201)["batch_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        for (t, rows) in tables {
-            let path = format!("/v1/db/{db}/batches/{id}/records/{t}");
-            let body = ndjson(rows);
-            resent(|| c.put_raw(&path, "application/x-ndjson", &body))
-                .await
-                .ok(200);
-        }
-        let commit = format!("/v1/db/{db}/batches/{id}/commit");
-        let empty = serde_json::json!({});
         resent(|| c.post(&commit, &empty)).await.ok(202);
         let st = c.wait_batch(db, &id).await;
-        let transient = st["state"] == "rejected" && st["error"]["code"] == "unavailable";
-        if !(transient && Instant::now() < deadline) {
+        if st["state"] != "open" || Instant::now() >= deadline {
             assert_eq!(st["state"], "committed", "{st}");
             return st;
         }

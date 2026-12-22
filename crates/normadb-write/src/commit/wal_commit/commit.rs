@@ -12,6 +12,7 @@ use crate::commit::changelog::{
 use crate::commit::committer::{Committer, State};
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
 use crate::commit::idempotency::check_replay;
+use crate::commit::reviews::{decide, recorded_ids, ReviewMode, ReviewsOutcome};
 
 use super::planning::{group_conflict, AttemptEnd, WalInput, MAX_WAL_ATTEMPTS};
 use super::state::{append_rows, batch_state_hashes, recover_assigned_wal};
@@ -43,8 +44,9 @@ impl Committer {
     /// the others still commit together.
     ///
     /// The fast path assumes the head is the commit this committer last
-    /// made and creates `tx + 1` directly; a lost create re-plans the group
-    /// on the new head.
+    /// made and creates `tx + 1` directly; a lost create re-plans on the new
+    /// head the operations it does not already hold (an earlier create of
+    /// theirs may have landed late).
     ///
     /// # Errors
     ///
@@ -86,16 +88,26 @@ impl Committer {
                 ))));
                 continue;
             }
-            match Box::pin(self.wal_replay(&mut st, op)).await {
-                Ok(Some(o)) => results[i] = Some(Ok(o)),
-                Ok(None) => pending.push(i),
-                Err(e) => results[i] = Some(Err(e)),
-            }
+            pending.push(i);
         }
         if !pending.is_empty() {
             let mut fast = true;
             let mut done = false;
             for _ in 0..MAX_WAL_ATTEMPTS {
+                let mut uncommitted = Vec::with_capacity(pending.len());
+                for i in pending {
+                    match Box::pin(self.wal_replay(&mut st, &ops[i])).await {
+                        Ok(Some(o)) => {
+                            results[i] = Some(Box::pin(self.replayed(&mut st, &ops[i], o)).await);
+                        }
+                        Ok(None) => uncommitted.push(i),
+                        Err(e) => results[i] = Some(Err(e)),
+                    }
+                }
+                pending = uncommitted;
+                if pending.is_empty() {
+                    break;
+                }
                 let head = match self.wal_head(&mut st, fast).await {
                     Ok(h) => h,
                     Err(e) => {
@@ -227,6 +239,32 @@ impl Committer {
         self.load_head(st).await
     }
 
+    /// `o`, the outcome a replay of `op` found, with the targets of a
+    /// review request as they are at the head.
+    async fn replayed(
+        &self,
+        st: &mut State,
+        op: &GroupOp,
+        mut o: GroupCommitOutcome,
+    ) -> Result<GroupCommitOutcome> {
+        if op.reviews.is_some() {
+            let (head, sha) = self.load_head(st).await?;
+            let pack = self.store().read_pack(&head.pack).await?;
+            let snap = self.head_snapshot(st, &head, sha).await?;
+            let next = head
+                .tx
+                .checked_next()
+                .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
+            let d = decide(&pack, &*snap, op, next, ReviewMode::Record)?;
+            o.reviews = Some(ReviewsOutcome {
+                review_ids: recorded_ids(&*snap, op, o.tx),
+                targets: d.targets,
+                rejected: d.rejected,
+            });
+        }
+        Ok(o)
+    }
+
     /// The original outcome of an already committed batch, if it is.
     async fn wal_replay(&self, st: &mut State, op: &GroupOp) -> Result<Option<GroupCommitOutcome>> {
         let bid = op.batch_id();
@@ -289,6 +327,7 @@ impl Committer {
             state_hashes,
             triggered,
             wal_id,
+            reviews: None,
         };
         st.wal_outcomes
             .insert(bid.as_str().to_owned(), o.clone(), recorded);

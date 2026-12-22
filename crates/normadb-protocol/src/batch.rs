@@ -13,7 +13,8 @@ use crate::error::ErrorBody;
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BatchState {
-    /// Accepting uploads.
+    /// Accepting uploads, unless `error` says why its last commit failed:
+    /// then it waits to be committed again or discarded.
     Open,
     /// Waiting for the committer.
     Queued,
@@ -25,7 +26,7 @@ pub enum BatchState {
     Committing,
     /// Committed.
     Committed,
-    /// Rejected; `error` says why.
+    /// Rejected for good; `error` says why.
     Rejected,
     /// A state this SDK does not know.
     #[serde(other)]
@@ -129,7 +130,8 @@ pub struct BatchStatus {
     /// State rows produced by triggers.
     #[serde(default, deserialize_with = "null_default")]
     pub triggered: u64,
-    /// Every violation, when rejected.
+    /// Every violation, when rejected; why the last commit failed, when
+    /// open.
     #[serde(default)]
     pub error: Option<ErrorBody>,
     /// Whether a build is staged for overlay queries.
@@ -138,6 +140,15 @@ pub struct BatchStatus {
     /// The commit the staged build is based on.
     #[serde(default)]
     pub base_tx: Option<Tx>,
+}
+
+impl BatchStatus {
+    /// Whether the last commit failed for a reason that is not the batch's
+    /// own (`error` says which), so that committing it again may succeed.
+    #[must_use]
+    pub fn commit_failed(&self) -> bool {
+        self.state == BatchState::Open && self.error.is_some()
+    }
 }
 
 fn null_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(

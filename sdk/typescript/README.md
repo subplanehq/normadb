@@ -214,7 +214,11 @@ status.assigned?.versions[v.ref];  // bigint
 table. `flush()` uploads NDJSON per table, split at `max_upload_bytes`; a
 failed upload keeps its unsent rows. `commit()` and `build()` poll until the
 batch settles. A rejected batch throws `NormaBatchRejectedError`, carrying
-every violation in `details` and the final status in `batch`.
+every violation in `details` and the final status in `batch`. A commit that
+failed for a reason that is not the batch's own throws a `NormaError` with its
+`code` (`unavailable`, `not_committer`) and keeps the uploaded rows: call
+`commit()` again, which never writes them twice, or `discard()`. Until then no
+row can be added.
 `db.batch({ batch_id })` resumes a batch, and `{ import: true }` opens an
 import batch.
 

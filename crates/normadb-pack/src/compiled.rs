@@ -2,10 +2,10 @@
 //!
 //! A `DomainPack` holds the validated [`PackDefinition`], its pack hash, the
 //! TOML text it was parsed from, its compiled analyzers, and O(1) lookup maps
-//! used by the committer, the sidecar builders and the query engine. It also owns the single
-//! implementation of the graph priority order (spec 05 §5), shared by
-//! `normadb-sidecar` (which sorts adjacency slices) and `normadb-query`
-//! (which merges them across segments).
+//! used by the committer, the sidecar builders and the query engine. It also
+//! owns the single implementation of the graph priority order (spec 05 §5),
+//! shared by `normadb-sidecar` (which sorts adjacency slices) and
+//! `normadb-query` (which merges them across segments).
 
 use std::cmp::Ordering;
 #[expect(

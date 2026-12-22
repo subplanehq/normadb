@@ -14,9 +14,9 @@ use std::sync::Arc;
 use common::*;
 use normadb_query::{LookupRequest, QueryEngine, ReplayLevel, TraverseRequest};
 use normadb_store::{DatabaseStore, FileKey, FileRef};
-use normadb_types::{ErrorCode, Identity, Permission, TargetType, Tx};
+use normadb_types::{ErrorCode, Identity, Permission, Tx};
 use normadb_write::build::SnapshotView;
-use normadb_write::commit::{ReviewSubmission, ReviewsRequest};
+use normadb_write::commit::{GroupOp, ReviewMode};
 use serde_json::{json, Value};
 
 /// An approving review of a local item, or of an existing one by ID.
@@ -290,21 +290,10 @@ async fn an_overlay_surfaces_trigger_flags_without_writing() {
         .await;
     let repeal = eid(&o, "r").get();
     for who in [human("bob"), human("carol")] {
-        db.c.submit_reviews(
-            ReviewsRequest {
-                reviews: vec![ReviewSubmission {
-                    target_type: TargetType::Edge,
-                    target_id: repeal,
-                    verdict: "approve".into(),
-                    tier: None,
-                    note: None,
-                }],
-                apply: false,
-            },
-            &who,
-        )
-        .await
-        .unwrap();
+        let approve = B::new().approve_id("edge", repeal).0;
+        db.c.commit_wal_batch(GroupOp::new(approve, who).with_reviews(ReviewMode::Record))
+            .await
+            .unwrap();
     }
     let q = json!({"query": {"text": "holding tenancy"}, "lifecycle": any_life(),
                    "filter": {"nodes": ["/j/1/h"]}, "closure": null});

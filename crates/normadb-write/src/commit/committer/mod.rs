@@ -230,7 +230,7 @@ pub(crate) enum MainSegment {
         entry: SegmentEntry,
         lexical: BTreeMap<String, LexicalFieldStats>,
     },
-    /// Rows the committer produced itself (reviews, rollback); the
+    /// Rows the committer produced itself (a rollback); the
     /// segment is built here. Rows must carry `tx = H + 1`.
     Fresh { data: SegmentData },
 }
@@ -249,9 +249,6 @@ pub(crate) struct FactCommit {
     /// Changes no row of the commit records, logged after those that are.
     pub(crate) extra_changes: Vec<ChangeEntry>,
     pub(crate) run_triggers: bool,
-    /// Whether rows the committer produced go through the write-ahead log
-    /// even when it is empty.
-    pub(crate) wal: bool,
 }
 
 /// What a fact commit produced.
