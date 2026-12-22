@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use normadb_canonical::PassageRow;
 use normadb_types::jcs::to_jcs_bytes;
-use normadb_types::{LocalSpan, NormaError, Result, FLAG_REVERIFY_NEEDED};
+use normadb_types::{LocalSpan, NodeId, NormaError, Result, FLAG_REVERIFY_NEEDED};
 
 use crate::stage2::Stage2;
 use crate::stage3::{Candidate, Seed};
@@ -348,6 +348,12 @@ pub(crate) async fn run(
     for a in refs.keys() {
         version_refs.push(s4.attached[*a].vref);
     }
+    let shown: Vec<NodeId> = seeds
+        .iter()
+        .map(|s| s.cand.survivor)
+        .chain(refs.keys().map(|&a| s4.attached[a].node))
+        .collect();
+    view.node_infos(&shown).await?;
     let version_rows = view.version_rows(&version_refs).await?;
     let version_details = view
         .version_details_batch(&version_rows, projection)
