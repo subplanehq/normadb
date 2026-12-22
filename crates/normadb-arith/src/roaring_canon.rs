@@ -37,13 +37,13 @@ const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
 const SERIAL_COOKIE: u16 = 12347;
 const NO_OFFSET_THRESHOLD: usize = 4;
 /// Largest cardinality stored as an array container.
-pub const ARRAY_MAX_CARDINALITY: usize = 4096;
+const ARRAY_MAX_CARDINALITY: usize = 4096;
 /// Serialized size of a bitmap container.
-pub const BITMAP_CONTAINER_BYTES: usize = 8192;
+const BITMAP_CONTAINER_BYTES: usize = 8192;
 
 /// The canonical type of one container.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ContainerKind {
+enum ContainerKind {
     /// Sorted `u16` values.
     Array,
     /// A 65536-bit bitmap.
@@ -57,8 +57,7 @@ pub enum ContainerKind {
 /// The run size `2 + 4 × runs` saturates instead of wrapping, so absurd
 /// inputs can never be misclassified as a (smaller) run container.
 #[inline]
-#[must_use]
-pub const fn canonical_kind(cardinality: usize, runs: usize) -> ContainerKind {
+const fn canonical_kind(cardinality: usize, runs: usize) -> ContainerKind {
     let (base, base_size) = if cardinality <= ARRAY_MAX_CARDINALITY {
         (ContainerKind::Array, 2 * cardinality)
     } else {

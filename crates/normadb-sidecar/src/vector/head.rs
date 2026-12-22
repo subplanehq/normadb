@@ -54,18 +54,6 @@ pub struct VectorSearchPlan {
     pub(super) candidate_count: usize,
 }
 
-impl VectorSearchPlan {
-    /// IVF lists the search probes: 0 for a flat sidecar or an exact scan.
-    #[must_use]
-    #[inline]
-    pub fn lists_probed(&self) -> u64 {
-        match &self.slots {
-            SearchPlan::Lists(l) => to_u64(l.len()),
-            SearchPlan::Empty | SearchPlan::Exact(_) => 0,
-        }
-    }
-}
-
 impl VectorHead {
     /// Validates every section but `codes`, of which only the length (and,
     /// when given, the bytes) is checked.

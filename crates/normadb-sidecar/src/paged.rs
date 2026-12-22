@@ -35,7 +35,7 @@ pub enum Search<T> {
 impl<T> Search<T> {
     /// The result mapped by `f`; the ranges to fetch unchanged.
     #[must_use]
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Search<U> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Search<U> {
         match self {
             Self::Done(t) => Search::Done(f(t)),
             Self::Fetch(r) => Search::Fetch(r),

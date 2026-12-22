@@ -161,8 +161,13 @@ mod tests {
         assert_eq!(param(k13(6)).as_deref(), Some("edges[0].correction"));
         assert_eq!(param(k13(7)).as_deref(), Some("missing_policy.correction"));
         assert_eq!(param(k13(8)), None);
-        let k5 = NormaError::invariant("K5", "dates").push_detail(
-            ErrorDetail::rule("K5", "x").with_target(json!({"type": "version", "id": 5})),
+        let k5 = NormaError::with_details(
+            ErrorCode::InvariantViolation,
+            "dates",
+            vec![
+                ErrorDetail::rule("K5", "dates"),
+                ErrorDetail::rule("K5", "x").with_target(json!({"type": "version", "id": 5})),
+            ],
         );
         assert_eq!(param(k5).as_deref(), Some("items[1].state"));
         assert_eq!(param(k13(5).with_param("mine")).as_deref(), Some("mine"));

@@ -1,12 +1,13 @@
 use super::*;
 use bytes::Bytes;
-use normadb_arith::bm25::bm25_score_q;
+use normadb_arith::bm25::{bm25_idf_q, bm25_term_q, bm25_tfn_q};
 use normadb_arith::hash::sha256;
 use normadb_types::{PassageOrd, Result};
 use roaring::RoaringBitmap;
 
 use super::cursor::PostingsCursor;
 use super::dict::posting_bounds;
+use super::types::POSTING_BLOCK;
 use crate::container::ContainerParams;
 use crate::lazy::testing::section;
 use crate::lazy::FetchedRanges;
@@ -20,15 +21,15 @@ fn toks(s: &str) -> Vec<Vec<u8>> {
 }
 
 fn bm25_term_score(stats: Bm25Stats, params: Bm25Params, tf: u32, dl: u32) -> Result<u64> {
-    bm25_score_q(
-        stats.docs,
-        stats.total_len,
-        stats.df,
+    let tfn_q = bm25_tfn_q(
         tf,
         dl,
+        stats.docs,
+        stats.total_len,
         params.k1_milli,
         params.b_milli,
-    )
+    )?;
+    bm25_term_q(bm25_idf_q(stats.docs, stats.df)?, tfn_q)
 }
 
 static NOTHING_FETCHED: FetchedRanges = FetchedRanges::new();
@@ -70,7 +71,7 @@ fn score_term(
     stats: Bm25Stats,
     params: Bm25Params,
 ) -> Vec<(PassageOrd, u64)> {
-    let scorer = Bm25TermScorer::new(stats, params).unwrap();
+    let mut scorer = Bm25TermScorer::new(stats, params).unwrap().memo(info.df);
     read_postings(l, info)
         .into_iter()
         .map(|(p, tf)| {
@@ -83,7 +84,7 @@ fn score_term(
 fn dictionary(l: &LazyLexicalSidecar) -> Vec<Vec<u8>> {
     let mut cur: Vec<u8> = Vec::new();
     let mut pos = 0;
-    (0..l.term_count())
+    (0..l.dict.terms)
         .map(|i| {
             let e = l.dict.entry(pos, i).unwrap();
             cur.truncate(e.shared);
@@ -100,7 +101,7 @@ fn small_round_trip_and_block_layout() {
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LazyLexicalSidecar::open(f.clone()).unwrap();
     assert_eq!(l.docs(), 4);
-    assert_eq!(l.term_count(), 3);
+    assert_eq!(l.dict.terms, 3);
     assert_eq!(l.dict.total_len, 6);
     assert_eq!(doc_len(&l, 0), Some(3));
     assert_eq!(doc_len(&l, 1), Some(0));
@@ -202,7 +203,7 @@ fn many_terms_and_long_lists() {
         .collect();
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LazyLexicalSidecar::open(f.clone()).unwrap();
-    assert_eq!(l.term_count(), 300);
+    assert_eq!(l.dict.terms, 300);
     assert!(dictionary(&l).windows(2).all(|w| w[0] < w[1]));
     for (k, t) in terms.iter().enumerate() {
         let info = l.lookup_term(t.as_bytes()).unwrap().unwrap();
@@ -270,7 +271,7 @@ fn long_tokens_are_discarded() {
     let passages = vec![vec![long.clone(), ok.clone(), b"c".to_vec()]];
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
     let l = LazyLexicalSidecar::open(f).unwrap();
-    assert_eq!(l.term_count(), 2);
+    assert_eq!(l.dict.terms, 2);
     assert_eq!(doc_len(&l, 0), Some(2));
     assert!(l.lookup_term(&long).unwrap().is_none());
     assert_eq!(l.lookup_term(&ok).unwrap().unwrap().df, 1);
@@ -417,8 +418,7 @@ fn term_scorer_is_bit_identical() {
             df: next() % docs + 1,
         };
         let p = params[i % 3];
-        let scorer = Bm25TermScorer::new(stats, p).unwrap();
-        assert_eq!(scorer.idf_q(), bm25_idf(stats).unwrap());
+        let mut scorer = Bm25TermScorer::new(stats, p).unwrap().memo(10);
         for _ in 0..10 {
             let tf = u32::try_from(next() % 20 + 1).unwrap();
             let dl = u32::try_from(next() % 2000).unwrap();
@@ -433,7 +433,9 @@ fn term_scorer_is_bit_identical() {
         total_len: 80_000_000,
         df: 1000,
     };
-    let scorer = Bm25TermScorer::new(stats, Bm25Params::default()).unwrap();
+    let mut scorer = Bm25TermScorer::new(stats, Bm25Params::default())
+        .unwrap()
+        .memo(1);
     assert_eq!(scorer.score(3, 120).unwrap(), 42_107_205_675);
     assert!(Bm25TermScorer::new(
         Bm25Stats {
@@ -532,7 +534,7 @@ fn paged_doc_lengths_score_exactly_like_resident_ones() {
             let post = fetch(&f, vec![post]);
             let (ranges, walks) = lazy.doc_len_ranges(&[info], &eligible, &post);
             let pages = fetch(&f, ranges);
-            let scorer = Bm25TermScorer::new(st, params).unwrap();
+            let mut scorer = Bm25TermScorer::new(st, params).unwrap().memo(info.df);
             let mut got = Vec::new();
             lazy.for_each_eligible_posting(&info, &eligible, &post, |p, tf| {
                 let dl = lazy.doc_len(p, &pages)?.unwrap();

@@ -14,17 +14,17 @@ use crate::analyzers::tables::SIMPLE_CASE_FOLD;
 /// A built-in filter.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Filter {
-    /// `lowercase_v1`: Unicode 16.0 simple case folding, see [`simple_case_fold`].
+    /// `lowercase_v1`: Unicode 16.0 simple case folding.
     LowercaseV1,
     /// `nfkc_v1`: NFKC normalisation, Unicode 16.0.
     NfkcV1,
-    /// `strip_marks_v1`: remove combining marks after NFD, see [`strip_marks`].
+    /// `strip_marks_v1`: remove combining marks after NFD.
     StripMarksV1,
-    /// `ascii_fold_v1`: fold Latin letters with diacritics to ASCII, see [`ascii_fold`].
+    /// `ascii_fold_v1`: fold Latin letters with diacritics to ASCII.
     AsciiFoldV1,
-    /// `ar_normalize_v1`: Arabic orthographic normalisation, see [`ar_normalize`].
+    /// `ar_normalize_v1`: Arabic orthographic normalisation.
     ArNormalizeV1,
-    /// `ar_light10_v1`: the Light10 Arabic stemmer, see [`ar_light10`].
+    /// `ar_light10_v1`: the Light10 Arabic stemmer.
     ArLight10V1,
     /// `en_porter2_v1`: Snowball English (Porter2), `rust-stemmers` 1.2.
     EnPorter2V1,
@@ -152,7 +152,14 @@ fn fold_char(c: char) -> char {
         .unwrap_or(c)
 }
 
-/// [`simple_case_fold`], borrowing `token` when no character changes.
+/// Unicode 16.0 simple case folding (CaseFolding.txt statuses C and S),
+/// character by character, with no locale and no context.
+///
+/// Every character maps to exactly one character, so the token's character
+/// count never changes. Notable consequences of *simple* folding:
+/// `ß` stays `ß`; `ẞ` → `ß`; `ς` → `σ`; `µ` (U+00B5) → `μ` (U+03BC);
+/// `İ` (U+0130) stays `İ` (it has only full and Turkic foldings); `ſ` → `s`;
+/// Cherokee small letters fold to the capitals.
 fn simple_case_fold_cow(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return if token.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -171,32 +178,12 @@ fn simple_case_fold_cow(token: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Unicode 16.0 simple case folding (CaseFolding.txt statuses C and S),
-/// character by character, with no locale and no context.
-///
-/// Every character maps to exactly one character, so the token's character
-/// count never changes. Notable consequences of *simple* folding:
-/// `ß` stays `ß`; `ẞ` → `ß`; `ς` → `σ`; `µ` (U+00B5) → `μ` (U+03BC);
-/// `İ` (U+0130) stays `İ` (it has only full and Turkic foldings); `ſ` → `s`;
-/// Cherokee small letters fold to the capitals.
-#[must_use]
-pub fn simple_case_fold(token: &str) -> String {
-    simple_case_fold_cow(token).into_owned()
-}
-
 /// NFD, then remove every combining mark (`General_Category` `Mn`, `Mc`,
 /// `Me`), then NFC to recompose what remains (this only re-joins
 /// sequences such as Hangul jamo; no mark is left to compose).
 ///
 /// `"Ångström"` → `"Angstrom"`, `"Ελληνικά"` → `"Ελληνικα"`,
 /// `"مُحَمَّد"` → `"محمد"`.
-#[must_use]
-pub fn strip_marks(token: &str) -> String {
-    strip_marks_cow(token).into_owned()
-}
-
-/// [`strip_marks`]; ASCII is its own NFD/NFC and has no marks, so it is
-/// returned borrowed.
 fn strip_marks_cow(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return Cow::Borrowed(token);
@@ -345,14 +332,7 @@ const ASCII_FOLD: &[(char, &str)] = &[
 ///    table (`ø` → `o`, `ł` → `l`, `đ`/`ð` → `d`, `ß` → `ss`, `æ` → `ae`,
 ///    `œ` → `oe`, `þ` → `th`, `ı` → `i`, `ħ` → `h`, `ĳ` → `ij`, …).
 /// 3. NFC over the result, so non-Latin text loses its marks exactly as
-///    with [`strip_marks`] and is otherwise kept unchanged.
-#[must_use]
-pub fn ascii_fold(token: &str) -> String {
-    ascii_fold_cow(token).into_owned()
-}
-
-/// [`ascii_fold`]; ASCII input passes every step unchanged, so it is
-/// returned borrowed.
+///    with [`strip_marks_cow`] and is otherwise kept unchanged.
 fn ascii_fold_cow(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return Cow::Borrowed(token);
@@ -380,25 +360,6 @@ fn ascii_fold_cow(token: &str) -> Cow<'_, str> {
     }
 }
 
-/// `ar_normalize_v1`, character by character:
-///
-/// | From | To |
-/// |---|---|
-/// | U+0622 آ, U+0623 أ, U+0625 إ, U+0671 ٱ | U+0627 ا |
-/// | U+0649 ى, U+06CC ی | U+064A ي |
-/// | U+0629 ة | U+0647 ه |
-/// | U+0640 ـ (tatweel) | removed |
-/// | U+064B..U+065F (harakat, tanwin, shadda, sukun, …) | removed |
-/// | U+0670 (superscript alef) | removed |
-/// | U+0610..U+061A (Quranic honorific marks) | removed |
-/// | U+06D6..U+06ED (Quranic annotation signs) | removed |
-///
-/// Every other character is kept.
-#[must_use]
-pub fn ar_normalize(token: &str) -> String {
-    ar_normalize_cow(token).into_owned()
-}
-
 /// The `ar_normalize_v1` mapping of one character; `None` removes it.
 #[inline]
 fn ar_map(c: char) -> Option<char> {
@@ -415,8 +376,20 @@ fn ar_map(c: char) -> Option<char> {
     }
 }
 
-/// [`ar_normalize`], borrowing `token` when no character is mapped or
-/// removed (always the case for ASCII).
+/// `ar_normalize_v1`, character by character:
+///
+/// | From | To |
+/// |---|---|
+/// | U+0622 آ, U+0623 أ, U+0625 إ, U+0671 ٱ | U+0627 ا |
+/// | U+0649 ى, U+06CC ی | U+064A ي |
+/// | U+0629 ة | U+0647 ه |
+/// | U+0640 ـ (tatweel) | removed |
+/// | U+064B..U+065F (harakat, tanwin, shadda, sukun, …) | removed |
+/// | U+0670 (superscript alef) | removed |
+/// | U+0610..U+061A (Quranic honorific marks) | removed |
+/// | U+06D6..U+06ED (Quranic annotation signs) | removed |
+///
+/// Every other character is kept.
 fn ar_normalize_cow(token: &str) -> Cow<'_, str> {
     if token.is_ascii() {
         return Cow::Borrowed(token);
@@ -450,17 +423,8 @@ const LIGHT10_SUFFIXES: [&str; 10] = ["ها", "ان", "ات", "ون", "ين", "�
 ///    `ه`, `ة`, `ي` in that order, if the (current) token ends with it and
 ///    at least 2 characters would remain, it is removed.
 ///
-/// Designed to run after [`ar_normalize`]. `"والكتاب"` → `"كتاب"`,
+/// Designed to run after [`ar_normalize_cow`]. `"والكتاب"` → `"كتاب"`,
 /// `"المعلمون"` → `"معلم"`, `"الماده"` → `"ماد"`.
-#[must_use]
-pub fn ar_light10(token: &str) -> String {
-    ar_light10_str(token).to_owned()
-}
-
-/// [`ar_light10`] without allocating: stripping affixes only ever removes a
-/// prefix and suffixes, so the stem is a sub-slice of `token`. Matching on
-/// `str` is equivalent to matching on `char` sequences because UTF-8 is
-/// prefix-free.
 fn ar_light10_str(token: &str) -> &str {
     let mut s = token;
     let mut len = s.chars().count();

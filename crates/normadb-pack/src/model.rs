@@ -4,7 +4,7 @@
 //! rather than a silently ignored setting. Defaults follow spec 05.
 //!
 //! This is the *parsed* document. It is checked by
-//! [`validate`](crate::validate::validate_definition) and wrapped with lookup
+//! [`DomainPack::parse`](crate::DomainPack::parse) and wrapped with lookup
 //! maps by [`DomainPack`](crate::DomainPack).
 
 use std::collections::BTreeMap;
@@ -256,7 +256,7 @@ pub struct EdgeKindDef {
 }
 
 /// The prefix of a class reference in an edge kind's `from`/`to`.
-pub const CLASS_PREFIX: &str = "class:";
+pub(crate) const CLASS_PREFIX: &str = "class:";
 
 /// One component of the graph priority tuple.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

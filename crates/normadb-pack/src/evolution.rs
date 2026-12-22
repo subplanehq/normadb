@@ -35,7 +35,7 @@ use crate::model::{
 };
 
 /// The rule name attached to every forbidden-change detail.
-pub const PACK_CHANGE_RULE: &str = "pack_change";
+const PACK_CHANGE_RULE: &str = "pack_change";
 
 /// The sidecars a layout change rebuilds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,9 +55,7 @@ pub struct AffectedSidecars {
 
 impl AffectedSidecars {
     /// Whether nothing is affected.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         !self.graph
             && !self.hints
             && !self.bitmaps

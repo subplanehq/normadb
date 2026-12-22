@@ -7,7 +7,7 @@ use crate::error::{NormaError, Result};
 /// The label every caller holds (spec 01 §8.1).
 pub const PUBLIC_LABEL: &str = "public";
 /// Maximum length of a label, in bytes.
-pub const MAX_LABEL_BYTES: usize = 256;
+const MAX_LABEL_BYTES: usize = 256;
 /// Maximum number of distinct labels a caller holds, `public` included, and
 /// of distinct labels across the `allow` and `deny` lists of one ACL set
 /// (spec 00 §6).

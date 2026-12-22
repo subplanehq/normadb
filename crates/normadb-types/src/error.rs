@@ -12,7 +12,7 @@ pub type Result<T> = std::result::Result<T, NormaError>;
 /// Every error code of the HTTP API (spec 08 §8).
 ///
 /// The serialized form is the `snake_case` string of the spec table; the HTTP
-/// status is given by [`ErrorCode::http_status`].
+/// status is given by [`NormaError::http_status`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -87,31 +87,9 @@ impl ErrorCode {
         }
     }
 
-    /// Whether retrying the same request later may succeed.
-    #[must_use]
-    #[inline]
-    pub const fn is_retryable(self) -> bool {
-        match self {
-            Self::Unavailable => true,
-            Self::InvalidRequest
-            | Self::Unauthenticated
-            | Self::Forbidden
-            | Self::NotFound
-            | Self::Conflict
-            | Self::InvariantViolation
-            | Self::ReviewRequired
-            | Self::PackChangeForbidden
-            | Self::TriggerTooLarge
-            | Self::ReplayUnavailable
-            | Self::ReconstructionLimit
-            | Self::NotCommitter
-            | Self::Corrupt => false,
-        }
-    }
-
     /// The error code for a wire string, if known.
     #[must_use]
-    pub fn from_wire_code(code: &str) -> Option<Self> {
+    fn from_wire_code(code: &str) -> Option<Self> {
         match code {
             "invalid_request" => Some(Self::InvalidRequest),
             "unauthenticated" => Some(Self::Unauthenticated),
@@ -134,7 +112,7 @@ impl ErrorCode {
     /// The HTTP status code returned with this error.
     #[must_use]
     #[inline]
-    pub const fn http_status(self) -> u16 {
+    pub(crate) const fn http_status(self) -> u16 {
         match self {
             Self::InvalidRequest => 400,
             Self::Unauthenticated => 401,
@@ -310,13 +288,6 @@ impl NormaError {
         Self::build(code, message, vec![detail])
     }
 
-    /// Appends a detail.
-    #[must_use]
-    pub fn push_detail(mut self, detail: ErrorDetail) -> Self {
-        self.details.push(detail);
-        self
-    }
-
     /// Names the request field at fault, as a path into the request body
     /// such as `state_changes[0].correction`.
     #[must_use]
@@ -386,14 +357,6 @@ impl NormaError {
     #[inline]
     pub fn hint(&self) -> Option<&str> {
         self.guidance.as_ref()?.hint.as_deref()
-    }
-
-    /// The JSON body returned by the HTTP API. Clones the message and
-    /// details; use [`NormaError::into_envelope`] when the error is no longer
-    /// needed.
-    #[must_use]
-    pub fn to_envelope(&self) -> ErrorEnvelope {
-        self.clone().into_envelope()
     }
 
     /// The JSON body returned by the HTTP API, moving the message and details
@@ -501,27 +464,27 @@ mod tests {
     }
 
     #[test]
-    fn wire_code_round_trip_and_retryability() {
+    fn wire_code_round_trip() {
         for code in ErrorCode::ALL {
             assert_eq!(ErrorCode::from_wire_code(code.as_str()), Some(code));
-            if code == ErrorCode::Unavailable {
-                assert!(code.is_retryable());
-            } else {
-                assert!(!code.is_retryable(), "{code:?}");
-            }
         }
         assert_eq!(ErrorCode::from_wire_code("nope"), None);
     }
 
     #[test]
     fn envelope_shape() {
-        let err = NormaError::invariant("K9", "overlaps version 220101").push_detail(
-            ErrorDetail::rule("K5", "valid_from >= valid_to")
-                .with_target(serde_json::json!({"type": "version", "ref": "v1"})),
+        let err = NormaError::with_details(
+            ErrorCode::InvariantViolation,
+            "overlaps version 220101",
+            vec![
+                ErrorDetail::rule("K9", "overlaps version 220101"),
+                ErrorDetail::rule("K5", "valid_from >= valid_to")
+                    .with_target(serde_json::json!({"type": "version", "ref": "v1"})),
+            ],
         );
         assert_eq!(err.http_status(), 422);
         assert_eq!(err.details().len(), 2);
-        let v = serde_json::to_value(err.to_envelope()).unwrap();
+        let v = serde_json::to_value(err.clone().into_envelope()).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"error": {"code": "invariant_violation",
@@ -547,7 +510,7 @@ mod tests {
             .with_param("state_changes[0].correction")
             .with_hint("pass a non-empty correction note");
         assert_eq!(err.rule(), Some("K13"));
-        let v = serde_json::to_value(err.to_envelope()).unwrap();
+        let v = serde_json::to_value(err.clone().into_envelope()).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"error": {"code": "invariant_violation", "rule": "K13",
@@ -561,7 +524,7 @@ mod tests {
 
         let plain = NormaError::invalid_request("bad");
         assert_eq!(plain.rule(), None);
-        let v = serde_json::to_value(plain.to_envelope()).unwrap();
+        let v = serde_json::to_value(plain.into_envelope()).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"error": {"code": "invalid_request", "message": "bad", "details": []}})

@@ -1,3 +1,5 @@
+use proptest::prelude::*;
+
 use super::*;
 use serde_json::json;
 
@@ -483,4 +485,15 @@ fn nested_and_hash() {
         prefixed_jcs_sha256(b"tag\n", &odd).unwrap(),
         Sha256::digest(&prefixed)
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn cmp_utf16_orders_by_utf16_code_units(a in any::<String>(), b in any::<String>(), common in any::<String>()) {
+        for (x, y) in [(a.clone(), b.clone()), (format!("{common}{a}"), format!("{common}{b}")), (format!("{a}{common}"), format!("{b}{common}"))] {
+            prop_assert_eq!(cmp_utf16(&x, &y), x.encode_utf16().cmp(y.encode_utf16()));
+            prop_assert_eq!(cmp_utf16(&y, &x), cmp_utf16(&x, &y).reverse());
+        }
+        prop_assert_eq!(cmp_utf16(&a, &a), Ordering::Equal);
+    }
 }

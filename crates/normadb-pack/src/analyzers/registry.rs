@@ -23,14 +23,12 @@ pub const FILTERS: [&str; 14] = [
 ];
 
 /// Whether `name` is a built-in tokenizer.
-#[must_use]
-pub fn is_known_tokenizer(name: &str) -> bool {
+pub(crate) fn is_known_tokenizer(name: &str) -> bool {
     TOKENIZERS.contains(&name)
 }
 
 /// Whether `name` is a built-in filter.
-#[must_use]
-pub fn is_known_filter(name: &str) -> bool {
+pub(crate) fn is_known_filter(name: &str) -> bool {
     FILTERS.contains(&name)
 }
 

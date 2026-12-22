@@ -3,7 +3,7 @@
 mod common;
 
 use common::{CLINICAL, LEGAL, MINIMAL};
-use normadb_pack::{canonical_json, pack_hash, DomainPack};
+use normadb_pack::{pack_hash, DomainPack};
 use normadb_types::Sha256;
 
 fn interleave_comments(text: &str) -> String {
@@ -86,11 +86,8 @@ authority = +1
     assert_eq!(pack_hash(b).unwrap(), h);
     assert_eq!(pack_hash(c).unwrap(), h);
     assert_eq!(DomainPack::parse(b).unwrap().hash(), h);
-    assert_eq!(
-        canonical_json(a).unwrap(),
-        r#"{"bm25":{"b_milli":500,"k1_milli":1000},"node_kind":[{"authority":1,"class":"entity","name":"a"}],"pack":{"id":"x","normadb":"0.1","version":"1.0.0"}}"#
-    );
-    assert_eq!(h, Sha256::digest(canonical_json(a).unwrap().as_bytes()));
+    let canonical = r#"{"bm25":{"b_milli":500,"k1_milli":1000},"node_kind":[{"authority":1,"class":"entity","name":"a"}],"pack":{"id":"x","normadb":"0.1","version":"1.0.0"}}"#;
+    assert_eq!(h, Sha256::digest(canonical.as_bytes()));
 }
 
 #[test]

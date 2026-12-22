@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use normadb_types::{EdgeOrd, MentionId, NodeId, Result};
+use normadb_types::{NodeId, Result};
 
 use crate::container::SidecarKind;
 use crate::lazy::{FetchedRanges, NrmxSections, Section};
@@ -62,16 +62,9 @@ impl LazyGraphSidecar {
     ///
     /// # Errors
     ///
-    /// As [`NrmxSections::open`] and [`Self::from_sections`].
+    /// As [`NrmxReader::open`](crate::container::NrmxReader::open) and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
-    }
-
-    /// `M`: the number of nodes with adjacency.
-    #[must_use]
-    #[inline]
-    pub fn node_count(&self) -> usize {
-        self.idx.m
     }
 
     /// The total number of entries.
@@ -113,12 +106,6 @@ impl LazyGraphSidecar {
     #[inline]
     pub fn mention_records(&self) -> &Bytes {
         &self.idx.ment
-    }
-
-    /// The `EdgeOrd`s of edges whose target is the mention (`graph.out`).
-    #[must_use]
-    pub fn mention_edges(&self, mention: MentionId) -> Vec<EdgeOrd> {
-        self.idx.mention_edges(mention)
     }
 
     /// The bytes held in memory.

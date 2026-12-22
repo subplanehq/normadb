@@ -4,22 +4,22 @@ use normadb_types::{PassageOrd, Result, VersionId};
 use crate::le::{corrupt, invalid, ux};
 
 /// `n` from which IVF is used (spec 04 §8).
-pub const IVF_THRESHOLD: usize = 65_536;
+pub(crate) const IVF_THRESHOLD: usize = 65_536;
 /// Largest IVF training sample.
-pub const IVF_SAMPLE_MAX: usize = 262_144;
+pub(crate) const IVF_SAMPLE_MAX: usize = 262_144;
 /// IVF training iterations.
-pub const IVF_ITERATIONS: usize = 10;
+pub(crate) const IVF_ITERATIONS: usize = 10;
 /// Smallest number of IVF lists.
-pub const IVF_MIN_K: usize = 64;
+pub(crate) const IVF_MIN_K: usize = 64;
 /// Largest number of IVF lists.
-pub const IVF_MAX_K: usize = 65_536;
+pub(crate) const IVF_MAX_K: usize = 65_536;
 /// Vectors per parallel work item in IVF training and assignment.
 pub(super) const IVF_PAR_CHUNK: usize = 256;
 pub(super) const SQ8_CODE_NEVER_WRITTEN: u8 = 0x80;
 /// Default `exact_threshold` (spec 04 §8.3).
-pub const DEFAULT_EXACT_THRESHOLD: usize = 8_192;
+pub(crate) const DEFAULT_EXACT_THRESHOLD: usize = 8_192;
 /// `slot` value of a passage with no vector.
-pub const NO_SLOT: u32 = u32::MAX;
+pub(crate) const NO_SLOT: u32 = u32::MAX;
 
 /// The metric of a vector space.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

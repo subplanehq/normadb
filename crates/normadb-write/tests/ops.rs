@@ -99,7 +99,7 @@ async fn state_patches_accumulate() {
     let patch = patch_of(&db, &seg).await.unwrap();
     let found = rows.find_edge_ords(&[e], &FetchedRanges::new(), 1);
     let eord = found.unwrap().done().unwrap()[0].unwrap();
-    assert!(patch.is_edge_tombstoned(eord));
+    assert!(patch.tombstoned_edges().contains(eord.get()));
     assert_eq!(patch.len(), 2);
 
     let other = db

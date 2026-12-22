@@ -21,9 +21,6 @@ pub struct NrmxLayout {
 }
 
 impl NrmxLayout {
-    /// The number of bytes needed to parse the header alone.
-    pub const HEADER_LEN: usize = HEADER_LEN;
-
     /// Parses just the 64-byte header (first step of a range read).
     ///
     /// A current or known stale kind version is recognized and recorded in
@@ -170,7 +167,7 @@ impl NrmxLayout {
     /// # Errors
     ///
     /// `corrupt` when the layout has no section named `name`.
-    pub fn entry(&self, name: &str) -> Result<&SectionEntry> {
+    pub(crate) fn entry(&self, name: &str) -> Result<&SectionEntry> {
         self.sections
             .iter()
             .find(|e| e.is_named(name))
@@ -192,7 +189,7 @@ impl NrmxLayout {
     ///
     /// `corrupt` when the section is unknown, or its length or CRC32C does
     /// not match the table.
-    pub fn verify_section(&self, name: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn verify_section(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let e = self.entry(name)?;
         if to_u64(bytes.len()) != e.length {
             return Err(corrupt(format!(
@@ -221,7 +218,7 @@ impl NrmxReader {
     ///
     /// A known older kind version is a stale container: after the structure
     /// validates, `open` reports it as `unavailable` with rule
-    /// [`crate::container::STALE_SIDECAR_RULE`], never as corruption.
+    /// `stale_sidecar`, never as corruption.
     ///
     /// # Errors
     ///
@@ -281,7 +278,7 @@ impl NrmxReader {
     /// # Errors
     ///
     /// As [`Self::open`], and `corrupt` when the file is of another kind.
-    pub fn open_kind(bytes: impl Into<Bytes>, kind: SidecarKind) -> Result<Self> {
+    pub(crate) fn open_kind(bytes: impl Into<Bytes>, kind: SidecarKind) -> Result<Self> {
         let r = Self::open(bytes)?;
         r.expect_kind(kind)?;
         Ok(r)
@@ -292,7 +289,7 @@ impl NrmxReader {
     /// # Errors
     ///
     /// `corrupt` when the container is of another kind.
-    pub fn expect_kind(&self, kind: SidecarKind) -> Result<()> {
+    pub(crate) fn expect_kind(&self, kind: SidecarKind) -> Result<()> {
         if self.layout.header.kind != kind {
             return Err(corrupt(format!(
                 "expected a {kind:?} sidecar, found {:?}",

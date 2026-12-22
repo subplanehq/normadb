@@ -91,10 +91,6 @@ proptest! {
                 }
             }
             prop_assert_eq!(terms, expected);
-
-            let (len, tf) = a.analyze_with_tf(&s);
-            prop_assert_eq!(len as usize, tokens.len());
-            prop_assert_eq!(tf.values().map(|&n| n as usize).sum::<usize>(), tokens.len());
         }
     }
 
@@ -141,18 +137,13 @@ proptest! {
 
     #[test]
     fn pattern_compilation_never_panics(re in "[\\\\()\\[\\]?*+|{}a-z0-9^$.:<>=!-]{0,24}") {
-        let spec = AtomicPatternSpec { name: "p".into(), regex: re, normalize: NormalizeMode::None };
-        if let Ok(p) = normadb_pack::analyzers::compile_pattern(&spec) {
-            let a = CompiledAnalyzer::compile(&AnalyzerConfig {
-                name: "p".into(),
-                tokenizer: "unicode_v1".into(),
-                atomic: vec![AtomicPatternSpec {
-                    name: p.name().into(),
-                    regex: spec.regex.clone(),
-                    normalize: p.normalize(),
-                }],
-                filters: vec![],
-            }).unwrap();
+        let config = AnalyzerConfig {
+            name: "p".into(),
+            tokenizer: "unicode_v1".into(),
+            atomic: vec![AtomicPatternSpec { name: "p".into(), regex: re, normalize: NormalizeMode::None }],
+            filters: vec![],
+        };
+        if let Ok(a) = CompiledAnalyzer::compile(&config) {
             for t in a.analyze("abc 123 (x) a.b:c <> -- zzz") {
                 prop_assert!(!t.is_empty());
             }

@@ -729,7 +729,6 @@ async fn pack_write_read_and_verify() {
     let pack = legal_pack();
     let path = store.write_pack_if_absent(&pack).await.unwrap();
     assert_eq!(path, format!("packs/{}.toml", pack.hash().to_hex()));
-    assert_eq!(path, pack.storage_path());
     assert_eq!(store.write_pack_if_absent(&pack).await.unwrap(), path);
     assert_eq!(
         &client.get(&path).await.unwrap()[..],

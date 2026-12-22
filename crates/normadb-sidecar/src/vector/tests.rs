@@ -11,8 +11,9 @@ use crate::le::{rd_u32, to_u64, u32_at};
 use crate::spool::{StreamedFile, TempLocation};
 
 use super::head::{hit_order, top_k_sorted};
-use super::ivf::{best_centroid, gather_ivf_sample};
+use super::ivf::{best_centroid, gather_ivf_sample, ivf_k, ivf_sample_len, ivf_sample_position};
 use super::stream::{collect_ivf_sample, stream_vector, CodeCheck, SPILL_BUCKET_BYTES};
+use super::types::{IVF_SAMPLE_MAX, IVF_THRESHOLD};
 
 fn space(dim: u32) -> VectorSpaceParams {
     VectorSpaceParams {
@@ -132,7 +133,7 @@ fn meta_layout_and_flat_mode() {
     assert_eq!(s.head.slot_of(PassageOrd::new(3)), None);
     assert_eq!(s.head.slot_of(PassageOrd::new(4)), Some(3));
     assert_eq!(code(&s, PassageOrd::new(4)), v[3].1);
-    assert!((1..s.len()).all(|i| passage_at(&s, i - 1) < passage_at(&s, i)));
+    assert!((1..s.head.n).all(|i| passage_at(&s, i - 1) < passage_at(&s, i)));
 }
 
 #[test]
@@ -280,7 +281,7 @@ fn range_read_search_equals_resident_search() {
         let resident = LazyVectorSidecar::open(f.clone()).unwrap();
         assert_eq!(lazy.list_count(), resident.list_count());
         assert!(lazy.resident_bytes() < to_u64(f.len()));
-        let codes_len = to_u64(resident.len() * 12);
+        let codes_len = to_u64(resident.head.n * 12);
         let mut seed = 11u64;
         let mut gap_bytes_checked = 0usize;
         for round in 0..40usize {
@@ -299,7 +300,6 @@ fn range_read_search_equals_resident_search() {
                 assert_eq!(want.hits, brute(&v, &q, &g, cand));
             }
             let plan = lazy.plan(&q, &g, cand, options).unwrap();
-            assert_eq!(plan.lists_probed(), want.lists_probed);
             let ranges = lazy.plan_fetch_ranges(&plan, &g).unwrap();
             let fetched_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
             assert!(fetched_bytes <= codes_len);
@@ -381,7 +381,7 @@ fn rejects_bad_input() {
 fn empty_space() {
     let f = build_vector(ContainerParams::default(), space(4), 3, &[]).unwrap();
     let s = LazyVectorSidecar::open(f).unwrap();
-    assert!(s.is_empty());
+    assert_eq!(s.head.n, 0);
     let g: RoaringBitmap = (0..3).collect();
     assert!(search(&s, &[0; 4], &g, 5, VectorSearchOptions::default())
         .unwrap()
@@ -637,7 +637,7 @@ fn streaming_ivf_build_is_byte_identical_across_threads_and_buckets() {
     assert_same_file(&got, &want);
     let s = LazyVectorSidecar::open(got.read_to_vec().unwrap()).unwrap();
     assert_eq!(s.list_count(), 64);
-    assert_eq!(s.len(), tail.len());
+    assert_eq!(s.head.n, tail.len());
 
     let v = data(640, 8, 3);
     let want = build_vector_with_ivf_threshold(ContainerParams::default(), space(8), 640, &v, 256)

@@ -76,13 +76,13 @@ fn state_jcs(state: &StateHashInput<'_>, end_asserted_at: Option<Assertion>) -> 
 
 /// The canonical JSON a version state hash covers.
 #[must_use]
-pub fn version_state_jcs(state: &StateHashInput<'_>) -> String {
+fn version_state_jcs(state: &StateHashInput<'_>) -> String {
     state_jcs(state, None)
 }
 
 /// The canonical JSON an edge state hash covers.
 #[must_use]
-pub fn edge_state_jcs(state: &StateHashInput<'_>, end_asserted_at: Assertion) -> String {
+fn edge_state_jcs(state: &StateHashInput<'_>, end_asserted_at: Assertion) -> String {
     state_jcs(state, Some(end_asserted_at))
 }
 

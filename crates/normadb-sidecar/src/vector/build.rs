@@ -26,7 +26,7 @@ pub fn build_vector(
 }
 
 /// [`build_vector`] with a different IVF threshold. Only for tests: a
-/// conforming sidecar uses [`IVF_THRESHOLD`].
+/// conforming sidecar uses 65,536 vectors.
 ///
 /// # Errors
 ///
