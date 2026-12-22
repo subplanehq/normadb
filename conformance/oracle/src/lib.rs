@@ -484,11 +484,6 @@ impl CanonicalOracle {
         self.edges.get(&e)
     }
 
-    /// Whether any commit of the manifest erases an item.
-    fn erased(&self, ty: &str, id: u64) -> bool {
-        self.erasures.get(ty).is_some_and(|m| m.contains_key(&id))
-    }
-
     fn erased_at(&self, ty: &str, id: u64, t: Tx) -> bool {
         self.erasures
             .get(ty)

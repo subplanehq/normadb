@@ -11,6 +11,11 @@ use crate::{CanonicalOracle, SegmentTables};
 const ERASED_SOURCE: &str = "urn:normadb:erased";
 
 impl CanonicalOracle {
+    /// Whether any commit of the manifest erases an item.
+    pub(crate) fn erased(&self, ty: &str, id: u64) -> bool {
+        self.erasures.get(ty).is_some_and(|m| m.contains_key(&id))
+    }
+
     /// Hides the content of every version and edge erased, or created by a
     /// batch withdrawn with `purge = true`, at any commit of the manifest
     /// (spec 01 §11, spec 03 §10): logical erasure hides content at every
