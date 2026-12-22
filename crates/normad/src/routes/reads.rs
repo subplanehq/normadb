@@ -566,7 +566,7 @@ pub(super) async fn changes(
     read_changes(&ctx, from_tx, limit, include_created_by).await
 }
 
-pub(super) async fn read_changes(
+async fn read_changes(
     ctx: &DbCtx,
     from_tx: u64,
     limit: usize,

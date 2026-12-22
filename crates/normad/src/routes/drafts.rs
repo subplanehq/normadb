@@ -136,20 +136,12 @@ async fn load_accessible(ctx: &DbCtx, id: &str) -> ApiResult<DraftRecord> {
     }
 }
 
-async fn draft_ctx(
-    st: &crate::state::AppState,
-    headers: &AuthHeaders,
-    db: &str,
-) -> ApiResult<DbCtx> {
-    write_ctx(st, headers, db).await
-}
-
 pub(super) async fn create(
     State(st): St,
     Path(db): Path<String>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
     check_interactive_bytes(body.bytes().len())?;
     let b: CreateDraftBody = body.parse()?;
     check_payload(&b.payload)?;
@@ -180,7 +172,7 @@ pub(super) async fn list(
     Path(db): Path<String>,
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, &headers, &db).await?;
+    let ctx = write_ctx(&st, &headers, &db).await?;
     let keys = ctx.db.store.list_drafts().await?;
     let mut out = Vec::with_capacity(keys.len());
     for (id, _) in keys {
@@ -205,7 +197,7 @@ pub(super) async fn get_draft(
     Path((db, id)): Path<(String, String)>,
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, &headers, &db).await?;
+    let ctx = write_ctx(&st, &headers, &db).await?;
     let d = load_accessible(&ctx, &id).await?;
     Reply::json(
         StatusCode::OK,
@@ -219,7 +211,7 @@ pub(super) async fn save(
     Path((db, id)): Path<(String, String)>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
     check_interactive_bytes(body.bytes().len())?;
     let b: SaveDraftBody = body.parse()?;
     check_payload(&b.payload)?;
@@ -269,7 +261,7 @@ pub(super) async fn delete_draft(
     Path((db, id)): Path<(String, String)>,
     headers: AuthHeaders,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, &headers, &db).await?;
+    let ctx = write_ctx(&st, &headers, &db).await?;
     let d = load_accessible(&ctx, &id).await?;
     ctx.db.store.delete_draft(&d.draft_id).await?;
     Reply::json(
@@ -400,7 +392,7 @@ pub(super) async fn preview(
     Path((db, id)): Path<(String, String)>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
     if !ctx.identity.has_permission(Permission::Read) {
         return Err(lacks_permission(&ctx.identity, &[Permission::Read]));
     }
@@ -462,7 +454,7 @@ pub(super) async fn submit(
     Path((db, id)): Path<(String, String)>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = draft_ctx(&st, body.headers(), &db).await?;
+    let ctx = write_ctx(&st, body.headers(), &db).await?;
     let _: super::dto::Empty = body.parse_opt()?;
     let header = header_key(body.headers())?;
     let d = load_accessible(&ctx, &id).await?;

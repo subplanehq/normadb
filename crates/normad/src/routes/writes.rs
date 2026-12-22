@@ -10,6 +10,7 @@ use normadb_write::build::staging::{save_batch_meta, save_upload_part, BUILT_FIL
 use normadb_write::build::{BatchMetadata, InputTable};
 use serde_json::json;
 
+use super::admin::admin_ctx;
 use super::dto::{Empty, OpenBatchBody, RollbackRequest};
 use super::{mime, sha_hex, Reply, St, StrictJson};
 use crate::batches::{self, parse_batch_id, BatchState, BatchStatus};
@@ -172,14 +173,7 @@ pub(super) async fn rollback(
     Path(db): Path<String>,
     body: StrictJson,
 ) -> ApiResult<Reply> {
-    let ctx = authorize(
-        &st,
-        body.headers(),
-        &db,
-        &[Permission::Admin],
-        Need::Committer,
-    )
-    .await?;
+    let ctx = admin_ctx(&st, body.headers(), &db).await?;
     let req: RollbackRequest = body.parse()?;
     let ids: Vec<BatchId> = req
         .batch_ids

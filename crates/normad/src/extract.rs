@@ -189,23 +189,6 @@ pub(crate) fn holds_any(held: &BTreeSet<Permission>, perms: &[Permission]) -> bo
     perms.iter().any(|p| held.contains(p))
 }
 
-/// `identity` scoped to database `db`: its `permissions` become `held` (the
-/// permissions it holds on `db`) and its `labels` the labels it holds on
-/// `db`.
-///
-/// # Errors
-///
-/// `invalid_request` when the scoped labels exceed the label limit.
-pub fn scope_identity(
-    mut identity: Identity,
-    db: &str,
-    held: BTreeSet<Permission>,
-) -> Result<Identity, ApiError> {
-    identity.labels = identity.labels_for(db)?;
-    identity.permissions = held;
-    Ok(identity)
-}
-
 /// Resolves `db` for a caller granted it ([`AuthHeaders`], checked before
 /// any store probe, so a caller without a grant never makes `normad` look a
 /// database up), reopening an evicted handle or opening one under
@@ -239,7 +222,11 @@ pub async fn authorize(
     if need == Need::Committer {
         state.make_room_for_committer(&handle);
     }
-    let identity = scope_identity(identity.clone(), db, held)?;
+    let identity = Identity {
+        labels: identity.labels_for(db)?,
+        permissions: held,
+        ..identity.clone()
+    };
     Ok(DbCtx {
         identity,
         db: handle,

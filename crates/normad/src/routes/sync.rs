@@ -4,12 +4,10 @@
 //! staged segment path. Both take a [`SyncRequest`] and answer with its
 //! [`SyncOutcome`] once the commit is durable.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use normadb_types::Identity;
 use normadb_write::commit::{execute_sync_bulk, execute_sync_wal, SyncOutcome, SyncRequest};
 
 use super::idempotency::{header_key, resolve_key};
@@ -66,23 +64,6 @@ fn respond(
     Reply::json(StatusCode::OK, o, Some(tx))
 }
 
-async fn run_wal(ctx: &DbCtx, req: &SyncRequest, identity: &Identity) -> ApiResult<SyncOutcome> {
-    let group = ctx.db.group_committer().await?;
-    let committer = Arc::clone(group.committer());
-    let out = Box::pin(execute_sync_wal(&group, &committer, req, identity)).await;
-    drop(group);
-    Ok(out?)
-}
-
-async fn run_bulk(ctx: &DbCtx, req: &SyncRequest, identity: &Identity) -> ApiResult<SyncOutcome> {
-    let committer = ctx.db.committer().await?;
-    let turn = ctx.db.commit_queue.lock().await;
-    let sync = || execute_sync_bulk(&committer, req, identity);
-    let out = ctx.db.flush_and_retry(&committer, sync).await;
-    drop(turn);
-    out
-}
-
 pub(super) async fn sync(
     State(st): St,
     Path(db): Path<String>,
@@ -101,7 +82,10 @@ pub(super) async fn sync(
         ));
     }
     let started = Instant::now();
-    let out = run_wal(&ctx, &req, &ctx.identity).await?;
+    let group = ctx.db.group_committer().await?;
+    let run = execute_sync_wal(&group, group.committer(), &req, &ctx.identity);
+    let out = Box::pin(run).await?;
+    drop(group);
     if committed(&out) {
         ctx.db.note_wal_written();
         if let Some(m) = ctx.db.metrics() {
@@ -119,6 +103,10 @@ pub(super) async fn sync_bulk(
     let ctx = write_ctx(&st, body.headers(), &db).await?;
     let req = prepare(&body)?;
     let started = Instant::now();
-    let out = run_bulk(&ctx, &req, &ctx.identity).await?;
+    let committer = ctx.db.committer().await?;
+    let turn = ctx.db.commit_queue.lock().await;
+    let run = || execute_sync_bulk(&committer, &req, &ctx.identity);
+    let out = ctx.db.flush_and_retry(&committer, run).await?;
+    drop(turn);
     respond(&st, &ctx, &out, "sync_bulk", started)
 }
