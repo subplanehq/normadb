@@ -3,8 +3,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt};
-use normadb_canonical::{EdgeRow, MentionRow};
+use normadb_canonical::MentionRow;
 use normadb_types::{EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId};
 use normadb_write::build::{blank_mention, blank_source, DatabaseSnapshot};
 
@@ -20,8 +19,6 @@ mod filter;
 
 pub(crate) use filter::validate;
 use filter::{EndMatches, Filter};
-
-const ROW_CONCURRENCY: usize = 16;
 
 /// Edges whose ends' nodes are read together to test an unexpanded prefix.
 const PREFIX_EDGE_CHUNK: usize = 1_024;
@@ -677,11 +674,8 @@ async fn edge_rows(
     max_bytes: u32,
 ) -> Result<(Vec<ScanEdgeRow>, u32)> {
     let heads = heads.get(..limit.min(heads.len())).unwrap_or_default();
-    let reads: Vec<_> = heads.iter().map(|h| view.edge_row(h.id)).collect();
-    let rows: Vec<Arc<EdgeRow>> = futures::stream::iter(reads)
-        .buffered(ROW_CONCURRENCY)
-        .try_collect()
-        .await?;
+    let ids: Vec<EdgeId> = heads.iter().map(|h| h.id).collect();
+    let rows = view.edge_rows(&ids).await?;
     let mut details = view.edge_details_batch(&rows, projection).await?;
     let mut dst_nodes = Vec::with_capacity(rows.len());
     for row in &rows {

@@ -12,8 +12,8 @@ use normadb_pack::model::ClosureProfileDef;
 use normadb_store::{is_missing_object, DatabaseStore, Head, Manifest};
 use normadb_types::jcs::{prefixed_jcs_sha256, CanonicalObject};
 use normadb_types::{
-    BatchId, Day, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result, Sha256,
-    StateHistoryPolicy, Tx,
+    BatchId, Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, NormaError, Permission, Result,
+    Sha256, StateHistoryPolicy, Tx,
 };
 use normadb_write::build::{
     load_segment_data, removal_reaches, CommitRequest, DatabaseSnapshot, Layered, LoadScope,
@@ -980,15 +980,14 @@ impl QueryEngine {
             )
             .await?;
         let want = usize::try_from(limit).unwrap_or(usize::MAX);
-        let mut entries = Vec::with_capacity(want.min(1_024));
-        let mut rows = Vec::with_capacity(want.min(1_024));
+        let mut listed = Vec::with_capacity(want.min(1_024));
         let mut next_cursor = None;
         let mut passed = 0u64;
         let mut read = VecDeque::new();
         loop {
             if read.is_empty() {
                 let left = usize::try_from(skip - passed.min(skip)).unwrap_or(usize::MAX);
-                let need = left.saturating_add(want + 1 - entries.len());
+                let need = left.saturating_add(want + 1 - listed.len());
                 let mut far = Vec::new();
                 while read.len() < need.min(TRAVERSE_READ_ENTRIES) {
                     let Some((eid, e)) = cursor.next_entry(view).await? else {
@@ -1010,20 +1009,25 @@ impl QueryEngine {
                 passed += 1;
                 continue;
             }
-            if entries.len() >= want {
+            if listed.len() >= want {
                 next_cursor = Some(encode_cursor(&key, passed)?);
                 break;
             }
             passed += 1;
+            let state = view.edge_state_out(&EdgeHead::of_entry(eid, &e, survivor, req.direction));
+            listed.push((raw, far, state));
+        }
+        let ids: Vec<EdgeId> = listed.iter().map(|(raw, ..)| raw.edge_id).collect();
+        let rows = view.edge_rows(&ids).await?;
+        let mut entries = Vec::with_capacity(listed.len());
+        for ((raw, far, state), e) in listed.into_iter().zip(&rows) {
             let kind = view
                 .pack()
                 .edge_kind_by_id(raw.kind)
                 .map(|k| k.name.clone())
                 .unwrap_or_default();
-            let state = view.edge_state_out(&EdgeHead::of_entry(eid, &e, survivor, req.direction));
-            let e = view.edge_row(eid).await?;
             entries.push(TraverseEntry {
-                edge_id: eid,
+                edge_id: raw.edge_id,
                 kind,
                 severity: raw.severity,
                 far: view.node_out(far).await?,
@@ -1036,7 +1040,6 @@ impl QueryEngine {
                 source: req.include_source.then(|| e.source.clone()),
                 details: EdgeDetails::default(),
             });
-            rows.push(e);
         }
         let mut details = view.edge_details_batch(&rows, &req.projection).await?;
         for entry in &mut entries {

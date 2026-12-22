@@ -431,15 +431,17 @@ pub(crate) async fn run(
         if context_omitted {
             reasons.push("context_omitted".to_owned());
         }
-        let mut variants = Vec::with_capacity(seed.variants.len());
-        for v in &seed.variants {
-            let row = view.version_row(v.vref).await?;
-            variants.push(VariantOut {
+        let variant_refs: Vec<VRef> = seed.variants.iter().map(|v| v.vref).collect();
+        let variants = seed
+            .variants
+            .iter()
+            .zip(view.version_rows(&variant_refs).await?)
+            .map(|(v, row)| VariantOut {
                 version_id: v.vref.vid,
                 variant: row.variant.clone(),
                 final_score: v.final_score,
-            });
-        }
+            })
+            .collect();
         out.items.push(EvidenceItem {
             rank,
             node: view.node_out(c.survivor).await?,
