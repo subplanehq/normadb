@@ -181,20 +181,15 @@ pub async fn compact_once(db: &DbHandle, min_segments: Option<usize>) -> RunResu
     if rebuild_stale_sidecars_once(db).await? == MaintenanceOutcome::Ok {
         return Ok(MaintenanceOutcome::Ok);
     }
-    let (mut head, _) = match db.head().await {
-        Ok(h) => h,
+    let state = match db.head_state().await {
+        Ok(s) => s,
         Err(e) if is_empty_db(&e) => return Ok(MaintenanceOutcome::Skipped),
         Err(e) => return Err(e),
     };
-    if !head.wal.is_empty() {
-        let committer = db.committer().await?;
-        db.flush_wal_now(&committer).await?;
-        head = db.head().await?.0;
-    }
-    let state = db.head_state().await?;
-    if state.tx() != Some(head.tx) {
+    let Some(tx) = state.tx() else {
         return Ok(MaintenanceOutcome::Skipped);
-    }
+    };
+    let (head, _) = db.store.read_manifest_arc(tx).await?;
     let snap = state.snapshot();
     let plan = select_compaction_plan(&head, snap, TimestampUs::now()).or_else(|| {
         min_segments

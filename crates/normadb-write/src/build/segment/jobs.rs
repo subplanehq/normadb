@@ -389,7 +389,14 @@ fn lexical_field_stats(tokens: &[Vec<String>]) -> LexicalFieldStats {
     }
 }
 
-pub(super) fn lexical_stats_only(
+/// What `data` contributes to the head's `lexical_stats`, from the rows
+/// alone: the statistics its lexical sidecars would report, whatever the
+/// row order.
+///
+/// # Errors
+///
+/// `corrupt` for a passage without its version, its text or a valid span.
+pub fn lexical_stats_only(
     analyzers: &PackAnalyzers,
     data: &SegmentData,
 ) -> Result<BTreeMap<String, LexicalFieldStats>> {

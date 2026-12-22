@@ -12,7 +12,9 @@ use crate::content::{created_batch, edge_has_content, version_has_content, Remov
 /// purged items (W9), and the node row of an erased node or node
 /// attributes that lies in a segment older than every segment that may
 /// hold the erasure record (compaction outputs always take a fresh, higher
-/// segment ID, so a stripped node row never stays flagged). A segment
+/// segment ID, so a stripped node row never stays flagged). A record still
+/// in the write-ahead log flags its node once a flush gives it a segment,
+/// so the node's segment is rewritten once. A segment
 /// whose `ids.added_vectors` range holds a removed version is flagged by
 /// the same rule, as its vector rows are not in the snapshot. URI aliases,
 /// reviews of erased items and added vectors are found from the segment
@@ -38,7 +40,6 @@ pub(crate) fn segments_with_removed_content(
             .iter()
             .filter(|s| s.tx_min <= tx && tx <= s.tx_max)
             .map(|s| s.id)
-            .chain(manifest.wal.iter().filter(|w| w.tx == tx).map(|w| w.id))
             .max()
     };
     let carriers: Vec<(SegmentId, [u64; 2])> = manifest
@@ -177,22 +178,33 @@ pub(crate) fn key_activity(snap: &dyn SnapshotView, key: &VersionKey) -> Option<
         .max()
 }
 
-/// The latest commit `<= manifest.tx` that no live segment other than
-/// `seg` can carry a row of (no other segment's `[tx_min, tx_max]` contains
+/// The commit ranges live entries can carry rows of: segments by ID, and
+/// write-ahead log entries. The latest end comes first.
+fn row_ranges(manifest: &Manifest) -> Vec<(SegmentId, Tx, Tx)> {
+    let segments = manifest.segments.iter().map(|s| (s.id, s.tx_min, s.tx_max));
+    let logged = manifest.wal.iter().map(|w| (w.id, w.tx, w.tx));
+    let mut out: Vec<_> = segments.chain(logged).collect();
+    out.sort_unstable_by_key(|r| std::cmp::Reverse(r.2));
+    out
+}
+
+/// The latest commit `<= head` that no live entry other than `seg` can
+/// carry a row of (none of the other `ranges`, [`row_ranges`], contains
 /// it), or `None`. A rewrite of `seg` alone gets an output `tx_max` at or
 /// after it, so every override triggered by a commit before it is folded.
-fn rewrite_horizon(manifest: &Manifest, seg: SegmentId) -> Option<Tx> {
-    let mut c = manifest.tx.get();
-    'search: while c > 0 {
-        for s in manifest.segments.iter().filter(|s| s.id != seg) {
-            if s.tx_min.get() <= c && c <= s.tx_max.get() {
-                c = s.tx_min.get() - 1;
-                continue 'search;
-            }
+pub(super) fn rewrite_horizon(
+    head: Tx,
+    ranges: &[(SegmentId, Tx, Tx)],
+    seg: SegmentId,
+) -> Option<Tx> {
+    let mut free = head.get();
+    for (_, lo, hi) in ranges.iter().filter(|r| r.0 != seg) {
+        if hi.get() < free {
+            break;
         }
-        return Tx::new(c);
+        free = free.min(lo.get().saturating_sub(1));
     }
-    None
+    Tx::new(free)
 }
 
 /// Per live segment: (versions held, versions overridden by the state patch
@@ -211,8 +223,8 @@ fn rewrite_horizon(manifest: &Manifest, seg: SegmentId) -> Option<Tx> {
 ///   rewrite, so it does not count;
 /// * an override triggered at or after the segment's [`rewrite_horizon`]
 ///   survives a rewrite (the output's `tx_max` must stay below a commit
-///   whose rows live in another segment), so it counts only once a later
-///   commit makes it foldable.
+///   whose rows live in another segment or log entry), so it counts only
+///   once a later commit makes it foldable.
 ///
 /// Otherwise such a segment would be rewritten forever.
 pub(super) fn patch_pressure(
@@ -224,10 +236,11 @@ pub(super) fn patch_pressure(
         .iter()
         .map(|s| (s.id, (u64::from(s.rows.versions), 0, 0, 0)))
         .collect();
+    let ranges = row_ranges(manifest);
     let horizon: BTreeMap<SegmentId, Option<Tx>> = manifest
         .segments
         .iter()
-        .map(|s| (s.id, rewrite_horizon(manifest, s.id)))
+        .map(|s| (s.id, rewrite_horizon(manifest.tx, &ranges, s.id)))
         .collect();
     let folds = |s: &SegmentEntry, trigger: Option<Tx>| {
         trigger.is_some_and(|t| {

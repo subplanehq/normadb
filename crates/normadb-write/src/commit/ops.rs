@@ -10,7 +10,7 @@ use normadb_canonical::{
     EdgeStateRow, MentionStateRow, NodeStateRow, ReviewRow, VersionStateRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
-use normadb_store::{LexicalFieldStats, Manifest, SegmentEntry};
+use normadb_store::{Manifest, SegmentEntry};
 use normadb_types::{
     BatchId, CommitKind, DbSettings, ErrorCode, ErrorDetail, Identity, Lifecycle, NormaError,
     Permission, Result, ReviewId, SegmentId, Sha256, TargetType, Tx,
@@ -24,6 +24,7 @@ use crate::commit::context::{edge_alive, node_kind, version_alive};
 use crate::commit::patches::materialize_patches;
 use crate::commit::reviews::{evaluate, ReviewSubject};
 use crate::commit::validate::ValidationMode;
+use crate::commit::wal_commit::LexicalStatsDelta;
 
 /// One review in a `POST /reviews` request (spec 08 §6.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -703,37 +704,47 @@ impl Committer {
         Ok((m, sha))
     }
 
-    /// Swaps compacted segments in (spec 03 §8, spec 07 §3). The removed
-    /// segments must be live with `tx_max <= base_tx`; the added segments
-    /// must be new, with IDs below `next.segment_id` (reserved earlier).
+    /// Swaps compacted segments in (spec 03 §8, spec 07 §3), built from the
+    /// state of the commit `base`. The removed segments must be live with
+    /// `tx_max <= base.tx`; the added segments must be new, with IDs below
+    /// `next.segment_id` (reserved earlier), and the head must still have
+    /// the pack and layout epoch their sidecars were built under.
     /// State patches are computed for the added segments; there is no
-    /// change log because no fact changes.
+    /// change log because no fact changes. `stats` is applied to the
+    /// `lexical_stats` of the head the commit lands on, so the totals of a
+    /// commit made during the build are kept. The write-ahead log stays as
+    /// it is: the patches of the added segments hold every change its
+    /// entries make to their rows, and a delta patch naming a removed
+    /// segment no longer applies.
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a `base_tx` beyond the head, no removed
-    /// segment or an added segment that is live or unreserved, `conflict`
-    /// (rules `compaction_base`, `compaction_removed`) for removed segments
-    /// that are too new or not live, `not_committer` when fenced out, and
-    /// store errors.
+    /// `invalid_request` for a `base` beyond the head, no removed segment
+    /// or an added segment that is live or unreserved, `conflict` (rules
+    /// `compaction_base`, `compaction_removed`) for removed segments that
+    /// are too new or not live, `conflict` (rule `pack_changed`, cured by a
+    /// new build) when the pack or layout epoch changed after `base`,
+    /// `not_committer` when fenced out, and store errors.
     pub async fn commit_compaction(
         &self,
-        base_tx: Tx,
+        base: &Manifest,
         removed_segment_ids: &[SegmentId],
         added_segments: Vec<SegmentEntry>,
-        new_lexical_stats: Option<BTreeMap<String, LexicalFieldStats>>,
+        stats: &LexicalStatsDelta,
     ) -> Result<(Manifest, Sha256)> {
         let mut st = self.lock().await;
         let (head, sha) = self.load_head(&mut st).await?;
-        if !head.wal.is_empty() {
-            return Err(crate::commit::wal_commit::wal_flush_required(format!(
-                "the write-ahead log holds {} entries; flush it before compacting segments",
-                head.wal.len()
-            )));
-        }
         let store = &**self.store();
+        let base_tx = base.tx;
         if base_tx > head.tx {
             return Err(NormaError::invalid_request("base_tx is beyond the head"));
+        }
+        if (head.pack.sha256, head.layout_epoch) != (base.pack.sha256, base.layout_epoch) {
+            return Err(conflict(
+                "pack_changed",
+                format!("the pack or layout epoch changed after base_tx {base_tx}"),
+                json!({"pack": head.pack.sha256, "layout_epoch": head.layout_epoch}),
+            ));
         }
         let removed: BTreeSet<SegmentId> = removed_segment_ids.iter().copied().collect();
         if removed.is_empty() {
@@ -791,9 +802,7 @@ impl Committer {
         )
         .await?;
         m.segments = segments;
-        if let Some(stats) = new_lexical_stats {
-            m.lexical_stats = stats;
-        }
+        stats.apply(&mut m.lexical_stats);
         m.summary.extra.insert(
             "compaction".to_owned(),
             json!({

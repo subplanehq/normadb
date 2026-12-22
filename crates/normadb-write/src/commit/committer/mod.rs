@@ -328,6 +328,7 @@ pub struct Committer {
     pub(crate) coalesce_ms: AtomicU32,
     state: tokio::sync::Mutex<State>,
     flush: tokio::sync::Mutex<()>,
+    compaction: tokio::sync::Mutex<()>,
     flush_hook: parking_lot::RwLock<Option<Arc<dyn WalFlushHook>>>,
 }
 

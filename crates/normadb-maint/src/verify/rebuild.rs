@@ -18,6 +18,11 @@
 //!   need none at the head. A patch written at commit `t` covers the
 //!   write-ahead log entries at or below `t`; later entries' changes are
 //!   carried by their delta patches.
+//! * **Lexical totals.** Once every sidecar matches, the head's
+//!   `lexical_stats` must equal the sum of what each live segment and
+//!   write-ahead log entry contributes, computed from its rows. Lexical
+//!   scores use these totals. Compacting every segment while the log is
+//!   empty, or a layout rebuild, corrects totals that are too low.
 //! * **Block digests.** Every live segment's block digests sidecar is
 //!   rebuilt from the bytes of the canonical files and sidecars it covers,
 //!   read straight from the store, and compared with the recorded hash. A
@@ -33,25 +38,29 @@
 //! identical to a sequential run. Rebuilds themselves stay sequential: each
 //! holds a whole segment in memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::container::NrmxLayout;
 use normadb_sidecar::RowsSidecar;
 use normadb_store::{
-    is_missing_object, DatabaseStore, FileDigests, Manifest, SegmentDigests, SegmentEntry,
+    is_missing_object, DatabaseStore, FileDigests, LexicalFieldStats, Manifest, SegmentDigests,
+    SegmentEntry,
 };
 use normadb_types::{LayoutEpoch, NormaError, Result, SegmentId, Sha256, Tx};
 use normadb_write::build::segment::{
-    load_segment_data, load_wal_data, rebuild_segment_sidecars_from_canonical, LoadScope,
+    lexical_stats_only, load_segment_data, load_wal_data, rebuild_segment_sidecars_from_canonical,
+    LoadScope,
 };
-use normadb_write::build::DatabaseSnapshot;
+use normadb_write::build::{DatabaseSnapshot, PackAnalyzers};
 use normadb_write::commit::{
     rebuild_segment_patch, rebuild_wal_delta_patch, segment_patch_overrides,
 };
 
 use super::{CheckResult, Issues, VerifyCheck};
-use crate::content::{load_segments_ordered, pack_for, read_pack_by_hash, rows_of, snapshot_of};
+use crate::content::{
+    add_stats, load_segments_ordered, pack_for, read_pack_by_hash, rows_of, snapshot_of,
+};
 use crate::fanout::{join_ordered, IO_CONCURRENCY};
 
 /// The most sidecar bytes a stale check reads: one header.
@@ -436,7 +445,8 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
         }
     };
     let mut packs: BTreeMap<Sha256, DomainPack> = BTreeMap::new();
-    packs.insert(head.pack.sha256, head_pack);
+    packs.insert(head.pack.sha256, head_pack.clone());
+    let mut totals = BTreeMap::new();
     for seg in &head.segments {
         let target = format!("segment {}", seg.id);
         let sha = build_pack_of(store, seg).await.unwrap_or(head.pack.sha256);
@@ -489,6 +499,7 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
             );
         }
         let rebuilt = built.hashes();
+        add_stats(&mut totals, &built.lexical_stats);
         drop(built);
         let recorded: BTreeMap<&str, _> = seg.index.iter().map(|f| (f.name.as_str(), f)).collect();
         for name in rebuilt.keys() {
@@ -568,8 +579,48 @@ pub(super) async fn check_rebuild(store: &DatabaseStore, head: &Manifest) -> Che
         }
         check_digests(store, seg, &mut is).await;
     }
+    if is.list.is_empty() {
+        check_lexical_totals(store, head, &head_pack, totals, &mut is).await;
+    }
     check_patches(store, head, &mut packs, &mut is).await;
     is.finish(VerifyCheck::Rebuild)
+}
+
+/// Compares the head's `lexical_stats` with `totals`, the contributions of
+/// the live segments, plus those of the write-ahead log entries. A field
+/// without documents equals an absent one.
+async fn check_lexical_totals(
+    store: &DatabaseStore,
+    head: &Manifest,
+    pack: &DomainPack,
+    mut totals: BTreeMap<String, LexicalFieldStats>,
+    is: &mut Issues,
+) {
+    let logged = async {
+        let analyzers = PackAnalyzers::compile(pack)?;
+        for w in &head.wal {
+            let data = load_wal_data(store, w).await?;
+            add_stats(&mut totals, &lexical_stats_only(&analyzers, &data)?);
+        }
+        Ok::<_, NormaError>(())
+    };
+    if let Err(e) = logged.await {
+        is.add("lexical_stats", None, e.message().to_owned());
+        return;
+    }
+    is.checked += 1;
+    let fields: BTreeSet<&String> = totals.keys().chain(head.lexical_stats.keys()).collect();
+    for field in fields {
+        let rows = totals.get(field).copied().unwrap_or_default();
+        let recorded = head.lexical_stats.get(field).copied().unwrap_or_default();
+        if rows != recorded {
+            is.add(
+                "lexical_stats",
+                field.clone(),
+                format!("the rows hold {rows:?}, the manifest records {recorded:?}"),
+            );
+        }
+    }
 }
 
 /// Rebuilds the block digests sidecar of `seg` from the files it covers,

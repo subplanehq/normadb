@@ -186,6 +186,9 @@ async fn compaction_plans_on_the_head_state_of_the_committer_or_the_engine() {
     for n in 1..=3 {
         c.stage_build_and_commit(&batch(n), &who).await.unwrap();
     }
+    c.commit_wal_batch(GroupOp::new(batch(4), who))
+        .await
+        .unwrap();
     let (head, _) = db.head().await.unwrap();
     let state = db.head_state().await.unwrap();
     assert!(matches!(state, HeadState::Committer(_)));
@@ -201,6 +204,10 @@ async fn compaction_plans_on_the_head_state_of_the_committer_or_the_engine() {
     let (after, _) = db.head().await.unwrap();
     assert_eq!(after.kind, CommitKind::Compaction);
     assert!(after.segments.len() < head.segments.len());
+    assert_eq!(
+        after.wal, head.wal,
+        "compaction leaves the log to the flush"
+    );
     let state = db.head_state().await.unwrap();
     assert_eq!(state.tx(), Some(after.tx));
 }

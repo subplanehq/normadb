@@ -27,7 +27,7 @@ use super::planning::{
     entry_of, group_kind, rule_error, wal_bytes, Admitted, AttemptEnd, FreshOp, Group, WalInput,
     BACKPRESSURE_RULE, MAX_WAL_ATTEMPTS,
 };
-use super::state::{batch_state_hashes_by_batch, sub_stats, LexicalStatsDelta};
+use super::state::{batch_state_hashes_by_batch, LexicalStatsDelta};
 
 impl Committer {
     pub(super) async fn wal_attempt(
@@ -590,8 +590,7 @@ impl Committer {
         .await?;
         m.segments = segments;
         m.wal = head.wal[flushed.len()..].to_vec();
-        sub_stats(&mut m.lexical_stats, &stats.removed);
-        add_stats(&mut m.lexical_stats, &stats.added);
+        stats.apply(&mut m.lexical_stats);
         m.summary.extra.insert(
             "wal_flush".to_owned(),
             json!({

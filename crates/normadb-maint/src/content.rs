@@ -33,7 +33,7 @@ use normadb_canonical::{
 };
 use normadb_pack::DomainPack;
 use normadb_sidecar::RowsSidecar;
-use normadb_store::{layout, DatabaseStore, Manifest, SegmentEntry};
+use normadb_store::{layout, DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{
     erased_node_uri, EdgeId, MentionId, NodeId, NormaError, Result, SegmentId, Sha256, TargetType,
     Tx, VersionId,
@@ -47,6 +47,40 @@ use normadb_write::build::{
 };
 
 use crate::fanout::{try_join_ordered, IO_CONCURRENCY};
+
+/// Adds the statistics `from` to `into`.
+pub(crate) fn add_stats(
+    into: &mut BTreeMap<String, LexicalFieldStats>,
+    from: &BTreeMap<String, LexicalFieldStats>,
+) {
+    for (f, s) in from {
+        let e = into.entry(f.clone()).or_default();
+        e.docs = e.docs.saturating_add(s.docs);
+        e.total_len = e.total_len.saturating_add(s.total_len);
+    }
+}
+
+/// Appends the rows `d` to `into`, table by table.
+pub(crate) fn merge_into(into: &mut SegmentData, d: SegmentData) {
+    into.nodes.extend(d.nodes);
+    into.uri_aliases.extend(d.uri_aliases);
+    into.node_state.extend(d.node_state);
+    into.versions.extend(d.versions);
+    into.text_blocks.extend(d.text_blocks);
+    into.version_state.extend(d.version_state);
+    into.passages.extend(d.passages);
+    for (space, rows) in d.vectors {
+        into.vectors.entry(space).or_default().extend(rows);
+    }
+    into.edges.extend(d.edges);
+    into.edge_state.extend(d.edge_state);
+    into.mentions.extend(d.mentions);
+    into.mention_state.extend(d.mention_state);
+    into.reviews.extend(d.reviews);
+    into.acl_sets.extend(d.acl_sets);
+    into.erasures.extend(d.erasures);
+    into.withdrawals.extend(d.withdrawals);
+}
 
 /// Loads `scope` of every segment concurrently (bounded), in input order.
 /// On failure, returns the ID and error of the earliest failing segment in
@@ -92,6 +126,18 @@ pub(crate) async fn load_segment_map(
     scope: LoadScope,
 ) -> Result<BTreeMap<SegmentId, SegmentData>> {
     load_segments_ordered(store, segments, scope)
+        .await
+        .map(|v| v.into_iter().collect())
+        .map_err(|(_, e)| e)
+}
+
+/// As [`load_live_ordered`], by ID; a failure returns the error alone.
+pub(crate) async fn load_live_map(
+    store: &DatabaseStore,
+    head: &Manifest,
+    scope: LoadScope,
+) -> Result<BTreeMap<SegmentId, SegmentData>> {
+    load_live_ordered(store, head, scope)
         .await
         .map(|v| v.into_iter().collect())
         .map_err(|(_, e)| e)

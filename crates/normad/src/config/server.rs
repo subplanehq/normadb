@@ -64,6 +64,7 @@ pub struct MaintenanceConfig {
     pub verify_interval_secs: Option<u64>,
     /// Flush the write-ahead log to a level-0 segment this often, when the
     /// database's `wal.flush_max_*` thresholds are met.
+    /// Defaults to the compaction interval.
     #[serde(default)]
     pub wal_flush_interval_secs: Option<u64>,
     /// When the database's compaction policy picks nothing but at least
@@ -150,10 +151,13 @@ impl MaintenanceConfig {
         interval(self.verify_interval_ms, self.verify_interval_secs)
     }
 
-    /// The write-ahead log flush loop's interval, when enabled.
+    /// The write-ahead log flush loop's interval, when enabled. Without one
+    /// of its own the loop takes the compaction loop's: compaction rewrites
+    /// segments only, so erased content in the log would otherwise stay.
     #[must_use]
     pub fn wal_flush_interval(&self) -> Option<std::time::Duration> {
         interval(self.wal_flush_interval_ms, self.wal_flush_interval_secs)
+            .or_else(|| self.compact_interval())
     }
 
     /// Whether any loop is enabled.

@@ -27,7 +27,7 @@ use normad::{
 };
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, DeletingMarker, ObjectStoreClient, DRAFT_FORMAT};
-use normadb_types::Permission;
+use normadb_types::{DbSettings, Permission, WalSettings};
 use normadb_write::commit::create_database;
 use serde_json::{json, Value};
 
@@ -60,8 +60,13 @@ fn root_config(root: &Path) -> ServerConfig {
 }
 
 async fn seed(root: &Path, name: &str) -> DatabaseStore {
+    seed_with(root, name, None).await
+}
+
+async fn seed_with(root: &Path, name: &str, settings: Option<DbSettings>) -> DatabaseStore {
     let store = DatabaseStore::new(ObjectStoreClient::local_fs(root.join(name)).unwrap());
-    create_database(&store, &DomainPack::parse(LEGAL).unwrap(), None, "seeder")
+    let pack = DomainPack::parse(LEGAL).unwrap();
+    create_database(&store, &pack, settings, "seeder")
         .await
         .unwrap();
     store
@@ -646,13 +651,20 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+async fn seed_quick(root: &Path, name: &str) {
+    let settings = DbSettings {
+        grace_secs: 1,
+        wal: WalSettings {
+            flush_max_age_secs: 1,
+            ..WalSettings::default()
+        },
+        ..DbSettings::default()
+    };
+    seed_with(root, name, Some(settings)).await;
+}
+
 async fn commit_two_and_erase_one(c: &Client, root: &Path, db: &str) -> Vec<PathBuf> {
-    c.post(
-        "/v1/databases",
-        &json!({"name": db, "pack_toml": LEGAL, "settings": {"grace_secs": 1}}),
-    )
-    .await
-    .ok(201);
+    seed_quick(root, db).await;
     let versions = vec![
         tversion("v1", TS1, T_ORIG, "2020-01-01", None),
         tversion("v2", TS2, T_OVERTIME, "2020-01-01", None),
@@ -692,14 +704,49 @@ async fn an_erased_tenant_is_swept_after_the_grace_and_then_left_alone() {
         erased.iter().all(|f| !f.exists())
     })
     .await;
-    eventually("the swept tenant is still queued", || {
-        !server.state().dirty_queue().contains("t15")
+    let visits = || {
+        [
+            MaintenanceTask::WalFlush,
+            MaintenanceTask::Compact,
+            MaintenanceTask::Gc,
+        ]
+        .map(|task| runs(&server, "t15", task))
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let before = visits();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if visits() == before && !server.state().dirty_queue().contains("t15") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the swept tenant is still visited"
+        );
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn content_erased_in_the_log_is_swept_without_a_flush_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(maintained_config(dir.path(), compact_and_gc())).await;
+    let c = Client::new(server.addr(), Some("alice-token"));
+    seed_quick(dir.path(), "t19").await;
+    let write = json!({
+        "nodes": [tnode(TS1)],
+        "versions": [tversion("v1", TS1, T_ORIG, "2020-01-01", None)]
+    });
+    let out = resent(|| c.post("/v1/db/t19/mutate", &write)).await.ok(200);
+    let id = out["assigned"]["versions"]["v1"].clone();
+    let logged = files_in(&dir.path().join("t19/wal"));
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let erase = json!({"targets": [{"type": "version", "id": id}], "reason": "request"});
+    resent(|| c.post("/v1/db/t19/erase", &erase)).await.ok(200);
+    eventually("the erased content is still in the log", || {
+        logged.iter().all(|f| !f.exists())
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let settled = runs(&server, "t15", MaintenanceTask::Gc);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(runs(&server, "t15", MaintenanceTask::Gc), settled);
     server.shutdown().await;
 }
 

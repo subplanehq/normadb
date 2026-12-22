@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_canonical::VectorRow;
-use normadb_store::{LexicalFieldStats, Manifest, SegmentEntry};
+use normadb_store::{Manifest, SegmentEntry};
 use normadb_types::{EdgeId, MentionId, NodeId, SegmentId, Tx, VersionId, VersionKey};
 use normadb_write::build::segment::SegmentData;
 use normadb_write::build::SnapshotView;
@@ -68,29 +68,6 @@ impl Protected {
             .extend(d.mention_state.iter().map(|r| r.mention_id));
         self.mentions
             .extend(d.edges.iter().filter_map(|e| e.dst_mention));
-    }
-}
-
-pub(super) fn add_stats(
-    into: &mut BTreeMap<String, LexicalFieldStats>,
-    from: &BTreeMap<String, LexicalFieldStats>,
-) {
-    for (f, s) in from {
-        let e = into.entry(f.clone()).or_default();
-        e.docs = e.docs.saturating_add(s.docs);
-        e.total_len = e.total_len.saturating_add(s.total_len);
-    }
-}
-
-pub(super) fn sub_stats(
-    into: &mut BTreeMap<String, LexicalFieldStats>,
-    from: &BTreeMap<String, LexicalFieldStats>,
-) {
-    for (f, s) in from {
-        if let Some(e) = into.get_mut(f) {
-            e.docs = e.docs.saturating_sub(s.docs);
-            e.total_len = e.total_len.saturating_sub(s.total_len);
-        }
     }
 }
 

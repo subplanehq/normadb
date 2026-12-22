@@ -1,17 +1,30 @@
 //! Compaction: logical neutrality, policy, content removal and state
 //! history pruning (spec 07 §2).
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
+)]
+
 mod common;
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::Arc;
 
+use common::pausing::{pausing_db, PausingStore};
 use common::*;
 use normadb_maint::{
-    compact_all, compact_segments, execute_compaction, select_compaction_plan, verify,
-    CompactionReason, VerifyCheck, VerifyReport,
+    apply_pack_change, compact_all, compact_segments, execute_compaction, execute_wal_flush,
+    run_erasure_pipeline, select_compaction_plan, select_wal_flush_plan, verify, CompactionReason,
+    VerifyCheck, VerifyReport, WalFlushTrigger,
 };
+use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
+use normadb_query::QueryEngine;
+use normadb_store::DatabaseStore;
 use normadb_types::{DbSettings, StateHistoryPolicy, TargetType, TimestampUs, VersionId};
 use normadb_write::build::DatabaseSnapshot;
+use normadb_write::commit::{is_retryable_conflict, Committer, GroupOp};
 use serde_json::json;
 
 fn assert_passed(r: &VerifyReport) {
@@ -262,7 +275,6 @@ async fn state_history_prunes_old_superseded_rows_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_logged_state_change_after_compaction_tombstones_only_the_segments_indexing_its_edge() {
-    use normadb_write::commit::GroupOp;
     let db = db(LEGAL).await;
     let o = db
         .ok(&B::new()
@@ -273,18 +285,14 @@ async fn a_logged_state_change_after_compaction_tombstones_only_the_segments_ind
             .edge("c", "cites", "/s/0", "/s/1", json!({})))
         .await;
     let e = eid(&o, "c").get();
-    let logged = |b: B| db.c.commit_wal_batch(GroupOp::new(b.0, alice()));
-    logged(B::new().change("edge", e, json!({"tier": "reviewed"})))
-        .await
-        .unwrap();
+    logged(&db, B::new().change("edge", e, json!({"tier": "reviewed"}))).await;
     let plan = compact_all(&db.head().await).unwrap();
+    flush_log(&db).await;
     execute_compaction(&db.c, &plan).await.unwrap();
     let head = db.head().await;
     assert!(head.wal.is_empty());
     assert!(head.segments.len() >= 2, "{:?}", head.segments);
-    logged(B::new().change("edge", e, json!({"tier": "machine"})))
-        .await
-        .unwrap();
+    logged(&db, B::new().change("edge", e, json!({"tier": "machine"}))).await;
     let r = fresh_engine(&db)
         .lookup(
             &reader(&[]),
@@ -293,4 +301,291 @@ async fn a_logged_state_change_after_compaction_tombstones_only_the_segments_ind
         .await;
     assert!(r.is_ok(), "{r:?}");
     assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+fn section(i: usize) -> B {
+    let uri = format!("/s/reg/{i}");
+    B::new()
+        .node(&uri, "statute_section", json!({"issuer": "agency"}))
+        .vp(
+            "v",
+            &uri,
+            &format!("Rule {i} on wages and hours."),
+            json!({}),
+        )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bulk_commit_landing_before_the_compaction_commit_keeps_its_lexical_totals() {
+    let (db, paused) = pausing_db(LEGAL).await;
+    db.ok(&section(0)).await;
+    db.ok(&section(1)).await;
+    let plan = compact_all(&db.head().await).unwrap();
+    let (building, finish_build) = paused.hold_next("segments/");
+    let race = async {
+        building.await.unwrap();
+        let (committing, land) = paused.hold_next("manifests/");
+        let b = section(2);
+        let bulk = async {
+            tokio::join!(db.ok(&b), async {
+                committing.await.unwrap();
+                finish_build.send(()).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                land.send(()).unwrap();
+            })
+        };
+        bulk.await;
+    };
+    let (compacted, ()) = tokio::join!(execute_compaction(&db.c, &plan), race);
+    compacted.unwrap();
+    let head = db.head().await;
+    assert_eq!(head.segments.len(), 2);
+    let passages: u64 = head
+        .segments
+        .iter()
+        .map(|s| u64::from(s.rows.passages))
+        .sum();
+    assert!(!head.lexical_stats.is_empty());
+    for (field, stats) in &head.lexical_stats {
+        assert_eq!(stats.docs, passages, "{field}: {:?}", head.lexical_stats);
+    }
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_change_during_a_compaction_build_refuses_its_output() {
+    let (db, paused) = pausing_db(LEGAL).await;
+    db.ok(&section(0)).await;
+    db.ok(&section(1)).await;
+    let plan = compact_all(&db.head().await).unwrap();
+    let new_pack = DomainPack::parse(&LEGAL.replace("authority = 80", "authority = 85")).unwrap();
+    assert!(matches!(
+        classify_pack_change(&db.pack, &new_pack).unwrap(),
+        PackChangeResult::Layout { .. }
+    ));
+    let (building, finish_build) = paused.hold_next("segments/");
+    let change = async {
+        building.await.unwrap();
+        apply_pack_change(&db.c, &new_pack).await.unwrap();
+        finish_build.send(()).unwrap();
+    };
+    let (compacted, ()) = tokio::join!(execute_compaction(&db.c, &plan), change);
+    let e = compacted.unwrap_err();
+    assert!(is_retryable_conflict(&e), "{e:?}");
+    let head = db.head().await;
+    assert_eq!(head.pack.sha256, new_pack.hash());
+    assert_eq!(head.segments.len(), 2);
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+
+    execute_compaction(&db.c, &plan).await.unwrap();
+    assert_eq!(db.head().await.segments.len(), 1);
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+async fn logged(db: &Db, b: B) {
+    db.c.commit_wal_batch(GroupOp::new(b.0, alice()))
+        .await
+        .unwrap();
+}
+
+async fn flush_log(db: &Db) {
+    while let Some(plan) =
+        select_wal_flush_plan(&db.head().await, WalFlushTrigger::Force, TimestampUs::now())
+    {
+        execute_wal_flush(&db.c, &plan).await.unwrap();
+    }
+}
+
+/// `db` opened again by a new process: new caches, committer and engine.
+async fn reopened(db: Db) -> Db {
+    let store = Arc::new(DatabaseStore::new(db.store.client().clone()));
+    Db {
+        c: Committer::start(Arc::clone(&store), "writer-2")
+            .await
+            .unwrap(),
+        engine: QueryEngine::new(Arc::clone(&store)).with_today(today()),
+        store,
+        pack: db.pack,
+    }
+}
+
+/// The stored objects whose bytes hold `needle`.
+async fn objects_holding(store: &DatabaseStore, needle: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for meta in store.client().list_prefix("").await.unwrap() {
+        let bytes = store.client().get(&meta.path).await.unwrap();
+        if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+            out.push(meta.path);
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_writes_during_a_compaction_build_neither_refuse_it_nor_get_lost() {
+    let secret = "Ada Lovelace-Byron sealed wage rule.";
+    let (db, paused) = pausing_db(LEGAL).await;
+    let o = db
+        .ok(&section(0)
+            .node("/p/sealed", "statute_section", json!({}))
+            .vp("sealed", "/p/sealed", secret, json!({}))
+            .edge("cites", "cites", "/s/reg/0", "/p/sealed", json!({})))
+        .await;
+    db.ok(&section(1)).await;
+    logged(&db, section(2)).await;
+    let uris: Vec<String> = (0..5).map(|i| format!("/s/reg/{i}")).collect();
+    let plan = compact_all(&db.head().await).unwrap();
+    let (building, finish_build) = paused.hold_next("segments/");
+    let writes = async {
+        building.await.unwrap();
+        logged(&db, section(3)).await;
+        logged(
+            &db,
+            B::new()
+                .change("version", vid(&o, "v").get(), json!({"tier": "reviewed"}))
+                .change("edge", eid(&o, "cites").get(), json!({"tier": "reviewed"})),
+        )
+        .await;
+        logged(
+            &db,
+            B::new()
+                .vp(
+                    "later",
+                    "/s/reg/0",
+                    "Rule 0 as amended.",
+                    json!({"state": {"valid_from": "2010-01-01", "tier": "machine"}}),
+                )
+                .erase("version", vid(&o, "sealed").get(), false),
+        )
+        .await;
+        let before = read_fingerprint(&fresh_engine(&db), &uris).await;
+        finish_build.send(()).unwrap();
+        before
+    };
+    let (compacted, before) = tokio::join!(execute_compaction(&db.c, &plan), writes);
+    let out = compacted.unwrap();
+    let head = db.head().await;
+    assert_eq!(head.segments.len(), 1, "the two segments merged");
+    assert_eq!(head.wal.len(), 4, "every logged write stays in the log");
+    assert_same(&before, &read_fingerprint(&fresh_engine(&db), &uris).await);
+    assert_same(&before, &read_fingerprint(&db.engine, &uris).await);
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+
+    flush_log(&db).await;
+    let db = reopened(db).await;
+    assert_same(&before, &read_fingerprint(&db.engine, &uris).await);
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+    let snap = policy_snapshot(&db).await;
+    assert_eq!(snap.version_state(vid(&o, "v")).unwrap().tier, "reviewed");
+    assert_eq!(snap.edge_state(eid(&o, "cites")).unwrap().tier, "reviewed");
+
+    let head = db.head().await;
+    let next = select_compaction_plan(&head, &snap, TimestampUs::now()).unwrap();
+    assert_eq!(next.reason, CompactionReason::Erasure);
+    assert_eq!(
+        next.inputs,
+        [out.added.unwrap()],
+        "the erased text entered it"
+    );
+    execute_compaction(&db.c, &next).await.unwrap();
+    let head = db.head().await;
+    let live: BTreeSet<String> = head
+        .segments
+        .iter()
+        .flat_map(|s| s.files().map(|f| f.path))
+        .collect();
+    assert!(objects_holding(&db.store, secret)
+        .await
+        .iter()
+        .all(|p| !live.contains(p)));
+    assert_same(&before, &read_fingerprint(&db.engine, &uris).await);
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_immediate_erasure_during_a_compaction_build_leaves_no_byte_behind() {
+    let secret = "Ada Lovelace-Byron sealed wage rule.";
+    let (db, paused) = pausing_db(LEGAL).await;
+    let o = db
+        .ok(
+            &B::new().node("/p/sealed", "statute_section", json!({})).vp(
+                "sealed",
+                "/p/sealed",
+                secret,
+                json!({}),
+            ),
+        )
+        .await;
+    db.ok(&section(1)).await;
+    let plan = compact_all(&db.head().await).unwrap();
+    let (building, finish_build) = paused.hold_next("segments/");
+    let erase = async {
+        building.await.unwrap();
+        logged(
+            &db,
+            B::new().erase("version", vid(&o, "sealed").get(), true),
+        )
+        .await;
+        let pipeline = async {
+            run_erasure_pipeline(&db.c, true).await.unwrap();
+            objects_holding(&db.store, secret).await
+        };
+        let finish = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            finish_build.send(()).unwrap();
+        };
+        tokio::join!(pipeline, finish).0
+    };
+    let (_, left) = tokio::join!(execute_compaction(&db.c, &plan), erase);
+    assert!(left.is_empty(), "still stored after the erasure: {left:?}");
+    let left = objects_holding(&db.store, secret).await;
+    assert!(left.is_empty(), "stored again after the erasure: {left:?}");
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+/// Runs `first`, and `second` while `first` is about to write its segment.
+async fn during_build(
+    paused: &PausingStore,
+    first: impl Future<Output = ()>,
+    second: impl Future<Output = ()>,
+) {
+    let (building, finish_build) = paused.hold_next("segments/");
+    let second = async {
+        building.await.unwrap();
+        second.await;
+        finish_build.send(()).unwrap();
+    };
+    tokio::join!(first, second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_and_a_compaction_may_commit_during_each_others_build() {
+    for flush_builds_first in [true, false] {
+        let (db, paused) = pausing_db(LEGAL).await;
+        let o = db.ok(&section(0)).await;
+        db.ok(&section(1)).await;
+        logged(
+            &db,
+            section(2)
+                .edge("cites", "cites", "/s/reg/2", "/s/reg/0", json!({}))
+                .change("version", vid(&o, "v").get(), json!({"tier": "reviewed"})),
+        )
+        .await;
+        let uris: Vec<String> = (0..3).map(|i| format!("/s/reg/{i}")).collect();
+        let before = read_fingerprint(&fresh_engine(&db), &uris).await;
+        let plan = compact_all(&db.head().await).unwrap();
+        let compact = async {
+            execute_compaction(&db.c, &plan).await.unwrap();
+        };
+        if flush_builds_first {
+            Box::pin(during_build(&paused, flush_log(&db), compact)).await;
+        } else {
+            Box::pin(during_build(&paused, compact, flush_log(&db))).await;
+        }
+        let head = db.head().await;
+        assert!(head.wal.is_empty());
+        assert_eq!(head.segments.len(), 2);
+        assert_same(&before, &read_fingerprint(&fresh_engine(&db), &uris).await);
+        assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+    }
 }

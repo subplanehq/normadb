@@ -114,7 +114,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compaction::{execute_compaction, CompactionOutcome, CompactionPlan, CompactionReason};
 use crate::content::{
-    holds_removed_vectors, load_segment_map, segment_holds_removed_content, snapshot_of,
+    holds_removed_vectors, load_live_map, segment_holds_removed_content, snapshot_of,
     version_has_content, Removal,
 };
 use crate::fanout::{find_first_ordered, try_join_ordered, IO_CONCURRENCY, REBUILD_CONCURRENCY};
@@ -142,7 +142,7 @@ fn secs_us(secs: u64) -> i64 {
 }
 /// `staging/` objects older than this are collected (spec 07 §4.2).
 pub const STAGING_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
-/// Upper bound on compaction rounds in [`run_erasure_pipeline`].
+/// Upper bound on flushes and compactions of one [`run_erasure_pipeline`].
 const MAX_ERASURE_ROUNDS: usize = 256;
 
 /// The liveness of every file at one moment (spec 07 §4.1, §5).
@@ -479,10 +479,7 @@ async fn head_state(
     store: &DatabaseStore,
     head: &Manifest,
 ) -> Result<(Removal, BTreeMap<SegmentId, SegmentData>, DatabaseSnapshot)> {
-    let mut meta = load_segment_map(store, &head.segments, LoadScope::Metadata).await?;
-    for w in &head.wal {
-        meta.insert(w.id, load_wal_data(store, w).await?);
-    }
+    let meta = load_live_map(store, head, LoadScope::Metadata).await?;
     let pack = store.read_pack(&head.pack).await?;
     let snap = snapshot_of(&pack, Some(head.tx), meta.iter().map(|(id, d)| (*id, d)));
     let mentions: BTreeSet<MentionId> = meta
@@ -829,26 +826,82 @@ pub struct ErasureGcReport {
     pub sweep: Option<GcSweepReport>,
 }
 
+/// Rewrites the first live entry that holds content of an erased or purged
+/// item: a flush for the write-ahead log, up to the newest such entry,
+/// before a compaction for a segment. `None` when no live entry holds any.
+async fn rewrite_next(
+    committer: &Committer,
+    now_us: TimestampUs,
+) -> Result<Option<CompactionOutcome>> {
+    let store: &DatabaseStore = committer.store();
+    let (head, _) = store.read_head(None).await?;
+    let (removal, meta) = Box::pin(head_removal(store, &head)).await?;
+    let holds = |id: SegmentId| {
+        meta.get(&id)
+            .is_some_and(|d| segment_holds_removed_content(d, &removal))
+    };
+    let logged = head.wal.iter().rev().find(|w| holds(w.id));
+    if let Some(plan) = logged.and_then(|w| {
+        select_wal_flush_plan(&head, WalFlushTrigger::Erasure { through: w.id }, now_us)
+    }) {
+        drop(meta);
+        return Box::pin(execute_wal_flush(committer, &plan))
+            .await
+            .map(Some);
+    }
+    let mut next = head.segments.iter().find(|s| holds(s.id));
+    drop(meta);
+    if next.is_none() {
+        for s in &head.segments {
+            if holds_removed_vectors(store, s, &removal).await? {
+                next = Some(s);
+                break;
+            }
+        }
+    }
+    let Some(seg) = next else { return Ok(None) };
+    let plan = CompactionPlan {
+        reason: CompactionReason::Erasure,
+        inputs: vec![seg.id],
+        output_level: seg.level,
+        planned_tx: head.tx,
+        planned_at: now_us,
+        detail: format!("segment {} holds erased or purged content", seg.id),
+    };
+    Box::pin(execute_compaction(committer, &plan))
+        .await
+        .map(Some)
+}
+
 /// Makes every effective erasure physical (spec 07 §5):
 ///
 /// 1. flushes the write-ahead log up to the newest entry holding content
 ///    of an erased or purged item ([`execute_wal_flush`]), then compacts,
-///    one by one, every live segment holding such content;
+///    one by one, every live segment holding such content. A flush or
+///    compaction that loses to a concurrent one is planned again from the
+///    new head, so this ends only when no live entry holds such content;
 /// 2. removes the URIs of erased nodes from `changes/<tx>.parquet` and
 ///    deletes the `staging/` inputs of batches that wrote erased items
 ///    ([`scrub_erasure_traces`]);
 /// 3. plans collection of the obsolete files (segments and `wal/`
 ///    entries), overriding retention and pins;
-/// 4. with `immediate`, deletes the erasure-forced files at once (readers
+/// 4. with `immediate`, deletes the erasure-forced files at once, after the
+///    flush and the compaction that may still read them (other readers
 ///    scanning them may fail); otherwise they go after `grace_secs`.
+///
+/// A flush or compaction built before the erasure cannot bring the content
+/// back: its inputs hold the content too, so they are live until it
+/// commits, and step 1 waits for it to finish.
 ///
 /// Time is the store's, read once at the start ([`store_now`]).
 ///
 /// # Errors
 ///
 /// Any error from [`store_now`], a flush or a compaction
-/// ([`execute_compaction`]), [`gc_plan`] or the immediate sweep.
-/// Compactions committed before the error stay committed.
+/// ([`execute_compaction`]), [`gc_plan`] or the immediate sweep, and
+/// `unavailable` when live entries still hold erased content after
+/// `MAX_ERASURE_ROUNDS` rounds. Compactions committed before the error stay
+/// committed.
 pub async fn run_erasure_pipeline(
     committer: &Committer,
     immediate: bool,
@@ -856,54 +909,23 @@ pub async fn run_erasure_pipeline(
     let store: &DatabaseStore = committer.store();
     let now_us = store_now(store).await?;
     let mut compactions = Vec::new();
-    for _ in 0..MAX_ERASURE_ROUNDS {
-        let (head, _) = store.read_head(None).await?;
-        let (removal, meta) = Box::pin(head_removal(store, &head)).await?;
-        let wal_hit = head
-            .wal
-            .iter()
-            .rev()
-            .find(|w| {
-                meta.get(&w.id)
-                    .is_some_and(|d| segment_holds_removed_content(d, &removal))
-            })
-            .map(|w| w.id);
-        if let Some(through) = wal_hit {
-            drop(meta);
-            let trigger = WalFlushTrigger::Erasure { through };
-            let Some(plan) = select_wal_flush_plan(&head, trigger, now_us) else {
-                break;
-            };
-            let outcome = Box::pin(execute_wal_flush(committer, &plan)).await?;
-            compactions.push(outcome);
-            continue;
-        }
-        let mut next = meta
-            .iter()
-            .filter(|(id, _)| head.segment(**id).is_some())
-            .find(|(_, d)| segment_holds_removed_content(d, &removal))
-            .map(|(id, _)| *id);
-        drop(meta);
-        if next.is_none() {
-            for s in &head.segments {
-                if holds_removed_vectors(store, s, &removal).await? {
-                    next = Some(s.id);
-                    break;
-                }
+    let mut rounds = 0;
+    loop {
+        match Box::pin(rewrite_next(committer, now_us)).await {
+            Ok(None) => break,
+            Ok(Some(outcome)) => compactions.push(outcome),
+            Err(e) if e.code() == ErrorCode::Conflict => {
+                tracing::debug!(error = %e, "erasure rewrite lost a race; planning again");
             }
+            Err(e) => return Err(e),
         }
-        let Some(seg) = next else { break };
-        let level = head.segment(seg).map_or(0, |s| s.level);
-        let plan = CompactionPlan {
-            reason: CompactionReason::Erasure,
-            inputs: vec![seg],
-            output_level: level,
-            planned_tx: head.tx,
-            planned_at: now_us,
-            detail: format!("segment {seg} holds erased or purged content"),
-        };
-        let outcome = Box::pin(execute_compaction(committer, &plan)).await?;
-        compactions.push(outcome);
+        rounds += 1;
+        if rounds == MAX_ERASURE_ROUNDS {
+            return Err(NormaError::new(
+                ErrorCode::Unavailable,
+                format!("live entries still hold erased content after {rounds} rewrites"),
+            ));
+        }
     }
     let (head, _) = store.read_head(None).await?;
     let (_, meta, snap) = Box::pin(head_state(store, &head)).await?;
@@ -912,6 +934,8 @@ pub async fn run_erasure_pipeline(
     drop(snap);
     let plan = Box::pin(gc_plan(store, now_us)).await?;
     let sweep = if immediate {
+        let _flush = committer.lock_flush().await;
+        let _compaction = committer.lock_compaction().await;
         Some(Box::pin(sweep(store, now_us, SweepMode::ForceErasure)).await?)
     } else {
         None

@@ -188,10 +188,10 @@ mod send_assertions {
         )));
         drop(require_send(c.commit_settings(DbSettings::default())));
         drop(require_send(c.commit_compaction(
-            Tx::MIN,
+            head,
             removed,
             added.to_vec(),
-            Some(BTreeMap::new()),
+            &crate::commit::LexicalStatsDelta::default(),
         )));
         drop(require_send(evaluate_overlay(store, head, sha, req)));
         drop(require_send(OverlayBase::load(store, head, sha)));

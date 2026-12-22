@@ -7,7 +7,10 @@ only physical erasure removes content that is already logically erased.
 ## Entry points
 
 - `compaction`: the compaction policy and procedure, including the rehome
-  of vectors added to passages of other segments.
+  of vectors added to passages of other segments. A compaction needs no
+  empty write-ahead log, and writes, flushes and erasures may commit while
+  it builds; content erased meanwhile stays hidden and the next erasure
+  pass removes it. Compactions of one database run one at a time.
 - `gc`: `gc_plan` and `gc_sweep`, two-phase collection with a grace period;
   `gc_run`, one pass by the store's clock, as a GC node runs it.
 - `leases`, `pins`: `LeaseManager`, `store_now`, `create_pin`,
@@ -50,7 +53,8 @@ only physical erasure removes content that is already logically erased.
   - `chain` checks links from manifest roots and drop history wherever
     both manifests still have their segment lists.
   - `files` also checks every segment list of the head.
-  - `rebuild` also recomputes each segment's block digests sidecar. Each
+  - `rebuild` also recomputes each segment's block digests sidecar and the
+  head's lexical totals (`lexical_stats`). Each
   `CheckResult` lists `issues`, which fail it, and `warnings`, which do
   not: `files` warns with `bucket_versioning` when the store reports
   an object version for the head manifest or the pack file, since erasure
