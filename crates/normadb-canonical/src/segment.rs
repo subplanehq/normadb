@@ -12,6 +12,15 @@ use crate::rows::{
 };
 use crate::text_blocks::reassemble_text;
 
+/// Appends `rows` to `table`, without copying a row when `table` is empty.
+fn extend<R>(table: &mut Vec<R>, rows: Vec<R>) {
+    if table.is_empty() {
+        *table = rows;
+    } else {
+        table.extend(rows);
+    }
+}
+
 /// The logical rows of one segment, one vector per canonical table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SegmentData {
@@ -75,6 +84,28 @@ impl SegmentData {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.row_count() == 0
+    }
+
+    /// Appends the rows of `other`, table by table.
+    pub fn append(&mut self, other: Self) {
+        extend(&mut self.nodes, other.nodes);
+        extend(&mut self.uri_aliases, other.uri_aliases);
+        extend(&mut self.node_state, other.node_state);
+        extend(&mut self.versions, other.versions);
+        extend(&mut self.text_blocks, other.text_blocks);
+        extend(&mut self.version_state, other.version_state);
+        extend(&mut self.passages, other.passages);
+        for (space, rows) in other.vectors {
+            extend(self.vectors.entry(space).or_default(), rows);
+        }
+        extend(&mut self.edges, other.edges);
+        extend(&mut self.edge_state, other.edge_state);
+        extend(&mut self.mentions, other.mentions);
+        extend(&mut self.mention_state, other.mention_state);
+        extend(&mut self.reviews, other.reviews);
+        extend(&mut self.acl_sets, other.acl_sets);
+        extend(&mut self.erasures, other.erasures);
+        extend(&mut self.withdrawals, other.withdrawals);
     }
 
     /// The version IDs of the segment's vector rows for passages of
