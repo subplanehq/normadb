@@ -14,13 +14,13 @@ use normadb_pack::DomainPack;
 use normadb_types::{
     validate_scope, validate_uri, AclSet, AclSetId, Assertion, CommitKind, Day, EdgeId, ErrorCode,
     ErrorDetail, Flags, Identity, Lifecycle, LocalSpan, MentionId, NodeId, NormaError, Result,
-    SegmentId, Sha256, Span, TargetType, Tx, ValidInterval, Verdict, VersionId, VersionKey,
-    DAY_MAX, DAY_MIN,
+    SegmentId, Sha256, Span, TargetType, Tx, ValidInterval, VersionId, VersionKey, DAY_MAX,
+    DAY_MIN,
 };
 use serde_json::json;
 
 use super::authority::{check_permissions, refusals, unrecorded, Refusal};
-use super::TouchSet;
+use super::{verdict_name, TouchSet};
 use crate::build::erasure::{erasure_closure, erasure_node};
 use crate::build::ids::{AssignedIds, IdAllocator, IdReservation};
 use crate::build::segment::SegmentData;
@@ -136,15 +136,6 @@ pub struct BatchPlan {
     pub immediate_erasures: Vec<(TargetType, u64)>,
     /// `expect_tx` preconditions.
     pub expect_txs: Vec<(TargetType, u64, Tx)>,
-}
-
-/// The name of a verdict in a `reviews` row.
-#[inline]
-pub(crate) const fn verdict_name(v: Verdict) -> &'static str {
-    match v {
-        Verdict::Approve => "approve",
-        Verdict::Reject => "reject",
-    }
 }
 
 /// Edge kinds named by any pack invariant, or declared acyclic.

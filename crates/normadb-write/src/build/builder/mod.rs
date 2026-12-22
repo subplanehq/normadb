@@ -43,12 +43,11 @@ use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{
     CommitKind, EdgeId, Identity, LayoutEpoch, MentionId, NodeId, NormaError, Result, Sha256,
-    TargetType, Tx, VersionId, VersionKey,
+    TargetType, Tx, Verdict, VersionId, VersionKey,
 };
 use serde::{Deserialize, Serialize};
 
 pub use authority::REJECT_NEEDS_REVIEW_RULE;
-pub(crate) use resolve::verdict_name;
 pub use resolve::{invariant_edge_kinds, plan_batch, BatchPlan};
 
 use crate::build::family::MapFamily;
@@ -80,6 +79,15 @@ pub struct TouchSet {
     /// Existing mentions that added edges point to. Their resolution is
     /// baked into the graph sidecars, so a concurrent resolution conflicts.
     pub referenced_mentions: BTreeSet<MentionId>,
+}
+
+/// The name of a verdict in a `reviews` row.
+#[inline]
+pub(crate) const fn verdict_name(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Approve => "approve",
+        Verdict::Reject => "reject",
+    }
 }
 
 fn meets<T: Ord>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> bool {
