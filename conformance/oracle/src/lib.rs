@@ -2,8 +2,9 @@
 //!
 //! The oracle reads **only** the canonical Parquet files a manifest names
 //! (`nodes`, `uri_aliases`, `node_state`, `versions`, `version_state`, `edges`,
-//! `edge_state`, `acl_sets`, `erasures`, `withdrawals`, and the unified
-//! `wal/<id>.parquet` of each write-ahead log entry), decodes them with
+//! `edge_state`, `mentions`, `mention_state`, `acl_sets`, `erasures`,
+//! `withdrawals`, and the unified `wal/<id>.parquet` of each write-ahead log
+//! entry), decodes them with
 //! the reference Parquet backend and evaluates eligibility, traversability
 //! and negative treatment from first principles: spec 01 §5.4 (tritemporal
 //! resolution under `(T, D, A)`), §5.6 (supersession), §5.7 (void
@@ -31,6 +32,7 @@
 mod acl;
 mod cutoff;
 mod identity;
+mod mentions;
 mod phrase;
 mod removal;
 
@@ -42,8 +44,8 @@ use cutoff::passes_cutoff;
 
 use normadb_canonical::{
     batches_to_rows, decode_wal_parquet, AclSetRow, CanonicalFormat, CanonicalRow, EdgeRow,
-    EdgeStateRow, ErasureRow, NodeRow, NodeStateRow, ParquetFormat, PassageRow, TextBlockRow,
-    UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
+    EdgeStateRow, ErasureRow, MentionRow, MentionStateRow, NodeRow, NodeStateRow, ParquetFormat,
+    PassageRow, TextBlockRow, UriAliasRow, VersionRow, VersionStateRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, FileRef, Manifest, SegmentEntry, WalEntry};
@@ -77,6 +79,10 @@ pub struct SegmentTables {
     pub edges: Vec<EdgeRow>,
     /// `edge_state`.
     pub edge_state: Vec<EdgeStateRow>,
+    /// `mentions`.
+    pub mentions: Vec<MentionRow>,
+    /// `mention_state`.
+    pub mention_state: Vec<MentionStateRow>,
     /// `acl_sets`.
     pub acl_sets: Vec<AclSetRow>,
     /// `erasures`.
@@ -120,6 +126,8 @@ pub async fn load_segment(store: &DatabaseStore, seg: &SegmentEntry) -> Result<S
                 | "version_state"
                 | "edges"
                 | "edge_state"
+                | "mentions"
+                | "mention_state"
                 | "acl_sets"
                 | "erasures"
                 | "withdrawals"
@@ -140,6 +148,8 @@ pub async fn load_segment(store: &DatabaseStore, seg: &SegmentEntry) -> Result<S
             "version_state" => t.version_state = decode(&bytes)?,
             "edges" => t.edges = decode(&bytes)?,
             "edge_state" => t.edge_state = decode(&bytes)?,
+            "mentions" => t.mentions = decode(&bytes)?,
+            "mention_state" => t.mention_state = decode(&bytes)?,
             "acl_sets" => t.acl_sets = decode(&bytes)?,
             "erasures" => t.erasures = decode(&bytes)?,
             "withdrawals" => t.withdrawals = decode(&bytes)?,
@@ -180,6 +190,8 @@ pub async fn load_wal(store: &DatabaseStore, entry: &WalEntry) -> Result<Segment
         version_state: w.version_state,
         edges: w.edges,
         edge_state: w.edge_state,
+        mentions: w.mentions,
+        mention_state: w.mention_state,
         acl_sets: w.acl_sets,
         erasures: w.erasures,
         withdrawals: w.withdrawals,

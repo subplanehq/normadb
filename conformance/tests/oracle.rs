@@ -53,16 +53,16 @@ use normadb_maint::{compact_all, execute_compaction};
 use normadb_pack::model::Direction;
 use normadb_query::{
     AttrSelection, EdgeDetails, LookupRequest, QueryEngine, QueryFilter, QueryRequest, ReplayLevel,
-    ScanBudget, ScanEdgeRow, ScanMode, ScanOrder, ScanPage, ScanRequest, ScanTarget,
+    ScanBudget, ScanEdgeRow, ScanMode, ScanOrder, ScanPage, ScanRequest, ScanResponse, ScanTarget,
     ScanTextOptions, ScanWindow, TraverseRequest, ValidFromRange, VersionProjection,
 };
 use normadb_sidecar::{CutoffPath, TemporalSidecar};
 use normadb_store::{layout, DatabaseStore, FileRef, Manifest};
 use normadb_types::{
-    BatchId, Day, DbSettings, EdgeId, Identity, Lifecycle, NodeId, StateHistoryPolicy, TimestampUs,
-    Tx, VersionId, ERASED_URI_PREFIX,
+    BatchId, Day, DbSettings, EdgeId, Identity, Lifecycle, MentionId, NodeId, StateHistoryPolicy,
+    TimestampUs, Tx, VersionId, ERASED_URI_PREFIX,
 };
-use normadb_write::build::staging::save_built;
+use normadb_write::build::staging::{save_built, InputResolution};
 use normadb_write::build::SegmentBuilder;
 use normadb_write::commit::estimate_ids;
 use proptest::prelude::*;
@@ -147,6 +147,8 @@ struct Model {
     others: Vec<(String, &'static str)>,
     versions: BTreeMap<String, Item>,
     edges: BTreeMap<String, Item>,
+    /// The version holding each mention.
+    mentions: BTreeMap<String, String>,
     redirected: BTreeSet<String>,
     targets: BTreeSet<String>,
     used_days: BTreeSet<usize>,
@@ -261,6 +263,11 @@ fn add_version(r: &mut Mix, m: &mut Model, b: GoldenBatch, node: &str) -> Golden
         )
         .passage_at(&name, 0, 0, len, None)
     };
+    if !void && m.n.is_multiple_of(2) {
+        let mention = format!("m{}", m.n);
+        b = b.mention(&mention, &name, "topic", &m.docs[m.n * 7 % m.docs.len()]);
+        m.mentions.insert(mention, name.clone());
+    }
     if verified {
         b = b.approve_local("version", &name);
     }
@@ -509,6 +516,20 @@ fn random_batch(r: &mut Mix, m: &Model, db: &mut GoldenDb) -> (GoldenBatch, Mode
         let doc = next.docs[next.n % next.docs.len()].clone();
         b = b.aliases(&doc, "doc", &[&format!("/alias/late/{}", next.n)]);
     }
+    let settled: Vec<&String> = next
+        .mentions
+        .iter()
+        .filter(|(_, v)| before.contains(*v) && !next.versions[*v].dead)
+        .map(|(mention, _)| mention)
+        .collect();
+    if let Some(mention) = settled.get(next.n % settled.len().max(1)) {
+        b.staged.resolutions.push(InputResolution {
+            mention: db.refs[*mention].0,
+            node: Some(next.docs[next.n * 5 % next.docs.len()].clone()),
+            confidence: None,
+            lifecycle: None,
+        });
+    }
     (b, next, id)
 }
 
@@ -722,6 +743,7 @@ struct Answers {
     undated: u64,
     scans: BTreeMap<&'static str, (Vec<ScanRowKey>, u64)>,
     edge_scan: (Vec<u64>, u64),
+    mention_scan: (Vec<(MentionId, Option<NodeId>)>, u64),
     endpoint_scan: (Vec<u64>, u64),
     prefix_scans: Vec<(Vec<u64>, u64)>,
     projected: BTreeMap<String, Vec<Projected>>,
@@ -1106,13 +1128,37 @@ async fn engine_edge_rows(
     filter: QueryFilter,
     projection: &VersionProjection,
 ) -> Result<(Vec<ScanEdgeRow>, u64), String> {
+    let (pages, total) = engine_item_pages(
+        engine,
+        who,
+        ctx,
+        overlay,
+        ScanTarget::Edges,
+        filter,
+        projection,
+    )
+    .await?;
+    let edges = pages.into_iter().filter_map(|p| p.edges).flatten();
+    Ok((edges.collect(), total))
+}
+
+/// Every page of an edge or mention scan, and its total count.
+async fn engine_item_pages(
+    engine: &QueryEngine,
+    who: &Identity,
+    ctx: &Ctx,
+    overlay: Option<&BatchId>,
+    target: ScanTarget,
+    filter: QueryFilter,
+    projection: &VersionProjection,
+) -> Result<(Vec<ScanResponse>, u64), String> {
     let c = &ctx.o;
-    let mut ids = Vec::new();
+    let mut pages = Vec::new();
     let mut total = None;
     let mut cursor = None;
     for _ in 0..5_000 {
         let req = ScanRequest {
-            target: ScanTarget::Edges,
+            target,
             tx: Some(c.tx),
             as_of: Some(iso(c.as_of)),
             assertion_cutoff: c.cutoff,
@@ -1129,28 +1175,29 @@ async fn engine_edge_rows(
             projection: projection.clone(),
             ..ScanRequest::default()
         };
-        let resp = engine
+        let mut resp = engine
             .scan(who, &req)
             .await
-            .map_err(|e| format!("edge scan failed: {e:?}"))?;
-        let edges = resp.edges.unwrap_or_default();
-        if !resp.rows.is_empty() || edges.len() > 7 {
-            return Err(format!("edge scan: a page of {} edges", edges.len()));
+            .map_err(|e| format!("{target:?} scan failed: {e:?}"))?;
+        let rows =
+            resp.edges.as_ref().map_or(0, Vec::len) + resp.mentions.as_ref().map_or(0, Vec::len);
+        if !resp.rows.is_empty() || rows > 7 {
+            return Err(format!("{target:?} scan: a page of {rows} rows"));
         }
         if total.is_some() && total != resp.total_count {
             return Err(format!(
-                "edge scan: total_count {total:?} then {:?}",
+                "{target:?} scan: total_count {total:?} then {:?}",
                 resp.total_count
             ));
         }
         total = resp.total_count;
-        ids.extend(edges);
-        match resp.next_cursor {
-            None => return Ok((ids, total.unwrap_or(u64::MAX))),
-            Some(next) => cursor = Some(next),
+        cursor = resp.next_cursor.take();
+        pages.push(resp);
+        if cursor.is_none() {
+            return Ok((pages, total.unwrap_or(u64::MAX)));
         }
     }
-    Err("edge scan: too many pages".to_owned())
+    Err(format!("{target:?} scan: too many pages"))
 }
 
 impl Answers {
@@ -1189,6 +1236,12 @@ impl Answers {
             out.push(format!(
                 "edge scan: {a} {:?}, {b} {:?}",
                 self.edge_scan, other.edge_scan
+            ));
+        }
+        if self.mention_scan != other.mention_scan {
+            out.push(format!(
+                "mention scan: {a} {:?}, {b} {:?}",
+                self.mention_scan, other.mention_scan
             ));
         }
         if self.endpoint_scan != other.endpoint_scan {
@@ -1324,6 +1377,9 @@ fn oracle_answers(
         }
     }
     a.edge_scan = (edges, n);
+    let mentions = o.mention_scan(ctx);
+    let n = mentions.len() as u64;
+    a.mention_scan = (mentions, n);
     let all = BTreeSet::new();
     for uri in uris {
         let n = o.node_by_uri_at(uri, ctx.tx).unwrap();
@@ -1497,6 +1553,24 @@ async fn engine_answers(
         QueryFilter::default(),
     ))
     .await?;
+    let none = VersionProjection::default();
+    let (pages, total) = Box::pin(engine_item_pages(
+        engine,
+        who,
+        ctx,
+        overlay,
+        ScanTarget::Mentions,
+        QueryFilter::default(),
+        &none,
+    ))
+    .await?;
+    let mentions = pages.into_iter().filter_map(|p| p.mentions).flatten();
+    a.mention_scan = (
+        mentions
+            .map(|r| (r.mention.mention_id, r.node.map(|n| n.node_id)))
+            .collect(),
+        total,
+    );
     if project {
         for (name, p) in projections() {
             let (rows, _) = Box::pin(engine_edge_rows(
@@ -1620,7 +1694,8 @@ fn check_uniqueness(db: &GoldenDb, o: &CanonicalOracle, ctx: &OracleContext) -> 
 
 /// Cutoff equals truncation: at a bounded cutoff the oracle's eligible
 /// versions and traversable edges equal those at unbounded cutoff on the
-/// truncated database.
+/// truncated database. Mention scans are left out: a mention has no
+/// assertion day of its own.
 fn check_truncation(
     db: &GoldenDb,
     o: &CanonicalOracle,
@@ -1645,8 +1720,10 @@ fn check_truncation(
     }
     let mut x = oracle_answers(db, o, ctx, uris, None);
     let mut y = oracle_answers(db, &t, &unbounded, uris, None);
-    x.undated = 0;
-    y.undated = 0;
+    for side in [&mut x, &mut y] {
+        side.undated = 0;
+        side.mention_scan = Default::default();
+    }
     bad.extend(
         x.diff_named(&y, "at cutoff", "truncated")
             .into_iter()
@@ -1712,6 +1789,7 @@ struct Tally {
     contexts: usize,
     bounded_contexts: usize,
     nonempty_lookups: usize,
+    mentions_listed: usize,
     undated_nonzero: usize,
     superseded_seen: usize,
     void_versions: usize,
@@ -1754,6 +1832,7 @@ async fn compare(
     tally.bounded_contexts += usize::from(ctx.o.cutoff.is_some());
     let eligible = o.eligible_versions(&db.pack, &ctx.o);
     tally.nonempty_lookups += eligible.len();
+    tally.mentions_listed += o.mention_scan(&ctx.o).len();
     tally.superseded_seen += o
         .version_ids()
         .filter(|v| {
@@ -1894,6 +1973,9 @@ async fn overlay_phase(
         db.refs.insert(r.clone(), (id.get(), String::new()));
     }
     for (r, id) in &outcome.assigned.edges {
+        db.refs.insert(r.clone(), (id.get(), String::new()));
+    }
+    for (r, id) in &outcome.assigned.mentions {
         db.refs.insert(r.clone(), (id.get(), String::new()));
     }
     built.model = next;
@@ -2106,6 +2188,7 @@ async fn engine_agrees_with_the_canonical_oracle_on_seeded_random_databases() {
         "patch overrides exercised: {tally:?}"
     );
     assert!(tally.nonempty_lookups > 0, "{tally:?}");
+    assert!(tally.mentions_listed > 0, "{tally:?}");
     assert!(tally.bounded_contexts > 0, "{tally:?}");
     assert!(
         tally.undated_nonzero > 0,

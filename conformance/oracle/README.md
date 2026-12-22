@@ -16,16 +16,18 @@ writer, and every sidecar index path is compiler-enforced.
 | Canonical table loading | `src/lib.rs` (`load_segment`, `load_wal`) |
 | Eligibility and scanning | `src/lib.rs` (`CanonicalOracle`) |
 | URI aliases and edge metadata | `src/lib.rs` (`node_by_uri_at`, `uris_at`, `edge_created_batch`) |
+| Mention scans | `src/mentions.rs` (`mention_scan`) |
 | Phrase matching from canonical text | `src/phrase.rs` (`phrase_passages`) |
 | Patch rebuilding | [`conformance/src/sidecars.rs`](../src/sidecars.rs) (`rebuild_patch`) |
 
 Tests live in [`conformance/tests`](../tests) and run through
-`normadb-conformance`. `tests/oracle.rs` compares lookups, traversals and
-edge scans by canonical URI and by URI alias (exact, listed and prefix
-endpoints, aliases created with or after their node), and the edge scan
-and traverse projections (`include_attrs` all or a key list,
-`include_created_by`, `include_committed_at`, `include_batch_id`, and none)
-against the oracle; commit times come from the manifests.
+`normadb-conformance`. `tests/oracle.rs` compares mention scans, and
+lookups, traversals and edge scans by canonical URI and by URI alias
+(exact, listed and prefix endpoints, aliases created with or after their
+node), and the edge scan and traverse projections (`include_attrs` all or
+a key list, `include_created_by`, `include_committed_at`,
+`include_batch_id`, and none) against the oracle; commit times come from
+the manifests.
 
 ## Gates
 
