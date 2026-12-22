@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::build::{AssignedIds, CompactSnapshot, ReservationRequest, StagedBatch};
+use normadb_store::offload::in_place;
 use normadb_store::{LexicalFieldStats, Manifest, NextIds};
 use normadb_types::{
     BatchId, CommitKind, ErrorCode, Lifecycle, NormaError, Result, SegmentId, Sha256, Tx,
@@ -278,11 +279,11 @@ pub(crate) fn head_adjacency(
             if let Some(a) = c.adj.as_ref().filter(|a| a.spec() == spec) {
                 return Arc::clone(a);
             }
-            let a = Arc::new(Adjacency::build(&**snap, spec.clone()));
+            let a = Arc::new(in_place(|| Adjacency::build(&**snap, spec.clone())));
             c.adj = Some(Arc::clone(&a));
             a
         }
-        _ => Arc::new(Adjacency::build(&**snap, spec.clone())),
+        _ => Arc::new(in_place(|| Adjacency::build(&**snap, spec.clone()))),
     }
 }
 
@@ -299,11 +300,11 @@ pub(crate) fn head_attrs(
             if let Some(a) = c.attrs.as_ref().filter(|a| a.spec() == spec) {
                 return Arc::clone(a);
             }
-            let a = Arc::new(AttrIndex::build(spec.clone(), &**snap));
+            let a = Arc::new(in_place(|| AttrIndex::build(spec.clone(), &**snap)));
             c.attrs = Some(Arc::clone(&a));
             a
         }
-        _ => Arc::new(AttrIndex::build(spec.clone(), &**snap)),
+        _ => Arc::new(in_place(|| AttrIndex::build(spec.clone(), &**snap))),
     }
 }
 

@@ -18,6 +18,7 @@ use crate::build::{
     Snapshot,
 };
 use normadb_pack::DomainPack;
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{NormaError, Result, SegmentId, Sha256, Tx, VersionId};
 
@@ -149,7 +150,7 @@ pub(crate) async fn evaluate<M: MapFamily>(
         )));
     }
 
-    let post0 = advanced(pack, pre, tx, &[(main_id, &main_data)])?;
+    let post0 = in_place(|| advanced(pack, pre, tx, &[(main_id, &main_data)]))?;
     let own: BTreeSet<VersionId> = main_data.versions.iter().map(|v| v.version_id).collect();
     let mut span_versions: BTreeSet<VersionId> = BTreeSet::new();
     for v in &main_data.versions {
@@ -174,30 +175,33 @@ pub(crate) async fn evaluate<M: MapFamily>(
         &main_data,
     )
     .await?;
-    let adj0 = r.pre_adj.advanced(pre, &post0, &[&main_data]);
-    let attrs0 = r.pre_attrs.advanced(pre, &post0, &[&main_data]);
-    validate(&ValidationInput {
-        pack,
-        pre,
-        post: &post0,
-        adj: &adj0,
-        pre_attrs: r.pre_attrs,
-        attrs: &attrs0,
-        data: &main_data,
-        tx,
-        head_next: &head.next,
-        reservation: r.reservation,
-        segment_id: main_id,
-        older_texts: &older,
-        existing: &existing,
-        mode: r.mode,
-    })?;
+    let (adj0, attrs0, trig) = in_place(|| {
+        let adj0 = r.pre_adj.advanced(pre, &post0, &[&main_data]);
+        let attrs0 = r.pre_attrs.advanced(pre, &post0, &[&main_data]);
+        validate(&ValidationInput {
+            pack,
+            pre,
+            post: &post0,
+            adj: &adj0,
+            pre_attrs: r.pre_attrs,
+            attrs: &attrs0,
+            data: &main_data,
+            tx,
+            head_next: &head.next,
+            reservation: r.reservation,
+            segment_id: main_id,
+            older_texts: &older,
+            existing: &existing,
+            mode: r.mode,
+        })?;
 
-    let trig = if r.run_triggers {
-        run_triggers(pack, pre, &post0, &adj0, &main_data, tx, r.batch_id)?
-    } else {
-        TriggerOutput::default()
-    };
+        let trig = if r.run_triggers {
+            run_triggers(pack, pre, &post0, &adj0, &main_data, tx, r.batch_id)?
+        } else {
+            TriggerOutput::default()
+        };
+        Ok::<_, NormaError>((adj0, attrs0, trig))
+    })?;
 
     let rebuild = built_entry.is_none() || !trig.reindexed.is_empty();
     let mut main_data = main_data;
@@ -210,7 +214,7 @@ pub(crate) async fn evaluate<M: MapFamily>(
         } else {
             main_id
         };
-        let built = build_segment_in_memory(pack, head, id, main_data, pre)?;
+        let built = in_place(|| build_segment_in_memory(pack, head, id, main_data, pre))?;
         lexical.clone_from(&built.sidecars.lexical_stats);
         (None, built.id, built.data, Some(built.sidecars))
     } else {
@@ -233,7 +237,7 @@ pub(crate) async fn evaluate<M: MapFamily>(
             ..Default::default()
         };
         let id = ids.segment()?;
-        let built = build_segment_in_memory(pack, head, id, d, pre)?;
+        let built = in_place(|| build_segment_in_memory(pack, head, id, d, pre))?;
         add_stats(&mut lexical, &built.sidecars.lexical_stats);
         trigger = Some(built);
     }
@@ -246,11 +250,13 @@ pub(crate) async fn evaluate<M: MapFamily>(
         if let Some(t) = &trigger {
             extra.push((t.id, &t.data));
         }
-        let post = advanced(pack, pre, tx, &extra)?;
-        let rows: Vec<&SegmentData> = extra.iter().map(|(_, d)| *d).collect();
-        let adj = r.pre_adj.advanced(pre, &post, &rows);
-        let attrs = r.pre_attrs.advanced(pre, &post, &rows);
-        (post, adj, attrs)
+        in_place(|| {
+            let post = advanced(pack, pre, tx, &extra)?;
+            let rows: Vec<&SegmentData> = extra.iter().map(|(_, d)| *d).collect();
+            let adj = r.pre_adj.advanced(pre, &post, &rows);
+            let attrs = r.pre_attrs.advanced(pre, &post, &rows);
+            Ok::<_, NormaError>((post, adj, attrs))
+        })?
     };
     let mut new_ids = BTreeSet::from([main_id]);
     let mut new_data: Vec<&SegmentData> = vec![&main_data];
@@ -258,7 +264,7 @@ pub(crate) async fn evaluate<M: MapFamily>(
         new_ids.insert(t.id);
         new_data.push(&t.data);
     }
-    let affected = affected_segments(pack, &post, &new_data, &new_ids);
+    let affected = in_place(|| affected_segments(pack, &post, &new_data, &new_ids));
     if let Some(w) = head.wal.iter().find(|w| affected.contains(&w.id)) {
         return Err(crate::commit::wal_commit::wal_flush_required(format!(
             "the commit changes items of write-ahead log entry {}; it goes through the log",

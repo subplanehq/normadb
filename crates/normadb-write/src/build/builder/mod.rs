@@ -40,6 +40,7 @@ mod resolve;
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::DomainPack;
+use normadb_store::offload::in_place;
 use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry};
 use normadb_types::{
     CommitKind, EdgeId, Identity, LayoutEpoch, MentionId, NodeId, NormaError, Result, Sha256,
@@ -226,7 +227,8 @@ impl SegmentBuilder {
             .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
         let (manifest, _) = store.read_manifest_arc(base_tx).await?;
         let pack = store.read_pack(&manifest.pack).await?;
-        let plan = plan_batch(batch, &pack, snapshot, target_tx, reservation, principal)?;
+        let plan =
+            in_place(|| plan_batch(batch, &pack, snapshot, target_tx, reservation, principal))?;
         let job = BuildJob {
             store,
             manifest: &manifest,

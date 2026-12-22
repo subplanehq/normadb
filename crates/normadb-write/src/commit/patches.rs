@@ -33,6 +33,7 @@ use normadb_sidecar::{
     build_delta_patch, build_patch, ContainerParams, DeltaEdgeTombstone, DeltaPatchInput,
     DeltaVersionOverride, FetchedRanges, PatchOverride, RowsSidecar, VersionStateOverride,
 };
+use normadb_store::offload::in_place;
 use normadb_store::{layout, DatabaseStore, FileRef, PatchFileRef, SegmentEntry};
 use normadb_types::{
     compute_shadows, EdgeId, EdgeOrd, LayoutEpoch, NormaError, Result, SegmentId, ShadowRecord,
@@ -404,29 +405,31 @@ pub(crate) async fn compute_patches(
         .filter(|s| affected.contains(&s.id))
         .collect();
     let rows = try_join_all(segs.iter().map(|seg| rows_sidecar(store, seg))).await?;
-    let facts = KeyFacts::new(
-        pack,
-        post,
-        segs.iter().flat_map(|seg| post.segment_versions(seg.id)),
-    );
-    let one = |(seg, rows): (&SegmentEntry, &RowsSidecar)| {
-        let (overrides, tomb) = overrides_for(
+    in_place(|| {
+        let facts = KeyFacts::new(
             pack,
             post,
-            seg,
-            rows,
-            post.segment_versions(seg.id),
-            post.segment_edges(seg.id),
-            &facts,
-        )?;
-        encode(pack, layout_epoch, seg, tx, &overrides, &tomb).map(|b| (seg.id, b))
-    };
-    let work: Vec<(&SegmentEntry, &RowsSidecar)> = segs.iter().copied().zip(&rows).collect();
-    if work.len() > 1 {
-        work.into_par_iter().map(one).collect()
-    } else {
-        work.into_iter().map(one).collect()
-    }
+            segs.iter().flat_map(|seg| post.segment_versions(seg.id)),
+        );
+        let one = |(seg, rows): (&SegmentEntry, &RowsSidecar)| {
+            let (overrides, tomb) = overrides_for(
+                pack,
+                post,
+                seg,
+                rows,
+                post.segment_versions(seg.id),
+                post.segment_edges(seg.id),
+                &facts,
+            )?;
+            encode(pack, layout_epoch, seg, tx, &overrides, &tomb).map(|b| (seg.id, b))
+        };
+        let work: Vec<(&SegmentEntry, &RowsSidecar)> = segs.iter().copied().zip(&rows).collect();
+        if work.len() > 1 {
+            work.into_par_iter().map(one).collect()
+        } else {
+            work.into_iter().map(one).collect()
+        }
+    })
 }
 
 /// Writes `patches` (from [`compute_patches`]) as

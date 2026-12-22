@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::build::{IdRange, IdReservation};
+use normadb_store::offload::in_place;
 use normadb_store::{CommitSummary, DatabaseStore, Head, Manifest, WriterInfo};
 use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, Sha256, TimestampUs, Tx};
 
@@ -330,7 +331,8 @@ impl Committer {
         m.prev_drop_tx = prev_drop_tx;
         let m: &Manifest = m;
         if let Some(log) = log {
-            let bytes = encode_change_log(m.db_id, m.tx, log, m.settings.changelog_uris)?;
+            let bytes =
+                in_place(|| encode_change_log(m.db_id, m.tx, log, m.settings.changelog_uris))?;
             put_change_log(&self.store, m.tx, bytes).await?;
         }
         match self.store.commit_manifest(m).await {
