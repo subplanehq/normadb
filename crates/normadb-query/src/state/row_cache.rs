@@ -21,7 +21,9 @@ type Row = Arc<dyn Any + Send + Sync>;
 ///
 /// Bounded by an estimate of the decoded bytes: inserting past the bound
 /// evicts the least recently used rows first, and a row larger than the
-/// bound is never kept.
+/// bound is never kept. A hit only stamps its row; when eviction reaches a
+/// row used since it was queued, it queues the row again at its last use, so
+/// the order stays exact.
 pub struct RowCache {
     capacity: u64,
     inner: Mutex<Lru>,
@@ -38,7 +40,8 @@ struct Lru {
 struct Entry {
     row: Row,
     bytes: u64,
-    tick: u64,
+    used: u64,
+    queued: u64,
 }
 
 impl Default for RowCache {
@@ -64,19 +67,32 @@ impl Lru {
         self.tick
     }
 
-    fn touch(&mut self, key: RowKey) -> Option<Row> {
+    fn touch(&mut self, key: &RowKey) -> Option<Row> {
         let tick = self.next_tick();
-        let e = self.rows.get_mut(&key)?;
-        self.order.remove(&e.tick);
-        e.tick = tick;
-        self.order.insert(tick, key);
+        let e = self.rows.get_mut(key)?;
+        e.used = tick;
         Some(Arc::clone(&e.row))
     }
 
     fn remove(&mut self, key: &RowKey) {
         if let Some(e) = self.rows.remove(key) {
-            self.order.remove(&e.tick);
+            self.order.remove(&e.queued);
             self.bytes = self.bytes.saturating_sub(e.bytes);
+        }
+    }
+
+    fn evict_to(&mut self, limit: u64) {
+        while self.bytes > limit {
+            let Some((queued, key)) = self.order.pop_first() else {
+                return;
+            };
+            match self.rows.get_mut(&key) {
+                Some(e) if e.used > queued => {
+                    e.queued = e.used;
+                    self.order.insert(e.used, key);
+                }
+                _ => self.remove(&key),
+            }
         }
     }
 }
@@ -109,7 +125,7 @@ impl RowCache {
             .iter()
             .map(|&p| {
                 inner
-                    .touch((file, TypeId::of::<R>(), p))
+                    .touch(&(file, TypeId::of::<R>(), p))
                     .and_then(|r| r.downcast::<R>().ok())
             })
             .collect()
@@ -128,17 +144,18 @@ impl RowCache {
             }
             let key = (file, TypeId::of::<R>(), pos);
             inner.remove(&key);
-            while inner.bytes.saturating_add(bytes) > self.capacity {
-                let Some((_, oldest)) = inner.order.pop_first() else {
-                    break;
-                };
-                inner.remove(&oldest);
-            }
+            inner.evict_to(self.capacity.saturating_sub(bytes));
             let tick = inner.next_tick();
             inner.order.insert(tick, key);
             inner.bytes = inner.bytes.saturating_add(bytes);
             let row: Row = row;
-            inner.rows.insert(key, Entry { row, bytes, tick });
+            let entry = Entry {
+                row,
+                bytes,
+                used: tick,
+                queued: tick,
+            };
+            inner.rows.insert(key, entry);
         }
     }
 }
@@ -165,6 +182,29 @@ mod tests {
         cache.insert(sha(2), [(0, Arc::new(20u32), 101)]);
         assert_eq!(cache.get::<u32>(sha(2), &[0]), vec![None]);
         assert_eq!(cache.get::<u64>(sha(1), &[0]), vec![None]);
+    }
+
+    #[test]
+    fn rows_leave_in_the_order_of_their_last_use() {
+        let cache = RowCache::new(3);
+        let row = |p: u64| (p, Arc::new(p), 1);
+        cache.insert(sha(1), [row(0), row(1), row(2)]);
+        for used in [2, 0, 1, 0] {
+            assert_eq!(
+                cache.get::<u64>(sha(1), &[used]),
+                vec![Some(Arc::new(used))]
+            );
+        }
+        for (new, kept) in [
+            (3, [0, 1, 3]),
+            (4, [0, 3, 4]),
+            (5, [3, 4, 5]),
+            (6, [4, 5, 6]),
+        ] {
+            cache.insert(sha(1), [row(new)]);
+            let rows: Vec<u64> = cache.inner.lock().rows.keys().map(|k| k.2).collect();
+            assert_eq!(rows, kept);
+        }
     }
 
     #[test]
