@@ -825,7 +825,6 @@ async fn views_round_trip_and_verify() {
     store.write_view(&view).await.unwrap();
     assert_eq!(store.commit_manifest(&m2).await.unwrap(), Some(h2));
     assert_eq!(store.read_view(tx(2)).await.unwrap(), view);
-    assert_eq!(store.read_view_verified(tx(2)).await.unwrap(), view);
     assert_eq!(view.tables["versions"][0].rows, 10);
     let mut other = view.clone();
     other.tables.clear();
@@ -931,11 +930,9 @@ async fn leases_pins_gc_and_staging() {
         b"{}"
     );
     assert_eq!(store.list_staging(&b1).await.unwrap().len(), 2);
-    let mut expect = vec![b1.clone(), b2.clone()];
-    expect.sort();
-    assert_eq!(store.list_staging_batches().await.unwrap(), expect);
     assert_eq!(store.delete_staging(&b1).await.unwrap(), 2);
-    assert_eq!(store.list_staging_batches().await.unwrap(), vec![b2]);
+    assert!(store.list_staging(&b1).await.unwrap().is_empty());
+    assert_eq!(store.list_staging(&b2).await.unwrap().len(), 1);
 }
 
 #[tokio::test]

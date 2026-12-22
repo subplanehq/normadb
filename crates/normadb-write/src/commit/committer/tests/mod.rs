@@ -6,7 +6,7 @@ use crate::build::{
     ReservationRequest, SegmentData, SidecarBuildContext, SpillConfig, StagedBatch,
 };
 use normadb_pack::DomainPack;
-use normadb_store::{layout, DatabaseStore, ObjectStoreClient, SegmentEntry};
+use normadb_store::{DatabaseStore, ObjectStoreClient, SegmentEntry};
 use normadb_types::{BatchId, DbSettings, ErrorCode, Identity, Permission, SegmentId, Sha256};
 use serde_json::json;
 
@@ -444,7 +444,7 @@ async fn a_compaction_remaps_the_head_state_without_reading_untouched_segments()
     for id in &kept {
         for meta in store
             .client()
-            .list_prefix(&layout::segment_dir(*id))
+            .list_prefix(&format!("segments/{id}"))
             .await
             .unwrap()
         {

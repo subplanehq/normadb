@@ -8,10 +8,13 @@
 mod common;
 
 use std::io::Write;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use common::{count, flip, pattern, small_parts, FlakyMultipart, SEGMENT_FILE};
+use normadb_canonical::ByteRangeReader;
 use normadb_store::*;
 use normadb_types::{ErrorCode, Sha256};
 
@@ -26,14 +29,14 @@ async fn exercise_file_upload(c: ObjectStoreClient) {
     let body = pattern(1050, 7);
     let sha = Sha256::digest(&body);
     assert!(c
-        .put_immutable_large_file(SEGMENT_FILE, local(&body), 1050, sha)
+        .put_immutable_large(SEGMENT_FILE, local(&body), 1050, sha)
         .await
         .unwrap());
     assert_eq!(c.get(SEGMENT_FILE).await.unwrap(), body);
     assert_eq!(c.digest_object(SEGMENT_FILE).await.unwrap(), (1050, sha));
     let rival = pattern(1050, 9);
     assert!(!c
-        .put_immutable_large_file(SEGMENT_FILE, local(&rival), 1050, Sha256::digest(&rival))
+        .put_immutable_large(SEGMENT_FILE, local(&rival), 1050, Sha256::digest(&rival))
         .await
         .unwrap());
     assert_eq!(c.get(SEGMENT_FILE).await.unwrap(), body);
@@ -41,7 +44,7 @@ async fn exercise_file_upload(c: ObjectStoreClient) {
     let other = "segments/00000000000000a1/index/e1/rows.nrmx";
     for (size, digest) in [(1049, sha), (1051, sha), (1050, Sha256::digest(b"x"))] {
         assert_eq!(
-            c.put_immutable_large_file(other, local(&body), size, digest)
+            c.put_immutable_large(other, local(&body), size, digest)
                 .await
                 .unwrap_err()
                 .code(),
@@ -50,7 +53,7 @@ async fn exercise_file_upload(c: ObjectStoreClient) {
     }
     assert_eq!(c.get_opt(other).await.unwrap(), None);
     assert_eq!(
-        c.put_immutable_large_file(
+        c.put_immutable_large(
             "manifests/00000000000000000001.json",
             local(&body),
             1050,
@@ -157,7 +160,7 @@ async fn file_upload_equals_in_memory_upload() {
         .await
         .unwrap());
     assert!(b
-        .put_immutable_large_file(SEGMENT_FILE, local(&body), 5000, sha)
+        .put_immutable_large(SEGMENT_FILE, local(&body), 5000, sha)
         .await
         .unwrap());
     assert_eq!(
@@ -182,7 +185,7 @@ async fn failed_file_uploads_are_aborted() {
     for flag in [&flaky.fail_parts, &flaky.fail_complete] {
         flip(flag, true);
         let e = c
-            .put_immutable_large_file(SEGMENT_FILE, local(&body), 300, sha)
+            .put_immutable_large(SEGMENT_FILE, local(&body), 300, sha)
             .await
             .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Unavailable);
@@ -193,8 +196,61 @@ async fn failed_file_uploads_are_aborted() {
     assert_eq!(count(&flaky.created), 2);
     assert_eq!(count(&flaky.aborted), 2);
     assert!(c
-        .put_immutable_large_file(SEGMENT_FILE, local(&body), 300, sha)
+        .put_immutable_large(SEGMENT_FILE, local(&body), 300, sha)
         .await
         .unwrap());
     assert_eq!(c.get(SEGMENT_FILE).await.unwrap(), body);
+}
+
+#[derive(Clone, Default)]
+struct Gauge {
+    held: Arc<AtomicU64>,
+    peak: Arc<AtomicU64>,
+}
+
+struct Tracked(Bytes, Gauge);
+
+impl AsRef<[u8]> for Tracked {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.1.held.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct TrackedSource(Bytes, Gauge);
+
+impl ByteRangeReader for TrackedSource {
+    fn len(&self) -> u64 {
+        ByteRangeReader::len(&self.0)
+    }
+
+    fn read_range(&self, range: Range<u64>) -> normadb_canonical::Result<Bytes> {
+        let gauge = self.1.clone();
+        let held = gauge.held.fetch_add(1, Ordering::SeqCst) + 1;
+        gauge.peak.fetch_max(held, Ordering::SeqCst);
+        Ok(Bytes::from_owner(Tracked(self.0.read_range(range)?, gauge)))
+    }
+}
+
+#[tokio::test]
+async fn an_upload_holds_at_most_its_window_of_parts_in_memory() {
+    let flaky = Arc::new(FlakyMultipart::default());
+    let config = small_parts(16, 64);
+    let c = flaky.client("db").with_multipart_config(config);
+    let body = pattern(64 * 20, 6);
+    let size = u64::try_from(body.len()).unwrap();
+    let gauge = Gauge::default();
+    let source = TrackedSource(body.clone(), gauge.clone());
+    assert!(c
+        .put_immutable_large(SEGMENT_FILE, source, size, Sha256::digest(&body))
+        .await
+        .unwrap());
+    assert_eq!(c.get(SEGMENT_FILE).await.unwrap(), body);
+    assert_eq!(count(&gauge.peak), config.concurrency as u64);
+    assert_eq!(count(&gauge.held), 0);
 }

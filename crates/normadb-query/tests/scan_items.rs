@@ -1175,6 +1175,84 @@ async fn mention_scans_hide_mentions_resolved_to_nodes_the_caller_cannot_read() 
     }
 }
 
+/// Compaction drops the row of an erased mention, so a read at an older
+/// commit must not list it, or the edge that targets it, even before then.
+#[tokio::test(flavor = "multi_thread")]
+async fn erased_mentions_and_edges_to_them_leave_scans_at_older_commits() {
+    let f = fixture().await;
+    let before = f.db.head().await.tx.get();
+    let who = reader(&[SEALED]);
+    let mentions = json!({"target": "mentions", "lifecycle": EVERY, "tx": before});
+    let edges = json!({"target": "edges", "lifecycle": EVERY, "tx": before});
+    let every = f.e(&["e1", "e2", "e3", "e5", "e6"]);
+    check(
+        &f.db.engine,
+        &who,
+        &mentions,
+        &f.m(&["m1", "m2", "m3", "m4"]),
+    )
+    .await;
+    check(&f.db.engine, &who, &edges, &every).await;
+
+    f.db.ok(&B::new().erase("version", f.versions["g"], false))
+        .await;
+    let left = f.e(&["e1", "e2", "e3", "e5"]);
+    for engine in [&f.db.engine, &f.db.ranged] {
+        check(engine, &who, &mentions, &f.m(&["m3"])).await;
+        check(engine, &who, &edges, &left).await;
+        let head = json!({"target": "edges", "lifecycle": EVERY});
+        check(engine, &who, &head, &every).await;
+    }
+}
+
+/// A purge removes the text of a version and of every mention inside it,
+/// whichever batch created the mention.
+#[tokio::test(flavor = "multi_thread")]
+async fn mentions_inside_a_purged_version_lose_their_text_at_older_commits() {
+    let f = fixture().await;
+    let text = "Later guidance on the wage.";
+    let later = B::new().vp(
+        "late",
+        G2,
+        text,
+        json!({"variant": "fr", "state": {"valid_from": "2001-01-01", "tier": "machine"}}),
+    );
+    let o = f.db.ok(&later).await;
+    let mut b = B::new();
+    mention(
+        &mut b,
+        "inside",
+        json!({"id": vid(&o, "late").get()}),
+        text,
+        "wage",
+        json!({"expected_kind": "defined_term"}),
+    );
+    let inside = f.db.ok(&b).await.assigned.mentions["inside"].get();
+    let before = f.db.head().await.tx.get();
+    let who = reader(&[SEALED]);
+    let all = json!({"target": "mentions", "lifecycle": EVERY, "tx": before});
+    let mut terms = all.clone();
+    terms["filter"] = json!({"kinds": ["defined_term"]});
+    let row = |r: ScanResponse| {
+        let rows = r.mentions.into_iter().flatten();
+        let mut rows = rows.filter(|m| m.mention.mention_id.get() == inside);
+        rows.next().map(|m| m.mention)
+    };
+    let shown = row(scan(&f.db.engine, &who, &all).await).unwrap();
+    assert_eq!(shown.surface, "wage");
+    assert!(row(scan(&f.db.engine, &who, &terms).await).is_some());
+
+    f.db.c
+        .commit_rollback(&[later.id()], true, "purge", &alice())
+        .await
+        .unwrap();
+    for engine in [&f.db.engine, &f.db.ranged] {
+        let shown = row(scan(engine, &who, &all).await).unwrap();
+        assert_eq!((shown.surface.as_str(), shown.expected_kind), ("", None));
+        assert!(row(scan(engine, &who, &terms).await).is_none());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mention_kind_filters_follow_a_pack_that_adds_a_node_kind() {
     let f = fixture().await;

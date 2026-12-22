@@ -4,12 +4,11 @@ use normad::{
     AuthConfig, DatabaseConfig, DbRootConfig, OidcConfig, ServerConfig, StaticTokenEntry, Verifier,
 };
 use normadb_protocol::{CreateDatabaseRequest, MountDatabaseRequest};
-use normadb_store::{ObjectStoreClient, S3Config};
+use normadb_store::ObjectStoreClient;
 
 const CANARY_BEARER: &str = "CANARY_BEARER_TOKEN_9f8e7d";
 const CANARY_URL_PASS: &str = "CANARY_URL_PASS_4c3b2a";
-const CANARY_S3_SECRET: &str = "CANARY_S3_SECRET_1a2b3c";
-const CANARIES: [&str; 3] = [CANARY_BEARER, CANARY_URL_PASS, CANARY_S3_SECRET];
+const CANARIES: [&str; 2] = [CANARY_BEARER, CANARY_URL_PASS];
 
 fn assert_redacted(label: &str, rendered: &str) {
     for canary in CANARIES {
@@ -84,12 +83,6 @@ fn debug_and_display_never_print_secret_canaries() {
     let dbg = format!("{oidc_server:?} {oidc_server:#?}");
     assert_redacted("ServerConfig with OidcConfig", &dbg);
 
-    let s3 = S3Config::new("bucket")
-        .with_endpoint("https://minio.example.org")
-        .with_credentials("AKIDEXAMPLE", CANARY_S3_SECRET)
-        .with_session_token(CANARY_BEARER);
-    let dbg = format!("{s3:?} {s3:#?}");
-    assert_redacted("S3Config", &dbg);
     let client = ObjectStoreClient::in_memory("tenant/db").unwrap();
     let dbg = format!("{client}");
     assert_redacted("ObjectStoreClient display", &dbg);

@@ -11,6 +11,11 @@ use crate::{CanonicalOracle, SegmentTables};
 const ERASED_SOURCE: &str = "urn:normadb:erased";
 
 impl CanonicalOracle {
+    /// Whether any commit of the manifest erases an item.
+    pub(crate) fn erased(&self, ty: &str, id: u64) -> bool {
+        self.erasures.get(ty).is_some_and(|m| m.contains_key(&id))
+    }
+
     /// Hides the content of every version and edge erased, or created by a
     /// batch withdrawn with `purge = true`, at any commit of the manifest
     /// (spec 01 §11, spec 03 §10): logical erasure hides content at every
@@ -23,12 +28,10 @@ impl CanonicalOracle {
             .filter(|w| w.purge)
             .map(|w| w.batch_id.as_str())
             .collect();
-        let erased =
-            |o: &Self, ty: &str, id: u64| o.erasures.get(ty).is_some_and(|m| m.contains_key(&id));
         let versions: Vec<(VersionId, bool)> = self
             .versions
             .keys()
-            .map(|&v| (v, erased(self, "version", v.get())))
+            .map(|&v| (v, self.erased("version", v.get())))
             .filter(|&(v, e)| {
                 e || self
                     .version_created_batch(v)
@@ -38,7 +41,7 @@ impl CanonicalOracle {
         let edges: Vec<(EdgeId, bool)> = self
             .edges
             .keys()
-            .map(|&e| (e, erased(self, "edge", e.get())))
+            .map(|&e| (e, self.erased("edge", e.get())))
             .filter(|&(e, x)| {
                 x || self
                     .edge_created_batch(e)

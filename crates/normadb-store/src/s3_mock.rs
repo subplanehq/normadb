@@ -257,11 +257,6 @@ impl MockS3Server {
         self.inner.faults.lock().iter().map(|f| f.remaining).sum()
     }
 
-    /// Drops every scripted fault.
-    pub fn clear_faults(&self) {
-        self.inner.faults.lock().clear();
-    }
-
     /// A snapshot of the counters.
     pub fn stats(&self) -> MockS3Stats {
         let c = &self.inner.counters;

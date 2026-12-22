@@ -16,6 +16,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use common::{
     committed_resent, resent, standard_tokens, start, static_config, tnode, token, tpassage,
     tversion, Client, ALL_PERMS, LEGAL, TS1, TS2, T_ORIG, T_OVERTIME,
@@ -26,7 +27,10 @@ use normad::{
     StaticGrantEntry,
 };
 use normadb_pack::DomainPack;
-use normadb_store::{DatabaseStore, DeletingMarker, ObjectStoreClient, DRAFT_FORMAT};
+use normadb_store::{
+    layout, records::to_record_bytes, DatabaseStore, DeletingMarker, ObjectStoreClient,
+    DRAFT_FORMAT,
+};
 use normadb_types::{DbSettings, Permission, WalSettings};
 use normadb_write::commit::create_database;
 use serde_json::{json, Value};
@@ -350,10 +354,19 @@ async fn deleting_tombstone_blocks_open_and_deletion_resumes() {
         started_at: 1,
         principal: "crashed".to_owned(),
     };
+    let tomb = Bytes::from(to_record_bytes(&tomb).unwrap());
     let t5 = seed(root, "t5").await;
-    assert!(t5.write_deleting_marker(&tomb).await.unwrap());
+    assert!(t5
+        .client()
+        .put_if_absent(layout::DELETING, tomb.clone())
+        .await
+        .unwrap());
     let t6 = seed(root, "t6").await;
-    assert!(t6.write_deleting_marker(&tomb).await.unwrap());
+    assert!(t6
+        .client()
+        .put_if_absent(layout::DELETING, tomb.clone())
+        .await
+        .unwrap());
     t6.client().delete("_normadb.json").await.unwrap();
 
     let server = start(root_config(root)).await;

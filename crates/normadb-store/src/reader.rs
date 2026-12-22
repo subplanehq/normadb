@@ -9,11 +9,10 @@
 //! 2. inside a multi-thread Tokio runtime, the fetch runs under
 //!    `tokio::task::block_in_place`;
 //! 3. outside any runtime, the fetch runs on the runtime handle captured
-//!    when the reader was made (or given with
-//!    [`CachedByteRangeReader::with_handle`]);
+//!    when the reader was made;
 //! 4. inside a current-thread runtime, blocking would deadlock, so a cache
 //!    miss fails with `unavailable`. Use [`CachedByteRangeReader::prefetch`]
-//!    (async) first, or [`CachedByteRangeReader::read_range_async`].
+//!    (async) first.
 
 use std::future::Future;
 use std::ops::Range;
@@ -62,13 +61,6 @@ impl CachedByteRangeReader {
         }
     }
 
-    /// Uses `handle` to run fetches from threads outside any runtime.
-    #[must_use]
-    pub fn with_handle(mut self, handle: Handle) -> Self {
-        self.handle = Some(handle);
-        self
-    }
-
     /// Reads and verifies the whole file now, so every later synchronous
     /// read is served from memory. Safe in any runtime flavour.
     ///
@@ -85,19 +77,6 @@ impl CachedByteRangeReader {
     #[must_use]
     pub fn file(&self) -> &FileRef {
         &self.file
-    }
-
-    /// Reads `range`, verified, asynchronously.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` for a range outside the file, and the errors of
-    /// [`TwoTierCache::read_range`].
-    pub async fn read_range_async(&self, range: Range<u64>) -> Result<Bytes> {
-        if let Some(b) = &self.prefetched {
-            return slice_of(&self.file, b, range);
-        }
-        self.cache.read_range(&self.client, &self.file, range).await
     }
 
     fn read_range_blocking(&self, range: Range<u64>) -> Result<Bytes> {

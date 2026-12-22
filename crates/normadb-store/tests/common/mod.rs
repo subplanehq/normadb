@@ -99,10 +99,11 @@ pub fn pattern(len: usize, seed: u8) -> Bytes {
 }
 
 pub fn small_parts(threshold: u64, part_size: usize) -> MultipartConfig {
-    MultipartConfig::default()
-        .with_threshold(threshold)
-        .with_part_size(part_size)
-        .with_concurrency(3)
+    MultipartConfig {
+        threshold,
+        part_size,
+        concurrency: 3,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -157,7 +158,12 @@ impl MultipartStore for FlakyMultipart {
         if self.fail_parts.load(Ordering::SeqCst) {
             return Err(injected("put_part"));
         }
-        self.inner.put_part(path, id, part_idx, data).await
+        let sending = Bytes::from(data);
+        let stored = PutPayload::from(sending.to_vec());
+        let part = self.inner.put_part(path, id, part_idx, stored).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        drop(sending);
+        part
     }
 
     async fn complete_multipart(

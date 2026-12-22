@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -109,16 +110,30 @@ impl Ends {
             .into_iter()
             .flatten()
             .all(|n| !self.withheld.node(view, n))
-            && self
-                .mention_anchor(view, h.id)
-                .is_none_or(|v| !self.withheld.version(view, v))
+            && self.target_mention_readable(view, h.id)
     }
 
-    fn mention_anchor(&self, view: &View, edge: EdgeId) -> Option<VersionId> {
-        if let Some(snap) = view.snapshot() {
-            let m = snap.edge(edge)?.row()?.dst_mention?;
-            return Some(snap.mention(m)?.row()?.span.version_id);
-        }
+    /// Whether the labels withhold nothing about the mention `edge`
+    /// targets. One that is gone at the commit names no version; one erased
+    /// later may have been in a hidden version, which its dropped row can
+    /// no longer tell, so it is withheld from everyone.
+    fn target_mention_readable(&mut self, view: &View, edge: EdgeId) -> bool {
+        let anchor = if let Some(snap) = view.snapshot() {
+            let target = snap.edge(edge).and_then(|e| e.row()?.dst_mention);
+            let Some(m) = target.filter(|m| !mention_gone(snap, *m)) else {
+                return true;
+            };
+            let Some(row) = mention_row(view, snap, m) else {
+                return false;
+            };
+            Some(row.span.version_id)
+        } else {
+            self.catalog_anchor(edge)
+        };
+        anchor.is_none_or(|v| !self.withheld.version(view, v))
+    }
+
+    fn catalog_anchor(&self, edge: EdgeId) -> Option<VersionId> {
         let (index, catalog) = self.mentions.as_ref()?;
         let m = index.edge_mention(edge)?;
         let i = catalog.binary_search_by_key(&m, |c| c.head.id).ok()?;
@@ -445,6 +460,39 @@ fn snapshot_gone(snap: &DatabaseSnapshot, t: TargetType, id: u64, first: Option<
     snap.is_erased(t, id) || first.is_some_and(|b| snap.is_withdrawn(b))
 }
 
+fn mention_gone(snap: &DatabaseSnapshot, m: MentionId) -> bool {
+    let first = snap
+        .mention(m)
+        .and_then(|e| e.states.first())
+        .map(|s| s.row.batch_id.as_str());
+    snapshot_gone(snap, TargetType::Mention, m.get(), first)
+}
+
+/// A mention's row as reads at an older commit see it, which is what
+/// compaction leaves of it: no row once the mention is erased, and a row
+/// without its text once its batch is purged or the version holding it is
+/// purged or erased.
+fn mention_row<'a>(
+    view: &View,
+    snap: &'a DatabaseSnapshot,
+    m: MentionId,
+) -> Option<Cow<'a, MentionRow>> {
+    if view.removed.erased(TargetType::Mention, m.get()) {
+        return None;
+    }
+    let row = snap.mention(m)?.row()?;
+    let version = row.span.version_id.get();
+    if !view.hides(TargetType::Mention, m.get()) && !view.hides(TargetType::Version, version) {
+        return Some(Cow::Borrowed(row));
+    }
+    let mut row = row.clone();
+    blank_mention(&mut row);
+    if view.removed.erased(TargetType::Version, version) {
+        blank_source(&mut row.source);
+    }
+    Some(Cow::Owned(row))
+}
+
 fn snapshot_edges(
     view: &View,
     f: &Filter,
@@ -568,13 +616,12 @@ fn snapshot_mentions(
         if hits.done() {
             break;
         }
-        let (Some(row), Some(st)) = (entry.row(), entry.state()) else {
-            continue;
-        };
-        let first = entry.states.first().map(|s| s.row.batch_id.as_str());
-        if snapshot_gone(snap, TargetType::Mention, id.get(), first) {
+        if mention_gone(snap, id) {
             continue;
         }
+        let (Some(row), Some(st)) = (mention_row(view, snap, id), entry.state()) else {
+            continue;
+        };
         let head = MentionHead {
             id,
             version: row.span.version_id,
@@ -589,7 +636,7 @@ fn snapshot_mentions(
         };
         if f.mention_ok(view, &head) && mentions.readable(view, &head) {
             hits.add(after.is_none_or(|a| id > a), || {
-                (head, MentionLoc::Row(Box::new(row.clone())))
+                (head, MentionLoc::Row(Box::new(row.into_owned())))
             });
         }
     }
@@ -711,19 +758,12 @@ async fn mention_rows(
     let mut out = Vec::with_capacity(items.len());
     let mut budget = PageBudget::new(max_bytes);
     for (head, loc) in items {
-        let mut row = match loc {
+        let row = match loc {
             MentionLoc::Row(r) => *r,
             MentionLoc::Stored { seg, pos } => stored.remove(&(seg, pos)).ok_or_else(|| {
                 NormaError::corrupt(format!("scanned mention {} has no row", head.id))
             })?,
         };
-        let id = row.mention_id.get();
-        if view.hides(TargetType::Mention, id) {
-            blank_mention(&mut row);
-            if view.removed.erased(TargetType::Mention, id) {
-                blank_source(&mut row.source);
-            }
-        }
         let node = node_out_of(view, head.node).await?;
         let r = ScanMentionRow {
             mention: ScanMentionOut {

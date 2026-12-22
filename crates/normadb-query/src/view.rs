@@ -234,16 +234,16 @@ impl View {
         let batch = match t {
             TargetType::Version => VersionId::new(id)
                 .and_then(|v| snap.version(v))
-                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.as_str())),
             TargetType::Edge => EdgeId::new(id)
                 .and_then(|e| snap.edge(e))
-                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.as_str())),
             TargetType::Mention => MentionId::new(id)
                 .and_then(|m| snap.mention(m))
-                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.as_str())),
             TargetType::Node | TargetType::NodeAttrs => None,
         };
-        self.removed.hides(t, id, batch.as_deref())
+        self.removed.hides(t, id, batch)
     }
 
     /// The versions among `vords` of segment `seg` whose text the view

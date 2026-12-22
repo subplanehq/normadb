@@ -243,8 +243,9 @@ async fn check_after_power_loss(dir: &Path, cut: u64, acked: &[u64]) {
             let size = u64::try_from(bytes.len()).unwrap();
             let stored = store
                 .client()
-                .get_verified(&path, size, Sha256::digest(&bytes))
-                .await;
+                .get(&path)
+                .await
+                .and_then(|stored| verify_bytes(&path, &stored, size, Sha256::digest(&bytes)));
             assert!(stored.is_ok(), "cut {cut}: tx {n} names {path}: {stored:?}");
         }
     }

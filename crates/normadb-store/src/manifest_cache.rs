@@ -152,28 +152,10 @@ impl ManifestCache {
         }
     }
 
-    /// The byte budget.
-    #[must_use]
-    pub fn budget_bytes(&self) -> usize {
-        self.budget
-    }
-
     /// The estimated bytes held.
     #[must_use]
     pub fn used_bytes(&self) -> usize {
         self.lru.lock().used
-    }
-
-    /// The number of manifests and segment lists held.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.lru.lock().entries.len()
-    }
-
-    /// Whether no manifest is held.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.lru.lock().entries.is_empty()
     }
 
     /// The counters.
@@ -192,14 +174,8 @@ impl ManifestCache {
         m
     }
 
-    /// Manifest `tx` of database `db_id` and its stored hash, marked most
-    /// recently used.
-    pub fn get(&self, db_id: DbId, tx: Tx) -> Option<(Arc<Manifest>, Sha256)> {
-        self.get_with_lists(db_id, tx).map(|(m, sha, _)| (m, sha))
-    }
-
-    /// As [`ManifestCache::get`], with the segment lists the manifest's
-    /// root names.
+    /// Manifest `tx` of database `db_id`, its stored hash and the segment
+    /// lists its root names, marked most recently used.
     pub fn get_with_lists(
         &self,
         db_id: DbId,
@@ -284,17 +260,6 @@ impl ManifestCache {
         drop(lru);
         drop(evicted);
     }
-
-    /// Drops every manifest.
-    pub fn clear(&self) {
-        let dropped = {
-            let mut lru = self.lru.lock();
-            lru.order.clear();
-            lru.used = 0;
-            std::mem::take(&mut lru.entries)
-        };
-        drop(dropped);
-    }
 }
 
 #[cfg(test)]
@@ -326,8 +291,8 @@ mod tests {
                 300,
             );
         }
-        assert_eq!((cache.len(), cache.used_bytes()), (3, 900));
-        assert!(cache.get(db, tx(1)).is_some());
+        assert_eq!((cache.metrics().entries, cache.used_bytes()), (3, 900));
+        assert!(cache.get_with_lists(db, tx(1)).is_some());
         cache.insert(
             db,
             tx(4),
@@ -336,11 +301,14 @@ mod tests {
             Arc::default(),
             300,
         );
-        assert_eq!((cache.len(), cache.used_bytes()), (3, 900));
-        assert!(cache.get(db, tx(2)).is_none(), "least recently used");
-        assert!(cache.get(db, tx(1)).is_some());
-        assert!(cache.get(db, tx(3)).is_some());
-        assert!(cache.get(db, tx(4)).is_some());
+        assert_eq!((cache.metrics().entries, cache.used_bytes()), (3, 900));
+        assert!(
+            cache.get_with_lists(db, tx(2)).is_none(),
+            "least recently used"
+        );
+        assert!(cache.get_with_lists(db, tx(1)).is_some());
+        assert!(cache.get_with_lists(db, tx(3)).is_some());
+        assert!(cache.get_with_lists(db, tx(4)).is_some());
 
         cache.insert(
             db,
@@ -351,7 +319,7 @@ mod tests {
             500,
         );
         assert_eq!(cache.used_bytes(), 800, "replaced, not added");
-        assert!(cache.get(db, tx(1)).is_none());
+        assert!(cache.get_with_lists(db, tx(1)).is_none());
 
         cache.insert(
             db,
@@ -361,16 +329,15 @@ mod tests {
             Arc::default(),
             2_000,
         );
-        assert!(cache.get(db, tx(9)).is_none(), "larger than the budget");
-        assert!(cache.used_bytes() <= cache.budget_bytes());
+        assert!(
+            cache.get_with_lists(db, tx(9)).is_none(),
+            "larger than the budget"
+        );
+        assert!(cache.used_bytes() <= 1_000);
 
         let m = cache.metrics();
-        assert_eq!(m.entries, cache.len());
         assert_eq!(m.budget_bytes, 1_000);
         assert!(m.hits >= 4 && m.misses >= 3 && m.evictions >= 2);
-        cache.clear();
-        assert!(cache.is_empty());
-        assert_eq!(cache.used_bytes(), 0);
     }
 
     #[test]
@@ -381,19 +348,19 @@ mod tests {
         let sha_b = Sha256::digest(b"b");
         cache.insert(a, tx(1), manifest(a, 1), sha_a, Arc::default(), 400);
         cache.insert(b, tx(1), manifest(b, 1), sha_b, Arc::default(), 400);
-        let (ma, ha) = cache.get(a, tx(1)).unwrap();
-        let (mb, hb) = cache.get(b, tx(1)).unwrap();
+        let (ma, ha, _) = cache.get_with_lists(a, tx(1)).unwrap();
+        let (mb, hb, _) = cache.get_with_lists(b, tx(1)).unwrap();
         assert_eq!((ma.db_id, ha), (a, sha_a));
         assert_eq!((mb.db_id, hb), (b, sha_b));
         assert_eq!(cache.used_bytes(), 800);
 
         cache.insert(b, tx(2), manifest(b, 2), sha_b, Arc::default(), 400);
         assert!(
-            cache.get(a, tx(1)).is_none(),
+            cache.get_with_lists(a, tx(1)).is_none(),
             "evicted by the other database"
         );
-        assert!(cache.get(b, tx(1)).is_some());
-        assert!(cache.get(b, tx(2)).is_some());
-        assert_eq!(cache.len(), 2);
+        assert!(cache.get_with_lists(b, tx(1)).is_some());
+        assert!(cache.get_with_lists(b, tx(2)).is_some());
+        assert_eq!(cache.metrics().entries, 2);
     }
 }
