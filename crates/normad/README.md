@@ -72,7 +72,7 @@ verify_interval_secs = 86400
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `wal_flush_interval_secs` | off | Flush the write-ahead log to a segment once a `wal.flush_max_*` threshold of the database is met. |
+| `wal_flush_interval_secs` | `compact_interval_secs` | Flush the write-ahead log to a segment once a `wal.flush_max_*` threshold of the database is met. Unset or 0, it runs at the compaction interval, since compaction rewrites segments only. |
 | `compact_interval_secs` | off | Run the database's compaction policy, which also rewrites segments that hold erased content. |
 | `gc_interval_secs` | off | Plan the deletion of unreferenced files, and delete those of plans older than the database's `grace_secs`. |
 | `verify_interval_secs` | off | Run `verify_checks` and log an error on a failure. |
@@ -81,13 +81,14 @@ verify_interval_secs = 86400
 | `maintenance_concurrency` (top level) | 4 | Background runs at once across the process. |
 
 Each `*_secs` interval has an `*_ms` twin that takes precedence; 0 turns the
-task off. A task visits every open configured database at each interval. A
-database under `db_root`, or one whose handle was evicted, is visited only
-while it has work: every commit this process makes on it queues it for every
-task, and a failed run, a deletion still inside its grace or a log too young
-to flush keeps it queued. Once nothing is left it costs no store request
-until its next commit. This queue is in memory: after a restart such a
-database is visited again once it commits.
+task off (the flush stays on while compaction is). A task visits every open
+configured database at each interval. A database under `db_root`, or one
+whose handle was evicted, is visited only while it has work: every commit
+this process makes on it queues it for every task, and a failed run, a
+deletion still inside its grace or a log too young to flush keeps it queued.
+Once nothing is left it costs no store request until its next commit. This
+queue is in memory: after a restart such a database is visited again once it
+commits.
 
 Without a schedule, run `normad compact`, then `normad gc` and,
 once the grace has passed, `normad gc --sweep` on the storage URL.

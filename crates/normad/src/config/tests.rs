@@ -124,6 +124,7 @@ fn maintenance_config() {
         m.compact_interval(),
         Some(std::time::Duration::from_secs(300))
     );
+    assert_eq!(m.wal_flush_interval(), m.compact_interval());
     assert_eq!(m.gc_interval(), None, "0 disables");
     assert_eq!(
         m.verify_interval(),
