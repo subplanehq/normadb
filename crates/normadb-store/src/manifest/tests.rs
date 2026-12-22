@@ -1,8 +1,20 @@
 use bytes::Bytes;
 use normadb_types::jcs;
-use root::SegmentListRef;
+use root::{ManifestRoot, SegmentListRef};
 
 use super::*;
+
+fn parse(bytes: &[u8]) -> Result<Manifest> {
+    let root = ManifestRoot::from_bytes(bytes)?;
+    assert!(root.lists.is_empty(), "the root names segment lists");
+    Ok(root.manifest)
+}
+
+fn successor(next: &Manifest, prev: &Manifest, prev_sha256: Sha256) -> Result<()> {
+    next.validate_self()?;
+    prev.validate_self()?;
+    next.validate_link(prev, prev_sha256)
+}
 
 /// A minimal valid manifest for tests.
 pub(crate) fn sample(tx: u64, prev: Option<Sha256>) -> Manifest {
@@ -95,7 +107,7 @@ fn spec_example_round_trips() {
         d = h('d'),
         e = h('e'),
     );
-    let m = Manifest::from_bytes(text.as_bytes()).unwrap();
+    let m = parse(text.as_bytes()).unwrap();
     assert_eq!(m.tx.get(), 42);
     assert_eq!(m.writer.epoch, 3);
     assert_eq!(m.next.segment_id, 162);
@@ -108,7 +120,7 @@ fn spec_example_round_trips() {
     assert_eq!(m.files().count(), 2);
     m.validate_self().unwrap();
     let bytes = m.to_canonical_bytes().unwrap();
-    let back = Manifest::from_bytes(&bytes).unwrap();
+    let back = parse(&bytes).unwrap();
     assert_eq!(back, m);
     assert_eq!(back.to_canonical_bytes().unwrap(), bytes);
     let s = String::from_utf8(bytes).unwrap();
@@ -126,7 +138,7 @@ fn unknown_fields_are_rejected() {
     v["surprise"] = serde_json::json!(1);
     let bytes = serde_json::to_vec(&v).unwrap();
     assert_eq!(
-        Manifest::from_bytes(&bytes).unwrap_err().code(),
+        parse(&bytes).unwrap_err().code(),
         normadb_types::ErrorCode::Corrupt
     );
 }
@@ -136,39 +148,39 @@ fn successor_rules() {
     let m1 = sample(1, None);
     let h1 = m1.sha256().unwrap();
     let good = sample(2, Some(h1));
-    good.validate_successor(&m1, h1).unwrap();
+    successor(&good, &m1, h1).unwrap();
 
     let mut bad = good.clone();
     bad.prev_sha256 = Some(Sha256::digest(b"other"));
-    assert!(bad.validate_successor(&m1, h1).is_err());
+    assert!(successor(&bad, &m1, h1).is_err());
 
     let mut bad = good.clone();
     bad.committed_at = TimestampUs(0);
-    assert!(bad.validate_successor(&m1, h1).is_err());
+    assert!(successor(&bad, &m1, h1).is_err());
 
     let mut prev = m1.clone();
     prev.writer.epoch = 5;
     let hp = prev.sha256().unwrap();
     let mut bad = good.clone();
     bad.prev_sha256 = Some(hp);
-    let err = bad.validate_successor(&prev, hp).unwrap_err();
+    let err = successor(&bad, &prev, hp).unwrap_err();
     assert!(err.message().contains("writer.epoch"), "{err}");
 
     let mut bad = good.clone();
     bad.tx = Tx::new(3).unwrap();
-    assert!(bad.validate_successor(&m1, h1).is_err());
+    assert!(successor(&bad, &m1, h1).is_err());
 
     let mut prev = m1.clone();
     prev.next.edge_id = 10;
     let hp = prev.sha256().unwrap();
     let mut bad = good.clone();
     bad.prev_sha256 = Some(hp);
-    let err = bad.validate_successor(&prev, hp).unwrap_err();
+    let err = successor(&bad, &prev, hp).unwrap_err();
     assert!(err.message().contains("next.edge_id"), "{err}");
 
     let mut bad = good;
     bad.db_id = DbId::generate();
-    assert!(bad.validate_successor(&m1, h1).is_err());
+    assert!(successor(&bad, &m1, h1).is_err());
 
     let mut bad = sample(1, Some(h1));
     assert!(bad.validate_self().is_err());
@@ -234,7 +246,7 @@ fn format_2_wal_and_prev_drop_tx() {
     assert!(text.contains(r#""format":4"#));
     assert!(text.contains(r#""prev_drop_tx":30"#));
     assert!(text.contains(r#""delta_patch":null"#));
-    assert_eq!(Manifest::from_bytes(&bytes).unwrap(), m);
+    assert_eq!(parse(&bytes).unwrap(), m);
     assert!(m.wal_entry(SegmentId::new(0xa3).unwrap()).is_some());
     assert!(m.wal_entry(SegmentId::new(0xa1).unwrap()).is_none());
 
@@ -283,7 +295,7 @@ fn format_2_wal_and_prev_drop_tx() {
 fn unknown_format_is_corrupt() {
     let mut v = serde_json::to_value(sample(1, None)).unwrap();
     v["format"] = serde_json::json!(5);
-    let m = Manifest::from_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();
+    let m = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
     assert_eq!(
         m.validate_self().unwrap_err().code(),
         normadb_types::ErrorCode::Corrupt
@@ -295,25 +307,25 @@ fn v1_manifests_still_read() {
     let mut v1 = sample(1, None);
     v1.format = MANIFEST_FORMAT_V1;
     let bytes = v1.to_canonical_bytes().unwrap();
-    let back = Manifest::from_bytes(&bytes).unwrap();
+    let back = parse(&bytes).unwrap();
     back.validate_self().unwrap();
     assert!(back.wal.is_empty() && back.prev_drop_tx.is_none());
     let h1 = back.sha256().unwrap();
 
     let mut v1b = sample(2, Some(h1));
     v1b.format = MANIFEST_FORMAT_V1;
-    v1b.validate_successor(&back, h1).unwrap();
+    successor(&v1b, &back, h1).unwrap();
 
     let mut v2 = sample(2, Some(h1));
-    assert!(v2.validate_successor(&back, h1).is_err());
+    assert!(successor(&v2, &back, h1).is_err());
     v2.prev_drop_tx = Manifest::successor_prev_drop_tx(&back, false);
     assert_eq!(v2.prev_drop_tx, Some(Tx::MIN));
-    v2.validate_successor(&back, h1).unwrap();
+    successor(&v2, &back, h1).unwrap();
 
     let h2 = v2.sha256().unwrap();
     let mut back_to_v1 = sample(3, Some(h2));
     back_to_v1.format = MANIFEST_FORMAT_V1;
-    assert!(back_to_v1.validate_successor(&v2, h2).is_err());
+    assert!(successor(&back_to_v1, &v2, h2).is_err());
 }
 
 #[test]
@@ -325,13 +337,13 @@ fn format_3_follows_format_2_and_never_precedes_it() {
     let mut v3 = sample(2, Some(h2));
     v3.format = MANIFEST_FORMAT_V3;
     v3.prev_drop_tx = Manifest::successor_prev_drop_tx(&v2, false);
-    v3.validate_successor(&v2, h2).unwrap();
+    successor(&v3, &v2, h2).unwrap();
 
     let h3 = v3.sha256().unwrap();
     let mut back_to_v2 = sample(3, Some(h3));
     back_to_v2.format = MANIFEST_FORMAT_V2;
     back_to_v2.prev_drop_tx = v3.prev_drop_tx;
-    let err = back_to_v2.validate_successor(&v3, h3).unwrap_err();
+    let err = successor(&back_to_v2, &v3, h3).unwrap_err();
     assert!(
         err.message().contains("format 2 cannot follow format 3"),
         "{err}"
@@ -375,7 +387,7 @@ fn prev_drop_tx_follows_drops() {
     assert!(!b.drops_files_from(&a));
     b.prev_drop_tx = Manifest::successor_prev_drop_tx(&a, false);
     assert_eq!(b.prev_drop_tx, Some(Tx::new(3).unwrap()));
-    b.validate_successor(&a, ha).unwrap();
+    successor(&b, &a, ha).unwrap();
     let hb = b.sha256().unwrap();
 
     let mut c = sample(7, Some(hb));
@@ -397,13 +409,13 @@ fn prev_drop_tx_follows_drops() {
     e.segments = d.segments.clone();
     e.prev_drop_tx = Manifest::successor_prev_drop_tx(&d, true);
     assert_eq!(e.prev_drop_tx, Some(Tx::new(8).unwrap()));
-    e.validate_successor(&d, hd).unwrap();
+    successor(&e, &d, hd).unwrap();
 
     let mut bad = e;
     bad.prev_drop_tx = Some(Tx::new(2).unwrap());
-    assert!(bad.validate_successor(&d, hd).is_err());
+    assert!(successor(&bad, &d, hd).is_err());
     bad.prev_drop_tx = None;
-    assert!(bad.validate_successor(&d, hd).is_err());
+    assert!(successor(&bad, &d, hd).is_err());
 }
 
 #[test]
@@ -495,7 +507,7 @@ fn manifest_hash_covers_asserted_fields() {
     });
     m.validate_self().unwrap();
     let bytes = m.to_canonical_bytes().unwrap();
-    let back = Manifest::from_bytes(&bytes).unwrap();
+    let back = parse(&bytes).unwrap();
     assert_eq!(back, m);
     assert_eq!(back.to_canonical_bytes().unwrap(), bytes);
     let h = m.sha256().unwrap();
@@ -589,7 +601,10 @@ fn format_4_keeps_full_segment_lists_outside_the_root() {
         m.to_canonical_bytes().unwrap().as_slice()
     );
     assert_eq!(p.sha256(), m.sha256().unwrap());
-    assert!(Manifest::from_bytes(p.bytes()).is_err(), "names lists");
+    assert!(!ManifestRoot::from_bytes(p.bytes())
+        .unwrap()
+        .lists
+        .is_empty());
     for (l, b) in &lists {
         assert_eq!(l.file().path, crate::layout::list_path(&Sha256::digest(b)));
     }
@@ -601,7 +616,7 @@ fn format_4_keeps_full_segment_lists_outside_the_root() {
     }
     let p3 = prepared::PreparedManifest::new(v3.clone()).unwrap();
     assert!(p3.lists().is_empty());
-    assert_eq!(Manifest::from_bytes(p3.bytes()).unwrap(), v3);
+    assert_eq!(parse(p3.bytes()).unwrap(), v3);
 }
 
 #[test]

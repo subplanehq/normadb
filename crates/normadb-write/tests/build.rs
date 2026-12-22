@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use common::*;
 use normadb_sidecar::{
     BitmapsSidecar, FetchedRanges, HintsSidecar, LazyGraphSidecar, LazyLexicalSidecar,
-    LazyUriSidecar, LazyVectorSidecar, NrmxReader, RowsSidecar, Search, SidecarKind,
-    TemporalSidecar, HAST_UNDATED,
+    LazyUriSidecar, LazyVectorSidecar, NrmxReader, RowsSidecar, SidecarKind, TemporalSidecar,
+    HAST_UNDATED,
 };
 use normadb_store::{DatabaseStore, FileRef, Manifest, NextIds};
 use normadb_types::{
@@ -318,10 +318,7 @@ async fn sidecars_reflect_the_rows() {
     assert!(title.lookup_term(b"monell").unwrap().is_some());
 
     let uri = LazyUriSidecar::open(f("uri")).unwrap();
-    let lookup = |u: &str| match uri.lookup(u, &none, 1).unwrap() {
-        Search::Done(found) => found,
-        Search::Fetch(ranges) => panic!("a resident lookup asked for {ranges:?}"),
-    };
+    let lookup = |u: &str| uri.lookup(u, &none, 1).unwrap().done().unwrap();
     assert_eq!(lookup("urn:usc:42:1983"), Some(node("/us/usc/42/1983")));
     assert_eq!(lookup("/us/usc"), Some(node("/us/usc")));
     assert_eq!(lookup("/nope"), None);
@@ -486,7 +483,8 @@ async fn second_batch_completes_state_from_the_base() {
     let rows = RowsSidecar::open(rows_bytes).unwrap();
     assert_eq!(rows.edge_count(), 2);
     assert_eq!(rows.canonical_edge_count(), 1);
-    assert!(rows.find_edge_ord(a1.edges["e_overrules"]).is_some());
+    let found = rows.find_edge_ords(&[a1.edges["e_overrules"]], &FetchedRanges::new(), 1);
+    assert!(found.unwrap().done().unwrap()[0].is_some());
     assert!(rows
         .find_redirect(a1.nodes["/us/scotus/1961/monroe-dup"])
         .is_some());

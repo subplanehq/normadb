@@ -9,10 +9,10 @@ use crate::{CanonicalOracle, OracleContext};
 
 impl CanonicalOracle {
     /// The mentions a mention scan in `ctx` lists, in ID order, each with
-    /// the survivor of the node it resolves to: created by `T`, neither
-    /// erased nor withdrawn, in a lifecycle state of `L`, held by a version
-    /// the caller's labels satisfy, and not resolved to a node they
-    /// withhold (G-ACL).
+    /// the survivor of the node it resolves to: created by `T`, not
+    /// withdrawn at `T`, erased by no commit of the manifest, in a lifecycle
+    /// state of `L`, held by a version the caller's labels satisfy, and not
+    /// resolved to a node they withhold (G-ACL).
     #[must_use]
     pub fn mention_scan(&self, ctx: &OracleContext) -> Vec<(MentionId, Option<NodeId>)> {
         let t = ctx.tx;
@@ -26,7 +26,7 @@ impl CanonicalOracle {
             let Some(history) = states.get(&id).filter(|_| m.created_tx <= t) else {
                 continue;
             };
-            let gone = self.erased_at("mention", id.get(), t)
+            let gone = self.erased("mention", id.get())
                 || history
                     .get(&m.created_tx)
                     .is_some_and(|s| self.withdrawn_at(&s.batch_id, t))

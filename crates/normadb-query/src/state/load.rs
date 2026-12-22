@@ -10,8 +10,7 @@ use normadb_canonical::{
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
     coalesce_ranges, paged_sections, remote_sections, BitmapsSidecar, FetchedRanges, HintsSidecar,
-    LazyRowsSidecar, LazyUriSidecar, NrmxLayout, NrmxSections, PatchSidecar, Search,
-    TemporalSidecar,
+    LazyUriSidecar, NrmxLayout, NrmxSections, PatchSidecar, RowsSidecar, Search, TemporalSidecar,
 };
 use normadb_store::{
     DatabaseStore, FileKey, FileRef, IndexFileRef, SegmentEntry, SegmentIdRanges, SegmentRowCounts,
@@ -245,16 +244,16 @@ async fn load_rows(
     store: &DatabaseStore,
     holder: Sha256,
     entry: &SegmentEntry,
-) -> Result<LazyRowsSidecar> {
+) -> Result<RowsSidecar> {
     let f = file_ref(index_file(entry, "rows")?);
     if !pages_light(store, &f) {
         let bytes = store
             .cache()
             .load_pinned(store.client(), holder, &f)
             .await?;
-        return LazyRowsSidecar::open(bytes);
+        return RowsSidecar::open(bytes);
     }
-    LazyRowsSidecar::from_sections(&open_sections(store, &f, true).await?)
+    RowsSidecar::from_sections(&open_sections(store, &f, true).await?)
 }
 
 async fn load_uri(
@@ -465,7 +464,7 @@ pub(crate) fn memory_segment(
             .map(|b| Bytes::from(b.clone()))
             .ok_or_else(|| NormaError::corrupt(format!("in-memory segment has no {name}")))
     };
-    let rows = LazyRowsSidecar::open(get("rows")?)?;
+    let rows = RowsSidecar::open(get("rows")?)?;
     let temporal = TemporalSidecar::open(get("temporal")?)?;
     let bitmaps = BitmapsSidecar::open(get("bitmaps")?)?;
     let hints = HintsSidecar::open(get("hints")?)?;

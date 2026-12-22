@@ -16,14 +16,14 @@ use common::pausing::{pausing_db, PausingStore};
 use common::*;
 use normadb_maint::{
     apply_pack_change, compact_all, compact_segments, execute_compaction, execute_wal_flush,
-    run_erasure_pipeline, select_compaction_plan, select_wal_flush_plan, verify, CompactionReason,
-    VerifyCheck, VerifyReport, WalFlushTrigger,
+    gc_run, run_erasure_pipeline, select_compaction_plan, select_wal_flush_plan, verify,
+    CompactionReason, VerifyCheck, VerifyReport, WalFlushTrigger,
 };
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
 use normadb_query::QueryEngine;
 use normadb_store::DatabaseStore;
-use normadb_types::{DbSettings, StateHistoryPolicy, TargetType, TimestampUs, VersionId};
-use normadb_write::build::DatabaseSnapshot;
+use normadb_types::{DbSettings, NodeId, StateHistoryPolicy, TargetType, TimestampUs, VersionId};
+use normadb_write::build::{DatabaseSnapshot, SnapshotView as _};
 use normadb_write::commit::{is_retryable_conflict, Committer, GroupOp};
 use serde_json::json;
 
@@ -588,4 +588,229 @@ async fn a_flush_and_a_compaction_may_commit_during_each_others_build() {
         assert_same(&before, &read_fingerprint(&fresh_engine(&db), &uris).await);
         assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
     }
+}
+
+const HOLDER: &str = "Zelda-Quinlan-Holdings";
+
+fn held(uri: &str) -> B {
+    B::new().node(uri, "statute_section", json!({"issuer": HOLDER}))
+}
+
+fn erase_attrs(node: NodeId) -> B {
+    B::new().erase("node_attrs", u64::from(node.get()), false)
+}
+
+/// Commits `b` to the write-ahead log or as a segment.
+async fn commit_to(db: &Db, log: bool, b: B) {
+    if log {
+        logged(db, b).await;
+    } else {
+        db.ok(&b).await;
+    }
+}
+
+/// The files of the head's segments whose bytes hold `needle`.
+async fn live_files_holding(db: &Db, needle: &str) -> Vec<String> {
+    let head = db.head().await;
+    let live: BTreeSet<String> = head
+        .segments
+        .iter()
+        .flat_map(|s| s.files().map(|f| f.path))
+        .collect();
+    let mut held = objects_holding(&db.store, needle).await;
+    held.retain(|p| live.contains(p));
+    held
+}
+
+/// Runs the erasure plans of the background policy until it has none.
+async fn settle_erasures(db: &Db) -> usize {
+    for done in 0..12 {
+        let head = db.head().await;
+        let snap = policy_snapshot(db).await;
+        match select_compaction_plan(&head, &snap, TimestampUs::now()) {
+            Some(p) if p.reason == CompactionReason::Erasure => {
+                execute_compaction(&db.c, &p).await.unwrap();
+            }
+            _ => return done,
+        }
+    }
+    let head = db.head().await;
+    let ranges: Vec<_> = head
+        .segments
+        .iter()
+        .map(|s| (s.id, s.tx_min, s.tx_max))
+        .collect();
+    assert!(ranges.is_empty(), "the policy never settles: {ranges:?}");
+    0
+}
+
+/// A database with a node, its version in a later commit, and the erasure
+/// of the node's attributes. With `log_node` every commit is in the
+/// write-ahead log, which takes each write that finds it in use.
+async fn attributes_erased_apart_from_their_version(log_node: bool, log_erasure: bool) -> Db {
+    let db = db(LEGAL).await;
+    commit_to(&db, log_node, held("/s/held")).await;
+    let node = db.c.snapshot().await.unwrap().resolve_uri("/s/held");
+    db.ok(&B::new().vp("v", "/s/held", "Public rule on wages.", json!({})))
+        .await;
+    let holding = live_files_holding(&db, HOLDER).await;
+    assert!(
+        log_node || holding.iter().any(|p| p.contains("bitmaps")),
+        "the version's segment indexes the attribute: {holding:?}"
+    );
+    commit_to(&db, log_erasure, erase_attrs(node.unwrap())).await;
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+    db
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn erased_node_attributes_leave_the_segments_of_the_nodes_versions() {
+    for (log_node, log_erasure) in [(false, false), (false, true), (true, true)] {
+        let db = attributes_erased_apart_from_their_version(log_node, log_erasure).await;
+        run_erasure_pipeline(&db.c, true).await.unwrap();
+        let left = objects_holding(&db.store, HOLDER).await;
+        assert!(left.is_empty(), "{log_node} {log_erasure}: {left:?}");
+        assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+        let again = run_erasure_pipeline(&db.c, true).await.unwrap();
+        assert!(again.compactions.is_empty(), "{:?}", again.compactions);
+        flush_log(&db).await;
+        settle_erasures(&db).await;
+        assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_policy_removes_erased_node_attributes_from_every_segment_and_settles() {
+    for (log_node, log_erasure) in [(false, false), (false, true), (true, true)] {
+        let db = attributes_erased_apart_from_their_version(log_node, log_erasure).await;
+        flush_log(&db).await;
+        assert!(settle_erasures(&db).await > 0);
+        let left = live_files_holding(&db, HOLDER).await;
+        assert!(left.is_empty(), "{log_node} {log_erasure}: {left:?}");
+        assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+        let r = run_erasure_pipeline(&db.c, true).await.unwrap();
+        assert!(r.compactions.is_empty(), "{:?}", r.compactions);
+        let left = objects_holding(&db.store, HOLDER).await;
+        assert!(left.is_empty(), "{log_node} {log_erasure}: {left:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_policy_rewrite_of_erased_node_attributes_keeps_sidecars_rebuildable() {
+    let db = attributes_erased_apart_from_their_version(false, false).await;
+    for _ in 0..12 {
+        let head = db.head().await;
+        let snap = policy_snapshot(&db).await;
+        let Some(p) = select_compaction_plan(&head, &snap, TimestampUs::now()) else {
+            break;
+        };
+        if p.reason != CompactionReason::Erasure {
+            break;
+        }
+        execute_compaction(&db.c, &p).await.unwrap();
+        assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+    }
+    assert!(live_files_holding(&db, HOLDER).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_holding_an_erasure_and_a_version_of_its_node_drops_the_attributes() {
+    let db = db(LEGAL).await;
+    let o = db.ok(&held("/s/held")).await;
+    db.ok(&B::new().vp("v", "/s/held", "Public rule on wages.", json!({})))
+        .await;
+    db.ok(&erase_attrs(o.assigned.nodes["/s/held"])).await;
+    db.c.commit_settings(db.head().await.settings)
+        .await
+        .unwrap();
+    let head = db.head().await;
+    let later: Vec<_> = head.segments.iter().skip(1).map(|s| s.id).collect();
+    assert_eq!(later.len(), 2);
+    let out = execute_compaction(&db.c, &compact_segments(&head, &later).unwrap())
+        .await
+        .unwrap();
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+    settle_erasures(&db).await;
+    let left = live_files_holding(&db, HOLDER).await;
+    assert!(left.is_empty(), "{:?} holds {left:?}", out.added);
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_gc_deletes_immediately_erased_node_attributes_without_waiting_for_grace() {
+    let db = db(LEGAL).await;
+    let o = db.ok(&held("/s/held")).await;
+    db.ok(&B::new().vp("v", "/s/held", "Public rule on wages.", json!({})))
+        .await;
+    let node = u64::from(o.assigned.nodes["/s/held"].get());
+    db.ok(&B::new().erase("node_attrs", node, true)).await;
+    settle_erasures(&db).await;
+    let stored = || async {
+        let mut held = objects_holding(&db.store, HOLDER).await;
+        held.retain(|p| p.starts_with("segments/"));
+        held
+    };
+    assert!(!stored().await.is_empty());
+    gc_run(&db.store).await.unwrap();
+    let left = stored().await;
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn segments_recording_each_others_erasures_settle() {
+    let db = db(LEGAL).await;
+    let m = db
+        .ok(&held("/s/m").vp("v", "/s/m", "Public rule on wages.", json!({})))
+        .await;
+    let mut second = erase_attrs(m.assigned.nodes["/s/m"]);
+    second.0.nodes = held("/s/n").0.nodes;
+    let n = db.ok(&second).await;
+    db.ok(&erase_attrs(n.assigned.nodes["/s/n"])).await;
+    settle_erasures(&db).await;
+    assert!(live_files_holding(&db, HOLDER).await.is_empty());
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_policy_finds_a_node_row_compacted_beside_a_bulk_erasure_with_an_older_id() {
+    let (db, paused) = pausing_db(LEGAL).await;
+    let o = db
+        .ok(&held("/s/held").vp("v", "/s/held", "Public rule on wages.", json!({})))
+        .await;
+    let plan = compact_all(&db.head().await).unwrap();
+    let erasure = erase_attrs(o.assigned.nodes["/s/held"]);
+    let (staging, finish_staging) = paused.hold_next("segments/");
+    let (landed, erasure_landed) = tokio::sync::oneshot::channel();
+    let erase = async {
+        let erased = db.ok(&erasure).await;
+        landed.send(()).unwrap();
+        erased
+    };
+    let compact = async {
+        staging.await.unwrap();
+        let (building, finish_build) = paused.hold_next("nodes.parquet");
+        let release = async {
+            building.await.unwrap();
+            finish_staging.send(()).unwrap();
+            erasure_landed.await.unwrap();
+            finish_build.send(()).unwrap();
+        };
+        tokio::join!(execute_compaction(&db.c, &plan), release)
+            .0
+            .unwrap()
+    };
+    let (erased, compacted) = tokio::join!(erase, compact);
+    assert!(compacted.base_tx < erased.tx && erased.tx < compacted.tx);
+    let head = db.head().await;
+    let record = head
+        .segments
+        .iter()
+        .find(|s| s.tx_max == erased.tx)
+        .unwrap();
+    assert!(record.id < compacted.added.unwrap());
+    assert!(!live_files_holding(&db, HOLDER).await.is_empty());
+    settle_erasures(&db).await;
+    let left = live_files_holding(&db, HOLDER).await;
+    assert!(left.is_empty(), "{left:?}");
+    assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
 }

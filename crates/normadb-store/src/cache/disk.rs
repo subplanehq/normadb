@@ -5,7 +5,7 @@
     clippy::disallowed_types,
     reason = "O(1) cache membership indexes; iteration order never affects output"
 )]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +32,8 @@ pub(super) struct DiskRing {
 
 /// The ring's blocks, the bytes they hold, the reference count of every
 /// block file (identical blocks share one file) and the orphan block files:
-/// files left by an earlier process, by digest and length, not yet adopted.
+/// files left by an earlier process, by digest, whose bytes are unchecked
+/// until one is adopted (a crash may have cut them short).
 /// The files on disk never outnumber the ring's capacity:
 /// `file_refs.len() + orphans.len() <= capacity`.
 #[expect(
@@ -43,7 +44,7 @@ pub(super) struct DiskState {
     pub(super) clock: ClockRing<BlockKey, DiskBlock>,
     pub(super) bytes: u64,
     pub(super) file_refs: HashMap<Sha256, usize>,
-    pub(super) orphans: BTreeMap<Sha256, u64>,
+    pub(super) orphans: BTreeSet<Sha256>,
 }
 
 impl DiskRing {
@@ -51,7 +52,7 @@ impl DiskRing {
         clippy::disallowed_types,
         reason = "O(1) cache membership indexes; iteration order never affects output"
     )]
-    pub(super) fn new(dir: PathBuf, ring_blocks: usize, orphans: BTreeMap<Sha256, u64>) -> Self {
+    pub(super) fn new(dir: PathBuf, ring_blocks: usize, orphans: BTreeSet<Sha256>) -> Self {
         Self {
             dir,
             state: Mutex::new(DiskState {
@@ -120,9 +121,9 @@ fn is_temp_block_file_name(name: &str) -> bool {
 /// Creates `dir`, removes temporary block files left by an earlier process
 /// and returns its block files as orphans, at most `keep` of them (the
 /// rest, in digest order, are removed).
-pub(super) fn prepare_ring_dir(dir: &Path, keep: usize) -> std::io::Result<BTreeMap<Sha256, u64>> {
+pub(super) fn prepare_ring_dir(dir: &Path, keep: usize) -> std::io::Result<BTreeSet<Sha256>> {
     std::fs::create_dir_all(dir)?;
-    let mut orphans = BTreeMap::new();
+    let mut orphans = BTreeSet::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -133,13 +134,13 @@ pub(super) fn prepare_ring_dir(dir: &Path, keep: usize) -> std::io::Result<BTree
             continue;
         };
         if let Some(digest) = block_file_digest(name) {
-            orphans.insert(digest, entry.metadata()?.len());
+            orphans.insert(digest);
         } else if is_temp_block_file_name(name) {
             remove_block_file(&entry.path());
         }
     }
     while orphans.len() > keep {
-        if let Some((digest, _)) = orphans.pop_last() {
+        if let Some(digest) = orphans.pop_last() {
             remove_block_file(&block_path(dir, &digest));
         }
     }

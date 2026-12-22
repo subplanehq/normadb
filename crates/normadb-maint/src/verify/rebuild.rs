@@ -205,7 +205,13 @@ async fn check_patch(
     };
     let Some(p) = &seg.patch else {
         is.checked += 1;
-        let (overrides, tomb) = segment_patch_overrides(head_pack, head_snap, seg, &rows);
+        let (overrides, tomb) = match segment_patch_overrides(head_pack, head_snap, seg, &rows) {
+            Ok(needed) => needed,
+            Err(e) => {
+                is.add("patch", target, e.message().to_owned());
+                return;
+            }
+        };
         if !overrides.is_empty() || !tomb.is_empty() {
             is.add(
                 "patch",

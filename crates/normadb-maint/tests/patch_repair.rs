@@ -6,6 +6,8 @@ mod common;
 use bytes::Bytes;
 use common::*;
 use normadb_maint::{repair_patches, verify, VerifyCheck};
+use normadb_sidecar::{NrmxReader, NrmxWriter};
+use normadb_types::ErrorCode;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_corrupt_patch_is_reported_then_repaired_by_a_new_commit() {
@@ -93,4 +95,53 @@ async fn a_missing_patch_record_is_repaired() {
     assert_eq!(out.repaired, vec![seg.id]);
     assert!(verify(&db.store, &VerifyCheck::ALL).await.unwrap().passed);
     assert_eq!(read_fingerprint(&fresh_engine(&db), &uris).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_sidecars_with_unsorted_edge_ids_are_corrupt_before_any_lookup() {
+    let db = db(LEGAL).await;
+    rich_dataset(&db).await;
+    let head = db.head().await;
+    for damaged in ["eid", "eck"] {
+        let mut files = Vec::new();
+        for seg in &head.segments {
+            let f = seg.index.iter().find(|f| f.name == "rows").unwrap();
+            let bytes = db.store.client().get(&f.path).await.unwrap();
+            let r = NrmxReader::open(bytes.clone()).unwrap();
+            let header = r.header();
+            let mut w = NrmxWriter::new(header.kind, header.params);
+            for name in header.kind.section_names() {
+                let mut section = r.section(name).unwrap().to_vec();
+                if *name == damaged && section.len() >= 16 {
+                    section[..16].rotate_left(8);
+                }
+                w.section(name, section).unwrap();
+            }
+            let bad = Bytes::from(w.finish().unwrap());
+            if bad != bytes {
+                files.push((seg.id, f.path.clone(), bytes, bad));
+            }
+        }
+        assert!(!files.is_empty());
+        for (_, path, _, bad) in &files {
+            let put = db.store.client().put_overwrite(path, bad.clone());
+            put.await.unwrap();
+        }
+        let report = verify(&db.store, &[VerifyCheck::Rebuild]).await.unwrap();
+        let issues = &report.check(VerifyCheck::Rebuild).unwrap().issues;
+        for (id, ..) in &files {
+            let target = format!("segment {id}");
+            assert!(
+                issues.iter().any(|i| i.rule == "patch"
+                    && i.target.as_deref() == Some(target.as_str())
+                    && i.message.contains("rows sidecar unreadable")),
+                "{damaged}: {issues:#?}"
+            );
+        }
+        let err = repair_patches(&db.c).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Corrupt, "{damaged}: {err}");
+        for (_, path, bytes, _) in files {
+            db.store.client().put_overwrite(&path, bytes).await.unwrap();
+        }
+    }
 }

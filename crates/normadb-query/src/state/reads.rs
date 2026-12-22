@@ -425,7 +425,7 @@ impl LoadedCommit {
             .filter_map(|o| u32::try_from(o).ok())
             .map(EdgeOrd::new);
         let pages = self
-            .eid_pages(si, &s.rows.edge_id_pages(ords), &limit)
+            .eid_pages(si, s.rows.edge_id_ranges(ords), &limit)
             .await?;
         let n = g.entry_count();
         let mut heads = Vec::with_capacity(n);

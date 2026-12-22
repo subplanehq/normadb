@@ -613,13 +613,13 @@ impl QueryEngine {
         stage2::validate_lexical(view, &req.query)?;
         let profile = resolve_profile(view, req)?;
 
-        let nodes = stage1::filter_nodes(view, &req.filter).await?;
+        let nodes = stage1::FilterNodes::load(view, &req.filter).await?;
         let s1 = {
             let (view, filter) = (Arc::clone(view), req.filter.clone());
             let cache = Arc::clone(&self.eligibility);
             Arc::new(
                 off_worker("stage 1", move || {
-                    stage1::run(&view, &filter, nodes.as_ref(), &cache)
+                    stage1::run(&view, &filter, &nodes, &cache)
                 })
                 .await?,
             )

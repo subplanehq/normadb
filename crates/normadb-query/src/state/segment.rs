@@ -6,8 +6,8 @@ use normadb_canonical::{AclSetRow, NodeRow, ParquetFileMetadata};
 use normadb_pack::model::Direction;
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
-    BitmapsSidecar, GraphEntry, HintsSidecar, LazyGraphSidecar, LazyLexicalSidecar,
-    LazyRowsSidecar, LazyUriSidecar, LazyVectorSidecar, TemporalSidecar,
+    BitmapsSidecar, GraphEntry, HintsSidecar, LazyGraphSidecar, LazyLexicalSidecar, LazyUriSidecar,
+    LazyVectorSidecar, RowsSidecar, TemporalSidecar,
 };
 use normadb_store::{FileRef, SegmentEntry};
 use normadb_types::{
@@ -203,7 +203,7 @@ pub struct LoadedSegment {
     /// The manifest entry.
     pub entry: SegmentEntry,
     /// Rows sidecar (`eid` and `eck` paged when the file is large).
-    pub rows: LazyRowsSidecar,
+    pub rows: RowsSidecar,
     /// Temporal sidecar.
     pub temporal: TemporalSidecar,
     /// Bitmaps sidecar.

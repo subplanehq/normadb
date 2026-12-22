@@ -368,7 +368,8 @@ fn probes(n: usize) -> Vec<u32> {
     v
 }
 
-fn exercise_rows(s: &RowsSidecar) {
+fn exercise_rows(s: &RowsSidecar, file: &[u8]) {
+    let _ = (s.is_paged(), s.resident_bytes());
     let n = s.version_count();
     let _ = s.edge_count();
     let _ = s.canonical_edge_count();
@@ -379,15 +380,25 @@ fn exercise_rows(s: &RowsSidecar) {
         let _ = s.passage_range(vo);
         let _ = s.block_range(vo);
         let _ = s.version_of_passage(o);
-        let _ = s.edge_id(EdgeOrd::new(o));
+    }
+    let ords: Vec<EdgeOrd> = probes(s.edge_count())
+        .into_iter()
+        .map(EdgeOrd::new)
+        .collect();
+    let pages = fetch(file, s.edge_id_ranges(ords.iter().copied()));
+    let _ = s.check_edge_id_pages(&pages);
+    for &o in &ords {
+        let _ = s.edge_id(o, &pages).unwrap();
     }
     for raw in [1u64, 5, 16, 1003, 1006, 1180, u64::MAX >> 1, u64::MAX] {
         if let Some(id) = VersionId::new(raw) {
             let _ = s.find_version_ord(id);
         }
         if let Some(id) = EdgeId::new(raw) {
-            let _ = s.find_edge_ord(id);
-            let _ = s.find_canonical_edge_row(id);
+            for granule in [1, 4096] {
+                let _ = drive(file, |k| s.find_edge_ords(&[id], k, granule));
+                let _ = drive(file, |k| s.find_canonical_edge_rows(&[id], k, granule));
+            }
         }
     }
     for raw in [1u32, 3, 10, 50, 51, 99, u32::MAX] {
@@ -605,9 +616,8 @@ fn score_term(
     eligible: &RoaringBitmap,
 ) -> normadb_types::Result<Vec<u64>> {
     let post = fetch(file, s.posting_fetch_range(info)?);
-    let (plan, walks) = s.doc_len_pages(&[*info], eligible, &post);
-    let dlen = fetch(file, s.dlen_fetch_ranges(&plan)?);
-    let pages = s.load_dlen_pages(&plan, &dlen)?;
+    let (ranges, walks) = s.doc_len_ranges(&[*info], eligible, &post);
+    let pages = fetch(file, ranges);
     let stats = Bm25Stats {
         docs: u64::from(s.docs()).max(1),
         total_len: 900,
@@ -631,7 +641,7 @@ fn exercise_lexical(s: &LazyLexicalSidecar, file: &[u8]) {
     let _ = (s.docs(), s.term_count(), s.resident_bytes());
     if !s.is_dlen_paged() {
         for o in probes(s.docs() as usize) {
-            let _ = s.doc_len(PassageOrd::new(o), &PageSet::new());
+            let _ = s.doc_len(PassageOrd::new(o), &FetchedRanges::new());
         }
     }
     let mut every = RoaringBitmap::new();
@@ -731,6 +741,9 @@ fn open_all(bytes: &[u8]) -> bool {
         if let Ok(s) = LazyLexicalSidecar::from_sections(&part) {
             exercise_lexical(&s, bytes);
         }
+        if let Ok(s) = RowsSidecar::from_sections(&part) {
+            exercise_rows(&s, bytes);
+        }
         if let Ok(s) = LazyUriSidecar::from_sections(&part) {
             exercise_uri(&s, bytes);
         }
@@ -738,7 +751,7 @@ fn open_all(bytes: &[u8]) -> bool {
     match RowsSidecar::open(b.clone()) {
         Ok(s) => {
             opened = true;
-            exercise_rows(&s);
+            exercise_rows(&s, bytes);
         }
         Err(e) => expect_corrupt(&e),
     }
@@ -1270,6 +1283,18 @@ fn rows_offsets_must_start_at_zero() {
         RowsSidecar::open,
         with_section(&f, "redir", |s| s.push(0)),
     );
+    for name in ["eid", "eck"] {
+        rejects(
+            name,
+            RowsSidecar::open,
+            with_section(&f, name, |s| s[..16].rotate_left(8)),
+        );
+        rejects(
+            name,
+            RowsSidecar::open,
+            with_section(&f, name, |s| s.push(0)),
+        );
+    }
 }
 
 #[test]

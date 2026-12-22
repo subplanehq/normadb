@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{EdgeRow, NodeRow, PassageRow, VersionRow};
-use normadb_sidecar::{FetchedRanges, GraphEntry, PageSet, HAST_UNDATED};
+use normadb_sidecar::{FetchedRanges, GraphEntry, HAST_UNDATED};
 use normadb_types::{
     effective_interval_around, erased_node_uri, Assertion, Day, EdgeId, HiddenContextMode,
     Lifecycle, MentionId, NodeClass, NodeId, NormaError, Result, ShadowRecord, TargetType,
@@ -45,10 +45,8 @@ pub const RECONSTRUCTION_MAX_ENTRIES: usize = 65_536;
 /// read (each read still waits for the view's [`FetchLimit`]).
 const GRAPH_FETCH_CONCURRENCY: usize = 16;
 
-/// No fetched graph bytes (a resident sidecar, or nothing to read).
+/// No fetched bytes (a resident sidecar, or nothing to read).
 static NO_RANGES: FetchedRanges = FetchedRanges::new();
-
-static NO_PAGES: PageSet = PageSet::new();
 
 const URI_LOOKUP_CONCURRENCY: usize = 16;
 
@@ -234,22 +232,22 @@ impl View {
         let batch = match t {
             TargetType::Version => VersionId::new(id)
                 .and_then(|v| snap.version(v))
-                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.as_str())),
             TargetType::Edge => EdgeId::new(id)
                 .and_then(|e| snap.edge(e))
-                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.as_str())),
             TargetType::Mention => MentionId::new(id)
                 .and_then(|m| snap.mention(m))
-                .and_then(|e| e.states.first().map(|f| f.row.batch_id.clone())),
+                .and_then(|e| e.states.first().map(|f| f.row.batch_id.as_str())),
             TargetType::Node | TargetType::NodeAttrs => None,
         };
-        self.removed.hides(t, id, batch.as_deref())
+        self.removed.hides(t, id, batch)
     }
 
-    /// The versions among `vords` of segment `seg` whose text the view
+    /// The versions among `vords` of segment `seg` whose content the view
     /// does not hide ([`View::hides`]): a hidden version has no passages to
-    /// retrieve, although it stays eligible.
-    pub(crate) fn with_text<'a>(
+    /// retrieve and no attributes to match, although it stays eligible.
+    pub(crate) fn with_content<'a>(
         &self,
         seg: usize,
         vords: &'a RoaringBitmap,

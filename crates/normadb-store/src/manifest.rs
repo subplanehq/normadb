@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 pub mod prepared;
 pub mod root;
 
-use root::{ManifestHeader, ManifestRoot};
+use root::ManifestHeader;
 
 /// The manifest format of v0.1: no `wal` and no `prev_drop_tx`.
 pub const MANIFEST_FORMAT_V1: u32 = 1;
@@ -483,26 +483,6 @@ impl Manifest {
         Ok(root::encode(self, None)?.0)
     }
 
-    /// Parses stored manifest bytes of a root that names no segment list;
-    /// a root that does is read through
-    /// [`DatabaseStore::read_manifest_arc`](crate::DatabaseStore::read_manifest_arc).
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when `bytes` do not parse as a manifest root or name a
-    /// segment list.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let root = ManifestRoot::from_bytes(bytes)?;
-        if !root.lists.is_empty() {
-            return Err(NormaError::corrupt(format!(
-                "manifest {} names {} segment lists",
-                root.manifest.tx,
-                root.lists.len()
-            )));
-        }
-        Ok(root.manifest)
-    }
-
     /// Every file named by this manifest: every segment file and every
     /// write-ahead log file.
     pub fn files(&self) -> impl Iterator<Item = FileRef> + '_ {
@@ -651,26 +631,14 @@ impl Manifest {
     /// Checks that `self` is a valid successor of `prev`, whose hash is
     /// `prev_sha256` (spec 03 §2 field rules, §12 fencing):
     ///
-    /// * both manifests are individually valid;
     /// * same `db_id`; `tx = prev.tx + 1`; `prev_sha256` matches;
     /// * `committed_at`, `writer.epoch`, `layout_epoch` and every `next` mark
     ///   do not decrease.
     ///
-    /// A violation is `corrupt`: readers MUST refuse such a manifest.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` describing the first successor rule that is broken.
-    pub fn validate_successor(&self, prev: &Self, prev_sha256: Sha256) -> Result<()> {
-        self.validate_self()?;
-        prev.validate_self()?;
-        self.validate_link(prev, prev_sha256)
-    }
-
-    /// The successor rules of [`Manifest::validate_successor`] alone, for
-    /// two manifests already individually valid (both read through
+    /// Both manifests must already be individually valid (read through
     /// [`DatabaseStore::read_manifest_arc`](crate::DatabaseStore::read_manifest_arc)
     /// or prepared by [`PreparedManifest::new`](crate::PreparedManifest::new)).
+    /// A violation is `corrupt`: readers MUST refuse such a manifest.
     pub(crate) fn validate_link(&self, prev: &Self, prev_sha256: Sha256) -> Result<()> {
         self.header(Arc::default())
             .validate_link(&prev.header(Arc::default()), prev_sha256)
@@ -685,8 +653,7 @@ impl ManifestHeader {
         successor_drop(self.format, self.tx, self.prev_drop_tx, dropped)
     }
 
-    /// The successor rules of [`Manifest::validate_successor`], which read
-    /// only header fields.
+    /// The successor rules of a manifest, which read only header fields.
     ///
     /// # Errors
     ///

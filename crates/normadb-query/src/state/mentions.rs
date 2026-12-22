@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{ErasureRow, MentionRow, MentionStateRow, WithdrawalRow};
 use normadb_pack::model::Direction;
 use normadb_pack::DomainPack;
-use normadb_sidecar::PageSet;
+use normadb_sidecar::FetchedRanges;
 use normadb_types::{
     EdgeId, EdgeOrd, Lifecycle, MentionId, NodeId, NormaError, Result, TargetType, Tx, VersionId,
 };
@@ -302,16 +302,15 @@ impl LoadedCommit {
                 .mention_records()
                 .chunks_exact(12)
                 .filter_map(|rec| rec.last_chunk::<4>())
-                .map(|o| EdgeOrd::new(u32::from_le_bytes(*o)))
-                .filter(|_| s.rows.is_paged());
-            plans.push(s.rows.edge_id_pages(ords));
+                .map(|o| EdgeOrd::new(u32::from_le_bytes(*o)));
+            plans.push(s.rows.edge_id_ranges(ords));
         }
         let mut reads = Vec::with_capacity(plans.len());
-        for (si, plan) in plans.iter().enumerate() {
+        for (si, ranges) in plans.into_iter().enumerate() {
             let limit = &limit;
-            reads.push(async move { self.eid_pages(si, plan, limit).await });
+            reads.push(async move { self.eid_pages(si, ranges, limit).await });
         }
-        let pages: Vec<PageSet> = futures::stream::iter(reads)
+        let pages: Vec<FetchedRanges> = futures::stream::iter(reads)
             .buffered(SEGMENT_LOAD_CONCURRENCY)
             .try_collect()
             .await?;

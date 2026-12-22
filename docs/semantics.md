@@ -213,10 +213,14 @@ over an interval).
   up to the head, and `/changes` answers `uri: null` in every row that named
   an erased node. Every way to erase cascades alike: a version takes the
   mentions inside it with it, and a node its versions, its incident edges
-  and the mentions resolved to it. An older commit whose files still hold
-  such content is therefore no longer replayed exactly from the removing
-  commit on: reads at it are served *reconstructed* from the head, and
-  `check_exact_replay` reports it `replay_unavailable` with reason `erased`.
+  and the mentions resolved to it. Reads at a commit before the erasure
+  still list an erased version or edge, without its content. They do not
+  list an erased mention, which is only content, nor an edge that targets
+  it: nothing is left to tell whether the caller could read the version it
+  was in. An older commit whose files still hold removed content is
+  therefore no longer replayed exactly from the removing commit on: reads
+  at it are served *reconstructed* from the head, and `check_exact_replay`
+  reports it `replay_unavailable` with reason `erased`.
   Compaction, then GC, physically scrub erased payloads without breaking the
   hash-chained commit log. Neither is on by default: `normad` runs them in
   the background only at the intervals its

@@ -73,6 +73,7 @@ impl TwoTierCache {
     /// The number of callers waiting on the in-flight cold download of `key`,
     /// or `None` when no download of it is in flight (for diagnostics and
     /// tests).
+    #[doc(hidden)]
     #[must_use]
     pub fn cold_fetch_waiters(&self, key: &FileKey) -> Option<usize> {
         self.flights.lock().get(key).map(|f| f.tx.receiver_count())

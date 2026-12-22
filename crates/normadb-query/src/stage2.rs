@@ -14,8 +14,8 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 use normadb_arith::vector::quantize_sq8;
 use normadb_sidecar::{
-    FetchedRanges, LazyVectorSidecar, PagePlan, PageSet, TermInfo, VectorSearchOptions,
-    VectorSearchPlan, WalkedPostings,
+    FetchedRanges, LazyVectorSidecar, TermInfo, VectorSearchOptions, VectorSearchPlan,
+    WalkedPostings,
 };
 use normadb_types::{NormaError, Result, VersionId, VersionOrd};
 use rayon::prelude::*;
@@ -138,14 +138,12 @@ pub(crate) struct Prefetched {
     /// where the phrase occurs.
     phrase: Option<BTreeMap<(String, usize), Arc<RoaringBitmap>>>,
     lexical: BTreeMap<String, BTreeMap<usize, FetchedRanges>>,
-    dlen: BTreeMap<String, BTreeMap<usize, PageSet>>,
+    dlen: BTreeMap<String, BTreeMap<usize, FetchedRanges>>,
     walked: BTreeMap<(usize, usize), WalkedPostings>,
 }
 
 /// Nothing fetched (a resident sidecar, or nothing to read).
 static NOTHING: FetchedRanges = FetchedRanges::new();
-
-static NO_PAGES: PageSet = PageSet::new();
 
 impl Prefetched {
     fn vector(&self, space: &str, seg: usize) -> Option<&VectorPrefetch> {
@@ -173,11 +171,11 @@ impl Prefetched {
         }
     }
 
-    fn dlen(&self, field: &str, seg: usize) -> &PageSet {
+    fn dlen(&self, field: &str, seg: usize) -> &FetchedRanges {
         self.dlen
             .get(field)
             .and_then(|m| m.get(&seg))
-            .unwrap_or(&NO_PAGES)
+            .unwrap_or(&NOTHING)
     }
 }
 
@@ -286,18 +284,19 @@ pub(crate) async fn prepare(
         out.phrase = phrase::match_phrases(view, s1, terms, &out).await?;
     }
     let mut reads = Vec::new();
-    for (field, seg, plan, walks) in plan_doc_lengths(view, s1, &out, term_infos).await? {
+    for (field, seg, ranges, walks) in plan_doc_lengths(view, s1, &out, term_infos).await? {
         out.walked
             .extend(walks.into_iter().map(|(t, w)| ((t, seg), w)));
-        if plan.is_empty() {
+        if ranges.is_empty() {
             continue;
         }
         reads.push(async move {
-            let pages = commit.dlen_pages(seg, &field, &plan, limit).await?;
+            let name = format!("lexical.{field}");
+            let pages = commit.fetch_ranges(seg, &name, ranges, limit).await?;
             Ok::<_, NormaError>((field, seg, pages))
         });
     }
-    let pages: Vec<(String, usize, PageSet)> = futures::stream::iter(reads)
+    let pages: Vec<(String, usize, FetchedRanges)> = futures::stream::iter(reads)
         .buffer_unordered(SIDECAR_FETCH_CONCURRENCY)
         .try_collect()
         .await?;
@@ -315,9 +314,9 @@ type DocLengthWork = (
     FetchedRanges,
 );
 
-/// Per `(field, segment)` with paged `dlen`, the pages to read and, per
+/// Per `(field, segment)` with paged `dlen`, the file ranges to read and, per
 /// term index, the eligible postings the planning walk found.
-type DocLengthPlans = Vec<(String, usize, PagePlan, Vec<(usize, WalkedPostings)>)>;
+type DocLengthPlans = Vec<(String, usize, Vec<Range<u64>>, Vec<(usize, WalkedPostings)>)>;
 
 async fn plan_doc_lengths(
     view: &View,
@@ -351,9 +350,9 @@ async fn plan_doc_lengths(
         map_ordered(&work, units, |(field, seg, infos, eligible, fetched)| {
             let lx = commit.segments.get(*seg)?.lexical_loaded(field)?;
             let only: Vec<TermInfo> = infos.iter().map(|&(_, i)| i).collect();
-            let (plan, walks) = lx.doc_len_pages(&only, eligible, fetched);
+            let (ranges, walks) = lx.doc_len_ranges(&only, eligible, fetched);
             let walks = infos.iter().map(|&(t, _)| t).zip(walks).collect();
-            Some((field.clone(), *seg, plan, walks))
+            Some((field.clone(), *seg, ranges, walks))
         })
         .into_iter()
         .flatten()
