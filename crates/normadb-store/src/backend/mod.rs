@@ -20,16 +20,13 @@
 //!
 //! # S3 configuration
 //!
-//! Every S3 client built here ([`ObjectStoreClient::from_url`],
-//! [`ObjectStoreClient::s3`], [`ObjectStoreClient::s3_compatible`]) has
-//! conditional put pinned to [`S3ConditionalPut::ETagMatch`] unless the
-//! operator explicitly sets `AWS_CONDITIONAL_PUT` (manifest fencing depends
-//! on it), and a bounded retry policy ([`default_retry_config`]): transient
-//! `5xx`, `429` and `408` responses and connection failures are retried with
-//! exponential backoff before an error surfaces as `unavailable`.
-//! [`ObjectStoreClient::s3`] takes an explicit [`S3Config`] and never reads
-//! the process environment unless asked to, so parallel tests need no
-//! `std::env::set_var`.
+//! An S3 client ([`ObjectStoreClient::from_url`]) is configured from the
+//! `AWS_*` environment. It has conditional put pinned to `ETag` matching
+//! unless the operator explicitly sets `AWS_CONDITIONAL_PUT` (manifest
+//! fencing depends on it), and a bounded retry policy
+//! ([`default_retry_config`]): transient `5xx`, `429` and `408` responses
+//! and connection failures are retried with exponential backoff before an
+//! error surfaces as `unavailable`.
 //!
 //! # Write fencing
 //!
@@ -65,10 +62,8 @@ mod verify;
 mod tests;
 
 pub use client::{ObjectMeta, ObjectStoreClient};
-pub use config::S3Config;
 #[cfg(feature = "request-counts")]
 pub use counting::{Fault, FaultHook, ListHold, RequestCounts, RequestKind, RequestTally};
-pub use object_store::aws::S3ConditionalPut;
 pub use object_store::{BackoffConfig, RetryConfig};
 pub(crate) use permit::within;
 pub use permit::{

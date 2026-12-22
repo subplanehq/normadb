@@ -78,13 +78,6 @@ pub const GC: &str = "gc";
 /// Prefix of the journal of in-flight multipart segment uploads.
 pub const MULTIPART: &str = "multipart";
 
-/// A `tx` as the 20-digit zero-padded decimal used in keys.
-#[must_use]
-#[inline]
-pub fn tx_digits(tx: Tx) -> String {
-    format!("{:020}", tx.get())
-}
-
 /// Parses exactly 20 decimal digits as a non-zero `tx`.
 #[must_use]
 pub fn parse_tx_digits(s: &str) -> Option<Tx> {
@@ -129,13 +122,6 @@ pub fn parse_manifest_tx(path: &str) -> Option<Tx> {
 #[inline]
 pub fn pack_path(pack_hash: &Sha256) -> String {
     format!("{PACKS}/{pack_hash}.toml")
-}
-
-/// `segments/<segment_id:016x>`.
-#[must_use]
-#[inline]
-pub fn segment_dir(segment: SegmentId) -> String {
-    format!("{SEGMENTS}/{segment}")
 }
 
 /// `segments/<segment_id:016x>/canonical/<table>.parquet`.
@@ -279,12 +265,6 @@ pub fn parse_draft_path(path: &str) -> Option<&str> {
 pub fn batch_shard_path(shard: &str) -> Result<String> {
     validate_name("batch index shard", shard)?;
     Ok(format!("{BATCH_SHARDS}/{shard}.json"))
-}
-
-/// The shard of a `_batches/<shard>.json` key.
-#[must_use]
-pub fn parse_batch_shard_path(path: &str) -> Option<&str> {
-    json_stem(BATCH_SHARDS, path).filter(|s| is_valid_name(s))
 }
 
 /// `staging/<batch_id>`.
@@ -462,8 +442,6 @@ mod tests {
         assert!(draft_path("../x").is_err());
         assert_eq!(parse_draft_path("drafts/a/b.json"), None);
         assert_eq!(batch_shard_path("01").unwrap(), "_batches/01.json");
-        assert_eq!(parse_batch_shard_path("_batches/01.json"), Some("01"));
-        assert_eq!(parse_batch_shard_path(BATCH_INDEX), None);
         assert_eq!(DELETING, "_deleting.json");
     }
 
@@ -519,16 +497,16 @@ mod tests {
         let h = Sha256::digest(b"pack");
         for n in [1, 7, 42, u64::MAX] {
             let t = tx(n);
-            assert_eq!(manifest_path(t), format!("manifests/{}.json", tx_digits(t)));
-            assert_eq!(change_path(t), format!("changes/{}.parquet", tx_digits(t)));
-            assert_eq!(view_path(t), format!("views/{}.json", tx_digits(t)));
-            assert_eq!(gc_plan_path(t), format!("gc/{}.json", tx_digits(t)));
+            let digits = format!("{n:020}");
+            assert_eq!(manifest_path(t), format!("manifests/{}.json", digits));
+            assert_eq!(change_path(t), format!("changes/{}.parquet", digits));
+            assert_eq!(view_path(t), format!("views/{}.json", digits));
+            assert_eq!(gc_plan_path(t), format!("gc/{}.json", digits));
             assert_eq!(
                 patch_path(seg, t),
-                format!("patches/{}/{}.nrmx", seg.to_hex(), tx_digits(t))
+                format!("patches/{}/{}.nrmx", seg.to_hex(), digits)
             );
         }
-        assert_eq!(segment_dir(seg), format!("segments/{}", seg.to_hex()));
         assert_eq!(pack_path(&h), format!("packs/{}.toml", h.to_hex()));
         let b = BatchId::generate();
         assert_eq!(staging_dir(&b), format!("staging/{}", b.as_str()));
@@ -574,7 +552,7 @@ mod tests {
             pack_path(&Sha256::digest(b"p")),
             patch_path(seg, tx(1)),
             change_path(tx(1)),
-            segment_dir(seg),
+            format!("segments/{seg}"),
             "segments/00000000000000A1/canonical/x.parquet".to_owned(),
             "segments/a1/canonical/x.parquet".to_owned(),
             "segments/00000000000000a1/../x".to_owned(),

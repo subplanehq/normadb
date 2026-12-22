@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::*;
 use normadb_store::*;
 use normadb_types::{ErrorCode, SegmentId, Sha256, Tx};
@@ -99,16 +101,17 @@ async fn commits_write_changed_lists_and_reads_rebuild_the_manifest() {
         .unwrap();
     assert_eq!(list_keys(&store).await.len(), 5);
 
-    let cold = DatabaseStore::new(client.clone());
+    let manifests = Arc::new(ManifestCache::default());
+    let cold = DatabaseStore::new(client.clone()).with_manifest_cache(Arc::clone(&manifests));
     let (read, sha, lists) = cold.read_manifest_with_lists(tx(4)).await.unwrap();
     assert_eq!((*read).clone(), m4);
     assert_eq!(sha, h4);
     assert_eq!(lists, prepared.lists());
-    let hits = cold.manifest_cache().metrics().hits;
+    let hits = manifests.metrics().hits;
     let (read3, _) = cold.read_manifest_arc(tx(3)).await.unwrap();
     assert_eq!((*read3).clone(), m3);
     assert!(
-        cold.manifest_cache().metrics().hits > hits,
+        manifests.metrics().hits > hits,
         "the shared list came from the cache"
     );
     assert_eq!(

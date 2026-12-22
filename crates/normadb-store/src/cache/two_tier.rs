@@ -14,14 +14,12 @@ use bytes::Bytes;
 use normadb_types::{ErrorCode, NormaError, Result, Sha256};
 use parking_lot::{Mutex, RwLock};
 
-use crate::manifest::FileRef;
-
 use super::aged::{AgedIndex, DIGEST_BLOCKS_MAX};
 use super::disk::{prepare_ring_dir, remove_block_file, DiskRing};
 use super::flight::FlightMap;
 use super::ram::RamRing;
 use super::resident::ResidentTier;
-use super::verified::{verify_hash, VerifiedBytes};
+use super::verified::VerifiedBytes;
 use super::{len_u64, CacheConfig, CacheMetrics, FileKey};
 
 /// One pinned file: verified bytes and the holders keeping them alive.
@@ -73,16 +71,6 @@ impl std::fmt::Debug for TwoTierCache {
 impl Default for TwoTierCache {
     fn default() -> Self {
         Self::new(CacheConfig::default())
-    }
-}
-
-impl Drop for TwoTierCache {
-    /// An in-memory ring is simply freed. A disk-backed ring keeps its
-    /// block files: the next cache opened on the directory adopts them.
-    fn drop(&mut self) {
-        if self.disk.is_none() {
-            self.clear_ring();
-        }
     }
 }
 
@@ -203,6 +191,7 @@ impl TwoTierCache {
     /// Drops every unpinned entry (RAM and disk ring blocks, orphan block
     /// files, resident files and recorded block digests). Pinned entries
     /// and pinned block digests in use are kept.
+    #[doc(hidden)]
     pub fn clear_ring(&self) {
         self.ram.lock().clear();
         self.resident.lock().clear();
@@ -239,19 +228,6 @@ impl TwoTierCache {
     #[must_use]
     pub(super) fn get_pinned_verified(&self, key: &FileKey) -> Option<VerifiedBytes> {
         self.pinned.read().get(key).map(|e| e.bytes.clone())
-    }
-
-    /// Verifies `bytes` against `file` and admits them to the pinned tier on
-    /// behalf of `holder` (the hash of the manifest that uses them).
-    /// Corrupt bytes are refused and nothing is admitted.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when `bytes` do not match `file`'s size and SHA-256.
-    pub fn insert_pinned(&self, holder: Sha256, file: &FileRef, bytes: Bytes) -> Result<()> {
-        let verified = verify_hash(&file.path, file.size, &file.sha256, bytes)?;
-        self.admit_pinned(holder, FileKey::of(file), verified);
-        Ok(())
     }
 
     pub(super) fn admit_pinned(&self, holder: Sha256, key: FileKey, bytes: VerifiedBytes) {

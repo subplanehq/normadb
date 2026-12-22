@@ -27,10 +27,11 @@ use normadb_conformance::golden::{
 };
 use normadb_query::{LookupRequest, QueryEngine, QueryRequest, TextRequest};
 use normadb_store::{
-    DatabaseStore, ObjectStoreClient, RequestCounts, RequestTally, S3Config,
-    DEFAULT_SMALL_FILE_LIMIT,
+    DatabaseStore, ObjectStoreClient, RequestCounts, RequestTally, DEFAULT_SMALL_FILE_LIMIT,
 };
 use normadb_types::Lifecycle;
+use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::path::Path;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
@@ -67,12 +68,22 @@ fn s3_target() -> Option<ObjectStoreClient> {
     let get =
         |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("NORMADB_S3_ENDPOINT needs {k}"));
     let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
-    let config = S3Config::new(get("NORMADB_S3_BUCKET"))
+    let s3 = AmazonS3Builder::new()
+        .with_allow_http(endpoint.starts_with("http://"))
         .with_endpoint(endpoint)
-        .with_prefix(unique_prefix())
-        .with_credentials(get("AWS_ACCESS_KEY_ID"), get("AWS_SECRET_ACCESS_KEY"))
-        .with_region(region);
-    Some(ObjectStoreClient::s3(&config).unwrap())
+        .with_bucket_name(get("NORMADB_S3_BUCKET"))
+        .with_access_key_id(get("AWS_ACCESS_KEY_ID"))
+        .with_secret_access_key(get("AWS_SECRET_ACCESS_KEY"))
+        .with_region(region)
+        .build()
+        .unwrap();
+    let s3 = Arc::new(s3);
+    let prefix = Path::parse(unique_prefix()).unwrap();
+    Some(ObjectStoreClient::new_with_multipart(
+        Arc::<AmazonS3>::clone(&s3),
+        s3,
+        prefix,
+    ))
 }
 
 #[expect(clippy::disallowed_methods, reason = "test harness wall clock")]

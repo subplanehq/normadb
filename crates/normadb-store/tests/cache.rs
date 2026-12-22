@@ -88,9 +88,11 @@ async fn pinned_tier_retention() {
         &cache.read_file(&client, &fa).await.unwrap_err()
     ));
 
-    let e = cache
-        .insert_pinned(m1, &fb, Bytes::from_static(b"tampered"))
-        .unwrap_err();
+    client
+        .put_overwrite(&fb.path, Bytes::from_static(b"tampered"))
+        .await
+        .unwrap();
+    let e = cache.load_pinned(&client, m1, &fb).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
     assert_eq!(cache.metrics().pinned_files, 0);
     assert!(!cache.pin_key(m1, &FileKey::of(&fb)));
@@ -489,7 +491,6 @@ async fn reader_in_current_thread_runtime_needs_prefetch() {
     let reader = store.reader(file.clone());
     let e = reader.read_range(0..4).unwrap_err();
     assert_eq!(NormaError::from(e).code(), ErrorCode::Unavailable);
-    assert_eq!(&reader.read_range_async(0..4).await.unwrap()[..], b"PAR1");
     let reader = reader.prefetch().await.unwrap();
     check_take(&reader, &rows);
     let other = store.reader(file);
@@ -497,30 +498,6 @@ async fn reader_in_current_thread_runtime_needs_prefetch() {
         Ok(b) => assert_eq!(&b[..], b"PAR1"),
         Err(e) => assert_eq!(NormaError::from(e).code(), ErrorCode::Unavailable),
     }
-}
-
-#[tokio::test]
-async fn pin_and_release_through_database_store() {
-    let store = DatabaseStore::new(ObjectStoreClient::in_memory("db").unwrap());
-    let a = store
-        .put_immutable("p/a.bin", pattern(10, 1))
-        .await
-        .unwrap();
-    let b = store
-        .put_immutable("p/b.bin", pattern(20, 2))
-        .await
-        .unwrap();
-    let holder = Sha256::digest(b"m");
-    assert_eq!(
-        store
-            .pin_files(holder, [a.clone(), b.clone()])
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(store.cache().metrics().pinned_bytes, 30);
-    assert_eq!(store.release_manifest(holder), 2);
-    assert_eq!(store.cache().metrics().pinned_bytes, 0);
 }
 
 #[derive(Debug)]

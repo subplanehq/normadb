@@ -34,16 +34,11 @@ async fn exercise(c: &ObjectStoreClient) {
     assert!(meta.last_modified.0 > 0);
 
     let sha = Sha256::digest(b"hello world");
-    assert_eq!(
-        &c.get_verified("a/x.bin", 11, sha).await.unwrap()[..],
-        b"hello world"
-    );
-    let e = c
-        .get_verified("a/x.bin", 11, Sha256::digest(b"x"))
-        .await
-        .unwrap_err();
+    let stored = c.get("a/x.bin").await.unwrap();
+    verify_bytes("a/x.bin", &stored, 11, sha).unwrap();
+    let e = verify_bytes("a/x.bin", &stored, 11, Sha256::digest(b"x")).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
-    let e = c.get_verified("a/x.bin", 12, sha).await.unwrap_err();
+    let e = verify_bytes("a/x.bin", &stored, 12, sha).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
 
     c.put_overwrite("_head.json", Bytes::from_static(b"{\"tx\":1}"))

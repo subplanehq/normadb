@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use normadb_pack::DomainPack;
 use normadb_store::{
-    DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient, ViewDocument,
+    verify_bytes, DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient, ViewDocument,
 };
 use normadb_types::{CommitKind, NormaError, Tx};
 use normadb_write::build::segment::load_wal_data;
@@ -265,8 +265,9 @@ async fn verify_visible_log(dir: &Path, cut: u64, baseline: u64, acked: &[u64]) 
         for file in m.files() {
             let stored = store
                 .client()
-                .get_verified(&file.path, file.size, file.sha256)
-                .await;
+                .get(&file.path)
+                .await
+                .and_then(|b| verify_bytes(&file.path, &b, file.size, file.sha256));
             assert!(
                 stored.is_ok(),
                 "cut {cut}: tx {tx} names {}: {stored:?}",
@@ -278,11 +279,6 @@ async fn verify_visible_log(dir: &Path, cut: u64, baseline: u64, acked: &[u64]) 
         }
         let view = ViewDocument::from_manifest(&m, sha);
         assert_eq!(store.read_view(tx).await.unwrap(), view, "cut {cut}");
-        assert_eq!(
-            store.read_view_verified(tx).await.unwrap(),
-            view,
-            "cut {cut}"
-        );
         assert_changes(&store, tx, cut).await;
     }
     if let Some(last) = acked.last() {

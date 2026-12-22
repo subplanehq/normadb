@@ -28,12 +28,15 @@ mod s3_mock;
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use bytes::Bytes;
 use normadb_store::*;
 use normadb_types::{ErrorCode, Sha256};
+use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::path::Path;
 use s3_mock::{MockS3Server, MOCK_ACCESS_KEY, MOCK_REGION, MOCK_SECRET_KEY};
 
 const BUCKET: &str = "normadb-test";
@@ -133,28 +136,24 @@ impl Target {
         self.mock.as_ref().expect("mock target")
     }
 
-    fn config(&self) -> S3Config {
-        S3Config::new(&self.bucket)
-            .with_endpoint(&self.endpoint)
-            .with_prefix(&self.prefix)
-            .with_credentials(&self.access_key, &self.secret_key)
-            .with_region(&self.region)
-    }
-
     fn client(&self) -> ObjectStoreClient {
-        ObjectStoreClient::s3_compatible(
-            &self.endpoint,
-            &self.bucket,
-            &self.prefix,
-            &self.access_key,
-            &self.secret_key,
-            Some(&self.region),
-        )
-        .unwrap()
+        self.client_with_retry(default_retry_config())
     }
 
     fn client_with_retry(&self, retry: RetryConfig) -> ObjectStoreClient {
-        ObjectStoreClient::s3(&self.config().with_retry(retry)).unwrap()
+        let s3 = AmazonS3Builder::new()
+            .with_endpoint(&self.endpoint)
+            .with_allow_http(self.endpoint.starts_with("http://"))
+            .with_bucket_name(&self.bucket)
+            .with_access_key_id(&self.access_key)
+            .with_secret_access_key(&self.secret_key)
+            .with_region(&self.region)
+            .with_retry(retry)
+            .build()
+            .unwrap();
+        let s3 = Arc::new(s3);
+        let prefix = Path::parse(&self.prefix).unwrap();
+        ObjectStoreClient::new_with_multipart(Arc::<AmazonS3>::clone(&s3), s3, prefix)
     }
 
     /// The full key of a root-relative key, as the server stores it.
@@ -199,16 +198,11 @@ async fn object_contract_over_http() {
     assert!(meta.e_tag.is_some());
 
     let sha = Sha256::digest(b"hello world");
-    assert_eq!(
-        &c.get_verified("a/x.bin", 11, sha).await.unwrap()[..],
-        b"hello world"
-    );
-    let e = c
-        .get_verified("a/x.bin", 11, Sha256::digest(b"x"))
-        .await
-        .unwrap_err();
+    let stored = c.get("a/x.bin").await.unwrap();
+    verify_bytes("a/x.bin", &stored, 11, sha).unwrap();
+    let e = verify_bytes("a/x.bin", &stored, 11, Sha256::digest(b"x")).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
-    let e = c.get_verified("a/x.bin", 12, sha).await.unwrap_err();
+    let e = verify_bytes("a/x.bin", &stored, 12, sha).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
 
     use futures::TryStreamExt;
@@ -252,8 +246,13 @@ async fn corruption_behind_the_clients_back_is_detected() {
         &t.key("segments/s1.bin"),
         Bytes::from_static(b"segment bytez"),
     );
-    let e = c
-        .get_verified("segments/s1.bin", 13, sha)
+    let file = FileRef {
+        path: "segments/s1.bin".into(),
+        size: 13,
+        sha256: sha,
+    };
+    let e = TwoTierCache::default()
+        .read_file(&c, &file)
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
@@ -627,22 +626,15 @@ async fn exhausted_retries_are_unavailable_not_corrupt() {
     assert_eq!(e.code(), ErrorCode::Unavailable, "{e}");
 
     s.inject_faults(Some(Method::GET), StatusCode::SERVICE_UNAVAILABLE, 3);
-    let e = c
-        .get_verified("k.bin", 1, Sha256::digest(b"v"))
+    let e = TwoTierCache::default()
+        .read_file(&c, &FileRef::of_bytes("k.bin", b"v"))
         .await
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Unavailable, "{e}");
 
-    let endpoint = t.endpoint.clone();
+    let dead = t.client_with_retry(fast_retry(1));
     drop(t);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let dead = ObjectStoreClient::s3(
-        &S3Config::new(BUCKET)
-            .with_endpoint(endpoint)
-            .with_credentials("a", "b")
-            .with_retry(fast_retry(1)),
-    )
-    .unwrap();
     assert_eq!(
         dead.get("k.bin").await.unwrap_err().code(),
         ErrorCode::Unavailable
@@ -713,14 +705,6 @@ async fn from_url_s3_child() {
         .await
         .unwrap());
     assert_eq!(c.list_prefix("manifests").await.unwrap().len(), 1);
-    let c2 = ObjectStoreClient::from_url_with_retry(&url, fast_retry(3)).unwrap();
+    let c2 = ObjectStoreClient::from_url(&url).unwrap();
     assert_eq!(&c2.get("manifests/1.json").await.unwrap()[..], b"from-url");
-}
-
-#[tokio::test]
-async fn s3_compatible_rejects_bad_config_without_io() {
-    let e =
-        ObjectStoreClient::s3_compatible("http://127.0.0.1:1", "b", "bad//prefix", "a", "s", None)
-            .unwrap_err();
-    assert_eq!(e.code(), ErrorCode::InvalidRequest);
 }

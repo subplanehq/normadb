@@ -41,27 +41,6 @@ impl Default for MultipartConfig {
 }
 
 impl MultipartConfig {
-    /// Sets the size above which files use multipart upload.
-    #[must_use]
-    pub fn with_threshold(mut self, threshold: u64) -> Self {
-        self.threshold = threshold;
-        self
-    }
-
-    /// Sets the part size.
-    #[must_use]
-    pub fn with_part_size(mut self, part_size: usize) -> Self {
-        self.part_size = part_size;
-        self
-    }
-
-    /// Sets the number of parts uploaded at once.
-    #[must_use]
-    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
-        self.concurrency = concurrency;
-        self
-    }
-
     /// Whether a file of `size` bytes is uploaded in parts.
     #[must_use]
     #[inline]
@@ -116,7 +95,11 @@ mod tests {
         let huge = part_size * MAX_MULTIPART_PARTS + 1;
         assert!(c.part_size_for(huge) > part_size);
         assert!(huge.div_ceil(c.part_size_for(huge)) <= MAX_MULTIPART_PARTS);
-        let small = c.with_threshold(10).with_part_size(4).with_concurrency(0);
+        let small = MultipartConfig {
+            threshold: 10,
+            part_size: 4,
+            concurrency: 0,
+        };
         assert!(small.uses_multipart(11));
         assert_eq!(small.window(), 1);
     }

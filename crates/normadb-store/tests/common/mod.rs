@@ -99,10 +99,11 @@ pub fn pattern(len: usize, seed: u8) -> Bytes {
 }
 
 pub fn small_parts(threshold: u64, part_size: usize) -> MultipartConfig {
-    MultipartConfig::default()
-        .with_threshold(threshold)
-        .with_part_size(part_size)
-        .with_concurrency(3)
+    MultipartConfig {
+        threshold,
+        part_size,
+        concurrency: 3,
+    }
 }
 
 #[derive(Debug, Default)]

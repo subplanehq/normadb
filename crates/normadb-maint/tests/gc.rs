@@ -701,11 +701,11 @@ async fn sweep_aborts_stale_multipart_uploads_and_spares_young_ones() {
         Arc::clone(&uploads) as Arc<dyn MultipartStore>,
         Path::from("db"),
     )
-    .with_multipart_config(
-        MultipartConfig::default()
-            .with_threshold(256)
-            .with_part_size(1024),
-    );
+    .with_multipart_config(MultipartConfig {
+        threshold: 256,
+        part_size: 1024,
+        ..MultipartConfig::default()
+    });
     let store = Arc::new(DatabaseStore::new(client));
     let pack = DomainPack::parse(LEGAL).unwrap();
     create_database(&store, &pack, None, "creator")

@@ -46,16 +46,16 @@ pub mod segment_digests;
 
 pub use backend::{
     default_retry_config, default_write_bound, is_missing_object, is_write_refused, verify_bytes,
-    BackoffConfig, FenceTiming, ObjectMeta, ObjectStoreClient, RetryConfig, S3ConditionalPut,
-    S3Config, StagedObject, WritePermit, WritePermits, FENCE_PERMIT, FENCE_SLACK,
-    MISSING_OBJECT_RULE, STORE_REQUEST_TIMEOUT, UNSUPPORTED_STORE_RULE, WRITE_PERMIT_RULE,
+    BackoffConfig, FenceTiming, ObjectMeta, ObjectStoreClient, RetryConfig, StagedObject,
+    WritePermit, WritePermits, FENCE_PERMIT, FENCE_SLACK, MISSING_OBJECT_RULE,
+    STORE_REQUEST_TIMEOUT, UNSUPPORTED_STORE_RULE, WRITE_PERMIT_RULE,
 };
 #[cfg(feature = "request-counts")]
 pub use backend::{Fault, FaultHook, ListHold, RequestCounts, RequestKind, RequestTally};
 pub use cache::{
-    BlockKey, CacheConfig, CacheMetrics, ClockRing, FileKey, TwoTierCache, BLOCK_SIZE,
-    COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR, DEFAULT_RAM_BLOCKS, DEFAULT_RESIDENT_BYTES,
-    DEFAULT_SMALL_FILE_LIMIT, RESIDENT_AFTER_READS, RESIDENT_FILE_DIVISOR,
+    BlockKey, CacheConfig, CacheMetrics, FileKey, TwoTierCache, BLOCK_SIZE, COLD_FILL_MAX_BYTES,
+    COLD_FILL_RING_DIVISOR, DEFAULT_RAM_BLOCKS, DEFAULT_RESIDENT_BYTES, DEFAULT_SMALL_FILE_LIMIT,
+    RESIDENT_AFTER_READS, RESIDENT_FILE_DIVISOR,
 };
 #[doc(hidden)]
 pub use local::{LocalWriteProbe, LocalWriteStep};
@@ -91,14 +91,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ObjectStoreClient>();
-    assert_send_sync::<S3Config>();
     assert_send_sync::<WritePermit>();
     assert_send_sync::<WritePermits>();
     assert_send_sync::<DatabaseStore>();
     assert_send_sync::<TwoTierCache>();
     assert_send_sync::<CachedByteRangeReader>();
     assert_send_sync::<SegmentDigests>();
-    assert_send_sync::<ClockRing<BlockKey, bytes::Bytes>>();
     assert_send_sync::<Manifest>();
     assert_send_sync::<ManifestHeader>();
     assert_send_sync::<PreparedManifest>();
@@ -142,12 +140,10 @@ mod send_tests {
         assert_send(&store.list_leases());
         assert_send(&store.list_pins());
         assert_send(&store.read_file(&file));
-        assert_send(&store.pin_files(Sha256::digest(b"h"), Vec::new()));
         assert_send(&cache.read_file(&client, &file));
         assert_send(&cache.read_range(&client, &file, 0..1));
         assert_send(&cache.load_pinned(&client, Sha256::digest(b"h"), &file));
         assert_send(&client.put_if_absent("k", bytes::Bytes::new()));
-        assert_send(&client.get_verified("k", 0, Sha256::digest(b"")));
         assert_send(&client.put_immutable_large(
             "segments/00000000000000a1/canonical/v.parquet",
             bytes::Bytes::new(),
@@ -171,7 +167,6 @@ mod send_tests {
         assert_send(&store.put_wal_file("wal/00000000000000a1.parquet", bytes::Bytes::new()));
         assert_send(&store.read_draft("d"));
         assert_send(&store.list_drafts());
-        assert_send(&store.read_deleting_marker());
         assert_send(&store.delete_prefix_all("drafts"));
         assert_send(&store.put_segment_file_from_file(
             "segments/00000000000000a1/canonical/v.parquet",

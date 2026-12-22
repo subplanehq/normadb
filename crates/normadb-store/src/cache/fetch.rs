@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use normadb_types::{NormaError, Result, Sha256};
 
 use crate::backend::ObjectStoreClient;
@@ -492,27 +492,4 @@ async fn stream_and_verify(
         }
     }
     streamed.finish(file)
-}
-
-/// Collects a stream of verified reads; helper for callers that warm many
-/// files at once.
-///
-/// # Errors
-///
-/// The first error of [`TwoTierCache::load_pinned`] among `files`.
-pub async fn warm_pinned(
-    cache: &TwoTierCache,
-    client: &ObjectStoreClient,
-    holder: Sha256,
-    files: impl IntoIterator<Item = FileRef>,
-    concurrency: usize,
-) -> Result<usize> {
-    let files: Vec<FileRef> = files.into_iter().collect();
-    let n = files.len();
-    futures::stream::iter(files)
-        .map(|f| async move { cache.load_pinned(client, holder, &f).await.map(|_| ()) })
-        .buffer_unordered(concurrency.max(1))
-        .try_collect::<Vec<()>>()
-        .await?;
-    Ok(n)
 }

@@ -22,7 +22,7 @@ use crate::multipart::MultipartConfig;
 use super::config::parse_prefix;
 use super::permit::{bounded, WritePermit};
 use super::retry::{map_err, unsupported};
-use super::verify::{task_err, verify_bytes};
+use super::verify::task_err;
 
 /// Metadata of one stored object, with its key relative to the database root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -649,24 +649,6 @@ impl ObjectStoreClient {
             hasher.update(&chunk);
         }
         Ok((size, Sha256(hasher.finalize().into())))
-    }
-
-    /// Reads a whole object and verifies its size and SHA-256 (spec 02 §1).
-    /// A mismatch is `corrupt`.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`ObjectStoreClient::get`], and `corrupt` when the size or
-    /// SHA-256 does not match.
-    pub async fn get_verified(
-        &self,
-        rel_path: &str,
-        expected_size: u64,
-        expected_sha256: Sha256,
-    ) -> Result<Bytes> {
-        let bytes = self.get(rel_path).await?;
-        verify_bytes(rel_path, &bytes, expected_size, expected_sha256)?;
-        Ok(bytes)
     }
 }
 

@@ -223,6 +223,7 @@ impl TwoTierCache {
 
     /// Whether a block is in the ring: the disk ring when there is one,
     /// else the RAM tier (does not touch its reference bit).
+    #[doc(hidden)]
     #[must_use]
     pub fn ring_contains(&self, key: &BlockKey) -> bool {
         match &self.disk {
@@ -233,6 +234,7 @@ impl TwoTierCache {
 
     /// The local file holding a ring block, when the ring is disk-backed
     /// and the block is admitted (for diagnostics and tests).
+    #[doc(hidden)]
     #[must_use]
     pub fn ring_block_path(&self, key: &BlockKey) -> Option<PathBuf> {
         let disk = self.disk.as_ref()?;
