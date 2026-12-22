@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
-    build_patch, ContainerParams, PatchOverride, RowsSidecar, VersionStateOverride,
+    build_patch, ContainerParams, FetchedRanges, PatchOverride, RowsSidecar, VersionStateOverride,
 };
 use normadb_store::{DatabaseStore, FileRef, Manifest, SegmentEntry};
 use normadb_types::{
-    compute_shadows, LayoutEpoch, NormaError, ResolutionMember, Result, Sha256, Tx,
+    compute_shadows, EdgeOrd, LayoutEpoch, NormaError, ResolutionMember, Result, Sha256, Tx,
 };
 use normadb_write::build::rebuild_segment_sidecars_from_canonical;
 use roaring::RoaringBitmap;
@@ -189,7 +189,7 @@ pub fn rebuild_patch(
             shadows,
         });
     }
-    let mut tomb = RoaringBitmap::new();
+    let mut replaced = Vec::new();
     for e in oracle.edge_state_ids() {
         let states = oracle.edge_state_rows(e);
         if !states.iter().any(|(s, _)| *s == seg.id) {
@@ -199,10 +199,15 @@ pub fn rebuild_patch(
         if !superseded && !oracle.edge_gone(e, tx) {
             continue;
         }
-        if let Some(eord) = rows.find_edge_ord(e) {
-            tomb.insert(eord.get());
-        }
+        replaced.push(e);
     }
+    let tomb: RoaringBitmap = rows
+        .find_edge_ords(&replaced, &FetchedRanges::new(), 1)?
+        .done()?
+        .into_iter()
+        .flatten()
+        .map(EdgeOrd::get)
+        .collect();
     if overrides.is_empty() && tomb.is_empty() {
         return Ok(None);
     }

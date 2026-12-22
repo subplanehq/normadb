@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use normadb_sidecar::container::ContainerParams;
-use normadb_sidecar::{
-    build_rows, build_uri, LazyRowsSidecar, LazyUriSidecar, NrmxLayout, RowsInput, RowsSidecar,
-};
+use normadb_sidecar::{build_rows, build_uri, LazyUriSidecar, NrmxLayout, RowsInput, RowsSidecar};
 use normadb_store::{
     CacheConfig, DatabaseStore, FileDigests, FileKey, FileRef, ObjectStoreClient, TwoTierCache,
     BLOCK_SIZE,
@@ -181,6 +179,13 @@ fn eid(x: u64) -> EdgeId {
     EdgeId::new(x).unwrap()
 }
 
+fn position(sorted: &[EdgeId], e: &EdgeId) -> Option<u32> {
+    sorted
+        .binary_search(e)
+        .ok()
+        .and_then(|i| u32::try_from(i).ok())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rows_pages_across_block_boundaries_read_like_the_whole_file() {
     let indexed: Vec<EdgeId> = (0..100_000u64).map(|i| eid(5 + i * 7)).collect();
@@ -196,11 +201,9 @@ async fn rows_pages_across_block_boundaries_read_like_the_whole_file() {
         )
         .unwrap(),
     );
-    let whole = RowsSidecar::open(bytes.clone()).unwrap();
     let client = ObjectStoreClient::in_memory("db").unwrap();
     let (store, f) = stored(&client, "segments/0000000000000001/index/rows.nrmx", &bytes).await;
-    let r =
-        LazyRowsSidecar::from_sections(&open_sections(&store, &f, true).await.unwrap()).unwrap();
+    let r = RowsSidecar::from_sections(&open_sections(&store, &f, true).await.unwrap()).unwrap();
     assert!(r.is_paged());
     let limit = FetchLimit::default();
 
@@ -216,7 +219,7 @@ async fn rows_pages_across_block_boundaries_read_like_the_whole_file() {
     let fetched = fetch_ranges(&store, &f, ranges, &limit).await.unwrap();
     let pages = r.load_eid_pages(&plan, &fetched).unwrap();
     for &o in &ords {
-        assert_eq!(r.edge_id(o, &pages).unwrap(), whole.edge_id(o));
+        assert_eq!(r.edge_id(o, &pages).unwrap(), Some(indexed[o.index()]));
     }
 
     let probes: Vec<EdgeId> = indexed
@@ -229,7 +232,10 @@ async fn rows_pages_across_block_boundaries_read_like_the_whole_file() {
     })
     .await
     .unwrap();
-    let want: Vec<_> = probes.iter().map(|&e| whole.find_edge_ord(e)).collect();
+    let want: Vec<_> = probes
+        .iter()
+        .map(|e| position(&indexed, e).map(EdgeOrd::new))
+        .collect();
     assert_eq!(got, want);
     let probes: Vec<EdgeId> = canonical.iter().step_by(777).copied().collect();
     let got = search(&store, Ok(&f), &limit, |k, g| {
@@ -237,9 +243,6 @@ async fn rows_pages_across_block_boundaries_read_like_the_whole_file() {
     })
     .await
     .unwrap();
-    let want: Vec<_> = probes
-        .iter()
-        .map(|&e| whole.find_canonical_edge_row(e))
-        .collect();
+    let want: Vec<_> = probes.iter().map(|e| position(&canonical, e)).collect();
     assert_eq!(got, want);
 }

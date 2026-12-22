@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use common::*;
 use normadb_pack::DomainPack;
-use normadb_sidecar::{PatchSidecar, RowsSidecar};
+use normadb_sidecar::{FetchedRanges, PatchSidecar, RowsSidecar};
 use normadb_store::{layout, SegmentEntry};
 use normadb_types::{BatchId, CommitKind, ErrorCode, Lifecycle, SegmentId, TargetType, VersionId};
 use normadb_write::build::{
@@ -97,7 +97,8 @@ async fn state_patches_accumulate() {
     let head = db.head().await;
     let seg = head.segment(seg_id).unwrap().clone();
     let patch = patch_of(&db, &seg).await.unwrap();
-    let eord = rows.find_edge_ord(e).unwrap();
+    let found = rows.find_edge_ords(&[e], &FetchedRanges::new(), 1);
+    let eord = found.unwrap().done().unwrap()[0].unwrap();
     assert!(patch.is_edge_tombstoned(eord));
     assert_eq!(patch.len(), 2);
 

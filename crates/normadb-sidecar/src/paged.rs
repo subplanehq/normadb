@@ -45,6 +45,18 @@ impl<T> Search<T> {
             Self::Fetch(r) => Search::Fetch(r),
         }
     }
+
+    /// The result of a read over resident sections, which never fetches.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the read needs ranges fetched first.
+    pub fn done(self) -> Result<T> {
+        match self {
+            Self::Done(t) => Ok(t),
+            Self::Fetch(r) => Err(corrupt(format!("ranges {r:?} are not in memory"))),
+        }
+    }
 }
 
 /// One step of a key search: reads keys of a section from its resident
