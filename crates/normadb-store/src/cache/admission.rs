@@ -32,8 +32,11 @@ fn disk_label(key: &BlockKey) -> String {
 }
 
 impl TwoTierCache {
-    /// Admits verified block bytes to the RAM tier and, when the ring is
-    /// disk-backed, to the disk ring. Their SHA-256 names the block file.
+    /// Admits verified block bytes from the store to the RAM tier and, when
+    /// the ring is disk-backed, to the disk ring. Their SHA-256 names the
+    /// block file. The RAM tier gets its own copy: the bytes are usually a
+    /// slice of a whole file or of a ranged GET, which one cached block
+    /// would keep alive.
     ///
     /// The ring locks are never held across file-system I/O or an `.await`
     /// (`async-no-lock-await`): a disk-backed admission decides under the
@@ -43,7 +46,8 @@ impl TwoTierCache {
     /// orphan with the block's name is unread, so it is overwritten here;
     /// only [`TwoTierCache::adopt_orphan`] links one.
     pub(super) async fn ring_admit(&self, key: BlockKey, data: VerifiedBytes) {
-        let evicted = self.ram.lock().insert(key.clone(), data.clone());
+        let copy = data.detached();
+        let evicted = self.ram.lock().insert(key.clone(), copy);
         let Some(disk) = &self.disk else {
             if evicted {
                 self.evictions.fetch_add(1, Ordering::Relaxed);
@@ -283,8 +287,7 @@ impl TwoTierCache {
     }
 
     /// Admits every block of verified whole-file `bytes`, if the file is
-    /// small enough, and records its block digests. Block slices share the
-    /// file's buffer (`Bytes::slice` is zero-copy).
+    /// small enough, and records its block digests.
     pub(super) async fn admit_verified_file(
         &self,
         file: &FileRef,

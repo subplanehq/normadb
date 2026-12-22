@@ -14,7 +14,7 @@ use crate::backend::ObjectStoreClient;
 use crate::manifest::FileRef;
 
 use super::flight::{await_cold_fetch, ColdFetch, ColdFetchRole};
-use super::verified::{verify_hash, StreamedBlocks, StreamedFile};
+use super::verified::{verify_hash, StreamedBlocks, StreamedFile, VerifiedBytes};
 use super::{
     assemble, block_capacity, block_count, block_range, covering_blocks, len_u64, usize_of,
     BlockKey, FileKey, TwoTierCache, BLOCK_SIZE, COLD_FILL_MAX_BYTES, COLD_FILL_RING_DIVISOR,
@@ -45,7 +45,7 @@ impl TwoTierCache {
     ///
     /// # Errors
     ///
-    /// The errors of [`ObjectStoreClient::get_verified`].
+    /// `corrupt` when the bytes fail verification, and store errors.
     pub async fn load_pinned(
         &self,
         client: &ObjectStoreClient,
@@ -67,10 +67,7 @@ impl TwoTierCache {
                         guard.publish(Ok(ColdFetch::Whole(verified.clone())));
                         return Ok(verified.into_bytes());
                     }
-                    let fetched = client
-                        .get(&file.path)
-                        .await
-                        .and_then(|bytes| verify_hash(&file.path, file.size, &file.sha256, bytes));
+                    let fetched = fetch_whole(client, file).await;
                     guard.publish(fetched.clone().map(ColdFetch::Whole));
                     let verified = fetched?;
                     let bytes = verified.clone().into_bytes();
@@ -125,10 +122,7 @@ impl TwoTierCache {
                         guard.publish(Ok(ColdFetch::Whole(sealed)));
                         return Ok(b);
                     }
-                    let fetched = client
-                        .get(&file.path)
-                        .await
-                        .and_then(|bytes| verify_hash(&file.path, file.size, &file.sha256, bytes));
+                    let fetched = fetch_whole(client, file).await;
                     guard.publish(fetched.clone().map(ColdFetch::Whole));
                     let verified = fetched?;
                     let bytes = verified.clone().into_bytes();
@@ -316,10 +310,7 @@ impl TwoTierCache {
             return Ok(None);
         }
         if file.size <= self.config.small_file_limit {
-            let fetched = client
-                .get(&file.path)
-                .await
-                .and_then(|bytes| verify_hash(&file.path, file.size, &file.sha256, bytes));
+            let fetched = fetch_whole(client, file).await;
             guard.publish(fetched.clone().map(ColdFetch::Whole));
             let verified = fetched?;
             let bytes = verified.clone().into_bytes();
@@ -464,6 +455,17 @@ fn block_runs(blocks: &[u64]) -> Vec<Range<u64>> {
         }
     }
     runs
+}
+
+/// Reads `file` whole and verifies it, in a buffer that holds nothing else:
+/// a small body may be a slice of the connection's read buffer, which a
+/// pinned file would keep alive.
+async fn fetch_whole(client: &ObjectStoreClient, file: &FileRef) -> Result<VerifiedBytes> {
+    let mut bytes = client.get(&file.path).await?;
+    if !bytes.is_unique() {
+        bytes = Bytes::copy_from_slice(&bytes);
+    }
+    verify_hash(&file.path, file.size, &file.sha256, bytes)
 }
 
 /// Streams `file`, verifying its size and SHA-256, and returns the per-block
