@@ -6,7 +6,6 @@ use arrow::array::{
 };
 use arrow::datatypes::Int8Type;
 use normadb_types::{DbId, SegmentId, Tx};
-use serde_json::Value;
 
 use crate::error::Result;
 use crate::format::{CanonicalFormat, FileWriteMeta};
@@ -15,9 +14,8 @@ use crate::rows::VectorRow;
 use crate::schema::{vector_item_field, wal_schema};
 use crate::table::{validate_space, TableKind};
 
-use super::fields::{invalid, jcs, vector_payload};
-use super::record::WalRecord;
-use super::{WalRecordType, WalTables, MAX_WAL_VECTOR_SPACES};
+use super::record::{encode_payload, invalid, WalRecord};
+use super::{WalTables, MAX_WAL_VECTOR_SPACES};
 
 struct Encoder {
     tx: u64,
@@ -50,29 +48,24 @@ impl Encoder {
         }
     }
 
-    fn head(
-        &mut self,
-        t: WalRecordType,
-        entity_id: u64,
-        batch_id: &str,
-        payload: &Value,
-    ) -> Result<()> {
+    fn head<R: WalRecord>(&mut self, row: &R) -> Result<()> {
         self.wal_seq.push(self.seq);
         self.seq = self
             .seq
             .checked_add(1)
             .ok_or_else(|| invalid("more than u32::MAX rows"))?;
         self.txs.push(self.tx);
+        let (batch_id, payload) = encode_payload(row, false).map_err(invalid)?;
         self.batch_id.append_value(batch_id);
-        self.record_type.append(t.as_str())?;
-        self.entity_id.push(entity_id);
-        self.payload.append_value(jcs(payload)?);
+        self.record_type.append(R::TYPE.as_str())?;
+        self.entity_id.push(row.entity_id());
+        self.payload.append_value(payload);
         Ok(())
     }
 
     fn push<R: WalRecord>(&mut self, rows: &[R]) -> Result<()> {
         for r in rows {
-            self.head(R::TYPE, r.entity_id(), r.batch_id(), &r.payload()?)?;
+            self.head(r)?;
             self.text.append_option(r.text());
             self.vector_space.append_null();
             self.vector.append_null();
@@ -95,12 +88,7 @@ impl Encoder {
                     r.version_id, r.seq
                 )));
             }
-            self.head(
-                WalRecordType::Vector,
-                r.version_id.get(),
-                "",
-                &vector_payload(r),
-            )?;
+            self.head(r)?;
             self.text.append_null();
             self.vector_space.append(space)?;
             self.vector.values().append_slice(&r.vector);
@@ -136,9 +124,10 @@ impl Encoder {
 /// [`CanonicalError::InvalidInput`](crate::error::CanonicalError::InvalidInput) if a vector space name is invalid, the
 /// vectors of a space are empty or of different dimensions, a vector
 /// component is not finite, an assertion day is `DAY_MAX`, an ACL set's
-/// labels are not sorted and distinct, there are more than
-/// [`MAX_WAL_VECTOR_SPACES`] vector spaces or more than `u32::MAX` rows; a
-/// backend error if the file cannot be written.
+/// labels are not sorted and distinct, a review or erasure has an unknown
+/// target type, there are more than [`MAX_WAL_VECTOR_SPACES`] vector spaces
+/// or more than `u32::MAX` rows; a backend error if the file cannot be
+/// written.
 pub fn encode_wal_parquet(
     db_id: DbId,
     wal_id: SegmentId,

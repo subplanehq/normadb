@@ -24,7 +24,7 @@ use arrow::datatypes::{ArrowPrimitiveType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use normadb_types::{
     AclSetId, Assertion, Day, EdgeId, Flags, Lifecycle, MentionId, NodeId, ReviewId, Sha256,
-    Source, Span, TargetType, TimestampUs, Tx, VersionId,
+    Source, Span, TimestampUs, Tx, VersionId,
 };
 
 use crate::error::{CanonicalError, Result};
@@ -406,11 +406,6 @@ fn opt<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a
     downcast(column(batch, name)?.as_ref(), name)
 }
 
-/// The target type named `name` among `allowed`.
-fn target_of(allowed: &[TargetType], name: &str) -> Option<TargetType> {
-    allowed.iter().copied().find(|t| t.as_str() == name)
-}
-
 /// A nullable column that older schema versions do not have: `None` when
 /// the batch lacks it.
 fn absent_or<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<Option<&'a T>> {
@@ -606,14 +601,6 @@ fn list_range(list: &ListArray, i: usize) -> Result<Option<std::ops::Range<usize
     }
     let o = list.value_offsets();
     Ok(Some(offset(o[i])?..offset(o[i + 1])?))
-}
-
-fn check_sorted_distinct(labels: &[String], what: &str) -> std::result::Result<(), String> {
-    if labels.windows(2).all(|w| w[0] < w[1]) {
-        Ok(())
-    } else {
-        Err(format!("{what} labels are not sorted and distinct"))
-    }
 }
 
 impl CanonicalRow for NodeRow {
@@ -1099,14 +1086,8 @@ impl CanonicalRow for ReviewRow {
         schema::reviews_schema()
     }
     fn to_columns(rows: &[Self]) -> Result<Vec<ArrayRef>> {
-        if let Some(r) = rows
-            .iter()
-            .find(|r| target_of(&TargetType::V1, &r.target_type).is_none())
-        {
-            return Err(CanonicalError::invalid(format!(
-                "review {}: unknown target_type {:?}",
-                r.review_id, r.target_type
-            )));
+        for r in rows {
+            r.check().map_err(CanonicalError::invalid)?;
         }
         Ok(vec![
             u64s(rows.iter().map(|r| r.review_id.get())),
@@ -1131,16 +1112,9 @@ impl CanonicalRow for ReviewRow {
         let note = opt::<StringArray>(b, "note")?;
         let txs = req::<UInt64Array>(b, "tx")?;
         collect_rows(b.num_rows(), |i| {
-            let t = target_type.value(i);
-            if target_of(&TargetType::V1, t).is_none() {
-                return Err(CanonicalError::corrupt(format!(
-                    "review {}: unknown target_type {t:?}",
-                    review_id.value(i)
-                )));
-            }
-            Ok(Self {
+            let row = Self {
                 review_id: nz(ReviewId::new(review_id.value(i)), "review_id")?,
-                target_type: t.to_owned(),
+                target_type: target_type.value(i).to_owned(),
                 target_id: target_id.value(i),
                 principal: principal.value(i).to_owned(),
                 principal_class: principal_class.value(i).to_owned(),
@@ -1148,7 +1122,9 @@ impl CanonicalRow for ReviewRow {
                 tier: opt_str(tier, i),
                 note: opt_str(note, i),
                 tx: tx(txs.value(i))?,
-            })
+            };
+            row.check().map_err(CanonicalError::corrupt)?;
+            Ok(row)
         })
     }
 }
@@ -1162,9 +1138,7 @@ impl CanonicalRow for AclSetRow {
     }
     fn to_columns(rows: &[Self]) -> Result<Vec<ArrayRef>> {
         for r in rows {
-            check_sorted_distinct(&r.allow, "allow")
-                .and_then(|()| check_sorted_distinct(&r.deny, "deny"))
-                .map_err(|e| CanonicalError::invalid(format!("acl set {}: {e}", r.acl_set_id)))?;
+            r.check().map_err(CanonicalError::invalid)?;
         }
         Ok(vec![
             u32s(rows.iter().map(|r| r.acl_set_id.get())),
@@ -1196,9 +1170,7 @@ impl CanonicalRow for AclSetRow {
                 deny: labels(deny, deny_items, i)?,
                 created_tx: tx(created_tx.value(i))?,
             };
-            check_sorted_distinct(&row.allow, "allow")
-                .and_then(|()| check_sorted_distinct(&row.deny, "deny"))
-                .map_err(|e| CanonicalError::corrupt(format!("acl set {}: {e}", row.acl_set_id)))?;
+            row.check().map_err(CanonicalError::corrupt)?;
             Ok(row)
         })
     }
@@ -1212,14 +1184,8 @@ impl CanonicalRow for ErasureRow {
         schema::erasures_schema()
     }
     fn to_columns(rows: &[Self]) -> Result<Vec<ArrayRef>> {
-        if let Some(r) = rows
-            .iter()
-            .find(|r| target_of(&TargetType::ALL, &r.target_type).is_none())
-        {
-            return Err(CanonicalError::invalid(format!(
-                "erasure of {}: unknown target_type {:?}",
-                r.target_id, r.target_type
-            )));
+        for r in rows {
+            r.check().map_err(CanonicalError::invalid)?;
         }
         Ok(vec![
             strs(rows.iter().map(|r| r.target_type.as_str())),
@@ -1236,20 +1202,15 @@ impl CanonicalRow for ErasureRow {
         let reason = req::<StringArray>(b, "reason")?;
         let principal = req::<StringArray>(b, "principal")?;
         collect_rows(b.num_rows(), |i| {
-            let t = target_type.value(i);
-            if target_of(&TargetType::ALL, t).is_none() {
-                return Err(CanonicalError::corrupt(format!(
-                    "erasure of {}: unknown target_type {t:?}",
-                    target_id.value(i)
-                )));
-            }
-            Ok(Self {
-                target_type: t.to_owned(),
+            let row = Self {
+                target_type: target_type.value(i).to_owned(),
                 target_id: target_id.value(i),
                 tx: tx(txs.value(i))?,
                 reason: reason.value(i).to_owned(),
                 principal: principal.value(i).to_owned(),
-            })
+            };
+            row.check().map_err(CanonicalError::corrupt)?;
+            Ok(row)
         })
     }
 }

@@ -67,6 +67,12 @@ fn rejects_bad_rows_on_encode() {
     let mut t = sample();
     t.acl_sets[0].deny = vec!["wall:x".into(), "wall:x".into()];
     assert!(encode_wal_parquet(db(), wal_id(), tx(9), &t).is_err());
+    let mut t = sample();
+    t.reviews[0].target_type = "node".into();
+    assert!(encode_wal_parquet(db(), wal_id(), tx(9), &t).is_err());
+    let mut t = sample();
+    t.erasures[0].target_type = "review".into();
+    assert!(encode_wal_parquet(db(), wal_id(), tx(9), &t).is_err());
 }
 
 #[test]
@@ -87,11 +93,11 @@ fn rejects_tampered_payloads() {
     let bytes = encode(&sample());
     assert_corrupt(
         with_payload(&bytes, 0, |p| p[..p.len() - 1].to_owned()),
-        "not JSON",
+        "EOF",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |p| format!("{},\"zzz\":1}}", &p[..p.len() - 1])),
-        "unknown field `zzz`",
+        "not the canonical encoding",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |p| p.replace("\"created_tx\":7,", "")),
@@ -105,15 +111,15 @@ fn rejects_tampered_payloads() {
         with_payload(&bytes, 0, |p| {
             p.replace("\"created_tx\":7", "\"created_tx\":7.0")
         }),
-        "expected",
+        "expected a nonzero u64",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |p| p.replace("\"node_id\":1", "\"node_id\":0")),
-        "non-zero",
+        "nonzero",
     );
     assert_corrupt(
         with_payload(&bytes, 0, |_| "[]".to_owned()),
-        "not a JSON object",
+        "invalid length",
     );
     let vs = record_types(&bytes)
         .iter()
@@ -127,7 +133,7 @@ fn rejects_tampered_payloads() {
     );
     assert_corrupt(
         with_payload(&bytes, vs, |p| p.replace("\"locator\":", "\"loc\":")),
-        "missing field `locator`",
+        "not the canonical encoding",
     );
     let st = record_types(&bytes)
         .iter()
@@ -135,7 +141,7 @@ fn rejects_tampered_payloads() {
         .unwrap();
     assert_corrupt(
         with_payload(&bytes, st, |p| p.replace("\"proposed\"", "\"pending\"")),
-        "lifecycle",
+        "unknown variant",
     );
     assert_corrupt(
         with_payload(&bytes, st, |p| p.replace("\"01JREQ1\"", "\"01JREQX\"")),

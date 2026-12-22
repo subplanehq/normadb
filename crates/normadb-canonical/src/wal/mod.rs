@@ -36,7 +36,6 @@
 
 mod decode;
 mod encode;
-mod fields;
 mod record;
 
 #[cfg(test)]
