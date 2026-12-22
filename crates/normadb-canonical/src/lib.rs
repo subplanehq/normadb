@@ -19,6 +19,7 @@
 //! Layering: this crate may depend only on the NormaDB crates listed in its
 //! `Cargo.toml`; see `ARCHITECTURE.md` for the repository layout.
 
+mod columns;
 pub mod convert;
 pub mod error;
 pub mod format;

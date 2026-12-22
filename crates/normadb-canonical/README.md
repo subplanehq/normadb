@@ -9,21 +9,25 @@ rebuilt from and that external engines read directly.
 - `TableKind`: the canonical tables and their names.
 - `rows`: one logical row type per table (`NodeRow`, `VersionRow`,
   `EdgeRow`, `PassageRow`, …).
-- `schema`: the normative Arrow schemas.
 - `rows_to_batch`, `batch_to_rows`: rows to Arrow record batches and back.
+  The `tables!` list in `convert.rs` names each table's columns once.
+- `schema`: the normative Arrow schemas and the older ones still read.
 - `CanonicalFormat`, `FormatRegistry`, `ParquetFormat`: the format interface
   and its Parquet profile (format 2.6+, data page V2, Zstandard level 3, page
   indexes, `normadb.*` metadata).
-- `text_blocks`, `wal`: text chunking and write-ahead log encoding.
+- `text_blocks`, `wal`: text chunking and write-ahead log encoding. A
+  record's payload is the serde form of its row type.
 
-`VersionRow::check_void_shape()` stays out of `to_columns` and
-`from_batch`, so the committer can still read and reject malformed staged
+`VersionRow::check_void_shape()` stays out of `rows_to_batch` and
+`batch_to_rows`, so the committer can still read and reject malformed staged
 void rows.
 
 ## Tests
 
 `tests/roundtrip.rs`, `tests/parquet_profile.rs`, `tests/point_reads.rs`,
-`tests/pruning.rs`, `tests/schema_versions.rs`.
+`tests/pruning.rs`, `tests/schema_versions.rs`. `tests/pinned_bytes.rs` and
+`src/wal/tests/pinned.rs` hold the exact bytes and accepted values of every
+table and log record.
 
 ## Gates
 

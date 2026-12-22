@@ -21,6 +21,8 @@ use normadb_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::text_blocks::MAX_TEXT_BLOCK_BYTES;
+
 /// A string-to-string attribute map, sorted by key.
 pub type Attrs = BTreeMap<String, String>;
 
@@ -197,6 +199,21 @@ pub struct TextBlockRow {
     pub text: String,
 }
 
+impl TextBlockRow {
+    /// Checks the block size.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.text.len() > MAX_TEXT_BLOCK_BYTES {
+            return Err(format!(
+                "block {} of version {} has {} bytes (max {MAX_TEXT_BLOCK_BYTES})",
+                self.block_no,
+                self.version_id,
+                self.text.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A row of `version_state` (§5.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionStateRow {
@@ -289,6 +306,17 @@ pub struct EdgeRow {
 }
 
 impl EdgeRow {
+    /// Checks that the edge has exactly one target.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.dst_node.is_some() == self.dst_mention.is_some() {
+            return Err(format!(
+                "edge {}: exactly one of dst_node, dst_mention must be set",
+                self.edge_id
+            ));
+        }
+        Ok(())
+    }
+
     /// The principal that `forbid_self_review` compares reviewers with:
     /// `created_by`, or `source.producer` for an item written before
     /// schema version 3.

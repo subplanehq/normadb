@@ -120,3 +120,23 @@ fn table_bytes_and_column_errors_are_pinned() {
     writeln!(out, "vectors.default {}", Sha256::digest(&file).to_hex()).unwrap();
     assert_eq!(out, include_str!("pinned_tables.txt"));
 }
+
+#[test]
+fn nulls_in_a_vector_table_are_corrupt() {
+    let batch = vector_rows_to_batch(&vectors(4, 3), 4).unwrap();
+    let fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone().with_nullable(true))
+        .collect();
+    for i in 0..3 {
+        let mut columns = batch.columns().to_vec();
+        columns[i] = new_null_array(columns[i].data_type(), 3);
+        let bad = RecordBatch::try_new(Arc::new(Schema::new(fields.clone())), columns).unwrap();
+        assert!(matches!(
+            batch_to_vector_rows(&bad),
+            Err(CanonicalError::Corrupt(_))
+        ));
+    }
+}

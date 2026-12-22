@@ -1,6 +1,8 @@
 //! Arrow schemas of the canonical tables (spec 02 §5, spec 03 §9).
 //!
-//! Field names, types and nullability are normative. Shared shapes:
+//! Field names, types and nullability are normative. The `tables!` list of
+//! [`crate::convert`] names the columns of each fixed table; the type of the
+//! row field gives a column's Arrow type and nullability. Shared shapes:
 //!
 //! * `span` is `struct<version_id: uint64, byte_start: uint32, byte_len: uint32>`;
 //! * `source` is the provenance struct of spec 01 §10;
@@ -22,11 +24,17 @@
 
 use std::sync::{Arc, LazyLock};
 
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 
 use normadb_types::TargetType;
 
+use crate::convert::CanonicalRow;
 use crate::error::{CanonicalError, Result};
+use crate::rows::{
+    AclSetRow, ChangeRow, EdgeRow, EdgeStateRow, ErasureRow, MentionRow, MentionStateRow, NodeRow,
+    NodeStateRow, PassageRow, ReviewRow, TextBlockRow, UriAliasRow, VersionRow, VersionStateRow,
+    WithdrawalRow,
+};
 use crate::table::TableKind;
 
 /// `normadb.schema_version` of the v0.1 files: no `state_note` column, and
@@ -113,84 +121,6 @@ pub const TEXT_COLUMN: &str = "text";
 /// The timezone of every timestamp.
 pub const UTC: &str = "UTC";
 
-/// `timestamp[us, UTC]`.
-#[must_use]
-pub fn timestamp_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
-}
-
-/// The fields of the `span` struct.
-#[must_use]
-pub fn span_fields() -> Fields {
-    Fields::from(vec![
-        Field::new("version_id", DataType::UInt64, false),
-        Field::new("byte_start", DataType::UInt32, false),
-        Field::new("byte_len", DataType::UInt32, false),
-    ])
-}
-
-/// The `span` struct type.
-#[must_use]
-pub fn span_type() -> DataType {
-    DataType::Struct(span_fields())
-}
-
-/// The fields of the `source` struct (spec 01 §10).
-#[must_use]
-pub fn source_fields() -> Fields {
-    Fields::from(vec![
-        Field::new("uri", DataType::Utf8, false),
-        Field::new("locator", DataType::Utf8, true),
-        Field::new("retrieved_at", timestamp_type(), true),
-        Field::new("sha256", DataType::FixedSizeBinary(32), true),
-        Field::new("producer", DataType::Utf8, false),
-        Field::new("producer_version", DataType::Utf8, true),
-    ])
-}
-
-/// The `source` struct type.
-#[must_use]
-pub fn source_type() -> DataType {
-    DataType::Struct(source_fields())
-}
-
-/// The entry fields of an `attrs` map: `key` and `value`, both non-null.
-#[must_use]
-pub fn map_entry_fields() -> Fields {
-    Fields::from(vec![
-        Field::new("key", DataType::Utf8, false),
-        Field::new("value", DataType::Utf8, false),
-    ])
-}
-
-/// The entries field of an `attrs` map.
-#[must_use]
-pub fn map_entries_field() -> FieldRef {
-    Arc::new(Field::new(
-        "key_value",
-        DataType::Struct(map_entry_fields()),
-        false,
-    ))
-}
-
-/// `map<string, string>`.
-#[must_use]
-pub fn attrs_type() -> DataType {
-    DataType::Map(map_entries_field(), false)
-}
-
-/// Item field of `list<string>` columns.
-#[must_use]
-pub fn utf8_item_field() -> FieldRef {
-    Arc::new(Field::new("item", DataType::Utf8, false))
-}
-
-/// Item field of `list<span>` columns.
-#[must_use]
-pub fn span_item_field() -> FieldRef {
-    Arc::new(Field::new("item", span_type(), false))
-}
-
 /// Item field of the `vector` column.
 #[must_use]
 pub fn vector_item_field() -> FieldRef {
@@ -211,185 +141,24 @@ fn schema(fields: Vec<Field>) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-macro_rules! cached_schema {
-    ($(#[$m:meta])* $name:ident, $body:expr) => {
-        $(#[$m])*
-        #[must_use]
-        pub fn $name() -> SchemaRef {
-            static S: LazyLock<SchemaRef> = LazyLock::new(|| $body);
-            S.clone()
-        }
-    };
-}
-
-cached_schema!(
-    /// `nodes` (§5.1).
-    nodes_schema,
-    schema(vec![
-        f("node_id", DataType::UInt32, false),
-        f("uri", DataType::Utf8, false),
-        f("kind", DataType::Utf8, false),
-        f("scope", DataType::Utf8, false),
-        f("attrs", attrs_type(), true),
-        f("created_tx", DataType::UInt64, false),
-    ])
-);
-
-cached_schema!(
-    /// `uri_aliases` (§5.2).
-    uri_aliases_schema,
-    schema(vec![
-        f("uri", DataType::Utf8, false),
-        f("node_id", DataType::UInt32, false),
-        f("created_tx", DataType::UInt64, false),
-    ])
-);
-
-cached_schema!(
-    /// `node_state` (§5.3).
-    node_state_schema,
-    schema(vec![
-        f("node_id", DataType::UInt32, false),
-        f("tx", DataType::UInt64, false),
-        f("redirect_to", DataType::UInt32, true),
-        f("batch_id", DataType::Utf8, false),
-    ])
-);
-
-cached_schema!(
-    /// `versions` (§5.4).
-    versions_schema,
-    schema(vec![
-        f("version_id", DataType::UInt64, false),
-        f("node_id", DataType::UInt32, false),
-        f("variant", DataType::Utf8, false),
-        f("title", DataType::Utf8, true),
-        f("text_len", DataType::UInt32, false),
-        f("text_sha256", DataType::FixedSizeBinary(32), false),
-        f("attrs", attrs_type(), true),
-        f("evidence", DataType::List(span_item_field()), true),
-        f("source", source_type(), false),
-        f("void", DataType::Boolean, false),
-        f("created_tx", DataType::UInt64, false),
-        f(CREATED_BY_COLUMN, DataType::Utf8, true),
-    ])
-);
-
-cached_schema!(
-    /// `text_blocks` (§5.5).
-    text_blocks_schema,
-    schema(vec![
-        f("version_id", DataType::UInt64, false),
-        f("block_no", DataType::UInt32, false),
-        f("byte_offset", DataType::UInt32, false),
-        f(TEXT_COLUMN, DataType::Utf8, false),
-    ])
-);
-
-/// Columns of `version_state` (§5.6) and `edge_state` (§5.10). `asserted_at`
-/// is `null` when unknown; `end_asserted_at` (edges only) is `null` when
-/// there is none; `state_note` (schema version 2) is the last column.
-fn item_state_schema(id: &str, end_asserted_at: bool) -> SchemaRef {
-    let mut fields = item_state_fields(id, end_asserted_at);
-    fields.push(f(STATE_NOTE_COLUMN, DataType::Utf8, true));
-    schema(fields)
-}
-
-/// The schema version 1 columns of `version_state` and `edge_state`.
-fn item_state_fields(id: &str, end_asserted_at: bool) -> Vec<Field> {
-    let mut fields = vec![
-        f(id, DataType::UInt64, false),
-        f("tx", DataType::UInt64, false),
-        f("valid_from", DataType::Date32, false),
-        f("valid_to", DataType::Date32, false),
-        f("asserted_at", DataType::Date32, true),
-    ];
-    if end_asserted_at {
-        fields.push(f("end_asserted_at", DataType::Date32, true));
-    }
-    fields.extend([
-        f("lifecycle", DataType::UInt8, false),
-        f("tier", DataType::Utf8, false),
-        f("flags", DataType::UInt32, false),
-        f("acl_set_id", DataType::UInt32, false),
-        f("correction", DataType::Utf8, true),
-        f("batch_id", DataType::Utf8, false),
-    ]);
-    fields
-}
-
-cached_schema!(
-    /// `version_state` as written by schema version 1 (no `state_note`).
-    version_state_schema_v1,
-    schema(item_state_fields("version_id", false))
-);
-
-cached_schema!(
-    /// `edge_state` as written by schema version 1 (no `state_note`).
-    edge_state_schema_v1,
-    schema(item_state_fields("edge_id", true))
-);
-
-/// `schema` without its trailing `created_by` column.
-fn without_created_by(schema: &SchemaRef) -> SchemaRef {
-    let fields: Vec<Field> = schema
-        .fields()
-        .iter()
-        .filter(|f| f.name() != CREATED_BY_COLUMN)
-        .map(|f| f.as_ref().clone())
-        .collect();
-    Arc::new(Schema::new(fields))
-}
-
-cached_schema!(
-    /// `versions` as written by schema versions 1 and 2 (no `created_by`).
-    versions_schema_v2,
-    without_created_by(&versions_schema())
-);
-
-cached_schema!(
-    /// `edges` as written by schema versions 1 and 2 (no `created_by`).
-    edges_schema_v2,
-    without_created_by(&edges_schema())
-);
-
-cached_schema!(
-    /// `mentions` as written by schema versions 1 and 2 (no `created_by`).
-    mentions_schema_v2,
-    without_created_by(&mentions_schema())
-);
-
 /// The schema of `table` in files of schema `version`, when it differs from
 /// [`table_schema`]: versions 1 and 2 lack `created_by`, and version 1 also
 /// lacks `state_note`.
 #[must_use]
 pub fn legacy_schema(table: &TableKind, version: &str) -> Option<SchemaRef> {
-    if version == SCHEMA_VERSION_V3 {
-        return None;
-    }
-    match table {
-        TableKind::Versions => Some(versions_schema_v2()),
-        TableKind::Edges => Some(edges_schema_v2()),
-        TableKind::Mentions => Some(mentions_schema_v2()),
-        TableKind::VersionState if version == SCHEMA_VERSION_V1 => Some(version_state_schema_v1()),
-        TableKind::EdgeState if version == SCHEMA_VERSION_V1 => Some(edge_state_schema_v1()),
-        _ => None,
-    }
-}
-
-/// Every older schema of `table` that a reader accepts, besides the
-/// current one.
-#[must_use]
-pub fn legacy_schemas(table: &TableKind) -> Vec<SchemaRef> {
-    let mut out: Vec<SchemaRef> = Vec::new();
-    for v in [SCHEMA_VERSION_V1, SCHEMA_VERSION_V2] {
-        if let Some(s) = legacy_schema(table, v) {
-            if !out.iter().any(|o| o == &s) {
-                out.push(s);
-            }
-        }
-    }
-    out
+    let later: &[&str] = match version {
+        SCHEMA_VERSION_V1 => &[STATE_NOTE_COLUMN, CREATED_BY_COLUMN],
+        SCHEMA_VERSION_V2 => &[CREATED_BY_COLUMN],
+        _ => return None,
+    };
+    let current = table_schema(table, None).ok()?;
+    let fields: Fields = current
+        .fields()
+        .iter()
+        .filter(|f| !later.contains(&f.name().as_str()))
+        .cloned()
+        .collect();
+    (fields.len() < current.fields().len()).then(|| Arc::new(Schema::new(fields)))
 }
 
 /// Checks that `schema` is the schema of `table` in a file of schema
@@ -407,23 +176,6 @@ pub fn check_versioned_schema(table: &TableKind, version: &str, schema: &Schema)
     }
     check_schema(table, schema)
 }
-
-cached_schema!(
-    /// `version_state` (§5.6).
-    version_state_schema,
-    item_state_schema("version_id", false)
-);
-
-cached_schema!(
-    /// `passages` (§5.7).
-    passages_schema,
-    schema(vec![
-        f("version_id", DataType::UInt64, false),
-        f("seq", DataType::UInt32, false),
-        f("byte_start", DataType::UInt32, false),
-        f("byte_len", DataType::UInt32, false),
-    ])
-);
 
 /// `vectors.<space>` (§5.8) for vectors of `dim` dimensions.
 ///
@@ -446,124 +198,6 @@ pub fn vectors_schema(dim: usize) -> Result<SchemaRef> {
     ]))
 }
 
-cached_schema!(
-    /// `edges` (§5.9).
-    edges_schema,
-    schema(vec![
-        f("edge_id", DataType::UInt64, false),
-        f("kind", DataType::Utf8, false),
-        f("src_node", DataType::UInt32, false),
-        f("dst_node", DataType::UInt32, true),
-        f("dst_mention", DataType::UInt64, true),
-        f("severity", DataType::UInt8, false),
-        f("evidence", span_type(), true),
-        f("target_span", span_type(), true),
-        f("attrs", attrs_type(), true),
-        f("source", source_type(), false),
-        f("created_tx", DataType::UInt64, false),
-        f(CREATED_BY_COLUMN, DataType::Utf8, true),
-    ])
-);
-
-cached_schema!(
-    /// `edge_state` (§5.10).
-    edge_state_schema,
-    item_state_schema("edge_id", true)
-);
-
-cached_schema!(
-    /// `mentions` (§5.11).
-    mentions_schema,
-    schema(vec![
-        f("mention_id", DataType::UInt64, false),
-        f("span", span_type(), false),
-        f("surface", DataType::Utf8, false),
-        f("expected_kind", DataType::Utf8, true),
-        f("source", source_type(), false),
-        f("created_tx", DataType::UInt64, false),
-        f(CREATED_BY_COLUMN, DataType::Utf8, true),
-    ])
-);
-
-cached_schema!(
-    /// `mention_state` (§5.12).
-    mention_state_schema,
-    schema(vec![
-        f("mention_id", DataType::UInt64, false),
-        f("tx", DataType::UInt64, false),
-        f("node_id", DataType::UInt32, true),
-        f("lifecycle", DataType::UInt8, false),
-        f("confidence", DataType::UInt16, false),
-        f("batch_id", DataType::Utf8, false),
-    ])
-);
-
-cached_schema!(
-    /// `reviews` (§5.13).
-    reviews_schema,
-    schema(vec![
-        f("review_id", DataType::UInt64, false),
-        f("target_type", DataType::Utf8, false),
-        f("target_id", DataType::UInt64, false),
-        f("principal", DataType::Utf8, false),
-        f("principal_class", DataType::Utf8, false),
-        f("verdict", DataType::Utf8, false),
-        f("tier", DataType::Utf8, true),
-        f("note", DataType::Utf8, true),
-        f("tx", DataType::UInt64, false),
-    ])
-);
-
-cached_schema!(
-    /// `acl_sets` (§5.14).
-    acl_sets_schema,
-    schema(vec![
-        f("acl_set_id", DataType::UInt32, false),
-        f("allow", DataType::List(utf8_item_field()), false),
-        f("deny", DataType::List(utf8_item_field()), false),
-        f("created_tx", DataType::UInt64, false),
-    ])
-);
-
-cached_schema!(
-    /// `erasures` (§5.15).
-    erasures_schema,
-    schema(vec![
-        f("target_type", DataType::Utf8, false),
-        f("target_id", DataType::UInt64, false),
-        f("tx", DataType::UInt64, false),
-        f("reason", DataType::Utf8, false),
-        f("principal", DataType::Utf8, false),
-    ])
-);
-
-cached_schema!(
-    /// `withdrawals` (§5.16).
-    withdrawals_schema,
-    schema(vec![
-        f("batch_id", DataType::Utf8, false),
-        f("tx", DataType::UInt64, false),
-        f("principal", DataType::Utf8, false),
-        f("reason", DataType::Utf8, false),
-        f("purge", DataType::Boolean, false),
-    ])
-);
-
-cached_schema!(
-    /// The change log `changes/<tx>.parquet` (spec 03 §9).
-    changes_schema,
-    schema(vec![
-        f("tx", DataType::UInt64, false),
-        f("seq", DataType::UInt32, false),
-        f("op", DataType::Utf8, false),
-        f("entity", DataType::Utf8, false),
-        f("id", DataType::UInt64, false),
-        f("uri", DataType::Utf8, true),
-        f("batch_id", DataType::Utf8, false),
-        f("cause", DataType::Utf8, false),
-    ])
-);
-
 /// Name of the dictionary-encoded text column of `wal`.
 pub const WAL_RECORD_TYPE_COLUMN: &str = "record_type";
 
@@ -573,22 +207,25 @@ pub fn wal_dictionary_type() -> DataType {
     DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8))
 }
 
-cached_schema!(
-    /// A write-ahead log entry `wal/<wal_id>.parquet` (spec 02 §5.18,
-    /// schema version 2).
-    wal_schema,
-    schema(vec![
-        f("wal_seq", DataType::UInt32, false),
-        f("tx", DataType::UInt64, false),
-        f("batch_id", DataType::Utf8, false),
-        f(WAL_RECORD_TYPE_COLUMN, wal_dictionary_type(), false),
-        f("entity_id", DataType::UInt64, false),
-        f("payload_jcs", DataType::Utf8, false),
-        f(TEXT_COLUMN, DataType::Utf8, true),
-        f("vector_space", wal_dictionary_type(), true),
-        f(VECTOR_COLUMN, DataType::List(vector_item_field()), true),
-    ])
-);
+/// A write-ahead log entry `wal/<wal_id>.parquet` (spec 02 §5.18, schema
+/// version 2).
+#[must_use]
+pub fn wal_schema() -> SchemaRef {
+    static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+        schema(vec![
+            f("wal_seq", DataType::UInt32, false),
+            f("tx", DataType::UInt64, false),
+            f("batch_id", DataType::Utf8, false),
+            f(WAL_RECORD_TYPE_COLUMN, wal_dictionary_type(), false),
+            f("entity_id", DataType::UInt64, false),
+            f("payload_jcs", DataType::Utf8, false),
+            f(TEXT_COLUMN, DataType::Utf8, true),
+            f("vector_space", wal_dictionary_type(), true),
+            f(VECTOR_COLUMN, DataType::List(vector_item_field()), true),
+        ])
+    });
+    SCHEMA.clone()
+}
 
 /// The canonical schema of `table`. `vector_dim` is required for
 /// [`TableKind::Vectors`] and ignored otherwise.
@@ -602,27 +239,27 @@ cached_schema!(
 /// `vector_dim` is missing or invalid.
 pub fn table_schema(table: &TableKind, vector_dim: Option<usize>) -> Result<SchemaRef> {
     Ok(match table {
-        TableKind::Nodes => nodes_schema(),
-        TableKind::UriAliases => uri_aliases_schema(),
-        TableKind::NodeState => node_state_schema(),
-        TableKind::Versions => versions_schema(),
-        TableKind::TextBlocks => text_blocks_schema(),
-        TableKind::VersionState => version_state_schema(),
-        TableKind::Passages => passages_schema(),
+        TableKind::Nodes => NodeRow::schema(),
+        TableKind::UriAliases => UriAliasRow::schema(),
+        TableKind::NodeState => NodeStateRow::schema(),
+        TableKind::Versions => VersionRow::schema(),
+        TableKind::TextBlocks => TextBlockRow::schema(),
+        TableKind::VersionState => VersionStateRow::schema(),
+        TableKind::Passages => PassageRow::schema(),
         TableKind::Vectors(_) => {
             vectors_schema(vector_dim.ok_or_else(|| {
                 CanonicalError::invalid("a vector table schema needs a dimension")
             })?)?
         }
-        TableKind::Edges => edges_schema(),
-        TableKind::EdgeState => edge_state_schema(),
-        TableKind::Mentions => mentions_schema(),
-        TableKind::MentionState => mention_state_schema(),
-        TableKind::Reviews => reviews_schema(),
-        TableKind::AclSets => acl_sets_schema(),
-        TableKind::Erasures => erasures_schema(),
-        TableKind::Withdrawals => withdrawals_schema(),
-        TableKind::Changes => changes_schema(),
+        TableKind::Edges => EdgeRow::schema(),
+        TableKind::EdgeState => EdgeStateRow::schema(),
+        TableKind::Mentions => MentionRow::schema(),
+        TableKind::MentionState => MentionStateRow::schema(),
+        TableKind::Reviews => ReviewRow::schema(),
+        TableKind::AclSets => AclSetRow::schema(),
+        TableKind::Erasures => ErasureRow::schema(),
+        TableKind::Withdrawals => WithdrawalRow::schema(),
+        TableKind::Changes => ChangeRow::schema(),
         TableKind::Wal => wal_schema(),
     })
 }
@@ -704,7 +341,7 @@ mod tests {
         assert_eq!(vector_dim_of(&s), Some(768));
         check_schema(&v, &s).unwrap();
         assert!(vectors_schema(0).is_err());
-        assert!(check_schema(&TableKind::Nodes, &edges_schema()).is_err());
+        assert!(check_schema(&TableKind::Nodes, &EdgeRow::schema()).is_err());
     }
 
     #[test]
@@ -733,7 +370,7 @@ mod tests {
             ]
         );
         assert!(!vector_item_field().is_nullable());
-        assert!(check_schema(&TableKind::Wal, &changes_schema()).is_err());
+        assert!(check_schema(&TableKind::Wal, &ChangeRow::schema()).is_err());
     }
 
     #[test]
@@ -741,13 +378,13 @@ mod tests {
         for (t, v2, v1) in [
             (
                 TableKind::VersionState,
-                version_state_schema(),
-                version_state_schema_v1(),
+                VersionStateRow::schema(),
+                legacy_schema(&TableKind::VersionState, "1").unwrap(),
             ),
             (
                 TableKind::EdgeState,
-                edge_state_schema(),
-                edge_state_schema_v1(),
+                EdgeStateRow::schema(),
+                legacy_schema(&TableKind::EdgeState, "1").unwrap(),
             ),
         ] {
             assert_eq!(v2.fields().len(), v1.fields().len() + 1);
@@ -767,7 +404,7 @@ mod tests {
                 Err(CanonicalError::Corrupt(_))
             ));
         }
-        check_versioned_schema(&TableKind::Nodes, "1", &nodes_schema()).unwrap();
+        check_versioned_schema(&TableKind::Nodes, "1", &NodeRow::schema()).unwrap();
         assert_eq!(SCHEMA_VERSION, "3");
     }
 
@@ -811,9 +448,21 @@ mod tests {
     #[test]
     fn created_by_is_last_and_v3_only() {
         for (t, v3, v2) in [
-            (TableKind::Versions, versions_schema(), versions_schema_v2()),
-            (TableKind::Edges, edges_schema(), edges_schema_v2()),
-            (TableKind::Mentions, mentions_schema(), mentions_schema_v2()),
+            (
+                TableKind::Versions,
+                VersionRow::schema(),
+                legacy_schema(&TableKind::Versions, "2").unwrap(),
+            ),
+            (
+                TableKind::Edges,
+                EdgeRow::schema(),
+                legacy_schema(&TableKind::Edges, "2").unwrap(),
+            ),
+            (
+                TableKind::Mentions,
+                MentionRow::schema(),
+                legacy_schema(&TableKind::Mentions, "2").unwrap(),
+            ),
         ] {
             assert_eq!(v3.fields().len(), v2.fields().len() + 1);
             let last = v3.fields().last().unwrap();
@@ -828,19 +477,16 @@ mod tests {
             check_versioned_schema(&t, "1", &v2).unwrap();
             assert!(check_versioned_schema(&t, "2", &v3).is_err());
             assert!(check_versioned_schema(&t, "3", &v2).is_err());
-            assert_eq!(legacy_schemas(&t), vec![v2]);
+            assert_eq!(legacy_schema(&t, "1"), Some(v2));
         }
-        assert!(legacy_schemas(&TableKind::Nodes).is_empty());
-        assert_eq!(
-            legacy_schemas(&TableKind::VersionState),
-            vec![version_state_schema_v1()]
-        );
+        assert_eq!(legacy_schema(&TableKind::Nodes, "1"), None);
+        assert_eq!(legacy_schema(&TableKind::VersionState, "2"), None);
     }
 
     #[test]
     fn edge_state_mirrors_version_state() {
-        let v = version_state_schema();
-        let e = edge_state_schema();
+        let v = VersionStateRow::schema();
+        let e = EdgeStateRow::schema();
         assert_eq!(e.field(0).name(), "edge_id");
         assert_eq!(e.fields().len(), v.fields().len() + 1);
         let end = e.index_of("end_asserted_at").unwrap();
@@ -855,11 +501,11 @@ mod tests {
 
     #[test]
     fn tritemporal_columns() {
-        let v = versions_schema();
+        let v = VersionRow::schema();
         let void = v.field_with_name("void").unwrap();
         assert_eq!(void.data_type(), &DataType::Boolean);
         assert!(!void.is_nullable());
-        for s in [version_state_schema(), edge_state_schema()] {
+        for s in [VersionStateRow::schema(), EdgeStateRow::schema()] {
             let a = s.field_with_name("asserted_at").unwrap();
             assert_eq!(a.data_type(), &DataType::Date32);
             assert!(a.is_nullable());
