@@ -3,7 +3,9 @@
 //! best-effort write step, first dropping every effect not yet synced. The
 //! reopened store must expose either the last acknowledged commit or that
 //! commit plus the single in-flight one, with every file the manifest names
-//! durable and every view and change log readable.
+//! durable and every view and change log readable. A rollback syncs its
+//! change log beside its WAL files, so how many steps a run takes varies by
+//! the directory syncs they share.
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,9 +25,10 @@ use normadb_pack::DomainPack;
 use normadb_store::{
     DatabaseStore, LocalWriteProbe, LocalWriteStep, ObjectStoreClient, ViewDocument,
 };
-use normadb_types::{NormaError, Tx};
+use normadb_types::{CommitKind, NormaError, Tx};
 use normadb_write::build::segment::load_wal_data;
-use normadb_write::commit::{create_database, Committer, GroupOp};
+use normadb_write::build::DatabaseSnapshot;
+use normadb_write::commit::{create_database, read_change_rows, Committer, GroupOp};
 use serde_json::json;
 
 const CHILD_DIR_ENV: &str = "NORMADB_WAL_POWER_LOSS_DIR";
@@ -35,7 +38,7 @@ const CUT_EXIT_CODE: i32 = 86;
 const ACK_MARKER: &str = "wal-power-loss-ack=";
 const BASELINE_MARKER: &str = "wal-power-loss-baseline=";
 const STEPS_MARKER: &str = "wal-power-loss-steps=";
-const COMMITS: u64 = 3;
+const COMMITS: u64 = 4;
 
 #[derive(Debug, Default)]
 struct Unsynced {
@@ -184,8 +187,14 @@ async fn run_workload(dir: &Path, cut_after: Option<u64>) {
         .await
         .unwrap();
     report(&format!("{ACK_MARKER}2"));
-    committer.commit_wal_batch(op(&section(2))).await.unwrap();
+    let undone = section(2);
+    committer.commit_wal_batch(op(&undone)).await.unwrap();
     report(&format!("{ACK_MARKER}3"));
+    committer
+        .commit_rollback(&[undone.id()], false, "undo", &alice())
+        .await
+        .unwrap();
+    report(&format!("{ACK_MARKER}4"));
     report(&format!("{STEPS_MARKER}{}", probe.steps()));
 }
 
@@ -274,6 +283,7 @@ async fn verify_visible_log(dir: &Path, cut: u64, baseline: u64, acked: &[u64]) 
             view,
             "cut {cut}"
         );
+        assert_changes(&store, tx, cut).await;
     }
     if let Some(last) = acked.last() {
         assert!(
@@ -285,6 +295,27 @@ async fn verify_visible_log(dir: &Path, cut: u64, baseline: u64, acked: &[u64]) 
         assert_eq!(acked.len() as u64, COMMITS);
     } else {
         assert!(acked.len() as u64 <= COMMITS);
+    }
+    let committer = Committer::start(Arc::new(store), "writer-2").await.unwrap();
+    let epoch = committer.store().find_head_tx(None).await.unwrap().unwrap();
+    assert_changes(committer.store(), epoch, cut).await;
+}
+
+async fn assert_changes(store: &DatabaseStore, tx: Tx, cut: u64) {
+    let (m, _) = store.read_manifest(tx).await.unwrap();
+    let rows = read_change_rows(store, tx, &DatabaseSnapshot::empty(None))
+        .await
+        .unwrap();
+    let rows = rows.unwrap_or_default();
+    assert_eq!(
+        rows.is_empty(),
+        m.batches.is_empty(),
+        "cut {cut}: {:?} commit {tx} has changes {rows:?}",
+        m.kind
+    );
+    if m.kind == CommitKind::Rollback {
+        assert!(rows.iter().all(|r| r.cause == "rollback"), "cut {cut}");
+        assert!(rows.iter().any(|r| r.op == "withdraw"), "cut {cut}");
     }
 }
 
@@ -309,9 +340,8 @@ fn acknowledged_wal_commits_survive_power_loss_after_every_write_step() {
     for cut in 1..=steps {
         let dir = tempfile::tempdir().unwrap();
         let run = run_child(dir.path(), Some(cut));
-        assert_eq!(
-            run.code,
-            Some(CUT_EXIT_CODE),
+        assert!(
+            run.code == Some(CUT_EXIT_CODE) || run.steps.is_some_and(|s| s < cut),
             "cut {cut}: the child did not stop at the cut"
         );
         runtime.block_on(verify_visible_log(

@@ -121,9 +121,7 @@ async fn the_head_snapshot_follows_every_kind_of_commit() {
         .await
         .unwrap();
     check("rollback").await;
-    db.c.commit_erase(&[(TargetType::Version, v1)], "test", false, &alice())
-        .await
-        .unwrap();
+    db.ok(&B::new().erase("version", v1, false)).await;
     check("erase").await;
 
     let head = db.head().await;

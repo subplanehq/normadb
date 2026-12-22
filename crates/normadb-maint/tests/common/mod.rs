@@ -506,14 +506,8 @@ pub async fn rich_dataset(db: &Db) -> Vec<String> {
         json!({"flags_clear": ["transitional"]}),
     ))
     .await;
-    db.c.commit_erase(
-        &[(normadb_types::TargetType::Version, vid(&o1, "v1").get())],
-        "court order",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", vid(&o1, "v1").get(), false))
+        .await;
     (0..7).map(|i| format!("/s/{i}")).collect()
 }
 

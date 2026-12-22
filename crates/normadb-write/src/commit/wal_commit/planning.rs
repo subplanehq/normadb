@@ -15,6 +15,7 @@ use normadb_types::{
 use serde_json::{json, Value};
 
 use crate::commit::attrs::AttrIndex;
+use crate::commit::changelog::ChangeEntry;
 use crate::commit::committer::{check_pinned_head, estimate_ids};
 use crate::commit::conflict::touch_set_of;
 use crate::commit::context::{load_older_texts, marks_above, max_next, Adjacency};
@@ -114,6 +115,7 @@ pub(crate) struct FreshOp {
     pub(crate) added_counts: BTreeMap<String, u64>,
     pub(crate) state_change_count: u64,
     pub(crate) extra_summary: BTreeMap<String, Value>,
+    pub(crate) extra_changes: Vec<ChangeEntry>,
     pub(crate) run_triggers: bool,
 }
 

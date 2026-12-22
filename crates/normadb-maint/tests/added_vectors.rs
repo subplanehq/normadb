@@ -16,7 +16,7 @@ use normadb_maint::{
     compact_all, execute_compaction, run_erasure_pipeline, select_compaction_plan, verify,
     CompactionPlan, CompactionReason, VerifyCheck,
 };
-use normadb_types::{ErrorCode, TargetType, TimestampUs, VersionId};
+use normadb_types::{ErrorCode, TimestampUs, VersionId};
 use normadb_write::build::segment::{load_segment_data, LoadScope};
 use normadb_write::build::{DatabaseSnapshot, SnapshotView};
 use serde_json::json;
@@ -107,14 +107,7 @@ async fn erased_with_added_vector(db: &Db) -> VersionId {
         .await;
     let a = vid(&o, "a");
     db.ok(&added(a.get(), 0)).await;
-    db.c.commit_erase(
-        &[(TargetType::Version, a.get())],
-        "court order",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", a.get(), false)).await;
     a
 }
 
@@ -311,14 +304,7 @@ async fn a_rehome_after_erasure_does_not_resurrect_the_vector() {
     db.ok(&added_many(&[(a.get(), 0), (b.get(), 2)])).await;
     let head = db.head().await;
     let (home, carrier) = (head.segments[0].id, head.segments[1].id);
-    db.c.commit_erase(
-        &[(TargetType::Version, a.get())],
-        "court order",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", a.get(), false)).await;
 
     let head = db.head().await;
     let plan = CompactionPlan {
@@ -358,14 +344,7 @@ async fn the_policy_erases_then_rehomes_a_carrier() {
         .await;
     let (a, b) = (vid(&o, "a"), vid(&o, "b"));
     db.ok(&added_many(&[(a.get(), 0), (b.get(), 2)])).await;
-    db.c.commit_erase(
-        &[(TargetType::Version, a.get())],
-        "court order",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", a.get(), false)).await;
     let reasons = policy_rounds(&db, 6).await;
     assert_eq!(
         reasons.first(),
@@ -609,9 +588,7 @@ async fn added_vectors_honor_acl_and_erasure_before_compaction() {
         sealed_before
     );
 
-    db.c.commit_erase(&[(TargetType::Version, a)], "court order", false, &alice())
-        .await
-        .unwrap();
+    db.ok(&B::new().erase("version", a, false)).await;
     let erased = items_in(&db, &sealed, "default", 0, 1024).await.unwrap();
     assert!(
         !erased.to_string().contains(&format!("\"version_id\":{a}")),

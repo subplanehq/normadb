@@ -9,9 +9,28 @@ use normadb_canonical::{
 };
 use normadb_store::records::to_record_bytes;
 use normadb_store::{is_missing_object, layout, DatabaseStore, Manifest, ViewDocument};
-use normadb_types::{DbId, NormaError, Result, SegmentId, Sha256, Tx};
+use normadb_types::{BatchId, CommitKind, DbId, NormaError, Result, SegmentId, Sha256, Tx};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Whether a commit of this kind commits batches, and so has a change log.
+#[must_use]
+pub(crate) const fn has_changes(kind: CommitKind) -> bool {
+    matches!(
+        kind,
+        CommitKind::Ingest | CommitKind::State | CommitKind::Erase | CommitKind::Rollback
+    )
+}
+
+/// The `cause` of every change of a commit of this kind that no trigger
+/// made.
+#[must_use]
+pub(crate) const fn cause_of(kind: CommitKind) -> &'static str {
+    match kind {
+        CommitKind::Rollback => "rollback",
+        _ => "request",
+    }
+}
 
 /// One change before `seq` is assigned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,16 +196,17 @@ impl ChangeLog {
         }
     }
 
-    /// Records the rows of a write-ahead log entry (spec 03 §9.1). Content
-    /// rows carry no `batch_id`, so each is attributed to the batch of the
-    /// state row that created its item in the entry; a node to the batch of
-    /// its first version or edge created there; a review to the batch of
-    /// its target's state row there; anything else to the least `batch_id`
-    /// of the entry. Every cause is `request`. A pure function of the
-    /// entry's rows (and the node URIs of `post`), so a missing change log
-    /// is recovered byte for byte.
-    pub(crate) fn record_wal(&mut self, d: &SegmentData, post: &dyn SnapshotView) {
-        let cause = "request";
+    /// Records the rows `d` of the write-ahead log entry of commit `m`
+    /// (spec 03 §9.1). Content rows carry no `batch_id`, so each is
+    /// attributed to the batch of the state row that created its item in the
+    /// entry; a node to the batch of its first version or edge created
+    /// there; a review to the batch of its target's state row there;
+    /// anything else to the least batch of the commit. A pure function of
+    /// the manifest and the entry's rows (and the node URIs of `post`), so a
+    /// missing change log is recovered byte for byte, unless it holds the
+    /// `withdraw` rows of a rollback: no row of the entry names those items.
+    pub(crate) fn record_wal(&mut self, m: &Manifest, d: &SegmentData, post: &dyn SnapshotView) {
+        let cause = cause_of(m.kind);
         let mut versions: BTreeMap<u64, &str> = BTreeMap::new();
         let mut edges: BTreeMap<u64, &str> = BTreeMap::new();
         let mut mentions: BTreeMap<u64, &str> = BTreeMap::new();
@@ -199,16 +219,7 @@ impl ChangeLog {
         for s in &d.mention_state {
             mentions.entry(s.mention_id.get()).or_insert(&s.batch_id);
         }
-        let fallback: &str = d
-            .version_state
-            .iter()
-            .map(|s| s.batch_id.as_str())
-            .chain(d.edge_state.iter().map(|s| s.batch_id.as_str()))
-            .chain(d.mention_state.iter().map(|s| s.batch_id.as_str()))
-            .chain(d.node_state.iter().map(|s| s.batch_id.as_str()))
-            .chain(d.withdrawals.iter().map(|w| w.batch_id.as_str()))
-            .min()
-            .unwrap_or("");
+        let fallback = m.batches.iter().map(BatchId::as_str).min().unwrap_or("");
         let mut nodes: BTreeMap<u32, &str> = BTreeMap::new();
         for v in &d.versions {
             if let Some(b) = versions.get(&v.version_id.get()) {
@@ -330,22 +341,22 @@ fn entity_name(t: &str) -> Option<&'static str> {
     }
 }
 
-/// The change rows of the write-ahead log commit `tx` whose entry holds
-/// `wal_data`, at a state `snap` that knows every node the rows reference
-/// (spec 03 §9.1). The committer writes exactly these rows to
+/// The change rows of the write-ahead log commit `manifest` whose entry
+/// holds `wal_data`, at a state `snap` that knows every node the rows
+/// reference (spec 03 §9.1). The committer writes exactly these rows to
 /// `changes/<tx>.parquet`; a reader that finds the file missing after a
 /// crash between the manifest create and the change-log write derives the
-/// same rows from `wal/<id>.parquet`.
+/// same rows from `wal/<id>.parquet`. The log of a rollback that withdraws
+/// items holds more, and is durable before its manifest is created.
 #[must_use]
 pub fn derive_changes_from_wal(
-    tx: Tx,
+    manifest: &Manifest,
     wal_data: &SegmentData,
     snap: &dyn SnapshotView,
-    changelog_uris: bool,
 ) -> Vec<ChangeRow> {
     let mut log = ChangeLog::default();
-    log.record_wal(wal_data, snap);
-    log.rows(tx, changelog_uris)
+    log.record_wal(manifest, wal_data, snap);
+    log.rows(manifest.tx, manifest.settings.changelog_uris)
 }
 
 /// Derives the change rows of commit `tx` from its stored WAL entry, as
@@ -381,13 +392,15 @@ pub async fn stored_wal_changes(
         }
         Err(e) => return Err(e),
     };
-    let rows = derive_changes_from_wal(tx, &data, snap, manifest.settings.changelog_uris);
+    let rows = derive_changes_from_wal(&manifest, &data, snap);
     Ok(Some((manifest, wal_id, rows)))
 }
 
 /// The change rows of commit `tx`: `changes/<tx>.parquet`, or the rows
 /// derived from the commit's WAL entry when that file is missing or does
-/// not parse (see [`stored_wal_changes`]). `Ok(None)` when neither exists.
+/// not parse (see [`stored_wal_changes`]). `Ok(None)` when neither exists,
+/// and for a commit that changes nothing: a file there was written for a
+/// commit that was never published, before this one took its `tx`.
 ///
 /// # Errors
 ///
@@ -398,7 +411,18 @@ pub async fn read_change_rows(
     tx: Tx,
     snap: &dyn SnapshotView,
 ) -> Result<Option<Vec<ChangeRow>>> {
-    let Some(bytes) = store.client().get_opt(&layout::change_path(tx)).await? else {
+    let path = layout::change_path(tx);
+    let (header, bytes) = futures::join!(
+        store.read_manifest_header(tx),
+        store.client().get_opt(&path)
+    );
+    match header {
+        Ok((m, _)) if has_changes(m.kind) => {}
+        Ok(_) => return Ok(None),
+        Err(e) if is_missing_object(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let Some(bytes) = bytes? else {
         return Ok(stored_wal_changes(store, tx, snap)
             .await?
             .map(|(_, _, rows)| rows));
@@ -432,8 +456,7 @@ pub fn encode_change_rows(db_id: DbId, rows: &[ChangeRow]) -> Result<Bytes> {
 
 /// Encodes the change log of commit `tx` as the bytes of
 /// `changes/<tx>.parquet`, with node URIs only when `uris`
-/// (`changelog_uris`). The encoding is deterministic, so the bytes can be
-/// written more than once (see [`put_change_log`]).
+/// (`changelog_uris`).
 pub(crate) fn encode_change_log(db_id: DbId, tx: Tx, log: &ChangeLog, uris: bool) -> Result<Bytes> {
     let rows = log.rows(tx, uris);
     let batch = rows_to_batch(&rows)?;
@@ -445,11 +468,11 @@ pub(crate) fn encode_change_log(db_id: DbId, tx: Tx, log: &ChangeLog, uris: bool
     Ok(bytes)
 }
 
-/// Writes already encoded change-log `bytes` to `changes/<tx>.parquet`.
-/// Written before the manifest create; a file left by a writer that lost
-/// the race for `tx` is garbage and is replaced. `Bytes` clones are
-/// reference-counted, so re-asserting the file after the create does not
-/// re-encode it.
+/// Writes already encoded change-log `bytes` to `changes/<tx>.parquet`,
+/// durably and before the manifest create. It replaces what a commit that
+/// was never published left there. No other writer replaces it in turn:
+/// one that still tries for this `tx` was fenced out by the epoch commit
+/// that took it, which has no change log.
 pub(crate) async fn put_change_log(store: &DatabaseStore, tx: Tx, bytes: Bytes) -> Result<()> {
     store
         .client()

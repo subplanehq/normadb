@@ -13,8 +13,7 @@ use common::*;
 use normadb_pack::DomainPack;
 use normadb_sidecar::{PatchOverride, PatchSidecar};
 use normadb_types::{
-    Assertion, Day, EdgeId, ErrorCode, ShadowRecord, TargetType, VersionId, DAY_MAX,
-    FLAG_REVERIFY_NEEDED,
+    Assertion, Day, EdgeId, ErrorCode, ShadowRecord, VersionId, DAY_MAX, FLAG_REVERIFY_NEEDED,
 };
 use normadb_write::build::SegmentData;
 use normadb_write::commit::{rebuild_segment_patch, rows_sidecar, CommitOutcome};
@@ -368,9 +367,7 @@ async fn k9_an_erased_member_still_blocks_its_interval_but_a_retracted_one_does_
         .ok(&amendment("v2", "2010-01-01", Some("2009-06-01")))
         .await;
     let v2 = vid(&o2, "v2");
-    db.c.commit_erase(&[(TargetType::Version, v2.get())], "gdpr", false, &alice())
-        .await
-        .unwrap();
+    db.ok(&B::new().erase("version", v2.get(), false)).await;
     assert_rule(
         db.commit(&amendment("v3", "2010-01-01", Some("2009-06-01")))
             .await,
@@ -746,9 +743,7 @@ async fn rollback_restores_the_predecessor_but_erasure_does_not() {
     let db = db_erasure_case().await;
     let (db, v1, v2) = db;
     let before = patch_tx(&db, v1).await;
-    db.c.commit_erase(&[(TargetType::Version, v2.get())], "gdpr", false, &alice())
-        .await
-        .unwrap();
+    db.ok(&B::new().erase("version", v2.get(), false)).await;
     assert_eq!(patch_tx(&db, v1).await, before, "sibling patch untouched");
     let ov = patch_override(&db, v1).await.unwrap();
     assert_eq!(ov.shadows, vec![rec("2010-01-01", None, "2009-06-01")]);

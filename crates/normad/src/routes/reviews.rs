@@ -1,13 +1,14 @@
 //! `POST /v1/db/{db}/reviews` and `POST /v1/db/{db}/erase` (spec 08 §6.3,
 //! §6.4), committed through the write-ahead log.
 //!
-//! A plain request (no idempotency key, no precondition, no `reject` to
-//! apply) is committed by the committer's own review or erasure operation.
-//! A request with any of those becomes a staged batch committed through the
-//! group committer: its reviews, plus, with `apply`, a state change to
-//! `verified` for every target whose review rules the reviews satisfy and
-//! to `rejected` for every target a `reject` refuses; preconditions are
-//! checked atomically with the commit.
+//! A plain review request (no idempotency key, no precondition, no
+//! `reject` to apply) is committed by the committer's own review
+//! operation. A request with any of those becomes a staged batch committed
+//! through the group committer: its reviews, plus, with `apply`, a state
+//! change to `verified` for every target whose review rules the reviews
+//! satisfy and to `rejected` for every target a `reject` refuses;
+//! preconditions are checked atomically with the commit. An erasure is
+//! always such a batch.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -32,7 +33,7 @@ use normadb_write::commit::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::dto::{EraseBody, ReviewItem, ReviewsBody};
+use super::dto::{EraseBody, ReviewItem, ReviewsBody, TargetDto};
 use super::idempotency::{batch_id_for, header_key, resolve_key};
 use super::mutate::{check_interactive_bytes, commit_op, MAX_INTERACTIVE_ROWS};
 use super::{sha_hex, Reply, St, StrictJson};
@@ -594,6 +595,25 @@ async fn grouped_reviews(
     Reply::json(StatusCode::OK, &v, Some(out.tx.get()))
 }
 
+/// Refuses an erasure of nothing, of an unknown item (`not_found`) or of
+/// one already erased. Only an idempotency key tells a retry from such a
+/// mistake, so a request with a key skips this.
+fn check_erasable(snap: &dyn SnapshotView, targets: &[TargetDto]) -> ApiResult<()> {
+    if targets.is_empty() {
+        return Err(ApiError::invalid("nothing to erase"));
+    }
+    for t in targets {
+        let (ty, id) = (t.target_type, t.id);
+        if !snap.exists(ty, id) {
+            return Err(ApiError::not_found(format!("{ty} {id} does not exist")));
+        }
+        if snap.is_erased(ty, id) {
+            return Err(ApiError::invalid(format!("{ty} {id} is already erased")));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn erase(
     State(st): St,
     Path(db): Path<String>,
@@ -616,75 +636,49 @@ pub(super) async fn erase(
         ))));
     }
     let key = resolve_key(header, req.idempotency_key.clone(), None).map_err(|e| ctx.err(e))?;
-    let started = Instant::now();
-    let c = ctx.db.committer().await.map_err(|e| ctx.err(e))?;
-    let mut out = serde_json::Map::with_capacity(6);
-    let tx = match key {
-        None => {
-            let targets: Vec<(TargetType, u64)> =
-                req.targets.iter().map(|t| (t.target_type, t.id)).collect();
-            let erase = || c.commit_erase_wal(&targets, &req.reason, req.immediate, &ctx.identity);
-            let o = match Box::pin(erase()).await {
-                Err(e) if needs_flush(&e) => {
-                    ctx.db.flush_wal_now(&c).await.map_err(|e| ctx.err(e))?;
-                    Box::pin(erase()).await
-                }
-                r => r,
-            }
-            .map_err(|e| ctx.err(e))?;
-            ctx.db.note_wal_written();
-            ctx.db.record_commit("erase", started);
-            st.mark_dirty(&ctx.db.name);
-            ctx.db.observe_tx(o.tx);
-            out.insert("tx".to_owned(), json!(o.tx));
-            out.insert("manifest_sha256".to_owned(), sha_hex(&o.manifest_sha256));
-            out.insert("batch_id".to_owned(), json!(o.batch_id));
-            out.insert("idempotent_replay".to_owned(), Value::Bool(false));
-            o.tx
-        }
-        Some(k) => {
-            let meta = BatchMetadata {
-                batch_id: batch_id_for(&ctx.identity.principal, Some(&k))
-                    .map_err(|e| ctx.err(e))?,
-                producer: ctx.identity.principal.clone(),
-                producer_version: None,
-                note: None,
-                created_by_principal: Some(ctx.identity.principal.clone()),
-                created_by_class: Some(ctx.identity.principal_class.clone()),
-                import: false,
-            };
-            let mut batch = StagedBatch::new(meta);
-            batch.erasures = req
-                .targets
-                .iter()
-                .map(|t| InputErasure {
-                    target: TargetId {
-                        target_type: t.target_type,
-                        id: t.id,
-                    },
-                    reason: req.reason.clone(),
-                    immediate: req.immediate,
-                })
-                .collect();
-            let digest = request_digest("erase", &batch).map_err(|e| ctx.err(e))?;
-            let op = GroupOp::new(batch, ctx.identity.clone()).with_request_digest(digest);
-            let o = commit_op(&st, &ctx, op, "erase")
-                .await
-                .map_err(|e| ctx.err(e))?;
-            out.insert("tx".to_owned(), json!(o.tx));
-            out.insert("manifest_sha256".to_owned(), sha_hex(&o.manifest_sha256));
-            out.insert("batch_id".to_owned(), json!(o.batch_id));
-            out.insert(
-                "idempotent_replay".to_owned(),
-                Value::Bool(o.idempotent_replay),
-            );
-            o.tx
-        }
+    let mut batch = StagedBatch::new(BatchMetadata {
+        batch_id: batch_id_for(&ctx.identity.principal, key.as_deref()).map_err(|e| ctx.err(e))?,
+        producer: ctx.identity.principal.clone(),
+        producer_version: None,
+        note: None,
+        created_by_principal: Some(ctx.identity.principal.clone()),
+        created_by_class: Some(ctx.identity.principal_class.clone()),
+        import: false,
+    });
+    batch.erasures = req
+        .targets
+        .iter()
+        .map(|t| InputErasure {
+            target: TargetId {
+                target_type: t.target_type,
+                id: t.id,
+            },
+            reason: req.reason.clone(),
+            immediate: req.immediate,
+        })
+        .collect();
+    let digest = if key.is_some() {
+        Some(request_digest("erase", &batch).map_err(|e| ctx.err(e))?)
+    } else {
+        let state = ctx.db.head_state().await.map_err(|e| ctx.err(e))?;
+        check_erasable(state.snapshot(), &req.targets).map_err(|e| ctx.err(e))?;
+        None
     };
+    let mut op = GroupOp::new(batch, ctx.identity.clone());
+    op.request_digest = digest;
+    let o = commit_op(&st, &ctx, op, "erase")
+        .await
+        .map_err(|e| ctx.err(e))?;
+    let mut out = serde_json::Map::with_capacity(6);
+    out.insert("tx".to_owned(), json!(o.tx));
+    out.insert("manifest_sha256".to_owned(), sha_hex(&o.manifest_sha256));
+    out.insert("batch_id".to_owned(), json!(o.batch_id));
+    out.insert("idempotent_replay".to_owned(), json!(o.idempotent_replay));
     if req.immediate && st.has_role(Role::Maintainer) {
+        let c = ctx.db.committer().await.map_err(|e| ctx.err(e))?;
         erasure_gc(&ctx, &c, &mut out).await;
     }
-    Reply::json(StatusCode::OK, &out, Some(tx.get()))
+    Reply::json(StatusCode::OK, &out, Some(o.tx.get()))
 }
 
 /// Runs the immediate erasure pipeline and records its report (or error)

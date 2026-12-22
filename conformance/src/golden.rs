@@ -509,14 +509,14 @@ impl GoldenBatch {
         self
     }
 
-    /// An erasure of an existing version, by its golden ref.
+    /// An erasure of an existing item, by its golden ref.
     #[must_use]
-    pub fn erase_version(mut self, r: &str, reason: &str) -> Self {
+    pub fn erase(mut self, ty: &str, r: &str, reason: &str) -> Self {
         let Some(id) = self.id_of(r) else {
             return self;
         };
         let v = json!({
-            "target": {"type": "version", "id": id}, "reason": reason, "immediate": false
+            "target": {"type": ty, "id": id}, "reason": reason, "immediate": false
         });
         if let Some(x) = self.parse(&v) {
             self.staged.erasures.push(x);
@@ -1437,7 +1437,7 @@ async fn build_legal(db: &mut GoldenDb) -> Result<()> {
 
     let b = db
         .batch()
-        .erase_version("leak_v1", "privacy request")
+        .erase("version", "leak_v1", "privacy request")
         .change(
             "version",
             "exempt_v1",

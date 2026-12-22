@@ -47,14 +47,14 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::build::{
     ChunkSpillStore, CompactSnapshot, IdReservation, PackAnalyzers, SegmentData, SpillConfig,
 };
-use normadb_store::{DatabaseStore, LexicalFieldStats, Manifest, SegmentEntry, WalEntry};
+use normadb_store::{DatabaseStore, LexicalFieldStats, SegmentEntry, WalEntry};
 use normadb_types::{BatchId, CommitKind, DbId, NormaError, SegmentId, Sha256, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -146,13 +146,12 @@ struct BatchHistory {
     /// Whether the persisted checkpoint was looked at.
     loaded: bool,
     scanned: u64,
-    /// The `scanned` of the last checkpoint read or written (0: none).
+    /// The `scanned` of the last checkpoint read or written (0: none, or
+    /// one in an older format, which the next checkpoint replaces whole).
     saved: u64,
     /// Manifests read to index the log, since this committer started.
     reads: u64,
     batches: BTreeMap<String, Tx>,
-    /// Shards with a `batch_id` indexed since the last checkpoint.
-    dirty: BTreeSet<String>,
     /// Every shard of the checkpoint, with the hash of its bytes.
     shards: BTreeMap<String, Sha256>,
 }
@@ -183,7 +182,8 @@ struct BatchShardIndex {
     shards: BTreeMap<String, Sha256>,
 }
 
-/// One shard of the checkpoint, `_batches/<shard>.json`.
+/// One shard of the checkpoint, `_batches/<shard>.json`: the batches of
+/// one window of `2^BATCH_SHARD_BITS` commits, named by its number.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchShard {
@@ -193,7 +193,16 @@ struct BatchShard {
 }
 
 /// The format of `_batches/`.
-const BATCH_SHARD_FORMAT: u32 = 3;
+const BATCH_SHARD_FORMAT: u32 = 4;
+
+/// The format of a `_batches/` whose shards are named by the first two
+/// characters of their `batch_id`s: read, and replaced whole.
+const BATCH_SHARD_FORMAT_BY_ID: u32 = 3;
+
+/// The width of a shard's window of commits, in bits of `tx`: a checkpoint
+/// rewrites at most the last window and those after it, and a restart
+/// reads one shard per window.
+const BATCH_SHARD_BITS: u32 = 12;
 
 /// How many newly indexed commits trigger a rewrite of the batch index
 /// checkpoint.
@@ -254,7 +263,7 @@ pub(crate) enum MainSegment {
         entry: SegmentEntry,
         lexical: BTreeMap<String, LexicalFieldStats>,
     },
-    /// Rows the committer produced itself (reviews, rollback, erase); the
+    /// Rows the committer produced itself (reviews, rollback); the
     /// segment is built here. Rows must carry `tx = H + 1`.
     Fresh { data: SegmentData },
 }
@@ -270,7 +279,7 @@ pub(crate) struct FactCommit {
     pub(crate) added_counts: BTreeMap<String, u64>,
     pub(crate) state_change_count: u64,
     pub(crate) extra_summary: BTreeMap<String, Value>,
-    pub(crate) cause: &'static str,
+    /// Changes no row of the commit records, logged after those that are.
     pub(crate) extra_changes: Vec<ChangeEntry>,
     pub(crate) run_triggers: bool,
     /// Whether rows the committer produced go through the write-ahead log
@@ -280,7 +289,8 @@ pub(crate) struct FactCommit {
 
 /// What a fact commit produced.
 pub(crate) struct FactResult {
-    pub(crate) manifest: Manifest,
+    pub(crate) tx: Tx,
+    pub(crate) kind: CommitKind,
     pub(crate) sha: Sha256,
     pub(crate) triggered: u64,
     pub(crate) segments: Vec<SegmentId>,

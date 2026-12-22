@@ -29,9 +29,7 @@ use normadb_store::{
     is_missing_object, layout, DatabaseStore, FileRef, Manifest, MultipartConfig,
     ObjectStoreClient, ReaderLease, SegmentEntry,
 };
-use normadb_types::{
-    CommitKind, DbSettings, ErrorCode, StateHistoryPolicy, TargetType, TimestampUs, Tx,
-};
+use normadb_types::{CommitKind, DbSettings, ErrorCode, StateHistoryPolicy, TimestampUs, Tx};
 use normadb_write::build::segment::{load_segment_data, LoadScope};
 use normadb_write::commit::{create_database, Committer};
 use object_store::memory::InMemory;
@@ -436,14 +434,7 @@ async fn a_commit_losing_only_state_rows_of_an_erased_item_reports_erased() {
         .ids
         .version
         .is_none_or(|[a, b]| secret.get() < a || b < secret.get()));
-    db.c.commit_erase(
-        &[(TargetType::Version, secret.get())],
-        "court order",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", secret.get(), false)).await;
 
     let r = run_erasure_pipeline(&db.c, true).await.unwrap();
     assert_eq!(r.compactions.len(), 2);
@@ -476,14 +467,8 @@ async fn erasure_overrides_pins_and_retention() {
     create_pin(&db.store, "audit", t.tx, "alice", "evidence", None)
         .await
         .unwrap();
-    db.c.commit_erase(
-        &[(TargetType::Version, vid(&o, "secret").get())],
-        "court order",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", vid(&o, "secret").get(), false))
+        .await;
 
     let r = run_erasure_pipeline(&db.c, true).await.unwrap();
     assert_eq!(r.compactions.len(), 1);
@@ -534,14 +519,8 @@ async fn erasure_overrides_pins_and_retention() {
     create_pin(&db.store, "audit-2", t2.tx, "alice", "evidence", None)
         .await
         .unwrap();
-    db.c.commit_erase(
-        &[(TargetType::Version, vid(&o, "later").get())],
-        "court order",
-        true,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", vid(&o, "later").get(), true))
+        .await;
     let r = run_erasure_pipeline(&db.c, false).await.unwrap();
     assert!(r.sweep.is_none());
     assert!(!r.plan.erasure_forced.is_empty());
@@ -1109,14 +1088,8 @@ async fn immediate_erasure_reads_only_the_erase_commits_the_head_names() {
     for _ in 0..40 {
         db.c.commit_settings(pinned.settings.clone()).await.unwrap();
     }
-    db.c.commit_erase(
-        &[(TargetType::Version, vid(&o, "secret").get())],
-        "court order",
-        true,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", vid(&o, "secret").get(), true))
+        .await;
     let erase_tx = db.head().await.tx;
     let r = run_erasure_pipeline(&db.c, false).await.unwrap();
     assert_eq!(r.compactions.len(), 1);

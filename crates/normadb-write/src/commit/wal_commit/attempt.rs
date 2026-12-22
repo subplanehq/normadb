@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::build::{CompactSnapshot, SegmentData, SnapshotView};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
-use crate::commit::changelog::{encode_change_log, encode_view_bytes, ChangeLog};
+use crate::commit::changelog::{encode_change_log, encode_view_bytes, put_change_log, ChangeLog};
 use crate::commit::committer::{
     add_stats, head_adjacency, head_attrs, take_spill_fault, CachedSnapshot, CommitOutcome,
     Committer, FactCommit, FactResult, MainSegment, State, FOLD_DELTA_CAP,
@@ -229,7 +229,14 @@ impl Committer {
         let floor = floor_of(wal_id);
         let uris = m.settings.changelog_uris;
         let mut log = ChangeLog::default();
-        log.record_wal(&built.data, &tent);
+        log.record_wal(&m, &built.data, &tent);
+        let recorded = log.entries.len();
+        for i in inputs {
+            if let WalInput::Fresh(f) = i {
+                log.entries.extend_from_slice(&f.extra_changes);
+            }
+        }
+        let derivable = log.entries.len() == recorded;
         let (parquet, row_count) = encode_task.await.map_err(|e| {
             NormaError::new(
                 ErrorCode::Unavailable,
@@ -277,9 +284,31 @@ impl Committer {
             let staged = store.stage_manifest(&prepared).await?;
             Ok::<_, NormaError>((prepared, staged, view.await.ok().flatten()))
         };
-        let log_task =
-            tokio::task::spawn_blocking(move || encode_change_log(db_id, tx, &log, uris));
-        let (uploaded, staged_res, log_res) = tokio::join!(upload, staging, log_task);
+        let change_log = async {
+            let bytes =
+                tokio::task::spawn_blocking(move || encode_change_log(db_id, tx, &log, uris))
+                    .await
+                    .map_err(|e| {
+                        NormaError::new(
+                            ErrorCode::Unavailable,
+                            format!("the change log encode task failed: {e}"),
+                        )
+                    })??;
+            if derivable {
+                return Ok(Some(bytes));
+            }
+            put_change_log(store, tx, bytes).await?;
+            Ok::<_, NormaError>(None)
+        };
+        let (uploaded, staged_res, logged) = tokio::join!(upload, staging, change_log);
+        let (uploaded, change_log) = match logged {
+            Ok(later) => (uploaded.map(drop), later),
+            Err(e) if derivable => {
+                tracing::warn!(tx = %tx, error = %e, "change log not encoded");
+                (uploaded.map(drop), None)
+            }
+            Err(e) => (uploaded.and(Err(e)), None),
+        };
         if let Err(e) = uploaded {
             if let Ok((_, staged, _)) = staged_res {
                 store.client().discard_staged(staged).await;
@@ -294,17 +323,6 @@ impl Committer {
         let (prepared, staged, view_bytes) = staged_res.inspect_err(|_| {
             st.wal_floor = st.wal_floor.max(floor);
         })?;
-        let log_bytes = match log_res {
-            Ok(Ok(bytes)) => Some(bytes),
-            Ok(Err(e)) => {
-                tracing::warn!(tx = %tx, error = %e, "change log not encoded");
-                None
-            }
-            Err(e) => {
-                tracing::warn!(tx = %tx, error = %e, "change log encode task failed");
-                None
-            }
-        };
         let new_sha = match store.publish_manifest(&prepared, staged).await {
             Ok(Some(h)) => h,
             Ok(None) => {
@@ -383,15 +401,17 @@ impl Committer {
             published: Some(Published {
                 tx,
                 view: view_bytes,
-                change_log: log_bytes,
+                change_log,
             }),
         })
     }
 
     /// Commits a fact commit the committer produced itself through the
-    /// write-ahead log, on `head` (its rows carry `head.tx + 1`). A lost
-    /// manifest create is `conflict` (`stale_base`), as on the segment
-    /// path.
+    /// write-ahead log, on `head` (its rows carry `head.tx + 1`). Changes
+    /// the entry does not hold (`extra_changes`) are durable in the change
+    /// log before the manifest is published, since nothing could recover
+    /// them after it. A lost manifest create is `conflict` (`stale_base`),
+    /// as on the segment path.
     pub(crate) async fn commit_fresh_wal(
         &self,
         st: &mut State,
@@ -413,6 +433,7 @@ impl Committer {
             added_counts: fc.added_counts,
             state_change_count: fc.state_change_count,
             extra_summary: fc.extra_summary,
+            extra_changes: fc.extra_changes,
             run_triggers: fc.run_triggers,
         }))];
         for _ in 0..MAX_WAL_ATTEMPTS {
@@ -426,9 +447,9 @@ impl Committer {
                         .ok_or_else(|| NormaError::new(ErrorCode::Unavailable, "no outcome"))?;
                     let o = r?;
                     self.make_durable(published).await?;
-                    let (m, _) = self.store().read_manifest_arc(o.tx).await?;
                     return Ok(FactResult {
-                        manifest: (*m).clone(),
+                        tx: o.tx,
+                        kind: o.kind,
                         sha: o.manifest_sha256,
                         triggered: o.triggered,
                         segments: Vec::new(),

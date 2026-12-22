@@ -129,7 +129,7 @@ mod send_assertions {
     use crate::build::{CommitRequest, DatabaseSnapshot, StagedBatch};
     use normadb_pack::DomainPack;
     use normadb_store::{DatabaseStore, Manifest, SegmentEntry};
-    use normadb_types::{BatchId, DbSettings, Identity, SegmentId, Sha256, TargetType, Tx};
+    use normadb_types::{BatchId, DbSettings, Identity, SegmentId, Sha256, Tx};
 
     use super::{
         create_database, evaluate_overlay, evaluate_overlay_on, validate_database_state, Committer,
@@ -156,7 +156,6 @@ mod send_assertions {
         sha: Sha256,
         snap: &DatabaseSnapshot,
         batches: &[BatchId],
-        targets: &[(TargetType, u64)],
         removed: &[SegmentId],
         added: &[SegmentEntry],
     ) {
@@ -168,10 +167,6 @@ mod send_assertions {
         drop(require_send(c.submit_reviews_wal(reviews, identity)));
         drop(require_send(
             c.commit_rollback(batches, false, "", identity),
-        ));
-        drop(require_send(c.commit_erase(targets, "", false, identity)));
-        drop(require_send(
-            c.commit_erase_wal(targets, "", false, identity),
         ));
         drop(require_send(c.commit_wal_group(&[])));
         drop(require_send(c.commit_wal_batch(super::GroupOp::new(

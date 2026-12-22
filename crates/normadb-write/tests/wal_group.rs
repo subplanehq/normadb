@@ -268,15 +268,94 @@ async fn a_crash_after_the_manifest_replays_and_recovers_the_change_log() {
     assert_eq!(rows, live, "recovered byte for byte");
     let data = load_wal_data(&d.store, &entry).await.unwrap();
     let snap = c2.snapshot().await.unwrap();
-    assert_eq!(
-        derive_changes_from_wal(o.tx, &data, &*snap, head.settings.changelog_uris),
-        live
-    );
+    assert_eq!(derive_changes_from_wal(&head, &data, &*snap), live);
     let again = c2.stage_build_and_commit(&b.0, &alice()).await.unwrap();
     assert_eq!(again.tx, o.tx);
     assert_eq!(again.assigned, o.assigned);
     let r1 = c2.commit_wal_batch(op(&nine)).await.unwrap();
     assert_eq!(r1.tx, first.tx);
+}
+
+async fn rollback_changes(through_log: bool) -> Vec<[String; 5]> {
+    let d = db(KT).await;
+    let commit = async |b: &B| {
+        if through_log {
+            d.c.commit_wal_batch(op(b)).await.unwrap().assigned
+        } else {
+            d.ok(b).await.assigned
+        }
+    };
+    let v = commit(&section(1)).await.versions["v"].get();
+    let undone = section(2)
+        .edge("e", "refines", "/s/1", "/s/2", json!({}))
+        .change("version", v, json!({"flags_set": ["disputed"]}));
+    let id = undone.id();
+    commit(&undone).await;
+    assert_eq!(d.head().await.wal.is_empty(), !through_log);
+    let r =
+        d.c.commit_rollback(std::slice::from_ref(&id), false, "undo", &alice())
+            .await
+            .unwrap();
+    assert_eq!(d.head().await.wal.is_empty(), !through_log);
+    let batch = |b: &str| match b {
+        b if b == id.as_str() => "undone",
+        b if b == r.batch_id.as_str() => "rollback",
+        _ => "neither",
+    };
+    d.changes(r.tx)
+        .await
+        .into_iter()
+        .map(|c| {
+            let batch = batch(&c.batch_id).to_owned();
+            [c.op, c.entity, c.uri.unwrap_or_default(), batch, c.cause]
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rollback_over_logged_commits_records_the_changes_it_records_over_segments() {
+    let rows = rollback_changes(true).await;
+    let row = |op: &str, entity: &str, uri: &str, batch: &str| {
+        [op, entity, uri, batch, "rollback"].map(str::to_owned)
+    };
+    assert_eq!(
+        rows,
+        [
+            row("state", "version", "/s/1", "rollback"),
+            row("withdraw", "version", "/s/2", "undone"),
+            row("withdraw", "edge", "/s/1", "undone"),
+            row("withdraw", "node", "/s/2", "undone"),
+        ]
+    );
+    assert_eq!(rows, rollback_changes(false).await);
+}
+
+#[tokio::test]
+async fn changes_of_an_entry_without_state_rows_name_its_batch() {
+    let d = db(KT).await;
+    let o = d.c.commit_wal_batch(op(&section(1))).await.unwrap();
+    let v = o.assigned.versions["v"].get();
+    let review = B::new().approve_id("version", v);
+    let erase = B::new().erase("version", v, false);
+    for (b, who, change) in [(review, bob(), "review"), (erase, alice(), "erase")] {
+        let o =
+            d.c.commit_wal_batch(GroupOp::new(b.0.clone(), who))
+                .await
+                .unwrap();
+        let rows = d.changes(o.tx).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (&*rows[0].op, &*rows[0].batch_id),
+            (change, b.id().as_str())
+        );
+        let snap = d.snap().await;
+        let derived = stored_wal_changes(&d.store, o.tx, &snap)
+            .await
+            .unwrap()
+            .unwrap()
+            .2;
+        assert_eq!(derived, rows, "the recovered log is the same");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -571,7 +650,7 @@ async fn reviews_and_erasures_go_through_the_log_once_it_holds_entries() {
     assert_eq!(head.tx, r.tx);
     assert!(head.wal.iter().any(|w| w.tx == r.tx), "a WAL commit");
     let e =
-        d.c.commit_erase_wal(&[(TargetType::Version, vid.get())], "test", false, &alice())
+        d.c.commit_wal_batch(op(&B::new().erase("version", vid.get(), false)))
             .await
             .unwrap();
     let head = d.head().await;

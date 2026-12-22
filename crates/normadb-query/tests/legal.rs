@@ -99,14 +99,8 @@ async fn g_time_follows_state_changes_and_erasure() {
     let mut q2 = q.clone();
     q2["as_of"] = json!("2019-01-01");
     assert_eq!(db.query(q2).await.pack.items.len(), 2);
-    db.c.commit_erase(
-        &[(normadb_types::TargetType::Version, vid(&o, "b").get())],
-        "test",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("version", vid(&o, "b").get(), false))
+        .await;
     let mut q3 = q.clone();
     q3["as_of"] = json!("2019-01-01");
     assert_eq!(uris(&db.query(q3).await), vec![S1]);

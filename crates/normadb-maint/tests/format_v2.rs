@@ -127,15 +127,9 @@ async fn erasing_a_node_leaves_no_trace_in_the_bucket() {
         "the PII is stored"
     );
 
-    let erased =
-        db.c.commit_erase(
-            &[(TargetType::Node, u64::from(zelda.get()))],
-            "court order",
-            false,
-            &alice(),
-        )
-        .await
-        .unwrap();
+    let erased = db
+        .ok(&B::new().erase("node", u64::from(zelda.get()), false))
+        .await;
     assert!(erased.tx > o.tx);
     {
         let snap = db.c.snapshot().await.unwrap();
@@ -195,14 +189,8 @@ async fn erasing_node_attributes_keeps_the_node() {
             .vp("v", "/s/held", "Public rule on wages.", json!({})))
         .await;
     let n = o.assigned.nodes["/s/held"];
-    db.c.commit_erase(
-        &[(TargetType::NodeAttrs, u64::from(n.get()))],
-        "privacy",
-        false,
-        &alice(),
-    )
-    .await
-    .unwrap();
+    db.ok(&B::new().erase("node_attrs", u64::from(n.get()), false))
+        .await;
     let snap = db.c.snapshot().await.unwrap();
     assert_eq!(snap.resolve_uri("/s/held"), Some(n));
     assert!(snap.node(n).unwrap().row.attrs.is_empty());
