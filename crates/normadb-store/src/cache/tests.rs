@@ -8,7 +8,7 @@ use crate::manifest::FileRef;
 
 use super::aged::AgedIndex;
 use super::ring::ClockRing;
-use super::verified::{verify_hash, StreamedFile};
+use super::verified::{verify_hash, StreamedFile, VerifiedBytes};
 use super::{assemble, block_count, block_range, covering_blocks, FileKey, BLOCK_SIZE};
 
 #[test]
@@ -60,16 +60,23 @@ fn verified_bytes_require_matching_hash() {
 }
 
 #[test]
-fn verified_digest_is_known_and_slices_keep_it_only_whole() {
+fn verified_blocks_cover_the_bytes_and_carry_their_own_digests() {
     let data = Bytes::from_static(b"abcdef");
     let v = verify_hash("k", 6, &Sha256::digest(&data), data.clone()).unwrap();
     assert_eq!(v.digest(), Sha256::digest(&data));
-    let whole = v.slice(0..6).unwrap();
-    assert_eq!(whole.digest(), Sha256::digest(&data));
-    let part = v.slice(2..5).unwrap();
-    assert_eq!(part.as_bytes(), b"cde");
-    assert_eq!(part.digest(), Sha256::digest(b"cde"));
-    assert!(v.slice(4..7).is_none());
+    for (block_len, want) in [
+        (4, vec!["abcd", "ef"]),
+        (3, vec!["abc", "def"]),
+        (6, vec!["abcdef"]),
+        (7, vec!["abcdef"]),
+    ] {
+        let blocks = v.blocks(block_len);
+        let got: Vec<&[u8]> = blocks.iter().map(VerifiedBytes::as_bytes).collect();
+        assert_eq!(got, want.iter().map(|w| w.as_bytes()).collect::<Vec<_>>());
+        for b in &blocks {
+            assert_eq!(b.digest(), Sha256::digest(b.as_bytes()));
+        }
+    }
 }
 
 fn file_ref(path: &str, data: &[u8]) -> FileRef {

@@ -33,6 +33,7 @@ use crate::is_missing_object;
 use crate::layout;
 use crate::manifest::{FileRef, PackRef};
 use crate::manifest_cache::ManifestCache;
+use crate::offload::hash_in_place;
 use crate::reader::CachedByteRangeReader;
 use crate::records::{
     from_record_bytes, to_record_bytes, CommitPin, DbMarker, DraftRecord, GcPlan, HeadHint,
@@ -325,10 +326,10 @@ impl DatabaseStore {
     ///
     /// `conflict` when the key already holds different bytes, and store errors.
     pub async fn put_immutable(&self, rel_path: &str, bytes: Bytes) -> Result<FileRef> {
-        let file = FileRef::of_bytes(rel_path, &bytes);
+        let file = hash_in_place(&bytes, |b| FileRef::of_bytes(rel_path, b));
         if !self.client().put_if_absent(rel_path, bytes).await? {
             let existing = self.client().get(rel_path).await?;
-            if Sha256::digest(&existing) != file.sha256 {
+            if hash_in_place(&existing, Sha256::digest) != file.sha256 {
                 return Err(conflict(format!(
                     "{rel_path} already exists with different content"
                 )));
@@ -371,7 +372,7 @@ impl DatabaseStore {
     pub async fn put_segment_file(&self, rel_path: &str, bytes: Bytes) -> Result<FileRef> {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if self.client().multipart_config().uses_multipart(size) {
-            let sha256 = Sha256::digest(&bytes);
+            let sha256 = hash_in_place(&bytes, Sha256::digest);
             self.put_large(rel_path, bytes, size, sha256).await
         } else {
             self.put_immutable(rel_path, bytes).await

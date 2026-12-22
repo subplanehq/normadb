@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use normadb_types::{NormaError, Result, Sha256};
+use normadb_types::{Result, Sha256};
 
 use crate::manifest::FileRef;
 
@@ -17,7 +17,7 @@ use super::disk::{
     DiskBlock, DiskRead, DiskRing,
 };
 use super::verified::VerifiedBytes;
-use super::{block_count, block_range, len_u64, usize_of, BlockKey, FileKey, TwoTierCache};
+use super::{len_u64, usize_of, BlockKey, FileKey, TwoTierCache, BLOCK_SIZE};
 
 /// Where a ring block was found, before a disk block is promoted.
 pub(super) enum Found<'a> {
@@ -296,18 +296,10 @@ impl TwoTierCache {
         bytes: VerifiedBytes,
     ) -> Result<()> {
         let key = FileKey::of(file);
-        let n = block_count(file.size);
-        let mut digests = Vec::with_capacity(usize_of(n)?);
-        let admit = file.size <= self.config.small_file_limit;
-        for b in 0..n {
-            let r = block_range(b, file.size);
-            let data = bytes
-                .slice(usize_of(r.start)?..usize_of(r.end)?)
-                .ok_or_else(|| {
-                    NormaError::corrupt(format!("{}: block {b} out of range", file.path))
-                })?;
-            digests.push(data.digest());
-            if admit {
+        let blocks = bytes.blocks(usize_of(BLOCK_SIZE)?);
+        let digests = blocks.iter().map(VerifiedBytes::digest).collect();
+        if file.size <= self.config.small_file_limit {
+            for (b, data) in (0..).zip(blocks) {
                 self.ring_admit(
                     BlockKey {
                         file: key.clone(),
