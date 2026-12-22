@@ -815,3 +815,27 @@ async fn reviews_of_one_group_count_each_other() {
     );
     assert_eq!(d.head().await.summary.state_changes, 1);
 }
+
+#[tokio::test]
+async fn a_review_waits_for_the_next_group_when_a_sibling_changes_its_target() {
+    let d = db(KT).await;
+    let o = d.c.commit_wal_batch(op(&section(1))).await.unwrap();
+    let v = o.assigned.versions["v"].get();
+    let patch = op(&B::new().change("version", v, json!({"valid_to": "2030-01-01"})));
+    let reject = review_op(bob(), v, "reject", ReviewMode::Record);
+    let mut outs = d.c.commit_wal_group(&[patch, reject.clone()]).await;
+    let e = outs.pop().unwrap().unwrap_err();
+    outs.pop().unwrap().unwrap();
+    assert_eq!(
+        e.details()[0].rule.as_deref(),
+        Some(GROUP_CONFLICT_RULE),
+        "{e:?}"
+    );
+    d.c.commit_wal_batch(reject).await.unwrap();
+    let approve = review_op(carol(), v, "approve", ReviewMode::Record);
+    let o = d.c.commit_wal_batch(approve).await.unwrap();
+    assert!(
+        o.reviews.unwrap().targets[0].blocked_by_reject,
+        "the reject came after the state change"
+    );
+}

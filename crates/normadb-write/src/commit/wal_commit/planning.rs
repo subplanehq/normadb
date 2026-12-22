@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::build::{
-    plan_batch, AssignedIds, CompactSnapshot, IdRange, IdReservation, SegmentData, SnapshotView,
-    TouchSet,
+    plan_batch, AssignedIds, CompactSnapshot, IdRange, IdReservation, ItemRef, SegmentData,
+    SnapshotView, TouchSet,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{
@@ -210,6 +210,16 @@ impl Group<'_> {
         let (mut data, touch, mut a, mode, triggers) = match input {
             WalInput::Staged(op) => {
                 check_pinned_head(self.head.tx, op.expected_head_tx, self.pin_floor)?;
+                let changed_by_sibling = op.batch.reviews.iter().any(|r| {
+                    matches!(r.target.item, ItemRef::Id(id)
+                        if self.tent.state_tx(r.target.target_type, id) == Some(self.tx))
+                });
+                if changed_by_sibling {
+                    return Err(group_conflict(format!(
+                        "batch {} reviews what an earlier operation of its group changes",
+                        op.batch_id()
+                    )));
+                }
                 let decision = op
                     .reviews
                     .map(|mode| decide(pack, &self.tent, op, self.tx, mode))
