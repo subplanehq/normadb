@@ -465,6 +465,12 @@ fn holds_immediate(
         || d.mentions
             .iter()
             .any(|m| has("mention", m.mention_id.get()) || has("version", m.span.version_id.get()))
+        || d.nodes
+            .iter()
+            .map(|n| n.node_id)
+            .chain(d.versions.iter().map(|v| v.node_id))
+            .map(|n| u64::from(n.get()))
+            .any(|n| has("node", n) || has("node_attrs", n))
 }
 
 /// The head's removal set and per-segment metadata.

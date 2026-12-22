@@ -16,8 +16,8 @@ use common::pausing::{pausing_db, PausingStore};
 use common::*;
 use normadb_maint::{
     apply_pack_change, compact_all, compact_segments, execute_compaction, execute_wal_flush,
-    run_erasure_pipeline, select_compaction_plan, select_wal_flush_plan, verify, CompactionReason,
-    VerifyCheck, VerifyReport, WalFlushTrigger,
+    gc_run, run_erasure_pipeline, select_compaction_plan, select_wal_flush_plan, verify,
+    CompactionReason, VerifyCheck, VerifyReport, WalFlushTrigger,
 };
 use normadb_pack::{classify_pack_change, DomainPack, PackChangeResult};
 use normadb_query::QueryEngine;
@@ -734,6 +734,26 @@ async fn a_segment_holding_an_erasure_and_a_version_of_its_node_drops_the_attrib
     let left = live_files_holding(&db, HOLDER).await;
     assert!(left.is_empty(), "{:?} holds {left:?}", out.added);
     assert_passed(&verify(&db.store, &VerifyCheck::ALL).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_gc_deletes_immediately_erased_node_attributes_without_waiting_for_grace() {
+    let db = db(LEGAL).await;
+    let o = db.ok(&held("/s/held")).await;
+    db.ok(&B::new().vp("v", "/s/held", "Public rule on wages.", json!({})))
+        .await;
+    let node = u64::from(o.assigned.nodes["/s/held"].get());
+    db.ok(&B::new().erase("node_attrs", node, true)).await;
+    settle_erasures(&db).await;
+    let stored = || async {
+        let mut held = objects_holding(&db.store, HOLDER).await;
+        held.retain(|p| p.starts_with("segments/"));
+        held
+    };
+    assert!(!stored().await.is_empty());
+    gc_run(&db.store).await.unwrap();
+    let left = stored().await;
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
