@@ -745,6 +745,9 @@ async fn pack_write_read_and_verify() {
     let back = fresh().read_pack(&pack_ref).await.unwrap();
     assert_eq!(back.hash(), pack.hash());
     assert_eq!(back.toml(), pack.toml());
+    let first = store.read_pack(&pack_ref).await.unwrap();
+    let second = store.read_pack(&pack_ref).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second), "readers share one pack");
 
     let edited = pack
         .toml()

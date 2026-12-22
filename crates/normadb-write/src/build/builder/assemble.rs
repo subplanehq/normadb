@@ -7,10 +7,9 @@ use normadb_store::offload::in_place;
 use normadb_types::Result;
 
 use super::{BatchPlan, BuildJob, CommitRequest};
-use crate::build::analyzers::PackAnalyzers;
 use crate::build::family::MapFamily;
 use crate::build::segment::{
-    build_all_sidecars_with, check_segment_passages, sort_segment_data, write_segment_to_store,
+    build_all_sidecars, check_segment_passages, sort_segment_data, write_segment_to_store,
     BuiltSidecars, SegmentData, SidecarBuildContext,
 };
 use crate::build::snapshot::Snapshot;
@@ -37,24 +36,9 @@ pub(super) async fn assemble<M: MapFamily>(
     check_segment_passages(plan.data.passages.len(), max_segment_passages)?;
     let mut data = plan.data;
     let sidecars = in_place(|| {
-        let (prepared, analyzers) = rayon::join(
-            || -> Result<SidecarBuildContext> {
-                let ctx = SidecarBuildContext::derive(&data, snapshot)?;
-                sort_segment_data(&mut data, &ctx.valid_from_map())?;
-                Ok(ctx)
-            },
-            || PackAnalyzers::compile(pack),
-        );
-        let ctx = prepared?;
-        let analyzers = analyzers?;
-        build_all_sidecars_with(
-            &data,
-            &ctx,
-            pack,
-            &analyzers,
-            manifest.layout_epoch,
-            plan.segment_id,
-        )
+        let ctx = SidecarBuildContext::derive(&data, snapshot)?;
+        sort_segment_data(&mut data, &ctx.valid_from_map())?;
+        build_all_sidecars(&data, &ctx, pack, manifest.layout_epoch, plan.segment_id)
     })?;
     let segment = write_segment_to_store(
         store,

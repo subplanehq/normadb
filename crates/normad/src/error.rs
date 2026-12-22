@@ -94,7 +94,7 @@ fn rule_hint(rule: &str) -> Option<&'static str> {
         }
         BLOCKING_RUNTIME_RULE => "report this server defect; retrying does not help",
         "stale_sidecar" => "retry later; background maintenance is rebuilding the index",
-        "flush_removal" | "group_conflict" => {
+        "flush_removal" | "group_conflict" | "stale_base" => {
             "send the request again; a concurrent commit got in first"
         }
         _ => return None,

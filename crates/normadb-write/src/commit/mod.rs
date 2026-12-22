@@ -12,6 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod advance;
 mod attrs;
 mod changelog;
+mod check;
 mod committer;
 mod conflict;
 mod context;
@@ -79,9 +80,7 @@ mod create;
 mod ops;
 
 pub use crate::commit::create::create_database;
-pub use crate::commit::ops::{
-    ReviewSubmission, ReviewTargetOutcome, ReviewsOutcome, ReviewsRequest,
-};
+pub use crate::commit::reviews::{ReviewMode, ReviewTargetOutcome, ReviewsOutcome};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -92,8 +91,7 @@ const _: () = {
     assert_send_sync::<OverlayBase>();
     assert_send_sync::<StateValidation>();
     assert_send_sync::<LexicalStatsDelta>();
-    assert_send_sync::<ReviewSubmission>();
-    assert_send_sync::<ReviewsRequest>();
+    assert_send_sync::<ReviewMode>();
     assert_send_sync::<ReviewTargetOutcome>();
     assert_send_sync::<ReviewsOutcome>();
     assert_send_sync::<GroupCommitter>();
@@ -133,7 +131,7 @@ mod send_assertions {
 
     use super::{
         create_database, evaluate_overlay, evaluate_overlay_on, validate_database_state, Committer,
-        OverlayBase, ReviewsRequest,
+        OverlayBase,
     };
 
     fn require_send<T: Send>(t: T) -> T {
@@ -150,7 +148,6 @@ mod send_assertions {
         batch: &StagedBatch,
         identity: &Identity,
         req: &CommitRequest,
-        reviews: ReviewsRequest,
         pack: &DomainPack,
         head: &Manifest,
         sha: Sha256,
@@ -163,8 +160,6 @@ mod send_assertions {
         drop(require_send(c.snapshot()));
         drop(require_send(c.commit_request(req.clone())));
         drop(require_send(c.stage_build_and_commit(batch, identity)));
-        drop(require_send(c.submit_reviews(reviews.clone(), identity)));
-        drop(require_send(c.submit_reviews_wal(reviews, identity)));
         drop(require_send(
             c.commit_rollback(batches, false, "", identity),
         ));

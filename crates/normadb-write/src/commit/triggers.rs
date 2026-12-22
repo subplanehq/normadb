@@ -64,6 +64,20 @@ pub(crate) struct TriggerOutput {
 }
 
 impl TriggerOutput {
+    /// The flag rows alone, without the re-index rows.
+    pub(crate) fn flag_rows(&self) -> SegmentData {
+        SegmentData {
+            version_state: self.version_states.iter().map(|(r, _)| r.clone()).collect(),
+            edge_state: self.edge_states.iter().map(|(r, _)| r.clone()).collect(),
+            ..SegmentData::default()
+        }
+    }
+
+    /// The re-index rows alone.
+    pub(crate) fn reindex_rows(&self) -> impl Iterator<Item = EdgeStateRow> + '_ {
+        self.reindexed.iter().map(|(r, _)| r.clone())
+    }
+
     /// State rows produced by triggers (not re-indexing alone).
     pub(crate) fn triggered_count(&self) -> u64 {
         let n = self.version_states.len()

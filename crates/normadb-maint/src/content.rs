@@ -27,6 +27,7 @@
 //! ACL sets, erasure and withdrawal records are never touched here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use normadb_canonical::{
     EdgeRow, EdgeStateRow, MentionRow, MentionStateRow, NodeRow, ReviewRow, TableKind, VersionRow,
@@ -684,7 +685,10 @@ pub(crate) fn strip_removed_content(d: &mut SegmentData, removal: &Removal) -> R
 }
 
 /// Reads `packs/<sha>.toml` and checks that it hashes to `sha`.
-pub(crate) async fn read_pack_by_hash(store: &DatabaseStore, sha: Sha256) -> Result<DomainPack> {
+pub(crate) async fn read_pack_by_hash(
+    store: &DatabaseStore,
+    sha: Sha256,
+) -> Result<Arc<DomainPack>> {
     let path = layout::pack_path(&sha);
     let bytes = store.client().get(&path).await?;
     let text =
@@ -695,15 +699,15 @@ pub(crate) async fn read_pack_by_hash(store: &DatabaseStore, sha: Sha256) -> Res
             "{path} does not hash to {sha}"
         )));
     }
-    Ok(pack)
+    Ok(Arc::new(pack))
 }
 
 /// The pack named by `sha`, read once.
 pub(crate) async fn pack_for<'a>(
     store: &DatabaseStore,
-    packs: &'a mut BTreeMap<Sha256, DomainPack>,
+    packs: &'a mut BTreeMap<Sha256, Arc<DomainPack>>,
     sha: Sha256,
-) -> Result<&'a DomainPack> {
+) -> Result<&'a Arc<DomainPack>> {
     if let std::collections::btree_map::Entry::Vacant(slot) = packs.entry(sha) {
         slot.insert(read_pack_by_hash(store, sha).await?);
     }

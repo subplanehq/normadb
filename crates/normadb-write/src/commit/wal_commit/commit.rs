@@ -1,10 +1,8 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use crate::build::segment::load_wal_data;
-use crate::build::{load_segment_data, AssignedIds, LoadScope, PackAnalyzers, SegmentData};
-use normadb_pack::DomainPack;
+use crate::build::{load_segment_data, AssignedIds, LoadScope, SegmentData};
 use normadb_store::{layout, Head};
 use normadb_types::{ErrorCode, NormaError, Result, Tx};
 
@@ -12,11 +10,13 @@ use crate::commit::changelog::{
     derive_changes_from_wal, encode_change_rows, put_change_log_best_effort, put_view_bytes,
 };
 use crate::commit::committer::{Committer, State};
+use crate::commit::conflict::stale_base;
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
 use crate::commit::idempotency::check_replay;
+use crate::commit::reviews::{decide, recorded_ids, ReviewMode, ReviewsOutcome};
 
 use super::planning::{group_conflict, AttemptEnd, WalInput, MAX_WAL_ATTEMPTS};
-use super::state::{append_rows, batch_state_hashes, recover_assigned_wal};
+use super::state::{batch_state_hashes, recover_assigned_wal};
 
 /// A write-ahead log commit whose manifest is published, though its
 /// directory entry may not be durable yet, with the records derived from
@@ -53,7 +53,8 @@ impl Committer {
     ///
     /// Per operation: its validation or precondition errors, `conflict`
     /// with rule [`crate::commit::GROUP_CONFLICT_RULE`] when it touches what an earlier
-    /// operation of the group touches (retry it), `unavailable` with rule
+    /// operation of the group touches (retry it) or with rule `stale_base`
+    /// when other writers won every attempt, `unavailable` with rule
     /// [`crate::commit::BACKPRESSURE_RULE`] when the write-ahead log is full,
     /// `not_committer` when fenced out, and store errors, among them
     /// `unavailable` when the commit could not be made durable (it may
@@ -98,7 +99,9 @@ impl Committer {
                 let mut uncommitted = Vec::with_capacity(pending.len());
                 for i in pending {
                     match Box::pin(self.wal_replay(&mut st, &ops[i])).await {
-                        Ok(Some(o)) => results[i] = Some(Ok(o)),
+                        Ok(Some(o)) => {
+                            results[i] = Some(Box::pin(self.replayed(&mut st, &ops[i], o)).await);
+                        }
                         Ok(None) => uncommitted.push(i),
                         Err(e) => results[i] = Some(Err(e)),
                     }
@@ -140,10 +143,7 @@ impl Committer {
             }
             if !done {
                 for &i in &pending {
-                    results[i] = Some(Err(NormaError::new(
-                        ErrorCode::Conflict,
-                        "write-ahead log commit attempts exhausted",
-                    )));
+                    results[i] = Some(Err(stale_base("write-ahead log commit attempts exhausted")));
                 }
             }
         }
@@ -238,16 +238,30 @@ impl Committer {
         self.load_head(st).await
     }
 
-    pub(super) fn analyzers_for(st: &mut State, pack: &DomainPack) -> Result<Arc<PackAnalyzers>> {
-        let hash = pack.hash();
-        if let Some((h, a)) = &st.analyzers {
-            if *h == hash {
-                return Ok(Arc::clone(a));
-            }
+    /// `o`, the outcome a replay of `op` found, with the targets of a
+    /// review request as they are at the head.
+    async fn replayed(
+        &self,
+        st: &mut State,
+        op: &GroupOp,
+        mut o: GroupCommitOutcome,
+    ) -> Result<GroupCommitOutcome> {
+        if op.reviews.is_some() {
+            let (head, sha) = self.load_head(st).await?;
+            let pack = self.store().read_pack(&head.pack).await?;
+            let snap = self.head_snapshot(st, &head, sha).await?;
+            let next = head
+                .tx
+                .checked_next()
+                .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
+            let d = decide(&pack, &*snap, op, next, ReviewMode::Record)?;
+            o.reviews = Some(ReviewsOutcome {
+                review_ids: recorded_ids(&*snap, op, o.tx),
+                targets: d.targets,
+                rejected: d.rejected,
+            });
         }
-        let a = Arc::new(PackAnalyzers::compile(pack)?);
-        st.analyzers = Some((hash, Arc::clone(&a)));
-        Ok(a)
+        Ok(o)
     }
 
     /// The original outcome of an already committed batch, if it is.
@@ -286,10 +300,7 @@ impl Committer {
                         crate::commit::committer::recover_assigned(store, &op.batch, main).await;
                     let mut all = SegmentData::default();
                     for s in &p.segments {
-                        append_rows(
-                            &mut all,
-                            load_segment_data(store, s, LoadScope::Metadata).await?,
-                        );
+                        all.append(load_segment_data(store, s, LoadScope::Metadata).await?);
                     }
                     all.version_state.sort_by_key(|s| (s.version_id, s.tx));
                     all.edge_state.sort_by_key(|s| (s.edge_id, s.tx));
@@ -312,6 +323,7 @@ impl Committer {
             state_hashes,
             triggered,
             wal_id,
+            reviews: None,
         };
         st.wal_outcomes
             .insert(bid.as_str().to_owned(), o.clone(), recorded);

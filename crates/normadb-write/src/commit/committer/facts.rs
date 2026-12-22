@@ -8,8 +8,9 @@ use normadb_types::{NormaError, Result, Sha256};
 
 use crate::commit::attrs::AttrIndexSpec;
 use crate::commit::changelog::{cause_of, has_changes, ChangeLog};
+use crate::commit::check::RowCheck;
 use crate::commit::context::{marks_above, max_next, AdjacencySpec};
-use crate::commit::overlay::{evaluate, EvalRequest};
+use crate::commit::overlay::evaluate;
 use crate::commit::patches::write_patches;
 
 use super::planning::{add_stats, head_adjacency, head_attrs};
@@ -29,7 +30,7 @@ impl Committer {
         head_sha: Sha256,
         fc: FactCommit,
     ) -> Result<FactResult> {
-        if matches!(fc.main, MainSegment::Fresh { .. }) && (fc.wal || !head.wal.is_empty()) {
+        if matches!(fc.main, MainSegment::Fresh { .. }) && !head.wal.is_empty() {
             return Box::pin(self.commit_fresh_wal(st, head, head_sha, fc)).await;
         }
         let store = &*self.store;
@@ -39,18 +40,18 @@ impl Committer {
         let pre_attrs = head_attrs(st, &pre, &AttrIndexSpec::from_pack(&pack));
         let ev = evaluate(
             store,
-            EvalRequest {
+            &RowCheck {
                 pack: &pack,
                 head,
                 pre: &pre,
                 pre_adj: &pre_adj,
                 pre_attrs: &pre_attrs,
-                main: fc.main,
+                pending: None,
                 mode: fc.mode,
                 reservation: fc.reservation.as_ref(),
                 batch_id: &fc.batch_id,
-                run_triggers: fc.run_triggers,
             },
+            fc.main,
         )
         .await?;
         drop((pre, pre_adj, pre_attrs));

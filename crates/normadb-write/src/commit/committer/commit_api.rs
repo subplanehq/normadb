@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::build::{CommitRequest, SegmentBuilder, StagedBatch};
-use normadb_types::{ErrorCode, Identity, NormaError, Result};
+use normadb_types::{Identity, Result};
 
-use crate::commit::conflict::{check_conflicts, is_retryable_conflict};
+use crate::commit::conflict::{check_conflicts, is_retryable_conflict, stale_base};
 use crate::commit::idempotency::record_digests;
 use crate::commit::locate::name_new_targets;
 use crate::commit::validate::ValidationMode;
@@ -70,11 +70,6 @@ impl Committer {
             &mut extra_summary,
             digest.map(|d| (req.batch_id.as_str(), d)),
         );
-        let mode = if req.import {
-            ValidationMode::Import
-        } else {
-            ValidationMode::Full
-        };
         let fc = FactCommit {
             kind: req.kind,
             batch_id: req.batch_id.as_str().to_owned(),
@@ -83,14 +78,12 @@ impl Committer {
                 entry: req.segment,
                 lexical: req.lexical_stats_delta,
             },
-            mode,
+            mode: ValidationMode::of_batch(req.import),
             reservation: Some(req.reservation),
             added_counts: req.added_counts,
             state_change_count: req.state_change_count,
             extra_summary,
             extra_changes: Vec::new(),
-            run_triggers: true,
-            wal: false,
         };
         let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc))
             .await
@@ -216,8 +209,7 @@ impl Committer {
                 Err(e) => return Err(e),
             }
         }
-        Err(last
-            .unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "commit attempts exhausted")))
+        Err(last.unwrap_or_else(|| stale_base("commit attempts exhausted")))
     }
 
     async fn stage_through_wal(

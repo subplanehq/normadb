@@ -42,8 +42,7 @@ pub use normadb_canonical::SegmentData;
 pub(crate) use sidecar::sidecar_jobs_run;
 pub(crate) use sidecar::wal_entry_metadata;
 pub use sidecar::{
-    build_all_sidecars, build_all_sidecars_streamed, build_all_sidecars_with, BuiltSidecars,
-    SidecarFile, StreamedSidecars,
+    build_all_sidecars, build_all_sidecars_streamed, BuiltSidecars, SidecarFile, StreamedSidecars,
 };
 pub use write::{
     rebuild_segment_sidecars_from_canonical, write_canonical_table_streamed,

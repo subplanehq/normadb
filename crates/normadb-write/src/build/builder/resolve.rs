@@ -14,13 +14,13 @@ use normadb_pack::DomainPack;
 use normadb_types::{
     validate_interval, validate_scope, validate_uri, AclSet, AclSetId, Assertion, CommitKind, Day,
     EdgeId, ErrorCode, ErrorDetail, Flags, Identity, Lifecycle, LocalSpan, MentionId, NodeId,
-    NormaError, Result, SegmentId, Sha256, Span, TargetType, Tx, Verdict, VersionId, VersionKey,
-    DAY_MAX, DAY_MIN,
+    NormaError, Result, SegmentId, Sha256, Span, TargetType, Tx, VersionId, VersionKey, DAY_MAX,
+    DAY_MIN,
 };
 use serde_json::json;
 
 use super::authority::{check_permissions, refusals, unrecorded, Refusal};
-use super::TouchSet;
+use super::{verdict_name, TouchSet};
 use crate::build::erasure::{erasure_closure, erasure_node};
 use crate::build::ids::{AssignedIds, IdAllocator, IdReservation};
 use crate::build::segment::SegmentData;
@@ -1124,11 +1124,7 @@ impl<'a> Planner<'a> {
                 target_id,
                 principal: self.principal.principal.clone(),
                 principal_class: self.principal.principal_class.clone(),
-                verdict: match r.verdict {
-                    Verdict::Approve => "approve",
-                    Verdict::Reject => "reject",
-                }
-                .to_owned(),
+                verdict: verdict_name(r.verdict).to_owned(),
                 tier: r.tier.clone(),
                 note: r.note.clone(),
                 tx: self.tx,

@@ -8,21 +8,25 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{alice, assert_rule, db, source, unit, Db, KT};
+use common::{alice, assert_rule, db, source, unit, Db, B, KT};
 use normadb_canonical::decode_wal_parquet;
-use normadb_store::DatabaseStore;
+use normadb_pack::DomainPack;
+use normadb_store::{DatabaseStore, ObjectStoreClient, RequestCounts, RequestKind};
 use normadb_types::{
-    Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, Result, VersionId, VersionKey, DAY_MAX,
+    CommitKind, Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, Result, VersionId, VersionKey,
+    DAY_MAX,
 };
 use normadb_write::build::{
     load_segment_data, row_of, CompactSnapshot, LoadScope, SegmentData, SnapshotView,
 };
 use normadb_write::commit::{
-    execute_sync_bulk, execute_sync_bulk_with, execute_sync_wal, plan_sync, plan_sync_as,
-    sync_batch_id, sync_request_digest, Committer, GroupCommitter, GroupOp, StageOptions,
-    SyncCounts, SyncOutcome, SyncRequest, IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES,
+    create_database, execute_sync_bulk, execute_sync_bulk_with, execute_sync_wal,
+    is_retryable_conflict, plan_sync, plan_sync_as, sync_batch_id, sync_request_digest, Committer,
+    GroupCommitter, GroupOp, StageOptions, SyncCounts, SyncOutcome, SyncRequest,
+    IDEMPOTENCY_MISMATCH_RULE, MAX_IDEMPOTENCY_KEY_BYTES, MAX_WAL_ATTEMPTS,
     REQUEST_DIGESTS_SUMMARY_KEY,
 };
 use serde_json::{json, Value};
@@ -518,6 +522,55 @@ async fn dry_run_reports_counts_and_violations_without_committing() {
 }
 
 #[tokio::test]
+async fn a_dry_run_says_what_the_commit_then_says() {
+    let env = Env::new().await;
+    env.ok(&req(json!({
+        "items": [
+            item("/s/1", "Original.", json!({"asserted_at": "2005-01-01"})),
+            merged(item("/r/1", "A rule.", json!({})), json!({"kind": "rule"}))
+        ],
+        "edges": [edge("implements", "/r/1", "/s/1", json!({}))]
+    })))
+    .await;
+    let head = env.head_tx().await;
+    let amended = |from: &str, asserted: &str| {
+        let dates = json!({"valid_from": from, "asserted_at": asserted});
+        json!({"items": [item("/s/1", "Amended.", dates)]})
+    };
+    let dry = |body: &Value| req(merged(body.clone(), json!({"dry_run": true})));
+
+    let bad = amended("2006-01-01", "2005-01-01");
+    let said = env.ok(&dry(&bad)).await;
+    assert_eq!(said.assigned.versions.len(), 1);
+    let refused = env.sync(&req(bad)).await.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::InvariantViolation);
+    assert_eq!(said.violations, refused.details());
+    let target = said.violations[0].target.as_ref().unwrap();
+    assert_eq!(target["ref"], "/s/1#", "{target}");
+
+    let unplannable = json!({
+        "items": [item("/s/3", "New.", json!({"tier": "no-such-tier"}))]
+    });
+    let said = env.sync(&dry(&unplannable)).await.unwrap_err();
+    let refused = env.sync(&req(unplannable)).await.unwrap_err();
+    assert_eq!(said.param(), Some("items[0]"));
+    assert_eq!(
+        (said.code(), said.param(), said.details()),
+        (refused.code(), refused.param(), refused.details())
+    );
+    assert_eq!(env.head_tx().await, head);
+
+    let good = amended("2006-01-01", "2006-01-01");
+    let said = env.ok(&dry(&good)).await;
+    let done = env.ok(&req(good)).await;
+    assert_eq!(said.triggered, 1);
+    assert_eq!(
+        (said.triggered, said.assigned),
+        (done.triggered, done.assigned)
+    );
+}
+
+#[tokio::test]
 async fn source_sha256_matching_dedups_on_the_source_hash() {
     let env = Env::new().await;
     let with_sha = |text: &str, sha: &str| {
@@ -869,6 +922,79 @@ async fn bulk_with_injected_commit(
     })
     .await;
     (out, attempts.into_inner().unwrap())
+}
+
+/// Makes every manifest the committer sends find its number taken by
+/// another writer's commit; counts them.
+fn lose_every_race(raw: ObjectStoreClient, counts: &RequestCounts) -> Arc<AtomicUsize> {
+    let rival = DatabaseStore::new(raw);
+    let lost = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&lost);
+    counts.set_faults(Some(Arc::new(move |kind, path: &str| {
+        if kind == RequestKind::Put && path.contains("manifests/") {
+            futures::executor::block_on(async {
+                let (head, sha) = rival.read_head(None).await.unwrap();
+                let mut m = (*head).clone();
+                m.tx = head.tx.checked_next().unwrap();
+                m.prev_sha256 = Some(sha);
+                m.kind = CommitKind::State;
+                m.batches = Vec::new();
+                assert!(rival.commit_manifest(&m).await.unwrap().is_some());
+            });
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    })));
+    lost
+}
+
+#[tokio::test]
+async fn a_write_that_lost_every_race_may_be_sent_again() {
+    let raw = ObjectStoreClient::in_memory("db").unwrap();
+    let (client, counts) = raw.counted();
+    let store = Arc::new(DatabaseStore::new(client));
+    let pack = DomainPack::parse(KT).unwrap();
+    create_database(&store, &pack, None, "creator")
+        .await
+        .unwrap();
+    let c = Arc::new(Committer::start(Arc::clone(&store), "w").await.unwrap());
+    let g = GroupCommitter::new(Arc::clone(&c));
+    let env = Env { store, c, g };
+    let lost = lose_every_race(raw, &counts);
+
+    let b = B::new().node("/s/1", "section", json!({}));
+    let op = GroupOp::new(b.0.clone(), alice());
+    let e = env.c.commit_wal_batch(op.clone()).await.unwrap_err();
+    assert!(is_retryable_conflict(&e), "{e:?}");
+    assert_eq!(lost.swap(0, Ordering::Relaxed), MAX_WAL_ATTEMPTS);
+
+    let feed = req(json!({"items": [item("/s/2", "Text.", json!({}))]}));
+    let e = env.sync(&feed).await.unwrap_err();
+    assert!(is_retryable_conflict(&e), "{e:?}");
+    assert_eq!(e.param(), None);
+    assert_eq!(lost.load(Ordering::Relaxed), MAX_WAL_ATTEMPTS);
+
+    counts.set_faults(None);
+    assert!(env.snap().await.resolve_uri("/s/1").is_none());
+    assert!(env.snap().await.resolve_uri("/s/2").is_none());
+    env.c.commit_wal_batch(op).await.unwrap();
+    env.ok(&feed).await;
+}
+
+#[tokio::test]
+async fn a_bulk_sync_that_lost_every_race_may_be_sent_again() {
+    let env = Env::new().await;
+    let feed = seed(&["/s/1"], &json!({}));
+    let out = execute_sync_bulk_with(&env.c, &feed, &alice(), |attempt| {
+        let other = seed(&[format!("/other/{attempt}").as_str()], &json!({}));
+        let c = &env.c;
+        async move { execute_sync_bulk(c, &other, &alice()).await.map(drop) }
+    })
+    .await;
+    let e = out.unwrap_err();
+    assert!(is_retryable_conflict(&e), "{e:?}");
+    assert!(env.snap().await.resolve_uri("/s/1").is_none());
+    execute_sync_bulk(&env.c, &feed, &alice()).await.unwrap();
 }
 
 #[tokio::test]

@@ -218,28 +218,6 @@ pub(super) fn added_counts(d: &SegmentData) -> BTreeMap<String, u64> {
     m
 }
 
-/// Appends every row of `src` to `dst`.
-pub(crate) fn append_rows(dst: &mut SegmentData, src: SegmentData) {
-    dst.nodes.extend(src.nodes);
-    dst.uri_aliases.extend(src.uri_aliases);
-    dst.node_state.extend(src.node_state);
-    dst.versions.extend(src.versions);
-    dst.text_blocks.extend(src.text_blocks);
-    dst.version_state.extend(src.version_state);
-    dst.passages.extend(src.passages);
-    for (k, v) in src.vectors {
-        dst.vectors.entry(k).or_default().extend(v);
-    }
-    dst.edges.extend(src.edges);
-    dst.edge_state.extend(src.edge_state);
-    dst.mentions.extend(src.mentions);
-    dst.mention_state.extend(src.mention_state);
-    dst.reviews.extend(src.reviews);
-    dst.acl_sets.extend(src.acl_sets);
-    dst.erasures.extend(src.erasures);
-    dst.withdrawals.extend(src.withdrawals);
-}
-
 /// What a write-ahead log flush or a compaction removes from and adds to
 /// the head's `lexical_stats`: the contributions of the replaced rows and
 /// of their replacement.

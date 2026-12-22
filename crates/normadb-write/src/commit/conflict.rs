@@ -37,6 +37,8 @@ use normadb_types::{
 use serde_json::json;
 
 use crate::commit::context::{edge_created_batch, edge_dst};
+use crate::commit::group::StateHash;
+use crate::commit::wal_commit::current_state_hash;
 
 /// Rules whose conflicts are cured by rebuilding on the new head.
 pub const RETRYABLE_CONFLICT_RULES: [&str; 3] = ["pack_changed", "touch_set", "stale_base"];
@@ -57,6 +59,22 @@ fn conflict(rule: &str, msg: String) -> NormaError {
         ErrorCode::Conflict,
         msg.clone(),
         vec![ErrorDetail::rule(rule, msg)],
+    )
+}
+
+/// The conflict of a commit that lost its race for the head to other
+/// writers. Nothing was written and nothing is wrong with the request, so
+/// it is retryable ([`is_retryable_conflict`]).
+#[cold]
+#[inline(never)]
+pub(crate) fn stale_base(msg: impl Into<String>) -> NormaError {
+    NormaError::with_details(
+        ErrorCode::Conflict,
+        msg,
+        vec![ErrorDetail::rule(
+            "stale_base",
+            "the head moved during the commit",
+        )],
     )
 }
 
@@ -154,6 +172,46 @@ pub fn touch_set_of(d: &SegmentData, snap: &dyn SnapshotView, pack: &DomainPack)
     t
 }
 
+/// Checks that every item of `txs` and `hashes` still has the state its
+/// caller read: `conflict` with a detail (rule `expect_tx` or
+/// `expect_state_hash`) for each one that does not.
+pub(crate) fn check_preconditions(
+    snap: &dyn SnapshotView,
+    txs: impl IntoIterator<Item = (TargetType, u64, u64)>,
+    hashes: &[StateHash],
+) -> Result<()> {
+    let mut details = Vec::new();
+    let mut stale = |rule: &str, what: &str, t: TargetType, id: u64, cur: Option<String>, want| {
+        let cur = cur.as_deref().unwrap_or("none");
+        let msg = format!("{what} is {cur}, expected {want}");
+        let target = json!({"type": crate::commit::target_type_name(t), "id": id});
+        details.push(ErrorDetail::rule(rule, msg).with_target(target));
+    };
+    for (t, id, want) in txs {
+        let cur = snap.state_tx(t, id).map(Tx::get);
+        if cur != Some(want) {
+            let cur = cur.map(|c| c.to_string());
+            stale("expect_tx", "state tx", t, id, cur, want.to_string());
+        }
+    }
+    for h in hashes {
+        let cur = current_state_hash(snap, h.target_type, h.target_id);
+        if cur != Some(h.state_hash) {
+            let (cur, want) = (cur.map(|c| c.to_string()), h.state_hash.to_string());
+            let rule = "expect_state_hash";
+            stale(rule, "state hash", h.target_type, h.target_id, cur, want);
+        }
+    }
+    if details.is_empty() {
+        return Ok(());
+    }
+    Err(NormaError::with_details(
+        ErrorCode::Conflict,
+        "a precondition no longer holds",
+        details,
+    ))
+}
+
 /// Checks `req` against the head `head` (spec 03 §7 step 2). `head_snap`
 /// is the state at `head`.
 pub(crate) async fn check_conflicts(
@@ -227,29 +285,8 @@ pub(crate) async fn check_conflicts(
             }
         }
     }
-    let mut details = Vec::new();
-    for (tt, id, expect) in &req.expect_txs {
-        let cur = head_snap.state_tx(*tt, *id);
-        if cur != Some(*expect) {
-            details.push(
-                ErrorDetail::rule(
-                    "expect_tx",
-                    format!(
-                        "state tx is {}, expected {expect}",
-                        cur.map_or_else(|| "none".to_owned(), |c| c.to_string())
-                    ),
-                )
-                .with_target(json!({"type": crate::commit::target_type_name(*tt), "id": id})),
-            );
-        }
-    }
-    if !details.is_empty() {
-        return Err(NormaError::with_details(
-            ErrorCode::Conflict,
-            "an expect_tx precondition no longer holds",
-            details,
-        ));
-    }
+    let expect_txs = req.expect_txs.iter().map(|(t, id, tx)| (*t, *id, tx.get()));
+    check_preconditions(head_snap, expect_txs, &[])?;
     if req.base_tx != head.tx {
         return Err(conflict(
             "stale_base",

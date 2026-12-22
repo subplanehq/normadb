@@ -1,206 +1,36 @@
 //! `POST /v1/db/{db}/reviews` and `POST /v1/db/{db}/erase` (spec 08 §6.3,
-//! §6.4), committed through the write-ahead log.
+//! §6.4), each one staged batch committed through the database's group
+//! committer.
 //!
-//! A plain review request (no idempotency key, no precondition, no
-//! `reject` to apply) is committed by the committer's own review
-//! operation. A request with any of those becomes a staged batch committed
-//! through the group committer: its reviews, plus, with `apply`, a state
-//! change to `verified` for every target whose review rules the reviews
-//! satisfy and to `rejected` for every target a `reject` refuses;
-//! preconditions are checked atomically with the commit. An erasure is
-//! always such a batch.
-
-use std::collections::BTreeSet;
-use std::time::Instant;
+//! The commit itself decides a review request on the state it lands on:
+//! with `apply` it moves every target whose review rules the reviews
+//! satisfy to `verified` and every other target a `reject` refuses to
+//! `rejected`. A plain request (no idempotency key, no precondition, no
+//! `reject` to apply) is answered in a shorter form.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use normadb_canonical::ReviewRow;
 use normadb_maint::run_erasure_pipeline;
-use normadb_pack::DomainPack;
-use normadb_types::{
-    EdgeId, ErrorCode, Identity, Lifecycle, MentionId, NormaError, Permission, TargetType, Tx,
-    Verdict, VersionId,
-};
+use normadb_types::{ErrorCode, Identity, Permission, TargetType, Tx, Verdict};
 use normadb_write::build::{
-    BatchMetadata, InputErasure, InputReview, InputStateChange, InputStatePatchSet, ItemRef,
-    SnapshotView, StagedBatch, TargetId, TargetRef,
+    BatchMetadata, InputErasure, InputReview, ItemRef, SnapshotView, StagedBatch, TargetId,
+    TargetRef,
 };
-use normadb_write::commit::{
-    request_digest, Committer, GroupOp, ReviewSubmission, ReviewTargetOutcome, ReviewsRequest,
-};
+use normadb_write::commit::{request_digest, Committer, GroupOp, ReviewMode};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::dto::{EraseBody, ReviewItem, ReviewsBody, TargetDto};
+use super::dto::{EraseBody, ReviewsBody, TargetDto};
 use super::idempotency::{batch_id_for, header_key, resolve_key};
-use super::mutate::{check_interactive_bytes, commit_op, MAX_INTERACTIVE_ROWS};
+use super::mutate::{check_interactive_bytes, commit_op, outcome_json, MAX_INTERACTIVE_ROWS};
 use super::{sha_hex, Reply, St, StrictJson};
 use crate::config::Role;
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{authorize, DbCtx, Need};
-use crate::state::AppState;
 
-fn verdict_name(v: Verdict) -> &'static str {
-    match v {
-        Verdict::Approve => "approve",
-        Verdict::Reject => "reject",
-    }
-}
-
-/// The current lifecycle, tier, author, kind and state `tx` of a target.
-/// The author is the committing principal, or `source.producer` for an item
-/// written before format 3.
-struct Item {
-    lifecycle: Lifecycle,
-    tier: String,
-    author: String,
-    kind: Option<String>,
-    variant: Option<String>,
-    state_tx: Tx,
-}
-
-fn item(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<Item> {
-    if snap.is_erased(t, id) {
-        return None;
-    }
-    match t {
-        TargetType::Version => {
-            let vid = VersionId::new(id)?;
-            if snap.version_withdrawn(vid) {
-                return None;
-            }
-            let row = snap.version_content(vid)?;
-            let s = snap.version_state(vid)?;
-            let kind = snap.node_content(row.node_id).map(|n| n.kind.clone());
-            Some(Item {
-                lifecycle: s.lifecycle,
-                tier: s.tier.clone(),
-                author: row.author().to_owned(),
-                kind,
-                variant: Some(row.variant.clone()),
-                state_tx: s.tx,
-            })
-        }
-        TargetType::Edge => {
-            let eid = EdgeId::new(id)?;
-            let row = snap.edge_content(eid)?;
-            let s = snap.edge_state(eid)?;
-            Some(Item {
-                lifecycle: s.lifecycle,
-                tier: s.tier.clone(),
-                author: row.author().to_owned(),
-                kind: Some(row.kind.clone()),
-                variant: None,
-                state_tx: s.tx,
-            })
-        }
-        TargetType::Mention => {
-            let mid = MentionId::new(id)?;
-            let row = snap.mention_content(mid)?;
-            let s = snap.mention_state(mid)?;
-            Some(Item {
-                lifecycle: s.lifecycle,
-                tier: String::new(),
-                author: row.author().to_owned(),
-                kind: row.expected_kind.clone(),
-                variant: None,
-                state_tx: s.tx,
-            })
-        }
-        TargetType::Node | TargetType::NodeAttrs => None,
-    }
-}
-
-/// One review as the rules read it.
-struct Rv<'a> {
-    verdict: &'a str,
-    tier: Option<&'a str>,
-    principal: &'a str,
-    class: &'a str,
-    tx: Tx,
-}
-
-impl<'a> From<&'a ReviewRow> for Rv<'a> {
-    fn from(r: &'a ReviewRow) -> Self {
-        Self {
-            verdict: &r.verdict,
-            tier: r.tier.as_deref(),
-            principal: &r.principal,
-            class: &r.principal_class,
-            tx: r.tx,
-        }
-    }
-}
-
-/// The outcome of the review rules for one target.
-struct Eval {
-    satisfied: bool,
-    blocked_by_reject: bool,
-    remaining: u32,
-}
-
-/// The review rules of spec 05 §8 for granting `tier` to `item` given
-/// `reviews` (every review of the target, the new ones included): every
-/// matching rule (one approval by anyone when none matches) and no reject
-/// after the last state change. The committer checks the same rules again
-/// at commit time (K7), so a disagreement can only reject the commit.
-fn evaluate(pack: &DomainPack, t: TargetType, item: &Item, tier: &str, reviews: &[Rv<'_>]) -> Eval {
-    let blocked_by_reject = reviews
-        .iter()
-        .any(|r| r.verdict == "reject" && r.tx > item.state_tx);
-    let rank = pack.tier_by_name(tier).unwrap_or(0);
-    let approvals: Vec<&Rv<'_>> = reviews
-        .iter()
-        .filter(|r| r.verdict == "approve")
-        .filter(|r| {
-            r.tier
-                .is_none_or(|x| pack.tier_by_name(x).unwrap_or(0) >= rank)
-        })
-        .collect();
-    let mut remaining = 0u32;
-    let mut failed = blocked_by_reject;
-    let rules = pack.review_rules_for(t, item.kind.as_deref(), item.variant.as_deref(), tier);
-    if rules.is_empty() {
-        if approvals.is_empty() {
-            remaining = 1;
-            failed = true;
-        }
-    } else {
-        for rule in rules {
-            let counted = approvals
-                .iter()
-                .filter(|r| {
-                    rule.allowed_classes
-                        .as_ref()
-                        .is_none_or(|c| c.iter().any(|x| x == r.class))
-                })
-                .filter(|r| !(rule.forbid_self_review && r.principal == item.author));
-            let n = if rule.distinct_principals {
-                counted.map(|r| r.principal).collect::<BTreeSet<_>>().len()
-            } else {
-                counted.count()
-            };
-            let n = u32::try_from(n).unwrap_or(u32::MAX);
-            if n < rule.min_approvals {
-                remaining = remaining.max(rule.min_approvals - n);
-                failed = true;
-            }
-        }
-    }
-    Eval {
-        satisfied: !failed,
-        blocked_by_reject,
-        remaining,
-    }
-}
-
-fn tier_ok(pack: &DomainPack, have: &str, want: &str) -> bool {
-    match (pack.tier_by_name(have), pack.tier_by_name(want)) {
-        (Some(h), Some(w)) => h >= w,
-        _ => have == want,
-    }
-}
+/// The members of the answer to an extended request that a plain one does
+/// not get.
+const EXTENDED_MEMBERS: [&str; 4] = ["assigned", "kind", "rejected", "state_hashes"];
 
 /// `e` with its `param` set to the review it is about, unless it names one:
 /// the staged `reviews` row its first violated rule names, or else the
@@ -210,28 +40,26 @@ fn locate_review(req: &ReviewsBody, mut e: ApiError) -> ApiError {
         return e;
     }
     let rule = e.error.rule();
-    let Some(target) = e
+    let row = |target: &Value| {
+        if target.get("table").and_then(Value::as_str) == Some("reviews") {
+            return usize::try_from(target.get("row")?.as_u64()?).ok();
+        }
+        let t: TargetType = target.get("type")?.as_str()?.parse().ok()?;
+        let id = target.get("id")?.as_u64()?;
+        req.reviews.iter().position(|r| {
+            r.target.target_type == t
+                && r.target.id == id
+                && (rule != Some("expect_tx") || r.expect_tx.is_some())
+                && (rule != Some("expect_state_hash") || r.expect_state_hash.is_some())
+        })
+    };
+    let Some(i) = e
         .error
         .details()
         .iter()
         .filter(|d| rule.is_none() || d.rule.as_deref() == rule)
-        .find_map(|d| d.target.as_ref())
+        .find_map(|d| row(d.target.as_ref()?))
     else {
-        return e;
-    };
-    let row = target
-        .get("row")
-        .filter(|_| target.get("table").and_then(Value::as_str) == Some("reviews"))
-        .and_then(Value::as_u64)
-        .and_then(|r| usize::try_from(r).ok());
-    let named = || {
-        let t: TargetType = target.get("type")?.as_str()?.parse().ok()?;
-        let id = target.get("id")?.as_u64()?;
-        req.reviews
-            .iter()
-            .position(|r| r.target.target_type == t && r.target.id == id)
-    };
-    let Some(i) = row.or_else(named) else {
         return e;
     };
     let field = match (e.error.code(), rule) {
@@ -244,7 +72,7 @@ fn locate_review(req: &ReviewsBody, mut e: ApiError) -> ApiError {
     e
 }
 
-/// Whether `body` needs the group-commit path.
+/// Whether `body` asks for the long form of the answer.
 fn is_extended(body: &ReviewsBody, key: Option<&String>) -> bool {
     key.is_some()
         || body.expected_head_tx.is_some()
@@ -279,44 +107,18 @@ pub(super) async fn reviews(
         ));
     }
     let key = resolve_key(header, req.idempotency_key.clone(), None)?;
-    if is_extended(&req, key.as_ref()) {
-        Box::pin(grouped_reviews(&st, &ctx, req, key.as_deref())).await
-    } else {
-        Box::pin(plain_reviews(&st, &ctx, req)).await
-    }
-}
-
-async fn plain_reviews(st: &AppState, ctx: &DbCtx, req: ReviewsBody) -> ApiResult<Reply> {
-    let request = ReviewsRequest {
-        reviews: req
-            .reviews
-            .iter()
-            .map(|r| ReviewSubmission {
-                target_type: r.target.target_type,
-                target_id: r.target.id,
-                verdict: verdict_name(r.verdict).to_owned(),
-                tier: r.tier.clone(),
-                note: r.note.clone(),
-            })
-            .collect(),
-        apply: req.apply,
-    };
-    let started = Instant::now();
-    let c = ctx.db.committer().await?;
-    let submit = || async {
-        c.submit_reviews_wal(request.clone(), &ctx.identity)
-            .await
-            .map_err(|e| locate_review(&req, e.into()))
-    };
-    let out = ctx.db.flush_and_retry(&c, submit).await?;
-    ctx.db.note_wal_written();
-    ctx.db.record_commit("reviews", started);
-    st.mark_dirty(&ctx.db.name);
-    ctx.db.observe_tx(out.tx);
-    let mut v =
-        serde_json::to_value(&out).map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
-    if let Value::Object(o) = &mut v {
-        o.insert("idempotent_replay".to_owned(), Value::Bool(false));
+    let op = review_op(&ctx.identity, &req, key.as_deref())?;
+    let out = commit_op(&st, &ctx, op, "reviews")
+        .await
+        .map_err(|e| locate_review(&req, e))?;
+    let mut v = outcome_json(&out);
+    let reviewed = serde_json::to_value(&out.reviews)
+        .map_err(|e| ApiError::new(ErrorCode::Corrupt, e.to_string()))?;
+    if let (Value::Object(o), Value::Object(reviewed)) = (&mut v, reviewed) {
+        o.extend(reviewed);
+        if !is_extended(&req, key.as_ref()) {
+            o.retain(|k, _| !EXTENDED_MEMBERS.contains(&k.as_str()));
+        }
     }
     Reply::json(StatusCode::OK, &v, Some(out.tx.get()))
 }
@@ -328,61 +130,8 @@ struct ReviewsDigest<'a> {
     reviews: &'a [InputReview],
 }
 
-/// The plan of a grouped review request.
-struct Plan {
-    op: GroupOp,
-    targets: Vec<(TargetType, u64, String, Eval)>,
-}
-
-fn plan_reviews(
-    pack: &DomainPack,
-    snap: &dyn SnapshotView,
-    identity: &Identity,
-    req: &ReviewsBody,
-    key: Option<&str>,
-) -> ApiResult<Plan> {
-    if req.reviews.is_empty() {
-        return Err(ApiError::invalid_with(
-            "no reviews",
-            Some("reviews"),
-            "send at least one review",
-        ));
-    }
-    let next_tx = snap
-        .as_of()
-        .and_then(Tx::checked_next)
-        .ok_or_else(|| ApiError::invalid("tx overflow"))?;
-    let mut order: Vec<(TargetType, u64)> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (i, r) in req.reviews.iter().enumerate() {
-        let (t, id) = (r.target.target_type, r.target.id);
-        let Some(it) = item(snap, t, id) else {
-            return Err(
-                NormaError::new(ErrorCode::NotFound, format!("{t} {id} does not exist"))
-                    .with_param(format!("reviews[{i}].target"))
-                    .into(),
-            );
-        };
-        if let Some(expect) = r.expect_tx {
-            if it.state_tx.get() != expect {
-                return Err(NormaError::with_details(
-                    ErrorCode::Conflict,
-                    "a precondition no longer holds",
-                    vec![normadb_types::ErrorDetail::rule(
-                        "expect_tx",
-                        format!("state tx is {}, expected {expect}", it.state_tx),
-                    )
-                    .with_target(json!({"type": t, "id": id}))],
-                )
-                .with_param(format!("reviews[{i}].expect_tx"))
-                .into());
-            }
-        }
-        if seen.insert((t, id)) {
-            order.push((t, id));
-        }
-    }
-    let meta = BatchMetadata {
+fn review_op(identity: &Identity, req: &ReviewsBody, key: Option<&str>) -> ApiResult<GroupOp> {
+    let mut batch = StagedBatch::new(BatchMetadata {
         batch_id: batch_id_for(&identity.principal, key)?,
         producer: identity.principal.clone(),
         producer_version: None,
@@ -390,8 +139,7 @@ fn plan_reviews(
         created_by_principal: Some(identity.principal.clone()),
         created_by_class: Some(identity.principal_class.clone()),
         import: false,
-    };
-    let mut batch = StagedBatch::new(meta);
+    });
     batch.reviews = req
         .reviews
         .iter()
@@ -415,75 +163,11 @@ fn plan_reviews(
             request_digest("reviews", &body)
         })
         .transpose()?;
-    let mut targets = Vec::with_capacity(order.len());
-    for (t, id) in order {
-        let it = item(snap, t, id).ok_or_else(|| ApiError::not_found(format!("{t} {id}")))?;
-        let mine: Vec<&ReviewItem> = req
-            .reviews
-            .iter()
-            .filter(|r| r.target.target_type == t && r.target.id == id)
-            .collect();
-        let want = mine
-            .iter()
-            .filter(|r| r.verdict == Verdict::Approve)
-            .find_map(|r| r.tier.clone())
-            .unwrap_or_else(|| it.tier.clone());
-        let existing = snap.reviews(t, id);
-        let mut all: Vec<Rv<'_>> = existing.iter().map(Rv::from).collect();
-        all.extend(mine.iter().map(|r| Rv {
-            verdict: verdict_name(r.verdict),
-            tier: r.tier.as_deref(),
-            principal: &identity.principal,
-            class: &identity.principal_class,
-            tx: next_tx,
-        }));
-        let already = it.lifecycle == Lifecycle::Verified
-            && (t == TargetType::Mention || tier_ok(pack, &it.tier, &want));
-        let eval = if already {
-            Eval {
-                satisfied: true,
-                blocked_by_reject: false,
-                remaining: 0,
-            }
-        } else {
-            evaluate(
-                pack,
-                t,
-                &it,
-                if t == TargetType::Mention { "" } else { &want },
-                &all,
-            )
-        };
-        let item_target = t == TargetType::Version || t == TargetType::Edge;
-        if req.apply && item_target && !already {
-            let rejects = mine.iter().any(|r| r.verdict == Verdict::Reject);
-            let set = if eval.satisfied && it.lifecycle.can_transition_to(Lifecycle::Verified) {
-                Some(InputStatePatchSet {
-                    lifecycle: Some(Lifecycle::Verified),
-                    tier: (want != it.tier).then(|| want.clone()),
-                    ..InputStatePatchSet::default()
-                })
-            } else if rejects && it.lifecycle.can_transition_to(Lifecycle::Rejected) {
-                Some(InputStatePatchSet {
-                    lifecycle: Some(Lifecycle::Rejected),
-                    ..InputStatePatchSet::default()
-                })
-            } else {
-                None
-            };
-            if let Some(set) = set {
-                batch.state_changes.push(InputStateChange {
-                    target: TargetId { target_type: t, id },
-                    set,
-                    correction: None,
-                    state_note: None,
-                    expect_tx: Some(it.state_tx.get()),
-                });
-            }
-        }
-        targets.push((t, id, want, eval));
-    }
-    let mut op = GroupOp::new(batch, identity.clone());
+    let mut op = GroupOp::new(batch, identity.clone()).with_reviews(if req.apply {
+        ReviewMode::Apply
+    } else {
+        ReviewMode::Record
+    });
     op.request_digest = digest;
     if let Some(t) = req.expected_head_tx {
         op = op.with_expected_head_tx(Tx::new(t).ok_or_else(|| {
@@ -495,83 +179,15 @@ fn plan_reviews(
         })?);
     }
     for r in &req.reviews {
+        let (t, id) = (r.target.target_type, r.target.id);
+        if let Some(tx) = r.expect_tx {
+            op = op.with_expect_tx(t, id, tx);
+        }
         if let Some(h) = r.expect_state_hash {
-            op = op.with_expect_state_hash(r.target.target_type, r.target.id, h);
+            op = op.with_expect_state_hash(t, id, h);
         }
     }
-    Ok(Plan { op, targets })
-}
-
-async fn grouped_reviews(
-    st: &AppState,
-    ctx: &DbCtx,
-    req: ReviewsBody,
-    key: Option<&str>,
-) -> ApiResult<Reply> {
-    let (head, _) = ctx.db.head().await?;
-    let pack = ctx.db.store.read_pack(&head.pack).await?;
-    drop(head);
-    let plan = {
-        let state = ctx.db.head_state().await?;
-        plan_reviews(&pack, state.snapshot(), &ctx.identity, &req, key)?
-    };
-    let out = commit_op(st, ctx, plan.op, "reviews")
-        .await
-        .map_err(|e| locate_review(&req, e))?;
-    let state = ctx.db.head_state().await?;
-    let snap = state.snapshot();
-    let mut used = BTreeSet::new();
-    let mut review_ids = Vec::with_capacity(req.reviews.len());
-    for r in &req.reviews {
-        let rows = snap.reviews(r.target.target_type, r.target.id);
-        let found = rows.iter().find(|x| {
-            x.tx == out.tx
-                && x.principal == ctx.identity.principal
-                && x.verdict == verdict_name(r.verdict)
-                && !used.contains(&x.review_id)
-        });
-        if let Some(x) = found {
-            used.insert(x.review_id);
-            review_ids.push(x.review_id);
-        }
-    }
-    let targets: Vec<ReviewTargetOutcome> = plan
-        .targets
-        .into_iter()
-        .map(|(t, id, want, eval)| {
-            let now = item(snap, t, id);
-            let verified = now.as_ref().is_some_and(|i| {
-                i.lifecycle == Lifecycle::Verified
-                    && (t == TargetType::Mention || tier_ok(&pack, &i.tier, &want))
-            });
-            ReviewTargetOutcome {
-                target_type: t,
-                target_id: id,
-                verified,
-                remaining_approvals: if verified || eval.satisfied {
-                    0
-                } else {
-                    eval.remaining.max(1)
-                },
-                blocked_by_reject: eval.blocked_by_reject,
-            }
-        })
-        .collect();
-    let rejected: Vec<Value> = targets
-        .iter()
-        .filter(|t| {
-            item(snap, t.target_type, t.target_id)
-                .is_some_and(|i| i.lifecycle == Lifecycle::Rejected)
-        })
-        .map(|t| json!({"type": t.target_type, "id": t.target_id}))
-        .collect();
-    let mut v = super::mutate::outcome_json(&out);
-    if let Value::Object(o) = &mut v {
-        o.insert("review_ids".to_owned(), json!(review_ids));
-        o.insert("targets".to_owned(), json!(targets));
-        o.insert("rejected".to_owned(), Value::Array(rejected));
-    }
-    Reply::json(StatusCode::OK, &v, Some(out.tx.get()))
+    Ok(op)
 }
 
 /// Refuses an erasure of nothing, of an unknown item (`not_found`) or of

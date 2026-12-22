@@ -10,7 +10,7 @@ use normadb_write::build::segment::{
     sort_segment_data, write_segment_to_store_streamed, EmptyContext, LoadScope, SegmentData,
     SidecarBuildContext, DEFAULT_MAX_SEGMENT_PASSAGES,
 };
-use normadb_write::build::{PackAnalyzers, ReservationRequest};
+use normadb_write::build::ReservationRequest;
 use normadb_write::commit::{Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +153,6 @@ async fn write_output(
     store: &DatabaseStore,
     base: &Manifest,
     pack: &DomainPack,
-    analyzers: &PackAnalyzers,
     data: &mut SegmentData,
     others: &[(SegmentId, &SegmentData)],
     out: OutputSpec,
@@ -171,15 +170,7 @@ async fn write_output(
             None => SidecarBuildContext::derive(data, &EmptyContext)?,
         };
         sort_segment_data(data, &ctx.valid_from_map())?;
-        build_all_sidecars_streamed(
-            data,
-            &ctx,
-            pack,
-            analyzers,
-            base.layout_epoch,
-            out.id,
-            &location,
-        )
+        build_all_sidecars_streamed(data, &ctx, pack, base.layout_epoch, out.id, &location)
     })?;
     let stats = std::mem::take(&mut sidecars.lexical_stats);
     let entry = Box::pin(write_segment_to_store_streamed(
@@ -272,13 +263,12 @@ pub async fn execute_compaction(
             protected.add(d, &snap);
         }
     });
-    let analyzers = PackAnalyzers::compile(&pack)?;
     let mut stats = LexicalStatsDelta::default();
     let mut data = SegmentData::default();
     for s in base.segments.iter().filter(|s| inputs.contains(&s.id)) {
         let d = load_segment_data(store, s, LoadScope::All).await?;
         in_place(|| {
-            add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, &d)?);
+            add_stats(&mut stats.removed, &lexical_stats_only(&pack, &d)?);
             data.append(d);
             Ok::<_, NormaError>(())
         })?;
@@ -308,7 +298,7 @@ pub async fn execute_compaction(
         tx_max,
     };
     let built = Box::pin(write_output(
-        store, &base, &pack, &analyzers, &mut data, &others, output,
+        store, &base, &pack, &mut data, &others, output,
     ))
     .await?;
     drop(others);
@@ -389,12 +379,11 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
     data.extend(load_segment_map(store, &further, LoadScope::All).await?);
     meta.retain(|id, _| !inputs.contains(id));
 
-    let analyzers = PackAnalyzers::compile(&pack)?;
     let mut stats = LexicalStatsDelta::default();
     let mut removed_content = RemovedContent::default();
     for d in data.values_mut() {
         in_place(|| {
-            add_stats(&mut stats.removed, &lexical_stats_only(&analyzers, d)?);
+            add_stats(&mut stats.removed, &lexical_stats_only(&pack, d)?);
             removed_content.absorb(strip_removed_content(d, &removal));
             Ok::<_, NormaError>(())
         })?;
@@ -436,10 +425,7 @@ async fn execute_rehome(committer: &Committer, plan: &CompactionPlan) -> Result<
             .chain(before.iter().chain(after.iter()).map(|(o, d)| (o.id, d)))
             .collect();
         others.sort_by_key(|(id, _)| *id);
-        let built = Box::pin(write_output(
-            store, &base, &pack, &analyzers, cur, &others, *spec,
-        ))
-        .await?;
+        let built = Box::pin(write_output(store, &base, &pack, cur, &others, *spec)).await?;
         if let Some((entry, contributed)) = built {
             add_stats(&mut stats.added, &contributed);
             rows.nodes = rows.nodes.saturating_add(entry.rows.nodes);

@@ -27,7 +27,7 @@ use normadb_write::build::segment::{
     build_all_sidecars_streamed, lexical_stats_only, load_wal_data, sort_segment_data,
     write_segment_to_store_streamed, EmptyContext, SegmentData, SidecarBuildContext,
 };
-use normadb_write::build::{PackAnalyzers, ReservationRequest};
+use normadb_write::build::ReservationRequest;
 use normadb_write::commit::{is_flush_removal_conflict, Committer, LexicalStatsDelta};
 use serde::{Deserialize, Serialize};
 
@@ -320,10 +320,9 @@ async fn build_and_commit(committer: &Committer, plan: &WalFlushPlan) -> Result<
         data.append(load_wal_data(store, w).await?);
     }
     let removal = Removal::for_rows(&data, &*snap);
-    let analyzers = PackAnalyzers::compile(&pack)?;
     let mut stats = LexicalStatsDelta::default();
     if !removal.is_empty() {
-        stats.removed = lexical_stats_only(&analyzers, &data)?;
+        stats.removed = lexical_stats_only(&pack, &data)?;
     }
     let removed_content = strip_removed_content(&mut data, &removal);
     let stripped = Removal::for_rows(&data, &*snap);
@@ -342,15 +341,7 @@ async fn build_and_commit(committer: &Committer, plan: &WalFlushPlan) -> Result<
             None => SidecarBuildContext::derive(&data, &EmptyContext)?,
         };
         sort_segment_data(&mut data, &ctx.valid_from_map())?;
-        build_all_sidecars_streamed(
-            &data,
-            &ctx,
-            &pack,
-            &analyzers,
-            head.layout_epoch,
-            out_id,
-            &location,
-        )
+        build_all_sidecars_streamed(&data, &ctx, &pack, head.layout_epoch, out_id, &location)
     })?;
     if !removal.is_empty() {
         stats.added = std::mem::take(&mut sidecars.lexical_stats);

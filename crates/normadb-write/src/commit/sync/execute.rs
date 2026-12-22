@@ -1,27 +1,17 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::build::{
-    plan_batch, AssignedIds, BatchMetadata, CompactSnapshot, IdRange, IdReservation,
-    ReservationRequest, SegmentData, SnapshotView, StagedBatch,
-};
+use crate::build::{AssignedIds, BatchMetadata, CompactSnapshot, SnapshotView, StagedBatch};
 use normadb_pack::DomainPack;
-use normadb_store::{DatabaseStore, Manifest, NextIds};
+use normadb_store::Manifest;
 use normadb_types::{
-    BatchId, ErrorCode, ErrorDetail, Identity, NormaError, Result, SegmentId, Sha256, TargetType,
-    VersionId,
+    BatchId, ErrorCode, ErrorDetail, Identity, NormaError, Result, Sha256, TargetType,
 };
 
-use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
-use crate::commit::committer::{
-    estimate_ids, head_adjacency, head_attrs, CommitOutcome, Committer, StageOptions,
-    MAX_BUILD_ATTEMPTS,
-};
-use crate::commit::context::{load_older_texts, policy_of, Adjacency, AdjacencySpec};
+use crate::commit::committer::{CommitOutcome, Committer, StageOptions, MAX_BUILD_ATTEMPTS};
+use crate::commit::conflict::stale_base;
 use crate::commit::group::{GroupCommitOutcome, GroupCommitter, GroupOp, StateHash};
-use crate::commit::triggers::run_triggers;
-use crate::commit::validate::{validate, ValidationInput, ValidationMode};
-use crate::commit::wal_commit::{current_state_hash, MAX_WAL_ATTEMPTS};
+use crate::commit::wal_commit::{current_state_hash, WalInput, MAX_WAL_ATTEMPTS};
 
 use super::plan::plan_sync_as;
 use super::types::{
@@ -42,7 +32,8 @@ use super::types::{
 /// another committer; `conflict` with rule `expected_head_tx` when the head
 /// is not `expected_head_tx`, and with rule
 /// [`IDEMPOTENCY_MISMATCH_RULE`](crate::commit::IDEMPOTENCY_MISMATCH_RULE) when the
-/// key was committed with another request; and the commit's own errors
+/// key was committed with another request; `conflict` with rule `stale_base`
+/// when the head moved during every attempt; and the commit's own errors
 /// (invariant or review violations, `unavailable`, store errors).
 pub async fn execute_sync_wal(
     group: &GroupCommitter,
@@ -70,7 +61,6 @@ pub async fn execute_sync_wal(
     if keyed_commit_exists(committer, req, &batch_id).await? {
         return Box::pin(replay(batch_id)).await;
     }
-    let mut last = None;
     for _ in 0..MAX_WAL_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
         committer
@@ -91,11 +81,11 @@ pub async fn execute_sync_wal(
         op.request_digest = digest;
         match Box::pin(group.submit(op)).await {
             Ok(o) => return Ok(SyncOutcome::committed(o, plan.counts)),
-            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
+            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => {}
             Err(e) => return Err(locator.locate(e)),
         }
     }
-    Err(last.unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "sync attempts exhausted")))
+    Err(stale_base("sync attempts exhausted"))
 }
 
 /// Runs a sync through the staged segment path
@@ -110,8 +100,8 @@ pub async fn execute_sync_wal(
 /// # Errors
 ///
 /// The errors of [`plan_sync_as`]; `conflict` with rule `expected_head_tx`
-/// when the head is not `expected_head_tx` (or still moves after the last
-/// attempt), and with rule
+/// when the head is not `expected_head_tx`, with rule `stale_base` when the
+/// head moved during every attempt, and with rule
 /// [`IDEMPOTENCY_MISMATCH_RULE`](crate::commit::IDEMPOTENCY_MISMATCH_RULE) when the
 /// key was committed with another request; and the errors of
 /// [`Committer::stage_build_and_commit_with`].
@@ -161,7 +151,6 @@ where
     if keyed_commit_exists(committer, req, &batch_id).await? {
         return Box::pin(replay(batch_id)).await;
     }
-    let mut last = None;
     for attempt in 0..MAX_BUILD_ATTEMPTS {
         let head = Box::pin(head_of(committer)).await?;
         committer
@@ -188,11 +177,11 @@ where
                 drop(snap);
                 return Ok(SyncOutcome::bulk(o, plan.counts, hashes));
             }
-            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => last = Some(e),
+            Err(e) if req.expected_head_tx.is_none() && is_head_moved(&e) => {}
             Err(e) => return Err(plan.locator().locate(e)),
         }
     }
-    Err(last.unwrap_or_else(|| NormaError::new(ErrorCode::Conflict, "sync attempts exhausted")))
+    Err(stale_base("sync attempts exhausted"))
 }
 
 impl SyncOutcome {
@@ -260,7 +249,7 @@ impl SyncOutcome {
 struct Head {
     manifest: Arc<Manifest>,
     sha: Sha256,
-    pack: DomainPack,
+    pack: Arc<DomainPack>,
     snap: Arc<CompactSnapshot>,
 }
 
@@ -338,120 +327,36 @@ fn state_hashes_of(
         .collect()
 }
 
+/// Plans and checks the sync as a group of one operation that is never
+/// published, so it reports what committing it would.
 async fn dry_run(
     committer: &Committer,
     req: &SyncRequest,
     identity: &Identity,
     batch_id: BatchId,
 ) -> Result<SyncOutcome> {
-    let (head, pack, snap, adj, attrs, floor) = {
-        let mut st = committer.lock().await;
-        let (head, sha) = committer.load_head(&mut st).await?;
-        let snap = committer.head_snapshot(&mut st, &head, sha).await?;
-        let pack = committer.store().read_pack(&head.pack).await?;
-        let adj = head_adjacency(&mut st, &snap, &AdjacencySpec::from_pack(&pack));
-        let attrs = head_attrs(&mut st, &snap, &AttrIndexSpec::from_pack(&pack));
-        let floor = st.wal_floor;
-        drop(st);
-        (head, pack, snap, adj, attrs, floor)
-    };
+    let mut st = committer.lock().await;
+    let (head, sha) = committer.load_head(&mut st).await?;
+    let pack = committer.store().read_pack(&head.pack).await?;
+    let mut group = committer.open_group(&mut st, &head, sha, &pack).await?;
+    drop(st);
     committer.check_pin(&head, req.expected_head_tx).await?;
-    let plan = plan_sync_as(&pack, &*snap, req, identity, batch_id)?;
+    let plan = plan_sync_as(&pack, &*group.pre, req, identity, batch_id)?;
     let mut out = SyncOutcome::dry(&plan);
     if plan.is_empty {
         return Ok(out);
     }
-    let probe = Probe {
-        store: committer.store(),
-        wal_id: SegmentId::try_new(head.next.segment_id.max(floor))?,
-        head: &head,
-        pack: &pack,
-        snap: &snap,
-        adj: &adj,
-        attrs: &attrs,
-    };
-    let (assigned, triggered, violations) = Box::pin(probe.evaluate(&plan.batch, identity)).await?;
-    out.assigned = assigned;
-    out.triggered = triggered;
-    out.violations = violations;
-    Ok(out)
-}
-
-struct Probe<'a> {
-    store: &'a DatabaseStore,
-    wal_id: SegmentId,
-    head: &'a Manifest,
-    pack: &'a DomainPack,
-    snap: &'a CompactSnapshot,
-    adj: &'a Adjacency,
-    attrs: &'a AttrIndex,
-}
-
-impl Probe<'_> {
-    async fn evaluate(
-        &self,
-        batch: &StagedBatch,
-        identity: &Identity,
-    ) -> Result<(AssignedIds, u64, Vec<ErrorDetail>)> {
-        let (head, pack) = (self.head, self.pack);
-        let tx = head
-            .tx
-            .checked_next()
-            .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
-        let wal_id = self.wal_id;
-        let mut tent = CompactSnapshot::clone(self.snap);
-        tent.set_supersession_policy(policy_of(pack));
-        tent.advance_as_of(tx)?;
-        let reservation = reservation_for(&head.next, &estimate_ids(batch), wal_id)?;
-        let planned = plan_batch(batch, pack, &tent, tx, reservation, identity)?;
-        let data = planned.data;
-        let spans = foreign_spans(&data);
-        let older = load_older_texts(self.store, &tent, &head.segments, &head.wal, &spans).await?;
-        let existing = crate::commit::context::load_existing_passages(
-            self.store,
-            &head.segments,
-            &head.wal,
-            None,
-            &data,
-        )
-        .await?;
-        let mut post = tent.clone();
-        post.apply_segment_data(wal_id, &data);
-        let adj = self.adj.advanced(&tent, &post, &[&data]);
-        let attrs = self.attrs.advanced(&tent, &post, &[&data]);
-        let checked = validate(&ValidationInput {
-            pack,
-            pre: &tent,
-            post: &post,
-            adj: &adj,
-            pre_attrs: self.attrs,
-            attrs: &attrs,
-            data: &data,
-            tx,
-            head_next: &head.next,
-            reservation: None,
-            segment_id: wal_id,
-            older_texts: &older,
-            existing: &existing,
-            mode: ValidationMode::Full,
-        });
-        let (triggered, violations) = match checked {
-            Ok(()) => match run_triggers(
-                pack,
-                &tent,
-                &post,
-                &adj,
-                &data,
-                tx,
-                batch.meta.batch_id.as_str(),
-            ) {
-                Ok(t) => (t.triggered_count(), Vec::new()),
-                Err(e) => (0, violations_of(e)?),
-            },
-            Err(e) => (0, violations_of(e)?),
-        };
-        Ok((planned.assigned, triggered, violations))
+    let locator = plan.locator();
+    let op = GroupOp::new(plan.batch, identity.clone());
+    let planned = group
+        .plan(0, &WalInput::Staged(&op))
+        .map_err(|e| locator.locate(e))?;
+    out.assigned = planned.admitted.assigned.clone();
+    match group.accept(planned).await {
+        Ok(a) => out.triggered = a.triggered,
+        Err(e) => out.violations = violations_of(e)?,
     }
+    Ok(out)
 }
 
 fn violations_of(e: NormaError) -> Result<Vec<ErrorDetail>> {
@@ -475,45 +380,4 @@ fn violations_of(e: NormaError) -> Result<Vec<ErrorDetail>> {
         | ErrorCode::Unavailable
         | ErrorCode::Corrupt => Err(e),
     }
-}
-
-fn reservation_for(
-    next: &NextIds,
-    est: &ReservationRequest,
-    wal_id: SegmentId,
-) -> Result<IdReservation> {
-    let range = |start: u64, n: u64| -> Result<IdRange> {
-        let end = start
-            .checked_add(n)
-            .ok_or_else(|| NormaError::invalid_request("ID mark overflow"))?;
-        Ok(IdRange { start, end })
-    };
-    Ok(IdReservation {
-        node_id: range(u64::from(next.node_id), est.node_id)?,
-        version_id: range(next.version_id, est.version_id)?,
-        edge_id: range(next.edge_id, est.edge_id)?,
-        mention_id: range(next.mention_id, est.mention_id)?,
-        review_id: range(next.review_id, est.review_id)?,
-        acl_set_id: range(u64::from(next.acl_set_id), est.acl_set_id)?,
-        segment_id: range(wal_id.get(), 1)?,
-    })
-}
-
-fn foreign_spans(data: &SegmentData) -> BTreeSet<VersionId> {
-    let own: BTreeSet<VersionId> = data.versions.iter().map(|v| v.version_id).collect();
-    let mut spans: BTreeSet<VersionId> = BTreeSet::new();
-    for v in &data.versions {
-        spans.extend(v.evidence.iter().map(|s| s.version_id));
-    }
-    for e in &data.edges {
-        spans.extend(
-            e.evidence
-                .iter()
-                .chain(e.target_span.iter())
-                .map(|s| s.version_id),
-        );
-    }
-    spans.extend(data.mentions.iter().map(|m| m.span.version_id));
-    spans.retain(|v| !own.contains(v));
-    spans
 }

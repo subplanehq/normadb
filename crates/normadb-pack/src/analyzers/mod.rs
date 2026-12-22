@@ -42,7 +42,7 @@ mod registry;
 mod tables;
 mod tokenizer;
 
-pub(crate) use atomic::compile_pattern;
+pub(crate) use atomic::{compile_pattern, CompiledPattern};
 pub use atomic::{AtomicPatternSpec, NormalizeMode};
 pub use error::{AnalyzerError, Result};
 pub use filters::Filter;

@@ -1,5 +1,5 @@
-//! Committer operations beyond plain ingest: reviews, rollback, pack
-//! changes, settings and compaction (spec 03 §8–§10, spec 08 §6).
+//! Committer operations beyond plain ingest: rollback, pack changes,
+//! settings and compaction (spec 03 §8–§10, spec 08 §6).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,85 +7,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::build::snapshot::MentionEntry;
 use crate::build::{AssignedIds, SegmentData, SnapshotView};
 use normadb_canonical::{
-    EdgeStateRow, MentionStateRow, NodeStateRow, ReviewRow, VersionStateRow, WithdrawalRow,
+    EdgeStateRow, MentionStateRow, NodeStateRow, VersionStateRow, WithdrawalRow,
 };
-use normadb_pack::DomainPack;
 use normadb_store::{Manifest, SegmentEntry};
 use normadb_types::{
-    BatchId, CommitKind, DbSettings, ErrorCode, ErrorDetail, Identity, Lifecycle, NormaError,
-    Permission, Result, ReviewId, SegmentId, Sha256, TargetType, Tx,
+    BatchId, CommitKind, DbSettings, ErrorCode, ErrorDetail, Identity, NormaError, Permission,
+    Result, SegmentId, Sha256, Tx,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::commit::changelog::ChangeEntry;
 use crate::commit::committer::{CommitOutcome, Committer, FactCommit, MainSegment};
-use crate::commit::context::{edge_alive, node_kind, version_alive};
 use crate::commit::patches::materialize_patches;
-use crate::commit::reviews::{evaluate, ReviewSubject};
 use crate::commit::validate::ValidationMode;
 use crate::commit::wal_commit::LexicalStatsDelta;
-
-/// One review in a `POST /reviews` request (spec 08 §6.4).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSubmission {
-    /// What is reviewed.
-    pub target_type: TargetType,
-    /// The reviewed item.
-    pub target_id: u64,
-    /// `approve` or `reject`.
-    pub verdict: String,
-    /// Tier granted on approval (`None`: the item's current tier).
-    #[serde(default)]
-    pub tier: Option<String>,
-    /// Free-form note.
-    #[serde(default)]
-    pub note: Option<String>,
-}
-
-/// A `POST /reviews` request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewsRequest {
-    /// The reviews, recorded in this order.
-    pub reviews: Vec<ReviewSubmission>,
-    /// When true, every target whose review rules are now satisfied is
-    /// moved to `verified` in the same commit.
-    #[serde(default)]
-    pub apply: bool,
-}
-
-/// What happened to one reviewed target.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewTargetOutcome {
-    /// The target type.
-    pub target_type: TargetType,
-    /// The target.
-    pub target_id: u64,
-    /// Whether the target is verified (at the requested tier) after the
-    /// commit.
-    pub verified: bool,
-    /// Further approvals the review rules need (0 when satisfied).
-    pub remaining_approvals: u32,
-    /// Whether a reject after the last state change blocks verification.
-    pub blocked_by_reject: bool,
-}
-
-/// The result of `POST /reviews`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewsOutcome {
-    /// The commit.
-    pub tx: Tx,
-    /// Its manifest hash.
-    pub manifest_sha256: Sha256,
-    /// The batch the commit recorded.
-    pub batch_id: BatchId,
-    /// IDs of the recorded reviews, in request order.
-    pub review_ids: Vec<ReviewId>,
-    /// One entry per distinct target, in first-mention order.
-    pub targets: Vec<ReviewTargetOutcome>,
-    /// State rows produced by triggers.
-    pub triggered: u64,
-}
 
 fn require(identity: &Identity, p: Permission) -> Result<()> {
     if identity.permissions.contains(&p) || identity.permissions.contains(&Permission::Admin) {
@@ -98,10 +33,6 @@ fn require(identity: &Identity, p: Permission) -> Result<()> {
     }
 }
 
-fn tt_name(t: TargetType) -> &'static str {
-    crate::commit::target_type_name(t)
-}
-
 fn conflict(rule: &str, msg: impl Into<String>, target: serde_json::Value) -> NormaError {
     let msg = msg.into();
     NormaError::with_details(
@@ -111,315 +42,7 @@ fn conflict(rule: &str, msg: impl Into<String>, target: serde_json::Value) -> No
     )
 }
 
-/// Current lifecycle, tier, author, kind, variant and last state tx of an
-/// item.
-struct ItemInfo {
-    lifecycle: Lifecycle,
-    tier: String,
-    author: String,
-    kind: Option<String>,
-    variant: Option<String>,
-    state_tx: Option<Tx>,
-}
-fn item_info(snap: &dyn SnapshotView, t: TargetType, id: u64) -> Option<ItemInfo> {
-    match t {
-        TargetType::Version => {
-            let vid = normadb_types::VersionId::new(id)?;
-            let e = snap.version(vid)?;
-            let row = e.row()?;
-            let s = e.state()?;
-            if !version_alive(snap, vid) {
-                return None;
-            }
-            Some(ItemInfo {
-                lifecycle: s.lifecycle,
-                tier: s.tier.clone(),
-                author: row.author().to_owned(),
-                kind: node_kind(snap, row.node_id).map(Cow::into_owned),
-                variant: Some(row.variant.clone()),
-                state_tx: Some(s.tx),
-            })
-        }
-        TargetType::Edge => {
-            let eid = normadb_types::EdgeId::new(id)?;
-            let e = snap.edge(eid)?;
-            let row = e.row()?;
-            let s = e.state()?;
-            if !edge_alive(snap, eid) {
-                return None;
-            }
-            Some(ItemInfo {
-                lifecycle: s.lifecycle,
-                tier: s.tier.clone(),
-                author: row.author().to_owned(),
-                kind: Some(row.kind.clone()),
-                variant: None,
-                state_tx: Some(s.tx),
-            })
-        }
-        TargetType::Mention => {
-            let mid = normadb_types::MentionId::new(id)?;
-            let e = snap.mention(mid)?;
-            let row = e.row()?;
-            let s = e.state()?;
-            if snap.is_erased(TargetType::Mention, id)
-                || crate::commit::context::mention_created_batch(snap, mid)
-                    .is_some_and(|b| snap.is_withdrawn(&b))
-            {
-                return None;
-            }
-            Some(ItemInfo {
-                lifecycle: s.lifecycle,
-                tier: String::new(),
-                author: row.author().to_owned(),
-                kind: row.expected_kind.clone(),
-                variant: None,
-                state_tx: Some(s.tx),
-            })
-        }
-        TargetType::Node | TargetType::NodeAttrs => None,
-    }
-}
-/// Whether a tier of rank `have` satisfies a requested tier.
-fn tier_ok(pack: &DomainPack, have: &str, want: &str) -> bool {
-    match (pack.tier_by_name(have), pack.tier_by_name(want)) {
-        (Some(h), Some(w)) => h >= w,
-        _ => have == want,
-    }
-}
 impl Committer {
-    /// Records reviews (spec 08 §6.4) and, with `apply`, verifies every
-    /// target whose review rules they satisfy. Requires the `review`
-    /// permission. The commit is a `state` commit and runs triggers.
-    ///
-    /// # Errors
-    ///
-    /// `forbidden` without the `review` permission, `invalid_request` for
-    /// an empty request or an unknown verdict, `not_found` for a missing
-    /// target, `not_committer` when fenced out, and the errors of the
-    /// commit.
-    pub async fn submit_reviews(
-        &self,
-        request: ReviewsRequest,
-        identity: &Identity,
-    ) -> Result<ReviewsOutcome> {
-        Box::pin(self.reviews_commit(request, identity, false)).await
-    }
-    /// [`submit_reviews`](Self::submit_reviews) committed through the
-    /// write-ahead log (spec 03 §7.3): the commit adds a WAL entry instead
-    /// of a segment.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`submit_reviews`](Self::submit_reviews), and
-    /// `unavailable` (rule `wal_backpressure`) when the log is full.
-    pub async fn submit_reviews_wal(
-        &self,
-        request: ReviewsRequest,
-        identity: &Identity,
-    ) -> Result<ReviewsOutcome> {
-        Box::pin(self.reviews_commit(request, identity, true)).await
-    }
-    async fn reviews_commit(
-        &self,
-        request: ReviewsRequest,
-        identity: &Identity,
-        force_wal: bool,
-    ) -> Result<ReviewsOutcome> {
-        require(identity, Permission::Review)?;
-        if request.reviews.is_empty() {
-            return Err(NormaError::invalid_request("no reviews"));
-        }
-        let mut st = self.lock().await;
-        let (head, sha) = self.load_head(&mut st).await?;
-        let store = &**self.store();
-        let pack = store.read_pack(&head.pack).await?;
-        let pre = self.head_snapshot(&mut st, &head, sha).await?;
-        let tx = head
-            .tx
-            .checked_next()
-            .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
-        let batch_id = BatchId::generate();
-        let mut data = SegmentData::default();
-        let mut review_ids = Vec::with_capacity(request.reviews.len());
-        data.reviews.reserve(request.reviews.len());
-        let mut order: Vec<(TargetType, u64)> = Vec::new();
-        let mut seen: BTreeSet<(TargetType, u64)> = BTreeSet::new();
-        for (next_review, r) in (head.next.review_id..).zip(&request.reviews) {
-            if r.verdict != "approve" && r.verdict != "reject" {
-                return Err(NormaError::invalid_request(format!(
-                    "verdict {:?} is neither approve nor reject",
-                    r.verdict
-                )));
-            }
-            if item_info(&*pre, r.target_type, r.target_id).is_none() {
-                let message = format!("{} {} does not exist", tt_name(r.target_type), r.target_id);
-                let target = serde_json::json!({
-                    "table": "reviews", "row": review_ids.len(),
-                    "type": tt_name(r.target_type), "id": r.target_id,
-                });
-                return Err(NormaError::with_details(
-                    ErrorCode::NotFound,
-                    message.clone(),
-                    vec![ErrorDetail::new(message).with_target(target)],
-                ));
-            }
-            let id = ReviewId::new(next_review)
-                .ok_or_else(|| NormaError::invalid_request("review ID overflow"))?;
-            review_ids.push(id);
-            data.reviews.push(ReviewRow {
-                review_id: id,
-                target_type: tt_name(r.target_type).to_owned(),
-                target_id: r.target_id,
-                principal: identity.principal.clone(),
-                principal_class: identity.principal_class.clone(),
-                verdict: r.verdict.clone(),
-                tier: r.tier.clone(),
-                note: r.note.clone(),
-                tx,
-            });
-            if seen.insert((r.target_type, r.target_id)) {
-                order.push((r.target_type, r.target_id));
-            }
-        }
-        let mut targets = Vec::with_capacity(order.len());
-        let mut state_changes = 0u64;
-        for &(t, id) in &order {
-            let info =
-                item_info(&*pre, t, id).ok_or_else(|| NormaError::corrupt("target vanished"))?;
-            let requested = request
-                .reviews
-                .iter()
-                .filter(|r| r.target_type == t && r.target_id == id && r.verdict == "approve")
-                .find_map(|r| r.tier.clone());
-            let want = requested.unwrap_or_else(|| info.tier.clone());
-            let already = info.lifecycle == Lifecycle::Verified
-                && (t == TargetType::Mention || tier_ok(&pack, &info.tier, &want));
-            if already {
-                targets.push(ReviewTargetOutcome {
-                    target_type: t,
-                    target_id: id,
-                    verified: true,
-                    remaining_approvals: 0,
-                    blocked_by_reject: false,
-                });
-                continue;
-            }
-            let existing = pre.reviews(t, id);
-            let mut all: Vec<&ReviewRow> = existing.iter().collect();
-            all.extend(
-                data.reviews
-                    .iter()
-                    .filter(|r| r.target_type == tt_name(t) && r.target_id == id),
-            );
-            let subject = ReviewSubject {
-                target_type: t,
-                kind: info.kind.as_deref(),
-                variant: info.variant.as_deref(),
-                author: &info.author,
-                tier: if t == TargetType::Mention { "" } else { &want },
-                last_state_tx: info.state_tx,
-            };
-            let eval = evaluate(&pack, &subject, &all);
-            let can = info.lifecycle == Lifecycle::Verified
-                || info.lifecycle.can_transition_to(Lifecycle::Verified);
-            let verify = request.apply && eval.satisfied && can;
-            if verify {
-                state_changes += 1;
-                let bid = batch_id.as_str().to_owned();
-                match t {
-                    TargetType::Version => {
-                        let vid = normadb_types::VersionId::new(id)
-                            .ok_or_else(|| NormaError::corrupt("id"))?;
-                        let s = pre
-                            .version_state(vid)
-                            .ok_or_else(|| NormaError::corrupt("state"))?;
-                        data.version_state.push(VersionStateRow {
-                            tx,
-                            lifecycle: Lifecycle::Verified,
-                            tier: want.clone(),
-                            correction: None,
-                            batch_id: bid,
-                            state_note: None,
-                            ..s.into_owned()
-                        });
-                    }
-                    TargetType::Edge => {
-                        let eid = normadb_types::EdgeId::new(id)
-                            .ok_or_else(|| NormaError::corrupt("id"))?;
-                        let s = pre
-                            .edge_state(eid)
-                            .ok_or_else(|| NormaError::corrupt("state"))?;
-                        data.edge_state.push(EdgeStateRow {
-                            tx,
-                            lifecycle: Lifecycle::Verified,
-                            tier: want.clone(),
-                            correction: None,
-                            batch_id: bid,
-                            state_note: None,
-                            ..s.into_owned()
-                        });
-                    }
-                    TargetType::Mention => {
-                        let mid = normadb_types::MentionId::new(id)
-                            .ok_or_else(|| NormaError::corrupt("id"))?;
-                        let s = pre
-                            .mention_state(mid)
-                            .ok_or_else(|| NormaError::corrupt("state"))?;
-                        data.mention_state.push(MentionStateRow {
-                            tx,
-                            lifecycle: Lifecycle::Verified,
-                            batch_id: bid,
-                            ..s.into_owned()
-                        });
-                    }
-                    TargetType::Node | TargetType::NodeAttrs => {
-                        return Err(NormaError::invalid_request(format!(
-                            "{t} targets are not reviewable"
-                        )));
-                    }
-                }
-            }
-            targets.push(ReviewTargetOutcome {
-                target_type: t,
-                target_id: id,
-                verified: verify,
-                remaining_approvals: if eval.satisfied {
-                    0
-                } else {
-                    eval.remaining.max(1)
-                },
-                blocked_by_reject: eval.blocked_by_reject,
-            });
-        }
-        drop(pre);
-        let n_reviews = u64::try_from(data.reviews.len()).unwrap_or(u64::MAX);
-        let fc = FactCommit {
-            kind: CommitKind::State,
-            batch_id: batch_id.as_str().to_owned(),
-            batches: vec![batch_id.clone()],
-            main: MainSegment::Fresh { data },
-            mode: ValidationMode::Full,
-            reservation: None,
-            added_counts: BTreeMap::from([("reviews".to_owned(), n_reviews)]),
-            state_change_count: state_changes,
-            extra_summary: BTreeMap::new(),
-            extra_changes: Vec::new(),
-            run_triggers: true,
-            wal: force_wal,
-        };
-        let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc)).await?;
-        drop(st);
-        Ok(ReviewsOutcome {
-            tx: r.tx,
-            manifest_sha256: r.sha,
-            batch_id,
-            review_ids,
-            targets,
-            triggered: r.triggered,
-        })
-    }
-
     /// Withdraws committed batches (spec 03 §10). Items a listed batch
     /// created become invisible (withdrawn); state changes a listed batch
     /// made to older items are undone by restoring, at the new commit, the
@@ -444,7 +67,6 @@ impl Committer {
         reason: &str,
         identity: &Identity,
     ) -> Result<CommitOutcome> {
-        let force_wal = false;
         require(identity, Permission::Write)?;
         if batch_ids.is_empty() {
             return Err(NormaError::invalid_request("no batches to roll back"));
@@ -672,8 +294,6 @@ impl Committer {
                 ("purge".to_owned(), json!(purge)),
             ]),
             extra_changes: extra,
-            run_triggers: false,
-            wal: force_wal,
         };
         let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc)).await?;
         drop(st);

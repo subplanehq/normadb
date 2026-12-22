@@ -31,7 +31,6 @@ async fn adopt(store: &Arc<DatabaseStore>, cache: &Arc<RowCache>) -> LoadedCommi
         manifest,
         sha,
         &BTreeMap::new(),
-        None,
         Arc::clone(cache),
     )
     .await

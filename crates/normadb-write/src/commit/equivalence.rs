@@ -182,6 +182,22 @@ fn outcomes(
     out
 }
 
+/// The state rows `rows` gives to items it does not create, as triggers
+/// give them, apart from the rest.
+fn split_flags(rows: &SegmentData) -> (SegmentData, SegmentData) {
+    let versions: BTreeSet<_> = rows.versions.iter().map(|v| v.version_id).collect();
+    let edges: BTreeSet<_> = rows.edges.iter().map(|e| e.edge_id).collect();
+    let mut main = rows.clone();
+    let mut flags = SegmentData::default();
+    (main.version_state, flags.version_state) = std::mem::take(&mut main.version_state)
+        .into_iter()
+        .partition(|s| versions.contains(&s.version_id));
+    (main.edge_state, flags.edge_state) = std::mem::take(&mut main.edge_state)
+        .into_iter()
+        .partition(|s| edges.contains(&s.edge_id));
+    (main, flags)
+}
+
 fn check(pack: &DomainPack, seed: u64, commits: u64) {
     let def = pack.definition();
     let nodes: Vec<&str> = def.node_kind.iter().map(|k| k.name.as_str()).collect();
@@ -206,6 +222,7 @@ fn check(pack: &DomainPack, seed: u64, commits: u64) {
         snap: compact,
     };
     let mut segments: Vec<(SegmentEntry, RowsSidecar)> = Vec::new();
+    let mut flagged = 0;
     for (k, (id, rows)) in history.iter().enumerate() {
         let t = tx(k + 1);
         let at = format!("seed {seed} commit {}", k + 1);
@@ -221,6 +238,16 @@ fn check(pack: &DomainPack, seed: u64, commits: u64) {
         assert_eq!(c_adj, Adjacency::build(&c_post, spec.clone()), "{at}");
         let db_attrs = reference.attrs.advanced(&reference.snap, &db_post, &[rows]);
         let c_attrs = head.attrs.advanced(&head.snap, &c_post, &[rows]);
+        let (main, flags) = split_flags(rows);
+        flagged += flags.row_count();
+        let mut checked = head.snap.clone();
+        checked.advance_as_of(t).unwrap();
+        checked.apply_segment_data(*id, &main);
+        let checked_adj = head.adj.advanced(&head.snap, &checked, &[&main]);
+        let checked_attrs = head.attrs.advanced(&head.snap, &checked, &[&main]);
+        checked.apply_segment_data(*id, &flags);
+        assert!(checked == c_post, "{at}: flags on top of the checked state");
+        assert_eq!((&checked_adj, &checked_attrs), (&c_adj, &c_attrs), "{at}");
         let want = outcomes(
             pack,
             &reference.snap,
@@ -263,6 +290,7 @@ fn check(pack: &DomainPack, seed: u64, commits: u64) {
             attrs: c_attrs,
         };
     }
+    assert!(commits < 20 || flagged > 0, "the history flags older items");
 }
 
 #[test]

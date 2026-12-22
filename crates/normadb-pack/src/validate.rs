@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use serde_json::json;
 
-use crate::analyzers::{is_known_filter, is_known_tokenizer};
+use crate::analyzers::{is_known_filter, is_known_tokenizer, CompiledPattern};
 use crate::model::{
     Anchor, ClipSpec, Direction, EdgeKindDef, GraphPriorityComponent, InvariantDef, PackDefinition,
     TargetType, VectorMetric,
@@ -25,16 +25,20 @@ use crate::schema::{
 /// The rule name attached to every pack validation detail.
 const PACK_RULE: &str = "pack";
 
-/// Validates a parsed pack. Returns `invalid_request` listing every
-/// violation, or `Ok(())`.
+/// Validates a parsed pack. Returns its atomic patterns, compiled, in
+/// declaration order, or `invalid_request` listing every violation.
 ///
 /// # Errors
 ///
 /// `invalid_request` with every violation in its details.
-pub(crate) fn validate_definition(def: &PackDefinition) -> Result<()> {
-    let errors = collect_errors(def);
+pub(crate) fn validate_definition(def: &PackDefinition) -> Result<Vec<CompiledPattern>> {
+    let mut v = Validator::new(def);
+    v.run();
+    let Validator {
+        errors, compiled, ..
+    } = v;
     if errors.is_empty() {
-        Ok(())
+        Ok(compiled)
     } else {
         Err(NormaError::with_details(
             ErrorCode::InvalidRequest,
@@ -42,13 +46,6 @@ pub(crate) fn validate_definition(def: &PackDefinition) -> Result<()> {
             errors,
         ))
     }
-}
-
-/// Every violation in `def`, in document order. Empty means valid.
-fn collect_errors(def: &PackDefinition) -> Vec<ErrorDetail> {
-    let mut v = Validator::new(def);
-    v.run();
-    v.errors
 }
 
 /// First-declaration-wins name index over a list of named items.
@@ -80,6 +77,8 @@ struct Validator<'a> {
     tiers: BTreeSet<&'a str>,
     principal_classes: BTreeSet<&'a str>,
     patterns: BTreeSet<&'a str>,
+    /// The valid patterns, compiled.
+    compiled: Vec<CompiledPattern>,
     analyzers: BTreeSet<&'a str>,
 }
 
@@ -94,6 +93,7 @@ impl<'a> Validator<'a> {
             tiers: name_set(&def.tier, |t| t.name.as_str()),
             principal_classes: name_set(&def.principal_class, |c| c.name.as_str()),
             patterns: name_set(&def.pattern, |p| p.name.as_str()),
+            compiled: Vec::with_capacity(def.pattern.len()),
             analyzers: name_set(&def.analyzer, |a| a.name.as_str()),
         }
     }
@@ -682,8 +682,9 @@ impl<'a> Validator<'a> {
         let def = self.def;
         self.names("pattern", def.pattern.iter().map(|p| p.name.as_str()));
         for (i, p) in def.pattern.iter().enumerate() {
-            if let Err(e) = check_pattern(&p.regex) {
-                self.err(format!("pattern[{i}].regex"), e);
+            match check_pattern(p) {
+                Ok(c) => self.compiled.push(c),
+                Err(e) => self.err(format!("pattern[{i}].regex"), e),
             }
         }
         self.names("analyzer", def.analyzer.iter().map(|a| a.name.as_str()));

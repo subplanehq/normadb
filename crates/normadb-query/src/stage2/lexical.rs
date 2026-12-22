@@ -146,7 +146,7 @@ pub(super) fn lexical_terms(
         if mode == LexicalMode::Phrase && !field.positions {
             continue;
         }
-        let Some(analyzer) = view.commit.analyzers.analyzer_for_field(&field.name, lang) else {
+        let Some(analyzer) = pack.field_analyzer(&field.name, lang) else {
             continue;
         };
         let (terms, tokens) = match mode {
