@@ -1653,8 +1653,13 @@ fn print_table(results: &[WorkloadResult]) {
     println!();
 }
 
+fn main() -> BenchResult<()> {
+    normad::malloc::reexec_with_tunables();
+    run_suite()
+}
+
 #[tokio::main(flavor = "multi_thread")]
-async fn main() -> BenchResult<()> {
+async fn run_suite() -> BenchResult<()> {
     let cli = Cli::parse();
     if let Some(Command::Gates(args)) = cli.command {
         return Box::pin(gates::run_cli(args)).await;

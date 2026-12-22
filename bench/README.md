@@ -27,6 +27,10 @@ cargo run --release -p normadb-bench -- gates --profile l1 --metadata-only \
   --max-batches 1 --gates g12-doc --g12-doc-root file:///var/tmp/g12doc
 ```
 
+On glibc the suite runs under the same allocator settings as the server
+(`normad::malloc::reexec_with_tunables`), so freed memory goes back to
+the kernel and the peak RSS it prints compares with a running `normad`.
+
 Every workload database gets the default read cache, whose block ring is
 in RAM. `--ring-dir [DIR]` gives each database a disk-backed ring in a
 fresh directory under `DIR` (default `/var/tmp`), removed when the
