@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use normadb_canonical::ChangeRow;
 use normadb_query::{
     scan_cursor_tx, LookupRequest, QueryRequest, ReplayRequest, ScanRequest, TextRequest,
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use super::{pack_json, parse_tx_path, query_params, sha_hex, Reply, St, StrictJson};
 use crate::error::{no_commit, ApiError, ApiResult};
-use crate::extract::{authorize, DbCtx, Need};
+use crate::extract::{authorize, AuthHeaders, DbCtx, Need};
 
 pub(super) fn head_json(m: &Manifest, sha: &Sha256) -> Value {
     json!({
@@ -43,7 +43,7 @@ pub(super) fn head_json(m: &Manifest, sha: &Sha256) -> Value {
 pub(super) async fn head(
     State(st): St,
     Path(db): Path<String>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Read], Need::Query).await?;
     let (m, sha) = ctx.db.head().await.map_err(|e| ctx.err(e))?;
@@ -464,7 +464,7 @@ pub(super) async fn changes(
     State(st): St,
     Path(db): Path<String>,
     RawQuery(raw): RawQuery,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Read], Need::Query).await?;
     let mut from_tx: u64 = 0;
@@ -563,7 +563,7 @@ pub(super) async fn read_changes(
 pub(super) async fn manifest(
     State(st): St,
     Path((db, tx)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Audit], Need::Query).await?;
     let tx = parse_tx_path(&tx).map_err(|e| ctx.err(e))?;
@@ -581,7 +581,7 @@ pub(super) async fn manifest(
 pub(super) async fn view(
     State(st): St,
     Path((db, tx)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = authorize(&st, &headers, &db, &[Permission::Audit], Need::Query).await?;
     let tx = parse_tx_path(&tx).map_err(|e| ctx.err(e))?;

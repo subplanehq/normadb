@@ -5,7 +5,7 @@
 //! no ID.
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use normadb_query::QueryRequest;
 use normadb_store::{layout, DraftRecord, DRAFT_FORMAT};
 use normadb_types::{
@@ -25,7 +25,7 @@ use super::mutate::{check_interactive_bytes, commit_op, outcome_json, MutateRequ
 use super::writes::write_ctx;
 use super::{Reply, St, StrictJson};
 use crate::error::{no_commit, ApiError, ApiResult};
-use crate::extract::{lacks_permission, parse_json, DbCtx};
+use crate::extract::{lacks_permission, parse_json, AuthHeaders, DbCtx};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,7 +137,11 @@ async fn load_accessible(ctx: &DbCtx, id: &str) -> ApiResult<DraftRecord> {
     }
 }
 
-async fn draft_ctx(st: &crate::state::AppState, headers: &HeaderMap, db: &str) -> ApiResult<DbCtx> {
+async fn draft_ctx(
+    st: &crate::state::AppState,
+    headers: &AuthHeaders,
+    db: &str,
+) -> ApiResult<DbCtx> {
     write_ctx(st, headers, db).await
 }
 
@@ -179,7 +183,7 @@ pub(super) async fn create(
 pub(super) async fn list(
     State(st): St,
     Path(db): Path<String>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = draft_ctx(&st, &headers, &db).await?;
     let keys = ctx.db.store.list_drafts().await.map_err(|e| ctx.err(e))?;
@@ -204,7 +208,7 @@ pub(super) async fn list(
 pub(super) async fn get_draft(
     State(st): St,
     Path((db, id)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = draft_ctx(&st, &headers, &db).await?;
     let d = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;
@@ -269,7 +273,7 @@ pub(super) async fn save(
 pub(super) async fn delete_draft(
     State(st): St,
     Path((db, id)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = draft_ctx(&st, &headers, &db).await?;
     let d = load_accessible(&ctx, &id).await.map_err(|e| ctx.err(e))?;

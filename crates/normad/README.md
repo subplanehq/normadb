@@ -36,9 +36,61 @@ On glibc the binary re-executes itself once with `GLIBC_TUNABLES` set to
 thresholds), so memory freed after a burst of writes or evictions goes back
 to the kernel instead of holding the peak resident set. A `GLIBC_TUNABLES`
 that already sets a `glibc.malloc` tunable is kept as it is. Background
-maintenance (periodic and dirty-database runs, soft-threshold flushes, a
-stopped committer's last flush) runs at most `maintenance_concurrency` at a
-time across the process.
+maintenance (every task's runs, soft-threshold flushes, a stopped
+committer's last flush) runs at most `maintenance_concurrency` at a time
+across the process.
+
+Request bodies share one memory budget of twice `max_body_bytes` (default
+256 MiB). The token, and the grant on the database the path names, are
+checked before any of a body is read. A request then reserves its
+`Content-Length` (`max_body_bytes` when it sends none) until its handler
+ends. One that does not fit is refused at once with a retryable
+`unavailable` (503, `Retry-After`); requests without a body, the health
+probes and `/metrics` among them, reserve nothing.
+
+## Maintenance
+
+Compaction, garbage collection and verification run in the background only
+when `[maintenance]` sets their interval, and only in a process with the
+`committer` role. **Every interval is off by default**: segments then pile
+up, and replaced files and erased content stay in the store. Such a process
+logs one warning at start-up when the compaction or the GC interval is
+missing. They are not on by default because GC deletes the files of commits
+older than the database's `retention_secs`, and because a compaction starts a
+committer, which takes over from one running in another process: with several
+processes on one database, set the intervals only on the one that commits.
+
+```toml
+maintenance_concurrency = 4
+
+[maintenance]
+wal_flush_interval_secs = 60
+compact_interval_secs = 300
+gc_interval_secs = 3600
+verify_interval_secs = 86400
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `wal_flush_interval_secs` | off | Flush the write-ahead log to a segment once a `wal.flush_max_*` threshold of the database is met. |
+| `compact_interval_secs` | off | Run the database's compaction policy, which also rewrites segments that hold erased content. |
+| `gc_interval_secs` | off | Plan the deletion of unreferenced files, and delete those of plans older than the database's `grace_secs`. |
+| `verify_interval_secs` | off | Run `verify_checks` and log an error on a failure. |
+| `compact_min_segments` | unset | Also compact everything into one segment when the policy picks nothing and at least this many (2 or more) are live. |
+| `verify_checks` | `["chain", "files", "invariants"]` | `rebuild` and `oracle` are expensive and opt-in. |
+| `maintenance_concurrency` (top level) | 4 | Background runs at once across the process. |
+
+Each `*_secs` interval has an `*_ms` twin that takes precedence; 0 turns the
+task off. A task visits every open configured database at each interval. A
+database under `db_root`, or one whose handle was evicted, is visited only
+while it has work: every commit this process makes on it queues it for every
+task, and a failed run, a deletion still inside its grace or a log too young
+to flush keeps it queued. Once nothing is left it costs no store request
+until its next commit. This queue is in memory: after a restart such a
+database is visited again once it commits.
+
+Without a schedule, run `normad compact`, then `normad gc` and,
+once the grace has passed, `normad gc --sweep` on the storage URL.
 
 ## Read cache
 
@@ -87,6 +139,21 @@ A rejected token is logged as a warning at most once a minute per cause
 warning of that cause carries `suppressed`, how many rejections of it
 were not logged in between.
 
+## Metrics
+
+`GET /metrics` (also `/v1/metrics`) needs no token, as the health probes do
+not, so anyone who can reach the port can read it. Its `db` label names
+databases unless `metrics_db_label_mode` says otherwise:
+
+| Value | `db` label |
+| --- | --- |
+| `all` (default without a `db_root`) | Every database by name. |
+| `configured_only` (default with a `db_root`) | Databases of `[databases]` by name, those opened from the `db_root` as `__dynamic__`. |
+| `aggregate` | `__all__` for every database. |
+
+Set `aggregate` when the names are confidential, or `metrics_enabled = false`
+to answer `404`.
+
 ## Read freshness
 
 A read that names a `tx` at or below the newest head this process knows
@@ -111,6 +178,7 @@ keeping it resident or reopening it.
 ## Tests
 
 `tests/http.rs`, `cli.rs`, `boot.rs`, `hardening.rs`, `leases.rs`,
+`body_budget.rs` (request bodies: who is read, and how much at once),
 `multitenant.rs`, `delete_race.rs`, `delete_fence.rs` (database deletion
 under the write fence), `density.rs`, `editorial.rs`, `sync_http.rs` and
 `schemas.rs` (responses against `schemas/`). The SDK live E2E tests start

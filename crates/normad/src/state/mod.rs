@@ -14,7 +14,6 @@ mod tests;
 pub use committer::HeadState;
 pub use handle::DbHandle;
 pub use maintenance::ReapReport;
-pub(crate) use registry::OpenGate;
 pub use registry::{DatabaseEntry, RootProbe, Unmount};
 pub use store::{delete_database_objects, erase_database, open_store, open_store_blocking};
 
@@ -26,15 +25,16 @@ use std::time::{Duration, Instant};
 use normadb_store::{
     layout, DatabaseStore, ManifestCache, ObjectStoreClient, TwoTierCache, WritePermits,
 };
-use normadb_types::NormaError;
+use normadb_types::{ErrorCode, NormaError};
 use parking_lot::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::Verifier;
 use crate::config::{validate_db_name, Role, ServerConfig};
 use crate::error::{ApiError, ApiResult};
-use crate::maintenance::DirtyQueue;
+use crate::maintenance::{enabled_tasks, DirtyQueue};
 use crate::metrics::Metrics;
-use registry::{DbRoot, Registry};
+use registry::{DbRoot, NameGates, Registry};
 
 /// The process's monotonic time origin.
 fn boot() -> Instant {
@@ -59,6 +59,12 @@ pub const REAPER_MAX_INTERVAL: Duration = Duration::from_secs(15);
 /// Most names the `db_root` negative cache remembers.
 pub const NEGATIVE_CACHE_CAPACITY: usize = 4096;
 
+/// How many request bodies of `max_body_bytes` the process holds at once.
+const BODY_BUDGET_BODIES: usize = 2;
+
+/// Bytes per permit of the body budget.
+const BODY_BUDGET_UNIT: usize = 1024;
+
 /// Whether `url` names an in-memory store, whose data lives only in its
 /// opened client.
 fn is_memory_url(url: &str) -> bool {
@@ -81,11 +87,11 @@ pub struct AppState {
     permits: Arc<WritePermits>,
     registry: Arc<RwLock<Registry>>,
     clock: AtomicU64,
-    /// Serialises `POST /v1/databases` and the `mount`/`unmount` routes.
-    pub(crate) create_lock: tokio::sync::Mutex<()>,
+    pub(crate) gates: NameGates,
     db_root: Option<DbRoot>,
     dirty: Arc<DirtyQueue>,
-    maintenance: Arc<tokio::sync::Semaphore>,
+    maintenance: Arc<Semaphore>,
+    bodies: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -119,8 +125,14 @@ impl AppState {
             Arc::new(Metrics::new().with_db_label_mode(config.effective_metrics_db_label_mode()));
         let db_root = config.db_root.clone().map(DbRoot::new);
         let permits = Arc::new(WritePermits::new(config.fence_timing()));
-        let maintenance = Arc::new(tokio::sync::Semaphore::new(
-            config.effective_maintenance_concurrency(),
+        let dirty = DirtyQueue::new(enabled_tasks(&config).into_iter().map(|(task, _)| task));
+        let maintenance = Arc::new(Semaphore::new(config.effective_maintenance_concurrency()));
+        let bodies = Arc::new(Semaphore::new(
+            config
+                .max_body_bytes
+                .div_ceil(BODY_BUDGET_UNIT)
+                .saturating_mul(BODY_BUDGET_BODIES)
+                .min(Semaphore::MAX_PERMITS),
         ));
         Self {
             roles: config.role_set(),
@@ -132,14 +144,39 @@ impl AppState {
             permits,
             registry: Arc::new(RwLock::new(Registry::default())),
             clock: AtomicU64::new(0),
-            create_lock: tokio::sync::Mutex::new(()),
+            gates: NameGates::default(),
             db_root,
-            dirty: Arc::new(DirtyQueue::default()),
+            dirty: Arc::new(dirty),
             maintenance,
+            bodies,
         }
     }
 
-    /// The queue of databases background maintenance should visit.
+    /// Reserves the memory of a request body of up to `size` bytes (unknown:
+    /// `max_body_bytes`, which also caps it) from the budget every request
+    /// shares, twice `max_body_bytes`, until the reservation is dropped. It
+    /// never waits: one large upload would hold up every request behind it.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` when the budget is used up.
+    pub fn reserve_body(&self, size: Option<u64>) -> ApiResult<OwnedSemaphorePermit> {
+        let max = self.config.max_body_bytes;
+        let bytes = size
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(max, |n| n.min(max));
+        let units = u32::try_from(bytes.div_ceil(BODY_BUDGET_UNIT)).unwrap_or(u32::MAX);
+        Arc::clone(&self.bodies)
+            .try_acquire_many_owned(units)
+            .map_err(|_| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    "the server holds as many request bodies as its memory budget allows",
+                )
+            })
+    }
+
+    /// The databases queued for background maintenance.
     #[must_use]
     pub fn dirty_queue(&self) -> &Arc<DirtyQueue> {
         &self.dirty
@@ -148,7 +185,7 @@ impl AppState {
     /// The process's background maintenance permits
     /// (`maintenance_concurrency`): every background run holds one.
     #[must_use]
-    pub fn maintenance_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+    pub fn maintenance_permits(&self) -> &Arc<Semaphore> {
         &self.maintenance
     }
 
@@ -183,15 +220,6 @@ impl AppState {
     pub fn forget_absent(&self, name: &str) {
         if let Some(r) = &self.db_root {
             r.forget_negative(name);
-        }
-    }
-
-    /// The single-flight turn for `name` under `db_root`, when one is
-    /// configured.
-    pub(crate) async fn db_root_gate(&self, name: &str) -> Option<OpenGate<'_>> {
-        match &self.db_root {
-            Some(r) => Some(r.gate(name).await),
-            None => None,
         }
     }
 
@@ -341,17 +369,6 @@ impl AppState {
             handle.retire();
         }
         None
-    }
-
-    /// The storage URL `name` is served from, when it is served and the URL
-    /// is known.
-    #[must_use]
-    pub fn storage_of(&self, name: &str) -> Option<Option<String>> {
-        self.registry
-            .read()
-            .known
-            .get(name)
-            .map(|known| known.storage.clone())
     }
 
     /// Whether `name` is served by this process, open or evicted.
