@@ -31,12 +31,12 @@ use normadb_canonical::VersionStateRow;
 use normadb_pack::DomainPack;
 use normadb_sidecar::{
     build_delta_patch, build_patch, ContainerParams, DeltaEdgeTombstone, DeltaPatchInput,
-    DeltaVersionOverride, PatchOverride, RowsSidecar, VersionStateOverride,
+    DeltaVersionOverride, FetchedRanges, PatchOverride, RowsSidecar, VersionStateOverride,
 };
 use normadb_store::{layout, DatabaseStore, FileRef, PatchFileRef, SegmentEntry};
 use normadb_types::{
-    compute_shadows, EdgeId, LayoutEpoch, NormaError, Result, SegmentId, ShadowRecord, TargetType,
-    Tx, VersionId, VersionKey,
+    compute_shadows, EdgeId, EdgeOrd, LayoutEpoch, NormaError, Result, SegmentId, ShadowRecord,
+    TargetType, Tx, VersionId, VersionKey,
 };
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use roaring::RoaringBitmap;
@@ -226,7 +226,7 @@ fn overrides_for(
     versions: impl IntoIterator<Item = VersionId>,
     edges: impl IntoIterator<Item = EdgeId>,
     facts: &KeyFacts,
-) -> (Vec<PatchOverride>, RoaringBitmap) {
+) -> Result<(Vec<PatchOverride>, RoaringBitmap)> {
     let mut overrides: Vec<PatchOverride> = Vec::new();
     for v in versions {
         let Some(entry) = post.version(v) else {
@@ -268,18 +268,22 @@ fn overrides_for(
         });
     }
     overrides.sort_by_key(|o| o.ord);
-    let mut tomb = RoaringBitmap::new();
-    for e in edges {
-        let Some(entry) = post.edge(e) else { continue };
-        let superseded = entry.states.iter().any(|s| s.row.tx > seg.tx_max);
-        if !superseded && edge_alive(post, e) {
-            continue;
-        }
-        if let Some(eord) = rows.find_edge_ord(e) {
-            tomb.insert(eord.get());
-        }
-    }
-    (overrides, tomb)
+    let replaced: Vec<EdgeId> = edges
+        .into_iter()
+        .filter(|&e| {
+            post.edge(e).is_some_and(|entry| {
+                entry.states.iter().any(|s| s.row.tx > seg.tx_max) || !edge_alive(post, e)
+            })
+        })
+        .collect();
+    let tomb = rows
+        .find_edge_ords(&replaced, &FetchedRanges::new(), 1)?
+        .done()?
+        .into_iter()
+        .flatten()
+        .map(EdgeOrd::get)
+        .collect();
+    Ok((overrides, tomb))
 }
 
 /// Encodes overrides as a patch, `None` when there are none.
@@ -303,13 +307,16 @@ fn encode(
 /// §11). `rows` is the segment's own `rows` sidecar. A pure function of
 /// canonical state: `post` should carry every live segment's rows up to the
 /// patch's commit.
-#[must_use]
+///
+/// # Errors
+///
+/// `corrupt` when `rows` does not hold its edge IDs in memory.
 pub fn segment_patch_overrides(
     pack: &DomainPack,
     post: &dyn SnapshotView,
     seg: &SegmentEntry,
     rows: &RowsSidecar,
-) -> (Vec<PatchOverride>, RoaringBitmap) {
+) -> Result<(Vec<PatchOverride>, RoaringBitmap)> {
     let facts = KeyFacts::new(pack, post, post.segment_versions(seg.id));
     overrides_for(
         pack,
@@ -329,7 +336,8 @@ pub fn segment_patch_overrides(
 ///
 /// # Errors
 ///
-/// When the patch container cannot be encoded.
+/// As [`segment_patch_overrides`], and when the patch container cannot be
+/// encoded.
 pub fn rebuild_segment_patch(
     pack: &DomainPack,
     layout_epoch: LayoutEpoch,
@@ -338,7 +346,7 @@ pub fn rebuild_segment_patch(
     rows: &RowsSidecar,
     tx: Tx,
 ) -> Result<Option<Vec<u8>>> {
-    let (overrides, tomb) = segment_patch_overrides(pack, post, seg, rows);
+    let (overrides, tomb) = segment_patch_overrides(pack, post, seg, rows)?;
     encode(pack, layout_epoch, seg, tx, &overrides, &tomb)
 }
 
@@ -410,7 +418,7 @@ pub(crate) async fn compute_patches(
             post.segment_versions(seg.id),
             post.segment_edges(seg.id),
             &facts,
-        );
+        )?;
         encode(pack, layout_epoch, seg, tx, &overrides, &tomb).map(|b| (seg.id, b))
     };
     let work: Vec<(&SegmentEntry, &RowsSidecar)> = segs.iter().copied().zip(&rows).collect();

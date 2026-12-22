@@ -11,7 +11,7 @@ use crate::container::ContainerParams;
 use crate::lazy::testing::section;
 use crate::lazy::FetchedRanges;
 use crate::le::{corrupt, to_u64};
-use crate::paged::{PagePlan, PageSet, U32_PAGE_ENTRIES};
+use crate::paged::PAGE_ENTRIES;
 
 fn toks(s: &str) -> Vec<Vec<u8>> {
     s.split_whitespace()
@@ -34,7 +34,7 @@ fn bm25_term_score(stats: Bm25Stats, params: Bm25Params, tf: u32, dl: u32) -> Re
 static NOTHING_FETCHED: FetchedRanges = FetchedRanges::new();
 
 fn doc_len(l: &LazyLexicalSidecar, p: u32) -> Option<u32> {
-    l.doc_len(PassageOrd::new(p), &PageSet::new()).unwrap()
+    l.doc_len(PassageOrd::new(p), &NOTHING_FETCHED).unwrap()
 }
 
 fn postings<'a>(l: &'a LazyLexicalSidecar, info: &TermInfo) -> PostingsCursor<'a> {
@@ -470,7 +470,7 @@ fn a_failed_block_decode_is_not_left_half_loaded() {
 }
 
 fn many_passages() -> (Vec<u8>, Vec<String>, usize) {
-    let p_count = 2 * U32_PAGE_ENTRIES + 777;
+    let p_count = 2 * PAGE_ENTRIES + 777;
     let terms: Vec<String> = (0..40).map(|k| format!("w{k:02}")).collect();
     let passages: Vec<Vec<Vec<u8>>> = (0..p_count)
         .map(|p| {
@@ -510,8 +510,9 @@ fn paged_doc_lengths_score_exactly_like_resident_ones() {
         assert!(lazy.is_dlen_paged());
         let dlen_bytes = 4 * p_count as u64;
         assert!(lazy.resident_bytes() + dlen_bytes / 2 < resident.resident_bytes());
-        let (plan, walks) = lazy.doc_len_pages(&[], &RoaringBitmap::new(), &FetchedRanges::new());
-        assert!(plan.is_empty() && walks.is_empty());
+        let (ranges, walks) =
+            lazy.doc_len_ranges(&[], &RoaringBitmap::new(), &FetchedRanges::new());
+        assert!(ranges.is_empty() && walks.is_empty());
         for (k, t) in terms.iter().enumerate() {
             let Some(info) = resident.lookup_term(t.as_bytes()).unwrap() else {
                 continue;
@@ -529,9 +530,8 @@ fn paged_doc_lengths_score_exactly_like_resident_ones() {
                 .collect();
             let post = lazy.posting_fetch_range(&info).unwrap().unwrap();
             let post = fetch(&f, vec![post]);
-            let (plan, walks) = lazy.doc_len_pages(&[info], &eligible, &post);
-            let dlen = fetch(&f, lazy.dlen_fetch_ranges(&plan).unwrap());
-            let pages = lazy.load_dlen_pages(&plan, &dlen).unwrap();
+            let (ranges, walks) = lazy.doc_len_ranges(&[info], &eligible, &post);
+            let pages = fetch(&f, ranges);
             let scorer = Bm25TermScorer::new(st, params).unwrap();
             let mut got = Vec::new();
             lazy.for_each_eligible_posting(&info, &eligible, &post, |p, tf| {
@@ -553,18 +553,14 @@ fn paged_doc_lengths_score_exactly_like_resident_ones() {
         }
         for p in [0u32, 1, 4095, 4096, 8191, 8192, p_count as u32 - 1] {
             let p = PassageOrd::new(p);
-            let mut plan = PagePlan::new();
-            lazy.dlen.plan_index(&mut plan, p.index());
-            let pages = lazy
-                .load_dlen_pages(&plan, &fetch(&f, lazy.dlen_fetch_ranges(&plan).unwrap()))
-                .unwrap();
+            let pages = fetch(&f, lazy.dlen.page_ranges([p.index()]));
             assert_eq!(
                 lazy.doc_len(p, &pages).unwrap(),
                 doc_len(&resident, p.get())
             );
         }
         assert_eq!(
-            lazy.doc_len(PassageOrd::new(p_count as u32), &PageSet::new())
+            lazy.doc_len(PassageOrd::new(p_count as u32), &NOTHING_FETCHED)
                 .unwrap(),
             None
         );
@@ -576,19 +572,12 @@ fn doc_length_pages_must_be_fetched_and_resident_ones_checked() {
     use crate::lazy::testing::fetch;
     let (f, _, _) = many_passages();
     let lazy = paged_lexical(&f);
-    let mut plan = PagePlan::new();
-    lazy.dlen.plan_index(&mut plan, 5000);
     let err = lazy
-        .load_dlen_pages(&plan, &FetchedRanges::new())
+        .doc_len(PassageOrd::new(5000), &NOTHING_FETCHED)
         .unwrap_err();
     assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
-    let err = lazy
-        .doc_len(PassageOrd::new(5000), &PageSet::new())
-        .unwrap_err();
-    assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
-    let pages = lazy
-        .load_dlen_pages(&plan, &fetch(&f, lazy.dlen_fetch_ranges(&plan).unwrap()))
-        .unwrap();
+    let pages = fetch(&f, lazy.dlen.page_ranges([5000]));
+    assert!(lazy.doc_len(PassageOrd::new(5000), &pages).is_ok());
     assert!(lazy.doc_len(PassageOrd::new(10), &pages).is_err());
 
     let layout = crate::container::NrmxLayout::parse(&f).unwrap();

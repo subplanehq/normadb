@@ -8,10 +8,10 @@ use std::ops::Range;
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::Direction;
 use normadb_pack::GraphPriorityKey;
-use normadb_sidecar::{FetchedRanges, GraphEntry, LazyGraphSidecar, PageSet};
-use normadb_types::{EdgeId, EdgeOrd, ErrorCode, NodeId, NormaError, Result, TargetType};
+use normadb_sidecar::{FetchedRanges, GraphEntry, LazyGraphSidecar};
+use normadb_types::{EdgeId, ErrorCode, NodeId, NormaError, Result, TargetType};
 
-use super::{Mode, View, GRAPH_FETCH_CONCURRENCY, NO_PAGES, NO_RANGES, RECONSTRUCTION_MAX_ENTRIES};
+use super::{Mode, View, GRAPH_FETCH_CONCURRENCY, NO_RANGES, RECONSTRUCTION_MAX_ENTRIES};
 use crate::state::EdgeHead;
 
 impl View {
@@ -243,7 +243,7 @@ impl View {
                 .segments
                 .get(si)
                 .ok_or_else(|| NormaError::corrupt("segment index out of range"))?;
-            let pages = pages.get(&si).unwrap_or(&NO_PAGES);
+            let pages = pages.get(&si).unwrap_or(&NO_RANGES);
             let mut v = Vec::with_capacity(entries.len());
             for e in entries {
                 let eid = s.rows.edge_id(e.edge_ord(), pages)?.ok_or_else(|| {
@@ -267,35 +267,26 @@ impl View {
     async fn adjacency_eid_pages(
         &self,
         decoded: &[(usize, Vec<GraphEntry>)],
-    ) -> Result<BTreeMap<usize, PageSet>> {
-        let mut ords: BTreeMap<usize, Vec<EdgeOrd>> = BTreeMap::new();
+    ) -> Result<BTreeMap<usize, FetchedRanges>> {
+        let mut plan: BTreeMap<usize, Vec<Range<u64>>> = BTreeMap::new();
         for (si, entries) in decoded {
-            if !entries.is_empty()
-                && self
-                    .commit
-                    .segments
-                    .get(*si)
-                    .is_some_and(|s| s.rows.is_paged())
-            {
-                ords.entry(*si)
-                    .or_default()
-                    .extend(entries.iter().map(GraphEntry::edge_ord));
+            let s = self
+                .commit
+                .segments
+                .get(*si)
+                .ok_or_else(|| NormaError::corrupt("segment index out of range"))?;
+            let ranges = s
+                .rows
+                .edge_id_ranges(entries.iter().map(GraphEntry::edge_ord));
+            if !ranges.is_empty() {
+                plan.entry(*si).or_default().extend(ranges);
             }
         }
         let (commit, limit) = (&self.commit, &self.fetch_limit);
-        let mut reads = Vec::with_capacity(ords.len());
-        for (si, list) in ords {
-            let plan = commit
-                .segments
-                .get(si)
-                .ok_or_else(|| NormaError::corrupt("segment index out of range"))?
-                .rows
-                .edge_id_pages(list);
-            reads.push(async move {
-                let pages = commit.eid_pages(si, &plan, limit).await?;
-                Ok::<_, NormaError>((si, pages))
-            });
-        }
+        let reads = plan.into_iter().map(|(si, ranges)| async move {
+            let pages = commit.eid_pages(si, ranges, limit).await?;
+            Ok::<_, NormaError>((si, pages))
+        });
         Ok(futures::future::try_join_all(reads)
             .await?
             .into_iter()

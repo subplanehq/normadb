@@ -322,19 +322,20 @@ fn sidecars_agree_with_each_other() {
 
     let es = edges();
     for e in &es {
-        let ord = rows.find_edge_ord(e.edge_id).unwrap();
-        assert_eq!(rows.edge_id(ord), Some(e.edge_id));
+        let found = rows.find_edge_ords(&[e.edge_id], &none, 1).unwrap();
+        let ord = found.done().unwrap()[0].unwrap();
+        assert_eq!(rows.edge_id(ord, &none).unwrap(), Some(e.edge_id));
     }
     let node = NodeId::new(2).unwrap();
     let outgoing = out.node_entries(node, &[], 0..usize::MAX, &none).unwrap();
     assert_eq!(outgoing.len(), es.iter().filter(|e| e.src == node).count());
     for g in &outgoing {
-        let edge_id = rows.edge_id(g.edge_ord()).unwrap();
+        let edge_id = rows.edge_id(g.edge_ord(), &none).unwrap().unwrap();
         let e = es.iter().find(|e| e.edge_id == edge_id).unwrap();
         assert_eq!(e.src, node);
     }
     for ord in patch.tombstoned_edges() {
-        assert!(rows.edge_id(EdgeOrd::new(ord)).is_some());
+        assert!(rows.edge_id(EdgeOrd::new(ord), &none).unwrap().is_some());
     }
 
     let p = pack();

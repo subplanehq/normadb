@@ -113,7 +113,7 @@ async fn broken_patches(committer: &Committer, head: &Manifest) -> Result<Vec<Se
             let rows = rows?;
             let holds = match &seg.patch {
                 None => {
-                    let (overrides, tomb) = segment_patch_overrides(&head_pack, &snap, seg, &rows);
+                    let (overrides, tomb) = segment_patch_overrides(&head_pack, &snap, seg, &rows)?;
                     overrides.is_empty() && tomb.is_empty()
                 }
                 Some(p) => match stored.filter(|b| Sha256::digest(b) == p.sha256) {

@@ -14,7 +14,7 @@
 //! * [`container`]: the `.nrmx` container and the bitmap directory (§1, §2);
 //! * [`lazy`]: partially resident containers, for readers that range-read
 //!   their large sections (vector `codes`, graph `ents`, lexical `post`);
-//! * [`paged`]: sections read by pages through a sparse fence index (rows
+//! * [`paged`]: sections read by pages or by key search (rows
 //!   `eid` and `eck`, URI `ustr`, lexical `dlen`);
 //! * [`rows`]: kind 1, ID ↔ ordinal maps (§3);
 //! * [`temporal`]: kind 2, in-force sets (§4);
@@ -76,11 +76,9 @@ pub use lexical::{
     bm25_idf, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer, LazyLexicalSidecar,
     LexicalFormat, TermInfo, WalkedPostings,
 };
-pub use paged::{PagePlan, PageSet, Search, U32_PAGE_ENTRIES, U64_PAGE_ENTRIES};
+pub use paged::Search;
 pub use patch::{build_patch, PatchOverride, PatchSidecar, VersionStateOverride};
-pub use rows::{
-    build_rows, LazyRowsSidecar, Redirect, RedirectRow, RowsInput, RowsSidecar, RowsVersion,
-};
+pub use rows::{build_rows, Redirect, RedirectRow, RowsInput, RowsSidecar, RowsVersion};
 pub use spool::{StreamedFile, StreamedFileWriter, TempLocation};
 pub use temporal::{build_temporal, CutoffPath, InForceSet, TemporalSidecar, TemporalVersion};
 pub use uri::{build_uri, LazyUriSidecar, URI_PAGE_BLOCKS};
@@ -108,9 +106,6 @@ const _: () = {
     assert_send_sync::<BitmapDirectory>();
     assert_send_sync::<BitmapDirectoryBuilder>();
     assert_send_sync::<RowsSidecar>();
-    assert_send_sync::<LazyRowsSidecar>();
-    assert_send_sync::<PagePlan>();
-    assert_send_sync::<PageSet>();
     assert_send_sync::<Search<Vec<u64>>>();
     assert_send_sync::<TemporalSidecar>();
     assert_send_sync::<InForceSet>();

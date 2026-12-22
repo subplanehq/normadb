@@ -21,11 +21,13 @@ use bytes::Bytes;
 use normadb_arith::bloom::BloomFilter;
 use normadb_types::{EdgeId, EdgeOrd, NodeId, Result, Tx, VersionId, VersionOrd};
 
-use crate::container::{ContainerParams, NrmxReader, NrmxWriter, SidecarKind};
+use crate::container::{ContainerParams, NrmxWriter, SidecarKind};
+use crate::lazy::{FetchedRanges, NrmxSections};
 use crate::le::{
     check_sorted, corrupt, element_count, expect_len, invalid, partition_point, rd_u32, rd_u64,
     to_u32, to_u64, u32_at, u32s, u32s_from, u64_at, u64s, u64s_from, ux,
 };
+use crate::paged::{PagedColumn, Search};
 
 /// One version of the segment, in `VersionOrd` order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -184,8 +186,15 @@ pub struct Redirect {
     pub tx: Tx,
 }
 
+/// The rows sidecar of a segment. Every per-version section is resident; the
+/// per-edge sections `eid` and `eck` may stay in the file
+/// ([`crate::paged`]). Reading an `edge_id` by ordinal then takes the pages
+/// of [`Self::edge_id_ranges`], fetched and checked by
+/// [`Self::check_edge_id_pages`]. Finding an edge by `edge_id` is a
+/// [`Search`] of the sorted section, which is done at once when the section
+/// is resident.
 #[derive(Clone, Debug)]
-struct RowsCore {
+pub struct RowsSidecar {
     v: usize,
     vid: Bytes,
     vnode: Bytes,
@@ -197,14 +206,35 @@ struct RowsCore {
     nvo: Bytes,
     nfilt: BloomFilter,
     redir: Bytes,
+    eid: PagedColumn<8>,
+    eck: PagedColumn<8>,
 }
 
-impl RowsCore {
-    fn validate(s: impl Fn(&str) -> Result<Bytes>) -> Result<Self> {
-        let vid = s("vid")?;
+impl RowsSidecar {
+    /// A reader over a partially resident container: every section but
+    /// `eid` and `eck` must be resident and is validated here; `eid` and
+    /// `eck` are validated whole when resident; otherwise the fetched pages
+    /// of `eid` are checked by [`Self::check_edge_id_pages`].
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when the container is of another kind, a needed section is
+    /// not resident, or any resident section fails validation.
+    pub fn from_sections(s: &NrmxSections) -> Result<Self> {
+        s.expect_kind(SidecarKind::Rows)?;
+        let vid = s.resident("vid")?;
         let v = element_count(&vid, 8, "vid")?;
-        let (vnode, vpass, vblock) = (s("vnode")?, s("vpass")?, s("vblock")?);
-        let (vidk, vido, nvk, nvo) = (s("vidk")?, s("vido")?, s("nvk")?, s("nvo")?);
+        let (vnode, vpass, vblock) = (
+            s.resident("vnode")?,
+            s.resident("vpass")?,
+            s.resident("vblock")?,
+        );
+        let (vidk, vido, nvk, nvo) = (
+            s.resident("vidk")?,
+            s.resident("vido")?,
+            s.resident("nvk")?,
+            s.resident("nvo")?,
+        );
         expect_len(&vnode, 4, v, "vnode")?;
         expect_len(&vpass, 4, v + 1, "vpass")?;
         expect_len(&vblock, 4, v + 1, "vblock")?;
@@ -224,8 +254,8 @@ impl RowsCore {
                 return Err(corrupt("version ordinal out of range"));
             }
         }
-        let nfilt = BloomFilter::from_bytes(&s("nfilt")?)?;
-        let redir = s("redir")?;
+        let nfilt = BloomFilter::from_bytes(&s.resident("nfilt")?)?;
+        let redir = s.resident("redir")?;
         let r = element_count(&redir, 16, "redir")?;
         check_sorted(r, true, |i| rd_u32(&redir, i * 16), "redir")?;
         Ok(Self {
@@ -240,10 +270,30 @@ impl RowsCore {
             nvo,
             nfilt,
             redir,
+            eid: PagedColumn::ascending(s, "eid")?,
+            eck: PagedColumn::ascending(s, "eck")?,
         })
     }
 
-    fn resident_bytes(&self) -> u64 {
+    /// Opens and validates a whole file, every section resident.
+    ///
+    /// # Errors
+    ///
+    /// As [`NrmxSections::open`] and [`Self::from_sections`].
+    pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
+        Self::from_sections(&NrmxSections::open(bytes)?)
+    }
+
+    /// Whether `eid` or `eck` stays in the file.
+    #[must_use]
+    #[inline]
+    pub fn is_paged(&self) -> bool {
+        !self.eid.is_resident() || !self.eck.is_resident()
+    }
+
+    /// The bytes held in memory: the resident sections.
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64 {
         [
             &self.vid,
             &self.vnode,
@@ -259,23 +309,52 @@ impl RowsCore {
         .map(|b| to_u64(b.len()))
         .sum::<u64>()
         .saturating_add(to_u64(self.nfilt.as_bytes().len()))
+        .saturating_add(self.eid.section().resident_len())
+        .saturating_add(self.eck.section().resident_len())
     }
 
+    /// `V`: the number of versions.
+    #[must_use]
     #[inline]
-    fn version_id(&self, vord: VersionOrd) -> Option<VersionId> {
+    pub fn version_count(&self) -> usize {
+        self.v
+    }
+
+    /// `E`: the number of indexed edges.
+    #[must_use]
+    #[inline]
+    pub fn edge_count(&self) -> usize {
+        self.eid.count()
+    }
+
+    /// The number of canonical `edges` rows.
+    #[must_use]
+    #[inline]
+    pub fn canonical_edge_count(&self) -> usize {
+        self.eck.count()
+    }
+
+    /// The `version_id` of a version.
+    #[must_use]
+    #[inline]
+    pub fn version_id(&self, vord: VersionOrd) -> Option<VersionId> {
         (vord.index() < self.v)
             .then(|| VersionId::new(u64_at(&self.vid, vord.index())))
             .flatten()
     }
 
+    /// The `node_id` of a version.
+    #[must_use]
     #[inline]
-    fn node_id(&self, vord: VersionOrd) -> Option<NodeId> {
+    pub fn node_id(&self, vord: VersionOrd) -> Option<NodeId> {
         (vord.index() < self.v)
             .then(|| NodeId::new(u32_at(&self.vnode, vord.index())))
             .flatten()
     }
 
-    fn passage_range(&self, vord: VersionOrd) -> Range<u32> {
+    /// The `PassageOrd`s of a version (empty past the end).
+    #[must_use]
+    pub fn passage_range(&self, vord: VersionOrd) -> Range<u32> {
         let i = vord.index();
         if i >= self.v {
             return 0..0;
@@ -283,7 +362,9 @@ impl RowsCore {
         u32_at(&self.vpass, i)..u32_at(&self.vpass, i + 1)
     }
 
-    fn block_range(&self, vord: VersionOrd) -> Range<u32> {
+    /// The `BlockOrd`s of a version (empty past the end).
+    #[must_use]
+    pub fn block_range(&self, vord: VersionOrd) -> Range<u32> {
         let i = vord.index();
         if i >= self.v {
             return 0..0;
@@ -291,7 +372,10 @@ impl RowsCore {
         u32_at(&self.vblock, i)..u32_at(&self.vblock, i + 1)
     }
 
-    fn version_of_passage(&self, pord: u32) -> Option<VersionOrd> {
+    /// The version that holds a passage: the last version whose first
+    /// passage is at most `pord`.
+    #[must_use]
+    pub fn version_of_passage(&self, pord: u32) -> Option<VersionOrd> {
         if self.v == 0 || pord >= u32_at(&self.vpass, self.v) {
             return None;
         }
@@ -299,19 +383,25 @@ impl RowsCore {
         Some(VersionOrd::new(to_u32(i - 1, "ordinal").ok()?))
     }
 
+    /// The ordinal of a version, by binary search over `vidk`.
+    #[must_use]
     #[inline]
-    fn find_version_ord(&self, vid: VersionId) -> Option<VersionOrd> {
+    pub fn find_version_ord(&self, vid: VersionId) -> Option<VersionOrd> {
         let k = vid.get();
         let i = partition_point(self.v, |i| u64_at(&self.vidk, i) < k);
         (i < self.v && u64_at(&self.vidk, i) == k).then(|| VersionOrd::new(u32_at(&self.vido, i)))
     }
 
+    /// True unless the node certainly has no version in this segment.
+    #[must_use]
     #[inline]
-    fn may_contain_node(&self, nid: NodeId) -> bool {
+    pub fn may_contain_node(&self, nid: NodeId) -> bool {
         self.nfilt.may_contain_u32(nid.get())
     }
 
-    fn find_node_versions(&self, nid: NodeId) -> Vec<VersionOrd> {
+    /// The versions of a node, ascending; checks `nfilt` first.
+    #[must_use]
+    pub fn find_node_versions(&self, nid: NodeId) -> Vec<VersionOrd> {
         if !self.may_contain_node(nid) {
             return Vec::new();
         }
@@ -326,20 +416,102 @@ impl RowsCore {
             .collect()
     }
 
-    fn redirects(&self) -> Vec<Redirect> {
+    /// Every redirect, sorted by node.
+    #[must_use]
+    pub fn redirects(&self) -> Vec<Redirect> {
         let n = self.redir.len() / 16;
         let mut out = Vec::with_capacity(n);
         out.extend((0..n).filter_map(|i| self.redirect_at(i)));
         out
     }
 
-    fn find_redirect(&self, nid: NodeId) -> Option<Redirect> {
+    /// The latest redirect of a node in this segment.
+    #[must_use]
+    pub fn find_redirect(&self, nid: NodeId) -> Option<Redirect> {
         let n = self.redir.len() / 16;
         let k = nid.get();
         let i = partition_point(n, |i| rd_u32(&self.redir, i * 16) < k);
         (i < n && rd_u32(&self.redir, i * 16) == k)
             .then(|| self.redirect_at(i))
             .flatten()
+    }
+
+    /// The file ranges of the `eid` pages holding the `edge_id`s of `ords`:
+    /// none for ordinals past `E`, or when `eid` is resident.
+    #[must_use]
+    pub fn edge_id_ranges(&self, ords: impl IntoIterator<Item = EdgeOrd>) -> Vec<Range<u64>> {
+        self.eid.page_ranges(ords.into_iter().map(|o| o.index()))
+    }
+
+    /// Checks that the pages fetched for [`Self::edge_id_ranges`] are
+    /// strictly ascending, as [`Self::from_sections`] checks a resident
+    /// `eid`.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when they are not.
+    pub fn check_edge_id_pages(&self, fetched: &FetchedRanges) -> Result<()> {
+        fetched
+            .pieces()
+            .try_for_each(|(_, b)| check_sorted(b.len() / 8, true, |i| u64_at(b, i), "eid"))
+    }
+
+    /// The `edge_id` of an indexed edge, from `eid` or the pages `fetched`
+    /// for [`Self::edge_id_ranges`]; `None` past `E`.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when its page was not fetched.
+    pub fn edge_id(&self, eord: EdgeOrd, fetched: &FetchedRanges) -> Result<Option<EdgeId>> {
+        let raw = self.eid.get(eord.index(), fetched)?;
+        Ok(raw.map(u64::from_le_bytes).and_then(EdgeId::new))
+    }
+
+    /// The `EdgeOrd` of each of `eids`, searched in `eid`: from its
+    /// resident bytes or `known`, else the `granule`-aligned ranges to
+    /// fetch first.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when a key read lies outside the section.
+    pub fn find_edge_ords(
+        &self,
+        eids: &[EdgeId],
+        known: &FetchedRanges,
+        granule: u64,
+    ) -> Result<Search<Vec<Option<EdgeOrd>>>> {
+        Ok(self
+            .eid
+            .find_all(eids.iter().map(|e| e.get()), known, granule)?
+            .map(|found| {
+                found
+                    .into_iter()
+                    .map(|i| i.and_then(|i| u32::try_from(i).ok()).map(EdgeOrd::new))
+                    .collect()
+            }))
+    }
+
+    /// The row of the canonical `edges` file that holds each of `eids`,
+    /// searched in `eck` as [`Self::find_edge_ords`] searches `eid`.
+    ///
+    /// # Errors
+    ///
+    /// `corrupt` when a key read lies outside the section.
+    pub fn find_canonical_edge_rows(
+        &self,
+        eids: &[EdgeId],
+        known: &FetchedRanges,
+        granule: u64,
+    ) -> Result<Search<Vec<Option<u32>>>> {
+        Ok(self
+            .eck
+            .find_all(eids.iter().map(|e| e.get()), known, granule)?
+            .map(|found| {
+                found
+                    .into_iter()
+                    .map(|i| i.and_then(|i| u32::try_from(i).ok()))
+                    .collect()
+            }))
     }
 
     #[inline]
@@ -353,306 +525,5 @@ impl RowsCore {
     }
 }
 
-/// A validated rows sidecar.
-#[derive(Clone, Debug)]
-pub struct RowsSidecar {
-    reader: NrmxReader,
-    core: RowsCore,
-    eid: Bytes,
-    eck: Bytes,
-}
-
-impl RowsSidecar {
-    /// Opens and validates a whole file.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when `bytes` is not a valid container of this kind or any section fails validation.
-    pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
-        Self::from_reader(&NrmxReader::open(bytes)?)
-    }
-
-    /// Validates the sections of an opened container.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the container is of another kind or any section fails validation.
-    pub fn from_reader(reader: &NrmxReader) -> Result<Self> {
-        reader.expect_kind(SidecarKind::Rows)?;
-        let core = RowsCore::validate(|n| reader.section(n))?;
-        let eid = reader.section("eid")?;
-        let e = element_count(&eid, 8, "eid")?;
-        check_sorted(e, true, |i| u64_at(&eid, i), "eid")?;
-        let eck = reader.section("eck")?;
-        let c = element_count(&eck, 8, "eck")?;
-        check_sorted(c, true, |i| u64_at(&eck, i), "eck")?;
-        Ok(Self {
-            reader: reader.clone(),
-            core,
-            eid,
-            eck,
-        })
-    }
-
-    /// The underlying container.
-    #[must_use]
-    #[inline]
-    pub fn container(&self) -> &NrmxReader {
-        &self.reader
-    }
-
-    /// `V`: the number of versions.
-    #[must_use]
-    #[inline]
-    pub fn version_count(&self) -> usize {
-        self.core.v
-    }
-
-    /// `E`: the number of indexed edges.
-    #[must_use]
-    #[inline]
-    pub fn edge_count(&self) -> usize {
-        self.eid.len() / 8
-    }
-
-    /// The `version_id` of a version.
-    #[must_use]
-    #[inline]
-    pub fn version_id(&self, vord: VersionOrd) -> Option<VersionId> {
-        self.core.version_id(vord)
-    }
-
-    /// The `node_id` of a version.
-    #[must_use]
-    #[inline]
-    pub fn node_id(&self, vord: VersionOrd) -> Option<NodeId> {
-        self.core.node_id(vord)
-    }
-
-    /// The `PassageOrd`s of a version (empty past the end).
-    #[must_use]
-    pub fn passage_range(&self, vord: VersionOrd) -> Range<u32> {
-        self.core.passage_range(vord)
-    }
-
-    /// The `BlockOrd`s of a version (empty past the end).
-    #[must_use]
-    pub fn block_range(&self, vord: VersionOrd) -> Range<u32> {
-        self.core.block_range(vord)
-    }
-
-    /// The version that holds a passage: the last version whose first
-    /// passage is at most `pord`.
-    #[must_use]
-    pub fn version_of_passage(&self, pord: u32) -> Option<VersionOrd> {
-        self.core.version_of_passage(pord)
-    }
-
-    /// The ordinal of a version, by binary search over `vidk`.
-    #[must_use]
-    #[inline]
-    pub fn find_version_ord(&self, vid: VersionId) -> Option<VersionOrd> {
-        self.core.find_version_ord(vid)
-    }
-
-    /// True unless the node certainly has no version in this segment.
-    #[must_use]
-    #[inline]
-    pub fn may_contain_node(&self, nid: NodeId) -> bool {
-        self.core.may_contain_node(nid)
-    }
-
-    /// The versions of a node, ascending; checks `nfilt` first.
-    #[must_use]
-    pub fn find_node_versions(&self, nid: NodeId) -> Vec<VersionOrd> {
-        self.core.find_node_versions(nid)
-    }
-
-    /// The `edge_id` of an indexed edge.
-    #[must_use]
-    #[inline]
-    pub fn edge_id(&self, eord: EdgeOrd) -> Option<EdgeId> {
-        (eord.index() < self.edge_count())
-            .then(|| EdgeId::new(u64_at(&self.eid, eord.index())))
-            .flatten()
-    }
-
-    /// The `EdgeOrd` of an indexed edge.
-    #[must_use]
-    pub fn find_edge_ord(&self, eid: EdgeId) -> Option<EdgeOrd> {
-        let (k, n) = (eid.get(), self.edge_count());
-        let i = partition_point(n, |i| u64_at(&self.eid, i) < k);
-        (i < n && u64_at(&self.eid, i) == k)
-            .then_some(i)
-            .and_then(|i| u32::try_from(i).ok())
-            .map(EdgeOrd::new)
-    }
-
-    /// The row of the segment's canonical `edges` file that holds `eid`.
-    #[must_use]
-    pub fn find_canonical_edge_row(&self, eid: EdgeId) -> Option<u32> {
-        let (k, n) = (eid.get(), self.eck.len() / 8);
-        let i = partition_point(n, |i| u64_at(&self.eck, i) < k);
-        (i < n && u64_at(&self.eck, i) == k)
-            .then_some(i)
-            .and_then(|i| u32::try_from(i).ok())
-    }
-
-    /// The number of canonical `edges` rows.
-    #[must_use]
-    #[inline]
-    pub fn canonical_edge_count(&self) -> usize {
-        self.eck.len() / 8
-    }
-
-    /// Every redirect, sorted by node.
-    #[inline]
-    #[must_use]
-    pub fn redirects(&self) -> Vec<Redirect> {
-        self.core.redirects()
-    }
-
-    /// The latest redirect of a node in this segment.
-    #[must_use]
-    pub fn find_redirect(&self, nid: NodeId) -> Option<Redirect> {
-        self.core.find_redirect(nid)
-    }
-}
-
-mod lazy;
-
-pub use lazy::LazyRowsSidecar;
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use normadb_arith::hash::sha256;
-
-    fn vid(x: u64) -> VersionId {
-        VersionId::new(x).unwrap()
-    }
-    fn nid(x: u32) -> NodeId {
-        NodeId::new(x).unwrap()
-    }
-    fn eid(x: u64) -> EdgeId {
-        EdgeId::new(x).unwrap()
-    }
-
-    pub(super) fn input() -> RowsInput {
-        RowsInput {
-            versions: vec![
-                RowsVersion {
-                    version_id: vid(50),
-                    node_id: nid(7),
-                    passage_count: 2,
-                    block_count: 1,
-                },
-                RowsVersion {
-                    version_id: vid(10),
-                    node_id: nid(3),
-                    passage_count: 0,
-                    block_count: 2,
-                },
-                RowsVersion {
-                    version_id: vid(30),
-                    node_id: nid(7),
-                    passage_count: 3,
-                    block_count: 1,
-                },
-                RowsVersion {
-                    version_id: vid(20),
-                    node_id: nid(9),
-                    passage_count: 1,
-                    block_count: 0,
-                },
-            ],
-            indexed_edges: vec![eid(900), eid(100), eid(500)],
-            canonical_edges: vec![eid(100), eid(400), eid(500)],
-            redirects: vec![
-                RedirectRow {
-                    node_id: nid(4),
-                    redirect_to: Some(nid(5)),
-                    tx: Tx::new(2).unwrap(),
-                },
-                RedirectRow {
-                    node_id: nid(4),
-                    redirect_to: None,
-                    tx: Tx::new(8).unwrap(),
-                },
-                RedirectRow {
-                    node_id: nid(2),
-                    redirect_to: Some(nid(9)),
-                    tx: Tx::new(3).unwrap(),
-                },
-            ],
-        }
-    }
-
-    #[test]
-    fn round_trip() {
-        let f = build_rows(ContainerParams::default(), &input()).unwrap();
-        let r = RowsSidecar::open(f).unwrap();
-        assert_eq!(r.version_count(), 4);
-        assert_eq!(r.version_id(VersionOrd::new(2)), Some(vid(30)));
-        assert_eq!(r.version_id(VersionOrd::new(4)), None);
-        assert_eq!(r.node_id(VersionOrd::new(3)), Some(nid(9)));
-        assert_eq!(r.passage_range(VersionOrd::new(0)), 0..2);
-        assert_eq!(r.passage_range(VersionOrd::new(1)), 2..2);
-        assert_eq!(r.passage_range(VersionOrd::new(2)), 2..5);
-        assert_eq!(r.block_range(VersionOrd::new(1)), 1..3);
-        assert_eq!(r.version_of_passage(4), Some(VersionOrd::new(2)));
-        assert_eq!(r.version_of_passage(5), Some(VersionOrd::new(3)));
-        assert_eq!(r.version_of_passage(6), None);
-        for (i, v) in [50u64, 10, 30, 20].into_iter().enumerate() {
-            assert_eq!(r.find_version_ord(vid(v)), Some(VersionOrd::new(i as u32)));
-        }
-        assert_eq!(r.find_version_ord(vid(11)), None);
-        assert_eq!(
-            r.find_node_versions(nid(7)),
-            vec![VersionOrd::new(0), VersionOrd::new(2)]
-        );
-        assert_eq!(r.find_node_versions(nid(3)), vec![VersionOrd::new(1)]);
-        assert!(r.find_node_versions(nid(1000)).is_empty());
-        assert_eq!(r.edge_id(EdgeOrd::new(0)), Some(eid(100)));
-        assert_eq!(r.edge_id(EdgeOrd::new(2)), Some(eid(900)));
-        assert_eq!(r.find_edge_ord(eid(500)), Some(EdgeOrd::new(1)));
-        assert_eq!(r.find_canonical_edge_row(eid(400)), Some(1));
-        assert_eq!(r.find_canonical_edge_row(eid(900)), None);
-        let red = r.redirects();
-        assert_eq!(red.len(), 2);
-        assert_eq!(red[0].node_id, nid(2));
-        assert_eq!(red[1].redirect_to, None);
-        assert_eq!(red[1].tx.get(), 8);
-        assert_eq!(r.find_redirect(nid(2)).unwrap().redirect_to, Some(nid(9)));
-        assert!(r.find_redirect(nid(3)).is_none());
-    }
-
-    #[test]
-    fn deterministic_rebuild() {
-        let a = build_rows(ContainerParams::default(), &input()).unwrap();
-        let mut shuffled = input();
-        shuffled.indexed_edges.reverse();
-        shuffled.redirects.reverse();
-        let b = build_rows(ContainerParams::default(), &shuffled).unwrap();
-        assert_eq!(sha256(&a), sha256(&b));
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        let mut i = input();
-        i.versions[1].version_id = vid(50);
-        assert!(build_rows(ContainerParams::default(), &i).is_err());
-        let mut i = input();
-        i.canonical_edges.reverse();
-        assert!(build_rows(ContainerParams::default(), &i).is_err());
-    }
-
-    #[test]
-    fn empty_segment() {
-        let f = build_rows(ContainerParams::default(), &RowsInput::default()).unwrap();
-        let r = RowsSidecar::open(f).unwrap();
-        assert_eq!(r.version_count(), 0);
-        assert!(r.find_node_versions(nid(1)).is_empty());
-        assert_eq!(r.version_of_passage(0), None);
-    }
-}
+mod tests;

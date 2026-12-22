@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{EdgeRow, NodeRow, PassageRow, VersionRow};
-use normadb_sidecar::{FetchedRanges, GraphEntry, PageSet, HAST_UNDATED};
+use normadb_sidecar::{FetchedRanges, GraphEntry, HAST_UNDATED};
 use normadb_types::{
     effective_interval_around, erased_node_uri, Assertion, Day, EdgeId, HiddenContextMode,
     Lifecycle, MentionId, NodeClass, NodeId, NormaError, Result, ShadowRecord, TargetType,
@@ -45,10 +45,8 @@ pub const RECONSTRUCTION_MAX_ENTRIES: usize = 65_536;
 /// read (each read still waits for the view's [`FetchLimit`]).
 const GRAPH_FETCH_CONCURRENCY: usize = 16;
 
-/// No fetched graph bytes (a resident sidecar, or nothing to read).
+/// No fetched bytes (a resident sidecar, or nothing to read).
 static NO_RANGES: FetchedRanges = FetchedRanges::new();
-
-static NO_PAGES: PageSet = PageSet::new();
 
 const URI_LOOKUP_CONCURRENCY: usize = 16;
 

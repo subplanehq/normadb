@@ -5,7 +5,7 @@ use normadb_pack::model::Direction;
 use normadb_sidecar::container::LEXICAL_KIND_VERSION;
 use normadb_sidecar::{
     is_stale_sidecar, stale_error, FetchedRanges, LazyGraphSidecar, LazyLexicalSidecar,
-    LazyVectorSidecar, NrmxSections, PagePlan, PageSet, Search,
+    LazyVectorSidecar, NrmxSections, Search,
 };
 use normadb_types::{NormaError, Result};
 
@@ -19,7 +19,8 @@ impl LoadedCommit {
         open_sections(&self.store, &f, false).await
     }
 
-    /// The verified `eid` pages of segment `seg` that `plan` names.
+    /// The verified `eid` pages of segment `seg` in `ranges`, which its rows
+    /// sidecar named ([`RowsSidecar::edge_id_ranges`](normadb_sidecar::RowsSidecar::edge_id_ranges)).
     ///
     /// # Errors
     ///
@@ -28,38 +29,12 @@ impl LoadedCommit {
     pub async fn eid_pages(
         &self,
         seg: usize,
-        plan: &PagePlan,
+        ranges: Vec<Range<u64>>,
         limit: &FetchLimit,
-    ) -> Result<PageSet> {
-        let s = self.segment(seg)?;
-        let ranges = s.rows.eid_fetch_ranges(plan)?;
-        let fetched = self.fetch_ranges(seg, "rows", ranges, limit).await?;
-        s.rows.load_eid_pages(plan, &fetched)
-    }
-
-    /// The verified `dlen` pages of the lexical sidecar of `field` in
-    /// segment `seg` that `plan` names (none when its `dlen` is resident).
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the sidecar is not loaded or a page cannot be read or
-    /// fails verification, and store errors.
-    pub async fn dlen_pages(
-        &self,
-        seg: usize,
-        field: &str,
-        plan: &PagePlan,
-        limit: &FetchLimit,
-    ) -> Result<PageSet> {
-        let lx = self
-            .segment(seg)?
-            .lexical_loaded(field)
-            .ok_or_else(|| NormaError::corrupt("lexical sidecar not loaded"))?;
-        let ranges = lx.dlen_fetch_ranges(plan)?;
-        let fetched = self
-            .fetch_ranges(seg, &format!("lexical.{field}"), ranges, limit)
-            .await?;
-        lx.load_dlen_pages(plan, &fetched)
+    ) -> Result<FetchedRanges> {
+        let pages = self.fetch_ranges(seg, "rows", ranges, limit).await?;
+        self.segment(seg)?.rows.check_edge_id_pages(&pages)?;
+        Ok(pages)
     }
 
     /// Reads verified byte ranges of the heavy sidecar `name` (`graph.out`,
