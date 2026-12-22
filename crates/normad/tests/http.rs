@@ -358,6 +358,64 @@ async fn commit_batch(c: &Client, tables: &[(&str, Vec<Value>)]) -> Value {
     c.wait_batch("law", &id).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_whose_commit_failed_takes_no_rows_and_commits_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        let mut config = static_config(standard_tokens());
+        config.data_dir = Some(dir.path().to_path_buf());
+        config
+    };
+    let server = start(config()).await;
+    let alice = Client::new(server.addr(), Some("alice-token"));
+    create_legal(&alice, "law", None).await;
+    let id = alice
+        .post("/v1/db/law/batches", &json!({"producer": "http-test"}))
+        .await
+        .ok(201)["batch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let nodes = format!("/v1/db/law/batches/{id}/records/nodes");
+    let row = |uri: &str| ndjson(&[json!({"uri": uri, "kind": "statute_section", "scope": "x"})]);
+    let ct = "application/x-ndjson";
+    alice.put_raw(&nodes, ct, &row(S1)).await.ok(200);
+    server.shutdown().await;
+
+    let path = dir.path().join(format!("law/staging/{id}/status.json"));
+    let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    status["error"] = json!({"code": "unavailable", "message": "timed out", "details": []});
+    std::fs::write(&path, status.to_string()).unwrap();
+
+    let server = start(config()).await;
+    let alice = Client::new(server.addr(), Some("alice-token"));
+    let batch = format!("/v1/db/law/batches/{id}");
+    let seen = alice.get(&batch).await.ok(200);
+    assert_eq!(
+        (&seen["state"], &seen["error"]["code"]),
+        (&json!("open"), &json!("unavailable"))
+    );
+    let refused = alice.put_raw(&nodes, ct, &row(S2)).await;
+    assert_eq!((refused.status, refused.code().as_str()), (409, "conflict"));
+    let message = refused.json()["error"]["message"].to_string();
+    assert!(
+        message.contains("commit it again or discard it"),
+        "{message}"
+    );
+
+    let queued = alice.post(&format!("{batch}/commit"), &json!({})).await;
+    let queued = queued.ok(202);
+    assert_eq!(
+        (&queued["state"], &queued["error"]),
+        (&json!("queued"), &Value::Null)
+    );
+    let done = alice.wait_batch("law", &id).await;
+    assert_eq!(done["state"], "committed", "{done}");
+    let nodes = done["assigned"]["nodes"].as_object().unwrap();
+    assert_eq!(nodes.keys().collect::<Vec<_>>(), [S1]);
+    server.shutdown().await;
+}
+
 fn version_row(r: &str, node: &str, text: &str) -> Value {
     json!({"ref": r, "node": node, "variant": "en", "text": text,
            "source": source(&format!("https://example.org{node}")),

@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::changeset::ChangeSet;
-use crate::error::{NormaError, Result};
+use crate::error::{ErrorKind, NormaError, Result};
 use crate::reads::BoxFuture;
 use crate::transport::{Body, Call, Safety};
 use crate::validate::Problems;
@@ -118,7 +118,9 @@ impl<'a> BatchOpen<'a> {
     ///
     /// # Errors
     ///
-    /// `fill`'s error, a rejected batch, a timeout, API errors.
+    /// `fill`'s error, a rejected batch, a timeout, API errors. A batch
+    /// whose commit failed ([`ErrorKind::BatchCommitFailed`]) is kept:
+    /// attach the error's `batch_id` to commit it again or discard it.
     pub async fn run<E, F>(self, fill: F) -> std::result::Result<CommitOutcome, E>
     where
         E: From<NormaError>,
@@ -220,10 +222,21 @@ impl BatchSession {
     ///
     /// # Errors
     ///
-    /// The set's own errors; `invalid_request` for a ref already used in
+    /// The set's own errors; `invalid_request` once a commit of the batch
+    /// failed (commit it again or discard it), for a ref already used in
     /// the batch, a span over an unknown ref, or members a batch cannot
     /// carry (`expected_head_tx`, `state_note`, `expect_state_hash`).
     pub fn add_changeset(&mut self, changes: &ChangeSet) -> Result<()> {
+        if self
+            .last_status
+            .as_ref()
+            .is_some_and(BatchStatus::commit_failed)
+        {
+            return Err(NormaError::invalid(format!(
+                "a commit of batch {} failed; commit it again or discard it",
+                self.batch_id
+            )));
+        }
         let req = changes.request();
         let mut p = Problems::default();
         if changes.is_empty() {
@@ -426,9 +439,9 @@ impl BatchSession {
         Ok(self.db.call(call).await?.data)
     }
 
-    /// Flushes, commits, and polls until the batch is `committed` or
-    /// `rejected`, returning the final status without failing on a
-    /// rejection.
+    /// Flushes, commits, and polls until the batch is `committed`,
+    /// `rejected` or [`commit_failed`](BatchStatus::commit_failed),
+    /// returning that status without failing on the last two.
     ///
     /// # Errors
     ///
@@ -436,7 +449,7 @@ impl BatchSession {
     pub async fn commit_status(&mut self) -> Result<BatchStatus> {
         let first = self.advance("/commit").await?;
         self.wait_for(first, |s| {
-            matches!(s, BatchState::Committed | BatchState::Rejected)
+            matches!(s.state, BatchState::Committed | BatchState::Rejected) || s.commit_failed()
         })
         .await
     }
@@ -446,7 +459,11 @@ impl BatchSession {
     /// # Errors
     ///
     /// A [`BatchRejected`](crate::ErrorKind::BatchRejected) error with every
-    /// violation when the batch is rejected; `timeout`; API errors.
+    /// violation when the batch is rejected; a
+    /// [`BatchCommitFailed`](crate::ErrorKind::BatchCommitFailed) error when
+    /// the commit failed for a reason that is not the batch's own: its rows
+    /// stay uploaded, and calling `commit` again never writes them twice;
+    /// `timeout`; API errors.
     pub async fn commit(&mut self) -> Result<CommitOutcome> {
         let s = self.commit_status().await?;
         outcome(s)
@@ -461,7 +478,7 @@ impl BatchSession {
     pub async fn build(&mut self) -> Result<BatchStatus> {
         let first = self.advance("/build").await?;
         self.wait_for(first, |s| {
-            !matches!(s, BatchState::Queued | BatchState::Building)
+            !matches!(s.state, BatchState::Queued | BatchState::Building)
         })
         .await
     }
@@ -482,12 +499,12 @@ impl BatchSession {
     async fn wait_for(
         &mut self,
         first: BatchStatus,
-        done: impl Fn(BatchState) -> bool,
+        done: impl Fn(&BatchStatus) -> bool,
     ) -> Result<BatchStatus> {
         let deadline_unless_unbounded = Instant::now().checked_add(self.opts.wait_timeout);
         let mut s = first;
         self.last_status = Some(s.clone());
-        while !done(s.state) {
+        while !done(&s) {
             let next_poll = Instant::now().checked_add(self.opts.poll_interval);
             if deadline_unless_unbounded.is_some_and(|d| next_poll.is_none_or(|n| n > d)) {
                 return Err(NormaError::timeout(format!(
@@ -532,14 +549,19 @@ fn outcome(s: BatchStatus) -> Result<CommitOutcome> {
         | BatchState::Built
         | BatchState::Committing
         | BatchState::Unknown => {
+            let kind = if s.commit_failed() {
+                ErrorKind::BatchCommitFailed
+            } else {
+                ErrorKind::BatchRejected
+            };
             let e = s.error.unwrap_or_default();
             let message = if e.message.is_empty() {
                 "no error reported".to_owned()
             } else {
                 e.message
             };
-            Err(NormaError::batch_rejected(
-                s.batch_id, e.code, message, e.details,
+            Err(NormaError::batch(
+                kind, s.batch_id, e.code, message, e.details,
             ))
         }
     }
