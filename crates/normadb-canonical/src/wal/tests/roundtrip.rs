@@ -4,9 +4,10 @@ use bytes::Bytes;
 use crate::error::CanonicalError;
 use crate::parquet_backend::ParquetFormat;
 use crate::schema::check_schema;
+use crate::segment::SegmentData;
 use crate::table::TableKind;
 use crate::wal::{
-    decode_wal_parquet, decode_wal_parquet_with_tx, encode_wal_parquet, WalRecordType, WalTables,
+    decode_wal_parquet, decode_wal_parquet_with_tx, encode_wal_parquet, WalRecordType,
 };
 
 use super::{assert_same, batch_of, bits, db, encode, record_types, sample, strings, tx, wal_id};
@@ -158,14 +159,14 @@ fn metadata_marks_a_v3_wal_file() {
 
 #[test]
 fn empty_entry_round_trips() {
-    let empty = WalTables::default();
+    let empty = SegmentData::default();
     assert!(empty.is_empty());
     let bytes = encode(&empty);
     let back = decode_wal_parquet(Bytes::from(bytes.clone())).unwrap();
     assert!(back.is_empty());
     assert_eq!(back, empty);
     assert_eq!(bytes, encode(&empty));
-    let mut one = WalTables::default();
+    let mut one = SegmentData::default();
     one.vectors.insert("s".into(), Vec::new());
     let back = decode_wal_parquet(Bytes::from(encode(&one))).unwrap();
     assert!(back.vectors.is_empty());
@@ -174,10 +175,10 @@ fn empty_entry_round_trips() {
 #[test]
 fn each_table_round_trips_alone() {
     let full = sample();
-    let mut singles: Vec<WalTables> = Vec::new();
+    let mut singles: Vec<SegmentData> = Vec::new();
     macro_rules! single {
         ($($field:ident),*) => {
-            $(singles.push(WalTables { $field: full.$field.clone(), ..WalTables::default() });)*
+            $(singles.push(SegmentData { $field: full.$field.clone(), ..SegmentData::default() });)*
         };
     }
     single!(

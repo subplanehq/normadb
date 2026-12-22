@@ -15,7 +15,8 @@ use crate::error::CanonicalError;
 use crate::parquet_backend::ParquetFormat;
 use crate::rows::VectorRow;
 use crate::schema::{vector_item_field, wal_schema};
-use crate::wal::{decode_wal_parquet, encode_wal_parquet, WalTables, MAX_WAL_VECTOR_SPACES};
+use crate::segment::SegmentData;
+use crate::wal::{decode_wal_parquet, encode_wal_parquet, MAX_WAL_VECTOR_SPACES};
 
 use super::{
     assert_corrupt, assert_same, batch_of, db, encode, record_types, rewrite, sample, strings, tx,
@@ -42,7 +43,7 @@ fn rejects_bad_vectors_on_encode() {
     let mut t = sample();
     t.vectors.insert("bad space".into(), Vec::new());
     assert!(encode_wal_parquet(db(), wal_id(), tx(9), &t).is_err());
-    let mut t = WalTables::default();
+    let mut t = SegmentData::default();
     for i in 0..=MAX_WAL_VECTOR_SPACES {
         t.vectors.insert(format!("s{i}"), Vec::new());
     }
@@ -228,7 +229,7 @@ fn rejects_out_of_order_rows() {
     let tampered = rewrite(&bytes, |cols| *cols = taken);
     assert_corrupt(tampered, "canonical table order");
 
-    let mut two = WalTables::default();
+    let mut two = SegmentData::default();
     two.vectors.insert(
         "a".into(),
         vec![VectorRow {

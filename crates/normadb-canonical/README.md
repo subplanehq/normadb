@@ -9,6 +9,7 @@ external engines read directly.
 - `TableKind`: the canonical tables and their names.
 - `rows`: one logical row type per table (`NodeRow`, `VersionRow`,
   `EdgeRow`, `PassageRow`, …).
+- `SegmentData`: the rows of one segment or log entry, by table.
 - `rows_to_batch`, `batch_to_rows`: rows to Arrow record batches and back.
   The `tables!` list in `convert.rs` names each table's columns once.
 - `schema`: the normative Arrow schemas and the older ones still read.

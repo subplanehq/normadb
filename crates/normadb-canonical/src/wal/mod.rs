@@ -20,7 +20,7 @@
 //! node state, versions, text blocks, version state, passages, vectors by
 //! space name, edges, edge state, mentions, mention state, reviews, ACL sets,
 //! erasures and withdrawals; within a table, in the order given. Decoding
-//! therefore returns exactly the [`WalTables`] that were encoded.
+//! therefore returns exactly the [`SegmentData`](crate::SegmentData) that was encoded.
 //!
 //! # Payloads
 //!
@@ -44,14 +44,7 @@ mod tests;
 pub use decode::{decode_wal_parquet, decode_wal_parquet_with_tx};
 pub use encode::encode_wal_parquet;
 
-use std::collections::BTreeMap;
-
 use crate::error::{CanonicalError, Result};
-use crate::rows::{
-    AclSetRow, EdgeRow, EdgeStateRow, ErasureRow, MentionRow, MentionStateRow, NodeRow,
-    NodeStateRow, PassageRow, ReviewRow, TextBlockRow, UriAliasRow, VectorRow, VersionRow,
-    VersionStateRow, WithdrawalRow,
-};
 
 /// The most distinct vector spaces one WAL file can hold (the `int8`
 /// dictionary key range).
@@ -148,71 +141,5 @@ impl WalRecordType {
             .into_iter()
             .find(|t| t.as_str() == name)
             .ok_or_else(|| CanonicalError::corrupt(format!("wal: unknown record_type {name:?}")))
-    }
-}
-
-/// The rows of one WAL entry, by canonical table.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WalTables {
-    /// `nodes` rows.
-    pub nodes: Vec<NodeRow>,
-    /// `uri_aliases` rows.
-    pub uri_aliases: Vec<UriAliasRow>,
-    /// `node_state` rows.
-    pub node_state: Vec<NodeStateRow>,
-    /// `versions` rows.
-    pub versions: Vec<VersionRow>,
-    /// `text_blocks` rows.
-    pub text_blocks: Vec<TextBlockRow>,
-    /// `version_state` rows.
-    pub version_state: Vec<VersionStateRow>,
-    /// `passages` rows.
-    pub passages: Vec<PassageRow>,
-    /// `vectors.<space>` rows, by space name.
-    pub vectors: BTreeMap<String, Vec<VectorRow>>,
-    /// `edges` rows.
-    pub edges: Vec<EdgeRow>,
-    /// `edge_state` rows.
-    pub edge_state: Vec<EdgeStateRow>,
-    /// `mentions` rows.
-    pub mentions: Vec<MentionRow>,
-    /// `mention_state` rows.
-    pub mention_state: Vec<MentionStateRow>,
-    /// `reviews` rows.
-    pub reviews: Vec<ReviewRow>,
-    /// `acl_sets` rows.
-    pub acl_sets: Vec<AclSetRow>,
-    /// `erasures` rows.
-    pub erasures: Vec<ErasureRow>,
-    /// `withdrawals` rows.
-    pub withdrawals: Vec<WithdrawalRow>,
-}
-
-impl WalTables {
-    /// The total number of rows, vectors included.
-    #[must_use]
-    pub fn row_count(&self) -> usize {
-        self.nodes.len()
-            + self.uri_aliases.len()
-            + self.node_state.len()
-            + self.versions.len()
-            + self.text_blocks.len()
-            + self.version_state.len()
-            + self.passages.len()
-            + self.vectors.values().map(Vec::len).sum::<usize>()
-            + self.edges.len()
-            + self.edge_state.len()
-            + self.mentions.len()
-            + self.mention_state.len()
-            + self.reviews.len()
-            + self.acl_sets.len()
-            + self.erasures.len()
-            + self.withdrawals.len()
-    }
-
-    /// True when the entry holds no row.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.row_count() == 0
     }
 }

@@ -11,7 +11,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{alice, assert_rule, db, source, unit, Db, KT};
-use normadb_canonical::{decode_wal_parquet, WalTables};
+use normadb_canonical::decode_wal_parquet;
 use normadb_store::DatabaseStore;
 use normadb_types::{
     Day, EdgeId, ErrorCode, Identity, Lifecycle, NodeId, Result, VersionId, VersionKey, DAY_MAX,
@@ -769,7 +769,7 @@ fn vector_feed(encode: fn(&[f32]) -> Value) -> SyncRequest {
 
 #[derive(Debug, PartialEq)]
 enum Committed {
-    Wal(WalTables),
+    Wal(SegmentData),
     Segment(SegmentData),
 }
 

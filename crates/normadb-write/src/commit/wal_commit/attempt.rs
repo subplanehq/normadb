@@ -20,7 +20,7 @@ use crate::commit::context::{max_next, policy_of, Adjacency, AdjacencySpec};
 use crate::commit::group::GroupCommitOutcome;
 use crate::commit::idempotency::record_digests;
 use crate::commit::patches::compute_wal_delta_patch;
-use crate::commit::wal::WalBuildContext;
+use crate::commit::wal::{build_wal_entry, WalBuildContext, WalEntryBuild};
 
 use super::commit::Published;
 use super::planning::{
@@ -124,24 +124,25 @@ impl Committer {
         let analyzers = Self::analyzers_for(st, &pack)?;
         let epoch = head.layout_epoch;
         let db_id = head.db_id;
-        let built = tokio::task::spawn_blocking(move || {
-            crate::commit::wal::build_wal_entry(&analyzers, rows, &ctx)
-        })
-        .await
-        .map_err(|e| {
-            NormaError::new(
-                ErrorCode::Unavailable,
-                format!("the WAL build task failed: {e}"),
-            )
-        })??;
-        let tables = built.data.to_wal_tables();
+        let WalEntryBuild {
+            data,
+            zone,
+            lexical_stats,
+        } = tokio::task::spawn_blocking(move || build_wal_entry(&analyzers, rows, &ctx))
+            .await
+            .map_err(|e| {
+                NormaError::new(
+                    ErrorCode::Unavailable,
+                    format!("the WAL build task failed: {e}"),
+                )
+            })??;
+        let data = Arc::new(data);
+        let encoded = Arc::clone(&data);
         let encode_task = tokio::task::spawn_blocking(move || {
-            let n = u64::try_from(tables.row_count()).unwrap_or(u64::MAX);
-            let bytes = normadb_canonical::encode_wal_parquet(db_id, wal_id, tx, &tables)?;
-            Ok::<_, NormaError>((bytes, n))
+            normadb_canonical::encode_wal_parquet(db_id, wal_id, tx, &encoded)
         });
         let patch: Option<Bytes> =
-            compute_wal_delta_patch(&pack, &tent, &built.data, wal_id, tx, epoch)?.map(Bytes::from);
+            compute_wal_delta_patch(&pack, &tent, &data, wal_id, tx, epoch)?.map(Bytes::from);
 
         let mut m = self.successor(head, sha, group_kind(&admitted))?;
         m.batches = admitted
@@ -149,7 +150,7 @@ impl Committer {
             .flat_map(|a| a.batches.iter().cloned())
             .collect();
         m.next = max_next(&head.next, &cursor);
-        add_stats(&mut m.lexical_stats, &built.lexical_stats);
+        add_stats(&mut m.lexical_stats, &lexical_stats);
         let mut added: BTreeMap<String, u64> = BTreeMap::new();
         let mut fired: BTreeMap<String, u64> = BTreeMap::new();
         let mut by_batch: BTreeMap<String, u64> = BTreeMap::new();
@@ -224,7 +225,7 @@ impl Committer {
         let floor = floor_of(wal_id);
         let uris = m.settings.changelog_uris;
         let mut log = ChangeLog::default();
-        log.record_wal(&m, &built.data, &tent);
+        log.record_wal(&m, &data, &tent);
         let recorded = log.entries.len();
         for i in inputs {
             if let WalInput::Fresh(f) = i {
@@ -232,7 +233,7 @@ impl Committer {
             }
         }
         let derivable = log.entries.len() == recorded;
-        let (parquet, row_count) = encode_task.await.map_err(|e| {
+        let parquet = encode_task.await.map_err(|e| {
             NormaError::new(
                 ErrorCode::Unavailable,
                 format!("the WAL encode task failed: {e}"),
@@ -245,15 +246,7 @@ impl Committer {
         let patch_ref = patch
             .as_ref()
             .map(|p| FileRef::of_bytes(patch_path.clone(), p));
-        let entry = entry_of(
-            wal_id,
-            tx,
-            &built.data,
-            built.zone.clone(),
-            data_ref,
-            row_count,
-            patch_ref,
-        )?;
+        let entry = entry_of(wal_id, tx, &data, zone, data_ref, patch_ref)?;
         m.wal.push(entry);
         let upload = async {
             futures::future::try_join(store.put_wal_file(&data_path, parquet), async {
@@ -355,7 +348,7 @@ impl Committer {
         ));
         let m = prepared.manifest();
         self.notify_wal_committed(m);
-        let state_hashes = batch_state_hashes_by_batch(&built.data);
+        let state_hashes = batch_state_hashes_by_batch(&data);
         for a in admitted {
             let o = GroupCommitOutcome {
                 batch_id: BatchId::parse(&a.batch_id)?,

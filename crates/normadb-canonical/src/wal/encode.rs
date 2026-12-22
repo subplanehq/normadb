@@ -15,7 +15,8 @@ use crate::schema::{vector_item_field, wal_schema};
 use crate::table::{validate_space, TableKind};
 
 use super::record::{encode_payload, invalid, WalRecord};
-use super::{WalTables, MAX_WAL_VECTOR_SPACES};
+use super::MAX_WAL_VECTOR_SPACES;
+use crate::segment::SegmentData;
 
 struct Encoder {
     tx: u64,
@@ -132,7 +133,7 @@ pub fn encode_wal_parquet(
     db_id: DbId,
     wal_id: SegmentId,
     tx: Tx,
-    tables: &WalTables,
+    tables: &SegmentData,
 ) -> Result<Vec<u8>> {
     if tables.vectors.len() > MAX_WAL_VECTOR_SPACES {
         return Err(invalid(format!(
