@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::Direction;
-use normadb_pack::{GraphPriorityInput, GraphPriorityKey};
+use normadb_pack::GraphPriorityKey;
 use normadb_sidecar::{FetchedRanges, GraphEntry, LazyGraphSidecar, PageSet};
 use normadb_types::{EdgeId, EdgeOrd, ErrorCode, NodeId, NormaError, Result, TargetType};
 
@@ -59,17 +59,15 @@ impl View {
                 if !members.contains(&near) {
                     continue;
                 }
-                if self.entry_limit {
-                    examined += 1;
-                    if examined > RECONSTRUCTION_MAX_ENTRIES {
-                        return Err(NormaError::new(
-                            ErrorCode::ReconstructionLimit,
-                            format!(
-                                "node {survivor} has more than {RECONSTRUCTION_MAX_ENTRIES} \
-                                 graph entries; a reconstructed read stops there"
-                            ),
-                        ));
-                    }
+                examined += 1;
+                if examined > RECONSTRUCTION_MAX_ENTRIES {
+                    return Err(NormaError::new(
+                        ErrorCode::ReconstructionLimit,
+                        format!(
+                            "node {survivor} has more than {RECONSTRUCTION_MAX_ENTRIES} \
+                             graph entries; a reconstructed read stops there"
+                        ),
+                    ));
                 }
                 let Some(kind_def) = self.pack().edge_kind_by_name(&row.kind) else {
                     continue;
@@ -111,9 +109,7 @@ impl View {
         }
         let members = self.redirects.members(survivor);
         let kinds = kinds_list(kinds);
-        let slices = self
-            .slices(&members, dir, &kinds, || format!("node {survivor}"))
-            .await?;
+        let slices = self.slices(&members, dir, &kinds).await?;
         let sources = slices.iter().map(|_| AdjSource::default()).collect();
         AdjCursor::new(dir, kinds, slices, sources)
             .start(self)
@@ -132,11 +128,7 @@ impl View {
     ) -> Result<BTreeMap<EdgeId, EdgeHead>> {
         let members: Vec<NodeId> = members.iter().copied().collect();
         let kinds = kinds_list(kinds);
-        let mut slices = self
-            .slices(&members, dir, &kinds, || {
-                "the nodes of an endpoint filter".to_owned()
-            })
-            .await?;
+        let mut slices = self.slices(&members, dir, &kinds).await?;
         let all: Vec<usize> = (0..slices.len()).collect();
         let read = self
             .read_slices(dir, &kinds, &mut slices, &all, usize::MAX)
@@ -153,19 +145,15 @@ impl View {
 
     /// The non-empty graph slices of `members` along `dir` for edge kinds
     /// `kinds` (all when empty), segment by segment, nothing read yet.
-    /// `subject` names the nodes when the reconstruction entry limit, which
-    /// counts every entry of the members' slices, stops the read.
     async fn slices(
         &self,
         members: &[NodeId],
         dir: Direction,
         kinds: &[u16],
-        subject: impl Fn() -> String,
     ) -> Result<Vec<Slice>> {
         self.commit.ensure_graph(dir).await?;
         self.commit.mention_index().await?;
         let mut out = Vec::new();
-        let mut examined = 0usize;
         for (seg, s) in self.commit.segments.iter().enumerate() {
             let g = s
                 .graph_loaded(dir)
@@ -173,19 +161,6 @@ impl View {
             for &member in members {
                 if !g.may_contain_node(member) {
                     continue;
-                }
-                if self.entry_limit {
-                    examined += g.node_len(member);
-                    if examined > RECONSTRUCTION_MAX_ENTRIES {
-                        return Err(NormaError::new(
-                            ErrorCode::ReconstructionLimit,
-                            format!(
-                                "{} has more than {RECONSTRUCTION_MAX_ENTRIES} \
-                                 graph entries; a reconstructed read stops there",
-                                subject()
-                            ),
-                        ));
-                    }
                 }
                 let len = g.node_run_len(member, kinds);
                 if len > 0 {
@@ -326,23 +301,6 @@ impl View {
             .into_iter()
             .collect())
     }
-
-    /// The priority input of an entry: the sidecar's in index mode; in
-    /// reconstructed (and overlay) mode, the edge's state at the requested
-    /// commit (lifecycle, tier, `valid_from`, `asserted_at`), so the order
-    /// follows the state the read sees.
-    fn priority_input(&self, eid: EdgeId, e: &GraphEntry) -> GraphPriorityInput {
-        let mut input = e.priority_input();
-        if let Mode::Reconstructed(snap) = &self.mode {
-            if let Some(st) = snap.edge(eid).and_then(|x| x.state()) {
-                input.lifecycle = st.lifecycle;
-                input.tier_rank = self.pack().tier_by_name(&st.tier).unwrap_or(0);
-                input.valid_from = st.valid_from;
-                input.asserted_at = st.asserted_at;
-            }
-        }
-        input
-    }
 }
 
 /// Entries a source reads first; each later read of a cursor doubles, up
@@ -473,9 +431,7 @@ impl AdjCursor {
                     .get_mut(i)
                     .ok_or_else(|| NormaError::corrupt("adjacency source out of range"))?;
                 for (eid, e) in entries {
-                    let key = view
-                        .pack()
-                        .graph_priority_key(&view.priority_input(eid, &e));
+                    let key = view.pack().graph_priority_key(&e.priority_input());
                     if src
                         .last
                         .as_ref()

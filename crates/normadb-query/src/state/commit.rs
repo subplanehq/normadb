@@ -74,30 +74,10 @@ impl LoadedCommit {
     /// the ACL sets and merges the redirect table. Heavy sidecars are read
     /// on first use.
     ///
-    /// # Errors
-    ///
-    /// Fails when the pack, a sidecar or a canonical table cannot be read,
-    /// verified or decoded.
-    pub async fn load(
-        store: Arc<DatabaseStore>,
-        manifest: Arc<Manifest>,
-        manifest_sha256: Sha256,
-    ) -> Result<Self> {
-        Self::load_incremental(
-            store,
-            manifest,
-            manifest_sha256,
-            &BTreeMap::new(),
-            None,
-            Arc::new(RowCache::default()),
-        )
-        .await
-    }
-
-    /// Adopts `manifest`, reusing every segment of `prior_segments` whose
-    /// `(id, patch hash, layout epoch)` is unchanged (its files are pinned
-    /// again under the new manifest's hash, so releasing the old manifest
-    /// never drops them), and `prior_pack` when the pack hash is unchanged.
+    /// Reuses every segment of `prior_segments` whose `(id, patch hash,
+    /// layout epoch)` is unchanged (its files are pinned again under the
+    /// new manifest's hash, so releasing the old manifest never drops
+    /// them), and `prior_pack` when the pack hash is unchanged.
     /// Only new or newly patched segments are read and decoded; a segment
     /// whose only change is its patch keeps its sidecars and reads the new
     /// patch alone. Canonical rows are cached in `row_cache`, which the
@@ -105,7 +85,8 @@ impl LoadedCommit {
     ///
     /// # Errors
     ///
-    /// As [`LoadedCommit::load`].
+    /// Fails when the pack, a sidecar or a canonical table cannot be read,
+    /// verified or decoded.
     pub async fn load_incremental(
         store: Arc<DatabaseStore>,
         manifest: Arc<Manifest>,
@@ -227,11 +208,6 @@ impl LoadedCommit {
             .iter()
             .filter(|s| !s.is_in_memory() || s.is_wal())
             .map(|s| (s.key(), s.layering.as_ref().map_or(s, |l| &l.base)))
-    }
-
-    /// The live write-ahead log entries, as adopted.
-    pub fn wal_segments(&self) -> impl Iterator<Item = &Arc<LoadedSegment>> + '_ {
-        self.segments.iter().filter(|s| s.is_wal())
     }
 }
 

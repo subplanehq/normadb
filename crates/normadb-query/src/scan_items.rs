@@ -4,17 +4,15 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::{EdgeRow, MentionRow};
-use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId};
 use normadb_write::build::{blank_mention, blank_source, DatabaseSnapshot};
-use serde::Serialize;
 
 use crate::state::{CatalogMention, EdgeHead, MentionHead, MentionIndex};
 use crate::types::{
-    AttrSelection, EdgeStateOut, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow,
-    ScanMentionOut, ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
+    AttrSelection, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow, ScanMentionOut,
+    ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
 };
-use crate::util::off_worker;
+use crate::util::{off_worker, PageBudget};
 use crate::view::{Mode, VState, View};
 
 mod filter;
@@ -37,7 +35,7 @@ pub(crate) struct ItemPage {
     pub last: Option<u64>,
     pub more: bool,
     pub total: Option<u64>,
-    pub used: u64,
+    pub used: u32,
 }
 
 /// The nodes and versions the caller's labels withhold (G-ACL), decided
@@ -200,7 +198,7 @@ pub(crate) async fn run(
     req: &ScanRequest,
     after: Option<u64>,
     limit: usize,
-    max_bytes: u64,
+    max_bytes: u32,
 ) -> Result<ItemPage> {
     let f = Arc::new(Filter::new(view, req).await?);
     let keep = limit.saturating_add(1);
@@ -598,18 +596,6 @@ fn snapshot_mentions(
     Ok(hits)
 }
 
-/// Appends `row` when it fits `max_bytes` of row JSON with the rows
-/// before it (the first row always fits); `false` when it does not.
-fn admit<T: Serialize>(out: &mut Vec<T>, used: &mut u64, max_bytes: u64, row: T) -> Result<bool> {
-    let size = to_jcs_bytes(&row)?.len() as u64;
-    if !out.is_empty() && used.saturating_add(size) > max_bytes {
-        return Ok(false);
-    }
-    *used = used.saturating_add(size);
-    out.push(row);
-    Ok(true)
-}
-
 async fn node_out_of(view: &View, node: Option<NodeId>) -> Result<Option<NodeOut>> {
     let Some(n) = node else {
         return Ok(None);
@@ -634,18 +620,6 @@ async fn mention_target(view: &View, m: MentionId) -> Result<Option<NodeId>> {
     }
 }
 
-fn edge_state_out(view: &View, s: &EdgeHead) -> EdgeStateOut {
-    EdgeStateOut {
-        valid_from: s.valid_from,
-        valid_to: s.valid_to,
-        asserted_at: s.asserted_at,
-        end_asserted_at: s.end_asserted_at,
-        lifecycle: s.lifecycle,
-        tier: view.pack().tier_by_rank(s.tier).map(|t| t.name.clone()),
-        flags: view.flag_names(s.flags),
-    }
-}
-
 fn readable_span(view: &View, s: &Span) -> bool {
     view.find_version(s.version_id)
         .and_then(|v| view.visible_any_time_vstate(v))
@@ -657,8 +631,8 @@ async fn edge_rows(
     heads: &[EdgeHead],
     projection: &VersionProjection,
     limit: usize,
-    max_bytes: u64,
-) -> Result<(Vec<ScanEdgeRow>, u64)> {
+    max_bytes: u32,
+) -> Result<(Vec<ScanEdgeRow>, u32)> {
     let heads = heads.get(..limit.min(heads.len())).unwrap_or_default();
     let reads: Vec<_> = heads.iter().map(|h| view.edge_row(h.id)).collect();
     let rows: Vec<Arc<EdgeRow>> = futures::stream::iter(reads)
@@ -667,7 +641,7 @@ async fn edge_rows(
         .await?;
     let mut details = view.edge_details_batch(&rows, projection).await?;
     let mut out = Vec::with_capacity(heads.len());
-    let mut used = 0u64;
+    let mut budget = PageBudget::new(max_bytes);
     for (h, row) in heads.iter().zip(rows) {
         let dst_node = match (row.dst_node, row.dst_mention) {
             (Some(n), _) => Some(n),
@@ -695,25 +669,26 @@ async fn edge_rows(
                 },
                 source: row.source.clone(),
                 created_tx: row.created_tx,
-                state: edge_state_out(view, h),
+                state: view.edge_state_out(h),
                 details: details.remove(&row.edge_id).unwrap_or_default(),
             },
             src,
             dst,
         };
-        if !admit(&mut out, &mut used, max_bytes, r)? {
+        if !budget.admit(&r)? {
             break;
         }
+        out.push(r);
     }
-    Ok((out, used))
+    Ok((out, budget.used()))
 }
 
 async fn mention_rows(
     view: &View,
     mut items: Vec<(MentionHead, MentionLoc)>,
     limit: usize,
-    max_bytes: u64,
-) -> Result<(Vec<ScanMentionRow>, u64)> {
+    max_bytes: u32,
+) -> Result<(Vec<ScanMentionRow>, u32)> {
     items.truncate(limit);
     let mut wanted: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     for (_, loc) in &items {
@@ -734,7 +709,7 @@ async fn mention_rows(
         );
     }
     let mut out = Vec::with_capacity(items.len());
-    let mut used = 0u64;
+    let mut budget = PageBudget::new(max_bytes);
     for (head, loc) in items {
         let mut row = match loc {
             MentionLoc::Row(r) => *r,
@@ -766,9 +741,10 @@ async fn mention_rows(
             },
             node,
         };
-        if !admit(&mut out, &mut used, max_bytes, r)? {
+        if !budget.admit(&r)? {
             break;
         }
+        out.push(r);
     }
-    Ok((out, used))
+    Ok((out, budget.used()))
 }

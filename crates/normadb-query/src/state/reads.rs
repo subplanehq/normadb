@@ -592,33 +592,6 @@ impl LoadedCommit {
         read_node_rows_cached(&format, &self.store, &file, table, &footer, &wanted).await
     }
 
-    /// The exact text `[byte_start, byte_start + byte_len)` of the version
-    /// at `vord` in segment `seg`, whose text is `text_len` bytes long.
-    ///
-    /// # Errors
-    ///
-    /// As [`LoadedCommit::read_spans`].
-    pub async fn read_span(
-        &self,
-        seg: usize,
-        vord: VersionOrd,
-        text_len: u32,
-        byte_start: u32,
-        byte_len: u32,
-    ) -> Result<String> {
-        let span = SpanRead {
-            seg,
-            vord,
-            text_len,
-            byte_start,
-            byte_len,
-        };
-        self.read_spans(&[span])
-            .await?
-            .pop()
-            .ok_or_else(|| NormaError::corrupt("span read returned no text"))
-    }
-
     /// The exact texts of `spans`, in order, read with one `take` of text
     /// blocks per segment.
     ///

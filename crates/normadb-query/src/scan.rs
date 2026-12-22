@@ -21,7 +21,7 @@ use crate::types::{
     ScanOrder, ScanRequest, ScanResponse, ScanRow, ScanText, ScanVersionOut, VersionDetails,
     VersionProjection,
 };
-use crate::util::{b64url, b64url_decode, off_worker};
+use crate::util::{b64url, b64url_decode, off_worker, PageBudget};
 use crate::view::{Mode, VRef, VState, View};
 mod request;
 use request::{scan_request_sha256, scan_result_sha256, validate};
@@ -189,8 +189,9 @@ struct Merger<'a> {
     heap: BinaryHeap<(HeapKey, Reverse<usize>)>,
 }
 
+/// Whether two half-open day intervals share a day.
 #[inline]
-fn overlaps(a_from: Day, a_to: Day, b_from: Day, b_to: Day) -> bool {
+pub(crate) fn overlaps(a_from: Day, a_to: Day, b_from: Day, b_to: Day) -> bool {
     a_from.max(b_from) < a_to.min(b_to)
 }
 
@@ -272,17 +273,7 @@ fn position_listed(listed: &mut Vec<Entry>, after: &ScanKey, desc: bool) {
 
 impl Plan {
     async fn new(view: &View, req: &ScanRequest) -> Result<Self> {
-        let nodes = if req.filter.nodes.is_empty() {
-            None
-        } else {
-            let mut set = BTreeSet::new();
-            for uri in &req.filter.nodes {
-                if let Some(n) = view.resolve_uri(uri).await? {
-                    set.extend(view.redirects.members(view.redirects.resolve(n)));
-                }
-            }
-            Some(set)
-        };
+        let nodes = stage1::filter_nodes(view, &req.filter).await?;
         let mask = stage1::exclude_mask(view, &req.filter)?;
         let window = req.window.unwrap_or_default();
         let timeline = req.mode == ScanMode::Timeline;
@@ -756,10 +747,9 @@ async fn build_rows(
     plan: &Plan,
     entries: &[Entry],
     limits: Limits,
-) -> Result<(Vec<ScanRow>, u64)> {
+) -> Result<(Vec<ScanRow>, u32)> {
     let mut rows = Vec::with_capacity(entries.len());
-    let mut used = 0u64;
-    let max = u64::from(limits.max_bytes);
+    let mut budget = PageBudget::new(limits.max_bytes);
     let mut states = Vec::with_capacity(entries.len());
     let mut refs = Vec::with_capacity(entries.len());
     for e in entries {
@@ -812,15 +802,13 @@ async fn build_rows(
                 ),
                 text,
             };
-            let size = to_jcs_bytes(&out)?.len() as u64;
-            if !rows.is_empty() && used.saturating_add(size) > max {
-                return Ok((rows, used));
+            if !budget.admit(&out)? {
+                return Ok((rows, budget.used()));
             }
-            used = used.saturating_add(size);
             rows.push(out);
         }
     }
-    Ok((rows, used))
+    Ok((rows, budget.used()))
 }
 
 impl QueryEngine {
@@ -890,7 +878,7 @@ impl QueryEngine {
                 req,
                 after,
                 limit,
-                u64::from(limits.max_bytes),
+                limits.max_bytes,
             ))
             .await?;
             let next_cursor = match page.last {
@@ -919,7 +907,7 @@ impl QueryEngine {
                 next_cursor,
                 budget: BudgetReport {
                     max_bytes: limits.max_bytes,
-                    used_bytes: u32::try_from(page.used).unwrap_or(u32::MAX),
+                    used_bytes: page.used,
                 },
                 result_sha256: Sha256::digest(b""),
             };
@@ -974,7 +962,7 @@ impl QueryEngine {
             next_cursor,
             budget: BudgetReport {
                 max_bytes: limits.max_bytes,
-                used_bytes: u32::try_from(used).unwrap_or(u32::MAX),
+                used_bytes: used,
             },
             result_sha256: Sha256::digest(b""),
         };

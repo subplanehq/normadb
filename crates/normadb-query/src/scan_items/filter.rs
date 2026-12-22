@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_pack::model::Direction;
-use normadb_types::{validate_uri, Day, EdgeId, NodeId, NormaError, Result, DAY_MAX};
+use normadb_types::{validate_uri, EdgeId, NodeId, NormaError, Result, DAY_MAX};
 
-use crate::scan::DayBounds;
+use crate::scan::{overlaps, DayBounds};
 use crate::stage1;
 use crate::state::{EdgeHead, MentionHead};
 use crate::types::{ScanMode, ScanOrder, ScanRequest, ScanTarget, MAX_SCAN_ENDPOINT_URIS};
@@ -203,11 +203,6 @@ pub(super) struct Filter {
     pub(super) src: Option<Endpoint>,
     pub(super) dst: Option<Endpoint>,
     mask: u32,
-}
-
-#[inline]
-fn overlaps(a_from: Day, a_to: Day, b_from: Day, b_to: Day) -> bool {
-    a_from.max(b_from) < a_to.min(b_to)
 }
 
 impl Filter {
