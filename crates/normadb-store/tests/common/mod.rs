@@ -157,7 +157,12 @@ impl MultipartStore for FlakyMultipart {
         if self.fail_parts.load(Ordering::SeqCst) {
             return Err(injected("put_part"));
         }
-        self.inner.put_part(path, id, part_idx, data).await
+        let sending = Bytes::from(data);
+        let stored = PutPayload::from(sending.to_vec());
+        let part = self.inner.put_part(path, id, part_idx, stored).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        drop(sending);
+        part
     }
 
     async fn complete_multipart(

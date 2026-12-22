@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use normadb_canonical::ByteRangeReader;
 use normadb_pack::DomainPack;
 use normadb_types::{BatchId, DbId, ErrorCode, NormaError, Result, Sha256, TimestampUs, Tx};
 use parking_lot::RwLock;
@@ -26,7 +27,7 @@ mod head;
 use head::HeadState;
 pub use head::{Head, HeadWatch};
 
-use crate::backend::{read_local_file, verify_bytes, ObjectMeta, ObjectStoreClient};
+use crate::backend::{read_source, verify_bytes, ObjectMeta, ObjectStoreClient};
 use crate::cache::{warm_pinned, TwoTierCache};
 use crate::is_missing_object;
 use crate::layout;
@@ -344,37 +345,32 @@ impl DatabaseStore {
         Ok(file)
     }
 
-    /// Writes a large immutable segment file by multipart upload
-    /// (spec 02 §2.1) and returns its reference. An existing object under
-    /// the key is left untouched: identical bytes are idempotent, different
-    /// bytes are `conflict`.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when `rel_path` is not a segment file, `conflict`
-    /// when the key already holds different bytes, and the errors of
-    /// [`ObjectStoreClient::put_immutable_large`].
-    pub async fn put_immutable_large(&self, rel_path: &str, bytes: Bytes) -> Result<FileRef> {
-        let file = FileRef::of_bytes(rel_path, &bytes);
-        if !self
-            .client()
-            .put_immutable_large(rel_path, bytes, file.size, file.sha256)
-            .await?
-        {
-            let existing = self.client().get(rel_path).await?;
-            if Sha256::digest(&existing) != file.sha256 {
-                return Err(conflict(format!(
-                    "{rel_path} already exists with different content"
-                )));
-            }
+    /// [`ObjectStoreClient::put_immutable_large`] of a segment file, whose
+    /// reference it returns: when the key already exists, the same content
+    /// is idempotent and different content is `conflict`.
+    async fn put_large(
+        &self,
+        rel_path: &str,
+        source: impl ByteRangeReader + 'static,
+        size: u64,
+        sha256: Sha256,
+    ) -> Result<FileRef> {
+        let client = self.client();
+        let created = client
+            .put_immutable_large(rel_path, source, size, sha256)
+            .await?;
+        if !created && client.digest_object(rel_path).await? != (size, sha256) {
+            return Err(conflict(format!(
+                "{rel_path} already exists with different content"
+            )));
         }
-        Ok(file)
+        Ok(FileRef::new(rel_path, size, sha256))
     }
 
     /// Writes one immutable segment file: by multipart upload when it is
     /// larger than the client's
     /// [`MultipartConfig::threshold`](crate::MultipartConfig::threshold)
-    /// ([`DatabaseStore::put_immutable_large`]), else with create-if-absent
+    /// ([`ObjectStoreClient::put_immutable_large`]), else with create-if-absent
     /// ([`DatabaseStore::put_immutable`]).
     ///
     /// # Errors
@@ -383,7 +379,8 @@ impl DatabaseStore {
     pub async fn put_segment_file(&self, rel_path: &str, bytes: Bytes) -> Result<FileRef> {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if self.client().multipart_config().uses_multipart(size) {
-            self.put_immutable_large(rel_path, bytes).await
+            let sha256 = Sha256::digest(&bytes);
+            self.put_large(rel_path, bytes, size, sha256).await
         } else {
             self.put_immutable(rel_path, bytes).await
         }
@@ -393,7 +390,7 @@ impl DatabaseStore {
     /// SHA-256 are `size` and `sha256`: above the client's
     /// [`MultipartConfig::threshold`](crate::MultipartConfig::threshold) by
     /// multipart upload with each part read from `file` when it is sent
-    /// ([`ObjectStoreClient::put_immutable_large_file`]), so the file is
+    /// ([`ObjectStoreClient::put_immutable_large`]), so the file is
     /// never held in memory; else read whole and written with
     /// create-if-absent ([`DatabaseStore::put_immutable`]). An existing
     /// object under the key is left untouched: identical bytes are
@@ -413,23 +410,13 @@ impl DatabaseStore {
         sha256: Sha256,
     ) -> Result<FileRef> {
         if !self.client().multipart_config().uses_multipart(size) {
-            let bytes = read_local_file(file).await?;
+            let len = file.len();
+            let source: Arc<dyn ByteRangeReader> = file;
+            let bytes = read_source(&source, 0..len).await?;
             verify_bytes(rel_path, &bytes, size, sha256)?;
             return self.put_immutable(rel_path, bytes).await;
         }
-        if !self
-            .client()
-            .put_immutable_large_file(rel_path, file, size, sha256)
-            .await?
-        {
-            let (existing_size, existing_sha) = self.client().digest_object(rel_path).await?;
-            if existing_size != size || existing_sha != sha256 {
-                return Err(conflict(format!(
-                    "{rel_path} already exists with different content"
-                )));
-            }
-        }
-        Ok(FileRef::new(rel_path, size, sha256))
+        self.put_large(rel_path, file, size, sha256).await
     }
 
     /// Reads a whole manifest-named file, verified and cached.

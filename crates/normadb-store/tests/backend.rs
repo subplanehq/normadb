@@ -395,7 +395,7 @@ async fn failed_multipart_uploads_are_aborted() {
 }
 
 #[tokio::test]
-async fn a_plain_backend_cannot_abort_journaled_uploads() {
+async fn a_plain_backend_can_neither_abort_nor_run_multipart_uploads() {
     let flaky = Arc::new(FlakyMultipart::default());
     let journaled = flaky
         .client("db")
@@ -416,6 +416,11 @@ async fn a_plain_backend_cannot_abort_journaled_uploads() {
     assert_eq!(e.code(), ErrorCode::Unavailable);
     assert_eq!(e.rule(), Some(UNSUPPORTED_STORE_RULE));
     assert_eq!(plain.list_multipart_uploads().await.unwrap(), orphans);
+    let e = plain
+        .put_immutable_large(SEGMENT_FILE, body.clone(), 100, Sha256::digest(&body))
+        .await
+        .unwrap_err();
+    assert_eq!(e.rule(), Some(UNSUPPORTED_STORE_RULE));
 }
 
 #[cfg(feature = "request-counts")]

@@ -81,5 +81,5 @@ pub use retry::{
     STORE_REQUEST_TIMEOUT, UNSUPPORTED_STORE_RULE,
 };
 pub use staged::StagedObject;
-pub(crate) use verify::read_local_file;
+pub(crate) use verify::read_source;
 pub use verify::verify_bytes;

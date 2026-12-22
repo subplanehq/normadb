@@ -55,7 +55,9 @@ backend offers the conditional-write semantics the manifest log needs.
   resident tier (`resident_bytes`) holds hot whole files contiguously, so
   ranges crossing blocks are zero-copy slices. It promotes only files
   whose every block is already cached, so it never fetches.
-- `MultipartConfig`: multipart upload of large segment files.
+- `MultipartConfig`: multipart upload of large segment files, from memory
+  or read part by part from a local file. An upload holds at most
+  `concurrency` parts in memory (32 MiB by default).
 - Feature `s3-mock`: `s3_mock::MockS3Server`, an in-process S3 server for
   other crates' tests.
 

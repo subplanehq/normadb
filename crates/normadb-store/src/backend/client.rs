@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use normadb_canonical::ByteRangeReader;
 use normadb_types::{DbId, NormaError, Result, Sha256, TimestampUs};
 use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
@@ -15,7 +16,7 @@ use sha2::Digest as _;
 
 use crate::is_missing_object;
 use crate::layout;
-use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish, Source};
+use crate::local::{Durability, LocalDurable, LocalWriteProbe, Publish};
 use crate::multipart::MultipartConfig;
 
 use super::config::parse_prefix;
@@ -74,10 +75,9 @@ impl std::fmt::Debug for ObjectStoreClient {
 impl ObjectStoreClient {
     /// Wraps an existing backend with a root prefix (may be empty).
     ///
-    /// Large segment files are uploaded through the backend's
-    /// [`ObjectStore::put_multipart_opts`] without a journal; use
-    /// [`ObjectStoreClient::new_with_multipart`] for a backend whose orphaned
-    /// uploads garbage collection must be able to abort.
+    /// The client cannot upload files in parts; use
+    /// [`ObjectStoreClient::new_with_multipart`] for a backend that must
+    /// take segment files above [`MultipartConfig::threshold`].
     #[must_use]
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path) -> Self {
         let description = format!("{store}/{prefix}");
@@ -121,7 +121,8 @@ impl ObjectStoreClient {
         self.multipart_config
     }
 
-    /// Whether large segment-file uploads are journaled and abortable.
+    /// Whether this client has a multipart API to upload, and abort,
+    /// segment files in parts.
     #[must_use]
     pub fn tracks_multipart_uploads(&self) -> bool {
         self.multipart.is_some()
@@ -248,7 +249,7 @@ impl ObjectStoreClient {
         &self,
         local: &Arc<LocalDurable>,
         rel_path: &str,
-        source: Source,
+        source: Arc<dyn ByteRangeReader>,
         publish: Publish,
         durability: Durability,
     ) -> Result<bool> {
@@ -260,7 +261,7 @@ impl ObjectStoreClient {
         let deadline = self.issue().await?;
         let local = Arc::clone(local);
         tokio::task::spawn_blocking(move || {
-            local.write(&dest, &source, publish, durability, deadline)
+            local.write(&dest, source.as_ref(), publish, durability, deadline)
         })
         .await
         .map_err(|e| task_err("local durable write task failed", &e))?
@@ -471,7 +472,7 @@ impl ObjectStoreClient {
                 .write_local(
                     local,
                     rel_path,
-                    Source::Bytes(bytes),
+                    Arc::new(bytes),
                     Publish::CreateIfAbsent,
                     durability,
                 )
@@ -538,7 +539,7 @@ impl ObjectStoreClient {
             self.write_local(
                 local,
                 rel_path,
-                Source::Bytes(bytes),
+                Arc::new(bytes),
                 Publish::Overwrite,
                 durability,
             )

@@ -155,16 +155,12 @@ mod send_tests {
             Sha256::digest(b""),
         ));
         assert_send(&client.list_multipart_uploads());
-        assert_send(&store.put_immutable_large(
-            "segments/00000000000000a1/canonical/v.parquet",
-            bytes::Bytes::new(),
-        ));
         assert_send(&store.put_segment_file(
             "segments/00000000000000a1/canonical/v.parquet",
             bytes::Bytes::new(),
         ));
         let local = std::sync::Arc::new(tempfile::tempfile().expect("temporary file"));
-        assert_send(&client.put_immutable_large_file(
+        assert_send(&client.put_immutable_large(
             "segments/00000000000000a1/canonical/v.parquet",
             std::sync::Arc::clone(&local),
             0,
