@@ -13,8 +13,8 @@ use crate::build::{CompactSnapshot, SegmentData, SnapshotView};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::changelog::{encode_change_log, encode_view_bytes, put_change_log, ChangeLog};
 use crate::commit::committer::{
-    add_stats, head_adjacency, head_attrs, take_spill_fault, CachedSnapshot, CommitOutcome,
-    Committer, FactCommit, FactResult, MainSegment, State, FOLD_DELTA_CAP,
+    add_stats, head_adjacency, head_attrs, CachedSnapshot, CommitOutcome, Committer, FactCommit,
+    FactResult, MainSegment, State, FOLD_DELTA_CAP,
 };
 use crate::commit::context::{max_next, policy_of, Adjacency, AdjacencySpec};
 use crate::commit::group::GroupCommitOutcome;
@@ -216,11 +216,6 @@ impl Committer {
             triggered,
             extra,
         };
-        if let Some(fault) = take_spill_fault(st) {
-            st.cached_snapshot = None;
-            st.wal_floor = st.wal_floor.max(floor_of(wal_id));
-            return Err(fault);
-        }
         let (prev_drop_tx, next_drop_tx) = match st.drop_chain {
             Some((t, d)) if t == head.tx => (d, d),
             _ => self.drop_history_of(st, &m).await?,
@@ -343,14 +338,10 @@ impl Committer {
         st.last_head = Some((tx, new_sha));
         st.drop_chain = Some((tx, next_drop_tx));
         st.wal_floor = st.wal_floor.max(floor);
-        if let Some(rt) = st.spill.as_mut() {
-            rt.since_watermark = rt.since_watermark.saturating_add(1);
-        }
         st.cached_snapshot = None;
         drop(pre);
         let mut post = tent;
         post.fold_if_unshared(FOLD_DELTA_CAP);
-        let post = Box::pin(self.settle_snapshot(st, tx, new_sha, Arc::new(post))).await;
         let mut adj = adj;
         adj.fold();
         let mut attrs = attrs;
@@ -358,7 +349,7 @@ impl Committer {
         st.cached_snapshot = Some(CachedSnapshot::new(
             tx,
             new_sha,
-            post,
+            Arc::new(post),
             Some(Arc::new(adj)),
             Some(Arc::new(attrs)),
         ));
@@ -601,7 +592,7 @@ impl Committer {
             }),
         );
         let sha = self.finish_commit(&mut st, &mut m, None).await?;
-        self.install_compacted(&mut st, m.tx, sha, post).await;
+        post.install(&mut st, m.tx, sha);
         drop(st);
         tracing::info!(tx = %m.tx, flushed = flushed.len(), segment = %added_id, "write-ahead log flushed");
         Ok((m, sha))

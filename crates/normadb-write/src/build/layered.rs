@@ -379,23 +379,6 @@ impl<'a, K: Ord, V> IntoIterator for &'a LayeredMap<K, V> {
     }
 }
 
-impl<K: crate::build::compact::HeapSize, V: crate::build::compact::HeapSize> LayeredMap<K, V> {
-    /// Estimated heap bytes of both levels (see [`crate::build::compact::heap`]).
-    #[must_use]
-    pub fn heap_bytes(&self) -> usize {
-        use crate::build::compact::heap::{alloc_bytes, btree_bytes};
-        use crate::build::compact::HeapSize;
-        let base = alloc_bytes(16 + std::mem::size_of::<BTreeMap<K, V>>()) + self.base.heap_size();
-        let delta = btree_bytes::<K, Option<V>>(self.delta.len())
-            + self
-                .delta
-                .iter()
-                .map(|(k, v)| k.heap_size() + v.heap_size())
-                .sum::<usize>();
-        base + delta
-    }
-}
-
 impl<K: Ord, V: PartialEq> PartialEq for LayeredMap<K, V> {
     fn eq(&self, other: &Self) -> bool {
         if Arc::ptr_eq(&self.base, &other.base) && self.delta.is_empty() && other.delta.is_empty() {

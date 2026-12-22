@@ -16,8 +16,7 @@
 //!   queries) or the compact one ([`CompactSnapshot`], the committer's
 //!   cached head);
 //! * [`compact`]: [`CompactMap`], 64k-row encoded chunks with interned
-//!   symbols, an encoded patch and an owned delta; sealed chunks can spill
-//!   to local files ([`ChunkSpillStore`]) with a warm-restart watermark;
+//!   symbols, an encoded patch and an owned delta;
 //! * [`family`]: the map storages a [`Snapshot`] is generic over;
 //! * [`layered`]: [`LayeredMap`], the copy-on-write map (shared base plus
 //!   private delta) a snapshot is made of, so advancing a shared snapshot
@@ -57,10 +56,7 @@ pub use crate::build::builder::{
     invariant_edge_kinds, plan_batch, BatchPlan, CommitRequest, SegmentBuilder, TouchSet,
     REJECT_NEEDS_REVIEW_RULE,
 };
-pub use crate::build::compact::{
-    load_warm_snapshot, read_watermark, save_watermark, ChunkSpillStore, CompactMap,
-    SpillCacheStats, SpillConfig, SpillStats, Watermark, CHUNK_ROWS, SPILL_FORMAT,
-};
+pub use crate::build::compact::{CompactMap, CHUNK_ROWS};
 pub use crate::build::erasure::{
     blank_edge, blank_mention, blank_review, blank_source, blank_version, erasure_node,
     removal_reaches, review_is_blank, source_is_blank, Removed, ERASED_SOURCE_URI,
@@ -119,9 +115,6 @@ const _: () = {
     assert_send_sync::<DatabaseSnapshot>();
     assert_send_sync::<CompactSnapshot>();
     assert_send_sync::<CompactMap<u64, Vec<u64>>>();
-    assert_send_sync::<ChunkSpillStore>();
-    assert_send_sync::<SpillConfig>();
-    assert_send_sync::<Watermark>();
     assert_send_sync::<LayeredMap<u64, Vec<u64>>>();
     assert_send_sync::<StagedBatch>();
     assert_send_sync::<Box<dyn SnapshotView>>();

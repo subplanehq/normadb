@@ -6,19 +6,10 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::iter::Peekable;
-use std::mem::size_of;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use normadb_types::NormaError;
-
-use super::codec::{
-    decode_value, encode_value, get_raw, put_raw, Codec, KeyCodec, Probe, SymbolTable,
-};
-use super::heap::{alloc_bytes, btree_bytes, HeapSize};
-use super::spill::{
-    get_len, put_len, take_byte, ChunkRef, ChunkSpillStore, SpillHandle, SpillStats,
-};
+use super::codec::{decode_value, encode_value, Codec, KeyCodec, Probe, SymbolTable};
 
 mod delta;
 
@@ -64,14 +55,14 @@ impl<K> Default for Patch<K> {
 ///   `val_offs` delimits their values.
 /// * Sorted run: `key_offs` delimits the encoded keys, ascending, and
 ///   `val_offs` their values.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Chunk {
-    pub(super) slots: Vec<u16>,
-    pub(super) keys: Vec<u8>,
-    pub(super) key_offs: Vec<u32>,
-    pub(super) vals: Vec<u8>,
-    pub(super) val_offs: Vec<u32>,
-    pub(super) len: usize,
+#[derive(Debug, Default)]
+struct Chunk {
+    slots: Vec<u16>,
+    keys: Vec<u8>,
+    key_offs: Vec<u32>,
+    vals: Vec<u8>,
+    val_offs: Vec<u32>,
+    len: usize,
 }
 
 fn range(offs: &[u32], i: usize) -> Option<(usize, usize)> {
@@ -145,14 +136,7 @@ impl Chunk {
         Err(lo)
     }
 
-    fn sorted_entries<K: KeyCodec>(&self) -> impl Iterator<Item = (K, &[u8])> + '_ {
-        self.sorted_entries_from(0)
-    }
-
-    fn sorted_entries_from<K: KeyCodec>(
-        &self,
-        start: usize,
-    ) -> impl Iterator<Item = (K, &[u8])> + '_ {
+    fn sorted_entries<K: KeyCodec>(&self, start: usize) -> impl Iterator<Item = (K, &[u8])> + '_ {
         (start.min(self.len)..self.len)
             .filter_map(move |i| Some((self.key_at::<K>(i)?, self.val(i)?)))
     }
@@ -213,174 +197,28 @@ impl Chunk {
         c.keys.shrink_to_fit();
         c
     }
+}
 
-    pub(super) fn heap_bytes(&self) -> usize {
-        alloc_bytes(size_of::<Self>() + 16)
-            + alloc_bytes(self.slots.capacity() * 2)
-            + alloc_bytes(self.keys.capacity())
-            + alloc_bytes(self.key_offs.capacity() * 4)
-            + alloc_bytes(self.vals.capacity())
-            + alloc_bytes(self.val_offs.capacity() * 4)
-    }
+type BaseEntries<'a, K> = Box<dyn Iterator<Item = (Cow<'a, K>, &'a [u8])> + 'a>;
+
+fn dense_entries<'a, K: KeyCodec + 'a>(
+    chunks: impl Iterator<Item = (&'a usize, &'a Arc<Chunk>)> + 'a,
+) -> impl Iterator<Item = (Cow<'a, K>, &'a [u8])> + 'a {
+    chunks.flat_map(|(c, chunk)| {
+        let base = u64::try_from(*c).unwrap_or(u64::MAX) << CHUNK_SHIFT;
+        chunk
+            .dense_entries()
+            .filter_map(move |(o, v)| Some((Cow::Owned(K::from_dense(base | u64::from(o))?), v)))
+    })
 }
 
 #[derive(Clone, Debug)]
-enum Slot {
-    Resident(Arc<Chunk>),
-    Spilled(SpillHandle),
-}
-
-enum Held<'a> {
-    Here(&'a Chunk),
-    Loaded(Arc<Chunk>),
-}
-
-impl std::ops::Deref for Held<'_> {
-    type Target = Chunk;
-
-    fn deref(&self) -> &Chunk {
-        match self {
-            Self::Here(c) => c,
-            Self::Loaded(c) => c,
-        }
-    }
-}
-
-enum Val<'a> {
-    Borrowed(&'a [u8]),
-    Shared(Arc<Chunk>, usize),
-}
-
-impl Val<'_> {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(b) => b,
-            Self::Shared(c, i) => c.val(*i).unwrap_or_default(),
-        }
-    }
-}
-
-enum Old {
-    Absent,
-    Present(Arc<Chunk>),
-    Unreadable,
-}
-
-impl Slot {
-    fn held(&self) -> Option<Held<'_>> {
-        match self {
-            Self::Resident(c) => Some(Held::Here(c)),
-            Self::Spilled(h) => h.load().map(Held::Loaded),
-        }
-    }
-
-    fn shared(&self) -> Option<Arc<Chunk>> {
-        match self {
-            Self::Resident(c) => Some(Arc::clone(c)),
-            Self::Spilled(h) => h.load(),
-        }
-    }
-
-    fn rows(&self) -> usize {
-        match self {
-            Self::Resident(c) => c.len,
-            Self::Spilled(h) => h.rows(),
-        }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Resident(c) => c.heap_bytes(),
-            Self::Spilled(h) => h.heap_bytes(),
-        }
-    }
-
-    fn resident_bytes(&self) -> usize {
-        match self {
-            Self::Resident(c) => c.heap_bytes(),
-            Self::Spilled(_) => 0,
-        }
-    }
-
-    fn spill(
-        &mut self,
-        store: &Arc<ChunkSpillStore>,
-        stats: &mut SpillStats,
-    ) -> normadb_types::Result<()> {
-        if let Self::Resident(chunk) = self {
-            let handle = store.write_chunk(chunk)?;
-            stats.chunks += 1;
-            stats.bytes = stats.bytes.saturating_add(handle.chunk_ref().file_len);
-            *self = Self::Spilled(handle);
-        }
-        Ok(())
-    }
-
-    fn spilled_ref(&self) -> normadb_types::Result<ChunkRef> {
-        match self {
-            Self::Spilled(h) => Ok(h.chunk_ref()),
-            Self::Resident(_) => Err(NormaError::invalid_request(
-                "a resident chunk has no spill record",
-            )),
-        }
-    }
-
-    fn handle(&self) -> Option<&SpillHandle> {
-        match self {
-            Self::Spilled(h) => Some(h),
-            Self::Resident(_) => None,
-        }
-    }
-
-    fn dense_vals(&self) -> Box<dyn Iterator<Item = (u16, Val<'_>)> + '_> {
-        match self {
-            Self::Resident(ch) => Box::new(ch.dense_entries().map(|(o, v)| (o, Val::Borrowed(v)))),
-            Self::Spilled(h) => match h.load() {
-                Some(ch) => Box::new((0..ch.dense_count()).filter_map(move |i| {
-                    let o = ch.dense_offset(i)?;
-                    ch.val(i).map(|_| (o, Val::Shared(Arc::clone(&ch), i)))
-                })),
-                None => Box::new(std::iter::empty()),
-            },
-        }
-    }
-
-    fn sorted_vals<'a, K: KeyCodec + 'a>(
-        &'a self,
-        start: usize,
-    ) -> Box<dyn Iterator<Item = (K, Val<'a>)> + 'a> {
-        match self {
-            Self::Resident(ch) => Box::new(
-                ch.sorted_entries_from::<K>(start)
-                    .map(|(k, v)| (k, Val::Borrowed(v))),
-            ),
-            Self::Spilled(h) => match h.load() {
-                Some(ch) => Box::new((start.min(ch.len)..ch.len).filter_map(move |i| {
-                    let k = ch.key_at::<K>(i)?;
-                    ch.val(i).map(|_| (k, Val::Shared(Arc::clone(&ch), i)))
-                })),
-                None => Box::new(std::iter::empty()),
-            },
-        }
-    }
-}
-
-#[derive(Debug)]
 enum Base<K> {
-    Dense(BTreeMap<usize, Slot>),
-    Sorted { runs: Vec<Slot>, firsts: Vec<K> },
-}
-
-impl<K: Clone> Clone for Base<K> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Dense(c) => Self::Dense(c.clone()),
-            Self::Sorted { runs, firsts } => Self::Sorted {
-                runs: runs.clone(),
-                firsts: firsts.clone(),
-            },
-        }
-    }
+    Dense(BTreeMap<usize, Arc<Chunk>>),
+    Sorted {
+        runs: Vec<Arc<Chunk>>,
+        firsts: Vec<K>,
+    },
 }
 
 impl<K: KeyCodec> Base<K> {
@@ -410,145 +248,63 @@ impl<K: KeyCodec> Base<K> {
             .saturating_sub(1)
     }
 
-    fn with_value<Q: Probe + ?Sized, R>(&self, q: &Q, f: impl FnOnce(&[u8]) -> R) -> Option<R>
+    fn value<Q: Probe + ?Sized>(&self, q: &Q) -> Option<&[u8]>
     where
         K: Borrow<Q>,
     {
         match self {
             Self::Dense(chunks) => {
                 let (c, o) = Self::split(q.probe_index()?)?;
-                let chunk = chunks.get(&c)?.held()?;
-                chunk.dense_get(o).map(f)
+                chunks.get(&c)?.dense_get(o)
             }
             Self::Sorted { runs, firsts } => {
-                let run = runs.get(Self::run_of(firsts, q))?.held()?;
-                let i = run.sorted_find::<K, Q>(q).ok()?;
-                run.val(i).map(f)
+                let run = runs.get(Self::run_of(firsts, q))?;
+                run.val(run.sorted_find::<K, Q>(q).ok()?)
             }
         }
     }
 
-    fn contains<Q: Probe + ?Sized>(&self, q: &Q) -> bool
-    where
-        K: Borrow<Q>,
-    {
-        self.with_value(q, <[u8]>::len).is_some()
-    }
-
-    fn entries(&self) -> Box<dyn Iterator<Item = (Cow<'_, K>, Val<'_>)> + '_> {
+    fn entries(&self) -> BaseEntries<'_, K> {
         match self {
-            Self::Dense(chunks) => Box::new(chunks.iter().flat_map(|(c, slot)| {
-                let base = u64::try_from(*c).unwrap_or(u64::MAX) << CHUNK_SHIFT;
-                slot.dense_vals().filter_map(move |(o, v)| {
-                    K::from_dense(base | u64::from(o)).map(|k| (Cow::Owned(k), v))
-                })
-            })),
+            Self::Dense(chunks) => Box::new(dense_entries(chunks.iter())),
             Self::Sorted { runs, .. } => Box::new(
                 runs.iter()
-                    .flat_map(|r| r.sorted_vals::<K>(0).map(|(k, v)| (Cow::Owned(k), v))),
+                    .flat_map(|run| run.sorted_entries(0))
+                    .map(|(k, v)| (Cow::Owned(k), v)),
             ),
         }
     }
 
-    fn entries_from<'a>(
-        &'a self,
-        from: &K,
-    ) -> Box<dyn Iterator<Item = (Cow<'a, K>, Val<'a>)> + 'a> {
+    fn entries_from<'a>(&'a self, from: &K) -> BaseEntries<'a, K> {
         match self {
             Self::Dense(chunks) => {
                 let Some((first, _)) = from.dense_index().and_then(Self::split) else {
                     return Box::new(std::iter::empty());
                 };
                 let from = from.clone();
-                Box::new(
-                    chunks
-                        .range(first..)
-                        .flat_map(|(c, slot)| {
-                            let base = u64::try_from(*c).unwrap_or(u64::MAX) << CHUNK_SHIFT;
-                            slot.dense_vals().filter_map(move |(o, v)| {
-                                K::from_dense(base | u64::from(o)).map(|k| (Cow::Owned(k), v))
-                            })
-                        })
-                        .skip_while(move |(k, _)| **k < from),
-                )
+                Box::new(dense_entries(chunks.range(first..)).skip_while(move |(k, _)| **k < from))
             }
             Self::Sorted { runs, firsts } => {
                 let run = Self::run_of(firsts, from);
-                let start = runs.get(run).and_then(Slot::held).map_or(0, |held| {
-                    match held.sorted_find::<K, K>(from) {
+                let start = runs
+                    .get(run)
+                    .map_or(0, |run| match run.sorted_find::<K, K>(from) {
                         Ok(i) | Err(i) => i,
-                    }
-                });
+                    });
                 let tail = runs.get(run..).unwrap_or_default();
-                Box::new(tail.iter().enumerate().flat_map(move |(i, r)| {
-                    let at = if i == 0 { start } else { 0 };
-                    r.sorted_vals::<K>(at).map(|(k, v)| (Cow::Owned(k), v))
+                Box::new(tail.iter().enumerate().flat_map(move |(i, run)| {
+                    run.sorted_entries(if i == 0 { start } else { 0 })
+                        .map(|(k, v)| (Cow::Owned(k), v))
                 }))
             }
         }
     }
 
-    fn slots(&self) -> Box<dyn Iterator<Item = &Slot> + '_> {
-        match self {
-            Self::Dense(chunks) => Box::new(chunks.values()),
-            Self::Sorted { runs, .. } => Box::new(runs.iter()),
-        }
-    }
-
-    fn slots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Slot> + '_> {
-        match self {
-            Self::Dense(chunks) => Box::new(chunks.values_mut()),
-            Self::Sorted { runs, .. } => Box::new(runs.iter_mut()),
-        }
-    }
-
-    fn slot(&self, c: usize) -> Option<&Slot> {
+    fn chunk(&self, c: usize) -> Option<&Arc<Chunk>> {
         match self {
             Self::Dense(chunks) => chunks.get(&c),
             Self::Sorted { runs, .. } => runs.get(c),
         }
-    }
-
-    fn old_chunk(&self, c: usize) -> Old {
-        match self.slot(c) {
-            None => Old::Absent,
-            Some(s) => s.shared().map_or(Old::Unreadable, Old::Present),
-        }
-    }
-
-    fn chunk_has(&self, chunk: &Chunk, k: &K) -> bool {
-        match self {
-            Self::Dense(_) => k
-                .dense_index()
-                .and_then(Self::split)
-                .and_then(|(_, o)| chunk.dense_get(o))
-                .is_some(),
-            Self::Sorted { .. } => chunk
-                .sorted_find::<K, K>(k)
-                .ok()
-                .and_then(|i| chunk.val(i))
-                .is_some(),
-        }
-    }
-
-    fn contains_each<'k>(&self, keys: impl Iterator<Item = &'k K>) -> Vec<bool>
-    where
-        K: 'k,
-    {
-        let mut current: Option<(usize, Option<Held<'_>>)> = None;
-        let mut out = Vec::with_capacity(keys.size_hint().0);
-        for k in keys {
-            let Some(c) = self.chunk_of(k) else {
-                out.push(false);
-                continue;
-            };
-            if current.as_ref().map(|(at, _)| *at) != Some(c) {
-                current = Some((c, self.slot(c).and_then(Slot::held)));
-            }
-            let chunk = current.as_ref().and_then(|(_, held)| held.as_deref());
-            out.push(chunk.is_some_and(|chunk| self.chunk_has(chunk, k)));
-        }
-        out
     }
 
     fn chunk_of(&self, k: &K) -> Option<usize> {
@@ -590,31 +346,6 @@ impl<K: KeyCodec> Base<K> {
                     .cloned()
                     .map_or(Bound::Unbounded, Bound::Excluded);
                 (lo, hi)
-            }
-        }
-    }
-
-    fn chunk_len(&self, c: usize) -> usize {
-        match self {
-            Self::Dense(chunks) => chunks.get(&c).map_or(0, Slot::rows),
-            Self::Sorted { runs, .. } => runs.get(c).map_or(0, Slot::rows),
-        }
-    }
-
-    fn heap_bytes(&self) -> usize
-    where
-        K: HeapSize,
-    {
-        match self {
-            Self::Dense(chunks) => {
-                btree_bytes::<usize, Slot>(chunks.len())
-                    + chunks.values().map(Slot::heap_bytes).sum::<usize>()
-            }
-            Self::Sorted { runs, firsts } => {
-                alloc_bytes(runs.capacity() * size_of::<Slot>())
-                    + runs.iter().map(Slot::heap_bytes).sum::<usize>()
-                    + alloc_bytes(firsts.capacity() * size_of::<K>())
-                    + firsts.iter().map(HeapSize::heap_size).sum::<usize>()
             }
         }
     }
@@ -711,22 +442,19 @@ where
 {
     match patch.map.get(q) {
         Some(slot) => decode_value(slot.as_deref()?, pool),
-        None => base
-            .with_value(q, |bytes| decode_value(bytes, pool))
-            .flatten(),
+        None => decode_value(base.value(q)?, pool),
     }
 }
 
 impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
-    fn base_entries(&self) -> impl Iterator<Item = (Cow<'_, K>, Val<'_>)> + '_ {
+    fn base_entries(&self) -> impl Iterator<Item = (Cow<'_, K>, &[u8])> + '_ {
         let patch = self
             .patch
             .map
             .iter()
             .map(|(k, v)| (Cow::Borrowed(k), v.as_deref()));
         merge(self.base.entries(), patch).map(|(k, p)| match p {
-            Pick::Base(v) => (k, v),
-            Pick::Over(v) => (k, Val::Borrowed(v)),
+            Pick::Base(v) | Pick::Over(v) => (k, v),
         })
     }
 
@@ -736,7 +464,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
     {
         match self.patch.map.get(q) {
             Some(slot) => slot.is_some(),
-            None => self.base.contains(q),
+            None => self.base.value(q).is_some(),
         }
     }
 
@@ -759,7 +487,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
         let pool = &*self.pool;
         Box::new(
             merge(self.base_entries(), delta).filter_map(move |(k, p)| match p {
-                Pick::Base(val) => decode_value(val.bytes(), pool).map(|v| (k, Cow::Owned(v))),
+                Pick::Base(bytes) => decode_value(bytes, pool).map(|v| (k, Cow::Owned(v))),
                 Pick::Over(v) => Some((k, Cow::Borrowed(v))),
             }),
         )
@@ -777,8 +505,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             .range::<K, _>(bounds)
             .map(|(k, v)| (Cow::Borrowed(k), v.as_deref()));
         let base = merge(self.base.entries_from(from), patch).map(|(k, p)| match p {
-            Pick::Base(v) => (k, v),
-            Pick::Over(v) => (k, Val::Borrowed(v)),
+            Pick::Base(v) | Pick::Over(v) => (k, v),
         });
         let delta = merge_delta(
             self.delta
@@ -790,7 +517,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
         );
         let pool = &*self.pool;
         Box::new(merge(base, delta).filter_map(move |(k, p)| match p {
-            Pick::Base(val) => decode_value(val.bytes(), pool).map(|v| (k, Cow::Owned(v))),
+            Pick::Base(bytes) => decode_value(bytes, pool).map(|v| (k, Cow::Owned(v))),
             Pick::Over(v) => Some((k, Cow::Borrowed(v))),
         }))
     }
@@ -829,8 +556,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             let bytes = v.map(|v| encode_value(&v, pool).into_boxed_slice());
             encoded.push((k, bytes));
         }
-        let in_base = self.base.contains_each(encoded.iter().map(|(k, _)| k));
-        for ((k, v), base_has) in encoded.into_iter().zip(in_base) {
+        for (k, v) in encoded {
             let chunk = self.base.chunk_of(&k);
             let patch = Arc::make_mut(&mut self.patch);
             match v {
@@ -841,7 +567,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
                         }
                     }
                 }
-                None if base_has => {
+                None if self.base.value(&k).is_some() => {
                     if patch.map.insert(k, None).is_none() {
                         if let Some(c) = chunk {
                             *patch.counts.entry(c).or_insert(0) += 1;
@@ -879,7 +605,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
         let due: Vec<usize> = touched
             .into_iter()
             .filter(|c| {
-                let rows = self.base.chunk_len(*c);
+                let rows = self.base.chunk(*c).map_or(0, |chunk| chunk.len);
                 let pending = usize::try_from(self.patch.counts.get(c).copied().unwrap_or(0))
                     .unwrap_or(usize::MAX);
                 pending > 0 && (rows == 0 || pending >= PATCH_MIN.max(rows / PATCH_FRACTION))
@@ -923,11 +649,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
 
     fn rebuild_dense(&mut self, due: &[usize]) {
         for &c in due {
-            let old = match self.base.old_chunk(c) {
-                Old::Absent => None,
-                Old::Present(chunk) => Some(chunk),
-                Old::Unreadable => continue,
-            };
+            let old = self.base.chunk(c).cloned();
             let changes = self.take_patch_of(c);
             let Base::Dense(chunks) = &mut self.base else {
                 return;
@@ -953,26 +675,21 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             if entries.is_empty() {
                 chunks.remove(&c);
             } else {
-                let built = Arc::new(Chunk::build_dense(&entries));
-                chunks.insert(c, Slot::Resident(built));
+                chunks.insert(c, Arc::new(Chunk::build_dense(&entries)));
             }
         }
     }
 
     fn rebuild_sorted(&mut self, due: &[usize]) {
         for &c in due.iter().rev() {
-            let old = match self.base.old_chunk(c) {
-                Old::Absent => None,
-                Old::Present(chunk) => Some(chunk),
-                Old::Unreadable => continue,
-            };
+            let old = self.base.chunk(c).cloned();
             let changes = self.take_patch_of(c);
             let Base::Sorted { runs, firsts } = &mut self.base else {
                 return;
             };
             let mut merged: BTreeMap<Cow<'_, K>, &[u8]> = match old.as_deref() {
                 Some(run) => run
-                    .sorted_entries::<K>()
+                    .sorted_entries::<K>(0)
                     .map(|(k, v)| (Cow::Owned(k), v))
                     .collect(),
                 None => BTreeMap::new(),
@@ -1000,7 +717,7 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             for p in pieces {
                 if let Some((k, _)) = p.first() {
                     new_firsts.push(k.clone().into_owned());
-                    new_runs.push(Slot::Resident(Arc::new(Chunk::build_sorted(p))));
+                    new_runs.push(Arc::new(Chunk::build_sorted(p)));
                 }
             }
             let end = (c + 1).min(runs.len());
@@ -1008,184 +725,6 @@ impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
             runs.splice(start..end, new_runs);
             firsts.splice(start..end, new_firsts);
         }
-    }
-
-    /// Estimated heap bytes of the map (see [`super::heap`]); shared
-    /// chunks are counted in full.
-    #[must_use]
-    pub fn heap_bytes(&self) -> usize
-    where
-        K: HeapSize,
-        V: HeapSize,
-    {
-        let patch = btree_bytes::<K, Option<Box<[u8]>>>(self.patch.map.len())
-            + self
-                .patch
-                .map
-                .iter()
-                .map(|(k, v)| k.heap_size() + v.as_ref().map_or(0, |b| alloc_bytes(b.len())))
-                .sum::<usize>();
-        let delta = btree_bytes::<K, Option<V>>(self.delta.overlay.len())
-            + self
-                .delta
-                .overlay
-                .iter()
-                .map(|(k, v)| k.heap_size() + v.heap_size())
-                .sum::<usize>()
-            + btree_bytes::<K, Option<V>>(self.delta.base.len());
-        self.base.heap_bytes() + patch + delta + self.pool.heap_bytes()
-    }
-}
-
-fn decode_whole_key<K: KeyCodec>(mut bytes: &[u8]) -> Option<K> {
-    let key = K::decode_key(&mut bytes)?;
-    bytes.is_empty().then_some(key)
-}
-
-impl<K: KeyCodec, V: Codec + Clone> CompactMap<K, V> {
-    pub(super) fn spill_resident(
-        &mut self,
-        store: &Arc<ChunkSpillStore>,
-        stats: &mut SpillStats,
-    ) -> normadb_types::Result<()> {
-        for slot in self.base.slots_mut() {
-            slot.spill(store, stats)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn resident_chunk_bytes(&self) -> usize {
-        self.base.slots().map(Slot::resident_bytes).sum()
-    }
-
-    pub(super) fn collect_spilled_ids(&self, out: &mut BTreeSet<u64>) {
-        out.extend(
-            self.base
-                .slots()
-                .filter_map(Slot::handle)
-                .map(SpillHandle::id),
-        );
-    }
-
-    pub(super) fn verify_spilled(&self) -> normadb_types::Result<usize> {
-        let mut checked = 0usize;
-        for handle in self.base.slots().filter_map(Slot::handle) {
-            handle.verify()?;
-            checked += 1;
-        }
-        Ok(checked)
-    }
-
-    pub(super) fn write_image(&self, out: &mut Vec<u8>) -> normadb_types::Result<()> {
-        if !self.delta_is_empty() {
-            return Err(NormaError::invalid_request(
-                "a map with a pending delta has no spill image",
-            ));
-        }
-        out.push(u8::from(K::DENSE));
-        put_len(out, self.pool.len());
-        for symbol in self.pool.symbols() {
-            put_raw(out, symbol.as_bytes());
-        }
-        put_len(out, self.patch.map.len());
-        let mut key = Vec::new();
-        for (k, v) in &self.patch.map {
-            key.clear();
-            k.encode_key(&mut key);
-            put_raw(out, &key);
-            match v {
-                Some(bytes) => {
-                    out.push(1);
-                    put_raw(out, bytes);
-                }
-                None => out.push(0),
-            }
-        }
-        match &self.base {
-            Base::Dense(chunks) => {
-                put_len(out, chunks.len());
-                for (c, slot) in chunks {
-                    put_len(out, *c);
-                    slot.spilled_ref()?.write(out);
-                }
-            }
-            Base::Sorted { runs, firsts } => {
-                put_len(out, runs.len());
-                for (slot, first) in runs.iter().zip(firsts) {
-                    key.clear();
-                    first.encode_key(&mut key);
-                    put_raw(out, &key);
-                    slot.spilled_ref()?.write(out);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn read_image(
-        buf: &mut &[u8],
-        store: &Arc<ChunkSpillStore>,
-        seen: &mut BTreeSet<u64>,
-    ) -> Option<Self> {
-        if take_byte(buf)? != u8::from(K::DENSE) {
-            return None;
-        }
-        let symbol_count = get_len(buf)?;
-        let mut symbols = Vec::with_capacity(symbol_count.min(buf.len()));
-        for _ in 0..symbol_count {
-            symbols.push(std::str::from_utf8(get_raw(buf)?).ok()?.to_owned());
-        }
-        let pool = SymbolTable::from_symbols(symbols)?;
-        let mut patch: EncodedPatch<K> = BTreeMap::new();
-        for _ in 0..get_len(buf)? {
-            let key = decode_whole_key::<K>(get_raw(buf)?)?;
-            let value = match take_byte(buf)? {
-                0 => None,
-                1 => Some(Box::<[u8]>::from(get_raw(buf)?)),
-                _ => return None,
-            };
-            if patch.insert(key, value).is_some() {
-                return None;
-            }
-        }
-        let base = if K::DENSE {
-            let mut chunks = BTreeMap::new();
-            for _ in 0..get_len(buf)? {
-                let c = get_len(buf)?;
-                let (handle, chunk) = store.adopt(ChunkRef::read(buf)?, seen)?;
-                if chunk.len == 0 || chunks.insert(c, Slot::Spilled(handle)).is_some() {
-                    return None;
-                }
-            }
-            Base::Dense(chunks)
-        } else {
-            let run_count = get_len(buf)?;
-            let mut runs = Vec::with_capacity(run_count.min(buf.len()));
-            let mut firsts: Vec<K> = Vec::with_capacity(run_count.min(buf.len()));
-            for _ in 0..run_count {
-                let first = decode_whole_key::<K>(get_raw(buf)?)?;
-                let (handle, chunk) = store.adopt(ChunkRef::read(buf)?, seen)?;
-                let ordered = firsts.last().is_none_or(|last| *last < first);
-                if !ordered || chunk.key_at::<K>(0).as_ref() != Some(&first) {
-                    return None;
-                }
-                runs.push(Slot::Spilled(handle));
-                firsts.push(first);
-            }
-            Base::Sorted { runs, firsts }
-        };
-        let mut counts: BTreeMap<usize, u32> = BTreeMap::new();
-        for k in patch.keys() {
-            if let Some(c) = base.chunk_of(k) {
-                *counts.entry(c).or_insert(0) += 1;
-            }
-        }
-        Some(Self {
-            base,
-            patch: Arc::new(Patch { map: patch, counts }),
-            delta: Delta::empty(),
-            pool: Arc::new(pool),
-        })
     }
 }
 

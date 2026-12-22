@@ -812,7 +812,7 @@ impl Committer {
             }),
         );
         let sha = self.finish_commit(&mut st, &mut m, None).await?;
-        self.install_compacted(&mut st, m.tx, sha, post).await;
+        post.install(&mut st, m.tx, sha);
         drop(st);
         Ok((m, sha))
     }
