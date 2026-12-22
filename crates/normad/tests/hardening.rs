@@ -243,7 +243,7 @@ async fn shutdown_stops_background_tasks_and_releases_leases() {
     };
     let server = start(config).await;
     assert!(server.lease_renewal_running());
-    assert_eq!(server.maintenance_loops_running(), 3);
+    assert_eq!(server.maintenance_loops_running(), 4);
     let c = Client::new(server.addr(), Some("alice-token"));
     let mut roots = Vec::new();
     for name in ["law", "tax"] {
@@ -263,7 +263,7 @@ async fn shutdown_stops_background_tasks_and_releases_leases() {
     let report = tokio::time::timeout(Duration::from_secs(20), server.shutdown_report())
         .await
         .expect("shutdown finishes");
-    assert_eq!(report.maintenance_loops_stopped, 3, "{report:?}");
+    assert_eq!(report.maintenance_loops_stopped, 4, "{report:?}");
     assert!(report.lease_renewal_stopped, "{report:?}");
     assert_eq!(report.leases_released, 2, "{report:?}");
     for (_, lease) in &roots {
