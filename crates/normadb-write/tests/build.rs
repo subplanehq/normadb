@@ -14,7 +14,7 @@
 #[path = "build_common/mod.rs"]
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::*;
 use normadb_sidecar::{
@@ -577,6 +577,46 @@ async fn invalid_rows_are_all_reported() {
         .await
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn nodes_repeated_in_a_batch_stay_one_node_and_must_agree() {
+    let (store, m1) = create_db().await;
+    let snapshot = loaded(&store, &m1).await;
+    let mut batch = batch1();
+    let rows = batch.nodes.len();
+    let distinct: BTreeSet<String> = batch.nodes.iter().map(|n| n.uri.clone()).collect();
+    for i in 0..rows {
+        let mut again = batch.nodes[i].clone();
+        again.aliases = vec![format!("urn:again:{i}")];
+        batch.nodes.push(again);
+    }
+    let (res, _) = reserve(&m1);
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&store, &batch, res, &writer(), &snapshot)
+        .await
+        .unwrap();
+    let data = load_segment_data(&store, &req.segment, LoadScope::All)
+        .await
+        .unwrap();
+    assert_eq!(data.nodes.len(), distinct.len());
+    for (i, node) in batch.nodes[..rows].iter().enumerate() {
+        let alias = format!("urn:again:{i}");
+        let row = data.uri_aliases.iter().find(|a| a.uri == alias).unwrap();
+        assert_eq!(row.node_id, req.assigned.nodes[&node.uri]);
+    }
+
+    batch.nodes[rows + 1].scope = "sa".into();
+    let (res, _) = reserve(&m1);
+    let err = SegmentBuilder::new()
+        .build_batch(&store, &batch, res, &writer(), &snapshot)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    let [detail] = err.details() else {
+        panic!("one conflicting row: {err}");
+    };
+    assert!(detail.message.contains("exists with kind"), "{detail:?}");
 }
 
 #[tokio::test]
