@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use normadb_canonical::MentionRow;
+use normadb_store::offload::off_worker;
 use normadb_types::{EdgeId, MentionId, NodeId, NormaError, Result, Span, TargetType, VersionId};
 use normadb_write::build::{blank_mention, blank_source, DatabaseSnapshot};
 
@@ -12,7 +13,7 @@ use crate::types::{
     AttrSelection, MentionStateOut, NodeOut, ScanEdgeOut, ScanEdgeRow, ScanMentionOut,
     ScanMentionRow, ScanRequest, ScanTarget, VersionProjection,
 };
-use crate::util::{off_worker, PageBudget};
+use crate::util::PageBudget;
 use crate::view::{Mode, VState, View};
 
 mod filter;

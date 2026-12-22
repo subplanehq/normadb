@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_canonical::VersionRow;
+use normadb_store::offload::off_worker;
 use normadb_types::jcs::to_jcs_bytes;
 use normadb_types::{
     effective_intervals, Day, Identity, NodeId, NormaError, Result, Sha256, ShadowRecord, Tx,
@@ -21,7 +22,7 @@ use crate::types::{
     ScanOrder, ScanRequest, ScanResponse, ScanRow, ScanText, ScanVersionOut, VersionDetails,
     VersionProjection,
 };
-use crate::util::{b64url, b64url_decode, off_worker, PageBudget};
+use crate::util::{b64url, b64url_decode, PageBudget};
 use crate::view::{Mode, VRef, VState, View};
 mod request;
 use request::{scan_request_sha256, scan_result_sha256, validate};

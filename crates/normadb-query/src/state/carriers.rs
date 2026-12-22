@@ -18,13 +18,13 @@ use normadb_canonical::{
     batch_to_vector_rows, ParquetFormat, PassageRow, ScanPredicate, TableKind, VectorRow,
 };
 use normadb_pack::DomainPack;
+use normadb_store::offload::off_worker;
 use normadb_types::{NormaError, PassageOrd, Result, VersionId};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::commit::LoadedCommit;
 use super::segment::LoadedSegment;
-use crate::util::off_worker;
 
 /// Per-space carrier overlays of a commit, loaded on first use.
 pub(super) type CarrierCells = BTreeMap<String, OnceCell<Arc<CarrierSpace>>>;

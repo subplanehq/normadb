@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
 use normadb_pack::model::ClosureProfileDef;
+use normadb_store::offload::off_worker;
 use normadb_store::{is_missing_object, DatabaseStore, Head, Manifest};
 use normadb_types::jcs::{prefixed_jcs_sha256, CanonicalObject};
 use normadb_types::{
@@ -40,7 +41,7 @@ use crate::types::{
     ReplayResponse, ReplayToken, ResponseContext, TextRequest, TextResponse, TextSpanOut,
     TraverseEntry, TraverseRequest, TraverseResponse, DEFAULT_TRAVERSE_PAGE, MAX_TRAVERSE_PAGE,
 };
-use crate::util::{b64url, b64url_decode, off_worker, PageBudget};
+use crate::util::{b64url, b64url_decode, PageBudget};
 use crate::view::{EntryClass, Mode, View, Visibility};
 use crate::{stage1, stage2, stage3, stage4, stage5};
 

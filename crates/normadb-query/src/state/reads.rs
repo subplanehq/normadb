@@ -12,6 +12,7 @@ use normadb_canonical::{
 };
 use normadb_pack::model::Direction;
 use normadb_sidecar::FetchedRanges;
+use normadb_store::offload::off_worker;
 use normadb_store::{CachedByteRangeReader, DatabaseStore, FileRef};
 use normadb_types::{EdgeOrd, NodeId, NormaError, Result, TargetType, VersionOrd};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -21,7 +22,6 @@ use super::commit::{LoadedCommit, NodeAliases, NodeAttrs};
 use super::load::{scan_table, FetchLimit, SegmentRow, EDGE_HEAD_CHUNK, SEGMENT_LOAD_CONCURRENCY};
 use super::removals::Removals;
 use super::segment::{EdgeHead, LoadedSegment};
-use crate::util::off_worker;
 
 /// A span of a version's text to read: the version at `vord` in segment
 /// `seg`, whose text is `text_len` bytes long, from `byte_start` for
