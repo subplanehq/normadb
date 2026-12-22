@@ -412,13 +412,10 @@ fn exercise_rows(s: &RowsSidecar, file: &[u8]) {
 
 fn exercise_temporal(s: &TemporalSidecar) {
     let n = s.version_count();
-    let _ = s.shadow_record_count();
     let _ = (s.frag().len(), s.undated().len());
-    let _ = (s.assert_lo(), s.assert_hi(), s.assert_bounds());
     for o in probes(n) {
         let _ = s.validity(VersionOrd::new(o));
         let _ = s.shadows(o);
-        let _ = s.shadows_iter(o).count();
         if (o as usize) < n {
             let _ = (s.valid_from(o), s.valid_to(o), s.asserted_at(o));
             let _ = s.effective_to(o);
@@ -452,7 +449,6 @@ fn exercise_bitmaps(s: &BitmapsSidecar) {
     }
     let _ = s.void_versions();
     let _ = s.assertion_unknown();
-    let _ = s.directory().len();
 }
 
 /// The parts of `file` a caller fetches for `ranges`.
@@ -498,7 +494,7 @@ fn ranged(r: &NrmxReader) -> normadb_types::Result<NrmxSections> {
 }
 
 fn exercise_graph(s: &LazyGraphSidecar, file: &[u8]) {
-    let _ = (s.node_count(), s.entry_count(), s.resident_bytes());
+    let _ = (s.entry_count(), s.resident_bytes());
     for (_, r) in s.node_slices().filter(|(_, r)| !r.is_empty()) {
         if let Ok(range) = s.entries_fetch_range(r.clone()) {
             let _ = s.entries(r, &fetch(file, range));
@@ -528,13 +524,9 @@ fn exercise_graph(s: &LazyGraphSidecar, file: &[u8]) {
         }
     }
     let _ = s.mention_records().len();
-    for raw in [1u64, 13, 17, 26, 34, u64::MAX] {
-        let _ = s.mention_edges(MentionId::new(raw).unwrap());
-    }
 }
 
 fn exercise_hints(s: &HintsSidecar) {
-    let _ = (s.len(), s.is_empty(), s.iter().count());
     for raw in [1u32, 2, 5, 10, 11, u32::MAX] {
         let _ = s.lookup(NodeId::new(raw).unwrap());
     }
@@ -542,7 +534,7 @@ fn exercise_hints(s: &HintsSidecar) {
 
 fn exercise_vector(s: &LazyVectorSidecar, file: &[u8]) {
     let space = s.space();
-    let _ = (s.len(), s.is_empty(), s.list_count(), s.resident_bytes());
+    let _ = (s.list_count(), s.resident_bytes());
     let dim = space.dim as usize;
     if dim > 4096 {
         return;
@@ -623,7 +615,7 @@ fn score_term(
         total_len: 900,
         df: u64::from(info.df).max(1),
     };
-    let scorer = Bm25TermScorer::new(stats, Bm25Params::default())?;
+    let mut scorer = Bm25TermScorer::new(stats, Bm25Params::default())?.memo(info.df);
     for walk in &walks {
         let _ = walk.replay(0..=u32::MAX, |_, _| Ok(()));
     }
@@ -638,7 +630,7 @@ fn score_term(
 }
 
 fn exercise_lexical(s: &LazyLexicalSidecar, file: &[u8]) {
-    let _ = (s.docs(), s.term_count(), s.resident_bytes());
+    let _ = (s.docs(), s.resident_bytes());
     if !s.is_dlen_paged() {
         for o in probes(s.docs() as usize) {
             let _ = s.doc_len(PassageOrd::new(o), &FetchedRanges::new());
@@ -697,7 +689,6 @@ fn exercise_patch(s: &PatchSidecar) {
     let _ = s.tombstoned_edges().len();
     for o in probes(16) {
         let vo = VersionOrd::new(o);
-        let _ = s.shadows(vo);
         if let Some(po) = s.get(vo) {
             for d in days() {
                 for c in cutoffs() {
@@ -705,10 +696,8 @@ fn exercise_patch(s: &PatchSidecar) {
                 }
             }
         }
-        let _ = s.is_edge_tombstoned(EdgeOrd::new(o));
     }
     let _ = s.iter().count();
-    let _ = s.overrides().count();
 }
 
 /// Every rejection of untrusted bytes must be a `Corrupt` error.

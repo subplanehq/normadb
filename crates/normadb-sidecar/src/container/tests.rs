@@ -7,7 +7,20 @@ use crate::lazy::NrmxSections;
 use crate::le::{rd_u16, rd_u32, rd_u64};
 use crate::spool::{StreamedFile, TempLocation, IO_BUFFER_BYTES};
 
-use super::types::encode_name;
+use super::types::{encode_name, HEADER_LEN, KIND_VERSION};
+
+const ALL_KINDS: [SidecarKind; 10] = [
+    SidecarKind::Rows,
+    SidecarKind::Temporal,
+    SidecarKind::Bitmaps,
+    SidecarKind::Graph,
+    SidecarKind::Hints,
+    SidecarKind::Vector,
+    SidecarKind::Lexical,
+    SidecarKind::Uri,
+    SidecarKind::StatePatch,
+    SidecarKind::DeltaPatch,
+];
 
 fn params() -> ContainerParams {
     ContainerParams {
@@ -143,7 +156,7 @@ fn streamed_file(kind: SidecarKind, sections: &[(&str, Vec<u8>, bool)]) -> Strea
     for (name, bytes, spooled) in sections {
         if *spooled {
             let mut s = w.spool().unwrap();
-            assert!(s.is_empty());
+            assert_eq!(s.len(), 0);
             for chunk in bytes.chunks(7919) {
                 s.write_bytes(chunk).unwrap();
             }
@@ -273,7 +286,7 @@ fn empty_bitmap_directory() {
 #[test]
 fn exhaustive_from_code_matches_the_kind_table() {
     for code in 0..=u16::MAX {
-        let linear = SidecarKind::ALL.into_iter().find(|k| k.code() == code);
+        let linear = ALL_KINDS.into_iter().find(|k| k.code() == code);
         assert_eq!(SidecarKind::from_code(code).ok(), linear, "code {code}");
     }
 }
@@ -283,7 +296,7 @@ fn byte_name_match_equals_name_str_comparison() {
     let probes = [
         "", "v", "vi", "vid", "vidk", "vidkx", "dir", "data", "metaXXXX", "ufilt",
     ];
-    for kind in SidecarKind::ALL {
+    for kind in ALL_KINDS {
         for name in kind.section_names() {
             let e = SectionEntry {
                 name: encode_name(name).unwrap(),
@@ -313,7 +326,7 @@ fn byte_name_match_equals_name_str_comparison() {
 
 #[test]
 fn kind_versions_are_checked_per_kind() {
-    for kind in SidecarKind::ALL {
+    for kind in ALL_KINDS {
         let accepted = kind.current_kind_versions();
         let expected: &[u32] = if kind == SidecarKind::Lexical {
             &[2, 3]

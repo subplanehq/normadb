@@ -56,13 +56,11 @@ pub mod temporal;
 pub mod uri;
 pub mod vector;
 
-pub use bitmaps::{
-    build_bitmaps, BitmapsBuilder, BitmapsSidecar, VersionAttrs, KEY_ASSERTION_UNKNOWN, KEY_VOID,
-};
+pub use bitmaps::{build_bitmaps, BitmapsSidecar, VersionAttrs};
 pub use container::{
     is_stale_sidecar, stale_error, BitmapDirectory, BitmapDirectoryBuilder, ContainerParams,
-    KindVersion, NrmxHeader, NrmxLayout, NrmxReader, NrmxWriter, SectionEntry, SectionSpool,
-    SidecarKind, StaleSidecar, StreamingNrmxWriter,
+    KindVersion, NrmxHeader, NrmxLayout, NrmxReader, NrmxWriter, SectionEntry, SidecarKind,
+    StaleSidecar,
 };
 pub use delta_patch::{
     build_delta_patch, DeltaEdgeTombstone, DeltaPatchInput, DeltaPatchSidecar, DeltaVersionOverride,
@@ -70,22 +68,22 @@ pub use delta_patch::{
 pub use graph::{
     build_graph_direction, GraphDirection, GraphEdgeInput, GraphEntry, LazyGraphSidecar,
 };
-pub use hints::{build_hints, HintEntry, HintsBuilder, HintsSidecar, HAST_UNDATED};
+pub use hints::{build_hints, HintEntry, HintsSidecar, HAST_UNDATED};
 pub use lazy::{coalesce_ranges, paged_sections, remote_sections, FetchedRanges, NrmxSections};
 pub use lexical::{
-    bm25_idf, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer, LazyLexicalSidecar,
-    LexicalFormat, TermInfo, WalkedPostings,
+    build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer, LazyLexicalSidecar, LexicalFormat,
+    TermInfo, WalkedPostings,
 };
 pub use paged::Search;
 pub use patch::{build_patch, PatchOverride, PatchSidecar, VersionStateOverride};
 pub use rows::{build_rows, Redirect, RedirectRow, RowsInput, RowsSidecar, RowsVersion};
 pub use spool::{StreamedFile, StreamedFileWriter, TempLocation};
 pub use temporal::{build_temporal, CutoffPath, InForceSet, TemporalSidecar, TemporalVersion};
-pub use uri::{build_uri, LazyUriSidecar, URI_PAGE_BLOCKS};
+pub use uri::{build_uri, LazyUriSidecar};
 pub use vector::{
-    build_vector, build_vector_streaming, build_vector_streaming_with_ivf_threshold,
-    build_vector_with_ivf_threshold, LazyVectorSidecar, VectorCodeSource, VectorHit, VectorMetric,
-    VectorSearchOptions, VectorSearchPlan, VectorSearchResult, VectorSpaceParams,
+    build_vector, build_vector_streaming, build_vector_with_ivf_threshold, LazyVectorSidecar,
+    VectorCodeSource, VectorHit, VectorMetric, VectorSearchOptions, VectorSearchPlan,
+    VectorSearchResult, VectorSpaceParams,
 };
 
 /// The version of this crate, as set in the workspace manifest.
@@ -98,8 +96,8 @@ const _: () = {
     assert_send_sync::<NrmxReader>();
     assert_send_sync::<NrmxLayout>();
     assert_send_sync::<NrmxWriter>();
-    assert_send_sync::<StreamingNrmxWriter>();
-    assert_send_sync::<SectionSpool>();
+    assert_send_sync::<container::StreamingNrmxWriter>();
+    assert_send_sync::<container::SectionSpool>();
     assert_send_sync::<StreamedFile>();
     assert_send_sync::<StreamedFileWriter>();
     assert_send_sync::<TempLocation>();
@@ -110,9 +108,9 @@ const _: () = {
     assert_send_sync::<TemporalSidecar>();
     assert_send_sync::<InForceSet>();
     assert_send_sync::<BitmapsSidecar>();
-    assert_send_sync::<BitmapsBuilder>();
+    assert_send_sync::<bitmaps::BitmapsBuilder>();
     assert_send_sync::<HintsSidecar>();
-    assert_send_sync::<HintsBuilder>();
+    assert_send_sync::<hints::HintsBuilder>();
     assert_send_sync::<LazyUriSidecar>();
     assert_send_sync::<PatchSidecar>();
     assert_send_sync::<DeltaPatchSidecar>();

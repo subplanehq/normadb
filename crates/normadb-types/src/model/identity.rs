@@ -25,9 +25,9 @@ pub enum Permission {
 }
 
 /// The database pattern that matches every database.
-pub const ANY_DATABASE: &str = "*";
+pub(super) const ANY_DATABASE: &str = "*";
 /// The longest database name, in bytes.
-pub const MAX_DATABASE_NAME_BYTES: usize = 64;
+const MAX_DATABASE_NAME_BYTES: usize = 64;
 
 #[inline]
 fn is_database_name_byte(b: u8) -> bool {
@@ -39,7 +39,7 @@ fn is_database_name_byte(b: u8) -> bool {
 /// # Errors
 ///
 /// `invalid_request` when the name is empty, too long or holds another byte.
-pub fn validate_database_name(name: &str) -> Result<()> {
+pub(super) fn validate_database_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_DATABASE_NAME_BYTES {
         return Err(NormaError::invalid_request(format!(
             "database name {name:?} must be 1 to {MAX_DATABASE_NAME_BYTES} bytes"
@@ -180,7 +180,7 @@ impl DatabaseGrant {
 
     /// True when the pattern matches database `db`.
     #[must_use]
-    pub fn matches(&self, db: &str) -> bool {
+    pub(super) fn matches(&self, db: &str) -> bool {
         if self.pattern == ANY_DATABASE {
             return true;
         }
@@ -301,13 +301,6 @@ impl Identity {
     #[inline]
     pub fn has_permission(&self, p: Permission) -> bool {
         self.permissions.contains(&p)
-    }
-
-    /// True when the identity may use database `db`.
-    #[must_use]
-    #[inline]
-    pub fn may_use_database(&self, db: &str) -> bool {
-        self.databases.contains(db)
     }
 
     #[inline]

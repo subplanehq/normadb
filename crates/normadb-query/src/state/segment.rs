@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -138,54 +138,6 @@ impl HeavySidecars {
     }
 }
 
-const NODE_ROW_GROUP_CACHE_CAP: usize = 4;
-
-#[derive(Clone, Debug)]
-pub(super) struct CachedNodeGroup {
-    pub(super) sorted: bool,
-    pub(super) rows: Arc<Vec<NodeRow>>,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct StoredNodeTable {
-    recent_groups: parking_lot::Mutex<VecDeque<(usize, CachedNodeGroup)>>,
-}
-
-impl StoredNodeTable {
-    pub(super) fn get_group(&self, rg: usize) -> Option<CachedNodeGroup> {
-        let mut guard = self.recent_groups.lock();
-        let pos = guard.iter().position(|(id, _)| *id == rg)?;
-        let entry = guard.remove(pos)?;
-        let out = entry.1.clone();
-        guard.push_back(entry);
-        drop(guard);
-        Some(out)
-    }
-
-    pub(super) fn insert_group(&self, rg: usize, rows: Vec<NodeRow>) -> CachedNodeGroup {
-        let sorted = rows.windows(2).all(|w| w[0].node_id <= w[1].node_id);
-        let group = CachedNodeGroup {
-            sorted,
-            rows: Arc::new(rows),
-        };
-        let mut guard = self.recent_groups.lock();
-        if let Some(pos) = guard.iter().position(|(id, _)| *id == rg) {
-            guard.remove(pos);
-        } else if guard.len() >= NODE_ROW_GROUP_CACHE_CAP {
-            guard.pop_front();
-        }
-        guard.push_back((rg, group.clone()));
-        drop(guard);
-        group
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum NodeTable {
-    Memory(Arc<Vec<NodeRow>>),
-    Stored(Arc<StoredNodeTable>),
-}
-
 /// One live segment with its decoded sidecars.
 ///
 /// The light sidecars (`rows`, `temporal`, `bitmaps`, `hints`, `uri` and
@@ -224,7 +176,8 @@ pub struct LoadedSegment {
     pub(super) memory: Option<Arc<SegmentData>>,
     /// The segment's `acl_sets` rows, decoded once.
     pub(super) acl_rows: Arc<Vec<AclSetRow>>,
-    pub(super) nodes: NodeTable,
+    /// The node rows of a segment built in memory, sorted by node.
+    pub(super) memory_nodes: Option<Arc<Vec<NodeRow>>>,
     pub(super) fully_shadowed: Arc<OnceLock<RoaringBitmap>>,
     /// The hash of `wal/<id>.parquet` when the segment is a write-ahead
     /// log entry built in memory at adoption.

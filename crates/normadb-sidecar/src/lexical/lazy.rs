@@ -125,7 +125,7 @@ impl LazyLexicalSidecar {
     ///
     /// # Errors
     ///
-    /// As [`NrmxSections::open`] and [`Self::from_sections`].
+    /// As [`NrmxReader::open`](crate::container::NrmxReader::open) and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }
@@ -135,13 +135,6 @@ impl LazyLexicalSidecar {
     #[inline]
     pub fn docs(&self) -> u32 {
         self.dict.docs
-    }
-
-    /// The number of distinct terms.
-    #[must_use]
-    #[inline]
-    pub fn term_count(&self) -> u32 {
-        self.dict.terms
     }
 
     /// Whether `dlen` stays in the file.

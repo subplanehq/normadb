@@ -8,7 +8,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use normadb_types::{ErrorCode, NormaError, Result, Sha256};
 use sha2::Digest as _;
@@ -44,18 +44,12 @@ impl TempLocation {
         }
     }
 
-    /// The configured directory, or `None` for the system one.
-    #[must_use]
-    pub fn dir(&self) -> Option<&Path> {
-        self.dir.as_deref()
-    }
-
     /// Creates an anonymous temporary file, deleted when it is closed.
     ///
     /// # Errors
     ///
     /// `unavailable` when the file cannot be created.
-    pub fn create(&self) -> Result<File> {
+    pub(crate) fn create(&self) -> Result<File> {
         match &self.dir {
             Some(d) => tempfile::tempfile_in(d),
             None => tempfile::tempfile(),
@@ -107,26 +101,12 @@ impl StreamedFileWriter {
         })
     }
 
-    /// Bytes written so far.
-    #[must_use]
-    #[inline]
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// Whether nothing was written yet.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Appends `bytes`.
     ///
     /// # Errors
     ///
     /// `unavailable` when the write fails.
-    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.write_all(bytes)
             .map_err(|e| io_error("cannot write a temporary file", &e))
     }
@@ -267,7 +247,6 @@ mod tests {
     #[test]
     fn streamed_file_hashes_what_was_written() {
         let mut w = StreamedFileWriter::create(&TempLocation::system()).unwrap();
-        assert!(w.is_empty());
         w.write_bytes(b"hello ").unwrap();
         w.write_bytes(&[7u8; 3 * IO_BUFFER_BYTES + 5]).unwrap();
         let f = w.finish().unwrap();
@@ -286,7 +265,6 @@ mod tests {
     fn empty_streamed_file() {
         let dir = tempfile::tempdir().unwrap();
         let loc = TempLocation::in_dir(dir.path());
-        assert_eq!(loc.dir(), Some(dir.path()));
         let f = StreamedFileWriter::create(&loc).unwrap().finish().unwrap();
         assert_eq!(f.size(), 0);
         assert_eq!(f.sha256(), Sha256::digest(b""));

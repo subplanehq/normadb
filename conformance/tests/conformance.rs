@@ -9,7 +9,6 @@ fn every_layer_links_at_the_same_version() {
         normadb_types::VERSION,
         normadb_arith::VERSION,
         normadb_pack::VERSION,
-        normadb_pack::analyzers::VERSION,
         normadb_canonical::VERSION,
         normadb_sidecar::VERSION,
         normadb_store::VERSION,

@@ -22,7 +22,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Once;
 
 use common::{assert_rejects, edit, CLINICAL, LEGAL, MINIMAL};
-use normadb_pack::{canonical_json, classify_pack_change, pack_hash, DomainPack};
+use normadb_pack::{classify_pack_change, pack_hash, DomainPack};
 use normadb_types::ErrorCode;
 
 thread_local! {
@@ -59,10 +59,9 @@ fn exercise(text: &str) -> bool {
         }
     };
     check(pack_hash(text).map(|_| ()));
-    check(canonical_json(text).map(|_| ()));
     match DomainPack::parse(text) {
         Ok(p) => {
-            let _ = (p.id(), p.version(), p.storage_path(), p.known_flags_mask());
+            let _ = (p.id(), p.version(), p.known_flags_mask());
             for name in ["", "section", "overrules", "disputed", "reverify_needed"] {
                 let _ = p.node_kind_by_name(name);
                 let _ = p.edge_kind_by_name(name);
@@ -367,9 +366,9 @@ fn edge_kind_ids_and_counts_at_their_limits() {
 #[test]
 fn maximum_node_and_edge_kind_counts() {
     let t = std::time::Instant::now();
-    let max_edges = generated(1, normadb_pack::schema::MAX_EDGE_KINDS, |i| i as u64 + 1);
+    let max_edges = generated(1, normadb_types::limits::MAX_EDGE_KINDS, |i| i as u64 + 1);
     assert!(no_panic_parse_only("max edge kinds", &max_edges));
-    let too_many_nodes = generated(normadb_pack::schema::MAX_NODE_KINDS + 1, 0, |_| 1);
+    let too_many_nodes = generated(normadb_types::limits::MAX_NODE_KINDS + 1, 0, |_| 1);
     let err = DomainPack::parse(&too_many_nodes).unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidRequest);
     assert!(
@@ -443,7 +442,7 @@ fn vector_space_and_lexical_limits() {
         .definition()
         .vector_space
         .len();
-    let room = normadb_pack::schema::MAX_VECTOR_SPACES - have;
+    let room = normadb_types::limits::MAX_VECTOR_SPACES - have;
     let ok = spaces(room, "8", "1.0", "dot");
     assert!(no_panic("8 spaces", &ok));
     assert_rejects(

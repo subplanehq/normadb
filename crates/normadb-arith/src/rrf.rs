@@ -11,7 +11,7 @@ use crate::int::checked_mul_i64;
 ///
 /// [`NormaError::arithmetic`] if `rrf_k + rank = 0`.
 #[inline]
-pub fn rrf_unit(rrf_k: u32, rank: u32) -> Result<i64> {
+fn rrf_unit(rrf_k: u32, rank: u32) -> Result<i64> {
     let denom = u64::from(rrf_k) + u64::from(rank);
     let Some(q) = (1u64 << 32).checked_div(denom) else {
         return Err(zero_denominator());

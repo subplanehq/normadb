@@ -25,11 +25,9 @@ mod tests;
 
 pub use build::{build_vector, build_vector_with_ivf_threshold};
 pub use head::VectorSearchPlan;
-pub use ivf::{ivf_k, ivf_sample_len, ivf_sample_position, train_ivf};
+pub use ivf::train_ivf;
 pub use reader::{LazyVectorSidecar, VectorSearchResult};
-pub use stream::{build_vector_streaming, build_vector_streaming_with_ivf_threshold};
+pub use stream::build_vector_streaming;
 pub use types::{
     VectorCodeSource, VectorHit, VectorMetric, VectorSearchOptions, VectorSpaceParams,
-    DEFAULT_EXACT_THRESHOLD, IVF_ITERATIONS, IVF_MAX_K, IVF_MIN_K, IVF_SAMPLE_MAX, IVF_THRESHOLD,
-    NO_SLOT,
 };

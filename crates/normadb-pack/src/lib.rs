@@ -10,10 +10,9 @@
 //!
 //! * [`analyzers`]: the frozen built-in tokenizers, filters and atomic patterns;
 //! * [`model`]: the serde model of the TOML document;
-//! * [`schema`]: name grammar, registry, limits, pattern dialect;
 //! * [`hash`]: the canonical pack hash (spec 05 §1);
-//! * [`validate`]: semantic validation, reporting every violation (§12);
-//! * [`compiled`]: [`DomainPack`], lookup maps and graph priority (§5);
+//! * [`compiled`]: [`DomainPack`], whose parser reports every violation of
+//!   the semantic rules (§12), lookup maps and graph priority (§5);
 //! * [`evolution`]: classification of pack changes (§11).
 //!
 //! ```
@@ -29,14 +28,13 @@ pub mod evolution;
 pub mod hash;
 pub mod model;
 mod review_rules;
-pub mod schema;
-pub mod validate;
+mod schema;
+mod validate;
 
-pub use compiled::{compare_graph_priority, DomainPack, GraphPriorityInput, GraphPriorityKey};
+pub use compiled::{DomainPack, GraphPriorityInput, GraphPriorityKey};
 pub use evolution::{classify_pack_change, AffectedSidecars, PackChangeResult};
-pub use hash::{canonical_json, pack_hash};
+pub use hash::pack_hash;
 pub use model::PackDefinition;
-pub use validate::validate_definition;
 
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

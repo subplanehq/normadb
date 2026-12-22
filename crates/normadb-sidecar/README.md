@@ -6,7 +6,7 @@ pure function of its segment's logical rows, the pack and the layout epoch.
 
 ## Entry points
 
-- `container`: `NrmxWriter`, `StreamingNrmxWriter`, `NrmxReader`,
+- `container`: `NrmxWriter`, `NrmxReader`,
   `SidecarKind`, the section layout and `KindVersion` classification (a
   known older kind version is stale and reported as `unavailable`, never
   `corrupt`).

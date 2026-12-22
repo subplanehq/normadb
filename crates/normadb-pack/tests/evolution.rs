@@ -91,6 +91,7 @@ fn rules_and_ranking_changes_are_online() {
     online(MINIMAL, &edit(MINIMAL, "bonus = 3000000", "bonus = 1"));
     online(MINIMAL, &edit(MINIMAL, "penalty = 100", "penalty = 200"));
     online(MINIMAL, &edit(MINIMAL, "k1_milli = 1200", "k1_milli = 900"));
+    online(MINIMAL, &edit(MINIMAL, "boost = 150", "boost = 120"));
     online(
         MINIMAL,
         &edit(MINIMAL, "max_values = 16", "max_values = 32"),
@@ -143,7 +144,7 @@ fn authority_change_is_layout() {
 #[test]
 fn negative_and_category_changes_are_layout() {
     let a = layout(MINIMAL, &edit(MINIMAL, "category = 0", "category = 5"));
-    assert!(a.graph && a.hints);
+    assert!(!a.graph && a.hints);
     let a = layout(
         MINIMAL,
         &edit(MINIMAL, "negative = true\ncategory = 0\n", ""),
@@ -203,14 +204,6 @@ fn analyzer_pattern_and_field_changes_are_layout() {
             .collect::<Vec<_>>(),
         ["body"]
     );
-    let a = layout(MINIMAL, &edit(MINIMAL, "boost = 150", "boost = 120"));
-    assert_eq!(
-        a.lexical_fields
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["title"]
-    );
     let a = layout(MINIMAL, &format!("{MINIMAL}\n[[lexical_field]]\nname = \"extra\"\nsource = \"passage\"\nanalyzer = \"fr_stem\"\n"));
     assert_eq!(
         a.lexical_fields
@@ -236,6 +229,27 @@ fn analyzer_pattern_and_field_changes_are_layout() {
             "name = \"spare\"\ntokenizer = \"whitespace_v1\"",
         ),
     );
+}
+
+#[test]
+fn renamed_analyzers_and_patterns_are_online() {
+    online(MINIMAL, &MINIMAL.replace("\"exact\"", "\"verbatim\""));
+    online(MINIMAL, &MINIMAL.replace("\"sec\"", "\"section_number\""));
+}
+
+#[test]
+fn source_variant_and_positions_changes_are_layout() {
+    for (from, to) in [
+        ("source = \"title\"", "source = \"passage\""),
+        ("boost = 150", "boost = 150\npositions = true"),
+        (
+            "boost = 150",
+            "boost = 150\nanalyzer_by_variant = { fr = \"fr_stem\" }",
+        ),
+    ] {
+        let a = layout(MINIMAL, &edit(MINIMAL, from, to));
+        assert_eq!(a.lexical_fields.into_iter().collect::<Vec<_>>(), ["title"]);
+    }
 }
 
 #[test]

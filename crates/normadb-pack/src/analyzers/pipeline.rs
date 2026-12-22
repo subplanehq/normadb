@@ -1,7 +1,6 @@
 //! Analyzers: atomic patterns, a tokenizer and a filter chain.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use crate::analyzers::atomic::{
@@ -42,7 +41,8 @@ impl CompiledAnalyzer {
     /// # Errors
     ///
     /// Returns an [`AnalyzerError`] if the tokenizer or a filter is not in
-    /// the registry, or if an atomic pattern fails [`compile_pattern`].
+    /// the registry, or if an atomic pattern is too long, not RE2 syntax,
+    /// uses a disallowed inline flag or can match the empty string.
     pub fn compile(config: &AnalyzerConfig) -> Result<Self> {
         let tokenizer = Tokenizer::from_name(&config.tokenizer).ok_or_else(|| {
             AnalyzerError::UnknownTokenizer {
@@ -77,24 +77,6 @@ impl CompiledAnalyzer {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    /// The tokenizer.
-    #[must_use]
-    pub fn tokenizer(&self) -> Tokenizer {
-        self.tokenizer
-    }
-
-    /// The filters, in order.
-    #[must_use]
-    pub fn filters(&self) -> &[Filter] {
-        &self.filters
-    }
-
-    /// The atomic patterns, in priority order.
-    #[must_use]
-    pub fn atomic(&self) -> &[CompiledPattern] {
-        &self.atomic
     }
 
     /// Calls `emit` with every token of `text`, in occurrence order, until
@@ -216,26 +198,6 @@ impl CompiledAnalyzer {
         });
         out
     }
-
-    /// Analyzes a passage for the lexical sidecar: `(doc_len, term → tf)`,
-    /// where `doc_len` is the token count and terms iterate in ascending
-    /// UTF-8 byte order (the sidecar's dictionary order). Counts saturate
-    /// at `u32::MAX`.
-    #[must_use]
-    pub fn analyze_with_tf(&self, text: &str) -> (u32, BTreeMap<String, u32>) {
-        let mut len = 0u32;
-        let mut tf: BTreeMap<String, u32> = BTreeMap::new();
-        self.for_each_token(text, |t| {
-            len = len.saturating_add(1);
-            if let Some(n) = tf.get_mut(t) {
-                *n = n.saturating_add(1);
-            } else {
-                tf.insert(t.to_owned(), 1);
-            }
-            ControlFlow::Continue(())
-        });
-        (len, tf)
-    }
 }
 
 /// Compile-time proof that compiled analyzers can be shared across
@@ -294,18 +256,11 @@ mod tests {
         assert!(a.analyze("").is_empty());
         assert!(a.analyze(" ... !!! ").is_empty());
         assert!(a.analyze_query_terms("").is_empty());
-        assert_eq!(a.analyze_with_tf(""), (0, BTreeMap::new()));
     }
 
     #[test]
-    fn tf_and_query_terms() {
+    fn query_terms_and_phrases() {
         let a = CompiledAnalyzer::compile(&cfg("unicode_v1", &["lowercase_v1"])).unwrap();
-        let (len, tf) = a.analyze_with_tf("b A a B c a");
-        assert_eq!(len, 6);
-        assert_eq!(
-            tf.into_iter().collect::<Vec<_>>(),
-            [("a".into(), 3), ("b".into(), 2), ("c".into(), 1)]
-        );
         assert_eq!(a.analyze_query_terms("b A a B c a"), ["b", "a", "c"]);
         assert_eq!(a.analyze_phrase("b A a B"), ["b", "a", "a", "b"]);
         let long = "x ".repeat(MAX_QUERY_TERMS + 5);

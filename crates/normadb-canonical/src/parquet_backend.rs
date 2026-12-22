@@ -372,37 +372,6 @@ impl ParquetFormat {
         self.scan_loaded(reader, &metadata.meta, projection, predicate)
     }
 
-    /// Reads one row group of a file whose footer `metadata` was loaded from
-    /// the same bytes `reader` serves.
-    ///
-    /// # Errors
-    ///
-    /// As [`ParquetFormat::scan`], or [`CanonicalError::Corrupt`] when
-    /// `row_group` is out of range.
-    pub fn scan_row_group(
-        &self,
-        reader: &dyn ByteRangeReader,
-        metadata: &ParquetFileMetadata,
-        row_group: usize,
-        projection: Option<&[usize]>,
-    ) -> Result<Vec<RecordBatch>> {
-        let count = metadata.meta.metadata().num_row_groups();
-        if row_group >= count {
-            return Err(CanonicalError::Corrupt(format!(
-                "row group {row_group} out of range (file has {count})"
-            )));
-        }
-        let (roots, order) = resolve_projection(metadata.meta.schema(), projection)?;
-        let plan = [RowGroupPlan {
-            row_group,
-            rows: None,
-        }];
-        self.read_plan(reader, &metadata.meta, &plan, &roots)?
-            .iter()
-            .map(|b| reorder(b, &order))
-            .collect()
-    }
-
     fn scan_loaded(
         &self,
         reader: &dyn ByteRangeReader,

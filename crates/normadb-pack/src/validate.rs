@@ -9,21 +9,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use serde_json::json;
 
+use crate::analyzers::{is_known_filter, is_known_tokenizer};
 use crate::model::{
     Anchor, ClipSpec, Direction, EdgeKindDef, GraphPriorityComponent, InvariantDef, PackDefinition,
     TargetType, VectorMetric,
 };
 use crate::review_rules::variant_rule_errors;
 use crate::schema::{
-    check_pattern, is_registry_filter, is_registry_tokenizer, is_valid_name, parse_semver,
-    NodeKindIndex, FIRST_PACK_FLAG_BIT, LAST_PACK_FLAG_BIT, MAX_BOOST, MAX_B_MILLI,
-    MAX_CLOSURE_STEPS, MAX_EDGE_KINDS, MAX_K1_MILLI, MAX_LEXICAL_FIELDS, MAX_NEGATIVE_CATEGORIES,
-    MAX_NODE_KINDS, MAX_PACK_FLAGS, MAX_VECTOR_DIM, MAX_VECTOR_SPACES, MIN_VECTOR_DIM,
-    NORMADB_FORMAT, REVERIFY_NEEDED,
+    check_pattern, check_semver, is_valid_name, NodeKindIndex, FIRST_PACK_FLAG_BIT,
+    LAST_PACK_FLAG_BIT, MAX_BOOST, MAX_B_MILLI, MAX_CLOSURE_STEPS, MAX_EDGE_KINDS, MAX_K1_MILLI,
+    MAX_LEXICAL_FIELDS, MAX_NEGATIVE_CATEGORIES, MAX_NODE_KINDS, MAX_PACK_FLAGS, MAX_VECTOR_DIM,
+    MAX_VECTOR_SPACES, MIN_VECTOR_DIM, NORMADB_FORMAT, REVERIFY_NEEDED,
 };
 
 /// The rule name attached to every pack validation detail.
-pub const PACK_RULE: &str = "pack";
+const PACK_RULE: &str = "pack";
 
 /// Validates a parsed pack. Returns `invalid_request` listing every
 /// violation, or `Ok(())`.
@@ -31,7 +31,7 @@ pub const PACK_RULE: &str = "pack";
 /// # Errors
 ///
 /// `invalid_request` with every violation in its details.
-pub fn validate_definition(def: &PackDefinition) -> Result<()> {
+pub(crate) fn validate_definition(def: &PackDefinition) -> Result<()> {
     let errors = collect_errors(def);
     if errors.is_empty() {
         Ok(())
@@ -45,8 +45,7 @@ pub fn validate_definition(def: &PackDefinition) -> Result<()> {
 }
 
 /// Every violation in `def`, in document order. Empty means valid.
-#[must_use]
-pub fn collect_errors(def: &PackDefinition) -> Vec<ErrorDetail> {
+fn collect_errors(def: &PackDefinition) -> Vec<ErrorDetail> {
     let mut v = Validator::new(def);
     v.run();
     v.errors
@@ -202,7 +201,7 @@ impl<'a> Validator<'a> {
                 format!("{:?} does not match [a-z][a-z0-9_]{{0,63}}", p.id),
             );
         }
-        if let Err(e) = parse_semver(&p.version) {
+        if let Err(e) = check_semver(&p.version) {
             self.err("pack.version", e.message().to_owned());
         }
         if p.normadb != NORMADB_FORMAT {
@@ -690,7 +689,7 @@ impl<'a> Validator<'a> {
         self.names("analyzer", def.analyzer.iter().map(|a| a.name.as_str()));
         for (i, a) in def.analyzer.iter().enumerate() {
             let path = format!("analyzer[{i}]");
-            if !is_registry_tokenizer(&a.tokenizer) {
+            if !is_known_tokenizer(&a.tokenizer) {
                 self.err(
                     format!("{path}.tokenizer"),
                     format!("unknown registry tokenizer {:?}", a.tokenizer),
@@ -706,7 +705,7 @@ impl<'a> Validator<'a> {
                 }
             }
             for f in &a.filters {
-                if !is_registry_filter(f) {
+                if !is_known_filter(f) {
                     self.err(
                         format!("{path}.filters"),
                         format!("unknown registry filter {f:?}"),

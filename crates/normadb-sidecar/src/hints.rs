@@ -47,7 +47,7 @@ pub struct HintEntry {
 
 /// Accumulates hints for one segment.
 #[derive(Clone, Debug, Default)]
-pub struct HintsBuilder {
+pub(crate) struct HintsBuilder {
     /// `(hday, hast, hmask)` by node.
     by_node: BTreeMap<u32, (i32, i32, u64)>,
 }
@@ -55,7 +55,7 @@ pub struct HintsBuilder {
 impl HintsBuilder {
     /// An empty builder.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -64,7 +64,7 @@ impl HintsBuilder {
     /// # Errors
     ///
     /// `invalid_request` when `category > 63` or `asserted_at` is `DAY_MAX`.
-    pub fn add(
+    pub(crate) fn add(
         &mut self,
         target: NodeId,
         valid_from: Day,
@@ -96,7 +96,7 @@ impl HintsBuilder {
     /// # Errors
     ///
     /// As [`Self::add`].
-    pub fn add_edges(&mut self, pack: &DomainPack, edges: &[GraphEdgeInput]) -> Result<()> {
+    pub(crate) fn add_edges(&mut self, pack: &DomainPack, edges: &[GraphEdgeInput]) -> Result<()> {
         for e in edges {
             let (Some(dst), Some(kind)) = (e.dst, pack.edge_kind_by_id(e.kind)) else {
                 continue;
@@ -113,7 +113,7 @@ impl HintsBuilder {
     /// # Errors
     ///
     /// Fails only when the container cannot be written ([`NrmxWriter::finish`]).
-    pub fn build(&self, params: ContainerParams) -> Result<Vec<u8>> {
+    pub(crate) fn build(&self, params: ContainerParams) -> Result<Vec<u8>> {
         let by = &self.by_node;
         let mut w = NrmxWriter::new(SidecarKind::Hints, params);
         w.section("hnode", u32s_from(by.keys().copied()))?;
@@ -128,7 +128,8 @@ impl HintsBuilder {
 ///
 /// # Errors
 ///
-/// As [`HintsBuilder::add`].
+/// `invalid_request` when a kind's category is over 63 or `asserted_at` is
+/// `DAY_MAX`.
 pub fn build_hints(
     pack: &DomainPack,
     params: ContainerParams,
@@ -164,7 +165,7 @@ impl HintsSidecar {
     /// # Errors
     ///
     /// `corrupt` when the container is of another kind or any section fails validation.
-    pub fn from_reader(reader: &NrmxReader) -> Result<Self> {
+    pub(crate) fn from_reader(reader: &NrmxReader) -> Result<Self> {
         reader.expect_kind(SidecarKind::Hints)?;
         let hnode = reader.section("hnode")?;
         let h = element_count(&hnode, 4, "hnode")?;
@@ -187,20 +188,6 @@ impl HintsSidecar {
         })
     }
 
-    /// The number of hinted nodes.
-    #[must_use]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.h
-    }
-
-    /// True if no node is hinted.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.h == 0
-    }
-
     /// The hint of a node's incoming negative edges in this segment.
     #[must_use]
     #[inline]
@@ -217,11 +204,6 @@ impl HintsSidecar {
             hast: i32_at(&self.hast, i),
             hmask: u64_at(&self.hmask, i),
         }
-    }
-
-    /// Every `(node, hint)`, in node order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (u32, HintEntry)> + '_ {
-        (0..self.h).map(|i| (u32_at(&self.hnode, i), self.entry_at(i)))
     }
 }
 
@@ -284,7 +266,6 @@ mod tests {
         ];
         let f = build_hints(&pack, ContainerParams::default(), &edges).unwrap();
         let h = HintsSidecar::open(f.clone()).unwrap();
-        assert_eq!(h.len(), 2);
         let h9 = h.lookup(NodeId::new(9).unwrap()).unwrap();
         assert_eq!((h9.hday, h9.hmask, h9.hast), (Day(300), 0b110, 1001));
         let h4 = h.lookup(NodeId::new(4).unwrap()).unwrap();
@@ -326,7 +307,6 @@ mod tests {
         assert!(excludes(&h4, Day(20), Some(Day(49))));
         assert!(!excludes(&h4, Day(20), Some(Day(50))));
         assert!(h.lookup(NodeId::new(6).unwrap()).is_none());
-        assert_eq!(h.iter().map(|x| x.0).collect::<Vec<_>>(), vec![4, 9]);
         assert_eq!(h9.hast.min(50), 50);
     }
 

@@ -18,17 +18,24 @@
 //! is checked only on new items and on changes to `asserted_at`, and the
 //! label is display only. A priority tuple change, including the
 //! `asserted_at_*` components, is a layout change of the graph sidecars.
+//!
+//! A lexical field changes layout only when its indexed tokens or stored
+//! positions change. Its `boost`, like `[bm25]`, is applied when a query is
+//! scored, and renaming an analyzer or pattern changes no token.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_types::{ErrorCode, ErrorDetail, NormaError, Result};
 use serde_json::json;
 
 use crate::compiled::DomainPack;
-use crate::model::{AnalyzerDef, FacetDef, FacetTarget, PatternDef};
+use crate::model::{
+    AnalyzerDef, FacetDef, FacetTarget, LexicalFieldDef, LexicalSource, PatternDef,
+    PatternNormalize,
+};
 
 /// The rule name attached to every forbidden-change detail.
-pub const PACK_CHANGE_RULE: &str = "pack_change";
+const PACK_CHANGE_RULE: &str = "pack_change";
 
 /// The sidecars a layout change rebuilds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,9 +55,7 @@ pub struct AffectedSidecars {
 
 impl AffectedSidecars {
     /// Whether nothing is affected.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         !self.graph
             && !self.hints
             && !self.bitmaps
@@ -240,15 +245,73 @@ fn forbidden_changes(old: &DomainPack, new: &DomainPack) -> Vec<ErrorDetail> {
     out
 }
 
-/// The full definition of an analyzer as it affects indexing: the analyzer
-/// and its atomic patterns, resolved.
-fn analyzer_signature<'a>(
-    pack: &'a DomainPack,
-    name: &str,
-) -> Option<(&'a AnalyzerDef, Vec<Option<&'a PatternDef>>)> {
-    let a = pack.analyzer_by_name(name)?;
-    let patterns = a.atomic.iter().map(|p| pack.pattern_by_name(p)).collect();
-    Some((a, patterns))
+/// How an analyzer turns text into tokens: its tokenizer, its filters and
+/// its atomic patterns. The names of analyzers and patterns reach no token.
+type Tokenization<'a> = (&'a str, &'a [String], Vec<(&'a str, PatternNormalize)>);
+
+fn tokenization<'a>(pack: &'a DomainPack, analyzer: &str) -> Option<Tokenization<'a>> {
+    let AnalyzerDef {
+        name: _,
+        tokenizer,
+        atomic,
+        filters,
+    } = pack.analyzer_by_name(analyzer)?;
+    let patterns = atomic
+        .iter()
+        .map(|p| {
+            let PatternDef {
+                name: _,
+                regex,
+                normalize,
+            } = pack.pattern_by_name(p)?;
+            Some((regex.as_str(), *normalize))
+        })
+        .collect::<Option<_>>()?;
+    Some((tokenizer, filters, patterns))
+}
+
+/// What the bytes of a field's lexical sidecars depend on.
+#[derive(PartialEq)]
+struct LexicalContent<'a> {
+    source: LexicalSource,
+    positions: bool,
+    default: Option<Tokenization<'a>>,
+    by_variant: BTreeMap<&'a str, Option<Tokenization<'a>>>,
+}
+
+/// The indexed content of the lexical field `name`; `None` when the pack
+/// does not declare it. The definition is destructured in full, so a new
+/// key does not compile until it is placed here. `boost` is read when a
+/// query is scored.
+fn lexical_content<'a>(pack: &'a DomainPack, name: &str) -> Option<LexicalContent<'a>> {
+    let LexicalFieldDef {
+        name: _,
+        source,
+        analyzer,
+        analyzer_by_variant,
+        boost: _,
+        positions,
+    } = pack.lexical_field_by_name(name)?;
+    Some(LexicalContent {
+        source: *source,
+        positions: *positions,
+        default: tokenization(pack, analyzer),
+        by_variant: analyzer_by_variant
+            .iter()
+            .map(|(variant, a)| (variant.as_str(), tokenization(pack, a)))
+            .collect(),
+    })
+}
+
+/// What the facet bitmaps depend on. `max_values` is checked on writes.
+fn facet_content(facet: &FacetDef) -> (&str, FacetTarget, &str) {
+    let FacetDef {
+        name,
+        on,
+        key,
+        max_values: _,
+    } = facet;
+    (name, *on, key)
 }
 
 fn layout_changes(old: &DomainPack, new: &DomainPack) -> AffectedSidecars {
@@ -270,18 +333,13 @@ fn layout_changes(old: &DomainPack, new: &DomainPack) -> AffectedSidecars {
 
     for e in &o.edge_kind {
         if let Some(ne) = new.edge_kind_by_name(&e.name) {
-            if ne.negative != e.negative || ne.category != e.category {
-                out.graph = true;
-                out.hints = true;
-            }
+            out.graph |= ne.negative != e.negative;
+            out.hints |= ne.negative != e.negative || ne.category != e.category;
         }
     }
 
-    fn facet_sig(f: &FacetDef) -> (&str, FacetTarget, &str) {
-        (f.name.as_str(), f.on, f.key.as_str())
-    }
-    let of: BTreeSet<_> = o.facet.iter().map(facet_sig).collect();
-    let nf: BTreeSet<_> = n.facet.iter().map(facet_sig).collect();
+    let of: BTreeSet<_> = o.facet.iter().map(facet_content).collect();
+    let nf: BTreeSet<_> = n.facet.iter().map(facet_content).collect();
     if of != nf {
         out.bitmaps = true;
     }
@@ -293,19 +351,7 @@ fn layout_changes(old: &DomainPack, new: &DomainPack) -> AffectedSidecars {
         .map(|f| f.name.as_str())
         .collect();
     for name in names {
-        let changed = match (
-            old.lexical_field_by_name(name),
-            new.lexical_field_by_name(name),
-        ) {
-            (Some(of), Some(nf)) => {
-                of != nf
-                    || nf
-                        .analyzers()
-                        .any(|a| analyzer_signature(old, a) != analyzer_signature(new, a))
-            }
-            _ => true,
-        };
-        if changed {
+        if lexical_content(old, name) != lexical_content(new, name) {
             out.lexical_fields.insert(name.to_owned());
         }
     }

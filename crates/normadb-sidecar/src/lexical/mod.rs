@@ -49,7 +49,4 @@ mod tests;
 
 pub use build::build_lexical;
 pub use lazy::{LazyLexicalSidecar, WalkedPostings};
-pub use types::{
-    bm25_idf, Bm25Params, Bm25Stats, Bm25TermScorer, LexicalFormat, TermInfo, BLOCK_HEADER_LEN,
-    MAX_TERM_BYTES, POSTING_BLOCK, TERM_BLOCK,
-};
+pub use types::{Bm25Params, Bm25Stats, Bm25TermScorer, LexicalFormat, TermInfo};

@@ -17,47 +17,34 @@ fn div_by_zero(op: &str) -> NormaError {
     NormaError::arithmetic(format!("division by zero in {op}"))
 }
 
-macro_rules! checked_ops {
-    ($($t:ty: $add:ident, $sub:ident, $mul:ident;)*) => {$(
-        #[doc = concat!("`a + b` in `", stringify!($t), "`, failing on overflow.")]
-        ///
-        /// # Errors
-        ///
-        /// [`NormaError::arithmetic`] if the result does not fit.
-        #[inline]
-        pub fn $add(a: $t, b: $t) -> Result<$t> {
-            a.checked_add(b).ok_or_else(|| overflow(stringify!($add)))
-        }
-
-        #[doc = concat!("`a - b` in `", stringify!($t), "`, failing on overflow.")]
-        ///
-        /// # Errors
-        ///
-        /// [`NormaError::arithmetic`] if the result does not fit.
-        #[inline]
-        pub fn $sub(a: $t, b: $t) -> Result<$t> {
-            a.checked_sub(b).ok_or_else(|| overflow(stringify!($sub)))
-        }
-
-        #[doc = concat!("`a × b` in `", stringify!($t), "`, failing on overflow.")]
-        ///
-        /// # Errors
-        ///
-        /// [`NormaError::arithmetic`] if the result does not fit.
-        #[inline]
-        pub fn $mul(a: $t, b: $t) -> Result<$t> {
-            a.checked_mul(b).ok_or_else(|| overflow(stringify!($mul)))
-        }
-    )*};
+/// `a × b` in `i64`, failing on overflow.
+///
+/// # Errors
+///
+/// [`NormaError::arithmetic`] if the result does not fit.
+#[inline]
+pub(crate) fn checked_mul_i64(a: i64, b: i64) -> Result<i64> {
+    a.checked_mul(b).ok_or_else(|| overflow("checked_mul_i64"))
 }
 
-checked_ops! {
-    i32: checked_add_i32, checked_sub_i32, checked_mul_i32;
-    i64: checked_add_i64, checked_sub_i64, checked_mul_i64;
-    i128: checked_add_i128, checked_sub_i128, checked_mul_i128;
-    u32: checked_add_u32, checked_sub_u32, checked_mul_u32;
-    u64: checked_add_u64, checked_sub_u64, checked_mul_u64;
-    u128: checked_add_u128, checked_sub_u128, checked_mul_u128;
+/// `a + b` in `u128`, failing on overflow.
+///
+/// # Errors
+///
+/// [`NormaError::arithmetic`] if the result does not fit.
+#[inline]
+pub(crate) fn checked_add_u128(a: u128, b: u128) -> Result<u128> {
+    a.checked_add(b).ok_or_else(|| overflow("checked_add_u128"))
+}
+
+/// `a × b` in `u128`, failing on overflow.
+///
+/// # Errors
+///
+/// [`NormaError::arithmetic`] if the result does not fit.
+#[inline]
+pub(crate) fn checked_mul_u128(a: u128, b: u128) -> Result<u128> {
+    a.checked_mul(b).ok_or_else(|| overflow("checked_mul_u128"))
 }
 
 /// `a << s` in `u128`, failing if any set bit would be shifted out.
@@ -66,7 +53,7 @@ checked_ops! {
 ///
 /// [`NormaError::arithmetic`] if `s ≥ 128` or a set bit would be lost.
 #[inline]
-pub fn checked_shl_u128(a: u128, s: u32) -> Result<u128> {
+pub(crate) fn checked_shl_u128(a: u128, s: u32) -> Result<u128> {
     if s >= 128 || (s > 0 && a >> (128 - s) != 0) {
         return Err(overflow("checked_shl_u128"));
     }
@@ -80,7 +67,7 @@ pub fn checked_shl_u128(a: u128, s: u32) -> Result<u128> {
 ///
 /// [`NormaError::arithmetic`] if `b = 0`.
 #[inline]
-pub fn div_u128(a: u128, b: u128) -> Result<u128> {
+pub(crate) fn div_u128(a: u128, b: u128) -> Result<u128> {
     a.checked_div(b).ok_or_else(|| div_by_zero("div_u128"))
 }
 
@@ -90,55 +77,55 @@ pub fn div_u128(a: u128, b: u128) -> Result<u128> {
 ///
 /// [`NormaError::arithmetic`] if `v > u64::MAX`.
 #[inline]
-pub fn u128_to_u64(v: u128) -> Result<u64> {
+pub(crate) fn u128_to_u64(v: u128) -> Result<u64> {
     u64::try_from(v).map_err(|_| overflow("u128 -> u64"))
 }
 
-/// Narrows an `i128` to `i64`, failing if it does not fit.
+/// `a div b`: integer division rounded toward negative infinity.
 ///
 /// # Errors
 ///
-/// [`NormaError::arithmetic`] if `v` is outside the `i64` range.
+/// [`NormaError::arithmetic`] on `b = 0` and on `i64::MIN div −1`.
 #[inline]
-pub fn i128_to_i64(v: i128) -> Result<i64> {
-    i64::try_from(v).map_err(|_| overflow("i128 -> i64"))
+pub fn div_floor_i64(a: i64, b: i64) -> Result<i64> {
+    if b == 0 {
+        return Err(div_by_zero("div_floor_i64"));
+    }
+    let q = a.checked_div(b).ok_or_else(|| overflow("div_floor_i64"))?;
+    let r = a % b;
+    Ok(if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    })
 }
 
-macro_rules! div_floor {
-    ($(#[$m:meta])* $name:ident, $t:ty) => {
-        $(#[$m])*
-        ///
-        /// # Errors
-        ///
-        /// [`NormaError::arithmetic`] on division by zero or overflow.
-        #[inline]
-        pub fn $name(a: $t, b: $t) -> Result<$t> {
-            if b == 0 {
-                return Err(div_by_zero(stringify!($name)));
-            }
-            let q = a.checked_div(b).ok_or_else(|| overflow(stringify!($name)))?;
-            let r = a.checked_rem(b).ok_or_else(|| overflow(stringify!($name)))?;
-            if r != 0 && ((r < 0) != (b < 0)) {
-                q.checked_sub(1).ok_or_else(|| overflow(stringify!($name)))
-            } else {
-                Ok(q)
-            }
-        }
+/// `div_round(a, b)` for `b > 0`: rounds to nearest with halves away from
+/// zero, exactly `sign(a) × ((2 × |a| + b) div (2 × b))`.
+///
+/// # Errors
+///
+/// [`NormaError::arithmetic`] if `b ≤ 0`.
+#[inline]
+pub fn div_round_i64(a: i64, b: i64) -> Result<i64> {
+    if b <= 0 {
+        return Err(non_positive_divisor("div_round_i64 requires b > 0"));
+    }
+    let (mag, ub) = (a.unsigned_abs(), b.unsigned_abs());
+    let (q, r) = (mag / ub, mag % ub);
+    let twice_remainder_reaches_divisor = r >= ub - r;
+    let q = if twice_remainder_reaches_divisor {
+        q + 1
+    } else {
+        q
     };
+    let signed = if a < 0 {
+        0i64.checked_sub_unsigned(q)
+    } else {
+        0i64.checked_add_unsigned(q)
+    };
+    signed.ok_or_else(|| overflow("div_round_i64"))
 }
-
-div_floor!(
-    /// `a div b`: integer division rounded toward negative infinity. Fails on
-    /// `b = 0` and on `i64::MIN div −1`.
-    div_floor_i64,
-    i64
-);
-div_floor!(
-    /// `a div b`: integer division rounded toward negative infinity. Fails on
-    /// `b = 0` and on `i128::MIN div −1`.
-    div_floor_i128,
-    i128
-);
 
 #[cold]
 #[inline(never)]
@@ -146,65 +133,10 @@ fn non_positive_divisor(msg: &'static str) -> NormaError {
     NormaError::arithmetic(msg)
 }
 
-macro_rules! div_round {
-    ($(#[$m:meta])* $name:ident, $t:ty) => {
-        $(#[$m])*
-        ///
-        /// # Errors
-        ///
-        /// [`NormaError::arithmetic`] if `b ≤ 0` or the quotient overflows.
-        #[inline]
-        pub fn $name(a: $t, b: $t) -> Result<$t> {
-            if b <= 0 {
-                return Err(non_positive_divisor(concat!(
-                    stringify!($name),
-                    " requires b > 0"
-                )));
-            }
-            let mag = a.unsigned_abs();
-            let ub = b.unsigned_abs();
-            let (q, r) = (mag / ub, mag % ub);
-            let twice_remainder_reaches_divisor = r >= ub - r;
-            let q = if twice_remainder_reaches_divisor { q + 1 } else { q };
-            if a < 0 {
-                <$t>::try_from(q).map(|v| -v).or_else(|_| {
-                    if q == <$t>::MIN.unsigned_abs() {
-                        Ok(<$t>::MIN)
-                    } else {
-                        Err(overflow(stringify!($name)))
-                    }
-                })
-            } else {
-                <$t>::try_from(q).map_err(|_| overflow(stringify!($name)))
-            }
-        }
-    };
-}
-
-div_round!(
-    /// `div_round(a, b)` for `b > 0`: rounds to nearest with halves away from
-    /// zero, exactly `sign(a) × ((2 × |a| + b) div (2 × b))`.
-    div_round_i64,
-    i64
-);
-div_round!(
-    /// `div_round(a, b)` for `b > 0`: rounds to nearest with halves away from
-    /// zero, exactly `sign(a) × ((2 × |a| + b) div (2 × b))`.
-    div_round_i128,
-    i128
-);
-
 /// The greatest integer whose square is at most `n`.
 #[inline]
 #[must_use]
 pub const fn isqrt_u64(n: u64) -> u64 {
-    n.isqrt()
-}
-
-/// The greatest integer whose square is at most `n`.
-#[inline]
-#[must_use]
-pub const fn isqrt_u32(n: u32) -> u32 {
     n.isqrt()
 }
 
@@ -223,8 +155,6 @@ mod tests {
         assert_eq!(div_floor_i64(i64::MIN, 1).unwrap(), i64::MIN);
         assert!(div_floor_i64(1, 0).is_err());
         assert!(div_floor_i64(i64::MIN, -1).is_err());
-        assert!(div_floor_i128(i128::MIN, -1).is_err());
-        assert_eq!(div_floor_i128(-1, i128::MAX).unwrap(), -1);
     }
 
     #[test]
@@ -238,24 +168,21 @@ mod tests {
         assert_eq!(div_round_i64(i64::MIN, 1).unwrap(), i64::MIN);
         assert_eq!(div_round_i64(i64::MAX, 1).unwrap(), i64::MAX);
         assert_eq!(div_round_i64(i64::MIN, 2).unwrap(), i64::MIN / 2);
-        assert_eq!(div_round_i128(i128::MIN, 1).unwrap(), i128::MIN);
-        assert_eq!(div_round_i128(i128::MAX, i128::MAX).unwrap(), 1);
         assert!(div_round_i64(1, 0).is_err());
         assert!(div_round_i64(1, -1).is_err());
     }
 
     #[test]
     fn checked() {
-        assert!(checked_add_i64(i64::MAX, 1).is_err());
-        assert!(checked_mul_u64(u64::MAX, 2).is_err());
-        assert!(checked_sub_u32(0, 1).is_err());
-        assert_eq!(checked_add_u64(1, 2).unwrap(), 3);
+        assert!(checked_mul_i64(i64::MAX, 2).is_err());
+        assert!(checked_mul_u128(u128::MAX, 2).is_err());
+        assert!(checked_add_u128(u128::MAX, 1).is_err());
+        assert_eq!(checked_add_u128(1, 2).unwrap(), 3);
         assert_eq!(checked_shl_u128(1, 127).unwrap(), 1 << 127);
         assert!(checked_shl_u128(2, 127).is_err());
         assert!(checked_shl_u128(1, 128).is_err());
         assert_eq!(checked_shl_u128(0, 0).unwrap(), 0);
         assert!(u128_to_u64(1 << 64).is_err());
-        assert!(i128_to_i64(i128::from(i64::MIN) - 1).is_err());
         assert!(div_u128(1, 0).is_err());
     }
 
@@ -271,7 +198,6 @@ mod tests {
         assert_eq!(isqrt_u64(15), 3);
         assert_eq!(isqrt_u64(16), 4);
         assert_eq!(isqrt_u64(u64::MAX), u64::from(u32::MAX));
-        assert_eq!(isqrt_u32(u32::MAX), 65535);
     }
 
     proptest! {

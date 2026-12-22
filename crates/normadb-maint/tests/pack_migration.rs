@@ -151,3 +151,58 @@ async fn online_and_forbidden_changes() {
     assert_eq!(e.code(), ErrorCode::PackChangeForbidden, "{e:?}");
     assert_eq!(db.head().await.tx, head.tx);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boost_change_keeps_every_sidecar_and_rescores_only_the_new_head() {
+    let db = db(LEGAL).await;
+    db.ok(&B::new()
+        .node("/s/title", "statute_section", json!({}))
+        .vp(
+            "t",
+            "/s/title",
+            "Rules on wages.",
+            json!({"title": "Overtime"}),
+        )
+        .node("/s/body", "statute_section", json!({}))
+        .vp("b", "/s/body", "Overtime", json!({"title": "Wages"})))
+        .await;
+    let old = db.head().await;
+    let request =
+        |tx: Option<u64>| json!({"tx": tx, "query": {"text": "overtime"}, "lifecycle": any_life()});
+    assert_eq!(
+        uris(&db.query(request(None)).await),
+        ["/s/body", "/s/title"]
+    );
+
+    let boosted = DomainPack::parse(
+        &LEGAL
+            .replace(r#"version = "1.0.0""#, r#"version = "1.0.1""#)
+            .replace("boost = 150", "boost = 1000"),
+    )
+    .unwrap();
+    let sidecars = db.store.client().list_prefix("segments").await.unwrap();
+    apply_pack_change(&db.c, &boosted).await.unwrap();
+
+    let head = db.head().await;
+    assert_eq!(head.pack.sha256, boosted.hash());
+    assert_eq!(head.layout_epoch, old.layout_epoch);
+    assert_eq!(head.segments, old.segments);
+    assert_eq!(
+        db.store.client().list_prefix("segments").await.unwrap(),
+        sidecars,
+        "no sidecar is written"
+    );
+    let fresh = fresh_engine(&db);
+    for engine in [&db.engine, &fresh] {
+        for (tx, ranked) in [
+            (None, ["/s/title", "/s/body"]),
+            (Some(old.tx.get()), ["/s/body", "/s/title"]),
+        ] {
+            let q = serde_json::from_value(request(tx)).unwrap();
+            let r = engine.query(&reader(&[]), &q).await.unwrap();
+            assert_eq!(uris(&r), ranked, "at {tx:?}");
+        }
+    }
+    let report = verify(&db.store, &VerifyCheck::ALL).await.unwrap();
+    assert!(report.passed, "{report:#?}");
+}

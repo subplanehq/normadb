@@ -230,17 +230,17 @@ mod tests {
         assigned
             .nodes
             .insert("/s/1".to_owned(), NodeId::new(4).unwrap());
-        let e = NormaError::invariant("K5", "bad")
-            .push_detail(
+        let e = NormaError::with_details(
+            ErrorCode::InvariantViolation,
+            "bad",
+            vec![
+                ErrorDetail::rule("K5", "bad"),
                 ErrorDetail::rule("K9", "x").with_target(json!({"type": "version", "id": 7})),
-            )
-            .push_detail(
                 ErrorDetail::rule("K13", "y").with_target(json!({"type": "version", "id": 2})),
-            )
-            .push_detail(ErrorDetail::rule("K1", "z").with_target(json!({"type": "node", "id": 4})))
-            .push_detail(
+                ErrorDetail::rule("K1", "z").with_target(json!({"type": "node", "id": 4})),
                 ErrorDetail::rule("K14", "w").with_target(json!({"type": "edge", "id": 3})),
-            );
+            ],
+        );
         let named = name_new_targets(e, &assigned);
         let targets: Vec<Option<&Value>> =
             named.details().iter().map(|d| d.target.as_ref()).collect();

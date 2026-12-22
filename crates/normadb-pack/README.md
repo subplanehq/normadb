@@ -13,21 +13,23 @@ document that gives a database its domain rules.
   rule matches every variant and all matching unscoped rules apply. Pack
   validation rejects overlapping variant-scoped rules at the same
   specificity.
-- `PackDefinition`, `validate_definition`: the serde model and its checks.
-- `pack_hash`, `canonical_json`: hashing over canonical JSON.
-- `classify_pack_change`: online, layout or forbidden pack changes.
-- `compare_graph_priority`: the pack's graph priority order.
+- `PackDefinition`: the serde model.
+- `pack_hash`: SHA-256 over the canonical JSON of the document.
+- `classify_pack_change`: online, layout or forbidden pack changes. A change
+  is layout only when it alters sidecar content, so a `boost` or `[bm25]`
+  change is online.
+- `DomainPack::compare_graph_priority`: the pack's graph priority order.
 - `analyzers` (`pub mod analyzers`): the frozen built-in analyzer registry:
   tokenizers, filters and atomic patterns used to build lexical indexes and to
   analyze query text.
   - `AnalyzerConfig`, compiled into a `CompiledAnalyzer`: a tokenizer, then
     filters, with atomic matches emitted as a compound token plus filtered
     component tokens.
-  - `TOKENIZERS`, `FILTERS`, `is_known_tokenizer`, `is_known_filter`: the
-    registry (`unicode_v1`, `whitespace_v1`, `cjk_bigram_v1`, `lowercase_v1`,
-    `nfkc_v1`, `strip_marks_v1`, `ascii_fold_v1`, `ar_normalize_v1`,
-    `ar_light10_v1` and Snowball stemmers).
-  - `compile_pattern`, `AtomicPatternSpec`: atomic patterns from the pack.
+  - `TOKENIZERS`, `FILTERS`: the registry (`unicode_v1`, `whitespace_v1`,
+    `cjk_bigram_v1`, `lowercase_v1`, `nfkc_v1`, `strip_marks_v1`,
+    `ascii_fold_v1`, `ar_normalize_v1`, `ar_light10_v1` and Snowball
+    stemmers).
+  - `AtomicPatternSpec`: atomic patterns from the pack.
 
 Registry entries are frozen. A behaviour change ships under a new name; never
 change what an existing name produces. `tools/gen_tables.py` regenerates the

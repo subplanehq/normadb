@@ -53,8 +53,7 @@ pub use bitmaps::{BitmapDirectory, BitmapDirectoryBuilder};
 pub use reader::{NrmxLayout, NrmxReader};
 pub use types::{
     is_stale_sidecar, stale_error, ContainerParams, KindVersion, NrmxHeader, SectionEntry,
-    SidecarKind, StaleSidecar, ALIGN, CONTAINER_VERSION, HEADER_LEN, KIND_VERSION,
-    LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION, MAGIC, MAX_NAME_LEN, SECTION_ENTRY_LEN,
-    STALE_SIDECAR_RULE,
+    SidecarKind, StaleSidecar, LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION,
 };
-pub use writer::{NrmxWriter, SectionSpool, StreamingNrmxWriter};
+pub use writer::NrmxWriter;
+pub(crate) use writer::{SectionSpool, StreamingNrmxWriter};

@@ -9,7 +9,7 @@ use normadb_types::{Assertion, Day, Result, ShadowRecord};
 use crate::le::{corrupt, invalid, rd_i32, rd_u64, u64_to_usize};
 
 /// Size of one encoded shadow record.
-pub const SHADOW_RECORD_LEN: usize = 12;
+pub(crate) const SHADOW_RECORD_LEN: usize = 12;
 
 /// Appends the encoding of `r`.
 #[inline]

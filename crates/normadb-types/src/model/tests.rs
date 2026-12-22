@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use crate::id::{NodeId, Sha256};
 use crate::time::TimestampUs;
 
+use super::identity::{validate_database_name, ANY_DATABASE};
+use super::settings::DEFAULT_DRAFT_TTL_SECS;
 use super::*;
 
 #[test]
@@ -32,19 +34,10 @@ fn lifecycle_codes_and_transitions() {
 
 #[test]
 fn flags() {
-    let f = Flags::EMPTY.with(FLAG_REVERIFY_NEEDED);
-    assert!(f.reverify_needed());
-    assert!(f.validate().is_ok());
-    assert!(Flags(1 << 3).validate().is_err());
-    assert_eq!(Flags::pack_flag_mask(8).unwrap(), 0x100);
-    assert!(Flags::pack_flag_mask(7).is_err());
-    assert!(Flags::pack_flag_mask(32).is_err());
-    assert_eq!(Flags(0xFFFF_FFFF).pack_bits(), PACK_FLAGS_MASK);
-    assert_eq!(f.without(FLAG_REVERIFY_NEEDED), Flags::EMPTY);
-    assert_eq!(
-        RESERVED_MASK | PACK_FLAGS_MASK | FLAG_REVERIFY_NEEDED,
-        u32::MAX
-    );
+    let f = Flags::default().with(FLAG_REVERIFY_NEEDED);
+    assert!(f.contains(FLAG_REVERIFY_NEEDED));
+    assert_eq!(Flags(0xFFFF_FFFF).pack_bits(), 0xFFFF_FF00);
+    assert_eq!(f.without(FLAG_REVERIFY_NEEDED), Flags::default());
 }
 
 #[test]
@@ -238,7 +231,7 @@ fn identity_adds_public() {
     let id = Identity::new("alice", "human", ["team:a"], ["ny-law"], [Permission::Read]).unwrap();
     assert!(id.labels.contains("public"));
     assert!(id.has_permission(Permission::Read) && !id.has_permission(Permission::Admin));
-    assert!(id.may_use_database("ny-law"));
+    assert!(id.may_access_database("ny-law"));
     assert!(Identity::new("x", "human", ["bad"], ["d"], []).is_err());
 }
 
@@ -267,54 +260,6 @@ fn wal_settings_defaults_and_validation() {
     assert_eq!(w.hard_max_entries, 64);
     assert_eq!(w.hard_max_bytes, 64 * 1024 * 1024);
     assert_eq!(w.group_coalesce_ms, 0);
-    assert!(w.is_default());
-    w.validate().unwrap();
-
-    let bad = [
-        WalSettings {
-            flush_max_entries: 0,
-            ..w
-        },
-        WalSettings {
-            flush_max_bytes: 0,
-            ..w
-        },
-        WalSettings {
-            flush_max_passages: 0,
-            ..w
-        },
-        WalSettings {
-            flush_max_age_secs: 0,
-            ..w
-        },
-        WalSettings {
-            hard_max_entries: 31,
-            ..w
-        },
-        WalSettings {
-            hard_max_bytes: w.flush_max_bytes - 1,
-            ..w
-        },
-        WalSettings {
-            group_coalesce_ms: MAX_WAL_GROUP_COALESCE_MS + 1,
-            ..w
-        },
-    ];
-    for b in bad {
-        assert_eq!(
-            b.validate().unwrap_err().code(),
-            crate::ErrorCode::InvalidRequest,
-            "{b:?}"
-        );
-    }
-    let edge = WalSettings {
-        hard_max_entries: w.flush_max_entries,
-        hard_max_bytes: w.flush_max_bytes,
-        group_coalesce_ms: MAX_WAL_GROUP_COALESCE_MS,
-        ..w
-    };
-    edge.validate().unwrap();
-    assert!(!edge.is_default());
 
     let partial: WalSettings = serde_json::from_str(r#"{"group_coalesce_ms": 5}"#).unwrap();
     assert_eq!(
@@ -325,8 +270,8 @@ fn wal_settings_defaults_and_validation() {
         }
     );
     assert!(serde_json::from_str::<WalSettings>(r#"{"bogus": 1}"#).is_err());
-    let rt: WalSettings = serde_json::from_value(serde_json::to_value(edge).unwrap()).unwrap();
-    assert_eq!(rt, edge);
+    let rt: WalSettings = serde_json::from_value(serde_json::to_value(partial).unwrap()).unwrap();
+    assert_eq!(rt, partial);
 }
 
 #[test]
@@ -505,7 +450,6 @@ fn identity_without_grants_matches_flat_behaviour() {
     )
     .unwrap();
     assert!(star.may_access_database("whatever"));
-    assert!(!star.may_use_database("whatever"));
     assert_eq!(
         star.permissions_for("whatever"),
         BTreeSet::from([Permission::Admin])

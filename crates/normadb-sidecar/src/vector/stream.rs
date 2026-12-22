@@ -19,7 +19,7 @@ const RECORD_HEAD: usize = 8;
 ///
 /// Flat sidecars take one pass over `source`. IVF sidecars take two: the
 /// first validates the codes and keeps only the positional training sample
-/// of spec 04 §8.2 (at most [`IVF_SAMPLE_MAX`](crate::vector::IVF_SAMPLE_MAX) vectors) to train the
+/// of spec 04 §8.2 (at most 262,144 vectors) to train the
 /// centroids exactly as [`train_ivf`](crate::vector::train_ivf) does; the second assigns every vector
 /// to its best centroid and spills it to temporary files bucketed by list,
 /// from which the `pord`, `codes` and `slot` sections are written in list
@@ -27,7 +27,9 @@ const RECORD_HEAD: usize = 8;
 ///
 /// # Errors
 ///
-/// As [`build_vector_streaming_with_ivf_threshold`].
+/// `invalid_request` as [`build_vector`](crate::vector::build_vector), and when `source` yields codes out
+/// of `PassageOrd` order or another number of codes than it reports;
+/// `unavailable` when a temporary file fails.
 pub fn build_vector_streaming<S: VectorCodeSource + ?Sized>(
     params: ContainerParams,
     space: VectorSpaceParams,
@@ -50,10 +52,8 @@ pub fn build_vector_streaming<S: VectorCodeSource + ?Sized>(
 ///
 /// # Errors
 ///
-/// `invalid_request` as [`build_vector_with_ivf_threshold`](crate::vector::build_vector_with_ivf_threshold), and when
-/// `source` yields codes out of `PassageOrd` order or another number of
-/// codes than it reports; `unavailable` when a temporary file fails.
-pub fn build_vector_streaming_with_ivf_threshold<S: VectorCodeSource + ?Sized>(
+/// As [`build_vector_streaming`].
+pub(crate) fn build_vector_streaming_with_ivf_threshold<S: VectorCodeSource + ?Sized>(
     params: ContainerParams,
     space: VectorSpaceParams,
     passage_count: u32,
