@@ -190,8 +190,9 @@ pub struct Redirect {
 /// per-edge sections `eid` and `eck` may stay in the file
 /// ([`crate::paged`]). Reading an `edge_id` by ordinal then takes the pages
 /// of [`Self::edge_id_ranges`], fetched and checked by
-/// [`Self::check_edge_id_pages`]. Finding an edge by `edge_id` is a [`Search`] of the sorted section,
-/// which is done at once when the section is resident.
+/// [`Self::check_edge_id_pages`]. Finding an edge by `edge_id` is a
+/// [`Search`] of the sorted section, which is done at once when the section
+/// is resident.
 #[derive(Clone, Debug)]
 pub struct RowsSidecar {
     v: usize,
