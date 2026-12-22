@@ -6,7 +6,7 @@ use super::{build_rows, RedirectRow, RowsInput, RowsSidecar, RowsVersion};
 use crate::container::{ContainerParams, NrmxLayout};
 use crate::lazy::testing::{drive, fetch, paged_lazy_sections};
 use crate::lazy::FetchedRanges;
-use crate::paged::{PageSet, U64_PAGE_ENTRIES};
+use crate::paged::PAGE_ENTRIES;
 
 fn vid(x: u64) -> VersionId {
     VersionId::new(x).unwrap()
@@ -93,10 +93,15 @@ fn round_trip() {
     );
     assert_eq!(r.find_node_versions(nid(3)), vec![VersionOrd::new(1)]);
     assert!(r.find_node_versions(nid(1000)).is_empty());
-    let none = PageSet::new();
-    assert_eq!(r.edge_id(EdgeOrd::new(0), &none).unwrap(), Some(eid(100)));
-    assert_eq!(r.edge_id(EdgeOrd::new(2), &none).unwrap(), Some(eid(900)));
     let nothing = FetchedRanges::new();
+    assert_eq!(
+        r.edge_id(EdgeOrd::new(0), &nothing).unwrap(),
+        Some(eid(100))
+    );
+    assert_eq!(
+        r.edge_id(EdgeOrd::new(2), &nothing).unwrap(),
+        Some(eid(900))
+    );
     let ords = r
         .find_edge_ords(&[eid(500), eid(400)], &nothing, 1)
         .unwrap();
@@ -144,10 +149,10 @@ fn empty_segment() {
 }
 
 fn many_edges() -> (Vec<u8>, Vec<u64>, Vec<u64>) {
-    let indexed: Vec<u64> = (0..(2 * U64_PAGE_ENTRIES + 123) as u64)
+    let indexed: Vec<u64> = (0..(2 * PAGE_ENTRIES + 123) as u64)
         .map(|i| 10 + i * 3)
         .collect();
-    let canonical: Vec<u64> = (0..(3 * U64_PAGE_ENTRIES + 5) as u64)
+    let canonical: Vec<u64> = (0..(3 * PAGE_ENTRIES + 5) as u64)
         .map(|i| 7 + i * 5)
         .collect();
     let mut i = input();
@@ -164,10 +169,10 @@ fn paged(f: &[u8]) -> RowsSidecar {
     RowsSidecar::from_sections(&paged_lazy_sections(f)).unwrap()
 }
 
-fn eid_pages(r: &RowsSidecar, f: &[u8], ords: &[u32]) -> PageSet {
-    let plan = r.edge_id_pages(ords.iter().map(|&o| EdgeOrd::new(o)));
-    r.load_eid_pages(&plan, &fetch(f, r.eid_fetch_ranges(&plan).unwrap()))
-        .unwrap()
+fn eid_pages(r: &RowsSidecar, f: &[u8], ords: &[u32]) -> FetchedRanges {
+    let pages = fetch(f, r.edge_id_ranges(ords.iter().map(|&o| EdgeOrd::new(o))));
+    r.check_edge_id_pages(&pages).unwrap();
+    pages
 }
 
 fn probes(sorted: &[u64]) -> Vec<EdgeId> {
@@ -204,12 +209,14 @@ fn paged_rows_match_the_whole_file() {
     let e = indexed.len() as u32;
     let ords: Vec<u32> = (0..e + 3).collect();
     let pages = eid_pages(&r, &f, &ords);
-    assert_eq!(pages.len(), 3);
+    let ranges = r.edge_id_ranges(ords.iter().map(|&o| EdgeOrd::new(o)));
+    assert_eq!(ranges.len(), 3);
+    assert!(resident.edge_id_ranges([EdgeOrd::new(0)]).is_empty());
     for &o in &ords {
         let want = indexed.get(o as usize).copied().map(eid);
         let o = EdgeOrd::new(o);
         assert_eq!(r.edge_id(o, &pages).unwrap(), want);
-        assert_eq!(resident.edge_id(o, &PageSet::new()).unwrap(), want);
+        assert_eq!(resident.edge_id(o, &FetchedRanges::new()).unwrap(), want);
     }
     let section_bytes = 8 * (indexed.len() + canonical.len()) as u64;
     assert!(r.resident_bytes() + section_bytes <= resident.resident_bytes());
@@ -271,22 +278,23 @@ fn a_key_search_fetches_only_the_granules_it_reads() {
 }
 
 #[test]
-fn rows_pages_are_checked_as_they_load() {
+fn fetched_rows_pages_are_checked() {
     let (f, _, _) = many_edges();
     let r = paged(&f);
-    let plan = r.edge_id_pages([EdgeOrd::new(5)]);
-    let range = r.eid_fetch_ranges(&plan).unwrap()[0].clone();
+    let range = r.edge_id_ranges([EdgeOrd::new(5)])[0].clone();
     let mut b = f[range.start as usize..range.end as usize].to_vec();
     b[23] ^= 0x40;
     let bad = FetchedRanges::from_pieces(vec![(range, Bytes::from(b))]).unwrap();
     assert_eq!(
-        r.load_eid_pages(&plan, &bad).unwrap_err().code(),
+        r.check_edge_id_pages(&bad).unwrap_err().code(),
         ErrorCode::Corrupt
     );
-    let err = r.load_eid_pages(&plan, &FetchedRanges::new()).unwrap_err();
+    let err = r
+        .edge_id(EdgeOrd::new(5), &FetchedRanges::new())
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Corrupt);
     let pages = eid_pages(&r, &f, &[0]);
-    let missing = r.edge_id(EdgeOrd::new(U64_PAGE_ENTRIES as u32), &pages);
+    let missing = r.edge_id(EdgeOrd::new(PAGE_ENTRIES as u32), &pages);
     assert!(missing
         .unwrap_err()
         .to_string()
@@ -305,8 +313,11 @@ fn empty_paged_rows() {
     let f = build_rows(ContainerParams::default(), &RowsInput::default()).unwrap();
     let r = paged(&f);
     assert_eq!(r.edge_count(), 0);
-    assert!(r.edge_id_pages([EdgeOrd::new(0)]).is_empty());
-    assert_eq!(r.edge_id(EdgeOrd::new(0), &PageSet::new()).unwrap(), None);
+    assert!(r.edge_id_ranges([EdgeOrd::new(0)]).is_empty());
+    assert_eq!(
+        r.edge_id(EdgeOrd::new(0), &FetchedRanges::new()).unwrap(),
+        None
+    );
     let (rows, rounds) = drive(&f, |k| r.find_canonical_edge_rows(&[eid(1)], k, 64)).unwrap();
     assert_eq!((rows, rounds), (vec![None], 0));
 }

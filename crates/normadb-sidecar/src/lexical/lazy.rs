@@ -6,8 +6,8 @@ use roaring::RoaringBitmap;
 
 use crate::container::{SidecarKind, LEXICAL_POSITIONS_KIND_VERSION};
 use crate::lazy::{FetchedRanges, NrmxSections, Section};
-use crate::le::{to_u64, ux};
-use crate::paged::{PagePlan, PageSet, PagedSection, PagedU32, U32_PAGE_ENTRIES};
+use crate::le::to_u64;
+use crate::paged::PagedColumn;
 
 use super::cursor::PostingsCursor;
 use super::dict::{
@@ -17,7 +17,7 @@ use super::positions::{phrase_passages, PositionsIndex};
 use super::types::TermInfo;
 
 /// One walk of a term's posting list over an eligible set, as
-/// [`LazyLexicalSidecar::doc_len_pages`] made it.
+/// [`LazyLexicalSidecar::doc_len_ranges`] made it.
 #[derive(Clone, Debug)]
 pub struct WalkedPostings {
     /// `(passage, tf)` of every eligible posting before the walk stopped,
@@ -71,12 +71,11 @@ impl WalkedPostings {
 ///
 /// Scoring a term takes [`Self::posting_fetch_range`] and
 /// [`Self::for_each_eligible_posting`], plus, when `dlen` is paged,
-/// [`Self::doc_len_pages`], [`Self::dlen_fetch_ranges`] and
-/// [`Self::load_dlen_pages`] for [`Self::doc_len`].
+/// the pages of [`Self::doc_len_ranges`] for [`Self::doc_len`].
 #[derive(Clone, Debug)]
 pub struct LazyLexicalSidecar {
     pub(super) dict: LexicalDict,
-    pub(super) dlen: PagedU32,
+    pub(super) dlen: PagedColumn<4>,
     pub(super) post: Section,
     positions: Option<(PositionsIndex, Section)>,
 }
@@ -94,7 +93,7 @@ impl LazyLexicalSidecar {
     pub fn from_sections(s: &NrmxSections) -> Result<Self> {
         s.expect_kind(SidecarKind::Lexical)?;
         let post = s.section("post")?;
-        let dlen = PagedSection::new(s, "dlen", U32_PAGE_ENTRIES * 4)?;
+        let dlen = PagedColumn::new(s, "dlen")?;
         let dict = LexicalDict::validate(
             &s.resident("meta")?,
             dlen.section().len(),
@@ -114,10 +113,9 @@ impl LazyLexicalSidecar {
         } else {
             None
         };
-        let docs = ux(dict.docs);
         Ok(Self {
             dict,
-            dlen: PagedU32::new(dlen, docs),
+            dlen,
             post,
             positions,
         })
@@ -153,28 +151,26 @@ impl LazyLexicalSidecar {
         !self.dlen.is_resident()
     }
 
-    /// The `dlen` pages holding the document lengths of every posting of
-    /// `terms` whose passage is in `eligible`, walking the posting lists in
-    /// `fetched`, with what each walk found so scoring need not walk the
-    /// lists again; none when `dlen` is resident. A posting list that
-    /// cannot be walked stops the walks: its error is kept in its
+    /// The file ranges of the `dlen` pages holding the document lengths of
+    /// every posting of `terms` whose passage is in `eligible`, walking the
+    /// posting lists in `fetched`, with what each walk found so scoring need
+    /// not walk the lists again; none when `dlen` is resident. A posting
+    /// list that cannot be walked stops the walks: its error is kept in its
     /// [`WalkedPostings`], and later terms are not walked.
     #[must_use]
-    pub fn doc_len_pages(
+    pub fn doc_len_ranges(
         &self,
         terms: &[TermInfo],
         eligible: &RoaringBitmap,
         fetched: &FetchedRanges,
-    ) -> (PagePlan, Vec<WalkedPostings>) {
-        let mut plan = PagePlan::new();
+    ) -> (Vec<std::ops::Range<u64>>, Vec<WalkedPostings>) {
         let mut walks = Vec::new();
         if self.dlen.is_resident() || eligible.is_empty() {
-            return (plan, walks);
+            return (Vec::new(), walks);
         }
         for info in terms {
             let mut postings = Vec::new();
             let walked = self.for_each_eligible_posting(info, eligible, fetched, |p, tf| {
-                self.dlen.plan_index(&mut plan, p.index());
                 postings.push((p, tf));
                 Ok(())
             });
@@ -185,38 +181,19 @@ impl LazyLexicalSidecar {
                 break;
             }
         }
-        (plan, walks)
+        let scored = walks.iter().flat_map(|w| &w.postings);
+        (self.dlen.page_ranges(scored.map(|(p, _)| p.index())), walks)
     }
 
-    /// The file ranges of planned `dlen` pages; empty when `dlen` is
-    /// resident.
+    /// The token count of a passage in this field, from `dlen` or the pages
+    /// `fetched` for [`Self::doc_len_ranges`]; `None` past `P`.
     ///
     /// # Errors
     ///
-    /// `corrupt` when a planned page does not exist.
-    pub fn dlen_fetch_ranges(&self, plan: &PagePlan) -> Result<Vec<std::ops::Range<u64>>> {
-        self.dlen.fetch_ranges(plan)
-    }
-
-    /// The planned `dlen` pages, from `fetched`, each checked against its
-    /// CRC32C.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when a page was not fetched or fails its CRC32C.
-    pub fn load_dlen_pages(&self, plan: &PagePlan, fetched: &FetchedRanges) -> Result<PageSet> {
-        self.dlen.load(plan, fetched)
-    }
-
-    /// The token count of a passage in this field, from loaded `dlen`
-    /// pages (ignored when `dlen` is resident); `None` past `P`.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the page was not loaded.
+    /// `corrupt` when its page was not fetched.
     #[inline]
-    pub fn doc_len(&self, p: PassageOrd, pages: &PageSet) -> Result<Option<u32>> {
-        self.dlen.get(p.index(), pages)
+    pub fn doc_len(&self, p: PassageOrd, fetched: &FetchedRanges) -> Result<Option<u32>> {
+        Ok(self.dlen.get(p.index(), fetched)?.map(u32::from_le_bytes))
     }
 
     /// The dictionary entry of a term: a binary search over the block
@@ -229,8 +206,7 @@ impl LazyLexicalSidecar {
         self.dict.lookup_term(term)
     }
 
-    /// The bytes held in memory: the resident sections and the `dlen` page
-    /// fences.
+    /// The bytes held in memory: the resident sections.
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
         let d = &self.dict;
@@ -239,7 +215,7 @@ impl LazyLexicalSidecar {
             .map(|b| to_u64(b.len()))
             .sum::<u64>()
             + 32
-            + self.dlen.resident_bytes()
+            + self.dlen.section().resident_len()
             + self.post.resident_len()
             + self.positions.as_ref().map_or(0, |(index, pos)| {
                 to_u64(index.resident_bytes()).saturating_add(pos.resident_len())

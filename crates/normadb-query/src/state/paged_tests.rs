@@ -208,16 +208,15 @@ async fn rows_pages_across_block_boundaries_read_like_the_whole_file() {
     let limit = FetchLimit::default();
 
     let ords: Vec<EdgeOrd> = (0..100_000u32).step_by(4093).map(EdgeOrd::new).collect();
-    let plan = r.edge_id_pages(ords.iter().copied());
-    let ranges = r.eid_fetch_ranges(&plan).unwrap();
+    let ranges = r.edge_id_ranges(ords.iter().copied());
     assert!(
         ranges
             .iter()
             .any(|x| blocks_of(x).end - blocks_of(x).start > 1),
         "some page crosses a block boundary"
     );
-    let fetched = fetch_ranges(&store, &f, ranges, &limit).await.unwrap();
-    let pages = r.load_eid_pages(&plan, &fetched).unwrap();
+    let pages = fetch_ranges(&store, &f, ranges, &limit).await.unwrap();
+    r.check_edge_id_pages(&pages).unwrap();
     for &o in &ords {
         assert_eq!(r.edge_id(o, &pages).unwrap(), Some(indexed[o.index()]));
     }

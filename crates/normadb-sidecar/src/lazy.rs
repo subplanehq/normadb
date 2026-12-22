@@ -34,8 +34,8 @@ pub const fn remote_sections(kind: SidecarKind) -> &'static [&'static str] {
     }
 }
 
-/// The sections a lazy reader of `kind` may page through a sparse fence
-/// index instead of holding them ([`crate::paged`]): rows `eid` and `eck`,
+/// The sections a lazy reader of `kind` may leave in the file and read by
+/// pages or by key search ([`crate::paged`]): rows `eid` and `eck`,
 /// URI `ustr` and `ufilt`, lexical `dlen`.
 #[must_use]
 pub const fn paged_sections(kind: SidecarKind) -> &'static [&'static str] {
@@ -202,15 +202,6 @@ impl Section {
         }
     }
 
-    /// The file offset of a remote section; `None` when resident.
-    #[inline]
-    pub(crate) fn offset(&self) -> Option<u64> {
-        match self {
-            Self::Resident(_) => None,
-            Self::Remote { offset, .. } => Some(*offset),
-        }
-    }
-
     /// The bytes held in memory.
     #[inline]
     pub(crate) fn resident_len(&self) -> u64 {
@@ -274,7 +265,7 @@ impl Section {
 /// plan and the decoder disagree, which only a logic error can cause.
 #[cold]
 #[inline(never)]
-fn not_fetched(fr: &Range<u64>) -> normadb_types::NormaError {
+pub(crate) fn not_fetched(fr: &Range<u64>) -> normadb_types::NormaError {
     corrupt(format!(
         "internal planning error: file range {fr:?} was not fetched \
          (the fetch plan and the decoder disagree)"
@@ -355,17 +346,6 @@ impl FetchedRanges {
         let a = usize::try_from(r.start - start).ok()?;
         let b = usize::try_from(r.end - start).ok()?;
         bytes.get(a..b)
-    }
-
-    pub(crate) fn get_bytes(&self, r: Range<u64>) -> Option<Bytes> {
-        if r.start > r.end {
-            return None;
-        }
-        let i = self.pieces.partition_point(|(s, _)| *s <= r.start);
-        let (start, bytes) = self.pieces.get(i.checked_sub(1)?)?;
-        let a = usize::try_from(r.start - start).ok()?;
-        let b = usize::try_from(r.end - start).ok()?;
-        (b <= bytes.len()).then(|| bytes.slice(a..b))
     }
 
     /// Adds the pieces of `other`, joining pieces that overlap or touch

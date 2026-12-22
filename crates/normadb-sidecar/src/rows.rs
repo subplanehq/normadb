@@ -27,7 +27,7 @@ use crate::le::{
     check_sorted, corrupt, element_count, expect_len, invalid, partition_point, rd_u32, rd_u64,
     to_u32, to_u64, u32_at, u32s, u32s_from, u64_at, u64s, u64s_from, ux,
 };
-use crate::paged::{PagePlan, PageSet, PagedU64, Search};
+use crate::paged::{PagedColumn, Search};
 
 /// One version of the segment, in `VersionOrd` order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -188,9 +188,9 @@ pub struct Redirect {
 
 /// The rows sidecar of a segment. Every per-version section is resident; the
 /// per-edge sections `eid` and `eck` may stay in the file
-/// ([`crate::paged`]). Reading an `edge_id` by ordinal takes three steps:
-/// plan the pages, fetch their ranges, load them into a [`PageSet`].
-/// Finding an edge by `edge_id` is a [`Search`] of the sorted section,
+/// ([`crate::paged`]). Reading an `edge_id` by ordinal then takes the pages
+/// of [`Self::edge_id_ranges`], fetched and checked by
+/// [`Self::check_edge_id_pages`]. Finding an edge by `edge_id` is a [`Search`] of the sorted section,
 /// which is done at once when the section is resident.
 #[derive(Clone, Debug)]
 pub struct RowsSidecar {
@@ -205,15 +205,15 @@ pub struct RowsSidecar {
     nvo: Bytes,
     nfilt: BloomFilter,
     redir: Bytes,
-    eid: PagedU64,
-    eck: PagedU64,
+    eid: PagedColumn<8>,
+    eck: PagedColumn<8>,
 }
 
 impl RowsSidecar {
     /// A reader over a partially resident container: every section but
     /// `eid` and `eck` must be resident and is validated here; `eid` and
-    /// `eck` are validated whole when resident, and page by page as they
-    /// are loaded otherwise.
+    /// `eck` are validated whole when resident; otherwise the fetched pages
+    /// of `eid` are checked by [`Self::check_edge_id_pages`].
     ///
     /// # Errors
     ///
@@ -269,8 +269,8 @@ impl RowsSidecar {
             nvo,
             nfilt,
             redir,
-            eid: PagedU64::new(s, "eid")?,
-            eck: PagedU64::new(s, "eck")?,
+            eid: PagedColumn::ascending(s, "eid")?,
+            eck: PagedColumn::ascending(s, "eck")?,
         })
     }
 
@@ -308,8 +308,8 @@ impl RowsSidecar {
         .map(|b| to_u64(b.len()))
         .sum::<u64>()
         .saturating_add(to_u64(self.nfilt.as_bytes().len()))
-        .saturating_add(self.eid.resident_bytes())
-        .saturating_add(self.eck.resident_bytes())
+        .saturating_add(self.eid.section().resident_len())
+        .saturating_add(self.eck.section().resident_len())
     }
 
     /// `V`: the number of versions.
@@ -435,43 +435,35 @@ impl RowsSidecar {
             .flatten()
     }
 
-    /// The `eid` pages holding the `edge_id`s of `ords`; ordinals past `E`
-    /// need none.
+    /// The file ranges of the `eid` pages holding the `edge_id`s of `ords`:
+    /// none for ordinals past `E`, or when `eid` is resident.
     #[must_use]
-    pub fn edge_id_pages(&self, ords: impl IntoIterator<Item = EdgeOrd>) -> PagePlan {
-        let mut plan = PagePlan::new();
-        for o in ords {
-            self.eid.plan_index(&mut plan, o.index());
-        }
-        plan
+    pub fn edge_id_ranges(&self, ords: impl IntoIterator<Item = EdgeOrd>) -> Vec<Range<u64>> {
+        self.eid.page_ranges(ords.into_iter().map(|o| o.index()))
     }
 
-    /// The file ranges of planned `eid` pages; empty when `eid` is resident.
+    /// Checks that the pages fetched for [`Self::edge_id_ranges`] are
+    /// strictly ascending, as [`Self::from_sections`] checks a resident
+    /// `eid`.
     ///
     /// # Errors
     ///
-    /// `corrupt` when a planned page does not exist.
-    pub fn eid_fetch_ranges(&self, plan: &PagePlan) -> Result<Vec<Range<u64>>> {
-        self.eid.fetch_ranges(plan)
+    /// `corrupt` when they are not.
+    pub fn check_edge_id_pages(&self, fetched: &FetchedRanges) -> Result<()> {
+        fetched
+            .pieces()
+            .try_for_each(|(_, b)| check_sorted(b.len() / 8, true, |i| u64_at(b, i), "eid"))
     }
 
-    /// The planned `eid` pages, from `fetched`, each checked to be strictly
-    /// ascending.
+    /// The `edge_id` of an indexed edge, from `eid` or the pages `fetched`
+    /// for [`Self::edge_id_ranges`]; `None` past `E`.
     ///
     /// # Errors
     ///
-    /// `corrupt` when a page was not fetched or is not ascending.
-    pub fn load_eid_pages(&self, plan: &PagePlan, fetched: &FetchedRanges) -> Result<PageSet> {
-        self.eid.load(plan, fetched)
-    }
-
-    /// The `edge_id` of an indexed edge, from loaded `eid` pages.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the page was not loaded.
-    pub fn edge_id(&self, eord: EdgeOrd, pages: &PageSet) -> Result<Option<EdgeId>> {
-        Ok(self.eid.get(eord.index(), pages)?.and_then(EdgeId::new))
+    /// `corrupt` when its page was not fetched.
+    pub fn edge_id(&self, eord: EdgeOrd, fetched: &FetchedRanges) -> Result<Option<EdgeId>> {
+        let raw = self.eid.get(eord.index(), fetched)?;
+        Ok(raw.map(u64::from_le_bytes).and_then(EdgeId::new))
     }
 
     /// The `EdgeOrd` of each of `eids`, searched in `eid`: from its

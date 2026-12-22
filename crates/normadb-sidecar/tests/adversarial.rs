@@ -385,12 +385,10 @@ fn exercise_rows(s: &RowsSidecar, file: &[u8]) {
         .into_iter()
         .map(EdgeOrd::new)
         .collect();
-    let plan = s.edge_id_pages(ords.iter().copied());
-    let eids = fetch(file, s.eid_fetch_ranges(&plan).unwrap());
-    if let Ok(pages) = s.load_eid_pages(&plan, &eids) {
-        for &o in &ords {
-            let _ = s.edge_id(o, &pages).unwrap();
-        }
+    let pages = fetch(file, s.edge_id_ranges(ords.iter().copied()));
+    let _ = s.check_edge_id_pages(&pages);
+    for &o in &ords {
+        let _ = s.edge_id(o, &pages).unwrap();
     }
     for raw in [1u64, 5, 16, 1003, 1006, 1180, u64::MAX >> 1, u64::MAX] {
         if let Some(id) = VersionId::new(raw) {
@@ -618,9 +616,8 @@ fn score_term(
     eligible: &RoaringBitmap,
 ) -> normadb_types::Result<Vec<u64>> {
     let post = fetch(file, s.posting_fetch_range(info)?);
-    let (plan, walks) = s.doc_len_pages(&[*info], eligible, &post);
-    let dlen = fetch(file, s.dlen_fetch_ranges(&plan)?);
-    let pages = s.load_dlen_pages(&plan, &dlen)?;
+    let (ranges, walks) = s.doc_len_ranges(&[*info], eligible, &post);
+    let pages = fetch(file, ranges);
     let stats = Bm25Stats {
         docs: u64::from(s.docs()).max(1),
         total_len: 900,
@@ -644,7 +641,7 @@ fn exercise_lexical(s: &LazyLexicalSidecar, file: &[u8]) {
     let _ = (s.docs(), s.term_count(), s.resident_bytes());
     if !s.is_dlen_paged() {
         for o in probes(s.docs() as usize) {
-            let _ = s.doc_len(PassageOrd::new(o), &PageSet::new());
+            let _ = s.doc_len(PassageOrd::new(o), &FetchedRanges::new());
         }
     }
     let mut every = RoaringBitmap::new();
