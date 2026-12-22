@@ -297,6 +297,19 @@ impl Filter {
             && self.dst.as_ref().is_none_or(|ep| ep.holds(h.dst))
     }
 
+    /// The nodes whose URIs testing the ends of `heads` against the
+    /// unexpanded prefixes reads.
+    pub(super) fn prefix_nodes(&self, view: &View, heads: &[EdgeHead]) -> Vec<NodeId> {
+        let prefix = |ep: &Option<Endpoint>| matches!(ep, Some(Endpoint::Prefix(_)));
+        let (src, dst) = (prefix(&self.src), prefix(&self.dst));
+        heads
+            .iter()
+            .flat_map(|h| [h.src.filter(|_| src), h.dst.filter(|_| dst)])
+            .flatten()
+            .flat_map(|n| view.redirects.members_iter(view.redirects.resolve(n)))
+            .collect()
+    }
+
     /// Whether the ends of `h` match the unexpanded prefixes.
     pub(super) async fn prefixes_match(
         &self,

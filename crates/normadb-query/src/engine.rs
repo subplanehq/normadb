@@ -2,7 +2,7 @@
 //! reconstructed and overlay views) and the read endpoints
 //! (spec 06, spec 08 §5).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -50,6 +50,9 @@ pub const PACK_FORMAT: &str = "0.1";
 const DEFAULT_NEGATIVE_PER_SEED: usize = 3;
 /// The most spans a text request reads at once.
 const TEXT_SPAN_CONCURRENCY: usize = 16;
+/// The most graph entries a traversal reads before classifying them; it
+/// never reads more than the page still needs.
+const TRAVERSE_READ_ENTRIES: usize = 1_024;
 /// The most object `HEAD`s issued at once when checking that a retained
 /// commit's files are all still present.
 const RETAINED_CHECK_CONCURRENCY: usize = 32;
@@ -923,11 +926,25 @@ impl QueryEngine {
         let mut rows = Vec::with_capacity(want.min(1_024));
         let mut next_cursor = None;
         let mut passed = 0u64;
-        while let Some((eid, e)) = cursor.next_entry(view).await? {
-            let raw = view.raw_entry(eid, &e);
-            if let Some(nb) = raw.neighbour {
-                view.node_info(view.redirects.resolve(nb)).await?;
+        let mut read = VecDeque::new();
+        loop {
+            if read.is_empty() {
+                let left = usize::try_from(skip - passed.min(skip)).unwrap_or(usize::MAX);
+                let need = left.saturating_add(want + 1 - entries.len());
+                let mut far = Vec::new();
+                while read.len() < need.min(TRAVERSE_READ_ENTRIES) {
+                    let Some((eid, e)) = cursor.next_entry(view).await? else {
+                        break;
+                    };
+                    far.extend(e.neighbour_id().map(|n| view.redirects.resolve(n)));
+                    read.push_back((eid, e));
+                }
+                view.node_infos(&far).await?;
             }
+            let Some((eid, e)) = read.pop_front() else {
+                break;
+            };
+            let raw = view.raw_entry(eid, &e);
             let EntryClass::Traversable(far) = view.classify(survivor, &raw) else {
                 continue;
             };

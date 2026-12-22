@@ -16,8 +16,12 @@ mandatory closure and evidence packing, over a pinned manifest.
   memory; for a stored segment they parse each table's Parquet footer
   once, decode on the blocking pool, and share a `RowCache` across the
   engine's commits: at most `ROW_CACHE_BYTES` (64 MiB) of decoded rows,
-  keyed by canonical file SHA-256 and row position, least recently used
-  out first. It holds raw rows; ACL and state filtering run on every read.
+  keyed by canonical file SHA-256, row type and row position, least
+  recently used out first. Node rows (`read_nodes`) are read the same way,
+  their positions found in the file's `node_id` column, itself one entry
+  of the cache; a caller that needs many nodes asks for them together
+  (`View::node_infos`). The cache holds raw rows; ACL and state filtering
+  run on every read.
 - `result_sha256`, `encode_token`, `decode_token`: result hashing and replay
   tokens.
 - `projection.rs`: opt-in metadata (`attrs`, `facets`, `created_by`,
@@ -39,7 +43,8 @@ mandatory closure and evidence packing, over a pinned manifest.
 ## Tests
 
 `tests/legal.rs`, `clinical.rs`, `tritemporal.rs`, `replay.rs`, `reads.rs`,
-`parallel.rs`, `lazy_sidecars.rs`, `lookup_hot_key.rs`, `adoption.rs`,
+`parallel.rs`, `lazy_sidecars.rs`, `lookup_hot_key.rs`, `node_rows.rs`,
+`adoption.rs`,
 `scan_items.rs` (edge and mention scans on the index, range-read and
 reconstructed paths), `traverse.rs` (entry provenance and how traverse and
 edge scans treat node visibility), `read_metadata.rs` (commit times and
