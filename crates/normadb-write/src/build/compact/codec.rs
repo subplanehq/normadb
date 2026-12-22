@@ -49,20 +49,6 @@ impl SymbolTable {
         self.strings.get(i).map(|s| &**s)
     }
 
-    pub(crate) fn symbols(&self) -> impl Iterator<Item = &str> + '_ {
-        self.strings.iter().map(|s| &**s)
-    }
-
-    pub(crate) fn from_symbols(symbols: impl IntoIterator<Item = String>) -> Option<Self> {
-        let mut table = Self::default();
-        for (i, s) in symbols.into_iter().enumerate() {
-            if table.intern(&s) != u64::try_from(i).ok()? {
-                return None;
-            }
-        }
-        Some(table)
-    }
-
     /// The number of interned strings.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -73,19 +59,6 @@ impl SymbolTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.strings.is_empty()
-    }
-
-    /// Estimated heap bytes of the table.
-    #[must_use]
-    pub fn heap_bytes(&self) -> usize {
-        let strings: usize = self
-            .strings
-            .iter()
-            .map(|s| super::heap::alloc_bytes(16 + s.len()))
-            .sum();
-        strings
-            + super::heap::alloc_bytes(self.strings.capacity() * 16)
-            + super::heap::btree_bytes::<Arc<str>, u64>(self.index.len())
     }
 }
 
@@ -132,7 +105,7 @@ fn unzig(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-pub(crate) fn put_raw(out: &mut Vec<u8>, s: &[u8]) {
+fn put_raw(out: &mut Vec<u8>, s: &[u8]) {
     put_var(out, u64::try_from(s.len()).unwrap_or(u64::MAX));
     out.extend_from_slice(s);
 }
@@ -146,7 +119,7 @@ fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     Some(head)
 }
 
-pub(crate) fn get_raw<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
+fn get_raw<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
     let n = usize::try_from(get_var(buf)?).ok()?;
     take(buf, n)
 }

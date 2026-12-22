@@ -15,9 +15,7 @@ use common::*;
 use normadb_query::{QueryEngine, QueryRequest, QueryResponse, ReplayLevel};
 use normadb_store::{layout, DatabaseStore};
 use normadb_types::{Identity, Tx, VersionId};
-use normadb_write::build::staging::save_built;
-use normadb_write::build::SegmentBuilder;
-use normadb_write::commit::{estimate_ids, CommitOutcome, GroupOp};
+use normadb_write::commit::{CommitOutcome, GroupOp};
 use serde_json::{json, Value};
 
 const SEALED: &str = "court:sealed";
@@ -452,19 +450,6 @@ async fn wal_delta_patches_are_part_of_the_key() {
     }
 }
 
-/// Builds a batch on the head without committing it.
-async fn build_overlay(db: &Db, b: &B) -> normadb_types::BatchId {
-    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    let target = head.tx.checked_next().unwrap();
-    let built = SegmentBuilder::new()
-        .build_batch(&db.store, &b.0, head.tx, target, reservation, &alice())
-        .await
-        .unwrap();
-    save_built(&db.store, &built).await.unwrap();
-    b.id()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn overlays_bypass_the_cache() {
     let (db, cold) = setup().await;
@@ -472,11 +457,12 @@ async fn overlays_bypass_the_cache() {
     let all = q(json!({}));
     let base = items(&checked(&db, &cold, &r, &all).await);
     let a = base.iter().find(|(u, _)| u == "/us/ny/a").unwrap().1;
-    let batch = build_overlay(
-        &db,
-        &B::new().change("version", a.get(), json!({"acl": {"allow": [SEALED]}})),
-    )
-    .await;
+    let batch = db
+        .build_overlay(
+            &B::new().change("version", a.get(), json!({"acl": {"allow": [SEALED]}})),
+            &alice(),
+        )
+        .await;
     checked(&db, &cold, &r, &all).await;
     let before = db.engine.eligibility_cache_stats();
     let mut ov = all.clone();

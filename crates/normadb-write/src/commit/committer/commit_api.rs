@@ -195,15 +195,9 @@ impl Committer {
                 (head, snap)
             };
             self.check_pin(&head, opts.expected_head_tx).await?;
-            let target = head
-                .tx
-                .checked_next()
-                .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
-            let req = Box::pin(SegmentBuilder::new().build_batch_with_snapshot(
+            let (req, _) = Box::pin(SegmentBuilder::new().build_batch(
                 &self.store,
                 batch,
-                head.tx,
-                target,
                 reservation,
                 identity,
                 &snapshot,

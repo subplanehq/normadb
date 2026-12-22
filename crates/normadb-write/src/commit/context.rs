@@ -462,12 +462,6 @@ impl Adjacency {
         self.by_mention.fold();
     }
 
-    /// Estimated heap bytes of the index.
-    #[cfg(test)]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.out.heap_bytes() + self.inn.heap_bytes() + self.by_mention.heap_bytes()
-    }
-
     /// Indexed edges leaving `n`.
     pub(crate) fn out(&self, n: NodeId) -> Cow<'_, [EdgeId]> {
         slice_of(self.out.get(&n))

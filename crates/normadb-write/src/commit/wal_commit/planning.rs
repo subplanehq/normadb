@@ -422,7 +422,6 @@ pub(super) fn entry_of(
     data: &SegmentData,
     zone: normadb_store::SegmentZoneMap,
     file: normadb_store::FileRef,
-    rows: u64,
     patch: Option<normadb_store::FileRef>,
 ) -> Result<WalEntry> {
     let count = |n: usize, what: &str| {
@@ -458,7 +457,7 @@ pub(super) fn entry_of(
             table: "wal".to_owned(),
             format: "parquet".to_owned(),
             path: file.path,
-            rows,
+            rows: u64::try_from(data.row_count()).unwrap_or(u64::MAX),
             size: file.size,
             sha256: file.sha256,
         },

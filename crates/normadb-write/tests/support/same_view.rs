@@ -1,5 +1,5 @@
 //! One check that a snapshot view answers every query as a reference
-//! view, shared by the compact and spilled equivalence tests.
+//! view, for the compact equivalence tests.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;

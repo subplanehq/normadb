@@ -161,16 +161,18 @@ fn derive_resolution_sets(
         .map(|s| ((s.version_id, s.tx), s.batch_id.as_str()))
         .collect();
 
-    let version_keys: BTreeMap<VersionId, VersionKey> = data
-        .versions
-        .iter()
-        .map(|v| (v.version_id, VersionKey::new(v.node_id, v.variant.clone())))
-        .collect();
-    let keys: BTreeSet<&VersionKey> = version_keys.values().collect();
+    let mut own_versions: BTreeMap<VersionKey, Vec<&VersionRow>> = BTreeMap::new();
+    for v in &data.versions {
+        own_versions
+            .entry(VersionKey::new(v.node_id, v.variant.clone()))
+            .or_default()
+            .push(v);
+    }
+    let mut version_keys = BTreeMap::new();
     let mut resolution_sets = BTreeMap::new();
-    for key in keys {
+    for (key, own) in own_versions {
         let mut members: BTreeMap<VersionId, ResolutionMember> = BTreeMap::new();
-        for kv in others.key_versions(key) {
+        for kv in others.key_versions(&key) {
             let id = kv.row.version_id;
             let state: &VersionStateRow = match own_vs.get(&id) {
                 Some(own) if own.tx > kv.state.tx => own,
@@ -184,11 +186,8 @@ fn derive_resolution_sets(
                 members.insert(id, resolution_member(&kv.row, state));
             }
         }
-        for v in data
-            .versions
-            .iter()
-            .filter(|v| v.node_id == key.node_id && v.variant == key.variant)
-        {
+        for v in own {
+            version_keys.insert(v.version_id, key.clone());
             let Some(state) = version_states.get(&v.version_id) else {
                 continue;
             };
@@ -197,7 +196,7 @@ fn derive_resolution_sets(
                 members.insert(v.version_id, resolution_member(v, state));
             }
         }
-        resolution_sets.insert(key.clone(), members.into_values().collect());
+        resolution_sets.insert(key, members.into_values().collect());
     }
     (version_keys, resolution_sets)
 }

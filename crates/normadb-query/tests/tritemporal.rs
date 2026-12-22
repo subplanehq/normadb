@@ -24,9 +24,8 @@ use normadb_store::{layout, DatabaseStore};
 use normadb_types::{
     brute_force_winner, Assertion, Day, Identity, Lifecycle, TargetType, VersionId, DAY_MAX,
 };
-use normadb_write::build::staging::{load_built, save_built};
-use normadb_write::build::{DatabaseSnapshot, SegmentBuilder, SupersessionPolicy};
-use normadb_write::commit::estimate_ids;
+use normadb_write::build::staging::load_built;
+use normadb_write::build::{DatabaseSnapshot, SupersessionPolicy};
 use serde_json::{json, Value};
 
 const SEALED: &str = "court:sealed";
@@ -1447,19 +1446,6 @@ async fn reconstructed_reads_agree_with_the_oracle() {
     }
 }
 
-/// Builds a batch on the head without committing it.
-async fn build_overlay(db: &Db, b: &B) -> normadb_types::BatchId {
-    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    let target = head.tx.checked_next().unwrap();
-    let r = SegmentBuilder::new()
-        .build_batch(&db.store, &b.0, head.tx, target, reservation, &alice())
-        .await
-        .unwrap();
-    save_built(&db.store, &r).await.unwrap();
-    b.id()
-}
-
 /// Overlay results over a grid of contexts: `(request without overlay,
 /// sealed reader?, result, Stage 1 eligible count)`.
 async fn overlay_results(db: &Db, batch: &normadb_types::BatchId) -> Vec<(Value, bool, Want, u64)> {
@@ -1524,7 +1510,7 @@ async fn overlays_agree_with_the_committed_batch_and_the_oracle() {
         "Overlay amended rule.",
         vst("2014-01-01", None, Some("2021-10-01")),
     );
-    let batch = build_overlay(&db, &ob).await;
+    let batch = db.build_overlay(&ob, &alice()).await;
     let results = overlay_results(&db, &batch).await;
     let req = load_built(&db.store, &batch).await.unwrap().unwrap();
     db.c.commit_request(req).await.unwrap();

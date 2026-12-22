@@ -13,14 +13,14 @@ use crate::build::{CompactSnapshot, SegmentData, SnapshotView};
 use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::changelog::{encode_change_log, encode_view_bytes, put_change_log, ChangeLog};
 use crate::commit::committer::{
-    add_stats, head_adjacency, head_attrs, take_spill_fault, CachedSnapshot, CommitOutcome,
-    Committer, FactCommit, FactResult, MainSegment, State, FOLD_DELTA_CAP,
+    add_stats, head_adjacency, head_attrs, CachedSnapshot, CommitOutcome, Committer, FactCommit,
+    FactResult, MainSegment, State, FOLD_DELTA_CAP,
 };
 use crate::commit::context::{max_next, policy_of, Adjacency, AdjacencySpec};
 use crate::commit::group::GroupCommitOutcome;
 use crate::commit::idempotency::record_digests;
 use crate::commit::patches::compute_wal_delta_patch;
-use crate::commit::wal::WalBuildContext;
+use crate::commit::wal::{build_wal_entry, WalBuildContext, WalEntryBuild};
 
 use super::commit::Published;
 use super::planning::{
@@ -124,24 +124,25 @@ impl Committer {
         let analyzers = Self::analyzers_for(st, &pack)?;
         let epoch = head.layout_epoch;
         let db_id = head.db_id;
-        let built = tokio::task::spawn_blocking(move || {
-            crate::commit::wal::build_wal_entry(&analyzers, rows, &ctx)
-        })
-        .await
-        .map_err(|e| {
-            NormaError::new(
-                ErrorCode::Unavailable,
-                format!("the WAL build task failed: {e}"),
-            )
-        })??;
-        let tables = built.data.to_wal_tables();
+        let WalEntryBuild {
+            data,
+            zone,
+            lexical_stats,
+        } = tokio::task::spawn_blocking(move || build_wal_entry(&analyzers, rows, &ctx))
+            .await
+            .map_err(|e| {
+                NormaError::new(
+                    ErrorCode::Unavailable,
+                    format!("the WAL build task failed: {e}"),
+                )
+            })??;
+        let data = Arc::new(data);
+        let encoded = Arc::clone(&data);
         let encode_task = tokio::task::spawn_blocking(move || {
-            let n = u64::try_from(tables.row_count()).unwrap_or(u64::MAX);
-            let bytes = normadb_canonical::encode_wal_parquet(db_id, wal_id, tx, &tables)?;
-            Ok::<_, NormaError>((bytes, n))
+            normadb_canonical::encode_wal_parquet(db_id, wal_id, tx, &encoded)
         });
         let patch: Option<Bytes> =
-            compute_wal_delta_patch(&pack, &tent, &built.data, wal_id, tx, epoch)?.map(Bytes::from);
+            compute_wal_delta_patch(&pack, &tent, &data, wal_id, tx, epoch)?.map(Bytes::from);
 
         let mut m = self.successor(head, sha, group_kind(&admitted))?;
         m.batches = admitted
@@ -149,7 +150,7 @@ impl Committer {
             .flat_map(|a| a.batches.iter().cloned())
             .collect();
         m.next = max_next(&head.next, &cursor);
-        add_stats(&mut m.lexical_stats, &built.lexical_stats);
+        add_stats(&mut m.lexical_stats, &lexical_stats);
         let mut added: BTreeMap<String, u64> = BTreeMap::new();
         let mut fired: BTreeMap<String, u64> = BTreeMap::new();
         let mut by_batch: BTreeMap<String, u64> = BTreeMap::new();
@@ -216,11 +217,6 @@ impl Committer {
             triggered,
             extra,
         };
-        if let Some(fault) = take_spill_fault(st) {
-            st.cached_snapshot = None;
-            st.wal_floor = st.wal_floor.max(floor_of(wal_id));
-            return Err(fault);
-        }
         let (prev_drop_tx, next_drop_tx) = match st.drop_chain {
             Some((t, d)) if t == head.tx => (d, d),
             _ => self.drop_history_of(st, &m).await?,
@@ -229,7 +225,7 @@ impl Committer {
         let floor = floor_of(wal_id);
         let uris = m.settings.changelog_uris;
         let mut log = ChangeLog::default();
-        log.record_wal(&m, &built.data, &tent);
+        log.record_wal(&m, &data, &tent);
         let recorded = log.entries.len();
         for i in inputs {
             if let WalInput::Fresh(f) = i {
@@ -237,7 +233,7 @@ impl Committer {
             }
         }
         let derivable = log.entries.len() == recorded;
-        let (parquet, row_count) = encode_task.await.map_err(|e| {
+        let parquet = encode_task.await.map_err(|e| {
             NormaError::new(
                 ErrorCode::Unavailable,
                 format!("the WAL encode task failed: {e}"),
@@ -250,15 +246,7 @@ impl Committer {
         let patch_ref = patch
             .as_ref()
             .map(|p| FileRef::of_bytes(patch_path.clone(), p));
-        let entry = entry_of(
-            wal_id,
-            tx,
-            &built.data,
-            built.zone.clone(),
-            data_ref,
-            row_count,
-            patch_ref,
-        )?;
+        let entry = entry_of(wal_id, tx, &data, zone, data_ref, patch_ref)?;
         m.wal.push(entry);
         let upload = async {
             futures::future::try_join(store.put_wal_file(&data_path, parquet), async {
@@ -343,14 +331,10 @@ impl Committer {
         st.last_head = Some((tx, new_sha));
         st.drop_chain = Some((tx, next_drop_tx));
         st.wal_floor = st.wal_floor.max(floor);
-        if let Some(rt) = st.spill.as_mut() {
-            rt.since_watermark = rt.since_watermark.saturating_add(1);
-        }
         st.cached_snapshot = None;
         drop(pre);
         let mut post = tent;
         post.fold_if_unshared(FOLD_DELTA_CAP);
-        let post = Box::pin(self.settle_snapshot(st, tx, new_sha, Arc::new(post))).await;
         let mut adj = adj;
         adj.fold();
         let mut attrs = attrs;
@@ -358,13 +342,13 @@ impl Committer {
         st.cached_snapshot = Some(CachedSnapshot::new(
             tx,
             new_sha,
-            post,
+            Arc::new(post),
             Some(Arc::new(adj)),
             Some(Arc::new(attrs)),
         ));
         let m = prepared.manifest();
         self.notify_wal_committed(m);
-        let state_hashes = batch_state_hashes_by_batch(&built.data);
+        let state_hashes = batch_state_hashes_by_batch(&data);
         for a in admitted {
             let o = GroupCommitOutcome {
                 batch_id: BatchId::parse(&a.batch_id)?,
@@ -601,7 +585,7 @@ impl Committer {
             }),
         );
         let sha = self.finish_commit(&mut st, &mut m, None).await?;
-        self.install_compacted(&mut st, m.tx, sha, post).await;
+        post.install(&mut st, m.tx, sha);
         drop(st);
         tracing::info!(tx = %m.tx, flushed = flushed.len(), segment = %added_id, "write-ahead log flushed");
         Ok((m, sha))

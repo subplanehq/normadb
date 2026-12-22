@@ -1888,17 +1888,13 @@ async fn build_overlay(
         .reserve_ids(estimate_ids(&b.staged))
         .await
         .map_err(|e| format!("{e:?}"))?;
-    let (head, _) = db.head().await.map_err(|e| format!("{e:?}"))?;
-    let target = head.tx.checked_next().unwrap();
-    let req = SegmentBuilder::new()
-        .build_batch(
-            &db.store,
-            &b.staged,
-            head.tx,
-            target,
-            reservation,
-            &writer(),
-        )
+    let snapshot = db
+        .committer
+        .snapshot()
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&db.store, &b.staged, reservation, &writer(), &snapshot)
         .await
         .map_err(|e| format!("{e:?}"))?;
     save_built(&db.store, &req)

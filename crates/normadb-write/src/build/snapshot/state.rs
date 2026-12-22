@@ -247,32 +247,6 @@ impl<M: MapFamily> Snapshot<M> {
             + self.shadows.delta_len()
     }
 
-    /// Estimated heap bytes of every map (see [`crate::build::compact::heap`]).
-    #[must_use]
-    pub fn heap_bytes(&self) -> usize {
-        self.uris.heap_bytes()
-            + self.uris_by_node.heap_bytes()
-            + self.nodes.heap_bytes()
-            + self.orphan_node_states.heap_bytes()
-            + self.versions.heap_bytes()
-            + self.versions_by_node.heap_bytes()
-            + self.edges.heap_bytes()
-            + self.mentions.heap_bytes()
-            + self.acl_sets.heap_bytes()
-            + self.acl_ids.heap_bytes()
-            + self.erasures.heap_bytes()
-            + self.withdrawals.heap_bytes()
-            + self.reviews.heap_bytes()
-            + self.segment_versions.heap_bytes()
-            + self.segment_edges.heap_bytes()
-            + self.created_batches.heap_bytes()
-            + self.versions_by_batch.heap_bytes()
-            + self.version_keys.heap_bytes()
-            + self.key_versions.heap_bytes()
-            + self.resolution_sets.heap_bytes()
-            + self.shadows.heap_bytes()
-    }
-
     /// The same content in the storage `N`, map by map.
     #[must_use]
     pub fn convert<N: MapFamily>(&self) -> Snapshot<N> {

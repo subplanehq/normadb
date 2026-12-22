@@ -3,9 +3,8 @@
 use normadb_store::{DatabaseStore, Manifest, SegmentEntry, WalEntry};
 use normadb_types::{Result, SegmentId, Tx};
 
-use crate::build::compact::spill::{MapVisitor, MapVisitorMut};
 use crate::build::concurrent::OrderedTasks;
-use crate::build::family::{Compact, MapFamily};
+use crate::build::family::MapFamily;
 use crate::build::resolution::SupersessionPolicy;
 use crate::build::segment::{load_segment_data, load_wal_data, LoadScope};
 
@@ -255,67 +254,6 @@ impl<M: MapFamily> Snapshot<M> {
     pub async fn apply_wal_entry(&mut self, store: &DatabaseStore, entry: &WalEntry) -> Result<()> {
         let data = load_wal_data(store, entry).await?;
         self.apply_owned_segment(entry.id, data);
-        Ok(())
-    }
-}
-
-impl Snapshot<Compact> {
-    pub(crate) fn restored(
-        as_of: Option<Tx>,
-        policy: SupersessionPolicy,
-        derives_resolution: bool,
-    ) -> Self {
-        let mut snap = Self::empty_with_policy(as_of, policy);
-        snap.skip_resolution = !derives_resolution;
-        snap
-    }
-
-    pub(crate) fn visit_maps(&self, v: &mut impl MapVisitor) {
-        v.visit(&self.uris);
-        v.visit(&self.uris_by_node);
-        v.visit(&self.nodes);
-        v.visit(&self.orphan_node_states);
-        v.visit(&self.versions);
-        v.visit(&self.versions_by_node);
-        v.visit(&self.edges);
-        v.visit(&self.mentions);
-        v.visit(&self.acl_sets);
-        v.visit(&self.acl_ids);
-        v.visit(&self.erasures);
-        v.visit(&self.withdrawals);
-        v.visit(&self.reviews);
-        v.visit(&self.segment_versions);
-        v.visit(&self.segment_edges);
-        v.visit(&self.created_batches);
-        v.visit(&self.versions_by_batch);
-        v.visit(&self.version_keys);
-        v.visit(&self.key_versions);
-        v.visit(&self.resolution_sets);
-        v.visit(&self.shadows);
-    }
-
-    pub(crate) fn visit_maps_mut(&mut self, v: &mut impl MapVisitorMut) -> Result<()> {
-        v.visit(&mut self.uris)?;
-        v.visit(&mut self.uris_by_node)?;
-        v.visit(&mut self.nodes)?;
-        v.visit(&mut self.orphan_node_states)?;
-        v.visit(&mut self.versions)?;
-        v.visit(&mut self.versions_by_node)?;
-        v.visit(&mut self.edges)?;
-        v.visit(&mut self.mentions)?;
-        v.visit(&mut self.acl_sets)?;
-        v.visit(&mut self.acl_ids)?;
-        v.visit(&mut self.erasures)?;
-        v.visit(&mut self.withdrawals)?;
-        v.visit(&mut self.reviews)?;
-        v.visit(&mut self.segment_versions)?;
-        v.visit(&mut self.segment_edges)?;
-        v.visit(&mut self.created_batches)?;
-        v.visit(&mut self.versions_by_batch)?;
-        v.visit(&mut self.version_keys)?;
-        v.visit(&mut self.key_versions)?;
-        v.visit(&mut self.resolution_sets)?;
-        v.visit(&mut self.shadows)?;
         Ok(())
     }
 }

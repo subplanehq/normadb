@@ -168,15 +168,9 @@ async fn tampered(
     let reservation = db.committer.reserve_ids(want).await.unwrap();
     let (head, _) = db.head().await.unwrap();
     let target = head.tx.checked_next().unwrap();
-    let mut req = SegmentBuilder::new()
-        .build_batch(
-            &db.store,
-            &b.staged,
-            head.tx,
-            target,
-            reservation,
-            &writer(),
-        )
+    let snapshot = db.committer.snapshot().await.unwrap();
+    let (mut req, _) = SegmentBuilder::new()
+        .build_batch(&db.store, &b.staged, reservation, &writer(), &snapshot)
         .await
         .unwrap();
     let mut data = load_segment_data(&db.store, &req.segment, LoadScope::All)

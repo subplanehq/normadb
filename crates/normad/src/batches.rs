@@ -8,8 +8,10 @@ use bytes::Bytes;
 use normadb_store::layout;
 use normadb_types::{BatchId, ErrorCode, Identity, NormaError, Sha256};
 use normadb_write::build::staging::{load_staged_batch, save_built};
-use normadb_write::build::{AssignedIds, SegmentBuilder, StagedBatch};
-use normadb_write::commit::{estimate_ids, BatchLocator};
+use normadb_write::build::{AssignedIds, CommitRequest, SegmentBuilder, StagedBatch};
+use normadb_write::commit::{
+    estimate_ids, evaluate_overlay_on, is_wal_flush_required, BatchLocator, Committer,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiResult};
@@ -284,7 +286,7 @@ async fn set_state(db: &DbHandle, id: &BatchId, state: BatchState) {
 
 async fn run_commit(
     db: &DbHandle,
-    committer: &normadb_write::commit::Committer,
+    committer: &Committer,
     id: &BatchId,
     identity: &Identity,
 ) -> Result<normadb_write::commit::CommitOutcome, NormaError> {
@@ -293,9 +295,15 @@ async fn run_commit(
     let outcome = match load_staged_batch(&db.store, id).await {
         Ok(batch) => {
             set_state(db, id, BatchState::Committing).await;
-            Box::pin(committer.stage_build_and_commit(&batch, identity))
+            let commit = || async {
+                committer
+                    .stage_build_and_commit(&batch, identity)
+                    .await
+                    .map_err(|e| locate_in_batch(&batch, e))
+            };
+            db.flush_and_retry(committer, commit)
                 .await
-                .map_err(|e| locate_in_batch(&batch, e))
+                .map_err(|e| e.error)
         }
         Err(e) => Err(e),
     };
@@ -316,8 +324,9 @@ fn locate_in_batch(batch: &StagedBatch, e: NormaError) -> NormaError {
 }
 
 /// Builds `id` without committing and stores `built.json` for overlay
-/// queries (spec 03 §13, spec 08 §7). The write-ahead log is flushed first:
-/// an overlay is evaluated against segments only.
+/// queries (spec 03 §13, spec 08 §7). The write-ahead log is flushed first,
+/// since an overlay is evaluated against segments only, and once more when
+/// a commit that landed since then keeps the overlay from being read.
 ///
 /// # Errors
 ///
@@ -336,22 +345,45 @@ pub async fn build_overlay(
     let committer = db.committer().await?;
     db.flush_wal_now(&committer).await?;
     let batch = load_staged_batch(&db.store, id).await?;
-    let reservation = committer.reserve_ids(estimate_ids(&batch)).await?;
-    let (head, _) = db.head().await?;
-    let target = head
-        .tx
-        .checked_next()
-        .ok_or_else(|| ApiError::invalid("tx overflow"))?;
-    let req = SegmentBuilder::new()
-        .build_batch(&db.store, &batch, head.tx, target, reservation, identity)
-        .await
-        .map_err(|e| locate_in_batch(&batch, e))?;
+    let build = || async {
+        build_on_head(db, &committer, &batch, identity)
+            .await
+            .map_err(|e| locate_in_batch(&batch, e))
+    };
+    let req = db.flush_and_retry(&committer, build).await?;
     save_built(&db.store, &req).await?;
     status.overlay_ready = true;
-    status.base_tx = Some(head.tx.get());
+    status.base_tx = Some(req.base_tx.get());
     status.assigned = req.assigned.clone();
     save_status(db, &status).await?;
     Ok(status)
+}
+
+/// Builds `batch` on the committer's head. A commit that landed since the
+/// flush leaves entries in the write-ahead log: a batch that changes items
+/// of one fails with rule `wal_flush_required`, since no query could read it
+/// as an overlay on that head.
+async fn build_on_head(
+    db: &DbHandle,
+    committer: &Committer,
+    batch: &StagedBatch,
+    identity: &Identity,
+) -> Result<CommitRequest, NormaError> {
+    let reservation = committer.reserve_ids(estimate_ids(batch)).await?;
+    let snapshot = committer.snapshot().await?;
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&db.store, batch, reservation, identity, &snapshot)
+        .await?;
+    drop(snapshot);
+    let (base, sha) = db.store.read_manifest_arc(req.base_tx).await?;
+    if !base.wal.is_empty() {
+        let base = db.engine.head_overlay_base(&base, sha).await?;
+        match Box::pin(evaluate_overlay_on(&db.store, &base, &req)).await {
+            Err(e) if is_wal_flush_required(&e) => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(req)
 }
 
 /// Discards an uncommitted batch.

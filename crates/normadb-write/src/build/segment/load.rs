@@ -49,10 +49,10 @@ pub async fn load_wal_data(store: &DatabaseStore, entry: &WalEntry) -> Result<Se
     }
     let file = file_ref(&entry.data);
     let bytes = store.read_file(&file).await?;
-    let tables = tokio::task::spawn_blocking(move || normadb_canonical::decode_wal_parquet(bytes))
+    let data = tokio::task::spawn_blocking(move || normadb_canonical::decode_wal_parquet(bytes))
         .await
         .map_err(|e| corrupt(format!("decoding wal entry: {e}")))??;
-    Ok(SegmentData::from_wal_tables(tables))
+    Ok(data)
 }
 
 /// Reads the logical rows of a segment from its canonical files.

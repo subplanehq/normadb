@@ -391,8 +391,9 @@ impl<'a> Planner<'a> {
                         None => self
                             .data
                             .nodes
-                            .iter()
-                            .find(|r| r.node_id == existing)
+                            .binary_search_by_key(&existing, |r| r.node_id)
+                            .ok()
+                            .and_then(|at| self.data.nodes.get(at))
                             .map(std::borrow::Cow::Borrowed),
                     };
                     let Some(row) = row else {

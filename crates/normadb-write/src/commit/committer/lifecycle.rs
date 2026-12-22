@@ -13,7 +13,7 @@ use super::planning::{
     arr, check_pinned_head, from_arr, not_committer, req_arr, roll_snapshot, IdCountRequest, Pool,
     RESERVE_BLOCK,
 };
-use super::{take_spill_fault, BatchHistory, CommitOutcome, Committer, Fence, OutcomeCache, State};
+use super::{BatchHistory, CommitOutcome, Committer, Fence, OutcomeCache, State};
 
 /// The `prev_drop_tx` of `m` (spec 03 §2): the last commit before it that
 /// dropped a file its predecessor named, and the `prev_drop_tx` its own
@@ -102,7 +102,6 @@ impl Committer {
                             wal_outcomes: OutcomeCache::default(),
                             history: BatchHistory::default(),
                             cached_snapshot: None,
-                            spill: None,
                             drop_chain: Some((m.tx, next_drop_tx)),
                             wal_floor: 0,
                             analyzers: None,
@@ -327,10 +326,6 @@ impl Committer {
         m: &mut Manifest,
         log: Option<&ChangeLog>,
     ) -> Result<Sha256> {
-        if let Some(fault) = take_spill_fault(st) {
-            st.cached_snapshot = None;
-            return Err(fault);
-        }
         let (prev_drop_tx, next_drop_tx) = self.drop_history(st, m).await?;
         m.prev_drop_tx = prev_drop_tx;
         let m: &Manifest = m;
@@ -342,9 +337,6 @@ impl Committer {
             Ok(Some(sha)) => {
                 st.last_head = Some((m.tx, sha));
                 st.drop_chain = Some((m.tx, next_drop_tx));
-                if let Some(rt) = st.spill.as_mut() {
-                    rt.since_watermark = rt.since_watermark.saturating_add(1);
-                }
                 roll_snapshot(st, m, sha);
                 if let Err(e) = write_view(&self.store, m, sha).await {
                     tracing::warn!(tx = %m.tx, error = %e, "view write failed (commit is durable)");

@@ -225,18 +225,9 @@ async fn a_flush_scrubs_a_context_node_erased_by_a_segment_between_its_entries()
         .unwrap();
     let erase = B::new().erase("node_attrs", u64::from(node.get()), false);
     let reservation = db.c.reserve_ids(estimate_ids(&erase.0)).await.unwrap();
-    let head = db.head().await;
     let snap = db.c.snapshot().await.unwrap();
-    let req = SegmentBuilder::new()
-        .build_batch_with_snapshot(
-            &db.store,
-            &erase.0,
-            head.tx,
-            head.tx.checked_next().unwrap(),
-            reservation,
-            &alice(),
-            &snap,
-        )
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&db.store, &erase.0, reservation, &alice(), &snap)
         .await
         .unwrap();
     drop(snap);

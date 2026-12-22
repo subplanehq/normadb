@@ -637,8 +637,8 @@ async fn lost_manifest_response_neither_loses_nor_duplicates_a_commit() {
     let head = db.head().await;
     let n = head.tx.checked_next().unwrap();
     let snap = db.c.snapshot().await.unwrap();
-    let req = SegmentBuilder::new()
-        .build_batch_with_snapshot(&db.store, &b1.0, head.tx, n, reservation, &alice(), &snap)
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&db.store, &b1.0, reservation, &alice(), &snap)
         .await
         .unwrap();
     drop(snap);

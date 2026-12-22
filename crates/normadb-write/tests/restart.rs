@@ -47,15 +47,9 @@ async fn a_batch_committed_before_a_restart_is_not_committed_again() {
 
     let reservation = c2.reserve_ids(estimate_ids(&b.0)).await.unwrap();
     let head = store.read_head(None).await.unwrap().0;
-    let req = SegmentBuilder::new()
-        .build_batch(
-            &store,
-            &b.0,
-            head.tx,
-            head.tx.checked_next().unwrap(),
-            reservation,
-            &alice(),
-        )
+    let snapshot = loaded_head(&store).await;
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&store, &b.0, reservation, &alice(), &snapshot)
         .await
         .unwrap();
     assert_ne!(req.assigned.versions, o1.assigned.versions);
