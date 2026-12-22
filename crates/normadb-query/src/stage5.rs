@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use normadb_canonical::PassageRow;
 use normadb_types::jcs::to_jcs_bytes;
-use normadb_types::{LocalSpan, NormaError, Result, FLAG_REVERIFY_NEEDED};
+use normadb_types::{LocalSpan, NodeId, NormaError, Result, FLAG_REVERIFY_NEEDED};
 
 use crate::stage2::Stage2;
 use crate::stage3::{Candidate, Seed};
@@ -348,6 +348,12 @@ pub(crate) async fn run(
     for a in refs.keys() {
         version_refs.push(s4.attached[*a].vref);
     }
+    let shown: Vec<NodeId> = seeds
+        .iter()
+        .map(|s| s.cand.survivor)
+        .chain(refs.keys().map(|&a| s4.attached[a].node))
+        .collect();
+    view.node_infos(&shown).await?;
     let version_rows = view.version_rows(&version_refs).await?;
     let version_details = view
         .version_details_batch(&version_rows, projection)
@@ -431,15 +437,17 @@ pub(crate) async fn run(
         if context_omitted {
             reasons.push("context_omitted".to_owned());
         }
-        let mut variants = Vec::with_capacity(seed.variants.len());
-        for v in &seed.variants {
-            let row = view.version_row(v.vref).await?;
-            variants.push(VariantOut {
+        let variant_refs: Vec<VRef> = seed.variants.iter().map(|v| v.vref).collect();
+        let variants = seed
+            .variants
+            .iter()
+            .zip(view.version_rows(&variant_refs).await?)
+            .map(|(v, row)| VariantOut {
                 version_id: v.vref.vid,
                 variant: row.variant.clone(),
                 final_score: v.final_score,
-            });
-        }
+            })
+            .collect();
         out.items.push(EvidenceItem {
             rank,
             node: view.node_out(c.survivor).await?,

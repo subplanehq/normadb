@@ -60,11 +60,6 @@ impl SupersessionPolicy {
     pub fn applies(&self, node_kind: &str) -> bool {
         !self.exempt.contains(node_kind)
     }
-
-    /// The exempt kinds, sorted.
-    pub fn exempt_kinds(&self) -> impl Iterator<Item = &str> + '_ {
-        self.exempt.iter().map(String::as_str)
-    }
 }
 
 /// Whether a version with this latest state, created by a batch for which

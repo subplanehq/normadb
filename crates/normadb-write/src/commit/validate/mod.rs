@@ -223,7 +223,10 @@ pub(crate) fn validate(i: &ValidationInput<'_>) -> Result<()> {
             return Err(NormaError::with_details(
                 ErrorCode::InvariantViolation,
                 "the commit's text blocks do not reassemble",
-                vec![ErrorDetail::rule("K4", e.message().to_owned())],
+                vec![ErrorDetail::rule(
+                    "K4",
+                    NormaError::from(e).message().to_owned(),
+                )],
             ))
         }
     };

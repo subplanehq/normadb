@@ -356,14 +356,9 @@ async fn evaluate(
             _ => e,
         }));
     }
-    let target = base_tx
-        .checked_next()
-        .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
-    let built = Box::pin(SegmentBuilder::new().build_batch_with_snapshot(
+    let built = Box::pin(SegmentBuilder::new().build_batch(
         &ctx.db.store,
         &op.batch,
-        base_tx,
-        target,
         reservation,
         &op.identity,
         &snapshot,
@@ -371,7 +366,7 @@ async fn evaluate(
     .await;
     drop(snapshot);
     let req = match built {
-        Ok(r) => r,
+        Ok((req, _)) => req,
         Err(e) if is_finding(&e) => return Ok(Evaluated::Invalid(e)),
         Err(e) => return Err(e),
     };

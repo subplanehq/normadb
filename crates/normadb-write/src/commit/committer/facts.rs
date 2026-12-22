@@ -172,7 +172,6 @@ impl Committer {
         let sha = self.finish_commit(st, &mut m, log).await?;
         let mut post = post;
         post.fold_if_unshared(FOLD_DELTA_CAP);
-        let post = Box::pin(self.settle(st, m.tx, sha, Arc::new(post))).await;
         let mut adj = ev.adj;
         adj.fold();
         let mut attrs = ev.attrs;
@@ -180,7 +179,7 @@ impl Committer {
         st.cached_snapshot = Some(CachedSnapshot {
             tx: m.tx,
             sha,
-            snap: post,
+            snap: Arc::new(post),
             adj: Some(Arc::new(adj)),
             attrs: Some(Arc::new(attrs)),
         });

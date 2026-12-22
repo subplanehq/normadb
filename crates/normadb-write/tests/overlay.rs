@@ -33,18 +33,12 @@ async fn objects(store: &DatabaseStore) -> BTreeMap<String, u64> {
 /// Builds `b` on the head without committing it.
 async fn build(db: &Db, b: &B) -> CommitRequest {
     let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    SegmentBuilder::new()
-        .build_batch(
-            &db.store,
-            &b.0,
-            head.tx,
-            head.tx.checked_next().unwrap(),
-            reservation,
-            &alice(),
-        )
+    let snapshot = loaded_head(&db.store).await;
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&db.store, &b.0, reservation, &alice(), &snapshot)
         .await
-        .unwrap()
+        .unwrap();
+    req
 }
 
 fn verified(from: &str) -> Value {
