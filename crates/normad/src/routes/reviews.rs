@@ -27,8 +27,7 @@ use normadb_write::build::{
     SnapshotView, StagedBatch, TargetId, TargetRef,
 };
 use normadb_write::commit::{
-    is_wal_flush_required, request_digest, Committer, GroupOp, ReviewSubmission,
-    ReviewTargetOutcome, ReviewsRequest, BACKPRESSURE_RULE,
+    request_digest, Committer, GroupOp, ReviewSubmission, ReviewTargetOutcome, ReviewsRequest,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -47,19 +46,6 @@ fn verdict_name(v: Verdict) -> &'static str {
         Verdict::Approve => "approve",
         Verdict::Reject => "reject",
     }
-}
-
-fn is_backpressure(e: &NormaError) -> bool {
-    e.code() == ErrorCode::Unavailable
-        && e.details()
-            .iter()
-            .any(|d| d.rule.as_deref() == Some(BACKPRESSURE_RULE))
-}
-
-/// Whether a committer error asks for the write-ahead log to be flushed
-/// before the operation is retried.
-fn needs_flush(e: &NormaError) -> bool {
-    is_backpressure(e) || is_wal_flush_required(e)
 }
 
 /// The current lifecycle, tier, author, kind and state `tx` of a target.
@@ -317,14 +303,12 @@ async fn plain_reviews(st: &AppState, ctx: &DbCtx, req: ReviewsBody) -> ApiResul
     };
     let started = Instant::now();
     let c = ctx.db.committer().await?;
-    let out = match Box::pin(c.submit_reviews_wal(request.clone(), &ctx.identity)).await {
-        Err(e) if needs_flush(&e) => {
-            ctx.db.flush_wal_now(&c).await?;
-            Box::pin(c.submit_reviews_wal(request, &ctx.identity)).await
-        }
-        r => r,
-    }
-    .map_err(|e| locate_review(&req, e.into()))?;
+    let submit = || async {
+        c.submit_reviews_wal(request.clone(), &ctx.identity)
+            .await
+            .map_err(|e| locate_review(&req, e.into()))
+    };
+    let out = ctx.db.flush_and_retry(&c, submit).await?;
     ctx.db.note_wal_written();
     ctx.db.record_commit("reviews", started);
     st.mark_dirty(&ctx.db.name);

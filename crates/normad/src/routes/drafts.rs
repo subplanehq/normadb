@@ -14,8 +14,7 @@ use normadb_types::{
 use normadb_write::build::staging::save_built;
 use normadb_write::build::{CommitRequest, SegmentBuilder, SnapshotView};
 use normadb_write::commit::{
-    current_state_hash, estimate_ids, evaluate_overlay_on, is_wal_flush_required, pin_holds,
-    Committer, GroupOp,
+    current_state_hash, estimate_ids, evaluate_overlay_on, pin_holds, Committer, GroupOp,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -396,19 +395,6 @@ async fn evaluate(
     }
 }
 
-/// [`evaluate`], flushing the write-ahead log and trying once more when
-/// the draft changes items of an unflushed WAL entry.
-async fn evaluate_flushing(ctx: &DbCtx, op: &GroupOp) -> ApiResult<Evaluated> {
-    let committer = ctx.db.committer().await?;
-    match Box::pin(evaluate(ctx, &committer, op)).await {
-        Err(e) if is_wal_flush_required(&e) => {
-            ctx.db.flush_wal_now(&committer).await?;
-            Ok(Box::pin(evaluate(ctx, &committer, op)).await?)
-        }
-        r => Ok(r?),
-    }
-}
-
 pub(super) async fn preview(
     State(st): St,
     Path((db, id)): Path<(String, String)>,
@@ -424,7 +410,9 @@ pub(super) async fn preview(
     let loc = req.locator(None);
     let located = |e: ApiError| in_payload(loc.locate(e), false);
     let op = req.into_op(&ctx.identity, None).map_err(located)?;
-    let evaluated = Box::pin(evaluate_flushing(&ctx, &op)).await?;
+    let committer = ctx.db.committer().await?;
+    let evaluate = || evaluate(&ctx, &committer, &op);
+    let evaluated = ctx.db.flush_and_retry(&committer, evaluate).await?;
     let Some(query) = b.query else {
         let v = match evaluated {
             Evaluated::Valid {

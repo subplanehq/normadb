@@ -8,7 +8,6 @@ use normadb_store::layout;
 use normadb_types::{BatchId, ErrorCode, NormaError, Permission};
 use normadb_write::build::staging::{save_batch_meta, save_upload_part, BUILT_FILE};
 use normadb_write::build::{BatchMetadata, InputTable};
-use normadb_write::commit::is_wal_flush_required;
 use serde_json::json;
 
 use super::dto::{Empty, OpenBatchBody, RollbackRequest};
@@ -190,13 +189,7 @@ pub(super) async fn rollback(
     let started = Instant::now();
     let c = ctx.db.committer().await?;
     let rollback = || c.commit_rollback(&ids, req.purge, &req.reason, &ctx.identity);
-    let o = match Box::pin(rollback()).await {
-        Err(e) if is_wal_flush_required(&e) => {
-            ctx.db.flush_wal_now(&c).await?;
-            Box::pin(rollback()).await
-        }
-        r => r,
-    }?;
+    let o = ctx.db.flush_and_retry(&c, rollback).await?;
     ctx.db.record_commit("rollback", started);
     ctx.db.observe_tx(o.tx);
     Reply::json(

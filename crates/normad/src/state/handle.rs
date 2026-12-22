@@ -3,6 +3,7 @@
     reason = "in-memory batch tracking keyed by ID; iteration order never affects output"
 )]
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -10,18 +11,31 @@ use std::time::{Duration, Instant};
 use normadb_maint::{LeaseManager, WalFlushTrigger};
 use normadb_query::QueryEngine;
 use normadb_store::DatabaseStore;
-use normadb_types::{NormaError, Tx};
-use normadb_write::commit::{Committer, GroupCommitOutcome, GroupCommitter};
+use normadb_types::{ErrorCode, NormaError, Tx};
+use normadb_write::commit::{
+    Committer, GroupCommitOutcome, GroupCommitter, BACKPRESSURE_RULE, WAL_FLUSH_REQUIRED_RULE,
+};
 use tokio::sync::Semaphore;
 
 use crate::batches::BatchStatus;
 use crate::config::DEFAULT_MAINTENANCE_CONCURRENCY;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::maintenance::{flush_wal, DirtyQueue};
 use crate::metrics::{MaintenanceTask, Metrics};
 
 use super::committer::CommitterSlot;
 use super::mono_ms;
+
+/// Whether `e` refuses an operation until the write-ahead log is flushed.
+fn needs_flush(e: &NormaError) -> bool {
+    e.code() == ErrorCode::Unavailable
+        && e.details().iter().any(|d| {
+            matches!(
+                d.rule.as_deref(),
+                Some(BACKPRESSURE_RULE | WAL_FLUSH_REQUIRED_RULE)
+            )
+        })
+}
 
 /// One database served by this process.
 #[expect(
@@ -340,6 +354,33 @@ impl DbHandle {
             self.observe_tx(head.tx);
         }
         Ok(n)
+    }
+
+    /// Runs `op` on `committer`; when it is refused because the write-ahead
+    /// log is full or holds what it changes, flushes the whole log and runs
+    /// it once more. A refused operation changed no data and neither does a
+    /// flush, and `op` reads the head again each time it runs, so the
+    /// request's pins, preconditions and idempotency key keep their meaning.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the last run of `op`, or of the flush.
+    pub async fn flush_and_retry<T, E, F>(
+        &self,
+        committer: &Committer,
+        op: impl Fn() -> F,
+    ) -> ApiResult<T>
+    where
+        F: Future<Output = Result<T, E>>,
+        ApiError: From<E>,
+    {
+        match Box::pin(op()).await.map_err(ApiError::from) {
+            Err(e) if needs_flush(&e.error) => {
+                self.flush_wal_now(committer).await?;
+                Ok(Box::pin(op()).await?)
+            }
+            r => r,
+        }
     }
 
     /// Queues the database for every background maintenance task.

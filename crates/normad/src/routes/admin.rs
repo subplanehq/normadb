@@ -20,7 +20,7 @@ use normadb_types::{
     DbSettings, ErrorCode, Identity, Permission, SegmentId, Sha256, TimestampUs, Tx,
 };
 use normadb_write::build::{DatabaseSnapshot, SupersessionPolicy};
-use normadb_write::commit::{create_database, is_wal_flush_required};
+use normadb_write::commit::create_database;
 use serde_json::{json, Value};
 
 use super::dto::{
@@ -485,13 +485,8 @@ pub(super) async fn put_pack(
     let pack = DomainPack::parse(&toml_text)?;
     let started = Instant::now();
     let c = ctx.db.committer().await?;
-    let (m, sha) = match Box::pin(apply_pack_change(&c, &pack)).await {
-        Err(e) if is_wal_flush_required(&e) => {
-            ctx.db.flush_wal_now(&c).await?;
-            Box::pin(apply_pack_change(&c, &pack)).await
-        }
-        r => r,
-    }?;
+    let apply = || apply_pack_change(&c, &pack);
+    let (m, sha) = ctx.db.flush_and_retry(&c, apply).await?;
     ctx.db.record_commit("pack", started);
     ctx.db.observe_tx(m.tx);
     Reply::json(

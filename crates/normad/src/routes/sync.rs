@@ -10,9 +10,7 @@ use std::time::Instant;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use normadb_types::Identity;
-use normadb_write::commit::{
-    execute_sync_bulk, execute_sync_wal, is_wal_flush_required, SyncOutcome, SyncRequest,
-};
+use normadb_write::commit::{execute_sync_bulk, execute_sync_wal, SyncOutcome, SyncRequest};
 
 use super::idempotency::{header_key, resolve_key};
 use super::mutate::{MAX_INTERACTIVE_BYTES, MAX_INTERACTIVE_ROWS};
@@ -79,15 +77,8 @@ async fn run_wal(ctx: &DbCtx, req: &SyncRequest, identity: &Identity) -> ApiResu
 async fn run_bulk(ctx: &DbCtx, req: &SyncRequest, identity: &Identity) -> ApiResult<SyncOutcome> {
     let committer = ctx.db.committer().await?;
     let turn = ctx.db.commit_queue.lock().await;
-    let out = match Box::pin(execute_sync_bulk(&committer, req, identity)).await {
-        Err(e) if is_wal_flush_required(&e) => match ctx.db.flush_wal_now(&committer).await {
-            Ok(_) => Box::pin(execute_sync_bulk(&committer, req, identity))
-                .await
-                .map_err(ApiError::from),
-            Err(e) => Err(e),
-        },
-        r => r.map_err(ApiError::from),
-    };
+    let sync = || execute_sync_bulk(&committer, req, identity);
+    let out = ctx.db.flush_and_retry(&committer, sync).await;
     drop(turn);
     out
 }
