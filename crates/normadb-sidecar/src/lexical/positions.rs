@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use bytes::Bytes;
-use normadb_types::{PassageOrd, Result};
+use normadb_types::Result;
 use roaring::RoaringBitmap;
 
 use crate::le::{check_sorted, corrupt, expect_len_of, u64_at, u64_to_usize, ux};
@@ -128,7 +128,7 @@ impl PositionsIndex {
 /// Every posting of `cursor` whose passage is in `eligible`, with its
 /// positions decoded from `pos` (the term's positions bytes): every
 /// posting is walked, as each one's positions follow the previous ones.
-fn eligible_positions(
+pub(super) fn eligible_positions(
     mut cursor: PostingsCursor<'_>,
     pos: &[u8],
     eligible: &RoaringBitmap,
@@ -202,20 +202,6 @@ pub(super) fn phrase_passages<'a>(
         }
     }
     Ok(out)
-}
-
-/// Every posting of a term with its positions, in passage order.
-pub(super) fn all_positions(
-    cursor: PostingsCursor<'_>,
-    pos: &[u8],
-    docs: u32,
-) -> Result<Vec<(PassageOrd, Vec<u32>)>> {
-    let mut every = RoaringBitmap::new();
-    every.insert_range(0..docs);
-    Ok(eligible_positions(cursor, pos, &every)?
-        .into_iter()
-        .map(|(p, list)| (PassageOrd::new(p), list))
-        .collect())
 }
 
 #[cfg(test)]

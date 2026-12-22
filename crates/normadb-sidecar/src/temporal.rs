@@ -392,13 +392,6 @@ impl TemporalSidecar {
         self.v
     }
 
-    /// `C`: the number of versions whose effective end is not `DAY_MAX`.
-    #[must_use]
-    #[inline]
-    pub fn closed_count(&self) -> usize {
-        self.c
-    }
-
     /// `(valid_from, valid_to)` of a version, if it exists.
     #[must_use]
     #[inline]
@@ -479,23 +472,11 @@ impl TemporalSidecar {
         records_iter(&self.srec, a, b)
     }
 
-    /// The number of versions with at least one shadow record (`S`).
-    #[must_use]
-    #[inline]
-    pub fn shadowed_count(&self) -> usize {
-        self.s
-    }
-
     /// The total number of shadow records.
     #[must_use]
     #[inline]
     pub fn shadow_record_count(&self) -> usize {
         self.srec.len() / crate::shadow::SHADOW_RECORD_LEN
-    }
-
-    /// The sorted `VersionOrd`s that have at least one shadow record.
-    pub fn shadowed_versions(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
-        (0..self.s).map(|i| u32_at(&self.sord, i))
     }
 
     /// The sorted `VersionOrd`s whose shadow union is not a single suffix
@@ -543,20 +524,6 @@ impl TemporalSidecar {
             day,
             cutoff,
         )
-    }
-
-    /// Raw `assert_lo` (`i32::MAX` when no day is known).
-    #[must_use]
-    #[inline]
-    pub fn assert_lo_raw(&self) -> i32 {
-        self.assert_lo
-    }
-
-    /// Raw `assert_hi` (`i32::MIN` when no day is known).
-    #[must_use]
-    #[inline]
-    pub fn assert_hi_raw(&self) -> i32 {
-        self.assert_hi
     }
 
     /// `assert_lo` as a day (`DAY_MAX` when no day is known).
@@ -854,7 +821,7 @@ mod tests {
             dated(7, Day(20), 1),
         ];
         let t = build(&v);
-        assert_eq!(t.closed_count(), 3);
+        assert_eq!(t.c, 3);
         for d in -2..25 {
             assert_eq!(t.in_force(Day(d), None).unwrap(), naive(&v, Day(d), None));
         }
@@ -904,7 +871,8 @@ mod tests {
         assert!(t.shadows(2).is_empty());
         assert!(t.shadows(99).is_empty());
         assert_eq!(t.frag(), &[1]);
-        assert_eq!(t.shadowed_versions().collect::<Vec<_>>(), vec![0, 1]);
+        let shadowed: Vec<u32> = (0..4).filter(|&v| !t.shadows(v).is_empty()).collect();
+        assert_eq!((t.s, shadowed), (2, vec![0, 1]));
         assert_eq!(t.shadow_record_count(), 3);
         assert_eq!(t.undated().iter().collect::<Vec<_>>(), vec![2]);
         assert_eq!((t.assert_lo(), t.assert_hi()), (Day(2), Day(9)));
@@ -931,8 +899,8 @@ mod tests {
         ];
         let t = build(&v);
         assert_eq!(t.assert_bounds(), None);
-        assert_eq!(t.assert_lo_raw(), i32::MAX);
-        assert_eq!(t.assert_hi_raw(), i32::MIN);
+        assert_eq!(t.assert_lo(), DAY_MAX);
+        assert_eq!(t.assert_hi(), Day(i32::MIN));
         assert_eq!(t.cutoff_path(Some(Day(i32::MAX - 1))), CutoffPath::Before);
         let d = t.in_force_detailed(Day(7), Some(Day(100)), None).unwrap();
         assert!(d.in_force.is_empty());
@@ -950,8 +918,8 @@ mod tests {
         let v = synthetic(2 * CHECKPOINT_INTERVAL + 40_000);
         let f = build_temporal(ContainerParams::default(), &v).unwrap();
         let t = TemporalSidecar::open(f.clone()).unwrap();
-        assert!(t.closed_count() >= 2 * CHECKPOINT_INTERVAL);
-        assert_eq!(t.checkpoints.len(), t.closed_count() / CHECKPOINT_INTERVAL);
+        assert!(t.c >= 2 * CHECKPOINT_INTERVAL);
+        assert_eq!(t.checkpoints.len(), t.c / CHECKPOINT_INTERVAL);
         let max_day = v.last().unwrap().valid_from.0 + 6000;
         let mut s = 7u64;
         let mut days: Vec<i32> = (0..12)

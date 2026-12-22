@@ -4,7 +4,7 @@ use bytes::Bytes;
 use normadb_arith::hash::crc32c;
 use normadb_types::Result;
 
-use crate::le::{corrupt, invalid, rd_u16, rd_u32, rd_u64, to_u64, u64_to_usize};
+use crate::le::{corrupt, rd_u16, rd_u32, rd_u64, to_u64, u64_to_usize};
 
 use super::types::{
     align_up, checked_align_up, encode_name, ContainerParams, NrmxHeader, SectionEntry,
@@ -269,31 +269,6 @@ impl NrmxReader {
                 )));
             }
             sections.push(s);
-        }
-        if let Some(stale) = layout.header.stale() {
-            return Err(stale.error());
-        }
-        Ok(Self { layout, sections })
-    }
-
-    /// Assembles a reader from a parsed layout and the bytes of every section
-    /// (in table order), fetched separately; each is verified.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_request` when the number of buffers does not match the
-    /// layout; `corrupt` when a buffer fails [`NrmxLayout::verify_section`];
-    /// `unavailable` when the layout is a known stale kind version.
-    pub fn from_sections(layout: NrmxLayout, sections: Vec<Bytes>) -> Result<Self> {
-        if sections.len() != layout.sections.len() {
-            return Err(invalid(format!(
-                "{} section buffers given; the layout has {}",
-                sections.len(),
-                layout.sections.len()
-            )));
-        }
-        for (e, s) in layout.sections.iter().zip(&sections) {
-            layout.verify_section(e.name_str(), s)?;
         }
         if let Some(stale) = layout.header.stale() {
             return Err(stale.error());

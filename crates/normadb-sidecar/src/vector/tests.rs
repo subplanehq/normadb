@@ -1,13 +1,13 @@
 use super::*;
 use bytes::Bytes;
 use normadb_arith::hash::sha256;
-use normadb_arith::vector::{auto_clip, dot_i8};
+use normadb_arith::vector::{auto_clip, bytes_as_i8, dot_i8};
 use normadb_types::{PassageOrd, Result, VersionId};
 use roaring::RoaringBitmap;
 
 use crate::container::{ContainerParams, NrmxReader};
 use crate::lazy::FetchedRanges;
-use crate::le::{rd_u32, to_u64};
+use crate::le::{rd_u32, to_u64, u32_at};
 use crate::spool::{StreamedFile, TempLocation};
 
 use super::head::{hit_order, top_k_sorted};
@@ -75,6 +75,34 @@ fn brute(v: &[(PassageOrd, Vec<i8>)], q: &[i8], g: &RoaringBitmap, c: usize) -> 
     hits
 }
 
+/// A search with every section resident: planned, then scored with
+/// nothing fetched.
+fn search(
+    s: &LazyVectorSidecar,
+    q: &[i8],
+    g: &RoaringBitmap,
+    c: usize,
+    options: VectorSearchOptions,
+) -> Result<VectorSearchResult> {
+    let plan = s.plan(q, g, c, options)?;
+    assert!(s.plan_fetch_ranges(&plan, g)?.is_empty());
+    s.search_planned(&plan, q, g, &FetchedRanges::new(), ids)
+}
+
+fn passage_at(s: &LazyVectorSidecar, slot: usize) -> PassageOrd {
+    PassageOrd::new(u32_at(&s.head.pord, slot))
+}
+
+fn code(s: &LazyVectorSidecar, p: PassageOrd) -> Vec<i8> {
+    let range = s.head.code_range(s.head.slot_of(p).unwrap());
+    let fetched = FetchedRanges::new();
+    bytes_as_i8(s.codes.get(range, &fetched).unwrap()).to_vec()
+}
+
+fn centroids(s: &LazyVectorSidecar) -> Vec<i8> {
+    bytes_as_i8(&s.head.cent).to_vec()
+}
+
 #[test]
 fn k_rule() {
     assert_eq!(ivf_k(0), 64);
@@ -99,12 +127,12 @@ fn meta_layout_and_flat_mode() {
     assert_eq!(meta[16], 0);
     assert!(r.section("cent").unwrap().is_empty());
     assert!(r.section("loff").unwrap().is_empty());
-    let s = VectorSidecar::open(f).unwrap();
+    let s = LazyVectorSidecar::open(f).unwrap();
     assert_eq!(s.list_count(), 0);
-    assert_eq!(s.slot_of(PassageOrd::new(3)), None);
-    assert_eq!(s.slot_of(PassageOrd::new(4)), Some(3));
-    assert_eq!(s.code(PassageOrd::new(4)).unwrap(), v[3].1);
-    assert!((1..s.len()).all(|i| s.passage_at(i - 1) < s.passage_at(i)));
+    assert_eq!(s.head.slot_of(PassageOrd::new(3)), None);
+    assert_eq!(s.head.slot_of(PassageOrd::new(4)), Some(3));
+    assert_eq!(code(&s, PassageOrd::new(4)), v[3].1);
+    assert!((1..s.len()).all(|i| passage_at(&s, i - 1) < passage_at(&s, i)));
 }
 
 #[test]
@@ -114,13 +142,13 @@ fn flat_search_matches_brute_force_and_breaks_ties() {
         item.1 = vec![127; 8];
     }
     let f = build_vector(ContainerParams::default(), space(8), 300, &v).unwrap();
-    let s = VectorSidecar::open(f).unwrap();
+    let s = LazyVectorSidecar::open(f).unwrap();
     let q = vec![127i8; 8];
     let mut g = RoaringBitmap::new();
     g.insert_range(0..300);
-    let got = s
-        .search(&q, &g, 40, VectorSearchOptions::default(), ids)
-        .unwrap();
+    let got = search(&s, &q, &g, 40, VectorSearchOptions::default())
+        .unwrap()
+        .hits;
     assert_eq!(got, brute(&v, &q, &g, 40));
     let ties: Vec<VectorHit> = got.iter().filter(|h| h.score == 129_032).copied().collect();
     assert_eq!(ties.len(), 12);
@@ -128,14 +156,12 @@ fn flat_search_matches_brute_force_and_breaks_ties() {
         .windows(2)
         .all(|w| (w[0].version_id, w[0].seq) < (w[1].version_id, w[1].seq)));
     let g2: RoaringBitmap = (0..300).filter(|p| p % 2 == 0).collect();
-    let got2 = s
-        .search(&q, &g2, 1000, VectorSearchOptions::default(), ids)
-        .unwrap();
+    let got2 = search(&s, &q, &g2, 1000, VectorSearchOptions::default())
+        .unwrap()
+        .hits;
     assert_eq!(got2, brute(&v, &q, &g2, 1000));
     assert!(got2.iter().all(|h| h.passage.get() % 2 == 0));
-    assert!(s
-        .search(&q[..3], &g, 1, VectorSearchOptions::default(), ids)
-        .is_err());
+    assert!(search(&s, &q[..3], &g, 1, VectorSearchOptions::default()).is_err());
 }
 
 #[test]
@@ -150,29 +176,30 @@ fn ivf_training_is_deterministic() {
     shuffled.reverse();
     shuffled.swap(3, 100);
     assert_eq!(sha256(&a), sha256(&build(&shuffled)));
-    let s = VectorSidecar::open(a).unwrap();
+    let s = LazyVectorSidecar::open(a).unwrap();
     assert_eq!(s.list_count(), 64);
-    let cent = s.centroids();
+    let cent = centroids(&s);
     assert_eq!(
         cent,
         train_ivf(&v.iter().flat_map(|x| x.1.clone()).collect::<Vec<_>>(), 8).unwrap()
     );
     let mut total = 0;
     for j in 0..64 {
-        let slots = s.list_slots(j);
+        let slots = s.head.list_slots(j);
         total += slots.len();
         let mut prev = None;
         for sl in slots {
-            let p = s.passage_at(sl).unwrap();
+            let p = passage_at(&s, sl);
             assert!(prev < Some(p));
             prev = Some(p);
-            assert_eq!(best_centroid(&s.code(p).unwrap(), &cent, 8), j);
+            assert_eq!(best_centroid(&code(&s, p), &cent, 8), j);
         }
     }
     assert_eq!(total, 512);
-    let flat =
-        VectorSidecar::open(build_vector(ContainerParams::default(), space(8), 640, &v).unwrap())
-            .unwrap();
+    let flat = LazyVectorSidecar::open(
+        build_vector(ContainerParams::default(), space(8), 640, &v).unwrap(),
+    )
+    .unwrap();
     assert_eq!(flat.list_count(), 0);
 }
 
@@ -181,7 +208,7 @@ fn ivf_search() {
     let v = data(640, 8, 4);
     let f =
         build_vector_with_ivf_threshold(ContainerParams::default(), space(8), 640, &v, 1).unwrap();
-    let s = VectorSidecar::open(f).unwrap();
+    let s = LazyVectorSidecar::open(f).unwrap();
     let mut g = RoaringBitmap::new();
     g.insert_range(0..640);
     let q: Vec<i8> = v[17].1.clone();
@@ -191,10 +218,11 @@ fn ivf_search() {
         exact_threshold: 0,
         nprobe: None,
     };
-    assert_eq!(s.search(&q, &g, 25, exact, ids).unwrap(), want);
+    assert_eq!(search(&s, &q, &g, 25, exact).unwrap().hits, want);
     assert_eq!(
-        s.search(&q, &g, 25, VectorSearchOptions::default(), ids)
-            .unwrap(),
+        search(&s, &q, &g, 25, VectorSearchOptions::default())
+            .unwrap()
+            .hits,
         want
     );
     let all = VectorSearchOptions {
@@ -202,38 +230,41 @@ fn ivf_search() {
         exact_threshold: 0,
         nprobe: Some(64),
     };
-    assert_eq!(s.search(&q, &g, 25, all, ids).unwrap(), want);
+    assert_eq!(search(&s, &q, &g, 25, all).unwrap().hits, want);
     let approx = VectorSearchOptions {
         exact_mode: false,
         exact_threshold: 0,
         nprobe: None,
     };
-    let a1 = s.search(&q, &g, 25, approx, ids).unwrap();
-    let a2 = s.search(&q, &g, 25, approx, ids).unwrap();
+    let a1 = search(&s, &q, &g, 25, approx).unwrap().hits;
+    let a2 = search(&s, &q, &g, 25, approx).unwrap().hits;
     assert_eq!(a1, a2);
     assert!(a1.windows(2).all(|w| w[0].score >= w[1].score));
     let probed: usize = {
-        let cent = s.centroids();
+        let cent = centroids(&s);
         let mut l: Vec<(i32, usize)> = cent
             .chunks_exact(8)
             .enumerate()
             .map(|(j, c)| (dot_i8(&q, c), j))
             .collect();
         l.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        l.iter().take(8).map(|&(_, j)| s.list_slots(j).len()).sum()
+        l.iter()
+            .take(8)
+            .map(|&(_, j)| s.head.list_slots(j).len())
+            .sum()
     };
     assert_eq!(a1.len(), probed.min(25));
     let g2: RoaringBitmap = (0..640).filter(|p| p % 3 == 0).collect();
-    let a3 = s.search(&q, &g2, 1000, approx, ids).unwrap();
+    let a3 = search(&s, &q, &g2, 1000, approx).unwrap().hits;
     assert!(a3.iter().all(|h| h.passage.get() % 3 == 0));
 }
 
-/// A lazy search (codes range-read) returns exactly the whole-file
-/// search, flat and IVF, for every option, eligibility and candidate
+/// A search that range-reads `codes` returns exactly the hits of an
+/// all-resident search, flat and IVF, for every option, eligibility and candidate
 /// count; it reads only the codes it scores, and rejects a missing or
 /// out-of-range fetched code as `corrupt`.
 #[test]
-fn lazy_search_equals_whole_file_search() {
+fn range_read_search_equals_resident_search() {
     use crate::lazy::testing::{assert_unfetched, fetch, lazy_sections};
     let v = data(900, 12, 7);
     for threshold in [1usize, IVF_THRESHOLD] {
@@ -245,12 +276,11 @@ fn lazy_search_equals_whole_file_search() {
             threshold,
         )
         .unwrap();
-        let whole = VectorSidecar::open(f.clone()).unwrap();
         let lazy = LazyVectorSidecar::from_sections(&lazy_sections(&f)).unwrap();
         let resident = LazyVectorSidecar::open(f.clone()).unwrap();
-        assert_eq!(lazy.list_count(), whole.list_count());
+        assert_eq!(lazy.list_count(), resident.list_count());
         assert!(lazy.resident_bytes() < to_u64(f.len()));
-        let codes_len = to_u64(whole.len() * 12);
+        let codes_len = to_u64(resident.len() * 12);
         let mut seed = 11u64;
         let mut gap_bytes_checked = 0usize;
         for round in 0..40usize {
@@ -264,39 +294,23 @@ fn lazy_search_equals_whole_file_search() {
                 nprobe: [None, Some(1), Some(3), Some(1000)][round % 4],
             };
             let cand = [0usize, 1, 10, 2000][round % 4];
-            let want = whole.search_with_stats(&q, &g, cand, options, ids).unwrap();
-            let ranges = lazy.search_fetch_ranges(&q, &g, cand, options).unwrap();
+            let want = search(&resident, &q, &g, cand, options).unwrap();
+            if want.lists_probed == 0 {
+                assert_eq!(want.hits, brute(&v, &q, &g, cand));
+            }
+            let plan = lazy.plan(&q, &g, cand, options).unwrap();
+            assert_eq!(plan.lists_probed(), want.lists_probed);
+            let ranges = lazy.plan_fetch_ranges(&plan, &g).unwrap();
             let fetched_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
             assert!(fetched_bytes <= codes_len);
             if want.lists_probed > 0 && options.nprobe == Some(1) {
                 assert!(fetched_bytes < codes_len, "round {round}");
             }
             let fetched = fetch(&f, ranges.clone());
-            let got = lazy
-                .search_with_stats(&q, &g, cand, options, &fetched, ids)
-                .unwrap();
+            let got = lazy.search_planned(&plan, &q, &g, &fetched, ids).unwrap();
             assert_eq!(got, want, "threshold {threshold}, round {round}");
-            let plan = lazy.plan(&q, &g, cand, options).unwrap();
-            assert_eq!(plan.lists_probed(), want.lists_probed);
-            assert_eq!(lazy.plan_fetch_ranges(&plan, &g).unwrap(), ranges);
-            assert_eq!(
-                lazy.search_planned(&plan, &q, &g, &fetched, ids).unwrap(),
-                want
-            );
-            assert!(resident
-                .search_fetch_ranges(&q, &g, cand, options)
-                .unwrap()
-                .is_empty());
-            assert_eq!(
-                resident
-                    .search_with_stats(&q, &g, cand, options, &FetchedRanges::new(), ids)
-                    .unwrap(),
-                want
-            );
             if !want.hits.is_empty() {
-                assert_unfetched(|| {
-                    lazy.search_with_stats(&q, &g, cand, options, &FetchedRanges::new(), ids)
-                });
+                assert_unfetched(|| lazy.search_planned(&plan, &q, &g, &FetchedRanges::new(), ids));
                 let pieces: Vec<_> = fetched
                     .pieces()
                     .enumerate()
@@ -309,9 +323,7 @@ fn lazy_search_equals_whole_file_search() {
                     })
                     .collect();
                 let bad = FetchedRanges::from_pieces(pieces).unwrap();
-                let err = lazy
-                    .search_with_stats(&q, &g, cand, options, &bad, ids)
-                    .unwrap_err();
+                let err = lazy.search_planned(&plan, &q, &g, &bad, ids).unwrap_err();
                 assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
                 let filler = fetched.pieces().find_map(|(s, b)| {
                     (s..s + to_u64(b.len())).find(|x| !ranges.iter().any(|r| r.contains(x)))
@@ -329,9 +341,7 @@ fn lazy_search_equals_whole_file_search() {
                         })
                         .collect();
                     let gap = FetchedRanges::from_pieces(pieces).unwrap();
-                    let got = lazy
-                        .search_with_stats(&q, &g, cand, options, &gap, ids)
-                        .unwrap();
+                    let got = lazy.search_planned(&plan, &q, &g, &gap, ids).unwrap();
                     assert_eq!(got, want, "threshold {threshold}, round {round}");
                     gap_bytes_checked += 1;
                 }
@@ -340,12 +350,13 @@ fn lazy_search_equals_whole_file_search() {
         assert!(gap_bytes_checked > 0, "no coalescing gap exercised");
         let g: RoaringBitmap = (0..900).collect();
         let opts = VectorSearchOptions::default();
-        assert!(lazy
-            .search_fetch_ranges(&[1; 3], &g, 5, opts)
-            .unwrap()
-            .is_empty());
         assert_eq!(
-            lazy.search_with_stats(&[1; 3], &g, 5, opts, &FetchedRanges::new(), ids)
+            lazy.plan(&[1; 3], &g, 5, opts).unwrap_err().code(),
+            normadb_types::ErrorCode::InvalidRequest
+        );
+        let plan = lazy.plan(&[1; 12], &g, 5, opts).unwrap();
+        assert_eq!(
+            lazy.search_planned(&plan, &[1; 3], &g, &FetchedRanges::new(), ids)
                 .unwrap_err()
                 .code(),
             normadb_types::ErrorCode::InvalidRequest
@@ -369,12 +380,12 @@ fn rejects_bad_input() {
 #[test]
 fn empty_space() {
     let f = build_vector(ContainerParams::default(), space(4), 3, &[]).unwrap();
-    let s = VectorSidecar::open(f).unwrap();
+    let s = LazyVectorSidecar::open(f).unwrap();
     assert!(s.is_empty());
     let g: RoaringBitmap = (0..3).collect();
-    assert!(s
-        .search(&[0; 4], &g, 5, VectorSearchOptions::default(), ids)
+    assert!(search(&s, &[0; 4], &g, 5, VectorSearchOptions::default())
         .unwrap()
+        .hits
         .is_empty());
 }
 
@@ -404,19 +415,20 @@ fn ivf_is_identical_across_thread_counts() {
         assert_eq!(c, c1, "{threads} threads");
         assert_eq!(f, f1, "{threads} threads");
     }
-    assert_eq!(VectorSidecar::open(f1).unwrap().centroids(), c1);
+    assert_eq!(centroids(&LazyVectorSidecar::open(f1).unwrap()), c1);
 }
 
 #[test]
 fn search_reports_lists_probed() {
     let v = data(640, 8, 4);
-    let ivf = VectorSidecar::open(
+    let ivf = LazyVectorSidecar::open(
         build_vector_with_ivf_threshold(ContainerParams::default(), space(8), 640, &v, 1).unwrap(),
     )
     .unwrap();
-    let flat =
-        VectorSidecar::open(build_vector(ContainerParams::default(), space(8), 640, &v).unwrap())
-            .unwrap();
+    let flat = LazyVectorSidecar::open(
+        build_vector(ContainerParams::default(), space(8), 640, &v).unwrap(),
+    )
+    .unwrap();
     let q = v[17].1.clone();
     let all: RoaringBitmap = (0..640).collect();
     let few: RoaringBitmap = (0..10).collect();
@@ -425,10 +437,8 @@ fn search_reports_lists_probed() {
         exact_threshold,
         nprobe,
     };
-    let probed = |s: &VectorSidecar, g: &RoaringBitmap, o: VectorSearchOptions| {
-        let r = s.search_with_stats(&q, g, 25, o, ids).unwrap();
-        assert_eq!(r.hits, s.search(&q, g, 25, o, ids).unwrap());
-        r.lists_probed
+    let probed = |s: &LazyVectorSidecar, g: &RoaringBitmap, o: VectorSearchOptions| {
+        search(s, &q, g, 25, o).unwrap().lists_probed
     };
     assert_eq!(probed(&flat, &all, opts(false, 0, None)), 0);
     assert_eq!(probed(&ivf, &all, opts(true, 0, None)), 0);
@@ -440,9 +450,7 @@ fn search_reports_lists_probed() {
     assert_eq!(probed(&ivf, &all, opts(false, 0, Some(3))), 3);
     assert_eq!(probed(&ivf, &all, opts(false, 0, Some(0))), 1);
     assert_eq!(probed(&ivf, &all, opts(false, 0, Some(1000))), 64);
-    let r = ivf
-        .search_with_stats(&q, &all, 0, opts(false, 0, None), ids)
-        .unwrap();
+    let r = search(&ivf, &q, &all, 0, opts(false, 0, None)).unwrap();
     assert_eq!((r.hits.len(), r.lists_probed), (0, 0));
 }
 
@@ -493,7 +501,7 @@ fn bounded_top_k_equals_scoring_every_slot() {
                 (PassageOrd::new(p), c)
             })
             .collect();
-        let flat = VectorSidecar::open(
+        let flat = LazyVectorSidecar::open(
             build_vector(
                 ContainerParams::default(),
                 space(u32::try_from(dim).unwrap()),
@@ -503,7 +511,7 @@ fn bounded_top_k_equals_scoring_every_slot() {
             .unwrap(),
         )
         .unwrap();
-        let ivf = VectorSidecar::open(
+        let ivf = LazyVectorSidecar::open(
             build_vector_with_ivf_threshold(
                 ContainerParams::default(),
                 space(u32::try_from(dim).unwrap()),
@@ -532,15 +540,16 @@ fn bounded_top_k_equals_scoring_every_slot() {
                     (&ivf, VectorSearchOptions::default()),
                     (&ivf, approx),
                 ] {
-                    let got = s.search(&q, &g, k, opts, ids).unwrap();
-                    let mut every = s.search(&q, &g, usize::MAX, opts, ids).unwrap();
+                    let got = search(s, &q, &g, k, opts).unwrap().hits;
+                    let mut every = search(s, &q, &g, usize::MAX, opts).unwrap().hits;
                     assert!(every.windows(2).all(|w| hit_order(&w[0], &w[1]).is_lt()));
                     every.truncate(k);
                     assert_eq!(got, every, "n = {n}, k = {k}, round = {round}");
                 }
                 assert_eq!(
-                    flat.search(&q, &g, k, VectorSearchOptions::default(), ids)
-                        .unwrap(),
+                    search(&flat, &q, &g, k, VectorSearchOptions::default())
+                        .unwrap()
+                        .hits,
                     brute(&v, &q, &g, k)
                 );
             }
@@ -626,7 +635,7 @@ fn streaming_ivf_build_is_byte_identical_across_threads_and_buckets() {
             .unwrap();
     let got = try_stream(tail.as_slice(), 24, 2560, 1, 512).unwrap();
     assert_same_file(&got, &want);
-    let s = VectorSidecar::open(got.read_to_vec().unwrap()).unwrap();
+    let s = LazyVectorSidecar::open(got.read_to_vec().unwrap()).unwrap();
     assert_eq!(s.list_count(), 64);
     assert_eq!(s.len(), tail.len());
 

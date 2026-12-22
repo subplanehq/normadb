@@ -75,9 +75,9 @@ impl WalkedPostings {
 /// [`Self::load_dlen_pages`] for [`Self::doc_len`].
 #[derive(Clone, Debug)]
 pub struct LazyLexicalSidecar {
-    dict: LexicalDict,
+    pub(super) dict: LexicalDict,
     pub(super) dlen: PagedU32,
-    post: Section,
+    pub(super) post: Section,
     positions: Option<(PositionsIndex, Section)>,
 }
 
@@ -127,7 +127,7 @@ impl LazyLexicalSidecar {
     ///
     /// # Errors
     ///
-    /// As [`LexicalSidecar::open`](crate::lexical::LexicalSidecar::open).
+    /// As [`NrmxSections::open`] and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }
@@ -219,7 +219,8 @@ impl LazyLexicalSidecar {
         self.dlen.get(p.index(), pages)
     }
 
-    /// As [`LexicalSidecar::lookup_term`](crate::lexical::LexicalSidecar::lookup_term).
+    /// The dictionary entry of a term: a binary search over the block
+    /// index, then a scan of at most 64 entries.
     ///
     /// # Errors
     ///
@@ -269,7 +270,8 @@ impl LazyLexicalSidecar {
         pos.fetch_range(bounds)
     }
 
-    /// As [`LexicalSidecar::phrase_passages`](crate::lexical::LexicalSidecar::phrase_passages),
+    /// The passages of `eligible` in which the terms of `phrase` occur at
+    /// consecutive positions, in order,
     /// reading a remote `post` and `pos` from `fetched` (the ranges of
     /// [`Self::posting_fetch_range`] and [`Self::positions_fetch_range`] of
     /// every term of `phrase`, verified by the caller).
@@ -304,7 +306,8 @@ impl LazyLexicalSidecar {
             .fetch_range(posting_bounds(info, self.post.len())?)
     }
 
-    /// As [`LexicalSidecar::for_each_eligible_posting`](crate::lexical::LexicalSidecar::for_each_eligible_posting), reading a remote
+    /// Calls `f(passage, tf)` for every posting of a term whose passage is
+    /// in `eligible`, in ascending `PassageOrd` order, reading a remote
     /// `post` from `fetched` (the range of [`Self::posting_fetch_range`],
     /// verified by the caller).
     ///

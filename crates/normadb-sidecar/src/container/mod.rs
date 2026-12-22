@@ -38,7 +38,8 @@
 //! prefix of the file (its length is [`NrmxLayout::prefix_len`]); the caller
 //! then fetches only the sections it needs with
 //! [`NrmxLayout::section_range`] and assembles them with
-//! [`NrmxReader::from_sections`], which verifies the CRC32C of each one.
+//! [`NrmxSections::new`](crate::lazy::NrmxSections::new), which verifies
+//! the CRC32C of each one.
 
 mod bitmaps;
 mod reader;
@@ -51,9 +52,9 @@ mod tests;
 pub use bitmaps::{BitmapDirectory, BitmapDirectoryBuilder};
 pub use reader::{NrmxLayout, NrmxReader};
 pub use types::{
-    accepted_kind_versions, is_stale_sidecar, stale_error, ContainerParams, KindVersion,
-    NrmxHeader, SectionEntry, SidecarKind, StaleSidecar, ALIGN, CONTAINER_VERSION, HEADER_LEN,
-    KIND_VERSION, LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION, MAGIC, MAX_NAME_LEN,
-    SECTION_ENTRY_LEN, STALE_SIDECAR_RULE,
+    is_stale_sidecar, stale_error, ContainerParams, KindVersion, NrmxHeader, SectionEntry,
+    SidecarKind, StaleSidecar, ALIGN, CONTAINER_VERSION, HEADER_LEN, KIND_VERSION,
+    LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION, MAGIC, MAX_NAME_LEN, SECTION_ENTRY_LEN,
+    STALE_SIDECAR_RULE,
 };
 pub use writer::{NrmxWriter, SectionSpool, StreamingNrmxWriter};

@@ -1,7 +1,40 @@
+use std::collections::BTreeMap;
+
 use super::*;
+use crate::lazy::testing::{drive, section, sections_without};
 use crate::lazy::FetchedRanges;
 use crate::paged::Search;
 use normadb_arith::hash::sha256;
+
+fn lookup(u: &LazyUriSidecar, uri: &str) -> Option<NodeId> {
+    match u.lookup(uri, &FetchedRanges::new(), 1).unwrap() {
+        Search::Done(n) => n,
+        Search::Fetch(r) => panic!("a resident lookup asked for {r:?}"),
+    }
+}
+
+/// Every `(uri, node)` stored in `ustr`, in file order.
+fn entries(f: &[u8]) -> Vec<(String, NodeId)> {
+    let ustr = section(f, "ustr");
+    let (mut out, mut buf, mut pos) = (Vec::new(), Vec::new(), 0);
+    while pos < ustr.len() {
+        let d = decode(&ustr, pos, &mut buf).unwrap();
+        let uri = String::from_utf8(buf.clone()).unwrap();
+        out.push((uri, NodeId::new(d.node).unwrap()));
+        pos = d.next;
+    }
+    out
+}
+
+/// Checks that `f` stores exactly `uris`, and that the reader lists their
+/// nodes in URI order.
+fn assert_stores(u: &LazyUriSidecar, f: &[u8], uris: &[(String, NodeId)]) {
+    let mut want = uris.to_vec();
+    want.sort();
+    assert_eq!(entries(f), want);
+    let nodes: Vec<NodeId> = want.iter().map(|(_, n)| *n).collect();
+    assert_eq!(paged_prefix(u, f, "", 1), nodes);
+}
 
 fn sample() -> Vec<(String, NodeId)> {
     (1..=100u32)
@@ -30,10 +63,10 @@ fn sample() -> Vec<(String, NodeId)> {
 fn lookup_every_uri() {
     let s = sample();
     let f = build_uri(ContainerParams::default(), &s).unwrap();
-    let u = UriSidecar::open(f).unwrap();
-    assert_eq!(u.block_count(), 103usize.div_ceil(32));
+    let u = LazyUriSidecar::open(f.clone()).unwrap();
+    assert_eq!(section(&f, "uidx").len() / 8, 103usize.div_ceil(32));
     for (uri, n) in &s {
-        assert_eq!(u.lookup(uri).unwrap(), Some(*n), "{uri}");
+        assert_eq!(lookup(&u, uri), Some(*n), "{uri}");
     }
     for miss in [
         "",
@@ -43,22 +76,19 @@ fn lookup_every_uri() {
         "https://law.example.org/us/usc/title-001/section/1x",
         "zzz",
     ] {
-        assert_eq!(u.lookup(miss).unwrap(), None, "{miss}");
+        assert_eq!(lookup(&u, miss), None, "{miss}");
     }
-    let mut want: Vec<(String, NodeId)> = s;
-    want.sort();
-    assert_eq!(u.entries().unwrap(), want);
+    assert_stores(&u, &f, &s);
 }
 
 #[test]
 fn front_coding_shares_prefixes() {
     let s = sample();
     let f = build_uri(ContainerParams::default(), &s).unwrap();
-    let r = NrmxReader::open(f).unwrap();
-    let ustr = r.section("ustr").unwrap();
+    let ustr = section(&f, "ustr");
     let raw: usize = s.iter().map(|(u, _)| u.len() + 8).sum();
     assert!(ustr.len() < raw / 2, "{} vs {}", ustr.len(), raw);
-    let uidx = r.section("uidx").unwrap();
+    let uidx = section(&f, "uidx");
     for b in 0..uidx.len() / 8 {
         let off = u64_at(&uidx, b) as usize;
         assert_eq!(rd_u16(&ustr, off), 0);
@@ -68,12 +98,14 @@ fn front_coding_shares_prefixes() {
 #[test]
 fn bloom_negative_short_circuits() {
     let f = build_uri(ContainerParams::default(), &sample()).unwrap();
-    let u = UriSidecar::open(f).unwrap();
+    let ufilt = BloomFilter::from_bytes(&section(&f, "ufilt")).unwrap();
+    let u = LazyUriSidecar::from_sections(&sections_without(&f, &["ustr"])).unwrap();
+    assert!(u.is_paged());
     let miss = (0..1000)
         .map(|i| format!("urn:absent:{i}"))
-        .find(|m| !u.ufilt.may_contain_bytes(m.as_bytes()))
+        .find(|m| !ufilt.may_contain_bytes(m.as_bytes()))
         .unwrap();
-    assert_eq!(u.lookup(&miss).unwrap(), None);
+    assert_eq!(lookup(&u, &miss), None);
 }
 
 #[test]
@@ -92,8 +124,8 @@ fn deterministic_and_rejects_duplicates() {
 #[test]
 fn empty() {
     let f = build_uri(ContainerParams::default(), &[]).unwrap();
-    let u = UriSidecar::open(f).unwrap();
-    assert_eq!(u.lookup("x").unwrap(), None);
+    let u = LazyUriSidecar::open(f).unwrap();
+    assert_eq!(lookup(&u, "x"), None);
 }
 
 #[test]
@@ -107,17 +139,15 @@ fn zero_copy_block_search_over_many_blocks() {
         })
         .collect();
     let f = build_uri(ContainerParams::default(), &uris).unwrap();
-    let s = UriSidecar::open(f).unwrap();
-    assert!(s.block_count() > 30);
-    let mut sorted = uris.clone();
-    sorted.sort();
-    assert_eq!(s.entries().unwrap(), sorted);
+    let s = LazyUriSidecar::open(f.clone()).unwrap();
+    assert!(section(&f, "uidx").len() / 8 > 30);
+    assert_stores(&s, &f, &uris);
     for (u, n) in &uris {
-        assert_eq!(s.lookup(u).unwrap(), Some(*n), "{u}");
-        assert_eq!(s.lookup(&format!("{u}~")).unwrap(), None);
+        assert_eq!(lookup(&s, u), Some(*n), "{u}");
+        assert_eq!(lookup(&s, &format!("{u}~")), None);
     }
-    assert_eq!(s.lookup("").unwrap(), None);
-    assert_eq!(s.lookup("urn:x:000/0!").unwrap(), None);
+    assert_eq!(lookup(&s, ""), None);
+    assert_eq!(lookup(&s, "urn:x:000/0!"), None);
 }
 
 fn many_uris() -> Vec<(String, NodeId)> {
@@ -139,18 +169,18 @@ fn paged(f: &[u8]) -> LazyUriSidecar {
 }
 
 fn paged_lookup(u: &LazyUriSidecar, f: &[u8], uri: &str, granule: u64) -> (Option<NodeId>, usize) {
-    crate::lazy::testing::drive(f, |k| u.lookup(uri, k, granule)).unwrap()
+    drive(f, |k| u.lookup(uri, k, granule)).unwrap()
 }
 
 const GRANULES: [u64; 4] = [1, 97, 4096, 262_144];
 
 #[test]
-fn paged_uri_lookups_match_the_whole_file() {
+fn paged_uri_lookups_match_resident_ones() {
     let uris = many_uris();
     let f = build_uri(ContainerParams::default(), &uris).unwrap();
-    let whole = UriSidecar::open(f.clone()).unwrap();
     let resident = LazyUriSidecar::open(f.clone()).unwrap();
     assert!(!resident.is_paged());
+    let by_uri: BTreeMap<&str, NodeId> = uris.iter().map(|(u, n)| (u.as_str(), *n)).collect();
     let mut sorted: Vec<String> = uris.iter().map(|(u, _)| u.clone()).collect();
     sorted.sort();
     let per_page = URI_BLOCK * URI_PAGE_BLOCKS;
@@ -179,11 +209,7 @@ fn paged_uri_lookups_match_the_whole_file() {
     );
     let u = paged(&f);
     assert!(u.is_paged());
-    let ustr = NrmxReader::open(f.clone())
-        .unwrap()
-        .section("ustr")
-        .unwrap()
-        .len() as u64;
+    let ustr = section(&f, "ustr").len() as u64;
     assert!(
         u.resident_bytes() * 20 < ustr,
         "{} vs {ustr}",
@@ -191,10 +217,10 @@ fn paged_uri_lookups_match_the_whole_file() {
     );
     for granule in GRANULES {
         for p in &probes {
-            let want = whole.lookup(p).unwrap();
+            let want = by_uri.get(p.as_str()).copied();
             assert_eq!(paged_lookup(&u, &f, p, granule).0, want, "{p:?} {granule}");
             assert_eq!(
-                crate::lazy::testing::drive(&f, |k| resident.lookup(p, k, granule)).unwrap(),
+                drive(&f, |k| resident.lookup(p, k, granule)).unwrap(),
                 (want, 0),
                 "{p:?}"
             );
@@ -243,13 +269,11 @@ fn a_uri_lookup_fetches_only_the_granules_it_reads() {
 }
 
 fn paged_prefix(u: &LazyUriSidecar, f: &[u8], prefix: &str, granule: u64) -> Vec<NodeId> {
-    crate::lazy::testing::drive(f, |k| u.prefix_nodes(prefix, k, granule))
-        .unwrap()
-        .0
+    drive(f, |k| u.prefix_nodes(prefix, k, granule)).unwrap().0
 }
 
 fn page_count(u: &LazyUriSidecar, f: &[u8], prefix: &str, granule: u64) -> usize {
-    crate::lazy::testing::drive(f, |k| u.prefix_page_count(prefix, k, granule))
+    drive(f, |k| u.prefix_page_count(prefix, k, granule))
         .unwrap()
         .0
 }
@@ -316,7 +340,7 @@ fn damaged_uri_blocks_are_corrupt() {
     g[ustr.start as usize + 1] ^= 0x04;
     let u = paged(&g);
     let first = sorted_first(&uris);
-    let err = crate::lazy::testing::drive(&g, |k| u.lookup(&first, k, 64)).unwrap_err();
+    let err = drive(&g, |k| u.lookup(&first, k, 64)).unwrap_err();
     assert_eq!(err.code(), normadb_types::ErrorCode::Corrupt);
     for at in [0usize, 5, 40_000, 70_000] {
         let mut g = f.clone();

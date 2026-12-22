@@ -45,24 +45,6 @@ pub struct HintEntry {
     pub hmask: u64,
 }
 
-impl HintEntry {
-    /// The earliest known `asserted_at`, `None` when every edge is undated.
-    #[must_use]
-    #[inline]
-    pub fn earliest_asserted(&self) -> Option<Day> {
-        (self.hast != HAST_UNDATED).then_some(Day(self.hast))
-    }
-
-    /// Whether the hint proves the node has no negative treatment at
-    /// `(day, cutoff)` in this segment: `day < hday`, or the cutoff is
-    /// bounded and earlier than `hast` (always for an undated-only node).
-    #[must_use]
-    #[inline]
-    pub fn excludes(&self, day: Day, cutoff: Option<Day>) -> bool {
-        day < self.hday || cutoff.is_some_and(|a| a.0 < self.hast)
-    }
-}
-
 /// Accumulates hints for one segment.
 #[derive(Clone, Debug, Default)]
 pub struct HintsBuilder {
@@ -278,6 +260,13 @@ mod tests {
         }
     }
 
+    /// Whether the hint proves the node has no negative treatment at
+    /// `(day, cutoff)` in this segment: `day < hday`, or the cutoff is
+    /// bounded and earlier than `hast` (always for an undated-only node).
+    fn excludes(h: &HintEntry, day: Day, cutoff: Option<Day>) -> bool {
+        day < h.hday || cutoff.is_some_and(|a| a.0 < h.hast)
+    }
+
     #[test]
     fn hints_from_edges() {
         let pack = DomainPack::parse(include_str!("../../../packs/legal.pack.toml")).unwrap();
@@ -300,7 +289,6 @@ mod tests {
         assert_eq!((h9.hday, h9.hmask, h9.hast), (Day(300), 0b110, 1001));
         let h4 = h.lookup(NodeId::new(4).unwrap()).unwrap();
         assert_eq!((h4.hday, h4.hmask, h4.hast), (Day(700), 0b1, 1004));
-        assert_eq!(h4.earliest_asserted(), Some(Day(1004)));
         assert_eq!(h.lookup(NodeId::new(1).unwrap()), None);
         let mut rev = edges;
         rev.reverse();
@@ -329,15 +317,14 @@ mod tests {
         let h = HintsSidecar::open(f).unwrap();
         let h9 = h.lookup(NodeId::new(9).unwrap()).unwrap();
         assert_eq!(h9.hast, HAST_UNDATED);
-        assert_eq!(h9.earliest_asserted(), None);
         assert_eq!(h9.hday, Day(300));
-        assert!(h9.excludes(Day(400), Some(Day(i32::MAX - 1))));
-        assert!(!h9.excludes(Day(400), None));
-        assert!(h9.excludes(Day(299), None));
+        assert!(excludes(&h9, Day(400), Some(Day(i32::MAX - 1))));
+        assert!(!excludes(&h9, Day(400), None));
+        assert!(excludes(&h9, Day(299), None));
         let h4 = h.lookup(NodeId::new(4).unwrap()).unwrap();
         assert_eq!((h4.hday, h4.hast), (Day(10), 50));
-        assert!(h4.excludes(Day(20), Some(Day(49))));
-        assert!(!h4.excludes(Day(20), Some(Day(50))));
+        assert!(excludes(&h4, Day(20), Some(Day(49))));
+        assert!(!excludes(&h4, Day(20), Some(Day(50))));
         assert!(h.lookup(NodeId::new(6).unwrap()).is_none());
         assert_eq!(h.iter().map(|x| x.0).collect::<Vec<_>>(), vec![4, 9]);
         assert_eq!(h9.hast.min(50), 50);

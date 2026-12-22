@@ -14,9 +14,7 @@ use super::types::{
 };
 
 /// The resident part of a vector sidecar: every section but `codes`,
-/// validated. Shared by [`VectorSidecar`](crate::vector::VectorSidecar) (whole file) and
-/// [`LazyVectorSidecar`](crate::vector::LazyVectorSidecar) (`codes` range-read), so both plan and score a
-/// search with the same code.
+/// validated.
 #[derive(Clone, Debug)]
 pub(super) struct VectorHead {
     pub(super) space: VectorSpaceParams,
@@ -165,10 +163,6 @@ impl VectorHead {
         }
         let s = u32_at(&self.slot, i);
         (s != NO_SLOT).then(|| ux(s))
-    }
-
-    pub(super) fn passage_at(&self, slot: usize) -> Option<PassageOrd> {
-        (slot < self.n).then(|| PassageOrd::new(u32_at(&self.pord, slot)))
     }
 
     pub(super) fn list_slots(&self, j: usize) -> std::ops::Range<usize> {
@@ -326,7 +320,7 @@ impl VectorHead {
     }
 
     /// Scores the slots of `plan`, reading each code through `code`, and
-    /// keeps the best `candidate_count` (see [`VectorSidecar::search`](crate::vector::VectorSidecar::search)).
+    /// keeps the best `candidate_count` in [`hit_order`].
     pub(super) fn search<'c>(
         &self,
         plan: &SearchPlan,

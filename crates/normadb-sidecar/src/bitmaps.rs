@@ -40,11 +40,6 @@ pub const KEY_ASSERTION_UNKNOWN: &str = "assertion/unknown";
 pub fn key_kind(kind: &str) -> String {
     format!("kind/{kind}")
 }
-/// The `class/` key.
-#[must_use]
-pub fn key_class(class: &str) -> String {
-    format!("class/{class}")
-}
 /// The `scope/` key (`scope/` for the global scope).
 #[must_use]
 pub fn key_scope(scope: &str) -> String {
@@ -74,11 +69,6 @@ pub fn key_acl(acl_set_id: u32) -> String {
 #[must_use]
 pub fn key_flag(flag: &str) -> String {
     format!("flag/{flag}")
-}
-/// The `auth/` key.
-#[must_use]
-pub fn key_auth(level: u16) -> String {
-    format!("auth/{level}")
 }
 /// The `facet/` key.
 #[must_use]

@@ -8,7 +8,7 @@ use super::types::{TermInfo, BLOCK_HEADER_LEN, POSTING_BLOCK};
 /// A forward cursor over one posting list, able to skip whole blocks by
 /// their `last_doc`.
 #[derive(Debug)]
-pub struct PostingsCursor<'a> {
+pub(super) struct PostingsCursor<'a> {
     pub(super) data: &'a [u8],
     pub(super) pos: usize,
     pub(super) prev: i64,
@@ -122,7 +122,7 @@ impl<'a> PostingsCursor<'a> {
     /// # Errors
     ///
     /// `corrupt` when the next posting block is malformed.
-    pub fn next_posting(&mut self) -> Result<Option<(PassageOrd, u32)>> {
+    pub(super) fn next_posting(&mut self) -> Result<Option<(PassageOrd, u32)>> {
         if self.idx >= self.docs.len() && !self.load_block()? {
             return Ok(None);
         }
@@ -142,7 +142,7 @@ impl<'a> PostingsCursor<'a> {
     /// # Errors
     ///
     /// `corrupt` when a posting block is malformed.
-    pub fn advance_to(&mut self, target: PassageOrd) -> Result<Option<(PassageOrd, u32)>> {
+    pub(super) fn advance_to(&mut self, target: PassageOrd) -> Result<Option<(PassageOrd, u32)>> {
         let t = target.get();
         loop {
             if let (true, Some(&last)) = (self.idx < self.docs.len(), self.docs.last()) {
@@ -167,13 +167,5 @@ impl<'a> PostingsCursor<'a> {
             }
             self.load_block()?;
         }
-    }
-}
-
-impl Iterator for PostingsCursor<'_> {
-    type Item = Result<(PassageOrd, u32)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_posting().transpose()
     }
 }

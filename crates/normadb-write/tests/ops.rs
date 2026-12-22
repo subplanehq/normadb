@@ -64,7 +64,7 @@ async fn state_patches_accumulate() {
     assert_eq!(p.path, layout::patch_path(seg_id, c1.tx));
     let patch = patch_of(&db, &seg).await.unwrap();
     assert_eq!(patch.tx(), c1.tx);
-    assert_eq!(patch.override_count(), 1);
+    assert_eq!(patch.len(), 1);
     let rows = rows_of(&db, &seg).await;
     let ord1 = rows
         .find_version_ord(VersionId::new(v(&o, "v1")).unwrap())
@@ -72,7 +72,7 @@ async fn state_patches_accumulate() {
     let ord2 = rows
         .find_version_ord(VersionId::new(v(&o, "v2")).unwrap())
         .unwrap();
-    assert_eq!(patch.get_override(ord1).unwrap().flags & mask, mask);
+    assert_eq!(patch.get(ord1).unwrap().state.flags & mask, mask);
 
     let c2 = db
         .ok(&B::new().change("version", v(&o, "v2"), json!({"valid_to": "2020-01-01"})))
@@ -84,9 +84,9 @@ async fn state_patches_accumulate() {
         layout::patch_path(seg_id, c2.tx)
     );
     let patch = patch_of(&db, &seg).await.unwrap();
-    assert_eq!(patch.override_count(), 2);
-    assert_eq!(patch.get_override(ord1).unwrap().flags & mask, mask);
-    let o2 = patch.get_override(ord2).unwrap();
+    assert_eq!(patch.len(), 2);
+    assert_eq!(patch.get(ord1).unwrap().state.flags & mask, mask);
+    let o2 = patch.get(ord2).unwrap().state;
     assert_eq!(o2.valid_to.to_string(), "2020-01-01");
     assert!(!o2.gone);
 
@@ -98,7 +98,7 @@ async fn state_patches_accumulate() {
     let patch = patch_of(&db, &seg).await.unwrap();
     let eord = rows.find_edge_ord(e).unwrap();
     assert!(patch.is_edge_tombstoned(eord));
-    assert_eq!(patch.override_count(), 2);
+    assert_eq!(patch.len(), 2);
 
     let other = db
         .ok(&B::new()
@@ -271,7 +271,7 @@ async fn erase_is_immediately_gone_in_the_patch() {
     let patch = patch_of(&db, &seg).await.unwrap();
     let rows = rows_of(&db, &seg).await;
     let ord = rows.find_version_ord(r).unwrap();
-    assert!(patch.get_override(ord).unwrap().gone);
+    assert!(patch.get(ord).unwrap().state.gone);
 
     let log = db.changes(er.tx).await;
     assert!(log
@@ -302,8 +302,9 @@ async fn erase_through_a_batch_reports_immediate_erasures() {
         patch_of(&db, &seg)
             .await
             .unwrap()
-            .get_override(ord)
+            .get(ord)
             .unwrap()
+            .state
             .gone
     );
 }
@@ -429,7 +430,7 @@ async fn layout_pack_change_swaps_sidecars_and_bumps_the_epoch() {
     }
     let seg = m.segment(o.segments[0]).unwrap();
     assert_eq!(seg.patch.as_ref().unwrap().tx, m.tx);
-    assert_eq!(patch_of(&db, seg).await.unwrap().override_count(), 1);
+    assert_eq!(patch_of(&db, seg).await.unwrap().len(), 1);
 
     db.ok(&B::new()
         .node("/s/8", "section", json!({}))

@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
-use normadb_types::{ErrorCode, PassageOrd};
+use normadb_types::ErrorCode;
 use roaring::RoaringBitmap;
 
+use super::cursor::PostingsCursor;
+use super::positions::{eligible_positions, PositionsIndex};
 use super::*;
 use crate::container::{ContainerParams, NrmxReader, NrmxWriter, SidecarKind};
+use crate::lazy::testing::section;
+use crate::lazy::FetchedRanges;
 
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -74,6 +78,17 @@ fn rewrite(f: &[u8], name: &str, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     w.finish().unwrap()
 }
 
+/// The positions stored for every posting of a term.
+fn read_positions(f: &[u8], terms: u32, info: &TermInfo) -> BTreeMap<u32, Vec<u32>> {
+    let (post, pos) = (section(f, "post"), section(f, "pos"));
+    let index = PositionsIndex::validate(section(f, "pidx"), terms, pos.len()).unwrap();
+    let at = info.post_off as usize;
+    let cursor = PostingsCursor::over(&post[at..at + info.post_len as usize], info);
+    let mut every = RoaringBitmap::new();
+    every.insert_range(0..100_000);
+    eligible_positions(cursor, &pos[index.bounds(info).unwrap()], &every).unwrap()
+}
+
 #[test]
 fn positions_add_two_sections_and_change_nothing_else() {
     let passages = corpus(7, 300);
@@ -88,14 +103,14 @@ fn positions_add_two_sections_and_change_nothing_else() {
     for name in SidecarKind::Lexical.section_names() {
         assert_eq!(p[*name], w[*name], "{name}");
     }
-    assert!(!LexicalSidecar::open(plain).unwrap().has_positions());
-    let l = LexicalSidecar::open(with).unwrap();
+    assert!(!LazyLexicalSidecar::open(plain).unwrap().has_positions());
+    let l = LazyLexicalSidecar::open(with.clone()).unwrap();
     assert!(l.has_positions());
     for word in VOCAB {
         let Some(info) = l.lookup_term(word.as_bytes()).unwrap() else {
             continue;
         };
-        let mut want = Vec::new();
+        let mut want = BTreeMap::new();
         for (p, toks) in passages.iter().enumerate() {
             let at: Vec<u32> = toks
                 .iter()
@@ -104,10 +119,10 @@ fn positions_add_two_sections_and_change_nothing_else() {
                 .map(|(i, _)| u32::try_from(i).unwrap())
                 .collect();
             if !at.is_empty() {
-                want.push((PassageOrd::new(u32::try_from(p).unwrap()), at));
+                want.insert(u32::try_from(p).unwrap(), at);
             }
         }
-        assert_eq!(l.read_positions(&info).unwrap(), want, "{word}");
+        assert_eq!(read_positions(&with, l.term_count(), &info), want, "{word}");
     }
 }
 
@@ -121,7 +136,7 @@ fn phrase_passages_equal_a_brute_force_scan() {
         LexicalFormat::Positions,
     )
     .unwrap();
-    let whole = LexicalSidecar::open(f.clone()).unwrap();
+    let resident = LazyLexicalSidecar::open(f.clone()).unwrap();
     let lazy = LazyLexicalSidecar::from_sections(&lazy_sections(&f)).unwrap();
     assert!(lazy.has_positions());
     let mut st = 99u64;
@@ -135,7 +150,7 @@ fn phrase_passages_equal_a_brute_force_scan() {
             .collect();
         let infos: Option<Vec<TermInfo>> = phrase
             .iter()
-            .map(|t| whole.lookup_term(t.as_bytes()).unwrap())
+            .map(|t| resident.lookup_term(t.as_bytes()).unwrap())
             .collect();
         let want = brute_phrase(&passages, &phrase, &eligible);
         let Some(infos) = infos else {
@@ -143,7 +158,9 @@ fn phrase_passages_equal_a_brute_force_scan() {
             continue;
         };
         assert_eq!(
-            whole.phrase_passages(&infos, &eligible).unwrap(),
+            resident
+                .phrase_passages(&infos, &eligible, &FetchedRanges::new())
+                .unwrap(),
             want,
             "{phrase:?}"
         );
@@ -165,15 +182,16 @@ fn phrase_passages_equal_a_brute_force_scan() {
 fn phrase_matching_without_positions_is_corrupt() {
     let passages = corpus(3, 20);
     let f = build_lexical(ContainerParams::default(), &passages, LexicalFormat::Plain).unwrap();
-    let l = LexicalSidecar::open(f.clone()).unwrap();
-    let lazy = LazyLexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f).unwrap();
     let info = l.lookup_term(b"a").unwrap().unwrap();
     let all: RoaringBitmap = (0..20u32).collect();
-    let e = l.phrase_passages(&[info], &all).unwrap_err();
+    let e = l
+        .phrase_passages(&[info], &all, &FetchedRanges::new())
+        .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Corrupt);
     assert!(e.message().contains("no token positions"));
     assert_eq!(
-        lazy.positions_fetch_range(&info).unwrap_err().code(),
+        l.positions_fetch_range(&info).unwrap_err().code(),
         ErrorCode::Corrupt
     );
 }
@@ -189,11 +207,11 @@ fn damaged_positions_are_rejected_without_panicking() {
     .unwrap();
     let swapped = rewrite(&f, "pidx", |b| b[8] = 0);
     assert_eq!(
-        LexicalSidecar::open(swapped).unwrap_err().code(),
+        LazyLexicalSidecar::open(swapped).unwrap_err().code(),
         ErrorCode::Corrupt
     );
     let short = rewrite(&f, "pos", Vec::clear);
-    assert!(LexicalSidecar::open(short).is_err());
+    assert!(LazyLexicalSidecar::open(short).is_err());
     let all: RoaringBitmap = (0..200u32).collect();
     for at in 0..64usize {
         let damaged = rewrite(&f, "pos", |b| {
@@ -201,19 +219,21 @@ fn damaged_positions_are_rejected_without_panicking() {
                 *x = 0xff;
             }
         });
-        let l = LexicalSidecar::open(damaged).unwrap();
+        let l = LazyLexicalSidecar::open(damaged).unwrap();
         for a in VOCAB {
             for b in VOCAB {
                 let infos: Vec<TermInfo> = [a, b]
                     .iter()
                     .filter_map(|t| l.lookup_term(t.as_bytes()).unwrap())
                     .collect();
-                let _ = l.phrase_passages(&infos, &all);
+                let _ = l.phrase_passages(&infos, &all, &FetchedRanges::new());
             }
         }
     }
-    let l = LexicalSidecar::open(f).unwrap();
+    let l = LazyLexicalSidecar::open(f).unwrap();
     let mut info = l.lookup_term(b"a").unwrap().unwrap();
     info.ordinal = u32::MAX;
-    assert!(l.phrase_passages(&[info], &all).is_err());
+    assert!(l
+        .phrase_passages(&[info], &all, &FetchedRanges::new())
+        .is_err());
 }

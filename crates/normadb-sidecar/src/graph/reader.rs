@@ -1,167 +1,15 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use normadb_types::{EdgeOrd, Lifecycle, MentionId, NodeId, Result};
+use normadb_types::{EdgeOrd, MentionId, NodeId, Result};
 
-use crate::container::{NrmxReader, SidecarKind};
+use crate::container::SidecarKind;
 use crate::lazy::{FetchedRanges, NrmxSections, Section};
 use crate::le::to_u64;
 
 use super::index::GraphIndex;
-use super::slice::{check_entries, entry_bytes, GraphSlice};
+use super::slice::{check_entries, decode_entries, entry_bytes};
 use super::types::{GraphEntry, ENTRY_LEN};
-use crate::SkipRun;
-
-/// A validated graph file.
-#[derive(Clone, Debug)]
-pub struct GraphSidecar {
-    idx: GraphIndex,
-    ents: Bytes,
-}
-
-impl GraphSidecar {
-    /// Opens and validates a whole file.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when `bytes` is not a valid container of this kind or any section fails validation.
-    pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
-        Self::from_reader(&NrmxReader::open(bytes)?)
-    }
-
-    /// Validates the sections of an opened container.
-    ///
-    /// # Errors
-    ///
-    /// `corrupt` when the container is of another kind or any section fails validation.
-    pub fn from_reader(reader: &NrmxReader) -> Result<Self> {
-        reader.expect_kind(SidecarKind::Graph)?;
-        let ents = reader.section("ents")?;
-        let idx = GraphIndex::validate(
-            reader.section("nodes")?,
-            reader.section("offs")?,
-            ents.len(),
-            Some(&ents),
-            reader.section("skip")?,
-            &reader.section("nfilt")?,
-            reader.section("ment")?,
-        )?;
-        Ok(Self { idx, ents })
-    }
-
-    /// `M`: the number of nodes with adjacency.
-    #[must_use]
-    #[inline]
-    pub fn node_count(&self) -> usize {
-        self.idx.m
-    }
-
-    /// The total number of entries.
-    #[must_use]
-    #[inline]
-    pub fn entry_count(&self) -> usize {
-        self.idx.n
-    }
-
-    /// The node at a node index.
-    #[must_use]
-    #[inline]
-    pub fn node_at(&self, node_index: usize) -> Option<NodeId> {
-        self.idx.node_at(node_index)
-    }
-
-    /// False if the node certainly has no adjacency in this file.
-    #[must_use]
-    #[inline]
-    pub fn may_contain_node(&self, nid: NodeId) -> bool {
-        self.idx.may_contain_node(nid)
-    }
-
-    /// The index of a node in `nodes`.
-    #[must_use]
-    pub fn node_index(&self, nid: NodeId) -> Option<usize> {
-        self.idx.node_index(nid)
-    }
-
-    #[inline]
-    fn slice_at(&self, node_index: usize) -> GraphSlice<'_> {
-        GraphSlice {
-            bytes: self
-                .ents
-                .get(self.idx.slice_range(node_index))
-                .unwrap_or_default(),
-        }
-    }
-
-    /// The node's slice, in priority order (empty if the node is absent).
-    #[must_use]
-    #[inline]
-    pub fn node_entries(&self, nid: NodeId) -> GraphSlice<'_> {
-        self.node_index(nid)
-            .map(|i| self.slice_at(i))
-            .unwrap_or_default()
-    }
-
-    /// The skip runs of a node, if it has a skip table.
-    #[inline]
-    #[must_use]
-    pub fn skip_runs(&self, nid: NodeId) -> Option<Vec<SkipRun>> {
-        self.idx
-            .skip_runs_at(self.node_index(nid)?)
-            .map(Iterator::collect)
-    }
-
-    /// The node's entries whose kind is in `kinds` and lifecycle is in
-    /// `lifecycles`, in slice order. An empty filter list admits everything.
-    /// Uses the skip table when the node has one.
-    pub fn node_entries_filtered(
-        &self,
-        nid: NodeId,
-        kinds: &[u16],
-        lifecycles: &[Lifecycle],
-    ) -> Vec<GraphEntry> {
-        let Some(ni) = self.node_index(nid) else {
-            return Vec::new();
-        };
-        let (ranges, filter) = self.idx.filtered_ranges(ni, kinds, lifecycles);
-        let mut out = Vec::new();
-        for r in ranges {
-            let slice = GraphSlice {
-                bytes: self.ents.get(r).unwrap_or_default(),
-            };
-            push_filtered(&mut out, slice, filter, kinds, lifecycles);
-        }
-        out
-    }
-
-    /// The `EdgeOrd`s of edges whose target is the mention (`graph.out`).
-    #[must_use]
-    pub fn mention_edges(&self, mention: MentionId) -> Vec<EdgeOrd> {
-        self.idx.mention_edges(mention)
-    }
-}
-
-/// Appends the entries of `slice` to `out`, keeping only those that pass
-/// the filters when `filter` is set.
-fn push_filtered(
-    out: &mut Vec<GraphEntry>,
-    slice: GraphSlice<'_>,
-    filter: bool,
-    kinds: &[u16],
-    lifecycles: &[Lifecycle],
-) {
-    if filter {
-        let kind_ok = |k: u16| kinds.is_empty() || kinds.contains(&k);
-        let life_ok = |l: u8| lifecycles.is_empty() || lifecycles.iter().any(|x| x.as_u8() == l);
-        out.extend(
-            slice
-                .iter()
-                .filter(|e| kind_ok(e.kind) && life_ok(e.lifecycle)),
-        );
-    } else {
-        out.extend(slice.iter());
-    }
-}
 
 /// A graph file whose `ents` section may stay in the file
 /// ([`crate::lazy`]): `nodes`, `offs`, `skip`, `nfilt` and `ment` are
@@ -169,9 +17,7 @@ fn push_filtered(
 /// filtered by kind with a skip table, only the matching runs).
 ///
 /// A read is two calls: [`Self::node_fetch_ranges`] names the file ranges,
-/// then [`Self::node_entries`] decodes them. The entries are exactly those
-/// of [`GraphSidecar::node_entries`] (unfiltered) or
-/// [`GraphSidecar::node_entries_filtered`].
+/// then [`Self::node_entries`] decodes them.
 ///
 /// Opening validates the resident sections fully, but of a remote `ents`
 /// only its length: a malformed entry (a non-zero reserved byte, say) is
@@ -181,7 +27,7 @@ fn push_filtered(
 /// digests), so an entry that is never read cannot affect any result.
 #[derive(Clone, Debug)]
 pub struct LazyGraphSidecar {
-    idx: GraphIndex,
+    pub(super) idx: GraphIndex,
     ents: Section,
 }
 
@@ -216,7 +62,7 @@ impl LazyGraphSidecar {
     ///
     /// # Errors
     ///
-    /// As [`GraphSidecar::open`].
+    /// As [`NrmxSections::open`] and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }
@@ -309,7 +155,7 @@ impl LazyGraphSidecar {
         if matches!(self.ents, Section::Remote { .. }) {
             check_entries(bytes)?;
         }
-        Ok(GraphSlice { bytes }.iter().collect())
+        Ok(decode_entries(bytes).collect())
     }
 
     /// The number of entry positions a read of the node covers: its whole
@@ -360,7 +206,7 @@ impl LazyGraphSidecar {
         if kinds.is_empty() {
             (vec![self.idx.slice_range(ni)], false)
         } else {
-            self.idx.filtered_ranges(ni, kinds, &[])
+            self.idx.filtered_ranges(ni, kinds)
         }
     }
 
@@ -394,12 +240,10 @@ impl LazyGraphSidecar {
 
     /// The node's entries at positions `window` of its read (see
     /// [`Self::node_run_len`]), in slice order: every entry when `kinds` is
-    /// empty (as [`GraphSidecar::node_entries`]), else those of a kind in
-    /// `kinds` (as [`GraphSidecar::node_entries_filtered`] with no
-    /// lifecycle filter). A slice is stored in priority order, so any
-    /// window holds a run of that order. A remote `ents` is read from
-    /// `fetched` (the ranges of [`Self::node_fetch_ranges`], verified by
-    /// the caller).
+    /// empty, else those of a kind in `kinds`. A slice is stored in
+    /// priority order, so any window holds a run of that order. A remote
+    /// `ents` is read from `fetched` (the ranges of
+    /// [`Self::node_fetch_ranges`], verified by the caller).
     ///
     /// # Errors
     ///
@@ -422,7 +266,12 @@ impl LazyGraphSidecar {
             if matches!(self.ents, Section::Remote { .. }) {
                 check_entries(bytes)?;
             }
-            push_filtered(&mut out, GraphSlice { bytes }, filter, kinds, &[]);
+            let entries = decode_entries(bytes);
+            if filter {
+                out.extend(entries.filter(|e| kinds.contains(&e.kind)));
+            } else {
+                out.extend(entries);
+            }
         }
         Ok(out)
     }

@@ -18,8 +18,9 @@ use std::collections::BTreeMap;
 
 use common::*;
 use normadb_sidecar::{
-    BitmapsSidecar, GraphSidecar, HintsSidecar, LexicalSidecar, NrmxReader, RowsSidecar,
-    SidecarKind, TemporalSidecar, UriSidecar, VectorSidecar,
+    BitmapsSidecar, FetchedRanges, HintsSidecar, LazyGraphSidecar, LazyLexicalSidecar,
+    LazyUriSidecar, LazyVectorSidecar, NrmxReader, RowsSidecar, Search, SidecarKind,
+    TemporalSidecar, HAST_UNDATED,
 };
 use normadb_store::{DatabaseStore, FileRef, Manifest, NextIds};
 use normadb_types::{
@@ -275,52 +276,55 @@ async fn sidecars_reflect_the_rows() {
     assert_eq!(bitmaps.get_or_empty("facet/court/scotus").unwrap().len(), 2);
     assert_eq!(bitmaps.get_or_empty("class/claim").unwrap().len(), 1);
 
-    let out = GraphSidecar::open(f("graph.out")).unwrap();
-    let inb = GraphSidecar::open(f("graph.in")).unwrap();
-    let monell = out.node_entries(node("/us/scotus/1978/monell"));
+    let out = LazyGraphSidecar::open(f("graph.out")).unwrap();
+    let inb = LazyGraphSidecar::open(f("graph.in")).unwrap();
+    let none = FetchedRanges::new();
+    let monell = out
+        .node_entries(node("/us/scotus/1978/monell"), &[], 0..usize::MAX, &none)
+        .unwrap();
     assert_eq!(monell.len(), 2);
     let pack = legal_pack();
     let overrules = pack.edge_kind_by_name("overrules").unwrap().id;
-    let first = monell.iter().next().unwrap();
+    let first = monell.first().unwrap();
     assert_eq!(first.kind, overrules, "negative kinds come first");
     assert_eq!(first.neighbour, node("/us/scotus/1961/monroe").get());
     assert_eq!(first.severity, 200);
     assert_eq!(first.authority, 50);
     assert!(monell.iter().any(|e| e.neighbour == 0));
-    let monroe_in = inb.node_entries(node("/us/scotus/1961/monroe"));
-    assert_eq!(monroe_in.len(), 1);
-    assert_eq!(inb.node_entries(node("/us/usc/42/1983")).len(), 2);
+    assert_eq!(inb.node_len(node("/us/scotus/1961/monroe")), 1);
+    assert_eq!(inb.node_len(node("/us/usc/42/1983")), 2);
 
     let hints = HintsSidecar::open(f("hints")).unwrap();
     let h = hints.lookup(node("/us/scotus/1961/monroe")).unwrap();
     assert_eq!(h.hday, Day::parse_iso("1978-06-06").unwrap());
     assert_eq!(h.hmask, 1 << 1);
-    assert_eq!(h.earliest_asserted(), None, "the overrules edge is undated");
+    assert_eq!(h.hast, HAST_UNDATED, "the overrules edge is undated");
     assert!(hints.lookup(node("/us/usc/42/1983")).is_none());
 
-    let vector = VectorSidecar::open(f("vector.default")).unwrap();
+    let vector = LazyVectorSidecar::open(f("vector.default")).unwrap();
     assert_eq!(vector.passage_count(), data.passages.len());
 
-    let body = LexicalSidecar::open(f("lexical.body")).unwrap();
+    let body = LazyLexicalSidecar::open(f("lexical.body")).unwrap();
     assert_eq!(body.docs() as usize, data.passages.len());
     assert!(body
         .lookup_term("42 U.S.C. § 1983".as_bytes())
         .unwrap()
         .is_some());
-    let stem = LexicalSidecar::open(f("lexical.body_stem")).unwrap();
+    let stem = LazyLexicalSidecar::open(f("lexical.body_stem")).unwrap();
     assert!(stem.lookup_term(b"liabl").unwrap().is_some());
     assert!(stem.lookup_term("المادة 5".as_bytes()).unwrap().is_some());
     assert!(stem.lookup_term(b"tribunal").unwrap().is_some());
-    let title = LexicalSidecar::open(f("lexical.title")).unwrap();
+    let title = LazyLexicalSidecar::open(f("lexical.title")).unwrap();
     assert!(title.lookup_term(b"monell").unwrap().is_some());
 
-    let uri = UriSidecar::open(f("uri")).unwrap();
-    assert_eq!(
-        uri.lookup("urn:usc:42:1983").unwrap(),
-        Some(node("/us/usc/42/1983"))
-    );
-    assert_eq!(uri.lookup("/us/usc").unwrap(), Some(node("/us/usc")));
-    assert_eq!(uri.lookup("/nope").unwrap(), None);
+    let uri = LazyUriSidecar::open(f("uri")).unwrap();
+    let lookup = |u: &str| match uri.lookup(u, &none, 1).unwrap() {
+        Search::Done(found) => found,
+        Search::Fetch(ranges) => panic!("a resident lookup asked for {ranges:?}"),
+    };
+    assert_eq!(lookup("urn:usc:42:1983"), Some(node("/us/usc/42/1983")));
+    assert_eq!(lookup("/us/usc"), Some(node("/us/usc")));
+    assert_eq!(lookup("/nope"), None);
 
     for (name, bytes) in &b.side1.files {
         let kind = NrmxReader::open(bytes.clone()).unwrap().header().kind;

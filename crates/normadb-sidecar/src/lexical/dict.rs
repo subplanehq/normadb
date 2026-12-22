@@ -37,8 +37,7 @@ pub(super) struct DirEntry<'a> {
 }
 
 /// The dictionary of a lexical sidecar: `meta`, `tidx` and `tdir`,
-/// validated. Shared by [`LexicalSidecar`](crate::lexical::LexicalSidecar) (whole file) and
-/// [`LazyLexicalSidecar`](crate::lexical::LazyLexicalSidecar) (`post` range-read, `dlen` paged).
+/// validated.
 #[derive(Clone, Debug)]
 pub(super) struct LexicalDict {
     pub(super) docs: u32,
@@ -203,7 +202,12 @@ pub(super) fn posting_bounds(info: &TermInfo, post_len: usize) -> Result<std::op
 }
 
 /// Calls `f(passage, tf)` for every posting of `cursor` whose passage is in
-/// `eligible` (see [`LexicalSidecar::for_each_eligible_posting`](crate::lexical::LexicalSidecar::for_each_eligible_posting)).
+/// `eligible`, in passage order.
+///
+/// The cursor and the bitmap leapfrog: the cursor seeks the next eligible
+/// passage with [`PostingsCursor::advance_to`], so posting blocks whose
+/// `last_doc` is below it are skipped without decoding, and the bitmap
+/// seeks the next posting's passage.
 pub(super) fn for_each_eligible(
     mut cursor: PostingsCursor<'_>,
     eligible: &RoaringBitmap,

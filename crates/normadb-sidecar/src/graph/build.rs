@@ -11,7 +11,7 @@ use super::types::{
     GraphDirection, GraphEdgeInput, GraphEntry, ENTRY_LEN, SKIP_MAX_RUNS, SKIP_MIN_ENTRIES,
 };
 
-pub(super) fn entry_for(e: &GraphEdgeInput, edge_ord: u32, dir: GraphDirection) -> GraphEntry {
+fn entry_for(e: &GraphEdgeInput, edge_ord: u32, dir: GraphDirection) -> GraphEntry {
     let (neighbour, authority) = match dir {
         GraphDirection::Out => match e.dst {
             Some(d) => (d.get(), e.dst_authority),
@@ -34,31 +34,6 @@ pub(super) fn entry_for(e: &GraphEdgeInput, edge_ord: u32, dir: GraphDirection) 
         lifecycle: e.lifecycle.as_u8(),
         tier: e.tier_rank,
     }
-}
-
-/// The two files of a segment's graph index.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GraphFiles {
-    /// `graph.out.nrmx`.
-    pub out: Vec<u8>,
-    /// `graph.in.nrmx`.
-    pub inbound: Vec<u8>,
-}
-
-/// Builds both graph files from the edges the segment indexes (any order).
-///
-/// # Errors
-///
-/// As [`build_graph_direction`].
-pub fn build_graph(
-    pack: &DomainPack,
-    params: ContainerParams,
-    edges: &[GraphEdgeInput],
-) -> Result<GraphFiles> {
-    Ok(GraphFiles {
-        out: build_graph_direction(pack, params, edges, GraphDirection::Out)?,
-        inbound: build_graph_direction(pack, params, edges, GraphDirection::In)?,
-    })
 }
 
 /// Builds one graph file.
@@ -168,15 +143,15 @@ pub fn build_graph_direction(
 
 /// A maximal run of equal `(kind, lifecycle)` in a slice.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SkipRun {
+pub(super) struct SkipRun {
     /// Edge kind `id`.
-    pub kind: u16,
+    pub(super) kind: u16,
     /// Lifecycle code.
-    pub lifecycle: u8,
+    pub(super) lifecycle: u8,
     /// First entry of the run, relative to the slice.
-    pub first: u32,
+    pub(super) first: u32,
     /// Number of entries.
-    pub count: u32,
+    pub(super) count: u32,
 }
 
 fn runs_of(list: &[GraphEntry]) -> Vec<SkipRun> {
