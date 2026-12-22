@@ -237,15 +237,15 @@ async fn editorial(db: Database) -> Result<()> {
 ## Errors and retries
 
 Every call returns `NormaError` with `kind()` (`Api`, `BatchRejected`,
-`BatchCommitFailed`, `Validation`, `Timeout`, `Transport`, `Decode`, `Config`), `status()`,
-`code()`, `rule()`, `param()`, `hint()`, `message()`, `details()`,
-`request_id()`, `tx()`, `retry_after()`, `has_rule("K13")` and
+`BatchCommitFailed`, `Validation`, `Timeout`, `Transport`, `Decode`,
+`Config`), `status()`, `code()`, `rule()`, `param()`, `hint()`, `message()`,
+`details()`, `request_id()`, `tx()`, `retry_after()`, `has_rule("K13")` and
 `is_retryable()`. Local validation errors use the same type, with code
 `invalid_request` or `invariant_violation` and the rule.
 `BatchCommitFailed` means a batch's commit failed for a reason that is not the
-batch's own (`unavailable`, `not_committer`): its rows stay uploaded, no more
-can be added, and `commit()` on the session, or on `attach_batch(batch_id)`,
-tries again without ever writing them twice.
+batch's own (such as `unavailable`): its rows stay uploaded, no more can be
+added, and `commit()` on the session, or on `attach_batch(batch_id)`, tries
+again without ever writing them twice.
 
 Before sending, every SDK refuses the same malformed reads with
 `invalid_request`, no status, and a `param` naming the wire member:

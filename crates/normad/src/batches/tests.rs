@@ -5,7 +5,7 @@ use normadb_query::LookupRequest;
 use normadb_store::{
     DatabaseStore, Fault, FenceTiming, ObjectStoreClient, RequestKind, WritePermits,
 };
-use normadb_types::Permission;
+use normadb_types::{ErrorDetail, Permission};
 use normadb_write::build::staging::{save_batch_meta, save_upload_part};
 use normadb_write::build::{BatchMetadata, InputTable};
 use normadb_write::commit::GroupOp;
@@ -225,6 +225,28 @@ async fn a_commit_that_fails_for_now_reopens_its_batch() {
         (BatchState::Committed, &None)
     );
     assert_eq!(versions_of(&db, "/s/1").await, 1);
+}
+
+#[test]
+fn only_a_conflict_with_a_moving_head_leaves_the_batch_open() {
+    let id = BatchId::generate();
+    for (rule, state) in [
+        ("stale_base", BatchState::Open),
+        ("touch_set", BatchState::Open),
+        ("pack_changed", BatchState::Open),
+        ("expect_tx", BatchState::Rejected),
+    ] {
+        let mut status = BatchStatus::open(&id);
+        let detail = ErrorDetail::rule(rule, "refused");
+        status.fail(NormaError::with_details(
+            ErrorCode::Conflict,
+            "refused",
+            vec![detail],
+        ));
+        assert_eq!(status.state, state, "{rule}");
+        assert!(status.error.is_some());
+        assert!(status.check_accepts_rows().is_err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

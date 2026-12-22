@@ -10,7 +10,8 @@ use normadb_types::{BatchId, ErrorCode, Identity, NormaError, Sha256};
 use normadb_write::build::staging::{load_staged_batch, save_built};
 use normadb_write::build::{AssignedIds, CommitRequest, SegmentBuilder, StagedBatch};
 use normadb_write::commit::{
-    estimate_ids, evaluate_overlay_on, is_wal_flush_required, BatchLocator, Committer,
+    estimate_ids, evaluate_overlay_on, is_retryable_conflict, is_wal_flush_required, BatchLocator,
+    Committer,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,11 +121,12 @@ impl BatchStatus {
 
     /// Records a commit that failed with `e`: a failure that is not the
     /// batch's own (the store was unavailable, this process lost the
-    /// committer role) leaves it open to be committed again, any other
-    /// rejects it.
+    /// committer role, the head moved during every attempt) leaves it open
+    /// to be committed again, any other rejects it.
     fn fail(&mut self, e: NormaError) {
-        let server_side = e.code().is_retryable() || e.code() == ErrorCode::NotCommitter;
-        self.state = if server_side {
+        let passing = matches!(e.code(), ErrorCode::Unavailable | ErrorCode::NotCommitter)
+            || is_retryable_conflict(&e);
+        self.state = if passing {
             BatchState::Open
         } else {
             BatchState::Rejected
