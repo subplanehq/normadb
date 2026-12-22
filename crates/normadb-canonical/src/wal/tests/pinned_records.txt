@@ -1,0 +1,40 @@
+node 1 "" {"attrs":{"a":"1","b":"2","é":"😀"},"created_tx":7,"kind":"statute","node_id":1,"scope":"law","uri":"law/ny/§ 1"}
+node 4294967295 "" {"attrs":{},"created_tx":7,"kind":"k","node_id":4294967295,"scope":"s","uri":"x"}
+node 3 "" {"attrs":{"":"","😀":"astral","":"bmp"},"created_tx":7,"kind":"statute","node_id":3,"scope":"law","uri":"law/ny/§ 1"}
+uri_alias 1 "" {"created_tx":7,"node_id":1,"uri":"alias/1"}
+node_state 1 "01JREQ1" {"batch_id":"01JREQ1","node_id":1,"redirect_to":null,"tx":7}
+node_state 2 "01JREQ1" {"batch_id":"01JREQ1","node_id":2,"redirect_to":1,"tx":7}
+version 10 "" {"attrs":{"k":"v"},"created_by":"alice","created_tx":7,"evidence":[{"byte_len":3,"byte_start":0,"version_id":9},{"byte_len":2,"byte_start":5,"version_id":9}],"node_id":1,"source":{"locator":"p. 3 — ¶2","producer":"extractor\t\u0001","producer_version":"3.1","retrieved_at":-1700000000123456,"sha256":"4edfbd28d0483e702f24bd5247ed646f7e5752aec9d6b1461d837ccab6d27f7b","uri":"https://example.org/a?q=\"x\""},"text_len":11,"text_sha256":"b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9","title":"Title \"quoted\"\n","variant":"en","version_id":10,"void":false}
+version 18446744073709551615 "" {"attrs":{},"created_by":null,"created_tx":7,"evidence":[],"node_id":2,"source":{"locator":null,"producer":"extractor\t\u0001","producer_version":null,"retrieved_at":null,"sha256":null,"uri":"https://example.org/a?q=\"x\""},"text_len":0,"text_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","title":null,"variant":"","version_id":18446744073709551615,"void":true}
+text_block 10 "" {"block_no":0,"byte_offset":0,"version_id":10}
+text_block 11 "" {"block_no":0,"byte_offset":0,"version_id":11}
+text_block 12 "" {"block_no":1,"byte_offset":65536,"version_id":12}
+version_state 10 "01JREQ1" {"acl_set_id":1,"asserted_at":null,"batch_id":"01JREQ1","correction":null,"flags":0,"lifecycle":"proposed","state_note":null,"tier":"draft","tx":7,"valid_from":-2147483648,"valid_to":2147483647,"version_id":10}
+version_state 11 "01JREQ2" {"acl_set_id":4294967295,"asserted_at":19000,"batch_id":"01JREQ2","correction":"typo fix","flags":4294967041,"lifecycle":"verified","state_note":null,"tier":"gold","tx":7,"valid_from":-5,"valid_to":20000,"version_id":11}
+version_state 11 "01JREQ2" {"acl_set_id":4294967295,"asserted_at":-2147483647,"batch_id":"01JREQ2","correction":"typo fix","flags":4294967041,"lifecycle":"proposed","state_note":"checked ","tier":"gold","tx":7,"valid_from":-5,"valid_to":20000,"version_id":11}
+version_state 11 "01JREQ2" {"acl_set_id":4294967295,"asserted_at":-2147483647,"batch_id":"01JREQ2","correction":"typo fix","flags":4294967041,"lifecycle":"verified","state_note":"checked ","tier":"gold","tx":7,"valid_from":-5,"valid_to":20000,"version_id":11}
+version_state 11 "01JREQ2" {"acl_set_id":4294967295,"asserted_at":-2147483647,"batch_id":"01JREQ2","correction":"typo fix","flags":4294967041,"lifecycle":"rejected","state_note":"checked ","tier":"gold","tx":7,"valid_from":-5,"valid_to":20000,"version_id":11}
+version_state 11 "01JREQ2" {"acl_set_id":4294967295,"asserted_at":-2147483647,"batch_id":"01JREQ2","correction":"typo fix","flags":4294967041,"lifecycle":"retracted","state_note":"checked ","tier":"gold","tx":7,"valid_from":-5,"valid_to":20000,"version_id":11}
+passage 10 "" {"byte_len":11,"byte_start":0,"seq":0,"version_id":10}
+vector 10 "" {"seq":0,"version_id":10}
+vector 10 "" {"seq":1,"version_id":10}
+vector 11 "" {"seq":0,"version_id":11}
+edge 100 "" {"attrs":{"w":"1"},"created_by":"","created_tx":7,"dst_mention":null,"dst_node":2,"edge_id":100,"evidence":{"byte_len":5,"byte_start":0,"version_id":10},"kind":"cites","severity":255,"source":{"locator":"p. 3 — ¶2","producer":"extractor\t\u0001","producer_version":"3.1","retrieved_at":-1700000000123456,"sha256":"4edfbd28d0483e702f24bd5247ed646f7e5752aec9d6b1461d837ccab6d27f7b","uri":"https://example.org/a?q=\"x\""},"src_node":1,"target_span":null}
+edge 18446744073709551615 "" {"attrs":{},"created_by":null,"created_tx":7,"dst_mention":18446744073709551615,"dst_node":null,"edge_id":18446744073709551615,"evidence":null,"kind":"mentions","severity":0,"source":{"locator":null,"producer":"extractor\t\u0001","producer_version":null,"retrieved_at":null,"sha256":null,"uri":"https://example.org/a?q=\"x\""},"src_node":2,"target_span":{"byte_len":1,"byte_start":1,"version_id":11}}
+edge_state 100 "01JREQ1" {"acl_set_id":2,"asserted_at":1,"batch_id":"01JREQ1","correction":null,"edge_id":100,"end_asserted_at":9,"flags":1,"lifecycle":"retracted","state_note":null,"tier":"t","tx":7,"valid_from":0,"valid_to":10}
+edge_state 100 "01JREQ1" {"acl_set_id":2,"asserted_at":null,"batch_id":"01JREQ1","correction":"c","edge_id":100,"end_asserted_at":null,"flags":1,"lifecycle":"retracted","state_note":"n","tier":"t","tx":7,"valid_from":0,"valid_to":10}
+mention 5 "" {"created_by":null,"created_tx":7,"expected_kind":"place","mention_id":5,"source":{"locator":null,"producer":"extractor\t\u0001","producer_version":null,"retrieved_at":null,"sha256":null,"uri":"https://example.org/a?q=\"x\""},"span":{"byte_len":5,"byte_start":6,"version_id":10},"surface":"world"}
+mention 5 "" {"created_by":"carol","created_tx":7,"expected_kind":null,"mention_id":5,"source":{"locator":"p. 3 — ¶2","producer":"extractor\t\u0001","producer_version":"3.1","retrieved_at":-1700000000123456,"sha256":"4edfbd28d0483e702f24bd5247ed646f7e5752aec9d6b1461d837ccab6d27f7b","uri":"https://example.org/a?q=\"x\""},"span":{"byte_len":5,"byte_start":6,"version_id":10},"surface":"world"}
+mention_state 5 "01JREQ1" {"batch_id":"01JREQ1","confidence":65535,"lifecycle":"verified","mention_id":5,"node_id":2,"tx":7}
+mention_state 6 "" {"batch_id":"","confidence":0,"lifecycle":"rejected","mention_id":6,"node_id":null,"tx":7}
+review 3 "" {"note":null,"principal":"alice","principal_class":"human","review_id":3,"target_id":10,"target_type":"version","tier":"gold","tx":7,"verdict":"approve"}
+review 3 "" {"note":"seen","principal":"alice","principal_class":"human","review_id":3,"target_id":10,"target_type":"mention","tier":null,"tx":7,"verdict":"approve"}
+acl_set 2 "" {"acl_set_id":2,"allow":["org:acme","public"],"created_tx":7,"deny":["wall:x"]}
+acl_set 2 "" {"acl_set_id":2,"allow":[],"created_tx":7,"deny":[]}
+erasure 18446744073709551615 "" {"principal":"dpo","reason":"gdpr","target_id":18446744073709551615,"target_type":"version","tx":7}
+erasure 18446744073709551615 "" {"principal":"dpo","reason":"gdpr","target_id":18446744073709551615,"target_type":"edge","tx":7}
+erasure 18446744073709551615 "" {"principal":"dpo","reason":"gdpr","target_id":18446744073709551615,"target_type":"mention","tx":7}
+erasure 18446744073709551615 "" {"principal":"dpo","reason":"gdpr","target_id":18446744073709551615,"target_type":"node","tx":7}
+erasure 18446744073709551615 "" {"principal":"dpo","reason":"gdpr","target_id":18446744073709551615,"target_type":"node_attrs","tx":7}
+withdrawal 0 "01JOLD" {"batch_id":"01JOLD","principal":"bob","purge":true,"reason":"dup","tx":7}
+withdrawal 0 "01JOLD" {"batch_id":"01JOLD","principal":"bob","purge":false,"reason":"dup","tx":7}

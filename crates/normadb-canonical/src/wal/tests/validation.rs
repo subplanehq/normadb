@@ -324,11 +324,20 @@ fn raw_file(kv: &[(&str, &str)]) -> Bytes {
     raw_batch_file(&batch_of(&encode(&sample())), kv)
 }
 
-fn raw_batch_file(batch: &RecordBatch, kv: &[(&str, &str)]) -> Bytes {
+pub(super) fn wal_key_values(version: &str) -> [(&'static str, String); 4] {
+    [
+        ("normadb.table", "wal".to_owned()),
+        ("normadb.schema_version", version.to_owned()),
+        ("normadb.segment_id", "00000000000000a1".to_owned()),
+        ("normadb.db_id", db().to_string()),
+    ]
+}
+
+pub(super) fn raw_batch_file(batch: &RecordBatch, kv: &[(&str, impl ToString)]) -> Bytes {
     let props = WriterProperties::builder()
         .set_key_value_metadata(Some(
             kv.iter()
-                .map(|(k, v)| KeyValue::new((*k).to_owned(), (*v).to_owned()))
+                .map(|(k, v)| KeyValue::new((*k).to_owned(), v.to_string()))
                 .collect(),
         ))
         .build();
@@ -421,31 +430,22 @@ fn reads_a_v2_file_whose_payloads_lack_created_by() {
         .collect();
     cols[5] = Arc::new(StringArray::from(payloads));
     let v2 = RecordBatch::try_new(wal_schema(), cols).unwrap();
-    let dbs = db().to_string();
-    let kv = |version| {
-        [
-            ("normadb.table", "wal"),
-            ("normadb.schema_version", version),
-            ("normadb.segment_id", "00000000000000a1"),
-            ("normadb.db_id", dbs.as_str()),
-        ]
-    };
     let mut legacy = t.clone();
     legacy.versions[0].created_by = None;
     legacy.edges[0].created_by = None;
-    let back = decode_wal_parquet(raw_batch_file(&v2, &kv("2"))).unwrap();
+    let back = decode_wal_parquet(raw_batch_file(&v2, &wal_key_values("2"))).unwrap();
     assert_same(&legacy, &back);
     assert!(back.versions.iter().all(|r| r.created_by.is_none()));
     assert!(matches!(
-        decode_wal_parquet(raw_batch_file(&v2, &kv("3"))),
+        decode_wal_parquet(raw_batch_file(&v2, &wal_key_values("3"))),
         Err(CanonicalError::Corrupt(_))
     ));
     assert!(matches!(
-        decode_wal_parquet(raw_batch_file(&v3, &kv("2"))),
+        decode_wal_parquet(raw_batch_file(&v3, &wal_key_values("2"))),
         Err(CanonicalError::Corrupt(_))
     ));
     assert_same(
         &t,
-        &decode_wal_parquet(raw_batch_file(&v3, &kv("3"))).unwrap(),
+        &decode_wal_parquet(raw_batch_file(&v3, &wal_key_values("3"))).unwrap(),
     );
 }

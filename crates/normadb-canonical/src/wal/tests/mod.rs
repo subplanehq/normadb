@@ -21,6 +21,7 @@ use crate::schema::wal_schema;
 use crate::table::TableKind;
 use crate::wal::{decode_wal_parquet, encode_wal_parquet, WalTables};
 
+mod pinned;
 mod roundtrip;
 mod validation;
 
