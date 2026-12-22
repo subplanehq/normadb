@@ -345,14 +345,12 @@ pub async fn build_overlay(
     let committer = db.committer().await?;
     db.flush_wal_now(&committer).await?;
     let batch = load_staged_batch(&db.store, id).await?;
-    let built = match Box::pin(build_on_head(db, &committer, &batch, identity)).await {
-        Err(e) if is_wal_flush_required(&e) => {
-            db.flush_wal_now(&committer).await?;
-            Box::pin(build_on_head(db, &committer, &batch, identity)).await
-        }
-        built => built,
+    let build = || async {
+        build_on_head(db, &committer, &batch, identity)
+            .await
+            .map_err(|e| locate_in_batch(&batch, e))
     };
-    let req = built.map_err(|e| locate_in_batch(&batch, e))?;
+    let req = db.flush_and_retry(&committer, build).await?;
     save_built(&db.store, &req).await?;
     status.overlay_ready = true;
     status.base_tx = Some(req.base_tx.get());
