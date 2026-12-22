@@ -4,7 +4,7 @@
  */
 
 import type { ChangeSet } from "./changeset.ts";
-import { invalid, local_error, NormaBatchRejectedError, NormaTimeoutError } from "./errors.ts";
+import { batch_commit_failed, invalid, local_error, NormaBatchRejectedError, NormaTimeoutError } from "./errors.ts";
 import { sleep, type CallOptions, type Requester } from "./http.ts";
 import { stringify_norma_json } from "./json.ts";
 import { utf8_byte_length } from "./spans.ts";
@@ -26,6 +26,10 @@ export interface WaitOptions extends CallOptions {
 
 const COMMIT_TERMINAL = new Set(["committed", "rejected"]);
 const BUILD_RUNNING = new Set(["queued", "building"]);
+
+function commit_failed(s: BatchStatus | null): boolean {
+  return s !== null && s.state === "open" && s.error != null;
+}
 
 /**
  * A batch being written. Change sets are validated against each other and
@@ -53,9 +57,11 @@ export class BatchSession {
 
   /**
    * Validates `cs` against itself and the change sets added before, then
-   * buffers its rows. Nothing is added when it is invalid.
+   * buffers its rows. Nothing is added when it is invalid, or when a
+   * commit of the batch failed: commit it again or discard it.
    */
   add_changeset(cs: ChangeSet): this {
+    if (commit_failed(this.last_status)) throw invalid(`a commit of batch ${this.batch_id} failed; commit it again or discard it`);
     const { details, added } = cs.check(this.#known);
     if (details.length > 0) throw local_error(details);
     const tables = cs.tables();
@@ -148,10 +154,15 @@ export class BatchSession {
   /**
    * Flushes, commits and polls until the batch is `committed`; throws
    * {@link NormaBatchRejectedError} when it is `rejected`. Committing a
-   * committed batch returns its result again.
+   * committed batch returns its result again. A failure that is not the
+   * batch's own throws a {@link NormaError} with its code, such as
+   * `unavailable`, and keeps the uploaded rows: call `commit()` again, which
+   * never writes them twice, or `discard()`.
    */
   async commit(opts: WaitOptions = {}): Promise<BatchStatus> {
-    return this.#run("commit", (s) => COMMIT_TERMINAL.has(s.state), opts);
+    const s = await this.#run("commit", (s) => COMMIT_TERMINAL.has(s.state) || commit_failed(s), opts);
+    if (commit_failed(s)) throw batch_commit_failed(s);
+    return s;
   }
 
   /** `DELETE /batches/{id}`: discards an uncommitted batch. */

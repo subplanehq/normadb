@@ -933,7 +933,10 @@ export interface AssignedIds {
   mentions: Record<string, MentionId>;
 }
 
-/** The state of a batch. */
+/**
+ * The state of a batch. An `open` batch with an `error` had a commit that
+ * failed for a reason that is not its own, and can be committed again.
+ */
 export type BatchState = "open" | "queued" | "building" | "built" | "committing" | "committed" | "rejected";
 
 /** `GET /batches/{id}`. */

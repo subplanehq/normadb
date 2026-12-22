@@ -129,6 +129,39 @@ describe("BatchSession", () => {
     assert.equal(err.batch.state, "rejected");
   });
 
+  test("a commit that failed for now throws at once and can be repeated", async () => {
+    let commits = 0;
+    let uploads = 0;
+    srv.on("PUT /v1/db/ny-law/batches/BF/records/nodes", () => {
+      uploads++;
+      return { status: 204 };
+    });
+    srv.on("POST /v1/db/ny-law/batches/BF/commit", () => {
+      commits++;
+      return { status: 202, body: status("BF", "queued") };
+    });
+    srv.on("GET /v1/db/ny-law/batches/BF", () => ({
+      body: commits === 1
+        ? status("BF", "open", `"tx": null, "assigned": null, "triggered": null, "error": {"code": "unavailable", "message": "timed out", "details": []}`)
+        : status("BF", "committed", `"tx": 7, "assigned": null, "triggered": 0, "error": null`),
+    }));
+    const b = await client.database("ny-law").batch({ batch_id: "BF" });
+    const rows = (uri: string) => {
+      const cs = new ChangeSet({ producer: "p" });
+      cs.node(uri, { kind: "k" });
+      return cs;
+    };
+    b.add_changeset(rows("/a"));
+    const err = await b.commit({ poll_interval_ms: 1, wait_timeout_ms: 2000 }).catch((e: unknown) => e);
+    assert.ok(err instanceof NormaError && !(err instanceof NormaBatchRejectedError) && !(err instanceof NormaTimeoutError));
+    assert.deepEqual([err.code, err.message], ["unavailable", "batch BF not committed: timed out"]);
+    assert.throws(() => b.add_changeset(rows("/late")), /commit it again or discard it/);
+    assert.equal(b.pending_count, 0);
+    assert.equal((await b.commit({ poll_interval_ms: 1 })).tx, 7n);
+    assert.deepEqual([commits, uploads], [2, 1]);
+    assert.equal(srv.requests.some((r) => r.method === "DELETE"), false);
+  });
+
   test("commit returns at once when already committed; wait timeout; build for an overlay", async () => {
     srv.on("POST /v1/db/ny-law/batches/B3/commit", { body: status("B3", "committed", `"tx": 7, "assigned": {"nodes": {}, "versions": {}, "edges": {}, "mentions": {}}, "triggered": 0, "error": null`) });
     const db = client.database("ny-law");

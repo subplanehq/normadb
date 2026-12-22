@@ -80,17 +80,26 @@ export class NormaBatchRejectedError extends NormaError {
   /** The rejected batch's status. */
   readonly batch: BatchStatus;
   constructor(batch: BatchStatus) {
-    const e = batch.error;
-    super({
-      code: e?.code ?? "rejected",
-      message: `batch ${batch.batch_id} rejected: ${e ? e.message : "no error reported"}`,
-      rule: e?.rule,
-      param: e?.param,
-      hint: e?.hint,
-      details: e?.details,
-    });
+    super(batch_error_init(batch, "rejected"));
     this.batch = batch;
   }
+}
+
+function batch_error_init(batch: BatchStatus, outcome: string): NormaErrorInit {
+  const e = batch.error;
+  return {
+    code: e?.code ?? "rejected",
+    message: `batch ${batch.batch_id} ${outcome}: ${e ? e.message : "no error reported"}`,
+    rule: e?.rule,
+    param: e?.param,
+    hint: e?.hint,
+    details: e?.details,
+  };
+}
+
+/** The error of a batch left open by a commit that failed. */
+export function batch_commit_failed(batch: BatchStatus): NormaError {
+  return new NormaError(batch_error_init(batch, "not committed"));
 }
 
 /**
