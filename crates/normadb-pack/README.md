@@ -15,7 +15,9 @@ document that gives a database its domain rules.
   specificity.
 - `PackDefinition`, `validate_definition`: the serde model and its checks.
 - `pack_hash`, `canonical_json`: hashing over canonical JSON.
-- `classify_pack_change`: online, layout or forbidden pack changes.
+- `classify_pack_change`: online, layout or forbidden pack changes. A change
+  is layout only when it alters sidecar content, so a `boost` or `[bm25]`
+  change is online.
 - `compare_graph_priority`: the pack's graph priority order.
 - `analyzers` (`pub mod analyzers`): the frozen built-in analyzer registry:
   tokenizers, filters and atomic patterns used to build lexical indexes and to
