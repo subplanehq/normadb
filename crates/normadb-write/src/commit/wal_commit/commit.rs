@@ -10,6 +10,7 @@ use crate::commit::changelog::{
     derive_changes_from_wal, encode_change_rows, put_change_log_best_effort, put_view_bytes,
 };
 use crate::commit::committer::{Committer, State};
+use crate::commit::conflict::stale_base;
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
 use crate::commit::idempotency::check_replay;
 use crate::commit::reviews::{decide, recorded_ids, ReviewMode, ReviewsOutcome};
@@ -52,7 +53,8 @@ impl Committer {
     ///
     /// Per operation: its validation or precondition errors, `conflict`
     /// with rule [`crate::commit::GROUP_CONFLICT_RULE`] when it touches what an earlier
-    /// operation of the group touches (retry it), `unavailable` with rule
+    /// operation of the group touches (retry it) or with rule `stale_base`
+    /// when other writers won every attempt, `unavailable` with rule
     /// [`crate::commit::BACKPRESSURE_RULE`] when the write-ahead log is full,
     /// `not_committer` when fenced out, and store errors, among them
     /// `unavailable` when the commit could not be made durable (it may
@@ -141,10 +143,7 @@ impl Committer {
             }
             if !done {
                 for &i in &pending {
-                    results[i] = Some(Err(NormaError::new(
-                        ErrorCode::Conflict,
-                        "write-ahead log commit attempts exhausted",
-                    )));
+                    results[i] = Some(Err(stale_base("write-ahead log commit attempts exhausted")));
                 }
             }
         }

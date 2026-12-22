@@ -12,6 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod advance;
 mod attrs;
 mod changelog;
+mod check;
 mod committer;
 mod conflict;
 mod context;

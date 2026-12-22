@@ -1,31 +1,35 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::build::{
-    plan_batch, AssignedIds, CompactSnapshot, IdRange, IdReservation, ItemRef, SegmentData,
-    SnapshotView, TouchSet,
+    plan_batch, AssignedIds, CompactSnapshot, IdRange, IdReservation, ItemRef, ReservationRequest,
+    SegmentData, SnapshotView, TouchSet,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{
-    CanonicalFileRef, Manifest, NextIds, SegmentIdRanges, SegmentRowCounts, WalEntry, WalPatchRef,
+    CanonicalFileRef, DatabaseStore, Manifest, NextIds, SegmentIdRanges, SegmentRowCounts,
+    WalEntry, WalPatchRef,
 };
 use normadb_types::{
     BatchId, CommitKind, ErrorCode, ErrorDetail, NormaError, Result, SegmentId, Sha256, TargetType,
-    Tx, VersionId,
+    Tx,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::commit::attrs::AttrIndex;
+use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
 use crate::commit::changelog::ChangeEntry;
-use crate::commit::committer::{check_pinned_head, estimate_ids};
-use crate::commit::conflict::touch_set_of;
-use crate::commit::context::{load_older_texts, marks_above, max_next, Adjacency};
+use crate::commit::check::RowCheck;
+use crate::commit::committer::{
+    check_pinned_head, estimate_ids, head_adjacency, head_attrs, Committer, State,
+};
+use crate::commit::conflict::{check_preconditions, touch_set_of};
+use crate::commit::context::{marks_above, max_next, Adjacency, AdjacencySpec};
 use crate::commit::group::{GroupCommitOutcome, GroupOp};
 use crate::commit::locate::name_new_targets;
 use crate::commit::reviews::{decide, ReviewsOutcome};
-use crate::commit::triggers::run_triggers;
-use crate::commit::validate::{validate, ValidationInput, ValidationMode};
+use crate::commit::validate::ValidationMode;
 
-use super::state::{added_counts, append_rows, current_state_hash};
+use super::state::{added_counts, append_rows};
 
 /// Rule of the retryable conflict between two operations of one group.
 pub const GROUP_CONFLICT_RULE: &str = "group_conflict";
@@ -85,7 +89,7 @@ pub fn wal_flush_required(msg: String) -> NormaError {
 
 fn reservation_from(
     cursor: &NextIds,
-    est: &crate::build::ReservationRequest,
+    est: &ReservationRequest,
     wal_id: SegmentId,
 ) -> Result<IdReservation> {
     let range = |start: u64, n: u64| -> Result<IdRange> {
@@ -117,7 +121,6 @@ pub(crate) struct FreshOp {
     pub(crate) state_change_count: u64,
     pub(crate) extra_summary: BTreeMap<String, Value>,
     pub(crate) extra_changes: Vec<ChangeEntry>,
-    pub(crate) run_triggers: bool,
 }
 
 pub(crate) enum WalInput<'a> {
@@ -125,13 +128,13 @@ pub(crate) enum WalInput<'a> {
     Fresh(Box<FreshOp>),
 }
 
-pub(super) struct Admitted {
+pub(crate) struct Admitted {
     pub(super) index: usize,
     pub(super) batch_id: String,
     pub(super) batches: Vec<BatchId>,
     pub(super) kind: CommitKind,
-    pub(super) assigned: AssignedIds,
-    pub(super) triggered: u64,
+    pub(crate) assigned: AssignedIds,
+    pub(crate) triggered: u64,
     pub(super) fired: Vec<(String, u64)>,
     pub(super) added: BTreeMap<String, u64>,
     pub(super) state_changes: u64,
@@ -139,6 +142,15 @@ pub(super) struct Admitted {
     pub(super) extra: BTreeMap<String, Value>,
     pub(super) digest: Option<Sha256>,
     pub(super) reviews: Option<ReviewsOutcome>,
+}
+
+/// An operation planned on the state of its group, before its rows are
+/// checked.
+pub(crate) struct Planned {
+    data: SegmentData,
+    touch: TouchSet,
+    mode: ValidationMode,
+    pub(crate) admitted: Admitted,
 }
 
 pub(super) enum AttemptEnd {
@@ -151,10 +163,15 @@ pub(super) enum AttemptEnd {
     },
 }
 
-pub(super) struct Group<'a> {
-    pub(super) store: &'a normadb_store::DatabaseStore,
+/// The operations of one commit on `head`, accepted one after the other,
+/// and the state they leave. Nothing of it is visible outside, so a group
+/// that is dropped never happened.
+pub(crate) struct Group<'a> {
+    pub(super) store: &'a DatabaseStore,
     pub(super) pack: &'a DomainPack,
     pub(super) head: &'a Manifest,
+    /// The state at `head`.
+    pub(crate) pre: Arc<CompactSnapshot>,
     pub(super) pin_floor: Tx,
     pub(super) tx: Tx,
     pub(super) wal_id: SegmentId,
@@ -163,253 +180,180 @@ pub(super) struct Group<'a> {
     pub(super) attrs: AttrIndex,
     pub(super) cursor: NextIds,
     pub(super) touches: Vec<TouchSet>,
-    pub(super) texts: BTreeMap<VersionId, String>,
     pub(super) rows: SegmentData,
 }
 
+impl Committer {
+    /// An empty group on `head` (manifest hash `sha`, pack `pack`).
+    pub(crate) async fn open_group<'a>(
+        &'a self,
+        st: &mut State,
+        head: &'a Manifest,
+        sha: Sha256,
+        pack: &'a DomainPack,
+    ) -> Result<Group<'a>> {
+        let tx = head
+            .tx
+            .checked_next()
+            .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
+        let pre = self.head_snapshot(st, head, sha).await?;
+        let adj = head_adjacency(st, &pre, &AdjacencySpec::from_pack(pack));
+        let attrs = head_attrs(st, &pre, &AttrIndexSpec::from_pack(pack));
+        let wal_id = SegmentId::try_new(head.next.segment_id.max(st.wal_floor))?;
+        let mut tent = CompactSnapshot::clone(&pre);
+        tent.advance_as_of(tx)?;
+        let mut cursor = head.next;
+        cursor.segment_id = wal_id
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| NormaError::invalid_request("segment ID overflow"))?;
+        Ok(Group {
+            store: self.store(),
+            pack,
+            head,
+            pre,
+            pin_floor: self.pin_floor(head).await?,
+            tx,
+            wal_id,
+            tent,
+            adj: Adjacency::clone(&adj),
+            attrs: AttrIndex::clone(&attrs),
+            cursor,
+            touches: Vec::new(),
+            rows: SegmentData::default(),
+        })
+    }
+}
+
 impl Group<'_> {
-    fn with_rows(&self, data: &SegmentData) -> CompactSnapshot {
-        let mut s = self.tent.clone();
-        s.apply_segment_data(self.wal_id, data);
-        s
+    fn check_untouched(&self, touch: &TouchSet, batch_id: &str) -> Result<()> {
+        if self.touches.iter().any(|t| t.intersects(touch)) {
+            return Err(group_conflict(format!(
+                "batch {batch_id} touches what an earlier operation of its group touches"
+            )));
+        }
+        Ok(())
     }
 
-    async fn older_texts(
-        &self,
-        versions: &BTreeSet<VersionId>,
-    ) -> Result<BTreeMap<VersionId, String>> {
-        let mut out = BTreeMap::new();
-        let mut rest = BTreeSet::new();
-        for v in versions {
-            match self.texts.get(v) {
-                Some(t) => {
-                    out.insert(*v, t.clone());
-                }
-                None => {
-                    rest.insert(*v);
-                }
-            }
-        }
-        if !rest.is_empty() {
-            out.extend(
-                load_older_texts(
-                    self.store,
-                    &self.tent,
-                    &self.head.segments,
-                    &self.head.wal,
-                    &rest,
-                )
-                .await?,
-            );
-        }
-        Ok(out)
-    }
-
-    pub(super) async fn admit(&mut self, index: usize, input: &WalInput<'_>) -> Result<Admitted> {
+    /// Plans the rows of operation `index` on the state the operations
+    /// accepted so far leave, and checks its conflicts and preconditions.
+    pub(crate) fn plan(&self, index: usize, input: &WalInput<'_>) -> Result<Planned> {
         let pack = self.pack;
-        let (mut data, touch, mut a, mode, triggers) = match input {
-            WalInput::Staged(op) => {
-                check_pinned_head(self.head.tx, op.expected_head_tx, self.pin_floor)?;
-                let changed_by_sibling = op.batch.reviews.iter().any(|r| {
-                    matches!(r.target.item, ItemRef::Id(id)
-                        if self.tent.state_tx(r.target.target_type, id) == Some(self.tx))
-                });
-                if changed_by_sibling {
-                    return Err(group_conflict(format!(
-                        "batch {} reviews what an earlier operation of its group changes",
-                        op.batch_id()
-                    )));
-                }
-                let decision = op
-                    .reviews
-                    .map(|mode| decide(pack, &self.tent, op, self.tx, mode))
-                    .transpose()?;
-                let batch = decision.as_ref().map_or(&op.batch, |d| &d.batch);
-                let est = estimate_ids(batch);
-                let reservation = reservation_from(&self.cursor, &est, self.wal_id)?;
-                let plan = plan_batch(batch, pack, &self.tent, self.tx, reservation, &op.identity)?;
-                if self.touches.iter().any(|t| t.intersects(&plan.touch_set)) {
-                    return Err(group_conflict(format!(
-                        "batch {} touches what an earlier operation of its group touches",
-                        op.batch_id()
-                    )));
-                }
-                let mut details = Vec::new();
-                for (tt, id, expect) in &op.expect_txs {
-                    let cur = self.tent.state_tx(*tt, *id);
-                    if cur.map(Tx::get) != Some(*expect) {
-                        details.push(
-                            ErrorDetail::rule(
-                                "expect_tx",
-                                format!(
-                                    "state tx is {}, expected {expect}",
-                                    cur.map_or_else(|| "none".to_owned(), |c| c.to_string())
-                                ),
-                            )
-                            .with_target(
-                                json!({"type": crate::commit::target_type_name(*tt), "id": id}),
-                            ),
-                        );
-                    }
-                }
-                for h in &op.expect_state_hashes {
-                    let cur = current_state_hash(&self.tent, h.target_type, h.target_id);
-                    if cur != Some(h.state_hash) {
-                        details.push(
-                            ErrorDetail::rule(
-                                "expect_state_hash",
-                                format!(
-                                    "state hash is {}, expected {}",
-                                    cur.map_or_else(|| "none".to_owned(), |c| c.to_string()),
-                                    h.state_hash
-                                ),
-                            )
-                            .with_target(json!({
-                                "type": crate::commit::target_type_name(h.target_type),
-                                "id": h.target_id
-                            })),
-                        );
-                    }
-                }
-                if !details.is_empty() {
-                    return Err(NormaError::with_details(
-                        ErrorCode::Conflict,
-                        "a precondition no longer holds",
-                        details,
-                    ));
-                }
-                let reviews = decision.map(|d| ReviewsOutcome {
-                    review_ids: plan.data.reviews.iter().map(|r| r.review_id).collect(),
-                    targets: d.targets,
-                    rejected: d.rejected,
-                });
-                let a = Admitted {
-                    index,
-                    batch_id: op.batch_id().as_str().to_owned(),
-                    batches: vec![op.batch_id().clone()],
-                    kind: plan.kind,
-                    assigned: plan.assigned,
-                    triggered: 0,
-                    fired: Vec::new(),
-                    added: added_counts(&plan.data),
-                    state_changes: plan.state_change_count,
-                    immediate: plan.immediate_erasures,
-                    extra: BTreeMap::new(),
-                    digest: op.request_digest,
-                    reviews,
-                };
-                let mode = if op.batch.meta.import {
-                    ValidationMode::Import
-                } else {
-                    ValidationMode::Full
-                };
-                (plan.data, plan.touch_set, a, mode, true)
-            }
+        let op = match input {
+            WalInput::Staged(op) => op,
             WalInput::Fresh(f) => {
                 let touch = touch_set_of(&f.data, &self.tent, pack);
-                if self.touches.iter().any(|t| t.intersects(&touch)) {
-                    return Err(group_conflict(format!(
-                        "batch {} touches what an earlier operation of its group touches",
-                        f.batch_id
-                    )));
-                }
-                let a = Admitted {
-                    index,
-                    batch_id: f.batch_id.clone(),
-                    batches: f.batches.clone(),
-                    kind: f.kind,
-                    assigned: AssignedIds::default(),
-                    triggered: 0,
-                    fired: Vec::new(),
-                    added: f.added_counts.clone(),
-                    state_changes: f.state_change_count,
-                    immediate: Vec::new(),
-                    extra: f.extra_summary.clone(),
-                    digest: None,
-                    reviews: None,
-                };
-                (f.data.clone(), touch, a, f.mode, f.run_triggers)
+                self.check_untouched(&touch, &f.batch_id)?;
+                return Ok(Planned {
+                    data: f.data.clone(),
+                    touch,
+                    mode: f.mode,
+                    admitted: Admitted {
+                        index,
+                        batch_id: f.batch_id.clone(),
+                        batches: f.batches.clone(),
+                        kind: f.kind,
+                        assigned: AssignedIds::default(),
+                        triggered: 0,
+                        fired: Vec::new(),
+                        added: f.added_counts.clone(),
+                        state_changes: f.state_change_count,
+                        immediate: Vec::new(),
+                        extra: f.extra_summary.clone(),
+                        digest: None,
+                        reviews: None,
+                    },
+                });
             }
         };
-        let own: BTreeSet<VersionId> = data.versions.iter().map(|v| v.version_id).collect();
-        let mut spans: BTreeSet<VersionId> = BTreeSet::new();
-        for v in &data.versions {
-            spans.extend(v.evidence.iter().map(|s| s.version_id));
+        check_pinned_head(self.head.tx, op.expected_head_tx, self.pin_floor)?;
+        let changed_by_sibling = op.batch.reviews.iter().any(|r| {
+            matches!(r.target.item, ItemRef::Id(id)
+                if self.tent.state_tx(r.target.target_type, id) == Some(self.tx))
+        });
+        if changed_by_sibling {
+            return Err(group_conflict(format!(
+                "batch {} reviews what an earlier operation of its group changes",
+                op.batch_id()
+            )));
         }
-        for e in &data.edges {
-            spans.extend(
-                e.evidence
-                    .iter()
-                    .chain(e.target_span.iter())
-                    .map(|s| s.version_id),
-            );
-        }
-        spans.extend(data.mentions.iter().map(|m| m.span.version_id));
-        spans.retain(|v| !own.contains(v));
-        let older = self.older_texts(&spans).await?;
-        let existing = crate::commit::context::load_existing_passages(
-            self.store,
-            &self.head.segments,
-            &self.head.wal,
-            Some(&self.rows),
-            &data,
-        )
-        .await?;
-        let post0 = self.with_rows(&data);
-        let adj0 = self.adj.advanced(&self.tent, &post0, &[&data]);
-        let attrs0 = self.attrs.advanced(&self.tent, &post0, &[&data]);
-        validate(&ValidationInput {
-            pack,
-            pre: &self.tent,
-            post: &post0,
-            adj: &adj0,
-            pre_attrs: &self.attrs,
-            attrs: &attrs0,
-            data: &data,
-            tx: self.tx,
-            head_next: &self.head.next,
-            reservation: None,
-            segment_id: self.wal_id,
-            older_texts: &older,
-            existing: &existing,
-            mode,
+        let decision = op
+            .reviews
+            .map(|mode| decide(pack, &self.tent, op, self.tx, mode))
+            .transpose()?;
+        let batch = decision.as_ref().map_or(&op.batch, |d| &d.batch);
+        let reservation = reservation_from(&self.cursor, &estimate_ids(batch), self.wal_id)?;
+        let plan = plan_batch(batch, pack, &self.tent, self.tx, reservation, &op.identity)?;
+        self.check_untouched(&plan.touch_set, op.batch_id().as_str())?;
+        let expect_txs = op.expect_txs.iter().copied();
+        check_preconditions(&self.tent, expect_txs, &op.expect_state_hashes)?;
+        let reviews = decision.map(|d| ReviewsOutcome {
+            review_ids: plan.data.reviews.iter().map(|r| r.review_id).collect(),
+            targets: d.targets,
+            rejected: d.rejected,
+        });
+        Ok(Planned {
+            touch: plan.touch_set,
+            mode: ValidationMode::of_batch(op.batch.meta.import),
+            admitted: Admitted {
+                index,
+                batch_id: op.batch_id().as_str().to_owned(),
+                batches: vec![op.batch_id().clone()],
+                kind: plan.kind,
+                assigned: plan.assigned,
+                triggered: 0,
+                fired: Vec::new(),
+                added: added_counts(&plan.data),
+                state_changes: plan.state_change_count,
+                immediate: plan.immediate_erasures,
+                extra: BTreeMap::new(),
+                digest: op.request_digest,
+                reviews,
+            },
+            data: plan.data,
         })
-        .map_err(|e| name_new_targets(e, &a.assigned))?;
-        let trig = if triggers {
-            run_triggers(pack, &self.tent, &post0, &adj0, &data, self.tx, &a.batch_id)?
-        } else {
-            crate::commit::triggers::TriggerOutput::default()
+    }
+
+    /// Checks the rows of a planned operation and adds them, with those of
+    /// its triggers, to the group.
+    pub(crate) async fn accept(&mut self, planned: Planned) -> Result<Admitted> {
+        let Planned {
+            mut data,
+            touch,
+            mode,
+            mut admitted,
+        } = planned;
+        let check = RowCheck {
+            pack: self.pack,
+            head: self.head,
+            pre: &self.tent,
+            pre_adj: &self.adj,
+            pre_attrs: &self.attrs,
+            pending: Some(&self.rows),
+            mode,
+            reservation: None,
+            batch_id: &admitted.batch_id,
         };
-        a.triggered = trig.triggered_count();
-        a.fired.clone_from(&trig.fired);
-        let extra_rows = !trig.version_states.is_empty()
-            || !trig.edge_states.is_empty()
-            || !trig.reindexed.is_empty();
-        let (post, adj, attrs) = if extra_rows {
-            drop((post0, adj0, attrs0));
-            data.edge_state
-                .extend(trig.reindexed.into_iter().map(|(row, _)| row));
-            data.version_state
-                .extend(trig.version_states.into_iter().map(|(row, _)| row));
-            data.edge_state
-                .extend(trig.edge_states.into_iter().map(|(row, _)| row));
-            let post = self.with_rows(&data);
-            let adj = self.adj.advanced(&self.tent, &post, &[&data]);
-            let attrs = self.attrs.advanced(&self.tent, &post, &[&data]);
-            (post, adj, attrs)
-        } else {
-            (post0, adj0, attrs0)
-        };
-        self.tent = post;
+        let checked = check
+            .run(self.store, self.wal_id, &data)
+            .await
+            .map_err(|e| name_new_targets(e, &admitted.assigned))?;
+        let trig = checked.trig;
+        let mut fired_rows = trig.flag_rows();
+        fired_rows.edge_state.extend(trig.reindex_rows());
+        admitted.triggered = trig.triggered_count();
+        admitted.fired = trig.fired;
+        self.tent = checked.post;
+        self.tent.apply_segment_data(self.wal_id, &fired_rows);
         self.tent.seal_delta();
-        self.adj = adj;
+        self.adj = checked.adj;
         self.adj.seal_delta();
-        self.attrs = attrs;
+        self.attrs = checked.attrs;
+        append_rows(&mut data, fired_rows);
         self.cursor = max_next(&self.cursor, &marks_above(&data, self.wal_id));
         self.touches.push(touch);
-        self.texts.extend(data.version_texts()?);
         append_rows(&mut self.rows, data);
-        Ok(a)
+        Ok(admitted)
     }
 }
 

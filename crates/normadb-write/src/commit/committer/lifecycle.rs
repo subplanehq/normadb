@@ -7,6 +7,7 @@ use normadb_store::{CommitSummary, DatabaseStore, Head, Manifest, WriterInfo};
 use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, Sha256, TimestampUs, Tx};
 
 use crate::commit::changelog::{encode_change_log, put_change_log, write_view, ChangeLog};
+use crate::commit::conflict::stale_base;
 use crate::commit::group::WalFlushHook;
 
 use super::planning::{
@@ -348,14 +349,10 @@ impl Committer {
                     self.fence();
                     return Err(self.fenced_out());
                 }
-                Err(NormaError::with_details(
-                    ErrorCode::Conflict,
-                    format!("another writer committed tx {} first", m.tx),
-                    vec![normadb_types::ErrorDetail::rule(
-                        "stale_base",
-                        "the head moved during the commit",
-                    )],
-                ))
+                Err(stale_base(format!(
+                    "another writer committed tx {} first",
+                    m.tx
+                )))
             }
             Err(e) if e.code() == ErrorCode::NotCommitter => {
                 self.fence();

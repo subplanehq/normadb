@@ -294,7 +294,6 @@ impl Committer {
                 ("purge".to_owned(), json!(purge)),
             ]),
             extra_changes: extra,
-            run_triggers: false,
         };
         let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc)).await?;
         drop(st);

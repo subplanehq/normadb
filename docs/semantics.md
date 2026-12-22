@@ -341,6 +341,10 @@ responses.
 - **Unknown outcome.** Any other 503 (a request timeout, a store error,
   `missing_object`) may arrive after the write committed. Clients retry it
   only for reads and for writes that carry an `Idempotency-Key`.
+- **Lost races.** A write that lost every attempt to other writers fails
+  with `conflict` and rule `stale_base`. Nothing was written and nothing is
+  wrong with the request, so sending it again is safe, with or without an
+  `Idempotency-Key`. Clients do not do so by themselves: it is a 409.
 - **Batch commits.** `POST /batches/{id}/commit` answers before the commit
   runs, so its result is the batch's status. `rejected` is final: the
   rows broke a rule or conflict with the head. A failure that is not the

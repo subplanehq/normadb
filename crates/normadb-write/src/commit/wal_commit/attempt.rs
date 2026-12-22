@@ -4,19 +4,17 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use normadb_store::{layout, CommitSummary, FileRef, Manifest, SegmentEntry};
-use normadb_types::{
-    BatchId, CommitKind, ErrorCode, ErrorDetail, NormaError, Result, SegmentId, Sha256, Tx,
-};
+use normadb_types::{BatchId, CommitKind, ErrorCode, NormaError, Result, SegmentId, Sha256, Tx};
 use serde_json::{json, Value};
 
-use crate::build::{CompactSnapshot, SegmentData, SnapshotView};
-use crate::commit::attrs::{AttrIndex, AttrIndexSpec};
+use crate::build::SnapshotView;
 use crate::commit::changelog::{encode_change_log, encode_view_bytes, put_change_log, ChangeLog};
 use crate::commit::committer::{
-    add_stats, head_adjacency, head_attrs, CachedSnapshot, CommitOutcome, Committer, FactCommit,
-    FactResult, MainSegment, State, FOLD_DELTA_CAP,
+    add_stats, CachedSnapshot, CommitOutcome, Committer, FactCommit, FactResult, MainSegment,
+    State, FOLD_DELTA_CAP,
 };
-use crate::commit::context::{max_next, policy_of, Adjacency, AdjacencySpec};
+use crate::commit::conflict::stale_base;
+use crate::commit::context::max_next;
 use crate::commit::group::GroupCommitOutcome;
 use crate::commit::idempotency::record_digests;
 use crate::commit::patches::compute_wal_delta_patch;
@@ -41,10 +39,6 @@ impl Committer {
         let store = &**self.store();
         self.coalesce_ms
             .store(head.settings.wal.group_coalesce_ms, Ordering::Relaxed);
-        let tx = head
-            .tx
-            .checked_next()
-            .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
         let ws = &head.settings.wal;
         let entries = u64::try_from(head.wal.len()).unwrap_or(u64::MAX);
         if entries >= u64::from(ws.hard_max_entries) || wal_bytes(head) >= ws.hard_max_bytes {
@@ -70,38 +64,15 @@ impl Committer {
             });
         }
         let pack = store.read_pack(&head.pack).await?;
-        let pre = self.head_snapshot(st, head, sha).await?;
-        let pre_adj = head_adjacency(st, &pre, &AdjacencySpec::from_pack(&pack));
-        let pre_attrs = head_attrs(st, &pre, &AttrIndexSpec::from_pack(&pack));
-        let wal_id = SegmentId::try_new(head.next.segment_id.max(st.wal_floor))?;
-        let mut tent = CompactSnapshot::clone(&pre);
-        tent.set_supersession_policy(policy_of(&pack));
-        tent.advance_as_of(tx)?;
-        let mut cursor = head.next;
-        cursor.segment_id = wal_id
-            .get()
-            .checked_add(1)
-            .ok_or_else(|| NormaError::invalid_request("segment ID overflow"))?;
-        let mut g = Group {
-            store,
-            pack: &pack,
-            head,
-            pin_floor: self.pin_floor(head).await?,
-            tx,
-            wal_id,
-            tent,
-            adj: Adjacency::clone(&pre_adj),
-            attrs: AttrIndex::clone(&pre_attrs),
-            cursor,
-            touches: Vec::new(),
-            texts: BTreeMap::new(),
-            rows: SegmentData::default(),
-        };
-        drop((pre_adj, pre_attrs));
+        let mut g = self.open_group(st, head, sha, &pack).await?;
         let mut outs: Vec<(usize, Result<GroupCommitOutcome>)> = Vec::new();
         let mut admitted: Vec<Admitted> = Vec::new();
         for &i in pending {
-            match Box::pin(g.admit(i, &inputs[i])).await {
+            let op = match g.plan(i, &inputs[i]) {
+                Ok(planned) => Box::pin(g.accept(planned)).await,
+                Err(e) => Err(e),
+            };
+            match op {
                 Ok(a) => admitted.push(a),
                 Err(e) => outs.push((i, Err(e))),
             }
@@ -113,6 +84,9 @@ impl Committer {
             });
         }
         let Group {
+            pre,
+            tx,
+            wal_id,
             tent,
             adj,
             attrs,
@@ -421,7 +395,6 @@ impl Committer {
             state_change_count: fc.state_change_count,
             extra_summary: fc.extra_summary,
             extra_changes: fc.extra_changes,
-            run_triggers: fc.run_triggers,
         }))];
         for _ in 0..MAX_WAL_ATTEMPTS {
             match Box::pin(self.wal_attempt(st, head, sha, &inputs, &[0])).await? {
@@ -443,10 +416,13 @@ impl Committer {
                     });
                 }
                 AttemptEnd::Retry { stale: false } => {}
-                AttemptEnd::Retry { stale: true } => return Err(stale_base(head.tx)),
+                AttemptEnd::Retry { stale: true } => break,
             }
         }
-        Err(stale_base(head.tx))
+        Err(stale_base(format!(
+            "another writer committed above tx {} first",
+            head.tx
+        )))
     }
 
     /// Replaces the oldest write-ahead log entries `flushed` (a prefix of
@@ -598,17 +574,4 @@ impl Committer {
 #[inline]
 fn floor_of(wal_id: SegmentId) -> u64 {
     wal_id.get().saturating_add(1)
-}
-
-#[cold]
-#[inline(never)]
-fn stale_base(tx: Tx) -> NormaError {
-    NormaError::with_details(
-        ErrorCode::Conflict,
-        format!("another writer committed above tx {tx} first"),
-        vec![ErrorDetail::rule(
-            "stale_base",
-            "the head moved during the commit",
-        )],
-    )
 }
