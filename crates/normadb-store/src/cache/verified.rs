@@ -40,6 +40,15 @@ impl VerifiedBytes {
         self.bytes
     }
 
+    /// The same bytes in a buffer of exactly their length.
+    #[must_use]
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            bytes: Bytes::copy_from_slice(&self.bytes),
+            digest: self.digest,
+        }
+    }
+
     /// Borrows the verified bytes.
     #[must_use]
     pub(crate) fn as_bytes(&self) -> &[u8] {

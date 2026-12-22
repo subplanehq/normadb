@@ -1502,6 +1502,7 @@ dependencies = [
  "normadb-store",
  "normadb-types",
  "normadb-write",
+ "object_store",
  "proptest",
  "rand 0.10.5",
  "rayon",

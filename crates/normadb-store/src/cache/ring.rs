@@ -23,7 +23,7 @@ struct Slot<K, V> {
     clippy::disallowed_types,
     reason = "O(1) cache membership indexes; iteration order never affects output"
 )]
-pub struct ClockRing<K, V> {
+pub(super) struct ClockRing<K, V> {
     slots: Vec<Slot<K, V>>,
     index: HashMap<K, usize>,
     hand: usize,
@@ -47,7 +47,7 @@ impl<K: Clone + Eq + Hash, V> ClockRing<K, V> {
         clippy::disallowed_types,
         reason = "O(1) cache membership indexes; iteration order never affects output"
     )]
-    pub fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             slots: Vec::with_capacity(capacity.min(1 << 16)),
             index: HashMap::with_capacity(capacity.min(1 << 16)),
@@ -58,36 +58,30 @@ impl<K: Clone + Eq + Hash, V> ClockRing<K, V> {
 
     /// The capacity in entries.
     #[must_use]
-    pub fn capacity(&self) -> usize {
+    pub(super) fn capacity(&self) -> usize {
         self.capacity
     }
 
     /// The number of entries.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.slots.len()
-    }
-
-    /// Whether the ring is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
     }
 
     /// Whether `key` is present (does not touch the reference bit).
     #[must_use]
-    pub fn contains(&self, key: &K) -> bool {
+    pub(super) fn contains(&self, key: &K) -> bool {
         self.index.contains_key(key)
     }
 
     /// Looks up `key` without touching its reference bit.
     #[must_use]
-    pub fn index_get(&self, key: &K) -> Option<&V> {
+    pub(super) fn index_get(&self, key: &K) -> Option<&V> {
         self.index.get(key).map(|&i| &self.slots[i].value)
     }
 
     /// Looks up `key` and sets its reference bit.
-    pub fn get(&mut self, key: &K) -> Option<&V> {
+    pub(super) fn get(&mut self, key: &K) -> Option<&V> {
         let i = *self.index.get(key)?;
         let slot = &mut self.slots[i];
         slot.referenced = true;
@@ -99,7 +93,7 @@ impl<K: Clone + Eq + Hash, V> ClockRing<K, V> {
     /// Inserting a key already present replaces its value and sets its
     /// reference bit. With capacity 0 nothing is stored and the entry itself
     /// is returned.
-    pub fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
+    pub(super) fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
         if let Some(&i) = self.index.get(&key) {
             let slot = &mut self.slots[i];
             slot.value = value;
@@ -142,7 +136,7 @@ impl<K: Clone + Eq + Hash, V> ClockRing<K, V> {
 
     /// Removes `key`, returning its value. The last slot moves into the
     /// freed one, so slot order (and the hand position) may change.
-    pub fn remove(&mut self, key: &K) -> Option<V> {
+    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
         let i = self.index.remove(key)?;
         let last = self.slots.len() - 1;
         let slot = self.slots.swap_remove(i);
@@ -156,22 +150,10 @@ impl<K: Clone + Eq + Hash, V> ClockRing<K, V> {
         Some(slot.value)
     }
 
-    /// Removes every entry, returning them.
-    pub fn drain(&mut self) -> Vec<(K, V)> {
-        self.index.clear();
-        self.hand = 0;
-        self.slots.drain(..).map(|s| (s.key, s.value)).collect()
-    }
-
     /// Removes every entry.
-    pub fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.slots.clear();
         self.index.clear();
         self.hand = 0;
-    }
-
-    /// The keys in slot order (for tests and diagnostics).
-    pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.slots.iter().map(|s| &s.key)
     }
 }

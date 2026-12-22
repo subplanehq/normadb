@@ -1,12 +1,14 @@
 //! Byte and file verification plus local-file reads.
 
-use std::fs::File;
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use normadb_canonical::ByteRangeReader;
 use normadb_types::{ErrorCode, NormaError, Result, Sha256};
 use sha2::Digest as _;
+
+use crate::multipart::part_ranges;
 
 /// Checks `bytes` against a recorded size and SHA-256; a mismatch is
 /// `corrupt`.
@@ -43,58 +45,46 @@ pub(super) fn task_err(what: &str, e: &tokio::task::JoinError) -> NormaError {
     NormaError::new(ErrorCode::Unavailable, format!("{what}: {e}"))
 }
 
-#[cold]
-#[inline(never)]
-fn file_err(what: &str, e: &std::io::Error) -> NormaError {
-    NormaError::new(ErrorCode::Unavailable, format!("{what}: {e}"))
+/// Reads `range` of `source` on Tokio's blocking pool.
+pub(crate) async fn read_source(
+    source: &Arc<dyn ByteRangeReader>,
+    range: Range<u64>,
+) -> Result<Bytes> {
+    let source = Arc::clone(source);
+    tokio::task::spawn_blocking(move || Ok(source.read_range(range)?))
+        .await
+        .map_err(|e| task_err("local file read task failed", &e))?
 }
 
-fn digest_file(file: &File) -> Result<(u64, Sha256)> {
-    let len = file
-        .metadata()
-        .map_err(|e| file_err("cannot stat a local file", &e))?
-        .len();
-    let mut hasher = sha2::Sha256::new();
-    let mut offset = 0u64;
-    while offset < len {
-        let end = offset.saturating_add(FILE_HASH_CHUNK).min(len);
-        hasher.update(&file.read_range(offset..end)?);
-        offset = end;
-    }
-    Ok((len, Sha256(hasher.finalize().into())))
-}
-
-pub(super) async fn verify_file(
+/// Checks `source` against an expected size and SHA-256, hashed chunk by
+/// chunk; a mismatch is `corrupt`.
+pub(super) async fn verify_source(
     rel_path: &str,
-    file: Arc<File>,
+    source: &Arc<dyn ByteRangeReader>,
     expected_size: u64,
     expected_sha256: Sha256,
 ) -> Result<()> {
-    let (size, actual) = tokio::task::spawn_blocking(move || digest_file(&file))
-        .await
-        .map_err(|e| task_err("local file hashing task failed", &e))??;
+    let size = source.len();
     if size != expected_size {
         return Err(NormaError::corrupt(format!(
-            "{rel_path}: local file has {size} bytes, expected {expected_size}"
+            "{rel_path}: the source has {size} bytes, expected {expected_size}"
         )));
     }
+    let source = Arc::clone(source);
+    let actual = tokio::task::spawn_blocking(move || -> Result<Sha256> {
+        let mut hasher = sha2::Sha256::new();
+        for chunk in part_ranges(size, FILE_HASH_CHUNK) {
+            hasher.update(&source.read_range(chunk)?);
+        }
+        Ok(Sha256(hasher.finalize().into()))
+    })
+    .await
+    .map_err(|e| task_err("local file hashing task failed", &e))??;
     if actual != expected_sha256 {
         return Err(NormaError::corrupt(format!(
-            "{rel_path}: local file sha256 {actual} does not match the expected sha256 \
+            "{rel_path}: source sha256 {actual} does not match the expected sha256 \
              {expected_sha256}"
         )));
     }
     Ok(())
-}
-
-pub(crate) async fn read_local_file(file: Arc<File>) -> Result<Bytes> {
-    tokio::task::spawn_blocking(move || -> Result<Bytes> {
-        let len = file
-            .metadata()
-            .map_err(|e| file_err("cannot stat a local file", &e))?
-            .len();
-        Ok(file.read_range(0..len)?)
-    })
-    .await
-    .map_err(|e| task_err("local file read task failed", &e))?
 }

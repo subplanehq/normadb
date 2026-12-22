@@ -244,10 +244,10 @@ impl View {
         self.removed.hides(t, id, batch)
     }
 
-    /// The versions among `vords` of segment `seg` whose text the view
+    /// The versions among `vords` of segment `seg` whose content the view
     /// does not hide ([`View::hides`]): a hidden version has no passages to
-    /// retrieve, although it stays eligible.
-    pub(crate) fn with_text<'a>(
+    /// retrieve and no attributes to match, although it stays eligible.
+    pub(crate) fn with_content<'a>(
         &self,
         seg: usize,
         vords: &'a RoaringBitmap,

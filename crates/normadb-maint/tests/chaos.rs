@@ -67,7 +67,7 @@ use normadb_query::{LookupRequest, QueryEngine};
 use normadb_store::s3_mock::{MockS3Server, MOCK_ACCESS_KEY, MOCK_REGION, MOCK_SECRET_KEY};
 use normadb_store::{
     is_missing_object, layout, BackoffConfig, DatabaseStore, FileRef, Manifest, ObjectStoreClient,
-    ReaderLease, RetryConfig, S3Config, SegmentEntry,
+    ReaderLease, RetryConfig, SegmentEntry,
 };
 use normadb_types::{DbSettings, ErrorCode, Result, Sha256, TimestampUs, Tx};
 use normadb_write::build::segment::load_wal_data;
@@ -76,6 +76,7 @@ use normadb_write::commit::{
     create_database, estimate_ids, rebuild_wal_delta_patch, CommitOutcome, Committer,
     GroupCommitOutcome, GroupOp, StageOptions, IDEMPOTENCY_MISMATCH_RULE,
 };
+use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -921,16 +922,20 @@ async fn dual_committers_race_in_memory_with_faults() {
 }
 
 struct S3Target {
-    client: ObjectStoreClient,
-    cfg: S3Config,
+    s3: AmazonS3Builder,
+    prefix: String,
     _mock: Option<MockS3Server>,
 }
 
 impl S3Target {
+    fn client(&self) -> ObjectStoreClient {
+        let s3 = Arc::new(self.s3.clone().build().unwrap());
+        let prefix = Path::parse(&self.prefix).unwrap();
+        ObjectStoreClient::new_with_multipart(Arc::<AmazonS3>::clone(&s3), s3, prefix)
+    }
+
     fn racer_store(&self) -> Arc<DatabaseStore> {
-        Arc::new(DatabaseStore::new(
-            ObjectStoreClient::s3(&self.cfg).unwrap(),
-        ))
+        Arc::new(DatabaseStore::new(self.client()))
     }
 }
 
@@ -960,37 +965,39 @@ async fn s3_target(test: &str) -> S3Target {
         max_retries: 4,
         retry_timeout: Duration::from_secs(20),
     };
-    let prefix = unique_prefix(test);
     let live = std::env::var("NORMADB_S3_ENDPOINT")
         .ok()
         .filter(|e| !e.is_empty());
-    let (cfg, mock) = match live {
+    let (s3, mock) = match live {
         Some(endpoint) => {
             let get = |k: &str| {
                 std::env::var(k).unwrap_or_else(|_| panic!("NORMADB_S3_ENDPOINT needs {k}"))
             };
             let region = std::env::var("AWS_REGION").unwrap_or_else(|_| MOCK_REGION.to_owned());
-            let cfg = S3Config::new(get("NORMADB_S3_BUCKET"))
-                .with_endpoint(&endpoint)
-                .with_prefix(&prefix)
-                .with_credentials(get("AWS_ACCESS_KEY_ID"), get("AWS_SECRET_ACCESS_KEY"))
-                .with_region(&region);
-            (cfg, None)
+            let s3 = AmazonS3Builder::new()
+                .with_allow_http(endpoint.starts_with("http://"))
+                .with_endpoint(endpoint)
+                .with_bucket_name(get("NORMADB_S3_BUCKET"))
+                .with_access_key_id(get("AWS_ACCESS_KEY_ID"))
+                .with_secret_access_key(get("AWS_SECRET_ACCESS_KEY"))
+                .with_region(region);
+            (s3, None)
         }
         None => {
             let m = MockS3Server::start("normadb-chaos").await.unwrap();
-            let cfg = S3Config::new("normadb-chaos")
+            let s3 = AmazonS3Builder::new()
+                .with_allow_http(true)
                 .with_endpoint(m.endpoint())
-                .with_prefix(&prefix)
-                .with_credentials(MOCK_ACCESS_KEY, MOCK_SECRET_KEY)
+                .with_bucket_name("normadb-chaos")
+                .with_access_key_id(MOCK_ACCESS_KEY)
+                .with_secret_access_key(MOCK_SECRET_KEY)
                 .with_region(MOCK_REGION);
-            (cfg, Some(m))
+            (s3, Some(m))
         }
     };
-    let cfg = cfg.with_retry(retry);
     S3Target {
-        client: ObjectStoreClient::s3(&cfg).unwrap(),
-        cfg,
+        s3: s3.with_retry(retry),
+        prefix: unique_prefix(test),
         _mock: mock,
     }
 }
@@ -998,7 +1005,7 @@ async fn s3_target(test: &str) -> S3Target {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dual_committers_race_over_http_s3() {
     let t = s3_target("race").await;
-    let db = db_over(t.client.clone(), LEGAL).await;
+    let db = db_over(t.client(), LEGAL).await;
     let racers = [t.racer_store(), t.racer_store()];
     Box::pin(race_and_check(&db, "race-s3", racers)).await;
 }
@@ -1193,7 +1200,7 @@ async fn wal_group_race_and_check(db: &Db, tag: &str, racers: [Arc<DatabaseStore
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dual_committers_fence_each_other_during_wal_group_commit_over_http_s3() {
     let t = s3_target("wal-race").await;
-    let db = db_over(t.client.clone(), LEGAL).await;
+    let db = db_over(t.client(), LEGAL).await;
     let racers = [t.racer_store(), t.racer_store()];
     Box::pin(wal_group_race_and_check(&db, "wal-race-s3", racers)).await;
 }

@@ -214,6 +214,46 @@ async fn a_restarted_cache_adopts_block_files_by_persisted_digest() {
 }
 
 #[tokio::test]
+async fn a_damaged_orphan_block_file_is_replaced_by_the_fetched_bytes() {
+    let client = ObjectStoreClient::in_memory("db").unwrap();
+    let data = pattern(3 * BLK + 11, 9);
+    let path = "segments/0000000000000001/canonical/t.parquet";
+    let f = put(&client, path, &data).await;
+    let digests: std::sync::Arc<[normadb_types::Sha256]> =
+        FileDigests::of_bytes(f.path.clone(), &data).blocks.into();
+    let holder = normadb_types::Sha256::digest(b"manifest");
+    let damages: [fn(&mut Vec<u8>); 3] = [|b| b.truncate(100), Vec::clear, |b| b.fill(0)];
+    for damage in damages {
+        for by_digest in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let open = || {
+                let cache = disk_cache_with_ram(tmp.path(), 8, 4 * BLOCK_SIZE, 0);
+                if by_digest {
+                    cache.pin_block_digests(holder, FileKey::of(&f), digests.clone());
+                }
+                cache
+            };
+            let range = BLOCK_SIZE + 10..BLOCK_SIZE + 20;
+            let want = data.slice(BLK + 10..BLK + 20);
+            let cache = open();
+            cache.read_range(&client, &f, range.clone()).await.unwrap();
+            let file = cache.ring_block_path(&key(&f, 1)).unwrap();
+            drop(cache);
+            let mut bytes = std::fs::read(&file).unwrap();
+            damage(&mut bytes);
+            std::fs::write(&file, &bytes).unwrap();
+
+            let cache = open();
+            for _ in 0..2 {
+                let got = cache.read_range(&client, &f, range.clone()).await;
+                assert_eq!(got.unwrap(), want, "by digest: {by_digest}");
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), data.slice(BLK..2 * BLK));
+        }
+    }
+}
+
+#[tokio::test]
 async fn disk_ring_without_a_ram_tier_detects_tampering_on_every_hit() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
