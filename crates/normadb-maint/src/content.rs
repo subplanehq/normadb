@@ -193,10 +193,11 @@ pub(crate) struct Removal {
     pub(crate) versions_erased: BTreeSet<VersionId>,
     /// Erased edges (sources, corrections and reviews blanked).
     pub(crate) edges_erased: BTreeSet<EdgeId>,
-    /// Erased nodes (URI rewritten, aliases dropped, attributes emptied).
-    pub(crate) nodes_erased: BTreeSet<NodeId>,
-    /// Nodes whose attributes are erased.
-    pub(crate) node_attrs_erased: BTreeSet<NodeId>,
+    /// Erased nodes (URI rewritten, aliases dropped, attributes emptied),
+    /// with the commit of the erasure.
+    pub(crate) nodes_erased: BTreeMap<NodeId, Tx>,
+    /// Nodes whose attributes are erased, with the commit of the erasure.
+    pub(crate) node_attrs_erased: BTreeMap<NodeId, Tx>,
 }
 
 impl Removal {
@@ -304,11 +305,11 @@ impl Removal {
             .collect();
         for n in nodes {
             let key = u64::from(n.get());
-            if snap.erasure(TargetType::Node, key).is_some() {
-                r.nodes_erased.insert(n);
+            if let Some(e) = snap.erasure(TargetType::Node, key) {
+                r.nodes_erased.insert(n, e.tx);
             }
-            if snap.erasure(TargetType::NodeAttrs, key).is_some() {
-                r.node_attrs_erased.insert(n);
+            if let Some(e) = snap.erasure(TargetType::NodeAttrs, key) {
+                r.node_attrs_erased.insert(n, e.tx);
             }
         }
         r
@@ -341,10 +342,12 @@ impl Removal {
                     r.edges_erased.extend(EdgeId::new(e.target_id));
                 }
                 Some(TargetType::Mention) => r.mentions_erased.extend(MentionId::new(e.target_id)),
-                Some(TargetType::Node) => r.nodes_erased.extend(erasure_node(e.target_id)),
-                Some(TargetType::NodeAttrs) => {
-                    r.node_attrs_erased.extend(erasure_node(e.target_id));
-                }
+                Some(TargetType::Node) => r
+                    .nodes_erased
+                    .extend(erasure_node(e.target_id).map(|n| (n, e.tx))),
+                Some(TargetType::NodeAttrs) => r
+                    .node_attrs_erased
+                    .extend(erasure_node(e.target_id).map(|n| (n, e.tx))),
                 None => {}
             }
         }
@@ -417,10 +420,10 @@ impl Removal {
 
     /// Whether a node row still carries what its erasure removes.
     fn node_needs_strip(&self, n: &NodeRow) -> bool {
-        if self.nodes_erased.contains(&n.node_id) {
+        if self.nodes_erased.contains_key(&n.node_id) {
             return n.uri != erased_node_uri(n.node_id) || !n.attrs.is_empty();
         }
-        self.node_attrs_erased.contains(&n.node_id) && !n.attrs.is_empty()
+        self.node_attrs_erased.contains_key(&n.node_id) && !n.attrs.is_empty()
     }
 
     /// Whether a mention row must be dropped.
@@ -506,7 +509,32 @@ pub(crate) fn segment_holds_removed_content(d: &SegmentData, removal: &Removal) 
         || d.nodes.iter().any(|n| removal.node_needs_strip(n))
         || d.uri_aliases
             .iter()
-            .any(|a| removal.nodes_erased.contains(&a.node_id))
+            .any(|a| removal.nodes_erased.contains_key(&a.node_id))
+}
+
+/// Whether the files of `entry` may still hold content removed at commit
+/// `removed`. Every build that ends after a removal leaves the content out
+/// of the rows and of what sidecars derive from the rows of other segments,
+/// so only a segment that ends at or before it can.
+#[inline]
+pub(crate) fn may_hold_removed_at(entry: &SegmentEntry, removed: Tx) -> bool {
+    entry.tx_max <= removed
+}
+
+/// Whether the bitmaps sidecar of `entry`, whose rows are `d`, may index
+/// the erased attributes of a node: it holds the node facets of every
+/// version of the segment, whichever segment holds the node.
+pub(crate) fn may_index_erased_nodes(
+    entry: &SegmentEntry,
+    d: &SegmentData,
+    removal: &Removal,
+) -> bool {
+    d.versions.iter().any(|v| {
+        [&removal.nodes_erased, &removal.node_attrs_erased]
+            .into_iter()
+            .filter_map(|erased| erased.get(&v.node_id))
+            .any(|tx| may_hold_removed_at(entry, *tx))
+    })
 }
 
 /// Whether segment `entry` holds a vector of a removed version among the
@@ -659,7 +687,7 @@ pub(crate) fn strip_removed_content(d: &mut SegmentData, removal: &Removal) -> R
     }
     for n in &mut d.nodes {
         if removal.node_needs_strip(n) {
-            if removal.nodes_erased.contains(&n.node_id) {
+            if removal.nodes_erased.contains_key(&n.node_id) {
                 n.uri = erased_node_uri(n.node_id);
             }
             n.attrs.clear();
@@ -668,7 +696,7 @@ pub(crate) fn strip_removed_content(d: &mut SegmentData, removal: &Removal) -> R
     }
     let before = d.uri_aliases.len();
     d.uri_aliases
-        .retain(|a| !removal.nodes_erased.contains(&a.node_id));
+        .retain(|a| !removal.nodes_erased.contains_key(&a.node_id));
     out.nodes += count(before - d.uri_aliases.len());
     out
 }

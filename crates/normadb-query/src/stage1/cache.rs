@@ -2,14 +2,15 @@
 //! read, shared by every request and kept across commits for as long as
 //! the segment is unchanged.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use normadb_types::{NodeId, Result, Sha256};
+use normadb_types::{Result, Sha256};
 use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 use sha2::Digest;
 
+use super::FilterNodes;
 use crate::state::{LoadedSegment, SegmentKey};
 use crate::types::QueryFilter;
 use crate::view::{Mode, View};
@@ -55,11 +56,12 @@ impl ReadKey {
     /// The digest covers the pack, `as_of`, the assertion cutoff, the
     /// satisfied ACL sets (G-ACL), the lifecycle set, `min_tier`, the
     /// excluded flag mask, the fixed filter (kinds, scopes, variants,
-    /// facets) and the redirect-resolved node set.
+    /// facets), the redirect-resolved node set and the erased nodes a node
+    /// facet must not match.
     pub(crate) fn of(
         view: &View,
         filter: &QueryFilter,
-        nodes: Option<&BTreeSet<NodeId>>,
+        nodes: &FilterNodes,
         mask: u32,
     ) -> Option<Self> {
         if view.commit.overlay.is_some() || !matches!(view.mode, Mode::Index) {
@@ -101,14 +103,11 @@ impl ReadKey {
             h.str(facet);
             h.strs(values);
         }
-        match nodes {
-            None => h.u64(0),
-            Some(set) => {
-                h.u64(1);
-                h.u64(set.len() as u64);
-                for n in set {
-                    h.u64(u64::from(n.get()));
-                }
+        h.u64(u64::from(nodes.named.is_some()));
+        for set in nodes.named.iter().chain([&nodes.erased]) {
+            h.u64(set.len() as u64);
+            for n in set {
+                h.u64(u64::from(n.get()));
             }
         }
         Some(Self(Sha256(h.0.finalize().into())))

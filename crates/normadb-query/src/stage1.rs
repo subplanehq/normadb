@@ -15,6 +15,7 @@ pub(crate) mod cache;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use normadb_pack::model::FacetTarget;
 use normadb_sidecar::bitmaps::{key_facet, key_kind, key_scope, key_variant};
 use normadb_types::{NodeId, NormaError, Result, VersionOrd};
 use rayon::prelude::*;
@@ -77,12 +78,45 @@ pub(crate) fn exclude_mask(view: &View, filter: &QueryFilter) -> Result<u32> {
     Ok(mask)
 }
 
-/// The nodes `filter.nodes` names: each URI's survivor and every node
-/// redirected to it. `None` when the filter names none.
-pub(crate) async fn filter_nodes(
-    view: &View,
-    filter: &QueryFilter,
-) -> Result<Option<BTreeSet<NodeId>>> {
+/// The nodes a filter depends on.
+#[derive(Debug, Default)]
+pub(crate) struct FilterNodes {
+    /// The nodes `filter.nodes` names: each URI's survivor and every node
+    /// redirected to it. `None` when the filter names none.
+    pub named: Option<BTreeSet<NodeId>>,
+    /// When the filter reads a node facet, the nodes erased whole or
+    /// without their attributes, which bitmaps index until maintenance
+    /// rewrites them.
+    pub erased: BTreeSet<NodeId>,
+}
+
+impl FilterNodes {
+    pub(crate) async fn load(view: &View, filter: &QueryFilter) -> Result<Self> {
+        let erased = if filters_facet_of(view, filter, FacetTarget::Node) {
+            let removals = view.commit.removals().await?;
+            removals.nodes().keys().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        Ok(Self {
+            named: named_nodes(view, filter).await?,
+            erased,
+        })
+    }
+}
+
+/// Whether the filter names values of a facet of `target`.
+fn filters_facet_of(view: &View, filter: &QueryFilter, target: FacetTarget) -> bool {
+    filter.facets.iter().any(|(name, values)| {
+        !values.is_empty()
+            && view
+                .pack()
+                .facet_by_name(name)
+                .is_some_and(|f| f.on == target)
+    })
+}
+
+async fn named_nodes(view: &View, filter: &QueryFilter) -> Result<Option<BTreeSet<NodeId>>> {
     if filter.nodes.is_empty() {
         return Ok(None);
     }
@@ -183,10 +217,22 @@ pub(crate) fn pruned_any_day(view: &View, seg: &LoadedSegment, filter: &QueryFil
         && !zone.may_match_cutoff(view.ctx.assertion_cutoff, !seg.patch.is_empty())
 }
 
+/// The versions of `nodes` in `seg`.
+fn versions_of(seg: &LoadedSegment, nodes: &BTreeSet<NodeId>) -> RoaringBitmap {
+    nodes
+        .iter()
+        .filter(|&&n| seg.rows.may_contain_node(n))
+        .flat_map(|&n| seg.rows.find_node_versions(n))
+        .map(VersionOrd::get)
+        .collect()
+}
+
 pub(crate) fn fixed_set(
+    view: &View,
+    si: usize,
     seg: &LoadedSegment,
     filter: &QueryFilter,
-    nodes: Option<&BTreeSet<NodeId>>,
+    nodes: &FilterNodes,
 ) -> Result<RoaringBitmap> {
     let mut fixed = all_versions(seg)?;
     if !filter.kinds.is_empty() {
@@ -219,19 +265,12 @@ pub(crate) fn fixed_set(
         }
         fixed &= union_keys(seg, values.iter().map(|v| key_facet(facet, v)))?;
     }
-    if let Some(nodes) = nodes {
-        let mut b = RoaringBitmap::new();
-        for &n in nodes {
-            if seg.rows.may_contain_node(n) {
-                b.extend(
-                    seg.rows
-                        .find_node_versions(n)
-                        .into_iter()
-                        .map(VersionOrd::get),
-                );
-            }
-        }
-        fixed &= b;
+    fixed -= versions_of(seg, &nodes.erased);
+    if filters_facet_of(view, filter, FacetTarget::Version) {
+        fixed = view.with_content(si, &fixed).into_owned();
+    }
+    if let Some(named) = &nodes.named {
+        fixed &= versions_of(seg, named);
     }
     Ok(fixed)
 }
@@ -350,17 +389,17 @@ fn segment_eligibility(
     si: usize,
     seg: &LoadedSegment,
     filter: &QueryFilter,
-    nodes: Option<&BTreeSet<NodeId>>,
+    nodes: &FilterNodes,
     mask: u32,
 ) -> Result<Eligibility> {
-    let mut fixed = fixed_set(seg, filter, nodes)?;
+    let mut fixed = fixed_set(view, si, seg, filter, nodes)?;
     fixed -= &seg.state_bitmaps.void;
     let (g, undated) = if fixed.is_empty() {
         (fixed, 0)
     } else {
         eligible_set(view, si, seg, &fixed, mask)?
     };
-    let passages = passages_of(&view.with_text(si, &g), |v| {
+    let passages = passages_of(&view.with_content(si, &g), |v| {
         seg.rows.passage_range(VersionOrd::new(v))
     });
     Ok(Eligibility {
@@ -395,8 +434,7 @@ fn passages_of(
     passages
 }
 
-/// Runs stage 1. `nodes` is the resolved node filter (survivors and the
-/// nodes redirected to them), `None` when the filter is empty. The
+/// Runs stage 1. `nodes` are the nodes `filter` depends on. The
 /// eligibility of each unpruned segment comes from `cache` when the same
 /// segment was evaluated under the same read before.
 ///
@@ -405,7 +443,7 @@ fn passages_of(
 pub(crate) fn run(
     view: &View,
     filter: &QueryFilter,
-    nodes: Option<&BTreeSet<NodeId>>,
+    nodes: &FilterNodes,
     cache: &EligibilityCache,
 ) -> Result<Stage1> {
     let mask = exclude_mask(view, filter)?;

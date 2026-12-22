@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
@@ -154,7 +154,7 @@ struct Plan {
     vf_hi: Option<Day>,
     phys_hi: Option<Day>,
     filter: QueryFilter,
-    nodes: Option<BTreeSet<NodeId>>,
+    nodes: stage1::FilterNodes,
     mask: u32,
     projection: VersionProjection,
 }
@@ -273,7 +273,7 @@ fn position_listed(listed: &mut Vec<Entry>, after: &ScanKey, desc: bool) {
 
 impl Plan {
     async fn new(view: &View, req: &ScanRequest) -> Result<Self> {
-        let nodes = stage1::filter_nodes(view, &req.filter).await?;
+        let nodes = stage1::FilterNodes::load(view, &req.filter).await?;
         let mask = stage1::exclude_mask(view, &req.filter)?;
         let window = req.window.unwrap_or_default();
         let timeline = req.mode == ScanMode::Timeline;
@@ -448,7 +448,7 @@ impl Plan {
         if pruned {
             return Ok(None);
         }
-        let mut fixed = stage1::fixed_set(seg, &self.filter, self.nodes.as_ref())?;
+        let mut fixed = stage1::fixed_set(view, si, seg, &self.filter, &self.nodes)?;
         fixed -= &seg.state_bitmaps.void;
         if fixed.is_empty() {
             return Ok(None);

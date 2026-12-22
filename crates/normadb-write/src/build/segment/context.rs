@@ -8,10 +8,12 @@ use normadb_canonical::{
 };
 use normadb_types::{
     compute_member_shadows, compute_shadows, Day, EdgeId, MentionId, NodeId, ResolutionMember,
-    Result, ShadowRecord, Tx, VersionId, VersionKey,
+    Result, ShadowRecord, TargetType, Tx, VersionId, VersionKey,
 };
 
+use crate::build::erasure::erasure_node;
 use crate::build::resolution::{is_resolution_member, resolution_member, SupersessionPolicy};
+use crate::build::snapshot::parse_target_type;
 
 use super::data::corrupt;
 use super::SegmentData;
@@ -208,6 +210,8 @@ impl SidecarBuildContext {
     /// * An edge is indexed when it has a state row in `data` and no later
     ///   state row in `others`; it is indexed at its latest state in `data`.
     /// * A mention target is the `node_id` of the mention's latest state.
+    /// * A node has no attributes once they, or the node, are erased, by an
+    ///   erasure in either.
     /// * The resolution set of each key of the segment's versions holds the
     ///   `verified`, non-withdrawn versions of the key in either, at their
     ///   latest state (so the segment's own state changes and withdrawals
@@ -293,6 +297,12 @@ impl SidecarBuildContext {
             wanted.extend(e.edge.dst_node);
         }
         wanted.extend(mention_targets.values().copied());
+        let erased: BTreeSet<NodeId> = data
+            .erasures
+            .iter()
+            .filter(|e| parse_target_type(&e.target_type).is_some_and(TargetType::is_node))
+            .filter_map(|e| erasure_node(e.target_id))
+            .collect();
         let mut nodes = BTreeMap::new();
         for id in wanted {
             let row = match own_nodes.get(&id) {
@@ -306,7 +316,11 @@ impl SidecarBuildContext {
                 NodeMeta {
                     kind: row.kind.clone(),
                     scope: row.scope.clone(),
-                    attrs: row.attrs.clone(),
+                    attrs: if erased.contains(&id) {
+                        BTreeMap::new()
+                    } else {
+                        row.attrs.clone()
+                    },
                 },
             );
         }

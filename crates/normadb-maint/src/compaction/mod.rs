@@ -88,3 +88,4 @@ pub use plan::{
     compact_all, compact_segments, effective_max_segment_passages, select_compaction_plan,
     CompactionPlan, CompactionReason,
 };
+pub(crate) use pressure::segments_with_removed_content;
