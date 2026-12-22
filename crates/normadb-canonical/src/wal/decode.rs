@@ -15,7 +15,8 @@ use crate::schema::{check_schema, SCHEMA_VERSION, SCHEMA_VERSION_KEY, SCHEMA_VER
 use crate::table::{validate_space, TableKind, WAL_TABLE};
 
 use super::record::{corrupt, decode_payload};
-use super::{WalRecordType, WalTables};
+use super::WalRecordType;
+use crate::segment::SegmentData;
 
 fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
     batch
@@ -137,7 +138,7 @@ impl Cursor {
 fn decode_batch(
     batch: &RecordBatch,
     cur: &mut Cursor,
-    out: &mut WalTables,
+    out: &mut SegmentData,
     v2: bool,
 ) -> Result<()> {
     let seq = column::<UInt32Array>(batch, "wal_seq")?;
@@ -241,13 +242,13 @@ fn decode_batch(
 /// record type, a vector component is not finite, or a payload is not JSON,
 /// has missing, unknown or mistyped fields, or is not the canonical encoding
 /// of its row; a backend error if the Parquet bytes cannot be decoded.
-pub fn decode_wal_parquet_with_tx(bytes: impl Into<Bytes>) -> Result<(Option<Tx>, WalTables)> {
+pub fn decode_wal_parquet_with_tx(bytes: impl Into<Bytes>) -> Result<(Option<Tx>, SegmentData)> {
     let bytes: Bytes = bytes.into();
     let format = ParquetFormat::new();
     let v2 = check_key_values(&format.read_key_values(&bytes)?)?;
     let schema = format.read_schema(&bytes)?;
     check_schema(&TableKind::Wal, &schema).map_err(|e| corrupt(e.to_string()))?;
-    let mut out = WalTables::default();
+    let mut out = SegmentData::default();
     let mut cur = Cursor {
         next_seq: 0,
         tx: None,
@@ -264,6 +265,6 @@ pub fn decode_wal_parquet_with_tx(bytes: impl Into<Bytes>) -> Result<(Option<Tx>
 /// # Errors
 ///
 /// As [`decode_wal_parquet_with_tx`].
-pub fn decode_wal_parquet(bytes: impl Into<Bytes>) -> Result<WalTables> {
+pub fn decode_wal_parquet(bytes: impl Into<Bytes>) -> Result<SegmentData> {
     decode_wal_parquet_with_tx(bytes).map(|(_, tables)| tables)
 }

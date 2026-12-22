@@ -14,10 +14,9 @@ use std::sync::Arc;
 use common::*;
 use normadb_query::{LookupRequest, QueryEngine, ReplayLevel, TraverseRequest};
 use normadb_store::{DatabaseStore, FileKey, FileRef};
-use normadb_types::{BatchId, ErrorCode, Identity, Permission, TargetType, Tx};
-use normadb_write::build::staging::save_built;
-use normadb_write::build::{SegmentBuilder, SnapshotView};
-use normadb_write::commit::{estimate_ids, ReviewSubmission, ReviewsRequest};
+use normadb_types::{ErrorCode, Identity, Permission, TargetType, Tx};
+use normadb_write::build::SnapshotView;
+use normadb_write::commit::{ReviewSubmission, ReviewsRequest};
 use serde_json::{json, Value};
 
 /// An approving review of a local item, or of an existing one by ID.
@@ -51,19 +50,6 @@ async fn objects(store: &DatabaseStore) -> BTreeMap<String, u64> {
         .into_iter()
         .map(|m| (m.path, m.size))
         .collect()
-}
-
-/// Builds a batch on the head without committing it.
-async fn build_overlay(db: &Db, b: &B, who: &Identity) -> BatchId {
-    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    let target = head.tx.checked_next().unwrap();
-    let r = SegmentBuilder::new()
-        .build_batch(&db.store, &b.0, head.tx, target, reservation, who)
-        .await
-        .unwrap();
-    save_built(&db.store, &r).await.unwrap();
-    b.id()
 }
 
 fn lookup(uri: &str) -> LookupRequest {
@@ -250,15 +236,15 @@ async fn an_overlay_that_breaks_an_invariant_is_rejected() {
         .node("/us/ny/s/1", "statute_section", json!({}))
         .vp("s", "/us/ny/s/1", "Minimum wage.", json!({})))
         .await;
-    let batch = build_overlay(
-        &db,
-        &B::new()
-            .node("/j/1", "judgment", json!({"decision_date": "1990-01-01"}))
-            .node("/j/1/h", "holding", json!({}))
-            .vp("h", "/j/1/h", "A minimum wage claim.", json!({})),
-        &alice(),
-    )
-    .await;
+    let batch = db
+        .build_overlay(
+            &B::new()
+                .node("/j/1", "judgment", json!({"decision_date": "1990-01-01"}))
+                .node("/j/1/h", "holding", json!({}))
+                .vp("h", "/j/1/h", "A minimum wage claim.", json!({})),
+            &alice(),
+        )
+        .await;
     let before = objects(&db.store).await;
     let e = db
         .query_as(
@@ -327,12 +313,12 @@ async fn an_overlay_surfaces_trigger_flags_without_writing() {
     assert_eq!(uris(&plain), vec!["/j/1/h"]);
     assert!(!plain.pack.items[0].verification_required);
 
-    let batch = build_overlay(
-        &db,
-        &B::new().change("edge", repeal, json!({"lifecycle": "verified"})),
-        &alice(),
-    )
-    .await;
+    let batch = db
+        .build_overlay(
+            &B::new().change("edge", repeal, json!({"lifecycle": "verified"})),
+            &alice(),
+        )
+        .await;
     let head_before = db.head().await;
     let before = objects(&db.store).await;
     let mut qo = q.clone();
@@ -513,7 +499,7 @@ async fn an_overlay_adds_vectors_to_existing_passages_without_committing() {
         }))
         .unwrap(),
     );
-    let batch = build_overlay(&db, &b, &alice()).await;
+    let batch = db.build_overlay(&b, &alice()).await;
     let base = json!({
         "query": {"vectors": {"default": unit(1, 1024)}},
         "lifecycle": any_life(), "closure": null,

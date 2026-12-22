@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use crate::build::{
-    build_all_sidecars, load_segment_data, read_watermark, sort_segment_data,
-    write_segment_to_store, BatchMetadata, CompactSnapshot, DatabaseSnapshot, Layered, LoadScope,
-    ReservationRequest, SegmentData, SidecarBuildContext, SpillConfig, StagedBatch,
+    build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
+    BatchMetadata, CompactSnapshot, DatabaseSnapshot, Layered, LoadScope, ReservationRequest,
+    SegmentData, SidecarBuildContext, StagedBatch,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{DatabaseStore, ObjectStoreClient, SegmentEntry};
@@ -239,98 +239,6 @@ async fn a_stale_head_snapshot_is_advanced_incrementally() {
     let snap = c.snapshot().await.unwrap();
     assert_eq!(snap.convert::<Layered>(), loaded);
     assert_eq!(snap.delta_len(), 0, "rebuilt");
-}
-
-#[tokio::test]
-async fn a_restarted_committer_warm_loads_its_spilled_head_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(DatabaseStore::new(
-        ObjectStoreClient::in_memory("db").unwrap(),
-    ));
-    let pack = DomainPack::parse(include_str!("../../../../tests/common/kt.pack.toml")).unwrap();
-    crate::commit::create_database(&store, &pack, None, "creator")
-        .await
-        .unwrap();
-    let who = Identity::new(
-        "alice",
-        "human",
-        Vec::<String>::new(),
-        ["db"],
-        [Permission::Read, Permission::Write],
-    )
-    .unwrap();
-    let cfg = SpillConfig::new(dir.path(), 1);
-    let c = Committer::start(Arc::clone(&store), "w")
-        .await
-        .unwrap()
-        .with_spill(cfg.clone());
-    for n in 1..=4 {
-        c.stage_build_and_commit(&growing_batch(n), &who)
-            .await
-            .unwrap();
-        assert_cache_is_the_head(&c, &pack).await;
-    }
-    {
-        let st = c.lock().await;
-        let cached = st.cached_snapshot.as_ref().unwrap();
-        assert_eq!(cached.snap.resident_chunk_bytes(), 0, "every chunk spilled");
-        let ids = cached.snap.spilled_chunk_ids();
-        assert!(!ids.is_empty());
-        assert_eq!(cached.snap.verify_spilled_chunks().unwrap(), ids.len());
-        drop(st);
-    }
-    assert!(c.save_spill_watermark().await.unwrap());
-    let saved = read_watermark(dir.path()).unwrap();
-    drop(c);
-
-    let c2 = Committer::start(Arc::clone(&store), "w2")
-        .await
-        .unwrap()
-        .with_spill(cfg.clone());
-    let snap = c2.snapshot().await.unwrap();
-    let (head, _) = store.read_head(None).await.unwrap();
-    assert_eq!(
-        head.tx.get(),
-        saved.tx.get() + 1,
-        "only the epoch commit lies between"
-    );
-    let policy = crate::build::SupersessionPolicy::from_pack(&pack);
-    let loaded = DatabaseSnapshot::load_with_policy(&store, &head, policy)
-        .await
-        .unwrap();
-    assert_eq!(
-        snap.convert::<Layered>(),
-        loaded,
-        "the warm head equals a cold load"
-    );
-    drop(snap);
-    assert_eq!(c2.lock().await.spill.as_ref().unwrap().warm_loads, 1);
-    for n in 5..=7 {
-        c2.stage_build_and_commit(&growing_batch(n), &who)
-            .await
-            .unwrap();
-        assert_cache_is_the_head(&c2, &pack).await;
-    }
-    drop(c2);
-
-    let path = dir.path().join("watermark.nrsw");
-    let mut bytes = std::fs::read(&path).unwrap();
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 1;
-    std::fs::write(&path, &bytes).unwrap();
-    let c3 = Committer::start(Arc::clone(&store), "w3")
-        .await
-        .unwrap()
-        .with_spill(cfg);
-    c3.stage_build_and_commit(&growing_batch(8), &who)
-        .await
-        .unwrap();
-    assert_cache_is_the_head(&c3, &pack).await;
-    assert_eq!(
-        c3.lock().await.spill.as_ref().unwrap().warm_loads,
-        0,
-        "a damaged watermark falls back to a cold load"
-    );
 }
 
 async fn merge_segments(

@@ -51,11 +51,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use crate::build::{
-    ChunkSpillStore, CompactSnapshot, IdReservation, PackAnalyzers, SegmentData, SpillConfig,
-};
+use crate::build::{CompactSnapshot, IdReservation, PackAnalyzers, SegmentData};
 use normadb_store::{DatabaseStore, LexicalFieldStats, SegmentEntry, WalEntry};
-use normadb_types::{BatchId, CommitKind, DbId, NormaError, SegmentId, Sha256, Tx};
+use normadb_types::{BatchId, CommitKind, SegmentId, Sha256, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -216,7 +214,6 @@ pub(crate) struct State {
     history: BatchHistory,
     /// The state at `last_head`, when known.
     pub(crate) cached_snapshot: Option<CachedSnapshot>,
-    pub(crate) spill: Option<SpillRuntime>,
     /// For the last commit this committer made, its `tx` and the
     /// `prev_drop_tx` its successor carries.
     pub(crate) drop_chain: Option<(Tx, Option<Tx>)>,
@@ -225,34 +222,6 @@ pub(crate) struct State {
     pub(crate) wal_floor: u64,
     /// The analyzers of the last pack a WAL entry was built for.
     pub(crate) analyzers: Option<(Sha256, Arc<PackAnalyzers>)>,
-}
-
-#[derive(Debug)]
-pub(crate) struct SpillRuntime {
-    cfg: SpillConfig,
-    store: Option<Arc<ChunkSpillStore>>,
-    db_id: Option<DbId>,
-    warm_tried: bool,
-    pub(crate) since_watermark: u64,
-    warm_loads: u64,
-}
-
-impl SpillRuntime {
-    fn new(cfg: SpillConfig) -> Self {
-        let since_watermark = cfg.watermark_every;
-        Self {
-            cfg,
-            store: None,
-            db_id: None,
-            warm_tried: false,
-            since_watermark,
-            warm_loads: 0,
-        }
-    }
-}
-
-pub(crate) fn take_spill_fault(st: &State) -> Option<NormaError> {
-    st.spill.as_ref()?.store.as_ref()?.take_fault()
 }
 
 /// The committer's main segment for a fact commit.

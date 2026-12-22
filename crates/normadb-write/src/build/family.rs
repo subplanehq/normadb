@@ -12,22 +12,19 @@
 use std::borrow::{Borrow, Cow};
 use std::fmt;
 
-use crate::build::compact::{Codec, CompactMap, HeapSize, KeyCodec, Probe};
+use crate::build::compact::{Codec, CompactMap, KeyCodec, Probe};
 use crate::build::layered::LayeredMap;
 use crate::build::view::ViewIter;
 
 /// A value a snapshot map may hold.
-pub trait Stored:
-    Codec + HeapSize + Clone + fmt::Debug + PartialEq + Send + Sync + 'static
-{
-}
+pub trait Stored: Codec + Clone + fmt::Debug + PartialEq + Send + Sync + 'static {}
 
-impl<T: Codec + HeapSize + Clone + fmt::Debug + PartialEq + Send + Sync + 'static> Stored for T {}
+impl<T: Codec + Clone + fmt::Debug + PartialEq + Send + Sync + 'static> Stored for T {}
 
 /// A key a snapshot map may use.
-pub trait StoredKey: KeyCodec + Probe + HeapSize + fmt::Debug + Send + Sync + 'static {}
+pub trait StoredKey: KeyCodec + Probe + fmt::Debug + Send + Sync + 'static {}
 
-impl<T: KeyCodec + Probe + HeapSize + fmt::Debug + Send + Sync + 'static> StoredKey for T {}
+impl<T: KeyCodec + Probe + fmt::Debug + Send + Sync + 'static> StoredKey for T {}
 
 /// The operations the snapshot algorithm performs on one of its maps.
 pub trait MapStore<K: Clone, V: Clone>:
@@ -67,8 +64,6 @@ pub trait MapStore<K: Clone, V: Clone>:
     fn fold_if_unshared(&mut self, cap: usize);
     /// Entries held in the private delta.
     fn delta_len(&self) -> usize;
-    /// Estimated heap bytes (see [`crate::build::compact::heap`]).
-    fn heap_bytes(&self) -> usize;
 }
 
 /// A family of maps: the storage of every map of a snapshot.
@@ -153,9 +148,6 @@ impl<K: StoredKey, V: Stored> MapStore<K, V> for LayeredMap<K, V> {
     fn delta_len(&self) -> usize {
         Self::delta_len(self)
     }
-    fn heap_bytes(&self) -> usize {
-        Self::heap_bytes(self)
-    }
 }
 
 impl<K: StoredKey, V: Stored> MapStore<K, V> for CompactMap<K, V> {
@@ -211,8 +203,5 @@ impl<K: StoredKey, V: Stored> MapStore<K, V> for CompactMap<K, V> {
     }
     fn delta_len(&self) -> usize {
         Self::delta_len(self)
-    }
-    fn heap_bytes(&self) -> usize {
-        Self::heap_bytes(self)
     }
 }

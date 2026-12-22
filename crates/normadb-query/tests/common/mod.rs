@@ -25,6 +25,7 @@ use normadb_pack::DomainPack;
 use normadb_query::{QueryEngine, QueryRequest, QueryResponse};
 use normadb_store::{CacheConfig, DatabaseStore, Manifest, ObjectStoreClient, TwoTierCache};
 use normadb_types::{BatchId, Day, EdgeId, Identity, Permission, Result, SegmentId, Tx, VersionId};
+use normadb_write::build::staging::save_built;
 use normadb_write::build::{
     build_all_sidecars, load_segment_data, sort_segment_data, write_segment_to_store,
     BatchMetadata, CommitRequest, DatabaseSnapshot, LoadScope, SegmentBuilder, SegmentData,
@@ -282,6 +283,12 @@ pub async fn db(pack_toml: &str) -> Db {
     }
 }
 
+/// The head state, loaded from the store.
+pub async fn loaded_head(store: &DatabaseStore) -> DatabaseSnapshot {
+    let (head, _) = store.read_head(None).await.unwrap();
+    DatabaseSnapshot::load(store, &head).await.unwrap()
+}
+
 impl Db {
     pub async fn commit(&self, b: &B) -> Result<CommitOutcome> {
         self.c.stage_build_and_commit(&b.0, &alice()).await
@@ -298,14 +305,33 @@ impl Db {
         (*self.store.read_head(None).await.unwrap().0).clone()
     }
 
+    /// Builds `b` on the head without committing it and stores it as an
+    /// overlay.
+    pub async fn build_overlay(&self, b: &B, who: &Identity) -> BatchId {
+        let reservation = self.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
+        let snapshot = loaded_head(&self.store).await;
+        let (req, _) = SegmentBuilder::new()
+            .build_batch(&self.store, &b.0, reservation, who, &snapshot)
+            .await
+            .unwrap();
+        save_built(&self.store, &req).await.unwrap();
+        b.id()
+    }
+
     pub async fn tampered(&self, b: &B, f: impl FnOnce(&mut SegmentData)) -> CommitRequest {
         let mut want = estimate_ids(&b.0);
         want.segment_id = 2;
         let reservation = self.c.reserve_ids(want).await.unwrap();
         let head = self.head().await;
         let target = head.tx.checked_next().unwrap();
-        let mut req = SegmentBuilder::new()
-            .build_batch(&self.store, &b.0, head.tx, target, reservation, &alice())
+        let (mut req, _) = SegmentBuilder::new()
+            .build_batch(
+                &self.store,
+                &b.0,
+                reservation,
+                &alice(),
+                &loaded_head(&self.store).await,
+            )
             .await
             .unwrap();
         let mut data = load_segment_data(&self.store, &req.segment, LoadScope::All)

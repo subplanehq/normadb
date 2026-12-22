@@ -14,7 +14,7 @@
 #[path = "build_common/mod.rs"]
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::*;
 use normadb_sidecar::{
@@ -40,7 +40,13 @@ async fn build_first() -> Built {
     let (store, m1) = create_db().await;
     let (res, next) = reserve(&m1);
     let (req1, side1) = SegmentBuilder::new()
-        .build_batch_with_sidecars(&store, &batch1(), tx(1), tx(2), res, &writer())
+        .build_batch(
+            &store,
+            &batch1(),
+            res,
+            &writer(),
+            &loaded(&store, &m1).await,
+        )
         .await
         .unwrap();
     let m2 = commit(&store, &m1, &req1, next).await;
@@ -345,13 +351,12 @@ async fn g_rebuild_every_sidecar_from_canonical_files() {
     let b = build_first().await;
     let (res2, next2) = reserve(&b.m2);
     let (req2, side2) = SegmentBuilder::new()
-        .build_batch_with_sidecars(
+        .build_batch(
             &b.store,
             &batch2(&b.req1.assigned),
-            tx(2),
-            tx(3),
             res2,
             &writer(),
+            &loaded(&b.store, &b.m2).await,
         )
         .await
         .unwrap();
@@ -404,8 +409,14 @@ async fn second_batch_completes_state_from_the_base() {
     let b = build_first().await;
     let a1 = &b.req1.assigned;
     let (res2, _) = reserve(&b.m2);
-    let req2 = SegmentBuilder::new()
-        .build_batch(&b.store, &batch2(a1), tx(2), tx(3), res2, &writer())
+    let (req2, _) = SegmentBuilder::new()
+        .build_batch(
+            &b.store,
+            &batch2(a1),
+            res2,
+            &writer(),
+            &loaded(&b.store, &b.m2).await,
+        )
         .await
         .unwrap();
     assert_eq!(req2.kind, normadb_types::CommitKind::Ingest);
@@ -542,7 +553,7 @@ async fn invalid_rows_are_all_reported() {
     batch.passages[1].byte_len = u32::MAX;
     let (res, _) = reserve(&m1);
     let err = SegmentBuilder::new()
-        .build_batch(&store, &batch, tx(1), tx(2), res, &writer())
+        .build_batch(&store, &batch, res, &writer(), &loaded(&store, &m1).await)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidRequest);
@@ -569,6 +580,46 @@ async fn invalid_rows_are_all_reported() {
 }
 
 #[tokio::test]
+async fn nodes_repeated_in_a_batch_stay_one_node_and_must_agree() {
+    let (store, m1) = create_db().await;
+    let snapshot = loaded(&store, &m1).await;
+    let mut batch = batch1();
+    let rows = batch.nodes.len();
+    let distinct: BTreeSet<String> = batch.nodes.iter().map(|n| n.uri.clone()).collect();
+    for i in 0..rows {
+        let mut again = batch.nodes[i].clone();
+        again.aliases = vec![format!("urn:again:{i}")];
+        batch.nodes.push(again);
+    }
+    let (res, _) = reserve(&m1);
+    let (req, _) = SegmentBuilder::new()
+        .build_batch(&store, &batch, res, &writer(), &snapshot)
+        .await
+        .unwrap();
+    let data = load_segment_data(&store, &req.segment, LoadScope::All)
+        .await
+        .unwrap();
+    assert_eq!(data.nodes.len(), distinct.len());
+    for (i, node) in batch.nodes[..rows].iter().enumerate() {
+        let alias = format!("urn:again:{i}");
+        let row = data.uri_aliases.iter().find(|a| a.uri == alias).unwrap();
+        assert_eq!(row.node_id, req.assigned.nodes[&node.uri]);
+    }
+
+    batch.nodes[rows + 1].scope = "sa".into();
+    let (res, _) = reserve(&m1);
+    let err = SegmentBuilder::new()
+        .build_batch(&store, &batch, res, &writer(), &snapshot)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    let [detail] = err.details() else {
+        panic!("one conflicting row: {err}");
+    };
+    assert!(detail.message.contains("exists with kind"), "{detail:?}");
+}
+
+#[tokio::test]
 async fn segment_passage_cap_refuses_oversized_batches() {
     let (store, m1) = create_db().await;
     let batch = batch1();
@@ -583,7 +634,7 @@ async fn segment_passage_cap_refuses_oversized_batches() {
     let (res, _) = reserve(&m1);
     let err = SegmentBuilder::new()
         .with_max_segment_passages(passages - 1)
-        .build_batch(&store, &batch, tx(1), tx(2), res, &writer())
+        .build_batch(&store, &batch, res, &writer(), &loaded(&store, &m1).await)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidRequest);
@@ -596,9 +647,9 @@ async fn segment_passage_cap_refuses_oversized_batches() {
         .is_empty());
 
     let (res, _) = reserve(&m1);
-    let req = SegmentBuilder::new()
+    let (req, _) = SegmentBuilder::new()
         .with_max_segment_passages(passages)
-        .build_batch(&store, &batch, tx(1), tx(2), res, &writer())
+        .build_batch(&store, &batch, res, &writer(), &loaded(&store, &m1).await)
         .await
         .unwrap();
     assert_eq!(u64::from(req.segment.rows.passages), passages);
@@ -619,7 +670,13 @@ async fn permissions_and_preconditions() {
     let writer_only =
         Identity::new("bot", "model", ["team:a"], ["legal"], [Permission::Write]).unwrap();
     let err = SegmentBuilder::new()
-        .build_batch(&store, &batch1(), tx(1), tx(2), res, &writer_only)
+        .build_batch(
+            &store,
+            &batch1(),
+            res,
+            &writer_only,
+            &loaded(&store, &m1).await,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Forbidden);
@@ -629,7 +686,13 @@ async fn permissions_and_preconditions() {
     let mut batch = batch2(&b.req1.assigned);
     batch.state_changes[0].expect_tx = Some(1);
     let err = SegmentBuilder::new()
-        .build_batch(&b.store, &batch, tx(2), tx(3), res2, &writer())
+        .build_batch(
+            &b.store,
+            &batch,
+            res2,
+            &writer(),
+            &loaded(&b.store, &b.m2).await,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict);
@@ -640,10 +703,9 @@ async fn permissions_and_preconditions() {
         .build_batch(
             &b.store,
             &batch2(&b.req1.assigned),
-            tx(2),
-            tx(3),
             res2,
             &no_erase,
+            &loaded(&b.store, &b.m2).await,
         )
         .await
         .unwrap_err();
@@ -664,7 +726,13 @@ async fn permissions_and_preconditions() {
     .unwrap()
     .0;
     let err = SegmentBuilder::new()
-        .build_batch(&store, &batch1(), tx(1), tx(2), tiny, &writer())
+        .build_batch(
+            &store,
+            &batch1(),
+            tiny,
+            &writer(),
+            &loaded(&store, &m1).await,
+        )
         .await
         .unwrap_err();
     assert!(err
@@ -673,7 +741,13 @@ async fn permissions_and_preconditions() {
         .any(|d| d.message.contains("exhausted")));
 
     let err = SegmentBuilder::new()
-        .build_batch(&store, &batch1(), tx(1), tx(3), res, &writer())
+        .build_batch(
+            &store,
+            &batch1(),
+            res,
+            &writer(),
+            &DatabaseSnapshot::empty(None),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidRequest);
@@ -765,7 +839,7 @@ async fn snapshot_views_the_head() {
 
 #[tokio::test]
 async fn incremental_snapshot_matches_a_fresh_load() {
-    let loaded = build_first().await;
+    let fresh = build_first().await;
     let kept = build_first().await;
     let a1 = &kept.req1.assigned;
     let mut snap = DatabaseSnapshot::empty(Some(tx(1)));
@@ -779,20 +853,18 @@ async fn incremental_snapshot_matches_a_fresh_load() {
     );
 
     let (res2, next2) = reserve(&kept.m2);
-    let via_load = SegmentBuilder::new()
-        .build_batch(&loaded.store, &batch2(a1), tx(2), tx(3), res2, &writer())
-        .await
-        .unwrap();
-    let via_snap = SegmentBuilder::new()
-        .build_batch_with_snapshot(
-            &kept.store,
+    let (via_load, _) = SegmentBuilder::new()
+        .build_batch(
+            &fresh.store,
             &batch2(a1),
-            tx(2),
-            tx(3),
             res2,
             &writer(),
-            &snap,
+            &loaded(&fresh.store, &fresh.m2).await,
         )
+        .await
+        .unwrap();
+    let (via_snap, _) = SegmentBuilder::new()
+        .build_batch(&kept.store, &batch2(a1), res2, &writer(), &snap)
         .await
         .unwrap();
     assert_eq!(
@@ -810,21 +882,6 @@ async fn incremental_snapshot_matches_a_fresh_load() {
         DatabaseSnapshot::load(&kept.store, &m3).await.unwrap()
     );
     check_policy_loads_and_segment_index(&kept.store, &m3).await;
-
-    let (res3, _) = reserve(&m3);
-    let stale = SegmentBuilder::new()
-        .build_batch_with_snapshot(
-            &kept.store,
-            &batch2(a1),
-            tx(2),
-            tx(3),
-            res3,
-            &writer(),
-            &snap,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(stale.code(), ErrorCode::InvalidRequest);
 }
 
 /// `load_with_policy` equals `load` + `with_supersession_policy`, the

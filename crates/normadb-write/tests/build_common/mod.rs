@@ -157,6 +157,11 @@ pub fn reserve(head: &Manifest) -> (IdReservation, NextIds) {
     IdReservation::from_next(&head.next, &generous_request()).unwrap()
 }
 
+/// The state at `head`, loaded from the store.
+pub async fn loaded(store: &DatabaseStore, head: &Manifest) -> DatabaseSnapshot {
+    DatabaseSnapshot::load(store, head).await.unwrap()
+}
+
 /// A minimal committer: appends the request's segment to `head`.
 pub async fn commit(
     store: &DatabaseStore,

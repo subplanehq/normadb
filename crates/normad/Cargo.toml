@@ -51,6 +51,7 @@ ulid.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+normadb-store = { workspace = true, features = ["request-counts"] }
 tempfile.workspace = true
 proptest.workspace = true
 arrow.workspace = true

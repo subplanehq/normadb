@@ -8,6 +8,7 @@
 //!
 //! * [`table`]: [`TableKind`], the canonical tables and their names;
 //! * [`rows`]: one logical row type per table (spec 02 §5, spec 03 §9);
+//! * [`segment`]: [`SegmentData`], the rows of one segment, by table;
 //! * [`schema`]: the normative Arrow schemas;
 //! * [`convert`]: rows ⇄ Arrow record batches;
 //! * [`text_blocks`]: splitting text into 64 KiB blocks and span extraction;
@@ -26,6 +27,7 @@ pub mod format;
 pub mod parquet_backend;
 pub mod rows;
 pub mod schema;
+pub mod segment;
 pub mod table;
 pub mod text_blocks;
 pub mod wal;
@@ -45,13 +47,14 @@ pub use rows::{
     NodeRow, NodeStateRow, PassageRow, ReviewRow, TextBlockRow, UriAliasRow, VectorRow, VersionRow,
     VersionStateRow, WithdrawalRow, EMPTY_TEXT_SHA256,
 };
+pub use segment::SegmentData;
 pub use table::TableKind;
 pub use text_blocks::{
     blocks_for_span, chunk_text, extract_span_from_blocks, reassemble_text, try_chunk_text,
     MAX_TEXT_BLOCK_BYTES,
 };
 pub use wal::{
-    decode_wal_parquet, decode_wal_parquet_with_tx, encode_wal_parquet, WalRecordType, WalTables,
+    decode_wal_parquet, decode_wal_parquet_with_tx, encode_wal_parquet, WalRecordType,
     MAX_WAL_VECTOR_SPACES,
 };
 
@@ -86,6 +89,6 @@ const _: () = {
     assert_send_sync::<ErasureRow>();
     assert_send_sync::<WithdrawalRow>();
     assert_send_sync::<ChangeRow>();
-    assert_send_sync::<WalTables>();
+    assert_send_sync::<SegmentData>();
     assert_send_sync::<WalRecordType>();
 };

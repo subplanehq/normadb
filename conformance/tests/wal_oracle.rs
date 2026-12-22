@@ -28,9 +28,8 @@ async fn as_wal(db: &normadb_conformance::golden::GoldenDb) -> (Manifest, Manife
         let data = load_segment_data(&db.store, &seg, LoadScope::All)
             .await
             .unwrap();
-        let tables = data.to_wal_tables();
-        let rows = u64::try_from(tables.row_count()).unwrap();
-        let bytes = encode_wal_parquet(head.db_id, seg.id, seg.tx_max, &tables).unwrap();
+        let rows = u64::try_from(data.row_count()).unwrap();
+        let bytes = encode_wal_parquet(head.db_id, seg.id, seg.tx_max, &data).unwrap();
         let path = layout::wal_path(seg.id);
         let size = u64::try_from(bytes.len()).unwrap();
         let sha256 = Sha256::digest(&bytes);

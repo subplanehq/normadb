@@ -267,6 +267,12 @@ pub async fn db(pack_toml: &str) -> Db {
     Db { store, c, pack }
 }
 
+/// The head state, loaded from the store.
+pub async fn loaded_head(store: &DatabaseStore) -> DatabaseSnapshot {
+    let (head, _) = store.read_head(None).await.unwrap();
+    DatabaseSnapshot::load(store, &head).await.unwrap()
+}
+
 impl Db {
     pub async fn commit(&self, b: &B) -> Result<CommitOutcome> {
         self.c.stage_build_and_commit(&b.0, &alice()).await
@@ -344,8 +350,14 @@ impl Db {
         let reservation = self.c.reserve_ids(want).await.unwrap();
         let head = self.head().await;
         let target = head.tx.checked_next().unwrap();
-        let mut req = SegmentBuilder::new()
-            .build_batch(&self.store, &b.0, head.tx, target, reservation, &alice())
+        let (mut req, _) = SegmentBuilder::new()
+            .build_batch(
+                &self.store,
+                &b.0,
+                reservation,
+                &alice(),
+                &loaded_head(&self.store).await,
+            )
             .await
             .unwrap();
         let mut data = load_segment_data(&self.store, &req.segment, LoadScope::All)

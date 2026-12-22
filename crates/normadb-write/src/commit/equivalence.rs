@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::build::compact::heap::{alloc_bytes, btree_bytes};
 use crate::build::{CompactSnapshot, DatabaseSnapshot, SegmentData, SnapshotView};
+use normadb_arith::heap::CountingAlloc;
 use normadb_pack::model::Direction;
 use normadb_pack::DomainPack;
 use normadb_sidecar::{build_rows, ContainerParams, RowsInput, RowsSidecar, RowsVersion};
@@ -26,6 +26,9 @@ use crate::commit::validate::{
     reason = "the corpus cuts serve the snapshot measurement only"
 )]
 mod legal_corpus;
+
+#[global_allocator]
+static HEAP: CountingAlloc = CountingAlloc::new();
 
 const CUSTOM: &str = r#"
 [[invariant]]
@@ -282,21 +285,20 @@ proptest! {
     }
 }
 
-fn owned_bytes(adj: &Adjacency, nodes: u32) -> usize {
-    let mut total = 0;
-    for d in [Direction::Out, Direction::In] {
-        let mut keys = 0;
-        for raw in 1..=nodes {
-            let Some(n) = NodeId::new(raw) else { continue };
-            let list = adj.at(n, d);
-            if !list.is_empty() {
-                keys += 1;
-                total += alloc_bytes(list.len() * 8);
-            }
-        }
-        total += btree_bytes::<NodeId, Vec<EdgeId>>(keys);
-    }
-    total
+fn held<T>(build: impl FnOnce() -> T) -> (T, usize) {
+    let before = HEAP.live();
+    let built = build();
+    (built, HEAP.live().saturating_sub(before))
+}
+
+fn owned_lists(adj: &Adjacency, nodes: u32) -> [BTreeMap<NodeId, Vec<EdgeId>>; 2] {
+    [Direction::Out, Direction::In].map(|d| {
+        (1..=nodes)
+            .filter_map(NodeId::new)
+            .map(|n| (n, adj.at(n, d).to_vec()))
+            .filter(|(_, list)| !list.is_empty())
+            .collect()
+    })
 }
 
 #[test]
@@ -313,9 +315,10 @@ fn selective_compact_adjacency_is_a_fraction_of_full_owned_lists() {
         corpus.iter().map(|(i, d)| (*i, d)),
     );
     let (_, legal) = packs().swap_remove(0);
-    let full = Adjacency::build(&snap, AdjacencySpec::full());
-    let selective = Adjacency::build(&snap, AdjacencySpec::from_pack(&legal));
-    let owned = owned_bytes(&full, shape.nodes);
+    let (full, full_bytes) = held(|| Adjacency::build(&snap, AdjacencySpec::full()));
+    let (_selective, selective_bytes) =
+        held(|| Adjacency::build(&snap, AdjacencySpec::from_pack(&legal)));
+    let (_lists, owned) = held(|| owned_lists(&full, shape.nodes));
     let per_edge = |b: usize| b as f64 / shape.edges as f64;
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
     for (_, d) in &corpus {
@@ -328,11 +331,11 @@ fn selective_compact_adjacency_is_a_fraction_of_full_owned_lists() {
         "adjacency: owned full {owned} B ({:.1} B/edge), compact full {} B ({:.1} B/edge), \
          compact selective (legal) {} B ({:.1} B/edge); reduction {:.1}x",
         per_edge(owned),
-        full.heap_bytes(),
-        per_edge(full.heap_bytes()),
-        selective.heap_bytes(),
-        per_edge(selective.heap_bytes()),
-        owned as f64 / selective.heap_bytes() as f64
+        full_bytes,
+        per_edge(full_bytes),
+        selective_bytes,
+        per_edge(selective_bytes),
+        owned as f64 / selective_bytes as f64
     );
-    assert!(selective.heap_bytes() * 5 <= owned);
+    assert!(selective_bytes * 5 <= owned);
 }

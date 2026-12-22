@@ -1,4 +1,5 @@
-//! Heap of the compact head state against the reference snapshot.
+//! Live heap of the compact head state against the reference snapshot,
+//! counted by [`CountingAlloc`].
 
 #![expect(
     clippy::unwrap_used,
@@ -9,8 +10,12 @@
 mod legal_corpus;
 
 use legal_corpus::{cut, legal_corpus, Shape};
+use normadb_arith::heap::CountingAlloc;
 use normadb_types::{SegmentId, Tx};
 use normadb_write::build::{CompactSnapshot, DatabaseSnapshot, Layered, SegmentData};
+
+#[global_allocator]
+static HEAP: CountingAlloc = CountingAlloc::new();
 
 const SHAPE: Shape = Shape {
     nodes: 25_000,
@@ -19,15 +24,21 @@ const SHAPE: Shape = Shape {
     segments: 40,
 };
 
+fn held<T>(build: impl FnOnce() -> T) -> (T, usize) {
+    let before = HEAP.live();
+    let built = build();
+    (built, HEAP.live().saturating_sub(before))
+}
+
 fn heaps(corpus: &[(SegmentId, SegmentData)], check: bool) -> (usize, usize) {
     let tx = Tx::try_new(SHAPE.segments).unwrap();
     let rows = || corpus.iter().map(|(i, d)| (*i, d));
-    let db = DatabaseSnapshot::from_segments(Some(tx), rows());
-    let compact = CompactSnapshot::from_segments(Some(tx), rows());
+    let (db, db_heap) = held(|| DatabaseSnapshot::from_segments(Some(tx), rows()));
+    let (compact, compact_heap) = held(|| CompactSnapshot::from_segments(Some(tx), rows()));
     if check {
         assert_eq!(compact.convert::<Layered>(), db, "same logical state");
     }
-    (db.heap_bytes(), compact.heap_bytes())
+    (db_heap, compact_heap)
 }
 
 fn per(bytes: usize, rows: u64) -> f64 {

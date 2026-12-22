@@ -33,10 +33,11 @@ pub use context::{
     ContextSource, EmptyContext, IndexedEdge, KeyVersion, NodeMeta, SidecarBuildContext,
 };
 pub use data::{
-    check_segment_passages, sort_segment_data, LoadScope, SegmentData, DEFAULT_MAX_SEGMENT_PASSAGES,
+    check_segment_passages, sort_segment_data, LoadScope, DEFAULT_MAX_SEGMENT_PASSAGES,
 };
 pub use jobs::lexical_stats_only;
 pub use load::{load_passage_keys, load_segment_data, load_version_texts, load_wal_data};
+pub use normadb_canonical::SegmentData;
 #[cfg(test)]
 pub(crate) use sidecar::sidecar_jobs_run;
 pub(crate) use sidecar::wal_entry_metadata;

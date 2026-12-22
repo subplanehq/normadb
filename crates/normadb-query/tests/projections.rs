@@ -9,9 +9,6 @@ mod common;
 use common::*;
 use normadb_query::{LookupRequest, ScanRequest};
 use normadb_types::Verdict;
-use normadb_write::build::staging::save_built;
-use normadb_write::build::SegmentBuilder;
-use normadb_write::commit::estimate_ids;
 use serde_json::{json, Value};
 
 const URI: &str = "/us/ny/lab/proj1";
@@ -241,14 +238,7 @@ async fn overlays_project_identically_in_index_and_reconstructed_modes() {
         .await;
     let version_id = vid(&o, "v1").get();
     let b = B::new().approve_id("version", version_id);
-    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    let target = head.tx.checked_next().unwrap();
-    let r = SegmentBuilder::new()
-        .build_batch(&db.store, &b.0, head.tx, target, reservation, &alice())
-        .await
-        .unwrap();
-    save_built(&db.store, &r).await.unwrap();
+    db.build_overlay(&b, &alice()).await;
     let q = json!({
         "query": {"text": "wages weekly"},
         "lifecycle": any_life(),

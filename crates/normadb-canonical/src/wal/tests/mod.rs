@@ -18,8 +18,9 @@ use crate::rows::{
     VersionStateRow, WithdrawalRow,
 };
 use crate::schema::wal_schema;
+use crate::segment::SegmentData;
 use crate::table::TableKind;
-use crate::wal::{decode_wal_parquet, encode_wal_parquet, WalTables};
+use crate::wal::{decode_wal_parquet, encode_wal_parquet};
 
 mod pinned;
 mod roundtrip;
@@ -71,7 +72,7 @@ fn attrs(pairs: &[(&str, &str)]) -> Attrs {
         .collect()
 }
 
-fn sample() -> WalTables {
+fn sample() -> SegmentData {
     let mut vectors = BTreeMap::new();
     vectors.insert(
         "default".to_owned(),
@@ -96,7 +97,7 @@ fn sample() -> WalTables {
             vector: vec![0.25, 0.5],
         }],
     );
-    WalTables {
+    SegmentData {
         nodes: vec![
             NodeRow {
                 node_id: nid(1),
@@ -331,7 +332,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn assert_same(a: &WalTables, b: &WalTables) {
+fn assert_same(a: &SegmentData, b: &SegmentData) {
     assert_eq!(a.nodes, b.nodes);
     assert_eq!(a.uri_aliases, b.uri_aliases);
     assert_eq!(a.node_state, b.node_state);
@@ -361,7 +362,7 @@ fn assert_same(a: &WalTables, b: &WalTables) {
     }
 }
 
-fn encode(t: &WalTables) -> Vec<u8> {
+fn encode(t: &SegmentData) -> Vec<u8> {
     encode_wal_parquet(db(), wal_id(), tx(9), t).unwrap()
 }
 

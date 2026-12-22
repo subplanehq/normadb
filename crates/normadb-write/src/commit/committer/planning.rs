@@ -311,7 +311,7 @@ pub(crate) fn head_attrs(
 /// adds no facts (`reserve`, `settings`, `pack`, `epoch`): only `as_of`
 /// moves. Any other commit takes it out: a fact commit installs its own
 /// post-state afterwards, and a compaction the remapped one
-/// ([`Committer::install_compacted`](crate::commit::Committer::install_compacted)), so neither reloads the database.
+/// ([`CompactedHead::install`](super::CompactedHead::install)), so neither reloads the database.
 pub(super) fn roll_snapshot(st: &mut State, m: &Manifest, sha: Sha256) {
     let Some(mut c) = st.cached_snapshot.take() else {
         return;

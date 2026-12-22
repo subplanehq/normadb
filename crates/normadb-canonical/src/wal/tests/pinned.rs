@@ -10,12 +10,13 @@ use serde_json::Value;
 use crate::error::CanonicalError;
 use crate::rows::{ErasureRow, NodeRow, ReviewRow, VersionStateRow, WithdrawalRow};
 use crate::schema::wal_schema;
-use crate::wal::{decode_wal_parquet, WalTables};
+use crate::segment::SegmentData;
+use crate::wal::decode_wal_parquet;
 
 use super::validation::{raw_batch_file, wal_key_values};
 use super::{attrs, batch_of, encode, nid, record_types, sample, source, strings};
 
-fn every_variant() -> WalTables {
+fn every_variant() -> SegmentData {
     let mut t = sample();
     t.nodes.push(NodeRow {
         node_id: nid(3),

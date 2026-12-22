@@ -13,10 +13,7 @@ use std::collections::BTreeMap;
 use common::*;
 use normadb_pack::DomainPack;
 use normadb_query::{QueryEngine, ScanRequest, ScanResponse};
-use normadb_types::{BatchId, ErrorCode, Identity};
-use normadb_write::build::staging::save_built;
-use normadb_write::build::SegmentBuilder;
-use normadb_write::commit::estimate_ids;
+use normadb_types::{ErrorCode, Identity};
 use serde_json::{json, Value};
 
 const S1: &str = "/us/ny/scan/s1";
@@ -779,19 +776,6 @@ async fn mention_scans_filter_page_and_count() {
     assert!(m2.node.is_none() && m2.mention.state.node_id.is_none());
 }
 
-/// Builds a batch on the head without committing it.
-async fn build_overlay(db: &Db, b: &B) -> BatchId {
-    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    let target = head.tx.checked_next().unwrap();
-    let r = SegmentBuilder::new()
-        .build_batch(&db.store, &b.0, head.tx, target, reservation, &alice())
-        .await
-        .unwrap();
-    save_built(&db.store, &r).await.unwrap();
-    b.id()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn overlay_item_scans_agree_with_the_reconstructed_path() {
     let f = fixture().await;
@@ -807,7 +791,7 @@ async fn overlay_item_scans_agree_with_the_reconstructed_path() {
         "wages",
         json!({"resolution": {"node": TERM, "confidence": 10, "lifecycle": "proposed"}}),
     );
-    let batch = build_overlay(&f.db, &b).await;
+    let batch = f.db.build_overlay(&b, &alice()).await;
     for body in [
         json!({"target": "edges", "mode": "timeline", "lifecycle": EVERY}),
         json!({"target": "edges", "lifecycle": ["proposed"], "filter": {"kinds": ["amends"]}}),
@@ -1100,7 +1084,7 @@ async fn edge_scans_hide_edges_whose_ends_the_caller_cannot_read() {
     }
 
     let overlay = B::new().edge("late", "special_rule_of", S2, S3, json!({}));
-    let batch = build_overlay(&db, &overlay).await;
+    let batch = db.build_overlay(&overlay, &alice()).await;
     for who in [&public, &insider] {
         for body in [&all, &from_s1, &to_s2, &from_any, &to_any] {
             let mut body = body.clone();
@@ -1168,7 +1152,7 @@ async fn mention_scans_hide_mentions_resolved_to_nodes_the_caller_cannot_read() 
 
     let overlay = B::new().edge("late", "special_rule_of", S1, S2, json!({}));
     let mut body = all;
-    body["overlay"] = json!(build_overlay(&db, &overlay).await);
+    body["overlay"] = json!(db.build_overlay(&overlay, &alice()).await);
     for (who, want) in [(&public, &readable), (&insider, &every)] {
         check(&db.engine, who, &body, want).await;
         check(&db.reconstructed, who, &body, want).await;
@@ -1287,7 +1271,7 @@ fn scans_walk_off_the_async_workers() {
         let f = fixture().await;
         let who = reader(&[]);
         let overlay = B::new().edge("late", "special_rule_of", S1, S2, json!({}));
-        let overlay = build_overlay(&f.db, &overlay).await;
+        let overlay = f.db.build_overlay(&overlay, &alice()).await;
         let mut bodies = vec![json!({"lifecycle": ["rejected"], "count": true})];
         for body in [
             json!({"target": "mentions", "lifecycle": ["rejected"], "count": true}),

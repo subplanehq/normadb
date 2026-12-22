@@ -167,7 +167,13 @@ async fn build_law() -> Db {
     let (store, m1) = create_db().await;
     let (res, next) = reserve(&m1);
     let (req, side) = SegmentBuilder::new()
-        .build_batch_with_sidecars(&store, &law_batch(), tx(1), tx(2), res, &writer())
+        .build_batch(
+            &store,
+            &law_batch(),
+            res,
+            &writer(),
+            &loaded(&store, &m1).await,
+        )
         .await
         .unwrap();
     let m2 = commit(&store, &m1, &req, next).await;
@@ -339,7 +345,13 @@ async fn cross_segment_supersession_uses_the_base_snapshot() {
     .unwrap()];
     let (res, next) = reserve(&db.m2);
     let (req2, side2) = SegmentBuilder::new()
-        .build_batch_with_sidecars(&db.store, &b, tx(2), tx(3), res, &writer())
+        .build_batch(
+            &db.store,
+            &b,
+            res,
+            &writer(),
+            &loaded(&db.store, &db.m2).await,
+        )
         .await
         .unwrap();
     let older = req2.assigned.versions["older"];

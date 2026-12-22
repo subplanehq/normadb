@@ -15,9 +15,6 @@ use normadb_query::{
 };
 use normadb_store::{layout, DatabaseStore};
 use normadb_types::{ErrorCode, Sha256};
-use normadb_write::build::staging::save_built;
-use normadb_write::build::SegmentBuilder;
-use normadb_write::commit::estimate_ids;
 use serde_json::{json, Value};
 
 const S1: &str = "/us/ny/lab/s1";
@@ -306,19 +303,6 @@ fn uris_of(p: &normadb_query::EvidencePack) -> Vec<String> {
     p.items.iter().map(|i| i.node.uri.clone()).collect()
 }
 
-/// Builds a batch on the head without committing it.
-async fn build_overlay(db: &Db, b: &B) -> normadb_types::BatchId {
-    let reservation = db.c.reserve_ids(estimate_ids(&b.0)).await.unwrap();
-    let head = db.head().await;
-    let target = head.tx.checked_next().unwrap();
-    let r = SegmentBuilder::new()
-        .build_batch(&db.store, &b.0, head.tx, target, reservation, &alice())
-        .await
-        .unwrap();
-    save_built(&db.store, &r).await.unwrap();
-    b.id()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn overlays_evaluate_an_uncommitted_batch() {
     let db = db(LEGAL).await;
@@ -337,7 +321,7 @@ async fn overlays_evaluate_an_uncommitted_batch() {
             vid(&o, "a").get(),
             json!({"valid_to": "2001-01-01"}),
         );
-    let batch = build_overlay(&db, &ob).await;
+    let batch = db.build_overlay(&ob, &alice()).await;
     let q = json!({"query": {"text": "minimum wage"}, "lifecycle": any_life()});
     assert_eq!(uris(&db.query(q.clone()).await), vec![S1]);
     let mut qo = q.clone();
