@@ -260,12 +260,6 @@ impl SidecarKind {
     }
 }
 
-/// The `kind_version` values a reader uses for `kind`, oldest first.
-#[must_use]
-pub const fn accepted_kind_versions(kind: SidecarKind) -> &'static [u32] {
-    kind.current_kind_versions()
-}
-
 const fn contains(versions: &[u32], version: u32) -> bool {
     let mut i = 0;
     while i < versions.len() {

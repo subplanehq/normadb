@@ -314,7 +314,7 @@ fn byte_name_match_equals_name_str_comparison() {
 #[test]
 fn kind_versions_are_checked_per_kind() {
     for kind in SidecarKind::ALL {
-        let accepted = accepted_kind_versions(kind);
+        let accepted = kind.current_kind_versions();
         let expected: &[u32] = if kind == SidecarKind::Lexical {
             &[2, 3]
         } else {

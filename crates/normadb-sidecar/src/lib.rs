@@ -60,25 +60,24 @@ pub use bitmaps::{
     build_bitmaps, BitmapsBuilder, BitmapsSidecar, VersionAttrs, KEY_ASSERTION_UNKNOWN, KEY_VOID,
 };
 pub use container::{
-    accepted_kind_versions, is_stale_sidecar, stale_error, BitmapDirectory, BitmapDirectoryBuilder,
-    ContainerParams, KindVersion, NrmxHeader, NrmxLayout, NrmxReader, NrmxWriter, SectionEntry,
-    SectionSpool, SidecarKind, StaleSidecar, StreamingNrmxWriter,
+    is_stale_sidecar, stale_error, BitmapDirectory, BitmapDirectoryBuilder, ContainerParams,
+    KindVersion, NrmxHeader, NrmxLayout, NrmxReader, NrmxWriter, SectionEntry, SectionSpool,
+    SidecarKind, StaleSidecar, StreamingNrmxWriter,
 };
 pub use delta_patch::{
     build_delta_patch, DeltaEdgeTombstone, DeltaPatchInput, DeltaPatchSidecar, DeltaVersionOverride,
 };
 pub use graph::{
-    build_graph, build_graph_direction, GraphDirection, GraphEdgeInput, GraphEntry, GraphFiles,
-    LazyGraphSidecar,
+    build_graph_direction, GraphDirection, GraphEdgeInput, GraphEntry, LazyGraphSidecar,
 };
 pub use hints::{build_hints, HintEntry, HintsBuilder, HintsSidecar, HAST_UNDATED};
 pub use lazy::{coalesce_ranges, paged_sections, remote_sections, FetchedRanges, NrmxSections};
 pub use lexical::{
-    bm25_idf, bm25_term_score, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer,
-    LazyLexicalSidecar, LexicalFormat, TermInfo, WalkedPostings,
+    bm25_idf, build_lexical, Bm25Params, Bm25Stats, Bm25TermScorer, LazyLexicalSidecar,
+    LexicalFormat, TermInfo, WalkedPostings,
 };
 pub use paged::{PagePlan, PageSet, Search, U32_PAGE_ENTRIES, U64_PAGE_ENTRIES};
-pub use patch::{build_patch, PatchOverride, PatchReader, PatchSidecar, VersionStateOverride};
+pub use patch::{build_patch, PatchOverride, PatchSidecar, VersionStateOverride};
 pub use rows::{
     build_rows, LazyRowsSidecar, Redirect, RedirectRow, RowsInput, RowsSidecar, RowsVersion,
 };

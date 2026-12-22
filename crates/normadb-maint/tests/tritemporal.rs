@@ -652,7 +652,7 @@ async fn patch_pressure_counts_shadow_only_overrides() {
     }
     let p = s1.patch.as_ref().expect("shadow-only patch");
     let bytes = db.store.client().get(&p.path).await.unwrap();
-    assert_eq!(PatchSidecar::open(bytes).unwrap().override_count(), 3);
+    assert_eq!(PatchSidecar::open(bytes).unwrap().len(), 3);
 
     assert!(select_compaction_plan(&head, &snap, TimestampUs::now()).is_none());
     db.c.commit_settings(head.settings.clone()).await.unwrap();

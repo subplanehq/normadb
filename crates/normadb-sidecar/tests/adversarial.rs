@@ -263,7 +263,7 @@ fn build_all() -> Vec<(&'static str, SidecarKind, Vec<u8>)> {
         })
         .collect();
     let bitmaps = build_bitmaps(prm, &attrs).unwrap();
-    let graph = build_graph(&p, prm, &es).unwrap();
+    let graph = |dir| build_graph_direction(&p, prm, &es, dir).unwrap();
     let hints = build_hints(&p, prm, &es).unwrap();
     let vectors: Vec<(PassageOrd, Vec<i8>)> = (0..2 * V)
         .map(|i| (PassageOrd::new(i), vec![(i % 100) as i8, 1, -3, 7]))
@@ -324,8 +324,8 @@ fn build_all() -> Vec<(&'static str, SidecarKind, Vec<u8>)> {
         ("rows", SidecarKind::Rows, rows),
         ("temporal", SidecarKind::Temporal, temporal),
         ("bitmaps", SidecarKind::Bitmaps, bitmaps),
-        ("graph.out", SidecarKind::Graph, graph.out),
-        ("graph.in", SidecarKind::Graph, graph.inbound),
+        ("graph.out", SidecarKind::Graph, graph(GraphDirection::Out)),
+        ("graph.in", SidecarKind::Graph, graph(GraphDirection::In)),
         ("hints", SidecarKind::Hints, hints),
         ("vector.flat", SidecarKind::Vector, vector),
         ("vector.ivf", SidecarKind::Vector, ivf),
@@ -401,15 +401,9 @@ fn exercise_rows(s: &RowsSidecar) {
 
 fn exercise_temporal(s: &TemporalSidecar) {
     let n = s.version_count();
-    let _ = (
-        s.closed_count(),
-        s.shadowed_count(),
-        s.shadow_record_count(),
-    );
-    let _ = s.shadowed_versions().count();
+    let _ = s.shadow_record_count();
     let _ = (s.frag().len(), s.undated().len());
     let _ = (s.assert_lo(), s.assert_hi(), s.assert_bounds());
-    let _ = (s.assert_lo_raw(), s.assert_hi_raw());
     for o in probes(n) {
         let _ = s.validity(VersionOrd::new(o));
         let _ = s.shadows(o);
@@ -529,19 +523,9 @@ fn exercise_graph(s: &LazyGraphSidecar, file: &[u8]) {
 }
 
 fn exercise_hints(s: &HintsSidecar) {
-    let _ = (s.len(), s.is_empty());
-    for (_, h) in s.iter() {
-        let _ = h.earliest_asserted();
-        for d in days() {
-            for c in cutoffs() {
-                let _ = h.excludes(d, c);
-            }
-        }
-    }
+    let _ = (s.len(), s.is_empty(), s.iter().count());
     for raw in [1u32, 2, 5, 10, 11, u32::MAX] {
-        if let Some(h) = s.lookup(NodeId::new(raw).unwrap()) {
-            let _ = h.earliest_asserted();
-        }
+        let _ = s.lookup(NodeId::new(raw).unwrap());
     }
 }
 
@@ -699,18 +683,11 @@ fn exercise_uri(s: &LazyUriSidecar, file: &[u8]) {
 }
 
 fn exercise_patch(s: &PatchSidecar) {
-    let _ = (s.tx(), s.len(), s.is_empty(), s.override_count());
-    let _ = (
-        s.vord_bitmap(),
-        s.overridden_vords(),
-        s.shadow_record_count(),
-    );
+    let _ = (s.tx(), s.len(), s.is_empty(), s.vord_bitmap());
     let _ = s.tombstoned_edges().len();
     for o in probes(16) {
         let vo = VersionOrd::new(o);
-        let _ = s.get_override(vo);
         let _ = s.shadows(vo);
-        let _ = s.shadows_iter(vo).count();
         if let Some(po) = s.get(vo) {
             for d in days() {
                 for c in cutoffs() {

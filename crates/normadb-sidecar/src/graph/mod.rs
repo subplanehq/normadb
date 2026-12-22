@@ -23,9 +23,8 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use build::{build_graph, build_graph_direction, GraphFiles};
+pub use build::build_graph_direction;
 pub use reader::LazyGraphSidecar;
 pub use types::{
-    GraphDirection, GraphEdgeInput, GraphEntry, ENTRY_LEN, ENTRY_SIZE, SKIP_MAX_RUNS,
-    SKIP_MIN_ENTRIES,
+    GraphDirection, GraphEdgeInput, GraphEntry, ENTRY_LEN, SKIP_MAX_RUNS, SKIP_MIN_ENTRIES,
 };

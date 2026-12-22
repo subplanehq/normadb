@@ -1,4 +1,4 @@
-use normadb_arith::bm25::{bm25_idf_q, bm25_score_q, Bm25FieldConstants, Bm25TermMemo};
+use normadb_arith::bm25::{bm25_idf_q, Bm25FieldConstants, Bm25TermMemo};
 use normadb_types::Result;
 
 /// Terms per dictionary block.
@@ -67,23 +67,6 @@ impl Default for Bm25Params {
     }
 }
 
-/// The fixed-point BM25 term score `term_q` of one posting (spec 09 §6.2).
-///
-/// # Errors
-///
-/// Propagates the fixed-point BM25 arithmetic errors of `normadb_arith::bm25` (for example `df > N`, or an overflow).
-pub fn bm25_term_score(stats: Bm25Stats, params: Bm25Params, tf: u32, dl: u32) -> Result<u64> {
-    bm25_score_q(
-        stats.docs,
-        stats.total_len,
-        stats.df,
-        tf,
-        dl,
-        params.k1_milli,
-        params.b_milli,
-    )
-}
-
 /// The fixed-point BM25 `idf_q` of a term with global statistics `stats`
 /// (spec 09 §6.2). It depends only on `(N, df)`, so it is computed once per
 /// query term, not once per posting.
@@ -98,7 +81,8 @@ pub fn bm25_idf(stats: Bm25Stats) -> Result<u64> {
 /// A BM25 scorer for one `(field, term)`: the IDF and the field invariants
 /// are computed once, so each posting costs only the `tf`/`dl` part.
 ///
-/// [`Bm25TermScorer::score`] is bit-identical to [`bm25_term_score`].
+/// [`Bm25TermScorer::score`] is bit-identical to
+/// [`normadb_arith::bm25::bm25_score_q`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bm25TermScorer {
     idf_q: u64,

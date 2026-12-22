@@ -1,7 +1,8 @@
 use super::*;
 use bytes::Bytes;
+use normadb_arith::bm25::bm25_score_q;
 use normadb_arith::hash::sha256;
-use normadb_types::PassageOrd;
+use normadb_types::{PassageOrd, Result};
 use roaring::RoaringBitmap;
 
 use super::cursor::PostingsCursor;
@@ -16,6 +17,18 @@ fn toks(s: &str) -> Vec<Vec<u8>> {
     s.split_whitespace()
         .map(|t| t.as_bytes().to_vec())
         .collect()
+}
+
+fn bm25_term_score(stats: Bm25Stats, params: Bm25Params, tf: u32, dl: u32) -> Result<u64> {
+    bm25_score_q(
+        stats.docs,
+        stats.total_len,
+        stats.df,
+        tf,
+        dl,
+        params.k1_milli,
+        params.b_milli,
+    )
 }
 
 static NOTHING_FETCHED: FetchedRanges = FetchedRanges::new();

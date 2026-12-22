@@ -5,8 +5,6 @@ use crate::le::{rd_i32, rd_u16, rd_u32};
 
 /// Size of a graph entry (spec 04 §6).
 pub const ENTRY_LEN: usize = 40;
-/// Alias of [`ENTRY_LEN`].
-pub const ENTRY_SIZE: usize = ENTRY_LEN;
 /// Minimum slice length for a skip table.
 pub const SKIP_MIN_ENTRIES: usize = 1024;
 /// Maximum number of runs in a skip table.

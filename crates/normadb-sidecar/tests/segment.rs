@@ -132,7 +132,7 @@ fn build_all() -> Vec<(SidecarKind, Vec<u8>)> {
         })
         .collect();
     let bitmaps = build_bitmaps(prm, &attrs).unwrap();
-    let graph = build_graph(&p, prm, &es).unwrap();
+    let graph = |dir| build_graph_direction(&p, prm, &es, dir).unwrap();
     let hints = build_hints(&p, prm, &es).unwrap();
     let vectors: Vec<(PassageOrd, Vec<i8>)> = (0..2 * V)
         .map(|i| (PassageOrd::new(i), vec![(i % 100) as i8, 1, -3, 7]))
@@ -200,8 +200,8 @@ fn build_all() -> Vec<(SidecarKind, Vec<u8>)> {
         (SidecarKind::Rows, rows),
         (SidecarKind::Temporal, temporal),
         (SidecarKind::Bitmaps, bitmaps),
-        (SidecarKind::Graph, graph.out),
-        (SidecarKind::Graph, graph.inbound),
+        (SidecarKind::Graph, graph(GraphDirection::Out)),
+        (SidecarKind::Graph, graph(GraphDirection::In)),
         (SidecarKind::Hints, hints),
         (SidecarKind::Vector, vector),
         (SidecarKind::Lexical, lexical),
@@ -279,7 +279,7 @@ fn sidecars_agree_with_each_other() {
 
     let mut live = temporal.in_force(Day(10), None).unwrap();
     live &= bitmaps.get("scope/us/s1").unwrap().unwrap();
-    live -= patch.overridden_vords();
+    live -= patch.vord_bitmap();
     for v in &live {
         let (f, t) = temporal.validity(VersionOrd::new(v)).unwrap();
         assert!(f <= Day(10) && Day(10) < t);
@@ -349,8 +349,11 @@ fn sidecars_agree_with_each_other() {
             Some(h) => {
                 assert_eq!(Some(h.hday), neg.iter().map(|e| e.valid_from).min());
                 assert_eq!(
-                    h.earliest_asserted(),
-                    neg.iter().filter_map(|e| e.asserted_at.as_day()).min()
+                    h.hast,
+                    neg.iter()
+                        .filter_map(|e| e.asserted_at.as_day())
+                        .min()
+                        .map_or(HAST_UNDATED, |d| d.0)
                 );
             }
         }

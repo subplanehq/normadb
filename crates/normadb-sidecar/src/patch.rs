@@ -39,7 +39,6 @@ use crate::le::{
 };
 use crate::shadow::{
     check_input, check_offsets, check_shadow_list, offset_at, push_record, records, records_into,
-    records_iter,
 };
 
 /// Size of an override record.
@@ -224,9 +223,6 @@ pub struct PatchSidecar {
     etomb: RoaringBitmap,
 }
 
-/// The state-patch reader (alias of [`PatchSidecar`]).
-pub type PatchReader = PatchSidecar;
-
 impl PatchSidecar {
     /// Opens and validates a whole file.
     ///
@@ -296,33 +292,11 @@ impl PatchSidecar {
         self.n == 0
     }
 
-    /// The number of overridden versions (same as [`len`](Self::len)).
-    #[must_use]
-    #[inline]
-    pub fn override_count(&self) -> usize {
-        self.n
-    }
-
     /// The overridden `VersionOrd`s as a bitmap.
     #[must_use]
     #[inline]
     pub fn vord_bitmap(&self) -> RoaringBitmap {
         (0..self.n).map(|i| u32_at(&self.vord, i)).collect()
-    }
-
-    /// The overridden `VersionOrd`s as a bitmap (same as
-    /// [`vord_bitmap`](Self::vord_bitmap)).
-    #[must_use]
-    #[inline]
-    pub fn overridden_vords(&self) -> RoaringBitmap {
-        self.vord_bitmap()
-    }
-
-    /// The total number of shadow records across every override.
-    #[must_use]
-    #[inline]
-    pub fn shadow_record_count(&self) -> usize {
-        self.srec.len() / crate::shadow::SHADOW_RECORD_LEN
     }
 
     fn record(&self, i: usize) -> VersionStateOverride {
@@ -366,13 +340,6 @@ impl PatchSidecar {
         }
     }
 
-    /// The override of a version (state only), if any.
-    #[must_use]
-    #[inline]
-    pub fn get_override(&self, vord: VersionOrd) -> Option<VersionStateOverride> {
-        self.index_of(vord).map(|i| self.record(i))
-    }
-
     /// The override of a version with its shadow list, if any.
     #[must_use]
     #[inline]
@@ -388,17 +355,6 @@ impl PatchSidecar {
         self.index_of(vord)
             .map(|i| self.shadows_at(i))
             .unwrap_or_default()
-    }
-
-    /// The shadow list of an overridden version, read in place.
-    pub fn shadows_iter(
-        &self,
-        vord: VersionOrd,
-    ) -> impl ExactSizeIterator<Item = ShadowRecord> + '_ {
-        let (a, b) = self.index_of(vord).map_or((0, 0), |i| {
-            (offset_at(&self.soff, i), offset_at(&self.soff, i + 1))
-        });
-        records_iter(&self.srec, a, b)
     }
 
     /// Every override with its shadow list, in `VersionOrd` order.
@@ -494,21 +450,16 @@ mod tests {
             &[3i32, 5, 7].map(i32::to_le_bytes).concat()[..]
         );
 
-        let p = PatchReader::open(f.clone()).unwrap();
+        let p = PatchSidecar::open(f.clone()).unwrap();
         assert_eq!(p.tx(), tx);
         assert_eq!(p.len(), 3);
         assert!(!p.is_empty());
-        assert_eq!(p.override_count(), 3);
-        assert_eq!(p.shadow_record_count(), 3);
+        assert_eq!(p.iter().map(|o| o.shadows.len()).sum::<usize>(), 3);
         assert_eq!(p.vord_bitmap().iter().collect::<Vec<_>>(), vec![2, 4, 9]);
-        assert_eq!(p.overridden_vords(), p.vord_bitmap());
         for o in &overrides {
-            assert_eq!(p.get_override(o.ord), Some(o.state));
             assert_eq!(p.get(o.ord).as_ref(), Some(o));
             assert_eq!(p.shadows(o.ord), o.shadows);
-            assert_eq!(p.shadows_iter(o.ord).collect::<Vec<_>>(), o.shadows);
         }
-        assert_eq!(p.get_override(VersionOrd::new(3)), None);
         assert!(p.get(VersionOrd::new(3)).is_none());
         assert!(p.shadows(VersionOrd::new(3)).is_empty());
         let all: Vec<PatchOverride> = p.iter().collect();
@@ -517,7 +468,11 @@ mod tests {
             vec![2, 4, 9]
         );
         assert_eq!(all[1], overrides[2]);
-        assert_eq!(p.overrides().count(), 3);
+        let states: Vec<_> = p.overrides().collect();
+        assert_eq!(
+            states,
+            all.iter().map(|o| (o.ord, o.state)).collect::<Vec<_>>()
+        );
         assert!(p.is_edge_tombstoned(EdgeOrd::new(100_000)));
         assert!(!p.is_edge_tombstoned(EdgeOrd::new(5)));
         assert_eq!(p.tombstoned_edges(), &tomb);
@@ -557,7 +512,7 @@ mod tests {
         let tx = Tx::new(1).unwrap();
         let f = build_patch(ContainerParams::default(), tx, &[], &RoaringBitmap::new()).unwrap();
         let p = PatchSidecar::open(f).unwrap();
-        assert_eq!(p.override_count(), 0);
+        assert_eq!(p.len(), 0);
         assert!(p.is_empty());
         assert!(p.tombstoned_edges().is_empty());
         let d = vec![

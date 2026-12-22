@@ -20,7 +20,7 @@ use common::*;
 use normadb_sidecar::{
     BitmapsSidecar, FetchedRanges, HintsSidecar, LazyGraphSidecar, LazyLexicalSidecar,
     LazyUriSidecar, LazyVectorSidecar, NrmxReader, RowsSidecar, Search, SidecarKind,
-    TemporalSidecar,
+    TemporalSidecar, HAST_UNDATED,
 };
 use normadb_store::{DatabaseStore, FileRef, Manifest, NextIds};
 use normadb_types::{
@@ -298,7 +298,7 @@ async fn sidecars_reflect_the_rows() {
     let h = hints.lookup(node("/us/scotus/1961/monroe")).unwrap();
     assert_eq!(h.hday, Day::parse_iso("1978-06-06").unwrap());
     assert_eq!(h.hmask, 1 << 1);
-    assert_eq!(h.earliest_asserted(), None, "the overrules edge is undated");
+    assert_eq!(h.hast, HAST_UNDATED, "the overrules edge is undated");
     assert!(hints.lookup(node("/us/usc/42/1983")).is_none());
 
     let vector = LazyVectorSidecar::open(f("vector.default")).unwrap();

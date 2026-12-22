@@ -36,31 +36,6 @@ fn entry_for(e: &GraphEdgeInput, edge_ord: u32, dir: GraphDirection) -> GraphEnt
     }
 }
 
-/// The two files of a segment's graph index.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GraphFiles {
-    /// `graph.out.nrmx`.
-    pub out: Vec<u8>,
-    /// `graph.in.nrmx`.
-    pub inbound: Vec<u8>,
-}
-
-/// Builds both graph files from the edges the segment indexes (any order).
-///
-/// # Errors
-///
-/// As [`build_graph_direction`].
-pub fn build_graph(
-    pack: &DomainPack,
-    params: ContainerParams,
-    edges: &[GraphEdgeInput],
-) -> Result<GraphFiles> {
-    Ok(GraphFiles {
-        out: build_graph_direction(pack, params, edges, GraphDirection::Out)?,
-        inbound: build_graph_direction(pack, params, edges, GraphDirection::In)?,
-    })
-}
-
 /// Builds one graph file.
 ///
 /// # Errors

@@ -12,7 +12,7 @@ pure function of its segment's logical rows, the pack and the layout epoch.
   `corrupt`).
 - One builder and reader per kind: rows, temporal (with shadow records),
   bitmaps, graph, hints, vector, lexical, URI, state patch and delta patch
-  (`build_bitmaps`, `build_graph`, `build_hints`, `build_patch`,
+  (`build_bitmaps`, `build_graph_direction`, `build_hints`, `build_patch`,
   `build_delta_patch`, …).
 - `lazy`, `paged`: ranged, paged and searched reads of remote sidecars.
   Opening reads no byte of a paged section; a read by key (`Search`)

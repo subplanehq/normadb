@@ -2,7 +2,7 @@ use super::*;
 use bytes::Bytes;
 use normadb_arith::hash::sha256;
 use normadb_pack::DomainPack;
-use normadb_types::{Assertion, Day, EdgeId, EdgeOrd, Lifecycle, MentionId, NodeId};
+use normadb_types::{Assertion, Day, EdgeId, EdgeOrd, Lifecycle, MentionId, NodeId, Result};
 
 use crate::container::ContainerParams;
 use crate::lazy::FetchedRanges;
@@ -10,6 +10,22 @@ use crate::le::to_u64;
 
 use super::build::SkipRun;
 use super::slice::decode_entries;
+
+struct GraphFiles {
+    out: Vec<u8>,
+    inbound: Vec<u8>,
+}
+
+fn build_graph(
+    pack: &DomainPack,
+    params: ContainerParams,
+    edges: &[GraphEdgeInput],
+) -> Result<GraphFiles> {
+    Ok(GraphFiles {
+        out: build_graph_direction(pack, params, edges, GraphDirection::Out)?,
+        inbound: build_graph_direction(pack, params, edges, GraphDirection::In)?,
+    })
+}
 
 fn pack() -> DomainPack {
     DomainPack::parse(include_str!("../../../../packs/legal.pack.toml")).unwrap()
