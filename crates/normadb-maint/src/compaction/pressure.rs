@@ -4,21 +4,28 @@ use normadb_store::{Manifest, SegmentEntry};
 use normadb_types::{SegmentId, TargetType, Tx, VersionId, VersionKey};
 use normadb_write::build::{source_is_blank, SnapshotView};
 
-use crate::content::{created_batch, edge_has_content, version_has_content, Removal};
+use crate::content::{
+    created_batch, edge_has_content, may_hold_removed_at, version_has_content, Removal,
+};
 
 /// Live segments holding content that must be physically removed, with the
 /// earliest commit that requires it (erasure or purge `tx`), from the head
-/// snapshot alone: blanked text, sources and state notes of erased or
-/// purged items (W9), and the node row of an erased node or node
-/// attributes that lies in a segment older than every segment that may
-/// hold the erasure record (compaction outputs always take a fresh, higher
-/// segment ID, so a stripped node row never stays flagged). A record still
-/// in the write-ahead log flags its node once a flush gives it a segment,
-/// so the node's segment is rewritten once. A segment
-/// whose `ids.added_vectors` range holds a removed version is flagged by
-/// the same rule, as its vector rows are not in the snapshot. URI aliases,
-/// reviews of erased items and added vectors are found from the segment
-/// rows by `run_erasure_pipeline`.
+/// snapshot alone:
+///
+/// * the rows of erased or purged items that still hold text, sources or
+///   state notes (W9);
+/// * of the segments that may predate the removal
+///   ([`may_hold_removed_at`]): those whose `ids.added_vectors` range holds
+///   a removed version, and those holding the row or a version of a node
+///   that is erased or whose attributes are, as the snapshot hides both the
+///   node's stored row and the node facets their bitmaps index.
+///
+/// A rewrite right after the removal may still end before it; the next one
+/// ends at the first one's commit or later, so no segment stays flagged. A
+/// node's own segment is left out while another flagged segment holds a
+/// version of the node: rewritten last, it leaves no sidecar derived from
+/// the row it blanks. URI aliases and reviews of erased items are found
+/// from the segment rows by `run_erasure_pipeline`.
 pub(crate) fn segments_with_removed_content(
     manifest: &Manifest,
     snap: &dyn SnapshotView,
@@ -34,18 +41,10 @@ pub(crate) fn segments_with_removed_content(
     let purge_tx = |batch: Option<String>| -> Option<Tx> {
         batch.and_then(|b| snap.withdrawal(&b).filter(|w| w.purge).map(|w| w.tx))
     };
-    let record_seg = |tx: Tx| {
-        manifest
-            .segments
-            .iter()
-            .filter(|s| s.tx_min <= tx && tx <= s.tx_max)
-            .map(|s| s.id)
-            .max()
-    };
-    let carriers: Vec<(SegmentId, [u64; 2])> = manifest
+    let carriers: Vec<(&SegmentEntry, [u64; 2])> = manifest
         .segments
         .iter()
-        .filter_map(|s| Some((s.id, s.ids.added_vectors?)))
+        .filter_map(|s| Some((s, s.ids.added_vectors?)))
         .collect();
     for v in &removal.versions {
         let Some(entry) = snap.version(*v) else {
@@ -61,10 +60,9 @@ pub(crate) fn segments_with_removed_content(
             ))
         });
         if let Some(tx) = tx {
-            let record = record_seg(tx);
             for &(seg, [lo, hi]) in &carriers {
-                if lo <= v.get() && v.get() <= hi && record.is_some_and(|r| seg < r) {
-                    flag(seg, tx);
+                if lo <= v.get() && v.get() <= hi && may_hold_removed_at(seg, tx) {
+                    flag(seg.id, tx);
                 }
             }
         }
@@ -120,25 +118,33 @@ pub(crate) fn segments_with_removed_content(
             flag(seg, r.tx);
         }
     }
-    for n in removal
+    let mut last: BTreeSet<SegmentId> = BTreeSet::new();
+    for (n, &tx) in removal
         .nodes_erased
         .iter()
         .chain(&removal.node_attrs_erased)
     {
-        let key = u64::from(n.get());
-        let Some(tx) = snap
-            .erasure(TargetType::Node, key)
-            .or_else(|| snap.erasure(TargetType::NodeAttrs, key))
-            .map(|e| e.tx)
-        else {
-            continue;
+        let stale = |seg: &SegmentId| {
+            manifest
+                .segment(*seg)
+                .is_some_and(|s| may_hold_removed_at(s, tx))
         };
-        let Some(node_seg) = snap.node(*n).map(|e| e.segment) else {
-            continue;
-        };
-        if record_seg(tx).is_some_and(|r| node_seg < r) {
-            flag(node_seg, tx);
+        let home = snap.node(*n).map(|e| e.segment);
+        let holders: BTreeSet<SegmentId> = snap
+            .versions_of_node(*n)
+            .filter_map(|v| snap.version(v)?.segment())
+            .chain(home)
+            .filter(stale)
+            .collect();
+        for &seg in &holders {
+            flag(seg, tx);
         }
+        if holders.iter().any(|seg| Some(*seg) != home) {
+            last.extend(home);
+        }
+    }
+    if out.keys().any(|seg| !last.contains(seg)) {
+        out.retain(|seg, _| !last.contains(seg));
     }
     out
 }

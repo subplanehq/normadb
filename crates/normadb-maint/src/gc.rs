@@ -112,10 +112,13 @@ use normadb_write::build::{removal_reaches, DatabaseSnapshot, Removed};
 use normadb_write::commit::Committer;
 use serde::{Deserialize, Serialize};
 
-use crate::compaction::{execute_compaction, CompactionOutcome, CompactionPlan, CompactionReason};
+use crate::compaction::{
+    execute_compaction, segments_with_removed_content, CompactionOutcome, CompactionPlan,
+    CompactionReason,
+};
 use crate::content::{
-    holds_removed_vectors, load_live_map, segment_holds_removed_content, snapshot_of,
-    version_has_content, Removal,
+    holds_removed_vectors, load_live_map, may_index_erased_nodes, segment_holds_removed_content,
+    snapshot_of, version_has_content, Removal,
 };
 use crate::fanout::{find_first_ordered, try_join_ordered, IO_CONCURRENCY, REBUILD_CONCURRENCY};
 use crate::leases::{list_active_leases, store_now};
@@ -531,7 +534,9 @@ async fn classify_old_segment(
     }
     let d = load_segment_data(store, first, LoadScope::Metadata).await?;
     let vectors = holds_removed_vectors(store, first, removal).await?;
-    let removed = vectors || segment_holds_removed_content(&d, removal);
+    let removed = vectors
+        || segment_holds_removed_content(&d, removal)
+        || may_index_erased_nodes(first, &d, removal);
     let mut now = holds_immediate(&d, removal, immediate);
     if vectors && !now {
         let urgent = Removal {
@@ -835,7 +840,7 @@ async fn rewrite_next(
 ) -> Result<Option<CompactionOutcome>> {
     let store: &DatabaseStore = committer.store();
     let (head, _) = store.read_head(None).await?;
-    let (removal, meta) = Box::pin(head_removal(store, &head)).await?;
+    let (removal, meta, snap) = Box::pin(head_state(store, &head)).await?;
     let holds = |id: SegmentId| {
         meta.get(&id)
             .is_some_and(|d| segment_holds_removed_content(d, &removal))
@@ -844,13 +849,18 @@ async fn rewrite_next(
     if let Some(plan) = logged.and_then(|w| {
         select_wal_flush_plan(&head, WalFlushTrigger::Erasure { through: w.id }, now_us)
     }) {
-        drop(meta);
+        drop((meta, snap));
         return Box::pin(execute_wal_flush(committer, &plan))
             .await
             .map(Some);
     }
-    let mut next = head.segments.iter().find(|s| holds(s.id));
-    drop(meta);
+    let flagged = segments_with_removed_content(&head, &snap);
+    let mut next = head
+        .segments
+        .iter()
+        .find(|s| flagged.contains_key(&s.id))
+        .or_else(|| head.segments.iter().find(|s| holds(s.id)));
+    drop((meta, snap));
     if next.is_none() {
         for s in &head.segments {
             if holds_removed_vectors(store, s, &removal).await? {
