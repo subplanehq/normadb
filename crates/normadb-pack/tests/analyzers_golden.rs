@@ -6,7 +6,7 @@
     reason = "test harness code outside `#[test]` fns: a failed step must abort the test"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use normadb_pack::analyzers::{
     AnalyzerConfig, AtomicPatternSpec, CompiledAnalyzer, NormalizeMode, MAX_QUERY_TERMS,
@@ -342,12 +342,7 @@ fn cjk_bigrams_with_atomic_patterns_and_normalization() {
         ["gdpr", "Art. 5", "art", "5", "第", "5", "条", "個人", "人情", "情報"]
     );
     assert_eq!(a.analyze_query_terms("情報 情報 情"), ["情報", "情"]);
-    let (len, tf) = a.analyze_with_tf("東京都 東京");
-    assert_eq!(len, 3);
-    assert_eq!(
-        tf.into_iter().collect::<Vec<_>>(),
-        [("京都".to_owned(), 1), ("東京".to_owned(), 2)]
-    );
+    assert_eq!(a.analyze("東京都 東京"), ["東京", "京都", "東京"]);
 }
 
 fn clinical_patterns() -> Vec<AtomicPatternSpec> {
@@ -442,8 +437,7 @@ fn tokens_over_255_bytes_are_discarded() {
     let atomic = analyzer(&[pattern("x", "x+", NormalizeMode::None)], &[]);
     assert_eq!(atomic.analyze(&format!("{} q", "x".repeat(256))), ["q"]);
     assert_eq!(atomic.analyze(&"x".repeat(255)), ["x".repeat(255)]);
-    let (len, tf) = a.analyze_with_tf(&format!("{over} {over} k"));
-    assert_eq!((len, tf), (1, BTreeMap::from([("k".to_string(), 1)])));
+    assert_eq!(a.analyze(&format!("{over} {over} k")), ["k"]);
 }
 
 #[test]
@@ -451,7 +445,6 @@ fn empty_text() {
     for a in [legal_exact(), legal_en_stem(), legal_ar_stem()] {
         assert!(a.analyze("").is_empty());
         assert!(a.analyze_query_terms("").is_empty());
-        assert_eq!(a.analyze_with_tf(""), (0, BTreeMap::new()));
     }
 }
 
@@ -465,30 +458,6 @@ fn query_terms_are_capped_at_64_in_first_occurrence_order() {
     assert_eq!(terms, want);
     let terms = a.analyze_query_terms("b a b a c");
     assert_eq!(terms, ["b", "a", "c"]);
-}
-
-#[test]
-fn tf_map_is_in_byte_order() {
-    let (len, tf) = legal_exact().analyze_with_tf(
-        "Section 5 applies; section 5 and Section 5 differ. Zeta alpha Éclair éclair",
-    );
-    assert_eq!(len, 16);
-    let got: Vec<(&str, u32)> = tf.iter().map(|(k, &v)| (k.as_str(), v)).collect();
-    assert_eq!(
-        got,
-        [
-            ("5", 3),
-            ("Section 5", 2),
-            ("alpha", 1),
-            ("and", 1),
-            ("applies", 1),
-            ("differ", 1),
-            ("section", 3),
-            ("section 5", 1),
-            ("zeta", 1),
-            ("éclair", 2),
-        ]
-    );
 }
 
 #[test]

@@ -279,7 +279,7 @@ impl RowsSidecar {
     ///
     /// # Errors
     ///
-    /// As [`NrmxSections::open`] and [`Self::from_sections`].
+    /// As [`NrmxReader::open`](crate::container::NrmxReader::open) and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }

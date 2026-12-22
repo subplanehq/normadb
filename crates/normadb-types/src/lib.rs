@@ -10,7 +10,7 @@
 //!
 //! * [`id`]: permanent IDs, segment-local ordinals, database, batch and hash IDs
 //!   (spec 01 §2);
-//! * [`time`]: [`Day`], [`ValidInterval`], [`Assertion`], [`TimestampUs`]
+//! * [`time`]: [`Day`], [`Assertion`], [`TimestampUs`]
 //!   (spec 01 §5);
 //! * [`supersession`]: resolution sets, shadow records and effective
 //!   intervals (spec 01 §5.6, spec 04 §4.1, spec 09 §3.1);
@@ -41,17 +41,17 @@ pub use model::{
     erased_node_uri, validate_database_pattern, AclSet, CommitKind, CompactionSettings,
     DatabaseGrant, DbSettings, Flags, HiddenContextMode, Identity, Lifecycle, NodeClass,
     Permission, Source, StateHistoryPolicy, TargetType, Verdict, VersionKey, WalSettings,
-    ERASED_URI_PREFIX, FLAG_REVERIFY_NEEDED, PUBLIC_LABEL, RESERVED_MASK,
+    ERASED_URI_PREFIX, FLAG_REVERIFY_NEEDED, PUBLIC_LABEL,
 };
 pub use span::{LocalSpan, Span};
 pub use state_hash::{edge_state_hash, version_state_hash, StateHashInput};
 pub use supersession::{
-    brute_force_eligible_winner, brute_force_winner, compute_member_shadows, compute_shadows,
-    effective_end_unbounded, effective_interval_around, effective_intervals, is_effective,
-    is_superseded, ResolutionMember, ShadowRecord, MAX_RESOLUTION_SET_SIZE,
+    brute_force_winner, compute_member_shadows, compute_shadows, effective_end_unbounded,
+    effective_interval_around, effective_intervals, is_effective, ResolutionMember, ShadowRecord,
+    MAX_RESOLUTION_SET_SIZE,
 };
-pub use time::{edge_covers, Assertion, Day, TimestampUs, ValidInterval, DAY_MAX, DAY_MIN};
-pub use uri::{scope_prefixes, validate_scope, validate_uri, Scope, Uri};
+pub use time::{edge_covers, validate_interval, Assertion, Day, TimestampUs, DAY_MAX, DAY_MIN};
+pub use uri::{scope_prefixes, validate_scope, validate_uri};
 
 /// The version of this crate, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,8 +69,8 @@ mod static_checks {
     use crate::{
         AclSet, Assertion, BatchId, DatabaseGrant, Day, DbId, DbSettings, EdgeId, ErrorCode,
         ErrorDetail, ErrorEnvelope, Flags, Identity, Lifecycle, LocalSpan, NodeId, NormaError,
-        ResolutionMember, Scope, SegmentId, Sha256, ShadowRecord, Source, Span, StateHashInput,
-        TimestampUs, Tx, Uri, ValidInterval, VersionId, VersionKey, VersionOrd, WalSettings,
+        ResolutionMember, SegmentId, Sha256, ShadowRecord, Source, Span, StateHashInput,
+        TimestampUs, Tx, VersionId, VersionKey, VersionOrd, WalSettings,
     };
 
     const _: () = {
@@ -88,14 +88,11 @@ mod static_checks {
         assert_send_sync::<Sha256>();
         assert_send_sync::<Day>();
         assert_send_sync::<Assertion>();
-        assert_send_sync::<ValidInterval>();
         assert_send_sync::<TimestampUs>();
         assert_send_sync::<ShadowRecord>();
         assert_send_sync::<ResolutionMember>();
         assert_send_sync::<Span>();
         assert_send_sync::<LocalSpan>();
-        assert_send_sync::<Uri>();
-        assert_send_sync::<Scope>();
         assert_send_sync::<AclSet>();
         assert_send_sync::<Identity>();
         assert_send_sync::<DbSettings>();
@@ -108,7 +105,6 @@ mod static_checks {
 
     const _: () = assert!(size_of::<Day>() == 4);
     const _: () = assert!(size_of::<Assertion>() == 4);
-    const _: () = assert!(size_of::<ValidInterval>() == 8);
     const _: () = assert!(size_of::<ShadowRecord>() == 12);
     const _: () = assert!(size_of::<ResolutionMember>() == 24);
     const _: () = assert!(size_of::<TimestampUs>() == 8);

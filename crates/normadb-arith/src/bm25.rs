@@ -11,7 +11,7 @@ use crate::int::{checked_add_u128, checked_mul_u128, checked_shl_u128, div_u128,
 pub const ONE_Q: u64 = 1u64 << 32;
 
 /// `ln 2 × 2^32` rounded to nearest (`0xB172_17F8`).
-pub const LN2_Q: u64 = 2_977_044_472;
+const LN2_Q: u64 = 2_977_044_472;
 
 /// `log2(x)` in Q32.32 for `x ≥ ONE_Q`, by the exact bit-by-bit algorithm of
 /// spec 09 §6.1 (32 fraction bits, each found by squaring the mantissa).
@@ -96,7 +96,7 @@ fn b_milli_out_of_range(b_milli: u32) -> NormaError {
 /// posting costs only the parts that depend on `tf` and `dl`.
 ///
 /// Every intermediate is the same `u128` value the spec formula produces,
-/// so [`Bm25FieldConstants::tfn_q`] is bit-identical to the unhoisted form.
+/// so [`Bm25FieldConstants::term_from_idf`] is bit-identical to the unhoisted form.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bm25FieldConstants {
     /// `k1m + 1000`.
@@ -154,7 +154,7 @@ impl Bm25FieldConstants {
     /// [`NormaError::arithmetic`] if an intermediate overflows or the
     /// denominator is zero (`tf = 0` with `k1_milli = 0`).
     #[inline]
-    pub fn tfn_q(&self, tf: u32, dl: u32) -> Result<u64> {
+    fn tfn_q(&self, tf: u32, dl: u32) -> Result<u64> {
         let tf = u128::from(tf);
         let mut d_q = (tf << 32) + self.base_d_q;
         if let Some(denom_l) = self.denom_l {
@@ -170,7 +170,8 @@ impl Bm25FieldConstants {
     ///
     /// # Errors
     ///
-    /// As [`Self::tfn_q`] and [`bm25_term_q`].
+    /// [`NormaError::arithmetic`] if an intermediate or the result overflows,
+    /// or the denominator is zero (`tf = 0` with `k1_milli = 0`).
     #[inline]
     pub fn term_from_idf(&self, idf_q: u64, tf: u32, dl: u32) -> Result<u64> {
         bm25_term_q(idf_q, self.tfn_q(tf, dl)?)
@@ -185,7 +186,7 @@ const MEMO_MIN_SLOTS: usize = 1 << 4;
 
 /// The term scores of one term, memoised by `(tf, dl)`: postings of a term
 /// repeat few distinct `(tf, dl)` pairs, so most postings skip the two
-/// 128-bit divisions of [`Bm25FieldConstants::tfn_q`].
+/// 128-bit divisions of the term-frequency factor.
 ///
 /// A direct-mapped table of `(key, score)` slots: a lookup either finds the
 /// exact key or computes the score as [`Bm25FieldConstants::term_from_idf`]
@@ -254,7 +255,7 @@ impl Bm25TermMemo {
 ///
 /// # Errors
 ///
-/// As [`Bm25FieldConstants::new`] and [`Bm25FieldConstants::tfn_q`].
+/// As [`Bm25FieldConstants::new`] and [`Bm25FieldConstants::term_from_idf`].
 pub fn bm25_tfn_q(
     tf: u32,
     dl: u32,
@@ -274,44 +275,6 @@ pub fn bm25_tfn_q(
 #[inline]
 pub fn bm25_term_q(idf_q: u64, tfn_q: u64) -> Result<u64> {
     u128_to_u64((u128::from(idf_q) * u128::from(tfn_q)) >> 32)
-}
-
-/// The BM25 score of one term in one passage given a precomputed
-/// `idf_q` (from [`bm25_idf_q`]): `(idf_q × tfn_q) >> 32`. No logarithm is
-/// evaluated, so the IDF can be hoisted out of a posting loop.
-///
-/// # Errors
-///
-/// As [`bm25_tfn_q`] and [`bm25_term_q`].
-pub fn bm25_term_from_idf(
-    idf_q: u64,
-    tf: u32,
-    dl: u32,
-    n: u64,
-    total_len: u64,
-    k1_milli: u32,
-    b_milli: u32,
-) -> Result<u64> {
-    bm25_term_q(idf_q, bm25_tfn_q(tf, dl, n, total_len, k1_milli, b_milli)?)
-}
-
-/// The BM25 score of one term in one passage, in Q32.32: [`bm25_idf_q`]
-/// composed with [`bm25_term_from_idf`].
-///
-/// # Errors
-///
-/// As [`bm25_idf_q`] and [`bm25_term_from_idf`].
-pub fn bm25_score_q(
-    n: u64,
-    total_len: u64,
-    df: u64,
-    tf: u32,
-    dl: u32,
-    k1_milli: u32,
-    b_milli: u32,
-) -> Result<u64> {
-    let idf = bm25_idf_q(n, df)?;
-    bm25_term_from_idf(idf, tf, dl, n, total_len, k1_milli, b_milli)
 }
 
 #[cfg(test)]
@@ -346,7 +309,6 @@ mod tests {
             assert_eq!(idf, idf_q, "idf df={df}");
             assert_eq!(tfn, tfn_q, "tfn df={df}");
             assert_eq!(bm25_term_q(idf, tfn).unwrap(), term_q, "term df={df}");
-            assert_eq!(bm25_score_q(n, l, df, tf, dl, k1m, bm).unwrap(), term_q);
         }
     }
 
@@ -415,17 +377,11 @@ mod tests {
     #[test]
     fn bm25_spec_limits_never_overflow() {
         let n = (1u64 << 31) - 1;
-        assert!(bm25_score_q(
-            n,
-            u64::from(u32::MAX) * n,
-            1,
-            u32::MAX,
-            u32::MAX,
-            10_000,
-            1000
-        )
-        .is_ok());
-        assert!(bm25_score_q(n, 1, 1, u32::MAX, u32::MAX, 10_000, 1000).is_ok());
+        let idf = bm25_idf_q(n, 1).unwrap();
+        for l in [u64::from(u32::MAX) * n, 1] {
+            let c = Bm25FieldConstants::new(n, l, 10_000, 1000).unwrap();
+            assert!(c.term_from_idf(idf, u32::MAX, u32::MAX).is_ok());
+        }
         assert_eq!(
             bm25_idf_q(n, n).unwrap(),
             ln_q(ONE + (ONE / (2 * n + 1))).unwrap()
@@ -478,10 +434,6 @@ mod tests {
             let idf = bm25_idf_q(n, df).unwrap();
             assert_eq!(c.term_from_idf(idf, tf, dl).unwrap(), term_q);
             assert_eq!(
-                bm25_term_from_idf(idf, tf, dl, n, l, k1m, bm).unwrap(),
-                term_q
-            );
-            assert_eq!(
                 c.tfn_q(tf, dl).unwrap(),
                 tfn_reference(tf, dl, n, l, k1m, bm).unwrap()
             );
@@ -528,10 +480,6 @@ mod tests {
                 u32::try_from(next() % 1_001).unwrap()
             };
             let want = reference_score(n, l, df, tf, dl, k1, b);
-            assert_eq!(
-                bm25_score_q(n, l, df, tf, dl, k1, b).ok(),
-                want.as_ref().ok().copied()
-            );
             assert_eq!(
                 bm25_tfn_q(tf, dl, n, l, k1, b).ok(),
                 tfn_reference(tf, dl, n, l, k1, b).ok()

@@ -6,7 +6,7 @@ here; no floating point reaches a persisted or compared value.
 
 ## Entry points
 
-- `int`: checked integer arithmetic, floor division, `div_round`, `isqrt`.
+- `int`: floor division, `div_round` and `isqrt`; overflow is an error.
 - `bm25`: fixed-point BM25 and its logarithm.
 - `rrf`: reciprocal rank fusion.
 - `vector`: SQ8 quantization and the `i8` dot product, with an AVX2 kernel

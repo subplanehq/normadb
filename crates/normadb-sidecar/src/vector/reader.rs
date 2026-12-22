@@ -62,7 +62,7 @@ impl LazyVectorSidecar {
     ///
     /// # Errors
     ///
-    /// As [`NrmxSections::open`] and [`Self::from_sections`].
+    /// As [`NrmxReader::open`](crate::container::NrmxReader::open) and [`Self::from_sections`].
     pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Self::from_sections(&NrmxSections::open(bytes)?)
     }
@@ -72,20 +72,6 @@ impl LazyVectorSidecar {
     #[inline]
     pub fn space(&self) -> VectorSpaceParams {
         self.head.space
-    }
-
-    /// `n`: passages with a vector.
-    #[must_use]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.head.n
-    }
-
-    /// True if no passage has a vector.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.head.n == 0
     }
 
     /// `k`: the number of IVF lists (0 for flat).

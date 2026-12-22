@@ -9,18 +9,16 @@ use crate::analyzers::tables::LETTER_OR_DIGIT;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Tokenizer {
     /// `unicode_v1`: the word boundaries of UAX #29 (Unicode 16.0); a
-    /// segment containing no letter or digit (see [`is_letter_or_digit`]) is
-    /// dropped.
+    /// segment containing no letter or digit is dropped.
     ///
     /// Examples: `"U.S.C."` → `["U.S.C"]`, `"§201"` → `["201"]`,
     /// `"12.3"` → `["12.3"]`, `"don't"` → `["don't"]`.
     UnicodeV1,
-    /// `whitespace_v1`: split on Unicode `White_Space` (see
-    /// [`is_white_space`]); empty pieces are dropped.
+    /// `whitespace_v1`: split on Unicode `White_Space`; empty pieces are dropped.
     WhitespaceV1,
     /// `cjk_bigram_v1`: a maximal run of extended grapheme clusters (UAX #29,
-    /// Unicode 16.0) that each begin with a CJK character (see
-    /// [`crate::analyzers::is_cjk`]) emits overlapping cluster bigrams, or the single
+    /// Unicode 16.0) that each begin with a CJK character
+    /// (Han, Hiragana, Katakana or Hangul) emits overlapping cluster bigrams, or the single
     /// cluster when the run has one; every stretch between runs is tokenized
     /// exactly as `unicode_v1`.
     ///
@@ -96,8 +94,7 @@ impl<'a> Iterator for Tokens<'a> {
 ///
 /// Uses a frozen table, independent of the toolchain's `char` tables.
 #[inline]
-#[must_use]
-pub fn is_letter_or_digit(c: char) -> bool {
+pub(crate) fn is_letter_or_digit(c: char) -> bool {
     let cp = u32::from(c);
     if cp < 0x80 {
         return c.is_ascii_alphanumeric();
@@ -119,8 +116,7 @@ pub fn is_letter_or_digit(c: char) -> bool {
 /// code points: U+0009..U+000D, U+0020, U+0085, U+00A0, U+1680,
 /// U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000).
 #[inline]
-#[must_use]
-pub fn is_white_space(c: char) -> bool {
+pub(crate) fn is_white_space(c: char) -> bool {
     matches!(
         c,
         '\u{0009}'..='\u{000D}'

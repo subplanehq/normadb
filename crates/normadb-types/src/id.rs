@@ -187,16 +187,6 @@ impl SegmentId {
         self.0.get()
     }
 
-    /// The next segment ID, or `None` on overflow.
-    #[must_use]
-    #[inline]
-    pub const fn checked_next(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
     /// The 16-digit lowercase hexadecimal form.
     #[must_use]
     pub fn to_hex(self) -> String {
@@ -290,16 +280,6 @@ macro_rules! ordinal {
                     NormaError::invalid_request(concat!(stringify!($name), " exceeds u32"))
                 })
             }
-
-            /// The next ordinal, or `None` on overflow.
-            #[must_use]
-            #[inline]
-            pub const fn checked_next(self) -> Option<Self> {
-                match self.0.checked_add(1) {
-                    Some(v) => Some(Self(v)),
-                    None => None,
-                }
-            }
         }
     };
 }
@@ -342,7 +322,7 @@ impl DbId {
     /// # Errors
     ///
     /// `invalid_request` when `u` is not a version-4 UUID.
-    pub fn from_uuid(u: uuid::Uuid) -> Result<Self> {
+    fn from_uuid(u: uuid::Uuid) -> Result<Self> {
         if u.get_version_num() == 4 {
             Ok(Self(u))
         } else {
@@ -361,13 +341,6 @@ impl DbId {
         let u = uuid::Uuid::parse_str(s)
             .map_err(|e| NormaError::invalid_request(format!("bad db_id {s:?}: {e}")))?;
         Self::from_uuid(u)
-    }
-
-    /// The UUID.
-    #[must_use]
-    #[inline]
-    pub const fn as_uuid(&self) -> &uuid::Uuid {
-        &self.0
     }
 }
 
@@ -599,7 +572,6 @@ mod tests {
         let o = PassageOrd::from_index(5).unwrap();
         assert_eq!(o.get(), 5);
         assert_eq!(o.index(), 5);
-        assert_eq!(VersionOrd::new(u32::MAX).checked_next(), None);
     }
 
     #[test]

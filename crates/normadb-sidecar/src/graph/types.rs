@@ -4,11 +4,11 @@ use normadb_types::{edge_covers, Assertion, Day, EdgeId, EdgeOrd, Lifecycle, Men
 use crate::le::{rd_i32, rd_u16, rd_u32};
 
 /// Size of a graph entry (spec 04 §6).
-pub const ENTRY_LEN: usize = 40;
+pub(crate) const ENTRY_LEN: usize = 40;
 /// Minimum slice length for a skip table.
-pub const SKIP_MIN_ENTRIES: usize = 1024;
+pub(crate) const SKIP_MIN_ENTRIES: usize = 1024;
 /// Maximum number of runs in a skip table.
-pub const SKIP_MAX_RUNS: usize = 256;
+pub(crate) const SKIP_MAX_RUNS: usize = 256;
 /// Size of one encoded skip run.
 pub(super) const SKIP_RUN_LEN: usize = 12;
 
@@ -104,7 +104,7 @@ impl GraphEntry {
     /// Encodes the entry.
     #[must_use]
     #[inline]
-    pub fn encode(&self) -> [u8; ENTRY_LEN] {
+    pub(crate) fn encode(&self) -> [u8; ENTRY_LEN] {
         let mut b = [0u8; ENTRY_LEN];
         b[0..4].copy_from_slice(&self.neighbour.to_le_bytes());
         b[4..8].copy_from_slice(&self.edge_ord.to_le_bytes());
@@ -122,35 +122,11 @@ impl GraphEntry {
         b
     }
 
-    /// Decodes the 40 bytes at the start of `b`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `b` is shorter than [`ENTRY_LEN`]; use
-    /// [`Self::decode_array`] or [`Self::try_decode`] to avoid the check.
-    #[must_use]
-    #[inline]
-    #[track_caller]
-    pub fn decode(b: &[u8]) -> Self {
-        match b.first_chunk::<ENTRY_LEN>() {
-            Some(a) => Self::decode_array(a),
-            None => entry_too_short(b.len()),
-        }
-    }
-
-    /// Decodes the 40 bytes at the start of `b`, or `None` when `b` is
-    /// shorter than [`ENTRY_LEN`].
-    #[must_use]
-    #[inline]
-    pub fn try_decode(b: &[u8]) -> Option<Self> {
-        b.first_chunk::<ENTRY_LEN>().map(Self::decode_array)
-    }
-
     /// Decodes one encoded entry. The fixed-size array lets every field
     /// read compile without a bounds check.
     #[must_use]
     #[inline]
-    pub fn decode_array(a: &[u8; ENTRY_LEN]) -> Self {
+    pub(crate) fn decode_array(a: &[u8; ENTRY_LEN]) -> Self {
         let b: &[u8] = a;
         Self {
             neighbour: rd_u32(b, 0),
@@ -219,18 +195,6 @@ impl GraphEntry {
             asserted_at: self.asserted_at,
         }
     }
-}
-
-/// The out-of-bounds arm of [`GraphEntry::decode`]: a caller bug.
-#[cold]
-#[inline(never)]
-#[track_caller]
-#[expect(
-    clippy::panic,
-    reason = "caller bug: the documented `# Panics` arm of `GraphEntry::decode`"
-)]
-fn entry_too_short(len: usize) -> ! {
-    panic!("GraphEntry::decode needs {ENTRY_LEN} bytes, got {len}")
 }
 
 /// A `chunks_exact(ENTRY_LEN)` chunk as a fixed-size array.

@@ -58,7 +58,7 @@ pub struct NrmxSections {
 
 impl NrmxSections {
     /// A layout with the bytes of the sections in `resident` (by name, any
-    /// order); each is checked with [`NrmxLayout::verify_section`].
+    /// order); each is checked against its table entry.
     ///
     /// # Errors
     ///
@@ -92,7 +92,7 @@ impl NrmxSections {
 
     /// Every section of a whole, validated container, resident.
     #[must_use]
-    pub fn from_reader(reader: &NrmxReader) -> Self {
+    pub(crate) fn from_reader(reader: &NrmxReader) -> Self {
         let layout = reader.layout().clone();
         let resident = layout
             .sections
@@ -107,14 +107,14 @@ impl NrmxSections {
     /// # Errors
     ///
     /// As [`NrmxReader::open`].
-    pub fn open(bytes: impl Into<Bytes>) -> Result<Self> {
+    pub(crate) fn open(bytes: impl Into<Bytes>) -> Result<Self> {
         Ok(Self::from_reader(&NrmxReader::open(bytes)?))
     }
 
     /// The layout.
     #[must_use]
     #[inline]
-    pub fn layout(&self) -> &NrmxLayout {
+    pub(crate) fn layout(&self) -> &NrmxLayout {
         &self.layout
     }
 
@@ -123,7 +123,7 @@ impl NrmxSections {
     /// # Errors
     ///
     /// `corrupt` when the container is of another kind.
-    pub fn expect_kind(&self, kind: SidecarKind) -> Result<()> {
+    pub(crate) fn expect_kind(&self, kind: SidecarKind) -> Result<()> {
         if self.layout.header.kind != kind {
             return Err(corrupt(format!(
                 "expected a {kind:?} sidecar, found {:?}",
@@ -165,16 +165,6 @@ impl NrmxSections {
                 len: u64_to_usize(entry.length)?,
             },
         })
-    }
-
-    /// The bytes held in memory: the sum of the resident sections' lengths.
-    #[must_use]
-    pub fn resident_bytes(&self) -> u64 {
-        self.resident
-            .iter()
-            .flatten()
-            .map(|b| to_u64(b.len()))
-            .sum()
     }
 }
 
@@ -337,7 +327,7 @@ impl FetchedRanges {
 
     /// The bytes of file range `r`, when one piece holds all of it.
     #[must_use]
-    pub fn get(&self, r: Range<u64>) -> Option<&[u8]> {
+    pub(crate) fn get(&self, r: Range<u64>) -> Option<&[u8]> {
         if r.start > r.end {
             return None;
         }
@@ -381,15 +371,8 @@ impl FetchedRanges {
     }
 
     /// The fetched pieces, by start offset.
-    pub fn pieces(&self) -> impl ExactSizeIterator<Item = (u64, &[u8])> + '_ {
+    pub(crate) fn pieces(&self) -> impl ExactSizeIterator<Item = (u64, &[u8])> + '_ {
         self.pieces.iter().map(|(s, b)| (*s, &b[..]))
-    }
-
-    /// True when nothing was fetched.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.pieces.is_empty()
     }
 
     /// The total number of bytes fetched.
@@ -555,7 +538,6 @@ mod tests {
         .unwrap();
         assert_eq!(&s.resident("hnode").unwrap()[..], &[1, 2, 3]);
         assert!(s.resident("hday").is_err());
-        assert_eq!(s.resident_bytes(), 3);
         let Section::Remote { offset, len } = s.section("hday").unwrap() else {
             panic!("hday should be remote");
         };

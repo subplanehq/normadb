@@ -5,11 +5,11 @@ use normadb_types::{ErrorCode, ErrorDetail, LayoutEpoch, NormaError, Result, Seg
 use crate::le::{corrupt, invalid};
 
 /// The container magic.
-pub const MAGIC: [u8; 4] = *b"NRMX";
+pub(crate) const MAGIC: [u8; 4] = *b"NRMX";
 /// The only container version.
-pub const CONTAINER_VERSION: u16 = 1;
+pub(crate) const CONTAINER_VERSION: u16 = 1;
 /// The kind version every sidecar kind except [`SidecarKind::Lexical`] is written with today.
-pub const KIND_VERSION: u32 = 1;
+pub(crate) const KIND_VERSION: u32 = 1;
 /// The kind version of [`SidecarKind::Lexical`] sidecars without token positions.
 pub const LEXICAL_KIND_VERSION: u32 = 2;
 /// The kind version of [`SidecarKind::Lexical`] sidecars with token positions
@@ -19,7 +19,7 @@ pub const LEXICAL_POSITIONS_KIND_VERSION: u32 = 3;
 const LEXICAL_POSITIONS_SECTIONS: &[&str] =
     &["meta", "dlen", "tidx", "tdir", "post", "pidx", "pos"];
 /// The rule of the error detail on a stale-sidecar error.
-pub const STALE_SIDECAR_RULE: &str = "stale_sidecar";
+pub(crate) const STALE_SIDECAR_RULE: &str = "stale_sidecar";
 
 /// How a container's kind version relates to its kind's current version.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -61,7 +61,7 @@ impl StaleSidecar {
 }
 
 /// The `unavailable` error reporting stale derived sidecar data, marked with
-/// [`STALE_SIDECAR_RULE`] so callers can tell it apart from corruption.
+/// rule `stale_sidecar` so callers can tell it apart from corruption.
 #[cold]
 #[inline(never)]
 #[must_use]
@@ -83,13 +83,13 @@ pub fn is_stale_sidecar(e: &NormaError) -> bool {
             .any(|d| d.rule.as_deref() == Some(STALE_SIDECAR_RULE))
 }
 /// Header size in bytes.
-pub const HEADER_LEN: usize = 64;
+pub(crate) const HEADER_LEN: usize = 64;
 /// Size of one section-table entry.
-pub const SECTION_ENTRY_LEN: usize = 32;
+pub(crate) const SECTION_ENTRY_LEN: usize = 32;
 /// Section alignment.
-pub const ALIGN: usize = 64;
+pub(crate) const ALIGN: usize = 64;
 /// The longest section name.
-pub const MAX_NAME_LEN: usize = 8;
+pub(crate) const MAX_NAME_LEN: usize = 8;
 
 /// The kind of a sidecar (spec 04 §1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -118,24 +118,10 @@ pub enum SidecarKind {
 }
 
 impl SidecarKind {
-    /// Every kind, by code.
-    pub const ALL: [Self; 10] = [
-        Self::Rows,
-        Self::Temporal,
-        Self::Bitmaps,
-        Self::Graph,
-        Self::Hints,
-        Self::Vector,
-        Self::Lexical,
-        Self::Uri,
-        Self::StatePatch,
-        Self::DeltaPatch,
-    ];
-
     /// The stored code.
     #[must_use]
     #[inline]
-    pub const fn code(self) -> u16 {
+    pub(crate) const fn code(self) -> u16 {
         self as u16
     }
 
@@ -144,7 +130,7 @@ impl SidecarKind {
     /// # Errors
     ///
     /// `corrupt` when `code` names no sidecar kind.
-    pub fn from_code(code: u16) -> Result<Self> {
+    pub(crate) fn from_code(code: u16) -> Result<Self> {
         Ok(match code {
             1 => Self::Rows,
             2 => Self::Temporal,
@@ -160,7 +146,7 @@ impl SidecarKind {
         })
     }
 
-    /// The section names of this kind at [`Self::current_kind_version`], in
+    /// The section names of this kind at its current kind version, in
     /// their required order.
     #[must_use]
     pub const fn section_names(self) -> &'static [&'static str] {
@@ -191,7 +177,7 @@ impl SidecarKind {
     /// rebuilt to.
     #[must_use]
     #[inline]
-    pub const fn current_kind_version(self) -> u32 {
+    pub(crate) const fn current_kind_version(self) -> u32 {
         match self {
             Self::Lexical => LEXICAL_KIND_VERSION,
             _ => KIND_VERSION,
@@ -200,7 +186,7 @@ impl SidecarKind {
 
     /// Every kind version this kind is written with today, oldest first.
     #[must_use]
-    pub const fn current_kind_versions(self) -> &'static [u32] {
+    pub(crate) const fn current_kind_versions(self) -> &'static [u32] {
         match self {
             Self::Lexical => &[LEXICAL_KIND_VERSION, LEXICAL_POSITIONS_KIND_VERSION],
             _ => &[KIND_VERSION],
@@ -218,7 +204,7 @@ impl SidecarKind {
 
     /// Whether `version` is current, a known stale version, or unknown.
     #[must_use]
-    pub const fn classify_kind_version(self, version: u32) -> Option<KindVersion> {
+    pub(crate) const fn classify_kind_version(self, version: u32) -> Option<KindVersion> {
         if contains(self.current_kind_versions(), version) {
             Some(KindVersion::Current)
         } else if contains(self.stale_kind_versions(), version) {
@@ -231,7 +217,7 @@ impl SidecarKind {
     /// The section names of this kind at kind version `version`, in their
     /// required order; `None` for a version this reader does not know.
     #[must_use]
-    pub const fn sections_at(self, version: u32) -> Option<&'static [&'static str]> {
+    pub(crate) const fn sections_at(self, version: u32) -> Option<&'static [&'static str]> {
         match self.classify_kind_version(version) {
             None => None,
             Some(_)

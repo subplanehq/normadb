@@ -18,9 +18,9 @@ use normadb_types::{Assertion, Day, Lifecycle, NormaError, Result, Sha256, Targe
 
 use crate::hash;
 use crate::model::{
-    AnalyzerDef, AssertionRequirement, ClosureProfileDef, EdgeKindDef, FacetDef, FacetTarget,
-    GraphPriorityComponent, LexicalFieldDef, NodeKindDef, PackDefinition, PatternDef,
-    ReviewRuleDef, TierDef, VectorSpaceDef,
+    AnalyzerDef, ClosureProfileDef, EdgeKindDef, FacetDef, FacetTarget, GraphPriorityComponent,
+    LexicalFieldDef, NodeKindDef, PackDefinition, PatternDef, ReviewRuleDef, TierDef,
+    VectorSpaceDef,
 };
 use crate::schema::{NodeKindIndex, REVERIFY_NEEDED, REVERIFY_NEEDED_BIT};
 use crate::validate::validate_definition;
@@ -271,12 +271,6 @@ impl DomainPack {
         &self.def.pack.version
     }
 
-    /// The storage path of the pack: `packs/<pack_hash>.toml`.
-    #[must_use]
-    pub fn storage_path(&self) -> String {
-        format!("packs/{}.toml", self.hash.to_hex())
-    }
-
     /// A node kind by name.
     #[must_use]
     #[inline]
@@ -321,14 +315,6 @@ impl DomainPack {
             .is_some_and(|w| w & (1u64 << (id % 64)) != 0)
     }
 
-    /// Whether an edge of `edge_kind` may go from a `src_kind` node to a
-    /// `dst_kind` node. Unknown names give `false`.
-    #[must_use]
-    #[inline]
-    pub fn edge_allows_endpoints(&self, edge_kind: &str, src_kind: &str, dst_kind: &str) -> bool {
-        self.edge_allows_src(edge_kind, src_kind) && self.edge_allows_dst(edge_kind, dst_kind)
-    }
-
     /// Whether an edge of `edge_kind` may leave a `src_kind` node.
     #[must_use]
     #[inline]
@@ -364,29 +350,13 @@ impl DomainPack {
         self.node_kind_by_name(node_kind).map(|k| k.supersession)
     }
 
-    /// The assertion requirement of a node kind (K8). `None` for an unknown
-    /// kind.
-    #[must_use]
-    #[inline]
-    pub fn node_assertion(&self, node_kind: &str) -> Option<AssertionRequirement> {
-        self.node_kind_by_name(node_kind).map(|k| k.assertion)
-    }
-
-    /// The assertion requirement of an edge kind (K8). `None` for an unknown
-    /// kind.
-    #[must_use]
-    #[inline]
-    pub fn edge_assertion(&self, edge_kind: &str) -> Option<AssertionRequirement> {
-        self.edge_kind_by_name(edge_kind).map(|k| k.assertion)
-    }
-
     /// Whether versions of `node_kind` need a known `asserted_at`. Unknown
     /// kinds give `false`.
     #[must_use]
     #[inline]
     pub fn is_node_assertion_required(&self, node_kind: &str) -> bool {
-        self.node_assertion(node_kind)
-            .is_some_and(AssertionRequirement::is_required)
+        self.node_kind_by_name(node_kind)
+            .is_some_and(|k| k.assertion.is_required())
     }
 
     /// Whether edges of `edge_kind` need a known `asserted_at`. Unknown
@@ -394,15 +364,8 @@ impl DomainPack {
     #[must_use]
     #[inline]
     pub fn is_edge_assertion_required(&self, edge_kind: &str) -> bool {
-        self.edge_assertion(edge_kind)
-            .is_some_and(AssertionRequirement::is_required)
-    }
-
-    /// The display name of `asserted_at` (`[assertion] label`), if any.
-    #[must_use]
-    #[inline]
-    pub fn assertion_label(&self) -> Option<&str> {
-        self.def.assertion.label.as_deref()
+        self.edge_kind_by_name(edge_kind)
+            .is_some_and(|k| k.assertion.is_required())
     }
 
     /// The rank of a tier.
@@ -426,13 +389,6 @@ impl DomainPack {
         self.principal_classes.contains(name)
     }
 
-    /// The bit of a flag, including the built-in `reverify_needed` (0).
-    #[must_use]
-    #[inline]
-    pub fn flag_bit_by_name(&self, name: &str) -> Option<u8> {
-        self.flag_bit_by_name.get(name).copied()
-    }
-
     /// The name of the flag at a bit, including `reverify_needed` (0).
     #[must_use]
     #[inline]
@@ -440,12 +396,13 @@ impl DomainPack {
         self.flag_name_by_bit.get(usize::from(bit))?.as_deref()
     }
 
-    /// The single-bit mask of a flag.
+    /// The single-bit mask of a flag, including the built-in `reverify_needed`.
     #[must_use]
     #[inline]
     pub fn flag_mask(&self, name: &str) -> Option<u32> {
-        self.flag_bit_by_name(name)
-            .and_then(|b| 1u32.checked_shl(u32::from(b)))
+        self.flag_bit_by_name
+            .get(name)
+            .and_then(|&b| 1u32.checked_shl(u32::from(b)))
     }
 
     /// The mask of every flag the pack knows (built-in and declared).
@@ -505,13 +462,6 @@ impl DomainPack {
         self.closure_profile_by_name
             .get(name)
             .map(|&i| &self.def.closure_profile[i])
-    }
-
-    /// The graph priority tuple.
-    #[must_use]
-    #[inline]
-    pub fn graph_priority(&self) -> &[GraphPriorityComponent] {
-        &self.def.graph.priority
     }
 
     /// Compares two graph entries by the pack's priority tuple
@@ -624,17 +574,6 @@ pub struct GraphPriorityInput {
 /// An `Ord` key equivalent to [`DomainPack::compare_graph_priority`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphPriorityKey(pub Vec<u32>);
-
-/// Free-function form of [`DomainPack::compare_graph_priority`].
-#[must_use]
-#[inline]
-pub fn compare_graph_priority(
-    pack: &DomainPack,
-    a: &GraphPriorityInput,
-    b: &GraphPriorityInput,
-) -> Ordering {
-    pack.compare_graph_priority(a, b)
-}
 
 /// The negative-kind bitset: bit `id` set iff edge kind `id` is negative.
 /// Sized to the largest negative `id`, so packs without negative kinds

@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 
 use common::{edit, LEGAL, MINIMAL};
 use normadb_pack::model::GraphPriorityComponent;
-use normadb_pack::{compare_graph_priority, DomainPack, GraphPriorityInput};
+use normadb_pack::{DomainPack, GraphPriorityInput};
 use normadb_types::{Assertion, Day, Lifecycle};
 
 fn entry(kind_id: u16) -> GraphPriorityInput {
@@ -44,7 +44,7 @@ fn legal_priority_order() {
         ..overrules
     };
     assert_eq!(
-        compare_graph_priority(&p, &cites, &proposed_neg),
+        p.compare_graph_priority(&cites, &proposed_neg),
         Ordering::Less
     );
     assert_eq!(p.compare_graph_priority(&overrules, &cites), Ordering::Less);
@@ -174,7 +174,7 @@ fn asserted_at_components_sort_unknown_last() {
     );
     let p = DomainPack::parse(&desc).unwrap();
     assert_eq!(
-        p.graph_priority(),
+        p.definition().graph.priority,
         &[GraphPriorityComponent::AssertedAtDesc]
     );
     let mut v = all.to_vec();
@@ -188,7 +188,10 @@ fn asserted_at_components_sort_unknown_last() {
         "priority = [\"asserted_at_asc\"]",
     );
     let p = DomainPack::parse(&asc).unwrap();
-    assert_eq!(p.graph_priority(), &[GraphPriorityComponent::AssertedAtAsc]);
+    assert_eq!(
+        p.definition().graph.priority,
+        &[GraphPriorityComponent::AssertedAtAsc]
+    );
     let mut v = all.to_vec();
     v.sort_by(|a, b| p.compare_graph_priority(a, b));
     assert_eq!(v, vec![extreme_lo, early, late, extreme_hi, unknown]);

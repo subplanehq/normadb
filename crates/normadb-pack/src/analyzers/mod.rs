@@ -42,16 +42,14 @@ mod registry;
 mod tables;
 mod tokenizer;
 
-pub use atomic::{compile_pattern, AtomicPatternSpec, CompiledPattern, NormalizeMode};
-pub use cjk::is_cjk;
+pub(crate) use atomic::compile_pattern;
+pub use atomic::{AtomicPatternSpec, NormalizeMode};
 pub use error::{AnalyzerError, Result};
-pub use filters::{ar_light10, ar_normalize, ascii_fold, simple_case_fold, strip_marks, Filter};
+pub use filters::Filter;
 pub use pipeline::{AnalyzerConfig, CompiledAnalyzer};
-pub use registry::{is_known_filter, is_known_tokenizer, FILTERS, TOKENIZERS};
-pub use tokenizer::{is_letter_or_digit, is_white_space, Tokenizer};
-
-/// The version of this crate, as set in the workspace manifest.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) use registry::{is_known_filter, is_known_tokenizer};
+pub use registry::{FILTERS, TOKENIZERS};
+pub use tokenizer::Tokenizer;
 
 /// The Unicode version every registry entry is frozen at (spec 09 §2).
 pub const UNICODE_VERSION: (u8, u8, u8) = (16, 0, 0);
@@ -63,7 +61,7 @@ pub const MAX_TOKEN_BYTES: usize = normadb_types::limits::MAX_TOKEN_BYTES;
 pub const MAX_QUERY_TERMS: usize = 64;
 
 /// Longest atomic pattern, in bytes of its source text (spec 05 §10.2).
-pub const MAX_PATTERN_BYTES: usize = 1024;
+pub(crate) const MAX_PATTERN_BYTES: usize = 1024;
 
 #[cfg(test)]
 mod tests {

@@ -19,7 +19,7 @@ use toml::Value as Toml;
 /// # Errors
 ///
 /// `invalid_request` when `text` is not valid TOML.
-pub fn parse_toml(text: &str) -> Result<toml::Table> {
+pub(crate) fn parse_toml(text: &str) -> Result<toml::Table> {
     toml::from_str::<toml::Table>(text)
         .map_err(|e| NormaError::invalid_request(format!("pack is not valid TOML: {e}")))
 }
@@ -32,7 +32,7 @@ pub fn parse_toml(text: &str) -> Result<toml::Table> {
 /// # Errors
 ///
 /// `invalid_request` when `value` contains a non-finite float.
-pub fn toml_to_json(value: &Toml) -> Result<Json> {
+fn toml_to_json(value: &Toml) -> Result<Json> {
     Ok(match value {
         Toml::String(s) => Json::String(s.clone()),
         Toml::Integer(i) => Json::Number(Number::from(*i)),
@@ -57,7 +57,7 @@ fn non_finite(f: f64) -> NormaError {
 /// # Errors
 ///
 /// `invalid_request` when `table` contains a non-finite float.
-pub fn table_to_json(table: &toml::Table) -> Result<Json> {
+fn table_to_json(table: &toml::Table) -> Result<Json> {
     let mut map = Map::with_capacity(table.len());
     for (k, v) in table {
         map.insert(k.clone(), toml_to_json(v)?);
@@ -70,7 +70,7 @@ pub fn table_to_json(table: &toml::Table) -> Result<Json> {
 /// # Errors
 ///
 /// `invalid_request` when `table` contains a non-finite float.
-pub fn pack_hash_of_table(table: &toml::Table) -> Result<Sha256> {
+pub(crate) fn pack_hash_of_table(table: &toml::Table) -> Result<Sha256> {
     jcs::jcs_sha256(&table_to_json(table)?)
 }
 
@@ -82,15 +82,4 @@ pub fn pack_hash_of_table(table: &toml::Table) -> Result<Sha256> {
 /// float.
 pub fn pack_hash(text: &str) -> Result<Sha256> {
     pack_hash_of_table(&parse_toml(text)?)
-}
-
-/// The RFC 8785 canonical JSON of the parsed document: the exact bytes
-/// whose SHA-256 is the pack hash.
-///
-/// # Errors
-///
-/// `invalid_request` when `text` is not valid TOML or contains a non-finite
-/// float.
-pub fn canonical_json(text: &str) -> Result<String> {
-    jcs::to_jcs_string(&table_to_json(&parse_toml(text)?)?)
 }

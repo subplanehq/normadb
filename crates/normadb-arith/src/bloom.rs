@@ -18,9 +18,9 @@ use crate::hash::xxhash64_seed0;
 /// Number of probes per key.
 pub const NUM_HASHES: u32 = 7;
 /// Minimum number of bits.
-pub const MIN_BITS: u64 = 64;
+const MIN_BITS: u64 = 64;
 /// Bits per key before rounding up to a power of two.
-pub const BITS_PER_KEY: u64 = 10;
+const BITS_PER_KEY: u64 = 10;
 
 /// A Bloom filter with the canonical parameters of spec 04 §2.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -158,13 +158,6 @@ impl BloomFilter {
         self.bits
     }
 
-    /// The number of bits `m`.
-    #[inline]
-    #[must_use]
-    pub fn num_bits(&self) -> u64 {
-        self.num_bits
-    }
-
     /// The probe positions of `key` in this filter.
     #[inline]
     fn probes(&self, key: &[u8]) -> impl Iterator<Item = u64> {
@@ -192,12 +185,6 @@ impl BloomFilter {
         self.insert_bytes(&key.to_le_bytes());
     }
 
-    /// Adds a `u64` key (8 little-endian bytes).
-    #[inline]
-    pub fn insert_u64(&mut self, key: u64) {
-        self.insert_bytes(&key.to_le_bytes());
-    }
-
     /// False if the key was certainly never added.
     ///
     /// Probes are tested in order and the test stops at the first clear bit,
@@ -214,13 +201,6 @@ impl BloomFilter {
     #[inline]
     #[must_use]
     pub fn may_contain_u32(&self, key: u32) -> bool {
-        self.may_contain_bytes(&key.to_le_bytes())
-    }
-
-    /// [`Self::may_contain_bytes`] for a `u64` key.
-    #[inline]
-    #[must_use]
-    pub fn may_contain_u64(&self, key: u64) -> bool {
         self.may_contain_bytes(&key.to_le_bytes())
     }
 }
@@ -306,11 +286,11 @@ mod tests {
         let keys: Vec<u64> = (0..1000).map(|i| i * 7919).collect();
         let mut f = BloomFilter::with_capacity(1000).unwrap();
         for &k in &keys {
-            f.insert_u64(k);
+            f.insert_bytes(&k.to_le_bytes());
         }
-        assert!(keys.iter().all(|&k| f.may_contain_u64(k)));
+        assert!(keys.iter().all(|&k| f.may_contain_bytes(&k.to_le_bytes())));
         let fp = (1_000_000..1_010_000u64)
-            .filter(|&k| f.may_contain_u64(k))
+            .filter(|&k| f.may_contain_bytes(&k.to_le_bytes()))
             .count();
         assert!(fp < 300, "false positives: {fp}");
         let g = BloomFilter::from_bytes(f.as_bytes()).unwrap();
