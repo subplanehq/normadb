@@ -399,17 +399,13 @@ impl TwoTierCache {
         let mut out = Vec::with_capacity(missing.len());
         let mut to_fetch = Vec::with_capacity(missing.len());
         for &b in missing {
-            let digest = want(b)?;
             let r = block_range(b, file.size);
-            match self.adopt_orphan(&digest, r.end - r.start).await {
-                Some(verified) => {
-                    let block = BlockKey {
-                        file: key.clone(),
-                        block: b,
-                    };
-                    self.ring_admit(block, verified.clone()).await;
-                    out.push((b, verified.into_bytes()));
-                }
+            let block = BlockKey {
+                file: key.clone(),
+                block: b,
+            };
+            match self.adopt_orphan(block, want(b)?, r.end - r.start).await {
+                Some(data) => out.push((b, data)),
                 None => to_fetch.push(b),
             }
         }

@@ -214,7 +214,7 @@ impl TwoTierCache {
                 let doomed = state
                     .file_refs
                     .keys()
-                    .chain(state.orphans.keys())
+                    .chain(&state.orphans)
                     .map(|d| disk.path(d))
                     .collect();
                 state.file_refs.clear();

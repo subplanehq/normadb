@@ -39,7 +39,9 @@ impl TwoTierCache {
     /// (`async-no-lock-await`): a disk-backed admission decides under the
     /// lock whether a block file must be written, writes it on the blocking
     /// pool with no lock held, then takes the lock again only to link the
-    /// block in. Evicted files are deleted after the lock is released.
+    /// block in. Evicted files are deleted after the lock is released. An
+    /// orphan with the block's name is unread, so it is overwritten here;
+    /// only [`TwoTierCache::adopt_orphan`] links one.
     pub(super) async fn ring_admit(&self, key: BlockKey, data: VerifiedBytes) {
         let evicted = self.ram.lock().insert(key.clone(), data.clone());
         let Some(disk) = &self.disk else {
@@ -58,7 +60,6 @@ impl TwoTierCache {
                 return;
             }
             state.file_refs.get(&block.digest).copied().unwrap_or(0) == 0
-                && !state.orphans.contains_key(&block.digest)
         };
         if wrote_file {
             let bytes = data.into_bytes();
@@ -73,8 +74,9 @@ impl TwoTierCache {
         remove_block_files_async(doomed).await;
     }
 
-    /// Links a disk block whose file exists (or, with `wrote_file` false,
-    /// was referenced by another entry at phase 1) into the disk ring.
+    /// Links a disk block whose file holds its bytes into the disk ring:
+    /// just written, or, with `wrote_file` false, referenced by another
+    /// entry or read back from an orphan a moment ago.
     /// Returns the block files to delete once the lock is released.
     fn ring_link_disk(
         &self,
@@ -86,10 +88,10 @@ impl TwoTierCache {
         let mut doomed = Vec::new();
         let mut state = disk.state.lock();
         let refs = state.file_refs.get(&block.digest).copied().unwrap_or(0);
-        let adopted = refs == 0 && state.orphans.remove(&block.digest).is_some();
+        let adopted = refs == 0 && state.orphans.remove(&block.digest);
         if state.clock.capacity() == 0 || state.clock.contains(&key) {
             if adopted {
-                state.orphans.insert(block.digest, block.len);
+                state.orphans.insert(block.digest);
             }
             return doomed;
         }
@@ -98,7 +100,7 @@ impl TwoTierCache {
         }
         state.file_refs.insert(block.digest, refs.saturating_add(1));
         while state.file_refs.len() + state.orphans.len() > state.clock.capacity() {
-            let Some((oldest, _)) = state.orphans.pop_first() else {
+            let Some(oldest) = state.orphans.pop_first() else {
                 break;
             };
             doomed.push(disk.path(&oldest));
@@ -244,29 +246,36 @@ impl TwoTierCache {
         self.digests.read().get(key)
     }
 
-    /// The bytes of the orphan block file named by `digest`, read back on
-    /// the blocking pool and verified against `digest` and `len`. A file
-    /// that is gone or holds other bytes is forgotten (and deleted).
-    pub(super) async fn adopt_orphan(&self, digest: &Sha256, len: u64) -> Option<VerifiedBytes> {
+    /// Admits `key` from the orphan block file `digest` names, if there is
+    /// one: read back on the blocking pool, verified against `digest` and
+    /// `len`, and linked without being rewritten. A file that is gone or
+    /// holds other bytes is forgotten (and deleted).
+    pub(super) async fn adopt_orphan(
+        &self,
+        key: BlockKey,
+        digest: Sha256,
+        len: u64,
+    ) -> Option<Bytes> {
         let disk = self.disk.as_ref()?;
-        if disk.state.lock().orphans.get(digest) != Some(&len) {
+        if !disk.state.lock().orphans.contains(&digest) {
             return None;
         }
-        let block = DiskBlock {
-            digest: *digest,
-            len,
-        };
+        let block = DiskBlock { digest, len };
         let label = format!("orphan ring block {digest}");
-        match self.read_disk_block_async(disk, block, label).await {
-            DiskRead::Hit(verified) => Some(verified),
-            DiskRead::Missing | DiskRead::Unreadable(_) | DiskRead::Mismatch(_) => {
-                let forgotten = disk.state.lock().orphans.remove(digest).is_some();
-                if forgotten {
-                    remove_block_files_async(vec![disk.path(digest)]).await;
-                }
-                None
+        let (adopted, doomed) = match self.read_disk_block_async(disk, block, label).await {
+            DiskRead::Hit(verified) => {
+                self.ram.lock().insert(key.clone(), verified.clone());
+                let doomed = self.ring_link_disk(disk, key, block, false);
+                (Some(verified.into_bytes()), doomed)
             }
-        }
+            DiskRead::Missing | DiskRead::Unreadable(_) | DiskRead::Mismatch(_) => {
+                let forgotten = disk.state.lock().orphans.remove(&digest);
+                let doomed = forgotten.then(|| disk.path(&digest));
+                (None, doomed.into_iter().collect())
+            }
+        };
+        remove_block_files_async(doomed).await;
+        adopted
     }
 
     pub(super) fn record_digests(&self, key: FileKey, digests: Vec<Sha256>) {

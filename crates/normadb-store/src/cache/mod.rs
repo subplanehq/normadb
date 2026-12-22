@@ -27,7 +27,9 @@
 //!   counted). The directory must not be shared with another cache. Block
 //!   files found there at start-up are kept, up to the ring's capacity, as
 //!   *orphans*: a block whose persisted digest names an orphan is read back
-//!   from it, verified, and adopted into the ring instead of fetched.
+//!   from it, verified, and adopted into the ring instead of fetched. An
+//!   orphan whose bytes do not match is deleted, and a block fetched under
+//!   an orphan's name overwrites its file, so no unread file is ever linked.
 //! * **RAM tier** above a disk-backed ring: [`CacheConfig::ram_blocks`]
 //!   blocks with CLOCK eviction. Every admitted block enters it. A block
 //!   found only on disk is *promoted*: its file is read with one positional
