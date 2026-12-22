@@ -2,8 +2,8 @@
 //! node holds can write once the deletion returned, whether it is another
 //! node or an evicted handle's committer, even into a database created
 //! again at the same location; a holder that never lets go does not stall
-//! the deletion, and a deletion resumed after an interruption waits the
-//! fence again. Writes that must land resend after a refusal that carries
+//! the deletion, a deletion resumed after an interruption waits the fence
+//! again, and no other database waits for a deletion. Writes that must land resend after a refusal that carries
 //! `Retry-After`, since the test write bound is far below a loaded disk's.
 #![expect(
     clippy::unwrap_used,
@@ -33,6 +33,24 @@ fn root_config(root: &Path) -> ServerConfig {
     config.db_root = Some(db_root);
     config.fence_timing_override = Some(quick_fence());
     config
+}
+
+fn slow_fence_config(root: &Path) -> ServerConfig {
+    let mut config = root_config(root);
+    let timing = config.fence_timing_override.as_mut().unwrap();
+    timing.slack = Duration::from_secs(4);
+    config
+}
+
+async fn tombstoned(root: &Path, dbs: &[&str]) {
+    let deadline = Instant::now() + DEADLINE;
+    while !dbs
+        .iter()
+        .all(|db| root.join(db).join(layout::DELETING).exists())
+    {
+        assert!(Instant::now() < deadline, "{dbs:?} are not all deleting");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 fn files_under(dir: &Path) -> usize {
@@ -237,4 +255,79 @@ async fn a_resumed_deletion_waits_the_fence_again() {
     );
     assert_eq!(files_under(&root.join("t-resume")), 0);
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_deletions_wait_their_fences_at_the_same_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = start(slow_fence_config(root)).await;
+    let c = Client::new(server.addr(), Some("alice-token"));
+    create(&c, "t-one").await;
+    create(&c, "t-two").await;
+
+    let both = tokio::join!(
+        delete(&c, "t-one"),
+        delete(&c, "t-two"),
+        tombstoned(root, &["t-one", "t-two"])
+    );
+    assert_eq!(
+        (&both.0["deleted"], &both.1["deleted"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(files_under(root), 0, "no object survives");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_databases_come_and_go_during_a_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = start(slow_fence_config(root)).await;
+    let c = Client::new(server.addr(), Some("alice-token"));
+    create(&c, "t-gone").await;
+    let deleter = c.clone();
+    let deletion = tokio::spawn(async move { delete(&deleter, "t-gone").await });
+    tombstoned(root, &["t-gone"]).await;
+
+    create(&c, "t-new").await;
+    c.post("/v1/databases/t-new/unmount", &json!({}))
+        .await
+        .ok(200);
+    let storage = format!("file://{}", root.join("t-new").display());
+    c.post("/v1/databases/t-new/mount", &json!({"storage": storage}))
+        .await
+        .ok(200);
+    assert!(
+        root.join("t-gone").join(layout::DELETING).exists(),
+        "create, unmount and mount returned while the deletion was running"
+    );
+    deletion.await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_what_another_node_deleted_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let a = start(root_config(root)).await;
+    let b = start(root_config(root)).await;
+    let ca = Client::new(a.addr(), Some("alice-token"));
+    let cb = Client::new(b.addr(), Some("alice-token"));
+    create(&ca, "t-both").await;
+    cb.post_keyed("/v1/db/t-both/mutate", &node("/us/ny/lab/b1"), "b1")
+        .await
+        .ok(200);
+    delete(&ca, "t-both").await;
+    let late = cb
+        .post("/v1/db/t-both/mutate", &node("/us/ny/lab/b2"))
+        .await;
+    assert_eq!(late.status, 404, "{}", late.json());
+
+    let body = json!({"confirm_database": "t-both", "delete_data": true});
+    let again = cb.send_json("DELETE", "/v1/databases/t-both", &body);
+    let again = tokio::time::timeout(DEADLINE, again).await.unwrap();
+    assert_eq!(again.status, 404, "{}", again.json());
+    a.shutdown().await;
+    b.shutdown().await;
 }

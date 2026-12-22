@@ -1,5 +1,5 @@
-//! Committer operations beyond plain ingest: reviews, rollback, erasure,
-//! pack changes, settings and compaction (spec 03 §8–§11, spec 08 §6).
+//! Committer operations beyond plain ingest: reviews, rollback, pack
+//! changes, settings and compaction (spec 03 §8–§10, spec 08 §6).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,8 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::build::snapshot::MentionEntry;
 use crate::build::{AssignedIds, SegmentData, SnapshotView};
 use normadb_canonical::{
-    EdgeStateRow, ErasureRow, MentionStateRow, NodeStateRow, ReviewRow, VersionStateRow,
-    WithdrawalRow,
+    EdgeStateRow, MentionStateRow, NodeStateRow, ReviewRow, VersionStateRow, WithdrawalRow,
 };
 use normadb_pack::DomainPack;
 use normadb_store::{Manifest, SegmentEntry};
@@ -405,7 +404,6 @@ impl Committer {
             added_counts: BTreeMap::from([("reviews".to_owned(), n_reviews)]),
             state_change_count: state_changes,
             extra_summary: BTreeMap::new(),
-            cause: "request",
             extra_changes: Vec::new(),
             run_triggers: true,
             wal: force_wal,
@@ -413,7 +411,7 @@ impl Committer {
         let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc)).await?;
         drop(st);
         Ok(ReviewsOutcome {
-            tx: r.manifest.tx,
+            tx: r.tx,
             manifest_sha256: r.sha,
             batch_id,
             review_ids,
@@ -673,7 +671,6 @@ impl Committer {
                 ),
                 ("purge".to_owned(), json!(purge)),
             ]),
-            cause: "rollback",
             extra_changes: extra,
             run_triggers: false,
             wal: force_wal,
@@ -682,145 +679,12 @@ impl Committer {
         drop(st);
         Ok(CommitOutcome {
             batch_id: rb,
-            tx: r.manifest.tx,
+            tx: r.tx,
             manifest_sha256: r.sha,
-            kind: r.manifest.kind,
+            kind: r.kind,
             idempotent_replay: false,
             assigned: AssignedIds::default(),
             triggered: r.triggered,
-            segments: r.segments,
-        })
-    }
-
-    /// Erases items (spec 03 §11, W9): records an erasure row per target,
-    /// plus every mention anchored in an erased version and, for a `node`
-    /// target, its versions, incident edges and resolved mentions. Erased items become
-    /// invisible at the commit (`gone = 1` in the state patches of their
-    /// segments). With `immediate`, the summary asks garbage collection to
-    /// remove the bytes without waiting for retention. Requires the `erase`
-    /// permission.
-    ///
-    /// # Errors
-    ///
-    /// `forbidden` without the `erase` permission, `invalid_request` for no
-    /// targets or an already erased target, `not_found` for a missing
-    /// target, `not_committer` when fenced out, and the errors of the
-    /// commit.
-    pub async fn commit_erase(
-        &self,
-        targets: &[(TargetType, u64)],
-        reason: &str,
-        immediate: bool,
-        identity: &Identity,
-    ) -> Result<CommitOutcome> {
-        Box::pin(self.erase_commit(targets, reason, immediate, identity, false)).await
-    }
-
-    /// [`commit_erase`](Self::commit_erase) committed through the
-    /// write-ahead log (spec 03 §7.3, §11): the erasure rows become a WAL
-    /// entry, and maintenance flushes every entry holding an erased item
-    /// first (decision D28).
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`commit_erase`](Self::commit_erase), and
-    /// `unavailable` (rule `wal_backpressure`) when the log is full.
-    pub async fn commit_erase_wal(
-        &self,
-        targets: &[(TargetType, u64)],
-        reason: &str,
-        immediate: bool,
-        identity: &Identity,
-    ) -> Result<CommitOutcome> {
-        Box::pin(self.erase_commit(targets, reason, immediate, identity, true)).await
-    }
-
-    async fn erase_commit(
-        &self,
-        targets: &[(TargetType, u64)],
-        reason: &str,
-        immediate: bool,
-        identity: &Identity,
-        force_wal: bool,
-    ) -> Result<CommitOutcome> {
-        require(identity, Permission::Erase)?;
-        if targets.is_empty() {
-            return Err(NormaError::invalid_request("nothing to erase"));
-        }
-        let mut st = self.lock().await;
-        let (head, sha) = self.load_head(&mut st).await?;
-        let pre = self.head_snapshot(&mut st, &head, sha).await?;
-        let tx = head
-            .tx
-            .checked_next()
-            .ok_or_else(|| NormaError::invalid_request("tx overflow"))?;
-        let mut all: BTreeSet<(TargetType, u64)> = BTreeSet::new();
-        for &(t, id) in targets {
-            if !pre.exists(t, id) {
-                return Err(NormaError::new(
-                    ErrorCode::NotFound,
-                    format!("{} {id} does not exist", tt_name(t)),
-                ));
-            }
-            if pre.is_erased(t, id) {
-                return Err(NormaError::invalid_request(format!(
-                    "{} {id} is already erased",
-                    tt_name(t)
-                )));
-            }
-            all.insert((t, id));
-        }
-        let closure = crate::build::erasure_closure(&*pre, &all, true);
-        all.extend(closure);
-        let batch = BatchId::generate();
-        let mut data = SegmentData::default();
-        data.erasures.reserve(all.len());
-        for &(t, id) in &all {
-            data.erasures.push(ErasureRow {
-                target_type: tt_name(t).to_owned(),
-                target_id: id,
-                tx,
-                reason: reason.to_owned(),
-                principal: identity.principal.clone(),
-            });
-        }
-        drop(pre);
-        let mut extra = BTreeMap::new();
-        if immediate {
-            extra.insert(
-                "immediate_erasures".to_owned(),
-                json!(all
-                    .iter()
-                    .map(|(t, id)| json!({"type": tt_name(*t), "id": id}))
-                    .collect::<Vec<_>>()),
-            );
-        }
-        let n = u64::try_from(all.len()).unwrap_or(u64::MAX);
-        let fc = FactCommit {
-            kind: CommitKind::Erase,
-            batch_id: batch.as_str().to_owned(),
-            batches: vec![batch.clone()],
-            main: MainSegment::Fresh { data },
-            mode: ValidationMode::Erase,
-            reservation: None,
-            added_counts: BTreeMap::from([("erasures".to_owned(), n)]),
-            state_change_count: 0,
-            extra_summary: extra,
-            cause: "request",
-            extra_changes: Vec::new(),
-            run_triggers: false,
-            wal: force_wal,
-        };
-        let r = Box::pin(self.commit_facts(&mut st, &head, sha, fc)).await?;
-        drop(st);
-        Ok(CommitOutcome {
-            batch_id: batch,
-            tx: r.manifest.tx,
-            manifest_sha256: r.sha,
-            kind: r.manifest.kind,
-            idempotent_replay: false,
-            assigned: AssignedIds::default(),
-            triggered: 0,
             segments: r.segments,
         })
     }

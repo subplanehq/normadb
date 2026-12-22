@@ -1,6 +1,6 @@
 //! Batch lifecycle (spec 08 §6.1, §7): status records kept in
-//! `staging/<batch_id>/status.json` and in memory, and the background
-//! commit task.
+//! `staging/<batch_id>/status.json` and, until they are final, in memory,
+//! and the background commit task.
 
 use std::sync::Arc;
 
@@ -42,6 +42,13 @@ impl BatchState {
     #[inline]
     pub const fn in_flight(self) -> bool {
         matches!(self, Self::Queued | Self::Building | Self::Committing)
+    }
+
+    /// Whether the batch is done: no later status replaces this one.
+    #[must_use]
+    #[inline]
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Committed | Self::Rejected)
     }
 
     /// The wire name of the state (as serialized in `status.json`).
@@ -109,8 +116,9 @@ impl BatchStatus {
 }
 
 /// Writes a status record to `status.json`, then to memory, so a status
-/// read from memory is durable unless its write failed; memory takes the
-/// record either way, since it is what happened in this process.
+/// read from memory is durable unless its write failed. Memory takes the
+/// record either way, since it is what happened in this process, but keeps
+/// no final status the store holds: it carries every assigned ID.
 ///
 /// # Errors
 ///
@@ -124,9 +132,13 @@ pub async fn save_status(db: &DbHandle, status: &BatchStatus) -> ApiResult<()> {
         .client()
         .put_overwrite(&layout::staging_path(&id, STATUS_FILE)?, Bytes::from(bytes))
         .await;
-    db.batches
-        .lock()
-        .insert(status.batch_id.clone(), status.clone());
+    let mut known = db.batches.lock();
+    if written.is_ok() && status.state.is_final() {
+        known.remove(&status.batch_id);
+    } else {
+        known.insert(status.batch_id.clone(), status.clone());
+    }
+    drop(known);
     Ok(written?)
 }
 
@@ -358,3 +370,6 @@ pub async fn discard(db: &DbHandle, id: &BatchId) -> ApiResult<()> {
     db.batches.lock().remove(id.as_str());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

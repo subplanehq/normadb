@@ -68,6 +68,8 @@ pub struct ManifestHeader {
     pub writer: WriterInfo,
     /// The commit kind.
     pub kind: CommitKind,
+    /// Batches committed.
+    pub batches: Vec<BatchId>,
     /// Index layout epoch.
     pub layout_epoch: LayoutEpoch,
     /// ID high-water marks.
@@ -380,6 +382,7 @@ impl Manifest {
             committed_at: self.committed_at,
             writer: self.writer.clone(),
             kind: self.kind,
+            batches: self.batches.clone(),
             layout_epoch: self.layout_epoch,
             next: self.next,
             prev_drop_tx: self.prev_drop_tx,

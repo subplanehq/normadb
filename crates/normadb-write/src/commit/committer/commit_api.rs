@@ -88,7 +88,6 @@ impl Committer {
             added_counts: req.added_counts,
             state_change_count: req.state_change_count,
             extra_summary,
-            cause: "request",
             extra_changes: Vec::new(),
             run_triggers: true,
             wal: false,
@@ -99,9 +98,9 @@ impl Committer {
         let key = req.batch_id.as_str().to_owned();
         let outcome = CommitOutcome {
             batch_id: req.batch_id,
-            tx: r.manifest.tx,
+            tx: r.tx,
             manifest_sha256: r.sha,
-            kind: r.manifest.kind,
+            kind: r.kind,
             idempotent_replay: false,
             assigned: req.assigned,
             triggered: r.triggered,

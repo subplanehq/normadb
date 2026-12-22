@@ -11,6 +11,7 @@ use normadb_write::commit::{current_state_hash, GroupOp};
 use serde_json::json;
 
 use super::*;
+use crate::auth::Verifier;
 use crate::state::HeadState;
 
 const KT: &str = include_str!("../../../normadb-write/tests/common/kt.pack.toml");
@@ -32,8 +33,7 @@ fn batch(n: usize) -> StagedBatch {
     b
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_wal_commit_past_the_soft_threshold_flushes_without_an_explicit_call() {
+async fn small_wal_database(dirty: &Arc<DirtyQueue>) -> (DbHandle, Identity) {
     let store = Arc::new(DatabaseStore::new(
         ObjectStoreClient::in_memory("db").unwrap(),
     ));
@@ -49,7 +49,6 @@ async fn a_wal_commit_past_the_soft_threshold_flushes_without_an_explicit_call()
     normadb_write::commit::create_database(&store, &pack, Some(settings), "creator")
         .await
         .unwrap();
-    let db = DbHandle::new("db", None, Arc::clone(&store), "w");
     let who = Identity::new(
         "alice",
         "human",
@@ -58,52 +57,74 @@ async fn a_wal_commit_past_the_soft_threshold_flushes_without_an_explicit_call()
         [Permission::Read, Permission::Write],
     )
     .unwrap();
-    let c = db.committer().await.unwrap();
-    for n in 1..=2 {
-        c.commit_wal_batch(GroupOp::new(batch(n), who.clone()))
-            .await
-            .unwrap();
-    }
+    let db = DbHandle::new("db", None, store, "w").with_dirty_queue(Arc::clone(dirty));
+    (db, who)
+}
+
+async fn flushed_and_queued(db: &DbHandle, dirty: &DirtyQueue) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let head = store.read_head(None).await.unwrap().0;
-        if head.wal.is_empty() {
+        let head = db.store.read_head(None).await.unwrap().0;
+        if head.wal.is_empty() && dirty.contains("db") {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the soft threshold did not flush in the background"
+            "{} entries unflushed, queued: {}",
+            head.wal.len(),
+            dirty.contains("db")
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn writes_below_the_hard_limit_do_not_wait_for_the_background_flush() {
-    let store = Arc::new(DatabaseStore::new(
-        ObjectStoreClient::in_memory("db").unwrap(),
-    ));
-    let pack = DomainPack::parse(KT).unwrap();
-    let settings = DbSettings {
-        wal: WalSettings {
-            flush_max_entries: 2,
-            hard_max_entries: 6,
-            ..WalSettings::default()
-        },
-        ..DbSettings::default()
-    };
-    normadb_write::commit::create_database(&store, &pack, Some(settings), "creator")
+async fn a_wal_commit_past_the_soft_threshold_flushes_and_queues_the_database() {
+    let dirty = Arc::new(DirtyQueue::new([MaintenanceTask::Gc]));
+    let (db, who) = small_wal_database(&dirty).await;
+    let c = db.committer().await.unwrap();
+    for n in 1..=2 {
+        c.commit_wal_batch(GroupOp::new(batch(n), who.clone()))
+            .await
+            .unwrap();
+    }
+    flushed_and_queued(&db, &dirty).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_flush_of_a_stopped_committer_queues_the_database() {
+    let dirty = Arc::new(DirtyQueue::new([MaintenanceTask::Gc]));
+    let (db, who) = small_wal_database(&dirty).await;
+    let c = db.committer().await.unwrap();
+    c.commit_wal_batch(GroupOp::new(batch(1), who))
         .await
         .unwrap();
-    let db = DbHandle::new("db", None, Arc::clone(&store), "w");
-    let who = Identity::new(
-        "alice",
-        "human",
-        Vec::<String>::new(),
-        ["db"],
-        [Permission::Read, Permission::Write],
-    )
-    .unwrap();
+    db.note_wal_written();
+    drop(c);
+    assert!(db.evict_committer());
+    flushed_and_queued(&db, &dirty).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_below_every_flush_threshold_keeps_the_database_queued() {
+    let dirty = Arc::new(DirtyQueue::new([MaintenanceTask::WalFlush]));
+    let (db, who) = small_wal_database(&dirty).await;
+    let c = db.committer().await.unwrap();
+    c.commit_wal_batch(GroupOp::new(batch(1), who))
+        .await
+        .unwrap();
+    assert_eq!(
+        wal_flush_once(&db).await.unwrap(),
+        MaintenanceOutcome::Skipped
+    );
+    assert!(dirty.contains("db"), "the entry has yet to reach its age");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_below_the_hard_limit_do_not_wait_for_the_background_flush() {
+    let dirty = Arc::new(DirtyQueue::new([MaintenanceTask::Gc]));
+    let (db, who) = small_wal_database(&dirty).await;
+    let store = Arc::clone(&db.store);
     let group = db.group_committer().await.unwrap();
     let gate = group.committer().lock_flush().await;
     for n in 1..=4 {
@@ -349,4 +370,52 @@ async fn a_reader_advances_its_head_state_across_commits_with_the_same_state_has
         prev = base;
     }
     assert!(reader.running_committer().is_none());
+}
+
+fn warnings_at_start(roles: &[Role], maintenance: MaintenanceConfig) -> Vec<String> {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+        .finish();
+    let config = ServerConfig {
+        roles: roles.to_vec(),
+        maintenance,
+        ..ServerConfig::default()
+    };
+    let verifier = Verifier::from_config(&config.auth).unwrap();
+    let state = Arc::new(AppState::new(config, verifier));
+    let (_stop, stopped) = watch::channel(false);
+    tracing::subscriber::with_default(subscriber, || drop(spawn(&state, &stopped)));
+    std::fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_committer_without_compaction_or_gc_warns_once_at_start() {
+    let hour = Some(3600);
+    let compact_only = MaintenanceConfig {
+        compact_interval_secs: hour,
+        ..MaintenanceConfig::default()
+    };
+    let both = MaintenanceConfig {
+        gc_interval_secs: hour,
+        ..compact_only.clone()
+    };
+    let none = warnings_at_start(&[Role::Committer], MaintenanceConfig::default());
+    assert_eq!(none.len(), 1, "{none:?}");
+    assert!(none[0].contains("compact_interval_secs") && none[0].contains("gc_interval_secs"));
+    let no_gc = warnings_at_start(&[Role::Committer], compact_only);
+    assert_eq!(no_gc.len(), 1, "{no_gc:?}");
+    assert!(!no_gc[0].contains("compact_interval_secs") && no_gc[0].contains("gc_interval_secs"));
+    let nothing: [String; 0] = [];
+    assert_eq!(warnings_at_start(&[Role::Committer], both), nothing);
+    assert_eq!(
+        warnings_at_start(&[Role::Query], MaintenanceConfig::default()),
+        nothing
+    );
 }

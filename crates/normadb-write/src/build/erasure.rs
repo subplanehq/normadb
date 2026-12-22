@@ -5,7 +5,7 @@
 //! node's URIs and attributes are rewritten by compaction. Erasing a
 //! node's attributes touches nothing else.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use normadb_canonical::{EdgeRow, MentionRow, ReviewRow, VersionRow};
 use normadb_store::{is_missing_object, DatabaseStore, Manifest, NextIds};
@@ -144,40 +144,36 @@ pub fn erasure_node(id: u64) -> Option<NodeId> {
     u32::try_from(id).ok().and_then(NodeId::new)
 }
 
-/// The items an erasure of `targets` also erases, beyond `targets`
-/// themselves and items already erased: for each `node` target, its
-/// versions, its incident edges (by source, destination node or the node a
-/// destination mention resolves to) and the mentions resolved to it or
-/// lying in one of its versions. With `version_mentions`, the mentions in
-/// a directly targeted version are added too.
+/// The items an erasure of `targets` also erases, each with the index of
+/// the first target that reaches it, in ascending order: for each `node`
+/// target, its versions, its incident edges (by source, destination node
+/// or the node a destination mention resolves to) and the mentions
+/// resolved to it, and the mentions lying in any version erased, directly
+/// or with its node.
 #[must_use]
-pub fn erasure_closure(
+pub(crate) fn erasure_closure(
     snap: &dyn SnapshotView,
-    targets: &BTreeSet<(TargetType, u64)>,
-    version_mentions: bool,
-) -> BTreeSet<(TargetType, u64)> {
-    let mut out: BTreeSet<(TargetType, u64)> = BTreeSet::new();
-    let mut nodes: BTreeSet<NodeId> = BTreeSet::new();
-    let mut versions: BTreeSet<u64> = BTreeSet::new();
-    for &(t, id) in targets {
+    targets: &[(TargetType, u64)],
+) -> BTreeSet<(usize, (TargetType, u64))> {
+    let mut out = BTreeSet::new();
+    let mut nodes: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut versions: BTreeMap<u64, usize> = BTreeMap::new();
+    for (i, &(t, id)) in targets.iter().enumerate() {
         match t {
             TargetType::Node => {
                 let Some(n) = erasure_node(id) else {
                     continue;
                 };
-                nodes.insert(n);
+                nodes.entry(n).or_insert(i);
                 for v in snap.versions_of_node(n) {
-                    out.insert((TargetType::Version, v.get()));
-                    versions.insert(v.get());
+                    out.insert((i, (TargetType::Version, v.get())));
+                    versions.entry(v.get()).or_insert(i);
                 }
             }
-            TargetType::Version if version_mentions => {
-                versions.insert(id);
+            TargetType::Version => {
+                versions.entry(id).or_insert(i);
             }
-            TargetType::Version
-            | TargetType::Edge
-            | TargetType::Mention
-            | TargetType::NodeAttrs => {}
+            TargetType::Edge | TargetType::Mention | TargetType::NodeAttrs => {}
         }
     }
     if !nodes.is_empty() {
@@ -188,27 +184,24 @@ pub fn erasure_closure(
             let dst = row
                 .dst_node
                 .or_else(|| row.dst_mention.and_then(|m| snap.mention_target(m)));
-            if nodes.contains(&row.src_node) || dst.is_some_and(|d| nodes.contains(&d)) {
-                out.insert((TargetType::Edge, id.get()));
+            let ends = [Some(row.src_node), dst];
+            let first = ends.iter().flatten().filter_map(|n| nodes.get(n)).min();
+            if let Some(&i) = first {
+                out.insert((i, (TargetType::Edge, id.get())));
             }
         }
     }
     if !nodes.is_empty() || !versions.is_empty() {
         for (id, m) in snap.mentions() {
-            let in_version = m
-                .row()
-                .is_some_and(|r| versions.contains(&r.span.version_id.get()));
+            let within = m.row().and_then(|r| versions.get(&r.span.version_id.get()));
             let resolved = m
                 .state()
                 .and_then(|s| s.node_id)
-                .is_some_and(|n| nodes.contains(&n));
-            if in_version || resolved {
-                out.insert((TargetType::Mention, id.get()));
+                .and_then(|n| nodes.get(&n));
+            if let Some(&i) = within.into_iter().chain(resolved).min() {
+                out.insert((i, (TargetType::Mention, id.get())));
             }
         }
     }
-    out.retain(|&(t, id)| {
-        !targets.contains(&(t, id)) && snap.exists(t, id) && !snap.is_erased(t, id)
-    });
     out
 }

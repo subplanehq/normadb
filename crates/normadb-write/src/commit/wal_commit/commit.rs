@@ -20,7 +20,8 @@ use super::state::{append_rows, batch_state_hashes, recover_assigned_wal};
 
 /// A write-ahead log commit whose manifest is published, though its
 /// directory entry may not be durable yet, with the records derived from
-/// it that are written once it is.
+/// it that are written once it is (`change_log`: unless it was written
+/// before the manifest).
 pub(crate) struct Published {
     pub(super) tx: Tx,
     pub(super) view: Option<bytes::Bytes>,
@@ -326,7 +327,7 @@ impl Committer {
             let (m, _) = store.read_manifest_arc(tx).await?;
             let (head, sha) = self.load_head(st).await?;
             let snap = self.head_snapshot(st, &head, sha).await?;
-            let rows = derive_changes_from_wal(tx, data, &*snap, m.settings.changelog_uris);
+            let rows = derive_changes_from_wal(&m, data, &*snap);
             let bytes = encode_change_rows(m.db_id, &rows)?;
             put_change_log_best_effort(store, tx, bytes).await
         }

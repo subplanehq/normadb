@@ -1488,16 +1488,8 @@ async fn erasure_overrides_pins(rec: &mut Rec) {
     create_pin(&db.store, "audit", t.tx, "alice", "evidence", None)
         .await
         .unwrap();
-    let secret = db.id("secret").unwrap();
-    let r = db
-        .committer
-        .commit_erase(
-            &[(TargetType::Version, secret)],
-            "court order",
-            false,
-            &writer(),
-        )
-        .await;
+    let b = db.batch().erase("version", "secret", "court order");
+    let r = db.commit(b).await;
     rec.accepted("D28.erase_pinned_version", r);
     let report = run_erasure_pipeline(&db.committer, true).await.unwrap();
     let mut gone = true;

@@ -77,5 +77,4 @@ async fn unmount_refuses_a_running_commit_and_forgets_the_database() {
     assert!(!state.is_known("law"));
     assert!(state.open_database("law").await.unwrap().is_none());
     assert!(matches!(state.unmount("law"), Unmount::NotMounted));
-    assert_eq!(state.storage_of("law"), None);
 }

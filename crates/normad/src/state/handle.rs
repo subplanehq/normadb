@@ -18,7 +18,7 @@ use crate::batches::BatchStatus;
 use crate::config::DEFAULT_MAINTENANCE_CONCURRENCY;
 use crate::error::ApiResult;
 use crate::maintenance::{flush_wal, DirtyQueue};
-use crate::metrics::Metrics;
+use crate::metrics::{MaintenanceTask, Metrics};
 
 use super::committer::CommitterSlot;
 use super::mono_ms;
@@ -59,7 +59,8 @@ pub struct DbHandle {
     /// The commit whose write-ahead log length `normad_wal_entries` last
     /// reported.
     wal_gauge_tx: parking_lot::Mutex<u64>,
-    /// Batch statuses known to this process.
+    /// The statuses of batches this process has not finished, and final
+    /// ones the store refused.
     pub(crate) batches: parking_lot::Mutex<HashMap<String, BatchStatus>>,
     /// Batches with a commit task running in this process.
     pub(crate) running: parking_lot::Mutex<HashSet<String>>,
@@ -83,7 +84,7 @@ pub struct DbHandle {
     /// read writes it again.
     pub(super) lease_released: AtomicBool,
     /// The queue of databases background maintenance should visit.
-    dirty: Option<Arc<DirtyQueue>>,
+    pub(super) dirty: Arc<DirtyQueue>,
     /// The background maintenance permits this handle's background flushes
     /// take turns on: the process's when the handle belongs to a server.
     pub(super) maintenance: Arc<Semaphore>,
@@ -150,14 +151,14 @@ impl DbHandle {
             last_read_at: AtomicU64::new(mono_ms()),
             last_write_at: AtomicU64::new(mono_ms()),
             lease_released: AtomicBool::new(false),
-            dirty: None,
+            dirty: Arc::default(),
             maintenance: Arc::new(Semaphore::new(DEFAULT_MAINTENANCE_CONCURRENCY)),
         }
     }
 
     /// Marks the handle as configured (`true`, the default) or opened from
-    /// `db_root` (`false`), which decides its metrics label and whether the
-    /// periodic maintenance loops visit it.
+    /// `db_root` (`false`), which decides its metrics label and whether
+    /// background maintenance visits it even when it is not queued.
     #[must_use]
     pub fn with_configured(mut self, configured: bool) -> Self {
         self.configured = configured;
@@ -186,7 +187,7 @@ impl DbHandle {
     /// Reports commits to `queue`, which feeds background maintenance.
     #[must_use]
     pub fn with_dirty_queue(mut self, queue: Arc<DirtyQueue>) -> Self {
-        self.dirty = Some(queue);
+        self.dirty = queue;
         self
     }
 
@@ -255,17 +256,15 @@ impl DbHandle {
         }
     }
 
-    /// Records a commit of `kind` that started at `started`, and marks the
-    /// database dirty for background maintenance (except after a
-    /// compaction, which maintenance made itself).
+    /// Records a commit of `kind` that started at `started`, and queues the
+    /// database for background maintenance: also after a commit maintenance
+    /// made itself, which leaves files for GC and may leave more to compact.
     pub fn record_commit(&self, kind: &str, started: std::time::Instant) {
         self.touch_write();
         if let Some(m) = &self.metrics {
             m.record_commit(self.metrics_db_label(), kind, started.elapsed());
         }
-        if kind != "compaction" && kind != "wal_flush" && kind != "sidecar_rebuild" {
-            self.mark_dirty();
-        }
+        self.mark_dirty();
     }
 
     /// Records an operation committed through the write-ahead log that was
@@ -336,17 +335,21 @@ impl DbHandle {
         )
         .await?;
         self.note_wal_flushed();
+        self.mark_dirty();
         if let Ok((head, _)) = self.store.read_head(None).await {
             self.observe_tx(head.tx);
         }
         Ok(n)
     }
 
-    /// Queues the database for background maintenance.
+    /// Queues the database for every background maintenance task.
     pub fn mark_dirty(&self) {
-        if let Some(q) = &self.dirty {
-            q.mark(&self.name);
-        }
+        self.dirty.mark(&self.name);
+    }
+
+    /// Queues the database for `task`, which has more to do on it.
+    pub(crate) fn mark_dirty_for(&self, task: MaintenanceTask) {
+        self.dirty.mark_for(task, &self.name);
     }
 
     /// Records that a read met a stale derived sidecar: the next

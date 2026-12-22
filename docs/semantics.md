@@ -207,12 +207,16 @@ over an interval).
 - **Erasure:** Logical erasure hides content immediately at commit, at every
   read context: a read at an older `tx` no longer sees the content of an
   item erased, or created by a batch withdrawn with `purge`, by any commit
-  up to the head. An older commit whose files still hold such content is
+  up to the head. Every way to erase cascades alike: a version takes the
+  mentions inside it with it, and a node its versions, its incident edges
+  and the mentions resolved to it. An older commit whose files still hold such content is
   therefore no longer replayed exactly from the removing commit on: reads
   at it are served *reconstructed* from the head, and `check_exact_replay`
-  reports it `replay_unavailable` with reason `erased`. Background
-  compaction and GC physically scrub erased payloads without breaking the
-  hash-chained commit log.
+  reports it `replay_unavailable` with reason `erased`. Compaction, then GC,
+  physically scrub erased payloads without breaking the hash-chained commit
+  log. Neither is on by default: `normad` runs them in the background only
+  at the intervals its [`[maintenance]`](../crates/normad/README.md#maintenance)
+  settings give; until they run, erased payloads stay in the store.
 - **Bucket policy for physical erasure:** GC erases by deleting objects, so
   erasure is physical only when the object store forgets what it deletes.
   An S3 bucket must have versioning off (never enabled), or a lifecycle

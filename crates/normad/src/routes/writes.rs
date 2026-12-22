@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use normadb_store::layout;
 use normadb_types::{BatchId, ErrorCode, NormaError, Permission};
 use normadb_write::build::staging::{save_batch_meta, save_upload_part, BUILT_FILE};
@@ -15,10 +15,10 @@ use super::dto::{Empty, OpenBatchBody, RollbackRequest};
 use super::{mime, sha_hex, Reply, St, StrictJson};
 use crate::batches::{self, parse_batch_id, BatchState, BatchStatus};
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{authorize, lacks_permission, DbCtx, Need};
+use crate::extract::{authorize, lacks_permission, AuthHeaders, DbCtx, Need};
 use crate::state::AppState;
 
-pub(super) async fn write_ctx(st: &AppState, headers: &HeaderMap, db: &str) -> ApiResult<DbCtx> {
+pub(super) async fn write_ctx(st: &AppState, headers: &AuthHeaders, db: &str) -> ApiResult<DbCtx> {
     authorize(st, headers, db, &[Permission::Write], Need::Committer).await
 }
 
@@ -168,7 +168,7 @@ pub(super) async fn build_batch(
 pub(super) async fn get_batch(
     State(st): St,
     Path((db, id)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = write_ctx(&st, &headers, &db).await?;
     let id = parse_batch_id(&id).map_err(|e| ctx.err(e))?;
@@ -181,7 +181,7 @@ pub(super) async fn get_batch(
 pub(super) async fn delete_batch(
     State(st): St,
     Path((db, id)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: AuthHeaders,
 ) -> ApiResult<Reply> {
     let ctx = write_ctx(&st, &headers, &db).await?;
     let id = parse_batch_id(&id).map_err(|e| ctx.err(e))?;

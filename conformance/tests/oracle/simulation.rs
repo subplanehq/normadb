@@ -59,7 +59,7 @@ use normadb_store::{
 use normadb_types::jcs::CanonicalObject;
 use normadb_types::{
     BatchId, CommitKind, EdgeId, ErrorCode, Identity, Lifecycle, NormaError, SegmentId, Sha256,
-    TargetType, TimestampUs, Tx, VersionId,
+    TimestampUs, Tx, VersionId,
 };
 use normadb_write::build::snapshot::parse_target_type;
 use normadb_write::build::{removal_reaches, Removed};
@@ -216,11 +216,6 @@ enum Write {
         next: Model,
         created: Vec<String>,
     },
-    Erase {
-        target: (TargetType, u64),
-        wal: bool,
-        next: Model,
-    },
     Withdraw {
         id: BatchId,
         next: Model,
@@ -236,12 +231,6 @@ impl Write {
             Self::Batch { b, wal, .. } => format!(
                 "batch {} through the {}",
                 b.staged.meta.batch_id,
-                if *wal { "log" } else { "segments" }
-            ),
-            Self::Erase { target, wal, .. } => format!(
-                "erase {:?} {} through the {}",
-                target.0,
-                target.1,
                 if *wal { "log" } else { "segments" }
             ),
             Self::Withdraw { id, .. } => format!("withdraw batch {id}"),
@@ -473,20 +462,21 @@ impl Sim {
                     return Err("no item to erase");
                 }
                 let (ty, name) = self.r.pick(&live).clone();
-                let id = self.db.id(&name).map_err(|_| "an item without an ID")?;
+                let b = self.db.batch().erase(ty, &name, "simulated erasure");
                 let mut next = self.model.clone();
-                let (target, items) = if ty == "edge" {
-                    (TargetType::Edge, &mut next.edges)
+                let items = if ty == "edge" {
+                    &mut next.edges
                 } else {
-                    (TargetType::Version, &mut next.versions)
+                    &mut next.versions
                 };
                 if let Some(i) = items.get_mut(&name) {
                     i.dead = true;
                 }
-                Ok(Write::Erase {
-                    target: (target, id),
+                Ok(Write::Batch {
+                    b: Box::new(b),
                     wal,
                     next,
+                    created: Vec::new(),
                 })
             }
             Op::Withdrawal => {
@@ -524,16 +514,6 @@ impl Sim {
                     tx: Some(o.tx),
                     replayed: o.idempotent_replay,
                 })
-            }
-            Write::Erase { target, wal, .. } => {
-                let c = &self.db.committer;
-                let reason = "simulated erasure";
-                let out = if *wal {
-                    Box::pin(c.commit_erase_wal(&[*target], reason, false, &me)).await
-                } else {
-                    Box::pin(c.commit_erase(&[*target], reason, false, &me)).await
-                };
-                out.map(|o| committed(o.tx))
             }
             Write::Withdraw { id, .. } => {
                 let reason = "simulated withdrawal";
@@ -590,7 +570,6 @@ impl Sim {
                 self.model = next;
                 self.last = Some((b.staged.meta.batch_id, created));
             }
-            Write::Erase { next, .. } => self.model = next,
             Write::Withdraw { next, .. } => {
                 self.model = next;
                 self.last = None;

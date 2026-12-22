@@ -1,10 +1,13 @@
 //! Request handling helpers: strict JSON bodies (unknown fields are
-//! `invalid_request`, spec 08 §1) and the access checks every `/v1/db/{db}`
-//! endpoint performs.
+//! `invalid_request`, spec 08 §1), the authenticated request headers and the
+//! access checks every `/v1/db/{db}` endpoint performs.
 
 use std::collections::BTreeSet;
+use std::ops::Deref;
 use std::sync::Arc;
 
+use axum::extract::{FromRequestParts, RawPathParams};
+use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use normadb_types::{ErrorCode, ErrorDetail, Identity, NormaError, Permission};
 use serde::de::DeserializeOwned;
@@ -59,6 +62,47 @@ pub enum Need {
     Query,
     /// A write or admin endpoint, served by `committer`.
     Committer,
+}
+
+/// The headers of a request whose token was verified and whose caller may
+/// use the database the path names, if it names one (`{db}`). Extracting
+/// them reads no body and no store, and takes them out of the request.
+#[derive(Debug)]
+pub struct AuthHeaders {
+    headers: HeaderMap,
+    /// The verified identity.
+    pub identity: Identity,
+}
+
+impl Deref for AuthHeaders {
+    type Target = HeaderMap;
+
+    fn deref(&self) -> &HeaderMap {
+        &self.headers
+    }
+}
+
+impl FromRequestParts<Arc<AppState>> for AuthHeaders {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, ApiError> {
+        let identity = state.verifier.verify_headers(&parts.headers)?;
+        let path = RawPathParams::from_request_parts(parts, state)
+            .await
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
+        if let Some((_, db)) = path.iter().find(|(name, _)| *name == "db") {
+            if !may_use_database(&identity, db) {
+                return Err(not_granted(&identity, db));
+            }
+        }
+        Ok(Self {
+            headers: std::mem::take(&mut parts.headers),
+            identity,
+        })
+    }
 }
 
 /// An authenticated caller allowed to use one database.
@@ -134,7 +178,7 @@ pub(crate) fn lacks_permission(identity: &Identity, perms: &[Permission]) -> Api
 /// The `forbidden` error of a caller without a grant on `db`.
 #[cold]
 #[inline(never)]
-pub(crate) fn not_granted(identity: &Identity, db: &str) -> ApiError {
+fn not_granted(identity: &Identity, db: &str) -> ApiError {
     ApiError::forbidden(format!(
         "{} may not use database {db:?}",
         identity.principal
@@ -165,10 +209,10 @@ pub fn scope_identity(
     Ok(identity)
 }
 
-/// Authenticates the caller, checks its grant on `db` (before any store
-/// probe, so a caller without one never makes `normad` look a database
-/// up), resolves `db` (reopening an evicted handle or opening one under
-/// `db_root`) and checks the permission held on `db` (any of `perms`) and
+/// Resolves `db` for a caller granted it ([`AuthHeaders`], checked before
+/// any store probe, so a caller without a grant never makes `normad` look a
+/// database up), reopening an evicted handle or opening one under
+/// `db_root`, and checks the permission held on `db` (any of `perms`) and
 /// the role. The returned identity is scoped to `db`.
 ///
 /// Order: `unauthenticated` → `forbidden` (database not granted) →
@@ -179,28 +223,26 @@ pub fn scope_identity(
 /// As above; store errors opening the database.
 pub async fn authorize(
     state: &AppState,
-    headers: &HeaderMap,
+    headers: &AuthHeaders,
     db: &str,
     perms: &[Permission],
     need: Need,
 ) -> Result<DbCtx, ApiError> {
-    let identity = state.verifier.verify_headers(headers)?;
-    if !may_use_database(&identity, db) {
-        return Err(not_granted(&identity, db));
-    }
+    let identity = &headers.identity;
     let handle = state
         .open_database(db)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("unknown database {db:?}")))?;
     let held = identity.permissions_for(db);
     if !holds_any(&held, perms) {
-        return Err(lacks_permission(&identity, perms).with_tx(handle.last_tx()));
+        return Err(lacks_permission(identity, perms).with_tx(handle.last_tx()));
     }
     check_role(state, need).map_err(|e| e.with_tx(handle.last_tx()))?;
     if need == Need::Committer {
         state.make_room_for_committer(&handle);
     }
-    let identity = scope_identity(identity, db, held).map_err(|e| e.with_tx(handle.last_tx()))?;
+    let identity =
+        scope_identity(identity.clone(), db, held).map_err(|e| e.with_tx(handle.last_tx()))?;
     Ok(DbCtx {
         identity,
         db: handle,

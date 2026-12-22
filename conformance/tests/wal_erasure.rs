@@ -20,7 +20,7 @@ use normadb_maint::{
 use normadb_query::{
     AttrSelection, QueryEngine, ReplayLevel, ScanRequest, ScanTarget, VersionProjection,
 };
-use normadb_types::{ErrorCode, Lifecycle, TargetType, Tx, VersionId};
+use normadb_types::{ErrorCode, Lifecycle, Tx, VersionId};
 use normadb_write::build::segment::{load_segment_data, LoadScope};
 use serde_json::json;
 
@@ -62,15 +62,8 @@ async fn erasing_logged_content_flushes_it_out_and_deletes_the_wal_files() {
         .unwrap();
 
     let secret = db.id("secret").unwrap();
-    db.committer
-        .commit_erase_wal(
-            &[(TargetType::Version, secret)],
-            "court order",
-            false,
-            &writer(),
-        )
-        .await
-        .unwrap();
+    let b = db.batch().erase("version", "secret", "court order");
+    db.commit(b).await.unwrap();
     let (erased, _) = db.head().await.unwrap();
     assert_eq!(erased.wal.len(), 3, "the erase itself is logged");
 
@@ -195,15 +188,8 @@ async fn purged_and_erased_content_is_hidden_at_older_commits_from_the_removal_o
         )
         .await
         .unwrap();
-    db.committer
-        .commit_erase(
-            &[(TargetType::Edge, erased)],
-            "court order",
-            false,
-            &writer(),
-        )
-        .await
-        .unwrap();
+    let b = db.batch().erase("edge", "erased", "court order");
+    db.commit(b).await.unwrap();
     let hidden = BTreeMap::from([
         (kept, attrs("1")),
         (erased, BTreeMap::new()),

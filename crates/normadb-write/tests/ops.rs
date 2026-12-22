@@ -243,21 +243,14 @@ async fn erase_is_immediately_gone_in_the_patch() {
     let r = VersionId::new(v(&o, "r")).unwrap();
     let m = o.assigned.mentions["m"].get();
 
+    let erase = B::new().erase("version", r.get(), true);
     let e =
-        db.c.commit_erase(&[(TargetType::Version, r.get())], "x", true, &bob())
+        db.c.stage_build_and_commit(&erase.0, &bob())
             .await
             .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Forbidden);
 
-    let er =
-        db.c.commit_erase(
-            &[(TargetType::Version, r.get())],
-            "court order",
-            true,
-            &alice(),
-        )
-        .await
-        .unwrap();
+    let er = db.ok(&erase).await;
     assert_eq!(er.kind, CommitKind::Erase);
     let head = db.head().await;
     let imm = head.summary.extra["immediate_erasures"].as_array().unwrap();
@@ -288,12 +281,6 @@ async fn erase_is_immediately_gone_in_the_patch() {
     assert!(log
         .iter()
         .any(|c| c.op == "erase" && c.entity == "mention" && c.id == m));
-
-    let e =
-        db.c.commit_erase(&[(TargetType::Version, r.get())], "x", false, &alice())
-            .await
-            .unwrap_err();
-    assert_eq!(e.code(), ErrorCode::InvalidRequest);
 }
 
 #[tokio::test]

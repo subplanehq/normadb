@@ -1,9 +1,14 @@
-//! Optional automatic background maintenance (committer role): periodic
-//! compaction, garbage collection and verification of every configured
-//! database, each on its own interval and cancelled on shutdown; and, with a
-//! `db_root`, a dirty-database worker that maintains only the databases
-//! opened from it that committed since its last pass, with bounded
-//! concurrency, so idle tenant databases cost no background store calls.
+//! Optional automatic background maintenance (committer role): write-ahead
+//! log flushes, compaction, garbage collection and verification, each on its
+//! own interval and cancelled on shutdown.
+//!
+//! A task visits every open configured database at each interval. Any other
+//! database (one opened from `db_root`, or one whose handle was evicted) is
+//! visited only while it is queued for the task ([`DirtyQueue`]): every
+//! commit queues it for every task, and it stays queued for a task that
+//! failed on it or that must wait: GC for the grace of its planned
+//! deletions, a flush for the age of the log. Then it costs no background
+//! store call until its next commit.
 //!
 //! Every run is recorded in `normad_maintenance_runs_total{db,task,outcome}`.
 //!
@@ -13,13 +18,13 @@
 //! once more, best effort, when an idle committer with unflushed entries is
 //! stopped.
 //!
-//! Every background run (a periodic or dirty-database run on one database,
-//! a soft-threshold flush, a stopped committer's last flush) holds one of
-//! the process's `maintenance_concurrency` permits, so the segments being
-//! written at once, and the memory they take, stay bounded however many
-//! databases go idle together.
+//! Every background run (a task on one database, a soft-threshold flush, a
+//! stopped committer's last flush) holds one of the process's
+//! `maintenance_concurrency` permits, so the segments being written at once,
+//! and the memory they take, stay bounded however many databases go idle
+//! together.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
@@ -33,10 +38,10 @@ use normadb_maint::{
 };
 use normadb_types::{ErrorCode, NormaError, TimestampUs};
 use normadb_write::commit::{Committer, WalFlushHook};
-use tokio::sync::{watch, Notify, Semaphore};
+use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::config::MaintenanceConfig;
+use crate::config::{MaintenanceConfig, Role, ServerConfig};
 use crate::error::ApiError;
 use crate::metrics::{MaintenanceOutcome, MaintenanceTask, Metrics};
 use crate::state::{AppState, DbHandle};
@@ -48,55 +53,54 @@ pub const MAX_FORCED_FLUSH_ROUNDS: usize = 16;
 /// What one run did.
 type RunResult = Result<MaintenanceOutcome, ApiError>;
 
-/// The databases that committed since background maintenance last visited
-/// them, by name.
+/// The names of the databases each enabled maintenance task has yet to
+/// visit. The default queue serves no task and holds nothing.
 #[derive(Debug, Default)]
-pub struct DirtyQueue {
-    names: parking_lot::Mutex<BTreeSet<String>>,
-    notify: Notify,
-}
+pub struct DirtyQueue(parking_lot::Mutex<BTreeMap<MaintenanceTask, BTreeSet<String>>>);
 
 impl DirtyQueue {
-    /// Queues database `name`.
+    /// An empty queue for `tasks`.
+    #[must_use]
+    pub fn new(tasks: impl IntoIterator<Item = MaintenanceTask>) -> Self {
+        let sets = tasks.into_iter().map(|t| (t, BTreeSet::new())).collect();
+        Self(parking_lot::Mutex::new(sets))
+    }
+
+    /// Queues database `name` for every task: it has a new commit.
     pub fn mark(&self, name: &str) {
-        let inserted = self.names.lock().insert(name.to_owned());
-        if inserted {
-            self.notify.notify_one();
+        for names in self.0.lock().values_mut() {
+            names.insert(name.to_owned());
+        }
+    }
+
+    /// Queues database `name` for `task` alone, which has more to do there.
+    pub fn mark_for(&self, task: MaintenanceTask, name: &str) {
+        if let Some(names) = self.0.lock().get_mut(&task) {
+            names.insert(name.to_owned());
         }
     }
 
     /// Removes database `name` from the queue.
     pub fn remove(&self, name: &str) {
-        self.names.lock().remove(name);
+        for names in self.0.lock().values_mut() {
+            names.remove(name);
+        }
     }
 
-    /// Takes every queued name, emptying the queue.
+    /// Takes every name queued for `task`.
     #[must_use]
-    pub fn take(&self) -> BTreeSet<String> {
-        std::mem::take(&mut *self.names.lock())
+    pub fn take(&self, task: MaintenanceTask) -> BTreeSet<String> {
+        self.0
+            .lock()
+            .get_mut(&task)
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
-    /// Whether database `name` is queued.
+    /// Whether database `name` is queued for any task.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.names.lock().contains(name)
-    }
-
-    /// How many databases are queued.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.names.lock().len()
-    }
-
-    /// Whether the queue is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.names.lock().is_empty()
-    }
-
-    /// Waits until a name is queued.
-    pub async fn notified(&self) {
-        self.notify.notified().await;
+        self.0.lock().values().any(|names| names.contains(name))
     }
 }
 
@@ -250,6 +254,8 @@ pub struct WalFlusher {
     db_label: String,
     background: Arc<AtomicBool>,
     permits: Arc<Semaphore>,
+    dirty: Arc<DirtyQueue>,
+    db: String,
 }
 
 impl std::fmt::Debug for WalFlusher {
@@ -277,7 +283,18 @@ impl WalFlusher {
             db_label: db_label.into(),
             background: Arc::new(AtomicBool::new(false)),
             permits,
+            dirty: Arc::default(),
+            db: String::new(),
         }
+    }
+
+    /// Queues database `db` in `dirty` after each background flush, whose
+    /// commit leaves files for GC.
+    #[must_use]
+    pub fn with_dirty_queue(mut self, dirty: Arc<DirtyQueue>, db: impl Into<String>) -> Self {
+        self.dirty = dirty;
+        self.db = db.into();
+        self
     }
 }
 
@@ -325,6 +342,8 @@ impl WalFlushHook for WalFlusher {
         let db_label = self.db_label.clone();
         let background = Arc::clone(&self.background);
         let permits = Arc::clone(&self.permits);
+        let dirty = Arc::clone(&self.dirty);
+        let db = self.db.clone();
         rt.spawn(async move {
             let turn = permits.acquire_owned().await;
             let result = match committer.upgrade() {
@@ -341,8 +360,11 @@ impl WalFlushHook for WalFlusher {
             };
             drop(turn);
             match result {
-                Ok(n) => tracing::info!(db = %db_label, flushes = n,
-                    "write-ahead log flushed in the background"),
+                Ok(n) => {
+                    dirty.mark(&db);
+                    tracing::info!(db = %db_label, flushes = n,
+                        "write-ahead log flushed in the background");
+                }
                 Err(e) => tracing::warn!(db = %db_label, error = %e,
                     "background write-ahead log flush failed"),
             }
@@ -354,7 +376,8 @@ impl WalFlushHook for WalFlusher {
 /// One write-ahead log flush pass over `db`: when the head holds WAL
 /// entries and a `wal.flush_max_*` threshold is met, flushes the oldest
 /// entries to one level-0 segment. A database without entries starts no
-/// committer.
+/// committer; one whose entries meet no threshold yet stays queued, since
+/// their age will.
 ///
 /// # Errors
 ///
@@ -371,6 +394,7 @@ pub async fn wal_flush_once(db: &DbHandle) -> RunResult {
     }
     drop(head);
     let Some(plan) = plan_wal_flush(&db.store, TimestampUs::now()).await? else {
+        db.mark_dirty_for(MaintenanceTask::WalFlush);
         return Ok(MaintenanceOutcome::Skipped);
     };
     let started = Instant::now();
@@ -388,7 +412,8 @@ pub async fn wal_flush_once(db: &DbHandle) -> RunResult {
 
 /// One GC pass over `db` by the store's clock ([`gc_run`]): writes a
 /// deletion plan for the head, then sweeps the plans whose grace window
-/// (the database's `grace_secs`) has passed.
+/// (the database's `grace_secs`) has passed. While the grace still holds a
+/// deletion back, the database stays queued for GC.
 ///
 /// # Errors
 ///
@@ -400,6 +425,9 @@ pub async fn gc_once(db: &DbHandle) -> RunResult {
     };
     if !sweep.deleted.is_empty() {
         tracing::info!(db = %db.name, deleted = sweep.deleted.len(), "background GC swept files");
+    }
+    if sweep.pending + sweep.pending_uploads + sweep.pending_staged > 0 {
+        db.mark_dirty_for(MaintenanceTask::Gc);
     }
     Ok(MaintenanceOutcome::Ok)
 }
@@ -441,12 +469,9 @@ pub async fn verify_once(db: &DbHandle, checks: &[normadb_maint::VerifyCheck]) -
     .into())
 }
 
-async fn run_task(
-    state: &AppState,
-    db: &DbHandle,
-    task: MaintenanceTask,
-    cfg: &MaintenanceConfig,
-) -> MaintenanceOutcome {
+/// Runs `task` on `db`, which stays queued for it when the run fails.
+async fn run_task(state: &AppState, db: &DbHandle, task: MaintenanceTask) {
+    let cfg = &state.config.maintenance;
     let result = match task {
         MaintenanceTask::WalFlush => match rebuild_stale_sidecars_once(db).await {
             Ok(MaintenanceOutcome::Skipped) => wal_flush_once(db).await,
@@ -464,12 +489,88 @@ async fn run_task(
             tracing::warn!(db = %db.name, task = task.as_str(), error = %e,
                 "background maintenance failed");
         }
+        db.mark_dirty_for(task);
         MaintenanceOutcome::Error
     });
     state
         .metrics
         .record_maintenance(db.metrics_db_label(), task, outcome);
-    outcome
+}
+
+/// The databases one pass of `task` visits: every open configured one, in
+/// turn, and every one queued for the task, at once as far as the
+/// maintenance permits allow.
+async fn run_pass(state: &Arc<AppState>, task: MaintenanceTask, stop: &watch::Receiver<bool>) {
+    let mut queued = state.dirty_queue().take(task);
+    let mut periodic = state.open_database_names();
+    periodic.retain(|name| {
+        state
+            .peek_database(name)
+            .is_some_and(|db| db.is_configured())
+    });
+    for name in &periodic {
+        queued.remove(name);
+    }
+    tokio::join!(
+        visit_in_turn(state, task, &periodic, stop),
+        visit_queued(state, task, queued, stop)
+    );
+}
+
+async fn visit_in_turn(
+    state: &AppState,
+    task: MaintenanceTask,
+    names: &[String],
+    stop: &watch::Receiver<bool>,
+) {
+    for name in names {
+        if *stop.borrow() {
+            break;
+        }
+        let Some(db) = state.peek_database(name) else {
+            continue;
+        };
+        let Ok(turn) = state.maintenance_permits().acquire().await else {
+            break;
+        };
+        run_task(state, &db, task).await;
+        drop(turn);
+    }
+}
+
+/// Visits each database of `names`, reopening an evicted one.
+async fn visit_queued(
+    state: &Arc<AppState>,
+    task: MaintenanceTask,
+    names: BTreeSet<String>,
+    stop: &watch::Receiver<bool>,
+) {
+    let mut runs = JoinSet::new();
+    for name in names {
+        let Ok(turn) = Arc::clone(state.maintenance_permits())
+            .acquire_owned()
+            .await
+        else {
+            break;
+        };
+        if *stop.borrow() {
+            break;
+        }
+        let state = Arc::clone(state);
+        runs.spawn(async move {
+            match state.open_for_maintenance(&name).await {
+                Ok(Some(db)) => run_task(&state, &db, task).await,
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(db = %name, task = task.as_str(), error = %e,
+                        "cannot open a database for background maintenance");
+                    state.dirty_queue().mark_for(task, &name);
+                }
+            }
+            drop(turn);
+        });
+    }
+    while runs.join_next().await.is_some() {}
 }
 
 fn spawn_loop(
@@ -479,7 +580,6 @@ fn spawn_loop(
     mut stop: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let cfg = state.config.maintenance.clone();
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tracing::info!(
@@ -493,39 +593,37 @@ fn spawn_loop(
                 _ = stop.wait_for(|s| *s) => break,
                 _ = tick.tick() => {}
             }
-            for name in state.open_database_names() {
-                if *stop.borrow() {
-                    break;
-                }
-                let Some(db) = state.peek_database(&name) else {
-                    continue;
-                };
-                if !db.is_configured() {
-                    continue;
-                }
-                let Ok(turn) = state.maintenance_permits().acquire().await else {
-                    break;
-                };
-                run_task(&state, &db, task, &cfg).await;
-                drop(turn);
-            }
+            run_pass(&state, task, &stop).await;
         }
         tracing::info!(task = task.as_str(), "background maintenance loop stopped");
     })
 }
 
-/// Spawns one loop per enabled task. Returns no task without the committer
-/// role or when every interval is disabled.
-///
-/// Each loop stops once `stop` turns `true` (the server's cancellation
-/// signal); a run in progress finishes first, so join the handles to wait
-/// for a clean stop.
-#[must_use = "join the handles on shutdown to wait for runs in progress"]
-pub fn spawn(state: &Arc<AppState>, stop: &watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
-    let cfg = &state.config.maintenance;
-    if !state.has_role(crate::config::Role::Committer) || !cfg.any_enabled() {
+/// Logs one warning naming the intervals without which nothing merges
+/// segments or deletes files.
+fn warn_if_nothing_reclaims(cfg: &MaintenanceConfig) {
+    let unset: Vec<&str> = [
+        ("compact_interval_secs", cfg.compact_interval()),
+        ("gc_interval_secs", cfg.gc_interval()),
+    ]
+    .into_iter()
+    .filter_map(|(key, every)| every.is_none().then_some(key))
+    .collect();
+    if !unset.is_empty() {
+        tracing::warn!(
+            unset = unset.join(", "),
+            "[maintenance] leaves these intervals unset: storage grows and erased content stays in its files until compaction and GC run"
+        );
+    }
+}
+
+/// The tasks this process runs in the background, each with its interval:
+/// none without the committer role.
+pub(crate) fn enabled_tasks(config: &ServerConfig) -> Vec<(MaintenanceTask, Duration)> {
+    if !config.roles.contains(&Role::Committer) {
         return Vec::new();
     }
+    let cfg = &config.maintenance;
     [
         (MaintenanceTask::WalFlush, cfg.wal_flush_interval()),
         (MaintenanceTask::Compact, cfg.compact_interval()),
@@ -533,104 +631,26 @@ pub fn spawn(state: &Arc<AppState>, stop: &watch::Receiver<bool>) -> Vec<JoinHan
         (MaintenanceTask::Verify, cfg.verify_interval()),
     ]
     .into_iter()
-    .filter_map(|(task, every)| every.map(|d| spawn_loop(Arc::clone(state), task, d, stop.clone())))
+    .filter_map(|(task, every)| Some((task, every?)))
     .collect()
 }
 
-/// The enabled tasks, in run order, and the shortest enabled interval.
-fn enabled_tasks(cfg: &MaintenanceConfig) -> (Vec<MaintenanceTask>, Option<Duration>) {
-    let mut tasks = Vec::with_capacity(4);
-    let mut shortest: Option<Duration> = None;
-    for (task, every) in [
-        (MaintenanceTask::WalFlush, cfg.wal_flush_interval()),
-        (MaintenanceTask::Compact, cfg.compact_interval()),
-        (MaintenanceTask::Gc, cfg.gc_interval()),
-        (MaintenanceTask::Verify, cfg.verify_interval()),
-    ] {
-        if let Some(d) = every {
-            tasks.push(task);
-            shortest = Some(shortest.map_or(d, |s| s.min(d)));
-        }
+/// Spawns one loop per enabled task. Returns no task without the committer
+/// role or when every interval is disabled; with the role, a missing
+/// compaction or GC interval is logged as a warning.
+///
+/// Each loop stops once `stop` turns `true` (the server's cancellation
+/// signal); a run in progress finishes first, so join the handles to wait
+/// for a clean stop.
+#[must_use = "join the handles on shutdown to wait for runs in progress"]
+pub fn spawn(state: &Arc<AppState>, stop: &watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
+    if state.has_role(Role::Committer) {
+        warn_if_nothing_reclaims(&state.config.maintenance);
     }
-    (tasks, shortest)
-}
-
-/// Visits once every dirty database opened from `db_root` that is still
-/// open, each database's `tasks` taking one of the process's maintenance
-/// permits ([`AppState::maintenance_permits`]), and
-/// waits for every run. Configured databases are left to the periodic
-/// loops. Returns how many databases were visited.
-pub async fn run_dirty_pass(state: &Arc<AppState>, tasks: &[MaintenanceTask]) -> usize {
-    let names = state.dirty_queue().take();
-    if names.is_empty() || tasks.is_empty() {
-        return 0;
-    }
-    let permits = state.maintenance_permits();
-    let cfg = Arc::new(state.config.maintenance.clone());
-    let tasks: Arc<[MaintenanceTask]> = Arc::from(tasks);
-    let mut runs = JoinSet::new();
-    let mut visited = 0usize;
-    for name in names {
-        let Ok(permit) = Arc::clone(permits).acquire_owned().await else {
-            break;
-        };
-        let Some(db) = state.peek_database(&name) else {
-            continue;
-        };
-        if db.is_configured() {
-            continue;
-        }
-        let state = Arc::clone(state);
-        let cfg = Arc::clone(&cfg);
-        let tasks = Arc::clone(&tasks);
-        visited += 1;
-        runs.spawn(async move {
-            for &task in &*tasks {
-                run_task(&state, &db, task, &cfg).await;
-            }
-            drop(permit);
-        });
-    }
-    while runs.join_next().await.is_some() {}
-    visited
-}
-
-/// Spawns the dirty-database worker: with the committer role, a
-/// `db_root` and at least one enabled task, it visits the dirty databases
-/// opened from `db_root` once per shortest enabled interval
-/// ([`run_dirty_pass`]), until `stop` turns `true`.
-#[must_use = "join the handle on shutdown to wait for runs in progress"]
-pub fn spawn_dirty_worker(
-    state: &Arc<AppState>,
-    stop: &watch::Receiver<bool>,
-) -> Option<JoinHandle<()>> {
-    if !state.has_role(crate::config::Role::Committer) || state.config.db_root.is_none() {
-        return None;
-    }
-    let (tasks, Some(every)) = enabled_tasks(&state.config.maintenance) else {
-        return None;
-    };
-    let state = Arc::clone(state);
-    let mut stop = stop.clone();
-    Some(tokio::spawn(async move {
-        let concurrency = state.config.effective_maintenance_concurrency();
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tracing::info!(
-            interval_ms = every.as_millis(),
-            concurrency,
-            "dirty-database maintenance worker started"
-        );
-        loop {
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|s| *s) => break,
-                _ = tick.tick() => {}
-            }
-            run_dirty_pass(&state, &tasks).await;
-        }
-        tracing::info!("dirty-database maintenance worker stopped");
-    }))
+    enabled_tasks(&state.config)
+        .into_iter()
+        .map(|(task, every)| spawn_loop(Arc::clone(state), task, every, stop.clone()))
+        .collect()
 }
 
 #[cfg(test)]

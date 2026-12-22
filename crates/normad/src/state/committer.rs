@@ -137,6 +137,7 @@ impl DbHandle {
         let label = self.metrics_db_label().to_owned();
         let metrics = self.metrics.clone();
         let permits = Arc::clone(&self.maintenance);
+        let queue = Arc::clone(&self.dirty);
         rt.spawn(async move {
             if let Some(g) = group.and_then(|g| Arc::try_unwrap(g).ok()) {
                 g.shutdown().await;
@@ -153,6 +154,7 @@ impl DbHandle {
                 drop(turn);
                 match flushed {
                     Ok(n) => {
+                        queue.mark(&name);
                         tracing::debug!(db = %name, flushes = n,
                             "flushed the write-ahead log of a stopped committer");
                     }
@@ -264,13 +266,7 @@ impl DbHandle {
         started.retain(|w| w.strong_count() > 0);
         started.push(Arc::downgrade(&c));
         drop(started);
-        let hook: Arc<dyn WalFlushHook> = Arc::new(WalFlusher::new(
-            &c,
-            self.metrics.clone(),
-            self.metrics_db_label(),
-            Arc::clone(&self.maintenance),
-        ));
-        c.install_flush_hook(hook);
+        c.install_flush_hook(self.flush_hook(&c));
         *held_across_startup_guard = CommitterSlot::Running(Arc::clone(&c));
         drop(held_across_startup_guard);
         if !replacing {
@@ -279,6 +275,16 @@ impl DbHandle {
             }
         }
         Ok(c)
+    }
+
+    fn flush_hook(&self, committer: &Arc<Committer>) -> Arc<dyn WalFlushHook> {
+        let flusher = WalFlusher::new(
+            committer,
+            self.metrics.clone(),
+            self.metrics_db_label(),
+            Arc::clone(&self.maintenance),
+        );
+        Arc::new(flusher.with_dirty_queue(Arc::clone(&self.dirty), &self.name))
     }
 
     /// This process's group committer for the database (spec 03 §7.3),
@@ -301,12 +307,7 @@ impl DbHandle {
             let g = match slot.as_ref() {
                 Some(g) if Arc::ptr_eq(g.committer(), &c) => Arc::clone(g),
                 _ => {
-                    let hook: Arc<dyn WalFlushHook> = Arc::new(WalFlusher::new(
-                        &c,
-                        self.metrics.clone(),
-                        self.metrics_db_label(),
-                        Arc::clone(&self.maintenance),
-                    ));
+                    let hook = self.flush_hook(&c);
                     let g = Arc::new(GroupCommitter::with_config(
                         c,
                         GroupConfig::default(),

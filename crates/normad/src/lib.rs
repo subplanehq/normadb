@@ -228,11 +228,9 @@ impl NormadApp {
         });
         let (maintenance_stop, maintenance_rx) = tokio::sync::watch::channel(false);
         let maintenance = maintenance::spawn(&self.state, &maintenance_rx);
-        let dirty_worker = maintenance::spawn_dirty_worker(&self.state, &maintenance_rx);
         let reaper = spawn_idle_reaper(Arc::clone(&self.state), maintenance_rx);
         tracing::info!(%addr, roles = ?self.state.roles,
-            maintenance_loops = maintenance.len(),
-            dirty_worker = dirty_worker.is_some(), "normad listening");
+            maintenance_loops = maintenance.len(), "normad listening");
         Ok(RunningServer {
             addr,
             state: Arc::clone(&self.state),
@@ -242,7 +240,6 @@ impl NormadApp {
             renewal,
             maintenance_stop,
             maintenance,
-            dirty_worker,
             reaper: Some(reaper),
         })
     }
@@ -415,7 +412,6 @@ pub struct RunningServer {
     renewal: Option<tokio::task::JoinHandle<()>>,
     maintenance_stop: tokio::sync::watch::Sender<bool>,
     maintenance: Vec<tokio::task::JoinHandle<()>>,
-    dirty_worker: Option<tokio::task::JoinHandle<()>>,
     reaper: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -464,13 +460,6 @@ impl RunningServer {
         self.maintenance.iter().filter(|h| !h.is_finished()).count()
     }
 
-    /// Whether the dirty-database maintenance worker is running (with the
-    /// committer role, a `db_root` and an enabled maintenance task).
-    #[must_use]
-    pub fn dirty_worker_running(&self) -> bool {
-        self.dirty_worker.as_ref().is_some_and(|h| !h.is_finished())
-    }
-
     /// Whether the idle reaper is running.
     #[must_use]
     pub fn idle_reaper_running(&self) -> bool {
@@ -496,9 +485,6 @@ impl RunningServer {
             if h.await.is_ok() {
                 report.maintenance_loops_stopped += 1;
             }
-        }
-        if let Some(h) = self.dirty_worker.take() {
-            let _ = h.await;
         }
         if let Some(h) = self.reaper.take() {
             let _ = h.await;

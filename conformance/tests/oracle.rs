@@ -499,7 +499,7 @@ fn random_batch(r: &mut Mix, m: &Model, db: &mut GoldenDb) -> (GoldenBatch, Mode
                 let names = live(&next.versions, &touched);
                 if let Some(n) = names.get(r.below(names.len().max(1))) {
                     touched.insert(n.clone());
-                    b = b.erase_version(n, "oracle erasure");
+                    b = b.erase("version", n, "oracle erasure");
                     next.versions.get_mut(n).unwrap().dead = true;
                 }
             }

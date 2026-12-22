@@ -82,24 +82,41 @@ permissions = ["read", "write", "review", "admin", "erase", "audit"]
 **3. Write and query** with an SDK, here Python (`pip install ./sdk/python`):
 
 ```python
-from normadb import Client
+from normadb import ChangeSet, NormaClient, chunk_paragraphs
 
-db = Client("http://127.0.0.1:8080", token=TOKEN).database("ny-law")
+db = NormaClient("http://127.0.0.1:8080", token="dev-admin-token").database("ny-law")
 
-with db.batch(producer="statute-extractor", producer_version="1.0") as b:
-    b.nodes.add(uri="/us/ny/lab/s201", kind="statute_section", scope="us/ny")
-    v = b.versions.add(node="/us/ny/lab/s201", variant="en", text=text,
-                       valid_from="2019-01-01", asserted_at="2018-11-20",
-                       tier="machine", source="https://gazette.example/201")
-    b.passages.add(version=v, seq=0, byte_start=0, byte_len=len(text.encode()))
+text = "Termination without notice is void unless the employee agreed to it in writing."
+cs = ChangeSet(producer="statute-extractor", producer_version="1.0")
+cs.node("/us/ny/lab/s201", kind="statute_section", scope="us/ny")
+cs.version(
+    "/us/ny/lab/s201",
+    variant="en",
+    text=text,
+    valid_from="2019-01-01",
+    asserted_at="2018-11-20",
+    tier="machine",
+    source="https://gazette.example/201",
+    passages=chunk_paragraphs(text),
+)
+out = db.mutate(cs)
 
-pack = db.query("termination without notice",
-                as_of="2024-03-01", assertion_cutoff="2024-05-01")
+snap = db.at(
+    tx=out.tx,
+    as_of="2024-03-01",
+    assertion_cutoff="2024-05-01",
+    lifecycle=["proposed", "verified"],
+)
+pack = snap.query("termination without notice")
 for item in pack.items:
-    print(item.node.uri, item.verification_required)
+    print(item.node.uri, item.version.tier, item.version.lifecycle)
 
 assert db.replay(pack.audit_record()).match
 ```
+
+It prints `/us/ny/lab/s201 machine proposed`. Reads return only `verified`
+versions by default, and nobody has reviewed this extraction yet, so the view
+asks for `proposed` ones too.
 
 Each SDK README ([Rust](sdk/rust/README.md), [Python](sdk/python/README.md),
 [TypeScript](sdk/typescript/README.md)) has a complete example. Check and
