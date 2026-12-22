@@ -16,6 +16,7 @@ use serde_json::error::Category;
 use crate::auth::may_use_database;
 use crate::config::Role;
 use crate::error::{ApiError, QUERY_ROLE_RULE};
+use crate::middleware::ServedDb;
 use crate::state::{AppState, DbHandle};
 
 /// Parses a JSON body into `T`. Every request DTO denies unknown fields,
@@ -70,8 +71,17 @@ pub enum Need {
 #[derive(Debug)]
 pub struct AuthHeaders {
     headers: HeaderMap,
+    served: ServedDb,
     /// The verified identity.
     pub identity: Identity,
+}
+
+impl AuthHeaders {
+    /// Names `db` as the database that serves the request from here on: the
+    /// response middleware finishes its errors.
+    pub(crate) fn served_by(&self, db: &Arc<DbHandle>) {
+        self.served.get_or_init(|| Arc::clone(db));
+    }
 }
 
 impl Deref for AuthHeaders {
@@ -100,6 +110,7 @@ impl FromRequestParts<Arc<AppState>> for AuthHeaders {
         }
         Ok(Self {
             headers: std::mem::take(&mut parts.headers),
+            served: parts.extensions.remove().unwrap_or_default(),
             identity,
         })
     }
@@ -114,20 +125,6 @@ pub struct DbCtx {
     pub identity: Identity,
     /// The database.
     pub db: Arc<DbHandle>,
-}
-
-impl DbCtx {
-    /// Wraps an error with the commit last observed for the database, and
-    /// queues the database for background maintenance when the error says a
-    /// stale derived sidecar needs rebuilding.
-    #[must_use]
-    pub fn err(&self, e: impl Into<ApiError>) -> ApiError {
-        let e = e.into();
-        if normadb_sidecar::is_stale_sidecar(&e.error) {
-            self.db.note_stale_sidecar();
-        }
-        e.with_tx(self.db.last_tx())
-    }
 }
 
 /// Checks the role a request needs.
@@ -192,23 +189,6 @@ pub(crate) fn holds_any(held: &BTreeSet<Permission>, perms: &[Permission]) -> bo
     perms.iter().any(|p| held.contains(p))
 }
 
-/// `identity` scoped to database `db`: its `permissions` become `held` (the
-/// permissions it holds on `db`) and its `labels` the labels it holds on
-/// `db`.
-///
-/// # Errors
-///
-/// `invalid_request` when the scoped labels exceed the label limit.
-pub fn scope_identity(
-    mut identity: Identity,
-    db: &str,
-    held: BTreeSet<Permission>,
-) -> Result<Identity, ApiError> {
-    identity.labels = identity.labels_for(db)?;
-    identity.permissions = held;
-    Ok(identity)
-}
-
 /// Resolves `db` for a caller granted it ([`AuthHeaders`], checked before
 /// any store probe, so a caller without a grant never makes `normad` look a
 /// database up), reopening an evicted handle or opening one under
@@ -233,16 +213,20 @@ pub async fn authorize(
         .open_database(db)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("unknown database {db:?}")))?;
+    headers.served_by(&handle);
     let held = identity.permissions_for(db);
     if !holds_any(&held, perms) {
-        return Err(lacks_permission(identity, perms).with_tx(handle.last_tx()));
+        return Err(lacks_permission(identity, perms));
     }
-    check_role(state, need).map_err(|e| e.with_tx(handle.last_tx()))?;
+    check_role(state, need)?;
     if need == Need::Committer {
         state.make_room_for_committer(&handle);
     }
-    let identity =
-        scope_identity(identity.clone(), db, held).map_err(|e| e.with_tx(handle.last_tx()))?;
+    let identity = Identity {
+        labels: identity.labels_for(db)?,
+        permissions: held,
+        ..identity.clone()
+    };
     Ok(DbCtx {
         identity,
         db: handle,

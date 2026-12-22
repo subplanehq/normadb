@@ -155,28 +155,6 @@ fn is_json_mime(headers: &HeaderMap) -> bool {
     }
 }
 
-/// A required strict JSON body.
-fn body_json<T: serde::de::DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> ApiResult<T> {
-    if !is_json_mime(headers) {
-        return Err(ApiError::invalid("expected Content-Type: application/json"));
-    }
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Err(ApiError::invalid("a JSON body is required"));
-    }
-    parse_json(body)
-}
-
-/// An optional strict JSON body (empty: `T::default()`).
-fn body_json_opt<T: serde::de::DeserializeOwned + Default>(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> ApiResult<T> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(T::default());
-    }
-    body_json(headers, body)
-}
-
 /// The `key=value` pairs of a raw query string, borrowed (no decoding).
 fn query_params(raw: Option<&str>) -> impl Iterator<Item = (&str, &str)> {
     raw.unwrap_or_default()
@@ -226,6 +204,10 @@ impl StrictJson {
         &self.body
     }
 
+    fn is_blank(&self) -> bool {
+        self.body.iter().all(u8::is_ascii_whitespace)
+    }
+
     /// The body as `T`; a body is required.
     ///
     /// # Errors
@@ -233,7 +215,13 @@ impl StrictJson {
     /// `invalid_request` on a non-JSON content type, an empty body or a body
     /// that does not parse as `T`.
     pub fn parse<T: serde::de::DeserializeOwned>(&self) -> ApiResult<T> {
-        body_json(&self.headers, &self.body)
+        if !is_json_mime(&self.headers) {
+            return Err(ApiError::invalid("expected Content-Type: application/json"));
+        }
+        if self.is_blank() {
+            return Err(ApiError::invalid("a JSON body is required"));
+        }
+        parse_json(&self.body)
     }
 
     /// The body as `T`, or `T::default()` when empty.
@@ -242,7 +230,10 @@ impl StrictJson {
     ///
     /// As [`StrictJson::parse`], except that an empty body is accepted.
     pub fn parse_opt<T: serde::de::DeserializeOwned + Default>(&self) -> ApiResult<T> {
-        body_json_opt(&self.headers, &self.body)
+        if self.is_blank() {
+            return Ok(T::default());
+        }
+        self.parse()
     }
 }
 

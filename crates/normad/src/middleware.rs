@@ -2,7 +2,7 @@
 //! on every response, a request timeout, panic isolation, a JSON error
 //! envelope on every error response, metrics and an access log.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request, State};
@@ -11,8 +11,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use normadb_types::ErrorCode;
 
-use crate::error::{ApiError, ErrorCodeExt, StorageNotFound};
-use crate::state::AppState;
+use crate::error::{ApiError, ErrorCodeExt, StaleSidecar, StorageNotFound};
+use crate::state::{AppState, DbHandle};
 
 /// The header naming the commit a response was served against.
 pub const TX_HEADER: &str = "x-normadb-tx";
@@ -26,6 +26,24 @@ const UNMATCHED_ROUTE: &str = "unmatched";
 /// The route whose `DELETE` deletes a database after its fixed fence wait.
 const DATABASE_ROUTE: &str = "/v1/databases/{db}";
 
+/// A request extension the handler fills with the database that serves the
+/// request ([`crate::extract::AuthHeaders::served_by`]).
+pub(crate) type ServedDb = Arc<OnceLock<Arc<DbHandle>>>;
+
+/// Finishes the error response of a request that `db` served: names the
+/// last commit observed for it, and queues it for background maintenance
+/// when the error says a stale derived sidecar needs rebuilding.
+fn finish_error(resp: &mut Response, db: &DbHandle) {
+    if resp.extensions().get::<ErrorCodeExt>().is_none() {
+        return;
+    }
+    if resp.extensions().get::<StaleSidecar>().is_some() {
+        db.note_stale_sidecar();
+    }
+    resp.headers_mut()
+        .insert(TX_HEADER, HeaderValue::from(db.last_tx()));
+}
+
 /// Aborts the spawned handler task when the request future is dropped
 /// (client gone, timeout), so abandoned work does not keep running.
 struct AbortOnDrop(tokio::task::JoinHandle<Response>);
@@ -38,8 +56,16 @@ impl Drop for AbortOnDrop {
 
 /// Runs the handler on its own task so a panic becomes a `500` envelope
 /// instead of a dropped connection, bounded by `timeout` (if any).
-async fn run_guarded(req: Request, next: Next, timeout: Option<Duration>) -> Response {
-    let mut task = AbortOnDrop(tokio::spawn(next.run(req)));
+async fn run_guarded(mut req: Request, next: Next, timeout: Option<Duration>) -> Response {
+    let served = ServedDb::default();
+    req.extensions_mut().insert(Arc::clone(&served));
+    let mut task = AbortOnDrop(tokio::spawn(async move {
+        let mut resp = next.run(req).await;
+        if let Some(db) = served.get() {
+            finish_error(&mut resp, db);
+        }
+        resp
+    }));
     let joined = match timeout {
         None => (&mut task.0).await,
         Some(limit) => match tokio::time::timeout(limit, &mut task.0).await {
