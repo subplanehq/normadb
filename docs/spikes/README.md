@@ -2,7 +2,7 @@
 
 These seven experiments settle the decisions that are expensive to reverse. All of them finish before the design lock, because NormaDB is then built in full and released once. See the [vision](../vision/README.md) for the scope.
 
-> **Status (2026-12-23):** spikes 1 to 5 and the simulated half of 7 have run. Spike 6 has not started. Results are combined in the [architecture](../architecture.md). Pass marks are frozen as written below.
+> **Status (2026-12-23):** spikes 1 to 5 and the simulated half of 7 have run. Spike 6 has not started. Results are combined in the [architecture](../architecture.md), which is decided. The tests still missing are its [gates](../architecture.md#15-decisions-and-gates), and they come before the file format is frozen. Pass marks are frozen as written below.
 >
 > **Scope change:** local runs are limited to short algorithm tests, with no local AI models. Heavy tests are [deferred to a bigger machine](#deferred-to-a-bigger-machine), and web research guides those decisions until then.
 
@@ -209,7 +209,7 @@ Decided on 2026-12-23. Published results guide these decisions for now, but don'
 | 3 | 1M vectors, then the winner at 10M | Cluster and code sizes, memory per million, latency target |
 | 4 | Expansion over a real network, and conflicts resolved by people or agents | Shard placement, diff format |
 | 5 | Reads from disk, concurrent queries, timing probes, real permission data | Access list limit, whether timing leaks matter |
-| 7 | A real bucket: latency, rapid overwrites of one object, lost replies, TLS proxy | Default write mode, commit protocol |
+| 7 | Real storage, first RustFS and SeaweedFS on bare metal: latency, rapid overwrites of one object, lost replies, TLS proxy | Default write mode, commit protocol |
 
 Add tests here when later spikes defer them.
 
@@ -232,12 +232,12 @@ Each spike adds `docs/spikes/NN-name.md`, one page long:
 ## Design lock checklist
 
 - [ ] All seven decision records are written
-- [ ] Every failed pass mark has an agreed response
+- [x] Every failed pass mark has an agreed response: [decisions 13 and 14](../architecture.md#decided-on-2026-12-23)
 - [ ] Every deferred test has run, or its risk is accepted in writing
-- [ ] Learned fusion weights: in or out
-- [ ] Multi-vector index: in or out
-- [ ] Replicated log: in or out
-- [ ] Default write mode chosen
-- [ ] Record ID scheme and manifest fixed
-- [ ] Typical and maximum namespace sizes confirmed
-- [ ] The vision matches the decisions
+- [x] Learned fusion weights: in, as optional client input
+- [x] Multi-vector index: out, unless spike 6 shows the gain
+- [x] Replicated log: out, unless a real bucket misses 500 ms
+- [x] Default write mode chosen: `durable`
+- [ ] Record ID scheme and manifest fixed (scheme decided, format waits for the gates)
+- [x] Namespace sizes: about 10M records per shard, at most 16 shards
+- [x] The vision matches the decisions
