@@ -1,0 +1,266 @@
+/// Requests that change something (docs/api.md, sections 6 to 13). The writer applies each one at most once.
+namespace norma.api
+
+/// Rounds of an import with `on_error=skip`. Each one drops at least one line, and most drop up to 100.
+priv const SKIP_ROUNDS: u64 = 120
+
+priv fn no_acl(w: norma.core.Write) -> bool {
+    for o in w.operations {
+        let r: Option<norma.core.Record> = match o { .Put(x) | .Create(x) => .Some(x.clone()), _ => .None }
+        if r is .Some(x) { if x.acl is .None { return true } }
+    }
+    false
+}
+
+/// Codes of warnings about a write that was applied. Without an answer from the storage there is no warning, because the
+/// write itself has succeeded.
+priv fn warnings_for(ns: str, w: norma.core.Write) -> Vec<str> needs { norma.query.Snapshots } {
+    if !no_acl(w) { return [] }
+    let acls = try { on_root(ns, norma.query.ReadAt {}) { r => .Ok(r.settings.uses_acls) }? } catch { norma.core.Fault { .. } => false }
+    if acls { ["no_acl"] } else { [] }
+}
+
+priv fn put_written(mut w: std.json.Writer, request: norma.core.RequestId, seq: Option<norma.core.Seq>, ids: [norma.core.PublicId], replayed: bool, fast: bool, lag_ns: i64, warnings: [str]) {
+    w.field_str("request_id", request.text)
+    w.field_str("status", if seq is .None && fast { "confirmed" } else { "committed" })
+    match seq { .Some(n) => w.field_u64("seq", n.n), .None => w.field_null("seq") }
+    w.key("ids")
+    put_ids(mut w, ids)
+    w.field_bool("replayed", replayed)
+    if fast { w.field_u64("upload_lag_ms", (std.num.max(lag_ns, 0) / 1_000_000).to_u64()) }
+    put_warnings(mut w, warnings)
+}
+
+fn write(ns: str, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots } fails { norma.core.Fault } {
+    let x = read_write(d)?
+    let r = norma.core.Writer.write(ns, x)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_written(mut w, x.request, r.seq, r.ids, r.replayed, x.mode == .Fast, r.upload_lag_ns, warnings_for(ns, x))
+    w.end_object()
+    json(200, move w)
+}
+
+priv fn drop_operations(mut x: Import, f: norma.core.Fault) -> u64 {
+    let bad: Set<u32> = Set.new()
+    for v in f.violations {
+        if v.operation is .Some(n) {
+            if n.to_u64() >= x.write.operations.len() || !bad.insert(n) { continue }
+            let code: norma.core.Code = if v.rule == "already_exists" { .AlreadyExists } else { f.code }
+            if x.rejected.len() < 1000 { x.rejected.push(Rejected { line: x.lines_of[n.to_u64()], code, message: "${v.id.text()}: ${v.message}" }) }
+        }
+    }
+    if bad.len() == 0 { return 0 }
+    let operations: Vec<norma.core.Operation> = [x.write.operations[i].clone() for i in 0..x.write.operations.len() if !bad.contains(i.to_u32())]
+    let lines: Vec<u64> = [x.lines_of[i] for i in 0..x.lines_of.len() if !bad.contains(i.to_u32())]
+    x.write.operations = operations
+    x.lines_of = lines
+    bad.len()
+}
+
+/// Leaves out what the rules refuse. The writer doesn't remember a refused request, so the rest goes out under the same ID
+/// and digest, and a retry of the whole import still finds it.
+priv fn write_skipping(ns: str, mut x: Import) -> Option<norma.core.WriteReply> needs { norma.core.Writer } fails { norma.core.Fault } {
+    for _ in 0..SKIP_ROUNDS {
+        if x.write.operations.is_empty() { return .None }
+        let got: Result<norma.core.WriteReply, norma.core.Fault> = try norma.core.Writer.write(ns, x.write)
+        match move got {
+            .Ok(r) => return .Some(r),
+            .Err(f) => { if (f.code != .RuleViolation && f.code != .AlreadyExists) || drop_operations(mut x, f) == 0 { fail f } },
+        }
+    }
+    fail wrong(.LimitExceeded, "", "Too many lines break a rule. Import fewer lines at once.")
+}
+
+fn import_lines(ns: str, query: [u8], d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots } fails { norma.core.Fault } {
+    let known: Vec<str> = ["request_id", "branch", "mode", "base", "on_error"]
+    let p = Params.read(query, known)?
+    let request = request_id(p.must("request_id")?, "request_id")?
+    let how = p.get("on_error") ?? "reject"
+    if how != "reject" && how != "skip" { fail wrong(.BadRequest, "on_error", "Expected \"reject\" or \"skip\".") }
+    let base: Option<norma.core.Seq> = match p.count("base")? { .Some(n) => .Some(norma.core.Seq { n }), .None => .None }
+    let x = read_import(d, request, p.name("branch", "main")?, write_mode(p.get("mode") ?? "durable", "mode")?, base, how == "skip")?
+    let r: Option<norma.core.WriteReply> = if how == "skip" { write_skipping(ns, mut x)? } else { .Some(norma.core.Writer.write(ns, x.write)?) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let warnings = warnings_for(ns, x.write)
+    match r {
+        .Some(a) => put_written(mut w, request, a.seq, a.ids, a.replayed, x.write.mode == .Fast, a.upload_lag_ns, warnings),
+        .None => put_written(mut w, request, .None, [], false, false, 0, warnings),
+    }
+    w.field_u64("lines", x.lines)
+    if how == "skip" {
+        x.rejected.sort_by { a, b => a.line.cmp(b.line) }
+        w.key("rejected")
+        w.begin_array()
+        for bad in x.rejected {
+            let (_, code, _) = bad.code.wire()
+            w.begin_object()
+            w.field_u64("line", bad.line)
+            w.field_str("code", code)
+            w.field_str("message", bad.message)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    json(200, move w)
+}
+
+fn request_state(ns: str, id: str) -> http.Response needs { norma.core.Writer } fails { norma.core.Fault } {
+    let seq = norma.core.Writer.request_seq(ns, request_id(id, "request_id")?)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match seq { .Some(n) => { w.field_str("status", "committed"); w.field_u64("seq", n.n) }, .None => w.field_str("status", "unknown") }
+    w.end_object()
+    json(200, move w)
+}
+
+priv fn command(ns: str, c: Caller, request: norma.core.RequestId, move what: norma.core.Command) -> norma.core.CommandReply needs { norma.core.Writer } fails { norma.core.Fault } {
+    norma.core.Writer.command(ns, norma.core.CommandRequest { request: request.clone(), user: c.user ?? "", command: move what })?
+}
+
+fn create_branch(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "name", "from"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let name = m.must(d, "name")?.name(d)?
+    let from = norma.query.ReadAt {}
+    if m.take(d, "from") is .Some(p) {
+        from = read_at(p.members(d, ["branch", "snapshot"])?, d)?
+        from.check()?
+    }
+    let from_ref: str = from.snapshot ?? from.branch.clone()
+    let r = command(ns, c, request, .CreateBranch { name: name.clone(), from_ref, from_snapshot: from.snapshot is .Some(_) })?
+    text_json(201, on_root(ns, after(r.seq)) { root => try branch_json(root, name) }?)
+}
+
+fn drop_named(ns: str, c: Caller, query: [u8], move what: norma.core.Command) -> http.Response needs { norma.core.Writer } fails { norma.core.Fault } {
+    let known: Vec<str> = ["request_id"]
+    let request = request_id(Params.read(query, known)?.must("request_id")?, "request_id")?
+    let _ = command(ns, c, request, move what)?
+    http.Response.no_content()
+}
+
+fn create_snapshot(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots, norma.core.Timer } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "name", "branch", "expires_in_s"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let name = m.must(d, "name")?.name(d)?
+    let branch: str = match m.take(d, "branch") { .Some(p) => p.name(d)?, .None => "main" }
+    let expires: Option<i64> = .None
+    if m.take(d, "expires_in_s") is .Some(p) {
+        let s = p.count(d)?
+        if s < 1 || s > 3_153_600_000 { fail wrong(.LimitExceeded, p.path, "1 second to 100 years") }
+        expires = .Some(norma.core.Timer.wall_ns() + s.to_i64() * 1_000_000_000)
+    }
+    let r = command(ns, c, request, .Retain { name: name.clone(), branch, expires })?
+    text_json(201, on_root(ns, after(r.seq)) { root => try retained_json(root, name) }?)
+}
+
+priv fn read_spaces(p: Place, d: [u8]) -> Vec<norma.core.VectorSpace> fails { norma.core.Fault } {
+    let out: Vec<norma.core.VectorSpace> = []
+    for x in p.items(d, 32)? {
+        let m = x.members(d, ["name", "kind", "dimensions", "distance"])?
+        let name = m.must(d, "name")?.name(d)?
+        for o in out { if o.name == name { fail wrong(.BadRequest, x.path, "This vector space appears twice.") } }
+        let how = m.must(d, "kind")?
+        let kind: norma.core.SpaceKind = match how.text(d)? { "dense" => .Dense, "sparse" => .Sparse, "multi" => .Multi, _ => fail wrong(.BadRequest, how.path, "expected \"dense\", \"sparse\" or \"multi\"") }
+        if kind == .Sparse { m.only(["name", "kind"])?; out.push(norma.core.VectorSpace { name, kind, dimensions: 0, distance: .Dot }); continue }
+        let size = m.must(d, "dimensions")?
+        let dimensions = size.small(d)?
+        if dimensions < 1 || dimensions.to_u64() > norma.query.DIMENSIONS_MAX { fail wrong(.LimitExceeded, size.path, "1 to 4,096") }
+        let distance = norma.core.Distance.Cosine
+        if m.take(d, "distance") is .Some(q) {
+            distance = match q.text(d)? { "cosine" => .Cosine, "dot" => .Dot, "l2" => .L2, _ => fail wrong(.BadRequest, q.path, "expected \"cosine\", \"dot\" or \"l2\"") }
+        }
+        out.push(norma.core.VectorSpace { name, kind, dimensions, distance })
+    }
+    out
+}
+
+fn create_namespace(ns: str, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "permissions", "strict_bm25", "vector_spaces", "ontology"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let settings = norma.core.Settings.new(m.must(d, "permissions")?.flag(d)?)
+    settings.strict_bm25 = flag(m, d, "strict_bm25", settings.uses_acls)?
+    if m.take(d, "vector_spaces") is .Some(p) { settings.spaces = read_spaces(p, d)? }
+    let source: str = match m.take(d, "ontology") { .Some(p) => p.text(d)?, .None => "" }
+    let r = norma.core.Writer.create(ns, request, settings, source)?
+    text_json(if r.replayed { 200 } else { 201 }, on_root(ns, after(r.seq)) { root => .Ok(namespace_json(root, ns)) }?)
+}
+
+fn change_namespace(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "strict_bm25", "vector_spaces"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let settings = on_root(ns, norma.query.ReadAt { latest: true }) { r => .Ok(r.settings.clone()) }?
+    settings.strict_bm25 = flag(m, d, "strict_bm25", settings.strict_bm25)?
+    if m.take(d, "vector_spaces") is .Some(p) {
+        for new in read_spaces(p, d)? {
+            let old: Option<norma.core.VectorSpace> = .None
+            for s in settings.spaces { if s.name == new.name { old = .Some(s.clone()) } }
+            match old {
+                .Some(s) => { if s != new { fail wrong(.BadRequest, p.path, "The vector space \"${new.name}\" exists and can't be changed.") } },
+                .None => settings.spaces.push(new.clone()),
+            }
+        }
+    }
+    let r = command(ns, c, request, .SetSettings(settings))?
+    text_json(200, on_root(ns, after(r.seq)) { root => .Ok(namespace_json(root, ns)) }?)
+}
+
+fn set_ontology(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots, norma.core.Timer } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "branch", "base_version", "source"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let branch: str = match m.take(d, "branch") { .Some(p) => p.name(d)?, .None => "main" }
+    let r = command(ns, c, request, .SetOntology { branch: branch.clone(), base_version: m.must(d, "base_version")?.count(d)?, source: m.must(d, "source")?.text(d)? })?
+    let version = on_snapshot(ns, norma.query.ReadAt { branch, min_seq: .Some(r.seq) }, READ_MS) { s, _ => .Ok(s.state.manifest.ontology_version()) }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_done(mut w, request, r)
+    w.field_u64("version", version)
+    w.end_object()
+    json(200, move w)
+}
+
+priv fn put_done(mut w: std.json.Writer, request: norma.core.RequestId, r: norma.core.CommandReply) {
+    w.field_str("request_id", request.text)
+    w.field_u64("seq", r.seq.n)
+    w.field_bool("replayed", r.replayed)
+}
+
+fn register_caller(c: Caller, may: bool, d: [u8]) -> http.Response needs { Callers } fails { norma.core.Fault } {
+    if !may { fail wrong(.CallerNotAllowed, "", "The key \"${c.key}\" may not name a caller.") }
+    let m = place(d)?.members(d, ["user", "groups", "rights"])?
+    let rights: Option<Rights> = .None
+    if m.take(d, "rights") is .Some(p) {
+        let all = Rights.none()
+        for name in p.texts(d, 10)? { match right_named(name) { .Some(r) => all = all.with(r), .None => fail wrong(.BadRequest, p.path, "Unknown right \"$name\".") } }
+        rights = .Some(all)
+    }
+    // One more than allowed, so that a long list gets the error about groups.
+    let groups = clean_groups(m.must(d, "groups")?.texts(d, norma.core.GROUPS_MAX + 1)?)?
+    let user: Option<str> = match m.take(d, "user") { .Some(p) => .Some(p.text(d)?), .None => .None }
+    let id = Callers.register(Registered { user, groups, rights })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("caller", id)
+    w.field_u64("expires_in_s", CALLER_S)
+    w.end_object()
+    json(200, move w)
+}
+
+fn me(c: Caller) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match c.user { .Some(u) => w.field_str("user", u), .None => w.field_null("user") }
+    match c.groups { .Some(g) => w.field_u64("groups_count", g.len()), .None => w.field_null("groups_count") }
+    w.key("rights")
+    w.begin_array()
+    for r in c.rights.names() { w.str(r) }
+    w.end_array()
+    w.key("namespaces")
+    w.begin_array()
+    for n in c.namespaces { w.str(n) }
+    w.end_array()
+    w.end_object()
+    json(200, move w)
+}

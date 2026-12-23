@@ -18,6 +18,8 @@ pub fn Pin.finish(p: Pin) needs { norma.core.Timer } fails { norma.core.Fault } 
 pub shareable service Snapshots {
     /// The snapshot that a request asks for. `deadline_ns` counts from now.
     fn open(ns: str, at: ReadAt, deadline_ns: i64) -> Open from {} fails { norma.core.Fault };
+    /// The newest root, for lists of branches and the like. It is at least as new as `at` asks.
+    fn root(ns: str, at: ReadAt) -> Shared<RootState> from {} fails { norma.core.Fault };
     /// Reads the roots again that are in use and more than a second old. Call it a few times a second.
     fn tick();
 }
@@ -203,6 +205,11 @@ pub layer Snapshots.Live(rules: LeaseRules): Snapshots needs { norma.core.Object
         let got: Result<Shared<Snapshot>, norma.core.Fault> = try open_with(state, x, ns, at)
         drop_held(move x)
         match move got { .Ok(snapshot) => Open { snapshot: move snapshot, pin }, .Err(e) => fail e }
+    }
+    fn root(ns: str, at: ReadAt) -> Shared<RootState> fails { norma.core.Fault } {
+        let Held { view, root, .. } = move root_for(state, ns, at, rules)?
+        if at.min_seq is .Some(least) { if view.seq < least { Shared.release(move root); fail norma.core.Fault.of(.Behind, "this commit hasn't arrived here yet") } }
+        root
     }
     fn tick() {
         let now = norma.core.Timer.now_ns()

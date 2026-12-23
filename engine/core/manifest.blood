@@ -114,6 +114,11 @@ pub struct Manifest {
     pub records: u64
 }
 
+/// The ontology version of docs/api.md, section 12: another number for another schema, and 0 without one. It isn't a count.
+pub fn Manifest.ontology_version(m: Manifest) -> u64 {
+    match m.ontology { .Some(o) => std.num.max(o.digest.lo & 0x1f_ffff_ffff_ffff, 1), .None => 0 }
+}
+
 pub fn Manifest.empty(settings: Settings) -> Manifest {
     Manifest {
         seq: Seq { n: 0 }, parents: [], content: ContentVersion { n: 0 }, time: 0,

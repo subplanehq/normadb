@@ -1,0 +1,75 @@
+/// Reads query strings as strictly as bodies: an unknown or repeated name is refused.
+namespace norma.api
+
+pub struct Params { priv all: Vec<(str, str)> }
+
+pub fn Params.read(raw: [u8], known: [str]) -> Params fails { norma.core.Fault } {
+    let text = try { std.text.from_utf8_slice(raw)? } catch { _ => fail wrong(.BadRequest, "", "The query string is not UTF-8.") }
+    let out = Params { all: [] }
+    if text.is_empty() { return out }
+    for pair in text.split("&") {
+        let eq = (try pair.find("=")).ok() ?? pair.len()
+        let name = pair[..eq].clone()
+        if !lists(known, name) { fail wrong(.UnknownField, name, "Unknown query parameter.") }
+        if out.get(name) is .Some(_) { fail wrong(.BadRequest, name, "This query parameter appears twice.") }
+        let value = ""
+        if eq < pair.len() {
+            // Forms and browsers write a space as `+`.
+            let raw_value = std.text.replace(pair[eq + 1..].clone(), "+", "%20")
+            try { std.url.decode_component(raw_value, mut value)? } catch { _ => fail wrong(.BadRequest, name, "Bad percent-encoding.") }
+        }
+        out.all.push((name, value))
+    }
+    out
+}
+
+pub fn Params.get(p: Params, name: str) -> Option<str> {
+    for (n, v) in p.all { if n == name { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn Params.must(p: Params, name: str) -> str fails { norma.core.Fault } { p.get(name) ?? missing(name)? }
+priv fn missing(name: str) -> str fails { norma.core.Fault } { fail wrong(.BadRequest, name, "This query parameter is required.") }
+
+pub fn Params.count(p: Params, name: str) -> Option<u64> fails { norma.core.Fault } {
+    let .Some(v) = p.get(name) else { return .None }
+    let n = try { std.num.parse_u64(v)? } catch { _ => fail wrong(.BadRequest, name, "Expected a whole number.") }
+    .Some(n)
+}
+
+pub fn Params.name(p: Params, name: str, normal: str) -> str fails { norma.core.Fault } {
+    let v = p.get(name) ?? normal.clone()
+    if !norma.core.is_name(v) { fail wrong(.BadRequest, name, "Not a valid name.") }
+    v
+}
+
+pub const AT_PARAMS: [str; 5] = ["branch", "snapshot", "at_seq", "min_seq", "latest"]
+
+pub fn Params.read_at(p: Params) -> norma.query.ReadAt fails { norma.core.Fault } {
+    let latest = match p.get("latest") {
+        .None => false,
+        .Some(v) => if v == "true" { true } else if v == "false" { false } else { fail wrong(.BadRequest, "latest", "Expected true or false.") },
+    }
+    let at = norma.query.ReadAt {
+        branch: p.name("branch", "main")?, snapshot: p.get("snapshot"), latest,
+        at_seq: match p.count("at_seq")? { .Some(n) => .Some(norma.core.Seq { n }), .None => .None },
+        min_seq: match p.count("min_seq")? { .Some(n) => .Some(norma.core.Seq { n }), .None => .None },
+    }
+    at.check()?
+    at
+}
+
+/// A place in a list: the commit it belongs to and a few numbers. It says nothing about hidden records, and every page
+/// checks permissions again, so a made-up cursor shows nothing more.
+pub fn cursor_text(seq: norma.core.Seq, numbers: [u64]) -> str {
+    let s = "1.${seq.n}"
+    for n in numbers { s.push(".$n") }
+    s
+}
+
+pub fn read_cursor(s: str, count: u64) -> (norma.core.Seq, Vec<u64>) fails { norma.core.Fault } {
+    let out: Vec<u64> = []
+    for part in s.split(".") { out.push(try { std.num.parse_u64(part)? } catch { _ => fail wrong(.BadCursor, "cursor", "This cursor can't be read.") }) }
+    if out.len() != count + 2 || out[0] != 1 { fail wrong(.BadCursor, "cursor", "This cursor can't be read.") }
+    (norma.core.Seq { n: out[1] }, out[2..].to_vec())
+}

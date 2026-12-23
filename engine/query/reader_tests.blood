@@ -65,6 +65,7 @@ test "a snapshot is reused for a second, and min_seq and latest look for a newer
                     assert seq_of(ReadAt { min_seq: .Some(norma.core.Seq { n: 2 }) }) == "2"
                     assert seq_of(ReadAt { min_seq: .Some(norma.core.Seq { n: 3 }) }) == "Code.Behind"
                     put_root(root_at(3, true))?
+                    norma.core.TimerControl.advance(1)
                     assert seq_of(ReadAt { latest: true }) == "3"
                     assert seq_of(ReadAt { at_seq: .Some(norma.core.Seq { n: 2 }) }) == "Code.SnapshotExpired"
                     assert seq_of(ReadAt { branch: "other" }) == "Code.BranchNotFound"
