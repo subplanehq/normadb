@@ -221,3 +221,8 @@ pub fn Place.floats(p: Place, d: [u8], max: u64) -> Vec<f32> fails { norma.core.
     } catch { std.json.Bad { .. } => fail expected(p, "a list of numbers, or base64"), _ => ? }
     out
 }
+
+/// Whether an object has this field, before it is opened.
+pub fn Place.has(p: Place, d: [u8], name: str) -> bool fails { norma.core.Fault } {
+    try { p.cursor(d).get_field(name)? is .Some(_) } catch { std.json.Bad { .. } => fail expected(p, "an object") }
+}
