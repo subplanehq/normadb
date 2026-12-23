@@ -124,6 +124,25 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
             }
             set_branch(mut r, b)
         },
+        .SwapSnapshot { was, now } => {
+            let found = false
+            let branches = r.branches.here()
+            for b in mut branches {
+                if b.manifest == .Some(was) { b.manifest = .Some(now); found = true }
+                if b.merge_base == .Some(was) { b.merge_base = .Some(now); found = true }
+            }
+            let retained = r.retained.here()
+            for x in mut retained { if x.manifest == was { x.manifest = now; found = true } }
+            expect(found, "nothing refers to the manifest any more")?
+            r.branches = .Here(branches)
+            r.retained = .Here(retained)
+        },
+        .NewContent(branch) => {
+            let b = find_branch(r, branch)?
+            b.head = seq
+            b.content = ContentVersion { n: seq.n }
+            set_branch(mut r, b)
+        },
         .AddRows { branch, was, rows, data } => {
             let b = find_branch(r, branch)?
             expect(b.content == was, "the branch's content changed")?
@@ -212,11 +231,12 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
             r.restricted = .Here(restricted)
             let p = purge.clone()
             p.seq = seq
+            p.cut = r.counters.next_record
             r.purges.push(p)
         },
         .SetPurge(new) => {
             let found = false
-            for p in r.purges { if p.no == new.no { expect(p.seq == new.seq, "the purge is another one")?; found = true } }
+            for p in r.purges { if p.no == new.no { expect(p.seq == new.seq && p.cut == new.cut, "the purge is another one")?; found = true } }
             expect(found, "the purge is gone")?
             r.purges = [if p.no == new.no { new.clone() } else { p.clone() } for p in r.purges]
         },
@@ -252,6 +272,7 @@ pub fn Edit.refers(e: Edit) -> Vec<ObjectRef> {
         .AddBranch(b) => [x for x in [b.manifest, b.merge_base] if x is .Some(x)],
         .MarkMerge { base, .. } => [x for x in [base] if x is .Some(x)],
         .SetManifest { now, .. } => [now],
+        .SwapSnapshot { now, .. } => [now],
         .AddRows { data: .Stored(o), .. } => [o],
         .SwapBatch { now: .Some(o), .. } => [o],
         .AddRetained(s) => [s.manifest],
