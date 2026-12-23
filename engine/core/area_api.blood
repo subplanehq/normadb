@@ -25,6 +25,9 @@ pub struct ShardView {
     /// Newest row of each record in the tail. Indexes search these exactly, and check them with
     /// `scope.fresh`. `scope.folded` hides the older rows that they replace.
     pub tail: Vec<Row>
+    /// The blocks that live on this shard. A record of another block is here only as a relation with an entry on
+    /// this shard.
+    pub blocks: Vec<u32>
     /// `TailAcls.of(tail, ...)`.
     pub tail_acls: TailAcls
 }

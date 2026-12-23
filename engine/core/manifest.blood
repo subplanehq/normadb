@@ -26,9 +26,8 @@ pub enum PartKind {
     Sparse,
     Tokens,
     Filters,
-    /// Record number to access list, and the reverse.
+    /// Record number to access list. A shard's parts also cover the relations with an entry on that shard.
     AclColumn,
-    AclMembers,
 }
 
 @derive(Eq, Show, bind.Pack)
@@ -98,6 +97,8 @@ pub struct Manifest {
     pub blocks: Paged<BlockPlace>
     pub clusters: Paged<Cluster>
     pub changes: Paged<ChangeList>
+    /// `LastAcls.rows` of the branch, without what is still in the tail.
+    pub last_acls: Paged<LastAcl>
     pub text: Vec<TextTotals>
     pub records: u64
 }
@@ -106,7 +107,7 @@ pub fn Manifest.empty(settings: Settings) -> Manifest {
     Manifest {
         seq: Seq { n: 0 }, parents: [], content: ContentVersion { n: 0 }, time: 0,
         settings: settings.clone(), ontology: .None, parts: .Here([]), blocks: .Here([]),
-        clusters: .Here([]), changes: .Here([]), text: [], records: 0,
+        clusters: .Here([]), changes: .Here([]), last_acls: .Here([]), text: [], records: 0,
     }
 }
 
