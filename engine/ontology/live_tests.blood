@@ -1,0 +1,51 @@
+namespace norma.ontology
+
+/// One stored object, which can be read once.
+priv layer norma.core.Blocks.One(move bytes: Vec<u8>): norma.core.Blocks {
+    let reads: Atomic<u64> = Atomic.new(0)
+
+    fn section(_ns: str, _object: norma.core.ObjectRef, _s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } { fail .TooLate }
+    fn whole(_ns: str, _object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        if reads.fetch_add(1, .Relaxed) > 0 { fail .TooLate }
+        Shared.new<Vec<u8>>(bytes.clone())
+    }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+priv fn some_ref(bytes: [u8]) -> norma.core.ObjectRef {
+    norma.core.ObjectRef.of(norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 9 }, n: 0 }, bytes)
+}
+
+test "the service reads an ontology once" {
+    let bytes = company()?.encode()
+    let at = some_ref(bytes)
+    provide { norma.core.Blocks.One(bytes), norma.core.Ontologies.Live } {
+        let .Some(org) = norma.core.Ontologies.type_no("ns", at, "Organization")? else { assert false; return }
+        assert norma.core.Ontologies.subtypes("ns", at, org)?.len() == 3
+        assert norma.core.Ontologies.relations("ns", at)?.len() == 4
+        assert norma.core.Ontologies.steps("ns", at, "knows")?.len() == 2
+        assert norma.core.Ontologies.text_fields("ns", at)? == [norma.core.TextField { name: "name", weight: 2.0, language: "en" }]
+        assert norma.core.Ontologies.source("ns", at)? == COMPANY
+        assert norma.core.Ontologies.describe("ns", at)?.contains("\"name\":\"works_at\",\"from\":[\"Person\"],\"to\":[\"Organization\"],\"inverse\":\"employs\"")
+    }
+}
+
+/// The first problem of a schema file.
+priv fn first_problem(source: str) -> Issue {
+    let next = fresh_counters()
+    try {
+        let _ = compile_source(source, Names {}, mut next)?
+        Issue { path: "", message: "" }
+    } catch { Invalid { issues } => issues[0].clone() }
+}
+
+test "a problem names its line" {
+    let a = first_problem("format = 1\n[entity.A]\nproperties.b = 'int'\n  properties.a = { type = 'int', values = ['x'] }")
+    assert a.line == 4
+    assert a.column > 3
+    // `to` is missing, so the place is the relation.
+    assert first_problem("format = 1\n[entity.A]\n[relation.r]\nfrom = 'A'").line == 3
+    assert first_problem("format = 1\nx = ").line == 2
+    let wide = first_problem("format = 1\nentity = { A = { description = '\u{e9}\u{e9}', color = 1 } }")
+    assert (wide.line, wide.column) == (2, 38)
+}

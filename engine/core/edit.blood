@@ -133,8 +133,11 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
             }
             let retained = r.retained.here()
             for x in mut retained { if x.manifest == was { x.manifest = now; found = true } }
+            let dropped = r.dropped.here()
+            for b in mut dropped { if b.manifest == .Some(was) { b.manifest = .Some(now); found = true } }
             expect(found, "nothing refers to the manifest any more")?
             r.branches = .Here(branches)
+            r.dropped = .Here(dropped)
             r.retained = .Here(retained)
         },
         .NewContent(branch) => {

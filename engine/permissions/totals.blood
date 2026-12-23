@@ -1,0 +1,60 @@
+/// Word statistics over exactly the passages that a caller may see, for `strict` BM25, without reading every passage.
+namespace norma.permissions
+
+/// Totals of one text field per access list, over the folded passages of a snapshot. Its owner adds every row of the
+/// parts that the snapshot's masks don't hide.
+@derive(Default)
+pub struct ListTotals { priv by_acl: Vec<norma.core.TextTotals> }
+
+pub fn ListTotals.new() -> ListTotals { ListTotals { by_acl: [] } }
+
+pub fn ListTotals.add(mut t: ListTotals, a: norma.core.AclNo, length: u64) requires a.n.to_u64() < ACLS_MAX {
+    let i = a.n.to_u64()
+    while t.by_acl.len() <= i { t.by_acl.push(norma.core.TextTotals { passages: 0, length: 0 }) }
+    t.by_acl[i].passages += 1
+    t.by_acl[i].length += length
+}
+
+/// The records whose access list in the folded pages doesn't settle who may see them: those in the tail and the
+/// hidden ones. For an old snapshot, also every record that got another list or was deleted since. The answer holds for this
+/// snapshot, the root it was read from, and any caller, so keep it as long as both.
+pub fn unsettled(scope: norma.core.Scope) -> Vec<norma.core.RecNo> {
+    let c = scope.acls().folded()
+    let out: Vec<norma.core.RecNo> = []
+    if scope.is_past() {
+        let blocks = c.blocks()
+        let cells = c.cells()
+        for p in 0..blocks.len() {
+            if !c.is_home(blocks[p]) { continue }
+            for s in 0u64..norma.core.BLOCK_LEN {
+                if cells[p * norma.core.BLOCK_LEN + s] == norma.core.ABSENT { continue }
+                let r = norma.core.RecNo.at(blocks[p], s.to_u32())
+                if !scope.settled(r) { out.push(r) }
+            }
+        }
+        for r in scope.acls().tail().records() { if c.of_home(r) == norma.core.ABSENT { out.push(r) } }
+        return out
+    }
+    for r in scope.acls().tail().records() { out.push(r) }
+    for r in scope.hidden().to_vec() { if c.of_home(r) != norma.core.ABSENT && !scope.acls().tail().contains(r) { out.push(r) } }
+    out
+}
+
+/// The passages that the caller may see and their length. `folded` gives the length that a folded passage was added
+/// with, and `now` the length in the snapshot itself, tail included. Both give `.None` for a record without this field.
+pub fn permitted_totals(scope: norma.core.Scope, t: ListTotals, unsettled: [norma.core.RecNo], folded: norma.core.RecNo -> Option<u64>, now: norma.core.RecNo -> Option<u64>) -> norma.core.TextTotals {
+    let out = norma.core.TextTotals { passages: 0, length: 0 }
+    for a in 0..t.by_acl.len() {
+        if scope.permitted() is .Some(p) { if !p.contains(norma.core.AclNo { n: a.to_u32() }) { continue } }
+        out.passages += t.by_acl[a].passages
+        out.length += t.by_acl[a].length
+    }
+    // Takes out what was counted for each unsettled record, then adds what is really visible.
+    for r in unsettled {
+        let a = scope.acls().folded().of_home(r)
+        let counted = a != norma.core.ABSENT && (if scope.permitted() is .Some(p) { p.contains(a) } else { true })
+        if counted { if folded(r) is .Some(n) { out.passages -= 1; out.length -= n } }
+        if scope.node(r) is .Some(_) { if now(r) is .Some(n) { out.passages += 1; out.length += n } }
+    }
+    out
+}

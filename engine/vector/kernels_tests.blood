@@ -1,0 +1,168 @@
+/// The fast loops against plain ones, and the forms in which vectors are stored.
+namespace norma.vector
+
+fn floats(mut t: std.Tape, n: u64, top: f64) -> Vec<f32> { [((t.uint_span(0, 2000000).to_f64() / 1000000.0 - 1.0) * top).to_f32() for _ in 0..n] }
+fn near(a: f64, b: f64, slack: f64) -> bool { (a - b).abs() <= slack }
+fn plain_dot(a: [f32], b: [f32]) -> f64 { let s: f64 = 0.0; for i in 0..a.len() { s += a[i].to_f64() * b[i].to_f64() }; s }
+fn length(a: [f32]) -> f64 { plain_dot(a, a).sqrt() }
+
+test "products equal the plain sums" {
+    verify.property(seed: 31, trials: 60) { mut t =>
+        let n = t.uint_span(1, 6) * 32
+        let a = floats(mut t, n, 2.0)
+        let b = floats(mut t, n, 2.0)
+        let want = plain_dot(a, b)
+        let half = std.bytes.Bytes.new()
+        for v in b { half.push_u16_le(v.to_f16().to_bits()) }
+        let limit = norma.vector.kernels.query_limit(n)
+        let q: Vec<i16> = [(t.uint_span(0, limit * 2).to_i64() - limit.to_i64()).to_i16() for _ in 0..n]
+        let r: Vec<u8> = [t.uint_span(0, 255).to_u8() for _ in 0..n]
+        let sum: i64 = 0
+        for i in 0..n { let x = r[i].to_i64(); sum += q[i].to_i64() * (if x > 127 { x - 256 } else { x }) }
+        near(norma.vector.kernels.dot_f32(a, b).to_f64(), want, 1e-3)
+            && near(norma.vector.kernels.dot_f16(a, half).to_f64(), want, 0.2)
+            && norma.vector.kernels.dot_i8(q, r).to_i64() == sum
+    }
+}
+
+test "the block scan adds up the same table entries as a plain loop" {
+    verify.property(seed: 32, trials: 60) { mut t =>
+        let rows = t.uint_span(1, 4) * 16
+        let codes: Vec<u8> = [t.uint_span(0, 255).to_u8() for _ in 0..rows * 32]
+        // The largest entries that `build_lookup` can make for this many groups.
+        let top = std.num.min(255, 65535 / (rows * 2))
+        let lut: Vec<u8> = [t.uint_span(0, top).to_u8() for _ in 0..rows * 32]
+        let got: Vec<u16> = Vec.filled(32, 0)
+        norma.vector.kernels.scan_block(codes, lut, mut got)
+        let same = true
+        for r in 0u64..32 {
+            let sum: u64 = 0
+            for m in 0..rows {
+                let c = codes[m * 32 + r].to_u64()
+                sum += lut[m * 32 + (c & 15)].to_u64() + lut[m * 32 + 16 + (c >> 4)].to_u64()
+            }
+            if sum != got[r].to_u64() { same = false }
+        }
+        same
+    }
+}
+
+test "the block scan holds the largest totals" {
+    let codes: Vec<u8> = Vec.filled(16384 / 8 * 32, 0xff)
+    let lut: Vec<u8> = Vec.filled(codes.len(), (65535u64 / 4096).to_u8())
+    let got: Vec<u16> = Vec.filled(32, 0)
+    norma.vector.kernels.scan_block(codes, lut, mut got)
+    for x in got { assert x.to_u64() == 4096 * 15 }
+}
+
+test "the rotation keeps products" {
+    verify.property(seed: 33, trials: 30) { mut t =>
+        let w = [128u64, 256, 384, 640, 768, 1024][t.uint_span(0, 5)]
+        let r = Rotation.new(w, t.uint_span(0, 1000000))
+        let a = floats(mut t, w, 1.0)
+        let b = floats(mut t, w, 1.0)
+        let ta: Vec<f32> = Vec.filled(w, 0.0)
+        let tb: Vec<f32> = Vec.filled(w, 0.0)
+        r.turn(a, mut ta)
+        r.turn(b, mut tb)
+        near(plain_dot(a, b), plain_dot(ta, tb), 1e-2) && near(length(a), length(ta), 1e-2)
+    }
+}
+
+test "the rotation spreads a single dimension over all of them" {
+    for w in [128u64, 768, 1536] {
+        let r = Rotation.new(w, 3)
+        for d in [0u64, w / 2 + 1, w - 1] {
+            let a: Vec<f32> = Vec.filled(w, 0.0)
+            a[d] = 1.0
+            let out: Vec<f32> = Vec.filled(w, 0.0)
+            r.turn(a, mut out)
+            let top: f32 = 0.0
+            for v in out { top = top.max(v.abs()) }
+            assert top.to_f64() < 6.0 / w.to_f64().sqrt()
+        }
+    }
+}
+
+/// Stored codes mean nothing if this ever changes. A new rotation needs a new version number.
+test "rotation 1 gives the bits it always gave" {
+    let h: u64 = 0
+    for w in [128u64, 768] {
+        let a: Vec<f32> = [((i * 37 % 101).to_f64() / 101.0 - 0.5).to_f32() for i in 0..w]
+        let out: Vec<f32> = Vec.filled(w, 0.0)
+        Rotation.new(w, 3).turn(a, mut out)
+        for v in out { h = std.hash.wymix(h ^ v.to_bits().to_u64(), 0x9e37_79b9_7f4a_7c15) }
+    }
+    assert h == 16592414424637047363
+}
+
+test "stored rows come back close, at any scale" {
+    verify.property(seed: 34, trials: 60) { mut t =>
+        let w: u64 = 128
+        let top: f64 = [1e-12f64, 0.01, 1.0, 1000.0, 1e9][t.uint_span(0, 4)]
+        let x = floats(mut t, w, top)
+        let ok = true
+        for codec in [norma.core.Codec.Int8, .Float16] {
+            let b = std.bytes.Bytes.new()
+            push_row(codec, x, 0.0, mut b)
+            let back: Vec<f32> = Vec.filled(w, 0.0)
+            read_row(codec, b, mut back)
+            for i in 0..w { if !near(x[i].to_f64(), back[i].to_f64(), top / (if codec == .Int8 { 250.0 } else { 1900.0 })) { ok = false } }
+        }
+        ok
+    }
+}
+
+test "every distance ranks rows as its definition says" {
+    verify.property(seed: 35, trials: 60) { mut t =>
+        let d = t.uint_span(1, 130)
+        let x = floats(mut t, d, 1.0)
+        let y = floats(mut t, d, 1.0)
+        t.assume(length(x) > 0.1 && length(y) > 0.1)
+        let ok = true
+        for distance in [norma.core.Distance.Cosine, .Dot, .L2] {
+            let w = padded(d.to_u32())
+            let q = Query.new(w)
+            q.set(y, distance)
+            let full: Vec<f32> = Vec.filled(w, 0.0)
+            prepare(x, distance, mut full)
+            let gap: f64 = 0.0
+            for i in 0..d { gap += (x[i].to_f64() - y[i].to_f64()) * (x[i].to_f64() - y[i].to_f64()) }
+            let want = match distance { .Cosine => plain_dot(x, y) / length(x) / length(y), .Dot => plain_dot(x, y), .L2 => -gap }
+            for codec in [norma.core.Codec.Int8, .Float16] {
+                let b = std.bytes.Bytes.new()
+                push_row(codec, full, bias_of(full, distance), mut b)
+                if !near(score_of(q.rank(codec, b), q.full, distance), want, if codec == .Int8 { 0.3 } else { 0.03 }) { ok = false }
+            }
+            if !near(score_of(rank_raw(x, q, distance), q.full, distance), want, 1e-3) { ok = false }
+        }
+        ok
+    }
+}
+
+test "vectors that aren't finite or have no direction become zeros" {
+    let out: Vec<f32> = Vec.filled(128, 9.0)
+    for bad in [[0.0f32, 0.0], [std.f32.INFINITY, 1.0], [std.f32.NAN, 1.0]] {
+        prepare(bad, .Cosine, mut out)
+        for v in out { assert v == 0.0 }
+        let q = Query.new(128)
+        q.set(bad, .Cosine)
+        assert rank_raw([1.0f32, 2.0], q, .Cosine) == 0.0 && rank_raw(bad, q, .Cosine) == 0.0
+    }
+}
+
+test "the best few are the same as after sorting everything" {
+    verify.property(seed: 36, trials: 100) { mut t =>
+        let n = t.uint_span(1, 400)
+        // Few different scores, so that ties are common.
+        let all = [Scored { score: t.uint_span(0, 9).to_f32(), id: i } for i in 0..n]
+        let keep = t.uint_span(1, 40)
+        let top = Top.new(keep)
+        for x in all { top.offer(x) }
+        let got = top.finish().to_vec()
+        sort_scored(mut all)
+        let ok = got.len() == std.num.min(n, keep)
+        for i in 0..got.len() { if got[i].id != all[i].id { ok = false } }
+        ok
+    }
+}

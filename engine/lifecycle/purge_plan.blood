@@ -1,0 +1,94 @@
+/// Starting a purge, and an operator's word that a disk is destroyed (architecture, section 7).
+namespace norma.lifecycle
+
+/// At most this many records per request.
+priv const PURGE_IDS_MAX: u64 = 10_000
+/// More rows than this go to a page.
+priv const INLINE_ROWS: u64 = 256
+
+/// Rows in place, or in pages if there are many.
+priv fn paged<T: bind.Pack + std.Clone>(ns: str, move rows: Vec<T>, mut uploads: Vec<norma.core.ObjectRef>) -> norma.core.Paged<T> needs { norma.core.WriterUploads } fails { norma.core.Fault } {
+    if rows.len() <= INLINE_ROWS { return .Here(rows) }
+    let page = norma.core.WriterUploads.put(ns, norma.core.encode_object<Vec<T>>(.Page, rows))?
+    uploads.push(page)
+    .Pages([page])
+}
+
+/// Hides the records in one commit and leaves the rest to [[PurgeWork]].
+///
+/// The commit strips the rows from every inline batch, ends all old approvals, and drops every backup
+/// copy of the root, because each reaches the old data. Stored batches are folded first, so that no
+/// row stays in the tail.
+pub fn plan_purge(ns: str, r: norma.core.Root, ids: [norma.core.PublicId], reason: str, wall_ns: i64) -> norma.core.Plan
+    needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.WriterUploads, norma.core.Timer }
+    fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    if ids.len() == 0 { fail norma.core.Fault.of(.BadRequest, "a purge needs at least one ID") }
+    if ids.len() > PURGE_IDS_MAX { fail norma.core.Fault.of(.LimitExceeded, "too many IDs in one purge") }
+    for t in r.tail { if t.data is .Stored(_) { return .FoldFirst(t.branch) } }
+    let per_id = numbers_of(ns, r, ids)?
+    // Relations that are still in the tail. Those in parts are found later, by their ends.
+    let gone: Set<norma.core.RecNo> = Set.new()
+    let found: Vec<norma.core.RecNo> = []
+    for recs in per_id { for x in recs { if gone.insert(x) { found.push(x) } } }
+    for t in r.tail {
+        if t.data is .Inline(b) {
+            for row in b.rows {
+                if row.type_no is .Relation { source, destination, .. } {
+                    if (gone.contains(source) || gone.contains(destination)) && gone.insert(row.rec) { found.push(row.rec) }
+                }
+            }
+        }
+    }
+    found.sort()
+    let key = norma.core.Timer.random()
+    let uploads: Vec<norma.core.ObjectRef> = []
+    let records = paged<norma.core.RecNo>(ns, found.clone(), mut uploads)?
+    let hashes = [norma.core.purged_id(key, id) for id in ids]
+    let hidden_ids = paged<norma.core.Digest>(ns, hashes, mut uploads)?
+    let p = norma.core.Purge {
+        no: norma.core.Timer.random(), seq: r.seq, cut: r.counters.next_record, stage: .Started, count: found.len(),
+        records, ids: hidden_ids, key, created: wall_ns, reason: reason.clone(), hidden: .None, completed: .None,
+        left_without_link: 0, declared: [],
+    }
+    let edits: Vec<norma.core.Edit> = []
+    if r.purges.len() >= norma.core.PURGES_MAX {
+        // Finished purges stay as a record for as long as there is room.
+        let .Some(old) = oldest_done(r) else { fail norma.core.Fault.of(.LimitExceeded, "too many purges are running") }
+        edits.push(.DropPurge(old))
+    }
+    edits.push(.StartPurge { purge: p, rows: found })
+    for b in r.branches.here() { edits.push(.NewContent(b.no)) }
+    for b in r.backups { edits.push(.SwapBackup { was: b.object, now: .None }) }
+    .Ready(norma.core.Change { edits, uploads })
+}
+
+/// Whether the purge's tombstone has done its work: every write that may not know of the purge is
+/// refused by its age alone.
+pub fn may_forget(r: norma.core.Root, p: norma.core.Purge) -> bool {
+    (p.stage == .Complete || p.stage == .Declared) && r.floor.n >= p.seq.n
+}
+
+priv fn oldest_done(r: norma.core.Root) -> Option<norma.core.Id128> {
+    for p in r.purges { if may_forget(r, p) { return .Some(p.no) } }
+    .None
+}
+
+/// An operator says that a node's disk is destroyed. Each running purge keeps who said so and when,
+/// and will report `complete (declared)`. If the node returns after all, its log is refused, because
+/// the root doesn't list it as open any more.
+pub fn plan_declare(r: norma.core.Root, node: str, by: str, wall_ns: i64) -> norma.core.Plan fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    let edits: Vec<norma.core.Edit> = []
+    for l in r.open_logs { if l.node == node { edits.push(.CloseLog(l.clone())) } }
+    if edits.len() == 0 { fail norma.core.Fault.of(.NotFound, "this node has no open log here") }
+    for p in r.purges {
+        if p.stage == .Complete || p.stage == .Declared { continue }
+        let q = p.clone()
+        q.declared.push(norma.core.Declared { node: node.clone(), by: by.clone(), at: wall_ns })
+        edits.push(.SetPurge(q))
+    }
+    only(edits)
+}

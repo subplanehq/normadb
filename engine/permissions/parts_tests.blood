@@ -1,0 +1,210 @@
+/// Parts, the service over them, lists and totals, each against plain maps.
+namespace norma.permissions
+
+fn rec(n: u64) -> norma.core.RecNo { norma.core.RecNo.of(n) }
+fn acl(n: u64) -> norma.core.AclNo { norma.core.AclNo { n: n.to_u32() } }
+fn row(r: norma.core.RecNo, a: norma.core.AclNo) -> norma.core.Row {
+    let id = norma.core.PublicId.of("T", "k${r.block()}-${r.slot()}")
+    norma.core.Row { rec: r, id: id.clone(), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: a, record: .Some(norma.core.Record.entity(id)) }
+}
+
+/// Stored objects by name, as the worker would have uploaded them. Counts the reads.
+struct Shelf { objects: Map<str, Vec<u8>>, reads: u64 }
+
+fn put(mut s: Shelf, move bytes: Vec<u8>) -> norma.core.ObjectRef {
+    let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 1 }, n: s.objects.len() }
+    let r = norma.core.ObjectRef.of(id, bytes)
+    s.objects.insert(id.key("ns"), bytes)
+    r
+}
+
+fn store_part(mut s: Shelf, p: norma.core.BuiltPart) -> norma.core.Part {
+    let dir = p.directory
+    dir.at += norma.core.ENVELOPE_LEN
+    norma.core.Part {
+        kind: p.kind, shard: p.shard, job: norma.core.JobNo { n: 1 }, object: put(mut s, norma.core.seal(.Part, p.bytes)), directory: dir,
+        rows: p.rows, first: p.first, last: p.last, cluster: .None, space: "", mask: .None, text: p.text,
+    }
+}
+
+fn read_shelf(state: Shared<Mutex<Shelf>>, ns: str, o: norma.core.ObjectRef) -> Option<Vec<u8>> {
+    Shared.with_mutex(state) { mut s =>
+        s.reads += 1
+        match s.objects.get_view(o.id.key(ns)) { .Some(b) => .Some(b.to_owned()), .None => .None }
+    }
+}
+
+layer norma.core.Blocks.Shelf(state: Shared<Mutex<Shelf>>): norma.core.Blocks {
+    fn section(ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let .Some(b) = read_shelf(state, ns, object) else { fail .Store(.Missing) }
+        if s.at + s.len > b.len() { fail .Damaged(norma.core.Damaged { what: "short" }) }
+        Shared.new(b[s.at..s.at + s.len].to_vec())
+    }
+    fn whole(ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let .Some(b) = read_shelf(state, ns, object) else { fail .Store(.Missing) }
+        Shared.new(b)
+    }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+fn view_of(move parts: Vec<norma.core.Part>, move blocks: Vec<u32>) -> norma.core.ShardView {
+    norma.core.ShardView {
+        namespace_name: "ns", shard: norma.core.ShardNo { n: 0 }, seq: norma.core.Seq { n: 1 }, settings: norma.core.Settings.new(true),
+        parts, clusters: [], tail: [], blocks, tail_acls: norma.core.TailAcls.new(),
+    }
+}
+
+/// Records spread over a few blocks, sometimes in long runs.
+fn draw_rows(mut t: std.Tape) -> Vec<norma.core.Row> {
+    let out: Vec<norma.core.Row> = []
+    let at: u64 = 0
+    for _ in 0..t.pick(30) {
+        at += 1 + t.pick(if t.pick(4) == 0 { 90000 } else { 3 })
+        let a = t.pick(4)
+        for _ in 0..1 + t.pick(if t.pick(6) == 0 { 500 } else { 2 }) { out.push(row(rec(at), acl(a))); at += 1 }
+    }
+    out
+}
+
+test "parts keep every row, a merge drops the dead ones, and the service reads both back" {
+    verify.property(seed: 31, trials: 60) { mut t =>
+        let shard = norma.core.ShardNo { n: 0 }
+        let rows = draw_rows(mut t)
+        let shelf = Shelf { objects: Map.new(), reads: 0 }
+        let want: Map<norma.core.RecNo, norma.core.AclNo> = Map.new()
+        let halves: Vec<Vec<norma.core.Row>> = [[], []]
+        for r in rows { halves[t.pick(2)].push(r.clone()); want.insert(r.rec, r.acl) }
+        let parts: Vec<norma.core.Part> = []
+        let inputs: Vec<norma.core.PartInput> = []
+        for h in halves {
+            for b in build(shard, h) {
+                let p = store_part(mut shelf, b)
+                let dead = norma.core.RecordSet.new()
+                for r in h { if t.pick(5) == 0 { let _ = dead.insert(r.rec); let _ = want.remove(r.rec) } }
+                if !dead.is_empty() { p.mask = .Some(put(mut shelf, norma.core.encode_object<Vec<norma.core.RecNo>>(.Page, dead.to_vec()))) }
+                let bytes = shelf.objects.get(p.object.id.key("ns")) ?? []
+                inputs.push(norma.core.PartInput { part: p.clone(), bytes, dead })
+                parts.push(p)
+            }
+        }
+        let merged = [store_part(mut shelf, b) for b in merge(shard, inputs) ?? []]
+        // Even blocks live here. The others are foreign.
+        let blocks: Vec<u32> = []
+        for r in rows { let b = r.rec.block(); if b % 2 == 0 && !blocks.contains(b) { blocks.push(b) } }
+        let ok = merged.len() <= 1 && (merged.len() == 0 || merged[0].rows == want.len())
+        let state = Shared.new_mutex(shelf)
+        defer Shared.release_mutex(move state)
+        provide { norma.core.Blocks.Shelf(state) } {
+            provide { norma.core.Permissions.Live(1 << 30) } {
+                for v in [view_of(parts, blocks.clone()), view_of(merged, blocks)] {
+                    let f = norma.core.Permissions.folded(v) catch { _ => return false }
+                    ok = ok && Shared.with(f) { f =>
+                        let same = f.members.records.len() == [r for r in want.keys_view() if r.block() % 2 == 0].len()
+                        for r in rows {
+                            let a = want.get_cloned(r.rec) ?? norma.core.ABSENT
+                            same = same && f.column.of(r.rec) == a && f.column.of_home(r.rec) == (if r.rec.block() % 2 == 0 { a } else { norma.core.ABSENT })
+                        }
+                        same
+                    }
+                    Shared.release(move f)
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "a damaged page or directory is refused" {
+    let rows = [row(rec(n * 3), acl(n % 5)) for n in 0u64..200]
+    let b = build(norma.core.ShardNo { n: 0 }, rows)
+    let shelf = Shelf { objects: Map.new(), reads: 0 }
+    let p = store_part(mut shelf, b[0])
+    let good = shelf.objects.get(p.object.id.key("ns"))?
+    for i in norma.core.ENVELOPE_LEN..good.len() {
+        let bytes = good.clone()
+        bytes[i] ^= 1
+        let r = try merge(norma.core.ShardNo { n: 0 }, [norma.core.PartInput { part: p.clone(), bytes, dead: norma.core.RecordSet.new() }])
+        assert r.is_err()
+    }
+}
+
+test "the service keeps what it read, tells callers and tables apart, and refuses long group lists" {
+    let shelf = Shelf { objects: Map.new(), reads: 0 }
+    let one = AclTable.new().edit([norma.core.AclRule { name: "a", allow: ["x"], deny: ["bad"] }])?
+    let two = one.edit([norma.core.AclRule { name: "a", allow: ["y"], deny: [] }])?
+    let t1 = put(mut shelf, one.encode())
+    let t2 = put(mut shelf, two.encode())
+    let state = Shared.new_mutex(shelf)
+    defer Shared.release_mutex(move state)
+    provide { norma.core.Blocks.Shelf(state) } {
+        provide { norma.core.Permissions.Live(1 << 20) } {
+            for _ in 0..3 {
+                assert may(t1, ["x"])? && !may(t1, ["x", "bad"])? && !may(t1, ["bad", "x"])? && !may(t1, [])? && !may(t1, ["y"])?
+                assert may(t2, ["y"])? && !may(t2, ["x"])? && may(t2, ["bad", "y"])?
+            }
+            let many: Vec<str> = ["g$i" for i in 0u64..1001]
+            assert (try may(t1, many)).is_err()
+        }
+    }
+    assert Shared.with_mutex(state) { mut s => s.reads } == 2
+}
+fn may(t: norma.core.ObjectRef, groups: Vec<str>) -> bool needs { norma.core.Permissions } fails { norma.core.IndexError } {
+    let s = norma.core.Permissions.permitted("ns", t, groups)?
+    let ok = Shared.with(s) { s => s.contains(acl(1)) }
+    Shared.release(move s)
+    ok
+}
+
+fn some_records(mut t: std.Tape, below: u64, count: u64) -> norma.core.RecordSet {
+    let out: Vec<norma.core.RecNo> = [rec(t.pick(below)) for _ in 0..count]
+    norma.core.RecordSet.of(out)
+}
+
+const LISTS: [u64; 5] = [0, 1, 2, 3, 4294967295]
+
+test "lists and totals are exact, whatever is hidden" {
+    verify.property(seed: 22, trials: 200) { mut t =>
+        let n = 1 + t.pick(40)
+        let base = norma.core.AclColumn.new()
+        let head = norma.core.AclColumn.new()
+        let gone = norma.core.LastAcls.new()
+        let totals = ListTotals.new()
+        for r in 0..n {
+            let a = acl(LISTS[t.pick(5)])
+            let b = acl(LISTS[t.pick(5)])
+            base.set(rec(r), a)
+            head.set(rec(r), b)
+            if b == norma.core.ABSENT && t.bool() { gone.deleted(rec(r), acl(1 + t.pick(2)), norma.core.Digest { hi: r, lo: 0 }) }
+            // Even numbers are passages.
+            if r % 2 == 0 && a != norma.core.ABSENT { totals.add(a, 10 + r) }
+        }
+        let tail = norma.core.TailAcls.new()
+        for _ in 0..t.pick(12) { tail.put(rec(t.pick(n + 5)), acl(LISTS[t.pick(5)]), true) }
+        let empty = norma.core.TailAcls.new()
+        let hidden = some_records(mut t, n + 5, t.pick(4))
+        let only = some_records(mut t, n + 5, t.pick(60))
+        let mine = norma.core.AclSet.from_words([t.pick(8) * 2])
+        let permitted: Option<view norma.core.AclSet> = if t.pick(6) == 0 { .None } else { .Some(mine) }
+        let later = norma.core.Current { acls: norma.core.Acls.of(head, empty), gone, parent: .None }
+        let snap = norma.core.Acls.of(base, tail)
+        let all = if t.bool() { norma.core.Scope.head(permitted, snap, hidden) } else { norma.core.Scope.past(permitted, snap, later, hidden) }
+        let s = if t.bool() { all.with_only(only) } else { all }
+        let want: Vec<norma.core.RecNo> = []
+        for r in 0..n + 6 { if s.fresh(rec(r)) is .Some(x) { want.push(x.no()) } }
+        let f = norma.core.FoldedAcls { column: base.clone(), members: members(base) }
+        let ok = match list(f, s, want.len().to_u32()) {
+            .Some(got) => { let recs = [x.no() for x in got]; recs.sort(); recs == want },
+            .None => false,
+        }
+        if want.len() > 0 { ok = ok && list(f, s, want.len().to_u32() - 1) is .None }
+
+        // The tail rewrote its passages with another length.
+        let got = permitted_totals(all, totals, unsettled(all), { r => if r.n % 2 == 0 { .Some(10 + r.n) } else { .None } },
+            { r => if r.n % 2 == 0 { .Some(if tail.contains(r) { 500 + r.n } else { 10 + r.n }) } else { .None } })
+        let sum = norma.core.TextTotals { passages: 0, length: 0 }
+        for r in 0..n + 6 {
+            if r % 2 == 0 && all.node(rec(r)) is .Some(_) { sum.passages += 1; sum.length += if tail.contains(rec(r)) { 500 + r } else { 10 + r } }
+        }
+        ok && got == sum
+    }
+}

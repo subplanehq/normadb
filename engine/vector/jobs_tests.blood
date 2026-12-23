@@ -1,0 +1,306 @@
+/// Folds, updates, deletes, cluster jobs and merges in every order.
+///
+/// The model below says what must be true after each step. It is explored completely, and then every
+/// step of it is replayed on the real index, parts and masks included.
+namespace norma.vector
+
+/// What a model knows of one record. Versions count from 1, and 0 means none.
+@derive(Copy, Eq, Hash, Show)
+priv struct Rec {
+    /// Its newest version, or 0 if it doesn't exist or was deleted.
+    newest: u8
+    /// The tail has a row for it, either a new version or the delete.
+    tail: bool
+    /// The version live in the parts.
+    folded: u8
+    /// A second live row. Only a broken index has one.
+    extra: u8
+    /// What the running job read, and whether a fold has touched the record since.
+    read: u8
+    touched: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct World { recs: [Rec; 2], written: u8, job: bool, jobs: u8, merged: bool }
+
+@derive(Copy, Eq, Show)
+priv enum Act { Write { r: u64 }, Delete { r: u64 }, Fold, Split, Dissolve, Commit, Merge }
+
+@derive(Copy, Eq)
+priv enum Flaw {
+    None
+    /// A job's rows go in without asking what changed since it started.
+    ForgetTouched
+    /// A fold leaves the old version of a record in place.
+    ForgetOld
+}
+
+priv struct Index { flaw: Flaw, writes: u8 }
+
+priv fn fresh() -> World {
+    let r = Rec { newest: 0, tail: false, folded: 0, extra: 0, read: 0, touched: false }
+    World { recs: [r, r], written: 0, job: false, jobs: 0, merged: false }
+}
+
+priv fn step(m: Index, w: World, a: Act) -> Option<World> {
+    let n = w
+    match a {
+        .Write { r } => {
+            if w.written >= m.writes { return .None }
+            n.written += 1
+            n.recs[r].newest = n.written
+            n.recs[r].tail = true
+        }
+        .Delete { r } => {
+            if w.recs[r].newest == 0 { return .None }
+            n.recs[r].newest = 0
+            n.recs[r].tail = true
+        }
+        .Fold => {
+            if !w.recs[0].tail && !w.recs[1].tail { return .None }
+            for r in 0u64..2 {
+                if !w.recs[r].tail { continue }
+                if m.flaw == .ForgetOld && w.recs[r].newest > 0 { n.recs[r].extra = w.recs[r].folded }
+                n.recs[r].folded = w.recs[r].newest
+                n.recs[r].tail = false
+                n.recs[r].touched = w.job
+            }
+        }
+        .Split | .Dissolve => {
+            if w.job || w.jobs == 2 { return .None }
+            n.job = true
+            for r in 0u64..2 { n.recs[r].read = w.recs[r].folded; n.recs[r].touched = false }
+        }
+        .Commit => {
+            if !w.job { return .None }
+            n.job = false
+            n.jobs += 1
+            for r in 0u64..2 {
+                if m.flaw == .ForgetTouched && w.recs[r].touched && w.recs[r].read > 0 { n.recs[r].extra = w.recs[r].read }
+                n.recs[r].read = 0
+                n.recs[r].touched = false
+            }
+        }
+        .Merge => {
+            if w.job || w.merged { return .None }
+            n.merged = true
+        }
+    }
+    .Some(n)
+}
+
+priv const ACTS: [Act; 9] = [.Write { r: 0 }, .Write { r: 1 }, .Delete { r: 0 }, .Delete { r: 1 }, .Fold, .Split, .Dissolve, .Commit, .Merge]
+
+impl verify.Model<World, Act> for Index {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(fresh()) }
+    fn actions(m: Self, w: World, mut out: Vec<Act>) { for a in ACTS { if step(m, w, a) is .Some(_) { out.push(a) } } }
+    fn step(m: Self, w: World, a: Act) -> Option<World> { step(m, w, a) }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for r in w.recs {
+            if r.extra != 0 { broken.push(verify.FailureId.invariant("twice", .Custom("twice"))) }
+            if !r.tail && r.folded != r.newest { broken.push(verify.FailureId.invariant("stale", .Custom("stale"))) }
+        }
+    }
+}
+impl verify.Named<Act> for Index { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+priv fn explore(flaw: Flaw) -> verify.Explored<World, Act, verify.Exact<Index, World>> {
+    verify.spec<Index, World, Act>(Index { flaw, writes: 4 }).try_explore(.{ name: "vector-jobs" })
+}
+
+test "no order of folds, updates, deletes and jobs loses a record or shows it twice" { explore(.None).verdict.assert_proved() }
+
+test "the model notices when a job or a fold leaves an old row behind" {
+    verify.assert_all_break([
+        verify.breaks("a job forgets what changed", explore(.ForgetTouched).verdict, op: .Some("twice")),
+        verify.breaks("a fold forgets the old version", explore(.ForgetOld).verdict, op: .Some("twice")),
+    ])
+}
+
+// ---- The same steps on the real index ----
+
+priv const DIMS: u64 = 8
+
+/// Every version of every record points somewhere else, so versions move between clusters.
+priv fn vector_of(r: u64, version: u8) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(DIMS, 0.1)
+    v[(r * 3 + version.to_u64() * 5) % DIMS] = if version % 2 == 0 { 1.0 } else { -1.0 }
+    v[(r + version.to_u64()) % DIMS] += 0.5
+    v
+}
+
+priv fn small_settings() -> norma.core.Settings {
+    let s = norma.core.Settings.new(true)
+    s.spaces.push(norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: DIMS.to_u32(), distance: .Cosine })
+    s.cluster_size = 1
+    s
+}
+
+/// Runs these steps and says what the index then holds, as the model would put it.
+priv fn replay(shelf: Shared<Mutex<norma.vector.lab.Shelf>>, acts: [Act], forget: bool, wanted: World) -> World
+    needs { norma.core.VectorClusters, norma.core.VectorIndex, std.tasks.Tasks, norma.core.Blocks } fails { norma.core.BuildError, norma.core.IndexError }
+{
+    let l = norma.vector.lab.Lab.new(small_settings())
+    let sample = [norma.vector.lab.row(norma.core.RecNo.of(i), "v", vector_of(i, i.to_u8())) for i in 0u64..3]
+    l.view.clusters = norma.core.VectorClusters.found("v", sample, norma.core.ClusterNo.of(1), l.view.settings)?
+    l.next_cluster = 4
+    let w = fresh()
+    let job: Option<norma.core.ClusterChange> = .None
+    let busy: Vec<norma.core.ClusterNo> = []
+    for a in acts {
+        match a {
+            .Write { r } => { w.written += 1; put_tail(mut l, r, .Some(w.written)) }
+            .Delete { r } => put_tail(mut l, r, .None)
+            .Fold => {
+                let gone: Vec<norma.core.RecNo> = []
+                let rows: Vec<norma.core.Row> = []
+                for t in l.view.tail { if t.record is .Some(_) { rows.push(t.clone()) } else { gone.push(t.rec) } }
+                l.remove(shelf, gone)
+                rows.sort_by { (x: norma.core.Row, y: norma.core.Row) -> std.Ordering => x.rec.cmp(y.rec) }
+                if rows.len() > 0 { l.fold(shelf, rows, busy)? }
+                l.view.tail = []
+                l.view.tail_acls = norma.core.TailAcls.new()
+            }
+            .Split | .Dissolve => {
+                l.touched = norma.core.RecordSet.new()
+                // The fullest cluster is split, and the emptiest one dissolved.
+                let best = l.view.clusters[0].no
+                let table = load(l.view, l.view.settings.spaces[0])?
+                let most = table.live[0]
+                for i in 0..table.clusters.len() {
+                    let more = if a == .Split { table.live[i] >= most } else { table.live[i] < most }
+                    if more { most = table.live[i]; best = table.clusters[i] }
+                }
+                busy = [best]
+                let task: norma.core.ClusterTask = if a == .Split { .Split(best) } else { .Dissolve(best) }
+                job = .Some(norma.core.VectorClusters.run(l.view, "v", task, norma.core.ClusterNo.of(l.next_cluster), [])?)
+                l.next_cluster += 2
+                w.job = true
+            }
+            .Commit => {
+                if forget { l.touched = norma.core.RecordSet.new() }
+                if job is .Some(c) { l.commit(shelf, c) }
+                job = .None
+                busy = []
+                w.job = false
+                w.jobs += 1
+            }
+            .Merge => { for kind in [norma.core.PartKind.VectorCodes, .VectorMiddle, .VectorExact] { l.merge(shelf, kind)? }; w.merged = true }
+        }
+    }
+    // Only the snapshot counts from here on. What a job has read is not visible in it.
+    let table = load(l.view, l.view.settings.spaces[0])?
+    for r in 0u64..2 { look(l.view, table, r, mut w.recs[r])?; w.recs[r].read = wanted.recs[r].read; w.recs[r].touched = wanted.recs[r].touched }
+    let column = norma.core.AclColumn.new()
+    for r in 0u64..2 { if w.recs[r].folded > 0 { column.set(norma.core.RecNo.of(r), norma.core.AclNo { n: 1 }) } }
+    let mine = norma.core.AclSet.from_words([2])
+    let hidden = norma.core.RecordSet.new()
+    let scope = norma.core.Scope.head(.Some(mine), norma.core.Acls.of(column, l.view.tail_acls), hidden)
+    for r in 0u64..2 { w.recs[r].newest = 0 }
+    // Both plans must find the newest version of each record once, with its own vector.
+    for exact in [false, true] {
+        for v in 1u8..5 {
+            for r in 0u64..2 {
+                let q = norma.core.DenseVector { space: "v", values: vector_of(r, v) }
+                let found = norma.core.VectorIndex.search(l.view, q, scope, 10, 0, exact, norma.core.Deadline { at_ns: std.i64.MAX })?
+                let times: u64 = 0
+                for h in found.hits { if h.rec.no() == norma.core.RecNo.of(r) { times += 1; if h.score > 0.999 { w.recs[r].newest = v } } }
+                if times > 1 { w.recs[r].extra = 99 }
+            }
+        }
+    }
+    w
+}
+
+priv fn put_tail(mut l: norma.vector.lab.Lab, r: u64, version: Option<u8>) {
+    let rec = norma.core.RecNo.of(r)
+    let row = norma.vector.lab.row(rec, "v", vector_of(r, version ?? 0))
+    if version is .None { row.record = .None }
+    l.view.tail.retain { t => t.rec != rec }
+    l.view.tail.push(row)
+    l.view.tail_acls.put(rec, if version is .None { norma.core.ABSENT } else { norma.core.AclNo { n: 1 } }, true)
+}
+
+/// Finds the record's live rows in the parts, and which version they are.
+priv fn look(view: norma.core.ShardView, t: Loaded, r: u64, mut out: Rec) needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let rec = norma.core.RecNo.of(r)
+    for row in view.tail { if row.rec == rec { out.tail = true } }
+    let codes: u64 = 0
+    for c in 0..t.clusters.len() {
+        for p in t.pieces[c] {
+            with_section("lab", t.codes[p.part.to_u64()].object, p.bytes) { b =>
+                for k in 0..b.len() / block_bytes(t.width) {
+                    for i in 0u64..32 { if (t.live_lanes(p, k) >> i.to_u32()) & 1 == 1 && record_at(b[k * block_bytes(t.width)..(k + 1) * block_bytes(t.width)], i) == rec { codes += 1 } }
+                }
+            }?
+        }
+    }
+    let rows: u64 = 0
+    for layers in [t.middle.view_of(), t.exact.view_of()] {
+        for x in layers {
+            if x.mask.contains(rec) { continue }
+            let .Some(i) = x.numbers.find(rec) else { continue }
+            rows += 1
+            let (page, at) = x.dir.place(i)
+            let back: Vec<f32> = Vec.filled(t.width, 0.0)
+            with_section("lab", x.object, page) { b => read_row(x.dir.codec, b[at..at + x.dir.row_size()], mut back) }?
+            let one: Vec<f32> = Vec.filled(t.width, 0.0)
+            for v in 1u8..5 { prepare(vector_of(r, v), .Cosine, mut one); if norma.vector.kernels.dot_f32(one, back) > 0.999 { out.folded = v } }
+        }
+    }
+    // One code, one 8-bit row and one exact row, or none of them.
+    if codes > 1 || rows != codes * 2 { out.extra = 99 }
+}
+
+priv fn attempt(shelf: Shared<Mutex<norma.vector.lab.Shelf>>, acts: [Act], forget: bool, wanted: World) -> Result<World, str>
+    needs { norma.core.VectorClusters, norma.core.VectorIndex, std.tasks.Tasks, norma.core.Blocks }
+{
+    try { .Ok(replay(shelf, acts, forget, wanted)?) } catch {
+        norma.core.IndexError.Damaged(d) => .Err(d.what.clone()),
+        norma.core.BuildError.Damaged(d) => .Err(d.what.clone()),
+        _ => .Err("another failure"),
+    }
+}
+
+/// Replays the shortest way to every state, and every step that leaves it. Returns how many steps
+/// were replayed, and the first ones after which the index and the model differ.
+priv fn replay_all(m: Index, forget: bool) -> (u64, Option<Vec<Act>>) needs { std.tasks.Tasks, norma.core.Timer } fails { norma.core.BuildError, norma.core.IndexError } {
+    let seen: Set<World> = Set.new()
+    let queue: Vec<(World, Vec<Act>)> = [(fresh(), [])]
+    seen.insert(fresh())
+    let edges: u64 = 0
+    let at: u64 = 0
+    while at < queue.len() {
+        let (w, path) = queue[at].clone()
+        at += 1
+        for a in ACTS {
+            let .Some(next) = step(m, w, a) else { continue }
+            let way = path.clone()
+            way.push(a)
+            edges += 1
+            let shelf = norma.vector.lab.new_shelf()
+            defer norma.vector.lab.close_shelf(move shelf)
+            let got = provide { norma.core.Blocks.Lab(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } { attempt(shelf, way, forget, next) }
+            // A failure counts as a difference, and says what it was.
+            if got != Result.Ok(next) { let _ = dbg(got.clone()); return (edges, .Some(way)) }
+            if seen.insert(next) { queue.push((next, way)) }
+        }
+    }
+    (edges, .None)
+}
+
+test "the real index agrees with the model after every step" {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1) } {
+        let (edges, wrong) = replay_all(Index { flaw: .None, writes: 2 }, false)?
+        assert wrong == .None
+        assert edges > 1000
+    }
+}
+
+test "the replay notices a real index that forgets what changed during a job" {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1) } {
+        let (_, wrong) = replay_all(Index { flaw: .None, writes: 2 }, true)?
+        let .Some(way) = wrong else { assert false; return }
+        assert way[way.len() - 1] == .Commit
+    }
+}
