@@ -57,8 +57,8 @@ done
 
 "$tmp/normadb" run "$tmp/norma.toml" 2> "$tmp/log" & db=$!
 n=0
-# Any HTTP answer will do, also a refusal.
-until curl -s -m 2 -o /dev/null "http://127.0.0.1:$API/v1/me"; do
+# 503 until it takes requests.
+until curl -s -f -m 2 -o /dev/null "http://127.0.0.1:$API/v1/ready"; do
     n=$((n + 1)); [ $n -lt 60 ] || { echo "WRONG: the engine didn't start"; tail -20 "$tmp/log"; exit 1; }
     sleep 0.5
 done
