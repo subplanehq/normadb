@@ -25,67 +25,112 @@ pub struct Ranked {
 
 priv struct Arc { to: u64, share: f64 }
 
-pub fn page_rank(ask: PageRank) -> Ranked needs { Shards } fails { norma.core.IndexError, BadWeight } {
+/// A ranking between two round trips, driven like [[Walk]] and [[Expansion]]. The rounds run in `finish`.
+pub struct Ranking {
+    steps: Vec<Weighted>
+    /// Where the next hop starts, best first.
+    front: Vec<Seed>
+    hops_left: u64
+    rounds: u64
+    restart: f64
+    per_node: u64
+    keep: u64
+    budget: u64
+    /// Visible relations that may still be read.
+    left: u64
+    at: Option<i64>
+    place: Map<norma.core.RecNo, u64>
+    nodes: Vec<norma.core.RecNo>
+    /// Outgoing arcs of `nodes[i]`. Nodes at the edge of the neighbourhood have none.
+    arcs: Vec<Vec<Arc>>
+    /// Mass of the starting nodes that the caller may see, and 0 for the others.
+    start: Vec<f64>
+    incomplete: bool
+}
+
+pub fn Ranking.new(ask: PageRank) -> Ranking fails { BadWeight } {
     if !usable(ask.restart) || ask.restart > 1.0 { fail BadWeight {} }
-    let steps = followed(ask.steps)?
     let seeds = distinct(ask.seeds)?
-    let at: Map<norma.core.RecNo, u64> = Map.new()
-    let nodes: Vec<norma.core.RecNo> = []
-    // Outgoing arcs of node i are `arcs[i]`. Nodes at the edge of the neighbourhood have none.
-    let arcs: Vec<Vec<Arc>> = []
-    let start: Vec<f64> = []
-    let left: u64 = ask.budget
-    let incomplete = false
-    let front = [s for s in seeds if s.mass > 0.0]
-    for level in 0..ask.reach {
-        if front.is_empty() || steps.is_empty() { break }
-        if left == 0 { incomplete = true; break }
-        let q = norma.core.HopAsk { nodes: [s.node for s in front], steps: [s.step for s in steps], per_node: ask.per_node, budget: left, at: ask.at }
-        let replies = Shards.hop(q)?
-        let hop = merge(q, replies)?
-        left -= hop.read
-        incomplete = incomplete || hop.cut
-        if level == 0 {
-            for i in 0..front.len() { if hop.seen[i] { at.insert(front[i].node, nodes.len()); nodes.push(front[i].node); arcs.push([]); start.push(front[i].mass) } }
-        }
-        // All visible relations count here, also those past the limit, so a hub passes little to each.
-        let total: Vec<f64> = Vec.filled(front.len(), 0.0)
-        for s in hop.slots { total[s.at] += steps[s.step].weight * s.degree.to_f64() }
-        let known = nodes.len()
-        let fresh = Board.new()
-        for s in hop.slots {
-            let .Some(from) = at.get_cloned(front[s.at].node) else { continue }
-            for e in s.from..s.to {
-                let x = hop.edges[e]
-                let share = steps[s.step].weight * x.score.to_f64() / total[s.at]
-                let to = at.get_cloned(x.node) ?? nodes.len()
-                if to == nodes.len() { at.insert(x.node, to); nodes.push(x.node); arcs.push([]); start.push(0.0) }
-                arcs[from].push(Arc { to, share })
-                if to >= known { fresh.add(x.node, front[s.at].mass * share, Via { from: front[s.at].node, relation: x.relation, step: steps[s.step].step }) }
-            }
-        }
-        front = fresh.nodes.clone()
-        front.sort_by { a, b => best_first(a, b) }
-        front.truncate(ask.keep)
+    Ranking {
+        steps: followed(ask.steps)?, front: [s for s in seeds if s.mass > 0.0], hops_left: ask.reach, rounds: ask.rounds, restart: ask.restart,
+        per_node: ask.per_node, keep: ask.keep, budget: ask.budget, left: ask.budget, at: ask.at, place: Map.new(), nodes: [], arcs: [], start: [], incomplete: false,
     }
+}
+
+/// The next round trip, or `None` when the neighbourhood is complete.
+pub fn Ranking.ask(r: Ranking) -> Option<norma.core.HopAsk> {
+    if r.hops_left == 0 || r.left == 0 || r.front.is_empty() || r.steps.is_empty() { return .None }
+    .Some(norma.core.HopAsk { nodes: [s.node for s in r.front], steps: [s.step for s in r.steps], per_node: r.per_node, budget: r.left, at: r.at })
+}
+
+/// Position of a node in `nodes`, where it is added if it is new.
+priv fn Ranking.add(mut r: Ranking, node: norma.core.RecNo, start: f64) -> u64 {
+    if r.place.get_cloned(node) is .Some(i) { return i }
+    let i = r.nodes.len()
+    r.place.insert(node, i)
+    r.nodes.push(node)
+    r.arcs.push([])
+    r.start.push(start)
+    i
+}
+
+pub fn Ranking.absorb(mut r: Ranking, ask: norma.core.HopAsk, replies: Vec<norma.core.HopReply>) -> () fails { norma.core.IndexError } {
+    let hop = merge(ask, replies)?
+    let front = r.front.clone()
+    if r.nodes.is_empty() { for i in 0..front.len() { if hop.seen[i] { let _ = r.add(front[i].node, front[i].mass) } } }
+    // All visible relations count here, also those past the limit, so a hub passes little to each.
+    let total: Vec<f64> = Vec.filled(front.len(), 0.0)
+    for s in hop.slots { total[s.at] += r.steps[s.step].weight * s.degree.to_f64() }
+    let known = r.nodes.len()
+    let fresh = Board.new()
+    for s in hop.slots {
+        let step = r.steps[s.step]
+        let .Some(from) = r.place.get_cloned(front[s.at].node) else { continue }
+        for i in s.from..s.to {
+            let e = hop.edges[i]
+            let share = step.weight * e.score.to_f64() / total[s.at]
+            let to = r.add(e.node, 0.0)
+            r.arcs[from].push(Arc { to, share })
+            if to >= known { fresh.add(e.node, front[s.at].mass * share, Via { from: front[s.at].node, relation: e.relation, step: step.step }) }
+        }
+    }
+    r.front = fresh.nodes.clone()
+    r.front.sort_by { a, b => best_first(a, b) }
+    r.front.truncate(r.keep)
+    r.left -= hop.read
+    r.hops_left -= 1
+    if hop.cut || (r.left == 0 && r.hops_left > 0 && !r.front.is_empty()) { r.incomplete = true }
+}
+
+pub fn Ranking.finish(r: Ranking) -> Ranked {
+    let read = r.budget - r.left
     let sum: f64 = 0.0
-    for x in start { sum += x }
-    if sum <= 0.0 { return Ranked { ranked: [], read: ask.budget - left, incomplete } }
-    for i in 0..start.len() { start[i] /= sum }
+    for x in r.start { sum += x }
+    if sum <= 0.0 { return Ranked { ranked: [], read, incomplete: r.incomplete } }
+    let start = [x / sum for x in r.start]
     let mass = start.clone()
-    for _ in 0..ask.rounds {
-        let next: Vec<f64> = Vec.filled(nodes.len(), 0.0)
+    for _ in 0..r.rounds {
+        let next: Vec<f64> = Vec.filled(r.nodes.len(), 0.0)
         let kept: f64 = 0.0
-        for i in 0..nodes.len() { for a in arcs[i] {
-            let x = (1.0 - ask.restart) * mass[i] * a.share
+        for i in 0..r.nodes.len() { for a in r.arcs[i] {
+            let x = (1.0 - r.restart) * mass[i] * a.share
             next[a.to] += x
             kept += x
         } }
         // Everything that found no way on goes back to the start, so no mass is lost.
-        for i in 0..nodes.len() { next[i] += (1.0 - kept) * start[i] }
+        for i in 0..next.len() { next[i] += (1.0 - kept) * start[i] }
         mass = next
     }
-    let ranked = [Seed { node: nodes[i], mass: mass[i] } for i in 0..nodes.len() if mass[i] > 0.0]
+    let ranked = [Seed { node: r.nodes[i], mass: mass[i] } for i in 0..r.nodes.len() if mass[i] > 0.0]
     ranked.sort_by { a, b => best_first(a, b) }
-    Ranked { ranked, read: ask.budget - left, incomplete }
+    Ranked { ranked, read, incomplete: r.incomplete }
+}
+
+pub fn page_rank(ask: PageRank) -> Ranked needs { Shards } fails { norma.core.IndexError, BadWeight } {
+    let r = Ranking.new(ask)?
+    while r.ask() is .Some(q) {
+        let replies = Shards.hop(q)?
+        r.absorb(q, replies)?
+    }
+    r.finish()
 }
