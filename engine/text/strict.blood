@@ -1,0 +1,123 @@
+/// The numbers that `strict` BM25 needs: how many passages the caller may see, how long they are,
+/// and how many of them contain each term. Hidden passages must not change a score, not even as part
+/// of a count.
+namespace norma.text
+
+/// Counting is split over cores from this many postings on.
+priv const SPLIT_COUNTS: u64 = 200000
+
+/// Counts for one part. Those of several parts and shards are added up before scoring.
+@derive(Eq, Show)
+pub struct Counts { pub docs: u64, pub tokens: u64, pub df: Vec<u64> }
+
+pub fn Counts.new(terms: u64) -> Counts { Counts { docs: 0, tokens: 0, df: Vec.filled(terms, 0) } }
+
+pub fn Counts.add(mut a: Counts, b: Counts) requires a.df.len() == b.df.len() {
+    a.docs += b.docs
+    a.tokens += b.tokens
+    for i in 0..a.df.len() { a.df[i] += b.df[i] }
+}
+
+/// Local numbers of the part's records that this snapshot replaced, deleted or hides, ascending.
+pub fn TextPart.gone(p: TextPart, scope: norma.core.Scope, masked: norma.core.RecordSet) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if p.records == 0 { return out }
+    let first = p.rec(0)
+    let last = p.rec(p.records - 1)
+    for rows in [scope.acls().tail().records().to_vec(), scope.hidden().to_vec(), masked.to_vec()] {
+        for r in rows { if r.n >= first && r.n <= last { if p.local(r.n) is .Some(i) { out.push(i.to_u32()) } } }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Whether bit `i` is set. Bits past the end aren't.
+@inline pub fn has(words: [u64], i: u32) -> bool {
+    let w = i.to_u64() >> 6
+    w < words.len && (words[w] >> (i & 63)) & 1 == 1
+}
+
+/// How many of the term's records have a permitted ACL.
+@overflow(wrap)
+priv fn permitted_count(p: TextPart, t: Term, ok: [u64]) -> u64 {
+    if t.acls.len > 0 { return sum_allowed(t.acls, ok) }
+    let recs: [u32; 128] = [0; 128]
+    let n: u64 = 0
+    for i in 0..t.blocks() {
+        let b = t.block(i)
+        t.unpack(b, mut recs)
+        for j in 0..b.n { if has(ok, p.acl_of(recs[j].to_u64())) { n += 1 } }
+    }
+    n
+}
+
+/// How many of the records in `recs`, which ascend, have the term.
+priv fn count_among(t: Term, recs: [u32]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    let open = std.u64.MAX
+    let buf: [u32; 128] = [0; 128]
+    let j: u64 = 0
+    for r in recs {
+        at = t.seek(at, r.to_u64())
+        if at == t.blocks() { break }
+        if open != at { t.unpack(t.block(at), mut buf); open = at; j = 0 }
+        while buf[j] < r { j += 1 }
+        if buf[j] == r { n += 1 }
+    }
+    n
+}
+
+/// Whether the row is up to date and its record may be seen.
+priv fn is_live(p: TextPart, scope: norma.core.Scope, masked: norma.core.RecordSet, r: u64) -> bool {
+    let rec = norma.core.RecNo.of(p.rec(r))
+    scope.node(rec) is .Some(_) && !scope.acls().tail().contains(rec) && !masked.contains(rec)
+}
+
+/// Counts for the passages that `scope` makes visible. A filter doesn't change them, because it
+/// narrows the results and not what the caller may know. `gone` comes from `TextPart.gone`.
+pub fn strict_counts(p: TextPart, terms: [Term], scope: norma.core.Scope, gone: [u32], masked: norma.core.RecordSet, deadline: norma.core.Deadline) -> Counts
+    needs { norma.core.Timer, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let out = Counts.new(terms.len)
+    // An old snapshot also applies each record's current list, which the part doesn't know.
+    if scope.is_old() {
+        for r in 0..p.records {
+            if r % 4096 == 0 { deadline.check()? }
+            if p.length(r) > 0 && is_live(p, scope, masked, r) { out.docs += 1; out.tokens += p.length(r).to_u64() }
+        }
+        for i in 0..terms.len {
+            deadline.check()?
+            let n: u64 = 0
+            terms[i].each { r, _ => if is_live(p, scope, masked, r.to_u64()) { n += 1 } }
+            out.df[i] = n
+        }
+        return out
+    }
+    let wrong: Vec<u32> = []
+    match scope.permitted() {
+        .Some(set) => {
+            let ok = set.words()
+            for r in gone { if p.length(r.to_u64()) > 0 && has(ok, p.acl_of(r.to_u64())) { wrong.push(r) } }
+            let st = p.stats_in(ok)
+            out.docs = st.docs
+            out.tokens = st.tokens
+            deadline.check()?
+            let postings: u64 = 0
+            for t in terms { postings += t.df }
+            if postings >= SPLIT_COUNTS { out.df = std.tasks.par_map_dynamic(terms, 1) { t => permitted_count(p, t, ok) } }
+            else { for i in 0..terms.len { out.df[i] = permitted_count(p, terms[i], ok) } }
+        },
+        .None => {
+            for r in gone { if p.length(r.to_u64()) > 0 { wrong.push(r) } }
+            out.docs = p.passages
+            out.tokens = p.tokens
+            for i in 0..terms.len { out.df[i] = terms[i].df }
+        },
+    }
+    out.docs -= wrong.len()
+    for r in wrong { out.tokens -= p.length(r.to_u64()).to_u64() }
+    for i in 0..terms.len { deadline.check()?; out.df[i] -= count_among(terms[i], wrong) }
+    out
+}

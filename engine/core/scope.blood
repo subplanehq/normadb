@@ -137,6 +137,9 @@ pub fn Scope.acls(s: Scope) -> Acls from { s } { s.acls }
 pub fn Scope.hidden(s: Scope) -> view RecordSet from { s } { s.hidden }
 pub fn Scope.only(s: Scope) -> Option<view RecordSet> from { s } { s.only }
 
+/// Whether today's access lists limit this snapshot too, so that totals by its own lists would count too much.
+pub fn Scope.is_old(s: Scope) -> bool { s.later is .Some(_) }
+
 /// Whether nothing newer than the folded pages changes who may see this record.
 pub fn Scope.settled(s: Scope, r: RecNo) -> bool {
     let a = s.acls.folded.of(r)
