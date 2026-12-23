@@ -120,11 +120,14 @@ pub struct BuiltPart {
     pub last: RecNo
     pub cluster: Option<ClusterNo>
     pub space: str
+    /// For `Text` parts.
+    pub text: TextTotals = TextTotals { passages: 0, length: 0 }
 }
 
 /// A part to merge, with the rows of it that are no longer live.
 pub struct PartInput {
     pub part: Part
+    /// The whole object, envelope included and already checked, so sections of `part` fit it.
     pub bytes: Vec<u8>
     pub dead: RecordSet
 }
@@ -136,13 +139,29 @@ pub enum BuildError {
     WrongKind,
 }
 
+/// A record in a part, and what it is filed under: the cluster number in `VectorCodes`, the number of
+/// the node that the entry leads to in `RelationsOut` and `RelationsIn`.
+@derive(Copy, Eq, Show)
+pub struct Filed { pub rec: RecNo, pub under: U48 }
+
 /// Builders are pure: no storage, no names, no clock. The vector, text, graph, permission and worker
 /// areas each implement one for their own kinds, and `norma.app` puts them behind one layer.
 pub shareable service PartBuilder {
-    /// Turns rows of one shard into parts. `clusters` are those that vectors may be assigned to.
+    /// Turns rows into parts of `shard`. `clusters` are those that vectors may be assigned to, in all
+    /// spaces. A relation's row goes to the shard of the node it leads to, so to that of its
+    /// destination for `RelationsOut` and that of its source for `RelationsIn`. Rows come in order
+    /// of record number, each record once, and never a delete.
     fn build(kind: PartKind, shard: ShardNo, rows: [Row], clusters: [Cluster], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
     /// Merges parts of one kind and drops their dead rows.
     fn merge(kind: PartKind, shard: ShardNo, inputs: [PartInput], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
+    /// Live records of a part and what they are filed under. Only for vector codes and relations.
+    fn filed(kind: PartKind, input: PartInput) -> Vec<Filed> fails { BuildError };
+    /// Up to `count` centres for the vectors of these rows in one space: the first clusters of a
+    /// space, or the two halves of a split.
+    fn centres(space: VectorSpace, rows: [Row], count: u32, settings: Settings) -> Vec<Vec<f32>> fails { BuildError };
+    /// The cluster where each row's vector belongs, or `None` for a row without one. `build` assigns
+    /// vectors in the same way.
+    fn assign(space: VectorSpace, rows: [Row], clusters: [Cluster], settings: Settings) -> Vec<Option<ClusterNo>> fails { BuildError };
 }
 
 @derive(Eq, Show)
