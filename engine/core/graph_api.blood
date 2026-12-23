@@ -1,0 +1,55 @@
+/// One hop over the relations of a snapshot: the question that goes to every shard, and a shard's
+/// answer. Expansion, chains and PageRank in `norma.graph` are all made of hops.
+namespace norma.core
+
+/// The relations of every node in `nodes`, followed by every step in `steps`. The node `nodes[i]` and
+/// the step `steps[j]` make slot `i * steps.len() + j`.
+@derive(Eq, Show)
+pub struct HopAsk {
+    pub nodes: Vec<RecNo>
+    pub steps: Vec<Step>
+    /// Best relations wanted per slot.
+    pub per_node: u64
+    /// Visible relations that the query may still read. A shard may stop at a node after one more.
+    pub budget: u64
+    /// Only relations that hold at this time, in microseconds since 1970.
+    pub at: Option<i64>
+}
+
+/// A visible relation of an asked node. `tie` is a hash of its public ID, so that the order doesn't
+/// depend on shards or record numbers.
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    /// The node it leads to.
+    pub node: RecNo
+    pub relation: RecNo
+    /// From 0 to 1.
+    pub score: f32
+    pub tie: u64
+}
+
+/// How many visible relations a shard has for a slot, and how many of its best are in `edges`.
+@derive(Copy, Eq, Show)
+pub struct HopCount {
+    pub slot: u64
+    pub visible: u64
+    pub edges: u64
+}
+
+/// What one shard answers. Hidden things aren't in it, and it doesn't say that anything was left out.
+@derive(Eq, Show, Default)
+pub struct HopReply {
+    /// Positions in `nodes`, rising, of those that live on this shard and that the caller may see.
+    /// A node that no shard confirms is treated as if it didn't exist.
+    pub seen: Vec<u64>
+    /// Rising by slot, without empty slots.
+    pub counts: Vec<HopCount>
+    /// The edges of all slots, one after another, best first within each.
+    pub edges: Vec<Edge>
+}
+
+/// The graph area. A relation is stored with the node it leads to, so one hop asks every shard once.
+/// Hidden relations never count.
+pub shareable service GraphIndex {
+    fn hop(view: ShardView, ask: HopAsk, scope: Scope, deadline: Deadline) -> HopReply fails { IndexError };
+}

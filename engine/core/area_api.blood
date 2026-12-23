@@ -88,32 +88,6 @@ pub shareable service TextIndex {
     fn filter(view: ShardView, f: Filter, deadline: Deadline) -> RecordSet fails { IndexError };
 }
 
-/// A relation that a hop followed. `tie` is a hash of its public ID, so that ties don't depend on
-/// shards.
-@derive(Copy, Eq, Show)
-pub struct Edge {
-    pub from_rec: RecNo
-    pub to_rec: RecNo
-    pub relation: RecNo
-    pub step: Step
-    pub score: f32
-    pub tie: u64
-}
-
-/// A shard's best visible relations of one node and step, and how many visible ones there are.
-@derive(Eq, Show)
-pub struct Neighbours {
-    pub from_rec: RecNo
-    pub step: Step
-    pub visible: u64
-    pub best: Vec<Edge>
-}
-
-/// The graph area. Each hop asks every shard once, and hidden relations never count.
-pub shareable service GraphIndex {
-    fn hop(view: ShardView, nodes: [RecNo], steps: [Step], per_node: u32, scope: Scope, deadline: Deadline) -> Vec<Neighbours> fails { IndexError };
-}
-
 /// Lookups of records by number and by public ID. The worker area implements it with the parts it
 /// builds.
 pub shareable service RecordIndex {
