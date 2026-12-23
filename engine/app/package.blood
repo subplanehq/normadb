@@ -9,7 +9,7 @@ Package {
         Dep { name: "norma.host", source: .Path { path: "../host" }, caps: [.Clock, .Random] }
         Dep { name: "norma.store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "norma.api", source: .Path { path: "../api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "norma.supervisor", source: .Path { path: "../supervisor" }, caps: [.Fs, .Clock, .Process, .Env, .Stdio] }
+        Dep { name: "norma.supervisor", source: .Path { path: "../supervisor" }, caps: [.Fs, .Clock, .Process, .Env, .Stdio], allow_ffi: true }
         Dep { name: "norma.graph", source: .Path { path: "../graph" } }
         Dep { name: "norma.lifecycle", source: .Path { path: "../lifecycle" } }
         Dep { name: "norma.ontology", source: .Path { path: "../ontology" } }
