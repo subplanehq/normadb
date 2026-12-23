@@ -326,6 +326,8 @@ pub shareable service Ontologies {
     fn step(ns: str, ontology: ObjectRef, name: str) -> Option<Step> fails { IndexError };
     /// Like `step`, but both ways for a symmetric relation, which is stored once. Empty if unknown.
     fn steps(ns: str, ontology: ObjectRef, name: str) -> Vec<Step> fails { IndexError };
+    /// Every relation type, in rising order.
+    fn relations(ns: str, ontology: ObjectRef) -> Vec<RelationNo> fails { IndexError };
     /// The type and everything below it, in rising order.
     fn subtypes(ns: str, ontology: ObjectRef, t: TypeNo) -> Vec<TypeNo> fails { IndexError };
     /// Every relation type, in rising order.
