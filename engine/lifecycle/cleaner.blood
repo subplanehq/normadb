@@ -1,0 +1,219 @@
+/// Finds dead objects, condemns them, waits, and deletes them (architecture, section 6).
+///
+/// [[Cleaner]] is a plain value that does one short piece of work per call. The writer's node runs it,
+/// but deleting is safe on any node and any number of times.
+namespace norma.lifecycle
+
+/// Time between the starts of two scans, unless a purge is waiting for one.
+pub const SCAN_EVERY_NS: i64 = 600_000_000_000
+priv const PAGE: u64 = 1000
+/// Objects deleted in one step.
+priv const DELETES: u64 = 50
+/// Longer lists go to a page of their own.
+priv const INLINE_LIST: u64 = 64
+priv const LIST_MAX: u64 = 5_000
+/// While this many lists wait, new garbage waits too. It only costs space.
+priv const LISTS_BUSY: u64 = 100
+
+priv fn add_to(c: norma.core.Change, mut to: norma.core.Change) {
+    to.edits.append_move(c.edits.clone())
+    to.uploads.append_move(c.uploads.clone())
+}
+
+priv enum Phase { Idle, Objects { after: str }, Uploads { after: Option<norma.core.Upload> }, Judge }
+
+/// What one pass over the bucket found.
+pub struct Scan {
+    pub started_ns: i64
+    pub found: Set<norma.core.ObjectId>
+    pub uploads: Vec<norma.core.Upload>
+    /// What the root reached when the pass was judged.
+    pub reached: Set<norma.core.ObjectId>
+    /// Names under the prefix that no writer gives out. They are left alone, and reported.
+    pub strange: u64
+}
+
+priv fn Scan.new(now: i64) -> Scan { Scan { started_ns: now, found: Set.new(), uploads: [], reached: Set.new(), strange: 0 } }
+
+pub struct Cleaner {
+    priv waits: Waits
+    /// Contents of the condemned lists in the newest root.
+    priv lists: Map<norma.core.Seq, Vec<norma.core.ObjectId>>
+    /// Lists whose objects are all deleted.
+    priv emptied: Set<norma.core.Seq>
+    priv cursor: (norma.core.Seq, u64)
+    priv phase: Phase
+    priv scan: Scan
+    /// Dead objects that no list names yet.
+    priv dead: Vec<norma.core.ObjectId>
+    /// Waits for a commit. The writer lands it or refuses it.
+    priv offer: Option<norma.core.Change>
+    pub reacher: Reacher
+    /// Set to scan again at once.
+    pub hurry: bool
+    priv scanned_at: Option<i64>
+}
+
+pub fn Cleaner.new() -> Cleaner {
+    Cleaner {
+        waits: Waits.new(), lists: Map.new(), emptied: Set.new(), cursor: (norma.core.Seq { n: 0 }, 0), phase: .Idle,
+        scan: Scan.new(0), dead: [], offer: .None, reacher: Reacher.new(), hurry: false, scanned_at: .None,
+    }
+}
+
+/// Call this with roots that are known to be applied. An entry that this process hasn't seen before
+/// starts its wait now. `settled` means that the last change from `ready` has landed or was refused.
+pub fn Cleaner.observe(mut c: Cleaner, r: norma.core.Root, now: i64, settled: bool) {
+    c.waits.see(r.condemned, now)
+    let live: Set<norma.core.Seq> = Set.new()
+    for x in r.condemned { let _ = live.insert(x.seq) }
+    let gone = [s for s in c.lists.keys() if !live.contains(s)]
+    for s in gone {
+        let _ = c.lists.remove(s)
+        let _ = c.emptied.remove(s)
+    }
+    // Landed or refused: either way it is over, and what is still dead gets offered again.
+    if settled { c.offer = .None }
+}
+
+/// Adds the edits for the next commit: finished lists go, and new garbage is condemned.
+pub fn Cleaner.ready(c: Cleaner, mut change: norma.core.Change) {
+    c.emptied.for_each { s => change.edits.push(.ShrinkCondemned { seq: s, left: .None }) }
+    if c.offer is .Some(o) { add_to(o, mut change) }
+}
+
+/// One piece of work. False if there is nothing to do now. `r` is the root last observed.
+pub fn Cleaner.step(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Jobs, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
+{
+    for x in r.condemned {
+        if c.lists.contains(x.seq) { continue }
+        c.lists.insert(x.seq, x.objects.rows(ns)?)
+        return true
+    }
+    if c.delete_some(ns, r)? { return true }
+    if c.offer_list(ns, r)? { return true }
+    c.scan_some(ns, r)?
+}
+
+/// Deletes a few objects of a list whose wait is over.
+priv fn Cleaner.delete_some(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
+    needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.StoreError }
+{
+    let now = norma.core.Timer.now_ns()
+    for x in r.condemned {
+        if c.emptied.contains(x.seq) || !c.waits.is_over(x.seq, now) { continue }
+        let .Some(ids) = c.lists.get_cloned(x.seq) else { continue }
+        if c.cursor.0 != x.seq { c.cursor = (x.seq, 0) }
+        let end = std.num.min(c.cursor.1 + DELETES, ids.len())
+        for i in c.cursor.1..end {
+            norma.core.ObjectStore.delete(ids[i].key(ns))?
+            c.cursor = (x.seq, i + 1)
+        }
+        // S3 lists and reads are consistent after a delete, so the objects are gone.
+        if end == ids.len() { let _ = c.emptied.insert(x.seq) }
+        return true
+    }
+    false
+}
+
+/// Prepares a list of garbage for the next commit.
+priv fn Cleaner.offer_list(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
+    needs { norma.core.WriterUploads } fails { norma.core.Fault }
+{
+    if c.offer is .Some(_) || c.dead.len() == 0 || r.condemned.len() >= LISTS_BUSY { return false }
+    let listed: Set<norma.core.ObjectId> = Set.new()
+    c.lists.for_each { _, ids => for id in ids { let _ = listed.insert(id) } }
+    c.dead.retain { id => !listed.contains(id) }
+    if c.dead.len() == 0 { return true }
+    let some: Vec<norma.core.ObjectId> = [c.dead[i] for i in 0..std.num.min(c.dead.len(), LIST_MAX)]
+    let o = norma.core.Change { edits: [], uploads: [] }
+    if some.len() <= INLINE_LIST { o.edits.push(.Condemn(.Here(some))) } else {
+        let page = norma.core.WriterUploads.put(ns, norma.core.encode_object<Vec<norma.core.ObjectId>>(.Page, some))?
+        o.uploads.push(page)
+        o.edits.push(.Condemn(.Pages([page])))
+    }
+    c.offer = .Some(o)
+    true
+}
+
+/// Reads one page of the bucket, or judges a finished pass.
+priv fn Cleaner.scan_some(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Jobs, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
+{
+    let phase = c.phase.clone()
+    match phase {
+        .Idle => {
+            let now = norma.core.Timer.now_ns()
+            let due = match c.scanned_at { .Some(at) => now - at >= SCAN_EVERY_NS, .None => true }
+            if !due && !c.hurry { return false }
+            c.hurry = false
+            c.scanned_at = .Some(now)
+            c.scan = Scan.new(now)
+            c.phase = .Objects { after: "" }
+        },
+        .Objects { after } => {
+            let page = norma.core.ObjectStore.list(norma.core.objects_prefix(ns), after, PAGE)?
+            for x in page.items {
+                match norma.core.ObjectId.parse(ns, x.key) {
+                    .Some(id) => { let _ = c.scan.found.insert(id) },
+                    .None => c.scan.strange += 1,
+                }
+            }
+            c.phase = match page.next { .Some(next) => .Objects { after: next.clone() }, .None => .Uploads { after: .None } }
+        },
+        .Uploads { after } => {
+            let page = norma.core.ObjectStore.list_uploads(norma.core.objects_prefix(ns), after, PAGE)?
+            for u in page.items { c.scan.uploads.push(u.clone()) }
+            c.phase = match page.next { .Some(next) => .Uploads { after: .Some(next.clone()) }, .None => .Judge }
+        },
+        .Judge => {
+            c.judge(ns, r)?
+            c.phase = .Idle
+        },
+    }
+    true
+}
+
+/// Decides what is dead. **The order matters:** the listing came first, then the pending objects, and
+/// the root last. An object that was listed, isn't pending and isn't reached will never be reached.
+priv fn Cleaner.judge(mut c: Cleaner, ns: str, r: norma.core.Root)
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Jobs }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
+{
+    let pending: Set<norma.core.ObjectId> = Set.new()
+    let mine = norma.core.WriterUploads.pending(ns)?
+    for id in mine { let _ = pending.insert(id) }
+    let jobs = norma.core.Jobs.pending(ns)
+    for id in jobs { let _ = pending.insert(id) }
+    let doubtful: Vec<norma.core.ObjectId> = []
+    c.scan.found.for_each { id => if !pending.contains(id) { doubtful.push(id) } }
+    doubtful.retain { id => !norma.core.Jobs.may_upload(ns, id) }
+    // As stored, because pages count.
+    let bytes = norma.core.ObjectStore.get(norma.core.root_key(ns), .All)?
+    let root = norma.core.Root.decode(bytes.body)?
+    let reached = c.reacher.reach(ns, root)?
+    c.reacher.trim(reached)
+    let listed: Set<norma.core.ObjectId> = Set.new()
+    for x in root.condemned {
+        let ids = x.objects.rows(ns)?
+        for id in ids { let _ = listed.insert(id) }
+    }
+    // A higher epoch means that another node is the writer now. Its uploads aren't ours to judge.
+    c.dead = [id for id in doubtful if !reached.contains(id) && !listed.contains(id) && id.epoch.n <= r.epoch.n]
+    c.dead.sort()
+    for u in c.scan.uploads {
+        let .Some(id) = norma.core.ObjectId.parse(ns, u.key) else { continue }
+        if id.epoch.n > r.epoch.n || pending.contains(id) || norma.core.Jobs.may_upload(ns, id) { continue }
+        norma.core.ObjectStore.abort_upload(u.key, u.id)?
+    }
+    c.scan.reached = reached
+}
+
+/// The last finished pass, or `None` while one is running or none was made.
+pub fn Cleaner.last_scan(c: Cleaner) -> Option<view Scan> { if c.phase is .Idle && c.scanned_at is .Some(_) { .Some(c.scan) } else { .None } }
+
+/// Whether the last scan began long enough ago for another.
+pub fn Cleaner.rested(c: Cleaner, now: i64) -> bool { match c.scanned_at { .Some(at) => now - at >= HURRY_NS, .None => true } }

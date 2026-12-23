@@ -1,0 +1,395 @@
+/// The background work of one purge, from its first commit to `complete` (architecture, section 7).
+///
+/// [[PurgeWork]] is a plain value that does one short piece of work per call. All of it lives in
+/// memory: after a takeover the new writer starts the current stage again, which is slower but safe.
+namespace norma.lifecycle
+
+/// What a purge learns while it runs.
+pub struct PurgeWork {
+    // Stage `Started`: the relation parts still to read, and the numbers found in them.
+    priv started: bool
+    priv todo: Vec<norma.core.Part>
+    priv more: Vec<norma.core.RecNo>
+    priv searched: bool
+    /// When this process first saw the root with every record of the purge.
+    priv hidden_from: Option<i64>
+    // Stage `Rewriting`: objects without purged rows, and what replaces the others.
+    priv clean: Set<norma.core.ObjectId>
+    priv replaced: Map<norma.core.ObjectId, Vec<norma.core.Part>>
+    /// Uploads that no root refers to yet.
+    priv loose: Vec<norma.core.ObjectRef>
+    // Stage `Waiting`: uploads from before, when they had all ended, and what may still hold rows.
+    priv before: Option<Set<norma.core.ObjectId>>
+    priv quiet_from: Option<i64>
+    priv left: Option<Set<norma.core.ObjectId>>
+    priv left_uploads: Set<str>
+    priv scan_used: i64
+    priv offer: Option<norma.core.Change>
+    pub waiting_for: Vec<norma.core.WaitingFor>
+}
+
+pub fn PurgeWork.new() -> PurgeWork {
+    PurgeWork {
+        started: false, todo: [], more: [], searched: false, hidden_from: .None, clean: Set.new(), replaced: Map.new(), loose: [],
+        before: .None, quiet_from: .None, left: .None, left_uploads: Set.new(), scan_used: -1, offer: .None, waiting_for: [],
+    }
+}
+
+pub fn PurgeWork.ready(w: PurgeWork, mut change: norma.core.Change) { if w.offer is .Some(o) { add_to(o, mut change) } }
+
+/// The last offer has landed or was refused, and `r` shows which.
+pub fn PurgeWork.settle(mut w: PurgeWork, r: norma.core.Root)
+    requires r.is_loaded()
+{
+    let .Some(o) = w.offer.clone() else { return }
+    w.offer = .None
+    let now = snapshots_of(r)
+    let landed = true
+    for e in o.edits { if e is .SwapSnapshot { was, .. } { if now.contains(was) { landed = false } } }
+    if landed {
+        w.loose.retain { x => !o.uploads.contains(x) }
+        return
+    }
+    // The writer has given up the uploads, so nothing may refer to them any more.
+    w.loose.retain { x => !o.uploads.contains(x) }
+    let bad: Vec<norma.core.ObjectId> = []
+    w.replaced.for_each { was, parts => if (parts.any { p => o.uploads.contains(p.object) }) { bad.push(was) } }
+    for id in bad { let _ = w.replaced.remove(id) }
+}
+
+pub fn is_done(p: norma.core.Purge) -> bool { p.stage == .Complete || p.stage == .Declared }
+
+/// One piece of work. False if there is nothing to do now. `r` is the newest applied root, and `p` its
+/// purge that this work belongs to.
+pub fn PurgeWork.step(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.core.Purge, mut c: Cleaner) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError }
+    requires r.is_loaded()
+{
+    if w.offer is .Some(_) { return false }
+    match p.stage {
+        .Started => w.hide(ns, r, p)?,
+        .Hidden | .Rewriting => w.rewrite(ns, r, p, mut c)?,
+        .Waiting => w.wait(ns, r, p, mut c)?,
+        .Complete | .Declared => {
+            w.waiting_for = []
+            w.shrink(r, p)
+        },
+    }
+}
+
+priv fn PurgeWork.propose(mut w: PurgeWork, p: norma.core.Purge) { w.offer = .Some(norma.core.Change { edits: [.SetPurge(p.clone())], uploads: [] }) }
+
+/// Finds the relations that lead to a purged node, reports them to the root, and then waits until no
+/// reader can still use an older root.
+priv fn PurgeWork.hide(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.core.Purge) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Timer, norma.core.PartBuilder }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.BuildError }
+    requires r.is_loaded()
+{
+    w.waiting_for = [.Rewrite, .Leases]
+    if !w.started {
+        w.started = true
+        let groups = all_parts(ns, r)?
+        for g in groups { for x in g.parts { if x.kind == .RelationsOut || x.kind == .RelationsIn { w.todo.push(x.clone()) } } }
+        return true
+    }
+    let known = p.records.rows(ns)?
+    let purged = norma.core.RecordSet.of(known)
+    if w.todo.len() > 0 {
+        let part = w.todo[w.todo.len() - 1].clone()
+        let bytes = norma.core.read_object(ns, part.object)?
+        let kind = part.kind
+        // Rows come under the number of the node at the other end, so both kinds are read.
+        let rows = norma.core.PartBuilder.filed(kind, norma.core.PartInput { part: part.clone(), bytes, dead: norma.core.RecordSet.new() })?
+        for f in rows { if purged.contains(norma.core.RecNo { n: f.under }) && !purged.contains(f.rec) { w.more.push(f.rec) } }
+        w.todo.truncate(w.todo.len() - 1)
+        return true
+    }
+    if !w.searched {
+        w.more.sort()
+        w.more.dedup()
+        w.more.retain { x => !purged.contains(x) }
+        if w.more.len() == 0 {
+            w.searched = true
+            w.hidden_from = .Some(norma.core.Timer.now_ns())
+            return true
+        }
+        let all = known.clone()
+        for x in w.more { all.push(x) }
+        all.sort()
+        let q = p.clone()
+        let change = norma.core.Change { edits: [], uploads: [] }
+        q.count = all.len()
+        q.records = paged<norma.core.RecNo>(ns, all, mut change.uploads)?
+        change.edits.push(.SetPurge(q))
+        for b in r.branches.here() { change.edits.push(.NewContent(b.no)) }
+        w.offer = .Some(change)
+        return true
+    }
+    let since = w.hidden_from ?? norma.core.Timer.now_ns()
+    if norma.core.Timer.now_ns() - since < norma.core.WAIT_NS { return false }
+    let q = p.clone()
+    q.stage = .Rewriting
+    q.hidden = .Some(norma.core.Timer.wall_ns())
+    w.propose(q)
+    true
+}
+
+/// Whether some purged record could be in a part with this range of numbers.
+priv fn in_range(recs: [norma.core.RecNo], first: norma.core.RecNo, last: norma.core.RecNo) -> bool {
+    let lo: u64 = 0
+    let hi = recs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if recs[mid].n < first.n { lo = mid + 1 } else { hi = mid }
+    }
+    lo < recs.len() && recs[lo].n <= last.n
+}
+
+/// Rewrites one part, or one manifest whose parts are all ready.
+///
+/// Once a root reaches no purged row, no later one does: every later part is made from clean ones,
+/// because a job whose base manifest was replaced is refused.
+priv fn PurgeWork.rewrite(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.core.Purge, mut c: Cleaner) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.PartBuilder, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError }
+    requires r.is_loaded()
+{
+    w.waiting_for = [.Rewrite]
+    let recs = p.records.rows(ns)?
+    recs.sort()
+    for ref in snapshots_of(r) {
+        if w.clean.contains(ref.id) { continue }
+        let m = read_manifest(ns, ref)?
+        let parts = m.parts.rows(ns)?
+        for x in parts {
+            if w.clean.contains(x.object.id) || w.replaced.contains(x.object.id) { continue }
+            if !in_range(recs, x.first, x.last) { let _ = w.clean.insert(x.object.id); continue }
+            match rewrite_part(ns, x, recs, m.settings)? {
+                .None => { let _ = w.clean.insert(x.object.id) },
+                .Some(new) => {
+                    for n in new {
+                        w.loose.push(n.object)
+                        let _ = w.clean.insert(n.object.id)
+                    }
+                    w.replaced.insert(x.object.id, new)
+                },
+            }
+            return true
+        }
+        w.rewrite_manifest(ns, r, p, recs, ref, m, parts, mut c)?
+        return true
+    }
+    // Everything that the root reaches is clean. Backups made since the purge began may not be.
+    if w.loose.len() > 0 {
+        norma.core.WriterUploads.drop(ns, w.loose)
+        w.loose = []
+    }
+    let q = p.clone()
+    q.stage = .Waiting
+    let change = norma.core.Change { edits: [.SetPurge(q)], uploads: [] }
+    for b in r.backups { change.edits.push(.SwapBackup { was: b.object, now: .None }) }
+    w.offer = .Some(change)
+    true
+}
+
+/// The part without its purged rows, masked ones included. `None` if it has none of them.
+priv fn rewrite_part(ns: str, x: norma.core.Part, recs: [norma.core.RecNo], settings: norma.core.Settings) -> Option<Vec<norma.core.Part>>
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.PartBuilder }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.BuildError }
+{
+    let bytes = norma.core.read_object(ns, x.object)?
+    let bare = x.clone()
+    bare.mask = .None
+    let kind = x.kind
+    let built = norma.core.PartBuilder.merge(kind, x.shard, [norma.core.PartInput { part: bare, bytes, dead: norma.core.RecordSet.of(recs) }], settings)?
+    let rows: u64 = 0
+    for b in built { rows += b.rows }
+    if rows == x.rows { return .None }
+    let out: Vec<norma.core.Part> = []
+    for b in built {
+        if b.rows == 0 { continue }
+        let object = norma.core.WriterUploads.put(ns, norma.core.seal(.Part, b.bytes))?
+        let directory = b.directory
+        directory.at += norma.core.ENVELOPE_LEN
+        out.push(norma.core.Part {
+            kind: b.kind, shard: b.shard, job: x.job, object, directory, rows: b.rows, first: b.first, last: b.last,
+            cluster: b.cluster, space: b.space.clone(), mask: .None, text: b.text,
+        })
+    }
+    .Some(out)
+}
+
+/// How many of these records the snapshot shows.
+priv fn live_count(ns: str, m: norma.core.Manifest, parts: [norma.core.Part], recs: [norma.core.RecNo]) -> u64
+    needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
+{
+    let places = m.blocks.rows(ns)?
+    let by_shard: Map<norma.core.ShardNo, Vec<norma.core.RecNo>> = Map.new()
+    let home: Map<u32, norma.core.ShardNo> = Map.new()
+    for b in places { home.insert(b.block, b.shard) }
+    for x in recs {
+        let .Some(s) = home.get_cloned(x.block()) else { continue }
+        let some = by_shard.get_cloned(s) ?? []
+        some.push(x)
+        by_shard.insert(s, some)
+    }
+    let n: u64 = 0
+    for s in by_shard.keys() {
+        let view = norma.core.ShardView {
+            namespace_name: ns.clone(), shard: s, seq: m.seq, settings: m.settings.clone(), parts: [x.clone() for x in parts if x.shard == s],
+            clusters: [], tail: [], blocks: [b.block for b in places if b.shard == s], tail_acls: norma.core.TailAcls.new(),
+        }
+        let found = norma.core.RecordIndex.records(view, by_shard.get_cloned(s) ?? [], false)?
+        for x in found { if x is .Some(_) { n += 1 } }
+    }
+    n
+}
+
+/// Offers a manifest without any trace of the purged records, or notes that this one is clean.
+priv fn PurgeWork.rewrite_manifest(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.core.Purge, recs: [norma.core.RecNo], was: norma.core.ObjectRef, m: norma.core.Manifest, parts: [norma.core.Part], mut c: Cleaner)
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError }
+    requires r.is_loaded()
+{
+    let purge = p.load(ns)?
+    let dirty = false
+    let next: Vec<norma.core.Part> = []
+    let used: Vec<norma.core.ObjectRef> = []
+    for x in parts {
+        let .Some(new) = w.replaced.get_cloned(x.object.id) else { next.push(x.clone()); continue }
+        dirty = true
+        for n in new {
+            // The mask holds record numbers only, and hides the same rows in the new part.
+            next.push(norma.core.Part { mask: x.mask, ..n.clone() })
+            used.push(n.object)
+        }
+    }
+    let changes: Vec<norma.core.ChangeList> = []
+    let old_changes = m.changes.rows(ns)?
+    for x in old_changes {
+        // Lists from after the purge can only name records that were made since.
+        let kept = [id.clone() for id in x.deleted if x.seq.n > p.seq.n || !purge.names(id)]
+        if kept.len() < x.deleted.len() { dirty = true }
+        changes.push(norma.core.ChangeList { seq: x.seq, changed: x.changed.clone(), deleted: kept })
+    }
+    let last = m.last_acls.rows(ns)?
+    let kept = [x for x in last if !purge.records.contains(x.rec)]
+    if kept.len() < last.len() { dirty = true }
+    if !dirty { let _ = w.clean.insert(was.id); return }
+    // A new part that an earlier commit brought in may be gone again. Then it can't be referred to.
+    let reached = c.reacher.reach(ns, r)?
+    let lost = false
+    for x in parts {
+        for n in w.replaced.get_cloned(x.object.id) ?? [] {
+            if !w.loose.contains(n.object) && !reached.contains(n.object.id) { let _ = w.replaced.remove(x.object.id); lost = true }
+        }
+    }
+    if lost { return }
+    let change = norma.core.Change { edits: [], uploads: [x for x in used if w.loose.contains(x)] }
+    let new = m.clone()
+    new.records = m.records - std.num.min(m.records, live_count(ns, m, parts, recs)?)
+    new.text = text_totals(next, m.text.len())
+    new.parts = paged<norma.core.Part>(ns, next, mut change.uploads)?
+    new.changes = paged<norma.core.ChangeList>(ns, changes, mut change.uploads)?
+    new.last_acls = paged<norma.core.LastAcl>(ns, kept, mut change.uploads)?
+    let now = norma.core.WriterUploads.put(ns, norma.core.encode_object<norma.core.Manifest>(.Manifest, new))?
+    change.uploads.push(now)
+    change.edits.push(.SwapSnapshot { was, now })
+    let _ = w.clean.insert(now.id)
+    w.offer = .Some(change)
+}
+
+priv fn text_totals(parts: [norma.core.Part], shards: u64) -> Vec<norma.core.TextTotals> {
+    let out: Vec<norma.core.TextTotals> = [norma.core.TextTotals { passages: 0, length: 0 } for _ in 0..shards]
+    for p in parts {
+        let s = p.shard.n.to_u64()
+        if p.kind != .Text || s >= shards { continue }
+        out[s].passages += p.text.passages
+        out[s].length += p.text.length
+    }
+    out
+}
+
+/// The completion check. The purge is complete only when nothing that could hold its records is left
+/// anywhere that this system can reach.
+priv fn PurgeWork.wait(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.core.Purge, mut c: Cleaner) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
+{
+    let now = norma.core.Timer.now_ns()
+    let open: Vec<norma.core.WaitingFor> = []
+    let info = norma.core.ObjectStore.bucket_info()?
+    // A bucket never goes back to `Off`, so `Off` also means that no old versions exist.
+    if info.versioning != .Off || info.object_lock { open.push(.BucketVersioning) }
+    if r.open_logs.len() > 0 { open.push(.OpenNodes) }
+    if !norma.core.WriterLog.erased_before(ns, p.seq) { open.push(.LocalLog) }
+    let late = match r.uploads_until { .Some(at) => norma.core.Timer.wall_ns() < at, .None => false }
+    if late { open.push(.Credentials) } else { w.quiet(ns, now)? }
+    if !w.listing(now, c) {
+        open.push(.Listing)
+        if !late { c.hurry = true }
+    }
+    let same = open == w.waiting_for
+    w.waiting_for = open.clone()
+    if open.len() > 0 { return !same }
+    let q = p.clone()
+    q.stage = if p.declared.len() > 0 { .Declared } else { .Complete }
+    q.completed = .Some(norma.core.Timer.wall_ns())
+    w.propose(q)
+    true
+}
+
+/// Notes when every upload that began before the last rewrite has ended.
+priv fn PurgeWork.quiet(mut w: PurgeWork, ns: str, now: i64) needs { norma.core.WriterUploads, norma.core.Jobs } fails { norma.core.Fault } {
+    if w.quiet_from is .Some(_) { return }
+    let pending = norma.core.WriterUploads.pending(ns)?
+    pending.append_move(norma.core.Jobs.pending(ns))
+    match w.before {
+        .None => {
+            let all: Set<norma.core.ObjectId> = Set.new()
+            for id in pending { let _ = all.insert(id) }
+            w.before = .Some(all)
+        },
+        .Some(before) => { if !(pending.any { id => before.contains(id) }) { w.quiet_from = .Some(now) } },
+    }
+}
+
+/// Whether the bucket holds nothing any more that was there, and unreachable, when the rewrite was
+/// done. It needs two passes at least: one that lists such objects, and one that finds them gone.
+priv fn PurgeWork.listing(mut w: PurgeWork, now: i64, c: Cleaner) -> bool {
+    let done = match w.left { .Some(left) => left.len() == 0 && w.left_uploads.len() == 0, .None => false }
+    if done { return true }
+    let .Some(quiet) = w.quiet_from else { return false }
+    let .Some(scan) = c.last_scan() else { return false }
+    // A request that was cancelled may still arrive for a while.
+    if scan.started_ns < quiet + norma.core.WAIT_NS || scan.started_ns == w.scan_used || scan.started_ns > now { return false }
+    w.scan_used = scan.started_ns
+    let still: Set<norma.core.ObjectId> = Set.new()
+    let uploads: Set<str> = Set.new()
+    match w.left {
+        .None => {
+            scan.found.for_each { id => if !scan.reached.contains(id) { let _ = still.insert(id) } }
+            for u in scan.uploads { let _ = uploads.insert(u.id.clone()) }
+        },
+        .Some(left) => {
+            left.for_each { id => if scan.found.contains(id) && !scan.reached.contains(id) { let _ = still.insert(id) } }
+            for u in scan.uploads { if w.left_uploads.contains(u.id) { let _ = uploads.insert(u.id.clone()) } }
+        },
+    }
+    w.left = .Some(still)
+    w.left_uploads = uploads
+    match w.left { .Some(left) => left.len() == 0 && w.left_uploads.len() == 0, .None => false }
+}
+
+/// Once every write from before the purge is refused by its age, the numbers and hashes can go too.
+priv fn PurgeWork.shrink(mut w: PurgeWork, r: norma.core.Root, p: norma.core.Purge) -> bool {
+    let empty = p.records == .Here([]) && p.ids == .Here([])
+    if empty || !may_forget(r, p) { return false }
+    let q = p.clone()
+    q.records = .Here([])
+    q.ids = .Here([])
+    w.propose(q)
+    true
+}
