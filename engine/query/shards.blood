@@ -40,18 +40,18 @@ pub fn check_all(s: Snapshot, q: Query, recs: [norma.core.RecNo], results: bool)
 }
 
 /// The records behind these proofs, in the order asked.
-pub fn fetch(s: Snapshot, recs: [norma.core.Seen]) -> Vec<Option<norma.core.Record>> needs { norma.core.RecordIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
-    let by_shard = all_of(std.tasks.par_map(shard_list(s)) { k => try fetch_own(s, recs, k) })?
+pub fn fetch(s: Snapshot, recs: [norma.core.Seen], vectors: bool) -> Vec<Option<norma.core.Record>> needs { norma.core.RecordIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let by_shard = all_of(std.tasks.par_map(shard_list(s)) { k => try fetch_own(s, recs, vectors, k) })?
     let out: Vec<Option<norma.core.Record>> = [.None for _ in recs]
     for one in move by_shard { for (i, r) in move one { out[i] = r } }
     out
 }
 
-priv fn fetch_own(s: Snapshot, recs: [norma.core.Seen], shard: u64) -> Vec<(u64, Option<norma.core.Record>)> needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
+priv fn fetch_own(s: Snapshot, recs: [norma.core.Seen], vectors: bool, shard: u64) -> Vec<(u64, Option<norma.core.Record>)> needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
     let at = [i for i in 0..recs.len() if s.state.shard_of(recs[i].no()) == shard]
     if at.len() == 0 { return [] }
     let mine: Vec<norma.core.RecNo> = [recs[i].no() for i in at]
-    let got = norma.core.RecordIndex.records(s.state.shards[shard], mine)?
+    let got = norma.core.RecordIndex.records(s.state.shards[shard], mine, vectors)?
     if got.len() != at.len() { fail .Damaged(norma.core.Damaged { what: "a shard answered for another number of records" }) }
     let out: Vec<(u64, Option<norma.core.Record>)> = []
     let n: u64 = 0
@@ -73,7 +73,7 @@ pub fn find_ids(s: Snapshot, ids: [norma.core.PublicId]) -> Vec<Option<norma.cor
 
 /// Records by public ID, `None` for one that is missing or hidden. The two give the same answer. A relation also needs
 /// both its ends to be visible.
-pub fn get(s: Snapshot, q: Query, ids: [norma.core.PublicId], results: bool) -> Vec<Option<(norma.core.Seen, norma.core.Record)>>
+pub fn get(s: Snapshot, q: Query, ids: [norma.core.PublicId], results: bool, vectors: bool = false) -> Vec<Option<(norma.core.Seen, norma.core.Record)>>
     needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
     let numbers = find_ids(s, ids)?
@@ -87,7 +87,7 @@ pub fn get(s: Snapshot, q: Query, ids: [norma.core.PublicId], results: bool) -> 
     let proofs: Vec<norma.core.Seen> = []
     for n in at { if seen[n] is .Some(x) { proofs.push(x) } }
     let n: u64 = 0
-    for r in move fetch(s, proofs)? {
+    for r in move fetch(s, proofs, vectors)? {
         // A damaged index could name another record, whose permission check says nothing about this one.
         if r is .Some(x) { if x.id == ids[known[at[n]]] { out[known[at[n]]] = .Some((proofs[n], x.clone())) } }
         n += 1
@@ -118,9 +118,18 @@ pub fn ends_seen(s: Snapshot, q: Query, ids: [norma.core.PublicId]) -> Vec<bool>
     out
 }
 
-/// One hop over all shards, for the graph steps.
-pub layer norma.graph.Shards.Pinned(s: view Snapshot, q: view Query): norma.graph.Shards needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } {
+/// One hop over all shards.
+pub fn hop_all(s: Snapshot, q: Query, ask: norma.core.HopAsk) -> Vec<norma.core.HopReply>
+    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    all_of(std.tasks.par_map(shard_list(s)) { k => try on_shard(s, q, k) { view, _, scope => try norma.core.GraphIndex.hop(view, ask, scope, q.deadline) } })?
+}
+
+/// The same for the graph steps, one shard after another: Blood lets no layer that borrows its state start tasks.
+pub layer norma.graph.Shards.Pinned(s: view Snapshot, q: view Query): norma.graph.Shards needs { norma.core.GraphIndex, norma.core.Permissions } {
     fn hop(ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> fails { norma.core.IndexError } {
-        all_of(std.tasks.par_map(shard_list(s)) { k => try on_shard(s, q, k) { view, _, scope => try norma.core.GraphIndex.hop(view, ask, scope, q.deadline) } })?
+        let out: Vec<norma.core.HopReply> = []
+        for k in 0..s.state.shards.len() { out.push(on_shard(s, q, k) { view, _, scope => try norma.core.GraphIndex.hop(view, ask, scope, q.deadline) }?) }
+        out
     }
 }

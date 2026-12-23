@@ -5,7 +5,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "norma.core", source: .Path { path: "../core" } }
-        Dep { name: "norma.query", source: .Path { path: "../query" } }
+        Dep { name: "norma.query", source: .Path { path: "../query" }, caps: [.Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]

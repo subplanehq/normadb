@@ -1,0 +1,131 @@
+namespace norma.query
+
+priv fn vector(x: f32, y: f32) -> norma.core.DenseVector { norma.core.DenseVector { space: "text", values: [x, y] } }
+
+/// People, companies and passages. The board alone sees the merger and what mentions it.
+priv fn company(spread: u64) -> Town {
+    let w = town(spread)
+    let ann = norma.core.Record.entity(id("Person/ann"))
+    ann.body = .Entity { aliases: ["Ann Li"] }
+    ann.properties = [norma.core.Property { name: "city", value: .Text("Tunis") }]
+    w.add(ann, STAFF)
+    w.add(norma.core.Record.entity(id("Person/bob")), STAFF)
+    w.add(norma.core.Record.entity(id("Company/acme")), STAFF)
+    w.add(norma.core.Record.entity(id("Org/group")), STAFF)
+    w.add(norma.core.Record.entity(id("Company/secret")), BOARD)
+    let p = norma.core.Record.passage(id("Passage/1"), "Ann Li signed the supplier contract")
+    p.vectors = [vector(1.0, 0.0)]
+    w.add(p, STAFF)
+    let r = norma.core.Record.passage(id("Passage/2"), "supplier list")
+    r.vectors = [vector(0.6, 0.8)]
+    w.add(r, STAFF)
+    let hidden = norma.core.Record.passage(id("Passage/3"), "supplier contract of the merger")
+    hidden.vectors = [vector(5.0, 5.0)]
+    w.add(hidden, BOARD)
+    w.link("Person/ann", "works_at", "Company/acme", STAFF)
+    w.link("Person/bob", "works_at", "Company/secret", STAFF)
+    w.link("Company/acme", "part_of", "Org/group", STAFF)
+    w.link("Passage/1", "mentions", "Person/ann", STAFF)
+    w
+}
+
+priv fn request(text: str) -> SearchRequest { SearchRequest { text: .Some(norma.core.TextQuery { text: text.clone(), fields: [], match_all: false }), ..SearchRequest.empty() } }
+
+const LATER: norma.core.Deadline = norma.core.Deadline { at_ns: 1_000_000_000_000 }
+
+/// Runs a search with the test indexes, and gives the IDs in order.
+priv fn answers(w: Town, shards: u16, groups: [str], r: SearchRequest) -> str
+    needs {
+        norma.core.VectorIndex, norma.core.TextIndex, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions,
+        norma.core.Ontologies, norma.core.Timer, norma.core.Blocks, std.tasks.Tasks,
+    }
+{
+    try {
+        r.check()?
+        let s = w.snapshot(shards, true)?
+        let a = search(s, .Some(groups.to_vec()), r, LATER)?
+        let out: Vec<str> = []
+        for x in a.results {
+            let line = x.record.id.text()
+            for p in x.paths { line.push(" <"); for s in p.steps { line.push(" ${s.from.text()}") }; line.push(">") }
+            out.push(line)
+        }
+        std.text.join(out, ", ")
+    } catch { norma.core.Fault { code, field, message, .. } => "${code} $field $message" }
+}
+
+test "text, aliases and vectors are fused, and hidden records stay out" {
+    provide { norma.core.Timer.Sim(1), norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.VectorIndex.Plain, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live } {
+        let w = company(3)
+        let r = request("Ann Li contract")
+        r.vectors = [Dense { vector: vector(1.0, 0.0) }]
+        for shards in [1u16, 2, 5] {
+            assert answers(w, shards, ["staff"], r) == "Passage/1, Person/ann, Passage/2"
+            assert answers(w, shards, ["board"], r).contains("Passage/3")
+            assert answers(w, shards, [], r) == ""
+        }
+    }
+}
+
+test "expansion finds neighbours and says how, without stepping through hidden records" {
+    provide { norma.core.Timer.Sim(1), norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.VectorIndex.Plain, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live } {
+        let w = company(4)
+        let r = request("signed")
+        r.expand = .Some(Expand { hops: 2, relations: [] })
+        let one = answers(w, 1, ["staff"], r)
+        assert one == "Passage/1, Person/ann < Passage/1>, Company/acme < Passage/1 Person/ann>"
+        assert answers(w, 4, ["staff"], r) == one
+        let from_bob = SearchRequest.empty()
+        from_bob.start = [id("Person/bob")]
+        assert answers(w, 2, ["staff"], from_bob) == ""
+        assert answers(w, 2, ["board"], from_bob) == "Company/secret < Person/bob>"
+    }
+}
+
+test "chains follow every step, and the path lists them" {
+    provide { norma.core.Timer.Sim(1), norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.VectorIndex.Plain, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live } {
+        let r = SearchRequest.empty()
+        r.start = [id("Company/acme")]
+        r.chains = .Some(Chains { relations: ["part_of"] })
+        assert answers(company(2), 2, ["staff"], r) == "Org/group < Company/acme>"
+        r.chains = .Some(Chains { relations: ["works_at"] })
+        assert answers(company(2), 2, ["staff"], r).contains("doesn't mark")
+    }
+}
+
+test "types include subtypes, filters use the ontology, and unknown names are errors" {
+    provide { norma.core.Timer.Sim(1), norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.VectorIndex.Plain, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live } {
+        let w = company(3)
+        let r = SearchRequest.empty()
+        r.start = [id("Person/ann")]
+        r.types = ["Org"]
+        assert answers(w, 2, ["staff"], r) == "Company/acme < Person/ann>"
+        r.types = ["Persn"]
+        assert answers(w, 2, ["staff"], r).contains("no type `Persn`")
+        let f = request("Ann Li")
+        f.filter = .Some(.Is { field: "city", op: .Eq, value: .Text("Tunis") })
+        assert answers(w, 2, ["staff"], f) == "Person/ann"
+        f.filter = .Some(.Is { field: "town", op: .Eq, value: .Text("Tunis") })
+        assert answers(w, 2, ["staff"], f).contains("no property `town`")
+        f.filter = .None
+        f.within = .Some(Within { ids: [id("Company/acme")], hops: 1, relations: [] })
+        assert answers(w, 2, ["staff"], f) == "Person/ann"
+    }
+}
+
+test "preferred types come first, and a strict filter keeps only them" {
+    provide { norma.core.Timer.Sim(1), norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.VectorIndex.Plain, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live } {
+        let r = request("Ann Li signed contract")
+        r.answer_types = [Weighted { name: "Person", weight: 9.0 }]
+        assert answers(company(1), 1, ["staff"], r) == "Person/ann, Passage/1"
+        r.answer_types_only = true
+        assert answers(company(1), 1, ["staff"], r) == "Person/ann"
+    }
+}
+
+test "a request without groups is refused where access lists apply" {
+    provide { norma.core.Blocks.Nothing, norma.core.Permissions.Plain } {
+        let s = company(1).snapshot(1, true)?
+        assert (try { let _ = begin(s, .None, LATER)?; "" } catch { norma.core.Fault { code, .. } => "$code" }).contains("GroupsRequired")
+    }
+}

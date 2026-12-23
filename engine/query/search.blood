@@ -59,7 +59,6 @@ pub struct SearchAnswer {
 
 /// How a node was reached, as record numbers. Only results are turned into public IDs.
 priv struct Link { from: norma.core.RecNo, relation: norma.core.RecNo, reverse: bool, to: norma.core.RecNo }
-@derive(Clone)
 priv struct Trail { node: norma.core.RecNo, score: f64, implied: bool, links: Vec<Link> }
 
 /// One ranking to compute. All of them run at the same time.
@@ -165,19 +164,17 @@ priv fn neighbourhood(s: Snapshot, q: Query, w: Within, at: Option<i64>, mut cut
     let front: Vec<norma.core.RecNo> = []
     for x in told(try get(s, q, w.ids, false))? { if x is .Some((seen, _)) { front.push(seen.no()) } }
     let inside = norma.core.RecordSet.of(front)
-    provide { norma.graph.Shards.Pinned(s, q) } {
-        for _ in 0..w.hops {
-            if front.len() == 0 || steps.len() == 0 { break }
-            let ask = norma.core.HopAsk { nodes: front, steps: steps.clone(), per_node: 100_000, budget: 100_000, at }
-            let next: Vec<norma.core.RecNo> = []
-            let read: u64 = 0
-            for reply in told(try norma.graph.Shards.hop(ask))? {
-                for e in reply.edges { if inside.insert(e.node) { next.push(e.node) } }
-                for c in reply.counts { read += c.visible }
-            }
-            if read > 100_000 { cut = true }
-            front = next
+    for _ in 0..w.hops {
+        if front.len() == 0 || steps.len() == 0 { break }
+        let ask = norma.core.HopAsk { nodes: front, steps: steps.clone(), per_node: 100_000, budget: 100_000, at }
+        let next: Vec<norma.core.RecNo> = []
+        let read: u64 = 0
+        for reply in told(try hop_all(s, q, ask))? {
+            for e in reply.edges { if inside.insert(e.node) { next.push(e.node) } }
+            for c in reply.counts { read += c.visible }
         }
+        if read > 100_000 { cut = true }
+        front = next
     }
     let out: Vec<norma.core.RecordSet> = [norma.core.RecordSet.new() for _ in s.state.shards]
     for r in inside.to_vec() { let _ = out[s.state.shard_of(r)].insert(r) }
@@ -252,7 +249,7 @@ pub fn alias_candidates(text: str) -> Vec<(str, u64)> {
     for n in 0..std.num.min(ALIAS_WORDS, words.len()) {
         let len = std.num.min(ALIAS_WORDS, words.len()) - n
         for i in 0..words.len() - len + 1 {
-            let run = std.text.join(words[i..i + len], " ")
+            let run = std.text.join(words[i..i + len].to_vec(), " ")
             if !out.any({ x => x.0 == run }) { out.push((run, len)) }
         }
     }
@@ -322,7 +319,7 @@ priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma
         match e.method {
             .Typed => {
                 let ask = norma.graph.Expand {
-                    seeds: seeds.to_owned(), steps, hops: if e.hops == 2 { .Two } else { .One },
+                    seeds: seeds.to_vec(), steps, hops: if e.hops == 2 { .Two } else { .One },
                     per_node: norma.graph.PerStep(e.per_node.to_u64()), keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
                 }
                 let got = told(try graph_expand(ask))?
@@ -335,12 +332,14 @@ priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma
                         let to = if n + 1 < vias.len() { vias[n + 1].from } else { at.node }
                         links.push(Link { from: vias[n].from, relation: vias[n].relation, reverse: vias[n].step.reverse, to })
                     }
+                    // The way back to a starting node explains nothing.
+                    if links.len() > 0 { if links[0].from == at.node { links = [] } }
                     out.push(Trail { node: at.node, score: at.score, implied: false, links })
                 }
             },
             .PageRank => {
                 let ask = norma.graph.PageRank {
-                    seeds: seeds.to_owned(), steps, restart: 1.0 - e.damping, per_node: norma.graph.PerStep(e.per_node.to_u64()),
+                    seeds: seeds.to_vec(), steps, restart: 1.0 - e.damping, per_node: norma.graph.PerStep(e.per_node.to_u64()),
                     keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
                 }
                 let got = told(try graph_rank(ask))?
@@ -431,11 +430,11 @@ priv fn prefer(s: Snapshot, wanted: [Weighted], mut all: Vec<Candidate>) needs {
 }
 
 /// Fused hits with their records, without those that turn out not to be there or to have a hidden end.
-priv fn load_hits(s: Snapshot, q: Query, move hits: Vec<Fused>) -> Vec<Candidate>
+priv fn load_hits(s: Snapshot, q: Query, move hits: Vec<Fused>, vectors: bool) -> Vec<Candidate>
     needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
     let recs: Vec<norma.core.Seen> = [h.rec for h in hits]
-    let records = fetch(s, recs)?
+    let records = fetch(s, recs, vectors)?
     let ids: Vec<norma.core.PublicId> = []
     for r in records { match r { .Some(x) => ids.push(x.id.clone()), .None => fail .Damaged(norma.core.Damaged { what: "an index names a record that isn't there" }) } }
     let ends = ends_seen(s, q, ids)?
@@ -481,12 +480,12 @@ priv fn path_names(s: Snapshot, q: Query, chosen: [Candidate], trails: [Trail]) 
     for c in chosen { let _ = wanted.insert(c.hit.rec.no()) }
     let all: Set<norma.core.RecNo> = Set.new()
     for t in trails { if wanted.contains(t.node) { for l in t.links { let _ = all.insert(l.from); let _ = all.insert(l.to); let _ = all.insert(l.relation) } } }
-    let recs: Vec<norma.core.RecNo> = all.to_vec()
+    let recs: Vec<norma.core.RecNo> = all.items()
     let seen: Vec<norma.core.Seen> = []
     for x in check_all(s, q, recs, false)? { if x is .Some(y) { seen.push(y) } }
     let out: Map<norma.core.RecNo, norma.core.PublicId> = Map.new()
     let i: u64 = 0
-    for r in fetch(s, seen)? { if r is .Some(x) { out.insert(seen[i].no(), x.id.clone()) }; i += 1 }
+    for r in fetch(s, seen, false)? { if r is .Some(x) { out.insert(seen[i].no(), x.id.clone()) }; i += 1 }
     out
 }
 
@@ -585,7 +584,7 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     if r.answer_types.len() == 0 && !r.kinds.relation { best(mut hits, r.limit.to_u64()) }
     clock.done("fuse", .Some(count))
     let open = q.unfiltered()
-    let chosen = told(try load_hits(s, open, move hits))?
+    let chosen = told(try load_hits(s, open, move hits, r.include.vectors))?
     if r.answer_types.len() > 0 { prefer(s, r.answer_types, mut chosen)? }
     choose(mut chosen, r.limit.to_u64())
 
@@ -599,7 +598,7 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
         let found_by: Vec<FoundBy> = [FoundBy { search: names[p.ranking.to_u64()].0, space: names[p.ranking.to_u64()].1.clone(), rank: p.rank, score: p.raw, added: p.added } for p in c.hit.parts]
         let rec = c.hit.rec.no()
         let restored = match s.later { .Some(now) => now.gone.find(rec) is .Some(_), .None => false }
-        out.push(Found { record: c.record, score: c.hit.score, found_by, paths: paths_of(rec, trails, places), parent: parents[i], linked: linked[i].clone(), restored })
+        out.push(Found { record: c.record, score: c.hit.score, found_by, paths: paths_of(rec, trails, places), parent: parents[i].clone(), linked: linked[i].clone(), restored })
         i += 1
     }
     clock.done("assemble", .Some(out.len()))
@@ -649,11 +648,9 @@ priv fn links_of(s: Snapshot, q: Query, r: SearchRequest, chosen: [Candidate]) -
     let nodes: Vec<norma.core.RecNo> = [c.hit.rec.no() for c in chosen]
     let ask = norma.core.HopAsk { nodes, steps: steps.clone(), per_node: most, budget: 100_000, at: r.valid_at }
     let edges: Vec<(u64, norma.core.Edge)> = []
-    provide { norma.graph.Shards.Pinned(s, q) } {
-        for reply in told(try norma.graph.Shards.hop(ask))? {
-            let at: u64 = 0
-            for c in reply.counts { for e in reply.edges[at..at + c.edges] { edges.push((c.slot / steps.len(), e)) }; at += c.edges }
-        }
+    for reply in told(try hop_all(s, q, ask))? {
+        let at: u64 = 0
+        for c in reply.counts { for e in reply.edges[at..at + c.edges] { edges.push((c.slot / steps.len(), e)) }; at += c.edges }
     }
     edges.sort_by { a, b => a.0.cmp(b.0).then(norma.graph.order(a.1, b.1)) }
     let kept: Vec<(u64, norma.core.Edge)> = []
@@ -679,7 +676,7 @@ pub fn visible_records(s: Snapshot, q: Query, recs: [norma.core.RecNo]) -> Vec<O
     let i: u64 = 0
     for x in check_all(s, q, recs, false)? { if x is .Some(y) { seen.push(y); at.push(i) }; i += 1 }
     let n: u64 = 0
-    for r in fetch(s, seen)? { out[at[n]] = r; n += 1 }
+    for r in fetch(s, seen, false)? { out[at[n]] = r.clone(); n += 1 }
     out
 }
 
