@@ -34,7 +34,7 @@ This table says only what was run. A row changes when a run is recorded here wit
 | 14 | Reorganising one branch changes nothing on another | Every state (S4) | Checker ready |
 | 15 | A merged graph obeys every ontology rule | Every state (S4) | Checker ready for missing ends of relations |
 | 16 | A merge applies every one-sided change and reports every conflict | Every state (S4) | Checker ready |
-| 17 | Checking only the changes equals checking everything | Every state (S4) | No checker yet |
+| 17 | Checking only the changes equals checking everything | Every state (S4) | Random, for the rule check alone: `engine/ontology` compares it with a separate check of the whole graph. Merges don't have a checker yet |
 | 18 | A merge needs both approved versions | Not tested | No checker yet |
 | 19 | Expansion doesn't depend on the number of shards | Random (S4) | No checker yet |
 | 20 | No root shows a purged record | Every state (S4, S8) | Checker ready |
