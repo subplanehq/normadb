@@ -1,0 +1,160 @@
+/// Clean-up and purges of the namespaces that this node writes, behind the services of `norma.core`.
+///
+/// The writer talks to a small **desk** and never waits for storage. One background task per
+/// namespace takes the namespace's [[Keeper]] off its shelf, does one piece of work, and puts it back.
+namespace norma.lifecycle
+
+/// A purge doesn't scan the bucket more often than this.
+priv const HURRY_NS: i64 = 30_000_000_000
+
+/// All the background work of one namespace, as a plain value that a test can drive by hand.
+pub struct Keeper {
+    pub cleaner: Cleaner
+    priv works: Map<norma.core.Id128, PurgeWork>
+    /// Whether the last change is still on its way to a commit.
+    priv sent: bool
+}
+
+pub fn Keeper.new() -> Keeper { Keeper { cleaner: Cleaner.new(), works: Map.new(), sent: false } }
+
+/// `settled` means that the writer took the last change, and that `r` is from after its commit.
+pub fn Keeper.observe(mut k: Keeper, r: norma.core.Root, now: i64, settled: bool)
+    requires r.is_loaded()
+{
+    k.cleaner.observe(r, now, settled)
+    let works: Map<norma.core.Id128, PurgeWork> = Map.new()
+    for p in r.purges {
+        let w = k.works.remove(p.no) ?? PurgeWork.new()
+        if settled { w.settle(r) }
+        works.insert(p.no, w)
+    }
+    k.works = works
+    if settled { k.sent = false }
+}
+
+/// The next change, once, until it is settled.
+pub fn Keeper.ready(mut k: Keeper, r: norma.core.Root, wall_ns: i64) -> Option<norma.core.Change>
+    requires r.is_loaded()
+{
+    if k.sent { return .None }
+    let change = norma.core.Change { edits: expired(r, wall_ns), uploads: [] }
+    k.cleaner.ready(mut change)
+    k.works.for_each { _, w => w.ready(mut change) }
+    if change.edits.len() == 0 { return .None }
+    k.sent = true
+    .Some(change)
+}
+
+/// One piece of work. False if there is nothing to do now.
+pub fn Keeper.step(mut k: Keeper, ns: str, r: norma.core.Root) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError }
+    requires r.is_loaded()
+{
+    // What is offered was made for an older root. Nothing builds on it until it has landed.
+    if k.sent { return false }
+    let busy = false
+    for p in r.purges {
+        let w = k.works.remove(p.no) ?? PurgeWork.new()
+        let more = w.step(ns, r, p, mut k.cleaner) catch { e => { k.works.insert(p.no, w); fail e } }
+        k.works.insert(p.no, w)
+        if more { busy = true; break }
+    }
+    if k.cleaner.hurry && !k.cleaner.rested(norma.core.Timer.now_ns()) { k.cleaner.hurry = false }
+    k.cleaner.step(ns, r)? || busy
+}
+
+pub fn Keeper.waiting_for(k: Keeper, purge: norma.core.Id128) -> Vec<norma.core.WaitingFor> {
+    match k.works.get_view(purge) { .Some(w) => w.waiting_for.clone(), .None => [] }
+}
+
+priv struct Desk {
+    root: norma.core.Root
+    /// Whether `root` hasn't been shown to the keeper.
+    fresh: bool
+    change: Option<norma.core.Change>
+    /// The writer has taken `change`. The next root shows what became of it.
+    taken: bool
+    settled: bool
+    waiting: Map<norma.core.Id128, Vec<norma.core.WaitingFor>>
+}
+
+priv struct Office { desks: Map<str, Desk>, shelf: Map<str, Keeper> }
+
+priv fn Office.observe(mut o: Office, ns: str, root: norma.core.Root) {
+    let d = o.desks.remove(ns) ?? Desk { root: root.clone(), fresh: true, change: .None, taken: false, settled: false, waiting: Map.new() }
+    d.root = root.clone()
+    d.fresh = true
+    if d.taken {
+        d.change = .None
+        d.taken = false
+        d.settled = true
+    }
+    o.desks.insert(ns.clone(), d)
+}
+
+priv fn Office.take(mut o: Office, ns: str) -> Option<norma.core.Change> {
+    let .Some(d) = o.desks.remove(ns) else { return .None }
+    if d.change is .Some(_) { d.taken = true }
+    let c = d.change.clone()
+    o.desks.insert(ns.clone(), d)
+    c
+}
+
+/// What one step needs: the keeper itself, the newest root, whether it is new, and whether the last
+/// change is settled.
+priv struct Shift { keeper: Keeper, root: norma.core.Root, fresh: bool, settled: bool }
+
+priv fn Office.begin(mut o: Office, ns: str) -> Option<Shift> {
+    let .Some(d) = o.desks.remove(ns) else { return .None }
+    let s = Shift { keeper: o.shelf.remove(ns) ?? Keeper.new(), root: d.root.clone(), fresh: d.fresh, settled: d.settled }
+    d.fresh = false
+    d.settled = false
+    o.desks.insert(ns.clone(), d)
+    .Some(s)
+}
+
+priv fn Office.end(mut o: Office, ns: str, move keeper: Keeper, change: Option<norma.core.Change>) {
+    // The namespace may have been forgotten meanwhile. Then the keeper's plans are worthless.
+    let .Some(d) = o.desks.remove(ns) else { return }
+    if change is .Some(_) { d.change = change.clone() }
+    d.waiting = Map.new()
+    for p in d.root.purges { d.waiting.insert(p.no, keeper.waiting_for(p.no)) }
+    o.desks.insert(ns.clone(), d)
+    o.shelf.insert(ns.clone(), keeper)
+}
+
+priv fn new_office() -> Shared<Mutex<Office>> { Shared.new(Mutex.new(Office { desks: Map.new(), shelf: Map.new() })) }
+
+pub layer Live: norma.core.Upkeep, norma.core.Caretaker
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+{
+    let office: Shared<Mutex<Office>> = new_office()
+
+    fn observe(ns: str, root: norma.core.Root) { Shared.with_mutex(office, { mut o => o.observe(ns, root) }) }
+    fn ready(ns: str) -> Option<norma.core.Change> { Shared.with_mutex(office, { mut o => o.take(ns) }) }
+    fn forget(ns: str) {
+        Shared.with_mutex(office, { mut o =>
+            let _ = o.desks.remove(ns)
+            let _ = o.shelf.remove(ns)
+        })
+    }
+    fn step(ns: str) -> bool {
+        let shift: Option<Shift> = Shared.with_mutex(office, { mut o => o.begin(ns) })
+        let .Some(s) = move shift else { return false }
+        let k = move s.keeper
+        if s.fresh || s.settled { k.observe(s.root, norma.core.Timer.now_ns(), s.settled) }
+        // A failed step is tried again later. It never leaves the keeper half changed in a way that
+        // matters, because every plan is checked against the root when it lands.
+        let more = k.step(ns, s.root) catch { _ => false }
+        let change = k.ready(s.root, norma.core.Timer.wall_ns())
+        Shared.with_mutex(office, { mut o => o.end(ns, move k, change) })
+        more
+    }
+    fn waiting_for(ns: str, purge: norma.core.Id128) -> Vec<norma.core.WaitingFor> {
+        Shared.with_mutex(office, { mut o => match o.desks.get_view(ns) {
+            .Some(d) => d.waiting.get_cloned(purge) ?? [],
+            .None => [],
+        } })
+    }
+}
