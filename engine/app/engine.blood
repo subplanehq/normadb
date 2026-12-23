@@ -1,0 +1,13 @@
+/// The engine role: every service of `norma.core`, provided by the area that owns it.
+namespace norma.app
+
+priv const MB: u64 = 1_048_576
+/// Tries for each read of the storage, the first one included.
+priv const READ_TRIES: u64 = 4
+
+pub fn cache_config(c: Config) -> norma.store.CacheConfig {
+    let disk: Option<norma.store.CacheDisk> = if c.disk_mb == 0 { .None } else {
+        .Some(norma.store.CacheDisk { dir: std.path.join(c.data, "cache"), bytes: c.disk_mb * MB })
+    }
+    norma.store.CacheConfig { ram_bytes: c.ram_mb * MB, disk }
+}

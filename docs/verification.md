@@ -56,7 +56,7 @@ This table says only what was run. A row changes when a run is recorded here wit
 | C. Real storage | Not run | |
 | D. Blood, 8 hours | Not run. Planned before the release | |
 | E. Folding | Not run | |
-| F. Ontology | Not run | |
+| F. Ontology | **Not passed.** The Python reference missed all three marks. The graph gained 4.8 points of Recall@5 on 600 human multi-hop questions (needed: 5). Relation types added 0.3 to 0.7, within noise. Single-hop is too uncertain | [Results](../bench/gate-f/RESULTS.md) on HotpotQA and MuSiQue. Not run through the engine |
 | G. New rules | Not run | |
 
 ## The checks
