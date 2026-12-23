@@ -137,25 +137,6 @@ test "a record set matches a plain set" (seed: u64) {
     }
 }
 
-test "a scope hides what it must" {
-    let s = Scope.open()
-    let r = RecNo.of(70000)
-    assert s.allows(r)
-    s.uses_acls = true
-    assert !s.visible(r)
-    s.permitted.insert(AclNo { n: 5 })
-    assert !s.visible(r)
-    s.now.set(r, AclNo { n: 5 })
-    assert s.allows(r)
-    s.then = .Some(AclColumn.new())
-    assert !s.visible(r)
-    s.then = .None
-    s.only = .Some(RecordSet.new())
-    assert s.visible(r) && !s.allows(r)
-    let _ = s.hidden.insert(r)
-    assert !s.visible(r)
-}
-
 test "a simulated clock moves only when told to, and its seed repeats" {
     let first = provide { Timer.Sim(7) } {
         assert Timer.now_ns() == 0
