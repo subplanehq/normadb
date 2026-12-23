@@ -1,0 +1,16 @@
+/// The program: roles, configuration, and the layers of every area put together.
+Package {
+    name: "norma.app"
+    version: "0.1.0"
+    entry: "norma.app.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../core" } }
+        Dep { name: "norma.host", source: .Path { path: "../host" }, caps: [.Clock, .Random] }
+        Dep { name: "norma.store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "norma.api", source: .Path { path: "../api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "norma.supervisor", source: .Path { path: "../supervisor" }, caps: [.Fs, .Clock, .Process, .Env, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

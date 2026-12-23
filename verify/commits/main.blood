@@ -168,17 +168,23 @@ priv struct Pace {
     priv upload: Vec<i64>,
     priv wait: Vec<i64>,
     priv errors: u64,
+    /// The last error seen, also one that a retry got past.
+    priv last: str,
 }
 
 /// One namespace whose writer commits every 100 ms, or at once if the last commit took longer.
 priv fn pace(seconds: u64, size: u64, batch: u64) -> Pace needs { norma.core.ObjectStore, norma.core.Timer } {
     let at: str = "ns/${norma.core.Timer.random().to_hex()}"
-    let p: Pace = Pace { root: [], upload: [], wait: [], errors: 0 }
-    let .Some(etag) = (try norma.core.ObjectStore.put("$at/root", noise(size), .Absent)).ok() else {
-        p.errors += 1
-        return p
+    let p: Pace = Pace { root: [], upload: [], wait: [], errors: 0, last: "" }
+    // A server that has just started may refuse the first writes.
+    let tag: str = ""
+    for n in 0..30u64 {
+        match (try norma.core.ObjectStore.put("$at/root-$n", noise(size), .Absent)) {
+            .Ok(etag) => { at = "$at/root-$n"; tag = etag.clone(); break },
+            .Err(e) => { p.last = "$e"; norma.core.Timer.sleep_ns(500 * MS) },
+        }
     }
-    let tag: str = etag.clone()
+    if tag.is_empty() { p.errors += 1; return p }
     let (starts, ends): (Vec<i64>, Vec<i64>) = ([], [])
     let stop: i64 = norma.core.Timer.now_ns() + seconds.to_i64() * 1000 * MS
     while norma.core.Timer.now_ns() < stop {
@@ -188,11 +194,10 @@ priv fn pace(seconds: u64, size: u64, batch: u64) -> Pace needs { norma.core.Obj
             p.upload.push(norma.core.Timer.now_ns() - start)
         }
         let sent: i64 = norma.core.Timer.now_ns()
-        let .Some(next) = (try norma.core.ObjectStore.put("$at/root", noise(size), .Match { etag: tag.clone() })).ok() else {
-            p.errors += 1
-            break
+        match (try norma.core.ObjectStore.put(at, noise(size), .Match { etag: tag.clone() })) {
+            .Ok(next) => tag = next.clone(),
+            .Err(e) => { p.last = "$e"; p.errors += 1; break },
         }
-        tag = next.clone()
         let end: i64 = norma.core.Timer.now_ns()
         p.root.push(end - sent)
         starts.push(start)
@@ -212,6 +217,7 @@ priv fn speed(namespaces: u64, seconds: u64, size: u64, batch: u64) -> u8 needs 
         for x in p.upload { upload.push(x) }
         for x in p.wait { wait.push(x) }
         errors += p.errors
+        if !p.last.is_empty() { say("  an error: ${p.last}") }
     }
     say("root write ${spread(root)}")
     if batch > 0 { say("batch upload ${spread(upload)}") }
