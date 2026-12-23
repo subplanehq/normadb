@@ -11,24 +11,6 @@ pub struct Seen { priv rec: RecNo }
 @inline
 pub fn Seen.no(s: Seen) -> RecNo { s.rec }
 
-/// Where to read the current access lists of a snapshot's records: one branch as it is now. It must cover every block
-/// that the snapshot's shard has, even if the block has moved to another shard since.
-@derive(Copy)
-pub struct Current {
-    /// The branch's newest snapshot. For a dropped branch, its last one.
-    pub acls: Acls
-    pub gone: view LastAcls
-    /// Set if this branch was dropped or has an old start.
-    pub parent: Option<view Parent>
-}
-
-/// The parent of a branch that can't answer alone.
-@derive(Copy)
-pub struct Parent {
-    pub now: Current
-    pub twins: view Twins
-}
-
 /// What one caller may see on one shard of one snapshot. It borrows its parts, so it is cheap to make and to share
 /// with the tasks of a scan.
 ///
@@ -45,7 +27,7 @@ pub struct Parent {
 pub struct Scope {
     priv permitted: Option<view AclSet>
     priv acls: Acls
-    priv later: Option<view Current>
+    priv today: Option<view Today>
     priv hidden: view RecordSet
     priv only: Option<view RecordSet>
 }
@@ -53,38 +35,17 @@ pub struct Scope {
 /// The newest snapshot of a branch without `old_start`. `permitted` is `.None` only in a namespace without access lists. `hidden` holds
 /// every restricted and purged record.
 pub fn Scope.head(permitted: Option<view AclSet>, acls: Acls, hidden: RecordSet) -> Scope from { permitted, acls, hidden } {
-    Scope { permitted, acls, later: .None, hidden, only: .None }
+    Scope { permitted, acls, today: .None, hidden, only: .None }
 }
 
-/// An older snapshot, or the newest one of a branch with `old_start`. `later` is its own branch today. If that one was
-/// dropped or has an old start, it names its parent, and so on. Each of them must still allow what it knows.
-pub fn Scope.past(permitted: Option<view AclSet>, acls: Acls, later: Current, hidden: RecordSet) -> Scope from { permitted, acls, later, hidden } {
-    Scope { permitted, acls, later: .Some(later), hidden, only: .None }
+/// An older snapshot, or the newest one of a branch with `old_start`. Its records must pass today's lists too.
+pub fn Scope.past(permitted: Option<view AclSet>, acls: Acls, today: Today, hidden: RecordSet) -> Scope from { permitted, acls, today, hidden } requires today.is_complete() {
+    Scope { permitted, acls, today: .Some(today), hidden, only: .None }
 }
 
 /// The same scope, with results limited to `only`: the records that pass the filters, types and time.
 pub fn Scope.with_only(s: Scope, only: RecordSet) -> Scope from { s, only } {
-    Scope { permitted: s.permitted, acls: s.acls, later: s.later, hidden: s.hidden, only: .Some(only) }
-}
-
-/// What a branch says about a record now. `.None` if it never had the record, or has lost track of it.
-priv fn says(p: AclSet, n: Current, r: RecNo) -> Option<bool> {
-    let a = n.acls.get(r)
-    if a != ABSENT { return .Some(p.contains(a)) }
-    let .Some(e) = n.gone.find(r) else { return .None }
-    // A record written later under the same public ID counts too.
-    let heir = match e.heir {
-        .Some(h) => p.contains(n.acls.get(h)),
-        .None => if e.heir_acl is .Some(x) { p.contains(x) } else { true },
-    }
-    .Some(p.contains(e.acl) && heir)
-}
-
-priv fn parents_allow(p: AclSet, n: Current, r: RecNo) -> bool {
-    let .Some(up) = n.parent else { return true }
-    let same = twin_of(up.twins, r)
-    // A parent that never had the record has no say.
-    (says(p, up.now, same) ?? true) && parents_allow(p, up.now, same)
+    Scope { permitted: s.permitted, acls: s.acls, today: s.today, hidden: s.hidden, only: .Some(only) }
 }
 
 /// `a` is the record's list in the snapshot.
@@ -93,7 +54,7 @@ priv fn seen(s: Scope, r: RecNo, a: AclNo) -> Option<Seen> {
     if a == ABSENT { return .None }
     if s.permitted is .Some(p) {
         if !p.contains(a) { return .None }
-        if s.later is .Some(n) { if !(says(p, n, r) ?? false) || !parents_allow(p, n, r) { return .None } }
+        if s.today is .Some(t) { if !t.allows(p, r) { return .None } }
     }
     if s.hidden.contains(r) { .None } else { .Some(Seen { rec: r }) }
 }
@@ -137,15 +98,5 @@ pub fn Scope.acls(s: Scope) -> Acls from { s } { s.acls }
 pub fn Scope.hidden(s: Scope) -> view RecordSet from { s } { s.hidden }
 pub fn Scope.only(s: Scope) -> Option<view RecordSet> from { s } { s.only }
 
-/// Whether nothing newer than the folded pages changes who may see this record.
-pub fn Scope.settled(s: Scope, r: RecNo) -> bool {
-    let a = s.acls.folded.of(r)
-    if s.acls.tail.contains(r) || s.hidden.contains(r) { return false }
-    match s.later { .Some(n) => settled_in(n, a, r), .None => true }
-}
-priv fn settled_in(n: Current, a: AclNo, r: RecNo) -> bool {
-    if n.acls.get(r) != a { return false }
-    match n.parent { .Some(up) => settled_in(up.now, a, twin_of(up.twins, r)), .None => true }
-}
-/// Whether today's access lists count besides the snapshot's own.
-pub fn Scope.is_past(s: Scope) -> bool { s.later is .Some(_) }
+/// What today's lists ask for, if this isn't the newest snapshot.
+pub fn Scope.today(s: Scope) -> Option<view Today> from { s } { s.today }

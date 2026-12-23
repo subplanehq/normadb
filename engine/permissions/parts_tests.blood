@@ -185,9 +185,9 @@ test "lists and totals are exact, whatever is hidden" {
         let only = some_records(mut t, n + 5, t.pick(60))
         let mine = norma.core.AclSet.from_words([t.pick(8) * 2])
         let permitted: Option<view norma.core.AclSet> = if t.pick(6) == 0 { .None } else { .Some(mine) }
-        let later = norma.core.Current { acls: norma.core.Acls.of(head, empty), gone, parent: .None }
         let snap = norma.core.Acls.of(base, tail)
-        let all = if t.bool() { norma.core.Scope.head(permitted, snap, hidden) } else { norma.core.Scope.past(permitted, snap, later, hidden) }
+        let today = norma.core.Today.of(snap, norma.core.Acls.of(head, empty), gone, 1)
+        let all = if t.bool() { norma.core.Scope.head(permitted, snap, hidden) } else { norma.core.Scope.past(permitted, snap, today, hidden) }
         let s = if t.bool() { all.with_only(only) } else { all }
         let want: Vec<norma.core.RecNo> = []
         for r in 0..n + 6 { if s.fresh(rec(r)) is .Some(x) { want.push(x.no()) } }
