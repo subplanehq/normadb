@@ -1,0 +1,9 @@
+/// The query engine: snapshot pins and leases, planning, rank fusion, the shard coordinator, the
+/// block cache and the pools. Files, network, clock and tasks come in as services.
+Package {
+    name: "norma.query"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

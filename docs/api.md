@@ -337,7 +337,7 @@ type WriteResponse = {
 }
 ```
 
-- **Retries:** after a timeout, a reset or any `5xx`, send the same bytes with the same `request_id`. It is applied at most once. The same ID with other content is refused with `409 request_id_reused`.
+- **Retries:** after a timeout, a reset or any `5xx`, send the same bytes with the same `request_id`. It is applied at most once. The same ID with other content is refused with `409 request_id_reused`. `base` doesn't count as content, so an import can be resumed later with a newer one.
 - **`409 request_expired`** means the ID is too old to remember. The write may or may not have been applied. Read the records before writing again.
 - **Rule violations** are all reported at once, up to 100: `422 rule_violation` with `details: Violation[]`.
 - **`fast`** confirms from the local disk. A confirmed write can still be lost if this node loses its disk or is replaced as the writer. Not allowed for anything in sections 8 to 12.
@@ -366,14 +366,14 @@ Content-Type: application/x-ndjson
 
 - The body is JSON Lines, at most 8 MiB and 10,000 lines. Each line is a `Record`, or an `Operation` if it has `op`. Empty lines are skipped.
 - One request is one write, with the same rules and the same `WriteResponse`, plus `lines: number`. SDKs split larger files, with one `request_id` per part, for example `<import id>-000017`.
-- `on_error=reject` (default) applies nothing if any line is bad. `on_error=skip` leaves bad lines out and lists them in `rejected: { line: number, code: string, message: string }[]`, up to 1,000. A line that needs a rejected line is rejected too.
+- `on_error=reject` (default) applies nothing if any line is bad. `on_error=skip` leaves bad lines out and lists them in `rejected: { line: number, code: string, message: string }[]`, up to 1,000. A line that needs a rejected line is rejected too. A `create` of an existing ID is one rejected line with the code `already_exists`.
 - Relations may come before the entities they link to within one request, not across requests.
 
 ### Export
 
 ```
 POST …/exports    right: read and snapshot
-  { branch?, snapshot?, kinds?, types?, filter?, include_vectors?: boolean, expires_in_s?: number }   // default 1 hour, at most 7 days
+  { request_id, branch?, snapshot?, kinds?, types?, filter?, include_vectors?: boolean, expires_in_s?: number }   // default 1 hour, at most 7 days
 → 201 { export: string, snapshot: SnapshotRef, cursor: string, expires_at: string }
 
 GET …/exports/{export}?cursor=…&max_bytes=…    right: read
@@ -590,7 +590,7 @@ type ErrorBody = { error: {
 | **403** | `right_required` (`details.right`), `caller_not_allowed`, `review_forbidden` | no |
 | **404** | `not_found`, `namespace_not_found`, `branch_not_found`, `snapshot_not_found`, `no_route` | no |
 | **405** | `method_not_allowed` | no |
-| **409** | `already_exists`, `version_changed`, `merge_conflict`, `branch_has_children`, `request_id_reused`, `request_expired`, `base_too_old` (read again, then retry with a newer `base`. Not applied), `purged` (touches a record purged after `base`) | changed |
+| **409** | `already_exists`, `version_changed`, `merge_conflict`, `branch_has_children`, `request_id_reused`, `request_expired`, `base_too_old` (not applied. Read the records again and decide: repeating an old write with a newer `base` could bring back purged data), `purged` (touches a record purged after `base`) | changed |
 | **410** | `snapshot_expired`, `export_expired` | changed |
 | **413** | `too_large` | no |
 | **415** | `bad_content_type` | no |

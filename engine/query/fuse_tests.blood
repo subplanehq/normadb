@@ -1,0 +1,89 @@
+namespace norma.query
+
+priv fn ranking(search: Search, hits: [(u64, f32)]) -> Ranking {
+    let out: Vec<Scored> = []
+    for (record, score) in hits { out.push(Scored { record, score }) }
+    Ranking { search, hits: out }
+}
+
+/// The public ID that a record number stands for in these tests.
+priv fn id_of(record: u64) -> str { "T/${1000 - record}" }
+
+priv fn run(move rankings: Vec<Ranking>, how: Fusion, limit: u64) -> Vec<Named> {
+    let hits = fuse(move rankings, how)
+    best(mut hits, limit)
+    let named: Vec<Named> = []
+    for h in move hits { named.push(Named { id: id_of(h.record), hit: h }) }
+    settle(mut named, limit)
+    named
+}
+
+test "a record found by two searches beats one found first by a single search" {
+    let out = run([ranking(.Text, [(1, 9.0), (2, 8.0)]), ranking(.Vector, [(2, 0.9), (3, 0.8)])], .Rrf { k: 60.0 }, 10)
+    assert out.len() == 3
+    assert out[0].hit.record == 2
+    assert out[0].hit.parts.len() == 2
+    assert out[0].hit.score == 1.0 / 62.0 + 1.0 / 61.0
+    assert out[1].hit.record == 1
+}
+
+test "ties at the cut are settled by public ID, not by record number" {
+    let out = run([ranking(.Text, [(1, 5.0), (2, 5.0), (3, 5.0)])], .Rrf { k: 60.0 }, 2)
+    assert out.len() == 2
+    // Record 3 is `T/997` and record 2 is `T/998`.
+    assert out[0].id == "T/997" && out[1].id == "T/998"
+    assert out[0].hit.parts[0].rank == 1
+}
+
+test "linear fusion scales each search and honours its weight" {
+    let text = Ranking { weight: 2.0, ..ranking(.Text, [(1, 30.0), (2, 20.0), (3, 10.0)]) }
+    let graph = ranking(.Graph, [(3, 0.5), (2, 0.25)])
+    let out = run([text, graph], .Linear, 10)
+    assert out[0].hit.record == 1 && out[0].hit.score == 2.0
+    assert out[1].hit.record == 2 && out[1].hit.score == 1.5
+    assert out[2].hit.record == 3 && out[2].hit.score == 1.0
+}
+
+test "nothing found, and a limit of 0" {
+    assert run([], .Linear, 10).len() == 0
+    assert run([ranking(.Text, [])], .Rrf { k: 60.0 }, 10).len() == 0
+    let hits = fuse([ranking(.Text, [(1, 1.0)])], .Linear)
+    best(mut hits, 0)
+    assert hits.len() == 0
+}
+
+/// Renames every record. Ranks, scores and public IDs stay, as after a merge into another branch.
+priv fn renumber(record: u64) -> u64 { 500 - record }
+
+test "renumbering records or shuffling hits never changes the answer" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let plain: Vec<Ranking> = []
+        let moved: Vec<Ranking> = []
+        for search in [Search.Text, .Vector, .Graph] {
+            let hits: Vec<Scored> = []
+            let other: Vec<Scored> = []
+            for record in 0u64..12 {
+                // Few distinct scores, so that ties are common.
+                let s = t.pick(5)
+                if s > 0 {
+                    hits.push(Scored { record, score: s.to_f32() })
+                    other.push(Scored { record: renumber(record), score: s.to_f32() })
+                }
+            }
+            other.reverse()
+            plain.push(Ranking { search, hits })
+            moved.push(Ranking { search, hits: other })
+        }
+        let how = if t.pick(2) == 0 { Fusion.Linear } else { Fusion.Rrf { k: 60.0 } }
+        let limit = 1 + t.pick(6)
+        let a = run(move plain, how, limit)
+        let b = fuse(move moved, how)
+        best(mut b, limit)
+        let named: Vec<Named> = []
+        for h in move b { named.push(Named { id: id_of(renumber(h.record)), hit: h }) }
+        settle(mut named, limit)
+        let same = a.len() == named.len()
+        for i in 0..std.num.min(a.len(), named.len()) { same = same && a[i].id == named[i].id && a[i].hit.score == named[i].hit.score }
+        same
+    }
+}

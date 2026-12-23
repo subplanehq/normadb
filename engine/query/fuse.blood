@@ -1,0 +1,130 @@
+/// Rank fusion. The result depends only on scores and public IDs, never on record numbers, so it is
+/// the same on every branch and for any number of shards.
+namespace norma.query
+
+/// One hit of one search.
+@derive(Copy, Eq, Show)
+pub struct Scored {
+    pub record: u64,
+    pub score: f32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Search { Text, Vector, Sparse, Alias, Graph }
+
+/// The hits of one search, in any order, each record at most once.
+pub struct Ranking {
+    pub search: Search,
+    /// Which vector space, for dense and sparse searches. Empty otherwise.
+    pub space: str = "",
+    pub weight: f64 = 1.0,
+    pub hits: Vec<Scored>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fusion {
+    /// Reciprocal rank fusion: `weight / (k + rank)`.
+    Rrf { k: f64 },
+    /// `weight * scaled score`, with each search's scores scaled to 0..1 as in spike 1.
+    Linear,
+}
+
+/// What one search added to a record's score. `ranking` is its position in the input.
+@derive(Copy, Eq, Show)
+pub struct Part {
+    pub ranking: u32,
+    pub rank: u32,
+    pub raw: f32,
+    pub added: f64,
+}
+
+pub struct Fused {
+    pub record: u64,
+    pub score: f64,
+    pub parts: Vec<Part>,
+}
+
+/// One part, before parts are grouped by record.
+@derive(Copy)
+priv struct Row { record: u64, part: Part }
+
+/// Best score first. NaN never gets here, because every search refuses it at its edge.
+priv fn by_score(a: Scored, b: Scored) -> Ordering {
+    if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.record.cmp(b.record) }
+}
+
+/// Lowest and highest score. Graph scores are shares of one total, so their floor is 0.
+priv fn span(search: Search, sorted: [Scored]) -> (f64, f64) {
+    let high = sorted[0].score.to_f64()
+    let low = if search == .Graph { 0.0 } else { sorted[sorted.len() - 1].score.to_f64() }
+    (low, high)
+}
+
+priv fn scaled(score: f64, low: f64, high: f64) -> f64 {
+    // A search whose hits all score the same still says that they are hits.
+    if high > low { (score - low) / (high - low) } else { 1.0 }
+}
+
+/// Fuses all rankings. Equal scores in one search share the better rank, so the order in which a
+/// search returns them doesn't matter. The answer is grouped by record and **not sorted**: see
+/// [[best]].
+pub fn fuse(move rankings: Vec<Ranking>, how: Fusion) -> Vec<Fused> {
+    let rows: Vec<Row> = []
+    let at: u32 = 0
+    for r in mut rankings {
+        r.hits.sort_by { a, b => by_score(a, b) }
+        if r.hits.len() > 0 {
+            let (low, high) = span(r.search, r.hits)
+            let rank: u32 = 0
+            let seen: u32 = 0
+            let last: f32 = 0.0
+            for h in r.hits {
+                seen += 1
+                if seen == 1 || h.score != last { rank = seen }
+                last = h.score
+                let added = match how {
+                    .Rrf { k } => r.weight / (k + rank.to_f64()),
+                    .Linear => r.weight * scaled(h.score.to_f64(), low, high),
+                }
+                rows.push(Row { record: h.record, part: Part { ranking: at, rank, raw: h.score, added } })
+            }
+        }
+        at += 1
+    }
+    // Adding up in input order makes the floating point sum the same everywhere.
+    rows.sort_by { a, b => a.record.cmp(b.record).then(a.part.ranking.cmp(b.part.ranking)) }
+    let out: Vec<Fused> = []
+    for row in rows {
+        let n = out.len()
+        if n > 0 && out[n - 1].record == row.record {
+            out[n - 1].score += row.part.added
+            out[n - 1].parts.push(row.part)
+        } else {
+            out.push(Fused { record: row.record, score: row.part.added, parts: [row.part] })
+        }
+    }
+    out
+}
+
+/// Sorts by score and cuts after `limit`, but keeps every record that ties with the last one. The
+/// caller looks up the public IDs of those that are left, then calls [[settle]].
+pub fn best(mut hits: Vec<Fused>, limit: u64) {
+    hits.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.record.cmp(b.record) } }
+    if hits.len() <= limit { return }
+    if limit == 0 { hits.clear(); return }
+    let end = limit
+    while end < hits.len() && hits[end].score == hits[limit - 1].score { end += 1 }
+    hits.truncate(end)
+}
+
+/// A hit with its public ID.
+pub struct Named {
+    pub id: str,
+    pub hit: Fused,
+}
+
+/// The final order: score, then public ID.
+pub fn settle(mut hits: Vec<Named>, limit: u64) {
+    hits.sort_by { a, b => if a.hit.score > b.hit.score { .Less } else if a.hit.score < b.hit.score { .Greater } else { a.id.cmp(b.id) } }
+    if hits.len() > limit { hits.truncate(limit) }
+}
