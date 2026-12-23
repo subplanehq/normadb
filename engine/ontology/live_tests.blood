@@ -22,6 +22,7 @@ test "the service reads an ontology once" {
     provide { norma.core.Blocks.One(bytes), norma.core.Ontologies.Live } {
         let .Some(org) = norma.core.Ontologies.type_no("ns", at, "Organization")? else { assert false; return }
         assert norma.core.Ontologies.subtypes("ns", at, org)?.len() == 3
+        assert norma.core.Ontologies.relations("ns", at)?.len() == 4
         assert norma.core.Ontologies.steps("ns", at, "knows")?.len() == 2
         assert norma.core.Ontologies.text_fields("ns", at)? == [norma.core.TextField { name: "name", weight: 2.0, language: "en" }]
         assert norma.core.Ontologies.source("ns", at)? == COMPANY

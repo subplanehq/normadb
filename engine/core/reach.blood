@@ -34,6 +34,7 @@ priv fn walk_manifest(ns: str, r: ObjectRef, why: str, mut w: Walk) needs { Obje
     visit_all(mut w, pages<BlockPlace>(m.blocks), "block page")
     visit_all(mut w, pages<Cluster>(m.clusters), "cluster page")
     visit_all(mut w, pages<ChangeList>(m.changes), "change page")
+    visit_all(mut w, pages<LastAcl>(m.last_acls), "deleted record page")
     let parts = m.parts.rows(ns)?
     for p in parts {
         let _ = visit(mut w, p.object, "part")
@@ -49,11 +50,14 @@ priv fn walk_root(ns: str, root: Root, mut w: Walk) needs { ObjectStore } fails 
         if b.manifest is .Some(m) { walk_manifest(ns, m, "branch", mut w)? }
         if b.merge_base is .Some(m) { walk_manifest(ns, m, "merge base", mut w)? }
     }
+    visit_all(mut w, pages<Branch>(root.dropped), "dropped branch page")
+    let dropped = root.dropped.rows(ns)?
+    for b in dropped { if b.manifest is .Some(m) { walk_manifest(ns, m, "dropped branch", mut w)? } }
     visit_all(mut w, pages<Retained>(root.retained), "snapshot page")
     let retained = root.retained.rows(ns)?
     for s in retained { walk_manifest(ns, s.manifest, "snapshot", mut w)? }
     if root.acl_table is .Some(t) { let _ = visit(mut w, t, "access lists") }
-    visit_all(mut w, pages<RecNo>(root.restricted), "restricted page")
+    visit_all(mut w, pages<Restriction>(root.restricted), "restricted page")
     visit_all(mut w, pages<SeenRequest>(root.requests), "request page")
     // A condemned list's own pages are reachable. The objects it names aren't.
     for c in root.condemned { visit_all(mut w, pages<ObjectId>(c.objects), "condemned page") }

@@ -2,7 +2,7 @@
 namespace norma.core
 
 /// Whether the rows that edits touch are in the root itself and not in pages.
-pub fn Root.is_loaded(r: Root) -> bool { r.branches is .Here(_) && r.retained is .Here(_) && r.restricted is .Here(_) }
+pub fn Root.is_loaded(r: Root) -> bool { r.branches is .Here(_) && r.dropped is .Here(_) && r.retained is .Here(_) && r.restricted is .Here(_) }
 
 priv fn stale(why: str) -> Stale { Stale { why: why.clone() } }
 
@@ -51,6 +51,25 @@ priv fn strip(b: Batch, gone: Set<RecNo>) -> Batch {
     }
 }
 
+/// Keeps the rows of dropped branches that a retained snapshot or a branch with `old_start` depends on, directly or
+/// through another dropped branch.
+priv fn forget_dropped(mut r: Root) {
+    let rows = r.dropped.here()
+    let wanted: Set<BranchNo> = Set.new()
+    for s in r.retained.here() { let _ = wanted.insert(s.branch) }
+    for b in r.branches.here() { if b.old_start { if b.parent is .Some(p) { let _ = wanted.insert(p) } } }
+    // A branch's parent is always older, so it has a lower number.
+    rows.sort_by { a, b => b.no.cmp(a.no) }
+    for b in rows { if wanted.contains(b.no) { if b.parent is .Some(p) { let _ = wanted.insert(p) } } }
+    r.dropped = .Here([b.clone() for b in rows if wanted.contains(b.no)])
+}
+
+/// What is left of a restriction once a purge has taken these records.
+priv fn unrestrict(x: Restriction, gone: Set<RecNo>) -> Option<Restriction> {
+    let records = [r for r in x.records if !gone.contains(r)]
+    if records.is_empty() && !x.records.is_empty() { .None } else { .Some(Restriction { id: x.id.clone(), records }) }
+}
+
 /// Applies one edit as part of commit `seq`. On `Stale`, `r` may be half changed: drop it.
 pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
     requires r.is_loaded()
@@ -61,6 +80,11 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
             expect(new.no.n == r.counters.next_branch, "another branch was created")?
             expect(r.branch_named(new.name) is .None, "the branch name is taken")?
             expect(r.branches.here().len() < BRANCHES_MAX, "too many branches")?
+            if !new.old_start {
+                let .Some(up) = new.parent else { fail stale("the branch has no parent") }
+                let from = find_branch(r, up)?
+                expect(from.manifest == new.manifest && !r.tail.any { t => t.branch == up }, "the parent moved on")?
+            }
             r.counters.next_branch += 1
             let b = new.clone()
             b.head = seq
@@ -70,10 +94,16 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
             r.branches = .Here(rows)
         },
         .DropBranch(no) => {
-            let _ = find_branch(r, no)?
             expect(no != MAIN, "main can't be dropped")?
             for b in r.branches.here() { expect(b.parent != .Some(no), "the branch has children")? }
+            let last = find_branch(r, no)?
             r.branches = .Here([b.clone() for b in r.branches.here() if b.no != no])
+            let dropped = r.dropped.here()
+            dropped.push(last)
+            r.dropped = .Here(dropped)
+            forget_dropped(mut r)
+            let kept = r.dropped.here().any { b => b.no == no }
+            expect(!kept || !r.tail.any { t => t.branch == no }, "the branch's tail must be folded first")?
             r.tail = [t.clone() for t in r.tail if t.branch != no]
         },
         .MarkMerge { branch, base, up, down } => {
@@ -92,6 +122,25 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
                 b.head = seq
                 b.content = ContentVersion { n: seq.n }
             }
+            set_branch(mut r, b)
+        },
+        .SwapSnapshot { was, now } => {
+            let found = false
+            let branches = r.branches.here()
+            for b in mut branches {
+                if b.manifest == .Some(was) { b.manifest = .Some(now); found = true }
+                if b.merge_base == .Some(was) { b.merge_base = .Some(now); found = true }
+            }
+            let retained = r.retained.here()
+            for x in mut retained { if x.manifest == was { x.manifest = now; found = true } }
+            expect(found, "nothing refers to the manifest any more")?
+            r.branches = .Here(branches)
+            r.retained = .Here(retained)
+        },
+        .NewContent(branch) => {
+            let b = find_branch(r, branch)?
+            b.head = seq
+            b.content = ContentVersion { n: seq.n }
             set_branch(mut r, b)
         },
         .AddRows { branch, was, rows, data } => {
@@ -124,6 +173,7 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
             let left = [x.clone() for x in r.retained.here() if x.name != name || x.seq != at]
             expect(left.len() + 1 == r.retained.here().len(), "the snapshot is gone")?
             r.retained = .Here(left)
+            forget_dropped(mut r)
         },
         .SetAcls { was, table, next_acl } => {
             expect(r.acl_version == was, "the access lists changed")?
@@ -176,13 +226,17 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
                 }
             }
             r.tail = tail
+            let restricted: Vec<Restriction> = []
+            for x in r.restricted.here() { if unrestrict(x, gone) is .Some(left) { restricted.push(left) } }
+            r.restricted = .Here(restricted)
             let p = purge.clone()
             p.seq = seq
+            p.cut = r.counters.next_record
             r.purges.push(p)
         },
         .SetPurge(new) => {
             let found = false
-            for p in r.purges { if p.no == new.no { expect(p.seq == new.seq, "the purge is another one")?; found = true } }
+            for p in r.purges { if p.no == new.no { expect(p.seq == new.seq && p.cut == new.cut, "the purge is another one")?; found = true } }
             expect(found, "the purge is gone")?
             r.purges = [if p.no == new.no { new.clone() } else { p.clone() } for p in r.purges]
         },
@@ -218,6 +272,7 @@ pub fn Edit.refers(e: Edit) -> Vec<ObjectRef> {
         .AddBranch(b) => [x for x in [b.manifest, b.merge_base] if x is .Some(x)],
         .MarkMerge { base, .. } => [x for x in [base] if x is .Some(x)],
         .SetManifest { now, .. } => [now],
+        .SwapSnapshot { now, .. } => [now],
         .AddRows { data: .Stored(o), .. } => [o],
         .SwapBatch { now: .Some(o), .. } => [o],
         .AddRetained(s) => [s.manifest],

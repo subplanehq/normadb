@@ -91,6 +91,11 @@ pub layer norma.core.Ontologies.Live: norma.core.Ontologies needs { norma.core.B
         defer held.release()
         held.with { o => o.steps(name) }
     }
+    fn relations(ns: str, ontology: norma.core.ObjectRef) -> Vec<norma.core.RelationNo> fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => o.relation_numbers() }
+    }
     fn subtypes(ns: str, ontology: norma.core.ObjectRef, t: norma.core.TypeNo) -> Vec<norma.core.TypeNo> fails { norma.core.IndexError } {
         let held = open(cache, ns, ontology)?
         defer held.release()
@@ -140,3 +145,10 @@ pub fn Ontology.text_fields(o: Ontology) -> Vec<norma.core.TextField> {
 /// Named functions, because Blood 0.0.19 refuses a closure that answers a `str` inside a layer.
 priv fn description_of(held: Shared<Ontology>) -> str from {} { held.with { o => o.describe() } }
 priv fn source_of(held: Shared<Ontology>) -> str from {} { held.with { o => o.source.clone() } }
+
+priv fn Ontology.relation_numbers(o: Ontology) -> Vec<norma.core.RelationNo> {
+    let out: Vec<norma.core.RelationNo> = []
+    for r in o.relations { out.push(r.id) }
+    out.sort()
+    out
+}
