@@ -1,0 +1,128 @@
+/// Jobs between processes. The worker listens on a Unix socket in the node's directory, and the engine opens one
+/// connection per job. If either process dies, the connection drops, and the engine plans the job again.
+namespace norma.worker
+
+@derive(Eq, Show, bind.Pack)
+priv enum Answer { Done(Outcome), Failed(JobFailed) }
+
+/// Length and digest before each message.
+priv const HEAD: u64 = 24
+priv const MESSAGE_MAX: u64 = 268_435_456
+
+/// The bytes of one message.
+fn encode_message<T: bind.Pack>(x: T) -> Vec<u8> {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(x, mut b)
+    let d = norma.core.Digest.of(b.view_of())
+    let out: Vec<u8> = []
+    out.push_u64_le(b.len())
+    out.push_u64_le(d.hi)
+    out.push_u64_le(d.lo)
+    out.push_bytes(b.view_of())
+    out
+}
+
+/// How long a whole message is, once its head is there.
+fn message_len(head: [u8]) -> Option<u64> fails { JobFailed } {
+    if head.len() < HEAD { return .None }
+    let r = std.bytes.Reader.new(head[0..8])
+    let n = r.u64_le() ?? 0
+    if n > MESSAGE_MAX { fail failed("a message is too long") };
+    .Some(HEAD + n)
+}
+
+fn decode_message<T: bind.Pack>(bytes: [u8]) -> T fails { JobFailed } {
+    let n = message_len(bytes)?
+    if n != .Some(bytes.len()) { fail failed("a message is cut short") }
+    let r = std.bytes.Reader.new(bytes[8..HEAD])
+    let hi = r.u64_le() ?? 0
+    let lo = r.u64_le() ?? 0
+    if norma.core.Digest.of(bytes[HEAD..bytes.len()]) != (norma.core.Digest { hi, lo }) { fail failed("a message has a wrong checksum") }
+    let x: T = intact(try norma.core.unpack<T>(bytes[HEAD..bytes.len()]))?
+    x
+}
+
+priv fn read_message(fd: std.os.Fd, until: Option<i64>) -> std.bytes.Bytes needs { std.sys.Net, norma.core.Timer } fails { JobFailed } {
+    let got = std.bytes.Bytes.with_capacity(65_536)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail failed("the connection: $e") }
+    let pause: i64 = 200_000
+    loop {
+        if message_len(got.view_of())? is .Some(n) {
+            if got.len() == n { return got }
+            if got.len() > n { fail failed("a message has a tail") }
+        }
+        let read = try std.sys.Net.recv(fd, mut got)
+        match read {
+            .Ok(n) => { if n == 0 { fail failed("the other process closed the connection") }; pause = 200_000 },
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail failed("the connection: $e") }
+                if until is .Some(t) { if norma.core.Timer.now_ns() > t { fail failed("no answer in time") } }
+                norma.core.Timer.sleep_ns(pause)
+                pause = std.num.min(pause * 2, 20_000_000)
+            },
+        }
+    }
+}
+
+priv fn send_message(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { JobFailed } {
+    std.sys.Net.set_nonblocking(fd, false) catch { e => fail failed("the connection: $e") }
+    std.sys.Net.send(fd, bytes) catch { e => fail failed("the connection: $e") }
+}
+
+/// A job that takes longer than this is given up. A worker that hangs would otherwise hold its claims for ever.
+pub const JOB_MAX_NS: i64 = 1_800_000_000_000
+
+priv fn ask(path: str, w: Work) -> Outcome needs { std.sys.Unix, std.sys.Net, norma.core.Timer } fails { JobFailed } {
+    let fd = std.sys.Unix.connect(path) catch { e => fail failed("no worker: $e") }
+    defer std.sys.Net.close_quiet(move fd)
+    send_message(fd, encode_message(w))?
+    let bytes = read_message(fd, .Some(norma.core.Timer.now_ns() + JOB_MAX_NS))?
+    let a: Answer = decode_message<Answer>(bytes.view_of())?
+    match a { .Done(o) => o.clone(), .Failed(e) => fail e.clone() }
+}
+
+/// Sends jobs to the worker process that listens at `path`.
+pub layer Crew.Process(move path: str): Crew needs { std.sys.Net, norma.core.Timer } {
+    fn run(w: Work) -> Outcome fails { JobFailed } { provide { std.sys.Unix.Live } { ask(path, w)? } }
+}
+
+priv fn serve_one(fd: std.os.Fd) needs { std.sys.Net, norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } fails { JobFailed } {
+    let bytes = read_message(fd, .Some(norma.core.Timer.now_ns() + 60_000_000_000))?
+    let w: Work = decode_message<Work>(bytes.view_of())?
+    let done = try run_work(w)
+    let a: Answer = match done { .Ok(o) => .Done(o.clone()), .Err(e) => .Failed(e.clone()) }
+    send_message(fd, encode_message(a))?
+}
+
+/// One of the worker's tasks: takes jobs from the listener, one at a time.
+priv fn take_jobs(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } {
+    let pause: i64 = 1_000_000
+    provide { std.sys.Unix.Live } {
+        while !stop.load(.SeqCst) {
+            let next = try std.sys.Unix.accept(listener)
+            match move next {
+                .Ok(fd) => {
+                    // A failure here is the engine's to notice. It gets no answer and asks again.
+                    let _ = try serve_one(fd)
+                    std.sys.Net.close_quiet(move fd)
+                    pause = 1_000_000
+                },
+                .Err(_) => {
+                    norma.core.Timer.sleep_ns(pause)
+                    pause = std.num.min(pause * 2, 10_000_000)
+                },
+            }
+        }
+    }
+}
+
+/// The worker role: runs up to `slots` jobs side by side until `stop` is set. It keeps nothing between jobs, so
+/// it may also be killed at any time.
+pub fn serve_jobs(path: str, slots: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Fs, norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } fails { std.sys.IoError } {
+    // A socket that a killed worker left behind.
+    let _ = try std.sys.Fs.remove(path)
+    let listener = provide { std.sys.Unix.Live } { std.sys.Unix.listen(path, 64)? }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.tasks.par_for([i for i in 0..slots], { _ => take_jobs(listener, stop) })
+}

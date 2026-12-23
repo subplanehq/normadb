@@ -1,0 +1,196 @@
+/// Makes the next manifest from a job's outcome. The branch may have changed since the job started, so only
+/// rows that are still live count.
+namespace norma.worker
+
+/// A manifest with the lists that every job needs.
+pub struct Loaded {
+    pub at: Option<norma.core.ObjectRef>
+    pub m: norma.core.Manifest
+    pub parts: Vec<norma.core.Part>
+    pub places: Vec<norma.core.BlockPlace>
+    /// Every cluster and its space.
+    pub clusters: Vec<(ShardCluster, str)>
+}
+
+pub fn load_manifest(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.core.Settings) -> Loaded needs { norma.core.Blocks } fails { JobFailed } {
+    let .Some(r) = at else { return Loaded { at, m: norma.core.Manifest.empty(settings), parts: [], places: [], clusters: [] } }
+    let bytes = cached(ns, r)?
+    let m: norma.core.Manifest = intact(try norma.core.decode_object<norma.core.Manifest>(.Manifest, bytes))?
+    let parts = cached_rows(ns, m.parts)?
+    let places = cached_rows(ns, m.blocks)?
+    let table = cached_rows(ns, m.clusters)?
+    let clusters: Vec<(ShardCluster, str)> = [(ShardCluster { shard: c.shard, no: c.no }, c.space.clone()) for c in table]
+    Loaded { at, m, parts, places, clusters }
+}
+
+/// A finished job: what was asked and what came back.
+pub struct Finished { pub work: Work, pub outcome: Outcome }
+
+/// Checks a worker's outputs before anything refers to them: names, sizes, checksums and directories.
+pub fn check_outcome(w: Work, o: Outcome) needs { norma.core.ObjectStore, std.tasks.Tasks } fails { JobFailed } {
+    let seen: Set<u64> = Set.new()
+    for p in o.parts {
+        if p.object.id.nonce != w.nonce || p.object.id.epoch != w.epoch || p.job != w.job || p.mask is .Some(_) { fail failed("a result isn't this job's") }
+        if !seen.insert(p.object.id.n) { fail failed("two results have one name") }
+        if p.last < p.first || p.rows == 0 { fail failed("a result has no rows") }
+    }
+    for r in std.tasks.par_map(o.parts, { p => try check_part(w.ns, p) }) { if r is .Err(e) { fail e.clone() } }
+}
+
+priv fn check_part(ns: str, p: norma.core.Part) needs { norma.core.ObjectStore } fails { JobFailed } {
+    let bytes = load(ns, p.object)?
+    let _ = cut(bytes, p.directory) catch { e => fail failed("damaged: ${e.what}") }
+}
+
+/// The next manifest, or a failure if the outcome doesn't fit the branch any more. Everything it stores is
+/// listed in `made`, so that the caller can give it up.
+///
+/// Only moves come in groups. They have to cover every part of the shard they empty.
+pub fn settle(ns: str, root: norma.core.Root, b: norma.core.Branch, l: Loaded, jobs: [Finished], mut made: Vec<norma.core.ObjectRef>) -> norma.core.Manifest
+    needs { norma.core.Blocks, norma.core.WriterUploads, norma.core.Timer } fails { JobFailed }
+{
+    if !root.is_loaded() { fail failed("the root's rows are on pages") }
+    let m = l.m.clone()
+    m.blocks = .Here(l.places.clone())
+    let parts = l.parts.clone()
+    let masks = MaskWriter { written: Map.new() }
+    for j in jobs {
+        let o = j.outcome
+        match j.work.task {
+            .Fold { entries, places, .. } => {
+                if places != l.places { fail failed("the block table changed") }
+                for p in mut parts { masks.hide(ns, mut p, o.hides, mut made)? }
+                for p in o.parts { parts.push(p.clone()) }
+                m.blocks = .Here(name_blocks(l.places, o.steps))
+                if !o.begin.is_empty() { m.clusters = revise(ns, m.clusters, o.begin, mut made, { _ => true })? }
+                let last = entries[entries.len() - 1].seq
+                if m.seq.n > 0 { m.parents = [m.seq] }
+                m.seq = last
+                m.content = norma.core.ContentVersion { n: std.num.max(m.content.n, last.n) }
+                m.time = norma.core.Timer.wall_ns() / 1_000
+                m.settings = root.settings.clone()
+                if m.records + o.born < o.died { fail failed("more records are gone than there were") }
+                m.records = m.records + o.born - o.died
+                let gone = root.changes_needed_after(b.no)
+                m.changes = revise(ns, m.changes, o.changes, mut made, { c => c.seq > gone })?
+                m.last_acls = follow(ns, root.keeps_last_acls(b.no), m.last_acls, o.steps, mut made)?
+            },
+            .Merge { parts: inputs, .. } => replace(ns, mut parts, inputs, o.parts, mut masks, mut made)?,
+            .Move { parts: inputs, .. } => replace(ns, mut parts, inputs, o.parts, mut masks, mut made)?,
+            .Tend { shard, space, parts: inputs, .. } => {
+                tend_parts(ns, mut parts, inputs, shard, space, o, mut masks, mut made)?
+                let ended: Vec<norma.core.ClusterNo> = o.end.clone()
+                m.clusters = revise(ns, m.clusters, o.begin, mut made, { c => c.shard != shard || !ended.contains(c.no) })?
+            },
+        }
+    }
+    if jobs[0].work.task is .Move { shard, to, moving, .. } {
+        let new: Set<norma.core.ObjectId> = Set.new()
+        for j in jobs { for p in j.outcome.parts { let _ = new.insert(p.object.id) } }
+        for p in parts { if p.shard == shard && !new.contains(p.object.id) { fail failed("a part was left behind") } }
+        let places = l.places.clone()
+        for p in mut places { if moving.contains(p.block) { p.shard = to } }
+        m.blocks = .Here(places)
+        let copies: Vec<norma.core.Cluster> = []
+        for c in cached_rows(ns, m.clusters)? { if c.shard == shard { let x = c.clone(); x.shard = to; copies.push(x) } }
+        m.clusters = revise(ns, m.clusters, copies, mut made, { _ => true })?
+    }
+    m.text = totals(parts, norma.core.shard_count(m.blocks.here()))
+    let places = m.blocks.here()
+    m.blocks = revise(ns, .Here([]), places, mut made, { _ => true })?
+    m.parts = revise(ns, .Here([]), parts, mut made, { _ => true })?
+    m
+}
+
+/// Gives every new block its row, on the shard where readers already look for it.
+priv fn name_blocks(old: Vec<norma.core.BlockPlace>, steps: [Step]) -> Vec<norma.core.BlockPlace> {
+    let out = old.clone()
+    let places = Places.of(old)
+    let added: Set<u32> = Set.new()
+    for s in steps {
+        let block = s.rec.block()
+        if places.known.contains(block) || !added.insert(block) { continue }
+        out.push(norma.core.BlockPlace { block, shard: places.shard(block) })
+    }
+    out.sort_by { a, b => a.block.cmp(b.block) }
+    out
+}
+
+priv fn totals(parts: [norma.core.Part], shards: u16) -> Vec<norma.core.TextTotals> {
+    let out: Vec<norma.core.TextTotals> = [norma.core.TextTotals { passages: 0, length: 0 } for _ in 0..shards.to_u64()]
+    for p in parts {
+        let s = p.shard.n.to_u64()
+        if s < out.len() {
+            out[s].passages += p.text.passages
+            out[s].length += p.text.length
+        }
+    }
+    out
+}
+
+priv fn follow(ns: str, keeps: bool, old: norma.core.Paged<norma.core.LastAcl>, steps: [Step], mut made: Vec<norma.core.ObjectRef>) -> norma.core.Paged<norma.core.LastAcl> needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
+    if !keeps { return .Here([]) }
+    let rows = cached_rows(ns, old)?
+    // Most folds delete nothing and bring nothing back.
+    if rows.is_empty() { let any = false; for s in steps { if s.deleted { any = true } }; if !any { return .Here([]) } }
+    let d = intact(try norma.core.LastAcls.of(rows))?
+    for s in steps { if s.deleted { d.deleted(s.rec, s.acl, s.id) } else { d.created(s.rec, s.id) } }
+    let now = d.rows()
+    if now == rows { return old.clone() }
+    revise(ns, .Here([]), now, mut made, { _ => true })?
+}
+
+/// Swaps a job's inputs for its outputs. A row that was hidden in an input since the job read it is hidden in
+/// the outputs too.
+priv fn replace(ns: str, mut parts: Vec<norma.core.Part>, inputs: [norma.core.Part], outputs: [norma.core.Part], mut masks: MaskWriter, mut made: Vec<norma.core.ObjectRef>) needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
+    let since: Vec<norma.core.RecNo> = []
+    let gone: Set<norma.core.ObjectId> = Set.new()
+    for old in inputs {
+        let now: Option<norma.core.Part> = .None
+        for p in parts { if p.object == old.object { now = .Some(p.clone()) } }
+        let .Some(p) = now else { fail failed("an input has left the manifest") }
+        let _ = gone.insert(old.object.id)
+        if p.mask == old.mask { continue }
+        let then = cached_mask(ns, old.mask)?
+        let mask = cached_mask(ns, p.mask)?
+        since = both(since, grown(then, mask))
+    }
+    parts.retain { p => !gone.contains(p.object.id) }
+    for o in outputs {
+        let p = o.clone()
+        masks.hide(ns, mut p, since, mut made)?
+        parts.push(p)
+    }
+}
+
+/// Adds the parts of a cluster job. The rows it moved are still in their old parts, so they are hidden there. Searches
+/// would skip those of an ended cluster anyway, but a later merge has to leave them out, or it would bring
+/// two rows of one record together.
+priv fn tend_parts(ns: str, mut parts: Vec<norma.core.Part>, inputs: [norma.core.Part], shard: norma.core.ShardNo, space: str, o: Outcome, mut masks: MaskWriter, mut made: Vec<norma.core.ObjectRef>) needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
+    let stale: Vec<norma.core.RecNo> = []
+    for old in inputs {
+        if !(old.kind is .VectorCodes) || old.space != space || old.shard != shard { continue }
+        let found = false
+        for p in mut parts {
+            if p.object != old.object { continue }
+            found = true
+            let mine: Vec<norma.core.RecNo> = [x.rec for x in o.moved if x.job == p.job]
+            mine.sort()
+            if p.mask != old.mask {
+                let then = cached_mask(ns, old.mask)?
+                let now = cached_mask(ns, p.mask)?
+                let lost: Set<norma.core.RecNo> = Set.new()
+                for r in grown(then, now) { let _ = lost.insert(r) }
+                let mine_lost: Vec<norma.core.RecNo> = [r for r in mine if lost.contains(r)]
+                stale = both(stale, mine_lost)
+            }
+            masks.hide(ns, mut p, mine, mut made)?
+        }
+        if !found { fail failed("an input has left the manifest") }
+    }
+    for x in o.parts {
+        let p = x.clone()
+        masks.hide(ns, mut p, stale, mut made)?
+        parts.push(p)
+    }
+}

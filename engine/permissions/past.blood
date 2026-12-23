@@ -21,7 +21,5 @@ pub fn levels_of(root: norma.core.Root, no: norma.core.BranchNo) -> Option<Vec<n
 /// Whether a fold must keep the branch's `last_acls`. A retained snapshot of the branch can show its deleted
 /// records. So can one of a branch made from it, now or later, and once that branch is dropped this one is asked.
 pub fn keeps_last(root: norma.core.Root, no: norma.core.BranchNo) -> bool requires root.is_loaded() {
-    root.retained.here().any { s => s.branch == no }
-        || root.branches.here().any { b => b.parent == .Some(no) }
-        || root.dropped.here().any { b => b.parent == .Some(no) || b.no == no }
+    root.keeps_last_acls(no)
 }

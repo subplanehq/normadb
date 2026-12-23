@@ -49,6 +49,8 @@ pub struct Part {
     pub space: str
     /// Rows of this part that the snapshot hides: a packed `Vec<RecNo>`.
     pub mask: Option<ObjectRef>
+    /// How many records the mask names. A few of them may have no row here.
+    pub hidden: u64 = 0
     /// For `Text` parts, all its passages, hidden ones included.
     pub text: TextTotals
 }
@@ -70,10 +72,12 @@ pub fn shard_count(places: [BlockPlace]) -> u16 {
 /// agree on it.
 pub fn new_block_shard(shards: u16, block: u32) -> ShardNo requires shards > 0 { ShardNo { n: (block % shards.to_u32()).to_u16() } }
 
-/// A cluster of one vector space.
+/// A cluster of one vector space on one shard. Resharding can put one number on two shards, with the same centre. A
+/// split on one shard then ends it only there.
 @derive(Eq, Show, bind.Pack)
 pub struct Cluster {
     pub no: ClusterNo
+    pub shard: ShardNo = ShardNo { n: 0 }
     pub space: str
     pub centre: Vec<f32>
     pub live: u32
