@@ -109,6 +109,9 @@ pub struct Node {
 
 pub fn Node.take_replies(mut n: Node) -> Vec<Reply> { std.mem.replace(mut n.replies, []) }
 
+/// The commit that applied a request, if it is still remembered.
+pub fn Node.request_seq(n: Node, r: norma.core.RequestId) -> Option<norma.core.Seq> { match n.ids.find(r) { .Some(s) => .Some(s.seq), .None => .None } }
+
 /// Whether accepted work still waits for a commit.
 pub fn Node.is_idle(n: Node) -> bool { n.queue.is_empty() && n.flight.is_empty() && n.commands.is_empty() && n.held.is_empty() }
 
