@@ -110,13 +110,17 @@ pub fn Scope.is_result(s: Scope, x: Seen) -> bool { if s.only is .Some(set) { se
 /// A row in the tail, or a record looked up by number, as a result.
 @inline
 pub fn Scope.fresh(s: Scope, r: RecNo) -> Option<Seen> {
-    let .Some(x) = s.node(r) else { return .None }
-    if s.is_result(x) { .Some(x) } else { .None }
+    // The filters come first only because they are the cheapest to ask. Everything must allow the record.
+    if s.only is .Some(set) { if !set.contains(r) { return .None } }
+    s.node(r)
 }
 
 /// A row in a folded part, as a result. Rows that the tail replaced are out of date, and don't count.
 @inline
-pub fn Scope.folded(s: Scope, r: RecNo) -> Option<Seen> { if s.acls.tail.contains(r) { .None } else { s.fresh(r) } }
+pub fn Scope.folded(s: Scope, r: RecNo) -> Option<Seen> {
+    if s.only is .Some(set) { if !set.contains(r) { return .None } }
+    if s.acls.tail.contains(r) { .None } else { s.node(r) }
+}
 
 /// A step along a relation, from a node that may be seen. Gives the relation and the node it leads to. `acl` is the
 /// relation's access list as its entry has it. It only saves time: the relation's own record decides, so an entry

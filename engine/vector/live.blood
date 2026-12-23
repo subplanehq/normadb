@@ -109,27 +109,41 @@ priv fn rescore_in(x: Loaded, view: norma.core.ShardView, query: norma.core.Dens
 {
     let q = Query.new(x.width)
     q.set(query.values, x.space.distance)
-    let left: Map<norma.core.RecNo, u64> = Map.new()
-    for i in 0..hits.len() { left.insert(hits[i].rec.no(), i) }
-    let out: Vec<norma.core.Hit> = []
+    let given: Vec<norma.core.RecNo> = [h.rec.no() for h in hits]
+    let recs = in_order(given)
+    let out: Vec<Scored> = []
+    // Any folded vector of a record in the tail is out of date, even if the new version has none.
+    let old = norma.core.RecordSet.new()
     for r in view.tail {
-        let .Some(i) = left.lookup(r.rec) else { continue }
-        // Any folded vector of this record is out of date, even if the new version has none.
-        let _ = left.remove(r.rec)
-        if tail_vector(r, x.space) is .Some(v) { out.push(norma.core.Hit { rec: hits[i].rec, score: score_of(rank_raw(v, q, x.space.distance), q.full, x.space.distance) }) }
+        let at = first_from(recs, r.rec)
+        if at == recs.len() || recs[at] != r.rec || !old.insert(r.rec) { continue }
+        if tail_vector(r, x.space) is .Some(v) { out.push(Scored { score: rank_raw(v, q, x.space.distance), id: r.rec.n }) }
     }
-    let recs: Vec<norma.core.RecNo> = []
-    for h in hits { if left.contains(h.rec.no()) { recs.push(h.rec.no()) } }
+    if !old.is_empty() { recs.retain { r => !old.contains(r) } }
     // A short list of permitted records arrives here whole, and most of it is far from the best. The
     // 8-bit rows are half as long, and rule those out.
     let keep = Reach.of(view.settings, k, 0).middle
     if recs.len() > keep * 4 { recs = best_middle(view.namespace_name, x, q, recs, keep, deadline)? }
-    for s in rank_exact(view.namespace_name, x, q, recs, deadline)? {
-        if left.lookup(norma.core.RecNo.of(s.id)) is .Some(i) { out.push(norma.core.Hit { rec: hits[i].rec, score: score_of(s.score, q.full, x.space.distance) }) }
-    }
-    out.sort_by { (a: norma.core.Hit, b: norma.core.Hit) -> std.Ordering => if a.score != b.score { if a.score > b.score { .Less } else { .Greater } } else { a.rec.no().cmp(b.rec.no()) } }
+    for s in rank_exact(view.namespace_name, x, q, recs, deadline)? { out.push(s) }
+    sort_scored(mut out)
     out.truncate(k.to_u64())
-    out
+    let best: Vec<norma.core.Hit> = []
+    for s in out {
+        let rec = norma.core.RecNo.of(s.id)
+        // The place in `given`, which is usually in order. If not, look through all of it.
+        let at = first_from(given, rec)
+        if at == given.len() || given[at] != rec { at = 0; while given[at] != rec { at += 1 } }
+        best.push(norma.core.Hit { rec: hits[at].rec, score: score_of(s.score, q.full, x.space.distance) })
+    }
+    best
+}
+
+/// The first place in a rising list whose record is not below `r`.
+priv fn first_from(recs: [norma.core.RecNo], r: norma.core.RecNo) -> u64 ensures { at => at <= recs.len() } {
+    let lo: u64 = 0
+    let hi = recs.len()
+    while lo < hi { let mid = lo + (hi - lo) / 2; if recs[mid].n < r.n { lo = mid + 1 } else { hi = mid } }
+    lo
 }
 
 // `Shared.with` can't pass a failure on, so these two hand it over as a value.

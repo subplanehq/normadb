@@ -22,8 +22,10 @@ namespace norma.vector
 pub const VERSION: u16 = 1
 /// Bytes of a block before its codes.
 pub const BLOCK_HEAD: u64 = 448
-/// Rows are read and checked a page at a time. A page holds as many rows as fit in this, at least 1.
-priv const PAGE_BYTES: u64 = 16384
+/// Rows are read and checked a page at a time, and a page holds at least 1. The exact scan reads a
+/// few rows of very many 8-bit pages. When those were small, it spent more time on finding them in
+/// the cache than on scoring. Exact rows may be cold, so there a page is one short read.
+priv fn page_bytes(codec: norma.core.Codec) -> u64 { if codec == .Int8 { 262144 } else { 16384 } }
 
 pub fn block_bytes(width: u64) -> u64 requires width <= 16384 { BLOCK_HEAD + width * 4 }
 pub fn blocks_for(count: u64) -> u64 { count / 32 + (if count % 32 > 0 { 1 } else { 0 }) }
@@ -291,7 +293,7 @@ pub fn rows_part(kind: norma.core.PartKind, space: str, shard: norma.core.ShardN
 {
     let size = row_bytes(codec, width.to_u64()) ?? 1
     assert rows.len() == recs.len() * size
-    let page_rows = std.num.max(1, PAGE_BYTES / size)
+    let page_rows = std.num.max(1, page_bytes(codec) / size)
     let b = std.bytes.Bytes.with_capacity(rows.len() + recs.len() * 3 + 4096)
     b.push_bytes(rows)
     let pages: Vec<u32> = []
