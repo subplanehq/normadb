@@ -7,8 +7,10 @@ namespace norma.core
 @derive(Eq, Show)
 pub enum Edit {
     /// Adds a branch. `no` must be `counters.next_branch` and `name` unused. The commit sets `head`
-    /// and `content`.
+    /// and `content`. Without `old_start`, it must start from the parent's newest manifest, with no tail left.
     AddBranch(Branch),
+    /// If a retained snapshot depends on the branch, its tail must be folded, and its last row moves to
+    /// `dropped`.
     DropBranch(BranchNo),
     /// Notes a finished merge on the child's row.
     MarkMerge { branch: BranchNo, base: Option<ObjectRef>, up: Seq, down: Seq },
@@ -22,7 +24,7 @@ pub enum Edit {
     AddRetained(Retained),
     DropRetained { name: str, seq: Seq },
     SetAcls { was: AclVersion, table: ObjectRef, next_acl: u32 },
-    SetRestricted { was: Vec<RecNo>, now: Vec<RecNo> },
+    SetRestricted { was: Vec<Restriction>, now: Vec<Restriction> },
     SetSettings(Settings),
     /// Numbers that a new ontology used.
     SetSchemaCounters { next_type: u32, next_relation: u32, next_property: u32 },
@@ -66,7 +68,7 @@ pub enum Plan {
 ///
 /// The writer first commits every accepted write, `fast` ones included, and then holds new ones back
 /// until the change has landed. So `root` is the newest, and its rows are all in place: `branches`,
-/// `retained` and `restricted` are `.Here`. The writer remembers the request ID.
+/// `dropped`, `retained` and `restricted` are `.Here`. The writer remembers the request ID.
 pub shareable service Commands {
     fn plan(ns: str, root: Root, c: CommandRequest) -> Plan fails { Fault };
 }

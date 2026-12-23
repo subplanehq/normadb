@@ -10,7 +10,7 @@ priv fn put_text(key: str, body: str, cond: norma.core.Cond) -> Result<str, norm
 }
 
 test "a conditional write needs the etag it names" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         let a: str = put_text("k", "one", .Absent)?
         assert put_text("k", "two", .Absent) is .Err(.Refused)
         let b: str = put_text("k", "two", .Match { etag: a.clone() })?
@@ -28,7 +28,7 @@ test "a conditional write needs the etag it names" {
 }
 
 test "ranges are cut at the end of the object" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         put_text("k", "0123456789", .Always)?
         assert text(norma.core.ObjectStore.get("k", .From { start: 2, len: 3 })?.body) == "234"
         assert text(norma.core.ObjectStore.get("k", .From { start: 8, len: 30 })?.body) == "89"
@@ -38,7 +38,7 @@ test "ranges are cut at the end of the object" {
 }
 
 test "a listing comes in order and in pages" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         for k in ["a/3", "a/1", "b/1", "a/2"] { put_text(k, k, .Always)? }
         let first: norma.core.Listing = norma.core.ObjectStore.list("a/", "", 2)?
         assert first.items.map({ i => i.key.clone() }) == ["a/1", "a/2"]
@@ -50,7 +50,7 @@ test "a listing comes in order and in pages" {
 }
 
 test "an upload shows up only when it is finished" {
-    provide { SimBucket.Memory(SimConfig { min_part: 4 }), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig { min_part: 4 }), norma.core.Timer.Sim(1), Sim(1) } {
         let id: str = norma.core.ObjectStore.start_upload("big")?
         let one: str = norma.core.ObjectStore.put_part("big", id, 1, bytes("part one "))?
         let two: str = norma.core.ObjectStore.put_part("big", id, 2, bytes("end"))?
@@ -67,7 +67,7 @@ test "an upload shows up only when it is finished" {
 }
 
 test "each planned fault does what it says" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         SimBucket.plan([.LoseReply, .LoseRequest, .Repeat, .Late { calls: 2 }])
         assert put_text("a", "1", .Absent) is .Err(.Unknown { .. })
         assert SimBucket.peek("a") is .Some(_)
@@ -84,7 +84,7 @@ test "each planned fault does what it says" {
 }
 
 test "a node dies alone, and its late writes land unless its credentials expire" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1) } {
         provide { Sim(1) } {
             SimBucket.plan([.Late { calls: 100 }, .Crash { applied: true }])
             assert put_text("late", "1", .Always) is .Err(.Unknown { .. })
@@ -123,7 +123,7 @@ priv fn rough_run() -> str needs { SimBucket, norma.core.ObjectStore } {
 test "a seed replays the same faults" (seed: u64) {
     let runs: Vec<str> = []
     for s in [seed, seed, seed + 1] {
-        provide { SimBucket.Memory(SimConfig { seed: s, faults: Faults.rough() }), std.sys.Clock.Fixed, Sim(1) } {
+        provide { SimBucket.Memory(SimConfig { seed: s, faults: Faults.rough() }), norma.core.Timer.Sim(1), Sim(1) } {
             runs.push(rough_run())
         }
     }
@@ -139,5 +139,67 @@ test "a range stays inside the object" (seed: u64) {
         assert a <= b && b <= size
         let (c, d): (u64, u64) = range_bounds(.Last { len: t.draw<u64>() }, size)
         assert c <= d && d == size
+    }
+}
+
+test "watched changes come in the order they took effect" {
+    provide { SimBucket.Memory(SimConfig { min_part: 1 }), norma.core.Timer.Sim(1), Sim(7) } {
+        put_text("r/old", "1", .Always)?
+        SimBucket.watch("r/")
+        SimBucket.plan([.Late { calls: 2 }, .Fine, .Repeat])
+        assert put_text("r/a", "late", .Always) is .Err(.Unknown { .. })
+        put_text("other", "x", .Always)?
+        put_text("r/a", "new", .Always)?
+        norma.core.ObjectStore.delete("r/a")?
+        norma.core.ObjectStore.delete("r/a")?
+        assert put_text("r/old", "2", .Absent) is .Err(.Refused)
+        let id: str = norma.core.ObjectStore.start_upload("r/b")?
+        let tag: str = norma.core.ObjectStore.put_part("r/b", id, 1, bytes("part"))?
+        norma.core.ObjectStore.finish_upload("r/b", id, [tag], .Absent)?
+        assert SimBucket.take_changes() == [
+            Change { key: "r/a", body: .Some(bytes("late")), node: 7, late: true },
+            Change { key: "r/a", body: .Some(bytes("new")), node: 7, late: false },
+            Change { key: "r/a", body: .Some(bytes("new")), node: 7, late: false },
+            Change { key: "r/a", body: .None, node: 7, late: false },
+            Change { key: "r/b", body: .Some(bytes("part")), node: 7, late: false },
+        ]
+        assert SimBucket.take_changes().len() == 0
+    }
+}
+
+/// One node swaps the root it last read for a body that names that root, so the bodies form a chain.
+/// Returns the body it was told is stored.
+priv fn swap_root(node: u64, turn: u64) -> Option<str> needs { SimBucket, norma.core.Timer } {
+    provide { Sim(node) } {
+        let (seen, cond): (str, norma.core.Cond) = match (try norma.core.ObjectStore.get("root", .All)) {
+            .Ok(o) => (text(o.body), .Match { etag: o.etag.clone() }),
+            .Err(.Missing) => ("", .Absent),
+            .Err(_) => return .None,
+        }
+        let ends: Vec<str> = seen.split(">")
+        let parent: str = ends[ends.len() - 1].clone()
+        let body: str = "$parent>$node.$turn"
+        if put_text("root", body, cond) is .Ok(_) { .Some(body) } else { .None }
+    }
+}
+
+test "conditional writes form one chain that holds every acknowledged write" (seed: u64) {
+    provide { SimBucket.Memory(SimConfig { seed, faults: Faults.rough() }), norma.core.Timer.Sim(seed) } {
+        SimBucket.watch("root")
+        let told: Vec<str> = []
+        for turn in 0..150u64 {
+            if swap_root(turn % 3, turn) is .Some(b) { told.push(b) }
+        }
+        SimBucket.land_late()
+        let chain: Vec<str> = SimBucket.take_changes().map({ c => text(c.body ?? []) })
+        let parent: str = ""
+        for body in chain {
+            let ends: Vec<str> = body.split(">")
+            assert ends[0] == parent
+            parent = ends[1].clone()
+        }
+        for b in told { assert chain.contains(b) }
+        assert SimBucket.peek("root") == .Some(bytes(chain[chain.len() - 1]))
+        assert told.len() > 50 && chain.len() > told.len()
     }
 }

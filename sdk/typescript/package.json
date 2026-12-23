@@ -1,0 +1,21 @@
+{
+  "name": "normadb",
+  "version": "0.1.0",
+  "description": "TypeScript client for NormaDB, with an embedding helper",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist", "README.md"],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc && tsc -p test",
+    "test": "tsc && node --test 'test/*.test.ts'",
+    "prepack": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "^7.1.0"
+  }
+}

@@ -1,0 +1,245 @@
+/// The write-time rules (section 8 of docs/architecture.md).
+///
+/// A rule may look only at a record and its direct relations. That isn't a convention here: `check`
+/// has no effect but `Neighbourhood`, which can't answer anything else. So a merge can check its
+/// changes instead of the whole graph.
+///
+/// **Why checking only what changed is enough:** each rule belongs to one record, or to one side of
+/// one relation. If its answer changes, then the record, the relation or a relation of that record
+/// changed, and `check` looks at both ends of every changed relation. This needs a graph that obeyed
+/// the rules before. `rules_tests.blood` compares it with a check of everything.
+namespace norma.ontology
+
+/// A record that a batch or a merge puts or deletes.
+@derive(Eq, Show)
+pub struct Touched {
+    pub id: norma.core.PublicId
+    /// Position in the request, for the error message.
+    pub operation: Option<u32>
+}
+
+priv fn violation(op: Option<u32>, id: norma.core.PublicId, rule: str, message: str, field: str) -> norma.core.Violation {
+    norma.core.Violation { operation: op, id: id.clone(), rule: rule.clone(), message: message.clone(), field: field.clone() }
+}
+
+/// The relation type that a record's body names.
+pub fn Ontology.relation_named(o: Ontology, name: str) -> Option<view RelationInfo> {
+    // An inverse name is only for reading.
+    let .Some(at) = o.relation_at.lookup(name) else { return .None }
+    if o.relations[at].name != name { return .None }
+    o.relations.get_view(at)
+}
+
+/// What a record is, in the ontology's numbers.
+@derive(Copy, Eq, Show)
+pub enum RecordType { Entity(norma.core.TypeNo), Passage(norma.core.TypeNo), Relation(norma.core.RelationNo) }
+
+/// Checks one record by itself: its type, and the names, types and presence of its properties.
+/// Each value is replaced by its declared type, so store the record as this leaves it.
+/// Answers `None` if the record can't have its type, and then `out` says why.
+pub fn Ontology.accept(o: Ontology, mut r: norma.core.Record, operation: Option<u32>, mut out: Vec<norma.core.Violation>) -> Option<RecordType> {
+    if r.body is .Relation(key) {
+        match o.relation_named(key.type_name) {
+            .Some(info) => {
+                accept_properties(o, info.slots, mut r, operation, mut out)
+                return .Some(.Relation(info.id))
+            },
+            .None => out.push(violation(operation, r.id, "unknown_type", "the ontology has no relation ${key.type_name}", "")),
+        }
+        return .None
+    }
+    let kind: NodeKind = if r.body is .Passage(_) { .Passage } else { .Entity }
+    let name: str = r.id.type_name.clone()
+    let wrong: str = match o.type_id(name) {
+        .None => "the ontology has no type $name",
+        .Some(no) => match o.node(no) {
+            .None => "the ontology has no type $name",
+            .Some(info) => {
+                if info.kind == kind && !info.is_abstract {
+                    accept_properties(o, info.slots, mut r, operation, mut out)
+                    return .Some(if kind is .Passage { .Passage(no) } else { .Entity(no) })
+                }
+                if info.is_abstract { "$name is abstract, so use one of its subtypes" }
+                else if kind is .Entity { "$name is a passage type" } else { "$name is an entity type" }
+            },
+        },
+    }
+    out.push(violation(operation, r.id, "unknown_type", wrong, ""))
+    .None
+}
+
+priv fn has_slot(slots: Vec<Slot>, id: norma.core.PropNo) -> bool {
+    for s in slots { if s.property == id { return true } }
+    false
+}
+
+priv fn accept_properties(o: Ontology, slots: Vec<Slot>, mut r: norma.core.Record, operation: Option<u32>, mut out: Vec<norma.core.Violation>) {
+    for i in 0..r.properties.len() {
+        let name: str = r.properties[i].name.clone()
+        let id = o.property_id(name) ?? norma.core.PropNo { n: 0 }
+        if !has_slot(slots, id) {
+            out.push(violation(operation, r.id, "unknown_property", "this type has no property $name", "properties.$name"))
+            continue
+        }
+        let .Some(p) = o.property(id) else { continue }
+        match p.convert(r.properties[i].value) {
+            .Some(v) => { r.properties[i].value = v },
+            .None => out.push(violation(operation, r.id, "property_type", "$name must be ${expected(p.value, p.many)}", "properties.$name")),
+        }
+    }
+    for s in slots {
+        if !s.required { continue }
+        let .Some(p) = o.property(s.property) else { continue }
+        let present: bool = match r.property(p.name) {
+            // An empty list says nothing.
+            .Some(v) => if items(v) is .Some(list) { list.len() > 0 } else { true },
+            .None => false,
+        }
+        if !present { out.push(violation(operation, r.id, "required_property", "${p.name} is required", "properties.${p.name}")) }
+    }
+}
+
+/// Checks everything that a set of changes can break, and returns every violation.
+///
+/// `touched` lists every record that was put or deleted, relations included. `Neighbourhood` must
+/// answer as if the changes had been applied. Stored values must already have their declared types,
+/// as `accept` leaves them: a value that would still need converting is a violation.
+pub fn Ontology.check(o: Ontology, touched: [Touched]) -> Vec<norma.core.Violation>
+    needs { norma.core.Neighbourhood } fails { norma.core.IndexError }
+{
+    let out: Vec<norma.core.Violation> = []
+    // Counts are checked once per node, relation and side, however many relations changed there.
+    let counted: Set<(norma.core.PublicId, norma.core.Step)> = Set.new()
+    for t in touched {
+        match norma.core.Neighbourhood.record(t.id)? {
+            .Some(r) => {
+                let converted = r.clone()
+                let before: u64 = out.len()
+                let _ = o.accept(mut converted, t.operation, mut out)
+                if out.len() == before && converted.properties != r.properties {
+                    out.push(violation(t.operation, t.id, "property_type", "a stored value doesn't have its declared type", ""))
+                }
+                match r.body {
+                    .Relation(key) => check_relation(o, key, t, mut counted, mut out)?,
+                    .Entity { .. } | .Passage(_) => check_node(o, r, t, mut counted, mut out)?,
+                }
+            },
+            .None => match norma.core.RelationKey.of(t.id) {
+                // The ends of a deleted relation may now have too few.
+                .Some(key) => {
+                    if o.relation_named(key.type_name) is .Some(info) { check_ends(o, info, key, t, mut counted, mut out)? }
+                },
+                .None => check_unused(o, t, mut out)?,
+            },
+        }
+    }
+    out
+}
+
+priv fn check_relation(
+    o: Ontology, key: norma.core.RelationKey, t: Touched,
+    mut counted: Set<(norma.core.PublicId, norma.core.Step)>, mut out: Vec<norma.core.Violation>,
+) needs { norma.core.Neighbourhood } fails { norma.core.IndexError } {
+    let .Some(info) = o.relation_named(key.type_name) else { return }
+    for far in [false, true] {
+        let end: norma.core.PublicId = if far { key.destination.clone() } else { key.source.clone() }
+        let field: str = if far { "to" } else { "from" }
+        if norma.core.Neighbourhood.record(end)? is .None {
+            out.push(violation(t.operation, t.id, "endpoint_missing", "${end.text()} doesn't exist", field))
+            continue
+        }
+        let allowed: bool = match o.type_id(end.type_name) {
+            .Some(no) => if far { info.to_types.contains(no) } else { info.from_types.contains(no) },
+            .None => false,
+        }
+        if !allowed { out.push(violation(t.operation, t.id, "endpoint_type", "${info.name} can't have a ${end.type_name} at this end", field)) }
+    }
+    check_ends(o, info, key, t, mut counted, mut out)?
+}
+
+/// The counts at both ends of a relation that was put or deleted.
+priv fn check_ends(
+    o: Ontology, info: RelationInfo, key: norma.core.RelationKey, t: Touched,
+    mut counted: Set<(norma.core.PublicId, norma.core.Step)>, mut out: Vec<norma.core.Violation>,
+) needs { norma.core.Neighbourhood } fails { norma.core.IndexError } {
+    for reverse in [false, true] {
+        let end: norma.core.PublicId = if reverse { key.destination.clone() } else { key.source.clone() }
+        if norma.core.Neighbourhood.record(end)? is .None { continue }
+        check_count_at(o, info, end, reverse, t, mut counted, mut out)?
+    }
+}
+
+/// How many relations a node may have on one side.
+priv fn check_count_at(
+    o: Ontology, info: RelationInfo, node: norma.core.PublicId, reverse: bool, t: Touched,
+    mut counted: Set<(norma.core.PublicId, norma.core.Step)>, mut out: Vec<norma.core.Violation>,
+) needs { norma.core.Neighbourhood } fails { norma.core.IndexError } {
+    // A symmetric relation has one count, over both sides.
+    let step = norma.core.Step { relation: info.id, reverse: reverse && !info.symmetric }
+    let limit: Count = if step.reverse { info.incoming } else { info.outgoing }
+    if limit.min == 0 && limit.max is .None { return }
+    let .Some(no) = o.type_id(node.type_name) else { return }
+    let allowed: bool = if step.reverse { info.to_types.contains(no) } else { info.from_types.contains(no) }
+    if !allowed || !counted.insert((node.clone(), step)) { return }
+    let n: u64 = norma.core.Neighbourhood.relation_count(node, step)?
+    if info.symmetric {
+        n += norma.core.Neighbourhood.relation_count(node, norma.core.Step { relation: info.id, reverse: true })?
+    }
+    let name: str = if !step.reverse { info.name.clone() } else if info.inverse.len() > 0 { info.inverse.clone() } else { "incoming ${info.name}" }
+    if n < limit.min {
+        out.push(violation(t.operation, node, "required_link", "needs at least ${limit.min} $name", ""))
+    }
+    if limit.max is .Some(max) && n > max {
+        out.push(violation(t.operation, node, "cardinality", "may have at most $max $name", ""))
+    }
+}
+
+priv fn check_node(
+    o: Ontology, r: norma.core.Record, t: Touched,
+    mut counted: Set<(norma.core.PublicId, norma.core.Step)>, mut out: Vec<norma.core.Violation>,
+) needs { norma.core.Neighbourhood } fails { norma.core.IndexError } {
+    let .Some(no) = o.type_id(r.id.type_name) else { return }
+    let .Some(node) = o.node(no) else { return }
+    for info in o.relations {
+        check_count_at(o, info, r.id, false, t, mut counted, mut out)?
+        if !info.symmetric { check_count_at(o, info, r.id, true, t, mut counted, mut out)? }
+    }
+    for s in node.slots {
+        if s.unique_in.len() == 0 { continue }
+        let .Some(p) = o.property(s.property) else { continue }
+        let .Some(stored) = r.property(p.name) else { continue }
+        // A property that holds a list is unique item by item.
+        let each: Vec<norma.core.Value> = match items(stored) { .Some(list) => list, .None => [stored.to_owned()] }
+        for v in each {
+            let taken = false
+            for h in norma.core.Neighbourhood.unique_holders(s.property, v)? {
+                if h == r.id { continue }
+                let .Some(other) = o.type_id(h.type_name) else { continue }
+                for scope in s.unique_in {
+                    if o.is_a(other, scope) { taken = true }
+                }
+            }
+            if taken {
+                out.push(violation(t.operation, r.id, "unique", "another record has the same ${p.name}", "properties.${p.name}"))
+                break
+            }
+        }
+    }
+}
+
+/// A deleted node must leave no relation behind.
+priv fn check_unused(o: Ontology, t: Touched, mut out: Vec<norma.core.Violation>) needs { norma.core.Neighbourhood } fails { norma.core.IndexError } {
+    for info in o.relations {
+        for reverse in [false, true] {
+            if o.type_id(t.id.type_name) is .Some(no) {
+                let allowed: bool = if reverse { info.to_types.contains(no) } else { info.from_types.contains(no) }
+                if !allowed { continue }
+            }
+            let n: u64 = norma.core.Neighbourhood.relation_count(t.id, norma.core.Step { relation: info.id, reverse })?
+            if n > 0 {
+                out.push(violation(t.operation, t.id, "in_use", "is deleted, but still has ${info.name} relations", ""))
+                return
+            }
+        }
+    }
+}

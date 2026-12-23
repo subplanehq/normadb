@@ -1,0 +1,425 @@
+/// The schema file: TOML that a team keeps in Git. This file holds its data model and its reader.
+/// `write.blood` turns a schema back into text, and `compile.blood` turns it into the form that
+/// the engine reads.
+namespace norma.ontology
+
+/// The only schema format version this build reads.
+pub const FORMAT: i64 = 1
+
+/// What a node type describes. Relations have their own declaration.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NodeKind {
+    Entity
+    Passage
+}
+
+/// The value a property holds. `Text` is searched with BM25. `String` is matched exactly.
+@derive(Eq, Show)
+pub enum ValueType {
+    Text
+    String
+    Int
+    Float
+    Bool
+    /// A calendar day, `2026-12-23`.
+    Date
+    /// An instant with an offset, `2026-12-23T10:00:00Z`.
+    DateTime
+    /// One of a fixed list of strings.
+    OneOf(Vec<str>)
+}
+
+/// How a `Text` property is indexed.
+@derive(Eq, Show)
+pub struct TextOptions {
+    /// The BM25 field weight.
+    pub weight: f64 = 1.0
+    /// A language code such as `en`. Empty means that words are not stemmed.
+    pub language: str = ""
+}
+
+/// A property as one type or relation declares it.
+@derive(Eq, Show)
+pub struct Property {
+    pub name: str
+    pub value: ValueType
+    /// The property holds a list of values.
+    pub many: bool = false
+    pub required: bool = false
+    /// No two records of the declaring type, subtypes included, may share a value.
+    pub unique: bool = false
+    pub text: TextOptions = TextOptions {}
+    pub description: str = ""
+}
+
+/// An entity or passage type.
+@derive(Eq, Show)
+pub struct NodeType {
+    pub name: str
+    pub kind: NodeKind
+    /// Parent types. A search for a parent also finds this type.
+    pub extends: Vec<str> = []
+    /// An abstract type has no records of its own, only subtypes.
+    pub is_abstract: bool = false
+    pub properties: Vec<Property> = []
+    pub description: str = ""
+}
+
+/// How many relations of one type a node may have on one side.
+@derive(Copy, Eq, Show)
+pub struct Count {
+    pub min: u64 = 0
+    /// `None` is unlimited.
+    pub max: Option<u64> = .None
+}
+
+/// A relation type, stored once in the direction `from` to `to`.
+@derive(Eq, Show)
+pub struct RelationType {
+    pub name: str
+    pub from_types: Vec<str>
+    pub to_types: Vec<str>
+    /// The name of the same edge read backwards. Empty if there is none.
+    pub inverse: str = ""
+    /// The edge has no direction, like `knows`.
+    pub symmetric: bool = false
+    /// A query may follow this relation step by step, as in part of a part.
+    pub chain: bool = false
+    /// The default weight in graph expansion.
+    pub weight: f64 = 1.0
+    /// Relations that leave one `from` node.
+    pub outgoing: Count = Count {}
+    /// Relations that reach one `to` node.
+    pub incoming: Count = Count {}
+    pub properties: Vec<Property> = []
+    pub description: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Schema {
+    pub name: str = ""
+    pub nodes: Vec<NodeType> = []
+    pub relations: Vec<RelationType> = []
+}
+
+/// One problem and where it is, as a dotted path in the schema file.
+@derive(Eq, Show)
+pub struct Issue {
+    pub path: str
+    pub message: str
+}
+
+/// A schema that can't be used. It lists every problem found, not only the first.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub issues: Vec<Issue>
+}
+
+/// The problems in one line each, for a person to read.
+pub fn Invalid.render(e: Invalid) -> str {
+    let out: str = ""
+    for i in e.issues {
+        if out.len() > 0 { out.push("\n") }
+        if i.path.len() > 0 {
+            out.push(i.path)
+            out.push(": ")
+        }
+        out.push(i.message)
+    }
+    out
+}
+
+pub const MAX_SCHEMA_BYTES: u64 = 8_388_608
+pub const MAX_NAME_BYTES: u64 = 64
+pub const MAX_NODE_TYPES: u64 = 20_000
+pub const MAX_RELATION_TYPES: u64 = 4_000
+pub const MAX_PROPERTIES: u64 = 10_000
+
+/// Fields that every record already has, so no property may take their names.
+const RESERVED: [str; 8] = ["id", "type", "key", "source", "confidence", "valid_from", "valid_to", "acl"]
+
+pub fn is_reserved(name: str) -> bool {
+    for r in RESERVED {
+        if r == name { return true }
+    }
+    false
+}
+
+/// An ASCII letter, then ASCII letters, digits and `_`. Names stand inside public IDs.
+pub fn is_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > MAX_NAME_BYTES { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let letter: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let later: bool = (c >= '0' && c <= '9') || c == '_'
+        if !letter && !(i > 0 && later) { return false }
+    }
+    true
+}
+
+pub fn report(mut issues: Vec<Issue>, path: str, message: str) {
+    issues.push(Issue { path: path.clone(), message: message.clone() })
+}
+
+/// Reads a schema file. It checks the shape of each declaration. Whether the declarations fit
+/// together is for `compile` to say.
+pub fn Schema.parse(text: str) -> Schema fails { Invalid } {
+    if text.len() > MAX_SCHEMA_BYTES {
+        fail Invalid { issues: [Issue { path: "", message: "the schema is over $MAX_SCHEMA_BYTES bytes" }] }
+    }
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => {
+            fail Invalid { issues: [Issue { path: "line $line, column $col", message: msg.clone() }] }
+        }
+    }
+    let issues: Vec<Issue> = []
+    let out = Schema {}
+    let versioned = false
+    if doc is .Table(entries) {
+        for e in entries {
+            if e.key == "format" {
+                versioned = true
+                if !(e.value is .Int(n) && n == FORMAT) {
+                    report(mut issues, "format", "must be $FORMAT")
+                }
+            } else if e.key == "name" {
+                out.name = read_str(e.value, "name", mut issues)
+            } else if e.key == "entity" {
+                read_nodes(e.value, .Entity, "entity", mut out, mut issues)
+            } else if e.key == "passage" {
+                read_nodes(e.value, .Passage, "passage", mut out, mut issues)
+            } else if e.key == "relation" {
+                read_relations(e.value, mut out, mut issues)
+            } else {
+                unknown_key(e.key, "", "format, name, entity, passage, relation", mut issues)
+            }
+        }
+    }
+    if !versioned { report(mut issues, "format", "is missing. Write format = $FORMAT") }
+    if issues.len() > 0 { fail Invalid { issues } }
+    out
+}
+
+priv fn unknown_key(key: str, path: str, allowed: str, mut issues: Vec<Issue>) {
+    report(mut issues, dotted(path, key), "is not a known setting. Known here: $allowed")
+}
+
+/// `path.key`, or `key` alone at the top.
+pub fn dotted(path: str, key: str) -> str {
+    if path.len() == 0 { key.clone() } else { "$path.$key" }
+}
+
+priv fn read_str(v: toml.Value, path: str, mut issues: Vec<Issue>) -> str {
+    if v is .Str(s) { return s.clone() }
+    report(mut issues, path, "must be a string")
+    ""
+}
+
+priv fn read_bool(v: toml.Value, path: str, mut issues: Vec<Issue>) -> bool {
+    if v is .Bool(b) { return b }
+    report(mut issues, path, "must be true or false")
+    false
+}
+
+priv fn read_weight(v: toml.Value, path: str, mut issues: Vec<Issue>) -> f64 {
+    let w: f64 = match v {
+        .Float(f) => f,
+        .Int(n) => n.to_f64(),
+        _ => -1.0,
+    }
+    // NaN fails both comparisons.
+    if w >= 0.0 && w <= 1000.0 { return w }
+    report(mut issues, path, "must be a number from 0 to 1000")
+    1.0
+}
+
+priv fn read_count(v: toml.Value, path: str, mut issues: Vec<Issue>) -> u64 {
+    if v is .Int(n) && n >= 0 { return n.to_u64() }
+    report(mut issues, path, "must be a whole number, 0 or more")
+    0
+}
+
+/// A list of strings, or one string on its own.
+priv fn read_names(v: toml.Value, path: str, mut issues: Vec<Issue>) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Str(s) => out.push(s.clone()),
+        .Array(items) => {
+            for item in items {
+                let s = read_str(item, path, mut issues)
+                if out.contains(s) { report(mut issues, path, "lists $s twice") }
+                else { out.push(move s) }
+            }
+        },
+        _ => report(mut issues, path, "must be a name or a list of names"),
+    }
+    out
+}
+
+priv fn check_name(name: str, path: str, mut issues: Vec<Issue>) {
+    if !is_name(name) {
+        report(mut issues, path, "is not a valid name. Use a letter from A to Z, then letters, digits or _, 64 at most")
+    }
+}
+
+priv fn read_nodes(v: toml.Value, kind: NodeKind, path: str, mut out: Schema, mut issues: Vec<Issue>) {
+    let .Table(types) = v else {
+        report(mut issues, path, "must be a table of types")
+        return
+    }
+    for t in types {
+        let at = dotted(path, t.key)
+        check_name(t.key, at, mut issues)
+        let node = NodeType { name: t.key.clone(), kind }
+        let .Table(fields) = t.value else {
+            report(mut issues, at, "must be a table")
+            continue
+        }
+        for f in fields {
+            let here = dotted(at, f.key)
+            if f.key == "extends" { node.extends = read_names(f.value, here, mut issues) }
+            else if f.key == "abstract" { node.is_abstract = read_bool(f.value, here, mut issues) }
+            else if f.key == "description" { node.description = read_str(f.value, here, mut issues) }
+            else if f.key == "properties" { node.properties = read_properties(f.value, here, mut issues) }
+            else { unknown_key(f.key, at, "extends, abstract, properties, description", mut issues) }
+        }
+        out.nodes.push(move node)
+    }
+}
+
+priv fn read_relations(v: toml.Value, mut out: Schema, mut issues: Vec<Issue>) {
+    let .Table(types) = v else {
+        report(mut issues, "relation", "must be a table of relations")
+        return
+    }
+    for t in types {
+        let at = dotted("relation", t.key)
+        check_name(t.key, at, mut issues)
+        let r = RelationType { name: t.key.clone(), from_types: [], to_types: [] }
+        let .Table(fields) = t.value else {
+            report(mut issues, at, "must be a table")
+            continue
+        }
+        for f in fields {
+            let here = dotted(at, f.key)
+            if f.key == "from" { r.from_types = read_names(f.value, here, mut issues) }
+            else if f.key == "to" { r.to_types = read_names(f.value, here, mut issues) }
+            else if f.key == "inverse" {
+                r.inverse = read_str(f.value, here, mut issues)
+                check_name(r.inverse, here, mut issues)
+            }
+            else if f.key == "symmetric" { r.symmetric = read_bool(f.value, here, mut issues) }
+            else if f.key == "chain" { r.chain = read_bool(f.value, here, mut issues) }
+            else if f.key == "weight" { r.weight = read_weight(f.value, here, mut issues) }
+            else if f.key == "min_out" { r.outgoing.min = read_count(f.value, here, mut issues) }
+            else if f.key == "max_out" { r.outgoing.max = .Some(read_count(f.value, here, mut issues)) }
+            else if f.key == "min_in" { r.incoming.min = read_count(f.value, here, mut issues) }
+            else if f.key == "max_in" { r.incoming.max = .Some(read_count(f.value, here, mut issues)) }
+            else if f.key == "description" { r.description = read_str(f.value, here, mut issues) }
+            else if f.key == "properties" { r.properties = read_properties(f.value, here, mut issues) }
+            else {
+                unknown_key(f.key, at, "from, to, inverse, symmetric, chain, weight, min_out, max_out, min_in, max_in, properties, description", mut issues)
+            }
+        }
+        out.relations.push(move r)
+    }
+}
+
+priv fn read_properties(v: toml.Value, path: str, mut issues: Vec<Issue>) -> Vec<Property> {
+    let out: Vec<Property> = []
+    let .Table(entries) = v else {
+        report(mut issues, path, "must be a table of properties")
+        return out
+    }
+    for e in entries {
+        let at = dotted(path, e.key)
+        check_name(e.key, at, mut issues)
+        out.push(read_property(e.key, e.value, at, mut issues))
+    }
+    out
+}
+
+/// `"text"` alone, or a table with a `type`.
+priv fn read_property(name: str, v: toml.Value, at: str, mut issues: Vec<Issue>) -> Property {
+    let p = Property { name: name.clone(), value: .String }
+    if v is .Str(s) {
+        p.value = value_type(s, at, mut issues)
+        if p.value is .OneOf(_) { report(mut issues, at, "needs a list of values") }
+        return p
+    }
+    let .Table(fields) = v else {
+        report(mut issues, at, "must be a type name or a table")
+        return p
+    }
+    let typed = false
+    let values: Option<Vec<str>> = .None
+    let text_only: Vec<str> = []
+    for f in fields {
+        let here = dotted(at, f.key)
+        if f.key == "type" {
+            typed = true
+            let t = read_str(f.value, here, mut issues)
+            p.value = value_type(t, here, mut issues)
+        }
+        else if f.key == "values" { values = .Some(read_names(f.value, here, mut issues)) }
+        else if f.key == "many" { p.many = read_bool(f.value, here, mut issues) }
+        else if f.key == "required" { p.required = read_bool(f.value, here, mut issues) }
+        else if f.key == "unique" { p.unique = read_bool(f.value, here, mut issues) }
+        else if f.key == "weight" {
+            p.text.weight = read_weight(f.value, here, mut issues)
+            text_only.push(f.key.clone())
+        }
+        else if f.key == "language" {
+            p.text.language = read_str(f.value, here, mut issues)
+            text_only.push(f.key.clone())
+        }
+        else if f.key == "description" { p.description = read_str(f.value, here, mut issues) }
+        else { unknown_key(f.key, at, "type, values, many, required, unique, weight, language, description", mut issues) }
+    }
+    if !typed { report(mut issues, at, "needs a type") }
+    let is_enum: bool = p.value is .OneOf(_)
+    match values {
+        .Some(vs) => {
+            if !is_enum { report(mut issues, dotted(at, "values"), "is only for type enum") }
+            else if vs.len() == 0 { report(mut issues, dotted(at, "values"), "must not be empty") }
+            else { p.value = .OneOf(vs.clone()) }
+        },
+        .None => {
+            if is_enum { report(mut issues, at, "needs a list of values") }
+        },
+    }
+    if !(p.value is .Text) {
+        for k in text_only { report(mut issues, dotted(at, k), "is only for type text") }
+    }
+    if p.unique && (p.value is .Text | .Float | .Bool) {
+        report(mut issues, dotted(at, "unique"), "is not possible for text, float or bool. Use string, int, date, datetime or enum")
+    }
+    p
+}
+
+priv fn value_type(s: str, path: str, mut issues: Vec<Issue>) -> ValueType {
+    if s == "text" { return .Text }
+    if s == "string" { return .String }
+    if s == "int" { return .Int }
+    if s == "float" { return .Float }
+    if s == "bool" { return .Bool }
+    if s == "date" { return .Date }
+    if s == "datetime" { return .DateTime }
+    if s == "enum" { return .OneOf([]) }
+    report(mut issues, path, "$s is not a value type. Known: text, string, int, float, bool, date, datetime, enum")
+    .String
+}
+
+/// The word for a value type in the schema file.
+pub fn ValueType.word(v: ValueType) -> str {
+    match v {
+        .Text => "text",
+        .String => "string",
+        .Int => "int",
+        .Float => "float",
+        .Bool => "bool",
+        .Date => "date",
+        .DateTime => "datetime",
+        .OneOf(_) => "enum",
+    }
+}

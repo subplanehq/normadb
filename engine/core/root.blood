@@ -34,6 +34,9 @@ pub struct Branch {
     pub no: BranchNo
     pub name: str
     pub parent: Option<BranchNo>
+    /// Created from an older snapshot than its parent's newest one. Such a branch brings back old access lists, so
+    /// the parent's current ones must allow its records too, as for a dropped branch.
+    pub old_start: bool
     /// Wall clock, for people.
     pub created: i64
     /// `None` until the first fold.
@@ -135,11 +138,14 @@ pub struct Root {
     pub settings: Settings
     pub tail: Vec<TailEntry>
     pub branches: Paged<Branch>
+    /// The last rows of dropped branches that a retained snapshot still depends on, or a branch with `old_start`.
+    /// The current access lists of its records are there, and in the parents above.
+    pub dropped: Paged<Branch>
     pub retained: Paged<Retained>
     pub acl_version: AclVersion
     pub acl_table: Option<ObjectRef>
     /// Records restricted on every branch and snapshot, whatever their access list says.
-    pub restricted: Paged<RecNo>
+    pub restricted: Paged<Restriction>
     pub requests: Paged<SeenRequest>
     pub condemned: Vec<Condemned>
     pub purges: Vec<Purge>
@@ -159,11 +165,11 @@ pub fn Root.empty(settings: Settings, commit: Id128, now: i64) -> Root {
         counters: Counters { next_record: 0, next_cluster: 0, next_branch: 2, next_job: 1, next_acl: 1, next_type: 1, next_relation: 1, next_property: 1 },
         settings: settings.clone(), tail: [],
         branches: .Here([Branch {
-            no: MAIN, name: "main", parent: .None, created: now, manifest: .None, head: Seq { n: 0 },
+            no: MAIN, name: "main", parent: .None, old_start: false, created: now, manifest: .None, head: Seq { n: 0 },
             content: ContentVersion { n: 0 }, merge_base: .None,
             merged_up: Seq { n: 0 }, merged_down: Seq { n: 0 },
         }]),
-        retained: .Here([]), acl_version: AclVersion { n: 0 }, acl_table: .None,
+        dropped: .Here([]), retained: .Here([]), acl_version: AclVersion { n: 0 }, acl_table: .None,
         restricted: .Here([]), requests: .Here([]), condemned: [], purges: [], open_logs: [],
         backups: [], uploads_until: .None,
     }
