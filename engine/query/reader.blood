@@ -183,7 +183,7 @@ priv fn ready(x: Held, now: i64, at: ReadAt, asked: i64, rules: LeaseRules) -> b
     match x.view.readiness(now, want, rules) { .CheckFirst => false, _ => true }
 }
 
-priv fn open_with(state: Shared<Mutex<State>>, x: Held, ns: str, at: ReadAt) -> Shared<Snapshot> needs { norma.core.Blocks } fails { norma.core.Fault } {
+priv fn open_with(state: Shared<Mutex<State>>, x: Held, ns: str, at: ReadAt) -> Shared<Snapshot> needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.Fault } {
     let found: Result<(norma.core.Id128, Target), norma.core.Fault> = Shared.with(x.root) { r => try { (r.root.commit, r.find(at)?) } }
     let (commit, what) = match move found { .Ok(t) => t, .Err(e) => fail e }
     let old: Option<Shared<Snapshot>> = Shared.with_mutex(state) { mut s => cached(s, ns, commit, what) }
@@ -195,7 +195,7 @@ priv fn open_with(state: Shared<Mutex<State>>, x: Held, ns: str, at: ReadAt) -> 
     mine
 }
 
-pub layer Snapshots.Live(rules: LeaseRules): Snapshots needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.Timer } {
+pub layer Snapshots.Live(rules: LeaseRules): Snapshots needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex, norma.core.Timer } {
     let state: Shared<Mutex<State>> = start()
     defer stop(move state)
     fn open(ns: str, at: ReadAt, deadline_ns: i64) -> Open fails { norma.core.Fault } {

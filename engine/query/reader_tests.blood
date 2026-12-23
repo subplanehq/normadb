@@ -55,7 +55,7 @@ priv fn seq_of(at: ReadAt) -> str needs { Snapshots } {
 
 test "a snapshot is reused for a second, and min_seq and latest look for a newer one" {
     provide { norma.core.Timer.Sim(1), OneRoot.Memory } {
-        provide { norma.core.Blocks.Nothing } {
+        provide { norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Permissions.Plain, norma.core.RecordIndex.Live } {
                 provide { Snapshots.Live(LeaseRules {}) } {
                     assert seq_of(ReadAt {}) == "Code.NamespaceNotFound"
                     put_root(root_at(1, true))?
@@ -82,7 +82,7 @@ test "a snapshot is reused for a second, and min_seq and latest look for a newer
 test "with access lists, no query starts on a root that couldn't be checked for 5 seconds" {
     for acls in [true, false] {
         provide { norma.core.Timer.Sim(1), OneRoot.Memory } {
-            provide { norma.core.Blocks.Nothing } {
+            provide { norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Permissions.Plain, norma.core.RecordIndex.Live } {
                     provide { Snapshots.Live(LeaseRules {}) } {
                         put_root(root_at(1, acls))?
                         assert seq_of(ReadAt {}) == "1"

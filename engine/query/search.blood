@@ -597,7 +597,7 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     for c in move chosen {
         let found_by: Vec<FoundBy> = [FoundBy { search: names[p.ranking.to_u64()].0, space: names[p.ranking.to_u64()].1.clone(), rank: p.rank, score: p.raw, added: p.added } for p in c.hit.parts]
         let rec = c.hit.rec.no()
-        let restored = match s.later { .Some(now) => now.gone.find(rec) is .Some(_), .None => false }
+        let restored = s.gone.find(rec) is .Some(_)
         out.push(Found { record: c.record, score: c.hit.score, found_by, paths: paths_of(rec, trails, places), parent: parents[i].clone(), linked: linked[i].clone(), restored })
         i += 1
     }

@@ -34,12 +34,10 @@ pub fn on_shard<R>(s: Snapshot, q: Query, shard: u64, f: (norma.core.ShardView, 
 {
     let view = s.state.shards[shard]
     let folded = norma.core.Permissions.folded(view)?
-    let r: Result<R, norma.core.IndexError> = match s.later {
-        .None => Shared.with(folded) { x =>
-            let scope = norma.core.Scope.head(lists(q), norma.core.Acls.of(x.column, view.tail_acls), s.hidden)
-            f(view, x, limited(scope, q, shard))
-        },
-        .Some(now) => in_past(s, q, shard, now, folded, f),
+    let r: Result<R, norma.core.IndexError> = Shared.with(folded) { x =>
+        let acls = norma.core.Acls.of(x.column, view.tail_acls)
+        let scope = if s.today.len() == 0 { norma.core.Scope.head(lists(q), acls, s.hidden) } else { norma.core.Scope.past(lists(q), acls, s.today[shard], s.hidden) }
+        f(view, x, limited(scope, q, shard))
     }
     Shared.release(move folded)
     match move r { .Ok(x) => x, .Err(e) => fail e }
@@ -47,21 +45,4 @@ pub fn on_shard<R>(s: Snapshot, q: Query, shard: u64, f: (norma.core.ShardView, 
 
 priv fn limited(scope: norma.core.Scope, q: Query, shard: u64) -> norma.core.Scope from { scope, q } {
     if q.only.len() > 0 { scope.with_only(q.only[shard]) } else { scope }
-}
-
-priv fn in_past<R>(s: Snapshot, q: Query, shard: u64, now: Loaded, folded: Shared<norma.core.FoldedAcls>, f: (norma.core.ShardView, norma.core.FoldedAcls, norma.core.Scope) -> Result<R, norma.core.IndexError> from { f }) -> Result<R, norma.core.IndexError>
-    needs { norma.core.Permissions }
-{
-    let view = s.state.shards[shard]
-    let parts: Vec<norma.core.Part> = []
-    for other in now.shards { for p in other.parts { parts.push(p.clone()) } }
-    let got: Result<Shared<norma.core.AclColumn>, norma.core.IndexError> = try norma.core.Permissions.column(s.ns, parts, view.blocks)
-    let column = match move got { .Ok(c) => move c, .Err(e) => return .Err(e) }
-    let r = Shared.with(folded) { x => Shared.with(column) { c =>
-        let later = norma.core.Current { acls: norma.core.Acls.of(c, now.tail_acls), gone: now.gone, parent: .None }
-        let scope = norma.core.Scope.past(lists(q), norma.core.Acls.of(x.column, view.tail_acls), later, s.hidden)
-        f(view, x, limited(scope, q, shard))
-    } }
-    Shared.release(move column)
-    r
 }

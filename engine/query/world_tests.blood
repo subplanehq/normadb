@@ -171,5 +171,5 @@ fn Town.snapshot(w: Town, shards: u16, acls: bool) -> Snapshot needs { norma.cor
     // The table names one block that nothing uses, to set the number of shards.
     manifest.blocks = .Here([norma.core.BlockPlace { block: 60_000, shard: norma.core.ShardNo { n: shards - 1 } }])
     let loaded = told(try split("t", norma.core.MAIN, root.seq, manifest, w.rows.clone()))?
-    Snapshot { ns: "t", branch: .Some("main"), name: .None, seq: root.seq, state: loaded, later: .None, hidden: state.hidden, acl_table: root.acl_table, settings }
+    Snapshot { ns: "t", branch: .Some("main"), name: .None, seq: root.seq, state: loaded, today: [], gone: norma.core.LastAcls.new(), hidden: state.hidden, acl_table: root.acl_table, settings }
 }

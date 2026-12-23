@@ -25,7 +25,7 @@ pub struct Loaded {
     pub shards: Vec<norma.core.ShardView>
     /// Last access lists of deleted records.
     pub gone: norma.core.LastAcls
-    /// Access lists of the whole tail, for an older snapshot whose blocks have moved to other shards since.
+    /// Access lists of the whole tail, for an older snapshot, whose blocks may have moved to other shards since.
     pub tail_acls: norma.core.TailAcls
 }
 
@@ -37,8 +37,10 @@ pub struct Snapshot {
     pub name: Option<str>
     pub seq: norma.core.Seq
     pub state: Loaded
-    /// For an older snapshot, its own branch today. Its access lists must allow a record too.
-    pub later: Option<Loaded>
+    /// For an older snapshot, what today's access lists ask on top of its own, by shard. Empty for the newest one.
+    pub today: Vec<norma.core.Today>
+    /// For an older snapshot, the records that its branch has deleted since.
+    pub gone: norma.core.LastAcls
     pub hidden: norma.core.RecordSet
     pub acl_table: Option<norma.core.ObjectRef>
     pub settings: norma.core.Settings
@@ -200,30 +202,103 @@ pub fn told<T>(move r: Result<T, norma.core.IndexError>) -> T fails { norma.core
     match move r { .Ok(x) => x, .Err(e) => fail e.fault() }
 }
 
-pub fn load(ns: str, s: RootState, t: Target) -> Snapshot needs { norma.core.Blocks } fails { norma.core.Fault } {
+pub fn load(ns: str, s: RootState, t: Target) -> Snapshot needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.Fault } {
     let guarded = s.root.settings.uses_acls
     match t {
         .Head(b) => {
-            if b.old_start && guarded { fail norma.core.Fault.of(.SnapshotExpired, "a branch from an older snapshot can't be read yet") }
+            let state = told(try load_head(ns, s.root, b))?
+            // A branch that began from an older snapshot can hold records that its parent has closed since.
+            let today = if guarded && b.old_start { told(try today_of(ns, s.root, b.no, state))?.0 } else { [] }
             Snapshot {
-                ns: ns.clone(), branch: .Some(b.name.clone()), name: .None, seq: b.head, state: told(try load_head(ns, s.root, b))?, later: .None,
+                ns: ns.clone(), branch: .Some(b.name.clone()), name: .None, seq: b.head, state, today, gone: norma.core.LastAcls.new(),
                 hidden: s.hidden.clone(), acl_table: s.root.acl_table, settings: s.root.settings.clone(),
             }
         },
         .Kept(r) => {
-            let live = s.root.branch(r.branch)
-            // The parent's access lists count as well then, and need the numbers that its records got there.
-            let alone = match live { .Some(b) => b.old_start, .None => true }
-            if guarded && alone { fail norma.core.Fault.of(.SnapshotExpired, "the branch of this snapshot was dropped") }
+            let state = told(try load_kept(ns, r))?
+            let (today, gone): (Vec<norma.core.Today>, norma.core.LastAcls) = if guarded { told(try today_of(ns, s.root, r.branch, state))? } else { ([], norma.core.LastAcls.new()) }
             Snapshot {
                 ns: ns.clone(), name: .Some(r.name.clone()), seq: r.seq, hidden: s.hidden.clone(),
-                branch: match live { .Some(b) => .Some(b.name.clone()), .None => .None },
-                state: told(try load_kept(ns, r))?,
-                later: match live { .Some(b) if guarded => .Some(told(try load_head(ns, s.root, b))?), _ => .None },
-                acl_table: s.root.acl_table, settings: s.root.settings.clone(),
+                branch: match s.root.branch(r.branch) { .Some(b) => .Some(b.name.clone()), .None => .None },
+                state, today, gone, acl_table: s.root.acl_table, settings: s.root.settings.clone(),
             }
         },
     }
+}
+
+priv fn lost() -> norma.core.IndexError { .Damaged(norma.core.Damaged { what: "a branch that decides about an old snapshot is gone" }) }
+
+/// What the access lists of today ask of a snapshot of this branch, for each of its shards, and what the branch has deleted.
+priv fn today_of(ns: str, root: norma.core.Root, no: norma.core.BranchNo, state: Loaded) -> (Vec<norma.core.Today>, norma.core.LastAcls)
+    needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.IndexError }
+{
+    if !root.is_loaded() { fail lost() }
+    let .Some(rows) = norma.permissions.levels_of(root, no) else { fail lost() }
+    let levels: Vec<Loaded> = []
+    for b in rows { levels.push(load_head(ns, root, b)?) }
+    let out: Vec<norma.core.Today> = []
+    for view in state.shards {
+        let folded = norma.core.Permissions.folded(view)?
+        let r: Result<norma.core.Today, norma.core.IndexError> = Shared.with(folded) { x => try today_on(ns, norma.core.Acls.of(x.column, view.tail_acls), state, levels) }
+        Shared.release(move folded)
+        match move r { .Ok(t) => out.push(move t), .Err(e) => fail e }
+    }
+    (out, levels[0].gone.clone())
+}
+
+priv fn today_on(ns: str, snap: norma.core.Acls, state: Loaded, levels: [Loaded]) -> norma.core.Today
+    needs { norma.core.Permissions, norma.core.RecordIndex } fails { norma.core.IndexError }
+{
+    if levels.len() == 0 { fail lost() }
+    let own = column_of(ns, levels[0], norma.core.blocks_for(.None, snap, levels[0].gone, []))?
+    let t = Shared.with(own) { c => norma.core.Today.of(snap, norma.core.Acls.of(c, levels[0].tail_acls), levels[0].gone, levels.len()) }
+    Shared.release(move own)
+    for i in 1..levels.len() {
+        let first = column_of(ns, levels[i], norma.core.blocks_for(.Some(t), snap, levels[i].gone, []))?
+        let odd: Vec<norma.core.RecNo> = Shared.with(first) { c => t.strangers(snap, norma.core.Acls.of(c, levels[i].tail_acls), levels[i].gone) }
+        Shared.release(move first)
+        let twins = twins_of(state, levels[i], odd)?
+        let all = column_of(ns, levels[i], norma.core.blocks_for(.Some(t), snap, levels[i].gone, twins))?
+        let next = t.clone()
+        if next.is_complete() { Shared.release(move all); fail lost() }
+        Shared.with(all) { c => next.add_parent(snap, norma.core.Acls.of(c, levels[i].tail_acls), levels[i].gone, twins) }
+        Shared.release(move all)
+        t = next
+    }
+    if !t.is_complete() { fail lost() }
+    t
+}
+
+priv fn column_of(ns: str, l: Loaded, blocks: Vec<u32>) -> Shared<norma.core.AclColumn> from {} needs { norma.core.Permissions } fails { norma.core.IndexError } {
+    let parts: Vec<norma.core.Part> = []
+    for v in l.shards { for p in v.parts { parts.push(p.clone()) } }
+    norma.core.Permissions.column(ns, parts, blocks)?
+}
+
+/// The numbers that a parent has for these records of the snapshot, found by public ID. Both sides may have created one.
+priv fn twins_of(state: Loaded, parent: Loaded, odd: [norma.core.RecNo]) -> Vec<(norma.core.RecNo, norma.core.RecNo)> needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
+    let mine: Vec<norma.core.RecNo> = []
+    let ids: Vec<norma.core.PublicId> = []
+    for k in 0..state.shards.len() {
+        let here: Vec<norma.core.RecNo> = [r for r in odd if state.shard_of(r) == k]
+        if here.len() == 0 { continue }
+        let i: u64 = 0
+        for got in norma.core.RecordIndex.records(state.shards[k], here, false)? {
+            // A deleted record has a list but no record, and is never shown.
+            if got is .Some(x) { mine.push(here[i]); ids.push(x.id.clone()) }
+            i += 1
+        }
+    }
+    let live: Vec<Option<norma.core.RecNo>> = [.None for _ in ids]
+    if ids.len() > 0 {
+        for v in parent.shards {
+            let i: u64 = 0
+            for n in norma.core.RecordIndex.numbers(v, ids)? { if n is .Some(r) { live[i] = .Some(r) }; i += 1 }
+        }
+    }
+    let out: Vec<(norma.core.RecNo, norma.core.RecNo)> = []
+    for i in 0..ids.len() { if norma.core.number_of(ids[i], live[i], parent.gone) is .Some(there) { out.push((mine[i], there)) } }
+    out
 }
 
 priv fn load_kept(ns: str, r: norma.core.Retained) -> Loaded needs { norma.core.Blocks } fails { norma.core.IndexError } {
