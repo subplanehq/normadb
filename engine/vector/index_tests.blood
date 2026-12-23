@@ -1,0 +1,228 @@
+/// Answers of the whole index against a plain scan, and files that are damaged.
+namespace norma.vector
+
+fn some_vector(mut t: std.Tape, dims: u64) -> Vec<f32> { [((t.uint_span(0, 2000).to_f64() - 1000.0) / 500.0).to_f32() for _ in 0..dims] }
+
+/// The score that the API promises for a pair, worked out plainly.
+fn plain_score(q: [f32], x: [f32], distance: norma.core.Distance) -> f64 {
+    let dot: f64 = 0.0
+    let qq: f64 = 0.0
+    let xx: f64 = 0.0
+    for i in 0..q.len() { let a = q[i].to_f64(); let b = x[i].to_f64(); dot += a * b; qq += a * a; xx += b * b }
+    match distance {
+        .Cosine => if qq == 0.0 || xx == 0.0 { 0.0 } else { dot / (qq * xx).sqrt() }
+        .Dot => dot
+        .L2 => 0.0 - (qq + xx - 2.0 * dot)
+    }
+}
+
+/// A small index next to the plain list of what it should hold.
+struct Pair { l: norma.vector.lab.Lab, truth: Vec<(u64, Vec<f32>)> }
+
+fn space_settings(dims: u64, distance: norma.core.Distance) -> norma.core.Settings {
+    let s = norma.core.Settings.new(true)
+    s.spaces.push(norma.core.VectorSpace { name: "other", kind: .Dense, dimensions: 4, distance: .Dot })
+    s.spaces.push(norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: dims.to_u32(), distance })
+    s.cluster_size = 8
+    s
+}
+
+/// Rows in the parts and in the tail, some of them written twice, and records with a vector only in
+/// another space.
+fn grow_pair(mut t: std.Tape, shelf: Shared<Mutex<norma.vector.lab.Shelf>>, dims: u64, distance: norma.core.Distance, n: u64) -> Pair
+    needs { norma.core.VectorClusters, std.tasks.Tasks } fails { norma.core.BuildError, norma.core.IndexError }
+{
+    let l = norma.vector.lab.Lab.new(space_settings(dims, distance))
+    let truth: Vec<(u64, Vec<f32>)> = [(i * 1000, some_vector(mut t, dims)) for i in 0..n]
+    let rows = [norma.vector.lab.row(norma.core.RecNo.of(x.0), "v", x.1.clone()) for x in truth]
+    l.view.clusters = norma.core.VectorClusters.found("v", rows, norma.core.ClusterNo.of(1), l.view.settings)?
+    l.next_cluster = 1 + l.view.clusters.len()
+    let others = [norma.vector.lab.row(norma.core.RecNo.of(i * 1000 + 1), "other", some_vector(mut t, 4)) for i in 0u64..20]
+    for c in norma.core.VectorClusters.found("other", others, norma.core.ClusterNo.of(l.next_cluster), l.view.settings)? { l.view.clusters.push(c.clone()) }
+    l.next_cluster += 100
+    l.fold(shelf, rows, [])?
+    l.fold(shelf, others, [])?
+    let _ = l.settle(shelf, "v", 20)?
+    // New versions of a third of them. Half of those stay in the tail.
+    let again: Vec<norma.core.Row> = []
+    for i in 0..n {
+        if i % 3 != 0 { continue }
+        truth[i].1 = some_vector(mut t, dims)
+        let r = norma.vector.lab.row(norma.core.RecNo.of(truth[i].0), "v", truth[i].1.clone())
+        if i % 2 == 0 { again.push(r) } else { l.view.tail_acls.put(r.rec, norma.core.AclNo { n: 1 }, true); l.view.tail.push(r) }
+    }
+    l.fold(shelf, again, [])?
+    Pair { l, truth }
+}
+
+fn column_of(p: Pair) -> norma.core.AclColumn {
+    let c = norma.core.AclColumn.new()
+    for x in p.truth { c.set(norma.core.RecNo.of(x.0), norma.core.AclNo { n: 1 }) }
+    for i in 0u64..20 { c.set(norma.core.RecNo.of(i * 1000 + 1), norma.core.AclNo { n: 1 }) }
+    c
+}
+
+/// The best `k` by a plain scan over the records that aren't hidden.
+fn plain_best(p: Pair, q: [f32], distance: norma.core.Distance, hidden: norma.core.RecordSet, k: u64) -> Vec<(f64, u64)> {
+    let all: Vec<(f64, u64)> = []
+    for x in p.truth { if !hidden.contains(norma.core.RecNo.of(x.0)) { all.push((plain_score(q, x.1, distance), x.0)) } }
+    all.sort_by { (a: (f64, u64), b: (f64, u64)) -> std.Ordering => if a.0 > b.0 { .Less } else { if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } } }
+    all.truncate(k)
+    all
+}
+
+/// Same scores in the same places, within what float16 rounds away. Equal scores may swap records.
+fn agree(got: [norma.core.Hit], want: [(f64, u64)], p: Pair, q: [f32], distance: norma.core.Distance) -> bool {
+    if got.len() != want.len() { return false }
+    let slack = 0.02 * (1.0 + plain_score(q, q, .Dot))
+    for i in 0..got.len() {
+        if (got[i].score - want[i].0).abs() > slack { return false }
+        let own = false
+        for x in p.truth { if x.0 == got[i].rec.no().n && (plain_score(q, x.1, distance) - got[i].score).abs() <= slack { own = true } }
+        if !own { return false }
+    }
+    true
+}
+
+const FOREVER: norma.core.Deadline = norma.core.Deadline { at_ns: std.i64.MAX }
+
+fn trial(mut t: std.Tape) -> bool needs { std.tasks.Tasks, norma.core.Timer } fails { norma.core.BuildError, norma.core.IndexError } {
+    let distance: norma.core.Distance = [norma.core.Distance.Cosine, .Dot, .L2][t.uint_span(0, 2)]
+    let dims = [3u64, 17, 128, 130][t.uint_span(0, 3)]
+    let n = t.uint_span(30, 150)
+    let shelf = norma.vector.lab.new_shelf()
+    defer norma.vector.lab.close_shelf(move shelf)
+    provide { norma.core.Blocks.Shelf(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
+        let p = grow_pair(mut t, shelf, dims, distance, n)?
+        let column = column_of(p)
+        let mine = norma.core.AclSet.from_words([2])
+        let hidden = norma.core.RecordSet.new()
+        for x in p.truth { if t.uint_span(0, 3) == 0 { let _ = hidden.insert(norma.core.RecNo.of(x.0)) } }
+        let scope = norma.core.Scope.head(.Some(mine), norma.core.Acls.of(column, p.l.view.tail_acls), hidden)
+        let ok = true
+        for _ in 0u64..4 {
+            let q = some_vector(mut t, dims)
+            let query = norma.core.DenseVector { space: "v", values: q.clone() }
+            let want = plain_best(p, q, distance, hidden, 10)
+            // Every permitted record fits into the reach of the clusters plan here, so both plans must be exact.
+            for exact in [false, true] {
+                let got = norma.core.VectorIndex.search(p.l.view, query, scope, 10, 0, exact, FOREVER)?
+                if !agree(got.hits, want, p, q, distance) { ok = false }
+                for h in got.hits { if hidden.contains(h.rec.no()) { ok = false } }
+                // Hidden records are not even scored.
+                if got.scored != n - hidden.len() { ok = false }
+            }
+            // The same through a short list, as for a caller who may see few records.
+            let list: Vec<norma.core.Hit> = []
+            for x in p.truth { if scope.fresh(norma.core.RecNo.of(x.0)) is .Some(rec) { list.push(norma.core.Hit { rec, score: 0.0 }) } }
+            for i in 0u64..20 { if scope.fresh(norma.core.RecNo.of(i * 1000 + 1)) is .Some(rec) { list.push(norma.core.Hit { rec, score: 0.0 }) } }
+            if !agree(norma.core.VectorIndex.rescore(p.l.view, query, list, 10, FOREVER)?, want, p, q, distance) { ok = false }
+        }
+        ok
+    }
+}
+
+test "both plans and the short list answer like a plain scan, and never touch a hidden record" {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1) } {
+        for seed in 0u64..40 { let t = std.tape.fresh(seed); assert trial(mut t)? }
+    }
+}
+
+test "a search past its deadline stops" {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1) } {
+        let shelf = norma.vector.lab.new_shelf()
+        defer norma.vector.lab.close_shelf(move shelf)
+        provide { norma.core.Blocks.Shelf(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
+            let t = std.tape.fresh(5)
+            let p = grow_pair(mut t, shelf, 8, .Dot, 60)?
+            let column = column_of(p)
+            let none = norma.core.RecordSet.new()
+            let scope = norma.core.Scope.head(.None, norma.core.Acls.of(column, p.l.view.tail_acls), none)
+            let q = norma.core.DenseVector { space: "v", values: some_vector(mut t, 8) }
+            // Without a tail, so that the scans of the parts must look at the clock themselves.
+            p.l.view.tail = []
+            let seen: Vec<norma.core.Hit> = []
+            for x in p.truth { if scope.fresh(norma.core.RecNo.of(x.0)) is .Some(rec) { seen.push(norma.core.Hit { rec, score: 0.0 }) } }
+            let past = norma.core.Deadline { at_ns: 0 }
+            for way in 0u64..3 {
+                let late = try {
+                    if way < 2 { let _ = norma.core.VectorIndex.search(p.l.view, q, scope, 10, 0, way == 1, past)? } else { let _ = norma.core.VectorIndex.rescore(p.l.view, q, seen, 10, past)? }
+                    false
+                } catch { norma.core.IndexError.TooLate => true, _ => false }
+                assert late
+            }
+        }
+    }
+}
+
+// ---- Damaged files ----
+
+fn part_bytes(kind: norma.core.PartKind) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } fails { norma.core.BuildError } {
+    let t = std.tape.fresh(9)
+    let s = space_settings(6, .L2)
+    let rows = [norma.vector.lab.row(norma.core.RecNo.of(i * 700), "v", some_vector(mut t, 6)) for i in 0u64..200]
+    let clusters = found("v", rows, norma.core.ClusterNo.of(1), s)?
+    let b = build(kind, norma.core.ShardNo { n: 0 }, rows, clusters, s)?
+    let bytes = b[0].bytes.view_of()
+    let d = b[0].directory
+    let dir = bytes[d.at..d.at + d.len].to_vec()
+    let index = try { if kind == .VectorCodes { open_codes(dir)?.index } else { open_rows(dir)?.index } } catch { norma.core.Damaged { .. } => fail .Damaged(norma.core.Damaged { what: "own directory" }) }
+    let at = index.at - norma.core.ENVELOPE_LEN
+    (dir, bytes[at..at + index.len].to_vec())
+}
+
+/// Changes a few bytes, and sometimes the length.
+fn spoil(mut t: std.Tape, mut b: Vec<u8>) {
+    for _ in 0..t.uint_span(1, 4) { if b.len() > 0 { b[t.uint_span(0, b.len() - 1)] = t.uint_span(0, 255).to_u8() } }
+    if t.uint_span(0, 3) == 0 { b.truncate(t.uint_span(0, b.len())) }
+}
+
+test "damaged directories and record indexes are refused or read, but never trap" {
+    provide { std.tasks.PoolTasks } {
+        let (codes, places) = part_bytes(.VectorCodes)?
+        let (rows, numbers) = part_bytes(.VectorExact)?
+        verify.property(seed: 41, trials: 20000) { mut t =>
+            let a = codes.clone()
+            let b = rows.clone()
+            let c = places.clone()
+            let d = numbers.clone()
+            spoil(mut t, mut a)
+            spoil(mut t, mut b)
+            spoil(mut t, mut c)
+            spoil(mut t, mut d)
+            let mask = [norma.core.RecNo.of(t.uint_span(0, 199) * 700), norma.core.RecNo.of(t.uint_span(0, 200000))]
+            try { let x = open_codes(a)?; let _ = dead_lanes(x, c, mask)? } catch { norma.core.Damaged { .. } => {} }
+            try { let whole = open_codes(codes)?; let _ = dead_lanes(whole, c, mask)? } catch { norma.core.Damaged { .. } => {} }
+            try { let x = open_rows(b)?; for i in 0..std.num.min(x.count.to_u64(), 500) { let _ = x.place(i) } } catch { norma.core.Damaged { .. } => {} }
+            // Whatever is accepted is in order, so that a record is found where it is listed.
+            try {
+                let x = Numbers.read(d, 200, false)?
+                let all = x.to_vec()
+                let ok = all.len() == 200
+                for i in 0..all.len() { if x.find(all[i]) != .Some(i) { ok = false } }
+                ok
+            } catch { norma.core.Damaged { .. } => true }
+        }
+    }
+}
+
+test "a record index finds what a plain search finds" {
+    verify.property(seed: 42, trials: 500) { mut t =>
+        let recs: Vec<norma.core.RecNo> = []
+        let at: u64 = 0
+        for _ in 0..t.uint_span(1, 300) { at += [1u64, 50, 70000][t.uint_span(0, 2)]; recs.push(norma.core.RecNo.of(at)) }
+        let b = std.bytes.Bytes.new()
+        push_index(recs, [], mut b)
+        try {
+            let x = Numbers.read(b, recs.len(), false)?
+            let ok = x.to_vec() == recs
+            for _ in 0u64..50 {
+                let r = norma.core.RecNo.of(t.uint_span(0, at + 5))
+                let plain: Option<u64> = .None
+                for i in 0..recs.len() { if recs[i] == r { plain = .Some(i) } }
+                if x.find(r) != plain { ok = false }
+            }
+            ok
+        } catch { norma.core.Damaged { .. } => false }
+    }
+}

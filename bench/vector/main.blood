@@ -71,3 +71,144 @@ fn create(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shel
     for kind in [norma.core.PartKind.VectorCodes, .VectorMiddle, .VectorExact] { l.merge(shelf, kind)? }
     say("built ${ids.len()} rows, clusters=${l.view.clusters.len()} jobs=$jobs seconds=${(std.perf.now_ns() - t0) / 1000000000}")
 }
+
+/// Runs `f` for a snapshot, with everything that a query needs around it.
+fn report(l: norma.vector.lab.Lab, t: Truth, f: File, q: File, from: u64, to: u64, repeats: u64, label: str, filters: [u64], cases: [Case], prepared: [f32]) needs { norma.core.VectorIndex, norma.core.Timer, std.sys.Stdio } fails { norma.core.IndexError } {
+    let column = norma.core.AclColumn.new()
+    for i in 0..t.live.len() { if t.live[i] { column.set(norma.core.RecNo.of(i), norma.core.AclNo { n: 1 }) } }
+    let mine = norma.core.AclSet.from_words([2])
+    let hidden = norma.core.RecordSet.new()
+    let world = World { view: l.view, column, tail: l.view.tail_acls, mine, hidden }
+    let raw = [norma.core.DenseVector { space: "v", values: vector_at(q, i) } for i in 0..to]
+    let _ = f
+    for k in filters {
+        let m = measure(world, t, raw, prepared, cases, k, from, to, repeats)?
+        say("$label | ${filter_name(k)} | recall=${m.recall} worst5%=${m.worst5} p50=${m.p50} p99=${m.p99} scored=${m.scored}")
+    }
+}
+
+const ALL: [u64; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+fn gate(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, norma.core.Timer } fails { std.sys.IoError, std.Malformed, std.Overflow, norma.core.IndexError, norma.core.BuildError } {
+    let xs = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[1]))?
+    defer { try { std.ReadMap.close(move xs)? } catch { _ => {} } }
+    let qs = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[4]))?
+    defer { try { std.ReadMap.close(move qs)? } catch { _ => {} } }
+    let dims = std.num.parse_u64(a[2])?
+    let n = std.num.parse_u64(a[3])?
+    let tune = std.num.parse_u64(a[5])?
+    let test_count = std.num.parse_u64(a[6])?
+    let x = File { bytes: xs, dims }
+    let q = File { bytes: qs, dims }
+    let settings = settings_for(dims)
+    let nq = tune + test_count
+    let shelf = norma.vector.lab.new_shelf()
+    defer norma.vector.lab.close_shelf(move shelf)
+    provide { norma.core.Blocks.Shelf(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
+        let l = norma.vector.lab.Lab.new(settings)
+        let prepared = prepared_rows(q, 0, nq)
+        let w = norma.vector.padded(dims.to_u32())
+        if a[0] == "churn" { churn(x, q, n, tune, nq, prepared, shelf, mut l, a[7] == "drift")?; return }
+        let ids = [i for i in 0..n]
+        create(mut l, shelf, x, ids)?
+        let rows = prepared_rows(x, 0, n)
+        let live: Vec<bool> = Vec.filled(n, true)
+        let t = Truth { rows, width: w, live }
+        let t0 = std.perf.now_ns()
+        let cases = all_cases(t, prepared)
+        say("ground truth seconds=${(std.perf.now_ns() - t0) / 1000000000}")
+        if a[0] == "test" { report(l, t, x, q, tune, nq, 3, "test", ALL, cases, prepared)?; return }
+        for p in [64u32, 80, 96] { for m in [6000u32, 8000, 10000] {
+            l.view.settings.vectors.probe_clusters = p
+            l.view.settings.vectors.min_codes = m
+            report(l, t, x, q, 0, tune, 2, "tune P=$p T=$m", [0u64, 1, 2, 5, 6], cases, prepared)?
+        } }
+        report(l, t, x, q, 0, tune, 2, "tune", [3u64, 4, 7, 8, 9], cases, prepared)?
+    }
+}
+
+/// Replaces 30% of the first `n` rows by the rows after them, in 100 steps.
+fn churn(x: File, q: File, n: u64, tune: u64, nq: u64, queries: [f32], shelf: Shared<Mutex<norma.vector.lab.Shelf>>, mut l: norma.vector.lab.Lab, drift: bool)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, norma.core.Timer, norma.core.VectorIndex, norma.core.VectorClusters } fails { norma.core.IndexError, norma.core.BuildError }
+{
+    let pool = n * 3 / 10
+    let all = n + pool
+    let w = norma.vector.padded(x.dims.to_u32())
+    let rows = prepared_rows(x, 0, all)
+    let rng = std.rand.seeded(77)
+    // Which rows start in the index, which leave it, and which come.
+    let start: Vec<u64> = []
+    let leave: Vec<u64> = []
+    let come: Vec<u64> = []
+    if drift {
+        // 100 topics. Whole topics are held back, and whole topics leave.
+        let sample = Vec.with_capacity<f32>(20000 * w)
+        for _ in 0u64..20000 { let r = rng.below(all); for v in rows.view_of()[r * w..(r + 1) * w] { sample.push(v) } }
+        let topics = norma.vector.train(sample, w, 100, 10, 5, true)
+        let near = norma.vector.nearest_centres(rows, topics, w)
+        let sizes: Vec<u64> = Vec.filled(100, 0)
+        for t in near { sizes[t.centre.to_u64()] += 1 }
+        let order = [i for i in 0u64..100]
+        for i in 0u64..100 { let j = i + rng.below(100 - i); order.swap(i, j) }
+        let role: Vec<u8> = Vec.filled(100, 0)
+        let got: u64 = 0
+        let gone: u64 = 0
+        for o in order { if got < pool { role[o] = 1; got += sizes[o] } else if gone < pool { role[o] = 2; gone += sizes[o] } }
+        for i in 0..all { match role[near[i].centre.to_u64()] { 1 => come.push(i), 2 => { start.push(i); leave.push(i) }, _ => start.push(i) } }
+        // Topic after topic, so the data really drifts.
+        come.sort_by { (a: u64, b: u64) -> std.Ordering => near[a].centre.cmp(near[b].centre) }
+        leave.sort_by { (a: u64, b: u64) -> std.Ordering => near[a].centre.cmp(near[b].centre) }
+        let even = std.num.min(come.len(), leave.len())
+        come.truncate(even)
+        leave.truncate(even)
+    } else {
+        for i in 0..n { start.push(i) }
+        let mixed = start.clone()
+        for i in 0..pool { let j = i + rng.below(n - i); mixed.swap(i, j); leave.push(mixed[i]); come.push(n + i) }
+    }
+    create(mut l, shelf, x, start)?
+    let live: Vec<bool> = Vec.filled(all, false)
+    for i in start { live[i] = true }
+    let some: [u64; 5] = [0, 1, 3, 5, 7]
+    {
+        let t = Truth { rows, width: w, live }
+        let cases = all_cases(t, queries)
+        report(l, t, x, q, tune, nq, 1, "before", some, cases, queries)?
+    }
+    let t0 = std.perf.now_ns()
+    let total = Totals { jobs: 0, moved: 0 }
+    let step = come.len() / 100
+    for s in 0u64..100 {
+        let old = leave.view_of()[s * step..(s + 1) * step]
+        let recs = [norma.core.RecNo.of(i) for i in old]
+        l.remove(shelf, recs)
+        for i in old { live[i] = false }
+        let new = come.view_of()[s * step..(s + 1) * step]
+        add(mut l, shelf, x, new, step, true, mut total)?
+        for i in new { live[i] = true }
+        // The worker merges small parts all the time. Here it happens every 20 steps.
+        if s % 20 == 19 { for kind in [norma.core.PartKind.VectorCodes, .VectorMiddle, .VectorExact] { l.merge(shelf, kind)? } }
+    }
+    say("replaced ${step * 100} rows, jobs=${total.jobs} clusters=${l.view.clusters.len()} seconds=${(std.perf.now_ns() - t0) / 1000000000}")
+    let t = Truth { rows, width: w, live }
+    let cases = all_cases(t, queries)
+    report(l, t, x, q, tune, nq, 1, "after", some, cases, queries)?
+    let fresh = norma.vector.lab.Lab.new(l.view.settings)
+    fresh.next_object = 1000000000
+    let left: Vec<u64> = []
+    for i in 0..all { if live[i] { left.push(i) } }
+    create(mut fresh, shelf, x, left)?
+    report(fresh, t, x, q, tune, nq, 1, "rebuilt", some, cases, queries)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Live } {
+        let a = std.os.args()
+        if a.len() < 7 || (a[0] == "churn" && a.len() < 8) { say("usage: gate tune|test|churn X.f32 DIMS ROWS Q.f32 TUNE TEST [random|drift]"); return 2 }
+        try { gate(a)?; 0 } catch {
+            norma.core.IndexError.Damaged(d) => { say("damaged: ${d.what}"); 1 }
+            norma.core.BuildError.Damaged(d) => { say("damaged: ${d.what}"); 1 }
+            _ => { say("failed"); 1 }
+        }
+    }
+}
