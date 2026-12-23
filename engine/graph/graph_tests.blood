@@ -23,3 +23,19 @@ test "every planted leak is caught" {
     }
     verify.assert_all_break(checks)
 }
+
+test "a first hop that uses the budget up exactly leaves an incomplete answer" {
+    // 0 leads to 1, and 1 leads to 2.
+    let rels: Vec<Rel> = [Rel { from: 0, to: 1, kind: 0, score: 4, tie: 0, id: 1000, open: true }, Rel { from: 1, to: 2, kind: 0, score: 4, tie: 1, id: 1001, open: true }]
+    let w = World { nodes: [true, true, true], rels }
+    let bug: Bug = .None
+    provide { Shards.Brute(w, 2, bug) } {
+        for budget in 1u64..4 {
+            let steps: Vec<Weighted> = [Weighted { step: step_of(0, false), weight: 1.0 }]
+            let x = expand(Expand { seeds: [Seed { node: node_of(0), mass: 1.0 }], steps, hops: .Two, budget: Budget(budget) })?
+            assert x.incomplete == (budget == 1) && x.reached.len() == std.num.min(budget, 2) && x.read == std.num.min(budget, 2)
+            let p = page_rank(PageRank { seeds: [Seed { node: node_of(0), mass: 1.0 }], steps, budget: Budget(budget) })?
+            assert p.incomplete == (budget == 1) && p.read == std.num.min(budget, 2)
+        }
+    }
+}
