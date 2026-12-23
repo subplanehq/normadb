@@ -1,0 +1,281 @@
+/// Merges between a branch and its parent (architecture, section 8).
+///
+/// Records are matched by public ID, because both sides may have created the same one under two
+/// numbers. Only what the source changed since the last merge is looked at.
+///
+/// **Why that is enough:** a side can differ from the merge base only in records that it changed since
+/// its own mark. A merge upwards makes the child's snapshot the new base and moves only `merged_up`:
+/// the child equals the base then, and wherever the parent still differs, it had changed the record
+/// after `merged_down`. A merge downwards is the mirror image. `merge_tests.blood` compares this with
+/// a merge of everything, over random histories.
+namespace norma.lifecycle
+
+/// More changed records than this don't fit in one merge.
+pub const MERGE_MAX: u64 = 100_000
+/// Records looked up at once.
+priv const CHUNK: u64 = 1_000
+
+/// One branch or snapshot, ready for lookups.
+pub struct Side { manifest: norma.core.Manifest, views: Vec<norma.core.ShardView>, tail: Vec<norma.core.Row> }
+
+priv fn side_of(ns: str, r: norma.core.Root, at: Option<norma.core.ObjectRef>, branch: Option<norma.core.BranchNo>) -> Side
+    needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged }
+{
+    let m = match at { .Some(x) => read_manifest(ns, x)?, .None => norma.core.Manifest.empty(r.settings) }
+    // The newest row of each record in the tail.
+    let all: Vec<norma.core.Row> = []
+    for t in r.tail { if branch == .Some(t.branch) { all.append_move(tail_rows(ns, t)?) } }
+    let last: Map<norma.core.RecNo, u64> = Map.new()
+    for i in 0..all.len() { last.insert(all[i].rec, i) }
+    let tail = [all[i].clone() for i in 0..all.len() if last.get_cloned(all[i].rec) == .Some(i)]
+    let parts = m.parts.rows(ns)?
+    let places = m.blocks.rows(ns)?
+    let count = norma.core.shard_count(places)
+    let home: Map<u32, norma.core.ShardNo> = Map.new()
+    for p in places { home.insert(p.block, p.shard) }
+    for x in tail {
+        let b = x.rec.block()
+        if !home.contains(b) { home.insert(b, norma.core.new_block_shard(count, b)) }
+    }
+    let views: Vec<norma.core.ShardView> = []
+    for s in 0u16..count {
+        let shard = norma.core.ShardNo { n: s }
+        views.push(norma.core.ShardView {
+            namespace_name: ns.clone(), shard, seq: m.seq, settings: r.settings.clone(), parts: [p.clone() for p in parts if p.shard == shard], clusters: [],
+            tail: [x.clone() for x in tail if home.get_cloned(x.rec.block()) == .Some(shard)],
+            blocks: [b for b in home.keys() if home.get_cloned(b) == .Some(shard)], tail_acls: norma.core.TailAcls.new(),
+        })
+    }
+    Side { manifest: m, views, tail }
+}
+
+/// The records with these public IDs, in the order asked.
+pub fn Side.find(s: Side, ids: [norma.core.PublicId]) -> Vec<Option<norma.core.Record>> needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
+    let out: Vec<Option<norma.core.Record>> = [.None for _ in 0..ids.len()]
+    for v in s.views {
+        let found = norma.core.RecordIndex.numbers(v, ids)?
+        let at: Vec<u64> = []
+        let recs: Vec<norma.core.RecNo> = []
+        for i in 0..std.num.min(found.len(), ids.len()) { if found[i] is .Some(rec) { at.push(i); recs.push(rec) } }
+        if recs.len() == 0 { continue }
+        let rows = norma.core.RecordIndex.records(v, recs, true)?
+        for i in 0..std.num.min(rows.len(), at.len()) { if rows[i] is .Some(x) { out[at[i]] = .Some(x.clone()) } }
+    }
+    out
+}
+
+/// The public IDs that this side put or deleted after commit `mark`, sorted.
+pub fn Side.changed_since(s: Side, ns: str, mark: norma.core.Seq) -> Vec<norma.core.PublicId>
+    needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
+{
+    let ids: Set<norma.core.PublicId> = Set.new()
+    for x in s.tail { let _ = ids.insert(x.id.clone()) }
+    let recs: Set<norma.core.RecNo> = Set.new()
+    let lists = s.manifest.changes.rows(ns)?
+    for l in lists {
+        if l.seq.n <= mark.n { continue }
+        for x in l.changed { let _ = recs.insert(x) }
+        for id in l.deleted { let _ = ids.insert(id.clone()) }
+    }
+    for v in s.views {
+        let here: Set<u32> = Set.new()
+        for b in v.blocks { let _ = here.insert(b) }
+        let mine = [x for x in recs.items_view() if here.contains(x.block())]
+        let from: u64 = 0
+        while from < mine.len() {
+            let some = [mine[i] for i in from..std.num.min(from + CHUNK, mine.len())]
+            // A record that isn't there any more was deleted later, and that list names its ID.
+            let rows = norma.core.RecordIndex.records(v, some, false)?
+            for x in rows { if x is .Some(record) { let _ = ids.insert(record.id.clone()) } }
+            from += CHUNK
+        }
+    }
+    let out = ids.items_view().to_vec()
+    out.sort()
+    out
+}
+
+/// What a merge does, before the rules are checked.
+priv struct Outcome {
+    changes: Vec<norma.core.RecordChange>
+    puts: Vec<norma.core.Record>
+    deletes: Vec<norma.core.PublicId>
+    /// The schema file that the target gets, if it changes.
+    schema: Option<str>
+    schema_conflicts: Vec<str>
+    /// Decisions about something that isn't in conflict.
+    unused: Vec<norma.core.PublicId>
+}
+
+priv fn fields_of(r: Option<norma.core.Record>) -> Option<Fields> { match r { .Some(x) => .Some(Fields.of(x)), .None => .None } }
+
+priv fn same_schema(a: Option<norma.core.ObjectRef>, b: Option<norma.core.ObjectRef>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x.digest == y.digest, .None => false },
+        .None => b is .None,
+    }
+}
+
+/// The schema file that a side uses. Empty before the first one.
+priv fn schema_text(ns: str, s: Side) -> str needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    let .Some(r) = s.manifest.ontology else { return "" }
+    let bytes = norma.core.read_object(ns, r)?
+    let o = norma.ontology.Ontology.decode(bytes)?
+    o.source.clone()
+}
+
+/// Merges the schema files, setting by setting.
+priv fn merge_schema(ns: str, base: Side, source: Side, target: Side, settled: [norma.core.Settled], mut o: Outcome) needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    let choices: Map<str, norma.ontology.Side> = Map.new()
+    for x in settled {
+        if !x.id.is_schema_choice() { continue }
+        match x.take {
+            .Source => choices.insert(x.id.key.clone(), .Source),
+            .Target => choices.insert(x.id.key.clone(), .Target),
+            // A setting's text can't be typed in here. Change it on the branch instead.
+            .Value(_) => o.unused.push(x.id.clone()),
+        }
+    }
+    let same = same_schema(source.manifest.ontology, base.manifest.ontology) || same_schema(source.manifest.ontology, target.manifest.ontology)
+    if same {
+        for path in choices.keys() { o.unused.push(norma.core.schema_choice(path)) }
+        return
+    }
+    let mine = schema_text(ns, target)?
+    let old = schema_text(ns, base)?
+    let new = schema_text(ns, source)?
+    let none: Map<str, norma.ontology.Side> = Map.new()
+    let all = norma.ontology.merge_schemas(old, new, mine, none) catch { norma.ontology.Invalid { .. } => fail norma.core.Damaged { what: "a stored schema doesn't compile" } }
+    for path in choices.keys() { if !(all.open.any { c => c.path == path }) { o.unused.push(norma.core.schema_choice(path)) } }
+    let m = norma.ontology.merge_schemas(old, new, mine, choices) catch { norma.ontology.Invalid { .. } => fail norma.core.Damaged { what: "a stored schema doesn't compile" } }
+    o.schema_conflicts = [c.path.clone() for c in m.open]
+    if m.text != mine { o.schema = .Some(m.text.clone()) }
+}
+
+priv fn work_out(ns: str, base: Side, source: Side, target: Side, mark: norma.core.Seq, settled: [norma.core.Settled]) -> Outcome
+    needs { norma.core.ObjectStore, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError, norma.core.Fault }
+{
+    let o = Outcome { changes: [], puts: [], deletes: [], schema: .None, schema_conflicts: [], unused: [] }
+    merge_schema(ns, base, source, target, settled, mut o)?
+    let decided: Map<norma.core.PublicId, Vec<Resolution>> = Map.new()
+    for x in settled {
+        if x.id.is_schema_choice() { continue }
+        let some = decided.get_cloned(x.id) ?? []
+        some.push(Resolution { field: if x.field.is_empty() { WHOLE.clone() } else { x.field.clone() }, take: x.take.clone() })
+        decided.insert(x.id.clone(), some)
+    }
+    let ids = source.changed_since(ns, mark)?
+    if ids.len() > MERGE_MAX { fail norma.core.Fault.of(.LimitExceeded, "too many changed records for one merge") }
+    let from: u64 = 0
+    while from < ids.len() {
+        let some = [ids[i].clone() for i in from..std.num.min(from + CHUNK, ids.len())]
+        let bases = base.find(some)?
+        let sources = source.find(some)?
+        let targets = target.find(some)?
+        for i in 0..some.len() {
+            let answers = decided.remove(some[i]) ?? []
+            let b = fields_of(bases[i])
+            let s = fields_of(sources[i])
+            let v = merge3(b, s, fields_of(targets[i]), answers)
+            if v.unused.len() > 0 { o.unused.push(some[i].clone()) }
+            if v.merged == .Keep && v.conflicts.len() == 0 && answers.len() == 0 { continue }
+            o.changes.push(norma.core.RecordChange {
+                id: some[i].clone(), change: if s is .None { .Deleted } else if b is .None { .Created } else { .Changed },
+                base: bases[i].clone(), source: sources[i].clone(), target: targets[i].clone(),
+                fields: changed_fields(b, s), conflicts: v.conflicts.clone(),
+            })
+            if v.conflicts.len() > 0 { continue }
+            match v.merged {
+                .Keep => {},
+                .Delete => o.deletes.push(some[i].clone()),
+                .Put(f) => {
+                    let like = if sources[i] is .Some(x) { x.clone() } else if targets[i] is .Some(x) { x.clone() } else { continue }
+                    o.puts.push(f.record(like))
+                },
+            }
+        }
+        from += CHUNK
+    }
+    for id in decided.keys() { o.unused.push(id.clone()) }
+    o
+}
+
+/// The two rows of a merge, and what each side is.
+priv struct Pair { child: norma.core.Branch, source: norma.core.Branch, target: norma.core.Branch, mark: norma.core.Seq }
+
+priv fn pair_of(r: norma.core.Root, branch: str, to_parent: bool) -> Pair fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    let .Some(child) = r.branch_named(branch) else { fail no_such_branch() }
+    let up: Option<norma.core.Branch> = match child.parent { .Some(no) => r.branch(no), .None => .None }
+    let .Some(parent) = up else { fail norma.core.Fault.of(.BadRequest, "this branch has no parent to merge with") }
+    if to_parent { Pair { source: child.clone(), target: parent, mark: child.merged_up, child } } else { Pair { source: parent, target: child.clone(), mark: child.merged_down, child } }
+}
+
+priv fn outcome_of(ns: str, r: norma.core.Root, p: Pair, settled: [norma.core.Settled]) -> Outcome
+    needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.Fault }
+{
+    try {
+        let base = side_of(ns, r, p.child.merge_base, .None)?
+        let source = side_of(ns, r, p.source.manifest, .Some(p.source.no))?
+        let target = side_of(ns, r, p.target.manifest, .Some(p.target.no))?
+        work_out(ns, base, source, target, p.mark, settled)?
+    } catch {
+        norma.core.Fault { code, message, field, violations } => fail norma.core.Fault { code, message: message.clone(), field: field.clone(), violations: violations.clone() },
+        norma.core.Damaged { .. } => fail damaged(),
+        norma.core.StoreError.Missing => fail damaged(),
+        norma.core.IndexError.Store(e) => fail norma.core.IndexError.Store(e.clone()).fault(),
+        norma.core.IndexError.Damaged(_) => fail damaged(),
+        norma.core.IndexError.TooLate => fail norma.core.Fault.of(.DeadlineExceeded, "the deadline passed"),
+        _ => fail norma.core.Fault.of(.StorageUnavailable, "the storage can't be reached"),
+    }
+}
+
+/// Merges a branch into its parent, or the parent into the branch.
+///
+/// The two versions are the approval: a person reviewed exactly those contents. Folding and other
+/// background work don't change them, and any write or purge does.
+pub fn plan_merge(ns: str, r: norma.core.Root, branch: str, to_parent: bool, source_version: norma.core.ContentVersion, target_version: norma.core.ContentVersion, settled: [norma.core.Settled]) -> norma.core.Plan
+    needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    let p = pair_of(r, branch, to_parent)?
+    if p.source.content != source_version || p.target.content != target_version {
+        fail norma.core.Fault.of(.VersionChanged, "the versions are now ${p.source.content.n} and ${p.target.content.n}")
+    }
+    // The source's snapshot becomes the merge base, and that must be a finished object.
+    if !is_folded(r, p.source.no) { return .FoldFirst(p.source.no) }
+    let o = outcome_of(ns, r, p, settled)?
+    if o.unused.len() > 0 { fail norma.core.Fault.of(.BadRequest, "a resolution names something that isn't in conflict") }
+    if o.schema_conflicts.len() > 0 { fail norma.core.Fault.of(.MergeConflict, "both sides changed ${o.schema_conflicts[0]} of the schema") }
+    let open: u64 = 0
+    for c in o.changes { if c.conflicts.len() > 0 { open += 1 } }
+    if open > 0 { fail norma.core.Fault.of(.MergeConflict, "$open records have changes that conflict") }
+    let up = if to_parent { p.source.head } else { p.child.merged_up }
+    let down = if to_parent { p.child.merged_down } else { p.source.head }
+    let change = norma.core.Change { edits: [.MarkMerge { branch: p.child.no, base: p.source.manifest, up, down }], uploads: [] }
+    // A merge that brings nothing keeps the target's version, and so every approval of it.
+    if o.puts.len() == 0 && o.deletes.len() == 0 && o.schema is .None { return .Ready(change) }
+    .Rows { rows: norma.core.Rewrite { branch: p.target.no, was: p.target.content, schema: o.schema.clone(), puts: o.puts, deletes: o.deletes }, change }
+}
+
+/// Merge previews, for `diff` and `merge/check`.
+pub layer Previews: norma.core.Reviews needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.RowRules } {
+    fn review(ns: str, root: norma.core.Root, branch: str, to_parent: bool, settled: [norma.core.Settled]) -> norma.core.Review fails { norma.core.Fault } {
+        if !root.is_loaded() { fail norma.core.Fault.of(.Internal, "the root's rows aren't in place") }
+        let p = pair_of(root, branch, to_parent)?
+        let o = outcome_of(ns, root, p, settled)?
+        if o.unused.len() > 0 { fail norma.core.Fault.of(.BadRequest, "a resolution names something that isn't in conflict") }
+        let violations: Vec<norma.core.Violation> = []
+        if o.puts.len() + o.deletes.len() > 0 || o.schema is .Some(_) {
+            violations = norma.core.RowRules.violations(ns, root, norma.core.Rewrite {
+                branch: p.target.no, was: p.target.content, schema: o.schema.clone(), puts: o.puts.clone(), deletes: o.deletes.clone(),
+            })?
+        }
+        norma.core.Review {
+            source_version: p.source.content, target_version: p.target.content, changes: o.changes.clone(),
+            schema_conflicts: o.schema_conflicts.clone(), violations,
+        }
+    }
+}

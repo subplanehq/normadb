@@ -4,6 +4,9 @@ Package {
     name: "norma.lifecycle"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../core" } }
+        Dep { name: "norma.ontology", source: .Path { path: "../ontology" } }
+    ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
