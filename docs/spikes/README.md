@@ -209,7 +209,7 @@ Decided on 2026-12-23. Published results guide these decisions for now, but don'
 | 3 | 1M vectors, then the winner at 10M | Cluster and code sizes, memory per million, latency target |
 | 4 | Expansion over a real network, and conflicts resolved by people or agents | Shard placement, diff format |
 | 5 | Reads from disk, concurrent queries, timing probes, real permission data | Access list limit, whether timing leaks matter |
-| 7 | A real bucket: latency, rapid overwrites of one object, lost replies, TLS proxy | Default write mode, commit protocol |
+| 7 | Real storage, first RustFS and SeaweedFS on bare metal: latency, rapid overwrites of one object, lost replies, TLS proxy | Default write mode, commit protocol |
 
 Add tests here when later spikes defer them.
 
@@ -239,5 +239,5 @@ Each spike adds `docs/spikes/NN-name.md`, one page long:
 - [x] Replicated log: out, unless a real bucket misses 500 ms
 - [x] Default write mode chosen: `durable`
 - [ ] Record ID scheme and manifest fixed (scheme decided, format waits for the gates)
-- [x] Namespace sizes: about 10M records per shard, at most 16 shards
+- [ ] Namespace sizes: about 10M records per shard, at most 16 shards (proposed)
 - [x] The vision matches the decisions

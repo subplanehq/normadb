@@ -54,6 +54,7 @@ The root is what S7 calls the *head*.
 
 | Area | We go with | Instead of |
 |---|---|---|
+| Storage | S3-compatible object storage that the customer runs on their own servers | Local disks only, replication built into NormaDB |
 | Commits | One root per namespace, replaced by a conditional write | A numbered log, a coordinator, a replicated log |
 | Writes | One writer per namespace, `durable` by default | Several writers |
 | IDs | Permanent record numbers from one counter | Row positions |
@@ -61,6 +62,7 @@ The root is what S7 calls the *head*.
 | Vectors | Clusters, 1-bit codes, two rescoring steps, and an exact scan for 10,000 permitted records or fewer | HNSW |
 | Text and sparse | One block layout for postings, with bounds that hold for any BM25 statistics | Scores fixed when indexing |
 | MaxSim | Reranking only | A multi-vector index |
+| Ontology | Type hierarchies, inverse relations, and chains followed while a query runs | Storing every implied fact |
 | Graph | Typed expansion when the query asks. Each relation is stored with the node it leads to | Always-on expansion |
 | Permissions | Access lists, checked before scoring, with `strict` BM25 by default | A bitmap per group, labels on each record |
 | Scaling | More namespaces, then up to 16 shards in one zone | Shards across zones |
@@ -145,6 +147,8 @@ sequenceDiagram
 1. **Accept.** Refuse the request if its `base` is older than `floor`, or if it touches a record that was purged after its `base`. If its ID is committed, return the old answer. **If its ID is in a batch that is still uploading, join that batch.** Tested (S8): checking only committed IDs applied a retry twice.
 2. **Validate** against the newest root the writer has sent, then group.
 3. **Commit** every 100 ms or so. Up to 32 KiB travels inside the root and costs one request. More is uploaded first and costs two. Estimated p99 is 284 ms and 447 ms (S7, from published S3 latency). **Not measured.**
+   - **Storage check:** some S3-compatible systems accept a conditional write and ignore the condition, which would let a replaced writer overwrite newer data. So a namespace opens only after a startup check: a stale `If-Match`, a correct one, `If-None-Match` on an existing object, and 20 writers competing for one name. If any result is wrong, NormaDB refuses the storage. In [tests by another project](https://github.com/wisecom-oy/atlas/issues/915), RustFS 1.0.6 and SeaweedFS 4.55 behaved correctly, and Garage 2.1.0 and Ceph RGW 18.2.4 didn't. Untested by us.
+   - **Durability:** `durable` is only as safe as the storage below it. On bare metal, that depends on how the storage copies data and syncs its disks, so gate C includes a power cut.
    - **Provider limits:** [Google Cloud Storage](https://docs.cloud.google.com/storage/quotas) and [Cloudflare R2](https://developers.cloudflare.com/r2/platform/limits/) allow one write per second to one object. There the interval is at least 1 s, and `durable` misses the 500 ms target. AWS documents [no such limit](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) on its conditional writes page, but we haven't tested it.
 4. **Fold** in the background: turn the tail into parts and assign vectors to clusters. Until then, tail vectors are searched exactly.
 
@@ -279,10 +283,12 @@ One request runs against one snapshot.
 | Intermediates | 100 by default, at most 1,000 | Tested: 30 to 1,000 gave the same recall (S1) |
 | Relations per node and type | The best *L* that the caller may see | Tested (S4) |
 | Relations read per query | 100,000 visible ones by default, then the answer is marked incomplete | Untested |
+| `follow_chains` | Off by default. Follows a relation that the ontology marks as a chain, 5 steps by default and 10 at most | Untested |
 | Deadline | 30 s at most, so it always ends within a lease | Untested |
 
 - **Hidden relations never count towards a limit.** Counting them would change results and reveal them. They cost only time, which the deadline bounds.
 - **Degree:** expansion divides by the square root of a node's relation count per type. S5 allows only visible relations in that count, and the relations are spread over shards. So each shard returns its visible count with its best *L*, and the coordinator adds them up. This needs no extra round trip, but each shard must walk a hub's whole list. Untested.
+- **Chains** let a search on a division find the teams in its departments. They are worked out while the query runs and never stored, so writes and merges don't change. Every step checks permissions, and a step the caller may not see ends that path. Each entity is visited once, so a loop in the data can't run forever. The result shows the whole path, because the implied link has no source of its own. On shards, each step costs one round trip, so chains longer than two steps are **outside the 25 ms target**.
 - **PageRank** first collects a bounded neighbourhood, then iterates on one node. This avoids a round trip per iteration. Untested.
 
 ### Latency budget
@@ -320,7 +326,7 @@ From S5, unless marked. Leak tests found no difference in 6 million answers from
 - The coordinator sends the snapshot name to every shard, and each shard answers from exactly that one.
 - Each hop asks all shards once and returns the same results as one shard. Tested (S4). Worst p99 for 16 shards in one zone was 11.7 ms, simulated.
 - **Resharding** is a job. It writes new parts, and commits them with the new block table. Old snapshots keep their own table. Untested.
-- All shards of a namespace stay in one zone. Across zones, 16 shards took 15.03 ms at p99 against a budget of 15 (S4, simulated).
+- All shards of a namespace stay in one zone, which on bare metal means one data center. Across zones, 16 shards took 15.03 ms at p99 against a budget of 15 (S4, simulated).
 - A shard holds about 10M records, and a namespace at most 16 shards. S4 tested no more than 16, so larger data needs several namespaces.
 
 ## 12. Processes in Blood
@@ -430,7 +436,7 @@ All results are from a cold build: store and binary deleted, `BLOOD_QUERY_V2_COL
 | # | Decision | Why | Reopen if |
 |---|---|---|---|
 | 1 | One commit stream per namespace is enough | Batching hides the commit rate, and folding is the likelier limit (section 13) | One namespace must take more writes than folding can handle |
-| 2 | AWS S3 is the storage we support at full speed. Google Cloud Storage and R2 work with commits of 1 s or more | Both allow one write per second to one object | Fast commits there become a requirement. A numbered log avoids that limit |
+| 2 | S3-compatible storage only. Bare metal comes first, with RustFS and SeaweedFS as the systems we test. AWS S3 follows. Google Cloud Storage and R2 work with commits of 1 s or more | Product choice: bare metal first, and object storage over local disks or built-in replication. One storage design to build and test. The cost: even one server needs a second system | Customers refuse to run object storage. Storage access is behind one interface, so a local-disk version could be added |
 | 3 | No replicated log | Not needed for a 500 ms target | Gate C misses, or confirmed writes must return in a few ms and survive a lost node |
 | 4 | `strict` BM25 by default with ACLs | The default leaks how common a word is in hidden text | Gate B shows that it breaks the text budget |
 | 5 | No multi-vector index. MaxSim reranks 50 to 200 candidates | The spike plan allows an index only with proof of 2 points of nDCG@10, and there is none. Published results are mixed: [one study](https://arxiv.org/abs/2601.05200) reports comparable or better quality at over 24× the speed when a learned sparse search feeds the reranking. [Another](https://arxiv.org/html/2404.14989v1) finds that reranking BM25 results alone falls short of the best quality | Spike 6 measures a gain of 2 points. An index would be a new kind of part |
@@ -440,9 +446,11 @@ All results are from a cold build: store and binary deleted, `BLOOD_QUERY_V2_COL
 | 9 | All shards in one zone, at most 16 | Section 11 | A namespace needs over 160M records, or must survive the loss of a zone without a pause |
 | 10 | A purge may leave a record without a required link, flagged | A data rule can't block a legal deletion | |
 | 11 | A merge needs new approval if its target's content changed | Reviewers approve a result, not only a change | Busy branches can't get merges through |
-| 12 | Deleted records stay readable in old snapshots | Otherwise history is incomplete (section 10) | The leak test finds a way around it |
+| 12 | Deleted records stay readable in old snapshots | Otherwise history is incomplete (section 10). Product choice | The leak test finds a way around it |
 | 13 | Accept spike 5's two missed speed marks | Checks add at most 0.02 ms per query. The permitted set stays under 2 ms up to 750,000 ACLs per shard, which is now a limit (section 13). The pass marks themselves don't change | Real data has more ACLs per shard |
 | 14 | Retest spike 3's missed update mark in gate A, with more queries | It missed by 0.2 points on 200 queries, too few to tell | |
+| 15 | Chains are followed at query time. **Proposed, not yet confirmed** | [Stardog](https://docs.stardog.com/inference-engine/) and [Neo4j's add-on](https://neo4j.com/labs/neosemantics/5.14/inference/) also reason at query time. [GraphDB](https://graphdb.ontotext.com/documentation/11.5/reasoning.html) stores implied facts and warns of slower loading | Common chains are too slow. Then precompute them per snapshot |
+| 16 | A namespace holds up to about 160M records. **Proposed, not yet confirmed** | [Onyx](https://docs.onyx.app/deployment/getting_started/resourcing) plans for 200 to 1,500 passages per employee per year. At about 5 relations per passage, 160M records hold some 20 to 25M passages (our estimate) | Customers extract far more relations per passage |
 
 Settled earlier: `durable` is the default, and learned fusion weights are an optional client input.
 
@@ -453,14 +461,14 @@ The decisions above rest on small tests, simulations and published results. Each
 | Gate | Test and pass mark | Blocks | If it fails |
 |---|---|---|---|
 | **A. Vectors** | Spike 3's pass marks at 1M, then the winner at 10M | Vector part format | Change the stored settings first. If clusters themselves fail, redesign section 9 |
-| **B. Text and sparse** | Block skipping with `strict`, at 1M passages, within 5 ms p99. Then the rest of spike 6 | Posting and token formats | Run terms on several cores, then reconsider `strict` as the default |
-| **C. Real bucket** | Spike 7's pass marks, with rapid overwrites of one object and lost replies | Commit protocol | Numbered slots listed in the root (S7, alternative B) |
+| **B. Text and sparse** | Block skipping with `strict`, at 1M passages, within 5 ms p99, then at 3M. Then the rest of spike 6 | Posting and token formats | Run terms on several cores, then reconsider `strict` as the default |
+| **C. Real storage** | Spike 7's pass marks on RustFS and SeaweedFS on bare metal, with rapid overwrites of one object, lost replies, a storage server that stops, and a power cut. AWS S3 afterwards | Commit protocol | Numbered slots listed in the root (S7, alternative B) |
 | **D. Blood** | Spike 2's 8-hour run, and data larger than memory | Building the full engine | Narrow the design or wait for fixes, as spike 2 says. The file format doesn't depend on Blood |
 | **E. Folding** | A prototype that shows the real rate | The limits in section 13 | Lower the limits, or fold on several workers |
-| **F. Ontology** | At least 500 human questions, and single-hop questions with vectors | Any claim about ontology-aware ranking. **It doesn't block the engine**, because expansion is optional | The ontology keeps filters, answer types and data quality, and the vision's position changes |
-| **G. New rules** | The leak test and models, extended to every rule marked *untested* in sections 7, 8 and 10 | Release | Return to S5's stricter rule for deleted records |
+| **F. Ontology** | At least 500 human questions, single-hop questions with vectors, and a graph **extracted from text**. Spike 1 used a curated graph only, but company documents won't come with one | Any claim about ontology-aware ranking. **It doesn't block the engine**, because expansion is optional | The ontology keeps filters, answer types and data quality, and the vision's position changes |
+| **G. New rules** | The leak test and models, extended to every rule marked *untested* in sections 7, 8, 10 and 19 | Release | Return to S5's stricter rule for deleted records |
 
-**Order:** D and A first, because they can change the most and need no outside account. Then C, which needs a bucket, a machine in its region and a spending limit. Then B and E. F can run beside any of them.
+**Order:** B, D and A first. Text search matters most to company search and has the largest gap, and D and A can change the most. Then C, which now needs servers but no cloud account, and E. F can run beside any of them, and should finish before we claim that the graph helps company search.
 
 **Safe to start now,** because no gate changes it: the benchmark suite, the ontology compiler, the simulated object store, the S3 client and the query API.
 
@@ -543,3 +551,34 @@ The decisions above rest on small tests, simulations and published results. Each
 | S5 hides deleted records in old snapshots, but the vision promises "what did the database say then?" | They stay visible under their last ACL (section 10) |
 | S5's `strict` changes statistics per caller, but fast text search relies on precomputed bounds | Bounds from (frequency, length) pairs (section 3) |
 | Queries could go on from cache for a full lease, but a revocation must arrive within 5 s | Only namespaces without ACLs go on (section 10) |
+
+## 19. Around the engine
+
+First users are **company search and Q&A teams** that run NormaDB on their own servers. Everything here is part of the single release, and all of it is untested.
+
+```mermaid
+flowchart LR
+  F[JSON Lines, CSV, Parquet] --> T[SDK and helpers]
+  O[OWL, RDF] --> T
+  M[Customer's AI model] <--> T
+  T --> P[Proxy: TLS and sign-in]
+  U[Web interface] --> P
+  P --> E[NormaDB nodes] --> S[(S3-compatible storage)]
+```
+
+| Part | What it does | What it doesn't do |
+|---|---|---|
+| **Search API** | JSON over HTTP. One request combines text, vectors, filters, expansion and chains | No graph query language |
+| **SDKs** | Python and TypeScript, thin layers over the API | No logic that the API lacks |
+| **Import and export** | JSON Lines, CSV and Parquet. The engine reads JSON Lines, and the Python SDK converts the other two, so the engine needs no Parquet reader | No PDF or Word files, and no connectors. Customers extract the text |
+| **Ontology import** | Converts OWL and RDF to our schema file: classes, subclasses, properties, inverses and chains. **It lists every rule it can't convert** | No changes to a live ontology without review |
+| **Embedding helper** | In the SDK. Calls the model the customer chose, for writes and queries, and records its name and version | The engine never calls a model |
+| **Extraction helper** (proposed) | In the Python SDK. Uses the customer's model to find entities and relations in text | It never writes to `main` |
+| **Web interface** | Explore the graph, see why a result was found, review and merge branches | No editing of facts or of the ontology |
+
+- **OWL means something else by domain and range.** There, they let a reasoner conclude a type. Here, they reject a wrong write. The importer reports each one, so that nobody is surprised by refused data.
+- **Extraction** finds only the types and relations in the ontology. Open-ended extraction can make [2,300 to 4,000 links per 10,000 tokens](https://arxiv.org/pdf/2506.05690), which would pass the size limit long before the text does. Each fact links to its passage and carries a confidence.
+- **Reviewing a first import:** nobody can check millions of facts one by one. The helper sorts them by type and confidence, the reviewer checks a sample of each group, and accepts or rejects the group. How well this works must be measured.
+- **Sign-in:** the engine doesn't store users. The proxy signs people in with the company's own identity provider, and passes the user and their groups to NormaDB. The engine accepts these only from the proxy. Applications that call the API directly send the group list themselves (section 10). A missing or shortened group list is refused where it can be detected.
+- **The web interface** uses the public API with the user's own permissions, and has no other access. It ships inside the binary as static files. Merging needs the right to see every changed record.
+- **Hosted service, later:** nothing is built for it now. Three things keep the way open: customers never share a namespace, usage is counted per namespace, and nodes keep no state that can't be rebuilt from storage, except the `fast` log.

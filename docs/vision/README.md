@@ -6,13 +6,15 @@ NormaDB is an Apache-2.0, single-binary database that stores typed knowledge gra
 
 > **Status:** design only. Nothing here is built yet. Numbers marked *target* are goals, not measurements.
 
+**Who it is for first:** teams that build search and question answering over their company's own data, and run it on their own servers. A hosted service may follow.
+
 ## 1. Principles
 
 1. **Retrieval quality comes first.** Every retrieval feature must improve a published benchmark, or it doesn't ship.
 2. **The ontology works at query time.** Types, relations and aliases shape the search. They do more than validate writes.
 3. **Permissions apply before ranking**, at every stage and every graph hop.
 4. **Results are explainable.** Each one says which searches found it, which path led to it and which source supports it.
-5. **Object storage is the long-term store.** Local disks and memory are caches, apart from the log in `fast` write mode.
+5. **Object storage is the long-term store.** On bare metal, customers run an S3-compatible system next to NormaDB. Local disks and memory are caches, apart from the log in `fast` write mode.
 6. **Queries make no outside calls.** Clients supply embeddings. The same snapshot, query, settings and permissions return the same results.
 
 ## 2. Data model
@@ -33,7 +35,10 @@ The schema is a file kept in Git. It declares:
 - required properties, required links, uniqueness and cardinality
 - **type hierarchies**, so a search for `Organization` also finds `Company`
 - **inverse relations**, so `employs` and `works_at` are one stored edge
+- **chains**, so that a team in a department also counts as part of its division, if a query asks for it
 - **relation weights**, which guide graph expansion
+
+Teams can import an existing ontology from OWL or RDF. The importer lists every rule it can't convert.
 
 Hierarchies compile to compact ID sets when the schema is deployed, so they cost little at query time. There is no general reasoner. Rules look at a record and its direct relations, so a rule that must search the graph, such as "no cycles", isn't supported.
 
@@ -89,6 +94,13 @@ The first release includes every retrieval feature in this document: dense vecto
 
 Learned fusion weights are supported as optional input. Clients train them outside NormaDB. A dedicated multi-vector index is out, unless spike 6 shows that it adds at least 2 points of nDCG@10 over MaxSim reranking.
 
+### How people use it
+
+- **Search API and SDKs:** JSON over HTTP, with Python and TypeScript SDKs.
+- **Files:** import and export of JSON Lines, CSV and Parquet.
+- **Helpers in the SDK:** one creates embeddings, and one extracts a graph from text. Both use the customer's own AI model. Extracted facts go to a branch for review.
+- **Web interface:** explore the graph, see why a result was found, and review and merge branches.
+
 ## 4. Permissions
 
 - Tenants never share a namespace.
@@ -115,7 +127,7 @@ writes → log → in-memory index → immutable segments → object storage
 
 `fast` reports how far uploads are behind. Writes are grouped into shared commits in both modes. A replicated log would offer both speed and safety, but isn't in scope, because `durable` should meet its 500 ms target without one. A test on a real bucket must confirm that.
 
-AWS S3 is the storage we support at full speed. Google Cloud Storage and Cloudflare R2 limit how often one object can be written, so `durable` commits there take a second or more.
+Bare metal is the main deployment, so RustFS and SeaweedFS are the first storage systems we test, then AWS S3. NormaDB checks at startup that the storage handles conditional writes correctly, and refuses it if not. Google Cloud Storage and Cloudflare R2 limit how often one object can be written, so `durable` commits there take a second or more.
 
 ### Segments
 
@@ -154,7 +166,7 @@ A replacement writer starts from object storage. In `fast` mode, it never silent
 
 ## 7. Pure Blood
 
-The engine, storage format, S3 client, server and command-line tool are all written in Blood. NormaDB links no C, C++ or Rust libraries beyond what the Blood runtime itself needs.
+The engine, storage format, S3 client, server and command-line tool are all written in Blood. The SDKs, their helpers and the web interface use the languages of their users. NormaDB links no C, C++ or Rust libraries beyond what the Blood runtime itself needs.
 
 ### What Blood gives us
 
@@ -232,9 +244,12 @@ NormaDB is built and released as one complete system. There is no reduced first 
 
 ## 10. Not planned
 
-- **Embedding or language model calls inside the database.** Clients bring vectors and can rerank results themselves.
+- **Embedding or language model calls inside the database.** Clients bring vectors, with help from the SDK if they like, and can rerank results themselves.
 - **Semantic answer caching.** It is hard to keep correct when permissions and facts change.
-- **General OWL reasoning.** Type hierarchies and inverse relations cover the retrieval needs.
+- **General OWL reasoning.** Type hierarchies, inverse relations and chains cover the retrieval needs.
+- **A graph query language**, such as Cypher or SPARQL. The search API covers the retrieval needs.
+- **Reading PDF or Word files, and connectors** to tools such as SharePoint or Slack. Customers bring text.
+- **Storage on local disks only, or replication between NormaDB nodes.** Object storage does both jobs.
 - **A custom policy language.** Applications map their own rules to permission sets.
 - **Token counting.** Results include byte lengths, and tokenizers vary by model.
 - **Transactions across namespaces.**
