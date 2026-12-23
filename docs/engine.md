@@ -35,6 +35,7 @@ One package per area, in `engine/<area>`, with package name and namespace `norma
 | `engine/store` | S3 client, simulated bucket, block cache | Network, files |
 | `engine/writer` | Commits, failover, `fast` log, request IDs | Files |
 | `engine/lifecycle` | Clean-up, purge, branches, snapshots, merges | |
+| `engine/lifecycle-model` | Models of purge, clean-up, backups and approvals, with planted bugs | |
 | `engine/vector` | Clusters, codes, rescoring | |
 | `engine/text` | Words, sparse vectors, filters, MaxSim | |
 | `engine/graph` | Expansion, chains, PageRank | |
@@ -81,6 +82,7 @@ All in `engine/core`, namespace `norma.core`.
 | `area_api.blood` | What the areas offer each other |
 | `graph_api.blood` | One hop over relations, and the `GraphIndex` service |
 | `jobs_api.blood` | Background jobs, as the writer sees them |
+| `lifecycle_api.blood` | `PurgeSet`, and what clean-up, purges and merge reviews offer |
 
 `engine/core` belongs to everyone. Change it in a small pull request of its own, and merge that before the code that needs it.
 

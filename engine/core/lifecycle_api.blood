@@ -1,0 +1,92 @@
+/// What clean-up, purges and merge reviews offer the other areas, and what they need from the
+/// writer. `norma.lifecycle` implements the first two services.
+namespace norma.core
+
+/// The keyed hash of a public ID. A purge keeps these instead of the IDs.
+pub fn purged_id(key: Id128, id: PublicId) -> Digest {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64_le(key.hi)
+    b.push_u64_le(key.lo)
+    b.push_bytes(std.bytes.of_str(id.text()))
+    Digest.of(b.view_of())
+}
+
+/// The rows of one purge that is still in the root, ready for lookups.
+pub struct PurgeSet {
+    pub cut: u64
+    pub records: RecordSet
+    priv key: Id128
+    priv ids: Set<Digest>
+}
+
+pub fn Purge.load(p: Purge, ns: str) -> PurgeSet needs { ObjectStore } fails { StoreError, Damaged } {
+    let s = PurgeSet { cut: p.cut, records: RecordSet.of(p.records.rows(ns)?), key: p.key, ids: Set.new() }
+    let ids = p.ids.rows(ns)?
+    for d in ids { let _ = s.ids.insert(d) }
+    s
+}
+
+/// Whether the purge named this record, or a node that this relation starts or ends at.
+pub fn PurgeSet.names(s: PurgeSet, id: PublicId) -> bool {
+    if s.ids.contains(purged_id(s.key, id)) { return true }
+    let .Some(k) = RelationKey.of(id) else { return false }
+    s.ids.contains(purged_id(s.key, k.source)) || s.ids.contains(purged_id(s.key, k.destination))
+}
+
+/// Whether this record is purged. Folding and compaction drop its rows, and a write that names it
+/// makes a new record with a new number.
+pub fn PurgeSet.covers(s: PurgeSet, rec: RecNo, id: PublicId) -> bool { rec.n < s.cut && (s.records.contains(rec) || s.names(id)) }
+
+/// What a purge still waits for, as docs/api.md calls it.
+@derive(Copy, Eq, Show)
+pub enum WaitingFor { Rewrite, Listing, Credentials, Leases, LocalLog, OpenNodes, BucketVersioning }
+
+/// The background side of clean-up and purges on the writer's node.
+pub shareable service Caretaker {
+    /// Does one short piece of work: a page of a listing, some deletes, or one part to rewrite.
+    /// False if there is nothing to do for now. Call it in a loop from one task per namespace.
+    fn step(ns: str) -> bool;
+    /// Empty for a purge that is complete, or that this node doesn't know.
+    fn waiting_for(ns: str, purge: Id128) -> Vec<WaitingFor>;
+}
+
+/// The writer's `fast` log on this node.
+pub shareable service WriterLog {
+    /// Whether nothing written before this commit is left in the log, or in a file that the log used.
+    fn erased_before(ns: str, seq: Seq) -> bool;
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Created, Changed, Deleted }
+
+/// One record that a merge would change (docs/api.md, section 8).
+@derive(Eq, Show)
+pub struct RecordChange {
+    pub id: PublicId
+    pub change: ChangeKind
+    pub base: Option<Record>
+    pub source: Option<Record>
+    pub target: Option<Record>
+    /// What the source changed.
+    pub fields: Vec<str>
+    /// Fields that both sides changed differently and that nobody settled. `@record` is an edit
+    /// against a delete.
+    pub conflicts: Vec<str>
+}
+
+/// Everything that a merge would do, in order of public ID.
+@derive(Eq, Show)
+pub struct Review {
+    pub source_version: ContentVersion
+    pub target_version: ContentVersion
+    pub changes: Vec<RecordChange>
+    /// Both sides changed the ontology in ways that don't fit together.
+    pub ontology_conflicts: Vec<str>
+    pub violations: Vec<Violation>
+}
+
+/// Merge previews. The caller must check that the user may see every changed record, on each side,
+/// before it shows anything (`review_forbidden`).
+pub shareable service Reviews {
+    fn review(ns: str, root: Root, branch: str, to_parent: bool, settled: [Settled]) -> Review fails { Fault };
+}

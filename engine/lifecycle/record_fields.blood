@@ -1,0 +1,88 @@
+/// A record as the named fields that a merge compares, and back (docs/api.md, section 8).
+namespace norma.lifecycle
+
+/// The name of a field in diffs, conflicts and resolutions.
+pub fn field_name(f: norma.core.Field) -> str {
+    match f {
+        .Property(p) => "properties.${p.name}",
+        .Aliases(_) => "aliases",
+        .Text(_) => "text",
+        .Document(_) => "document",
+        .Position(_) => "position",
+        .Mentions(_) => "mentions",
+        .Source(_) => "source",
+        .Confidence(_) => "confidence",
+        .ValidFrom(_) => "valid_from",
+        .ValidTo(_) => "valid_to",
+        .Acl(_) => "acl",
+        .Vector(v) => "vectors.${v.space}",
+        .Sparse(v) => "sparse.${v.space}",
+        .Tokens(v) => "tokens.${v.space}",
+    }
+}
+
+priv fn Fields.add(mut f: Fields, move v: norma.core.Field) {
+    let name = field_name(v)
+    f.set(name, v)
+}
+
+/// Every field that is set. Empty lists count as not set, as they do for clients.
+pub fn Fields.of(r: norma.core.Record) -> Fields {
+    let f = Fields.new()
+    match r.body {
+        .Entity { aliases } => if aliases.len() > 0 { f.add(.Aliases(aliases.clone())) },
+        .Passage(p) => {
+            f.add(.Text(p.text.clone()))
+            if p.document is .Some(d) { f.add(.Document(d.clone())) }
+            if p.position is .Some(n) { f.add(.Position(n)) }
+            if p.mentions.len() > 0 { f.add(.Mentions(p.mentions.clone())) }
+        },
+        // The ends of a relation are its ID, so they never change.
+        .Relation(_) => {},
+    }
+    for p in r.properties { f.add(.Property(p.clone())) }
+    if r.meta.source is .Some(s) { f.add(.Source(s.clone())) }
+    if r.meta.confidence is .Some(c) { f.add(.Confidence(c)) }
+    if r.meta.valid_from is .Some(t) { f.add(.ValidFrom(t)) }
+    if r.meta.valid_to is .Some(t) { f.add(.ValidTo(t)) }
+    if r.acl is .Some(a) { f.add(.Acl(a.clone())) }
+    for v in r.vectors { f.add(.Vector(v.clone())) }
+    for v in r.sparse { f.add(.Sparse(v.clone())) }
+    for v in r.tokens { f.add(.Tokens(v.clone())) }
+    f
+}
+
+/// The record with exactly these fields. `like` gives its ID and what kind of record it is.
+pub fn Fields.record(f: Fields, like: norma.core.Record) -> norma.core.Record {
+    let aliases: Vec<str> = []
+    let passage = norma.core.Passage { text: "", mentions: [] }
+    let r = norma.core.Record {
+        id: like.id.clone(), body: like.body.clone(), properties: [], meta: norma.core.FactMeta {},
+        acl: .None, vectors: [], sparse: [], tokens: [],
+    }
+    for n in f.all {
+        match n.value {
+            .Property(p) => r.properties.push(p.clone()),
+            .Aliases(a) => aliases = a.clone(),
+            .Text(t) => passage.text = t.clone(),
+            .Document(d) => passage.document = .Some(d.clone()),
+            .Position(p) => passage.position = .Some(p),
+            .Mentions(m) => passage.mentions = m.clone(),
+            .Source(s) => r.meta.source = .Some(s.clone()),
+            .Confidence(c) => r.meta.confidence = .Some(c),
+            .ValidFrom(t) => r.meta.valid_from = .Some(t),
+            .ValidTo(t) => r.meta.valid_to = .Some(t),
+            .Acl(a) => r.acl = .Some(a.clone()),
+            .Vector(v) => r.vectors.push(v.clone()),
+            .Sparse(v) => r.sparse.push(v.clone()),
+            .Tokens(v) => r.tokens.push(v.clone()),
+        }
+    }
+    let kind = like.body.clone()
+    match kind {
+        .Entity { .. } => r.body = .Entity { aliases },
+        .Passage(_) => r.body = .Passage(passage),
+        .Relation(_) => {},
+    }
+    r
+}

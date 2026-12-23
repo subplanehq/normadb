@@ -90,6 +90,9 @@ pub enum PurgeStage { Started, Hidden, Rewriting, Waiting, Complete, Declared }
 pub struct Purge {
     pub no: Id128
     pub seq: Seq
+    /// `counters.next_record` when the purge began. A record made later isn't purged, even if it has
+    /// the public ID of one that was.
+    pub cut: u64
     pub stage: PurgeStage
     pub count: u64
     pub records: Paged<RecNo>
