@@ -12,9 +12,11 @@ Needs Linux x86-64 or arm64, or an Apple Silicon Mac, with Clang 16 or newer.
 tools/install-blood.sh                  # Blood 0.0.19, into ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch                         # once per clone, and after package.lock changes
-tools/check.sh                          # what CI runs: check, then every test
+tools/check.sh                          # check everything, then run every test
 tools/check.sh engine/core              # check everything, test one package
 ```
+
+**There is no CI.** Before you merge into `main`, merge the newest `main` into your branch, run `tools/check.sh` without arguments, and merge only if it passes.
 
 While editing, `blood test engine/core` is faster. **Before you trust a result, use `tools/check.sh`:** ordinary rebuilds in this compiler version can keep running old code ([B1](../spikes/02-blood-server/BLOOD-FINDINGS.md)).
 
