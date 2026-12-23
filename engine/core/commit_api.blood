@@ -70,8 +70,9 @@ pub struct Rewrite {
     pub branch: BranchNo
     /// The content version that the rows were computed from.
     pub was: ContentVersion
-    /// The branch's ontology from this commit on, if it changes.
-    pub ontology: Option<ObjectRef>
+    /// A new schema file for the branch, if it changes. The writer deploys it as `SetOntology` does,
+    /// with the same checks of existing records, and checks `puts` against it.
+    pub schema: Option<str>
     pub puts: Vec<Record>
     pub deletes: Vec<PublicId>
 }

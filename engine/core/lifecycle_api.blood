@@ -74,14 +74,23 @@ pub struct RecordChange {
     pub conflicts: Vec<str>
 }
 
+priv const SCHEMA: str = "@schema"
+
+/// Stands for one setting of the schema where a merge expects a record. Its text form is
+/// `@schema/<path>`, and no record can have it.
+pub fn schema_choice(path: str) -> PublicId { PublicId.of(SCHEMA, path) }
+
+pub fn PublicId.is_schema_choice(id: PublicId) -> bool { id.type_name == SCHEMA }
+
 /// Everything that a merge would do, in order of public ID.
 @derive(Eq, Show)
 pub struct Review {
     pub source_version: ContentVersion
     pub target_version: ContentVersion
     pub changes: Vec<RecordChange>
-    /// Both sides changed the ontology in ways that don't fit together.
-    pub ontology_conflicts: Vec<str>
+    /// Settings of the schema that both sides changed differently, as paths such as
+    /// `relation.works_at.weight`. A [[Settled]] answers one with `schema_choice(path)` as its ID.
+    pub schema_conflicts: Vec<str>
     pub violations: Vec<Violation>
 }
 

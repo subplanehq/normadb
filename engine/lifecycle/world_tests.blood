@@ -202,6 +202,15 @@ pub fn World.commit(mut w: World, c: norma.core.Change) -> bool
             return false
         }
     }
+    w.land(next, c.uploads)?
+    true
+}
+
+/// The checks of every root write, and the write.
+pub fn World.land(mut w: World, next: norma.core.Root, uploads: [norma.core.ObjectRef])
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{
     let old = w.reacher.reach(NS, w.root)?
     let reached = w.reacher.reach(NS, next)?
     let fresh: Set<norma.core.ObjectId> = Set.new()
@@ -212,9 +221,31 @@ pub fn World.commit(mut w: World, c: norma.core.Change) -> bool
     check_references(old, reached, condemned, fresh)?
     assert next.may_follow(w.root)
     norma.core.ObjectStore.put(norma.core.root_key(NS), next.encode()?, .Always)?
-    w.root = next
-    let landed = [o.id for o in c.uploads]
+    w.root = next.clone()
+    let landed = [o.id for o in uploads]
     NodeControl.landed(landed)
+}
+
+/// Keeps a copy of the root, as the writer does every hour. At most two are kept.
+pub fn World.back_up(mut w: World)
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{
+    let object = norma.core.WriterUploads.put(NS, norma.core.encode_object<norma.core.Root>(.RootBackup, w.root))?
+    let next = w.root.clone()
+    next.seq = norma.core.Seq { n: w.root.seq.n + 1 }
+    next.commit = norma.core.Id128 { hi: 1, lo: next.seq.n }
+    if next.backups.len() == 2 { next.backups = [next.backups[1].clone()] }
+    next.backups.push(norma.core.Backup { object, seq: w.root.seq, time: 0, daily: false })
+    w.land(next, [object])?
+}
+
+/// Whether all that this older root reaches is still in the bucket.
+pub fn still_there(r: norma.core.Root) -> bool needs { norma.core.ObjectStore, BucketControl } {
+    let got = try { r.reach(NS)? } catch { _ => return false }
+    let names: Set<str> = Set.new()
+    for n in BucketControl.names() { let _ = names.insert(n.clone()) }
+    for x in got { if !names.contains(x.object.id.key(NS)) { return false } }
     true
 }
 
@@ -355,6 +386,10 @@ pub fn World.rows_of(mut w: World, x: norma.core.Rewrite) -> Vec<norma.core.Row>
     for i in 0..ids.len() {
         let rec: Option<norma.core.RecNo> = .None
         for v in side.views { let found = norma.core.RecordIndex.numbers(v, [ids[i].clone()])?; if found[0] is .Some(n) { rec = .Some(n) } }
+        // A purge covers the numbers made before it, so what is written again gets a new number.
+        for p in w.root.purges {
+            if rec is .Some(n) { let set = p.load(NS)?; if set.covers(n, ids[i]) { rec = .None } }
+        }
         if rec is .None {
             rec = .Some(norma.core.RecNo.of(w.root.counters.next_record))
             w.root.counters.next_record += 1
@@ -368,13 +403,7 @@ pub fn World.rows_of(mut w: World, x: norma.core.Rewrite) -> Vec<norma.core.Row>
 }
 
 /// Everything that the root reaches is in the bucket, by the slow walk of `norma.core`.
-pub fn World.whole(w: World) -> bool needs { norma.core.ObjectStore, BucketControl } {
-    let got = try { w.root.reach(NS)? } catch { _ => return false }
-    let names: Set<str> = Set.new()
-    for n in BucketControl.names() { let _ = names.insert(n.clone()) }
-    for r in got { if !names.contains(r.object.id.key(NS)) { return false } }
-    true
-}
+pub fn World.whole(w: World) -> bool needs { norma.core.ObjectStore, BucketControl } { still_there(w.root) }
 
 /// Objects under the data prefix that the root doesn't reach.
 pub fn World.garbage(w: World) -> u64 needs { norma.core.ObjectStore, BucketControl } fails { norma.core.StoreError, norma.core.Damaged } {

@@ -18,12 +18,13 @@ priv fn number(r: norma.core.Record, name: str) -> u64 {
 }
 
 /// What the branch shows, read through the real lookups.
-priv fn shown(w: World, no: norma.core.BranchNo) -> Vec<Option<(u64, u64)>>
+pub fn shown(w: World, no: norma.core.BranchNo) -> Vec<Option<(u64, u64)>>
     needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
 {
     let at: Option<norma.core.ObjectRef> = match w.root.branch(no) { .Some(b) => b.manifest, .None => .None }
     let side = side_of("ns", w.root, at, .Some(no))?
-    let found = side.find([person(n) for n in 0..PEOPLE])?
+    let ids: Vec<norma.core.PublicId> = [person(n) for n in 0..PEOPLE]
+    let found = side.find(ids)?
     [match f { .Some(r) => .Some((number(r, "a"), number(r, "b"))), .None => .None } for f in found]
 }
 
@@ -70,7 +71,7 @@ priv fn history(mut t: std.Tape) -> bool
                 if had is .None && v is .None { continue }
                 // Each branch gives a new record its own number, as the writer does.
                 let rows: Vec<norma.core.Row> = w.rows_of(norma.core.Rewrite {
-                    branch: no, was: norma.core.ContentVersion { n: 0 }, ontology: .None,
+                    branch: no, was: norma.core.ContentVersion { n: 0 }, schema: .None,
                     puts: if v is .Some(x) { [pair_record(n, x)] } else { [] }, deletes: if v is .None { [person(n)] } else { [] },
                 })?
                 w.write(no, rows)?
@@ -89,8 +90,9 @@ priv fn history(mut t: std.Tape) -> bool
                     want.push(after)
                     for f in open { settled.push(norma.core.Settled { id: person(n), field: if f == "@record" { "" } else { f.clone() }, take: if source { .Source } else { .Target } }) }
                 }
-                let source = w.root.branch(no) ?? w.root.branches.here()[0]
-                let target = w.root.branch(if up { norma.core.MAIN } else { SIDE }) ?? w.root.branches.here()[0]
+                // Main has the first row, and the branch the second.
+                let source = w.root.branches.here()[from].clone()
+                let target = w.root.branches.here()[to].clone()
                 if settled.len() > 0 {
                     // Without the answers it is refused, and nothing changes.
                     let refused = try { let _ = plan_merge("ns", w.root, "side", up, source.content, target.content, [])?; false } catch { norma.core.Fault { code, .. } => code == .MergeConflict }
@@ -98,13 +100,14 @@ priv fn history(mut t: std.Tape) -> bool
                 }
                 if !w.run("merge", plan_merge("ns", w.root, "side", up, source.content, target.content, settled)?)? {
                     // It asked for a fold, which must not change the approval.
-                    if !w.run("merge", plan_merge("ns", w.root, "side", up, source.content, target.content, settled)?)? { return false }
+                    let again = plan_merge("ns", w.root, "side", up, source.content, target.content, settled)?
+                    if !w.run("merge", again)? { return false }
                 }
                 base = sides[from].clone()
                 let same = want == sides[to]
                 sides[to] = want
                 // An empty merge keeps the other approvals.
-                let now = w.root.branch(target.no) ?? target
+                let now = w.root.branches.here()[to].clone()
                 if same && settled.len() == 0 && now.content != target.content { return false }
             },
         }

@@ -15,9 +15,6 @@ pub const MERGE_MAX: u64 = 100_000
 /// Records looked up at once.
 priv const CHUNK: u64 = 1_000
 
-/// Reported as a conflict when both sides changed the schema in ways that don't fit together.
-pub const ONTOLOGY: str = "@ontology"
-
 /// One branch or snapshot, ready for lookups.
 pub struct Side { manifest: norma.core.Manifest, views: Vec<norma.core.ShardView>, tail: Vec<norma.core.Row> }
 
@@ -103,9 +100,9 @@ priv struct Outcome {
     changes: Vec<norma.core.RecordChange>
     puts: Vec<norma.core.Record>
     deletes: Vec<norma.core.PublicId>
-    /// The schema that the target gets, if it changes.
-    ontology: Option<norma.core.ObjectRef>
-    ontology_conflicts: Vec<str>
+    /// The schema file that the target gets, if it changes.
+    schema: Option<str>
+    schema_conflicts: Vec<str>
     /// Decisions about something that isn't in conflict.
     unused: Vec<norma.core.PublicId>
 }
@@ -119,16 +116,51 @@ priv fn same_schema(a: Option<norma.core.ObjectRef>, b: Option<norma.core.Object
     }
 }
 
+/// The schema file that a side uses. Empty before the first one.
+priv fn schema_text(ns: str, s: Side) -> str needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    let .Some(r) = s.manifest.ontology else { return "" }
+    let bytes = norma.core.read_object(ns, r)?
+    let o = norma.ontology.Ontology.decode(bytes)?
+    o.source.clone()
+}
+
+/// Merges the schema files, setting by setting.
+priv fn merge_schema(ns: str, base: Side, source: Side, target: Side, settled: [norma.core.Settled], mut o: Outcome) needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    let choices: Map<str, norma.ontology.Side> = Map.new()
+    for x in settled {
+        if !x.id.is_schema_choice() { continue }
+        match x.take {
+            .Source => choices.insert(x.id.key.clone(), .Source),
+            .Target => choices.insert(x.id.key.clone(), .Target),
+            // A setting's text can't be typed in here. Change it on the branch instead.
+            .Value(_) => o.unused.push(x.id.clone()),
+        }
+    }
+    let same = same_schema(source.manifest.ontology, base.manifest.ontology) || same_schema(source.manifest.ontology, target.manifest.ontology)
+    if same {
+        for path in choices.keys() { o.unused.push(norma.core.schema_choice(path)) }
+        return
+    }
+    let mine = schema_text(ns, target)?
+    let old = schema_text(ns, base)?
+    let new = schema_text(ns, source)?
+    let none: Map<str, norma.ontology.Side> = Map.new()
+    let all = norma.ontology.merge_schemas(old, new, mine, none) catch { norma.ontology.Invalid { .. } => fail norma.core.Damaged { what: "a stored schema doesn't compile" } }
+    for path in choices.keys() { if !(all.open.any { c => c.path == path }) { o.unused.push(norma.core.schema_choice(path)) } }
+    let m = norma.ontology.merge_schemas(old, new, mine, choices) catch { norma.ontology.Invalid { .. } => fail norma.core.Damaged { what: "a stored schema doesn't compile" } }
+    o.schema_conflicts = [c.path.clone() for c in m.open]
+    if m.text != mine { o.schema = .Some(m.text.clone()) }
+}
+
 priv fn work_out(ns: str, base: Side, source: Side, target: Side, mark: norma.core.Seq, settled: [norma.core.Settled]) -> Outcome
     needs { norma.core.ObjectStore, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError, norma.core.Fault }
 {
-    let o = Outcome { changes: [], puts: [], deletes: [], ontology: .None, ontology_conflicts: [], unused: [] }
-    if !same_schema(source.manifest.ontology, base.manifest.ontology) && !same_schema(source.manifest.ontology, target.manifest.ontology) {
-        if same_schema(target.manifest.ontology, base.manifest.ontology) { o.ontology = source.manifest.ontology } else { o.ontology_conflicts.push(ONTOLOGY.clone()) }
-    }
+    let o = Outcome { changes: [], puts: [], deletes: [], schema: .None, schema_conflicts: [], unused: [] }
+    merge_schema(ns, base, source, target, settled, mut o)?
     let decided: Map<norma.core.PublicId, Vec<Resolution>> = Map.new()
     for x in settled {
+        if x.id.is_schema_choice() { continue }
         let some = decided.get_cloned(x.id) ?? []
         some.push(Resolution { field: if x.field.is_empty() { WHOLE.clone() } else { x.field.clone() }, take: x.take.clone() })
         decided.insert(x.id.clone(), some)
@@ -216,7 +248,7 @@ pub fn plan_merge(ns: str, r: norma.core.Root, branch: str, to_parent: bool, sou
     if !is_folded(r, p.source.no) { return .FoldFirst(p.source.no) }
     let o = outcome_of(ns, r, p, settled)?
     if o.unused.len() > 0 { fail norma.core.Fault.of(.BadRequest, "a resolution names something that isn't in conflict") }
-    if o.ontology_conflicts.len() > 0 { fail norma.core.Fault.of(.MergeConflict, "both sides changed the ontology") }
+    if o.schema_conflicts.len() > 0 { fail norma.core.Fault.of(.MergeConflict, "both sides changed ${o.schema_conflicts[0]} of the schema") }
     let open: u64 = 0
     for c in o.changes { if c.conflicts.len() > 0 { open += 1 } }
     if open > 0 { fail norma.core.Fault.of(.MergeConflict, "$open records have changes that conflict") }
@@ -224,8 +256,8 @@ pub fn plan_merge(ns: str, r: norma.core.Root, branch: str, to_parent: bool, sou
     let down = if to_parent { p.child.merged_down } else { p.source.head }
     let change = norma.core.Change { edits: [.MarkMerge { branch: p.child.no, base: p.source.manifest, up, down }], uploads: [] }
     // A merge that brings nothing keeps the target's version, and so every approval of it.
-    if o.puts.len() == 0 && o.deletes.len() == 0 && o.ontology is .None { return .Ready(change) }
-    .Rows { rows: norma.core.Rewrite { branch: p.target.no, was: p.target.content, ontology: o.ontology, puts: o.puts, deletes: o.deletes }, change }
+    if o.puts.len() == 0 && o.deletes.len() == 0 && o.schema is .None { return .Ready(change) }
+    .Rows { rows: norma.core.Rewrite { branch: p.target.no, was: p.target.content, schema: o.schema.clone(), puts: o.puts, deletes: o.deletes }, change }
 }
 
 /// Merge previews, for `diff` and `merge/check`.
@@ -236,14 +268,14 @@ pub layer Previews: norma.core.Reviews needs { norma.core.ObjectStore, norma.cor
         let o = outcome_of(ns, root, p, settled)?
         if o.unused.len() > 0 { fail norma.core.Fault.of(.BadRequest, "a resolution names something that isn't in conflict") }
         let violations: Vec<norma.core.Violation> = []
-        if o.puts.len() + o.deletes.len() > 0 || o.ontology is .Some(_) {
+        if o.puts.len() + o.deletes.len() > 0 || o.schema is .Some(_) {
             violations = norma.core.RowRules.violations(ns, root, norma.core.Rewrite {
-                branch: p.target.no, was: p.target.content, ontology: o.ontology, puts: o.puts.clone(), deletes: o.deletes.clone(),
+                branch: p.target.no, was: p.target.content, schema: o.schema.clone(), puts: o.puts.clone(), deletes: o.deletes.clone(),
             })?
         }
         norma.core.Review {
             source_version: p.source.content, target_version: p.target.content, changes: o.changes.clone(),
-            ontology_conflicts: o.ontology_conflicts.clone(), violations,
+            schema_conflicts: o.schema_conflicts.clone(), violations,
         }
     }
 }
