@@ -2,7 +2,6 @@
 /// missing, doubled, shortened or sent by a system that may not send it refuses the request.
 namespace norma.api
 
-pub const MAX_GROUPS: u64 = 1_000
 pub const MAX_GROUP_BYTES: u64 = 128
 
 @derive(Copy, Eq, Hash, Show)
@@ -40,12 +39,12 @@ pub fn right_named(name: str) -> Option<Right> {
 }
 
 /// The rights named in `list`. An unknown name is refused, so that a typing mistake can't widen anything.
-pub fn Rights.parse(list: str) -> Rights fails { Refusal } {
+pub fn Rights.parse(list: str) -> Rights fails { norma.core.Fault } {
     let out = Rights {}
     for part in list.split(",") {
         let name = part.trim()
         if name.is_empty() { continue }
-        let .Some(r) = right_named(name) else { fail Refusal { code: .BadRequest, message: "Unknown right \"$name\".", field: "X-Norma-Rights" } }
+        let .Some(r) = right_named(name) else { fail wrong(.BadRequest, "X-Norma-Rights", "Unknown right \"$name\".") }
         out = out.with(r)
     }
     out
@@ -74,19 +73,19 @@ pub struct Caller {
 
 pub fn Caller.covers(c: Caller, ns: str) -> bool { c.namespaces.is_empty() || c.namespaces.contains(ns) }
 
-pub fn Caller.needs(c: Caller, r: Right) fails { Refusal } {
+pub fn Caller.needs(c: Caller, r: Right) fails { norma.core.Fault } {
     if c.rights.has(r) { return }
     for (name, x) in RIGHTS {
-        if x == r { fail Refusal { code: .RightRequired, message: "This needs the right \"$name\".", details: "{\"right\":\"$name\"}" } }
+        if x == r { fail wrong(.RightRequired, name, "This needs the right \"$name\".") }
     }
 }
 
 /// The groups for a namespace. With access lists on, a request must say which groups it is for.
-pub fn Caller.groups_for(c: Caller, acls: bool) -> Vec<str> fails { Refusal } {
+pub fn Caller.groups_for(c: Caller, acls: bool) -> Vec<str> fails { norma.core.Fault } {
     match c.groups {
         .Some(g) => g.clone(),
         .None => {
-            if acls { fail Refusal { code: .GroupsRequired, message: "This namespace has permissions on, and the request has no group list.", field: "X-Norma-Groups" } }
+            if acls { fail wrong(.GroupsRequired, "X-Norma-Groups", "This namespace has permissions on, and the request has no group list.") }
             []
         },
     }
@@ -103,25 +102,23 @@ pub struct Identity {
     pub caller: Option<str> = .None,
 }
 
-priv fn once(slot: Option<str>, name: str, value: str) -> Option<str> fails { Refusal } {
+priv fn once(slot: Option<str>, name: str, value: str) -> Option<str> fails { norma.core.Fault } {
     if slot is .Some(_) {
         // A proxy that adds its header behind the client's own must not be read as the client's.
-        fail Refusal { code: .BadRequest, message: "The header $name appears twice.", field: name.clone() }
+        fail wrong(.BadRequest, name, "The header $name appears twice.")
     }
     .Some(value.clone())
 }
 
 /// Reads the identity headers from raw header lines, each ending in CRLF. An unknown header that
 /// starts with `X-Norma-` is refused, because it is likely a misspelled limit on the caller.
-pub fn Identity.read(lines: [u8]) -> Identity fails { Refusal } {
+pub fn Identity.read(lines: [u8]) -> Identity fails { norma.core.Fault } {
     let out = Identity {}
-    let text = try { std.text.from_utf8_slice(lines)? } catch { _ => fail Refusal { code: .BadRequest, message: "The headers are not UTF-8." } }
+    let text = try { std.text.from_utf8_slice(lines)? } catch { _ => fail wrong(.BadRequest, "", "The headers are not UTF-8.") }
     for line in text.lines() {
         let .Some(colon) = (try line.find(":")).ok() else { continue }
-        let raw: view str = line[..colon]
-        let name = std.text.ascii_lower_str(raw)
-        let rest: view str = line[colon + 1..]
-        let value = rest.trim()
+        let name = std.text.ascii_lower_str(line[..colon].clone())
+        let value = line[colon + 1..].clone().trim()
         match name {
             "authorization" => { out.authorization = once(out.authorization, "Authorization", value)? },
             "x-norma-user" => { out.user = once(out.user, "X-Norma-User", value)? },
@@ -130,7 +127,7 @@ pub fn Identity.read(lines: [u8]) -> Identity fails { Refusal } {
             "x-norma-rights" => { out.rights = once(out.rights, "X-Norma-Rights", value)? },
             "x-norma-caller" => { out.caller = once(out.caller, "X-Norma-Caller", value)? },
             _ => {
-                if name.starts_with("x-norma-") { fail Refusal { code: .UnknownField, message: "Unknown header $name.", field: name.clone() } }
+                if name.starts_with("x-norma-") { fail wrong(.UnknownField, name, "Unknown header $name.") }
             },
         }
     }
@@ -138,29 +135,29 @@ pub fn Identity.read(lines: [u8]) -> Identity fails { Refusal } {
 }
 
 /// Sorted, without repeats. Refuses, and never cuts, a list that is too long.
-pub fn clean_groups(move groups: Vec<str>) -> Vec<str> fails { Refusal } {
-    if groups.len() > MAX_GROUPS { fail Refusal { code: .TooManyGroups, message: "A caller can be in at most $MAX_GROUPS groups. This list has ${groups.len()}.", field: "groups" } }
+pub fn clean_groups(move groups: Vec<str>) -> Vec<str> fails { norma.core.Fault } {
+    if groups.len() > norma.core.GROUPS_MAX { fail wrong(.TooManyGroups, "groups", "A caller can be in at most ${norma.core.GROUPS_MAX} groups. This list has ${groups.len()}.") }
     for g in groups {
-        if g.is_empty() || g.len() > MAX_GROUP_BYTES { fail Refusal { code: .BadRequest, message: "A group ID has 1 to $MAX_GROUP_BYTES bytes.", field: "groups" } }
+        if g.is_empty() || g.len() > MAX_GROUP_BYTES { fail wrong(.BadRequest, "groups", "A group ID has 1 to $MAX_GROUP_BYTES bytes.") }
     }
     groups.sort()
     groups.dedup()
     groups
 }
 
-priv fn decoded(raw: str, field: str) -> str fails { Refusal } {
+priv fn decoded(raw: str, field: str) -> str fails { norma.core.Fault } {
     let out = ""
-    try { std.url.decode_segment(raw, mut out)? } catch { _ => fail Refusal { code: .BadRequest, message: "Bad percent-encoding.", field: field.clone() } }
+    try { std.url.decode_segment(raw, mut out)? } catch { _ => fail wrong(.BadRequest, field, "Bad percent-encoding.") }
     out
 }
 
-priv fn listed_groups(raw: str, count: Option<str>) -> Vec<str> fails { Refusal } {
+priv fn listed_groups(raw: str, count: Option<str>) -> Vec<str> fails { norma.core.Fault } {
     let groups: Vec<str> = []
     if !raw.is_empty() { for part in raw.split(",") { groups.push(decoded(part.trim(), "X-Norma-Groups")?) } }
     if count is .Some(n) {
-        let want = try { std.num.parse_u64(n)? } catch { _ => fail Refusal { code: .GroupsMismatch, message: "X-Norma-Groups-Count is not a number.", field: "X-Norma-Groups-Count" } }
+        let want = try { std.num.parse_u64(n)? } catch { _ => fail wrong(.GroupsMismatch, "X-Norma-Groups-Count", "X-Norma-Groups-Count is not a number.") }
         if want != groups.len() {
-            fail Refusal { code: .GroupsMismatch, message: "X-Norma-Groups has ${groups.len()} groups, but X-Norma-Groups-Count says $want.", field: "X-Norma-Groups" }
+            fail wrong(.GroupsMismatch, "X-Norma-Groups", "X-Norma-Groups has ${groups.len()} groups, but X-Norma-Groups-Count says $want.")
         }
     }
     clean_groups(move groups)?
@@ -178,13 +175,13 @@ pub fn find_key(keys: [Key], authorization: Option<str>) -> Option<u64> {
 
 /// Works out the caller from a known key and the headers. `X-Norma-Caller` is handled before this
 /// by [[Callers]], which fills in a registered list.
-pub fn identify(key: Key, id: Identity) -> Caller fails { Refusal } {
+pub fn identify(key: Key, id: Identity) -> Caller fails { norma.core.Fault } {
     let named = id.user is .Some(_) || id.groups is .Some(_) || id.groups_count is .Some(_) || id.rights is .Some(_)
     if named && !key.names_callers {
-        fail Refusal { code: .CallerNotAllowed, message: "The key \"${key.name}\" may not name a caller." }
+        fail wrong(.CallerNotAllowed, "", "The key \"${key.name}\" may not name a caller.")
     }
     if id.groups_count is .Some(_) && id.groups is .None {
-        fail Refusal { code: .GroupsMismatch, message: "X-Norma-Groups-Count came without X-Norma-Groups.", field: "X-Norma-Groups" }
+        fail wrong(.GroupsMismatch, "X-Norma-Groups", "X-Norma-Groups-Count came without X-Norma-Groups.")
     }
     let rights = match id.rights { .Some(list) => key.rights.both(Rights.parse(list)?), .None => key.rights }
     let user: Option<str> = match id.user { .Some(u) => .Some(decoded(u, "X-Norma-User")?), .None => .None }

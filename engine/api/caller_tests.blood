@@ -4,9 +4,9 @@ priv fn key(names_callers: bool) -> Key {
     Key { name: "proxy", digest: std.crypto.sha256(std.bytes.of_str("secret")).to_vec(), rights: Rights {}.with(.Read).with(.Write), namespaces: ["acme"], names_callers }
 }
 
-priv fn who(headers: str) -> Caller fails { Refusal } { identify(key(true), Identity.read(headers)?)? }
+priv fn who(headers: str) -> Caller fails { norma.core.Fault } { identify(key(true), Identity.read(headers)?)? }
 
-priv fn refused(headers: str) -> Option<Code> { try { let _ = who(headers)?; .None } catch { Refusal { code, .. } => .Some(code) } }
+priv fn refused(headers: str) -> Option<norma.core.Code> { try { let _ = who(headers)?; .None } catch { norma.core.Fault { code, .. } => .Some(code) } }
 
 test "a proxy names a person, sorted groups and fewer rights" {
     let c = who("Host: x\r\nX-Norma-User: Ann%20Li\r\nx-norma-groups: staff,b%2Cc,staff\r\nX-Norma-Groups-Count: 3\r\nX-Norma-Rights: read, purge\r\n")?
@@ -28,18 +28,18 @@ test "a list that was shortened, doubled or misspelled is refused" {
 test "an empty list is in no group, and a missing list is refused where permissions are on" {
     assert who("X-Norma-Groups: \r\n")?.groups_for(true)? == []
     let c = who("Host: x\r\n")?
-    assert (try { let _ = c.groups_for(true)?; false } catch { Refusal { code, .. } => code == .GroupsRequired })
+    assert (try { let _ = c.groups_for(true)?; false } catch { norma.core.Fault { code, .. } => code == .GroupsRequired })
     assert c.groups_for(false)? == []
 }
 
 test "more groups than the limit are refused, never cut" {
     let many: Vec<str> = []
     for i in 0u64..1001 { many.push("g$i") }
-    assert (try { let _ = clean_groups(move many)?; false } catch { Refusal { code, .. } => code == .TooManyGroups })
+    assert (try { let _ = clean_groups(move many)?; false } catch { norma.core.Fault { code, .. } => code == .TooManyGroups })
 }
 
 test "a key without the flag can't name a caller" {
-    assert (try { let _ = identify(key(false), Identity.read("X-Norma-Groups: a\r\n")?)?; false } catch { Refusal { code, .. } => code == .CallerNotAllowed })
+    assert (try { let _ = identify(key(false), Identity.read("X-Norma-Groups: a\r\n")?)?; false } catch { norma.core.Fault { code, .. } => code == .CallerNotAllowed })
     assert identify(key(false), Identity.read("Host: x\r\n")?)?.groups == .None
 }
 

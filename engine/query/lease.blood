@@ -2,34 +2,34 @@
 /// plain arithmetic on one machine's monotonic clock, so the model in the tests runs this code.
 namespace norma.query
 
-/// The time limits, in milliseconds. A struct, so that the model can use small ones.
+/// The time limits, in nanoseconds. A struct, so that the model can use small ones.
 @derive(Copy, Eq, Show)
 pub struct LeaseRules {
     /// A snapshot may be used for this long after the request for its root was sent.
-    pub lease_ms: u64 = 60_000,
+    pub lease_ns: i64 = norma.core.LEASE_NS,
     /// A root older than this is read again in the background.
-    pub check_ms: u64 = 1_000,
+    pub check_ns: i64 = 1_000_000_000,
     /// With access lists, no query starts on a root older than this: it could miss a revocation.
-    pub acl_stale_ms: u64 = 5_000,
+    pub acl_stale_ns: i64 = norma.core.ROOT_STALE_NS,
     /// The longest deadline a client may ask for.
-    pub max_deadline_ms: u64 = 30_000,
+    pub max_deadline_ns: i64 = norma.core.QUERY_MAX_NS,
 }
 
-/// What this node knows about a namespace's root. `sent_ms` is when it **sent** the request that
+/// What this node knows about a namespace's root. `sent_ns` is when it **sent** the request that
 /// returned commit `seq`, never when the answer arrived.
 @derive(Copy, Eq, Hash, Show)
 pub struct RootView {
-    pub seq: u64,
-    pub sent_ms: u64,
+    pub seq: norma.core.Seq,
+    pub sent_ns: i64,
 }
 
 /// Takes in one answer to a root request. Answers can overtake each other, so an older commit is
 /// ignored, and a second answer with the same commit only ever extends the lease.
-pub fn RootView.learn(v: RootView, seq: u64, sent_ms: u64) -> RootView
+pub fn RootView.learn(v: RootView, seq: norma.core.Seq, sent_ns: i64) -> RootView
     ensures { r => r.seq >= v.seq }
 {
-    if seq > v.seq { return RootView { seq, sent_ms } }
-    if seq == v.seq && sent_ms > v.sent_ms { return RootView { seq, sent_ms } }
+    if seq > v.seq { return RootView { seq, sent_ns } }
+    if seq == v.seq && sent_ns > v.sent_ns { return RootView { seq, sent_ns } }
     v
 }
 
@@ -39,9 +39,9 @@ pub struct Freshness {
     /// Whether the namespace uses access lists.
     pub acls: bool,
     /// For a `latest` read, when the query arrived. The root must have been asked for since then.
-    pub asked_since_ms: Option<u64> = .None,
+    pub asked_since_ns: Option<i64> = .None,
     /// The client has seen this commit.
-    pub min_seq: u64 = 0,
+    pub min_seq: norma.core.Seq = norma.core.Seq { n: 0 },
 }
 
 @derive(Copy, Eq, Show)
@@ -54,22 +54,22 @@ pub enum Readiness {
     CheckFirst,
 }
 
-priv fn age(v: RootView, now_ms: u64) -> u64 { if now_ms > v.sent_ms { now_ms - v.sent_ms } else { 0 } }
+priv fn age(v: RootView, now_ns: i64) -> i64 { if now_ns > v.sent_ns { now_ns - v.sent_ns } else { 0 } }
 
-pub fn RootView.readiness(v: RootView, now_ms: u64, want: Freshness, rules: LeaseRules) -> Readiness {
+pub fn RootView.readiness(v: RootView, now_ns: i64, want: Freshness, rules: LeaseRules) -> Readiness {
     if v.seq < want.min_seq { return .CheckFirst }
-    if want.asked_since_ms is .Some(t) && v.sent_ms < t { return .CheckFirst }
-    let limit = if want.acls { std.num.min(rules.acl_stale_ms, rules.lease_ms) } else { rules.lease_ms }
-    let old = age(v, now_ms)
-    if old >= limit { .CheckFirst } else if old >= rules.check_ms { .GoAndCheck } else { .Go }
+    if want.asked_since_ns is .Some(t) && v.sent_ns < t { return .CheckFirst }
+    let limit = if want.acls { std.num.min(rules.acl_stale_ns, rules.lease_ns) } else { rules.lease_ns }
+    let old = age(v, now_ns)
+    if old >= limit { .CheckFirst } else if old >= rules.check_ns { .GoAndCheck } else { .Go }
 }
 
 /// A query's hold on one commit. It is never extended: a longer lease needs a new root request.
 @derive(Copy, Eq, Hash, Show)
 pub struct Pin {
-    pub seq: u64,
-    pub deadline_ms: u64,
-    pub lease_end_ms: u64,
+    pub seq: norma.core.Seq,
+    pub deadline_ns: i64,
+    pub lease_end_ns: i64,
 }
 
 @derive(Copy, Eq, Show)
@@ -80,22 +80,33 @@ pub enum Stop {
     Expired,
 }
 
-pub fn RootView.pin(v: RootView, now_ms: u64, deadline_in_ms: u64, rules: LeaseRules) -> Pin
+pub fn RootView.pin(v: RootView, now_ns: i64, deadline_in_ns: i64, rules: LeaseRules) -> Pin
     ensures { p => p.seq == v.seq }
 {
     Pin {
         seq: v.seq,
-        deadline_ms: now_ms + std.num.min(deadline_in_ms, rules.max_deadline_ms),
-        lease_end_ms: v.sent_ms + rules.lease_ms,
+        deadline_ns: now_ns + std.num.min(deadline_in_ns, rules.max_deadline_ns),
+        lease_end_ns: v.sent_ns + rules.lease_ns,
     }
 }
 
 /// When every step of the query must have stopped.
-pub fn Pin.until_ms(p: Pin) -> u64 { std.num.min(p.deadline_ms, p.lease_end_ms) }
+pub fn Pin.until_ns(p: Pin) -> i64 { std.num.min(p.deadline_ns, p.lease_end_ns) }
 
 /// Must be asked right before answering, and once per block while scanning. `None` means go on.
-pub fn Pin.stopped(p: Pin, now_ms: u64) -> Option<Stop> {
-    if now_ms >= p.lease_end_ms { return .Some(.Expired) }
-    if now_ms >= p.deadline_ms { return .Some(.Deadline) }
+pub fn Pin.stopped(p: Pin, now_ns: i64) -> Option<Stop> {
+    if now_ns >= p.lease_end_ns { return .Some(.Expired) }
+    if now_ns >= p.deadline_ns { return .Some(.Deadline) }
     .None
+}
+
+/// The same limit in the form that the indexes check once per block.
+pub fn Pin.deadline(p: Pin) -> norma.core.Deadline { norma.core.Deadline { at_ns: p.until_ns() } }
+
+/// What the client is told when a query had to stop.
+pub fn Stop.fault(s: Stop) -> norma.core.Fault {
+    match s {
+        .Deadline => norma.core.Fault.of(.DeadlineExceeded, "the deadline passed"),
+        .Expired => norma.core.Fault.of(.SnapshotExpired, "the snapshot's lease ended before the answer was ready"),
+    }
 }
