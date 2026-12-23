@@ -1,0 +1,169 @@
+/// Typed expansion over one or two hops. The formula is spike 1's: a node passes on its score times the
+/// relation weight, divided by the square root of its visible relations of that type.
+namespace norma.graph
+
+/// A step with its relation weight, from the ontology or from the query. At 0 it isn't followed.
+@derive(Copy, Show)
+pub struct Weighted { pub step: norma.core.Step, pub weight: f64 }
+
+/// A starting node and how much it matters. Both come from search, or from an entity the client named.
+@derive(Copy, Show)
+pub struct Seed { pub node: norma.core.RecNo, pub mass: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum Hops { One, Two }
+
+pub struct Expand {
+    pub seeds: Vec<Seed>
+    pub steps: Vec<Weighted>
+    pub hops: Hops = .One
+    pub per_node: PerStep = per_step_of(20)
+    pub keep: Keep = keep_of(100)
+    pub budget: Budget = budget_of(100_000)
+    /// Only relations that hold at this time, in microseconds since 1970.
+    pub at: Option<i64> = .None
+    /// Share of the second hop in the final score.
+    pub second: f64 = 0.3
+}
+
+/// The relation that added most to a node's score.
+@derive(Copy, Eq, Show)
+pub struct Via { pub from: norma.core.RecNo, pub relation: norma.core.RecNo, pub step: norma.core.Step }
+
+@derive(Copy, Show)
+pub struct Reached {
+    pub node: norma.core.RecNo
+    pub score: f64
+    /// Best relation from a starting node, if one leads here directly.
+    pub first: Option<Via>
+    /// Best relation from an intermediate node. That node has its own `first`.
+    pub second: Option<Via>
+}
+
+pub struct Expanded {
+    /// Best first, then by record number.
+    pub reached: Vec<Reached>
+    /// Visible relations read.
+    pub read: u64
+    /// The budget cut something off. The answer must say that it is incomplete.
+    pub incomplete: bool
+}
+
+/// A weight, mass or share that isn't a finite number of at least 0, or shares outside their range.
+@derive(Copy, Eq, Show)
+pub struct BadWeight {}
+
+@inline
+priv fn usable(x: f64) -> bool { std.f64.is_finite(x) && x >= 0.0 && x <= 1.0e12 }
+
+/// Scores of nodes, in the order they were first reached.
+struct Board { at: Map<norma.core.RecNo, u64>, nodes: Vec<Seed>, via: Vec<Via>, best: Vec<f64> }
+
+fn Board.new() -> Board { Board { at: Map.new(), nodes: [], via: [], best: [] } }
+
+fn Board.add(mut b: Board, node: norma.core.RecNo, x: f64, via: Via) {
+    if b.at.get_cloned(node) is .Some(i) {
+        b.nodes[i].mass += x
+        if x > b.best[i] { b.best[i] = x; b.via[i] = via }
+        return
+    }
+    b.at.insert(node, b.nodes.len())
+    b.nodes.push(Seed { node, mass: x })
+    b.via.push(via)
+    b.best.push(x)
+}
+
+/// Scales the best score to 1, as spike 1 did for each hop.
+fn Board.scale(mut b: Board) {
+    let top: f64 = 0.0
+    for n in b.nodes { if n.mass > top { top = n.mass } }
+    if top > 0.0 { for i in 0..b.nodes.len() { b.nodes[i].mass /= top } }
+}
+
+pub fn best_first(a: Seed, b: Seed) -> std.Ordering {
+    if a.mass > b.mass { .Less } else if a.mass < b.mass { .Greater } else { a.node.cmp(b.node) }
+}
+
+/// Each node once, with its masses added up, best first.
+priv fn distinct(seeds: Vec<Seed>) -> Vec<Seed> fails { BadWeight } {
+    let at: Map<norma.core.RecNo, u64> = Map.new()
+    let out: Vec<Seed> = []
+    for s in seeds {
+        if !usable(s.mass) { fail BadWeight {} }
+        if at.get_cloned(s.node) is .Some(i) { out[i].mass += s.mass } else { at.insert(s.node, out.len()); out.push(s) }
+    }
+    out.sort_by { a, b => best_first(a, b) }
+    out
+}
+
+priv fn followed(steps: Vec<Weighted>) -> Vec<Weighted> fails { BadWeight } {
+    let out: Vec<Weighted> = []
+    for s in steps {
+        if !usable(s.weight) { fail BadWeight {} }
+        // Naming a step twice would count its relations twice.
+        for o in out { if o.step == s.step { fail BadWeight {} } }
+        if s.weight > 0.0 { out.push(s) }
+    }
+    out
+}
+
+/// One hop from `front`. Contributions are added in slot order and then best first, so the rounding is
+/// the same for any number of shards.
+priv fn spread(front: Vec<Seed>, steps: Vec<Weighted>, per_node: u64, budget: u64, at: Option<i64>) -> (Board, Hop) needs { Shards } fails { norma.core.IndexError } {
+    let board = Board.new()
+    if front.is_empty() || steps.is_empty() || budget == 0 {
+        // With nothing left of the budget, whatever comes next is unknown.
+        let cut = budget == 0 && !front.is_empty() && !steps.is_empty()
+        return (board, Hop { seen: [], slots: [], edges: [], read: 0, cut })
+    }
+    let ask = norma.core.HopAsk { nodes: [s.node for s in front], steps: [s.step for s in steps], per_node, budget, at }
+    let replies = Shards.hop(ask)?
+    let hop = merge(ask, replies)?
+    for s in hop.slots {
+        let share = front[s.at].mass * steps[s.step].weight / std.f64.sqrt(s.degree.to_f64())
+        for e in s.from..s.to {
+            let x = hop.edges[e]
+            board.add(x.node, share * x.score.to_f64(), Via { from: front[s.at].node, relation: x.relation, step: steps[s.step].step })
+        }
+    }
+    board.scale()
+    (board, hop)
+}
+
+pub fn expand(ask: Expand) -> Expanded needs { Shards } fails { norma.core.IndexError, BadWeight } {
+    if !usable(ask.second) { fail BadWeight {} }
+    let steps = followed(ask.steps)?
+    let seeds = distinct(ask.seeds)?
+    let (one, hop) = spread(seeds, steps, ask.per_node, ask.budget, ask.at)?
+    let out: Vec<Reached> = []
+    for i in 0..one.nodes.len() { out.push(Reached { node: one.nodes[i].node, score: one.nodes[i].mass, first: .Some(one.via[i]), second: .None }) }
+    let read = hop.read
+    let incomplete = hop.cut
+    if ask.hops == .Two {
+        let front = one.nodes.clone()
+        front.sort_by { a, b => best_first(a, b) }
+        front.truncate(ask.keep)
+        let (two, next) = spread(front, steps, ask.per_node, ask.budget - read, ask.at)?
+        read += next.read
+        incomplete = incomplete || next.cut
+        for i in 0..two.nodes.len() {
+            let n = two.nodes[i]
+            if one.at.get_cloned(n.node) is .Some(k) {
+                out[k].score += ask.second * n.mass
+                out[k].second = .Some(two.via[i])
+            } else {
+                out.push(Reached { node: n.node, score: ask.second * n.mass, first: .None, second: .Some(two.via[i]) })
+            }
+        }
+    }
+    out.sort_by { a, b => best_first(Seed { node: a.node, mass: a.score }, Seed { node: b.node, mass: b.score }) }
+    Expanded { reached: out, read, incomplete }
+}
+
+/// The relations that lead from a starting node to `reached[i]`, one or two of them.
+pub fn Expanded.path(x: Expanded, i: u64) -> Vec<Via> {
+    if x.reached[i].first is .Some(v) { return [v] }
+    let .Some(last) = x.reached[i].second else { return [] }
+    for r in x.reached { if r.node == last.from && r.first is .Some(v) { return [v, last] } }
+    [last]
+}
