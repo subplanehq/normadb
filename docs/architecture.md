@@ -2,7 +2,7 @@
 
 This is the single source for the engine design. Where a spike's own design differs, this document wins. The [vision](vision/README.md) says what NormaDB is for, and the [spike plan](spikes/README.md) says how decisions are tested.
 
-> **Status (2026-12-23):** design, not code. Nothing here has run against a real bucket or at full size. Spike 6 (sparse vectors and MaxSim) hasn't started.
+> **Status (2026-12-23):** the architecture is decided, and no engine code exists yet. **The file format isn't frozen.** That waits for the tests in [section 15](#15-decisions-and-gates), because nothing here has run against a real bucket or at full size, and spike 6 (sparse vectors and MaxSim) hasn't run.
 
 **Evidence labels**
 
@@ -27,9 +27,10 @@ flowchart LR
     E <--> F[(Local log, fast mode)]
     E -- jobs --> W
   end
-  E -- "root: conditional write" --> B[(Object storage)]
-  E -- objects --> B
-  W -- objects --> B
+  E -- "root: conditional write" --> P2[TLS proxy]
+  E -- objects --> P2
+  W -- objects --> P2
+  P2 --> B[(Object storage)]
 ```
 
 Five rules carry the design:
@@ -48,6 +49,22 @@ Five rules carry the design:
 | **Deleter** | Deletes condemned objects after the waiting time. Any node may do it |
 
 The root is what S7 calls the *head*.
+
+**The choices in short**
+
+| Area | We go with | Instead of |
+|---|---|---|
+| Commits | One root per namespace, replaced by a conditional write | A numbered log, a coordinator, a replicated log |
+| Writes | One writer per namespace, `durable` by default | Several writers |
+| IDs | Permanent record numbers from one counter | Row positions |
+| Branches | A row in the root that shares immutable objects | One manifest per branch |
+| Vectors | Clusters, 1-bit codes, two rescoring steps, and an exact scan for 10,000 permitted records or fewer | HNSW |
+| Text and sparse | One block layout for postings, with bounds that hold for any BM25 statistics | Scores fixed when indexing |
+| MaxSim | Reranking only | A multi-vector index |
+| Graph | Typed expansion when the query asks. Each relation is stored with the node it leads to | Always-on expansion |
+| Permissions | Access lists, checked before scoring, with `strict` BM25 by default | A bitmap per group, labels on each record |
+| Scaling | More namespaces, then up to 16 shards in one zone | Shards across zones |
+| Language | Blood, with a supervisor and separate worker processes | One process |
 
 ## 2. IDs
 
@@ -90,13 +107,19 @@ root (changes)
 | Vector clusters | Cluster. About 500 records, blocks of 32: record numbers, two factors, 1-bit codes. New and moved vectors go to small add lists | Tested at 150,000 vectors (S3). Add lists untested |
 | 8-bit and float16 vectors | Record number, stored apart from the codes | Untested |
 | Relations | Node and type, in both directions, with score. Each entry is stored on the shard of the node it leads to | Tested (S4) |
-| Text and sparse postings | Term | Open until spike 6 |
+| Text postings | Term, in blocks. Each posting has a record number, term frequency and field length. Each block keeps the (frequency, length) pairs that could score highest | Published (Lucene). Untested by us |
+| Sparse postings | The same blocks, with an 8-bit weight per posting and the highest weight per block | Published. Untested by us |
+| Token vectors for MaxSim | Record number, stored apart from everything else | Untested |
 | Filters | Field and value, as bitmaps over record numbers. We need our own bitmap blocks, because `pkg/bitmap` can't read a stored one in place | Untested |
 | Permissions | Record number → access list (ACL) number, and ACL → records. The ACL rules are stored once per namespace | Tested (S5) |
 | Records | Record number, plus a key index by public ID | Tested in a prototype (S4) |
 | Change lists | Commit. Changed record numbers, and the public ID of every deleted record | Tested (S4) |
 
 All objects carry a length, checksum and format version.
+
+**Tunable values are stored, not built in.** Every vector, posting and token block names its codec, and cluster size, code length and rescoring depth are settings kept with the data. A test that changes one of these numbers changes a setting, not the format.
+
+**Why text blocks keep pairs, not scores.** `strict` gives each caller other word statistics, so a score fixed at indexing time would be wrong. BM25 always rises with frequency and falls with length, so the pairs give a safe upper bound for any statistics. [Lucene](https://cs.uwaterloo.ca/~jimmylin/publications/978-3-030-45442-5_3.pdf) stores pairs too, so that the scoring function can change at search time. Sparse weights come from the client's model and need no statistics.
 
 ## 4. Write path
 
@@ -122,6 +145,7 @@ sequenceDiagram
 1. **Accept.** Refuse the request if its `base` is older than `floor`, or if it touches a record that was purged after its `base`. If its ID is committed, return the old answer. **If its ID is in a batch that is still uploading, join that batch.** Tested (S8): checking only committed IDs applied a retry twice.
 2. **Validate** against the newest root the writer has sent, then group.
 3. **Commit** every 100 ms or so. Up to 32 KiB travels inside the root and costs one request. More is uploaded first and costs two. Estimated p99 is 284 ms and 447 ms (S7, from published S3 latency). **Not measured.**
+   - **Provider limits:** [Google Cloud Storage](https://docs.cloud.google.com/storage/quotas) and [Cloudflare R2](https://developers.cloudflare.com/r2/platform/limits/) allow one write per second to one object. There the interval is at least 1 s, and `durable` misses the 500 ms target. AWS documents [no such limit](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) on its conditional writes page, but we haven't tested it.
 4. **Fold** in the background: turn the tail into parts and assign vectors to clusters. Until then, tail vectors are searched exactly.
 
 | Mode | Confirmed when | What can be lost |
@@ -202,7 +226,7 @@ A purge permanently removes records, for legal requests. Tested and simulated fo
 
 | Condition | Because |
 |---|---|
-| A bucket listing finds no object that may hold the records, including old versions and unfinished multipart uploads | A plain delete [keeps the data](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html) in a versioned bucket, and unfinished uploads [never expire](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) |
+| A bucket listing finds no object that may hold the records, including unfinished multipart uploads, and versioning is off | A plain delete [keeps the data](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html) in a versioned bucket, and unfinished uploads [never expire](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) |
 | No earlier upload can still land. Known uploads have ended, and the credentials of replaced writers and lost jobs have expired | Uploads aren't fenced by the epoch. On AWS, [temporary credentials](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html) last at least 15 minutes. With permanent keys, an operator must confirm that the old process is gone |
 | Every reader lease from before the purge has ended | Block caches still hold the old blocks |
 | The writer's log is erased, **after** the purge commit has landed | Erasing it earlier can lose confirmed writes |
@@ -210,6 +234,8 @@ A purge permanently removes records, for legal requests. Tested and simulated fo
 
 - The purge reports `hidden` one lease after its first commit, and `complete` at the end.
 - **Caches:** a reader drops blocks of condemned objects each time it reads the root. A node that was switched off cleans its NVMe cache before serving. *Untested.*
+- **Buckets with versions:** creating a namespace is refused if the bucket has versioning (on or suspended) or Object Lock. If someone turns either on later, a purge stops at `hidden`, raises an alarm and never reports `complete`. Root backups replace versioning as the protection against damage. Untested.
+- **Lost disks:** an operator with a separate right may declare a node's disk destroyed. The purge record keeps who did it and when, and the purge then reports `complete (declared)`, not `complete`. Untested.
 - **A purge can't reach** exports, bucket replicas, disk images, or a switched-off node's disk.
 
 ## 8. Branches and merges
@@ -221,7 +247,7 @@ A purge permanently removes records, for legal requests. Tested and simulated fo
 - **An approval covers two content versions.** Folding, compaction and cluster splits don't change them. Tying approval to exact heads, as S4 does, would cancel approvals every few seconds in a busy namespace. Untested.
 - A merge keeps the target's clusters and inserts the changed vectors there.
 - **Ontology rules** may look at a record and its direct relations. Rules that need a graph search, such as "no cycles", aren't supported, because a merge couldn't check them from its changes.
-- A purge can leave a record without a required link. It is flagged (assumption, see section 15).
+- A purge can leave a record without a required link. It is flagged, and stays readable.
 
 ## 9. Vector clusters
 
@@ -234,7 +260,7 @@ A purge permanently removes records, for legal requests. Tested and simulated fo
 
 One request runs against one snapshot.
 
-1. **Pin a snapshot.** By default, a reader checks the root about once a second. A `latest` read checks it for this query, and a client can ask for "at least commit N". A reader that couldn't check for 5 s starts no new query.
+1. **Pin a snapshot.** By default, a reader checks the root about once a second. A `latest` read checks it for this query, and a client can ask for "at least commit N". If a reader can't check for 5 s, it starts no new query in a namespace that uses ACLs, because it could miss a revocation. A namespace without ACLs goes on until its lease ends.
 2. **Scope.** Turn the caller's groups into the set of permitted ACLs, and combine it with types, time and filters.
 3. **Search** vectors, text and exact aliases, plus the tail exactly. Each record's ACL is checked **before** scoring.
    - Up to 10,000 permitted records: list and scan them all. Above that: use clusters. Tested at 150,000 (S3).
@@ -259,12 +285,30 @@ One request runs against one snapshot.
 - **Degree:** expansion divides by the square root of a node's relation count per type. S5 allows only visible relations in that count, and the relations are spread over shards. So each shard returns its visible count with its best *L*, and the coordinator adds them up. This needs no extra round trip, but each shard must walk a hub's whole list. Untested.
 - **PageRank** first collects a bounded neighbourhood, then iterates on one node. This avoids a round trip per iteration. Untested.
 
+### Latency budget
+
+For 1M vectors on one node with a warm cache. Vector and text search run in parallel. The limits are ours, and p99 values don't simply add up, so only a full test can confirm the total.
+
+| Step | p99 budget | What we know |
+|---|---|---|
+| Scope | 2 ms | 0.69 ms with shared ACLs, at 10M records (S5) |
+| Vector and text search | 5 ms | Vectors: 2.0 ms at 150,000 (S3). **Text: 19 to 27 ms at 3M passages, plus up to 3.5 ms for `strict`** (S5) |
+| Fuse, rescore, assemble | 3 ms | Not measured |
+| **Without expansion** | **10 ms** | |
+| Expansion | 15 ms | 11.7 ms on 16 shards, simulated (S4) |
+| **With expansion** | **25 ms** | |
+
+**Text search is the largest gap.** S5's test engine reads every posting of a query's terms. The target depends on skipping blocks that can't reach the top results, which we haven't built or measured. `strict` limits what skipping can save, because counting the permitted passages per term still reads all its postings.
+
 ### Permissions
 
-From S5. Leak tests found no difference in 6 million answers from small random worlds. Two speed marks were **missed**: the permitted set takes 0.69 ms at p99 when records share ACLs, but 47.6 ms when almost every record has its own, and checks add up to 1.85× to expansion (at most 0.02 ms per query).
+From S5, unless marked. Leak tests found no difference in 6 million answers from small random worlds. Two speed marks were **missed**: the permitted set takes 0.69 ms at p99 when records share ACLs, but 47.6 ms when almost every record has its own, and checks add up to 1.85× to expansion (at most 0.02 ms per query).
 
 - **ACL rules belong to the namespace, not to a snapshot.** The root names the current table, so an edit applies to every branch and old snapshot at once.
-- **Old snapshots show less, never more.** A record must be visible under its old ACL and its current one. "Current" means the head of the snapshot's own branch, or its parent if that branch was dropped. A record that no longer exists there is hidden. The branch rule is untested.
+- **`strict` BM25 is on by default** in a namespace that uses ACLs. The owner can turn it off, and `explain` then hides scores and word statistics.
+- **Old snapshots show less, never more.** A record must be visible under its old ACL and its current one, both read with today's rules. "Current" means the head of the snapshot's own branch.
+- **Deleted records stay visible in old snapshots** to callers who pass both checks. Their last ACL number is kept as the current one while a retained snapshot can show them. If a live record now has the same public ID, the caller must be allowed to see that one too. S5 hid deleted records instead, but then an old snapshot couldn't answer "what did the database say then?". To hide a record everywhere, restrict it in the root. To remove it, purge it. **Untested.**
+- **Dropped branches:** a retained snapshot keeps the last ACL numbers of its branch. If the parent has the record too, the parent's ACL must also allow it. **Untested.**
 - So the same query on the same snapshot repeats only with the same permissions.
 - **A revocation reaches** new queries when the reader next checks the root, normally within a second and at most 5. Running queries finish with the table they started with. Untested.
 - The coordinator sends the group list and the ACL table version to all shards. A shard that can't use that version refuses. Untested.
@@ -276,7 +320,8 @@ From S5. Leak tests found no difference in 6 million answers from small random w
 - The coordinator sends the snapshot name to every shard, and each shard answers from exactly that one.
 - Each hop asks all shards once and returns the same results as one shard. Tested (S4). Worst p99 for 16 shards in one zone was 11.7 ms, simulated.
 - **Resharding** is a job. It writes new parts, and commits them with the new block table. Old snapshots keep their own table. Untested.
-- All shards of a namespace stay in one zone (assumption).
+- All shards of a namespace stay in one zone. Across zones, 16 shards took 15.03 ms at p99 against a budget of 15 (S4, simulated).
+- A shard holds about 10M records, and a namespace at most 16 shards. S4 tested no more than 16, so larger data needs several namespaces.
 
 ## 12. Processes in Blood
 
@@ -314,6 +359,8 @@ The sizes are proposals, not measurements. A test encoded every section at its l
 | Large batch, references to them | 8 MiB, 128 | Writes wait, then get a "slow down" reply |
 | Records not yet folded, per shard | 20,000 | Same. More would make exact search of the tail too slow |
 | Changed branch rows in the root | 128 | They move to a page |
+| Shards | 16, of about 10M records each | Resharding further is refused |
+| Root backups | 24 hourly and 7 daily | The oldest goes first. Objects they reach are kept, so replaced data stays in the bucket for up to 7 days |
 | Live branches | 1,000 | Creating one is refused |
 | Changed and total retained snapshots | 64, 1,000 | They move to a page. At the total, creating one is refused. Expired ones go first |
 | Condemned lists | 128, any length | Lists are combined, with the newest waiting time. Background jobs pause before an entry is ever dropped |
@@ -327,7 +374,6 @@ The sizes are proposals, not measurements. A test encoded every section at its l
 **The bottleneck.** One namespace has one stream of root writes, shared by all branches and shards. With S3 latency as published, that is about 9 commits per second with small batches and 4.6 with large ones (simulated, S8). Batching hides this until **folding**, not committing, limits the write rate: when clients sent more than the assumed folding speed, the excess was refused and no limit was broken in 20 simulated loads.
 
 - Many branches don't add speed. Each branch gets a fair share of a batch.
-- Google Cloud Storage allows [one write per second](https://cloud.google.com/storage/quotas) to one object, so commits there would take over a second.
 - The way out is more namespaces. Several writers per namespace would need a new design.
 
 ## 14. The combined model
@@ -377,26 +423,46 @@ All results are from a cold build: store and binary deleted, `BLOOD_QUERY_V2_COL
 
 **Not in the model:** permissions (S5's own test had one shard and no branches), two claimants at once and `floor` (both in S7), merges and several branches (S4), shards, resharding, real time, retained snapshot expiry, more than one purge, reader or late upload at a time, root pages, and damaged data. Background jobs run one at a time in the main model and two at a time in the smaller one.
 
-## 15. Decisions still open
+## 15. Decisions and gates
 
-| # | Decision | Settled by |
-|---|---|---|
-| 1 | Do commits meet 500 ms at p99 on a real bucket, and does it behave as documented? | A bucket, a machine in the region, a spending limit |
-| 2 | Cluster and code sizes at 1M and 10M | S3's deferred runs, **before the file format is fixed** |
-| 3 | Is Blood stable for 8 hours, and with data larger than memory? | S2's deferred runs |
-| 4 | Should BM25 count only permitted documents (`strict`) by default? It adds up to 3.5 ms at p99, and closes a leak | The owner. S5 recommends yes |
-| 5 | Posting format, and a multi-vector index: in or out | Spike 6 |
-| 6 | Expansion on single-hop and human-written questions | S1's deferred runs |
-| 7 | The limits in section 13, above all folding speed | A folding prototype |
-| 8 | Is one commit stream enough? | The owner's expected write rate |
-| 9 | Must Google Cloud Storage run at full speed? | The owner |
-| 10 | Must a purge work with a versioned bucket, or may NormaDB require versioning to be off? | The owner |
-| 11 | May an operator declare a lost node's disk destroyed, to finish a purge? | The owner |
-| 12 | Root backups against a faulty writer: how many, and for how long | Proposal: hourly, for 7 days |
+### Decided on 2026-12-23
 
-**Assumptions awaiting the owner:** all shards of a namespace stay in one zone. A purge may leave records without a required link, flagged. A merge needs new approval if its target's content changed.
+| # | Decision | Why | Reopen if |
+|---|---|---|---|
+| 1 | One commit stream per namespace is enough | Batching hides the commit rate, and folding is the likelier limit (section 13) | One namespace must take more writes than folding can handle |
+| 2 | AWS S3 is the storage we support at full speed. Google Cloud Storage and R2 work with commits of 1 s or more | Both allow one write per second to one object | Fast commits there become a requirement. A numbered log avoids that limit |
+| 3 | No replicated log | Not needed for a 500 ms target | Gate C misses, or confirmed writes must return in a few ms and survive a lost node |
+| 4 | `strict` BM25 by default with ACLs | The default leaks how common a word is in hidden text | Gate B shows that it breaks the text budget |
+| 5 | No multi-vector index. MaxSim reranks 50 to 200 candidates | The spike plan allows an index only with proof of 2 points of nDCG@10, and there is none. Published results are mixed: [one study](https://arxiv.org/abs/2601.05200) reports comparable or better quality at over 24× the speed when a learned sparse search feeds the reranking. [Another](https://arxiv.org/html/2404.14989v1) finds that reranking BM25 results alone falls short of the best quality | Spike 6 measures a gain of 2 points. An index would be a new kind of part |
+| 6 | Text and sparse postings share one block layout | One reader and one compaction path. [Published work](https://arxiv.org/html/2405.01117) shows that small blocks with 8-bit maxima are fast for sparse vectors | Gate B |
+| 7 | No bucket versioning. An operator may declare a lost disk destroyed | A purge must be able to finish, and must say on whose word (section 7) | A customer must have versioning |
+| 8 | 24 hourly and 7 daily root backups | The same 7 days as hourly copies for a week, but far fewer replaced objects are kept | Storage cost is too high |
+| 9 | All shards in one zone, at most 16 | Section 11 | A namespace needs over 160M records, or must survive the loss of a zone without a pause |
+| 10 | A purge may leave a record without a required link, flagged | A data rule can't block a legal deletion | |
+| 11 | A merge needs new approval if its target's content changed | Reviewers approve a result, not only a change | Busy branches can't get merges through |
+| 12 | Deleted records stay readable in old snapshots | Otherwise history is incomplete (section 10) | The leak test finds a way around it |
+| 13 | Accept spike 5's two missed speed marks | Checks add at most 0.02 ms per query. The permitted set stays under 2 ms up to 750,000 ACLs per shard, which is now a limit (section 13). The pass marks themselves don't change | Real data has more ACLs per shard |
+| 14 | Retest spike 3's missed update mark in gate A, with more queries | It missed by 0.2 points on 200 queries, too few to tell | |
 
-**Settled:** `durable` is the default. A replicated log is out: it isn't needed for a 500 ms target (provisional, until decision 1). Learned fusion weights are in, as client input.
+Settled earlier: `durable` is the default, and learned fusion weights are an optional client input.
+
+### Gates
+
+The decisions above rest on small tests, simulations and published results. Each gate names what must not be fixed until it passes. **None has passed.**
+
+| Gate | Test and pass mark | Blocks | If it fails |
+|---|---|---|---|
+| **A. Vectors** | Spike 3's pass marks at 1M, then the winner at 10M | Vector part format | Change the stored settings first. If clusters themselves fail, redesign section 9 |
+| **B. Text and sparse** | Block skipping with `strict`, at 1M passages, within 5 ms p99. Then the rest of spike 6 | Posting and token formats | Run terms on several cores, then reconsider `strict` as the default |
+| **C. Real bucket** | Spike 7's pass marks, with rapid overwrites of one object and lost replies | Commit protocol | Numbered slots listed in the root (S7, alternative B) |
+| **D. Blood** | Spike 2's 8-hour run, and data larger than memory | Building the full engine | Narrow the design or wait for fixes, as spike 2 says. The file format doesn't depend on Blood |
+| **E. Folding** | A prototype that shows the real rate | The limits in section 13 | Lower the limits, or fold on several workers |
+| **F. Ontology** | At least 500 human questions, and single-hop questions with vectors | Any claim about ontology-aware ranking. **It doesn't block the engine**, because expansion is optional | The ontology keeps filters, answer types and data quality, and the vision's position changes |
+| **G. New rules** | The leak test and models, extended to every rule marked *untested* in sections 7, 8 and 10 | Release | Return to S5's stricter rule for deleted records |
+
+**Order:** D and A first, because they can change the most and need no outside account. Then C, which needs a bucket, a machine in its region and a spending limit. Then B and E. F can run beside any of them.
+
+**Safe to start now,** because no gate changes it: the benchmark suite, the ontology compiler, the simulated object store, the S3 client and the query API.
 
 ## 16. Invariants
 
@@ -429,8 +495,8 @@ All results are from a cold build: store and binary deleted, `BLOOD_QUERY_V2_COL
 | 23 | A replaced writer stops confirming `fast` writes within *L* | S7 simulation |
 | 24 | The root never exceeds its cap | S8 size test |
 | 25 | A query answers from one snapshot, within its lease, or fails | Untested as a whole |
-| 26 | An answer is the same as if hidden records didn't exist, with `strict` on. Known exceptions: timing, cluster shapes, and refused writes | S5 test, with exact vector search |
-| 27 | An old snapshot never shows more than current permissions allow | S5 test. Branches untested |
+| 26 | An answer is the same as if hidden records had never existed, with `strict` on. Known exceptions: timing, cluster shapes, and refused writes | S5 test, with exact vector search |
+| 27 | An old snapshot never shows more than current permissions allow | S5 test, with deleted records hidden. The new rule for them, and branches, are untested |
 | 28 | All shards of a query use one snapshot and one ACL table version | Untested |
 
 ## 17. Failures
@@ -444,14 +510,14 @@ All results are from a cold build: store and binary deleted, `BLOOD_QUERY_V2_COL
 | Writer pauses, is replaced, and wakes up | Its root write fails, and it stops. It may confirm `fast` writes for up to *L* | Those `fast` writes aren't committed | They are reported when it reads the root |
 | Two nodes claim at once | One wins. The other sees a higher epoch and stops | Nothing | None needed |
 | The reply to a root write is lost | The writer reads the root, and repeats the same bytes if it is unchanged | Nothing. Commits wait meanwhile | Automatic |
-| Bucket unreachable or throttled | No `durable` commits. `fast` goes on until its lag limit. Cached queries go on until their lease ends | Nothing | Commits resume |
+| Bucket unreachable or throttled | No `durable` commits. `fast` goes on until its lag limit. Running queries finish within their lease. New ones stop after 5 s, or at the end of the lease in a namespace without ACLs | Nothing | Commits and queries resume |
 | Upload lands after its writer was replaced | An object that nobody refers to | Nothing | A scan condemns it. A purge waits for it |
 | Reader pauses past its lease | The query fails with "snapshot expired" | That query | The client retries |
 | Clocks jump or disagree | Nothing. Only elapsed time is used, on one machine at a time | Nothing | None needed. Badly wrong clocks make the bucket refuse signed requests |
 | Local disk full | `fast` stops confirming. Caching stops | Nothing | Writes continue as `durable` |
 | Local disk lost | The cache is empty | `fast` writes not uploaded | The cache fills again |
 | Stored object damaged or missing | The checksum fails, and queries that need it fail | That object's data, unless the bucket has a copy | Alarm. Derived parts are rebuilt from records. Records come from a backup |
-| Root damaged by a software fault | Writes stop | Up to one hour, back to the last root backup | An operator restores a copy, with a higher epoch and all counters moved forward. Its objects still exist, because backup copies count for clean-up. *Untested* |
+| Root damaged by a software fault | Writes stop | Commits since the last root backup, up to one hour | An operator restores a copy, with a higher epoch and all counters moved forward. Its objects still exist, because backup copies count for clean-up. *Untested* |
 | Shard node lost | Queries that need it fail or wait | Nothing | Another node loads the shard from the bucket |
 | Folding or compaction falls behind | Limits are reached, and writes slow down | Nothing | Writes speed up as it catches up |
 | Takeover during a purge | The purge is in the root, and the new writer continues it | Nothing | Completion waits for the old writer's credentials and log |
@@ -474,3 +540,6 @@ All results are from a cold build: store and binary deleted, `BLOOD_QUERY_V2_COL
 | S5 rules apply at once, against immutable snapshots and 60 s leases | The table hangs off the root, not the snapshot. Readers stop starting queries after 5 s without a root check (section 10) |
 | S7 allows large batches to pile up, but S3 searches new vectors exactly | A limit on unfolded records (section 13) |
 | S2: one trap ends the process, against one writer per namespace | Workers in their own process. Every restart is a normal takeover (section 12) |
+| S5 hides deleted records in old snapshots, but the vision promises "what did the database say then?" | They stay visible under their last ACL (section 10) |
+| S5's `strict` changes statistics per caller, but fast text search relies on precomputed bounds | Bounds from (frequency, length) pairs (section 3) |
+| Queries could go on from cache for a full lease, but a revocation must arrive within 5 s | Only namespaces without ACLs go on (section 10) |

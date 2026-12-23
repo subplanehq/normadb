@@ -87,7 +87,7 @@ The planner estimates how many records pass the filters, then chooses:
 
 The first release includes every retrieval feature in this document: dense vectors, learned sparse vectors, BM25, filters, typed expansion, personalized PageRank, rank fusion, precise rescoring, MaxSim reranking and evidence.
 
-Learned fusion weights are supported as optional input. Clients train them outside NormaDB. One option is still open: a dedicated multi-vector index. A spike decides whether it is in or out before the design is locked.
+Learned fusion weights are supported as optional input. Clients train them outside NormaDB. A dedicated multi-vector index is out, unless spike 6 shows that it adds at least 2 points of nDCG@10 over MaxSim reranking.
 
 ## 4. Permissions
 
@@ -96,7 +96,7 @@ Learned fusion weights are supported as optional input. Clients train them outsi
 - Graph expansion checks the relation and the destination at every hop. A hidden node can't act as a bridge.
 - Counts, facets, `explain` and error messages cover only what the caller may see.
 
-**Known limit:** BM25 uses word statistics from the whole namespace, so rankings can reveal a little about hidden documents. A `strict` mode computes them from permitted documents only, at extra cost. Data that must be fully isolated belongs in its own namespace.
+**Known limit:** BM25 uses word statistics from the whole namespace, so rankings can reveal a little about hidden documents. A `strict` mode computes them from permitted documents only, at extra cost. It is on by default in namespaces that use permissions. Data that must be fully isolated belongs in its own namespace.
 
 ## 5. Storage
 
@@ -113,7 +113,9 @@ writes → log → in-memory index → immutable segments → object storage
 | **`durable`** (default) | The commit is in object storage | No confirmed write is lost |
 | **`fast`** | The commit is synced to the local disk | Writes not yet uploaded can be lost. The same is true if the writer is replaced |
 
-`fast` reports how far uploads are behind. Writes are grouped into shared commits in both modes. A replicated log would offer both speed and safety. The object storage spike decides whether it is in scope.
+`fast` reports how far uploads are behind. Writes are grouped into shared commits in both modes. A replicated log would offer both speed and safety, but isn't in scope, because `durable` should meet its 500 ms target without one. A test on a real bucket must confirm that.
+
+AWS S3 is the storage we support at full speed. Google Cloud Storage and Cloudflare R2 limit how often one object can be written, so `durable` commits there take a second or more.
 
 ### Segments
 
@@ -122,7 +124,7 @@ Each kind of data needs a different order on disk, so each has its own layout. T
 | Part | Ordered by |
 |---|---|
 | Vectors | Cluster |
-| Relations | Source entity and relation type, in both directions |
+| Relations | Entity and relation type, in both directions |
 | Text postings | Term |
 | Filters and permissions | Field and value, as Roaring bitmaps, plus range indexes for numbers and dates |
 | Records | Record ID |
@@ -146,7 +148,7 @@ A branch is a new manifest that points to existing segments, so creating one cop
 - **Many namespaces:** the main way to scale. Idle ones live only in object storage.
 - **Reads:** any number of stateless readers can serve a namespace.
 - **Writes:** each namespace has one active writer. A new writer takes a higher epoch in the manifest, which blocks the old one from committing.
-- **Large namespaces:** a namespace can be split into shards. Vector and text search shard easily. Graph expansion across shards is harder, so its design must be settled by a spike before the file format is fixed.
+- **Large namespaces:** a namespace can be split into shards. Vector and text search shard easily. Each relation is stored on the shard of the entity it leads to, so graph expansion needs one round trip per hop. A namespace has at most 16 shards of about 10M records, all in one zone.
 
 A replacement writer starts from object storage. In `fast` mode, it never silently replays writes left on a failed node. They are reported for recovery instead.
 
