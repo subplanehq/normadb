@@ -1,0 +1,132 @@
+/// Puts the shards' answers to one hop together. The result doesn't depend on how nodes are spread
+/// over shards, and nothing hidden can influence it, because shards never report hidden things.
+namespace norma.graph
+
+/// The relations followed for one node and step.
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    /// Position in `HopAsk.nodes`.
+    pub at: u64
+    /// Position in `HopAsk.steps`.
+    pub step: u64
+    /// Relations of this node and step that the caller may see, cut at the remaining budget.
+    pub degree: u64
+    /// Range in `Hop.edges`.
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Eq, Show)
+pub struct Hop {
+    /// For each frontier node, whether a shard confirmed that the caller may see it.
+    pub seen: Vec<bool>
+    pub slots: Vec<Slot>
+    pub edges: Vec<norma.core.Edge>
+    /// Visible relations that count against the budget. Never more than the budget.
+    pub read: u64
+    /// The budget ran out, so some visible relations weren't considered.
+    pub cut: bool
+}
+
+@derive(Copy)
+priv struct Cursor { count: u64, edge: u64 }
+
+/// Refuses a reply that would make `merge` read outside it, or break the order it relies on.
+priv fn well_formed(ask: norma.core.HopAsk, r: norma.core.HopReply) -> bool {
+    let last: u64 = 0
+    for i in 0..r.seen.len() {
+        if r.seen[i] >= ask.nodes.len() || (i > 0 && r.seen[i] <= last) { return false }
+        last = r.seen[i]
+    }
+    let slots = ask.nodes.len() * ask.steps.len()
+    let used: u64 = 0
+    for i in 0..r.counts.len() {
+        let c = r.counts[i]
+        if c.slot >= slots || (i > 0 && c.slot <= r.counts[i - 1].slot) { return false }
+        // Anything but `min(visible, limit)` edges means the shard lost some, unless the budget is smaller.
+        if c.edges != std.num.min(c.visible, ask.per_node) || c.edges > r.edges.len() - used { return false }
+        // Also refuses NaN, which would make the order meaningless.
+        for e in used..used + c.edges { if !(r.edges[e].score >= 0.0 && r.edges[e].score <= 1.0) { return false } }
+        for e in used + 1..used + c.edges { if order(r.edges[e - 1], r.edges[e]) is .Greater { return false } }
+        used += c.edges
+    }
+    used == r.edges.len()
+}
+
+/// Best first: higher score, then lower hash of the public ID. Record numbers only decide between two
+/// public IDs with the same hash.
+@inline
+pub fn order(a: norma.core.Edge, b: norma.core.Edge) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.tie != b.tie { a.tie.cmp(b.tie) } else { a.relation.cmp(b.relation) }
+}
+
+/// Several answers to one hop as one. A shard uses it for its parts and its tail, and `merge` for the
+/// shards. Counts stop just past the budget, where `merge` cuts them anyway.
+pub fn combine(ask: norma.core.HopAsk, replies: Vec<norma.core.HopReply>) -> norma.core.HopReply fails { norma.core.IndexError } {
+    let out = norma.core.HopReply { seen: [], counts: [], edges: [] }
+    let cursors: Vec<Cursor> = []
+    let most: u64 = 0
+    for i in 0..replies.len() {
+        if !well_formed(ask, replies[i]) { fail .Damaged(norma.core.Damaged { what: "shard $i sent a malformed answer" }) }
+        out.seen.append_copy(replies[i].seen)
+        most += replies[i].counts.len()
+        cursors.push(Cursor { count: 0, edge: 0 })
+    }
+    out.seen.sort_unstable()
+    out.seen.dedup()
+    let stop = ask.budget + 1
+    // Every round takes the lowest slot that is left, and at least one count, so `most` rounds are enough.
+    for _ in 0..most {
+        let slot = std.u64.MAX
+        for i in 0..replies.len() { if cursors[i].count < replies[i].counts.len() { slot = std.num.min(slot, replies[i].counts[cursors[i].count].slot) } }
+        if slot == std.u64.MAX { break }
+        let from = out.edges.len()
+        let visible: u64 = 0
+        let lists: u64 = 0
+        for i in 0..replies.len() {
+            let c = cursors[i]
+            if c.count >= replies[i].counts.len() || replies[i].counts[c.count].slot != slot { continue }
+            let n = replies[i].counts[c.count]
+            visible = std.num.min(stop, visible + std.num.min(stop, n.visible))
+            for e in c.edge..c.edge + n.edges { out.edges.push(replies[i].edges[e]) }
+            cursors[i] = Cursor { count: c.count + 1, edge: c.edge + n.edges }
+            lists += 1
+        }
+        if lists > 1 { std.slice.sort_unstable_by(mut out.edges.items.slice_mut(from, out.edges.len())) { a, b => order(a, b) } }
+        let edges = std.num.min(visible, ask.per_node)
+        out.edges.truncate(from + edges)
+        out.counts.push(norma.core.HopCount { slot, visible, edges })
+    }
+    out
+}
+
+/// Slots are taken in frontier order, then step order, until the budget is used up. The slot that
+/// crosses the budget keeps its best relations and its degree is cut, so a hub still gives an answer.
+///
+/// A shard may stop reading a frontier node once it counted `budget + 1` visible relations there. That
+/// can't change the result: degrees are cut at what is left of the budget, which is never more. Stopping
+/// one earlier could: with the budget used up exactly, the others would never learn that more was there.
+pub fn merge(ask: norma.core.HopAsk, replies: Vec<norma.core.HopReply>) -> Hop fails { norma.core.IndexError } {
+    let all = combine(ask, replies)?
+    let hop = Hop { seen: Vec.filled(ask.nodes.len(), false), slots: [], edges: [], read: 0, cut: false }
+    for at in all.seen { hop.seen[at] = true }
+    let width = ask.steps.len()
+    let next: u64 = 0
+    for c in all.counts {
+        let first = next
+        next += c.edges
+        let at = c.slot / width
+        // A frontier node that no shard confirmed is hidden or gone. It uses up nothing.
+        if !hop.seen[at] || c.visible == 0 { continue }
+        let degree = std.num.min(c.visible, ask.budget - hop.read)
+        if c.visible > degree { hop.cut = true }
+        if degree == 0 { continue }
+        let from = hop.edges.len()
+        for e in first..first + std.num.min(c.edges, degree) { hop.edges.push(all.edges[e]) }
+        hop.read += degree
+        hop.slots.push(Slot { at, step: c.slot % width, degree, from, to: hop.edges.len() })
+    }
+    hop
+}
