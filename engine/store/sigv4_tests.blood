@@ -1,0 +1,39 @@
+/// The worked examples in Amazon S3's signing guide.
+/// https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+namespace norma.store
+
+priv fn example(method: str, path: str, query: [Pair], move extra: Vec<Pair>, body: str) -> Signature {
+    let who: Credentials = Credentials { access_key: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let payload_hash: str = sha256_hex(std.bytes.of_str(body))
+    extra.push(pair("Host", "examplebucket.s3.amazonaws.com"))
+    extra.push(pair("x-amz-content-sha256", payload_hash))
+    extra.push(pair("x-amz-date", "20130524T000000Z"))
+    let r: Unsigned = Unsigned { method: method.clone(), path: encode_path(path), query: encode_query(query), headers: extra, payload_hash }
+    sign(who, "us-east-1", r, "20130524T000000Z")
+}
+
+test "S3 example: range GET" {
+    let got: Signature = example("GET", "/test.txt", [], [pair("Range", "bytes=0-9")], "")
+    assert got.hex == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert got.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+}
+
+test "S3 example: PUT with a dollar sign in the key" {
+    let extra: Vec<Pair> = [pair("Date", "Fri, 24 May 2013 00:00:00 GMT"), pair("x-amz-storage-class", "REDUCED_REDUNDANCY")]
+    assert example("PUT", "/test$$file.text", [], extra, "Welcome to Amazon S3.").hex == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+}
+
+test "S3 example: GET lifecycle" {
+    assert example("GET", "/", [pair("lifecycle", "")], [], "").hex == "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+}
+
+test "S3 example: list objects" {
+    assert example("GET", "/", [pair("prefix", "J"), pair("max-keys", "2")], [], "").hex == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+test "the condition of a write is covered by the signature" {
+    let a: Signature = example("PUT", "/ns/root", [], [pair("If-Match", "\"1\"")], "x")
+    let b: Signature = example("PUT", "/ns/root", [], [pair("If-Match", "\"2\"")], "x")
+    assert a.canonical.contains("host;if-match;")
+    assert a.hex != b.hex
+}

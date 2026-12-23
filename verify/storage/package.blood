@@ -1,0 +1,13 @@
+/// Runs the S3 client against a real server: see main.blood.
+Package {
+    name: "norma.verify.storage"
+    version: "0.1.0"
+    entry: "norma.verify.storage.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../../engine/core" } }
+        Dep { name: "norma.host", source: .Path { path: "../../engine/host" }, caps: [.Clock, .Random] }
+        Dep { name: "norma.store", source: .Path { path: "../../engine/store" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
