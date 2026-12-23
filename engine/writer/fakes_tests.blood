@@ -82,10 +82,10 @@ layer norma.core.TextIndex.Fake: norma.core.TextIndex needs { norma.core.ObjectS
 
 priv fn filter_rows(rows: Vec<norma.core.Row>, f: norma.core.Filter) -> norma.core.RecordSet {
     let out = norma.core.RecordSet.new()
-    let .Is { field, value, .. } = f else { return out }
+    let wanted: str = match f { .Is { field, value, .. } | .Contains { field, value } => "$field=${std.text.show(value)}", _ => return out }
     for r in rows {
         let .Some(x) = r.record else { continue }
-        for p in x.properties { if "properties.${p.name}" == field && p.value == value { let _ = out.insert(r.rec) } }
+        for p in x.properties { for k in value_keys(p).items_view() { if "properties.$k" == wanted { let _ = out.insert(r.rec) } } }
     }
     out
 }

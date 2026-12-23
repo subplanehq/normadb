@@ -44,11 +44,26 @@ pub fn Overlay.replaces(o: Overlay, rec: norma.core.RecNo) -> bool { o.recs.cont
 /// The same for index scans: deleted records are absent, and changed ones are marked as in the tail.
 pub fn Overlay.marks(o: Overlay) -> view norma.core.TailAcls from { o } { o.marks }
 
-priv fn value_key(p: norma.core.Property) -> str { "${p.name}=${std.text.show(p.value)}" }
+priv fn value_key(name: str, value: norma.core.Value) -> str { "$name=${std.text.show(value)}" }
+
+/// The keys of a property. Uniqueness counts item by item, so a list has one for each item.
+priv fn value_keys(p: norma.core.Property) -> Set<str> {
+    let out: Set<str> = Set.new()
+    match p.value {
+        .Texts(v) => { for x in v { let _ = out.insert(value_key(p.name, .Text(x.clone()))) } },
+        .Ints(v) => { for x in v { let _ = out.insert(value_key(p.name, .Int(x))) } },
+        .Reals(v) => { for x in v { let _ = out.insert(value_key(p.name, .Real(x))) } },
+        .Bools(v) => { for x in v { let _ = out.insert(value_key(p.name, .Bool(x))) } },
+        .Dates(v) => { for x in v { let _ = out.insert(value_key(p.name, .Date(x))) } },
+        .Times(v) => { for x in v { let _ = out.insert(value_key(p.name, .Time(x))) } },
+        _ => { let _ = out.insert(value_key(p.name, p.value)) },
+    }
+    out
+}
 
 /// Live records here with this property value.
 pub fn Overlay.holders(o: Overlay, name: str, value: norma.core.Value) -> Vec<norma.core.PublicId> {
-    o.values.get_cloned(value_key(norma.core.Property { name: name.clone(), value: value.clone() })) ?? []
+    o.values.get_cloned(value_key(name, value)) ?? []
 }
 
 priv fn drop_from(mut m: Map<norma.core.PublicId, Vec<norma.core.PublicId>>, k: norma.core.PublicId, id: norma.core.PublicId) {
@@ -62,7 +77,7 @@ priv fn index(mut o: Overlay, r: norma.core.Record) {
         o.links.push_entry(k.source.clone(), r.id.clone())
         if k.destination != k.source { o.links.push_entry(k.destination.clone(), r.id.clone()) }
     }
-    for p in r.properties { o.values.push_entry(value_key(p), r.id.clone()) }
+    for p in r.properties { for key in value_keys(p).items_view() { o.values.push_entry(key.clone(), r.id.clone()) } }
 }
 
 priv fn unindex(mut o: Overlay, r: norma.core.Record) {
@@ -71,10 +86,11 @@ priv fn unindex(mut o: Overlay, r: norma.core.Record) {
         if k.destination != k.source { drop_from(mut o.links, k.destination, r.id) }
     }
     for p in r.properties {
-        let key = value_key(p)
-        let left = o.values.get_cloned(key) ?? []
-        left.retain { x => x != r.id }
-        if left.is_empty() { let _ = o.values.remove(key) } else { o.values.insert(key, left) }
+        for key in value_keys(p).items_view() {
+            let left = o.values.get_cloned(key) ?? []
+            left.retain { x => x != r.id }
+            if left.is_empty() { let _ = o.values.remove(key) } else { o.values.insert(key.clone(), left) }
+        }
     }
 }
 

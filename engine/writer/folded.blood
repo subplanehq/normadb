@@ -209,12 +209,14 @@ pub fn Scene.links(s: Scene, id: norma.core.PublicId) -> Vec<norma.core.PublicId
     out
 }
 
-/// Live records with this value of a property.
-pub fn Scene.holders(s: Scene, name: str, value: norma.core.Value) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.IndexError } {
+/// Live records with this value of a property, or with it as an item if the property holds a list.
+pub fn Scene.holders(s: Scene, name: str, value: norma.core.Value, many: bool) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.IndexError } {
     let out = s.overlay.holders(name, value)
     let deadline = soon()
     for v in s.folded.views {
-        let set = norma.core.TextIndex.filter(v, .Is { field: "properties.$name", op: .Eq, value: value.clone() }, deadline)?
+        let field = "properties.$name"
+        let f: norma.core.Filter = if many { .Contains { field, value: value.clone() } } else { .Is { field, op: .Eq, value: value.clone() } }
+        let set = norma.core.TextIndex.filter(v, f, deadline)?
         let recs: Vec<norma.core.RecNo> = []
         for r in set.to_vec() { if !s.overlay.replaces(r) { recs.push(r) } }
         if recs.is_empty() { continue }
@@ -232,6 +234,6 @@ pub layer norma.core.Neighbourhood.In(s: Scene): norma.core.Neighbourhood needs 
     fn relation_count(id: norma.core.PublicId, step: norma.core.Step) -> u64 fails { norma.core.IndexError } { s.count(id, step)? }
     fn unique_holders(property: norma.core.PropNo, value: norma.core.Value) -> Vec<norma.core.PublicId> fails { norma.core.IndexError } {
         let .Some(p) = s.folded.ontology.property(property) else { return [] }
-        s.holders(p.name, value)?
+        s.holders(p.name, value, p.many)?
     }
 }

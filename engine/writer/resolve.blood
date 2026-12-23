@@ -19,7 +19,7 @@ pub struct Accepted {
 pub struct Ground {
     pub folded: view Folded
     pub purges: view Vec<Tomb>
-    pub acls: view Map<str, norma.core.AclNo>
+    pub acls: view norma.permissions.AclTable
     pub settings: view norma.core.Settings
     pub next_record: u64
 }
@@ -208,7 +208,7 @@ priv fn store_as(mut o: Overlay, g: Ground, old: Option<Found>, new: norma.core.
     check_vectors(g.settings, r, n, mut k.bad)
     let acl = norma.core.NOBODY
     if r.acl is .Some(name) {
-        match g.acls.get_cloned(name) {
+        match g.acls.find(name) {
             .Some(a) => { acl = a },
             .None => k.bad.push(violation(n, r.id, "unknown_acl", "there is no access list $name", "acl")),
         }
@@ -242,7 +242,7 @@ priv fn drop_row(mut o: Overlay, g: Ground, f: Found, n: u32, mut k: Work) {
             source: norma.core.RecNo.of(0), destination: norma.core.RecNo.of(0),
         },
     }
-    let acl = if f.record.acl is .Some(name) { g.acls.get_cloned(name) ?? norma.core.NOBODY } else { norma.core.NOBODY }
+    let acl = if f.record.acl is .Some(name) { g.acls.find(name) ?? norma.core.NOBODY } else { norma.core.NOBODY }
     k.put(mut o, norma.core.Row { rec: f.rec, id, type_no, acl, record: .None }, n)
 }
 

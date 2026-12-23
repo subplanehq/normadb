@@ -85,7 +85,7 @@ pub struct Node {
     priv overlays: Vec<Overlay>
     priv folds: Vec<Folded>
     priv tombs: Vec<Tomb>
-    priv acls: Map<str, norma.core.AclNo>
+    priv acls: norma.permissions.AclTable
     priv acls_from: Option<norma.core.ObjectRef>
     /// The next free record number, counting writes that aren't committed yet.
     priv next_record: u64

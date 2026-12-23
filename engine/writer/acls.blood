@@ -1,6 +1,8 @@
 /// Access list names, as the current table has them.
 namespace norma.writer
 
-pub fn acl_names(ns: str, table: Option<norma.core.ObjectRef>) -> Map<str, norma.core.AclNo> needs { norma.core.ObjectStore } fails { norma.core.Fault } {
-    Map.new()
+priv fn acl_names(ns: str, table: Option<norma.core.ObjectRef>) -> norma.permissions.AclTable needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    let .Some(r) = table else { return norma.permissions.AclTable.new() }
+    let bytes = stored_fault(try fetch(ns, r))?
+    (try norma.permissions.AclTable.decode(bytes)).ok() ?? fail norma.core.Fault.of(.DamagedObject, "the access list table is damaged")
 }

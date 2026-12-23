@@ -120,7 +120,7 @@ priv fn open_node(ns: str, config: Config, me: norma.core.Id128, stored: norma.c
     let n = Node {
         ns: ns.clone(), config: config.clone(), me, root, stored: stored.clone(), etag: etag.clone(), proven,
         ids: IdTable.new(sip_key(secret)), pages: [], loose: [], desks: [], overlays: [], folds: [],
-        tombs: [], acls: Map.new(), acls_from: .None, next_record: stored.counters.next_record,
+        tombs: [], acls: norma.permissions.AclTable.new(), acls_from: .None, next_record: stored.counters.next_record,
         queue: [], held: [], commands: [], flight: [], log: [], replies: [], last_sent: 0,
         times: [(stored.seq, norma.core.Timer.now_ns())], closing: false, lost: .None, stuck: "",
     }
