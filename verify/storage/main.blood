@@ -1,0 +1,171 @@
+/// Checks a real S3-compatible server against everything `norma.core.ObjectStore` promises. It
+/// leaves the bucket as it found it, unless a check fails.
+///
+///     storage ENDPOINT BUCKET
+///
+/// Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
+/// `run.sh` starts RustFS and SeaweedFS and runs it on both.
+namespace norma.verify.storage
+
+struct Broken { what: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn must(ok: bool, what: str) fails { Broken } { if !ok { fail Broken { what: what.clone() } } }
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn filled(n: u64, seed: u64) -> Vec<u8> { std.Vec.from_fn(n) { i => ((i * 31 + i / 256 + seed) % 256).to_u8() } }
+
+priv fn objects(at: str) needs { norma.core.ObjectStore } fails { Broken, norma.core.StoreError } {
+    let key: str = "$at/odd name+&=%~$$'()!*,:@"
+    let body: Vec<u8> = filled(100_000, 1)
+    let etag: str = norma.core.ObjectStore.put(key, body, .Absent)?
+    let all: norma.core.Object = norma.core.ObjectStore.get(key, .All)?
+    must(all.body == body && all.etag == etag && all.size == 100_000, "a read returns what was written")?
+    for (range, from, to) in [
+        (norma.core.ByteRange.From { start: 0, len: 1 }, 0u64, 1u64),
+        (.From { start: 99_990, len: 50 }, 99_990, 100_000),
+        (.From { start: 100_000, len: 5 }, 100_000, 100_000),
+        (.From { start: 200_000, len: 5 }, 100_000, 100_000),
+        (.From { start: 7, len: 0 }, 7, 7),
+        (.Last { len: 10 }, 99_990, 100_000),
+        (.Last { len: 1_000_000 }, 0, 100_000),
+    ] {
+        let o: norma.core.Object = norma.core.ObjectStore.get(key, range)?
+        must(o.body == body.slice(from, to) && o.size == 100_000 && o.etag == etag, "range $range")?
+    }
+    let m: norma.core.Meta = norma.core.ObjectStore.head(key)?
+    must(m.etag == etag && m.size == 100_000, "head")?
+    must(norma.core.ObjectStore.get_if_changed(key, etag)? is .None, "an unchanged object isn't sent again")?
+    let next: str = norma.core.ObjectStore.put(key, bytes("new"), .Match { etag: etag.clone() })?
+    must(next != etag, "new contents have a new etag")?
+    must(norma.core.ObjectStore.get_if_changed(key, etag)? is .Some(_), "a changed object is sent")?
+    must((try norma.core.ObjectStore.put(key, bytes("x"), .Match { etag: etag.clone() })) is .Err(.Refused), "a stale etag is refused")?
+    must((try norma.core.ObjectStore.put(key, bytes("x"), .Absent)) is .Err(.Refused), "a taken name is refused")?
+    norma.core.ObjectStore.put("$at/empty", [], .Absent)?
+    let empty: norma.core.Object = norma.core.ObjectStore.get("$at/empty", .All)?
+    must(empty.body.len() == 0 && empty.size == 0, "an empty object")?
+    must(norma.core.ObjectStore.get("$at/empty", .Last { len: 5 })?.body.len() == 0, "the end of an empty object")?
+    norma.core.ObjectStore.delete(key)?
+    norma.core.ObjectStore.delete(key)?
+    norma.core.ObjectStore.delete("$at/empty")?
+    must((try norma.core.ObjectStore.get(key, .All)) is .Err(.Missing), "a deleted object is missing")?
+    must((try norma.core.ObjectStore.head(key)) is .Err(.Missing), "head of a deleted object")?
+}
+
+priv fn listing(at: str) needs { norma.core.ObjectStore } fails { Broken, norma.core.StoreError } {
+    // Names whose order differs between bytes, folders and letters without case.
+    let keys: Vec<str> = ["$at/l/1/a", "$at/l/1/b", "$at/l/1-x", "$at/l/10", "$at/l/B", "$at/l/a", "$at/l/a&b", "$at/l/a.b/c", "$at/l/a/b"]
+    for k in keys { norma.core.ObjectStore.put(k, bytes(k), .Absent)? }
+    let sorted: Vec<str> = keys.clone()
+    sorted.sort()
+    for limit in [1u64, 2, 4, 1000] {
+        let seen: Vec<str> = []
+        let after: str = ""
+        loop {
+            let page: norma.core.Listing = norma.core.ObjectStore.list("$at/l/", after, limit)?
+            must(page.items.len() <= limit, "a page is no longer than asked for")?
+            for i in page.items {
+                must(i.size == i.key.len(), "sizes in a listing")?
+                must(i.etag == norma.core.ObjectStore.head(i.key)?.etag, "etags in a listing")?
+                seen.push(i.key.clone())
+            }
+            let .Some(next) = page.next else { break }
+            after = next.clone()
+        }
+        must(seen == sorted, "pages of $limit give $seen")?
+    }
+    must(norma.core.ObjectStore.list("$at/none/", "", 10)?.items.len() == 0, "an empty listing")?
+    for k in keys { norma.core.ObjectStore.delete(k)? }
+    must(norma.core.ObjectStore.list("$at/l/", "", 10)?.items.len() == 0, "deleted objects leave the listing")?
+}
+
+priv fn uploads(at: str) needs { norma.core.ObjectStore, norma.core.Timer } fails { Broken, norma.core.StoreError } {
+    let key: str = "$at/u/big"
+    let part: u64 = 5_242_880
+    let body: Vec<u8> = filled(part * 2 + 1000, 9)
+    let etag: str = norma.store.put_new_parts(key, body, part, 3)?
+    let back: norma.core.Object = norma.core.ObjectStore.get(key, .All)?
+    must(back.body == body && back.etag == etag, "an object in parts")?
+    let mid: norma.core.Object = norma.core.ObjectStore.get(key, .From { start: part - 5, len: 10 })?
+    must(mid.body == body.slice(part - 5, part + 5), "a range across two parts")?
+    let id: str = norma.core.ObjectStore.start_upload(key)?
+    let tag: str = norma.core.ObjectStore.put_part(key, id, 1, bytes("replaced"))?
+    let open: norma.core.Uploads = norma.core.ObjectStore.list_uploads("$at/u/", .None, 10)?
+    must(open.items.any({ u => u.id == id && u.key == key }), "an unfinished upload is listed")?
+    must(!((try norma.core.ObjectStore.finish_upload(key, id, [tag], .Absent)) is .Ok(_)), "joining parts obeys If-None-Match")?
+    must(norma.core.ObjectStore.head(key)?.etag == etag, "a refused upload changes nothing")?
+    norma.core.ObjectStore.abort_upload(key, id)?
+    norma.core.ObjectStore.abort_upload(key, id)?
+    must(norma.core.ObjectStore.list_uploads("$at/u/", .None, 10)?.items.len() == 0, "a dropped upload leaves the list")?
+    norma.core.ObjectStore.delete(key)?
+}
+
+/// Overwrites one object many times in a row, like the root, and reports how long it took.
+priv fn overwrites(at: str) needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Stdio } fails { Broken, norma.core.StoreError } {
+    let key: str = "$at/root"
+    for size in [32_768u64, 262_144] {
+        let took: Vec<i64> = []
+        let etag: str = norma.core.ObjectStore.put(key, filled(size, 0), .Always)?
+        for i in 1..201u64 {
+            let body: Vec<u8> = filled(size, i)
+            let start: i64 = norma.core.Timer.now_ns()
+            etag = norma.core.ObjectStore.put(key, body, .Match { etag: etag.clone() })?
+            took.push(norma.core.Timer.now_ns() - start)
+        }
+        must(norma.core.ObjectStore.get(key, .All)?.body == filled(size, 200), "the last overwrite wins")?
+        took.sort()
+        say("  200 overwrites of ${size / 1024} KiB: p50 ${took[99] / 1000} us, p99 ${took[197] / 1000} us")
+    }
+    norma.core.ObjectStore.delete(key)?
+}
+
+priv fn run_all() needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Stdio } fails { Broken, norma.core.StoreError, norma.store.Unfit } {
+    let at: str = "norma-check/d/0/${norma.core.Timer.random().to_hex()}"
+    objects(at)?
+    say("  objects and ranges: ok")
+    listing(at)?
+    say("  listing: ok")
+    uploads(at)?
+    say("  uploads in parts: ok")
+    norma.store.check_bucket("$at/startup")?
+    say("  startup check: ok")
+    overwrites(at)?
+    must(norma.core.ObjectStore.list("$at/", "", 10)?.items.len() == 0, "nothing is left behind")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, norma.core.Timer.Live } {
+        let args: Vec<str> = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: storage ENDPOINT BUCKET")
+            return 2
+        }
+        let who: norma.store.Credentials = norma.store.Credentials {
+            access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+            secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "",
+            token: std.sys.Env.var("AWS_SESSION_TOKEN") ?? "",
+        }
+        let area: str = std.sys.Env.var("AWS_REGION") ?? "us-east-1"
+        let c: norma.store.S3Config = norma.store.S3Config { endpoint: args[0].clone(), bucket: args[1].clone(), who, area }
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), norma.store.S3(move c) } {
+            try {
+                run_all()?
+                0
+            } catch {
+                Broken { what } => { say("  BROKEN: $what"); 1 },
+                norma.store.Unfit.Versioned => { say("  UNFIT: the bucket has versioning"); 1 },
+                norma.store.Unfit.Locked => { say("  UNFIT: the bucket has Object Lock"); 1 },
+                norma.store.Unfit.Wrong { what } => { say("  UNFIT: $what"); 1 },
+                norma.store.Unfit.Unclear { what } => { say("  UNCLEAR: $what"); 1 },
+                norma.core.StoreError.Unknown { detail } => { say("  FAILED: unknown outcome, $detail"); 1 },
+                norma.core.StoreError.NotApplied { detail } => { say("  FAILED: not applied, $detail"); 1 },
+                norma.core.StoreError.Denied { detail } => { say("  FAILED: denied, $detail"); 1 },
+                norma.core.StoreError.Damaged { detail } => { say("  FAILED: bad reply, $detail"); 1 },
+                norma.core.StoreError.Missing => { say("  FAILED: missing"); 1 },
+                norma.core.StoreError.Refused => { say("  FAILED: refused"); 1 },
+            }
+        }
+    }
+}

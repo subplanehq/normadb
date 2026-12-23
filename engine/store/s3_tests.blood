@@ -1,5 +1,5 @@
 /// What the client makes of replies, without a server. Tests against real servers are in
-/// `engine/store_check`.
+/// `verify/storage`.
 namespace norma.store
 
 priv fn config() -> S3Config {
