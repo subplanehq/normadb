@@ -28,6 +28,8 @@ Each namespace has one small **head** object. Every commit overwrites it with a 
 
 These are bounded and random tests, not a proof.
 
+All results below come from cold builds (`BLOOD_QUERY_V2_COLD=1`, old build outputs deleted), because Blood 0.0.19 rebuilds can run old code.
+
 | Test | Extent | Broken rules |
 |---|---|---|
 | Random schedules with 3 nodes, 10 requests and 700 steps | Seeds 0 to 999,999. They include 1.27M crashes, 2.45M takeovers and 699K head writes that were applied but whose reply never reached the writer | 0 |

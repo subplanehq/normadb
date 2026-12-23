@@ -168,6 +168,7 @@ Large batches are where B wins: they cost us one extra `PUT` in latency. If a re
 | `estimate.py` | Latency and cost estimate from published numbers |
 
 ```sh
+export BLOOD_QUERY_V2_COLD=1                   # rebuilds can run old code without it
 ~/.blood/bin/blood test                        # about 10 s
 ./build.sh && S=~/.cache/normadb-spikes/07/sim
 $S seeds 0 1000000 700                       # first seed, count, steps

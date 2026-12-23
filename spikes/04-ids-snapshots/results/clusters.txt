@@ -1,0 +1,42 @@
+clusters Bug.None: complete, states=213336 edges=2057447 depth=19
+clusters Bug.SplitsInPlace: violated clusters I11 custom:a live vector can't be found
+    Act.Add { br: 0, vec: 0 }
+    Act.StartSplit { br: 0, cluster: 0 }
+    Act.Branch
+    Act.CommitSplit
+
+clusters Bug.NumbersPerBranch: violated clusters I12 custom:a cluster number names two centroids
+    Act.Add { br: 0, vec: 0 }
+    Act.StartSplit { br: 0, cluster: 0 }
+    Act.CommitSplit
+    Act.Dissolve { br: 0, cluster: 2 }
+    Act.StartSplit { br: 0, cluster: 1 }
+    Act.CommitSplit
+
+clusters Bug.SplitForgetsNewWrites: violated clusters I11 custom:a live vector can't be found
+    Act.Add { br: 0, vec: 0 }
+    Act.StartSplit { br: 0, cluster: 0 }
+    Act.Add { br: 0, vec: 1 }
+    Act.CommitSplit
+
+clusters Bug.SplitRevivesDeletes: violated clusters I11 custom:a deleted vector is found
+    Act.Add { br: 0, vec: 0 }
+    Act.StartSplit { br: 0, cluster: 0 }
+    Act.Remove { br: 0, vec: 0 }
+    Act.CommitSplit
+
+clusters Bug.MergeKeepsSourceEntries: violated clusters I11 custom:a live vector can't be found
+    Act.Branch
+    Act.Add { br: 0, vec: 0 }
+    Act.StartSplit { br: 0, cluster: 0 }
+    Act.CommitSplit
+    Act.Merge { from: 0 }
+
+clusters Bug.MoveLeavesNoEntry: violated clusters I11 custom:a live vector can't be found
+    Act.Add { br: 0, vec: 1 }
+    Act.Add { br: 0, vec: 2 }
+    Act.StartSplit { br: 0, cluster: 0 }
+    Act.CommitSplit
+    Act.StartSplit { br: 0, cluster: 2 }
+    Act.CommitSplit
+

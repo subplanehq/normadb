@@ -1,6 +1,6 @@
 # Blood 0.0.19 findings from spike 4
 
-No compiler crash and no wrong answer. `verify` explored 13.2 million states in 37 to 81 seconds on this shared machine.
+No compiler crash, and no wrong answer noticed. We didn't hit the four compiler bugs in [spike 2's findings](../02-blood-server/BLOOD-FINDINGS.md): cold builds gave the same results, and a search of our code found none of the other three patterns in a form that changes a result. `verify` explored 13.2 million states in 37 to 81 seconds on this shared machine.
 
 | # | Finding | Workaround |
 |---|---|---|

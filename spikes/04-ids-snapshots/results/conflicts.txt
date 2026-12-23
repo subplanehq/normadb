@@ -1,0 +1,105 @@
+1. Two agents correct the same job title
+    source edit  set person:ana | title=Chief Risk Officer
+    target edit  set person:ana | title=Head of Compliance
+    valid alone  source yes, target yes
+
+CONFLICT  person:ana  `title` was changed on both sides
+    base    "Risk Lead"
+    source  "Chief Risk Officer"
+    target  "Head of Compliance"
+
+2. One side deletes a duplicate, the other enriches it
+    source edit  del person:cy
+    target edit  set person:cy | phone=+33 1 55 00 12
+    valid alone  source yes, target yes
+
+CONFLICT  person:cy  was deleted on one side and changed on the other
+    source  deleted it
+    target  phone: (none) -> "+33 1 55 00 12"
+
+3. Both sides create the same company with different facts
+    source edit  add company initech | name=Initech; country=US
+    source edit  link company:initech owned_by person:bo
+    target edit  add company initech | name=Initech; country=IE
+    target edit  link company:initech owned_by person:ana
+    valid alone  source yes, target yes
+
+CONFLICT  company:initech  was created on both sides with a different `country`
+    base    (none)
+    source  "US"
+    target  "IE"
+
+4. Each side finds a different employer for the same person
+    source edit  link person:cy works_at company:acme
+    target edit  link person:cy works_at company:globex
+    valid alone  source yes, target yes
+
+INVALID   person:cy  person may have at most 1 `works_at`, and would have 2
+    target  has person:cy -works_at-> company:globex
+    source  has person:cy -works_at-> company:acme
+
+5. One side removes a dissolved company, the other adds an employee to it
+    source edit  del company:hooli -owned_by-> person:ana
+    source edit  del company:hooli
+    target edit  link person:cy works_at company:hooli
+    valid alone  source yes, target yes
+
+INVALID   person:cy -works_at-> company:hooli  `works_at` must lead to an existing company
+    target  has person:cy -works_at-> company:hooli
+    source  deleted company:hooli
+
+6. The same email is given to two different people
+    source edit  set person:bo | email=info@acme.com
+    target edit  set person:cy | email=info@acme.com
+    valid alone  source yes, target yes
+
+INVALID   person:bo  `email` must be unique for person
+    source  person:bo has info@acme.com
+    target  person:cy has info@acme.com
+
+7. Each side removes a different owner, which leaves none
+    source edit  del company:acme -owned_by-> person:ana
+    target edit  del company:acme -owned_by-> person:bo
+    valid alone  source yes, target yes
+
+INVALID   company:acme  company needs at least 1 `owned_by`, and would have 0
+    target  removed company:acme -owned_by-> person:bo
+    source  removed company:acme -owned_by-> person:ana
+
+8. One side corrects a type, the other links to it as before
+    source edit  del company:hooli -owned_by-> person:ana
+    source edit  type company:hooli | venue
+    target edit  link person:cy works_at company:hooli
+    valid alone  source yes, target yes
+
+INVALID   person:cy -works_at-> company:hooli  `works_at` must lead to an existing company
+    target  has person:cy -works_at-> company:hooli
+    source  changed the type of company:hooli to venue
+
+9. A stricter ontology meets a record written under the old one
+    source edit  ontology
+    source edit  set company:hooli | source=press release
+    target edit  add company umbrella | name=Umbrella
+    target edit  link company:umbrella owned_by person:cy
+    valid alone  source yes, target yes
+
+INVALID   company:umbrella  company needs `source` (ontology v2)
+    target  has company:umbrella without `source`
+
+10. Access to a relation is narrowed on one side and widened on the other
+    source edit  set person:ana -works_at-> company:acme | readers=legal
+    target edit  set person:ana -works_at-> company:acme | readers=legal, sales, partners
+    valid alone  source yes, target yes
+
+CONFLICT  person:ana -works_at-> company:acme  `readers` was changed on both sides
+    base    "legal, sales"
+    source  "legal"
+    target  "legal, sales, partners"
+
+11. Clean merge: different properties of one person
+    source edit  set person:ana | title=Chief Risk Officer
+    target edit  set person:ana | phone=+44 20 7946 0
+    valid alone  source yes, target yes
+
+MERGED    1 changed record
+

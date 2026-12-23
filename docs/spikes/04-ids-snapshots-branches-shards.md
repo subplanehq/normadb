@@ -6,6 +6,8 @@
 
 **Setup:** i5-10500T shared with other jobs, Blood 0.0.19, synthetic data, fixed seeds. `spikes/04-ids-snapshots/run.sh` rebuilds and reruns everything. The [design](../../spikes/04-ids-snapshots/DESIGN.md) has the details, invariants and flaws. The [protocol](../../spikes/04-ids-snapshots/PROTOCOL.md) has the assumptions, and raw output is in `results/`.
 
+All results come from cold builds (`BLOOD_QUERY_V2_COLD=1`), because a normal Blood rebuild can keep running old code. They match the earlier builds exactly.
+
 ## Result
 
 | Pass mark | Verdict | Evidence |

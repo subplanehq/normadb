@@ -2,3 +2,70 @@
 blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)
 cold build: BLOOD_QUERY_V2_COLD=1, .blood and old binary deleted first
 $ sim seeds 0 1000000 700
+seeds 0..1000000 broken 0
+commits=5985847 lost_after_success=698900 late_head_refused=552463 late_data_landed=85147 resolved=1009941 resent=397655 takeovers=2449867 fenced=680628 crashes=1265642 deleted=1090957 repeat=1597771 expired=1757134 folds=486151 fast=1788241 replayed=9225 reported=23281
+
+real	1m15.146s
+user	1m14.935s
+sys	0m0.000s
+$ sim mutants 5000 500
+Fault.NoIfMatch: "inv 2" first at seed 1, broke it in 1210 seeds, any rule in 2777
+Fault.RebaseUnknown: "inv 5" first at seed 0, broke it in 1555 seeds, any rule in 1555
+Fault.RebaseFenced: "inv 2" first at seed 0, broke it in 1568 seeds, any rule in 1654
+Fault.TimeoutIsSuccess: "inv 6" first at seed 0, broke it in 1368 seeds, any rule in 1368
+Fault.TimeoutIsFailure: "a write reported as failed" first at seed 12, broke it in 625 seeds, any rule in 655
+Fault.AckOnUpload: "inv 6" first at seed 4, broke it in 3553 seeds, any rule in 3553
+Fault.HeadBeforeData: "inv 3" first at seed 0, broke it in 2544 seeds, any rule in 2544
+Fault.LoadBeforeClaim: "inv 4" first at seed 4, broke it in 304 seeds, any rule in 314
+Fault.ForgetIds: "inv 5" first at seed 3, broke it in 569 seeds, any rule in 569
+Fault.NoFloorCheck: "inv 5" first at seed 17, broke it in 19 seeds, any rule in 19
+Fault.CleanByAge: "inv 3" first at seed 26, broke it in 202 seeds, any rule in 579
+Fault.SharedNames: "inv 3" first at seed 20, broke it in 813 seeds, any rule in 984
+Fault.LeaseFromReply: "inv 9" first at seed 2144, broke it in 3 seeds, any rule in 3
+Fault.FloorPassesFast: "inv 8" first at seed 150, broke it in 42 seeds, any rule in 42
+Fault.OldFloor: "inv 8" first at seed 502, broke it in 15 seeds, any rule in 15
+Fault.FreshBase: "inv 5" first at seed 17, broke it in 19 seeds, any rule in 19
+$ sim crashes
+crash runs 384 broken 0
+$ sim model 2 2 20000000
+all 38416 states, 222110 edges, depth 24
+Bug.NoIfMatch (expects inv 2): core breaks fence custom:inv 2 after 4 steps
+Bug.UnknownIsSuccess (expects inv 6): core breaks durable custom:inv 6 after 4 steps
+Bug.AddAgain (expects inv 5): core breaks once custom:inv 5 after 7 steps
+Bug.HeadBeforeData (expects inv 3): core breaks objects custom:inv 3 after 5 steps
+Bug.CleanAny (expects inv 3): core breaks objects custom:inv 3 after 9 steps
+$ sim model 3 1 20000000
+all 99970 states, 603666 edges, depth 24
+Bug.NoIfMatch (expects inv 2): core breaks fence custom:inv 2 after 4 steps
+Bug.UnknownIsSuccess (expects inv 6): core breaks durable custom:inv 6 after 4 steps
+Bug.AddAgain (expects inv 5): core breaks once custom:inv 5 after 7 steps
+Bug.HeadBeforeData (expects inv 3): core breaks objects custom:inv 3 after 5 steps
+Bug.CleanAny (expects inv 3): core breaks objects custom:inv 3 after 9 steps
+$ sim model 3 2 20000000
+all 443528 states, 2773106 edges, depth 28
+Bug.NoIfMatch (expects inv 2): core breaks fence custom:inv 2 after 4 steps
+Bug.UnknownIsSuccess (expects inv 6): core breaks durable custom:inv 6 after 4 steps
+Bug.AddAgain (expects inv 5): core breaks once custom:inv 5 after 7 steps
+Bug.HeadBeforeData (expects inv 3): core breaks objects custom:inv 3 after 5 steps
+Bug.CleanAny (expects inv 3): core breaks objects custom:inv 3 after 9 steps
+$ sim model 2 3 20000000
+all 151872 states, 943294 edges, depth 30
+Bug.NoIfMatch (expects inv 2): core breaks fence custom:inv 2 after 4 steps
+Bug.UnknownIsSuccess (expects inv 6): core breaks durable custom:inv 6 after 4 steps
+Bug.AddAgain (expects inv 5): core breaks once custom:inv 5 after 7 steps
+Bug.HeadBeforeData (expects inv 3): core breaks objects custom:inv 3 after 5 steps
+Bug.CleanAny (expects inv 3): core breaks objects custom:inv 3 after 9 steps
+$ sim model 4 1 20000000
+all 525489 states, 3346235 edges, depth 27
+Bug.NoIfMatch (expects inv 2): core breaks fence custom:inv 2 after 4 steps
+Bug.UnknownIsSuccess (expects inv 6): core breaks durable custom:inv 6 after 4 steps
+Bug.AddAgain (expects inv 5): core breaks once custom:inv 5 after 7 steps
+Bug.HeadBeforeData (expects inv 3): core breaks objects custom:inv 3 after 5 steps
+Bug.CleanAny (expects inv 3): core breaks objects custom:inv 3 after 9 steps
+$ sim model 3 3 20000000
+all 2057502 states, 13551306 edges, depth 34
+Bug.NoIfMatch (expects inv 2): core breaks fence custom:inv 2 after 4 steps
+Bug.UnknownIsSuccess (expects inv 6): core breaks durable custom:inv 6 after 4 steps
+Bug.AddAgain (expects inv 5): core breaks once custom:inv 5 after 7 steps
+Bug.HeadBeforeData (expects inv 3): core breaks objects custom:inv 3 after 5 steps
+Bug.CleanAny (expects inv 3): core breaks objects custom:inv 3 after 9 steps

@@ -40,3 +40,4 @@ These are assumptions, not measurements.
 - 2026-12-23, after the first store model runs: added a merge base model with three branches, and random histories of edits and merges compared with a full scan. Both are extra checks. No pass mark changed.
 - 2026-12-23: a merge's lookup count was extended to include applying the changes, and rows were added where the target changed far more than the source.
 - 2026-12-23, after the simulation: the hubs were drawn with 20,000 to 100,000 relations, but duplicates are dropped, so the largest has 80,233.
+- 2026-12-23: everything was rebuilt cold and rerun, after spike 2 found that ordinary rebuilds can run old code. Apart from run times, every output line was the same.

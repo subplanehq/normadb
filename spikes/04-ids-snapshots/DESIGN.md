@@ -214,7 +214,7 @@ A reader whose lease has ended gets an error, never a partial result. Iceberg in
 
 | # | Flaw | Found by | Fix |
 |---|---|---|---|
-| F17 | A record created on both branches has two numbers. After a merge, one branch deletes it. The change list named it by a number the base doesn't know, so **the delete was silently lost** | Random histories compared with a full scan. The first run had 7 wrong merges in 1,800, some from this and the rest from a prototype bug with empty properties | Change lists keep the public ID of deleted records, and merges match by public ID |
+| F17 | A record created on both branches has two numbers. After a merge, one branch deletes it. The change list named it by a number the base doesn't know, so **the delete was silently lost** | Random histories compared with a full scan. The first run, an ordinary build of code since replaced, had 7 wrong merges in 1,800, some from this and the rest from a prototype bug with empty properties | Change lists keep the public ID of deleted records, and merges match by public ID |
 | F18 | "Changes since the base" is undefined after a merge in the other direction, because the base is then on the partner's history | Writing the prototype | One marker per direction |
 | F19 | With merges between any two branches, two people can settle one conflict in opposite ways. The next merge then drops one decision without a report | Merge base model, 7 commits | Settling writes a new version, and merges run only between parent and child |
 | F16 | Change lists keep public IDs, which can be personal data | Second review on paper, after coding | Purge rewrites them too |
