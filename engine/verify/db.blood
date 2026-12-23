@@ -54,7 +54,7 @@ priv fn RefState.commit(mut x: RefState, r: Request, move next: State) -> Answer
     x.before = std.mem.replace(mut x.now, move next)
     if !(x.flaw is .CommitNumberRepeats && x.seq % 9 == 8) { x.seq += 1 }
     x.seqs.insert(r.id.clone(), x.seq)
-    .Done { seq: x.seq, replayed: false }
+    .Done { seq: x.seq, replayed: .Some(false) }
 }
 
 /// Puts the planted bug into a commit that would otherwise be right.
@@ -98,7 +98,7 @@ priv fn RefState.spoil(x: RefState, r: Request, mut next: State) {
 
 priv fn RefState.send(mut x: RefState, r: Request) -> Answer {
     if x.now.done.contains(r.id) && !(x.flaw is .RetryAppliedAgain) {
-        return .Done { seq: x.seqs.get_cloned(r.id) ?? x.seq, replayed: true }
+        return .Done { seq: x.seqs.get_cloned(r.id) ?? x.seq, replayed: .Some(true) }
     }
     let asked: Request = r.clone()
     if x.flaw is .PurgeAcceptsOldWrites { asked.base = x.seq }
@@ -129,7 +129,7 @@ priv fn RefState.send(mut x: RefState, r: Request) -> Answer {
 priv fn RefState.read(x: RefState, place: Place) -> Seen {
     let s: State = if x.flaw is .StaleRead && x.seq % 5 == 4 { x.before.clone() } else { x.now.clone() }
     let at: Place = if x.flaw is .SnapshotFollowsBranch && place is .Snapshot(_) && x.now.read(place) is .Some(_) { .Branch("main") } else { place.clone() }
-    match s.read(at) { .Some(rows) => .Rows { seq: x.seq, rows }, .None => .Missing }
+    match s.read(at) { .Some(rows) => .Rows { seq: .Some(x.seq), rows }, .None => .Missing }
 }
 
 priv fn new_ref(flaw: Flaw) -> Shared<Mutex<RefState>> {

@@ -1,0 +1,14 @@
+/// The random workload of `norma.verify`, run against a server through its HTTP API: see main.blood.
+Package {
+    name: "norma.verify.api"
+    version: "0.1.0"
+    entry: "norma.verify.api.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../../engine/core" } }
+        Dep { name: "norma.host", source: .Path { path: "../../engine/host" }, caps: [.Clock, .Random] }
+        Dep { name: "norma.verify", source: .Path { path: "../../engine/verify" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "norma.api", source: .Path { path: "../../engine/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

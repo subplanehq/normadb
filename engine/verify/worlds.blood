@@ -7,7 +7,8 @@ namespace norma.verify
 
 @derive(Eq, Show)
 pub enum Answer {
-    Done { seq: u64, replayed: bool },
+    /// `replayed` is `None` if the answer doesn't say whether the request had been applied before.
+    Done { seq: u64, replayed: Option<bool> },
     Refused(Why),
     /// A timeout, a reset or a `5xx`.
     Unknown,
@@ -15,7 +16,8 @@ pub enum Answer {
 
 @derive(Eq)
 pub enum Seen {
-    Rows { seq: u64, rows: Vec<Row> },
+    /// `seq` is `None` if the newest commit isn't told, as for a retained snapshot.
+    Rows { seq: Option<u64>, rows: Vec<Row> },
     Missing,
     /// No answer. Says nothing about the data.
     Failed,
@@ -36,9 +38,11 @@ pub struct Worlds {
     /// Requests confirmed to a client. They must be in every possible state from then on.
     pub confirmed: Vec<str>,
     pub newest: u64,
+    /// The commit numbers that the client was told, which is what it may send as `base`.
+    pub told: Vec<u64>,
 }
 
-pub fn Worlds.new() -> Worlds { Worlds { states: [State.new()], open: [], stray: [], broken: .None, confirmed: [], newest: 0 } }
+pub fn Worlds.new() -> Worlds { Worlds { states: [State.new()], open: [], stray: [], broken: .None, confirmed: [], newest: 0, told: [0] } }
 
 pub fn Worlds.fault(mut w: Worlds, why: str) { if w.broken is .None { w.broken = .Some(why.clone()) } }
 
@@ -59,6 +63,12 @@ priv fn Worlds.widen(mut w: Worlds) {
     }
 }
 
+priv fn Worlds.learn(mut w: Worlds, seq: u64) {
+    if seq <= w.newest { return }
+    w.newest = seq
+    w.told.push(seq)
+}
+
 priv fn Worlds.close(mut w: Worlds, id: str) { w.open.retain { r => r.id != id } }
 
 /// Every copy that was still under way has arrived by now, or never will.
@@ -76,14 +86,14 @@ pub fn Worlds.answered(mut w: Worlds, r: Request, a: Answer) {
             w.widen()
             let left: Vec<State> = []
             for s in w.states {
-                // Applied before, or now. The engine must say which.
-                if s.done.contains(r.id) != replayed { continue }
+                // Applied before, or now. If the engine says which, it must be right.
+                if replayed is .Some(x) && s.done.contains(r.id) != x { continue }
                 if (try s.apply(r, seq)) is .Ok(next) && !left.contains(next) { left.push(next) }
             }
             if left.is_empty() { w.fault("confirmed a request that can't have been applied that way: $r"); return }
-            if !replayed && seq <= w.newest { w.fault("commit $seq came after commit ${w.newest}: $r"); return }
+            if replayed == .Some(false) && seq <= w.newest { w.fault("commit $seq came after commit ${w.newest}: $r"); return }
             w.states = left
-            w.newest = std.num.max(w.newest, seq)
+            w.learn(seq)
             w.close(r.id)
             w.confirmed.push(r.id.clone())
         },
@@ -101,9 +111,9 @@ pub fn Worlds.answered(mut w: Worlds, r: Request, a: Answer) {
 pub fn Worlds.saw(mut w: Worlds, place: Place, got: Seen) {
     if w.broken is .Some(_) || got is .Failed { return }
     w.widen()
-    if got is .Rows { seq, .. } {
+    if got is .Rows { seq: .Some(seq), .. } {
         if seq < w.newest { w.fault("read commit $seq of $place after commit ${w.newest} was confirmed"); return }
-        w.newest = seq
+        w.learn(seq)
     }
     w.states.retain { s => match s.read(place) {
         .Some(rows) => match got { .Rows { rows: seen, .. } => seen == rows, _ => false },

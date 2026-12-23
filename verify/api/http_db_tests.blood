@@ -1,0 +1,48 @@
+/// The adapter speaks the API: the engine's own reader takes its requests, and it reads the answers
+/// that docs/api.md shows.
+namespace norma.verify.api
+
+priv fn row(id: str, n: u64) -> norma.verify.Row { norma.verify.Row { id: id.clone(), n, tag: "t" } }
+
+test "the engine's reader accepts every kind of write" {
+    let link: norma.verify.Row = norma.verify.Row { id: "~knows/Person/1/Person/2", from: "Person/1", to: "Person/2", n: 3 }
+    let edits: Vec<norma.verify.Edit> = [.Put(row("Person/1", 1)), .Create(row("Person/2", 2)), .Put(link), .Patch { id: "Person/1", n: 5 }, .Delete { id: "~knows/Person/1/Person/2" }]
+    let w: norma.core.Write = norma.api.read_write(std.bytes.of_str(write_body("request-1-2-0000", 7, "b1", edits)))?
+    assert w.branch == "b1"
+    assert w.operations.len() == 5
+    assert w.operations[2] is .Put(r) && r.id.text() == "~knows/Person%2F1/Person%2F2"
+    assert w.operations[4] is .Delete(id) && id.text() == "~knows/Person%2F1/Person%2F2"
+}
+
+test "a page of records reads back as rows" {
+    let page: str = "{\"snapshot\":{\"branch\":\"main\",\"seq\":9},\"records\":[{\"id\":\"Person/1\",\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"1\",\"properties\":{\"n\":4,\"tag\":\"x\"}},{\"id\":\"~knows/Person%2F1/Person%2F2\",\"kind\":\"relation\",\"type\":\"knows\",\"from\":\"Person/1\",\"to\":\"Person/2\"}],\"next_cursor\":null}"
+    let (seq, rows, next): (u64, Vec<norma.verify.Row>, Option<str>) = read_page(std.bytes.of_str(page))?
+    assert seq == 9 && next is .None
+    assert rows == [norma.verify.Row { id: "Person/1", n: 4, tag: "x" }, norma.verify.Row { id: "~knows/Person/1/Person/2", from: "Person/1", to: "Person/2" }]
+}
+
+test "an error answer gives its code" {
+    assert error_code(std.bytes.of_str("{\"error\":{\"code\":\"purged\",\"message\":\"m\",\"retry\":\"changed\"}}")) == "purged"
+    assert error_code([]) == "(no error body)"
+}
+
+test "the engine's readers accept every record and search of the twins" (seed: u64) {
+    let t: std.Tape = std.tape.fresh(seed)
+    let all: Vec<Planned> = plan(mut t, 40, 60, 80)
+    for r in all {
+        let w: norma.core.Write = norma.api.read_write(std.bytes.of_str("{\"request_id\":\"0123456789abcdef\",\"operations\":[{\"op\":\"put\",\"record\":{${r.json},\"acl\":\"open\"}}]}"))?
+        assert w.operations[0] is .Put(x) && x.id.text() == r.id
+    }
+    assert all.count({ r => r.hiding is .No }) > 20
+    for q in questions(mut t, all, "\"branch\":\"main\"") {
+        if q.0 == "search" { let _ = norma.api.read_search(std.bytes.of_str(q.1))? }
+    }
+}
+
+test "answers are compared without what may differ" {
+    let a: str = comparable(std.bytes.of_str("{\"snapshot\":{\"seq\":1},\"took_ms\":3,\"records\":[{\"id\":\"b\"},{\"id\":\"a\"}],\"next_cursor\":\"x\"}"), true)
+    let b: str = comparable(std.bytes.of_str("{\"snapshot\":{\"seq\":2},\"took_ms\":9,\"records\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"next_cursor\":\"y\"}"), true)
+    assert a == b
+    assert a == "{\"records\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"next_cursor\":true}"
+    assert comparable(std.bytes.of_str("{\"results\":[1,2]}"), false) != comparable(std.bytes.of_str("{\"results\":[2,1]}"), false)
+}
