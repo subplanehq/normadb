@@ -1,0 +1,116 @@
+/// One small case per rule of the permission check. The models and the leak test are in engine/permissions.
+namespace norma.core
+
+const STAFF: AclNo = AclNo { n: 1 }
+const BOARD: AclNo = AclNo { n: 2 }
+
+fn no(n: u64) -> RecNo { RecNo.of(n) }
+fn id(n: u64) -> Digest { Digest { hi: n, lo: n } }
+/// Records 0, 1, ... with these lists.
+fn column(acls: [AclNo]) -> AclColumn {
+    let c = AclColumn.new()
+    for i in 0..acls.len() { c.set(no(i), acls[i]) }
+    c
+}
+fn staff() -> AclSet { AclSet.from_words([2]) }
+fn shown(s: Scope, n: u64) -> Vec<u64> { [r for r in 0..n if s.fresh(no(r)) is .Some(_)] }
+
+test "the newest snapshot: folded rows, the tail, and nothing unknown" {
+    let base = column([STAFF, BOARD, NOBODY, AclNo { n: 77 }, STAFF, STAFF])
+    let tail = TailAcls.new()
+    tail.put(no(4), STAFF, true)
+    tail.put(no(4), BOARD, true)
+    tail.put(no(5), STAFF, true)
+    tail.put(no(6), STAFF, true)
+    let hidden = RecordSet.new()
+    let mine = staff()
+    let s = Scope.head(.Some(mine), Acls.of(base, tail), hidden)
+    assert shown(s, 70000) == [0, 5, 6]
+    // The tail rewrote record 5, so its folded row is out of date.
+    assert s.folded(no(0)) is .Some(_) && s.folded(no(5)) is .None && s.folded(no(4)) is .None
+    let only = RecordSet.of([no(6)])
+    let few = s.with_only(only)
+    assert shown(few, 9) == [6] && few.node(no(0)) is .Some(_)
+    let _ = hidden.insert(no(0))
+    assert shown(Scope.head(.Some(mine), Acls.of(base, tail), hidden), 9) == [5, 6]
+}
+
+test "without access lists, records must still exist and live here" {
+    let base = column([NOBODY, ABSENT])
+    base.set_foreign(no(65536), NOBODY)
+    let tail = TailAcls.new()
+    tail.put(no(3), NOBODY, true)
+    tail.put(no(65540), NOBODY, false)
+    let hidden = RecordSet.of([no(3)])
+    let s = Scope.head(.None, Acls.of(base, tail), hidden)
+    assert shown(s, 70000) == [0]
+    assert s.step(no(65536), NOBODY, no(0), true) is .Some(_)
+    assert s.step(no(65540), NOBODY, no(0), false) is .Some(_) && s.step(no(65540), NOBODY, no(0), true) is .None
+}
+
+test "a step needs the relation and its end, whatever list its entry names" {
+    let base = column([STAFF, STAFF, BOARD, STAFF, BOARD])
+    base.set_foreign(no(65536), STAFF)
+    base.set_foreign(no(65537), BOARD)
+    let tail = TailAcls.new()
+    let hidden = RecordSet.new()
+    let mine = staff()
+    let s = Scope.head(.Some(mine), Acls.of(base, tail), hidden)
+    assert s.step(no(3), STAFF, no(1), true) is .Some(_)
+    assert s.step(no(3), STAFF, no(2), true) is .None
+    assert s.step(no(4), STAFF, no(1), true) is .None
+    assert s.step(no(3), BOARD, no(1), true) is .None
+    assert s.step(no(65536), STAFF, no(1), true) is .Some(_) && s.step(no(65537), STAFF, no(1), true) is .None
+    assert s.node(no(65536)) is .None
+}
+
+test "an old snapshot needs the old list and the current one" {
+    let old = column([STAFF, STAFF, BOARD, STAFF])
+    let head = column([STAFF, BOARD, STAFF, ABSENT])
+    let tail = TailAcls.new()
+    let hidden = RecordSet.new()
+    let mine = staff()
+    let gone = LastAcls.new()
+    let lost = Current { acls: Acls.of(head, tail), gone, parent: .None }
+    // Record 3 is deleted and nobody kept its last list, so it is hidden.
+    assert shown(Scope.past(.Some(mine), Acls.of(old, tail), lost, hidden), 5) == [0]
+    let kept = LastAcls.new()
+    kept.deleted(no(3), STAFF, id(3))
+    let now = Current { acls: Acls.of(head, tail), gone: kept, parent: .None }
+    assert shown(Scope.past(.Some(mine), Acls.of(old, tail), now, hidden), 5) == [0, 3]
+}
+
+test "a stricter record under the same public ID hides the deleted one, also after its own deletion" {
+    let old = column([STAFF])
+    let head = column([ABSENT, BOARD])
+    let after = column([ABSENT, ABSENT])
+    let tail = TailAcls.new()
+    let hidden = RecordSet.new()
+    let mine = staff()
+    let gone = LastAcls.new()
+    gone.deleted(no(0), STAFF, id(9))
+    gone.created(no(1), id(9))
+    let now = Current { acls: Acls.of(head, tail), gone, parent: .None }
+    assert shown(Scope.past(.Some(mine), Acls.of(old, tail), now, hidden), 2) == []
+    let later = LastAcls.of(gone.rows())?
+    later.deleted(no(1), BOARD, id(9))
+    let last = Current { acls: Acls.of(after, tail), gone: later, parent: .None }
+    assert shown(Scope.past(.Some(mine), Acls.of(old, tail), last, hidden), 2) == []
+}
+
+test "a dropped branch also asks its parent, by number and by public ID" {
+    let branch = column([STAFF, STAFF, STAFF, STAFF])
+    // The parent moved 0 to the board, deleted 1 as a board record, knows 2's public ID as number 7, and never had 3.
+    let main = column([BOARD, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, ABSENT, BOARD])
+    let tail = TailAcls.new()
+    let hidden = RecordSet.new()
+    let mine = staff()
+    let nothing = LastAcls.new()
+    let gone = LastAcls.new()
+    gone.deleted(no(1), BOARD, id(1))
+    let twins = Twins.new()
+    twins.add(no(2), no(7))
+    let up = Parent { now: Current { acls: Acls.of(main, tail), gone, parent: .None }, twins }
+    let now = Current { acls: Acls.of(branch, tail), gone: nothing, parent: .Some(up) }
+    assert shown(Scope.past(.Some(mine), Acls.of(branch, tail), now, hidden), 9) == [3]
+}
