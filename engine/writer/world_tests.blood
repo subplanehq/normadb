@@ -440,7 +440,7 @@ test "the histories reach every kind of event" {
     let purges = 0u64
     let lost = 0u64
     let folded = 0u64
-    for seed in 0..12u64 {
+    for seed in 0..24u64 {
         let w = world_of(seed, 300)
         roots += w.roots
         takeovers += w.takeovers
