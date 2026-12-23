@@ -449,8 +449,8 @@ All results are from a cold build: store and binary deleted, `BLOOD_QUERY_V2_COL
 | 12 | Deleted records stay readable in old snapshots | Otherwise history is incomplete (section 10). Product choice | The leak test finds a way around it |
 | 13 | Accept spike 5's two missed speed marks | Checks add at most 0.02 ms per query. The permitted set stays under 2 ms up to 750,000 ACLs per shard, which is now a limit (section 13). The pass marks themselves don't change | Real data has more ACLs per shard |
 | 14 | Retest spike 3's missed update mark in gate A, with more queries | It missed by 0.2 points on 200 queries, too few to tell | |
-| 15 | Chains are followed at query time. **Proposed, not yet confirmed** | [Stardog](https://docs.stardog.com/inference-engine/) and [Neo4j's add-on](https://neo4j.com/labs/neosemantics/5.14/inference/) also reason at query time. [GraphDB](https://graphdb.ontotext.com/documentation/11.5/reasoning.html) stores implied facts and warns of slower loading | Common chains are too slow. Then precompute them per snapshot |
-| 16 | A namespace holds up to about 160M records. **Proposed, not yet confirmed** | [Onyx](https://docs.onyx.app/deployment/getting_started/resourcing) plans for 200 to 1,500 passages per employee per year. At about 5 relations per passage, 160M records hold some 20 to 25M passages (our estimate) | Customers extract far more relations per passage |
+| 15 | Chains are followed at query time | [Stardog](https://docs.stardog.com/inference-engine/) and [Neo4j's add-on](https://neo4j.com/labs/neosemantics/5.14/inference/) also reason at query time. [GraphDB](https://graphdb.ontotext.com/documentation/11.5/reasoning.html) stores implied facts and warns of slower loading | Common chains are too slow. Then precompute them per snapshot |
+| 16 | A namespace holds up to about 160M records | [Onyx](https://docs.onyx.app/deployment/getting_started/resourcing) plans for 200 to 1,500 passages per employee per year. At about 5 relations per passage, 160M records hold some 20 to 25M passages (our estimate) | Customers extract far more relations per passage |
 
 Settled earlier: `durable` is the default, and learned fusion weights are an optional client input.
 
@@ -463,12 +463,12 @@ The decisions above rest on small tests, simulations and published results. Each
 | **A. Vectors** | Spike 3's pass marks at 1M, then the winner at 10M | Vector part format | Change the stored settings first. If clusters themselves fail, redesign section 9 |
 | **B. Text and sparse** | Block skipping with `strict`, at 1M passages, within 5 ms p99, then at 3M. Then the rest of spike 6 | Posting and token formats | Run terms on several cores, then reconsider `strict` as the default |
 | **C. Real storage** | Spike 7's pass marks on RustFS and SeaweedFS on bare metal, with rapid overwrites of one object, lost replies, a storage server that stops, and a power cut. AWS S3 afterwards | Commit protocol | Numbered slots listed in the root (S7, alternative B) |
-| **D. Blood** | Spike 2's 8-hour run, and data larger than memory | Building the full engine | Narrow the design or wait for fixes, as spike 2 says. The file format doesn't depend on Blood |
+| **D. Blood** | Spike 2's 8-hour run, and data larger than memory | Release. It doesn't hold up building the engine | Narrow the design or wait for fixes, as spike 2 says. The file format doesn't depend on Blood |
 | **E. Folding** | A prototype that shows the real rate | The limits in section 13 | Lower the limits, or fold on several workers |
 | **F. Ontology** | At least 500 human questions, single-hop questions with vectors, and a graph **extracted from text**. Spike 1 used a curated graph only, but company documents won't come with one | Any claim about ontology-aware ranking. **It doesn't block the engine**, because expansion is optional | The ontology keeps filters, answer types and data quality, and the vision's position changes |
 | **G. New rules** | The leak test and models, extended to every rule marked *untested* in sections 7, 8, 10 and 19 | Release | Return to S5's stricter rule for deleted records |
 
-**Order:** B, D and A first. Text search matters most to company search and has the largest gap, and D and A can change the most. Then C, which now needs servers but no cloud account, and E. F can run beside any of them, and should finish before we claim that the graph helps company search.
+**Order:** B and A first. Text search matters most to company search and has the largest gap, and A can change the vector format. Then C, which now needs servers but no cloud account, and E. D can run at any time before the release. Until then, building on Blood is an accepted risk. F can run beside any of them, and should finish before we claim that the graph helps company search.
 
 **Safe to start now,** because no gate changes it: the benchmark suite, the ontology compiler, the simulated object store, the S3 client and the query API.
 
@@ -573,7 +573,7 @@ flowchart LR
 | **Import and export** | JSON Lines, CSV and Parquet. The engine reads JSON Lines, and the Python SDK converts the other two, so the engine needs no Parquet reader | No PDF or Word files, and no connectors. Customers extract the text |
 | **Ontology import** | Converts OWL and RDF to our schema file: classes, subclasses, properties, inverses and chains. **It lists every rule it can't convert** | No changes to a live ontology without review |
 | **Embedding helper** | In the SDK. Calls the model the customer chose, for writes and queries, and records its name and version | The engine never calls a model |
-| **Extraction helper** (proposed) | In the Python SDK. Uses the customer's model to find entities and relations in text | It never writes to `main` |
+| **Extraction helper** | In the Python SDK. Uses the customer's model to find entities and relations in text | It never writes to `main` |
 | **Web interface** | Explore the graph, see why a result was found, review and merge branches | No editing of facts or of the ontology |
 
 - **OWL means something else by domain and range.** There, they let a reasoner conclude a type. Here, they reject a wrong write. The importer reports each one, so that nobody is surprised by refused data.

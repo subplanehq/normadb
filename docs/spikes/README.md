@@ -239,5 +239,5 @@ Each spike adds `docs/spikes/NN-name.md`, one page long:
 - [x] Replicated log: out, unless a real bucket misses 500 ms
 - [x] Default write mode chosen: `durable`
 - [ ] Record ID scheme and manifest fixed (scheme decided, format waits for the gates)
-- [ ] Namespace sizes: about 10M records per shard, at most 16 shards (proposed)
+- [x] Namespace sizes: about 10M records per shard, at most 16 shards
 - [x] The vision matches the decisions
