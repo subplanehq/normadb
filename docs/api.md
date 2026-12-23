@@ -522,16 +522,19 @@ type OntologyCheck = {
   changes: string[]               // in words, one per line
 }
 type CompiledOntology = {
-  entities:  { name: string, parents: string[], subtypes: string[], properties: Property[], label?: string, description?: string }[]
-  passages:  { name: string, parents: string[], properties: Property[] }[]
-  relations: { name: string, parents: string[], from: string[], to: string[], inverse?: string, chain: boolean, weight: number,
-               max_from?: number, max_to?: number, properties: Property[], label?: string, description?: string }[]
+  name: string
+  entities:  Node[]
+  passages:  Node[]
+  relations: { name: string, from: string[], to: string[], inverse?: string, symmetric: boolean, chain: boolean, weight: number,
+               min_out: number, max_out?: number, min_in: number, max_in?: number, properties: Property[], description?: string }[]
 }
-type Property = { name: string, type: "string" | "text" | "int" | "float" | "bool" | "date" | "datetime", list: boolean,
-                  required: boolean, unique: boolean, indexed: boolean }
+type Node = { name: string, parents: string[], subtypes: string[], abstract: boolean, properties: Property[], description?: string }
+type Property = { name: string, type: "string" | "text" | "int" | "float" | "bool" | "date" | "datetime" | "enum", list: boolean,
+                  required: boolean, unique: boolean, values?: string[], language?: string, description?: string }
 ```
 
 - `source` is the schema file, as text. Its language is described with the ontology compiler. Clients that only need the types use `compiled`.
+- `subtypes` holds all levels, and `parents` only the direct ones. `properties` includes inherited ones. `from` and `to` are as declared, and also accept every subtype. `max_out` limits the relations of one type that leave a record, and `max_in` those that reach it.
 - `base_version` is the ontology version the change was made from. `409 version_changed` if it isn't the newest.
 - A schema that existing records would break is refused with `422 rule_violation`.
 

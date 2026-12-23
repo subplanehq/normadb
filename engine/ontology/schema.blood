@@ -107,6 +107,9 @@ pub struct Schema {
 pub struct Issue {
     pub path: str
     pub message: str
+    /// Where the path is in the file, counted from 1. Zero if it has no place there.
+    pub line: u64 = 0
+    pub column: u64 = 0
 }
 
 /// A schema that can't be used. It lists every problem found, not only the first.
@@ -120,6 +123,7 @@ pub fn Invalid.render(e: Invalid) -> str {
     let out: str = ""
     for i in e.issues {
         if out.len() > 0 { out.push("\n") }
+        if i.line > 0 { out.push("line ${i.line}: ") }
         if i.path.len() > 0 {
             out.push(i.path)
             out.push(": ")
@@ -169,7 +173,7 @@ pub fn Schema.parse(text: str) -> Schema fails { Invalid } {
     }
     let doc = try { toml.parse(text)? } catch {
         toml.Error { line, col, msg, .. } => {
-            fail Invalid { issues: [Issue { path: "line $line, column $col", message: msg.clone() }] }
+            fail Invalid { issues: [Issue { path: "", message: msg.clone(), line, column: col }] }
         }
     }
     let issues: Vec<Issue> = []

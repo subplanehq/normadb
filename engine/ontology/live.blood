@@ -1,0 +1,142 @@
+/// The ontology service that queries use. It keeps compiled ontologies in memory.
+namespace norma.ontology
+
+/// Compiled ontologies held at once, and the bytes of schema file that they may add up to.
+const CACHE_ENTRIES: u64 = 256
+const CACHE_BYTES: u64 = 64_000_000
+
+priv struct Held {
+    ns: str
+    object: norma.core.ObjectRef
+    bytes: u64
+    ontology: Shared<Ontology>
+    used: u64
+}
+
+priv fn release(move h: Held) { h.ontology.release() }
+
+priv struct Cache {
+    held: Vec<Held>
+    clock: u64
+}
+
+priv fn Cache.find(mut c: Cache, ns: str, object: norma.core.ObjectRef) -> Option<u64> {
+    c.clock += 1
+    for i in 0..c.held.len() {
+        if c.held[i].object == object && c.held[i].ns == ns {
+            c.held[i].used = c.clock
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds an ontology, and drops those unused for longest while there are too many.
+priv fn Cache.add(mut c: Cache, move h: Held) {
+    if c.find(h.ns, h.object) is .Some(_) { release(h); return }
+    let bytes: u64 = h.bytes
+    for x in c.held { bytes += x.bytes }
+    while c.held.len() > 0 && (c.held.len() >= CACHE_ENTRIES || bytes > CACHE_BYTES) {
+        let oldest: u64 = 0
+        for i in 0..c.held.len() { if c.held[i].used < c.held[oldest].used { oldest = i } }
+        bytes -= c.held[oldest].bytes
+        try { release(c.held.swap_remove(oldest)?) } catch { std.NotFound => {} }
+    }
+    h.used = c.clock
+    c.held.push(h)
+}
+
+priv fn new_cache() -> Shared<Mutex<Cache>> { Shared.new_mutex<Cache>(Cache { held: [], clock: 0 }) }
+
+priv fn drop_all(move c: Cache) { c.held.drain_with { move h => release(move h) } }
+
+priv fn close_cache(move cache: Shared<Mutex<Cache>>) { cache.release_mutex_with { move c => drop_all(move c) } }
+
+/// One compiled ontology, from memory or from storage. Reading and compiling happen outside the lock.
+priv fn open(cache: view Shared<Mutex<Cache>>, ns: str, object: norma.core.ObjectRef) -> Shared<Ontology> from {}
+    needs { norma.core.Blocks } fails { norma.core.IndexError }
+{
+    let have: Option<Shared<Ontology>> = cache.with_mutex { c => if c.find(ns, object) is .Some(i) { .Some(c.held[i].ontology.share()) } else { .None } }
+    match move have { .Some(o) => { return o }, .None => {} }
+    let bytes = norma.core.Blocks.whole(ns, object)?
+    defer bytes.release()
+    let decoded: Result<Ontology, norma.core.Damaged> = bytes.with { b => try Ontology.decode(b) }
+    let o = match move decoded {
+        .Ok(o) => o,
+        .Err(e) => { fail .Damaged(e) },
+    }
+    let size: u64 = o.source.len()
+    let shared = Shared.new<Ontology>(o)
+    let kept = shared.share()
+    cache.with_mutex { c => c.add(Held { ns: ns.clone(), object, bytes: size, ontology: kept, used: 0 }) }
+    shared
+}
+
+pub layer norma.core.Ontologies.Live: norma.core.Ontologies needs { norma.core.Blocks } {
+    let cache: Shared<Mutex<Cache>> = new_cache()
+    defer close_cache(move cache)
+
+    fn type_no(ns: str, ontology: norma.core.ObjectRef, name: str) -> Option<norma.core.TypeNo> fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => o.type_id(name) }
+    }
+    fn step(ns: str, ontology: norma.core.ObjectRef, name: str) -> Option<norma.core.Step> fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => o.step(name) }
+    }
+    fn steps(ns: str, ontology: norma.core.ObjectRef, name: str) -> Vec<norma.core.Step> fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => o.steps(name) }
+    }
+    fn subtypes(ns: str, ontology: norma.core.ObjectRef, t: norma.core.TypeNo) -> Vec<norma.core.TypeNo> fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => if o.node(t) is .Some(n) { n.descendants.clone() } else { [] } }
+    }
+    fn weight(ns: str, ontology: norma.core.ObjectRef, r: norma.core.RelationNo) -> f64 fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => if o.relation(r) is .Some(info) { info.weight } else { 0.0 } }
+    }
+    fn is_chain(ns: str, ontology: norma.core.ObjectRef, r: norma.core.RelationNo) -> bool fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => o.relation(r) is .Some(info) && info.chain }
+    }
+    fn convert(ns: str, ontology: norma.core.ObjectRef, property: str, value: norma.core.Value) -> norma.core.Converted fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => o.convert(property, value) }
+    }
+    fn text_fields(ns: str, ontology: norma.core.ObjectRef) -> Vec<norma.core.TextField> fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        held.with { o => o.text_fields() }
+    }
+    fn source(ns: str, ontology: norma.core.ObjectRef) -> str fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        source_of(held)
+    }
+    fn describe(ns: str, ontology: norma.core.ObjectRef) -> str fails { norma.core.IndexError } {
+        let held = open(cache, ns, ontology)?
+        defer held.release()
+        description_of(held)
+    }
+}
+
+/// The properties whose words are searched.
+pub fn Ontology.text_fields(o: Ontology) -> Vec<norma.core.TextField> {
+    let out: Vec<norma.core.TextField> = []
+    for p in o.properties {
+        if p.value is .Text { out.push(norma.core.TextField { name: p.name.clone(), weight: p.text.weight, language: p.text.language.clone() }) }
+    }
+    out
+}
+
+/// Named functions, because Blood 0.0.19 refuses a closure that answers a `str` inside a layer.
+priv fn description_of(held: Shared<Ontology>) -> str from {} { held.with { o => o.describe() } }
+priv fn source_of(held: Shared<Ontology>) -> str from {} { held.with { o => o.source.clone() } }
