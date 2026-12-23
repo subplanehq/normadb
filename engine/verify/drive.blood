@@ -63,8 +63,10 @@ priv fn ask(mut w: Worlds, mut met: Set<str>, r: Request) needs { Db } {
     match a {
         .Done { replayed, .. } => {
             met.insert(landed(r.act))
-            if replayed { met.insert("a retry was recognised") }
-            if was_open { met.insert(if replayed { "an open request had been applied" } else { "an open request had not been applied" }) }
+            if replayed is .Some(x) {
+                if x { met.insert("a retry was recognised") }
+                if was_open { met.insert(if x { "an open request had been applied" } else { "an open request had not been applied" }) }
+            }
         },
         .Refused(why) => { met.insert("refused $why") },
         .Unknown => (),
@@ -103,7 +105,7 @@ pub fn drive(seed: u64, steps: u64, mut met: Set<str>) -> Worlds needs { Db } {
                     ask(mut w, mut met, r)
                     continue
                 }
-                let base: u64 = if t.pick(6) == 0 { w.newest.saturating_sub(t.pick(6)) } else { w.newest }
+                let base: u64 = if t.pick(6) == 0 { w.told[w.told.len() - 1 - t.pick(std.num.min(6, w.told.len()))] } else { w.newest }
                 let r: Request = Request { id: "request-$seed-$i-0000", base, act: some_act(mut t) }
                 ask(mut w, mut met, r)
                 if w.confirmed.contains(r.id) { old.push(r) }

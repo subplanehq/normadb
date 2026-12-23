@@ -1,0 +1,188 @@
+namespace norma.ontology
+
+priv const OWL_HEAD: str = """
+    @prefix : <http://x/o#> .
+    @prefix owl: <http://www.w3.org/2002/07/owl#> .
+    @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    """
+
+priv fn imported(body: str) -> Import fails { Invalid, RdfError } { import_owl(read_rdf("$OWL_HEAD$body", "")?, "test")? }
+
+/// Whether the report has a note about `about` and `rule` of this kind.
+priv fn told(r: Import, kind: NoteKind, about: str, rule: str) -> bool {
+    for n in r.notes { if n.kind == kind && n.about.ends_with(about) && n.rule == rule { return true } }
+    false
+}
+
+priv const WORK: str = """
+    <http://x/o> a owl:Ontology ; owl:imports <http://x/other> .
+    :Agent a owl:Class ; rdfs:comment "Somebody"@en, "Jemand"@de .
+    :Person a owl:Class ; rdfs:subClassOf :Agent ; owl:disjointWith :Company ; owl:hasKey ( :badge ) ;
+        rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :badge ; owl:minCardinality 1 ] .
+    :Company a owl:Class ; rdfs:subClassOf :Agent .
+    :worksAt a owl:ObjectProperty, owl:FunctionalProperty ; rdfs:domain :Person ; rdfs:range :Company ; owl:inverseOf :employs .
+    :employs a owl:ObjectProperty .
+    :partOf a owl:ObjectProperty, owl:TransitiveProperty, owl:AsymmetricProperty ; rdfs:domain :Company ; rdfs:range :Company .
+    :badge a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain :Person ; rdfs:range xsd:token .
+    :born a owl:DatatypeProperty ; rdfs:domain :Person ; rdfs:range xsd:date .
+    :colleagueOf a owl:ObjectProperty ; owl:propertyChainAxiom ( :worksAt :employs ) .
+    :ada a :Person ; :badge "1" .
+    """
+
+test "classes, properties, inverses and chains are converted" {
+    let r = imported(WORK)?
+    assert r.schema.write().trim_end() == """
+        format = 1
+        name = "test"
+
+        [entity.Agent]
+        description = "Somebody"
+
+        [entity.Person]
+        extends = "Agent"
+        properties.badge = { type = "string", required = true, unique = true }
+        properties.born = { type = "date", many = true }
+
+        [entity.Company]
+        extends = "Agent"
+
+        [relation.worksAt]
+        from = "Person"
+        to = "Company"
+        inverse = "employs"
+        max_out = 1
+
+        [relation.partOf]
+        from = "Company"
+        to = "Company"
+        chain = true
+
+        [relation.colleagueOf]
+        from = "Agent"
+        to = "Agent"
+        """
+    // Domain and range don't mean the same, and the report says so.
+    assert told(r, .MeansDifferent, "worksAt", "rdfs:domain")
+    assert told(r, .MeansDifferent, "worksAt", "rdfs:range")
+    assert told(r, .MeansDifferent, "badge", "rdfs:domain")
+    assert told(r, .NotConverted, "other", "owl:imports")
+    assert told(r, .NotConverted, "partOf", "owl:AsymmetricProperty")
+    assert told(r, .NotConverted, "colleagueOf", "owl:propertyChainAxiom")
+    assert told(r, .Assumed, "colleagueOf", "rdfs:domain")
+    assert told(r, .LeftOut, "", "owl:NamedIndividual")
+    // A record has one type, so nothing about the disjoint classes is lost.
+    assert !told(r, .NotConverted, "Person", "owl:disjointWith")
+    assert r.report().contains("OWL would conclude that the record is Person")
+}
+
+test "class expressions that have no equivalent are reported" {
+    let r = imported("""
+        :A a owl:Class . :B a owl:Class . :C a owl:Class .
+        :D a owl:Class ; owl:equivalentClass [ a owl:Class ; owl:unionOf ( :A :B ) ] .
+        :E a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:complementOf :A ] .
+        :F a owl:Class ; owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( :B [ a owl:Restriction ; owl:onProperty :r ; owl:hasValue :x ] ) ] .
+        :G a owl:Class ; rdfs:subClassOf :H . :H a owl:Class ; rdfs:subClassOf :G .
+        :r a owl:ObjectProperty ; rdfs:domain :F ; rdfs:range [ a owl:Class ; owl:unionOf ( :A :C ) ] .
+        [] a <http://www.w3.org/2003/11/swrl#Imp> .
+        :A <http://www.w3.org/2002/07/owl#newRule> :B .
+        """)?
+    let text = r.schema.write()
+    assert text.contains("[entity.A]\nextends = \"D\"")
+    assert text.contains("[entity.F]\nextends = \"B\"")
+    assert text.contains("to = [\"A\", \"C\"]")
+    assert told(r, .NotConverted, "D", "owl:equivalentClass")
+    assert told(r, .NotConverted, "E", "rdfs:subClassOf")
+    assert told(r, .NotConverted, "F", "owl:Restriction")
+    assert told(r, .NotConverted, "F", "owl:equivalentClass")
+    assert told(r, .NotConverted, "H", "rdfs:subClassOf")
+    // Rules that the importer has never heard of.
+    assert told(r, .NotConverted, "A", "owl:newRule")
+    assert r.report().contains("swrl:Imp")
+}
+
+test "counts become counts only when they mean the same" {
+    let r = imported("""
+        :A a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:maxCardinality 2 ] .
+        :B a owl:Class ; rdfs:subClassOf :A , [ a owl:Restriction ; owl:onProperty :r ; owl:minCardinality 1 ] ,
+            [ a owl:Restriction ; owl:onProperty :r ; owl:onClass :B ; owl:maxQualifiedCardinality 1 ] .
+        :r a owl:ObjectProperty ; rdfs:domain :A ; rdfs:range :A .
+        """)?
+    let text = r.schema.write()
+    assert text.contains("max_out = 2")
+    assert !text.contains("min_out")
+    assert told(r, .MeansDifferent, "A", "owl:Restriction")
+    assert told(r, .NotConverted, "B", "owl:Restriction")
+}
+
+test "names fit the schema, and codes take their label" {
+    let r = imported("""
+        :BFO_0000040 a owl:Class ; rdfs:label "material entity"@en .
+        :2nd-hand a owl:Class .
+        <http://y/BFO_0000040> a owl:Class ; rdfs:label "material entity"@en .
+        :source a owl:DatatypeProperty ; rdfs:domain :2nd-hand .
+        """)?
+    let names: Vec<str> = []
+    for n in r.names { names.push(n.name.clone()) }
+    assert std.text.join(names, " ") == "material_entity Type_2nd_hand material_entity_2 source_value"
+    assert told(r, .Renamed, "2nd-hand", "")
+}
+
+test "both forms of RDF give the same schema" {
+    let xml = import_owl(read_rdf("""
+        <?xml version="1.0"?>
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xmlns:owl="http://www.w3.org/2002/07/owl#" xml:base="http://x/o">
+          <owl:Class rdf:ID="A"/>
+          <owl:Class rdf:ID="B"><rdfs:subClassOf rdf:resource="#A"/></owl:Class>
+          <owl:SymmetricProperty rdf:ID="r"><rdfs:domain rdf:resource="#A"/><rdfs:range rdf:resource="#A"/></owl:SymmetricProperty>
+        </rdf:RDF>
+        """, "")?, "test")?
+    let turtle = imported(":A a owl:Class . :B a owl:Class ; rdfs:subClassOf :A . :r a owl:SymmetricProperty ; rdfs:domain :A ; rdfs:range :A .")?
+    assert xml.schema == turtle.schema
+    assert xml.schema.relations[0].symmetric
+}
+
+test "files that import each other are read together" {
+    let a = read_rdf("$OWL_HEAD <http://x/a> a owl:Ontology ; owl:imports <http://x/b> . :P a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:intersectionOf ( :Q ) ] .", "")?
+    let b = read_rdf("$OWL_HEAD <http://x/b> a owl:Ontology . :Q a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:intersectionOf ( :R ) ] . :R a owl:Class .", "")?
+    a.absorb(b)
+    let r = import_owl(a, "")?
+    assert r.notes.is_empty()
+    assert r.schema.nodes[0].extends == ["Q"]
+    assert r.schema.nodes[1].extends == ["R"]
+}
+
+/// A random graph of OWL terms, with nonsense among them.
+priv fn random_owl(mut t: std.Tape) -> str from {} {
+    let things: [str; 12] = [":A", ":B", ":C", ":p", ":q", ":d", "_:x", "_:y", "_:z", "owl:Thing", "xsd:int", "rdfs:Literal"]
+    let kinds: [str; 14] = ["owl:Class", "owl:Class", "owl:ObjectProperty", "owl:ObjectProperty", "owl:DatatypeProperty", "owl:TransitiveProperty",
+        "owl:SymmetricProperty", "owl:FunctionalProperty", "owl:InverseFunctionalProperty", "owl:Restriction", "rdf:Property", "owl:Axiom", "owl:AllDisjointClasses", ":A"]
+    let links: [str; 22] = ["rdfs:subClassOf", "rdfs:subClassOf", "owl:equivalentClass", "owl:disjointWith", "rdfs:domain", "rdfs:domain", "rdfs:range", "rdfs:range",
+        "owl:inverseOf", "owl:onProperty", "owl:someValuesFrom", "owl:allValuesFrom", "owl:unionOf", "owl:intersectionOf", "owl:complementOf", "owl:hasKey",
+        "rdf:first", "rdf:rest", "rdfs:subPropertyOf", "owl:propertyChainAxiom", "owl:members", "owl:strange"]
+    let out: str = OWL_HEAD.clone()
+    for _ in 0..t.uint_span(0, 24) {
+        let subject = things[t.pick(9)]
+        match t.pick(8) {
+            0 | 1 | 2 => out.push("$subject a ${kinds[t.pick(14)]} .\n"),
+            3 => out.push("$subject ${links[t.pick(22)]} ( ${things[t.pick(12)]} ${things[t.pick(12)]} ) .\n"),
+            4 => out.push("$subject owl:${if t.pick(2) == 0 { "min" } else { "max" }}Cardinality ${t.pick(3)} .\n"),
+            _ => out.push("$subject ${links[t.pick(22)]} ${things[t.pick(12)]} .\n"),
+        }
+    }
+    out
+}
+
+test "any graph gives a schema that compiles, and no unknown rule is passed over" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let text = random_owl(mut t)
+        // `owl:strange` is no rule of OWL, so each one on a named thing must be in the report.
+        let odd = t.pick(2) == 0
+        if odd { text.push(":A owl:strange :unseen .\n") }
+        try {
+            let r = import_owl(read_rdf(text, "")?, "test")?
+            Schema.parse(r.schema.write())? == r.schema && (!odd || r.report().contains("owl:strange"))
+        } catch { _ => false }
+    }
+}

@@ -36,10 +36,11 @@ One package per area, in `engine/<area>`, with package name and namespace `norma
 | `engine/writer` | Commits, failover, `fast` log, request IDs | Files |
 | `engine/lifecycle` | Clean-up, purge, branches, snapshots, merges | |
 | `engine/lifecycle-model` | Models of purge, clean-up, backups and approvals, with planted bugs | |
-| `engine/vector` | Clusters, codes, rescoring | |
+| `engine/vector` | Clusters, codes, rescoring, cluster jobs | Threads |
 | `engine/text` | Words, sparse vectors, filters, MaxSim | |
 | `engine/graph` | Expansion, chains, PageRank | |
-| `engine/ontology` | Schema compiler, rules, OWL and RDF import | |
+| `engine/ontology` | Schema compiler, rules, OWL and RDF import. See [ontology.md](ontology.md) | |
+| `engine/ontology-tool` | Command line: import, check and compare schema files | Files |
 | `engine/permissions` | Table of access lists, permission parts and their cache, commands that change them | |
 | `engine/query` | Snapshots, planner, fusion, shard coordinator | Threads |
 | `engine/api` | HTTP and JSON | Network |

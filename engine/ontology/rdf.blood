@@ -76,6 +76,16 @@ pub fn Graph.add(mut g: Graph, subject: TermId, predicate: TermId, object: TermI
     g.triples.push(Triple { subject, predicate, object })
 }
 
+/// Adds the triples of another file. Nameless nodes of the two files stay apart.
+pub fn Graph.absorb(mut g: Graph, other: Graph) {
+    let to: Vec<TermId> = []
+    for t in other.terms {
+        let id: TermId = if t is .Blank(_) { g.fresh() } else { g.term(t.clone()) }
+        to.push(id)
+    }
+    for t in other.triples { g.add(to[t.subject.n.to_u64()], to[t.predicate.n.to_u64()], to[t.object.n.to_u64()]) }
+}
+
 /// The number of an IRI, if the graph mentions it.
 pub fn Graph.find(g: Graph, iri: str) -> Option<TermId> { g.ids.lookup(Term.Iri(iri.clone())) }
 

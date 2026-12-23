@@ -1,7 +1,12 @@
 namespace norma.model.tests
 
 test "merges commit only what was approved, and reorganising keeps approvals" {
-    norma.model.review.look(2, 3, .None, 3000000).assert_proved()
+    // The program checks larger bounds: two writes on three branches are 2.9 million states.
+    norma.model.review.look(1, 3, .None, 1000000).assert_proved()
+}
+
+test "the same holds with two writes on two branches" {
+    norma.model.review.look(2, 2, .None, 1000000).assert_proved()
 }
 
 test "every planted approval bug is caught by its own rule" {

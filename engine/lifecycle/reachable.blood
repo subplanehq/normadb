@@ -1,0 +1,119 @@
+/// What a root reaches, remembered per manifest, and the check that a commit obeys the reference
+/// rule. Manifests never change, so each one is read once.
+///
+/// `norma.core.Root.reach` gives the same answer from stored bytes alone. The tests compare the two.
+namespace norma.lifecycle
+
+pub struct Reacher {
+    /// Everything that a manifest or a backup copy refers to, itself included.
+    priv known: Map<norma.core.ObjectId, Vec<norma.core.ObjectId>>
+}
+
+pub fn Reacher.new() -> Reacher { Reacher { known: Map.new() } }
+
+priv fn refs_of<T>(p: norma.core.Paged<T>) -> Vec<norma.core.ObjectId> { match p { .Pages(refs) => [r.id for r in refs], .Here(_) => [] } }
+
+/// What the manifest itself refers to. `parts` are the rows of `m.parts`.
+priv fn manifest_refs(m: norma.core.Manifest, parts: [norma.core.Part]) -> Vec<norma.core.ObjectId> {
+    let out = refs_of<norma.core.Part>(m.parts)
+    out.append_move(refs_of<norma.core.BlockPlace>(m.blocks))
+    out.append_move(refs_of<norma.core.Cluster>(m.clusters))
+    out.append_move(refs_of<norma.core.ChangeList>(m.changes))
+    out.append_move(refs_of<norma.core.LastAcl>(m.last_acls))
+    if m.ontology is .Some(o) { out.push(o.id) }
+    for p in parts {
+        out.push(p.object.id)
+        if p.mask is .Some(mask) { out.push(mask.id) }
+    }
+    out
+}
+
+/// Reads a manifest, which is small enough to hold.
+pub fn read_manifest(ns: str, r: norma.core.ObjectRef) -> norma.core.Manifest needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    let bytes = norma.core.read_object(ns, r)?
+    norma.core.decode_object<norma.core.Manifest>(.Manifest, bytes)?
+}
+
+priv fn add_all(mut out: Set<norma.core.ObjectId>, ids: [norma.core.ObjectId]) { for id in ids { let _ = out.insert(id) } }
+
+priv fn Reacher.manifest(mut w: Reacher, ns: str, r: norma.core.ObjectRef, mut out: Set<norma.core.ObjectId>) needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    if w.known.get_cloned(r.id) is .Some(ids) { add_all(mut out, ids); return }
+    let m = read_manifest(ns, r)?
+    let parts = m.parts.rows(ns)?
+    let ids = manifest_refs(m, parts)
+    ids.push(r.id)
+    add_all(mut out, ids)
+    w.known.insert(r.id, ids)
+}
+
+priv fn Reacher.walk(mut w: Reacher, ns: str, r: norma.core.Root, mut out: Set<norma.core.ObjectId>) needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    for t in r.tail { if t.data is .Stored(o) { let _ = out.insert(o.id) } }
+    add_all(mut out, refs_of<norma.core.Branch>(r.branches))
+    add_all(mut out, refs_of<norma.core.Retained>(r.retained))
+    add_all(mut out, refs_of<norma.core.Restriction>(r.restricted))
+    add_all(mut out, refs_of<norma.core.SeenRequest>(r.requests))
+    if r.acl_table is .Some(t) { let _ = out.insert(t.id) }
+    for c in r.condemned { add_all(mut out, refs_of<norma.core.ObjectId>(c.objects)) }
+    for p in r.purges {
+        add_all(mut out, refs_of<norma.core.RecNo>(p.records))
+        add_all(mut out, refs_of<norma.core.Digest>(p.ids))
+    }
+    let branches = r.branches.rows(ns)?
+    for b in branches {
+        if b.manifest is .Some(m) { w.manifest(ns, m, mut out)? }
+        if b.merge_base is .Some(m) { w.manifest(ns, m, mut out)? }
+    }
+    add_all(mut out, refs_of<norma.core.Branch>(r.dropped))
+    let dropped = r.dropped.rows(ns)?
+    for b in dropped { if b.manifest is .Some(m) { w.manifest(ns, m, mut out)? } }
+    let retained = r.retained.rows(ns)?
+    for s in retained { w.manifest(ns, s.manifest, mut out)? }
+}
+
+/// Every object that the root reaches, its kept backups included. `r` is the root as stored, or as
+/// it is about to be stored: pages count.
+pub fn Reacher.reach(mut w: Reacher, ns: str, r: norma.core.Root) -> Set<norma.core.ObjectId> needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    let out: Set<norma.core.ObjectId> = Set.new()
+    w.walk(ns, r, mut out)?
+    for b in r.backups {
+        let _ = out.insert(b.object.id)
+        if w.known.get_cloned(b.object.id) is .Some(ids) { add_all(mut out, ids); continue }
+        let bytes = norma.core.read_object(ns, b.object)?
+        let old = norma.core.decode_object<norma.core.Root>(.RootBackup, bytes)?
+        let inner: Set<norma.core.ObjectId> = Set.new()
+        w.walk(ns, old, mut inner)?
+        let ids: Vec<norma.core.ObjectId> = []
+        inner.for_each { id => ids.push(id) }
+        add_all(mut out, ids)
+        w.known.insert(b.object.id, ids)
+    }
+    out
+}
+
+/// Forgets manifests that no root needs any more. Call it with the newest answer of `reach`.
+pub fn Reacher.trim(mut w: Reacher, now: Set<norma.core.ObjectId>) {
+    let old: Vec<norma.core.ObjectId> = []
+    w.known.for_each { id, _ => if !now.contains(id) { old.push(id) } }
+    for id in old { let _ = w.known.remove(id) }
+}
+
+/// A new root that breaks the reference rule or the clean-up rule. Sending it could lose data, so
+/// this is a bug in whoever planned the change.
+@derive(Eq, Show)
+pub struct BadReference { pub object: norma.core.ObjectId, pub why: str }
+
+/// The two rules that every commit must obey (invariants 4 and 5):
+/// - it refers only to `fresh` objects and to what the replaced root reaches. Fresh means uploaded by
+///   this writer in this epoch, and never referred to or given up, and
+/// - it reaches nothing that it lists as condemned.
+///
+/// So once an object is unreachable it stays so, and a slow scan for dead objects is still right.
+///
+/// `old` and `next` are the answers of `reach` for the replaced and the new root, and `condemned`
+/// are the objects on the new root's lists.
+pub fn check_references(old: Set<norma.core.ObjectId>, next: Set<norma.core.ObjectId>, condemned: [norma.core.ObjectId], fresh: Set<norma.core.ObjectId>) fails { BadReference } {
+    let bad: Option<norma.core.ObjectId> = .None
+    next.for_each { id => if !old.contains(id) && !fresh.contains(id) { bad = .Some(id) } }
+    if bad is .Some(id) { fail BadReference { object: id, why: "neither a fresh upload nor reachable before" } }
+    for id in condemned { if next.contains(id) { fail BadReference { object: id, why: "condemned but still reachable" } } }
+}

@@ -1,0 +1,90 @@
+/// Keeping the best few of many scored records.
+namespace norma.vector
+
+/// Something with a rank: a record, a cluster or a row, by number.
+@derive(Copy, Show)
+pub struct Scored { pub score: f32, pub id: u64 }
+
+/// Best score first. Equal scores go by number, so an answer never depends on scan order.
+@inline
+pub fn Scored.before(a: Scored, b: Scored) -> bool { a.score > b.score || (a.score == b.score && a.id < b.id) }
+
+/// Moves the best `n` hits to the front, in any order.
+pub fn select_best(mut xs: [Scored], n: u64) requires n <= xs.len() {
+    if n == 0 { return }
+    let lo: u64 = 0
+    let hi: u64 = xs.len() - 1
+    while lo < hi {
+        // The median of three keeps sorted input from being slow.
+        let a = xs[lo]
+        let b = xs[lo + (hi - lo) / 2]
+        let c = xs[hi]
+        let pivot = if a.before(b) { if b.before(c) { b } else if a.before(c) { c } else { a } } else if a.before(c) { a } else if b.before(c) { c } else { b }
+        let i = lo
+        let j = hi
+        while i <= j {
+            while xs[i].before(pivot) { i += 1 }
+            while pivot.before(xs[j]) { j -= 1 }
+            if i <= j {
+                let t = xs[i]
+                xs[i] = xs[j]
+                xs[j] = t
+                i += 1
+                if j == 0 { break }
+                j -= 1
+            }
+        }
+        if n <= j { hi = j } else if n > i { lo = i } else { return }
+    }
+}
+
+pub fn sort_scored(mut xs: Vec<Scored>) {
+    xs.sort_unstable_by { (a: Scored, b: Scored) -> std.Ordering => if a.before(b) { .Less } else if b.before(a) { .Greater } else { .Equal } }
+}
+
+/// The best `keep` hits seen so far. It holds up to four times as many, and drops the rest at once.
+pub struct Top { priv hits: Vec<Scored>, priv keep: u64, priv bar: f32 }
+
+pub fn Top.new(keep: u64) -> Top requires keep > 0 && keep <= 100000000 { Top { hits: Vec.with_capacity(keep * 4 + 32), keep, bar: std.f32.NEG_INFINITY } }
+
+/// Empties it for the next query.
+pub fn Top.reset(mut t: Top, keep: u64) requires keep > 0 && keep <= 100000000 {
+    t.hits.clear()
+    t.keep = keep
+    t.bar = std.f32.NEG_INFINITY
+}
+
+/// A score below this can't be among the best any more.
+@inline pub fn Top.bar(t: Top) -> f32 { t.bar }
+
+@inline
+pub fn Top.offer(mut t: Top, h: Scored) {
+    // Also refuses a score that is not a number.
+    if !(h.score >= t.bar) { return }
+    t.hits.push(h)
+    if t.hits.len() >= t.keep * 4 + 32 { t.cut() }
+}
+
+priv fn Top.cut(mut t: Top) {
+    if t.hits.len() <= t.keep { return }
+    select_best(mut t.hits, t.keep)
+    t.hits.truncate(t.keep)
+    let low = std.f32.INFINITY
+    for h in t.hits { low = low.min(h.score) }
+    t.bar = low
+}
+
+/// The best hits, best first.
+pub fn Top.finish(mut t: Top) -> [Scored] {
+    t.cut()
+    sort_scored(mut t.hits)
+    t.hits
+}
+
+/// Puts `xs[from..to]` in order.
+pub fn sort_front(mut xs: Vec<Scored>, from: u64, to: u64) requires from <= to && to <= xs.len() {
+    let part: Vec<Scored> = []
+    for i in from..to { part.push(xs[i]) }
+    sort_scored(mut part)
+    for i in from..to { xs[i] = part[i - from] }
+}

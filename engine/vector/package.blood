@@ -1,0 +1,9 @@
+/// The dense vector index (docs/architecture.md, section 9). It reads parts through `Blocks`, and
+/// can't open a file or a socket. It may use all cores.
+Package {
+    name: "norma.vector"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

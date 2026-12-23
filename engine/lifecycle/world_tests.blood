@@ -1,0 +1,386 @@
+/// A small NormaDB around the clean-up and purge code: a bucket, a writer that folds, an index and
+/// part builders that store plain rows. Everything but these stand-ins is the real code.
+namespace norma.lifecycle
+
+pub shareable service BucketControl {
+    fn names() -> Vec<str>;
+    fn peek(key: str) -> Vec<u8>;
+    /// Lands an object as a late upload would.
+    fn land(key: str, body: [u8]);
+    fn set_versioning(v: norma.core.Versioning);
+}
+
+priv struct Shelf { objects: Map<str, Vec<u8>>, uploads: Vec<norma.core.Upload>, next: u64, versioning: norma.core.Versioning }
+
+priv fn new_shelf() -> Shared<Mutex<Shelf>> { Shared.new_mutex<Shelf>(Shelf { objects: Map.new(), uploads: [], next: 1, versioning: .Off }) }
+
+priv fn page_of(s: Shelf, prefix: str, after: str, limit: u64) -> norma.core.Listing {
+    let keys = [k.clone() for k in s.objects.keys() if k.starts_with(prefix) && k > after]
+    keys.sort()
+    let some: Vec<norma.core.Item> = []
+    for i in 0..std.num.min(limit, keys.len()) { some.push(norma.core.Item { key: keys[i].clone(), etag: "", size: 0 }) }
+    norma.core.Listing { next: if keys.len() > limit { .Some(keys[limit - 1].clone()) } else { .None }, items: some }
+}
+
+pub layer Bucket: norma.core.ObjectStore, BucketControl {
+    let shelf: Shared<Mutex<Shelf>> = new_shelf()
+    fn put(key: str, body: [u8], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
+        Shared.with_mutex(shelf, { mut s => s.objects.insert(key.clone(), body.to_vec()) })
+        ""
+    }
+    fn get(key: str, _range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        let found: Option<Vec<u8>> = Shared.with_mutex(shelf, { mut s => s.objects.get_cloned(key) })
+        match move found { .Some(b) => norma.core.Object { etag: "", size: b.len(), body: b }, .None => fail .Missing }
+    }
+    fn get_if_changed(_key: str, _etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } { fail .Missing }
+    fn head(_key: str) -> norma.core.Meta fails { norma.core.StoreError } { fail .Missing }
+    fn delete(key: str) fails { norma.core.StoreError } { Shared.with_mutex(shelf, { mut s => let _ = s.objects.remove(key) }) }
+    fn list(prefix: str, after: str, limit: u64) -> norma.core.Listing fails { norma.core.StoreError } {
+        Shared.with_mutex(shelf, { mut s => page_of(s, prefix, after, limit) })
+    }
+    fn start_upload(key: str) -> str fails { norma.core.StoreError } {
+        Shared.with_mutex(shelf, { mut s =>
+            let id = "u${s.next}"
+            s.next += 1
+            s.uploads.push(norma.core.Upload { key: key.clone(), id: id.clone() })
+            id
+        })
+    }
+    fn put_part(_key: str, _upload: str, _number: u64, _body: [u8]) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn finish_upload(_key: str, _upload: str, _parts: [str], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn abort_upload(_key: str, upload: str) fails { norma.core.StoreError } { Shared.with_mutex(shelf, { mut s => s.uploads.retain { u => u.id != upload } }) }
+    fn list_uploads(_prefix: str, _after: Option<norma.core.Upload>, _limit: u64) -> norma.core.Uploads fails { norma.core.StoreError } {
+        norma.core.Uploads { items: Shared.with_mutex(shelf, { mut s => s.uploads.clone() }), next: .None }
+    }
+    fn bucket_info() -> norma.core.BucketInfo fails { norma.core.StoreError } {
+        norma.core.BucketInfo { versioning: Shared.with_mutex(shelf, { mut s => s.versioning }), object_lock: false }
+    }
+    fn names() -> Vec<str> { Shared.with_mutex(shelf, { mut s => s.objects.keys() }) }
+    fn peek(key: str) -> Vec<u8> { Shared.with_mutex(shelf, { mut s => s.objects.get_cloned(key) ?? [] }) }
+    fn land(key: str, body: [u8]) { Shared.with_mutex(shelf, { mut s => s.objects.insert(key.clone(), body.to_vec()) }) }
+    fn set_versioning(v: norma.core.Versioning) { Shared.with_mutex(shelf, { mut s => s.versioning = v }) }
+}
+
+pub shareable service NodeControl {
+    fn landed(ids: [norma.core.ObjectId]);
+    fn set_erased(yes: bool);
+}
+
+priv struct Node { next: u64, pending: Vec<norma.core.ObjectId>, erased: bool }
+
+priv fn new_node() -> Shared<Mutex<Node>> { Shared.new_mutex<Node>(Node { next: 0, pending: [], erased: true }) }
+
+priv fn take_name(mut n: Node) -> norma.core.ObjectId {
+    let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 7 }, n: n.next }
+    n.next += 1
+    n.pending.push(id)
+    id
+}
+
+pub layer Writer: norma.core.WriterUploads, norma.core.WriterLog, NodeControl needs { norma.core.ObjectStore } {
+    let node: Shared<Mutex<Node>> = new_node()
+    fn put(ns: str, bytes: [u8]) -> norma.core.ObjectRef fails { norma.core.Fault } {
+        let id: norma.core.ObjectId = Shared.with_mutex(node, { mut n => take_name(mut n) })
+        let _ = norma.core.ObjectStore.put(id.key(ns), bytes, .Absent) ?? ""
+        norma.core.ObjectRef.of(id, bytes)
+    }
+    fn drop(_ns: str, objects: [norma.core.ObjectRef]) {
+        Shared.with_mutex(node, { mut n => for o in objects { n.pending.retain { id => id != o.id } } })
+    }
+    fn pending(_ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } { Shared.with_mutex(node, { mut n => n.pending.clone() }) }
+    fn erased_before(_ns: str, _seq: norma.core.Seq) -> bool { Shared.with_mutex(node, { mut n => n.erased }) }
+    fn landed(ids: [norma.core.ObjectId]) { Shared.with_mutex(node, { mut n => for x in ids { n.pending.retain { id => id != x } } }) }
+    fn set_erased(yes: bool) { Shared.with_mutex(node, { mut n => n.erased = yes }) }
+}
+
+priv fn rows_in(bytes: [u8]) -> Vec<norma.core.Row> fails { norma.core.Damaged } { norma.core.decode_object<Vec<norma.core.Row>>(.Part, bytes)? }
+
+/// A part is its rows. Every kind holds all of them.
+priv fn built(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
+    if rows.len() == 0 { return [] }
+    let b: buf<u8> = std.buf.new()
+    let owned = rows.to_vec()
+    bind.Pack.pack(owned, mut b)
+    let bytes = b.view_of().to_vec()
+    let first = rows[0].rec
+    let last = rows[0].rec
+    for x in rows {
+        if x.rec.n < first.n { first = x.rec }
+        if x.rec.n > last.n { last = x.rec }
+    }
+    [norma.core.BuiltPart {
+        kind, shard, directory: norma.core.Section { at: 0, len: bytes.len(), crc: std.hash.crc32(bytes) }, bytes, rows: rows.len(),
+        first, last, cluster: .None, space: "", text: norma.core.TextTotals { passages: rows.len(), length: 0 },
+    }]
+}
+
+pub layer RowParts: norma.core.PartBuilder, norma.core.RecordIndex needs { norma.core.ObjectStore } {
+    fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], _clusters: [norma.core.Cluster], _settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } { built(kind, shard, rows) }
+    fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput], _settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+        let all: Vec<norma.core.Row> = []
+        for i in inputs {
+            let rows = rows_in(i.bytes) ?? []
+            for x in rows { if !i.dead.contains(x.rec) { all.push(x.clone()) } }
+        }
+        built(kind, shard, all)
+    }
+    fn filed(kind: norma.core.PartKind, input: norma.core.PartInput) -> Vec<norma.core.Filed> fails { norma.core.BuildError } {
+        let out: Vec<norma.core.Filed> = []
+        let rows = rows_in(input.bytes) ?? []
+        for x in rows {
+            if x.type_no is .Relation { source, destination, .. } { out.push(norma.core.Filed { rec: x.rec, under: if kind == .RelationsOut { destination.n } else { source.n } }) }
+        }
+        out
+    }
+    fn records(view: norma.core.ShardView, recs: [norma.core.RecNo], _vectors: bool) -> Vec<Option<norma.core.Record>> fails { norma.core.IndexError } {
+        let rows = view_rows(view)
+        let out: Vec<Option<norma.core.Record>> = []
+        for r in recs {
+            let hit: Option<norma.core.Record> = .None
+            for x in rows { if x.rec == r { hit = x.record.clone() } }
+            out.push(hit)
+        }
+        out
+    }
+    fn numbers(view: norma.core.ShardView, ids: [norma.core.PublicId]) -> Vec<Option<norma.core.RecNo>> fails { norma.core.IndexError } {
+        let rows = view_rows(view)
+        let out: Vec<Option<norma.core.RecNo>> = []
+        for id in ids {
+            let hit: Option<norma.core.RecNo> = .None
+            for x in rows { if x.id == id { hit = if x.record is .None { .None } else { .Some(x.rec) } } }
+            out.push(hit)
+        }
+        out
+    }
+    fn by_alias(_view: norma.core.ShardView, _alias: str) -> Vec<norma.core.RecNo> fails { norma.core.IndexError } { [] }
+}
+
+/// Live rows of a view, oldest first.
+priv fn view_rows(view: norma.core.ShardView) -> Vec<norma.core.Row> needs { norma.core.ObjectStore } {
+    let out: Vec<norma.core.Row> = []
+    for p in view.parts {
+        if p.kind != .Records { continue }
+        let bytes = norma.core.read_object(view.namespace_name, p.object) ?? []
+        let rows = rows_in(bytes) ?? []
+        let hidden: Vec<norma.core.RecNo> = []
+        if p.mask is .Some(m) {
+            let mask = norma.core.read_object(view.namespace_name, m) ?? []
+            hidden = norma.core.decode_object<Vec<norma.core.RecNo>>(.Page, mask) ?? []
+        }
+        for x in rows { if !hidden.contains(x.rec) { out.push(x.clone()) } }
+    }
+    for x in view.tail { out.push(x.clone()) }
+    out
+}
+
+/// The writer's part of the world. It holds the newest root and lands changes.
+pub struct World { pub root: norma.core.Root, pub keeper: Keeper, priv settled: bool, priv reacher: Reacher, pub refused: u64 }
+
+priv const NS: str = "ns"
+
+pub fn World.new() -> World needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    let root = norma.core.Root.empty(norma.core.Settings.new(false), norma.core.Id128 { hi: 1, lo: 0 }, 0)
+    root.epoch = norma.core.Epoch { n: 1 }
+    let bytes = norma.core.Root.encode(root) ?? []
+    norma.core.ObjectStore.put(norma.core.root_key(NS), bytes, .Always)?
+    World { root, keeper: Keeper.new(), settled: false, reacher: Reacher.new(), refused: 0 }
+}
+
+/// Lands a change, or refuses all of it. It checks what every real commit must check.
+pub fn World.commit(mut w: World, c: norma.core.Change) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{
+    let next = w.root.clone()
+    next.seq = norma.core.Seq { n: w.root.seq.n + 1 }
+    next.commit = norma.core.Id128 { hi: 1, lo: next.seq.n }
+    for e in c.edits {
+        let ok = try { next.edit(e, next.seq)?; true } catch { norma.core.Stale { .. } => false }
+        if !ok {
+            norma.core.WriterUploads.drop(NS, c.uploads)
+            w.refused += 1
+            return false
+        }
+    }
+    let old = w.reacher.reach(NS, w.root)?
+    let reached = w.reacher.reach(NS, next)?
+    let fresh: Set<norma.core.ObjectId> = Set.new()
+    let pending = norma.core.WriterUploads.pending(NS)?
+    for id in pending { let _ = fresh.insert(id) }
+    let condemned: Vec<norma.core.ObjectId> = []
+    for x in next.condemned { condemned.append_move(x.objects.rows(NS)?) }
+    check_references(old, reached, condemned, fresh)?
+    assert next.may_follow(w.root)
+    norma.core.ObjectStore.put(norma.core.root_key(NS), next.encode()?, .Always)?
+    w.root = next
+    let landed = [o.id for o in c.uploads]
+    NodeControl.landed(landed)
+    true
+}
+
+/// One turn of the background task, and the commit that follows if it offers anything.
+pub fn World.turn(mut w: World) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
+{
+    w.keeper.observe(w.root, norma.core.Timer.now_ns(), w.settled)
+    w.settled = false
+    let busy = w.keeper.step(NS, w.root)?
+    if w.keeper.ready(w.root, norma.core.Timer.wall_ns()) is .Some(c) {
+        w.commit(c)?
+        w.settled = true
+        return true
+    }
+    busy
+}
+
+pub fn World.settle(mut w: World, turns: u64)
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
+{
+    for _ in 0..turns { if !w.turn()? { norma.core.TimerControl.advance(20_000_000_000) } }
+}
+
+/// Writes rows to a branch, as one commit.
+pub fn World.write(mut w: World, no: norma.core.BranchNo, rows: Vec<norma.core.Row>)
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{
+    for x in rows { w.root.counters.next_record = std.num.max(w.root.counters.next_record, x.rec.n + 1) }
+    let .Some(b) = w.root.branch(no) else { return }
+    let batch = norma.core.Batch { requests: [], rows: rows.clone(), replaces: [] }
+    let _ = w.commit(norma.core.Change { edits: [.AddRows { branch: no, was: b.content, rows: rows.len().to_u32(), data: .Inline(batch) }], uploads: [] })?
+}
+
+/// Folds a branch's whole tail into one part of each kind, and masks what it replaces.
+pub fn World.fold(mut w: World, no: norma.core.BranchNo)
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{
+    let .Some(b) = w.root.branch(no) else { return }
+    let newest: Vec<norma.core.Row> = []
+    let folded: Vec<norma.core.Seq> = []
+    for t in w.root.tail {
+        if t.branch != no { continue }
+        folded.push(t.seq)
+        let rows = tail_rows(NS, t)?
+        for x in rows {
+            newest.retain { y => y.rec != x.rec }
+            newest.push(x.clone())
+        }
+    }
+    if folded.len() == 0 { return }
+    let m = match b.manifest { .Some(r) => read_manifest(NS, r)?, .None => norma.core.Manifest.empty(w.root.settings) }
+    let uploads: Vec<norma.core.ObjectRef> = []
+    let parts: Vec<norma.core.Part> = []
+    let old = m.parts.rows(NS)?
+    for p in old {
+        let hidden: Vec<norma.core.RecNo> = []
+        if p.mask is .Some(x) {
+            let bytes = norma.core.read_object(NS, x)?
+            hidden = norma.core.decode_object<Vec<norma.core.RecNo>>(.Page, bytes)?
+        }
+        for x in newest { if !hidden.contains(x.rec) { hidden.push(x.rec) } }
+        hidden.sort()
+        let mask = norma.core.WriterUploads.put(NS, norma.core.encode_object<Vec<norma.core.RecNo>>(.Page, hidden))?
+        uploads.push(mask)
+        parts.push(norma.core.Part { mask: .Some(mask), ..p.clone() })
+    }
+    let live = [x.clone() for x in newest if x.record is .Some(_)]
+    let kinds: Vec<norma.core.PartKind> = [.Records, .RelationsOut, .RelationsIn]
+    for kind in kinds {
+        for x in built(kind, norma.core.ShardNo { n: 0 }, live) {
+            let object = norma.core.WriterUploads.put(NS, norma.core.seal(.Part, x.bytes))?
+            uploads.push(object)
+            parts.push(norma.core.Part {
+                kind, shard: x.shard, job: norma.core.JobNo { n: w.root.counters.next_job }, object, directory: x.directory, rows: x.rows, first: x.first,
+                last: x.last, cluster: .None, space: "", mask: .None, text: x.text,
+            })
+        }
+    }
+    let changes = m.changes.rows(NS)?
+    changes.push(norma.core.ChangeList {
+        seq: b.head, changed: [x.rec for x in newest if x.record is .Some(_)], deleted: [x.id.clone() for x in newest if x.record is .None],
+    })
+    let next = m.clone()
+    next.seq = b.head
+    next.parts = .Here(parts)
+    next.changes = .Here(changes)
+    next.blocks = .Here([norma.core.BlockPlace { block: 0, shard: norma.core.ShardNo { n: 0 } }])
+    let now = norma.core.WriterUploads.put(NS, norma.core.encode_object<norma.core.Manifest>(.Manifest, next))?
+    uploads.push(now)
+    let c = norma.core.JobCommit {
+        job: norma.core.JobNo { n: 1 }, started: w.root.seq, branch: no, base: b.manifest, manifest: now, folded,
+        next_job: w.root.counters.next_job + 1, next_cluster: 0,
+    }
+    // Stands in for the writer's own way of landing jobs.
+    let kept = w.root.clone()
+    assert w.root.apply_job(c)
+    let landed = w.root.clone()
+    w.root = kept
+    w.root.tail = landed.tail.clone()
+    w.root.counters = landed.counters
+    let _ = w.commit(norma.core.Change { edits: [.SetManifest { branch: no, was: b.manifest, now, new_content: false }], uploads })?
+}
+
+pub fn World.run(mut w: World, name: str, plan: norma.core.Plan) -> bool
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{
+    let _ = name
+    match plan { .Ready(c) => w.commit(c)?, .FoldFirst(no) => { w.fold(no)?; false } }
+}
+
+/// Everything that the root reaches is in the bucket, by the slow walk of `norma.core`.
+pub fn World.whole(w: World) -> bool needs { norma.core.ObjectStore, BucketControl } {
+    let got = try { w.root.reach(NS)? } catch { _ => return false }
+    let names: Set<str> = Set.new()
+    for n in BucketControl.names() { let _ = names.insert(n.clone()) }
+    for r in got { if !names.contains(r.object.id.key(NS)) { return false } }
+    true
+}
+
+/// Objects under the data prefix that the root doesn't reach.
+pub fn World.garbage(w: World) -> u64 needs { norma.core.ObjectStore, BucketControl } fails { norma.core.StoreError, norma.core.Damaged } {
+    let reached: Set<str> = Set.new()
+    for r in w.root.reach(NS)? { let _ = reached.insert(r.object.id.key(NS)) }
+    let n: u64 = 0
+    for k in BucketControl.names() { if k != norma.core.root_key(NS) && !reached.contains(k) { n += 1 } }
+    n
+}
+
+/// Objects, the root included, whose bytes contain this text.
+pub fn World.mentions(w: World, text: str) -> u64 needs { BucketControl } {
+    let _ = w
+    let n: u64 = 0
+    for k in BucketControl.names() { if has_bytes(BucketControl.peek(k), std.bytes.of_str(text)) { n += 1 } }
+    n
+}
+
+priv fn has_bytes(hay: [u8], needle: [u8]) -> bool {
+    if hay.len() < needle.len() { return false }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let same = true
+        for j in 0..needle.len() { if hay[i + j] != needle[j] { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+pub fn person(n: u64) -> norma.core.PublicId { norma.core.PublicId.of("Person", "name-$n") }
+
+pub fn person_row(rec: u64, n: u64, text: str) -> norma.core.Row {
+    let r = norma.core.Record.entity(person(n))
+    r.properties.push(norma.core.Property { name: "bio", value: .Text(text.clone()) })
+    norma.core.Row { rec: norma.core.RecNo.of(rec), id: person(n), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 0 }, record: .Some(r) }
+}
+
+pub fn gone_row(rec: u64, n: u64) -> norma.core.Row { norma.core.Row { record: .None, ..person_row(rec, n, "") } }
+
+pub fn knows_row(rec: u64, a: (u64, u64), b: (u64, u64)) -> norma.core.Row {
+    let key = norma.core.RelationKey { source: person(a.1), type_name: "knows", destination: person(b.1) }
+    norma.core.Row {
+        rec: norma.core.RecNo.of(rec), id: key.public_id(), acl: norma.core.AclNo { n: 0 }, record: .Some(norma.core.Record.relation(key)),
+        type_no: .Relation { no: norma.core.RelationNo { n: 1 }, source: norma.core.RecNo.of(a.0), destination: norma.core.RecNo.of(b.0) },
+    }
+}

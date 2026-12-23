@@ -1,0 +1,42 @@
+namespace norma.app
+
+const BASE: str = "node = \"n1\"\ndata = \"/tmp/n\"\n[bucket]\nendpoint = \"http://127.0.0.1:9000\"\nname = \"db\"\n"
+const KEY: str = "[[key]]\nname = \"app\"\nall_namespaces = true\nrights = [\"read\", \"write\"]\ndigest = \"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"\n"
+
+priv fn problems(text: str) -> Vec<str> {
+    try { let _ = Config.parse(text)?; [] } catch { Wrong { problems } => problems.clone() }
+}
+
+test "a complete file is read" {
+    let c: Config = Config.parse("listen = \"[::1]:99\"\n$BASE[cache]\nram_mb = 64\n$KEY")?
+    assert c.host == "::1" && c.port == 99 && c.bucket == "db" && c.ram_mb == 64
+    assert c.keys[0].rights.has(.Write) && !c.keys[0].rights.has(.Admin) && c.keys[0].digest.len() == 32
+    assert problems("development = true\n$BASE") == []
+}
+
+test "a server never opens wider than the file says" {
+    assert problems(BASE) == ["there is no [[key]], so nobody could call the server"]
+    assert problems("development = true\nlisten = \"0.0.0.0:80\"\n$BASE") == ["development = true needs a loopback address in listen"]
+    assert problems("development = true\n$BASE$KEY") == ["development = true takes no keys"]
+    let no_list: str = std.text.replace(KEY, "all_namespaces = true", "namespaces = []")
+    assert problems("$BASE$no_list") == ["key app needs either namespaces, with at least one name, or all_namespaces = true"]
+    let typo: str = std.text.replace(KEY, "\"write\"", "\"wirte\"")
+    assert problems("$BASE$typo") == ["key.rights has an unknown right, wirte"]
+    assert problems("$BASE$KEY$KEY") == ["two keys are named app"]
+}
+
+test "every mistake is reported" {
+    assert problems("listen = \"8080\"\nnode = 3\nspeed = 1").len() == 8
+    assert problems("node = ")[0].starts_with("line 1")
+}
+
+test "only the machine itself is a loopback address" {
+    for h in ["127.0.0.1", "127.9.9.9", "::1", "localhost"] { assert is_loopback(h) }
+    for h in ["0.0.0.0", "10.0.0.1", "::", "127.example.com:80", "1270.0.0.1"] { assert !is_loopback(h) }
+}
+
+test "a command line is read, or refused" {
+    let a: Args = read_args(["engine", "--supervised-by", "12", "--after-crash", "f.toml"]) ?? fail std.NotFound {}
+    assert a.role == "engine" && a.file == "f.toml" && a.parent == .Some(12) && a.after_crash
+    for bad in ["engine", "serve f", "run f g", "new-key f", "run --fast", "run --supervised-by"] { assert read_args(bad.split(" ")) is .None }
+}
