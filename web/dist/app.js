@@ -111,8 +111,8 @@ const day = t => { const d = new Date(t); return isNaN(d) ? String(t) : d.toLoca
 const pct = c => c == null ? null : Math.round(c * 100) + '%';
 const valid = r => [r.valid_from && 'from ' + day(r.valid_from), r.valid_to && 'until ' + day(r.valid_to)].filter(Boolean).join(' ') || 'no limits recorded';
 function relWord(type, back) {
-  const inverse = st.onto.relations.find(r => r.name === type)?.inverse;
-  return !back ? words(type) : inverse ? words(inverse) : words(type) + ' (reversed)';
+  const r = st.onto.relations.find(x => x.name === type);
+  return !back || r?.symmetric ? words(type) : r?.inverse ? words(r.inverse) : words(type) + ' (reversed)';
 }
 const recLink = (id, text) => h('a', { href: link('explore', { id }) }, text || label(id));
 const facts = pairs => h('dl', {}, pairs.filter(x => x[1] != null && x[1] !== false).map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));

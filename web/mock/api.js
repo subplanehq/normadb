@@ -9,9 +9,9 @@ const src = (n, confidence, x = {}) => ({ confidence, source: { document: `Docum
 
 const PEOPLE = [['ann-li', 'Ann Li', 'Head of procurement'], ['omar-haddad', 'Omar Haddad', 'Finance director'], ['june-park', 'June Park', 'Data protection officer']];
 const RIGHTS = ['read', 'write', 'branch', 'merge'];
-const prop = (name, type) => ({ name, type, list: false, required: false, unique: false, indexed: true });
-const ent = (name, ...properties) => ({ name, parents: [], subtypes: [], properties });
-const rel = (name, from, to, inverse, chain = false) => ({ name, from: [from], to: [to], inverse, chain, weight: 1, properties: [] });
+const prop = (name, type) => ({ name, type, list: false, required: false, unique: false });
+const ent = (name, ...properties) => ({ name, parents: [], subtypes: [], abstract: false, properties });
+const rel = (name, from, to, inverse, chain = false) => ({ name, from: [from], to: [to], inverse, symmetric: false, chain, weight: 1, min_out: 0, min_in: 0, properties: [] });
 const COMPILED = {
   entities: [ent('Contract', prop('name', 'string'), prop('value_eur', 'int')), ent('Department', prop('name', 'string')), ent('Document', prop('name', 'string')), ent('Person', prop('name', 'string'), prop('title', 'string')), ent('Policy', prop('name', 'string'), prop('limit_eur', 'int')), ent('Supplier', prop('name', 'string'), prop('country', 'string'))],
   passages: [ent('Passage')],
