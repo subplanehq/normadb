@@ -1,0 +1,106 @@
+namespace norma.supervisor
+
+@derive(Eq, Hash, std.Show)
+struct PlanState { plan: Plan, now: u64, next_pid: i32, live: Vec<i32>, told: Vec<i32>, crashes: u8 }
+
+@derive(Copy, Eq, Hash, std.Show)
+enum PlanAct { Tick, Wait, Up { role: Role }, NotUp { role: Role }, Dies { pid: i32, fatal: bool }, Stop }
+
+@derive(Copy)
+struct PlanModel { policy: Policy }
+
+const QUICK: Policy = Policy { first_pause_ms: 1, max_pause_ms: 4, healthy_ms: 3, grace_ms: 2 }
+
+impl verify.Named<PlanAct> for PlanModel {
+    fn action_name(_m: Self, a: PlanAct) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PlanState, PlanAct> for PlanModel {
+    fn init(_m: Self, mut out: Vec<PlanState>) {
+        out.push(PlanState { plan: Plan.new([.Engine, .Worker]), now: 0, next_pid: 1, live: [], told: [], crashes: 0 })
+    }
+    fn actions(_m: Self, s: PlanState, mut out: Vec<PlanAct>) {
+        out.push(.Tick)
+        if s.now < 8 { out.push(.Wait) }
+        for c in s.plan.children { if c.phase is .Starting { out.push(.Up { role: c.role }); if s.crashes < 3 { out.push(.NotUp { role: c.role }) } } }
+        for pid in s.live {
+            if s.crashes < 3 || s.plan.stopping { out.push(.Dies { pid, fatal: false }) }
+            out.push(.Dies { pid, fatal: true })
+        }
+        out.push(.Stop)
+    }
+    fn step(m: Self, s: PlanState, a: PlanAct) -> Option<PlanState> {
+        let n = s.clone()
+        match a {
+            .Wait => { n.now += 1 },
+            .Tick => {
+                for o in n.plan.tick(m.policy, s.now) {
+                    let pid = match o { .Terminate { pid } => pid, .Kill { pid } => pid, _ => continue }
+                    if !n.told.contains(pid) { n.told.push(pid) }
+                }
+            },
+            .Up { role } => { n.plan.started(role, n.next_pid, s.now); n.live.push(n.next_pid); n.next_pid += 1 },
+            .NotUp { role } => { n.plan.failed(m.policy, role, s.now); n.crashes += 1 },
+            .Dies { pid, fatal } => {
+                n.plan.ended(m.policy, pid, fatal, s.now)
+                n.live.retain { p => p != pid }
+                n.told.retain { p => p != pid }
+                if !s.plan.stopping { n.crashes += 1 }
+            },
+            .Stop => n.plan.stop(),
+        }
+        .Some(n)
+    }
+    fn check(m: Self, s: PlanState, mut broken: Vec<verify.FailureId>) {
+        if s.live.len() > s.plan.children.len() { broken.push(verify.FailureId.invariant("one", .Custom("a role runs twice"))) }
+        for pid in s.live {
+            let tracked = false
+            for c in s.plan.children {
+                match c.phase { .Running { pid: p, .. } => { tracked = tracked || p == pid }, .Stopping { pid: p, .. } => { tracked = tracked || p == pid }, _ => {} }
+            }
+            if !tracked { broken.push(verify.FailureId.invariant("tracked", .Custom("a live child is forgotten"))) }
+        }
+        if s.plan.done() && !s.live.is_empty() { broken.push(verify.FailureId.invariant("done", .Custom("the supervisor ends before its children"))) }
+        for pid in s.told { if s.live.contains(pid) && !s.plan.stopping { broken.push(verify.FailureId.invariant("told", .Custom("a child is stopped without a reason"))) } }
+        for c in s.plan.children {
+            if (c.phase is .Waiting { until }) && until > s.now + m.policy.max_pause_ms { broken.push(verify.FailureId.invariant("pause", .Custom("a pause is too long"))) }
+        }
+    }
+}
+
+test "a role never runs twice, no child is forgotten, and the supervisor ends last" {
+    let e = verify.spec<PlanModel, PlanState, PlanAct>(PlanModel { policy: QUICK }).try_explore(.{ name: "plan", max_states: .Some(3_000_000) })
+    e.verdict.assert_proved()
+}
+
+test "pauses double up to the limit" {
+    let p = Policy {}
+    assert p.pause(0) == 0
+    assert p.pause(1) == 100
+    assert p.pause(2) == 200
+    assert p.pause(9) == 25_600
+    assert p.pause(10) == 30_000
+    assert p.pause(4_000_000_000) == 30_000
+}
+
+test "a long run resets the pause, and a fatal exit stops everything" {
+    let pol = Policy {}
+    let p = Plan.new([.Engine, .Worker])
+    assert p.tick(pol, 0) == [Order.Start { role: .Engine, after_crash: false }, .Start { role: .Worker, after_crash: false }]
+    p.started(.Engine, 10, 0)
+    p.started(.Worker, 11, 0)
+    p.ended(pol, 10, false, 5)
+    assert p.tick(pol, 104) == []
+    assert p.tick(pol, 105) == [Order.Start { role: .Engine, after_crash: true }]
+    p.started(.Engine, 12, 105)
+    p.ended(pol, 12, false, 70_000)
+    assert p.children[0].streak == 1
+    assert p.tick(pol, 70_100).len() == 1
+    p.started(.Engine, 13, 70_100)
+    p.ended(pol, 13, true, 70_200)
+    assert p.tick(pol, 70_200) == [Order.Terminate { pid: 11 }]
+    assert p.tick(pol, 120_000) == [Order.Kill { pid: 11 }]
+    p.ended(pol, 11, false, 120_001)
+    assert p.done()
+    assert p.status == EXIT_FATAL
+}

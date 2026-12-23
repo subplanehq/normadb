@@ -30,8 +30,8 @@ priv fn store(mut objects: Map<str, Vec<u8>>, move bytes: Vec<u8>) -> ObjectRef 
 
 priv fn part(object: ObjectRef, mask: Option<ObjectRef>) -> Part {
     Part {
-        kind: .Text, shard: ShardNo { n: 0 }, object, directory: Section { at: 32, len: 0, crc: 0 }, rows: 1,
-        first: RecNo.of(0), last: RecNo.of(0), cluster: .None, space: "", mask,
+        kind: .Text, shard: ShardNo { n: 0 }, job: JobNo { n: 1 }, object, directory: Section { at: 32, len: 0, crc: 0 }, rows: 1,
+        first: RecNo.of(0), last: RecNo.of(0), cluster: .None, space: "", mask, text: TextTotals { passages: 1, length: 1 },
     }
 }
 

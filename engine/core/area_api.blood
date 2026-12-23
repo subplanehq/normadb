@@ -22,14 +22,17 @@ pub struct ShardView {
     /// All parts of this shard, whatever their kind.
     pub parts: Vec<Part>
     pub clusters: Vec<Cluster>
-    /// Newest row of each record in the tail. Indexes search these exactly. The scope hides the older
-    /// rows that they replace.
+    /// Newest row of each record in the tail. Indexes search these exactly, and check them with
+    /// `scope.fresh`. `scope.folded` hides the older rows that they replace.
     pub tail: Vec<Row>
+    /// `TailAcls.of(tail, ...)`.
+    pub tail_acls: TailAcls
 }
 
 @derive(Copy, Eq, Show)
 pub struct Hit {
-    pub rec: RecNo
+    /// Made by the scope, so an unchecked record can't become a hit.
+    pub rec: Seen
     pub score: f64
 }
 
@@ -88,32 +91,6 @@ pub shareable service TextIndex {
     fn filter(view: ShardView, f: Filter, deadline: Deadline) -> RecordSet fails { IndexError };
 }
 
-/// A relation that a hop followed. `tie` is a hash of its public ID, so that ties don't depend on
-/// shards.
-@derive(Copy, Eq, Show)
-pub struct Edge {
-    pub from_rec: RecNo
-    pub to_rec: RecNo
-    pub relation: RecNo
-    pub step: Step
-    pub score: f32
-    pub tie: u64
-}
-
-/// A shard's best visible relations of one node and step, and how many visible ones there are.
-@derive(Eq, Show)
-pub struct Neighbours {
-    pub from_rec: RecNo
-    pub step: Step
-    pub visible: u64
-    pub best: Vec<Edge>
-}
-
-/// The graph area. Each hop asks every shard once, and hidden relations never count.
-pub shareable service GraphIndex {
-    fn hop(view: ShardView, nodes: [RecNo], steps: [Step], per_node: u32, scope: Scope, deadline: Deadline) -> Vec<Neighbours> fails { IndexError };
-}
-
 /// Lookups of records by number and by public ID. The worker area implements it with the parts it
 /// builds.
 pub shareable service RecordIndex {
@@ -124,14 +101,27 @@ pub shareable service RecordIndex {
     fn by_alias(view: ShardView, alias: str) -> Vec<RecNo> fails { IndexError };
 }
 
-/// The permission area.
+/// One shard's folded access lists, as loaded from its parts.
+pub struct FoldedAcls {
+    pub column: AclColumn
+    pub members: AclMembers
+}
+
+/// Access list to records, home pages only: the records of list `a` are `records[at[a]..at[a + 1]]`, as page and slot of the column.
+pub struct AclMembers { pub at: Vec<u32>, pub records: Vec<u32> }
+
+/// The permission area. Both are cached: the first by table and exact group list, the second by snapshot part.
 pub shareable service Permissions {
     /// The access lists that these groups may see. A deny always wins, and an unknown group matches
     /// nothing.
-    fn permitted(ns: str, table: ObjectRef, groups: [str]) -> AclSet fails { IndexError };
-    fn column(view: ShardView) -> AclColumn fails { IndexError };
-    /// Permitted records if there are at most `max`, else `None`.
-    fn list(view: ShardView, scope: Scope, max: u32) -> Option<Vec<RecNo>> fails { IndexError };
+    fn permitted(ns: str, table: ObjectRef, groups: [str]) -> Shared<AclSet> from {} fails { IndexError };
+    fn folded(view: ShardView) -> Shared<FoldedAcls> from {} fails { IndexError };
+    /// The lists of these blocks, from the parts of any shard. For `Current`, because an old snapshot's
+    /// blocks may live elsewhere today.
+    fn column(ns: str, parts: [Part], blocks: [u32]) -> Shared<AclColumn> from {} fails { IndexError };
+    /// Every result the scope allows, if there are at most `max`, else `None`. Exact, so that a plan
+    /// can't depend on hidden records.
+    fn list(folded: FoldedAcls, scope: Scope, max: u32) -> Option<Vec<Seen>>;
 }
 
 /// Unsigned bytes of a new part, before the worker names, checks and uploads them.
@@ -146,11 +136,14 @@ pub struct BuiltPart {
     pub last: RecNo
     pub cluster: Option<ClusterNo>
     pub space: str
+    /// For `Text` parts.
+    pub text: TextTotals = TextTotals { passages: 0, length: 0 }
 }
 
 /// A part to merge, with the rows of it that are no longer live.
 pub struct PartInput {
     pub part: Part
+    /// The whole object, envelope included and already checked, so sections of `part` fit it.
     pub bytes: Vec<u8>
     pub dead: RecordSet
 }
@@ -162,13 +155,29 @@ pub enum BuildError {
     WrongKind,
 }
 
+/// A record in a part, and what it is filed under: the cluster number in `VectorCodes`, the number of
+/// the node that the entry leads to in `RelationsOut` and `RelationsIn`.
+@derive(Copy, Eq, Show)
+pub struct Filed { pub rec: RecNo, pub under: U48 }
+
 /// Builders are pure: no storage, no names, no clock. The vector, text, graph, permission and worker
 /// areas each implement one for their own kinds, and `norma.app` puts them behind one layer.
 pub shareable service PartBuilder {
-    /// Turns rows of one shard into parts. `clusters` are those that vectors may be assigned to.
+    /// Turns rows into parts of `shard`. `clusters` are those that vectors may be assigned to, in all
+    /// spaces. A relation's row goes to the shard of the node it leads to, so to that of its
+    /// destination for `RelationsOut` and that of its source for `RelationsIn`. Rows come in order
+    /// of record number, each record once, and never a delete.
     fn build(kind: PartKind, shard: ShardNo, rows: [Row], clusters: [Cluster], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
     /// Merges parts of one kind and drops their dead rows.
     fn merge(kind: PartKind, shard: ShardNo, inputs: [PartInput], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
+    /// Live records of a part and what they are filed under. Only for vector codes and relations.
+    fn filed(kind: PartKind, input: PartInput) -> Vec<Filed> fails { BuildError };
+    /// Up to `count` centres for the vectors of these rows in one space: the first clusters of a
+    /// space, or the two halves of a split.
+    fn centres(space: VectorSpace, rows: [Row], count: u32, settings: Settings) -> Vec<Vec<f32>> fails { BuildError };
+    /// The cluster where each row's vector belongs, or `None` for a row without one. `build` assigns
+    /// vectors in the same way.
+    fn assign(space: VectorSpace, rows: [Row], clusters: [Cluster], settings: Settings) -> Vec<Option<ClusterNo>> fails { BuildError };
 }
 
 @derive(Eq, Show)

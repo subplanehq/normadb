@@ -35,6 +35,9 @@ pub enum PartKind {
 pub struct Part {
     pub kind: PartKind
     pub shard: ShardNo
+    /// The job that made it. Parts of one shard and job hold the same records, each kind its own
+    /// view of them, and are merged together.
+    pub job: JobNo
     pub object: ObjectRef
     /// The part's own directory of sections, in a format its area defines.
     pub directory: Section
@@ -47,6 +50,8 @@ pub struct Part {
     pub space: str
     /// Rows of this part that the snapshot hides: a packed `Vec<RecNo>`.
     pub mask: Option<ObjectRef>
+    /// For `Text` parts, all its passages, hidden ones included.
+    pub text: TextTotals
 }
 
 @derive(Copy, Eq, Show, bind.Pack)
@@ -72,7 +77,8 @@ pub struct ChangeList {
     pub deleted: Vec<PublicId>
 }
 
-/// Totals over all live passages of a shard. `strict` BM25 computes its own per caller.
+/// Passages and their words. Totals of a shard still count passages that were replaced since the last
+/// compaction. `strict` BM25 computes exact ones per caller.
 @derive(Copy, Eq, Show, Default, bind.Pack)
 pub struct TextTotals {
     pub passages: u64
