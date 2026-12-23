@@ -71,12 +71,12 @@ test "an old snapshot needs the old list and the current one" {
     let hidden = RecordSet.new()
     let mine = staff()
     let gone = LastAcls.new()
-    let lost = Current { acls: Acls.of(head, tail), gone, parent: .None }
+    let lost = Today.of(Acls.of(old, tail), Acls.of(head, tail), gone, 1)
     // Record 3 is deleted and nobody kept its last list, so it is hidden.
     assert shown(Scope.past(.Some(mine), Acls.of(old, tail), lost, hidden), 5) == [0]
     let kept = LastAcls.new()
     kept.deleted(no(3), STAFF, id(3))
-    let now = Current { acls: Acls.of(head, tail), gone: kept, parent: .None }
+    let now = Today.of(Acls.of(old, tail), Acls.of(head, tail), kept, 1)
     assert shown(Scope.past(.Some(mine), Acls.of(old, tail), now, hidden), 5) == [0, 3]
 }
 
@@ -90,11 +90,11 @@ test "a stricter record under the same public ID hides the deleted one, also aft
     let gone = LastAcls.new()
     gone.deleted(no(0), STAFF, id(9))
     gone.created(no(1), id(9))
-    let now = Current { acls: Acls.of(head, tail), gone, parent: .None }
+    let now = Today.of(Acls.of(old, tail), Acls.of(head, tail), gone, 1)
     assert shown(Scope.past(.Some(mine), Acls.of(old, tail), now, hidden), 2) == []
     let later = LastAcls.of(gone.rows())?
     later.deleted(no(1), BOARD, id(9))
-    let last = Current { acls: Acls.of(after, tail), gone: later, parent: .None }
+    let last = Today.of(Acls.of(old, tail), Acls.of(after, tail), later, 1)
     assert shown(Scope.past(.Some(mine), Acls.of(old, tail), last, hidden), 2) == []
 }
 
@@ -121,9 +121,10 @@ test "a dropped branch also asks its parent, by number and by public ID" {
     let nothing = LastAcls.new()
     let gone = LastAcls.new()
     gone.deleted(no(1), BOARD, id(1))
-    let twins = Twins.new()
-    twins.add(no(2), no(7))
-    let up = Parent { now: Current { acls: Acls.of(main, tail), gone, parent: .None }, twins }
-    let now = Current { acls: Acls.of(branch, tail), gone: nothing, parent: .Some(up) }
-    assert shown(Scope.past(.Some(mine), Acls.of(branch, tail), now, hidden), 9) == [3]
+    let snap = Acls.of(branch, tail)
+    let up = Acls.of(main, tail)
+    let now = Today.of(snap, snap, nothing, 2)
+    assert now.strangers(snap, up, gone) == [no(2), no(3)]
+    now.add_parent(snap, up, gone, [(no(2), no(7))])
+    assert shown(Scope.past(.Some(mine), snap, now, hidden), 9) == [3]
 }

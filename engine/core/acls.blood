@@ -131,7 +131,7 @@ pub fn Acls.get_home(a: Acls, r: RecNo) -> AclNo {
 }
 
 /// The last access list of a deleted record, kept while a retained snapshot can still show it.
-/// `id` is the digest of its public ID in text form.
+/// `id` is the `id_digest` of its public ID.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct LastAcl {
     pub rec: RecNo
@@ -143,6 +143,9 @@ pub struct LastAcl {
     /// show the older record again, and a deletion must never give access.
     pub heir_acl: Option<AclNo>
 }
+
+/// The digest of a public ID's text form, as `LastAcl` keeps it.
+pub fn id_digest(id: PublicId) -> Digest { Digest.of(std.bytes.of_str(id.text())) }
 
 /// The deleted records of one branch. The writer changes it in the same commit as the records.
 @derive(Default)
@@ -206,27 +209,17 @@ pub fn LastAcls.created(mut d: LastAcls, r: RecNo, id: Digest) {
 /// Applies rows in commit order: those of a tail, or those that a job folds.
 pub fn LastAcls.follow(mut d: LastAcls, rows: [Row]) {
     for r in rows {
-        let id = Digest.of(std.bytes.of_str(r.id.text()))
+        let id = id_digest(r.id)
         if r.record is .None { d.deleted(r.rec, r.acl, id) } else { d.created(r.rec, id) }
     }
 }
-/// The deleted records that had this public ID, by the digest of its text form.
+/// The deleted records that had this public ID.
 pub fn LastAcls.with_id(d: LastAcls, id: Digest) -> Vec<RecNo> { d.by_id.get_cloned(id) ?? [] }
 
 /// Drops the entries that no retained snapshot can show any more, and those of purged records.
 pub fn LastAcls.keep(mut d: LastAcls, wanted: LastAcl -> bool) {
     for e in d.rows() { if !wanted(e) { drop_last(mut d, e.rec) } }
 }
-
-/// Records that a dropped branch and its parent know under two numbers, because both created the same public ID.
-/// Branch number to parent number.
-@derive(Default)
-pub struct Twins { priv pairs: Map<RecNo, RecNo> }
-
-pub fn Twins.new() -> Twins { Twins { pairs: Map.new() } }
-/// `on_parent` is the parent's record with the same public ID, live or in its `LastAcls`.
-pub fn Twins.add(mut t: Twins, on_branch: RecNo, on_parent: RecNo) { t.pairs.insert(on_branch, on_parent) }
-priv fn twin_of(t: Twins, r: RecNo) -> RecNo { t.pairs.get_cloned(r) ?? r }
 
 /// A public ID that is hidden from everyone, on every branch and snapshot, with every record number it has or had on
 /// any of them. The writer adds each new number in the commit that gives it out.
