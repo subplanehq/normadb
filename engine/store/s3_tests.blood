@@ -40,6 +40,26 @@ test "a write counts as applied only with a 2xx and an etag" {
     }
 }
 
+test "conditions, ranges and part numbers go out as asked, and are signed" {
+    let headers: Vec<Pair> = [pair("etag", "\"e\"")]
+    provide { http.Client.Stub(answers(reply(200, headers, "0123456789"))), norma.core.Timer.Sim(1), S3(config()) } {
+        norma.core.ObjectStore.put("k", std.bytes.of_str("x"), .Always)?
+        norma.core.ObjectStore.put("k", std.bytes.of_str("x"), .Absent)?
+        norma.core.ObjectStore.put("k", std.bytes.of_str("x"), .Match { etag: "\"old\"" })?
+        let _ = try norma.core.ObjectStore.finish_upload("k", "u", ["e"], .Match { etag: "\"old\"" })
+        norma.core.ObjectStore.get("k", .From { start: 2, len: 3 })?
+        norma.core.ObjectStore.get("k", .Last { len: 4 })?
+        norma.core.ObjectStore.put_part("k", "u&1", 7, std.bytes.of_str("x"))?
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let show: Vec<str> = sent.map { r =>
+            "${r.headers.get("if-none-match") ?? "-"} ${r.headers.get("if-match") ?? "-"} ${r.headers.get("range") ?? "-"}"
+        }
+        assert show == ["- - -", "* - -", "- \"old\" -", "- \"old\" -", "- - bytes=2-4", "- - bytes=-4", "- - -"]
+        assert sent[6].url == "http://127.0.0.1:9000/b/k?partNumber=7&uploadId=u%261"
+        for i in [2u64, 3] { assert (sent[i].headers.get("authorization") ?? "").contains("if-match") }
+    }
+}
+
 test "no connection and no reply are both unknown" {
     for kind in [http.RequestError.Connect { detail: "" }, .Timeout { phase: .Total }, .Transport { detail: "" }, .Tls { kind: .Closed, detail: "" }] {
         provide { http.Client.Stub(answers(.Err { kind: kind.clone() })), norma.core.Timer.Sim(1), S3(config()) } {

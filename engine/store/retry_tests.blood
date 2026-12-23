@@ -37,6 +37,10 @@ test "only reads are repeated" {
         norma.core.ObjectStore.put("k", some_bytes(3), .Always)?
         SimBucket.plan([.Busy, .Busy])
         assert norma.core.ObjectStore.head("k")?.size == 3
+        SimBucket.plan([.Busy, .Busy])
+        assert norma.core.ObjectStore.get("k", .All)?.body.len() == 3
+        SimBucket.plan([.Busy, .Busy])
+        assert norma.core.ObjectStore.list("k", "", 5)?.items.len() == 1
         SimBucket.plan([.Busy, .Busy, .Busy])
         assert (try norma.core.ObjectStore.get("k", .All)) is .Err(.Unknown { .. })
         SimBucket.plan([.Busy])
