@@ -1,0 +1,141 @@
+/// Small random graphs for tests, and shards that answer from them by brute force.
+namespace norma.graph
+
+@derive(Copy, Eq, Hash)
+struct Rel { from: u64, to: u64, kind: u32, score: u8, tie: u32, id: u64, open: bool }
+
+/// What one caller could look at. `open` tells what the caller may see.
+@derive(Eq, Hash)
+struct World { nodes: Vec<bool>, rels: Vec<Rel> }
+
+/// How a test shard breaks the rules, to show that the tests notice.
+@derive(Copy, Eq, Show)
+enum Bug { None, CountsHidden, LimitsHidden, ShowsHiddenNodes, ShowsHiddenRelations, ConfirmsHiddenSeeds, StopsAtLimit, SharesBudget, StopsAtBudget }
+
+fn World.draw(mut t: std.Tape, nodes: u64, rels: u64) -> World {
+    let w = World { nodes: [], rels: [] }
+    let n = 1 + t.pick(nodes)
+    for _ in 0..n { let hidden = t.pick(4) == 3; w.nodes.push(!hidden) }
+    for i in 0..t.pick(rels + 1) {
+        let from = t.pick(n)
+        let to = t.pick(n)
+        let kind = t.pick(3).to_u32()
+        let score = t.pick(5).to_u8()
+        let tie = t.pick(3).to_u32()
+        let hidden = t.pick(4) == 3
+        w.rels.push(Rel { from, to, kind, score, tie, id: 1000 + i, open: !hidden })
+    }
+    w
+}
+
+/// The same world without anything the caller may not see.
+fn World.erased(w: World) -> World {
+    World { nodes: w.nodes.clone(), rels: [r for r in w.rels if r.open && w.nodes[r.from] && w.nodes[r.to]] }
+}
+
+/// Every record number of a block lives on one shard, so nodes are spread over four blocks.
+fn node_of(n: u64) -> norma.core.RecNo { norma.core.RecNo.at((n % 4).to_u32(), n.to_u32()) }
+fn relation_of(id: u64) -> norma.core.RecNo { norma.core.RecNo.at((4 + id % 2).to_u32(), id.to_u32()) }
+/// The number of a node or relation in its world.
+fn plain(r: norma.core.RecNo) -> u64 { r.slot().to_u64() }
+fn home(block: u32, shards: u64) -> u64 { block.to_u64() * 7 % 5 % shards }
+fn step_of(kind: u32, reverse: bool) -> norma.core.Step { norma.core.Step { relation: norma.core.RelationNo { n: kind }, reverse } }
+
+/// Relations with the same `tie` get the same public ID, to see that equal hashes are no problem.
+fn Rel.id_of(r: Rel) -> norma.core.PublicId { norma.core.PublicId.of("~r", "k${r.tie}") }
+
+/// Hidden nodes stay in `nodes` after `erased`, so that node numbers keep their meaning. Nothing leads to them.
+fn World.reply(w: World, ask: norma.core.HopAsk, shard: u64, shards: u64, bug: Bug) -> norma.core.HopReply {
+    let out = norma.core.HopReply { seen: [], counts: [], edges: [] }
+    let spent: u64 = 0
+    for i in 0..ask.nodes.len() {
+        let n = plain(ask.nodes[i])
+        if n >= w.nodes.len() { continue }
+        if home(ask.nodes[i].block(), shards) == shard && (w.nodes[n] || bug == .ConfirmsHiddenSeeds) { out.seen.push(i) }
+        if bug != .SharesBudget { spent = 0 }
+        for j in 0..ask.steps.len() {
+            let s = ask.steps[j]
+            let all: Vec<(norma.core.Edge, bool)> = []
+            for r in w.rels {
+                let a = if s.reverse { r.to } else { r.from }
+                let b = if s.reverse { r.from } else { r.to }
+                if a != n || r.kind != s.relation.n || home(node_of(b).block(), shards) != shard { continue }
+                let ok = (r.open || bug == .ShowsHiddenRelations) && (w.nodes[b] || bug == .ShowsHiddenNodes)
+                all.push((norma.core.Edge { node: node_of(b), relation: relation_of(r.id), score: (r.score.to_f64() / 4.0).to_f32(), tie: tie_of(r.id_of()) }, ok))
+            }
+            all.sort_by { x, y => order(x.0, y.0) }
+            if bug == .LimitsHidden { all.truncate(ask.per_node) }
+            let best: Vec<norma.core.Edge> = []
+            let visible: u64 = 0
+            for x in all {
+                if spent > (if bug == .StopsAtBudget { ask.budget - 1 } else { ask.budget }) || (bug == .StopsAtLimit && best.len() == ask.per_node) { break }
+                if x.1 || bug == .CountsHidden { visible += 1; spent += 1 }
+                if x.1 && best.len() < ask.per_node { best.push(x.0) }
+            }
+            if visible > 0 {
+                out.counts.push(norma.core.HopCount { slot: i * ask.steps.len() + j, visible, edges: best.len() })
+                out.edges.append_copy(best)
+            }
+        }
+    }
+    out
+}
+
+layer Shards.Brute(w: view World, shards: u64, bug: Bug): Shards {
+    fn hop(ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> fails { norma.core.IndexError } { [w.reply(ask, i, shards, bug) for i in 0..shards] }
+}
+
+fn all_steps() -> Vec<norma.core.Step> {
+    [step_of(0, false), step_of(0, true), step_of(1, false), step_of(2, true)]
+}
+
+struct Question { seeds: Vec<Seed>, limit: u64, keep: u64, budget: u64, two: bool, depth: u64, one_step: bool }
+
+fn Question.draw(mut t: std.Tape, nodes: u64) -> Question {
+    let seeds: Vec<Seed> = []
+    for _ in 0..1 + t.pick(3) { let node = t.pick(nodes + 1); let m = 1 + t.pick(3); seeds.push(Seed { node: node_of(node), mass: m.to_f64() }) }
+    let limit = 1 + t.pick(4)
+    let keep = 1 + t.pick(4)
+    let tight = t.bool()
+    let budget = if tight { 1 + t.pick(12) } else { 100000 }
+    let two = t.bool()
+    let depth = 1 + t.pick(6)
+    let one_step = t.bool()
+    Question { seeds, limit, keep, budget, two, depth, one_step }
+}
+
+fn Question.weighted(_q: Question) -> Vec<Weighted> {
+    let w: [f64; 4] = [1.0, 0.5, 2.0, 0.7]
+    let s = all_steps()
+    [Weighted { step: s[i], weight: w[i] } for i in 0u64..4]
+}
+
+fn text(r: norma.core.RecNo) -> str { let n: u64 = r.n; "$n" }
+
+priv fn via(v: Option<Via>) -> str { if v is .Some(x) { "${text(x.from)}-${text(x.relation)}" } else { "." } }
+
+/// Every graph answer as text, with exact bits of every score.
+fn World.answer(w: World, q: Question, shards: u64, bug: Bug) -> str {
+    provide { Shards.Brute(w, shards, bug) } { q.answers() }
+}
+
+fn Question.answers(q: Question) -> str needs { Shards } {
+    let told: Option<str> = try { q.told()? }
+    told ?? "failed"
+}
+
+priv fn Question.told(q: Question) -> str needs { Shards } fails { norma.core.IndexError, BadWeight } {
+    let out = ""
+    let x = expand(Expand { seeds: q.seeds.clone(), steps: q.weighted(), hops: if q.two { .Two } else { .One }, per_node: PerStep(q.limit), keep: Keep(q.keep), budget: Budget(q.budget) })?
+    out.push("expand ${x.read} ${x.incomplete}")
+    for r in x.reached { out.push(" ${text(r.node)}:${std.f64.to_bits(r.score)}:${via(r.first)}:${via(r.second)}") }
+    let steps: Vec<norma.core.Step> = if q.one_step { [step_of(0, false)] } else { all_steps() }
+    let c = follow(Follow { seeds: [s.node for s in q.seeds], steps, depth: Depth(q.depth), per_node: PerStep(q.limit), budget: Budget(q.budget) })?
+    out.push("\nchain ${c.incomplete} ${c.at_depth_limit()}")
+    for i in 0..c.found.len() { out.push(" ${text(c.found[i].node)}@${c.found[i].depth}"); for l in c.path(i) { out.push("<${text(l.relation)}") } }
+    let p = page_rank(PageRank { seeds: q.seeds.clone(), steps: q.weighted(), per_node: PerStep(q.limit), keep: Keep(q.keep), budget: Budget(q.budget) })?
+    out.push("\nrank ${p.read} ${p.incomplete}")
+    for r in p.ranked { out.push(" ${text(r.node)}:${std.f64.to_bits(r.mass)}") }
+    out
+}
+

@@ -1,0 +1,251 @@
+/// A search request after its JSON has been read, with every limit of `docs/api.md` checked. Names of
+/// types and relations are still text here, because the ontology belongs to the pinned snapshot.
+namespace norma.query
+
+/// Which data a read sees.
+@derive(Eq, Show)
+pub struct ReadAt {
+    pub branch: str = "main"
+    /// A retained snapshot, instead of a branch.
+    pub snapshot: Option<str> = .None
+    pub at_seq: Option<norma.core.Seq> = .None
+    pub min_seq: Option<norma.core.Seq> = .None
+    pub latest: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Dense {
+    pub vector: norma.core.DenseVector
+    pub weight: f64 = 1.0
+}
+
+@derive(Eq, Show)
+pub struct Sparse {
+    pub vector: norma.core.SparseVector
+    pub weight: f64 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Kinds {
+    pub entity: bool
+    pub passage: bool
+    pub relation: bool
+}
+
+pub const NODES: Kinds = Kinds { entity: true, passage: true, relation: false }
+
+/// Hard scope: only the neighbourhood of these entities.
+@derive(Eq, Show)
+pub struct Within {
+    pub ids: Vec<norma.core.PublicId>
+    pub hops: u32
+    pub relations: Vec<RelationName>
+}
+
+/// A relation or inverse name. `^name` follows it backwards, and a plain name goes both ways.
+@derive(Eq, Show)
+pub struct RelationName {
+    pub name: str
+    pub backwards_only: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExpandMethod { Typed, PageRank }
+
+@derive(Eq, Show)
+pub struct Expand {
+    pub method: ExpandMethod = .Typed
+    pub hops: u32 = 1
+    /// Empty means all.
+    pub relations: Vec<RelationName>
+    pub per_node: u32 = 20
+    pub intermediates: u32 = 100
+    pub damping: f64 = 0.85
+}
+
+@derive(Eq, Show)
+pub struct Chains {
+    pub relations: Vec<str>
+    pub max_steps: u32 = 5
+}
+
+/// A name with a weight.
+@derive(Eq, Show)
+pub struct Weighted {
+    pub name: str
+    pub weight: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct FusionWeights {
+    pub text: f64 = 1.0
+    pub vector: f64 = 1.0
+    pub sparse: f64 = 1.0
+    pub alias: f64 = 1.0
+    pub graph: f64 = 1.0
+}
+
+@derive(Eq, Show)
+pub struct MaxSim {
+    pub vector: norma.core.MultiVector
+    pub candidates: u32 = 100
+}
+
+@derive(Eq, Show)
+pub struct Include {
+    /// `None` returns all properties.
+    pub properties: Option<Vec<str>> = .None
+    pub text: bool = true
+    pub vectors: bool = false
+    pub evidence: bool = true
+    pub parent: bool = false
+    pub linked: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct SearchRequest {
+    pub at: ReadAt
+    pub text: Option<norma.core.TextQuery> = .None
+    pub vectors: Vec<Dense>
+    pub sparse: Vec<Sparse>
+    pub aliases: bool = true
+    pub start: Vec<norma.core.PublicId>
+    pub kinds: Kinds = NODES
+    pub types: Vec<str>
+    pub filter: Option<norma.core.Filter> = .None
+    pub valid_at: Option<i64> = .None
+    pub min_confidence: Option<f64> = .None
+    pub within: Option<Within> = .None
+    pub expand: Option<Expand> = .None
+    pub chains: Option<Chains> = .None
+    pub relation_weights: Vec<Weighted>
+    pub answer_types: Vec<Weighted>
+    pub answer_types_only: bool = false
+    pub fusion: Fusion = Fusion.Rrf { k: 60.0 }
+    pub fusion_weights: FusionWeights = FusionWeights {}
+    pub max_sim: Option<MaxSim> = .None
+    pub exact: bool = false
+    /// 1 to 10, or 0 for the engine's choice.
+    pub effort: u32 = 0
+    pub limit: u32 = 10
+    pub include: Include = Include {}
+    pub explain: bool = false
+    pub deadline_ms: u64 = 10_000
+}
+
+pub fn SearchRequest.empty() -> SearchRequest {
+    SearchRequest { at: ReadAt {}, vectors: [], sparse: [], start: [], types: [], relation_weights: [], answer_types: [] }
+}
+
+priv fn refuse(ok: bool, code: norma.core.Code, field: str, message: str) fails { norma.core.Fault } {
+    if !ok { fail norma.core.Fault { field: field.clone(), ..norma.core.Fault.of(code, message) } }
+}
+
+/// NaN and infinity compare as false here, so they are refused too.
+priv fn is_weight(x: f64) -> bool { x >= 0.0 && x <= 1.0e6 }
+
+priv fn finite(xs: [f32]) -> bool {
+    for x in xs { if !(x > -1.0e30 && x < 1.0e30) { return false } }
+    true
+}
+
+pub fn ReadAt.check(r: ReadAt) fails { norma.core.Fault } {
+    if r.snapshot is .Some(name) {
+        refuse(r.branch == "main", .BadRequest, "snapshot", "`snapshot` and `branch` can't be used together")?
+        refuse(norma.core.is_name(name), .BadRequest, "snapshot", "not a valid name")?
+    }
+    refuse(norma.core.is_name(r.branch), .BadRequest, "branch", "not a valid name")?
+}
+
+/// The limits of sections 4 and 15.
+pub fn SearchRequest.check(q: SearchRequest) fails { norma.core.Fault } {
+    q.at.check()?
+    let asks = q.text is .Some(_) || q.vectors.len() > 0 || q.sparse.len() > 0 || q.start.len() > 0
+    refuse(asks, .BadRequest, "", "a search needs `text`, `vectors`, `sparse` or `start`")?
+    if q.text is .Some(t) {
+        refuse(!t.text.trim().is_empty(), .BadRequest, "text", "the text is empty")?
+        refuse(t.text.len() <= 8192, .LimitExceeded, "text", "at most 8 KiB of text")?
+        for (_, w) in t.fields { refuse(is_weight(w), .BadRequest, "text.fields", "a weight is a number from 0 to 1,000,000")? }
+    }
+    refuse(q.vectors.len() <= 4, .LimitExceeded, "vectors", "at most 4 vectors")?
+    refuse(q.sparse.len() <= 4, .LimitExceeded, "sparse", "at most 4 sparse vectors")?
+    for v in q.vectors {
+        refuse(is_weight(v.weight), .BadRequest, "vectors", "a weight is a number from 0 to 1,000,000")?
+        check_dense(v.vector, "vectors")?
+    }
+    for v in q.sparse {
+        refuse(is_weight(v.weight), .BadRequest, "sparse", "a weight is a number from 0 to 1,000,000")?
+        check_sparse(v.vector, "sparse")?
+    }
+    refuse(q.start.len() <= 100, .LimitExceeded, "start", "at most 100 start entities")?
+    if q.within is .Some(w) {
+        refuse(w.ids.len() >= 1 && w.ids.len() <= 100, .LimitExceeded, "within.ids", "1 to 100 entities")?
+        refuse(w.hops == 1 || w.hops == 2, .BadRequest, "within.hops", "1 or 2 hops")?
+    }
+    if q.expand is .Some(e) {
+        refuse(e.hops == 1 || e.hops == 2, .BadRequest, "expand.hops", "1 or 2 hops")?
+        refuse(e.per_node >= 1 && e.per_node <= 200, .LimitExceeded, "expand.per_node", "1 to 200")?
+        refuse(e.intermediates >= 1 && e.intermediates <= 1000, .LimitExceeded, "expand.intermediates", "1 to 1,000")?
+        refuse(e.damping > 0.0 && e.damping < 1.0, .BadRequest, "expand.damping", "above 0 and below 1")?
+    }
+    if q.chains is .Some(c) {
+        refuse(c.relations.len() >= 1 && c.relations.len() <= 20, .LimitExceeded, "follow_chains.relations", "1 to 20 relations")?
+        refuse(c.max_steps >= 1 && c.max_steps <= 10, .LimitExceeded, "follow_chains.max_steps", "1 to 10")?
+    }
+    for w in q.relation_weights { refuse(is_weight(w.weight), .BadRequest, "relation_weights", "a weight is a number from 0 to 1,000,000")? }
+    for w in q.answer_types { refuse(is_weight(w.weight), .BadRequest, "answer_types", "a weight is a number from 0 to 1,000,000")? }
+    refuse(!q.answer_types_only || q.answer_types.len() > 0, .BadRequest, "answer_types_only", "needs `answer_types`")?
+    if q.fusion is .Rrf { k } { refuse(k >= 1.0 && k <= 10_000.0, .BadRequest, "fusion.k", "1 to 10,000")? }
+    let f = q.fusion_weights
+    for w in [f.text, f.vector, f.sparse, f.alias, f.graph] { refuse(is_weight(w), .BadRequest, "fusion.weights", "a weight is a number from 0 to 1,000,000")? }
+    if q.max_sim is .Some(m) {
+        refuse(m.candidates >= 50 && m.candidates <= 200, .LimitExceeded, "maxsim.candidates", "50 to 200")?
+        check_multi(m.vector, "maxsim")?
+    }
+    if q.min_confidence is .Some(c) { refuse(c >= 0.0 && c <= 1.0, .BadRequest, "min_confidence", "0 to 1")? }
+    refuse(q.effort <= 10, .BadRequest, "effort", "1 to 10")?
+    refuse(q.limit >= 1 && q.limit <= 1000, .LimitExceeded, "limit", "1 to 1,000")?
+    refuse(q.include.linked <= 20, .LimitExceeded, "include.linked", "at most 20")?
+    refuse(q.deadline_ms >= 1 && q.deadline_ms <= 30_000, .LimitExceeded, "deadline_ms", "1 to 30,000")?
+    if q.filter is .Some(x) { check_filter(x)? }
+}
+
+pub const DIMENSIONS_MAX: u64 = 4096
+
+/// Also used for the vectors of a write.
+pub fn check_dense(v: norma.core.DenseVector, field: str) fails { norma.core.Fault } {
+    refuse(v.values.len() >= 1 && v.values.len() <= DIMENSIONS_MAX, .BadVector, field, "1 to 4,096 dimensions")?
+    refuse(finite(v.values), .BadVector, field, "every value must be a finite number")?
+}
+
+pub fn check_sparse(v: norma.core.SparseVector, field: str) fails { norma.core.Fault } {
+    refuse(v.indices.len() == v.weights.len(), .BadVector, field, "`indices` and `weights` differ in length")?
+    refuse(v.indices.len() >= 1 && v.indices.len() <= 4096, .BadVector, field, "1 to 4,096 values")?
+    refuse(finite(v.weights), .BadVector, field, "every weight must be a finite number")?
+    for w in v.weights { refuse(w > 0.0, .BadVector, field, "every weight must be above 0")? }
+    for i in 1..v.indices.len() { refuse(v.indices[i - 1] < v.indices[i], .BadVector, field, "an index appears twice")? }
+}
+
+pub fn check_multi(v: norma.core.MultiVector, field: str) fails { norma.core.Fault } {
+    let n = v.count.to_u64()
+    refuse(n >= 1 && n <= 1024, .BadVector, field, "1 to 1,024 vectors")?
+    refuse(v.values.len() % n == 0 && v.values.len() >= n && v.values.len() / n <= DIMENSIONS_MAX, .BadVector, field, "vectors of 1 to 4,096 equal dimensions")?
+    refuse(finite(v.values), .BadVector, field, "every value must be a finite number")?
+}
+
+/// At most 100 conditions, nested at most 8 deep. The JSON reader limits depth before this, so the
+/// recursion here is bounded.
+pub fn check_filter(f: norma.core.Filter) fails { norma.core.Fault } {
+    refuse(conditions(f) <= 100, .LimitExceeded, "filter", "at most 100 conditions")?
+}
+
+pub fn conditions(f: norma.core.Filter) -> u64 {
+    match f {
+        .And(all) | .Or(all) | .Not(all) => {
+            let n: u64 = 1
+            for x in all { n += conditions(x) }
+            n
+        },
+        _ => 1,
+    }
+}

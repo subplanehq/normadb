@@ -1,0 +1,143 @@
+/// Writes records as JSON (docs/api.md, section 3).
+namespace norma.api
+
+/// Integers above 2^53 - 1 go out as text, because most JSON readers would round them.
+priv fn put_int(mut w: std.json.Writer, n: i64) {
+    if n > 9_007_199_254_740_991 || n < -9_007_199_254_740_991 { w.str("$n") } else { w.i64(n) }
+}
+
+priv fn date_text(days: i32) -> str {
+    let s = time_text(days.to_i64() * 86_400_000_000)
+    if s.len() >= 10 { s[0..10].clone() } else { "" }
+}
+
+pub fn put_value(mut w: std.json.Writer, v: norma.core.Value) {
+    match v {
+        .Text(s) => w.str(s),
+        .Int(n) => put_int(mut w, n),
+        .Real(x) => w.f64(x),
+        .Bool(b) => w.bool(b),
+        .Date(n) => w.str(date_text(n)),
+        .Time(n) => w.str(time_text(n)),
+        .Texts(all) => { w.begin_array(); for x in all { w.str(x) }; w.end_array() },
+        .Ints(all) => { w.begin_array(); for x in all { put_int(mut w, x) }; w.end_array() },
+        .Reals(all) => { w.begin_array(); for x in all { w.f64(x) }; w.end_array() },
+        .Bools(all) => { w.begin_array(); for x in all { w.bool(x) }; w.end_array() },
+        .Dates(all) => { w.begin_array(); for x in all { w.str(date_text(x)) }; w.end_array() },
+        .Times(all) => { w.begin_array(); for x in all { w.str(time_text(x)) }; w.end_array() },
+    }
+}
+
+priv fn put_floats(mut w: std.json.Writer, values: [f32]) {
+    let b = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for x in values { b.push_u32_le(x.to_bits()) }
+    w.str(std.enc.base64_str(b.view_of(), .Standard))
+}
+
+priv fn put_made_by(mut w: std.json.Writer, model: str, version: str) {
+    if !model.is_empty() { w.field_str("model", model) }
+    if !version.is_empty() { w.field_str("version", version) }
+}
+
+pub fn put_source(mut w: std.json.Writer, s: norma.core.Source) {
+    w.begin_object()
+    if !s.uri.is_empty() { w.field_str("uri", s.uri) }
+    if s.document is .Some(id) { w.field_str("document", id.text()) }
+    if s.passage is .Some(id) { w.field_str("passage", id.text()) }
+    if !s.note.is_empty() { w.field_str("note", s.note) }
+    w.end_object()
+}
+
+/// Source, confidence and validity, as fields of the object that is open.
+pub fn put_meta(mut w: std.json.Writer, m: norma.core.FactMeta) {
+    if m.source is .Some(s) { w.key("source"); put_source(mut w, s) }
+    if m.confidence is .Some(c) { w.field_f64("confidence", c) }
+    if m.valid_from is .Some(t) { w.field_str("valid_from", time_text(t)) }
+    if m.valid_to is .Some(t) { w.field_str("valid_to", time_text(t)) }
+}
+
+priv fn put_ids(mut w: std.json.Writer, ids: [norma.core.PublicId]) {
+    w.begin_array()
+    for id in ids { w.str(id.text()) }
+    w.end_array()
+}
+
+/// A record with what `include` asks for.
+pub fn put_record(mut w: std.json.Writer, r: norma.core.Record, include: norma.query.Include) {
+    w.begin_object()
+    w.field_str("id", r.id.text())
+    match r.body {
+        .Entity { aliases } => {
+            w.field_str("kind", "entity")
+            w.field_str("type", r.id.type_name)
+            w.field_str("key", r.id.key)
+            if aliases.len() > 0 { w.key("aliases"); w.begin_array(); for a in aliases { w.str(a) }; w.end_array() }
+        },
+        .Passage(p) => {
+            w.field_str("kind", "passage")
+            w.field_str("type", r.id.type_name)
+            w.field_str("key", r.id.key)
+            if include.text { w.field_str("text", p.text) }
+            if p.document is .Some(id) { w.field_str("document", id.text()) }
+            if p.position is .Some(n) { w.key("position"); put_int(mut w, n) }
+            if p.mentions.len() > 0 { w.key("mentions"); put_ids(mut w, p.mentions) }
+        },
+        .Relation(k) => {
+            w.field_str("kind", "relation")
+            w.field_str("type", k.type_name)
+            w.field_str("from", k.source.text())
+            w.field_str("to", k.destination.text())
+            if !k.qualifier.is_empty() { w.field_str("qualifier", k.qualifier) }
+        },
+    }
+    w.key("properties")
+    w.begin_object()
+    for p in r.properties {
+        let wanted = match include.properties { .Some(names) => names.contains(p.name), .None => true }
+        if wanted { w.key(p.name); put_value(mut w, p.value) }
+    }
+    w.end_object()
+    put_meta(mut w, r.meta)
+    if r.acl is .Some(a) { w.field_str("acl", a) }
+    if include.vectors { put_vectors(mut w, r) }
+    w.end_object()
+}
+
+priv fn put_vectors(mut w: std.json.Writer, r: norma.core.Record) {
+    if r.vectors.len() > 0 {
+        w.key("vectors")
+        w.begin_object()
+        for v in r.vectors { w.key(v.space); w.begin_object(); w.key("values"); put_floats(mut w, v.values); put_made_by(mut w, v.model, v.version); w.end_object() }
+        w.end_object()
+    }
+    if r.sparse.len() > 0 {
+        w.key("sparse")
+        w.begin_object()
+        for v in r.sparse {
+            w.key(v.space)
+            w.begin_object()
+            w.key("indices")
+            w.begin_array()
+            for i in v.indices { w.u64(i.to_u64()) }
+            w.end_array()
+            w.key("weights")
+            put_floats(mut w, v.weights)
+            put_made_by(mut w, v.model, v.version)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    if r.tokens.len() > 0 {
+        w.key("tokens")
+        w.begin_object()
+        for v in r.tokens { w.key(v.space); w.begin_object(); w.key("values"); put_floats(mut w, v.values); w.field_u64("count", v.count.to_u64()); put_made_by(mut w, v.model, v.version); w.end_object() }
+        w.end_object()
+    }
+}
+
+/// One record as a line of an export. Reading it back gives the same record.
+pub fn record_json(r: norma.core.Record, include: norma.query.Include) -> str {
+    let w = std.json.Writer.new()
+    put_record(mut w, r, include)
+    w.finish()
+}
