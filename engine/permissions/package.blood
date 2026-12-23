@@ -1,0 +1,8 @@
+/// Access lists: which groups may see which records, how that is stored, and how it changes.
+Package {
+    name: "norma.permissions"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

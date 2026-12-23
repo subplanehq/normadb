@@ -1,0 +1,63 @@
+namespace norma.lifecycle
+
+test "garbage goes after the waiting time, and nothing that is reached does" {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w: World = World.new()?
+        w.write(norma.core.MAIN, [person_row(0, 0, "a"), person_row(1, 1, "b")])?
+        w.fold(norma.core.MAIN)?
+        w.write(norma.core.MAIN, [person_row(0, 0, "c")])?
+        w.fold(norma.core.MAIN)?
+        // Never committed, from this writer's past, and from one of an older epoch.
+        let lost = norma.core.ObjectId { epoch: norma.core.Epoch { n: 0 }, nonce: norma.core.Id128 { hi: 5, lo: 5 }, n: 3 }
+        BucketControl.land(lost.key("ns"), b"late")
+        let _ = norma.core.ObjectStore.start_upload(lost.key("ns"))?
+        let later = norma.core.ObjectId { epoch: norma.core.Epoch { n: 2 }, nonce: norma.core.Id128 { hi: 5, lo: 5 }, n: 3 }
+        BucketControl.land(later.key("ns"), b"another writer's")
+        assert w.garbage()? >= 3
+        for _ in 0..6 { let _ = w.turn()? }
+        assert w.root.condemned.len() == 1
+        // Condemned, and still there for readers of older roots.
+        assert w.garbage()? >= 3
+        norma.core.TimerControl.advance(norma.core.LEASE_NS)
+        for _ in 0..4 { let _ = w.turn()? }
+        assert w.garbage()? >= 3
+        w.settle(20)?
+        assert w.garbage()? == 1
+        assert w.root.condemned.len() == 0
+        assert w.whole()
+        assert norma.core.ObjectStore.list_uploads("ns/d/", .None, 10)?.items.len() == 0
+    } }
+}
+
+test "the remembered walk agrees with the one from stored bytes" {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w: World = World.new()?
+        w.write(norma.core.MAIN, [person_row(0, 0, "a")])?
+        w.fold(norma.core.MAIN)?
+        w.run("branch", plan_branch(w.root, "b", "main", false, 0)?)?
+        w.run("retain", plan_retain("ns", w.root, "s", "b", .None, 0)?)?
+        w.write(norma.core.BranchNo { n: 2 }, [person_row(0, 0, "b")])?
+        w.fold(norma.core.BranchNo { n: 2 })?
+        
+        let want: Set<norma.core.ObjectId> = Set.new()
+        for r in w.root.reach("ns")? { let _ = want.insert(r.object.id) }
+        let c = Reacher.new()
+        for _ in 0..2 {
+            let got = c.reach("ns", w.root)?
+            assert got.len() == want.len()
+            for id in got.items_view() { assert want.contains(id) }
+        }
+    } }
+}
+
+test "a commit may refer only to fresh uploads and to what was reachable" {
+    let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 1 }, n: 1 }
+    let one: Set<norma.core.ObjectId> = Set.new()
+    let _ = one.insert(id)
+    let none: Set<norma.core.ObjectId> = Set.new()
+    assert (try check_references(one, one, [], none)) is .Ok(_)
+    assert (try check_references(none, one, [], one)) is .Ok(_)
+    assert (try check_references(none, one, [], none)) is .Err(_)
+    assert (try check_references(one, one, [id], none)) is .Err(_)
+    assert (try check_references(one, none, [id], none)) is .Ok(_)
+}

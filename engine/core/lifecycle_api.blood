@@ -90,3 +90,18 @@ pub struct Review {
 pub shareable service Reviews {
     fn review(ns: str, root: Root, branch: str, to_parent: bool, settled: [Settled]) -> Review fails { Fault };
 }
+
+/// Change lists of this branch up to here aren't needed by any later merge, so folding drops them.
+///
+/// A retained snapshot counts too, because a branch that starts from it merges with this one.
+pub fn Root.changes_needed_after(r: Root, no: BranchNo) -> Seq
+    requires r.is_loaded()
+{
+    let at: u64 = r.seq.n
+    for b in r.branches.here() {
+        if b.no == no && b.parent is .Some(_) { at = std.num.min(at, b.merged_up.n) }
+        if b.parent == .Some(no) { at = std.num.min(at, b.merged_down.n) }
+    }
+    for s in r.retained.here() { if s.branch == no { at = std.num.min(at, s.seq.n) } }
+    Seq { n: at }
+}
