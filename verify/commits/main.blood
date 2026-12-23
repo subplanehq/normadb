@@ -177,10 +177,10 @@ priv fn pace(seconds: u64, size: u64, batch: u64) -> Pace needs { norma.core.Obj
     let at: str = "ns/${norma.core.Timer.random().to_hex()}"
     let p: Pace = Pace { root: [], upload: [], wait: [], errors: 0, last: "" }
     // A server that has just started may refuse the first writes.
-    let tag: str = ""
+    let (root, tag): (str, str) = ("", "")
     for n in 0..30u64 {
         match (try norma.core.ObjectStore.put("$at/root-$n", noise(size), .Absent)) {
-            .Ok(etag) => { at = "$at/root-$n"; tag = etag.clone(); break },
+            .Ok(etag) => { root = "$at/root-$n"; tag = etag.clone(); break },
             .Err(e) => { p.last = "$e"; norma.core.Timer.sleep_ns(500 * MS) },
         }
     }
@@ -194,7 +194,7 @@ priv fn pace(seconds: u64, size: u64, batch: u64) -> Pace needs { norma.core.Obj
             p.upload.push(norma.core.Timer.now_ns() - start)
         }
         let sent: i64 = norma.core.Timer.now_ns()
-        match (try norma.core.ObjectStore.put(at, noise(size), .Match { etag: tag.clone() })) {
+        match (try norma.core.ObjectStore.put(root, noise(size), .Match { etag: tag.clone() })) {
             .Ok(next) => tag = next.clone(),
             .Err(e) => { p.last = "$e"; p.errors += 1; break },
         }
