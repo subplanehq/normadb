@@ -1,0 +1,129 @@
+/// Every walk over every small graph. The model calls `Walk.ask` and `Walk.absorb`, the code that
+/// queries run, so there is no second version of the rules to keep in step.
+///
+/// Bounds: three nodes, each visible or hidden. Between them all six relations and one loop on node 1,
+/// each missing, visible or hidden. Walks of 1, 2 or 4 steps, with a budget that is ample or 2.
+namespace norma.graph
+
+priv const SPOTS: [(u64, u64); 7] = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1), (1, 1)]
+
+@derive(Copy, Eq, Show)
+enum Slip { None, FollowsHidden, ForgetsVisited, IgnoresDepth, WrongParent, HidesTheCut }
+
+@derive(Copy)
+struct Chains { slip: Slip }
+
+/// `graph` is a graph as a number, see `Chains.world`.
+@derive(Eq, Hash)
+struct At { graph: u32, tight: bool, depth: u64, walk: Walk }
+
+@derive(Copy, Eq, Hash, Show)
+enum Answer { Shards { n: u64 } }
+
+/// Bits 0 to 2 are the nodes. Above them comes one base-3 digit per spot: missing, visible, hidden.
+fn Chains.world(graph: u32) -> World {
+    let w = World { nodes: [graph & 1 == 1, graph & 2 == 2, graph & 4 == 4], rels: [] }
+    let rest = graph >> 3
+    for i in 0u64..7 {
+        let d = rest % 3
+        rest /= 3
+        if d > 0 { w.rels.push(Rel { from: SPOTS[i].0, to: SPOTS[i].1, kind: 0, score: 4, tie: i.to_u32(), id: 100 + i, open: d == 1 }) }
+    }
+    w
+}
+
+/// Distances from node 0 over what the caller may see, worked out by relaxing every relation.
+fn Chains.distances(w: World) -> Vec<u64> {
+    let far: Vec<u64> = [99, 99, 99]
+    if w.nodes[0] { far[0] = 0 }
+    for _ in 0u64..3 { for r in w.rels {
+        if r.open && w.nodes[r.from] && w.nodes[r.to] && far[r.from] + 1 < far[r.to] { far[r.to] = far[r.from] + 1 }
+    } }
+    far
+}
+
+priv fn broken_by(what: str) -> verify.FailureId { verify.FailureId.invariant("walk", .Custom(what.clone())) }
+
+impl verify.Named<Answer> for Chains {
+    fn action_name(_m: Self, _a: Answer) -> str { "answer" }
+}
+
+impl verify.Model<At, Answer> for Chains {
+    fn init(_m: Self, mut out: Vec<At>) {
+        for graph in 0u32..17496 { for depth in [1u64, 2, 4] { for tight in [false, true] {
+            let budget: u64 = if tight { 2 } else { 1000 }
+            let walk = Walk.new(Follow { seeds: [node_of(0)], steps: [step_of(0, false)], depth: Depth(depth), budget: Budget(budget) })
+            out.push(At { graph, tight, depth, walk })
+        } } }
+    }
+    fn actions(_m: Self, s: At, mut out: Vec<Answer>) {
+        if s.walk.ask() is .Some(_) { out.push(Answer.Shards(1)); out.push(Answer.Shards(2)) }
+    }
+    fn step(m: Self, s: At, a: Answer) -> Option<At> {
+        let .Some(ask) = s.walk.ask() else { return .None }
+        let .Shards(n) = a
+        let w = Chains.world(s.graph)
+        let bug: Bug = if m.slip == .FollowsHidden { .ShowsHiddenRelations } else { .None }
+        let replies = [w.reply(ask, i, n, bug) for i in 0..n]
+        let walk = s.walk.clone()
+        let ok = (try { walk.absorb(ask, replies)? }) is .Ok(_)
+        if !ok { return .None }
+        if m.slip == .ForgetsVisited && walk.found.len() > 1 { walk.found.push(Found { node: walk.found[0].node, depth: walk.level, origin: .Step { back: 0, relation: relation_of(100), step: ask.steps[0] } }) }
+        if m.slip == .IgnoresDepth { walk.depth += 1 }
+        if m.slip == .WrongParent && walk.found.len() > 2 { walk.found[2].origin = .Step { back: 0, relation: relation_of(103), step: ask.steps[0] } }
+        if m.slip == .HidesTheCut { walk.incomplete = false }
+        .Some(At { walk, ..s.clone() })
+    }
+    fn check(_m: Self, s: At, mut broken: Vec<verify.FailureId>) {
+        let w = Chains.world(s.graph)
+        let far = Chains.distances(w)
+        if s.walk.level > s.depth || s.walk.fuel() > s.depth - s.walk.level { broken.push(broken_by("took more steps than allowed")) }
+        let met = [false; 3]
+        for i in 0..s.walk.found.len() {
+            let f = s.walk.found[i]
+            let n = plain(f.node)
+            if met[n] { broken.push(broken_by("visited a node twice")) }
+            met[n] = true
+            if far[n] != f.depth { broken.push(broken_by("reached a hidden node, or not by a shortest path")) }
+            if f.origin is .Step { back, relation, .. } {
+                let real = false
+                if back < i { for r in w.rels { if relation_of(r.id) == relation && r.open && node_of(r.from) == s.walk.found[back].node && node_of(r.to) == f.node { real = true } } }
+                if !real { broken.push(broken_by("the path isn't made of visible relations")) }
+            }
+        }
+        // A finished walk found everything within its depth, or says that it didn't.
+        if s.walk.ask() is .None && !s.walk.incomplete {
+            for n in 0u64..3 { if far[n] <= s.depth && !met[n] { broken.push(broken_by("missed a node without saying so")) } }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Goal { Over }
+@derive(Copy, Eq, Show)
+enum Law { Answers }
+
+impl verify.Temporal<At, Answer, Goal, Law> for Chains {
+    fn holds(_m: Self, _p: Goal, s: At) -> bool { s.walk.ask() is .None }
+    fn law(_m: Self, _a: Answer) -> Option<Law> { .Some(Law.Answers) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.Eventually { pred: .Over })
+        fair.push(.Weak { law: .Answers })
+    }
+}
+
+test "every walk ends, visits no node twice and shows a real path" {
+    let spec = verify.spec<Chains, At, Answer>(Chains { slip: .None })
+    let found = spec.try_explore(.{ name: "chains" })
+    found.verdict.assert_proved()
+    spec.try_liveness(found.space, .{}).assert_proved()
+}
+
+test "the walk model catches every planted bug" {
+    let checks: Vec<verify.BreakVerdict> = []
+    for slip in [Slip.FollowsHidden, .ForgetsVisited, .IgnoresDepth, .WrongParent, .HidesTheCut] {
+        let spec = verify.spec<Chains, At, Answer>(Chains { slip })
+        checks.push(verify.breaks(std.text.show(slip), spec.try_explore(.{ name: "chains" }).verdict, .{}))
+    }
+    verify.assert_all_break(checks)
+}

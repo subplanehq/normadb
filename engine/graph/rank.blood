@@ -1,0 +1,91 @@
+/// Personalized PageRank over a bounded neighbourhood. It collects the neighbourhood first and then
+/// iterates here, because an iteration over shards would cost a round trip each.
+namespace norma.graph
+
+pub struct PageRank {
+    pub seeds: Vec<Seed>
+    pub steps: Vec<Weighted>
+    pub reach: Reach = reach_of(2)
+    pub rounds: Rounds = rounds_of(4)
+    /// Share of the mass that goes back to the starting nodes in every round.
+    pub restart: f64 = 0.3
+    pub per_node: PerStep = per_step_of(20)
+    pub keep: Keep = keep_of(100)
+    pub budget: Budget = budget_of(100_000)
+    /// Only relations that hold at this time, in microseconds since 1970.
+    pub at: Option<i64> = .None
+}
+
+pub struct Ranked {
+    /// Best first, then by record number. The masses add up to 1.
+    pub ranked: Vec<Seed>
+    pub read: u64
+    pub incomplete: bool
+}
+
+priv struct Arc { to: u64, share: f64 }
+
+pub fn page_rank(ask: PageRank) -> Ranked needs { Shards } fails { norma.core.IndexError, BadWeight } {
+    if !usable(ask.restart) || ask.restart > 1.0 { fail BadWeight {} }
+    let steps = followed(ask.steps)?
+    let seeds = distinct(ask.seeds)?
+    let at: Map<norma.core.RecNo, u64> = Map.new()
+    let nodes: Vec<norma.core.RecNo> = []
+    // Outgoing arcs of node i are `arcs[i]`. Nodes at the edge of the neighbourhood have none.
+    let arcs: Vec<Vec<Arc>> = []
+    let start: Vec<f64> = []
+    let left: u64 = ask.budget
+    let incomplete = false
+    let front = [s for s in seeds if s.mass > 0.0]
+    for level in 0..ask.reach {
+        if front.is_empty() || steps.is_empty() { break }
+        if left == 0 { incomplete = true; break }
+        let q = norma.core.HopAsk { nodes: [s.node for s in front], steps: [s.step for s in steps], per_node: ask.per_node, budget: left, at: ask.at }
+        let replies = Shards.hop(q)?
+        let hop = merge(q, replies)?
+        left -= hop.read
+        incomplete = incomplete || hop.cut
+        if level == 0 {
+            for i in 0..front.len() { if hop.seen[i] { at.insert(front[i].node, nodes.len()); nodes.push(front[i].node); arcs.push([]); start.push(front[i].mass) } }
+        }
+        // All visible relations count here, also those past the limit, so a hub passes little to each.
+        let total: Vec<f64> = Vec.filled(front.len(), 0.0)
+        for s in hop.slots { total[s.at] += steps[s.step].weight * s.degree.to_f64() }
+        let known = nodes.len()
+        let fresh = Board.new()
+        for s in hop.slots {
+            let .Some(from) = at.get_cloned(front[s.at].node) else { continue }
+            for e in s.from..s.to {
+                let x = hop.edges[e]
+                let share = steps[s.step].weight * x.score.to_f64() / total[s.at]
+                let to = at.get_cloned(x.node) ?? nodes.len()
+                if to == nodes.len() { at.insert(x.node, to); nodes.push(x.node); arcs.push([]); start.push(0.0) }
+                arcs[from].push(Arc { to, share })
+                if to >= known { fresh.add(x.node, front[s.at].mass * share, Via { from: front[s.at].node, relation: x.relation, step: steps[s.step].step }) }
+            }
+        }
+        front = fresh.nodes.clone()
+        front.sort_by { a, b => best_first(a, b) }
+        front.truncate(ask.keep)
+    }
+    let sum: f64 = 0.0
+    for x in start { sum += x }
+    if sum <= 0.0 { return Ranked { ranked: [], read: ask.budget - left, incomplete } }
+    for i in 0..start.len() { start[i] /= sum }
+    let mass = start.clone()
+    for _ in 0..ask.rounds {
+        let next: Vec<f64> = Vec.filled(nodes.len(), 0.0)
+        let kept: f64 = 0.0
+        for i in 0..nodes.len() { for a in arcs[i] {
+            let x = (1.0 - ask.restart) * mass[i] * a.share
+            next[a.to] += x
+            kept += x
+        } }
+        // Everything that found no way on goes back to the start, so no mass is lost.
+        for i in 0..nodes.len() { next[i] += (1.0 - kept) * start[i] }
+        mass = next
+    }
+    let ranked = [Seed { node: nodes[i], mass: mass[i] } for i in 0..nodes.len() if mass[i] > 0.0]
+    ranked.sort_by { a, b => best_first(a, b) }
+    Ranked { ranked, read: ask.budget - left, incomplete }
+}

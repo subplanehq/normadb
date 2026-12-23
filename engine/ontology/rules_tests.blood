@@ -1,0 +1,254 @@
+namespace norma.ontology
+
+/// A small graph in memory that answers what the writer's indexes answer.
+priv layer norma.core.Neighbourhood.Graph(move o: Ontology, move records: Map<str, norma.core.Record>): norma.core.Neighbourhood {
+    fn record(id: norma.core.PublicId) -> Option<norma.core.Record> fails { norma.core.IndexError } { records.lookup(id.text()) }
+    fn relation_count(id: norma.core.PublicId, step: norma.core.Step) -> u64 fails { norma.core.IndexError } {
+        let n: u64 = 0
+        for r in records.values() {
+            if r.body is .Relation(key) && o.relation_named(key.type_name) is .Some(info) && info.id == step.relation {
+                if (if step.reverse { key.destination == id } else { key.source == id }) { n += 1 }
+            }
+        }
+        n
+    }
+    fn unique_holders(property: norma.core.PropNo, value: norma.core.Value) -> Vec<norma.core.PublicId> fails { norma.core.IndexError } {
+        let out: Vec<norma.core.PublicId> = []
+        let .Some(p) = o.property(property) else { return out }
+        for r in records.values() {
+            if r.property(p.name) is .Some(v) && v == value { out.push(r.id.clone()) }
+        }
+        out
+    }
+}
+
+priv fn person(key: str, email: str) -> norma.core.Record {
+    let r = norma.core.Record.entity(norma.core.PublicId.of("Person", key))
+    if email.len() > 0 { r.properties.push(norma.core.Property { name: "email", value: .Text(email.clone()) }) }
+    r.properties.push(norma.core.Property { name: "name", value: .Text(key.clone()) })
+    r
+}
+
+priv fn organization(kind: str, key: str) -> norma.core.Record {
+    let r = norma.core.Record.entity(norma.core.PublicId.of(kind, key))
+    r.properties.push(norma.core.Property { name: "name", value: .Text(key.clone()) })
+    r
+}
+
+priv fn link(kind: str, a: norma.core.PublicId, b: norma.core.PublicId) -> norma.core.Record {
+    norma.core.Record.relation(norma.core.RelationKey { source: a.clone(), type_name: kind.clone(), destination: b.clone() })
+}
+
+priv fn graph(records: Vec<norma.core.Record>) -> Map<str, norma.core.Record> {
+    let m: Map<str, norma.core.Record> = Map.new()
+    for r in records { m.insert(r.id.text(), r.clone()) }
+    m
+}
+
+/// The broken rules, as `rule id` in order, when `touched` changed and `records` is the result.
+priv fn broken(records: Vec<norma.core.Record>, touched: Vec<norma.core.PublicId>) -> str fails { Invalid, norma.core.IndexError } {
+    let o = company()?
+    let list: Vec<Touched> = []
+    for id in touched { list.push(Touched { id: id.clone(), operation: .None }) }
+    let found: Vec<str> = provide { norma.core.Neighbourhood.Graph(company()?, graph(records)) } {
+        let out: Vec<str> = []
+        for v in o.check(list)? { out.push("${v.rule} ${v.id.text()}") }
+        out
+    }
+    found.sort()
+    std.text.join(found, ", ")
+}
+
+/// The answers of `accept` for one record.
+priv fn refused(r: norma.core.Record) -> str fails { Invalid } {
+    let copy = r.clone()
+    let out: Vec<norma.core.Violation> = []
+    let _ = company()?.accept(mut copy, .Some(3), mut out)
+    let words: Vec<str> = []
+    for v in out {
+        assert v.operation == .Some(3)
+        words.push("${v.rule} ${v.field}: ${v.message}")
+    }
+    std.text.join(words, "; ")
+}
+
+test "a record alone must fit its type" {
+    assert refused(person("ada", "a@x"))? == ""
+    assert refused(norma.core.Record.entity(norma.core.PublicId.of("Person", "ada")))? == "required_property properties.name: name is required"
+    assert refused(organization("Agent", "a"))?.contains("abstract")
+    assert refused(organization("Robot", "a"))?.contains("no type Robot")
+    assert refused(organization("Paragraph", "a"))?.contains("is a passage type")
+    assert refused(norma.core.Record.passage(norma.core.PublicId.of("Person", "a"), "x"))?.contains("is an entity type")
+    let c = organization("Company", "acme")
+    c.properties.push(norma.core.Property { name: "page", value: .Int(1) })
+    c.properties.push(norma.core.Property { name: "stage", value: .Text("dead") })
+    assert refused(c)? == "unknown_property properties.page: this type has no property page; property_type properties.stage: stage must be one of: startup, public"
+    // An inverse name is only for reading.
+    let a = norma.core.PublicId.of("Company", "a")
+    let b = norma.core.PublicId.of("Person", "b")
+    assert refused(link("employs", a, b))?.contains("no relation employs")
+}
+
+/// Whether a filter value converts to `want`.
+priv fn becomes(o: Ontology, name: str, v: norma.core.Value, want: Option<norma.core.Value>) -> bool {
+    match o.convert(name, v) {
+        .Value(got) => want is .Some(w) && got == w,
+        .WrongType { .. } => want is .None,
+        .UnknownProperty => false,
+    }
+}
+
+test "values become their declared type" {
+    let next = fresh_counters()
+    let o = compile_source("""
+        format = 1
+        [entity.A]
+        properties.day = "date"
+        properties.at = "datetime"
+        properties.n = "int"
+        properties.x = "float"
+        properties.days = { type = "date", many = true }
+        """, Names {}, mut next)?
+    assert becomes(o, "day", .Text("1970-01-03"), .Some(.Date(2)))
+    assert becomes(o, "day", .Text("1969-12-31"), .Some(.Date(-1)))
+    assert becomes(o, "day", .Text("2026-02-30"), .None)
+    assert becomes(o, "day", .Int(3), .None)
+    assert becomes(o, "at", .Text("1970-01-01T01:00:00.0000019+01:00"), .Some(.Time(1)))
+    assert becomes(o, "at", .Text("1969-12-31T23:59:59.9999999Z"), .Some(.Time(-1)))
+    assert becomes(o, "at", .Text("1970-01-01"), .None)
+    assert becomes(o, "n", .Text("9007199254740993"), .Some(.Int(9007199254740993)))
+    assert becomes(o, "n", .Real(1.0), .None)
+    assert becomes(o, "x", .Int(2), .Some(.Real(2.0)))
+    assert becomes(o, "x", .Real(std.f64.INFINITY), .None)
+    // A filter names one item of a list.
+    assert becomes(o, "days", .Text("1970-01-02"), .Some(.Date(1)))
+    assert o.convert("nope", .Int(1)) is .UnknownProperty
+
+    let r = norma.core.Record.entity(norma.core.PublicId.of("A", "a"))
+    r.properties.push(norma.core.Property { name: "days", value: .Texts(["1970-01-02", "1970-01-01"]) })
+    let out: Vec<norma.core.Violation> = []
+    assert o.accept(mut r, .None, mut out) == .Some(.Entity(id(o, "A")))
+    assert out.is_empty()
+    assert r.properties[0].value == .Dates([1, 0])
+    r.properties[0].value = .Text("1970-01-02")
+    let _ = o.accept(mut r, .None, mut out)
+    assert out.len() == 1
+}
+
+test "both ends of a changed relation are checked" {
+    let ada = person("ada", "")
+    let acme = organization("Company", "acme")
+    let sales = organization("Unit", "sales")
+    let job = link("works_at", ada.id, acme.id)
+    assert broken([ada.clone(), acme.clone(), job.clone()], [job.id.clone()])? == ""
+    assert broken([ada.clone(), job.clone()], [acme.id.clone(), job.id.clone()])? == "endpoint_missing ${job.id.text()}, in_use Company/acme"
+    let odd = link("works_at", acme.id, ada.id)
+    assert broken([ada.clone(), acme.clone(), odd.clone()], [odd.id.clone()])? == "endpoint_type ${odd.id.text()}, endpoint_type ${odd.id.text()}"
+    // A unit needs a parent, and losing it is an error of the unit.
+    let up = link("part_of", sales.id, acme.id)
+    assert broken([acme.clone(), sales.clone(), up.clone()], [sales.id.clone(), up.id.clone()])? == ""
+    assert broken([acme.clone(), sales.clone()], [up.id.clone()])? == "required_link Unit/sales"
+    assert broken([acme.clone()], [sales.id.clone(), up.id.clone()])? == ""
+}
+
+test "a symmetric relation counts on both sides" {
+    let a = person("a", "")
+    let b = person("b", "")
+    let c = person("c", "")
+    let d = person("d", "")
+    let ab = link("knows", a.id, b.id)
+    let ca = link("knows", c.id, a.id)
+    let da = link("knows", d.id, a.id)
+    assert broken([a.clone(), b.clone(), c.clone(), d.clone(), ab.clone(), ca.clone()], [ca.id.clone()])? == ""
+    assert broken([a.clone(), b.clone(), c.clone(), d.clone(), ab.clone(), ca.clone(), da.clone()], [da.id.clone()])? == "cardinality Person/a"
+}
+
+test "a unique value has one holder" {
+    let a = person("a", "x@y")
+    let b = person("b", "x@y")
+    assert broken([a.clone(), b.clone()], [b.id.clone()])? == "unique Person/b"
+    assert broken([a.clone()], [a.id.clone(), b.id.clone()])? == ""
+}
+
+/// Every rule, by brute force over the whole graph and with nothing from `check`. Only for `COMPANY`.
+priv fn obeys(records: Map<str, norma.core.Record>) -> bool {
+    let emails: Set<str> = Set.new()
+    let out: Map<str, u64> = Map.new()
+    for r in records.values() {
+        if r.property("email") is .Some(.Text(e)) && !emails.insert(e.clone()) { return false }
+        let .Relation(key) = r.body else { continue }
+        if !records.contains(key.source.text()) || !records.contains(key.destination.text()) { return false }
+        let from: str = key.source.type_name.clone()
+        let to: str = key.destination.type_name.clone()
+        let fits: bool = if key.type_name == "works_at" { from == "Person" && (to == "Company" || to == "Unit") }
+            else if key.type_name == "part_of" { from == "Unit" && (to == "Company" || to == "Unit") }
+            else { from == "Person" && to == "Person" }
+        if !fits { return false }
+        let a = "${key.type_name} ${key.source.text()}"
+        out.insert(a.clone(), (out.lookup(a) ?? 0) + 1)
+        if key.type_name == "knows" {
+            let b = "knows ${key.destination.text()}"
+            out.insert(b.clone(), (out.lookup(b) ?? 0) + 1)
+        }
+    }
+    for r in records.values() {
+        let name = r.id.text()
+        if (out.lookup("works_at $name") ?? 0) > 2 || (out.lookup("knows $name") ?? 0) > 2 { return false }
+        if r.id.type_name == "Unit" && (out.lookup("part_of $name") ?? 0) != 1 { return false }
+    }
+    true
+}
+
+test "checking only what changed finds what checking everything finds" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let nodes: Vec<norma.core.PublicId> = []
+        for i in 0..3 { nodes.push(norma.core.PublicId.of("Person", "p$i")) }
+        for i in 0..2 { nodes.push(norma.core.PublicId.of("Company", "c$i")) }
+        for i in 0..2 { nodes.push(norma.core.PublicId.of("Unit", "u$i")) }
+        let kinds: [str; 3] = ["works_at", "part_of", "knows"]
+        let emails: [str; 3] = ["", "x", "y"]
+        let now: Map<str, norma.core.Record> = Map.new()
+        let agree = true
+        for _ in 0..25 {
+            let after: Map<str, norma.core.Record> = now.clone()
+            let touched: Vec<Touched> = []
+            for _ in 0..t.uint_span(1, 4) {
+                let n = nodes[t.pick(nodes.len())].clone()
+                let r: norma.core.Record = if t.pick(2) == 0 {
+                    if n.type_name == "Person" { person(n.key, emails[t.pick(3)]) } else { organization(n.type_name, n.key) }
+                } else { link(kinds[t.pick(3)], n, nodes[t.pick(nodes.len())]) }
+                if t.pick(3) == 0 { after.remove(r.id.text()) } else { after.insert(r.id.text(), r.clone()) }
+                touched.push(Touched { id: r.id.clone(), operation: .None })
+                // Often give a unit the parent that it needs.
+                if r.id.type_name == "Unit" && t.pick(2) == 0 {
+                    let up = link("part_of", r.id, nodes[3 + t.pick(2)])
+                    after.insert(up.id.text(), up.clone())
+                    touched.push(Touched { id: up.id.clone(), operation: .None })
+                }
+            }
+            let good = obeys(after)
+            let passed: bool = try {
+                let o = company()?
+                provide { norma.core.Neighbourhood.Graph(company()?, after.clone()) } { o.check(touched)?.is_empty() }
+            } catch { _ => !good }
+            if passed != good { agree = false }
+            if good { now = after }
+        }
+        agree
+    }
+}
+
+test "a stored ontology reads back the same, and damage is noticed" (seed: u64) {
+    let o = company()?
+    let bytes = o.encode()
+    let back = Ontology.decode(bytes)?
+    assert back.source == COMPANY
+    assert back.encode() == bytes
+    for n in o.nodes { assert back.type_id(n.name) == .Some(n.id) }
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let bad = bytes.clone()
+        let at = t.pick(bad.len())
+        bad[at] ^= 1u8 << t.pick(8).to_u8()
+        try { let _ = Ontology.decode(bad)?; false } catch { _ => true }
+    }
+}

@@ -1,0 +1,359 @@
+/// Reads records and write requests (docs/api.md, sections 3, 6 and 7).
+///
+/// The schema decides which values a property takes, and only the writer has it. So a date arrives here as text and a whole
+/// number as `Int`, and the rule check converts them.
+namespace norma.api
+
+pub const OPERATIONS_MAX: u64 = 10_000
+priv const TEXT_MAX: u64 = 1_048_576
+
+priv const COMMON: [str; 14] = [
+    "id", "kind", "type", "key", "properties", "source", "confidence", "valid_from", "valid_to", "acl", "vectors", "sparse",
+    "tokens", "op",
+]
+
+priv fn and(all: [str], more: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in all { out.push(x.clone()) }
+    for x in more { out.push(x.clone()) }
+    out
+}
+
+/// A property's value: a scalar, or a list of one kind of scalar. An empty list has no kind, so it comes as text.
+pub fn read_value(p: Place, d: [u8]) -> norma.core.Value fails { norma.core.Fault } {
+    if p.kind(d) != .Array { return read_scalar(p, d)? }
+    let texts: Vec<str> = []
+    let ints: Vec<i64> = []
+    let reals: Vec<f64> = []
+    let flags: Vec<bool> = []
+    let n: u64 = 0
+    for x in p.items(d, 10_000)? {
+        n += 1
+        match read_scalar(x, d)? {
+            .Text(s) => texts.push(s.clone()),
+            .Int(i) => { ints.push(i); reals.push(i.to_f64()) },
+            .Real(r) => reals.push(r),
+            .Bool(b) => flags.push(b),
+            _ => {},
+        }
+    }
+    if texts.len() == n { return .Texts(texts) }
+    if ints.len() == n { return .Ints(ints) }
+    if reals.len() == n { return .Reals(reals) }
+    if flags.len() == n { return .Bools(flags) }
+    fail wrong(.BadRequest, p.path, "a list must hold values of one kind")
+}
+
+priv fn read_source(p: Place, d: [u8]) -> norma.core.Source fails { norma.core.Fault } {
+    let m = p.members(d, ["uri", "document", "passage", "note"])?
+    norma.core.Source {
+        uri: opt_text(m, d, "uri")?, note: opt_text(m, d, "note")?,
+        document: match m.take(d, "document") { .Some(x) => .Some(x.node(d)?), .None => .None },
+        passage: match m.take(d, "passage") { .Some(x) => .Some(x.node(d)?), .None => .None },
+    }
+}
+
+priv fn read_confidence(p: Place, d: [u8]) -> f64 fails { norma.core.Fault } {
+    let c = p.number(d)?
+    if !(c >= 0.0 && c <= 1.0) { fail wrong(.BadRequest, p.path, "0 to 1") }
+    c
+}
+
+priv fn read_aliases(p: Place, d: [u8]) -> Vec<str> fails { norma.core.Fault } {
+    let out = p.texts(d, 256)?
+    for a in out { if a.is_empty() || a.len() > 1024 { fail wrong(.BadRequest, p.path, "an alias is 1 to 1,024 bytes") } }
+    out
+}
+
+priv fn read_body_text(p: Place, d: [u8]) -> str fails { norma.core.Fault } {
+    let s = p.text(d)?
+    if s.len() > TEXT_MAX { fail wrong(.LimitExceeded, p.path, "at most 1 MiB of text") }
+    s
+}
+
+priv fn read_position(p: Place, d: [u8]) -> i64 fails { norma.core.Fault } {
+    p.integer(d) ?? { fail wrong(.BadRequest, p.path, "expected a whole number") }
+}
+
+priv fn space_name(name: str, at: Place) fails { norma.core.Fault } {
+    if !norma.core.is_name(name) { fail wrong(.BadVector, at.path, "not a valid name of a vector space") }
+}
+
+priv fn read_dense_all(p: Place, d: [u8]) -> Vec<norma.core.DenseVector> fails { norma.core.Fault } {
+    let out: Vec<norma.core.DenseVector> = []
+    for (name, x) in p.entries(d, 16)? {
+        space_name(name, x)?
+        let v = read_dense(x.members(d, ["values", "model", "version"])?, d, name)?
+        norma.query.check_dense(v, x.path)?
+        out.push(v)
+    }
+    out
+}
+
+priv fn read_sparse_all(p: Place, d: [u8]) -> Vec<norma.core.SparseVector> fails { norma.core.Fault } {
+    let out: Vec<norma.core.SparseVector> = []
+    for (name, x) in p.entries(d, 16)? {
+        space_name(name, x)?
+        let v = read_sparse(x.members(d, ["indices", "weights", "model", "version"])?, d, name)?
+        norma.query.check_sparse(v, x.path)?
+        out.push(v)
+    }
+    out
+}
+
+priv fn read_tokens_all(p: Place, d: [u8]) -> Vec<norma.core.MultiVector> fails { norma.core.Fault } {
+    let out: Vec<norma.core.MultiVector> = []
+    for (name, x) in p.entries(d, 16)? {
+        space_name(name, x)?
+        let v = read_multi(x.members(d, ["values", "count", "model", "version"])?, d, name)?
+        norma.query.check_multi(v, x.path)?
+        out.push(v)
+    }
+    out
+}
+
+/// The ID of an entity or passage, from `id`, from `type` and `key`, or made up from the request.
+priv fn node_id(m: Members, d: [u8], path: str, made_up: str) -> norma.core.PublicId fails { norma.core.Fault } {
+    let at = m.must(d, "type")?
+    let type_name = at.text(d)?
+    if !norma.core.is_type_name(type_name) { fail wrong(.BadRequest, at.path, "not a valid type name") }
+    let given: Option<norma.core.PublicId> = .None
+    if m.take(d, "id") is .Some(x) {
+        let id = x.node(d)?
+        if id.type_name != type_name { fail wrong(.BadId, x.path, "`id` and `type` differ") }
+        given = .Some(id)
+    }
+    if m.take(d, "key") is .Some(x) {
+        let key = x.text(d)?
+        if !norma.core.is_key(key) { fail wrong(.BadId, x.path, "a key is 1 to 512 bytes without control characters") }
+        if given is .Some(id) { if id.key != key { fail wrong(.BadId, x.path, "`id` and `key` differ") } }
+        return norma.core.PublicId.of(type_name, key)
+    }
+    match given {
+        .Some(id) => id.clone(),
+        .None => {
+            if made_up.is_empty() { fail wrong(.BadRequest, path, "this record needs `id` or `key`") }
+            norma.core.PublicId.of(type_name, made_up)
+        },
+    }
+}
+
+priv fn relation_key(m: Members, d: [u8]) -> norma.core.RelationKey fails { norma.core.Fault } {
+    let at = m.must(d, "type")?
+    let type_name = at.text(d)?
+    if !norma.core.is_type_name(type_name) { fail wrong(.BadRequest, at.path, "not a valid type name") }
+    let qualifier: str = ""
+    if m.take(d, "qualifier") is .Some(x) {
+        qualifier = x.text(d)?
+        if !norma.core.is_key(qualifier) { fail wrong(.BadId, x.path, "a qualifier is 1 to 512 bytes without control characters") }
+    }
+    let key = norma.core.RelationKey { source: m.must(d, "from")?.node(d)?, type_name, destination: m.must(d, "to")?.node(d)?, qualifier }
+    if m.take(d, "id") is .Some(x) { if x.id(d)? != key.public_id() { fail wrong(.BadId, x.path, "`id` differs from `from`, `type`, `to` and `qualifier`") } }
+    key
+}
+
+/// `made_up` is the key of a record that has none, or empty to refuse it.
+pub fn read_record(p: Place, d: [u8], made_up: str) -> norma.core.Record fails { norma.core.Fault } {
+    let m = p.members(d, and(COMMON, ["aliases", "text", "document", "position", "mentions", "from", "to", "qualifier"]))?
+    if m.take(d, "op") is .Some(x) { fail wrong(.UnknownField, x.path, "unknown field") }
+    let at = m.must(d, "kind")?
+    let kind = at.text(d)?
+    let r: Option<norma.core.Record> = .None
+    if kind == "entity" {
+        m.only(and(COMMON, ["aliases"]))?
+        let e = norma.core.Record.entity(node_id(m, d, p.path, made_up)?)
+        if m.take(d, "aliases") is .Some(x) { e.body = .Entity { aliases: read_aliases(x, d)? } }
+        r = .Some(e)
+    } else if kind == "passage" {
+        m.only(and(COMMON, ["text", "document", "position", "mentions"]))?
+        let e = norma.core.Record.passage(node_id(m, d, p.path, made_up)?, "")
+        e.body = .Passage(norma.core.Passage {
+            text: read_body_text(m.must(d, "text")?, d)?,
+            document: match m.take(d, "document") { .Some(x) => .Some(x.node(d)?), .None => .None },
+            position: match m.take(d, "position") { .Some(x) => .Some(read_position(x, d)?), .None => .None },
+            mentions: match m.take(d, "mentions") { .Some(x) => x.nodes(d, 10_000)?, .None => [] },
+        })
+        r = .Some(e)
+    } else if kind == "relation" {
+        m.only(["id", "kind", "type", "properties", "source", "confidence", "valid_from", "valid_to", "acl", "vectors", "sparse", "tokens", "from", "to", "qualifier"])?
+        r = .Some(norma.core.Record.relation(relation_key(m, d)?))
+    }
+    let .Some(out) = move r else { fail wrong(.BadRequest, at.path, "expected \"entity\", \"passage\" or \"relation\"") }
+    if m.take(d, "properties") is .Some(x) {
+        for (name, v) in x.entries(d, 256)? {
+            if v.kind(d) != .Null { out.properties.push(norma.core.Property { name: name.clone(), value: read_value(v, d)? }) }
+        }
+    }
+    if m.take(d, "source") is .Some(x) { out.meta.source = .Some(read_source(x, d)?) }
+    if m.take(d, "confidence") is .Some(x) { out.meta.confidence = .Some(read_confidence(x, d)?) }
+    if m.take(d, "valid_from") is .Some(x) { out.meta.valid_from = .Some(x.time(d)?) }
+    if m.take(d, "valid_to") is .Some(x) {
+        let end = x.time(d)?
+        if out.meta.valid_from is .Some(start) { if end <= start { fail wrong(.BadRequest, x.path, "`valid_to` must be after `valid_from`") } }
+        out.meta.valid_to = .Some(end)
+    }
+    if m.take(d, "acl") is .Some(x) { out.acl = .Some(x.name(d)?) }
+    if m.take(d, "vectors") is .Some(x) { out.vectors = read_dense_all(x, d)? }
+    if m.take(d, "sparse") is .Some(x) { out.sparse = read_sparse_all(x, d)? }
+    if m.take(d, "tokens") is .Some(x) { out.tokens = read_tokens_all(x, d)? }
+    out
+}
+
+/// The names that `unset` takes, besides `properties.x`, `vectors.x`, `sparse.x` and `tokens.x`.
+priv const UNSET: [str; 13] = [
+    "properties", "aliases", "document", "position", "mentions", "source", "confidence", "valid_from", "valid_to", "acl",
+    "vectors", "sparse", "tokens",
+]
+
+priv fn can_unset(name: str) -> bool {
+    if lists(UNSET, name) { return true }
+    for start in ["properties.", "vectors.", "sparse.", "tokens."] { if name.starts_with(start) && name.len() > start.len() { return true } }
+    false
+}
+
+priv fn read_patch(m: Members, d: [u8]) -> norma.core.Operation fails { norma.core.Fault } {
+    m.only(["op", "id", "set", "unset"])?
+    let set: Vec<norma.core.Field> = []
+    let unset: Vec<str> = []
+    if m.take(d, "unset") is .Some(at) {
+        for x in at.items(d, 1000)? {
+            let name = x.text(d)?
+            if !can_unset(name) { fail wrong(.BadRequest, x.path, "this field can't be unset") }
+            unset.push(name)
+        }
+    }
+    if m.take(d, "set") is .Some(at) {
+        let s = at.members(d, ["properties", "aliases", "text", "document", "position", "mentions", "source", "confidence", "valid_from", "valid_to", "acl", "vectors", "sparse", "tokens"])?
+        if s.take(d, "properties") is .Some(x) {
+            for (name, v) in x.entries(d, 256)? {
+                if v.kind(d) == .Null { unset.push("properties.$name") }
+                else { set.push(.Property(norma.core.Property { name: name.clone(), value: read_value(v, d)? })) }
+            }
+        }
+        if s.take(d, "aliases") is .Some(x) { set.push(.Aliases(read_aliases(x, d)?)) }
+        if s.take(d, "text") is .Some(x) { set.push(.Text(read_body_text(x, d)?)) }
+        if s.take(d, "document") is .Some(x) { set.push(.Document(x.node(d)?)) }
+        if s.take(d, "position") is .Some(x) { set.push(.Position(read_position(x, d)?)) }
+        if s.take(d, "mentions") is .Some(x) { set.push(.Mentions(x.nodes(d, 10_000)?)) }
+        if s.take(d, "source") is .Some(x) { set.push(.Source(read_source(x, d)?)) }
+        if s.take(d, "confidence") is .Some(x) { set.push(.Confidence(read_confidence(x, d)?)) }
+        if s.take(d, "valid_from") is .Some(x) { set.push(.ValidFrom(x.time(d)?)) }
+        if s.take(d, "valid_to") is .Some(x) { set.push(.ValidTo(x.time(d)?)) }
+        if s.take(d, "acl") is .Some(x) { set.push(.Acl(x.name(d)?)) }
+        if s.take(d, "vectors") is .Some(x) { for v in read_dense_all(x, d)? { set.push(.Vector(v.clone())) } }
+        if s.take(d, "sparse") is .Some(x) { for v in read_sparse_all(x, d)? { set.push(.Sparse(v.clone())) } }
+        if s.take(d, "tokens") is .Some(x) { for v in read_tokens_all(x, d)? { set.push(.Tokens(v.clone())) } }
+    }
+    if set.len() == 0 && unset.len() == 0 { fail wrong(.BadRequest, "set", "this patch changes nothing") }
+    .Patch { id: m.must(d, "id")?.id(d)?, set, unset }
+}
+
+pub fn read_operation(p: Place, d: [u8], made_up: str) -> norma.core.Operation fails { norma.core.Fault } {
+    let m = p.members(d, ["op", "record", "id", "set", "unset", "from", "into"])?
+    let at = m.must(d, "op")?
+    let op = at.text(d)?
+    if op == "put" || op == "create" {
+        m.only(["op", "record"])?
+        let r = read_record(m.must(d, "record")?, d, made_up)?
+        return if op == "put" { .Put(r) } else { .Create(r) }
+    }
+    if op == "patch" { return read_patch(m, d)? }
+    if op == "delete" { m.only(["op", "id"])?; return .Delete(m.must(d, "id")?.id(d)?) }
+    if op == "combine" {
+        m.only(["op", "from", "into"])?
+        return .Combine { from_id: m.must(d, "from")?.node(d)?, into_id: m.must(d, "into")?.node(d)? }
+    }
+    if op == "uncombine" { m.only(["op", "id"])?; return .Uncombine(m.must(d, "id")?.node(d)?) }
+    fail wrong(.BadRequest, at.path, "unknown operation")
+}
+
+pub fn read_request_id(p: Place, d: [u8]) -> norma.core.RequestId fails { norma.core.Fault } {
+    let s = p.text(d)?
+    request_id(s, p.path)?
+}
+
+pub fn request_id(s: str, path: str) -> norma.core.RequestId fails { norma.core.Fault } {
+    norma.core.RequestId.check(s) ?? { fail wrong(.BadRequest, path, "a request ID is 16 to 64 characters of A-Z, a-z, 0-9, '_' and '-'") }
+}
+
+pub fn write_mode(s: str, path: str) -> norma.core.WriteMode fails { norma.core.Fault } {
+    if s == "durable" { .Durable } else if s == "fast" { .Fast } else { fail wrong(.BadRequest, path, "expected \"durable\" or \"fast\"") }
+}
+
+/// What two requests must share to count as the same write. `base` isn't in it.
+@derive(bind.Pack)
+priv struct Content { branch: str, mode: norma.core.WriteMode, operations: Vec<norma.core.Operation> }
+
+priv fn finish(request: norma.core.RequestId, branch: str, mode: norma.core.WriteMode, base: Option<norma.core.Seq>, move operations: Vec<norma.core.Operation>) -> norma.core.Write {
+    let c = Content { branch: branch.clone(), mode, operations }
+    let digest = norma.core.Digest.of(norma.core.encode_object(.Batch, c))
+    norma.core.Write { request: request.clone(), digest, base, branch: c.branch, mode, operations: move c.operations }
+}
+
+/// The body of `POST …/write`.
+pub fn read_write(d: [u8]) -> norma.core.Write fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "branch", "mode", "base", "operations"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let branch: str = match m.take(d, "branch") { .Some(p) => p.name(d)?, .None => "main" }
+    let mode: norma.core.WriteMode = match m.take(d, "mode") { .Some(p) => write_mode(p.text(d)?, p.path)?, .None => .Durable }
+    let base = seq(m.take(d, "base"), d)?
+    let list = m.must(d, "operations")?
+    let operations: Vec<norma.core.Operation> = []
+    let n: u32 = 0
+    for x in list.items(d, OPERATIONS_MAX)? {
+        operations.push(read_operation(x, d, norma.core.generated_key(request, n))?)
+        n += 1
+    }
+    if n == 0 { fail wrong(.BadRequest, list.path, "at least one operation") }
+    finish(request, branch, mode, base, move operations)
+}
+
+/// A line of an import that can't be applied.
+@derive(Eq, Show)
+pub struct Rejected { pub line: u64, pub code: norma.core.Code, pub message: str }
+
+pub struct Import {
+    pub write: norma.core.Write
+    /// The line of each operation, from 1.
+    pub lines_of: Vec<u64>
+    pub lines: u64
+    pub rejected: Vec<Rejected>
+}
+
+/// The body of `POST …/import`: a record or an operation on each line. A bad line fails the request, unless `skip`.
+pub fn read_import(d: [u8], request: norma.core.RequestId, branch: str, mode: norma.core.WriteMode, base: Option<norma.core.Seq>, skip: bool) -> Import fails { norma.core.Fault } {
+    let operations: Vec<norma.core.Operation> = []
+    let lines_of: Vec<u64> = []
+    let rejected: Vec<Rejected> = []
+    let line: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let end = at
+        while end < d.len() && d[end] != '\n' { end += 1 }
+        line += 1
+        let text = d[at..end]
+        at = end + 1
+        if std.json.skip_ws(text, 0) == text.len() { continue }
+        if operations.len() + rejected.len() >= OPERATIONS_MAX { fail wrong(.LimitExceeded, "", "at most 10,000 lines") }
+        try {
+            operations.push(read_line(text, norma.core.generated_key(request, (line - 1).to_u32()))?)
+            lines_of.push(line)
+        } catch {
+            norma.core.Fault { code, message, field, .. } if skip => {
+                let place = if field.is_empty() { message.clone() } else { "$field: $message" }
+                if rejected.len() < 1000 { rejected.push(Rejected { line, code, message: place }) }
+            },
+            norma.core.Fault { code, message, field, .. } => {
+                let path = if field.is_empty() { "line $line" } else { "line $line: $field" }
+                fail wrong(code, path, message)
+            },
+        }
+    }
+    if operations.len() == 0 && !skip { fail wrong(.BadRequest, "", "there is no record in this import") }
+    Import { write: finish(request, branch, mode, base, move operations), lines_of, lines: line, rejected }
+}
+
+priv fn read_line(d: [u8], made_up: str) -> norma.core.Operation fails { norma.core.Fault } {
+    let p = place(d)?
+    if p.has(d, "op")? { read_operation(p, d, made_up)? } else { .Put(read_record(p, d, made_up)?) }
+}

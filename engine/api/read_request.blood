@@ -1,0 +1,295 @@
+/// Reads the bodies of read requests (docs/api.md, sections 1, 4 and 5).
+namespace norma.api
+
+/// The fields that every read has.
+priv const AT: [str; 5] = ["branch", "snapshot", "at_seq", "min_seq", "latest"]
+
+priv fn with_at(more: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in AT { out.push(x.clone()) }
+    for x in more { out.push(x.clone()) }
+    out
+}
+
+priv fn seq(p: Option<Place>, d: [u8]) -> Option<norma.core.Seq> fails { norma.core.Fault } {
+    match p { .Some(x) => .Some(norma.core.Seq { n: x.count(d)? }), .None => .None }
+}
+
+priv fn flag(m: Members, d: [u8], name: str, normal: bool) -> bool fails { norma.core.Fault } {
+    match m.take(d, name) { .Some(x) => x.flag(d)?, .None => normal }
+}
+
+priv fn small(m: Members, d: [u8], name: str, normal: u32) -> u32 fails { norma.core.Fault } {
+    match m.take(d, name) { .Some(x) => x.small(d)?, .None => normal }
+}
+
+priv fn number(m: Members, d: [u8], name: str, normal: f64) -> f64 fails { norma.core.Fault } {
+    match m.take(d, name) { .Some(x) => x.number(d)?, .None => normal }
+}
+
+pub fn read_at(m: Members, d: [u8]) -> norma.query.ReadAt fails { norma.core.Fault } {
+    norma.query.ReadAt {
+        branch: match m.take(d, "branch") { .Some(p) => p.name(d)?, .None => "main" },
+        snapshot: match m.take(d, "snapshot") { .Some(p) => .Some(p.name(d)?), .None => .None },
+        at_seq: seq(m.take(d, "at_seq"), d)?,
+        min_seq: seq(m.take(d, "min_seq"), d)?,
+        latest: flag(m, d, "latest", false)?,
+    }
+}
+
+pub fn read_include(p: Option<Place>, d: [u8]) -> norma.query.Include fails { norma.core.Fault } {
+    let .Some(at) = p else { return norma.query.Include {} }
+    let m = at.members(d, ["properties", "text", "vectors", "evidence", "parent", "linked"])?
+    let properties: Option<Vec<str>> = .None
+    if m.take(d, "properties") is .Some(x) {
+        if x.kind(d) == .Array { properties = .Some(x.texts(d, 256)?) } else if !x.flag(d)? { properties = .Some([]) }
+    }
+    norma.query.Include {
+        properties, text: flag(m, d, "text", true)?, vectors: flag(m, d, "vectors", false)?,
+        evidence: flag(m, d, "evidence", true)?, parent: flag(m, d, "parent", false)?, linked: small(m, d, "linked", 0)?,
+    }
+}
+
+pub fn read_kinds(p: Option<Place>, d: [u8]) -> norma.query.Kinds fails { norma.core.Fault } {
+    let .Some(at) = p else { return norma.query.NODES }
+    let out = norma.query.Kinds { entity: false, passage: false, relation: false }
+    for x in at.items(d, 3)? {
+        let name = x.text(d)?
+        if name == "entity" { out.entity = true }
+        else if name == "passage" { out.passage = true }
+        else if name == "relation" { out.relation = true }
+        else { fail wrong(.BadRequest, x.path, "expected \"entity\", \"passage\" or \"relation\"") }
+    }
+    out
+}
+
+priv fn texts(p: Option<Place>, d: [u8], max: u64) -> Vec<str> fails { norma.core.Fault } {
+    match p { .Some(x) => x.texts(d, max)?, .None => [] }
+}
+
+/// `^name` follows a relation backwards.
+pub fn read_relations(p: Option<Place>, d: [u8]) -> Vec<norma.query.RelationName> fails { norma.core.Fault } {
+    let out: Vec<norma.query.RelationName> = []
+    for name in texts(p, d, 100)? {
+        let back = name.starts_with("^")
+        out.push(norma.query.RelationName { name: if back { name[1..name.len()].clone() } else { name.clone() }, backwards_only: back })
+    }
+    out
+}
+
+/// A plain JSON value. The ontology turns text into dates and times later, because only it knows the property's type.
+pub fn read_scalar(p: Place, d: [u8]) -> norma.core.Value fails { norma.core.Fault } {
+    match p.kind(d) {
+        .Str => .Text(p.text(d)?),
+        .Bool => .Bool(p.flag(d)?),
+        .Number => {
+            let whole = p.integer(d)
+            match whole { .Some(n) => .Int(n), .None => .Real(p.number(d)?) }
+        },
+        _ => fail wrong(.BadRequest, p.path, "expected text, a number, true or false"),
+    }
+}
+
+priv fn compare(op: str) -> Option<norma.core.Compare> {
+    if op == "eq" { .Some(.Eq) } else if op == "ne" { .Some(.Ne) } else if op == "lt" { .Some(.Lt) }
+    else if op == "lte" { .Some(.Lte) } else if op == "gt" { .Some(.Gt) } else if op == "gte" { .Some(.Gte) } else { .None }
+}
+
+/// `depth` counts the levels that may still be opened.
+pub fn read_filter(p: Place, d: [u8], depth: u64) -> norma.core.Filter fails { norma.core.Fault } {
+    if depth == 0 { fail wrong(.LimitExceeded, p.path, "filters nest at most 8 deep") }
+    let m = p.members(d, ["and", "or", "not", "field", "op", "value"])?
+    if m.count() == 1 {
+        if m.take(d, "and") is .Some(x) { return .And(read_filters(x, d, depth - 1)?) }
+        if m.take(d, "or") is .Some(x) { return .Or(read_filters(x, d, depth - 1)?) }
+        if m.take(d, "not") is .Some(x) { return .Not([read_filter(x, d, depth - 1)?]) }
+    }
+    m.only(["field", "op", "value"])?
+    let field = m.must(d, "field")?.text(d)?
+    let how = m.must(d, "op")?
+    let op = how.text(d)?
+    if op == "exists" {
+        let f = norma.core.Filter.Exists { field }
+        return if flag(m, d, "value", true)? { f } else { .Not([f]) }
+    }
+    let value = m.must(d, "value")?
+    if op == "in" {
+        let values: Vec<norma.core.Value> = []
+        for x in value.items(d, 1000)? { values.push(read_scalar(x, d)?) }
+        return .In { field, values }
+    }
+    if op == "contains" { return .Contains { field, value: read_scalar(value, d)? } }
+    match compare(op) {
+        .Some(c) => .Is { field, op: c, value: read_scalar(value, d)? },
+        .None => fail wrong(.BadRequest, how.path, "unknown operator"),
+    }
+}
+
+priv fn read_filters(p: Place, d: [u8], depth: u64) -> Vec<norma.core.Filter> fails { norma.core.Fault } {
+    let out: Vec<norma.core.Filter> = []
+    for x in p.items(d, 100)? { out.push(read_filter(x, d, depth)?) }
+    if out.len() == 0 { fail wrong(.BadRequest, p.path, "expected at least one condition") }
+    out
+}
+
+pub const FILTER_DEPTH: u64 = 8
+
+pub fn read_multi(m: Members, d: [u8], space: str) -> norma.core.MultiVector fails { norma.core.Fault } {
+    let at = m.must(d, "values")?
+    let values: Vec<f32> = []
+    let count: u64 = 0
+    let most = norma.query.DIMENSIONS_MAX * 1024
+    if at.kind(d) == .Str {
+        values = at.floats(d, most)?
+        count = m.must(d, "count")?.count(d)?
+    } else {
+        for row in at.items(d, 1024)? {
+            let v = row.floats(d, norma.query.DIMENSIONS_MAX)?
+            if count > 0 && v.len() * count != values.len() { fail wrong(.BadVector, row.path, "the vectors differ in length") }
+            values.append_move(move v)
+            count += 1
+        }
+        if m.take(d, "count") is .Some(c) { if c.count(d)? != count { fail wrong(.BadVector, c.path, "`count` and `values` differ") } }
+    }
+    if count == 0 || count > 1024 { fail wrong(.BadVector, at.path, "1 to 1,024 vectors") }
+    norma.core.MultiVector { space: space.clone(), count: count.to_u32(), values, model: opt_text(m, d, "model")?, version: opt_text(m, d, "version")? }
+}
+
+priv fn opt_text(m: Members, d: [u8], name: str) -> str fails { norma.core.Fault } {
+    match m.take(d, name) { .Some(x) => x.text(d)?, .None => "" }
+}
+
+pub fn read_dense(m: Members, d: [u8], space: str) -> norma.core.DenseVector fails { norma.core.Fault } {
+    let values = m.must(d, "values")?.floats(d, norma.query.DIMENSIONS_MAX)?
+    norma.core.DenseVector { space: space.clone(), values, model: opt_text(m, d, "model")?, version: opt_text(m, d, "version")? }
+}
+
+/// Puts the indices in rising order, as the engine needs them.
+pub fn read_sparse(m: Members, d: [u8], space: str) -> norma.core.SparseVector fails { norma.core.Fault } {
+    let at = m.must(d, "indices")?
+    let pairs: Vec<(u32, f32)> = []
+    let weights = m.must(d, "weights")?.floats(d, 4096)?
+    for x in at.items(d, 4096)? {
+        let i = pairs.len()
+        if i >= weights.len() { fail wrong(.BadVector, at.path, "`indices` and `weights` differ in length") }
+        pairs.push((x.small(d)?, weights[i]))
+    }
+    if pairs.len() != weights.len() { fail wrong(.BadVector, at.path, "`indices` and `weights` differ in length") }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    norma.core.SparseVector {
+        space: space.clone(), indices: [i for (i, _) in pairs], weights: [w for (_, w) in pairs],
+        model: opt_text(m, d, "model")?, version: opt_text(m, d, "version")?,
+    }
+}
+
+priv fn read_weights(p: Option<Place>, d: [u8], max: u64) -> Vec<norma.query.Weighted> fails { norma.core.Fault } {
+    let out: Vec<norma.query.Weighted> = []
+    if p is .Some(at) { for (name, x) in at.entries(d, max)? { out.push(norma.query.Weighted { name: name.clone(), weight: x.number(d)? }) } }
+    out
+}
+
+priv fn read_text(p: Place, d: [u8]) -> norma.core.TextQuery fails { norma.core.Fault } {
+    if p.kind(d) == .Str { return norma.core.TextQuery { text: p.text(d)?, fields: [], match_all: false } }
+    let m = p.members(d, ["query", "fields", "match"])?
+    let match_all = false
+    if m.take(d, "match") is .Some(x) {
+        let how = x.text(d)?
+        if how == "all" { match_all = true } else if how != "any" { fail wrong(.BadRequest, x.path, "expected \"any\" or \"all\"") }
+    }
+    norma.core.TextQuery { text: m.must(d, "query")?.text(d)?, fields: [(w.name.clone(), w.weight) for w in read_weights(m.take(d, "fields"), d, 64)?], match_all }
+}
+
+priv fn read_expand(p: Place, d: [u8]) -> norma.query.Expand fails { norma.core.Fault } {
+    let m = p.members(d, ["method", "hops", "relations", "per_node", "intermediates", "damping"])?
+    let method = norma.query.ExpandMethod.Typed
+    if m.take(d, "method") is .Some(x) {
+        let how = x.text(d)?
+        if how == "pagerank" { method = .PageRank } else if how != "typed" { fail wrong(.BadRequest, x.path, "expected \"typed\" or \"pagerank\"") }
+    }
+    norma.query.Expand {
+        method, hops: small(m, d, "hops", 1)?, relations: read_relations(m.take(d, "relations"), d)?,
+        per_node: small(m, d, "per_node", 20)?, intermediates: small(m, d, "intermediates", 100)?, damping: number(m, d, "damping", 0.85)?,
+    }
+}
+
+pub const SEARCH_FIELDS: [str; 23] = [
+    "text", "vectors", "sparse", "aliases", "start", "kinds", "types", "filter", "valid_at", "min_confidence", "within",
+    "expand", "follow_chains", "relation_weights", "answer_types", "answer_types_only", "fusion", "maxsim", "exact", "effort",
+    "limit", "include", "explain",
+]
+
+/// Reads and checks the body of `POST …/search`.
+pub fn read_search(d: [u8]) -> norma.query.SearchRequest fails { norma.core.Fault } {
+    let known = with_at(SEARCH_FIELDS)
+    known.push("deadline_ms")
+    let m = place(d)?.members(d, known)?
+    let q = norma.query.SearchRequest.empty()
+    q.at = read_at(m, d)?
+    if m.take(d, "text") is .Some(p) { q.text = .Some(read_text(p, d)?) }
+    if m.take(d, "vectors") is .Some(p) {
+        for x in p.items(d, 4)? {
+            let v = x.members(d, ["space", "values", "weight", "model", "version"])?
+            q.vectors.push(norma.query.Dense { vector: read_dense(v, d, v.must(d, "space")?.text(d)?)?, weight: number(v, d, "weight", 1.0)? })
+        }
+    }
+    if m.take(d, "sparse") is .Some(p) {
+        for x in p.items(d, 4)? {
+            let v = x.members(d, ["space", "indices", "weights", "weight", "model", "version"])?
+            q.sparse.push(norma.query.Sparse { vector: read_sparse(v, d, v.must(d, "space")?.text(d)?)?, weight: number(v, d, "weight", 1.0)? })
+        }
+    }
+    q.aliases = flag(m, d, "aliases", true)?
+    if m.take(d, "start") is .Some(p) { q.start = p.nodes(d, 100)? }
+    q.kinds = read_kinds(m.take(d, "kinds"), d)?
+    q.types = texts(m.take(d, "types"), d, 100)?
+    if m.take(d, "filter") is .Some(p) { q.filter = .Some(read_filter(p, d, FILTER_DEPTH)?) }
+    if m.take(d, "valid_at") is .Some(p) { q.valid_at = .Some(p.time(d)?) }
+    if m.take(d, "min_confidence") is .Some(p) { q.min_confidence = .Some(p.number(d)?) }
+    if m.take(d, "within") is .Some(p) {
+        let w = p.members(d, ["ids", "hops", "relations"])?
+        q.within = .Some(norma.query.Within { ids: w.must(d, "ids")?.nodes(d, 100)?, hops: w.must(d, "hops")?.small(d)?, relations: read_relations(w.take(d, "relations"), d)? })
+    }
+    if m.take(d, "expand") is .Some(p) { q.expand = .Some(read_expand(p, d)?) }
+    if m.take(d, "follow_chains") is .Some(p) {
+        let c = p.members(d, ["relations", "max_steps"])?
+        q.chains = .Some(norma.query.Chains { relations: c.must(d, "relations")?.texts(d, 20)?, max_steps: small(c, d, "max_steps", 5)? })
+    }
+    q.relation_weights = read_weights(m.take(d, "relation_weights"), d, 1000)?
+    if m.take(d, "answer_types") is .Some(p) {
+        for x in p.items(d, 100)? {
+            let a = x.members(d, ["type", "weight"])?
+            q.answer_types.push(norma.query.Weighted { name: a.must(d, "type")?.text(d)?, weight: number(a, d, "weight", 1.0)? })
+        }
+    }
+    q.answer_types_only = flag(m, d, "answer_types_only", false)?
+    if m.take(d, "fusion") is .Some(p) {
+        let f = p.members(d, ["method", "k", "weights"])?
+        let how = f.must(d, "method")?
+        let name = how.text(d)?
+        if name == "rrf" { q.fusion = .Rrf { k: number(f, d, "k", 60.0)? } }
+        else if name == "linear" { f.only(["method", "weights"])?; q.fusion = .Linear }
+        else { fail wrong(.BadRequest, how.path, "expected \"rrf\" or \"linear\"") }
+        if f.take(d, "weights") is .Some(x) {
+            let w = x.members(d, ["text", "vector", "sparse", "alias", "graph"])?
+            q.fusion_weights = norma.query.FusionWeights {
+                text: number(w, d, "text", 1.0)?, vector: number(w, d, "vector", 1.0)?, sparse: number(w, d, "sparse", 1.0)?,
+                alias: number(w, d, "alias", 1.0)?, graph: number(w, d, "graph", 1.0)?,
+            }
+        }
+    }
+    if m.take(d, "maxsim") is .Some(p) {
+        let x = p.members(d, ["space", "values", "count", "candidates", "model", "version"])?
+        q.max_sim = .Some(norma.query.MaxSim { vector: read_multi(x, d, x.must(d, "space")?.text(d)?)?, candidates: small(x, d, "candidates", 100)? })
+    }
+    q.exact = flag(m, d, "exact", false)?
+    if m.take(d, "effort") is .Some(p) {
+        q.effort = p.small(d)?
+        if q.effort == 0 { fail wrong(.BadRequest, p.path, "1 to 10") }
+    }
+    q.limit = small(m, d, "limit", 10)?
+    q.include = read_include(m.take(d, "include"), d)?
+    q.explain = flag(m, d, "explain", false)?
+    if m.take(d, "deadline_ms") is .Some(p) { q.deadline_ms = p.count(d)? }
+    q.check()?
+    q
+}
