@@ -41,7 +41,7 @@ priv fn hops(mut b: std.perf.Bencher, nodes: Vec<norma.core.RecNo>) -> u64 {
             parts.push(norma.core.Part { kind, shard, job: norma.core.JobNo { n: 1 }, object, directory, rows: built.rows, first: built.first, last: built.last, cluster: .None, space: "", mask: .None, text: built.text })
         }
     }
-    let view = norma.core.ShardView { namespace_name: "b", shard, seq: norma.core.Seq { n: 1 }, settings: norma.core.Settings { spaces: [] }, parts, clusters: [], tail: [], tail_acls: norma.core.TailAcls.new() }
+    let view = norma.core.ShardView { namespace_name: "b", shard, seq: norma.core.Seq { n: 1 }, settings: norma.core.Settings { spaces: [] }, parts, clusters: [], tail: [], blocks: [b for b in 0u32..19], tail_acls: norma.core.TailAcls.new() }
     let column = norma.core.AclColumn.new()
     for i in 0..NODES + RELATIONS { column.set(norma.core.RecNo.of(i), norma.core.AclNo { n: 1 }) }
     let mine = norma.core.AclSet.from_words([2])

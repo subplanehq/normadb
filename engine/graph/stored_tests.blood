@@ -88,7 +88,7 @@ fn Stores.answer(s: Stores, ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> 
 
 /// `tail_acls` stays empty, because the scope has its own.
 fn copy_of(v: norma.core.ShardView) -> norma.core.ShardView {
-    norma.core.ShardView { namespace_name: v.namespace_name.clone(), shard: v.shard, seq: v.seq, settings: v.settings.clone(), parts: v.parts.clone(), clusters: [], tail: v.tail.clone(), tail_acls: norma.core.TailAcls.new() }
+    norma.core.ShardView { namespace_name: v.namespace_name.clone(), shard: v.shard, seq: v.seq, settings: v.settings.clone(), parts: v.parts.clone(), clusters: [], tail: v.tail.clone(), blocks: v.blocks.clone(), tail_acls: norma.core.TailAcls.new() }
 }
 
 layer Shards.Stored(s: view Stores): Shards needs { norma.core.Blocks, norma.core.Timer } {
@@ -197,7 +197,7 @@ fn Stores.draw(mut t: std.Tape, w: World, shards: u64, slip: Fault) -> Stores {
         for r in piles[parts] { if r.type_no is .Relation { source, destination, .. } {
             if home(source.block(), shards) == i || home(destination.block(), shards) == i { tail.push(r.clone()) }
         } }
-        let view = norma.core.ShardView { namespace_name: "t", shard, seq: norma.core.Seq { n: 1 }, settings: norma.core.Settings { spaces: [] }, parts: made, clusters: [], tail, tail_acls: std.mem.take(mut tails[i]) }
+        let view = norma.core.ShardView { namespace_name: "t", shard, seq: norma.core.Seq { n: 1 }, settings: norma.core.Settings { spaces: [] }, parts: made, clusters: [], tail, blocks: [b for b in 0u32..6 if home(b, shards) == i], tail_acls: std.mem.take(mut tails[i]) }
         s.shards.push(Store { view, column: std.mem.take(mut columns[i]) })
     }
     s
