@@ -145,6 +145,17 @@ pub struct SimStats {
     pub crashes: u64 = 0,
 }
 
+/// One change to the stored objects, at the moment it took effect.
+@derive(Eq)
+pub struct Change {
+    pub key: str,
+    /// What the object holds from now on. `None` if it was deleted.
+    pub body: Option<Vec<u8>>,
+    /// Who sent the request, and whether it landed after its sender was told `Unknown`.
+    pub node: u64,
+    pub late: bool,
+}
+
 pub struct SimState {
     pub config: SimConfig,
     pub objects: Map<str, Stored>,
@@ -156,6 +167,12 @@ pub struct SimState {
     priv revoked: Set<u64>,
     priv rng: u64,
     priv next_id: u64,
+    /// Changes to keys with this prefix are kept, oldest first.
+    priv watched: Option<str>,
+    priv changes: Vec<Change>,
+    /// Whose request is being applied, and whether it is a late one.
+    priv acting: u64,
+    priv acting_late: bool,
 }
 
 pub fn SimState.new(move config: SimConfig) -> SimState {
@@ -163,6 +180,7 @@ pub fn SimState.new(move config: SimConfig) -> SimState {
     SimState {
         config, objects: Map.new(), uploads: [], stats: SimStats {}, late: [], script: [],
         down: Set.new(), revoked: Set.new(), rng, next_id: 1,
+        watched: .None, changes: [], acting: 0, acting_late: false,
     }
 }
 
@@ -244,6 +262,21 @@ pub fn SimState.revoke(mut s: SimState, node: u64) {
     s.late.retain { l => l.node != node }
 }
 
+/// Keeps every change to keys with this prefix from now on, for `take_changes`.
+pub fn SimState.watch(mut s: SimState, prefix: str) {
+    s.watched = .Some(prefix.clone())
+    s.changes = []
+}
+
+/// The changes since the last call, in the order they took effect.
+pub fn SimState.take_changes(mut s: SimState) -> Vec<Change> { std.mem.take(mut s.changes) }
+
+priv fn note(mut s: SimState, key: str, body: Option<Vec<u8>>) {
+    if s.watched is .Some(prefix) && key.starts_with(prefix) {
+        s.changes.push(Change { key: key.clone(), body: body.clone(), node: s.acting, late: s.acting_late })
+    }
+}
+
 pub fn SimState.late_count(s: SimState) -> u64 { s.late.len() }
 
 /// Lands every late request now, in the order they are due.
@@ -268,10 +301,13 @@ priv fn land_due(mut s: SimState, now: u64) {
         }
         let .Some(i) = first else { break }
         let .Some(l) = (try s.late.remove(i)).ok() else { break }
+        s.acting = l.node
+        s.acting_late = true
         match apply(mut s, l.op) {
             .Failed(_) => s.stats.late_refused += 1,
             _ => s.stats.late_landed += 1,
         }
+        s.acting_late = false
     }
 }
 
@@ -282,6 +318,7 @@ pub fn SimState.call(mut s: SimState, node: u64, move op: Op) -> Reply {
     s.stats.calls += 1
     let now: u64 = s.stats.calls
     land_due(mut s, now)
+    s.acting = node
     if s.down.contains(node) { return unknown("node $node is down") }
     if s.revoked.contains(node) { return .Failed(.Denied { detail: "credentials of node $node have expired" }) }
     match draw_fate(mut s) {
@@ -350,6 +387,7 @@ priv fn store(mut s: SimState, key: str, move body: Vec<u8>, move etag: str) {
     }
     s.stats.writes += 1
     let at: u64 = s.stats.calls
+    note(mut s, key, .Some(body.clone()))
     s.objects.insert(key.clone(), Stored { body, etag, at, before })
 }
 
@@ -416,7 +454,7 @@ pub fn apply(mut s: SimState, op: Op) -> Reply {
             .Meta(norma.core.Meta { etag: o.etag.clone(), size: o.size })
         },
         .Delete { key } => {
-            let _ = s.objects.remove(key)
+            if s.objects.remove(key) is .Some(_) { note(mut s, key, .None) }
             .Done
         },
         .List { prefix, after, limit } => {

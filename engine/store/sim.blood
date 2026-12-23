@@ -33,6 +33,12 @@ pub shareable service SimBucket {
     fn stats() -> SimStats;
     fn keys() -> Vec<str>;
     fn peek(key: str) -> Option<Vec<u8>>;
+    /// Keeps every change to keys with this prefix from now on.
+    fn watch(prefix: str);
+    /// The puts, finished uploads and deletes since the last call, in the order they took effect.
+    /// One call can cause several: late requests land in it, and a hidden retry repeats it. A delete
+    /// that found nothing isn't a change, nor is `damage`.
+    fn take_changes() -> Vec<Change>;
     /// Replaces an object behind everyone's back, as damage would. `None` removes it.
     fn damage(key: str, body: Option<Vec<u8>>);
 }
@@ -69,6 +75,8 @@ pub layer SimBucket.Memory(move config: SimConfig): SimBucket {
             .None => .None,
         } })
     }
+    fn watch(prefix: str) { Shared.with_mutex(state, { mut s => s.watch(prefix) }) }
+    fn take_changes() -> Vec<Change> { Shared.with_mutex(state, { mut s => s.take_changes() }) }
     fn damage(key: str, body: Option<Vec<u8>>) {
         Shared.with_mutex(state, { mut s => s.damage(key, body) })
     }

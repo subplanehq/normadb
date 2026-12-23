@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the S3 client against RustFS and SeaweedFS in Docker, on ports 19100 and 19200. A plain
+# Runs the S3 client against RustFS and SeaweedFS in Docker, on ports 19310 and 19320. A plain
 # bucket must pass. Buckets with versioning or Object Lock, a wrong secret, a missing bucket and a
 # server that is down must be refused, each for its own reason.
 set -eu
@@ -16,9 +16,9 @@ cat > "$tmp/s3.json" <<J
 {"identities":[{"name":"t","credentials":[{"accessKey":"testkey","secretKey":"testsecret"}],"actions":["Admin","Read","Write","List","Tagging"]}]}
 J
 chmod 755 "$tmp"; chmod 644 "$tmp/s3.json"
-docker run -d --name "norma-rustfs-$$" -p 127.0.0.1:19100:9000 -e RUSTFS_ACCESS_KEY=testkey \
+docker run -d --name "norma-rustfs-$$" -p 127.0.0.1:19310:9000 -e RUSTFS_ACCESS_KEY=testkey \
     -e RUSTFS_SECRET_KEY=testsecret -e RUSTFS_CONSOLE_ENABLE=false "$RUSTFS" >/dev/null
-docker run -d --name "norma-weed-$$" -p 127.0.0.1:19200:8333 -v "$tmp:/etc/w:ro" "$WEED" \
+docker run -d --name "norma-weed-$$" -p 127.0.0.1:19320:8333 -v "$tmp:/etc/w:ro" "$WEED" \
     server -s3 -s3.config=/etc/w/s3.json -dir=/data -volume.max=0 -master.volumeSizeLimitMB=64 >/dev/null
 blood build verify/storage -o "$tmp/storage" >/dev/null
 
@@ -38,7 +38,7 @@ expect() {
         echo "WRONG $3: wanted '$words' and exit $want, got exit $code:"; printf '%s\n' "$out"; bad=1
     fi
 }
-for server in RustFS=http://127.0.0.1:19100 SeaweedFS=http://127.0.0.1:19200; do
+for server in RustFS=http://127.0.0.1:19310 SeaweedFS=http://127.0.0.1:19320; do
     url=${server#*=}
     echo "${server%%=*}"
     n=0
@@ -52,7 +52,7 @@ for server in RustFS=http://127.0.0.1:19100 SeaweedFS=http://127.0.0.1:19200; do
     expect ok "$url" plain
     for b in versioned suspended locked; do expect "UNFIT: the bucket has versioning" "$url" "$b"; done
     AWS_SECRET_ACCESS_KEY=wrong expect "FAILED: denied" "$url" plain
-    case "$url" in *19100) expect "FAILED: missing" "$url" nosuchbucket ;; esac
+    case "$url" in *19310) expect "FAILED: missing" "$url" nosuchbucket ;; esac
 done
 echo "No server"
 expect "FAILED: unknown outcome" http://127.0.0.1:9 plain

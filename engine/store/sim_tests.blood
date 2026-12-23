@@ -141,3 +141,65 @@ test "a range stays inside the object" (seed: u64) {
         assert c <= d && d == size
     }
 }
+
+test "watched changes come in the order they took effect" {
+    provide { SimBucket.Memory(SimConfig { min_part: 1 }), norma.core.Timer.Sim(1), Sim(7) } {
+        put_text("r/old", "1", .Always)?
+        SimBucket.watch("r/")
+        SimBucket.plan([.Late { calls: 2 }, .Fine, .Repeat])
+        assert put_text("r/a", "late", .Always) is .Err(.Unknown { .. })
+        put_text("other", "x", .Always)?
+        put_text("r/a", "new", .Always)?
+        norma.core.ObjectStore.delete("r/a")?
+        norma.core.ObjectStore.delete("r/a")?
+        assert put_text("r/old", "2", .Absent) is .Err(.Refused)
+        let id: str = norma.core.ObjectStore.start_upload("r/b")?
+        let tag: str = norma.core.ObjectStore.put_part("r/b", id, 1, bytes("part"))?
+        norma.core.ObjectStore.finish_upload("r/b", id, [tag], .Absent)?
+        assert SimBucket.take_changes() == [
+            Change { key: "r/a", body: .Some(bytes("late")), node: 7, late: true },
+            Change { key: "r/a", body: .Some(bytes("new")), node: 7, late: false },
+            Change { key: "r/a", body: .Some(bytes("new")), node: 7, late: false },
+            Change { key: "r/a", body: .None, node: 7, late: false },
+            Change { key: "r/b", body: .Some(bytes("part")), node: 7, late: false },
+        ]
+        assert SimBucket.take_changes().len() == 0
+    }
+}
+
+/// One node swaps the root it last read for a body that names that root, so the bodies form a chain.
+/// Returns the body it was told is stored.
+priv fn swap_root(node: u64, turn: u64) -> Option<str> needs { SimBucket, norma.core.Timer } {
+    provide { Sim(node) } {
+        let (seen, cond): (str, norma.core.Cond) = match (try norma.core.ObjectStore.get("root", .All)) {
+            .Ok(o) => (text(o.body), .Match { etag: o.etag.clone() }),
+            .Err(.Missing) => ("", .Absent),
+            .Err(_) => return .None,
+        }
+        let ends: Vec<str> = seen.split(">")
+        let parent: str = ends[ends.len() - 1].clone()
+        let body: str = "$parent>$node.$turn"
+        if put_text("root", body, cond) is .Ok(_) { .Some(body) } else { .None }
+    }
+}
+
+test "conditional writes form one chain that holds every acknowledged write" (seed: u64) {
+    provide { SimBucket.Memory(SimConfig { seed, faults: Faults.rough() }), norma.core.Timer.Sim(seed) } {
+        SimBucket.watch("root")
+        let told: Vec<str> = []
+        for turn in 0..150u64 {
+            if swap_root(turn % 3, turn) is .Some(b) { told.push(b) }
+        }
+        SimBucket.land_late()
+        let chain: Vec<str> = SimBucket.take_changes().map({ c => text(c.body ?? []) })
+        let parent: str = ""
+        for body in chain {
+            let ends: Vec<str> = body.split(">")
+            assert ends[0] == parent
+            parent = ends[1].clone()
+        }
+        for b in told { assert chain.contains(b) }
+        assert SimBucket.peek("root") == .Some(bytes(chain[chain.len() - 1]))
+        assert told.len() > 50 && chain.len() > told.len()
+    }
+}
