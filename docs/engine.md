@@ -46,7 +46,8 @@ One package per area, in `engine/<area>`, with package name and namespace `norma
 | `engine/worker` | Jobs: folding, compaction, splits. Record parts | |
 | `engine/supervisor` | Restarts the other processes | Processes |
 | `engine/app` | The program: roles and wiring | Everything |
-| `sdk/`, `web/`, `bench/`, `verify/` | SDKs, web interface, benchmarks, whole-system tests | |
+| `engine/verify` | Reference model, simulator and whole-system tests. Results are in [verification.md](verification.md) | |
+| `sdk/`, `web/`, `bench/` | SDKs, web interface, benchmarks | |
 
 Each `package.blood` lists its capabilities, so the compiler refuses an index that opens a file. A minimal one:
 

@@ -1,0 +1,24 @@
+/// The checks themselves are checked: the reference model passes, and every planted bug is caught.
+namespace norma.verify
+
+const SEEDS: u64 = 60
+const STEPS: u64 = 250
+
+priv fn first_break(flaw: Flaw, mut met: Set<str>) -> Option<str> {
+    for seed in 0..SEEDS {
+        let w: Worlds = provide { Db.Reference(flaw), Db.BadNetwork(seed + 1000) } { drive(seed, STEPS, mut met) }
+        if w.broken is .Some(why) { return .Some("seed $seed: $why") }
+    }
+    .None
+}
+
+test "the reference model passes its own checks and meets every goal" {
+    let met: Set<str> = Set.new()
+    if first_break(.None, mut met) is .Some(why) { std.test.fail_msg(why) }
+    for g in goals() { std.test.assert_eq(g, met.contains(g), true) }
+}
+
+test "every planted bug is caught" {
+    let met: Set<str> = Set.new()
+    for f in flaws() { std.test.assert_eq("$f", first_break(f, mut met) is .Some(_), true) }
+}
