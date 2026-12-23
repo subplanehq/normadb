@@ -4,5 +4,6 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    test_caps: [.Scheduler]
     test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
 }

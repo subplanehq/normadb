@@ -135,6 +135,8 @@ pub struct BuiltPart {
     pub bytes: Vec<u8>
     /// Where the part's directory is inside `bytes`. The worker shifts it past the envelope.
     pub directory: Section
+    /// Every row, masked or not. The numbers of its first and last record bound which masks touch it: for relations,
+    /// those of the relation and not of its nodes.
     pub rows: u64
     pub first: RecNo
     pub last: RecNo

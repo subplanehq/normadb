@@ -233,14 +233,14 @@ priv fn names(x: norma.core.Record, alias: str) -> bool {
 }
 
 /// Lookups through the block cache.
-pub layer Lookups: norma.core.RecordIndex needs { norma.core.Blocks, std.tasks.Tasks } {
-    fn records(view_of: norma.core.ShardView, recs: [norma.core.RecNo], vectors: bool) -> Vec<Option<norma.core.Record>> fails { norma.core.IndexError } {
-        find_records(view_of.namespace_name, view_of.shard, view_of.parts, view_of.tail, recs, vectors)?
+pub layer norma.core.RecordIndex.Live: norma.core.RecordIndex needs { norma.core.Blocks, std.tasks.Tasks } {
+    fn records(v: norma.core.ShardView, recs: [norma.core.RecNo], vectors: bool) -> Vec<Option<norma.core.Record>> fails { norma.core.IndexError } {
+        find_records(v.namespace_name, v.shard, v.parts, v.tail, recs, vectors)?
     }
-    fn numbers(view_of: norma.core.ShardView, ids: [norma.core.PublicId]) -> Vec<Option<norma.core.RecNo>> fails { norma.core.IndexError } {
-        find_numbers(view_of.namespace_name, view_of.shard, view_of.parts, view_of.tail, ids)?
+    fn numbers(v: norma.core.ShardView, ids: [norma.core.PublicId]) -> Vec<Option<norma.core.RecNo>> fails { norma.core.IndexError } {
+        find_numbers(v.namespace_name, v.shard, v.parts, v.tail, ids)?
     }
-    fn by_alias(view_of: norma.core.ShardView, alias: str) -> Vec<norma.core.RecNo> fails { norma.core.IndexError } {
-        find_alias(view_of.namespace_name, view_of.shard, view_of.parts, view_of.tail, alias)?
+    fn by_alias(v: norma.core.ShardView, alias: str) -> Vec<norma.core.RecNo> fails { norma.core.IndexError } {
+        find_alias(v.namespace_name, v.shard, v.parts, v.tail, alias)?
     }
 }
