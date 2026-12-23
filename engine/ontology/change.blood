@@ -1,0 +1,118 @@
+/// Changing an ontology that already has records. Only the records that a change could make wrong
+/// are checked again, and this file works out which those are.
+namespace norma.ontology
+
+/// A new version of an ontology, not deployed yet.
+pub struct Change {
+    pub ontology: Ontology
+    /// What changed, in words, one line each.
+    pub lines: Vec<str>
+    /// Types whose records may break the new rules, by their old numbers. Subtypes are listed too.
+    pub check_types: Vec<norma.core.TypeNo>
+    pub check_relations: Vec<norma.core.RelationNo>
+    /// Properties that became text, stopped being text or changed language. Records that have one
+    /// need a new row, so that the text index reads them again.
+    pub reindex: Vec<norma.core.PropNo>
+}
+
+/// Whether every value that `old` accepted is fine for `new` as it is stored.
+priv fn still_fits(old: PropertyInfo, new: PropertyInfo) -> bool {
+    if old.many != new.many { return false }
+    match new.value {
+        .Text | .String => old.value is .Text || old.value is .String || old.value is .OneOf(_),
+        .OneOf(now) => {
+            let .OneOf(before) = old.value else { return false }
+            for v in before { if !now.contains(v) { return false } }
+            true
+        },
+        _ => old.value == new.value,
+    }
+}
+
+/// Whether records with the old slots may break the new ones.
+priv fn slots_tightened(old: Ontology, before: Vec<Slot>, new: Ontology, now: Vec<Slot>) -> bool {
+    for s in before {
+        // A property that is gone may still have values.
+        if !has_slot(now, s.property) { return true }
+        if old.property(s.property) is .Some(a) && new.property(s.property) is .Some(b) && !still_fits(a, b) { return true }
+    }
+    for s in now {
+        let had = Slot { property: s.property, required: false, unique_in: [] }
+        for b in before { if b.property == s.property { had = b.clone() } }
+        if s.required && !had.required { return true }
+        for scope in s.unique_in { if !had.unique_in.contains(scope) { return true } }
+    }
+    false
+}
+
+/// The limits that a type has on one side of a relation.
+priv fn limit(r: RelationInfo, t: norma.core.TypeNo, incoming: bool) -> Count {
+    if incoming && !r.symmetric { return if r.to_types.contains(t) { r.incoming } else { Count {} } }
+    if r.from_types.contains(t) { r.outgoing } else { Count {} }
+}
+
+priv fn count_tightened(before: Count, now: Count) -> bool {
+    if now.min > before.min { return true }
+    match now.max {
+        .None => false,
+        .Some(n) => match before.max { .None => true, .Some(b) => n < b },
+    }
+}
+
+priv fn type_tightened(old: Ontology, a: NodeInfo, new: Ontology) -> bool {
+    let .Some(b) = new.node(a.id) else { return true }
+    if b.kind != a.kind || b.is_abstract || slots_tightened(old, a.slots, new, b.slots) { return true }
+    for r in new.relations {
+        let free = r.outgoing == Count {} && r.incoming == Count {}
+        if free { continue }
+        match old.relation(r.id) {
+            .None => {
+                if count_tightened(Count {}, limit(r, a.id, false)) || count_tightened(Count {}, limit(r, a.id, true)) { return true }
+            },
+            .Some(was) => {
+                // A symmetric relation counts both sides together, so the old counts say little.
+                if was.symmetric != r.symmetric && (r.from_types.contains(a.id) || r.to_types.contains(a.id)) { return true }
+                if count_tightened(limit(was, a.id, false), limit(r, a.id, false)) { return true }
+                if count_tightened(limit(was, a.id, true), limit(r, a.id, true)) { return true }
+            },
+        }
+    }
+    false
+}
+
+/// Whether a type that could have records was an end before and isn't now. A type that is gone
+/// doesn't count, because its own records are checked.
+priv fn ends_shrank(old: Ontology, before: TypeSet, new: Ontology, now: TypeSet) -> bool {
+    for t in before.members() {
+        if now.contains(t) || new.node(t) is .None { continue }
+        if old.node(t) is .Some(n) && !n.is_abstract { return true }
+    }
+    false
+}
+
+/// Compiles a new version of the schema file, and works out what it means for existing records.
+///
+/// To deploy it: [[Ontology.check]] every record of `check_types` and `check_relations` with
+/// `ontology`. If none breaks a rule, no record does, because no other can be wrong.
+pub fn Ontology.change(old: Ontology, source: str, mut next: norma.core.Counters) -> Change fails { Invalid } {
+    let new = compile_source(source, old.names(), mut next)?
+    let check_types: Vec<norma.core.TypeNo> = []
+    for a in old.nodes { if !a.is_abstract && type_tightened(old, a, new) { check_types.push(a.id) } }
+    let check_relations: Vec<norma.core.RelationNo> = []
+    for a in old.relations {
+        let broken: bool = match new.relation(a.id) {
+            .None => true,
+            .Some(b) => slots_tightened(old, a.slots, new, b.slots) || ends_shrank(old, a.from_types, new, b.from_types) || ends_shrank(old, a.to_types, new, b.to_types),
+        }
+        if broken { check_relations.push(a.id) }
+    }
+    let reindex: Vec<norma.core.PropNo> = []
+    for a in old.properties {
+        let .Some(b) = new.property(a.id) else { continue }
+        let was_text: bool = a.value is .Text
+        let is_text: bool = b.value is .Text
+        if was_text != is_text || (is_text && a.text.language != b.text.language) { reindex.push(a.id) }
+    }
+    let lines = describe_changes(old.schema, new.schema)
+    Change { ontology: new, lines, check_types, check_relations, reindex }
+}
