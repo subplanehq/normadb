@@ -45,9 +45,11 @@ pub fn Root.apply_job(mut r: Root, c: JobCommit) -> bool {
 
 /// The worker area's desk inside the engine. One call never waits for storage or for a job.
 pub shareable service Jobs {
-    /// Hand over every root right after sending it, and the first one after a claim. New jobs start
-    /// from the newest root that was sent, whether or not its outcome is known yet.
+    /// Hand over every root once it is known to be applied, and the first one after a claim.
     fn observe(ns: str, root: Root);
+    /// Fold all of this branch's tail next, however small. A new branch, a retained snapshot and a
+    /// merge need it, because their rows can't refer to inline batches. Hold new writes meanwhile.
+    fn want_fold(ns: str, branch: BranchNo);
     /// A job for `Root.apply_job`, if one is finished. Asking again gives the same one until a root
     /// with its manifest is observed, or one that refuses it.
     fn ready(ns: str) -> Option<JobCommit>;
@@ -62,6 +64,7 @@ pub shareable service Jobs {
 /// Does nothing. For tests of a writer without background work.
 pub layer Jobs.Off: Jobs {
     fn observe(_ns: str, _root: Root) {}
+    fn want_fold(_ns: str, _branch: BranchNo) {}
     fn ready(_ns: str) -> Option<JobCommit> { .None }
     fn pending(_ns: str) -> Vec<ObjectId> { [] }
     fn may_upload(_ns: str, _object: ObjectId) -> bool { false }
