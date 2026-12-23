@@ -1,0 +1,113 @@
+/// Checks answers against [[State]] when some requests have no clear outcome.
+///
+/// A request that got no answer may have been applied, may still be applied later, or never will
+/// be. So the checker keeps every state that is still possible. An answer that fits none of them
+/// breaks a promise.
+namespace norma.verify
+
+@derive(Eq, Show)
+pub enum Answer {
+    Done { seq: u64, replayed: bool },
+    Refused(Why),
+    /// A timeout, a reset or a `5xx`.
+    Unknown,
+}
+
+@derive(Eq)
+pub enum Seen {
+    Rows { seq: u64, rows: Vec<Row> },
+    Missing,
+    /// No answer. Says nothing about the data.
+    Failed,
+}
+
+/// Requests without an outcome that a run may have at a time. The possible states grow with it.
+pub const MAX_OPEN: u64 = 4
+/// The same for [[Worlds.stray]].
+pub const MAX_STRAY: u64 = 2
+
+pub struct Worlds {
+    pub states: Vec<State>,
+    /// Requests that got no answer yet.
+    pub open: Vec<Request>,
+    /// Refused in the end, but an earlier copy without an answer may still arrive and fit by then.
+    pub stray: Vec<Request>,
+    pub broken: Option<str>,
+    /// Requests confirmed to a client. They must be in every possible state from then on.
+    pub confirmed: Vec<str>,
+    pub newest: u64,
+}
+
+pub fn Worlds.new() -> Worlds { Worlds { states: [State.new()], open: [], stray: [], broken: .None, confirmed: [], newest: 0 } }
+
+pub fn Worlds.fault(mut w: Worlds, why: str) { if w.broken is .None { w.broken = .Some(why.clone()) } }
+
+/// Adds every state that is reached if open requests are applied now, in any order.
+priv fn Worlds.widen(mut w: Worlds) {
+    let at: u64 = 0
+    let pending: Vec<Request> = w.open.clone()
+    pending.append_cloned(w.stray)
+    let known: Set<State> = Set.new()
+    for s in w.states { known.insert(s.clone()) }
+    while at < w.states.len() {
+        for r in pending {
+            if w.states[at].done.contains(r.id) { continue }
+            let next: Result<State, Why> = try w.states[at].apply(r, w.newest + 1)
+            if next is .Ok(s) && known.insert(s.clone()) { w.states.push(s) }
+        }
+        at += 1
+    }
+}
+
+priv fn Worlds.close(mut w: Worlds, id: str) { w.open.retain { r => r.id != id } }
+
+/// Every copy that was still under way has arrived by now, or never will.
+pub fn Worlds.calmed(mut w: Worlds) {
+    w.widen()
+    w.stray = []
+}
+
+/// Takes in the answer to `r`.
+pub fn Worlds.answered(mut w: Worlds, r: Request, a: Answer) {
+    if w.broken is .Some(_) { return }
+    match a {
+        .Unknown => { if !w.open.contains(r) { w.open.push(r.clone()) } },
+        .Done { seq, replayed } => {
+            w.widen()
+            let left: Vec<State> = []
+            for s in w.states {
+                // Applied before, or now. The engine must say which.
+                if s.done.contains(r.id) != replayed { continue }
+                if (try s.apply(r, seq)) is .Ok(next) && !left.contains(next) { left.push(next) }
+            }
+            if left.is_empty() { w.fault("confirmed a request that can't have been applied that way: $r"); return }
+            if !replayed && seq <= w.newest { w.fault("commit $seq came after commit ${w.newest}: $r"); return }
+            w.states = left
+            w.newest = std.num.max(w.newest, seq)
+            w.close(r.id)
+            w.confirmed.push(r.id.clone())
+        },
+        .Refused(why) => {
+            w.widen()
+            w.states.retain { s => !s.done.contains(r.id) && (try s.apply(r, w.newest)) is .Err(got) && got == why }
+            if w.states.is_empty() { w.fault("refused a request with $why, which fits no possible state: $r"); return }
+            if w.open.contains(r) { w.stray.push(r.clone()) }
+            w.close(r.id)
+        },
+    }
+}
+
+/// Takes in a read of the newest state.
+pub fn Worlds.saw(mut w: Worlds, place: Place, got: Seen) {
+    if w.broken is .Some(_) || got is .Failed { return }
+    w.widen()
+    if got is .Rows { seq, .. } {
+        if seq < w.newest { w.fault("read commit $seq of $place after commit ${w.newest} was confirmed"); return }
+        w.newest = seq
+    }
+    w.states.retain { s => match s.read(place) {
+        .Some(rows) => match got { .Rows { rows: seen, .. } => seen == rows, _ => false },
+        .None => got is .Missing,
+    } }
+    if w.states.is_empty() { w.fault("read of $place fits no possible state") }
+}

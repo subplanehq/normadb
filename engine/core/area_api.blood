@@ -1,0 +1,304 @@
+/// What the areas offer each other. Each service is implemented by one area as its layer `Live`, and
+/// `norma.app` wires them together. An area that needs another one names the service in `needs` and
+/// never depends on the other package, so tests can put a fake in its place.
+namespace norma.core
+
+/// Cached reads of immutable objects, in RAM and on NVMe. The storage area implements it.
+pub shareable service Blocks {
+    /// Bytes of a section, already checked against its checksum.
+    fn section(ns: str, object: ObjectRef, s: Section) -> Shared<Vec<u8>> from {} fails { IndexError };
+    /// A whole small object, checked against its reference.
+    fn whole(ns: str, object: ObjectRef) -> Shared<Vec<u8>> from {} fails { IndexError };
+    /// Drops everything it holds of these objects, for condemned and purged data.
+    fn forget(ns: str, objects: [ObjectId]);
+}
+
+/// One shard of a pinned snapshot, as every index sees it.
+pub struct ShardView {
+    pub namespace_name: str
+    pub shard: ShardNo
+    pub seq: Seq
+    pub settings: Settings
+    /// All parts of this shard, whatever their kind.
+    pub parts: Vec<Part>
+    pub clusters: Vec<Cluster>
+    /// Newest row of each record in the tail. Indexes search these exactly, and check them with
+    /// `scope.fresh`. `scope.folded` hides the older rows that they replace.
+    pub tail: Vec<Row>
+    /// `TailAcls.of(tail, ...)`.
+    pub tail_acls: TailAcls
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    /// Made by the scope, so an unchecked record can't become a hit.
+    pub rec: Seen
+    pub score: f64
+}
+
+/// Hits, best first, with ties in order of record number, and counts for `explain`.
+@derive(Eq, Show)
+pub struct Hits {
+    pub hits: Vec<Hit>
+    /// Records or postings that the caller may see and that were scored.
+    pub scored: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compare { Eq, Ne, Lt, Lte, Gt, Gte }
+
+/// A filter after its names and values have been checked (docs/api.md, section 4).
+@derive(Eq, Show)
+pub enum Filter {
+    And(Vec<Filter>),
+    Or(Vec<Filter>),
+    Not(Vec<Filter>),
+    Is { field: str, op: Compare, value: Value },
+    In { field: str, values: Vec<Value> },
+    Contains { field: str, value: Value },
+    Exists { field: str },
+}
+
+/// The words to look for. `fields` gives weights by name, and is empty for the default.
+@derive(Eq, Show)
+pub struct TextQuery {
+    pub text: str
+    pub fields: Vec<(str, f64)>
+    pub match_all: bool
+}
+
+/// Word statistics that the coordinator adds up over all shards before scoring.
+@derive(Eq, Show)
+pub struct WordStats {
+    pub totals: TextTotals
+    /// Permitted passages with each query term, in the order of the query's terms.
+    pub passages: Vec<u64>
+}
+
+/// The vector area. `effort` is 1 to 10, or 0 to let the index choose. `exact` scans everything.
+pub shareable service VectorIndex {
+    fn search(view: ShardView, query: DenseVector, scope: Scope, k: u32, effort: u32, exact: bool, deadline: Deadline) -> Hits fails { IndexError };
+    fn rescore(view: ShardView, query: DenseVector, hits: [Hit], k: u32, deadline: Deadline) -> Vec<Hit> fails { IndexError };
+}
+
+/// The text area: words, learned sparse vectors, filters and MaxSim.
+pub shareable service TextIndex {
+    fn stats(view: ShardView, query: TextQuery, scope: Scope, deadline: Deadline) -> WordStats fails { IndexError };
+    fn search(view: ShardView, query: TextQuery, stats: WordStats, scope: Scope, k: u32, deadline: Deadline) -> Hits fails { IndexError };
+    fn search_sparse(view: ShardView, query: SparseVector, scope: Scope, k: u32, deadline: Deadline) -> Hits fails { IndexError };
+    fn max_sim(view: ShardView, query: MultiVector, hits: [Hit], k: u32, deadline: Deadline) -> Vec<Hit> fails { IndexError };
+    /// Records that pass the filter. Permissions are checked separately.
+    fn filter(view: ShardView, f: Filter, deadline: Deadline) -> RecordSet fails { IndexError };
+}
+
+/// Lookups of records by number and by public ID. The worker area implements it with the parts it
+/// builds.
+pub shareable service RecordIndex {
+    /// In the order asked. `None` for a record that isn't there.
+    fn records(view: ShardView, recs: [RecNo]) -> Vec<Option<Record>> fails { IndexError };
+    fn numbers(view: ShardView, ids: [PublicId]) -> Vec<Option<RecNo>> fails { IndexError };
+    /// Entities with exactly this alias.
+    fn by_alias(view: ShardView, alias: str) -> Vec<RecNo> fails { IndexError };
+}
+
+/// One shard's folded access lists, as loaded from its parts.
+pub struct FoldedAcls {
+    pub column: AclColumn
+    pub members: AclMembers
+}
+
+/// Access list to records, home pages only: the records of list `a` are `records[at[a]..at[a + 1]]`, as page and slot of the column.
+pub struct AclMembers { pub at: Vec<u32>, pub records: Vec<u32> }
+
+/// The permission area. Both are cached: the first by table and exact group list, the second by snapshot part.
+pub shareable service Permissions {
+    /// The access lists that these groups may see. A deny always wins, and an unknown group matches
+    /// nothing.
+    fn permitted(ns: str, table: ObjectRef, groups: [str]) -> Shared<AclSet> from {} fails { IndexError };
+    fn folded(view: ShardView) -> Shared<FoldedAcls> from {} fails { IndexError };
+    /// The lists of these blocks, from the parts of any shard. For `Current`, because an old snapshot's
+    /// blocks may live elsewhere today.
+    fn column(ns: str, parts: [Part], blocks: [u32]) -> Shared<AclColumn> from {} fails { IndexError };
+    /// Every result the scope allows, if there are at most `max`, else `None`. Exact, so that a plan
+    /// can't depend on hidden records.
+    fn list(folded: FoldedAcls, scope: Scope, max: u32) -> Option<Vec<Seen>>;
+}
+
+/// Unsigned bytes of a new part, before the worker names, checks and uploads them.
+pub struct BuiltPart {
+    pub kind: PartKind
+    pub shard: ShardNo
+    pub bytes: Vec<u8>
+    /// Where the part's directory is inside `bytes`. The worker shifts it past the envelope.
+    pub directory: Section
+    pub rows: u64
+    pub first: RecNo
+    pub last: RecNo
+    pub cluster: Option<ClusterNo>
+    pub space: str
+    /// For `Text` parts.
+    pub text: TextTotals = TextTotals { passages: 0, length: 0 }
+}
+
+/// A part to merge, with the rows of it that are no longer live.
+pub struct PartInput {
+    pub part: Part
+    /// The whole object, envelope included and already checked, so sections of `part` fit it.
+    pub bytes: Vec<u8>
+    pub dead: RecordSet
+}
+
+@derive(Eq, Show)
+pub enum BuildError {
+    Damaged(Damaged),
+    /// This layer doesn't build this kind of part.
+    WrongKind,
+}
+
+/// A record in a part, and the number of the node that its entry leads to.
+@derive(Copy, Eq, Show)
+pub struct Filed { pub rec: RecNo, pub under: U48 }
+
+/// Builders are pure: no storage, no names, no clock. The vector, text, graph, permission and worker
+/// areas each implement one for their own kinds, and `norma.app` puts them behind one layer.
+pub shareable service PartBuilder {
+    /// Turns rows into parts of `shard`. `clusters` are those that vectors may be assigned to, in all
+    /// spaces. A relation's row goes to the shard of the node it leads to, so to that of its
+    /// destination for `RelationsOut` and that of its source for `RelationsIn`. Rows come in order
+    /// of record number, each record once, and never a delete.
+    fn build(kind: PartKind, shard: ShardNo, rows: [Row], clusters: [Cluster], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
+    /// Merges parts of one kind and drops their dead rows.
+    fn merge(kind: PartKind, shard: ShardNo, inputs: [PartInput], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
+    /// Live records of a part and what they are filed under. Only for relations.
+    fn filed(kind: PartKind, input: PartInput) -> Vec<Filed> fails { BuildError };
+}
+
+/// Work that the clusters of a vector space need.
+@derive(Copy, Eq, Show)
+pub enum ClusterTask { Split(ClusterNo), Dissolve(ClusterNo) }
+
+/// A row of a cluster job's new parts, and where it was live when the job read it.
+@derive(Copy, Eq, Show)
+pub struct Moved {
+    pub rec: RecNo
+    /// The job of the part that it came from.
+    pub job: JobNo
+    /// Mask the old entry, because its cluster lives on. Entries of ended clusters need no mask.
+    pub hide: bool
+}
+
+/// What a cluster job wants to change. No kind of part but `VectorCodes` is touched.
+pub struct ClusterChange {
+    pub parts: Vec<BuiltPart>
+    pub begin: Vec<Cluster>
+    pub end: Vec<ClusterNo>
+    /// Every row of the new parts.
+    pub moved: Vec<Moved>
+}
+
+/// Cluster jobs of the vector area. They read parts through [[Blocks]] and commit nothing. While one
+/// runs, no other job merges the `VectorCodes` parts of its shard and space, or files into the
+/// clusters that it ends.
+pub shareable service VectorClusters {
+    /// Trains the first clusters of a space from these rows, numbered from `first`. A space needs
+    /// them before its first fold. Empty if no row has a vector in it.
+    fn found(space: str, rows: [Row], first: ClusterNo, settings: Settings) -> Vec<Cluster> fails { BuildError };
+    /// Clusters to split or dissolve, most urgent first. Leaves out `busy` ones.
+    fn plan(view: ShardView, space: str, busy: [ClusterNo]) -> Vec<ClusterTask> fails { IndexError };
+    /// `first` is the first of two unused cluster numbers. Nothing moves into `busy` clusters.
+    fn run(view: ShardView, space: str, task: ClusterTask, first: ClusterNo, busy: [ClusterNo]) -> ClusterChange fails { IndexError };
+}
+
+@derive(Eq, Show)
+pub struct WriteReply {
+    /// `None` for a `fast` write, which has no commit yet.
+    pub seq: Option<Seq>
+    /// One per operation.
+    pub ids: Vec<PublicId>
+    /// The request had been applied before, and this is its first answer.
+    pub replayed: bool
+    pub upload_lag_ns: i64
+}
+
+@derive(Eq, Show)
+pub struct AclRule {
+    pub name: str
+    pub allow: Vec<str>
+    pub deny: Vec<str>
+}
+
+/// How a reviewer settled one conflict. An empty `field` means the whole record.
+@derive(Eq, Show)
+pub struct Settled {
+    pub id: PublicId
+    pub field: str
+    pub take: Take
+}
+
+@derive(Eq, Show)
+pub enum Take { Source, Target, Value(Field) }
+
+/// Changes to a namespace other than record writes. All of them are `durable`.
+@derive(Eq, Show)
+pub enum Command {
+    /// `from_ref` names a branch, or a retained snapshot if `from_snapshot`.
+    CreateBranch { name: str, from_ref: str, from_snapshot: bool },
+    DropBranch { name: str },
+    /// Between a branch and its parent. The versions are those that a person reviewed and approved.
+    Merge { branch: str, to_parent: bool, source_version: ContentVersion, target_version: ContentVersion, settled: Vec<Settled>, message: str },
+    Retain { name: str, branch: str, expires: Option<i64> },
+    Release { name: str },
+    SetAcls { rules: Vec<AclRule> },
+    Restrict { add: Vec<PublicId>, remove: Vec<PublicId> },
+    Purge { ids: Vec<PublicId>, reason: str },
+    DeclareDestroyed { node: str, reason: str },
+    SetOntology { branch: str, base_version: u64, source: str },
+    SetSettings(Settings),
+    /// `fast` writes that a replaced node reported.
+    LostWrites { node: str, take: bool },
+}
+
+@derive(Eq, Show)
+pub struct CommandRequest {
+    pub request: RequestId
+    /// Who asked, for the record of approvals and purges.
+    pub user: str
+    pub command: Command
+}
+
+@derive(Copy, Eq, Show)
+pub struct CommandReply {
+    pub seq: Seq
+    pub replayed: bool
+}
+
+/// The writer area. The caller's rights are checked before this.
+pub shareable service Writer {
+    fn create(ns: str, request: RequestId, settings: Settings, ontology: str) -> CommandReply fails { Fault };
+    fn write(ns: str, w: Write) -> WriteReply fails { Fault };
+    fn command(ns: str, c: CommandRequest) -> CommandReply fails { Fault };
+    /// The commit that applied a request, if it is still remembered.
+    fn request_seq(ns: str, request: RequestId) -> Option<Seq> fails { Fault };
+}
+
+/// The lookups that write-time and merge-time rules need, on one branch. A rule may ask about a
+/// record and its direct relations, and nothing further. Answers include the batch being checked.
+pub shareable service Neighbourhood {
+    fn record(id: PublicId) -> Option<Record> fails { IndexError };
+    fn relation_count(id: PublicId, step: Step) -> u64 fails { IndexError };
+    fn unique_holder(property: PropNo, value: Value) -> Option<PublicId> fails { IndexError };
+}
+
+/// Questions about the names and types of a compiled ontology, which is stored as an
+/// `ObjectKind.Ontology` object. Name lookups answer `None` for a name it doesn't have.
+///
+/// The rule check isn't here. It is a function of `norma.ontology` that needs [[Neighbourhood]], and
+/// the writer and the merge call it directly.
+pub shareable service Ontologies {
+    fn type_no(ns: str, ontology: ObjectRef, name: str) -> Option<TypeNo> fails { IndexError };
+    fn step(ns: str, ontology: ObjectRef, name: str) -> Option<Step> fails { IndexError };
+    /// The type and everything below it, in rising order.
+    fn subtypes(ns: str, ontology: ObjectRef, t: TypeNo) -> Vec<TypeNo> fails { IndexError };
+    fn weight(ns: str, ontology: ObjectRef, r: RelationNo) -> f64 fails { IndexError };
+    fn is_chain(ns: str, ontology: ObjectRef, r: RelationNo) -> bool fails { IndexError };
+}

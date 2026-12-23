@@ -1,0 +1,126 @@
+/// The limits of section 13 and the tunable values of section 3.
+namespace norma.core
+
+/// Every limit is a proposal until gate E measures the real folding rate.
+pub const ROOT_MAX: u64 = 262_144
+pub const INLINE_BATCH_MAX: u64 = 32_768
+pub const INLINE_TOTAL_MAX: u64 = 131_072
+pub const LARGE_BATCH_MAX: u64 = 8_388_608
+pub const LARGE_BATCHES_MAX: u64 = 128
+pub const UNFOLDED_MAX: u64 = 20_000
+pub const BRANCH_ROWS_MAX: u64 = 128
+pub const BRANCHES_MAX: u64 = 1_000
+pub const SNAPSHOT_ROWS_MAX: u64 = 64
+pub const SNAPSHOTS_MAX: u64 = 1_000
+pub const CONDEMNED_LISTS_MAX: u64 = 128
+pub const PURGES_MAX: u64 = 16
+pub const FAST_LOGS_MAX: u64 = 16
+pub const SHARDS_MAX: u64 = 16
+pub const GROUPS_MAX: u64 = 1_000
+pub const REQUEST_IDS_MAX: u64 = 4_000_000
+pub const FAST_LAG_BYTES_MAX: u64 = 67_108_864
+pub const FAST_LAG_NS_MAX: i64 = 5_000_000_000
+pub const BODY_MAX: u64 = 8_388_608
+/// Names of namespaces, branches, retained snapshots, access lists and nodes, in bytes.
+pub const NAME_MAX: u64 = 63
+
+/// `[a-z0-9][a-z0-9._-]{0,62}`
+pub fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > NAME_MAX { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !plain && (i == 0 || (c != '.' && c != '_' && c != '-')) { return false }
+    }
+    true
+}
+
+/// How long a reader may use a snapshot, from when it sent the request for that root.
+pub const LEASE_NS: i64 = 60_000_000_000
+/// How long a condemned object waits. A lease, plus a margin for clock drift.
+pub const WAIT_NS: i64 = 75_000_000_000
+/// A reader that can't check the root for this long starts no query where access lists apply.
+pub const ROOT_STALE_NS: i64 = 5_000_000_000
+pub const QUERY_MAX_NS: i64 = 30_000_000_000
+
+/// How a block of values is written. Every vector, posting and token block names its own, so a gate
+/// can change one without changing the format.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum Codec {
+    Raw,
+    /// One bit per dimension, with two correction factors per vector.
+    Bits1,
+    Int8,
+    Float16,
+    Float32,
+    /// Delta-coded and bit-packed integers.
+    Packed,
+    /// Bitmap words.
+    Bitmap,
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SpaceKind { Dense, Sparse, Multi }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Distance { Cosine, Dot, L2 }
+
+/// A named kind of vector. A namespace can add spaces, but never change one.
+@derive(Eq, Show, bind.Pack)
+pub struct VectorSpace {
+    pub name: str
+    pub kind: SpaceKind
+    pub dimensions: u32
+    pub distance: Distance
+}
+
+/// Tunable numbers of the dense vector index (docs/architecture.md, section 9). Gate A chooses the
+/// defaults.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct VectorTuning {
+    /// Seed of the rotation and of training. Parts made with another seed keep theirs.
+    pub seed: u64 = 3
+    /// A cluster with more live records than this percentage of `cluster_size` is split, and one with
+    /// fewer than `dissolve_percent` is dissolved.
+    pub split_percent: u32 = 200
+    pub dissolve_percent: u32 = 25
+    /// Clusters around a split whose records may move to the new centres.
+    pub split_neighbours: u32 = 32
+    /// Training vectors per cluster, and passes over them.
+    pub train_per_cluster: u32 = 100
+    pub train_passes: u32 = 10
+    /// A search visits the nearest clusters until this many held a permitted record, and it has
+    /// scored at least `min_codes` permitted codes.
+    pub probe_clusters: u32 = 64
+    pub min_codes: u32 = 10_000
+}
+
+/// Index settings stored with the data. They change what new parts look like. Old parts keep the
+/// settings they name.
+@derive(Eq, Show, bind.Pack)
+pub struct Settings {
+    pub spaces: Vec<VectorSpace>
+    pub commit_interval_ms: u32 = 100
+    pub cluster_size: u32 = 500
+    pub vector_block: u32 = 32
+    pub coarse_codec: Codec = .Bits1
+    pub middle_codec: Codec = .Int8
+    pub exact_codec: Codec = .Float16
+    pub rescore_middle: u32 = 200
+    pub rescore_exact: u32 = 40
+    /// Permitted records up to which vectors are scanned exactly.
+    pub exact_scan_max: u32 = 10_000
+    pub vectors: VectorTuning = VectorTuning {}
+    pub posting_block: u32 = 128
+    pub posting_codec: Codec = .Packed
+    pub sparse_codec: Codec = .Int8
+    pub token_codec: Codec = .Int8
+    pub bm25_k1: f64 = 1.2
+    pub bm25_b: f64 = 0.75
+    /// Compute word statistics from permitted passages only.
+    pub strict_bm25: bool = true
+    /// Whether access lists apply in this namespace.
+    pub uses_acls: bool = true
+}
+
+pub fn Settings.new(uses_acls: bool) -> Settings { Settings { spaces: [], uses_acls, strict_bm25: uses_acls } }

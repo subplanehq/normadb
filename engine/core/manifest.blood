@@ -1,0 +1,127 @@
+/// The snapshot manifest: what one branch's folded data consists of.
+namespace norma.core
+
+/// Rows kept in place, or moved to immutable pages of `ObjectKind.Page` once they outgrow their
+/// budget. A page holds a packed `Vec<T>`.
+@derive(Eq, Show, bind.Pack)
+pub enum Paged<T> {
+    Here(Vec<T>),
+    Pages(Vec<ObjectRef>),
+}
+
+/// What a part holds. Each area defines the layout of its own kinds.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum PartKind {
+    /// Record number to content, and public ID to record number.
+    Records,
+    KeyIndex,
+    /// 1-bit codes by cluster, and the add lists.
+    VectorCodes,
+    /// 8-bit and float16 vectors by record number.
+    VectorMiddle,
+    VectorExact,
+    RelationsOut,
+    RelationsIn,
+    Text,
+    Sparse,
+    Tokens,
+    Filters,
+    /// Record number to access list, and the reverse.
+    AclColumn,
+    AclMembers,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Part {
+    pub kind: PartKind
+    pub shard: ShardNo
+    /// The job that made it. Parts of one shard and job hold the same records, each kind its own
+    /// view of them, and are merged together.
+    pub job: JobNo
+    pub object: ObjectRef
+    /// The part's own directory of sections, in a format its area defines.
+    pub directory: Section
+    pub rows: u64
+    pub first: RecNo
+    pub last: RecNo
+    /// The cluster, for parts ordered by cluster that hold just one.
+    pub cluster: Option<ClusterNo>
+    /// The vector space, for parts that belong to one.
+    pub space: str
+    /// Rows of this part that the snapshot hides: a packed `Vec<RecNo>`.
+    pub mask: Option<ObjectRef>
+    /// For `Text` parts, all its passages, hidden ones included.
+    pub text: TextTotals
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct BlockPlace {
+    pub block: u32
+    pub shard: ShardNo
+}
+
+/// A cluster of one vector space.
+@derive(Eq, Show, bind.Pack)
+pub struct Cluster {
+    pub no: ClusterNo
+    pub space: str
+    pub centre: Vec<f32>
+    pub live: u32
+}
+
+/// What one commit changed on this branch. Kept until every merge marker has passed it.
+@derive(Eq, Show, bind.Pack)
+pub struct ChangeList {
+    pub seq: Seq
+    pub changed: Vec<RecNo>
+    pub deleted: Vec<PublicId>
+}
+
+/// Passages and their words. Totals of a shard still count passages that were replaced since the last
+/// compaction. `strict` BM25 computes exact ones per caller.
+@derive(Copy, Eq, Show, Default, bind.Pack)
+pub struct TextTotals {
+    pub passages: u64
+    pub length: u64
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Manifest {
+    pub seq: Seq
+    pub parents: Vec<Seq>
+    pub content: ContentVersion
+    /// Wall clock at the commit, for people. No rule depends on it.
+    pub time: i64
+    pub settings: Settings
+    pub ontology: Option<ObjectRef>
+    pub parts: Paged<Part>
+    pub blocks: Paged<BlockPlace>
+    pub clusters: Paged<Cluster>
+    pub changes: Paged<ChangeList>
+    pub text: Vec<TextTotals>
+    pub records: u64
+}
+
+pub fn Manifest.empty(settings: Settings) -> Manifest {
+    Manifest {
+        seq: Seq { n: 0 }, parents: [], content: ContentVersion { n: 0 }, time: 0,
+        settings: settings.clone(), ontology: .None, parts: .Here([]), blocks: .Here([]),
+        clusters: .Here([]), changes: .Here([]), text: [], records: 0,
+    }
+}
+
+/// Reads the rows of a section, wherever they are.
+pub fn Paged.rows<T: bind.Pack + std.Clone>(p: Paged<T>, ns: str) -> Vec<T> needs { ObjectStore } fails { StoreError, Damaged } {
+    match p {
+        .Here(rows) => rows.clone(),
+        .Pages(pages) => {
+            let out: Vec<T> = []
+            for page in pages {
+                let bytes = read_object(ns, page)?
+                let rows: Vec<T> = decode_object(.Page, bytes)?
+                out.append_move(move rows)
+            }
+            out
+        },
+    }
+}

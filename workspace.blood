@@ -1,0 +1,9 @@
+/// One package per area, so each area states which capabilities it may use. See docs/engine.md.
+Workspace {
+    members: ["engine/*", "verify/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

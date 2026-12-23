@@ -1,0 +1,96 @@
+namespace norma.core
+
+/// A store that only reads, over objects that the test holds.
+priv layer ObjectStore.Shelf(move objects: Map<str, Vec<u8>>): ObjectStore {
+    fn get(key: str, _range: ByteRange) -> Object fails { StoreError } {
+        match objects.get_view(key) {
+            .Some(b) => Object { etag: "", body: b.to_owned(), size: b.len() },
+            .None => fail .Missing,
+        }
+    }
+    fn put(_key: str, _body: [u8], _cond: Cond) -> str fails { StoreError } { fail .Missing }
+    fn get_if_changed(_key: str, _etag: str) -> Option<Object> fails { StoreError } { fail .Missing }
+    fn head(_key: str) -> Meta fails { StoreError } { fail .Missing }
+    fn delete(_key: str) fails { StoreError } { fail .Missing }
+    fn list(_prefix: str, _after: str, _limit: u64) -> Listing fails { StoreError } { fail .Missing }
+    fn start_upload(_key: str) -> str fails { StoreError } { fail .Missing }
+    fn put_part(_key: str, _upload: str, _number: u64, _body: [u8]) -> str fails { StoreError } { fail .Missing }
+    fn finish_upload(_key: str, _upload: str, _parts: [str], _cond: Cond) -> str fails { StoreError } { fail .Missing }
+    fn abort_upload(_key: str, _upload: str) fails { StoreError } { fail .Missing }
+    fn list_uploads(_prefix: str, _after: Option<Upload>, _limit: u64) -> Uploads fails { StoreError } { fail .Missing }
+    fn bucket_info() -> BucketInfo fails { StoreError } { fail .Missing }
+}
+
+priv fn store(mut objects: Map<str, Vec<u8>>, move bytes: Vec<u8>) -> ObjectRef {
+    let id = ObjectId { epoch: Epoch { n: 1 }, nonce: Id128 { hi: 0, lo: 9 }, n: objects.len() }
+    let r = ObjectRef.of(id, bytes)
+    objects.insert(id.key("ns"), bytes)
+    r
+}
+
+priv fn part(object: ObjectRef, mask: Option<ObjectRef>) -> Part {
+    Part {
+        kind: .Text, shard: ShardNo { n: 0 }, job: JobNo { n: 1 }, object, directory: Section { at: 32, len: 0, crc: 0 }, rows: 1,
+        first: RecNo.of(0), last: RecNo.of(0), cluster: .None, space: "", mask, text: TextTotals { passages: 1, length: 1 },
+    }
+}
+
+/// Main has a paged part list. A backup reaches an older manifest. One object is condemned.
+priv fn sample(mut objects: Map<str, Vec<u8>>) -> (Root, ObjectRef) {
+    let a = store(mut objects, seal(.Part, b"a"))
+    let mask = store(mut objects, encode_object<Vec<RecNo>>(.Page, [RecNo.of(0)]))
+    let page = store(mut objects, encode_object<Vec<Part>>(.Page, [part(a, .Some(mask))]))
+    let m = Manifest.empty(Settings.new(false))
+    m.parts = .Pages([page])
+    let head = store(mut objects, encode_object<Manifest>(.Manifest, m))
+
+    let old_part = store(mut objects, seal(.Part, b"old"))
+    let old_manifest = Manifest.empty(Settings.new(false))
+    old_manifest.parts = .Here([part(old_part, .None)])
+    let old_head = store(mut objects, encode_object<Manifest>(.Manifest, old_manifest))
+    let old = Root.empty(Settings.new(false), Id128 { hi: 0, lo: 1 }, 0)
+    old.retained = .Here([Retained { name: "s", branch: MAIN, seq: Seq { n: 0 }, manifest: old_head, created: 0, expires: .None }])
+    let backup = store(mut objects, encode_object<Root>(.RootBackup, old))
+
+    let dead = store(mut objects, seal(.Part, b"dead"))
+    let root = Root.empty(Settings.new(false), Id128 { hi: 0, lo: 2 }, 0)
+    root.branches = .Here([Branch {
+        no: MAIN, name: "main", parent: .None, created: 0, manifest: .Some(head), head: Seq { n: 0 },
+        content: ContentVersion { n: 0 }, merge_base: .Some(head), merged_up: Seq { n: 0 }, merged_down: Seq { n: 0 },
+    }])
+    root.backups = [Backup { object: backup, seq: Seq { n: 0 }, time: 0, daily: false }]
+    root.condemned = [Condemned { seq: Seq { n: 0 }, objects: .Here([dead.id]) }]
+    (root, dead)
+}
+
+test "a root reaches every page, part, mask and backup once, and nothing condemned" {
+    let objects: Map<str, Vec<u8>> = Map.new()
+    let (root, dead) = sample(mut objects)
+    let total = objects.len()
+    provide { ObjectStore.Shelf(objects) } {
+        let got = root.reach("ns")?
+        let ids: Set<ObjectId> = Set.new()
+        for r in got { assert ids.insert(r.object.id) }
+        assert got.len() == total - 1
+        assert !ids.contains(dead.id)
+    }
+}
+
+test "a missing or damaged object stops the walk" {
+    let missing: Map<str, Vec<u8>> = Map.new()
+    let (root, _) = sample(mut missing)
+    let .Some(m) = (if root.branches is .Here(rows) { rows[0].manifest } else { Option<ObjectRef>.None }) else { fail Damaged { what: "no manifest" } }
+    let damaged = missing.clone()
+    let _ = missing.remove(m.id.key("ns"))
+    provide { ObjectStore.Shelf(missing) } {
+        let got: Option<Vec<Reached>> = try root.reach("ns")
+        assert got is .None
+    }
+    let bytes = damaged.get(m.id.key("ns"))?
+    bytes[40] = bytes[40] ^ 1
+    damaged.insert(m.id.key("ns"), bytes)
+    provide { ObjectStore.Shelf(damaged) } {
+        let got: Option<Vec<Reached>> = try root.reach("ns")
+        assert got is .None
+    }
+}

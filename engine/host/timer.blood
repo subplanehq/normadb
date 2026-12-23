@@ -1,0 +1,15 @@
+namespace norma.host
+
+/// The machine's clock and random numbers.
+pub layer norma.core.Timer.Live: norma.core.Timer needs { std.sys.Clock, std.sys.Random } {
+    fn now_ns() -> i64 { std.sys.Clock.now().to_i64() }
+    fn wall_ns() -> i64 { std.sys.Clock.wall().ns }
+    fn sleep_ns(ns: i64) { std.sys.Clock.sleep(std.time.Duration { ns }) }
+    /// Traps if the system has no random bytes, because a repeated ID could overwrite data.
+    fn random() -> norma.core.Id128 {
+        let b = std.sys.Random.bytes(16) ?? []
+        assert b.len() == 16
+        let r = std.bytes.Reader.new(b)
+        norma.core.Id128 { hi: r.u64_le() ?? 0, lo: r.u64_le() ?? 0 }
+    }
+}

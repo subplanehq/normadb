@@ -1,0 +1,8 @@
+/// Types, contracts and effects shared by every area of the engine. It has no capabilities: it can't
+/// touch files, the network, the clock or randomness.
+Package {
+    name: "norma.core"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

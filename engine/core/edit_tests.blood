@@ -1,0 +1,97 @@
+namespace norma.core
+
+priv fn start_root() -> Root { Root.empty(Settings.new(false), Id128 { hi: 1, lo: 1 }, 0) }
+
+priv fn some_object(n: u64) -> ObjectRef {
+    ObjectRef { id: ObjectId { epoch: Epoch { n: 1 }, nonce: Id128 { hi: 0, lo: 1 }, n }, len: 40, digest: Digest { hi: n, lo: 0 } }
+}
+
+priv fn child(r: Root, name: str) -> Branch {
+    Branch {
+        no: BranchNo { n: r.counters.next_branch }, name: name.clone(), parent: .Some(MAIN), created: 0,
+        manifest: .None, head: Seq { n: 0 }, content: ContentVersion { n: 0 }, merge_base: .None,
+        merged_up: Seq { n: 0 }, merged_down: Seq { n: 0 },
+    }
+}
+
+priv fn batch(recs: Vec<u64>, n: u64) -> Batch {
+    Batch {
+        requests: [SeenRequest { request: RequestId { text: "request-number-$n" }, digest: Digest { hi: n, lo: 0 }, seq: Seq { n } }],
+        rows: [Row { rec: RecNo.of(x), id: PublicId.of("T", "k$x"), type_no: .Entity(TypeNo { n: 1 }), acl: AclNo { n: 0 }, record: .None } for x in recs],
+        replaces: [],
+    }
+}
+
+priv fn purge(n: u64) -> Purge {
+    Purge {
+        no: Id128 { hi: 0, lo: n }, seq: Seq { n: 0 }, stage: .Started, count: 1, records: .Here([]), ids: .Here([]),
+        key: Id128 { hi: 0, lo: 0 }, created: 0, reason: "", hidden: .None, completed: .None, left_without_link: 0, declared: [],
+    }
+}
+
+/// One of every kind of edit, right or wrong for `r`.
+priv fn draw_edit(mut t: std.Tape, r: Root, n: u64) -> Edit {
+    let branches = r.branches.here()
+    let some = branches[t.pick(branches.len())].clone()
+    let kept = r.retained.here()
+    match t.pick(12) {
+        0 | 1 => .AddBranch(child(r, "b${t.pick(6)}")),
+        2 => .DropBranch(some.no),
+        3 => .MarkMerge { branch: some.no, base: some.manifest, up: Seq { n: t.pick(n + 1) }, down: Seq { n: t.pick(n + 1) } },
+        4 => .SetManifest { branch: some.no, was: if t.pick(4) == 0 { .None } else { some.manifest }, now: some_object(n), new_content: t.pick(2) == 0 },
+        5 | 6 => .AddRows { branch: some.no, was: if t.pick(4) == 0 { ContentVersion { n: 0 } } else { some.content }, rows: 1, data: .Inline(batch([t.pick(9)], n)) },
+        7 => .AddRetained(Retained {
+            name: "s${t.pick(4)}", branch: some.no, seq: some.head, manifest: some.manifest ?? some_object(0), created: 0, expires: .None,
+        }),
+        8 => if kept.is_empty() { .DropRetained { name: "s0", seq: Seq { n: 0 } } } else { .DropRetained { name: kept[0].name.clone(), seq: kept[0].seq } },
+        9 => .StartPurge { purge: purge(n), rows: [RecNo.of(t.pick(9))] },
+        10 => if r.purges.is_empty() { .DropPurge(Id128 { hi: 0, lo: 0 }) } else { .DropPurge(r.purges[0].no) },
+        _ => .Condemn(.Here([some_object(n).id])),
+    }
+}
+
+test "after any run of edits the root obeys its rules and may follow the last one" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let r = start_root()
+        r.counters.next_record = 9
+        let ok = true
+        for _ in 0..t.pick(24) + 1 {
+            let i = r.seq.n + 1
+            let next = r.clone()
+            next.seq = Seq { n: i }
+            next.commit = Id128 { hi: 1, lo: i + 1 }
+            let e = draw_edit(mut t, r, i)
+            match (try next.edit(e, next.seq)) {
+                .Ok(_) => {
+                    ok = ok && next.may_follow(r) && (try next.check()).is_ok()
+                    // Every branch in the tail exists, and no two branches share a name or number.
+                    for x in next.tail { ok = ok && next.branch(x.branch) is .Some(_) }
+                    let rows = next.branches.here()
+                    for a in 0..rows.len() { for b in 0..a { ok = ok && rows[a].no != rows[b].no && rows[a].name != rows[b].name } }
+                    r = next
+                },
+                .Err(_) => (),
+            }
+        }
+        ok
+    }
+}
+
+test "a purge strips its rows from every branch and keeps the request IDs" {
+    let r = start_root()
+    r.counters.next_record = 9
+    r.edit(.AddRows { branch: MAIN, was: ContentVersion { n: 0 }, rows: 2, data: .Inline(batch([3, 4], 1)) }, Seq { n: 1 })?
+    r.edit(.AddBranch(child(r, "b")), Seq { n: 2 })?
+    r.edit(.AddRows { branch: BranchNo { n: 2 }, was: ContentVersion { n: 2 }, rows: 1, data: .Inline(batch([3], 3)) }, Seq { n: 3 })?
+    r.edit(.StartPurge { purge: purge(1), rows: [RecNo.of(3)] }, Seq { n: 4 })?
+    assert [t.rows for t in r.tail] == [1, 0]
+    for t in r.tail { if t.data is .Inline(b) { assert b.requests.len() == 1 && !b.rows.any { x => x.rec == RecNo.of(3) } } }
+    assert r.purges[0].seq == Seq { n: 4 }
+}
+
+test "a merge computed from older content is refused" {
+    let r = start_root()
+    let edit: Edit = .AddRows { branch: MAIN, was: ContentVersion { n: 0 }, rows: 1, data: .Inline(batch([1], 1)) }
+    r.edit(edit, Seq { n: 1 })?
+    assert (try r.edit(edit, Seq { n: 2 })) is .Err(Stale { .. })
+}
