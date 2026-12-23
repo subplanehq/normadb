@@ -1,0 +1,128 @@
+/// A random workload. Every choice comes from one tape, so a run repeats from its seed.
+namespace norma.verify
+
+/// What a run must have met, or it says little. [[drive]] ticks these off.
+pub fn goals() -> Vec<str> {
+    [
+        "a write landed", "a fork landed", "a drop landed", "a merge landed", "a retained snapshot landed", "a purge landed", "a retry was recognised",
+        "an open request had been applied", "an open request had not been applied", "refused AlreadyExists", "refused NotFound", "refused RuleViolation",
+        "refused MergeConflict", "refused BranchHasChildren", "refused Purged",
+    ]
+}
+
+priv fn some_entity(mut t: std.Tape) -> str { "Person/${t.pick(5)}" }
+
+priv fn some_edit(mut t: std.Tape) -> Edit {
+    match t.pick(10) {
+        0 | 1 | 2 | 3 => .Put(Row { id: some_entity(mut t), n: t.pick(4), tag: "t${t.pick(3)}" }),
+        4 => .Create(Row { id: some_entity(mut t), n: t.pick(4) }),
+        5 => .Patch { id: some_entity(mut t), n: t.pick(9) },
+        6 | 7 => {
+            let from: str = some_entity(mut t)
+            let to: str = some_entity(mut t)
+            .Put(Row { id: "~knows/$from/$to", from, to, n: t.pick(4) })
+        },
+        _ => .Delete { id: some_entity(mut t) },
+    }
+}
+
+priv fn some_branch(mut t: std.Tape) -> str { if t.pick(3) == 0 { "main" } else { "b${t.pick(3)}" } }
+
+/// A write that fits often enough. Every kind of refusal still happens.
+priv fn some_act(mut t: std.Tape) -> Act {
+    match t.pick(20) {
+        0 | 1 => {
+            let name: str = "b${t.pick(3)}"
+            .Fork { name, from: if t.pick(3) == 0 { .Snapshot("s${t.pick(2)}") } else { .Branch(some_branch(mut t)) } }
+        },
+        2 => .Drop { name: "b${t.pick(3)}" },
+        3 | 4 | 5 => .Merge { name: "b${t.pick(3)}", down: t.pick(2) == 0 },
+        6 => .Retain { name: "s${t.pick(2)}", branch: some_branch(mut t) },
+        7 => .Release { name: "s${t.pick(2)}" },
+        8 => .Purge { ids: [some_entity(mut t)] },
+        _ => {
+            let edits: Vec<Edit> = []
+            for _ in 0..1 + t.pick(3) { edits.push(some_edit(mut t)) }
+            .Write { branch: some_branch(mut t), edits }
+        },
+    }
+}
+
+priv fn some_place(mut t: std.Tape) -> Place { if t.pick(4) == 0 { .Snapshot("s${t.pick(2)}") } else { .Branch(some_branch(mut t)) } }
+
+priv fn landed(a: Act) -> str {
+    match a {
+        .Write { .. } => "a write landed", .Fork { .. } => "a fork landed", .Drop { .. } => "a drop landed", .Merge { .. } => "a merge landed",
+        .Retain { .. } => "a retained snapshot landed", .Release { .. } => "a release landed", .Purge { .. } => "a purge landed",
+    }
+}
+
+priv fn ask(mut w: Worlds, mut met: Set<str>, r: Request) needs { Db } {
+    let was_open: bool = w.open.contains(r)
+    let a: Answer = Db.send(r)
+    match a {
+        .Done { replayed, .. } => {
+            met.insert(landed(r.act))
+            if replayed { met.insert("a retry was recognised") }
+            if was_open { met.insert(if replayed { "an open request had been applied" } else { "an open request had not been applied" }) }
+        },
+        .Refused(why) => { met.insert("refused $why") },
+        .Unknown => (),
+    }
+    w.answered(r, a)
+}
+
+/// Runs `steps` random steps, then stops the trouble, settles every open request and reads
+/// everything. Adds what it met to `met`.
+pub fn drive(seed: u64, steps: u64, mut met: Set<str>) -> Worlds needs { Db } {
+    let t: std.Tape = std.tape.fresh(seed)
+    let w: Worlds = Worlds.new()
+    let old: Vec<Request> = []
+    for i in 0..steps {
+        if w.broken is .Some(_) { return w }
+        match t.pick(12) {
+            0 | 1 | 2 | 3 => {
+                let place: Place = some_place(mut t)
+                let got: Seen = Db.read(place)
+                w.saw(place, got)
+            },
+            4 => Db.disturb(t.draw<u64>()),
+            5 if !old.is_empty() => {
+                // A client repeats a request long after it was answered.
+                let r: Request = old[t.pick(old.len())].clone()
+                ask(mut w, mut met, r)
+            },
+            6 | 7 if !w.open.is_empty() => {
+                let r: Request = w.open[t.pick(w.open.len())].clone()
+                ask(mut w, mut met, r)
+            },
+            _ => {
+                if w.open.len() >= MAX_OPEN {
+                    let r: Request = w.open[0].clone()
+                    ask(mut w, mut met, r)
+                    continue
+                }
+                let base: u64 = if t.pick(6) == 0 { w.newest.saturating_sub(t.pick(6)) } else { w.newest }
+                let r: Request = Request { id: "request-$seed-$i-0000", base, act: some_act(mut t) }
+                ask(mut w, mut met, r)
+                if w.confirmed.contains(r.id) { old.push(r) }
+            },
+        }
+    }
+    settle(mut w, mut met)
+    w
+}
+
+/// Repeats every open request until it has an answer, and reads every place.
+priv fn settle(mut w: Worlds, mut met: Set<str>) needs { Db } {
+    for _ in 0..500 {
+        if w.open.is_empty() || w.broken is .Some(_) { break }
+        let r: Request = w.open[0].clone()
+        Db.disturb(0)
+        ask(mut w, mut met, r)
+    }
+    if !w.open.is_empty() { w.fault("an open request never got an answer: ${w.open[0]}"); return }
+    for name in ["main", "b0", "b1", "b2"] { let got: Seen = Db.read(.Branch(name.clone())); w.saw(.Branch(name.clone()), got) }
+    for name in ["s0", "s1"] { let got: Seen = Db.read(.Snapshot(name.clone())); w.saw(.Snapshot(name.clone()), got) }
+    if w.broken is .None && w.states.len() != 1 { w.fault("${w.states.len()} states are still possible after reading everything") }
+}

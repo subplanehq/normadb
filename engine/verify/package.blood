@@ -1,0 +1,9 @@
+/// Checks the whole of NormaDB from outside: a reference model of what the API promises, workloads
+/// with faults, and planted bugs that show the checks can fail.
+Package {
+    name: "norma.verify"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,4 @@
+numpy
+scipy
+onnxruntime
+tokenizers<1
