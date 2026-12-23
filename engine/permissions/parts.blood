@@ -1,0 +1,264 @@
+/// `AclColumn` parts: the access list of each record, in pages of one block. The reverse, from list to records, is
+/// derived when parts are loaded, so the two can't disagree.
+namespace norma.permissions
+
+priv const PAGE: u64 = norma.core.BLOCK_LEN
+
+/// A part's directory is a packed list of these, in order of block.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct PageAt { pub block: u32, pub at: norma.core.Section }
+
+/// One page of a new part: the records of a block that the part has, in order of slot.
+priv struct Slots { at: Vec<u32>, acl: Vec<norma.core.AclNo> }
+
+/// Records with one list often come in runs, so the shorter of two forms is stored: runs of (count, list), with their
+/// number first, or 0 and then all 65,536 lists. `ABSENT` marks a record that the part doesn't have.
+priv fn encode_page(s: Slots) -> Vec<u8> {
+    let runs: Vec<(u32, u32)> = []
+    let next: u32 = 0
+    for i in 0..s.at.len() {
+        if s.at[i] > next { runs.push((s.at[i] - next, norma.core.ABSENT.n)) }
+        let n = runs.len()
+        if n > 0 && runs[n - 1].1 == s.acl[i].n { runs[n - 1].0 += 1 } else { runs.push((1, s.acl[i].n)) }
+        next = s.at[i] + 1
+    }
+    if next.to_u64() < PAGE { runs.push((PAGE.to_u32() - next, norma.core.ABSENT.n)) }
+    let w = std.bytes.Writer.new()
+    if runs.len() * 2 < PAGE {
+        w.push_u32_le(runs.len().to_u32())
+        for r in runs { w.push_u32_le(r.0); w.push_u32_le(r.1) }
+    } else {
+        w.push_u32_le(0)
+        for r in runs { for _ in 0..r.0 { w.push_u32_le(r.1) } }
+    }
+    w.into_vec()
+}
+
+priv fn bad_page() -> norma.core.Damaged { norma.core.Damaged { what: "an access list page is damaged" } }
+
+@inline
+priv fn u32_at(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24) }
+
+priv fn check_acl(a: u32) fails { norma.core.Damaged } { if a.to_u64() >= ACLS_MAX && a != norma.core.ABSENT.n { fail bad_page() } }
+
+/// Calls `f(slot, list)` for each record that the page has.
+priv fn read_page(b: [u8], f: (u32, norma.core.AclNo) -> ()) fails { norma.core.Damaged } {
+    if b.len() < 4 { fail bad_page() }
+    let runs = u32_at(b, 0).to_u64()
+    if runs == 0 {
+        if b.len() != 4 + PAGE * 4 { fail bad_page() }
+        for i in 0..PAGE {
+            let a = u32_at(b, 4 + i * 4)
+            check_acl(a)?
+            if a != norma.core.ABSENT.n { f(i.to_u32(), norma.core.AclNo { n: a }) }
+        }
+        return
+    }
+    if b.len() != 4 + runs * 8 { fail bad_page() }
+    let at: u64 = 0
+    for i in 0..runs {
+        let n = u32_at(b, 4 + i * 8).to_u64()
+        let a = u32_at(b, 8 + i * 8)
+        check_acl(a)?
+        if n == 0 || at + n > PAGE { fail bad_page() }
+        if a != norma.core.ABSENT.n { for s in at..at + n { f(s.to_u32(), norma.core.AclNo { n: a }) } }
+        at += n
+    }
+    if at != PAGE { fail bad_page() }
+}
+
+/// Collects pages, block after block.
+priv struct NewPart { bytes: std.bytes.Writer, pages: Vec<PageAt>, rows: u64, first: Option<norma.core.RecNo>, last: norma.core.RecNo }
+
+priv fn NewPart.new() -> NewPart { NewPart { bytes: std.bytes.Writer.new(), pages: [], rows: 0, first: .None, last: norma.core.RecNo.of(0) } }
+
+priv fn NewPart.add(mut p: NewPart, block: u32, s: Slots) {
+    let n = s.at.len()
+    if n == 0 { return }
+    let page = encode_page(s)
+    p.pages.push(PageAt { block, at: norma.core.Section { at: p.bytes.len(), len: page.len(), crc: std.hash.crc32(page) } })
+    p.bytes.push_bytes(page)
+    if p.first is .None { p.first = .Some(norma.core.RecNo.at(block, s.at[0])) }
+    p.last = norma.core.RecNo.at(block, s.at[n - 1])
+    p.rows += n
+}
+
+priv fn NewPart.finish(move p: NewPart, shard: norma.core.ShardNo) -> Vec<norma.core.BuiltPart> {
+    let .Some(first) = p.first else { return [] }
+    let b: buf<u8> = std.buf.new()
+    // Sections count from the start of the object, and the worker puts the envelope in front.
+    for x in mut p.pages { x.at.at += norma.core.ENVELOPE_LEN }
+    bind.Pack.pack(p.pages, mut b)
+    let directory = norma.core.Section { at: p.bytes.len(), len: b.view_of().len(), crc: std.hash.crc32(b.view_of()) }
+    p.bytes.push_bytes(b.view_of())
+    [norma.core.BuiltPart { kind: .AclColumn, shard, bytes: p.bytes.into_vec(), directory, rows: p.rows, first, last: p.last, cluster: .None, space: "" }]
+}
+
+/// The `AclColumn` part of a shard. `rows` are the live rows of its own blocks, and every relation with an entry on
+/// this shard, at either end. In order of record number, each once.
+pub fn build(shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
+    let p = NewPart.new()
+    let page = Slots { at: [], acl: [] }
+    for i in 0..rows.len() {
+        let r = rows[i].rec
+        if i > 0 && r.block() != rows[i - 1].rec.block() {
+            p.add(rows[i - 1].rec.block(), page)
+            page = Slots { at: [], acl: [] }
+        }
+        page.at.push(r.slot())
+        page.acl.push(rows[i].acl)
+    }
+    if rows.len() > 0 { p.add(rows[rows.len() - 1].rec.block(), page) }
+    p.finish(shard)
+}
+
+priv fn slice_of(bytes: [u8], s: norma.core.Section) -> [u8] from { bytes } fails { norma.core.Damaged } {
+    if s.at > bytes.len() || s.len > bytes.len() - s.at { fail bad_page() }
+    let b = bytes[s.at..s.at + s.len]
+    if !s.matches(b) { fail bad_page() }
+    b
+}
+
+/// The pages of a part, checked: in rising order of block, and no block past what a column can hold.
+priv fn read_directory(bytes: [u8]) -> Vec<PageAt> fails { norma.core.Damaged } {
+    let pages: Vec<PageAt> = norma.core.unpack(bytes)?
+    for i in 0..pages.len() {
+        if pages[i].block.to_u64() >= norma.core.SET_RECORDS_MAX / PAGE || (i > 0 && pages[i].block <= pages[i - 1].block) { fail bad_page() }
+    }
+    pages
+}
+
+/// Merges the `AclColumn` parts of one shard and drops their dead rows.
+pub fn merge(shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+    try {
+        let dirs: Vec<Vec<PageAt>> = []
+        for x in inputs { dirs.push(read_directory(slice_of(x.bytes, x.part.directory)?)?) }
+        let next: Vec<u64> = Vec.filled(inputs.len(), 0)
+        let p = NewPart.new()
+        while true {
+            let block: Option<u32> = .None
+            for i in 0..inputs.len() {
+                if next[i] < dirs[i].len() {
+                    let b = dirs[i][next[i]].block
+                    if block is .Some(least) { if b < least { block = .Some(b) } } else { block = .Some(b) }
+                }
+            }
+            let .Some(b) = block else { break }
+            let cells: Vec<norma.core.AclNo> = Vec.filled(PAGE, norma.core.ABSENT)
+            for i in 0..inputs.len() {
+                if next[i] >= dirs[i].len() || dirs[i][next[i]].block != b { continue }
+                let page = slice_of(inputs[i].bytes, dirs[i][next[i]].at)?
+                read_page(page) { s, a => if !inputs[i].dead.contains(norma.core.RecNo.at(b, s)) { cells[s.to_u64()] = a } }?
+                next[i] += 1
+            }
+            let page = Slots { at: [], acl: [] }
+            for s in 0..PAGE { if cells[s] != norma.core.ABSENT { page.at.push(s.to_u32()); page.acl.push(cells[s]) } }
+            p.add(b, page)
+        }
+        p.finish(shard)
+    } catch { norma.core.Damaged { what } => fail norma.core.BuildError.Damaged(norma.core.Damaged { what: what.clone() }) }
+}
+
+/// Adds the live rows of `AclColumn` parts to a column. A record is live in at most one of them. `home` says whether
+/// a block lives on this shard, and `wanted` which blocks to read at all.
+pub fn load(mut c: norma.core.AclColumn, ns: str, parts: [norma.core.Part], home: u32 -> bool, wanted: u32 -> bool) needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    for p in parts {
+        if p.kind != .AclColumn { continue }
+        let dead = norma.core.RecordSet.new()
+        if p.mask is .Some(m) {
+            let recs = or_damaged(used(norma.core.Blocks.whole(ns, m)?) { b => try norma.core.decode_object<Vec<norma.core.RecNo>>(.Page, b) })?
+            for r in recs { if r.n >= norma.core.SET_RECORDS_MAX { fail .Damaged(bad_page()) }; let _ = dead.insert(r) }
+        }
+        let pages = or_damaged(used(norma.core.Blocks.section(ns, p.object, p.directory)?) { b => try read_directory(b) })?
+        for x in pages {
+            if wanted(x.block) { load_page(mut c, ns, p.object, x, dead, home(x.block))? }
+        }
+    }
+}
+
+priv fn load_page(mut c: norma.core.AclColumn, ns: str, part: norma.core.ObjectRef, x: PageAt, dead: norma.core.RecordSet, home: bool) needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    or_damaged(used(norma.core.Blocks.section(ns, part, x.at)?) { b =>
+        try read_page(b) { s, a =>
+            let r = norma.core.RecNo.at(x.block, s)
+            if !dead.contains(r) { if home { c.set(r, a) } else { c.set_foreign(r, a) } }
+        }
+    })?
+}
+
+/// Reads a cached value and lets go of it.
+priv fn used<R: ?Discard>(move s: Shared<Vec<u8>>, f: |[u8]| -> R from { f }) -> R {
+    let r = Shared.with(s) { b => f(b) }
+    Shared.release(move s)
+    move r
+}
+
+priv fn or_damaged<T>(move r: Result<T, norma.core.Damaged>) -> T fails { norma.core.IndexError } {
+    match r { .Ok(x) => x, .Err(e) => fail .Damaged(e) }
+}
+
+/// The reverse of a column, for the records of its own shard.
+pub fn members(c: norma.core.AclColumn) -> norma.core.AclMembers requires c.blocks().len() <= 65535 {
+    let cells = c.cells()
+    let blocks = c.blocks()
+    let top: u64 = 0
+    for p in 0..blocks.len() {
+        if !c.is_home(blocks[p]) { continue }
+        for i in p * PAGE..(p + 1) * PAGE { if cells[i] != norma.core.ABSENT && cells[i].n.to_u64() >= top { top = cells[i].n.to_u64() + 1 } }
+    }
+    let at: Vec<u32> = Vec.filled(top + 2, 0)
+    for p in 0..blocks.len() {
+        if !c.is_home(blocks[p]) { continue }
+        for i in p * PAGE..(p + 1) * PAGE { if cells[i] != norma.core.ABSENT { at[cells[i].n.to_u64() + 2] += 1 } }
+    }
+    for i in 1..at.len() { at[i] += at[i - 1] }
+    let records: Vec<u32> = Vec.filled(at[top + 1].to_u64(), 0)
+    for p in 0..blocks.len() {
+        if !c.is_home(blocks[p]) { continue }
+        for i in p * PAGE..(p + 1) * PAGE {
+            if cells[i] == norma.core.ABSENT { continue }
+            let a = cells[i].n.to_u64() + 1
+            records[at[a].to_u64()] = i.to_u32()
+            at[a] += 1
+        }
+    }
+    at.truncate(top + 1)
+    norma.core.AclMembers { at, records }
+}
+
+priv struct Listing { scope: norma.core.Scope, max: u64, out: Vec<norma.core.Seen> }
+
+/// False once there are too many.
+priv fn Listing.add(mut l: Listing, r: norma.core.RecNo) -> bool {
+    if l.scope.fresh(r) is .Some(x) {
+        if l.out.len() == l.max { return false }
+        l.out.push(x)
+    }
+    true
+}
+
+/// Every result that the scope allows, if there are at most `max`. Exact, also for an old snapshot, so that a plan
+/// can't depend on hidden records. `f` is of the scope's own snapshot. In no particular order.
+pub fn list(f: norma.core.FoldedAcls, scope: norma.core.Scope, max: u32) -> Option<Vec<norma.core.Seen>> {
+    let l = Listing { scope, max: max.to_u64(), out: [] }
+    if scope.only() is .Some(only) {
+        // The filter names the candidates already.
+        if only.len() <= f.members.records.len() {
+            for r in only.to_vec() { if !l.add(r) { return .None } }
+            return .Some(l.out)
+        }
+    }
+    let tail = scope.acls().tail()
+    let blocks = f.column.blocks()
+    let top = f.members.at.len() - 1
+    for a in 0..top {
+        if scope.permitted() is .Some(p) { if !p.contains(norma.core.AclNo { n: a.to_u32() }) { continue } }
+        for i in f.members.at[a].to_u64()..f.members.at[a + 1].to_u64() {
+            let x = f.members.records[i]
+            let r = norma.core.RecNo.at(blocks[(x >> 16).to_u64()], x & 65535)
+            // The tail's records come from the tail below.
+            if !tail.contains(r) { if !l.add(r) { return .None } }
+        }
+    }
+    for r in tail.records() { if !l.add(r) { return .None } }
+    .Some(l.out)
+}
