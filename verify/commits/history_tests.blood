@@ -1,0 +1,36 @@
+namespace norma.verify.commits
+
+priv fn sight(from_ns: i64, to_ns: i64, commits: [u64]) -> Sight { Sight { from_ns, to_ns, len: commits.len(), hash: hash_all(commits) } }
+
+priv fn log(confirmed: [u64], sights: [Sight]) -> Log {
+    let l: Log = Log.new()
+    l.confirmed = confirmed.to_vec()
+    l.sights = sights.to_vec()
+    l
+}
+
+test "a history survives encoding, whatever its padding" {
+    for n in [0u64, 1, 5, 100] {
+        let h: Vec<u64> = std.Vec.from_fn(n) { i => commit_no(i % 3, i) }
+        for size in [0u64, 64, 4096] {
+            assert decode(encode(h, size)) == .Some(h.clone())
+            assert encode(h, size).len() >= size
+        }
+    }
+    assert decode([1, 2]) is .None
+    assert decode([9, 0, 0, 0, 0, 0, 0, 0]) is .None
+}
+
+test "a sound run passes, and every kind of loss is noticed" {
+    let end: Vec<u64> = [1, 2, 3, 4]
+    assert judge(end, [log([1, 3], [sight(0, 1, [1]), sight(2, 3, [1, 2, 3])]), log([2, 4], [sight(4, 5, end)])]).len() == 0
+    // Two reads that overlap may see either state.
+    assert judge(end, [log([], [sight(0, 9, [1]), sight(1, 2, [1, 2])])]).len() == 0
+    assert judge(end, [log([5], [])]) == ["confirmed commit 5 is gone"]
+    assert judge([1, 2, 1], [log([1], [])]) == ["commit 1 landed twice", "commit 1 landed twice"]
+    assert judge(end, [log([], [sight(0, 1, [1, 3])])]).len() == 1
+    assert judge(end, [log([], [sight(0, 1, [1, 2, 3]), sight(2, 3, [1, 2])])]) == ["a read returned 2 commits after 3 had been seen"]
+    let replaced: Log = Log.new()
+    replaced.lost = [2]
+    assert judge(end, [replaced]) == ["commit 2 landed after its writer was replaced"]
+}

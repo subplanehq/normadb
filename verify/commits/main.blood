@@ -1,0 +1,246 @@
+/// Commits against a real S3-compatible server, for gate C.
+///
+///     commits race ENDPOINT BUCKET WRITERS SECONDS SIZE
+///     commits speed ENDPOINT BUCKET NAMESPACES SECONDS SIZE BATCH
+///
+/// `race` lets several writers fight over one root of SIZE bytes, by the rules in section 5 of the
+/// architecture, while `run.sh` loses replies and kills the server. It then checks the whole history.
+/// `speed` commits every 100 ms, uploads BATCH bytes first if that isn't 0, and reports how long a
+/// write waits for its confirmation.
+///
+/// Credentials come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. This isn't the engine's own
+/// writer. It tests what the storage does with the protocol.
+namespace norma.verify.commits
+
+priv const MS: i64 = 1_000_000
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// One root, and the history in it.
+priv struct Seen {
+    priv etag: str,
+    priv commits: Vec<u64>,
+}
+
+/// Reads the root until it answers or `until` passes.
+priv fn look(key: str, until: i64, mut log: Log) -> Option<Seen> needs { norma.core.ObjectStore, norma.core.Timer } {
+    while norma.core.Timer.now_ns() < until {
+        let from: i64 = norma.core.Timer.now_ns()
+        if (try norma.core.ObjectStore.get(key, .All)).ok() is .Some(o) && decode(o.body) is .Some(commits) {
+            log.sights.push(Sight { from_ns: from, to_ns: norma.core.Timer.now_ns(), len: commits.len(), hash: hash_all(commits) })
+            return .Some(Seen { etag: o.etag.clone(), commits })
+        }
+        norma.core.Timer.sleep_ns(20 * MS)
+    }
+    .None
+}
+
+/// Adds `commit` to the root in `s` and settles the outcome. `None` means that the writer has been
+/// replaced, or that time ran out.
+priv fn commit(key: str, s: Seen, no: u64, size: u64, until: i64, mut log: Log) -> Option<Seen> needs { norma.core.ObjectStore, norma.core.Timer } {
+    let next: Vec<u64> = s.commits.clone()
+    next.push(no)
+    let body: Vec<u8> = encode(next, size)
+    let from: i64 = norma.core.Timer.now_ns()
+    loop {
+        if (try norma.core.ObjectStore.put(key, body, .Match { etag: s.etag.clone() })).ok() is .Some(etag) {
+            let now: i64 = norma.core.Timer.now_ns()
+            log.sights.push(Sight { from_ns: from, to_ns: now, len: next.len(), hash: hash_all(next) })
+            log.took_ns.push(now - from)
+            log.confirmed.push(no)
+            return .Some(Seen { etag: etag.clone(), commits: next })
+        }
+        // Any other reply says nothing. Only the root knows.
+        log.in_doubt += 1
+        let .Some(now) = look(key, until, mut log) else {
+            log.open.push(no)
+            return .None
+        }
+        if now.commits.contains(no) {
+            log.landed_unseen += 1
+            log.took_ns.push(norma.core.Timer.now_ns() - from)
+            log.confirmed.push(no)
+            // Somebody else may already have built on it.
+            return if now.commits.len() == next.len() { .Some(move now) } else { .None }
+        }
+        if now.etag != s.etag {
+            log.lost.push(no)
+            return .None
+        }
+    }
+}
+
+/// Claims the root, commits for a while, and claims it again when it has been replaced.
+priv fn writer(key: str, id: u64, size: u64, stop: i64, until: i64) -> Log needs { norma.core.ObjectStore, norma.core.Timer } {
+    let log: Log = Log.new()
+    let n: u64 = 0
+    while norma.core.Timer.now_ns() < stop {
+        let .Some(s) = look(key, until, mut log) else { break }
+        let turn: u64 = 1 + norma.core.Timer.random().lo % 60
+        for _ in 0..turn {
+            if norma.core.Timer.now_ns() >= stop { break }
+            n += 1
+            let .Some(next) = commit(key, s, commit_no(id, n), size, until, mut log) else { break }
+            s = move next
+        }
+        norma.core.Timer.sleep_ns((norma.core.Timer.random().lo % 200).to_i64() * MS)
+    }
+    log
+}
+
+priv fn race(writers: u64, seconds: u64, size: u64) -> u8 needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Stdio } {
+    let key: str = "ns/${norma.core.Timer.random().to_hex()}/root"
+    loop {
+        // The first root may land without a reply.
+        let _ = try norma.core.ObjectStore.put(key, encode([], size), .Absent)
+        if (try norma.core.ObjectStore.head(key)).is_ok() { break }
+        norma.core.Timer.sleep_ns(50 * MS)
+    }
+    let stop: i64 = norma.core.Timer.now_ns() + seconds.to_i64() * 1000 * MS
+    let until: i64 = stop + 60_000 * MS
+    let ids: Vec<u64> = std.Vec.from_fn(writers) { i => i + 1 }
+    let logs: Vec<Log> = std.tasks.par_map(ids) { i => writer(key, i, size, stop, until) }
+    // Requests that are still on their way must land before the last look.
+    norma.core.Timer.sleep_ns(5_000 * MS)
+    let last: Log = Log.new()
+    let .Some(end) = look(key, norma.core.Timer.now_ns() + 60_000 * MS, mut last) else {
+        say("BROKEN: the root can't be read at the end")
+        return 1
+    }
+    logs.push(move last)
+    let bad: Vec<str> = judge(end.commits, logs)
+    let took: Vec<i64> = []
+    let (confirmed, open, lost, in_doubt, unseen): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for l in logs {
+        confirmed += l.confirmed.len()
+        open += l.open.len()
+        lost += l.lost.len()
+        in_doubt += l.in_doubt
+        unseen += l.landed_unseen
+        for t in l.took_ns { took.push(t) }
+    }
+    say("$confirmed commits confirmed ($unseen of them only by reading the root), $lost replaced, $open never settled, $in_doubt attempts without a clear reply, ${bad.len()} violations")
+    say("root write ${spread(took)}")
+    for i in 0..std.num.min(bad.len(), 10) { say("BROKEN: ${bad[i]}") }
+    if bad.len() > 0 || confirmed == 0 { 1 } else { 0 }
+}
+
+/// Milliseconds with one digit after the point.
+priv fn in_ms(ns: i64) -> str { "${ns / MS}.${ns % MS / 100_000}" }
+
+priv fn rank(sorted: [i64], per_mille: u64) -> i64 { sorted[(sorted.len() - 1) * per_mille / 1000] }
+
+priv fn spread(took: [i64]) -> str {
+    if took.len() == 0 { return "never" }
+    let t: Vec<i64> = took.to_vec()
+    t.sort()
+    "p50 ${in_ms(rank(t, 500))} ms, p90 ${in_ms(rank(t, 900))} ms, p99 ${in_ms(rank(t, 990))} ms, max ${in_ms(rank(t, 1000))} ms (${t.len()})"
+}
+
+/// How long writes wait that arrive evenly over time, 1 ms apart: for the next commit to start, and
+/// for that commit to finish.
+priv fn waits(starts: [i64], ends: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 1..starts.len() {
+        let at: i64 = starts[i - 1]
+        while at < starts[i] {
+            out.push(ends[i] - at)
+            at += MS
+        }
+    }
+    out
+}
+
+/// Bytes that no storage can shrink.
+@overflow(wrap)
+priv fn noise(n: u64) -> Vec<u8> needs { norma.core.Timer } {
+    let x: u64 = norma.core.Timer.random().lo
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        if i % 8 == 0 { x = x * 0x5851_f42d_4c95_7f2d + 0x1405_7b7e_f767_814f }
+        v.push(((x >> (8 * (i % 8))) & 255).to_u8())
+    }
+    v
+}
+
+priv struct Pace {
+    priv root: Vec<i64>,
+    priv upload: Vec<i64>,
+    priv wait: Vec<i64>,
+    priv errors: u64,
+    /// The last error seen, also one that a retry got past.
+    priv last: str,
+}
+
+/// One namespace whose writer commits every 100 ms, or at once if the last commit took longer.
+priv fn pace(seconds: u64, size: u64, batch: u64) -> Pace needs { norma.core.ObjectStore, norma.core.Timer } {
+    let at: str = "ns/${norma.core.Timer.random().to_hex()}"
+    let p: Pace = Pace { root: [], upload: [], wait: [], errors: 0, last: "" }
+    // A server that has just started may refuse the first writes.
+    let (root, tag): (str, str) = ("", "")
+    for n in 0..30u64 {
+        match (try norma.core.ObjectStore.put("$at/root-$n", noise(size), .Absent)) {
+            .Ok(etag) => { root = "$at/root-$n"; tag = etag.clone(); break },
+            .Err(e) => { p.last = "$e"; norma.core.Timer.sleep_ns(500 * MS) },
+        }
+    }
+    if tag.is_empty() { p.errors += 1; return p }
+    let (starts, ends): (Vec<i64>, Vec<i64>) = ([], [])
+    let stop: i64 = norma.core.Timer.now_ns() + seconds.to_i64() * 1000 * MS
+    while norma.core.Timer.now_ns() < stop {
+        let start: i64 = norma.core.Timer.now_ns()
+        if batch > 0 {
+            if !(try norma.store.put_new("$at/d/${norma.core.Timer.random().to_hex()}", noise(batch), 3)).is_ok() { p.errors += 1 }
+            p.upload.push(norma.core.Timer.now_ns() - start)
+        }
+        let sent: i64 = norma.core.Timer.now_ns()
+        match (try norma.core.ObjectStore.put(root, noise(size), .Match { etag: tag.clone() })) {
+            .Ok(next) => tag = next.clone(),
+            .Err(e) => { p.last = "$e"; p.errors += 1; break },
+        }
+        let end: i64 = norma.core.Timer.now_ns()
+        p.root.push(end - sent)
+        starts.push(start)
+        ends.push(end)
+        if end - start < 100 * MS { norma.core.Timer.sleep_ns(100 * MS - (end - start)) }
+    }
+    p.wait = waits(starts, ends)
+    p
+}
+
+priv fn speed(namespaces: u64, seconds: u64, size: u64, batch: u64) -> u8 needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Stdio } {
+    let ids: Vec<u64> = std.Vec.from_fn(namespaces) { i => i }
+    let all: Vec<Pace> = std.tasks.par_map(ids) { _ => pace(seconds, size, batch) }
+    let (root, upload, wait, errors): (Vec<i64>, Vec<i64>, Vec<i64>, u64) = ([], [], [], 0)
+    for p in all {
+        for x in p.root { root.push(x) }
+        for x in p.upload { upload.push(x) }
+        for x in p.wait { wait.push(x) }
+        errors += p.errors
+        if !p.last.is_empty() { say("  an error: ${p.last}") }
+    }
+    say("root write ${spread(root)}")
+    if batch > 0 { say("batch upload ${spread(upload)}") }
+    say("write to confirmation ${spread(wait)}, $errors errors")
+    if errors > 0 { 1 } else { 0 }
+}
+
+priv fn number(args: [str], i: u64) -> u64 { if i < args.len() { (try std.num.parse_u64(args[i])).ok() ?? 0 } else { 0 } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, norma.core.Timer.Live } {
+        let args: Vec<str> = std.os.args()
+        if args.len() < 6 {
+            std.sys.Stdio.eprintln("usage: commits race|speed ENDPOINT BUCKET COUNT SECONDS SIZE [BATCH]")
+            return 2
+        }
+        let who: norma.store.Credentials = norma.store.Credentials {
+            access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+            secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "",
+        }
+        let c: norma.store.S3Config = norma.store.S3Config { endpoint: args[1].clone(), bucket: args[2].clone(), who, connect_ms: 1_000, total_ms: 3_000 }
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), norma.store.S3(move c) } {
+            if args[0] == "race" { race(number(args, 3), number(args, 4), number(args, 5)) } else { speed(number(args, 3), number(args, 4), number(args, 5), number(args, 6)) }
+        }
+    }
+}

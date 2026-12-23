@@ -1,0 +1,422 @@
+/// The HTTP API (docs/api.md) as a `Db`, so that the same workload and the same checks that run against
+/// the reference model run against a server.
+namespace norma.verify.api
+
+pub struct Target {
+    /// Such as `http://127.0.0.1:8080`.
+    pub base: str,
+    pub ns: str,
+    /// Empty in development mode.
+    pub key: str = "",
+    /// The caller's groups, separated by commas.
+    pub groups: Option<str> = .None,
+    /// Sends a third of the writes in `fast` mode.
+    pub fast: bool = false,
+}
+
+/// What the workload's records need.
+pub const ONTOLOGY: str = "format = 1\nname = \"verify\"\n\n[entity.Person]\nproperties.n = \"int\"\nproperties.tag = \"string\"\n\n[relation.knows]\nfrom = \"Person\"\nto = \"Person\"\nproperties.n = \"int\"\nproperties.tag = \"string\"\n"
+
+/// What a request got back.
+pub enum Reply {
+    /// 2xx, with the body.
+    Good { body: Vec<u8> },
+    /// 4xx, with the error's code.
+    Bad { code: str },
+    /// No answer, `429` or 5xx. The request may have been applied.
+    Open,
+}
+
+/// What the adapter notices beyond single answers.
+pub shareable service Notes {
+    /// Answers that docs/api.md doesn't allow. Any of them is a failure.
+    fn odd() -> Vec<str>;
+    fn sent() -> u64;
+    /// Requests that got no clear answer.
+    fn unclear() -> u64;
+}
+
+priv struct Memory {
+    /// The bytes of each merge. A retry must send the same ones, and a merge holds versions that change.
+    priv merges: Map<str, str>,
+    priv odd: Vec<str>,
+    /// The newest commit confirmed on each branch.
+    priv heads: Map<str, u64>,
+    /// Requests without a clear answer.
+    priv open: Vec<str>,
+    priv sent: u64,
+    priv unclear: u64,
+}
+
+priv fn new_memory() -> Shared<Mutex<Memory>> {
+    Shared.new_mutex<Memory>(Memory { merges: Map.new(), odd: [], heads: Map.new(), open: [], sent: 0, unclear: 0 })
+}
+
+pub fn call(t: Target, method: http.Method, path: str, body: str) -> Reply needs { http.Client } {
+    let r: http.ClientRequest = http.ClientRequest.new(method, "${t.base}$path").with_timeout(http.ClientTimeout { connect_ms: 1_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 })
+    if body.len() > 0 { r = r.with_json_body(body) }
+    if t.key.len() > 0 { r = r.with_bearer(t.key) ?? http.ClientRequest.get("") }
+    if t.groups is .Some(g) { r = r.with_header("x-norma-groups", g) ?? http.ClientRequest.get("") }
+    let got: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(r)
+    match got {
+        .Err(_) => .Open,
+        .Ok(a) => {
+            if a.is_ok() { return .Good { body: a.body.clone() } }
+            if a.status >= 500 || a.status == 429 { return .Open }
+            .Bad { code: error_code(a.body) }
+        },
+    }
+}
+
+/// The code of an error body, or what is wrong with it.
+pub fn error_code(body: [u8]) -> str {
+    try { std.json.Cursor.new(body).field("error")?.field("code")?.as_str()? } catch { std.json.Bad { .. } => "(no error body)" }
+}
+
+priv fn number_in(body: [u8], name: str) -> Option<u64> {
+    try { std.json.Cursor.new(body).opt_u64(name)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn text_in(body: [u8], name: str) -> str {
+    try { std.json.Cursor.new(body).opt_str(name)? ?? "" } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn flag_in(body: [u8], name: str) -> Option<bool> {
+    try { std.json.Cursor.new(body).opt_bool(name)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// A record as the API takes it.
+pub fn put_row(mut w: std.json.Writer, r: norma.verify.Row) {
+    w.begin_object()
+    if r.is_relation() {
+        w.field_str("kind", "relation")
+        w.field_str("type", "knows")
+        w.field_str("from", r.from)
+        w.field_str("to", r.to)
+    } else {
+        w.field_str("kind", "entity")
+        w.field_str("type", "Person")
+        w.field_str("id", r.id)
+    }
+    if r.acl.len() > 0 { w.field_str("acl", r.acl) }
+    w.key("properties")
+    w.begin_object()
+    w.field_u64("n", r.n)
+    if r.tag.len() > 0 { w.field_str("tag", r.tag) }
+    w.end_object()
+    w.end_object()
+}
+
+/// The workload names a relation `~knows/Person/1/Person/2`. The API encodes the ends.
+pub fn wire_id(id: str) -> str {
+    if !id.starts_with("~") { return id.clone() }
+    let p: Vec<str> = id.split("/")
+    "${p[0]}/${p[1]}%2F${p[2]}/${p[3]}%2F${p[4]}"
+}
+
+pub fn write_body(id: str, base: u64, branch: str, edits: [norma.verify.Edit], fast: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("request_id", id)
+    w.field_str("branch", branch)
+    w.field_u64("base", base)
+    if fast { w.field_str("mode", "fast") }
+    w.key("operations")
+    w.begin_array()
+    for e in edits {
+        w.begin_object()
+        match e {
+            .Put(r) => { w.field_str("op", "put"); w.key("record"); put_row(mut w, r) },
+            .Create(r) => { w.field_str("op", "create"); w.key("record"); put_row(mut w, r) },
+            .Patch { id, n } => {
+                w.field_str("op", "patch")
+                w.field_str("id", wire_id(id))
+                w.key("set")
+                w.begin_object()
+                w.key("properties")
+                w.begin_object()
+                w.field_u64("n", n)
+                w.end_object()
+                w.end_object()
+            },
+            .Delete { id } => { w.field_str("op", "delete"); w.field_str("id", wire_id(id)) },
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Reads one record of an answer.
+priv fn read_row(c: std.json.Cursor) -> norma.verify.Row fails { std.json.Bad } {
+    let p: Option<std.json.Cursor> = c.opt_field("properties")?
+    let (n, tag): (u64, str) = match p {
+        .Some(x) => (x.u64_or("n", 0)?, x.str_or("tag", "")?),
+        .None => (0, ""),
+    }
+    let (id, from, to): (str, str, str) = (c.field("id")?.as_str()?, c.str_or("from", "")?, c.str_or("to", "")?)
+    if from.len() > 0 { id = "~knows/$from/$to" }
+    norma.verify.Row { id, n, tag, acl: c.str_or("acl", "")?, from, to }
+}
+
+/// One page of `records/list`: its commit, its records and the next cursor.
+pub fn read_page(body: [u8]) -> (u64, Vec<norma.verify.Row>, Option<str>) fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let list: std.json.Cursor = c.field("records")?
+    let rows: Vec<norma.verify.Row> = []
+    loop {
+        let .Some(x) = list.next_elem()? else { break }
+        rows.push(read_row(x)?)
+    }
+    (c.field("snapshot")?.field("seq")?.as_u64()?, rows, c.opt_str("next_cursor")?)
+}
+
+priv fn why_of(code: str) -> Option<norma.verify.Why> {
+    match code {
+        "already_exists" => .Some(.AlreadyExists),
+        "not_found" | "branch_not_found" | "snapshot_not_found" => .Some(.NotFound),
+        "rule_violation" => .Some(.RuleViolation),
+        "merge_conflict" => .Some(.MergeConflict),
+        "branch_has_children" => .Some(.BranchHasChildren),
+        "purged" => .Some(.Purged),
+        _ => .None,
+    }
+}
+
+priv fn put_place(mut w: std.json.Writer, p: norma.verify.Place) {
+    match p {
+        .Branch(b) => w.field_str("branch", b),
+        .Snapshot(s) => w.field_str("snapshot", s),
+    }
+}
+
+/// Method, path and body of a request, except for merges.
+pub fn request_of(ns: str, r: norma.verify.Request, fast: bool) -> (http.Method, str, str) {
+    let at: str = "/v1/ns/$ns"
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("request_id", r.id)
+    let path: str = match r.act {
+        .Write { branch, edits } => return (.Post, "$at/write", write_body(r.id, r.base, branch, edits, fast)),
+        .Drop { name } => return (.Delete, "$at/branches/$name?request_id=${r.id}", ""),
+        .Release { name } => return (.Delete, "$at/snapshots/$name?request_id=${r.id}", ""),
+        .Fork { name, from } => {
+            w.field_str("name", name)
+            w.key("from")
+            w.begin_object()
+            put_place(mut w, from)
+            w.end_object()
+            "$at/branches"
+        },
+        .Retain { name, branch } => {
+            w.field_str("name", name)
+            w.field_str("branch", branch)
+            "$at/snapshots"
+        },
+        .Purge { ids } => {
+            w.key("ids")
+            w.begin_array()
+            for id in ids { w.str(wire_id(id)) }
+            w.end_array()
+            "$at/purges"
+        },
+        .Merge { name, .. } => "$at/branches/$name/merge",
+    }
+    w.end_object()
+    (.Post, path, w.finish())
+}
+
+/// The version of a branch and the name of its parent.
+priv fn look_up(t: Target, name: str) -> Result<(u64, str), Reply> needs { http.Client } {
+    match call(t, .Get, "/v1/ns/${t.ns}/branches/$name", "") {
+        .Good { body } => try {
+            let c: std.json.Cursor = std.json.Cursor.new(body)
+            .Ok((c.field("version")?.as_u64()?, c.opt_str("parent")? ?? ""))
+        } catch {
+            std.json.Bad { .. } => .Err(.Bad { code: "(a branch without a version)" }),
+        },
+        .Bad { code } => .Err(.Bad { code: code.clone() }),
+        .Open => .Err(.Open),
+    }
+}
+
+pub fn merge_body(id: str, down: bool, source: u64, target: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("request_id", id)
+    w.field_str("direction", if down { "from_parent" } else { "to_parent" })
+    w.field_u64("source_version", source)
+    w.field_u64("target_version", target)
+    w.end_object()
+    w.finish()
+}
+
+/// Approves the two versions as they are now. A retry sends the first bytes again, and only a clear
+/// `version_changed` allows new ones.
+priv fn merge(t: Target, id: str, name: str, down: bool, memory: Shared<Mutex<Memory>>) -> Reply needs { http.Client } {
+    for _ in 0..20 {
+        let body: str = Shared.with_mutex(memory, { mut m => m.merges.get_cloned(id) ?? "" })
+        if body.len() == 0 {
+            let (own, parent): (u64, str) = match look_up(t, name) { .Ok(x) => x.clone(), .Err(e) => return e }
+            let (other, _): (u64, str) = match look_up(t, parent) { .Ok(x) => x.clone(), .Err(e) => return e }
+            // Invariant 18: versions that nobody could have reviewed are refused.
+            if own > 0 && other > 0 {
+                let guess: Reply = call(t, .Post, "/v1/ns/${t.ns}/branches/$name/merge", merge_body("$id-early", down, if down { other + 1 } else { own }, if down { own } else { other + 1 }))
+                let refused: bool = match guess { .Good { .. } => false, .Bad { code } => code == "version_changed", .Open => true }
+                if !refused { return .Bad { code: "a merge of versions that don't exist wasn't refused with version_changed" } }
+            }
+            body = if down { merge_body(id, true, other, own) } else { merge_body(id, false, own, other) }
+            Shared.with_mutex(memory, { mut m => m.merges.insert(id.clone(), body.clone()) })
+        }
+        let r: Reply = call(t, .Post, "/v1/ns/${t.ns}/branches/$name/merge", body)
+        if !(r is .Bad { code } && code == "version_changed") { return r }
+        Shared.with_mutex(memory, { mut m => { let _ = m.merges.remove(id) } })
+    }
+    .Bad { code: "version_changed, twenty times over" }
+}
+
+/// What became of a request: `committed` with its commit, `pending`, `unknown`, or `None` without an answer.
+priv fn status(t: Target, id: str) -> Option<(str, Option<u64>)> needs { http.Client } {
+    let .Good { body } = call(t, .Get, "/v1/ns/${t.ns}/requests/$id", "") else { return .None }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        .Some((c.field("status")?.as_str()?, c.opt_u64("seq")?))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The commit of a request whose answer doesn't name it. The server confirmed it, so it must know.
+priv fn seq_of(t: Target, id: str) -> Result<u64, str> needs { http.Client, norma.core.Timer } {
+    for _ in 0..200 {
+        match status(t, id) {
+            .Some((s, .Some(seq))) if s == "committed" => return .Ok(seq),
+            .Some((s, _)) => return .Err("confirmed $id, and then called it $s"),
+            .None => norma.core.Timer.sleep_ns(100_000_000),
+        }
+    }
+    .Err("no answer about $id for 20 s")
+}
+
+/// A server as a `Db`.
+pub layer Http(move t: Target): norma.verify.Db, Notes needs { http.Client, norma.core.Timer } {
+    let memory: Shared<Mutex<Memory>> = new_memory()
+
+    fn send(r: norma.verify.Request) -> norma.verify.Answer {
+        let got: Reply = match r.act {
+            .Merge { name, down } => merge(t, r.id, name, down, memory),
+            _ => { let (method, path, body) = request_of(t.ns, r, t.fast && std.hash.fnv1a(std.bytes.of_str(r.id)) % 3 == 0); call(t, method, path, body) },
+        }
+        Shared.with_mutex(memory, { mut m => m.sent += 1 })
+        match got {
+            .Open => {
+                Shared.with_mutex(memory, { mut m => { m.unclear += 1; if !m.open.contains(r.id) { m.open.push(r.id.clone()) } } })
+                .Unknown
+            },
+            .Bad { code } => match why_of(code) {
+                .Some(why) => .Refused(why),
+                .None => {
+                    Shared.with_mutex(memory, { mut m => m.odd.push("$code for $r") })
+                    .Unknown
+                },
+            },
+            .Good { body } => {
+                let seq: Result<Option<u64>, str> = match r.act {
+                    .Write { .. } | .Merge { .. } => {
+                        let s: Option<u64> = number_in(body, "seq")
+                        if s is .None && !(t.fast && text_in(body, "status") == "confirmed") { .Err("no seq in the answer to $r") } else { .Ok(s) }
+                    },
+                    _ => match seq_of(t, r.id) { .Ok(s) => .Ok(.Some(s)), .Err(e) => .Err(e.clone()) },
+                }
+                match seq {
+                    .Ok(s) => {
+                        Shared.with_mutex(memory, { mut m => {
+                            m.open.retain { id => id != r.id }
+                            if r.act is .Write { branch, .. } { m.heads.insert(branch.clone(), std.num.max(s ?? 0, m.heads.get(branch) ?? 0)) }
+                            if r.act is .Drop { name } { let _ = m.heads.remove(name) }
+                        } })
+                        .Done { seq: s, replayed: flag_in(body, "replayed") }
+                    },
+                    .Err(why) => {
+                        Shared.with_mutex(memory, { mut m => m.odd.push(why.clone()) })
+                        .Unknown
+                    },
+                }
+            },
+        }
+    }
+
+    fn read(place: norma.verify.Place) -> norma.verify.Seen {
+        let rows: Vec<norma.verify.Row> = []
+        let cursor: Option<str> = .None
+        let first: Option<u64> = .None
+        loop {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            put_place(mut w, place)
+            w.field_bool("latest", true)
+            // Small pages, so that paging is tested too.
+            w.field_u64("limit", 7)
+            if cursor is .Some(c) { w.field_str("cursor", c) }
+            w.end_object()
+            match call(t, .Post, "/v1/ns/${t.ns}/records/list", w.finish()) {
+                .Open => return .Failed,
+                .Bad { code } => {
+                    if why_of(code) is .Some(.NotFound) && first is .None { return .Missing }
+                    Shared.with_mutex(memory, { mut m => m.odd.push("$code for a read of $place") })
+                    return .Failed
+                },
+                .Good { body } => {
+                    let page: Result<(u64, Vec<norma.verify.Row>, Option<str>), std.json.Bad> = try read_page(body)
+                    let .Ok(p) = page else {
+                        Shared.with_mutex(memory, { mut m => m.odd.push("a page of $place that can't be read") })
+                        return .Failed
+                    }
+                    if first is .Some(s) && s != p.0 { Shared.with_mutex(memory, { mut m => m.odd.push("the pages of $place come from commits $s and ${p.0}") }) }
+                    first = .Some(p.0)
+                    rows.append_cloned(p.1)
+                    cursor = p.2.clone()
+                },
+            }
+            if cursor is .None { break }
+        }
+        rows.sort_by { a, b => std.Ord.cmp(a.id, b.id) }
+        if place is .Branch(b) {
+            Shared.with_mutex(memory, { mut m => {
+                let head: u64 = m.heads.get(b) ?? 0
+                if (first ?? 0) < head { m.odd.push("read commit ${first ?? 0} of $b after commit $head was confirmed") }
+            } })
+        }
+        .Rows { seq: .None, rows }
+    }
+
+    /// Faults come from outside, from whoever runs the server.
+    fn disturb(pick: u64) {}
+
+    /// Waits until the server knows what became of every request without an answer.
+    fn calm() {
+        let open: Vec<str> = Shared.with_mutex(memory, { mut m => std.mem.replace<Vec<str>>(mut m.open, []) })
+        for id in open {
+            for _ in 0..300 {
+                if status(t, id) is .Some((s, _)) && s != "pending" { break }
+                norma.core.Timer.sleep_ns(100_000_000)
+            }
+        }
+    }
+
+    fn odd() -> Vec<str> { Shared.with_mutex(memory, { mut m => m.odd.clone() }) }
+    fn sent() -> u64 { Shared.with_mutex(memory, { mut m => m.sent }) }
+    fn unclear() -> u64 { Shared.with_mutex(memory, { mut m => m.unclear }) }
+}
+
+/// Creates the namespace with [[ONTOLOGY]].
+pub fn open_namespace(t: Target) -> Reply needs { http.Client } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("request_id", "create-${t.ns}-0000000000000000")
+    w.field_bool("permissions", false)
+    w.field_str("ontology", ONTOLOGY)
+    w.end_object()
+    call(t, .Put, "/v1/ns/${t.ns}", w.finish())
+}
