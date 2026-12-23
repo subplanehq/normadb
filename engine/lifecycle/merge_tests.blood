@@ -1,0 +1,169 @@
+/// Merges of the real code against a merge of everything, over random histories of a branch and its
+/// parent.
+namespace norma.lifecycle
+
+
+priv const PEOPLE: u64 = 3
+priv const SIDE: norma.core.BranchNo = norma.core.BranchNo { n: 2 }
+
+priv fn pair_record(n: u64, v: (u64, u64)) -> norma.core.Record {
+    let r = norma.core.Record.entity(person(n))
+    if v.0 > 0 { r.properties.push(norma.core.Property { name: "a", value: .Int(v.0.to_i64()) }) }
+    if v.1 > 0 { r.properties.push(norma.core.Property { name: "b", value: .Int(v.1.to_i64()) }) }
+    r
+}
+
+priv fn number(r: norma.core.Record, name: str) -> u64 {
+    match r.property(name) { .Some(v) => match v { .Int(n) => n.to_u64(), _ => 99 }, .None => 0 }
+}
+
+/// What the branch shows, read through the real lookups.
+priv fn shown(w: World, no: norma.core.BranchNo) -> Vec<Option<(u64, u64)>>
+    needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
+{
+    let at: Option<norma.core.ObjectRef> = match w.root.branch(no) { .Some(b) => b.manifest, .None => .None }
+    let side = side_of("ns", w.root, at, .Some(no))?
+    let found = side.find([person(n) for n in 0..PEOPLE])?
+    [match f { .Some(r) => .Some((number(r, "a"), number(r, "b"))), .None => .None } for f in found]
+}
+
+/// One field, three ways. `None` is a conflict.
+priv fn field3(b: u64, s: u64, t: u64) -> Option<u64> { if s == b || s == t { .Some(t) } else if t == b { .Some(s) } else { .None } }
+
+/// The three-way merge of one person, worked out by hand. A conflict goes to the side that `source`
+/// says.
+priv fn person3(b: Option<(u64, u64)>, s: Option<(u64, u64)>, t: Option<(u64, u64)>, source: bool) -> (Option<(u64, u64)>, Vec<str>) {
+    if s == b || s == t { return (t, []) }
+    if t == b { return (s, []) }
+    let .Some(x) = s else { return (if source { s } else { t }, ["@record"]) }
+    let .Some(y) = t else { return (if source { s } else { t }, ["@record"]) }
+    let old = b ?? (0, 0)
+    let open: Vec<str> = []
+    let a = field3(old.0, x.0, y.0) ?? { open.push("properties.a"); if source { x.0 } else { y.0 } }
+    let c = field3(old.1, x.1, y.1) ?? { open.push("properties.b"); if source { x.1 } else { y.1 } }
+    (.Some((a, c)), open)
+}
+
+priv fn history(mut t: std.Tape) -> bool
+    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, NodeControl, norma.core.Timer, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.RootRefused, BadReference }
+{
+    let w: World = World.new()?
+    let sides: Vec<Vec<Option<(u64, u64)>>> = []
+    let start = [person_row(n, n, "") for n in 0..2]
+    for n in 0u64..2 { start[n].record = .Some(pair_record(n, (1, 1))) }
+    w.write(norma.core.MAIN, start)?
+    w.fold(norma.core.MAIN)?
+    w.run("branch", plan_branch(w.root, "side", "main", false, 0)?)?
+    let main: Vec<Option<(u64, u64)>> = [.Some((1, 1)), .Some((1, 1)), .None]
+    sides.push(main.clone())
+    sides.push(main.clone())
+    let base = main
+    for _ in 0..t.pick(14) {
+        let i = t.pick(2)
+        let no = if i == 0 { norma.core.MAIN } else { SIDE }
+        match t.pick(6) {
+            0 | 1 | 2 => {
+                let n = t.pick(PEOPLE)
+                let v: Option<(u64, u64)> = if t.pick(4) == 0 { .None } else { .Some((t.pick(3), t.pick(3))) }
+                let had = sides[i][n]
+                if had is .None && v is .None { continue }
+                // Each branch gives a new record its own number, as the writer does.
+                let rows: Vec<norma.core.Row> = w.rows_of(norma.core.Rewrite {
+                    branch: no, was: norma.core.ContentVersion { n: 0 }, ontology: .None,
+                    puts: if v is .Some(x) { [pair_record(n, x)] } else { [] }, deletes: if v is .None { [person(n)] } else { [] },
+                })?
+                w.write(no, rows)?
+                sides[i][n] = v
+            },
+            3 => w.fold(no)?,
+            _ => {
+                let up = i == 1
+                let from = i
+                let to = 1 - i
+                let want: Vec<Option<(u64, u64)>> = []
+                let settled: Vec<norma.core.Settled> = []
+                for n in 0..PEOPLE {
+                    let source = t.pick(2) == 0
+                    let (after, open) = person3(base[n], sides[from][n], sides[to][n], source)
+                    want.push(after)
+                    for f in open { settled.push(norma.core.Settled { id: person(n), field: if f == "@record" { "" } else { f.clone() }, take: if source { .Source } else { .Target } }) }
+                }
+                let source = w.root.branch(no) ?? w.root.branches.here()[0]
+                let target = w.root.branch(if up { norma.core.MAIN } else { SIDE }) ?? w.root.branches.here()[0]
+                if settled.len() > 0 {
+                    // Without the answers it is refused, and nothing changes.
+                    let refused = try { let _ = plan_merge("ns", w.root, "side", up, source.content, target.content, [])?; false } catch { norma.core.Fault { code, .. } => code == .MergeConflict }
+                    if !refused && is_folded(w.root, no) { return false }
+                }
+                if !w.run("merge", plan_merge("ns", w.root, "side", up, source.content, target.content, settled)?)? {
+                    // It asked for a fold, which must not change the approval.
+                    if !w.run("merge", plan_merge("ns", w.root, "side", up, source.content, target.content, settled)?)? { return false }
+                }
+                base = sides[from].clone()
+                let same = want == sides[to]
+                sides[to] = want
+                // An empty merge keeps the other approvals.
+                let now = w.root.branch(target.no) ?? target
+                if same && settled.len() == 0 && now.content != target.content { return false }
+            },
+        }
+        if shown(w, norma.core.MAIN)? != sides[0] || shown(w, SIDE)? != sides[1] { return false }
+    }
+    w.whole()
+}
+
+test "merges in both directions agree with a merge of everything" (seed: u64) {
+    verify.property(seed: seed, trials: 250) { mut t =>
+        provide { Bucket, norma.core.Timer.Sim(1) } { provide { Writer, RowParts } {
+            (try { history(mut t)? } catch { _ => false })
+        } }
+    }
+}
+
+test "an approval covers exactly the two versions that were reviewed" {
+    provide { Bucket, norma.core.Timer.Sim(1) } { provide { Writer, RowParts } {
+        let w: World = World.new()?
+        w.write(norma.core.MAIN, [person_row(0, 0, "a")])?
+        w.fold(norma.core.MAIN)?
+        w.run("branch", plan_branch(w.root, "side", "main", false, 0)?)?
+        w.write(SIDE, [person_row(0, 0, "b")])?
+        let rows = w.root.branches.here()
+        w.fold(SIDE)?
+        let late = plan_merge("ns", w.root, "side", true, rows[1].content, rows[0].content, [])?
+        w.write(norma.core.MAIN, [person_row(1, 1, "new")])?
+        // The writer drains its queue first, but even a stale plan can't land.
+        assert !w.run("merge", late)?
+        let code = try { let _ = plan_merge("ns", w.root, "side", true, rows[1].content, rows[0].content, [])?; norma.core.Code.Internal } catch { norma.core.Fault { code, .. } => code }
+        assert code == .VersionChanged
+        // Dropping the branch and making it again doesn't bring the approval back.
+        w.run("drop", plan_drop(w.root, "side")?)?
+        w.fold(norma.core.MAIN)?
+        w.run("branch", plan_branch(w.root, "side", "main", false, 0)?)?
+        assert w.root.branches.here()[1].content != rows[1].content
+    } }
+}
+
+test "a preview shows changes and conflicts, and checks the rules of the result" {
+    provide { Bucket, norma.core.Timer.Sim(1) } { provide { Writer, RowParts } { provide { NoRules } { provide { Previews } {
+        let w: World = World.new()?
+        w.write(norma.core.MAIN, [person_row(0, 0, "a"), person_row(1, 1, "a")])?
+        w.fold(norma.core.MAIN)?
+        w.run("branch", plan_branch(w.root, "side", "main", false, 0)?)?
+        w.write(SIDE, [person_row(0, 0, "b"), gone_row(1, 1), person_row(2, 2, "new")])?
+        w.write(norma.core.MAIN, [person_row(0, 0, "c")])?
+        let r: norma.core.Review = norma.core.Reviews.review("ns", w.root, "side", true, [])?
+        assert [c.change for c in r.changes] == [.Changed, .Deleted, .Created]
+        assert r.changes[0].conflicts == ["properties.bio"] && r.changes[0].fields == ["properties.bio"]
+        assert r.changes[1].conflicts.len() == 0
+        assert r.violations.len() == 1
+        assert r.source_version == w.root.branches.here()[1].content
+    } } } }
+}
+
+/// Refuses the first record of every rewrite.
+priv layer NoRules: norma.core.RowRules {
+    fn violations(_ns: str, _root: norma.core.Root, rows: norma.core.Rewrite) -> Vec<norma.core.Violation> fails { norma.core.Fault } {
+        [norma.core.Violation { operation: .None, id: rows.puts[0].id.clone(), rule: "test", message: "" }]
+    }
+}

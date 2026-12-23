@@ -323,12 +323,48 @@ pub fn World.fold(mut w: World, no: norma.core.BranchNo)
     let _ = w.commit(norma.core.Change { edits: [.SetManifest { branch: no, was: b.manifest, now, new_content: false }], uploads })?
 }
 
+/// Carries out a plan. It answers false if a fold had to come first.
 pub fn World.run(mut w: World, name: str, plan: norma.core.Plan) -> bool
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
-    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.RootRefused, BadReference }
 {
     let _ = name
-    match plan { .Ready(c) => w.commit(c)?, .FoldFirst(no) => { w.fold(no)?; false } }
+    match plan {
+        .Ready(c) => w.commit(c)?,
+        .FoldFirst(no) => { w.fold(no)?; false },
+        .Rows { rows, change } => {
+            let c = change.clone()
+            let batch = w.rows_of(rows)?
+            let n = batch.len().to_u32()
+            c.edits = [.AddRows { branch: rows.branch, was: rows.was, rows: n, data: .Inline(norma.core.Batch { requests: [], rows: batch, replaces: [] }) }]
+            for e in change.edits { c.edits.push(e.clone()) }
+            w.commit(c)?
+        },
+    }
+}
+
+/// What the writer does with a merge's records: it finds their numbers on the target.
+pub fn World.rows_of(mut w: World, x: norma.core.Rewrite) -> Vec<norma.core.Row>
+    needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
+{
+    let at: Option<norma.core.ObjectRef> = match w.root.branch(x.branch) { .Some(b) => b.manifest, .None => .None }
+    let side = side_of(NS, w.root, at, .Some(x.branch))?
+    let out: Vec<norma.core.Row> = []
+    let ids = [r.id.clone() for r in x.puts]
+    for id in x.deletes { ids.push(id.clone()) }
+    for i in 0..ids.len() {
+        let rec: Option<norma.core.RecNo> = .None
+        for v in side.views { let found = norma.core.RecordIndex.numbers(v, [ids[i].clone()])?; if found[0] is .Some(n) { rec = .Some(n) } }
+        if rec is .None {
+            rec = .Some(norma.core.RecNo.of(w.root.counters.next_record))
+            w.root.counters.next_record += 1
+        }
+        out.push(norma.core.Row {
+            rec: rec ?? norma.core.RecNo.of(0), id: ids[i].clone(), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 0 },
+            record: if i < x.puts.len() { .Some(x.puts[i].clone()) } else { .None },
+        })
+    }
+    out
 }
 
 /// Everything that the root reaches is in the bucket, by the slow walk of `norma.core`.

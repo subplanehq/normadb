@@ -85,6 +85,12 @@ pub struct Review {
     pub violations: Vec<Violation>
 }
 
+/// The rule check of the writer, without a commit. The writer area implements it.
+pub shareable service RowRules {
+    /// What the writer would refuse these rows for.
+    fn violations(ns: str, root: Root, rows: Rewrite) -> Vec<Violation> fails { Fault };
+}
+
 /// Merge previews. The caller must check that the user may see every changed record, on each side,
 /// before it shows anything (`review_forbidden`).
 pub shareable service Reviews {

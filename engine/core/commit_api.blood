@@ -60,9 +60,27 @@ pub struct Change {
     pub uploads: Vec<ObjectRef>
 }
 
+/// Records to put and delete on one branch, as a merge asks for it. The writer turns them into rows
+/// as it does for a write: rules, record numbers, access lists and restrictions.
+///
+/// **Deletes don't cascade.** If a deleted node keeps a relation, that is a rule violation. The
+/// relation may be new on this branch, and nobody would notice that it went.
+@derive(Eq, Show)
+pub struct Rewrite {
+    pub branch: BranchNo
+    /// The content version that the rows were computed from.
+    pub was: ContentVersion
+    /// The branch's ontology from this commit on, if it changes.
+    pub ontology: Option<ObjectRef>
+    pub puts: Vec<Record>
+    pub deletes: Vec<PublicId>
+}
+
 @derive(Eq, Show)
 pub enum Plan {
     Ready(Change),
+    /// Rows first, and then the change, in the same root write. They may fill several batches.
+    Rows { rows: Rewrite, change: Change },
     /// The branch's tail must be folded first, because a branch or snapshot row can't refer to it.
     /// The writer does that and asks for the plan again.
     FoldFirst(BranchNo),
