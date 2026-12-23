@@ -1,7 +1,7 @@
 namespace norma.ontology
 
 /// A small graph in memory that answers what the writer's indexes answer.
-priv layer norma.core.Neighbourhood.Graph(move o: Ontology, move records: Map<str, norma.core.Record>): norma.core.Neighbourhood {
+layer norma.core.Neighbourhood.Graph(move o: Ontology, move records: Map<str, norma.core.Record>): norma.core.Neighbourhood {
     fn record(id: norma.core.PublicId) -> Option<norma.core.Record> fails { norma.core.IndexError } { records.lookup(id.text()) }
     fn relation_count(id: norma.core.PublicId, step: norma.core.Step) -> u64 fails { norma.core.IndexError } {
         let n: u64 = 0
