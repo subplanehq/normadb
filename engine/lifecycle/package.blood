@@ -1,0 +1,9 @@
+/// Clean-up, purge, branches, snapshots and merges. It decides what to change and has no
+/// capabilities: storage and time come from the services of `norma.core`.
+Package {
+    name: "norma.lifecycle"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

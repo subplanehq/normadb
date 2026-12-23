@@ -1,0 +1,167 @@
+/// One shard's side of a hop: reads the lists of the asked nodes from its parts and its tail, and reports
+/// only what the caller may see.
+namespace norma.graph
+
+/// What the caller may see on this shard. The engine uses [[norma.core.Scope]]. Tests and benchmarks have
+/// smaller ones.
+pub trait Sight {
+    /// Whether `node` lives on this shard and may be seen.
+    fn node(s: Self, node: norma.core.RecNo) -> bool;
+    /// Whether a relation and the node it leads to may both be seen. `folded` says that the entry comes
+    /// from a part, where a newer row in the tail makes it out of date.
+    fn step(s: Self, relation: norma.core.RecNo, acl: norma.core.AclNo, to: norma.core.RecNo, folded: bool) -> bool;
+}
+
+@inline
+priv fn holds(v: Valid, at: Option<i64>) -> bool { if at is .Some(t) { v.from <= t && t < v.to } else { true } }
+
+/// One list to look for in one page.
+priv struct Visit { node: u64, slot: u64, key: Key, page: norma.core.Section }
+
+/// The answer of one part while it grows. `visible` is about the slot at hand, `spent` about its node.
+priv struct Tally { out: norma.core.HopReply, node: u64, slot: u64, visible: u64, spent: u64 }
+
+priv fn Tally.close(mut t: Tally, ask: norma.core.HopAsk) {
+    if t.visible > 0 { t.out.counts.push(norma.core.HopCount { slot: t.slot, visible: t.visible, edges: std.num.min(t.visible, ask.per_node) }) }
+    t.visible = 0
+}
+
+/// Everything there is to read in one part, in slot order.
+priv fn plan(ask: norma.core.HopAsk, reverse: bool, directory: [u8]) -> Vec<Visit> fails { norma.core.Damaged } {
+    let d = Directory.open(directory)?
+    let out: Vec<Visit> = []
+    for i in 0..ask.nodes.len() { for j in 0..ask.steps.len() {
+        if ask.steps[j].reverse != reverse { continue }
+        let key = Key { start: ask.nodes[i], relation: ask.steps[j].relation }
+        let (from, to) = d.find(key)
+        for p in from..to {
+            let s = d.page(p)?
+            out.push(Visit { node: i, slot: i * ask.steps.len() + j, key, page: norma.core.Section { at: s.at + norma.core.ENVELOPE_LEN, ..s } })
+        }
+    } }
+    out
+}
+
+/// Counts the visible entries of one list in one page. Hidden, replaced and outdated ones count for nothing.
+priv fn read_list<S: Sight>(ask: norma.core.HopAsk, p: Page, key: Key, sight: S, masked: Vec<norma.core.RecNo>, mut t: Tally) {
+    let (from, to) = p.find(key)
+    for i in from..to {
+        // See `merge` for why one more than the budget is exactly enough.
+        if t.spent > ask.budget { return }
+        if !holds(p.valid(i), ask.at) { continue }
+        let relation = p.relation(i)
+        if !sight.step(relation, p.acl(i), p.node(i), true) { continue }
+        if (try { masked.binary_search(relation)? }) is .Ok(_) { continue }
+        t.visible += 1
+        t.spent += 1
+        if t.visible <= ask.per_node { t.out.edges.push(p.edge(i)) }
+    }
+}
+
+/// All that is asked of one page.
+priv fn read_visits<S: Sight>(ask: norma.core.HopAsk, bytes: [u8], visits: [Visit], sight: S, masked: Vec<norma.core.RecNo>, mut t: Tally) -> () fails { norma.core.Damaged } {
+    let p = Page.open(bytes)?
+    for v in visits {
+        if v.slot != t.slot { t.close(ask); t.slot = v.slot }
+        if v.node != t.node { t.node = v.node; t.spent = 0 }
+        read_list(ask, p, v.key, sight, masked, mut t)
+    }
+}
+
+/// The relations whose entries this snapshot hides in a part, rising.
+priv fn mask_of(ns: str, part: norma.core.Part) -> Vec<norma.core.RecNo> needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let .Some(r) = part.mask else { return [] }
+    let bytes = norma.core.Blocks.whole(ns, r)?
+    let read: Result<Vec<norma.core.RecNo>, norma.core.Damaged> = bytes.with { b => try norma.core.decode_object<Vec<norma.core.RecNo>>(.Page, b) }
+    std.sync.Shared.release(move bytes)
+    match move read {
+        .Ok(recs) => { recs.sort_unstable(); recs },
+        .Err(d) => fail .Damaged(d),
+    }
+}
+
+priv fn scan_part<S: Sight>(ns: str, ask: norma.core.HopAsk, part: norma.core.Part, sight: S, deadline: norma.core.Deadline) -> norma.core.HopReply
+    needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
+    let reverse = part.kind == .RelationsIn
+    let t = Tally { out: norma.core.HopReply { seen: [], counts: [], edges: [] }, node: 0, slot: 0, visible: 0, spent: 0 }
+    if !(ask.steps.any { s => s.reverse == reverse }) { return t.out }
+    let directory = norma.core.Blocks.section(ns, part.object, part.directory)?
+    let planned: Result<Vec<Visit>, norma.core.Damaged> = directory.with { b => try plan(ask, reverse, b) }
+    std.sync.Shared.release(move directory)
+    let visits = match move planned { .Ok(v) => v, .Err(d) => fail .Damaged(d) }
+    if visits.is_empty() { return t.out }
+    let masked = mask_of(ns, part)?
+    let next: u64 = 0
+    while next < visits.len() {
+        let from = next
+        // A node's lists are next to each other, so one page often answers several steps.
+        while next < visits.len() && visits[next].page == visits[from].page { next += 1 }
+        if visits[next - 1].node == t.node && t.spent > ask.budget { continue }
+        deadline.check()?
+        let page = norma.core.Blocks.section(ns, part.object, visits[from].page)?
+        let read: Result<(), norma.core.Damaged> = page.with { b => try read_visits(ask, b, visits.view_of()[from..next], sight, masked, mut t) }
+        std.sync.Shared.release(move page)
+        if read is .Err(d) { fail .Damaged(d.clone()) }
+    }
+    t.close(ask)
+    t.out
+}
+
+priv struct Loose { slot: u64, edge: norma.core.Edge }
+
+/// The tail is short, so it is read once from end to end, whatever is asked.
+priv fn scan_tail<S: Sight>(ask: norma.core.HopAsk, tail: Vec<norma.core.Row>, sight: S) -> norma.core.HopReply {
+    let place: Map<norma.core.RecNo, u64> = Map.new()
+    for i in 0..ask.nodes.len() { place.insert(ask.nodes[i], i) }
+    let found: Vec<Loose> = []
+    for row in tail {
+        let .Relation { no, source, destination } = row.type_no else { continue }
+        for j in 0..ask.steps.len() {
+            let s = ask.steps[j]
+            if s.relation != no { continue }
+            let .Some(i) = place.get_cloned(if s.reverse { destination } else { source }) else { continue }
+            if !sight.step(row.rec, row.acl, if s.reverse { source } else { destination }, false) { continue }
+            let .Some(e) = Entry.of(row, s.reverse) else { continue }
+            if holds(e.valid, ask.at) { found.push(Loose { slot: i * ask.steps.len() + j, edge: e.edge }) }
+        }
+    }
+    found.sort_unstable_by { a, b => if a.slot != b.slot { a.slot.cmp(b.slot) } else { order(a.edge, b.edge) } }
+    let out = norma.core.HopReply { seen: [], counts: [], edges: [] }
+    let at: u64 = 0
+    while at < found.len() {
+        let end = at
+        while end < found.len() && found[end].slot == found[at].slot { end += 1 }
+        let edges = std.num.min(end - at, ask.per_node)
+        for i in at..at + edges { out.edges.push(found[i].edge) }
+        out.counts.push(norma.core.HopCount { slot: found[at].slot, visible: end - at, edges })
+        at = end
+    }
+    out
+}
+
+/// What a whole shard answers.
+pub fn answer_hop<S: Sight>(view: norma.core.ShardView, ask: norma.core.HopAsk, sight: S, deadline: norma.core.Deadline) -> norma.core.HopReply
+    needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
+    deadline.check()?
+    let replies: Vec<norma.core.HopReply> = [norma.core.HopReply { seen: [i for i in 0..ask.nodes.len() if sight.node(ask.nodes[i])], counts: [], edges: [] }]
+    for part in view.parts {
+        if part.kind == .RelationsOut || part.kind == .RelationsIn { replies.push(scan_part(view.namespace_name, ask, part, sight, deadline)?) }
+    }
+    replies.push(scan_tail(ask, view.tail, sight))
+    combine(ask, replies)?
+}
+
+impl Sight for norma.core.Scope {
+    @inline
+    fn node(s: Self, node: norma.core.RecNo) -> bool { norma.core.Scope.node(s, node) is .Some(_) }
+    @inline
+    fn step(s: Self, relation: norma.core.RecNo, acl: norma.core.AclNo, to: norma.core.RecNo, folded: bool) -> bool {
+        norma.core.Scope.step(s, relation, acl, to, folded) is .Some(_)
+    }
+}
+
+pub layer norma.core.GraphIndex.Live: norma.core.GraphIndex needs { norma.core.Blocks, norma.core.Timer } {
+    fn hop(view: norma.core.ShardView, ask: norma.core.HopAsk, scope: norma.core.Scope, deadline: norma.core.Deadline) -> norma.core.HopReply fails { norma.core.IndexError } {
+        answer_hop(view, ask, scope, deadline)?
+    }
+}

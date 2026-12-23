@@ -1,0 +1,55 @@
+/// Reader leases and the waiting time (architecture, section 6).
+///
+/// A reader may use a snapshot for a fixed time, counted from when it **sent** the request for the
+/// root. A process deletes a condemned object only after a longer time, counted from when it first
+/// **saw** the entry. Only elapsed time on one machine is ever compared, so clocks never need to
+/// agree. Leases aren't stored anywhere.
+namespace norma.lifecycle
+
+/// The reader has held its snapshot for too long. The query fails, and never answers in part.
+@derive(Copy, Eq, Show)
+pub struct SnapshotExpired { pub held_ns: i64 }
+
+/// The right to use one snapshot. Asking for the root again starts a new lease for the snapshot in
+/// the new answer only, and does nothing for this one.
+@derive(Copy, Eq, Show)
+pub struct Lease { priv sent_ns: i64 }
+
+/// Call this before sending the request for the root, not when its answer arrives.
+pub fn Lease.start() -> Lease needs { norma.core.Timer } { Lease { sent_ns: norma.core.Timer.now_ns() } }
+
+pub fn Lease.left_ns(l: Lease) -> i64 needs { norma.core.Timer } { left_at(l.sent_ns, norma.core.Timer.now_ns()) }
+
+/// Check this before answering. Everything read since the lease started was still there.
+pub fn Lease.check(l: Lease) needs { norma.core.Timer } fails { SnapshotExpired } {
+    let now = norma.core.Timer.now_ns()
+    if left_at(l.sent_ns, now) == 0 { fail SnapshotExpired { held_ns: now - l.sent_ns } }
+}
+
+priv fn left_at(sent: i64, now: i64) -> i64
+    ensures { r => r <= norma.core.LEASE_NS }
+{
+    let held = now - sent
+    if held >= norma.core.LEASE_NS { 0 } else { norma.core.LEASE_NS - held }
+}
+
+/// When this process first saw each condemned list. A list is known by its `seq`, which is never reused.
+pub struct Waits { priv first: Map<norma.core.Seq, i64> }
+
+pub fn Waits.new() -> Waits { Waits { first: Map.new() } }
+
+/// Call this with every root that this process reads, and the time at which the read returned.
+/// An entry that is new to this process starts to wait now, however old it is.
+pub fn Waits.see(mut w: Waits, lists: [norma.core.Condemned], now: i64) {
+    let next: Map<norma.core.Seq, i64> = Map.new()
+    for c in lists { next.insert(c.seq, w.first.get_cloned(c.seq) ?? now) }
+    w.first = next
+}
+
+/// Whether every lease from before this list was condemned has ended.
+pub fn Waits.is_over(w: Waits, list: norma.core.Seq, now: i64) -> bool {
+    match w.first.get_cloned(list) {
+        .Some(at) => now - at >= norma.core.WAIT_NS,
+        .None => false,
+    }
+}

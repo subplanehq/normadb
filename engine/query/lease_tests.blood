@@ -1,0 +1,136 @@
+/// A model of one reader, one writer and one deleter over [[RootView]] and [[Pin]]. The steps call
+/// the engine's own functions, so a change there is checked in every state.
+namespace norma.query
+
+priv fn at(n: u64) -> norma.core.Seq { norma.core.Seq { n } }
+
+priv const L: i64 = 3
+priv const RULES: LeaseRules = LeaseRules { lease_ns: L, check_ns: 1, acl_stale_ns: 2, max_deadline_ns: 9 }
+priv const MILLIS: LeaseRules = LeaseRules { lease_ns: 60_000, check_ns: 1_000, acl_stale_ns: 5_000, max_deadline_ns: 30_000 }
+priv const NEVER: i64 = 99
+
+@derive(Copy, Eq, Show)
+priv enum LeaseBug { None, CountFromReply, TakeOlderAnswer, SkipLastCheck, IgnoreStaleAcls, RenewWithoutReading }
+
+/// A root request in flight. `seq` is what the bucket answered, or 0 before it did.
+@derive(Copy, Eq, Hash, Show)
+priv struct Ask { live: bool, sent: i64, seq: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct World {
+    now: i64,
+    /// The newest commit, 1 or 2, and when commit 1 was replaced.
+    head: u64,
+    gone1: i64,
+    a: Ask,
+    b: Ask,
+    root: RootView,
+    running: bool,
+    pin: Pin,
+    /// A query answered from deleted objects, or started without a revocation it had to know of.
+    read_deleted: bool,
+    missed_revocation: bool,
+    went_back: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Move { Tick, Commit, Send { slot: u8 }, Serve { slot: u8 }, Receive { slot: u8 }, Start, Answer, GiveUp }
+
+@derive(Copy)
+priv struct Reader { bug: LeaseBug }
+
+/// Finished queries leave no trace, which keeps the number of states small.
+priv const NO_PIN: Pin = Pin { seq: norma.core.Seq { n: 0 }, deadline_ns: 0, lease_end_ns: 0 }
+priv const IDLE: Ask = Ask { live: false, sent: 0, seq: 0 }
+
+priv fn ask(w: World, slot: u8) -> Ask { if slot == 0 { w.a } else { w.b } }
+priv fn with_ask(w: World, slot: u8, x: Ask) -> World { if slot == 0 { World { a: x, ..w } } else { World { b: x, ..w } } }
+priv fn replaced_at(w: World, seq: u64) -> i64 { if seq == 1 { w.gone1 } else { NEVER } }
+
+impl verify.Model<World, Move> for Reader {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World { now: 0, head: 1, gone1: NEVER, a: IDLE, b: IDLE, root: RootView { seq: at(1), sent_ns: 0 },
+            running: false, pin: NO_PIN, read_deleted: false, missed_revocation: false, went_back: false })
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Move>) {
+        if w.now < 8 { out.push(.Tick) }
+        if w.head < 2 { out.push(.Commit) }
+        for slot in [0u8, 1] {
+            let x = ask(w, slot)
+            if !x.live { out.push(.Send { slot }) } else if x.seq == 0 { out.push(.Serve { slot }) } else { out.push(.Receive { slot }) }
+        }
+        if w.running { out.push(.Answer); out.push(.GiveUp) } else { out.push(.Start) }
+    }
+
+    fn step(m: Self, w: World, act: Move) -> Option<World> {
+        match act {
+            .Tick => .Some(World { now: w.now + 1, ..w }),
+            .Commit => .Some(World { head: 2, gone1: w.now, ..w }),
+            .Send { slot } => .Some(with_ask(w, slot, Ask { live: true, sent: w.now, seq: 0 })),
+            .Serve { slot } => .Some(with_ask(w, slot, Ask { seq: w.head, ..ask(w, slot) })),
+            .Receive { slot } => {
+                let x = ask(w, slot)
+                let sent = if m.bug == .CountFromReply { w.now } else { x.sent }
+                let root = if m.bug == .TakeOlderAnswer { RootView { seq: at(x.seq), sent_ns: sent } } else { w.root.learn(at(x.seq), sent) }
+                .Some(World { root, went_back: w.went_back || root.seq.n < w.root.seq.n, ..with_ask(w, slot, IDLE) })
+            },
+            .Start => {
+                let ready = w.root.readiness(w.now, Freshness { acls: true }, RULES)
+                let v = if m.bug == .RenewWithoutReading { RootView { sent_ns: w.now, ..w.root } } else { w.root }
+                if ready == .CheckFirst && !(m.bug == .IgnoreStaleAcls || m.bug == .RenewWithoutReading) { return .None }
+                // Commit `seq + 1` may have revoked something. It must be known after `acl_stale_ns`.
+                let missed = w.now >= RULES.acl_stale_ns && replaced_at(w, w.root.seq.n) <= w.now - RULES.acl_stale_ns && replaced_at(w, w.root.seq.n) != NEVER
+                .Some(World { running: true, pin: v.pin(w.now, 9, RULES), missed_revocation: w.missed_revocation || missed, ..w })
+            },
+            .Answer => {
+                if w.pin.stopped(w.now) is .Some(_) && m.bug != .SkipLastCheck { return .None }
+                let gone = replaced_at(w, w.pin.seq.n)
+                .Some(World { running: false, pin: NO_PIN, read_deleted: w.read_deleted || (gone != NEVER && w.now >= gone + L), ..w })
+            },
+            .GiveUp => .Some(World { running: false, pin: NO_PIN, ..w }),
+        }
+    }
+
+    fn check(_m: Self, w: World, mut bad: Vec<verify.FailureId>) {
+        if w.read_deleted { bad.push(verify.FailureId.invariant("lease", .Custom("read deleted"))) }
+        if w.missed_revocation { bad.push(verify.FailureId.invariant("lease", .Custom("missed revocation"))) }
+        if w.went_back { bad.push(verify.FailureId.invariant("lease", .Custom("went back"))) }
+    }
+}
+
+priv fn reader(bug: LeaseBug) -> verify.Proof<Move> {
+    verify.spec<Reader, World, Move>(Reader { bug }).try_explore(.{ name: "lease", max_states: .Some(3_000_000), deadlock: false }).verdict
+}
+
+test "no query reads deleted objects, misses an old revocation or goes back in time" { reader(.None).assert_proved() }
+
+test "every planted lease bug is caught" {
+    for (bug, rule) in [
+        (LeaseBug.CountFromReply, "missed revocation"), (LeaseBug.TakeOlderAnswer, "went back"), (LeaseBug.SkipLastCheck, "read deleted"),
+        (LeaseBug.IgnoreStaleAcls, "missed revocation"), (LeaseBug.RenewWithoutReading, "missed revocation"),
+    ] {
+        verify.breaks(std.text.show(bug), reader(bug), kind: .Some(.Custom(rule.clone()))).assert_caught()
+    }
+}
+
+test "a read of the client's own write waits for its commit" {
+    let v = RootView { seq: at(7), sent_ns: 1_000 }
+    // Milliseconds instead of nanoseconds, to keep the numbers short.
+    let rules = MILLIS
+    assert v.readiness(1_100, Freshness { acls: true, min_seq: at(7) }, rules) == .Go
+    assert v.readiness(1_100, Freshness { acls: true, min_seq: at(8) }, rules) == .CheckFirst
+    assert v.readiness(1_100, Freshness { acls: true, asked_since_ns: .Some(1_050) }, rules) == .CheckFirst
+    assert v.readiness(2_500, Freshness { acls: true }, rules) == .GoAndCheck
+    assert v.readiness(6_000, Freshness { acls: true }, rules) == .CheckFirst
+    assert v.readiness(6_000, Freshness { acls: false }, rules) == .GoAndCheck
+}
+
+test "the client's deadline and the lease stop a query with different answers" {
+    let p = RootView { seq: at(1), sent_ns: 0 }.pin(45_000, 90_000, MILLIS)
+    assert p.until_ns() == 60_000
+    assert p.stopped(59_999) == .None
+    assert p.stopped(60_000) == .Some(.Expired)
+    let q = RootView { seq: at(1), sent_ns: 0 }.pin(100, 50, MILLIS)
+    assert q.stopped(150) == .Some(.Deadline)
+}

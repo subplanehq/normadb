@@ -1,0 +1,67 @@
+/// `blood bench -k bench_hop`. One shard with 1M relations, asked through the real permission check, with everything
+/// visible. Blocks come from memory and are copied, so this is the cost of reading, checking and merging only.
+namespace norma.graph
+
+priv const RELATIONS: u64 = 1_000_000
+priv const NODES: u64 = 200_001
+
+priv layer norma.core.Blocks.Bytes(objects: Vec<Vec<u8>>): norma.core.Blocks {
+    fn section(_ns: str, object: norma.core.ObjectRef, x: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } { Shared.new(objects[object.id.n].view_of()[x.at..x.at + x.len].to_vec()) }
+    fn whole(_ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } { Shared.new(objects[object.id.n].clone()) }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+@overflow(wrap) priv fn scramble(a: u64) -> u64 { let x = a * 0x9E3779B97F4A7C15; x = (x ^ (x >> 29)) * 0xBF58476D1CE4E5B9; x ^ (x >> 32) }
+
+/// Node 0 has 80,000 relations of type 0. The others share the rest evenly.
+priv fn entries(reverse: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..RELATIONS {
+        let source = if i < 80_000 { 0u64 } else { 1 + scramble(i) % 200_000 }
+        let target = 1 + scramble(i + 7_000_000) % 200_000
+        let kind = if i < 80_000 { 0u32 } else { (scramble(i + 3) % 4).to_u32() }
+        let (start, node) = if reverse { (target, source) } else { (source, target) }
+        let edge = norma.core.Edge { node: norma.core.RecNo.of(node), relation: norma.core.RecNo.of(NODES + i), score: (scramble(i + 5) % 1000).to_f32() / 1000.0, tie: scramble(i) }
+        out.push(Entry { key: Key { start: norma.core.RecNo.of(start), relation: norma.core.RelationNo { n: kind } }, edge, acl: norma.core.AclNo { n: 1 }, valid: ALWAYS })
+    }
+    out
+}
+
+priv fn hops(mut b: std.perf.Bencher, nodes: Vec<norma.core.RecNo>) -> u64 {
+    let objects: Vec<Vec<u8>> = []
+    let parts: Vec<norma.core.Part> = []
+    let shard = norma.core.ShardNo { n: 0 }
+    for kind in [norma.core.PartKind.RelationsOut, .RelationsIn] {
+        for built in part_of(kind, shard, entries(kind == .RelationsIn), PageLen(PAGE_LEN)) {
+            let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 0 }, n: objects.len() }
+            let bytes = norma.core.seal(.Part, built.bytes)
+            let object = norma.core.ObjectRef { id, len: bytes.len(), digest: norma.core.Digest { hi: 0, lo: 0 } }
+            objects.push(bytes)
+            let directory = norma.core.Section { at: built.directory.at + norma.core.ENVELOPE_LEN, ..built.directory }
+            parts.push(norma.core.Part { kind, shard, job: norma.core.JobNo { n: 1 }, object, directory, rows: built.rows, first: built.first, last: built.last, cluster: .None, space: "", mask: .None, text: built.text })
+        }
+    }
+    let view = norma.core.ShardView { namespace_name: "b", shard, seq: norma.core.Seq { n: 1 }, settings: norma.core.Settings { spaces: [] }, parts, clusters: [], tail: [], blocks: [b for b in 0u32..19], tail_acls: norma.core.TailAcls.new() }
+    let column = norma.core.AclColumn.new()
+    for i in 0..NODES + RELATIONS { column.set(norma.core.RecNo.of(i), norma.core.AclNo { n: 1 }) }
+    let mine = norma.core.AclSet.from_words([2])
+    let hidden = norma.core.RecordSet.new()
+    let steps: Vec<norma.core.Step> = []
+    for n in 0u32..4 { for reverse in [false, true] { steps.push(norma.core.Step { relation: norma.core.RelationNo { n }, reverse }) } }
+    let ask = norma.core.HopAsk { nodes: nodes.clone(), steps, per_node: 20, budget: 100_000, at: .None }
+    let sum: u64 = 0
+    provide { norma.core.Blocks.Bytes(objects), norma.core.Timer.Sim(1), norma.core.GraphIndex.Live } {
+        while b.step() {
+            let scope = norma.core.Scope.head(.Some(mine), norma.core.Acls.of(column, view.tail_acls), hidden)
+            let r: Option<norma.core.HopReply> = try { norma.core.GraphIndex.hop(view, ask, scope, norma.core.Deadline { at_ns: std.i64.MAX })? }
+            let h: Option<Hop> = try { merge(ask, [r ?? norma.core.HopReply.default()])? }
+            if h is .Some(x) { sum = sum.wrapping_add(x.read) }
+        }
+    }
+    sum
+}
+
+/// 100 ordinary nodes: a second hop with the default number of intermediates.
+pub fn bench_hop_100_nodes(mut b: std.perf.Bencher) -> u64 { hops(mut b, [norma.core.RecNo.of(1 + scramble(i) % 200_000) for i in 0u64..100]) }
+/// One node with 80,000 relations.
+pub fn bench_hop_hub(mut b: std.perf.Bencher) -> u64 { hops(mut b, [norma.core.RecNo.of(0)]) }
