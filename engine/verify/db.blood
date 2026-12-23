@@ -54,7 +54,7 @@ priv fn RefState.commit(mut x: RefState, r: Request, move next: State) -> Answer
     x.before = std.mem.replace(mut x.now, move next)
     if !(x.flaw is .CommitNumberRepeats && x.seq % 9 == 8) { x.seq += 1 }
     x.seqs.insert(r.id.clone(), x.seq)
-    .Done { seq: x.seq, replayed: .Some(false) }
+    .Done { seq: .Some(x.seq), replayed: .Some(false) }
 }
 
 /// Puts the planted bug into a commit that would otherwise be right.
@@ -98,7 +98,7 @@ priv fn RefState.spoil(x: RefState, r: Request, mut next: State) {
 
 priv fn RefState.send(mut x: RefState, r: Request) -> Answer {
     if x.now.done.contains(r.id) && !(x.flaw is .RetryAppliedAgain) {
-        return .Done { seq: x.seqs.get_cloned(r.id) ?? x.seq, replayed: .Some(true) }
+        return .Done { seq: .Some(x.seqs.get_cloned(r.id) ?? x.seq), replayed: .Some(true) }
     }
     let asked: Request = r.clone()
     if x.flaw is .PurgeAcceptsOldWrites { asked.base = x.seq }

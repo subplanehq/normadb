@@ -3,7 +3,7 @@
 ///     api URL SEED STEPS
 ///     api URL SEED twins
 ///
-/// With `twins`, checks instead that hidden records change no answer. Each seed gets a namespace of its own, with a random name. The API key, if any, comes from `NORMA_KEY`.
+/// Odd seeds send some writes in `fast` mode. With `twins`, checks instead that hidden records change no answer. Each seed gets a namespace of its own, with a random name. The API key, if any, comes from `NORMA_KEY`.
 /// Whoever starts this may kill the server and start it again meanwhile. That must not change a verdict.
 namespace norma.verify.api
 
@@ -41,7 +41,7 @@ pub fn main() -> u8 {
         let seed: u64 = (try std.num.parse_u64(args[1])).ok() ?? 0
         let steps: u64 = (try std.num.parse_u64(args[2])).ok() ?? 100
         let id: str = norma.core.Timer.random().to_hex()
-        let t: Target = Target { base: args[0].clone(), ns: "verify-$id", key: std.sys.Env.var("NORMA_KEY") ?? "" }
+        let t: Target = Target { base: args[0].clone(), ns: "verify-$id", fast: seed % 2 == 1, key: std.sys.Env.var("NORMA_KEY") ?? "" }
         let met: Set<str> = Set.new()
         provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
             let bad: Vec<str> = if args[2] == "twins" { twins(t, seed) } else { run(t, seed, steps, mut met) }

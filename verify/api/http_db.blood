@@ -10,6 +10,8 @@ pub struct Target {
     pub key: str = "",
     /// The caller's groups, separated by commas.
     pub groups: Option<str> = .None,
+    /// Sends a third of the writes in `fast` mode.
+    pub fast: bool = false,
 }
 
 /// What the workload's records need.
@@ -75,6 +77,10 @@ priv fn number_in(body: [u8], name: str) -> Option<u64> {
     try { std.json.Cursor.new(body).opt_u64(name)? } catch { std.json.Bad { .. } => .None }
 }
 
+priv fn text_in(body: [u8], name: str) -> str {
+    try { std.json.Cursor.new(body).opt_str(name)? ?? "" } catch { std.json.Bad { .. } => "" }
+}
+
 priv fn flag_in(body: [u8], name: str) -> Option<bool> {
     try { std.json.Cursor.new(body).opt_bool(name)? } catch { std.json.Bad { .. } => .None }
 }
@@ -108,12 +114,13 @@ pub fn wire_id(id: str) -> str {
     "${p[0]}/${p[1]}%2F${p[2]}/${p[3]}%2F${p[4]}"
 }
 
-pub fn write_body(id: str, base: u64, branch: str, edits: [norma.verify.Edit]) -> str {
+pub fn write_body(id: str, base: u64, branch: str, edits: [norma.verify.Edit], fast: bool) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("request_id", id)
     w.field_str("branch", branch)
     w.field_u64("base", base)
+    if fast { w.field_str("mode", "fast") }
     w.key("operations")
     w.begin_array()
     for e in edits {
@@ -185,13 +192,13 @@ priv fn put_place(mut w: std.json.Writer, p: norma.verify.Place) {
 }
 
 /// Method, path and body of a request, except for merges.
-pub fn request_of(ns: str, r: norma.verify.Request) -> (http.Method, str, str) {
+pub fn request_of(ns: str, r: norma.verify.Request, fast: bool) -> (http.Method, str, str) {
     let at: str = "/v1/ns/$ns"
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("request_id", r.id)
     let path: str = match r.act {
-        .Write { branch, edits } => return (.Post, "$at/write", write_body(r.id, r.base, branch, edits)),
+        .Write { branch, edits } => return (.Post, "$at/write", write_body(r.id, r.base, branch, edits, fast)),
         .Drop { name } => return (.Delete, "$at/branches/$name?request_id=${r.id}", ""),
         .Release { name } => return (.Delete, "$at/snapshots/$name?request_id=${r.id}", ""),
         .Fork { name, from } => {
@@ -253,6 +260,12 @@ priv fn merge(t: Target, id: str, name: str, down: bool, memory: Shared<Mutex<Me
         if body.len() == 0 {
             let (own, parent): (u64, str) = match look_up(t, name) { .Ok(x) => x.clone(), .Err(e) => return e }
             let (other, _): (u64, str) = match look_up(t, parent) { .Ok(x) => x.clone(), .Err(e) => return e }
+            // Invariant 18: versions that nobody could have reviewed are refused.
+            if own > 0 && other > 0 {
+                let guess: Reply = call(t, .Post, "/v1/ns/${t.ns}/branches/$name/merge", merge_body("$id-early", down, if down { other + 1 } else { own }, if down { own } else { other + 1 }))
+                let refused: bool = match guess { .Good { .. } => false, .Bad { code } => code == "version_changed", .Open => true }
+                if !refused { return .Bad { code: "a merge of versions that don't exist wasn't refused with version_changed" } }
+            }
             body = if down { merge_body(id, true, other, own) } else { merge_body(id, false, own, other) }
             Shared.with_mutex(memory, { mut m => m.merges.insert(id.clone(), body.clone()) })
         }
@@ -293,7 +306,7 @@ pub layer Http(move t: Target): norma.verify.Db, Notes needs { http.Client, norm
     fn send(r: norma.verify.Request) -> norma.verify.Answer {
         let got: Reply = match r.act {
             .Merge { name, down } => merge(t, r.id, name, down, memory),
-            _ => { let (method, path, body) = request_of(t.ns, r); call(t, method, path, body) },
+            _ => { let (method, path, body) = request_of(t.ns, r, t.fast && std.hash.fnv1a(std.bytes.of_str(r.id)) % 3 == 0); call(t, method, path, body) },
         }
         Shared.with_mutex(memory, { mut m => m.sent += 1 })
         match got {
@@ -309,15 +322,18 @@ pub layer Http(move t: Target): norma.verify.Db, Notes needs { http.Client, norm
                 },
             },
             .Good { body } => {
-                let seq: Result<u64, str> = match r.act {
-                    .Write { .. } | .Merge { .. } => match number_in(body, "seq") { .Some(s) => .Ok(s), .None => .Err("no seq in the answer to $r") },
-                    _ => seq_of(t, r.id),
+                let seq: Result<Option<u64>, str> = match r.act {
+                    .Write { .. } | .Merge { .. } => {
+                        let s: Option<u64> = number_in(body, "seq")
+                        if s is .None && !(t.fast && text_in(body, "status") == "confirmed") { .Err("no seq in the answer to $r") } else { .Ok(s) }
+                    },
+                    _ => match seq_of(t, r.id) { .Ok(s) => .Ok(.Some(s)), .Err(e) => .Err(e.clone()) },
                 }
                 match seq {
                     .Ok(s) => {
                         Shared.with_mutex(memory, { mut m => {
                             m.open.retain { id => id != r.id }
-                            if r.act is .Write { branch, .. } { m.heads.insert(branch.clone(), std.num.max(s, m.heads.get(branch) ?? 0)) }
+                            if r.act is .Write { branch, .. } { m.heads.insert(branch.clone(), std.num.max(s ?? 0, m.heads.get(branch) ?? 0)) }
                             if r.act is .Drop { name } { let _ = m.heads.remove(name) }
                         } })
                         .Done { seq: s, replayed: flag_in(body, "replayed") }

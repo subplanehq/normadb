@@ -7,8 +7,9 @@ namespace norma.verify
 
 @derive(Eq, Show)
 pub enum Answer {
-    /// `replayed` is `None` if the answer doesn't say whether the request had been applied before.
-    Done { seq: u64, replayed: Option<bool> },
+    /// `seq` is `None` for a write that is confirmed before its commit, in `fast` mode. `replayed` is
+    /// `None` if the answer doesn't say whether the request had been applied before.
+    Done { seq: Option<u64>, replayed: Option<bool> },
     Refused(Why),
     /// A timeout, a reset or a `5xx`.
     Unknown,
@@ -88,12 +89,12 @@ pub fn Worlds.answered(mut w: Worlds, r: Request, a: Answer) {
             for s in w.states {
                 // Applied before, or now. If the engine says which, it must be right.
                 if replayed is .Some(x) && s.done.contains(r.id) != x { continue }
-                if (try s.apply(r, seq)) is .Ok(next) && !left.contains(next) { left.push(next) }
+                if (try s.apply(r, seq ?? w.newest + 1)) is .Ok(next) && !left.contains(next) { left.push(next) }
             }
             if left.is_empty() { w.fault("confirmed a request that can't have been applied that way: $r"); return }
-            if replayed == .Some(false) && seq <= w.newest { w.fault("commit $seq came after commit ${w.newest}: $r"); return }
+            if replayed == .Some(false) && seq is .Some(x) && x <= w.newest { w.fault("commit $x came after commit ${w.newest}: $r"); return }
             w.states = left
-            w.learn(seq)
+            w.learn(seq ?? 0)
             w.close(r.id)
             w.confirmed.push(r.id.clone())
         },
