@@ -1,0 +1,7 @@
+# perms strict 10000000 200 (2026-12-23)
+passages=3000000 terms=60 rarest_df=301 commonest_df=753681 queries=200
+  groups=1 median_visible=298207 default p50=4.781 p99=22.852 ms | strict adds p50=1.090 p99=2.957 ms | same top 10 in order=49% same first=98% shared top-10 results=97%
+  groups=10 median_visible=324238 default p50=5.000 p99=19.405 ms | strict adds p50=1.060 p99=2.754 ms | same top 10 in order=45% same first=97% shared top-10 results=98%
+  groups=100 median_visible=617582 default p50=5.834 p99=22.087 ms | strict adds p50=1.221 p99=2.917 ms | same top 10 in order=53% same first=98% shared top-10 results=98%
+  groups=1000 median_visible=2052697 default p50=7.519 p99=27.029 ms | strict adds p50=1.496 p99=3.529 ms | same top 10 in order=79% same first=99% shared top-10 results=99%
+max_rss_mb=158 elapsed=13.31s

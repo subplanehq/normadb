@@ -1,0 +1,48 @@
+# perms leak 20000, then perms plant 1000 (2026-12-23), untimed, shared lock
+worlds=20000 caller_snapshots=600000 with_hidden_records=596238 answers_compared=6000000 of_which_errors=1973436 permission_changes_seen_by_a_caller=113077 cache_hits=6423717
+different answers: 0
+default ranking, text queries only: compared=60000 different answers=59115 different order=12427
+~/.cache/normadb-spikes/05/perms leak 20000  12.06s user 0.00s system 99% cpu 12.101 total
+caught in world 1: BM25 statistics from all records
+    world 1: real `text 84603041:1.438581735184456 730954790:1.3186999239190849 259775047:0.862439296040154 857132883:0.6337566830587322 more=false count=4 facets=1:3,2:1, explain plan=index permitted=13 candidates=4 df=5,7,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+caught in world 1: counts include hidden records
+    world 1: real `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=9 facets=1:3,2:1, explain plan=scan permitted=4 candidates=9 df=3,3,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+caught in world 1: facets include hidden records
+    world 1: real `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:4,2:2, explain plan=scan permitted=4 candidates=4 df=3,3,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+caught in world 1: explain counts candidates before the check
+    world 1: real `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=9 df=3,3,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+caught in world 1: 'forbidden' instead of 'not found'
+    world 1: real `error: forbidden` reference `error: not found`
+caught in world 1: expansion passes through a hidden node
+    world 1: real `rank 84603041:210204 512144883:414803 631367126:36124 857132883:12041 883027589:326813` reference `rank 84603041:1000000`
+caught in world 1: only the destination is checked, not the relation
+    world 1: real `expand followed=3 259775047:600:938873836 604213252:36:938873836 857132883:6:426372764` reference `expand followed=2 259775047:600:938873836 604213252:36:938873836`
+caught in world 1: hidden relations use up the limit
+    world 1: real `expand followed=2 402791963:16:114160142 857132883:400:114160142` reference `expand followed=3 259775047:4:426372764 402791963:16:114160142 857132883:400:114160142`
+caught in world 1: permission cache ignores the rule version
+    world 1: real `text 84603041:1.0498221244986776 857132883:0.7549127709068711 259775047:0.3566749439387324 730954790:0.32969952801059305 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,2,` reference `text 84603041:1.2926347603181547 512144883:1.2926347603181547 857132883:0.8385070424351202 259775047:0.5304657867752492 more=true count=5 facets=0:1,1:3,2:1, explain plan=scan permitted=7 candidates=5 df=4,3,`
+caught in world 1: old snapshots ignore current permissions
+    world 1: real `text 604213252:1.5260050013604882 259775047:1.340186651204622 857132883:0.9677497033054203 84603041:0.4593172205151497 more=true count=6 facets=0:1,1:3,2:2, explain plan=scan permitted=8 candidates=6 df=3,5,` reference `text 259775047:1.6028504929255738 857132883:1.1797936671796891 84603041:0.5304657867752492 512144883:0.5304657867752492 more=true count=5 facets=0:1,1:3,2:1, explain plan=scan permitted=7 candidates=5 df=2,4,`
+caught in world 3: deny rules ignored
+    world 3: real `text 206085212:1.6741688990156984 276580916:1.6741688990156984 908982152:1.6741688990156984 820238448:1.1328599570268914 more=true count=8 facets=0:1,1:5,2:2, explain plan=index permitted=13 candidates=8 df=6,5,` reference `text 276580916:1.7559004558731324 908982152:1.7559004558731324 779970888:0.9894359711666063 366508204:0.7164881170516804 more=false count=4 facets=0:1,1:1,2:2, explain plan=scan permitted=8 candidates=4 df=3,3,`
+caught in world 1: score ties broken by record number
+    world 1: real `hybrid 730954790:0.032266458495966696 259775047:0.032266458495966696 857132883:0.031754032258064516 84603041:0.016129032258064516` reference `hybrid 259775047:0.032266458495966696 730954790:0.032266458495966696 857132883:0.031754032258064516 84603041:0.016129032258064516`
+caught in world 1: PageRank degree counts hidden relations
+    world 1: real `rank 84603041:65848 512144883:98068` reference `rank 84603041:258374 512144883:741624`
+caught in world 1: permissions applied after the top k
+    world 1: real `text 84603041:0.7133498878774648 730954790:0.6593990560211861 more=true count=9 facets=0:2,1:4,2:3, explain plan=scan permitted=4 candidates=9 df=3,3,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+caught in world 1: 'more results' counts hidden matches
+    world 1: real `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=true count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+caught in world 1: a record without an ACL is public
+    world 1: real `text 84603041:1.0210344671413725 730954790:0.9383967854482755 857132883:0.5598161080571258 259775047:0.5105172335706862 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=5 candidates=4 df=3,3,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+caught in world 3: a long group list is cut
+    world 3: real `text 908982152:1.9601304369753705 366508204:0.9477525116935177 779970888:0.9093464305029147 353118089:0.7373079166239849 more=false count=4 facets=1:2,2:2, explain plan=scan permitted=7 candidates=4 df=2,3,` reference `text 276580916:1.7559004558731324 908982152:1.7559004558731324 779970888:0.9894359711666063 366508204:0.7164881170516804 more=false count=4 facets=0:1,1:1,2:2, explain plan=scan permitted=8 candidates=4 df=3,3,`
+caught in world 1: 'ambiguous' because of a hidden namesake
+    world 1: real `alias ambiguous 857132883` reference `alias 857132883`
+caught in world 1: a write error tells hidden from missing
+    world 1: real `error: no write access to 604213252` reference `error: unknown node 604213252`
+caught in world 1: path length counts hidden nodes
+    world 1: real `path length=3 ? ? 730954790` reference `path none`
+caught in world 1: record numbers in results
+    world 1: real `text 84603041:0.7133498878774648#9 730954790:0.6593990560211861#4 857132883:0.38845785973525315#13 259775047:0.3566749439387324#10 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,` reference `text 84603041:0.7133498878774648 730954790:0.6593990560211861 857132883:0.38845785973525315 259775047:0.3566749439387324 more=false count=4 facets=1:3,2:1, explain plan=scan permitted=4 candidates=4 df=3,3,`
+planted=21 missed=0

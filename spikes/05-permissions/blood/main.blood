@@ -1,0 +1,35 @@
+/// Commands: `build`, `expand`, `change`, `strict`, `list`, `leak` and `plant`. See PROTOCOL.md.
+namespace perms
+
+pub fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => {} } }
+
+pub fn num(a: Vec<str>, i: u64, or: u64) -> u64 { std.num.parse_u64(a.get_cloned(i) ?? "") ?? or }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    match a.get_cloned(0) ?? "" {
+        "build" => provide { std.tasks.PoolTasks } { perms.bench.build_cost(num(a, 1, 10000000), num(a, 2, 1000)) },
+        "expand" => perms.expand.run(num(a, 1, 10000000), num(a, 2, 500)),
+        "change" => perms.change.run(num(a, 1, 10000000)),
+        "strict" => perms.strict.run(num(a, 1, 10000000), num(a, 2, 200)),
+        "leak" => perms.worlds.leak(num(a, 1, 1000)),
+        "plant" => perms.worlds.plant(num(a, 1, 1000)),
+        "list" => perms.list.run(num(a, 1, 10000000), num(a, 2, 1000)),
+        _ => { say("unknown command\n"); return 2 },
+    }
+    0
+}
+
+pub fn ms(ns: u64) -> str {
+    let u = ns / 1000
+    let frac = "${u % 1000}"
+    while frac.len() < 3 { frac = "0$frac" }
+    "${u / 1000}.$frac"
+}
+
+/// Nearest-rank percentile.
+pub fn pct(mut xs: Vec<u64>, p: u64) -> u64 {
+    xs.sort()
+    let k = (xs.len() * p + 99) / 100
+    xs[std.num.max(k, 1) - 1]
+}

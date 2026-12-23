@@ -1,0 +1,4 @@
+# perms list 10000000 1000 (2026-12-23)
+shape=shared index_bytes=40800008 median_listed=9948 wrong=0 sink=0 p50=0.031 p99=0.037 ms
+shape=independent index_bytes=68227068 median_listed=10000 wrong=0 sink=0 p50=0.468 p99=0.824 ms
+max_rss_mb=773 elapsed=5.57s

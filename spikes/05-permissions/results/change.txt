@@ -1,0 +1,18 @@
+# perms change 10000000 (2026-12-23)
+records=10000000 changed=1000000
+add a group to 1983 ACLs: 1000207 records
+  A group bitmaps: 0.133 ms, 1254 KB, 1 bitmaps changed
+  B labels: 249.398 ms, 101915 KB, 30957985 labels written
+  C ACL numbers: 2.234 ms, 2007 KB, of which column 0 KB
+  disagreements between A and C: 0
+give 1 ACL to a run of records: 1000000 records
+  A group bitmaps: 55.127 ms, 516 KB, 9426 bitmaps changed
+  B labels: 10.529 ms, 6480 KB, 1143282 labels written
+  C ACL numbers: 3.887 ms, 6193 KB, of which column 4194 KB
+  disagreements between A and C: 0
+give 1 ACL to scattered records: 1000000 records
+  A group bitmaps: 173.057 ms, 62996 KB, 9992 bitmaps changed
+  B labels: 251.865 ms, 95928 KB, 27964273 labels written
+  C ACL numbers: 8.100 ms, 42107 KB, of which column 40108 KB
+  disagreements between A and C: 0
+max_rss_mb=599 elapsed=2.48s

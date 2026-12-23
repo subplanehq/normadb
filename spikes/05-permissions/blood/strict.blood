@@ -1,0 +1,121 @@
+/// BM25 with statistics from the whole namespace (default) or from permitted passages only (strict).
+/// Postings are scored exhaustively. There is no top-k pruning, so the default is slower than a real engine.
+namespace perms.strict
+
+priv const TERMS: u64 = 60
+
+struct Text { lists: Vec<Vec<u32>>, tfs: Vec<Vec<u8>>, len: Vec<u16>, first: u64, docs: u64 }
+
+/// Half of the terms are "topic" terms, 5 times as common in one tenth of the ACLs.
+priv fn build_text(w: perms.world.World, mut r: perms.world.Rng) -> Text {
+    let first = w.n / 10
+    let docs = w.n * 3 / 10
+    let t = Text { lists: [], tfs: [], len: [], first, docs }
+    for _ in 0..docs { t.len.push((50 + r.below(350)).to_u16()) }
+    for k in 0..TERMS {
+        // Share of passages from 0.01% to 30%, evenly spaced on a log scale.
+        let p = 0.0001 * std.f64.exp(k.to_f64() / (TERMS - 1).to_f64() * std.f64.ln(3000.0))
+        let topic = k % 2 == 1
+        let ids: Vec<u32> = []
+        let tf: Vec<u8> = []
+        for d in 0..docs {
+            let q = p
+            if topic { q = if perms.world.mix(w.acl[first + d].to_u64() * 64 + k) % 10 == 0 { p * 5.0 } else { p * 0.56 } }
+            if r.unit() < q { ids.push(d.to_u32()); tf.push((1 + r.below(3) * r.below(3)).to_u8()) }
+        }
+        t.lists.push(ids)
+        t.tfs.push(tf)
+    }
+    t
+}
+
+struct Stats { n: f64, avg: f64, df: Vec<f64> }
+
+priv fn better(a: (f64, u32), b: (f64, u32)) -> bool { a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+/// Merges the term lists by passage number. Checks permission before scoring. Returns the top 10.
+priv fn search(w: perms.world.World, t: Text, ok: [u64], q: [u64], st: Stats) -> Vec<(f64, u32)> {
+    let pos: Vec<u64> = Vec.filled(q.len(), 0)
+    let idf: Vec<f64> = []
+    for d in st.df { idf.push(std.f64.ln(1.0 + (st.n - d + 0.5) / (d + 0.5))) }
+    let top: Vec<(f64, u32)> = []
+    loop {
+        let d = perms.world.NONE
+        for i in 0..q.len() { if pos[i] < t.lists[q[i]].len() { d = std.num.min(d, t.lists[q[i]][pos[i]]) } }
+        if d == perms.world.NONE { break }
+        let see = perms.world.has(ok, w.acl[t.first + d.to_u64()].to_u64())
+        let score: f64 = 0.0
+        for i in 0..q.len() {
+            if pos[i] < t.lists[q[i]].len() && t.lists[q[i]][pos[i]] == d {
+                if see {
+                    let tf = t.tfs[q[i]][pos[i]].to_f64()
+                    score += idf[i] * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * t.len[d.to_u64()].to_f64() / st.avg))
+                }
+                pos[i] += 1
+            }
+        }
+        if !see { continue }
+        let x = (score, d)
+        if top.len() == 10 && !better(x, top[9]) { continue }
+        if top.len() == 10 { top[9] = x } else { top.push(x) }
+        let i = top.len() - 1
+        while i > 0 && better(top[i], top[i - 1]) { let y = top[i - 1]; top[i - 1] = top[i]; top[i] = y; i -= 1 }
+    }
+    top
+}
+
+pub fn run(n: u64, queries: u64) needs { std.sys.Stdio } {
+    let r = perms.world.Rng { s: 20261223 }
+    let w = perms.world.build(n, true, mut r)
+    let t = build_text(w, mut r)
+    let ix = perms.bench.acl_index(w)
+    // Per ACL: number of passages and their total length. Stored with the snapshot.
+    let docs: Vec<u64> = Vec.filled(w.acls(), 0)
+    let lens: Vec<u64> = Vec.filled(w.acls(), 0)
+    let total: u64 = 0
+    for d in 0..t.docs { let a = w.acl[t.first + d].to_u64(); docs[a] += 1; lens[a] += t.len[d].to_u64(); total += t.len[d].to_u64() }
+    perms.say("passages=${t.docs} terms=$TERMS rarest_df=${t.lists[0].len()} commonest_df=${t.lists[TERMS - 1].len()} queries=$queries\n")
+    for k in [1u64, 10, 100, 1000] {
+        let base: Vec<u64> = []
+        let add: Vec<u64> = []
+        let same: u64 = 0
+        let first_same: u64 = 0
+        let kept: u64 = 0
+        let of: u64 = 0
+        let seen: Vec<u64> = []
+        for qn in 0..queries {
+            let who = perms.world.caller(k, mut r)
+            let ok: Vec<u64> = Vec.filled(ix.allow.blocks * 1024, 0)
+            perms.bench.run(ix, who, mut ok)
+            let q: Vec<u64> = []
+            while q.len() < 4 { let x = r.below(TERMS); if !q.contains(x) { q.push(x) } }
+            let all = Stats { n: t.docs.to_f64(), avg: total.to_f64() / t.docs.to_f64(), df: [] }
+            for x in q { all.df.push(t.lists[x].len().to_f64()) }
+            let s = std.perf.now_ns()
+            let a = search(w, t, ok, q, all)
+            base.push(std.perf.now_ns() - s)
+            s = std.perf.now_ns()
+            let nd: u64 = 0
+            let nl: u64 = 0
+            for i in 0..ok.len() {
+                let x = ok[i]
+                while x != 0 { let j = i * 64 + std.u64.trailing_zeros(x); nd += docs[j]; nl += lens[j]; x &= x - 1 }
+            }
+            let mine = Stats { n: nd.to_f64(), avg: nl.to_f64() / std.num.max(nd, 1).to_f64(), df: [] }
+            for x in q {
+                let c: u64 = 0
+                for d in t.lists[x] { if perms.world.has(ok, w.acl[t.first + d.to_u64()].to_u64()) { c += 1 } }
+                mine.df.push(c.to_f64())
+            }
+            add.push(std.perf.now_ns() - s)
+            seen.push(nd)
+            let b = search(w, t, ok, q, mine)
+            let equal = a.len() == b.len()
+            for i in 0..a.len() { if equal && a[i].1 != b[i].1 { equal = false } }
+            if equal { same += 1 }
+            if a.len() > 0 && a[0].1 == b[0].1 { first_same += 1 }
+            for x in a { of += 1; for y in b { if x.1 == y.1 { kept += 1 } } }
+        }
+        perms.say("  groups=$k median_visible=${perms.pct(mut seen, 50)} default p50=${perms.ms(perms.pct(mut base, 50))} p99=${perms.ms(perms.pct(mut base, 99))} ms | strict adds p50=${perms.ms(perms.pct(mut add, 50))} p99=${perms.ms(perms.pct(mut add, 99))} ms | same top 10 in order=${same * 100 / queries}% same first=${first_same * 100 / queries}% shared top-10 results=${kept * 100 / of}%\n")
+    }
+}

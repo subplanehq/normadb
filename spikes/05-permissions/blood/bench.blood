@@ -1,0 +1,161 @@
+/// Building an uncached permitted set.
+namespace perms.bench
+
+priv const FLUSH: u64 = 3145728
+
+/// Reads 24 MB of other data, to push the stored structures out of the CPU cache.
+pub fn flush(junk: [u64]) -> u64 { let s: u64 = 0; for i in 0..junk.len() / 8 { s ^= junk[i * 8] }; s }
+
+pub struct Index { pub allow: perms.world.Postings, pub deny: perms.world.Postings }
+
+pub fn index(sets_over: u64, dense: u64, a: perms.world.Pairs, d: perms.world.Pairs) -> Index {
+    Index {
+        allow: perms.world.postings(perms.world.GROUPS, sets_over, dense, a.set, a.member),
+        deny: perms.world.postings(perms.world.GROUPS, sets_over, dense, d.set, d.member),
+    }
+}
+
+pub fn acl_index(w: perms.world.World) -> Index { index(w.acls(), 1024, perms.world.acl_pairs(w, false), perms.world.acl_pairs(w, true)) }
+pub fn record_index(w: perms.world.World, dense: u64) -> Index { index(w.n, dense, perms.world.record_pairs(w, false), perms.world.record_pairs(w, true)) }
+
+pub fn run(ix: Index, groups: [u16], mut out: Vec<u64>) {
+    let n = out.len()
+    perms.world.unite(ix.allow, ix.deny, groups, mut out.slice_mut(0, n), 0, ix.allow.blocks)
+}
+
+/// `Roaring` for each group, from pairs that ascend by member.
+pub fn roarings(p: perms.world.Pairs) -> Vec<bitmap.Roaring> {
+    let lists: Vec<Vec<u32>> = []
+    for _ in 0..perms.world.GROUPS { lists.push([]) }
+    for i in 0..p.set.len() { lists[p.set[i].to_u64()].push(p.member[i]) }
+    let out: Vec<bitmap.Roaring> = []
+    for l in lists { out.push(bitmap.Roaring.from_sorted(l)) }
+    out
+}
+
+priv fn roar(allow: Vec<bitmap.Roaring>, deny: Vec<bitmap.Roaring>, groups: [u16]) -> bitmap.Roaring {
+    let best: u64 = 0
+    for g in groups { if allow[g.to_u64()].container_count() > allow[best].container_count() { best = g.to_u64() } }
+    let acc = allow[best].clone()
+    let no = bitmap.Roaring.new()
+    for g in groups {
+        if g.to_u64() != best { acc.union_with(allow[g.to_u64()]) }
+        no.union_with(deny[g.to_u64()])
+    }
+    acc.difference_with(no)
+    acc
+}
+
+/// Record bitmap from the set of permitted ACLs: one lookup per record.
+@overflow(wrap)
+pub fn spread(acl: [u32], ok: [u64], mut out: [u64]) {
+    for i in 0..acl.len() / 64 {
+        let block = acl[i * 64..i * 64 + 64]
+        let word: u64 = 0
+        for j in 0..64 { let a = block[j].to_u64(); word |= (((ok[a >> 6] >> (a & 63)) & 1) << j) }
+        out[i] = word
+    }
+    let done = acl.len() / 64 * 64
+    if done < acl.len() {
+        let word: u64 = 0
+        for j in done..acl.len() { if perms.world.has(ok, acl[j].to_u64()) { word |= (1 << (j - done)) } }
+        out[done / 64] = word
+    }
+}
+
+priv fn count_records(w: perms.world.World, ok: [u64]) -> u64 {
+    let t: u64 = 0
+    for i in 0..ok.len() {
+        let x = ok[i]
+        while x != 0 { t += w.acl_count[i * 64 + std.u64.trailing_zeros(x)].to_u64(); x &= x - 1 }
+    }
+    t
+}
+
+pub fn callers(k: u64, n: u64, mut r: perms.world.Rng) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    for _ in 0..n {
+        let size = if k == 0 { std.f64.exp(r.unit() * std.f64.ln(1000.0)).to_u64() } else { k }
+        out.push(perms.world.caller(size, mut r))
+    }
+    out
+}
+
+pub fn build_cost(n: u64, reps: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let junk: Vec<u64> = Vec.filled(FLUSH, 1)
+    for shared in [true, false] {
+        let t0 = std.perf.now_ns()
+        let r = perms.world.Rng { s: 20261223 }
+        let w = perms.world.build(n, shared, mut r)
+        let pa = perms.world.record_pairs(w, false)
+        let pd = perms.world.record_pairs(w, true)
+        let labels = pa.set.len()
+        let ra = roarings(pa)
+        let rd = roarings(pd)
+        let roar_bytes: u64 = 0
+        for x in ra { roar_bytes += x.portable_size() }
+        for x in rd { roar_bytes += x.portable_size() }
+        let a1 = index(n, 4096, pa, pd)
+        let a2 = index(n, 512, pa, pd)
+        let c = acl_index(w)
+        let shape = if shared { "shared" } else { "independent" }
+        perms.say("shape=$shape records=$n acls=${w.acls()} labels=$labels largest_group=${ra[1].len()} setup_ms=${(std.perf.now_ns() - t0) / 1000000}\n")
+        perms.say("  bytes: A_roaring=$roar_bytes A_ours_4096=${a1.allow.bytes() + a1.deny.bytes()} A_ours_512=${a2.allow.bytes() + a2.deny.bytes()} B_labels=${labels * 2 + pd.set.len() * 2 + n * 4} C_column=${n * 4} C_acl_table=${w.acl_at.len() * 4 + w.acl_groups.len() * 2 + w.acl_deny.len() * 2 + w.acl_count.len() * 4} C_group_to_acl=${c.allow.bytes() + c.deny.bytes()}\n")
+        for k in [1u64, 10, 100, 1000, 0] {
+            let who = callers(k, reps, mut r)
+            let t: Vec<Vec<u64>> = [[], [], [], [], [], [], [], [], []]
+            let seen: Vec<u64> = []
+            let wrong: u64 = 0
+            let bits_a: Vec<u64> = Vec.filled(a1.allow.blocks * 1024, 0)
+            let bits_b = bits_a.clone()
+            let bits_c = bits_a.clone()
+            let ok: Vec<u64> = Vec.filled(c.allow.blocks * 1024, 0)
+            let ok2 = ok.clone()
+            let sink: u64 = 0
+            for i in 0..who.len() {
+                let g = who[i].view_of()
+                // The library is 1 of 6, and slow, so it runs on fewer callers.
+                if i % 5 == 0 {
+                    sink ^= flush(junk)
+                    let s = std.perf.now_ns()
+                    let x = roar(ra, rd, g)
+                    t[0].push(std.perf.now_ns() - s)
+                    seen.push(x.len())
+                }
+                sink ^= flush(junk)
+                let s = std.perf.now_ns(); run(a1, g, mut bits_a); t[1].push(std.perf.now_ns() - s)
+                sink ^= flush(junk)
+                s = std.perf.now_ns(); run(a2, g, mut bits_b); t[2].push(std.perf.now_ns() - s)
+                sink ^= flush(junk)
+                s = std.perf.now_ns(); let mine = perms.world.group_bits(g); t[3].push(std.perf.now_ns() - s)
+                sink ^= flush(junk)
+                s = std.perf.now_ns(); run(c, g, mut ok); t[4].push(std.perf.now_ns() - s)
+                s = std.perf.now_ns(); let cnt = count_records(w, ok); t[5].push(std.perf.now_ns() - s)
+                s = std.perf.now_ns(); spread(w.acl, ok, mut bits_c.slice_mut(0, bits_a.len())); t[6].push(std.perf.now_ns() - s)
+                s = std.perf.now_ns()
+                {
+                    let acl = w.acl.view_of()
+                    let okv = ok.view_of()
+                    std.tasks.par_for_chunks_mut(mut bits_c.slice_mut(0, (n + 63) / 64), 4096) { i, mut part =>
+                        spread(acl[i * 262144..std.num.min(acl.len(), (i + 1) * 262144)], okv, mut part)
+                    }
+                }
+                t[7].push(std.perf.now_ns() - s)
+                sink ^= flush(junk)
+                s = std.perf.now_ns()
+                {
+                    let m = ok2.len()
+                    std.tasks.par_for_chunks_mut(mut ok2.slice_mut(0, m), 4096) { j, mut part => perms.world.unite(c.allow, c.deny, g, mut part, j * 4, j * 4 + part.len / 1024) }
+                }
+                t[8].push(std.perf.now_ns() - s)
+                if ok != ok2 { wrong += 1 }
+                if bits_a != bits_b || bits_a != bits_c || cnt != perms.world.popcount(bits_a) { wrong += 1 }
+                if i % 5 == 0 && seen[i / 5] != cnt { wrong += 1 }
+                if i % 50 == 0 { for x in 0..n / 100 { let rec = x * 97; if perms.world.has(bits_a, rec) != perms.world.allowed(w, w.acl[rec].to_u64(), mine) { wrong += 1 } } }
+            }
+            let names = ["A_roaring", "A_ours_4096", "A_ours_512", "B_or_C_on_demand", "C_acl_set", "C_count", "C_record_bitmap_1_thread", "C_record_bitmap_pool", "C_acl_set_pool"]
+            perms.say("  groups=${if k == 0 { "mixed" } else { "$k" }} median_visible=${perms.pct(mut seen, 50)} wrong=$wrong sink=${sink & 1}\n")
+            for j in 0..9 { perms.say("    ${names[j]}: p50=${perms.ms(perms.pct(mut t[j], 50))} p99=${perms.ms(perms.pct(mut t[j], 99))} ms\n") }
+        }
+    }
+}

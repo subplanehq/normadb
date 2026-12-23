@@ -1,0 +1,172 @@
+/// The reference. It is built from permitted records only, in another order, with no record numbers,
+/// no ACLs, no inverted lists and no cache. It answers by walking plain lists.
+namespace perms.reference
+
+pub struct Ref { docs: Vec<perms.leak.Doc>, rels: Vec<perms.leak.Rel> }
+
+priv fn Ref.find(e: Ref, key: u64) -> Option<u64> { for i in 0..e.docs.len() { if e.docs[i].key == key { return .Some(i) } }; .None }
+
+priv fn count(d: perms.leak.Doc, t: u8) -> u64 { let c: u64 = 0; for x in d.terms { if x == t { c += 1 } }; c }
+
+priv fn best(move xs: Vec<(f64, u64)>) -> (Vec<(f64, u64)>, bool) {
+    xs.sort_by { a, b => if a.0 > b.0 { std.Ordering.Less } else if a.0 < b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) } }
+    let more = xs.len() > perms.leak.TOP
+    xs.truncate(perms.leak.TOP)
+    (xs, more)
+}
+
+/// (score, key) of every match, and the document frequency of each term.
+priv fn Ref.text(e: Ref, terms: [u8]) -> (Vec<(f64, u64)>, Vec<u64>) {
+    let len: u64 = 0
+    for d in e.docs { len += d.terms.len() }
+    let df: Vec<u64> = []
+    for t in terms { let c: u64 = 0; for d in e.docs { if count(d, t) > 0 { c += 1 } }; df.push(c) }
+    let out: Vec<(f64, u64)> = []
+    for d in e.docs {
+        let s: f64 = 0.0
+        let hit = false
+        for i in 0..terms.len() { let tf = count(d, terms[i]); if tf > 0 { hit = true; s += perms.leak.weight(e.docs.len(), len, df[i], tf, d.terms.len()) } }
+        if hit { out.push((s, d.key)) }
+    }
+    (out, df)
+}
+
+priv fn Ref.vector(e: Ref, q: [i64]) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    for d in e.docs { let s: i64 = 0; for j in 0..q.len() { s += q[j] * d.vec[j] }; out.push((s.to_f64(), d.key)) }
+    out
+}
+
+priv fn show(xs: Vec<(f64, u64)>) -> str { let s = ""; for x in xs { s.push(" ${x.1}:${std.text.show(x.0)}") }; s }
+
+/// Relations at a node, as (score, relation key, other node's key), best first.
+priv fn Ref.around(e: Ref, key: u64, t: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for r in e.rels {
+        if r.kind.to_u64() != t { continue }
+        if r.a == key { out.push((r.score, r.key, r.b)) }
+        if r.b == key { out.push((r.score, r.key, r.a)) }
+    }
+    out.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    out
+}
+
+/// Every walk of exactly `left` steps to `goal`. Keeps the smallest list of keys.
+priv fn Ref.walk(e: Ref, at: u64, goal: u64, left: u64, mut now: Vec<u64>, mut found: Vec<u64>) {
+    if left == 0 {
+        if at != goal { return }
+        if found.len() == 0 { found = now.clone(); return }
+        for i in 0..now.len() { if now[i] != found[i] { if now[i] < found[i] { found = now.clone() }; return } }
+        return
+    }
+    for t in 0..perms.leak.TYPES { for x in e.around(at, t) {
+        now.push(x.2)
+        e.walk(x.2, goal, left - 1, mut now, mut found)
+        now.truncate(now.len() - 1)
+    } }
+}
+
+pub fn Ref.answer(e: Ref, ask: perms.leak.Ask) -> str {
+    match ask {
+        .Text { terms } => {
+            let (xs, df) = e.text(terms)
+            let n = xs.len()
+            let facets = ""
+            for k in 0..perms.leak.KINDS {
+                let c: u64 = 0
+                for d in e.docs { if d.kind.to_u64() == k { for x in xs { if x.1 == d.key { c += 1 } } } }
+                if c > 0 { facets.push("$k:$c,") }
+            }
+            let (b, more) = best(xs)
+            let s = "text${show(b)} more=${std.text.show(more)} count=$n facets=$facets explain plan=${if e.docs.len() <= 8 { "scan" } else { "index" }} permitted=${e.docs.len()} candidates=$n df="
+            for d in df { s.push("$d,") }
+            s
+        },
+        .Vector { vec } => { let (b, more) = best(e.vector(vec)); "vector${show(b)} more=${std.text.show(more)}" },
+        .Hybrid { terms, vec } => {
+            let (all, _df) = e.text(terms)
+            let (a, _m) = best(all)
+            let (b, _n) = best(e.vector(vec))
+            let out: Vec<(f64, u64)> = []
+            for d in e.docs {
+                let s: f64 = 0.0
+                for i in 0..a.len() { if a[i].1 == d.key { s += 1.0 / (61 + i).to_f64() } }
+                for i in 0..b.len() { if b[i].1 == d.key { s += 1.0 / (61 + i).to_f64() } }
+                if s > 0.0 { out.push((s, d.key)) }
+            }
+            let (c, _o) = best(out)
+            "hybrid${show(c)}"
+        },
+        .Get { key } => { let .Some(i) = e.find(key) else { return "error: not found" }; "get $key kind=${e.docs[i].kind}" },
+        .Alias { alias } => {
+            let keys: Vec<u64> = []
+            for d in e.docs { if d.alias == alias { keys.push(d.key) } }
+            keys.sort()
+            let s = if keys.len() > 1 { "alias ambiguous" } else { "alias" }
+            for k in keys { s.push(" $k") }
+            s
+        },
+        .Expand { key } => {
+            if e.find(key) is .None { return "error: not found" }
+            let first: Map<u64, (u64, u64)> = Map.new()
+            let all: Map<u64, (u64, u64)> = Map.new()
+            let followed: u64 = 0
+            for t in 0..perms.leak.TYPES { let xs = e.around(key, t); for i in 0..std.num.min(xs.len(), perms.leak.LIMIT) {
+                followed += 1
+                perms.leak.offer(mut first, xs[i].2, xs[i].0, xs[i].1)
+                perms.leak.offer(mut all, xs[i].2, xs[i].0 * 100, xs[i].1)
+            } }
+            for d in e.docs { if first.get_cloned(d.key) is .Some(f) { for t in 0..perms.leak.TYPES {
+                let xs = e.around(d.key, t)
+                for i in 0..std.num.min(xs.len(), perms.leak.LIMIT) { followed += 1; perms.leak.offer(mut all, xs[i].2, f.0 * xs[i].0, xs[i].1) }
+            } } }
+            let keys: Vec<u64> = []
+            for k in all.keys_view() { keys.push(k) }
+            keys.sort()
+            let s = "expand followed=$followed"
+            for k in keys { let b = all.get_cloned(k) ?? (0, 0); s.push(" $k:${b.0}:${b.1}") }
+            s
+        },
+        .Path { a, b } => {
+            if e.find(a) is .None || e.find(b) is .None { return "error: not found" }
+            for n in 0u64..4 {
+                let now: Vec<u64> = []
+                let found: Vec<u64> = []
+                if n == 0 { if a == b { return "path length=0" } else { continue } }
+                e.walk(a, b, n, mut now, mut found)
+                if found.len() > 0 { let s = "path length=$n"; for k in found { s.push(" $k") }; return s }
+            }
+            "path none"
+        },
+        .Rank { key } => {
+            if e.find(key) is .None { return "error: not found" }
+            let mass: Map<u64, u64> = Map.new()
+            mass.insert(key, 1000000)
+            for _ in 0u64..3 {
+                let to: Map<u64, u64> = Map.new()
+                for n in mass.keys_view() {
+                    let m = mass.get_cloned(n) ?? 0
+                    let outs: Vec<u64> = []
+                    for t in 0..perms.leak.TYPES { for x in e.around(n, t) { outs.push(x.2) } }
+                    let back = m * 15 / 100 + (if outs.len() == 0 { m * 85 / 100 } else { 0 })
+                    to.insert(key, (to.get_cloned(key) ?? 0) + back)
+                    for z in outs { to.insert(z, (to.get_cloned(z) ?? 0) + m * 85 / 100 / outs.len()) }
+                }
+                mass = to
+            }
+            let keys: Vec<u64> = []
+            for k in mass.keys_view() { if (mass.get_cloned(k) ?? 0) > 0 { keys.push(k) } }
+            keys.sort()
+            let s = "rank"
+            for k in keys { s.push(" $k:${mass.get_cloned(k) ?? 0}") }
+            s
+        },
+        .Link { a, b } => { for k in [a, b] { if e.find(k) is .None { return "error: unknown node $k" } }; "link ok" },
+        .Total => {
+            let s = "total"
+            for k in 0..perms.leak.KINDS { let c: u64 = 0; for d in e.docs { if d.kind.to_u64() == k { c += 1 } }; s.push(" $c") }
+            for k in 0..perms.leak.TYPES { let c: u64 = 0; for r in e.rels { if r.kind.to_u64() == k { c += 1 } }; s.push(" r$c") }
+            s
+        },
+    }
+}

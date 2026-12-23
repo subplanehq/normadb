@@ -1,0 +1,373 @@
+/// Two-hop expansion with and without permission checks, and scattered checks as in a cluster scan.
+namespace perms.expand
+
+priv const TYPES: u64 = 4
+priv const LIMIT: u64 = 20
+priv const SEEDS: u64 = 20
+priv const SLOTS: u64 = 524288
+
+/// Entries of a node and type, best score first. `rel_acl` is an optional copy of the relation's ACL number.
+struct Graph { at: Vec<u32>, dst: Vec<u32>, rel: Vec<u32>, score: Vec<u16>, rel_acl: Vec<u32>, dst_acl: Vec<u32>, lab_at: Vec<u32>, labels: Vec<u16> }
+
+/// Relations are handed out in descending score order, so a stable counting sort leaves each list sorted.
+priv fn build_graph(w: perms.world.World) -> Graph {
+    let m = w.n - w.nodes
+    let at: Vec<u32> = Vec.filled(w.nodes * TYPES + 1, 0)
+    for e in 0..m {
+        let t = perms.world.mix(e) % TYPES
+        at[w.from[e].to_u64() * TYPES + t + 1] += 1
+        at[w.to[e].to_u64() * TYPES + t + 1] += 1
+    }
+    for i in 1..at.len() { at[i] += at[i - 1] }
+    let next = at.clone()
+    let g = Graph { at, dst: Vec.filled(m * 2, 0), rel: Vec.filled(m * 2, 0), score: Vec.filled(m * 2, 0), rel_acl: Vec.filled(m * 2, 0), dst_acl: Vec.filled(m * 2, 0), lab_at: [0], labels: [] }
+    for i in 0..m {
+        // A step that shares no factor with m, so scores are unrelated to record numbers.
+        let e = i * 2654435761 % m
+        let t = perms.world.mix(e) % TYPES
+        let s = (60000 - i * 59999 / m).to_u16()
+        for side in 0u64..2 {
+            let a = if side == 0 { w.from[e] } else { w.to[e] }
+            let b = if side == 0 { w.to[e] } else { w.from[e] }
+            let k = a.to_u64() * TYPES + t
+            let p = next[k].to_u64()
+            next[k] += 1
+            g.dst[p] = b
+            g.rel[p] = (w.nodes + e).to_u32()
+            g.score[p] = s
+            g.rel_acl[p] = w.acl[w.nodes + e]
+            g.dst_acl[p] = w.acl[b.to_u64()]
+        }
+    }
+    for i in 0..w.n {
+        let a = w.acl[i].to_u64()
+        for j in w.acl_at[a].to_u64()..w.acl_at[a + 1].to_u64() { g.labels.push(w.acl_groups[j]) }
+        if w.acl_deny[a] != perms.world.NO_GROUP { g.labels.push(w.acl_deny[a] | DENY) }
+        g.lab_at.push(g.labels.len().to_u32())
+    }
+    g
+}
+
+/// Marks a label as a deny rule.
+priv const DENY: u16 = 32768
+
+/// One way to answer "may this caller see this relation and the node it leads to?"
+trait Check { fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool; }
+
+struct Open {}
+/// Record bitmap (candidate A).
+struct Bits { bits: Vec<u64> }
+/// ACL number of the record, then the set of permitted ACLs (candidate C).
+struct Acl { ok: Vec<u64> }
+/// The same, but the relation's ACL number is copied into its entry.
+struct AclCopy { ok: Vec<u64> }
+/// Both ACL numbers are copied into the relation's entry.
+struct Both { ok: Vec<u64> }
+/// No union: test the ACL's groups at each check (C on demand).
+struct Lazy { allow: Vec<u64>, deny: Vec<u64> }
+/// Labels on each record (candidate B).
+struct Label { allow: Vec<u64>, deny: Vec<u64> }
+
+impl Check for Open { @inline fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool { true } }
+impl Check for Bits {
+    @inline fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool { perms.world.has(c.bits, g.rel[p].to_u64()) && perms.world.has(c.bits, g.dst[p].to_u64()) }
+}
+impl Check for Acl {
+    @inline fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool {
+        perms.world.has(c.ok, w.acl[g.rel[p].to_u64()].to_u64()) && perms.world.has(c.ok, w.acl[g.dst[p].to_u64()].to_u64())
+    }
+}
+impl Check for AclCopy {
+    @inline fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool {
+        perms.world.has(c.ok, g.rel_acl[p].to_u64()) && perms.world.has(c.ok, w.acl[g.dst[p].to_u64()].to_u64())
+    }
+}
+
+priv fn lazy(c: Lazy, w: perms.world.World, a: u64) -> bool {
+    let d = w.acl_deny[a]
+    if d != perms.world.NO_GROUP && perms.world.has(c.deny, d.to_u64()) { return false }
+    for j in w.acl_at[a].to_u64()..w.acl_at[a + 1].to_u64() { if perms.world.has(c.allow, w.acl_groups[j].to_u64()) { return true } }
+    false
+}
+impl Check for Both {
+    @inline fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool { perms.world.has(c.ok, g.rel_acl[p].to_u64()) && perms.world.has(c.ok, g.dst_acl[p].to_u64()) }
+}
+impl Check for Lazy {
+    fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool { lazy(c, w, w.acl[g.rel[p].to_u64()].to_u64()) && lazy(c, w, w.acl[g.dst[p].to_u64()].to_u64()) }
+}
+priv fn labelled(c: Label, g: Graph, r: u64) -> bool {
+    let yes = false
+    for j in g.lab_at[r].to_u64()..g.lab_at[r + 1].to_u64() {
+        let x = g.labels[j]
+        if x >= DENY { if perms.world.has(c.deny, (x & 32767).to_u64()) { return false } } else if perms.world.has(c.allow, x.to_u64()) { yes = true }
+    }
+    yes
+}
+impl Check for Label {
+    fn ok(c: Self, w: perms.world.World, g: Graph, p: u64) -> bool { labelled(c, g, g.rel[p].to_u64()) && labelled(c, g, g.dst[p].to_u64()) }
+}
+
+/// The two halves of a check as 0 or 1, so that a batch needs no branch per relation.
+trait Halves { fn rel(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64; fn dst(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64; }
+@inline @overflow(wrap) priv fn bit(b: [u64], i: u64) -> u64 { (b[i >> 6] >> (i & 63)) & 1 }
+
+struct BitsBatch { bits: Vec<u64> }
+struct AclBatch { ok: Vec<u64> }
+struct AclBoth { ok: Vec<u64> }
+impl Halves for BitsBatch {
+    @inline fn rel(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64 { bit(c.bits, g.rel[p].to_u64()) }
+    @inline fn dst(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64 { bit(c.bits, g.dst[p].to_u64()) }
+}
+impl Halves for AclBatch {
+    @inline fn rel(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64 { bit(c.ok, g.rel_acl[p].to_u64()) }
+    @inline fn dst(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64 { bit(c.ok, w.acl[g.dst[p].to_u64()].to_u64()) }
+}
+impl Halves for AclBoth {
+    @inline fn rel(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64 { bit(c.ok, g.rel_acl[p].to_u64()) }
+    @inline fn dst(c: Self, w: perms.world.World, g: Graph, p: u64) -> u64 { bit(c.ok, g.dst_acl[p].to_u64()) }
+}
+
+/// Reached nodes with their best path score, as an open-addressed table.
+struct Reached { keys: Vec<u32>, vals: Vec<u32>, used: Vec<u32> }
+
+priv fn Reached.clear(mut t: Reached) { for s in t.used { t.keys[s.to_u64()] = perms.world.NONE }; t.used.clear() }
+
+/// Returns whether the node is new.
+@inline @overflow(wrap)
+priv fn Reached.offer(mut t: Reached, node: u32, score: u32) -> bool {
+    let s = (node.to_u64() * 0x9E3779B97F4A7C15) >> 45
+    while t.keys[s] != node {
+        if t.keys[s] == perms.world.NONE {
+            t.keys[s] = node
+            t.vals[s] = score
+            t.used.push(s.to_u32())
+            return true
+        }
+        s = (s + 1) & (SLOTS - 1)
+    }
+    if score > t.vals[s] { t.vals[s] = score }
+    false
+}
+
+/// Returns (relations examined, checksum of reached nodes and scores).
+priv fn expand<C: Check>(c: C, w: perms.world.World, g: Graph, seeds: [u32], mut t: Reached, mut front: Vec<(u32, u32)>) -> (u64, u64) {
+    t.clear()
+    front.clear()
+    let seen: u64 = 0
+    for n in seeds { for k in 0..TYPES {
+        let s = n.to_u64() * TYPES + k
+        let got: u64 = 0
+        for p in g.at[s].to_u64()..g.at[s + 1].to_u64() {
+            seen += 1
+            if !c.ok(w, g, p) { continue }
+            if t.offer(g.dst[p], g.score[p].to_u32() * 4) { front.push((g.dst[p], g.score[p].to_u32())) }
+            got += 1
+            if got == LIMIT { break }
+        }
+    } }
+    for f in front { for k in 0..TYPES {
+        let s = f.0.to_u64() * TYPES + k
+        let got: u64 = 0
+        for p in g.at[s].to_u64()..g.at[s + 1].to_u64() {
+            seen += 1
+            if !c.ok(w, g, p) { continue }
+            let _ = t.offer(g.dst[p], (f.1 >> 8) * (g.score[p].to_u32() >> 8))
+            got += 1
+            if got == LIMIT { break }
+        }
+    } }
+    let sum: u64 = 0
+    for s in t.used { sum ^= perms.world.mix((t.keys[s.to_u64()].to_u64() << 32) | t.vals[s.to_u64()].to_u64()) }
+    (seen, sum)
+}
+
+priv const BATCH: u64 = 64
+
+/// Puts the first LIMIT visible positions of a list in `out`, in order. Relations are tested in
+/// batches of 64, and destinations only for the relations that passed. Returns (relations tested, found).
+@inline @overflow(wrap)
+priv fn visible<C: Halves>(c: C, w: perms.world.World, g: Graph, lo: u64, hi: u64, mut out: [u64]) -> (u64, u64) {
+    let p = lo
+    let got: u64 = 0
+    while p < hi && got < LIMIT {
+        // Lists are mostly read near their start, so the first batch is small.
+        let end = std.num.min(hi, p + (if p == lo { LIMIT } else { BATCH }))
+        let k = got
+        while p < end { out[k] = p; k += c.rel(w, g, p); p += 1 }
+        let n = got
+        for i in got..k { let x = out[i]; out[n] = x; n += c.dst(w, g, x) }
+        got = n
+    }
+    (p - lo, std.num.min(got, LIMIT))
+}
+
+priv fn expand_batch<C: Halves>(c: C, w: perms.world.World, g: Graph, seeds: [u32], mut t: Reached, mut front: Vec<(u32, u32)>) -> (u64, u64) {
+    t.clear()
+    front.clear()
+    let seen: u64 = 0
+    let buf = [0u64; 128]
+    for n in seeds { for k in 0..TYPES {
+        let s = n.to_u64() * TYPES + k
+        let r = visible(c, w, g, g.at[s].to_u64(), g.at[s + 1].to_u64(), mut buf)
+        seen += r.0
+        for i in 0..r.1 { let p = buf[i]; if t.offer(g.dst[p], g.score[p].to_u32() * 4) { front.push((g.dst[p], g.score[p].to_u32())) } }
+    } }
+    for f in front { for k in 0..TYPES {
+        let s = f.0.to_u64() * TYPES + k
+        let r = visible(c, w, g, g.at[s].to_u64(), g.at[s + 1].to_u64(), mut buf)
+        seen += r.0
+        for i in 0..r.1 { let p = buf[i]; let _ = t.offer(g.dst[p], (f.1 >> 8) * (g.score[p].to_u32() >> 8)) }
+    } }
+    let sum: u64 = 0
+    for s in t.used { sum ^= perms.world.mix((t.keys[s.to_u64()].to_u64() << 32) | t.vals[s.to_u64()].to_u64()) }
+    (seen, sum)
+}
+
+priv fn pass_batch<C: Halves>(cs: [C], w: perms.world.World, g: Graph, seeds: Vec<Vec<u32>>, mut t: Reached, mut out: Tally) {
+    let per = seeds.len() / cs.len()
+    let front: Vec<(u32, u32)> = []
+    out.sums.clear()
+    for q in 0..seeds.len() {
+        let s = std.perf.now_ns()
+        let r = expand_batch(cs[q / per], w, g, seeds[q], mut t, mut front)
+        let d = std.perf.now_ns() - s
+        out.ns += d
+        out.each.push(d)
+        out.seen += r.0
+        out.sums.push(r.1)
+    }
+}
+
+struct Tally { ns: u64, seen: u64, sums: Vec<u64>, each: Vec<u64> }
+
+/// Queries are split evenly over the checks, one check per caller.
+priv fn pass<C: Check>(cs: [C], w: perms.world.World, g: Graph, seeds: Vec<Vec<u32>>, mut t: Reached, mut out: Tally) {
+    let per = seeds.len() / cs.len()
+    let front: Vec<(u32, u32)> = []
+    out.sums.clear()
+    for q in 0..seeds.len() {
+        let s = std.perf.now_ns()
+        let r = expand(cs[q / per], w, g, seeds[q], mut t, mut front)
+        let d = std.perf.now_ns() - s
+        out.ns += d
+        out.each.push(d)
+        out.seen += r.0
+        out.sums.push(r.1)
+    }
+}
+
+priv const WAYS: u64 = 10
+priv const REPEATS: u64 = 5
+
+pub fn run(n: u64, queries: u64) needs { std.sys.Stdio } {
+    for shared in [true, false] {
+        let r = perms.world.Rng { s: 20261223 }
+        let w = perms.world.build(n, shared, mut r)
+        let g = build_graph(w)
+        let ix = perms.bench.acl_index(w)
+        let t = Reached { keys: Vec.filled(SLOTS, perms.world.NONE), vals: Vec.filled(SLOTS, 0), used: [] }
+        let top: u32 = 0
+        for i in 0..w.nodes { top = std.num.max(top, g.at[(i + 1) * TYPES] - g.at[i * TYPES]) }
+        perms.say("shape=${if shared { "shared" } else { "independent" }} nodes=${w.nodes} entries=${g.dst.len()} most_connected_node=$top queries=$queries repeats=$REPEATS\n")
+        // 10,000 stands for a caller who sees everything: all groups and no deny rule.
+        for k in [10000u64, 1, 10, 100, 1000] {
+            let whos: u64 = if k == 10000 { 1 } else { 20 }
+            let bits: Vec<Bits> = []
+            let acl: Vec<Acl> = []
+            let copy: Vec<AclCopy> = []
+            let lz: Vec<Lazy> = []
+            let lb: Vec<Label> = []
+            let b2: Vec<BitsBatch> = []
+            let c2: Vec<AclBatch> = []
+            let c3: Vec<AclBoth> = []
+            let c4: Vec<Both> = []
+            for _ in 0..whos {
+                let ok: Vec<u64> = Vec.filled(ix.allow.blocks * 1024, 0)
+                let mine: Vec<u64> = Vec.filled(perms.world.GROUPS / 64 + 1, 18446744073709551615)
+                let deny: Vec<u64> = Vec.filled(perms.world.GROUPS / 64 + 1, 0)
+                if k == 10000 { for a in 1..w.acls() { ok[a >> 6] |= (1 << (a & 63)) } } else {
+                    let who = perms.world.caller(k, mut r)
+                    perms.bench.run(ix, who, mut ok)
+                    mine = perms.world.group_bits(who)
+                    deny = mine.clone()
+                }
+                let b: Vec<u64> = Vec.filled((n + 63) / 64, 0)
+                perms.bench.spread(w.acl, ok, mut b.slice_mut(0, (n + 63) / 64))
+                b2.push(BitsBatch { bits: b.clone() })
+                c2.push(AclBatch { ok: ok.clone() })
+                c4.push(Both { ok: ok.clone() })
+                c3.push(AclBoth { ok: ok.clone() })
+                bits.push(Bits { bits: b })
+                acl.push(Acl { ok: ok.clone() })
+                copy.push(AclCopy { ok })
+                lz.push(Lazy { allow: mine.clone(), deny: deny.clone() })
+                lb.push(Label { allow: mine, deny })
+            }
+            let open: Vec<Open> = [Open {}]
+            for hubs in [false, true] {
+                let seeds: Vec<Vec<u32>> = []
+                let per = queries / whos
+                for q in 0..queries {
+                    let one: Vec<u32> = []
+                    if hubs { one.push(perms.world.hub(w.nodes, q % perms.world.HUBS).to_u32()) }
+                    while one.len() < SEEDS { let x = r.below(w.nodes); if perms.world.has(bits[q / per].bits, x) { one.push(x.to_u32()) } }
+                    seeds.push(one)
+                }
+                let tl: Vec<Tally> = []
+                for _ in 0..WAYS { tl.push(Tally { ns: 0, seen: 0, sums: [], each: [] }) }
+                let wrong: u64 = 0
+                // Round 0 only warms the caches. It is thrown away.
+                for rep in 0..REPEATS + 1 {
+                    if rep == 1 { for x in mut tl { x.ns = 0; x.seen = 0; x.each.clear() } }
+                    for j in 0..WAYS {
+                        match (j + rep * 3) % WAYS {
+                            0 => pass(open, w, g, seeds, mut t, mut tl[0]),
+                            1 => pass(bits, w, g, seeds, mut t, mut tl[1]),
+                            2 => pass(acl, w, g, seeds, mut t, mut tl[2]),
+                            3 => pass(copy, w, g, seeds, mut t, mut tl[3]),
+                            4 => pass(lz, w, g, seeds, mut t, mut tl[4]),
+                            6 => pass_batch(b2, w, g, seeds, mut t, mut tl[6]),
+                            7 => pass_batch(c2, w, g, seeds, mut t, mut tl[7]),
+                            8 => pass_batch(c3, w, g, seeds, mut t, mut tl[8]),
+                            9 => pass(c4, w, g, seeds, mut t, mut tl[9]),
+                            _ => pass(lb, w, g, seeds, mut t, mut tl[5]),
+                        }
+                    }
+                    for j in 2..WAYS { if tl[j].sums != tl[1].sums { wrong += 1 } }
+                    if k == 10000 && tl[0].sums != tl[1].sums { wrong += 1 }
+                }
+                let total = REPEATS * queries
+                perms.say("  caller=${if k == 10000 { "sees_all" } else { "$k groups" }} start=${if hubs { "hub" } else { "ordinary" }} wrong=$wrong examined: no_checks=${tl[0].seen / total} checked=${tl[1].seen / total}\n")
+                let names = ["no checks", "A record bitmap", "C ACL lookup", "C, ACL number copied to relation", "C on demand", "B labels", "A record bitmap, in batches", "C, relation copy, in batches", "C, both ACL numbers copied, in batches", "C, both ACL numbers copied"]
+                for j in 0..WAYS {
+                    let x = tl[j].ns * 1000 / tl[0].ns
+                    perms.say("    ${names[j]}: mean=${perms.ms(tl[j].ns / total)} p99=${perms.ms(perms.pct(mut tl[j].each, 99))} ms ratio=${perms.ms(x * 1000)}\n")
+                }
+            }
+            if k == 100 { scattered(w, bits[0], acl[0], lz[0], mut r) }
+        }
+    }
+}
+
+/// Checks of 100,000 records in random order, as a cluster scan would make.
+priv fn scattered(w: perms.world.World, b: Bits, a: Acl, z: Lazy, mut r: perms.world.Rng) needs { std.sys.Stdio } {
+    let xs: Vec<u32> = []
+    for _ in 0..100000 { xs.push(r.below(w.n).to_u32()) }
+    let ns: Vec<u64> = [0, 0, 0]
+    let hits: Vec<u64> = [0, 0, 0]
+    for _ in 0..50 {
+        for x in mut xs { x = r.below(w.n).to_u32() }
+        let s = std.perf.now_ns()
+        for x in xs { if perms.world.has(b.bits, x.to_u64()) { hits[0] += 1 } }
+        ns[0] += std.perf.now_ns() - s
+        for x in mut xs { x = r.below(w.n).to_u32() }
+        s = std.perf.now_ns()
+        for x in xs { if perms.world.has(a.ok, w.acl[x.to_u64()].to_u64()) { hits[1] += 1 } }
+        ns[1] += std.perf.now_ns() - s
+        for x in mut xs { x = r.below(w.n).to_u32() }
+        s = std.perf.now_ns()
+        for x in xs { if lazy(z, w, w.acl[x.to_u64()].to_u64()) { hits[2] += 1 } }
+        ns[2] += std.perf.now_ns() - s
+    }
+    perms.say("  scattered checks, ps each: record_bitmap=${ns[0] / 5000} acl_lookup=${ns[1] / 5000} on_demand=${ns[2] / 5000} (hits ${hits[0]} ${hits[1]} ${hits[2]})\n")
+}

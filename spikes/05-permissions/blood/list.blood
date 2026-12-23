@@ -1,0 +1,49 @@
+/// Added after the first run: listing every permitted record when there are at most 10,000, for the
+/// exact scan of spike 3. Needs ACL -> records, the inverse of the column.
+namespace perms.list
+
+pub fn run(n: u64, reps: u64) needs { std.sys.Stdio } {
+    let junk: Vec<u64> = Vec.filled(3145728, 1)
+    for shared in [true, false] {
+        let r = perms.world.Rng { s: 20261223 }
+        let w = perms.world.build(n, shared, mut r)
+        let at: Vec<u32> = Vec.filled(w.acls() + 1, 0)
+        for a in w.acl { at[a.to_u64() + 1] += 1 }
+        for i in 1..at.len() { at[i] += at[i - 1] }
+        let next = at.clone()
+        let recs: Vec<u32> = Vec.filled(n, 0)
+        for i in 0..n { let a = w.acl[i].to_u64(); recs[next[a].to_u64()] = i.to_u32(); next[a] += 1 }
+        let t: Vec<u64> = []
+        let sizes: Vec<u64> = []
+        let wrong: u64 = 0
+        let sink: u64 = 0
+        for _ in 0..reps {
+            // Random ACLs until the next one would pass 10,000 records.
+            let ok: Vec<u64> = Vec.filled(w.acls() / 64 + 1, 0)
+            let sum: u64 = 0
+            loop {
+                let a = 1 + r.below(w.acls() - 1)
+                if perms.world.has(ok, a) { continue }
+                if sum + w.acl_count[a].to_u64() > 10000 { break }
+                ok[a >> 6] |= (1 << (a & 63))
+                sum += w.acl_count[a].to_u64()
+            }
+            sink ^= perms.bench.flush(junk)
+            let s = std.perf.now_ns()
+            let out: Vec<u32> = Vec.with_capacity(sum)
+            for i in 0..ok.len() {
+                let x = ok[i]
+                while x != 0 {
+                    let a = i * 64 + std.u64.trailing_zeros(x)
+                    for j in at[a].to_u64()..at[a + 1].to_u64() { out.push(recs[j]) }
+                    x &= x - 1
+                }
+            }
+            t.push(std.perf.now_ns() - s)
+            sizes.push(out.len())
+            if out.len() != sum { wrong += 1 }
+            for x in out { if !perms.world.has(ok, w.acl[x.to_u64()].to_u64()) { wrong += 1 } }
+        }
+        perms.say("shape=${if shared { "shared" } else { "independent" }} index_bytes=${(at.len() + recs.len()) * 4} median_listed=${perms.pct(mut sizes, 50)} wrong=$wrong sink=${sink & 1} p50=${perms.ms(perms.pct(mut t, 50))} p99=${perms.ms(perms.pct(mut t, 99))} ms\n")
+    }
+}

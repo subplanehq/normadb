@@ -1,0 +1,146 @@
+# perms expand 10000000 500 (2026-12-23)
+shape=shared nodes=4000000 entries=12000000 most_connected_node=120324 queries=500 repeats=3
+  caller=sees_all start=ordinary wrong=0 examined: no_checks=699 checked=699
+    no checks: mean=0.018 p99=0.033 ms ratio=1.000
+    A record bitmap: mean=0.019 p99=0.033 ms ratio=1.083
+    C ACL lookup: mean=0.032 p99=0.054 ms ratio=1.818
+    C, ACL number copied to relation: mean=0.025 p99=0.042 ms ratio=1.428
+    C on demand: mean=0.056 p99=0.094 ms ratio=3.112
+    B labels: mean=0.079 p99=0.134 ms ratio=4.403
+  caller=sees_all start=hub wrong=0 examined: no_checks=1052 checked=1052
+    no checks: mean=0.024 p99=0.040 ms ratio=1.000
+    A record bitmap: mean=0.026 p99=0.041 ms ratio=1.049
+    C ACL lookup: mean=0.041 p99=0.066 ms ratio=1.642
+    C, ACL number copied to relation: mean=0.033 p99=0.053 ms ratio=1.332
+    C on demand: mean=0.071 p99=0.114 ms ratio=2.871
+    B labels: mean=0.100 p99=0.156 ms ratio=4.023
+  caller=1 groups start=ordinary wrong=0 examined: no_checks=698 checked=128
+    no checks: mean=0.017 p99=0.032 ms ratio=1.000
+    A record bitmap: mean=0.004 p99=0.015 ms ratio=0.245
+    C ACL lookup: mean=0.004 p99=0.017 ms ratio=0.261
+    C, ACL number copied to relation: mean=0.003 p99=0.008 ms ratio=0.187
+    C on demand: mean=0.011 p99=0.057 ms ratio=0.622
+    B labels: mean=0.013 p99=0.069 ms ratio=0.735
+  caller=1 groups start=hub wrong=0 examined: no_checks=1062 checked=1452
+    no checks: mean=0.024 p99=0.041 ms ratio=1.000
+    A record bitmap: mean=0.014 p99=0.027 ms ratio=0.563
+    C ACL lookup: mean=0.014 p99=0.029 ms ratio=0.587
+    C, ACL number copied to relation: mean=0.010 p99=0.017 ms ratio=0.435
+    C on demand: mean=0.056 p99=0.109 ms ratio=2.247
+    B labels: mean=0.052 p99=0.125 ms ratio=2.084
+  caller=10 groups start=ordinary wrong=0 examined: no_checks=703 checked=140
+    no checks: mean=0.018 p99=0.031 ms ratio=1.000
+    A record bitmap: mean=0.004 p99=0.014 ms ratio=0.260
+    C ACL lookup: mean=0.005 p99=0.017 ms ratio=0.285
+    C, ACL number copied to relation: mean=0.003 p99=0.008 ms ratio=0.207
+    C on demand: mean=0.012 p99=0.058 ms ratio=0.690
+    B labels: mean=0.014 p99=0.072 ms ratio=0.830
+  caller=10 groups start=hub wrong=0 examined: no_checks=1051 checked=1341
+    no checks: mean=0.024 p99=0.040 ms ratio=1.000
+    A record bitmap: mean=0.014 p99=0.029 ms ratio=0.596
+    C ACL lookup: mean=0.015 p99=0.029 ms ratio=0.612
+    C, ACL number copied to relation: mean=0.011 p99=0.020 ms ratio=0.474
+    C on demand: mean=0.054 p99=0.108 ms ratio=2.190
+    B labels: mean=0.051 p99=0.114 ms ratio=2.054
+  caller=100 groups start=ordinary wrong=0 examined: no_checks=707 checked=400
+    no checks: mean=0.018 p99=0.032 ms ratio=1.000
+    A record bitmap: mean=0.008 p99=0.024 ms ratio=0.451
+    C ACL lookup: mean=0.009 p99=0.028 ms ratio=0.525
+    C, ACL number copied to relation: mean=0.006 p99=0.019 ms ratio=0.383
+    C on demand: mean=0.025 p99=0.097 ms ratio=1.387
+    B labels: mean=0.027 p99=0.102 ms ratio=1.530
+  caller=100 groups start=hub wrong=0 examined: no_checks=1052 checked=1185
+    no checks: mean=0.025 p99=0.038 ms ratio=1.000
+    A record bitmap: mean=0.018 p99=0.037 ms ratio=0.743
+    C ACL lookup: mean=0.020 p99=0.041 ms ratio=0.809
+    C, ACL number copied to relation: mean=0.016 p99=0.028 ms ratio=0.653
+    C on demand: mean=0.059 p99=0.125 ms ratio=2.390
+    B labels: mean=0.059 p99=0.127 ms ratio=2.388
+  scattered checks, ps each: record_bitmap=3374 acl_lookup=8033 on_demand=39335 (hits 824782 824144 825083)
+  caller=1000 groups start=ordinary wrong=0 examined: no_checks=692 checked=639
+    no checks: mean=0.017 p99=0.031 ms ratio=1.000
+    A record bitmap: mean=0.019 p99=0.035 ms ratio=1.087
+    C ACL lookup: mean=0.025 p99=0.045 ms ratio=1.441
+    C, ACL number copied to relation: mean=0.019 p99=0.035 ms ratio=1.080
+    C on demand: mean=0.050 p99=0.091 ms ratio=2.847
+    B labels: mean=0.063 p99=0.114 ms ratio=3.537
+  caller=1000 groups start=hub wrong=0 examined: no_checks=1049 checked=1041
+    no checks: mean=0.024 p99=0.037 ms ratio=1.000
+    A record bitmap: mean=0.028 p99=0.047 ms ratio=1.159
+    C ACL lookup: mean=0.035 p99=0.058 ms ratio=1.448
+    C, ACL number copied to relation: mean=0.027 p99=0.043 ms ratio=1.124
+    C on demand: mean=0.073 p99=0.114 ms ratio=2.980
+    B labels: mean=0.086 p99=0.137 ms ratio=3.488
+shape=independent nodes=4000000 entries=12000000 most_connected_node=120324 queries=500 repeats=3
+  caller=sees_all start=ordinary wrong=0 examined: no_checks=694 checked=694
+    no checks: mean=0.017 p99=0.028 ms ratio=1.000
+    A record bitmap: mean=0.019 p99=0.034 ms ratio=1.122
+    C ACL lookup: mean=0.035 p99=0.058 ms ratio=2.088
+    C, ACL number copied to relation: mean=0.027 p99=0.044 ms ratio=1.594
+    C on demand: mean=0.089 p99=0.148 ms ratio=5.251
+    B labels: mean=0.081 p99=0.134 ms ratio=4.771
+  caller=sees_all start=hub wrong=0 examined: no_checks=1053 checked=1053
+    no checks: mean=0.024 p99=0.036 ms ratio=1.000
+    A record bitmap: mean=0.026 p99=0.040 ms ratio=1.080
+    C ACL lookup: mean=0.045 p99=0.074 ms ratio=1.872
+    C, ACL number copied to relation: mean=0.034 p99=0.052 ms ratio=1.436
+    C on demand: mean=0.106 p99=0.169 ms ratio=4.408
+    B labels: mean=0.103 p99=0.156 ms ratio=4.278
+  caller=1 groups start=ordinary wrong=0 examined: no_checks=706 checked=65
+    no checks: mean=0.017 p99=0.030 ms ratio=1.000
+    A record bitmap: mean=0.002 p99=0.006 ms ratio=0.137
+    C ACL lookup: mean=0.002 p99=0.008 ms ratio=0.170
+    C, ACL number copied to relation: mean=0.002 p99=0.006 ms ratio=0.131
+    C on demand: mean=0.007 p99=0.030 ms ratio=0.432
+    B labels: mean=0.005 p99=0.028 ms ratio=0.336
+  caller=1 groups start=hub wrong=0 examined: no_checks=1042 checked=9233
+    no checks: mean=0.024 p99=0.040 ms ratio=1.000
+    A record bitmap: mean=0.039 p99=0.099 ms ratio=1.580
+    C ACL lookup: mean=0.056 p99=0.117 ms ratio=2.255
+    C, ACL number copied to relation: mean=0.040 p99=0.091 ms ratio=1.640
+    C on demand: mean=0.620 p99=0.907 ms ratio=24.883
+    B labels: mean=0.332 p99=0.528 ms ratio=13.345
+  caller=10 groups start=ordinary wrong=0 examined: no_checks=697 checked=156
+    no checks: mean=0.017 p99=0.030 ms ratio=1.000
+    A record bitmap: mean=0.003 p99=0.023 ms ratio=0.178
+    C ACL lookup: mean=0.004 p99=0.035 ms ratio=0.260
+    C, ACL number copied to relation: mean=0.003 p99=0.024 ms ratio=0.183
+    C on demand: mean=0.015 p99=0.334 ms ratio=0.876
+    B labels: mean=0.011 p99=0.228 ms ratio=0.657
+  caller=10 groups start=hub wrong=0 examined: no_checks=1044 checked=7784
+    no checks: mean=0.024 p99=0.041 ms ratio=1.000
+    A record bitmap: mean=0.035 p99=0.092 ms ratio=1.458
+    C ACL lookup: mean=0.051 p99=0.121 ms ratio=2.098
+    C, ACL number copied to relation: mean=0.038 p99=0.088 ms ratio=1.546
+    C on demand: mean=0.477 p99=0.725 ms ratio=19.422
+    B labels: mean=0.261 p99=0.471 ms ratio=10.643
+  caller=100 groups start=ordinary wrong=0 examined: no_checks=691 checked=243
+    no checks: mean=0.017 p99=0.030 ms ratio=1.000
+    A record bitmap: mean=0.004 p99=0.027 ms ratio=0.273
+    C ACL lookup: mean=0.006 p99=0.046 ms ratio=0.398
+    C, ACL number copied to relation: mean=0.005 p99=0.032 ms ratio=0.302
+    C on demand: mean=0.022 p99=0.204 ms ratio=1.287
+    B labels: mean=0.016 p99=0.134 ms ratio=0.959
+  caller=100 groups start=hub wrong=0 examined: no_checks=1048 checked=2741
+    no checks: mean=0.024 p99=0.040 ms ratio=1.000
+    A record bitmap: mean=0.023 p99=0.052 ms ratio=0.975
+    C ACL lookup: mean=0.030 p99=0.070 ms ratio=1.257
+    C, ACL number copied to relation: mean=0.025 p99=0.053 ms ratio=1.042
+    C on demand: mean=0.132 p99=0.317 ms ratio=5.392
+    B labels: mean=0.094 p99=0.219 ms ratio=3.847
+  scattered checks, ps each: record_bitmap=4305 acl_lookup=10474 on_demand=64964 (hits 1127117 1128890 1129563)
+  caller=1000 groups start=ordinary wrong=0 examined: no_checks=702 checked=600
+    no checks: mean=0.017 p99=0.030 ms ratio=1.000
+    A record bitmap: mean=0.017 p99=0.033 ms ratio=0.989
+    C ACL lookup: mean=0.027 p99=0.053 ms ratio=1.556
+    C, ACL number copied to relation: mean=0.021 p99=0.040 ms ratio=1.207
+    C on demand: mean=0.069 p99=0.145 ms ratio=3.972
+    B labels: mean=0.055 p99=0.115 ms ratio=3.203
+  caller=1000 groups start=hub wrong=0 examined: no_checks=1052 checked=1059
+    no checks: mean=0.024 p99=0.037 ms ratio=1.000
+    A record bitmap: mean=0.027 p99=0.048 ms ratio=1.146
+    C ACL lookup: mean=0.040 p99=0.071 ms ratio=1.655
+    C, ACL number copied to relation: mean=0.032 p99=0.056 ms ratio=1.340
+    C on demand: mean=0.098 p99=0.182 ms ratio=4.062
+    B labels: mean=0.081 p99=0.147 ms ratio=3.365
+max_rss_mb=1080 elapsed=18.36s

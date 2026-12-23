@@ -1,0 +1,226 @@
+# perms expand 10000000 500 (2026-12-23)
+shape=shared nodes=4000000 entries=12000000 most_connected_node=120324 queries=500 repeats=5
+  caller=sees_all start=ordinary wrong=0 examined: no_checks=699 checked=699
+    no checks: mean=0.018 p99=0.031 ms ratio=1.000
+    A record bitmap: mean=0.020 p99=0.043 ms ratio=1.096
+    C ACL lookup: mean=0.032 p99=0.055 ms ratio=1.782
+    C, ACL number copied to relation: mean=0.028 p99=0.048 ms ratio=1.557
+    C on demand: mean=0.057 p99=0.105 ms ratio=3.126
+    B labels: mean=0.080 p99=0.138 ms ratio=4.362
+    A record bitmap, in batches: mean=0.030 p99=0.055 ms ratio=1.664
+    C, relation copy, in batches: mean=0.037 p99=0.068 ms ratio=2.063
+    C, both ACL numbers copied, in batches: mean=0.028 p99=0.050 ms ratio=1.539
+    C, both ACL numbers copied: mean=0.021 p99=0.038 ms ratio=1.178
+  caller=sees_all start=hub wrong=0 examined: no_checks=1052 checked=1052
+    no checks: mean=0.024 p99=0.038 ms ratio=1.000
+    A record bitmap: mean=0.025 p99=0.040 ms ratio=1.053
+    C ACL lookup: mean=0.040 p99=0.063 ms ratio=1.655
+    C, ACL number copied to relation: mean=0.035 p99=0.057 ms ratio=1.473
+    C on demand: mean=0.070 p99=0.113 ms ratio=2.909
+    B labels: mean=0.098 p99=0.154 ms ratio=4.093
+    A record bitmap, in batches: mean=0.039 p99=0.062 ms ratio=1.627
+    C, relation copy, in batches: mean=0.046 p99=0.073 ms ratio=1.915
+    C, both ACL numbers copied, in batches: mean=0.037 p99=0.060 ms ratio=1.535
+    C, both ACL numbers copied: mean=0.028 p99=0.045 ms ratio=1.172
+  caller=1 groups start=ordinary wrong=0 examined: no_checks=698 checked=128
+    no checks: mean=0.018 p99=0.038 ms ratio=1.000
+    A record bitmap: mean=0.004 p99=0.017 ms ratio=0.247
+    C ACL lookup: mean=0.004 p99=0.017 ms ratio=0.242
+    C, ACL number copied to relation: mean=0.002 p99=0.008 ms ratio=0.159
+    C on demand: mean=0.010 p99=0.053 ms ratio=0.578
+    B labels: mean=0.013 p99=0.071 ms ratio=0.702
+    A record bitmap, in batches: mean=0.005 p99=0.018 ms ratio=0.308
+    C, relation copy, in batches: mean=0.004 p99=0.009 ms ratio=0.249
+    C, both ACL numbers copied, in batches: mean=0.003 p99=0.006 ms ratio=0.165
+    C, both ACL numbers copied: mean=0.002 p99=0.006 ms ratio=0.121
+  caller=1 groups start=hub wrong=0 examined: no_checks=1062 checked=1452
+    no checks: mean=0.025 p99=0.043 ms ratio=1.000
+    A record bitmap: mean=0.014 p99=0.028 ms ratio=0.574
+    C ACL lookup: mean=0.014 p99=0.027 ms ratio=0.559
+    C, ACL number copied to relation: mean=0.010 p99=0.015 ms ratio=0.414
+    C on demand: mean=0.053 p99=0.101 ms ratio=2.158
+    B labels: mean=0.051 p99=0.123 ms ratio=2.060
+    A record bitmap, in batches: mean=0.018 p99=0.044 ms ratio=0.720
+    C, relation copy, in batches: mean=0.014 p99=0.025 ms ratio=0.574
+    C, both ACL numbers copied, in batches: mean=0.011 p99=0.016 ms ratio=0.447
+    C, both ACL numbers copied: mean=0.008 p99=0.013 ms ratio=0.352
+  caller=10 groups start=ordinary wrong=0 examined: no_checks=703 checked=140
+    no checks: mean=0.018 p99=0.032 ms ratio=1.000
+    A record bitmap: mean=0.004 p99=0.014 ms ratio=0.259
+    C ACL lookup: mean=0.004 p99=0.015 ms ratio=0.262
+    C, ACL number copied to relation: mean=0.003 p99=0.007 ms ratio=0.174
+    C on demand: mean=0.011 p99=0.054 ms ratio=0.639
+    B labels: mean=0.014 p99=0.070 ms ratio=0.792
+    A record bitmap, in batches: mean=0.006 p99=0.018 ms ratio=0.340
+    C, relation copy, in batches: mean=0.004 p99=0.010 ms ratio=0.272
+    C, both ACL numbers copied, in batches: mean=0.003 p99=0.007 ms ratio=0.182
+    C, both ACL numbers copied: mean=0.002 p99=0.006 ms ratio=0.133
+  caller=10 groups start=hub wrong=0 examined: no_checks=1051 checked=1341
+    no checks: mean=0.025 p99=0.041 ms ratio=1.000
+    A record bitmap: mean=0.015 p99=0.031 ms ratio=0.595
+    C ACL lookup: mean=0.014 p99=0.029 ms ratio=0.571
+    C, ACL number copied to relation: mean=0.011 p99=0.019 ms ratio=0.428
+    C on demand: mean=0.052 p99=0.104 ms ratio=2.046
+    B labels: mean=0.050 p99=0.113 ms ratio=1.973
+    A record bitmap, in batches: mean=0.018 p99=0.042 ms ratio=0.721
+    C, relation copy, in batches: mean=0.015 p99=0.024 ms ratio=0.584
+    C, both ACL numbers copied, in batches: mean=0.011 p99=0.018 ms ratio=0.456
+    C, both ACL numbers copied: mean=0.009 p99=0.014 ms ratio=0.348
+  caller=100 groups start=ordinary wrong=0 examined: no_checks=707 checked=400
+    no checks: mean=0.018 p99=0.034 ms ratio=1.000
+    A record bitmap: mean=0.008 p99=0.026 ms ratio=0.446
+    C ACL lookup: mean=0.009 p99=0.028 ms ratio=0.509
+    C, ACL number copied to relation: mean=0.006 p99=0.019 ms ratio=0.365
+    C on demand: mean=0.024 p99=0.097 ms ratio=1.347
+    B labels: mean=0.027 p99=0.097 ms ratio=1.512
+    A record bitmap, in batches: mean=0.011 p99=0.030 ms ratio=0.604
+    C, relation copy, in batches: mean=0.008 p99=0.023 ms ratio=0.490
+    C, both ACL numbers copied, in batches: mean=0.006 p99=0.016 ms ratio=0.349
+    C, both ACL numbers copied: mean=0.005 p99=0.016 ms ratio=0.278
+  caller=100 groups start=hub wrong=0 examined: no_checks=1052 checked=1185
+    no checks: mean=0.024 p99=0.038 ms ratio=1.000
+    A record bitmap: mean=0.018 p99=0.038 ms ratio=0.759
+    C ACL lookup: mean=0.019 p99=0.040 ms ratio=0.793
+    C, ACL number copied to relation: mean=0.015 p99=0.029 ms ratio=0.634
+    C on demand: mean=0.058 p99=0.127 ms ratio=2.371
+    B labels: mean=0.058 p99=0.125 ms ratio=2.377
+    A record bitmap, in batches: mean=0.022 p99=0.048 ms ratio=0.906
+    C, relation copy, in batches: mean=0.019 p99=0.034 ms ratio=0.782
+    C, both ACL numbers copied, in batches: mean=0.015 p99=0.025 ms ratio=0.618
+    C, both ACL numbers copied: mean=0.013 p99=0.025 ms ratio=0.530
+  scattered checks, ps each: record_bitmap=3409 acl_lookup=7942 on_demand=38485 (hits 824782 824144 825083)
+  caller=1000 groups start=ordinary wrong=0 examined: no_checks=692 checked=639
+    no checks: mean=0.017 p99=0.030 ms ratio=1.000
+    A record bitmap: mean=0.019 p99=0.036 ms ratio=1.107
+    C ACL lookup: mean=0.025 p99=0.045 ms ratio=1.436
+    C, ACL number copied to relation: mean=0.024 p99=0.058 ms ratio=1.404
+    C on demand: mean=0.060 p99=0.162 ms ratio=3.406
+    B labels: mean=0.064 p99=0.119 ms ratio=3.636
+    A record bitmap, in batches: mean=0.029 p99=0.061 ms ratio=1.658
+    C, relation copy, in batches: mean=0.027 p99=0.048 ms ratio=1.551
+    C, both ACL numbers copied, in batches: mean=0.020 p99=0.036 ms ratio=1.141
+    C, both ACL numbers copied: mean=0.015 p99=0.028 ms ratio=0.881
+  caller=1000 groups start=hub wrong=0 examined: no_checks=1049 checked=1041
+    no checks: mean=0.024 p99=0.035 ms ratio=1.000
+    A record bitmap: mean=0.029 p99=0.052 ms ratio=1.222
+    C ACL lookup: mean=0.035 p99=0.062 ms ratio=1.481
+    C, ACL number copied to relation: mean=0.029 p99=0.048 ms ratio=1.224
+    C on demand: mean=0.072 p99=0.112 ms ratio=3.004
+    B labels: mean=0.085 p99=0.136 ms ratio=3.543
+    A record bitmap, in batches: mean=0.040 p99=0.075 ms ratio=1.683
+    C, relation copy, in batches: mean=0.037 p99=0.063 ms ratio=1.578
+    C, both ACL numbers copied, in batches: mean=0.030 p99=0.050 ms ratio=1.258
+    C, both ACL numbers copied: mean=0.024 p99=0.035 ms ratio=0.999
+shape=independent nodes=4000000 entries=12000000 most_connected_node=120324 queries=500 repeats=5
+  caller=sees_all start=ordinary wrong=0 examined: no_checks=694 checked=694
+    no checks: mean=0.017 p99=0.030 ms ratio=1.000
+    A record bitmap: mean=0.019 p99=0.032 ms ratio=1.102
+    C ACL lookup: mean=0.037 p99=0.061 ms ratio=2.137
+    C, ACL number copied to relation: mean=0.032 p99=0.052 ms ratio=1.845
+    C on demand: mean=0.097 p99=0.160 ms ratio=5.587
+    B labels: mean=0.082 p99=0.136 ms ratio=4.720
+    A record bitmap, in batches: mean=0.028 p99=0.048 ms ratio=1.626
+    C, relation copy, in batches: mean=0.051 p99=0.092 ms ratio=2.924
+    C, both ACL numbers copied, in batches: mean=0.029 p99=0.047 ms ratio=1.660
+    C, both ACL numbers copied: mean=0.022 p99=0.038 ms ratio=1.265
+  caller=sees_all start=hub wrong=0 examined: no_checks=1053 checked=1053
+    no checks: mean=0.023 p99=0.037 ms ratio=1.000
+    A record bitmap: mean=0.026 p99=0.041 ms ratio=1.087
+    C ACL lookup: mean=0.047 p99=0.073 ms ratio=1.963
+    C, ACL number copied to relation: mean=0.041 p99=0.065 ms ratio=1.729
+    C on demand: mean=0.118 p99=0.188 ms ratio=4.947
+    B labels: mean=0.105 p99=0.165 ms ratio=4.390
+    A record bitmap, in batches: mean=0.037 p99=0.059 ms ratio=1.586
+    C, relation copy, in batches: mean=0.062 p99=0.097 ms ratio=2.618
+    C, both ACL numbers copied, in batches: mean=0.038 p99=0.059 ms ratio=1.624
+    C, both ACL numbers copied: mean=0.029 p99=0.046 ms ratio=1.225
+  caller=1 groups start=ordinary wrong=0 examined: no_checks=706 checked=65
+    no checks: mean=0.018 p99=0.034 ms ratio=1.000
+    A record bitmap: mean=0.002 p99=0.006 ms ratio=0.135
+    C ACL lookup: mean=0.003 p99=0.010 ms ratio=0.170
+    C, ACL number copied to relation: mean=0.001 p99=0.005 ms ratio=0.108
+    C on demand: mean=0.007 p99=0.036 ms ratio=0.427
+    B labels: mean=0.005 p99=0.028 ms ratio=0.325
+    A record bitmap, in batches: mean=0.002 p99=0.006 ms ratio=0.154
+    C, relation copy, in batches: mean=0.003 p99=0.008 ms ratio=0.188
+    C, both ACL numbers copied, in batches: mean=0.002 p99=0.006 ms ratio=0.152
+    C, both ACL numbers copied: mean=0.001 p99=0.005 ms ratio=0.092
+  caller=1 groups start=hub wrong=0 examined: no_checks=1042 checked=9233
+    no checks: mean=0.025 p99=0.044 ms ratio=1.000
+    A record bitmap: mean=0.039 p99=0.099 ms ratio=1.554
+    C ACL lookup: mean=0.061 p99=0.126 ms ratio=2.415
+    C, ACL number copied to relation: mean=0.040 p99=0.091 ms ratio=1.593
+    C on demand: mean=0.662 p99=0.952 ms ratio=25.930
+    B labels: mean=0.333 p99=0.563 ms ratio=13.033
+    A record bitmap, in batches: mean=0.034 p99=0.099 ms ratio=1.331
+    C, relation copy, in batches: mean=0.044 p99=0.110 ms ratio=1.730
+    C, both ACL numbers copied, in batches: mean=0.031 p99=0.086 ms ratio=1.219
+    C, both ACL numbers copied: mean=0.033 p99=0.081 ms ratio=1.305
+  caller=10 groups start=ordinary wrong=0 examined: no_checks=697 checked=156
+    no checks: mean=0.018 p99=0.032 ms ratio=1.000
+    A record bitmap: mean=0.003 p99=0.022 ms ratio=0.172
+    C ACL lookup: mean=0.004 p99=0.042 ms ratio=0.250
+    C, ACL number copied to relation: mean=0.002 p99=0.023 ms ratio=0.152
+    C on demand: mean=0.015 p99=0.353 ms ratio=0.835
+    B labels: mean=0.011 p99=0.257 ms ratio=0.634
+    A record bitmap, in batches: mean=0.004 p99=0.016 ms ratio=0.229
+    C, relation copy, in batches: mean=0.004 p99=0.023 ms ratio=0.264
+    C, both ACL numbers copied, in batches: mean=0.003 p99=0.014 ms ratio=0.181
+    C, both ACL numbers copied: mean=0.002 p99=0.020 ms ratio=0.126
+  caller=10 groups start=hub wrong=0 examined: no_checks=1044 checked=7784
+    no checks: mean=0.025 p99=0.044 ms ratio=1.000
+    A record bitmap: mean=0.036 p99=0.094 ms ratio=1.438
+    C ACL lookup: mean=0.056 p99=0.124 ms ratio=2.186
+    C, ACL number copied to relation: mean=0.037 p99=0.088 ms ratio=1.462
+    C on demand: mean=0.499 p99=0.788 ms ratio=19.451
+    B labels: mean=0.260 p99=0.477 ms ratio=10.158
+    A record bitmap, in batches: mean=0.031 p99=0.093 ms ratio=1.218
+    C, relation copy, in batches: mean=0.041 p99=0.105 ms ratio=1.601
+    C, both ACL numbers copied, in batches: mean=0.029 p99=0.082 ms ratio=1.134
+    C, both ACL numbers copied: mean=0.031 p99=0.076 ms ratio=1.215
+  caller=100 groups start=ordinary wrong=0 examined: no_checks=691 checked=243
+    no checks: mean=0.018 p99=0.032 ms ratio=1.000
+    A record bitmap: mean=0.004 p99=0.027 ms ratio=0.264
+    C ACL lookup: mean=0.007 p99=0.049 ms ratio=0.386
+    C, ACL number copied to relation: mean=0.004 p99=0.032 ms ratio=0.270
+    C on demand: mean=0.023 p99=0.214 ms ratio=1.302
+    B labels: mean=0.017 p99=0.146 ms ratio=0.935
+    A record bitmap, in batches: mean=0.005 p99=0.031 ms ratio=0.324
+    C, relation copy, in batches: mean=0.007 p99=0.050 ms ratio=0.417
+    C, both ACL numbers copied, in batches: mean=0.005 p99=0.025 ms ratio=0.283
+    C, both ACL numbers copied: mean=0.004 p99=0.025 ms ratio=0.221
+  caller=100 groups start=hub wrong=0 examined: no_checks=1048 checked=2741
+    no checks: mean=0.025 p99=0.044 ms ratio=1.000
+    A record bitmap: mean=0.023 p99=0.052 ms ratio=0.934
+    C ACL lookup: mean=0.033 p99=0.073 ms ratio=1.310
+    C, ACL number copied to relation: mean=0.024 p99=0.052 ms ratio=0.969
+    C on demand: mean=0.149 p99=0.380 ms ratio=5.872
+    B labels: mean=0.095 p99=0.222 ms ratio=3.764
+    A record bitmap, in batches: mean=0.021 p99=0.057 ms ratio=0.847
+    C, relation copy, in batches: mean=0.029 p99=0.076 ms ratio=1.151
+    C, both ACL numbers copied, in batches: mean=0.020 p99=0.050 ms ratio=0.811
+    C, both ACL numbers copied: mean=0.021 p99=0.045 ms ratio=0.829
+  scattered checks, ps each: record_bitmap=4420 acl_lookup=10085 on_demand=67410 (hits 1127117 1128890 1129563)
+  caller=1000 groups start=ordinary wrong=0 examined: no_checks=702 checked=600
+    no checks: mean=0.018 p99=0.032 ms ratio=1.000
+    A record bitmap: mean=0.017 p99=0.033 ms ratio=0.947
+    C ACL lookup: mean=0.028 p99=0.057 ms ratio=1.560
+    C, ACL number copied to relation: mean=0.023 p99=0.047 ms ratio=1.284
+    C on demand: mean=0.075 p99=0.157 ms ratio=4.126
+    B labels: mean=0.056 p99=0.116 ms ratio=3.085
+    A record bitmap, in batches: mean=0.022 p99=0.043 ms ratio=1.254
+    C, relation copy, in batches: mean=0.035 p99=0.078 ms ratio=1.973
+    C, both ACL numbers copied, in batches: mean=0.021 p99=0.041 ms ratio=1.190
+    C, both ACL numbers copied: mean=0.018 p99=0.035 ms ratio=0.993
+  caller=1000 groups start=hub wrong=0 examined: no_checks=1052 checked=1059
+    no checks: mean=0.024 p99=0.037 ms ratio=1.000
+    A record bitmap: mean=0.027 p99=0.048 ms ratio=1.126
+    C ACL lookup: mean=0.042 p99=0.075 ms ratio=1.717
+    C, ACL number copied to relation: mean=0.035 p99=0.064 ms ratio=1.446
+    C on demand: mean=0.107 p99=0.198 ms ratio=4.400
+    B labels: mean=0.081 p99=0.149 ms ratio=3.340
+    A record bitmap, in batches: mean=0.033 p99=0.063 ms ratio=1.379
+    C, relation copy, in batches: mean=0.050 p99=0.102 ms ratio=2.053
+    C, both ACL numbers copied, in batches: mean=0.032 p99=0.061 ms ratio=1.341
+    C, both ACL numbers copied: mean=0.028 p99=0.050 ms ratio=1.165
+max_rss_mb=1155 elapsed=29.61s
