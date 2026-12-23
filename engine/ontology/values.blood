@@ -1,0 +1,119 @@
+/// Property values. A client's JSON doesn't say whether a string is a date, so the ontology
+/// converts each value to the type that its property declares.
+namespace norma.ontology
+
+/// What the property takes, for a person to read.
+priv fn expected(v: ValueType, many: bool) -> str {
+    let one: str = match v {
+        .Text | .String => "a string",
+        .Int => "a whole number of at most 64 bits",
+        .Float => "a finite number",
+        .Bool => "true or false",
+        .Date => "a date like 2026-12-23",
+        .DateTime => "a time like 2026-12-23T10:00:00Z",
+        .OneOf(values) => "one of: ${std.text.join(values, ", ")}",
+    }
+    if many { "a list, each item $one" } else { one }
+}
+
+priv fn as_day(s: str) -> Option<i32> {
+    try { .Some(std.time.days_from_civil(std.time.parse_date(s)?).to_i32()) } catch { Malformed { .. } => .None }
+}
+
+/// Microseconds since 1970, rounded down. Times run from 1677 to 2262.
+priv fn as_time(s: str) -> Option<i64> {
+    let t = try { std.time.parse_rfc3339(s)? } catch { Malformed { .. } => return .None }
+    .Some(std.i64.div_floor(t.ns, 1000))
+}
+
+priv fn as_int(s: str) -> Option<i64> { (try std.num.parse_i64(s)).ok() }
+
+priv fn is_known(s: str, values: Vec<str>) -> bool { values.contains(s) }
+
+/// One value of a property. For a property that holds a list, this is one item.
+pub fn PropertyInfo.convert_one(p: PropertyInfo, v: norma.core.Value) -> Option<norma.core.Value> {
+    match p.value {
+        .Text | .String => if v is .Text(_) { .Some(v.clone()) } else { .None },
+        .OneOf(values) => if v is .Text(s) && is_known(s, values) { .Some(v.clone()) } else { .None },
+        .Bool => if v is .Bool(_) { .Some(v.clone()) } else { .None },
+        .Int => match v {
+            .Int(_) => .Some(v.clone()),
+            // Numbers over 2^53 travel as strings.
+            .Text(s) => match as_int(s) { .Some(n) => .Some(.Int(n)), .None => .None },
+            _ => .None,
+        },
+        .Float => match v {
+            .Int(n) => .Some(.Real(n.to_f64())),
+            .Real(x) => if x.is_finite() { .Some(v.clone()) } else { .None },
+            _ => .None,
+        },
+        .Date => match v {
+            .Date(_) => .Some(v.clone()),
+            .Text(s) => match as_day(s) { .Some(d) => .Some(.Date(d)), .None => .None },
+            _ => .None,
+        },
+        .DateTime => match v {
+            .Time(_) => .Some(v.clone()),
+            .Text(s) => match as_time(s) { .Some(t) => .Some(.Time(t)), .None => .None },
+            _ => .None,
+        },
+    }
+}
+
+/// The items of a list value, one by one. `None` if it isn't a list.
+priv fn items(v: norma.core.Value) -> Option<Vec<norma.core.Value>> {
+    let out: Vec<norma.core.Value> = []
+    match v {
+        .Texts(xs) => { for x in xs { out.push(.Text(x.clone())) } },
+        .Ints(xs) => { for x in xs { out.push(.Int(x)) } },
+        .Reals(xs) => { for x in xs { out.push(.Real(x)) } },
+        .Bools(xs) => { for x in xs { out.push(.Bool(x)) } },
+        .Dates(xs) => { for x in xs { out.push(.Date(x)) } },
+        .Times(xs) => { for x in xs { out.push(.Time(x)) } },
+        .Text(_) | .Int(_) | .Real(_) | .Bool(_) | .Date(_) | .Time(_) => { return .None },
+    }
+    .Some(out)
+}
+
+/// The value as this property stores it, or `None` if it doesn't fit. Converting twice changes
+/// nothing more.
+pub fn PropertyInfo.convert(p: PropertyInfo, v: norma.core.Value) -> Option<norma.core.Value> {
+    if !p.many { return p.convert_one(v) }
+    let .Some(list) = items(v) else { return .None }
+    let texts: Vec<str> = []
+    let ints: Vec<i64> = []
+    let reals: Vec<f64> = []
+    let bools: Vec<bool> = []
+    let dates: Vec<i32> = []
+    let times: Vec<i64> = []
+    for x in list {
+        let .Some(one) = p.convert_one(x) else { return .None }
+        match one {
+            .Text(s) => texts.push(s.clone()),
+            .Int(n) => ints.push(n),
+            .Real(f) => reals.push(f),
+            .Bool(b) => bools.push(b),
+            .Date(d) => dates.push(d),
+            .Time(t) => times.push(t),
+            _ => { return .None },
+        }
+    }
+    .Some(match p.value {
+        .Text | .String | .OneOf(_) => .Texts(texts),
+        .Int => .Ints(ints),
+        .Float => .Reals(reals),
+        .Bool => .Bools(bools),
+        .Date => .Dates(dates),
+        .DateTime => .Times(times),
+    })
+}
+
+/// A filter value for a property, by name.
+pub fn Ontology.convert(o: Ontology, property: str, v: norma.core.Value) -> norma.core.Converted {
+    let .Some(id) = o.property_id(property) else { return .UnknownProperty }
+    let .Some(p) = o.property(id) else { return .UnknownProperty }
+    match p.convert_one(v) {
+        .Some(x) => .Value(x),
+        .None => .WrongType { expected: expected(p.value, false) },
+    }
+}

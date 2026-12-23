@@ -1,0 +1,40 @@
+namespace norma.lifecycle
+
+priv fn list(n: u64) -> norma.core.Condemned { norma.core.Condemned { seq: norma.core.Seq { n }, objects: .Here([]) } }
+
+test "the waiting time outlasts a lease, also on a clock that runs 5% fast" {
+    assert norma.core.WAIT_NS / 105 * 100 > norma.core.LEASE_NS
+}
+
+test "a lease ends after 60 s, and asking again doesn't extend it" {
+    provide { norma.core.Timer.Sim(1) } {
+        let old = Lease.start()
+        norma.core.TimerControl.advance(norma.core.LEASE_NS - 1)
+        old.check()?
+        let new = Lease.start()
+        norma.core.TimerControl.advance(1)
+        assert (try old.check()) is .Err(_)
+        new.check()?
+    }
+}
+
+test "the wait starts when this process first sees the entry" {
+    let w = Waits.new()
+    w.see([list(7)], 100)
+    w.see([list(7), list(8)], 100 + norma.core.WAIT_NS - 1)
+    assert !w.is_over(norma.core.Seq { n: 7 }, 100 + norma.core.WAIT_NS - 1)
+    assert w.is_over(norma.core.Seq { n: 7 }, 100 + norma.core.WAIT_NS)
+    assert !w.is_over(norma.core.Seq { n: 8 }, 100 + norma.core.WAIT_NS)
+    assert !w.is_over(norma.core.Seq { n: 9 }, std.i64.MAX)
+}
+
+test "no object is deleted under a lease, whatever the order of reads and commits" (seed: u64, mut t: std.Tape) {
+    // The object is condemned at `c`. The reader got a root from before that, the deleter one from after it.
+    let c = 1_000_000_000_000i64
+    let sent = c - t.pick(1_000_000_000).to_i64()
+    let seen = c + t.pick(100_000_000_000).to_i64()
+    let w = Waits.new()
+    w.see([list(1)], seen)
+    let at = seen + t.pick(2 * norma.core.WAIT_NS.to_u64()).to_i64()
+    if w.is_over(norma.core.Seq { n: 1 }, at) { assert left_at(sent, at) == 0 }
+}

@@ -1,0 +1,198 @@
+/// An RDF graph in memory, as the Turtle and RDF/XML readers build it.
+namespace norma.ontology
+
+pub const RDF: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+pub const RDFS: str = "http://www.w3.org/2000/01/rdf-schema#"
+pub const OWL: str = "http://www.w3.org/2002/07/owl#"
+pub const XSD: str = "http://www.w3.org/2001/XMLSchema#"
+
+/// The largest file an import reads.
+pub const MAX_RDF_BYTES: u64 = 268_435_456
+pub const MAX_TRIPLES: u64 = 20_000_000
+
+@derive(Eq, Hash, Show)
+pub enum Term {
+    Iri(str)
+    /// A node without a name. The text is only a label within this graph.
+    Blank(str)
+    Literal { text: str, datatype: str, language: str }
+}
+
+/// A term's position in `Graph.terms`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TermId {
+    pub n: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Triple {
+    pub subject: TermId
+    pub predicate: TermId
+    pub object: TermId
+}
+
+/// Triples in file order, with an index by subject.
+pub struct Graph {
+    pub terms: Vec<Term>
+    pub triples: Vec<Triple>
+    priv ids: Map<Term, TermId>
+    /// Triple positions, by the subject's term number.
+    priv by_subject: Vec<Vec<u32>>
+    priv blanks: u64
+}
+
+/// A file that can't be read, and where reading stopped. Lines and columns start at 1.
+@derive(Eq, Show)
+pub struct RdfError {
+    pub line: u64
+    pub column: u64
+    pub message: str
+}
+
+pub fn Graph.new() -> Graph {
+    Graph { terms: [], triples: [], ids: Map.new(), by_subject: [], blanks: 0 }
+}
+
+pub fn Graph.term(mut g: Graph, move t: Term) -> TermId {
+    if g.ids.lookup(t) is .Some(id) { return id }
+    let id = TermId { n: g.terms.len().to_u32() }
+    g.terms.push(t.clone())
+    g.by_subject.push([])
+    g.ids.insert(move t, id)
+    id
+}
+
+pub fn Graph.iri(mut g: Graph, iri: str) -> TermId { g.term(.Iri(iri.clone())) }
+
+/// A new nameless node. Labels from files get another prefix, so the two never meet.
+pub fn Graph.fresh(mut g: Graph) -> TermId {
+    g.blanks += 1
+    let n: u64 = g.blanks
+    g.term(.Blank("g$n"))
+}
+
+pub fn Graph.add(mut g: Graph, subject: TermId, predicate: TermId, object: TermId) {
+    g.by_subject[subject.n.to_u64()].push(g.triples.len().to_u32())
+    g.triples.push(Triple { subject, predicate, object })
+}
+
+/// The number of an IRI, if the graph mentions it.
+pub fn Graph.find(g: Graph, iri: str) -> Option<TermId> { g.ids.lookup(Term.Iri(iri.clone())) }
+
+/// Every triple about a subject, in file order.
+pub fn Graph.about(g: Graph, subject: TermId) -> Vec<Triple> {
+    let out: Vec<Triple> = []
+    for at in g.by_subject[subject.n.to_u64()] { out.push(g.triples[at.to_u64()]) }
+    out
+}
+
+pub fn Graph.objects(g: Graph, subject: TermId, predicate: str) -> Vec<TermId> {
+    let out: Vec<TermId> = []
+    let .Some(p) = g.find(predicate) else { return out }
+    for at in g.by_subject[subject.n.to_u64()] {
+        let t: Triple = g.triples[at.to_u64()]
+        if t.predicate == p { out.push(t.object) }
+    }
+    out
+}
+
+/// The IRI of a term, or "" for a nameless node or a literal.
+pub fn Graph.iri_of(g: Graph, t: TermId) -> str {
+    match g.terms[t.n.to_u64()] {
+        .Iri(s) => s.clone(),
+        _ => "",
+    }
+}
+
+/// The text of a literal, or "" for anything else.
+pub fn Graph.literal_of(g: Graph, t: TermId) -> str {
+    match g.terms[t.n.to_u64()] {
+        .Literal { text, .. } => text.clone(),
+        _ => "",
+    }
+}
+
+/// The items of an RDF list, or `None` if the list is broken or goes round in a circle.
+pub fn Graph.list(g: Graph, head: TermId) -> Option<Vec<TermId>> {
+    let out: Vec<TermId> = []
+    let at: TermId = head
+    while g.iri_of(at) != "${RDF}nil" {
+        let first = g.objects(at, "${RDF}first")
+        let rest = g.objects(at, "${RDF}rest")
+        if first.len() != 1 || rest.len() != 1 || out.len() > g.triples.len() { return .None }
+        out.push(first[0])
+        at = rest[0]
+    }
+    .Some(out)
+}
+
+/// Whether the text starts with a scheme, such as `http:`.
+priv fn has_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == ':' { return i > 0 }
+        let letter: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let later: bool = (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !letter && !(i > 0 && later) { return false }
+    }
+    false
+}
+
+/// Everything before the first `mark`, or the whole text.
+priv fn before(s: str, mark: str) -> str from {} {
+    let at: u64 = s.find(mark) ?? s.len()
+    s[0..at].clone()
+}
+
+/// Where the path begins in an absolute IRI: after the scheme and any `//host`.
+priv fn path_start(s: str) -> u64 {
+    let colon: u64 = s.find(":") ?? 0
+    let after: u64 = std.num.min(colon + 1, s.len())
+    if !s[after..].starts_with("//") { return after }
+    s.find_from("/", after + 2) ?? s.len()
+}
+
+/// Takes out `.` and `..` segments, as RFC 3986 section 5.2.4 asks.
+priv fn remove_dots(path: str) -> str {
+    let kept: Vec<str> = []
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let last: bool = i + 1 == parts.len()
+        if parts[i] == "." {
+            if last { kept.push("") }
+        } else if parts[i] == ".." {
+            if kept.len() > 1 { let _ = try kept.pop() }
+            if last { kept.push("") }
+        } else { kept.push(parts[i].clone()) }
+    }
+    std.text.join(kept, "/")
+}
+
+/// Completes a relative IRI, as RFC 3986 section 5.2 asks. IRIs name things here and are compared
+/// as text, so nothing else about them is changed.
+pub fn resolve_iri(base: str, reference: str) -> str from {} {
+    if has_scheme(reference) || base.len() == 0 { return reference.clone() }
+    let whole = before(base, "#")
+    if reference.len() == 0 { return whole }
+    if reference.starts_with("#") { return "$whole$reference" }
+    let plain = before(whole, "?")
+    if reference.starts_with("?") { return "$plain$reference" }
+    if reference.starts_with("//") {
+        let scheme = before(plain, ":")
+        return "$scheme:$reference"
+    }
+    let start: u64 = path_start(plain)
+    let root: str = plain[0..start].clone()
+    let tail_at: u64 = std.num.min(reference.find("?") ?? reference.len(), reference.find("#") ?? reference.len())
+    let tail: str = reference[tail_at..].clone()
+    let ref_path: str = reference[0..tail_at].clone()
+    if ref_path.starts_with("/") { return "$root${remove_dots(ref_path)}$tail" }
+    let folder: u64 = start
+    for i in start..plain.len() {
+        if plain.byte(i) == '/' { folder = i + 1 }
+    }
+    let joined: str = plain[start..folder].clone()
+    if joined.len() == 0 && root.contains("//") { joined = "/" }
+    joined.push(ref_path)
+    "$root${remove_dots(joined)}$tail"
+}
