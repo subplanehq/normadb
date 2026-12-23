@@ -1,0 +1,211 @@
+/// Builds and merges the three kinds of vector parts. Pure, apart from using all cores.
+///
+/// A row's vectors go into one part per kind and space. Vectors of a space that the settings don't
+/// have, or with another number of dimensions, are refused as damage, because the writer checks both.
+namespace norma.vector
+
+priv fn is_ours(kind: norma.core.PartKind) -> bool { kind == .VectorCodes || kind == .VectorMiddle || kind == .VectorExact }
+
+/// The dense space of this name.
+pub fn space_of(settings: norma.core.Settings, name: str) -> Option<norma.core.VectorSpace> {
+    for s in settings.spaces { if s.name == name && s.kind == .Dense && s.dimensions > 0 && s.dimensions <= 16384 { return .Some(s.clone()) } }
+    .None
+}
+
+/// The prepared vectors of one space, in order of record number.
+pub struct Prepared { pub recs: Vec<norma.core.RecNo>, pub rows: Vec<f32> }
+
+/// Takes the vectors of one space out of these rows. Rows without one are left out.
+pub fn prepared(space: norma.core.VectorSpace, rows: [norma.core.Row]) -> Prepared fails { norma.core.Damaged } requires space.dimensions <= 16384 {
+    let w = padded(space.dimensions)
+    let out = Prepared { recs: [], rows: [] }
+    let one: Vec<f32> = Vec.filled(w, 0.0)
+    for r in rows {
+        let .Some(record) = r.record else { continue }
+        for v in record.vectors {
+            if v.space != space.name { continue }
+            if v.values.len() != space.dimensions.to_u64() { fail norma.core.Damaged { what: "vector has the wrong dimensions" } }
+            if out.recs.len() > 0 && out.recs[out.recs.len() - 1].n >= r.rec.n { fail norma.core.Damaged { what: "rows out of order" } }
+            prepare(v.values, space.distance, mut one)
+            out.recs.push(r.rec)
+            out.rows.append_copy(one)
+            break
+        }
+    }
+    out
+}
+
+/// The clusters of one space with their padded centres, ready for assignment.
+pub struct Targets { pub numbers: Vec<norma.core.ClusterNo>, pub centres: Vec<f32> }
+
+priv fn is_in(xs: [norma.core.ClusterNo], x: norma.core.ClusterNo) -> bool { for y in xs { if y == x { return true } }; false }
+
+/// Clusters rise by number. Ones in `without` are left out.
+pub fn Targets.of(space: norma.core.VectorSpace, clusters: [norma.core.Cluster], without: [norma.core.ClusterNo]) -> Targets fails { norma.core.Damaged } requires space.dimensions <= 16384 {
+    let w = padded(space.dimensions)
+    let order: Vec<Scored> = []
+    for i in 0..clusters.len() {
+        if clusters[i].space != space.name || is_in(without, clusters[i].no) { continue }
+        if clusters[i].centre.len() != w { fail norma.core.Damaged { what: "centre has the wrong dimensions" } }
+        order.push(Scored { score: 0.0, id: i })
+    }
+    order.sort_by { (a: Scored, b: Scored) -> std.Ordering => clusters[a.id].no.cmp(clusters[b.id].no) }
+    let out = Targets { numbers: Vec.with_capacity(order.len()), centres: Vec.with_capacity(order.len() * w) }
+    for o in order { out.numbers.push(clusters[o.id].no); out.centres.append_copy(clusters[o.id].centre) }
+    out
+}
+
+/// A record on its way into a cluster: its number, its row, and the cluster's place in the targets.
+@derive(Copy)
+pub struct Filing { pub rec: norma.core.RecNo, pub row: u64, pub to: u64 }
+
+/// Codes these records and lays them out by cluster. `rows` and `t` are padded to the same width.
+pub fn file_codes(space: norma.core.VectorSpace, shard: norma.core.ShardNo, seed: u64, t: Targets, rows: [f32], filings: [Filing]) -> norma.core.BuiltPart needs { std.tasks.Tasks }
+    requires filings.len() > 0 && space.dimensions > 0 && space.dimensions <= 16384
+{
+    let w = padded(space.dimensions)
+    let lists: Vec<Vec<Filing>> = [[] for _ in 0..t.numbers.len()]
+    for f in filings { lists[f.to].push(f) }
+    let used: Vec<u64> = []
+    for i in 0..lists.len() { if lists[i].len() > 0 { used.push(i) } }
+    let turn = Rotation.new(w, seed)
+    let clusters = std.tasks.par_map_dynamic(used, 1) { i =>
+        let centre = t.centres.view_of()[i * w..(i + 1) * w]
+        let turned_centre: Vec<f32> = Vec.filled(w, 0.0)
+        let turned: Vec<f32> = Vec.filled(w, 0.0)
+        turn.turn(centre, mut turned_centre)
+        let out = Vec.with_capacity<Coded>(lists[i].len())
+        for f in lists[i] {
+            let x = rows[f.row * w..(f.row + 1) * w]
+            turn.turn(x, mut turned)
+            out.push(code(f.rec, x, centre, turned, turned_centre, space.distance))
+        }
+        (t.numbers[i], out)
+    }
+    codes_part(space.name, shard, CodeForm { distance: space.distance, rotation: ROTATION, seed, width: w.to_u32() }, clusters)
+}
+
+/// `PartBuilder.build` for the vector kinds.
+pub fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> needs { std.tasks.Tasks } fails { norma.core.BuildError } {
+    if !is_ours(kind) { fail .WrongKind }
+    let out: Vec<norma.core.BuiltPart> = []
+    try {
+        for s in settings.spaces {
+            let .Some(space) = space_of(settings, s.name) else { continue }
+            let p = prepared(space, rows)?
+            if p.recs.len() == 0 { continue }
+            let w = padded(space.dimensions)
+            if kind == .VectorCodes {
+                let t = Targets.of(space, clusters, [])?
+                if t.numbers.len() == 0 { fail norma.core.Damaged { what: "a space has vectors but no clusters" } }
+                let near = nearest_centres(p.rows, t.centres, w)
+                let filings = [Filing { rec: p.recs[i], row: i, to: near[i].centre.to_u64() } for i in 0..near.len()]
+                out.push(file_codes(space, shard, settings.vectors.seed, t, p.rows, filings))
+                continue
+            }
+            let codec = if kind == .VectorMiddle { settings.middle_codec } else { settings.exact_codec }
+            let .Some(size) = row_bytes(codec, w) else { fail norma.core.Damaged { what: "settings name a codec that rows can't have" } }
+            let b = std.bytes.Bytes.with_capacity(p.recs.len() * size)
+            for i in 0..p.recs.len() { let x = p.rows.view_of()[i * w..(i + 1) * w]; push_row(codec, x, bias_of(x, space.distance), mut b) }
+            out.push(rows_part(kind, space.name, shard, codec, space.distance, w.to_u32(), p.recs, b))
+        }
+    } catch { norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what }) }
+    out
+}
+
+/// A section of a whole object, checked.
+pub fn cut(object: [u8], s: norma.core.Section) -> [u8] from { object } fails { norma.core.Damaged } {
+    if s.at > object.len() || s.len > object.len() - s.at { fail norma.core.Damaged { what: "section outside its part" } }
+    let b = object[s.at..s.at + s.len]
+    if !s.matches(b) { fail norma.core.Damaged { what: "section has the wrong checksum" } }
+    b
+}
+
+/// `PartBuilder.merge` for the vector kinds. Codes and rows are copied as they are. Parts of
+/// different spaces, codecs or rotations stay apart.
+pub fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput], _settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+    if !is_ours(kind) { fail .WrongKind }
+    try {
+        for i in inputs { if i.part.kind != kind { fail norma.core.Damaged { what: "a part of another kind" } } }
+        if kind == .VectorCodes { merge_codes(shard, inputs)? } else { merge_rows(kind, shard, inputs)? }
+    } catch { norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what }) }
+}
+
+priv struct CodesGroup { space: str, form: CodeForm, at: Map<norma.core.ClusterNo, u64>, clusters: Vec<(norma.core.ClusterNo, Vec<Coded>)>, seen: norma.core.RecordSet }
+
+priv fn merge_codes(shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.Damaged } {
+    let groups: Vec<CodesGroup> = []
+    for input in inputs {
+        let d = open_codes(cut(input.bytes, input.part.directory)?)?
+        let form = CodeForm { distance: d.distance, rotation: d.rotation, seed: d.seed, width: d.width }
+        let g = groups.len()
+        for i in 0..groups.len() { if groups[i].space == input.part.space && groups[i].form == form { g = i } }
+        if g == groups.len() { groups.push(CodesGroup { space: input.part.space.clone(), form, at: Map.new(), clusters: [], seen: norma.core.RecordSet.new() }) }
+        let size = block_bytes(d.width.to_u64())
+        for r in d.runs {
+            let bytes = cut(input.bytes, r.bytes)?
+            for k in 0..blocks_for(r.count.to_u64()) {
+                let block = bytes[k * size..(k + 1) * size]
+                let left = used_lanes(r.count, k)
+                while left != 0 {
+                    let lane = left.trailing_zeros().to_u64()
+                    left &= left - 1
+                    let rec = record_at(block, lane)
+                    if input.dead.contains(rec) { continue }
+                    if rec.n >= norma.core.SET_RECORDS_MAX || !groups[g].seen.insert(rec) { fail norma.core.Damaged { what: "a record is live in two merged parts" } }
+                    let c = groups[g].at.lookup(r.cluster) ?? groups[g].clusters.len()
+                    if c == groups[g].clusters.len() { groups[g].at.insert(r.cluster, c); groups[g].clusters.push((r.cluster, [])) }
+                    groups[g].clusters[c].1.push(read_code(block, lane))
+                }
+            }
+        }
+    }
+    let out: Vec<norma.core.BuiltPart> = []
+    for g in mut groups {
+        if g.clusters.len() == 0 { continue }
+        g.clusters.sort_by { (a: (norma.core.ClusterNo, Vec<Coded>), b: (norma.core.ClusterNo, Vec<Coded>)) -> std.Ordering => a.0.cmp(b.0) }
+        out.push(codes_part(g.space, shard, g.form, g.clusters))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Kept { rec: norma.core.RecNo, input: u32, row: u32 }
+
+@derive(Eq)
+priv struct RowForm { space: str, codec: norma.core.Codec, distance: norma.core.Distance, width: u32 }
+
+priv fn merge_rows(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.Damaged } {
+    let dirs: Vec<RowsDir> = []
+    let forms: Vec<RowForm> = []
+    let kept: Vec<Vec<Kept>> = []
+    for n in 0..inputs.len() {
+        let input = inputs[n]
+        let d = open_rows(cut(input.bytes, input.part.directory)?)?
+        for p in 0..d.pages.len() { let _ = cut(input.bytes, d.place(p * d.page_rows.to_u64()).0)? }
+        let form = RowForm { space: input.part.space.clone(), codec: d.codec, distance: d.distance, width: d.width }
+        let g = forms.len()
+        for i in 0..forms.len() { if forms[i] == form { g = i } }
+        if g == forms.len() { forms.push(move form); kept.push([]) }
+        let recs = Numbers.read(cut(input.bytes, d.index)?, d.count.to_u64(), false)?.to_vec()
+        for i in 0..recs.len() { if !input.dead.contains(recs[i]) { kept[g].push(Kept { rec: recs[i], input: n.to_u32(), row: i.to_u32() }) } }
+        dirs.push(move d)
+    }
+    let out: Vec<norma.core.BuiltPart> = []
+    for g in 0..forms.len() {
+        if kept[g].len() == 0 { continue }
+        let list = kept[g].clone()
+        list.sort_unstable_by { (a: Kept, b: Kept) -> std.Ordering => a.rec.cmp(b.rec) }
+        let recs = Vec.with_capacity<norma.core.RecNo>(list.len())
+        let rows = std.bytes.Bytes.with_capacity(list.len() * dirs[list[0].input.to_u64()].row_size())
+        for k in list {
+            if recs.len() > 0 && recs[recs.len() - 1] == k.rec { fail norma.core.Damaged { what: "a record is live in two merged parts" } }
+            recs.push(k.rec)
+            let d = dirs[k.input.to_u64()]
+            let (page, at) = d.place(k.row.to_u64())
+            rows.push_bytes(inputs[k.input.to_u64()].bytes.view_of()[page.at + at..page.at + at + d.row_size()])
+        }
+        out.push(rows_part(kind, forms[g].space, shard, forms[g].codec, forms[g].distance, forms[g].width, recs, rows))
+    }
+    out
+}

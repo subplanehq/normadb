@@ -1,0 +1,228 @@
+/// Search: route to the nearest clusters, estimate with 1-bit codes, then rescore twice.
+///
+/// The permission check comes first. A record is scored only after the scope allowed it, so a hidden
+/// record never becomes a candidate and never moves the rank that others must beat.
+namespace norma.vector
+
+/// How far a query looks.
+@derive(Copy, Eq, Show)
+pub struct Reach { pub clusters: u64, pub codes: u64, pub middle: u64, pub exact: u64 }
+
+/// `effort` 5 is what the settings say, and 0 means the same. Two steps up do twice the work.
+pub fn Reach.of(s: norma.core.Settings, k: u32, effort: u32) -> Reach {
+    let e = if effort == 0 { 5u32 } else { std.num.clamp(effort, 1, 10) }
+    let factor = ((e.to_f64() - 5.0) / 2.0).exp2()
+    let n = k.to_u64()
+    Reach {
+        clusters: std.num.max(1, (s.vectors.probe_clusters.to_f64() * factor).to_u64()),
+        codes: (s.vectors.min_codes.to_f64() * factor).to_u64(),
+        // Enough for the caller's `k`, with some to spare for the order to change.
+        middle: std.num.max((s.rescore_middle.to_f64() * factor).to_u64(), std.num.max(1, n * 2)),
+        exact: std.num.max(s.rescore_exact.to_u64(), std.num.max(1, n + n / 4)),
+    }
+}
+
+/// The lookup tables of a query for the codes of one rotation. `<signs, turned query>` is
+/// `scale * total + shift`.
+priv struct Lookup { seed: u64, table: Vec<u8>, scale: f32, shift: f32 }
+
+/// Fills the tables for `kernels.scan_block`.
+///
+/// Four code bits pick one of 16 sums of query values. Sums are rounded to `limit` steps, small
+/// enough that all groups together fit in 16 bits.
+@overflow(wrap)
+priv fn build_lookup(seed: u64, y: [f32]) -> Lookup requires y.len() % 128 == 0 && y.len() > 0 && y.len() <= 16384 {
+    let groups = y.len() / 4
+    let table: Vec<u8> = Vec.filled(groups * 16, 0)
+    let limit = std.num.min(255, 65535 / groups).to_f32()
+    let base: f32 = 0.0
+    let sum: f32 = 0.0
+    let span: f32 = 1e-30
+    for g in 0..groups {
+        let low: f32 = 0.0
+        let high: f32 = 0.0
+        for j in 0u64..4 {
+            let v = y[g * 4 + j]
+            sum += v
+            if v < 0.0 { low += v } else { high += v }
+        }
+        base += low
+        span = span.max(high - low)
+    }
+    for g in 0..groups {
+        let v = y[g * 4..g * 4 + 4]
+        let low = v[0].min(0.0) + v[1].min(0.0) + v[2].min(0.0) + v[3].min(0.0)
+        for e in 0u64..16 {
+            let s = -low
+            if (e & 1) != 0 { s += v[0] }
+            if (e & 2) != 0 { s += v[1] }
+            if (e & 4) != 0 { s += v[2] }
+            if (e & 8) != 0 { s += v[3] }
+            // A little below the limit, so that rounding can't pass it.
+            table[g * 16 + e] = (s.max(0.0) / span * (limit * 0.9999)).min(limit).round_ties_even().to_u8()
+        }
+    }
+    Lookup { seed, table, scale: 2.0 * span / (limit * 0.9999), shift: 2.0 * base - sum }
+}
+
+/// What a search found and did.
+pub struct Found { pub best: Vec<Scored>, pub scored: u64, pub clusters: u64 }
+
+/// The best `keep` of these records by their 8-bit rows. Records without a vector drop out.
+pub fn best_middle(ns: str, x: Loaded, q: Query, recs: [norma.core.RecNo], keep: u64, deadline: norma.core.Deadline) -> Vec<norma.core.RecNo> needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } requires keep > 0 && keep <= 1000000 {
+    let list = recs.to_vec()
+    list.sort_unstable_by { (a: norma.core.RecNo, b: norma.core.RecNo) -> std.Ordering => a.cmp(b) }
+    let top = Top.new(keep)
+    each_row(ns, x.middle, list, deadline) { i, codec, row => top.offer(Scored { score: q.rank(codec, row), id: list[i].n }) }?
+    [norma.core.RecNo.of(h.id) for h in top.finish()]
+}
+
+/// Scores the exact row of every permitted record. For measuring recall.
+pub fn scan_everything(ns: str, x: Loaded, q: Query, scope: norma.core.Scope, k: u64, deadline: norma.core.Deadline) -> Found needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } requires k > 0 && k <= 1000000 {
+    let top = Top.new(k)
+    let n: u64 = 0
+    for layer in 0..x.exact.len() {
+        let recs: Vec<norma.core.RecNo> = []
+        for r in x.exact[layer].numbers.to_vec() { if !x.exact[layer].mask.contains(r) && scope.folded(r) is .Some(_) { recs.push(r) } }
+        each_row(ns, x.exact, recs, deadline) { i, codec, row => top.offer(Scored { score: q.rank(codec, row), id: recs[i].n }); n += 1 }?
+    }
+    Found { best: top.finish().to_vec(), scored: n, clusters: 0 }
+}
+
+/// The best permitted records of the nearest clusters.
+pub fn scan_clusters(ns: str, x: Loaded, q: Query, scope: norma.core.Scope, reach: Reach, deadline: norma.core.Deadline) -> Found needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
+    let w = x.width
+    let lookups: Vec<Lookup> = []
+    let turned: Vec<f32> = Vec.filled(w, 0.0)
+    for c in x.codes {
+        let known = false
+        for l in lookups { if l.seed == c.seed { known = true } }
+        if known { continue }
+        Rotation.new(w, c.seed).turn(q.full, mut turned)
+        lookups.push(build_lookup(c.seed, turned))
+    }
+    let order = Vec.with_capacity<Scored>(x.clusters.len())
+    let step = w + ROW_HEAD
+    let routes = x.routes.view_of()
+    for i in 0..x.clusters.len() { if x.live[i] > 0 { order.push(Scored { score: q.rank(.Int8, routes[i * step..(i + 1) * step]), id: i }) } }
+    let top = Top.new(reach.middle)
+    let sorted: u64 = 0
+    let clusters: u64 = 0
+    let scored: u64 = 0
+    for i in 0..order.len() {
+        if clusters >= reach.clusters && scored >= reach.codes { break }
+        if i == sorted {
+            // Ordering all clusters costs more than visiting the few that most queries need.
+            let more = std.num.min(order.len() - sorted, std.num.max(reach.clusters, sorted * 3))
+            let rest = order.slice_mut(sorted, order.len())
+            select_best(mut rest, more)
+            sort_front(mut order, sorted, sorted + more)
+            sorted += more
+        }
+        let at = order[i].id
+        // The rank of a centre contains its bias, which is no part of the product.
+        let near = order[i].score - std.f32.from_bits(std.bytes.load_u32_le(routes, at * step + 4))
+        let n: u64 = 0
+        for p in x.pieces[at] {
+            deadline.check()?
+            let part = x.codes[p.part.to_u64()]
+            let which: u64 = 0
+            for l in 0..lookups.len() { if lookups[l].seed == part.seed { which = l } }
+            n += with_section(ns, part.object, p.bytes) { b => scan_piece(x, p, b, scope, near, lookups[which], mut top) }?
+        }
+        if n > 0 { clusters += 1; scored += n }
+    }
+    let recs = [norma.core.RecNo.of(h.id) for h in top.finish()]
+    let last = best_middle(ns, x, q, recs, reach.exact, deadline)?
+    if last.len() < std.num.min(recs.len(), reach.exact) { fail .Damaged(norma.core.Damaged { what: "a code has no 8-bit vector" }) }
+    let best = rank_exact(ns, x, q, last, deadline)?
+    if best.len() != last.len() { fail .Damaged(norma.core.Damaged { what: "an 8-bit vector has no exact one" }) }
+    Found { best, scored, clusters }
+}
+
+/// The records that have an exact row, best first.
+pub fn rank_exact(ns: str, x: Loaded, q: Query, recs: [norma.core.RecNo], deadline: norma.core.Deadline) -> Vec<Scored> needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
+    let list = recs.to_vec()
+    list.sort_unstable_by { (a: norma.core.RecNo, b: norma.core.RecNo) -> std.Ordering => a.cmp(b) }
+    let out = Vec.with_capacity<Scored>(list.len())
+    each_row(ns, x.exact, list, deadline) { i, codec, row => out.push(Scored { score: q.rank(codec, row), id: list[i].n }) }?
+    sort_scored(mut out)
+    out
+}
+
+/// Estimates the permitted entries of one run. Returns how many there were.
+@overflow(wrap)
+priv fn scan_piece(x: Loaded, p: Piece, bytes: [u8], scope: norma.core.Scope, near: f32, look: Lookup, mut top: Top) -> u64 {
+    let scored: u64 = 0
+    let size = block_bytes(x.width)
+    let scale = std.simd.f32x8.splat(look.scale)
+    let shift = std.simd.f32x8.splat(look.shift)
+    let base = std.simd.f32x8.splat(near)
+    let totals: Vec<u16> = Vec.filled(32, 0)
+    for k in 0..bytes.len() / size {
+        let left = x.live_lanes(p, k)
+        if left == 0 { continue }
+        let block = bytes[k * size..(k + 1) * size]
+        let ok: u32 = 0
+        while left != 0 {
+            let i = left.trailing_zeros()
+            left &= left - 1
+            if scope.folded(record_at(block, i.to_u64())) is .Some(_) { ok |= 1u32 << i }
+        }
+        if ok == 0 { continue }
+        scored += ok.popcount().to_u64()
+        norma.vector.kernels.scan_block(block[BLOCK_HEAD..], look.table, mut totals)
+        let bar = std.simd.f32x8.splat(top.bar())
+        let terms = block[192..BLOCK_HEAD]
+        let scores: [f32; 32] = [0.0; 32]
+        let good: u32 = 0
+        for g in 0u64..4 {
+            let n = totals.view_of()[g * 8..g * 8 + 8]
+            let total = std.simd.f32x8.from_array([n[0].to_f32(), n[1].to_f32(), n[2].to_f32(), n[3].to_f32(), n[4].to_f32(), n[5].to_f32(), n[6].to_f32(), n[7].to_f32()])
+            let signs = std.simd.f32x8.fma(total, scale, shift)
+            let e = std.simd.f32x8.fma(signs, std.simd.f32x8.load(terms, g * 32), base + std.simd.f32x8.load(terms, 128 + g * 32))
+            std.simd.f32x8.store_slice(e, mut scores, g * 8)
+            good |= (e >= bar).bitmask() << (g * 8).to_u32()
+        }
+        good &= ok
+        while good != 0 {
+            let i = good.trailing_zeros().to_u64()
+            good &= good - 1
+            top.offer(Scored { score: scores[i], id: record_at(block, i).n })
+        }
+    }
+    scored
+}
+
+/// The rank of a client's vector as it was written, without copying it. The same as `prepare` and
+/// then a product, up to rounding.
+pub fn rank_raw(x: [f32], q: Query, distance: norma.core.Distance) -> f32 requires x.len() <= q.full.len() {
+    let even = x.len() / 32 * 32
+    let query = q.full.view_of()
+    let product = norma.vector.kernels.dot_f32(x[0..even], query[0..even]).to_f64()
+    let square = norma.vector.kernels.dot_f32(x[0..even], x[0..even]).to_f64()
+    for i in even..x.len() { product += x[i].to_f64() * query[i].to_f64(); square += x[i].to_f64() * x[i].to_f64() }
+    if !square.is_finite() || !product.is_finite() || square <= 0.0 { return 0.0 }
+    match distance {
+        .Cosine => (product / square.sqrt()).to_f32(),
+        .Dot => product.to_f32(),
+        .L2 => (product - square / 2.0).to_f32(),
+    }
+}
+
+/// Ranks the tail's vectors exactly, and gives those the scope allows.
+pub fn scan_tail(tail: [norma.core.Row], space: norma.core.VectorSpace, q: Query, scope: norma.core.Scope, mut top: Top, deadline: norma.core.Deadline) -> u64 needs { norma.core.Timer } fails { norma.core.IndexError } {
+    let n: u64 = 0
+    for i in 0..tail.len() {
+        if i % 256 == 0 { deadline.check()? }
+        if scope.fresh(tail[i].rec) is .None { continue }
+        if tail_vector(tail[i], space) is .Some(v) { top.offer(Scored { score: rank_raw(v, q, space.distance), id: tail[i].rec.n }); n += 1 }
+    }
+    n
+}
+
+/// The row's vector in this space, if it has one of the right size.
+pub fn tail_vector(r: norma.core.Row, space: norma.core.VectorSpace) -> Option<[f32]> {
+    if r.record is .Some(record) { for v in record.vectors { if v.space == space.name && v.values.len() == space.dimensions.to_u64() { return .Some(v.values.view_of()) } } }
+    .None
+}

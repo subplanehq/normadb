@@ -1,0 +1,194 @@
+/// Centres: training them from a sample, and finding the nearest one.
+namespace norma.vector
+
+/// The nearest centre of a row. `score` is `<row, centre> - |centre|² / 2`, so the highest one belongs
+/// to the centre with the smallest distance. For centres of length 1 it is also the most similar one.
+@derive(Copy, Eq, Show)
+pub struct Near { pub centre: u32, pub score: f32 }
+
+/// `-|centre|² / 2` for every centre.
+pub fn biases(centres: [f32], width: u64) -> Vec<f32> requires width > 0 && width % 32 == 0 && centres.len() % width == 0 {
+    [bias_of(centres[j * width..(j + 1) * width], .L2) for j in 0..centres.len() / width]
+}
+
+priv const ROWS_AT_ONCE: u64 = 64
+priv const CENTRES_AT_ONCE: u64 = 128
+
+/// Finds the nearest centre of every row, on all cores. The lower position wins a tie.
+pub fn nearest_centres(rows: [f32], centres: [f32], width: u64) -> Vec<Near> needs { std.tasks.Tasks }
+    requires width > 0 && width % 32 == 0 && rows.len() % width == 0 && centres.len() % width == 0 && centres.len() > 0
+    ensures { r => r.len() == rows.len() / width }
+{
+    let out: Vec<Near> = Vec.filled(rows.len() / width, Near { centre: 0, score: std.f32.NEG_INFINITY })
+    let k = centres.len() / width
+    let bias = biases(centres, width)
+    std.tasks.par_for_chunks_mut(mut out, ROWS_AT_ONCE) { chunk, mut near =>
+        let first = chunk * ROWS_AT_ONCE
+        // A tile of centres stays in the second-level cache while 64 rows pass over it.
+        let c: u64 = 0
+        while c < k {
+            let end = std.num.min(k, c + CENTRES_AT_ONCE)
+            for i in 0..near.len() {
+                let row = rows[(first + i) * width..(first + i + 1) * width]
+                let best = near[i]
+                for j in c..end {
+                    let s = norma.vector.kernels.dot_f32(row, centres[j * width..(j + 1) * width]) + bias[j]
+                    if s > best.score { best = Near { centre: j.to_u32(), score: s } }
+                }
+                near[i] = best
+            }
+            c = end
+        }
+    }
+    out
+}
+
+/// More clusters than this are trained in two levels, because one level costs rows times centres.
+priv const ONE_LEVEL: u64 = 4096
+
+/// Trains `k` centres. With `unit`, they get length 1, which suits cosine similarity.
+/// The same input and seed give the same centres on any number of cores.
+pub fn train(rows: [f32], width: u64, k: u64, passes: u32, seed: u64, unit: bool) -> Vec<f32> needs { std.tasks.Tasks }
+    requires width > 0 && width % 32 == 0 && rows.len() % width == 0 && k > 0 && k <= rows.len() / width
+    ensures { r => r.len() == k * width }
+{
+    if k <= ONE_LEVEL { return lloyd(rows, width, k, passes, seed, unit) }
+    let coarse = k.to_f64().sqrt().ceil().to_u64()
+    let tops = lloyd(rows, width, coarse, passes, seed, unit)
+    let near = nearest_centres(rows, tops, width)
+    let members: Vec<Vec<u64>> = []
+    for _ in 0..coarse { members.push([]) }
+    for i in 0..near.len() { members[near[i].centre.to_u64()].push(i) }
+    let out = Vec.with_capacity<f32>(k * width)
+    let n = rows.len() / width
+    let seen: u64 = 0
+    for g in 0..coarse {
+        // Shares add up to exactly `k`, and no group gets more centres than it has rows,
+        // because `k` is at most `n`.
+        let want = (seen + members[g].len()) * k / n - seen * k / n
+        seen += members[g].len()
+        if want == 0 { continue }
+        let part = Vec.with_capacity<f32>(members[g].len() * width)
+        for i in members[g] { for v in rows[i * width..(i + 1) * width] { part.push(v) } }
+        out.append_copy(lloyd(part, width, want, passes, seed + g + 1, unit))
+    }
+    out
+}
+
+priv fn lloyd(rows: [f32], width: u64, k: u64, passes: u32, seed: u64, unit: bool) -> Vec<f32> needs { std.tasks.Tasks }
+    requires k > 0 && k <= rows.len() / width
+{
+    let n = rows.len() / width
+    let rng = std.rand.seeded(seed)
+    let pick: Vec<u64> = []
+    for i in 0..n { pick.push(i) }
+    for i in 0..k { let j = i + rng.below(n - i); pick.swap(i, j) }
+    let centres = Vec.with_capacity<f32>(k * width)
+    for i in 0..k { for v in rows[pick[i] * width..(pick[i] + 1) * width] { centres.push(v) } }
+    for _ in 0..passes {
+        let near = nearest_centres(rows, centres, width)
+        let sums: Vec<f32> = Vec.filled(k * width, 0.0)
+        let counts: Vec<u64> = Vec.filled(k, 0)
+        for i in 0..n {
+            let c = near[i].centre.to_u64()
+            counts[c] += 1
+            add_scaled(mut sums.slice_mut(c * width, (c + 1) * width), rows[i * width..(i + 1) * width], 1.0)
+        }
+        let spare: Vec<u64> = []
+        for c in 0..k { if counts[c] == 0 || !settle(mut sums.slice_mut(c * width, (c + 1) * width), counts[c], unit) { spare.push(c) } }
+        if spare.len() > 0 {
+            // A centre without rows takes over a row that is far from its own centre.
+            let far: Vec<Scored> = []
+            for i in 0..n { far.push(Scored { score: -near[i].score - bias_of(rows[i * width..(i + 1) * width], .L2), id: i }) }
+            select_best(mut far, spare.len())
+            sort_front(mut far, 0, spare.len())
+            for j in 0..spare.len() {
+                let r = far[j].id
+                for d in 0..width { sums[spare[j] * width + d] = rows[r * width + d] }
+            }
+        }
+        centres = move sums
+    }
+    centres
+}
+
+/// Turns a sum of `count` rows into a centre. False if it has no direction and should have length 1.
+priv fn settle(mut sum: [f32], count: u64, unit: bool) -> bool requires count > 0 {
+    if unit { return normalise(mut sum) }
+    scale_by(mut sum, (1.0 / count.to_f64()).to_f32())
+    true
+}
+
+/// Two centres for one cluster's rows, and which rows go to the second.
+///
+/// Rows part around the two centres when that gives both sides at least `least` rows. If not, for
+/// example because most rows are copies of one vector, they are cut in half by their order between
+/// the two. So a split always makes progress.
+pub fn halve(rows: [f32], width: u64, least: u64, unit: bool) -> (Vec<f32>, Vec<bool>)
+    requires width > 0 && width % 32 == 0 && rows.len() % width == 0 && rows.len() / width >= 2
+    ensures { r => r.0.len() == width * 2 && r.1.len() == rows.len() / width }
+{
+    let n = rows.len() / width
+    let whole = mean(rows, width, [], false, unit)
+    let a = farthest(rows, width, whole)
+    let b = farthest(rows, width, rows[a * width..(a + 1) * width])
+    let pair: Vec<f32> = []
+    for v in rows[a * width..(a + 1) * width] { pair.push(v) }
+    for v in rows[b * width..(b + 1) * width] { pair.push(v) }
+    let right: Vec<bool> = Vec.filled(n, false)
+    let count: u64 = 0
+    for _ in 0u64..12 {
+        count = 0
+        for i in 0..n {
+            right[i] = lean(rows, width, i, pair) > 0.0
+            if right[i] { count += 1 }
+        }
+        if count == 0 || count == n { break }
+        pair = mean(rows, width, right, false, unit)
+        pair.append_copy(mean(rows, width, right, true, unit))
+    }
+    if std.num.min(count, n - count) < std.num.max(least, 1) {
+        let order: Vec<Scored> = []
+        for i in 0..n { order.push(Scored { score: lean(rows, width, i, pair), id: i }) }
+        sort_scored(mut order)
+        for i in 0..n { right[order[i].id] = i < n / 2 }
+        pair = mean(rows, width, right, false, unit)
+        pair.append_copy(mean(rows, width, right, true, unit))
+    }
+    (pair, right)
+}
+
+/// How much closer row `i` is to the second centre than to the first.
+priv fn lean(rows: [f32], width: u64, i: u64, pair: [f32]) -> f32 {
+    let row = rows[i * width..(i + 1) * width]
+    let first = pair[0..width]
+    let second = pair[width..width * 2]
+    norma.vector.kernels.dot_f32(row, second) + bias_of(second, .L2) - norma.vector.kernels.dot_f32(row, first) - bias_of(first, .L2)
+}
+
+/// The centre of the rows on one side. An empty `right` means all rows.
+priv fn mean(rows: [f32], width: u64, right: [bool], side: bool, unit: bool) -> Vec<f32> {
+    let sum: Vec<f32> = Vec.filled(width, 0.0)
+    let first: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..rows.len() / width {
+        if right.len() > 0 && right[i] != side { continue }
+        if first is .None { first = .Some(i) }
+        count += 1
+        add_scaled(mut sum, rows[i * width..(i + 1) * width], 1.0)
+    }
+    // Rows that cancel out have no mean direction. Any of them will do.
+    if count > 0 && !settle(mut sum, count, unit) { if first is .Some(i) { for d in 0..width { sum[d] = rows[i * width + d] } } }
+    sum
+}
+
+priv fn farthest(rows: [f32], width: u64, from: [f32]) -> u64 {
+    let best: u64 = 0
+    let low = std.f32.INFINITY
+    for i in 0..rows.len() / width {
+        let row = rows[i * width..(i + 1) * width]
+        let s = norma.vector.kernels.dot_f32(row, from) + bias_of(row, .L2)
+        if s < low { low = s; best = i }
+    }
+    best
+}
