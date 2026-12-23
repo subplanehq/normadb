@@ -203,6 +203,16 @@ pub fn LastAcls.created(mut d: LastAcls, r: RecNo, id: Digest) {
     }
 }
 
+/// Applies rows in commit order: those of a tail, or those that a job folds.
+pub fn LastAcls.follow(mut d: LastAcls, rows: [Row]) {
+    for r in rows {
+        let id = Digest.of(std.bytes.of_str(r.id.text()))
+        if r.record is .None { d.deleted(r.rec, r.acl, id) } else { d.created(r.rec, id) }
+    }
+}
+/// The deleted records that had this public ID, by the digest of its text form.
+pub fn LastAcls.with_id(d: LastAcls, id: Digest) -> Vec<RecNo> { d.by_id.get_cloned(id) ?? [] }
+
 /// Drops the entries that no retained snapshot can show any more, and those of purged records.
 pub fn LastAcls.keep(mut d: LastAcls, wanted: LastAcl -> bool) {
     for e in d.rows() { if !wanted(e) { drop_last(mut d, e.rec) } }

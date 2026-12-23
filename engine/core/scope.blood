@@ -18,11 +18,11 @@ pub struct Current {
     /// The branch's newest snapshot. For a dropped branch, its last one.
     pub acls: Acls
     pub gone: view LastAcls
-    /// Set if this branch was dropped.
+    /// Set if this branch was dropped or has an old start.
     pub parent: Option<view Parent>
 }
 
-/// The parent of a dropped branch.
+/// The parent of a branch that can't answer alone.
 @derive(Copy)
 pub struct Parent {
     pub now: Current
@@ -50,14 +50,14 @@ pub struct Scope {
     priv only: Option<view RecordSet>
 }
 
-/// The newest snapshot of a branch. `permitted` is `.None` only in a namespace without access lists. `hidden` holds
+/// The newest snapshot of a branch without `old_start`. `permitted` is `.None` only in a namespace without access lists. `hidden` holds
 /// every restricted and purged record.
 pub fn Scope.head(permitted: Option<view AclSet>, acls: Acls, hidden: RecordSet) -> Scope from { permitted, acls, hidden } {
     Scope { permitted, acls, later: .None, hidden, only: .None }
 }
 
-/// An older snapshot. `later` is its own branch today. If that one was dropped it names its parent, and so on up to a
-/// live branch. Each of them must still allow what it knows.
+/// An older snapshot, or the newest one of a branch with `old_start`. `later` is its own branch today. If that one was
+/// dropped or has an old start, it names its parent, and so on. Each of them must still allow what it knows.
 pub fn Scope.past(permitted: Option<view AclSet>, acls: Acls, later: Current, hidden: RecordSet) -> Scope from { permitted, acls, later, hidden } {
     Scope { permitted, acls, later: .Some(later), hidden, only: .None }
 }

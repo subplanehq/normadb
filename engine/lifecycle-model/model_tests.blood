@@ -1,0 +1,21 @@
+namespace norma.model.tests
+
+test "merges commit only what was approved, and reorganising keeps approvals" {
+    norma.model.review.look(2, 3, .None, 3000000).assert_proved()
+}
+
+test "every planted approval bug is caught by its own rule" {
+    for (b, rule) in norma.model.review.bugs() {
+        verify.breaks(std.text.show(b), norma.model.review.look(3, 3, b, 3000000), op: .Some(rule.clone())).assert_caught()
+    }
+}
+
+test "purged data never returns, with each feature alone" {
+    for f in ["", "b", "u", "v", "n", "r"] { norma.model.purge.look(1, 5, f, .None, 1000000).assert_proved() }
+}
+
+test "every planted purge or clean-up bug is caught by its own rule" {
+    for (b, rule, flags) in norma.model.purge.bugs() {
+        verify.breaks(std.text.show(b), norma.model.purge.look(2, 5, flags, b, 1500000), op: .Some(rule.clone())).assert_caught()
+    }
+}

@@ -1,7 +1,13 @@
+/// Object storage: the S3 client, a simulated bucket, the startup check and safe retries.
+/// Only `http` uses the capabilities below. The code here reaches the network through its
+/// `http.Client` service, and the clock through `norma.core.Timer`.
 Package {
     name: "norma.store"
     version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "norma.core" }
+        Dep { name: "norma.core", source: .Path { path: "../core" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "xml", source: .Blood }
     ]
 }

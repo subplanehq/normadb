@@ -1,0 +1,96 @@
+namespace norma.lifecycle
+
+priv fn num(n: i64) -> norma.core.Field { .Position(n) }
+
+priv fn some_side(mut t: std.Tape) -> Option<Fields> {
+    if t.pick(6) == 0 { return .None }
+    let f = Fields.new()
+    for n in ["acl", "properties.name", "text"] { if t.pick(4) > 0 { f.set(n, num(t.pick(3).to_i64())) } }
+    .Some(f)
+}
+
+/// The meaning of a merge, worked out one field at a time and without the code under test.
+priv fn expected(b: Option<Fields>, s: Option<Fields>, t: Option<Fields>) -> (Option<Fields>, Vec<str>) {
+    if s == b || s == t { return (t.clone(), []) }
+    if t == b { return (s.clone(), []) }
+    if s is .None || t is .None { return (t.clone(), [WHOLE.clone()]) }
+    let out = Fields.new()
+    let bad: Vec<str> = []
+    for n in ["acl", "properties.name", "text"] {
+        let bv = part(b, n)
+        let sv = part(s, n)
+        let tv = part(t, n)
+        let pick = if sv == tv || sv == bv { tv } else if tv == bv { sv } else { bad.push(n.clone()); tv }
+        if pick is .Some(v) { out.set(n, v) }
+    }
+    (.Some(out), bad)
+}
+
+priv fn part(s: Option<Fields>, n: str) -> Option<norma.core.Field> { if s is .Some(f) { f.get(n) } else { .None } }
+
+priv fn apply(t: Option<Fields>, m: Merged) -> Option<Fields> { match m { .Keep => t.clone(), .Put(f) => .Some(f.clone()), .Delete => .None } }
+
+test "every one-sided change is applied and every conflict is reported" {
+    verify.property(seed: 8, trials: 4000) { mut t =>
+        let b = some_side(mut t)
+        let s = some_side(mut t)
+        let g = some_side(mut t)
+        let v = merge3(b, s, g, [])
+        let (want, bad) = expected(b, s, g)
+        v.conflicts == bad && v.unused.len() == 0 && (bad.len() > 0 || apply(g, v.merged) == want)
+    }
+}
+
+test "settling every conflict lets the merge through, and changes only those fields" {
+    verify.property(seed: 9, trials: 4000) { mut t =>
+        let b = some_side(mut t)
+        let s = some_side(mut t)
+        let g = some_side(mut t)
+        let open = merge3(b, s, g, []).conflicts
+        let settled: Vec<Resolution> = []
+        for f in open { settled.push(Resolution { field: f.clone(), take: if t.bool() { .Source } else { .Target } }) }
+        let v = merge3(b, s, g, settled)
+        if v.conflicts.len() > 0 || v.unused.len() > 0 { return false }
+        let after = apply(g, v.merged)
+        for r in settled {
+            let from = if r.take == .Source { s.clone() } else { g.clone() }
+            if r.field == WHOLE { if after != from { return false } } else if part(after, r.field) != part(from, r.field) { return false }
+        }
+        // Merging the same source again, with the source as the new base, does nothing.
+        merge3(s, s, after, []).merged == .Keep
+    }
+}
+
+test "a resolution of something that isn't in conflict is refused" {
+    let a = Fields.new()
+    a.set("text", num(1))
+    let b = Fields.new()
+    b.set("text", num(2))
+    let v = merge3(.Some(a.clone()), .Some(b), .Some(a), [Resolution { field: "acl", take: .Value(num(9)) }])
+    assert v.unused == ["acl"]
+}
+
+test "an edit against a delete is a conflict on the whole record" {
+    let a = Fields.new()
+    a.set("text", num(1))
+    let b = Fields.new()
+    b.set("text", num(2))
+    assert merge3(.Some(a.clone()), .None, .Some(b.clone()), []).conflicts == [WHOLE.clone()]
+    assert merge3(.Some(a.clone()), .None, .Some(b.clone()), [Resolution { field: WHOLE.clone(), take: .Source }]).merged == .Delete
+    assert merge3(.Some(a.clone()), .None, .Some(a.clone()), []).merged == .Delete
+    assert changed_fields(.Some(a), .Some(b)) == ["text"]
+}
+
+test "a record survives being taken apart and put together" {
+    let id = norma.core.PublicId.of("Person", "ada")
+    let r = norma.core.Record.entity(id)
+    r.properties.push(norma.core.Property { name: "a", value: .Int(1) })
+    r.properties.push(norma.core.Property { name: "b", value: .Text("x") })
+    r.acl = .Some("staff")
+    r.meta.confidence = .Some(0.5)
+    r.vectors.push(norma.core.DenseVector { space: "main", values: [1.0, 2.0] })
+    assert Fields.of(r).record(r) == r
+    let p = norma.core.Record.passage(norma.core.PublicId.of("Note", "1"), "hello")
+    assert Fields.of(p).record(p) == p
+    assert changed_fields(.Some(Fields.of(r)), .Some(Fields.of(norma.core.Record.entity(r.id)))) == ["acl", "confidence", "properties.a", "properties.b", "vectors.main"]
+}

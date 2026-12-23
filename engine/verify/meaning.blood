@@ -1,0 +1,262 @@
+/// What NormaDB means, without how it does it: branches, retained snapshots, request IDs, merges
+/// and purges over a small kind of record. Everything is a plain value, so that a checker can
+/// follow several possible histories at once. It shares no code with the engine on purpose.
+namespace norma.verify
+
+/// An entity, or a relation if `from` isn't empty.
+@derive(Eq, Hash, Show)
+pub struct Row {
+    pub id: str,
+    pub n: u64 = 0,
+    pub tag: str = "",
+    pub acl: str = "",
+    pub from: str = "",
+    pub to: str = "",
+}
+
+pub fn Row.is_relation(r: Row) -> bool { r.from.len() > 0 }
+
+@derive(Eq, Hash, Show)
+pub enum Edit {
+    Put(Row),
+    /// Fails if the record exists.
+    Create(Row),
+    /// Changes `n` only.
+    Patch { id: str, n: u64 },
+    /// Also deletes the relations of an entity. Deleting nothing is fine.
+    Delete { id: str },
+}
+
+/// Where to read.
+@derive(Eq, Hash, Show)
+pub enum Place { Branch(str), Snapshot(str) }
+
+@derive(Eq, Hash, Show)
+pub enum Act {
+    Write { branch: str, edits: Vec<Edit> },
+    Fork { name: str, from: Place },
+    Drop { name: str },
+    /// Brings the changes of branch `name` into its parent, or the other way round.
+    Merge { name: str, down: bool },
+    Retain { name: str, branch: str },
+    Release { name: str },
+    Purge { ids: Vec<str> },
+}
+
+/// One request. A retry is the same value again.
+@derive(Eq, Hash, Show)
+pub struct Request {
+    pub id: str,
+    /// The newest commit the client had seen.
+    pub base: u64,
+    pub act: Act,
+}
+
+/// Why a request is refused, named like the error codes of the API.
+@derive(Copy, Eq, Hash, Show)
+pub enum Why { AlreadyExists, NotFound, RuleViolation, MergeConflict, BranchHasChildren, Purged }
+
+@derive(Eq, Hash)
+pub struct Branch {
+    pub name: str,
+    pub parent: str,
+    /// Sorted by ID.
+    pub rows: Vec<Row>,
+    /// What this branch and its parent last had in common.
+    pub common: Vec<Row>,
+}
+
+@derive(Eq, Hash)
+pub struct Retained { pub name: str, pub rows: Vec<Row> }
+
+/// A purged record, and the commit that purged it.
+@derive(Eq, Hash)
+pub struct Tomb { pub id: str, pub seq: u64 }
+
+@derive(Eq, Hash)
+pub struct State {
+    pub branches: Vec<Branch>,
+    pub retained: Vec<Retained>,
+    /// Sorted IDs of the requests that were applied.
+    pub done: Vec<str>,
+    pub tombs: Vec<Tomb>,
+}
+
+pub fn State.new() -> State {
+    State { branches: [Branch { name: "main", parent: "", rows: [], common: [] }], retained: [], done: [], tombs: [] }
+}
+
+priv fn row_at(rows: Vec<Row>, id: str) -> Option<u64> { rows.find_index { r => r.id == id } }
+
+priv fn put_row(mut rows: Vec<Row>, r: Row) {
+    if row_at(rows, r.id) is .Some(i) { rows[i] = r.clone(); return }
+    let at: u64 = rows.find_index({ x => x.id > r.id }) ?? rows.len()
+    rows.insert(at, r.clone()) ?? ()
+}
+
+/// Removes a record and, for an entity, its relations.
+priv fn remove_row(mut rows: Vec<Row>, id: str) {
+    rows.retain { r => r.id != id && r.from != id && r.to != id }
+}
+
+priv fn endpoints_ok(rows: Vec<Row>) -> bool {
+    for r in rows {
+        if !r.is_relation() { continue }
+        if row_at(rows, r.from) is .None || row_at(rows, r.to) is .None { return false }
+    }
+    true
+}
+
+pub fn State.branch(s: State, name: str) -> Option<u64> { s.branches.find_index { b => b.name == name } }
+
+pub fn State.read(s: State, place: Place) -> Option<Vec<Row>> {
+    match place {
+        .Branch(name) => match s.branch(name) { .Some(i) => .Some(s.branches[i].rows.clone()), .None => .None },
+        .Snapshot(name) => match s.retained.find_index({ x => x.name == name }) {
+            .Some(i) => .Some(s.retained[i].rows.clone()),
+            .None => .None,
+        },
+    }
+}
+
+/// Records a write touches by name. A purge refuses older writes to them.
+priv fn touched(edits: Vec<Edit>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for e in edits {
+        match e {
+            .Put(r) | .Create(r) => {
+                ids.push(r.id.clone())
+                if r.is_relation() { ids.push(r.from.clone()); ids.push(r.to.clone()) }
+            },
+            .Patch { id, .. } | .Delete { id } => ids.push(id.clone()),
+        }
+    }
+    ids
+}
+
+priv fn write(s: State, base: u64, branch: str, edits: Vec<Edit>) -> State fails { Why } {
+    let .Some(at) = s.branch(branch) else { fail .NotFound }
+    let ids: Vec<str> = touched(edits)
+    for t in s.tombs { if t.seq > base && ids.contains(t.id) { fail .Purged } }
+    let rows: Vec<Row> = s.branches[at].rows.clone()
+    for e in edits {
+        match e {
+            .Put(r) => put_row(mut rows, r),
+            .Create(r) => {
+                if row_at(rows, r.id) is .Some(_) { fail .AlreadyExists }
+                put_row(mut rows, r)
+            },
+            .Patch { id, n } => {
+                let .Some(i) = row_at(rows, id) else { fail .NotFound }
+                rows[i].n = n
+            },
+            .Delete { id } => remove_row(mut rows, id),
+        }
+    }
+    if !endpoints_ok(rows) { fail .RuleViolation }
+    let out: State = s.clone()
+    out.branches[at].rows = rows
+    out
+}
+
+/// One field, three ways. `None` is a conflict.
+priv fn merge_field<T: std.Eq + std.Clone>(base: T, ours: T, theirs: T) -> Option<T> {
+    if ours == theirs || theirs == base { return .Some(ours.clone()) }
+    if ours == base { return .Some(theirs.clone()) }
+    .None
+}
+
+/// One record, three ways, matched by public ID. The outer `None` is a conflict.
+priv fn merge_row(base: Option<Row>, ours: Option<Row>, theirs: Option<Row>) -> Option<Option<Row>> {
+    if merge_field(base, ours, theirs) is .Some(r) { return .Some(r) }
+    let .Some(o) = ours else { return .None }
+    let .Some(t) = theirs else { return .None }
+    // Created on both sides: every field that differs is a conflict.
+    let .Some(b) = base else { return .None }
+    let .Some(n) = merge_field(b.n, o.n, t.n) else { return .None }
+    let .Some(tag) = merge_field(b.tag, o.tag, t.tag) else { return .None }
+    let .Some(acl) = merge_field(b.acl, o.acl, t.acl) else { return .None }
+    .Some(.Some(Row { n, tag, acl, ..o.clone() }))
+}
+
+priv fn find(rows: Vec<Row>, id: str) -> Option<Row> {
+    match row_at(rows, id) { .Some(i) => .Some(rows[i].clone()), .None => .None }
+}
+
+/// Every change of `theirs` since `base`, applied to `ours`.
+pub fn merge_rows(base: Vec<Row>, ours: Vec<Row>, theirs: Vec<Row>) -> Vec<Row> fails { Why } {
+    let ids: Vec<str> = []
+    for rows in [base.clone(), ours.clone(), theirs.clone()] {
+        for r in rows { if !ids.contains(r.id) { ids.push(r.id.clone()) } }
+    }
+    let out: Vec<Row> = []
+    for id in ids {
+        let .Some(r) = merge_row(find(base, id), find(ours, id), find(theirs, id)) else { fail .MergeConflict }
+        if r is .Some(row) { put_row(mut out, row) }
+    }
+    if !endpoints_ok(out) { fail .RuleViolation }
+    out
+}
+
+/// The state after `r`, or why it is refused. A request that was applied before changes nothing.
+/// `seq` is the number of the commit that applies it.
+pub fn State.apply(s: State, r: Request, seq: u64) -> State fails { Why } {
+    if s.done.contains(r.id) { return s.clone() }
+    let out: State = match r.act {
+        .Write { branch, edits } => write(s, r.base, branch, edits)?,
+        .Fork { name, from } => {
+            if s.branch(name) is .Some(_) { fail .AlreadyExists }
+            let .Some(rows) = s.read(from) else { fail .NotFound }
+            let next: State = s.clone()
+            // A branch of a retained snapshot of `main` has `main` as its parent.
+            let parent: str = match from { .Branch(b) => b.clone(), .Snapshot(_) => "main" }
+            next.branches.push(Branch { name: name.clone(), parent, common: rows.clone(), rows })
+            next
+        },
+        .Drop { name } => {
+            let .Some(at) = s.branch(name) else { fail .NotFound }
+            if s.branches.find_index({ b => b.parent == name }) is .Some(_) { fail .BranchHasChildren }
+            let next: State = s.clone()
+            next.branches.remove(at) ?? s.branches[at].clone()
+            next
+        },
+        .Merge { name, down } => {
+            let .Some(child) = s.branch(name) else { fail .NotFound }
+            let .Some(parent) = s.branch(s.branches[child].parent) else { fail .NotFound }
+            let (from, into): (u64, u64) = if down { (parent, child) } else { (child, parent) }
+            let rows: Vec<Row> = merge_rows(s.branches[child].common, s.branches[into].rows, s.branches[from].rows)?
+            let next: State = s.clone()
+            next.branches[child].common = s.branches[from].rows.clone()
+            next.branches[into].rows = rows
+            next
+        },
+        .Retain { name, branch } => {
+            if s.retained.find_index({ x => x.name == name }) is .Some(_) { fail .AlreadyExists }
+            let .Some(rows) = s.read(.Branch(branch.clone())) else { fail .NotFound }
+            let next: State = s.clone()
+            next.retained.push(Retained { name: name.clone(), rows })
+            next
+        },
+        .Release { name } => {
+            let .Some(at) = s.retained.find_index({ x => x.name == name }) else { fail .NotFound }
+            let next: State = s.clone()
+            next.retained.remove(at) ?? s.retained[at].clone()
+            next
+        },
+        .Purge { ids } => {
+            let next: State = s.clone()
+            for id in ids {
+                for i in 0..next.branches.len() {
+                    remove_row(mut next.branches[i].rows, id)
+                    remove_row(mut next.branches[i].common, id)
+                }
+                for i in 0..next.retained.len() { remove_row(mut next.retained[i].rows, id) }
+                next.tombs.push(Tomb { id: id.clone(), seq })
+            }
+            next
+        },
+    }
+    out.done.push(r.id.clone())
+    out.done.sort()
+    out
+}
