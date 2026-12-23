@@ -19,7 +19,10 @@ jobs:
         with:
           persist-credentials: false
       - run: tools/install-blood.sh
-      - run: BLOOD_QUERY_V2_COLD=1 "$HOME/.blood/bin/blood" check
+      - run: |
+          export PATH="$HOME/.blood/bin:$PATH" BLOOD_QUERY_V2_COLD=1
+          blood pkg fetch
+          blood check
       - id: list
         name: List packages that have tests
         run: |
