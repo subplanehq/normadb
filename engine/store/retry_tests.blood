@@ -1,0 +1,54 @@
+namespace norma.store
+
+priv fn some_bytes(n: u64) -> Vec<u8> { std.Vec.from_fn(n) { i => (i % 251).to_u8() } }
+
+test "put_new ends with one whole object or an honest error" (seed: u64) {
+    let faults: Faults = Faults { lose_reply: 150, lose_request: 150, late: 100, late_calls: 5, repeat: 100, busy: 50 }
+    provide { SimBucket.Memory(SimConfig { seed, faults, min_part: 10 }), std.sys.Clock.Test, Sim(1) } {
+        let done: u64 = 0
+        for i in 0..100 {
+            let key: str = "ns/d/1/n/$i"
+            let body: Vec<u8> = some_bytes(i)
+            // Odd ones go in parts.
+            let r: Result<str, norma.core.StoreError> = if i % 2 == 0 { try put_new(key, body, 6) } else { try put_new_parts(key, body, 10, 6) }
+            match r {
+                .Ok(_) => {
+                    done += 1
+                    assert SimBucket.peek(key) == .Some(body)
+                },
+                .Err(e) => { assert e.in_doubt() || e is .Missing },
+            }
+        }
+        assert done > 80
+        let s: SimStats = SimBucket.stats()
+        assert s.lost_replies > 0 && s.late_landed > 0 && s.repeats > 0
+    }
+}
+
+test "put_new never takes another object for its own" {
+    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Test, Sim(1) } {
+        norma.core.ObjectStore.put("k", some_bytes(3), .Always)?
+        assert (try put_new("k", some_bytes(4), 3)) is .Err(.Damaged { .. })
+    }
+}
+
+test "only reads are repeated" {
+    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Test, Sim(1), RetryReads(3) } {
+        norma.core.ObjectStore.put("k", some_bytes(3), .Always)?
+        SimBucket.plan([.Busy, .Busy])
+        assert norma.core.ObjectStore.head("k")?.size == 3
+        SimBucket.plan([.Busy, .Busy, .Busy])
+        assert (try norma.core.ObjectStore.get("k", .All)) is .Err(.Unknown { .. })
+        SimBucket.plan([.Busy])
+        assert (try norma.core.ObjectStore.put("k", some_bytes(4), .Always)) is .Err(.Unknown { .. })
+        assert norma.core.ObjectStore.head("k")?.size == 3
+    }
+}
+
+test "part sizes stay within S3's limits" (seed: u64) {
+    let t: std.Tape = std.tape.fresh(seed)
+    for _ in 0..500 {
+        // S3 allows objects of up to 50 TB. The contract of `part_size` checks the result.
+        assert part_size(t.uint_span(0, 50_000_000_000_000)) >= 8_388_608
+    }
+}

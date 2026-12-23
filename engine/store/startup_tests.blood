@@ -1,0 +1,65 @@
+/// The startup check has to accept a correct bucket, also behind a bad network, and refuse every
+/// flaw that real systems have shown.
+namespace norma.store
+
+priv fn verdict(scratch: str) -> str needs { norma.core.ObjectStore, std.tasks.Tasks } {
+    try {
+        check_bucket(scratch)?
+        "fit"
+    } catch {
+        Unfit.Wrong { .. } => "wrong",
+        Unfit.Unclear { .. } => "unclear",
+        Unfit.Versioned => "versioned",
+        Unfit.Locked => "locked",
+        norma.core.StoreError.Denied { .. } => "denied",
+        _ => "error",
+    }
+}
+
+test "a correct bucket passes and is left empty" {
+    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1), std.tasks.PoolTasks } {
+        assert verdict("ns/d/0/check") == "fit"
+        assert SimBucket.keys().len() == 0
+    }
+}
+
+test "every flaw is refused" {
+    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1), std.tasks.PoolTasks } {
+        for flaw in [Flaw.IgnoresMatch, .IgnoresAbsent, .RefusesMatch, .ChecksThenWrites, .StaleReads] {
+            SimBucket.set_flaw(flaw)
+            let got: str = verdict("ns/d/0/$flaw")
+            assert got == "wrong"
+        }
+    }
+}
+
+test "a bucket that keeps deleted data is refused" {
+    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1), std.tasks.PoolTasks } {
+        SimBucket.set_info(norma.core.BucketInfo { versioning: .On, object_lock: false })
+        assert verdict("a") == "versioned"
+        SimBucket.set_info(norma.core.BucketInfo { versioning: .Suspended, object_lock: false })
+        assert verdict("a") == "versioned"
+        SimBucket.set_info(norma.core.BucketInfo { versioning: .Off, object_lock: true })
+        assert verdict("a") == "locked"
+        SimBucket.revoke(1)
+        assert verdict("a") == "denied"
+    }
+}
+
+test "a bad network never makes a correct bucket look wrong" (seed: u64) {
+    provide { SimBucket.Memory(SimConfig { seed, faults: Faults.rough() }), std.sys.Clock.Fixed, Sim(1), std.tasks.PoolTasks } {
+        for i in 0..20 {
+            let got: str = verdict("s$i")
+            assert got == "fit" || got == "unclear"
+        }
+    }
+}
+
+test "a bad network never makes a flawed bucket pass" (seed: u64) {
+    provide { SimBucket.Memory(SimConfig { seed, faults: Faults.rough() }), std.sys.Clock.Fixed, Sim(1), std.tasks.PoolTasks } {
+        for flaw in [Flaw.IgnoresMatch, .IgnoresAbsent, .RefusesMatch] {
+            SimBucket.set_flaw(flaw)
+            for i in 0..10 { assert verdict("$flaw$i") != "fit" }
+        }
+    }
+}
