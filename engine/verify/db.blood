@@ -9,6 +9,8 @@ pub shareable service Db {
     /// Something goes wrong or runs in the background: a crash, a takeover, a job, a late upload.
     /// `pick` chooses what.
     fn disturb(pick: u64);
+    /// Lets every request that is still under way arrive, or makes sure that it never does.
+    fn calm();
 }
 
 /// Bugs that an engine could have. Each must be caught, or the checks prove nothing.
@@ -141,6 +143,7 @@ pub layer Db.Reference(flaw: Flaw): Db {
     fn send(r: Request) -> Answer { Shared.with_mutex(state, { mut x => x.send(r) }) }
     fn read(place: Place) -> Seen { Shared.with_mutex(state, { mut x => x.read(place) }) }
     fn disturb(pick: u64) {}
+    fn calm() {}
 }
 
 priv struct Wire { priv tape: std.Tape, priv late: Vec<Request> }
@@ -168,5 +171,10 @@ pub layer Db.BadNetwork(seed: u64): Db needs { Db } {
         let due: Vec<Request> = Shared.with_mutex(wire, { mut w => std.mem.replace<Vec<Request>>(mut w.late, []) })
         for r in due { let _ = Db.send(r) }
         Db.disturb(pick)
+    }
+    fn calm() {
+        let due: Vec<Request> = Shared.with_mutex(wire, { mut w => std.mem.replace<Vec<Request>>(mut w.late, []) })
+        for r in due { let _ = Db.send(r) }
+        Db.calm()
     }
 }

@@ -14,7 +14,7 @@ priv fn first_break(flaw: Flaw, mut met: Set<str>) -> Option<str> {
 
 test "the reference model passes its own checks and meets every goal" {
     let met: Set<str> = Set.new()
-    std.test.assert_eq("broken", first_break(.None, mut met) ?? "nothing", "nothing")
+    if first_break(.None, mut met) is .Some(why) { std.test.fail_msg(why) }
     for g in goals() { std.test.assert_eq(g, met.contains(g), true) }
 }
 

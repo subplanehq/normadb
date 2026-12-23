@@ -23,35 +23,49 @@ pub enum Seen {
 
 /// Requests without an outcome that a run may have at a time. The possible states grow with it.
 pub const MAX_OPEN: u64 = 4
+/// The same for [[Worlds.stray]].
+pub const MAX_STRAY: u64 = 2
 
 pub struct Worlds {
     pub states: Vec<State>,
     /// Requests that got no answer yet.
     pub open: Vec<Request>,
+    /// Refused in the end, but an earlier copy without an answer may still arrive and fit by then.
+    pub stray: Vec<Request>,
     pub broken: Option<str>,
     /// Requests confirmed to a client. They must be in every possible state from then on.
     pub confirmed: Vec<str>,
     pub newest: u64,
 }
 
-pub fn Worlds.new() -> Worlds { Worlds { states: [State.new()], open: [], broken: .None, confirmed: [], newest: 0 } }
+pub fn Worlds.new() -> Worlds { Worlds { states: [State.new()], open: [], stray: [], broken: .None, confirmed: [], newest: 0 } }
 
 pub fn Worlds.fault(mut w: Worlds, why: str) { if w.broken is .None { w.broken = .Some(why.clone()) } }
 
 /// Adds every state that is reached if open requests are applied now, in any order.
 priv fn Worlds.widen(mut w: Worlds) {
     let at: u64 = 0
+    let pending: Vec<Request> = w.open.clone()
+    pending.append_cloned(w.stray)
+    let known: Set<State> = Set.new()
+    for s in w.states { known.insert(s.clone()) }
     while at < w.states.len() {
-        for r in w.open {
+        for r in pending {
             if w.states[at].done.contains(r.id) { continue }
             let next: Result<State, Why> = try w.states[at].apply(r, w.newest + 1)
-            if next is .Ok(s) && !w.states.contains(s) { w.states.push(s) }
+            if next is .Ok(s) && known.insert(s.clone()) { w.states.push(s) }
         }
         at += 1
     }
 }
 
 priv fn Worlds.close(mut w: Worlds, id: str) { w.open.retain { r => r.id != id } }
+
+/// Every copy that was still under way has arrived by now, or never will.
+pub fn Worlds.calmed(mut w: Worlds) {
+    w.widen()
+    w.stray = []
+}
 
 /// Takes in the answer to `r`.
 pub fn Worlds.answered(mut w: Worlds, r: Request, a: Answer) {
@@ -77,6 +91,7 @@ pub fn Worlds.answered(mut w: Worlds, r: Request, a: Answer) {
             w.widen()
             w.states.retain { s => !s.done.contains(r.id) && (try s.apply(r, w.newest)) is .Err(got) && got == why }
             if w.states.is_empty() { w.fault("refused a request with $why, which fits no possible state: $r"); return }
+            if w.open.contains(r) { w.stray.push(r.clone()) }
             w.close(r.id)
         },
     }
