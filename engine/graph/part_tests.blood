@@ -1,0 +1,106 @@
+/// The format of parts by itself, and what the worker does with parts.
+namespace norma.graph
+
+priv fn some_entries(mut t: std.Tape, most: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..t.pick(most + 1) {
+        let start = if t.pick(5) == 0 { 0xFFFF_FFFF_FFFF } else { t.pick(4) }
+        let node = t.pick(6) * 0x1_0000_1001
+        let kind = t.pick(3).to_u32() * 0x7FFF_FFFF
+        let score = (t.pick(101).to_f64() / 100.0).to_f32()
+        let tie = t.pick(3)
+        let acl = t.pick(9).to_u32()
+        let valid = if t.bool() { ALWAYS } else { Valid { from: t.int_span(-5, 5), to: t.int_span(-5, 5) } }
+        out.push(Entry {
+            key: Key { start: norma.core.RecNo.of(start), relation: norma.core.RelationNo { n: kind } },
+            edge: norma.core.Edge { node: norma.core.RecNo.of(node), relation: norma.core.RecNo.of(0xABCD_0000_0000 + i), score, tie },
+            acl: norma.core.AclNo { n: acl },
+            valid
+        })
+    }
+    out
+}
+
+test "a part gives back its entries in order" {
+    verify.property(seed: 12, trials: 5000) { mut t =>
+        let entries = some_entries(mut t, 40)
+        let want = entries.clone()
+        want.sort_by { a, b => entry_order(a, b) }
+        let (bytes, directory) = encode(move entries, PageLen(1 + t.pick(9)))
+        (decode_part(bytes, directory) ?? []) == want
+    }
+}
+
+test "every changed byte and every missing end is noticed" {
+    let tape = std.Tape.replaying([20, 1, 2, 3, 1, 0, 2, 1, 1, 7, 50, 2])
+    let (bytes, directory) = encode(some_entries(mut tape, 20), PageLen(7))
+    assert decode_part(bytes, directory)?.len() > 0
+    for i in 0..bytes.len() {
+        for flip in [1u8, 128, 255] {
+            let bad = bytes.clone()
+            bad[i] ^= flip
+            assert (try { decode_part(bad, directory)? }) is .Err(_)
+        }
+        assert (try { decode_part(bytes.view_of()[..i], directory)? }) is .Err(_)
+    }
+}
+
+/// Queries read pages without the full check, so whatever a page holds must give an answer or `Damaged`, never a trap.
+test "reading a page of any bytes doesn't trap" {
+    verify.property(seed: 13, trials: 20000) { mut t =>
+        let bytes: Vec<u8> = []
+        let lists = t.pick(4)
+        let entries = t.pick(4)
+        let timed = t.pick(2)
+        for b in [lists, 0, entries, 0, timed, 0, 0, 0] { bytes.push(b.to_u8()) }
+        for _ in 0..lists * LIST + entries * (if timed == 1 { TIMED } else { PLAIN }) { let b = t.pick(256); bytes.push((if b < 128 { b % 4 } else { b }).to_u8()) }
+        if t.pick(8) == 0 { bytes.truncate(bytes.len() - 1) }
+        let opened: Option<Page> = try { Page.open(bytes)? }
+        if opened is .Some(p) {
+            for l in 0..p.lists {
+                let .Some(start) = norma.core.RecNo.check(p.start(l)) else { continue }
+                let (from, to) = p.find(Key { start, relation: norma.core.RelationNo { n: p.relation_no(l) } })
+                if from > to || to > p.entries { return false }
+                for i in from..to { let _ = p.edge(i); let _ = p.acl(i); let _ = p.valid(i) }
+            }
+        }
+        true
+    }
+}
+
+test "a merge keeps exactly the live entries, and `filed` lists them" {
+    verify.property(seed: 14, trials: 3000) { mut t =>
+        let w = World.draw(mut t, 7, 24)
+        let reverse = t.bool()
+        let kind: norma.core.PartKind = if reverse { .RelationsIn } else { .RelationsOut }
+        let shard = norma.core.ShardNo { n: 0 }
+        let count = 1 + t.pick(3)
+        let piles: Vec<Vec<norma.core.Row>> = [[] for _ in 0..count]
+        let dead = norma.core.RecordSet.new()
+        let want: Vec<norma.core.Filed> = []
+        for r in w.rels {
+            piles[t.pick(count)].push(row_of(r, 0.5, STAFF, ALWAYS))
+            if r.open { want.push(norma.core.Filed { rec: relation_of(r.id), under: node_of(if reverse { r.from } else { r.to }).n }) } else { let _ = dead.insert(relation_of(r.id)) }
+        }
+        let s = Stores { shards: [], objects: [], directories: [], hidden: norma.core.RecordSet.new(), mine: norma.core.AclSet.new(), slip: .None }
+        let inputs: Vec<norma.core.PartInput> = []
+        let listed: Vec<norma.core.Filed> = []
+        for rows in piles { for b in build_paged(kind, shard, rows, PageLen(3))? {
+            let part = s.add(b.clone(), [])
+            let x = norma.core.PartInput { bytes: s.objects[part.object.id.n].clone(), part, dead: norma.core.RecordSet.of(dead.to_vec()) }
+            listed.append_copy(filed(kind, x)?)
+            if (try { filed(if reverse { .RelationsOut } else { .RelationsIn }, x)? }) is .Ok(_) { return false }
+            inputs.push(x)
+        } }
+        let after: Vec<norma.core.Filed> = []
+        for b in merge_parts(kind, shard, inputs)? {
+            if b.rows != want.len() { return false }
+            let part = s.add(b.clone(), [])
+            after.append_copy(filed(kind, norma.core.PartInput { bytes: s.objects[part.object.id.n].clone(), part, dead: norma.core.RecordSet.new() })?)
+        }
+        listed.sort_by { a, b => a.rec.cmp(b.rec) }
+        after.sort_by { a, b => a.rec.cmp(b.rec) }
+        want.sort_by { a, b => a.rec.cmp(b.rec) }
+        listed == want && after == want
+    }
+}

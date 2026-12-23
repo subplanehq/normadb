@@ -119,7 +119,7 @@ type MultiVector  = { values: number[][] | string, count?: number, model?: strin
 
 - **`key`:** if a write has neither `key` nor `id`, the engine derives a key from the request ID and the position in the request, so a retry names the same record.
 - **`values` as a string** is base64 of little-endian float32. It is about a third of the size, and what SDKs should send. For a `MultiVector`, `count` is then the number of vectors.
-- **`document`** and **`mentions`** are IDs of entities. `mentions` creates one `mentions` relation per entity, with the passage's ACL.
+- **`document`** and **`mentions`** are IDs of entities. `mentions` creates one `mentions` relation per entity, with the passage's ACL. The schema must declare `mentions` as a relation from passages to entities.
 - The **ontology** defines the types of properties. Dates and times are strings in RFC 3339 form.
 - **Vector spaces** are declared per namespace with a dimension and a distance (section 13). A record has at most one vector per space.
 - Answers leave out vectors unless asked. `text` and `properties` are always returned as they were written.
@@ -337,7 +337,8 @@ type WriteResponse = {
 }
 ```
 
-- **Retries:** after a timeout, a reset or any `5xx`, send the same bytes with the same `request_id`. It is applied at most once. The same ID with other content is refused with `409 request_id_reused`.
+- **Retries:** after a timeout, a reset or any `5xx`, send the same bytes with the same `request_id`. It is applied at most once. The same ID with other content is refused with `409 request_id_reused`. `base` doesn't count as content, so an import can be resumed later with a newer one.
+- **A `fast` write can be answered as `committed`**, with a `seq`, when `fast` isn't possible at the moment.
 - **`409 request_expired`** means the ID is too old to remember. The write may or may not have been applied. Read the records before writing again.
 - **Rule violations** are all reported at once, up to 100: `422 rule_violation` with `details: Violation[]`.
 - **`fast`** confirms from the local disk. A confirmed write can still be lost if this node loses its disk or is replaced as the writer. Not allowed for anything in sections 8 to 12.
@@ -366,14 +367,14 @@ Content-Type: application/x-ndjson
 
 - The body is JSON Lines, at most 8 MiB and 10,000 lines. Each line is a `Record`, or an `Operation` if it has `op`. Empty lines are skipped.
 - One request is one write, with the same rules and the same `WriteResponse`, plus `lines: number`. SDKs split larger files, with one `request_id` per part, for example `<import id>-000017`.
-- `on_error=reject` (default) applies nothing if any line is bad. `on_error=skip` leaves bad lines out and lists them in `rejected: { line: number, code: string, message: string }[]`, up to 1,000. A line that needs a rejected line is rejected too.
+- `on_error=reject` (default) applies nothing if any line is bad. `on_error=skip` leaves bad lines out and lists them in `rejected: { line: number, code: string, message: string }[]`, up to 1,000. A line that needs a rejected line is rejected too. A `create` of an existing ID is one rejected line with the code `already_exists`.
 - Relations may come before the entities they link to within one request, not across requests.
 
 ### Export
 
 ```
 POST …/exports    right: read and snapshot
-  { branch?, snapshot?, kinds?, types?, filter?, include_vectors?: boolean, expires_in_s?: number }   // default 1 hour, at most 7 days
+  { request_id, branch?, snapshot?, kinds?, types?, filter?, include_vectors?: boolean, expires_in_s?: number }   // default 1 hour, at most 7 days
 → 201 { export: string, snapshot: SnapshotRef, cursor: string, expires_at: string }
 
 GET …/exports/{export}?cursor=…&max_bytes=…    right: read
@@ -397,6 +398,7 @@ DELETE …/exports/{export}    right: snapshot   → 204
 | `GET …/branches/{name}` | `read` | `Branch` |
 | `DELETE …/branches/{name}?request_id=…` | `branch` | `204`. Refused for `main` and for a branch that has children |
 | `POST …/branches/{name}/diff` `DiffRequest` | `read` | `Diff` |
+| `POST …/branches/{name}/diff/summary` `{ min_seq?, direction? }` | `read` | `DiffSummary` |
 | `POST …/branches/{name}/merge/check` `MergeRequest` without `request_id` | `merge` | `MergeCheck`. Changes nothing |
 | `POST …/branches/{name}/merge` `MergeRequest` | `merge` | `{ request_id, seq, replayed, applied: Counts }` |
 
@@ -404,13 +406,22 @@ DELETE …/exports/{export}    right: snapshot   → 204
 type Branch = { name: string, parent: string | null, created_at: string, seq: number, version: number }
 type Counts = { created: number, changed: number, deleted: number }
 
-type DiffRequest = { direction?: Direction, types?: string[], kinds?: Kind[], changes?: ("created" | "changed" | "deleted")[],
-                     only_conflicts?: boolean, limit?: number, cursor?: string }
+type DiffRequest = { min_seq?: number, direction?: Direction, types?: string[], kinds?: Kind[],
+                     changes?: ("created" | "changed" | "deleted")[], only_conflicts?: boolean,
+                     min_confidence?: number, max_confidence?: number,   // of the source's record. The upper bound isn't included
+                     sample?: number, seed?: number,                     // this many random changes of those that match, at most 1,000. The same seed gives the same ones
+                     limit?: number, cursor?: string }
 type Direction = "to_parent" | "from_parent"      // default "to_parent": what a merge would bring into the parent
 type Diff = {
   source_version: number, target_version: number
   counts: Counts, conflicts: number
   changes: Change[], next_cursor: string | null
+}
+type DiffSummary = {             // for reviewing a large import group by group
+  source_version: number, target_version: number
+  groups: { type: string, kind: Kind, change: "created" | "changed" | "deleted",
+            confidence: number | null,          // lower bound of a band of 0.1. null: no confidence given
+            count: number, conflicts: number }[]
 }
 type Change = {
   id: string, change: "created" | "changed" | "deleted"
@@ -422,6 +433,7 @@ type Change = {
 
 type MergeRequest = {
   request_id: string
+  min_seq?: number                // only for merge/check
   direction?: Direction
   source_version: number          // the two versions that were reviewed
   target_version: number
@@ -522,16 +534,19 @@ type OntologyCheck = {
   changes: string[]               // in words, one per line
 }
 type CompiledOntology = {
-  entities:  { name: string, parents: string[], subtypes: string[], properties: Property[], label?: string, description?: string }[]
-  passages:  { name: string, parents: string[], properties: Property[] }[]
-  relations: { name: string, parents: string[], from: string[], to: string[], inverse?: string, chain: boolean, weight: number,
-               max_from?: number, max_to?: number, properties: Property[], label?: string, description?: string }[]
+  name: string
+  entities:  Node[]
+  passages:  Node[]
+  relations: { name: string, from: string[], to: string[], inverse?: string, symmetric: boolean, chain: boolean, weight: number,
+               min_out: number, max_out?: number, min_in: number, max_in?: number, properties: Property[], description?: string }[]
 }
-type Property = { name: string, type: "string" | "text" | "int" | "float" | "bool" | "date" | "datetime", list: boolean,
-                  required: boolean, unique: boolean, indexed: boolean }
+type Node = { name: string, parents: string[], subtypes: string[], abstract: boolean, properties: Property[], description?: string }
+type Property = { name: string, type: "string" | "text" | "int" | "float" | "bool" | "date" | "datetime" | "enum", list: boolean,
+                  required: boolean, unique: boolean, values?: string[], language?: string, description?: string }
 ```
 
 - `source` is the schema file, as text. Its language is described with the ontology compiler. Clients that only need the types use `compiled`.
+- `subtypes` holds all levels, and `parents` only the direct ones. `properties` includes inherited ones. `from` and `to` are as declared, and also accept every subtype. `max_out` limits the relations of one type that leave a record, and `max_in` those that reach it.
 - `base_version` is the ontology version the change was made from. `409 version_changed` if it isn't the newest.
 - A schema that existing records would break is refused with `422 rule_violation`.
 
@@ -590,7 +605,7 @@ type ErrorBody = { error: {
 | **403** | `right_required` (`details.right`), `caller_not_allowed`, `review_forbidden` | no |
 | **404** | `not_found`, `namespace_not_found`, `branch_not_found`, `snapshot_not_found`, `no_route` | no |
 | **405** | `method_not_allowed` | no |
-| **409** | `already_exists`, `version_changed`, `merge_conflict`, `branch_has_children`, `request_id_reused`, `request_expired`, `base_too_old` (read again, then retry with a newer `base`. Not applied), `purged` (touches a record purged after `base`) | changed |
+| **409** | `already_exists`, `version_changed`, `merge_conflict`, `branch_has_children`, `request_id_reused`, `request_expired`, `base_too_old` (not applied. Read the records again and decide: repeating an old write with a newer `base` could bring back purged data), `purged` (touches a record purged after `base`) | changed |
 | **410** | `snapshot_expired`, `export_expired` | changed |
 | **413** | `too_large` | no |
 | **415** | `bad_content_type` | no |
