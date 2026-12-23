@@ -73,7 +73,8 @@ All in `engine/core`, namespace `norma.core`.
 | `root.blood`, `manifest.blood` | The root and the snapshot manifest |
 | `reach.blood` | Lists everything a root reaches, from stored bytes |
 | `limits.blood` | Limits, codecs and tunable settings |
-| `record_set.blood` | Record sets, access list columns, and the `Scope` check |
+| `record_set.blood` | Record sets |
+| `acls.blood`, `scope.blood` | Access lists per record, and the `Scope` check |
 | `fault.blood` | The error codes of the API |
 | `timer.blood` | Clock and randomness, simulated clock, deadlines |
 | `store_api.blood` | The object storage effect |
@@ -87,7 +88,7 @@ All in `engine/core`, namespace `norma.core`.
 1. **Talk to other areas through services** in `area_api.blood`. Implement yours as the layer `Live`, for example `layer norma.core.VectorIndex.Live`. Name the ones you need in `needs`, and don't depend on their packages. Tests can then use fakes, and `engine/app` wires the real ones. The one exception is the ontology's rule check, a plain function that the writer and merges call.
 2. **Every effect is a service:** `ObjectStore`, `Timer` for time and randomness, `std.sys.Fs` for files and `std.sys.Net` for sockets. The last two have simulated versions in the standard library. Never use `std.sys.Clock` or `std.sys.Random` directly, because each simulated node needs its own.
 3. **State machines advance one step at a time.** Keep the state of the writer, reader, worker and deleter in an ordinary value with a function that takes one step. Loops and tasks go in a thin outer shell. A test can then stop a node anywhere.
-4. **Ask `scope.allows(rec)` before you score, count or follow a record.** Graph steps through a record use `scope.visible(rec)`. A relation's own access list is checked with `scope.permits(acl)`.
+4. **Results take a `Seen`, never a bare record number.** Only the check in `engine/core/scope.blood` can make one, so scoring an unchecked record doesn't compile. Ask `scope.folded(rec)` for a row in a folded part, `scope.fresh(rec)` for a row in the tail, `scope.step(…)` along a relation, and `scope.node(rec)` where result filters don't count. Do it before you score, count or follow anything, and never report a number that includes unchecked records, not even in `explain`.
 5. **Never trust stored bytes.** Decoders return `Damaged`. A trap ends the whole process, so check every length and index that comes from a file, the network or a client.
 6. **Call `deadline.check()?` once per block** in every scan.
 7. **Name the codec in your blocks** and read tunable numbers from `Settings`, so that a gate can change them without a new format.
