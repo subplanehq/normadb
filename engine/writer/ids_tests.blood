@@ -1,0 +1,42 @@
+namespace norma.writer
+
+priv fn seen(n: u64, seq: u64) -> norma.core.SeenRequest {
+    norma.core.SeenRequest { request: norma.core.RequestId { text: "request-${n}-padding" }, digest: norma.core.Digest { hi: n, lo: 7 }, seq: norma.core.Seq { n: seq } }
+}
+priv fn table() -> IdTable { IdTable.new(std.crypto.SipKey.from_bytes(b"0123456789abcdef")) }
+
+test "a request ID is remembered until floor passes its commit" {
+    let t = table()
+    for n in 1u64..=100 { assert t.add(seen(n, n / 10 + 1), false) }
+    assert !t.add(seen(5, 20), false)
+    assert t.find(seen(5, 0).request) == .Some(seen(5, 1))
+    t.forget(norma.core.Seq { n: 3 })
+    assert t.find(seen(29, 0).request) is .None
+    assert t.find(seen(30, 0).request) == .Some(seen(30, 4))
+    assert t.len() == 71
+    let five = t.unlisted(norma.core.Seq { n: 5 })
+    assert five.len() == 10
+    t.mark_listed(five)
+    assert t.unlisted(norma.core.Seq { n: 5 }).is_empty() && t.unlisted(norma.core.Seq { n: 6 }).len() == 10
+}
+
+test "floor_for keeps at most the asked number and never splits a commit" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut tape =>
+        let t = table()
+        let seq: u64 = 1
+        let n = tape.pick(60)
+        let ok = true
+        for i in 0..n {
+            seq += tape.pick(3)
+            ok = ok && t.add(seen(i, seq), false)
+        }
+        let most = tape.pick(70)
+        let floor = t.floor_for(most)
+        t.forget(floor)
+        ok = ok && t.len() <= most
+        for i in 0..n {
+            match t.find(seen(i, 0).request) { .Some(s) => { ok = ok && s.seq.n > floor.n }, .None => () }
+        }
+        ok
+    }
+}

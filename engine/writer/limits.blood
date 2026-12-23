@@ -1,0 +1,12 @@
+/// Limits of the writer's own. The shared ones are in `norma.core`.
+namespace norma.writer
+
+pub const HOURLY_BACKUPS: u64 = 24
+pub const DAILY_BACKUPS: u64 = 7
+/// How long request IDs are remembered.
+pub const IDS_NS: i64 = 3_600_000_000_000
+pub const IDS_PER_PAGE: u64 = 65_536
+/// Up to this many request IDs stay in the root before they move to pages.
+pub const IDS_IN_ROOT: u64 = 64
+/// Entries in the tail, however small. More would make every root write slow.
+pub const TAIL_ENTRIES: u64 = 512

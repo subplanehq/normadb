@@ -1,0 +1,88 @@
+/// Every short run of network faults against the real commit code, with and without a rival writer.
+namespace norma.writer
+
+/// Gives the first three calls the fates `a`, `b` and `c`, and lets a second writer take over just before call
+/// number `rival_at`. The rival's own calls meet no faults.
+layer norma.core.ObjectStore.Staged(a: norma.store.Fate, b: norma.store.Fate, c: norma.store.Fate, rival_at: u64): norma.core.ObjectStore needs { norma.core.ObjectStore, norma.store.SimBucket } {
+    let calls: Shared<Atomic<u64>> = Shared.new_atomic<u64>(0)
+    fn put(key: str, body: [u8], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
+        let n: u64 = next_call(calls)
+        before_call(n, [a, b, c], rival_at)
+        norma.core.ObjectStore.put(key, body, cond)?
+    }
+    fn get(key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        let n: u64 = next_call(calls)
+        before_call(n, [a, b, c], rival_at)
+        norma.core.ObjectStore.get(key, range)?
+    }
+    ..
+}
+
+priv fn before_call(call: u64, fates: Vec<norma.store.Fate>, rival_at: u64) needs { norma.store.SimBucket, norma.core.ObjectStore } {
+    if call == rival_at {
+        norma.store.SimBucket.plan([.Fine, .Fine])
+        if (try norma.core.ObjectStore.get("root", .All)) is .Ok(o) {
+            let next = o.body.clone()
+            next.push(7)
+            let _ = try norma.core.ObjectStore.put("root", next, .Match { etag: o.etag.clone() })
+        }
+    }
+    norma.store.SimBucket.plan([if call < fates.len() { fates[call] } else { .Fine }])
+}
+
+/// Runs one commit under these faults, and says what is wrong with what its writer concluded.
+priv fn commit_under(fates: Vec<norma.store.Fate>, rival_at: u64, create: bool) -> Option<str>
+    needs { norma.store.SimBucket, norma.core.ObjectStore, norma.core.Timer } {
+    {
+        let was: Option<str> = if create { .None } else { (try norma.core.ObjectStore.put("root", b"old", .Absent)).ok() }
+        let mine = provide { norma.core.ObjectStore.Staged(fates[0], fates[1], fates[2], rival_at) } { replace_root("root", b"mine", was, 12) }
+        norma.store.SimBucket.land_late()
+        let end = norma.store.SimBucket.peek("root") ?? []
+        let landed = end.len() >= 4 && std.bytes.eq(end.view_of()[..4], b"mine")
+        let beaten = end.len() > 0 && end[end.len() - 1] == 7
+        match mine {
+            .Applied { .. } => if landed { .None } else { .Some("confirmed, but lost") },
+            .Replaced { .. } => if beaten { .None } else { .Some("gave up without a rival") },
+            .Vanished => .Some("vanished"),
+            .Open { .. } => .Some("never settled"),
+        }
+    }
+}
+
+test "no run of three faults confirms a lost commit or loses to nobody" {
+    let kinds: [norma.store.Fate; 7] = [.Fine, .LoseReply, .LoseRequest, .Repeat, .Busy, .Late { calls: 1 }, .Late { calls: 4 }]
+    let runs: u64 = 0
+    for create in [false, true] {
+        for rival in 0u64..7 {
+            for a in kinds { for b in kinds { for c in kinds {
+                let wrong = provide { norma.store.SimBucket.Memory(norma.store.SimConfig {}), std.sys.Clock.Fixed, norma.core.Timer.Sim(1), norma.store.Sim(1) } {
+                    commit_under([a, b, c], rival, create)
+                }
+                if wrong is .Some(w) { std.test.fail_msg("$w: $a $b $c, rival ${rival}, create $create") }
+                runs += 1
+            } } }
+        }
+    }
+    assert runs == 4802
+}
+
+test "an object upload is known to be there after any single fault" {
+    for f in [norma.store.Fate.Fine, .LoseReply, .LoseRequest, .Repeat, .Busy, .Late { calls: 1 }] {
+        provide { norma.store.SimBucket.Memory(norma.store.SimConfig {}), std.sys.Clock.Fixed, norma.core.Timer.Sim(1), norma.store.Sim(1) } {
+            norma.store.SimBucket.plan([f])
+            assert put_object("d/1", b"data", 3)
+            assert norma.store.SimBucket.peek("d/1") is .Some(_)
+        }
+    }
+}
+
+/// A bucket that ignores `If-Match` lets a replaced writer win. The same test must notice.
+test "the check catches storage that ignores conditions" {
+    provide { norma.store.SimBucket.Memory(norma.store.SimConfig { flaw: .IgnoresMatch }), std.sys.Clock.Fixed, norma.core.Timer.Sim(1), norma.store.Sim(1) } {
+        let old = norma.core.ObjectStore.put("root", b"old", .Absent)?
+        norma.core.ObjectStore.put("root", b"rival", .Match { etag: old.clone() })?
+        assert replace_root("root", b"mine", .Some(old), 3) is .Applied { .. }
+    }
+}
+
+priv fn next_call(calls: Shared<Atomic<u64>>) -> u64 { calls.with({ k: Atomic<u64> => k.fetch_add(1, .SeqCst) }) }

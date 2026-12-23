@@ -1,0 +1,25 @@
+namespace norma.writer
+
+test "a month of hourly backups leaves 24 hours and 7 days" {
+    let taken: Vec<u64> = []
+    for hour in 0u64..720 {
+        let now = 1_000_000_000 + hour * 3_600
+        assert backup_due(taken, now)
+        taken.push(now)
+        taken = [taken[i] for i in backups_to_keep(taken, now)]
+        assert !backup_due(taken, now + 1)
+        // Any moment of the last week has a copy at most a day older.
+        for back in 0u64..6 {
+            let then = now - std.num.min(now - 1_000_000_000, back * 86_400)
+            let near = false
+            for at in taken { if at <= then && at + 86_400 > then { near = true } }
+            assert near || then < 1_000_000_000 + 86_400
+        }
+    }
+    assert taken.len() >= 29 && taken.len() <= 31
+}
+
+test "the last backup of a quiet namespace is never dropped" {
+    assert backups_to_keep([5, 9, 7], 10_000_000) == [1]
+    assert backups_to_keep([], 10_000_000).is_empty()
+}

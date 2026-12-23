@@ -1,0 +1,29 @@
+/// Checked reads and writes for the writer's own small formats.
+namespace norma.writer
+
+pub const NO_ID: norma.core.Id128 = norma.core.Id128 { hi: 0, lo: 0 }
+
+/// A checksum in the form that this area's files use.
+pub fn sum_of(bytes: [u8]) -> norma.core.Id128 {
+    let d = norma.core.Digest.of(bytes)
+    norma.core.Id128 { hi: d.hi, lo: d.lo }
+}
+
+pub fn put_id(mut b: std.bytes.Bytes, x: norma.core.Id128) {
+    b.push_u64_le(x.hi)
+    b.push_u64_le(x.lo)
+}
+
+pub fn get_u32(mut r: std.bytes.Reader) -> u32 fails { norma.core.Damaged } { r.u32_le() ?? fail norma.core.Damaged { what: "cut short" } }
+pub fn get_u64(mut r: std.bytes.Reader) -> u64 fails { norma.core.Damaged } { r.u64_le() ?? fail norma.core.Damaged { what: "cut short" } }
+
+pub fn get_bytes(mut r: std.bytes.Reader, n: u64) -> Vec<u8> fails { norma.core.Damaged } {
+    let .Some(x) = r.take(n) else { fail norma.core.Damaged { what: "cut short" } }
+    std.slice.to_vec(x)
+}
+
+pub fn get_id(mut r: std.bytes.Reader) -> norma.core.Id128 fails { norma.core.Damaged } {
+    let hi = get_u64(mut r)?
+    let lo = get_u64(mut r)?
+    norma.core.Id128 { hi, lo }
+}
