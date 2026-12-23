@@ -1,0 +1,115 @@
+/// Runs a `Plan` against real processes.
+namespace norma.supervisor
+
+@derive(Copy, Eq, std.Show)
+pub struct Ending { pub pid: i32, pub exit: std.sys.Exit }
+
+/// Child processes, so that a test can stand in for the operating system.
+pub service Procs {
+    /// Starts `args[0]` with `args`. The child shares this process's output.
+    fn start(args: Vec<str>) -> i32 fails { std.os.Errno };
+    /// One child that has ended, if there is any. Never waits.
+    fn reap() -> Option<Ending> fails { std.os.Errno };
+    fn signal(pid: i32, number: i32);
+}
+
+pub layer Procs.Live: Procs needs { std.sys.ProcSys } {
+    fn start(args: Vec<str>) -> i32 fails { std.os.Errno } {
+        // The supervisor blocks the signals that it watches, and a child would inherit that.
+        let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+        let _ = std.sys.ProcSys.attrs_init(mut attrs)
+        let none = std.sys.SigSet { words: [0u64; 16] }
+        let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGMASK)
+        let pid = std.sys.SpawnPid { value: 0 }
+        let rc = try { std.sys.ProcSys.spawn_attrs(mut pid, args[0], .None, .Some(attrs), args, std.sys.inherited_env())? } catch { std.os.Errno { code } => code }
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+        if rc != 0 { fail std.os.Errno { code: rc } }
+        pid.value
+    }
+
+    fn reap() -> Option<Ending> fails { std.os.Errno } {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let pid = try { std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG)? } catch {
+            std.os.Errno { code } if code == std.os.ECHILD || code == std.os.EINTR => 0,
+            std.os.Errno { code } => fail std.os.Errno { code },
+        }
+        if pid <= 0 { return .None }
+        .Some(Ending { pid, exit: std.sys.wait_exit(status.value) })
+    }
+
+    fn signal(pid: i32, number: i32) {
+        // Only ever a child that hasn't been reaped, so the number can't belong to someone else.
+        let _ = std.sys.ProcSys.kill(pid, number)
+    }
+}
+
+priv extern service Parent {
+    fn prctl(option: i32, signal: u64) -> i32 = "prctl";
+    fn getppid() -> i32 = "getppid";
+}
+
+/// Called by a child at its start: end when the supervisor ends, however that happens. Without it, a
+/// killed supervisor would leave an engine behind that holds the port. Returns false if the
+/// supervisor `parent` is already gone.
+pub fn die_with(parent: i32) -> bool needs { Parent } {
+    let _ = Parent.prctl(1, std.sys.SIGKILL.to_u64())
+    Parent.getppid() == parent
+}
+
+pub struct Config {
+    /// The program to start, normally this one.
+    pub program: str
+    /// Passed to every child after its role.
+    pub args: Vec<str>
+    pub policy: Policy = Policy {}
+    pub poll_ms: u64 = 50
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("supervisor: $line") }
+
+/// The arguments of a child: program, role, the supervisor's process number, whether it follows a crash.
+pub fn child_args(c: Config, role: Role, me: u32, after_crash: bool) -> Vec<str> {
+    let out: Vec<str> = [c.program.clone(), role.name(), "--supervised-by", "$me"]
+    if after_crash { out.push("--after-crash") }
+    for a in c.args { out.push(a.clone()) }
+    out
+}
+
+/// Carries out what the plan orders at `now`, after taking in what has ended.
+pub fn step(mut plan: Plan, c: Config, me: u32, now: u64) needs { Procs, std.sys.Stdio } fails { std.os.Errno } {
+    while Procs.reap()? is .Some(e) {
+        let fatal = e.exit is .Code { code } && code == EXIT_FATAL
+        plan.ended(c.policy, e.pid, fatal, now)
+        say("process ${e.pid} ended with ${std.text.show(e.exit)}")
+    }
+    for o in plan.tick(c.policy, now) {
+        match o {
+            .Start { role, after_crash } => {
+                try {
+                    let pid = Procs.start(child_args(c, role, me, after_crash))?
+                    plan.started(role, pid, now)
+                    say("started the ${role.name()} as process $pid")
+                } catch {
+                    std.os.Errno { code } => { plan.failed(c.policy, role, now); say("can't start the ${role.name()}: error $code") },
+                }
+            },
+            .Terminate { pid } => Procs.signal(pid, std.os.SIGTERM),
+            .Kill { pid } => { say("process $pid didn't stop in time"); Procs.signal(pid, std.sys.SIGKILL) },
+        }
+    }
+}
+
+/// Runs the engine and the worker until SIGTERM or SIGINT, or until one of them can't go on.
+/// Answers the status to end with.
+pub fn run(c: Config) -> u8 needs { Procs, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Process } fails { std.os.Errno, std.sys.IoError } {
+    let plan = Plan.new([.Engine, .Worker])
+    let me = std.sys.Process.pid()
+    let watcher = std.sys.Signals.open([.Term, .Int])?
+    defer watcher.close()?
+    while !plan.done() {
+        step(mut plan, c, me, std.sys.Clock.now() / 1_000_000)?
+        if std.sys.Signals.wait(watcher, .Some(c.poll_ms * 1_000_000))? is .Some(_) { plan.stop() }
+    }
+    plan.status
+}

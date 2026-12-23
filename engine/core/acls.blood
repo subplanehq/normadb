@@ -1,0 +1,224 @@
+/// Which access list each record has, and what is kept about deleted and restricted records. The check that uses
+/// all this is in scope.blood.
+namespace norma.core
+
+/// Nobody may see the record.
+pub const NOBODY: AclNo = AclNo { n: 0 }
+/// Not an access list: the snapshot has no such record.
+pub const ABSENT: AclNo = AclNo { n: 4294967295 }
+
+/// The access lists that a caller may see, as bits by number. It never contains `NOBODY` or `ABSENT`.
+@derive(Default)
+pub struct AclSet { priv words: Vec<u64> }
+
+pub fn AclSet.new() -> AclSet { AclSet { words: [] } }
+
+@inline
+pub fn AclSet.contains(s: AclSet, a: AclNo) -> bool {
+    let i = a.n.to_u64()
+    i / 64 < s.words.len() && (s.words[i / 64] >> (i % 64)) & 1 == 1
+}
+
+/// Lists `64 * i + b` for every bit `b` set in word `i`. `NOBODY` is taken out.
+pub fn AclSet.from_words(move words: Vec<u64>) -> AclSet requires words.len() <= 67108863 {
+    if words.len() > 0 { words[0] &= ~1u64 }
+    AclSet { words }
+}
+pub fn AclSet.words(s: AclSet) -> [u64] from { s } { s.words.view_of() }
+
+/// Each folded record's access list, in pages of one block. Namespaces without access lists have one too, to say
+/// which records exist.
+///
+/// A shard has the pages of its own blocks, called home pages. It also has the lists of the relations that have an
+/// entry on this shard but live on another one. Those are in foreign pages, and only a graph step reads them.
+@derive(Default)
+pub struct AclColumn {
+    /// Block number to `(page + 1) * 2`, plus one for a foreign page. 0 means that the block isn't here.
+    priv index: Vec<u32>
+    priv blocks: Vec<u32>
+    priv cells: Vec<AclNo>
+}
+
+pub fn AclColumn.new() -> AclColumn { AclColumn { index: [], blocks: [], cells: [] } }
+
+@inline
+priv fn AclColumn.slot(c: AclColumn, r: RecNo) -> u32 {
+    let b = r.block().to_u64()
+    if b < c.index.len() { c.index[b] } else { 0 }
+}
+@inline
+priv fn cell(c: AclColumn, page: u32, r: RecNo) -> AclNo { c.cells[((page / 2).to_u64() - 1) * BLOCK_LEN + r.slot().to_u64()] }
+
+/// The list of a record or relation, whichever page it is on. `ABSENT` if it isn't here.
+@inline
+pub fn AclColumn.of(c: AclColumn, r: RecNo) -> AclNo {
+    let at = c.slot(r)
+    if at == 0 { ABSENT } else { cell(c, at, r) }
+}
+/// The same, for records of this shard only.
+@inline
+pub fn AclColumn.of_home(c: AclColumn, r: RecNo) -> AclNo {
+    let at = c.slot(r)
+    if at == 0 || at % 2 == 1 { ABSENT } else { cell(c, at, r) }
+}
+
+/// Sets the list of a record of this shard.
+pub fn AclColumn.set(mut c: AclColumn, r: RecNo, acl: AclNo) requires r.n < SET_RECORDS_MAX { put_cell(mut c, r, acl, 0) }
+/// Sets the list of a relation that lives on another shard. The whole block must live there.
+pub fn AclColumn.set_foreign(mut c: AclColumn, r: RecNo, acl: AclNo) requires r.n < SET_RECORDS_MAX { put_cell(mut c, r, acl, 1) }
+
+priv fn put_cell(mut c: AclColumn, r: RecNo, acl: AclNo, foreign: u32) {
+    let b = r.block().to_u64()
+    if b >= c.index.len() { grow(mut c.index, b + 1, 0) }
+    if c.index[b] == 0 {
+        grow(mut c.cells, c.cells.len() + BLOCK_LEN, ABSENT)
+        c.blocks.push(r.block())
+        c.index[b] = c.blocks.len().to_u32() * 2 + foreign
+    }
+    assert c.index[b] % 2 == foreign
+    c.cells[((c.index[b] / 2).to_u64() - 1) * BLOCK_LEN + r.slot().to_u64()] = acl
+}
+
+/// The blocks that have a page, in page order.
+pub fn AclColumn.blocks(c: AclColumn) -> [u32] from { c } { c.blocks.view_of() }
+pub fn AclColumn.is_home(c: AclColumn, block: u32) -> bool {
+    let b = block.to_u64()
+    b < c.index.len() && c.index[b] != 0 && c.index[b] % 2 == 0
+}
+/// All pages end to end, `BLOCK_LEN` lists each.
+pub fn AclColumn.cells(c: AclColumn) -> [AclNo] from { c } { c.cells.view_of() }
+
+/// The records that the tail wrote or deleted, each with its newest access list. A row of one of them in a folded
+/// part is out of date. Like a column, it covers this shard's records and the relations with an entry here.
+@derive(Default)
+pub struct TailAcls { priv recs: RecordSet, priv foreign: RecordSet, priv acls: Map<RecNo, AclNo> }
+
+pub fn TailAcls.new() -> TailAcls { TailAcls { recs: RecordSet.new(), foreign: RecordSet.new(), acls: Map.new() } }
+
+/// From the tail's rows in commit order. The last row of a record counts. `home` says whether a block lives on this
+/// shard.
+pub fn TailAcls.of(rows: [Row], home: u32 -> bool) -> TailAcls {
+    let t = TailAcls.new()
+    for r in rows { t.put(r.rec, if r.record is .None { ABSENT } else { r.acl }, home(r.rec.block())) }
+    t
+}
+pub fn TailAcls.put(mut t: TailAcls, r: RecNo, acl: AclNo, home: bool) requires r.n < SET_RECORDS_MAX {
+    let _ = t.recs.insert(r)
+    if !home { let _ = t.foreign.insert(r) }
+    t.acls.insert(r, acl)
+}
+pub fn TailAcls.records(t: TailAcls) -> [RecNo] from { t } { t.acls.keys_view() }
+@inline
+pub fn TailAcls.contains(t: TailAcls, r: RecNo) -> bool { t.recs.contains(r) }
+
+/// The access lists of one shard of one snapshot: its folded pages with its tail on top.
+@derive(Copy)
+pub struct Acls { priv folded: view AclColumn, priv tail: view TailAcls }
+
+pub fn Acls.of(folded: AclColumn, tail: TailAcls) -> Acls from { folded, tail } { Acls { folded, tail } }
+pub fn Acls.folded(a: Acls) -> view AclColumn from { a } { a.folded }
+pub fn Acls.tail(a: Acls) -> view TailAcls from { a } { a.tail }
+
+/// The list of a record or relation. `ABSENT` if the snapshot doesn't have it, or not on this shard.
+@inline
+pub fn Acls.get(a: Acls, r: RecNo) -> AclNo {
+    if a.tail.recs.contains(r) { a.tail.acls.get_cloned(r) ?? ABSENT } else { a.folded.of(r) }
+}
+/// The same, for records of this shard only.
+@inline
+pub fn Acls.get_home(a: Acls, r: RecNo) -> AclNo {
+    if a.tail.recs.contains(r) { if a.tail.foreign.contains(r) { ABSENT } else { a.tail.acls.get_cloned(r) ?? ABSENT } } else { a.folded.of_home(r) }
+}
+
+/// The last access list of a deleted record, kept while a retained snapshot can still show it.
+/// `id` is the digest of its public ID in text form.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct LastAcl {
+    pub rec: RecNo
+    pub acl: AclNo
+    pub id: Digest
+    /// The live record that has this public ID now.
+    pub heir: Option<RecNo>
+    /// The last access list of the newest heir, once that one is deleted too. Without it, deleting the heir would
+    /// show the older record again, and a deletion must never give access.
+    pub heir_acl: Option<AclNo>
+}
+
+/// The deleted records of one branch. The writer changes it in the same commit as the records.
+@derive(Default)
+pub struct LastAcls { priv by_rec: Map<RecNo, LastAcl>, priv by_id: Map<Digest, Vec<RecNo>> }
+
+pub fn LastAcls.new() -> LastAcls { LastAcls { by_rec: Map.new(), by_id: Map.new() } }
+pub fn LastAcls.len(d: LastAcls) -> u64 { d.by_rec.len() }
+@inline
+pub fn LastAcls.find(d: LastAcls, r: RecNo) -> Option<LastAcl> { d.by_rec.get_cloned(r) }
+
+/// Rows as `LastAcls.rows` gives them. A repeated record is refused.
+pub fn LastAcls.of(rows: [LastAcl]) -> LastAcls fails { Damaged } {
+    let d = LastAcls.new()
+    for e in rows {
+        if d.by_rec.contains(e.rec) { fail Damaged { what: "a deleted record is listed twice" } }
+        put_last(mut d, e)
+    }
+    d
+}
+
+/// In order of record number.
+pub fn LastAcls.rows(d: LastAcls) -> Vec<LastAcl> {
+    let out: Vec<LastAcl> = []
+    d.by_rec.for_each { _, e => out.push(e) }
+    out.sort_by { a, b => a.rec.cmp(b.rec) }
+    out
+}
+
+priv fn put_last(mut d: LastAcls, e: LastAcl) {
+    let same = d.by_id.get_cloned(e.id) ?? []
+    if !same.contains(e.rec) { same.push(e.rec) }
+    d.by_id.insert(e.id, same)
+    d.by_rec.insert(e.rec, e)
+}
+
+priv fn drop_last(mut d: LastAcls, r: RecNo) {
+    let .Some(e) = d.by_rec.remove(r) else { return }
+    let same = d.by_id.get_cloned(e.id) ?? []
+    same.retain { x => x != r }
+    if same.is_empty() { let _ = d.by_id.remove(e.id) } else { d.by_id.insert(e.id, same) }
+}
+
+/// A commit deleted `r`, whose list was `acl`.
+pub fn LastAcls.deleted(mut d: LastAcls, r: RecNo, acl: AclNo, id: Digest) {
+    for old in d.by_id.get_cloned(id) ?? [] {
+        if d.find(old) is .Some(e) {
+            if e.heir == .Some(r) { d.by_rec.insert(old, LastAcl { heir: .None, heir_acl: .Some(acl), ..e }) }
+        }
+    }
+    put_last(mut d, LastAcl { rec: r, acl, id, heir: .None, heir_acl: .None })
+}
+
+/// A commit created `r` with this public ID, or brought it back under its old number.
+pub fn LastAcls.created(mut d: LastAcls, r: RecNo, id: Digest) {
+    drop_last(mut d, r)
+    for old in d.by_id.get_cloned(id) ?? [] {
+        if d.find(old) is .Some(e) { d.by_rec.insert(old, LastAcl { heir: .Some(r), ..e }) }
+    }
+}
+
+/// Drops the entries that no retained snapshot can show any more, and those of purged records.
+pub fn LastAcls.keep(mut d: LastAcls, wanted: LastAcl -> bool) {
+    for e in d.rows() { if !wanted(e) { drop_last(mut d, e.rec) } }
+}
+
+/// Records that a dropped branch and its parent know under two numbers, because both created the same public ID.
+/// Branch number to parent number.
+@derive(Default)
+pub struct Twins { priv pairs: Map<RecNo, RecNo> }
+
+pub fn Twins.new() -> Twins { Twins { pairs: Map.new() } }
+/// `on_parent` is the parent's record with the same public ID, live or in its `LastAcls`.
+pub fn Twins.add(mut t: Twins, on_branch: RecNo, on_parent: RecNo) { t.pairs.insert(on_branch, on_parent) }
+priv fn twin_of(t: Twins, r: RecNo) -> RecNo { t.pairs.get_cloned(r) ?? r }
+
+/// A public ID that is hidden from everyone, on every branch and snapshot, with every record number it has or had on
+/// any of them. The writer adds each new number in the commit that gives it out.
+@derive(Eq, Show, bind.Pack)
+pub struct Restriction { pub id: PublicId, pub records: Vec<RecNo> }
