@@ -1,0 +1,7 @@
+/// `blood build norma.bench.vector.main --release -o gate`. Gate A: recall and speed of the vector index on real embeddings (docs/architecture.md, section 15).
+Package {
+    name: "norma.bench.vector"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random, .Stdio, .Env, .Scheduler]
+    deps: [Dep { name: "norma.core", source: .Path { path: "../../engine/core" } }, Dep { name: "norma.vector", source: .Path { path: "../../engine/vector" }, caps: [.Scheduler] }, Dep { name: "norma.host", source: .Path { path: "../../engine/host" }, caps: [.Clock, .Random] }]
+}
