@@ -199,7 +199,9 @@ priv fn accept(mut n: Node, ticket: Option<u64>, w: norma.core.Write) needs { Po
     let bytes: u64 = 0
     for x in n.queue { rows += x.done.rows.len(); bytes += x.done.bytes }
     let shards = std.num.max(n.folds[at].views.len(), 1)
-    if rows >= norma.core.UNFOLDED_MAX * shards || bytes >= QUEUE_BYTES || n.root.tail.len() + n.queue.len() / 64 >= TAIL_ENTRIES {
+    let full = rows >= norma.core.UNFOLDED_MAX * shards || bytes >= QUEUE_BYTES || n.root.tail.len() + n.queue.len() / 64 >= TAIL_ENTRIES
+    // A write from an old log was accepted before.
+    if full && ticket is .Some(_) {
         fail norma.core.Fault.of(.SlowDown, "writes arrive faster than they can be indexed")
     }
     let a = admit(mut n.overlays[at], Ground {
@@ -231,14 +233,14 @@ pub fn Node.command(mut n: Node, ticket: u64, c: norma.core.CommandRequest) need
 pub fn Node.sync(mut n: Node) needs { Ports } {
     let now = norma.core.Timer.now_ns()
     if n.lost is .Some(_) || !may_confirm(n, now) { return }
+    let last = n.queue.len()
+    for i in 0..n.queue.len() { if !n.queue[i].logged && n.queue[i].write.mode is .Fast { last = i } }
+    if last == n.queue.len() { return }
+    // A write may build on any earlier one, so earlier `durable` writes go into the log too. Without
+    // them, a replay would refuse a confirmed write.
     let group: Vec<Logged> = []
-    let which: Vec<u64> = []
-    for i in 0..n.queue.len() {
-        if n.queue[i].logged || !(n.queue[i].write.mode is .Fast) { continue }
-        which.push(i)
-        group.push(logged_of(n.queue[i].write))
-    }
-    if group.is_empty() { return }
+    for f in n.flight { for x in f.items { if !x.logged { group.push(logged_of(x.write)) } } }
+    for i in 0..last + 1 { if !n.queue[i].logged { group.push(logged_of(n.queue[i].write)) } }
     let ok = (try n.log[0].append(group)) is .Ok(_)
     // After a failed sync these writes simply wait for their commit.
     if !ok { return }
@@ -246,9 +248,10 @@ pub fn Node.sync(mut n: Node) needs { Ports } {
     let after = norma.core.Timer.now_ns()
     let still = after - n.proven < norma.core.LEASE_NS
     let lag = n.fast_lag(after).0
-    for i in which {
+    if !n.flight.is_empty() { for i in 0..n.flight[0].items.len() { n.flight[0].items[i].logged = true } }
+    for i in 0..last + 1 {
         n.queue[i].logged = true
-        if !still { continue }
+        if !still || !(n.queue[i].write.mode is .Fast) { continue }
         let w = n.queue[i].write.clone()
         for t in std.mem.replace(mut n.queue[i].tickets, []) { say(mut n, t, .Ok(confirmed(w, false, lag))) }
     }
@@ -262,7 +265,7 @@ priv fn logged_of(w: norma.core.Write) -> Logged {
     Logged { id: request_hash(w.request), base: (w.base ?? norma.core.Seq { n: 0 }).n, body: std.slice.to_vec(b.view_of()) }
 }
 
-/// Every `fast` write that is confirmed or may be, and isn't in an applied root.
+/// Every write in the log that isn't in an applied root.
 priv fn unsettled(n: Node) -> Vec<Logged> {
     let out: Vec<Logged> = []
     for f in n.flight { for x in f.items { if x.logged { out.push(logged_of(x.write)) } } }

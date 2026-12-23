@@ -103,7 +103,7 @@ pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core
     }
     // Everything below comes from the root that now carries this epoch, so nothing can be missing.
     let n = open_node(ns, config, me, next, won.0, won.1)?
-    if own { if log is .Some(r) { n.replay(r) } }
+    if own { if log is .Some(r) { n.replay(r)? } }
     if n.root.uses_fast { n.start_log(log)? }
     norma.core.Jobs.observe(ns, n.root)
     norma.core.Upkeep.observe(ns, n.root)
@@ -160,12 +160,16 @@ priv fn load_requests(mut n: Node) needs { norma.core.ObjectStore } fails { norm
 }
 
 /// Puts the unfinished writes of this node's last run back in the queue. All of them were confirmed.
-priv fn Node.replay(mut n: Node, r: Recovered) needs { Ports } {
+/// If the storage doesn't answer, the claim fails and the log stays for the next one.
+priv fn Node.replay(mut n: Node, r: Recovered) needs { Ports } fails { norma.core.Fault } {
     for x in r.writes {
         let w = (try norma.core.unpack<norma.core.Write>(x.body)).ok() ?? continue
         if n.ids.find(w.request) is .Some(_) { continue }
         // A write that can't be applied any more was purged, or its branch is gone.
-        if (try accept(mut n, .None, w)) is .Ok(_) { n.queue[n.queue.len() - 1].logged = true }
+        match (try accept(mut n, .None, w)) {
+            .Ok(_) => n.queue[n.queue.len() - 1].logged = true,
+            .Err(f) => if !(f.code is .RuleViolation || f.code is .AlreadyExists || f.code is .NotFound || f.code is .Purged || f.code is .BranchNotFound) { fail f.clone() },
+        }
     }
 }
 

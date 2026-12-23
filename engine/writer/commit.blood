@@ -204,7 +204,8 @@ priv fn build(n: Node, load: Load, now: i64) -> Flight needs { UploadBook, norma
         .Ok(f) => {
             let g = move f
             for x in cargo.objects { g.uploads.push(x.0.id) }
-            if g.ship is .Some(s) { g.ship = .Some(Shipment { objects: move cargo.objects, ..s }) }
+            let bare = std.mem.replace(mut g.ship, .None)
+            if move bare is .Some(s) { g.ship = .Some(Shipment { key: s.key.clone(), ns: s.ns.clone(), objects: move cargo.objects, root: s.root.clone(), was: s.was.clone() }) }
             g
         },
         .Err(e) => {
@@ -233,7 +234,7 @@ priv fn build_with(n: Node, load: Load, now: i64, mut cargo: Cargo) -> Flight ne
         for u in c.uploads { if UploadBook.is_pending(n.ns, u.id) { let _ = fresh.insert(u.id); f.uploads.push(u.id) } }
         for e in c.edits { try { next.edit(e, seq)? } catch { e => fail norma.core.RootRefused { why: e.why.clone() } } }
     }
-    if load.command is .Some(a) { f.bare.push(norma.core.SeenRequest { seq, ..a.request }) }
+    if load.command is .Some(a) { f.bare.push(stamped(a.request, seq)) }
     add_writes(n, load.items, seq, mut next, mut f, mut cargo)?
     f.listing = leaving(n, next)
     next.floor = next_floor(n, now)
@@ -260,7 +261,7 @@ priv fn add_writes(n: Node, count: u64, seq: norma.core.Seq, mut next: norma.cor
     next.counters.next_record = n.queue[count - 1].done.next_record
     for b in branches {
         let mine = [i for i in 0..count if n.queue[i].branch == b]
-        let requests = [norma.core.SeenRequest { seq, ..n.queue[i].request } for i in mine]
+        let requests = [stamped(n.queue[i].request, seq) for i in mine]
         let joined = join_rows([n.queue[i].done.rows.clone() for i in mine], first_new)
         if joined.0.is_empty() {
             for s in requests { f.bare.push(s.clone()) }
@@ -329,7 +330,9 @@ priv fn landed(mut n: Node, etag: str, proven: i64) needs { Ports } {
     for x in f.items {
         // A request without rows is in `bare` instead.
         if f.bare.any({ s => s.request == x.request.request }) { continue }
-        assert n.ids.add(norma.core.SeenRequest { seq, ..x.request }, false) is .Some(_)
+        let seen = stamped(x.request, seq)
+        let place = n.ids.add(seen, false)
+        assert place is .Some(_)
     }
     let bare: Vec<u64> = []
     for s in f.bare { bare.push(n.ids.add(s, true) ?? continue) }
@@ -404,3 +407,5 @@ pub fn Node.lose(mut n: Node, f: norma.core.Fault) needs { norma.core.Jobs, norm
     norma.core.Upkeep.forget(n.ns)
     UploadBook.close(n.ns)
 }
+
+priv fn stamped(s: norma.core.SeenRequest, seq: norma.core.Seq) -> norma.core.SeenRequest { norma.core.SeenRequest { request: s.request.clone(), digest: s.digest, seq } }

@@ -34,6 +34,10 @@ struct World {
     durable_told: u64
     largest: u64
     wrong: str
+    rough: bool
+    ran: u64
+    lost: u64
+    story: Vec<str>
 }
 
 priv fn World.bad(mut w: World, why: str) { if w.wrong == "" { w.wrong = why.clone() } }
@@ -191,28 +195,34 @@ priv fn World.hear(mut w: World, i: u64) needs { norma.core.Timer } {
     if w.nodes[i].is_empty() { return }
     let epoch = w.nodes[i][0].root.epoch
     for r in w.nodes[i][0].take_replies() {
+        if r.answer is .Ran(.Ok(_)) { w.ran += 1 }
         let .Some(at) = w.tickets.get_cloned(r.ticket) else { continue }
         match r.answer {
             .Wrote(.Ok(x)) => match x.seq {
                 .Some(s) => {
                     w.durable_told += 1
+                    w.story.push("  ask $at: in ${s.n}")
                     if w.asks[at].told is .Some(before) { if before != s { w.bad("${w.asks[at].w.request.text} got two answers") } }
                     w.asks[at].told = .Some(s)
                     if w.ids.get_cloned(w.asks[at].w.request.text) != .Some(s.n) { w.bad("inv 2: a write was confirmed as ${s.n}, and no root had it") }
                 },
                 .None => {
                     w.fast_told += 1
+                    w.story.push("  ask $at: fast")
                     w.asks[at].fast = true
                     let current = match w.root { .Some(r) => r.epoch, .None => epoch }
                     if epoch != current && norma.core.Timer.now_ns() - w.since >= norma.core.LEASE_NS { w.bad("inv 23: a replaced writer confirmed a fast write") }
                 },
             },
-            .Wrote(.Err(f)) => { if f.code is .RuleViolation || f.code is .AlreadyExists || f.code is .NotFound || f.code is .Purged { w.asks[at].refused = true } },
+            .Wrote(.Err(f)) => {
+                w.story.push("  ask $at: ${f.code} ${f.message}")
+                if f.code is .RuleViolation || f.code is .AlreadyExists || f.code is .NotFound || f.code is .Purged { w.asks[at].refused = true } },
             _ => (),
         }
     }
 }
 
+@derive(Show)
 enum Act { Claim, Submit(u64), Order(u64), Sync, Seal, Deliver(u64), Crash }
 
 /// One step of node `i`, with its own connection, names, jobs and disk.
@@ -223,10 +233,14 @@ priv fn World.act(mut w: World, i: u64, a: Act, eager: u64)
         norma.store.Sim(i), UploadBook.Of(i), norma.core.Jobs.Fake(i, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake,
         norma.core.Upkeep.Off, norma.core.Commands.Fake,
     } { w.act_with(i, a) }
+    w.story.push("node $i: ${std.text.show(a)}, epoch ${if w.nodes[i].is_empty() { 0 } else { w.nodes[i][0].root.epoch.n }}, root ${match w.root { .Some(r) => r.seq.n, .None => 0 }}")
+    // The checks read without faults.
+    norma.store.SimBucket.set_faults(norma.store.Faults.none())
     provide { norma.store.Sim(9) } {
         w.watch()
         w.hear(i)
     }
+    if w.rough { norma.store.SimBucket.set_faults(norma.store.Faults.rough()) }
 }
 
 priv fn World.act_with(mut w: World, i: u64, a: Act) needs { Ports } {
@@ -280,7 +294,7 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
     let w = World {
         nodes: [[], []], ships: [[], []], asks: [], next_ticket: 0, tickets: Map.new(), commands: Map.new(), truth: Map.new(), names: Map.new(),
         root: .None, since: 0, ids: Map.new(), recs: Map.new(), reached: Set.new(), ever: Set.new(), roots: 0, takeovers: 0, fast_told: 0,
-        durable_told: 0, largest: 0, wrong: "",
+        durable_told: 0, largest: 0, wrong: "", rough: false, ran: 0, lost: 0, story: [],
     }
     norma.store.SimBucket.watch("ns/")
     let settings = norma.core.Settings.new(false)
@@ -290,10 +304,13 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
         w.watch()
     }
     norma.store.SimBucket.set_faults(norma.store.Faults.rough())
+    w.rough = true
     let eager = t.pick(8) + 2
     for _ in 0..steps {
         if w.wrong != "" { return w }
         let i = if t.pick(4) == 0 { 1 } else { 0 }
+        // A node that is down comes back soon, or most steps would do nothing.
+        if w.nodes[i].is_empty() && t.pick(4) == 0 { w.act(i, .Claim, eager) }
         norma.core.TimerControl.advance(t.pick(80).to_i64() * 1_000_000)
         match t.pick(20) {
             0 | 1 | 2 | 3 => { let at = draw_write(mut t, mut w, 1); w.act(i, .Submit(at), eager) },
@@ -302,7 +319,7 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
             8 | 9 | 10 => w.act(i, .Seal, eager),
             11 | 12 | 13 | 14 => w.act(i, .Deliver(t.pick(4) + 1), eager),
             15 => if t.pick(4) == 0 { w.act(i, .Crash, eager) },
-            16 => if t.pick(2) == 0 || w.nodes[i].is_empty() { w.act(i, .Claim, eager) },
+            16 => if t.pick(12) == 0 || w.nodes[i].is_empty() { w.act(i, .Claim, eager) },
             17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000) },
             18 => if t.pick(2) == 0 {
                 let n = w.commands.len()
@@ -317,17 +334,20 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
             _ => norma.store.SimBucket.land_late(),
         }
     }
-    // The faults stop, and one node finishes all work.
+    // The faults stop. Each node comes back once: it finishes or reports what its log holds.
+    w.rough = false
     norma.store.SimBucket.set_faults(norma.store.Faults.none())
     norma.store.SimBucket.land_late()
-    for i in [1u64, 0u64] { w.act(i, .Claim, eager) }
-    for _ in 0..200 {
-        if w.nodes[0].is_empty() || w.nodes[0][0].is_idle() { break }
-        norma.core.TimerControl.advance(200_000_000)
-        w.act(0, .Seal, eager)
-        w.act(0, .Deliver(5), eager)
+    for i in [0u64, 1u64] {
+        w.act(i, .Claim, eager)
+        for _ in 0..200 {
+            if w.nodes[i].is_empty() || w.nodes[i][0].is_idle() { break }
+            norma.core.TimerControl.advance(200_000_000)
+            w.act(i, .Seal, eager)
+            w.act(i, .Deliver(5), eager)
+        }
+        if w.nodes[i].is_empty() { w.bad("the last claim failed") } else if !w.nodes[i][0].is_idle() { w.bad("the work never ends: ${w.nodes[i][0].stuck}") }
     }
-    if w.nodes[0].is_empty() { w.bad("the last claim failed") } else if !w.nodes[0][0].is_idle() { w.bad("the work never ends: ${w.nodes[0][0].stuck}") }
     provide { norma.store.Sim(9) } { w.final_checks() }
     w
 }
@@ -338,6 +358,7 @@ priv fn World.final_checks(mut w: World) needs { norma.core.ObjectStore, norma.s
     for a in w.asks {
         let id = a.w.request.text
         if a.told is .Some(s) { if w.ids.get_cloned(id) != .Some(s.n) { w.bad("inv 2: $id was confirmed and is gone") } }
+        if a.fast && !w.ids.contains(id) && reported(id) { w.lost += 1 }
         if a.fast && !w.ids.contains(id) && !reported(id) && !w.may_be_purged(a.w) { w.bad("inv 22: fast write $id vanished") }
     }
     for b in r.branches.here() {
@@ -394,11 +415,45 @@ priv fn live_rows(r: norma.core.Root, b: norma.core.Branch) -> Truth needs { nor
     out
 }
 
-test "no history of faults, crashes and takeovers breaks a commit rule" (seed: u64) {
+priv fn world_of(seed: u64, steps: u64) -> World {
     let tape = std.tape.fresh(seed)
-    let w = provide {
+    provide {
         norma.store.SimBucket.Memory(norma.store.SimConfig { seed }), norma.core.Timer.Sim(seed), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
-    } { run_world(mut tape, 300) }
-    if w.wrong != "" { std.test.fail_msg("seed $seed: ${w.wrong}") }
-    assert w.roots > 0
+    } { run_world(mut tape, steps) }
+}
+
+test "no history of faults, crashes and takeovers breaks a commit rule" (seed: u64) {
+    let w = world_of(seed, 300)
+    if w.wrong != "" {
+        for x in w.story { let _ = dbg(x.clone()) }
+        std.test.fail_msg("seed $seed: ${w.wrong}")
+    }
+}
+
+test "the histories reach every kind of event" {
+    let roots = 0u64
+    let takeovers = 0u64
+    let fast = 0u64
+    let durable = 0u64
+    let refused = 0u64
+    let commands = 0u64
+    let purges = 0u64
+    let lost = 0u64
+    let folded = 0u64
+    for seed in 0..12u64 {
+        let w = world_of(seed, 300)
+        roots += w.roots
+        takeovers += w.takeovers
+        fast += w.fast_told
+        durable += w.durable_told
+        for a in w.asks { if a.refused { refused += 1 } }
+        commands += w.ran
+        lost += w.lost
+        if w.root is .Some(r) {
+            purges += r.purges.len()
+            for x in r.branches.here() { if x.manifest is .Some(_) { folded += 1 } }
+        }
+    }
+    let all = "roots $roots, takeovers $takeovers, fast $fast, durable $durable, refused $refused, commands $commands, purges $purges, lost $lost, folded $folded"
+    if [roots, takeovers, fast, durable, refused, commands, purges, lost, folded].any({ x => x < 5 }) { std.test.fail_msg("too few events: $all") }
 }
