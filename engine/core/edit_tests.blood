@@ -27,7 +27,7 @@ priv fn batch(recs: Vec<u64>, n: u64) -> Batch {
 
 priv fn purge(n: u64) -> Purge {
     Purge {
-        no: Id128 { hi: 0, lo: n }, seq: Seq { n: 0 }, stage: .Started, count: 1, records: .Here([]), ids: .Here([]),
+        no: Id128 { hi: 0, lo: n }, seq: Seq { n: 0 }, cut: 0, stage: .Started, count: 1, records: .Here([]), ids: .Here([]),
         key: Id128 { hi: 0, lo: 0 }, created: 0, reason: "", hidden: .None, completed: .None, left_without_link: 0, declared: [],
     }
 }
@@ -151,4 +151,42 @@ test "a merge computed from older content is refused" {
     let edit: Edit = .AddRows { branch: MAIN, was: ContentVersion { n: 0 }, rows: 1, data: .Inline(batch([1], 1)) }
     r.edit(edit, Seq { n: 1 })?
     assert (try r.edit(edit, Seq { n: 2 })) is .Err(Stale { .. })
+}
+
+test "a rewritten manifest replaces the old one everywhere, and only then do approvals end" {
+    let r = start_root()
+    let old = some_object(1)
+    let new = some_object(2)
+    r.edit(.SetManifest { branch: MAIN, was: .None, now: old, new_content: true }, Seq { n: 1 })?
+    let b = child(r, "b")
+    b.manifest = .Some(old)
+    b.merge_base = .Some(old)
+    r.edit(.AddBranch(b), Seq { n: 2 })?
+    r.edit(.AddRetained(Retained { name: "s", branch: MAIN, seq: Seq { n: 1 }, manifest: old, created: 0, expires: .None }), Seq { n: 3 })?
+    r.edit(.SwapSnapshot { was: old, now: new }, Seq { n: 4 })?
+    for x in r.branches.here() { assert x.manifest == .Some(new) && x.merge_base != .Some(old) }
+    assert r.retained.here()[0].manifest == new
+    assert r.branches.here()[0].content == ContentVersion { n: 1 }
+    r.edit(.NewContent(MAIN), Seq { n: 5 })?
+    assert r.branches.here()[0].content == ContentVersion { n: 5 }
+    assert (try r.edit(.SwapSnapshot { was: old, now: new }, Seq { n: 6 })) is .Err(_)
+}
+
+test "a purge covers old records and their relations, and no record made later" {
+    let ada = PublicId.of("Person", "ada")
+    let bob = PublicId.of("Person", "bob")
+    let p = purge(1)
+    p.cut = 10
+    p.key = Id128 { hi: 7, lo: 8 }
+    p.records = .Here([RecNo.of(3)])
+    p.ids = .Here([purged_id(p.key, ada)])
+    let none: Map<str, Vec<u8>> = Map.new()
+    provide { ObjectStore.Shelf(none) } {
+        let s: PurgeSet = p.load("ns")?
+        let knows = RelationKey { source: bob.clone(), type_name: "knows", destination: ada.clone() }.public_id()
+        let likes = RelationKey { source: bob.clone(), type_name: "knows", destination: bob.clone() }.public_id()
+        assert s.covers(RecNo.of(3), bob) && s.covers(RecNo.of(4), ada) && s.covers(RecNo.of(5), knows)
+        assert !s.covers(RecNo.of(4), bob) && !s.covers(RecNo.of(5), likes)
+        assert !s.covers(RecNo.of(10), ada) && !s.covers(RecNo.of(11), knows)
+    }
 }

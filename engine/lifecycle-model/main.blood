@@ -1,0 +1,44 @@
+/// `purge RECS SLOTS FLAGS MAX`, `purge-bugs RECS SLOTS MAX`, `review WRITES INCS MAX`, `review-bugs MAX`.
+namespace norma.model
+
+pub fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => {} } }
+priv fn arg(a: Vec<str>, i: u64) -> str { a.get_cloned(i) ?? "" }
+priv fn num(a: Vec<str>, i: u64, or: u64) -> u64 { std.num.parse_u64(arg(a, i)) ?? or }
+
+pub fn show_proof<A: std.Show>(p: verify.Proof<A>) -> str {
+    match p {
+        .Proved { stats } => match stats {
+            .Graph { states, edges, depth, .. } => "complete, states=$states edges=$edges depth=$depth",
+            _ => "other",
+        },
+        .Bounded { states, edges, depth, .. } => "stopped early, states=$states edges=$edges depth=$depth",
+        .Violated { id, witness, .. } => {
+            let s = "CAUGHT ${id.text()}\n"
+            if witness is .Trace { steps, .. } { for x in steps { s.push("    ${std.text.show(x)}\n") } }
+            s
+        },
+        .Unknown { detail, .. } => "unknown $detail",
+        _ => "other",
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    match arg(a, 0) {
+        "purge" => {
+            let f = arg(a, 3)
+            let r = num(a, 1, 2)
+            let n = num(a, 2, 5)
+            say("purge records=$r objects=$n features=$f: ${show_proof(norma.model.purge.look(r.to_u8(), n.to_u32(), if f == "-" { "" } else { f }, .None, num(a, 4, 3000000)))}\n")
+        },
+        "purge-bugs" => for (b, rule, flags) in norma.model.purge.bugs() {
+            say("${std.text.show(b)} (expects $rule, features=$flags): ${show_proof(norma.model.purge.look(num(a, 1, 1).to_u8(), num(a, 2, 5).to_u32(), flags, b, num(a, 3, 2000000)))}\n")
+        },
+        "review" => say("review writes=${num(a, 1, 2)} branches=${num(a, 2, 3)}: ${show_proof(norma.model.review.look(num(a, 1, 2).to_u8(), num(a, 2, 3).to_u8(), .None, num(a, 3, 5000000)))}\n"),
+        "review-bugs" => for (b, rule) in norma.model.review.bugs() {
+            say("${std.text.show(b)} (expects $rule): ${show_proof(norma.model.review.look(3, 3, b, num(a, 1, 3000000)))}\n")
+        },
+        _ => { say("unknown command\n"); return 2 },
+    }
+    0
+}
