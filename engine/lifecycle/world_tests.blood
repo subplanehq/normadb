@@ -132,7 +132,7 @@ pub layer RowParts: norma.core.PartBuilder, norma.core.RecordIndex needs { norma
         }
         out
     }
-    fn records(view: norma.core.ShardView, recs: [norma.core.RecNo]) -> Vec<Option<norma.core.Record>> fails { norma.core.IndexError } {
+    fn records(view: norma.core.ShardView, recs: [norma.core.RecNo], _vectors: bool) -> Vec<Option<norma.core.Record>> fails { norma.core.IndexError } {
         let rows = view_rows(view)
         let out: Vec<Option<norma.core.Record>> = []
         for r in recs {

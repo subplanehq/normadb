@@ -241,7 +241,7 @@ priv fn live_count(ns: str, m: norma.core.Manifest, parts: [norma.core.Part], re
             namespace_name: ns.clone(), shard: s, seq: m.seq, settings: m.settings.clone(), parts: [x.clone() for x in parts if x.shard == s],
             clusters: [], tail: [], blocks: [b.block for b in places if b.shard == s], tail_acls: norma.core.TailAcls.new(),
         }
-        let found = norma.core.RecordIndex.records(view, by_shard.get_cloned(s) ?? [])?
+        let found = norma.core.RecordIndex.records(view, by_shard.get_cloned(s) ?? [], false)?
         for x in found { if x is .Some(_) { n += 1 } }
     }
     n
