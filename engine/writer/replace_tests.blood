@@ -55,7 +55,7 @@ test "no run of three faults confirms a lost commit or loses to nobody" {
     for create in [false, true] {
         for rival in 0u64..7 {
             for a in kinds { for b in kinds { for c in kinds {
-                let wrong = provide { norma.store.SimBucket.Memory(norma.store.SimConfig {}), std.sys.Clock.Fixed, norma.core.Timer.Sim(1), norma.store.Sim(1) } {
+                let wrong = provide { norma.store.SimBucket.Memory(norma.store.SimConfig {}), norma.core.Timer.Sim(1), norma.store.Sim(1) } {
                     commit_under([a, b, c], rival, create)
                 }
                 if wrong is .Some(w) { std.test.fail_msg("$w: $a $b $c, rival ${rival}, create $create") }
@@ -68,7 +68,7 @@ test "no run of three faults confirms a lost commit or loses to nobody" {
 
 test "an object upload is known to be there after any single fault" {
     for f in [norma.store.Fate.Fine, .LoseReply, .LoseRequest, .Repeat, .Busy, .Late { calls: 1 }] {
-        provide { norma.store.SimBucket.Memory(norma.store.SimConfig {}), std.sys.Clock.Fixed, norma.core.Timer.Sim(1), norma.store.Sim(1) } {
+        provide { norma.store.SimBucket.Memory(norma.store.SimConfig {}), norma.core.Timer.Sim(1), norma.store.Sim(1) } {
             norma.store.SimBucket.plan([f])
             assert put_object("d/1", b"data", 3)
             assert norma.store.SimBucket.peek("d/1") is .Some(_)
@@ -78,7 +78,7 @@ test "an object upload is known to be there after any single fault" {
 
 /// A bucket that ignores `If-Match` lets a replaced writer win. The same test must notice.
 test "the check catches storage that ignores conditions" {
-    provide { norma.store.SimBucket.Memory(norma.store.SimConfig { flaw: .IgnoresMatch }), std.sys.Clock.Fixed, norma.core.Timer.Sim(1), norma.store.Sim(1) } {
+    provide { norma.store.SimBucket.Memory(norma.store.SimConfig { flaw: .IgnoresMatch }), norma.core.Timer.Sim(1), norma.store.Sim(1) } {
         let old = norma.core.ObjectStore.put("root", b"old", .Absent)?
         norma.core.ObjectStore.put("root", b"rival", .Match { etag: old.clone() })?
         assert replace_root("root", b"mine", .Some(old), 3) is .Applied { .. }

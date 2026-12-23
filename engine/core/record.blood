@@ -100,6 +100,9 @@ pub struct Record {
     pub vectors: Vec<DenseVector>
     pub sparse: Vec<SparseVector>
     pub tokens: Vec<MultiVector>
+    /// Set on an entity that was combined into another one: both are the same thing. Undoing the
+    /// combine clears it.
+    pub same_as: Option<PublicId> = .None
 }
 
 priv fn Record.bare(id: PublicId, move body: Body) -> Record {
