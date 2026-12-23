@@ -1,0 +1,97 @@
+/// The key index: from a public ID, or an alias, to record numbers. It holds only 64-bit hashes, so
+/// whoever looks something up reads the record to be sure.
+namespace norma.worker
+
+const KEY_SECTIONS: u64 = 2
+const IDS: u64 = 0
+const ALIASES: u64 = 1
+
+/// A hash and a record number, in 16 bytes.
+const KEY_ROW: u64 = 16
+
+/// Stored in key indexes, so it can never change.
+fn id_hash(id: norma.core.PublicId) -> u64 {
+    std.hash.wyhash(id.key, std.hash.wyhash(id.type_name, 0x6e6f_726d_6131))
+}
+
+fn alias_hash(alias: str) -> u64 { std.hash.wyhash(alias, 0x616c_6961_7331) }
+
+@derive(Copy, Eq, Ord, Show)
+struct Key { hash: u64, rec: u64 }
+
+/// Builds a key index from live rows in order of record number.
+pub fn build_keys(shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
+    let ids: Vec<Key> = []
+    let aliases: Vec<Key> = []
+    for row in rows {
+        let .Some(record) = row.record else { continue }
+        ids.push(Key { hash: id_hash(row.id), rec: row.rec.n })
+        if record.body is .Entity { aliases: names } { for a in names { aliases.push(Key { hash: alias_hash(a), rec: row.rec.n }) } }
+    }
+    ids.sort()
+    aliases.sort()
+    aliases.dedup()
+    write_keys(shard, ids, aliases)
+}
+
+priv fn write_keys(shard: norma.core.ShardNo, ids: [Key], aliases: [Key]) -> Vec<norma.core.BuiltPart> {
+    if ids.is_empty() { return [] }
+    let first = ids[0].rec
+    let last = ids[0].rec
+    for k in ids { first = std.num.min(first, k.rec); last = std.num.max(last, k.rec) }
+    let f = Framer.new()
+    f.begin()
+    write_section(mut f, ids)
+    f.begin()
+    write_section(mut f, aliases);
+    [finish_part(move f, .KeyIndex, shard, ids.len(), first, last)]
+}
+
+priv fn write_section(mut f: Framer, keys: [Key]) {
+    let raw: Vec<u8> = []
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = std.num.min(keys.len(), from + BLOCK_BYTES / KEY_ROW)
+        raw.clear()
+        for i in from..to { raw.push_u64_le(keys[i].hash); raw.push_u64_le(keys[i].rec) }
+        // Hashes don't shrink.
+        f.block(raw, (to - from).to_u32(), keys[from].hash, keys[to - 1].hash, .Plain)
+        from = to
+    }
+}
+
+/// Reads the rows of an unpacked block, which have to rise.
+fn read_keys(raw: [u8], mut out: Vec<Key>) fails { norma.core.Damaged } {
+    if raw.len() % KEY_ROW != 0 { fail damaged_part("a key block has half a row") }
+    let r = std.bytes.Reader.new(raw)
+    for _ in 0..raw.len() / KEY_ROW {
+        let k = Key { hash: r.u64_le() ?? 0, rec: r.u64_le() ?? 0 }
+        if norma.core.RecNo.check(k.rec) is .None { fail damaged_part("a record number is too large") }
+        if !out.is_empty() && out[out.len() - 1] >= k { fail damaged_part("keys are out of order") }
+        out.push(k)
+    }
+}
+
+/// Merges key indexes without the dead rows.
+pub fn merge_keys(shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.Damaged } {
+    let sections: Vec<Vec<Key>> = []
+    for section in [IDS, ALIASES] {
+        let live: Vec<Key> = []
+        for i in inputs {
+            let d = open_part(i, KEY_SECTIONS)?
+            let keys: Vec<Key> = []
+            let raw: Vec<u8> = []
+            for n in 0..d.len(section) {
+                let b = d.block(section, n)?
+                b.unpack(cut(i.bytes, b.section())?, mut raw)?
+                read_keys(raw, mut keys)?
+            }
+            for k in keys { if !i.dead.contains(norma.core.RecNo.of(k.rec)) { live.push(k) } }
+        }
+        live.sort()
+        sections.push(live)
+    }
+    let ids = sections[IDS].clone()
+    for i in 1..std.num.max(ids.len(), 1) { if ids[i] == ids[i - 1] { fail damaged_part("a record is live in two parts") } }
+    write_keys(shard, ids, sections[ALIASES])
+}

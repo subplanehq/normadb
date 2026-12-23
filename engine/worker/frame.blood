@@ -8,11 +8,11 @@ pub const BLOCK_BYTES: u64 = 16_384
 pub const BLOCK_MAX: u64 = 64 << 20
 
 /// How a block's bytes are packed. Named per block, so that a part may mix them.
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show)
 pub enum Packing { Plain, Zstd }
 
 /// One block, and the range of keys it holds. Keys are record numbers or hashes, in rising order.
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show)
 pub struct Block {
     /// Where it starts in the part, envelope not included.
     pub at: u64
@@ -26,9 +26,17 @@ pub struct Block {
     pub last: u64
 }
 
-/// One list of blocks per section of the part.
-@derive(Eq, Show, bind.Pack)
-pub struct Directory { pub sections: Vec<Vec<Block>> }
+/// The stored directory, read in place: the number of blocks in each section, then [[ENTRY_LEN]] bytes
+/// per block. A lookup finds its block in a few reads, however large the part is.
+@derive(Copy)
+pub struct Directory {
+    priv bytes: [u8]
+    /// Where the blocks end and the directory starts.
+    priv end: u64
+    priv sections: u64
+}
+
+priv const ENTRY_LEN: u64 = 56
 
 /// Where the block is in the stored object.
 pub fn Block.section(b: Block) -> norma.core.Section { norma.core.Section { at: b.at + norma.core.ENVELOPE_LEN, len: b.len, crc: b.crc } }
@@ -57,33 +65,86 @@ fn Framer.block(mut f: Framer, raw: [u8], rows: u32, first: u64, last: u64, pack
 
 /// The part's bytes, and where its directory is.
 fn Framer.finish(move f: Framer) -> (Vec<u8>, norma.core.Section) {
-    let b: buf<u8> = std.buf.new()
-    bind.Pack.pack(Directory { sections: f.sections.clone() }, mut b)
     let at = f.out.len()
-    f.out.push_bytes(b.view_of())
-    let section = norma.core.Section { at, len: b.len(), crc: std.hash.crc32(b.view_of()) }
+    for blocks in f.sections { f.out.push_u64_le(blocks.len()) }
+    for blocks in f.sections {
+        for b in blocks {
+            f.out.push_u64_le(b.at)
+            f.out.push_u64_le(b.len)
+            f.out.push_u32_le(b.crc)
+            f.out.push_u32_le(match b.packing { .Plain => 0, .Zstd => 1 })
+            f.out.push_u64_le(b.raw)
+            f.out.push_u64_le(b.rows.to_u64())
+            f.out.push_u64_le(b.first)
+            f.out.push_u64_le(b.last)
+        }
+    }
+    let len = f.out.len() - at
+    let section = norma.core.Section { at, len, crc: std.hash.crc32(f.out.view_of()[at..at + len]) }
     (move f.out, section)
 }
 
 priv fn damaged(what: str) -> norma.core.Damaged { norma.core.Damaged { what: what.clone() } }
 
-/// Reads a directory whose checksum was already checked. `end` is where the directory starts, so
-/// every block has to end before it.
-pub fn Directory.read(bytes: [u8], end: u64, sections: u64) -> Directory fails { norma.core.Damaged } {
-    let d: Directory = norma.core.unpack(bytes)?
-    if d.sections.len() != sections { fail damaged("a part has the wrong sections") }
-    let at: u64 = 0
-    for blocks in d.sections {
-        let key: u64 = 0
-        for b in blocks {
-            if b.at != at || b.len > end || b.at > end - b.len || b.raw > BLOCK_MAX || b.rows == 0 { fail damaged("a block is out of place") }
-            if b.first < key || b.last < b.first { fail damaged("blocks are out of order") }
-            key = b.last
-            at += b.len
-        }
+priv fn word(bytes: [u8], at: u64) -> u64 {
+    let r = std.bytes.Reader.new(bytes[at..at + 8])
+    r.u64_le() ?? 0
+}
+
+/// Opens a directory whose checksum was already checked. `end` is where it starts in the part.
+pub fn Directory.open(bytes: [u8], end: u64, sections: u64) -> Directory from { bytes } fails { norma.core.Damaged } {
+    if bytes.len() < sections * 8 { fail damaged("a directory is cut short") }
+    let left = (bytes.len() - sections * 8) / ENTRY_LEN
+    let whole = (bytes.len() - sections * 8) % ENTRY_LEN == 0
+    for i in 0..sections {
+        let n = word(bytes, i * 8)
+        if n > left { fail damaged("a directory is cut short") }
+        left -= n
     }
-    if at != end { fail damaged("a part has a gap") }
-    d
+    if left != 0 || !whole { fail damaged("a directory has the wrong length") }
+    Directory { bytes, end, sections }
+}
+
+/// Number of blocks in a section.
+pub fn Directory.len(d: Directory, section: u64) -> u64 requires section < d.sections { word(d.bytes, section * 8) }
+
+priv fn Directory.entry(d: Directory, section: u64, i: u64) -> u64 {
+    let before: u64 = i
+    for s in 0..section { before += word(d.bytes, s * 8) }
+    d.sections * 8 + before * ENTRY_LEN
+}
+
+pub fn Directory.block(d: Directory, section: u64, i: u64) -> Block fails { norma.core.Damaged }
+    requires section < d.sections
+{
+    if i >= d.len(section) { fail damaged("there is no such block") }
+    let at = d.entry(section, i)
+    let r = std.bytes.Reader.new(d.bytes[at..at + ENTRY_LEN])
+    let start = r.u64_le() ?? 0
+    let len = r.u64_le() ?? 0
+    let crc = r.u32_le() ?? 0
+    let packing: Packing = match r.u32_le() { .Some(0) => .Plain, .Some(1) => .Zstd, _ => fail damaged("unknown packing") }
+    let raw = r.u64_le() ?? 0
+    let rows = r.u64_le() ?? 0
+    let first = r.u64_le() ?? 0
+    let last = r.u64_le() ?? 0
+    if len > d.end || start > d.end - len || raw > BLOCK_MAX || rows == 0 || rows > raw || last < first { fail damaged("a block is out of place") }
+    Block { at: start, len, crc, packing, raw, rows: rows.to_u32(), first, last }
+}
+
+/// The blocks of a section that may hold `key`, usually one: from the first number up to the second.
+pub fn Directory.find(d: Directory, section: u64, key: u64) -> (u64, u64) requires section < d.sections {
+    let lo: u64 = 0
+    let hi = d.len(section)
+    let n = hi
+    let base = d.entry(section, 0)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if word(d.bytes, base + mid * ENTRY_LEN + 48) < key { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < n && word(d.bytes, base + end * ENTRY_LEN + 40) <= key { end += 1 }
+    (lo, end)
 }
 
 /// Unpacks a block whose checksum was already checked, replacing what `out` held.
@@ -94,17 +155,4 @@ pub fn Block.unpack(b: Block, bytes: [u8], mut out: Vec<u8>) fails { norma.core.
         .Zstd => { let _ = std.compress.zstd.decompress_into(bytes, b.raw, mut out) catch { _ => fail damaged("a block can't be unpacked") } },
     }
     if out.len() != b.raw { fail damaged("a block has the wrong length") }
-}
-
-/// Positions of the blocks that may hold `key`, usually one.
-pub fn find_blocks(blocks: [Block], key: u64) -> (u64, u64) {
-    let lo: u64 = 0
-    let hi = blocks.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if blocks[mid].last < key { lo = mid + 1 } else { hi = mid }
-    }
-    let end = lo
-    while end < blocks.len() && blocks[end].first <= key { end += 1 }
-    (lo, end)
 }
