@@ -155,8 +155,7 @@ pub enum BuildError {
     WrongKind,
 }
 
-/// A record in a part, and what it is filed under: the cluster number in `VectorCodes`, the number of
-/// the node that the entry leads to in `RelationsOut` and `RelationsIn`.
+/// A record in a part, and the number of the node that its entry leads to.
 @derive(Copy, Eq, Show)
 pub struct Filed { pub rec: RecNo, pub under: U48 }
 
@@ -170,14 +169,44 @@ pub shareable service PartBuilder {
     fn build(kind: PartKind, shard: ShardNo, rows: [Row], clusters: [Cluster], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
     /// Merges parts of one kind and drops their dead rows.
     fn merge(kind: PartKind, shard: ShardNo, inputs: [PartInput], settings: Settings) -> Vec<BuiltPart> fails { BuildError };
-    /// Live records of a part and what they are filed under. Only for vector codes and relations.
+    /// Live records of a part and what they are filed under. Only for relations.
     fn filed(kind: PartKind, input: PartInput) -> Vec<Filed> fails { BuildError };
-    /// Up to `count` centres for the vectors of these rows in one space: the first clusters of a
-    /// space, or the two halves of a split.
-    fn centres(space: VectorSpace, rows: [Row], count: u32, settings: Settings) -> Vec<Vec<f32>> fails { BuildError };
-    /// The cluster where each row's vector belongs, or `None` for a row without one. `build` assigns
-    /// vectors in the same way.
-    fn assign(space: VectorSpace, rows: [Row], clusters: [Cluster], settings: Settings) -> Vec<Option<ClusterNo>> fails { BuildError };
+}
+
+/// Work that the clusters of a vector space need.
+@derive(Copy, Eq, Show)
+pub enum ClusterTask { Split(ClusterNo), Dissolve(ClusterNo) }
+
+/// A row of a cluster job's new parts, and where it was live when the job read it.
+@derive(Copy, Eq, Show)
+pub struct Moved {
+    pub rec: RecNo
+    /// The job of the part that it came from.
+    pub job: JobNo
+    /// Mask the old entry, because its cluster lives on. Entries of ended clusters need no mask.
+    pub hide: bool
+}
+
+/// What a cluster job wants to change. No kind of part but `VectorCodes` is touched.
+pub struct ClusterChange {
+    pub parts: Vec<BuiltPart>
+    pub begin: Vec<Cluster>
+    pub end: Vec<ClusterNo>
+    /// Every row of the new parts.
+    pub moved: Vec<Moved>
+}
+
+/// Cluster jobs of the vector area. They read parts through [[Blocks]] and commit nothing. While one
+/// runs, no other job merges the `VectorCodes` parts of its shard and space, or files into the
+/// clusters that it ends.
+pub shareable service VectorClusters {
+    /// Trains the first clusters of a space from these rows, numbered from `first`. A space needs
+    /// them before its first fold. Empty if no row has a vector in it.
+    fn found(space: str, rows: [Row], first: ClusterNo, settings: Settings) -> Vec<Cluster> fails { BuildError };
+    /// Clusters to split or dissolve, most urgent first. Leaves out `busy` ones.
+    fn plan(view: ShardView, space: str, busy: [ClusterNo]) -> Vec<ClusterTask> fails { IndexError };
+    /// `first` is the first of two unused cluster numbers. Nothing moves into `busy` clusters.
+    fn run(view: ShardView, space: str, task: ClusterTask, first: ClusterNo, busy: [ClusterNo]) -> ClusterChange fails { IndexError };
 }
 
 @derive(Eq, Show)
