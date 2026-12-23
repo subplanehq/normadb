@@ -4,10 +4,32 @@ namespace norma.app
 priv const MB: u64 = 1_048_576
 /// Tries for each read of the storage, the first one included.
 priv const READ_TRIES: u64 = 4
+/// Bytes for each of the four caches of access lists.
+priv const PERMISSION_CACHE: u64 = 64 * MB
 
 pub fn cache_config(c: Config) -> norma.store.CacheConfig {
     let disk: Option<norma.store.CacheDisk> = if c.disk_mb == 0 { .None } else {
         .Some(norma.store.CacheDisk { dir: std.path.join(c.data, "cache"), bytes: c.disk_mb * MB })
     }
     norma.store.CacheConfig { ram_bytes: c.ram_mb * MB, disk }
+}
+
+/// Runs until it is told to stop. The writer uses the storage itself, because it settles the outcome of
+/// each request by its own rules. Everything that only reads goes through retries and the cache.
+pub fn engine(c: Config) -> u8
+    needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    if !c.data.is_empty() { std.sys.Fs.make_dir_all(c.data)? }
+    provide { norma.store.RetryReads(READ_TRIES) } {
+        provide { norma.core.Blocks.Live(cache_config(c)) } {
+            provide {
+                norma.core.Ontologies.Live, norma.core.RecordIndex.Live, norma.core.GraphIndex.Live, norma.core.VectorIndex.Live,
+                norma.core.VectorClusters.Live, norma.core.Permissions.Live(PERMISSION_CACHE), norma.core.PartBuilder.Live, norma.core.Jobs.Off,
+            } {
+                say("this build has no writer and no HTTP server yet")
+                norma.supervisor.EXIT_FATAL
+            }
+        }
+    }
 }

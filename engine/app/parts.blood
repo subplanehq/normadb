@@ -2,13 +2,14 @@
 namespace norma.app
 
 /// Kinds that no area on main builds yet answer `WrongKind`, which stops a fold and loses nothing.
-pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder {
+pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder needs { std.tasks.Tasks } {
     fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
         match kind {
             .Records => norma.worker.build_records(shard, rows),
             .KeyIndex => norma.worker.build_keys(shard, rows),
             .RelationsOut | .RelationsIn => norma.graph.build(kind, shard, rows)?,
             .AclColumn => norma.permissions.build(shard, rows),
+            .VectorCodes | .VectorMiddle | .VectorExact => norma.vector.build(kind, shard, rows, clusters, settings)?,
             _ => fail .WrongKind,
         }
     }
@@ -18,6 +19,7 @@ pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder {
             .KeyIndex => norma.worker.merge_keys(shard, inputs) catch { norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what }) },
             .RelationsOut | .RelationsIn => norma.graph.merge_parts(kind, shard, inputs)?,
             .AclColumn => norma.permissions.merge(shard, inputs)?,
+            .VectorCodes | .VectorMiddle | .VectorExact => norma.vector.merge(kind, shard, inputs, settings)?,
             _ => fail .WrongKind,
         }
     }

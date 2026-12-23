@@ -2,7 +2,7 @@
 # Gate C on this machine: commits against RustFS and SeaweedFS in Docker, while replies get lost and
 # the server stalls, dies or loses its power. Needs root, Docker, ext4 and Python 3.
 #
-#     verify/commits/run.sh [SECONDS_PER_RUN] [RustFS|SeaweedFS]
+#     verify/commits/run.sh [SECONDS_PER_RUN] [RustFS|SeaweedFS] [races]
 #
 # The server's files live on their own ext4 file system. The power cut shuts that file system down
 # without writing anything back, so whatever the server hasn't synced is gone, as after a real one. The
@@ -15,7 +15,9 @@ HAPROXY=haproxy@sha256:b0277d2d1dd31051fc74fe5f81b3ed1c9df10046b43a5ec3cf7eb3ce1
 WEED=chrislusf/seaweedfs@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef # 4.59
 SECS=${1:-30}
 ONLY=${2:-}
-PORT=19330
+PORT=${PORT:-19330}
+# "races" leaves out the timing runs.
+WHAT=${3:-all}
 
 tmp=$(mktemp -d)
 name="norma-commits-$$"
@@ -63,24 +65,28 @@ create() {
 up() {
     docker start "$name" >/dev/null
     n=0
-    until s3 "http://127.0.0.1:$PORT/gate-c?list-type=2&max-keys=1" 2>/dev/null; do
+    # SeaweedFS lists objects some seconds before it can read or write them.
+    until s3 -X PUT --data-binary ready "http://127.0.0.1:$PORT/gate-c/ready" 2>/dev/null && s3 "http://127.0.0.1:$PORT/gate-c/ready" 2>/dev/null; do
         [ "${1:-}" != new ] || s3 -X PUT "http://127.0.0.1:$PORT/gate-c" 2>/dev/null || true
-        n=$((n + 1)); [ $n -lt 60 ] || { echo "WRONG: the server didn't start"; docker logs "$name" 2>&1 | tail -5; return 1; }
+        n=$((n + 1)); [ $n -lt 120 ] || { echo "WRONG: the server didn't start"; docker logs "$name" 2>&1 | tail -5; return 1; }
         sleep 0.5
     done
 }
 # Everything on the disk that isn't synced is lost.
 power_cut() {
-    echo unsynced > "$tmp/disk/unsynced"
+    # A new name each time: ext4 syncs a file that is cut to nothing and written again.
+    cuts=$((cuts + 1)); mark="$tmp/disk/unsynced-$cuts"
+    echo unsynced > "$mark"
     python3 -I -c 'import fcntl, os, struct, sys
 fcntl.ioctl(os.open(sys.argv[1], os.O_RDONLY), 0x8004587D, struct.pack("I", 2))' "$tmp/disk"
     docker kill -s KILL "$name" >/dev/null
     umount "$tmp/disk"
     mount -o loop "$tmp/disk.img" "$tmp/disk"
     # Proof that the cut was one.
-    if [ -s "$tmp/disk/unsynced" ]; then echo "WRONG: unsynced data survived the power cut"; bad=1; fi
+    if [ -s "$mark" ]; then echo "WRONG: unsynced data survived the power cut"; bad=1; fi
 }
 bad=0
+cuts=0
 # race NAME ENDPOINT: fails the script at the end if anything is wrong with the history.
 race() {
     echo "$1"
@@ -89,7 +95,9 @@ race() {
     times=0
     if [ -n "${3:-}" ]; then
         sleep 5
-        while kill -0 $pid 2>/dev/null; do "$3"; times=$((times + 1)); sleep 5; done
+        # No faults after the writers' time is up, so that the last look at the root has a server.
+        end=$(($(date +%s) + SECS - 5))
+        while [ "$(date +%s)" -lt $end ] && kill -0 $pid 2>/dev/null; do "$3"; times=$((times + 1)); sleep 5; done
     fi
     wait $pid || true
     [ $times = 0 ] || echo "  $times times"
@@ -108,6 +116,7 @@ for server in RustFS SeaweedFS; do
     create $server
     up new
     url=http://127.0.0.1:$PORT
+    if [ "$WHAT" = all ]; then
     for shape in "1 $SECS 32768 0" "1 $SECS 262144 0" "1 $SECS 32768 1048576" "8 $SECS 32768 0"; do
         set -- $shape
         echo "speed: $1 namespace(s), root $3 bytes, batch $4 bytes"
@@ -118,6 +127,7 @@ for server in RustFS SeaweedFS; do
     sleep 1
     "$tmp/commits" speed http://127.0.0.1:$((PORT + 2)) gate-c 8 "$SECS" 32768 0 | sed 's/^/  /'
     docker rm -f "$name-tls" >/dev/null
+    fi
     race "race: 4 writers" $url
     python3 -I verify/commits/rough.py $((PORT + 1)) $PORT 1 & proxy=$!
     race "race: lost, late and doubled requests" http://127.0.0.1:$((PORT + 1))

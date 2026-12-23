@@ -44,7 +44,7 @@ pub layer Procs.Live: Procs needs { std.sys.ProcSys } {
     }
 }
 
-priv extern service Parent {
+pub extern service Parent {
     fn prctl(option: i32, signal: u64) -> i32 = "prctl";
     fn getppid() -> i32 = "getppid";
 }

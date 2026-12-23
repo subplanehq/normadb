@@ -13,6 +13,8 @@ pub struct Watch {
     /// What each number has meant so far. Numbers are never reused.
     priv records: Map<norma.core.RecNo, norma.core.PublicId>,
     priv centres: Map<norma.core.ClusterNo, norma.core.Digest>,
+    /// Every writer so far. Any other name on an upload belongs to a job of the current writer.
+    priv owners: Set<norma.core.Id128>,
     pub broken: Option<str>,
     pub roots: u64,
     pub deletes: u64,
@@ -22,7 +24,7 @@ pub struct Watch {
 
 pub fn Watch.new(ns: str) -> Watch {
     Watch {
-        ns: ns.clone(), root: .None, reached: Set.new(), condemned: Map.new(), records: Map.new(), centres: Map.new(),
+        ns: ns.clone(), root: .None, reached: Set.new(), condemned: Map.new(), records: Map.new(), centres: Map.new(), owners: Set.new(),
         broken: .None, roots: 0, deletes: 0, takeovers: 0, largest_root: 0,
     }
 }
@@ -93,12 +95,14 @@ priv fn check_root(mut w: Watch, bytes: [u8], now: i64) needs { norma.core.Objec
         }
     }
     let reached: Set<norma.core.ObjectId> = Set.new()
+    w.owners.insert(next.owner)
     for r in next.reach(w.ns)? {
         let id: norma.core.ObjectId = r.object.id
         reached.insert(id)
         if condemned.contains(id) { w.fault("inv 5: $at reaches a condemned ${r.why}") }
         if !w.reached.contains(id) {
-            if id.epoch != next.epoch || id.nonce != next.owner { w.fault("inv 4: $at adds a ${r.why} that isn't its writer's own upload") }
+            let old_writer: bool = id.nonce != next.owner && w.owners.contains(id.nonce)
+            if id.epoch != next.epoch || old_writer { w.fault("inv 4: $at adds a ${r.why} that neither its writer nor a job of it uploaded") }
             if w.condemned.contains(id) { w.fault("inv 4: $at takes back a ${r.why} that was given up") }
         }
         let body: Vec<u8> = norma.core.ObjectStore.get(id.key(w.ns), .All)?.body

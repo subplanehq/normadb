@@ -98,15 +98,40 @@ priv fn new_key() -> u8 needs { norma.core.Timer, std.sys.Stdio } {
     0
 }
 
+/// This program's own file, for the supervisor to start again.
+priv fn self_path() -> str needs { std.sys.Fs } { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "normadb" }
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, norma.core.Timer.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, norma.core.Timer.Live, norma.supervisor.Parent } {
         let .Some(a) = read_args(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
         if a.role == "new-key" { return new_key() }
+        if a.parent is .Some(p) && !norma.supervisor.die_with(p) { return 1 }
         let .Some(c) = load(a.file) else { return norma.supervisor.EXIT_FATAL }
+        if a.role == "run" {
+            provide { norma.supervisor.Procs.Live } {
+                return try { norma.supervisor.run(norma.supervisor.Config { program: self_path(), args: [a.file.clone()] })? } catch {
+                    std.os.Errno { code } => { say("the supervisor stopped: system error $code"); 1 },
+                    _ => { say("the supervisor stopped: it can't watch for signals"); 1 },
+                }
+            }
+        }
         provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), norma.store.S3(s3_config(c)) } {
             if !storage_ok() { return norma.supervisor.EXIT_FATAL }
-            say("the storage is fit for use")
-            0
+            match a.role {
+                "engine" => try { engine(c)? } catch { _ => { say("the engine can't use its data directory, ${c.data}"); norma.supervisor.EXIT_FATAL } },
+                "worker" => { say("the worker has no jobs of its own yet"); wait_for_stop() },
+                _ => { say("the storage is fit for use"); 0 },
+            }
         }
     }
+}
+
+/// Until SIGTERM or SIGINT.
+priv fn wait_for_stop() -> u8 needs { std.sys.Signals } {
+    try {
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer watcher.close()?
+        while std.sys.Signals.wait(watcher, .None)? is .None {}
+        0
+    } catch { _ => 1 }
 }

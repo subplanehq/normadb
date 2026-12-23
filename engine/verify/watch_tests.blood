@@ -4,15 +4,20 @@ namespace norma.verify
 priv enum Spoil {
     None, OldWriterCommits, SkipsNumber, ForeignObject, TakesBack, MissingObject, OtherBytes, ReachesCondemned, DeletesReachable,
     DeletesUncondemned, DeletesTooEarly, ReusesNumber, NumberFromNowhere, CentreChanges, PurgedRowStays,
+    FromOldWriter,
 }
 
-priv const SPOILS: [(Spoil, str); 14] = [
+priv const SPOILS: [(Spoil, str); 15] = [
     (.OldWriterCommits, "inv 1"), (.SkipsNumber, "inv 1"), (.ForeignObject, "inv 4"), (.TakesBack, "inv 4"), (.MissingObject, "inv 5"),
     (.OtherBytes, "inv 5"), (.ReachesCondemned, "inv 5"), (.DeletesReachable, "inv 5"), (.DeletesUncondemned, "inv 6"), (.DeletesTooEarly, "inv 6"),
     (.ReusesNumber, "inv 11"), (.NumberFromNowhere, "inv 12"), (.CentreChanges, "inv 12"), (.PurgedRowStays, "inv 20"),
+    (.FromOldWriter, "inv 4"),
 ]
 
 priv const WRITER: norma.core.Id128 = norma.core.Id128 { hi: 7, lo: 7 }
+
+/// A job names its uploads itself.
+priv const JOB: norma.core.Id128 = norma.core.Id128 { hi: 5, lo: 5 }
 
 priv struct Lab { priv w: Watch, priv objects: Map<str, Vec<u8>>, priv root: norma.core.Root, priv now: i64 }
 
@@ -67,7 +72,7 @@ priv fn history(s: Spoil) -> Watch fails { norma.core.RootRefused } {
     if s is .OtherBytes { l.objects.insert(first.id.key("ns"), manifest([])) }
     l.head(first)
     l.commit()?
-    let second: norma.core.ObjectRef = l.put(Lab.name(1, 1), manifest([cluster(if s is .CentreChanges { 2.0 } else { 1.0 }), norma.core.Cluster { no: norma.core.ClusterNo.of(if s is .NumberFromNowhere { 9 } else { 1 }), ..cluster(5.0) }]))
+    let second: norma.core.ObjectRef = l.put(norma.core.ObjectId { nonce: JOB, ..Lab.name(1, 1) }, manifest([cluster(if s is .CentreChanges { 2.0 } else { 1.0 }), norma.core.Cluster { no: norma.core.ClusterNo.of(if s is .NumberFromNowhere { 9 } else { 1 }), ..cluster(5.0) }]))
     l.head(second)
     l.commit()?
     l.root.condemned = [norma.core.Condemned { seq: l.root.seq, objects: .Here([if s is .ReachesCondemned { second.id } else { first.id }]) }]
@@ -84,6 +89,13 @@ priv fn history(s: Spoil) -> Watch fails { norma.core.RootRefused } {
     l.root.tail = []
     l.tail(if s is .PurgedRowStays { [row(1, "bob")] } else { [row(0, "ann")] })
     l.commit()?
+    if s is .FromOldWriter {
+        l.root.epoch.n = 2
+        l.root.owner.lo = 8
+        l.commit()?
+        l.head(l.put(Lab.name(2, 0), manifest([])))
+        l.commit()?
+    }
     if s is .OldWriterCommits { l.root.epoch.n = 2; l.root.owner.lo = 8; l.commit()?; l.root.epoch.n = 1; l.root.owner = WRITER; l.commit()? }
     l.w
 }
