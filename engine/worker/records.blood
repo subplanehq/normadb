@@ -1,0 +1,246 @@
+/// Record parts: each record as it was written, in order of record number.
+///
+/// Vectors are kept in blocks of their own, because reading a record for an answer rarely needs
+/// them and they are most of its bytes. They stay here at full precision, so every other part of
+/// the shard can be built again from this one.
+namespace norma.worker
+
+/// A row without its vectors.
+@derive(Eq, Show, bind.Pack)
+priv struct StoredRow {
+    id: norma.core.PublicId
+    type_no: norma.core.RowType
+    acl: norma.core.AclNo
+    record: norma.core.Record
+}
+
+@derive(Eq, Show, bind.Pack)
+priv struct StoredVectors {
+    dense: Vec<norma.core.DenseVector>
+    sparse: Vec<norma.core.SparseVector>
+    tokens: Vec<norma.core.MultiVector>
+}
+
+const RECORD_SECTIONS: u64 = 2
+priv const MAIN: u64 = 0
+priv const VECTORS: u64 = 1
+
+/// Rows of variable length on their way into blocks. Each is its key, its length and its bytes.
+priv struct Pile { raw: Vec<u8>, rows: u32, first: u64, last: u64, packing: Packing }
+
+priv fn pile(packing: Packing) -> Pile { Pile { raw: [], rows: 0, first: 0, last: 0, packing } }
+
+priv fn put_row(mut p: Pile, mut f: Framer, key: u64, body: [u8]) {
+    if p.rows > 0 && p.raw.len() + body.len() > BLOCK_BYTES { flush(mut p, mut f) }
+    if p.rows == 0 { p.first = key }
+    p.last = key
+    p.rows += 1
+    p.raw.push_u64_le(key)
+    p.raw.push_u32_le(body.len().to_u32())
+    p.raw.push_bytes(body)
+}
+
+priv fn flush(mut p: Pile, mut f: Framer) {
+    if p.rows == 0 { return }
+    f.block(p.raw, p.rows, p.first, p.last, p.packing)
+    p.raw.clear()
+    p.rows = 0
+}
+
+priv fn packed<T: bind.Pack>(x: T) -> Vec<u8> {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(x, mut b)
+    Vec { items: move b }
+}
+
+/// Splits a row into its two stored halves. The second is empty for a record without vectors.
+priv fn halves(row: norma.core.Row, record: norma.core.Record) -> (Vec<u8>, Vec<u8>) {
+    let light = norma.core.Record { vectors: [], sparse: [], tokens: [], ..record.clone() }
+    let main = packed(StoredRow { id: row.id.clone(), type_no: row.type_no, acl: row.acl, record: light })
+    if record.vectors.is_empty() && record.sparse.is_empty() && record.tokens.is_empty() { return (main, []) }
+    (main, packed(StoredVectors { dense: record.vectors.clone(), sparse: record.sparse.clone(), tokens: record.tokens.clone() }))
+}
+
+/// Builds one part from live rows in order of record number.
+pub fn build_records(shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
+    let f = Framer.new()
+    let vectors: Vec<(u64, Vec<u8>)> = []
+    let p = pile(.Zstd)
+    let n: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    f.begin()
+    for row in rows {
+        let .Some(record) = row.record else { continue }
+        let key: u64 = row.rec.n
+        let (main, heavy) = halves(row, record)
+        put_row(mut p, mut f, key, main)
+        if !heavy.is_empty() { vectors.push((key, heavy)) }
+        if n == 0 { first = key }
+        last = key
+        n += 1
+    }
+    if n == 0 { return [] }
+    flush(mut p, mut f)
+    f.begin()
+    // Full-precision vectors hardly shrink, so trying to pack them only costs time.
+    let q = pile(.Plain)
+    for (key, heavy) in vectors { put_row(mut q, mut f, key, heavy) }
+    flush(mut q, mut f);
+    [finish_part(move f, .Records, shard, n, first, last)]
+}
+
+fn finish_part(move f: Framer, kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: u64, first: u64, last: u64) -> norma.core.BuiltPart {
+    let (bytes, directory) = f.finish()
+    norma.core.BuiltPart { kind, shard, bytes, directory, rows, first: norma.core.RecNo.of(first), last: norma.core.RecNo.of(last), cluster: .None, space: "" }
+}
+
+/// Reads the directory of a part whose whole object is in memory.
+pub fn open_part(input: norma.core.PartInput, sections: u64) -> Directory fails { norma.core.Damaged } {
+    let bytes = cut(input.bytes, input.part.directory)?
+    read_directory_of(input.part, bytes, sections)?
+}
+
+/// Reads a part's directory from the bytes of its section.
+pub fn read_directory_of(part: norma.core.Part, bytes: [u8], sections: u64) -> Directory fails { norma.core.Damaged } {
+    if part.directory.at < norma.core.ENVELOPE_LEN { fail damaged_part("a directory is inside the envelope") }
+    Directory.read(bytes, part.directory.at - norma.core.ENVELOPE_LEN, sections)?
+}
+
+priv fn damaged_part(what: str) -> norma.core.Damaged { norma.core.Damaged { what: what.clone() } }
+
+/// Lends a section of an object, checked.
+fn cut(object: [u8], s: norma.core.Section) -> [u8] from { object } fails { norma.core.Damaged } {
+    if s.at > object.len() || s.len > object.len() - s.at { fail damaged_part("a section is outside its object") }
+    let bytes = object[s.at..s.at + s.len]
+    if !s.matches(bytes) { fail damaged_part("a section has a wrong checksum") }
+    bytes
+}
+
+/// Walks the rows of an unpacked block.
+@derive(Copy)
+struct RowAt { key: u64, from: u64, to: u64 }
+
+fn next_row(raw: [u8], mut at: u64) -> Option<RowAt> fails { norma.core.Damaged } {
+    if at == raw.len() { return .None }
+    if raw.len() - at < 12 { fail damaged_part("a row is cut short") }
+    let r = std.bytes.Reader.new(raw[at..at + 12])
+    let key = r.u64_le() ?? 0
+    let len = (r.u32_le() ?? 0).to_u64()
+    let from = at + 12
+    if len > raw.len() - from { fail damaged_part("a row is cut short") }
+    at = from + len
+    .Some(RowAt { key, from, to: at })
+}
+
+/// A cursor over the rows of one section of a part in memory.
+priv struct Cursor { blocks: Vec<Block>, next_block: u64, raw: Vec<u8>, at: u64, row: Option<RowAt> }
+
+priv fn cursor(blocks: Vec<Block>) -> Cursor { Cursor { blocks: blocks.clone(), next_block: 0, raw: [], at: 0, row: .None } }
+
+/// Moves to the next row. Keys have to rise.
+priv fn advance(mut c: Cursor, object: [u8]) fails { norma.core.Damaged } {
+    let before: Option<u64> = match c.row { .Some(r) => .Some(r.key), .None => .None }
+    loop {
+        let at = c.at
+        let row = next_row(c.raw, mut at)?
+        c.at = at
+        if row is .Some(r) {
+            if before is .Some(k) && r.key <= k { fail damaged_part("rows are out of order") }
+            c.row = .Some(r)
+            return
+        }
+        if c.next_block >= c.blocks.len() { c.row = .None; return }
+        let b = c.blocks[c.next_block]
+        c.next_block += 1
+        b.unpack(cut(object, b.section())?, mut c.raw)?
+        c.at = 0
+    }
+}
+
+/// Merges one section of several parts in order of record number, without the dead rows. A record
+/// that is live in two parts means that a mask was lost, so that is refused.
+priv fn merge_section(mut f: Framer, inputs: [norma.core.PartInput], dirs: Vec<Directory>, section: u64, packing: Packing) -> (u64, u64, u64) fails { norma.core.Damaged } {
+    let cursors: Vec<Cursor> = []
+    for i in 0..inputs.len() {
+        let c = cursor(dirs[i].sections[section])
+        advance(mut c, inputs[i].bytes)?
+        cursors.push(c)
+    }
+    let p = pile(packing)
+    let n: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    f.begin()
+    loop {
+        let best: Option<(u64, u64)> = .None
+        for i in 0..cursors.len() {
+            if cursors[i].row is .Some(r) { if best is .Some((_, k)) && k <= r.key { continue }; best = .Some((i, r.key)) }
+        }
+        let .Some((i, key)) = best else { break }
+        let .Some(rec) = norma.core.RecNo.check(key) else { fail damaged_part("a record number is too large") }
+        if !inputs[i].dead.contains(rec) {
+            if n > 0 && key == last { fail damaged_part("a record is live in two parts") }
+            if cursors[i].row is .Some(r) { put_row(mut p, mut f, key, cursors[i].raw.view_of()[r.from..r.to]) }
+            if n == 0 { first = key }
+            last = key
+            n += 1
+        }
+        advance(mut cursors[i], inputs[i].bytes)?
+    }
+    flush(mut p, mut f)
+    (n, first, last)
+}
+
+pub fn merge_records(shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.Damaged } {
+    let dirs: Vec<Directory> = []
+    for i in inputs { dirs.push(open_part(i, RECORD_SECTIONS)?) }
+    let f = Framer.new()
+    let (n, first, last) = merge_section(mut f, inputs, dirs, MAIN, .Zstd)?
+    let _ = merge_section(mut f, inputs, dirs, VECTORS, .Plain)?
+    if n == 0 { return [] };
+    [finish_part(move f, .Records, shard, n, first, last)]
+}
+
+priv fn join(key: u64, main: [u8], heavy: Option<Vec<u8>>) -> norma.core.Row fails { norma.core.Damaged } {
+    let s: StoredRow = norma.core.unpack(main)?
+    let .Some(rec) = norma.core.RecNo.check(key) else { fail damaged_part("a record number is too large") }
+    let record = s.record.clone()
+    if heavy is .Some(bytes) {
+        let v: StoredVectors = norma.core.unpack(bytes)?
+        record.vectors = v.dense.clone()
+        record.sparse = v.sparse.clone()
+        record.tokens = v.tokens.clone()
+    }
+    norma.core.Row { rec, id: s.id.clone(), type_no: s.type_no, acl: s.acl, record: .Some(record) }
+}
+
+/// All live rows of a part in memory, vectors included.
+pub fn all_rows(input: norma.core.PartInput) -> Vec<norma.core.Row> fails { norma.core.Damaged } {
+    let d = open_part(input, RECORD_SECTIONS)?
+    let main = cursor(d.sections[MAIN])
+    let heavy = cursor(d.sections[VECTORS])
+    advance(mut main, input.bytes)?
+    advance(mut heavy, input.bytes)?
+    let out: Vec<norma.core.Row> = []
+    while main.row is .Some(m) {
+        while heavy.row is .Some(h) && h.key < m.key { advance(mut heavy, input.bytes)? }
+        let .Some(rec) = norma.core.RecNo.check(m.key) else { fail damaged_part("a record number is too large") }
+        if !input.dead.contains(rec) {
+            let v: Option<Vec<u8>> = if heavy.row is .Some(h) && h.key == m.key { .Some(heavy.raw.slice(h.from, h.to)) } else { .None }
+            out.push(join(m.key, main.raw.view_of()[m.from..m.to], v)?)
+        }
+        advance(mut main, input.bytes)?
+    }
+    out
+}
+
+/// Finds a row in an unpacked block, by binary search over nothing: a block holds a few dozen rows.
+priv fn find_row(raw: [u8], key: u64) -> Option<RowAt> fails { norma.core.Damaged } {
+    let at: u64 = 0
+    while next_row(raw, mut at)? is .Some(r) {
+        if r.key == key { return .Some(r) }
+        if r.key > key { return .None }
+    }
+    .None
+}

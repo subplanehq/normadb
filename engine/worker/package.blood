@@ -1,0 +1,8 @@
+/// Background jobs: folding, compaction, cluster splits and resharding, and the parts that hold records.
+Package {
+    name: "norma.worker"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+}
