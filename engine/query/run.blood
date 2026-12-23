@@ -1,0 +1,63 @@
+/// What every step of a query shares: the snapshot, what the caller may see, and the way to all shards.
+namespace norma.query
+
+pub struct Query {
+    /// `None` in a namespace without access lists.
+    pub permitted: Option<norma.core.AclSet>
+    /// Records that pass the filters, by shard. Empty if the query has none.
+    pub only: Vec<norma.core.RecordSet>
+    pub deadline: norma.core.Deadline
+}
+
+/// Finds out what the caller may see. `groups` is `None` only where access lists don't apply.
+pub fn begin(s: Snapshot, groups: Option<Vec<str>>, deadline: norma.core.Deadline) -> Query needs { norma.core.Permissions } fails { norma.core.Fault } {
+    if !s.settings.uses_acls { return Query { permitted: .None, only: [], deadline } }
+    let .Some(mine) = groups else { fail norma.core.Fault.of(.GroupsRequired, "this namespace needs the caller's groups") }
+    let permitted = norma.core.AclSet.new()
+    if s.acl_table is .Some(table) {
+        let set = told(try norma.core.Permissions.permitted(s.ns, table, mine))?
+        permitted = Shared.with(set) { x => x.clone() }
+        Shared.release(move set)
+    }
+    Query { permitted: .Some(move permitted), only: [], deadline }
+}
+
+/// The same caller without the query's filters, for records that are shown beside a result.
+pub fn Query.unfiltered(q: Query) -> Query { Query { permitted: q.permitted.clone(), only: [], deadline: q.deadline } }
+
+/// Runs one step on one shard, under the scope of this query.
+pub fn on_shard<R>(s: Snapshot, q: Query, shard: u64, f: (norma.core.ShardView, norma.core.FoldedAcls, norma.core.Scope) -> Result<R, norma.core.IndexError> from { f }) -> R
+    needs { norma.core.Permissions } fails { norma.core.IndexError }
+{
+    let view = s.state.shards[shard].view_of()
+    let folded = norma.core.Permissions.folded(view)?
+    let r: Result<R, norma.core.IndexError> = match s.later {
+        .None => Shared.with(folded) { x =>
+            let scope = norma.core.Scope.head(q.permitted.as_view(), norma.core.Acls.of(x.column, view.tail_acls), s.hidden)
+            f(view, x, limited(scope, q, shard))
+        },
+        .Some(now) => in_past(s, q, shard, now, folded, f),
+    }
+    Shared.release(move folded)
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+priv fn limited(scope: norma.core.Scope, q: Query, shard: u64) -> norma.core.Scope from { scope, q } {
+    if q.only.len() > 0 { scope.with_only(q.only[shard]) } else { scope }
+}
+
+priv fn in_past<R>(s: Snapshot, q: Query, shard: u64, now: Loaded, folded: Shared<norma.core.FoldedAcls>, f: (norma.core.ShardView, norma.core.FoldedAcls, norma.core.Scope) -> Result<R, norma.core.IndexError> from { f }) -> Result<R, norma.core.IndexError>
+    needs { norma.core.Permissions }
+{
+    let view = s.state.shards[shard].view_of()
+    let parts: Vec<norma.core.Part> = []
+    for other in now.shards { for p in other.parts { parts.push(p.clone()) } }
+    let column = match try norma.core.Permissions.column(s.ns, parts, view.blocks) { .Ok(c) => move c, .Err(e) => return .Err(e) }
+    let r = Shared.with(folded) { x => Shared.with(column) { c =>
+        let later = norma.core.Current { acls: norma.core.Acls.of(c, now.tail_acls), gone: now.gone, parent: .None }
+        let scope = norma.core.Scope.past(q.permitted.as_view(), norma.core.Acls.of(x.column, view.tail_acls), later, s.hidden)
+        f(view, x, limited(scope, q, shard))
+    } }
+    Shared.release(move column)
+    r
+}
