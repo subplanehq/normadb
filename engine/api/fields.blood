@@ -4,79 +4,84 @@ namespace norma.api
 
 /// One JSON value and where it is in the request.
 pub struct Place {
-    pub at: std.json.Cursor,
+    priv doc: [u8],
+    priv start: u64,
     pub path: str,
 }
 
-/// The members of one object. Each is taken once, and [[Members.done]] refuses what is left.
+/// The members of one object, all of them known.
 pub struct Members {
+    priv doc: [u8],
     priv path: str,
-    priv found: Vec<std.json.Field>,
-    priv taken: Vec<bool>,
+    priv names: Vec<str>,
+    priv starts: Vec<u64>,
 }
 
 pub fn place(body: [u8]) -> Place fails { norma.core.Fault } {
-    let c = std.json.Cursor.new(body)
-    let probe = c
+    let probe = std.json.Cursor.new(body)
     // One pass over everything first. After this, a syntax error can't turn up halfway.
     try {
         probe.skip_value()?
         if std.json.skip_ws(body, probe.offset()) != body.len() { fail wrong(.BadJson, "", "there is more after the JSON value") }
     } catch {
         std.json.Bad { at, .. } => fail wrong(.BadJson, "", "not valid JSON at byte $at"),
-        norma.core.Fault { .. } => ?,
+        _ => ?,
     }
-    Place { at: c, path: "" }
+    Place { doc: body, start: 0, path: "" }
 }
+
+priv fn Place.cursor(p: Place) -> std.json.Cursor { std.json.Cursor.new(p.doc[p.start..]) }
 
 priv fn join(path: str, name: str) -> str { if path.is_empty() { name.clone() } else { "$path.$name" } }
 
 priv fn expected(p: Place, what: str) -> norma.core.Fault { wrong(.BadRequest, p.path, "expected $what") }
 
-pub fn Place.members(p: Place) -> Members fails { norma.core.Fault } {
-    let c = p.at
-    let found: Vec<std.json.Field> = []
-    let taken: Vec<bool> = []
+/// Opens an object that may have only the `known` fields.
+pub fn Place.members(p: Place, known: [str]) -> Members fails { norma.core.Fault } {
+    let c = p.cursor()
+    let names: Vec<str> = []
+    let starts: Vec<u64> = []
     try {
         if c.kind()? != .Object { fail expected(p, "an object") }
         while c.next_field()? is .Some(f) {
-            for old in found { if std.bytes.eq(old.key_raw, f.key_raw) { fail wrong(.BadJson, join(p.path, f.key_str()?), "this field appears twice") } }
-            if found.len() >= 64 { fail wrong(.LimitExceeded, p.path, "too many fields") }
-            found.push(f)
-            taken.push(false)
+            let name = f.key_str()?
+            if names.contains(name) { fail wrong(.BadJson, join(p.path, name), "this field appears twice") }
+            if names.len() >= 64 { fail wrong(.LimitExceeded, p.path, "too many fields") }
+            starts.push(p.start + f.value.offset())
+            names.push(name)
         }
-    } catch { std.json.Bad { .. } => fail expected(p, "an object"), norma.core.Fault { .. } => ? }
-    Members { path: p.path.clone(), found, taken }
+    } catch { std.json.Bad { .. } => fail expected(p, "an object"), _ => ? }
+    let m = Members { doc: p.doc, path: p.path.clone(), names, starts }
+    m.only(known)?
+    m
 }
 
 /// The member `name`. `null` counts as not there.
-pub fn Members.take(mut m: Members, name: str) -> Option<Place> {
-    for i in 0..m.found.len() {
-        if m.found[i].key_eq(name) {
-            m.taken[i] = true
-            let c = m.found[i].value
-            if (c.kind() ?? .Null) == .Null { return .None }
-            return .Some(Place { at: c, path: join(m.path, name) })
+pub fn Members.take(m: Members, name: str) -> Option<Place> {
+    for i in 0..m.names.len() {
+        if m.names[i] == name {
+            let p = Place { doc: m.doc, start: m.starts[i], path: join(m.path, name) }
+            return if p.kind() == .Null { .None } else { .Some(p) }
         }
     }
     .None
 }
 
-pub fn Members.must(mut m: Members, name: str) -> Place fails { norma.core.Fault } {
+pub fn Members.must(m: Members, name: str) -> Place fails { norma.core.Fault } {
     m.take(name) ?? fail_missing(m.path, name)?
 }
 
 priv fn fail_missing(path: str, name: str) -> Place fails { norma.core.Fault } { fail wrong(.BadRequest, join(path, name), "this field is required") }
 
-pub fn Members.done(m: Members) fails { norma.core.Fault } {
-    for i in 0..m.found.len() {
-        if !m.taken[i] { fail wrong(.UnknownField, join(m.path, m.found[i].key_str() ?? "?"), "unknown field") }
+pub fn Members.only(m: Members, known: [str]) fails { norma.core.Fault } {
+    for name in m.names {
+        if !known.contains(name) { fail wrong(.UnknownField, join(m.path, name), "unknown field") }
     }
 }
 
 /// The entries of an object whose keys are the client's own, such as `properties`.
 pub fn Place.entries(p: Place, max: u64) -> Vec<(str, Place)> fails { norma.core.Fault } {
-    let c = p.at
+    let c = p.cursor()
     let out: Vec<(str, Place)> = []
     try {
         if c.kind()? != .Object { fail expected(p, "an object") }
@@ -84,9 +89,9 @@ pub fn Place.entries(p: Place, max: u64) -> Vec<(str, Place)> fails { norma.core
             let name = f.key_str()?
             if out.len() >= max { fail wrong(.LimitExceeded, p.path, "at most $max entries") }
             let path = join(p.path, name)
-            out.push((name, Place { at: f.value, path }))
+            out.push((name, Place { doc: p.doc, start: p.start + f.value.offset(), path }))
         }
-    } catch { std.json.Bad { .. } => fail expected(p, "an object"), norma.core.Fault { .. } => ? }
+    } catch { std.json.Bad { .. } => fail expected(p, "an object"), _ => ? }
     // Sorted, so that repeats are neighbours and the check stays fast for many entries.
     out.sort_by { a, b => a.0.cmp(b.0) }
     for i in 1..out.len() { if out[i - 1].0 == out[i].0 { fail wrong(.BadJson, out[i].1.path, "this field appears twice") } }
@@ -94,24 +99,24 @@ pub fn Place.entries(p: Place, max: u64) -> Vec<(str, Place)> fails { norma.core
 }
 
 pub fn Place.items(p: Place, max: u64) -> Vec<Place> fails { norma.core.Fault } {
-    let c = p.at
+    let c = p.cursor()
     let out: Vec<Place> = []
     try {
         if c.kind()? != .Array { fail expected(p, "a list") }
         while c.next_elem()? is .Some(x) {
             if out.len() >= max { fail wrong(.LimitExceeded, p.path, "at most $max items") }
-            out.push(Place { at: x, path: "${p.path}[${out.len()}]" })
+            out.push(Place { doc: p.doc, start: p.start + x.offset(), path: "${p.path}[${out.len()}]" })
         }
-    } catch { std.json.Bad { .. } => fail expected(p, "a list"), norma.core.Fault { .. } => ? }
+    } catch { std.json.Bad { .. } => fail expected(p, "a list"), _ => ? }
     out
 }
 
-pub fn Place.kind(p: Place) -> std.json.Kind { p.at.kind() ?? .Null }
+pub fn Place.kind(p: Place) -> std.json.Kind { p.cursor().kind() ?? .Null }
 
-pub fn Place.text(p: Place) -> str fails { norma.core.Fault } { p.at.as_str() catch { std.json.Bad { .. } => fail expected(p, "text") } }
-pub fn Place.flag(p: Place) -> bool fails { norma.core.Fault } { p.at.as_bool() catch { std.json.Bad { .. } => fail expected(p, "true or false") } }
+pub fn Place.text(p: Place) -> str fails { norma.core.Fault } { p.cursor().as_str() catch { std.json.Bad { .. } => fail expected(p, "text") } }
+pub fn Place.flag(p: Place) -> bool fails { norma.core.Fault } { p.cursor().as_bool() catch { std.json.Bad { .. } => fail expected(p, "true or false") } }
 pub fn Place.count(p: Place) -> u64 fails { norma.core.Fault } {
-    let n = p.at.as_u64() catch { std.json.Bad { .. } => fail expected(p, "a whole number of 0 or more") }
+    let n = p.cursor().as_u64() catch { std.json.Bad { .. } => fail expected(p, "a whole number of 0 or more") }
     if n > 9_007_199_254_740_991 { fail expected(p, "a number up to 2^53 - 1") }
     n
 }
@@ -120,7 +125,7 @@ pub fn Place.small(p: Place) -> u32 fails { norma.core.Fault } {
     if n > 0xffff_ffff { fail expected(p, "a smaller number") }
     n.to_u32()
 }
-pub fn Place.number(p: Place) -> f64 fails { norma.core.Fault } { p.at.as_f64() catch { std.json.Bad { .. } => fail expected(p, "a number") } }
+pub fn Place.number(p: Place) -> f64 fails { norma.core.Fault } { p.cursor().as_f64() catch { std.json.Bad { .. } => fail expected(p, "a number") } }
 
 pub fn Place.texts(p: Place, max: u64) -> Vec<str> fails { norma.core.Fault } {
     let out: Vec<str> = []
@@ -172,7 +177,7 @@ pub fn time_text(us: i64) -> str {
 pub fn Place.floats(p: Place, max: u64) -> Vec<f32> fails { norma.core.Fault } {
     let out: Vec<f32> = []
     if p.kind() == .Str {
-        let raw = p.at.as_str_raw() catch { std.json.Bad { .. } => fail expected(p, "base64") }
+        let raw = p.cursor().as_str_raw() catch { std.json.Bad { .. } => fail expected(p, "base64") }
         if raw.len() > (max * 4 + 2) / 3 * 4 { fail wrong(.BadVector, p.path, "at most $max values") }
         let bytes = std.enc.base64_decode_vec(raw, .Standard) catch { std.Malformed { .. } => fail wrong(.BadVector, p.path, "not valid base64") }
         if bytes.len() % 4 != 0 { fail wrong(.BadVector, p.path, "the bytes are not a whole number of float32 values") }
@@ -181,13 +186,13 @@ pub fn Place.floats(p: Place, max: u64) -> Vec<f32> fails { norma.core.Fault } {
         while r.u32_le() is .Some(bits) { out.push(std.f32.from_bits(bits)) }
         return out
     }
-    let c = p.at
+    let c = p.cursor()
     try {
         if c.kind()? != .Array { fail expected(p, "a list of numbers, or base64") }
         while c.next_elem()? is .Some(x) {
             if out.len() >= max { fail wrong(.BadVector, p.path, "at most $max values") }
             out.push(x.as_f64()?.to_f32())
         }
-    } catch { std.json.Bad { .. } => fail expected(p, "a list of numbers, or base64"), norma.core.Fault { .. } => ? }
+    } catch { std.json.Bad { .. } => fail expected(p, "a list of numbers, or base64"), _ => ? }
     out
 }
