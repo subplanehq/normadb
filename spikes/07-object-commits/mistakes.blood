@@ -1,0 +1,68 @@
+/// The deliberate mistakes, the rule each one has to break, and the loops that look for it.
+namespace commits
+
+pub struct Mistake {
+    pub fault: Fault,
+    /// How the broken rule's message starts.
+    pub rule: str,
+}
+
+pub const MISTAKES: [Mistake; 16] = [
+    Mistake { fault: .NoIfMatch, rule: "inv 2" },
+    Mistake { fault: .RebaseUnknown, rule: "inv 5" },
+    Mistake { fault: .RebaseFenced, rule: "inv 2" },
+    Mistake { fault: .TimeoutIsSuccess, rule: "inv 6" },
+    Mistake { fault: .TimeoutIsFailure, rule: "a write reported as failed" },
+    Mistake { fault: .AckOnUpload, rule: "inv 6" },
+    Mistake { fault: .HeadBeforeData, rule: "inv 3" },
+    Mistake { fault: .LoadBeforeClaim, rule: "inv 4" },
+    Mistake { fault: .ForgetIds, rule: "inv 5" },
+    Mistake { fault: .NoFloorCheck, rule: "inv 5" },
+    Mistake { fault: .CleanByAge, rule: "inv 3" },
+    Mistake { fault: .SharedNames, rule: "inv 3" },
+    Mistake { fault: .LeaseFromReply, rule: "inv 9" },
+    Mistake { fault: .FloorPassesFast, rule: "inv 8" },
+    Mistake { fault: .OldFloor, rule: "inv 8" },
+    Mistake { fault: .FreshBase, rule: "inv 5" },
+]
+
+/// The first seed that breaks the expected rule, how many do, and how many break any rule.
+pub fn hunt(fault: Fault, rule: str, seeds: u64, steps: u64) -> (u64, u64, u64) {
+    let first: u64 = 0
+    let hits: u64 = 0
+    let any: u64 = 0
+    for s in 0..seeds {
+        let t: std.Tape = std.tape.fresh(s)
+        let w: World = run(mut t, fault, steps)
+        if w.broken is .Some(why) {
+            any += 1
+            if why.starts_with(rule) {
+                if hits == 0 { first = s }
+                hits += 1
+            }
+        }
+    }
+    (first, hits, any)
+}
+
+/// Every crash step, each fate of the request in flight, with and without a misleading error,
+/// followed by another node taking over or the same one restarting. Returns runs and broken runs.
+pub fn crash_sweep(fault: Fault) -> (u64, u64) {
+    let runs: u64 = 0
+    let bad: u64 = 0
+    for at in 1u64..=CRASH_STEPS {
+        for fate in 0u64..3 {
+            for errors in 0u64..2 {
+                for back in 0u64..2 {
+                    let w: World = crash_run(fault, at, fate, errors == 1, back == 1)
+                    runs += 1
+                    if w.broken is .Some(_) { bad += 1 }
+                }
+            }
+        }
+    }
+    (runs, bad)
+}
+
+/// More than the script needs, so the last runs finish without a crash.
+pub const CRASH_STEPS: u64 = 32

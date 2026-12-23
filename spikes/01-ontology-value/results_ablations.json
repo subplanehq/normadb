@@ -1,0 +1,248 @@
+{
+ "scores": {
+  "2 hybrid": {
+   "R20": 47.83,
+   "H1": 17.24,
+   "R5": 30.4,
+   "MRR": 27.38
+  },
+  "1 vector": {
+   "R20": 36.0,
+   "H1": 12.64,
+   "R5": 23.37,
+   "MRR": 20.99
+  },
+  "2w hybrid tuned": {
+   "R20": 47.83,
+   "H1": 17.24,
+   "R5": 30.4,
+   "MRR": 27.38
+  },
+  "2t hybrid+type": {
+   "R20": 55.84,
+   "H1": 23.31,
+   "R5": 38.09,
+   "MRR": 34.72
+  },
+  "3 untyped": {
+   "R20": 59.32,
+   "H1": 25.42,
+   "R5": 40.57,
+   "MRR": 36.31
+  },
+  "3t untyped+type": {
+   "R20": 74.09,
+   "H1": 35.56,
+   "R5": 51.9,
+   "MRR": 47.61
+  },
+  "4a typed static": {
+   "R20": 62.62,
+   "H1": 24.35,
+   "R5": 40.97,
+   "MRR": 35.82
+  },
+  "4at static+type": {
+   "R20": 78.91,
+   "H1": 36.95,
+   "R5": 54.75,
+   "MRR": 49.87
+  },
+  "4bn intent, no type": {
+   "R20": 69.83,
+   "H1": 29.53,
+   "R5": 47.88,
+   "MRR": 42.04
+  },
+  "4b typed intent": {
+   "R20": 75.23,
+   "H1": 35.34,
+   "R5": 52.74,
+   "MRR": 47.96
+  },
+  "5 typed PPR": {
+   "R20": 76.18,
+   "H1": 32.67,
+   "R5": 49.04,
+   "MRR": 45.55
+  },
+  "5u untyped PPR": {
+   "R20": 56.95,
+   "H1": 20.81,
+   "R5": 34.46,
+   "MRR": 31.4
+  },
+  "5ut untyped PPR+type": {
+   "R20": 72.96,
+   "H1": 30.95,
+   "R5": 46.73,
+   "MRR": 43.47
+  },
+  "4at one hop": {
+   "R20": 73.82,
+   "H1": 35.13,
+   "R5": 51.54,
+   "MRR": 47.31
+  },
+  "4at cap 30": {
+   "R20": 79.2,
+   "H1": 37.17,
+   "R5": 54.91,
+   "MRR": 50.05
+  },
+  "4at cap 100": {
+   "R20": 78.94,
+   "H1": 37.02,
+   "R5": 54.88,
+   "MRR": 49.87
+  },
+  "4at cap 1000": {
+   "R20": 78.85,
+   "H1": 36.95,
+   "R5": 54.6,
+   "MRR": 49.84
+  },
+  "4at no search seeds": {
+   "R20": 73.28,
+   "H1": 37.42,
+   "R5": 51.78,
+   "MRR": 48.35
+  },
+  "4at no aliases": {
+   "R20": 78.75,
+   "H1": 37.27,
+   "R5": 54.93,
+   "MRR": 50.11
+  },
+  "4b no aliases": {
+   "R20": 75.09,
+   "H1": 35.56,
+   "R5": 53.02,
+   "MRR": 48.18
+  }
+ },
+ "val": {
+  "2 hybrid": 45.03,
+  "1 vector": 34.42,
+  "2w hybrid tuned": 45.03,
+  "2t hybrid+type": 52.68,
+  "3 untyped": 56.53,
+  "3t untyped+type": 71.85,
+  "4a typed static": 58.43,
+  "4at static+type": 77.04,
+  "4bn intent, no type": 68.18,
+  "4b typed intent": 72.97,
+  "5 typed PPR": 74.39,
+  "5u untyped PPR": 53.77,
+  "5ut untyped PPR+type": 70.64
+ },
+ "paired_R20": {
+  "5 typed PPR - 2 hybrid": [
+   28.36,
+   26.62,
+   30.09
+  ],
+  "4b typed intent - 2 hybrid": [
+   27.4,
+   25.65,
+   29.16
+  ],
+  "4a typed static - 2 hybrid": [
+   14.79,
+   13.22,
+   16.35
+  ],
+  "5 typed PPR - 3 untyped": [
+   16.86,
+   15.37,
+   18.41
+  ],
+  "4a typed static - 3 untyped": [
+   3.3,
+   2.03,
+   4.58
+  ],
+  "2t hybrid+type - 2 hybrid": [
+   8.01,
+   7.08,
+   8.98
+  ],
+  "3 untyped - 2 hybrid": [
+   11.5,
+   10.24,
+   12.76
+  ],
+  "3t untyped+type - 2 hybrid": [
+   26.26,
+   24.5,
+   28.05
+  ],
+  "3t untyped+type - 3 untyped": [
+   14.76,
+   13.32,
+   16.24
+  ],
+  "5 typed PPR - 3t untyped+type": [
+   2.1,
+   1.01,
+   3.18
+  ],
+  "5 typed PPR - 5ut untyped PPR+type": [
+   3.22,
+   2.27,
+   4.19
+  ],
+  "4b typed intent - 3t untyped+type": [
+   1.14,
+   0.02,
+   2.29
+  ],
+  "4bn intent, no type - 3 untyped": [
+   10.5,
+   9.07,
+   11.98
+  ],
+  "4at static+type - 3t untyped+type": [
+   4.83,
+   3.88,
+   5.78
+  ],
+  "4at static+type - 5 typed PPR": [
+   2.73,
+   1.72,
+   3.79
+  ],
+  "4at static+type - 4at one hop": [
+   5.09,
+   4.15,
+   6.06
+  ],
+  "4at cap 30 - 4at static+type": [
+   0.29,
+   -0.2,
+   0.79
+  ],
+  "4at static+type - 4at no aliases": [
+   0.17,
+   -0.15,
+   0.48
+  ],
+  "4at static+type - 4at no search seeds": [
+   5.64,
+   4.54,
+   6.75
+  ]
+ },
+ "paired_H1": {
+  "5 typed PPR - 3t untyped+type": [
+   -2.89,
+   -4.29,
+   -1.46
+  ],
+  "4at static+type - 3t untyped+type": [
+   1.39,
+   0.39,
+   2.39
+  ]
+ }
+}

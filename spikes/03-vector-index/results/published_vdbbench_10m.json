@@ -1,0 +1,1407 @@
+{
+ "source": "https://raw.githubusercontent.com/zilliztech/VectorDBBench/main/vectordb_bench/results/leaderboard_v2.json",
+ "read": "2026-12-23",
+ "note": "PUBLISHED BY OTHERS, not measured here. k=100, Cohere (Large) = 10M x 768, latency = serial p99 in ms",
+ "rows": [
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 2181.3939,
+   "latency": 9.4,
+   "recall": 0.8501,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 1721.5416,
+   "latency": 9.6,
+   "recall": 0.8855,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 1452.1536,
+   "latency": 10.8,
+   "recall": 0.9042,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 1295.5543,
+   "latency": 11.2,
+   "recall": 0.9176,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 1150.4393,
+   "latency": 13.4,
+   "recall": 0.9265,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 1032.9696,
+   "latency": 14.8,
+   "recall": 0.933,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 125.6164,
+   "latency": 69.8,
+   "recall": 0.8746,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 229.0379,
+   "latency": 43.0,
+   "recall": 0.8908,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 246.7071,
+   "latency": 45.1,
+   "recall": 0.9018,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 189.3789,
+   "latency": 58.8,
+   "recall": 0.9149,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 96.4987,
+   "latency": 113.1,
+   "recall": 0.9296,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 42.9877,
+   "latency": 201.9,
+   "recall": 0.9912,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 72.99,
+   "latency": 111.4,
+   "recall": 1.0,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 179.5204,
+   "latency": 51.4,
+   "recall": 1.0,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ElasticCloud",
+   "label": "8c60g-force_merge",
+   "db_name": "ElasticCloud-8c60g-force_merge",
+   "qps": 350.0132,
+   "latency": 29.7,
+   "recall": 1.0,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 3917.2035,
+   "latency": 2.4,
+   "recall": 0.9203,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 3628.8527,
+   "latency": 2.6,
+   "recall": 0.9318,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 3250.1112,
+   "latency": 2.7,
+   "recall": 0.9443,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 2762.4144,
+   "latency": 3.1,
+   "recall": 0.9556,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 2384.6245,
+   "latency": 3.2,
+   "recall": 0.9627,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 2134.1717,
+   "latency": 3.8,
+   "recall": 0.9671,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 1641.3478,
+   "latency": 4.1,
+   "recall": 0.9729,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq4u-fp16-force_merge",
+   "db_name": "Milvus-16c64g-sq4u-fp16-force_merge",
+   "qps": 1488.5841,
+   "latency": 4.7,
+   "recall": 0.9764,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 2747.3167,
+   "latency": 3.3,
+   "recall": 0.9204,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 2514.4481,
+   "latency": 3.2,
+   "recall": 0.9303,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 2177.2345,
+   "latency": 3.4,
+   "recall": 0.9408,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 1833.2575,
+   "latency": 3.9,
+   "recall": 0.951,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 1552.4803,
+   "latency": 4.0,
+   "recall": 0.9565,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 1355.3121,
+   "latency": 4.4,
+   "recall": 0.9602,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 1079.2123,
+   "latency": 5.3,
+   "recall": 0.9648,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-force_merge",
+   "db_name": "Milvus-16c64g-sq8-force_merge",
+   "qps": 876.5772,
+   "latency": 6.3,
+   "recall": 0.9676,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 920.9627,
+   "latency": 3.4,
+   "recall": 0.9488,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 1985.8124,
+   "latency": 2.6,
+   "recall": 0.9407,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 3157.707,
+   "latency": 2.3,
+   "recall": 0.9347,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 5671.2562,
+   "latency": 2.1,
+   "recall": 0.903,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 8936.7962,
+   "latency": 2.0,
+   "recall": 0.8835,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 9664.2855,
+   "latency": 1.8,
+   "recall": 0.899,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 10276.7451,
+   "latency": 1.7,
+   "recall": 0.9159,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 10891.7531,
+   "latency": 1.7,
+   "recall": 0.9408,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Milvus",
+   "label": "16c64g-sq8-partition_key",
+   "db_name": "Milvus-16c64g-sq8-partition_key",
+   "qps": 11397.7043,
+   "latency": 1.6,
+   "recall": 0.9597,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g",
+   "db_name": "OpenSearch-16c128g",
+   "qps": 505.7458,
+   "latency": 20.7,
+   "recall": 0.9068,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g",
+   "db_name": "OpenSearch-16c128g",
+   "qps": 433.9034,
+   "latency": 23.1,
+   "recall": 0.931,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g",
+   "db_name": "OpenSearch-16c128g",
+   "qps": 381.7737,
+   "latency": 25.7,
+   "recall": 0.9431,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g",
+   "db_name": "OpenSearch-16c128g",
+   "qps": 342.1123,
+   "latency": 29.0,
+   "recall": 0.951,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g",
+   "db_name": "OpenSearch-16c128g",
+   "qps": 308.2216,
+   "latency": 31.3,
+   "recall": 0.9561,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g",
+   "db_name": "OpenSearch-16c128g",
+   "qps": 257.7928,
+   "latency": 36.4,
+   "recall": 0.9626,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g",
+   "db_name": "OpenSearch-16c128g",
+   "qps": 223.8166,
+   "latency": 42.1,
+   "recall": 0.9666,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 1610.9496,
+   "latency": 10.8,
+   "recall": 0.9,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 1557.3623,
+   "latency": 10.8,
+   "recall": 0.9244,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 1473.9256,
+   "latency": 11.7,
+   "recall": 0.9484,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 1388.5547,
+   "latency": 12.5,
+   "recall": 0.9597,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 8.0584,
+   "latency": 1757.9,
+   "recall": 1.0,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 808.3294,
+   "latency": 22.2,
+   "recall": 0.7016,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 1053.1495,
+   "latency": 17.7,
+   "recall": 0.5673,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 504.9179,
+   "latency": 272.6,
+   "recall": 0.4664,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 114.8061,
+   "latency": 126.6,
+   "recall": 0.9985,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 210.3227,
+   "latency": 71.4,
+   "recall": 1.0,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 353.7862,
+   "latency": 45.2,
+   "recall": 1.0,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 696.9777,
+   "latency": 24.6,
+   "recall": 0.997,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-force_merge",
+   "db_name": "OpenSearch-16c128g-force_merge",
+   "qps": 1022.2696,
+   "latency": 17.9,
+   "recall": 0.936,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 13.0379,
+   "latency": 1063.5,
+   "recall": 1.0,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 1301.4102,
+   "latency": 14.7,
+   "recall": 0.9011,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 1844.8918,
+   "latency": 10.6,
+   "recall": 0.9085,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 2275.2854,
+   "latency": 9.1,
+   "recall": 0.917,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 2708.6752,
+   "latency": 8.4,
+   "recall": 0.9337,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 2782.0274,
+   "latency": 7.4,
+   "recall": 0.9466,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 2950.717,
+   "latency": 6.9,
+   "recall": 0.9558,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 2988.4205,
+   "latency": 7.6,
+   "recall": 0.9741,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "OpenSearch",
+   "label": "16c128g-routing-64shard-force_merge",
+   "db_name": "OpenSearch-16c128g-routing-64shard-force_merge",
+   "qps": 3033.5491,
+   "latency": 6.4,
+   "recall": 0.9844,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 1131.3087,
+   "latency": 14.1,
+   "recall": 0.9024,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 1094.5967,
+   "latency": 14.3,
+   "recall": 0.8659,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 617.0881,
+   "latency": 22.4,
+   "recall": 0.8844,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 372.2462,
+   "latency": 35.9,
+   "recall": 0.8977,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 212.7466,
+   "latency": 58.7,
+   "recall": 0.9099,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 101.1774,
+   "latency": 116.1,
+   "recall": 0.9241,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 57.8988,
+   "latency": 200.1,
+   "recall": 0.9332,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 31.4779,
+   "latency": 351.0,
+   "recall": 0.9414,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 583.5009,
+   "latency": 23.0,
+   "recall": 0.9668,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "Pinecone",
+   "label": "p2.x8-1node",
+   "db_name": "Pinecone-p2.x8-1node",
+   "qps": 1114.952,
+   "latency": 12.7,
+   "recall": 0.97,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g",
+   "db_name": "QdrantCloud-16c64g",
+   "qps": 446.9116,
+   "latency": 9.2,
+   "recall": 0.9357,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g",
+   "db_name": "QdrantCloud-16c64g",
+   "qps": 388.3028,
+   "latency": 9.6,
+   "recall": 0.9431,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g",
+   "db_name": "QdrantCloud-16c64g",
+   "qps": 323.3964,
+   "latency": 9.8,
+   "recall": 0.9507,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g",
+   "db_name": "QdrantCloud-16c64g",
+   "qps": 256.4668,
+   "latency": 11.3,
+   "recall": 0.9588,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g",
+   "db_name": "QdrantCloud-16c64g",
+   "qps": 145.5316,
+   "latency": 18.4,
+   "recall": 0.9726,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 434.5481,
+   "latency": 8.5,
+   "recall": 0.7237,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 262.8314,
+   "latency": 11.3,
+   "recall": 0.9808,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 273.4174,
+   "latency": 13.3,
+   "recall": 0.9789,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 325.2245,
+   "latency": 10.3,
+   "recall": 0.9909,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 358.8949,
+   "latency": 9.5,
+   "recall": 0.995,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 441.4152,
+   "latency": 8.3,
+   "recall": 0.997,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 274.8559,
+   "latency": 9.9,
+   "recall": 1.0,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 639.3991,
+   "latency": 7.3,
+   "recall": 1.0,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "QdrantCloud",
+   "label": "16c64g-payload-index",
+   "db_name": "QdrantCloud-16c64g-payload-index",
+   "qps": 1202.8677,
+   "latency": 7.0,
+   "recall": 1.0,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 194.8021,
+   "latency": 559.8,
+   "recall": 0.86,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 199.5444,
+   "latency": 463.9,
+   "recall": 0.8478,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 179.4203,
+   "latency": 497.5,
+   "recall": 0.8273,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 192.1458,
+   "latency": 480.5,
+   "recall": 0.8103,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 186.0237,
+   "latency": 474.0,
+   "recall": 0.7847,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 190.9747,
+   "latency": 517.4,
+   "recall": 0.7398,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 172.95,
+   "latency": 515.6,
+   "recall": 0.7004,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 174.3549,
+   "latency": 496.9,
+   "recall": 0.6279,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 198.397,
+   "latency": 506.9,
+   "recall": 0.5409,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "S3Vectors",
+   "label": "",
+   "db_name": "S3Vectors",
+   "qps": 187.4268,
+   "latency": 453.7,
+   "recall": 0.4692,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 649.8781,
+   "latency": 55.2,
+   "recall": 0.8352,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 351.7114,
+   "latency": 46.7,
+   "recall": 0.8735,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 365.2505,
+   "latency": 34.9,
+   "recall": 0.8251,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 369.4921,
+   "latency": 41.6,
+   "recall": 0.779,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 370.7241,
+   "latency": 49.6,
+   "recall": 0.7177,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 382.5332,
+   "latency": 54.7,
+   "recall": 0.6135,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 81.8678,
+   "latency": 105.6,
+   "recall": 0.8751,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 91.8612,
+   "latency": 85.7,
+   "recall": 0.8799,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 96.592,
+   "latency": 76.9,
+   "recall": 0.9178,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "TurboPuffer",
+   "label": "2026-03-31",
+   "db_name": "TurboPuffer",
+   "qps": 100.0554,
+   "latency": 69.3,
+   "recall": 0.9638,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 7385.2066,
+   "latency": 2.1,
+   "recall": 0.9384,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 6793.8443,
+   "latency": 2.2,
+   "recall": 0.9522,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 6242.5346,
+   "latency": 2.3,
+   "recall": 0.961,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 5779.119,
+   "latency": 2.3,
+   "recall": 0.971,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 5183.5843,
+   "latency": 2.4,
+   "recall": 0.9784,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 4259.5572,
+   "latency": 2.6,
+   "recall": 0.9845,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 3614.3118,
+   "latency": 2.9,
+   "recall": 0.9877,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 3181.0537,
+   "latency": 3.0,
+   "recall": 0.9892,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 2804.8357,
+   "latency": 3.3,
+   "recall": 0.9903,
+   "filter_ratio": 0.0
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 2950.8165,
+   "latency": 3.3,
+   "recall": 0.9147,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 2039.8673,
+   "latency": 3.8,
+   "recall": 0.9559,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 1373.0307,
+   "latency": 5.7,
+   "recall": 0.9716,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 1454.8382,
+   "latency": 4.6,
+   "recall": 0.9659,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 1773.0919,
+   "latency": 5.3,
+   "recall": 0.9699,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 1234.6534,
+   "latency": 6.4,
+   "recall": 0.9942,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 1826.0672,
+   "latency": 5.3,
+   "recall": 0.9938,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 2838.356,
+   "latency": 3.8,
+   "recall": 0.9946,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf",
+   "db_name": "ZillizCloud-8cu-perf",
+   "qps": 3411.0934,
+   "latency": 3.3,
+   "recall": 0.995,
+   "filter_ratio": 0.999
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 3938.6004,
+   "latency": 3.7,
+   "recall": 0.9196,
+   "filter_ratio": 0.5
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 6820.6863,
+   "latency": 3.2,
+   "recall": 0.9159,
+   "filter_ratio": 0.8
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 8633.8949,
+   "latency": 4.1,
+   "recall": 0.8928,
+   "filter_ratio": 0.9
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 9220.3627,
+   "latency": 3.8,
+   "recall": 0.9081,
+   "filter_ratio": 0.95
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 9368.1325,
+   "latency": 3.8,
+   "recall": 0.9292,
+   "filter_ratio": 0.98
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 9374.8941,
+   "latency": 4.2,
+   "recall": 0.9425,
+   "filter_ratio": 0.99
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 9289.0118,
+   "latency": 4.2,
+   "recall": 0.9574,
+   "filter_ratio": 0.995
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 9244.1135,
+   "latency": 4.2,
+   "recall": 0.9724,
+   "filter_ratio": 0.998
+  },
+  {
+   "dataset": "Cohere (Large)",
+   "db": "ZillizCloud",
+   "label": "8cu-perf-partition_key",
+   "db_name": "ZillizCloud-8cu-perf-partition_key",
+   "qps": 8695.2765,
+   "latency": 4.3,
+   "recall": 0.9603,
+   "filter_ratio": 0.999
+  }
+ ]
+}

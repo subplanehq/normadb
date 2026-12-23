@@ -1,0 +1,217 @@
+{
+ "2 hybrid": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 1,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": null
+  },
+  "val": 0.4502739134647029
+ },
+ "1 vector": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 1,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": null,
+   "setup": 1
+  },
+  "val": 0.34424368589500165
+ },
+ "2w hybrid tuned": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 1,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": null,
+   "hw": [
+    1,
+    1
+   ]
+  },
+  "val": 0.4502739134647029
+ },
+ "2t hybrid+type": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 1,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": null,
+   "t": 1
+  },
+  "val": 0.5267506268909777
+ },
+ "3 untyped": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0,
+   "g2": 0.3,
+   "gw": 1,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": "exp",
+   "w": null
+  },
+  "val": 0.5653142277637893
+ },
+ "3t untyped+type": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 2,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": "exp",
+   "w": null,
+   "t": 1
+  },
+  "val": 0.7184589798602956
+ },
+ "4a typed static": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 2,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": "exp",
+   "w": "static"
+  },
+  "val": 0.5842738652672863
+ },
+ "4at static+type": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 2,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": "exp",
+   "w": "static",
+   "t": 1
+  },
+  "val": 0.7704147353621038
+ },
+ "4bn intent, no type": {
+  "cfg": {
+   "alias": true,
+   "m": 30,
+   "beta": 0.1,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 2,
+   "alpha": 0.3,
+   "wmin": 0.01,
+   "tau": 0.1,
+   "algo": "exp",
+   "w": "intent"
+  },
+  "val": 0.6817756974993818
+ },
+ "4b typed intent": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.3,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 2,
+   "alpha": 0.3,
+   "wmin": 0.01,
+   "tau": 0.1,
+   "algo": "exp",
+   "w": "intent",
+   "t": 1
+  },
+  "val": 0.7297334183847342
+ },
+ "5 typed PPR": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.1,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 2,
+   "alpha": 0.3,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": "ppr",
+   "w": "intent",
+   "t": 1
+  },
+  "val": 0.7438708863423776
+ },
+ "5u untyped PPR": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.1,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 1,
+   "alpha": 0.5,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": "ppr",
+   "w": null
+  },
+  "val": 0.5376594895520335
+ },
+ "5ut untyped PPR+type": {
+  "cfg": {
+   "alias": true,
+   "m": 10,
+   "beta": 0.1,
+   "a": 0.5,
+   "g2": 0.3,
+   "gw": 2,
+   "alpha": 0.5,
+   "wmin": 0.05,
+   "tau": 0.1,
+   "algo": "ppr",
+   "w": null,
+   "t": 1
+  },
+  "val": 0.7064468552889606
+ }
+}

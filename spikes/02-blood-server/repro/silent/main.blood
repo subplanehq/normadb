@@ -1,0 +1,36 @@
+/// Three published bugs that `blood check` accepts (issues 917, 1982 and 957). `blood test` fails the first two;
+/// the third passes while a handle leaks.
+namespace repro
+
+priv fn add(mut v: Vec<u64>) -> u64 { v.push(7); v.len() }
+priv fn length(v: Vec<u64>, _added: u64) -> u64 { v.len() }
+
+test "917: an argument is not changed by a later one" {
+    let v: Vec<u64> = []
+    assert length(v, add(mut v)) == 0
+}
+
+test "1982: a mut argument picked by if reaches the variable" {
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    let left = true
+    let _ = add(mut if left { a } else { b })
+    assert a.len() == 1
+}
+
+priv struct Refused {}
+priv linear struct Handle { id: u64 }
+priv struct Pair { a: Handle, b: Handle }
+priv fn open(id: u64) -> Handle fails { Refused } { if id == 2 { fail Refused {} }
+    Handle { id } }
+
+/// Handle 1 is never closed when handle 2 fails. This should be `linear_not_consumed`.
+priv fn open_pair() -> Pair fails { Refused } { Pair { a: open(1)?, b: open(2)? } }
+
+test "957: a linear value leaks when a later one fails" {
+    let leaked = try { let Pair { a, b } = open_pair()?
+        let Handle { id: _ } = move a
+        let Handle { id: _ } = move b
+        false } catch { Refused {} => true }
+    assert leaked
+}

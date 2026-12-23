@@ -1,0 +1,61 @@
+/// The short version of every check: small sound models finish, and each planted bug is caught by
+/// the invariant that should catch it.
+namespace ids.tests
+
+priv fn store(v: u8, p: bool, r: bool, bug: ids.store.Bug) -> verify.Proof<ids.store.Act> {
+    let quiet = bug is .PausedWriterOverwrites | .PausedWriterRetries
+    let m = ids.store.Store { max_ver: v, parts: 5, pins: r, purges: p && !quiet, failovers: true, cleanup: !quiet, bug }
+    verify.spec<ids.store.Store, ids.store.State, ids.store.Act>(m).try_explore(.{ name: "store", max_states: .Some(3000000) }).verdict
+}
+
+test "store model has no violation with 2 writes, clean-up and failover" {
+    store(2, false, false, .None).assert_proved()
+}
+
+test "store model catches every planted bug" {
+    let want: Vec<(ids.store.Bug, str)> = [
+        (.CleanupForgetsBranch, "I3"), (.CleanupForgetsMergeBase, "I3"), (.CleanupForgetsRunningJob, "I4"), (.CleanupForgetsRetained, "I3"),
+        (.CounterPerBranch, "I1"), (.ReuseDeadNumbers, "I1"), (.CompactionRevivesDeletes, "I2"), (.BranchNameReused, "I2"),
+        (.PurgeLeavesJobRunning, "I6"), (.PurgeSkipsRetained, "I6"), (.PurgeIgnoresPausedWriter, "I6"),
+        (.PausedWriterOverwrites, "I1"), (.PausedWriterRetries, "I1"), (.PausedWriterSweeps, "I4"), (.MergeOfStaleHead, "I2"), (.MergeForgetsMask, "I2"),
+    ]
+    for w in want { verify.breaks(std.text.show(w.0), store(3, true, true, w.0), op: .Some(w.1.clone())).assert_caught() }
+}
+
+test "merge bases never lose a change with 7 commits" {
+    for h in [ids.lineage.Shape.Star, ids.lineage.Shape.Chain] {
+        let m = ids.lineage.Lineage { shape: h, rule: .ParentChild, commits: 7 }
+        verify.spec<ids.lineage.Lineage, ids.lineage.State, ids.lineage.Act>(m).try_explore(.{ name: "lineage" }).verdict.assert_proved()
+        let b = ids.lineage.Lineage { shape: h, rule: .BaseIsTargetResult, commits: 7 }
+        let c = ids.lineage.Lineage { shape: h, rule: .AnyPairOldVersion, commits: 7 }
+        verify.breaks("settled conflict keeps its version", verify.spec<ids.lineage.Lineage, ids.lineage.State, ids.lineage.Act>(c).try_explore(.{ name: "lineage" }).verdict, op: .Some("I9")).assert_caught()
+        verify.breaks("base is the target result", verify.spec<ids.lineage.Lineage, ids.lineage.State, ids.lineage.Act>(b).try_explore(.{ name: "lineage" }).verdict, op: .Some("I9")).assert_caught()
+    }
+}
+
+test "merge rules catch every planted bug" {
+    for b in [ids.rules.Bug.NoRevalidation, .ForgetsReverseLinks, .ForgetsUniqueness, .ForgetsRequiredLinks, .ForgetsLimit, .IgnoresOntologyChange, .LastWriterWins] {
+        let op = if b is .LastWriterWins { "I9" } else { "I8" }
+        verify.breaks(std.text.show(b), verify.spec<ids.rules.Rules, ids.rules.State, ids.rules.Act>(ids.rules.Rules { bug: b }).try_explore(.{ name: "rules" }).verdict, op: .Some(op)).assert_caught()
+    }
+}
+
+test "clusters stay complete and separate, and planted bugs are caught" {
+    verify.spec<ids.clusters.Clusters, ids.clusters.State, ids.clusters.Act>(ids.clusters.Clusters { bug: .None }).try_explore(.{ name: "clusters" }).verdict.assert_proved()
+    for b in [ids.clusters.Bug.SplitsInPlace, .NumbersPerBranch, .SplitForgetsNewWrites, .SplitRevivesDeletes, .MergeKeepsSourceEntries, .MoveLeavesNoEntry] {
+        let op = if b is .NumbersPerBranch { "I12" } else { "I11" }
+        verify.breaks(std.text.show(b), verify.spec<ids.clusters.Clusters, ids.clusters.State, ids.clusters.Act>(ids.clusters.Clusters { bug: b }).try_explore(.{ name: "clusters" }).verdict, op: .Some(op)).assert_caught()
+    }
+}
+
+test "incremental merge checks agree with a full scan" {
+    assert ids.counting.agree(500).ends_with("disagreements_with_full_scan=0\n")
+}
+
+test "merge lookups don't grow with the namespace" {
+    assert ids.counting.merge_cost(2000, [(10, 10), (100, 100)]).replace("records=2400", "") == ids.counting.merge_cost(20000, [(10, 10), (100, 100)]).replace("records=24000", "")
+}
+
+test "creating a branch reads and writes no record bytes" {
+    assert ids.counting.branch_cost(30000).contains("Record bytes read or written: 0")
+}

@@ -1,0 +1,43 @@
+/// Cancellation is cooperative: a timeout can't stop a CPU loop that never checks for it, and it
+/// doesn't wake a task blocked in `Channel.recv`.
+namespace repro
+
+priv const LIMIT_MS: i64 = 50
+
+/// About 1 s of work in blocks, like a scan. Returns early only when `check` is on.
+priv fn scan(check: bool) -> u64 needs { std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let sum: u64 = 0
+    scope {
+        let token = std.tasks.scope_token()
+        while std.perf.now_ns() - start < 1000000000 {
+            if check && token.is_cancelled() { break }
+            for i in 0..100000 { sum = sum.wrapping_add(i.black_box()) }
+        }
+    }
+    sum
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        for check in [false, true] {
+            let t0 = std.perf.now_ns()
+            try {
+                let _ = with_timeout(std.time.millis(LIMIT_MS)) { scan(check) }
+            } catch { std.tasks.Timeout {} => () }
+            std.sys.Stdio.eprintln("scan, checks for cancel = $check: returned after ${(std.perf.now_ns() - t0) / 1000000} ms, limit $LIMIT_MS ms")
+        }
+        let ch = std.sync.Channel.new<u64>(1)
+        let t0 = std.perf.now_ns()
+        scope {
+            let closer = fork { std.time.sleep(std.time.millis(500)) ; std.sync.Channel.close(ch) }
+            try {
+                let _ = with_timeout(std.time.millis(LIMIT_MS)) { ch.recv() ?? 0 }
+            } catch { std.tasks.Timeout {} => () }
+            std.sys.Stdio.eprintln("Channel.recv: returned after ${(std.perf.now_ns() - t0) / 1000000} ms, limit $LIMIT_MS ms, closed at 500 ms")
+            let _ = closer.join()
+        }
+        std.sync.Channel.release(move ch)
+    }
+    0
+}

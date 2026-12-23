@@ -1,0 +1,67 @@
+/// Runs many seeds and prints what happened.
+/// `commits seeds FIRST COUNT STEPS`, `commits mutants COUNT STEPS`
+namespace commits
+
+priv fn arg(i: u64, fallback: u64) -> u64 needs { std.sys.Env } {
+    let all: Vec<str> = std.os.args()
+    if i >= all.len() { return fallback }
+    std.num.parse_u64(all[i]) catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv const BUGS: [(Bug, str); 5] = [
+    (.NoIfMatch, "inv 2"), (.UnknownIsSuccess, "inv 6"), (.AddAgain, "inv 5"),
+    (.HeadBeforeData, "inv 3"), (.CleanAny, "inv 3"),
+]
+
+priv fn told<A>(p: verify.Proof<A>) -> str {
+    match p {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => "all $states states, $edges edges, depth $depth",
+        verify.Proof.Bounded { states, edges, depth, .. } => "stopped at $states states, $edges edges, depth $depth",
+        verify.Proof.Violated { detail, .. } => detail.clone(),
+        _ => "undecided",
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let all: Vec<str> = std.os.args()
+    if all.len() > 0 && all[0] == "mutants" {
+        let missed: u8 = 0
+        for m in MISTAKES {
+            let (at, hits, any) = hunt(m.fault, m.rule, arg(1, 2000), arg(2, 400))
+            if hits == 0 { missed += 1 }
+            let first: str = if hits == 0 { "NOT CAUGHT" } else { "first at seed $at" }
+            std.sys.Stdio.write_out("${m.fault}: \"${m.rule}\" $first, broke it in $hits seeds, any rule in $any\n")?
+        }
+        return missed
+    }
+    if all.len() > 0 && all[0] == "model" {
+        let core: Core = Core { bug: Bug.None, max_boots: arg(1, 2).to_u8(), max_objects: arg(2, 2).to_u8() }
+        let found = verify.spec<Core, MState, MAct>(core).try_explore(.{ name: "core", max_states: .Some(arg(3, 5_000_000)) })
+        std.sys.Stdio.write_out("${told(found.verdict)}\n")?
+        for (bug, rule) in BUGS {
+            let mutant = verify.spec<Core, MState, MAct>(Core { bug, ..core }).try_explore(.{ name: "core", max_states: .Some(arg(3, 5_000_000)) })
+            std.sys.Stdio.write_out("$bug (expects $rule): ${told(mutant.verdict)}\n")?
+        }
+        return 0
+    }
+    if all.len() > 0 && all[0] == "crashes" {
+        let (runs, bad) = crash_sweep(.None)
+        std.sys.Stdio.write_out("crash runs $runs broken $bad\n")?
+        return if bad == 0 { 0 } else { 1 }
+    }
+    let first: u64 = arg(1, 0)
+    let count: u64 = arg(2, 1000)
+    let sum: Stats = Stats {}
+    let bad: u64 = 0
+    for s in first..first + count {
+        let t: std.Tape = std.tape.fresh(s)
+        let w: World = run(mut t, .None, arg(3, 400))
+        if w.broken is .Some(why) {
+            bad += 1
+            if bad <= 10 { std.sys.Stdio.write_out("seed $s: $why\n")? }
+        }
+        sum.add(w.stats)
+    }
+    std.sys.Stdio.write_out("seeds $first..${first + count} broken $bad\n${sum.text()}\n")?
+    if bad == 0 { 0 } else { 1 }
+}

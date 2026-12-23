@@ -1,0 +1,47 @@
+/// The four worked examples in Amazon S3's own signing guide.
+/// https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+namespace commits.tests
+
+priv const EMPTY: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+priv fn s3_example(method: str, path: str, move query: Vec<commits.sigv4.Pair>, move extra: Vec<commits.sigv4.Pair>, body: str) -> commits.sigv4.Signed {
+    let s = commits.sigv4.Signer { access_key: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", area: "us-east-1" }
+    let hash: str = commits.sigv4.hash_hex(std.bytes.of_str(body))
+    extra.push(commits.sigv4.pair("Host", "examplebucket.s3.amazonaws.com"))
+    extra.push(commits.sigv4.pair("x-amz-content-sha256", hash))
+    let r = commits.sigv4.Request { method: method.clone(), path: path.clone(), query, headers: extra, payload_hash: hash }
+    commits.sigv4.sign(s, r, "20130524T000000Z")
+}
+
+test "S3 example: range GET" {
+    let got = s3_example("GET", "/test.txt", [], [commits.sigv4.pair("Range", "bytes=0-9")], "")
+    assert got.canonical.ends_with(EMPTY)
+    assert got.signature == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert got.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+}
+
+test "S3 example: PUT with a dollar sign in the key" {
+    let extra: Vec<commits.sigv4.Pair> = [
+        commits.sigv4.pair("Date", "Fri, 24 May 2013 00:00:00 GMT"),
+        commits.sigv4.pair("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+    ]
+    let got = s3_example("PUT", "/test$$file.text", [], extra, "Welcome to Amazon S3.")
+    assert got.signature == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+}
+
+test "S3 example: GET lifecycle" {
+    let got = s3_example("GET", "/", [commits.sigv4.pair("lifecycle", "")], [], "")
+    assert got.signature == "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+}
+
+test "S3 example: list objects" {
+    let got = s3_example("GET", "/", [commits.sigv4.pair("prefix", "J"), commits.sigv4.pair("max-keys", "2")], [], "")
+    assert got.signature == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+test "the condition of a head write is covered by the signature" {
+    let a = s3_example("PUT", "/ns/head", [], [commits.sigv4.pair("If-Match", "\"1\"")], "x")
+    let b = s3_example("PUT", "/ns/head", [], [commits.sigv4.pair("If-Match", "\"2\"")], "x")
+    assert a.canonical.contains("host;if-match;")
+    assert a.signature != b.signature
+}

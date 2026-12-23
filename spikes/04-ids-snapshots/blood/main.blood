@@ -1,0 +1,149 @@
+/// Commands: `store V P FLAGS MAX`, `store-bugs`, and the ones the other files add.
+namespace ids
+
+pub fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => {} } }
+
+pub fn arg(a: Vec<str>, i: u64) -> str { a.get_cloned(i) ?? "" }
+pub fn num(a: Vec<str>, i: u64, or: u64) -> u64 { std.num.parse_u64(arg(a, i)) ?? or }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    match arg(a, 0) {
+        "store" => store_one(num(a, 1, 2).to_u8(), num(a, 2, 5).to_u32(), arg(a, 3), num(a, 4, 4000000)),
+        "store-bugs" => store_bugs(),
+        "store-walks" => store_walks(num(a, 1, 20000), num(a, 2, 80)),
+        "lineage" => lineage(num(a, 1, 7).to_u8()),
+        "rules" => rules(),
+        "conflicts" => say(ids.conflicts.run()),
+        "count" => {
+            for n in [10000u64, 100000, 1000000] { say(ids.counting.branch_cost(n)) }
+            for n in [10000u64, 100000, 400000] { say(ids.counting.merge_cost(n, [(10, 10), (100, 100), (1000, 1000), (10, 1000)])) }
+            say(ids.counting.compaction_cost(1000000, 5))
+        },
+        "expand" => say(ids.expand.run(num(a, 1, 1000))),
+        "agree" => say(ids.counting.agree(num(a, 1, 2000))),
+        "clusters" => clusters(),
+        _ => { say("unknown command\n"); return 2 },
+    }
+    0
+}
+
+priv fn store_one(v: u8, p: u32, flags: str, lim: u64) needs { std.sys.Stdio } {
+    let m = ids.store.Store { max_ver: v, parts: p, pins: flags.contains("r"), purges: flags.contains("p"), failovers: flags.contains("f"), cleanup: flags.contains("c"), bug: .None }
+    let t0 = std.perf.now_ns()
+    let r = verify.spec<ids.store.Store, ids.store.State, ids.store.Act>(m).try_explore(.{ name: "store", max_states: .Some(lim) })
+    say("store writes=$v parts=$p features=$flags: ${show_proof(r.verdict)} ms=${(std.perf.now_ns() - t0) / 1000000}\n")
+    // How often each action was available, so an action that never ran can't go unnoticed.
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let acts: Vec<ids.store.Act> = []
+    for i in 0..r.space.states_len() {
+        let .Some(s) = r.space.get_cloned(i) else { break }
+        acts.clear()
+        verify.Model.actions(m, s, mut acts)
+        for x in acts {
+            let n = ids.store.kind(x)
+            let at = names.len()
+            for j in 0..names.len() { if names[j] == n { at = j; break } }
+            if at == names.len() { names.push(n); counts.push(0) }
+            counts[at] += 1
+        }
+    }
+    let line = "  actions:"
+    for j in 0..names.len() { line.push(" ${names[j]}=${counts[j]}") }
+    say("$line\n")
+}
+
+priv fn store_bugs() needs { std.sys.Stdio } {
+    let bugs: Vec<ids.store.Bug> = [
+        .CleanupForgetsBranch, .CleanupForgetsMergeBase, .CleanupForgetsRunningJob, .CleanupForgetsRetained,
+        .CounterPerBranch, .ReuseDeadNumbers, .CompactionRevivesDeletes, .BranchNameReused,
+        .PurgeLeavesJobRunning, .PurgeSkipsRetained, .PurgeIgnoresPausedWriter,
+        .PausedWriterOverwrites, .PausedWriterRetries, .PausedWriterSweeps, .MergeOfStaleHead, .MergeForgetsMask,
+    ]
+    for b in bugs {
+        // Without clean-up, the paused-writer bugs show their effect on data, not on deleted parts.
+        let quiet = b is .PausedWriterOverwrites | .PausedWriterRetries
+        let m = ids.store.Store { max_ver: 3, parts: 5, pins: true, purges: !quiet, failovers: true, cleanup: !quiet, bug: b }
+        let r = verify.spec<ids.store.Store, ids.store.State, ids.store.Act>(m).try_explore(.{ name: "store", max_states: .Some(3000000) })
+        say("${std.text.show(b)}: ${show_proof(r.verdict)}\n")
+    }
+}
+
+pub fn show_proof<A: std.Show>(p: verify.Proof<A>) -> str {
+    match p {
+        .Proved { stats } => match stats {
+            .Graph { states, edges, depth, .. } => "complete, states=$states edges=$edges depth=$depth",
+            _ => "other",
+        },
+        .Bounded { states, edges, depth, .. } => "stopped early, states=$states edges=$edges depth=$depth",
+        .Violated { id, witness, .. } => {
+            let s = "violated ${id.text()}\n"
+            if witness is .Trace { steps, .. } { for x in steps { s.push("    ${std.text.show(x)}\n") } }
+            s
+        },
+        .Unknown { detail, .. } => "unknown $detail",
+        _ => "other",
+    }
+}
+
+priv fn lineage(n: u8) needs { std.sys.Stdio } {
+    let rules: Vec<ids.lineage.Rule> = [.ParentChild, .AnyPair, .AnyPairFirstBase, .AnyPairOldVersion, .NeverMoveBase, .BaseIsTargetResult]
+    let shapes: Vec<ids.lineage.Shape> = [.Star, .Chain]
+    for r in rules { for h in shapes {
+        let m = ids.lineage.Lineage { shape: h, rule: r, commits: n }
+        let p = verify.spec<ids.lineage.Lineage, ids.lineage.State, ids.lineage.Act>(m).try_explore(.{ name: "lineage", max_states: .Some(4000000) })
+        say("lineage commits=$n ${std.text.show(r)} ${std.text.show(h)}: ${show_proof(p.verdict)}\n")
+    } }
+}
+
+priv fn rules() needs { std.sys.Stdio } {
+    let bugs: Vec<ids.rules.Bug> = [.None, .NoRevalidation, .ForgetsReverseLinks, .ForgetsUniqueness, .ForgetsRequiredLinks, .ForgetsLimit, .IgnoresOntologyChange, .LastWriterWins]
+    say("valid graphs: ${ids.rules.graphs().len()}\n")
+    for b in bugs {
+        let m = ids.rules.Rules { bug: b }
+        let sp = verify.spec<ids.rules.Rules, ids.rules.State, ids.rules.Act>(m)
+        let r = sp.try_explore(.{ name: "rules", max_states: .Some(6000000) })
+        say("rules ${std.text.show(b)}: ${show_proof(r.verdict)}\n")
+        let n = r.space.states_len()
+        if b is .None {
+            let c = [0u64; 4]
+            for i in 0..n { if r.space.get_cloned(i) is .Some(s) && s.phase == 2 { c[s.verdict.to_u64()] += 1 } }
+            say("  merges: conflicting edits=${c[1]}, no conflicting edit but breaks a rule=${c[2]}, committed=${c[3]}\n")
+        }
+        if r.verdict is .Violated { witness, .. } && witness is .Trace { steps, .. } {
+            // The trace names the source and target. Any base that breaks with them will do.
+            let source: u32 = 0
+            let target: u32 = 0
+            for x in steps { match x { .Source { graph } => { source = graph }, .Merge { target: t } => { target = t } } }
+            for base in ids.rules.graphs() {
+                let g = ids.rules.merge(m, base, source, target)
+                let broken: Vec<verify.FailureId> = []
+                verify.Model.check(m, ids.rules.State { phase: 2, base, source, target, merged: g.0, verdict: g.1 }, mut broken)
+                if broken.len() == 0 { continue }
+                say("    base:   ${ids.rules.words(base)}\n    source: ${ids.rules.words(source)}\n    target: ${ids.rules.words(target)}\n    merged: ${ids.rules.words(g.0)}\n")
+                break
+            }
+        }
+    }
+}
+
+priv fn clusters() needs { std.sys.Stdio } {
+    let bugs: Vec<ids.clusters.Bug> = [.None, .SplitsInPlace, .NumbersPerBranch, .SplitForgetsNewWrites, .SplitRevivesDeletes, .MergeKeepsSourceEntries, .MoveLeavesNoEntry]
+    for b in bugs {
+        let m = ids.clusters.Clusters { bug: b }
+        let r = verify.spec<ids.clusters.Clusters, ids.clusters.State, ids.clusters.Act>(m).try_explore(.{ name: "clusters", max_states: .Some(6000000) })
+        say("clusters ${std.text.show(b)}: ${show_proof(r.verdict)}\n")
+    }
+}
+
+/// Random long histories at the largest bounds the model can hold. Evidence, not an exhaustive check.
+priv fn store_walks(trials: u64, steps: u64) needs { std.sys.Stdio } {
+    let m = ids.store.Store { max_ver: 4, parts: 8, pins: true, purges: true, failovers: true, cleanup: true, bug: .None }
+    let p = verify.spec<ids.store.Store, ids.store.State, ids.store.Act>(m).try_campaign(.{ name: "walks", seed: 4, trials, max_steps: steps })
+    match p {
+        .Sampled { accepted, rejected, .. } => say("store random walks writes=4 parts=8 all features: passed=$accepted rejected=$rejected max_steps=$steps\n"),
+        .Violated { id, detail, .. } => say("store random walks: violated ${id.text()} $detail\n"),
+        _ => say("store random walks: undecided\n"),
+    }
+}

@@ -1,0 +1,138 @@
+/// Ten merge conflicts that a team keeping a company graph could meet, and one clean merge.
+namespace ids.conflicts
+
+pub fn onto(version: str, max_jobs: u64, need_source: bool) -> ids.graphdb.Onto {
+    let req: Vec<ids.graphdb.PropRule> = [ids.graphdb.PropRule { kind: "person", name: "name" }, ids.graphdb.PropRule { kind: "company", name: "name" }]
+    if need_source { req.push(ids.graphdb.PropRule { kind: "company", name: "source" }) }
+    ids.graphdb.Onto {
+        version: version.clone(),
+        rels: [
+            ids.graphdb.RelRule { name: "works_at", from: "person", to: "company", max: max_jobs, min: 0 },
+            ids.graphdb.RelRule { name: "owned_by", from: "company", to: "person", max: 9, min: 1 },
+        ],
+        required: req,
+        unique: [ids.graphdb.PropRule { kind: "person", name: "email" }, ids.graphdb.PropRule { kind: "company", name: "lei" }],
+    }
+}
+
+/// `props` is `name=value; name=value`.
+pub fn ent(kind: str, key: str, props: str) -> ids.graphdb.Rec {
+    let r = ids.graphdb.Rec { id: 0, key: "$kind:$key", kind: kind.clone() }
+    fill(mut r, props)
+    r
+}
+
+priv fn fill(mut r: ids.graphdb.Rec, props: str) {
+    if props.len() == 0 { return }
+    for p in props.split("; ") {
+        let q = p.split("=")
+        ids.graphdb.set_prop(mut r, q[0], q[1])
+    }
+}
+
+pub fn rel(db: ids.graphdb.Db, h: u64, from: str, name: str, to: str, props: str) -> ids.graphdb.Rec {
+    let n: u64 = 0
+    let a: u64 = if ids.graphdb.find(db, h, from, mut n) is .Some(x) { x.id } else { 0 }
+    let b: u64 = if ids.graphdb.find(db, h, to, mut n) is .Some(x) { x.id } else { 0 }
+    assert a != 0 && b != 0
+    let r = ids.graphdb.Rec { id: 0, key: "$from -$name-> $to", kind: name.clone(), rel: name.clone(), from: a, to: b }
+    fill(mut r, props)
+    r
+}
+
+priv fn get(db: ids.graphdb.Db, h: u64, key: str) -> ids.graphdb.Rec {
+    let n: u64 = 0
+    let r = ids.graphdb.find(db, h, key, mut n)
+    assert r is .Some(_)
+    r ?? ids.graphdb.Rec { id: 0, key: "", kind: "" }
+}
+
+/// One edit: `set KEY | props`, `type KEY | kind`, `del KEY`, `add KIND KEY | props`,
+/// `link FROM NAME TO | props`.
+priv fn edit(mut db: ids.graphdb.Db, h: u64, line: str) -> u64 {
+    let halves = line.split(" | ")
+    let w = halves[0].split(" ")
+    let arg = if halves.len() > 1 { halves[1].clone() } else { "" }
+    let o = db.layers[h].onto
+    match w[0] {
+        "set" => {
+            let r = get(db, h, halves[0].replace("set ", ""))
+            fill(mut r, arg)
+            ids.graphdb.commit(mut db, h, [r], [], o)
+        },
+        "type" => {
+            let r = get(db, h, w[1])
+            r.kind = arg
+            ids.graphdb.commit(mut db, h, [r], [], o)
+        },
+        "del" => {
+            let id = get(db, h, halves[0].replace("del ", "")).id
+            ids.graphdb.commit(mut db, h, [], [id], o)
+        },
+        "add" => ids.graphdb.commit(mut db, h, [ent(w[1], w[2], arg)], [], o),
+        "link" => {
+            let r = rel(db, h, w[1], w[2], w[3], arg)
+            ids.graphdb.commit(mut db, h, [r], [], o)
+        },
+        "ontology" => {
+            db.ontos.push(onto("v2", 1, true))
+            let r = get(db, h, "company:acme")
+            fill(mut r, "source=companies house")
+            let r2 = get(db, h, "company:globex")
+            fill(mut r2, "source=sec filing")
+            ids.graphdb.commit(mut db, h, [r, r2], [], db.ontos.len() - 1)
+        },
+        _ => h,
+    }
+}
+
+struct Case { title: str, source: Vec<str>, target: Vec<str> }
+
+priv fn cases() -> Vec<Case> {
+    [
+        Case { title: "Two agents correct the same job title", source: ["set person:ana | title=Chief Risk Officer"], target: ["set person:ana | title=Head of Compliance"] },
+        Case { title: "One side deletes a duplicate, the other enriches it", source: ["del person:cy"], target: ["set person:cy | phone=+33 1 55 00 12"] },
+        Case { title: "Both sides create the same company with different facts", source: ["add company initech | name=Initech; country=US", "link company:initech owned_by person:bo"], target: ["add company initech | name=Initech; country=IE", "link company:initech owned_by person:ana"] },
+        Case { title: "Each side finds a different employer for the same person", source: ["link person:cy works_at company:acme"], target: ["link person:cy works_at company:globex"] },
+        Case { title: "One side removes a dissolved company, the other adds an employee to it", source: ["del company:hooli -owned_by-> person:ana", "del company:hooli"], target: ["link person:cy works_at company:hooli"] },
+        Case { title: "The same email is given to two different people", source: ["set person:bo | email=info@acme.com"], target: ["set person:cy | email=info@acme.com"] },
+        Case { title: "Each side removes a different owner, which leaves none", source: ["del company:acme -owned_by-> person:ana"], target: ["del company:acme -owned_by-> person:bo"] },
+        Case { title: "One side corrects a type, the other links to it as before", source: ["del company:hooli -owned_by-> person:ana", "type company:hooli | venue"], target: ["link person:cy works_at company:hooli"] },
+        Case { title: "A stricter ontology meets a record written under the old one", source: ["ontology", "set company:hooli | source=press release"], target: ["add company umbrella | name=Umbrella", "link company:umbrella owned_by person:cy"] },
+        Case { title: "Access to a relation is narrowed on one side and widened on the other", source: ["set person:ana -works_at-> company:acme | readers=legal"], target: ["set person:ana -works_at-> company:acme | readers=legal, sales, partners"] },
+        Case { title: "Clean merge: different properties of one person", source: ["set person:ana | title=Chief Risk Officer"], target: ["set person:ana | phone=+44 20 7946 0"] },
+    ]
+}
+
+pub fn run() -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in cases() {
+        i += 1
+        let db = ids.graphdb.new_db(onto("v1", 1, false))
+        let h = ids.graphdb.commit(mut db, 0, [
+            ent("person", "ana", "name=Ana Silva; title=Risk Lead; email=ana@acme.com"), ent("person", "bo", "name=Bo Lind"), ent("person", "cy", "name=Cy Young"),
+            ent("company", "acme", "name=Acme; lei=5493001"), ent("company", "globex", "name=Globex"), ent("company", "hooli", "name=Hooli"),
+        ], [], 0)
+        for l in ["link person:ana works_at company:acme | readers=legal, sales", "link company:acme owned_by person:ana", "link company:acme owned_by person:bo", "link company:globex owned_by person:bo", "link company:hooli owned_by person:ana"] { h = edit(mut db, h, l) }
+        assert ids.graphdb.full_check(db, h)
+        let s = h
+        let t = h
+        for e in c.source { s = edit(mut db, s, e) }
+        for e in c.target { t = edit(mut db, t, e) }
+        let p = ids.graphdb.fork_pair(h)
+        let sv = ids.graphdb.full_check(db, s)
+        let tv = ids.graphdb.full_check(db, t)
+        let r = ids.graphdb.merge(mut db, mut p, 1, s, t, false)
+        out.push("$i. ${c.title}\n")
+        for e in c.source { out.push("    source edit  $e\n") }
+        for e in c.target { out.push("    target edit  $e\n") }
+        out.push("    valid alone  source ${yes(sv)}, target ${yes(tv)}\n\n")
+        for x in r.conflicts { out.push(ids.graphdb.render(x)) }
+        if r.conflicts.len() == 0 { out.push("MERGED    ${r.changes} changed record\n") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn yes(b: bool) -> str { if b { "yes" } else { "no" } }

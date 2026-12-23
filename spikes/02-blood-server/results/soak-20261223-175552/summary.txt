@@ -1,0 +1,5 @@
+SUMMARY {"passed": true, "checks": {"server_alive": true, "answers_checked": true, "no_wrong_answers": true, "no_http_errors": true, "no_lost_connections": true, "memory_flat": true, "open_files_flat": true}, "counts": {"ok": 133901, "wrong": 0, "http": 0, "conn": 0, "abuse": 1481}, "anon_kb_first_last": [3792, 3800], "anon_kb_max": 3800, "fds_first_last": [23, 22], "p99_ms_first_last": [10.0, 12.0], "qps_first_last": [1239.0, 1047.0]}
+load checks: pass
+clean shutdown: pass (exit 0, 692 ms)
+nothing left behind: pass
+RESULT: PASS

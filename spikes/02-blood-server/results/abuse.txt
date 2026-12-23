@@ -1,0 +1,29 @@
+conns=12 {'200': 7808} ok/s=976 p50=12ms p99=31ms anon_kb=3768 fds=7
+conns=64 {'200': 9261} ok/s=1158 p50=56ms p99=69ms anon_kb=4024 fds=7
+conns=128 {'503': 9940, '200': 8394} ok/s=1049 p50=62ms p99=71ms anon_kb=4084 fds=7
+conns=400 {'503': 51724, '200': 8148} ok/s=1018 p50=63ms p99=75ms anon_kb=4316 fds=7
+conns=1000 {'after send IncompleteReadError': 28616, '503': 34250, '200': 7118} ok/s=890 p50=90ms p99=145ms anon_kb=4428 fds=7
+conns=12 {'200': 7510} ok/s=939 p50=12ms p99=16ms anon_kb=4428 fds=7
+SIGTERM with 48 connections busy: exit 0 after 44 ms; before {'200': 3168}
+conns=48 {'200': 3216, 'connect ConnectionRefusedError': 6, 'after send ConnectionResetError': 42} ok/s=536 p50=45ms p99=51ms anon_kb=None fds=None
+server said: ['listening on 7790 with 6 workers', 'clean shutdown', '']
+first request {'200 +close': 48} exit 0 159 ms ['clean shutdown', '']
+keep-alive reused {'200 +close': 34, 'ConnectionResetError': 14} exit 0 110 ms ['clean shutdown', '']
+first request {'200 +close': 48} exit 0 183 ms ['clean shutdown', '']
+keep-alive reused {'200 +close': 46, 'ConnectionResetError': 2} exit 0 163 ms ['clean shutdown', '']
+first request {'200': 6, '200 +close': 42} exit 0 140 ms ['clean shutdown', '']
+keep-alive reused {'200': 6, '200 +close': 42} exit 0 133 ms ['clean shutdown', '']
+first request {'200': 6, '200 +close': 42} exit 0 141 ms ['clean shutdown', '']
+keep-alive reused {'200': 6, '200 +close': 42} exit 0 116 ms ['clean shutdown', '']
+server CPU for 60 answered searches: 0.97 s; for 60 abandoned ones: 0.71 s
+1025 byte body: b'HTTP/1.1 413 Content Too Large'
+3000000 byte body: b'HTTP/1.1 413 Content Too Large'
+exit 0
+server CPU for 60 answered searches: 0.87 s; for 60 abandoned ones: 0.69 s
+1025 byte body: b'HTTP/1.1 413 Content Too Large'
+3000000 byte body: b'HTTP/1.1 413 Content Too Large'
+exit 0
+server CPU for 60 answered searches: 0.92 s; for 60 abandoned ones: 0.71 s
+1025 byte body: b'HTTP/1.1 413 Content Too Large'
+3000000 byte body: b'HTTP/1.1 413 Content Too Large'
+exit 0

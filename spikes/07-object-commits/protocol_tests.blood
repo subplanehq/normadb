@@ -1,0 +1,101 @@
+namespace commits.tests
+
+test "2,000 random schedules keep every invariant and reach the hard cases" {
+    let sum = commits.Stats {}
+    for s in 0u64..2000 {
+        let t: std.Tape = std.tape.fresh(s)
+        let w = commits.run(mut t, commits.Fault.None, 500)
+        assert (w.broken ?? "") == ""
+        sum.add(w.stats)
+    }
+    assert sum.lost_after_success > 0 && sum.late_head_refused > 0 && sum.late_data_landed > 0
+    assert sum.resolved > 0 && sum.resent > 0 && sum.takeovers > 0 && sum.fenced > 0
+    assert sum.deleted > 0 && sum.repeat > 0 && sum.expired > 0 && sum.folds > 0
+    assert sum.replayed > 0 && sum.reported > 0
+}
+
+/// `blood test --seeds START:COUNT` widens this.
+test "a random schedule keeps every invariant" (seed: u64) {
+    let t: std.Tape = std.tape.fresh(seed)
+    let w = commits.run(mut t, commits.Fault.None, 700)
+    assert (w.broken ?? "") == ""
+}
+
+test "every deliberate mistake breaks the rule it should" {
+    for m in commits.MISTAKES {
+        let (_, hits, _) = commits.hunt(m.fault, m.rule, 4000, 500)
+        std.test.assert_eq("${m.fault} caught", hits > 0, true)
+    }
+}
+
+test "a crash at every step loses nothing and repeats nothing" {
+    let (runs, bad) = commits.crash_sweep(commits.Fault.None)
+    assert runs == commits.CRASH_STEPS * 12
+    assert bad == 0
+}
+
+test "the crash script ends before the sweep does" {
+    let w = commits.crash_run(commits.Fault.None, 1_000_000, 0, true, false)
+    assert w.points < commits.CRASH_STEPS && w.points >= 28
+    assert w.stats.folds == 1 && w.stats.crashes == 0
+}
+
+test "the crash sweep notices mistakes too" {
+    let (_, early) = commits.crash_sweep(commits.Fault.AckOnUpload)
+    let (_, forgot) = commits.crash_sweep(commits.Fault.ForgetIds)
+    assert early > 0 && forgot > 0
+}
+
+/// Flaw S1: a competing takeover on the way must not end in an endless duel.
+test "a claimant that lost to a higher epoch stops" {
+    let w = commits.World.new(commits.Fault.None, 2)
+    commits.boot(mut w, 0)
+    commits.boot(mut w, 1)
+    for _ in 0..40 {
+        if w.msgs.len() > 0 { commits.deliver(mut w, 0, false, false, false) }
+        if w.replies.len() > 0 { commits.hand_over(mut w, 0) }
+    }
+    assert w.msgs.len() == 0 && w.replies.len() == 0
+    assert (w.broken ?? "") == ""
+    assert w.nodes[0].serving() != w.nodes[1].serving()
+}
+
+/// Pass mark 2, spelled out: writer 0 has a head write in flight and is paused. Writer 1 takes
+/// over and commits. Then the old request lands and writer 0 wakes up.
+test "a paused writer can't commit after a takeover, and its write is applied once" {
+    let w = commits.World.new(commits.Fault.None, 2)
+    for id in 1u64..3 {
+        w.requests.push(commits.Request { write: commits.Write { id, base: 0, fast: false }, issued: false, answer: commits.Answer.None, fast: false })
+    }
+    pump(mut w, 0)
+    commits.client_send(mut w, 0, 0)
+    commits.start_batch(mut w, 0, false)
+    let old: Vec<commits.Msg> = std.mem.replace(mut w.msgs, [])
+    w.nodes[0].frozen_until = 1_000_000
+    pump(mut w, 1)
+    commits.client_send(mut w, 1, 1)
+    commits.start_batch(mut w, 1, true)
+    for _ in 0..4 {
+        commits.deliver(mut w, 0, false, false, false)
+        commits.hand_over(mut w, 0)
+        if w.msgs.len() == 0 { break }
+    }
+    assert w.rows == [2]
+    for m in old { w.msgs.push(commits.Msg { id: m.id, node: m.node, op: m.op.clone(), held: false }) }
+    commits.deliver(mut w, 0, false, false, false)
+    assert w.rows == [2] && w.stats.late_head_refused == 0
+    w.nodes[0].frozen_until = 0
+    commits.settle(mut w)
+    assert (w.broken ?? "") == ""
+    assert w.rows == [2, 1]
+    assert w.stats.fenced == 1 && w.requests[0].answer is commits.Answer.Confirmed
+}
+
+/// Boots node `n` and runs it until it serves.
+priv fn pump(mut w: commits.World, n: u64) {
+    commits.boot(mut w, n)
+    while w.msgs.len() > 0 {
+        commits.deliver(mut w, 0, false, false, false)
+        commits.hand_over(mut w, 0)
+    }
+}

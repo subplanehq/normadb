@@ -1,0 +1,105 @@
+/// A simulated object store. Each call runs one whole request atomically, the way S3 orders
+/// requests on one key. Delay, loss and duplication belong to the network in `sim.blood`.
+namespace commits
+
+/// The condition on a `PUT`.
+@derive(Copy, Eq)
+pub enum Cond {
+    Any,
+    /// `If-None-Match: *`
+    Absent,
+    /// `If-Match: <etag>`
+    Match(u64),
+}
+
+/// One request to the store.
+pub enum Op {
+    Put { key: str, body: Vec<u8>, cond: Cond },
+    /// Bytes `from..from + len`, cut at the end of the object.
+    Get { key: str, from: u64, len: u64 },
+    Del { key: str },
+    List { prefix: str },
+}
+
+/// What the caller sees. `Failed` and `Timeout` come from the network, never from `Store.run`.
+pub enum Rep {
+    Ok { etag: u64 },
+    Body { etag: u64, bytes: Vec<u8> },
+    Keys { keys: Vec<str> },
+    /// `412 Precondition Failed`
+    Refused,
+    /// `409 ConditionalRequestConflict`
+    Conflict,
+    /// `404 Not Found`
+    Missing,
+    /// `5xx`, whether or not the request was applied
+    Failed,
+    Timeout,
+}
+
+pub struct Object {
+    pub body: Vec<u8>,
+    pub etag: u64,
+    pub made: u64,
+}
+
+pub struct Store {
+    pub objects: Map<str, Object>,
+}
+
+pub fn Store.new() -> Store { Store { objects: Map.new() } }
+
+/// FNV-1a. It stands in for a content ETag and for a checksum.
+@overflow(wrap)
+pub fn sum(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3
+    }
+    h
+}
+
+/// The ETag is a function of the contents, as for S3 general purpose buckets. That is the
+/// harder case: equal contents have equal ETags.
+pub fn Store.run(mut s: Store, op: Op, now: u64) -> Rep {
+    match op {
+        Op.Put { key, body, cond } => {
+            let have: Option<u64> = match s.objects.get_view(key) {
+                .Some(o) => .Some(o.etag),
+                .None => .None,
+            }
+            let pass: bool = match cond {
+                Cond.Any => true,
+                Cond.Absent => have is .None,
+                Cond.Match(want) => {
+                    let .Some(got) = have else { return Rep.Missing }
+                    got == want
+                },
+            }
+            if !pass { return Rep.Refused }
+            let etag: u64 = sum(body)
+            s.objects.insert(key.clone(), Object { body: body.clone(), etag, made: now })
+            Rep.Ok { etag }
+        },
+        Op.Get { key, from, len } => match s.objects.get_view(key) {
+            .Some(o) => {
+                let end: u64 = std.num.min(o.body.len(), from.saturating_add(len))
+                let start: u64 = std.num.min(from, end)
+                Rep.Body { etag: o.etag, bytes: o.body.slice(start, end) }
+            },
+            .None => Rep.Missing,
+        },
+        Op.Del { key } => {
+            let _ = s.objects.remove(key)
+            Rep.Ok { etag: 0 }
+        },
+        Op.List { prefix } => {
+            let keys: Vec<str> = []
+            for k in s.objects.keys_view() {
+                if k.starts_with(prefix) { keys.push(k.clone()) }
+            }
+            keys.sort()
+            Rep.Keys { keys }
+        },
+    }
+}

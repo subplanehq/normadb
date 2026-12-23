@@ -1,0 +1,9 @@
+/// Spike 4 models and simulations. Disposable. Never promote into the engine.
+Package {
+    name: "ids"
+    version: "0.1.0"
+    entry: "ids.main"
+    deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

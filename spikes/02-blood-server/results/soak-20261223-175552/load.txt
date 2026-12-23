@@ -1,0 +1,25 @@
+t=5 qps=1178.0 p50=10.2 p99=11.1 anon_kb=3788 fds=22 {'ok': 5890, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 84}
+t=10 qps=1223.8 p50=9.7 p99=10.9 anon_kb=3788 fds=23 {'ok': 12009, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 137}
+t=15 qps=1237.8 p50=9.7 p99=10.0 anon_kb=3788 fds=22 {'ok': 18198, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 222}
+t=20 qps=1236.6 p50=9.7 p99=10.3 anon_kb=3792 fds=23 {'ok': 24381, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 271}
+t=25 qps=1240.2 p50=9.7 p99=10.0 anon_kb=3792 fds=22 {'ok': 30582, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 329}
+t=30 qps=1239.0 p50=9.7 p99=10.0 anon_kb=3792 fds=23 {'ok': 36777, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 421}
+t=35 qps=1240.2 p50=9.7 p99=10.0 anon_kb=3796 fds=23 {'ok': 42978, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 469}
+t=40 qps=1236.4 p50=9.7 p99=11.3 anon_kb=3796 fds=23 {'ok': 49160, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 539}
+t=45 qps=1190.0 p50=9.7 p99=12.6 anon_kb=3796 fds=22 {'ok': 55110, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 602}
+t=50 qps=1057.4 p50=11.4 p99=11.9 anon_kb=3796 fds=23 {'ok': 60397, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 668}
+t=55 qps=1058.8 p50=11.4 p99=11.9 anon_kb=3796 fds=23 {'ok': 65691, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 714}
+t=60 qps=1057.6 p50=11.4 p99=11.9 anon_kb=3796 fds=23 {'ok': 70979, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 776}
+t=65 qps=1054.2 p50=11.4 p99=12.0 anon_kb=3796 fds=22 {'ok': 76250, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 818}
+t=70 qps=1052.0 p50=11.4 p99=12.0 anon_kb=3796 fds=22 {'ok': 81510, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 915}
+t=75 qps=1053.0 p50=11.4 p99=12.0 anon_kb=3796 fds=23 {'ok': 86775, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 986}
+t=80 qps=1051.8 p50=11.4 p99=11.9 anon_kb=3796 fds=23 {'ok': 92034, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1054}
+t=85 qps=1048.8 p50=11.4 p99=12.0 anon_kb=3800 fds=23 {'ok': 97278, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1110}
+t=90 qps=1050.4 p50=11.4 p99=12.0 anon_kb=3800 fds=22 {'ok': 102530, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1155}
+t=95 qps=1050.0 p50=11.4 p99=11.9 anon_kb=3800 fds=22 {'ok': 107780, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1204}
+t=100 qps=1050.4 p50=11.4 p99=11.9 anon_kb=3800 fds=22 {'ok': 113032, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1244}
+t=105 qps=1047.0 p50=11.4 p99=12.0 anon_kb=3800 fds=23 {'ok': 118267, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1290}
+t=110 qps=1046.6 p50=11.5 p99=12.0 anon_kb=3800 fds=21 {'ok': 123500, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1379}
+t=115 qps=1047.8 p50=11.4 p99=12.0 anon_kb=3800 fds=23 {'ok': 128739, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1451}
+t=120 qps=1030.0 p50=11.4 p99=12.0 anon_kb=3800 fds=22 {'ok': 133889, 'wrong': 0, 'http': 0, 'conn': 0, 'abuse': 1478}
+SUMMARY {"passed": true, "checks": {"server_alive": true, "answers_checked": true, "no_wrong_answers": true, "no_http_errors": true, "no_lost_connections": true, "memory_flat": true, "open_files_flat": true}, "counts": {"ok": 133901, "wrong": 0, "http": 0, "conn": 0, "abuse": 1481}, "anon_kb_first_last": [3792, 3800], "anon_kb_max": 3800, "fds_first_last": [23, 22], "p99_ms_first_last": [10.0, 12.0], "qps_first_last": [1239.0, 1047.0]}

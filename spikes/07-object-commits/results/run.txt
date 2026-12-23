@@ -1,0 +1,4 @@
+2026-12-23T18:01:15+01:00
+blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)
+cold build: BLOOD_QUERY_V2_COLD=1, .blood and old binary deleted first
+$ sim seeds 0 1000000 700

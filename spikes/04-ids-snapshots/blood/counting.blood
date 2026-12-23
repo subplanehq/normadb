@@ -1,0 +1,290 @@
+/// Counts work instead of timing it: branch creation, merges at several sizes, and compaction.
+namespace ids.counting
+
+/// A tiny object store that counts requests and bytes.
+struct Bucket { objs: Map<str, Vec<u8>>, gets: u64, puts: u64, bytes_in: u64, bytes_out: u64, record_bytes: u64 }
+
+priv fn put(mut b: Bucket, name: str, move data: Vec<u8>) {
+    b.puts += 1
+    b.bytes_in += data.len()
+    if name.starts_with("part-") { b.record_bytes += data.len() }
+    b.objs.insert(name.clone(), data)
+}
+priv fn fetch(mut b: Bucket, name: str) -> Vec<u8> {
+    b.gets += 1
+    let v = b.objs.get_cloned(name) ?? []
+    b.bytes_out += v.len()
+    if name.starts_with("part-") { b.record_bytes += v.len() }
+    v
+}
+
+/// Writes `n` records of about 200 bytes in parts of 10,000, their manifest page and the root.
+/// Then creates a branch and reports what that took.
+pub fn branch_cost(n: u64) -> str {
+    let b = Bucket { objs: Map.new(), gets: 0, puts: 0, bytes_in: 0, bytes_out: 0, record_bytes: 0 }
+    let page = std.bytes.Bytes.new()
+    let parts: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let d = std.bytes.Bytes.with_capacity(2200000)
+        let from = i
+        while i < n && i < from + 10000 {
+            d.push_u64_le(i)
+            for _ in 0u64..24 { d.push_u64_le(i * 2654435761 + 7) }
+            i += 1
+        }
+        let name = "part-$parts"
+        page.push_str("$name $from ${i - from}\n")
+        put(mut b, name, std.bytes.Bytes.into_vec(move d))
+        parts += 1
+    }
+    let pb = page.len()
+    put(mut b, "manifest-1", std.bytes.Bytes.into_vec(move page))
+    let root = std.bytes.Bytes.new()
+    root.push_str("epoch 1\nnext_record $n\nbranch main 1 manifest-1\n")
+    put(mut b, "root", std.bytes.Bytes.into_vec(move root))
+    let total = b.bytes_in
+    b.gets = 0; b.puts = 0; b.bytes_in = 0; b.bytes_out = 0; b.record_bytes = 0
+    let r = std.bytes.Bytes.new()
+    r.push_bytes(fetch(mut b, "root"))
+    r.push_str("branch agent-7 2 manifest-1 base manifest-1\n")
+    put(mut b, "root", std.bytes.Bytes.into_vec(move r))
+    "branch records=$n parts=$parts stored_bytes=$total manifest_page_bytes=$pb: read ${b.gets} object, ${b.bytes_out} bytes. Wrote ${b.puts} object, ${b.bytes_in} bytes. Record bytes read or written: ${b.record_bytes}\n"
+}
+
+/// People and companies, with one hub company that employs half of everyone.
+priv fn build(n: u64) -> (ids.graphdb.Db, u64) {
+    let db = ids.graphdb.new_db(ids.conflicts.onto("v1", 2, false))
+    let recs: Vec<ids.graphdb.Rec> = []
+    let firms = n / 10
+    // Numbers are given in order, so they can be worked out here.
+    for i in 0..firms { recs.push(ids.conflicts.ent("company", "c$i", "name=C$i")) }
+    let people = n / 2
+    for i in 0..people { recs.push(ids.conflicts.ent("person", "p$i", "name=P$i; email=p$i@x.org")) }
+    for i in 0..people {
+        let c = if i % 2 == 0 { 0 } else { i % firms }
+        recs.push(ids.graphdb.Rec { id: 0, key: "person:p$i -works_at-> company:c$c", kind: "works_at", rel: "works_at", from: firms + i + 1, to: c + 1 })
+    }
+    for i in 0..firms { recs.push(ids.graphdb.Rec { id: 0, key: "company:c$i -owned_by-> person:p$i", kind: "owned_by", rel: "owned_by", from: i + 1, to: firms + i + 1 }) }
+    let h = ids.graphdb.commit(mut db, 0, move recs, [], 0);
+    (db, h)
+}
+
+/// The source edits `d` people and gives half of them a second job at the hub. The target edits
+/// `target` other people.
+pub fn merge_cost(n: u64, sizes: Vec<(u64, u64)>) -> str {
+    let out = ""
+    let made = build(n)
+    let db = made.0
+    let h = made.1
+    let k: u64 = 0
+    for z in sizes {
+        let d = z.0
+        let p = ids.graphdb.fork_pair(h)
+        let s: Vec<ids.graphdb.Rec> = []
+        let t: Vec<ids.graphdb.Rec> = []
+        for i in 0..d {
+            // Odd people work at an ordinary company, so a job at the hub is new to them.
+            let who = "person:p${i * 2 + 1}"
+            let x = ids.graphdb.find(db, h, who, mut k)
+            if x is .Some(r) { ids.graphdb.set_prop(mut r, "title", "T$i"); s.push(r) }
+            if i % 2 == 0 { s.push(ids.conflicts.rel(db, h, who, "works_at", "company:c0", "")) }
+        }
+        for i in 0..z.1 {
+            let y = ids.graphdb.find(db, h, "person:p${i * 2}", mut k)
+            if y is .Some(r) { ids.graphdb.set_prop(mut r, "phone", "$i"); t.push(r) }
+        }
+        let sh = ids.graphdb.commit(mut db, h, move s, [], 0)
+        let th = ids.graphdb.commit(mut db, h, move t, [], 0)
+        let r = ids.graphdb.merge(mut db, mut p, 1, sh, th, false)
+        assert r.conflicts.len() == 0
+        out.push("merge records=${db.layers[h].recs.len()} source_changes=${r.changes} target_changes=${z.1} lookups=${r.lookups} per_source_change=${r.lookups / r.changes}.${r.lookups * 10 / r.changes % 10}\n")
+    }
+    out
+}
+
+priv fn rnd(mut s: u64, n: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    (s >> 11) % n
+}
+
+/// One random edit that keeps the branch valid, or no edit.
+priv fn random_edit(mut db: ids.graphdb.Db, h: u64, mut z: u64) -> u64 {
+    let o = db.layers[h].onto
+    let n: u64 = 0
+    let kind = rnd(mut z, 9)
+    let p = "person:p${rnd(mut z, 5)}"
+    let c = "company:c${rnd(mut z, 4)}"
+    let puts: Vec<ids.graphdb.Rec> = []
+    let dels: Vec<u64> = []
+    let onto = o
+    let x = ids.graphdb.find(db, h, p, mut n)
+    let y = ids.graphdb.find(db, h, c, mut n)
+    if kind == 0 {
+        if x is .Some(r) { ids.graphdb.set_prop(mut r, "email", "e${rnd(mut z, 4)}@x.org"); puts.push(r) } else { puts.push(ids.graphdb.Rec { id: 0, key: p, kind: "person", props: [ids.graphdb.Prop { name: "name", value: "new" }] }) }
+    } else if kind == 1 {
+        if x is .Some(r) { ids.graphdb.set_prop(mut r, "title", "t${rnd(mut z, 3)}"); puts.push(r) }
+    } else if kind == 2 {
+        if y is .None && x is .Some(r) {
+            // A company needs an owner, so both arrive in one commit.
+            let id = db.next
+            db.next += 1
+            puts.push(ids.graphdb.Rec { id, key: c.clone(), kind: "company", props: [ids.graphdb.Prop { name: "name", value: "n${rnd(mut z, 2)}" }] })
+            puts.push(ids.graphdb.Rec { id: 0, key: "$c -owned_by-> $p", kind: "owned_by", rel: "owned_by", from: id, to: r.id })
+        }
+    } else if kind == 3 || kind == 4 || kind == 5 {
+        let name = if kind == 5 { "owned_by" } else { "works_at" }
+        let from = if kind == 5 { c.clone() } else { p.clone() }
+        let to = if kind == 5 { p.clone() } else { c.clone() }
+        let key = "$from -$name-> $to"
+        if ids.graphdb.find(db, h, key, mut n) is .Some(r) { dels.push(r.id) } else if x is .Some(_) && y is .Some(_) { puts.push(ids.conflicts.rel(db, h, from, name, to, "")) }
+    } else if kind == 6 || kind == 7 {
+        // Delete an entity with all its relations.
+        let gone = if kind == 6 { x } else { y }
+        if gone is .Some(r) {
+            dels.push(r.id)
+            for id in ids.graphdb.live(db, h) { if ids.graphdb.rec(db, h, id, mut n) is .Some(q) && q.rel.len() > 0 && (q.from == r.id || q.to == r.id) { dels.push(id) } }
+        }
+    } else if rnd(mut z, 4) == 0 {
+        db.ontos.push(ids.conflicts.onto("v${db.ontos.len()}", 1 + rnd(mut z, 2), false))
+        onto = db.ontos.len() - 1
+    }
+    if puts.len() == 0 && dels.len() == 0 && onto == o { return h }
+    let m = ids.graphdb.commit(mut db, h, move puts, dels, onto)
+    if !ids.graphdb.full_check(db, m) { return h }
+    m
+}
+
+/// Random histories of edits and merges in both directions, each merge checked against a full scan.
+pub fn agree(histories: u64) -> str {
+    let z: u64 = 88172645463325252
+    let merged: u64 = 0
+    let edits: u64 = 0
+    let broken: u64 = 0
+    let wrong: u64 = 0
+    let told = false
+    let note = ""
+    for _ in 0..histories {
+        let db = ids.graphdb.new_db(ids.conflicts.onto("v0", 2, false))
+        let h: u64 = 0
+        for _ in 0u64..20 { h = random_edit(mut db, h, mut z) }
+        let heads: Vec<u64> = [h, h]
+        let p = ids.graphdb.fork_pair(h)
+        for _ in 0u64..6 {
+            for b in 0u64..2 { for _ in 0..rnd(mut z, 7) { heads[b] = random_edit(mut db, heads[b], mut z) } }
+            let from = rnd(mut z, 2)
+            let base = p.base
+            let old = heads[1 - from]
+            let r = ids.graphdb.merge(mut db, mut p, from, heads[from], old, true)
+            let clash = oracle_clash(db, base, heads[from], old)
+            if r.audit is .Some(ok) {
+                if clash || ok != (r.conflicts.len() == 0) { wrong += 1 }
+                if ok { merged += 1; if !oracle_same(db, base, heads[from], old, r.head) { wrong += 1 } } else { broken += 1 }
+            } else {
+                edits += 1
+                if !clash { wrong += 1 }
+            }
+            if wrong > 0 && !told {
+                told = true
+                note.push("first disagreement: audit=${std.text.show(r.audit is .Some(true))} audited=${std.text.show(r.audit is .Some(_))} clash=${std.text.show(clash)} conflicts=${r.conflicts.len()}\n")
+                for x in r.conflicts { note.push(ids.graphdb.render(x)) }
+                note.push(dump(db, base, heads[from], old, r.head))
+            }
+            heads[1 - from] = r.head
+        }
+    }
+    "random histories=$histories merges=${merged + edits + broken}: committed=$merged conflicting_edits=$edits broke_a_rule=$broken disagreements_with_full_scan=$wrong\n$note"
+}
+
+priv fn keys(db: ids.graphdb.Db, h: u64, mut out: Set<str>) {
+    let n: u64 = 0
+    for id in ids.graphdb.live(db, h) { if ids.graphdb.rec(db, h, id, mut n) is .Some(r) { let _ = out.insert(r.key) } }
+}
+
+/// Records that aren't the same everywhere, for a failure report.
+priv fn dump(db: ids.graphdb.Db, b: u64, s: u64, t: u64, m: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let all: Set<str> = Set.new()
+    keys(db, b, mut all); keys(db, s, mut all); keys(db, t, mut all); keys(db, m, mut all)
+    for k in all.items_view() {
+        let z = ids.graphdb.find(db, b, k, mut n)
+        let x = ids.graphdb.find(db, s, k, mut n)
+        let y = ids.graphdb.find(db, t, k, mut n)
+        let g = ids.graphdb.find(db, m, k, mut n)
+        if eq(x, z) && eq(y, z) && eq(g, z) { continue }
+        out.push("  $k base=${brief(z)} source=${brief(x)} target=${brief(y)} result=${brief(g)}\n")
+    }
+    out.push("  ontologies ${db.layers[b].onto} ${db.layers[s].onto} ${db.layers[t].onto}\n")
+    out
+}
+
+priv fn brief(r: Option<ids.graphdb.Rec>) -> str {
+    if r is .Some(x) { "#${x.id}[${ids.graphdb.prop(x, "name")},${ids.graphdb.prop(x, "email")},${ids.graphdb.prop(x, "title")}]" } else { "-" }
+}
+
+priv fn eq(a: Option<ids.graphdb.Rec>, b: Option<ids.graphdb.Rec>) -> bool {
+    match a { .None => b is .None, .Some(x) => if b is .Some(y) { ids.graphdb.same(x, y) } else { false } }
+}
+
+priv fn val(r: Option<ids.graphdb.Rec>, name: str) -> str { if r is .Some(x) { ids.graphdb.prop(x, name) } else { "" } }
+
+/// Whether any property, record or ontology was changed differently on both sides.
+priv fn oracle_clash(db: ids.graphdb.Db, b: u64, s: u64, t: u64) -> bool {
+    let n: u64 = 0
+    let bo = db.layers[b].onto
+    if db.layers[s].onto != bo && db.layers[t].onto != bo && db.layers[s].onto != db.layers[t].onto { return true }
+    let all: Set<str> = Set.new()
+    keys(db, b, mut all); keys(db, s, mut all); keys(db, t, mut all)
+    for k in all.items_view() {
+        let x = ids.graphdb.find(db, s, k, mut n)
+        let y = ids.graphdb.find(db, t, k, mut n)
+        let z = ids.graphdb.find(db, b, k, mut n)
+        if eq(x, z) || eq(y, z) || eq(x, y) { continue }
+        if x is .None || y is .None { return true }
+        for p in ["name", "email", "title"] {
+            let v = val(z, p)
+            if val(x, p) != v && val(y, p) != v && val(x, p) != val(y, p) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the merged snapshot is the three-way result for every record.
+priv fn oracle_same(db: ids.graphdb.Db, b: u64, s: u64, t: u64, m: u64) -> bool {
+    let n: u64 = 0
+    let all: Set<str> = Set.new()
+    keys(db, b, mut all); keys(db, s, mut all); keys(db, t, mut all); keys(db, m, mut all)
+    for k in all.items_view() {
+        let x = ids.graphdb.find(db, s, k, mut n)
+        let y = ids.graphdb.find(db, t, k, mut n)
+        let z = ids.graphdb.find(db, b, k, mut n)
+        let g = ids.graphdb.find(db, m, k, mut n)
+        if eq(x, z) { if !eq(g, y) { return false }; continue }
+        if eq(y, z) { if !eq(g, x) { return false }; continue }
+        for p in ["name", "email", "title"] {
+            let want = if val(x, p) != val(z, p) { val(x, p) } else { val(y, p) }
+            if val(g, p) != want { return false }
+        }
+    }
+    true
+}
+
+/// How many index entries outside the compacted parts must change when 10 of 100 parts are
+/// compacted, if entries hold positions instead of record numbers.
+pub fn compaction_cost(n: u64, links: u64) -> str {
+    let z: u64 = 7
+    let outside: u64 = 0
+    let total: u64 = 0
+    for i in 0..n {
+        let part = i * 100 / n
+        for _ in 0..links {
+            total += 1
+            let to = rnd(mut z, n) * 100 / n
+            if part >= 10 && to < 10 { outside += 1 }
+        }
+    }
+    "compaction records=$n relations=$total compacted=10 of 100 parts: references to rewrite in other parts: record numbers=0, positions=$outside\n"
+}

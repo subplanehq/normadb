@@ -1,0 +1,221 @@
+/// Model 4: vector clusters shared by a parent and a branch, with splits, moves and merges.
+///
+/// Three vectors sit at fixed points on a line. A cluster number names a centroid. A branch has a
+/// cluster table (which numbers are live) and entries (cluster, vector) it can see. Entries are
+/// immutable once written, so hiding or adding one on a branch must not show on the other.
+namespace ids.clusters
+
+pub const V: u32 = 3
+pub const C: u32 = 6
+
+@derive(Eq, Hash, Copy)
+pub struct Side {
+    pub on: bool
+    /// Live cluster numbers.
+    pub table: u8
+    /// 6 clusters times 3 vectors: entries this branch can see.
+    pub seen: u32
+    /// Ghost: which vectors the branch should have.
+    pub want: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub struct State {
+    pub a: Side
+    pub b: Side
+    pub base: u8
+    /// Centroid of each cluster number, 4 bits each, and whether the number was given twice.
+    pub at: u32
+    pub twice: bool
+    pub next: u8
+    /// A split under way on side `br`: cluster, and the vectors it read. 255 when idle.
+    pub split: u8
+    pub split_br: u8
+    pub read: u8
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum Act {
+    Add { br: u8, vec: u8 }
+    Remove { br: u8, vec: u8 }
+    StartSplit { br: u8, cluster: u8 }
+    CommitSplit
+    /// Folds a small cluster into its neighbours.
+    Dissolve { br: u8, cluster: u8 }
+    Branch
+    Merge { from: u8 }
+}
+
+@derive(Eq, Copy, Show)
+pub enum Bug { None, SplitsInPlace, NumbersPerBranch, SplitForgetsNewWrites, SplitRevivesDeletes, MergeKeepsSourceEntries, MoveLeavesNoEntry }
+
+@derive(Copy)
+pub struct Clusters { pub bug: Bug }
+
+/// Vector positions and, for a split, the two new centroids around the old one.
+priv const POS: [u32; 3] = [1, 6, 12]
+
+priv fn ent(c: u32, v: u32) -> u32 { 1u32 << (c * 3 + v) }
+priv fn row(seen: u32, c: u32) -> u8 { ((seen >> (c * 3)) & 7).to_u8() }
+priv fn centre(s: State, c: u32) -> u32 { (s.at >> (c * 4)) & 15 }
+priv fn b1(i: u32) -> u8 { 1u8 << i.to_u8() }
+priv fn side(s: State, br: u8) -> Side { if br == 0 { s.a } else { s.b } }
+priv fn with(s: State, br: u8, x: Side) -> State { if br == 0 { State { a: x, ..s } } else { State { b: x, ..s } } }
+
+/// The live cluster nearest to a vector. Ties go to the lower number.
+priv fn nearest(s: State, table: u8, v: u32) -> u32 {
+    let best: u32 = 99
+    let dist: u32 = 99
+    for c in 0u32..C {
+        if (table & b1(c)) == 0 { continue }
+        let p = POS[v.to_u64()]
+        let q = centre(s, c)
+        let d = if p > q { p - q } else { q - p }
+        if d < dist { dist = d; best = c }
+    }
+    best
+}
+
+priv fn visible(x: Side) -> u8 {
+    let r: u8 = 0
+    for c in 0u32..C { if (x.table & b1(c)) != 0 { r |= row(x.seen, c) } }
+    r
+}
+
+/// Drops entries of dead clusters. Clean-up may remove them at any time.
+priv fn trim(x: Side) -> Side {
+    let e = x.seen
+    for c in 0u32..C { if (x.table & b1(c)) == 0 { e &= ~(7u32 << (c * 3)) } }
+    Side { seen: e, ..x }
+}
+
+/// Moves every live vector to its nearest cluster, writing a new entry before hiding the old one.
+priv fn settle(m: Clusters, s: State, x: Side, have: u8) -> Side {
+    let e: u32 = 0
+    for v in 0u32..V {
+        if (have & b1(v)) == 0 { continue }
+        let c = nearest(s, x.table, v)
+        let old = (x.seen & ent(c, v)) != 0
+        let border = !old && m.bug is .MoveLeavesNoEntry && visible(x) & b1(v) != 0
+        if !border { e |= ent(c, v) }
+    }
+    Side { seen: e, ..x }
+}
+
+priv fn number(m: Clusters, s: State, x: Side) -> u8 {
+    if m.bug is .NumbersPerBranch {
+        for c in 0u32..C { if (x.table >> c.to_u8()) == 0 { return c.to_u8() } }
+    }
+    s.next
+}
+
+priv fn give(s: State, c: u8, at: u32) -> State {
+    let k = c.to_u32() * 4
+    let used = c < s.next
+    let old = (s.at >> k) & 15
+    State { at: (s.at & ~(15u32 << k)) | (at << k), twice: s.twice || (used && old != at), next: if c >= s.next { c + 1 } else { s.next }, ..s }
+}
+
+impl verify.Model<State, Act> for Clusters {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State {
+            a: Side { on: true, table: 1, seen: 0, want: 0 }, b: Side { on: false, table: 0, seen: 0, want: 0 },
+            base: 0, at: 6, twice: false, next: 1, split: 255, split_br: 0, read: 0,
+        })
+    }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Act>) {
+        for br in 0u8..2 {
+            let x = side(s, br)
+            if !x.on { continue }
+            for v in 0u8..3 {
+                if (x.want & (1u8 << v)) == 0 { out.push(.Add { br, vec: v }) } else { out.push(.Remove { br, vec: v }) }
+            }
+            for c in 0u8..6 {
+                if (x.table & (1u8 << c)) == 0 || s.split != 255 { continue }
+                if s.next <= 4 && row(x.seen, c.to_u32()) != 0 { out.push(.StartSplit { br, cluster: c }) }
+                if x.table != (1u8 << c) { out.push(.Dissolve { br, cluster: c }) }
+            }
+        }
+        if s.split != 255 { out.push(.CommitSplit) }
+        if !s.b.on { out.push(.Branch) } else { out.push(.Merge { from: 0 }); out.push(.Merge { from: 1 }) }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            .Add { br, vec } => {
+                let x = side(s, br)
+                let c = nearest(s, x.table, vec.to_u32());
+                .Some(with(s, br, Side { seen: x.seen | ent(c, vec.to_u32()), want: x.want | (1u8 << vec), ..x }))
+            },
+            .Remove { br, vec } => {
+                let x = side(s, br)
+                let e = x.seen
+                for c in 0u32..C { e &= ~ent(c, vec.to_u32()) }
+                .Some(with(s, br, Side { seen: e, want: x.want & ~(1u8 << vec), ..x }))
+            },
+            .StartSplit { br, cluster } => .Some(State { split: cluster, split_br: br, read: row(side(s, br).seen, cluster.to_u32()), ..s }),
+            .CommitSplit => {
+                let br = s.split_br
+                let old = s.split.to_u32()
+                let x = side(s, br)
+                let mid = centre(s, old)
+                let n1 = number(m, s, x)
+                let g1 = give(s, n1, if mid >= 3 { mid - 3 } else { 0 })
+                let n2 = number(m, g1, Side { table: x.table | (1u8 << n1), ..x })
+                let g2 = give(g1, n2, if mid + 3 <= 15 { mid + 3 } else { 15 })
+                let table = (x.table & ~(1u8 << s.split)) | (1u8 << n1) | (1u8 << n2)
+                let have = visible(x)
+                // The job read the cluster when it started. Its commit adds later writes and drops
+                // later deletes.
+                let in_old = row(x.seen, old)
+                if m.bug is .SplitForgetsNewWrites { have &= ~(in_old & ~s.read) }
+                if m.bug is .SplitRevivesDeletes { have |= s.read }
+                let y = trim(settle(m, g2, Side { table, ..x }, have))
+                let r = State { split: 255, split_br: 0, read: 0, ..with(g2, br, y) }
+                if m.bug is .SplitsInPlace && s.b.on {
+                    // The old cluster's list is overwritten, so the other side loses its rows too.
+                    let z = side(r, 1 - br)
+                    return .Some(with(r, 1 - br, Side { seen: z.seen & ~(7u32 << (old * 3)), ..z }))
+                };
+                .Some(r)
+            },
+            .Dissolve { br, cluster } => {
+                let x = side(s, br)
+                let have = visible(x)
+                let y = Side { table: x.table & ~(1u8 << cluster), ..x };
+                .Some(with(s, br, trim(settle(m, s, y, have))))
+            },
+            .Branch => .Some(State { b: s.a, base: s.a.want, ..s }),
+            .Merge { from } => {
+                let src = side(s, from)
+                let dst = side(s, 1 - from)
+                let want = (dst.want & ~(s.base & ~src.want)) | (src.want & ~s.base)
+                // The target's table stays. The source's changed vectors join the target's clusters.
+                let e = dst.seen
+                for v in 0u32..V {
+                    let had = (dst.want & b1(v)) != 0
+                    let has = (want & b1(v)) != 0
+                    if had && !has { for c in 0u32..C { e &= ~ent(c, v) } }
+                    if !had && has {
+                        if m.bug is .MergeKeepsSourceEntries { for c in 0u32..C { e |= src.seen & ent(c, v) } } else { e |= ent(nearest(s, dst.table, v), v) }
+                    }
+                }
+                .Some(State { base: src.want, ..with(s, 1 - from, Side { seen: e, want, ..dst }) })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.twice { broken.push(bad("I12", "a cluster number names two centroids")) }
+        for br in 0u8..2 {
+            let x = side(s, br)
+            if !x.on { continue }
+            let v = visible(x)
+            if (x.want & ~v) != 0 { broken.push(bad("I11", "a live vector can't be found")) }
+            if (v & ~x.want) != 0 { broken.push(bad("I11", "a deleted vector is found")) }
+        }
+    }
+}
+
+priv fn bad(op: str, why: str) -> verify.FailureId { verify.FailureId.invariant(op, .Custom(why.clone())) }

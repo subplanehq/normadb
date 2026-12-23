@@ -1,0 +1,28 @@
+/// `BodyPlan.Spool` promises temporary storage, but the body still arrives in memory.
+/// Its `max_bytes` also can't exceed the server's own `max_body`: without the `Config` below,
+/// anything over 1 MiB gets a 413.
+/// Run it, then: head -c 60000000 /dev/zero | curl --data-binary @- localhost:7793/upload
+namespace repro
+
+priv layer Upload: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Post, "/upload", 1, http.BodyPlan.Spool { max_bytes: 100000000 })?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let how = match body {
+            .Empty => "empty",
+            .Buffered => "buffered in memory",
+            .Spooled { .. } => "spooled to a file",
+        }
+        http.Outcome.Reply(http.Response.text(200u16, "${req.body_bytes().len()} bytes, $how\n"))
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 7793, config: http.Config { max_body: 100000000 } })?
+        defer http.ServerHandle.release(move handle)
+        provide { std.tasks.PoolTasks, http.SseHub.None, http.WorkerLane.None, Upload, http.Ticker.None, http.PipeLane.None } { srv.run()? }
+        0
+    } catch { _ => 1 }
+}

@@ -1,0 +1,564 @@
+/// The commit protocol of DESIGN.md as a state machine: a node takes one reply at a time and
+/// sends at most one request it waits for.
+namespace commits
+
+pub const HEAD: str = "ns/head"
+pub const DATA: str = "ns/d/"
+pub const WHOLE: u64 = 1_000_000_000
+/// How long a proven epoch lets a node confirm `fast` writes, in simulated steps.
+pub const LEASE: u64 = 25
+
+/// Deliberate protocol mistakes. `None` is the design.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None,
+    /// The head is overwritten without `If-Match`.
+    NoIfMatch,
+    /// After an unknown outcome, the batch is added again to whatever head is there.
+    RebaseUnknown,
+    /// A replaced writer adopts the new head and carries on with its old epoch.
+    RebaseFenced,
+    /// A timeout on the head write counts as success.
+    TimeoutIsSuccess,
+    /// An unchanged head after a timeout counts as failure, and the client is told so.
+    TimeoutIsFailure,
+    /// A `durable` write is confirmed when its data object is uploaded.
+    AckOnUpload,
+    /// The head is written without waiting for the data object.
+    HeadBeforeData,
+    /// A takeover keeps the state it read before its claim succeeded.
+    LoadBeforeClaim,
+    /// Recovery doesn't rebuild the request ID table.
+    ForgetIds,
+    /// Requests older than `floor` are accepted.
+    NoFloorCheck,
+    /// Clean-up deletes any unreferenced object older than a limit.
+    CleanByAge,
+    /// Two writers can pick the same data object name.
+    SharedNames,
+    /// The `fast` lease starts when the reply arrives.
+    LeaseFromReply,
+    /// `floor` may pass the base of a confirmed `fast` write that is not uploaded.
+    FloorPassesFast,
+    /// While a head that raises `floor` is in flight, `fast` writes are checked against the old one.
+    OldFloor,
+    /// Clients take a new `base` on every retry.
+    FreshBase,
+}
+
+/// A client's write. `id` is also its payload here.
+@derive(Copy, Eq)
+pub struct Write {
+    pub id: u64,
+    pub base: u64,
+    pub fast: bool,
+}
+
+/// A remembered request ID and the head `seq` that committed it.
+@derive(Copy, Eq, std.Json)
+pub struct Seen {
+    pub id: u64,
+    pub seq: u64,
+}
+
+/// The contents of a batch or of a folded manifest: rows in commit order, and request IDs.
+@derive(std.Json)
+pub struct Blob {
+    pub rows: Vec<u64>,
+    pub ids: Vec<Seen>,
+}
+
+/// One entry of the head: inline when `key` is empty, otherwise a reference to a data object.
+@derive(std.Json)
+pub struct Part {
+    pub key: str,
+    pub len: u64,
+    pub sum: u64,
+    pub blob: Blob,
+}
+
+@derive(std.Json)
+pub struct Head {
+    pub seq: u64,
+    pub epoch: u64,
+    pub owner: u64,
+    pub commit: u64,
+    pub floor: u64,
+    pub parts: Vec<Part>,
+    pub retired: Vec<str>,
+}
+
+pub fn Blob.empty() -> Blob { Blob { rows: [], ids: [] } }
+
+pub fn Head.empty() -> Head {
+    Head { seq: 0, epoch: 0, owner: 0, commit: 0, floor: 0, parts: [], retired: [] }
+}
+
+pub fn Head.encode(h: Head) -> Vec<u8> { std.bytes.of_str(std.json.encode<Head>(h)) }
+
+pub fn Blob.encode(b: Blob) -> Vec<u8> { std.bytes.of_str(std.json.encode<Blob>(b)) }
+
+pub fn Head.decode(bytes: Vec<u8>) -> Option<Head> {
+    try { Option.Some(std.json.decode<Head>(std.text.from_utf8_slice(bytes)?)?) } catch {
+        std.Malformed { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+pub fn Blob.decode(bytes: Vec<u8>) -> Option<Blob> {
+    try { Option.Some(std.json.decode<Blob>(std.text.from_utf8_slice(bytes)?)?) } catch {
+        std.Malformed { .. } => Option.None,
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// The epoch in a data object's name, or `None` for a name this protocol didn't make.
+pub fn key_epoch(key: str) -> Option<u64> {
+    if !key.starts_with(DATA) { return .None }
+    let epoch: u64 = 0
+    for i in DATA.len()..key.len() {
+        let c: u8 = key.byte(i)
+        if c == '/' { return .Some(epoch) }
+        if c < '0' || c > '9' { return .None }
+        epoch = epoch * 10 + (c - '0').to_u64()
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Down,
+    ReadHead,
+    Claim,
+    ClaimCheck,
+    Load,
+    LoadCheck,
+    Ready,
+    Upload,
+    Commit,
+    Check,
+}
+
+pub struct Node {
+    pub phase: Phase,
+    /// The request whose reply is awaited, or 0.
+    pub wait: u64,
+    pub sent_at: u64,
+    pub frozen_until: u64,
+    pub nonce: u64,
+    pub made: u64,
+    /// The last head known to be applied, and its ETag. ETag 0 stands for "no head".
+    pub head: Head,
+    pub etag: u64,
+    /// The head write in progress, kept as bytes so that a retry is identical.
+    pub next: Head,
+    pub body: Vec<u8>,
+    pub blob: Vec<u8>,
+    pub batch: Vec<Write>,
+    pub folding: bool,
+    pub queue: Vec<Write>,
+    pub rows: Vec<u64>,
+    pub known: Map<u64, u64>,
+    pub load_at: u64,
+    pub half: Vec<u8>,
+    /// When the epoch was last proven current, for the `fast` lease.
+    pub proof_at: u64,
+    /// Survives a crash: the local log of `fast` writes and the nonce that wrote it.
+    pub disk: Vec<Write>,
+    pub disk_owner: u64,
+}
+
+pub fn Node.fresh(move disk: Vec<Write>, disk_owner: u64) -> Node {
+    Node {
+        phase: Phase.Down, wait: 0, sent_at: 0, frozen_until: 0, nonce: 0, made: 0,
+        head: Head.empty(), etag: 0, next: Head.empty(), body: [], blob: [], batch: [],
+        folding: false, queue: [], rows: [], known: Map.new(), load_at: 0, half: [],
+        proof_at: 0, disk, disk_owner,
+    }
+}
+
+/// Whether the node owns an epoch, as far as it knows, and may take requests.
+pub fn Node.serving(n: Node) -> bool {
+    n.phase is Phase.Ready | Phase.Upload | Phase.Commit | Phase.Check
+}
+
+/// The floor to check new requests against: that of the head in flight, if there is one.
+pub fn Node.floor(n: Node) -> u64 {
+    if n.phase is Phase.Ready { n.head.floor } else { std.num.max(n.head.floor, n.next.floor) }
+}
+
+pub fn boot(mut w: World, n: u64) {
+    w.uid += 1
+    w.nodes[n].nonce = w.uid
+    read_head(mut w, n, Phase.ReadHead)
+}
+
+priv fn read_head(mut w: World, n: u64, phase: Phase) {
+    w.nodes[n].phase = phase
+    send(mut w, n, Op.Get { key: HEAD.clone(), from: 0, len: WHOLE })
+}
+
+priv fn put_head(mut w: World, n: u64, phase: Phase) {
+    w.nodes[n].phase = phase
+    let cond: Cond = if w.fault is Fault.NoIfMatch {
+        Cond.Any
+    } else if w.nodes[n].etag == 0 {
+        Cond.Absent
+    } else {
+        Cond.Match(w.nodes[n].etag)
+    }
+    let body: Vec<u8> = w.nodes[n].body.clone()
+    send(mut w, n, Op.Put { key: HEAD.clone(), body, cond })
+}
+
+/// Prepares and sends a takeover on top of `base`.
+priv fn claim(mut w: World, n: u64, move base: Head, etag: u64) {
+    let next: Head = base.clone()
+    if w.fault is Fault.LoadBeforeClaim && w.nodes[n].head.seq > 0 {
+        next.parts = w.nodes[n].head.parts.clone()
+    }
+    w.uid += 1
+    next.seq += 1
+    next.epoch += 1
+    next.owner = w.nodes[n].nonce
+    next.commit = w.uid
+    next.retired = []
+    w.nodes[n].head = base
+    w.nodes[n].etag = etag
+    w.nodes[n].body = next.encode()
+    w.nodes[n].next = next
+    put_head(mut w, n, Phase.Claim)
+}
+
+priv fn prove(mut w: World, n: u64) {
+    w.nodes[n].proof_at = if w.fault is Fault.LeaseFromReply { w.now } else { w.nodes[n].sent_at }
+}
+
+priv fn claimed(mut w: World, n: u64, etag: u64) {
+    // Only a restart with no other owner in between may replay the local log.
+    let same_owner: bool = w.nodes[n].disk_owner != 0 && w.nodes[n].head.owner == w.nodes[n].disk_owner
+    prove(mut w, n)
+    w.nodes[n].head = w.nodes[n].next.clone()
+    w.nodes[n].etag = etag
+    let old: Vec<Write> = w.nodes[n].disk.clone()
+    if old.len() > 0 {
+        if same_owner {
+            w.nodes[n].queue = old
+            w.stats.replayed += 1
+        } else {
+            for x in old { w.reported.insert(x.id, true) }
+            w.nodes[n].disk = []
+            w.stats.reported += 1
+        }
+    }
+    w.nodes[n].disk_owner = w.nodes[n].nonce
+    w.nodes[n].load_at = 0
+    w.nodes[n].half = []
+    load(mut w, n)
+}
+
+/// Absorbs inline parts, and asks for the next stored one with two range reads.
+priv fn load(mut w: World, n: u64) {
+    while w.nodes[n].load_at < w.nodes[n].head.parts.len() {
+        let part: Part = w.nodes[n].head.parts[w.nodes[n].load_at].clone()
+        if part.key.len() > 0 {
+            let cut: u64 = part.len / 2
+            let first: bool = w.nodes[n].half.len() == 0
+            w.nodes[n].phase = Phase.Load
+            send(mut w, n, Op.Get {
+                key: part.key,
+                from: if first { 0 } else { cut },
+                len: if first { cut } else { part.len - cut },
+            })
+            return
+        }
+        absorb(mut w, n, part.blob)
+        w.nodes[n].load_at += 1
+    }
+    w.nodes[n].phase = Phase.Ready
+}
+
+priv fn absorb(mut w: World, n: u64, blob: Blob) {
+    for r in blob.rows { w.nodes[n].rows.push(r) }
+    if w.fault is Fault.ForgetIds { return }
+    for s in blob.ids { w.nodes[n].known.insert(s.id, s.seq) }
+}
+
+priv fn loaded(mut w: World, n: u64, bytes: Vec<u8>) {
+    if w.nodes[n].half.len() == 0 {
+        w.nodes[n].half = bytes.clone()
+        load(mut w, n)
+        return
+    }
+    let all: Vec<u8> = std.mem.replace(mut w.nodes[n].half, [])
+    all.append_copy(bytes)
+    let part: Part = w.nodes[n].head.parts[w.nodes[n].load_at].clone()
+    if all.len() != part.len || sum(all) != part.sum {
+        w.break_rule("recovery read a damaged object")
+        return
+    }
+    if Blob.decode(all) is .Some(b) { absorb(mut w, n, b) }
+    w.nodes[n].load_at += 1
+    load(mut w, n)
+}
+
+/// A client request reaches the node. A node that isn't serving refuses it, and the client retries.
+pub fn receive(mut w: World, n: u64, x: Write) {
+    if !w.nodes[n].serving() { return }
+    if w.nodes[n].known.contains(x.id) {
+        w.stats.repeat += 1
+        confirm(mut w, x.id)
+        return
+    }
+    let floor: u64 = w.nodes[n].floor()
+    if w.fault is Fault.OldFloor { floor = w.nodes[n].head.floor }
+    if x.base < floor && !(w.fault is Fault.NoFloorCheck) {
+        expire(mut w, x.id)
+        return
+    }
+    if x.fast && w.now - w.nodes[n].proof_at <= LEASE {
+        w.nodes[n].disk.push(x)
+        confirm_fast(mut w, n, x)
+    }
+    w.nodes[n].queue.push(x)
+}
+
+priv fn fresh_key(mut w: World, n: u64) -> str {
+    w.nodes[n].made += 1
+    if w.fault is Fault.SharedNames { return "${DATA}0/x/${w.nodes[n].made}" }
+    "${DATA}${w.nodes[n].head.epoch}/${w.nodes[n].nonce}/${w.nodes[n].made}"
+}
+
+/// Copies the current head as the base of the next one.
+priv fn next_head(mut w: World, n: u64) -> Head {
+    w.uid += 1
+    let next: Head = w.nodes[n].head.clone()
+    next.seq += 1
+    next.commit = w.uid
+    next
+}
+
+/// Removes a settled write from the local log.
+priv fn forget_local(mut w: World, n: u64, id: u64) {
+    let disk: Vec<Write> = std.mem.replace(mut w.nodes[n].disk, [])
+    disk.retain { d => d.id != id }
+    w.nodes[n].disk = disk
+}
+
+/// Starts a group commit from everything queued. `large` picks a separate data object.
+pub fn start_batch(mut w: World, n: u64, large: bool) {
+    let queue: Vec<Write> = std.mem.replace(mut w.nodes[n].queue, [])
+    let batch: Vec<Write> = []
+    let taken: Map<u64, bool> = Map.new()
+    let next: Head = next_head(mut w, n)
+    let blob: Blob = Blob.empty()
+    for x in queue {
+        if taken.contains(x.id) { continue }
+        if w.nodes[n].known.contains(x.id) {
+            confirm(mut w, x.id)
+            forget_local(mut w, n, x.id)
+            continue
+        }
+        if x.base < next.floor && !(w.fault is Fault.NoFloorCheck) {
+            expire(mut w, x.id)
+            forget_local(mut w, n, x.id)
+            continue
+        }
+        taken.insert(x.id, true)
+        blob.rows.push(x.id)
+        blob.ids.push(Seen { id: x.id, seq: next.seq })
+        batch.push(x)
+    }
+    if batch.len() == 0 { return }
+    w.nodes[n].batch = batch
+    w.nodes[n].folding = false
+    if large {
+        upload(mut w, n, next, blob)
+    } else {
+        next.parts.push(Part { key: "", len: 0, sum: 0, blob })
+        w.nodes[n].body = next.encode()
+        w.nodes[n].next = next
+        put_head(mut w, n, Phase.Commit)
+    }
+}
+
+/// Folds all parts into one new object and moves `floor` to at most `keep` commits back.
+pub fn start_fold(mut w: World, n: u64, keep: u64) {
+    if w.nodes[n].head.parts.len() < 2 { return }
+    let next: Head = next_head(mut w, n)
+    let floor: u64 = w.nodes[n].head.seq.saturating_sub(keep)
+    if !(w.fault is Fault.FloorPassesFast) {
+        for x in w.nodes[n].disk { floor = std.num.min(floor, x.base) }
+    }
+    next.floor = std.num.max(next.floor, floor)
+    let blob: Blob = Blob { rows: w.nodes[n].rows.clone(), ids: [] }
+    w.nodes[n].known.for_each { id, seq => if seq > next.floor { blob.ids.push(Seen { id, seq }) } }
+    for p in w.nodes[n].head.parts {
+        if p.key.len() > 0 { next.retired.push(p.key.clone()) }
+    }
+    next.parts = []
+    w.nodes[n].batch = []
+    w.nodes[n].folding = true
+    w.stats.folds += 1
+    upload(mut w, n, next, blob)
+}
+
+priv fn upload(mut w: World, n: u64, move next: Head, blob: Blob) {
+    let bytes: Vec<u8> = blob.encode()
+    let key: str = fresh_key(mut w, n)
+    next.parts.push(Part { key: key.clone(), len: bytes.len(), sum: sum(bytes), blob: Blob.empty() })
+    w.nodes[n].blob = bytes
+    w.nodes[n].body = next.encode()
+    w.nodes[n].next = next
+    put_blob(mut w, n)
+    if w.fault is Fault.HeadBeforeData { put_head(mut w, n, Phase.Commit) }
+}
+
+priv fn put_blob(mut w: World, n: u64) {
+    w.nodes[n].phase = Phase.Upload
+    let last: u64 = w.nodes[n].next.parts.len() - 1
+    let key: str = w.nodes[n].next.parts[last].key.clone()
+    let body: Vec<u8> = w.nodes[n].blob.clone()
+    send(mut w, n, Op.Put { key, body, cond: Cond.Absent })
+}
+
+/// The head write is known to be applied.
+priv fn committed(mut w: World, n: u64, etag: u64) {
+    prove(mut w, n)
+    w.nodes[n].head = w.nodes[n].next.clone()
+    w.nodes[n].etag = etag
+    let seq: u64 = w.nodes[n].head.seq
+    let batch: Vec<Write> = std.mem.replace(mut w.nodes[n].batch, [])
+    for x in batch {
+        w.nodes[n].rows.push(x.id)
+        w.nodes[n].known.insert(x.id, seq)
+        forget_local(mut w, n, x.id)
+        confirm(mut w, x.id)
+    }
+    w.nodes[n].phase = Phase.Ready
+}
+
+/// Someone else owns the namespace. The process exits and keeps only its disk.
+priv fn stop(mut w: World, n: u64) {
+    w.stats.fenced += 1
+    reset(mut w, n)
+}
+
+/// Drops everything a crash drops.
+pub fn reset(mut w: World, n: u64) {
+    let disk: Vec<Write> = w.nodes[n].disk.clone()
+    let owner: u64 = w.nodes[n].disk_owner
+    w.nodes[n] = Node.fresh(disk, owner)
+}
+
+/// Adds the pending batch again on top of `h`, without asking whether it is already there.
+priv fn rebase(mut w: World, n: u64, h: Head, etag: u64) {
+    let last: u64 = w.nodes[n].next.parts.len() - 1
+    let part: Part = w.nodes[n].next.parts[last].clone()
+    let epoch: u64 = w.nodes[n].head.epoch
+    let next: Head = h.clone()
+    w.uid += 1
+    next.seq += 1
+    next.commit = w.uid
+    next.epoch = epoch
+    next.parts.push(part)
+    w.nodes[n].head = h.clone()
+    w.nodes[n].etag = etag
+    w.nodes[n].body = next.encode()
+    w.nodes[n].next = next
+    put_head(mut w, n, Phase.Commit)
+}
+
+/// One reply, or the node's own timeout, for the request it waits for.
+pub fn on_reply(mut w: World, n: u64, rep: Rep) {
+    w.nodes[n].wait = 0
+    match w.nodes[n].phase {
+        Phase.Down | Phase.Ready => (),
+        Phase.ReadHead => match rep {
+            Rep.Body { etag, bytes } => {
+                if Head.decode(bytes) is .Some(h) { claim(mut w, n, h, etag) }
+            },
+            Rep.Missing => claim(mut w, n, Head.empty(), 0),
+            _ => read_head(mut w, n, Phase.ReadHead),
+        },
+        Phase.Claim => match rep {
+            Rep.Ok { etag } => claimed(mut w, n, etag),
+            _ => read_head(mut w, n, Phase.ClaimCheck),
+        },
+        Phase.ClaimCheck => match rep {
+            Rep.Body { etag, bytes } => {
+                let .Some(h) = Head.decode(bytes) else { return }
+                if h.commit == w.nodes[n].next.commit {
+                    w.stats.resolved += 1
+                    claimed(mut w, n, etag)
+                } else if etag == w.nodes[n].etag {
+                    put_head(mut w, n, Phase.Claim)
+                } else if h.epoch == w.nodes[n].head.epoch {
+                    claim(mut w, n, h, etag)
+                } else {
+                    // Another claimant won. Claiming again could go on forever.
+                    stop(mut w, n)
+                }
+            },
+            Rep.Missing => put_head(mut w, n, Phase.Claim),
+            _ => read_head(mut w, n, Phase.ClaimCheck),
+        },
+        Phase.Load => match rep {
+            Rep.Body { bytes, .. } => loaded(mut w, n, bytes),
+            // Either someone else took over and cleaned up, or data is really gone.
+            Rep.Missing => read_head(mut w, n, Phase.LoadCheck),
+            _ => load(mut w, n),
+        },
+        Phase.LoadCheck => match rep {
+            Rep.Body { etag, .. } => if etag == w.nodes[n].etag {
+                w.break_rule("inv 3: recovery found no object")
+            } else {
+                stop(mut w, n)
+            },
+            _ => read_head(mut w, n, Phase.LoadCheck),
+        },
+        Phase.Upload => match rep {
+            // The name is unique to this upload, so a refusal means that it already landed.
+            Rep.Ok { .. } | Rep.Refused => {
+                if w.fault is Fault.AckOnUpload {
+                    for x in w.nodes[n].batch.clone() { confirm(mut w, x.id) }
+                }
+                put_head(mut w, n, Phase.Commit)
+            },
+            _ => put_blob(mut w, n),
+        },
+        Phase.Commit => match rep {
+            Rep.Ok { etag } => committed(mut w, n, etag),
+            Rep.Timeout if w.fault is Fault.TimeoutIsSuccess => {
+                let etag: u64 = sum(w.nodes[n].body)
+                committed(mut w, n, etag)
+            },
+            _ => read_head(mut w, n, Phase.Check),
+        },
+        Phase.Check => match rep {
+            Rep.Body { etag, bytes } => {
+                let .Some(h) = Head.decode(bytes) else { return }
+                let mine: bool = h.commit == w.nodes[n].next.commit
+                let same: bool = etag == w.nodes[n].etag
+                if w.fault is Fault.RebaseUnknown && !w.nodes[n].folding && h.epoch == w.nodes[n].head.epoch {
+                    rebase(mut w, n, h, etag)
+                } else if mine {
+                    w.stats.resolved += 1
+                    committed(mut w, n, etag)
+                } else if same && w.fault is Fault.TimeoutIsFailure {
+                    for x in w.nodes[n].batch.clone() { w.refuse(x.id) }
+                    w.nodes[n].batch = []
+                    w.nodes[n].phase = Phase.Ready
+                } else if same {
+                    w.stats.resent += 1
+                    put_head(mut w, n, Phase.Commit)
+                } else if w.fault is Fault.RebaseFenced && !w.nodes[n].folding {
+                    rebase(mut w, n, h, etag)
+                } else {
+                    stop(mut w, n)
+                }
+            },
+            _ => read_head(mut w, n, Phase.Check),
+        },
+    }
+}

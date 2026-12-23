@@ -1,0 +1,406 @@
+/// The core of the protocol as a small state machine for `pkg/verify`: two writers, two requests,
+/// a few data objects, head writes that land late or twice, and clean-up with late deletes.
+/// `fast` writes, `floor`, range reads and the split between reading and acting on a reply are
+/// left to the simulation.
+namespace commits
+
+@derive(Copy, Eq, Show)
+pub enum Bug {
+    None,
+    /// The head is overwritten without `If-Match`.
+    NoIfMatch,
+    /// A refused or lost head write counts as success.
+    UnknownIsSuccess,
+    /// After an unknown outcome the batch is added again to the current head.
+    AddAgain,
+    /// The head is sent before the data object has landed.
+    HeadBeforeData,
+    /// Clean-up takes any unreferenced object.
+    CleanAny,
+}
+
+/// A head. `seq` doubles as its ETag, since it never repeats. `owner` is the boot that wrote it.
+@derive(Copy, Eq, Hash, Show)
+pub struct MHead {
+    pub seq: u8,
+    pub epoch: u8,
+    pub owner: u8,
+    /// How often each request is applied.
+    pub a: u8,
+    pub b: u8,
+    /// Bit sets of data objects.
+    pub refs: u8,
+    pub retired: u8,
+}
+
+/// A head write in flight. `want` is the ETag it must find.
+@derive(Copy, Eq, Hash, Show)
+pub struct MPut {
+    pub live: bool,
+    pub want: u8,
+    pub next: MHead,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MPhase { Down, Claim, Ready, Upload, Commit }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MReply { None, Ok, Refused }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MWriter {
+    pub phase: MPhase,
+    pub head: MHead,
+    pub put: MPut,
+    pub reply: MReply,
+    /// The request in this batch: 1, 2, or 0 for a fold.
+    pub req: u8,
+    pub object: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MState {
+    pub head: MHead,
+    pub w0: MWriter,
+    pub w1: MWriter,
+    /// Head writes whose sender crashed.
+    pub ghost0: MPut,
+    pub ghost1: MPut,
+    pub objects: u8,
+    pub landing: u8,
+    pub deleting: u8,
+    pub made: u8,
+    pub epoch0: u8,
+    pub epoch1: u8,
+    pub epoch2: u8,
+    pub confirmed: u8,
+    pub boots: u8,
+    pub stale_commit: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MAct {
+    Boot { w: u8 },
+    Crash { w: u8 },
+    /// Request `req` on writer `w`, inline or through a data object. `req` 0 folds.
+    Start { w: u8, req: u8, large: bool },
+    Land { object: u8 },
+    /// Slot 0 and 1 are the writers' own head writes, 2 and 3 those of crashed writers.
+    Deliver { slot: u8, copy: bool },
+    Uploaded { w: u8 },
+    ReplyOk { w: u8 },
+    /// Any other reply, or none: read the head and decide.
+    Resolve { w: u8 },
+    Scan,
+    Delete { object: u8 },
+}
+
+@derive(Copy)
+pub struct Core {
+    pub bug: Bug,
+    pub max_boots: u8,
+    pub max_objects: u8,
+}
+
+priv const NO_HEAD: MHead = MHead { seq: 0, epoch: 0, owner: 0, a: 0, b: 0, refs: 0, retired: 0 }
+priv const NO_PUT: MPut = MPut { live: false, want: 0, next: NO_HEAD }
+priv const DOWN: MWriter = MWriter { phase: MPhase.Down, head: NO_HEAD, put: NO_PUT, reply: MReply.None, req: 0, object: 0 }
+
+priv fn writer(s: MState, w: u8) -> MWriter { if w == 0 { s.w0 } else { s.w1 } }
+
+priv fn with(s: MState, w: u8, x: MWriter) -> MState {
+    if w == 0 { MState { w0: x, ..s } } else { MState { w1: x, ..s } }
+}
+
+priv fn bit(o: u8) -> u8 { 1u8 << (o - 1) }
+
+priv fn epoch_of(s: MState, o: u8) -> u8 {
+    if o == 1 { s.epoch0 } else if o == 2 { s.epoch1 } else { s.epoch2 }
+}
+
+priv fn slot_put(s: MState, slot: u8) -> MPut {
+    match slot { 0 => s.w0.put, 1 => s.w1.put, 2 => s.ghost0, _ => s.ghost1 }
+}
+
+/// Sends `next` as writer `x`'s only head write in flight.
+priv fn sent(x: MWriter, phase: MPhase, next: MHead) -> MWriter {
+    MWriter { phase, put: MPut { live: true, want: x.head.seq, next }, reply: MReply.None, ..x }
+}
+
+priv fn claim_on(s: MState, w: u8, owner: u8) -> MState {
+    let h: MHead = s.head
+    let x: MWriter = MWriter { head: h, ..DOWN }
+    with(s, w, sent(x, MPhase.Claim, MHead { seq: h.seq + 1, epoch: h.epoch + 1, owner, retired: 0, ..h }))
+}
+
+priv fn add(h: MHead, req: u8) -> MHead {
+    match req { 1 => MHead { a: h.a + 1, ..h }, 2 => MHead { b: h.b + 1, ..h }, _ => h }
+}
+
+priv fn applied(h: MHead, req: u8) -> bool { match req { 1 => h.a > 0, _ => h.b > 0 } }
+
+/// The head that writer `x` wants next, given that it sits on `x.head`.
+priv fn wanted(x: MWriter) -> MHead {
+    let h: MHead = MHead { seq: x.head.seq + 1, ..x.head }
+    if x.req == 0 {
+        MHead { refs: bit(x.object), retired: h.retired | h.refs, ..h }
+    } else if x.object > 0 {
+        add(MHead { refs: h.refs | bit(x.object), ..h }, x.req)
+    } else {
+        add(h, x.req)
+    }
+}
+
+/// The writer learned that its head write was applied.
+priv fn accept(s: MState, w: u8) -> MState {
+    let x: MWriter = writer(s, w)
+    let done: MState = with(s, w, MWriter { phase: MPhase.Ready, head: x.put.next, reply: MReply.None, put: NO_PUT, req: 0, object: 0 })
+    if x.phase is MPhase.Commit && x.req > 0 { MState { confirmed: done.confirmed | bit(x.req), ..done } } else { done }
+}
+
+/// Moves a write that may still land to a ghost slot. `None` when both are taken. A write that
+/// wants an older head is dropped: `seq` only grows, so it can't match again.
+priv fn haunt(s: MState, p: MPut, bug: Bug) -> Option<MState> {
+    if !p.live || (p.want != s.head.seq && !(bug is Bug.NoIfMatch)) { return .Some(s) }
+    if !s.ghost0.live { return .Some(MState { ghost0: p, ..s }) }
+    if !s.ghost1.live { return .Some(MState { ghost1: p, ..s }) }
+    .None
+}
+
+/// Drops ghosts that can never match again.
+priv fn lay_ghosts(s: MState) -> MState {
+    MState {
+        ghost0: if s.ghost0.want == s.head.seq { s.ghost0 } else { NO_PUT },
+        ghost1: if s.ghost1.want == s.head.seq { s.ghost1 } else { NO_PUT },
+        ..s
+    }
+}
+
+impl verify.Model<MState, MAct> for Core {
+    fn init(_m: Self, mut out: Vec<MState>) {
+        out.push(MState {
+            head: NO_HEAD, w0: DOWN, w1: DOWN, ghost0: NO_PUT, ghost1: NO_PUT, objects: 0, landing: 0,
+            deleting: 0, made: 0, epoch0: 0, epoch1: 0, epoch2: 0, confirmed: 0, boots: 0, stale_commit: false,
+        })
+    }
+
+    fn actions(m: Self, s: MState, mut out: Vec<MAct>) {
+        for w in 0u8..2 {
+            let x: MWriter = writer(s, w)
+            match x.phase {
+                MPhase.Down => if s.boots < m.max_boots { out.push(MAct.Boot { w }) },
+                MPhase.Ready => {
+                    for req in 0u8..3 {
+                        out.push(MAct.Start { w, req, large: true })
+                        if req > 0 { out.push(MAct.Start { w, req, large: false }) }
+                    }
+                },
+                MPhase.Upload => out.push(MAct.Uploaded { w }),
+                MPhase.Claim | MPhase.Commit => {
+                    if x.reply is MReply.Ok { out.push(MAct.ReplyOk { w }) }
+                    out.push(MAct.Resolve { w })
+                },
+            }
+            if !(x.phase is MPhase.Down) { out.push(MAct.Crash { w }) }
+        }
+        for slot in 0u8..4 {
+            if slot_put(s, slot).live {
+                out.push(MAct.Deliver { slot, copy: false })
+                out.push(MAct.Deliver { slot, copy: true })
+            }
+        }
+        for object in 1u8..=m.max_objects {
+            if (s.landing & bit(object)) != 0 { out.push(MAct.Land { object }) }
+            if (s.deleting & bit(object)) != 0 { out.push(MAct.Delete { object }) }
+        }
+        out.push(MAct.Scan)
+    }
+
+    fn step(m: Self, s: MState, a: MAct) -> Option<MState> {
+        match a {
+            MAct.Boot { w } => {
+                let boots: u8 = s.boots + 1;
+                .Some(claim_on(MState { boots, ..s }, w, boots))
+            },
+            MAct.Crash { w } => {
+                let Option.Some(next) = haunt(s, writer(s, w).put, m.bug) else { return .None };
+                .Some(with(next, w, DOWN))
+            },
+            MAct.Start { w, req, large } => {
+                let x: MWriter = writer(s, w)
+                if req > 0 && applied(x.head, req) {
+                    return if (s.confirmed & bit(req)) != 0 { .None } else { .Some(MState { confirmed: s.confirmed | bit(req), ..s }) }
+                }
+                if !large {
+                    let y: MWriter = MWriter { req, object: 0, ..x }
+                    return .Some(with(s, w, sent(y, MPhase.Commit, wanted(y))))
+                }
+                if s.made >= m.max_objects || (req == 0 && x.head.refs == 0) { return .None }
+                let object: u8 = s.made + 1
+                let e: u8 = x.head.epoch
+                let next: MState = MState {
+                    made: object, landing: s.landing | bit(object),
+                    epoch0: if object == 1 { e } else { s.epoch0 },
+                    epoch1: if object == 2 { e } else { s.epoch1 },
+                    epoch2: if object == 3 { e } else { s.epoch2 },
+                    ..s
+                }
+                let y: MWriter = MWriter { phase: MPhase.Upload, req, object, ..x };
+                .Some(with(next, w, if m.bug is Bug.HeadBeforeData { sent(y, MPhase.Commit, wanted(y)) } else { y }))
+            },
+            MAct.Land { object } => .Some(MState { objects: s.objects | bit(object), landing: s.landing & ~bit(object), ..s }),
+            MAct.Uploaded { w } => {
+                let x: MWriter = writer(s, w)
+                if (s.landing & bit(x.object)) != 0 { return .None };
+                .Some(with(s, w, sent(x, MPhase.Commit, wanted(x))))
+            },
+            MAct.Deliver { slot, copy } => {
+                let p: MPut = slot_put(s, slot)
+                let ok: bool = p.want == s.head.seq || m.bug is Bug.NoIfMatch
+                let left: MPut = if copy { p } else { MPut { live: false, ..p } }
+                let next: MState = if ok {
+                    MState { head: p.next, stale_commit: s.stale_commit || p.next.epoch < s.head.epoch || (p.next.epoch == s.head.epoch && p.next.owner != s.head.owner), ..s }
+                } else { s }
+                if !(m.bug is Bug.NoIfMatch) { next = lay_ghosts(next) };
+                .Some(match slot {
+                    2 => if copy { next } else { MState { ghost0: NO_PUT, ..next } },
+                    3 => if copy { next } else { MState { ghost1: NO_PUT, ..next } },
+                    _ => {
+                        let x: MWriter = writer(next, slot)
+                        with(next, slot, MWriter { put: left, reply: if ok { MReply.Ok } else { MReply.Refused }, ..x })
+                    },
+                })
+            },
+            // An accepted write may leave a copy behind. It can't match again, so it is dropped here.
+            MAct.ReplyOk { w } => .Some(accept(s, w)),
+            MAct.Resolve { w } => {
+                let x: MWriter = writer(s, w)
+                let mine: bool = s.head.seq == x.put.next.seq && s.head.owner == x.put.next.owner
+                if m.bug is Bug.UnknownIsSuccess { return .Some(accept(s, w)) }
+                if m.bug is Bug.AddAgain && x.phase is MPhase.Commit && x.req > 0 && s.head.epoch == x.head.epoch && s.head.seq < 6 {
+                    let y: MWriter = MWriter { head: s.head, ..x }
+                    return .Some(with(s, w, sent(y, MPhase.Commit, wanted(y))))
+                }
+                if mine { return .Some(accept(s, w)) }
+                if s.head.seq == x.head.seq {
+                    if x.put.live && x.reply is MReply.None { return .None }
+                    return .Some(with(s, w, MWriter { put: MPut { live: true, ..x.put }, reply: MReply.None, ..x }))
+                }
+                if x.phase is MPhase.Claim && s.head.epoch == x.head.epoch { return .Some(claim_on(s, w, x.put.next.owner)) };
+                .Some(with(s, w, DOWN))
+            },
+            MAct.Scan => {
+                let kill: u8 = s.deleting
+                for o in 1u8..=m.max_objects {
+                    if (s.objects & bit(o)) == 0 || (s.head.refs & bit(o)) != 0 { continue }
+                    if epoch_of(s, o) < s.head.epoch || (s.head.retired & bit(o)) != 0 || m.bug is Bug.CleanAny { kill = kill | bit(o) }
+                }
+                if kill == s.deleting { return .None };
+                .Some(MState { deleting: kill, ..s })
+            },
+            MAct.Delete { object } => .Some(MState { objects: s.objects & ~bit(object), deleting: s.deleting & ~bit(object), ..s }),
+        }
+    }
+
+    fn check(_m: Self, s: MState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_commit { broken.push(verify.FailureId.invariant("fence", .Custom("inv 2"))) }
+        if (s.head.refs & ~s.objects) != 0 { broken.push(verify.FailureId.invariant("objects", .Custom("inv 3"))) }
+        if s.head.a > 1 || s.head.b > 1 { broken.push(verify.FailureId.invariant("once", .Custom("inv 5"))) }
+        if ((s.confirmed & 1) != 0 && s.head.a == 0) || ((s.confirmed & 2) != 0 && s.head.b == 0) {
+            broken.push(verify.FailureId.invariant("durable", .Custom("inv 6")))
+        }
+    }
+}
+
+// ---- Alternative B: a numbered log with clean-up ----
+
+/// Two writers append to numbered slots with create-if-absent. Slot `n` holds the writer that
+/// created it, or 0. Clean-up deletes old slots and, with `boundary`, first records how far.
+@derive(Copy, Eq, Hash, Show)
+pub struct LogState {
+    pub s1: u8,
+    pub s2: u8,
+    pub s3: u8,
+    /// Highest slot ever committed.
+    pub top: u8,
+    pub boundary: u8,
+    /// The slot each writer is about to create, and whether it was created but not confirmed.
+    pub t1: u8,
+    pub t2: u8,
+    pub c1: bool,
+    pub c2: bool,
+    /// Whether the slot it created had been used and cleaned before.
+    pub z1: bool,
+    pub z2: bool,
+    pub bad: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogAct { Prepare { w: u8 }, Create { w: u8 }, Confirm { w: u8 }, Mark, Clean { slot: u8 } }
+
+@derive(Copy)
+pub struct Log { pub boundary: bool }
+
+priv fn slot_of(s: LogState, n: u8) -> u8 { match n { 1 => s.s1, 2 => s.s2, _ => s.s3 } }
+
+priv fn put_slot(s: LogState, n: u8, w: u8) -> LogState {
+    match n { 1 => LogState { s1: w, ..s }, 2 => LogState { s2: w, ..s }, _ => LogState { s3: w, ..s } }
+}
+
+impl verify.Model<LogState, LogAct> for Log {
+    fn init(_m: Self, mut out: Vec<LogState>) {
+        out.push(LogState { s1: 0, s2: 0, s3: 0, top: 0, boundary: 0, t1: 0, t2: 0, c1: false, c2: false, z1: false, z2: false, bad: false })
+    }
+
+    fn actions(m: Self, _s: LogState, mut out: Vec<LogAct>) {
+        for w in 1u8..3 {
+            out.push(LogAct.Prepare { w })
+            out.push(LogAct.Create { w })
+            out.push(LogAct.Confirm { w })
+        }
+        if m.boundary { out.push(LogAct.Mark) }
+        for slot in 1u8..3 { out.push(LogAct.Clean { slot }) }
+    }
+
+    fn step(m: Self, s: LogState, a: LogAct) -> Option<LogState> {
+        match a {
+            LogAct.Prepare { w } => {
+                let t: u8 = if w == 1 { s.t1 } else { s.t2 }
+                if t != 0 || s.top >= 3 { return .None };
+                .Some(if w == 1 { LogState { t1: s.top + 1, ..s } } else { LogState { t2: s.top + 1, ..s } })
+            },
+            LogAct.Create { w } => {
+                let t: u8 = if w == 1 { s.t1 } else { s.t2 }
+                let c: bool = if w == 1 { s.c1 } else { s.c2 }
+                if t == 0 || c { return .None }
+                if slot_of(s, t) != 0 {
+                    return .Some(if w == 1 { LogState { t1: 0, ..s } } else { LogState { t2: 0, ..s } })
+                }
+                let n: LogState = put_slot(LogState { top: if t > s.top { t } else { s.top }, ..s }, t, w);
+                .Some(if w == 1 { LogState { c1: true, z1: t <= s.top, ..n } } else { LogState { c2: true, z2: t <= s.top, ..n } })
+            },
+            LogAct.Confirm { w } => {
+                let t: u8 = if w == 1 { s.t1 } else { s.t2 }
+                let c: bool = if w == 1 { s.c1 } else { s.c2 }
+                if !c { return .None }
+                let refused: bool = m.boundary && t <= s.boundary
+                // Confirming a reused slot confirms a write that no reader will ever see.
+                let wrong: bool = !refused && (if w == 1 { s.z1 } else { s.z2 });
+                .Some(if w == 1 {
+                    LogState { t1: 0, c1: false, bad: s.bad || wrong, ..s }
+                } else {
+                    LogState { t2: 0, c2: false, bad: s.bad || wrong, ..s }
+                })
+            },
+            LogAct.Mark => if s.top > 1 && s.boundary < s.top - 1 { .Some(LogState { boundary: s.top - 1, ..s }) } else { .None },
+            LogAct.Clean { slot } => {
+                if slot >= s.top || slot_of(s, slot) == 0 || (m.boundary && slot > s.boundary) { return .None };
+                .Some(put_slot(s, slot, 0))
+            },
+        }
+    }
+
+    fn check(_m: Self, s: LogState, mut broken: Vec<verify.FailureId>) {
+        if s.bad { broken.push(verify.FailureId.invariant("slot", .Custom("reused"))) }
+    }
+}

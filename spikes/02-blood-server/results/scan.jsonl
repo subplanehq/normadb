@@ -1,0 +1,240 @@
+{"round": 0, "nq": 1, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [1519, 5630, 15042, 15125, 15260, 15164, 15160, 15172, 15298, 15190, 15161, 15161, 15230, 15229, 15203], "outside": 0.05, "dirty": false}
+{"round": 0, "nq": 1, "w": 1, "mode": "mmap", "lang": "c", "mbps": [13050, 14787, 14814, 15135, 15165, 15213, 15206, 15214, 14525, 14937, 15050, 15020, 15054, 15051, 15066], "outside": 0.07, "dirty": false}
+{"round": 0, "nq": 1, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [12856, 14442, 14807, 14826, 14796, 14770, 14774, 14755, 14828, 14950, 14986, 14948, 14956, 14958, 14920], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 1, "w": 1, "mode": "pread", "lang": "blood", "mbps": [8059, 8589, 8253, 8506, 8727, 8706, 8758, 8765, 8758, 8779, 8745, 8750, 8712, 8750, 8756], "outside": 0.06, "dirty": false}
+{"round": 0, "nq": 1, "w": 1, "mode": "pread", "lang": "c", "mbps": [8667, 8686, 8710, 8715, 8756, 8653, 8680, 8745, 8744, 8705, 8744, 8783, 8240, 8128, 8240], "outside": 0.13, "dirty": false}
+{"round": 0, "nq": 1, "w": 1, "mode": "pread", "lang": "clang", "mbps": [3205, 8865, 8856, 8876, 8861, 8859, 8848, 8850, 8855, 8825, 8859, 8875, 8871, 8750, 8809], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 1, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [19069, 23605, 23676, 23000, 23321, 23699, 23525, 23103, 23103, 23070, 23086, 23647, 23635, 23521, 23494], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 1, "w": 2, "mode": "mmap", "lang": "c", "mbps": [6929, 8176, 20756, 23663, 23559, 23444, 23631, 23567, 23569, 23545, 23591, 23529, 23649, 23744, 23832], "outside": 0.05, "dirty": false}
+{"round": 0, "nq": 1, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [21648, 23239, 23407, 23423, 23537, 23487, 23557, 23546, 23513, 23386, 23370, 23366, 23378, 23304, 23483], "outside": 0.01, "dirty": false}
+{"round": 0, "nq": 1, "w": 2, "mode": "pread", "lang": "blood", "mbps": [15170, 15626, 15604, 15700, 15507, 15528, 15550, 15599, 15805, 15807, 15737, 15679, 15691, 15715, 15784], "outside": 0.03, "dirty": false}
+{"round": 0, "nq": 1, "w": 2, "mode": "pread", "lang": "c", "mbps": [16275, 16055, 16155, 15933, 16166, 16010, 16183, 16094, 16102, 16025, 16081, 16104, 15980, 16145, 16000], "outside": 0.04, "dirty": false}
+{"round": 0, "nq": 1, "w": 2, "mode": "pread", "lang": "clang", "mbps": [16089, 16223, 16358, 16319, 16268, 16403, 16290, 16335, 16289, 16308, 16235, 16078, 16195, 16228, 16223], "outside": 0.03, "dirty": false}
+{"round": 0, "nq": 1, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [25747, 26398, 27127, 27394, 27420, 27521, 27071, 27313, 27508, 26139, 27631, 27812, 27744, 27600, 27507], "outside": 0.0, "dirty": false}
+{"round": 0, "nq": 1, "w": 4, "mode": "mmap", "lang": "c", "mbps": [26482, 27600, 27228, 27339, 27328, 27567, 27570, 27581, 27724, 27783, 27937, 27851, 27660, 27693, 27813], "outside": 0.06, "dirty": false}
+{"round": 0, "nq": 1, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [26262, 27554, 27608, 27296, 27515, 27585, 27614, 27612, 27623, 27679, 27562, 27451, 27642, 27560, 27588], "outside": 0.05, "dirty": false}
+{"round": 0, "nq": 1, "w": 4, "mode": "pread", "lang": "blood", "mbps": [23852, 25859, 26040, 25989, 26050, 25296, 25665, 26157, 25815, 25926, 26012, 26199, 26292, 26053, 25994], "outside": 0.07, "dirty": false}
+{"round": 0, "nq": 1, "w": 4, "mode": "pread", "lang": "c", "mbps": [26077, 25848, 23001, 26194, 25751, 25790, 26222, 25330, 26117, 25910, 26118, 25041, 25890, 25844, 26211], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 1, "w": 4, "mode": "pread", "lang": "clang", "mbps": [25260, 25929, 23615, 25785, 26287, 26182, 26261, 26156, 26276, 26279, 26264, 26319, 26054, 26402, 26513], "outside": 0.07, "dirty": false}
+{"round": 0, "nq": 1, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [29050, 31400, 31344, 31563, 31569, 31606, 31372, 31802, 31813, 31896, 32060, 31939, 32116, 32034, 32056], "outside": 0.06, "dirty": false}
+{"round": 0, "nq": 1, "w": 6, "mode": "mmap", "lang": "c", "mbps": [29483, 31517, 31727, 31754, 31662, 31751, 31782, 31921, 31942, 31977, 31961, 32016, 30700, 27657, 25254], "outside": 0.29, "dirty": false}
+{"round": 0, "nq": 1, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [27839, 29595, 30006, 29453, 27754, 28528, 29169, 29670, 30098, 29613, 30067, 27935, 28665, 27949, 30378], "outside": 1.04, "dirty": true}
+{"round": 0, "nq": 1, "w": 6, "mode": "pread", "lang": "blood", "mbps": [9721, 10575, 12124, 25363, 27815, 27312, 27240, 26136, 27732, 27667, 28042, 27411, 26942, 27260, 27532], "outside": 0.1, "dirty": false}
+{"round": 0, "nq": 1, "w": 6, "mode": "pread", "lang": "c", "mbps": [10305, 10385, 10891, 20443, 25416, 27156, 25096, 25767, 26718, 26514, 26885, 26762, 26381, 25969, 26674], "outside": 0.09, "dirty": false}
+{"round": 0, "nq": 1, "w": 6, "mode": "pread", "lang": "clang", "mbps": [26295, 26698, 26726, 26348, 27039, 27146, 26999, 26779, 26287, 25444, 26952, 26542, 27120, 27352, 27338], "outside": 0.1, "dirty": false}
+{"round": 0, "nq": 8, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [1764, 2820, 2818, 2827, 2838], "outside": 0.04, "dirty": false}
+{"round": 0, "nq": 8, "w": 1, "mode": "mmap", "lang": "c", "mbps": [2648, 2719, 2723, 2728, 2734], "outside": 0.03, "dirty": false}
+{"round": 0, "nq": 8, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [2626, 2707, 2721, 2731, 2727], "outside": 1.01, "dirty": true}
+{"round": 0, "nq": 8, "w": 1, "mode": "pread", "lang": "blood", "mbps": [1651, 2532, 2527, 2529, 2535], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 8, "w": 1, "mode": "pread", "lang": "c", "mbps": [2417, 2429, 2430, 2436, 2425], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 8, "w": 1, "mode": "pread", "lang": "clang", "mbps": [2379, 2473, 2482, 2480, 2473], "outside": 0.13, "dirty": false}
+{"round": 0, "nq": 8, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [5076, 5584, 5411, 5546, 5428], "outside": 0.05, "dirty": false}
+{"round": 0, "nq": 8, "w": 2, "mode": "mmap", "lang": "c", "mbps": [5142, 5220, 5219, 5328, 5226], "outside": 0.03, "dirty": false}
+{"round": 0, "nq": 8, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [5138, 5308, 5346, 5357, 5370], "outside": 0.04, "dirty": false}
+{"round": 0, "nq": 8, "w": 2, "mode": "pread", "lang": "blood", "mbps": [4781, 4909, 4712, 4842, 4770], "outside": 0.15, "dirty": false}
+{"round": 0, "nq": 8, "w": 2, "mode": "pread", "lang": "c", "mbps": [4676, 4691, 4689, 4723, 4735], "outside": 0.04, "dirty": false}
+{"round": 0, "nq": 8, "w": 2, "mode": "pread", "lang": "clang", "mbps": [4801, 4835, 4840, 4848, 4841], "outside": 0.0, "dirty": false}
+{"round": 0, "nq": 8, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [9554, 10013, 10184, 10039, 10002], "outside": 0.08, "dirty": false}
+{"round": 0, "nq": 8, "w": 4, "mode": "mmap", "lang": "c", "mbps": [9265, 9849, 9791, 9566, 9810], "outside": 0.06, "dirty": false}
+{"round": 0, "nq": 8, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [9332, 9806, 9704, 9943, 9744], "outside": 0.01, "dirty": false}
+{"round": 0, "nq": 8, "w": 4, "mode": "pread", "lang": "blood", "mbps": [8963, 9082, 9274, 9062, 9039], "outside": 0.05, "dirty": false}
+{"round": 0, "nq": 8, "w": 4, "mode": "pread", "lang": "c", "mbps": [8870, 8929, 8427, 8890, 9000], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 8, "w": 4, "mode": "pread", "lang": "clang", "mbps": [9085, 9213, 9223, 9099, 9092], "outside": 0.02, "dirty": false}
+{"round": 0, "nq": 8, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [12473, 12675, 12662, 12773, 12831], "outside": 0.1, "dirty": false}
+{"round": 0, "nq": 8, "w": 6, "mode": "mmap", "lang": "c", "mbps": [12421, 12626, 11963, 12307, 12167], "outside": 0.06, "dirty": false}
+{"round": 0, "nq": 8, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [12278, 12474, 12316, 12040, 12271], "outside": 0.05, "dirty": false}
+{"round": 0, "nq": 8, "w": 6, "mode": "pread", "lang": "blood", "mbps": [12322, 12515, 11909, 12637, 12721], "outside": 0.07, "dirty": false}
+{"round": 0, "nq": 8, "w": 6, "mode": "pread", "lang": "c", "mbps": [12451, 12347, 12472, 12217, 12216], "outside": 0.05, "dirty": false}
+{"round": 0, "nq": 8, "w": 6, "mode": "pread", "lang": "clang", "mbps": [12676, 12597, 12507, 12741, 12747], "outside": 0.05, "dirty": false}
+{"round": 1, "nq": 1, "w": 1, "mode": "mmap", "lang": "c", "mbps": [3810, 13087, 14841, 14938, 14926, 14913, 14892, 14956, 14959, 14917, 14911, 14958, 14962, 14729, 14828], "outside": 0.04, "dirty": false}
+{"round": 1, "nq": 1, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [12998, 14588, 14677, 14731, 14707, 14836, 14791, 14831, 14566, 14813, 14745, 14626, 14537, 14692, 14508], "outside": 0.03, "dirty": false}
+{"round": 1, "nq": 1, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [13618, 15173, 14980, 15135, 15478, 14984, 15308, 15468, 15576, 15583, 15549, 15841, 15891, 12293, 14941], "outside": 0.27, "dirty": false}
+{"round": 1, "nq": 1, "w": 1, "mode": "pread", "lang": "c", "mbps": [8557, 8712, 8743, 8757, 8727, 8706, 8708, 8696, 8718, 8733, 8764, 8763, 8763, 8706, 8683], "outside": 0.03, "dirty": false}
+{"round": 1, "nq": 1, "w": 1, "mode": "pread", "lang": "clang", "mbps": [8789, 8852, 8823, 8818, 8844, 8856, 8845, 8825, 8746, 8831, 8839, 8839, 8831, 8868, 8845], "outside": 0.01, "dirty": false}
+{"round": 1, "nq": 1, "w": 1, "mode": "pread", "lang": "blood", "mbps": [8630, 8641, 8697, 8724, 8753, 8762, 8727, 8753, 8678, 8660, 8699, 8686, 8742, 8742, 8754], "outside": 0.02, "dirty": false}
+{"round": 1, "nq": 1, "w": 2, "mode": "mmap", "lang": "c", "mbps": [21010, 23448, 23618, 23736, 20247, 20550, 22944, 23290, 23381, 23646, 23663, 23724, 23489, 23705, 23544], "outside": 0.26, "dirty": false}
+{"round": 1, "nq": 1, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [21737, 23958, 24116, 24050, 23892, 23975, 24014, 24145, 24196, 24214, 22962, 23552, 23026, 23901, 23881], "outside": 0.05, "dirty": false}
+{"round": 1, "nq": 1, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [21911, 23470, 23306, 23659, 23452, 23278, 23148, 23445, 20111, 21647, 22903, 23330, 23482, 23836, 23810], "outside": 0.18, "dirty": false}
+{"round": 1, "nq": 1, "w": 2, "mode": "pread", "lang": "c", "mbps": [16009, 16002, 15381, 14763, 15961, 15888, 16216, 16223, 16203, 16066, 15906, 16135, 16056, 15994, 15976], "outside": 0.13, "dirty": false}
+{"round": 1, "nq": 1, "w": 2, "mode": "pread", "lang": "clang", "mbps": [16125, 16269, 16287, 16194, 16267, 16136, 16201, 16066, 16311, 16293, 16173, 16248, 16274, 16319, 16434], "outside": 0.01, "dirty": false}
+{"round": 1, "nq": 1, "w": 2, "mode": "pread", "lang": "blood", "mbps": [15209, 15843, 15816, 15788, 15650, 15701, 15766, 15675, 15486, 15659, 15670, 15709, 15716, 15579, 15609], "outside": 0.03, "dirty": false}
+{"round": 1, "nq": 1, "w": 4, "mode": "mmap", "lang": "c", "mbps": [25240, 26851, 27028, 27679, 27555, 27665, 27660, 27728, 27641, 27699, 27781, 27722, 27736, 27865, 27911], "outside": 0.07, "dirty": false}
+{"round": 1, "nq": 1, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [26171, 27431, 27601, 27316, 27241, 27548, 27537, 27695, 27547, 27530, 27528, 27498, 27564, 27648, 27626], "outside": 0.01, "dirty": false}
+{"round": 1, "nq": 1, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [25698, 27252, 27426, 27271, 27209, 27357, 27377, 27542, 27574, 27265, 27505, 27748, 27766, 27798, 27677], "outside": -0.01, "dirty": false}
+{"round": 1, "nq": 1, "w": 4, "mode": "pread", "lang": "c", "mbps": [25571, 26143, 26044, 25743, 24291, 25887, 23901, 26167, 26393, 25933, 24125, 26016, 26112, 26062, 24316], "outside": 0.04, "dirty": false}
+{"round": 1, "nq": 1, "w": 4, "mode": "pread", "lang": "clang", "mbps": [26238, 26090, 26451, 26154, 26150, 26232, 25711, 24417, 24359, 24397, 26304, 26366, 26178, 26076, 26169], "outside": 0.01, "dirty": false}
+{"round": 1, "nq": 1, "w": 4, "mode": "pread", "lang": "blood", "mbps": [24530, 25684, 26131, 26059, 25970, 25891, 26319, 26003, 25798, 25653, 25861, 25711, 26019, 25855, 26176], "outside": 0.06, "dirty": false}
+{"round": 1, "nq": 1, "w": 6, "mode": "mmap", "lang": "c", "mbps": [29381, 31620, 31618, 31609, 31724, 31698, 31710, 31683, 31653, 31879, 31824, 31965, 31904, 31922, 31883], "outside": 0.03, "dirty": false}
+{"round": 1, "nq": 1, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [29150, 30873, 30806, 30944, 30779, 30836, 30874, 30981, 30871, 30879, 30927, 30925, 30862, 30948, 30882], "outside": 0.07, "dirty": false}
+{"round": 1, "nq": 1, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [12799, 13846, 13887, 17498, 29959, 31294, 31343, 30883, 32024, 31840, 31751, 31724, 31778, 31800, 32007], "outside": 0.11, "dirty": false}
+{"round": 1, "nq": 1, "w": 6, "mode": "pread", "lang": "c", "mbps": [25971, 25533, 25648, 27040, 27218, 26500, 27245, 26571, 26283, 27520, 26110, 26872, 26501, 27250, 25583], "outside": 0.07, "dirty": false}
+{"round": 1, "nq": 1, "w": 6, "mode": "pread", "lang": "clang", "mbps": [26953, 25685, 26122, 27222, 26617, 27017, 26158, 27774, 27418, 27801, 27220, 27534, 27388, 27682, 26984], "outside": 0.04, "dirty": false}
+{"round": 1, "nq": 1, "w": 6, "mode": "pread", "lang": "blood", "mbps": [24848, 27371, 27383, 26567, 27357, 27134, 27412, 26942, 26259, 26740, 27235, 27222, 26718, 26917, 26331], "outside": 0.05, "dirty": false}
+{"round": 1, "nq": 8, "w": 1, "mode": "mmap", "lang": "c", "mbps": [1721, 2682, 2708, 2710, 2719], "outside": 0.03, "dirty": false}
+{"round": 1, "nq": 8, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [2695, 2780, 2796, 2795, 2795], "outside": 0.02, "dirty": false}
+{"round": 1, "nq": 8, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [2646, 2810, 2844, 2847, 2845], "outside": 0.01, "dirty": false}
+{"round": 1, "nq": 8, "w": 1, "mode": "pread", "lang": "c", "mbps": [2407, 2422, 2433, 2429, 2425], "outside": 0.01, "dirty": false}
+{"round": 1, "nq": 8, "w": 1, "mode": "pread", "lang": "clang", "mbps": [2481, 2476, 2482, 2485, 2482], "outside": 0.02, "dirty": false}
+{"round": 1, "nq": 8, "w": 1, "mode": "pread", "lang": "blood", "mbps": [2509, 2532, 2534, 2529, 2539], "outside": 0.01, "dirty": false}
+{"round": 1, "nq": 8, "w": 2, "mode": "mmap", "lang": "c", "mbps": [4979, 5183, 5247, 5200, 5324], "outside": 0.03, "dirty": false}
+{"round": 1, "nq": 8, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [5119, 5353, 5327, 5532, 5546], "outside": 0.02, "dirty": false}
+{"round": 1, "nq": 8, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [5258, 5493, 5488, 5187, 5370], "outside": 0.27, "dirty": false}
+{"round": 1, "nq": 8, "w": 2, "mode": "pread", "lang": "c", "mbps": [4697, 4681, 4698, 4695, 4721], "outside": 0.0, "dirty": false}
+{"round": 1, "nq": 8, "w": 2, "mode": "pread", "lang": "clang", "mbps": [4799, 4809, 4812, 4869, 4828], "outside": 0.04, "dirty": false}
+{"round": 1, "nq": 8, "w": 2, "mode": "pread", "lang": "blood", "mbps": [4856, 4792, 4663, 4825, 4655], "outside": 0.02, "dirty": false}
+{"round": 1, "nq": 8, "w": 4, "mode": "mmap", "lang": "c", "mbps": [9307, 9630, 9555, 9753, 9714], "outside": 0.04, "dirty": false}
+{"round": 1, "nq": 8, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [9552, 9806, 9826, 9642, 10051], "outside": 0.04, "dirty": false}
+{"round": 1, "nq": 8, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [9090, 9694, 9992, 9902, 9917], "outside": 0.04, "dirty": false}
+{"round": 1, "nq": 8, "w": 4, "mode": "pread", "lang": "c", "mbps": [8840, 8736, 8964, 8947, 8951], "outside": 0.07, "dirty": false}
+{"round": 1, "nq": 8, "w": 4, "mode": "pread", "lang": "clang", "mbps": [9169, 9044, 9107, 9222, 9187], "outside": 0.09, "dirty": false}
+{"round": 1, "nq": 8, "w": 4, "mode": "pread", "lang": "blood", "mbps": [8710, 9163, 9095, 9266, 9093], "outside": 0.03, "dirty": false}
+{"round": 1, "nq": 8, "w": 6, "mode": "mmap", "lang": "c", "mbps": [11593, 12191, 12551, 12322, 12202], "outside": 0.09, "dirty": false}
+{"round": 1, "nq": 8, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [12300, 12794, 12708, 12451, 12192], "outside": 0.07, "dirty": false}
+{"round": 1, "nq": 8, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [12191, 12858, 13151, 12749, 12722], "outside": 0.09, "dirty": false}
+{"round": 1, "nq": 8, "w": 6, "mode": "pread", "lang": "c", "mbps": [12248, 11891, 12392, 12375, 12216], "outside": 0.05, "dirty": false}
+{"round": 1, "nq": 8, "w": 6, "mode": "pread", "lang": "clang", "mbps": [12561, 12507, 12557, 12390, 12424], "outside": 0.02, "dirty": false}
+{"round": 1, "nq": 8, "w": 6, "mode": "pread", "lang": "blood", "mbps": [11366, 10999, 11757, 12053, 11831], "outside": 1.02, "dirty": true}
+{"round": 2, "nq": 1, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [3768, 13015, 14616, 14488, 14640, 14743, 14760, 14481, 14773, 14406, 14742, 14680, 14822, 14739, 14746], "outside": 0.02, "dirty": false}
+{"round": 2, "nq": 1, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [13406, 14955, 15108, 14511, 14702, 14880, 14914, 15069, 15119, 15256, 15327, 15416, 15529, 15514, 15536], "outside": 0.05, "dirty": false}
+{"round": 2, "nq": 1, "w": 1, "mode": "mmap", "lang": "c", "mbps": [13242, 14893, 15008, 14734, 14965, 14828, 14985, 14734, 14982, 14751, 14948, 14903, 14935, 14978, 14434], "outside": 0.02, "dirty": false}
+{"round": 2, "nq": 1, "w": 1, "mode": "pread", "lang": "clang", "mbps": [8683, 8852, 8784, 8780, 8772, 8816, 8759, 8787, 8830, 8853, 8841, 8774, 8836, 8827, 8817], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 1, "w": 1, "mode": "pread", "lang": "blood", "mbps": [8649, 8690, 8722, 8741, 8720, 8712, 8741, 8726, 8740, 8743, 8740, 8731, 8664, 8711, 8719], "outside": 0.01, "dirty": false}
+{"round": 2, "nq": 1, "w": 1, "mode": "pread", "lang": "c", "mbps": [8690, 8766, 8745, 8760, 8745, 8757, 8745, 8504, 8299, 8020, 8331, 8667, 8740, 8674, 8733], "outside": 0.21, "dirty": false}
+{"round": 2, "nq": 1, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [21037, 23587, 23496, 23467, 23300, 23354, 23421, 23363, 23406, 23304, 23424, 23362, 23584, 23735, 23707], "outside": 0.04, "dirty": false}
+{"round": 2, "nq": 1, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [21474, 23307, 23433, 23270, 23309, 23502, 23375, 23200, 23155, 23136, 23326, 23306, 23442, 23345, 23534], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 1, "w": 2, "mode": "mmap", "lang": "c", "mbps": [21645, 23311, 23762, 23837, 23890, 23803, 23957, 23866, 23827, 24015, 23904, 23821, 24044, 23961, 23855], "outside": 0.04, "dirty": false}
+{"round": 2, "nq": 1, "w": 2, "mode": "pread", "lang": "clang", "mbps": [16110, 16275, 16119, 16333, 16179, 16460, 16179, 16280, 16403, 16243, 16431, 16204, 16309, 16228, 16306], "outside": 0.02, "dirty": false}
+{"round": 2, "nq": 1, "w": 2, "mode": "pread", "lang": "blood", "mbps": [15104, 15748, 15547, 15661, 15641, 15600, 15570, 15707, 15721, 15637, 15575, 15602, 15813, 15790, 15826], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 1, "w": 2, "mode": "pread", "lang": "c", "mbps": [16026, 16072, 16181, 16099, 16131, 16131, 16109, 16087, 16128, 16031, 16255, 16128, 15993, 16007, 16081], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 1, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [25534, 26772, 26315, 26934, 27507, 27157, 27223, 27412, 27597, 27503, 27632, 27561, 27577, 27632, 27486], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 1, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [25518, 27293, 27429, 27555, 27317, 27447, 27538, 27466, 27444, 27649, 27799, 27694, 27836, 27831, 27877], "outside": 0.05, "dirty": false}
+{"round": 2, "nq": 1, "w": 4, "mode": "mmap", "lang": "c", "mbps": [26462, 27811, 27266, 27858, 27588, 27807, 27853, 27821, 27894, 27667, 27816, 27808, 27862, 27840, 27573], "outside": 0.05, "dirty": false}
+{"round": 2, "nq": 1, "w": 4, "mode": "pread", "lang": "clang", "mbps": [8261, 8212, 11775, 25669, 24271, 26133, 25882, 25917, 26116, 25756, 23981, 26317, 25906, 26345, 26211], "outside": 0.09, "dirty": false}
+{"round": 2, "nq": 1, "w": 4, "mode": "pread", "lang": "blood", "mbps": [24446, 25140, 25743, 25853, 25925, 26088, 25081, 26040, 25814, 25005, 21420, 25582, 25699, 26016, 25855], "outside": 0.22, "dirty": false}
+{"round": 2, "nq": 1, "w": 4, "mode": "pread", "lang": "c", "mbps": [25564, 26192, 26224, 25879, 25806, 26302, 25931, 24099, 25766, 25917, 25674, 25884, 26181, 26272, 26201], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 1, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [28794, 30765, 30733, 30781, 30853, 30458, 30660, 30774, 30697, 30863, 30844, 30697, 30938, 30818, 30848], "outside": 0.06, "dirty": false}
+{"round": 2, "nq": 1, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [29648, 31708, 31659, 31066, 31124, 31022, 31773, 31058, 31837, 31753, 31341, 31058, 31570, 31247, 31356], "outside": 0.04, "dirty": false}
+{"round": 2, "nq": 1, "w": 6, "mode": "mmap", "lang": "c", "mbps": [29534, 31710, 31693, 31671, 31699, 31759, 31900, 31928, 31861, 31829, 31749, 31835, 31982, 31842, 31829], "outside": 0.06, "dirty": false}
+{"round": 2, "nq": 1, "w": 6, "mode": "pread", "lang": "clang", "mbps": [26061, 26395, 25405, 26857, 26655, 26986, 26141, 26261, 27066, 26983, 27403, 27620, 26930, 27386, 27526], "outside": 0.08, "dirty": false}
+{"round": 2, "nq": 1, "w": 6, "mode": "pread", "lang": "blood", "mbps": [25719, 27615, 27190, 27393, 27577, 27576, 27187, 27508, 27137, 27406, 27553, 26870, 27342, 26791, 27373], "outside": 0.06, "dirty": false}
+{"round": 2, "nq": 1, "w": 6, "mode": "pread", "lang": "c", "mbps": [26599, 27176, 26818, 26842, 26533, 26786, 26089, 27277, 27875, 27412, 27734, 25930, 27416, 26509, 27431], "outside": 0.11, "dirty": false}
+{"round": 2, "nq": 8, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [1714, 2783, 2791, 2790, 2782], "outside": 0.04, "dirty": false}
+{"round": 2, "nq": 8, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [2743, 2820, 2831, 2838, 2727], "outside": 0.1, "dirty": false}
+{"round": 2, "nq": 8, "w": 1, "mode": "mmap", "lang": "c", "mbps": [2627, 2711, 2704, 2734, 2725], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 8, "w": 1, "mode": "pread", "lang": "clang", "mbps": [2471, 2471, 2474, 2486, 2456], "outside": 0.02, "dirty": false}
+{"round": 2, "nq": 8, "w": 1, "mode": "pread", "lang": "blood", "mbps": [2513, 2523, 2530, 2533, 2526], "outside": 0.02, "dirty": false}
+{"round": 2, "nq": 8, "w": 1, "mode": "pread", "lang": "c", "mbps": [2422, 2318, 2428, 2343, 2423], "outside": 0.24, "dirty": false}
+{"round": 2, "nq": 8, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [5149, 5449, 5510, 5347, 5384], "outside": 0.09, "dirty": false}
+{"round": 2, "nq": 8, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [5336, 5355, 5269, 5580, 5384], "outside": 0.06, "dirty": false}
+{"round": 2, "nq": 8, "w": 2, "mode": "mmap", "lang": "c", "mbps": [5064, 5075, 5128, 5136, 5291], "outside": 0.05, "dirty": false}
+{"round": 2, "nq": 8, "w": 2, "mode": "pread", "lang": "clang", "mbps": [4799, 4638, 4790, 4829, 4682], "outside": 0.18, "dirty": false}
+{"round": 2, "nq": 8, "w": 2, "mode": "pread", "lang": "blood", "mbps": [4779, 4884, 4749, 4842, 4753], "outside": 0.04, "dirty": false}
+{"round": 2, "nq": 8, "w": 2, "mode": "pread", "lang": "c", "mbps": [4679, 4697, 4701, 4677, 4686], "outside": 0.02, "dirty": false}
+{"round": 2, "nq": 8, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [9571, 9806, 9597, 9660, 9560], "outside": 0.04, "dirty": false}
+{"round": 2, "nq": 8, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [9483, 9784, 9687, 10038, 10014], "outside": 0.17, "dirty": false}
+{"round": 2, "nq": 8, "w": 4, "mode": "mmap", "lang": "c", "mbps": [9191, 9633, 9704, 9524, 9671], "outside": 0.03, "dirty": false}
+{"round": 2, "nq": 8, "w": 4, "mode": "pread", "lang": "clang", "mbps": [9127, 8561, 9155, 9174, 9284], "outside": 0.05, "dirty": false}
+{"round": 2, "nq": 8, "w": 4, "mode": "pread", "lang": "blood", "mbps": [9176, 9170, 9180, 9174, 8866], "outside": 0.18, "dirty": false}
+{"round": 2, "nq": 8, "w": 4, "mode": "pread", "lang": "c", "mbps": [7651, 8920, 9065, 8993, 9118], "outside": 0.12, "dirty": false}
+{"round": 2, "nq": 8, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [11829, 12932, 12439, 12394, 12417], "outside": 0.17, "dirty": false}
+{"round": 2, "nq": 8, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [11610, 12707, 12950, 13067, 12868], "outside": 0.08, "dirty": false}
+{"round": 2, "nq": 8, "w": 6, "mode": "mmap", "lang": "c", "mbps": [12260, 11795, 12536, 12374, 12232], "outside": 0.06, "dirty": false}
+{"round": 2, "nq": 8, "w": 6, "mode": "pread", "lang": "clang", "mbps": [3582, 12212, 12049, 12584, 12633], "outside": 0.13, "dirty": false}
+{"round": 2, "nq": 8, "w": 6, "mode": "pread", "lang": "blood", "mbps": [12551, 12414, 12496, 12528, 12477], "outside": 0.02, "dirty": false}
+{"round": 2, "nq": 8, "w": 6, "mode": "pread", "lang": "c", "mbps": [12438, 11999, 12405, 12068, 12433], "outside": 0.07, "dirty": false}
+{"round": 3, "nq": 1, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [3795, 13232, 15209, 15395, 15129, 15407, 15114, 14971, 14908, 14897, 14937, 14940, 14852, 13626, 12196], "outside": 0.21, "dirty": false}
+{"round": 3, "nq": 1, "w": 1, "mode": "mmap", "lang": "c", "mbps": [11991, 14381, 14661, 14928, 14817, 14986, 14917, 14870, 14948, 14987, 15007, 14942, 14803, 14941, 14992], "outside": 0.12, "dirty": false}
+{"round": 3, "nq": 1, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [13561, 15618, 15531, 15538, 15548, 15506, 15517, 15425, 15206, 14630, 14618, 14685, 14659, 14708, 14682], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 1, "w": 1, "mode": "pread", "lang": "blood", "mbps": [8534, 8610, 8615, 8708, 8747, 8754, 8748, 8757, 8772, 8783, 8742, 8724, 8754, 8751, 8776], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 1, "w": 1, "mode": "pread", "lang": "c", "mbps": [8649, 8705, 8771, 8768, 8790, 8708, 8499, 8647, 8762, 8773, 8795, 8756, 8722, 8776, 8681], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 1, "w": 1, "mode": "pread", "lang": "clang", "mbps": [8767, 8806, 8812, 8814, 8806, 8855, 8888, 8850, 8829, 8872, 8871, 8826, 8876, 8846, 8762], "outside": 0.02, "dirty": false}
+{"round": 3, "nq": 1, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [20711, 22886, 23825, 23212, 23333, 23459, 23218, 23340, 23405, 23288, 23348, 23363, 23326, 23393, 23339], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 1, "w": 2, "mode": "mmap", "lang": "c", "mbps": [20767, 23061, 23767, 23761, 23571, 23588, 23695, 23847, 23800, 23739, 23869, 23824, 23963, 23000, 23693], "outside": 0.04, "dirty": false}
+{"round": 3, "nq": 1, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [20989, 23674, 21985, 23718, 23763, 23653, 23746, 23801, 23844, 23852, 23922, 23755, 23831, 23828, 23868], "outside": 0.08, "dirty": false}
+{"round": 3, "nq": 1, "w": 2, "mode": "pread", "lang": "blood", "mbps": [14901, 15680, 15518, 15637, 15738, 15672, 15406, 15659, 15661, 15519, 15657, 15767, 15620, 15747, 15807], "outside": 0.04, "dirty": false}
+{"round": 3, "nq": 1, "w": 2, "mode": "pread", "lang": "c", "mbps": [16074, 16239, 16295, 16280, 16332, 16270, 16039, 16316, 16200, 16210, 16306, 16080, 16066, 16069, 16049], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 1, "w": 2, "mode": "pread", "lang": "clang", "mbps": [16054, 16149, 16315, 16266, 16206, 16194, 16360, 16350, 16264, 16261, 16231, 16147, 16243, 16248, 16307], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 1, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [24783, 26993, 26829, 27012, 27081, 27778, 27568, 27242, 26977, 27197, 26734, 27089, 27522, 27142, 27545], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 1, "w": 4, "mode": "mmap", "lang": "c", "mbps": [25772, 27479, 27333, 27637, 27659, 27820, 27182, 27910, 27920, 27877, 28079, 28007, 28178, 28007, 28014], "outside": 0.04, "dirty": false}
+{"round": 3, "nq": 1, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [26382, 27471, 27143, 27081, 27158, 27228, 27687, 27617, 27445, 27821, 27718, 27694, 27638, 27740, 27468], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 1, "w": 4, "mode": "pread", "lang": "blood", "mbps": [23545, 25943, 24721, 25496, 25443, 26245, 25936, 25802, 26080, 26031, 26113, 26223, 26320, 26096, 26065], "outside": 0.02, "dirty": false}
+{"round": 3, "nq": 1, "w": 4, "mode": "pread", "lang": "c", "mbps": [25608, 24116, 26452, 26287, 25838, 25427, 25809, 25849, 26248, 24237, 25963, 26281, 26104, 25900, 26345], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 1, "w": 4, "mode": "pread", "lang": "clang", "mbps": [26022, 26465, 26372, 26145, 26257, 26389, 25821, 25759, 26287, 26282, 26093, 26129, 26030, 26049, 26082], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 1, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [29059, 31253, 31395, 31411, 31681, 30908, 31511, 31860, 31996, 31953, 31558, 31734, 31583, 31641, 31984], "outside": 0.06, "dirty": false}
+{"round": 3, "nq": 1, "w": 6, "mode": "mmap", "lang": "c", "mbps": [29647, 31366, 31690, 31766, 31805, 31732, 31895, 31927, 31916, 31892, 32025, 31943, 31948, 32006, 31886], "outside": 0.05, "dirty": false}
+{"round": 3, "nq": 1, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [28809, 30713, 30711, 30810, 30850, 30913, 31036, 30832, 30808, 31050, 31016, 31044, 30920, 31015, 30786], "outside": 0.02, "dirty": false}
+{"round": 3, "nq": 1, "w": 6, "mode": "pread", "lang": "blood", "mbps": [25975, 27021, 27420, 27320, 27878, 27859, 27679, 27469, 27726, 27346, 27784, 27487, 27805, 27528, 27570], "outside": 0.06, "dirty": false}
+{"round": 3, "nq": 1, "w": 6, "mode": "pread", "lang": "c", "mbps": [26585, 26875, 26587, 26582, 26124, 27016, 26150, 26821, 26837, 28202, 27082, 28077, 26901, 26987, 28026], "outside": 0.09, "dirty": false}
+{"round": 3, "nq": 1, "w": 6, "mode": "pread", "lang": "clang", "mbps": [27116, 27551, 27660, 27803, 27813, 27127, 27251, 27760, 27671, 27577, 27813, 27099, 25224, 26897, 26760], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 8, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [1736, 2815, 2843, 2848, 2841], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 8, "w": 1, "mode": "mmap", "lang": "c", "mbps": [2621, 2694, 2727, 2732, 2735], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 8, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [2714, 2767, 2792, 2793, 2792], "outside": 0.02, "dirty": false}
+{"round": 3, "nq": 8, "w": 1, "mode": "pread", "lang": "blood", "mbps": [2504, 2534, 2537, 2542, 2532], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 8, "w": 1, "mode": "pread", "lang": "c", "mbps": [2421, 2425, 2431, 2432, 2430], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 8, "w": 1, "mode": "pread", "lang": "clang", "mbps": [2444, 2461, 2482, 2453, 2432], "outside": 0.12, "dirty": false}
+{"round": 3, "nq": 8, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [5288, 5502, 5432, 5461, 5522], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 8, "w": 2, "mode": "mmap", "lang": "c", "mbps": [5084, 5278, 5248, 5213, 5131], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 8, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [5117, 5441, 5474, 5478, 5355], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 8, "w": 2, "mode": "pread", "lang": "blood", "mbps": [4668, 4689, 4706, 4667, 4707], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 8, "w": 2, "mode": "pread", "lang": "c", "mbps": [4646, 4682, 4702, 4668, 4691], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 8, "w": 2, "mode": "pread", "lang": "clang", "mbps": [4745, 4751, 4804, 4805, 4803], "outside": 0.03, "dirty": false}
+{"round": 3, "nq": 8, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [9765, 9683, 9957, 9702, 9979], "outside": 0.04, "dirty": false}
+{"round": 3, "nq": 8, "w": 4, "mode": "mmap", "lang": "c", "mbps": [9309, 9629, 9609, 9708, 9716], "outside": 0.04, "dirty": false}
+{"round": 3, "nq": 8, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [8081, 9769, 9708, 9803, 9876], "outside": 0.04, "dirty": false}
+{"round": 3, "nq": 8, "w": 4, "mode": "pread", "lang": "blood", "mbps": [8949, 9182, 8976, 8995, 8938], "outside": 0.02, "dirty": false}
+{"round": 3, "nq": 8, "w": 4, "mode": "pread", "lang": "c", "mbps": [9038, 9060, 8939, 9028, 8849], "outside": 0.05, "dirty": false}
+{"round": 3, "nq": 8, "w": 4, "mode": "pread", "lang": "clang", "mbps": [9229, 9121, 8841, 8968, 8727], "outside": 0.05, "dirty": false}
+{"round": 3, "nq": 8, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [12269, 13096, 13021, 12707, 12893], "outside": 0.1, "dirty": false}
+{"round": 3, "nq": 8, "w": 6, "mode": "mmap", "lang": "c", "mbps": [12171, 12326, 12408, 12071, 11739], "outside": 0.09, "dirty": false}
+{"round": 3, "nq": 8, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [12408, 12576, 12763, 12930, 12668], "outside": 0.01, "dirty": false}
+{"round": 3, "nq": 8, "w": 6, "mode": "pread", "lang": "blood", "mbps": [12137, 12573, 12836, 12626, 12530], "outside": 0.05, "dirty": false}
+{"round": 3, "nq": 8, "w": 6, "mode": "pread", "lang": "c", "mbps": [12290, 12287, 12333, 11989, 12072], "outside": 0.12, "dirty": false}
+{"round": 3, "nq": 8, "w": 6, "mode": "pread", "lang": "clang", "mbps": [12587, 12324, 12442, 12217, 12338], "outside": 0.05, "dirty": false}
+{"round": 4, "nq": 1, "w": 1, "mode": "mmap", "lang": "c", "mbps": [3773, 13139, 15017, 14691, 14960, 14804, 15508, 15564, 15440, 15494, 15512, 15507, 15543, 15522, 15540], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [13185, 15080, 15126, 15015, 15214, 15505, 15324, 15405, 15446, 15493, 15489, 15117, 14649, 14653, 14664], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 1, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [13109, 14668, 14713, 14661, 14636, 15225, 15425, 15350, 15264, 15426, 15466, 15457, 15458, 15544, 15567], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 1, "mode": "pread", "lang": "c", "mbps": [8637, 8726, 8747, 8761, 8741, 8720, 8785, 8767, 8755, 8713, 8762, 8741, 8765, 8778, 8783], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 1, "w": 1, "mode": "pread", "lang": "clang", "mbps": [8769, 8823, 8877, 8829, 8841, 8859, 8788, 8870, 8884, 8882, 8852, 8809, 8849, 8852, 8872], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 1, "w": 1, "mode": "pread", "lang": "blood", "mbps": [8526, 8760, 8790, 8791, 8786, 8778, 8776, 8768, 8792, 8754, 8784, 8782, 8733, 8726, 8759], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 1, "w": 2, "mode": "mmap", "lang": "c", "mbps": [21401, 23848, 23747, 23916, 23854, 23692, 23772, 23778, 23781, 23850, 23859, 23795, 23761, 23762, 23783], "outside": 0.04, "dirty": false}
+{"round": 4, "nq": 1, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [21344, 23590, 23781, 23695, 23734, 23735, 23658, 23674, 23645, 23675, 23655, 23795, 23790, 23824, 23656], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [21640, 23645, 23532, 23749, 23641, 23798, 23750, 23605, 23617, 23385, 23421, 23374, 23376, 23314, 23210], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 2, "mode": "pread", "lang": "c", "mbps": [15972, 16339, 16134, 16079, 15997, 16049, 15992, 15958, 16072, 16093, 16133, 16164, 16120, 16157, 16062], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 2, "mode": "pread", "lang": "clang", "mbps": [16103, 16262, 16320, 16127, 16288, 16333, 16124, 16065, 16347, 16132, 16234, 16149, 16206, 15643, 16124], "outside": 0.06, "dirty": false}
+{"round": 4, "nq": 1, "w": 2, "mode": "pread", "lang": "blood", "mbps": [15133, 15779, 15780, 15807, 15858, 15826, 15677, 15715, 15705, 15680, 15677, 15676, 15689, 15676, 15737], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 4, "mode": "mmap", "lang": "c", "mbps": [25697, 27733, 27706, 27757, 27771, 27848, 27795, 27693, 27848, 27812, 27726, 27699, 27763, 27777, 27817], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 1, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [26187, 27360, 27196, 27605, 27451, 27365, 27651, 27442, 27512, 27608, 27630, 27635, 27710, 27514, 27754], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 1, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [25830, 27525, 27476, 27043, 27303, 27169, 26714, 27168, 27443, 27898, 27939, 27898, 27720, 27877, 27797], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 1, "w": 4, "mode": "pread", "lang": "c", "mbps": [26050, 26011, 26046, 23888, 25956, 25803, 26179, 26060, 26260, 25904, 25856, 24221, 26384, 26507, 26222], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 4, "mode": "pread", "lang": "clang", "mbps": [26486, 26204, 26304, 26365, 26201, 26318, 26352, 26407, 26491, 26084, 26366, 26189, 26366, 25998, 26547], "outside": 0.0, "dirty": false}
+{"round": 4, "nq": 1, "w": 4, "mode": "pread", "lang": "blood", "mbps": [24698, 25677, 26233, 25944, 25942, 26061, 22446, 25859, 25555, 25819, 25654, 25898, 25950, 25689, 25722], "outside": 0.04, "dirty": false}
+{"round": 4, "nq": 1, "w": 6, "mode": "mmap", "lang": "c", "mbps": [29037, 31427, 31651, 31652, 31728, 31816, 31707, 31085, 31785, 31777, 31958, 31927, 32035, 31990, 31987], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [29143, 30903, 30988, 30994, 31086, 30992, 31081, 31032, 30989, 31009, 31011, 30982, 31044, 30974, 30991], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 1, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [29115, 30944, 31261, 31365, 31499, 31164, 31305, 31177, 31552, 31049, 31496, 31980, 31569, 30928, 31360], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 1, "w": 6, "mode": "pread", "lang": "c", "mbps": [26575, 25973, 27863, 27395, 26115, 27903, 27424, 27149, 27274, 27084, 26966, 26731, 27297, 27201, 26549], "outside": 0.04, "dirty": false}
+{"round": 4, "nq": 1, "w": 6, "mode": "pread", "lang": "clang", "mbps": [25828, 27023, 26862, 26897, 26147, 27379, 27190, 27795, 26533, 27165, 27205, 26687, 27261, 25842, 27120], "outside": 0.06, "dirty": false}
+{"round": 4, "nq": 1, "w": 6, "mode": "pread", "lang": "blood", "mbps": [24483, 27594, 27577, 27585, 27407, 28045, 27802, 28288, 27626, 27910, 28028, 27621, 27504, 27825, 27397], "outside": 0.08, "dirty": false}
+{"round": 4, "nq": 8, "w": 1, "mode": "mmap", "lang": "c", "mbps": [1736, 2705, 2696, 2692, 2680], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 8, "w": 1, "mode": "mmap", "lang": "clang", "mbps": [2644, 2803, 2808, 2803, 2845], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 8, "w": 1, "mode": "mmap", "lang": "blood", "mbps": [2666, 2797, 2850, 2845, 2847], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 8, "w": 1, "mode": "pread", "lang": "c", "mbps": [2427, 2419, 2433, 2426, 2431], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 8, "w": 1, "mode": "pread", "lang": "clang", "mbps": [2444, 2478, 2480, 2468, 2486], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 8, "w": 1, "mode": "pread", "lang": "blood", "mbps": [2522, 2534, 2536, 2540, 2539], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 8, "w": 2, "mode": "mmap", "lang": "c", "mbps": [5169, 5363, 5335, 5345, 5214], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 8, "w": 2, "mode": "mmap", "lang": "clang", "mbps": [5131, 5346, 5409, 5393, 5389], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 8, "w": 2, "mode": "mmap", "lang": "blood", "mbps": [5195, 5429, 5425, 5314, 5412], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 8, "w": 2, "mode": "pread", "lang": "c", "mbps": [4678, 4745, 4745, 4689, 4679], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 8, "w": 2, "mode": "pread", "lang": "clang", "mbps": [4794, 4805, 4803, 4794, 4809], "outside": -0.0, "dirty": false}
+{"round": 4, "nq": 8, "w": 2, "mode": "pread", "lang": "blood", "mbps": [4857, 4816, 4748, 4690, 4815], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 8, "w": 4, "mode": "mmap", "lang": "c", "mbps": [9225, 9558, 9600, 9588, 9455], "outside": 0.04, "dirty": false}
+{"round": 4, "nq": 8, "w": 4, "mode": "mmap", "lang": "clang", "mbps": [9098, 10094, 9801, 9364, 9923], "outside": 0.04, "dirty": false}
+{"round": 4, "nq": 8, "w": 4, "mode": "mmap", "lang": "blood", "mbps": [9151, 9851, 9662, 9849, 9871], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 8, "w": 4, "mode": "pread", "lang": "c", "mbps": [8884, 8451, 9031, 9040, 9006], "outside": 0.03, "dirty": false}
+{"round": 4, "nq": 8, "w": 4, "mode": "pread", "lang": "clang", "mbps": [9174, 9163, 9249, 9216, 9227], "outside": 0.02, "dirty": false}
+{"round": 4, "nq": 8, "w": 4, "mode": "pread", "lang": "blood", "mbps": [9122, 9122, 9049, 9005, 8959], "outside": 0.01, "dirty": false}
+{"round": 4, "nq": 8, "w": 6, "mode": "mmap", "lang": "c", "mbps": [12151, 12022, 11883, 11709, 12305], "outside": 0.12, "dirty": false}
+{"round": 4, "nq": 8, "w": 6, "mode": "mmap", "lang": "clang", "mbps": [12553, 12826, 12557, 12111, 12281], "outside": 0.05, "dirty": false}
+{"round": 4, "nq": 8, "w": 6, "mode": "mmap", "lang": "blood", "mbps": [12357, 12519, 13170, 13093, 12843], "outside": 0.05, "dirty": false}
+{"round": 4, "nq": 8, "w": 6, "mode": "pread", "lang": "c", "mbps": [12402, 12105, 12276, 11878, 10937], "outside": 0.28, "dirty": false}
+{"round": 4, "nq": 8, "w": 6, "mode": "pread", "lang": "clang", "mbps": [3580, 12256, 12727, 12507, 12385], "outside": 0.05, "dirty": false}
+{"round": 4, "nq": 8, "w": 6, "mode": "pread", "lang": "blood", "mbps": [12752, 12735, 12994, 12767, 12779], "outside": -0.02, "dirty": false}

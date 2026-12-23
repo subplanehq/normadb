@@ -1,0 +1,172 @@
+{
+ "env": {
+  "load": [
+   21.50927734375,
+   20.8447265625,
+   15.50341796875
+  ],
+  "time": "2026-12-23 17:08:24",
+  "cpu": "i5-10500T",
+  "git": "uncommitted"
+ },
+ "scenario": "drift",
+ "chosen": {
+  "nl": 300,
+  "bits": 1024,
+  "planes": 1,
+  "levels": {
+   "1.0": {
+    "P": 64,
+    "T": 0,
+    "R": 100,
+    "mode": "int8+f16"
+   },
+   "0.1": {
+    "P": 8,
+    "T": 10000,
+    "R": 100,
+    "mode": "int8+f16"
+   },
+   "0.01": {
+    "P": 128,
+    "T": 0,
+    "R": 200,
+    "mode": "int8+f16"
+   }
+  }
+ },
+ "rows": [
+  {
+   "name": "before",
+   "clusters": 315,
+   "max_cluster": 1052,
+   "min_cluster": 154,
+   "recall": {
+    "all": 0.9539166666666667,
+    "random_0.1": 0.9935,
+    "topic_0.1": 0.9745000000000001,
+    "random_0.01": 0.9795,
+    "topic_0.01": 0.9895
+   },
+   "scored": {
+    "all": 30025.669166666667,
+    "random_0.1": 10028.085,
+    "topic_0.1": 10142.865,
+    "random_0.01": 623.025,
+    "topic_0.01": 1499.05
+   }
+  },
+  {
+   "name": "after, with splits and merges",
+   "clusters": 295,
+   "max_cluster": 982,
+   "min_cluster": 130,
+   "recall": {
+    "all": 0.9533333333333334,
+    "random_0.1": 0.9930000000000001,
+    "topic_0.1": 0.9625,
+    "random_0.01": 0.9790000000000001,
+    "topic_0.01": 0.9895000000000002
+   },
+   "scored": {
+    "all": 31486.470833333333,
+    "random_0.1": 10030.77,
+    "topic_0.1": 10144.54,
+    "random_0.01": 659.9,
+    "topic_0.01": 1499.735
+   }
+  },
+  {
+   "name": "after, no splits or merges",
+   "clusters": 315,
+   "max_cluster": 2429,
+   "min_cluster": 0,
+   "recall": {
+    "all": 0.9453333333333334,
+    "random_0.1": 0.992,
+    "topic_0.1": 0.9605000000000001,
+    "random_0.01": 0.9775,
+    "topic_0.01": 0.9885
+   },
+   "scored": {
+    "all": 32482.086666666666,
+    "random_0.1": 10033.945,
+    "topic_0.1": 10173.47,
+    "random_0.01": 717.94,
+    "topic_0.01": 1499.0
+   }
+  },
+  {
+   "name": "full rebuild",
+   "clusters": 312,
+   "max_cluster": 979,
+   "min_cluster": 132,
+   "recall": {
+    "all": 0.95875,
+    "random_0.1": 0.995,
+    "topic_0.1": 0.965,
+    "random_0.01": 0.9750000000000001,
+    "topic_0.01": 0.9905000000000002
+   },
+   "scored": {
+    "all": 30485.564166666667,
+    "random_0.1": 10027.795,
+    "topic_0.1": 10139.32,
+    "random_0.01": 629.09,
+    "topic_0.01": 1499.445
+   }
+  }
+ ],
+ "progress": [
+  {
+   "batch": 25,
+   "clusters": 306,
+   "splits": 5,
+   "merges": 14,
+   "moved": 2808,
+   "recoded": 19288,
+   "inserts": 11250
+  },
+  {
+   "batch": 50,
+   "clusters": 304,
+   "splits": 24,
+   "merges": 35,
+   "moved": 12709,
+   "recoded": 63863,
+   "inserts": 22500
+  },
+  {
+   "batch": 75,
+   "clusters": 303,
+   "splits": 36,
+   "merges": 48,
+   "moved": 19222,
+   "recoded": 93517,
+   "inserts": 33750
+  }
+ ],
+ "maintenance": {
+  "splits": 48,
+  "merges": 68,
+  "moved": 26290,
+  "recoded": 125279,
+  "inserts": 45000,
+  "seconds": 9.065701961517334,
+  "recoded_per_insert": 2.783977777777778
+ },
+ "drop": {
+  "all": 0.0005833333333333801,
+  "random_0.1": 0.0004999999999999449,
+  "topic_0.1": 0.012000000000000122,
+  "random_0.01": 0.0004999999999999449,
+  "topic_0.01": -1.1102230246251565e-16
+ },
+ "vs_rebuild": {
+  "all": 0.005416666666666625,
+  "random_0.1": 0.0019999999999998908,
+  "topic_0.1": 0.0024999999999999467,
+  "random_0.01": -0.0040000000000000036,
+  "topic_0.01": 0.0010000000000000009
+ }
+}
