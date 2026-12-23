@@ -1,0 +1,241 @@
+/// Small stand-ins for the other areas. A folded part is simply a stored list of rows, so the writer
+/// runs against real manifests, folds and lookups without the real indexes.
+namespace norma.writer
+
+/// The live rows of a view, newest version only.
+priv fn part_rows(v: norma.core.ShardView) -> Vec<norma.core.Row> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    let out: Vec<norma.core.Row> = []
+    for p in v.parts { for r in fetch_as<Vec<norma.core.Row>>(v.namespace_name, .Part, p.object)? { out.push(r.clone()) } }
+    out
+}
+
+layer norma.core.RecordIndex.Fake: norma.core.RecordIndex needs { norma.core.ObjectStore } {
+    fn records(view: norma.core.ShardView, recs: [norma.core.RecNo], _vectors: bool) -> Vec<Option<norma.core.Record>> fails { norma.core.IndexError } {
+        let rows = part_rows(view)?
+        find_records(rows, recs)
+    }
+    fn numbers(view: norma.core.ShardView, ids: [norma.core.PublicId]) -> Vec<Option<norma.core.RecNo>> fails { norma.core.IndexError } {
+        let rows = part_rows(view)?
+        find_numbers(rows, ids)
+    }
+    fn by_alias(_view: norma.core.ShardView, _alias: str) -> Vec<norma.core.RecNo> fails { norma.core.IndexError } { [] }
+}
+
+priv fn find_records(rows: Vec<norma.core.Row>, recs: [norma.core.RecNo]) -> Vec<Option<norma.core.Record>> {
+    let out: Vec<Option<norma.core.Record>> = []
+    for rec in recs {
+        let found: Option<norma.core.Record> = .None
+        for r in rows { if r.rec == rec { found = r.record.clone() } }
+        out.push(found)
+    }
+    out
+}
+
+priv fn find_numbers(rows: Vec<norma.core.Row>, ids: [norma.core.PublicId]) -> Vec<Option<norma.core.RecNo>> {
+    let out: Vec<Option<norma.core.RecNo>> = []
+    for id in ids {
+        let found: Option<norma.core.RecNo> = .None
+        for r in rows { if r.id == id { found = .Some(r.rec) } }
+        out.push(found)
+    }
+    out
+}
+
+layer norma.core.GraphIndex.Fake: norma.core.GraphIndex needs { norma.core.ObjectStore } {
+    fn hop(view: norma.core.ShardView, ask: norma.core.HopAsk, scope: norma.core.Scope, _deadline: norma.core.Deadline) -> norma.core.HopReply fails { norma.core.IndexError } {
+        let rows = part_rows(view)?
+        hop_rows(rows, ask, scope)
+    }
+}
+
+priv fn hop_rows(rows: Vec<norma.core.Row>, ask: norma.core.HopAsk, scope: norma.core.Scope) -> norma.core.HopReply {
+    let out = norma.core.HopReply { seen: [], counts: [], edges: [] }
+    for i in 0..ask.nodes.len() { for j in 0..ask.steps.len() {
+        let visible: u64 = 0
+        let edges: u64 = 0
+        for r in rows {
+            let .Relation { no, source, destination } = r.type_no else { continue }
+            let step = ask.steps[j]
+            let from_rec = if step.reverse { destination } else { source }
+            if no != step.relation || from_rec != ask.nodes[i] || scope.acls().tail().contains(r.rec) { continue }
+            visible += 1
+            if edges < ask.per_node {
+                out.edges.push(norma.core.Edge { node: if step.reverse { source } else { destination }, relation: r.rec, score: 1.0, tie: 0 })
+                edges += 1
+            }
+        }
+        if visible > 0 { out.counts.push(norma.core.HopCount { slot: i * ask.steps.len() + j, visible, edges }) }
+    } }
+    out
+}
+
+layer norma.core.TextIndex.Fake: norma.core.TextIndex needs { norma.core.ObjectStore } {
+    fn filter(view: norma.core.ShardView, f: norma.core.Filter, _deadline: norma.core.Deadline) -> norma.core.RecordSet fails { norma.core.IndexError } {
+        let rows = part_rows(view)?
+        filter_rows(rows, f)
+    }
+    fn stats(_view: norma.core.ShardView, _query: norma.core.TextQuery, _scope: norma.core.Scope, _deadline: norma.core.Deadline) -> norma.core.WordStats fails { norma.core.IndexError } { fail .TooLate }
+    fn search(_view: norma.core.ShardView, _query: norma.core.TextQuery, _stats: norma.core.WordStats, _scope: norma.core.Scope, _k: u32, _deadline: norma.core.Deadline) -> norma.core.Hits fails { norma.core.IndexError } { fail .TooLate }
+    fn search_sparse(_view: norma.core.ShardView, _query: norma.core.SparseVector, _scope: norma.core.Scope, _k: u32, _deadline: norma.core.Deadline) -> norma.core.Hits fails { norma.core.IndexError } { fail .TooLate }
+    fn max_sim(_view: norma.core.ShardView, _query: norma.core.MultiVector, _hits: [norma.core.Hit], _k: u32, _deadline: norma.core.Deadline) -> Vec<norma.core.Hit> fails { norma.core.IndexError } { fail .TooLate }
+}
+
+priv fn filter_rows(rows: Vec<norma.core.Row>, f: norma.core.Filter) -> norma.core.RecordSet {
+    let out = norma.core.RecordSet.new()
+    let .Is { field, value, .. } = f else { return out }
+    for r in rows {
+        let .Some(x) = r.record else { continue }
+        for p in x.properties { if "properties.${p.name}" == field && p.value == value { let _ = out.insert(r.rec) } }
+    }
+    out
+}
+
+layer norma.core.Permissions.Fake: norma.core.Permissions {
+    fn permitted(_ns: str, _table: norma.core.ObjectRef, _groups: [str]) -> Shared<norma.core.AclSet> fails { norma.core.IndexError } { Shared.new(norma.core.AclSet.new()) }
+    fn folded(_view: norma.core.ShardView) -> Shared<norma.core.FoldedAcls> fails { norma.core.IndexError } {
+        Shared.new(norma.core.FoldedAcls { column: norma.core.AclColumn.new(), members: norma.core.AclMembers { at: [], records: [] } })
+    }
+    fn column(_ns: str, _parts: [norma.core.Part], _blocks: [u32]) -> Shared<norma.core.AclColumn> fails { norma.core.IndexError } { Shared.new(norma.core.AclColumn.new()) }
+    fn list(_folded: norma.core.FoldedAcls, _scope: norma.core.Scope, _max: u32) -> Option<Vec<norma.core.Seen>> { .None }
+}
+
+layer norma.core.Upkeep.Off: norma.core.Upkeep {
+    fn observe(_ns: str, _root: norma.core.Root) {}
+    fn ready(_ns: str) -> Option<norma.core.Change> { .None }
+    fn forget(_ns: str) {}
+}
+
+/// What each simulated node remembers outside its writer.
+pub struct Mind { newest: Option<norma.core.Root>, wanted: Vec<norma.core.BranchNo>, job: Option<norma.core.JobCommit>, made: u64, objects: Vec<norma.core.ObjectId> }
+
+shareable service Minds {
+    fn get(node: u64) -> Mind;
+    fn set(node: u64, m: Mind);
+}
+
+priv fn no_mind() -> Mind { Mind { newest: .None, wanted: [], job: .None, made: 0, objects: [] } }
+
+layer Minds.Memory: Minds {
+    let all: Mutex<Map<u64, Mind>> = Mutex.new(Map.new())
+    fn get(node: u64) -> Mind { all.with { m => m.get_cloned(node) ?? no_mind() } }
+    fn set(node: u64, m: Mind) { all.with { mut a => a.insert(node, m.clone()) } }
+}
+
+/// A worker that folds a whole branch in one go, the next time the writer asks.
+layer norma.core.Jobs.Fake(node: u64, eager: u64): norma.core.Jobs needs { Minds, norma.core.ObjectStore, norma.core.Timer } {
+    fn observe(_ns: str, root: norma.core.Root) {
+        let m = Minds.get(node)
+        if m.job is .Some(j) { if root.branch(j.branch) is .Some(b) { if b.manifest == .Some(j.manifest) { m.job = .None; m.objects = [] } } }
+        m.newest = .Some(root.clone())
+        Minds.set(node, m)
+    }
+    fn want_fold(_ns: str, branch: norma.core.BranchNo) {
+        let m = Minds.get(node)
+        if !m.wanted.contains(branch) { m.wanted.push(branch) }
+        Minds.set(node, m)
+    }
+    fn ready(ns: str) -> Option<norma.core.JobCommit> { fold_now(ns, node, eager) }
+    fn pending(_ns: str) -> Vec<norma.core.ObjectId> { Minds.get(node).objects.clone() }
+    fn may_upload(_ns: str, _object: norma.core.ObjectId) -> bool { false }
+    fn forget(_ns: str) { Minds.set(node, no_mind()) }
+}
+
+priv fn fold_now(ns: str, node: u64, eager: u64) -> Option<norma.core.JobCommit> needs { Minds, norma.core.ObjectStore, norma.core.Timer } {
+    let m = Minds.get(node)
+    let .Some(root) = m.newest else { return .None }
+    let branch: Option<norma.core.BranchNo> = if m.wanted.len() > 0 { .Some(m.wanted[0]) } else if root.tail.len() >= eager { .Some(root.tail[0].branch) } else { .None }
+    let .Some(no) = branch else { return .None }
+    let job = try { fold_branch(ns, root, no, m.made)? }
+    m.wanted.retain { x => x != no }
+    m.made += 1
+    if job is .Ok(.Some(j)) {
+        m.objects = [j.0.manifest.id, j.1]
+        Minds.set(node, m)
+        return .Some(j.0.clone())
+    }
+    Minds.set(node, m)
+    .None
+}
+
+priv fn fold_branch(ns: str, root: norma.core.Root, no: norma.core.BranchNo, made: u64) -> Option<(norma.core.JobCommit, norma.core.ObjectId)> needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.IndexError } {
+    let .Some(b) = root.branch(no) else { return .None }
+    let folded: Vec<norma.core.Seq> = [t.seq for t in root.tail if t.branch == no]
+    if folded.is_empty() { return .None }
+    let m = norma.core.Manifest.empty(root.settings)
+    let rows: Map<norma.core.RecNo, norma.core.Row> = Map.new()
+    if b.manifest is .Some(r) {
+        m = fetch_as<norma.core.Manifest>(ns, .Manifest, r)?
+        for p in m.parts.here() { for x in fetch_as<Vec<norma.core.Row>>(ns, .Part, p.object)? { rows.insert(x.rec, x.clone()) } }
+    }
+    for t in root.tail {
+        if t.branch != no { continue }
+        let batch = match t.data { .Inline(x) => x.clone(), .Stored(r) => load_batch(ns, r)? }
+        for x in batch.rows { if x.record is .None { let _ = rows.remove(x.rec) } else { rows.insert(x.rec, x.clone()) } }
+    }
+    for p in root.purges {
+        let loaded: Option<norma.core.PurgeSet> = try p.load(ns)
+        let .Some(set) = move loaded else { fail .TooLate }
+        for rec in rows.keys() { if rows.get_view(rec) is .Some(x) { if set.covers(rec, x.id) { let _ = rows.remove(rec) } } }
+    }
+    let nonce = norma.core.Timer.random()
+    let all = rows.values()
+    all.sort_by { a, b => a.rec.cmp(b.rec) }
+    let bytes = norma.core.encode_object<Vec<norma.core.Row>>(.Part, all)
+    let part = norma.core.ObjectRef.of(norma.core.ObjectId { epoch: root.epoch, nonce, n: made * 2 }, bytes)
+    if !put_object(part.id.key(ns), bytes, 9) { fail .TooLate }
+    m.seq = folded[folded.len() - 1]
+    m.parts = .Here([norma.core.Part {
+        kind: .Records, shard: norma.core.ShardNo { n: 0 }, job: norma.core.JobNo { n: 1 }, object: part, directory: norma.core.Section { at: 32, len: 0, crc: 0 },
+        rows: all.len(), first: norma.core.RecNo.of(0), last: norma.core.RecNo.of(0), cluster: .None, space: "", mask: .None, text: norma.core.TextTotals { passages: 0, length: 0 },
+    }])
+    let mb = norma.core.encode_object<norma.core.Manifest>(.Manifest, m)
+    let at = norma.core.ObjectRef.of(norma.core.ObjectId { epoch: root.epoch, nonce, n: made * 2 + 1 }, mb)
+    if !put_object(at.id.key(ns), mb, 9) { fail .TooLate }
+    .Some((norma.core.JobCommit { job: norma.core.JobNo { n: 1 }, started: root.seq, branch: no, base: b.manifest, manifest: at, folded, next_job: 2, next_cluster: 0 }, part.id))
+}
+
+/// Plans for branches and purges, just enough to test the writer.
+layer norma.core.Commands.Fake: norma.core.Commands needs { norma.core.Timer } {
+    fn plan(ns: str, root: norma.core.Root, c: norma.core.CommandRequest) -> norma.core.Plan fails { norma.core.Fault } { fake_plan(root, c)? }
+}
+
+priv fn fake_plan(root: norma.core.Root, c: norma.core.CommandRequest) -> norma.core.Plan needs { norma.core.Timer } fails { norma.core.Fault } {
+    match c.command {
+        .CreateBranch { name, .. } => {
+            if root.tail.any({ t => t.branch == norma.core.MAIN }) { return .FoldFirst(norma.core.MAIN) }
+            let .Some(up) = root.branch(norma.core.MAIN) else { fail norma.core.Fault.of(.Internal, "no main") }
+            let b = up.clone()
+            b.no = norma.core.BranchNo { n: root.counters.next_branch }
+            b.name = name.clone()
+            b.parent = .Some(norma.core.MAIN)
+            b.merge_base = up.manifest
+            .Ready(norma.core.Change { edits: [.AddBranch(b)], uploads: [] })
+        },
+        .DropBranch { name } => {
+            let .Some(b) = root.branch_named(name) else { fail norma.core.Fault.of(.BranchNotFound, "no branch") }
+            .Ready(norma.core.Change { edits: [.DropBranch(b.no)], uploads: [] })
+        },
+        .Purge { ids, .. } => {
+            if root.tail.len() > 0 { return .FoldFirst(root.tail[0].branch) }
+            let key = norma.core.Timer.random()
+            let p = norma.core.Purge {
+                no: norma.core.Timer.random(), seq: root.seq, cut: 0, stage: .Started, count: ids.len(), records: .Here([]), ids: .Here([norma.core.purged_id(key, id) for id in ids]),
+                key, created: 0, reason: "", hidden: .None, completed: .None, left_without_link: 0, declared: [],
+            }
+            .Ready(norma.core.Change { edits: [.StartPurge { purge: p, rows: [] }], uploads: [] })
+        },
+        _ => fail norma.core.Fault.of(.BadRequest, "not in this test"),
+    }
+}
+
+/// Each node has a book of its own, though the test keeps them all in one.
+layer UploadBook.Of(node: u64): UploadBook needs { UploadBook } {
+    fn open(ns: str, epoch: norma.core.Epoch, nonce: norma.core.Id128) { UploadBook.open("$ns@$node", epoch, nonce) }
+    fn name(ns: str) -> Option<norma.core.ObjectId> { UploadBook.name("$ns@$node") }
+    fn is_pending(ns: str, id: norma.core.ObjectId) -> bool { UploadBook.is_pending("$ns@$node", id) }
+    fn settled(ns: str, ids: [norma.core.ObjectId]) { UploadBook.settled("$ns@$node", ids) }
+    fn all(ns: str) -> Option<Vec<norma.core.ObjectId>> { UploadBook.all("$ns@$node") }
+    fn close(ns: str) { UploadBook.close("$ns@$node") }
+    fn log_erased(ns: str, seq: norma.core.Seq) { UploadBook.log_erased("$ns@$node", seq) }
+    fn erased(ns: str) -> norma.core.Seq { UploadBook.erased("$ns@$node") }
+}

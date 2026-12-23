@@ -1,0 +1,404 @@
+/// Random histories of the real writer: clients that retry, storage faults, late requests, crashes, takeovers, folds,
+/// branches and purges. Every root that the bucket ever held is checked from its stored bytes.
+namespace norma.writer
+
+const SCHEMA: str = "format = 1\n[entity.T]\nproperties.v = \"int\"\nproperties.u = { type = \"string\", unique = true }\n[relation.r]\nfrom = \"T\"\nto = \"T\"\n"
+
+/// A client's request and what it was told.
+struct Ask { w: norma.core.Write, told: Option<norma.core.Seq>, refused: bool, fast: bool, purged: bool }
+
+/// The records of one branch as they should be: value, or -1 for a relation.
+struct Truth { rows: Map<str, i64> }
+
+struct World {
+    /// Per node: none or one writer, and none or one shipment on its way.
+    nodes: Vec<Vec<Node>>
+    ships: Vec<Vec<Shipment>>
+    asks: Vec<Ask>
+    /// Ticket to its place in `asks`, or a command.
+    next_ticket: u64
+    tickets: Map<u64, u64>
+    commands: Map<u64, norma.core.CommandRequest>
+    truth: Map<u64, Truth>
+    names: Map<str, u64>
+    root: Option<norma.core.Root>
+    /// Which epoch is current, and since when.
+    since: i64
+    ids: Map<str, u64>
+    recs: Map<norma.core.RecNo, str>
+    reached: Set<norma.core.ObjectId>
+    ever: Set<norma.core.ObjectId>
+    roots: u64
+    takeovers: u64
+    fast_told: u64
+    durable_told: u64
+    largest: u64
+    wrong: str
+}
+
+priv fn World.bad(mut w: World, why: str) { if w.wrong == "" { w.wrong = why.clone() } }
+
+priv fn node_id(n: u64) -> norma.core.PublicId { norma.core.PublicId.of("T", "k$n") }
+priv fn link(a: u64, b: u64) -> norma.core.RelationKey { norma.core.RelationKey { source: node_id(a), type_name: "r", destination: node_id(b) } }
+
+priv fn thing(n: u64, v: i64) -> norma.core.Record {
+    let r = norma.core.Record.entity(node_id(n))
+    r.properties = [norma.core.Property { name: "u", value: .Text("u$n") }, norma.core.Property { name: "v", value: .Int(v) }]
+    r
+}
+
+priv fn draw_op(mut t: std.Tape, v: i64) -> norma.core.Operation {
+    let a = t.pick(6)
+    match t.pick(10) {
+        0 | 1 | 2 => .Put(thing(a, v)),
+        3 | 4 => .Create(thing(a, v)),
+        5 => .Patch { id: node_id(a), set: [.Property(norma.core.Property { name: "v", value: .Int(v) })], unset: [] },
+        6 | 7 => .Put(norma.core.Record.relation(link(a, t.pick(6)))),
+        8 => .Delete(node_id(a)),
+        _ => .Delete(link(a, t.pick(6)).public_id()),
+    }
+}
+
+/// What a committed write must have done. False if it should have been refused.
+priv fn Truth.apply(mut s: Truth, w: norma.core.Write) -> bool {
+    let ok = true
+    for op in w.operations {
+        match op {
+            .Put(r) | .Create(r) => {
+                let key = r.id.text()
+                if op is .Create(_) { if s.rows.contains(key) { ok = false } }
+                s.rows.insert(key, if r.body is .Relation(_) { -1 } else { value_of(r) })
+            },
+            .Patch { id, set, .. } => {
+                if !s.rows.contains(id.text()) { ok = false }
+                for f in set { if f is .Property(p) { if p.value is .Int(v) { s.rows.insert(id.text(), v) } } }
+            },
+            .Delete(id) => {
+                let _ = s.rows.remove(id.text())
+                if !id.is_relation() { for k in s.rows.keys() { if touches(k, id) { let _ = s.rows.remove(k) } } }
+            },
+            _ => (),
+        }
+    }
+    for k in s.rows.keys() {
+        let .Some(id) = norma.core.PublicId.parse(k) else { return false }
+        if norma.core.RelationKey.of(id) is .Some(r) { if !s.rows.contains(r.source.text()) || !s.rows.contains(r.destination.text()) { ok = false } }
+    }
+    ok
+}
+
+priv fn touches(key: str, id: norma.core.PublicId) -> bool {
+    let .Some(x) = norma.core.PublicId.parse(key) else { return false }
+    let .Some(r) = norma.core.RelationKey.of(x) else { return false }
+    r.source == id || r.destination == id
+}
+
+priv fn value_of(r: norma.core.Record) -> i64 { match r.property("v") { .Some(.Int(v)) => v, _ => 0 } }
+
+/// Checks a root that the bucket held, from its bytes.
+priv fn World.check_root(mut w: World, bytes: Vec<u8>, now: i64) needs { norma.core.ObjectStore } {
+    let decoded = try norma.core.Root.decode(bytes)
+    let .Ok(r) = decoded else { w.bad("a root doesn't decode"); return }
+    w.roots += 1
+    w.largest = std.num.max(w.largest, bytes.len())
+    if bytes.len() > norma.core.ROOT_MAX { w.bad("inv 24: the root is too large") }
+    if w.root is .Some(old) {
+        if !r.may_follow(old) { w.bad("inv 1: root ${r.seq.n} doesn't follow ${old.seq.n}") }
+        if r.epoch != old.epoch { w.since = now; w.takeovers += 1 }
+    }
+    let reached = Set.new()
+    match (try reach_of(r)) {
+        .Ok(all) => {
+            for x in all {
+                let _ = reached.insert(x.object.id)
+                if w.ever.contains(x.object.id) && !w.reached.contains(x.object.id) { w.bad("inv 4: root ${r.seq.n} takes back a ${x.why}") }
+                let _ = w.ever.insert(x.object.id)
+            }
+        },
+        .Err(_) => w.bad("inv 5: something that root ${r.seq.n} reaches is missing or damaged"),
+    }
+    w.reached = reached
+    // Requests: each is applied by one commit, and stays known until floor passes it.
+    let known: Set<str> = Set.new()
+    let listed = (try fetch_rows<norma.core.SeenRequest>("ns", r.requests)).ok() ?? []
+    for t in r.tail {
+        let b = match t.data { .Inline(b) => b.clone(), .Stored(o) => (try load_batch("ns", o)).ok() ?? norma.core.Batch { requests: [], rows: [], replaces: [] } }
+        for s in b.requests { listed.push(s.clone()) }
+        for x in b.rows {
+            let number: u64 = x.rec.n
+            match w.recs.get_cloned(x.rec) {
+                .Some(id) => { if id != x.id.text() { w.bad("inv 11: record $number was $id and is ${x.id.text()}") } },
+                .None => w.recs.insert(x.rec, x.id.text()),
+            }
+        }
+        if t.seq == r.seq { w.play(r, t.branch, b) }
+    }
+    for s in listed {
+        let _ = known.insert(s.request.text.clone())
+        match w.ids.get_cloned(s.request.text) {
+            .Some(at) => { if at != s.seq.n { w.bad("inv 3: ${s.request.text} was applied by $at and by ${s.seq.n}") } },
+            .None => w.ids.insert(s.request.text.clone(), s.seq.n),
+        }
+    }
+    for id in w.ids.keys() { if (w.ids.get_cloned(id) ?? 0) > r.floor.n && !known.contains(id) { w.bad("inv 3: root ${r.seq.n} forgot $id") } }
+    w.follow_branches(r)
+    w.root = .Some(r.clone())
+}
+
+priv fn reach_of(r: norma.core.Root) -> Vec<norma.core.Reached> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    let found: Option<Vec<norma.core.Reached>> = try r.reach("ns")
+    match move found { .Some(x) => move x, .None => fail .TooLate }
+}
+
+/// Applies a new batch to what should be true, request by request.
+priv fn World.play(mut w: World, r: norma.core.Root, branch: norma.core.BranchNo, b: norma.core.Batch) {
+    let s = w.truth.get_cloned(branch.n) ?? Truth { rows: Map.new() }
+    for q in b.requests {
+        for a in w.asks { if a.w.request == q.request { if !s.apply(a.w) { w.bad("${q.request.text} was applied in ${r.seq.n}, but it should have been refused") } } }
+    }
+    w.truth.insert(branch.n, s)
+}
+
+/// New branches start as copies of main. A purge takes its records everywhere.
+priv fn World.follow_branches(mut w: World, r: norma.core.Root) {
+    for b in r.branches.here() {
+        if !w.truth.contains(b.no.n) { w.truth.insert(b.no.n, w.truth.get_cloned(1) ?? Truth { rows: Map.new() }) }
+    }
+    for p in r.purges {
+        if p.seq != r.seq { continue }
+        for no in w.truth.keys() {
+            let s = w.truth.get_cloned(no) ?? continue
+            for k in s.rows.keys() {
+                let .Some(id) = norma.core.PublicId.parse(k) else { continue }
+                let hit = p.ids.here().contains(norma.core.purged_id(p.key, id))
+                if norma.core.RelationKey.of(id) is .Some(x) { hit = p.ids.here().contains(norma.core.purged_id(p.key, x.source)) || p.ids.here().contains(norma.core.purged_id(p.key, x.destination)) }
+                if hit { let _ = s.rows.remove(k) }
+            }
+            w.truth.insert(no, s)
+        }
+    }
+}
+
+/// Checks every root that landed since the last call.
+priv fn World.watch(mut w: World) needs { norma.store.SimBucket, norma.core.Timer, norma.core.ObjectStore } {
+    for c in norma.store.SimBucket.take_changes() {
+        if c.key == "ns/root" { if c.body is .Some(b) { w.check_root(b, norma.core.Timer.now_ns()) } }
+    }
+}
+
+/// Reads all answers of a node.
+priv fn World.hear(mut w: World, i: u64) needs { norma.core.Timer } {
+    if w.nodes[i].is_empty() { return }
+    let epoch = w.nodes[i][0].root.epoch
+    for r in w.nodes[i][0].take_replies() {
+        let .Some(at) = w.tickets.get_cloned(r.ticket) else { continue }
+        match r.answer {
+            .Wrote(.Ok(x)) => match x.seq {
+                .Some(s) => {
+                    w.durable_told += 1
+                    if w.asks[at].told is .Some(before) { if before != s { w.bad("${w.asks[at].w.request.text} got two answers") } }
+                    w.asks[at].told = .Some(s)
+                    if w.ids.get_cloned(w.asks[at].w.request.text) != .Some(s.n) { w.bad("inv 2: a write was confirmed as ${s.n}, and no root had it") }
+                },
+                .None => {
+                    w.fast_told += 1
+                    w.asks[at].fast = true
+                    let current = match w.root { .Some(r) => r.epoch, .None => epoch }
+                    if epoch != current && norma.core.Timer.now_ns() - w.since >= norma.core.LEASE_NS { w.bad("inv 23: a replaced writer confirmed a fast write") }
+                },
+            },
+            .Wrote(.Err(f)) => { if f.code is .RuleViolation || f.code is .AlreadyExists || f.code is .NotFound || f.code is .Purged { w.asks[at].refused = true } },
+            _ => (),
+        }
+    }
+}
+
+enum Act { Claim, Submit(u64), Order(u64), Sync, Seal, Deliver(u64), Crash }
+
+/// One step of node `i`, with its own connection, names, jobs and disk.
+priv fn World.act(mut w: World, i: u64, a: Act, eager: u64)
+    needs { norma.store.SimBucket, norma.core.Timer, UploadBook, Minds, std.sys.Fs }
+{
+    provide {
+        norma.store.Sim(i), UploadBook.Of(i), norma.core.Jobs.Fake(i, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake,
+        norma.core.Upkeep.Off, norma.core.Commands.Fake,
+    } { w.act_with(i, a) }
+    provide { norma.store.Sim(9) } {
+        w.watch()
+        w.hear(i)
+    }
+}
+
+priv fn World.act_with(mut w: World, i: u64, a: Act) needs { Ports } {
+    if a is .Claim {
+        w.nodes[i] = []
+        w.ships[i] = []
+        let n = try claim("ns", Config { node: "n$i", fast_dir: .Some("/n$i") })
+        if move n is .Ok(x) { w.nodes[i].push(move x) }
+        return
+    }
+    if w.nodes[i].is_empty() { return }
+    match a {
+        .Claim => (),
+        .Submit(at) => {
+            w.next_ticket += 1
+            w.tickets.insert(w.next_ticket, at)
+            w.nodes[i][0].submit(w.next_ticket, w.asks[at].w)
+        },
+        .Order(t) => { if w.commands.get_cloned(t) is .Some(c) { w.nodes[i][0].command(1_000_000 + t, c) } },
+        .Sync => w.nodes[i][0].sync(),
+        .Seal => {
+            if w.nodes[i][0].seal() { if w.nodes[i][0].take_shipment() is .Some(s) { w.ships[i] = [s] } }
+        },
+        .Deliver(tries) => {
+            if w.ships[i].is_empty() { return }
+            let out = w.ships[i][0].deliver(tries)
+            if !(out is .Open { .. }) { w.ships[i] = [] }
+            w.nodes[i][0].settle(out)
+        },
+        .Crash => {
+            w.nodes[i] = []
+            w.ships[i] = []
+        },
+    }
+}
+
+priv fn draw_write(mut t: std.Tape, mut w: World, seed_id: u64) -> u64 {
+    let n = w.asks.len()
+    let ops = [draw_op(mut t, (n * 10 + k).to_i64()) for k in 0..t.pick(3) + 1]
+    let base: Option<norma.core.Seq> = if t.pick(3) == 0 { .None } else { match w.root { .Some(r) => .Some(r.seq), .None => .None } }
+    let branch = if t.pick(4) == 0 { "b" } else { "main" }
+    let id = norma.core.RequestId { text: "request-$seed_id-$n-xxxxxxxx" }
+    w.asks.push(Ask {
+        w: norma.core.Write { request: id, digest: norma.core.Digest { hi: n, lo: 0 }, base, branch, mode: if t.pick(2) == 0 { .Fast } else { .Durable }, operations: ops },
+        told: .None, refused: false, fast: false, purged: false,
+    })
+    n
+}
+
+priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimBucket, norma.core.Timer, norma.core.TimerControl, UploadBook, Minds, std.sys.Fs } {
+    let w = World {
+        nodes: [[], []], ships: [[], []], asks: [], next_ticket: 0, tickets: Map.new(), commands: Map.new(), truth: Map.new(), names: Map.new(),
+        root: .None, since: 0, ids: Map.new(), recs: Map.new(), reached: Set.new(), ever: Set.new(), roots: 0, takeovers: 0, fast_told: 0,
+        durable_told: 0, largest: 0, wrong: "",
+    }
+    norma.store.SimBucket.watch("ns/")
+    let settings = norma.core.Settings.new(false)
+    provide { norma.store.Sim(9) } {
+        let made = try create_namespace("ns", norma.core.RequestId { text: "create-the-namespace" }, settings, SCHEMA)
+        if !(made is .Ok(true)) { w.bad("the namespace wasn't created: ${made}") }
+        w.watch()
+    }
+    norma.store.SimBucket.set_faults(norma.store.Faults.rough())
+    let eager = t.pick(8) + 2
+    for _ in 0..steps {
+        if w.wrong != "" { return w }
+        let i = if t.pick(4) == 0 { 1 } else { 0 }
+        norma.core.TimerControl.advance(t.pick(80).to_i64() * 1_000_000)
+        match t.pick(20) {
+            0 | 1 | 2 | 3 => { let at = draw_write(mut t, mut w, 1); w.act(i, .Submit(at), eager) },
+            4 => { if w.asks.len() > 0 { let at = t.pick(w.asks.len()); w.act(i, .Submit(at), eager) } },
+            5 | 6 | 7 => w.act(i, .Sync, eager),
+            8 | 9 | 10 => w.act(i, .Seal, eager),
+            11 | 12 | 13 | 14 => w.act(i, .Deliver(t.pick(4) + 1), eager),
+            15 => if t.pick(4) == 0 { w.act(i, .Crash, eager) },
+            16 => if t.pick(2) == 0 || w.nodes[i].is_empty() { w.act(i, .Claim, eager) },
+            17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000) },
+            18 => if t.pick(2) == 0 {
+                let n = w.commands.len()
+                let c: norma.core.Command = match t.pick(3) {
+                    0 => .CreateBranch { name: "b", from_ref: "main", from_snapshot: false },
+                    1 => .DropBranch { name: "b" },
+                    _ => .Purge { ids: [node_id(t.pick(6))], reason: "" },
+                }
+                w.commands.insert(n, norma.core.CommandRequest { request: norma.core.RequestId { text: "command-number-$n" }, user: "", command: c })
+                w.act(i, .Order(n), eager)
+            },
+            _ => norma.store.SimBucket.land_late(),
+        }
+    }
+    // The faults stop, and one node finishes all work.
+    norma.store.SimBucket.set_faults(norma.store.Faults.none())
+    norma.store.SimBucket.land_late()
+    for i in [1u64, 0u64] { w.act(i, .Claim, eager) }
+    for _ in 0..200 {
+        if w.nodes[0].is_empty() || w.nodes[0][0].is_idle() { break }
+        norma.core.TimerControl.advance(200_000_000)
+        w.act(0, .Seal, eager)
+        w.act(0, .Deliver(5), eager)
+    }
+    if w.nodes[0].is_empty() { w.bad("the last claim failed") } else if !w.nodes[0][0].is_idle() { w.bad("the work never ends: ${w.nodes[0][0].stuck}") }
+    provide { norma.store.Sim(9) } { w.final_checks() }
+    w
+}
+
+/// The stored records are exactly what the committed requests should have made, and no confirmed write is missing.
+priv fn World.final_checks(mut w: World) needs { norma.core.ObjectStore, norma.store.SimBucket } {
+    let .Some(r) = w.root else { return }
+    for a in w.asks {
+        let id = a.w.request.text
+        if a.told is .Some(s) { if w.ids.get_cloned(id) != .Some(s.n) { w.bad("inv 2: $id was confirmed and is gone") } }
+        if a.fast && !w.ids.contains(id) && !reported(id) && !w.may_be_purged(a.w) { w.bad("inv 22: fast write $id vanished") }
+    }
+    for b in r.branches.here() {
+        let seen = (try live_rows(r, b)).ok() ?? Truth { rows: Map.new() }
+        let want = w.truth.get_cloned(b.no.n) ?? Truth { rows: Map.new() }
+        for k in want.rows.keys() { if seen.rows.get_cloned(k) != want.rows.get_cloned(k) { w.bad("branch ${b.name}: $k should be ${want.rows.get_cloned(k)}, and is ${seen.rows.get_cloned(k)}") } }
+        for k in seen.rows.keys() { if !want.rows.contains(k) { w.bad("branch ${b.name} still has $k") } }
+    }
+}
+
+priv fn World.may_be_purged(w: World, x: norma.core.Write) -> bool {
+    let .Some(r) = w.root else { return false }
+    for p in r.purges { for id in names_of(x) { if p.ids.here().contains(norma.core.purged_id(p.key, id)) { return true } } }
+    // A replayed write whose branch was dropped can't be applied.
+    x.branch != "main"
+}
+
+priv fn reported(id: str) -> bool needs { norma.core.ObjectStore, norma.store.SimBucket } {
+    for k in norma.store.SimBucket.keys() {
+        if !k.starts_with("ns/lost/") { continue }
+        let bytes = norma.store.SimBucket.peek(k) ?? continue
+        let lost = (try norma.core.unpack<Lost>(bytes)).ok() ?? continue
+        if lost.writes.any({ x => x.request.text == id }) { return true }
+    }
+    false
+}
+
+/// A branch's records from stored bytes alone.
+priv fn live_rows(r: norma.core.Root, b: norma.core.Branch) -> Truth needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    let rows: Map<norma.core.RecNo, norma.core.Row> = Map.new()
+    if b.manifest is .Some(m) {
+        let x: norma.core.Manifest = fetch_as<norma.core.Manifest>("ns", .Manifest, m)?
+        for p in x.parts.here() { for y in fetch_as<Vec<norma.core.Row>>("ns", .Part, p.object)? { rows.insert(y.rec, y.clone()) } }
+    }
+    for t in r.tail {
+        if t.branch != b.no { continue }
+        let batch = match t.data { .Inline(x) => x.clone(), .Stored(o) => load_batch("ns", o)? }
+        for y in batch.rows { rows.insert(y.rec, y.clone()) }
+    }
+    let out = Truth { rows: Map.new() }
+    for rec in rows.keys() {
+        let y = rows.get_cloned(rec) ?? continue
+        let gone = false
+        for p in r.purges {
+            let set: Option<norma.core.PurgeSet> = try p.load("ns")
+            if set is .Some(s) { if s.covers(rec, y.id) { gone = true } }
+        }
+        if gone { continue }
+        if y.record is .Some(x) {
+            if out.rows.contains(y.id.text()) { out.rows.insert("twice ${y.id.text()}", 0) }
+            out.rows.insert(y.id.text(), if x.body is .Relation(_) { -1 } else { value_of(x) })
+        }
+    }
+    out
+}
+
+test "no history of faults, crashes and takeovers breaks a commit rule" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let w = provide {
+        norma.store.SimBucket.Memory(norma.store.SimConfig { seed }), norma.core.Timer.Sim(seed), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+    } { run_world(mut tape, 300) }
+    if w.wrong != "" { std.test.fail_msg("seed $seed: ${w.wrong}") }
+    assert w.roots > 0
+}

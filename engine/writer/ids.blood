@@ -84,3 +84,13 @@ pub fn IdTable.unlisted(t: IdTable, seq: norma.core.Seq) -> Vec<u64> {
 pub fn IdTable.mark_listed(mut t: IdTable, places: [u64]) {
     for at in places { if at >= t.dropped + t.start { t.rows[at - t.dropped].listed = true } }
 }
+
+/// A key for the table's hash from random bits.
+pub fn sip_key(x: norma.core.Id128) -> std.crypto.SipKey {
+    let b: [u8; 16] = [0u8; 16]
+    for i in 0u64..8 {
+        b[i] = ((x.hi >> (i * 8)) & 255).to_u8()
+        b[i + 8] = ((x.lo >> (i * 8)) & 255).to_u8()
+    }
+    std.crypto.SipKey.from_bytes(b)
+}

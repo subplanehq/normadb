@@ -82,7 +82,9 @@ pub fn LocalLog.start(dir: str, epoch: u64, owner: norma.core.Id128, segment: u6
     let fd = std.sys.Fs.open(path, .Truncate)?
     write_out(move fd, b)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-    for n in oldest..segment { let _ = try std.sys.Fs.remove(segment_path(dir, n)) }
+    for e in std.sys.Fs.list(dir)? {
+        if segment_number(e.name) is .Some(n) { if n >= oldest && n < segment { let _ = try std.sys.Fs.remove(segment_path(dir, n)) } }
+    }
     LocalLog { dir: dir.clone(), epoch, owner, segment, oldest: segment, written: b.len(), live, broken: false }
 }
 
@@ -189,4 +191,10 @@ priv fn read_segment(bytes: Vec<u8>, mut out: Recovered) -> bool {
         out.writes.push(x)
     }
     true
+}
+
+/// Deletes a whole log.
+pub fn delete_log(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? { if segment_number(e.name) is .Some(_) { std.sys.Fs.remove(std.path.join(dir, e.name))? } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
 }

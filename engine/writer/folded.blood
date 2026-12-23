@@ -13,6 +13,8 @@ pub bundle Lookups = { norma.core.RecordIndex, norma.core.GraphIndex, norma.core
 
 const LOOKUP_NS: i64 = 30_000_000_000
 
+priv fn soon() -> norma.core.Deadline needs { norma.core.Timer } { norma.core.Deadline { at_ns: norma.core.Timer.now_ns() + LOOKUP_NS } }
+
 /// An ontology without any types, for a branch that never got one.
 pub fn no_ontology() -> norma.ontology.Ontology {
     let next = norma.core.Counters { next_record: 0, next_cluster: 0, next_branch: 0, next_job: 0, next_acl: 0, next_type: 1, next_relation: 1, next_property: 1 }
@@ -108,7 +110,7 @@ priv fn folded_many(s: Scene, ids: [norma.core.PublicId]) -> Vec<Option<Found>> 
             if numbers[i] is .Some(rec) { if s.current(rec, ids[i]) { recs.push(rec); at.push(i) } }
         }
         if recs.is_empty() { continue }
-        let records = norma.core.RecordIndex.records(v, recs)?
+        let records = norma.core.RecordIndex.records(v, recs, true)?
         for k in 0..recs.len() {
             // The list's number isn't needed: every put sets it again.
             if records[k] is .Some(r) { out[at[k]] = .Some(Found { rec: recs[k], acl: norma.core.NOBODY, record: r.clone() }) }
@@ -159,7 +161,7 @@ priv fn folded_links(s: Scene, id: norma.core.PublicId, steps: Vec<norma.core.St
     if nodes.is_empty() || steps.is_empty() { return (0, recs) }
     let hidden = norma.core.RecordSet.new()
     for t in s.purges.view_of() { for r in t.set.records.to_vec() { let _ = hidden.insert(r) } }
-    let deadline = norma.core.Deadline { at_ns: norma.core.Timer.now_ns() + LOOKUP_NS }
+    let deadline = soon()
     let ask = norma.core.HopAsk { nodes, steps: steps.clone(), per_node: if list { 1 << 40 } else { 0 }, budget: 1 << 40, at: .None }
     for v in s.folded.views {
         let acls = norma.core.Permissions.folded(v)?
@@ -202,7 +204,7 @@ pub fn Scene.links(s: Scene, id: norma.core.PublicId) -> Vec<norma.core.PublicId
     if recs.is_empty() { return out }
     let known: Set<norma.core.PublicId> = Set.new()
     for v in s.folded.views {
-        for r in norma.core.RecordIndex.records(v, recs)? { if r is .Some(x) { if known.insert(x.id.clone()) { out.push(x.id.clone()) } } }
+        for r in norma.core.RecordIndex.records(v, recs, false)? { if r is .Some(x) { if known.insert(x.id.clone()) { out.push(x.id.clone()) } } }
     }
     out
 }
@@ -210,13 +212,13 @@ pub fn Scene.links(s: Scene, id: norma.core.PublicId) -> Vec<norma.core.PublicId
 /// Live records with this value of a property.
 pub fn Scene.holders(s: Scene, name: str, value: norma.core.Value) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.IndexError } {
     let out = s.overlay.holders(name, value)
-    let deadline = norma.core.Deadline { at_ns: norma.core.Timer.now_ns() + LOOKUP_NS }
+    let deadline = soon()
     for v in s.folded.views {
         let set = norma.core.TextIndex.filter(v, .Is { field: "properties.$name", op: .Eq, value: value.clone() }, deadline)?
         let recs: Vec<norma.core.RecNo> = []
         for r in set.to_vec() { if !s.overlay.replaces(r) { recs.push(r) } }
         if recs.is_empty() { continue }
-        let found = norma.core.RecordIndex.records(v, recs)?
+        let found = norma.core.RecordIndex.records(v, recs, false)?
         for i in 0..recs.len() { if found[i] is .Some(x) { if !is_purged(s.purges, recs[i], x.id) { out.push(x.id.clone()) } } }
     }
     out
