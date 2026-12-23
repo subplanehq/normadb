@@ -1,0 +1,92 @@
+/// The table against a plain reading of its rules.
+namespace norma.permissions
+
+fn some(mut t: std.Tape, groups: u64, of8: u64) -> Vec<str> { ["g$g" for g in 0..groups if t.pick(8) < of8] }
+
+fn draw_rules(mut t: std.Tape, groups: u64) -> Vec<norma.core.AclRule> {
+    let out: Vec<norma.core.AclRule> = []
+    for _ in 0..1 + t.pick(6) { out.push(norma.core.AclRule { name: "acl-${t.pick(9)}", allow: some(mut t, groups, 3), deny: some(mut t, groups, 1) }) }
+    out
+}
+
+/// Deny wins, then one allowed group is enough. Written without the table's code.
+fn plain(rule: norma.core.AclRule, mine: Vec<str>) -> bool {
+    for g in mine { if rule.deny.contains(g) { return false } }
+    for g in mine { if rule.allow.contains(g) { return true } }
+    false
+}
+
+fn table_of(mut t: std.Tape, groups: u64, mut rules: Map<str, norma.core.AclRule>) -> AclTable {
+    let at = AclTable.new()
+    for _ in 0..1 + t.pick(3) {
+        let edits = draw_rules(mut t, groups)
+        for e in edits { rules.insert(e.name.clone(), e.clone()) }
+        at = at.edit(edits) ?? AclTable.new()
+    }
+    at
+}
+
+fn agrees(at: AclTable, rules: Map<str, norma.core.AclRule>, mine: Vec<str>) -> bool {
+    let p = at.permitted(mine)
+    let ok = at.len() == rules.len() + 1 && !p.contains(norma.core.NOBODY) && !p.contains(norma.core.ABSENT) && !p.contains(norma.core.AclNo { n: at.len().to_u32() })
+    for name in rules.keys_view() {
+        let .Some(rule) = rules.get_view(name) else { return false }
+        let .Some(n) = at.find(name) else { return false }
+        ok = ok && p.contains(n) == plain(rule, mine) && at.name(n) == .Some(name.clone())
+    }
+    ok
+}
+
+test "the permitted set is the plain reading of every rule, also after storing the table" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let rules: Map<str, norma.core.AclRule> = Map.new()
+        let at = table_of(mut t, 6, mut rules)
+        let mine = some(mut t, 7, 4)
+        let back = AclTable.decode(at.encode()) ?? AclTable.new()
+        agrees(at, rules, mine) && agrees(back, rules, mine) && back.encode() == at.encode() && back.version() == at.version()
+    }
+}
+
+test "widens finds exactly the changes that some caller gains by" {
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let rules: Map<str, norma.core.AclRule> = Map.new()
+        let at = table_of(mut t, 4, mut rules)
+        let a = norma.core.AclNo { n: t.pick(at.len() + 1).to_u32() }
+        let b = norma.core.AclNo { n: t.pick(at.len() + 1).to_u32() }
+        let gained = false
+        for set in 0u64..16 {
+            let mine: Vec<str> = ["g$g" for g in 0u64..4 if (set >> g) & 1 == 1]
+            let p = at.permitted(mine)
+            if p.contains(b) && !p.contains(a) { gained = true }
+        }
+        at.widens(a, b) == gained
+    }
+}
+
+test "a table that breaks its rules is refused" {
+    let good = AclTable.new().edit([norma.core.AclRule { name: "a", allow: ["x", "y"], deny: [] }, norma.core.AclRule { name: "b", allow: ["x"], deny: ["y"] }])?
+    assert (try AclTable.decode(good.encode())).is_ok()
+    let r = good.rules.clone()
+    r.names[2] = "a"
+    assert (try AclTable.decode(norma.core.encode_object(.AclTable, r))).is_err()
+    let s = good.rules.clone()
+    s.allow.items = [1, 0, 0]
+    assert (try AclTable.decode(norma.core.encode_object(.AclTable, s))).is_err()
+    let u = good.rules.clone()
+    u.deny.items = [9]
+    assert (try AclTable.decode(norma.core.encode_object(.AclTable, u))).is_err()
+    let w = good.rules.clone()
+    w.allow.at = [0, 1, 2, 3]
+    assert (try AclTable.decode(norma.core.encode_object(.AclTable, w))).is_err()
+}
+
+test "a caller without groups sees nothing, and an edit is refused whole" {
+    let at = AclTable.new().edit([norma.core.AclRule { name: "open", allow: ["everyone"], deny: [] }])?
+    let .Some(open) = at.find("open") else { assert false; return }
+    assert !at.permitted([]).contains(open) && at.permitted(["everyone"]).contains(open)
+    assert (try at.edit([norma.core.AclRule { name: "b", allow: [], deny: [] }, norma.core.AclRule { name: "B", allow: [], deny: [] }])) is .Err(BadRule.BadName)
+    assert (try at.edit([norma.core.AclRule { name: "b", allow: [""], deny: [] }])) is .Err(BadRule.BadGroup)
+    assert at.find("b") is .None && at.find("") is .None
+    let next = at.edit([norma.core.AclRule { name: "open", allow: [], deny: [] }])?
+    assert next.find("open") == .Some(open) && !next.permitted(["everyone"]).contains(open) && next.version() == norma.core.AclVersion { n: 2 }
+}

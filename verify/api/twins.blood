@@ -1,0 +1,285 @@
+/// Invariants 26 and 27, through the API. Two namespaces get the same records, but only one of them
+/// also gets records that the caller may not see. Every answer must be the same in both.
+///
+/// The hidden records use the same words, link to the same entities and lie next to the same vectors,
+/// so a leak through word statistics, ranking, counts, paths or paging shows up as a difference.
+/// Vector searches are exact, because hidden records may change the shape of the clusters.
+namespace norma.verify.api
+
+pub const TWIN_ONTOLOGY: str = "format = 1\nname = \"twins\"\n\n[entity.Thing]\nproperties.name = { type = \"text\", weight = 2.0 }\nproperties.team = \"string\"\nproperties.size = \"int\"\n\n[entity.Person]\nextends = \"Thing\"\n\n[passage.Note]\nproperties.page = \"int\"\n\n[relation.knows]\nfrom = \"Thing\"\nto = \"Thing\"\nsymmetric = true\n\n[relation.part_of]\nfrom = \"Thing\"\nto = \"Thing\"\ninverse = \"has_part\"\nchain = true\n\n[relation.mentions]\nfrom = \"Note\"\nto = \"Thing\"\ninverse = \"mentioned_in\"\n"
+
+/// Why the caller doesn't see a record.
+@derive(Copy, Eq, Show)
+pub enum Hiding {
+    /// The caller sees it.
+    No,
+    /// Its access list doesn't name the caller's group.
+    NotAllowed,
+    /// Its access list denies one of the caller's groups.
+    Denied,
+    /// It has no access list.
+    NoList,
+    /// Visible at first and in the retained snapshot, and then given a list that hides it.
+    Later,
+    /// Visible at first, and then restricted.
+    Restricted,
+    /// Visible at first, and then its list changes.
+    ListChanged,
+}
+
+pub struct Planned {
+    /// The record's JSON, without its access list.
+    pub json: str,
+    pub id: str,
+    pub hiding: Hiding,
+}
+
+fn vocabulary() -> Vec<str> { ["river", "budget", "engine", "orchid", "supplier", "contract", "falcon", "harbour", "ledger", "quartz"] }
+const GROUPS: str = "staff,interns"
+
+priv fn words(mut t: std.Tape, n: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0..n { out.push(vocabulary()[t.pick(10)].clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn vector(mut t: std.Tape) -> str {
+    let v: Vec<str> = []
+    for _ in 0..8 { v.push("${t.pick(200)}") }
+    "[${std.text.join(v, ",")}]"
+}
+
+priv fn some_hiding(mut t: std.Tape) -> Hiding {
+    match t.pick(16) { 0 | 1 | 2 => .NotAllowed, 3 => .Denied, 4 => .NoList, 5 => .Later, 6 => .Restricted, 7 => .ListChanged, _ => .No }
+}
+
+/// Records in an order that can be written: ends before their relations. A relation is hidden from
+/// the start whenever one of its ends is.
+pub fn plan(mut t: std.Tape, things: u64, notes: u64, links: u64) -> Vec<Planned> {
+    let out: Vec<Planned> = []
+    for i in 0..things {
+        let name: str = words(mut t, 2)
+        let alias: str = words(mut t, 1)
+        out.push(Planned {
+            json: "\"kind\":\"entity\",\"type\":\"${if i % 3 == 0 { "Person" } else { "Thing" }}\",\"key\":\"$i\",\"aliases\":[\"$alias\"],\"properties\":{\"name\":\"$name\",\"team\":\"${vocabulary()[t.pick(3)]}\",\"size\":${t.pick(5)}},\"vectors\":{\"v\":{\"values\":${vector(mut t)}}}",
+            id: "${if i % 3 == 0 { "Person" } else { "Thing" }}/$i",
+            hiding: some_hiding(mut t),
+        })
+    }
+    for i in 0..notes {
+        let about: u64 = t.pick(things)
+        let hiding: Hiding = if out[about].hiding is .No { some_hiding(mut t) } else { out[about].hiding }
+        out.push(Planned {
+            json: "\"kind\":\"passage\",\"type\":\"Note\",\"key\":\"$i\",\"text\":\"${words(mut t, 12)}\",\"position\":$i,\"mentions\":[\"${out[about].id}\"],\"properties\":{\"page\":${t.pick(4)}},\"vectors\":{\"v\":{\"values\":${vector(mut t)}}}",
+            id: "Note/$i",
+            hiding,
+        })
+    }
+    let used: Set<str> = Set.new()
+    for _ in 0..links {
+        let (a, b): (u64, u64) = (t.pick(things), t.pick(things))
+        let kind: str = if t.pick(3) == 0 { "part_of" } else { "knows" }
+        // A symmetric relation has two spellings, and a loop of parts says nothing.
+        if a >= b || !used.insert("$kind $a $b") { continue }
+        let hiding: Hiding = if !(out[a].hiding is .No) { out[a].hiding } else if !(out[b].hiding is .No) { out[b].hiding } else { some_hiding(mut t) }
+        out.push(Planned {
+            json: "\"kind\":\"relation\",\"type\":\"$kind\",\"from\":\"${out[a].id}\",\"to\":\"${out[b].id}\",\"confidence\":0.${1 + t.pick(9)}",
+            id: "~$kind/${std.text.replace(out[a].id, "/", "%2F")}/${std.text.replace(out[b].id, "/", "%2F")}",
+            hiding,
+        })
+    }
+    out
+}
+
+/// Every query that is asked of both. `at` chooses the branch or snapshot, as the start of an object.
+pub fn questions(mut t: std.Tape, all: [Planned], at: str) -> Vec<(str, str)> {
+    let q: Vec<(str, str)> = []
+    let ask: Vec<str> = []
+    for w in vocabulary() { ask.push("\"text\":\"$w\"") }
+    for _ in 0..6 { ask.push("\"text\":\"${words(mut t, 3)}\"") }
+    for _ in 0..4 { ask.push("\"text\":\"\\\"${words(mut t, 2)}\\\"\"") }
+    for _ in 0..6 { ask.push("\"exact\":true,\"vectors\":[{\"space\":\"v\",\"values\":${vector(mut t)}}]") }
+    let more: Vec<str> = []
+    for a in ask {
+        more.push(a.clone())
+        let extra: str = match t.pick(8) {
+            0 => "\"expand\":{\"hops\":1}",
+            1 => "\"expand\":{\"hops\":2,\"per_node\":3}",
+            2 => "\"expand\":{\"method\":\"pagerank\"}",
+            3 => "\"filter\":{\"field\":\"team\",\"op\":\"eq\",\"value\":\"${vocabulary()[t.pick(3)]}\"}",
+            4 => "\"answer_types\":[{\"type\":\"Person\"}]",
+            5 => "\"filter\":{\"not\":{\"field\":\"size\",\"op\":\"gte\",\"value\":2}},\"kinds\":[\"entity\"]",
+            6 => "\"include\":{\"linked\":5,\"parent\":true}",
+            _ => "\"explain\":true",
+        }
+        more.push("$a,$extra")
+    }
+    for m in more { q.push(("search", "{$at,\"limit\":${1 + t.pick(30)},$m}")) }
+    // Ask for hidden records by name, too. A server must answer as if they had never existed.
+    for _ in 0..20 {
+        let id: str = all[t.pick(all.len())].id.clone()
+        q.push(("records/get", "{$at,\"ids\":[\"$id\",\"Thing/none\"]}"))
+        if id.starts_with("~") { continue }
+        q.push(("neighbors", "{$at,\"id\":\"$id\"}"))
+        q.push(("search", "{$at,\"start\":[\"$id\"],\"expand\":{\"hops\":2}}"))
+        q.push(("search", "{$at,\"start\":[\"$id\"],\"follow_chains\":{\"relations\":[\"part_of\"]}}"))
+        q.push(("search", "{$at,\"text\":\"river budget\",\"within\":{\"ids\":[\"$id\"],\"hops\":2}}"))
+    }
+    for by in ["", ",\"by\":\"team\"", ",\"by\":\"@type\"", ",\"kinds\":[\"relation\"]"] { q.push(("count", "{$at$by}")) }
+    q.push(("records/list", "{$at,\"limit\":1000}"))
+    q.push(("duplicates", "{$at,\"limit\":100}"))
+    q
+}
+
+/// An answer without what may differ: the commit, times and cursors. A listing has no useful order, so
+/// its records are sorted.
+pub fn comparable(body: [u8], sorted: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    try { copy(std.json.Cursor.new(body), mut w, sorted)? } catch { std.json.Bad { .. } => return "(not JSON)" }
+    w.finish()
+}
+
+priv fn copy(move c: std.json.Cursor, mut w: std.json.Writer, sorted: bool) fails { std.json.Bad } {
+    let c: std.json.Cursor = c
+    match c.kind()? {
+        .Object => {
+            w.begin_object()
+            loop {
+                let .Some(f) = c.next_field()? else { break }
+                let name: str = f.key_str()?
+                if name == "snapshot" || name == "took_ms" || name == "shards" { continue }
+                w.key(name)
+                if name == "next_cursor" { w.bool(!(f.value.kind()? is .Null)); continue }
+                copy(f.value, mut w, sorted && name == "records")?
+            }
+            w.end_object()
+        },
+        .Array => {
+            let items: Vec<str> = []
+            loop {
+                let .Some(x) = c.next_elem()? else { break }
+                let one: std.json.Writer = std.json.Writer.new()
+                copy(x, mut one, false)?
+                items.push(one.finish())
+            }
+            if sorted { items.sort() }
+            w.begin_array()
+            for i in items { w.raw(i)? }
+            w.end_array()
+        },
+        _ => w.raw(std.text.from_utf8_lossy(c.raw()?))?,
+    }
+}
+
+priv struct Trouble { what: str }
+
+/// Sends a request until it has a clear answer, as somebody with every right.
+priv fn insist(t: Target, method: http.Method, path: str, body: str) -> Vec<u8> needs { http.Client, norma.core.Timer } fails { Trouble } {
+    for _ in 0..100 {
+        match call(t, method, "/v1/ns/${t.ns}$path", body) {
+            .Good { body } => return body.clone(),
+            .Bad { code } => fail Trouble { what: "$code for $path ${if body.len() < 300 { body } else { "" }}" },
+            .Open => norma.core.Timer.sleep_ns(200_000_000),
+        }
+    }
+    fail Trouble { what: "no answer for $path" }
+}
+
+priv fn request_id() -> str needs { norma.core.Timer } { norma.core.Timer.random().to_hex() }
+
+priv fn list_of(h: Hiding) -> str {
+    match h {
+        .NotAllowed => ",\"acl\":\"secret\"",
+        .Denied => ",\"acl\":\"no-interns\"",
+        .NoList => "",
+        .ListChanged => ",\"acl\":\"changing\"",
+        _ => ",\"acl\":\"open\"",
+    }
+}
+
+priv fn put_all(t: Target, records: [str]) needs { http.Client, norma.core.Timer } fails { Trouble } {
+    let at: u64 = 0
+    while at < records.len() {
+        let to: u64 = std.num.min(at + 50, records.len())
+        let ops: Vec<str> = std.Vec.from_fn(to - at) { i => "{\"op\":\"put\",\"record\":{${records[at + i]}}}" }
+        insist(t, .Post, "/write", "{\"request_id\":\"${request_id()}\",\"operations\":[${std.text.join(ops, ",")}]}")?
+        at = to
+    }
+}
+
+/// Creates one of the two namespaces. `all` says whether it gets the hidden records.
+priv fn fill(t: Target, records: [Planned], all: bool) needs { http.Client, norma.core.Timer } fails { Trouble } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("request_id", request_id())
+    w.field_bool("permissions", true)
+    w.field_str("ontology", TWIN_ONTOLOGY)
+    w.key("vector_spaces")
+    try { w.raw("[{\"name\":\"v\",\"kind\":\"dense\",\"dimensions\":8,\"distance\":\"l2\"}]")? } catch { std.json.Bad { .. } => () }
+    w.end_object()
+    insist(t, .Put, "", w.finish())?
+    let id: str = request_id()
+    insist(t, .Post, "/acls/batch", "{\"request_id\":\"$id\",\"acls\":[{\"name\":\"open\",\"allow\":[\"staff\"]},{\"name\":\"secret\",\"allow\":[\"board\"]},{\"name\":\"no-interns\",\"allow\":[\"staff\"],\"deny\":[\"interns\"]},{\"name\":\"changing\",\"allow\":[\"interns\"]}]}")?
+    let first: Vec<str> = []
+    let hidden_later: Vec<str> = []
+    let restricted: Vec<str> = []
+    let gone: Vec<str> = []
+    for r in records {
+        if !(r.hiding is .No) && !all { continue }
+        first.push("${r.json}${list_of(r.hiding)}")
+        if r.hiding is .No && gone.len() < 6 && !r.id.starts_with("~") { gone.push("{\"op\":\"delete\",\"id\":\"${r.id}\"}") }
+        if r.hiding is .Later { hidden_later.push("${r.json},\"acl\":\"secret\"") }
+        if r.hiding is .Restricted { restricted.push("\"${r.id}\"") }
+    }
+    put_all(t, first)?
+    insist(t, .Post, "/snapshots", "{\"request_id\":\"${request_id()}\",\"name\":\"old\"}")?
+    if gone.len() > 0 { insist(t, .Post, "/write", "{\"request_id\":\"${request_id()}\",\"operations\":[${std.text.join(gone, ",")}]}")? }
+    if !all { return }
+    put_all(t, hidden_later)?
+    if restricted.len() > 0 { insist(t, .Post, "/restrictions", "{\"request_id\":\"${request_id()}\",\"add\":[${std.text.join(restricted, ",")}]}")? }
+    let _ = insist(t, .Put, "/acls/changing", "{\"request_id\":\"${request_id()}\",\"allow\":[\"board\"]}")?
+}
+
+/// Runs one seed and answers what went wrong. The questions go to `main` and to a snapshot that was
+/// retained before some of the records were hidden or deleted.
+pub fn twins(t: Target, seed: u64) -> Vec<str> needs { http.Client, norma.core.Timer, std.sys.Stdio } {
+    let tape: std.Tape = std.tape.fresh(seed)
+    let records: Vec<Planned> = plan(mut tape, 40, 60, 80)
+    let full: Target = Target { base: t.base.clone(), ns: "${t.ns}-full", key: t.key.clone() }
+    let bare: Target = Target { base: t.base.clone(), ns: "${t.ns}-bare", key: t.key.clone() }
+    let bad: Vec<str> = []
+    let hidden: u64 = records.count { r => !(r.hiding is .No) }
+    let asked: u64 = 0
+    try {
+        fill(full, records, true)?
+        fill(bare, records, false)?
+        // Access lists reach every reader within 5 s.
+        norma.core.Timer.sleep_ns(6_000_000_000)
+        let all: Vec<(str, str)> = questions(mut tape, records, "\"branch\":\"main\"")
+        for q in questions(mut tape, records, "\"snapshot\":\"old\"") { all.push(q.clone()) }
+        for q in all {
+            asked += 1
+            let (path, body): (str, str) = q.clone()
+            let a: str = answer(full, path, body)?
+            let b: str = answer(bare, path, body)?
+            if a != b { bad.push("$path $body\n    with hidden records: $a\n    without them:        $b") }
+        }
+    } catch {
+        Trouble { what } => bad.push(what),
+    }
+    say("seed $seed: $asked questions over ${records.len()} records, $hidden of them hidden, ${bad.len()} problems")
+    bad
+}
+
+/// The same question, as somebody in two groups.
+priv fn answer(t: Target, path: str, body: str) -> str needs { http.Client, norma.core.Timer } fails { Trouble } {
+    let as_member: Target = Target { base: t.base.clone(), ns: t.ns.clone(), key: t.key.clone(), groups: .Some(GROUPS) }
+    for _ in 0..100 {
+        match call(as_member, .Post, "/v1/ns/${t.ns}/$path", body) {
+            .Good { body } => return comparable(body, path == "records/list"),
+            .Bad { code } => return code.clone(),
+            .Open => norma.core.Timer.sleep_ns(200_000_000),
+        }
+    }
+    fail Trouble { what: "no answer for $path $body" }
+}

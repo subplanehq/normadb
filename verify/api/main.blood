@@ -1,0 +1,53 @@
+/// Runs the random workload against a server and checks every answer against the reference model.
+///
+///     api URL SEED STEPS
+///     api URL SEED twins
+///
+/// Odd seeds send some writes in `fast` mode. With `twins`, checks instead that hidden records change no answer. Each seed gets a namespace of its own, with a random name. The API key, if any, comes from `NORMA_KEY`.
+/// Whoever starts this may kill the server and start it again meanwhile. That must not change a verdict.
+namespace norma.verify.api
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// Runs one seed and answers what went wrong.
+pub fn run(t: Target, seed: u64, steps: u64, mut met: Set<str>) -> Vec<str> needs { http.Client, norma.core.Timer, std.sys.Stdio } {
+    let ready: Reply = open_namespace(t)
+    for _ in 0..100 {
+        if !(ready is .Open) { break }
+        norma.core.Timer.sleep_ns(200_000_000)
+        ready = open_namespace(t)
+    }
+    match ready {
+        .Good { .. } => (),
+        .Bad { code } => return ["the namespace can't be created: $code"],
+        .Open => return ["no answer from the server"],
+    }
+    provide { Http(t.clone()) } {
+        let w: norma.verify.Worlds = norma.verify.drive(seed, steps, mut met)
+        let bad: Vec<str> = Notes.odd()
+        if w.broken is .Some(why) { bad.push(why.clone()) }
+        say("seed $seed: ${w.confirmed.len()} requests confirmed, ${Notes.unclear()} of ${Notes.sent()} answers unclear, ${bad.len()} problems")
+        bad
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, norma.core.Timer.Live } {
+        let args: Vec<str> = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: api URL SEED STEPS|twins")
+            return 2
+        }
+        let seed: u64 = (try std.num.parse_u64(args[1])).ok() ?? 0
+        let steps: u64 = (try std.num.parse_u64(args[2])).ok() ?? 100
+        let id: str = norma.core.Timer.random().to_hex()
+        let t: Target = Target { base: args[0].clone(), ns: "verify-$id", fast: seed % 2 == 1, key: std.sys.Env.var("NORMA_KEY") ?? "" }
+        let met: Set<str> = Set.new()
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            let bad: Vec<str> = if args[2] == "twins" { twins(t, seed) } else { run(t, seed, steps, mut met) }
+            for b in bad { say("  WRONG: $b") }
+            for g in norma.verify.goals() { if args[2] != "twins" && !met.contains(g) { say("  not met: $g") } }
+            if bad.len() > 0 { 1 } else { 0 }
+        }
+    }
+}

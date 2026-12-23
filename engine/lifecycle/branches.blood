@@ -1,0 +1,106 @@
+/// Plans for branches and retained snapshots (architecture, section 8). No data is ever copied: a
+/// new row refers to a manifest that is there already.
+namespace norma.lifecycle
+
+priv fn no_such_branch() -> norma.core.Fault { norma.core.Fault.of(.BranchNotFound, "no such branch") }
+
+priv fn only(move edits: Vec<norma.core.Edit>) -> norma.core.Plan { .Ready(norma.core.Change { edits, uploads: [] }) }
+
+priv fn is_folded(r: norma.core.Root, no: norma.core.BranchNo) -> bool { !r.tail.any { t => t.branch == no } }
+
+/// Adds a branch that starts from another branch, or from a retained snapshot.
+pub fn plan_branch(r: norma.core.Root, name: str, from_ref: str, from_snapshot: bool, wall_ns: i64) -> norma.core.Plan fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    if !norma.core.is_name(name) { fail norma.core.Fault.of(.BadRequest, "not a branch name") }
+    if r.branch_named(name) is .Some(_) { fail norma.core.Fault.of(.AlreadyExists, "a branch with this name exists") }
+    if r.branches.here().len() >= norma.core.BRANCHES_MAX { fail norma.core.Fault.of(.LimitExceeded, "too many branches") }
+    let row = norma.core.Branch {
+        no: norma.core.BranchNo { n: r.counters.next_branch }, name: name.clone(), parent: .None, old_start: false,
+        created: wall_ns, manifest: .None, head: r.seq, content: norma.core.ContentVersion { n: r.seq.n },
+        merge_base: .None, merged_up: r.seq, merged_down: r.seq,
+    }
+    if from_snapshot {
+        let .Some(s) = snapshot_named(r, from_ref) else { fail norma.core.Fault.of(.SnapshotNotFound, "no such snapshot") }
+        row.manifest = .Some(s.manifest)
+        row.parent = .Some(s.branch)
+        // If the snapshot's branch was dropped, the new one has nothing to merge with.
+        let parent = r.branch(s.branch)
+        row.old_start = match parent { .Some(b) => b.manifest != .Some(s.manifest) || !is_folded(r, b.no), .None => true }
+        // The parent's changes since the snapshot come in with the next merge.
+        row.merged_down = s.seq
+    } else {
+        let .Some(b) = r.branch_named(from_ref) else { fail no_such_branch() }
+        // The new row can refer only to finished objects, so the tail is folded first. Without this
+        // step the branch would lose those writes.
+        if !is_folded(r, b.no) { return .FoldFirst(b.no) }
+        row.manifest = b.manifest
+        row.parent = .Some(b.no)
+        row.merged_down = b.head
+    }
+    row.merge_base = row.manifest
+    only([.AddBranch(row)])
+}
+
+/// Removes a branch. Its request IDs stay, so a late retry isn't applied to a later branch of the
+/// same name, and so do its retained snapshots.
+pub fn plan_drop(r: norma.core.Root, name: str) -> norma.core.Plan fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    let .Some(b) = r.branch_named(name) else { fail no_such_branch() }
+    if b.no == norma.core.MAIN { fail norma.core.Fault.of(.BadRequest, "main can't be dropped") }
+    if (r.branches.here().any { x => x.parent == .Some(b.no) }) { fail norma.core.Fault.of(.BranchHasChildren, "other branches start from this one") }
+    // The last access lists of its records are needed for as long as something depends on them.
+    let kept = r.retained.here().any { s => s.branch == b.no } || r.dropped.here().any { x => x.parent == .Some(b.no) }
+    if kept && !is_folded(r, b.no) { return .FoldFirst(b.no) }
+    only([.DropBranch(b.no)])
+}
+
+pub fn snapshot_named(r: norma.core.Root, name: str) -> Option<norma.core.Retained> {
+    for s in r.retained.here() { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// Keeps a branch as it is now.
+pub fn plan_retain(ns: str, r: norma.core.Root, name: str, branch: str, expires: Option<i64>, wall_ns: i64) -> norma.core.Plan
+    needs { norma.core.WriterUploads } fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    if !norma.core.is_name(name) { fail norma.core.Fault.of(.BadRequest, "not a snapshot name") }
+    if snapshot_named(r, name) is .Some(_) { fail norma.core.Fault.of(.AlreadyExists, "a snapshot with this name exists") }
+    if r.retained.here().len() >= norma.core.SNAPSHOTS_MAX { fail norma.core.Fault.of(.LimitExceeded, "too many retained snapshots") }
+    let .Some(b) = r.branch_named(branch) else { fail no_such_branch() }
+    if !is_folded(r, b.no) { return .FoldFirst(b.no) }
+    let change = norma.core.Change { edits: [], uploads: [] }
+    let manifest = match b.manifest {
+        .Some(m) => m,
+        // Nothing was ever written here, so there is nothing to fold either.
+        .None => {
+            let bytes = norma.core.encode_object<norma.core.Manifest>(.Manifest, norma.core.Manifest.empty(r.settings))
+            let m = norma.core.WriterUploads.put(ns, bytes)?
+            change.uploads.push(m)
+            change.edits.push(.SetManifest { branch: b.no, was: .None, now: m, new_content: false })
+            m
+        },
+    }
+    change.edits.push(.AddRetained(norma.core.Retained { name: name.clone(), branch: b.no, seq: b.head, manifest, created: wall_ns, expires }))
+    .Ready(change)
+}
+
+pub fn plan_release(r: norma.core.Root, name: str) -> norma.core.Plan fails { norma.core.Fault }
+    requires r.is_loaded()
+{
+    let .Some(s) = snapshot_named(r, name) else { fail norma.core.Fault.of(.SnapshotNotFound, "no such snapshot") }
+    only([.DropRetained { name: s.name.clone(), seq: s.seq }])
+}
+
+/// Drops the snapshots whose time is over.
+pub fn expired(r: norma.core.Root, wall_ns: i64) -> Vec<norma.core.Edit>
+    requires r.is_loaded()
+{
+    let out: Vec<norma.core.Edit> = []
+    for s in r.retained.here() {
+        if s.expires is .Some(at) { if at <= wall_ns { out.push(.DropRetained { name: s.name.clone(), seq: s.seq }) } }
+    }
+    out
+}

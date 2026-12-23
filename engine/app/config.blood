@@ -1,0 +1,166 @@
+/// The configuration file, in TOML. An unknown or wrong setting stops the start, because a mistyped
+/// one could otherwise open the server wider than its operator meant.
+///
+///     listen = "127.0.0.1:8080"
+///     node = "node-1"                       # a name that no other node has
+///     data = "/var/lib/normadb"             # a directory that only this node uses
+///
+///     [bucket]
+///     endpoint = "http://127.0.0.1:9000"    # the storage, or the TLS proxy in front of it
+///     name = "normadb"
+///
+///     [[key]]
+///     name = "app"
+///     digest = "…"                          # printed by `normadb new-key`, next to the key itself
+///     rights = ["read", "write"]
+///     names_callers = true
+///
+/// The storage credentials come from the environment, never from this file.
+namespace norma.app
+
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 8080,
+    pub node: str = "",
+    pub data: str = "",
+    pub endpoint: str = "",
+    pub bucket: str = "",
+    pub area: str = "us-east-1",
+    pub path_style: bool = true,
+    pub ram_mb: u64 = 1024,
+    /// 0 means no cache on disk.
+    pub disk_mb: u64 = 0,
+    pub keys: Vec<norma.api.Key> = [],
+    /// Development mode: requests need no key. Only on a loopback address.
+    pub open: bool = false,
+}
+
+/// What is wrong with the file. Everything is reported at once.
+@derive(Eq, Show)
+pub struct Wrong { pub problems: Vec<str> }
+
+priv fn text_of(v: toml.Value, at: str, mut bad: Vec<str>) -> str {
+    if v is .Str(s) { return s.clone() }
+    bad.push("$at must be text")
+    ""
+}
+
+priv fn flag_of(v: toml.Value, at: str, mut bad: Vec<str>) -> bool {
+    if v is .Bool(b) { return b }
+    bad.push("$at must be true or false")
+    false
+}
+
+priv fn number_of(v: toml.Value, at: str, mut bad: Vec<str>) -> u64 {
+    if v is .Int(n) && n >= 0 { return n.to_u64() }
+    bad.push("$at must be a whole number, 0 or more")
+    0
+}
+
+priv fn texts_of(v: toml.Value, at: str, mut bad: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Array(items) { for i in items { out.push(text_of(i, at, mut bad)) } } else { bad.push("$at must be a list") }
+    out
+}
+
+/// `127.0.0.1:8080` or `[::1]:8080`.
+priv fn read_address(s: str) -> Option<(str, u16)> {
+    let colon: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == ':' { colon = i } }
+    if colon == 0 { return .None }
+    let port: u64 = (try std.num.parse_u64(s[colon + 1..])).ok()?
+    if port == 0 || port > 65535 { return .None }
+    let host: str = s[..colon].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    .Some((host, port.to_u16()))
+}
+
+pub fn is_loopback(host: str) -> bool { host == "::1" || host == "localhost" || (host.starts_with("127.") && !host.contains(":")) }
+
+priv fn read_key(v: toml.Value, mut bad: Vec<str>) -> norma.api.Key {
+    let k: norma.api.Key = norma.api.Key { name: "", digest: [], rights: norma.api.Rights.none(), namespaces: [], names_callers: false }
+    let .Table(entries) = v else { bad.push("[[key]] must be a table"); return k }
+    let (limited, everywhere): (bool, bool) = (false, false)
+    for e in entries {
+        match e.key {
+            "name" => k.name = text_of(e.value, "key.name", mut bad),
+            "digest" => {
+                let d: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(text_of(e.value, "key.digest", mut bad))
+                if d is .Ok(b) && b.len() == 32 { k.digest = b.clone() } else { bad.push("key.digest must be the 64 hex digits that `normadb new-key` prints") }
+            },
+            "rights" => for r in texts_of(e.value, "key.rights", mut bad) {
+                match norma.api.right_named(r) { .Some(x) => k.rights = k.rights.with(x), .None => bad.push("key.rights has an unknown right, $r") }
+            },
+            "namespaces" => { k.namespaces = texts_of(e.value, "key.namespaces", mut bad); limited = true },
+            "all_namespaces" => everywhere = flag_of(e.value, "key.all_namespaces", mut bad),
+            "names_callers" => k.names_callers = flag_of(e.value, "key.names_callers", mut bad),
+            _ => bad.push("key.${e.key} is not a known setting"),
+        }
+    }
+    if k.name.is_empty() { bad.push("a key has no name") }
+    if k.digest.is_empty() { bad.push("key ${k.name} has no digest") }
+    // An empty list would mean every namespace.
+    if everywhere == (limited && k.namespaces.len() > 0) { bad.push("key ${k.name} needs either namespaces, with at least one name, or all_namespaces = true") }
+    k
+}
+
+pub fn Config.parse(text: str) -> Config fails { Wrong } {
+    let doc: toml.Value = try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => fail Wrong { problems: ["line $line: $msg"] },
+    }
+    let c: Config = Config {}
+    let bad: Vec<str> = []
+    if doc is .Table(entries) {
+        for e in entries {
+            match e.key {
+                "listen" => match read_address(text_of(e.value, "listen", mut bad)) {
+                    .Some((host, port)) => { c.host = host.clone(); c.port = port },
+                    .None => bad.push("listen must be an address and a port, such as 127.0.0.1:8080"),
+                },
+                "node" => c.node = text_of(e.value, "node", mut bad),
+                "data" => c.data = text_of(e.value, "data", mut bad),
+                "development" => c.open = flag_of(e.value, "development", mut bad),
+                "bucket" => {
+                    let .Table(inner) = e.value else { bad.push("bucket must be a table"); continue }
+                    for b in inner {
+                        match b.key {
+                            "endpoint" => c.endpoint = text_of(b.value, "bucket.endpoint", mut bad),
+                            "name" => c.bucket = text_of(b.value, "bucket.name", mut bad),
+                            "region" => c.area = text_of(b.value, "bucket.region", mut bad),
+                            "path_style" => c.path_style = flag_of(b.value, "bucket.path_style", mut bad),
+                            _ => bad.push("bucket.${b.key} is not a known setting"),
+                        }
+                    }
+                },
+                "cache" => {
+                    let .Table(inner) = e.value else { bad.push("cache must be a table"); continue }
+                    for b in inner {
+                        match b.key {
+                            "ram_mb" => c.ram_mb = number_of(b.value, "cache.ram_mb", mut bad),
+                            "disk_mb" => c.disk_mb = number_of(b.value, "cache.disk_mb", mut bad),
+                            _ => bad.push("cache.${b.key} is not a known setting"),
+                        }
+                    }
+                },
+                "key" => {
+                    let .Array(all) = e.value else { bad.push("write keys as [[key]]"); continue }
+                    for k in all { c.keys.push(read_key(k, mut bad)) }
+                },
+                _ => bad.push("${e.key} is not a known setting"),
+            }
+        }
+    }
+    for (name, missing) in [("node", c.node.is_empty()), ("data", c.data.is_empty()), ("bucket.endpoint", c.endpoint.is_empty()), ("bucket.name", c.bucket.is_empty())] {
+        if missing { bad.push("$name is missing") }
+    }
+    if c.ram_mb < 16 || c.ram_mb > 1_048_576 { bad.push("cache.ram_mb must be from 16 to 1048576") }
+    if c.disk_mb > 1_073_741_824 { bad.push("cache.disk_mb is over 1 PiB") }
+    for i in 0..c.keys.len() {
+        for j in 0..i { if c.keys[i].name == c.keys[j].name { bad.push("two keys are named ${c.keys[i].name}") } }
+    }
+    if c.open && !is_loopback(c.host) { bad.push("development = true needs a loopback address in listen") }
+    if c.open && c.keys.len() > 0 { bad.push("development = true takes no keys") }
+    if !c.open && c.keys.is_empty() { bad.push("there is no [[key]], so nobody could call the server") }
+    if bad.len() > 0 { fail Wrong { problems: bad } }
+    c
+}
