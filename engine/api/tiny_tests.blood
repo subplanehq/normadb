@@ -1,0 +1,180 @@
+/// A bucket and a writer in memory, just enough to test the server: every write goes into the root's tail, and nothing is
+/// ever folded.
+namespace norma.api
+
+priv struct Tiny { roots: Map<str, norma.core.Root>, commits: u64, down: bool }
+
+priv fn tiny() -> Shared<Mutex<Tiny>> { Shared.new_mutex<Tiny>(Tiny { roots: Map.new(), commits: 0, down: false }) }
+
+/// Types of the test ontology.
+priv fn number_of(name: str) -> u32 { match name { "Person" => 1, "Company" => 2, "Doc" => 3, "works_at" => 1, "mentions" => 2, _ => 9 } }
+
+priv fn numbers(root: norma.core.Root) -> Map<norma.core.PublicId, norma.core.RecNo> {
+    let out: Map<norma.core.PublicId, norma.core.RecNo> = Map.new()
+    for t in root.tail { if t.data is .Inline(b) { for r in b.rows { out.insert(r.id.clone(), r.rec) } } }
+    out
+}
+
+priv fn exists(root: norma.core.Root, id: norma.core.PublicId) -> bool {
+    let there = false
+    for t in root.tail { if t.data is .Inline(b) { for r in b.rows { if r.id == id { there = r.record is .Some(_) } } } }
+    there
+}
+
+priv fn Tiny.publish(mut t: Tiny, ns: str, move root: norma.core.Root) -> norma.core.Seq {
+    t.commits += 1
+    root.commit = norma.core.Id128 { hi: 7, lo: t.commits }
+    let seq = root.seq
+    t.roots.insert(ns.clone(), move root)
+    seq
+}
+
+priv fn Tiny.root(t: Tiny, ns: str) -> norma.core.Root fails { norma.core.Fault } { t.roots.get_cloned(ns) ?? no_root()? }
+priv fn no_root() -> norma.core.Root fails { norma.core.Fault } { fail norma.core.Fault.of(.NamespaceNotFound, "there is no such namespace") }
+
+priv fn Tiny.write(mut t: Tiny, ns: str, w: norma.core.Write) -> norma.core.WriteReply fails { norma.core.Fault } {
+    let root = t.root(ns)?
+    let seq = norma.core.Seq { n: root.seq.n + 1 }
+    let known = numbers(root)
+    let rows: Vec<norma.core.Row> = []
+    let ids: Vec<norma.core.PublicId> = []
+    let bad: Vec<norma.core.Violation> = []
+    for i in 0..w.operations.len() {
+        let (r, new): (norma.core.Record, bool) = match w.operations[i] { .Put(x) => (x.clone(), false), .Create(x) => (x.clone(), true), _ => fail norma.core.Fault.of(.Internal, "the test writer can't do this") }
+        ids.push(r.id.clone())
+        if new && exists(root, r.id) { bad.push(norma.core.Violation { operation: .Some(i.to_u32()), id: r.id.clone(), rule: "already_exists", message: "it exists" }) }
+        let rec = known.get_cloned(r.id) ?? { let n = norma.core.RecNo.of(root.counters.next_record); root.counters.next_record += 1; known.insert(r.id.clone(), n); n }
+        let type_no: norma.core.RowType = match r.body {
+            .Entity { .. } => .Entity(norma.core.TypeNo { n: number_of(r.id.type_name) }),
+            .Passage(_) => .Passage(norma.core.TypeNo { n: number_of(r.id.type_name) }),
+            .Relation(k) => {
+                let ends = (known.get_cloned(k.source), known.get_cloned(k.destination))
+                if ends.0 is .None || ends.1 is .None { bad.push(norma.core.Violation { operation: .Some(i.to_u32()), id: r.id.clone(), rule: "endpoint_missing", message: "an end is missing" }) }
+                .Relation { no: norma.core.RelationNo { n: number_of(k.type_name) }, source: ends.0 ?? rec, destination: ends.1 ?? rec }
+            },
+        }
+        rows.push(norma.core.Row { rec, id: r.id.clone(), type_no, acl: norma.core.AclNo { n: 1 }, record: .Some(r) })
+    }
+    if bad.len() > 0 { fail norma.core.Fault { violations: bad, ..norma.core.Fault.of(.RuleViolation, "rules are broken") } }
+    root.seq = seq
+    let main = root.branches.here()[0].clone()
+    main.head = seq
+    main.content = norma.core.ContentVersion { n: main.content.n + 1 }
+    root.branches = .Here([main])
+    root.tail.push(norma.core.TailEntry { branch: norma.core.MAIN, seq, rows: rows.len().to_u32(), data: .Inline(norma.core.Batch { requests: [], rows, replaces: [] }) })
+    norma.core.WriteReply { seq: .Some(t.publish(ns, root)), ids, replayed: false, upload_lag_ns: 0 }
+}
+
+priv fn Tiny.create(mut t: Tiny, ns: str, settings: norma.core.Settings) -> norma.core.CommandReply {
+    if t.roots.get_cloned(ns) is .Some(r) { return norma.core.CommandReply { seq: r.seq, replayed: true } }
+    let root = norma.core.Root.empty(settings, norma.core.Id128 { hi: 0, lo: 0 }, 1_700_000_000_000_000_000)
+    root.seq = norma.core.Seq { n: 1 }
+    norma.core.CommandReply { seq: t.publish(ns, root), replayed: false }
+}
+
+priv fn Tiny.read(t: Tiny, key: str, etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } {
+    if t.down { fail .Unknown { detail: "down" } }
+    let ns = key[..key.len() - std.num.min(5, key.len())].clone()
+    let .Some(r) = t.roots.get_cloned(ns) else { fail .Missing }
+    if etag == "${r.commit.lo}" { return .None }
+    let bytes = r.encode() catch { _ => fail .Missing }
+    .Some(norma.core.Object { etag: "${r.commit.lo}", size: bytes.len(), body: bytes })
+}
+
+priv fn Tiny.after(t: Tiny, after: str) -> Option<str> {
+    let best: Option<str> = .None
+    for ns in t.roots.keys() {
+        let key = norma.core.root_key(ns)
+        if key > after && (match best { .Some(b) => key < b, .None => true }) { best = .Some(key) }
+    }
+    best
+}
+
+shareable service TinyControl { fn down(yes: bool); }
+
+layer TinyControl.Memory: TinyControl, norma.core.Writer, norma.core.ObjectStore {
+    let state: Shared<Mutex<Tiny>> = tiny()
+    fn down(yes: bool) { Shared.with_mutex(state) { mut t => t.down = yes } }
+    fn create(ns: str, _request: norma.core.RequestId, settings: norma.core.Settings, _ontology: str) -> norma.core.CommandReply fails { norma.core.Fault } { Shared.with_mutex(state) { mut t => t.create(ns, settings) } }
+    fn write(ns: str, w: norma.core.Write) -> norma.core.WriteReply fails { norma.core.Fault } {
+        let r: Result<norma.core.WriteReply, norma.core.Fault> = Shared.with_mutex(state) { mut t => try t.write(ns, w) }
+        match move r { .Ok(x) => x, .Err(e) => fail e }
+    }
+    fn command(_ns: str, _c: norma.core.CommandRequest) -> norma.core.CommandReply fails { norma.core.Fault } { fail norma.core.Fault.of(.NotReady, "the test writer takes no commands") }
+    fn request_seq(_ns: str, _request: norma.core.RequestId) -> Option<norma.core.Seq> fails { norma.core.Fault } { .None }
+    fn get(key: str, _range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        let r: Result<Option<norma.core.Object>, norma.core.StoreError> = Shared.with_mutex(state) { mut t => try t.read(key, "") }
+        match move r { .Ok(.Some(o)) => o, .Ok(.None) => fail .Missing, .Err(e) => fail e }
+    }
+    fn get_if_changed(key: str, etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } {
+        let r: Result<Option<norma.core.Object>, norma.core.StoreError> = Shared.with_mutex(state) { mut t => try t.read(key, etag) }
+        match move r { .Ok(o) => o, .Err(e) => fail e }
+    }
+    fn head(_key: str) -> norma.core.Meta fails { norma.core.StoreError } { norma.core.Meta { etag: "", size: 1 } }
+    fn list(_prefix: str, after: str, _limit: u64) -> norma.core.Listing fails { norma.core.StoreError } {
+        let next: Option<str> = Shared.with_mutex(state) { mut t => t.after(after) }
+        match next { .Some(key) => norma.core.Listing { items: [norma.core.Item { key, etag: "", size: 1 }], next: .None }, .None => norma.core.Listing { items: [], next: .None } }
+    }
+    fn put(_key: str, _body: [u8], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn delete(_key: str) fails { norma.core.StoreError } { fail .Missing }
+    fn start_upload(_key: str) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn put_part(_key: str, _upload: str, _number: u64, _body: [u8]) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn finish_upload(_key: str, _upload: str, _parts: [str], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn abort_upload(_key: str, _upload: str) fails { norma.core.StoreError } { fail .Missing }
+    fn list_uploads(_prefix: str, _after: Option<norma.core.Upload>, _limit: u64) -> norma.core.Uploads fails { norma.core.StoreError } { fail .Missing }
+    fn bucket_info() -> norma.core.BucketInfo fails { norma.core.StoreError } { fail .Missing }
+}
+
+layer norma.core.Blocks.Unused: norma.core.Blocks {
+    fn section(_ns: str, _o: norma.core.ObjectRef, _s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } { fail .TooLate }
+    fn whole(_ns: str, _o: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } { fail .TooLate }
+    fn forget(_ns: str, _o: [norma.core.ObjectId]) {}
+}
+
+layer norma.core.Ontologies.Unused: norma.core.Ontologies {
+    fn type_no(_ns: str, _o: norma.core.ObjectRef, _name: str) -> Option<norma.core.TypeNo> { .None }
+    fn step(_ns: str, _o: norma.core.ObjectRef, _name: str) -> Option<norma.core.Step> { .None }
+    fn steps(_ns: str, _o: norma.core.ObjectRef, _name: str) -> Vec<norma.core.Step> { [] }
+    fn subtypes(_ns: str, _o: norma.core.ObjectRef, _t: norma.core.TypeNo) -> Vec<norma.core.TypeNo> { [] }
+    fn relations(_ns: str, _o: norma.core.ObjectRef) -> Vec<norma.core.RelationNo> { [] }
+    fn weight(_ns: str, _o: norma.core.ObjectRef, _r: norma.core.RelationNo) -> f64 { 1.0 }
+    fn is_chain(_ns: str, _o: norma.core.ObjectRef, _r: norma.core.RelationNo) -> bool { false }
+    fn convert(_ns: str, _o: norma.core.ObjectRef, _property: str, _value: norma.core.Value) -> norma.core.Converted { .UnknownProperty }
+    fn text_fields(_ns: str, _o: norma.core.ObjectRef) -> Vec<norma.core.TextField> { [] }
+    fn source(_ns: str, _o: norma.core.ObjectRef) -> str { "" }
+    fn describe(_ns: str, _o: norma.core.ObjectRef) -> str { "{}" }
+}
+
+layer norma.core.Permissions.Unused: norma.core.Permissions {
+    fn permitted(_ns: str, _table: norma.core.ObjectRef, _groups: [str]) -> Shared<norma.core.AclSet> { Shared.new(norma.core.AclSet.new()) }
+    fn folded(_view: norma.core.ShardView) -> Shared<norma.core.FoldedAcls> { Shared.new(norma.core.FoldedAcls { column: norma.core.AclColumn.new(), members: norma.core.AclMembers { at: [], records: [] } }) }
+    fn column(_ns: str, _parts: [norma.core.Part], _blocks: [u32]) -> Shared<norma.core.AclColumn> { Shared.new(norma.core.AclColumn.new()) }
+    fn list(_folded: norma.core.FoldedAcls, _scope: norma.core.Scope, _max: u32) -> Option<Vec<norma.core.Seen>> { .None }
+}
+
+priv fn kind_of(r: norma.core.Record) -> str { match r.body { .Entity { .. } => "entity", .Passage(_) => "passage", .Relation(_) => "relation" } }
+priv fn of_kind(r: norma.core.Record, f: norma.core.Filter) -> bool {
+    match f { .Is { value, .. } => value == .Text(kind_of(r)), .In { values, .. } => values.contains(.Text(kind_of(r))), .Or(all) => { for x in all { if of_kind(r, x) { return true } }; false }, .And(all) => { for x in all { if !of_kind(r, x) { return false } }; true }, .Not(all) => { for x in all { if of_kind(r, x) { return false } }; true }, _ => false }
+}
+
+/// Finds a passage by any word, and filters by kind.
+layer norma.core.TextIndex.Tiny: norma.core.TextIndex {
+    fn stats(_v: norma.core.ShardView, _q: norma.core.TextQuery, _s: norma.core.Scope, _d: norma.core.Deadline) -> norma.core.WordStats { norma.core.WordStats { totals: norma.core.TextTotals { passages: 1, length: 1 }, passages: [1] } }
+    fn search(v: norma.core.ShardView, q: norma.core.TextQuery, _stats: norma.core.WordStats, s: norma.core.Scope, _k: u32, _d: norma.core.Deadline) -> norma.core.Hits {
+        let hits: Vec<norma.core.Hit> = []
+        for row in v.tail { if row.record is .Some(r) { if r.body is .Passage(p) { if std.text.contains(p.text, q.text) { if s.fresh(row.rec) is .Some(rec) { hits.push(norma.core.Hit { rec, score: 1.0 }) } } } } }
+        norma.core.Hits { hits, scored: 0 }
+    }
+    fn search_sparse(_v: norma.core.ShardView, _q: norma.core.SparseVector, _s: norma.core.Scope, _k: u32, _d: norma.core.Deadline) -> norma.core.Hits { norma.core.Hits { hits: [], scored: 0 } }
+    fn max_sim(_v: norma.core.ShardView, _q: norma.core.MultiVector, hits: [norma.core.Hit], _k: u32, _d: norma.core.Deadline) -> Vec<norma.core.Hit> { hits.to_vec() }
+    fn filter(v: norma.core.ShardView, f: norma.core.Filter, _d: norma.core.Deadline) -> norma.core.RecordSet {
+        let out = norma.core.RecordSet.new()
+        for row in v.tail { if row.record is .Some(r) { if of_kind(r, f) { let _ = out.insert(row.rec) } } }
+        out
+    }
+}
+
+layer norma.core.VectorIndex.Unused: norma.core.VectorIndex {
+    fn search(_v: norma.core.ShardView, _q: norma.core.DenseVector, _s: norma.core.Scope, _k: u32, _e: u32, _x: bool, _d: norma.core.Deadline) -> norma.core.Hits { norma.core.Hits { hits: [], scored: 0 } }
+    fn rescore(_v: norma.core.ShardView, _q: norma.core.DenseVector, hits: [norma.core.Hit], _k: u32, _d: norma.core.Deadline) -> Vec<norma.core.Hit> { hits.to_vec() }
+}

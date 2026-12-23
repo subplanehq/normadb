@@ -51,7 +51,8 @@ The engine stores no users. Each request carries a **key** that says which syste
 | `X-Norma-Rights` | Comma-separated rights. Optional, and can only reduce what the key allows |
 | `X-Norma-Caller` | Instead of the four headers above: the ID of a registered caller, for long group lists |
 
-- A key has a list of namespaces, a list of rights, and a flag saying whether it may name a caller. **The headers are read only for keys with that flag.** From any other key they are refused. A proxy must remove these headers from incoming requests and set its own.
+- `Content-Type` must be `application/json`, or `application/x-ndjson` for an import. Development mode also needs a `Host` header that names `localhost` or `127.0.0.1`.
+- A key has a list of namespaces, or `*` for all of them, a list of rights, and a flag saying whether it may name a caller. **The headers are read only for keys with that flag.** From any other key they are refused. A proxy must remove these headers from incoming requests and set its own.
 - In a namespace with permissions on, a request without a group list is refused with `400 groups_required`. A missing list never means "sees everything".
 - `everyone` is an ordinary group. If the application uses it, it sends it.
 - At most 1,000 groups. More is refused, never cut.
@@ -547,7 +548,7 @@ type Property = { name: string, type: "string" | "text" | "int" | "float" | "boo
 
 - `source` is the schema file, as text. Its language is described with the ontology compiler. Clients that only need the types use `compiled`.
 - `subtypes` holds all levels, and `parents` only the direct ones. `properties` includes inherited ones. `from` and `to` are as declared, and also accept every subtype. `max_out` limits the relations of one type that leave a record, and `max_in` those that reach it.
-- `base_version` is the ontology version the change was made from. `409 version_changed` if it isn't the newest.
+- `version` is another number for another schema, and 0 without one. It doesn't count upwards. `base_version` is the version the change was made from. `409 version_changed` if it isn't the newest.
 - A schema that existing records would break is refused with `422 rule_violation`.
 
 ## 13. Namespaces and operations
