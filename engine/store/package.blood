@@ -1,0 +1,7 @@
+Package {
+    name: "norma.store"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "norma.core" }
+    ]
+}

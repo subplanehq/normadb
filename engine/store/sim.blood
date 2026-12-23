@@ -1,0 +1,184 @@
+/// The simulated bucket behind [[norma.core.ObjectStore]].
+///
+/// `SimBucket.Memory(config)` is the bucket, and outlives the nodes that use it. `Sim(node)` is one
+/// node's connection to it. A test provides the bucket once, and a `Sim` around each node:
+///
+///     provide { norma.store.SimBucket.Memory(SimConfig { seed }), std.sys.Clock.Fixed } {
+///         provide { norma.store.Sim(1) } { first_writer() }
+///         provide { norma.store.Sim(2) } { second_writer() }
+///     }
+///
+/// Delays use the clock in scope. Give `std.tasks.SimClock` with `Tasks.Deterministic` to run
+/// concurrent nodes in virtual time.
+namespace norma.store
+
+/// The simulated bucket, and the controls a test has over it. Nothing here goes through faults,
+/// except `call`.
+pub shareable service SimBucket {
+    /// One request from `node`. Use [[norma.core.ObjectStore]] through the `Sim` layer instead.
+    fn call(node: u64, op: Op) -> Reply;
+    fn next_delay() -> u64;
+    fn set_faults(faults: Faults);
+    fn set_flaw(flaw: Flaw);
+    fn set_info(info: norma.core.BucketInfo);
+    /// Sets the fates of the next calls, one each and in order. Random fates follow.
+    fn plan(fates: [Fate]);
+    fn crash(node: u64);
+    fn is_down(node: u64) -> bool;
+    fn restart(node: u64);
+    /// Expires a node's credentials: its calls are denied, and its late requests never land.
+    fn revoke(node: u64);
+    fn late_count() -> u64;
+    /// Lands every late request now.
+    fn land_late();
+    fn stats() -> SimStats;
+    fn keys() -> Vec<str>;
+    fn peek(key: str) -> Option<Vec<u8>>;
+    /// Replaces an object behind everyone's back, as damage would. `None` removes it.
+    fn damage(key: str, body: Option<Vec<u8>>);
+}
+
+pub layer SimBucket.Memory(move config: SimConfig): SimBucket {
+    let state: Shared<Mutex<SimState>> = shared_state(move config)
+
+    fn call(node: u64, op: Op) -> Reply { Shared.with_mutex(state, { mut s => s.call(node, op.clone()) }) }
+    fn next_delay() -> u64 { Shared.with_mutex(state, { mut s => s.draw_delay() }) }
+    fn set_faults(faults: Faults) { Shared.with_mutex(state, { mut s => s.config.faults = faults }) }
+    fn set_flaw(flaw: Flaw) { Shared.with_mutex(state, { mut s => s.config.flaw = flaw }) }
+    fn set_info(info: norma.core.BucketInfo) {
+        Shared.with_mutex(state, { mut s =>
+            s.config.versioning = info.versioning
+            s.config.object_lock = info.object_lock
+        })
+    }
+    fn plan(fates: [Fate]) { Shared.with_mutex(state, { mut s => s.plan(fates) }) }
+    fn crash(node: u64) { Shared.with_mutex(state, { mut s => s.crash(node) }) }
+    fn is_down(node: u64) -> bool { Shared.with_mutex(state, { mut s => s.is_down(node) }) }
+    fn restart(node: u64) { Shared.with_mutex(state, { mut s => s.restart(node) }) }
+    fn revoke(node: u64) { Shared.with_mutex(state, { mut s => s.revoke(node) }) }
+    fn late_count() -> u64 { Shared.with_mutex(state, { mut s => s.late_count() }) }
+    fn land_late() { Shared.with_mutex(state, { mut s => s.land_late() }) }
+    fn stats() -> SimStats { Shared.with_mutex(state, { mut s => s.stats }) }
+    fn keys() -> Vec<str> {
+        let keys: Vec<str> = Shared.with_mutex(state, { mut s => s.objects.keys() })
+        keys.sort()
+        keys
+    }
+    fn peek(key: str) -> Option<Vec<u8>> {
+        Shared.with_mutex(state, { mut s => match s.objects.get_view(key) {
+            .Some(o) => .Some(o.body.clone()),
+            .None => .None,
+        } })
+    }
+    fn damage(key: str, body: Option<Vec<u8>>) {
+        Shared.with_mutex(state, { mut s => s.damage(key, body) })
+    }
+}
+
+/// Replaces an object without touching its etag. `None` removes it.
+pub fn SimState.damage(mut s: SimState, key: str, body: Option<Vec<u8>>) {
+    let .Some(bytes) = body else {
+        let _ = s.objects.remove(key)
+        return
+    }
+    let etag: str = match s.objects.get_view(key) {
+        .Some(o) => o.etag.clone(),
+        .None => sim_etag(bytes),
+    }
+    s.objects.insert(key.clone(), Stored { body: bytes.clone(), etag, at: 0, before: .None })
+}
+
+priv fn run(node: u64, move op: Op) -> Reply needs { SimBucket, std.sys.Clock } {
+    let delay: u64 = SimBucket.next_delay()
+    pause(delay / 2)
+    let r: Reply = SimBucket.call(node, op)
+    pause(delay - delay / 2)
+    r
+}
+
+priv fn pause(ns: u64) needs { std.sys.Clock } {
+    if ns > 0 { std.sys.Clock.sleep(std.time.nanos(ns)) }
+}
+
+priv fn odd() -> norma.core.StoreError { .Damaged { detail: "the simulator gave another kind of reply" } }
+
+priv fn want_tag(move r: Reply) -> str fails { norma.core.StoreError } {
+    match move r {
+        .Tag(t) => t,
+        .Failed(e) => fail e,
+        _ => fail odd(),
+    }
+}
+
+priv fn want_done(move r: Reply) fails { norma.core.StoreError } {
+    match move r {
+        .Done => (),
+        .Failed(e) => fail e,
+        _ => fail odd(),
+    }
+}
+
+/// Node `node`'s connection to the simulated bucket.
+pub layer Sim(node: u64): norma.core.ObjectStore needs { SimBucket, std.sys.Clock } {
+    fn put(key: str, body: [u8], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
+        want_tag(run(node, .Put { key: key.clone(), body: body.to_vec(), cond: cond.clone() }))?
+    }
+    fn get(key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        match move run(node, .Get { key: key.clone(), range }) {
+            .Found(o) => o,
+            .Failed(e) => fail e,
+            _ => fail odd(),
+        }
+    }
+    fn get_if_changed(key: str, etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } {
+        match move run(node, .GetIfChanged { key: key.clone(), etag: etag.clone() }) {
+            .Found(o) => .Some(o),
+            .Same => .None,
+            .Failed(e) => fail e,
+            _ => fail odd(),
+        }
+    }
+    fn head(key: str) -> norma.core.Meta fails { norma.core.StoreError } {
+        match move run(node, .Head { key: key.clone() }) {
+            .Meta(m) => m,
+            .Failed(e) => fail e,
+            _ => fail odd(),
+        }
+    }
+    fn delete(key: str) fails { norma.core.StoreError } {
+        want_done(run(node, .Delete { key: key.clone() }))?
+    }
+    fn list(prefix: str, after: str, limit: u64) -> norma.core.Listing fails { norma.core.StoreError } {
+        match move run(node, .List { prefix: prefix.clone(), after: after.clone(), limit }) {
+            .Page(p) => p,
+            .Failed(e) => fail e,
+            _ => fail odd(),
+        }
+    }
+    fn start_upload(key: str) -> str fails { norma.core.StoreError } {
+        want_tag(run(node, .StartUpload { key: key.clone() }))?
+    }
+    fn put_part(key: str, upload: str, number: u64, body: [u8]) -> str fails { norma.core.StoreError } {
+        want_tag(run(node, .PutPart { key: key.clone(), upload: upload.clone(), number, body: body.to_vec() }))?
+    }
+    fn finish_upload(key: str, upload: str, parts: [str], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
+        want_tag(run(node, .FinishUpload { key: key.clone(), upload: upload.clone(), parts: parts.to_vec(), cond: cond.clone() }))?
+    }
+    fn abort_upload(key: str, upload: str) fails { norma.core.StoreError } {
+        want_done(run(node, .AbortUpload { key: key.clone(), upload: upload.clone() }))?
+    }
+    fn list_uploads(prefix: str, after: Option<norma.core.Upload>, limit: u64) -> norma.core.Uploads fails { norma.core.StoreError } {
+        match move run(node, .ListUploads { prefix: prefix.clone(), after: after.clone(), limit }) {
+            .UploadPage(p) => p,
+            .Failed(e) => fail e,
+            _ => fail odd(),
+        }
+    }
+    fn bucket_info() -> norma.core.BucketInfo fails { norma.core.StoreError } {
+        match move run(node, .Info) {
+            .Info(i) => i,
+            .Failed(e) => fail e,
+            _ => fail odd(),
+        }
+    }
+}
