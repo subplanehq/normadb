@@ -1,0 +1,78 @@
+/// Everything a root reaches, read from stored bytes alone. Clean-up decides with it, and tests check
+/// invariants 4 to 7 with it.
+namespace norma.core
+
+/// A reachable object, and what refers to it.
+@derive(Eq, Show)
+pub struct Reached {
+    pub object: ObjectRef
+    pub why: str
+}
+
+priv struct Walk {
+    seen: Set<ObjectId>
+    out: Vec<Reached>
+}
+
+/// Whether the object is new to the walk.
+priv fn visit(mut w: Walk, r: ObjectRef, why: str) -> bool {
+    if !w.seen.insert(r.id) { return false }
+    w.out.push(Reached { object: r, why: why.clone() })
+    true
+}
+
+priv fn visit_all(mut w: Walk, refs: [ObjectRef], why: str) { for r in refs { let _ = visit(mut w, r, why) } }
+
+priv fn pages<T>(p: Paged<T>) -> Vec<ObjectRef> { match p { .Pages(refs) => refs.clone(), .Here(_) => [] } }
+
+priv fn walk_manifest(ns: str, r: ObjectRef, why: str, mut w: Walk) needs { ObjectStore } fails { StoreError, Damaged } {
+    if !visit(mut w, r, why) { return }
+    let bytes = read_object(ns, r)?
+    let m = decode_object<Manifest>(.Manifest, bytes)?
+    if m.ontology is .Some(o) { let _ = visit(mut w, o, "ontology") }
+    visit_all(mut w, pages<Part>(m.parts), "part page")
+    visit_all(mut w, pages<BlockPlace>(m.blocks), "block page")
+    visit_all(mut w, pages<Cluster>(m.clusters), "cluster page")
+    visit_all(mut w, pages<ChangeList>(m.changes), "change page")
+    let parts = m.parts.rows(ns)?
+    for p in parts {
+        let _ = visit(mut w, p.object, "part")
+        if p.mask is .Some(mask) { let _ = visit(mut w, mask, "mask") }
+    }
+}
+
+priv fn walk_root(ns: str, root: Root, mut w: Walk) needs { ObjectStore } fails { StoreError, Damaged } {
+    for t in root.tail { if t.data is .Stored(r) { let _ = visit(mut w, r, "tail") } }
+    visit_all(mut w, pages<Branch>(root.branches), "branch page")
+    let branches = root.branches.rows(ns)?
+    for b in branches {
+        if b.manifest is .Some(m) { walk_manifest(ns, m, "branch", mut w)? }
+        if b.merge_base is .Some(m) { walk_manifest(ns, m, "merge base", mut w)? }
+    }
+    visit_all(mut w, pages<Retained>(root.retained), "snapshot page")
+    let retained = root.retained.rows(ns)?
+    for s in retained { walk_manifest(ns, s.manifest, "snapshot", mut w)? }
+    if root.acl_table is .Some(t) { let _ = visit(mut w, t, "access lists") }
+    visit_all(mut w, pages<RecNo>(root.restricted), "restricted page")
+    visit_all(mut w, pages<SeenRequest>(root.requests), "request page")
+    // A condemned list's own pages are reachable. The objects it names aren't.
+    for c in root.condemned { visit_all(mut w, pages<ObjectId>(c.objects), "condemned page") }
+    for p in root.purges {
+        visit_all(mut w, pages<RecNo>(p.records), "purge page")
+        visit_all(mut w, pages<Digest>(p.ids), "purge page")
+    }
+}
+
+/// Every object that the root reaches, its kept backups included, each once.
+pub fn Root.reach(root: Root, ns: str) -> Vec<Reached> needs { ObjectStore } fails { StoreError, Damaged } {
+    let w = Walk { seen: Set.new(), out: [] }
+    walk_root(ns, root, mut w)?
+    for b in root.backups {
+        if !visit(mut w, b.object, "backup") { continue }
+        let bytes = read_object(ns, b.object)?
+        let old = decode_object<Root>(.RootBackup, bytes)?
+        // A backup's own list of backups doesn't count, or none would ever be deleted.
+        walk_root(ns, old, mut w)?
+    }
+    move w.out
+}
