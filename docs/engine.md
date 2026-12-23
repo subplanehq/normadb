@@ -11,6 +11,7 @@ Needs Linux x86-64 or arm64, or an Apple Silicon Mac, with Clang 16 or newer.
 ```sh
 tools/install-blood.sh                  # Blood 0.0.19, into ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch                         # once per clone, and after package.lock changes
 tools/check.sh                          # what CI runs: check, then every test
 tools/check.sh engine/core              # check everything, test one package
 ```
