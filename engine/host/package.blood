@@ -1,0 +1,7 @@
+/// The real clock and randomness behind `norma.core.Timer`, and a simulated one.
+Package {
+    name: "norma.host"
+    version: "0.1.0"
+    caps: [.Clock, .Random]
+    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+}
