@@ -1,8 +1,9 @@
 /// Checks a real S3-compatible server against everything `norma.core.ObjectStore` promises. It
 /// leaves the bucket as it found it, unless a check fails.
 ///
-///     storage ENDPOINT BUCKET
+///     storage ENDPOINT BUCKET [CACHE_DIR]
 ///
+/// With a directory it also runs the block cache on it.
 /// Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
 /// `run.sh` starts RustFS and SeaweedFS and runs it on both.
 namespace norma.verify.storage
@@ -121,7 +122,43 @@ priv fn overwrites(at: str) needs { norma.core.ObjectStore, norma.core.Timer, st
     norma.core.ObjectStore.delete(key)?
 }
 
-priv fn run_all() needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Stdio } fails { Broken, norma.core.StoreError, norma.store.Unfit } {
+/// Reads one object of 16 MiB in sections of 16 KiB: from the bucket, from disk and from memory.
+priv fn cached(at: str, dir: str) needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs, std.sys.Stdio } fails { Broken, norma.core.StoreError, norma.core.IndexError, std.sys.IoError } {
+    let len: u64 = 16_777_216
+    let step: u64 = 16_384
+    let body: Vec<u8> = filled(len, 5)
+    let id: norma.core.ObjectId = norma.core.ObjectId { epoch: norma.core.Epoch { n: 0 }, nonce: norma.core.Timer.random(), n: 1 }
+    let r: norma.core.ObjectRef = norma.core.ObjectRef { id, len, digest: norma.core.Digest.of(body) }
+    norma.core.ObjectStore.put(id.key(at), body, .Absent)?
+    // Memory for half of it, so the second pass reads from disk.
+    for (ram, what) in [(8_388_608u64, "disk"), (67_108_864, "memory")] {
+        provide { norma.core.Blocks.Live(norma.store.CacheConfig { ram_bytes: ram, disk: .Some(norma.store.CacheDisk { dir: dir.clone(), bytes: 1_073_741_824 }) }) } {
+            let took: Vec<i64> = []
+            for pass in 0..2u64 {
+                took = []
+                for i in 0..len / step {
+                    let s: norma.core.Section = norma.core.Section { at: i * step, len: step, crc: std.hash.crc32(body[i * step..(i + 1) * step]) }
+                    let start: i64 = norma.core.Timer.now_ns()
+                    let got: Shared<Vec<u8>> = norma.core.Blocks.section(at, r, s)?
+                    took.push(norma.core.Timer.now_ns() - start)
+                    let right: bool = got.with { b => std.bytes.eq(b, body[i * step..(i + 1) * step]) }
+                    got.release()
+                    must(right, "section $i in pass $pass")?
+                }
+                took.sort()
+                if pass == 0 && what == "disk" { say("  16 KiB from the bucket: p50 ${took[511] / 1000} us, p99 ${took[1013] / 1000} us") }
+            }
+            say("  16 KiB from $what: p50 ${took[511]} ns, p99 ${took[1013]} ns")
+            let u: norma.store.CacheUse = norma.store.CacheInfo.now()
+            must(u.fetches == len / step, "every section is fetched once, not $u")?
+            norma.core.Blocks.forget(at, [id])
+            must(norma.store.CacheInfo.now().ram_bytes == 0 && std.sys.Fs.list(dir)?.len() == 1, "forgetting deletes the file")?
+        }
+    }
+    norma.core.ObjectStore.delete(id.key(at))?
+}
+
+priv fn run_all(dir: str) needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Broken, norma.core.StoreError, norma.core.IndexError, norma.store.Unfit, std.sys.IoError } {
     let at: str = "norma-check/d/0/${norma.core.Timer.random().to_hex()}"
     objects(at)?
     say("  objects and ranges: ok")
@@ -132,14 +169,15 @@ priv fn run_all() needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Ta
     norma.store.check_bucket("$at/startup")?
     say("  startup check: ok")
     overwrites(at)?
+    if dir.len() > 0 { cached("$at/c", dir)? }
     must(norma.core.ObjectStore.list("$at/", "", 10)?.items.len() == 0, "nothing is left behind")?
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, norma.core.Timer.Live } {
         let args: Vec<str> = std.os.args()
-        if args.len() != 2 {
-            std.sys.Stdio.eprintln("usage: storage ENDPOINT BUCKET")
+        if args.len() != 2 && args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: storage ENDPOINT BUCKET [CACHE_DIR]")
             return 2
         }
         let who: norma.store.Credentials = norma.store.Credentials {
@@ -151,10 +189,14 @@ pub fn main() -> u8 {
         let c: norma.store.S3Config = norma.store.S3Config { endpoint: args[0].clone(), bucket: args[1].clone(), who, area }
         provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), norma.store.S3(move c) } {
             try {
-                run_all()?
+                run_all(if args.len() == 3 { args[2].clone() } else { "" })?
                 0
             } catch {
                 Broken { what } => { say("  BROKEN: $what"); 1 },
+                norma.core.IndexError.Store(e) => { say("  FAILED: cache, $e"); 1 },
+                norma.core.IndexError.Damaged(d) => { say("  FAILED: cache, ${d.what}"); 1 },
+                norma.core.IndexError.TooLate => { say("  FAILED: cache, too late"); 1 },
+                std.sys.IoError { path, .. } => { say("  FAILED: disk, at $path"); 1 },
                 norma.store.Unfit.Versioned => { say("  UNFIT: the bucket has versioning"); 1 },
                 norma.store.Unfit.Locked => { say("  UNFIT: the bucket has Object Lock"); 1 },
                 norma.store.Unfit.Wrong { what } => { say("  UNFIT: $what"); 1 },
