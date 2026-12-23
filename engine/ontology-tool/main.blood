@@ -1,0 +1,72 @@
+namespace norma.ontology_tool
+
+priv const USAGE: str = """
+    import NAME FILE...  converts OWL or RDFS in Turtle, N-Triples or RDF/XML to a schema called NAME
+                         The schema goes to standard output, and the report to standard error.
+    check FILE           reads a schema file and lists its problems
+    changes OLD NEW      what changed between two schema files, and what a deployment checks again
+    """
+
+priv enum Problem { Usage, Told(str) }
+
+priv fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => {} } }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail .Told("can't read $path") } }
+    try { std.text.from_utf8(bytes)? } catch { _ => { fail .Told("$path isn't UTF-8 text") } }
+}
+
+priv fn fresh() -> norma.core.Counters {
+    norma.core.Counters { next_record: 0, next_cluster: 0, next_branch: 0, next_job: 0, next_acl: 0, next_type: 1, next_relation: 1, next_property: 1 }
+}
+
+priv fn compiled(path: str, mut next: norma.core.Counters) -> norma.ontology.Ontology needs { std.sys.Fs } fails { Problem } {
+    let text = read(path)?
+    try { norma.ontology.compile_source(text, norma.ontology.Names {}, mut next)? } catch {
+        norma.ontology.Invalid { issues } => { fail .Told("$path\n${norma.ontology.Invalid { issues }.render()}") }
+    }
+}
+
+priv fn convert(name: str, paths: [str]) -> norma.ontology.Import needs { std.sys.Fs } fails { Problem } {
+    let graph = norma.ontology.Graph.new()
+    for path in paths {
+        let text = read(path)?
+        let more = try { norma.ontology.read_rdf(text, "")? } catch {
+            norma.ontology.RdfError { line, column, message } => { fail .Told("$path:$line:$column: $message") }
+        }
+        graph.absorb(more)
+    }
+    try { norma.ontology.import_owl(graph, name)? } catch {
+        norma.ontology.Invalid { issues } => { fail .Told("the converted schema doesn't compile:\n${norma.ontology.Invalid { issues }.render()}") }
+    }
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let next = fresh()
+    if a.len() == 2 && a[0] == "check" {
+        let o = compiled(a[1], mut next)?
+        say("${o.nodes.len()} types, ${o.relations.len()} relations and ${o.properties.len()} properties. No problems.\n")
+    } else if a.len() == 3 && a[0] == "changes" {
+        let old = compiled(a[1], mut next)?
+        let text = read(a[2])?
+        let c = try { old.change(text, mut next)? } catch {
+            norma.ontology.Invalid { issues } => { fail .Told("${a[2]}\n${norma.ontology.Invalid { issues }.render()}") }
+        }
+        for l in c.lines { say("$l\n") }
+        let again: Vec<str> = []
+        for t in c.check_types { if old.node(t) is .Some(n) { again.push(n.name.clone()) } }
+        for r in c.check_relations { if old.relation(r) is .Some(i) { again.push(i.name.clone()) } }
+        if again.len() == 0 { say("No record needs to be checked again.\n") } else { say("Records to check again: ${std.text.join(again, ", ")}\n") }
+    } else if a.len() >= 3 && a[0] == "import" {
+        let r = convert(a[1], a[2..])?
+        say(r.schema.write())
+        std.sys.Stdio.eprintln(r.report())
+    } else { fail .Usage }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    try { run(std.os.args())?; 0 } catch {
+        Problem.Usage => { std.sys.Stdio.eprintln(USAGE); 2 },
+        Problem.Told(message) => { std.sys.Stdio.eprintln(message); 1 },
+    }
+}
