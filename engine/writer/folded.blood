@@ -34,6 +34,7 @@ pub fn load_folded(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.co
     }
     let parts = m.parts.rows(ns)?
     let clusters = m.clusters.rows(ns)?
+    let blocks = m.blocks.rows(ns)?
     let shards: Vec<norma.core.ShardNo> = []
     for p in parts { if !shards.contains(p.shard) { shards.push(p.shard) } }
     let views: Vec<norma.core.ShardView> = []
@@ -41,7 +42,7 @@ pub fn load_folded(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.co
         views.push(norma.core.ShardView {
             namespace_name: ns.clone(), shard: s, seq: m.seq, settings: settings.clone(),
             parts: [p.clone() for p in parts if p.shard == s], clusters: [c.clone() for c in clusters],
-            tail: [], tail_acls: norma.core.TailAcls.new(),
+            blocks: [b.block for b in blocks if b.shard == s], tail: [], tail_acls: norma.core.TailAcls.new(),
         })
     }
     Folded { manifest: at, views, ontology }
@@ -57,6 +58,8 @@ pub struct Scene {
     pub folded: view Folded
     /// Records of started purges. They count as gone, though parts may still hold them.
     pub purged: view Set<norma.core.RecNo>
+    /// Folded records that were looked up together, before the write began.
+    pub cache: view Map<norma.core.PublicId, Option<Found>>
 }
 
 /// Whether a folded row of this record still counts.
@@ -90,7 +93,7 @@ pub fn Scene.find_many(s: Scene, ids: [norma.core.PublicId]) -> Vec<Option<Found
     for i in 0..ids.len() {
         match s.overlay.find(ids[i]) {
             .Some(row) => out.push(if row.record is .Some(r) { .Some(Found { rec: row.rec, acl: row.acl, record: r.clone() }) } else { .None }),
-            .None => {
+            .None => if s.cache.get_view(ids[i]) is .Some(c) { out.push(c.to_owned()) } else {
                 out.push(.None)
                 missing.push(ids[i].clone())
                 at.push(i)
@@ -123,9 +126,9 @@ priv fn folded_links(s: Scene, id: norma.core.PublicId, steps: Vec<norma.core.St
     }
     if nodes.is_empty() || steps.is_empty() { return (0, recs) }
     let hidden = norma.core.RecordSet.new()
-    for r in s.purged { let _ = hidden.insert(r) }
+    for r in s.purged.items_view() { let _ = hidden.insert(r) }
     let deadline = norma.core.Deadline { at_ns: norma.core.Timer.now_ns() + LOOKUP_NS }
-    let ask = norma.core.HopAsk { nodes, steps, per_node: if list { 1 << 40 } else { 0 }, budget: 1 << 40, at: .None }
+    let ask = norma.core.HopAsk { nodes, steps: steps.clone(), per_node: if list { 1 << 40 } else { 0 }, budget: 1 << 40, at: .None }
     for v in s.folded.views {
         let acls = norma.core.Permissions.folded(v)?
         let got = hop_all(v, acls, s.overlay.marks(), hidden, ask, deadline)?
@@ -137,7 +140,7 @@ priv fn folded_links(s: Scene, id: norma.core.PublicId, steps: Vec<norma.core.St
 
 priv fn hop_all(v: norma.core.ShardView, move acls: Shared<norma.core.FoldedAcls>, marks: norma.core.TailAcls, hidden: norma.core.RecordSet, ask: norma.core.HopAsk, deadline: norma.core.Deadline) -> norma.core.HopReply
     needs { norma.core.GraphIndex } fails { norma.core.IndexError } {
-    let r = try { acls.with { f: norma.core.FoldedAcls => norma.core.GraphIndex.hop(v, ask, norma.core.Scope.head(.None, norma.core.Acls.of(f.column, marks), hidden), deadline)? } }
+    let r = acls.with { f: norma.core.FoldedAcls => try norma.core.GraphIndex.hop(v, ask, norma.core.Scope.head(.None, norma.core.Acls.of(f.column, marks), hidden), deadline) }
     Shared.release(move acls)
     match move r { .Ok(x) => move x, .Err(e) => fail e }
 }
@@ -167,7 +170,7 @@ pub fn Scene.links(s: Scene, id: norma.core.PublicId) -> Vec<norma.core.PublicId
     if recs.is_empty() { return out }
     let known: Set<norma.core.PublicId> = Set.new()
     for v in s.folded.views {
-        for r in norma.core.RecordIndex.records(v, recs)? { if r is .Some(x) { if known.insert(x.id) { out.push(x.id.clone()) } } }
+        for r in norma.core.RecordIndex.records(v, recs)? { if r is .Some(x) { if known.insert(x.id.clone()) { out.push(x.id.clone()) } } }
     }
     out
 }
