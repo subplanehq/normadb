@@ -1,0 +1,149 @@
+/// Checks the invariants of section 16 that can be seen in the bucket, from stored bytes alone. It
+/// is told of every write and delete in the order they took effect, and trusts nothing that the
+/// engine holds in memory.
+namespace norma.verify
+
+pub struct Watch {
+    priv ns: str,
+    pub root: Option<norma.core.Root>,
+    /// What [[Watch.root]] reaches.
+    priv reached: Set<norma.core.ObjectId>,
+    /// When each condemned object was first seen in a root, on the simulator's own clock.
+    priv condemned: Map<norma.core.ObjectId, i64>,
+    /// What each number has meant so far. Numbers are never reused.
+    priv records: Map<norma.core.RecNo, norma.core.PublicId>,
+    priv centres: Map<norma.core.ClusterNo, norma.core.Digest>,
+    pub broken: Option<str>,
+    pub roots: u64,
+    pub deletes: u64,
+    pub takeovers: u64,
+    pub largest_root: u64,
+}
+
+pub fn Watch.new(ns: str) -> Watch {
+    Watch {
+        ns: ns.clone(), root: .None, reached: Set.new(), condemned: Map.new(), records: Map.new(), centres: Map.new(),
+        broken: .None, roots: 0, deletes: 0, takeovers: 0, largest_root: 0,
+    }
+}
+
+pub fn Watch.fault(mut w: Watch, why: str) { if w.broken is .None { w.broken = .Some(why.clone()) } }
+
+/// Every record number in the rows of a batch, with what it names. Invariant 11.
+priv fn note_rows(mut w: Watch, next: norma.core.Root, rows: Vec<norma.core.Row>) {
+    for r in rows {
+        if r.rec.n >= next.counters.next_record { w.fault("inv 11: record ${r.rec} was never given out") }
+        let same: bool = match w.records.get_view(r.rec) { .Some(id) => id == r.id, .None => { w.records.insert(r.rec, r.id.clone()); true } }
+        if !same { w.fault("inv 11: record number ${r.rec} was reused for ${r.id.text()}") }
+    }
+}
+
+/// Batches in the tail, inline or stored. Invariants 11 and 20.
+priv fn check_tail(mut w: Watch, next: norma.core.Root) needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    let purged: Set<norma.core.RecNo> = Set.new()
+    for p in next.purges { for rec in p.records.rows(w.ns)? { purged.insert(rec) } }
+    for t in next.tail {
+        let rows: Vec<norma.core.Row> = match t.data {
+            .Inline(b) => b.rows.clone(),
+            .Stored(r) => {
+                let bytes: Vec<u8> = norma.core.read_object(w.ns, r)?
+                let b: norma.core.Batch = norma.core.decode_object<norma.core.Batch>(.Batch, bytes)?
+                b.rows
+            },
+        }
+        note_rows(mut w, next, rows)
+        // A stored batch may keep the bytes until the purge rewrites it. The root itself may not.
+        if t.data is .Inline(_) {
+            for r in rows { if purged.contains(r.rec) { w.fault("inv 20: root ${next.seq.n} still carries purged record ${r.rec}") } }
+        }
+    }
+}
+
+/// A cluster number always means the same centre. Invariant 12.
+priv fn check_clusters(mut w: Watch, next: norma.core.Root) needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    for b in next.branches.rows(w.ns)? {
+        let .Some(m) = b.manifest else { continue }
+        let bytes: Vec<u8> = norma.core.read_object(w.ns, m)?
+        let manifest: norma.core.Manifest = norma.core.decode_object<norma.core.Manifest>(.Manifest, bytes)?
+        for c in manifest.clusters.rows(w.ns)? {
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            for x in c.centre { raw.push_u32_le(x.to_bits()) }
+            let d: norma.core.Digest = norma.core.Digest.of(raw.view_of())
+            if c.no.n >= next.counters.next_cluster { w.fault("inv 12: cluster ${c.no} was never given out") }
+            let same: bool = match w.centres.get_view(c.no) { .Some(old) => old == d, .None => { w.centres.insert(c.no, d); true } }
+            if !same { w.fault("inv 12: cluster ${c.no} changed its centre") }
+        }
+    }
+}
+
+priv fn check_root(mut w: Watch, bytes: [u8], now: i64) needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+    w.largest_root = std.num.max(w.largest_root, bytes.len())
+    if bytes.len() > norma.core.ROOT_MAX { w.fault("inv 24: the root has ${bytes.len()} bytes") }
+    let next: norma.core.Root = norma.core.Root.decode(bytes)?
+    let at: str = "root ${next.seq.n}, epoch ${next.epoch.n}"
+    if w.root is .Some(old) {
+        if !next.may_follow(old) { w.fault("inv 1: $at may not follow root ${old.seq.n}, epoch ${old.epoch.n}") }
+        if next.epoch != old.epoch { w.takeovers += 1 }
+    }
+    let condemned: Set<norma.core.ObjectId> = Set.new()
+    for list in next.condemned {
+        for id in list.objects.rows(w.ns)? {
+            condemned.insert(id)
+            if !w.condemned.contains(id) { w.condemned.insert(id, now) }
+        }
+    }
+    let reached: Set<norma.core.ObjectId> = Set.new()
+    for r in next.reach(w.ns)? {
+        let id: norma.core.ObjectId = r.object.id
+        reached.insert(id)
+        if condemned.contains(id) { w.fault("inv 5: $at reaches a condemned ${r.why}") }
+        if !w.reached.contains(id) {
+            if id.epoch != next.epoch || id.nonce != next.owner { w.fault("inv 4: $at adds a ${r.why} that isn't its writer's own upload") }
+            if w.condemned.contains(id) { w.fault("inv 4: $at takes back a ${r.why} that was given up") }
+        }
+        let body: Vec<u8> = norma.core.ObjectStore.get(id.key(w.ns), .All)?.body
+        if (try r.object.check(body)) is .Err(_) { w.fault("inv 5: $at reaches a ${r.why} with other bytes") }
+    }
+    check_tail(mut w, next)?
+    check_clusters(mut w, next)?
+    w.reached = reached
+    w.root = .Some(next)
+    w.roots += 1
+}
+
+/// Takes in an applied write (`body`) or delete (`None`). The store shows the bucket as it is
+/// after it.
+pub fn Watch.changed(mut w: Watch, key: str, body: Option<Vec<u8>>, now: i64) needs { norma.core.ObjectStore } {
+    if w.broken is .Some(_) { return }
+    if key == norma.core.root_key(w.ns) {
+        let .Some(bytes) = body else { w.fault("the root was deleted"); return }
+        try { check_root(mut w, bytes, now)? } catch {
+            norma.core.StoreError.Missing => w.fault("inv 5: a root reaches an object that doesn't exist"),
+            norma.core.StoreError.Refused | norma.core.StoreError.Unknown { .. } | norma.core.StoreError.NotApplied { .. } | norma.core.StoreError.Denied { .. } | norma.core.StoreError.Damaged { .. } => w.fault("the watcher can't read the bucket"),
+            norma.core.Damaged { what } => w.fault("inv 5: stored bytes are damaged: $what"),
+        }
+        return
+    }
+    let .Some(id) = norma.core.ObjectId.parse(w.ns, key) else { w.fault("an object has a name of no known form: $key"); return }
+    if body is .Some(_) {
+        if w.reached.contains(id) { w.fault("inv 5: a reachable object was written again: $key") }
+        return
+    }
+    w.deletes += 1
+    if w.reached.contains(id) { w.fault("inv 5: a reachable object was deleted: $key"); return }
+    match w.condemned.get_view(id) {
+        .None => w.fault("inv 6: $key was deleted without being condemned"),
+        .Some(since) => { if now - since < norma.core.LEASE_NS { w.fault("inv 6: $key was deleted ${(now - since) / 1_000_000_000} s after it was condemned") } },
+    }
+}
+
+/// Objects that nothing refers to. When all work has stopped, there must be none. Invariant 8.
+pub fn Watch.garbage(w: Watch, keys: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        if k == norma.core.root_key(w.ns) { continue }
+        let kept: bool = match norma.core.ObjectId.parse(w.ns, k) { .Some(id) => w.reached.contains(id), .None => false }
+        if !kept { out.push(k.clone()) }
+    }
+    out
+}

@@ -1,0 +1,54 @@
+# A small company. This is the example in docs/ontology.md, and the tests read it.
+format = 1
+name = "company"
+
+[entity.Agent]
+abstract = true
+properties.name = { type = "text", required = true, weight = 2.0, language = "en" }
+
+[entity.Person]
+extends = "Agent"
+properties.email = { type = "string", unique = true }
+properties.born = "date"
+
+[entity.Organization]
+extends = "Agent"
+
+[entity.Company]
+extends = "Organization"
+properties.registration = { type = "string", unique = true }
+properties.stage = { type = "enum", values = ["startup", "growth", "public"] }
+
+[entity.Unit]
+description = "A division, a department or a team."
+extends = "Organization"
+
+[passage.Paragraph]
+properties.page = "int"
+
+[relation.works_at]
+from = "Person"
+to = "Organization"
+inverse = "employs"
+weight = 1.5
+max_out = 3
+properties.role = "string"
+
+[relation.part_of]
+from = "Unit"
+to = ["Unit", "Company"]
+inverse = "has_part"
+chain = true
+min_out = 1
+max_out = 1
+
+[relation.knows]
+from = "Person"
+to = "Person"
+symmetric = true
+weight = 0.5
+
+[relation.mentions]
+from = "Paragraph"
+to = "Agent"
+inverse = "mentioned_in"

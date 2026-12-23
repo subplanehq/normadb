@@ -3,13 +3,12 @@
 /// `SimBucket.Memory(config)` is the bucket, and outlives the nodes that use it. `Sim(node)` is one
 /// node's connection to it. A test provides the bucket once, and a `Sim` around each node:
 ///
-///     provide { norma.store.SimBucket.Memory(SimConfig { seed }), std.sys.Clock.Fixed } {
+///     provide { norma.store.SimBucket.Memory(SimConfig { seed }), norma.core.Timer.Sim(1) } {
 ///         provide { norma.store.Sim(1) } { first_writer() }
 ///         provide { norma.store.Sim(2) } { second_writer() }
 ///     }
 ///
-/// Delays use the clock in scope. Give `std.tasks.SimClock` with `Tasks.Deterministic` to run
-/// concurrent nodes in virtual time.
+/// Delays move the node's own `Timer`.
 namespace norma.store
 
 /// The simulated bucket, and the controls a test has over it. Nothing here goes through faults,
@@ -34,6 +33,12 @@ pub shareable service SimBucket {
     fn stats() -> SimStats;
     fn keys() -> Vec<str>;
     fn peek(key: str) -> Option<Vec<u8>>;
+    /// Keeps every change to keys with this prefix from now on.
+    fn watch(prefix: str);
+    /// The puts, finished uploads and deletes since the last call, in the order they took effect.
+    /// One call can cause several: late requests land in it, and a hidden retry repeats it. A delete
+    /// that found nothing isn't a change, nor is `damage`.
+    fn take_changes() -> Vec<Change>;
     /// Replaces an object behind everyone's back, as damage would. `None` removes it.
     fn damage(key: str, body: Option<Vec<u8>>);
 }
@@ -70,6 +75,8 @@ pub layer SimBucket.Memory(move config: SimConfig): SimBucket {
             .None => .None,
         } })
     }
+    fn watch(prefix: str) { Shared.with_mutex(state, { mut s => s.watch(prefix) }) }
+    fn take_changes() -> Vec<Change> { Shared.with_mutex(state, { mut s => s.take_changes() }) }
     fn damage(key: str, body: Option<Vec<u8>>) {
         Shared.with_mutex(state, { mut s => s.damage(key, body) })
     }
@@ -88,7 +95,7 @@ pub fn SimState.damage(mut s: SimState, key: str, body: Option<Vec<u8>>) {
     s.objects.insert(key.clone(), Stored { body: bytes.clone(), etag, at: 0, before: .None })
 }
 
-priv fn run(node: u64, move op: Op) -> Reply needs { SimBucket, std.sys.Clock } {
+priv fn run(node: u64, move op: Op) -> Reply needs { SimBucket, norma.core.Timer } {
     let delay: u64 = SimBucket.next_delay()
     pause(delay / 2)
     let r: Reply = SimBucket.call(node, op)
@@ -96,8 +103,8 @@ priv fn run(node: u64, move op: Op) -> Reply needs { SimBucket, std.sys.Clock } 
     r
 }
 
-priv fn pause(ns: u64) needs { std.sys.Clock } {
-    if ns > 0 { std.sys.Clock.sleep(std.time.nanos(ns)) }
+priv fn pause(ns: u64) needs { norma.core.Timer } {
+    if ns > 0 { norma.core.Timer.sleep_ns(ns.to_i64()) }
 }
 
 priv fn odd() -> norma.core.StoreError { .Damaged { detail: "the simulator gave another kind of reply" } }
@@ -119,7 +126,7 @@ priv fn want_done(move r: Reply) fails { norma.core.StoreError } {
 }
 
 /// Node `node`'s connection to the simulated bucket.
-pub layer Sim(node: u64): norma.core.ObjectStore needs { SimBucket, std.sys.Clock } {
+pub layer Sim(node: u64): norma.core.ObjectStore needs { SimBucket, norma.core.Timer } {
     fn put(key: str, body: [u8], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
         want_tag(run(node, .Put { key: key.clone(), body: body.to_vec(), cond: cond.clone() }))?
     }
