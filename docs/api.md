@@ -590,7 +590,7 @@ type ErrorBody = { error: {
 | **403** | `right_required` (`details.right`), `caller_not_allowed`, `review_forbidden` | no |
 | **404** | `not_found`, `namespace_not_found`, `branch_not_found`, `snapshot_not_found`, `no_route` | no |
 | **405** | `method_not_allowed` | no |
-| **409** | `already_exists`, `version_changed`, `merge_conflict`, `branch_has_children`, `request_id_reused`, `request_expired`, `purged` (touches a record purged after `base`) | changed |
+| **409** | `already_exists`, `version_changed`, `merge_conflict`, `branch_has_children`, `request_id_reused`, `request_expired`, `base_too_old` (read again, then retry with a newer `base`. Not applied), `purged` (touches a record purged after `base`) | changed |
 | **410** | `snapshot_expired`, `export_expired` | changed |
 | **413** | `too_large` | no |
 | **415** | `bad_content_type` | no |
