@@ -1,0 +1,248 @@
+/// The root: the only object of a namespace that ever changes (section 3).
+namespace norma.core
+
+/// Highest numbers given out so far. A new writer continues from here.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Counters {
+    pub next_record: u64
+    pub next_cluster: u64
+    pub next_branch: u64
+    pub next_job: u64
+    pub next_acl: u32
+    pub next_type: u32
+    pub next_relation: u32
+    pub next_property: u32
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum TailData {
+    Inline(Batch),
+    Stored(ObjectRef),
+}
+
+/// A committed batch that isn't folded yet.
+@derive(Eq, Show, bind.Pack)
+pub struct TailEntry {
+    pub branch: BranchNo
+    pub seq: Seq
+    pub rows: u32
+    pub data: TailData
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Branch {
+    pub no: BranchNo
+    pub name: str
+    pub parent: Option<BranchNo>
+    /// Wall clock, for people.
+    pub created: i64
+    /// `None` until the first fold.
+    pub manifest: Option<ObjectRef>
+    pub head: Seq
+    pub content: ContentVersion
+    /// The snapshot that the next merge compares with. Clean-up keeps it.
+    pub merge_base: Option<ObjectRef>
+    /// Last own snapshot that went into the parent, and last parent snapshot that came in.
+    pub merged_up: Seq
+    pub merged_down: Seq
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Retained {
+    pub name: str
+    pub branch: BranchNo
+    pub seq: Seq
+    pub manifest: ObjectRef
+    pub created: i64
+    /// Wall clock, or `None` to keep it until someone drops it.
+    pub expires: Option<i64>
+}
+
+/// Objects decided for deletion. `seq` identifies the list, and each process counts the wait from
+/// when it first saw that number. Combining lists gives them the `seq` of that commit.
+@derive(Eq, Show, bind.Pack)
+pub struct Condemned {
+    pub seq: Seq
+    pub objects: Paged<ObjectId>
+}
+
+/// An operator's word that a node's disk is destroyed.
+@derive(Eq, Show, bind.Pack)
+pub struct Declared {
+    pub node: str
+    pub by: str
+    pub at: i64
+}
+
+/// A copy of an older root. What it reaches counts as reachable. It is read back for that.
+@derive(Eq, Show, bind.Pack)
+pub struct Backup {
+    pub object: ObjectRef
+    pub seq: Seq
+    pub time: i64
+    pub daily: bool
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum PurgeStage { Started, Hidden, Rewriting, Waiting, Complete, Declared }
+
+@derive(Eq, Show, bind.Pack)
+pub struct Purge {
+    pub no: Id128
+    pub seq: Seq
+    pub stage: PurgeStage
+    pub count: u64
+    pub records: Paged<RecNo>
+    /// Keyed hashes of the public IDs, never the IDs.
+    pub ids: Paged<Digest>
+    pub key: Id128
+    /// Wall clock, for people.
+    pub created: i64
+    pub reason: str
+    pub hidden: Option<i64>
+    pub completed: Option<i64>
+    /// Records that now miss a required link.
+    pub left_without_link: u64
+    pub declared: Vec<Declared>
+}
+
+/// A replaced node that may still hold confirmed `fast` writes.
+@derive(Eq, Show, bind.Pack)
+pub struct OpenLog {
+    pub node: str
+    pub epoch: Epoch
+}
+
+/// A remembered request. The same ID with another digest is refused as reused.
+@derive(Eq, Show, bind.Pack)
+pub struct SeenRequest {
+    pub request: RequestId
+    pub digest: Digest
+    pub seq: Seq
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Root {
+    pub epoch: Epoch
+    pub owner: Id128
+    pub node: str
+    pub uses_fast: bool
+    pub seq: Seq
+    /// Random for each root write, so no two roots are equal.
+    pub commit: Id128
+    pub floor: Seq
+    pub counters: Counters
+    pub settings: Settings
+    pub tail: Vec<TailEntry>
+    pub branches: Paged<Branch>
+    pub retained: Paged<Retained>
+    pub acl_version: AclVersion
+    pub acl_table: Option<ObjectRef>
+    /// Records restricted on every branch and snapshot, whatever their access list says.
+    pub restricted: Paged<RecNo>
+    pub requests: Paged<SeenRequest>
+    pub condemned: Vec<Condemned>
+    pub purges: Vec<Purge>
+    pub open_logs: Vec<OpenLog>
+    pub backups: Vec<Backup>
+    /// Wall clock after which no upload of a replaced writer can still land.
+    pub uploads_until: Option<i64>
+}
+
+pub const MAIN: BranchNo = BranchNo { n: 1 }
+
+/// The root of a new namespace, before its first claim.
+pub fn Root.empty(settings: Settings, commit: Id128, now: i64) -> Root {
+    Root {
+        epoch: Epoch { n: 0 }, owner: Id128 { hi: 0, lo: 0 }, node: "", uses_fast: false,
+        seq: Seq { n: 0 }, commit, floor: Seq { n: 0 },
+        counters: Counters { next_record: 0, next_cluster: 0, next_branch: 2, next_job: 1, next_acl: 1, next_type: 1, next_relation: 1, next_property: 1 },
+        settings: settings.clone(), tail: [],
+        branches: .Here([Branch {
+            no: MAIN, name: "main", parent: .None, created: now, manifest: .None, head: Seq { n: 0 },
+            content: ContentVersion { n: 0 }, merge_base: .None,
+            merged_up: Seq { n: 0 }, merged_down: Seq { n: 0 },
+        }]),
+        retained: .Here([]), acl_version: AclVersion { n: 0 }, acl_table: .None,
+        restricted: .Here([]), requests: .Here([]), condemned: [], purges: [], open_logs: [],
+        backups: [], uploads_until: .None,
+    }
+}
+
+/// The root is over a limit, or breaks a rule that every root must obey. Nothing was sent.
+@derive(Eq, Show)
+pub struct RootRefused { pub why: str }
+
+priv fn within(ok: bool, why: str) fails { RootRefused } { if !ok { fail RootRefused { why: why.clone() } } }
+
+priv fn short(name: str) fails { RootRefused } { within(name.len() <= NAME_MAX, "a name is too long")? }
+
+/// The rules that one root can be checked for by itself.
+pub fn Root.check(r: Root) fails { RootRefused } {
+    within(r.floor.n <= r.seq.n, "floor is past seq")?
+    within(r.counters.next_record <= 0x1_0000_0000_0000, "out of record numbers")?
+    within(r.condemned.len() <= CONDEMNED_LISTS_MAX, "too many condemned lists")?
+    within(r.purges.len() <= PURGES_MAX, "too many purges")?
+    within(r.open_logs.len() <= FAST_LOGS_MAX, "too many open logs")?
+    short(r.node)?
+    for l in r.open_logs { short(l.node)? }
+    if r.branches is .Here(rows) {
+        within(rows.len() <= BRANCH_ROWS_MAX, "too many branch rows")?
+        for b in rows {
+            short(b.name)?
+            within(b.no.n > 0 && b.no.n < r.counters.next_branch, "a branch number was never given out")?
+            within(b.head.n <= r.seq.n, "a branch is ahead of the root")?
+        }
+    }
+    if r.retained is .Here(rows) {
+        within(rows.len() <= SNAPSHOT_ROWS_MAX, "too many retained snapshot rows")?
+        for s in rows { short(s.name)? }
+    }
+    let stored: u64 = 0
+    let last: u64 = 0
+    for t in r.tail {
+        within(t.seq.n >= last && t.seq.n <= r.seq.n, "the tail is out of order")?
+        last = t.seq.n
+        match t.data {
+            .Stored(_) => { stored += 1 },
+            .Inline(b) => {
+                within(b.rows.len() == t.rows.to_u64(), "a tail entry counts its rows wrong")?
+                for row in b.rows { within(row.rec.n < r.counters.next_record, "a record number was never given out")? }
+            },
+        }
+    }
+    within(stored <= LARGE_BATCHES_MAX, "too many large batches")?
+}
+
+/// Whether `next` may replace `old` (invariants 1 and 11).
+pub fn Root.may_follow(next: Root, old: Root) -> bool {
+    next.seq.n == old.seq.n + 1 && next.epoch.n >= old.epoch.n && next.floor.n >= old.floor.n
+        && (next.epoch == old.epoch || next.epoch.n == old.epoch.n + 1)
+        && (next.epoch != old.epoch || next.owner == old.owner)
+        && next.commit != old.commit
+        && next.counters.next_record >= old.counters.next_record
+        && next.counters.next_cluster >= old.counters.next_cluster
+        && next.counters.next_branch >= old.counters.next_branch
+        && next.counters.next_job >= old.counters.next_job
+        && next.counters.next_acl >= old.counters.next_acl
+        && next.counters.next_type >= old.counters.next_type
+        && next.counters.next_relation >= old.counters.next_relation
+        && next.counters.next_property >= old.counters.next_property
+        && next.acl_version.n >= old.acl_version.n
+}
+
+/// The bytes to send. It decodes them again and checks their size first, as section 5 asks.
+pub fn Root.encode(r: Root) -> Vec<u8> fails { RootRefused } {
+    r.check()?
+    let bytes = encode_object(.Root, r)
+    within(bytes.len() <= ROOT_MAX, "the root is over its cap")?
+    let back = decode_object<Root>(.Root, bytes) catch { _ => fail RootRefused { why: "the root doesn't read back" } }
+    within(back == r, "the root reads back differently")?
+    bytes
+}
+
+pub fn Root.decode(bytes: [u8]) -> Root fails { Damaged } {
+    let r = decode_object<Root>(.Root, bytes)?
+    r.check() catch { RootRefused { why } => fail Damaged { what: why.clone() } }
+    r
+}
