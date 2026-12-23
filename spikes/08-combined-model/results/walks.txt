@@ -1,0 +1,3 @@
+$ joint walks 0 1000000 300
+random histories, 4 requests, 8 objects, all features, seeds 0..1000000, 300 steps: broken=0
+  actions: read=29804075 lease-ends=29304910 branch=1970047 fast-confirm=4669797 write-large=2986907 root-lands=23546360 upload=6282162 writer-learns=19996412 write-inline=3093328 restart=4911940 mark=6221936 condemn=4209905 delete=2636705 commit-object=3211661 fold=2942169 retain=6667883 release=6091026 purge=759525 compact=1279051 purge-done=498777 takeover=4547410 replaced-node-confirms=3308360 replaced-node-returns=5741446 late-upload-expires=563735 drop-branch=942310 late-upload-lands=564013 purge-rewrite=454879

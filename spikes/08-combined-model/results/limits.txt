@@ -1,0 +1,33 @@
+$ joint limits
+inline batches: 131072 bytes
+fixed fields, counters for 16 shards: 1 rows, 324 bytes
+references to large batches: 128 rows, 11268 bytes
+changed branch rows (the rest are paged): 128 rows, 30980 bytes
+changed retained snapshots (the rest are paged): 64 rows, 9860 bytes
+condemned lists: 128 rows, 9220 bytes
+active purges: 16 rows, 1412 bytes
+replaced nodes with an open fast log: 16 rows, 1572 bytes
+pages: branches, snapshots, request IDs, change markers: 72 rows, 5188 bytes
+largest root: 200896 bytes, cap 262144
+$ joint stream
+records/s | bytes each | folded/s | accepted/s | refused/s | commits/s | most inline | most references | most unindexed
+10 | 3072 | 2000 | 10 | 0 | 8.7 | 9216 | 0 | 3
+100 | 3072 | 2000 | 100 | 0 | 4.6 | 30720 | 1 | 36
+1000 | 3072 | 2000 | 1000 | 0 | 4.6 | 0 | 1 | 360
+5000 | 3072 | 2000 | 2031 | 2968 | 4.9 | 122880 | 44 | 20000
+20000 | 3072 | 2000 | 2030 | 17969 | 2.7 | 0 | 31 | 20000
+10 | 512 | 2000 | 10 | 0 | 8.7 | 1536 | 0 | 3
+100 | 512 | 2000 | 100 | 0 | 8.7 | 10752 | 0 | 21
+1000 | 512 | 2000 | 1000 | 0 | 4.6 | 0 | 1 | 360
+5000 | 512 | 2000 | 2031 | 2968 | 5.1 | 89600 | 42 | 20000
+20000 | 512 | 2000 | 2032 | 17967 | 1.4 | 40960 | 13 | 20000
+10 | 3072 | 10000 | 10 | 0 | 8.7 | 9216 | 0 | 3
+100 | 3072 | 10000 | 100 | 0 | 4.6 | 30720 | 1 | 36
+1000 | 3072 | 10000 | 1000 | 0 | 4.6 | 0 | 1 | 360
+5000 | 3072 | 10000 | 5000 | 0 | 4.6 | 0 | 1 | 1800
+20000 | 3072 | 10000 | 10021 | 9978 | 4.6 | 0 | 9 | 19130
+10 | 512 | 10000 | 10 | 0 | 8.7 | 1536 | 0 | 3
+100 | 512 | 10000 | 100 | 0 | 8.7 | 10752 | 0 | 21
+1000 | 512 | 10000 | 1000 | 0 | 4.6 | 0 | 1 | 360
+5000 | 512 | 10000 | 5000 | 0 | 4.6 | 0 | 1 | 1800
+20000 | 512 | 10000 | 10024 | 9975 | 4.9 | 51200 | 8 | 20000

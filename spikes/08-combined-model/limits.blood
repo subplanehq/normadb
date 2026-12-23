@@ -1,0 +1,152 @@
+/// The root at its limits, and a queueing simulation of the commit stream.
+namespace joint.limits
+
+pub const ROOT_CAP: u64 = 262144
+pub const INLINE_CAP: u64 = 131072
+pub const INLINE_BATCH: u64 = 32768
+pub const REFS_CAP: u64 = 128
+/// Records that no cluster holds yet, per shard. They are searched exactly.
+pub const UNINDEXED_CAP: u64 = 20000
+
+priv fn raw(mut b: std.bytes.Bytes, n: u64) { for _i in 0..n { b.push_byte(0) } }
+
+/// Name of an object: epoch, nonce and number, with length and checksum.
+priv fn object(mut b: std.bytes.Bytes) { b.push_u64_le(0); raw(mut b, 16); b.push_u64_le(0); b.push_u64_le(0); raw(mut b, 16) }
+
+/// Encodes one section with every row at its largest and returns its size.
+priv fn section(rows: u64, fields: u64, objects: u64, name: u64) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0)
+    for _r in 0..rows {
+        for _f in 0..fields { b.push_u64_le(0) }
+        for _o in 0..objects { object(mut b) }
+        if name > 0 { b.push_u16_le(0); raw(mut b, name) }
+    }
+    b.len()
+}
+
+/// Section, rows, 8-byte fields, object references, name bytes.
+priv const SECTIONS: [(str, u64, u64, u64, u64); 8] = [
+    ("fixed fields, counters for 16 shards", 1, 40, 0, 0),
+    ("references to large batches", 128, 4, 1, 0),
+    ("changed branch rows (the rest are paged)", 128, 8, 2, 64),
+    ("changed retained snapshots (the rest are paged)", 64, 4, 1, 64),
+    ("condemned lists", 128, 2, 1, 0),
+    ("active purges", 16, 4, 1, 0),
+    ("replaced nodes with an open fast log", 16, 4, 0, 64),
+    ("pages: branches, snapshots, request IDs, change markers", 72, 2, 1, 0),
+]
+
+pub fn total() -> u64 {
+    let sum: u64 = INLINE_CAP
+    for (_n, r, f, o, l) in SECTIONS { sum += section(r, f, o, l) }
+    sum
+}
+
+pub fn sizes() -> str {
+    let s = "inline batches: $INLINE_CAP bytes\n"
+    for (n, r, f, o, l) in SECTIONS { s.push("$n: $r rows, ${section(r, f, o, l)} bytes\n") }
+    s.push("largest root: ${total()} bytes, cap $ROOT_CAP\n")
+    s
+}
+
+/// What one simulated load did.
+pub struct Run {
+    pub taken: u64
+    pub refused: u64
+    pub commits: u64
+    pub max_inline: u64
+    pub max_refs: u64
+    pub max_unindexed: u64
+}
+
+/// One S3 write in ms. Five equally likely steps through the published p50 of 100 and p99 of 195.
+priv fn put_ms(mut t: std.Tape) -> u64 { [75u64, 90, 100, 115, 150][t.pick(5)] + (if t.pick(50) == 0 { 60 } else { 0 }) }
+
+/// Ten minutes in steps of 1 ms. Records of `size` bytes arrive steadily and are grouped every
+/// 100 ms. Folding indexes `fold` records per second and commits together with the next batch.
+/// Large batches hold up to 8 MiB. This assumes steady latency and checks the limits, not speed.
+pub fn stream(rate: u64, size: u64, fold: u64, seed: u64) -> Run {
+    let t = std.tape.fresh(seed)
+    let r = Run { taken: 0, refused: 0, commits: 0, max_inline: 0, max_refs: 0, max_unindexed: 0 }
+    let credit: u64 = 0
+    let queue: u64 = 0
+    // Committed tail, oldest first: records, and whether the batch is inline.
+    let tail: Vec<(u64, bool)> = []
+    let at: u64 = 0
+    let inline: u64 = 0
+    let refs: u64 = 0
+    let unindexed: u64 = 0
+    let folded: u64 = 0
+    let done_at: u64 = 0
+    let flying: u64 = 0
+    let flying_inline = true
+    let opened: u64 = 0
+    for now in 0u64..600000 {
+        credit += rate
+        while credit >= 1000 {
+            credit -= 1000
+            if queue + flying + unindexed >= UNINDEXED_CAP { r.refused += 1 } else { queue += 1; r.taken += 1 }
+        }
+        if unindexed > 0 { folded += fold }
+        if flying > 0 && now >= done_at {
+            tail.push((flying, flying_inline))
+            unindexed += flying
+            if flying_inline { inline += flying * size } else { refs += 1 }
+            flying = 0
+            r.commits += 1
+            // Whole batches that the fold has finished leave the tail in the same commit.
+            while at < tail.len() && folded >= tail[at].0 * 1000 {
+                let (n, i) = tail[at]
+                folded -= n * 1000
+                unindexed -= n
+                if i { inline -= n * size } else { refs -= 1 }
+                at += 1
+            }
+            if at == tail.len() { folded = 0 }
+        }
+        if flying == 0 && (queue > 0 || (unindexed > 0 && folded >= tail[at].0 * 1000)) && now >= opened + 100 {
+            let n = std.num.min(queue, 8388608 / size)
+            let small = n * size <= INLINE_BATCH && inline + n * size <= INLINE_CAP
+            // Without room for a reference, the batch waits and only the fold is committed.
+            if !small && refs >= REFS_CAP { n = 0 }
+            if n == 0 {
+                while at < tail.len() && folded >= tail[at].0 * 1000 {
+                    let (k, i) = tail[at]
+                    folded -= k * 1000
+                    unindexed -= k
+                    if i { inline -= k * size } else { refs -= 1 }
+                    at += 1
+                }
+                opened = now
+                continue
+            }
+            queue -= n
+            flying = n
+            flying_inline = small
+            opened = now
+            done_at = now + put_ms(mut t) + (if small { 0 } else { put_ms(mut t) })
+        }
+        r.max_inline = std.num.max(r.max_inline, inline)
+        r.max_refs = std.num.max(r.max_refs, refs)
+        r.max_unindexed = std.num.max(r.max_unindexed, unindexed)
+    }
+    r
+}
+
+pub fn within(r: Run) -> bool { r.max_inline <= INLINE_CAP && r.max_refs <= REFS_CAP && r.max_unindexed <= UNINDEXED_CAP }
+
+pub fn streams() -> str {
+    let s = "records/s | bytes each | folded/s | accepted/s | refused/s | commits/s | most inline | most references | most unindexed\n"
+    for fold in [2000u64, 10000] {
+        for size in [3072u64, 512] {
+            for rate in [10u64, 100, 1000, 5000, 20000] {
+                let r = stream(rate, size, fold, 8)
+                let c = r.commits * 10 / 600
+                s.push("$rate | $size | $fold | ${r.taken / 600} | ${r.refused / 600} | ${c / 10}.${c % 10} | ${r.max_inline} | ${r.max_refs} | ${r.max_unindexed}\n")
+                if !within(r) { s.push("LIMIT BROKEN\n") }
+            }
+        }
+    }
+    s
+}

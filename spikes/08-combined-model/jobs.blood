@@ -1,0 +1,231 @@
+/// Two background jobs at once on one branch: folding the inline tail into a cluster, compacting a
+/// cluster, and splitting a cluster, with single vectors moving between clusters meanwhile.
+///
+/// The rules under test: a running job claims the objects it reads and the clusters it writes to.
+/// A split needs its cluster alone. Every commit keeps only the rows that are still live.
+///
+/// A version (1..4) is one write of record 0 or 1. A slot is an object that belongs to one cluster.
+namespace joint.jobs
+
+const N: u32 = 8
+
+@derive(Eq, Hash, Copy)
+pub enum Kind { None, Fold, Compact, Split }
+
+@derive(Eq, Hash, Copy)
+pub struct Job {
+    pub kind: Kind
+    pub cluster: u8
+    pub seen: u32
+    pub rows: u8
+    /// For a split: the rows that go to the first new cluster.
+    pub left: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub struct State {
+    /// 4 bits per slot: its live rows. An object with none is dropped.
+    pub live: u32
+    /// 3 bits per slot: its cluster.
+    pub of: u32
+    pub tail: u8
+    /// Clusters in the current table, as bits.
+    pub table: u8
+    pub next_cluster: u8
+    pub next_ver: u8
+    /// The record of each version.
+    pub recs: u8
+    /// The newest version of each record, 3 bits each.
+    pub want: u8
+    pub a: Job
+    pub b: Job
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum Act {
+    Write { rec: u8 }
+    Fold { j: u8, cluster: u8 }
+    Compact { j: u8, cluster: u8 }
+    Split { j: u8, cluster: u8, left: u8 }
+    Move { ver: u8, to: u8 }
+    Commit { j: u8 }
+    Drop { j: u8 }
+}
+
+@derive(Eq, Copy, Show)
+pub enum Bug { None, FoldIntoSplittingCluster, TwoJobsShareAnInput, JobRevivesStaleRows, MoveIntoSplittingCluster }
+
+@derive(Copy)
+pub struct Jobs { pub vers: u8, pub bug: Bug }
+
+priv const IDLE: Job = Job { kind: Kind.None, cluster: 0, seen: 0, rows: 0, left: 0 }
+
+priv fn nib(x: u32, p: u32) -> u8 { ((x >> (p * 4)) & 15).to_u8() }
+priv fn set_nib(x: u32, p: u32, v: u8) -> u32 { (x & ~(15u32 << (p * 4))) | (v.to_u32() << (p * 4)) }
+priv fn oct(x: u32, p: u32) -> u8 { ((x >> (p * 3)) & 7).to_u8() }
+priv fn set_oct(x: u32, p: u32, v: u8) -> u32 { (x & ~(7u32 << (p * 3))) | (v.to_u32() << (p * 3)) }
+priv fn bit(v: u8) -> u8 { 1u8 << (v - 1) }
+priv fn cb(c: u8) -> u8 { 1u8 << c }
+
+priv fn job(s: State, j: u8) -> Job { if j == 0 { s.a } else { s.b } }
+priv fn with(s: State, j: u8, x: Job) -> State { if j == 0 { State { a: x, ..s } } else { State { b: x, ..s } } }
+
+/// The part of the slot map that belongs to cluster `c`.
+priv fn part_of(s: State, c: u8) -> u32 {
+    let r: u32 = 0
+    for p in 0u32..N { if nib(s.live, p) != 0 && oct(s.of, p) == c { r = set_nib(r, p, nib(s.live, p)) } }
+    r
+}
+priv fn rows_in(live: u32) -> u8 { let r: u8 = 0; for p in 0u32..N { r |= nib(live, p) }; r }
+priv fn slots_in(live: u32) -> u8 { let r: u8 = 0; for p in 0u32..N { if nib(live, p) != 0 { r |= 1u8 << p.to_u8() } }; r }
+
+/// A free slot that no running job has read.
+priv fn free(s: State) -> Option<u32> {
+    let used = slots_in(s.live) | slots_in(s.a.seen) | slots_in(s.b.seen)
+    for p in 0u32..N { if (used & (1u8 << p.to_u8())) == 0 { return .Some(p) } }
+    .None
+}
+
+priv fn add(s: State, rows: u8, c: u8) -> Option<State> {
+    if rows == 0 { return .Some(s) }
+    let .Some(p) = free(s) else { return .None };
+    .Some(State { live: set_nib(s.live, p, rows), of: set_oct(s.of, p, c), ..s })
+}
+
+priv fn mask(live: u32, v: u8) -> u32 {
+    let r = live
+    for p in 0u32..N { r = set_nib(r, p, nib(r, p) & ~bit(v)) }
+    r
+}
+
+/// Whether the other job lets a job write to cluster `c`.
+priv fn open(s: State, j: u8, c: u8) -> bool { let o = job(s, 1 - j); !(o.kind is .Split && o.cluster == c) }
+
+impl verify.Model<State, Act> for Jobs {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State { live: 0, of: 0, tail: 0, table: 3, next_cluster: 2, next_ver: 1, recs: 0, want: 0, a: IDLE, b: IDLE })
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        if s.next_ver <= m.vers { out.push(.Write { rec: 0 }); out.push(.Write { rec: 1 }) }
+        for j in 0u8..2 {
+            let x = job(s, j)
+            let o = job(s, 1 - j)
+            if x.kind != .None { out.push(.Commit { j }); out.push(.Drop { j }); continue }
+            // The two job places are alike, so the first is filled first.
+            if j == 1 && s.a.kind is .None { continue }
+            for c in 0u8..8 {
+                if (s.table & cb(c)) == 0 { continue }
+                let mine = part_of(s, c)
+                if s.tail != 0 && !(o.kind is .Fold) && (open(s, j, c) || m.bug is .FoldIntoSplittingCluster) { out.push(.Fold { j, cluster: c }) }
+                if mine == 0 || (o.kind != .None && o.cluster == c && !(m.bug is .TwoJobsShareAnInput)) {
+                    // A fold into `c` only adds an object, so a compaction may run beside it.
+                    if mine == 0 || !(o.kind is .Fold) { continue }
+                    out.push(.Compact { j, cluster: c })
+                    continue
+                }
+                out.push(.Compact { j, cluster: c })
+                if s.next_cluster <= 4 && !(o.kind is .Fold && o.cluster == c) {
+                    let rows = rows_in(mine)
+                    for left in 0u8..16 { if (left & ~rows) == 0 { out.push(.Split { j, cluster: c, left }) } }
+                }
+            }
+        }
+        for v in 1u8..s.next_ver {
+            for p in 0u32..N {
+                if (nib(s.live, p) & bit(v)) == 0 { continue }
+                for c in 0u8..8 {
+                    if (s.table & cb(c)) == 0 || c == oct(s.of, p) { continue }
+                    let shut = (s.a.kind is .Split && s.a.cluster == c) || (s.b.kind is .Split && s.b.cluster == c)
+                    if !shut || m.bug is .MoveIntoSplittingCluster { out.push(.Move { ver: v, to: c }) }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        let .Some(n) = act(m, s, a) else { return .None };
+        .Some(tidy(n))
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        for v in 1u8..s.next_ver {
+            let rec = (s.recs >> (v - 1)) & 1
+            let should = ((s.want >> (rec * 3)) & 7) == v
+            let n: u32 = if (s.tail & bit(v)) != 0 { 1 } else { 0 }
+            for p in 0u32..N {
+                if (nib(s.live, p) & bit(v)) == 0 { continue }
+                n += 1
+                if (s.table & cb(oct(s.of, p))) == 0 { broken.push(verify.FailureId.invariant("cluster", .Custom("a vector sits in a cluster that is gone"))) }
+            }
+            if should && n == 0 { broken.push(verify.FailureId.invariant("vector", .Custom("a vector is lost"))) }
+            if !should && n > 0 { broken.push(verify.FailureId.invariant("vector", .Custom("an old vector is visible"))) }
+            if n > 1 { broken.push(verify.FailureId.invariant("vector", .Custom("a vector is found twice"))) }
+        }
+    }
+}
+
+priv fn act(m: Jobs, s: State, a: Act) -> Option<State> {
+    match a {
+        .Write { rec } => {
+            let v = s.next_ver
+            let old = (s.want >> (rec * 3)) & 7
+            let n = State { next_ver: v + 1, recs: s.recs | (rec << (v - 1)), want: (s.want & ~(7u8 << (rec * 3))) | (v << (rec * 3)), ..s }
+            if old != 0 { n.live = mask(n.live, old); n.tail = n.tail & ~bit(old) }
+            n.tail = n.tail | bit(v);
+            .Some(n)
+        },
+        .Fold { j, cluster } => .Some(with(s, j, Job { kind: .Fold, cluster, rows: s.tail, ..IDLE })),
+        .Compact { j, cluster } => { let x = part_of(s, cluster); .Some(with(s, j, Job { kind: .Compact, cluster, seen: x, rows: rows_in(x), left: 0 })) },
+        .Split { j, cluster, left } => { let x = part_of(s, cluster); .Some(with(s, j, Job { kind: .Split, cluster, seen: x, rows: rows_in(x), left })) },
+        .Move { ver, to } => add(State { live: mask(s.live, ver), ..s }, bit(ver), to),
+        .Drop { j } => .Some(with(s, j, IDLE)),
+        .Commit { j } => {
+            let x = job(s, j)
+            let n = with(s, j, IDLE)
+            if x.kind is .Fold {
+                n.tail = n.tail & ~x.rows
+                return add(n, x.rows & s.tail, x.cluster)
+            }
+            let still: u8 = 0
+            for p in 0u32..N {
+                if nib(x.seen, p) != 0 { still |= nib(n.live, p) & nib(x.seen, p); n.live = set_nib(n.live, p, 0) }
+            }
+            if m.bug is .JobRevivesStaleRows { still = x.rows }
+            if x.kind is .Compact { return add(n, still, x.cluster) }
+            let c = n.next_cluster
+            n.next_cluster = c + 2
+            n.table = (n.table & ~cb(x.cluster)) | cb(c) | cb(c + 1)
+            let .Some(k) = add(n, still & x.left, c) else { return .None }
+            add(k, still & ~x.left, c + 1)
+        },
+    }
+}
+
+/// Renumbers slots in a fixed order, since their names carry no meaning.
+priv fn tidy(n: State) -> State {
+    let s = n
+    let sig = [0u64; 8]
+    for p in 0u32..N {
+        let x = (nib(s.live, p).to_u64() << 8) | (nib(s.a.seen, p).to_u64() << 4) | nib(s.b.seen, p).to_u64()
+        sig[p.to_u64()] = if nib(s.live, p) == 0 { x << 3 } else { (x << 3) | oct(s.of, p).to_u64() }
+    }
+    for i in 1u64..8 {
+        let j = i
+        while j > 0 && sig[j] > sig[j - 1] {
+            let t = sig[j]
+            sig[j] = sig[j - 1]
+            sig[j - 1] = t
+            j -= 1
+        }
+    }
+    s.live = 0; s.of = 0; s.a.seen = 0; s.b.seen = 0
+    for p in 0u32..N {
+        let x = sig[p.to_u64()]
+        s.of = set_oct(s.of, p, (x & 7).to_u8())
+        s.b.seen = set_nib(s.b.seen, p, ((x >> 3) & 15).to_u8())
+        s.a.seen = set_nib(s.a.seen, p, ((x >> 7) & 15).to_u8())
+        s.live = set_nib(s.live, p, ((x >> 11) & 15).to_u8())
+    }
+    s
+}

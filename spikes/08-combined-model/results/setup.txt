@@ -1,0 +1,9 @@
+2026-12-23T18:23:05+01:00
+blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)
+cold build: .blood and the old binary deleted, BLOOD_QUERY_V2_COLD=1
+23626a6594132c53d7d8298631dd51f59378175c63f65590cb83cfbd39005271  ./jobs.blood
+e7bd7a243668d89ecf63c4eca03f89c42e4790249b166f58f6eadda2f2a01161  ./joint_tests.blood
+dba623f023b771f50b8df20c85ff5d29168edc284b10a75d3686eaef05b5092e  ./limits.blood
+bbf5ac5df60bc806291bccca880da9e2c663bfca426895c615b35b9312e5110f  ./main.blood
+ead3a44c2c69e41df749b5ddb37ff6a1a112266b93a0aa1a1a4de68cf2cea65c  ./model.blood
+f41bb0248de3cce12298cbcda047992e837d9d876c3f78a74c7da88d4c280505  ./package.blood

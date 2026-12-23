@@ -1,0 +1,792 @@
+/// The joints between the commit protocol and the storage design, as one state machine.
+///
+/// One root object holds everything mutable: main, one branch, one retained snapshot, the inline
+/// tail, request IDs, the condemned list and the purge. It changes only when a conditional write
+/// lands. Request `r` (1..4) writes one of two keys; its row is bit `r - 1`. An object is a slot
+/// with a set of rows. A snapshot lists, per slot, which rows are live, plus its inline rows.
+///
+/// `want`, `applied` and `twice` are ghosts: what the snapshot should show and what was applied,
+/// computed from the meaning of each action and never from the stored parts.
+namespace joint.model
+
+pub const SLOTS: u32 = 8
+
+@derive(Eq, Hash, Copy)
+pub struct Snap {
+    pub on: bool
+    /// 4 bits per slot.
+    pub live: u32
+    /// Rows that are still inline in the root.
+    pub inl: u8
+    /// 3 bits per key, 0 for absent.
+    pub want: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub struct Root {
+    pub main: Snap
+    pub side: Snap
+    pub pin: Snap
+    /// Request IDs the root remembers.
+    pub ids: u8
+    pub applied: u8
+    pub twice: bool
+    pub cond: u8
+    pub purged: u8
+    /// 0 none, 1 hidden, 2 reported complete.
+    pub purge: u8
+    pub next_rid: u8
+    /// 3 bits per request.
+    pub rids: u16
+}
+
+/// The active writer's root write. While it is on, no other root write is sent.
+@derive(Eq, Hash, Copy)
+pub struct Put {
+    pub on: bool
+    /// It was applied, but the writer doesn't know yet.
+    pub landed: bool
+    pub next: Root
+    /// It carries the result of the running job.
+    pub job: bool
+    /// The request it confirms, or 0.
+    pub req: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub enum Kind { None, Batch, Fold, Compact, Rewrite }
+
+/// Work that uploads one object and then commits it.
+@derive(Eq, Hash, Copy)
+pub struct Job {
+    pub kind: Kind
+    pub br: u8
+    pub slot: u8
+    pub rows: u8
+    pub seen: u32
+    pub up: bool
+    pub req: u8
+}
+
+/// An upload that nobody will refer to, from a replaced writer or a cancelled job. It can still land.
+@derive(Eq, Hash, Copy)
+pub struct Loose { pub on: bool, pub slot: u8, pub rows: u8 }
+
+@derive(Eq, Hash, Copy)
+pub struct Reader {
+    pub on: bool
+    pub live: u32
+    pub inl: u8
+    /// The purge it knew when it read the root.
+    pub hid: u8
+    /// Objects condemned since it read the root. Their waiting time isn't over.
+    pub hold: u8
+}
+
+@derive(Eq, Hash, Copy)
+pub struct State {
+    pub rows: u32
+    pub stored: u8
+    pub root: Root
+    pub put: Put
+    pub job: Job
+    pub loose: Loose
+    pub reader: Reader
+    /// Dead objects found by an earlier scan of some older root.
+    pub mark: u8
+    /// Requests that exist, and the key of each.
+    pub born: u8
+    pub keys: u8
+    pub confirmed: u8
+    /// `fast` requests that were confirmed, those on the writer's disk, and on a replaced node's disk.
+    pub acked: u8
+    pub log: u8
+    pub oldlog: u8
+    /// A replaced node may still confirm `fast` writes.
+    pub away: bool
+    /// It was the writer when the purge was committed, so it refuses purged requests.
+    pub away_knows: bool
+    /// Only for mutants: record numbers kept in the log, objects from older epochs or late uploads, and an
+    /// unconditional root write from a replaced writer.
+    pub frids: u16
+    pub old: u8
+    pub ghost: Put
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum Act {
+    Write { req: u8, key: u8, br: u8 }
+    StartBatch { req: u8, key: u8, br: u8 }
+    StartFold { br: u8 }
+    StartCompact { br: u8 }
+    StartRewrite
+    Upload
+    CommitJob
+    Branch { from_pin: bool }
+    DropBranch
+    Retain { br: u8 }
+    Release
+    Mark
+    Condemn
+    Delete
+    PurgeStart { key: u8 }
+    PurgeDone
+    /// The root write is applied. The reply may be lost.
+    Land
+    /// The writer finds out that its root write was applied.
+    Learn
+    /// A new writer raises the epoch. `same`: on the same node, so its local log is still there.
+    Takeover { same: bool }
+    LooseLand
+    LooseGone
+    Read { which: u8 }
+    ReadEnd
+    FastAck { req: u8, key: u8 }
+    AwayAck { req: u8, key: u8 }
+    /// The replaced node reads the root, stops confirming, and drops what is committed or purged.
+    AwayReturn
+    // Mutants only.
+    BranchFromReader
+    RenewLease
+    GhostLand
+    DropUnknown
+}
+
+pub fn kind(a: Act) -> str {
+    match a {
+        .Write { .. } => "write-inline", .StartBatch { .. } => "write-large", .StartFold { .. } => "fold", .StartCompact { .. } => "compact",
+        .StartRewrite => "purge-rewrite", .Upload => "upload", .CommitJob => "commit-object", .Branch { .. } => "branch", .DropBranch => "drop-branch",
+        .Retain { .. } => "retain", .Release => "release", .Mark => "mark", .Condemn => "condemn", .Delete => "delete",
+        .PurgeStart { .. } => "purge", .PurgeDone => "purge-done", .Land => "root-lands", .Learn => "writer-learns",
+        .Takeover { same } => if same { "restart" } else { "takeover" }, .LooseLand => "late-upload-lands", .LooseGone => "late-upload-expires",
+        .Read { .. } => "read", .ReadEnd => "lease-ends", .FastAck { .. } => "fast-confirm", .AwayAck { .. } => "replaced-node-confirms",
+        .AwayReturn => "replaced-node-returns", .BranchFromReader => "branch-from-reader", .RenewLease => "renew-lease",
+        .GhostLand => "old-root-lands", .DropUnknown => "drop-unknown",
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub enum Bug {
+    None
+    // Commit protocol against storage.
+    RootWithoutCondition
+    TimeoutDeletesOutput
+    JobStartsBeforePurgeLands
+    JobStartsOnDroppedBranch
+    FoldRevivesOverwritten
+    RetryDuringUpload
+    // Branches and retained snapshots against the inline tail and request IDs.
+    BranchForgetsInlineTail
+    RetainForgetsInlineTail
+    IdsDieWithBranch
+    // Clean-up.
+    DeleteByEpochAtOnce
+    DeleteBeforeWaiting
+    MarkForgetsPending
+    MarkForgetsRetained
+    /// Late uploads are never found. Only the settling check can see it.
+    MarkSkipsLateUploads
+    BranchFromUnreachable
+    LeaseRenewedWithoutRoot
+    // Purge.
+    PurgeLeavesInlineTail
+    PurgeDropsRequestIds
+    PurgeAcceptsLateRetry
+    PurgeIgnoresLateUpload
+    PurgeIgnoresReaders
+    PurgeIgnoresReplacedLog
+    ReplacedNodeForgetsPurge
+    // `fast` writes.
+    FastKeepsRecordNumbers
+    LogErasedBeforePurgeLands
+}
+
+/// Every mutant, the invariant that should catch it, and the features it needs.
+/// `PurgeDropsRequestIds` is left out: it breaks nothing while the purge's tombstone refuses
+/// retries.
+pub fn bugs() -> Vec<(Bug, str, str)> {
+    [
+        (.RootWithoutCondition, "durable", ""), (.TimeoutDeletesOutput, "refs", ""), (.JobStartsBeforePurgeLands, "purge", "p"), (.JobStartsOnDroppedBranch, "view", "b"),
+        (.FoldRevivesOverwritten, "view", ""), (.RetryDuringUpload, "once", ""), (.BranchForgetsInlineTail, "view", "b"), (.RetainForgetsInlineTail, "view", "s"),
+        (.IdsDieWithBranch, "once", "b"), (.DeleteByEpochAtOnce, "reader", "r"), (.DeleteBeforeWaiting, "reader", "r"),
+        (.MarkForgetsPending, "refs", ""), (.MarkForgetsRetained, "refs", "s"), (.BranchFromUnreachable, "refs", "br"),
+        (.LeaseRenewedWithoutRoot, "reader", "r"), (.PurgeLeavesInlineTail, "purge", "p"),
+        (.PurgeAcceptsLateRetry, "view", "p"), (.PurgeIgnoresLateUpload, "purge", "p"), (.PurgeIgnoresReaders, "purge", "pr"),
+        (.PurgeIgnoresReplacedLog, "purge", "pf"), (.ReplacedNodeForgetsPurge, "purge", "pf"),
+        (.MarkSkipsLateUploads, "unsettled", ""), (.FastKeepsRecordNumbers, "number", "f"), (.LogErasedBeforePurgeLands, "fast", "pf"),
+    ]
+}
+
+/// Flags: b branch, s retained snapshot, r reader, p purge, f `fast` writes.
+@derive(Copy)
+pub struct Joint {
+    pub reqs: u8
+    pub slots: u32
+    pub b: bool
+    pub s: bool
+    pub r: bool
+    pub p: bool
+    pub f: bool
+    pub bug: Bug
+}
+
+pub fn joint(reqs: u8, slots: u32, flags: str, bug: Bug) -> Joint {
+    Joint { reqs, slots, b: flags.contains("b"), s: flags.contains("s"), r: flags.contains("r"), p: flags.contains("p"), f: flags.contains("f"), bug }
+}
+
+// ---- Small helpers ----
+
+priv const NO_SNAP: Snap = Snap { on: false, live: 0, inl: 0, want: 0 }
+priv const NO_ROOT: Root = Root { main: NO_SNAP, side: NO_SNAP, pin: NO_SNAP, ids: 0, applied: 0, twice: false, cond: 0, purged: 0, purge: 0, next_rid: 0, rids: 0 }
+priv const NO_PUT: Put = Put { on: false, landed: false, next: NO_ROOT, job: false, req: 0 }
+priv const NO_JOB: Job = Job { kind: Kind.None, br: 0, slot: 0, rows: 0, seen: 0, up: false, req: 0 }
+priv const NO_LOOSE: Loose = Loose { on: false, slot: 0, rows: 0 }
+priv const NO_READER: Reader = Reader { on: false, live: 0, inl: 0, hid: 0, hold: 0 }
+
+priv fn nib(x: u32, p: u32) -> u8 { ((x >> (p * 4)) & 15).to_u8() }
+priv fn set_nib(x: u32, p: u32, v: u8) -> u32 { (x & ~(15u32 << (p * 4))) | (v.to_u32() << (p * 4)) }
+priv fn bit(r: u8) -> u8 { 1u8 << (r - 1) }
+priv fn sb(p: u32) -> u8 { 1u8 << p.to_u8() }
+priv fn want_of(w: u8, k: u8) -> u8 { (w >> (k * 3)) & 7 }
+priv fn set_want(w: u8, k: u8, v: u8) -> u8 { (w & ~(7u8 << (k * 3))) | (v << (k * 3)) }
+priv fn key_of(s: State, r: u8) -> u8 { if (s.keys & bit(r)) != 0 { 1 } else { 0 } }
+priv fn rid_of(x: u16, r: u8) -> u8 { ((x >> ((r - 1) * 3).to_u16()) & 7).to_u8() }
+priv fn set_rid(x: u16, r: u8, v: u8) -> u16 { (x & ~(7u16 << ((r - 1) * 3).to_u16())) | (v.to_u16() << ((r - 1) * 3).to_u16()) }
+
+priv fn snap(r: Root, b: u8) -> Snap { match b { 0 => r.main, 1 => r.side, _ => r.pin } }
+priv fn with_snap(r: Root, b: u8, h: Snap) -> Root {
+    match b { 0 => Root { main: h, ..r }, 1 => Root { side: h, ..r }, _ => Root { pin: h, ..r } }
+}
+
+priv fn rows_in(live: u32) -> u8 {
+    let r: u8 = 0
+    for p in 0u32..SLOTS { r |= nib(live, p) }
+    r
+}
+
+priv fn slots_in(live: u32) -> u8 {
+    let r: u8 = 0
+    for p in 0u32..SLOTS { if nib(live, p) != 0 { r |= sb(p) } }
+    r
+}
+
+priv fn reach(r: Root) -> u8 { slots_in(r.main.live) | slots_in(r.side.live) | slots_in(r.pin.live) }
+
+priv fn holding(s: State, set: u8, rows: u8) -> u8 {
+    let r: u8 = 0
+    for p in 0u32..SLOTS { if (set & sb(p)) != 0 && (nib(s.rows, p) & rows) != 0 { r |= sb(p) } }
+    r
+}
+
+priv fn mask(live: u32, drop: u8) -> u32 {
+    let r = live
+    for p in 0u32..SLOTS { r = set_nib(r, p, nib(r, p) & ~drop) }
+    r
+}
+
+/// The newest root the writer has sent. It either lands, or the writer is replaced and everything
+/// it derived from this view is thrown away.
+priv fn view(s: State) -> Root { if s.put.on && !s.put.landed { s.put.next } else { s.root } }
+
+/// The starting point of the next root. Condemned entries go once their object is gone.
+priv fn draft(s: State) -> Root { Root { cond: s.root.cond & s.stored, ..s.root } }
+
+priv fn send(s: State, next: Root, job: bool, req: u8) -> State { State { put: Put { on: true, landed: false, next, job, req }, ..s } }
+
+priv fn put_object(s: State, p: u32, rows: u8) -> State { State { rows: set_nib(s.rows, p, rows), stored: s.stored | sb(p), ..s } }
+
+/// A name nobody has seen. Real names are never reused, so a slot must be unknown to everyone.
+priv fn free_slot(m: Joint, s: State) -> Option<u32> {
+    let used = s.stored | s.root.cond | s.put.next.cond | reach(s.root) | reach(s.put.next) | slots_in(s.job.seen)
+    used |= slots_in(s.reader.live) | s.reader.hold | s.mark
+    if s.job.kind != .None { used |= sb(s.job.slot.to_u32()) }
+    if s.loose.on { used |= sb(s.loose.slot.to_u32()) }
+    if s.ghost.on { used |= reach(s.ghost.next) | s.ghost.next.cond }
+    for p in 0u32..m.slots { if (used & sb(p)) == 0 { return .Some(p) } }
+    .None
+}
+
+/// The visible row of `k`, or 0.
+priv fn find(s: State, r: Root, h: Snap, k: u8) -> u8 {
+    let l = (rows_in(h.live) | h.inl) & ~r.purged
+    for v in 1u8..5 { if (l & bit(v)) != 0 && key_of(s, v) == k { return v } }
+    0
+}
+
+/// Applies request `req` to branch `br` of `r`, inline or in `slot`.
+priv fn apply_write(m: Joint, s: State, r: Root, br: u8, req: u8, slot: Option<u32>) -> Root {
+    let h = snap(r, br)
+    let k = key_of(s, req)
+    let old = find(s, r, h, k)
+    let drop: u8 = if old != 0 { bit(old) } else { 0 }
+    let live = mask(h.live, drop)
+    let inl = h.inl & ~drop
+    match slot { .Some(p) => { live = set_nib(live, p, bit(req)) }, .None => { inl |= bit(req) } }
+    let fresh = old == 0
+    let rid = if !fresh { rid_of(r.rids, old) } else { r.next_rid }
+    if fresh && m.bug is .FastKeepsRecordNumbers && ((s.log | s.oldlog) & bit(req)) != 0 { rid = rid_of(s.frids, req) }
+    let next = if fresh && rid >= r.next_rid { rid + 1 } else { r.next_rid }
+    let g = Root {
+        ids: r.ids | bit(req), applied: r.applied | bit(req), twice: r.twice || (r.applied & bit(req)) != 0,
+        next_rid: next, rids: set_rid(r.rids, req, rid), ..r
+    }
+    with_snap(g, br, Snap { on: true, live, inl, want: set_want(h.want, k, req) })
+}
+
+/// Whether a write may start. The first request always writes key 0, since the keys are alike. It is the next new request, or a retry of one that isn't committed.
+priv fn may_start(m: Joint, s: State, req: u8, key: u8) -> bool {
+    if (s.born & bit(req)) == 0 { return if req == 1 { key == 0 } else { (s.born & bit(req - 1)) != 0 } }
+    if key_of(s, req) != key { return false }
+    if (view(s).ids & bit(req)) != 0 { return false }
+    // Not committed yet, but its batch is already being uploaded.
+    if s.job.kind is .Batch && s.job.req == req && !(m.bug is .RetryDuringUpload) { return false }
+    (view(s).purged & bit(req)) == 0 || m.bug is .PurgeAcceptsLateRetry
+}
+
+priv fn bear(s: State, req: u8, key: u8) -> State {
+    State { born: s.born | bit(req), keys: if key == 1 { s.keys | bit(req) } else { s.keys }, ..s }
+}
+
+/// Drops the running job. `None` when its upload would need a second loose slot.
+priv fn cancel(s: State) -> Option<State> {
+    if s.job.kind is .None { return .Some(s) }
+    if s.job.up { return .Some(State { job: NO_JOB, ..s }) }
+    if s.loose.on { return .None }
+    .Some(State { job: NO_JOB, loose: Loose { on: true, slot: s.job.slot, rows: s.job.rows }, ..s })
+}
+
+/// The root a new job works from.
+priv fn job_view(m: Joint, s: State) -> Root { if m.bug is .JobStartsBeforePurgeLands | .JobStartsOnDroppedBranch { s.root } else { view(s) } }
+
+priv fn compact_rows(r: Root, h: Snap) -> u8 { rows_in(h.live) & ~r.purged }
+
+priv fn worth_compacting(s: State, h: Snap) -> bool {
+    let n: u32 = 0
+    for p in 0u32..SLOTS {
+        let l = nib(h.live, p)
+        if l != 0 { n += 1; if l != nib(s.rows, p) { return true } }
+    }
+    n > 1
+}
+
+/// The lowest reachable object that still holds purged rows.
+priv fn rewrite_target(s: State) -> Option<u32> {
+    if s.root.purge != 1 { return .None }
+    let t = holding(s, reach(s.root), s.root.purged)
+    for p in 0u32..SLOTS { if (t & sb(p)) != 0 { return .Some(p) } }
+    .None
+}
+
+priv fn swap(h: Snap, from: u32, to: u32, rows: u8) -> Snap {
+    let l = nib(h.live, from)
+    if l == 0 { return h }
+    let live = set_nib(h.live, from, 0)
+    Snap { live: if (l & rows) != 0 { set_nib(live, to, l & rows) } else { live }, ..h }
+}
+
+priv fn swap_all(r: Root, from: u32, to: u32, rows: u8) -> Root {
+    Root { main: swap(r.main, from, to, rows), side: swap(r.side, from, to, rows), pin: swap(r.pin, from, to, rows), ..r }
+}
+
+/// Objects that the newest root doesn't reach and that aren't pending uploads of this writer.
+priv fn dead(m: Joint, s: State) -> u8 {
+    let v = view(s)
+    let keep = reach(v)
+    if m.bug is .MarkForgetsRetained { keep = slots_in(v.main.live) | slots_in(v.side.live) }
+    if s.job.kind != .None && !(m.bug is .MarkForgetsPending) { keep |= sb(s.job.slot.to_u32()) }
+    if m.bug is .MarkSkipsLateUploads { keep |= s.old }
+    s.stored & ~keep & ~v.cond
+}
+
+priv fn deletable(m: Joint, s: State) -> u8 {
+    if m.bug is .DeleteByEpochAtOnce { return s.stored & s.old & ~reach(s.root) }
+    let c = s.root.cond & s.stored
+    if m.bug is .DeleteBeforeWaiting { c } else { c & ~s.reader.hold }
+}
+
+/// What a purge must wait for before it may be reported complete.
+priv fn purge_finished(m: Joint, s: State) -> bool {
+    let x = s.root.purged
+    if s.root.purge != 1 || holding(s, s.stored, x) != 0 { return false }
+    if s.job.kind != .None && !s.job.up && (s.job.rows & x) != 0 && !(m.bug is .JobStartsBeforePurgeLands) { return false }
+    if s.loose.on && (s.loose.rows & x) != 0 && !(m.bug is .PurgeIgnoresLateUpload) { return false }
+    if s.reader.on && s.reader.hid != x && !(m.bug is .PurgeIgnoresReaders) { return false }
+    if (s.log & x) != 0 { return false }
+    if (s.away || (s.oldlog & x) != 0) && !(m.bug is .PurgeIgnoresReplacedLog) { return false }
+    true
+}
+
+priv fn purge_view(h: Snap, purged: u8, strip: bool) -> Snap {
+    let w = h.want
+    for k in 0u8..2 { let v = want_of(w, k); if v != 0 && (purged & bit(v)) != 0 { w = set_want(w, k, 0) } }
+    Snap { inl: if strip { h.inl & ~purged } else { h.inl }, want: w, ..h }
+}
+
+// ---- The model ----
+
+impl verify.Model<State, Act> for Joint {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State {
+            rows: 0, stored: 0, root: Root { main: Snap { on: true, ..NO_SNAP }, ..NO_ROOT }, put: NO_PUT, job: NO_JOB, loose: NO_LOOSE,
+            reader: NO_READER, mark: 0, born: 0, keys: 0, confirmed: 0, acked: 0, log: 0, oldlog: 0, away: false, away_knows: false, frids: 0, old: 0, ghost: NO_PUT,
+        })
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        let v = view(s)
+        let idle = s.job.kind is .None
+        let quiet = !s.put.on
+        let room = free_slot(m, s) is .Some(_)
+        for req in 1u8..=m.reqs {
+            for key in 0u8..2 {
+                if !may_start(m, s, req, key) { continue }
+                for br in 0u8..2 {
+                    if !snap(v, br).on { continue }
+                    if quiet { out.push(.Write { req, key, br }) }
+                    if idle && room { out.push(.StartBatch { req, key, br }) }
+                }
+                if m.f && (s.log & bit(req)) == 0 { out.push(.FastAck { req, key }) }
+            }
+            if s.away && (s.oldlog & bit(req)) == 0 && (req == 1 || (s.born & bit(req - 1)) != 0) {
+                if s.away_knows && !(m.bug is .ReplacedNodeForgetsPurge) && (s.root.purged & bit(req)) != 0 { continue }
+                for key in 0u8..2 { if (if (s.born & bit(req)) == 0 { req > 1 || key == 0 } else { key_of(s, req) == key }) { out.push(.AwayAck { req, key }) } }
+            }
+        }
+        if idle && room {
+            let j = job_view(m, s)
+            for br in 0u8..2 {
+                let h = snap(j, br)
+                if !h.on { continue }
+                if h.inl != 0 { out.push(.StartFold { br }) }
+                if compact_rows(j, h) != 0 && worth_compacting(s, h) { out.push(.StartCompact { br }) }
+            }
+            if quiet && rewrite_target(s) is .Some(_) { out.push(.StartRewrite) }
+        }
+        if !idle && !s.job.up { out.push(.Upload) }
+        if quiet {
+            if !idle && s.job.up { out.push(.CommitJob) }
+            let full = s.root.main.inl == 0
+            if m.b && !s.root.side.on {
+                if full || m.bug is .BranchForgetsInlineTail { out.push(.Branch { from_pin: false }) }
+                if s.root.pin.on { out.push(.Branch { from_pin: true }) }
+                if m.bug is .BranchFromUnreachable && s.reader.on && s.reader.inl == 0 { out.push(.BranchFromReader) }
+            }
+            if s.root.side.on && (s.job.kind is .None || s.job.br != 1 || s.job.up || !s.loose.on) { out.push(.DropBranch) }
+            if m.s && !s.root.pin.on {
+                if full || m.bug is .RetainForgetsInlineTail { out.push(.Retain { br: 0 }) }
+                if s.root.side.on && s.root.side.inl == 0 { out.push(.Retain { br: 1 }) }
+            }
+            if s.root.pin.on { out.push(.Release) }
+            if (s.mark & s.stored) != 0 || (s.root.cond & ~s.stored) != 0 { out.push(.Condemn) }
+            if m.p && s.root.purge == 0 && (idle || s.job.up || !s.loose.on) {
+                for key in 0u8..2 {
+                    for r in 1u8..=m.reqs { if (s.born & bit(r)) != 0 && key_of(s, r) == key { out.push(.PurgeStart { key }); break } }
+                }
+            }
+            if purge_finished(m, s) { out.push(.PurgeDone) }
+        } else if s.put.landed { out.push(.Learn) } else {
+            out.push(.Land)
+            if m.bug is .TimeoutDeletesOutput && s.put.job { out.push(.DropUnknown) }
+        }
+        if (dead(m, s) & ~s.mark) != 0 { out.push(.Mark) }
+        if deletable(m, s) != 0 { out.push(.Delete) }
+        if idle || s.job.up || !s.loose.on {
+            out.push(.Takeover { same: true })
+            if m.f && !s.away { out.push(.Takeover { same: false }) }
+        }
+        if s.loose.on { out.push(.LooseLand); out.push(.LooseGone) }
+        if m.r {
+            if s.reader.on {
+                out.push(.ReadEnd)
+                if m.bug is .LeaseRenewedWithoutRoot && s.reader.hold != 0 { out.push(.RenewLease) }
+            } else {
+                for which in 0u8..3 { if snap(s.root, which).on { out.push(.Read { which }) } }
+            }
+        }
+        if s.away || (s.oldlog & (s.root.ids | s.root.purged)) != 0 { out.push(.AwayReturn) }
+        if s.ghost.on { out.push(.GhostLand) }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        let .Some(n) = act(m, s, a) else { return .None };
+        .Some(if m.bug is .RootWithoutCondition { n } else { tidy(m, n) })
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) { check_all(s, mut broken) }
+}
+
+impl verify.Named<Act> for Joint { fn action_name(_m: Self, a: Act) -> str { kind(a) } }
+
+priv fn act(m: Joint, s: State, a: Act) -> Option<State> {
+    match a {
+        .Write { req, key, br } => {
+            let n = bear(s, req, key)
+            let next = apply_write(m, n, draft(n), br, req, .None);
+            .Some(send(n, next, false, req))
+        },
+        .StartBatch { req, key, br } => {
+            let .Some(p) = free_slot(m, s) else { return .None };
+            .Some(State { job: Job { kind: .Batch, br, slot: p.to_u8(), rows: bit(req), req, ..NO_JOB }, ..bear(s, req, key) })
+        },
+        .StartFold { br } => {
+            let .Some(p) = free_slot(m, s) else { return .None };
+            .Some(State { job: Job { kind: .Fold, br, slot: p.to_u8(), rows: snap(job_view(m, s), br).inl, ..NO_JOB }, ..s })
+        },
+        .StartCompact { br } => {
+            let .Some(p) = free_slot(m, s) else { return .None }
+            let v = job_view(m, s)
+            let h = snap(v, br);
+            .Some(State { job: Job { kind: .Compact, br, slot: p.to_u8(), rows: compact_rows(v, h), seen: h.live, ..NO_JOB }, ..s })
+        },
+        .StartRewrite => {
+            let .Some(t) = rewrite_target(s) else { return .None }
+            let rows = nib(s.rows, t) & ~s.root.purged
+            let used = (nib(s.root.main.live, t) | nib(s.root.side.live, t) | nib(s.root.pin.live, t)) & rows
+            // Nothing in it is still needed, so no new object is written.
+            if used == 0 { return .Some(send(s, swap_all(draft(s), t, t, 0), false, 0)) }
+            let .Some(p) = free_slot(m, s) else { return .None };
+            .Some(State { job: Job { kind: .Rewrite, br: 9, slot: p.to_u8(), rows: used, seen: set_nib(0, t, 15), ..NO_JOB }, ..s })
+        },
+        .Upload => .Some(State { job: Job { up: true, ..s.job }, ..put_object(s, s.job.slot.to_u32(), s.job.rows) }),
+        .CommitJob => .Some(send(s, commit_job(m, s, draft(s)), true, s.job.req)),
+        .Branch { from_pin } => {
+            let r = draft(s)
+            let h = if from_pin { r.pin } else { r.main };
+            .Some(send(s, Root { side: Snap { inl: 0, ..h }, ..r }, false, 0))
+        },
+        .BranchFromReader => {
+            let r = draft(s)
+            let w: u8 = 0
+            for v in 1u8..5 { if ((rows_in(s.reader.live) & ~r.purged) & bit(v)) != 0 { w = set_want(w, key_of(s, v), v) } };
+            .Some(send(s, Root { side: Snap { on: true, live: s.reader.live, inl: 0, want: w }, ..r }, false, 0))
+        },
+        .DropBranch => {
+            let r = draft(s)
+            let gone = rows_in(r.side.live) | r.side.inl
+            let shared = rows_in(r.main.live) | r.main.inl
+            let ids = if m.bug is .IdsDieWithBranch { r.ids & ~(gone & ~shared) } else { r.ids }
+            let n = s
+            if s.job.br == 1 { let .Some(c) = cancel(s) else { return .None }; n = c };
+            .Some(send(n, Root { side: NO_SNAP, ids, ..r }, false, 0))
+        },
+        .Retain { br } => {
+            let r = draft(s);
+            .Some(send(s, Root { pin: Snap { inl: 0, ..snap(r, br) }, ..r }, false, 0))
+        },
+        .Release => .Some(send(s, Root { pin: NO_SNAP, ..draft(s) }, false, 0)),
+        // The scan reads one root. Its result is used later, against another root.
+        .Mark => .Some(State { mark: s.mark | dead(m, s), ..s }),
+        .Condemn => {
+            let r = draft(s);
+            .Some(State { mark: 0, ..send(s, Root { cond: r.cond | (s.mark & s.stored), ..r }, false, 0) })
+        },
+        .Delete => {
+            let d = deletable(m, s)
+            let r = s.rows
+            for p in 0u32..SLOTS { if (d & sb(p)) != 0 { r = set_nib(r, p, 0) } };
+            .Some(State { rows: r, stored: s.stored & ~d, mark: s.mark & ~d, old: s.old & ~d, ..s })
+        },
+        .PurgeStart { key } => {
+            let x: u8 = 0
+            for r in 1u8..5 { if (s.born & bit(r)) != 0 && key_of(s, r) == key { x |= bit(r) } }
+            let r = draft(s)
+            let strip = !(m.bug is .PurgeLeavesInlineTail)
+            let ids = if m.bug is .PurgeDropsRequestIds { r.ids & ~x } else { r.ids }
+            let next = Root { purged: x, purge: 1, ids, main: purge_view(r.main, x, strip), side: purge_view(r.side, x, strip), pin: purge_view(r.pin, x, strip), ..r }
+            let .Some(n) = cancel(s) else { return .None };
+            .Some(State { log: if m.bug is .LogErasedBeforePurgeLands { s.log & ~x } else { s.log }, ..send(n, next, false, 0) })
+        },
+        .PurgeDone => .Some(send(s, Root { purge: 2, ..draft(s) }, false, 0)),
+        .Land => {
+            let fresh = s.put.next.cond & ~s.root.cond;
+            .Some(State {
+                root: s.put.next, put: Put { landed: true, next: NO_ROOT, ..s.put },
+                reader: if s.reader.on { Reader { hold: s.reader.hold | fresh, ..s.reader } } else { s.reader }, ..s
+            })
+        },
+        .Learn => {
+            let n = State { put: NO_PUT, log: s.log & ~(s.root.ids | s.root.purged), ..s }
+            if s.put.req > 0 { n.confirmed |= bit(s.put.req) }
+            if s.put.job { n.job = NO_JOB };
+            .Some(n)
+        },
+        .Takeover { same } => {
+            let .Some(n) = cancel(s) else { return .None }
+            // The root changes, so a root write still under way can't match any more.
+            n.ghost = if m.bug is .RootWithoutCondition && s.put.on && !s.put.landed { s.put } else { NO_PUT }
+            n.put = NO_PUT
+            n.mark = 0
+            if m.bug is .DeleteByEpochAtOnce { n.old = s.stored }
+            if same { n.log = s.log & ~(s.root.ids | s.root.purged) } else { n.oldlog = s.oldlog | s.log; n.log = 0; n.away = true; n.away_knows = s.root.purge != 0 };
+            .Some(n)
+        },
+        .LooseLand => {
+            let n = put_object(s, s.loose.slot.to_u32(), s.loose.rows)
+            if m.bug is .DeleteByEpochAtOnce | .MarkSkipsLateUploads { n.old = s.old | sb(s.loose.slot.to_u32()) };
+            .Some(State { loose: NO_LOOSE, ..n })
+        },
+        .LooseGone => .Some(State { loose: NO_LOOSE, ..s }),
+        .Read { which } => {
+            let h = snap(s.root, which)
+            // Slots whose live rows are all purged are skipped, because the reader knows the purge.
+            let live = mask(h.live, s.root.purged);
+            .Some(State { reader: Reader { on: true, live, inl: h.inl & ~s.root.purged, hid: s.root.purged, hold: 0 }, ..s })
+        },
+        .ReadEnd => .Some(State { reader: NO_READER, ..s }),
+        .RenewLease => .Some(State { reader: Reader { hold: 0, ..s.reader }, ..s }),
+        .FastAck { req, key } => {
+            let n = bear(s, req, key)
+            let f = s.frids
+            if m.bug is .FastKeepsRecordNumbers {
+                let c = s.root.next_rid
+                for r in 1u8..5 { if (s.log & bit(r)) != 0 { c += 1 } }
+                f = set_rid(f, req, c)
+            };
+            .Some(State { acked: s.acked | bit(req), log: s.log | bit(req), frids: f, ..n })
+        },
+        .AwayAck { req, key } => .Some(State { acked: s.acked | bit(req), oldlog: s.oldlog | bit(req), ..bear(s, req, key) }),
+        .AwayReturn => .Some(State { away: false, away_knows: false, oldlog: s.oldlog & ~(s.root.ids | s.root.purged), ..s }),
+        .GhostLand => .Some(State { root: s.ghost.next, ghost: NO_PUT, ..s }),
+        .DropUnknown => {
+            let p = s.job.slot.to_u32();
+            .Some(State { rows: set_nib(s.rows, p, 0), stored: s.stored & ~sb(p), ..s })
+        },
+    }
+}
+
+/// Puts the finished job's object into root `r`. Overwrites since its start are carried over.
+priv fn commit_job(m: Joint, s: State, r: Root) -> Root {
+    let j = s.job
+    let p = j.slot.to_u32()
+    match j.kind {
+        .None => r,
+        .Batch => apply_write(m, s, r, j.br, j.req, .Some(p)),
+        .Fold => {
+            let h = snap(r, j.br)
+            if !h.on { return r }
+            let kept = if m.bug is .FoldRevivesOverwritten { j.rows } else { j.rows & h.inl }
+            with_snap(r, j.br, Snap { inl: h.inl & ~j.rows, live: set_nib(h.live, p, kept), ..h })
+        },
+        .Compact => {
+            let h = snap(r, j.br)
+            if !h.on { return r }
+            let live = h.live
+            let still: u8 = 0
+            for q in 0u32..SLOTS {
+                if nib(j.seen, q) != 0 { still |= nib(live, q) & nib(j.seen, q); live = set_nib(live, q, 0) }
+            }
+            with_snap(r, j.br, Snap { live: set_nib(live, p, j.rows & still), ..h })
+        },
+        .Rewrite => {
+            for q in 0u32..SLOTS { if nib(j.seen, q) != 0 { return swap_all(r, q, p, j.rows) } }
+            r
+        },
+    }
+}
+
+/// Renumbers slots in a fixed order. Object names carry no meaning, so states that differ only in
+/// slot numbers behave the same and are explored once.
+priv fn tidy(m: Joint, n: State) -> State {
+    let s = n
+    if !m.p && !(m.bug is .BranchFromUnreachable) {
+        // Without a purge, the contents of an object that nobody refers to don't matter.
+        let used = reach(s.root) | reach(s.put.next)
+        if s.job.kind != .None { used |= sb(s.job.slot.to_u32()) }
+        for p in 0u32..SLOTS { if (used & sb(p)) == 0 && (s.stored & sb(p)) != 0 { s.rows = set_nib(s.rows, p, 0) } }
+        s.loose.rows = 0
+    }
+    let sig = [0u64; 8]
+    for p in 0u32..SLOTS {
+        let b = sb(p)
+        let x: u64 = nib(s.rows, p).to_u64()
+        for y in [s.root.main.live, s.root.side.live, s.root.pin.live, s.put.next.main.live, s.put.next.side.live, s.put.next.pin.live, s.reader.live, s.job.seen] {
+            x = (x << 4) | nib(y, p).to_u64()
+        }
+        for y in [s.stored, s.root.cond, s.put.next.cond, s.reader.hold, s.mark, s.old] { x = (x << 1) | (if (y & b) != 0 { 1 } else { 0 }) }
+        x = (x << 1) | (if s.job.kind != .None && s.job.slot.to_u32() == p { 1 } else { 0 })
+        x = (x << 1) | (if s.loose.on && s.loose.slot.to_u32() == p { 1 } else { 0 })
+        sig[p.to_u64()] = x
+    }
+    for i in 1u64..8 {
+        let j = i
+        while j > 0 && sig[j] > sig[j - 1] {
+            let t = sig[j]
+            sig[j] = sig[j - 1]
+            sig[j - 1] = t
+            j -= 1
+        }
+    }
+    s.rows = 0; s.stored = 0; s.root.cond = 0; s.put.next.cond = 0; s.reader.hold = 0; s.mark = 0; s.old = 0
+    s.root.main.live = 0; s.root.side.live = 0; s.root.pin.live = 0; s.reader.live = 0; s.job.seen = 0
+    s.put.next.main.live = 0; s.put.next.side.live = 0; s.put.next.pin.live = 0
+    for p in 0u32..SLOTS {
+        let x = sig[p.to_u64()]
+        let f = p * 4
+        s.rows |= ((x >> 40) & 15).to_u32() << f
+        s.root.main.live |= ((x >> 36) & 15).to_u32() << f
+        s.root.side.live |= ((x >> 32) & 15).to_u32() << f
+        s.root.pin.live |= ((x >> 28) & 15).to_u32() << f
+        s.put.next.main.live |= ((x >> 24) & 15).to_u32() << f
+        s.put.next.side.live |= ((x >> 20) & 15).to_u32() << f
+        s.put.next.pin.live |= ((x >> 16) & 15).to_u32() << f
+        s.reader.live |= ((x >> 12) & 15).to_u32() << f
+        s.job.seen |= ((x >> 8) & 15).to_u32() << f
+        if (x & 128) != 0 { s.stored |= sb(p) }
+        if (x & 64) != 0 { s.root.cond |= sb(p) }
+        if (x & 32) != 0 { s.put.next.cond |= sb(p) }
+        if (x & 16) != 0 { s.reader.hold |= sb(p) }
+        if (x & 8) != 0 { s.mark |= sb(p) }
+        if (x & 4) != 0 { s.old |= sb(p) }
+        if (x & 2) != 0 { s.job.slot = p.to_u8() }
+        if (x & 1) != 0 { s.loose.slot = p.to_u8() }
+    }
+    s
+}
+
+// ---- Invariants ----
+
+priv fn bad(op: str, why: str) -> verify.FailureId { verify.FailureId.invariant(op, .Custom(why.clone())) }
+
+priv fn check_all(s: State, mut broken: Vec<verify.FailureId>) {
+    let r = s.root
+    if (reach(r) & (~s.stored | r.cond)) != 0 { broken.push(bad("refs", "the root reaches a missing or condemned object")) }
+    shows(s, r.main, "main", mut broken)
+    shows(s, r.side, "the branch", mut broken)
+    shows(s, r.pin, "the retained snapshot", mut broken)
+    if r.twice { broken.push(bad("once", "a request was applied twice")) }
+    if (s.confirmed & ~r.applied) != 0 { broken.push(bad("durable", "a confirmed write is gone")) }
+    if (s.acked & ~(r.applied | s.log | s.oldlog | r.purged)) != 0 { broken.push(bad("fast", "a confirmed fast write vanished without a trace")) }
+    if s.reader.on && (slots_in(s.reader.live) & ~s.stored) != 0 { broken.push(bad("reader", "an object was deleted under a live lease")) }
+    for a in 1u8..5 {
+        for b in 1u8..a {
+            if (r.applied & bit(a)) != 0 && (r.applied & bit(b)) != 0 && key_of(s, a) != key_of(s, b) && rid_of(r.rids, a) == rid_of(r.rids, b) {
+                broken.push(bad("number", "a record number means two records"))
+            }
+        }
+    }
+    if r.purge == 2 {
+        let x = r.purged
+        let inline = (r.main.inl | r.side.inl | r.pin.inl) & x
+        let disk = (s.log | s.oldlog) & x
+        let seen: u8 = if s.reader.on { (rows_in(s.reader.live) | s.reader.inl) & x } else { 0 }
+        if holding(s, s.stored, x) != 0 || inline != 0 || disk != 0 || seen != 0 { broken.push(bad("purge", "purged data is left after the purge was reported complete")) }
+    }
+}
+
+/// Every wanted row is visible exactly once, and nothing else is.
+priv fn shows(s: State, h: Snap, name: str, mut broken: Vec<verify.FailureId>) {
+    if !h.on { return }
+    for v in 1u8..5 {
+        if (s.born & bit(v)) == 0 { continue }
+        let n: u32 = if (h.inl & bit(v)) != 0 { 1 } else { 0 }
+        for p in 0u32..SLOTS { if (nib(h.live, p) & nib(s.rows, p) & bit(v)) != 0 { n += 1 } }
+        if (s.root.purged & bit(v)) != 0 { n = 0 }
+        let should = want_of(h.want, key_of(s, v)) == v
+        if should && n == 0 { broken.push(bad("view", "$name lost a record")) }
+        if !should && n > 0 { broken.push(bad("view", "$name shows a row it should not")) }
+        if should && n > 1 { broken.push(bad("view", "$name shows a record twice")) }
+    }
+}
+
+/// Whether no garbage is left, and a purge that began is reported complete.
+pub fn settled(s: State) -> bool { s.stored == reach(s.root) && s.root.cond == 0 && s.root.purge != 1 }

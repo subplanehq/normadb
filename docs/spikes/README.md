@@ -2,7 +2,7 @@
 
 These seven experiments settle the decisions that are expensive to reverse. All of them finish before the design lock, because NormaDB is then built in full and released once. See the [vision](../vision/README.md) for the scope.
 
-> **Status (2026-12-23):** spikes 1 to 3 are running. Pass marks are frozen as written below.
+> **Status (2026-12-23):** spikes 1 to 5 and the simulated half of 7 have run. Spike 6 has not started. Results are combined in the [architecture](../architecture.md). Pass marks are frozen as written below.
 >
 > **Scope change:** local runs are limited to short algorithm tests, with no local AI models. Heavy tests are [deferred to a bigger machine](#deferred-to-a-bigger-machine), and web research guides those decisions until then.
 
@@ -27,6 +27,17 @@ These seven experiments settle the decisions that are expensive to reverse. All 
 | 5 | [Permissions at scale](#5-permissions-at-scale) | How permissions are stored and checked | 3, 4 |
 | 6 | [Sparse vectors and MaxSim](#6-sparse-vectors-and-maxsim) | Storage layout, and whether a multi-vector index is in scope | 3 |
 | 7 | [Object storage commits](#7-object-storage-commits) | Default write mode, and whether a replicated log is in scope | 2, 4 |
+
+### Results so far
+
+| # | Record | Met | Missed | Not measured |
+|---|---|---|---|---|
+| 1 | [Ontology value](01-ontology-value.md) | Gain over hybrid, gain over untyped | | Single-hop loss |
+| 2 | [Blood server](02-blood-server.md) | Speed against C, scaling, workarounds | | 8-hour stability |
+| 3 | [Vector index](03-vector-index.md) | | Update drop, once (1.2 points at 150,000 vectors) | All marks at 1M |
+| 4 | [IDs, branches, shards](04-ids-snapshots-branches-shards.md) | Model, branch cost, merge cost, same results | | Real cross-shard latency, conflict study |
+| 5 | [Permissions](05-permissions.md) | Next snapshot, no leaks (small worlds) | Permitted set with one access list per record, expansion overhead | |
+| 7 | [Commits](07-object-storage-commits.md) | | | Safety on a real bucket (held in simulation), latency, TLS proxy |
 
 **Order:** run 1 and 2 first, in parallel, because either can change the whole project. Then run 3, then 4, 5 and 6. Run 7 last.
 
@@ -196,6 +207,9 @@ Decided on 2026-12-23. Published results guide these decisions for now, but don'
 | 2 | Data larger than memory | File reading method, direct file I/O |
 | 2 | 8-hour stability run | Whether Blood is stable enough |
 | 3 | 1M vectors, then the winner at 10M | Cluster and code sizes, memory per million, latency target |
+| 4 | Expansion over a real network, and conflicts resolved by people or agents | Shard placement, diff format |
+| 5 | Reads from disk, concurrent queries, timing probes, real permission data | Access list limit, whether timing leaks matter |
+| 7 | A real bucket: latency, rapid overwrites of one object, lost replies, TLS proxy | Default write mode, commit protocol |
 
 Add tests here when later spikes defer them.
 

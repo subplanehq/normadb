@@ -13,7 +13,7 @@ NormaDB is an Apache-2.0, single-binary database that stores typed knowledge gra
 3. **Permissions apply before ranking**, at every stage and every graph hop.
 4. **Results are explainable.** Each one says which searches found it, which path led to it and which source supports it.
 5. **Object storage is the long-term store.** Local disks and memory are caches, apart from the log in `fast` write mode.
-6. **Queries make no outside calls.** Clients supply embeddings. The same snapshot, query and settings return the same results.
+6. **Queries make no outside calls.** Clients supply embeddings. The same snapshot, query, settings and permissions return the same results.
 
 ## 2. Data model
 
@@ -35,7 +35,7 @@ The schema is a file kept in Git. It declares:
 - **inverse relations**, so `employs` and `works_at` are one stored edge
 - **relation weights**, which guide graph expansion
 
-Hierarchies compile to compact ID sets when the schema is deployed, so they cost little at query time. There is no general reasoner.
+Hierarchies compile to compact ID sets when the schema is deployed, so they cost little at query time. There is no general reasoner. Rules look at a record and its direct relations, so a rule that must search the graph, such as "no cycles", isn't supported.
 
 **Entity resolution:** exact aliases and external keys resolve automatically. NormaDB suggests likely duplicates, but a client must approve each merge. Merges are recorded and can be undone.
 
@@ -49,8 +49,8 @@ One request runs the whole pipeline against one snapshot.
 |---|---|
 | **1. Scope** | Resolve permissions, types, time and metadata filters into a set of allowed IDs |
 | **2. Search** | Run dense vector, sparse vector and BM25 searches in parallel inside that set. Exact alias matches also become starting points |
-| **3. Expand** | Follow typed relations from the best hits, or from entities the client names |
-| **4. Fuse** | Combine vector, text and graph rankings. Reciprocal rank fusion is the default, with optional weights |
+| **3. Expand** | Only if the query asks for it: follow typed relations from the best hits, or from entities the client names |
+| **4. Fuse** | Combine vector, text and graph rankings. Reciprocal rank fusion is the default, with optional weights supplied by the client |
 | **5. Rescore** | Rescore the best candidates with higher-precision vectors, and optionally with MaxSim |
 | **6. Assemble** | Remove duplicates, add parent and linked context, and attach evidence |
 
@@ -70,7 +70,9 @@ BM25 with field weights, phrase matching and top-k pruning. Tokenization and lan
 - **Personalized PageRank:** spreads relevance outward from the search hits to find multi-hop evidence.
 - **Hard scope:** limits results to the neighborhood of named entities.
 
-Expansion is optional per query. Published studies find that graph methods help multi-hop questions, while plain retrieval often wins on single-hop ones ([evaluation](https://arxiv.org/html/2502.11371v2), [HippoRAG](https://www.arxiv.org/pdf/2405.14831)).
+Expansion is off unless a query asks for it. Published studies find that graph methods help multi-hop questions, while plain retrieval often wins on single-hop ones ([evaluation](https://arxiv.org/html/2502.11371v2), [HippoRAG](https://www.arxiv.org/pdf/2405.14831)).
+
+A query can also name the **types of answer** it wants. In [our test](../spikes/01-ontology-value.md), this and the graph brought most of the gain, while relation weights added less.
 
 ### Query planner
 
@@ -85,7 +87,7 @@ The planner estimates how many records pass the filters, then chooses:
 
 The first release includes every retrieval feature in this document: dense vectors, learned sparse vectors, BM25, filters, typed expansion, personalized PageRank, rank fusion, precise rescoring, MaxSim reranking and evidence.
 
-Two options are still open: a dedicated multi-vector index, and learned fusion weights. Spikes decide whether each is in or out before the design is locked.
+Learned fusion weights are supported as optional input. Clients train them outside NormaDB. One option is still open: a dedicated multi-vector index. A spike decides whether it is in or out before the design is locked.
 
 ## 4. Permissions
 
@@ -109,7 +111,7 @@ writes → log → in-memory index → immutable segments → object storage
 | Mode | Confirmed when | If the node is lost |
 |---|---|---|
 | **`durable`** (default) | The commit is in object storage | No confirmed write is lost |
-| **`fast`** | The commit is synced to the local disk | Writes not yet uploaded can be lost |
+| **`fast`** | The commit is synced to the local disk | Writes not yet uploaded can be lost. The same is true if the writer is replaced |
 
 `fast` reports how far uploads are behind. Writes are grouped into shared commits in both modes. A replicated log would offer both speed and safety. The object storage spike decides whether it is in scope.
 
