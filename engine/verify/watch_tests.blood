@@ -1,0 +1,102 @@
+/// A small hand-made history passes, and each way of spoiling it is caught.
+namespace norma.verify
+
+priv enum Spoil {
+    None, OldWriterCommits, SkipsNumber, ForeignObject, TakesBack, MissingObject, OtherBytes, ReachesCondemned, DeletesReachable,
+    DeletesUncondemned, DeletesTooEarly, ReusesNumber, NumberFromNowhere, CentreChanges, PurgedRowStays,
+}
+
+priv const SPOILS: [(Spoil, str); 14] = [
+    (.OldWriterCommits, "inv 1"), (.SkipsNumber, "inv 1"), (.ForeignObject, "inv 4"), (.TakesBack, "inv 4"), (.MissingObject, "inv 5"),
+    (.OtherBytes, "inv 5"), (.ReachesCondemned, "inv 5"), (.DeletesReachable, "inv 5"), (.DeletesUncondemned, "inv 6"), (.DeletesTooEarly, "inv 6"),
+    (.ReusesNumber, "inv 11"), (.NumberFromNowhere, "inv 12"), (.CentreChanges, "inv 12"), (.PurgedRowStays, "inv 20"),
+]
+
+priv const WRITER: norma.core.Id128 = norma.core.Id128 { hi: 7, lo: 7 }
+
+priv struct Lab { priv w: Watch, priv objects: Map<str, Vec<u8>>, priv root: norma.core.Root, priv now: i64 }
+
+priv fn Lab.name(epoch: u64, n: u64) -> norma.core.ObjectId { norma.core.ObjectId { epoch: norma.core.Epoch { n: epoch }, nonce: WRITER, n } }
+
+priv fn Lab.put(mut l: Lab, id: norma.core.ObjectId, bytes: Vec<u8>) -> norma.core.ObjectRef {
+    l.w.apply(mut l.objects, id.key("ns"), .Some(bytes.clone()), l.now)
+    norma.core.ObjectRef.of(id, bytes)
+}
+
+priv fn Lab.commit(mut l: Lab) fails { norma.core.RootRefused } {
+    l.root.seq.n += 1
+    l.root.commit.lo += 1
+    let bytes: Vec<u8> = l.root.encode()?
+    l.w.apply(mut l.objects, "ns/root", .Some(bytes), l.now)
+}
+
+priv fn cluster(x: f32) -> norma.core.Cluster { norma.core.Cluster { no: norma.core.ClusterNo.of(3), space: "v", centre: [x], live: 0 } }
+
+priv fn manifest(clusters: Vec<norma.core.Cluster>) -> Vec<u8> {
+    let m: norma.core.Manifest = norma.core.Manifest.empty(norma.core.Settings.new(false))
+    m.clusters = .Here(clusters.clone())
+    norma.core.encode_object<norma.core.Manifest>(.Manifest, m)
+}
+
+priv fn row(rec: u64, key: str) -> norma.core.Row {
+    norma.core.Row { rec: norma.core.RecNo.of(rec), id: norma.core.PublicId.of("Person", key), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 0 }, record: .None }
+}
+
+priv fn Lab.tail(mut l: Lab, rows: Vec<norma.core.Row>) {
+    let n: u32 = rows.len().to_u32()
+    l.root.tail.push(norma.core.TailEntry { branch: norma.core.MAIN, seq: norma.core.Seq { n: l.root.seq.n + 1 }, rows: n, data: .Inline(norma.core.Batch { requests: [], rows: rows.clone(), replaces: [] }) })
+}
+
+priv fn Lab.head(mut l: Lab, m: norma.core.ObjectRef) { if l.root.branches is .Here(rows) { let next: Vec<norma.core.Branch> = rows.clone(); next[0].manifest = .Some(m); l.root.branches = .Here(next) } }
+
+/// Create, claim, write, fold, fold again, condemn, wait, delete, purge.
+priv fn history(s: Spoil) -> Watch fails { norma.core.RootRefused } {
+    let l: Lab = Lab { w: Watch.new("ns"), objects: Map.new(), root: norma.core.Root.empty(norma.core.Settings.new(false), norma.core.Id128 { hi: 1, lo: 0 }, 0), now: 0 }
+    l.commit()?
+    l.root.epoch.n = 1
+    l.root.owner = WRITER
+    l.commit()?
+    l.root.counters.next_record = 2
+    l.root.counters.next_cluster = 4
+    l.tail([row(0, "ann"), row(1, "bob")])
+    l.commit()?
+    if s is .ReusesNumber { l.tail([row(1, "eve")]); l.commit()? }
+    if s is .SkipsNumber { l.root.seq.n += 1 }
+    let bytes: Vec<u8> = manifest([cluster(1.0)])
+    let first: norma.core.ObjectRef = if s is .MissingObject { norma.core.ObjectRef.of(Lab.name(1, 0), bytes) } else { l.put(Lab.name(if s is .ForeignObject { 9 } else { 1 }, 0), bytes) }
+    if s is .OtherBytes { l.objects.insert(first.id.key("ns"), manifest([])) }
+    l.head(first)
+    l.commit()?
+    let second: norma.core.ObjectRef = l.put(Lab.name(1, 1), manifest([cluster(if s is .CentreChanges { 2.0 } else { 1.0 }), norma.core.Cluster { no: norma.core.ClusterNo.of(if s is .NumberFromNowhere { 9 } else { 1 }), ..cluster(5.0) }]))
+    l.head(second)
+    l.commit()?
+    l.root.condemned = [norma.core.Condemned { seq: l.root.seq, objects: .Here([if s is .ReachesCondemned { second.id } else { first.id }]) }]
+    if !(s is .DeletesUncondemned) { l.commit()? }
+    if s is .TakesBack { l.root.condemned = []; l.commit()?; l.head(first); l.commit()? }
+    l.now += if s is .DeletesTooEarly { 1_000_000_000 } else { norma.core.WAIT_NS }
+    l.w.apply(mut l.objects, (if s is .DeletesReachable { second } else { first }).id.key("ns"), .None, l.now)
+    if s is .DeletesUncondemned { return l.w }
+    l.root.condemned = []
+    l.root.purges = [norma.core.Purge {
+        no: norma.core.Id128 { hi: 0, lo: 5 }, seq: l.root.seq, stage: .Started, count: 1, records: .Here([norma.core.RecNo.of(1)]), ids: .Here([]), key: norma.core.Id128 { hi: 0, lo: 6 },
+        created: 0, reason: "", hidden: .None, completed: .None, left_without_link: 0, declared: [],
+    }]
+    l.root.tail = []
+    l.tail(if s is .PurgedRowStays { [row(1, "bob")] } else { [row(0, "ann")] })
+    l.commit()?
+    if s is .OldWriterCommits { l.root.epoch.n = 2; l.root.owner.lo = 8; l.commit()?; l.root.epoch.n = 1; l.root.owner = WRITER; l.commit()? }
+    l.w
+}
+
+test "a sound history passes" {
+    let w: Watch = history(.None)?
+    if w.broken is .Some(why) { std.test.fail_msg(why) }
+    assert w.roots == 7 && w.deletes == 1
+}
+
+test "every spoiled history is caught by the right rule" {
+    for (s, rule) in SPOILS {
+        let w: Watch = history(s)?
+        if !(w.broken ?? "nothing").starts_with(rule) { std.test.fail_msg("$rule: ${w.broken ?? "nothing"}") }
+    }
+}
