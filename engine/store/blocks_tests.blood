@@ -77,6 +77,8 @@ test "blocks that don't match are refused and never kept" {
                     .Err(e) => { assert e is .Damaged(_) },
                 }
             }
+            // A section outside the object isn't even asked for.
+            assert CacheInfo.now().fetches == 1
             let body: Vec<u8> = body_of(1, 5000)
             body[77] = body[77] ^ 4
             SimBucket.damage(r.id.key(NS), .Some(body))
@@ -161,6 +163,26 @@ test "forgotten objects leave memory and disk, and stay out for longer than a le
     }
 }
 
+test "a load that outlives the bar isn't kept" {
+    let c: Cache = Cache.new(1000, 1000)
+    let object: CacheObject = CacheObject { ns: "n", id: object_id(1) }
+    let block: CacheBlock = CacheBlock { at: 0, len: 100, crc: 0, whole: false }
+    let gone: Vec<u64> = []
+    let data: Shared<Vec<u8>> = Shared.new<Vec<u8>>([])
+    c.forget("n", [object.id], 1, mut gone)
+    let later: i64 = BARRED_NS + 2
+    c.forget("n", [], later, mut gone)
+    // It began before the object was forgotten, and nothing remembers that any more.
+    c.keep(object, block, data, 0, later)
+    assert c.counts.ram_bytes == 0
+    assert c.begin_write(object, block, 0, later, mut gone) is .None
+    // One that began afterwards is harmless.
+    c.keep(object, block, data, later, later)
+    assert c.counts.ram_bytes == 100
+    data.release()
+    c.close()
+}
+
 test "a restarted node deletes the old files before it answers" {
     provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
         let r: norma.core.ObjectRef = upload(1, 1000)?
@@ -177,8 +199,18 @@ test "a restarted node deletes the old files before it answers" {
     }
 }
 
+/// Reads take 20 ms of real time, so that they overlap.
+priv layer SlowReads: norma.core.ObjectStore needs { norma.core.ObjectStore } {
+    let never: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn get(key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        let _ = never.acquire_timeout(1, std.time.Duration { ns: 20_000_000 })
+        norma.core.ObjectStore.get(key, range)?
+    }
+    ..
+}
+
 test "tasks that miss together share one fetch" {
-    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1), std.tasks.PoolTasks } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1), SlowReads, std.tasks.PoolTasks } {
         let r: norma.core.ObjectRef = upload(1, 1000)?
         provide { norma.core.Blocks.Live(with_disk(100_000, 100_000)) } {
             let right: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
