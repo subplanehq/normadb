@@ -7,12 +7,13 @@ pub fn why(code: norma.core.Code, field: str) -> str {
 
 priv fn reads(body: str) -> str {
     try {
-        let m = place(body)?.members(["a"])?
-        let a = m.must("a")?
-        let n = a.members(["b"])?
-        let b = n.must("b")?.items(3)?
+        let d = std.bytes.of_str(body)
+        let m = place(d)?.members(d, ["a"])?
+        let a = m.must(d, "a")?
+        let n = a.members(d, ["b"])?
+        let b = n.must(d, "b")?.items(d, 3)?
         let c: Vec<str> = []
-        for x in b { c.push("${x.count()?}") }
+        for x in b { c.push("${x.count(d)?}") }
         std.text.join(c, "+")
     } catch { norma.core.Fault { code, field, .. } => why(code, field) }
 }
@@ -31,16 +32,16 @@ test "each mistake names its place" {
 
 test "times go both ways, also before 1970" {
     for t in ["2026-12-23T22:36:44Z", "1969-12-31T23:59:59.5Z", "2025-01-01T00:00:00.000001Z"] {
-        let p = place("\"$t\"")?
-        assert time_text(p.time()?) == t
+        let d = std.bytes.of_str("\"$t\"")
+        assert time_text(place(d)?.time(d)?) == t
     }
-    assert place("\"2026-01-01T00:00:00Z\"")?.time()? == 1_767_225_600_000_000
+    assert place(b"\"2026-01-01T00:00:00Z\"")?.time(b"\"2026-01-01T00:00:00Z\"")? == 1_767_225_600_000_000
 }
 
 test "vectors come as numbers or as base64" {
     // 1.0, -2.5
-    assert place("[1, -2.5]")?.floats(4)? == [1.0, -2.5]
-    assert place("\"AACAPwAAIMA=\"")?.floats(4)? == [1.0, -2.5]
-    assert (try place("\"AACAPwAA\"")?.floats(4)).is_err()
-    assert (try place("[1,2,3]")?.floats(2)).is_err()
+    assert place(b"[1, -2.5]")?.floats(b"[1, -2.5]", 4)? == [1.0, -2.5]
+    assert place(b"\"AACAPwAAIMA=\"")?.floats(b"\"AACAPwAAIMA=\"", 4)? == [1.0, -2.5]
+    assert (try place(b"\"AACAPwAA\"")?.floats(b"\"AACAPwAA\"", 4)).is_err()
+    assert (try place(b"[1,2,3]")?.floats(b"[1,2,3]", 2)).is_err()
 }

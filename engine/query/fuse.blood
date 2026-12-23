@@ -32,14 +32,14 @@ pub struct Part {
 }
 
 pub struct Fused {
-    pub rec: norma.core.RecNo,
+    pub rec: norma.core.Seen,
     pub score: f64,
     pub parts: Vec<Part>,
 }
 
 /// One part, before parts are grouped by record.
 @derive(Copy)
-priv struct Row { rec: norma.core.RecNo, part: Part }
+priv struct Row { rec: norma.core.Seen, part: Part }
 
 /// Best score first. NaN never gets here, because every search refuses it at its edge.
 priv fn by_score(a: norma.core.Hit, b: norma.core.Hit) -> Ordering {

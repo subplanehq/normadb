@@ -1,8 +1,21 @@
 namespace norma.query
 
+/// Records that this caller may see, by number up to 1,000. Only a scope can make a `Seen`.
+priv fn all_seen() -> Vec<norma.core.Seen> {
+    let column = norma.core.AclColumn.new()
+    for n in 0u64..1001 { column.set(norma.core.RecNo.of(n), norma.core.NOBODY) }
+    let tail = norma.core.TailAcls.new()
+    let hidden = norma.core.RecordSet.new()
+    let scope = norma.core.Scope.head(.None, norma.core.Acls.of(column, tail), hidden)
+    let out: Vec<norma.core.Seen> = []
+    for n in 0u64..1001 { if scope.fresh(norma.core.RecNo.of(n)) is .Some(x) { out.push(x) } }
+    out
+}
+
 priv fn ranking(search: Search, hits: [(u64, f64)]) -> Ranking {
     let out: Vec<norma.core.Hit> = []
-    for (n, score) in hits { out.push(norma.core.Hit { rec: norma.core.RecNo.of(n), score }) }
+    let all = all_seen()
+    for (n, score) in hits { out.push(norma.core.Hit { rec: all[n], score }) }
     Ranking { search, hits: out }
 }
 
@@ -13,7 +26,7 @@ priv fn run(move rankings: Vec<Ranking>, how: Fusion, limit: u64) -> Vec<Named> 
     let hits = fuse(move rankings, how)
     best(mut hits, limit)
     let named: Vec<Named> = []
-    for h in move hits { named.push(Named { id: id_of(h.rec.n), hit: h }) }
+    for h in move hits { named.push(Named { id: id_of(h.rec.no().n), hit: h }) }
     settle(mut named, limit)
     named
 }
@@ -21,10 +34,10 @@ priv fn run(move rankings: Vec<Ranking>, how: Fusion, limit: u64) -> Vec<Named> 
 test "a record found by two searches beats one found first by a single search" {
     let out = run([ranking(.Text, [(1, 9.0), (2, 8.0)]), ranking(.Vector, [(2, 0.9), (3, 0.8)])], .Rrf { k: 60.0 }, 10)
     assert out.len() == 3
-    assert out[0].hit.rec.n == 2
+    assert out[0].hit.rec.no().n == 2
     assert out[0].hit.parts.len() == 2
     assert out[0].hit.score == 1.0 / 62.0 + 1.0 / 61.0
-    assert out[1].hit.rec.n == 1
+    assert out[1].hit.rec.no().n == 1
 }
 
 test "ties at the cut are settled by public ID, not by record number" {
@@ -39,9 +52,9 @@ test "linear fusion scales each search and honours its weight" {
     let text = Ranking { weight: 2.0, ..ranking(.Text, [(1, 30.0), (2, 20.0), (3, 10.0)]) }
     let graph = ranking(.Graph, [(3, 0.5), (2, 0.25)])
     let out = run([text, graph], .Linear, 10)
-    assert out[0].hit.rec.n == 1 && out[0].hit.score == 2.0
-    assert out[1].hit.rec.n == 2 && out[1].hit.score == 1.5
-    assert out[2].hit.rec.n == 3 && out[2].hit.score == 1.0
+    assert out[0].hit.rec.no().n == 1 && out[0].hit.score == 2.0
+    assert out[1].hit.rec.no().n == 2 && out[1].hit.score == 1.5
+    assert out[2].hit.rec.no().n == 3 && out[2].hit.score == 1.0
 }
 
 test "nothing found, and a limit of 0" {
@@ -56,6 +69,7 @@ test "nothing found, and a limit of 0" {
 priv fn renumber(record: u64) -> u64 { 500 - record }
 
 test "renumbering records or shuffling hits never changes the answer" {
+    let all = all_seen()
     verify.property(seed: 11, trials: 400) { mut t =>
         let plain: Vec<Ranking> = []
         let moved: Vec<Ranking> = []
@@ -66,8 +80,8 @@ test "renumbering records or shuffling hits never changes the answer" {
                 // Few distinct scores, so that ties are common.
                 let s = t.pick(5)
                 if s > 0 {
-                    hits.push(norma.core.Hit { rec: norma.core.RecNo.of(n), score: s.to_f64() })
-                    other.push(norma.core.Hit { rec: norma.core.RecNo.of(renumber(n)), score: s.to_f64() })
+                    hits.push(norma.core.Hit { rec: all[n], score: s.to_f64() })
+                    other.push(norma.core.Hit { rec: all[renumber(n)], score: s.to_f64() })
                 }
             }
             other.reverse()
@@ -80,7 +94,7 @@ test "renumbering records or shuffling hits never changes the answer" {
         let b = fuse(move moved, how)
         best(mut b, limit)
         let named: Vec<Named> = []
-        for h in move b { named.push(Named { id: id_of(renumber(h.rec.n)), hit: h }) }
+        for h in move b { named.push(Named { id: id_of(renumber(h.rec.no().n)), hit: h }) }
         settle(mut named, limit)
         let same = a.len() == named.len()
         for i in 0..std.num.min(a.len(), named.len()) { same = same && a[i].id == named[i].id && a[i].hit.score == named[i].hit.score }
