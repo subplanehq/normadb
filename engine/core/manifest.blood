@@ -59,6 +59,17 @@ pub struct BlockPlace {
     pub shard: ShardNo
 }
 
+/// How many shards a block table has. An empty one belongs to a new namespace with one shard.
+pub fn shard_count(places: [BlockPlace]) -> u16 {
+    let n: u16 = 1
+    for p in places { if p.shard.n >= n { n = p.shard.n + 1 } }
+    n
+}
+
+/// Where a block lives that no table names yet, because its records are still in the tail. Readers and folding must
+/// agree on it.
+pub fn new_block_shard(shards: u16, block: u32) -> ShardNo requires shards > 0 { ShardNo { n: (block % shards.to_u32()).to_u16() } }
+
 /// A cluster of one vector space.
 @derive(Eq, Show, bind.Pack)
 pub struct Cluster {

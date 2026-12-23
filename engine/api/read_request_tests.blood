@@ -1,0 +1,37 @@
+namespace norma.api
+
+priv fn asks(body: str) -> str {
+    try {
+        let q = read_search(std.bytes.of_str(body))?
+        "ok ${q.limit}"
+    } catch { norma.core.Fault { code, field, .. } => why(code, field) }
+}
+
+test "the example of the API description is read" {
+    let q = read_search(std.bytes.of_str("{\"text\":\"who approved it\",\"vectors\":[{\"space\":\"text\",\"values\":\"zczMPc3MTD6amZk+\"}],\"types\":[\"Passage\",\"Person\"],\"expand\":{\"hops\":1,\"relations\":[\"^approved_by\"]},\"answer_types\":[{\"type\":\"Person\"}],\"limit\":5}"))?
+    assert q.limit == 5 && q.types.len() == 2 && q.vectors[0].vector.values.len() == 3
+    assert q.answer_types[0].weight == 1.0 && q.at.branch == "main" && q.aliases
+    if q.expand is .Some(e) { assert e.relations[0].backwards_only && e.relations[0].name == "approved_by" && e.per_node == 20 }
+}
+
+test "every mistake says where it is" {
+    assert asks("{\"text\":\"x\"}") == "ok 10"
+    assert asks("{}") == "bad_request "
+    assert asks("{\"text\":\"x\",\"limt\":3}") == "unknown_field limt"
+    assert asks("{\"text\":\"x\",\"limit\":0}") == "limit_exceeded limit"
+    assert asks("{\"text\":\"x\",\"effort\":0}") == "bad_request effort"
+    assert asks("{\"text\":\"x\",\"filter\":{\"and\":[{\"field\":\"a\",\"op\":\"eq\",\"value\":1},{\"field\":2,\"op\":\"eq\"}]}}") == "bad_request filter.and[1].field"
+    assert asks("{\"text\":\"x\",\"filter\":{\"field\":\"a\",\"op\":\"like\",\"value\":1}}") == "bad_request filter.op"
+    assert asks("{\"text\":\"x\",\"filter\":{\"and\":[]}}") == "bad_request filter.and"
+    assert asks("{\"start\":[\"~a/b/c\"]}") == "bad_id start[0]"
+    assert asks("{\"sparse\":[{\"space\":\"s\",\"indices\":[3,3],\"weights\":[1,1]}]}") == "bad_vector sparse"
+    assert asks("{\"text\":\"x\",\"fusion\":{\"method\":\"linear\",\"k\":3}}") == "unknown_field fusion.k"
+    assert asks("{\"text\":\"x\",\"branch\":\"dev\",\"snapshot\":\"q3\"}") == "bad_request snapshot"
+}
+
+test "a filter nested too deeply is refused before it can exhaust the stack" {
+    let deep = "{\"field\":\"a\",\"op\":\"exists\"}"
+    for _ in 0u64..7 { deep = "{\"not\":$deep}" }
+    assert asks("{\"text\":\"x\",\"filter\":$deep}") == "ok 10"
+    assert asks("{\"text\":\"x\",\"filter\":{\"not\":$deep}}") == "limit_exceeded filter.not.not.not.not.not.not.not.not"
+}
