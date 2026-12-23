@@ -21,6 +21,7 @@ pub struct ShardView {
     pub settings: Settings
     /// All parts of this shard, whatever their kind.
     pub parts: Vec<Part>
+    /// The clusters of this shard.
     pub clusters: Vec<Cluster>
     /// Newest row of each record in the tail. Indexes search these exactly, and check them with
     /// `scope.fresh`. `scope.folded` hides the older rows that they replace.
@@ -180,11 +181,11 @@ pub shareable service PartBuilder {
 }
 
 /// Work that the clusters of a vector space need.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum ClusterTask { Split(ClusterNo), Dissolve(ClusterNo) }
 
 /// A row of a cluster job's new parts, and where it was live when the job read it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub struct Moved {
     pub rec: RecNo
     /// The job of the part that it came from.
@@ -208,6 +209,7 @@ pub struct ClusterChange {
 pub shareable service VectorClusters {
     /// Trains the first clusters of a space from these rows, numbered from `first`. A space needs
     /// them before its first fold. Empty if no row has a vector in it.
+    /// The caller sets their shard.
     fn found(space: str, rows: [Row], first: ClusterNo, settings: Settings) -> Vec<Cluster> fails { BuildError };
     /// Clusters to split or dissolve, most urgent first. Leaves out `busy` ones.
     fn plan(view: ShardView, space: str, busy: [ClusterNo]) -> Vec<ClusterTask> fails { IndexError };
