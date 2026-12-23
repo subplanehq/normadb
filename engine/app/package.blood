@@ -15,7 +15,7 @@ Package {
         Dep { name: "norma.ontology", source: .Path { path: "../ontology" } }
         Dep { name: "norma.permissions", source: .Path { path: "../permissions" } }
         Dep { name: "norma.query", source: .Path { path: "../query" } }
-        Dep { name: "norma.worker", source: .Path { path: "../worker" } }
+        Dep { name: "norma.worker", source: .Path { path: "../worker" }, caps: [.Fs, .Net] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "toml", source: .Blood, caps: [] }
     ]

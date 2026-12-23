@@ -1,0 +1,172 @@
+/// Stand-ins for the other areas: storage in memory, and builders whose parts are plain lists.
+namespace norma.worker
+
+shareable service Drawer {
+    /// False if the name is taken.
+    fn keep(key: str, body: [u8]) -> bool;
+    fn look(key: str) -> Option<Vec<u8>>;
+    fn lose(key: str);
+    fn count() -> u64;
+    fn name() -> u64;
+}
+
+layer Drawer.Memory(): Drawer {
+    let all: Shared<Mutex<Map<str, Vec<u8>>>> = Shared.new_mutex(Map.new())
+    let names: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn count() -> u64 { all.with_mutex { m => m.len() } }
+    fn name() -> u64 { names.fetch_add(1, .SeqCst) }
+    fn lose(key: str) { all.with_mutex { m => let _ = m.remove(key) } }
+    fn look(key: str) -> Option<Vec<u8>> { all.with_mutex { m => m.get_cloned(key) } }
+    fn keep(key: str, body: [u8]) -> bool {
+        all.with_mutex { m => if m.contains(key) { false } else { let _ = m.insert(key.clone(), body.to_vec()); true } }
+    }
+}
+
+layer Store(): norma.core.ObjectStore needs { Drawer } {
+    fn put(key: str, body: [u8], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
+        if !Drawer.keep(key, body) { fail .Refused }
+        "e"
+    }
+    fn get(key: str, _range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        match move Drawer.look(key) { .Some(b) => { let size = b.len(); norma.core.Object { etag: "e", body: b, size } }, .None => fail .Missing }
+    }
+    fn get_if_changed(_key: str, _etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } { .None }
+    fn head(key: str) -> norma.core.Meta fails { norma.core.StoreError } {
+        match move Drawer.look(key) { .Some(b) => norma.core.Meta { etag: "e", size: b.len() }, .None => fail .Missing }
+    }
+    fn delete(_key: str) fails { norma.core.StoreError } {}
+    fn list(_prefix: str, _after: str, _limit: u64) -> norma.core.Listing fails { norma.core.StoreError } { norma.core.Listing { items: [], next: .None } }
+    fn start_upload(_key: str) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn put_part(_key: str, _upload: str, _number: u64, _body: [u8]) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn finish_upload(_key: str, _upload: str, _parts: [str], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn abort_upload(_key: str, _upload: str) fails { norma.core.StoreError } {}
+    fn list_uploads(_prefix: str, _after: Option<norma.core.Upload>, _limit: u64) -> norma.core.Uploads fails { norma.core.StoreError } { norma.core.Uploads { items: [], next: .None } }
+    fn bucket_info() -> norma.core.BucketInfo fails { norma.core.StoreError } { norma.core.BucketInfo { versioning: .Off, object_lock: false } }
+}
+
+layer Cache(): norma.core.Blocks needs { Drawer } {
+    fn section(ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let body: Vec<u8> = Drawer.look(object.id.key(ns)) ?? []
+        let part = cut(body, s) catch { e => fail .Damaged(e.clone()) }
+        Shared.new(part.to_vec())
+    }
+    fn whole(ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let body: Vec<u8> = Drawer.look(object.id.key(ns)) ?? []
+        object.check(body) catch { e => fail .Damaged(e.clone()) }
+        Shared.new(move body)
+    }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+layer Uploads(): norma.core.WriterUploads needs { Drawer } {
+    fn put(ns: str, bytes: [u8]) -> norma.core.ObjectRef fails { norma.core.Fault } {
+        let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 7 }, n: Drawer.name() }
+        let _ = Drawer.keep(id.key(ns), bytes)
+        norma.core.ObjectRef.of(id, bytes)
+    }
+    fn drop(ns: str, objects: [norma.core.ObjectRef]) { for o in objects { Drawer.lose(o.id.key(ns)) } }
+    fn pending(_ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } { [] }
+}
+
+/// A row of a list part: a record, and its cluster, node or access list.
+@derive(Copy, Eq, Ord, Show, bind.Pack)
+struct Item { rec: u64, under: u64 }
+
+priv fn list_part(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, unsorted: Vec<Item>) -> Vec<norma.core.BuiltPart> {
+    let items = unsorted.clone()
+    if items.is_empty() { return [] }
+    items.sort()
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(items, mut b)
+    let bytes = b.view_of().to_vec()
+    let directory = norma.core.Section { at: 0, len: bytes.len(), crc: std.hash.crc32(bytes) }
+    let text = norma.core.TextTotals { passages: if kind is .Text { items.len() } else { 0 }, length: 0 };
+    [norma.core.BuiltPart { kind, shard, bytes, directory, rows: items.len(), first: norma.core.RecNo.of(items[0].rec), last: norma.core.RecNo.of(items[items.len() - 1].rec), cluster: .None, space: space.clone(), text }]
+}
+
+fn read_items(object: [u8]) -> Vec<Item> fails { norma.core.Damaged } {
+    let payload = norma.core.open_sealed(.Part, object)?
+    norma.core.unpack<Vec<Item>>(payload)?
+}
+
+layer Builder(): norma.core.PartBuilder {
+    fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], _settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+        if kind is .Records { return build_records(shard, rows) }
+        if kind is .KeyIndex { return build_keys(shard, rows) }
+        let items: Vec<Item> = []
+        for row in rows {
+            let rec: u64 = row.rec.n
+            match kind {
+                .VectorCodes => {
+                    if clusters.is_empty() { fail .WrongKind }
+                    let no: u64 = clusters[rec % clusters.len()].no.n
+                    items.push(Item { rec, under: no })
+                },
+                .RelationsOut => { if row.type_no is .Relation { destination, .. } { items.push(Item { rec, under: destination.n }) } },
+                .RelationsIn => { if row.type_no is .Relation { source, .. } { items.push(Item { rec, under: source.n }) } },
+                .AclColumn => items.push(Item { rec, under: row.acl.n.to_u64() }),
+                .Text => items.push(Item { rec, under: 0 }),
+                _ => {},
+            }
+        }
+        list_part(kind, shard, if kind is .VectorCodes { "v" } else { "" }, items)
+    }
+    fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput], _settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+        if kind is .Records { return merge_records(shard, inputs) catch { e => fail .Damaged(e.clone()) } }
+        if kind is .KeyIndex { return merge_keys(shard, inputs) catch { e => fail .Damaged(e.clone()) } }
+        let items: Vec<Item> = []
+        for i in inputs {
+            for x in read_items(i.bytes) catch { e => fail .Damaged(e.clone()) } { if !i.dead.contains(norma.core.RecNo.of(x.rec)) { items.push(x) } }
+        }
+        list_part(kind, shard, inputs[0].part.space, items)
+    }
+    fn filed(_kind: norma.core.PartKind, input: norma.core.PartInput) -> Vec<norma.core.Filed> fails { norma.core.BuildError } {
+        let out: Vec<norma.core.Filed> = []
+        for x in read_items(input.bytes) catch { e => fail .Damaged(e.clone()) } {
+            let r = norma.core.RecNo.of(x.rec)
+            if !input.dead.contains(r) { out.push(norma.core.Filed { rec: r, under: norma.core.RecNo.of(x.under).n }) }
+        }
+        out
+    }
+}
+
+/// Live entries of a shard's clusters, with the job of their part.
+priv fn entries(v: norma.core.ShardView) -> Vec<(Item, norma.core.JobNo)> needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let out: Vec<(Item, norma.core.JobNo)> = []
+    for p in v.parts {
+        if !(p.kind is .VectorCodes) { continue }
+        let mask = read_mask(v.namespace_name, p)?
+        let bytes = norma.core.Blocks.whole(v.namespace_name, p.object)?
+        defer Shared.release(move bytes)
+        for x in sound(bytes.with { b => try read_items(b) })? { if !mask.hides(norma.core.RecNo.of(x.rec)) { out.push((x, p.job)) } }
+    }
+    out
+}
+
+priv fn begin(no: u64) -> norma.core.Cluster { norma.core.Cluster { no: norma.core.ClusterNo.of(no), space: "v", centre: [1.0], live: 0 } }
+
+/// Splits a cluster of more than eight, by odd and even, and also moves one vector of another cluster.
+layer Clusters(): norma.core.VectorClusters needs { norma.core.Blocks } {
+    fn found(_space: str, rows: [norma.core.Row], first: norma.core.ClusterNo, _settings: norma.core.Settings) -> Vec<norma.core.Cluster> fails { norma.core.BuildError } {
+        if rows.is_empty() { [] } else { [begin(first.n), begin(first.n + 1)] }
+    }
+    fn plan(v: norma.core.ShardView, _space: str, _busy: [norma.core.ClusterNo]) -> Vec<norma.core.ClusterTask> fails { norma.core.IndexError } {
+        let all = entries(v)?
+        for c in v.clusters { let n: u64 = 0; for x in all { if x.0.under == c.no.n { n += 1 } }; if n > 8 { return [.Split(c.no)] } }
+        []
+    }
+    fn run(v: norma.core.ShardView, _space: str, task: norma.core.ClusterTask, first: norma.core.ClusterNo, _busy: [norma.core.ClusterNo]) -> norma.core.ClusterChange fails { norma.core.IndexError } {
+        let no: norma.core.ClusterNo = match task { .Split(c) => c, .Dissolve(c) => c }
+        let items: Vec<Item> = []
+        let moved: Vec<norma.core.Moved> = []
+        let extra = false
+        for (x, job) in entries(v)? {
+            let hide = x.under != no.n
+            if hide { if extra { continue }; extra = true }
+            items.push(Item { rec: x.rec, under: first.n + x.rec % 2 })
+            moved.push(norma.core.Moved { rec: norma.core.RecNo.of(x.rec), job, hide })
+        }
+        norma.core.ClusterChange { parts: list_part(.VectorCodes, v.shard, "v", items), begin: [begin(first.n), begin(first.n + 1)], end: [no], moved }
+    }
+}

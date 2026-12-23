@@ -188,7 +188,8 @@ pub struct Row {
 @derive(Eq, Show, bind.Pack)
 pub struct Batch {
     pub requests: Vec<SeenRequest>
+    /// Each record once, as the whole batch leaves it.
     pub rows: Vec<Row>
-    /// Records that already had a row, which this batch hides.
+    /// Records that had a row before this batch, which it hides.
     pub replaces: Vec<RecNo>
 }

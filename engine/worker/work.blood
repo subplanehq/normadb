@@ -1,0 +1,343 @@
+/// Runs a job, in the worker process. It reads objects, builds parts, uploads them, and says what it
+/// made. It never touches the root.
+namespace norma.worker
+
+pub fn run_work(w: Work) -> Outcome needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } fails { JobFailed } {
+    match w.task {
+        .Fold { entries, places, clusters, busy, first } => fold(w, entries, places, clusters, busy, first)?,
+        .Merge { shard, parts } => merge(w, shard, parts)?,
+        .Tend { shard, seq, parts, clusters, space, task, first, busy } => tend(w, shard, seq, parts, clusters, space, task, first, busy)?,
+        .Move { shard, to, staying, moving, parts } => move_group(w, shard, to, staying, moving, parts)?,
+    }
+}
+
+priv fn stored<T>(move r: Result<T, norma.core.StoreError>, what: str) -> T fails { JobFailed } {
+    match move r { .Ok(x) => x, .Err(e) => fail failed("$what: $e") }
+}
+
+fn intact<T>(move r: Result<T, norma.core.Damaged>) -> T fails { JobFailed } {
+    match move r { .Ok(x) => x, .Err(e) => fail failed("damaged: ${e.what}") }
+}
+
+priv fn built<T>(move r: Result<T, norma.core.BuildError>) -> T fails { JobFailed } {
+    match move r { .Ok(x) => x, .Err(e) => fail failed("can't build: $e") }
+}
+
+fn load(ns: str, r: norma.core.ObjectRef) -> Vec<u8> needs { norma.core.ObjectStore } fails { JobFailed } {
+    let got = stored(try norma.core.ObjectStore.get(r.id.key(ns), .All), r.id.key(ns))?
+    intact(try r.check(got.body))?
+    move got.body
+}
+
+priv fn load_pages<T: bind.Pack + std.Clone>(ns: str, p: norma.core.Paged<T>) -> Vec<T> needs { norma.core.ObjectStore } fails { JobFailed } {
+    match p {
+        .Here(rows) => rows.clone(),
+        .Pages(pages) => {
+            let out: Vec<T> = []
+            for page in pages {
+                let bytes = load(ns, page)?
+                let rows: Vec<T> = intact(try norma.core.decode_object<Vec<T>>(.Page, bytes))?
+                for r in rows { out.push(r.clone()) }
+            }
+            out
+        },
+    }
+}
+
+priv fn load_purges(w: Work) -> Vec<norma.core.PurgeSet> needs { norma.core.ObjectStore } fails { JobFailed } {
+    let out: Vec<norma.core.PurgeSet> = []
+    for p in w.purges {
+        let s: Option<norma.core.PurgeSet> = try p.load(w.ns)
+        match move s { .Some(x) => out.push(x), .None => fail failed("a purge can't be read") }
+    }
+    out
+}
+
+/// One piece of building: what to call, and from which number to name its outputs.
+priv struct Piece { kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: Vec<u32>, from: u64 }
+
+/// No piece makes more parts than this.
+priv const NAMES: u64 = 1_000
+
+/// Seals and uploads built parts.
+priv fn ship(w: Work, made: Vec<norma.core.BuiltPart>, from: u64) -> Vec<norma.core.Part> needs { norma.core.ObjectStore, norma.core.Timer } fails { JobFailed } {
+    let out: Vec<norma.core.Part> = []
+    if made.len() > NAMES { fail failed("too many parts from one build") }
+    for i in 0..made.len() {
+        let id = norma.core.ObjectId { epoch: w.epoch, nonce: w.nonce, n: from + i }
+        let (part, bytes) = seal_part(made[i], id, w.job)
+        upload(id.key(w.ns), bytes)?
+        out.push(part)
+    }
+    out
+}
+
+priv fn collect(results: Vec<Result<Vec<norma.core.Part>, JobFailed>>) -> Vec<norma.core.Part> fails { JobFailed } {
+    let out: Vec<norma.core.Part> = []
+    for r in results {
+        match r { .Ok(parts) => { for p in parts { out.push(p.clone()) } }, .Err(e) => fail e.clone() }
+    }
+    out
+}
+
+/// Where a block lives: from the table, or by the rule for new ones.
+struct Places { shards: u16, known: Map<u32, norma.core.ShardNo> }
+
+fn Places.of(rows: [norma.core.BlockPlace]) -> Places {
+    let known: Map<u32, norma.core.ShardNo> = Map.new()
+    for p in rows { let _ = known.insert(p.block, p.shard) }
+    Places { shards: norma.core.shard_count(rows), known }
+}
+
+fn Places.shard(p: Places, block: u32) -> norma.core.ShardNo { p.known.get_cloned(block) ?? norma.core.new_block_shard(p.shards, block) }
+
+priv fn fold(w: Work, entries: [norma.core.TailEntry], table: [norma.core.BlockPlace], clusters: norma.core.Paged<norma.core.Cluster>, busy: [ShardCluster], first: norma.core.ClusterNo) -> Outcome
+    needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } fails { JobFailed }
+{
+    let o = Outcome.new()
+    let purges = load_purges(w)?
+    // The newest row of each record, and whether older folded data has the record.
+    let newest: Map<norma.core.RecNo, norma.core.Row> = Map.new()
+    let known: Map<norma.core.RecNo, bool> = Map.new()
+    let hides: Set<norma.core.RecNo> = Set.new()
+    for e in entries {
+        let batch: norma.core.Batch = match e.data {
+            .Inline(b) => b.clone(),
+            .Stored(r) => { let bytes = load(w.ns, r)?; intact(try norma.core.decode_object<norma.core.Batch>(.Batch, bytes))? },
+        }
+        let replaced: Set<norma.core.RecNo> = Set.new()
+        for r in batch.replaces { let _ = replaced.insert(r) }
+        let change = norma.core.ChangeList { seq: e.seq, changed: [], deleted: [] }
+        for row in batch.rows {
+            let purged = false
+            for p in purges { if p.covers(row.rec, row.id) { purged = true } }
+            if !known.contains(row.rec) {
+                let _ = known.insert(row.rec, replaced.contains(row.rec))
+                if replaced.contains(row.rec) { let _ = hides.insert(row.rec) }
+            }
+            if purged { continue }
+            change.changed.push(row.rec)
+            if row.record is .None { change.deleted.push(row.id.clone()) }
+            o.steps.push(Step { rec: row.rec, acl: row.acl, id: norma.core.Digest.of(std.bytes.of_str(row.id.text())), deleted: row.record is .None })
+            let _ = newest.insert(row.rec, row.clone())
+        }
+        o.changes.push(change)
+    }
+    o.hides = hides.items()
+    o.hides.sort()
+    let rows: Vec<norma.core.Row> = []
+    newest.for_each { _, row => if row.record is .Some(_) { rows.push(row.clone()) } }
+    rows.sort_by { a, b => a.rec.cmp(b.rec) }
+    for r in rows { if !(known.get_cloned(r.rec) ?? false) { o.born += 1 } }
+    known.for_each { rec, was => if was { if !lives(newest, rec) { o.died += 1 } } }
+
+    // Which rows go to which shard: records to their own, relation entries to that of the node they
+    // lead to, and access lists wherever one of those is.
+    let places = Places.of(table)
+    let home: Vec<Vec<u32>> = [[] for _ in 0..places.shards.to_u64()]
+    let outward: Vec<Vec<u32>> = [[] for _ in 0..places.shards.to_u64()]
+    let inward: Vec<Vec<u32>> = [[] for _ in 0..places.shards.to_u64()]
+    let lists: Vec<Vec<u32>> = [[] for _ in 0..places.shards.to_u64()]
+    for i in 0..rows.len() {
+        let n = i.to_u32()
+        let h = places.shard(rows[i].rec.block()).n.to_u64()
+        home[h].push(n)
+        lists[h].push(n)
+        if rows[i].type_no is .Relation { source, destination, .. } {
+            let d = places.shard(destination.block()).n.to_u64()
+            let s = places.shard(source.block()).n.to_u64()
+            outward[d].push(n)
+            inward[s].push(n)
+            if d != h { lists[d].push(n) }
+            if s != h && s != d { lists[s].push(n) }
+        }
+    }
+
+    let table_now: Vec<norma.core.Cluster> = load_pages(w.ns, clusters)?
+    let next: u64 = first.n
+    for s in 0..places.shards.to_u64() {
+        let shard = norma.core.ShardNo { n: s.to_u16() }
+        for space in w.settings.spaces {
+            if !(space.kind is .Dense) || home[s].is_empty() { continue }
+            let there = false
+            for c in table_now { if c.shard == shard && c.space == space.name { there = true } }
+            if there { continue }
+            let mine: Vec<norma.core.Row> = [rows[i.to_u64()].clone() for i in home[s]]
+            let new = built(try norma.core.VectorClusters.found(space.name, mine, norma.core.ClusterNo.of(next), w.settings))?
+            for c in new {
+                if c.no.n < next || c.no.n >= first.n + FOUND_MAX { fail failed("a first cluster has a number that isn't its own") }
+                let x = c.clone()
+                x.shard = shard
+                o.begin.push(x)
+            }
+            for c in new { next = std.num.max(next, c.no.n + 1) }
+        }
+    }
+    let open: Vec<norma.core.Cluster> = []
+    let shut: Set<ShardCluster> = Set.new()
+    for b in busy { let _ = shut.insert(b) }
+    for c in table_now { if !shut.contains(ShardCluster { shard: c.shard, no: c.no }) { open.push(c.clone()) } }
+    for c in o.begin { open.push(c.clone()) }
+
+    let pieces: Vec<Piece> = []
+    for s in 0..places.shards.to_u64() {
+        let shard = norma.core.ShardNo { n: s.to_u16() }
+        for kind in [norma.core.PartKind.VectorCodes] { if !home[s].is_empty() { pieces.push(Piece { kind, shard, rows: home[s].clone(), from: pieces.len() * NAMES }) } }
+        for kind in MAIN_LANE {
+            let some = match kind { .RelationsOut => outward[s].clone(), .RelationsIn => inward[s].clone(), .AclColumn => lists[s].clone(), _ => home[s].clone() }
+            if !some.is_empty() { pieces.push(Piece { kind, shard, rows: some, from: pieces.len() * NAMES }) }
+        }
+    }
+    o.parts = collect(std.tasks.par_map(pieces, { p => try build_piece(w, p, rows, open) }))?
+    o
+}
+
+priv fn lives(newest: Map<norma.core.RecNo, norma.core.Row>, r: norma.core.RecNo) -> bool {
+    match newest.get_view(r) { .Some(row) => row.record is .Some(_), .None => false }
+}
+
+priv fn build_piece(w: Work, p: Piece, rows: [norma.core.Row], open: [norma.core.Cluster]) -> Vec<norma.core.Part> needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder } fails { JobFailed } {
+    let clusters: Vec<norma.core.Cluster> = []
+    if p.kind is .VectorCodes { for c in open { if c.shard == p.shard { clusters.push(c.clone()) } } }
+    let made = if p.rows.len() == rows.len() { built(try norma.core.PartBuilder.build(p.kind, p.shard, rows, clusters, w.settings))? } else {
+        let mine: Vec<norma.core.Row> = [rows[i.to_u64()].clone() for i in p.rows]
+        built(try norma.core.PartBuilder.build(p.kind, p.shard, mine, clusters, w.settings))?
+    }
+    ship(w, made, p.from)?
+}
+
+/// Parts of one kind and space, which are merged with each other.
+priv struct Bundle { kind: norma.core.PartKind, parts: Vec<norma.core.Part>, from: u64 }
+
+priv fn bundles(parts: [norma.core.Part]) -> Vec<Bundle> {
+    let out: Vec<Bundle> = []
+    for p in parts {
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].kind == p.kind && out[i].parts[0].space == p.space { at = .Some(i) } }
+        match at {
+            .Some(i) => out[i].parts.push(p.clone()),
+            .None => { let from = out.len() * NAMES; out.push(Bundle { kind: p.kind, parts: [p.clone()], from }) },
+        }
+    }
+    out
+}
+
+/// Loads parts with their dead rows: those that the mask hides, and purged ones.
+priv fn load_inputs(w: Work, parts: [norma.core.Part], purges: [norma.core.PurgeSet]) -> Vec<norma.core.PartInput> needs { norma.core.ObjectStore } fails { JobFailed } {
+    let out: Vec<norma.core.PartInput> = []
+    for p in parts {
+        let dead = load_dead(w.ns, p)?
+        for s in purges { for r in s.records.to_vec() { if p.first <= r && r <= p.last && r.n < s.cut { let _ = dead.insert(r) } } }
+        out.push(norma.core.PartInput { part: p.clone(), bytes: load(w.ns, p.object)?, dead: move dead })
+    }
+    out
+}
+
+priv fn load_dead(ns: str, p: norma.core.Part) -> norma.core.RecordSet needs { norma.core.ObjectStore } fails { JobFailed } {
+    let .Some(m) = p.mask else { return norma.core.RecordSet.new() }
+    let bytes = load(ns, m)?
+    let mask = intact(try Mask.read(bytes))?
+    for r in mask.recs { if r.n >= norma.core.SET_RECORDS_MAX { fail failed("a mask names an impossible record") } }
+    norma.core.RecordSet.of(mask.recs)
+}
+
+priv fn merge(w: Work, shard: norma.core.ShardNo, parts: [norma.core.Part]) -> Outcome needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, std.tasks.Tasks } fails { JobFailed } {
+    let purges = load_purges(w)?
+    let o = Outcome.new()
+    o.parts = collect(std.tasks.par_map(bundles(parts), { b => try merge_bundle(w, shard, b, purges) }))?
+    o
+}
+
+priv fn merge_bundle(w: Work, shard: norma.core.ShardNo, b: Bundle, purges: [norma.core.PurgeSet]) -> Vec<norma.core.Part> needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder } fails { JobFailed } {
+    let inputs = load_inputs(w, b.parts, purges)?
+    let made = built(try norma.core.PartBuilder.merge(b.kind, shard, inputs, w.settings))?
+    ship(w, made, b.from)?
+}
+
+/// Cluster jobs read through the block cache's interface, and here that is plain object storage.
+priv fn tend(w: Work, shard: norma.core.ShardNo, seq: norma.core.Seq, parts: [norma.core.Part], table: norma.core.Paged<norma.core.Cluster>, space: str, task: norma.core.ClusterTask, first: norma.core.ClusterNo, busy: [norma.core.ClusterNo]) -> Outcome
+    needs { norma.core.ObjectStore, norma.core.Timer, norma.core.VectorClusters } fails { JobFailed }
+{
+    let clusters: Vec<norma.core.Cluster> = []
+    let all: Vec<norma.core.Cluster> = load_pages(w.ns, table)?
+    for c in all { if c.shard == shard { clusters.push(c.clone()) } }
+    let v = norma.core.ShardView {
+        namespace_name: w.ns.clone(), shard, seq, settings: w.settings.clone(), parts: parts.to_vec(), clusters,
+        tail: [], blocks: [], tail_acls: norma.core.TailAcls.new(),
+    }
+    let change = norma.core.VectorClusters.run(v, space, task, first, busy) catch { e => fail failed("cluster work: $e") }
+    let o = Outcome.new()
+    o.parts = ship(w, change.parts, 0)?
+    for c in change.begin { let x = c.clone(); x.shard = shard; o.begin.push(x) }
+    o.end = change.end.clone()
+    o.moved = change.moved.clone()
+    o
+}
+
+/// All records of these blocks.
+priv fn whole_blocks(blocks: [u32]) -> norma.core.RecordSet {
+    let s = norma.core.RecordSet.new()
+    for b in blocks {
+        let at = b.to_u64() << 16
+        for i in 0u64..norma.core.BLOCK_LEN { let _ = s.insert(norma.core.RecNo.of(at + i)) }
+    }
+    s
+}
+
+/// The rows that each half of a moved group leaves out, by kind of part.
+priv struct Halves {
+    stay_blocks: norma.core.RecordSet
+    go_blocks: norma.core.RecordSet
+    /// Relations with an entry on a node that stays, and on one that goes.
+    near: norma.core.RecordSet
+    far: norma.core.RecordSet
+}
+
+priv fn move_group(w: Work, shard: norma.core.ShardNo, to: norma.core.ShardNo, staying: [u32], moving: [u32], parts: [norma.core.Part]) -> Outcome
+    needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, std.tasks.Tasks } fails { JobFailed }
+{
+    for b in staying { if b.to_u64() >= norma.core.SET_RECORDS_MAX >> 16 { fail failed("a block is out of range") } }
+    for b in moving { if b.to_u64() >= norma.core.SET_RECORDS_MAX >> 16 { fail failed("a block is out of range") } }
+    let purges = load_purges(w)?
+    let h = Halves { stay_blocks: whole_blocks(staying), go_blocks: whole_blocks(moving), near: norma.core.RecordSet.new(), far: norma.core.RecordSet.new() }
+    for p in parts {
+        if !(p.kind is .RelationsOut || p.kind is .RelationsIn) { continue }
+        let inputs = load_inputs(w, [p.clone()], purges)?
+        for f in built(try norma.core.PartBuilder.filed(p.kind, inputs[0]))? {
+            if h.go_blocks.contains(norma.core.RecNo { n: f.under }) { let _ = h.far.insert(f.rec) } else { let _ = h.near.insert(f.rec) }
+        }
+    }
+    let halves: Vec<(Bundle, bool)> = []
+    for b in bundles(parts) {
+        let far = Bundle { kind: b.kind, parts: b.parts.clone(), from: b.from + NAMES / 2 }
+        halves.push((far, true))
+        halves.push((Bundle { kind: b.kind, parts: b.parts.clone(), from: b.from }, false))
+    }
+    let o = Outcome.new()
+    o.parts = collect(std.tasks.par_map(halves, { x => try move_bundle(w, if x.1 { to } else { shard }, x.0, x.1, h, purges) }))?
+    o
+}
+
+/// Marks what one half leaves out of a part. `mine` and `other` are the records of the two halves, and
+/// `entries` and `others` the relations with an entry on a node of each.
+priv fn leave_out(kind: norma.core.PartKind, mine: norma.core.RecordSet, other: norma.core.RecordSet, entries: norma.core.RecordSet, others: norma.core.RecordSet, mut dead: norma.core.RecordSet) {
+    let lists = kind is .AclColumn
+    for r in other.to_vec() { if !lists || !entries.contains(r) { let _ = dead.insert(r) } }
+    if !lists { return }
+    // Relations of a third shard that were here only for an entry on the other half.
+    for r in others.to_vec() { if !entries.contains(r) && !mine.contains(r) { let _ = dead.insert(r) } }
+}
+
+priv fn move_bundle(w: Work, shard: norma.core.ShardNo, b: Bundle, goes: bool, h: Halves, purges: [norma.core.PurgeSet]) -> Vec<norma.core.Part> needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder } fails { JobFailed } {
+    let inputs = load_inputs(w, b.parts, purges)?
+    for i in mut inputs {
+        if b.kind is .RelationsOut || b.kind is .RelationsIn {
+            for f in built(try norma.core.PartBuilder.filed(b.kind, i))? {
+                if h.go_blocks.contains(norma.core.RecNo { n: f.under }) != goes { let _ = i.dead.insert(f.rec) }
+            }
+        } else if goes { leave_out(b.kind, h.go_blocks, h.stay_blocks, h.far, h.near, mut i.dead) } else { leave_out(b.kind, h.stay_blocks, h.go_blocks, h.near, h.far, mut i.dead) }
+    }
+    let made = built(try norma.core.PartBuilder.merge(b.kind, shard, inputs, w.settings))?
+    if made.len() > NAMES / 2 { fail failed("too many parts from one build") }
+    ship(w, made, b.from)?
+}

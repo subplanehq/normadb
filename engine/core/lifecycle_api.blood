@@ -105,3 +105,11 @@ pub fn Root.changes_needed_after(r: Root, no: BranchNo) -> Seq
     for s in r.retained.here() { if s.branch == no { at = std.num.min(at, s.seq.n) } }
     Seq { n: at }
 }
+
+/// Whether a fold must keep the branch's `last_acls`. A retained snapshot of the branch can show its deleted
+/// records. So can one of a branch made from it, now or later, and once that branch is dropped this one is asked.
+pub fn Root.keeps_last_acls(r: Root, no: BranchNo) -> bool requires r.is_loaded() {
+    r.retained.here().any { s => s.branch == no }
+        || r.branches.here().any { b => b.parent == .Some(no) }
+        || r.dropped.here().any { b => b.parent == .Some(no) || b.no == no }
+}
