@@ -1,0 +1,329 @@
+/// The stored parts of the vector index.
+///
+/// Every part ends with its directory, a packed struct that names the version, the codecs and the
+/// checksum of every section. All offsets count from the start of the object, envelope included.
+///
+/// ```text
+/// VectorCodes                 one run per cluster, then the record index, then the directory
+///   run                       blocks of 32 records:
+///                             32 x record block u32 | 32 x record slot u16 | 32 x factor f32
+///                             | 32 x offset f32 | width / 8 rows of 32 code bytes
+/// VectorMiddle, VectorExact   pages of rows in order of record number, then the record index,
+///                             then the directory
+/// record index                group count u32, then per record block: block u32, rows u32;
+///                             then a slot u16 per record;
+///                             then, for codes only, the entry's position u32 per record
+/// ```
+///
+/// With `c` the centre, `r = x - c`, and `s` the signs of the rotated `r`, the rank of a record for
+/// a query is estimated as `<c, q> + factor * <s, rotated q> + offset`.
+namespace norma.vector
+
+pub const VERSION: u16 = 1
+/// Bytes of a block before its codes.
+pub const BLOCK_HEAD: u64 = 448
+/// Rows are read and checked a page at a time. A page holds as many rows as fit in this, at least 1.
+priv const PAGE_BYTES: u64 = 16384
+
+pub fn block_bytes(width: u64) -> u64 requires width <= 16384 { BLOCK_HEAD + width * 4 }
+pub fn blocks_for(count: u64) -> u64 { count / 32 + (if count % 32 > 0 { 1 } else { 0 }) }
+
+/// The records of one cluster in a codes part.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Run {
+    pub cluster: norma.core.ClusterNo
+    pub count: u32
+    pub bytes: norma.core.Section
+}
+
+/// Directory of a `VectorCodes` part.
+@derive(Eq, Show, bind.Pack)
+pub struct CodesDir {
+    pub version: u16
+    pub codec: norma.core.Codec
+    pub distance: norma.core.Distance
+    pub rotation: u16
+    pub seed: u64
+    pub width: u32
+    pub count: u32
+    /// In rising order of cluster number.
+    pub runs: Vec<Run>
+    pub index: norma.core.Section
+}
+
+/// Directory of a `VectorMiddle` or `VectorExact` part.
+@derive(Eq, Show, bind.Pack)
+pub struct RowsDir {
+    pub version: u16
+    pub codec: norma.core.Codec
+    pub distance: norma.core.Distance
+    pub width: u32
+    pub count: u32
+    pub page_rows: u32
+    /// CRC-32 of every page. Pages lie one after another from the start of the part.
+    pub pages: Vec<u32>
+    pub index: norma.core.Section
+}
+
+priv fn damaged(what: str) -> norma.core.Damaged { norma.core.Damaged { what: what.clone() } }
+
+/// A section of the payload `b`, as it will be after the envelope is put around it.
+pub fn section_of(b: [u8], at: u64, len: u64) -> norma.core.Section requires at <= b.len() && len <= b.len() - at {
+    norma.core.Section { at: at + norma.core.ENVELOPE_LEN, len, crc: std.hash.crc32(b[at..at + len]) }
+}
+
+// ---- Record index ----
+
+@derive(Copy)
+priv struct Group { block: u32, first: u32, rows: u32 }
+
+/// Record numbers in rising order, with a fast way to find one.
+pub struct Numbers { priv groups: Vec<Group>, priv slots: Vec<u16> }
+
+pub fn Numbers.len(n: Numbers) -> u64 { n.slots.len() }
+
+/// `recs` must rise strictly.
+priv fn push_index(recs: [norma.core.RecNo], positions: [u32], mut out: std.bytes.Bytes) requires recs.len() < 4294967296 && (positions.len() == 0 || positions.len() == recs.len()) {
+    let groups: Vec<(u32, u32)> = []
+    for i in 0..recs.len() {
+        assert i == 0 || recs[i].n > recs[i - 1].n
+        let block = recs[i].block()
+        let last = groups.len()
+        if last == 0 || groups[last - 1].0 != block { groups.push((block, 1)) } else { groups[last - 1].1 += 1 }
+    }
+    out.push_u32_le(groups.len().to_u32())
+    for g in groups { out.push_u32_le(g.0); out.push_u32_le(g.1) }
+    for r in recs { out.push_u16_le(r.slot().to_u16()) }
+    for p in positions { out.push_u32_le(p) }
+}
+
+/// Reads an index of `count` records. Positions follow it if `placed`.
+pub fn Numbers.read(b: [u8], count: u64, placed: bool) -> Numbers fails { norma.core.Damaged } requires count < 4294967296 {
+    if b.len() < 4 { fail damaged("record index") }
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    if n > count || b.len() != 4 + n * 8 + count * (if placed { 6u64 } else { 2u64 }) { fail damaged("record index length") }
+    let groups = Vec.with_capacity<Group>(n)
+    let next: u64 = 0
+    for i in 0..n {
+        let block = std.bytes.load_u32_le(b, 4 + i * 8)
+        let rows = std.bytes.load_u32_le(b, 8 + i * 8)
+        if rows == 0 || rows > 65536 || rows.to_u64() > count - next || (i > 0 && block <= groups[i - 1].block) { fail damaged("record index group") }
+        groups.push(Group { block, first: next.to_u32(), rows })
+        next += rows.to_u64()
+    }
+    if next != count { fail damaged("record index rows") }
+    let slots = Vec.with_capacity<u16>(count)
+    for i in 0..count { slots.push(std.bytes.load_u16_le(b, 4 + n * 8 + i * 2)) }
+    for g in groups { for i in g.first.to_u64() + 1..g.first.to_u64() + g.rows.to_u64() { if slots[i] <= slots[i - 1] { fail damaged("record index slots") } } }
+    Numbers { groups, slots }
+}
+
+/// The place of a record in rising order.
+pub fn Numbers.find(n: Numbers, r: norma.core.RecNo) -> Option<u64> {
+    let block = r.block()
+    let slot = r.slot().to_u16()
+    let lo: u64 = 0
+    let hi: u64 = n.groups.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if n.groups[mid].block < block { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n.groups.len() || n.groups[lo].block != block { return .None }
+    let from = n.groups[lo].first.to_u64()
+    let to = from + n.groups[lo].rows.to_u64()
+    // Most blocks are full or nearly so. Then the row is close to where a full block would have it.
+    let first = n.slots[from]
+    if slot < first { return .None }
+    let guess = from + (slot - first).to_u64()
+    if guess < to && n.slots[guess] == slot { return .Some(guess) }
+    let a = from
+    let b = std.num.min(to, guess + 1)
+    while a < b {
+        let mid = (a + b) / 2
+        if n.slots[mid] < slot { a = mid + 1 } else { b = mid }
+    }
+    if a < to && n.slots[a] == slot { .Some(a) } else { .None }
+}
+
+pub fn Numbers.to_vec(n: Numbers) -> Vec<norma.core.RecNo> {
+    let out = Vec.with_capacity<norma.core.RecNo>(n.slots.len())
+    for g in n.groups { for i in g.first.to_u64()..g.first.to_u64() + g.rows.to_u64() { out.push(norma.core.RecNo.at(g.block, n.slots[i].to_u32())) } }
+    out
+}
+
+/// The position that the index of a codes part gives for the record in place `i`.
+priv fn position_in(index: [u8], count: u64, i: u64) -> u32 requires i < count && index.len() >= count * 4 { std.bytes.load_u32_le(index, index.len() - count * 4 + i * 4) }
+
+// ---- Codes ----
+
+/// A record's code, before it is laid out in a block.
+pub struct Coded { pub rec: norma.core.RecNo, pub factor: f32, pub offset: f32, pub bits: Vec<u8> }
+
+/// Codes `x` against its centre. `turned` and `turned_centre` are both after the rotation.
+pub fn code(rec: norma.core.RecNo, x: [f32], centre: [f32], turned: [f32], turned_centre: [f32], distance: norma.core.Distance) -> Coded
+    requires x.len() == centre.len() && x.len() == turned.len() && x.len() == turned_centre.len() && x.len() % 128 == 0
+    ensures { r => r.bits.len() * 8 == x.len() }
+{
+    let bits: Vec<u8> = Vec.filled(x.len() / 8, 0)
+    let square: f64 = 0.0
+    let along: f64 = 0.0
+    let signs: f64 = 0.0
+    for j in 0..x.len() {
+        let v = (turned[j] - turned_centre[j]).to_f64()
+        let c = turned_centre[j].to_f64()
+        square += v * v
+        if v > 0.0 { bits[j / 8] |= 1u8 << (j % 8).to_u8(); along += v; signs += c } else { along -= v; signs -= c }
+    }
+    let factor = if along > 1e-30 { square / along } else { 0.0 }
+    let rest = norma.vector.kernels.dot_f32(x, centre).to_f64() - norma.vector.kernels.dot_f32(centre, centre).to_f64()
+    Coded { rec, factor: factor.to_f32(), offset: (rest - factor * signs + bias_of(x, distance).to_f64()).to_f32(), bits }
+}
+
+/// The record in lane `i` of a block, or `None` for damaged bytes.
+@inline
+pub fn record_at(block: [u8], i: u64) -> norma.core.RecNo requires i < 32 && block.len() >= 192 {
+    norma.core.RecNo.at(std.bytes.load_u32_le(block, i * 4), std.bytes.load_u16_le(block, 128 + i * 2).to_u32())
+}
+
+pub fn read_code(block: [u8], lane: u64) -> Coded requires lane < 32 && block.len() > 448 && (block.len() - 448) % 32 == 0 {
+    let bits: Vec<u8> = Vec.with_capacity((block.len() - BLOCK_HEAD) / 32)
+    for m in 0..(block.len() - BLOCK_HEAD) / 32 { bits.push(block[BLOCK_HEAD + m * 32 + lane]) }
+    Coded { rec: record_at(block, lane), factor: std.f32.from_bits(std.bytes.load_u32_le(block, 192 + lane * 4)), offset: std.f32.from_bits(std.bytes.load_u32_le(block, 320 + lane * 4)), bits }
+}
+
+/// What all codes of one part have in common.
+@derive(Copy, Eq, Show)
+pub struct CodeForm { pub distance: norma.core.Distance, pub rotation: u16, pub seed: u64, pub width: u32 }
+
+/// Lays out a codes part. Clusters rise strictly, none is empty, and no record comes twice.
+pub fn codes_part(space: str, shard: norma.core.ShardNo, form: CodeForm, clusters: [(norma.core.ClusterNo, Vec<Coded>)]) -> norma.core.BuiltPart requires clusters.len() > 0 {
+    let width = form.width.to_u64()
+    let b = std.bytes.Bytes.new()
+    let runs: Vec<Run> = []
+    let placed: Vec<(norma.core.RecNo, u32)> = []
+    let blocks: u64 = 0
+    for c in clusters {
+        let at = b.len()
+        let k: u64 = 0
+        assert c.1.len() > 0 && (runs.len() == 0 || runs[runs.len() - 1].cluster.n < c.0.n)
+        while k < c.1.len() {
+            let n = std.num.min(32, c.1.len() - k)
+            for i in 0u64..32 { b.push_u32_le(if i < n { c.1[k + i].rec.block() } else { 0 }) }
+            for i in 0u64..32 { b.push_u16_le(if i < n { c.1[k + i].rec.slot().to_u16() } else { 0 }) }
+            for i in 0u64..32 { b.push_u32_le(if i < n { c.1[k + i].factor.to_bits() } else { 0 }) }
+            for i in 0u64..32 { b.push_u32_le(if i < n { c.1[k + i].offset.to_bits() } else { 0 }) }
+            for m in 0..width / 8 { for i in 0u64..32 { b.push_byte(if i < n { c.1[k + i].bits[m] } else { 0 }) } }
+            for i in 0..n { placed.push((c.1[k + i].rec, (blocks * 32 + i).to_u32())) }
+            blocks += 1
+            k += 32
+        }
+        runs.push(Run { cluster: c.0, count: c.1.len().to_u32(), bytes: section_of(b, at, b.len() - at) })
+    }
+    placed.sort_unstable_by { (x: (norma.core.RecNo, u32), y: (norma.core.RecNo, u32)) -> std.Ordering => x.0.cmp(y.0) }
+    let recs = [p.0 for p in placed]
+    let positions = [p.1 for p in placed]
+    let at = b.len()
+    push_index(recs, positions, mut b)
+    let index = section_of(b, at, b.len() - at)
+    let only: Option<norma.core.ClusterNo> = if clusters.len() == 1 { .Some(clusters[0].0) } else { .None }
+    let dir = CodesDir { version: VERSION, codec: .Bits1, distance: form.distance, rotation: form.rotation, seed: form.seed, width: form.width, count: recs.len().to_u32(), runs, index }
+    finish_part(.VectorCodes, shard, space, recs, only, dir, move b)
+}
+
+/// Appends the directory. The worker shifts its section past the envelope.
+priv fn finish_part<D: bind.Pack>(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, recs: [norma.core.RecNo], cluster: Option<norma.core.ClusterNo>, dir: D, move b: std.bytes.Bytes) -> norma.core.BuiltPart requires recs.len() > 0 {
+    let at = b.len()
+    let d: buf<u8> = std.buf.new()
+    bind.Pack.pack(dir, mut d)
+    b.push_bytes(d.view_of())
+    let directory = norma.core.Section { at, len: b.len() - at, crc: std.hash.crc32(b.view_of()[at..b.len()]) }
+    norma.core.BuiltPart { kind, shard, bytes: std.bytes.Bytes.into_vec(move b), directory, rows: recs.len(), first: recs[0], last: recs[recs.len() - 1], cluster, space: space.clone() }
+}
+
+/// Reads and checks the directory of a codes part.
+pub fn open_codes(b: [u8]) -> CodesDir fails { norma.core.Damaged } {
+    let d: CodesDir = norma.core.unpack(b)?
+    if d.version != VERSION || d.codec != .Bits1 || d.rotation != ROTATION { fail damaged("codes: unknown version or codec") }
+    if d.width == 0 || d.width > 16384 || d.width % 128 != 0 { fail damaged("codes width") }
+    let sum: u64 = 0
+    for i in 0..d.runs.len() {
+        let r = d.runs[i]
+        if r.count == 0 || r.bytes.len != blocks_for(r.count.to_u64()) * block_bytes(d.width.to_u64()) { fail damaged("codes run length") }
+        if i > 0 && r.cluster.n <= d.runs[i - 1].cluster.n { fail damaged("codes run order") }
+        sum += r.count.to_u64()
+    }
+    if sum != d.count.to_u64() { fail damaged("codes count") }
+    d
+}
+
+/// Lanes of every block that a mask hides: a bit per entry, counted over the whole part.
+pub fn dead_lanes(d: CodesDir, index: [u8], mask: [norma.core.RecNo]) -> Vec<u32> fails { norma.core.Damaged } {
+    let blocks: u64 = 0
+    for r in d.runs { blocks += blocks_for(r.count.to_u64()) }
+    let dead: Vec<u32> = Vec.filled(blocks, 0)
+    if mask.len() == 0 { return dead }
+    let n = d.count.to_u64()
+    let numbers = Numbers.read(index, n, true)?
+    for r in mask {
+        // Masks are by record, and one may name a record that has no vector in this space.
+        let .Some(i) = numbers.find(r) else { continue }
+        let p = position_in(index, n, i)
+        if p.to_u64() / 32 >= blocks { fail damaged("codes position") }
+        dead[p.to_u64() / 32] |= 1u32 << (p % 32)
+    }
+    dead
+}
+
+/// Lanes of block `k` of a run that hold a record at all.
+@inline
+pub fn used_lanes(count: u32, k: u64) -> u32 requires k < 134217728 {
+    let before = k * 32
+    if before >= count.to_u64() { return 0 }
+    let left = count.to_u64() - before
+    if left >= 32 { std.u32.MAX } else { (1u32 << left.to_u32()) - 1 }
+}
+
+// ---- Rows ----
+
+/// Lays out rows by record number. `rows` holds one stored row per record, in the same order.
+pub fn rows_part(kind: norma.core.PartKind, space: str, shard: norma.core.ShardNo, codec: norma.core.Codec, distance: norma.core.Distance, width: u32, recs: [norma.core.RecNo], rows: [u8]) -> norma.core.BuiltPart
+    requires recs.len() > 0 && width > 0 && width <= 16384 && (codec == .Int8 || codec == .Float16)
+{
+    let size = row_bytes(codec, width.to_u64()) ?? 1
+    assert rows.len() == recs.len() * size
+    let page_rows = std.num.max(1, PAGE_BYTES / size)
+    let b = std.bytes.Bytes.with_capacity(rows.len() + recs.len() * 3 + 4096)
+    b.push_bytes(rows)
+    let pages: Vec<u32> = []
+    let at: u64 = 0
+    while at < rows.len() {
+        let end = std.num.min(rows.len(), at + page_rows * size)
+        pages.push(std.hash.crc32(rows[at..end]))
+        at = end
+    }
+    push_index(recs, [], mut b)
+    let index = section_of(b, rows.len(), b.len() - rows.len())
+    let dir = RowsDir { version: VERSION, codec, distance, width, count: recs.len().to_u32(), page_rows: page_rows.to_u32(), pages, index }
+    finish_part(kind, shard, space, recs, .None, dir, move b)
+}
+
+pub fn open_rows(b: [u8]) -> RowsDir fails { norma.core.Damaged } {
+    let d: RowsDir = norma.core.unpack(b)?
+    if d.version != VERSION { fail damaged("rows: unknown version") }
+    if d.width == 0 || d.width > 16384 || d.width % 128 != 0 { fail damaged("rows width") }
+    if row_bytes(d.codec, d.width.to_u64()) is .None { fail damaged("rows: unknown codec") }
+    if d.page_rows == 0 || (d.count.to_u64() + d.page_rows.to_u64() - 1) / d.page_rows.to_u64() != d.pages.len() { fail damaged("rows pages") }
+    d
+}
+
+pub fn RowsDir.row_size(d: RowsDir) -> u64 { row_bytes(d.codec, d.width.to_u64()) ?? 1 }
+
+/// The page that holds row `i`, and where the row begins in it.
+@inline
+pub fn RowsDir.place(d: RowsDir, i: u64) -> (norma.core.Section, u64) requires i < d.count.to_u64() && d.page_rows > 0 && d.width <= 16384 {
+    let size = d.row_size()
+    let per = d.page_rows.to_u64()
+    let page = i / per
+    let rows = std.num.min(per, d.count.to_u64() - page * per)
+    (norma.core.Section { at: norma.core.ENVELOPE_LEN + page * per * size, len: rows * size, crc: d.pages[page] }, i % per * size)
+}

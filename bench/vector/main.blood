@@ -1,0 +1,73 @@
+/// Gate A as a program. It builds the index through the same calls as the worker, and searches
+/// through the same service as the query engine.
+///
+/// ```text
+/// gate tune  X.f32 DIMS ROWS Q.f32 TUNE TEST      tries settings on the first TUNE queries
+/// gate test  X.f32 DIMS ROWS Q.f32 TUNE TEST      runs the TEST queries after those
+/// gate churn X.f32 DIMS ROWS Q.f32 TUNE TEST random|drift
+///            replaces 30% of ROWS by the rows after them in 100 steps, and measures before, after
+///            and after a rebuild
+/// ```
+namespace norma.bench.vector
+
+const BATCH: u64 = 50000
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") ?? () }
+
+/// Vectors in a file of little-endian float32.
+struct File { bytes: view std.ReadMap, dims: u64 }
+fn vector_at(f: File, i: u64) -> Vec<f32> {
+    let b = f.bytes.view_of()
+    [std.f32.from_bits(std.bytes.load_u32_le(b, (i * f.dims + j) * 4)) for j in 0..f.dims]
+}
+
+fn settings_for(dims: u64) -> norma.core.Settings {
+    let s = norma.core.Settings.new(true)
+    s.spaces.push(norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: dims.to_u32(), distance: .Cosine })
+    s
+}
+
+fn rows_of(f: File, ids: [u64]) -> Vec<norma.core.Row> needs { std.tasks.Tasks } { std.tasks.par_map(ids) { i => norma.vector.lab.row(norma.core.RecNo.of(i), "v", vector_at(f, i)) } }
+
+fn prepared_rows(f: File, from: u64, count: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let w = norma.vector.padded(f.dims.to_u32())
+    let out: Vec<f32> = Vec.filled(count * w, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, w * 256) { chunk, mut part =>
+        for i in 0..part.len() / w { norma.vector.prepare(vector_at(f, from + chunk * 256 + i), .Cosine, mut part[i * w..(i + 1) * w]) }
+    }
+    out
+}
+
+struct Totals { jobs: u64, moved: u64 }
+
+/// Folds rows in batches, and runs cluster jobs after each one, as the worker would.
+fn add(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shelf>>, f: File, ids: [u64], batch: u64, jobs: bool, mut t: Totals) needs { norma.core.VectorClusters, std.tasks.Tasks } fails { norma.core.BuildError, norma.core.IndexError } {
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = std.num.min(ids.len(), at + batch)
+        l.fold(shelf, rows_of(f, ids[at..end]), [])?
+        if jobs { t.jobs += l.settle(shelf, "v", 100000)? }
+        at = end
+    }
+}
+
+/// Builds an index over these rows from nothing.
+fn create(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shelf>>, f: File, ids: [u64]) needs { norma.core.VectorClusters, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { norma.core.BuildError, norma.core.IndexError } {
+    let t0 = std.perf.now_ns()
+    let s = l.view.settings
+    let want = ids.len() / s.cluster_size.to_u64() * s.vectors.train_per_cluster.to_u64()
+    let rng = std.rand.seeded(s.vectors.seed)
+    let sample: Vec<u64> = []
+    for i in 0..ids.len() { if rng.below(ids.len() - i) < want - sample.len() { sample.push(ids[i]) } }
+    // As many clusters as the whole set needs, not just the sample.
+    let founding = s.clone()
+    founding.cluster_size = std.num.max(1, s.vectors.train_per_cluster)
+    l.view.clusters = norma.core.VectorClusters.found("v", rows_of(f, sample), norma.core.ClusterNo.of(l.next_cluster), founding)?
+    l.next_cluster += l.view.clusters.len()
+    say("trained ${l.view.clusters.len()} clusters, seconds=${(std.perf.now_ns() - t0) / 1000000000}")
+    let t = Totals { jobs: 0, moved: 0 }
+    add(mut l, shelf, f, ids, BATCH, false, mut t)?
+    let jobs = l.settle(shelf, "v", 100000)?
+    for kind in [norma.core.PartKind.VectorCodes, .VectorMiddle, .VectorExact] { l.merge(shelf, kind)? }
+    say("built ${ids.len()} rows, clusters=${l.view.clusters.len()} jobs=$jobs seconds=${(std.perf.now_ns() - t0) / 1000000000}")
+}

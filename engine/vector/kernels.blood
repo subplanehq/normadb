@@ -1,0 +1,158 @@
+/// The inner loops of vector search. Everything reads little-endian bytes in place, so a stored
+/// object needs no decoding before it is searched.
+///
+/// Lengths are multiples of `TILE`. Each loop cuts its inputs to one tile first, which lets the
+/// compiler prove every load in range and leaves one check per tile.
+namespace norma.vector.kernels
+
+/// Vectors are padded with zeros to a multiple of this many dimensions.
+pub const TILE: u64 = 32
+
+/// Records per block of codes.
+pub const LANES: u64 = 32
+
+/// The largest magnitude a query may use in `dot_i8`, so that a sum of `dims` products with an
+/// 8-bit value stays inside 32 signed bits.
+pub fn query_limit(dims: u64) -> u64
+    requires dims > 0 && dims <= 16384
+    ensures { r => r >= 1 && r <= 8191 && r * 127 * dims <= 2147483647 }
+{
+    std.num.min(8191, 2147483647 / (127 * dims))
+}
+
+/// Product of two float vectors.
+@overflow(wrap) @inline
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() && a.len() % 32 == 0 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i..i + 32]
+        let y = b[i..i + 32]
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 0), std.simd.f32x8.load_slice(y, 0), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 8), std.simd.f32x8.load_slice(y, 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 16), std.simd.f32x8.load_slice(y, 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 24), std.simd.f32x8.load_slice(y, 24), s3)
+        i += 32
+    }
+    std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+}
+
+/// Product of a float query and a stored float16 row.
+@overflow(wrap) @inline
+pub fn dot_f16(q: [f32], row: [u8]) -> f32 requires row.len() == q.len() * 2 && q.len() % 32 == 0 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i < q.len() {
+        let x = q[i..i + 32]
+        let y = row[i * 2..i * 2 + 64]
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 0), std.simd.f16x8.to_f32(std.simd.f16x8.load(y, 0)), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 8), std.simd.f16x8.to_f32(std.simd.f16x8.load(y, 16)), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 16), std.simd.f16x8.to_f32(std.simd.f16x8.load(y, 32)), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, 24), std.simd.f16x8.to_f32(std.simd.f16x8.load(y, 48)), s3)
+        i += 32
+    }
+    std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+}
+
+/// Product of a 16-bit query, limited by `query_limit`, and a stored 8-bit row.
+@overflow(wrap) @inline
+pub fn dot_i8(q: [i16], row: [u8]) -> i32 requires row.len() == q.len() && q.len() % 32 == 0 {
+    let s0 = std.simd.i32x8.splat(0)
+    let s1 = s0
+    let i: u64 = 0
+    while i < q.len() {
+        let x = q[i..i + 32]
+        let y = row[i..i + 32]
+        s0 = s0 + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(y, 0)), std.simd.i16x16.load_slice(x, 0))
+        s1 = s1 + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(y, 16)), std.simd.i16x16.load_slice(x, 16))
+        i += 32
+    }
+    std.simd.i32x8.reduce_add(s0 + s1)
+}
+
+/// The same 32 bytes read as sixteen 16-bit lanes.
+@inline priv fn wide(v: simd<u8, 32>) -> simd<u16, 16> {
+    let bytes = std.simd.u8x32.to_array(v)
+    std.simd.u16x16.load(bytes, 0)
+}
+
+/// Adds up the lookup table for the 32 records of one block.
+///
+/// `codes` holds 32 bytes per 8 code bits: byte `r` of row `m` is bits `8m..8m+8` of record `r`.
+/// `lut` holds two 16-entry tables per row, for the low and the high four bits. Every total must
+/// fit 16 bits, which `build_lookup` guarantees. `out` gets one total per record.
+@overflow(wrap)
+pub fn scan_block(codes: [u8], lut: [u8], mut out: [u16]) requires codes.len() == lut.len() && codes.len() % 128 == 0 && out.len() == 32 {
+    let low4 = std.simd.u8x32.splat(15)
+    let even = std.simd.u16x16.splat(0)
+    let odd = std.simd.u16x16.splat(0)
+    let at: u64 = 0
+    while at < codes.len() {
+        let c4 = codes[at..at + 128]
+        let t4 = lut[at..at + 128]
+        for k in 0u64..4 {
+            let c = std.simd.u8x32.load(c4, k * 32)
+            let t = std.simd.u8x32.load(t4, k * 32)
+            let lo = std.simd.u8x32.swizzle(both(t, 0), c & low4)
+            let hi = std.simd.u8x32.swizzle(both(t, 1), (c >> std.simd.u8x32.splat(4)) & low4)
+            let a = wide(lo)
+            let b = wide(hi)
+            let eight = std.simd.u16x16.splat(8)
+            even = even + a + b
+            odd = odd + (a >> eight) + (b >> eight)
+        }
+        at += 128
+    }
+    even = even - (odd << std.simd.u16x16.splat(8))
+    let e = std.simd.u16x16.to_array(even)
+    let o = std.simd.u16x16.to_array(odd)
+    for i in 0u64..16 {
+        out[i * 2] = e[i]
+        out[i * 2 + 1] = o[i]
+    }
+}
+
+/// One 16-byte half of `t`, repeated in both halves.
+@inline priv fn both(t: simd<u8, 32>, half: u64) -> simd<u8, 32> {
+    let a = std.simd.u8x32.to_array(t)
+    let h = half * 16
+    std.simd.u8x32.from_array([
+        a[h], a[h + 1], a[h + 2], a[h + 3], a[h + 4], a[h + 5], a[h + 6], a[h + 7], a[h + 8], a[h + 9], a[h + 10], a[h + 11], a[h + 12], a[h + 13], a[h + 14], a[h + 15],
+        a[h], a[h + 1], a[h + 2], a[h + 3], a[h + 4], a[h + 5], a[h + 6], a[h + 7], a[h + 8], a[h + 9], a[h + 10], a[h + 11], a[h + 12], a[h + 13], a[h + 14], a[h + 15],
+    ])
+}
+
+pub fn bench_dot_i8(mut b: std.perf.Bencher) -> u64 {
+    let q: Vec<i16> = Vec.filled(1024, 3)
+    let r: Vec<u8> = Vec.filled(1024, 7)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(dot_i8(q, r).to_u64()).black_box() }
+    acc
+}
+pub fn bench_dot_f16(mut b: std.perf.Bencher) -> u64 {
+    let q: Vec<f32> = Vec.filled(1024, 1.0)
+    let r: Vec<u8> = Vec.filled(2048, 60)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(dot_f16(q, r).to_bits().to_u64()).black_box() }
+    acc
+}
+pub fn bench_dot_f32(mut b: std.perf.Bencher) -> u64 {
+    let q: Vec<f32> = Vec.filled(1024, 1.0)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(dot_f32(q, q).to_bits().to_u64()).black_box() }
+    acc
+}
+pub fn bench_scan_block(mut b: std.perf.Bencher) -> u64 {
+    let c: Vec<u8> = Vec.filled(4096, 0x5a)
+    let t: Vec<u8> = Vec.filled(4096, 9)
+    let out: Vec<u16> = Vec.filled(32, 0)
+    let acc: u64 = 0
+    while b.step() { scan_block(c, t, mut out); acc = acc.wrapping_add(out[3].to_u64()).black_box() }
+    acc
+}
