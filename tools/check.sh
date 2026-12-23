@@ -1,5 +1,5 @@
 #!/bin/sh
-# What CI runs. Name packages to check fewer: tools/check.sh engine/core
+# Run this before every merge into main: there is no CI. Name packages to check fewer: tools/check.sh engine/core
 # Cold and without cached verdicts, because rebuilds in Blood 0.0.19 can keep old code.
 set -eu
 cd "$(dirname "$0")/.."
