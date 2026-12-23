@@ -10,3 +10,5 @@ pub const IDS_PER_PAGE: u64 = 65_536
 pub const IDS_IN_ROOT: u64 = 64
 /// Entries in the tail, however small. More would make every root write slow.
 pub const TAIL_ENTRIES: u64 = 512
+/// Longer lists of restricted, condemned or purged things move to pages.
+pub const LIST_IN_ROOT: u64 = 64
