@@ -1,0 +1,47 @@
+namespace norma.api
+
+pub fn why(code: norma.core.Code, field: str) -> str {
+    let (_, name, _) = code.wire()
+    "$name $field"
+}
+
+priv fn reads(body: str) -> str {
+    try {
+        let d = std.bytes.of_str(body)
+        let m = place(d)?.members(d, ["a"])?
+        let a = m.must(d, "a")?
+        let n = a.members(d, ["b"])?
+        let b = n.must(d, "b")?.items(d, 3)?
+        let c: Vec<str> = []
+        for x in b { c.push("${x.count(d)?}") }
+        std.text.join(c, "+")
+    } catch { norma.core.Fault { code, field, .. } => why(code, field) }
+}
+
+test "each mistake names its place" {
+    assert reads("{\"a\":{\"b\":[1,2]}}") == "1+2"
+    assert reads("{\"a\":{\"b\":[1,\"x\"]}}") == "bad_request a.b[1]"
+    assert reads("{\"a\":{\"b\":[1],\"z\":1}}") == "unknown_field a.z"
+    assert reads("{\"a\":{\"b\":[]},\"a\":1}") == "bad_json a"
+    assert reads("{\"a\":{\"b\":null}}") == "bad_request a.b"
+    assert reads("{\"a\":{\"b\":[1,2,3,4]}}") == "limit_exceeded a.b"
+    assert reads("{\"a\":{\"b\":[1]}} x") == "bad_json "
+    assert reads("{\"a\":") == "bad_json "
+    assert reads("[]") == "bad_request "
+}
+
+test "times go both ways, also before 1970" {
+    for t in ["2026-12-23T22:36:44Z", "1969-12-31T23:59:59.5Z", "2025-01-01T00:00:00.000001Z"] {
+        let d = std.bytes.of_str("\"$t\"")
+        assert time_text(place(d)?.time(d)?) == t
+    }
+    assert place(b"\"2026-01-01T00:00:00Z\"")?.time(b"\"2026-01-01T00:00:00Z\"")? == 1_767_225_600_000_000
+}
+
+test "vectors come as numbers or as base64" {
+    // 1.0, -2.5
+    assert place(b"[1, -2.5]")?.floats(b"[1, -2.5]", 4)? == [1.0, -2.5]
+    assert place(b"\"AACAPwAAIMA=\"")?.floats(b"\"AACAPwAAIMA=\"", 4)? == [1.0, -2.5]
+    assert (try place(b"\"AACAPwAA\"")?.floats(b"\"AACAPwAA\"", 4)).is_err()
+    assert (try place(b"[1,2,3]")?.floats(b"[1,2,3]", 2)).is_err()
+}

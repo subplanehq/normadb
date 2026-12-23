@@ -1,0 +1,57 @@
+namespace norma.api
+
+const ALL: norma.query.Include = norma.query.Include { vectors: true }
+
+priv fn back(line: str) -> str {
+    try { record_json(read_record(place(std.bytes.of_str(line))?, std.bytes.of_str(line), "")?, ALL) }
+    catch { norma.core.Fault { code, field, .. } => why(code, field) }
+}
+
+test "a record that is written and read again is the same" {
+    for line in [
+        "{\"id\":\"Person/ann\",\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"ann\",\"aliases\":[\"A. Li\"],\"properties\":{\"age\":41,\"name\":\"Ann \\\"Li\\\"\",\"tags\":[\"a\",\"b\"],\"x\":0.5},\"source\":{\"uri\":\"s3://x\",\"document\":\"Document/1\"},\"confidence\":0.97,\"valid_from\":\"2025-01-01T00:00:00Z\",\"acl\":\"staff\",\"vectors\":{\"text\":{\"values\":\"AACAPwAAIMA=\",\"model\":\"m\"}}}",
+        "{\"id\":\"Passage/r-7#12\",\"kind\":\"passage\",\"type\":\"Passage\",\"key\":\"r-7#12\",\"text\":\"grüße\",\"document\":\"Document/1\",\"position\":-3,\"mentions\":[\"Person/ann\"],\"properties\":{},\"sparse\":{\"s\":{\"indices\":[1,7],\"weights\":\"AACAPwAAgD8=\"}},\"tokens\":{\"t\":{\"values\":\"AACAPwAAIMA=\",\"count\":2}}}",
+        "{\"id\":\"~works_at/Person%2Fann/Company%2Facme/2024\",\"kind\":\"relation\",\"type\":\"works_at\",\"from\":\"Person/ann\",\"to\":\"Company/acme\",\"qualifier\":\"2024\",\"properties\":{}}",
+    ] { assert back(line) == line }
+}
+
+test "records with mistakes are refused" {
+    assert back("{\"kind\":\"entity\",\"type\":\"P\"}") == "bad_request "
+    assert back("{\"kind\":\"entity\",\"type\":\"P\",\"key\":\"a\",\"text\":\"x\"}") == "unknown_field text"
+    assert back("{\"kind\":\"entity\",\"type\":\"P\",\"key\":\"a\",\"id\":\"P/b\"}") == "bad_id key"
+    assert back("{\"kind\":\"entity\",\"type\":\"P\",\"key\":\"a\",\"properties\":{\"x\":[1,\"a\"]}}") == "bad_request properties.x"
+    assert back("{\"kind\":\"thing\",\"type\":\"P\",\"key\":\"a\"}") == "bad_request kind"
+    assert back("{\"kind\":\"relation\",\"type\":\"r\",\"from\":\"A/1\",\"to\":\"B/2\",\"id\":\"~r/A%2F1/B%2F3\"}") == "bad_id id"
+    assert back("{\"kind\":\"entity\",\"type\":\"P\",\"key\":\"a\",\"valid_from\":\"2025-01-02T00:00:00Z\",\"valid_to\":\"2025-01-01T00:00:00Z\"}") == "bad_request valid_to"
+}
+
+const REQUEST: str = "0123456789abcdef"
+
+priv fn write_of(base: str, operations: str) -> norma.core.Write fails { norma.core.Fault } {
+    read_write(std.bytes.of_str("{\"request_id\":\"$REQUEST\"$base,\"operations\":[$operations]}"))?
+}
+
+test "a retry with a newer base is the same write, and other content isn't" {
+    let put = "{\"op\":\"put\",\"record\":{\"kind\":\"entity\",\"type\":\"P\"}}"
+    let a = write_of("", put)?
+    let b = write_of(",\"base\":7", put)?
+    let c = write_of(",\"branch\":\"dev\"", put)?
+    assert a.digest == b.digest && a.digest != c.digest && b.base is .Some(_)
+    // The record without a key is named after the request and its position.
+    if a.operations[0] is .Put(r) { assert r.id.text() == "P/$REQUEST.0" } else { assert false }
+}
+
+test "patches: null and unset remove, and only known fields" {
+    let w = write_of("", "{\"op\":\"patch\",\"id\":\"P/a\",\"set\":{\"properties\":{\"x\":null,\"y\":2},\"acl\":\"staff\"},\"unset\":[\"source\"]}")?
+    if w.operations[0] is .Patch { set, unset, .. } { assert set.len() == 2 && unset.len() == 2 && unset[1] == "properties.x" } else { assert false }
+    assert (try { let _ = write_of("", "{\"op\":\"patch\",\"id\":\"P/a\",\"unset\":[\"text\"]}")?; "" } catch { norma.core.Fault { code, field, .. } => why(code, field) }) == "bad_request operations[0].unset[0]"
+}
+
+test "imports name the bad line, or skip it" {
+    let body = std.bytes.of_str("{\"kind\":\"entity\",\"type\":\"P\",\"key\":\"a\"}\r\n\n{\"kind\":\"entity\"}\n{\"op\":\"delete\",\"id\":\"P/b\"}")
+    let request = request_id(REQUEST, "")?
+    let i = read_import(body, request, "main", .Durable, .None, true)?
+    assert i.lines == 4 && i.write.operations.len() == 2 && i.rejected.len() == 1 && i.rejected[0].line == 3
+    assert i.lines_of == [1, 4]
+    assert (try { let _ = read_import(body, request, "main", .Durable, .None, false)?; "" } catch { norma.core.Fault { code, field, .. } => why(code, field) }) == "bad_request line 3: type"
+}

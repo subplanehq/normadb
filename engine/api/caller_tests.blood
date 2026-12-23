@@ -1,0 +1,68 @@
+namespace norma.api
+
+priv fn key(names_callers: bool) -> Key {
+    Key { name: "proxy", digest: std.crypto.sha256(std.bytes.of_str("secret")).to_vec(), rights: Rights {}.with(.Read).with(.Write), namespaces: ["acme"], names_callers }
+}
+
+priv fn who(headers: str) -> Caller fails { norma.core.Fault } { identify(key(true), Identity.read(headers)?)? }
+
+priv fn refused(headers: str) -> Option<norma.core.Code> { try { let _ = who(headers)?; .None } catch { norma.core.Fault { code, .. } => .Some(code) } }
+
+test "a proxy names a person, sorted groups and fewer rights" {
+    let c = who("Host: x\r\nX-Norma-User: Ann%20Li\r\nx-norma-groups: staff,b%2Cc,staff\r\nX-Norma-Groups-Count: 3\r\nX-Norma-Rights: read, purge\r\n")?
+    assert c.user == .Some("Ann Li")
+    assert c.groups == .Some(["b,c", "staff"])
+    assert c.rights.names() == ["read"]
+    assert c.covers("acme") && !c.covers("other")
+}
+
+test "a list that was shortened, doubled or misspelled is refused" {
+    assert refused("X-Norma-Groups: a,b\r\nX-Norma-Groups-Count: 3\r\n") == .Some(.GroupsMismatch)
+    assert refused("X-Norma-Groups: a\r\nX-Norma-Groups: b\r\n") == .Some(.BadRequest)
+    assert refused("X-Norma-Group: a\r\n") == .Some(.UnknownField)
+    assert refused("X-Norma-Groups-Count: 0\r\n") == .Some(.GroupsMismatch)
+    assert refused("X-Norma-Groups: a,,b\r\n") == .Some(.BadRequest)
+    assert refused("X-Norma-Rights: raed\r\n") == .Some(.BadRequest)
+}
+
+test "an empty list is in no group, and a missing list is refused where permissions are on" {
+    assert who("X-Norma-Groups: \r\n")?.groups_for(true)? == []
+    let c = who("Host: x\r\n")?
+    assert (try { let _ = c.groups_for(true)?; false } catch { norma.core.Fault { code, .. } => code == .GroupsRequired })
+    assert c.groups_for(false)? == []
+}
+
+test "more groups than the limit are refused, never cut" {
+    let many: Vec<str> = []
+    for i in 0u64..1001 { many.push("g$i") }
+    assert (try { let _ = clean_groups(move many)?; false } catch { norma.core.Fault { code, .. } => code == .TooManyGroups })
+}
+
+test "a key without the flag can't name a caller" {
+    assert (try { let _ = identify(key(false), Identity.read("X-Norma-Groups: a\r\n")?)?; false } catch { norma.core.Fault { code, .. } => code == .CallerNotAllowed })
+    assert identify(key(false), Identity.read("Host: x\r\n")?)?.groups == .None
+}
+
+test "only the right key is found" {
+    let keys = [key(true)]
+    assert find_key(keys, .Some("Bearer secret")) == .Some(0)
+    assert find_key(keys, .Some("Bearer Secret")) == .None
+    assert find_key(keys, .Some("secret")) == .None
+    assert find_key(keys, .None) == .None
+}
+
+test "headers never give a right that the key lacks" {
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let own = Rights {}
+        let asked = Rights {}
+        for (_, r) in RIGHTS {
+            if t.pick(2) == 0 { own = own.with(r) }
+            if t.pick(2) == 0 { asked = asked.with(r) }
+        }
+        let list = std.text.join(asked.names(), ",")
+        let got = own.both(try { Rights.parse(list)? } catch { _ => Rights.all() })
+        let ok = true
+        for (_, r) in RIGHTS { ok = ok && got.has(r) == (own.has(r) && asked.has(r)) }
+        ok
+    }
+}
