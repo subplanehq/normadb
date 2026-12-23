@@ -15,14 +15,16 @@ const LOOKUP_NS: i64 = 30_000_000_000
 
 /// An ontology without any types, for a branch that never got one.
 pub fn no_ontology() -> norma.ontology.Ontology {
-    let next = norma.core.Counters { next_record: 0, next_cluster: 0, next_branch: 0, next_job: 0, next_acl: 0, next_type: 1, next_relation: 1, next_property: 1 };
-    (try norma.ontology.compile_source("format = 1\n", norma.ontology.Names {}, mut next)).ok() ?? unreachable()
+    let next = norma.core.Counters { next_record: 0, next_cluster: 0, next_branch: 0, next_job: 0, next_acl: 0, next_type: 1, next_relation: 1, next_property: 1 }
+    let o = try norma.ontology.compile_source("format = 1\n", norma.ontology.Names {}, mut next)
+    assert o is .Ok(_)
+    match move o { .Ok(x) => move x, .Err(_) => no_ontology() }
 }
 
 pub fn load_folded(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.core.Settings) -> Folded needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
     let .Some(r) = at else { return Folded { manifest: .None, views: [], ontology: no_ontology() } }
     let bytes = norma.core.read_object(ns, r)?
-    let m = decode_object<norma.core.Manifest>(.Manifest, bytes)?
+    let m = norma.core.decode_object<norma.core.Manifest>(.Manifest, bytes)?
     let ontology = match m.ontology {
         .Some(o) => {
             let stored = norma.core.read_object(ns, o)?
