@@ -8,16 +8,16 @@ namespace norma.ontology
 /// declaring type requires the property, it is required.
 @derive(Eq, Show)
 pub struct Slot {
-    pub property: PropertyId
+    pub property: norma.core.PropNo
     pub required: bool
     /// The declaring types within which a value may appear once. Usually none or one.
-    pub unique_in: Vec<TypeId>
+    pub unique_in: Vec<norma.core.TypeNo>
 }
 
 /// A property. Its name means the same thing on every type and relation.
 @derive(Eq, Show)
 pub struct PropertyInfo {
-    pub id: PropertyId
+    pub id: norma.core.PropNo
     pub name: str
     pub value: ValueType
     pub many: bool
@@ -25,19 +25,19 @@ pub struct PropertyInfo {
 }
 
 pub struct NodeInfo {
-    pub id: TypeId
+    pub id: norma.core.TypeNo
     pub name: str
     pub kind: NodeKind
     pub is_abstract: bool
     /// This type and every type above it, in rising order.
-    pub ancestors: Vec<TypeId>
+    pub ancestors: Vec<norma.core.TypeNo>
     /// This type and every type below it, in rising order.
-    pub descendants: Vec<TypeId>
+    pub descendants: Vec<norma.core.TypeNo>
     pub slots: Vec<Slot>
 }
 
 pub struct RelationInfo {
-    pub id: RelationId
+    pub id: norma.core.RelationNo
     pub name: str
     /// Empty if there is none.
     pub inverse: str
@@ -53,26 +53,10 @@ pub struct RelationInfo {
     pub slots: Vec<Slot>
 }
 
-/// Which way to read a stored relation.
-@derive(Copy, Eq, Show)
-pub enum Direction {
-    /// From source to destination.
-    Out
-    /// From destination to source, as an inverse name asks.
-    In
-    /// Either way, for a symmetric relation.
-    Both
-}
-
-/// A relation name as a query uses it.
-@derive(Copy, Eq, Show)
-pub struct Step {
-    pub relation: RelationId
-    pub direction: Direction
-}
-
 /// A compiled ontology. It never changes. A new version is a new value.
 pub struct Ontology {
+    /// The schema file as it was written, with its comments.
+    pub source: str
     pub schema: Schema
     pub nodes: Vec<NodeInfo>
     pub relations: Vec<RelationInfo>
@@ -117,9 +101,9 @@ priv fn read_pos(table: Vec<u32>, n: u32) -> Option<u64> {
 /// namespace's counters. New names take new numbers, and `next` moves on.
 ///
 /// `next` changes only if the schema is valid.
-pub fn compile(move schema: Schema, known: Names, mut next: Counters) -> Ontology fails { Invalid } {
+priv fn compile(move schema: Schema, known: Names, mut next: norma.core.Counters) -> Ontology fails { Invalid } {
     let issues: Vec<Issue> = []
-    let counters: Counters = next
+    let counters: norma.core.Counters = next
     if schema.nodes.len() > MAX_NODE_TYPES { report(mut issues, "", "has more than $MAX_NODE_TYPES types") }
     if schema.relations.len() > MAX_RELATION_TYPES {
         report(mut issues, "relation", "has more than $MAX_RELATION_TYPES relations")
@@ -129,17 +113,17 @@ pub fn compile(move schema: Schema, known: Names, mut next: Counters) -> Ontolog
     // Numbers for the types.
     let type_at: Map<str, u64> = Map.new()
     let type_pos: Vec<u32> = []
-    let ids: Vec<TypeId> = []
+    let ids: Vec<norma.core.TypeNo> = []
     for i in 0..schema.nodes.len() {
         let name = schema.nodes[i].name.clone()
         if type_at.contains(name) {
             report(mut issues, node_path(schema.nodes[i]), "is declared twice")
         }
-        let id: TypeId = match known.types.lookup(name) {
+        let id: norma.core.TypeNo = match known.types.lookup(name) {
             .Some(have) => have,
             .None => {
-                let fresh = TypeId { n: counters.types }
-                counters.types += 1
+                let fresh = norma.core.TypeNo { n: counters.next_type }
+                counters.next_type += 1
                 fresh
             },
         }
@@ -189,7 +173,7 @@ pub fn compile(move schema: Schema, known: Names, mut next: Counters) -> Ontolog
         })
     }
     // Every ancestor pair read backwards. Going through types by rising number keeps each list sorted.
-    let sorted: Vec<TypeId> = ids.clone()
+    let sorted: Vec<norma.core.TypeNo> = ids.clone()
     sorted.sort()
     for id in sorted {
         let .Some(i) = read_pos(type_pos, id.n) else { continue }
@@ -206,11 +190,11 @@ pub fn compile(move schema: Schema, known: Names, mut next: Counters) -> Ontolog
         let path = dotted("relation", r.name)
         if relation_at.contains(r.name) { report(mut issues, path, "is declared twice, or is also an inverse name") }
         let at: u64 = relations.len()
-        let id: RelationId = match known.relations.lookup(r.name) {
+        let id: norma.core.RelationNo = match known.relations.lookup(r.name) {
             .Some(have) => have,
             .None => {
-                let fresh = RelationId { n: counters.relations }
-                counters.relations += 1
+                let fresh = norma.core.RelationNo { n: counters.next_relation }
+                counters.next_relation += 1
                 fresh
             },
         }
@@ -224,15 +208,24 @@ pub fn compile(move schema: Schema, known: Names, mut next: Counters) -> Ontolog
         }
         relations.push(compile_relation(r, id, path, nodes, type_at, properties, property_at, mut issues))
     }
+    if counters.next_type > MAX_NUMBER || counters.next_relation > MAX_NUMBER || counters.next_property > MAX_NUMBER {
+        report(mut issues, "", "the namespace has used up its $MAX_NUMBER numbers for names")
+    }
     if issues.len() > 0 { fail Invalid { issues } }
     next = counters
-    Ontology { schema, nodes, relations, properties, type_at, relation_at, property_at, type_pos, relation_pos, property_pos }
+    Ontology { source: "", schema, nodes, relations, properties, type_at, relation_at, property_at, type_pos, relation_pos, property_pos }
 }
 
-/// The first version of an ontology, in a namespace that has none.
-pub fn compile_first(move schema: Schema, mut next: Counters) -> Ontology fails { Invalid } {
-    compile(move schema, Names {}, mut next)?
+/// Compiles a schema file.
+pub fn compile_source(source: str, known: Names, mut next: norma.core.Counters) -> Ontology fails { Invalid } {
+    let o = compile(Schema.parse(source)?, known, mut next)?
+    o.source = source.clone()
+    o
 }
+
+/// The most type, relation or property numbers a namespace gives out. Sets of types have one bit
+/// per number, so this bounds their size.
+pub const MAX_NUMBER: u32 = 1_000_000
 
 priv fn resolve_parents(schema: Schema, type_at: Map<str, u64>, mut issues: Vec<Issue>) -> Vec<Vec<u64>> {
     let out: Vec<Vec<u64>> = []
@@ -307,17 +300,17 @@ priv fn parents_first(schema: Schema, parents: Vec<Vec<u64>>, mut issues: Vec<Is
 }
 
 /// The sorted ancestors of every type, itself included.
-priv fn close_upwards(ids: Vec<TypeId>, parents: Vec<Vec<u64>>, order: Vec<u64>, mut issues: Vec<Issue>) -> Vec<Vec<TypeId>> {
-    let out: Vec<Vec<TypeId>> = []
+priv fn close_upwards(ids: Vec<norma.core.TypeNo>, parents: Vec<Vec<u64>>, order: Vec<u64>, mut issues: Vec<Issue>) -> Vec<Vec<norma.core.TypeNo>> {
+    let out: Vec<Vec<norma.core.TypeNo>> = []
     for _ in ids { out.push([]) }
     let pairs: u64 = 0
     for i in order {
-        let all: Vec<TypeId> = [ids[i]]
+        let all: Vec<norma.core.TypeNo> = [ids[i]]
         for p in parents[i] {
             for a in out[p] { all.push(a) }
         }
         all.sort()
-        let mine: Vec<TypeId> = []
+        let mine: Vec<norma.core.TypeNo> = []
         for a in all {
             if mine.len() == 0 || mine[mine.len() - 1] != a { mine.push(a) }
         }
@@ -332,7 +325,7 @@ priv fn close_upwards(ids: Vec<TypeId>, parents: Vec<Vec<u64>>, order: Vec<u64>,
 }
 
 priv fn add_properties(
-    list: Vec<Property>, path: str, known: Names, mut counters: Counters,
+    list: Vec<Property>, path: str, known: Names, mut counters: norma.core.Counters,
     mut properties: Vec<PropertyInfo>, mut property_at: Map<str, u64>, mut property_pos: Vec<u32>,
     mut issues: Vec<Issue>,
 ) {
@@ -351,11 +344,11 @@ priv fn add_properties(
             }
             continue
         }
-        let id: PropertyId = match known.properties.lookup(p.name) {
+        let id: norma.core.PropNo = match known.properties.lookup(p.name) {
             .Some(have) => have,
             .None => {
-                let fresh = PropertyId { n: counters.properties }
-                counters.properties += 1
+                let fresh = norma.core.PropNo { n: counters.next_property }
+                counters.next_property += 1
                 fresh
             },
         }
@@ -366,10 +359,10 @@ priv fn add_properties(
 }
 
 /// Adds what one declaring type says about its properties.
-priv fn merge_slots(list: Vec<Property>, owner: TypeId, properties: Vec<PropertyInfo>, property_at: Map<str, u64>, mut slots: Vec<Slot>) {
+priv fn merge_slots(list: Vec<Property>, owner: norma.core.TypeNo, properties: Vec<PropertyInfo>, property_at: Map<str, u64>, mut slots: Vec<Slot>) {
     for p in list {
         let .Some(at) = property_at.lookup(p.name) else { continue }
-        let id: PropertyId = properties[at].id
+        let id: norma.core.PropNo = properties[at].id
         let found: Option<u64> = .None
         for i in 0..slots.len() {
             if slots[i].property == id { found = .Some(i) }
@@ -407,7 +400,7 @@ priv fn check_count(c: Count, side: str, path: str, mut issues: Vec<Issue>) {
 }
 
 priv fn compile_relation(
-    r: RelationType, id: RelationId, path: str, nodes: Vec<NodeInfo>, type_at: Map<str, u64>,
+    r: RelationType, id: norma.core.RelationNo, path: str, nodes: Vec<NodeInfo>, type_at: Map<str, u64>,
     properties: Vec<PropertyInfo>, property_at: Map<str, u64>, mut issues: Vec<Issue>,
 ) -> RelationInfo {
     let before: u64 = issues.len()
@@ -427,7 +420,7 @@ priv fn compile_relation(
         report(mut issues, dotted(path, "chain"), "can never take a second step, because no type is allowed in both from and to")
     }
     let slots: Vec<Slot> = []
-    merge_slots(r.properties, TypeId { n: 0 }, properties, property_at, mut slots)
+    merge_slots(r.properties, norma.core.TypeNo { n: 0 }, properties, property_at, mut slots)
     RelationInfo {
         id, name: r.name.clone(), inverse: r.inverse.clone(), symmetric: r.symmetric, chain: r.chain,
         weight: r.weight, from_types, to_types, outgoing: r.outgoing, incoming: r.incoming, slots,
@@ -436,35 +429,35 @@ priv fn compile_relation(
 
 // Lookups. All take constant time, except those that build a set.
 
-pub fn Ontology.type_id(o: Ontology, name: str) -> Option<TypeId> {
+pub fn Ontology.type_id(o: Ontology, name: str) -> Option<norma.core.TypeNo> {
     match o.type_at.lookup(name) {
         .Some(at) => .Some(o.nodes[at].id),
         .None => .None,
     }
 }
 
-pub fn Ontology.node(o: Ontology, id: TypeId) -> Option<view NodeInfo> {
+pub fn Ontology.node(o: Ontology, id: norma.core.TypeNo) -> Option<view NodeInfo> {
     match read_pos(o.type_pos, id.n) {
         .Some(at) => o.nodes.get_view(at),
         .None => .None,
     }
 }
 
-pub fn Ontology.relation(o: Ontology, id: RelationId) -> Option<view RelationInfo> {
+pub fn Ontology.relation(o: Ontology, id: norma.core.RelationNo) -> Option<view RelationInfo> {
     match read_pos(o.relation_pos, id.n) {
         .Some(at) => o.relations.get_view(at),
         .None => .None,
     }
 }
 
-pub fn Ontology.property(o: Ontology, id: PropertyId) -> Option<view PropertyInfo> {
+pub fn Ontology.property(o: Ontology, id: norma.core.PropNo) -> Option<view PropertyInfo> {
     match read_pos(o.property_pos, id.n) {
         .Some(at) => o.properties.get_view(at),
         .None => .None,
     }
 }
 
-pub fn Ontology.property_id(o: Ontology, name: str) -> Option<PropertyId> {
+pub fn Ontology.property_id(o: Ontology, name: str) -> Option<norma.core.PropNo> {
     match o.property_at.lookup(name) {
         .Some(at) => .Some(o.properties[at].id),
         .None => .None,
@@ -472,16 +465,21 @@ pub fn Ontology.property_id(o: Ontology, name: str) -> Option<PropertyId> {
 }
 
 /// The relation behind a name, and the way to read it. An inverse name gives the same stored
-/// relation, read from destination to source.
-pub fn Ontology.step(o: Ontology, name: str) -> Option<Step> {
+/// relation in reverse.
+pub fn Ontology.step(o: Ontology, name: str) -> Option<norma.core.Step> {
     let .Some(at) = o.relation_at.lookup(name) else { return .None }
-    let r: view RelationInfo = o.relations[at]
-    let direction: Direction = if r.symmetric { .Both } else if r.name == name { .Out } else { .In }
-    .Some(Step { relation: r.id, direction })
+    .Some(norma.core.Step { relation: o.relations[at].id, reverse: o.relations[at].name != name })
+}
+
+/// The ways to follow a name. A symmetric relation is stored once and followed both ways.
+pub fn Ontology.steps(o: Ontology, name: str) -> Vec<norma.core.Step> {
+    let .Some(s) = o.step(name) else { return [] }
+    let .Some(r) = o.relation(s.relation) else { return [] }
+    if r.symmetric { [s, norma.core.Step { relation: s.relation, reverse: true }] } else { [s] }
 }
 
 /// Whether `t` is `ancestor` or one of its subtypes.
-pub fn Ontology.is_a(o: Ontology, t: TypeId, ancestor: TypeId) -> bool {
+pub fn Ontology.is_a(o: Ontology, t: norma.core.TypeNo, ancestor: norma.core.TypeNo) -> bool {
     let .Some(n) = o.node(t) else { return false }
     let lo: u64 = 0
     let hi: u64 = n.ancestors.len()
@@ -493,7 +491,7 @@ pub fn Ontology.is_a(o: Ontology, t: TypeId, ancestor: TypeId) -> bool {
 }
 
 /// The types that a search for `t` covers: itself and every subtype.
-pub fn Ontology.covers(o: Ontology, t: TypeId) -> TypeSet {
+pub fn Ontology.covers(o: Ontology, t: norma.core.TypeNo) -> TypeSet {
     match o.node(t) {
         .Some(n) => TypeSet.of(n.descendants),
         .None => TypeSet.new(),

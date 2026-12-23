@@ -42,20 +42,25 @@ priv const COMPANY: str = """
     """
 
 priv fn company() -> Ontology fails { Invalid } {
-    let next = Counters {}
-    compile_first(Schema.parse(COMPANY)?, mut next)?
+    let next = fresh_counters()
+    compile_source(COMPANY, Names {}, mut next)?
+}
+
+/// Counters as in a new root.
+priv fn fresh_counters() -> norma.core.Counters {
+    norma.core.Counters { next_record: 0, next_cluster: 0, next_branch: 2, next_job: 1, next_acl: 1, next_type: 1, next_relation: 1, next_property: 1 }
 }
 
 /// The problems of a schema body, or "" if it is fine.
 priv fn problems(body: str) -> str {
-    let next = Counters {}
+    let next = fresh_counters()
     try {
-        let _ = compile_first(Schema.parse("format = 1\n$body")?, mut next)?
+        let _ = compile_source("format = 1\n$body", Names {}, mut next)?
         ""
     } catch { Invalid { issues } => Invalid { issues: issues.clone() }.render() }
 }
 
-priv fn id(o: Ontology, name: str) -> TypeId { o.type_id(name) ?? TypeId { n: 999 } }
+priv fn id(o: Ontology, name: str) -> norma.core.TypeNo { o.type_id(name) ?? norma.core.TypeNo { n: 999 } }
 
 test "a search for a parent covers its subtypes, and nothing else" {
     let o = company()?
@@ -81,10 +86,10 @@ test "an inverse name is the same relation read backwards" {
     let .Some(forward) = o.step("works_at") else { assert false; return }
     let .Some(back) = o.step("employs") else { assert false; return }
     assert forward.relation == back.relation
-    assert forward.direction is .Out
-    assert back.direction is .In
-    let .Some(knows) = o.step("knows") else { assert false; return }
-    assert knows.direction is .Both
+    assert !forward.reverse
+    assert back.reverse
+    assert o.steps("knows").len() == 2
+    assert o.steps("employs").len() == 1
     assert o.step("hires") is .None
 }
 
@@ -110,8 +115,8 @@ test "a relation accepts the subtypes of its declared types" {
 }
 
 test "a diamond counts each ancestor once" {
-    let next = Counters {}
-    let o = compile_first(Schema.parse("""
+    let next = fresh_counters()
+    let o = compile_source("""
         format = 1
         [entity.D]
         extends = ["B", "C"]
@@ -121,7 +126,7 @@ test "a diamond counts each ancestor once" {
         extends = "A"
         [entity.A]
         properties.code = { type = "string", unique = true }
-        """)?, mut next)?
+        """, Names {}, mut next)?
     let .Some(d) = o.node(id(o, "D")) else { assert false; return }
     assert d.ancestors.len() == 4
     assert d.slots.len() == 1
@@ -129,24 +134,24 @@ test "a diamond counts each ancestor once" {
 }
 
 test "numbers stay with names, and a number is never reused" {
-    let next = Counters {}
-    let first = compile_first(Schema.parse("format = 1\nentity.A = {}\nentity.B = {}\n")?, mut next)?
-    let second = compile(Schema.parse("format = 1\nentity.C = {}\nentity.B = {}\n")?, first.names(), mut next)?
+    let next = fresh_counters()
+    let first = compile_source("format = 1\nentity.A = {}\nentity.B = {}\n", Names {}, mut next)?
+    let second = compile_source("format = 1\nentity.C = {}\nentity.B = {}\n", first.names(), mut next)?
     assert id(second, "B") == id(first, "B")
-    assert id(second, "C").n == 2
-    let third = compile(Schema.parse("format = 1\nentity.A = {}\n")?, second.names(), mut next)?
-    assert id(third, "A").n == 3
-    assert next.types == 4
+    assert id(second, "C").n == 3
+    let third = compile_source("format = 1\nentity.A = {}\n", second.names(), mut next)?
+    assert id(third, "A").n == 4
+    assert next.next_type == 5
 }
 
 test "a refused schema takes no numbers" {
-    let next = Counters {}
+    let next = fresh_counters()
     let refused = false
     try {
-        let _ = compile_first(Schema.parse("format = 1\nentity.A = {}\nrelation.r = { from = \"A\", to = \"X\" }\n")?, mut next)?
+        let _ = compile_source("format = 1\nentity.A = {}\nrelation.r = { from = \"A\", to = \"X\" }\n", Names {}, mut next)?
     } catch { Invalid { .. } => { refused = true } }
     assert refused
-    assert next == Counters {}
+    assert next == fresh_counters()
 }
 
 test "every problem is reported at once, with its place" {
@@ -189,10 +194,10 @@ test "the format line is needed" {
 
 test "sets agree with a plain list" (seed: u64) {
     verify.property(seed: seed, trials: 200) { mut t =>
-        let a: Vec<TypeId> = []
-        let b: Vec<TypeId> = []
-        for _ in 0..t.uint_span(0, 12) { a.push(TypeId { n: t.uint_span(0, 200).to_u32() }) }
-        for _ in 0..t.uint_span(0, 12) { b.push(TypeId { n: t.uint_span(0, 200).to_u32() }) }
+        let a: Vec<norma.core.TypeNo> = []
+        let b: Vec<norma.core.TypeNo> = []
+        for _ in 0..t.uint_span(0, 12) { a.push(norma.core.TypeNo { n: t.uint_span(0, 200).to_u32() }) }
+        for _ in 0..t.uint_span(0, 12) { b.push(norma.core.TypeNo { n: t.uint_span(0, 200).to_u32() }) }
         let sa = TypeSet.of(a)
         let sb = TypeSet.of(b)
         let both = TypeSet.of(a)
@@ -201,7 +206,7 @@ test "sets agree with a plain list" (seed: u64) {
         let shared = false
         let inside = true
         for n in 0u32..210 {
-            let x = TypeId { n }
+            let x = norma.core.TypeNo { n }
             if sa.contains(x) != a.contains(x) { ok = false }
             if both.contains(x) != (a.contains(x) || b.contains(x)) { ok = false }
             if a.contains(x) && b.contains(x) { shared = true }

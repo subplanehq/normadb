@@ -1,38 +1,12 @@
-/// Numbers for types, relations and properties, and sets of types.
-///
-/// A number is given out once per namespace and never reused, on any branch. So a number in a
-/// stored part means the same type for as long as the part exists.
+/// Sets of types, and the numbers that names already have. The numbers themselves are
+/// `norma.core.TypeNo`, `RelationNo` and `PropNo`, from the counters in the root.
 namespace norma.ontology
-
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct TypeId {
-    pub n: u32
-}
-
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct RelationId {
-    pub n: u32
-}
-
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct PropertyId {
-    pub n: u32
-}
-
-/// The next free numbers. They belong to the namespace, not to a branch: keep them in the root,
-/// so that two branches can't give one number to two types.
-@derive(Copy, Eq, Show)
-pub struct Counters {
-    pub types: u32 = 0
-    pub relations: u32 = 0
-    pub properties: u32 = 0
-}
 
 /// The numbers that names already have.
 pub struct Names {
-    pub types: Map<str, TypeId> = Map.new()
-    pub relations: Map<str, RelationId> = Map.new()
-    pub properties: Map<str, PropertyId> = Map.new()
+    pub types: Map<str, norma.core.TypeNo> = Map.new()
+    pub relations: Map<str, norma.core.RelationNo> = Map.new()
+    pub properties: Map<str, norma.core.PropNo> = Map.new()
 }
 
 /// A set of node types, as one bit per type number.
@@ -43,20 +17,20 @@ pub struct TypeSet {
 
 pub fn TypeSet.new() -> TypeSet { TypeSet { words: [] } }
 
-pub fn TypeSet.of(ids: [TypeId]) -> TypeSet {
+pub fn TypeSet.of(ids: [norma.core.TypeNo]) -> TypeSet {
     let s = TypeSet.new()
     for id in ids { s.insert(id) }
     s
 }
 
-pub fn TypeSet.insert(mut s: TypeSet, id: TypeId) {
+pub fn TypeSet.insert(mut s: TypeSet, id: norma.core.TypeNo) {
     let at: u64 = id.n.to_u64() / 64
     while s.words.len() <= at { s.words.push(0) }
     s.words[at] |= 1u64 << (id.n.to_u64() % 64)
 }
 
 /// One lookup, for use inside a scan.
-pub fn TypeSet.contains(s: TypeSet, id: TypeId) -> bool {
+pub fn TypeSet.contains(s: TypeSet, id: norma.core.TypeNo) -> bool {
     let at: u64 = id.n.to_u64() / 64
     at < s.words.len() && (s.words[at] >> (id.n.to_u64() % 64)) & 1 == 1
 }
@@ -91,11 +65,11 @@ pub fn TypeSet.within(a: TypeSet, b: TypeSet) -> bool {
 }
 
 /// The members, in rising order.
-pub fn TypeSet.members(s: TypeSet) -> Vec<TypeId> {
-    let out: Vec<TypeId> = []
+pub fn TypeSet.members(s: TypeSet) -> Vec<norma.core.TypeNo> {
+    let out: Vec<norma.core.TypeNo> = []
     for i in 0..s.words.len() {
         for b in 0u64..64 {
-            if (s.words[i] >> b) & 1 == 1 { out.push(TypeId { n: (i * 64 + b).to_u32() }) }
+            if (s.words[i] >> b) & 1 == 1 { out.push(norma.core.TypeNo { n: (i * 64 + b).to_u32() }) }
         }
     }
     out
