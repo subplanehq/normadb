@@ -5,8 +5,8 @@ namespace norma.verify
 pub fn goals() -> Vec<str> {
     [
         "a write landed", "a fork landed", "a drop landed", "a merge landed", "a retained snapshot landed", "a purge landed", "a retry was recognised",
-        "an open request had been applied", "an open request had not been applied", "refused AlreadyExists", "refused NotFound", "refused RuleViolation",
-        "refused MergeConflict", "refused BranchHasChildren", "refused Purged",
+        "an open request had been applied", "an open request had not been applied", "refused Why.AlreadyExists", "refused Why.NotFound", "refused Why.RuleViolation",
+        "refused Why.MergeConflict", "refused Why.BranchHasChildren", "refused Why.Purged",
     ]
 }
 
