@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs the S3 client against RustFS and SeaweedFS in Docker, on ports 19310 and 19320. A plain
-# bucket must pass. Buckets with versioning or Object Lock, a wrong secret, a missing bucket and a
-# server that is down must be refused, each for its own reason.
+# bucket must pass, also with the block cache in front of it. Buckets with versioning or Object
+# Lock, a wrong secret, a missing bucket and a server that is down must be refused, each for its own
+# reason.
 set -eu
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_QUERY_V2_COLD=1
@@ -29,11 +30,11 @@ versioning() {
 bad=0
 # expect WORDS SERVER BUCKET: the words must be in what the program says.
 expect() {
-    out=$(timeout 60 "$tmp/storage" "$2" "$3" 2>&1) && code=0 || code=$?
+    out=$(timeout 60 "$tmp/storage" "$2" "$3" "$tmp/cache" 2>&1) && code=0 || code=$?
     case "$1" in ok) want=0; words="startup check: ok" ;; *) want=1; words=$1 ;; esac
     if [ "$code" = "$want" ] && printf '%s' "$out" | grep -qF "$words"; then
         echo "ok    $3: $words"
-        printf '%s\n' "$out" | grep overwrites || true
+        printf '%s\n' "$out" | grep -E 'overwrites|16 KiB' || true
     else
         echo "WRONG $3: wanted '$words' and exit $want, got exit $code:"; printf '%s\n' "$out"; bad=1
     fi

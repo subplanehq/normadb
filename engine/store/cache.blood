@@ -1,0 +1,272 @@
+/// What the block cache holds, as a plain value without services, so tests can drive it step by
+/// step. The layer that reads and writes for it is in `blocks.blood`.
+///
+/// On NVMe each object has one sparse file, and a block sits at its own place in it. Dropping an
+/// object is then one delete, and nothing is ever overwritten while somebody reads it.
+namespace norma.store
+
+pub struct CacheConfig {
+    /// For the bytes of blocks. Bookkeeping comes on top, about 200 bytes per block.
+    pub ram_bytes: u64
+    pub disk: Option<CacheDisk> = .None
+}
+
+pub struct CacheDisk {
+    /// A directory that this node alone uses.
+    pub dir: str
+    pub bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheUse {
+    pub ram_bytes: u64 = 0
+    pub disk_bytes: u64 = 0
+    pub ram_hits: u64 = 0
+    pub disk_hits: u64 = 0
+    /// Reads that went to the bucket.
+    pub fetches: u64 = 0
+}
+
+@derive(Eq, Hash)
+pub struct CacheObject { pub ns: str, pub id: norma.core.ObjectId }
+
+/// A block of one object. The checksum is part of the name, so a reader with another one never gets
+/// these bytes. A whole object has the digest in its reference instead.
+@derive(Copy, Eq, Hash)
+pub struct CacheBlock { pub at: u64, pub len: u64, pub crc: u32, pub whole: bool }
+
+priv struct RamSlot {
+    priv object: CacheObject
+    priv block: CacheBlock
+    /// Read since the hand last passed.
+    priv recent: bool
+}
+
+priv struct DiskFile {
+    priv file: u64
+    priv blocks: Set<CacheBlock>
+    /// Bytes of `blocks`, and of the writes under way.
+    priv bytes: u64
+    priv writers: u64
+    priv last_use: u64
+}
+
+pub struct Cache {
+    pub counts: CacheUse
+    priv ram_max: u64
+    priv disk_max: u64
+    /// Where each block is in `slots`, and in `data` beside it.
+    priv ram: Map<CacheObject, Map<CacheBlock, u64>>
+    priv slots: Vec<Option<RamSlot>>
+    priv data: Vec<Option<Shared<Vec<u8>>>>
+    /// Empty slots. New blocks go there first, so they land behind the hand.
+    priv holes: Vec<u64>
+    /// Goes round the slots and drops what wasn't read since it last came by.
+    priv hand: u64
+    priv disk: Map<CacheObject, DiskFile>
+    /// Files whose object was dropped during a write, with the writes left. The last one deletes it.
+    priv dying: Map<u64, u64>
+    priv next_file: u64
+    priv ticks: u64
+    /// Objects that must not come back, and until when.
+    priv barred: Map<CacheObject, i64>
+}
+
+/// How long a forgotten object stays out. Queries that may still ask for it end within a lease.
+pub const BARRED_NS: i64 = norma.core.WAIT_NS
+
+pub fn Cache.new(ram_max: u64, disk_max: u64) -> Cache {
+    Cache {
+        counts: CacheUse {}, ram_max, disk_max, ram: Map.new(), slots: [], data: Vec.new_linear<Option<Shared<Vec<u8>>>>(), holes: [], hand: 0,
+        disk: Map.new(), dying: Map.new(), next_file: 1, ticks: 0, barred: Map.new(),
+    }
+}
+
+/// Gives back all memory. A cache is linear, because it shares its blocks with readers.
+pub fn Cache.close(move c: Cache) {
+    let Cache { data, .. } = move c
+    data.drain_with { move d => release_slot(move d) }
+}
+
+priv fn release_slot(move d: Option<Shared<Vec<u8>>>) {
+    match move d {
+        .Some(x) => x.release(),
+        .None => (),
+    }
+}
+
+/// The block, if it is in memory.
+pub fn Cache.find(mut c: Cache, object: CacheObject, block: CacheBlock) -> Option<Shared<Vec<u8>>> {
+    let i: u64 = c.slot_of(object, block)?
+    let .Some(d) = c.data.view_linear()[i] else { return .None }
+    let hit: Shared<Vec<u8>> = d.share()
+    c.set_recent(i, true)
+    c.counts.ram_hits += 1
+    .Some(move hit)
+}
+
+priv fn Cache.set_recent(mut c: Cache, i: u64, recent: bool) {
+    if c.slots[i] is .Some(s) { c.slots[i] = .Some(RamSlot { object: s.object.clone(), block: s.block, recent }) }
+}
+
+priv fn Cache.slot_of(c: Cache, object: CacheObject, block: CacheBlock) -> Option<u64> {
+    let blocks: view Map<CacheBlock, u64> = c.ram.get_view(object)?
+    blocks.lookup(block)
+}
+
+/// Whether a load that began at `since` may be kept. A bar set during the load is still there if the
+/// load was shorter than the bar.
+priv fn Cache.may_keep(c: Cache, object: CacheObject, since: i64, now: i64) -> bool {
+    if now - since >= BARRED_NS { return false }
+    match c.barred.lookup(object) {
+        .Some(until) => now >= until,
+        .None => true,
+    }
+}
+
+/// Keeps a block in memory, and makes room by dropping blocks that nobody read lately.
+pub fn Cache.keep(mut c: Cache, object: CacheObject, block: CacheBlock, data: Shared<Vec<u8>>, since: i64, now: i64) {
+    // One huge block must not push out everything else.
+    if block.len > c.ram_max / 4 || !c.may_keep(object, since, now) || c.slot_of(object, block) is .Some(_) { return }
+    while c.counts.ram_bytes + block.len > c.ram_max {
+        if c.hand >= c.slots.len() { c.hand = 0 }
+        let keep: bool = c.slots[c.hand] is .Some(slot) && slot.recent
+        if keep { c.set_recent(c.hand, false) } else { c.drop_slot(c.hand) }
+        c.hand += 1
+    }
+    let slot: RamSlot = RamSlot { object: object.clone(), block, recent: false }
+    let i: u64 = c.slots.len()
+    if (try c.holes.pop()).ok() is .Some(hole) {
+        i = hole
+        c.slots[i] = .Some(slot)
+        release_slot(std.mem.replace(mut c.data[i], .Some(data.share())))
+    } else {
+        c.slots.push(.Some(slot))
+        c.data.push_linear(.Some(data.share()))
+    }
+    c.counts.ram_bytes += block.len
+    let at: u64 = c.ram.ensure(object.clone(), Map.new())
+    c.ram.with_value_mut(at) { mut m => m.insert(block, i) }
+}
+
+/// Empties slot `i`, if it isn't empty.
+priv fn Cache.drop_slot(mut c: Cache, i: u64) {
+    let .Some(slot) = std.mem.replace(mut c.slots[i], .None) else { return }
+    release_slot(std.mem.replace(mut c.data[i], .None))
+    c.holes.push(i)
+    c.counts.ram_bytes -= slot.block.len
+    let .Some(at) = c.ram.index_of_opt(slot.object) else { return }
+    c.ram.with_value_mut(at) { mut m => let _ = m.remove(slot.block) }
+    if c.ram.values_view()[at].is_empty() { let _ = c.ram.remove(slot.object) }
+}
+
+/// The file that holds the block, if one does.
+pub fn Cache.find_file(mut c: Cache, object: CacheObject, block: CacheBlock) -> Option<u64> {
+    let at: u64 = c.disk.index_of_opt(object)?
+    if !c.disk.values_view()[at].blocks.contains(block) { return .None }
+    c.ticks += 1
+    let now: u64 = c.ticks
+    c.disk.with_value_mut(at) { mut f => f.last_use = now }
+    .Some(c.disk.values_view()[at].file)
+}
+
+/// Makes room on disk for a block and names the file to write it to. Files in `gone` must be
+/// deleted. Every `Some` needs one `end_write`.
+pub fn Cache.begin_write(mut c: Cache, object: CacheObject, block: CacheBlock, since: i64, now: i64, mut gone: Vec<u64>) -> Option<u64> {
+    if block.len > c.disk_max || !c.may_keep(object, since, now) { return .None }
+    if c.disk.get_view(object) is .Some(f) && f.blocks.contains(block) { return .None }
+    while c.counts.disk_bytes + block.len > c.disk_max {
+        let oldest: Option<u64> = .None
+        let files: [DiskFile] = c.disk.values_view()
+        for i in 0..files.len() {
+            if c.disk.keys_view()[i] == object { continue }
+            if oldest is .None || (oldest is .Some(o) && files[i].last_use < files[o].last_use) { oldest = .Some(i) }
+        }
+        let victim: CacheObject = c.disk.keys_view()[oldest?].clone()
+        c.drop_file(victim, mut gone)
+    }
+    if !c.disk.contains(object) {
+        c.disk.insert(object.clone(), DiskFile { file: c.next_file, blocks: Set.new(), bytes: 0, writers: 0, last_use: 0 })
+        c.next_file += 1
+    }
+    c.ticks += 1
+    let tick: u64 = c.ticks
+    let at: u64 = c.disk.index_of_opt(object)?
+    c.disk.with_value_mut(at) { mut f =>
+        f.bytes += block.len
+        f.writers += 1
+        f.last_use = tick
+    }
+    c.counts.disk_bytes += block.len
+    .Some(c.disk.values_view()[at].file)
+}
+
+/// Ends a write to `file`. The block can be found from now on if the write worked.
+pub fn Cache.end_write(mut c: Cache, object: CacheObject, block: CacheBlock, file: u64, worked: bool, mut gone: Vec<u64>) {
+    if c.dying.lookup(file) is .Some(left) {
+        if left > 1 { c.dying.insert(file, left - 1) } else {
+            let _ = c.dying.remove(file)
+            gone.push(file)
+        }
+        return
+    }
+    let .Some(at) = c.disk.index_of_opt(object) else { return }
+    c.disk.with_value_mut(at) { mut f =>
+        f.writers -= 1
+        if worked { let _ = f.blocks.insert(block) } else { f.bytes -= block.len }
+    }
+    if !worked { c.counts.disk_bytes -= block.len }
+}
+
+/// Drops what the disk holds of an object, for example because a read of it went wrong.
+pub fn Cache.drop_file(mut c: Cache, object: CacheObject, mut gone: Vec<u64>) {
+    let .Some(f) = c.disk.remove(object) else { return }
+    c.counts.disk_bytes -= f.bytes
+    // A write under way could create the file again after it was deleted.
+    if f.writers > 0 { c.dying.insert(f.file, f.writers) } else { gone.push(f.file) }
+}
+
+/// Drops everything of these objects, and keeps them out until every query that may still ask for
+/// them has ended.
+pub fn Cache.forget(mut c: Cache, ns: str, ids: [norma.core.ObjectId], now: i64, mut gone: Vec<u64>) {
+    c.barred.retain { _, until => until > now }
+    for id in ids {
+        let object: CacheObject = CacheObject { ns: ns.clone(), id }
+        c.barred.insert(object.clone(), now.saturating_add(BARRED_NS))
+        c.drop_file(object, mut gone)
+        loop {
+            let i: u64 = match c.ram.get_view(object) {
+                .Some(m) => m.values_view()[0],
+                .None => break,
+            }
+            c.drop_slot(i)
+        }
+    }
+}
+
+/// Why the bookkeeping is inconsistent, or nothing. For tests.
+pub fn Cache.fault(c: Cache) -> Option<str> {
+    let ram: u64 = 0
+    let blocks: u64 = 0
+    if c.data.len_linear() != c.slots.len() { return .Some("slots and data differ") }
+    for i in 0..c.slots.len() {
+        if c.slots[i].is_some() != c.data.view_linear()[i].is_some() { return .Some("slot $i and its data differ") }
+        let .Some(slot) = c.slots[i] else { continue }
+        ram += slot.block.len
+        if c.slot_of(slot.object, slot.block) != .Some(i) { return .Some("slot $i isn't indexed") }
+    }
+    for m in c.ram.values_view() {
+        if m.is_empty() { return .Some("an object without blocks") }
+        blocks += m.len()
+    }
+    let full: u64 = c.slots.len() - c.holes.len()
+    if blocks != full { return .Some("the index has $blocks blocks, not $full") }
+    if ram != c.counts.ram_bytes || ram > c.ram_max { return .Some("$ram bytes in memory, counted ${c.counts.ram_bytes}") }
+    let disk: u64 = 0
+    for f in c.disk.values_view() {
+        disk += f.bytes
+        if c.dying.contains(f.file) { return .Some("file ${f.file} is both alive and dying") }
+    }
+    if disk != c.counts.disk_bytes || disk > c.disk_max { return .Some("$disk bytes on disk, counted ${c.counts.disk_bytes}") }
+    .None
+}

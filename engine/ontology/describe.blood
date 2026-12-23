@@ -1,0 +1,99 @@
+/// `CompiledOntology` of docs/api.md, section 12: what a client needs to know of an ontology.
+namespace norma.ontology
+
+@derive(std.Json)
+priv struct PropertyJson {
+    name: str
+    // "type" is a keyword of many languages, but it is the word that the API uses everywhere.
+    @std.Json(rename: "type") kind: str
+    list: bool
+    required: bool
+    unique: bool
+    @std.Json(omit_empty: true) values: Vec<str>
+    @std.Json(omit_empty: true) language: str
+    @std.Json(omit_empty: true) description: str
+}
+
+@derive(std.Json)
+priv struct NodeJson {
+    name: str
+    parents: Vec<str>
+    subtypes: Vec<str>
+    @std.Json(rename: "abstract") is_abstract: bool
+    properties: Vec<PropertyJson>
+    @std.Json(omit_empty: true) description: str
+}
+
+@derive(std.Json)
+priv struct RelationJson {
+    name: str
+    from: Vec<str>
+    to: Vec<str>
+    @std.Json(omit_empty: true) inverse: str
+    symmetric: bool
+    chain: bool
+    weight: f64
+    min_out: u64
+    @std.Json(omit_empty: true) max_out: Option<u64>
+    min_in: u64
+    @std.Json(omit_empty: true) max_in: Option<u64>
+    properties: Vec<PropertyJson>
+    @std.Json(omit_empty: true) description: str
+}
+
+@derive(std.Json)
+priv struct OntologyJson {
+    name: str
+    entities: Vec<NodeJson>
+    passages: Vec<NodeJson>
+    relations: Vec<RelationJson>
+}
+
+/// All properties of a type or relation, inherited ones included.
+priv fn property_list(o: Ontology, slots: Vec<Slot>, told: Map<str, str>) -> Vec<PropertyJson> {
+    let out: Vec<PropertyJson> = []
+    for s in slots {
+        let .Some(p) = o.property(s.property) else { continue }
+        let values: Vec<str> = if p.value is .OneOf(v) { v.clone() } else { [] }
+        out.push(PropertyJson {
+            name: p.name.clone(), kind: p.value.word(), list: p.many, required: s.required, unique: s.unique_in.len() > 0,
+            values, language: p.text.language.clone(), description: told.lookup(p.name) ?? "",
+        })
+    }
+    out
+}
+
+priv fn describe_properties(list: Vec<Property>, mut told: Map<str, str>) {
+    for p in list { if p.description.len() > 0 && !told.contains(p.name) { told.insert(p.name.clone(), p.description.clone()) } }
+}
+
+/// The compiled ontology as JSON.
+pub fn Ontology.describe(o: Ontology) -> str {
+    // A property means the same thing everywhere, so its first description serves all types.
+    let told: Map<str, str> = Map.new()
+    for n in o.schema.nodes { describe_properties(n.properties, mut told) }
+    for r in o.schema.relations { describe_properties(r.properties, mut told) }
+    let out = OntologyJson { name: o.schema.name.clone(), entities: [], passages: [], relations: [] }
+    // `nodes` and `relations` are in the order of the schema.
+    for i in 0..o.nodes.len() {
+        let subtypes: Vec<str> = []
+        for d in o.nodes[i].descendants {
+            if d != o.nodes[i].id && o.node(d) is .Some(n) { subtypes.push(n.name.clone()) }
+        }
+        let j = NodeJson {
+            name: o.nodes[i].name.clone(), parents: o.schema.nodes[i].extends.clone(), subtypes, is_abstract: o.nodes[i].is_abstract,
+            properties: property_list(o, o.nodes[i].slots, told), description: o.schema.nodes[i].description.clone(),
+        }
+        if o.nodes[i].kind is .Entity { out.entities.push(j) } else { out.passages.push(j) }
+    }
+    for i in 0..o.relations.len() {
+        out.relations.push(RelationJson {
+            name: o.relations[i].name.clone(), from: o.schema.relations[i].from_types.clone(), to: o.schema.relations[i].to_types.clone(),
+            inverse: o.relations[i].inverse.clone(), symmetric: o.relations[i].symmetric, chain: o.relations[i].chain, weight: o.relations[i].weight,
+            min_out: o.relations[i].outgoing.min, max_out: o.relations[i].outgoing.max,
+            min_in: o.relations[i].incoming.min, max_in: o.relations[i].incoming.max,
+            properties: property_list(o, o.relations[i].slots, told), description: o.schema.relations[i].description.clone(),
+        })
+    }
+    std.json.encode<OntologyJson>(out)
+}

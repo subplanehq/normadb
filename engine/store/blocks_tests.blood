@@ -1,0 +1,311 @@
+/// Tests of the block cache, on simulated storage and disks.
+namespace norma.store
+
+priv const NS: str = "acme"
+
+priv fn object_id(n: u64) -> norma.core.ObjectId {
+    norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 7, lo: n * 31 }, n }
+}
+
+priv fn body_of(n: u64, len: u64) -> Vec<u8> { std.Vec.from_fn(len) { i => ((i * 7 + n * 13 + i / 256) % 256).to_u8() } }
+
+/// Uploads object `n` and returns its reference.
+priv fn upload(n: u64, len: u64) -> norma.core.ObjectRef needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    let body: Vec<u8> = body_of(n, len)
+    let id: norma.core.ObjectId = object_id(n)
+    norma.core.ObjectStore.put(id.key(NS), body, .Absent)?
+    norma.core.ObjectRef { id, len, digest: norma.core.Digest.of(body) }
+}
+
+priv fn cut(n: u64, len: u64, at: u64, size: u64) -> norma.core.Section {
+    let body: Vec<u8> = body_of(n, len)
+    norma.core.Section { at, len: size, crc: std.hash.crc32(body[at..at + size]) }
+}
+
+/// Reads a section and says whether it holds the right bytes.
+priv fn read_right(r: norma.core.ObjectRef, at: u64, size: u64) -> bool needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let got: Shared<Vec<u8>> = norma.core.Blocks.section(NS, r, cut(r.id.n, r.len, at, size))?
+    let want: Vec<u8> = body_of(r.id.n, r.len)
+    let right: bool = got.with { b => std.bytes.eq(b, want[at..at + size]) }
+    got.release()
+    right
+}
+
+priv fn whole_right(r: norma.core.ObjectRef) -> bool needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let got: Shared<Vec<u8>> = norma.core.Blocks.whole(NS, r)?
+    let want: Vec<u8> = body_of(r.id.n, r.len)
+    let right: bool = got.with { b => std.bytes.eq(b, want) }
+    got.release()
+    right
+}
+
+priv fn ram_only(bytes: u64) -> CacheConfig { CacheConfig { ram_bytes: bytes } }
+
+priv fn with_disk(ram: u64, disk: u64) -> CacheConfig { CacheConfig { ram_bytes: ram, disk: .Some(CacheDisk { dir: "/cache", bytes: disk }) } }
+
+priv fn files_left() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list("/cache")? { if e.name.starts_with("block-") { n += 1 } }
+    n
+}
+
+test "a block is fetched once, then read from memory" {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
+        let r: norma.core.ObjectRef = upload(1, 5000)?
+        provide { norma.core.Blocks.Live(ram_only(100_000)) } {
+            for _ in 0..3 { assert read_right(r, 1000, 500)? }
+            assert whole_right(r)? && whole_right(r)?
+            let u: CacheUse = CacheInfo.now()
+            assert u.fetches == 2 && u.ram_hits == 3 && u.ram_bytes == 5500
+        }
+    }
+}
+
+test "blocks that don't match are refused and never kept" {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
+        let r: norma.core.ObjectRef = upload(1, 5000)?
+        provide { norma.core.Blocks.Live(with_disk(100_000, 100_000)) } {
+            let good: norma.core.Section = cut(1, 5000, 0, 100)
+            let sections: Vec<norma.core.Section> = [
+                norma.core.Section { at: 0, len: 100, crc: good.crc ^ 1 },
+                norma.core.Section { at: 4950, len: 100, crc: 0 },
+                norma.core.Section { at: std.u64.MAX, len: 2, crc: 0 },
+            ]
+            for s in sections {
+                match move (try norma.core.Blocks.section(NS, r, s)) {
+                    .Ok(got) => { got.release(); assert false },
+                    .Err(e) => { assert e is .Damaged(_) },
+                }
+            }
+            // A section outside the object isn't even asked for.
+            assert CacheInfo.now().fetches == 1
+            let body: Vec<u8> = body_of(1, 5000)
+            body[77] = body[77] ^ 4
+            SimBucket.damage(r.id.key(NS), .Some(body))
+            assert (try whole_right(r)) is .Err(.Damaged(_))
+            assert (try read_right(r, 0, 100)) is .Err(.Damaged(_))
+            assert CacheInfo.now().ram_bytes == 0 && files_left()? == 0
+            // Once the bucket is right again, so is the answer.
+            SimBucket.damage(r.id.key(NS), .Some(body_of(1, 5000)))
+            assert whole_right(r)? && read_right(r, 0, 100)?
+        }
+    }
+}
+
+test "what memory drops is read from disk" {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
+        let refs: Vec<norma.core.ObjectRef> = []
+        for n in 0..10u64 { refs.push(upload(n, 1000)?) }
+        provide { norma.core.Blocks.Live(with_disk(4000, 100_000)) } {
+            for _ in 0..3 { for r in refs { assert read_right(r, 100, 800)? } }
+            let u: CacheUse = CacheInfo.now()
+            assert u.fetches == 10 && u.disk_hits + u.ram_hits == 20 && u.disk_hits > 10
+            assert u.ram_bytes <= 4000 && u.disk_bytes == 8000 && files_left()? == 10
+        }
+        // Less disk than data: the files stay within the limit.
+        provide { norma.core.Blocks.Live(with_disk(4000, 3000)) } {
+            for _ in 0..3 { for r in refs { assert read_right(r, 100, 800)? } }
+            assert CacheInfo.now().disk_bytes == 2400 && files_left()? == 3
+        }
+    }
+}
+
+test "memory keeps blocks that are read again, not the newest ones" {
+    let c: Cache = Cache.new(800, 0)
+    let block: CacheBlock = CacheBlock { at: 0, len: 100, crc: 0, whole: false }
+    let hot: CacheObject = CacheObject { ns: "n", id: object_id(0) }
+    for n in 0..100u64 {
+        let data: Shared<Vec<u8>> = Shared.new<Vec<u8>>([])
+        c.keep(CacheObject { ns: "n", id: object_id(n) }, block, data, 0, 0)
+        data.release()
+        for i in [0u64, n.saturating_sub(1), n] { assert c.ram.contains(CacheObject { ns: "n", id: object_id(i) }) }
+        match move c.find(hot, block) {
+            .Some(d) => d.release(),
+            .None => { assert false },
+        }
+    }
+    c.close()
+}
+
+test "a damaged file is noticed and costs one fetch" {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
+        let r: norma.core.ObjectRef = upload(1, 1000)?
+        // Too little memory to keep anything.
+        provide { norma.core.Blocks.Live(with_disk(100, 100_000)) } {
+            assert read_right(r, 100, 800)?
+            std.sys.Fs.write("/cache/block-1", body_of(2, 1000))?
+            assert read_right(r, 100, 800)? && read_right(r, 100, 800)?
+            std.sys.Fs.remove("/cache/block-2")?
+            assert read_right(r, 100, 800)?
+            let u: CacheUse = CacheInfo.now()
+            assert u.fetches == 3 && u.disk_hits == 1 && u.disk_bytes == 800
+        }
+    }
+}
+
+test "forgotten objects leave memory and disk, and stay out for longer than a lease" {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
+        let a: norma.core.ObjectRef = upload(1, 1000)?
+        let b: norma.core.ObjectRef = upload(2, 1000)?
+        provide { norma.core.Blocks.Live(with_disk(100_000, 100_000)) } {
+            for r in [a, b] { assert read_right(r, 0, 500)? && read_right(r, 500, 500)? && whole_right(r)? }
+            norma.core.Blocks.forget(NS, [a.id])
+            assert CacheInfo.now().ram_bytes == 2000 && CacheInfo.now().disk_bytes == 2000 && files_left()? == 1
+            // An older query still gets its answer, but leaves no trace.
+            assert read_right(a, 0, 500)?
+            norma.core.TimerControl.advance(norma.core.LEASE_NS)
+            assert whole_right(a)?
+            assert CacheInfo.now().ram_bytes == 2000 && files_left()? == 1
+            // The same ID in another namespace is another object.
+            norma.core.Blocks.forget("other", [b.id])
+            assert CacheInfo.now().ram_bytes == 2000
+        }
+    }
+}
+
+test "a load that outlives the bar isn't kept" {
+    let c: Cache = Cache.new(1000, 1000)
+    let object: CacheObject = CacheObject { ns: "n", id: object_id(1) }
+    let block: CacheBlock = CacheBlock { at: 0, len: 100, crc: 0, whole: false }
+    let gone: Vec<u64> = []
+    let data: Shared<Vec<u8>> = Shared.new<Vec<u8>>([])
+    c.forget("n", [object.id], 1, mut gone)
+    let later: i64 = BARRED_NS + 2
+    c.forget("n", [], later, mut gone)
+    // It began before the object was forgotten, and nothing remembers that any more.
+    c.keep(object, block, data, 0, later)
+    assert c.counts.ram_bytes == 0
+    assert c.begin_write(object, block, 0, later, mut gone) is .None
+    // One that began afterwards is harmless.
+    c.keep(object, block, data, later, later)
+    assert c.counts.ram_bytes == 100
+    data.release()
+    c.close()
+}
+
+test "a restarted node deletes the old files before it answers" {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1) } {
+        let r: norma.core.ObjectRef = upload(1, 1000)?
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Fs.write("/cache/notes", [1u8])?
+        provide { norma.core.Blocks.Live(with_disk(1000, 100_000)) } {
+            assert read_right(r, 0, 500)?
+            assert files_left()? == 1
+        }
+        provide { norma.core.Blocks.Live(with_disk(1000, 100_000)) } {
+            assert files_left()? == 0
+            assert std.sys.Fs.exists("/cache/notes")?
+        }
+    }
+}
+
+/// Reads take 20 ms of real time, so that they overlap.
+priv layer SlowReads: norma.core.ObjectStore needs { norma.core.ObjectStore } {
+    let never: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn get(key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        let _ = never.acquire_timeout(1, std.time.Duration { ns: 20_000_000 })
+        norma.core.ObjectStore.get(key, range)?
+    }
+    ..
+}
+
+test "tasks that miss together share one fetch" {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), std.sys.MemFs(), Sim(1), SlowReads, std.tasks.PoolTasks } {
+        let r: norma.core.ObjectRef = upload(1, 1000)?
+        provide { norma.core.Blocks.Live(with_disk(100_000, 100_000)) } {
+            let right: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let readers: Vec<u64> = std.Vec.from_fn(64) { i => i }
+            std.tasks.par_for(readers) { i =>
+                if (try read_right(r, (i % 2) * 500, 500)) is .Ok(true) { let _ = right.fetch_add(1, .SeqCst) }
+            }
+            assert right.load(.SeqCst) == 64
+            assert CacheInfo.now().fetches == 2
+        }
+    }
+}
+
+test "faults in the bucket and on the disk never give wrong bytes" (seed: u64) {
+    provide { SimBucket.Memory(SimConfig { seed }), norma.core.Timer.Sim(seed), std.sim.SimDisk(), std.sys.SimFs, Sim(1) } {
+        let t: std.Tape = std.tape.fresh(seed)
+        let refs: Vec<norma.core.ObjectRef> = []
+        for n in 0..12u64 { refs.push(upload(n, 600)?) }
+        SimBucket.set_faults(Faults.rough())
+        provide { norma.core.Blocks.Live(with_disk(1500, 4000)) } {
+            let failed: u64 = 0
+            for step in 0..400u64 {
+                if step % 50 == 0 { std.sim.Disk.faults_from(mut t, 60, 6000) }
+                let r: norma.core.ObjectRef = refs[t.pick(12)]
+                match t.pick(20) {
+                    0 => norma.core.Blocks.forget(NS, [r.id]),
+                    1 => norma.core.TimerControl.advance(norma.core.LEASE_NS / 2),
+                    _ => match (try read_right(r, t.pick(3) * 200, 200)) {
+                        .Ok(right) => { assert right },
+                        .Err(e) => { assert e is .Store(.Unknown { .. }); failed += 1 },
+                    },
+                }
+                let u: CacheUse = CacheInfo.now()
+                assert u.ram_bytes <= 1500 && u.disk_bytes <= 4000
+            }
+            assert failed < 100 && CacheInfo.now().ram_hits > 20
+        }
+    }
+}
+
+/// A write that a test has started and not ended.
+priv struct OpenWrite { priv object: CacheObject, priv block: CacheBlock, priv file: u64 }
+
+test "the bookkeeping holds in any order of events" (seed: u64) {
+    let t: std.Tape = std.tape.fresh(seed)
+    let c: Cache = Cache.new(1000, 2000)
+    let now: i64 = 0
+    let writes: Vec<OpenWrite> = []
+    // The files that exist, and each object's bar.
+    let files: Set<u64> = Set.new()
+    let bars: Map<CacheObject, i64> = Map.new()
+    for _ in 0..600 {
+        let object: CacheObject = CacheObject { ns: "n", id: object_id(t.pick(5)) }
+        let block: CacheBlock = CacheBlock { at: t.pick(4) * 100, len: 50 + t.pick(3) * 60, crc: 0, whole: false }
+        let since: i64 = now - t.pick(100).to_i64() * 1_000_000_000
+        let gone: Vec<u64> = []
+        match t.pick(12) {
+            0 | 1 | 2 => {
+                let data: Shared<Vec<u8>> = Shared.new<Vec<u8>>([])
+                c.keep(object, block, data, since, now)
+                data.release()
+            },
+            3 | 4 | 5 => {
+                if c.begin_write(object, block, since, now, mut gone) is .Some(file) {
+                    // The write creates the file, whatever happens next.
+                    writes.push(OpenWrite { object: object.clone(), block, file })
+                }
+            },
+            6 | 7 | 8 => {
+                if writes.len() > 0 && (try writes.swap_remove(t.pick(writes.len()))).ok() is .Some(w) {
+                    let _ = files.insert(w.file)
+                    c.end_write(w.object, w.block, w.file, t.pick(4) > 0, mut gone)
+                }
+            },
+            9 => c.drop_file(object, mut gone),
+            10 => {
+                c.forget("n", [object.id], now, mut gone)
+                bars.insert(object.clone(), now + norma.core.LEASE_NS)
+            },
+            _ => now += t.pick(40).to_i64() * 1_000_000_000,
+        }
+        for f in gone { let _ = files.remove(f) }
+        assert c.fault() is .None
+        for i in 0..5u64 {
+            let o: CacheObject = CacheObject { ns: "n", id: object_id(i) }
+            if (bars.lookup(o) ?? -1) > now { assert !c.ram.contains(o) && !c.disk.contains(o) }
+        }
+    }
+    for w in writes {
+        let gone: Vec<u64> = []
+        let _ = files.insert(w.file)
+        c.end_write(w.object, w.block, w.file, true, mut gone)
+        for f in gone { let _ = files.remove(f) }
+    }
+    // Every file that still exists belongs to an object, so nothing forgotten stays on disk.
+    for f in files.items() { assert c.disk.values_view().any({ d => d.file == f }) }
+    c.close()
+}
