@@ -1,0 +1,109 @@
+namespace norma.lifecycle
+
+/// Four people on `main`, two of whom know person 1. An older version of person 1 is masked, a
+/// snapshot and a branch still show it, and the branch also deleted person 2.
+priv fn busy_world() -> World
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer, BucketControl }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+{
+    let w: World = World.new()?
+    let side = norma.core.BranchNo { n: 2 }
+    w.write(norma.core.MAIN, [person_row(0, 0, "plain"), person_row(1, 1, "secret one"), person_row(2, 2, "plain"), knows_row(3, (0, 0), (1, 1))])?
+    w.fold(norma.core.MAIN)?
+    w.run("retain", plan_retain("ns", w.root, "old", "main", .None, 0)?)?
+    w.write(norma.core.MAIN, [person_row(1, 1, "secret two"), knows_row(4, (1, 1), (2, 2)), knows_row(5, (0, 0), (2, 2))])?
+    w.fold(norma.core.MAIN)?
+    w.run("branch", plan_branch(w.root, "side", "main", false, 0)?)?
+    w.write(side, [gone_row(2, 2), person_row(1, 1, "secret three")])?
+    w.fold(side)?
+    w.write(side, [person_row(1, 1, "secret four"), person_row(6, 3, "plain")])?
+    w.write(norma.core.MAIN, [gone_row(1, 1)])?
+    w
+}
+
+priv fn stage_of(w: World) -> norma.core.PurgeStage { w.root.purges[0].stage }
+
+priv fn waiting(w: World) -> Vec<norma.core.WaitingFor> { w.keeper.waiting_for(w.root.purges[0].no) }
+
+test "a purge removes every trace of a record and its relations, and nothing else" {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w: World = busy_world()?
+        assert w.mentions("secret") > 3
+        let approved = w.root.branches.here()[0].content
+        w.run("purge", plan_purge("ns", w.root, [person(1), person(9)], "law", 0)?)?
+        assert w.root.branches.here()[0].content != approved
+        assert w.root.purges[0].count == 1
+        // A new person may take the ID meanwhile.
+        w.write(norma.core.MAIN, [person_row(7, 1, "newcomer")])?
+        w.fold(norma.core.MAIN)?
+        w.settle(60)?
+        assert stage_of(w) == .Complete
+        assert w.root.purges[0].count == 3
+        assert w.mentions("secret") == 0
+        assert w.mentions("newcomer") > 0
+        assert w.mentions("plain") > 0
+        assert w.whole()
+        assert w.garbage()? == 0
+        // The snapshot still shows the others, and the relation between them is still on main.
+        let old = read_manifest("ns", w.root.retained.here()[0].manifest)?
+        assert old.records == 0 || old.records < 4
+        assert numbers_of("ns", w.root, [person(0), person(1), person(2), knows_row(5, (0, 0), (2, 2)).id, knows_row(3, (0, 0), (1, 1)).id])?
+            == [[norma.core.RecNo.of(0)], [norma.core.RecNo.of(7)], [norma.core.RecNo.of(2)], [norma.core.RecNo.of(5)], []]
+    } }
+}
+
+test "a purge waits for the log, open nodes and a bucket without versions" {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w: World = busy_world()?
+        w.root.open_logs = [norma.core.OpenLog { node: "node-b", epoch: norma.core.Epoch { n: 0 } }]
+        NodeControl.set_erased(false)
+        BucketControl.set_versioning(.Suspended)
+        w.run("purge", plan_purge("ns", w.root, [person(1)], "", 0)?)?
+        assert w.run("declare", plan_declare(w.root, "node-c", "op", 5) ?? .Ready(norma.core.Change { edits: [], uploads: [] }))?
+        w.settle(100)?
+        assert stage_of(w) == .Waiting
+        assert waiting(w) == [.BucketVersioning, .OpenNodes, .LocalLog]
+        NodeControl.set_erased(true)
+        BucketControl.set_versioning(.Off)
+        w.settle(5)?
+        assert waiting(w) == [.OpenNodes]
+        w.run("declare", plan_declare(w.root, "node-b", "op", 5)?)?
+        w.settle(5)?
+        assert stage_of(w) == .Declared
+        assert w.root.purges[0].declared.len() == 1
+    } }
+}
+
+test "a purge isn't complete while an old upload can land or an old object is left" {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w: World = busy_world()?
+        w.root.uploads_until = .Some(norma.core.Timer.wall_ns() + 4_000_000_000_000)
+        w.run("purge", plan_purge("ns", w.root, [person(1)], "", 0)?)?
+        w.settle(100)?
+        assert stage_of(w) == .Waiting && waiting(w) == [.Credentials, .Listing]
+        let late = norma.core.ObjectId { epoch: norma.core.Epoch { n: 0 }, nonce: norma.core.Id128 { hi: 5, lo: 5 }, n: 3 }
+        BucketControl.land(late.key("ns"), std.bytes.of_str("secret from a replaced writer"))
+        norma.core.TimerControl.advance(4_000_000_000_000)
+        for _ in 0..200 {
+            if stage_of(w) == .Complete { assert w.mentions("secret") == 0 }
+            if !w.turn()? { norma.core.TimerControl.advance(20_000_000_000) }
+        }
+        assert stage_of(w) == .Complete
+    } }
+}
+
+test "two purges run side by side, and the tombstone shrinks once the floor has passed" {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        let w: World = busy_world()?
+        w.run("one", plan_purge("ns", w.root, [person(1)], "", 0)?)?
+        for _ in 0..3 { let _ = w.turn()? }
+        w.run("two", plan_purge("ns", w.root, [person(0)], "", 0)?)?
+        w.settle(120)?
+        for p in w.root.purges { assert p.stage == .Complete }
+        assert w.mentions("name-0") == 0 && w.mentions("name-1") == 0 && w.mentions("name-2") > 0
+        assert w.root.purges[0].records != .Here([])
+        w.root.floor = w.root.seq
+        w.settle(5)?
+        for p in w.root.purges { assert p.records == .Here([]) && p.ids == .Here([]) }
+    } }
+}
