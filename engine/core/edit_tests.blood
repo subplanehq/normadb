@@ -6,13 +6,16 @@ priv fn some_object(n: u64) -> ObjectRef {
     ObjectRef { id: ObjectId { epoch: Epoch { n: 1 }, nonce: Id128 { hi: 0, lo: 1 }, n }, len: 40, digest: Digest { hi: n, lo: 0 } }
 }
 
-priv fn child(r: Root, name: str) -> Branch {
+/// A branch from the head of `parent`, or from an older snapshot if that has a tail.
+priv fn child_of(r: Root, parent: Branch, name: str) -> Branch {
     Branch {
-        no: BranchNo { n: r.counters.next_branch }, name: name.clone(), parent: .Some(MAIN), created: 0,
-        manifest: .None, head: Seq { n: 0 }, content: ContentVersion { n: 0 }, merge_base: .None,
+        no: BranchNo { n: r.counters.next_branch }, name: name.clone(), parent: .Some(parent.no),
+        old_start: r.tail.any { t => t.branch == parent.no }, created: 0, manifest: parent.manifest, head: Seq { n: 0 }, content: ContentVersion { n: 0 }, merge_base: .None,
         merged_up: Seq { n: 0 }, merged_down: Seq { n: 0 },
     }
 }
+
+priv fn child(r: Root, name: str) -> Branch { child_of(r, r.branches.here()[0], name) }
 
 priv fn batch(recs: Vec<u64>, n: u64) -> Batch {
     Batch {
@@ -35,7 +38,7 @@ priv fn draw_edit(mut t: std.Tape, r: Root, n: u64) -> Edit {
     let some = branches[t.pick(branches.len())].clone()
     let kept = r.retained.here()
     match t.pick(12) {
-        0 | 1 => .AddBranch(child(r, "b${t.pick(6)}")),
+        0 | 1 => .AddBranch(child_of(r, some, "b${t.pick(6)}")),
         2 => .DropBranch(some.no),
         3 => .MarkMerge { branch: some.no, base: some.manifest, up: Seq { n: t.pick(n + 1) }, down: Seq { n: t.pick(n + 1) } },
         4 => .SetManifest { branch: some.no, was: if t.pick(4) == 0 { .None } else { some.manifest }, now: some_object(n), new_content: t.pick(2) == 0 },
@@ -66,6 +69,16 @@ test "after any run of edits the root obeys its rules and may follow the last on
                     ok = ok && next.may_follow(r) && (try next.check()).is_ok()
                     // Every branch in the tail exists, and no two branches share a name or number.
                     for x in next.tail { ok = ok && next.branch(x.branch) is .Some(_) }
+                    // A retained snapshot's branch, and all above it, are live or remembered.
+                    let known = [b.clone() for b in next.dropped.here()]
+                    for b in next.branches.here() { known.push(b.clone()) }
+                    for s in next.retained.here() {
+                        let at: Option<BranchNo> = .Some(s.branch)
+                        while at is .Some(no) {
+                            let .Some(b) = known.find { b => b.no == no } else { ok = false; break }
+                            at = b.parent
+                        }
+                    }
                     let rows = next.branches.here()
                     for a in 0..rows.len() { for b in 0..a { ok = ok && rows[a].no != rows[b].no && rows[a].name != rows[b].name } }
                     r = next
@@ -87,6 +100,50 @@ test "a purge strips its rows from every branch and keeps the request IDs" {
     assert [t.rows for t in r.tail] == [1, 0]
     for t in r.tail { if t.data is .Inline(b) { assert b.requests.len() == 1 && !b.rows.any { x => x.rec == RecNo.of(3) } } }
     assert r.purges[0].seq == Seq { n: 4 }
+}
+
+priv fn restriction(name: str, recs: Vec<u64>) -> Restriction { Restriction { id: PublicId.of("T", name), records: [RecNo.of(x) for x in recs] } }
+
+test "a purge takes its records out of the restrictions" {
+    let r = start_root()
+    r.edit(.SetRestricted { was: [], now: [restriction("a", [1, 2]), restriction("b", [3]), restriction("c", [])] }, Seq { n: 1 })?
+    r.edit(.StartPurge { purge: purge(1), rows: [RecNo.of(1), RecNo.of(3)] }, Seq { n: 2 })?
+    assert r.restricted == .Here([restriction("a", [2]), restriction("c", [])])
+}
+
+test "a dropped branch stays known while a snapshot or an old start depends on it" {
+    let r = start_root()
+    r.edit(.SetManifest { branch: MAIN, was: .None, now: some_object(1), new_content: true }, Seq { n: 1 })?
+    r.edit(.AddBranch(child(r, "a")), Seq { n: 2 })?
+    let a = r.branch(BranchNo { n: 2 }) ?? child(r, "")
+    r.edit(.AddBranch(child_of(r, a, "b")), Seq { n: 3 })?
+    let b = r.branch(BranchNo { n: 3 }) ?? child(r, "")
+    let s = Retained { name: "s", branch: b.no, seq: b.head, manifest: some_object(1), created: 0, expires: .None }
+    r.edit(.AddRetained(s.clone()), Seq { n: 4 })?
+    r.edit(.DropBranch(b.no), Seq { n: 5 })?
+    r.edit(.DropBranch(a.no), Seq { n: 6 })?
+    // The snapshot needs b, and b's parent.
+    assert [x.no for x in r.dropped.here()] == [b.no, a.no]
+    let c = child(r, "c")
+    c.parent = .Some(b.no)
+    let refused = r.clone()
+    assert (try refused.edit(.AddBranch(c.clone()), Seq { n: 7 })) is .Err(_)
+    c.old_start = true
+    r.edit(.AddBranch(c.clone()), Seq { n: 7 })?
+    r.edit(.DropRetained { name: "s", seq: s.seq }, Seq { n: 8 })?
+    assert r.dropped.here().len() == 2
+    r.edit(.DropBranch(c.no), Seq { n: 9 })?
+    assert r.dropped.here().is_empty()
+}
+
+test "a branch that a snapshot depends on is folded before it is dropped" {
+    let r = start_root()
+    r.edit(.SetManifest { branch: MAIN, was: .None, now: some_object(1), new_content: true }, Seq { n: 1 })?
+    r.edit(.AddBranch(child(r, "a")), Seq { n: 2 })?
+    let a = r.branch(BranchNo { n: 2 }) ?? child(r, "")
+    r.edit(.AddRetained(Retained { name: "s", branch: a.no, seq: a.head, manifest: some_object(1), created: 0, expires: .None }), Seq { n: 3 })?
+    r.edit(.AddRows { branch: a.no, was: a.content, rows: 1, data: .Inline(batch([1], 1)) }, Seq { n: 4 })?
+    assert (try r.edit(.DropBranch(a.no), Seq { n: 5 })) is .Err(_)
 }
 
 test "a merge computed from older content is refused" {

@@ -98,6 +98,19 @@ test "a stricter record under the same public ID hides the deleted one, also aft
     assert shown(Scope.past(.Some(mine), Acls.of(old, tail), last, hidden), 2) == []
 }
 
+fn row(n: u64, acl: AclNo, key: str, live: bool) -> Row {
+    let p = PublicId.of("T", key)
+    Row { rec: no(n), id: p.clone(), type_no: .Entity(TypeNo { n: 1 }), acl, record: if live { .Some(Record.entity(p)) } else { .None } }
+}
+
+test "a tail that deletes, updates and recreates leaves the last lists behind" {
+    let d = LastAcls.new()
+    d.follow([row(1, STAFF, "a", true), row(1, STAFF, "a", false), row(2, BOARD, "a", true), row(2, BOARD, "a", true), row(3, STAFF, "b", false)])
+    assert d.len() == 2 && d.find(no(3)) is .Some(_)
+    let .Some(e) = d.find(no(1)) else { fail Damaged { what: "" } }
+    assert e.acl == STAFF && e.heir == .Some(no(2)) && d.with_id(e.id) == [no(1)]
+}
+
 test "a dropped branch also asks its parent, by number and by public ID" {
     let branch = column([STAFF, STAFF, STAFF, STAFF])
     // The parent moved 0 to the board, deleted 1 as a board record, knows 2's public ID as number 7, and never had 3.
