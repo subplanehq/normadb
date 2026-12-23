@@ -1,0 +1,537 @@
+/// The leak test of gate G. Random histories run through the engine's own code: root edits, folds, merges of parts,
+/// the permission service and the scope, on two shards. After every commit, what each caller sees on each branch and
+/// retained snapshot must be what plain_tests.blood says. Then the same with one mistake planted at a time.
+namespace norma.permissions
+
+const SHARDS: u64 = 2
+
+@derive(Copy, Eq, Show)
+enum Bug {
+    None, TodayIgnored, ParentIgnored, OldStartIgnored, TwinsMissing, HeirIgnored, DeadHeirIgnored, PrunedTooEarly, LastListLost,
+    WrongLastList, NewNumberFree, RestrictionIgnored, OneShardOnly, OldTable, OneShardOldTable, GroupsCut, MaskIgnored, EndsUnchecked, TailIgnored, TwinBlockMissing,
+}
+const BUGS: [Bug; 19] = [
+    .TodayIgnored, .ParentIgnored, .OldStartIgnored, .TwinsMissing, .HeirIgnored, .DeadHeirIgnored, .PrunedTooEarly, .LastListLost, .WrongLastList,
+    .NewNumberFree, .RestrictionIgnored, .OneShardOnly, .OldTable, .OneShardOldTable, .GroupsCut, .MaskIgnored, .EndsUnchecked, .TailIgnored, .TwinBlockMissing,
+]
+
+/// Record `n`. Numbers spread over eight blocks. Even blocks live on shard 0, and odd ones on shard 1.
+fn number(n: u64) -> norma.core.RecNo { norma.core.RecNo.at((n % 8).to_u32(), (n / 8).to_u32()) }
+fn shard_of(r: norma.core.RecNo) -> u64 { r.block().to_u64() % SHARDS }
+
+fn key_id(k: u64) -> norma.core.PublicId {
+    if k < NODES { return norma.core.PublicId.of("T", "n$k") }
+    let (a, b) = ENDS[k - NODES]
+    norma.core.RelationKey { source: key_id(a), type_name: "knows", destination: key_id(b) }.public_id()
+}
+
+struct World {
+    bug: Bug
+    root: norma.core.Root
+    old_table: Option<norma.core.ObjectRef>
+    manifests: Map<norma.core.ObjectId, norma.core.Manifest>
+    plain: Plain
+    next: u64
+}
+
+fn put_in(state: Shared<Mutex<Shelf>>, move bytes: Vec<u8>) -> norma.core.ObjectRef { Shared.with_mutex(state) { mut s => put(mut s, bytes.clone()) } }
+
+fn World.new(bug: Bug) -> World {
+    let root = norma.core.Root.empty(norma.core.Settings.new(true), norma.core.Id128 { hi: 0, lo: 1 }, 0)
+    root.counters.next_record = 1 << 20
+    let main = Limb { no: 1, name: "main", parent: .None, old_start: false, dropped: false, lives: Vec.filled(KEYS, []) }
+    World {
+        bug, root, old_table: .None, manifests: Map.new(), next: 0,
+        plain: Plain { rules: [Rule { allow: [], deny: [] }], restricted: Vec.filled(KEYS, false), limbs: [main], kept: [] },
+    }
+}
+
+fn World.edit(mut w: World, e: norma.core.Edit) fails { norma.core.Stale } {
+    w.root.seq = norma.core.Seq { n: w.root.seq.n + 1 }
+    w.root.edit(e, w.root.seq)?
+}
+
+fn World.manifest(w: World, b: norma.core.Branch) -> norma.core.Manifest {
+    match b.manifest { .Some(m) => w.manifests.get(m.id) ?? norma.core.Manifest.empty(w.root.settings), .None => norma.core.Manifest.empty(w.root.settings) }
+}
+
+fn tail_of(root: norma.core.Root, no: norma.core.BranchNo) -> Vec<norma.core.Row> {
+    let out: Vec<norma.core.Row> = []
+    for t in root.tail { if t.branch == no { if t.data is .Inline(b) { for r in b.rows { out.push(r.clone()) } } } }
+    out
+}
+
+/// A row of a node lives on its own shard. A relation is also on the shards of its ends.
+fn on_shard(r: norma.core.Row, shard: u64) -> bool {
+    if shard_of(r.rec) == shard { return true }
+    match r.type_no { .Relation { source, destination, .. } => shard_of(source) == shard || shard_of(destination) == shard, _ => false }
+}
+
+fn mask_of(state: Shared<Mutex<Shelf>>, p: norma.core.Part) -> norma.core.RecordSet {
+    let .Some(m) = p.mask else { return norma.core.RecordSet.new() }
+    let bytes = read_shelf(state, "ns", m) ?? []
+    let recs = norma.core.decode_object<Vec<norma.core.RecNo>>(.Page, bytes) ?? []
+    norma.core.RecordSet.of(recs)
+}
+
+/// Installs a manifest as the worker does.
+fn World.install(mut w: World, state: Shared<Mutex<Shelf>>, b: norma.core.Branch, move m: norma.core.Manifest) -> bool {
+    let r = put_in(state, norma.core.encode_object(.Manifest, m))
+    w.manifests.insert(r.id, m)
+    let folded = [t.seq for t in w.root.tail if t.branch == b.no]
+    w.root.apply_job(norma.core.JobCommit { job: norma.core.JobNo { n: 1 }, started: w.root.seq, branch: b.no, base: b.manifest, manifest: r, folded, next_job: 1, next_cluster: 1 })
+}
+
+fn World.fold(mut w: World, state: Shared<Mutex<Shelf>>, no: norma.core.BranchNo) -> bool {
+    let .Some(b) = w.root.branch(no) else { return false }
+    let m = w.manifest(b)
+    let rows = tail_of(w.root, no)
+    if rows.is_empty() && b.manifest is .Some(_) { return true }
+    let last: Map<norma.core.RecNo, u64> = Map.new()
+    for i in 0..rows.len() { last.insert(rows[i].rec, i) }
+    let recs = last.keys_view().to_vec()
+    recs.sort()
+    let parts: Vec<norma.core.Part> = []
+    for p in m.parts.here() {
+        let mask = mask_of(state, p)
+        for r in recs { let _ = mask.insert(r) }
+        let q = p.clone()
+        if w.bug != .MaskIgnored { q.mask = .Some(put_in(state, norma.core.encode_object<Vec<norma.core.RecNo>>(.Page, mask.to_vec()))) }
+        parts.push(q)
+    }
+    for s in 0..SHARDS {
+        let mine: Vec<norma.core.Row> = []
+        for r in recs { let row = rows[last.get_cloned(r) ?? 0].clone(); if row.record is .Some(_) && on_shard(row, s) { mine.push(row) } }
+        for x in build(norma.core.ShardNo { n: s.to_u16() }, mine) { parts.push(Shared.with_mutex(state) { mut shelf => store_part(mut shelf, x) }) }
+    }
+    m.parts = .Here(parts)
+    let gone = norma.core.LastAcls.of(m.last_acls.here()) ?? norma.core.LastAcls.new()
+    if w.bug != .LastListLost { gone.follow(rows) }
+    let keep = keeps_last(w.root, no)
+    if w.bug == .PrunedTooEarly { keep = w.root.retained.here().any { x => x.branch == no } }
+    m.last_acls = .Here(if keep { gone.rows() } else { [] })
+    w.install(state, b, m)
+}
+
+/// Merges all parts of each shard.
+fn World.compact(mut w: World, state: Shared<Mutex<Shelf>>, no: norma.core.BranchNo) -> bool {
+    if !w.fold(state, no) { return false }
+    let .Some(b) = w.root.branch(no) else { return false }
+    let m = w.manifest(b)
+    let parts: Vec<norma.core.Part> = []
+    for s in 0..SHARDS {
+        let inputs: Vec<norma.core.PartInput> = []
+        for p in m.parts.here() {
+            if p.shard.n.to_u64() == s { inputs.push(norma.core.PartInput { part: p.clone(), bytes: read_shelf(state, "ns", p.object) ?? [], dead: mask_of(state, p) }) }
+        }
+        for x in merge(norma.core.ShardNo { n: s.to_u16() }, inputs) ?? [] { parts.push(Shared.with_mutex(state) { mut shelf => store_part(mut shelf, x) }) }
+    }
+    m.parts = .Here(parts)
+    w.install(state, b, m)
+}
+
+fn World.write(mut w: World, limb: u64, move rows: Vec<norma.core.Row>) fails { norma.core.Stale } {
+    if rows.is_empty() { return }
+    let no = norma.core.BranchNo { n: w.plain.limbs[limb].no }
+    let .Some(b) = w.root.branch(no) else { fail norma.core.Stale { why: "no branch" } }
+    let n = rows.len().to_u32()
+    let now = admit(w.root.restricted.here(), rows)
+    w.edit(.AddRows { branch: no, was: b.content, rows: n, data: .Inline(norma.core.Batch { requests: [], rows, replaces: [] }) })?
+    if now is .Some(x) { if w.bug != .NewNumberFree { w.edit(.SetRestricted { was: w.root.restricted.here(), now: x })? } }
+}
+
+fn World.row(w: World, limb: u64, key: u64, no: u64, acl_no: u64, live: bool) -> norma.core.Row {
+    let id = key_id(key)
+    let type_no: norma.core.RowType = .Entity(norma.core.TypeNo { n: 1 })
+    if key >= NODES {
+        let (a, b) = ENDS[key - NODES]
+        let lives = w.plain.limbs[limb].lives.clone()
+        type_no = .Relation { no: norma.core.RelationNo { n: 1 }, source: number(newest(lives[a])), destination: number(newest(lives[b])) }
+    }
+    norma.core.Row { rec: number(no), id: id.clone(), type_no, acl: acl(acl_no), record: if live { .Some(norma.core.Record.entity(id)) } else { .None } }
+}
+fn newest(l: Vec<Life>) -> u64 { if l.len() == 0 { 0 } else { l[l.len() - 1].no } }
+fn is_live(l: Vec<Life>) -> bool { l.len() > 0 && l[l.len() - 1].live }
+
+/// Creates, updates or brings back a key. `no` is a number to use for a new record.
+fn World.put_key(mut w: World, limb: u64, key: u64, acl_no: u64, no: Option<u64>) fails { norma.core.Stale } {
+    if key >= NODES {
+        let (a, b) = ENDS[key - NODES]
+        if !is_live(w.plain.limbs[limb].lives[a]) || !is_live(w.plain.limbs[limb].lives[b]) { return }
+    }
+    let lives = w.plain.limbs[limb].lives[key].clone()
+    let n = if is_live(lives) { newest(lives) } else if no is .Some(x) { x } else { w.next += 1; w.next }
+    w.write(limb, [w.row(limb, key, n, acl_no, true)])?
+    let left = [l for l in lives if l.no != n]
+    left.push(Life { no: n, acl: acl_no, live: true })
+    w.plain.limbs[limb].lives[key] = left
+}
+
+/// Deletes a key and, for a node, its relations.
+fn World.delete_key(mut w: World, limb: u64, key: u64) fails { norma.core.Stale } {
+    if !is_live(w.plain.limbs[limb].lives[key]) { return }
+    let rows: Vec<norma.core.Row> = []
+    let keys: Vec<u64> = [key]
+    if key < NODES { for i in 0..ENDS.len() { if ENDS[i].0 == key || ENDS[i].1 == key { keys.push(NODES + i) } } }
+    for k in keys {
+        let lives = w.plain.limbs[limb].lives[k].clone()
+        if !is_live(lives) { continue }
+        let l = lives[lives.len() - 1]
+        // The mistake: the row says 1, whatever the list was.
+        rows.push(w.row(limb, k, l.no, if w.bug == .WrongLastList { 1 } else { l.acl }, false))
+        lives[lives.len() - 1].live = false
+        w.plain.limbs[limb].lives[k] = lives
+    }
+    w.write(limb, rows)?
+}
+
+fn World.set_rule(mut w: World, state: Shared<Mutex<Shelf>>, i: u64, move r: Rule) needs { norma.core.Blocks, norma.core.WriterUploads } fails { norma.core.Fault, norma.core.Stale } {
+    let rule = norma.core.AclRule { name: "acl$i", allow: ["g$g" for g in r.allow], deny: ["g$g" for g in r.deny] }
+    let c = plan_acls("ns", w.root, [rule])?
+    w.old_table = w.root.acl_table
+    w.edit(c.edits[0])?
+    if i < w.plain.rules.len() { w.plain.rules[i] = r } else { w.plain.rules.push(r) }
+}
+
+/// `from` is the position of a retained snapshot, or `None` for the parent's newest state.
+fn World.branch(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64, from: Option<u64>) fails { norma.core.Stale } {
+    let name = "b${w.root.counters.next_branch}"
+    let no = w.root.counters.next_branch
+    let parent = w.plain.limbs[limb].no
+    let lives = w.plain.limbs[limb].lives.clone()
+    let manifest: Option<norma.core.ObjectRef> = .None
+    if from is .Some(k) {
+        parent = w.plain.kept[k].branch
+        lives = w.plain.kept[k].lives.clone()
+        for s in w.root.retained.here() { if s.name == w.plain.kept[k].name { manifest = .Some(s.manifest) } }
+    } else {
+        let _ = w.fold(state, norma.core.BranchNo { n: parent })
+        if w.root.branch(norma.core.BranchNo { n: parent }) is .Some(b) { manifest = b.manifest }
+    }
+    let row = norma.core.Root.empty(w.root.settings, norma.core.Id128 { hi: 0, lo: 0 }, 0).branches.here()[0].clone()
+    row.no = norma.core.BranchNo { n: no }
+    row.name = name.clone()
+    row.parent = .Some(norma.core.BranchNo { n: parent })
+    row.old_start = from is .Some(_)
+    row.manifest = manifest
+    w.edit(.AddBranch(row))?
+    w.plain.limbs.push(Limb { no, name, parent: .Some(parent), old_start: from is .Some(_), dropped: false, lives })
+}
+
+fn World.retain(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64) fails { norma.core.Stale } {
+    let no = norma.core.BranchNo { n: w.plain.limbs[limb].no }
+    let _ = w.fold(state, no)
+    let .Some(b) = w.root.branch(no) else { return }
+    let .Some(m) = b.manifest else { return }
+    let name = "s${w.root.seq.n}"
+    w.edit(.AddRetained(norma.core.Retained { name: name.clone(), branch: no, seq: b.head, manifest: m, created: 0, expires: .None }))?
+    let lives = w.plain.limbs[limb].lives.clone()
+    w.plain.kept.push(Kept { name, branch: no.n, held: held(lives), lives })
+}
+
+fn World.drop_branch(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64) fails { norma.core.Stale } {
+    let no = norma.core.BranchNo { n: w.plain.limbs[limb].no }
+    for b in w.root.branches.here() { if b.parent == .Some(no) { return } }
+    if limb == 0 { return }
+    let _ = w.fold(state, no)
+    w.edit(.DropBranch(no))?
+    w.plain.limbs[limb].dropped = true
+}
+
+fn World.restrict(mut w: World, key: u64) fails { norma.core.Stale } {
+    let on = !w.plain.restricted[key]
+    // What the clean-up area's lookup gives: every number of the ID, on any branch or snapshot.
+    let recs: Vec<norma.core.RecNo> = []
+    for l in w.plain.limbs { for x in l.lives[key] { if !recs.contains(number(x.no)) { recs.push(number(x.no)) } } }
+    for s in w.plain.kept { for x in s.lives[key] { if !recs.contains(number(x.no)) { recs.push(number(x.no)) } } }
+    let c = if on { plan_restrict(w.root, [norma.core.Restriction { id: key_id(key), records: recs }], []) } else { plan_restrict(w.root, [], [key_id(key)]) }
+    w.edit(c.edits[0])?
+    w.plain.restricted[key] = on
+}
+
+fn draw_rule(mut t: std.Tape) -> Rule {
+    let allow: Vec<u64> = [g for g in 0..GROUPS if t.pick(2) == 0]
+    let deny: Vec<u64> = [g for g in 0..GROUPS if t.pick(8) == 0]
+    Rule { allow, deny }
+}
+
+fn World.step(mut w: World, state: Shared<Mutex<Shelf>>, mut t: std.Tape) needs { norma.core.Blocks, norma.core.WriterUploads } fails { norma.core.Fault, norma.core.Stale } {
+    let live = w.plain.live()
+    let limb = live[t.pick(live.len())]
+    let key = t.pick(KEYS)
+    let list = t.pick(4)
+    match t.pick(20) {
+        0 | 1 | 2 | 3 | 4 => {
+            let lives = w.plain.limbs[limb].lives[key].clone()
+            // A deleted key comes back under a new number, or under its last one.
+            w.put_key(limb, key, list, if lives.len() > 0 && t.bool() { .Some(newest(lives)) } else { .None })?
+        },
+        5 | 6 | 7 => w.delete_key(limb, key)?,
+        8 | 9 => if w.plain.kept.len() < 4 { w.retain(state, limb)? },
+        10 => if live.len() < 4 { w.branch(state, limb, .None)? },
+        11 => if live.len() < 4 && w.plain.kept.len() > 0 { w.branch(state, limb, .Some(t.pick(w.plain.kept.len())))? },
+        12 => w.drop_branch(state, limb)?,
+        13 => w.restrict(key)?,
+        14 => w.set_rule(state, 1 + t.pick(3), draw_rule(mut t))?,
+        15 => { let _ = w.fold(state, norma.core.BranchNo { n: w.plain.limbs[limb].no }) },
+        16 => {
+            // A merge into the parent: a record that the parent doesn't have keeps the branch's number.
+            let .Some(up) = w.plain.limbs[limb].parent else { let _ = w.compact(state, norma.core.BranchNo { n: 1 }); return }
+            let l = w.plain.limbs[limb].lives[key].clone()
+            let at = w.plain.limb(up)
+            if is_live(l) && !w.plain.limbs[at].dropped { w.put_key(at, key, l[l.len() - 1].acl, .Some(newest(l)))? }
+        },
+        // Two histories that random steps rarely find. A record is replaced by a stricter one, which goes too.
+        17 => {
+            w.put_key(limb, key, list, .None)?
+            w.retain(state, limb)?
+            w.delete_key(limb, key)?
+            w.put_key(limb, key, t.pick(4), .None)?
+            w.delete_key(limb, key)?
+        },
+        // A branch's parent moves a record to another list, deletes it and folds. Then the branch is dropped.
+        18 => if live.len() < 4 {
+            w.put_key(limb, key, list, .None)?
+            w.branch(state, limb, .None)?
+            w.retain(state, w.plain.limbs.len() - 1)?
+            w.put_key(limb, key, t.pick(4), .None)?
+            w.delete_key(limb, key)?
+            let _ = w.fold(state, norma.core.BranchNo { n: w.plain.limbs[limb].no })
+            w.drop_branch(state, w.plain.limbs.len() - 1)?
+        },
+        _ => if w.plain.kept.len() > 0 {
+            let i = t.pick(w.plain.kept.len())
+            let name = w.plain.kept[i].name.clone()
+            for s in w.root.retained.here() { if s.name == name { w.edit(.DropRetained { name: name.clone(), seq: s.seq })? } }
+            w.plain.kept = [Kept { name: k.name.clone(), branch: k.branch, held: k.held.clone(), lives: k.lives.clone() } for k in w.plain.kept if k.name != name]
+        },
+    }
+}
+
+/// One thing to look at: a branch now, or a retained snapshot.
+struct Look { branch: u64, past: bool, held: Vec<Option<Held>>, parts: Vec<norma.core.Part>, tail: Vec<norma.core.Row>, now: bool }
+
+fn World.looks(w: World) -> Vec<Look> {
+    let out: Vec<Look> = []
+    for i in w.plain.live() {
+        let l = w.plain.limbs[i].clone()
+        let .Some(b) = w.root.branch(norma.core.BranchNo { n: l.no }) else { continue }
+        out.push(Look { branch: l.no, past: l.old_start, held: held(l.lives), parts: w.manifest(b).parts.here(), tail: tail_of(w.root, b.no), now: true })
+    }
+    for s in w.root.retained.here() {
+        for k in w.plain.kept {
+            if k.name == s.name {
+                let m = w.manifests.get(s.manifest.id) ?? norma.core.Manifest.empty(w.root.settings)
+                out.push(Look { branch: k.branch, past: true, held: k.held.clone(), parts: m.parts.here(), tail: [], now: false })
+            }
+        }
+    }
+    out
+}
+
+/// Today's lists for one shard's records, branch by branch.
+fn World.today(w: World, l: Look, snap: norma.core.Acls) -> Option<norma.core.Today> needs { norma.core.Permissions } {
+    let path = levels_of(w.root, norma.core.BranchNo { n: l.branch })?
+    if w.bug == .ParentIgnored { path.truncate(1) }
+    let out: Option<norma.core.Today> = .None
+    for b in path {
+        let m = w.manifest(b)
+        let rows = if w.bug == .TailIgnored { [] } else { tail_of(w.root, b.no) }
+        let gone = last_of(w, m, rows)
+        let tail = norma.core.TailAcls.of(rows, { _ => true })
+        match move out {
+            .None => {
+                let c = column_of(m, norma.core.blocks_for(.None, snap, gone, []))
+                out = .Some(Shared.with(c) { c => norma.core.Today.of(snap, norma.core.Acls.of(c, tail), gone, path.len()) })
+                Shared.release(move c)
+            },
+            .Some(t) => {
+                let first = column_of(m, norma.core.blocks_for(.Some(t), snap, gone, []))
+                let odd = Shared.with(first) { c => t.strangers(snap, norma.core.Acls.of(c, tail), gone) }
+                Shared.release(move first)
+                // Stands in for the lookups of public IDs.
+                let lives = w.plain.limbs[w.plain.limb(b.no.n)].lives.clone()
+                let twins: Vec<(norma.core.RecNo, norma.core.RecNo)> = []
+                for r in odd { for k in 0..KEYS { if l.held[k] is .Some(h) { if number(h.no) == r {
+                    let live: Option<norma.core.RecNo> = if is_live(lives[k]) { .Some(number(newest(lives[k]))) } else { .None }
+                    if norma.core.number_of(key_id(k), live, gone) is .Some(there) { twins.push((r, there)) }
+                } } } }
+                if w.bug == .TwinsMissing { twins = [] }
+                let asked = if w.bug == .TwinBlockMissing { norma.core.blocks_for(.Some(t), snap, gone, []) } else { norma.core.blocks_for(.Some(t), snap, gone, twins) }
+                let c = column_of(m, asked)
+                let next = t.clone()
+                Shared.with(c) { c => next.add_parent(snap, norma.core.Acls.of(c, tail), gone, twins) }
+                Shared.release(move c)
+                out = .Some(next)
+            },
+        }
+    }
+    out
+}
+
+fn column_of(m: norma.core.Manifest, blocks: Vec<u32>) -> Shared<norma.core.AclColumn> from {} needs { norma.core.Permissions } {
+    let got = try norma.core.Permissions.column("ns", m.parts.here(), blocks)
+    match move got { .Ok(s) => move s, .Err(_) => Shared.new(norma.core.AclColumn.new()) }
+}
+
+fn last_of(w: World, m: norma.core.Manifest, rows: Vec<norma.core.Row>) -> norma.core.LastAcls {
+    let gone = norma.core.LastAcls.of(m.last_acls.here()) ?? norma.core.LastAcls.new()
+    if w.bug != .LastListLost { gone.follow(rows) }
+    if w.bug != .HeirIgnored && w.bug != .DeadHeirIgnored { return gone }
+    let rows: Vec<norma.core.LastAcl> = [norma.core.LastAcl { heir: if w.bug == .HeirIgnored { .None } else { e.heir }, heir_acl: .None, ..e } for e in gone.rows()]
+    norma.core.LastAcls.of(rows) ?? norma.core.LastAcls.new()
+}
+
+/// What one shard answers: for each key, whether its record may be seen here, and whether every way of asking agrees.
+struct Answer { seen: Vec<bool>, sound: bool }
+
+fn ask(l: Look, f: norma.core.FoldedAcls, tail: norma.core.TailAcls, s: norma.core.Scope, top: u64) -> Answer {
+    let seen: Vec<bool> = Vec.filled(KEYS, false)
+    let sound = true
+    let count: u64 = 0
+    for n in 1..top + 1 {
+        let r = number(n)
+        let folded = f.column.of_home(r) != norma.core.ABSENT && s.folded(r) is .Some(_)
+        let fresh = tail.contains(r) && s.fresh(r) is .Some(_)
+        if !folded && !fresh { continue }
+        count += 1
+        let known = false
+        for k in 0..KEYS { if l.held[k] is .Some(h) { if h.no == n { seen[k] = true; known = true } } }
+        sound = sound && known && folded != fresh
+    }
+    match list(f, s, 1000) { .Some(xs) => { sound = sound && xs.len() == count }, .None => { sound = false } }
+    Answer { seen, sound }
+}
+
+/// The first round asks which records the shard shows, and the second whether its steps agree with that.
+fn probe(l: Look, f: norma.core.FoldedAcls, tail: norma.core.TailAcls, s: norma.core.Scope, known: Option<Vec<bool>>, shard: u64, top: u64) -> Answer {
+    match known { .Some(seen) => Answer { seen: [], sound: steps_agree(l, shard, s, seen) }, .None => ask(l, f, tail, s, top) }
+}
+
+/// Steps along every relation, on the shard of the node that it leads to.
+fn steps_agree(l: Look, shard: u64, s: norma.core.Scope, seen: Vec<bool>) -> bool {
+    for k in NODES..KEYS {
+        let .Some(rel) = l.held[k] else { continue }
+        for e in [ENDS[k - NODES].0, ENDS[k - NODES].1] {
+            let .Some(to) = l.held[e] else { continue }
+            if shard_of(number(to.no)) != shard { continue }
+            let got = s.step(number(rel.no), acl(rel.acl), number(to.no), !s.acls().tail().contains(number(rel.no))) is .Some(_)
+            if got != (seen[k] && seen[e]) { return false }
+        }
+    }
+    true
+}
+
+/// The keys that the engine shows, or `None` if two ways of asking disagree.
+fn World.shown(w: World, l: Look, groups: [u64]) -> Option<Vec<u64>> needs { norma.core.Permissions } {
+    let names: Vec<str> = ["g$g" for g in groups]
+    if w.bug == .GroupsCut { names.truncate(2) }
+    let past = l.past
+    if w.bug == .TodayIgnored && !l.now { past = false }
+    if w.bug == .OldStartIgnored && l.now { past = false }
+
+    let seen: Vec<bool> = Vec.filled(KEYS, false)
+    let sound = true
+    // The first round finds what each shard shows, and the second takes the steps, which cross shards.
+    for round in 0u64..2 {
+        for shard in 0..SHARDS {
+            let mine = [r.clone() for r in l.tail if on_shard(r, shard)]
+            let v = view_of([p.clone() for p in l.parts if p.shard.n.to_u64() == shard], [b for b in 0u32..8 if b.to_u64() % SHARDS == shard])
+            v.tail_acls = norma.core.TailAcls.of(mine, { b => b.to_u64() % SHARDS == shard })
+            let away = w.bug == .RestrictionIgnored || (w.bug == .OneShardOnly && shard == 1)
+            let gone = if away { norma.core.RecordSet.new() } else { hidden(w.root.restricted.here(), []) }
+            let table = if w.bug == .OldTable || (w.bug == .OneShardOldTable && shard == 1) { w.old_table } else { w.root.acl_table }
+            let set = permitted_of(table, names)
+            let got = try norma.core.Permissions.folded(v)
+            let f = match move got { .Ok(f) => move f, .Err(_) => { sound = false; Shared.new(norma.core.FoldedAcls { column: norma.core.AclColumn.new(), members: norma.core.AclMembers { at: [0], records: [] } }) } }
+            let known: Option<Vec<bool>> = if round == 0 { .None } else { .Some(seen.clone()) }
+            let today: Option<norma.core.Today> = .None
+            if past { today = Shared.with(f) { f => w.today(l, norma.core.Acls.of(f.column, v.tail_acls)) }; if today is .None { sound = false } }
+            let a = Shared.with(set) { p => Shared.with(f) { f =>
+                let acls = norma.core.Acls.of(f.column, v.tail_acls)
+                match today {
+                    .Some(t) => probe(l, f, v.tail_acls, norma.core.Scope.past(.Some(p), acls, t, gone), known, shard, w.next),
+                    .None => probe(l, f, v.tail_acls, norma.core.Scope.head(.Some(p), acls, gone), known, shard, w.next),
+                }
+            } }
+            Shared.release(move f)
+            Shared.release(move set)
+            sound = sound && a.sound
+            for k in 0..a.seen.len() { seen[k] = seen[k] || a.seen[k] }
+        }
+    }
+    if !sound { return .None }
+    .Some([k for k in 0..KEYS if seen[k] && (k < NODES || w.bug == .EndsUnchecked || (seen[ENDS[k - NODES].0] && seen[ENDS[k - NODES].1]))])
+}
+
+fn permitted_of(table: Option<norma.core.ObjectRef>, names: Vec<str>) -> Shared<norma.core.AclSet> from {} needs { norma.core.Permissions } {
+    let .Some(t) = table else { return Shared.new(norma.core.AclSet.new()) }
+    let got = try norma.core.Permissions.permitted("ns", t, names)
+    match move got { .Ok(s) => move s, .Err(_) => Shared.new(norma.core.AclSet.new()) }
+}
+
+/// Runs one history. The first difference, or an empty text.
+fn history(mut t: std.Tape, bug: Bug, commits: u64, mut compared: u64) -> str {
+    let state = Shared.new_mutex(Shelf { objects: Map.new(), reads: 0 })
+    defer Shared.release_mutex(move state)
+    let w = World.new(bug)
+    provide { norma.core.Blocks.Shelf(state), norma.core.WriterUploads.Shelf(state) } {
+        provide { norma.core.Permissions.Live(1 << 28) } {
+            let callers: Vec<Vec<u64>> = []
+            for _ in 0u64..3 { callers.push([g for g in 0..GROUPS if t.pick(2) == 0]) }
+            for i in 1u64..4 { w.set_rule(state, i, draw_rule(mut t)) catch { _ => return "a rule was refused" } }
+            for c in 0..commits {
+                w.step(state, mut t) catch {
+                    norma.core.Stale { why } => return "step $c was stale: $why",
+                    norma.core.Fault { message, .. } => return "step $c was refused: $message",
+                }
+                for l in w.looks() {
+                    for g in callers {
+                        compared += 1
+                        let want = w.plain.visible(l.branch, l.held, l.past, g)
+                        let got = w.shown(l, g)
+                        if got != .Some(want.clone()) {
+                            return "commit $c, branch ${l.branch}, now ${std.text.show(l.now)}, groups ${std.text.show(g)}: shown ${std.text.show(got)}, but the rules say ${std.text.show(want)}"
+                        }
+                    }
+                }
+            }
+            ""
+        }
+    }
+}
+
+/// How many histories it takes to find a difference, up to `most`, and what it is.
+fn first_leak(seed: u64, bug: Bug, commits: u64, most: u64, mut compared: u64) -> (u64, str) needs { std.test.Asserts } {
+    let found = ""
+    let tries: u64 = 0
+    verify.property(seed: seed, trials: most) { mut t =>
+        if found == "" { tries += 1; found = history(mut t, bug, commits, mut compared) }
+        true
+    }
+    (tries, found)
+}
+
+test "no history shows a caller more or less than the rules say" (seed: u64) {
+    let compared: u64 = 0
+    let (_, found) = first_leak(seed, .None, 24, 1, mut compared)
+    assert found == ""
+}
+
+/// The planted leaks from `from` on, every fourth, that no history gave away.
+fn missed(from: u64) -> str needs { std.test.Asserts } {
+    let out = ""
+    let i = from
+    while i < BUGS.len() {
+        let compared: u64 = 0
+        if first_leak(5, BUGS[i], 40, 40, mut compared).1 == "" { out.push("${std.text.show(BUGS[i])} ") }
+        i += 4
+    }
+    out
+}
+
+// In four tests, so that they run side by side.
+test "every planted leak is found, part 1" { assert missed(0) == "" }
+test "every planted leak is found, part 2" { assert missed(1) == "" }
+test "every planted leak is found, part 3" { assert missed(2) == "" }
+test "every planted leak is found, part 4" { assert missed(3) == "" }

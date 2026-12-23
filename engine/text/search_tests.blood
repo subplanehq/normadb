@@ -67,8 +67,8 @@ test "skipping finds exactly what scoring everything finds" (seed: u64) {
                 for r in 0..c.docs.len() { today.set(rec_of(r), norma.core.AclNo { n: if t.pick(9) == 0 { 3 } else { c.acl[r] } }) }
                 let nothing = norma.core.TailAcls.new()
                 let gone_acls = norma.core.LastAcls.new()
-                let now = norma.core.Current { acls: norma.core.Acls.of(today, nothing), gone: gone_acls, parent: .None }
                 let acls = norma.core.Acls.of(folded, tail)
+                let now = norma.core.Today.of(acls, norma.core.Acls.of(today, nothing), gone_acls, 1)
                 let who: Option<view norma.core.AclSet> = if t.pick(4) == 0 { .None } else { .Some(words) }
                 let scope = if t.pick(4) == 0 { norma.core.Scope.past(who, acls, now, hidden) } else { norma.core.Scope.head(who, acls, hidden) }
                 if t.bool() { scope = scope.with_only(only) }

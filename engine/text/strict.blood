@@ -82,7 +82,7 @@ pub fn strict_counts(p: TextPart, terms: [Term], scope: norma.core.Scope, gone: 
 {
     let out = Counts.new(terms.len)
     // An old snapshot also applies each record's current list, which the part doesn't know.
-    if scope.is_old() {
+    if scope.today() is .Some(_) {
         for r in 0..p.records {
             if r % 4096 == 0 { deadline.check()? }
             if p.length(r) > 0 && is_live(p, scope, masked, r) { out.docs += 1; out.tokens += p.length(r).to_u64() }
