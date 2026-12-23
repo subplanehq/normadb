@@ -1,0 +1,92 @@
+/// The whole chain with real tasks and a real socket: a writer, the desk, and a worker on the other end.
+namespace norma.worker
+
+priv struct Pen { root: norma.core.Root, sent: u64, live: u64 }
+
+priv fn add_batch(mut p: Pen, rows: u64) {
+    let b = norma.core.Batch { requests: [], rows: [], replaces: [] }
+    for _ in 0..rows {
+        let n = p.sent
+        p.sent += 1
+        // Every fourth row replaces a record of an earlier batch.
+        let rec = if n % 4 == 3 && n > 8 { n - 9 } else { n }
+        let id = norma.core.PublicId.of("T", "k$rec")
+        let r = norma.core.Record.entity(id)
+        r.acl = .Some("a$n")
+        b.rows.push(norma.core.Row { rec: norma.core.RecNo.of(rec), id, type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 1 }, record: .Some(r) })
+        if rec == n { p.live += 1 } else { b.replaces.push(norma.core.RecNo.of(rec)) }
+    }
+    let seq = norma.core.Seq { n: p.root.seq.n + 1 }
+    let _ = try p.root.add_rows(norma.core.MAIN, seq, rows.to_u32(), .Inline(b))
+    next_root(mut p)
+}
+
+priv fn next_root(mut p: Pen) { p.root.seq = norma.core.Seq { n: p.root.seq.n + 1 }; p.root.commit = norma.core.Id128 { hi: 3, lo: p.root.seq.n } }
+
+/// Writes 40 batches and lands every job, then asks for a last fold. False if it takes too long.
+priv fn write_all(mut p: Pen) -> bool needs { norma.core.Jobs, norma.core.Timer } {
+    norma.core.Jobs.observe("n", p.root)
+    let until = norma.core.Timer.now_ns() + 20_000_000_000
+    let batches: u64 = 0
+    while norma.core.Timer.now_ns() < until {
+        if norma.core.Jobs.ready("n") is .Some(c) { if p.root.apply_job(c) { next_root(mut p) }; norma.core.Jobs.observe("n", p.root) }
+        if batches < 40 { add_batch(mut p, 8); batches += 1; norma.core.Jobs.observe("n", p.root) } else {
+            if p.root.tail.is_empty() { return true }
+            norma.core.Jobs.want_fold("n", norma.core.MAIN)
+        }
+        norma.core.Timer.sleep_ns(2_000_000)
+    }
+    false
+}
+
+priv fn keep_stepping(role: Role, done: std.sync.Atomic<bool>) needs { Desk, norma.core.Timer } {
+    while !done.load(.SeqCst) { if !Desk.step(role) { norma.core.Timer.sleep_ns(1_000_000) } }
+}
+
+test "writes are folded through a real worker socket" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("w")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("jobs.sock")?
+    let settings = norma.core.Settings.new(true)
+    settings.spaces.push(norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: 1, distance: .Cosine })
+    let root = norma.core.Root.empty(settings, norma.core.Id128 { hi: 1, lo: 1 }, 0)
+    root.epoch = norma.core.Epoch { n: 1 }
+    root.counters.next_record = 1_000
+    let pen = Pen { root, sent: 0, live: 0 }
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    provide { std.tasks.PoolTasks, norma.core.Timer.Live, Drawer.Memory(), Store(), Cache(), Uploads(), Builder(), Clusters(), Crew.Process(path.clone()), norma.core.Jobs.Live(small()) } {
+        scope {
+            let worker = fork { let _ = try serve_jobs(path, 2, done) }
+            let light = fork { keep_stepping(.Light, done) }
+            let heavy = fork { keep_stepping(.Heavy, done) }
+            let whole = write_all(mut pen)
+            done.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move light)
+            std.tasks.Task.join_ok(move heavy)
+            std.tasks.Task.join_ok(move worker)
+            assert whole
+        }
+        let .Some(b) = pen.root.branch(norma.core.MAIN) else { return }
+        let l = load_manifest("n", b.manifest, pen.root.settings)?
+        assert l.m.records == pen.live
+        let rows: u64 = 0
+        for p in l.parts { if p.kind is .Records { rows += p.rows - p.hidden } }
+        assert rows == pen.live
+    }
+}
+}
+
+test "a damaged message is refused" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let o = Outcome.new()
+        for i in 0..t.pick(5) { o.hides.push(norma.core.RecNo.of(i * 3)) }
+        let bytes = encode_message(o)
+        let same = decode_message<Outcome>(bytes) catch { _ => return false }
+        if same != o { return false }
+        let at = t.pick(bytes.len())
+        bytes[at] = bytes[at] ^ (1u8 << t.pick(8).to_u8())
+        let short = bytes.slice(0, t.pick(bytes.len()))
+        (try decode_message<Outcome>(bytes)) is .Err(_) && (try decode_message<Outcome>(short)) is .Err(_)
+    }
+}

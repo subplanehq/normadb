@@ -1,0 +1,286 @@
+/// Random histories of writes and jobs. Jobs overlap in every way that the claims allow, and after each landing
+/// the folded data has to match a plain list of what was written.
+namespace norma.worker
+
+/// Mistakes to plant, to show that the checks notice them.
+@derive(Copy, Eq, Show)
+priv enum Flaw {
+    None,
+    /// A fold files vectors into a cluster that is being split.
+    FoldIntoSplit,
+    /// A job forgets which rows went out of date while it ran.
+    OldRowsReturn,
+    /// A fold leaves the older rows of its records visible.
+    NothingHidden,
+}
+
+priv struct World {
+    flaw: Flaw
+    root: norma.core.Root
+    site: Site
+    /// Every committed row, in order.
+    log: Vec<(u64, norma.core.Row)>
+    running: Vec<Work>
+    /// Record number of the next record of each of the first blocks.
+    slots: Vec<u64>
+    clock: i64
+    landed: Vec<str>
+}
+
+priv fn small() -> Tempo {
+    Tempo { fold_rows: 4, fold_age_ns: 50, fold_max: 30, fan: 3, group_rows: 40, shard_rows: 25, dead_percent: 30 }
+}
+
+priv fn world(flaw: Flaw) -> World {
+    let settings = norma.core.Settings.new(true)
+    settings.spaces.push(norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: 1, distance: .Cosine })
+    let root = norma.core.Root.empty(settings, norma.core.Id128 { hi: 1, lo: 1 }, 0)
+    root.epoch = norma.core.Epoch { n: 1 }
+    root.counters.next_record = 8 * norma.core.BLOCK_LEN
+    World { flaw, root, site: Site.new("n", root, small()), log: [], running: [], slots: [0, 0, 0, 0, 0, 0, 0, 0], clock: 0, landed: [] }
+}
+
+/// The newest rows up to a commit, deletes included.
+priv fn state_at(w: World, seq: u64) -> Map<norma.core.RecNo, norma.core.Row> {
+    let m: Map<norma.core.RecNo, norma.core.Row> = Map.new()
+    for (s, row) in w.log { if s <= seq { let _ = m.insert(row.rec, row.clone()) } }
+    m
+}
+
+priv fn write(mut w: World, mut t: std.Tape) {
+    let now = state_at(w, w.root.seq.n)
+    let live: Vec<norma.core.RecNo> = []
+    now.for_each { r, row => if row.record is .Some(_) { live.push(r) } }
+    live.sort()
+    let b = norma.core.Batch { requests: [], rows: [], replaces: [] }
+    let used: Set<norma.core.RecNo> = Set.new()
+    for _ in 0..1 + t.pick(4) {
+        let what = t.pick(5)
+        if what < 2 && !live.is_empty() {
+            // An update or a delete.
+            let r = live[t.pick(live.len())]
+            if !used.insert(r) { continue }
+            let .Some(old) = now.get_cloned(r) else { continue }
+            old.acl = norma.core.AclNo { n: 1 + t.pick(5).to_u32() }
+            if t.pick(3) == 0 { old.record = .None } else if old.record is .Some(x) { let y = x.clone(); y.acl = .Some("a${t.pick(1000)}"); old.record = .Some(y) }
+            b.rows.push(old)
+            b.replaces.push(r)
+            continue
+        }
+        let block = t.pick(8)
+        let rec = norma.core.RecNo.of(block * norma.core.BLOCK_LEN + w.slots[block])
+        w.slots[block] += 1
+        let n: u64 = rec.n
+        if what == 2 && live.len() > 1 {
+            let key = norma.core.RelationKey { source: norma.core.PublicId.of("T", "s$n"), type_name: "r", destination: norma.core.PublicId.of("T", "d$n") }
+            let kind = norma.core.RowType.Relation { no: norma.core.RelationNo { n: 1 }, source: live[t.pick(live.len())], destination: live[t.pick(live.len())] }
+            b.rows.push(norma.core.Row { rec, id: key.public_id(), type_no: kind, acl: norma.core.AclNo { n: 1 }, record: .Some(norma.core.Record.relation(key)) })
+        } else {
+            let id = norma.core.PublicId.of("T", "k$n")
+            b.rows.push(norma.core.Row { rec, id, type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 1 }, record: .Some(norma.core.Record.entity(id)) })
+        }
+        let _ = used.insert(rec)
+    }
+    if b.rows.is_empty() { return }
+    let seq = norma.core.Seq { n: w.root.seq.n + 1 }
+    for r in b.rows { w.log.push((seq.n, r.clone())) }
+    let _ = try w.root.add_rows(norma.core.MAIN, seq, b.rows.len().to_u32(), .Inline(b))
+    commit(mut w)
+}
+
+priv fn commit(mut w: World) {
+    w.root.seq = norma.core.Seq { n: w.root.seq.n + 1 }
+    w.root.commit = norma.core.Id128 { hi: 2, lo: w.root.seq.n }
+    w.clock += 10
+    w.site.observe(w.root, w.clock)
+}
+
+priv fn job_name(t: Task) -> str { match t { .Fold { .. } => "fold", .Merge { .. } => "merge", .Tend { .. } => "tend", .Move { .. } => "move" } }
+
+priv fn forget_busy(t: Task) -> Task {
+    match t { .Fold { entries, places, clusters, first, .. } => .Fold { entries: entries.clone(), places: places.clone(), clusters: clusters.clone(), busy: [], first }, _ => t.clone() }
+}
+
+/// The task as if it had seen today's masks.
+priv fn forget_masks(t: Task, now: [norma.core.Part]) -> Task {
+    let .Merge { shard, parts } = t else { return t.clone() }
+    let out: Vec<norma.core.Part> = []
+    for p in parts { let x = p.clone(); for n in now { if n.object == p.object { x.mask = n.mask } }; out.push(x) };
+    .Merge { shard, parts: out }
+}
+
+priv fn step(mut w: World, mut t: std.Tape, mut names: u64) needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.WriterUploads, norma.core.PartBuilder, norma.core.VectorClusters, norma.core.Timer, std.tasks.Tasks } fails { JobFailed } {
+    names += 1
+    let nonce = norma.core.Id128 { hi: 9, lo: names }
+    match t.pick(9) {
+        0 | 1 => write(mut w, mut t),
+        2 | 3 => {
+            // Finish any running job.
+            if w.running.is_empty() { return }
+            let i = t.pick(w.running.len())
+            let work = w.running[i].clone()
+            let _ = try w.running.remove(i)
+            let o = run_work(work)?
+            check_outcome(work, o)?
+            if w.flaw is .NothingHidden { o.hides = [] }
+            w.site.finish(work.nonce, .Some(o), w.clock)
+        },
+        4 => {
+            if w.site.plan_fold(w.clock, nonce) is .Some(x) {
+                let y = x.clone()
+                if w.flaw is .FoldIntoSplit { y.task = forget_busy(y.task) }
+                w.running.push(y)
+            }
+        },
+        5 => { if w.site.plan_heavy(nonce) is .Some(x) { w.running.push(x.clone()) } },
+        6 => {
+            let looks = w.site.to_tend()
+            if looks.is_empty() { return }
+            if look_around("n", w.root.settings, looks)? is .Some((at, task)) { if w.site.plan_tend(looks[at], task, nonce) is .Some(x) { w.running.push(x.clone()) } } else { w.site.no_tending(looks[0].branch, looks[0].at) }
+        },
+        7 => {
+            if w.site.to_settle() is .Some(found) {
+                let l = found.clone()
+                // A write may land while the manifest is being made.
+                if w.flaw is .OldRowsReturn { for j in mut l.jobs { j.work.task = forget_masks(j.work.task, l.loaded.parts) } }
+                let made: Vec<norma.core.ObjectRef> = []
+                let r = land("n", l, mut made)?
+                if t.pick(3) == 0 { write(mut w, mut t) }
+                w.site.offer(l, r, made)
+            }
+        },
+        _ => {
+            if w.site.ready is .Some(r) {
+                let c = r.commit.clone()
+                if !w.root.apply_job(c) { fail failed("the writer refused a job") }
+                for j in w.site.claims { for n in r.nonces { if j.work.nonce == n { w.landed.push(job_name(j.work.task)) } } }
+                commit(mut w)
+            }
+        },
+    }
+    while w.site.to_load() is .Some(b) {
+        let l = load_manifest("n", b.manifest, w.root.settings)?
+        w.site.put_loaded(b.no, l)
+    }
+}
+
+/// Live rows of all parts of one kind, with the shard of their part.
+priv fn items_of(l: Loaded, kind: norma.core.PartKind) -> Vec<(u16, Item)> needs { norma.core.Blocks } fails { JobFailed } {
+    let out: Vec<(u16, Item)> = []
+    for p in l.parts {
+        if p.kind != kind { continue }
+        let mask = Mask { recs: cached_mask("n", p.mask)? }
+        for x in intact(try read_items(cached("n", p.object)?))? { if !mask.hides(norma.core.RecNo.of(x.rec)) { out.push((p.shard.n, x)) } }
+    }
+    out.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    out
+}
+
+/// What is wrong with the folded data, or nothing.
+priv fn wrong(w: World) -> str needs { norma.core.Blocks } fails { JobFailed } {
+    let .Some(b) = w.site.branch(norma.core.MAIN) else { return "no main" }
+    let l = load_manifest("n", b.manifest, w.root.settings)?
+    let truth = state_at(w, l.m.seq.n)
+    let places = Places.of(l.places)
+    let rows: Vec<norma.core.Row> = []
+    truth.for_each { _, row => if row.record is .Some(_) { rows.push(row.clone()) } }
+    if l.m.records != rows.len() { return "the count of records is ${l.m.records} and not ${rows.len()}" }
+    let want: Vec<norma.core.Row> = rows.clone()
+    want.sort_by { a, b => a.rec.cmp(b.rec) }
+    let got: Vec<norma.core.Row> = []
+    for p in l.parts {
+        if !(p.kind is .Records) { continue }
+        let input = norma.core.PartInput { part: p.clone(), bytes: cached("n", p.object)?, dead: norma.core.RecordSet.of(cached_mask("n", p.mask)?) }
+        for r in intact(try all_rows(input))? { if places.shard(r.rec.block()) != p.shard { return "a record is on the wrong shard" }; got.push(r.clone()) }
+    }
+    got.sort_by { a, b => a.rec.cmp(b.rec) }
+    if got != want { return "the record parts differ" }
+    let outward: Vec<(u16, Item)> = []
+    let inward: Vec<(u16, Item)> = []
+    let lists: Set<(u16, u64, u64)> = Set.new()
+    for r in want {
+        let rec: u64 = r.rec.n
+        let acl = r.acl.n.to_u64()
+        let _ = lists.insert((places.shard(r.rec.block()).n, rec, acl))
+        if r.type_no is .Relation { source, destination, .. } {
+            let d = places.shard(destination.block()).n
+            let s = places.shard(source.block()).n
+            outward.push((d, Item { rec, under: destination.n }))
+            inward.push((s, Item { rec, under: source.n }))
+            let _ = lists.insert((d, rec, acl))
+            let _ = lists.insert((s, rec, acl))
+        }
+    }
+    outward.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    inward.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    if items_of(l, .RelationsOut)? != outward { return "outward relations differ" }
+    if items_of(l, .RelationsIn)? != inward { return "inward relations differ" }
+    let columns = items_of(l, .AclColumn)?
+    if columns.len() != lists.len() { return "access lists: ${columns.len()} rows and not ${lists.len()}" }
+    for (s, x) in columns { if !lists.contains((s, x.rec, x.under)) { return "an access list is wrong" } }
+    // Each vector once, on its shard, in a cluster of that shard's table.
+    let codes = items_of(l, .VectorCodes)?
+    if codes.len() != want.len() { return "${codes.len()} vectors and not ${want.len()}" }
+    let seen: Set<u64> = Set.new()
+    for (s, x) in codes {
+        if !seen.insert(x.rec) { return "a vector is there twice" }
+        if places.shard(norma.core.RecNo.of(x.rec).block()).n != s { return "a vector is on the wrong shard" }
+        let there = false
+        for c in l.clusters { if c.0.shard.n == s && c.0.no.n == x.under { there = true } }
+        if !there { return "a vector's cluster is gone" }
+        if !truth.contains(norma.core.RecNo.of(x.rec)) { return "a vector of nobody" }
+    }
+    ""
+}
+
+/// Plays one history, and says what went wrong and which jobs landed.
+priv fn play(flaw: Flaw, mut t: std.Tape, steps: u64, salt: u64) -> (str, Vec<str>) needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.WriterUploads, norma.core.PartBuilder, norma.core.VectorClusters, norma.core.Timer, std.tasks.Tasks } {
+    let w = world(flaw)
+    let names = salt
+    for i in 0..steps {
+        let before = w.landed.len()
+        let went = try step(mut w, mut t, mut names)
+        if went is .Err(e) { return ("step $i: ${e.why}", w.landed.clone()) }
+        if w.landed.len() == before { continue }
+        let found = try wrong(w)
+        match found {
+            .Ok(s) => { if !s.is_empty() { return ("step $i, after ${w.landed[w.landed.len() - 1]}: $s", w.landed.clone()) } },
+            .Err(e) => return ("step $i: ${e.why}", w.landed.clone()),
+        }
+    }
+    ("", w.landed.clone())
+}
+
+test "folded data matches what was written, whatever jobs overlap" (seed: u64) {
+    let kinds: Map<str, u64> = Map.new()
+    let salt: u64 = 0
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1), Drawer.Memory(), Store(), Cache(), Uploads(), Builder(), Clusters() } {
+        verify.property(seed: seed, trials: 4) { mut t =>
+            salt += 1_000_000
+            let (bad, landed) = play(.None, mut t, 400, salt)
+            for k in landed { let _ = kinds.insert(k.clone(), (kinds.get_cloned(k) ?? 0) + 1) }
+            if !bad.is_empty() { dbg(bad.clone()) }
+            bad.is_empty()
+        }
+    }
+    // The test means nothing unless every kind of job took part.
+    for k in ["fold", "merge", "tend", "move"] { assert (kinds.get_cloned(k) ?? 0) > 0 }
+}
+
+test "planted mistakes are noticed" {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1), Drawer.Memory(), Store(), Cache(), Uploads(), Builder(), Clusters() } {
+        let salt: u64 = 0
+        for flaw in [Flaw.FoldIntoSplit, .OldRowsReturn, .NothingHidden] {
+            let noticed = false
+            verify.property(seed: 5, trials: 12) { mut t =>
+                if !noticed {
+                    salt += 1_000_000
+                    let (bad, _) = play(flaw, mut t, 400, salt)
+                    noticed = !bad.is_empty()
+                }
+                true
+            }
+            assert noticed
+        }
+    }
+}

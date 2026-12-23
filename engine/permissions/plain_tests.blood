@@ -1,0 +1,75 @@
+/// The permission rules once more, as a person would read them in section 10 of the architecture. The leak test
+/// compares the engine with this. It keeps the whole history and shares no code with the engine.
+namespace norma.permissions
+
+/// Keys 0 to 2 are nodes. The others are relations between two of them. So few that one history reuses each often.
+const NODES: u64 = 3
+const KEYS: u64 = 5
+const ENDS: [(u64, u64); 2] = [(0, 1), (1, 2)]
+const GROUPS: u64 = 4
+
+/// A record number that a key had on one branch, with its last access list.
+@derive(Copy, Eq)
+struct Life { no: u64, acl: u64, live: bool }
+
+struct Limb { no: u64, name: str, parent: Option<u64>, old_start: bool, dropped: bool, lives: Vec<Vec<Life>> }
+
+/// What a snapshot holds: number and list by key.
+@derive(Copy, Eq)
+struct Held { no: u64, acl: u64 }
+struct Kept { name: str, branch: u64, held: Vec<Option<Held>>, lives: Vec<Vec<Life>> }
+
+struct Rule { allow: Vec<u64>, deny: Vec<u64> }
+
+struct Plain { rules: Vec<Rule>, restricted: Vec<bool>, limbs: Vec<Limb>, kept: Vec<Kept> }
+
+fn Plain.limb(p: Plain, no: u64) -> u64 { for i in 0..p.limbs.len() { if p.limbs[i].no == no { return i } }; 0 }
+fn Plain.live(p: Plain) -> Vec<u64> { [i for i in 0..p.limbs.len() if !p.limbs[i].dropped] }
+
+fn held(lives: Vec<Vec<Life>>) -> Vec<Option<Held>> {
+    let out: Vec<Option<Held>> = Vec.filled(KEYS, .None)
+    for k in 0..KEYS { for l in lives[k] { if l.live { out[k] = .Some(Held { no: l.no, acl: l.acl }) } } }
+    out
+}
+
+fn Plain.may(p: Plain, acl: u64, groups: [u64]) -> bool {
+    if acl == 0 { return false }
+    let yes = false
+    for g in groups {
+        if p.rules[acl].deny.contains(g) { return false }
+        if p.rules[acl].allow.contains(g) { yes = true }
+    }
+    yes
+}
+
+/// Whether today's lists allow a record of an older snapshot: on its own branch, and on the parent of each branch
+/// that was dropped or began in the past.
+fn Plain.may_today(p: Plain, branch: u64, key: u64, no: u64, groups: [u64]) -> bool {
+    let at = p.limb(branch)
+    let mine = no
+    while true {
+        let lives = p.limbs[at].lives[key].clone()
+        if lives.len() > 0 {
+            let newest = lives[lives.len() - 1]
+            // Whoever has the public ID now, or had it last, must be visible.
+            if !p.may(newest.acl, groups) { return false }
+            let known = false
+            for l in lives { if l.no == mine { known = true; if !p.may(l.acl, groups) { return false } } }
+            if !known { mine = newest.no }
+        }
+        if !p.limbs[at].dropped && !p.limbs[at].old_start { return true }
+        let .Some(up) = p.limbs[at].parent else { return true }
+        at = p.limb(up)
+    }
+    false
+}
+
+/// The keys that a caller may see. A relation also needs both its ends.
+fn Plain.visible(p: Plain, branch: u64, has: Vec<Option<Held>>, past: bool, groups: [u64]) -> Vec<u64> {
+    let ok: Vec<bool> = Vec.filled(KEYS, false)
+    for k in 0..KEYS {
+        let .Some(h) = has[k] else { continue }
+        ok[k] = !p.restricted[k] && p.may(h.acl, groups) && (!past || p.may_today(branch, k, h.no, groups))
+    }
+    [k for k in 0..KEYS if ok[k] && (k < NODES || (ok[ENDS[k - NODES].0] && ok[ENDS[k - NODES].1]))]
+}

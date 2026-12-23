@@ -1,0 +1,221 @@
+/// Runs the background jobs of all namespaces that this engine writes: `norma.core.Jobs.Live`.
+///
+/// The writer talks to [[norma.core.Jobs]] and never waits. The work happens in [[Desk]]'s `step`, which the
+/// program calls in a loop from a few tasks.
+namespace norma.worker
+
+/// Whoever runs jobs. The worker process does it behind a socket, and tests do it in place.
+pub shareable service Crew {
+    fn run(w: Work) -> Outcome fails { JobFailed };
+}
+
+/// Runs jobs right here. For tests, and for a program with a single process.
+pub layer Crew.Here: Crew needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } {
+    fn run(w: Work) -> Outcome fails { JobFailed } { run_work(w)? }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// Folds, and new manifests for finished jobs. At least one task has to do only this, so that a long merge
+    /// never holds up writes.
+    Light,
+    /// Everything.
+    Heavy,
+}
+
+/// The engine's side of the background work.
+pub shareable service Desk {
+    /// Does one thing, and waits for it. False if there is nothing to do for now, so wait a little. Each call
+    /// may run in a task of its own.
+    fn step(role: Role) -> bool;
+    /// For logs and tests: failures since the start, and the last one.
+    fn trouble() -> (u64, str);
+}
+
+priv struct Office { sites: Vec<Site>, turn: u64, failed: u64, last: str }
+
+priv enum Todo {
+    Nothing,
+    Load { ns: str, branch: norma.core.Branch, settings: norma.core.Settings },
+    Settle { ns: str, landing: Landing },
+    Run(Work),
+    Look { ns: str, settings: norma.core.Settings, looks: Vec<Look> },
+    Discard { ns: str, made: Vec<norma.core.ObjectRef> },
+}
+
+/// The first thing that any namespace needs, starting with another one each time.
+priv fn Office.next(mut o: Office, role: Role, now: i64, nonce: norma.core.Id128) -> Todo {
+    let n = o.sites.len()
+    if n == 0 { return .Nothing }
+    o.turn = (o.turn + 1) % n
+    for i in 0..n {
+        let at = (o.turn + i) % n
+        let todo = next_for(mut o.sites[at], role, now, nonce)
+        if !(todo is .Nothing) { return todo }
+    }
+    .Nothing
+}
+
+priv fn next_for(mut s: Site, role: Role, now: i64, nonce: norma.core.Id128) -> Todo {
+    if !s.discard.is_empty() { let made = s.discard.clone(); s.discard.clear(); return .Discard { ns: s.ns.clone(), made } }
+    if now < s.not_before { return .Nothing }
+    if s.loading { return .Nothing }
+    if s.to_load() is .Some(b) { s.loading = true; return .Load { ns: s.ns.clone(), branch: b.clone(), settings: s.root.settings.clone() } }
+    if !s.settling { match s.to_settle() { .Some(l) => { s.settling = true; return .Settle { ns: s.ns.clone(), landing: l.clone() } }, .None => {} } }
+    match s.plan_fold(now, nonce) { .Some(w) => return .Run(w.clone()), .None => {} }
+    if role is .Light { return .Nothing }
+    // Clusters come before merges, because they would otherwise wait behind them for ever.
+    let looks = s.to_tend()
+    if !looks.is_empty() { return .Look { ns: s.ns.clone(), settings: s.root.settings.clone(), looks } }
+    match s.plan_heavy(nonce) { .Some(w) => .Run(w.clone()), .None => .Nothing }
+}
+
+priv fn Office.site(o: Office, ns: str) -> Option<u64> {
+    for i in 0..o.sites.len() { if o.sites[i].ns == ns { return .Some(i) } }
+    .None
+}
+
+priv fn Office.fail(mut o: Office, ns: str, why: str, now: i64) {
+    o.failed += 1
+    o.last = "$ns: $why"
+    if o.site(ns) is .Some(i) {
+        o.sites[i].failures = std.num.min(o.sites[i].failures + 1, 9)
+        o.sites[i].not_before = now + (100_000_000u64 << (o.sites[i].failures - 1).to_u64()).to_i64()
+    }
+}
+
+/// Runs a job and checks what came back.
+priv fn run_checked(w: Work) -> Outcome needs { Crew, norma.core.ObjectStore, std.tasks.Tasks } fails { JobFailed } {
+    let o = Crew.run(w)?
+    check_outcome(w, o)?
+    o
+}
+
+/// Makes and stores the next manifest. `made` lists what was stored, even after a failure.
+priv fn land(ns: str, l: Landing, mut made: Vec<norma.core.ObjectRef>) -> norma.core.ObjectRef needs { norma.core.Blocks, norma.core.WriterUploads, norma.core.Timer } fails { JobFailed } {
+    let m = settle(ns, l.root, l.branch, l.loaded, l.jobs, mut made)?
+    put_object(ns, norma.core.encode_object(.Manifest, m), mut made)?
+}
+
+/// The most urgent cluster of these shards and spaces.
+priv fn look_around(ns: str, settings: norma.core.Settings, looks: Vec<Look>) -> Option<(u64, norma.core.ClusterTask)> needs { norma.core.Blocks, norma.core.VectorClusters } fails { JobFailed } {
+    let clusters = cached_rows(ns, looks[0].clusters)?
+    for i in 0..looks.len() {
+        let x = looks[i]
+        let v = norma.core.ShardView {
+            namespace_name: ns.clone(), shard: x.shard, seq: x.seq, settings: settings.clone(), parts: x.parts.clone(),
+            clusters: [c.clone() for c in clusters if c.shard == x.shard], tail: [], blocks: [], tail_acls: norma.core.TailAcls.new(),
+        }
+        let tasks = norma.core.VectorClusters.plan(v, x.space, []) catch { e => fail failed("can't look at clusters: $e") }
+        if !tasks.is_empty() { return .Some((i, tasks[0])) }
+    }
+    .None
+}
+
+pub layer norma.core.Jobs.Live(tempo: Tempo): norma.core.Jobs, Desk needs { Crew, norma.core.ObjectStore, norma.core.Blocks, norma.core.WriterUploads, norma.core.VectorClusters, norma.core.Timer, std.tasks.Tasks } {
+    let office: Shared<Mutex<Office>> = Shared.new_mutex(Office { sites: [], turn: 0, failed: 0, last: "" })
+
+    fn observe(ns: str, root: norma.core.Root) {
+        let now = norma.core.Timer.now_ns()
+        office.with_mutex { o =>
+            match o.site(ns) {
+                .Some(i) => o.sites[i].observe(root, now),
+                .None => { let s = Site.new(ns, root, tempo); s.observe(root, now); o.sites.push(s) },
+            }
+        }
+    }
+    fn want_fold(ns: str, branch: norma.core.BranchNo) { office.with_mutex { o => if o.site(ns) is .Some(i) { o.sites[i].want(branch) } } }
+    fn ready(ns: str) -> Option<norma.core.JobCommit> {
+        office.with_mutex { o =>
+            match o.site(ns) {
+                .Some(i) => match o.sites[i].ready { .Some(r) => .Some(r.commit.clone()), .None => .None },
+                .None => .None,
+            }
+        }
+    }
+    fn pending(ns: str) -> Vec<norma.core.ObjectId> { office.with_mutex { o => match o.site(ns) { .Some(i) => o.sites[i].pending(), .None => [] } } }
+    fn may_upload(ns: str, object: norma.core.ObjectId) -> bool {
+        office.with_mutex { o =>
+            let running = false
+            if o.site(ns) is .Some(i) { for c in o.sites[i].claims { if c.work.nonce == object.nonce && c.work.epoch == object.epoch { running = true } } }
+            running
+        }
+    }
+    fn forget(ns: str) { office.with_mutex { o => o.sites.retain { s => s.ns != ns } } }
+    fn trouble() -> (u64, str) { office.with_mutex { o => (o.failed, o.last.clone()) } }
+
+    fn step(role: Role) -> bool {
+        let now = norma.core.Timer.now_ns()
+        let nonce = norma.core.Timer.random()
+        let todo: Todo = office.with_mutex { o => o.next(role, now, nonce) }
+        match todo {
+            .Nothing => return false,
+            .Discard { ns, made } => norma.core.WriterUploads.drop(ns, made),
+            .Load { ns, branch, settings } => {
+                let got = try load_manifest(ns, branch.manifest, settings)
+                let end = norma.core.Timer.now_ns()
+                office.with_mutex { o =>
+                    if o.site(ns) is .Some(i) { o.sites[i].loading = false }
+                    match got {
+                        .Ok(l) => { if o.site(ns) is .Some(i) { o.sites[i].put_loaded(branch.no, l.clone()) } },
+                        .Err(e) => o.fail(ns, e.why, end),
+                    }
+                }
+            },
+            .Run(w) => {
+                let got = try run_checked(w)
+                let end = norma.core.Timer.now_ns()
+                office.with_mutex { o =>
+                    if got is .Err(e) { o.failed += 1; o.last = "${w.ns}: ${e.why}" }
+                    if o.site(w.ns) is .Some(i) { o.sites[i].finish(w.nonce, match got { .Ok(x) => .Some(x.clone()), .Err(_) => .None }, end) }
+                }
+            },
+            .Settle { ns, landing } => {
+                let made: Vec<norma.core.ObjectRef> = []
+                let got = try land(ns, landing, mut made)
+                let end = norma.core.Timer.now_ns()
+                office.with_mutex { o =>
+                    if o.site(ns) is .Some(i) { o.sites[i].settling = false }
+                    match got {
+                        .Ok(r) => { if o.site(ns) is .Some(i) { o.sites[i].offer(landing, r, made) } },
+                        .Err(e) => {
+                            // The outcome may not fit the branch any more, so its jobs are planned again.
+                            o.fail(ns, e.why, end)
+                            if o.site(ns) is .Some(i) {
+                                for x in made { o.sites[i].discard.push(x) }
+                                o.sites[i].drop_claims({ c => !landing.nonces.contains(c.work.nonce) })
+                            }
+                        },
+                    }
+                }
+            },
+            .Look { ns, settings, looks } => {
+                let got = try look_around(ns, settings, looks)
+                let end = norma.core.Timer.now_ns()
+                let work: Option<Work> = office.with_mutex { o =>
+                    let go: Option<Work> = .None
+                    match got {
+                        .Ok(found) => {
+                            if o.site(ns) is .Some(i) {
+                                if found is .Some((at, task)) { go = o.sites[i].plan_tend(looks[at], task, nonce) }
+                                // Not tidy, but the cluster can't be claimed now. Any new manifest brings another look.
+                                if go is .None { o.sites[i].no_tending(looks[0].branch, looks[0].at) }
+                            }
+                        },
+                        .Err(e) => o.fail(ns, e.why, end),
+                    }
+                    go
+                }
+                if work is .Some(w) {
+                    let done = try run_checked(w)
+                    let later = norma.core.Timer.now_ns()
+                    office.with_mutex { o =>
+                        if done is .Err(e) { o.failed += 1; o.last = "$ns: ${e.why}" }
+                        if o.site(ns) is .Some(i) { o.sites[i].finish(w.nonce, match done { .Ok(x) => .Some(x.clone()), .Err(_) => .None }, later) }
+                    }
+                }
+            },
+        }
+        true
+    }
+}

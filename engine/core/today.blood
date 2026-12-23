@@ -1,0 +1,126 @@
+/// What today's access lists ask of an older snapshot's records.
+namespace norma.core
+
+/// The access lists that a record of an older snapshot needs today, beyond the one that the snapshot has. The same
+/// for every caller, so it can be kept until one of the branches it was made from changes.
+///
+/// It is made for one shard's records, one branch at a time: first the snapshot's own branch, then its parent if
+/// that branch was dropped or has `old_start`, and so on.
+pub struct Today {
+    priv asked: RecordSet
+    priv lists: Map<RecNo, Vec<AclNo>>
+    /// Records that the last branch knows under another number, because both sides created the same public ID.
+    priv moved: Map<RecNo, RecNo>
+    /// Branches still to come.
+    priv missing: u64
+}
+
+/// Starts with the snapshot's own branch. `now` and `gone` are that branch as it is today, for every block of
+/// [[blocks_for]], whatever shard it lives on. `branches` is how many have a say, this one included.
+pub fn Today.of(snapshot: Acls, now: Acls, gone: LastAcls, branches: u64) -> Today requires branches > 0 {
+    let t = Today { asked: RecordSet.new(), lists: Map.new(), moved: Map.new(), missing: branches - 1 }
+    each_record(snapshot) { r, a =>
+        let b = now.get(r)
+        if b != a {
+            // The branch has lost track of a record that says nothing here. Nobody may see it.
+            if b != ABSENT { t.ask(r, b) } else if !t.ask_gone(r, r, now, gone) { t.ask(r, NOBODY) }
+        }
+    }
+    t
+}
+
+/// The blocks that `now` must cover for the next branch: those of the snapshot's records, by the numbers that the
+/// branch knows them by, and those of later records with the same public ID. Without one of them a record could look
+/// like one that the branch never had. For the snapshot's own branch, `t` is `.None`.
+pub fn blocks_for(t: Option<view Today>, snapshot: Acls, gone: LastAcls, twins: [(RecNo, RecNo)]) -> Vec<u32> {
+    let all: Set<u32> = Set.new()
+    for b in snapshot.folded.blocks() { let _ = all.insert(b) }
+    for r in snapshot.tail.records() { let _ = all.insert(r.block()) }
+    if t is .Some(t) { for r in t.moved.keys_view() { let _ = all.insert((t.moved.get_cloned(r) ?? r).block()) } }
+    for (_, there) in twins { let _ = all.insert(there.block()) }
+    gone.by_rec.for_each { _, e => if e.heir is .Some(h) { let _ = all.insert(h.block()) } }
+    let out = all.items_view().to_vec()
+    out.sort()
+    out
+}
+
+priv fn each_record(s: Acls, f: (RecNo, AclNo) -> ()) {
+    let blocks = s.folded.blocks()
+    let cells = s.folded.cells()
+    for p in 0..blocks.len() {
+        for i in 0..BLOCK_LEN {
+            let a = cells[p * BLOCK_LEN + i]
+            if a == ABSENT { continue }
+            let r = RecNo.at(blocks[p], i.to_u32())
+            if !s.tail.contains(r) { f(r, a) }
+        }
+    }
+    for r in s.tail.records() {
+        let a = s.get(r)
+        if a != ABSENT { f(r, a) }
+    }
+}
+
+priv fn Today.ask(mut t: Today, r: RecNo, a: AclNo) {
+    let _ = t.asked.insert(r)
+    let all = t.lists.get_cloned(r) ?? []
+    if !all.contains(a) { all.push(a) }
+    t.lists.insert(r, all)
+}
+
+/// Asks for the last list of a deleted record, and for that of the record that has its public ID now, or had it
+/// last. False if the branch doesn't know the record.
+priv fn Today.ask_gone(mut t: Today, r: RecNo, known_as: RecNo, now: Acls, gone: LastAcls) -> bool {
+    let .Some(e) = gone.find(known_as) else { return false }
+    t.ask(r, e.acl)
+    if e.heir is .Some(h) { let a = now.get(h); t.ask(r, if a == ABSENT { NOBODY } else { a }) }
+    else if e.heir_acl is .Some(a) { t.ask(r, a) }
+    true
+}
+
+/// The snapshot's records that the next parent doesn't know by number. It may know them by their public ID.
+pub fn Today.strangers(t: Today, snapshot: Acls, now: Acls, gone: LastAcls) -> Vec<RecNo> {
+    let out: Vec<RecNo> = []
+    each_record(snapshot) { r, _ =>
+        let x = t.moved.get_cloned(r) ?? r
+        if now.get(x) == ABSENT && gone.find(x) is .None { out.push(r) }
+    }
+    out
+}
+
+/// The parent's number of a public ID that is live there, or else of the newest deleted record that had it.
+pub fn number_of(id: PublicId, live: Option<RecNo>, gone: LastAcls) -> Option<RecNo> {
+    if live is .Some(_) { return live }
+    for r in gone.with_id(id_digest(id)) {
+        // Every older one names a later record.
+        if gone.find(r) is .Some(e) { if e.heir is .None && e.heir_acl is .None { return .Some(r) } }
+    }
+    .None
+}
+
+/// Adds the next parent as it is today. `twins` has the strangers that it does know, with the numbers that it knows
+/// them by. A parent that never had a record has no say.
+pub fn Today.add_parent(mut t: Today, snapshot: Acls, now: Acls, gone: LastAcls, twins: [(RecNo, RecNo)]) requires !t.is_complete() {
+    for (r, there) in twins { t.moved.insert(r, there) }
+    each_record(snapshot) { r, a =>
+        let x = t.moved.get_cloned(r) ?? r
+        let b = now.get(x)
+        if b == ABSENT { let _ = t.ask_gone(r, x, now, gone) } else if b != a { t.ask(r, b) }
+    }
+    t.missing -= 1
+}
+
+/// Whether every branch that has a say was added.
+pub fn Today.is_complete(t: Today) -> bool { t.missing == 0 }
+
+/// The records that need more than the snapshot's own list.
+pub fn Today.records(t: Today) -> [RecNo] from { t } { t.lists.keys_view() }
+
+@inline
+pub fn Today.allows(t: Today, p: AclSet, r: RecNo) -> bool { !t.asked.contains(r) || t.all_in(p, r) }
+
+priv fn Today.all_in(t: Today, p: AclSet, r: RecNo) -> bool {
+    let .Some(all) = t.lists.get_view(r) else { return false }
+    for i in 0..all.len() { if !p.contains(all[i]) { return false } }
+    true
+}

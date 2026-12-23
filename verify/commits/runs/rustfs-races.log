@@ -1,0 +1,21 @@
+== RustFS
+race: 4 writers
+  5261 commits confirmed (0 of them only by reading the root), 695 replaced, 0 never settled, 695 attempts without a clear reply, 0 violations
+  root write p50 4.5 ms, p90 6.2 ms, p99 9.2 ms, max 40.3 ms (5261)
+race: lost, late and doubled requests
+  4453 commits confirmed (503 of them only by reading the root), 700 replaced, 0 never settled, 1259 attempts without a clear reply, 0 violations
+  root write p50 5.5 ms, p90 8.7 ms, p99 13.3 ms, max 48.7 ms (4453)
+  proxy: fine 6866, late 291, lost reply 282, lost request 302, twice 316
+race: the server stalls for 5 s, again and again
+  3 times
+  2819 commits confirmed (3 of them only by reading the root), 358 replaced, 0 never settled, 363 attempts without a clear reply, 0 violations
+  root write p50 4.3 ms, p90 5.3 ms, p99 7.2 ms, max 5054.9 ms (2819)
+race: the server is killed, again and again
+  4 times
+  5185 commits confirmed (1 of them only by reading the root), 568 replaced, 0 never settled, 570 attempts without a clear reply, 0 violations
+  root write p50 3.9 ms, p90 4.9 ms, p99 6.9 ms, max 1421.5 ms (5185)
+race: the power fails, again and again
+  4 times
+  5030 commits confirmed (0 of them only by reading the root), 569 replaced, 0 never settled, 570 attempts without a clear reply, 0 violations
+  root write p50 4.2 ms, p90 5.2 ms, p99 6.8 ms, max 584.6 ms (5030)
+No violations

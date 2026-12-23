@@ -1,0 +1,128 @@
+/// Rows that a manifest keeps in place or on pages, and masks. The engine writes both.
+namespace norma.worker
+
+/// Rows up to this many bytes stay in the manifest.
+priv const HERE_MAX: u64 = 16_384
+/// A page is closed once it holds this much, and a smaller last page is filled up first.
+priv const PAGE_BYTES: u64 = 1_048_576
+
+fn put_object(ns: str, bytes: [u8], mut made: Vec<norma.core.ObjectRef>) -> norma.core.ObjectRef needs { norma.core.WriterUploads } fails { JobFailed } {
+    let r = norma.core.WriterUploads.put(ns, bytes) catch { e => fail failed("can't store an object: $e") }
+    made.push(r)
+    r
+}
+
+fn cached(ns: str, r: norma.core.ObjectRef) -> Vec<u8> needs { norma.core.Blocks } fails { JobFailed } {
+    let bytes = norma.core.Blocks.whole(ns, r) catch { e => fail failed("can't read ${r.id.key(ns)}: $e") }
+    defer Shared.release(move bytes)
+    bytes.with { b => b.clone() }
+}
+
+fn cached_rows<T: bind.Pack + std.Clone>(ns: str, p: norma.core.Paged<T>) -> Vec<T> needs { norma.core.Blocks } fails { JobFailed } {
+    match p {
+        .Here(rows) => rows.clone(),
+        .Pages(pages) => {
+            let out: Vec<T> = []
+            for page in pages {
+                let bytes = cached(ns, page)?
+                let rows: Vec<T> = intact(try norma.core.decode_object<Vec<T>>(.Page, bytes))?
+                for r in rows { out.push(r.clone()) }
+            }
+            out
+        },
+    }
+}
+
+priv fn packed_len<T: bind.Pack>(x: T) -> u64 {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(x, mut b)
+    b.len()
+}
+
+/// Drops the rows that `keep` refuses and adds `new` at the end. Pages that lose nothing stay as they are, so
+/// a small change to a long list writes little.
+fn revise<T: bind.Pack + std.Clone>(ns: str, old: norma.core.Paged<T>, new: [T], mut made: Vec<norma.core.ObjectRef>, keep: view T -> bool) -> norma.core.Paged<T> needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
+    let pages: Vec<norma.core.ObjectRef> = []
+    let loose: Vec<T> = []
+    match old {
+        .Here(rows) => { for r in rows { if keep(r) { loose.push(r.clone()) } } },
+        .Pages(refs) => {
+            for i in 0..refs.len() {
+                let bytes = cached(ns, refs[i])?
+                let rows: Vec<T> = intact(try norma.core.decode_object<Vec<T>>(.Page, bytes))?
+                let left: Vec<T> = []
+                for r in rows { if keep(r) { left.push(r.clone()) } }
+                let last = i + 1 == refs.len() && bytes.len() < PAGE_BYTES && !new.is_empty()
+                if left.len() == rows.len() && !last { pages.push(refs[i]) } else if last { loose = left } else if !left.is_empty() {
+                    pages.push(put_object(ns, norma.core.encode_object(.Page, left), mut made)?)
+                }
+            }
+        },
+    }
+    for r in new { loose.push(r.clone()) }
+    if pages.is_empty() && packed_len(loose) <= HERE_MAX { return .Here(loose) }
+    let page: Vec<T> = []
+    let size: u64 = 0
+    for r in loose {
+        let n = packed_len(r)
+        if size > 0 && size + n > PAGE_BYTES {
+            pages.push(put_object(ns, norma.core.encode_object(.Page, page), mut made)?)
+            page = []
+            size = 0
+        }
+        page.push(r.clone())
+        size += n
+    }
+    if !page.is_empty() { pages.push(put_object(ns, norma.core.encode_object(.Page, page), mut made)?) };
+    .Pages(pages)
+}
+
+/// Rising numbers that are in either list.
+fn both(a: [norma.core.RecNo], b: [norma.core.RecNo]) -> Vec<norma.core.RecNo> {
+    let out: Vec<norma.core.RecNo> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i] < b[j]) { out.push(a[i]); i += 1 } else {
+            if i < a.len() && a[i] == b[j] { i += 1 }
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}
+
+/// Rising numbers of `now` that aren't in `then`.
+fn grown(then: [norma.core.RecNo], now: [norma.core.RecNo]) -> Vec<norma.core.RecNo> {
+    let out: Vec<norma.core.RecNo> = []
+    let i: u64 = 0
+    for r in now {
+        while i < then.len() && then[i] < r { i += 1 }
+        if i == then.len() || then[i] != r { out.push(r) }
+    }
+    out
+}
+
+fn cached_mask(ns: str, m: Option<norma.core.ObjectRef>) -> Vec<norma.core.RecNo> needs { norma.core.Blocks } fails { JobFailed } {
+    let .Some(r) = m else { return [] }
+    let bytes = cached(ns, r)?
+    let mask = intact(try Mask.read(bytes))?
+    mask.recs.clone()
+}
+
+/// Masks written for one manifest. Parts of a group usually hide the same records, and then share one.
+struct MaskWriter { written: Map<norma.core.Digest, norma.core.ObjectRef> }
+
+/// Hides more records of a part. `recs` rises, and those out of the part's range are left out.
+fn MaskWriter.hide(mut w: MaskWriter, ns: str, mut p: norma.core.Part, recs: [norma.core.RecNo], mut made: Vec<norma.core.ObjectRef>) needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
+    let mine: Vec<norma.core.RecNo> = [r for r in recs if p.first <= r && r <= p.last]
+    if mine.is_empty() { return }
+    let old = cached_mask(ns, p.mask)?
+    let all = both(old, mine)
+    if all.len() == old.len() { return }
+    let bytes = norma.core.encode_object(.Page, all)
+    let d = norma.core.Digest.of(bytes)
+    let r: norma.core.ObjectRef = match w.written.get_cloned(d) { .Some(r) => r, .None => { let r = put_object(ns, bytes, mut made)?; let _ = w.written.insert(d, r); r } }
+    p.mask = .Some(r)
+    p.hidden = all.len()
+}

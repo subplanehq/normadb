@@ -1,0 +1,25 @@
+/// Which branches have a say in who may see an older snapshot.
+namespace norma.permissions
+
+/// The branches whose access lists of today count for a snapshot of `no`, itself first, for `norma.core.Today`. Each one that was dropped or
+/// has `old_start` is followed by its parent. `None` if the root has lost one, and then nothing may be shown.
+pub fn levels_of(root: norma.core.Root, no: norma.core.BranchNo) -> Option<Vec<norma.core.Branch>> requires root.is_loaded() {
+    let out: Vec<norma.core.Branch> = []
+    let at = no
+    while true {
+        let live = root.branch(at)
+        let row = match live { .Some(b) => b.clone(), .None => root.dropped.here().find { b => b.no == at }? }
+        let alone = live is .Some(_) && !row.old_start
+        let parent = row.parent
+        out.push(row)
+        if alone { return .Some(out) }
+        at = parent?
+    }
+    .None
+}
+
+/// Whether a fold must keep the branch's `last_acls`. A retained snapshot of the branch can show its deleted
+/// records. So can one of a branch made from it, now or later, and once that branch is dropped this one is asked.
+pub fn keeps_last(root: norma.core.Root, no: norma.core.BranchNo) -> bool requires root.is_loaded() {
+    root.keeps_last_acls(no)
+}

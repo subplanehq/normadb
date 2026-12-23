@@ -2,8 +2,11 @@
 Package {
     name: "norma.worker"
     version: "0.1.0"
-    caps: []
+    caps: [.Net, .Fs]
     deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
-    test_caps: [.Scheduler]
-    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+    test_caps: [.Scheduler, .Clock, .Random, .Env, .Fs, .Net, .Process, .Stdio]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+        Dep { name: "norma.host", source: .Path { path: "../host" }, caps: [.Clock, .Random] }
+    ]
 }

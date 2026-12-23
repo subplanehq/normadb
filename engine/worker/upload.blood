@@ -1,0 +1,48 @@
+/// Uploads of new objects by the worker process.
+namespace norma.worker
+
+/// Above this, an object goes up in several requests.
+priv const WHOLE_MAX: u64 = 67_108_864
+priv const PIECE: u64 = 33_554_432
+priv const TRIES: u64 = 6
+
+fn failed(why: str) -> JobFailed { JobFailed { why: why.clone() } }
+
+/// Stores a new object. Its name holds this run's random nonce, so an object that is already there
+/// can only come from an earlier attempt of this call, with the same bytes.
+fn upload(key: str, bytes: [u8]) needs { norma.core.ObjectStore, norma.core.Timer } fails { JobFailed } {
+    let last = "no attempt"
+    for i in 0u64..TRIES {
+        if i > 0 { norma.core.Timer.sleep_ns((100_000_000u64 << (i - 1)).to_i64()) }
+        let sent = try upload_once(key, bytes)
+        if sent is .Err(e) { last = std.text.show(e) } else { return }
+        if (try norma.core.ObjectStore.head(key)) is .Ok(m) {
+            if m.size == bytes.len() { return }
+            fail failed("$key is there with another size")
+        }
+    }
+    fail failed("can't store $key: $last")
+}
+
+priv fn upload_once(key: str, bytes: [u8]) needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    if bytes.len() <= WHOLE_MAX {
+        let _ = norma.core.ObjectStore.put(key, bytes, .Absent)?
+        return
+    }
+    let id = norma.core.ObjectStore.start_upload(key)?
+    let etags: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(bytes.len(), at + PIECE)
+        let sent = try norma.core.ObjectStore.put_part(key, id, etags.len() + 1, bytes[at..to])
+        match sent {
+            .Ok(e) => etags.push(e.clone()),
+            .Err(e) => {
+                let _ = try norma.core.ObjectStore.abort_upload(key, id)
+                fail e.clone()
+            },
+        }
+        at = to
+    }
+    let _ = norma.core.ObjectStore.finish_upload(key, id, etags, .Absent)?
+}

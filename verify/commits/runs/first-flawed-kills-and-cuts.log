@@ -1,0 +1,71 @@
+== RustFS
+speed: 1 namespace(s), root 32768 bytes, batch 0 bytes
+  root write p50 7.7 ms, p90 9.5 ms, p99 17.8 ms, max 25.4 ms (300)
+  write to confirmation p50 58.3 ms, p90 98.8 ms, p99 108.0 ms, max 125.5 ms (30200), 0 errors
+speed: 1 namespace(s), root 262144 bytes, batch 0 bytes
+  root write p50 10.2 ms, p90 12.4 ms, p99 25.8 ms, max 48.6 ms (300)
+  write to confirmation p50 60.9 ms, p90 101.2 ms, p99 110.8 ms, max 148.8 ms (30199), 0 errors
+speed: 1 namespace(s), root 32768 bytes, batch 1048576 bytes
+  root write p50 4.3 ms, p90 5.5 ms, p99 10.2 ms, max 34.6 ms (300)
+  batch upload p50 15.6 ms, p90 17.6 ms, p99 25.2 ms, max 49.2 ms (300)
+  write to confirmation p50 70.9 ms, p90 111.4 ms, p99 121.2 ms, max 153.9 ms (30200), 0 errors
+speed: 8 namespace(s), root 32768 bytes, batch 0 bytes
+  root write p50 6.5 ms, p90 7.9 ms, p99 11.3 ms, max 20.1 ms (2400)
+  write to confirmation p50 56.8 ms, p90 97.2 ms, p99 106.4 ms, max 120.2 ms (241610), 0 errors
+speed through a TLS proxy, there and back (two hops, so an upper bound): 8 namespaces, root 32768 bytes
+  root write p50 7.3 ms, p90 12.0 ms, p99 21.1 ms, max 25.1 ms (2400)
+  write to confirmation p50 58.3 ms, p90 98.7 ms, p99 109.1 ms, max 125.6 ms (241776), 0 errors
+race: 4 writers
+  5401 commits confirmed (0 of them only by reading the root), 740 replaced, 0 never settled, 740 attempts without a clear reply, 0 violations
+  root write p50 4.3 ms, p90 5.8 ms, p99 14.1 ms, max 40.8 ms (5401)
+race: lost, late and doubled requests
+  4686 commits confirmed (529 of them only by reading the root), 719 replaced, 0 never settled, 1308 attempts without a clear reply, 0 violations
+  root write p50 5.2 ms, p90 8.4 ms, p99 14.5 ms, max 30.2 ms (4686)
+  proxy: fine 7178, late 308, lost reply 294, lost request 318, twice 326
+race: the server stalls for 5 s, again and again
+  4 times
+  2818 commits confirmed (3 of them only by reading the root), 389 replaced, 0 never settled, 392 attempts without a clear reply, 0 violations
+  root write p50 4.4 ms, p90 5.3 ms, p99 6.8 ms, max 5139.9 ms (2818)
+race: the server is killed, again and again
+  6 times
+  4838 commits confirmed (1 of them only by reading the root), 564 replaced, 0 never settled, 565 attempts without a clear reply, 0 violations
+  root write p50 4.1 ms, p90 4.9 ms, p99 6.5 ms, max 1341.1 ms (4838)
+race: the power fails, again and again
+WRONG: unsynced data survived the power cut
+WRONG: unsynced data survived the power cut
+WRONG: unsynced data survived the power cut
+  6 times
+  4973 commits confirmed (1 of them only by reading the root), 552 replaced, 0 never settled, 554 attempts without a clear reply, 0 violations
+  root write p50 3.9 ms, p90 4.8 ms, p99 6.4 ms, max 1474.1 ms (4973)
+== SeaweedFS
+speed: 1 namespace(s), root 32768 bytes, batch 0 bytes
+  root write never
+  write to confirmation never, 1 errors
+speed: 1 namespace(s), root 262144 bytes, batch 0 bytes
+  root write never
+  write to confirmation never, 1 errors
+speed: 1 namespace(s), root 32768 bytes, batch 1048576 bytes
+  root write p50 3.1 ms, p90 4.7 ms, p99 9.5 ms, max 204.6 ms (299)
+  batch upload p50 15.9 ms, p90 20.5 ms, p99 24.2 ms, max 34.4 ms (299)
+  write to confirmation p50 70.7 ms, p90 111.4 ms, p99 125.3 ms, max 320.8 ms (30242), 0 errors
+speed: 8 namespace(s), root 32768 bytes, batch 0 bytes
+  root write p50 3.3 ms, p90 4.8 ms, p99 11.8 ms, max 1004.7 ms (2362)
+  write to confirmation p50 54.8 ms, p90 96.0 ms, p99 504.3 ms, max 1104.8 ms (241671), 0 errors
+speed through a TLS proxy, there and back (two hops, so an upper bound): 8 namespaces, root 32768 bytes
+  root write p50 4.3 ms, p90 6.5 ms, p99 14.3 ms, max 21.5 ms (2400)
+  write to confirmation p50 54.9 ms, p90 95.4 ms, p99 104.6 ms, max 122.9 ms (241679), 0 errors
+race: 4 writers
+  2649 commits confirmed (0 of them only by reading the root), 250 replaced, 0 never settled, 15226 attempts without a clear reply, 0 violations
+  root write p50 2.9 ms, p90 3.5 ms, p99 6.4 ms, max 23096.4 ms (2649)
+race: lost, late and doubled requests
+  4901 commits confirmed (541 of them only by reading the root), 713 replaced, 0 never settled, 1327 attempts without a clear reply, 0 violations
+  root write p50 4.1 ms, p90 8.7 ms, p99 14.7 ms, max 34.4 ms (4901)
+  proxy: fine 7375, late 317, lost reply 306, lost request 338, twice 341
+race: the server stalls for 5 s, again and again
+  4 times
+  3587 commits confirmed (0 of them only by reading the root), 355 replaced, 0 never settled, 357 attempts without a clear reply, 0 violations
+  root write p50 2.8 ms, p90 5.8 ms, p99 9.7 ms, max 5165.3 ms (3587)
+race: the server is killed, again and again
+  20 times
+  BROKEN: the root can't be read at the end
+race: the power fails, again and again
