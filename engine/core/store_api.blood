@@ -1,0 +1,127 @@
+/// The object storage effect. Every read or write of a bucket goes through [[ObjectStore]], so the
+/// simulator in `norma.store` can stand in for a real bucket.
+namespace norma.core
+
+/// What must hold for a write to take effect.
+@derive(Eq, Show)
+pub enum Cond {
+    Always,
+    /// `If-None-Match: *`. The name must be free.
+    Absent,
+    /// `If-Match`. The object must still have this etag.
+    Match { etag: str },
+}
+
+/// The bytes of an object to read. A range past the end is cut there.
+@derive(Copy, Eq, Show)
+pub enum ByteRange {
+    All,
+    From { start: u64, len: u64 },
+    /// The last `len` bytes.
+    Last { len: u64 },
+}
+
+@derive(Eq, Show)
+pub enum StoreError {
+    /// `404`. The object, upload or bucket doesn't exist.
+    Missing,
+    /// `412`. The condition didn't hold when this attempt ran. An HTTP library or proxy may have
+    /// sent the request twice, so an earlier attempt of the same call can still have been applied.
+    Refused,
+    /// No clear answer: a timeout, a lost connection, `5xx`, `409` or `429`. The write may have
+    /// been applied, may still be applied later, or never will be.
+    Unknown { detail: str },
+    /// Certain that this call changed nothing, because the request never left or was invalid.
+    NotApplied { detail: str },
+    /// `401` or `403`. Nothing was changed.
+    Denied { detail: str },
+    /// The reply doesn't make sense. For a write, the outcome is as open as for `Unknown`.
+    Damaged { detail: str },
+}
+
+/// Whether the write behind this error may have been applied, or may still be. Rule 5 of the
+/// architecture asks the writer to read the root after any error, this answer included.
+pub fn StoreError.in_doubt(e: StoreError) -> bool {
+    match e {
+        .Unknown { .. } | .Damaged { .. } | .Refused => true,
+        .Missing | .NotApplied { .. } | .Denied { .. } => false,
+    }
+}
+
+/// An object, or the part of it that was asked for. `size` is the length of the whole object.
+@derive(Eq)
+pub struct Object {
+    pub etag: str,
+    pub body: Vec<u8>,
+    pub size: u64,
+}
+
+@derive(Eq, Show)
+pub struct Meta {
+    pub etag: str,
+    pub size: u64,
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub key: str,
+    pub etag: str,
+    pub size: u64,
+}
+
+/// One page of a listing, in byte order of the keys. Pass `next` as `after` to go on.
+@derive(Eq, Show)
+pub struct Listing {
+    pub items: Vec<Item>,
+    pub next: Option<str>,
+}
+
+/// An unfinished multipart upload.
+@derive(Eq, Show)
+pub struct Upload {
+    pub key: str,
+    pub id: str,
+}
+
+/// One page of unfinished uploads. Pass `next` as `after` to go on.
+@derive(Eq, Show)
+pub struct Uploads {
+    pub items: Vec<Upload>,
+    pub next: Option<Upload>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Versioning { Off, On, Suspended }
+
+@derive(Copy, Eq, Show)
+pub struct BucketInfo {
+    pub versioning: Versioning,
+    pub object_lock: bool,
+}
+
+/// One bucket. Etags are opaque: compare them, and never look inside. No call retries by itself.
+pub shareable service ObjectStore {
+    /// Writes a whole object and answers its etag.
+    fn put(key: str, body: [u8], cond: Cond) -> str fails { StoreError };
+    fn get(key: str, range: ByteRange) -> Object fails { StoreError };
+    /// The whole object, or `None` while its etag is still `etag`.
+    fn get_if_changed(key: str, etag: str) -> Option<Object> fails { StoreError };
+    fn head(key: str) -> Meta fails { StoreError };
+    /// Deletes an object. Deleting one that doesn't exist succeeds.
+    fn delete(key: str) fails { StoreError };
+    /// Up to `limit` objects (at most 1,000) whose keys start with `prefix` and sort after `after`.
+    fn list(prefix: str, after: str, limit: u64) -> Listing fails { StoreError };
+    /// Starts a multipart upload and answers its ID.
+    fn start_upload(key: str) -> str fails { StoreError };
+    /// Uploads part `number`, from 1 to 10,000, and answers its etag. Every part but the last
+    /// needs at least 5 MiB.
+    fn put_part(key: str, upload: str, number: u64, body: [u8]) -> str fails { StoreError };
+    /// Joins the parts, whose etags are given in order from part 1, and answers the object's etag.
+    /// After an unknown outcome, a second call may answer `Missing` because the first one worked.
+    fn finish_upload(key: str, upload: str, parts: [str], cond: Cond) -> str fails { StoreError };
+    /// Drops an unfinished upload and its parts. One that doesn't exist counts as dropped.
+    fn abort_upload(key: str, upload: str) fails { StoreError };
+    /// Unfinished uploads under `prefix`, after `after`.
+    fn list_uploads(prefix: str, after: Option<Upload>, limit: u64) -> Uploads fails { StoreError };
+    fn bucket_info() -> BucketInfo fails { StoreError };
+}
