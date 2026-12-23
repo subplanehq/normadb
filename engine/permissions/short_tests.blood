@@ -1,0 +1,93 @@
+/// Every short history of one public ID, where leak_tests.blood draws long ones at random. List 1 allows group 0, and
+/// list 2 allows group 1, so a caller of one group sees at once which list was asked.
+namespace norma.permissions
+
+@derive(Copy, Eq, Show)
+enum Deed { PutMain1, PutMain2, DeleteMain, FoldMain, RetainMain, Branch, BranchOld, PutSide1, PutSide2, DeleteSide, RetainSide, DropSide }
+const DEEDS: [Deed; 12] = [
+    .PutMain1, .PutMain2, .DeleteMain, .FoldMain, .RetainMain, .Branch, .BranchOld, .PutSide1, .PutSide2, .DeleteSide, .RetainSide, .DropSide,
+]
+
+/// False if the deed can't happen now or changes nothing: a shorter history covers it.
+fn World.perform(mut w: World, state: Shared<Mutex<Shelf>>, d: Deed) -> bool fails { norma.core.Stale } {
+    let before = w.root.seq
+    let live = w.plain.live()
+    let side = live[live.len() - 1]
+    let on_side = match d { .PutSide1 | .PutSide2 | .DeleteSide | .RetainSide | .DropSide => true, _ => false }
+    if on_side && side == 0 { return false }
+    match d {
+        .PutMain1 => w.put_key(0, 0, 1, .None)?,
+        .PutMain2 => w.put_key(0, 0, 2, .None)?,
+        .DeleteMain => w.delete_key(0, 0)?,
+        .FoldMain => return !tail_of(w.root, norma.core.BranchNo { n: 1 }).is_empty() && w.fold(state, norma.core.BranchNo { n: 1 }),
+        .RetainMain => w.retain(state, 0)?,
+        .Branch => if live.len() < 3 { w.branch(state, side, .None)? },
+        .BranchOld => if live.len() < 3 && w.plain.kept.len() > 0 { w.branch(state, 0, .Some(w.plain.kept.len() - 1))? },
+        .PutSide1 => w.put_key(side, 0, 1, .None)?,
+        .PutSide2 => w.put_key(side, 0, 2, .None)?,
+        .DeleteSide => w.delete_key(side, 0)?,
+        .RetainSide => w.retain(state, side)?,
+        .DropSide => w.drop_branch(state, side)?,
+    }
+    w.root.seq != before
+}
+
+/// Plays one history and compares its end. `None` if a shorter history covers it.
+fn play(deeds: [Deed], bug: Bug) -> Option<str> {
+    let state = Shared.new_mutex(Shelf { objects: Map.new(), reads: 0 })
+    defer Shared.release_mutex(move state)
+    let w = World.new(bug)
+    provide { norma.core.Blocks.Shelf(state), norma.core.WriterUploads.Shelf(state) } {
+        provide { norma.core.Permissions.Live(1 << 28) } {
+            for i in 1u64..3 { w.set_rule(state, i, Rule { allow: [i - 1], deny: [] }) catch { _ => return .Some("a rule was refused") } }
+            for d in deeds {
+                let done = w.perform(state, d) catch { norma.core.Stale { why } => return .Some("${std.text.show(d)} was stale: $why") }
+                if !done { return .None }
+            }
+            for l in w.looks() {
+                for one in 0u64..2 {
+                    let g: Vec<u64> = [one]
+                    let least = w.plain.visible(l.branch, l.held, l.past, g, true)
+                    let most = w.plain.visible(l.branch, l.held, l.past, g, false)
+                    let got = w.shown(l, g)
+                    let ok = if got is .Some(x) { !least.any { k => !x.contains(k) } && !x.any { k => !most.contains(k) } } else { false }
+                    if !ok { return .Some("branch ${l.branch}, now ${std.text.show(l.now)}, groups ${std.text.show(g)}: shown ${std.text.show(got)}, but the rules say ${std.text.show(most)}") }
+                }
+            }
+            .Some("")
+        }
+    }
+}
+
+/// Plays every history of `len` deeds after the first record, those with `n % of == at`. The first difference, if any.
+fn play_all(len: u64, bug: Bug, at: u64, of: u64, mut played: u64) -> str {
+    let all: u64 = 1
+    for _ in 0..len { all *= DEEDS.len() }
+    let n = at
+    while n < all {
+        let deeds: Vec<Deed> = [.PutMain1]
+        let x = n
+        for _ in 0..len { deeds.push(DEEDS[x % DEEDS.len()]); x /= DEEDS.len() }
+        if play(deeds, bug) is .Some(why) {
+            played += 1
+            if why != "" { return "${std.text.show(deeds)}: $why" }
+        }
+        n += of
+    }
+    ""
+}
+
+test "no short history shows a caller more or less than the rules say" {
+    let played: u64 = 0
+    assert play_all(1, .None, 0, 1, mut played) == ""
+    assert play_all(2, .None, 0, 1, mut played) == ""
+    assert play_all(3, .None, 0, 1, mut played) == ""
+    // Guards against a test that skips everything.
+    assert played > 300
+}
+
+test "short histories give away a planted leak" {
+    let played: u64 = 0
+    assert play_all(3, .TodayIgnored, 0, 1, mut played) != ""
+    assert play_all(3, .LastListLost, 0, 1, mut played) != ""
+}
