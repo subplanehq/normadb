@@ -325,6 +325,8 @@ pub shareable service Ontologies {
     fn steps(ns: str, ontology: ObjectRef, name: str) -> Vec<Step> fails { IndexError };
     /// The type and everything below it, in rising order.
     fn subtypes(ns: str, ontology: ObjectRef, t: TypeNo) -> Vec<TypeNo> fails { IndexError };
+    /// Every relation type, in rising order.
+    fn relations(ns: str, ontology: ObjectRef) -> Vec<RelationNo> fails { IndexError };
     fn weight(ns: str, ontology: ObjectRef, r: RelationNo) -> f64 fails { IndexError };
     fn is_chain(ns: str, ontology: ObjectRef, r: RelationNo) -> bool fails { IndexError };
     /// One value of a filter. For a property that holds a list, this is one item.

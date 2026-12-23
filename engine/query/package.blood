@@ -3,7 +3,10 @@
 Package {
     name: "norma.query"
     version: "0.1.0"
-    caps: []
-    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../core" } }
+        Dep { name: "norma.graph", source: .Path { path: "../graph" } }
+    ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
