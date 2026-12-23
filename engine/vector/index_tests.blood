@@ -92,7 +92,7 @@ fn trial(mut t: std.Tape) -> bool needs { std.tasks.Tasks, norma.core.Timer } fa
     let n = t.uint_span(30, 150)
     let shelf = norma.vector.lab.new_shelf()
     defer norma.vector.lab.close_shelf(move shelf)
-    provide { norma.core.Blocks.Shelf(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
+    provide { norma.core.Blocks.Lab(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
         let p = grow_pair(mut t, shelf, dims, distance, n)?
         let column = column_of(p)
         let mine = norma.core.AclSet.from_words([2])
@@ -132,7 +132,7 @@ test "a search past its deadline stops" {
     provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1) } {
         let shelf = norma.vector.lab.new_shelf()
         defer norma.vector.lab.close_shelf(move shelf)
-        provide { norma.core.Blocks.Shelf(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
+        provide { norma.core.Blocks.Lab(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
             let t = std.tape.fresh(5)
             let p = grow_pair(mut t, shelf, 8, .Dot, 60)?
             let column = column_of(p)

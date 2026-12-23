@@ -280,7 +280,7 @@ priv fn replay_all(m: Index, forget: bool) -> (u64, Option<Vec<Act>>) needs { st
             edges += 1
             let shelf = norma.vector.lab.new_shelf()
             defer norma.vector.lab.close_shelf(move shelf)
-            let got = provide { norma.core.Blocks.Shelf(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } { attempt(shelf, way, forget, next) }
+            let got = provide { norma.core.Blocks.Lab(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } { attempt(shelf, way, forget, next) }
             // A failure counts as a difference, and says what it was.
             if got != Result.Ok(next) { let _ = dbg(got.clone()); return (edges, .Some(way)) }
             if seen.insert(next) { queue.push((next, way)) }

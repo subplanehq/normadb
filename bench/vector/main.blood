@@ -104,7 +104,7 @@ fn gate(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Ta
     let nq = tune + test_count
     let shelf = norma.vector.lab.new_shelf()
     defer norma.vector.lab.close_shelf(move shelf)
-    provide { norma.core.Blocks.Shelf(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
+    provide { norma.core.Blocks.Lab(shelf), norma.core.VectorClusters.Live, norma.core.VectorIndex.Live } {
         let l = norma.vector.lab.Lab.new(settings)
         let prepared = prepared_rows(q, 0, nq)
         let w = norma.vector.padded(dims.to_u32())

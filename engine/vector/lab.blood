@@ -36,7 +36,7 @@ priv fn Shelf.drop_object(mut s: Shelf, object: norma.core.ObjectId) {
 }
 
 /// Reads from a shelf, and checks every section as the real cache does the first time.
-pub layer norma.core.Blocks.Shelf(shelf: Shared<Mutex<Shelf>>): norma.core.Blocks {
+pub layer norma.core.Blocks.Lab(shelf: Shared<Mutex<Shelf>>): norma.core.Blocks {
     fn section(_ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
         Shared.with_mutex(shelf, { mut x => x.section(object.id, s.at, s.len) })
     }
