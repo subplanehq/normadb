@@ -283,7 +283,8 @@ pub shareable service Writer {
 
 /// The lookups that write-time and merge-time rules need, on one branch. A rule may ask about a
 /// record and its direct relations, and nothing further. Answers include the batch being checked.
-pub shareable service Neighbourhood {
+/// Not shareable, so that a layer can borrow that batch.
+pub service Neighbourhood {
     fn record(id: PublicId) -> Option<Record> fails { IndexError };
     fn relation_count(id: PublicId, step: Step) -> u64 fails { IndexError };
     /// Every record with this value. Asked only for properties that some type declares unique. Two

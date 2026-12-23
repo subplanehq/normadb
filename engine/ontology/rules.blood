@@ -30,53 +30,61 @@ pub fn Ontology.relation_named(o: Ontology, name: str) -> Option<view RelationIn
     o.relations.get_view(at)
 }
 
+/// What a record is, in the ontology's numbers.
+@derive(Copy, Eq, Show)
+pub enum RecordType { Entity(norma.core.TypeNo), Passage(norma.core.TypeNo), Relation(norma.core.RelationNo) }
+
 /// Checks one record by itself: its type, and the names, types and presence of its properties.
 /// Each value is replaced by its declared type, so store the record as this leaves it.
-pub fn Ontology.accept(o: Ontology, mut r: norma.core.Record, operation: Option<u32>, mut out: Vec<norma.core.Violation>) {
-    let slots: Vec<Slot> = []
-    match r.body {
-        .Relation(key) => match o.relation_named(key.type_name) {
-            .Some(info) => { slots = info.slots.clone() },
-            .None => {
-                out.push(violation(operation, r.id, "unknown_type", "the ontology has no relation ${key.type_name}", ""))
-                return
+/// Answers `None` if the record can't have its type, and then `out` says why.
+pub fn Ontology.accept(o: Ontology, mut r: norma.core.Record, operation: Option<u32>, mut out: Vec<norma.core.Violation>) -> Option<RecordType> {
+    if r.body is .Relation(key) {
+        match o.relation_named(key.type_name) {
+            .Some(info) => {
+                accept_properties(o, info.slots, mut r, operation, mut out)
+                return .Some(.Relation(info.id))
             },
-        },
-        .Entity { .. } | .Passage(_) => {
-            let kind: NodeKind = if r.body is .Passage(_) { .Passage } else { .Entity }
-            let name: str = r.id.type_name.clone()
-            let .Some(no) = o.type_id(name) else {
-                out.push(violation(operation, r.id, "unknown_type", "the ontology has no type $name", ""))
-                return
-            }
-            let .Some(info) = o.node(no) else { return }
-            if info.kind != kind {
-                let want: str = if kind is .Entity { "a passage" } else { "an entity" }
-                out.push(violation(operation, r.id, "unknown_type", "$name is $want type", ""))
-                return
-            }
-            if info.is_abstract {
-                out.push(violation(operation, r.id, "unknown_type", "$name is abstract, so use one of its subtypes", ""))
-                return
-            }
-            slots = info.slots.clone()
+            .None => out.push(violation(operation, r.id, "unknown_type", "the ontology has no relation ${key.type_name}", "")),
+        }
+        return .None
+    }
+    let kind: NodeKind = if r.body is .Passage(_) { .Passage } else { .Entity }
+    let name: str = r.id.type_name.clone()
+    let wrong: str = match o.type_id(name) {
+        .None => "the ontology has no type $name",
+        .Some(no) => match o.node(no) {
+            .None => "the ontology has no type $name",
+            .Some(info) => {
+                if info.kind == kind && !info.is_abstract {
+                    accept_properties(o, info.slots, mut r, operation, mut out)
+                    return .Some(if kind is .Passage { .Passage(no) } else { .Entity(no) })
+                }
+                if info.is_abstract { "$name is abstract, so use one of its subtypes" }
+                else if kind is .Entity { "$name is a passage type" } else { "$name is an entity type" }
+            },
         },
     }
+    out.push(violation(operation, r.id, "unknown_type", wrong, ""))
+    .None
+}
+
+priv fn has_slot(slots: Vec<Slot>, id: norma.core.PropNo) -> bool {
+    for s in slots { if s.property == id { return true } }
+    false
+}
+
+priv fn accept_properties(o: Ontology, slots: Vec<Slot>, mut r: norma.core.Record, operation: Option<u32>, mut out: Vec<norma.core.Violation>) {
     for i in 0..r.properties.len() {
         let name: str = r.properties[i].name.clone()
-        let field = "properties.$name"
-        let known: Option<PropertyInfo> = .None
-        if o.property_id(name) is .Some(id) {
-            for s in slots {
-                if s.property == id && o.property(id) is .Some(p) { known = .Some(p.to_owned()) }
-            }
+        let id = o.property_id(name) ?? norma.core.PropNo { n: 0 }
+        if !has_slot(slots, id) {
+            out.push(violation(operation, r.id, "unknown_property", "this type has no property $name", "properties.$name"))
+            continue
         }
-        match known {
-            .None => out.push(violation(operation, r.id, "unknown_property", "this type has no property $name", field)),
-            .Some(p) => match p.convert(r.properties[i].value) {
-                .Some(v) => { r.properties[i].value = v },
-                .None => out.push(violation(operation, r.id, "property_type", "$name must be ${expected(p.value, p.many)}", field)),
-            },
+        let .Some(p) = o.property(id) else { continue }
+        match p.convert(r.properties[i].value) {
+            .Some(v) => { r.properties[i].value = v },
+            .None => out.push(violation(operation, r.id, "property_type", "$name must be ${expected(p.value, p.many)}", "properties.$name")),
         }
     }
     for s in slots {
@@ -107,7 +115,7 @@ pub fn Ontology.check(o: Ontology, touched: [Touched]) -> Vec<norma.core.Violati
             .Some(r) => {
                 let converted = r.clone()
                 let before: u64 = out.len()
-                o.accept(mut converted, t.operation, mut out)
+                let _ = o.accept(mut converted, t.operation, mut out)
                 if out.len() == before && converted.properties != r.properties {
                     out.push(violation(t.operation, t.id, "property_type", "a stored value doesn't have its declared type", ""))
                 }
@@ -223,6 +231,10 @@ priv fn check_node(
 priv fn check_unused(o: Ontology, t: Touched, mut out: Vec<norma.core.Violation>) needs { norma.core.Neighbourhood } fails { norma.core.IndexError } {
     for info in o.relations {
         for reverse in [false, true] {
+            if o.type_id(t.id.type_name) is .Some(no) {
+                let allowed: bool = if reverse { info.to_types.contains(no) } else { info.from_types.contains(no) }
+                if !allowed { continue }
+            }
             let n: u64 = norma.core.Neighbourhood.relation_count(t.id, norma.core.Step { relation: info.id, reverse })?
             if n > 0 {
                 out.push(violation(t.operation, t.id, "in_use", "is deleted, but still has ${info.name} relations", ""))
