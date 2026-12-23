@@ -200,7 +200,7 @@ So once an object is unreachable, it stays unreachable. A scan for dead objects 
 3. **Wait** *W*. A process counts from when it first saw the entry, with its own clock.
 4. **Delete.** Any process may do it, any number of times. The entry goes once the object is gone.
 
-**What the root reaches:** every branch, its merge base, every retained snapshot, the tail, change lists still needed for a merge, the current ACL table, all pages, and everything that a kept backup copy of the root reaches.
+**What the root reaches:** every branch, its merge base, every retained snapshot, the last snapshot of a dropped branch that one of these needs for its current ACLs, the tail, change lists still needed for a merge, the current ACL table, all pages, and everything that a kept backup copy of the root reaches.
 
 | Case | Result |
 |---|---|
@@ -313,8 +313,8 @@ From S5, unless marked. Leak tests found no difference in 6 million answers from
 - **ACL rules belong to the namespace, not to a snapshot.** The root names the current table, so an edit applies to every branch and old snapshot at once.
 - **`strict` BM25 is on by default** in a namespace that uses ACLs. The owner can turn it off, and `explain` then hides scores and word statistics.
 - **Old snapshots show less, never more.** A record must be visible under its old ACL and its current one, both read with today's rules. "Current" means the head of the snapshot's own branch.
-- **Deleted records stay visible in old snapshots** to callers who pass both checks. Their last ACL number is kept as the current one while a retained snapshot can show them. If a live record now has the same public ID, the caller must be allowed to see that one too. S5 hid deleted records instead, but then an old snapshot couldn't answer "what did the database say then?". To hide a record everywhere, restrict it in the root. To remove it, purge it. **Untested.**
-- **Dropped branches:** a retained snapshot keeps the last ACL numbers of its branch. If the parent has the record too, the parent's ACL must also allow it. **Untested.**
+- **Deleted records stay visible in old snapshots** to callers who pass both checks. Their last ACL number is kept as the current one while a retained snapshot can show them. If a newer record has the same public ID, the caller must be allowed to see that one too. That still holds after the newer one is deleted, because a deletion must never give access. S5 hid deleted records instead, but then an old snapshot couldn't answer "what did the database say then?". To hide a record everywhere, restrict it in the root. To remove it, purge it. **Untested.**
+- **Dropped branches:** a retained snapshot keeps the last ACL numbers of its branch. If the parent has the record too, the parent's ACL must also allow it. **A branch created from an older snapshot follows the same rule while it lives**, or "branch from yesterday" would bring back yesterday's permissions. **Untested.**
 - So the same query on the same snapshot repeats only with the same permissions.
 - **A revocation reaches** new queries when the reader next checks the root, normally within a second and at most 5. Running queries finish with the table they started with. Untested.
 - The coordinator sends the group list and the ACL table version to all shards. A shard that can't use that version refuses. Untested.

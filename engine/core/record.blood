@@ -178,6 +178,7 @@ pub struct Row {
     pub rec: RecNo
     pub id: PublicId
     pub type_no: RowType
+    /// For a delete, the list that the record had until then.
     pub acl: AclNo
     /// `None` for a delete.
     pub record: Option<Record>

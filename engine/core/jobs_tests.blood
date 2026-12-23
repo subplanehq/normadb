@@ -37,7 +37,7 @@ test "a job is refused after a purge, on another branch, or with a tail entry go
     c.branch = BranchNo { n: 2 }
     assert !r.apply_job(c)
     r.purges.push(Purge {
-        no: Id128 { hi: 0, lo: 0 }, seq: Seq { n: 8 }, stage: .Started, count: 0, records: .Here([]), ids: .Here([]), key: Id128 { hi: 0, lo: 0 },
+        no: Id128 { hi: 0, lo: 0 }, seq: Seq { n: 8 }, cut: 0, stage: .Started, count: 0, records: .Here([]), ids: .Here([]), key: Id128 { hi: 0, lo: 0 },
         created: 0, reason: "", hidden: .None, completed: .None, left_without_link: 0, declared: [],
     })
     assert !r.apply_job(fold([Seq { n: 5 }]))

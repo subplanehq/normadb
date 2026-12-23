@@ -55,7 +55,7 @@ priv fn sample(mut objects: Map<str, Vec<u8>>) -> (Root, ObjectRef) {
     let dead = store(mut objects, seal(.Part, b"dead"))
     let root = Root.empty(Settings.new(false), Id128 { hi: 0, lo: 2 }, 0)
     root.branches = .Here([Branch {
-        no: MAIN, name: "main", parent: .None, created: 0, manifest: .Some(head), head: Seq { n: 0 },
+        no: MAIN, name: "main", parent: .None, old_start: false, created: 0, manifest: .Some(head), head: Seq { n: 0 },
         content: ContentVersion { n: 0 }, merge_base: .Some(head), merged_up: Seq { n: 0 }, merged_down: Seq { n: 0 },
     }])
     root.backups = [Backup { object: backup, seq: Seq { n: 0 }, time: 0, daily: false }]

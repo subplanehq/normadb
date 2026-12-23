@@ -1,0 +1,147 @@
+/// Three-way comparison of one record, field by field (architecture, section 8).
+///
+/// A record is seen here as named fields, such as `text`, `acl` or `properties.name`. A field that
+/// isn't set isn't there. Callers match records by public ID first, never by record number, because
+/// two branches can know one record under two numbers.
+namespace norma.lifecycle
+
+/// Stands for the whole record: a conflict between an edit and a delete, or a decision about all of it.
+pub const WHOLE: str = "@record"
+
+@derive(Eq, Show)
+pub struct Named { pub name: str, pub value: norma.core.Field }
+
+/// The fields of one record, sorted by name.
+@derive(Eq, Show)
+pub struct Fields { priv all: Vec<Named> }
+
+pub fn Fields.new() -> Fields { Fields { all: [] } }
+
+/// Where `name` is, or where it belongs.
+priv fn Fields.seat(f: Fields, name: str) -> u64
+    ensures { r => r <= f.all.len() }
+{
+    let lo: u64 = 0
+    let hi = f.all.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if f.all[mid].name < name { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Fields.set(mut f: Fields, name: str, move value: norma.core.Field) {
+    let at = f.seat(name)
+    if at < f.all.len() && f.all[at].name == name { f.all[at].value = value } else {
+        f.all.push(Named { name: name.clone(), value })
+        let i = f.all.len() - 1
+        while i > at { f.all.swap(i, i - 1); i -= 1 }
+    }
+}
+
+pub fn Fields.unset(mut f: Fields, name: str) {
+    let at = f.seat(name)
+    if at < f.all.len() && f.all[at].name == name { f.all.retain { x => x.name != name } }
+}
+
+pub fn Fields.get(f: Fields, name: str) -> Option<norma.core.Field> {
+    let at = f.seat(name)
+    if at < f.all.len() && f.all[at].name == name { .Some(f.all[at].value.clone()) } else { .None }
+}
+
+/// Every field name that any of the sides has, sorted.
+priv fn names_of(base: Fields, source: Fields, target: Fields) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in base.all { out.push(f.name.clone()) }
+    for f in source.all { out.push(f.name.clone()) }
+    for f in target.all { out.push(f.name.clone()) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// What the reviewer decided about one conflict. `field` is [[WHOLE]] for the whole record.
+@derive(Eq, Show)
+pub struct Resolution { pub field: str, pub take: norma.core.Take }
+
+/// What a merge does to the target's record.
+@derive(Eq, Show)
+pub enum Merged {
+    Keep
+    Put(Fields)
+    Delete
+}
+
+@derive(Eq, Show)
+pub struct Verdict {
+    /// Only meaningful while `conflicts` and `unused` are empty.
+    pub merged: Merged
+    /// Fields that both sides changed differently and that nobody settled, sorted.
+    pub conflicts: Vec<str>
+    /// Resolutions of fields that aren't in conflict. Applying one would change something that no
+    /// reviewer was shown, so the merge is refused.
+    pub unused: Vec<str>
+}
+
+/// Merges `source` into `target`, given the last state both had in common. `None` is a missing record.
+///
+/// Every change that only one side made is kept, and every field that both sides changed
+/// differently is a conflict. The target's fields that the source didn't touch never change.
+pub fn merge3(base: Option<Fields>, source: Option<Fields>, target: Option<Fields>, settled: [Resolution]) -> Verdict {
+    // One side didn't change, or both did the same.
+    if source == base || source == target { return clean(.Keep, settled) }
+    if target == base { return clean(become(source), settled) }
+    for r in settled {
+        if r.field != WHOLE { continue }
+        let rest = [x.field.clone() for x in settled if x.field != WHOLE]
+        return match r.take {
+            .Source => Verdict { merged: become(source), conflicts: [], unused: rest },
+            .Target => Verdict { merged: .Keep, conflicts: [], unused: rest },
+            // A whole record isn't a field value.
+            .Value(_) => Verdict { merged: .Keep, conflicts: [WHOLE.clone()], unused: [] },
+        }
+    }
+    let .Some(s) = source else { return clash(settled) }
+    let .Some(t) = target else { return clash(settled) }
+    let b = match base { .Some(x) => x.clone(), .None => Fields.new() }
+    let out = t.clone()
+    let conflicts: Vec<str> = []
+    let used: Vec<str> = []
+    for name in names_of(b, s, t) {
+        let bv = b.get(name)
+        let sv = s.get(name)
+        let tv = t.get(name)
+        if sv == bv || sv == tv { continue }
+        if tv == bv { out.put(name, sv); continue }
+        let known = false
+        for r in settled {
+            if r.field != name { continue }
+            known = true
+            match r.take {
+                .Source => out.put(name, sv),
+                .Target => {},
+                .Value(v) => out.set(name, v.clone()),
+            }
+        }
+        if known { used.push(name.clone()) } else { conflicts.push(name.clone()) }
+    }
+    let unused = [r.field.clone() for r in settled if !used.contains(r.field)]
+    let merged: Merged = if Option.Some(out.clone()) == target { .Keep } else { .Put(out) }
+    Verdict { merged, conflicts, unused }
+}
+
+priv fn Fields.put(mut f: Fields, name: str, value: Option<norma.core.Field>) {
+    match value { .Some(v) => f.set(name, v.clone()), .None => f.unset(name) }
+}
+
+priv fn become(s: Option<Fields>) -> Merged { match s { .Some(f) => .Put(f.clone()), .None => .Delete } }
+priv fn clean(move merged: Merged, settled: [Resolution]) -> Verdict { Verdict { merged, conflicts: [], unused: [r.field.clone() for r in settled] } }
+priv fn clash(settled: [Resolution]) -> Verdict { Verdict { merged: .Keep, conflicts: [WHOLE.clone()], unused: [r.field.clone() for r in settled] } }
+
+/// The fields in which two versions of a record differ, sorted. `@record` if one of them is missing.
+pub fn changed_fields(before: Option<Fields>, after: Option<Fields>) -> Vec<str> {
+    if before == after { return [] }
+    let .Some(b) = before else { return [WHOLE.clone()] }
+    let .Some(a) = after else { return [WHOLE.clone()] }
+    [n.clone() for n in names_of(b, a, Fields.new()) if b.get(n) != a.get(n)]
+}

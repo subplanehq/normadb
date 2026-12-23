@@ -25,6 +25,9 @@ pub struct ShardView {
     /// Newest row of each record in the tail. Indexes search these exactly, and check them with
     /// `scope.fresh`. `scope.folded` hides the older rows that they replace.
     pub tail: Vec<Row>
+    /// The blocks that live on this shard. A record of another block is here only as a relation with an entry on
+    /// this shard.
+    pub blocks: Vec<u32>
     /// `TailAcls.of(tail, ...)`.
     pub tail_acls: TailAcls
 }
@@ -283,10 +286,31 @@ pub shareable service Writer {
 
 /// The lookups that write-time and merge-time rules need, on one branch. A rule may ask about a
 /// record and its direct relations, and nothing further. Answers include the batch being checked.
-pub shareable service Neighbourhood {
+/// Not shareable, so that a layer can borrow that batch.
+pub service Neighbourhood {
     fn record(id: PublicId) -> Option<Record> fails { IndexError };
     fn relation_count(id: PublicId, step: Step) -> u64 fails { IndexError };
-    fn unique_holder(property: PropNo, value: Value) -> Option<PublicId> fails { IndexError };
+    /// Every record with this value. Asked only for properties that some type declares unique. Two
+    /// types that share the property may each have a holder.
+    fn unique_holders(property: PropNo, value: Value) -> Vec<PublicId> fails { IndexError };
+}
+
+/// A value from a client, checked against the type that the ontology gives its property.
+@derive(Eq, Show)
+pub enum Converted {
+    Value(Value),
+    UnknownProperty,
+    /// What the property takes, for the message: `a date like 2026-12-23`.
+    WrongType { expected: str },
+}
+
+/// How a property of type text is searched.
+@derive(Eq, Show)
+pub struct TextField {
+    pub name: str
+    pub weight: f64
+    /// A language code, or empty for no stemming.
+    pub language: str
 }
 
 /// Questions about the names and types of a compiled ontology, which is stored as an
@@ -297,8 +321,18 @@ pub shareable service Neighbourhood {
 pub shareable service Ontologies {
     fn type_no(ns: str, ontology: ObjectRef, name: str) -> Option<TypeNo> fails { IndexError };
     fn step(ns: str, ontology: ObjectRef, name: str) -> Option<Step> fails { IndexError };
+    /// Like `step`, but both ways for a symmetric relation, which is stored once. Empty if unknown.
+    fn steps(ns: str, ontology: ObjectRef, name: str) -> Vec<Step> fails { IndexError };
     /// The type and everything below it, in rising order.
     fn subtypes(ns: str, ontology: ObjectRef, t: TypeNo) -> Vec<TypeNo> fails { IndexError };
     fn weight(ns: str, ontology: ObjectRef, r: RelationNo) -> f64 fails { IndexError };
     fn is_chain(ns: str, ontology: ObjectRef, r: RelationNo) -> bool fails { IndexError };
+    /// One value of a filter. For a property that holds a list, this is one item.
+    fn convert(ns: str, ontology: ObjectRef, property: str, value: Value) -> Converted fails { IndexError };
+    /// Properties of type text. All other strings are matched exactly, and not searched as words.
+    fn text_fields(ns: str, ontology: ObjectRef) -> Vec<TextField> fails { IndexError };
+    /// The schema file as it was deployed.
+    fn source(ns: str, ontology: ObjectRef) -> str fails { IndexError };
+    /// `CompiledOntology` of docs/api.md, section 12, as JSON.
+    fn describe(ns: str, ontology: ObjectRef) -> str fails { IndexError };
 }

@@ -1,0 +1,285 @@
+/// Approvals, content versions and merges over two branches of `main`, with reorganisation, dropped
+/// branches and a purge in between.
+///
+/// A branch is two keys. Each key is absent (0) or holds one of two values. `seen` is a ghost: the
+/// merged result that the reviewer looked at. The rules under test are in `Rules`, and every one of
+/// them can be broken on purpose.
+namespace norma.model.review
+
+@derive(Eq, Hash, Copy)
+pub struct Row {
+    pub on: bool
+    /// Tells two branches of the same name apart.
+    pub inc: u8
+    /// The content version.
+    pub cv: u8
+    /// 2 bits per key.
+    pub vals: u8
+    /// The contents at the merge base.
+    pub base: u8
+    /// Ghosts for a child: it, or `main`, hasn't changed since it was last merged into the other.
+    pub sent_up: bool
+    pub sent_down: bool
+}
+
+@derive(Eq, Hash, Copy)
+pub struct Approval {
+    pub on: bool
+    /// Into the parent, or from the parent into the child.
+    pub up: bool
+    /// How the reviewer settled every conflict.
+    pub take_source: bool
+    pub inc: u8
+    pub child_cv: u8
+    pub main_cv: u8
+    /// Ghosts: the approved result, and whether the contents of either side changed since.
+    pub seen: u8
+    pub touched: bool
+}
+
+@derive(Eq, Hash, Copy)
+pub struct Job { pub on: bool, pub br: u8, pub inc: u8, pub vals: u8, pub cv: u8 }
+
+@derive(Eq, Hash, Copy)
+pub struct State {
+    pub main: Row
+    pub a: Row
+    pub b: Row
+    pub next_inc: u8
+    pub writes: u8
+    /// The approval stored for each child, in one direction at a time.
+    pub pa: Approval
+    pub pb: Approval
+    pub job: Job
+    /// Ghosts: a merge committed something nobody approved, or reorganising changed the contents.
+    pub surprise: bool
+    pub damaged: bool
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum Act {
+    Write { br: u8, key: u8, val: u8 }
+    Create { br: u8 }
+    Drop { br: u8 }
+    Approve { child: u8, up: bool, take_source: bool }
+    Merge { child: u8 }
+    StartFold { br: u8 }
+    CommitFold
+    Purge { key: u8 }
+}
+
+@derive(Eq, Copy, Show)
+pub enum Bug {
+    None
+    /// The approval covers the source only.
+    IgnoresTarget
+    /// A new branch of the same name inherits the approval.
+    IgnoresIncarnation
+    /// Folding counts as a change.
+    FoldRaisesVersion
+    PurgeKeepsVersion
+    MergeKeepsVersion
+    /// A fold commits to a later branch with the same name.
+    JobIgnoresIncarnation
+    /// A merge that changes nothing still raises the version.
+    EmptyMergeRaisesVersion
+    /// The merge base stays where it was.
+    BaseStaysBehind
+}
+
+pub fn bugs() -> Vec<(Bug, str)> {
+    [
+        (.IgnoresTarget, "approved"), (.IgnoresIncarnation, "approved"), (.FoldRaisesVersion, "steady"),
+        (.PurgeKeepsVersion, "approved"), (.MergeKeepsVersion, "approved"), (.JobIgnoresIncarnation, "layout"),
+        (.EmptyMergeRaisesVersion, "steady"), (.BaseStaysBehind, "base"),
+    ]
+}
+
+@derive(Copy)
+pub struct Review { pub writes: u8, pub incs: u8, pub bug: Bug }
+
+priv const NO_ROW: Row = Row { on: false, inc: 0, cv: 0, vals: 0, base: 0, sent_up: false, sent_down: false }
+priv const NO_APPROVAL: Approval = Approval { on: false, up: false, take_source: false, inc: 0, child_cv: 0, main_cv: 0, seen: 0, touched: false }
+priv const NO_JOB: Job = Job { on: false, br: 0, inc: 0, vals: 0, cv: 0 }
+
+priv fn ok_of(s: State, c: u8) -> Approval { if c == 1 { s.pa } else { s.pb } }
+priv fn with_ok(s: State, c: u8, a: Approval) -> State { if c == 1 { State { pa: a, ..s } } else { State { pb: a, ..s } } }
+priv fn val(v: u8, k: u8) -> u8 { (v >> (k * 2)) & 3 }
+priv fn put(v: u8, k: u8, x: u8) -> u8 { (v & ~(3u8 << (k * 2))) | (x << (k * 2)) }
+priv fn row(s: State, b: u8) -> Row { match b { 0 => s.main, 1 => s.a, _ => s.b } }
+priv fn with(s: State, b: u8, r: Row) -> State { match b { 0 => State { main: r, ..s }, 1 => State { a: r, ..s }, _ => State { b: r, ..s } } }
+
+/// Three-way merge. `None` on a conflict that nobody settled.
+priv fn merged(base: u8, source: u8, target: u8, settle: Option<bool>) -> Option<u8> {
+    let out = target
+    for k in 0u8..2 {
+        let b = val(base, k)
+        let s = val(source, k)
+        let t = val(target, k)
+        if s == b || s == t { continue }
+        if t != b {
+            let .Some(take_source) = settle else { return .None }
+            if !take_source { continue }
+        }
+        out = put(out, k, s)
+    }
+    .Some(out)
+}
+
+priv fn result(s: State, child: u8, up: bool, settle: Option<bool>) -> Option<u8> {
+    let c = row(s, child)
+    if up { merged(c.base, c.vals, s.main.vals, settle) } else { merged(c.base, s.main.vals, c.vals, settle) }
+}
+
+/// Changes the contents of a branch.
+priv fn change(s: State, b: u8, vals: u8, raise: bool) -> State {
+    let r = row(s, b)
+    let n = with(s, b, Row { vals, cv: if raise { r.cv + 1 } else { r.cv }, ..r })
+    if vals == r.vals { return n }
+    if b != 2 && n.pa.on { n.pa.touched = true }
+    if b != 1 && n.pb.on { n.pb.touched = true }
+    if b == 0 { n.a.sent_down = false; n.b.sent_down = false } else { n = with(n, b, Row { sent_up: false, ..row(n, b) }) }
+    n
+}
+
+/// Whether the stored approval lets this merge through.
+priv fn covers(m: Review, s: State, child: u8) -> bool {
+    let a = ok_of(s, child)
+    let c = row(s, child)
+    if !a.on || !c.on { return false }
+    let source = if a.up { c.cv == a.child_cv } else { s.main.cv == a.main_cv }
+    let target = if a.up { s.main.cv == a.main_cv } else { c.cv == a.child_cv }
+    source && (target || m.bug is .IgnoresTarget) && (c.inc == a.inc || m.bug is .IgnoresIncarnation)
+}
+
+priv fn act(m: Review, s: State, a: Act) -> Option<State> {
+    match a {
+        .Write { br, key, val: v } => {
+            let n = change(s, br, put(row(s, br).vals, key, v), true)
+            n.writes += 1;
+            .Some(n)
+        },
+        .Create { br } => {
+            let n = with(s, br, Row { on: true, inc: s.next_inc, cv: s.main.cv, vals: s.main.vals, base: s.main.vals, sent_up: true, sent_down: true })
+            n.next_inc += 1;
+            .Some(n)
+        },
+        .Drop { br } => .Some(with(s, br, NO_ROW)),
+        .Approve { child, up, take_source } => {
+            let .Some(seen) = result(s, child, up, .Some(take_source)) else { return .None }
+            let c = row(s, child);
+            .Some(with_ok(s, child, Approval { on: true, up, take_source, inc: c.inc, child_cv: c.cv, main_cv: s.main.cv, seen, touched: false }))
+        },
+        .Merge { child } => {
+            let a = ok_of(s, child)
+            let .Some(vals) = result(s, child, a.up, .Some(a.take_source)) else { return .None }
+            let source = if a.up { row(s, child).vals } else { s.main.vals }
+            let to: u8 = if a.up { 0 } else { child }
+            let raise = (vals != row(s, to).vals || m.bug is .EmptyMergeRaisesVersion) && !(m.bug is .MergeKeepsVersion)
+            let n = change(s, to, vals, raise)
+            if vals != a.seen { n.surprise = true }
+            if !(m.bug is .BaseStaysBehind) { n = with(n, child, Row { base: source, ..row(n, child) }) }
+            let c = row(n, child)
+            n = with(n, child, if a.up { Row { sent_up: true, ..c } } else { Row { sent_down: true, ..c } });
+            .Some(n)
+        },
+        .StartFold { br } => {
+            let r = row(s, br);
+            .Some(State { job: Job { on: true, br, inc: r.inc, vals: r.vals, cv: r.cv }, ..s })
+        },
+        // A fold rewrites what it read, and leaves alone what changed since.
+        .CommitFold => {
+            let j = s.job
+            let r = row(s, j.br)
+            let n = State { job: NO_JOB, ..s }
+            if !r.on { return .Some(n) }
+            if r.inc != j.inc {
+                if m.bug is .JobIgnoresIncarnation && r.cv == j.cv && r.vals != j.vals { n = with(n, j.br, Row { vals: j.vals, ..r }); n.damaged = true };
+                return .Some(n)
+            }
+            if m.bug is .FoldRaisesVersion { n = change(n, j.br, r.vals, true) };
+            .Some(n)
+        },
+        .Purge { key } => {
+            let n = s
+            for b in 0u8..3 {
+                let r = row(n, b)
+                if !r.on { continue }
+                if val(r.vals, key) != 0 { n = change(n, b, put(r.vals, key, 0), !(m.bug is .PurgeKeepsVersion)) }
+                n = with(n, b, Row { base: put(r.base, key, 0), ..row(n, b) })
+            };
+            .Some(n)
+        },
+    }
+}
+
+/// Versions only rise and are only compared with the approved ones, so two states that agree on every
+/// comparison behave the same and are explored once.
+priv fn tidy(n: State) -> State {
+    let s = n
+    for c in 1u8..3 {
+        let r = row(s, c)
+        let a = ok_of(s, c)
+        if a.on && (!r.on || r.inc != a.inc) { a = NO_APPROVAL }
+        if a.on { a.main_cv = if s.main.cv == a.main_cv { 1 } else { 0 }; a.child_cv = if r.cv == a.child_cv { 1 } else { 0 } }
+        s = with_ok(s, c, a)
+        s = with(s, c, Row { cv: if r.on { 1 } else { 0 }, ..r })
+    }
+    s.main.cv = 1
+    s.job.cv = 0
+    s
+}
+
+impl verify.Model<State, Act> for Review {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State { main: Row { on: true, ..NO_ROW }, a: NO_ROW, b: NO_ROW, next_inc: 1, writes: 0, pa: NO_APPROVAL, pb: NO_APPROVAL, job: NO_JOB, surprise: false, damaged: false })
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for br in 0u8..3 {
+            let r = row(s, br)
+            if !r.on {
+                if s.next_inc <= m.incs { out.push(.Create { br }) }
+                continue
+            }
+            if s.writes < m.writes { for key in 0u8..2 { for v in 0u8..3 { if val(r.vals, key) != v { out.push(.Write { br, key, val: v }) } } } }
+            if !s.job.on { out.push(.StartFold { br }) }
+            if br == 0 { continue }
+            out.push(.Drop { br })
+            for up in [true, false] {
+                out.push(.Approve { child: br, up, take_source: false })
+                if result(s, br, up, .None) is .None { out.push(.Approve { child: br, up, take_source: true }) }
+            }
+            if covers(m, s, br) { out.push(.Merge { child: br }) }
+        }
+        if s.job.on { out.push(.CommitFold) }
+        for key in 0u8..2 { if val(s.main.vals | s.a.vals | s.b.vals | s.a.base | s.b.base, key) != 0 { out.push(.Purge { key }) } }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        let .Some(n) = act(m, s, a) else { return .None };
+        // The planted incarnation bugs compare numbers of unrelated branches, so theirs stay as they are.
+        .Some(if m.bug is .IgnoresIncarnation | .JobIgnoresIncarnation { n } else { tidy(n) })
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.surprise { broken.push(bad("approved", "a merge committed a result that nobody approved")) }
+        if s.damaged { broken.push(bad("layout", "reorganising changed what a branch shows")) }
+        for c in 1u8..3 {
+            let a = ok_of(s, c)
+            if a.on && row(s, c).on && row(s, c).inc == a.inc && !a.touched && !covers(m, s, c) { broken.push(bad("steady", "an approval was lost although nothing changed")) }
+        }
+        // Merging again without new changes does nothing, so it can't undo what the other side did since.
+        for b in 1u8..3 {
+            let r = row(s, b)
+            if r.on && r.sent_up && result(s, b, true, .None) != Option.Some(s.main.vals) { broken.push(bad("base", "changes that were already merged came back")) }
+            if r.on && r.sent_down && result(s, b, false, .None) != Option.Some(r.vals) { broken.push(bad("base", "changes that were already merged came back")) }
+        }
+    }
+}
+
+priv fn bad(op: str, why: str) -> verify.FailureId { verify.FailureId.invariant(op, .Custom(why.clone())) }
+
+pub fn look(writes: u8, incs: u8, bug: Bug, lim: u64) -> verify.Proof<Act> {
+    verify.spec<Review, State, Act>(Review { writes, incs, bug }).try_explore(.{ name: "review", max_states: .Some(lim) }).verdict
+}

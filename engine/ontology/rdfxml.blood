@@ -1,0 +1,359 @@
+/// Reads RDF/XML, the form in which most OWL files are saved.
+/// The grammar is https://www.w3.org/TR/rdf-syntax-grammar/.
+///
+/// No external file is ever loaded. Entities that the file itself declares are expanded, because
+/// ontology editors write `&owl;Class` for a full IRI.
+namespace norma.ontology
+
+const MAX_XML_DEPTH: u64 = 200
+/// The most text that entities may add to one file.
+const MAX_ENTITY_BYTES: u64 = 67_108_864
+const XML_SPACE: str = "http://www.w3.org/XML/1998/namespace"
+
+priv struct Attr {
+    /// The namespace and local name joined, as RDF asks.
+    name: str
+    value: str
+}
+
+priv struct Element {
+    name: str
+    attrs: Vec<Attr>
+    children: Vec<Element>
+    text: str
+    base: str
+    language: str
+    /// Byte offset of the tag, for error messages.
+    at: u64
+}
+
+priv struct Open {
+    element: Element
+    /// The tag as written, to match the end tag.
+    tag: str
+    /// How many namespace bindings were in force outside this element.
+    outer: u64
+}
+
+priv struct Entity {
+    name: str
+    value: str
+}
+
+priv struct Binding {
+    prefix: str
+    space: str
+}
+
+/// Reads an RDF/XML document. `base` completes relative IRIs unless the file sets `xml:base`.
+pub fn read_rdfxml(text: str, base: str) -> Graph fails { RdfError } {
+    if text.len() > MAX_RDF_BYTES { fail RdfError { line: 1, column: 1, message: "the file is over $MAX_RDF_BYTES bytes" } }
+    let root = read_tree(text, base)?
+    let g = Graph.new()
+    if root.name == "${RDF}RDF" {
+        for e in root.children { let _ = node_element(mut g, e, text)? }
+    } else { let _ = node_element(mut g, root, text)? }
+    g
+}
+
+priv fn wrong_at(text: str, at: u64, message: str) -> RdfError {
+    let (line, column) = place(text, at)
+    RdfError { line, column, message: message.clone() }
+}
+
+priv fn scan_error(text: str, e: xml.Error) -> RdfError {
+    match e {
+        .Malformed { at, .. } => wrong_at(text, at, "malformed XML"),
+        .Truncated { at } => wrong_at(text, at, "the file ends inside a tag, a comment or a text"),
+        .TooLarge { at, .. } => wrong_at(text, at, "one tag or text is too large"),
+        .TooManyAttributes { at, .. } => wrong_at(text, at, "one tag has too many attributes"),
+        .WrongState { at } => wrong_at(text, at, "malformed XML"),
+    }
+}
+
+/// The scanner with every token's text at hand.
+priv fn read_tree(text: str, base: str) -> Element fails { RdfError } {
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: MAX_RDF_BYTES })
+    s.push(text)
+    s.finish()
+    let entities: Vec<Entity> = []
+    let bindings: Vec<Binding> = [Binding { prefix: "xml", space: XML_SPACE.clone() }]
+    let stack: Vec<Open> = []
+    let root: Option<Element> = .None
+    let added: u64 = 0
+    loop {
+        let step = try { s.next()? } catch { e => { fail scan_error(text, e) } }
+        let .Token(t) = step else { break }
+        if t.kind is .Declaration {
+            read_entities(std.text.from_utf8_lossy(t.content(s.buffer())), mut entities)
+        } else if t.kind is .Text | .Cdata {
+            let raw = std.text.from_utf8_lossy(t.content(s.buffer()))
+            let plain: str = if t.kind is .Cdata { raw } else { decode_text(raw, entities, mut added, text, t.start)? }
+            if stack.len() > 0 { stack[stack.len() - 1].element.text.push(plain) }
+            else if plain.trim().len() > 0 && plain != "\u{feff}" { fail wrong_at(text, t.start, "text outside the root element") }
+        } else if t.kind is .StartTag | .EmptyTag {
+            if root is .Some(_) { fail wrong_at(text, t.start, "a second root element") }
+            if stack.len() >= MAX_XML_DEPTH { fail wrong_at(text, t.start, "elements are nested more than $MAX_XML_DEPTH deep") }
+            let outer: u64 = bindings.len()
+            let raw: Vec<Attr> = []
+            let attrs = t.attrs(s.buffer())
+            while attrs.next(s.buffer()) is .Some(a) {
+                let name = std.text.from_utf8_lossy(a.qualified(s.buffer()))
+                let value = decode_text(std.text.from_utf8_lossy(a.raw_value(s.buffer())), entities, mut added, text, t.start)?
+                if name == "xmlns" { bindings.push(Binding { prefix: "", space: value }) }
+                else if name.starts_with("xmlns:") { bindings.push(Binding { prefix: name[6..].clone(), space: value }) }
+                else { raw.push(Attr { name, value }) }
+            }
+            let tag = std.text.from_utf8_lossy(t.qualified(s.buffer()))
+            let e = open_element(tag, raw, bindings, stack, base, text, t.start)?
+            if t.kind is .StartTag { stack.push(Open { element: e, tag, outer }) }
+            else {
+                bindings.truncate(outer)
+                close(mut stack, mut root, move e)
+            }
+        } else if t.kind is .EndTag {
+            let tag = std.text.from_utf8_lossy(t.qualified(s.buffer()))
+            let done: Open = try { stack.pop()? } catch { NotFound { .. } => { fail wrong_at(text, t.start, "an end tag without a start") } }
+            let Open { element, tag: opened, outer } = done
+            if opened != tag { fail wrong_at(text, t.start, "expected the end of $opened, found the end of $tag") }
+            bindings.truncate(outer)
+            close(mut stack, mut root, move element)
+        }
+    }
+    if stack.len() > 0 { fail wrong_at(text, text.len(), "${stack[stack.len() - 1].tag} is never closed") }
+    match move root {
+        .Some(e) => e,
+        .None => { fail wrong_at(text, 0, "the file has no element") },
+    }
+}
+
+priv fn close(mut stack: Vec<Open>, mut root: Option<Element>, move e: Element) {
+    let n: u64 = stack.len()
+    if n > 0 { stack[n - 1].element.children.push(move e) } else { root = .Some(move e) }
+}
+
+priv fn open_element(tag: str, raw: Vec<Attr>, bindings: Vec<Binding>, stack: Vec<Open>, base: str, text: str, at: u64) -> Element fails { RdfError } {
+    let e = Element { name: full_name(tag, bindings, true, text, at)?, attrs: [], children: [], text: "", base: base.clone(), language: "", at }
+    if stack.len() > 0 {
+        e.base = stack[stack.len() - 1].element.base.clone()
+        e.language = stack[stack.len() - 1].element.language.clone()
+    }
+    for a in raw {
+        if a.name == "xml:base" { e.base = resolve_iri(e.base, a.value) }
+        else if a.name == "xml:lang" { e.language = a.value.clone() }
+        else { e.attrs.push(Attr { name: full_name(a.name, bindings, false, text, at)?, value: a.value.clone() }) }
+    }
+    e
+}
+
+/// `owl:Class` as a full IRI. An attribute without a prefix has no namespace.
+priv fn full_name(name: str, bindings: Vec<Binding>, element: bool, text: str, at: u64) -> str fails { RdfError } {
+    let colon: Option<u64> = (try name.find(":")).ok()
+    let prefix: str = match colon { .Some(c) => name[0..c].clone(), .None => "" }
+    let local: str = match colon { .Some(c) => name[c + 1..].clone(), .None => name.clone() }
+    if colon is .None && !element { return local }
+    let i: u64 = bindings.len()
+    while i > 0 {
+        i -= 1
+        if bindings[i].prefix == prefix { return "${bindings[i].space}$local" }
+    }
+    if colon is .None { return local }
+    fail wrong_at(text, at, "the prefix $prefix: is not declared")
+}
+
+/// Finds `<!ENTITY name "value">` in a DOCTYPE. External and parameter entities are left out.
+priv fn read_entities(body: str, mut out: Vec<Entity>) {
+    let at: u64 = 0
+    while (try body.find_from("<!ENTITY", at)).ok() is .Some(found) {
+        at = found + 8
+        let start: u64 = skip_space(body, at)
+        let end: u64 = start
+        while end < body.len() && !is_space(body.byte(end)) && body.byte(end) != '>' { end += 1 }
+        let open: u64 = skip_space(body, end)
+        if open >= body.len() { return }
+        let quote: u8 = body.byte(open)
+        if quote != '"' && quote != '\'' { continue }
+        let stop: u64 = open + 1
+        while stop < body.len() && body.byte(stop) != quote { stop += 1 }
+        if stop >= body.len() { return }
+        out.push(Entity { name: body[start..end].clone(), value: body[open + 1..stop].clone() })
+        at = stop + 1
+    }
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Expands the file's own entities once, then the ones that XML defines. A value is not expanded
+/// again, so entities can't multiply.
+priv fn decode_text(raw: str, entities: Vec<Entity>, mut added: u64, text: str, at: u64) -> str fails { RdfError } {
+    if !raw.contains("&") { return raw.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while (try raw.find_from("&", i)).ok() is .Some(amp) {
+        out.push(raw[i..amp])
+        let end: u64 = raw.find_from(";", amp) ?? raw.len()
+        let value: Option<str> = .None
+        if end < raw.len() {
+            for e in entities {
+                if e.name == raw[amp + 1..end] { value = .Some(e.value.clone()) }
+            }
+        }
+        match value {
+            .Some(v) => {
+                added += v.len()
+                if added > MAX_ENTITY_BYTES { fail wrong_at(text, at, "entities add too much text") }
+                out.push(v)
+                i = end + 1
+            },
+            .None => {
+                out.push("&")
+                i = amp + 1
+            },
+        }
+    }
+    out.push(raw[i..])
+    xml.decode(out)
+}
+
+priv fn Element.attr(e: Element, name: str) -> Option<str> {
+    for a in e.attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Whether an attribute belongs to the syntax and doesn't state a fact.
+priv fn is_syntax(name: str) -> bool {
+    if !name.starts_with(RDF) { return !name.contains(":") }
+    let local: str = name[RDF.len()..]
+    local == "about" || local == "ID" || local == "nodeID" || local == "resource" || local == "datatype" || local == "parseType"
+}
+
+priv fn add(mut g: Graph, s: TermId, p: TermId, o: TermId, e: Element, text: str) fails { RdfError } {
+    if g.triples.len() >= MAX_TRIPLES { fail wrong_at(text, e.at, "the file has more than $MAX_TRIPLES triples") }
+    g.add(s, p, o)
+}
+
+priv fn attribute_facts(mut g: Graph, subject: TermId, e: Element, text: str) fails { RdfError } {
+    for a in e.attrs {
+        if is_syntax(a.name) { continue }
+        let p: TermId = g.iri(a.name)
+        let o: TermId = if a.name == "${RDF}type" {
+            let iri = resolve_iri(e.base, a.value)
+            g.iri(iri)
+        } else { literal_term(mut g, a.value, "", e.language) }
+        add(mut g, subject, p, o, e, text)?
+    }
+}
+
+priv fn literal_term(mut g: Graph, text: str, datatype: str, language: str) -> TermId {
+    if datatype.len() > 0 { return g.term(.Literal { text: text.clone(), datatype: datatype.clone(), language: "" }) }
+    if language.len() > 0 { return g.term(.Literal { text: text.clone(), datatype: "${RDF}langString", language: language.clone() }) }
+    g.term(.Literal { text: text.clone(), datatype: "${XSD}string", language: "" })
+}
+
+priv fn node_element(mut g: Graph, e: Element, text: str) -> TermId fails { RdfError } {
+    let subject: TermId = if e.attr("${RDF}about") is .Some(iri) {
+        let full = resolve_iri(e.base, iri)
+        g.iri(full)
+    } else if e.attr("${RDF}ID") is .Some(id) {
+        let full = resolve_iri(e.base, "#$id")
+        g.iri(full)
+    } else if e.attr("${RDF}nodeID") is .Some(id) { g.term(.Blank("n$id")) }
+    else { g.fresh() }
+    if e.name != "${RDF}Description" {
+        let p: TermId = g.iri("${RDF}type")
+        let o: TermId = g.iri(e.name)
+        add(mut g, subject, p, o, e, text)?
+    }
+    attribute_facts(mut g, subject, e, text)?
+    property_elements(mut g, subject, e, text)?
+    subject
+}
+
+priv fn property_elements(mut g: Graph, subject: TermId, parent: Element, text: str) fails { RdfError } {
+    let item: u64 = 0
+    for e in parent.children {
+        let name: str = e.name.clone()
+        if name == "${RDF}li" {
+            item += 1
+            name = "${RDF}_$item"
+        }
+        let p: TermId = g.iri(name)
+        let o: TermId = property_object(mut g, e, text)?
+        add(mut g, subject, p, o, e, text)?
+        if e.attr("${RDF}ID") is .Some(id) {
+            // The statement itself has a name, so facts can be stated about it.
+            let full = resolve_iri(e.base, "#$id")
+            let it: TermId = g.iri(full)
+            let kind: TermId = g.iri("${RDF}type")
+            let statement: TermId = g.iri("${RDF}Statement")
+            let to_subject: TermId = g.iri("${RDF}subject")
+            let to_predicate: TermId = g.iri("${RDF}predicate")
+            let to_object: TermId = g.iri("${RDF}object")
+            add(mut g, it, kind, statement, e, text)?
+            add(mut g, it, to_subject, subject, e, text)?
+            add(mut g, it, to_predicate, p, e, text)?
+            add(mut g, it, to_object, o, e, text)?
+        }
+    }
+}
+
+priv fn property_object(mut g: Graph, e: Element, text: str) -> TermId fails { RdfError } {
+    let parse: str = e.attr("${RDF}parseType") ?? ""
+    if parse == "Resource" {
+        let node: TermId = g.fresh()
+        property_elements(mut g, node, e, text)?
+        return node
+    }
+    if parse == "Collection" {
+        let items: Vec<TermId> = []
+        for c in e.children { items.push(node_element(mut g, c, text)?) }
+        let first: TermId = g.iri("${RDF}first")
+        let rest: TermId = g.iri("${RDF}rest")
+        let tail: TermId = g.iri("${RDF}nil")
+        let i: u64 = items.len()
+        while i > 0 {
+            i -= 1
+            let cell: TermId = g.fresh()
+            add(mut g, cell, first, items[i], e, text)?
+            add(mut g, cell, rest, tail, e, text)?
+            tail = cell
+        }
+        return tail
+    }
+    if parse.len() > 0 {
+        // XML literals keep only their text. Ontologies use them for formatted comments.
+        return g.term(.Literal { text: e.text.clone(), datatype: "${RDF}XMLLiteral", language: "" })
+    }
+    if e.children.len() > 1 { fail wrong_at(text, e.at, "a property holds more than one element") }
+    if e.children.len() == 1 { return node_element(mut g, e.children[0], text)? }
+    let target: Option<TermId> = .None
+    if e.attr("${RDF}resource") is .Some(iri) {
+        let full = resolve_iri(e.base, iri)
+        target = .Some(g.iri(full))
+    } else if e.attr("${RDF}nodeID") is .Some(id) { target = .Some(g.term(.Blank("n$id"))) }
+    let has_facts = false
+    for a in e.attrs {
+        if !is_syntax(a.name) { has_facts = true }
+    }
+    if target is .None && !has_facts {
+        let datatype: str = match e.attr("${RDF}datatype") {
+            .Some(d) => resolve_iri(e.base, d),
+            .None => "",
+        }
+        return literal_term(mut g, e.text, datatype, e.language)
+    }
+    let node: TermId = match target {
+        .Some(t) => t,
+        .None => g.fresh(),
+    }
+    attribute_facts(mut g, node, e, text)?
+    node
+}

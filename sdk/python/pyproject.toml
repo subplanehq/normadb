@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "normadb"
+version = "0.1.0"
+description = "Python client for NormaDB, with file conversion, embedding and extraction helpers"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+parquet = ["pyarrow>=16"]
+dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.6", "pyarrow>=16"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/normadb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+
+[tool.mypy]
+strict = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = "pyarrow.*"
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+extend-ignore = ["TRY004"]  # bad cells are ValueErrors, whatever their type

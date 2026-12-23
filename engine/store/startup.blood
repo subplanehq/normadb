@@ -1,0 +1,176 @@
+/// The check that runs before a namespace opens (architecture, sections 4 and 7). Some
+/// S3-compatible systems accept a conditional write and ignore the condition, which would let a
+/// replaced writer overwrite newer data. Others keep deleted data, which would defeat a purge.
+namespace norma.store
+
+/// Why a bucket can't be used.
+@derive(Eq, Show)
+pub enum Unfit {
+    /// Versioning is on or suspended. A delete would keep the data.
+    Versioned,
+    /// Object Lock is on. A delete could be refused.
+    Locked,
+    /// A condition or a read gave a wrong answer.
+    Wrong { what: str },
+    /// Too many replies were lost to tell. The storage may be fine.
+    Unclear { what: str },
+}
+
+/// How many writers compete for one name.
+pub const RIVALS: u64 = 20
+priv const TRIES: u64 = 5
+
+/// What one attempt found out.
+priv enum Finding {
+    Good,
+    Bad(str),
+    /// A lost reply got in the way.
+    Open(str),
+}
+
+/// Fails unless the bucket has no versioning, no Object Lock, and correct conditional writes.
+/// It writes a few small objects under `scratch` and deletes them. Give a name that nobody has used,
+/// in the form of a data object's name, so that clean-up finds what a crash leaves behind.
+pub fn check_bucket(scratch: str) needs { norma.core.ObjectStore, std.tasks.Tasks } fails { Unfit, norma.core.StoreError } {
+    check_deletes()?
+    settle(scratch, "conditions", .Conditions)?
+    settle(scratch, "new", .RaceForNew)?
+    settle(scratch, "old", .RaceForOld)?
+}
+
+/// Fails if the bucket keeps deleted data. A purge asks this again before it reports `complete`.
+pub fn check_deletes() needs { norma.core.ObjectStore } fails { Unfit, norma.core.StoreError } {
+    for left in 0..TRIES {
+        let info: Result<norma.core.BucketInfo, norma.core.StoreError> = try norma.core.ObjectStore.bucket_info()
+        match info {
+            .Ok(i) => {
+                if !(i.versioning is .Off) { fail Unfit.Versioned }
+                if i.object_lock { fail Unfit.Locked }
+                return
+            },
+            .Err(.Unknown { detail }) => if left + 1 == TRIES { fail Unfit.Unclear { what: "bucket settings: $detail" } },
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Step { Conditions, RaceForNew, RaceForOld }
+
+/// Repeats a step under new names until its result is clear.
+priv fn settle(scratch: str, name: str, step: Step) needs { norma.core.ObjectStore, std.tasks.Tasks } fails { Unfit, norma.core.StoreError } {
+    let last: str = ""
+    for n in 0..TRIES {
+        let key: str = "$scratch/$name-$n"
+        let found: Finding = match step {
+            .Conditions => try_conditions(key)?,
+            .RaceForNew => try_race(key, false)?,
+            .RaceForOld => try_race(key, true)?,
+        }
+        // What stays behind is garbage that clean-up finds.
+        let _ = try norma.core.ObjectStore.delete(key)
+        match found {
+            .Good => return,
+            .Bad(what) => fail Unfit.Wrong { what: what.clone() },
+            .Open(what) => last = what.clone(),
+        }
+    }
+    fail Unfit.Unclear { what: last }
+}
+
+priv fn small(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// A write whose only errors are the ones that this check looks at.
+priv fn write(key: str, text: str, cond: norma.core.Cond) -> Result<str, norma.core.StoreError> needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    let r: Result<str, norma.core.StoreError> = try norma.core.ObjectStore.put(key, small(text), cond)
+    stop_on_other(r)?
+    r
+}
+
+/// Fails with an error that says nothing about conditions, such as wrong credentials.
+priv fn stop_on_other(r: Result<str, norma.core.StoreError>) fails { norma.core.StoreError } {
+    if r is .Err(e) && (e is .Denied { .. } | .NotApplied { .. } | .Damaged { .. }) { fail e.clone() }
+}
+
+priv fn holds(key: str, text: str) -> Option<bool> needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    match (try norma.core.ObjectStore.get(key, .All)) {
+        .Ok(o) => .Some(o.body == small(text)),
+        .Err(.Missing) => .Some(false),
+        .Err(.Unknown { .. }) => .None,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// One writer, one after the other: every kind of condition, right and wrong.
+priv fn try_conditions(key: str) -> Finding needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    // Nothing is there yet, so any etag is wrong.
+    match write(key, "zero", .Match { etag: "\"00000000000000000000000000000000\"" })? {
+        .Ok(_) => return .Bad("If-Match wrote an object that didn't exist"),
+        .Err(.Unknown { detail }) => return .Open(detail.clone()),
+        .Err(_) => (),
+    }
+    let one: str = match write(key, "one", .Absent)? {
+        .Ok(etag) => etag.clone(),
+        .Err(.Unknown { detail }) => return .Open(detail.clone()),
+        .Err(_) => return refused(key, "one", "If-None-Match refused a free name")?,
+    }
+    match write(key, "again", .Absent)? {
+        .Ok(_) => return .Bad("If-None-Match overwrote an existing object"),
+        .Err(.Unknown { detail }) => return .Open(detail.clone()),
+        .Err(_) => (),
+    }
+    let two: str = match write(key, "two", .Match { etag: one.clone() })? {
+        .Ok(etag) => etag.clone(),
+        .Err(.Unknown { detail }) => return .Open(detail.clone()),
+        .Err(_) => return refused(key, "two", "If-Match refused the current etag")?,
+    }
+    if one == two { return .Bad("two contents have the same etag") }
+    match write(key, "three", .Match { etag: one.clone() })? {
+        .Ok(_) => return .Bad("If-Match accepted an old etag"),
+        .Err(.Unknown { detail }) => return .Open(detail.clone()),
+        .Err(_) => (),
+    }
+    match holds(key, "two")? {
+        .Some(true) => .Good,
+        .Some(false) => .Bad("a read didn't return the last write"),
+        .None => .Open("the read had no answer"),
+    }
+}
+
+/// A correct write was refused. That is fine if it was applied: the HTTP client or a proxy sent it
+/// twice, and the refusal belongs to the second one.
+priv fn refused(key: str, text: str, what: str) -> Finding needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    match holds(key, text)? {
+        .Some(false) => .Bad(what.clone()),
+        _ => .Open("a write was sent twice"),
+    }
+}
+
+/// Many writers want to be the next one, and exactly one may be. They compete for a free name, or
+/// to replace one object.
+priv fn try_race(key: str, replace: bool) -> Finding needs { norma.core.ObjectStore, std.tasks.Tasks } fails { norma.core.StoreError } {
+    let cond: norma.core.Cond = .Absent
+    if replace {
+        match write(key, "start", .Absent)? {
+            .Ok(etag) => cond = .Match { etag: etag.clone() },
+            .Err(_) => return .Open("the first write had no clear answer"),
+        }
+    }
+    let rivals: Vec<u64> = std.Vec.from_fn(RIVALS) { i => i }
+    let results: Vec<Result<str, norma.core.StoreError>> = std.tasks.par_map(rivals) { i =>
+        try norma.core.ObjectStore.put(key, small("rival $i"), cond)
+    }
+    let winners: Vec<u64> = []
+    for i in 0..results.len() {
+        stop_on_other(results[i])?
+        if results[i] is .Ok(_) { winners.push(i) }
+    }
+    if winners.len() > 1 { return .Bad("${winners.len()} of $RIVALS competing writers all won") }
+    // The winner's reply can get lost, or it can be a conflict that the server reports to everyone.
+    if winners.len() == 0 { return .Open("no writer heard that it won") }
+    match holds(key, "rival ${winners[0]}")? {
+        .Some(true) => .Good,
+        .Some(false) => .Bad("a losing writer overwrote the winner"),
+        .None => .Open("the read had no answer"),
+    }
+}

@@ -1,0 +1,25 @@
+/// The hidden-relation rule and shard independence, on random worlds.
+namespace norma.graph
+
+/// An answer over the full world, on several shards, equals the answer on one shard over a world where
+/// nothing hidden exists.
+priv fn same(seed: u64, trials: u64, bug: Bug) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { seed, trials, name: "hidden" }) { mut t =>
+        let w = World.draw(mut t, 7, 24)
+        let q = Question.draw(mut t, w.nodes.len())
+        let shards = 1 + t.pick(4)
+        w.answer(q, shards, bug) == w.erased().answer(q, 1, .None)
+    }
+}
+
+test "hidden things change no answer, for any number of shards" {
+    same(1, 20000, .None).assert_ok()
+}
+
+test "every planted leak is caught" {
+    let checks: Vec<verify.BreakVerdict> = []
+    for bug in [Bug.CountsHidden, .LimitsHidden, .ShowsHiddenNodes, .ShowsHiddenRelations, .ConfirmsHiddenSeeds, .StopsAtLimit, .SharesBudget, .StopsAtBudget] {
+        checks.push(verify.breaks(std.text.show(bug), same(1, 5000, bug), .{}))
+    }
+    verify.assert_all_break(checks)
+}

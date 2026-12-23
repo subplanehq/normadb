@@ -1,0 +1,56 @@
+/// Builds, merges and lists relation parts for the background worker. `engine/app` puts these behind
+/// `norma.core.PartBuilder` for the kinds `RelationsOut` and `RelationsIn`.
+namespace norma.graph
+
+priv fn direction(kind: norma.core.PartKind) -> bool fails { norma.core.BuildError } {
+    match kind {
+        .RelationsOut => false,
+        .RelationsIn => true,
+        _ => fail .WrongKind,
+    }
+}
+
+priv fn part_of(kind: norma.core.PartKind, shard: norma.core.ShardNo, move entries: Vec<Entry>, per_page: PageLen) -> Vec<norma.core.BuiltPart> {
+    if entries.is_empty() { return [] }
+    let first = entries[0].edge.relation
+    let last = first
+    for e in entries { first = std.num.min(first, e.edge.relation); last = std.num.max(last, e.edge.relation) }
+    let rows = entries.len()
+    let (bytes, directory) = encode(move entries, per_page)
+    [norma.core.BuiltPart { kind, shard, bytes, directory, rows, first, last, cluster: .None, space: "" }]
+}
+
+/// Rows must already be those of this shard: see `norma.core.PartBuilder.build`.
+pub fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } { build_paged(kind, shard, rows, PageLen(PAGE_LEN))? }
+
+fn build_paged(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], per_page: PageLen) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+    let reverse = direction(kind)?
+    let entries: Vec<Entry> = []
+    for r in rows { if Entry.of(r, reverse) is .Some(e) { entries.push(e) } }
+    part_of(kind, shard, move entries, per_page)
+}
+
+/// The live entries of a part.
+priv fn live(kind: norma.core.PartKind, input: norma.core.PartInput) -> Vec<Entry> fails { norma.core.BuildError } {
+    let _ = direction(kind)?
+    if input.part.kind != kind { fail .WrongKind }
+    let d = input.part.directory
+    if input.bytes.len() < norma.core.ENVELOPE_LEN || d.at < norma.core.ENVELOPE_LEN { fail .Damaged(damaged("short part")) }
+    let payload: [u8] = input.bytes.view_of()[norma.core.ENVELOPE_LEN..]
+    let all = decode_part(payload, norma.core.Section { at: d.at - norma.core.ENVELOPE_LEN, ..d }) catch { norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what }) }
+    [e for e in all if !input.dead.contains(e.edge.relation)]
+}
+
+pub fn merge_parts(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } { merge_paged(kind, shard, inputs, PageLen(PAGE_LEN))? }
+
+fn merge_paged(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput], per_page: PageLen) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+    let entries: Vec<Entry> = []
+    for x in inputs { let more = live(kind, x)?; entries.append_copy(more) }
+    part_of(kind, shard, move entries, per_page)
+}
+
+/// Live relations of a part, each with the node it leads to, whose block decides the shard.
+pub fn filed(kind: norma.core.PartKind, input: norma.core.PartInput) -> Vec<norma.core.Filed> fails { norma.core.BuildError } {
+    let entries = live(kind, input)?
+    [norma.core.Filed { rec: e.edge.relation, under: e.edge.node.n } for e in entries]
+}
