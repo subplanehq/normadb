@@ -77,7 +77,7 @@ All in `engine/core`, namespace `norma.core`.
 | `reach.blood` | Lists everything a root reaches, from stored bytes |
 | `limits.blood` | Limits, codecs and tunable settings |
 | `record_set.blood` | Record sets |
-| `acls.blood`, `scope.blood` | Access lists per record, and the `Scope` check |
+| `acls.blood`, `today.blood`, `scope.blood` | Access lists per record, what today's lists ask of an older snapshot, and the `Scope` check |
 | `fault.blood` | The error codes of the API |
 | `timer.blood` | Clock and randomness, simulated clock, deadlines |
 | `store_api.blood` | The object storage effect |
