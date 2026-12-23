@@ -1,0 +1,180 @@
+/// The database as an effect. The same workload runs against the reference model, against a
+/// reference model with a planted bug, and against the engine, because only the layer changes.
+namespace norma.verify
+
+pub shareable service Db {
+    fn send(r: Request) -> Answer;
+    /// The newest state of a branch, or a retained snapshot.
+    fn read(place: Place) -> Seen;
+    /// Something goes wrong or runs in the background: a crash, a takeover, a job, a late upload.
+    /// `pick` chooses what.
+    fn disturb(pick: u64);
+    /// Lets every request that is still under way arrive, or makes sure that it never does.
+    fn calm();
+}
+
+/// Bugs that an engine could have. Each must be caught, or the checks prove nothing.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None,
+    RetryAppliedAgain,
+    DropForgetsRequests,
+    ForkMissesLastWrite,
+    SnapshotFollowsBranch,
+    PurgeMissesSnapshots,
+    PurgeMissesBranches,
+    PurgeAcceptsOldWrites,
+    MergeOverwritesConflicts,
+    MergeDropsTargetChanges,
+    DeleteKeepsRelations,
+    RefusedWriteHalfApplied,
+    StaleRead,
+    ConfirmedWriteLost,
+    BranchLeaksIntoParent,
+    CommitNumberRepeats,
+}
+
+pub fn flaws() -> Vec<Flaw> {
+    [
+        .RetryAppliedAgain, .DropForgetsRequests, .ForkMissesLastWrite, .SnapshotFollowsBranch, .PurgeMissesSnapshots,
+        .PurgeMissesBranches, .PurgeAcceptsOldWrites, .MergeOverwritesConflicts, .MergeDropsTargetChanges, .DeleteKeepsRelations,
+        .RefusedWriteHalfApplied, .StaleRead, .ConfirmedWriteLost, .BranchLeaksIntoParent, .CommitNumberRepeats,
+    ]
+}
+
+priv struct RefState {
+    priv now: State,
+    priv before: State,
+    priv seq: u64,
+    priv seqs: Map<str, u64>,
+    priv flaw: Flaw,
+}
+
+priv fn RefState.commit(mut x: RefState, r: Request, move next: State) -> Answer {
+    x.before = std.mem.replace(mut x.now, move next)
+    if !(x.flaw is .CommitNumberRepeats && x.seq % 9 == 8) { x.seq += 1 }
+    x.seqs.insert(r.id.clone(), x.seq)
+    .Done { seq: x.seq, replayed: false }
+}
+
+/// Puts the planted bug into a commit that would otherwise be right.
+priv fn RefState.spoil(x: RefState, r: Request, mut next: State) {
+    let main: u64 = next.branch("main") ?? 0
+    match x.flaw {
+        .DropForgetsRequests => { if r.act is .Drop { .. } { next.done = [r.id.clone()] } },
+        .ForkMissesLastWrite => {
+            if r.act is .Fork { from, .. } && x.before.read(from) is .Some(rows) {
+                let last: u64 = next.branches.len() - 1
+                next.branches[last].rows = rows
+            }
+        },
+        .PurgeMissesSnapshots => { if r.act is .Purge { .. } { next.retained = x.now.retained.clone() } },
+        .PurgeMissesBranches => {
+            if r.act is .Purge { .. } {
+                for i in 0..next.branches.len() { if i != main { next.branches[i].rows = x.now.branches[i].rows.clone() } }
+            }
+        },
+        .MergeDropsTargetChanges => {
+            if r.act is .Merge { name, down: false } && next.branch(name) is .Some(i) { next.branches[main].rows = next.branches[i].rows.clone() }
+        },
+        .DeleteKeepsRelations => {
+            if r.act is .Write { branch, edits } && x.now.branch(branch) is .Some(i) {
+                for e in edits {
+                    if e is .Delete { id } {
+                        for old in x.now.branches[i].rows { if old.from == id { put_row(mut next.branches[i].rows, old) } }
+                    }
+                }
+            }
+        },
+        .ConfirmedWriteLost => { if r.act is .Write { .. } && x.seq % 11 == 10 { next = x.now.clone() } },
+        .BranchLeaksIntoParent => {
+            if r.act is .Write { branch, edits } && branch != "main" {
+                for e in edits { if e is .Put(row) && !row.is_relation() { put_row(mut next.branches[main].rows, row) } }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn RefState.send(mut x: RefState, r: Request) -> Answer {
+    if x.now.done.contains(r.id) && !(x.flaw is .RetryAppliedAgain) {
+        return .Done { seq: x.seqs.get_cloned(r.id) ?? x.seq, replayed: true }
+    }
+    let asked: Request = r.clone()
+    if x.flaw is .PurgeAcceptsOldWrites { asked.base = x.seq }
+    let s: State = x.now.clone()
+    if x.flaw is .RetryAppliedAgain { s.done.retain { id => id != r.id } }
+    match move (try s.apply(asked, x.seq + 1)) {
+        .Ok(next) => {
+            let out: State = next
+            x.spoil(r, mut out)
+            x.commit(r, out)
+        },
+        .Err(why) => {
+            if x.flaw is .RefusedWriteHalfApplied && r.act is .Write { branch, edits } && x.now.branch(branch) is .Some(i) && edits[0] is .Put(row) && !row.is_relation() {
+                put_row(mut x.now.branches[i].rows, row)
+            }
+            if x.flaw is .MergeOverwritesConflicts && why is .MergeConflict && r.act is .Merge { name, .. } && x.now.branch(name) is .Some(i) {
+                let next: State = x.now.clone()
+                let into: u64 = next.branch(next.branches[i].parent) ?? 0
+                next.branches[into].rows = next.branches[i].rows.clone()
+                next.done.push(r.id.clone())
+                return x.commit(r, next)
+            }
+            .Refused(why)
+        },
+    }
+}
+
+priv fn RefState.read(x: RefState, place: Place) -> Seen {
+    let s: State = if x.flaw is .StaleRead && x.seq % 5 == 4 { x.before.clone() } else { x.now.clone() }
+    let at: Place = if x.flaw is .SnapshotFollowsBranch && place is .Snapshot(_) && x.now.read(place) is .Some(_) { .Branch("main") } else { place.clone() }
+    match s.read(at) { .Some(rows) => .Rows { seq: x.seq, rows }, .None => .Missing }
+}
+
+priv fn new_ref(flaw: Flaw) -> Shared<Mutex<RefState>> {
+    Shared.new_mutex<RefState>(RefState { now: State.new(), before: State.new(), seq: 0, seqs: Map.new(), flaw })
+}
+
+/// The reference model as a database, with one planted bug or none.
+pub layer Db.Reference(flaw: Flaw): Db {
+    let state: Shared<Mutex<RefState>> = new_ref(flaw)
+
+    fn send(r: Request) -> Answer { Shared.with_mutex(state, { mut x => x.send(r) }) }
+    fn read(place: Place) -> Seen { Shared.with_mutex(state, { mut x => x.read(place) }) }
+    fn disturb(pick: u64) {}
+    fn calm() {}
+}
+
+priv struct Wire { priv tape: std.Tape, priv late: Vec<Request> }
+
+priv fn new_wire(seed: u64) -> Shared<Mutex<Wire>> { Shared.new_mutex<Wire>(Wire { tape: std.tape.fresh(seed), late: [] }) }
+
+priv enum Loss { Nothing, Request, Reply, Late }
+
+/// A bad network in front of any database: requests are lost, answered but the answer is lost, or
+/// applied long after the client gave up.
+pub layer Db.BadNetwork(seed: u64): Db needs { Db } {
+    let wire: Shared<Mutex<Wire>> = new_wire(seed)
+
+    fn send(r: Request) -> Answer {
+        let loss: Loss = Shared.with_mutex(wire, { mut w => match w.tape.pick(20) { 0 => .Request, 1 | 2 => .Reply, 3 | 4 => .Late, _ => .Nothing } })
+        match loss {
+            .Nothing => Db.send(r),
+            .Request => .Unknown,
+            .Reply => { let _ = Db.send(r); .Unknown },
+            .Late => { Shared.with_mutex(wire, { mut w => w.late.push(r.clone()) }); .Unknown },
+        }
+    }
+    fn read(place: Place) -> Seen { Db.read(place) }
+    fn disturb(pick: u64) {
+        let due: Vec<Request> = Shared.with_mutex(wire, { mut w => std.mem.replace<Vec<Request>>(mut w.late, []) })
+        for r in due { let _ = Db.send(r) }
+        Db.disturb(pick)
+    }
+    fn calm() {
+        let due: Vec<Request> = Shared.with_mutex(wire, { mut w => std.mem.replace<Vec<Request>>(mut w.late, []) })
+        for r in due { let _ = Db.send(r) }
+        Db.calm()
+    }
+}
