@@ -15,29 +15,15 @@ pub fn ListTotals.add(mut t: ListTotals, a: norma.core.AclNo, length: u64) requi
     t.by_acl[i].length += length
 }
 
-/// The records whose access list in the folded pages doesn't settle who may see them: those in the tail and the
-/// hidden ones. For an old snapshot, also every record that got another list or was deleted since. The answer holds for this
-/// snapshot, the root it was read from, and any caller, so keep it as long as both.
+/// The records whose access list in the folded pages doesn't settle who may see them: those in the tail, the hidden
+/// ones, and for an old snapshot those that need another list today. The answer holds for this snapshot, the root it
+/// was read from, and any caller, so keep it as long as both.
 pub fn unsettled(scope: norma.core.Scope) -> Vec<norma.core.RecNo> {
     let c = scope.acls().folded()
-    let out: Vec<norma.core.RecNo> = []
-    if scope.is_past() {
-        let blocks = c.blocks()
-        let cells = c.cells()
-        for p in 0..blocks.len() {
-            if !c.is_home(blocks[p]) { continue }
-            for s in 0u64..norma.core.BLOCK_LEN {
-                if cells[p * norma.core.BLOCK_LEN + s] == norma.core.ABSENT { continue }
-                let r = norma.core.RecNo.at(blocks[p], s.to_u32())
-                if !scope.settled(r) { out.push(r) }
-            }
-        }
-        for r in scope.acls().tail().records() { if c.of_home(r) == norma.core.ABSENT { out.push(r) } }
-        return out
-    }
-    for r in scope.acls().tail().records() { out.push(r) }
-    for r in scope.hidden().to_vec() { if c.of_home(r) != norma.core.ABSENT && !scope.acls().tail().contains(r) { out.push(r) } }
-    out
+    let all = norma.core.RecordSet.of(scope.acls().tail().records())
+    for r in scope.hidden().to_vec() { if c.of_home(r) != norma.core.ABSENT { let _ = all.insert(r) } }
+    if scope.today() is .Some(t) { for r in t.records() { if c.of_home(r) != norma.core.ABSENT { let _ = all.insert(r) } } }
+    all.to_vec()
 }
 
 /// The passages that the caller may see and their length. `folded` gives the length that a folded passage was added
