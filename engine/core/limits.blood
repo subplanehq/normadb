@@ -74,6 +74,27 @@ pub struct VectorSpace {
     pub distance: Distance
 }
 
+/// Tunable numbers of the dense vector index (docs/architecture.md, section 9). Gate A chooses the
+/// defaults.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct VectorTuning {
+    /// Seed of the rotation and of training. Parts made with another seed keep theirs.
+    pub seed: u64 = 3
+    /// A cluster with more live records than this percentage of `cluster_size` is split, and one with
+    /// fewer than `dissolve_percent` is dissolved.
+    pub split_percent: u32 = 200
+    pub dissolve_percent: u32 = 25
+    /// Clusters around a split whose records may move to the new centres.
+    pub split_neighbours: u32 = 32
+    /// Training vectors per cluster, and passes over them.
+    pub train_per_cluster: u32 = 100
+    pub train_passes: u32 = 10
+    /// A search visits the nearest clusters until this many held a permitted record, and it has
+    /// scored at least `min_codes` permitted codes.
+    pub probe_clusters: u32 = 64
+    pub min_codes: u32 = 10_000
+}
+
 /// Index settings stored with the data. They change what new parts look like. Old parts keep the
 /// settings they name.
 @derive(Eq, Show, bind.Pack)
@@ -89,6 +110,7 @@ pub struct Settings {
     pub rescore_exact: u32 = 40
     /// Permitted records up to which vectors are scanned exactly.
     pub exact_scan_max: u32 = 10_000
+    pub vectors: VectorTuning = VectorTuning {}
     pub posting_block: u32 = 128
     pub posting_codec: Codec = .Packed
     pub sparse_codec: Codec = .Int8
