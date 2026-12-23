@@ -1,0 +1,58 @@
+namespace norma.supervisor
+
+
+test "arguments name the role, the parent and a crash" {
+    let c = Config { program: "/norma", args: ["--data", "/d"] }
+    assert child_args(c, .Engine, 7, false) == ["/norma", "engine", "--supervised-by", "7", "--data", "/d"]
+    assert child_args(c, .Worker, 7, true) == ["/norma", "worker", "--supervised-by", "7", "--after-crash", "--data", "/d"]
+}
+
+test "a real child is started, reaped and stopped" {
+    provide { std.sys.Host, std.sys.ProcSys, Procs.Live } {
+        let quick = Procs.start(["/bin/sh", "-c", "exit 78"])?
+        let e = wait_for()?
+        assert e == Ending { pid: quick, exit: .Code { code: 78 } }
+        let slow = Procs.start(["/bin/sleep", "30"])?
+        assert Procs.reap()? is .None
+        Procs.signal(slow, std.os.SIGTERM)
+        assert wait_for()? == Ending { pid: slow, exit: .Signal { number: 15 } }
+        assert Procs.reap()? is .None
+    }
+}
+
+priv fn wait_for() -> Ending needs { Procs, std.sys.Clock } fails { std.os.Errno } {
+    loop {
+        if Procs.reap()? is .Some(e) { break e }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "a crashing program restarts with pauses, and a fatal exit ends the supervisor" {
+    provide { std.sys.Host, std.sys.ProcSys, Procs.Live } {
+        let t = std.r#test.TempDir.with_prefix("sup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // The engine crashes three times and then gives up. The worker keeps running and ignores SIGTERM.
+        let script = t.join("child.sh")?
+        std.sys.write_text(script, """
+        #!/bin/sh
+        if [ "$$1" = worker ]; then trap '' TERM; while :; do sleep 0.05; done; fi
+        echo "$$*" >> "$$0.log"
+        [ $$(wc -l < "$$0.log") -ge 4 ] && exit 78
+        kill -SEGV $$$$
+        """)?
+        let c = Config { program: "/bin/sh", args: [], policy: Policy { first_pause_ms: 20, max_pause_ms: 80, healthy_ms: 60_000, grace_ms: 300 }, poll_ms: 5 }
+        let runner = t.join("run")?
+        std.sys.write_text(runner, "#!/bin/sh\nexec /bin/sh $script \"$$@\"\n")?
+        let _ = std.sys.Process.run(std.sys.Command { program: "chmod", args: ["+x", runner.clone()], ..std.sys.command("chmod") })?
+        c.program = runner
+        let began = std.sys.Clock.now()
+        assert run(c)? == EXIT_FATAL
+        let took = (std.sys.Clock.now() - began) / 1_000_000
+        // Pauses of 20, 40 and 80 ms, then 300 ms until the worker is killed.
+        assert took >= 440
+        let log = std.sys.Fs.read_text(t.join("child.sh.log")?)?
+        assert log.lines().len() == 4
+        assert !log.lines()[0].contains("--after-crash")
+        assert log.lines()[1].contains("--after-crash")
+    }
+}

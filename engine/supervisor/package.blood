@@ -1,0 +1,8 @@
+/// Starts and restarts the engine and the worker, and refuses a request that keeps crashing the engine.
+Package {
+    name: "norma.supervisor"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Process, .Env, .Stdio]
+    ffi: Ffi { symbols: ["prctl", "getppid"] }
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+}

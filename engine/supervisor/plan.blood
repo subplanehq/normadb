@@ -1,0 +1,145 @@
+/// Which process to start, stop or leave alone, as a pure state machine. Time is an argument and
+/// every effect is a returned `Order`, so the tests and the simulator drive the same code as `run`.
+namespace norma.supervisor
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum Role { Engine, Worker }
+
+/// The argument that makes the program take this role.
+pub fn Role.name(r: Role) -> str { match r { .Engine => "engine", .Worker => "worker" } }
+
+/// A child ends with this status when a restart can't help, such as refused storage or a bad setting.
+pub const EXIT_FATAL: u8 = 78
+
+@derive(Copy)
+pub struct Policy {
+    /// The pause after the first crash. It doubles with each crash in a row.
+    pub first_pause_ms: u64 = 100
+    pub max_pause_ms: u64 = 30_000
+    /// A child that ran this long starts again from the first pause.
+    pub healthy_ms: u64 = 60_000
+    /// How long a child may take to end after SIGTERM, before SIGKILL.
+    pub grace_ms: u64 = 40_000
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum Phase {
+    Waiting { until: u64 }
+    /// Ordered to start. `started` or `failed` answers it.
+    Starting
+    Running { pid: i32, since: u64 }
+    Stopping { pid: i32, kill_at: u64, killed: bool }
+    Ended
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub struct Child {
+    pub role: Role
+    pub phase: Phase
+    /// Crashes in a row.
+    pub streak: u32
+    /// Whether the last run ended without being asked to.
+    pub crashed: bool
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum Order {
+    /// Start the role. `after_crash` tells it to count the requests that were running.
+    Start { role: Role, after_crash: bool }
+    Terminate { pid: i32 }
+    Kill { pid: i32 }
+}
+
+@derive(Eq, Hash, std.Show)
+pub struct Plan {
+    pub children: Vec<Child>
+    pub stopping: bool
+    /// The status that the supervisor itself ends with.
+    pub status: u8
+}
+
+pub fn Plan.new(roles: Vec<Role>) -> Plan {
+    let children: Vec<Child> = []
+    for r in roles { children.push(Child { role: r, phase: .Waiting { until: 0 }, streak: 0, crashed: false }) }
+    Plan { children, stopping: false, status: 0 }
+}
+
+/// The pause after `streak` crashes in a row.
+pub fn Policy.pause(p: Policy, streak: u32) -> u64 {
+    if streak == 0 { return 0 }
+    let pause = p.first_pause_ms
+    for _ in 1u32..streak {
+        if pause >= p.max_pause_ms { break }
+        pause = pause.saturating_mul(2)
+    }
+    std.num.min(pause, p.max_pause_ms)
+}
+
+/// What to do at `now`. An order is given once.
+pub fn Plan.tick(mut p: Plan, policy: Policy, now: u64) -> Vec<Order> {
+    let out: Vec<Order> = []
+    let stopping = p.stopping
+    for c in mut p.children {
+        match c.phase {
+            .Waiting { until } => {
+                if stopping { c.phase = .Ended }
+                else if now >= until {
+                    c.phase = .Starting
+                    out.push(.Start { role: c.role, after_crash: c.crashed })
+                }
+            },
+            .Running { pid, .. } => if stopping {
+                c.phase = .Stopping { pid, kill_at: now.saturating_add(policy.grace_ms), killed: false }
+                out.push(.Terminate { pid })
+            },
+            .Stopping { pid, kill_at, killed } => if !killed && now >= kill_at {
+                c.phase = .Stopping { pid, kill_at, killed: true }
+                out.push(.Kill { pid })
+            },
+            .Starting | .Ended => {},
+        }
+    }
+    out
+}
+
+pub fn Plan.started(mut p: Plan, role: Role, pid: i32, now: u64) {
+    for c in mut p.children { if c.role == role && c.phase is .Starting { c.phase = .Running { pid, since: now } } }
+}
+
+/// The child could not be started at all.
+pub fn Plan.failed(mut p: Plan, policy: Policy, role: Role, now: u64) {
+    for c in mut p.children {
+        if c.role == role && c.phase is .Starting { again(mut c, policy, now) }
+    }
+}
+
+/// The child `pid` ended. `fatal` means that it ended with `EXIT_FATAL`.
+pub fn Plan.ended(mut p: Plan, policy: Policy, pid: i32, fatal: bool, now: u64) {
+    let give_up = false
+    for c in mut p.children {
+        match c.phase {
+            .Running { pid: mine, since } if mine == pid => {
+                if fatal { c.phase = .Ended; give_up = true; continue }
+                if now.saturating_sub(since) >= policy.healthy_ms { c.streak = 0 }
+                c.crashed = true
+                again(mut c, policy, now)
+            },
+            .Stopping { pid: mine, .. } if mine == pid => { c.phase = .Ended },
+            _ => {},
+        }
+    }
+    if give_up { p.stopping = true; p.status = EXIT_FATAL }
+}
+
+priv fn again(mut c: Child, policy: Policy, now: u64) {
+    c.streak = c.streak.saturating_add(1)
+    c.phase = .Waiting { until: now.saturating_add(policy.pause(c.streak)) }
+}
+
+pub fn Plan.stop(mut p: Plan) { p.stopping = true }
+
+/// Whether every child has ended and none will start again.
+pub fn Plan.done(p: Plan) -> bool {
+    for c in p.children { if !(c.phase is .Ended) { return false } }
+    p.stopping
+}
