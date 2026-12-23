@@ -1,0 +1,111 @@
+/// The one error that a client sees. Its codes are those of docs/api.md, section 14.
+namespace norma.core
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    BadJson, BadRequest, UnknownField, BadId, BadCursor, BadVector, NotIndexed, GroupsRequired,
+    GroupsMismatch, TooManyGroups, LimitExceeded, BadKey, UnknownCaller, RightRequired,
+    CallerNotAllowed, ReviewForbidden, NotFound, NamespaceNotFound, BranchNotFound,
+    SnapshotNotFound, NoRoute, MethodNotAllowed, AlreadyExists, VersionChanged, MergeConflict,
+    BranchHasChildren, RequestIdReused, RequestExpired, BaseTooOld, Purged, SnapshotExpired,
+    ExportExpired, TooLarge, BadContentType, RuleViolation, SlowDown, Internal, DamagedObject,
+    RefusedAfterCrash, NotReady, ShuttingDown, Overloaded, NotWriter, StorageUnavailable,
+    PermissionsStale, Behind, OutcomeUnknown, DeadlineExceeded,
+}
+
+/// What a client should do next: give up, send the same bytes again, or first do what the code says.
+@derive(Copy, Eq, Show)
+pub enum Retry { No, Same, Changed }
+
+/// HTTP status, name on the wire and retry advice.
+pub fn Code.wire(c: Code) -> (u16, str, Retry) {
+    match c {
+        .BadJson => (400, "bad_json", .No),
+        .BadRequest => (400, "bad_request", .No),
+        .UnknownField => (400, "unknown_field", .No),
+        .BadId => (400, "bad_id", .No),
+        .BadCursor => (400, "bad_cursor", .No),
+        .BadVector => (400, "bad_vector", .No),
+        .NotIndexed => (400, "not_indexed", .No),
+        .GroupsRequired => (400, "groups_required", .No),
+        .GroupsMismatch => (400, "groups_mismatch", .No),
+        .TooManyGroups => (400, "too_many_groups", .No),
+        .LimitExceeded => (400, "limit_exceeded", .No),
+        .BadKey => (401, "bad_key", .No),
+        .UnknownCaller => (401, "unknown_caller", .Changed),
+        .RightRequired => (403, "right_required", .No),
+        .CallerNotAllowed => (403, "caller_not_allowed", .No),
+        .ReviewForbidden => (403, "review_forbidden", .No),
+        .NotFound => (404, "not_found", .No),
+        .NamespaceNotFound => (404, "namespace_not_found", .No),
+        .BranchNotFound => (404, "branch_not_found", .No),
+        .SnapshotNotFound => (404, "snapshot_not_found", .No),
+        .NoRoute => (404, "no_route", .No),
+        .MethodNotAllowed => (405, "method_not_allowed", .No),
+        .AlreadyExists => (409, "already_exists", .Changed),
+        .VersionChanged => (409, "version_changed", .Changed),
+        .MergeConflict => (409, "merge_conflict", .Changed),
+        .BranchHasChildren => (409, "branch_has_children", .Changed),
+        .RequestIdReused => (409, "request_id_reused", .Changed),
+        .RequestExpired => (409, "request_expired", .Changed),
+        .BaseTooOld => (409, "base_too_old", .Changed),
+        .Purged => (409, "purged", .Changed),
+        .SnapshotExpired => (410, "snapshot_expired", .Changed),
+        .ExportExpired => (410, "export_expired", .Changed),
+        .TooLarge => (413, "too_large", .No),
+        .BadContentType => (415, "bad_content_type", .No),
+        .RuleViolation => (422, "rule_violation", .No),
+        .SlowDown => (429, "slow_down", .Same),
+        .Internal => (500, "internal", .Same),
+        .DamagedObject => (500, "damaged_object", .No),
+        .RefusedAfterCrash => (500, "refused_after_crash", .No),
+        .NotReady => (503, "not_ready", .Same),
+        .ShuttingDown => (503, "shutting_down", .Same),
+        .Overloaded => (503, "overloaded", .Same),
+        .NotWriter => (503, "not_writer", .Same),
+        .StorageUnavailable => (503, "storage_unavailable", .Same),
+        .PermissionsStale => (503, "permissions_stale", .Same),
+        .Behind => (503, "behind", .Same),
+        .OutcomeUnknown => (503, "outcome_unknown", .Same),
+        .DeadlineExceeded => (504, "deadline_exceeded", .Same),
+    }
+}
+
+/// A broken ontology rule. `rule` is one of the names in docs/api.md, section 6.
+@derive(Eq, Show)
+pub struct Violation {
+    pub operation: Option<u32>
+    pub id: PublicId
+    pub rule: str
+    pub message: str
+    pub field: str = ""
+}
+
+/// `message` must never say anything about a record that the caller can't see.
+@derive(Eq, Show)
+pub struct Fault {
+    pub code: Code
+    pub message: str
+    pub field: str = ""
+    /// For `RuleViolation`, at most 100.
+    pub violations: Vec<Violation>
+}
+
+pub fn Fault.of(code: Code, message: str) -> Fault { Fault { code, message: message.clone(), violations: [] } }
+
+/// Any failure of an index: storage, damaged bytes, or the query's deadline.
+@derive(Eq, Show)
+pub enum IndexError {
+    Store(StoreError),
+    Damaged(Damaged),
+    TooLate,
+}
+
+/// What a query answers when an index fails. The details belong in the log.
+pub fn IndexError.fault(e: IndexError) -> Fault {
+    match e {
+        .Store(.Missing) | .Damaged(_) => Fault.of(.DamagedObject, "stored data is damaged"),
+        .Store(_) => Fault.of(.StorageUnavailable, "the storage can't be reached"),
+        .TooLate => Fault.of(.DeadlineExceeded, "the deadline passed"),
+    }
+}

@@ -125,3 +125,10 @@ pub shareable service ObjectStore {
     fn list_uploads(prefix: str, after: Option<Upload>, limit: u64) -> Uploads fails { StoreError };
     fn bucket_info() -> BucketInfo fails { StoreError };
 }
+
+/// Reads a whole immutable object and checks it against its reference.
+pub fn read_object(ns: str, r: ObjectRef) -> Vec<u8> needs { ObjectStore } fails { StoreError, Damaged } {
+    let got = ObjectStore.get(r.id.key(ns), .All)?
+    r.check(got.body)?
+    move got.body
+}
