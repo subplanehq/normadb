@@ -178,9 +178,9 @@ pub fn Page.open(bytes: [u8]) -> Page fails { norma.core.Damaged } {
 }
 
 @inline
-priv fn Page.start(p: Page, list: u64) -> u64 { std.bytes.load_u64_le(p.bytes, PAGE_HEAD + list * LIST) }
+fn Page.start(p: Page, list: u64) -> u64 { std.bytes.load_u64_le(p.bytes, PAGE_HEAD + list * LIST) }
 @inline
-priv fn Page.relation_no(p: Page, list: u64) -> u32 { std.bytes.load_u32_le(p.bytes, PAGE_HEAD + list * LIST + 8) }
+fn Page.relation_no(p: Page, list: u64) -> u32 { std.bytes.load_u32_le(p.bytes, PAGE_HEAD + list * LIST + 8) }
 /// First entry of a list. Never past the end of the page, whatever is stored.
 priv fn Page.first(p: Page, list: u64) -> u64 {
     if list >= p.lists { p.entries } else { std.num.min(p.entries, std.bytes.load_u32_le(p.bytes, PAGE_HEAD + list * LIST + 12).to_u64()) }

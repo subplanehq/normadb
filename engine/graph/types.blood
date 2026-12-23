@@ -27,6 +27,6 @@ priv fn reach_of(n: u64) -> Reach { Reach(n) }
 
 /// The shards of one pinned snapshot. The query engine implements it: it sends the question to every
 /// shard once, through `norma.core.GraphIndex`, and fails if any of them can't answer.
-pub shareable service Shards {
+pub service Shards {
     fn hop(ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> fails { norma.core.IndexError }
 }

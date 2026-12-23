@@ -1,0 +1,240 @@
+/// The stored form against brute force: rows go through `build` and `merge_parts` into parts, and hops read them with
+/// their masks, a tail and the real permission check.
+namespace norma.graph
+
+/// What a careless reader could forget.
+@derive(Copy, Eq, Show)
+enum Fault { None, ForgetsMasks, ForgetsTime, ForgetsRelationAcl, ForgetsNodes, ForgetsTail, ForgetsReplacedRows, OnlyFirstPage }
+
+struct Store { view: norma.core.ShardView, column: norma.core.AclColumn }
+
+struct Stores {
+    shards: Vec<Store>
+    objects: Vec<Vec<u8>>
+    /// Where each part's directory starts. 0 for masks.
+    directories: Vec<u64>
+    hidden: norma.core.RecordSet
+    mine: norma.core.AclSet
+    slip: Fault
+}
+
+const NOW: i64 = 50
+const STAFF: norma.core.AclNo = norma.core.AclNo { n: 1 }
+const BOARD: norma.core.AclNo = norma.core.AclNo { n: 2 }
+const FAR: norma.core.Deadline = norma.core.Deadline { at_ns: std.i64.MAX }
+
+/// The real scope, except for what `slip` forgets.
+@derive(Copy)
+struct Eye { scope: norma.core.Scope, slip: Fault }
+impl Sight for Eye {
+    fn node(s: Self, node: norma.core.RecNo) -> bool { s.scope.node(node) is .Some(_) || (s.slip == .ForgetsNodes && s.scope.acls().get_home(node) != norma.core.ABSENT) }
+    fn step(s: Self, relation: norma.core.RecNo, acl: norma.core.AclNo, to: norma.core.RecNo, folded: bool) -> bool {
+        match s.slip {
+            .ForgetsRelationAcl => s.scope.node(to) is .Some(_),
+            .ForgetsNodes => s.scope.acls().get(relation) == STAFF && s.node(to),
+            .ForgetsReplacedRows => s.scope.step(relation, acl, to, false) is .Some(_),
+            _ => s.scope.step(relation, acl, to, folded) is .Some(_),
+        }
+    }
+}
+
+/// Drops the pages in which a list only goes on.
+fn first_pages(directory: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(directory[0..16])
+    let last: Option<(u64, u32)> = .None
+    let pages: u32 = 0
+    for p in 0..(directory.len() - 16) / 28 {
+        let at = 16 + p * 28
+        let key = (std.bytes.load_u64_le(directory, at), std.bytes.load_u32_le(directory, at + 8))
+        if last == .Some(key) { continue }
+        last = .Some(key)
+        out.push_bytes(directory[at..at + 28])
+        pages += 1
+    }
+    let bytes = out.into_vec()
+    bytes[4] = (pages & 0xff).to_u8()
+    bytes[5] = ((pages >> 8) & 0xff).to_u8()
+    bytes
+}
+
+layer norma.core.Blocks.Memory(objects: Vec<Vec<u8>>, directories: Vec<u64>, slip: Fault): norma.core.Blocks {
+    fn section(_ns: str, object: norma.core.ObjectRef, x: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let all: [u8] = objects[object.id.n].view_of()
+        if x.at + x.len > all.len() || !x.matches(all[x.at..x.at + x.len]) { fail .Damaged(damaged("checksum")) }
+        let bytes: [u8] = all[x.at..x.at + x.len]
+        if slip == .OnlyFirstPage && directories[object.id.n] == x.at { Shared.new(first_pages(bytes)) } else { Shared.new(bytes.to_vec()) }
+    }
+    fn whole(_ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } { Shared.new(objects[object.id.n].clone()) }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+fn Stores.answer(s: Stores, ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
+    let out: Vec<norma.core.HopReply> = []
+    for one in s.shards {
+        let scope = norma.core.Scope.head(.Some(s.mine), norma.core.Acls.of(one.column, one.view.tail_acls), s.hidden)
+        if s.slip == .None {
+            provide { norma.core.GraphIndex.Live } { out.push(norma.core.GraphIndex.hop(one.view, ask, scope, FAR)?) }
+            continue
+        }
+        let view = copy_of(one.view)
+        if s.slip == .ForgetsMasks { for i in 0..view.parts.len() { view.parts[i].mask = .None } }
+        if s.slip == .ForgetsTail { view.tail.clear() }
+        let q = norma.core.HopAsk { at: if s.slip == .ForgetsTime { .None } else { ask.at }, ..ask.clone() }
+        out.push(answer_hop(view, q, Eye { scope, slip: s.slip }, FAR)?)
+    }
+    out
+}
+
+/// `tail_acls` stays empty, because the scope has its own.
+fn copy_of(v: norma.core.ShardView) -> norma.core.ShardView {
+    norma.core.ShardView { namespace_name: v.namespace_name.clone(), shard: v.shard, seq: v.seq, settings: v.settings.clone(), parts: v.parts.clone(), clusters: [], tail: v.tail.clone(), tail_acls: norma.core.TailAcls.new() }
+}
+
+layer Shards.Stored(s: view Stores): Shards needs { norma.core.Blocks, norma.core.Timer } {
+    fn hop(ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> fails { norma.core.IndexError } {
+        s.answer(norma.core.HopAsk { at: .Some(NOW), ..ask.clone() })?
+    }
+}
+
+fn Stores.put(mut s: Stores, move bytes: Vec<u8>, directory: u64) -> norma.core.ObjectRef {
+    let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 0 }, n: s.objects.len() }
+    let r = norma.core.ObjectRef { id, len: bytes.len(), digest: norma.core.Digest { hi: 0, lo: 0 } }
+    s.objects.push(bytes)
+    s.directories.push(directory)
+    r
+}
+
+/// Does what the worker does with a new part.
+fn Stores.add(mut s: Stores, move built: norma.core.BuiltPart, mask: Vec<norma.core.RecNo>) -> norma.core.Part {
+    let directory = norma.core.Section { at: built.directory.at + norma.core.ENVELOPE_LEN, ..built.directory }
+    let object = s.put(norma.core.seal(.Part, built.bytes), directory.at)
+    let hides: Option<norma.core.ObjectRef> = if mask.is_empty() { .None } else { .Some(s.put(norma.core.encode_object(.Page, mask), 0)) }
+    norma.core.Part { kind: built.kind, shard: built.shard, job: norma.core.JobNo { n: 1 }, object, directory, rows: built.rows, first: built.first, last: built.last, cluster: .None, space: "", mask: hides, text: built.text }
+}
+
+fn row_of(r: Rel, score: f64, acl: norma.core.AclNo, valid: Valid) -> norma.core.Row {
+    let record = norma.core.Record.entity(r.id_of())
+    record.meta.confidence = .Some(score)
+    if valid.from != ALWAYS.from { record.meta.valid_from = .Some(valid.from) }
+    if valid.to != ALWAYS.to { record.meta.valid_to = .Some(valid.to) }
+    norma.core.Row { rec: relation_of(r.id), id: r.id_of(), type_no: .Relation { no: norma.core.RelationNo { n: r.kind }, source: node_of(r.from), destination: node_of(r.to) }, acl, record: .Some(record) }
+}
+
+/// Spreads a world over shards, parts and tails. Whatever is closed to the caller gets one of the possible reasons,
+/// and some relations have an older, open version in an earlier part.
+fn Stores.draw(mut t: std.Tape, w: World, shards: u64, slip: Fault) -> Stores {
+    let s = Stores { shards: [], objects: [], directories: [], hidden: norma.core.RecordSet.new(), mine: norma.core.AclSet.from_words([2]), slip }
+    let parts = 1 + t.pick(3)
+    let per_page = PageLen(1 + t.pick(4))
+    // Per part and then the tail. The rows of all shards together.
+    let piles: Vec<Vec<norma.core.Row>> = [[] for _ in 0..parts + 1]
+    let masks: Vec<Vec<norma.core.RecNo>> = [[] for _ in 0..parts]
+    let columns: Vec<norma.core.AclColumn> = [norma.core.AclColumn.new() for _ in 0..shards]
+    let tails: Vec<norma.core.TailAcls> = [norma.core.TailAcls.new() for _ in 0..shards]
+    for n in 0..w.nodes.len() {
+        let rec = node_of(n)
+        let i = home(rec.block(), shards)
+        let why = if w.nodes[n] { 3 } else { t.pick(3) }
+        let acl = if why == 0 { BOARD } else if why == 1 { norma.core.ABSENT } else { STAFF }
+        if why == 2 { let _ = s.hidden.insert(rec) }
+        if t.pick(4) == 0 {
+            tails[i].put(rec, acl, true)
+            columns[i].set(rec, if acl == STAFF { BOARD } else { STAFF })
+        } else { columns[i].set(rec, acl) }
+    }
+    for r in w.rels {
+        let rec = relation_of(r.id)
+        let score = r.score.to_f64() / 4.0
+        let why = if r.open { 4 } else { t.pick(4) }
+        let acl = if why == 0 { BOARD } else { STAFF }
+        let valid = if why == 1 { if t.bool() { Valid { from: 0, to: NOW } } else { Valid { from: NOW + 1, to: std.i64.MAX } } } else if t.bool() { ALWAYS } else { Valid { from: NOW, to: NOW + 1 } }
+        if why == 2 { let _ = s.hidden.insert(rec) }
+        // Only the tail can say that something was deleted.
+        let pile = if why == 3 { parts } else { t.pick(parts + 1) }
+        let row = row_of(r, score, acl, valid)
+        if why == 3 { row.record = .None }
+        piles[pile].push(row)
+        let older = pile > 0 && t.bool()
+        if older {
+            piles[pile - 1].push(row_of(r, 1.0, STAFF, ALWAYS))
+            // A row in the tail hides older ones by itself.
+            if pile < parts { masks[pile - 1].push(rec) }
+        }
+        for i in 0..shards {
+            let own = home(rec.block(), shards) == i
+            if !own && home(node_of(r.from).block(), shards) != i && home(node_of(r.to).block(), shards) != i { continue }
+            if pile == parts { tails[i].put(rec, if why == 3 { norma.core.ABSENT } else { acl }, own) }
+            if pile < parts || older {
+                let folded = if pile < parts { acl } else { STAFF }
+                if own { columns[i].set(rec, folded) } else { columns[i].set_foreign(rec, folded) }
+            }
+        }
+    }
+    for i in 0..shards {
+        let shard = norma.core.ShardNo { n: i.to_u16() }
+        let made: Vec<norma.core.Part> = []
+        for kind in [norma.core.PartKind.RelationsOut, .RelationsIn] {
+            let few: Vec<norma.core.Part> = []
+            for p in 0..parts {
+                let mine: Vec<norma.core.Row> = []
+                for r in piles[p] { if r.type_no is .Relation { source, destination, .. } {
+                    if home((if kind == .RelationsOut { destination } else { source }).block(), shards) == i { mine.push(r.clone()) }
+                } }
+                for b in build_paged(kind, shard, mine, per_page) ?? [] { few.push(s.add(b.clone(), masks[p])) }
+            }
+            if few.len() > 1 && t.bool() {
+                let inputs: Vec<norma.core.PartInput> = []
+                for p in few {
+                    let dead = if p.mask is .Some(m) { norma.core.decode_object<Vec<norma.core.RecNo>>(.Page, s.objects[m.id.n]) ?? [] } else { [] }
+                    inputs.push(norma.core.PartInput { part: p.clone(), bytes: s.objects[p.object.id.n].clone(), dead: norma.core.RecordSet.of(dead) })
+                }
+                for b in merge_paged(kind, shard, inputs, per_page) ?? [] { made.push(s.add(b.clone(), [])) }
+            } else { for p in few { made.push(p.clone()) } }
+        }
+        // The tail goes to the shards of both ends.
+        let tail: Vec<norma.core.Row> = []
+        for r in piles[parts] { if r.type_no is .Relation { source, destination, .. } {
+            if home(source.block(), shards) == i || home(destination.block(), shards) == i { tail.push(r.clone()) }
+        } }
+        let view = norma.core.ShardView { namespace_name: "t", shard, seq: norma.core.Seq { n: 1 }, settings: norma.core.Settings { spaces: [] }, parts: made, clusters: [], tail, tail_acls: std.mem.take(mut tails[i]) }
+        s.shards.push(Store { view, column: std.mem.take(mut columns[i]) })
+    }
+    s
+}
+
+priv fn stored_same(seed: u64, trials: u64, slip: Fault) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { seed, trials, name: "stored" }) { mut t =>
+        let w = World.draw(mut t, 7, 24)
+        let q = Question.draw(mut t, w.nodes.len())
+        let shards = 1 + t.pick(4)
+        let s = Stores.draw(mut t, w, shards, slip)
+        let got = provide { norma.core.Blocks.Memory(s.objects.clone(), s.directories.clone(), s.slip), norma.core.Timer.Sim(1), Shards.Stored(s) } { q.answers() }
+        got == w.erased().answer(q, 1, .None)
+    }
+}
+
+test "stored relations give the same answers as brute force, and hide what they must" {
+    stored_same(11, 10000, .None).assert_ok()
+}
+
+test "every fault planted in the reading of parts is caught" {
+    let checks: Vec<verify.BreakVerdict> = []
+    for slip in [Fault.ForgetsMasks, .ForgetsTime, .ForgetsRelationAcl, .ForgetsNodes, .ForgetsTail, .ForgetsReplacedRows, .OnlyFirstPage] {
+        checks.push(verify.breaks(std.text.show(slip), stored_same(11, 3000, slip), .{}))
+    }
+    verify.assert_all_break(checks)
+}
+
+test "a hop stops at its deadline" {
+    let tape = std.Tape.replaying([3, 0, 0, 0])
+    let w = World { nodes: [true, true], rels: [Rel { from: 0, to: 1, kind: 0, score: 4, tie: 0, id: 1000, open: true }] }
+    let s = Stores.draw(mut tape, w, 1, .None)
+    let ask = norma.core.HopAsk { nodes: [node_of(0)], steps: all_steps(), per_node: 5, budget: 9, at: .None }
+    provide { norma.core.Blocks.Memory(s.objects.clone(), s.directories.clone(), s.slip), norma.core.Timer.Sim(1) } {
+        let one = s.shards[0]
+        let scope = norma.core.Scope.head(.Some(s.mine), norma.core.Acls.of(one.column, one.view.tail_acls), s.hidden)
+        assert (try { answer_hop(one.view, ask, scope, FAR)? }) is .Ok(_)
+        assert (try { answer_hop(one.view, ask, scope, norma.core.Deadline { at_ns: 0 })? }) is .Err(.TooLate)
+    }
+}
