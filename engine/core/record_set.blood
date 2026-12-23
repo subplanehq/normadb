@@ -1,0 +1,193 @@
+/// A set of record numbers, and the check that every scan makes before it scores a record.
+namespace norma.core
+
+priv const WORDS: u64 = 1024
+
+/// Record numbers that a set or column can hold: 2^38, or 275 billion. Decoded numbers must be checked
+/// against the root's counter first, so a damaged one can't ask for more.
+pub const SET_RECORDS_MAX: u64 = 0x40_0000_0000
+
+/// Extends `v` with zeros.
+priv fn grow<T: std.Copy>(mut v: Vec<T>, len: u64, zero: T) {
+    if len > v.len() { v.reserve(len - v.len()) }
+    while v.len() < len { v.push(zero.clone()) }
+}
+
+/// A bitmap for each block that has a member. The empty set takes no memory.
+@derive(Default)
+pub struct RecordSet {
+    /// Block number to position in `words`, plus one. 0 means that the block is empty.
+    priv index: Vec<u32>
+    priv words: Vec<u64>
+    priv count: u64
+}
+
+pub fn RecordSet.new() -> RecordSet { RecordSet { index: [], words: [], count: 0 } }
+
+pub fn RecordSet.of(recs: [RecNo]) -> RecordSet {
+    let s = RecordSet.new()
+    for r in recs { let _ = s.insert(r) }
+    s
+}
+
+pub fn RecordSet.len(s: RecordSet) -> u64 { s.count }
+
+pub fn RecordSet.is_empty(s: RecordSet) -> bool { s.count == 0 }
+
+/// The 1,024 words of a block, or an empty slice if the set has nothing there.
+@inline
+pub fn RecordSet.block(s: RecordSet, block: u32) -> [u64] from { s } {
+    let b = block.to_u64()
+    let at: u64 = if b < s.index.len() { s.index[b].to_u64() } else { 0 }
+    let words = s.words.view_of()
+    if at == 0 { words[0..0] } else { words[(at - 1) * WORDS..at * WORDS] }
+}
+
+@inline
+pub fn RecordSet.contains(s: RecordSet, r: RecNo) -> bool {
+    let w = s.block(r.block())
+    let slot = r.slot().to_u64()
+    w.len() == WORDS && (w[slot / 64] >> (slot % 64)) & 1 == 1
+}
+
+/// Whether the record is new to the set.
+pub fn RecordSet.insert(mut s: RecordSet, r: RecNo) -> bool requires r.n < SET_RECORDS_MAX {
+    let b = r.block().to_u64()
+    if b >= s.index.len() { grow(mut s.index, b + 1, 0) }
+    if s.index[b] == 0 {
+        grow(mut s.words, s.words.len() + WORDS, 0)
+        s.index[b] = (s.words.len() / WORDS).to_u32()
+    }
+    let slot = r.slot().to_u64()
+    let at = (s.index[b].to_u64() - 1) * WORDS + slot / 64
+    let bit: u64 = 1u64 << (slot % 64)
+    if s.words[at] & bit != 0 { return false }
+    s.words[at] |= bit
+    s.count += 1
+    true
+}
+
+/// Whether the record was in the set.
+pub fn RecordSet.remove(mut s: RecordSet, r: RecNo) -> bool {
+    if !s.contains(r) { return false }
+    let slot = r.slot().to_u64()
+    let at = (s.index[r.block().to_u64()].to_u64() - 1) * WORDS + slot / 64
+    s.words[at] &= ~(1u64 << (slot % 64))
+    s.count -= 1
+    true
+}
+
+/// Members in rising order.
+pub fn RecordSet.to_vec(s: RecordSet) -> Vec<RecNo> {
+    let out: Vec<RecNo> = Vec.with_capacity(s.count)
+    for b in 0..s.index.len() {
+        let block = b.to_u32()
+        let words = s.block(block)
+        for i in 0..words.len() {
+            let w = words[i]
+            while w != 0 {
+                out.push(RecNo.at(block, (i * 64 + w.trailing_zeros()).to_u32()))
+                w &= w - 1
+            }
+        }
+    }
+    out
+}
+
+/// Each record's access list, in dense pages of one block.
+@derive(Default)
+pub struct AclColumn {
+    priv index: Vec<u32>
+    priv cells: Vec<u32>
+}
+
+pub fn AclColumn.new() -> AclColumn { AclColumn { index: [], cells: [] } }
+
+/// List 0, which nobody may see, for a record that was never set.
+@inline
+pub fn AclColumn.of(c: AclColumn, r: RecNo) -> AclNo {
+    let b = r.block().to_u64()
+    if b >= c.index.len() || c.index[b] == 0 { return AclNo { n: 0 } }
+    AclNo { n: c.cells[(c.index[b].to_u64() - 1) * BLOCK_LEN + r.slot().to_u64()] }
+}
+
+pub fn AclColumn.set(mut c: AclColumn, r: RecNo, acl: AclNo) requires r.n < SET_RECORDS_MAX {
+    let b = r.block().to_u64()
+    if b >= c.index.len() { grow(mut c.index, b + 1, 0) }
+    if c.index[b] == 0 {
+        grow(mut c.cells, c.cells.len() + BLOCK_LEN, 0)
+        c.index[b] = (c.cells.len() / BLOCK_LEN).to_u32()
+    }
+    c.cells[(c.index[b].to_u64() - 1) * BLOCK_LEN + r.slot().to_u64()] = acl.n
+}
+
+/// The access lists that a caller may see, as bits by number. List 0 is never in it.
+@derive(Default)
+pub struct AclSet { priv words: Vec<u64> }
+
+pub fn AclSet.new() -> AclSet { AclSet { words: [] } }
+
+@inline
+pub fn AclSet.contains(s: AclSet, a: AclNo) -> bool {
+    let i = a.n.to_u64()
+    i / 64 < s.words.len() && (s.words[i / 64] >> (i % 64)) & 1 == 1
+}
+
+pub fn AclSet.insert(mut s: AclSet, a: AclNo) requires a.n > 0 {
+    let i = a.n.to_u64()
+    if i / 64 >= s.words.len() { grow(mut s.words, i / 64 + 1, 0) }
+    s.words[i / 64] |= 1u64 << (i % 64)
+}
+
+pub fn AclSet.remove(mut s: AclSet, a: AclNo) {
+    let i = a.n.to_u64()
+    if i / 64 < s.words.len() { s.words[i / 64] &= ~(1u64 << (i % 64)) }
+}
+
+/// Everything that decides whether a query may see a record on one shard. Every index asks
+/// `gate.allows` before it scores, counts or follows anything.
+pub struct Scope {
+    /// Whether access lists apply. If not, `permitted` and the columns are ignored.
+    pub uses_acls: bool
+    pub permitted: AclSet
+    /// The list at the pinned snapshot, and the current one. Both must allow the record. For a query
+    /// on the head, `then` is empty and only `now` counts.
+    pub now: AclColumn
+    pub then: Option<AclColumn>
+    /// Deleted, replaced by the tail, restricted or purged.
+    pub hidden: RecordSet
+    /// Records that pass the filters, types and time, if the query has any.
+    pub only: Option<RecordSet>
+}
+
+/// The scope of a caller who sees everything.
+pub fn Scope.open() -> Scope {
+    Scope { uses_acls: false, permitted: AclSet.new(), now: AclColumn.new(), then: .None, hidden: RecordSet.new(), only: .None }
+}
+
+/// The permission check alone. Relations use it on their own access list.
+@inline
+pub fn Scope.permits(s: Scope, a: AclNo) -> bool { !s.uses_acls || s.permitted.contains(a) }
+
+/// Whether the caller may know that the record exists. Graph steps through a record use this, because
+/// a filter on results doesn't close the path.
+@inline
+pub fn Scope.visible(s: Scope, r: RecNo) -> bool {
+    if s.hidden.contains(r) { return false }
+    if !s.uses_acls { return true }
+    if !s.permitted.contains(s.now.of(r)) { return false }
+    match s.then {
+        .Some(c) => s.permitted.contains(c.of(r)),
+        .None => true,
+    }
+}
+
+/// Whether the record may be a result.
+@inline
+pub fn Scope.allows(s: Scope, r: RecNo) -> bool {
+    if !s.visible(r) { return false }
+    match s.only {
+        .Some(set) => set.contains(r),
+        .None => true,
+    }
+}

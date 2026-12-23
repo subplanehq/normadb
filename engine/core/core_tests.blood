@@ -1,0 +1,178 @@
+namespace norma.core
+
+priv fn draw_name(mut t: std.Tape) -> str {
+    let s: str = "T"
+    for _ in 0..t.pick(5) { s.push(["a", "Z", "_", "7"][t.pick(4)]) }
+    s
+}
+
+priv fn draw_key(mut t: std.Tape) -> str {
+    let s: str = "k"
+    for _ in 0..t.pick(6) { s.push(["/", "%", "~", "é", "2F", ".", " "][t.pick(7)]) }
+    s
+}
+
+priv fn draw_node(mut t: std.Tape) -> PublicId {
+    let type_name = draw_name(mut t)
+    let key = draw_key(mut t)
+    PublicId { type_name, key }
+}
+
+test "a relation's ID gives back its parts, and has one spelling" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let source = draw_node(mut t)
+        let destination = draw_node(mut t)
+        let type_name = draw_name(mut t)
+        let qualifier = if t.pick(2) == 0 { "" } else { draw_key(mut t) }
+        let k = RelationKey { source, type_name, destination, qualifier }
+        let id = k.public_id()
+        RelationKey.of(id) == .Some(k) && PublicId.parse(id.text()) == .Some(id.clone())
+    }
+}
+
+test "the relation in docs/api.md is written as documented" {
+    let k = RelationKey { source: PublicId.of("Person", "ann"), type_name: "works_at", destination: PublicId.of("Company", "acme") }
+    assert k.public_id().text() == "~works_at/Person%2Fann/Company%2Facme"
+    for bad in ["", "Person", "Person/", "/ann", "1x/a", "~works_at/Person%2fann/Company%2Facme", "~works_at/Person%2Fann", "~r/%41%2Fa/B%2Fb"] {
+        assert PublicId.parse(bad) is .None
+    }
+}
+
+test "object names read back, and no other spelling does" {
+    let id = ObjectId { epoch: Epoch { n: 7 }, nonce: Id128 { hi: 1, lo: 0xabc }, n: 12 }
+    let key = id.key("acme")
+    assert ObjectId.parse("acme", key) == .Some(id)
+    assert ObjectId.parse("other", key) is .None
+    assert ObjectId.parse("acme", key.replace("/7/", "/07/")) is .None
+}
+
+test "a sealed object is refused after any single byte changes" {
+    let bytes = seal(.Batch, b"some payload")
+    assert open_sealed(.Batch, bytes)?.len() == 12
+    assert (try open_sealed(.Page, bytes)).is_err()
+    for i in 0..bytes.len() {
+        let bad = bytes.clone()
+        bad[i] = bad[i] ^ 0x10
+        assert (try open_sealed(.Batch, bad)).is_err()
+        assert (try open_sealed(.Batch, bytes[0..i])).is_err()
+    }
+}
+
+priv fn sample_root() -> Root {
+    let r = Root.empty(Settings.new(true), Id128 { hi: 3, lo: 4 }, 0)
+    let rec = Record.passage(PublicId.of("Passage", "p/1"), "hello")
+    rec.properties.push(Property { name: "price", value: .Real(2.5) })
+    r.counters.next_record = 1
+    r.seq = Seq { n: 1 }
+    let row = Row { rec: RecNo.of(0), id: rec.id.clone(), type_no: .Passage(TypeNo { n: 1 }), acl: AclNo { n: 1 }, record: .Some(rec) }
+    r.tail.push(TailEntry { branch: MAIN, seq: Seq { n: 1 }, rows: 1, data: .Inline(Batch { requests: [], rows: [row], replaces: [] }) })
+    r
+}
+
+test "a root reads back, and damage never gets through" {
+    let r = sample_root()
+    let bytes = r.encode()?
+    assert Root.decode(bytes)? == r
+    for i in 0..bytes.len() { assert (try Root.decode(bytes[0..i])).is_err() }
+}
+
+test "no payload makes the root decoder trap" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let b: buf<u8> = std.buf.new()
+        bind.Pack.pack(sample_root(), mut b)
+        let bytes = b.view_of().to_vec()
+        // Behind a correct checksum, so that the decoder itself has to refuse it.
+        for _ in 0..t.pick(4) + 1 { bytes[t.pick(bytes.len())] = t.draw<u8>() }
+        let _ = try Root.decode(seal(.Root, bytes))
+        true
+    }
+}
+
+test "a record number over 48 bits isn't decoded" {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(0x1_0000_0000_0000u64, mut b)
+    assert (try unpack<RecNo>(b.view_of())).is_err()
+    assert RecNo.check(0x1_0000_0000_0000) is .None
+}
+
+test "a root that breaks a rule isn't sent" {
+    let r = sample_root()
+    r.floor = Seq { n: 9 }
+    assert (try r.encode()).is_err()
+    let next = sample_root()
+    next.counters.next_record = 0
+    assert (try next.encode()).is_err()
+}
+
+test "a root may only follow the one before it" {
+    let old = sample_root()
+    let next = sample_root()
+    next.seq = Seq { n: 2 }
+    next.commit = Id128 { hi: 5, lo: 5 }
+    assert next.may_follow(old)
+    let skipped = Root { seq: Seq { n: 3 }, ..next.clone() }
+    let same_commit = Root { commit: old.commit, ..next.clone() }
+    let stolen = Root { owner: Id128 { hi: 8, lo: 8 }, ..next.clone() }
+    let taken = Root { epoch: Epoch { n: 1 }, ..stolen.clone() }
+    assert !skipped.may_follow(old) && !same_commit.may_follow(old) && !stolen.may_follow(old)
+    assert taken.may_follow(old)
+}
+
+test "a record set matches a plain set" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let s = RecordSet.new()
+        let plain: Set<u64> = Set.new()
+        let same = true
+        for _ in 0..t.pick(80) {
+            // Few blocks and few slots, so that inserts and removes meet.
+            let n = [0u64, 1, 5, 300][t.pick(4)] * BLOCK_LEN + [0u64, 63, 64, 65535][t.pick(4)]
+            let r = RecNo.of(n)
+            if t.pick(3) == 0 { same = same && s.remove(r) == plain.remove(n) } else { same = same && s.insert(r) == plain.insert(n) }
+            same = same && s.contains(r) == plain.contains(n)
+        }
+        let all = plain.items()
+        all.sort()
+        let got = [r.n for r in s.to_vec()]
+        same && s.len() == plain.len() && got.len() == all.len() && [i for i in 0..all.len() if got[i] != all[i]].is_empty()
+    }
+}
+
+test "a scope hides what it must" {
+    let s = Scope.open()
+    let r = RecNo.of(70000)
+    assert s.allows(r)
+    s.uses_acls = true
+    assert !s.visible(r)
+    s.permitted.insert(AclNo { n: 5 })
+    assert !s.visible(r)
+    s.now.set(r, AclNo { n: 5 })
+    assert s.allows(r)
+    s.then = .Some(AclColumn.new())
+    assert !s.visible(r)
+    s.then = .None
+    s.only = .Some(RecordSet.new())
+    assert s.visible(r) && !s.allows(r)
+    let _ = s.hidden.insert(r)
+    assert !s.visible(r)
+}
+
+test "a simulated clock moves only when told to, and its seed repeats" {
+    let first = provide { Timer.Sim(7) } {
+        assert Timer.now_ns() == 0
+        Timer.sleep_ns(5)
+        TimerControl.advance(10)
+        assert Timer.now_ns() == 15
+        assert (try Deadline { at_ns: 15 }.check()).is_err() && (try Deadline { at_ns: 16 }.check()).is_ok()
+        let a = Timer.random()
+        assert a != Timer.random()
+        a
+    }
+    provide { Timer.Sim(7) } { assert Timer.random() == first }
+}
+
+test "names follow docs/api.md" {
+    for ok in ["main", "a", "0-x.y_z"] { assert is_name(ok) }
+    for bad in ["", "-a", ".a", "Main", "a/b", "é"] { assert !is_name(bad) }
+    assert RequestId.check("0123456789abcdef") is .Some(_)
+    assert RequestId.check("short") is .None && RequestId.check("0123456789abcde/") is .None
+}
