@@ -218,7 +218,9 @@ priv fn compile(move schema: Schema, known: Names, mut next: norma.core.Counters
 
 /// Compiles a schema file.
 pub fn compile_source(source: str, known: Names, mut next: norma.core.Counters) -> Ontology fails { Invalid } {
-    let o = compile(Schema.parse(source)?, known, mut next)?
+    let o = try { compile(Schema.parse(source)?, known, mut next)? } catch {
+        Invalid { issues } => { fail Invalid { issues: placed(issues, source) } }
+    }
     o.source = source.clone()
     o
 }
