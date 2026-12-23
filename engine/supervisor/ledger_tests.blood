@@ -1,0 +1,57 @@
+namespace norma.supervisor
+
+/// Request 0 always crashes the engine. The others never do.
+@derive(Eq, Hash, std.Show)
+struct Load { ledger: Ledger, running: Vec<Fingerprint>, crashes: u8 }
+
+@derive(Copy, Eq, Hash, std.Show)
+enum LoadAct { Enter { who: u64 }, Leave { who: u64 }, Crash }
+
+@derive(Copy)
+struct LoadModel { count: u64, crowd: bool }
+
+priv fn fp(who: u64) -> Fingerprint { Fingerprint { hi: 0, lo: who } }
+
+impl verify.Model<Load, LoadAct> for LoadModel {
+    fn init(_m: Self, mut out: Vec<Load>) { out.push(Load { ledger: Ledger.new(), running: [], crashes: 0 }) }
+    fn actions(m: Self, s: Load, mut out: Vec<LoadAct>) {
+        for who in 0..m.count {
+            if !s.running.contains(fp(who)) { out.push(.Enter { who }) }
+            else if who != 0 { out.push(.Leave { who }) }
+        }
+        if s.running.contains(fp(0)) { out.push(.Crash) }
+    }
+    fn step(m: Self, s: Load, a: LoadAct) -> Option<Load> {
+        let n = s.clone()
+        match a {
+            .Enter { who } => {
+                let got = n.ledger.enter(fp(who))
+                if !(got is .Admitted) && !(got is .Busy && m.crowd) { return .None }
+                n.running.push(fp(who))
+                n.running.sort()
+            },
+            .Leave { who } => { let _ = n.ledger.leave(fp(who)); n.running.retain { p => p != fp(who) } },
+            .Crash => {
+                n.ledger.crashed(s.running)
+                n.running = []
+                n.crashes += 1
+            },
+        }
+        .Some(n)
+    }
+    fn check(m: Self, s: Load, mut broken: Vec<verify.FailureId>) {
+        for who in 1..m.count {
+            if s.ledger.crashes(fp(who)) >= REFUSE_AT { broken.push(verify.FailureId.invariant("innocent", .Custom("an innocent request is refused"))) }
+        }
+        if s.crashes.to_u64() > REFUSE_AT.to_u64() + m.count { broken.push(verify.FailureId.invariant("stops", .Custom("the crashes never stop"))) }
+    }
+}
+
+test "one bad request is refused, and no other request is" {
+    verify.spec<LoadModel, Load, LoadAct>(LoadModel { count: 4, crowd: false }).try_explore(.{ name: "ledger" }).verdict.assert_proved()
+}
+
+test "letting suspects run together is caught" {
+    let e = verify.spec<LoadModel, Load, LoadAct>(LoadModel { count: 3, crowd: true }).try_explore(.{ name: "ledger" })
+    verify.breaks("suspects together", e.verdict, op: .Some("innocent")).assert_caught()
+}

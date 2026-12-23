@@ -1,0 +1,77 @@
+namespace norma.supervisor
+
+priv const BAD: Fingerprint = Fingerprint { hi: 1, lo: 1 }
+priv const GOOD: Fingerprint = Fingerprint { hi: 2, lo: 2 }
+
+test "a request is refused after two crashes, across restarts" {
+    provide { std.sys.MemFs } {
+        for run in 0u64..2 {
+            provide { Notes.Files("/n", run > 0) } {
+                assert Notes.enter(BAD) is .Open { .. }
+                if run == 0 {
+                    assert Notes.enter(GOOD) is .Open { .. }
+                } else {
+                    assert Notes.enter(GOOD) is .Busy
+                }
+            }
+        }
+        provide { Notes.Files("/n", true) } {
+            assert Notes.enter(BAD) is .Refused
+            let g = Notes.enter(GOOD)
+            assert g is .Open { .. }
+            if g is .Open { ticket } { Notes.leave(ticket) }
+        }
+        provide { Notes.Files("/n", false) } {
+            assert Notes.enter(BAD) is .Refused
+            assert Notes.enter(GOOD) is .Open { .. }
+            assert Notes.enter(GOOD) is .Open { .. }
+        }
+    }
+}
+
+test "requests that were running at a clean stop are not blamed" {
+    provide { std.sys.MemFs } {
+        for _ in 0u64..4 { provide { Notes.Files("/n", false) } { assert Notes.enter(BAD) is .Open { .. } } }
+    }
+}
+
+test "a finished request leaves no note" {
+    provide { std.sys.MemFs } {
+        provide { Notes.Files("/n", false) } {
+            for _ in 0..SLOTS * 2 { if Notes.enter(BAD) is .Open { ticket } { Notes.leave(ticket) } }
+        }
+        provide { Notes.Files("/n", true) } {
+            for _ in 0u64..2 { assert Notes.enter(BAD) is .Open { .. } }
+        }
+    }
+}
+
+test "more requests than slots still run" {
+    provide { std.sys.MemFs } {
+        provide { Notes.Files("/n", false) } {
+            for i in 0..SLOTS + 5 { assert Notes.enter(Fingerprint { hi: 3, lo: i }) is .Open { .. } }
+        }
+    }
+}
+
+test "the ledger survives its encoding, and damage is noticed" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let l = Ledger.new()
+        for _ in 0..t.pick(6) { l.entries.push(Entry { print: Fingerprint { hi: t.draw<u64>(), lo: t.draw<u64>() }, crashes: t.draw<u32>() }) }
+        let run = t.draw<u64>()
+        let bytes = write_ledger(l, run)
+        let same = read_ledger(bytes) is .Some((back, n)) && back == l && n == run
+        let at = t.pick(bytes.len())
+        bytes[at] = bytes[at] ^ (1u8 << t.pick(8).to_u8())
+        same && read_ledger(bytes) is .None
+    }
+}
+
+test "damaged files count as empty" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/n")?
+        std.sys.Fs.write("/n/crashes", b"nonsense")?
+        std.sys.Fs.write("/n/running", b"nonsense")?
+        provide { Notes.Files("/n", true) } { assert Notes.enter(BAD) is .Open { .. } }
+    }
+}
