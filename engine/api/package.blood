@@ -1,0 +1,9 @@
+/// The HTTP API described in `docs/api.md`: routes, callers, JSON in and out, import and export.
+Package {
+    name: "norma.api"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,193 @@
+/// Who is calling (section 2 of `docs/api.md`). Everything here fails closed: a header that is
+/// missing, doubled, shortened or sent by a system that may not send it refuses the request.
+namespace norma.api
+
+pub const MAX_GROUPS: u64 = 1_000
+pub const MAX_GROUP_BYTES: u64 = 128
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Right { Read, Write, Branch, Merge, Snapshot, Permissions, Ontology, Purge, DeclareDestroyed, Admin }
+
+priv const RIGHTS: [(str, Right); 10] = [
+    ("read", Right.Read), ("write", Right.Write), ("branch", Right.Branch), ("merge", Right.Merge), ("snapshot", Right.Snapshot),
+    ("permissions", Right.Permissions), ("ontology", Right.Ontology), ("purge", Right.Purge),
+    ("declare_destroyed", Right.DeclareDestroyed), ("admin", Right.Admin),
+]
+
+/// A set of rights. No right includes another.
+@derive(Copy, Eq, Hash, Show)
+pub struct Rights { priv bits: u16 = 0 }
+
+priv fn bit_of(r: Right) -> u16 {
+    let at: u16 = 0
+    for (_, x) in RIGHTS { if x == r { return 1u16 << at }; at += 1 }
+    0
+}
+
+pub fn Rights.has(s: Rights, r: Right) -> bool { (s.bits & bit_of(r)) != 0 }
+pub fn Rights.with(s: Rights, r: Right) -> Rights { Rights { bits: s.bits | bit_of(r) } }
+pub fn Rights.both(a: Rights, b: Rights) -> Rights ensures { r => (r.bits & ~a.bits) == 0 && (r.bits & ~b.bits) == 0 } { Rights { bits: a.bits & b.bits } }
+pub fn Rights.all() -> Rights { Rights { bits: 1023 } }
+pub fn Rights.names(s: Rights) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, r) in RIGHTS { if s.has(r) { out.push(name.clone()) } }
+    out
+}
+
+pub fn right_named(name: str) -> Option<Right> {
+    for (n, r) in RIGHTS { if n == name { return .Some(r) } }
+    .None
+}
+
+/// The rights named in `list`. An unknown name is refused, so that a typing mistake can't widen anything.
+pub fn Rights.parse(list: str) -> Rights fails { Refusal } {
+    let out = Rights {}
+    for part in list.split(",") {
+        let name = part.trim()
+        if name.is_empty() { continue }
+        let .Some(r) = right_named(name) else { fail Refusal { code: .BadRequest, message: "Unknown right \"$name\".", field: "X-Norma-Rights" } }
+        out = out.with(r)
+    }
+    out
+}
+
+/// One system that may call the engine. Only a digest of its key is kept.
+pub struct Key {
+    pub name: str,
+    pub digest: Vec<u8>,
+    pub rights: Rights,
+    /// Empty means every namespace.
+    pub namespaces: Vec<str>,
+    /// Whether it may say for whom it calls.
+    pub names_callers: bool,
+}
+
+/// The caller of one request. `groups` is sorted, without repeats, and `None` if the request didn't say.
+@derive(Eq, Show)
+pub struct Caller {
+    pub key: str,
+    pub user: Option<str>,
+    pub groups: Option<Vec<str>>,
+    pub rights: Rights,
+    pub namespaces: Vec<str>,
+}
+
+pub fn Caller.covers(c: Caller, ns: str) -> bool { c.namespaces.is_empty() || c.namespaces.contains(ns) }
+
+pub fn Caller.needs(c: Caller, r: Right) fails { Refusal } {
+    if c.rights.has(r) { return }
+    for (name, x) in RIGHTS {
+        if x == r { fail Refusal { code: .RightRequired, message: "This needs the right \"$name\".", details: "{\"right\":\"$name\"}" } }
+    }
+}
+
+/// The groups for a namespace. With access lists on, a request must say which groups it is for.
+pub fn Caller.groups_for(c: Caller, acls: bool) -> Vec<str> fails { Refusal } {
+    match c.groups {
+        .Some(g) => g.clone(),
+        .None => {
+            if acls { fail Refusal { code: .GroupsRequired, message: "This namespace has permissions on, and the request has no group list.", field: "X-Norma-Groups" } }
+            []
+        },
+    }
+}
+
+/// The identity headers of a request. Each may appear once.
+@derive(Eq, Show)
+pub struct Identity {
+    pub authorization: Option<str> = .None,
+    pub user: Option<str> = .None,
+    pub groups: Option<str> = .None,
+    pub groups_count: Option<str> = .None,
+    pub rights: Option<str> = .None,
+    pub caller: Option<str> = .None,
+}
+
+priv fn once(slot: Option<str>, name: str, value: str) -> Option<str> fails { Refusal } {
+    if slot is .Some(_) {
+        // A proxy that adds its header behind the client's own must not be read as the client's.
+        fail Refusal { code: .BadRequest, message: "The header $name appears twice.", field: name.clone() }
+    }
+    .Some(value.clone())
+}
+
+/// Reads the identity headers from raw header lines, each ending in CRLF. An unknown header that
+/// starts with `X-Norma-` is refused, because it is likely a misspelled limit on the caller.
+pub fn Identity.read(lines: [u8]) -> Identity fails { Refusal } {
+    let out = Identity {}
+    let text = try { std.text.from_utf8_slice(lines)? } catch { _ => fail Refusal { code: .BadRequest, message: "The headers are not UTF-8." } }
+    for line in text.lines() {
+        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        let raw: view str = line[..colon]
+        let name = std.text.ascii_lower_str(raw)
+        let rest: view str = line[colon + 1..]
+        let value = rest.trim()
+        match name {
+            "authorization" => { out.authorization = once(out.authorization, "Authorization", value)? },
+            "x-norma-user" => { out.user = once(out.user, "X-Norma-User", value)? },
+            "x-norma-groups" => { out.groups = once(out.groups, "X-Norma-Groups", value)? },
+            "x-norma-groups-count" => { out.groups_count = once(out.groups_count, "X-Norma-Groups-Count", value)? },
+            "x-norma-rights" => { out.rights = once(out.rights, "X-Norma-Rights", value)? },
+            "x-norma-caller" => { out.caller = once(out.caller, "X-Norma-Caller", value)? },
+            _ => {
+                if name.starts_with("x-norma-") { fail Refusal { code: .UnknownField, message: "Unknown header $name.", field: name.clone() } }
+            },
+        }
+    }
+    out
+}
+
+/// Sorted, without repeats. Refuses, and never cuts, a list that is too long.
+pub fn clean_groups(move groups: Vec<str>) -> Vec<str> fails { Refusal } {
+    if groups.len() > MAX_GROUPS { fail Refusal { code: .TooManyGroups, message: "A caller can be in at most $MAX_GROUPS groups. This list has ${groups.len()}.", field: "groups" } }
+    for g in groups {
+        if g.is_empty() || g.len() > MAX_GROUP_BYTES { fail Refusal { code: .BadRequest, message: "A group ID has 1 to $MAX_GROUP_BYTES bytes.", field: "groups" } }
+    }
+    groups.sort()
+    groups.dedup()
+    groups
+}
+
+priv fn decoded(raw: str, field: str) -> str fails { Refusal } {
+    let out = ""
+    try { std.url.decode_segment(raw, mut out)? } catch { _ => fail Refusal { code: .BadRequest, message: "Bad percent-encoding.", field: field.clone() } }
+    out
+}
+
+priv fn listed_groups(raw: str, count: Option<str>) -> Vec<str> fails { Refusal } {
+    let groups: Vec<str> = []
+    if !raw.is_empty() { for part in raw.split(",") { groups.push(decoded(part.trim(), "X-Norma-Groups")?) } }
+    if count is .Some(n) {
+        let want = try { std.num.parse_u64(n)? } catch { _ => fail Refusal { code: .GroupsMismatch, message: "X-Norma-Groups-Count is not a number.", field: "X-Norma-Groups-Count" } }
+        if want != groups.len() {
+            fail Refusal { code: .GroupsMismatch, message: "X-Norma-Groups has ${groups.len()} groups, but X-Norma-Groups-Count says $want.", field: "X-Norma-Groups" }
+        }
+    }
+    clean_groups(move groups)?
+}
+
+/// Finds the key that was presented. Every key is compared in full, so the time taken says nothing.
+pub fn find_key(keys: [Key], authorization: Option<str>) -> Option<u64> {
+    let .Some(a) = authorization else { return .None }
+    if !a.starts_with("Bearer ") { return .None }
+    let digest = std.crypto.sha256(std.bytes.of_str(a[7..]))
+    let found: Option<u64> = .None
+    for i in 0..keys.len() { if std.crypto.ct_eq(keys[i].digest, digest) { found = .Some(i) } }
+    found
+}
+
+/// Works out the caller from a known key and the headers. `X-Norma-Caller` is handled before this
+/// by [[Callers]], which fills in a registered list.
+pub fn identify(key: Key, id: Identity) -> Caller fails { Refusal } {
+    let named = id.user is .Some(_) || id.groups is .Some(_) || id.groups_count is .Some(_) || id.rights is .Some(_)
+    if named && !key.names_callers {
+        fail Refusal { code: .CallerNotAllowed, message: "The key \"${key.name}\" may not name a caller." }
+    }
+    if id.groups_count is .Some(_) && id.groups is .None {
+        fail Refusal { code: .GroupsMismatch, message: "X-Norma-Groups-Count came without X-Norma-Groups.", field: "X-Norma-Groups" }
+    }
+    let rights = match id.rights { .Some(list) => key.rights.both(Rights.parse(list)?), .None => key.rights }
+    let user: Option<str> = match id.user { .Some(u) => .Some(decoded(u, "X-Norma-User")?), .None => .None }
+    let groups: Option<Vec<str>> = match id.groups { .Some(g) => .Some(listed_groups(g, id.groups_count)?), .None => .None }
+    Caller { key: key.name.clone(), user, groups, rights, namespaces: key.namespaces.clone() }
+}
