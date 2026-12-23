@@ -21,20 +21,43 @@ pub fn no_ontology() -> norma.ontology.Ontology {
     match move o { .Ok(x) => move x, .Err(_) => no_ontology() }
 }
 
-pub fn load_folded(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.core.Settings) -> Folded needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
+/// A whole object, checked against its reference.
+pub fn fetch(ns: str, r: norma.core.ObjectRef) -> Vec<u8> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    let got = try { norma.core.ObjectStore.get(r.id.key(ns), .All)? } catch { e => fail norma.core.IndexError.Store(e) }
+    try { r.check(got.body)? } catch { e => fail norma.core.IndexError.Damaged(e) }
+    move got.body
+}
+
+/// A small structure that is stored as an object.
+pub fn fetch_as<T: bind.Pack>(ns: str, kind: norma.core.ObjectKind, r: norma.core.ObjectRef) -> T needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    let bytes = fetch(ns, r)?
+    try { norma.core.decode_object<T>(kind, bytes)? } catch { e => fail norma.core.IndexError.Damaged(e) }
+}
+
+/// The rows of a list, wherever they are.
+pub fn fetch_rows<T: bind.Pack + std.Clone>(ns: str, p: norma.core.Paged<T>) -> Vec<T> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    let .Pages(refs) = p else { return p.here() }
+    let out: Vec<T> = []
+    for r in refs {
+        let rows: Vec<T> = fetch_as<Vec<T>>(ns, .Page, r)?
+        out.append_move(move rows)
+    }
+    out
+}
+
+pub fn load_folded(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.core.Settings) -> Folded needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
     let .Some(r) = at else { return Folded { manifest: .None, views: [], ontology: no_ontology() } }
-    let bytes = norma.core.read_object(ns, r)?
-    let m = norma.core.decode_object<norma.core.Manifest>(.Manifest, bytes)?
+    let m: norma.core.Manifest = fetch_as<norma.core.Manifest>(ns, .Manifest, r)?
     let ontology = match m.ontology {
         .Some(o) => {
-            let stored = norma.core.read_object(ns, o)?
-            norma.ontology.Ontology.decode(stored)?
+            let stored = fetch(ns, o)?
+            try { norma.ontology.Ontology.decode(stored)? } catch { e => fail norma.core.IndexError.Damaged(e) }
         },
         .None => no_ontology(),
     }
-    let parts = m.parts.rows(ns)?
-    let clusters = m.clusters.rows(ns)?
-    let blocks = m.blocks.rows(ns)?
+    let parts = fetch_rows<norma.core.Part>(ns, m.parts)?
+    let clusters = fetch_rows<norma.core.Cluster>(ns, m.clusters)?
+    let blocks = fetch_rows<norma.core.BlockPlace>(ns, m.blocks)?
     let shards: Vec<norma.core.ShardNo> = []
     for p in parts { if !shards.contains(p.shard) { shards.push(p.shard) } }
     let views: Vec<norma.core.ShardView> = []
@@ -51,19 +74,28 @@ pub fn load_folded(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.co
 /// A live record and its number.
 pub struct Found { pub rec: norma.core.RecNo, pub acl: norma.core.AclNo, pub record: norma.core.Record }
 
+/// A purge that the root still has.
+pub struct Tomb { pub seq: norma.core.Seq, pub set: norma.core.PurgeSet }
+
+/// Whether a purge took this record.
+pub fn is_purged(purges: Vec<Tomb>, rec: norma.core.RecNo, id: norma.core.PublicId) -> bool {
+    for t in purges { if t.set.covers(rec, id) { return true } }
+    false
+}
+
 /// One branch as a write sees it: every accepted write before it, and its own rows so far.
 @derive(Copy)
 pub struct Scene {
     pub overlay: view Overlay
     pub folded: view Folded
-    /// Records of started purges. They count as gone, though parts may still hold them.
-    pub purged: view Set<norma.core.RecNo>
+    /// Purges that the root still has. Their records count as gone, though parts may still hold them.
+    pub purges: view Vec<Tomb>
     /// Folded records that were looked up together, before the write began.
     pub cache: view Map<norma.core.PublicId, Option<Found>>
 }
 
 /// Whether a folded row of this record still counts.
-priv fn Scene.current(s: Scene, rec: norma.core.RecNo) -> bool { !s.overlay.replaces(rec) && !s.purged.contains(rec) }
+priv fn Scene.current(s: Scene, rec: norma.core.RecNo, id: norma.core.PublicId) -> bool { !s.overlay.replaces(rec) && !is_purged(s.purges, rec, id) }
 
 /// Folded records by public ID, in the order asked.
 priv fn folded_many(s: Scene, ids: [norma.core.PublicId]) -> Vec<Option<Found>> needs { Lookups } fails { norma.core.IndexError } {
@@ -73,7 +105,7 @@ priv fn folded_many(s: Scene, ids: [norma.core.PublicId]) -> Vec<Option<Found>> 
         let recs: Vec<norma.core.RecNo> = []
         let at: Vec<u64> = []
         for i in 0..numbers.len() {
-            if numbers[i] is .Some(rec) { if s.current(rec) { recs.push(rec); at.push(i) } }
+            if numbers[i] is .Some(rec) { if s.current(rec, ids[i]) { recs.push(rec); at.push(i) } }
         }
         if recs.is_empty() { continue }
         let records = norma.core.RecordIndex.records(v, recs)?
@@ -122,11 +154,11 @@ priv fn folded_links(s: Scene, id: norma.core.PublicId, steps: Vec<norma.core.St
     let count: u64 = 0
     let nodes: Vec<norma.core.RecNo> = []
     for v in s.folded.views {
-        for x in norma.core.RecordIndex.numbers(v, [id.clone()])? { if x is .Some(rec) { if !s.purged.contains(rec) { nodes.push(rec) } } }
+        for x in norma.core.RecordIndex.numbers(v, [id.clone()])? { if x is .Some(rec) { if !is_purged(s.purges, rec, id) { nodes.push(rec) } } }
     }
     if nodes.is_empty() || steps.is_empty() { return (0, recs) }
     let hidden = norma.core.RecordSet.new()
-    for r in s.purged.items_view() { let _ = hidden.insert(r) }
+    for t in s.purges.view_of() { for r in t.set.records.to_vec() { let _ = hidden.insert(r) } }
     let deadline = norma.core.Deadline { at_ns: norma.core.Timer.now_ns() + LOOKUP_NS }
     let ask = norma.core.HopAsk { nodes, steps: steps.clone(), per_node: if list { 1 << 40 } else { 0 }, budget: 1 << 40, at: .None }
     for v in s.folded.views {
@@ -182,9 +214,10 @@ pub fn Scene.holders(s: Scene, name: str, value: norma.core.Value) -> Vec<norma.
     for v in s.folded.views {
         let set = norma.core.TextIndex.filter(v, .Is { field: "properties.$name", op: .Eq, value: value.clone() }, deadline)?
         let recs: Vec<norma.core.RecNo> = []
-        for r in set.to_vec() { if s.current(r) { recs.push(r) } }
+        for r in set.to_vec() { if !s.overlay.replaces(r) { recs.push(r) } }
         if recs.is_empty() { continue }
-        for r in norma.core.RecordIndex.records(v, recs)? { if r is .Some(x) { out.push(x.id.clone()) } }
+        let found = norma.core.RecordIndex.records(v, recs)?
+        for i in 0..recs.len() { if found[i] is .Some(x) { if !is_purged(s.purges, recs[i], x.id) { out.push(x.id.clone()) } } }
     }
     out
 }

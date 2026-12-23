@@ -1,0 +1,156 @@
+/// Builds the next root: the rules of a commit, its size budgets and its pages.
+namespace norma.writer
+
+/// A root that may be sent. Only [[seal_root]] makes one.
+pub struct Sealed {
+    pub root: norma.core.Root
+    pub bytes: Vec<u8>
+}
+
+/// Every object that a root names itself, without reading anything.
+pub fn direct_refs(r: norma.core.Root) -> Vec<norma.core.ObjectRef> {
+    let out: Vec<norma.core.ObjectRef> = []
+    for t in r.tail { if t.data is .Stored(o) { out.push(o) } }
+    for rows in [r.branches.clone(), r.dropped.clone()] {
+        match rows {
+            .Pages(p) => { for o in p { out.push(o) } },
+            .Here(b) => { for x in b {
+                if x.manifest is .Some(o) { out.push(o) }
+                if x.merge_base is .Some(o) { out.push(o) }
+            } },
+        }
+    }
+    match r.retained {
+        .Pages(p) => { for o in p { out.push(o) } },
+        .Here(rows) => { for x in rows { out.push(x.manifest) } },
+    }
+    if r.acl_table is .Some(o) { out.push(o) }
+    if r.restricted is .Pages(p) { for o in p { out.push(o) } }
+    if r.requests is .Pages(p) { for o in p { out.push(o) } }
+    for c in r.condemned { if c.objects is .Pages(p) { for o in p { out.push(o) } } }
+    for x in r.purges {
+        if x.records is .Pages(p) { for o in p { out.push(o) } }
+        if x.ids is .Pages(p) { for o in p { out.push(o) } }
+    }
+    for b in r.backups { out.push(b.object) }
+    out
+}
+
+/// The first reference that breaks invariant 4: it is neither one of `fresh`, the uploads that this
+/// writer made and never gave up, nor named by the root that this one replaces.
+pub fn stray_reference(next: norma.core.Root, old: norma.core.Root, fresh: Set<norma.core.ObjectId>) -> Option<norma.core.ObjectRef> {
+    let known: Set<norma.core.ObjectRef> = Set.new()
+    for o in direct_refs(old) { let _ = known.insert(o) }
+    for o in direct_refs(next) { if !known.contains(o) && !fresh.contains(o.id) { return .Some(o) } }
+    .None
+}
+
+/// Checks everything that must hold before a root is sent, and encodes it.
+///
+/// `old` and `next` are both in the form that readers see. This is the only way to get bytes for the
+/// root write, so no commit can skip a rule.
+pub fn seal_root(next: norma.core.Root, old: norma.core.Root, fresh: Set<norma.core.ObjectId>) -> Sealed fails { norma.core.RootRefused }
+    ensures { s => s.root.may_follow(old) && s.bytes.len() <= norma.core.ROOT_MAX }
+{
+    if !next.may_follow(old) { fail norma.core.RootRefused { why: "the root doesn't follow the last one" } }
+    if stray_reference(next, old, fresh) is .Some(o) { fail norma.core.RootRefused { why: "a reference is neither new nor reachable: ${o.id.n} of epoch ${o.id.epoch.n}" } }
+    if next.tail.len() > TAIL_ENTRIES { fail norma.core.RootRefused { why: "too many unfolded commits" } }
+    for c in next.condemned { if c.objects is .Here(rows) { if rows.len() > LIST_IN_ROOT { fail norma.core.RootRefused { why: "a condemned list isn't on a page" } } } }
+    let bytes = next.encode()?
+    Sealed { root: next.clone(), bytes }
+}
+
+/// Bytes of a value as it is stored, without an envelope.
+pub fn packed_len<T: bind.Pack>(x: T) -> u64 {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(x, mut b)
+    b.view_of().len()
+}
+
+/// Objects that must be stored before the root is sent, under names from the book.
+pub struct Cargo { pub objects: Vec<(norma.core.ObjectRef, Vec<u8>)> }
+
+/// Names an object. `None` if this node lost the namespace.
+pub fn Cargo.add(mut c: Cargo, ns: str, move bytes: Vec<u8>) -> Option<norma.core.ObjectRef> needs { UploadBook } {
+    let .Some(id) = UploadBook.name(ns) else { return .None }
+    let r = norma.core.ObjectRef.of(id, bytes)
+    c.objects.push((r, move bytes))
+    .Some(r)
+}
+
+/// Gives back the names of cargo that won't be sent.
+pub fn Cargo.abandon(move c: Cargo, ns: str) needs { UploadBook } {
+    let ids: Vec<norma.core.ObjectId> = []
+    for x in c.objects { ids.push(x.0.id) }
+    UploadBook.settled(ns, ids)
+}
+
+/// The stored form of a list: in place while it is short, and otherwise one page. An unchanged list
+/// keeps its page.
+priv fn page_out<T: bind.Pack + std.Clone + std.Eq>(rows: Vec<T>, most: u64, was: Vec<T>, stored: norma.core.Paged<T>, ns: str, mut c: Cargo) -> norma.core.Paged<T>
+    needs { UploadBook }
+{
+    if rows.len() <= most { return .Here(rows.clone()) }
+    if stored is .Pages(p) { if rows == was { return .Pages(p.clone()) } }
+    match c.add(ns, norma.core.encode_object<Vec<T>>(.Page, rows)) { .Some(r) => .Pages([r]), .None => .Here(rows.clone()) }
+}
+
+/// Moves the long lists of a loaded root to pages. `old` is the root it replaces, loaded and as stored.
+pub fn page_root(next: norma.core.Root, old: norma.core.Root, stored: norma.core.Root, ns: str, mut c: Cargo) -> norma.core.Root needs { UploadBook } {
+    let r = next.clone()
+    r.branches = page_out<norma.core.Branch>(next.branches.here(), norma.core.BRANCH_ROWS_MAX, old.branches.here(), stored.branches, ns, mut c)
+    r.dropped = page_out<norma.core.Branch>(next.dropped.here(), LIST_IN_ROOT, old.dropped.here(), stored.dropped, ns, mut c)
+    r.retained = page_out<norma.core.Retained>(next.retained.here(), norma.core.SNAPSHOT_ROWS_MAX, old.retained.here(), stored.retained, ns, mut c)
+    r.restricted = page_out<norma.core.Restriction>(next.restricted.here(), LIST_IN_ROOT, old.restricted.here(), stored.restricted, ns, mut c)
+    r
+}
+
+priv fn page_list<T: bind.Pack + std.Clone + std.Eq>(p: norma.core.Paged<T>, ns: str, mut c: Cargo) -> norma.core.Paged<T> needs { UploadBook } {
+    if p is .Pages(refs) { return .Pages(refs.clone()) }
+    page_out<T>(p.here(), LIST_IN_ROOT, [], .Here([]), ns, mut c)
+}
+
+/// Moves long lists that no loaded form needs, so the root keeps them as pages from now on.
+pub fn page_lists(mut r: norma.core.Root, ns: str, mut c: Cargo) needs { UploadBook } {
+    for x in mut r.condemned { x.objects = page_list<norma.core.ObjectId>(x.objects, ns, mut c) }
+    for x in mut r.purges {
+        x.records = page_list<norma.core.RecNo>(x.records, ns, mut c)
+        x.ids = page_list<norma.core.Digest>(x.ids, ns, mut c)
+    }
+}
+
+/// The bytes of all batches that are in the root itself.
+pub fn inline_bytes(r: norma.core.Root) -> u64 {
+    let n: u64 = 0
+    for t in r.tail { if t.data is .Inline(b) { n += packed_len<norma.core.Batch>(b) } }
+    n
+}
+
+/// How many batches are stored as objects.
+pub fn stored_batches(r: norma.core.Root) -> u64 {
+    let n: u64 = 0
+    for t in r.tail { if t.data is .Stored(_) { n += 1 } }
+    n
+}
+
+/// Joins the rows of several writes to one branch. The last row of each record counts. `first_new` is
+/// the lowest number that the commit gives out: a record that appears and goes within the commit
+/// leaves nothing.
+pub fn join_rows(writes: Vec<Vec<norma.core.Row>>, first_new: u64) -> (Vec<norma.core.Row>, Vec<norma.core.RecNo>)
+    ensures { r => r.1.len() <= r.0.len() }
+{
+    let at: Map<norma.core.RecNo, u64> = Map.new()
+    let rows: Vec<norma.core.Row> = []
+    for w in writes { for r in w {
+        match at.get_cloned(r.rec) {
+            .Some(i) => { rows[i] = r.clone() },
+            .None => {
+                at.insert(r.rec, rows.len())
+                rows.push(r.clone())
+            },
+        }
+    } }
+    let kept = [r.clone() for r in rows if r.record is .Some(_) || r.rec.n < first_new]
+    let replaces = [r.rec for r in kept if r.rec.n < first_new]
+    (kept, replaces)
+}

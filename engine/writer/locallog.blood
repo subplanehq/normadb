@@ -111,6 +111,14 @@ pub fn LocalLog.append(mut l: LocalLog, group: Vec<Logged>) needs { std.sys.Fs }
     l.live += size
 }
 
+/// Whether no older segment is left in the folder.
+pub fn LocalLog.is_alone(l: LocalLog) -> bool needs { std.sys.Fs } {
+    let files = (try std.sys.Fs.list(l.dir)).ok() ?? return false
+    let n: u64 = 0
+    for e in files { if segment_number(e.name) is .Some(_) { n += 1 } }
+    n == 1
+}
+
 pub fn LocalLog.usable(l: LocalLog) -> bool { !l.broken }
 
 /// Counts requests that a landed root now holds.

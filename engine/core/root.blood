@@ -112,15 +112,6 @@ pub struct Purge {
     pub declared: Vec<Declared>
 }
 
-/// The keyed hash of a public ID that a purge keeps in place of the ID.
-pub fn Purge.digest(p: Purge, id: PublicId) -> Digest {
-    let b = std.bytes.Bytes.new()
-    b.push_u64_le(p.key.hi)
-    b.push_u64_le(p.key.lo)
-    b.push_str(id.text())
-    Digest.of(b.view_of())
-}
-
 /// A replaced node that may still hold confirmed `fast` writes.
 @derive(Eq, Show, bind.Pack)
 pub struct OpenLog {

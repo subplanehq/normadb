@@ -129,10 +129,10 @@ pub fn Overlay.commit(mut o: Overlay, rows: [norma.core.Row], seq: u64) {
 }
 
 /// Keeps only rows whose commit `held` says is still in the tail, and those not committed yet.
-pub fn Overlay.keep(mut o: Overlay, held: Set<u64>, gone: Set<norma.core.RecNo>) {
+pub fn Overlay.keep(mut o: Overlay, held: Set<u64>, purges: Vec<Tomb>) {
     for id in o.rows.keys() {
         let drop_it = match o.rows.get_view(id) {
-            .Some(h) => gone.contains(h.row.rec) || (h.seq != 0 && !held.contains(h.seq)),
+            .Some(h) => is_purged(purges, h.row.rec, id) || (h.seq != 0 && !held.contains(h.seq)),
             .None => false,
         }
         if drop_it {
@@ -141,7 +141,8 @@ pub fn Overlay.keep(mut o: Overlay, held: Set<u64>, gone: Set<norma.core.RecNo>)
         }
     }
     for rec in o.recs.keys() {
-        if o.recs.get_cloned(rec) is .Some(x) { if gone.contains(rec) || (x.0 != 0 && !held.contains(x.0)) { let _ = o.recs.remove(rec) } }
+        // The mark of a purged record may stay: it only says that a folded row doesn't count.
+        if o.recs.get_cloned(rec) is .Some(x) { if (x.0 != 0 && !held.contains(x.0)) { let _ = o.recs.remove(rec) } }
     }
     remark(mut o)
 }

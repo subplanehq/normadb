@@ -12,3 +12,12 @@ pub const IDS_IN_ROOT: u64 = 64
 pub const TAIL_ENTRIES: u64 = 512
 /// Longer lists of restricted, condemned or purged things move to pages.
 pub const LIST_IN_ROOT: u64 = 64
+pub const OPERATIONS_MAX: u64 = 10_000
+/// One write's rows must fit in one large batch, with room for the rest of it.
+pub const WRITE_BYTES: u64 = 8_323_072
+/// Accepted writes that wait for a commit. Beyond this, clients are told to slow down.
+pub const QUEUE_BYTES: u64 = 16_777_216
+/// A commit makes one batch per branch.
+pub const BRANCHES_PER_COMMIT: u64 = 16
+/// Room for the IDs of the next commits when `floor` rises because there are too many.
+pub const WRITES_PER_COMMIT: u64 = 100_000

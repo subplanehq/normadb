@@ -1,0 +1,324 @@
+/// The writer of one namespace, as a value that advances one step at a time. It does no root write
+/// itself: [[Node.seal]] builds a [[Shipment]], something delivers it, and [[Node.settle]] takes the
+/// outcome. So a test can stop, delay or replace a writer between any two steps.
+///
+/// One root write is on its way at a time. Meanwhile more writes are accepted, and each is checked
+/// against everything accepted before it.
+namespace norma.writer
+
+/// Everything a writer needs from outside.
+pub bundle Ports = { norma.core.ObjectStore, norma.core.Timer, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.Permissions, norma.core.Jobs, norma.core.Upkeep, norma.core.Commands, UploadBook, std.sys.Fs }
+
+pub struct Config {
+    /// This machine's name. It must not change, because an open `fast` log is found by it.
+    pub node: str
+    /// A folder of this namespace's own on a local disk. Without one, every write is `durable`.
+    pub fast_dir: Option<str>
+    /// How long an upload of a replaced writer can still land: the life of its credentials.
+    pub upload_life_ns: i64 = 3_600_000_000_000
+}
+
+pub enum Answer { Wrote(Result<norma.core.WriteReply, norma.core.Fault>), Ran(Result<norma.core.CommandReply, norma.core.Fault>) }
+pub struct Reply { pub ticket: u64, pub answer: Answer }
+
+/// An accepted write.
+priv struct Item {
+    request: norma.core.SeenRequest
+    write: norma.core.Write
+    /// Who waits for the commit.
+    tickets: Vec<u64>
+    branch: norma.core.BranchNo
+    done: Accepted
+    since: i64
+    /// In the local log, synced.
+    logged: bool
+}
+
+/// A page of request IDs: places in the table.
+priv struct IdPage { object: norma.core.ObjectRef, places: Vec<u64> }
+
+priv struct Asked { ticket: u64, request: norma.core.SeenRequest, c: norma.core.CommandRequest, imported: bool }
+
+/// What to deliver: first the objects, then the root.
+pub struct Shipment {
+    pub key: str
+    pub ns: str
+    pub objects: Vec<(norma.core.ObjectRef, Vec<u8>)>
+    pub root: Vec<u8>
+    /// The etag of the root that this one replaces.
+    pub was: str
+}
+
+priv struct Flight {
+    next: norma.core.Root
+    stored: norma.core.Root
+    items: Vec<Item>
+    command: Option<Asked>
+    uploads: Vec<norma.core.ObjectId>
+    /// Requests without rows. They go to the root's own list.
+    bare: Vec<norma.core.SeenRequest>
+    /// Places that are listed from now on.
+    listing: Vec<u64>
+    /// The pages after this commit, and whether `bare` and `listing` are on the last one.
+    pages: Vec<IdPage>
+    paged: bool
+    ship: Option<Shipment>
+}
+
+pub struct Node {
+    pub ns: str
+    pub config: Config
+    pub me: norma.core.Id128
+    /// The newest root that is known to be applied, with its rows in place.
+    pub root: norma.core.Root
+    /// The same root as readers see it.
+    pub stored: norma.core.Root
+    pub etag: str
+    /// When the last request was sent that proved this writer's epoch.
+    pub proven: i64
+    priv ids: IdTable
+    priv pages: Vec<IdPage>
+    /// Places of the IDs in the root's own list.
+    priv loose: Vec<u64>
+    /// Branches that were used, with what is needed to check writes to them.
+    priv desks: Vec<norma.core.BranchNo>
+    priv overlays: Vec<Overlay>
+    priv folds: Vec<Folded>
+    priv tombs: Vec<Tomb>
+    priv acls: Map<str, norma.core.AclNo>
+    priv acls_from: Option<norma.core.ObjectRef>
+    /// The next free record number, counting writes that aren't committed yet.
+    priv next_record: u64
+    priv queue: Vec<Item>
+    priv held: Vec<(u64, norma.core.Write)>
+    priv commands: Vec<Asked>
+    /// None or one: Blood changes a struct in place through a `Vec`, but not through an `Option`.
+    priv flight: Vec<Flight>
+    /// None or one.
+    priv log: Vec<LocalLog>
+    priv replies: Vec<Reply>
+    priv last_sent: i64
+    /// Landed commits with their times, to know which are an hour old.
+    priv times: Vec<(norma.core.Seq, i64)>
+    pub closing: bool
+    /// Why this node isn't the writer any more.
+    pub lost: Option<norma.core.Fault>
+    /// Why the last commit couldn't be built.
+    pub stuck: str
+}
+
+pub fn Node.take_replies(mut n: Node) -> Vec<Reply> { std.mem.replace(mut n.replies, []) }
+
+/// Whether accepted work still waits for a commit.
+pub fn Node.is_idle(n: Node) -> bool { n.queue.is_empty() && n.flight.is_empty() && n.commands.is_empty() && n.held.is_empty() }
+
+priv fn say(mut n: Node, ticket: u64, r: Result<norma.core.WriteReply, norma.core.Fault>) { n.replies.push(Reply { ticket, answer: .Wrote(r.clone()) }) }
+priv fn say_command(mut n: Node, ticket: u64, r: Result<norma.core.CommandReply, norma.core.Fault>) { n.replies.push(Reply { ticket, answer: .Ran(r.clone()) }) }
+
+priv fn stored_fault<T>(move r: Result<T, norma.core.IndexError>) -> T fails { norma.core.Fault } { match move r { .Ok(x) => move x, .Err(e) => fail e.fault() } }
+
+/// How far uploads of `fast` writes are behind: the age of the oldest, and bytes.
+pub fn Node.fast_lag(n: Node, now: i64) -> (i64, u64) {
+    let age: i64 = 0
+    let bytes: u64 = 0
+    for x in n.queue { if x.logged { age = std.num.max(age, now - x.since); bytes += x.done.bytes } }
+    for f in n.flight { for x in f.items { if x.logged { age = std.num.max(age, now - x.since); bytes += x.done.bytes } } }
+    (age, bytes)
+}
+
+/// Whether a `fast` write may be confirmed from the local disk now (invariant 23).
+priv fn may_confirm(n: Node, now: i64) -> bool {
+    let usable = n.log.any({ l => l.usable() })
+    let lag = n.fast_lag(now)
+    usable && n.root.uses_fast && now - n.proven < norma.core.LEASE_NS && lag.0 < norma.core.FAST_LAG_NS_MAX && lag.1 < norma.core.FAST_LAG_BYTES_MAX
+}
+
+// Accepting ---------------------------------------------------------------------------------------
+
+/// Takes a write request. Its answer appears in [[Node.take_replies]], now or after a commit.
+pub fn Node.submit(mut n: Node, ticket: u64, w: norma.core.Write) needs { Ports } {
+    if n.lost is .Some(f) { say(mut n, ticket, .Err(f.clone())); return }
+    if answer_known(mut n, ticket, w) { return }
+    if n.closing { say(mut n, ticket, .Err(norma.core.Fault.of(.ShuttingDown, "this node is shutting down"))); return }
+    // A command waits for everything before it, and everything after it waits for the command.
+    if !n.commands.is_empty() || n.flight.any({ f => f.command is .Some(_) }) { n.held.push((ticket, w.clone())); return }
+    match (try accept(mut n, .Some(ticket), w)) { .Ok(_) => (), .Err(f) => say(mut n, ticket, .Err(f)) }
+}
+
+/// The answer to a request that was seen before (invariant 3).
+priv fn answer_known(mut n: Node, ticket: u64, w: norma.core.Write) -> bool needs { norma.core.Timer } {
+    let reused = norma.core.Fault.of(.RequestIdReused, "this request ID was used for another request")
+    if n.ids.find(w.request) is .Some(s) {
+        let r: Result<norma.core.WriteReply, norma.core.Fault> = if s.digest == w.digest {
+            .Ok(norma.core.WriteReply { seq: .Some(s.seq), ids: [target_of(op) for op in w.operations], replayed: true, upload_lag_ns: 0 })
+        } else { .Err(reused) }
+        say(mut n, ticket, r)
+        return true
+    }
+    let now = norma.core.Timer.now_ns()
+    let fast = w.mode is .Fast && may_confirm(n, now)
+    let lag = n.fast_lag(now).0
+    for i in 0..n.queue.len() {
+        if n.queue[i].request.request != w.request { continue }
+        let x = n.queue[i].request.digest == w.digest
+        let logged = n.queue[i].logged
+        if !x { say(mut n, ticket, .Err(reused)) } else if fast && logged { say(mut n, ticket, .Ok(confirmed(w, true, lag))) } else { n.queue[i].tickets.push(ticket) }
+        return true
+    }
+    if !n.flight.is_empty() {
+        for i in 0..n.flight[0].items.len() {
+            if n.flight[0].items[i].request.request != w.request { continue }
+            if n.flight[0].items[i].request.digest == w.digest { n.flight[0].items[i].tickets.push(ticket) } else { n.replies.push(Reply { ticket, answer: .Wrote(.Err(reused)) }) }
+            return true
+        }
+    }
+    false
+}
+
+priv fn confirmed(w: norma.core.Write, replayed: bool, lag: i64) -> norma.core.WriteReply {
+    norma.core.WriteReply { seq: .None, ids: [target_of(op) for op in w.operations], replayed, upload_lag_ns: lag }
+}
+
+/// Checks a write and puts it in the queue. `ticket` is `None` for a write from an old log.
+priv fn accept(mut n: Node, ticket: Option<u64>, w: norma.core.Write) needs { Ports } fails { norma.core.Fault } {
+    let newest = n.root.seq
+    let base = w.base ?? newest
+    if base.n < n.root.floor.n { fail norma.core.Fault.of(.RequestExpired, "the request's base is too old to tell whether it was applied") }
+    if base.n > newest.n && !n.flight.any({ f => base.n <= f.next.seq.n }) { fail norma.core.Fault.of(.BadRequest, "base is a commit that doesn't exist") }
+    if w.operations.is_empty() || w.operations.len() > OPERATIONS_MAX { fail norma.core.Fault.of(.LimitExceeded, "a write needs 1 to $OPERATIONS_MAX operations") }
+    refresh(mut n)?
+    for t in n.tombs {
+        // Without a base, nobody can tell whether the client knew of the purge.
+        if w.base is .Some(b) && b.n >= t.seq.n { continue }
+        for id in names_of(w) { if t.set.names(id) { fail norma.core.Fault.of(.Purged, "the write names a record that was purged after its base") } }
+    }
+    let .Some(b) = n.root.branch_named(w.branch) else { fail norma.core.Fault.of(.BranchNotFound, "there is no branch ${w.branch}") }
+    let at = desk_at(mut n, b.no)?
+    let rows: u64 = 0
+    for t in n.root.tail { rows += t.rows.to_u64() }
+    let bytes: u64 = 0
+    for x in n.queue { rows += x.done.rows.len(); bytes += x.done.bytes }
+    let shards = std.num.max(n.folds[at].views.len(), 1)
+    if rows >= norma.core.UNFOLDED_MAX * shards || bytes >= QUEUE_BYTES || n.root.tail.len() + n.queue.len() / 64 >= TAIL_ENTRIES {
+        fail norma.core.Fault.of(.SlowDown, "writes arrive faster than they can be indexed")
+    }
+    let a = admit(mut n.overlays[at], Ground {
+        folded: n.folds[at], purges: n.tombs, acls: n.acls, settings: n.root.settings, next_record: n.next_record,
+    }, w, WRITE_BYTES)?
+    n.next_record = a.next_record
+    let kept = w.clone()
+    kept.base = .Some(base)
+    n.queue.push(Item {
+        request: norma.core.SeenRequest { request: w.request.clone(), digest: w.digest, seq: norma.core.Seq { n: 0 } },
+        write: kept, tickets: match ticket { .Some(t) => [t], .None => [] }, branch: b.no, done: move a,
+        since: norma.core.Timer.now_ns(), logged: false,
+    })
+}
+
+/// Takes a command. It runs alone: every write before it is committed first.
+pub fn Node.command(mut n: Node, ticket: u64, c: norma.core.CommandRequest) needs { Ports } {
+    if n.lost is .Some(f) { say_command(mut n, ticket, .Err(f.clone())); return }
+    let digest = norma.core.Digest.of(std.bytes.of_str(std.text.show(c.command)))
+    if n.ids.find(c.request) is .Some(s) {
+        say_command(mut n, ticket, if s.digest == digest { .Ok(norma.core.CommandReply { seq: s.seq, replayed: true }) } else { .Err(norma.core.Fault.of(.RequestIdReused, "this request ID was used for another request")) })
+        return
+    }
+    if n.closing { say_command(mut n, ticket, .Err(norma.core.Fault.of(.ShuttingDown, "this node is shutting down"))); return }
+    n.commands.push(Asked { ticket, request: norma.core.SeenRequest { request: c.request.clone(), digest, seq: norma.core.Seq { n: 0 } }, c: c.clone(), imported: false })
+}
+
+/// Syncs new `fast` writes to the local log as one group, and confirms them.
+pub fn Node.sync(mut n: Node) needs { Ports } {
+    let now = norma.core.Timer.now_ns()
+    if n.lost is .Some(_) || !may_confirm(n, now) { return }
+    let group: Vec<Logged> = []
+    let which: Vec<u64> = []
+    for i in 0..n.queue.len() {
+        if n.queue[i].logged || !(n.queue[i].write.mode is .Fast) { continue }
+        which.push(i)
+        group.push(logged_of(n.queue[i].write))
+    }
+    if group.is_empty() { return }
+    let ok = (try n.log[0].append(group)) is .Ok(_)
+    // After a failed sync these writes simply wait for their commit.
+    if !ok { return }
+    // The disk may have been slow. The epoch must still be proven when the answer goes out.
+    let after = norma.core.Timer.now_ns()
+    let still = after - n.proven < norma.core.LEASE_NS
+    let lag = n.fast_lag(after).0
+    for i in which {
+        n.queue[i].logged = true
+        if !still { continue }
+        let w = n.queue[i].write.clone()
+        for t in std.mem.replace(mut n.queue[i].tickets, []) { say(mut n, t, .Ok(confirmed(w, false, lag))) }
+    }
+}
+
+priv fn request_hash(r: norma.core.RequestId) -> norma.core.Id128 { sum_of(std.bytes.of_str(r.text)) }
+
+priv fn logged_of(w: norma.core.Write) -> Logged {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(w, mut b)
+    Logged { id: request_hash(w.request), base: (w.base ?? norma.core.Seq { n: 0 }).n, body: std.slice.to_vec(b.view_of()) }
+}
+
+/// Every `fast` write that is confirmed or may be, and isn't in an applied root.
+priv fn unsettled(n: Node) -> Vec<Logged> {
+    let out: Vec<Logged> = []
+    for f in n.flight { for x in f.items { if x.logged { out.push(logged_of(x.write)) } } }
+    for x in n.queue { if x.logged { out.push(logged_of(x.write)) } }
+    out
+}
+
+// Lookups -----------------------------------------------------------------------------------------
+
+/// Loads what a root change made out of date: purges and access list names.
+priv fn refresh(mut n: Node) needs { Ports } fails { norma.core.Fault } {
+    let same = n.tombs.len() == n.root.purges.len()
+    if same { for i in 0..n.tombs.len() { if n.tombs[i].seq != n.root.purges[i].seq { same = false } } }
+    if !same {
+        let tombs: Vec<Tomb> = []
+        for p in n.root.purges {
+            let loaded: Option<norma.core.PurgeSet> = try p.load(n.ns)
+            let .Some(set) = move loaded else { fail norma.core.Fault.of(.StorageUnavailable, "a purge can't be read") }
+            tombs.push(Tomb { seq: p.seq, set: move set })
+        }
+        n.tombs = move tombs
+    }
+    if n.acls_from != n.root.acl_table {
+        n.acls = acl_names(n.ns, n.root.acl_table)?
+        n.acls_from = n.root.acl_table
+    }
+}
+
+/// The branch's lookups, brought up to date with the newest root.
+priv fn desk_at(mut n: Node, no: norma.core.BranchNo) -> u64 needs { Ports } fails { norma.core.Fault } {
+    let manifest: Option<norma.core.ObjectRef> = if n.root.branch(no) is .Some(b) { b.manifest } else { .None }
+    let at = n.desks.len()
+    for i in 0..n.desks.len() { if n.desks[i] == no { at = i } }
+    if at < n.desks.len() && n.folds[at].manifest == manifest { return at }
+    let folded = stored_fault(try load_folded(n.ns, manifest, n.root.settings))?
+    if at < n.desks.len() {
+        let held: Set<u64> = Set.new()
+        for t in n.root.tail { if t.branch == no { let _ = held.insert(t.seq.n) } }
+        for f in n.flight { let _ = held.insert(f.next.seq.n) }
+        n.overlays[at].keep(held, n.tombs)
+        n.folds[at] = move folded
+        return at
+    }
+    let overlay = Overlay.new()
+    for t in n.root.tail {
+        if t.branch != no { continue }
+        let b = match t.data { .Inline(b) => b.clone(), .Stored(r) => stored_fault(try load_batch(n.ns, r))? }
+        let junk = Undo.new()
+        for row in b.rows { if !is_purged(n.tombs, row.rec, row.id) { overlay.put(row, t.seq.n, mut junk) } }
+    }
+    n.desks.push(no)
+    n.overlays.push(move overlay)
+    n.folds.push(move folded)
+    n.desks.len() - 1
+}
+
+pub fn load_batch(ns: str, r: norma.core.ObjectRef) -> norma.core.Batch needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    fetch_as<norma.core.Batch>(ns, .Batch, r)?
+}

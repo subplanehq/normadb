@@ -29,14 +29,19 @@ pub fn IdTable.find(t: IdTable, id: norma.core.RequestId) -> Option<norma.core.S
 
 pub fn IdTable.len(t: IdTable) -> u64 { t.rows.len() - t.start }
 
-/// Remembers a committed ID. Commits arrive in order. `false` means that it was already there, which
-/// is a request applied twice.
-pub fn IdTable.add(mut t: IdTable, row: norma.core.SeenRequest, listed: bool) -> bool {
-    if t.at.contains(row.request.text) { return false }
+/// Remembers a committed ID and answers its place, which never changes. Commits arrive in order. `None`
+/// means that it was already there, which is a request applied twice.
+pub fn IdTable.add(mut t: IdTable, row: norma.core.SeenRequest, listed: bool) -> Option<u64> {
+    if t.at.contains(row.request.text) { return .None }
     if t.rows.len() > t.start { assert t.rows[t.rows.len() - 1].row.seq.n <= row.seq.n }
     t.at.insert(row.request.text.clone(), t.dropped + t.rows.len())
     t.rows.push(Known { row: row.clone(), listed })
-    true
+    .Some(t.dropped + t.rows.len() - 1)
+}
+
+/// The request at a place. `None` once it is forgotten.
+pub fn IdTable.row(t: IdTable, at: u64) -> Option<norma.core.SeenRequest> {
+    if at < t.dropped + t.start { .None } else { .Some(t.rows[at - t.dropped].row.clone()) }
 }
 
 /// Forgets everything committed at or before `floor`.
@@ -58,24 +63,24 @@ pub fn IdTable.floor_for(t: IdTable, most: u64) -> norma.core.Seq {
     t.rows[t.rows.len() - most - 1].row.seq
 }
 
-/// The IDs of one commit that no list has yet, now marked as listed. Call it when the first batch of
-/// that commit leaves the tail.
-pub fn IdTable.unlisted(t: IdTable, seq: norma.core.Seq) -> Vec<norma.core.SeenRequest> {
+/// Places of the IDs of one commit that no list has yet. Call it when the first batch of that commit
+/// leaves the tail.
+pub fn IdTable.unlisted(t: IdTable, seq: norma.core.Seq) -> Vec<u64> {
     let lo = t.start
     let hi = t.rows.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         if t.rows[mid].row.seq.n < seq.n { lo = mid + 1 } else { hi = mid }
     }
-    let out: Vec<norma.core.SeenRequest> = []
+    let out: Vec<u64> = []
     while lo < t.rows.len() && t.rows[lo].row.seq == seq {
-        if !t.rows[lo].listed { out.push(t.rows[lo].row.clone()) }
+        if !t.rows[lo].listed { out.push(t.dropped + lo) }
         lo += 1
     }
     out
 }
 
 /// Notes that the root's own list or a page has these now.
-pub fn IdTable.mark_listed(mut t: IdTable, rows: [norma.core.SeenRequest]) {
-    for x in rows { if t.at.get_cloned(x.request.text) is .Some(at) { t.rows[at - t.dropped].listed = true } }
+pub fn IdTable.mark_listed(mut t: IdTable, places: [u64]) {
+    for at in places { if at >= t.dropped + t.start { t.rows[at - t.dropped].listed = true } }
 }

@@ -6,6 +6,8 @@ namespace norma.writer
 pub struct Accepted {
     /// The last state of each record that the write touched.
     pub rows: Vec<norma.core.Row>
+    /// Size of `rows` as they are stored.
+    pub bytes: u64
     /// One per operation.
     pub ids: Vec<norma.core.PublicId>
     /// Record numbers from here on are free.
@@ -16,7 +18,7 @@ pub struct Accepted {
 @derive(Copy)
 pub struct Ground {
     pub folded: view Folded
-    pub purged: view Set<norma.core.RecNo>
+    pub purges: view Vec<Tomb>
     pub acls: view Map<str, norma.core.AclNo>
     pub settings: view norma.core.Settings
     pub next_record: u64
@@ -77,7 +79,7 @@ priv fn violation(op: u32, id: norma.core.PublicId, rule: str, message: str, fie
 }
 
 /// Checks the write and puts its rows on top of `o`. After a failure `o` is as it was.
-pub fn admit(mut o: Overlay, g: Ground, w: norma.core.Write) -> Accepted needs { Lookups } fails { norma.core.Fault }
+pub fn admit(mut o: Overlay, g: Ground, w: norma.core.Write, max_bytes: u64) -> Accepted needs { Lookups } fails { norma.core.Fault }
     ensures { a => a.ids.len() == w.operations.len() && a.next_record >= g.next_record }
 {
     let k = Work { rows: [], at: Map.new(), touched: [], bad: [], exists: false, undo: Undo.new(), next_record: g.next_record }
@@ -85,7 +87,12 @@ pub fn admit(mut o: Overlay, g: Ground, w: norma.core.Write) -> Accepted needs {
     if done is .Ok(_) && k.bad.is_empty() {
         // A record that this write both made and deleted leaves nothing to store.
         let rows = [r.clone() for r in k.rows if r.record is .Some(_) || r.rec.n < g.next_record]
-        return Accepted { rows, ids: [target_of(op) for op in w.operations], next_record: k.next_record }
+        let bytes = packed_len<Vec<norma.core.Row>>(rows)
+        if bytes <= max_bytes {
+            return Accepted { rows, bytes, ids: [target_of(op) for op in w.operations], next_record: k.next_record }
+        }
+        o.revert(move k.undo)
+        fail norma.core.Fault.of(.TooLarge, "the records that this write changes take $bytes bytes, and at most $max_bytes fit in one commit")
     }
     o.revert(move k.undo)
     if move done is .Err(f) { fail f }
@@ -104,7 +111,7 @@ priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) n
     if g.folded.views.len() > 0 {
         let none: Map<norma.core.PublicId, Option<Found>> = Map.new()
         let names = names_of(w)
-        let found = index_fault(try Scene { overlay: o, folded: g.folded, purged: g.purged, cache: none }.find_many(names))?
+        let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache: none }.find_many(names))?
         let i: u64 = 0
         for f in move found {
             cache.insert(names[i].clone(), move f)
@@ -119,7 +126,7 @@ priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) n
         let .Relation { no, .. } = r.type_no else { continue }
         let .Some(record) = r.record else { continue }
         let .Relation(key) = record.body else { continue }
-        let scene = Scene { overlay: o, folded: g.folded, purged: g.purged, cache }
+        let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
         let ends = index_fault(try scene.find_many([key.source.clone(), key.destination.clone()]))?
         // A missing end is a violation, which the check below reports.
         if ends[0] is .Some(a) && ends[1] is .Some(b) {
@@ -128,7 +135,7 @@ priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) n
             o.set_type(r.id, t)
         }
     }
-    let scene = Scene { overlay: o, folded: g.folded, purged: g.purged, cache }
+    let scene = Scene { overlay: o, folded: g.folded, purges: g.purges, cache }
     let more = index_fault(try { provide { norma.core.Neighbourhood.In(scene) } { g.folded.ontology.check(k.touched)? } })?
     for v in more { k.bad.push(v.clone()) }
 }
@@ -137,7 +144,7 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
     needs { Lookups } fails { norma.core.Fault }
 {
     let id = target_of(op)
-    let old = index_fault(try Scene { overlay: o, folded: g.folded, purged: g.purged, cache }.find(id))?
+    let old = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(id))?
     match op {
         .Put(r) => store(mut o, g, old, r, n, mut k),
         .Create(r) => {
@@ -156,16 +163,16 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
         .Delete(_) => {
             let .Some(f) = old else { return }
             let links: Vec<norma.core.PublicId> = []
-            if !id.is_relation() { links = index_fault(try Scene { overlay: o, folded: g.folded, purged: g.purged, cache }.links(id))? }
+            if !id.is_relation() { links = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.links(id))? }
             for x in links {
-                let found = index_fault(try Scene { overlay: o, folded: g.folded, purged: g.purged, cache }.find(x))?
+                let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(x))?
                 if found is .Some(l) { drop_row(mut o, g, l, n, mut k) }
             }
             drop_row(mut o, g, f, n, mut k)
         },
         .Combine { into_id, .. } => {
             let .Some(f) = old else { fail missing(id) }
-            let into = index_fault(try Scene { overlay: o, folded: g.folded, purged: g.purged, cache }.find(into_id))?
+            let into = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(into_id))?
             let .Some(t) = into else { fail missing(into_id) }
             if id == into_id || !(f.record.body is .Entity { .. }) || !(t.record.body is .Entity { .. }) {
                 fail norma.core.Fault.of(.BadRequest, "combine needs two different entities")

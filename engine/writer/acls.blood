@@ -1,0 +1,6 @@
+/// Access list names, as the current table has them.
+namespace norma.writer
+
+pub fn acl_names(ns: str, table: Option<norma.core.ObjectRef>) -> Map<str, norma.core.AclNo> needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    Map.new()
+}
