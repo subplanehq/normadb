@@ -43,7 +43,7 @@ pub fn neighbors(s: Snapshot, groups: Option<Vec<str>>, id: norma.core.PublicId,
 {
     if skip + per_group > NEIGHBOURS_MAX { fail bad(.LimitExceeded, "cursor", "at most 1,000 relations of one type can be paged through") }
     let q = begin(s, groups, deadline)?
-    let node = told(try get(s, q, [id], false))?
+    let node = told(try get(s, q, [id.clone()], false))?
     let .Some((seen, record)) = node[0].clone() else { fail norma.core.Fault.of(.NotFound, "there is no such record") }
     let steps: Vec<norma.core.Step> = match only { .Some(x) => [x], .None => step_list(s, names, "relations")? }
     let out = Neighbors { snapshot: s.reference(), node: record, groups: [] }

@@ -1,0 +1,99 @@
+namespace norma.query
+
+shareable service OneRoot { fn set(bytes: [u8]); fn down(yes: bool); }
+
+struct Kept { n: u64, bytes: Vec<u8> }
+fn no_root() -> Shared<Mutex<Kept>> { Shared.new_mutex<Kept>(Kept { n: 0, bytes: [] }) }
+
+/// A bucket that holds one namespace's root and nothing else.
+layer OneRoot.Memory: OneRoot, norma.core.ObjectStore {
+    let body: Shared<Mutex<Kept>> = no_root()
+    let gone: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn set(bytes: [u8]) { Shared.with_mutex(body) { mut b => { b.n += 1; b.bytes = bytes.to_vec() } } }
+    fn down(yes: bool) { gone.store(yes, .SeqCst) }
+    fn get(_key: str, _range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        if gone.load(.SeqCst) { fail .Unknown { detail: "down" } }
+        let (n, bytes) = Shared.with_mutex(body) { mut b => (b.n, b.bytes.clone()) }
+        if n == 0 { fail .Missing }
+        norma.core.Object { etag: "$n", size: bytes.len(), body: bytes }
+    }
+    fn get_if_changed(_key: str, etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } {
+        if gone.load(.SeqCst) { fail .Unknown { detail: "down" } }
+        let (n, bytes) = Shared.with_mutex(body) { mut b => (b.n, b.bytes.clone()) }
+        if "$n" == etag { return .None }
+        .Some(norma.core.Object { etag: "$n", size: bytes.len(), body: bytes })
+    }
+    fn put(_key: str, _body: [u8], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn head(_key: str) -> norma.core.Meta fails { norma.core.StoreError } { fail .Missing }
+    fn delete(_key: str) fails { norma.core.StoreError } { fail .Missing }
+    fn list(_prefix: str, _after: str, _limit: u64) -> norma.core.Listing fails { norma.core.StoreError } { fail .Missing }
+    fn start_upload(_key: str) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn put_part(_key: str, _upload: str, _number: u64, _body: [u8]) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn finish_upload(_key: str, _upload: str, _parts: [str], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Missing }
+    fn abort_upload(_key: str, _upload: str) fails { norma.core.StoreError } { fail .Missing }
+    fn list_uploads(_prefix: str, _after: Option<norma.core.Upload>, _limit: u64) -> norma.core.Uploads fails { norma.core.StoreError } { fail .Missing }
+    fn bucket_info() -> norma.core.BucketInfo fails { norma.core.StoreError } { fail .Missing }
+}
+
+priv fn put_root(r: norma.core.Root) needs { OneRoot } fails { norma.core.RootRefused } { OneRoot.set(r.encode()?) }
+
+priv fn root_at(n: u64, acls: bool) -> norma.core.Root {
+    let r = norma.core.Root.empty(norma.core.Settings.new(acls), norma.core.Id128 { hi: 0, lo: n }, 0)
+    r.seq = norma.core.Seq { n }
+    r.branches = .Here([norma.core.Branch { head: norma.core.Seq { n }, ..r.branches.here()[0] }])
+    r
+}
+
+/// The commit that a query would run on, or the code of its error.
+priv fn seq_of(at: ReadAt) -> str needs { Snapshots } {
+    let got: Result<Open, norma.core.Fault> = try Snapshots.open("t", at, 1_000_000_000)
+    match move got {
+        .Ok(o) => { let n = Shared.with(o.snapshot) { s => s.seq.n }; o.close(); "$n" },
+        .Err(e) => "${e.code}",
+    }
+}
+
+test "a snapshot is reused for a second, and min_seq and latest look for a newer one" {
+    provide { norma.core.Timer.Sim(1), OneRoot.Memory } {
+        provide { norma.core.Blocks.Nothing } {
+                provide { Snapshots.Live(LeaseRules {}) } {
+                    assert seq_of(ReadAt {}) == "Code.NamespaceNotFound"
+                    put_root(root_at(1, true))?
+                    assert seq_of(ReadAt {}) == "1"
+                    put_root(root_at(2, true))?
+                    assert seq_of(ReadAt {}) == "1"
+                    assert seq_of(ReadAt { min_seq: .Some(norma.core.Seq { n: 2 }) }) == "2"
+                    assert seq_of(ReadAt { min_seq: .Some(norma.core.Seq { n: 3 }) }) == "Code.Behind"
+                    put_root(root_at(3, true))?
+                    assert seq_of(ReadAt { latest: true }) == "3"
+                    assert seq_of(ReadAt { at_seq: .Some(norma.core.Seq { n: 2 }) }) == "Code.SnapshotExpired"
+                    assert seq_of(ReadAt { branch: "other" }) == "Code.BranchNotFound"
+                    // The regular check finds the next commit.
+                    put_root(root_at(4, true))?
+                    norma.core.TimerControl.advance(1_500_000_000)
+                    Snapshots.tick()
+                    assert seq_of(ReadAt {}) == "4"
+                }
+            }
+        }
+}
+
+test "with access lists, no query starts on a root that couldn't be checked for 5 seconds" {
+    for acls in [true, false] {
+        provide { norma.core.Timer.Sim(1), OneRoot.Memory } {
+            provide { norma.core.Blocks.Nothing } {
+                    provide { Snapshots.Live(LeaseRules {}) } {
+                        put_root(root_at(1, acls))?
+                        assert seq_of(ReadAt {}) == "1"
+                        OneRoot.down(true)
+                        norma.core.TimerControl.advance(4_000_000_000)
+                        assert seq_of(ReadAt {}) == "1"
+                        norma.core.TimerControl.advance(2_000_000_000)
+                        assert seq_of(ReadAt {}) == (if acls { "Code.StorageUnavailable" } else { "1" })
+                        norma.core.TimerControl.advance(60_000_000_000)
+                        assert seq_of(ReadAt {}) == "Code.StorageUnavailable"
+                    }
+                }
+            }
+        }
+}
