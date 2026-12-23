@@ -1,0 +1,102 @@
+/// Numbers for types, relations and properties, and sets of types.
+///
+/// A number is given out once per namespace and never reused, on any branch. So a number in a
+/// stored part means the same type for as long as the part exists.
+namespace norma.ontology
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TypeId {
+    pub n: u32
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RelationId {
+    pub n: u32
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PropertyId {
+    pub n: u32
+}
+
+/// The next free numbers. They belong to the namespace, not to a branch: keep them in the root,
+/// so that two branches can't give one number to two types.
+@derive(Copy, Eq, Show)
+pub struct Counters {
+    pub types: u32 = 0
+    pub relations: u32 = 0
+    pub properties: u32 = 0
+}
+
+/// The numbers that names already have.
+pub struct Names {
+    pub types: Map<str, TypeId> = Map.new()
+    pub relations: Map<str, RelationId> = Map.new()
+    pub properties: Map<str, PropertyId> = Map.new()
+}
+
+/// A set of node types, as one bit per type number.
+@derive(Show)
+pub struct TypeSet {
+    priv words: Vec<u64>
+}
+
+pub fn TypeSet.new() -> TypeSet { TypeSet { words: [] } }
+
+pub fn TypeSet.of(ids: [TypeId]) -> TypeSet {
+    let s = TypeSet.new()
+    for id in ids { s.insert(id) }
+    s
+}
+
+pub fn TypeSet.insert(mut s: TypeSet, id: TypeId) {
+    let at: u64 = id.n.to_u64() / 64
+    while s.words.len() <= at { s.words.push(0) }
+    s.words[at] |= 1u64 << (id.n.to_u64() % 64)
+}
+
+/// One lookup, for use inside a scan.
+pub fn TypeSet.contains(s: TypeSet, id: TypeId) -> bool {
+    let at: u64 = id.n.to_u64() / 64
+    at < s.words.len() && (s.words[at] >> (id.n.to_u64() % 64)) & 1 == 1
+}
+
+pub fn TypeSet.add_all(mut s: TypeSet, more: TypeSet) {
+    while s.words.len() < more.words.len() { s.words.push(0) }
+    for i in 0..more.words.len() { s.words[i] |= more.words[i] }
+}
+
+pub fn TypeSet.is_empty(s: TypeSet) -> bool {
+    for w in s.words {
+        if w != 0 { return false }
+    }
+    true
+}
+
+/// Whether the two sets share a type.
+pub fn TypeSet.meets(a: TypeSet, b: TypeSet) -> bool {
+    for i in 0..std.num.min(a.words.len(), b.words.len()) {
+        if a.words[i] & b.words[i] != 0 { return true }
+    }
+    false
+}
+
+/// Whether every type of `a` is in `b`.
+pub fn TypeSet.within(a: TypeSet, b: TypeSet) -> bool {
+    for i in 0..a.words.len() {
+        let other: u64 = if i < b.words.len() { b.words[i] } else { 0 }
+        if a.words[i] & ~other != 0 { return false }
+    }
+    true
+}
+
+/// The members, in rising order.
+pub fn TypeSet.members(s: TypeSet) -> Vec<TypeId> {
+    let out: Vec<TypeId> = []
+    for i in 0..s.words.len() {
+        for b in 0u64..64 {
+            if (s.words[i] >> b) & 1 == 1 { out.push(TypeId { n: (i * 64 + b).to_u32() }) }
+        }
+    }
+    out
+}

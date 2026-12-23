@@ -1,0 +1,212 @@
+namespace norma.ontology
+
+/// `example.toml` in short form, so that the tests need no files.
+priv const COMPANY: str = """
+    format = 1
+    name = "company"
+    [entity.Agent]
+    abstract = true
+    properties.name = { type = "text", required = true, weight = 2.0, language = "en" }
+    [entity.Person]
+    extends = "Agent"
+    properties.email = { type = "string", unique = true }
+    [entity.Organization]
+    extends = "Agent"
+    [entity.Company]
+    extends = "Organization"
+    properties.stage = { type = "enum", values = ["startup", "public"] }
+    [entity.Unit]
+    extends = "Organization"
+    [passage.Paragraph]
+    properties.page = "int"
+    [relation.works_at]
+    from = "Person"
+    to = "Organization"
+    inverse = "employs"
+    weight = 1.5
+    max_out = 2
+    [relation.part_of]
+    from = "Unit"
+    to = ["Unit", "Company"]
+    chain = true
+    min_out = 1
+    max_out = 1
+    [relation.knows]
+    from = "Person"
+    to = "Person"
+    symmetric = true
+    max_out = 2
+    [relation.mentions]
+    from = "Paragraph"
+    to = "Agent"
+    """
+
+priv fn company() -> Ontology fails { Invalid } {
+    let next = Counters {}
+    compile_first(Schema.parse(COMPANY)?, mut next)?
+}
+
+/// The problems of a schema body, or "" if it is fine.
+priv fn problems(body: str) -> str {
+    let next = Counters {}
+    try {
+        let _ = compile_first(Schema.parse("format = 1\n$body")?, mut next)?
+        ""
+    } catch { Invalid { issues } => Invalid { issues: issues.clone() }.render() }
+}
+
+priv fn id(o: Ontology, name: str) -> TypeId { o.type_id(name) ?? TypeId { n: 999 } }
+
+test "a search for a parent covers its subtypes, and nothing else" {
+    let o = company()?
+    let org = o.covers(id(o, "Organization"))
+    assert org.contains(id(o, "Organization"))
+    assert org.contains(id(o, "Company"))
+    assert org.contains(id(o, "Unit"))
+    assert !org.contains(id(o, "Person"))
+    assert !org.contains(id(o, "Agent"))
+    assert o.is_a(id(o, "Company"), id(o, "Agent"))
+    assert !o.is_a(id(o, "Agent"), id(o, "Company"))
+    assert o.covers_names(["Company", "Paragraph"])?.members().len() == 2
+}
+
+test "an unknown type name is an error, not an empty set" {
+    let o = company()?
+    let got = try { let _ = o.covers_names(["Compny"])?; "" } catch { UnknownName { name } => name.clone() }
+    assert got == "Compny"
+}
+
+test "an inverse name is the same relation read backwards" {
+    let o = company()?
+    let .Some(forward) = o.step("works_at") else { assert false; return }
+    let .Some(back) = o.step("employs") else { assert false; return }
+    assert forward.relation == back.relation
+    assert forward.direction is .Out
+    assert back.direction is .In
+    let .Some(knows) = o.step("knows") else { assert false; return }
+    assert knows.direction is .Both
+    assert o.step("hires") is .None
+}
+
+test "properties and rules are inherited" {
+    let o = company()?
+    let .Some(name) = o.property_id("name") else { assert false; return }
+    let .Some(company_info) = o.node(id(o, "Company")) else { assert false; return }
+    let inherited = false
+    for s in company_info.slots {
+        if s.property == name { inherited = s.required }
+    }
+    assert inherited
+    assert company_info.slots.len() == 2
+}
+
+test "a relation accepts the subtypes of its declared types" {
+    let o = company()?
+    let .Some(step) = o.step("works_at") else { assert false; return }
+    let .Some(r) = o.relation(step.relation) else { assert false; return }
+    assert r.to_types.contains(id(o, "Unit"))
+    assert !r.to_types.contains(id(o, "Person"))
+    assert r.weight == 1.5
+}
+
+test "a diamond counts each ancestor once" {
+    let next = Counters {}
+    let o = compile_first(Schema.parse("""
+        format = 1
+        [entity.D]
+        extends = ["B", "C"]
+        [entity.B]
+        extends = "A"
+        [entity.C]
+        extends = "A"
+        [entity.A]
+        properties.code = { type = "string", unique = true }
+        """)?, mut next)?
+    let .Some(d) = o.node(id(o, "D")) else { assert false; return }
+    assert d.ancestors.len() == 4
+    assert d.slots.len() == 1
+    assert d.slots[0].unique_in.len() == 1
+}
+
+test "numbers stay with names, and a number is never reused" {
+    let next = Counters {}
+    let first = compile_first(Schema.parse("format = 1\nentity.A = {}\nentity.B = {}\n")?, mut next)?
+    let second = compile(Schema.parse("format = 1\nentity.C = {}\nentity.B = {}\n")?, first.names(), mut next)?
+    assert id(second, "B") == id(first, "B")
+    assert id(second, "C").n == 2
+    let third = compile(Schema.parse("format = 1\nentity.A = {}\n")?, second.names(), mut next)?
+    assert id(third, "A").n == 3
+    assert next.types == 4
+}
+
+test "a refused schema takes no numbers" {
+    let next = Counters {}
+    let refused = false
+    try {
+        let _ = compile_first(Schema.parse("format = 1\nentity.A = {}\nrelation.r = { from = \"A\", to = \"X\" }\n")?, mut next)?
+    } catch { Invalid { .. } => { refused = true } }
+    assert refused
+    assert next == Counters {}
+}
+
+test "every problem is reported at once, with its place" {
+    let got = problems("""
+        [entity.A]
+        extends = "Missing"
+        [entity.B]
+        extends = "A"
+        color = "red"
+        [relation.r]
+        from = "A"
+        to = "B"
+        weight = -1
+        """)
+    assert got.contains("entity.B.color")
+    assert got.contains("relation.r.weight")
+    assert problems("entity.A = { extends = \"Missing\" }").contains("Missing is not a declared type")
+}
+
+test "contradictions in a schema are refused" {
+    assert problems("entity.A = { extends = \"B\" }\nentity.B = { extends = \"C\" }\nentity.C = { extends = \"B\" }").contains("makes a loop")
+    assert problems("entity.A = { extends = \"A\" }").contains("A extends A")
+    assert problems("entity.A = {}\npassage.P = { extends = \"A\" }").contains("can't extend")
+    assert problems("entity.A = {}\npassage.A = {}").contains("declared twice")
+    assert problems("entity.A = { properties.x = \"int\" }\nentity.B = { properties.x = \"text\" }").contains("One name has one meaning")
+    assert problems("entity.A = { properties.source = \"text\" }").contains("every record already has")
+    assert problems("entity.A = {}\nrelation.r = { from = \"A\", to = \"A\", min_out = 3, max_out = 2 }").contains("larger than max_out")
+    assert problems("entity.A = {}\nrelation.r = { from = \"A\", to = \"A\", inverse = \"r\" }").contains("already the name")
+    assert problems("entity.A = {}\nentity.B = {}\nrelation.r = { from = \"A\", to = \"B\", chain = true }").contains("second step")
+    assert problems("entity.A = {}\nentity.B = {}\nrelation.r = { from = \"A\", to = \"B\", symmetric = true }").contains("same types")
+    assert problems("entity.A = {}\nrelation.r = { from = \"A\", to = [] }").contains("at least one type")
+    assert problems("entity.A = { properties.x = { type = \"text\", unique = true } }").contains("is not possible")
+    assert problems("entity.\"a b\" = {}").contains("not a valid name")
+}
+
+test "the format line is needed" {
+    let got = try { let _ = Schema.parse("entity.A = {}")?; "" } catch { Invalid { issues } => issues[0].path.clone() }
+    assert got == "format"
+}
+
+test "sets agree with a plain list" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let a: Vec<TypeId> = []
+        let b: Vec<TypeId> = []
+        for _ in 0..t.uint_span(0, 12) { a.push(TypeId { n: t.uint_span(0, 200).to_u32() }) }
+        for _ in 0..t.uint_span(0, 12) { b.push(TypeId { n: t.uint_span(0, 200).to_u32() }) }
+        let sa = TypeSet.of(a)
+        let sb = TypeSet.of(b)
+        let both = TypeSet.of(a)
+        both.add_all(sb)
+        let ok = true
+        let shared = false
+        let inside = true
+        for n in 0u32..210 {
+            let x = TypeId { n }
+            if sa.contains(x) != a.contains(x) { ok = false }
+            if both.contains(x) != (a.contains(x) || b.contains(x)) { ok = false }
+            if a.contains(x) && b.contains(x) { shared = true }
+            if a.contains(x) && !b.contains(x) { inside = false }
+        }
+        ok && sa.meets(sb) == shared && sa.within(sb) == inside && TypeSet.of(sa.members()).within(sa)
+    }
+}

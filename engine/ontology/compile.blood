@@ -1,0 +1,520 @@
+/// Turns a schema into the form that the engine reads: numbers for every name, the full set of
+/// ancestors and descendants per type, and the types that each relation accepts.
+///
+/// There is no reasoner. Everything here is worked out once, when the ontology is deployed.
+namespace norma.ontology
+
+/// A property that a type has, declared by itself or by an ancestor. Rules add up: if any
+/// declaring type requires the property, it is required.
+@derive(Eq, Show)
+pub struct Slot {
+    pub property: PropertyId
+    pub required: bool
+    /// The declaring types within which a value may appear once. Usually none or one.
+    pub unique_in: Vec<TypeId>
+}
+
+/// A property. Its name means the same thing on every type and relation.
+@derive(Eq, Show)
+pub struct PropertyInfo {
+    pub id: PropertyId
+    pub name: str
+    pub value: ValueType
+    pub many: bool
+    pub text: TextOptions
+}
+
+pub struct NodeInfo {
+    pub id: TypeId
+    pub name: str
+    pub kind: NodeKind
+    pub is_abstract: bool
+    /// This type and every type above it, in rising order.
+    pub ancestors: Vec<TypeId>
+    /// This type and every type below it, in rising order.
+    pub descendants: Vec<TypeId>
+    pub slots: Vec<Slot>
+}
+
+pub struct RelationInfo {
+    pub id: RelationId
+    pub name: str
+    /// Empty if there is none.
+    pub inverse: str
+    pub symmetric: bool
+    pub chain: bool
+    pub weight: f64
+    /// Every type that may stand at the source, subtypes included.
+    pub from_types: TypeSet
+    /// Every type that may stand at the destination, subtypes included.
+    pub to_types: TypeSet
+    pub outgoing: Count
+    pub incoming: Count
+    pub slots: Vec<Slot>
+}
+
+/// Which way to read a stored relation.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    /// From source to destination.
+    Out
+    /// From destination to source, as an inverse name asks.
+    In
+    /// Either way, for a symmetric relation.
+    Both
+}
+
+/// A relation name as a query uses it.
+@derive(Copy, Eq, Show)
+pub struct Step {
+    pub relation: RelationId
+    pub direction: Direction
+}
+
+/// A compiled ontology. It never changes. A new version is a new value.
+pub struct Ontology {
+    pub schema: Schema
+    pub nodes: Vec<NodeInfo>
+    pub relations: Vec<RelationInfo>
+    pub properties: Vec<PropertyInfo>
+    priv type_at: Map<str, u64>
+    priv relation_at: Map<str, u64>
+    priv property_at: Map<str, u64>
+    /// Position plus one by number. Zero means that this version lacks the number.
+    priv type_pos: Vec<u32>
+    priv relation_pos: Vec<u32>
+    priv property_pos: Vec<u32>
+}
+
+/// A name that the ontology doesn't have.
+@derive(Eq, Show)
+pub struct UnknownName {
+    pub name: str
+}
+
+/// The most ancestor pairs one ontology may have. It bounds memory for very deep hierarchies.
+pub const MAX_CLOSURE: u64 = 4_000_000
+
+priv fn node_path(n: NodeType) -> str {
+    match n.kind {
+        .Entity => dotted("entity", n.name),
+        .Passage => dotted("passage", n.name),
+    }
+}
+
+priv fn put_pos(mut table: Vec<u32>, n: u32, at: u64) {
+    while table.len() <= n.to_u64() { table.push(0) }
+    table[n.to_u64()] = at.to_u32() + 1
+}
+
+priv fn read_pos(table: Vec<u32>, n: u32) -> Option<u64> {
+    if n.to_u64() >= table.len() { return .None }
+    let p: u32 = table[n.to_u64()]
+    if p == 0 { .None } else { .Some(p.to_u64() - 1) }
+}
+
+/// Compiles a schema. `known` holds the numbers of the version it replaces, and `next` the
+/// namespace's counters. New names take new numbers, and `next` moves on.
+///
+/// `next` changes only if the schema is valid.
+pub fn compile(move schema: Schema, known: Names, mut next: Counters) -> Ontology fails { Invalid } {
+    let issues: Vec<Issue> = []
+    let counters: Counters = next
+    if schema.nodes.len() > MAX_NODE_TYPES { report(mut issues, "", "has more than $MAX_NODE_TYPES types") }
+    if schema.relations.len() > MAX_RELATION_TYPES {
+        report(mut issues, "relation", "has more than $MAX_RELATION_TYPES relations")
+    }
+    if issues.len() > 0 { fail Invalid { issues } }
+
+    // Numbers for the types.
+    let type_at: Map<str, u64> = Map.new()
+    let type_pos: Vec<u32> = []
+    let ids: Vec<TypeId> = []
+    for i in 0..schema.nodes.len() {
+        let name = schema.nodes[i].name.clone()
+        if type_at.contains(name) {
+            report(mut issues, node_path(schema.nodes[i]), "is declared twice")
+        }
+        let id: TypeId = match known.types.lookup(name) {
+            .Some(have) => have,
+            .None => {
+                let fresh = TypeId { n: counters.types }
+                counters.types += 1
+                fresh
+            },
+        }
+        ids.push(id)
+        put_pos(mut type_pos, id.n, i)
+        type_at.insert(move name, i)
+    }
+
+    let parents = resolve_parents(schema, type_at, mut issues)
+    let order = parents_first(schema, parents, mut issues)
+    if issues.len() > 0 { fail Invalid { issues } }
+    let ancestors = close_upwards(ids, parents, order, mut issues)
+    if issues.len() > 0 { fail Invalid { issues } }
+
+    // Properties are shared by name, so the first declaration sets the meaning.
+    let properties: Vec<PropertyInfo> = []
+    let property_at: Map<str, u64> = Map.new()
+    let property_pos: Vec<u32> = []
+    for n in schema.nodes {
+        add_properties(n.properties, node_path(n), known, mut counters, mut properties, mut property_at, mut property_pos, mut issues)
+    }
+    for r in schema.relations {
+        let path = dotted("relation", r.name)
+        add_properties(r.properties, path, known, mut counters, mut properties, mut property_at, mut property_pos, mut issues)
+        for p in r.properties {
+            if p.unique { report(mut issues, "$path.properties.${p.name}", "can't be unique, because it is on a relation") }
+        }
+    }
+    if properties.len() > MAX_PROPERTIES { report(mut issues, "", "has more than $MAX_PROPERTIES properties") }
+    if issues.len() > 0 { fail Invalid { issues } }
+
+    let nodes: Vec<NodeInfo> = []
+    for i in 0..schema.nodes.len() {
+        let slots: Vec<Slot> = []
+        for a in ancestors[i] {
+            let .Some(at) = read_pos(type_pos, a.n) else { continue }
+            merge_slots(schema.nodes[at].properties, a, properties, property_at, mut slots)
+        }
+        nodes.push(NodeInfo {
+            id: ids[i],
+            name: schema.nodes[i].name.clone(),
+            kind: schema.nodes[i].kind,
+            is_abstract: schema.nodes[i].is_abstract,
+            ancestors: ancestors[i].clone(),
+            descendants: [],
+            slots,
+        })
+    }
+    // Every ancestor pair read backwards. Going through types by rising number keeps each list sorted.
+    let sorted: Vec<TypeId> = ids.clone()
+    sorted.sort()
+    for id in sorted {
+        let .Some(i) = read_pos(type_pos, id.n) else { continue }
+        for a in ancestors[i] {
+            let .Some(at) = read_pos(type_pos, a.n) else { continue }
+            nodes[at].descendants.push(id)
+        }
+    }
+
+    let relations: Vec<RelationInfo> = []
+    let relation_at: Map<str, u64> = Map.new()
+    let relation_pos: Vec<u32> = []
+    for r in schema.relations {
+        let path = dotted("relation", r.name)
+        if relation_at.contains(r.name) { report(mut issues, path, "is declared twice, or is also an inverse name") }
+        let at: u64 = relations.len()
+        let id: RelationId = match known.relations.lookup(r.name) {
+            .Some(have) => have,
+            .None => {
+                let fresh = RelationId { n: counters.relations }
+                counters.relations += 1
+                fresh
+            },
+        }
+        put_pos(mut relation_pos, id.n, at)
+        relation_at.insert(r.name.clone(), at)
+        if r.inverse.len() > 0 {
+            if relation_at.contains(r.inverse) {
+                report(mut issues, dotted(path, "inverse"), "${r.inverse} is already the name of a relation or an inverse")
+            }
+            relation_at.insert(r.inverse.clone(), at)
+        }
+        relations.push(compile_relation(r, id, path, nodes, type_at, properties, property_at, mut issues))
+    }
+    if issues.len() > 0 { fail Invalid { issues } }
+    next = counters
+    Ontology { schema, nodes, relations, properties, type_at, relation_at, property_at, type_pos, relation_pos, property_pos }
+}
+
+/// The first version of an ontology, in a namespace that has none.
+pub fn compile_first(move schema: Schema, mut next: Counters) -> Ontology fails { Invalid } {
+    compile(move schema, Names {}, mut next)?
+}
+
+priv fn resolve_parents(schema: Schema, type_at: Map<str, u64>, mut issues: Vec<Issue>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for n in schema.nodes {
+        let mine: Vec<u64> = []
+        for p in n.extends {
+            match type_at.lookup(p) {
+                .None => report(mut issues, dotted(node_path(n), "extends"), "$p is not a declared type"),
+                .Some(at) => {
+                    if schema.nodes[at].kind != n.kind {
+                        report(mut issues, dotted(node_path(n), "extends"), "an entity can't extend a passage, or the other way round: $p")
+                    }
+                    mine.push(at)
+                },
+            }
+        }
+        out.push(move mine)
+    }
+    out
+}
+
+/// Every type after all of its parents. A type that never becomes free is on or below a loop.
+priv fn parents_first(schema: Schema, parents: Vec<Vec<u64>>, mut issues: Vec<Issue>) -> Vec<u64> {
+    let waiting: Vec<u64> = []
+    let children: Vec<Vec<u64>> = []
+    for p in parents {
+        waiting.push(p.len())
+        children.push([])
+    }
+    let order: Vec<u64> = []
+    for i in 0..parents.len() {
+        for p in parents[i] { children[p].push(i) }
+        if waiting[i] == 0 { order.push(i) }
+    }
+    let done: u64 = 0
+    while done < order.len() {
+        let at: u64 = order[done]
+        done += 1
+        for c in children[at] {
+            waiting[c] -= 1
+            if waiting[c] == 0 { order.push(c) }
+        }
+    }
+    if order.len() < parents.len() {
+        // Walk up through blocked parents until a type repeats. The walk can't end, because every
+        // blocked type has a blocked parent.
+        let at: u64 = 0
+        while waiting[at] == 0 { at += 1 }
+        let seen: Vec<u64> = []
+        while !seen.contains(at) {
+            seen.push(at)
+            let up: u64 = at
+            for p in parents[at] {
+                if waiting[p] > 0 { up = p }
+            }
+            at = up
+        }
+        let text: str = schema.nodes[at].name.clone()
+        let on: bool = false
+        for s in seen {
+            if s == at { on = true }
+            else if on {
+                text.push(" extends ")
+                text.push(schema.nodes[s].name)
+            }
+        }
+        text.push(" extends ")
+        text.push(schema.nodes[at].name)
+        report(mut issues, dotted(node_path(schema.nodes[at]), "extends"), "makes a loop: $text")
+    }
+    order
+}
+
+/// The sorted ancestors of every type, itself included.
+priv fn close_upwards(ids: Vec<TypeId>, parents: Vec<Vec<u64>>, order: Vec<u64>, mut issues: Vec<Issue>) -> Vec<Vec<TypeId>> {
+    let out: Vec<Vec<TypeId>> = []
+    for _ in ids { out.push([]) }
+    let pairs: u64 = 0
+    for i in order {
+        let all: Vec<TypeId> = [ids[i]]
+        for p in parents[i] {
+            for a in out[p] { all.push(a) }
+        }
+        all.sort()
+        let mine: Vec<TypeId> = []
+        for a in all {
+            if mine.len() == 0 || mine[mine.len() - 1] != a { mine.push(a) }
+        }
+        pairs += mine.len()
+        if pairs > MAX_CLOSURE {
+            report(mut issues, "", "the type hierarchy is too deep: over $MAX_CLOSURE pairs of type and ancestor")
+            return out
+        }
+        out[i] = move mine
+    }
+    out
+}
+
+priv fn add_properties(
+    list: Vec<Property>, path: str, known: Names, mut counters: Counters,
+    mut properties: Vec<PropertyInfo>, mut property_at: Map<str, u64>, mut property_pos: Vec<u32>,
+    mut issues: Vec<Issue>,
+) {
+    for p in list {
+        let here = "$path.properties.${p.name}"
+        if is_reserved(p.name) {
+            report(mut issues, here, "is the name of a field that every record already has")
+            continue
+        }
+        if property_at.lookup(p.name) is .Some(at) {
+            let first: view PropertyInfo = properties[at]
+            if first.value != p.value || first.many != p.many {
+                report(mut issues, here, "has another type than the property of the same name on another type. One name has one meaning")
+            } else if first.text != p.text {
+                report(mut issues, here, "has another weight or language than the property of the same name on another type")
+            }
+            continue
+        }
+        let id: PropertyId = match known.properties.lookup(p.name) {
+            .Some(have) => have,
+            .None => {
+                let fresh = PropertyId { n: counters.properties }
+                counters.properties += 1
+                fresh
+            },
+        }
+        put_pos(mut property_pos, id.n, properties.len())
+        property_at.insert(p.name.clone(), properties.len())
+        properties.push(PropertyInfo { id, name: p.name.clone(), value: p.value.clone(), many: p.many, text: p.text.clone() })
+    }
+}
+
+/// Adds what one declaring type says about its properties.
+priv fn merge_slots(list: Vec<Property>, owner: TypeId, properties: Vec<PropertyInfo>, property_at: Map<str, u64>, mut slots: Vec<Slot>) {
+    for p in list {
+        let .Some(at) = property_at.lookup(p.name) else { continue }
+        let id: PropertyId = properties[at].id
+        let found: Option<u64> = .None
+        for i in 0..slots.len() {
+            if slots[i].property == id { found = .Some(i) }
+        }
+        let i: u64 = match found {
+            .Some(i) => i,
+            .None => {
+                slots.push(Slot { property: id, required: false, unique_in: [] })
+                slots.len() - 1
+            },
+        }
+        if p.required { slots[i].required = true }
+        if p.unique { slots[i].unique_in.push(owner) }
+    }
+}
+
+priv fn accepted(names: Vec<str>, path: str, nodes: Vec<NodeInfo>, type_at: Map<str, u64>, mut issues: Vec<Issue>) -> TypeSet {
+    let out = TypeSet.new()
+    if names.len() == 0 { report(mut issues, path, "needs at least one type") }
+    for name in names {
+        match type_at.lookup(name) {
+            .None => report(mut issues, path, "$name is not a declared type"),
+            .Some(at) => {
+                for d in nodes[at].descendants { out.insert(d) }
+            },
+        }
+    }
+    out
+}
+
+priv fn check_count(c: Count, side: str, path: str, mut issues: Vec<Issue>) {
+    let .Some(max) = c.max else { return }
+    if max == 0 { report(mut issues, "$path.max_$side", "must be at least 1") }
+    else if c.min > max { report(mut issues, "$path.min_$side", "is larger than max_$side") }
+}
+
+priv fn compile_relation(
+    r: RelationType, id: RelationId, path: str, nodes: Vec<NodeInfo>, type_at: Map<str, u64>,
+    properties: Vec<PropertyInfo>, property_at: Map<str, u64>, mut issues: Vec<Issue>,
+) -> RelationInfo {
+    let before: u64 = issues.len()
+    let from_types = accepted(r.from_types, dotted(path, "from"), nodes, type_at, mut issues)
+    let to_types = accepted(r.to_types, dotted(path, "to"), nodes, type_at, mut issues)
+    let resolved: bool = issues.len() == before
+    check_count(r.outgoing, "out", path, mut issues)
+    check_count(r.incoming, "in", path, mut issues)
+    if r.symmetric {
+        if resolved && !(from_types.within(to_types) && to_types.within(from_types)) {
+            report(mut issues, dotted(path, "symmetric"), "needs the same types in from and to")
+        }
+        if r.inverse.len() > 0 { report(mut issues, dotted(path, "inverse"), "is not possible on a symmetric relation, which already reads the same both ways") }
+        if r.incoming.min > 0 || r.incoming.max is .Some(_) { report(mut issues, path, "is symmetric, so use min_out and max_out. They count relations on either side") }
+    }
+    if r.chain && resolved && !from_types.meets(to_types) {
+        report(mut issues, dotted(path, "chain"), "can never take a second step, because no type is allowed in both from and to")
+    }
+    let slots: Vec<Slot> = []
+    merge_slots(r.properties, TypeId { n: 0 }, properties, property_at, mut slots)
+    RelationInfo {
+        id, name: r.name.clone(), inverse: r.inverse.clone(), symmetric: r.symmetric, chain: r.chain,
+        weight: r.weight, from_types, to_types, outgoing: r.outgoing, incoming: r.incoming, slots,
+    }
+}
+
+// Lookups. All take constant time, except those that build a set.
+
+pub fn Ontology.type_id(o: Ontology, name: str) -> Option<TypeId> {
+    match o.type_at.lookup(name) {
+        .Some(at) => .Some(o.nodes[at].id),
+        .None => .None,
+    }
+}
+
+pub fn Ontology.node(o: Ontology, id: TypeId) -> Option<view NodeInfo> {
+    match read_pos(o.type_pos, id.n) {
+        .Some(at) => o.nodes.get_view(at),
+        .None => .None,
+    }
+}
+
+pub fn Ontology.relation(o: Ontology, id: RelationId) -> Option<view RelationInfo> {
+    match read_pos(o.relation_pos, id.n) {
+        .Some(at) => o.relations.get_view(at),
+        .None => .None,
+    }
+}
+
+pub fn Ontology.property(o: Ontology, id: PropertyId) -> Option<view PropertyInfo> {
+    match read_pos(o.property_pos, id.n) {
+        .Some(at) => o.properties.get_view(at),
+        .None => .None,
+    }
+}
+
+pub fn Ontology.property_id(o: Ontology, name: str) -> Option<PropertyId> {
+    match o.property_at.lookup(name) {
+        .Some(at) => .Some(o.properties[at].id),
+        .None => .None,
+    }
+}
+
+/// The relation behind a name, and the way to read it. An inverse name gives the same stored
+/// relation, read from destination to source.
+pub fn Ontology.step(o: Ontology, name: str) -> Option<Step> {
+    let .Some(at) = o.relation_at.lookup(name) else { return .None }
+    let r: view RelationInfo = o.relations[at]
+    let direction: Direction = if r.symmetric { .Both } else if r.name == name { .Out } else { .In }
+    .Some(Step { relation: r.id, direction })
+}
+
+/// Whether `t` is `ancestor` or one of its subtypes.
+pub fn Ontology.is_a(o: Ontology, t: TypeId, ancestor: TypeId) -> bool {
+    let .Some(n) = o.node(t) else { return false }
+    let lo: u64 = 0
+    let hi: u64 = n.ancestors.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if n.ancestors[mid] < ancestor { lo = mid + 1 } else { hi = mid }
+    }
+    lo < n.ancestors.len() && n.ancestors[lo] == ancestor
+}
+
+/// The types that a search for `t` covers: itself and every subtype.
+pub fn Ontology.covers(o: Ontology, t: TypeId) -> TypeSet {
+    match o.node(t) {
+        .Some(n) => TypeSet.of(n.descendants),
+        .None => TypeSet.new(),
+    }
+}
+
+/// The types that a search for any of these names covers.
+pub fn Ontology.covers_names(o: Ontology, names: [str]) -> TypeSet fails { UnknownName } {
+    let out = TypeSet.new()
+    for name in names {
+        let .Some(id) = o.type_id(name) else { fail UnknownName { name: name.clone() } }
+        out.add_all(o.covers(id))
+    }
+    out
+}
+
+/// Every name with its number, to compile the next version with.
+pub fn Ontology.names(o: Ontology) -> Names {
+    let out = Names {}
+    for n in o.nodes { out.types.insert(n.name.clone(), n.id) }
+    for r in o.relations { out.relations.insert(r.name.clone(), r.id) }
+    for p in o.properties { out.properties.insert(p.name.clone(), p.id) }
+    out
+}
