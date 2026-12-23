@@ -1,0 +1,94 @@
+/// A root that holds nothing but its own history: the number of every commit that led to it, oldest
+/// first, and padding up to a realistic size. A commit that vanished, landed twice or was overwritten
+/// by a replaced writer is then plain to see.
+namespace norma.verify.commits
+
+/// One number for commit `n` of a writer. Claims of the root count as commits.
+pub fn commit_no(writer: u64, n: u64) -> u64 { (writer << 40) | n }
+
+priv fn push_u64(mut v: Vec<u8>, x: u64) { for i in 0..8u64 { v.push(((x >> (8 * i)) & 255).to_u8()) } }
+
+pub fn encode(commits: [u64], size: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(std.num.max(size, commits.len() * 8 + 8))
+    push_u64(mut v, commits.len())
+    for c in commits { push_u64(mut v, c) }
+    while v.len() < size { v.push(0) }
+    v
+}
+
+pub fn decode(b: [u8]) -> Option<Vec<u64>> {
+    if b.len() < 8 { return .None }
+    let n: u64 = std.bytes.load_u64_le(b, 0)
+    if n > (b.len() - 8) / 8 { return .None }
+    .Some(std.Vec.from_fn(n) { i => std.bytes.load_u64_le(b, 8 + 8 * i) })
+}
+
+/// The hash of a history that `h` stands for, with one more commit.
+@overflow(wrap)
+pub fn chain(h: u64, commit: u64) -> u64 { std.hash.wymix(h ^ 0x9e37_79b9_7f4a_7c15, commit + 0x0000_0100_0000_01b3) }
+
+pub fn hash_all(commits: [u64]) -> u64 {
+    let h: u64 = 1
+    for c in commits { h = chain(h, c) }
+    h
+}
+
+/// A history that somebody saw, or was told had been stored, between two moments.
+@derive(Copy, Eq, Show)
+pub struct Sight {
+    pub from_ns: i64,
+    pub to_ns: i64,
+    pub len: u64,
+    pub hash: u64,
+}
+
+/// What one writer knows at the end.
+pub struct Log {
+    pub confirmed: Vec<u64>,
+    /// Commits whose outcome the writer never learned.
+    pub open: Vec<u64>,
+    /// Commits that another writer's commit has replaced for good.
+    pub lost: Vec<u64>,
+    pub sights: Vec<Sight>,
+    /// How long each confirmed root write took, retries included.
+    pub took_ns: Vec<i64>,
+    pub in_doubt: u64,
+    pub landed_unseen: u64,
+}
+
+pub fn Log.new() -> Log { Log { confirmed: [], open: [], lost: [], sights: [], took_ns: [], in_doubt: 0, landed_unseen: 0 } }
+
+/// Everything that is wrong with `end`, given what the writers saw.
+pub fn judge(end: [u64], logs: [Log]) -> Vec<str> {
+    let bad: Vec<str> = []
+    let times: Map<u64, u64> = Map.new()
+    for c in end { times.insert(c, (times.get(c) ?? 0) + 1) }
+    for c in end { if (times.get(c) ?? 0) > 1 { bad.push("commit $c landed twice") } }
+    for l in logs {
+        for c in l.confirmed { if !times.contains(c) { bad.push("confirmed commit $c is gone") } }
+        for c in l.lost { if times.contains(c) { bad.push("commit $c landed after its writer was replaced") } }
+    }
+    let hashes: Vec<u64> = [1]
+    for i in 0..end.len() { hashes.push(chain(hashes[i], end[i])) }
+    let all: Vec<Sight> = []
+    for l in logs {
+        for s in l.sights {
+            if s.len > end.len() || hashes[s.len] != s.hash { bad.push("a history of ${s.len} commits was seen that isn't the start of the last one") }
+            all.push(s)
+        }
+    }
+    // Whoever looks after somebody else has finished looking must see at least as much.
+    let ends: Vec<Sight> = all.clone()
+    all.sort_by { a, b => std.Ord.cmp(a.from_ns, b.from_ns) }
+    ends.sort_by { a, b => std.Ord.cmp(a.to_ns, b.to_ns) }
+    let most: u64 = 0
+    let i: u64 = 0
+    for s in all {
+        while i < ends.len() && ends[i].to_ns < s.from_ns {
+            most = std.num.max(most, ends[i].len)
+            i += 1
+        }
+        if s.len < most { bad.push("a read returned ${s.len} commits after $most had been seen") }
+    }
+    bad
+}

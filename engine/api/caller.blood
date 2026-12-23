@@ -26,6 +26,7 @@ priv fn bit_of(r: Right) -> u16 {
 pub fn Rights.has(s: Rights, r: Right) -> bool { (s.bits & bit_of(r)) != 0 }
 pub fn Rights.with(s: Rights, r: Right) -> Rights { Rights { bits: s.bits | bit_of(r) } }
 pub fn Rights.both(a: Rights, b: Rights) -> Rights ensures { r => (r.bits & ~a.bits) == 0 && (r.bits & ~b.bits) == 0 } { Rights { bits: a.bits & b.bits } }
+pub fn Rights.none() -> Rights { Rights {} }
 pub fn Rights.all() -> Rights { Rights { bits: 1023 } }
 pub fn Rights.names(s: Rights) -> Vec<str> {
     let out: Vec<str> = []

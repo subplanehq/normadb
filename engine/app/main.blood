@@ -1,0 +1,112 @@
+/// The program.
+///
+///     normadb run FILE            starts the engine and the worker, and restarts them after a crash
+///     normadb engine FILE         HTTP, queries and commits
+///     normadb check FILE          checks the configuration and the storage
+///     normadb new-key             makes an API key, and its digest for the configuration file
+///
+/// FILE is described in config.blood. Storage credentials come from `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
+namespace norma.app
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("normadb: $line") }
+
+priv const USAGE: str = "usage: normadb run|engine|check FILE, or normadb new-key"
+
+/// What the command line asks for.
+pub struct Args {
+    pub role: str,
+    pub file: str = "",
+    /// The supervisor's process number.
+    pub parent: Option<i32> = .None,
+    pub after_crash: bool = false,
+}
+
+pub fn read_args(all: [str]) -> Option<Args> {
+    if all.len() == 0 { return .None }
+    let a: Args = Args { role: all[0].clone() }
+    let i: u64 = 1
+    while i < all.len() {
+        if all[i] == "--after-crash" {
+            a.after_crash = true
+        } else if all[i] == "--supervised-by" && i + 1 < all.len() {
+            i += 1
+            a.parent = .Some((try std.num.parse_i32(all[i])).ok()?)
+        } else if a.file.is_empty() && !all[i].starts_with("--") {
+            a.file = all[i].clone()
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    let known: bool = match a.role { "run" | "engine" | "worker" | "check" => !a.file.is_empty(), "new-key" => a.file.is_empty(), _ => false }
+    if known { .Some(a) } else { .None }
+}
+
+priv fn load(file: str) -> Option<Config> needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = try { std.text.from_utf8_lossy(std.sys.Fs.read(file)?) } catch {
+        _ => { say("can't read $file"); return .None },
+    }
+    try { .Some(Config.parse(text)?) } catch {
+        Wrong { problems } => {
+            for p in problems { say("$file: $p") }
+            .None
+        },
+    }
+}
+
+priv fn s3_config(c: Config) -> norma.store.S3Config needs { std.sys.Env } {
+    norma.store.S3Config {
+        endpoint: c.endpoint.clone(), bucket: c.bucket.clone(), area: c.area.clone(), path_style: c.path_style,
+        who: norma.store.Credentials {
+            access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+            secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "",
+            token: std.sys.Env.var("AWS_SESSION_TOKEN") ?? "",
+        },
+    }
+}
+
+/// Refuses storage that would break commits or keep purged data. Retries while it doesn't answer,
+/// because after a power cut the storage may start later than this program.
+priv fn storage_ok() -> bool needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Stdio } {
+    for left in 0..60u64 {
+        let scratch: str = "norma-check/d/0/${norma.core.Timer.random().to_hex()}"
+        let problem: str = try { norma.store.check_bucket(scratch)?; return true } catch {
+            norma.store.Unfit.Versioned => { say("the bucket has versioning, so a purge couldn't delete data. Use a bucket without it"); return false },
+            norma.store.Unfit.Locked => { say("the bucket has Object Lock, so a purge couldn't delete data. Use a bucket without it"); return false },
+            norma.store.Unfit.Wrong { what } => { say("the storage can't be used safely: $what"); return false },
+            norma.core.StoreError.Denied { detail } => { say("the storage refused the credentials: $detail"); return false },
+            norma.core.StoreError.Missing => { say("the bucket doesn't exist"); return false },
+            norma.store.Unfit.Unclear { what } => what.clone(),
+            norma.core.StoreError.Unknown { detail } => detail.clone(),
+            norma.core.StoreError.NotApplied { detail } => detail.clone(),
+            norma.core.StoreError.Damaged { detail } => detail.clone(),
+            norma.core.StoreError.Refused => "a condition was refused",
+        }
+        say("waiting for the storage: $problem")
+        norma.core.Timer.sleep_ns(std.num.min(5, 1 + left.to_i64()) * 1_000_000_000)
+    }
+    say("the storage doesn't answer")
+    false
+}
+
+priv fn new_key() -> u8 needs { norma.core.Timer, std.sys.Stdio } {
+    let key: str = "norma_${norma.core.Timer.random().to_hex()}${norma.core.Timer.random().to_hex()}"
+    let digest: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key)))
+    std.sys.Stdio.write_out("key, for the client:         $key\n") ?? ()
+    std.sys.Stdio.write_out("digest, for the config file: $digest\n") ?? ()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, norma.core.Timer.Live } {
+        let .Some(a) = read_args(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if a.role == "new-key" { return new_key() }
+        let .Some(c) = load(a.file) else { return norma.supervisor.EXIT_FATAL }
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), norma.store.S3(s3_config(c)) } {
+            if !storage_ok() { return norma.supervisor.EXIT_FATAL }
+            say("the storage is fit for use")
+            0
+        }
+    }
+}

@@ -1,0 +1,12 @@
+/// A command line program for schema files. It works on files only, and never on a live namespace,
+/// so an imported ontology is always reviewed before anyone deploys it. See `docs/ontology.md`.
+Package {
+    name: "norma.ontology_tool"
+    version: "0.1.0"
+    entry: "norma.ontology_tool.main"
+    caps: [.Stdio, .Env, .Fs]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../core" } }
+        Dep { name: "norma.ontology", source: .Path { path: "../ontology" } }
+    ]
+}

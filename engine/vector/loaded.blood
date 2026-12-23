@@ -1,0 +1,177 @@
+/// What a query needs to know about one vector space of a snapshot: where every cluster's records
+/// lie, which of them are hidden, and the centres for routing. It holds no codes and no vectors.
+namespace norma.vector
+
+/// One run of a cluster.
+@derive(Copy)
+pub struct Piece {
+    /// Place in `Loaded.codes`.
+    pub part: u32
+    pub count: u32
+    /// Blocks before it in its part, for the hidden lanes.
+    pub first_block: u32
+    pub bytes: norma.core.Section
+}
+
+pub struct LoadedCodes {
+    pub object: norma.core.ObjectRef
+    pub job: norma.core.JobNo
+    pub seed: u64
+    /// A bit per entry of the part.
+    pub dead: Vec<u32>
+}
+
+pub struct LoadedRows {
+    pub object: norma.core.ObjectRef
+    pub dir: RowsDir
+    pub numbers: Numbers
+    pub mask: norma.core.RecordSet
+}
+
+pub struct Loaded {
+    pub space: norma.core.VectorSpace
+    pub width: u64
+    /// In rising order of number. The other fields about clusters are in the same order.
+    pub clusters: Vec<norma.core.ClusterNo>
+    /// Centres as 8-bit rows, which is enough to choose clusters.
+    pub routes: std.bytes.Bytes
+    pub pieces: Vec<Vec<Piece>>
+    pub live: Vec<u32>
+    pub codes: Vec<LoadedCodes>
+    /// A live record is in exactly one of these, and in the others it is masked.
+    pub middle: Vec<LoadedRows>
+    pub exact: Vec<LoadedRows>
+}
+
+/// Runs a checked read of a section without copying it.
+priv fn with_section<R>(ns: str, object: norma.core.ObjectRef, s: norma.core.Section, f: |[u8]| -> R) -> R needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let held = norma.core.Blocks.section(ns, object, s)?
+    let out = held.with { bytes => f(bytes.view_of()) }
+    Shared.release(move held)
+    out
+}
+
+/// Copies a small section.
+priv fn section(ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Vec<u8> needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    with_section(ns, object, s) { b => b.to_vec() }?
+}
+
+priv fn mask_of(ns: str, p: norma.core.Part) -> Vec<norma.core.RecNo> needs { norma.core.Blocks } fails { norma.core.IndexError, norma.core.Damaged } {
+    let .Some(m) = p.mask else { return [] }
+    let held = norma.core.Blocks.whole(ns, m)?
+    let bytes = held.with { b => b.clone() }
+    Shared.release(move held)
+    let recs: Vec<norma.core.RecNo> = norma.core.decode_object(.Page, bytes)?
+    recs
+}
+
+/// Turns damage into the error that queries report.
+priv fn broken(d: norma.core.Damaged) -> norma.core.IndexError { .Damaged(norma.core.Damaged { what: d.what.clone() }) }
+
+pub fn load(view: norma.core.ShardView, space: norma.core.VectorSpace) -> Loaded needs { norma.core.Blocks } fails { norma.core.IndexError } requires space.dimensions > 0 && space.dimensions <= 16384 {
+    try { load_parts(view, space)? } catch {
+        norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what }),
+        norma.core.IndexError.Store(e) => fail .Store(e),
+        norma.core.IndexError.Damaged(d) => fail .Damaged(d),
+        norma.core.IndexError.TooLate => fail .TooLate,
+    }
+}
+
+priv fn load_parts(view: norma.core.ShardView, space: norma.core.VectorSpace) -> Loaded needs { norma.core.Blocks } fails { norma.core.IndexError, norma.core.Damaged } requires space.dimensions > 0 && space.dimensions <= 16384 {
+    let w = padded(space.dimensions)
+    let t = Targets.of(space, view.clusters, [])?
+    let n = t.numbers.len()
+    let routes = std.bytes.Bytes.with_capacity(n * (w + ROW_HEAD))
+    for i in 0..n { let c = t.centres.view_of()[i * w..(i + 1) * w]; push_row(.Int8, c, bias_of(c, .L2), mut routes) }
+    let out = Loaded { space: space.clone(), width: w, clusters: t.numbers.clone(), routes, pieces: [[] for _ in 0..n], live: Vec.filled(n, 0), codes: [], middle: [], exact: [] }
+    let ns = view.namespace_name
+    for i in 1..n { if out.clusters[i] == out.clusters[i - 1] { fail norma.core.Damaged { what: "a cluster is listed twice" } } }
+    for p in view.parts {
+        if p.space != space.name || p.shard != view.shard || !is_ours(p.kind) { continue }
+        let mask = mask_of(ns, p)?
+        if p.kind == .VectorCodes {
+            let d = open_codes(section(ns, p.object, p.directory)?)?
+            if d.width.to_u64() != w || d.distance != space.distance { fail norma.core.Damaged { what: "codes of another space" } }
+            // The index is only needed to find hidden records.
+            let dead = if mask.len() > 0 { dead_lanes(d, section(ns, p.object, d.index)?, mask)? } else { dead_lanes(d, [], [])? }
+            let first: u64 = 0
+            let at: u64 = 0
+            for r in d.runs {
+                let blocks = blocks_for(r.count.to_u64())
+                while at < n && out.clusters[at].n < r.cluster.n { at += 1 }
+                // A cluster that isn't in the snapshot has ended. Its records live elsewhere now.
+                if at < n && out.clusters[at] == r.cluster {
+                    let live: u32 = 0
+                    for k in 0..blocks { live += (used_lanes(r.count, k) & ~dead[first + k]).popcount() }
+                    if live > 0 {
+                        out.pieces[at].push(Piece { part: out.codes.len().to_u32(), count: r.count, first_block: first.to_u32(), bytes: r.bytes })
+                        out.live[at] += live
+                    }
+                }
+                first += blocks
+            }
+            out.codes.push(LoadedCodes { object: p.object, job: p.job, seed: d.seed, dead: move dead })
+        } else {
+            let d = open_rows(section(ns, p.object, p.directory)?)?
+            if d.width.to_u64() != w || d.distance != space.distance { fail norma.core.Damaged { what: "vectors of another space" } }
+            let numbers = Numbers.read(section(ns, p.object, d.index)?, d.count.to_u64(), false)?
+            for r in mask { if r.n >= norma.core.SET_RECORDS_MAX { fail norma.core.Damaged { what: "mask" } } }
+            let rows = LoadedRows { object: p.object, dir: move d, numbers: move numbers, mask: norma.core.RecordSet.of(mask) }
+            if p.kind == .VectorMiddle { out.middle.push(move rows) } else { out.exact.push(move rows) }
+        }
+    }
+    out
+}
+
+/// Place of a cluster in the table.
+pub fn Loaded.position(x: Loaded, c: norma.core.ClusterNo) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = x.clusters.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.clusters[mid].n < c.n { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < x.clusters.len() && x.clusters[lo] == c { .Some(lo) } else { .None }
+}
+
+/// Lanes of block `k` of a piece that hold a live record.
+@inline
+pub fn Loaded.live_lanes(x: Loaded, p: Piece, k: u64) -> u32 requires k < 134217728 {
+    used_lanes(p.count, k) & ~x.codes[p.part.to_u64()].dead[p.first_block.to_u64() + k]
+}
+
+/// Where the live row of a record is: the part's place in `layers`, and the row.
+@inline
+pub fn find_row(layers: [LoadedRows], r: norma.core.RecNo) -> Option<(u64, u64)> {
+    for i in 0..layers.len() {
+        if layers[i].numbers.find(r) is .Some(row) { if !layers[i].mask.contains(r) { return .Some((i, row)) } }
+    }
+    .None
+}
+
+/// Calls `f` with the stored row of every record that has one, and with the record's place in
+/// `recs`. Records next to each other in a page are read together.
+pub fn each_row(ns: str, layers: [LoadedRows], recs: [norma.core.RecNo], deadline: norma.core.Deadline, f: |u64, norma.core.Codec, [u8]| -> ()) needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
+    let i: u64 = 0
+    let pages: u64 = 0
+    while i < recs.len() {
+        let .Some((layer, row)) = find_row(layers, recs[i]) else { i += 1; continue }
+        if pages % 64 == 0 { deadline.check()? }
+        pages += 1
+        let part = layers[layer]
+        let size = part.dir.row_size()
+        let per = part.dir.page_rows.to_u64()
+        let (page, at) = part.dir.place(row)
+        let codec = part.dir.codec
+        let found: Vec<(u64, u64)> = [(i, at)]
+        let next = i + 1
+        while next < recs.len() {
+            let .Some((l, r)) = find_row(layers, recs[next]) else { break }
+            if l != layer || r / per != row / per { break }
+            found.push((next, r % per * size))
+            next += 1
+        }
+        with_section(ns, part.object, page) { b => for x in found { f(x.0, codec, b[x.1..x.1 + size]) } }?
+        i = next
+    }
+}
