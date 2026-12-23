@@ -4,6 +4,6 @@ Package {
     name: "norma.model"
     version: "0.1.0"
     entry: "norma.model.main"
-    caps: []
+    caps: [.Stdio, .Env]
     deps: [Dep { name: "verify", source: .Blood }]
 }

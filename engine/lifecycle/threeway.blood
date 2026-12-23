@@ -49,8 +49,6 @@ pub fn Fields.get(f: Fields, name: str) -> Option<norma.core.Field> {
     if at < f.all.len() && f.all[at].name == name { .Some(f.all[at].value.clone()) } else { .None }
 }
 
-pub fn Fields.view_of(f: Fields) -> view [Named] { f.all.view_of() }
-
 /// Every field name that any of the sides has, sorted.
 priv fn names_of(base: Fields, source: Fields, target: Fields) -> Vec<str> {
     let out: Vec<str> = []
