@@ -1,0 +1,46 @@
+namespace norma.core
+
+priv fn some_ref(n: u64) -> ObjectRef { ObjectRef.of(ObjectId { epoch: Epoch { n: 1 }, nonce: Id128 { hi: 1, lo: 1 }, n }, b"x") }
+
+priv fn busy_root() -> Root {
+    let r = Root.empty(Settings.new(false), Id128 { hi: 1, lo: 1 }, 0)
+    r.seq = Seq { n: 9 }
+    for n in 5u64..8 {
+        r.tail.push(TailEntry { branch: MAIN, seq: Seq { n }, rows: 0, data: .Stored(some_ref(n)) })
+    }
+    r
+}
+
+priv fn fold(folded: Vec<Seq>) -> JobCommit {
+    JobCommit { job: JobNo { n: 3 }, started: Seq { n: 7 }, branch: MAIN, base: .None, manifest: some_ref(50), folded: folded.clone(), next_job: 4, next_cluster: 6 }
+}
+
+test "a finished job swaps the manifest and drops only its tail entries" {
+    let r = busy_root()
+    assert r.apply_job(fold([Seq { n: 5 }, Seq { n: 6 }]))
+    assert r.tail.len() == 1
+    assert r.tail[0].seq.n == 7
+    assert r.counters.next_job == 4
+    assert r.counters.next_cluster == 6
+    let .Here(rows) = r.branches else { assert false; return }
+    assert rows[0].manifest == .Some(some_ref(50))
+    // The same job doesn't fit twice.
+    let after = r.clone()
+    assert !r.apply_job(fold([Seq { n: 5 }, Seq { n: 6 }]))
+    assert r == after
+}
+
+test "a job is refused after a purge, on another branch, or with a tail entry gone" {
+    let r = busy_root()
+    assert !r.apply_job(fold([Seq { n: 4 }]))
+    let c = fold([Seq { n: 5 }])
+    c.branch = BranchNo { n: 2 }
+    assert !r.apply_job(c)
+    r.purges.push(Purge {
+        no: Id128 { hi: 0, lo: 0 }, seq: Seq { n: 8 }, stage: .Started, count: 0, records: .Here([]), ids: .Here([]), key: Id128 { hi: 0, lo: 0 },
+        created: 0, reason: "", hidden: .None, completed: .None, left_without_link: 0, declared: [],
+    })
+    assert !r.apply_job(fold([Seq { n: 5 }]))
+    r.purges[0].seq = Seq { n: 7 }
+    assert r.apply_job(fold([Seq { n: 5 }]))
+}

@@ -1,0 +1,69 @@
+/// Background jobs, as the writer sees them. The worker area plans jobs, runs them in the worker
+/// process, checks what comes back, and prepares the new manifest. The writer only installs it.
+namespace norma.core
+
+/// A finished job, ready for the next root. Everything it names is uploaded and checked.
+@derive(Eq, Show, bind.Pack)
+pub struct JobCommit {
+    pub job: JobNo
+    /// The newest root when the job started.
+    pub started: Seq
+    pub branch: BranchNo
+    /// The manifest that the new one replaces.
+    pub base: Option<ObjectRef>
+    pub manifest: ObjectRef
+    /// Tail entries of the branch whose rows are in the new manifest's parts.
+    pub folded: Vec<Seq>
+    /// Counters that the job has used up to here.
+    pub next_job: u64
+    pub next_cluster: u64
+}
+
+/// Puts a finished job into the root that is being built, or answers false and changes nothing. A
+/// refused job is simply dropped. The branch's row has to be in the root itself, not on a page.
+///
+/// A purge that started after the job refuses it, because the job may have copied purged records.
+/// Give the purge its place in `r` before this call.
+pub fn Root.apply_job(mut r: Root, c: JobCommit) -> bool {
+    for p in r.purges { if p.seq.n > c.started.n { return false } }
+    let found = false
+    if r.branches is .Here(rows) {
+        for b in rows { if b.no == c.branch && b.manifest == c.base { found = true } }
+    }
+    if !found { return false }
+    let present: u64 = 0
+    for t in r.tail { if t.branch == c.branch && c.folded.contains(t.seq) { present += 1 } }
+    if present != c.folded.len() { return false }
+    let rows = match r.branches { .Here(rows) => rows.clone(), .Pages(_) => return false }
+    for b in mut rows { if b.no == c.branch { b.manifest = .Some(c.manifest) } }
+    r.branches = .Here(rows)
+    r.tail.retain { t => t.branch != c.branch || !c.folded.contains(t.seq) }
+    r.counters.next_job = std.num.max(r.counters.next_job, c.next_job)
+    r.counters.next_cluster = std.num.max(r.counters.next_cluster, c.next_cluster)
+    true
+}
+
+/// The worker area's desk inside the engine. One call never waits for storage or for a job.
+pub shareable service Jobs {
+    /// Hand over every root right after sending it, and the first one after a claim. New jobs start
+    /// from the newest root that was sent, whether or not its outcome is known yet.
+    fn observe(ns: str, root: Root);
+    /// A job for `Root.apply_job`, if one is finished. Asking again gives the same one until a root
+    /// with its manifest is observed, or one that refuses it.
+    fn ready(ns: str) -> Option<JobCommit>;
+    /// Inputs and outputs of running and unfinished jobs. Clean-up must not condemn them.
+    fn pending(ns: str) -> Vec<ObjectId>;
+    /// Whether an object may still come from a running job. Its name isn't known before it lands.
+    fn may_upload(ns: str, object: ObjectId) -> bool;
+    /// This node isn't the writer any more. Its jobs are dropped.
+    fn forget(ns: str);
+}
+
+/// Does nothing. For tests of a writer without background work.
+pub layer Jobs.Off: Jobs {
+    fn observe(_ns: str, _root: Root) {}
+    fn ready(_ns: str) -> Option<JobCommit> { .None }
+    fn pending(_ns: str) -> Vec<ObjectId> { [] }
+    fn may_upload(_ns: str, _object: ObjectId) -> bool { false }
+    fn forget(_ns: str) {}
+}

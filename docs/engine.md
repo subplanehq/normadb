@@ -75,6 +75,7 @@ All in `engine/core`, namespace `norma.core`.
 | `timer.blood` | Clock and randomness, simulated clock, deadlines |
 | `store_api.blood` | The object storage effect |
 | `area_api.blood` | What the areas offer each other |
+| `jobs_api.blood` | Background jobs, as the writer sees them |
 
 `engine/core` belongs to everyone. Change it in a small pull request of its own, and merge that before the code that needs it.
 
