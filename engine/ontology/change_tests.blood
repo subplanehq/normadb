@@ -1,0 +1,214 @@
+namespace norma.ontology
+
+priv const SMALL: str = """
+    format = 1
+    [entity.A]
+    properties.x = { type = "enum", values = ["1", "2"] }
+    [entity.B]
+    extends = "A"
+    [entity.C]
+    [relation.r]
+    from = "A"
+    to = "C"
+    """
+
+/// What a change of `SMALL` asks to check: names of types and relations.
+priv fn to_check(old: str, new: str) -> str fails { Invalid } {
+    let next = fresh_counters()
+    let o = compile_source(old, Names {}, mut next)?
+    let c = o.change(new, mut next)?
+    let out: Vec<str> = []
+    for t in c.check_types { if o.node(t) is .Some(n) { out.push(n.name.clone()) } }
+    for r in c.check_relations { if o.relation(r) is .Some(i) { out.push(i.name.clone()) } }
+    std.text.join(out, " ")
+}
+
+test "only what a change can break is checked again" {
+    assert to_check(SMALL, SMALL)? == ""
+    assert to_check(SMALL, SMALL.replace("[entity.C]", "[entity.D]\n[entity.C]"))? == ""
+    assert to_check(SMALL, SMALL.replace("\"2\"]", "\"2\", \"3\"]"))? == ""
+    assert to_check(SMALL, SMALL.replace("\"enum\", values = [\"1\", \"2\"]", "\"text\""))? == ""
+    assert to_check(SMALL, SMALL.replace("\"1\", ", ""))? == "A B"
+    assert to_check(SMALL, SMALL.replace("extends = \"A\"", ""))? == "B r"
+    assert to_check(SMALL, SMALL.replace("to = \"C\"", "to = \"C\"\nweight = 3.0\nmax_out = 1"))? == "A B"
+    assert to_check(SMALL, SMALL.replace("to = \"C\"", "to = \"C\"\nmin_in = 1"))? == "C"
+    assert to_check(SMALL, SMALL.replace("from = \"A\"", "from = \"B\""))? == "r"
+}
+
+test "names keep their numbers, and changes are told in words" {
+    let next = fresh_counters()
+    let o = compile_source(SMALL, Names {}, mut next)?
+    let c = o.change(SMALL.replace("[entity.C]", "[entity.D]\n[entity.C]\ndescription = \"see\"").replace("from = \"A\"", "from = [\"A\", \"D\"]").replace("\"enum\", values = [\"1\", \"2\"]", "\"text\""), mut next)?
+    assert c.ontology.type_id("C") == o.type_id("C")
+    assert std.text.join(c.lines, "\n") == """
+        entity.A.properties.x: { type = "enum", values = ["1", "2"] } becomes "text"
+        entity.D: added
+        entity.C.description: added, "see"
+        relation.r.from: "A" becomes ["A", "D"]
+        """
+    assert c.reindex.len() == 1
+}
+
+test "a schema survives being written" {
+    for text in [COMPANY, SMALL] {
+        let s = Schema.parse(text)?
+        assert Schema.parse(s.write())? == s
+    }
+}
+
+priv fn merged(source: str, target: str, settled: Map<str, Side>) -> (Schema, str) fails { Invalid } {
+    let m = merge_schemas(SMALL, source, target, settled)?
+    let paths: Vec<str> = []
+    for c in m.open { paths.push(c.path.clone()) }
+    (Schema.parse(m.text)?, std.text.join(paths, " "))
+}
+
+test "two versions of a schema merge setting by setting" {
+    let none: Map<str, Side> = Map.new()
+    let heavy = SMALL.replace("to = \"C\"", "to = \"C\"\nweight = 3.0")
+    let light = SMALL.replace("to = \"C\"", "to = \"C\"\nweight = 0.5")
+    let chain = SMALL.replace("[entity.C]", "[entity.D]\n[entity.C]").replace("to = \"C\"", "to = \"C\"\nmax_out = 4")
+    let (both, open) = merged(heavy, chain, none)?
+    assert open == ""
+    assert both == Schema.parse(SMALL.replace("[entity.C]", "[entity.D]\n[entity.C]").replace("to = \"C\"", "to = \"C\"\nmax_out = 4\nweight = 3.0"))?
+
+    let (kept, clash) = merged(heavy, light, none)?
+    assert clash == "relation.r.weight"
+    assert kept.relations[0].weight == 0.5
+    let choice: Map<str, Side> = Map.new()
+    choice.insert("relation.r.weight", .Source)
+    let (chosen, rest) = merged(heavy, light, choice)?
+    assert rest == ""
+    assert chosen.relations[0].weight == 3.0
+
+    // One side removes what the other changes.
+    let gone = SMALL.replace("[entity.B]\n", "").replace("extends = \"A\"\n", "")
+    let changed = SMALL.replace("extends = \"A\"", "extends = \"A\"\nabstract = true")
+    let (_, lost) = merged(gone, changed, none)?
+    assert lost == "entity.B"
+    let (quiet, fine) = merged(gone, heavy, none)?
+    assert fine == ""
+    assert quiet.nodes.len() == 2
+}
+
+/// A random schema over fixed names, whose property `x` has one of five shapes. All of them compile.
+priv fn random_schema(shape_no: u64, mut t: std.Tape) -> str from {} {
+    let out: str = "format = 1\n"
+    let shapes: [str; 5] = ["type = 'string'", "type = 'text'", "type = 'enum', values = ['1']", "type = 'enum', values = ['1', '2']", "type = 'string', many = true"]
+    let shape = shapes[shape_no]
+    let names: [str; 4] = ["A", "B", "C", "D"]
+    let live: Vec<str> = []
+    for i in 0..4 {
+        if i > 0 && t.pick(6) == 0 { continue }
+        out.push("[entity.${names[i]}]\n")
+        if live.len() > 0 && t.pick(2) == 0 { out.push("extends = '${live[t.pick(live.len())]}'\n") }
+        if t.pick(6) == 0 { out.push("abstract = true\n") }
+        if t.pick(2) == 0 {
+            out.push("properties.x = { $shape")
+            if t.pick(3) == 0 { out.push(", required = true") }
+            if t.pick(3) == 0 && !shape.contains("text") { out.push(", unique = true") }
+            out.push(" }\n")
+        }
+        live.push(names[i].clone())
+    }
+    for r in ["r", "s"] {
+        if t.pick(6) == 0 { continue }
+        let from = t.pick(live.len())
+        out.push("[relation.$r]\nfrom = '${live[from]}'\n")
+        let symmetric = t.pick(4) == 0
+        let to = if symmetric { from } else { t.pick(live.len()) }
+        out.push("to = '${live[to]}'\n")
+        if symmetric { out.push("symmetric = true\n") }
+        if t.pick(4) == 0 { out.push("min_out = 1\n") }
+        if t.pick(3) == 0 { out.push("max_out = ${t.uint_span(1, 2)}\n") }
+        if t.pick(4) == 0 && !symmetric { out.push("max_in = ${t.uint_span(1, 2)}\n") }
+        if t.pick(3) == 0 { out.push("properties.x = { $shape }\n") }
+    }
+    out
+}
+
+priv fn random_node(mut t: std.Tape) -> norma.core.PublicId {
+    let names: [str; 4] = ["A", "B", "C", "D"]
+    norma.core.PublicId.of(names[t.pick(4)], "k${t.pick(2)}")
+}
+
+priv fn random_record(mut t: std.Tape) -> norma.core.Record {
+    let r: norma.core.Record = if t.pick(2) == 0 { norma.core.Record.entity(random_node(mut t)) } else {
+        link(if t.pick(2) == 0 { "r" } else { "s" }, random_node(mut t), random_node(mut t))
+    }
+    let v: str = if t.pick(2) == 0 { "1" } else { "2" }
+    match t.pick(4) {
+        0 | 1 => r.properties.push(norma.core.Property { name: "x", value: .Text(v) }),
+        2 => r.properties.push(norma.core.Property { name: "x", value: .Texts([v]) }),
+        _ => {},
+    }
+    r
+}
+
+/// `old` with one declaration swapped, so that nothing else hides a missing check. May not compile.
+priv fn one_change(old: str, shape_no: u64, mut t: std.Tape) -> str from {} fails { Invalid } {
+    let list = declarations(Schema.parse(old)?)
+    let more = declarations(Schema.parse(random_schema(shape_no, mut t))?)
+    let new = more[t.pick(more.len())].clone()
+    let out: Vec<Declaration> = []
+    let found = false
+    for d in list {
+        if d.path == new.path { found = true; out.push(new.clone()) } else { out.push(d.clone()) }
+    }
+    if !found { out.push(new) }
+    write_declarations("", out)
+}
+
+/// Whether `check` finds nothing wrong with `touched`.
+priv fn clean(o: Ontology, records: Map<str, norma.core.Record>, touched: Vec<Touched>) -> bool fails { norma.core.Damaged, norma.core.IndexError } {
+    let same = Ontology.decode(o.encode())?
+    let copy: Map<str, norma.core.Record> = records.clone()
+    let found: Vec<norma.core.Violation> = provide { norma.core.Neighbourhood.Graph(same, copy) } { o.check(touched)? }
+    found.is_empty()
+}
+
+priv fn passes(o: Ontology, records: Map<str, norma.core.Record>, touched: Vec<Touched>) -> bool {
+    try { clean(o, records, touched)? } catch { _ => false }
+}
+
+priv fn every(records: Map<str, norma.core.Record>) -> Vec<Touched> {
+    let out: Vec<Touched> = []
+    for r in records.values() { out.push(Touched { id: r.id.clone(), operation: .None }) }
+    out
+}
+
+test "checking what a change names finds what checking every record finds" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        try {
+            let next = fresh_counters()
+            let shape = t.pick(5)
+            let first = random_schema(shape, mut t)
+            let o = compile_source(first, Names {}, mut next)?
+            let records: Map<str, norma.core.Record> = Map.new()
+            for _ in 0..30 {
+                let more = records.clone()
+                for _ in 0..t.uint_span(1, 3) {
+                    let r = random_record(mut t)
+                    more.insert(r.id.text(), r)
+                }
+                if passes(o, more, every(more)) { records = more }
+            }
+            let agree = true
+            for i in 0..12 {
+                let source = if i < 2 { random_schema(t.pick(5), mut t) } else { one_change(first, shape, mut t)? }
+                let changed = try o.change(source, mut next)
+                let .Ok(c) = changed else { continue }
+                let some: Vec<Touched> = []
+                for r in records.values() {
+                    let named: bool = match r.body {
+                        .Relation(key) => o.relation_named(key.type_name) is .Some(i) && c.check_relations.contains(i.id),
+                        _ => o.type_id(r.id.type_name) is .Some(n) && c.check_types.contains(n),
+                    }
+                    if named { some.push(Touched { id: r.id.clone(), operation: .None }) }
+                }
+                if passes(c.ontology, records, some) != passes(c.ontology, records, every(records)) { agree = false }
+            }
+            agree
+        } catch { _ => false }
+    }
+}
