@@ -107,57 +107,89 @@ priv fn followed(steps: Vec<Weighted>) -> Vec<Weighted> fails { BadWeight } {
     out
 }
 
-/// One hop from `front`. Contributions are added in slot order and then best first, so the rounding is
-/// the same for any number of shards.
-priv fn spread(front: Vec<Seed>, steps: Vec<Weighted>, per_node: u64, budget: u64, at: Option<i64>) -> (Board, Hop) needs { Shards } fails { norma.core.IndexError } {
-    let board = Board.new()
-    if front.is_empty() || steps.is_empty() || budget == 0 {
-        // With nothing left of the budget, whatever comes next is unknown.
-        let cut = budget == 0 && !front.is_empty() && !steps.is_empty()
-        return (board, Hop { seen: [], slots: [], edges: [], read: 0, cut })
+/// An expansion between two round trips, driven like [[Walk]]: send what `ask` gives to all shards, hand the replies
+/// to `absorb`, and call `finish` when `ask` gives `None`. [[expand]] does it over [[Shards]].
+pub struct Expansion {
+    steps: Vec<Weighted>
+    /// Where the next hop starts, best first.
+    front: Vec<Seed>
+    hops_left: u64
+    /// What a hop's scores count for: 1, and then `Expand.second`.
+    share: f64
+    second: f64
+    per_node: u64
+    keep: u64
+    budget: u64
+    /// Visible relations that may still be read.
+    left: u64
+    at: Option<i64>
+    reached: Vec<Reached>
+    place: Map<norma.core.RecNo, u64>
+    incomplete: bool
+}
+
+pub fn Expansion.new(ask: Expand) -> Expansion fails { BadWeight } {
+    if !usable(ask.second) { fail BadWeight {} }
+    let hops_left: u64 = if ask.hops == .Two { 2 } else { 1 }
+    Expansion {
+        steps: followed(ask.steps)?, front: distinct(ask.seeds)?, hops_left, share: 1.0, second: ask.second, per_node: ask.per_node,
+        keep: ask.keep, budget: ask.budget, left: ask.budget, at: ask.at, reached: [], place: Map.new(), incomplete: false,
     }
-    let ask = norma.core.HopAsk { nodes: [s.node for s in front], steps: [s.step for s in steps], per_node, budget, at }
-    let replies = Shards.hop(ask)?
+}
+
+/// The next round trip, or `None` when there is nothing more to ask.
+pub fn Expansion.ask(x: Expansion) -> Option<norma.core.HopAsk> {
+    if x.hops_left == 0 || x.left == 0 || x.front.is_empty() || x.steps.is_empty() { return .None }
+    .Some(norma.core.HopAsk { nodes: [s.node for s in x.front], steps: [s.step for s in x.steps], per_node: x.per_node, budget: x.left, at: x.at })
+}
+
+/// Contributions are added in slot order and then best first, so the rounding is the same for any number of shards.
+pub fn Expansion.absorb(mut x: Expansion, ask: norma.core.HopAsk, replies: Vec<norma.core.HopReply>) -> () fails { norma.core.IndexError } {
     let hop = merge(ask, replies)?
+    let board = Board.new()
     for s in hop.slots {
-        let share = front[s.at].mass * steps[s.step].weight / std.f64.sqrt(s.degree.to_f64())
-        for e in s.from..s.to {
-            let x = hop.edges[e]
-            board.add(x.node, share * x.score.to_f64(), Via { from: front[s.at].node, relation: x.relation, step: steps[s.step].step })
+        let share = x.front[s.at].mass * x.steps[s.step].weight / std.f64.sqrt(s.degree.to_f64())
+        for i in s.from..s.to {
+            let e = hop.edges[i]
+            board.add(e.node, share * e.score.to_f64(), Via { from: x.front[s.at].node, relation: e.relation, step: x.steps[s.step].step })
         }
     }
     board.scale()
-    (board, hop)
+    let direct = x.place.is_empty()
+    for i in 0..board.nodes.len() {
+        let n = board.nodes[i]
+        let via = board.via[i]
+        if x.place.get_cloned(n.node) is .Some(k) {
+            x.reached[k].score += x.share * n.mass
+            x.reached[k].second = .Some(via)
+        } else {
+            x.place.insert(n.node, x.reached.len())
+            x.reached.push(Reached { node: n.node, score: x.share * n.mass, first: if direct { .Some(via) } else { .None }, second: if direct { .None } else { .Some(via) } })
+        }
+    }
+    x.front = board.nodes.clone()
+    x.front.sort_by { a, b => best_first(a, b) }
+    x.front.truncate(x.keep)
+    x.share = x.second
+    x.left -= hop.read
+    x.hops_left -= 1
+    // With nothing left of the budget, whatever comes next is unknown.
+    if hop.cut || (x.left == 0 && x.hops_left > 0 && !x.front.is_empty()) { x.incomplete = true }
+}
+
+pub fn Expansion.finish(x: Expansion) -> Expanded {
+    let reached = x.reached.clone()
+    reached.sort_by { a, b => best_first(Seed { node: a.node, mass: a.score }, Seed { node: b.node, mass: b.score }) }
+    Expanded { reached, read: x.budget - x.left, incomplete: x.incomplete }
 }
 
 pub fn expand(ask: Expand) -> Expanded needs { Shards } fails { norma.core.IndexError, BadWeight } {
-    if !usable(ask.second) { fail BadWeight {} }
-    let steps = followed(ask.steps)?
-    let seeds = distinct(ask.seeds)?
-    let (one, hop) = spread(seeds, steps, ask.per_node, ask.budget, ask.at)?
-    let out: Vec<Reached> = []
-    for i in 0..one.nodes.len() { out.push(Reached { node: one.nodes[i].node, score: one.nodes[i].mass, first: .Some(one.via[i]), second: .None }) }
-    let read = hop.read
-    let incomplete = hop.cut
-    if ask.hops == .Two {
-        let front = one.nodes.clone()
-        front.sort_by { a, b => best_first(a, b) }
-        front.truncate(ask.keep)
-        let (two, next) = spread(front, steps, ask.per_node, ask.budget - read, ask.at)?
-        read += next.read
-        incomplete = incomplete || next.cut
-        for i in 0..two.nodes.len() {
-            let n = two.nodes[i]
-            if one.at.get_cloned(n.node) is .Some(k) {
-                out[k].score += ask.second * n.mass
-                out[k].second = .Some(two.via[i])
-            } else {
-                out.push(Reached { node: n.node, score: ask.second * n.mass, first: .None, second: .Some(two.via[i]) })
-            }
-        }
+    let x = Expansion.new(ask)?
+    while x.ask() is .Some(q) {
+        let replies = Shards.hop(q)?
+        x.absorb(q, replies)?
     }
-    out.sort_by { a, b => best_first(Seed { node: a.node, mass: a.score }, Seed { node: b.node, mass: b.score }) }
-    Expanded { reached: out, read, incomplete }
+    x.finish()
 }
 
 /// The relations that lead from a starting node to `reached[i]`, one or two of them.
