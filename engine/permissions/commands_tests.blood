@@ -1,0 +1,41 @@
+namespace norma.permissions
+
+fn restriction(key: str, recs: Vec<u64>) -> norma.core.Restriction { norma.core.Restriction { id: norma.core.PublicId.of("T", "k$key"), records: [rec(r) for r in recs] } }
+
+test "restrictions are added, replaced and lifted by public ID, and follow it to new numbers" {
+    let r = norma.core.Root.empty(norma.core.Settings.new(true), norma.core.Id128 { hi: 0, lo: 1 }, 0)
+    let first = plan_restrict(r, [restriction("0-1", [1, 5]), restriction("0-2", [])], [])
+    r.edit(first.edits[0], norma.core.Seq { n: 1 })?
+    let next = plan_restrict(r, [restriction("0-3", [3]), restriction("0-3", [3, 4])], [norma.core.PublicId.of("T", "k0-1"), norma.core.PublicId.of("T", "none")])
+    r.edit(next.edits[0], norma.core.Seq { n: 2 })?
+    assert r.restricted.here() == [restriction("0-2", []), restriction("0-3", [3, 4])]
+    assert admit(r.restricted.here(), [row(rec(9), acl(1)), row(rec(3), acl(1))]) is .None
+    let .Some(now) = admit(r.restricted.here(), [row(rec(2), acl(1))]) else { assert false; return }
+    assert now == [restriction("0-2", [2]), restriction("0-3", [3, 4])]
+    assert hidden(now, [rec(7)]).to_vec() == [rec(2), rec(3), rec(4), rec(7)]
+}
+
+/// Stores what the writer would upload.
+layer norma.core.WriterUploads.Shelf(state: Shared<Mutex<Shelf>>): norma.core.WriterUploads {
+    fn put(_ns: str, bytes: [u8]) -> norma.core.ObjectRef fails { norma.core.Fault } { Shared.with_mutex(state) { mut s => put(mut s, bytes.to_vec()) } }
+    fn drop(_ns: str, _objects: [norma.core.ObjectRef]) {}
+    fn pending(_ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } { [] }
+}
+
+test "access lists change through the root, and a change planned from an old root is refused" {
+    let state = Shared.new_mutex(Shelf { objects: Map.new(), reads: 0 })
+    defer Shared.release_mutex(move state)
+    let r = norma.core.Root.empty(norma.core.Settings.new(true), norma.core.Id128 { hi: 0, lo: 1 }, 0)
+    provide { norma.core.Blocks.Shelf(state), norma.core.WriterUploads.Shelf(state) } {
+        let first = plan_acls("ns", r, [norma.core.AclRule { name: "a", allow: ["x"], deny: [] }])?
+        let other = plan_acls("ns", r, [norma.core.AclRule { name: "b", allow: ["x"], deny: [] }])?
+        r.edit(first.edits[0], norma.core.Seq { n: 1 })?
+        let late = r.clone()
+        assert (try late.edit(other.edits[0], norma.core.Seq { n: 2 })).is_err()
+        let next = plan_acls("ns", r, [norma.core.AclRule { name: "b", allow: ["x"], deny: [] }])?
+        r.edit(next.edits[0], norma.core.Seq { n: 2 })?
+        let t = current_table("ns", r)?
+        assert r.counters.next_acl == 3 && t.version() == r.acl_version && t.find("a") == .Some(acl(1)) && t.find("b") == .Some(acl(2))
+        assert (try plan_acls("ns", r, [norma.core.AclRule { name: "B", allow: [], deny: [] }])) is .Err(norma.core.Fault { code: .BadRequest, .. })
+    }
+}

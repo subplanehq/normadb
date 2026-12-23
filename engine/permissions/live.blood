@@ -1,0 +1,169 @@
+/// The permission service: reads tables and columns once and keeps them while they are in use.
+namespace norma.permissions
+
+/// A cached value. Its key is the digest of everything that the value depends on, so an entry is never out of date.
+priv linear struct Entry<T: std.Portable + std.Shareable> { key: norma.core.Digest, bytes: u64, used: u64, value: Shared<T> }
+
+priv linear struct Cache<T: std.Portable + std.Shareable> { at: Map<norma.core.Digest, u64>, entries: Vec<Entry<T>>, bytes: u64, max: u64, clock: u64 }
+
+/// A cache of its own for each kind of value, so that many small ones don't push out a big one.
+priv fn new_cache<T: std.Portable + std.Shareable>(max: u64) -> Shared<Mutex<Cache<T>>> { Shared.new_mutex(Cache<T> { at: Map.new(), entries: [], bytes: 0, max, clock: 0 }) }
+
+priv fn close_cache<T: std.Portable + std.Shareable>(move cache: Shared<Mutex<Cache<T>>>) {
+    Shared.release_mutex_with(move cache) { move c =>
+        let Cache { at: _, entries, bytes: _, max: _, clock: _ } = move c
+        for e in move entries {
+            let Entry { key: _, bytes: _, used: _, value } = move e
+            Shared.release(move value)
+        }
+    }
+}
+
+priv fn drop_oldest<T: std.Portable + std.Shareable>(mut c: Cache<T>) {
+    let oldest: u64 = 0
+    for i in 1..c.entries.len() { if c.entries[i].used < c.entries[oldest].used { oldest = i } }
+    let .Ok(e) = try c.entries.swap_remove(oldest) else { return }
+    let Entry { key, bytes, used: _, value } = move e
+    let _ = c.at.remove(key)
+    c.bytes -= bytes
+    if oldest < c.entries.len() { c.at.insert(c.entries[oldest].key, oldest) }
+    Shared.release(move value)
+}
+
+/// Another holder of a kept value.
+priv fn find_kept<T: std.Portable + std.Shareable>(cache: Shared<Mutex<Cache<T>>>, key: norma.core.Digest) -> Option<Shared<T>> from {} {
+    Shared.with_mutex(cache) { mut c =>
+        match c.at.get_cloned(key) {
+            .Some(i) => {
+                c.clock += 1
+                c.entries[i].used = c.clock
+                .Some(Shared.share(c.entries[i].value))
+            },
+            .None => .None,
+        }
+    }
+}
+
+/// Keeps a value, unless it is over the whole budget or another task was faster.
+priv fn keep<T: std.Portable + std.Shareable>(cache: Shared<Mutex<Cache<T>>>, key: norma.core.Digest, bytes: u64, value: Shared<T>) {
+    let copy = Shared.share(value)
+    let left = Shared.with_mutex(cache) { mut c => add(mut c, key, bytes, move copy) }
+    if move left is .Some(s) { Shared.release(move s) }
+}
+
+/// Gives the value back if it wasn't 
+priv fn add<T: std.Portable + std.Shareable>(mut c: Cache<T>, key: norma.core.Digest, bytes: u64, move value: Shared<T>) -> Option<Shared<T>> {
+    if bytes > c.max || c.at.contains(key) { return .Some(move value) }
+    while c.bytes + bytes > c.max { drop_oldest(mut c) }
+    c.clock += 1
+    c.at.insert(key, c.entries.len())
+    c.entries.push(Entry { key, bytes, used: c.clock, value: move value })
+    c.bytes += bytes
+    .None
+}
+
+/// What a value depends on. `what` keeps the kinds of value apart.
+@derive(bind.Pack)
+priv struct Key { what: u8, ns: str, objects: Vec<norma.core.ObjectRef>, groups: Vec<str>, blocks: Vec<u32> }
+
+priv fn Key.digest(k: Key) -> norma.core.Digest {
+    let b: buf<u8> = std.buf.new()
+    bind.Pack.pack(k, mut b)
+    norma.core.Digest.of(b.view_of())
+}
+
+priv fn column_key(what: u8, ns: str, parts: [norma.core.Part], blocks: [u32]) -> norma.core.Digest {
+    let k = Key { what, ns: ns.clone(), objects: [], groups: [], blocks: blocks.to_vec() }
+    for p in parts {
+        if p.kind != .AclColumn { continue }
+        k.objects.push(p.object)
+        // Tells a part without a mask from one whose mask is the next object.
+        k.groups.push(if p.mask is .Some(_) { "masked" } else { "whole" })
+        if p.mask is .Some(m) { k.objects.push(m) }
+    }
+    k.digest()
+}
+
+priv fn column_bytes(c: norma.core.AclColumn) -> u64 { c.cells().len() * 4 + 65536 }
+
+/// Reads a table of the namespace. For a namespace without one yet, use `AclTable.new()`.
+pub fn read_table(ns: str, table: norma.core.ObjectRef) -> AclTable needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    or_damaged(used(norma.core.Blocks.whole(ns, table)?) { b => try AclTable.decode(b) })?
+}
+
+// A layer's `defer` can't call a generic function.
+priv fn close_tables(move c: Shared<Mutex<Cache<AclTable>>>) { close_cache(move c) }
+priv fn close_sets(move c: Shared<Mutex<Cache<norma.core.AclSet>>>) { close_cache(move c) }
+priv fn close_shards(move c: Shared<Mutex<Cache<norma.core.FoldedAcls>>>) { close_cache(move c) }
+priv fn close_columns(move c: Shared<Mutex<Cache<norma.core.AclColumn>>>) { close_cache(move c) }
+
+/// Keeps up to `max` bytes each of tables, permitted sets, columns of shards, and columns for old snapshots.
+pub layer norma.core.Permissions.Live(max: u64): norma.core.Permissions needs { norma.core.Blocks } {
+    let tables: Shared<Mutex<Cache<AclTable>>> = new_cache(max)
+    defer close_tables(move tables)
+    let sets: Shared<Mutex<Cache<norma.core.AclSet>>> = new_cache(max)
+    defer close_sets(move sets)
+    let shards: Shared<Mutex<Cache<norma.core.FoldedAcls>>> = new_cache(max)
+    defer close_shards(move shards)
+    let columns: Shared<Mutex<Cache<norma.core.AclColumn>>> = new_cache(max)
+    defer close_columns(move columns)
+
+    fn permitted(ns: str, table: norma.core.ObjectRef, groups: [str]) -> Shared<norma.core.AclSet> fails { norma.core.IndexError } { kept_set(tables, sets, ns, table, groups)? }
+    fn folded(view: norma.core.ShardView) -> Shared<norma.core.FoldedAcls> fails { norma.core.IndexError } { kept_folded(shards, view)? }
+    fn column(ns: str, parts: [norma.core.Part], blocks: [u32]) -> Shared<norma.core.AclColumn> fails { norma.core.IndexError } { kept_column(columns, ns, parts, blocks)? }
+    fn list(folded: norma.core.FoldedAcls, scope: norma.core.Scope, max: u32) -> Option<Vec<norma.core.Seen>> { list(folded, scope, max) }
+}
+
+priv fn kept_table(cache: Shared<Mutex<Cache<AclTable>>>, ns: str, table: norma.core.ObjectRef) -> Shared<AclTable> from {} needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let key = Key { what: 0, ns: ns.clone(), objects: [table], groups: [], blocks: [] }.digest()
+    if find_kept(cache, key) is .Some(s) { return move s }
+    let out = Shared.new(read_table(ns, table)?)
+    // The index and the names take several times the stored bytes.
+    keep(cache, key, table.len * 4, out)
+    move out
+}
+
+priv fn kept_set(tables: Shared<Mutex<Cache<AclTable>>>, cache: Shared<Mutex<Cache<norma.core.AclSet>>>, ns: str, table: norma.core.ObjectRef, groups: [str]) -> Shared<norma.core.AclSet> from {} needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    // The API refuses such a list first. A shard must never cut one either, because it could lose a deny rule.
+    if groups.len() > norma.core.GROUPS_MAX { fail .Damaged(norma.core.Damaged { what: "a group list is too long" }) }
+    let mine = groups.to_vec()
+    mine.sort()
+    let key = Key { what: 1, ns: ns.clone(), objects: [table], groups: mine, blocks: [] }.digest()
+    if find_kept(cache, key) is .Some(s) { return move s }
+    let t = kept_table(tables, ns, table)?
+    let out = Shared.new(Shared.with(t) { t => t.permitted(groups) })
+    Shared.release(move t)
+    keep(cache, key, Shared.with(out) { x => x.words().len() * 8 + 256 }, out)
+    move out
+}
+
+priv fn kept_folded(cache: Shared<Mutex<Cache<norma.core.FoldedAcls>>>, view: norma.core.ShardView) -> Shared<norma.core.FoldedAcls> from {} needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let key = column_key(2, view.namespace_name, view.parts, view.blocks)
+    if find_kept(cache, key) is .Some(s) { return move s }
+    let home = block_set(view.blocks)
+    let column = norma.core.AclColumn.new()
+    load(mut column, view.namespace_name, view.parts, { b => home.contains(b) }, { _ => true })?
+    let members = members(column)
+    let bytes = column_bytes(column) + (members.at.len() + members.records.len()) * 4
+    let out = Shared.new(norma.core.FoldedAcls { column, members })
+    keep(cache, key, bytes, out)
+    move out
+}
+
+priv fn kept_column(cache: Shared<Mutex<Cache<norma.core.AclColumn>>>, ns: str, parts: [norma.core.Part], blocks: [u32]) -> Shared<norma.core.AclColumn> from {} needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let key = column_key(3, ns, parts, blocks)
+    if find_kept(cache, key) is .Some(s) { return move s }
+    let wanted = block_set(blocks)
+    let column = norma.core.AclColumn.new()
+    load(mut column, ns, parts, { _ => true }, { b => wanted.contains(b) })?
+    let bytes = column_bytes(column)
+    let out = Shared.new(column)
+    keep(cache, key, bytes, out)
+    move out
+}
+
+priv fn block_set(blocks: [u32]) -> Set<u32> {
+    let s: Set<u32> = Set.new()
+    for b in blocks { let _ = s.insert(b) }
+    s
+}

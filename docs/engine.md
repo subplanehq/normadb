@@ -40,7 +40,7 @@ One package per area, in `engine/<area>`, with package name and namespace `norma
 | `engine/text` | Words, sparse vectors, filters, MaxSim | |
 | `engine/graph` | Expansion, chains, PageRank | |
 | `engine/ontology` | Schema compiler, rules, OWL and RDF import | |
-| `engine/permissions` | Access lists | |
+| `engine/permissions` | Table of access lists, permission parts and their cache, commands that change them | |
 | `engine/query` | Snapshots, planner, fusion, shard coordinator | Threads |
 | `engine/api` | HTTP and JSON | Network |
 | `engine/worker` | Jobs: folding, compaction, splits. Record parts | |
@@ -89,7 +89,7 @@ All in `engine/core`, namespace `norma.core`.
 
 ## Rules
 
-1. **Talk to other areas through services** in `area_api.blood`. Implement yours as the layer `Live`, for example `layer norma.core.VectorIndex.Live`. Name the ones you need in `needs`, and don't depend on their packages. Tests can then use fakes, and `engine/app` wires the real ones. There are two exceptions, both plain functions: the ontology's rule check, which the writer and merges call, and the graph steps of `norma.graph`, which the query engine calls with its shards.
+1. **Talk to other areas through services** in `area_api.blood`. Implement yours as the layer `Live`, for example `layer norma.core.VectorIndex.Live`. Name the ones you need in `needs`, and don't depend on their packages. Tests can then use fakes, and `engine/app` wires the real ones. There are three exceptions, all plain functions: the ontology's rule check, which the writer and merges call; the graph steps of `norma.graph`, which the query engine calls with its shards; and the access list functions of `norma.permissions`, which the writer, worker and text areas call.
 2. **Every effect is a service:** `ObjectStore`, `Timer` for time and randomness, `std.sys.Fs` for files and `std.sys.Net` for sockets. The last two have simulated versions in the standard library. Never use `std.sys.Clock` or `std.sys.Random` directly, because each simulated node needs its own.
 3. **State machines advance one step at a time.** Keep the state of the writer, reader, worker and deleter in an ordinary value with a function that takes one step. Loops and tasks go in a thin outer shell. A test can then stop a node anywhere.
 4. **Results take a `Seen`, never a bare record number.** Only the check in `engine/core/scope.blood` can make one, so scoring an unchecked record doesn't compile. Ask `scope.folded(rec)` for a row in a folded part, `scope.fresh(rec)` for a row in the tail, `scope.step(…)` along a relation, and `scope.node(rec)` where result filters don't count. Do it before you score, count or follow anything, and never report a number that includes unchecked records, not even in `explain`.
