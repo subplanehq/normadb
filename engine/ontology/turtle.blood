@@ -1,0 +1,385 @@
+/// Reads Turtle, and so N-Triples too, which is a part of Turtle.
+/// The grammar is https://www.w3.org/TR/turtle/#sec-grammar.
+namespace norma.ontology
+
+/// How deep `[ ]` and `( )` may nest.
+const MAX_NESTING: u64 = 200
+
+priv struct Turtle {
+    text: std.bytes.Bytes
+    at: u64
+    base: str
+    prefixes: Map<str, str>
+    graph: Graph
+    depth: u64
+}
+
+/// Reads a Turtle document. `base` completes relative IRIs until the file sets its own.
+pub fn read_turtle(text: str, base: str) -> Graph fails { RdfError } {
+    if text.len() > MAX_RDF_BYTES { fail RdfError { line: 1, column: 1, message: "the file is over $MAX_RDF_BYTES bytes" } }
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let p = Turtle { text: bytes, at: 0, base: base.clone(), prefixes: Map.new(), graph: Graph.new(), depth: 0 }
+    if text.starts_with("\u{feff}") { p.at = 3 }
+    blanks(mut p)
+    while p.at < p.text.len() {
+        statement(mut p)?
+        blanks(mut p)
+    }
+    let Turtle { graph, .. } = p
+    graph
+}
+
+/// The line and column of a byte offset.
+priv fn place(text: [u8], at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(at, text.len()) {
+        if text[i] == '\n' {
+            line += 1
+            column = 1
+        } else if text[i] & 0xC0 != 0x80 { column += 1 }
+    }
+    (line, column)
+}
+
+priv fn wrong(p: Turtle, message: str) -> RdfError {
+    let (line, column) = place(p.text, p.at)
+    RdfError { line, column, message: message.clone() }
+}
+
+/// The byte `ahead` of the cursor, or 0 at the end.
+priv fn peek(p: Turtle, ahead: u64) -> u8 {
+    if p.at + ahead < p.text.len() { p.text.byte(p.at + ahead) } else { 0 }
+}
+
+priv fn blanks(mut p: Turtle) {
+    while p.at < p.text.len() {
+        let c: u8 = p.text.byte(p.at)
+        if c == '#' {
+            while p.at < p.text.len() && p.text.byte(p.at) != '\n' && p.text.byte(p.at) != '\r' { p.at += 1 }
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' { p.at += 1 }
+        else { return }
+    }
+}
+
+priv fn expect(mut p: Turtle, c: u8, what: str) fails { RdfError } {
+    blanks(mut p)
+    if peek(p, 0) != c { fail wrong(p, "expected $what") }
+    p.at += 1
+}
+
+/// Whether the bytes at the cursor are `word`, in any case, and then end.
+priv fn at_word(p: Turtle, word: str) -> bool {
+    for i in 0..word.len() {
+        let c: u8 = peek(p, i)
+        let low: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != word.byte(i) { return false }
+    }
+    let end: u8 = peek(p, word.len())
+    !is_name_byte(end) && end != ':'
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c >= 128
+}
+
+priv fn statement(mut p: Turtle) fails { RdfError } {
+    let at_sign: bool = peek(p, 0) == '@'
+    if at_sign { p.at += 1 }
+    if at_word(p, "prefix") {
+        p.at += 6
+        blanks(mut p)
+        let name = prefix_name(mut p)?
+        expect(mut p, ':', "a colon after the prefix")?
+        blanks(mut p)
+        let iri = iri_ref(mut p)?
+        p.prefixes.insert(move name, move iri)
+        if at_sign { expect(mut p, '.', "a full stop")? }
+        return
+    }
+    if at_word(p, "base") {
+        p.at += 4
+        blanks(mut p)
+        p.base = iri_ref(mut p)?
+        if at_sign { expect(mut p, '.', "a full stop")? }
+        return
+    }
+    if at_sign { fail wrong(p, "expected @prefix or @base") }
+    let nested: bool = peek(p, 0) == '['
+    let subject: TermId = subject_term(mut p)?
+    blanks(mut p)
+    // `[ :p :o ] .` is a whole statement.
+    if !(nested && peek(p, 0) == '.') { predicates(mut p, subject)? }
+    expect(mut p, '.', "a full stop")?
+}
+
+priv fn prefix_name(mut p: Turtle) -> str from {} fails { RdfError } {
+    let from: u64 = p.at
+    while is_name_byte(peek(p, 0)) || (peek(p, 0) == '.' && peek(p, 1) != ':') { p.at += 1 }
+    piece(p, from, p.at)?
+}
+
+priv fn piece(p: Turtle, from: u64, to: u64) -> str from {} fails { RdfError } {
+    try { p.text.to_str_range(from, to)? } catch { Malformed { .. } => { fail wrong(p, "not valid UTF-8") } }
+}
+
+priv fn subject_term(mut p: Turtle) -> TermId fails { RdfError } {
+    let c: u8 = peek(p, 0)
+    if c == '"' || c == '\'' { fail wrong(p, "a subject can't be a literal") }
+    object_term(mut p)?
+}
+
+priv fn predicates(mut p: Turtle, subject: TermId) fails { RdfError } {
+    loop {
+        blanks(mut p)
+        let predicate: TermId = if at_word(p, "a") && peek(p, 0) == 'a' {
+            p.at += 1
+            p.graph.iri("${RDF}type")
+        } else {
+            let iri = iri_term(mut p)?
+            p.graph.iri(iri)
+        }
+        loop {
+            blanks(mut p)
+            let object: TermId = object_term(mut p)?
+            if p.graph.triples.len() >= MAX_TRIPLES { fail wrong(p, "the file has more than $MAX_TRIPLES triples") }
+            p.graph.add(subject, predicate, object)
+            blanks(mut p)
+            if peek(p, 0) != ',' { break }
+            p.at += 1
+        }
+        if peek(p, 0) != ';' { return }
+        while peek(p, 0) == ';' {
+            p.at += 1
+            blanks(mut p)
+        }
+        if peek(p, 0) == '.' || peek(p, 0) == ']' || peek(p, 0) == 0 { return }
+    }
+}
+
+priv fn object_term(mut p: Turtle) -> TermId fails { RdfError } {
+    let c: u8 = peek(p, 0)
+    if c == '[' || c == '(' {
+        p.depth += 1
+        if p.depth > MAX_NESTING { fail wrong(p, "brackets are nested more than $MAX_NESTING deep") }
+        p.at += 1
+        let t: TermId = if c == '[' { blank_block(mut p)? } else { collection(mut p)? }
+        p.depth -= 1
+        return t
+    }
+    if c == '_' && peek(p, 1) == ':' {
+        p.at += 2
+        let from: u64 = p.at
+        while is_name_byte(peek(p, 0)) || (peek(p, 0) == '.' && (is_name_byte(peek(p, 1)) || peek(p, 1) == '.')) { p.at += 1 }
+        if p.at == from { fail wrong(p, "expected a label after _:") }
+        let label = piece(p, from, p.at)?
+        return p.graph.term(.Blank("n$label"))
+    }
+    if c == '"' || c == '\'' { return literal(mut p)? }
+    if (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' { return number(mut p)? }
+    if at_word(p, "true") || at_word(p, "false") {
+        let from: u64 = p.at
+        while is_name_byte(peek(p, 0)) { p.at += 1 }
+        let text = piece(p, from, p.at)?
+        return p.graph.term(.Literal { text, datatype: "${XSD}boolean", language: "" })
+    }
+    let iri = iri_term(mut p)?
+    p.graph.iri(iri)
+}
+
+priv fn blank_block(mut p: Turtle) -> TermId fails { RdfError } {
+    let node: TermId = p.graph.fresh()
+    blanks(mut p)
+    if peek(p, 0) != ']' { predicates(mut p, node)? }
+    expect(mut p, ']', "a closing ]")?
+    node
+}
+
+priv fn collection(mut p: Turtle) -> TermId fails { RdfError } {
+    let nil: TermId = p.graph.iri("${RDF}nil")
+    let first: TermId = p.graph.iri("${RDF}first")
+    let rest: TermId = p.graph.iri("${RDF}rest")
+    let head: TermId = nil
+    let last: Option<TermId> = .None
+    loop {
+        blanks(mut p)
+        if peek(p, 0) == ')' {
+            p.at += 1
+            break
+        }
+        if peek(p, 0) == 0 { fail wrong(p, "expected a closing )") }
+        let item: TermId = object_term(mut p)?
+        let cell: TermId = p.graph.fresh()
+        p.graph.add(cell, first, item)
+        match last {
+            .Some(before_it) => p.graph.add(before_it, rest, cell),
+            .None => { head = cell },
+        }
+        last = .Some(cell)
+    }
+    if last is .Some(end) { p.graph.add(end, rest, nil) }
+    head
+}
+
+/// `<iri>` or `prefix:name`, completed.
+priv fn iri_term(mut p: Turtle) -> str from {} fails { RdfError } {
+    if peek(p, 0) == '<' { return iri_ref(mut p)? }
+    let start: u64 = p.at
+    let name = prefix_name(mut p)?
+    if peek(p, 0) != ':' {
+        p.at = start
+        fail wrong(p, "expected an IRI or a name with a prefix")
+    }
+    p.at += 1
+    let .Some(space) = p.prefixes.lookup(name) else {
+        p.at = start
+        fail wrong(p, "the prefix $name: is not declared")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(space)
+    loop {
+        let c: u8 = peek(p, 0)
+        if c == '\\' && peek(p, 1) != 0 {
+            out.push_byte(peek(p, 1))
+            p.at += 2
+        } else if is_name_byte(c) || c == ':' || c == '%' || (c == '.' && name_goes_on(p)) {
+            out.push_byte(c)
+            p.at += 1
+        } else { break }
+    }
+    try { out.to_str()? } catch { Malformed { .. } => { fail wrong(p, "not valid UTF-8") } }
+}
+
+/// Whether the dots at the cursor are inside a name, and not the end of a statement.
+priv fn name_goes_on(p: Turtle) -> bool {
+    let i: u64 = 1
+    while peek(p, i) == '.' { i += 1 }
+    let c: u8 = peek(p, i)
+    is_name_byte(c) || c == ':' || c == '%' || c == '\\'
+}
+
+priv fn iri_ref(mut p: Turtle) -> str from {} fails { RdfError } {
+    if peek(p, 0) != '<' { fail wrong(p, "expected an IRI in < >") }
+    p.at += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        let c: u8 = peek(p, 0)
+        if c == '>' { break }
+        if c <= 32 || c == '<' || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`' {
+            fail wrong(p, "this character is not allowed in an IRI")
+        }
+        if c == '\\' { escape(mut p, mut out, false)? }
+        else {
+            out.push_byte(c)
+            p.at += 1
+        }
+    }
+    p.at += 1
+    let raw = try { out.to_str()? } catch { Malformed { .. } => { fail wrong(p, "not valid UTF-8") } }
+    resolve_iri(p.base, raw)
+}
+
+/// One `\` sequence. IRIs allow only `\u` and `\U`.
+priv fn escape(mut p: Turtle, mut out: std.bytes.Bytes, in_text: bool) fails { RdfError } {
+    let c: u8 = peek(p, 1)
+    if c == 'u' || c == 'U' {
+        let digits: u64 = if c == 'u' { 4 } else { 8 }
+        let n: u32 = 0
+        for i in 0..digits {
+            let d: u8 = peek(p, 2 + i)
+            let v: u8 = if d >= '0' && d <= '9' { d - '0' }
+                else if d >= 'a' && d <= 'f' { d - 'a' + 10 }
+                else if d >= 'A' && d <= 'F' { d - 'A' + 10 }
+                else { fail wrong(p, "expected $digits hexadecimal digits") }
+            if n > 0x10FFFF { fail wrong(p, "not a Unicode character") }
+            n = n * 16 + v.to_u32()
+        }
+        if n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) { fail wrong(p, "not a Unicode character") }
+        let _ = out.push_scalar(n)
+        p.at += 2 + digits
+        return
+    }
+    if !in_text { fail wrong(p, "only \\u and \\U are allowed in an IRI") }
+    let byte: u8 = match c {
+        't' => '\t',
+        'n' => '\n',
+        'r' => '\r',
+        'b' => 8,
+        'f' => 12,
+        '"' => '"',
+        '\'' => '\'',
+        '\\' => '\\',
+        _ => { fail wrong(p, "unknown escape") },
+    }
+    out.push_byte(byte)
+    p.at += 2
+}
+
+priv fn literal(mut p: Turtle) -> TermId fails { RdfError } {
+    let quote: u8 = peek(p, 0)
+    let long: bool = peek(p, 1) == quote && peek(p, 2) == quote
+    p.at += if long { 3 } else { 1 }
+    let out = std.bytes.Bytes.new()
+    loop {
+        if p.at >= p.text.len() { fail wrong(p, "the text has no closing quote") }
+        let c: u8 = peek(p, 0)
+        if c == quote && (!long || (peek(p, 1) == quote && peek(p, 2) == quote)) { break }
+        if c == '\\' { escape(mut p, mut out, true)? }
+        else if !long && (c == '\n' || c == '\r') { fail wrong(p, "the text has no closing quote on this line") }
+        else {
+            out.push_byte(c)
+            p.at += 1
+        }
+    }
+    // In a long text, quotes just before the closing three belong to the text.
+    while long && peek(p, 3) == quote {
+        out.push_byte(quote)
+        p.at += 1
+    }
+    p.at += if long { 3 } else { 1 }
+    let text = try { out.to_str()? } catch { Malformed { .. } => { fail wrong(p, "not valid UTF-8") } }
+    if peek(p, 0) == '@' {
+        p.at += 1
+        let from: u64 = p.at
+        while is_name_byte(peek(p, 0)) { p.at += 1 }
+        if p.at == from { fail wrong(p, "expected a language after @") }
+        let language = piece(p, from, p.at)?
+        return p.graph.term(.Literal { text, datatype: "${RDF}langString", language })
+    }
+    if peek(p, 0) == '^' && peek(p, 1) == '^' {
+        p.at += 2
+        blanks(mut p)
+        let datatype = iri_term(mut p)?
+        return p.graph.term(.Literal { text, datatype, language: "" })
+    }
+    p.graph.term(.Literal { text, datatype: "${XSD}string", language: "" })
+}
+
+priv fn digits(mut p: Turtle) -> u64 {
+    let from: u64 = p.at
+    while peek(p, 0) >= '0' && peek(p, 0) <= '9' { p.at += 1 }
+    p.at - from
+}
+
+priv fn number(mut p: Turtle) -> TermId fails { RdfError } {
+    let from: u64 = p.at
+    if peek(p, 0) == '+' || peek(p, 0) == '-' { p.at += 1 }
+    let kind: str = "integer"
+    let count: u64 = digits(mut p)
+    // A full stop with no digit after it ends the statement, unless an exponent follows.
+    if peek(p, 0) == '.' && ((peek(p, 1) >= '0' && peek(p, 1) <= '9') || (count > 0 && (peek(p, 1) == 'e' || peek(p, 1) == 'E'))) {
+        kind = "decimal"
+        p.at += 1
+        count += digits(mut p)
+    }
+    if count == 0 { fail wrong(p, "expected a number") }
+    if peek(p, 0) == 'e' || peek(p, 0) == 'E' {
+        kind = "double"
+        p.at += 1
+        if peek(p, 0) == '+' || peek(p, 0) == '-' { p.at += 1 }
+        if digits(mut p) == 0 { fail wrong(p, "expected an exponent") }
+    }
+    let text = piece(p, from, p.at)?
+    p.graph.term(.Literal { text, datatype: "$XSD$kind", language: "" })
+}

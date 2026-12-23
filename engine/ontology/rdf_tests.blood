@@ -1,0 +1,128 @@
+namespace norma.ontology
+
+/// The triples as N-Triples lines, sorted, with nameless nodes shown as `_`.
+priv fn lines(g: Graph) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in g.triples { out.push("${word(g, t.subject)} ${word(g, t.predicate)} ${word(g, t.object)}") }
+    out.sort()
+    out
+}
+
+priv fn word(g: Graph, t: TermId) -> str {
+    match g.terms[t.n.to_u64()] {
+        .Iri(s) => "<$s>",
+        .Blank(_) => "_",
+        .Literal { text, datatype, language } => if language.len() > 0 { "'$text'@$language" } else { "'$text'^^${datatype.replace(XSD, "xsd:")}" },
+    }
+}
+
+priv fn turtle(text: str) -> str {
+    try { std.text.join(lines(read_turtle(text, "http://base/doc")?), "\n") } catch { RdfError { line, column, message } => "$line:$column $message" }
+}
+
+priv fn rdfxml(body: str) -> str {
+    let text: str = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://e/\" xml:base=\"http://base/doc\">$body</rdf:RDF>"
+    try { std.text.join(lines(read_rdfxml(text, "")?), "\n") } catch { RdfError { message, .. } => message.clone() }
+}
+
+test "relative IRIs follow the RFC 3986 examples" {
+    let base: str = "http://a/b/c/d;p?q"
+    let cases: Vec<(str, str)> = [
+        ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"), ("//g", "http://g"), ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q#s"), ("g#s", "http://a/b/c/g#s"), ("g?y#s", "http://a/b/c/g?y#s"),
+        (";x", "http://a/b/c/;x"), ("", "http://a/b/c/d;p?q"), (".", "http://a/b/c/"), ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"), ("../", "http://a/b/"), ("../g", "http://a/b/g"), ("../..", "http://a/"),
+        ("../../g", "http://a/g"), ("../../../g", "http://a/g"), ("/./g", "http://a/g"), ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."), ("..g", "http://a/b/c/..g"), ("./../g", "http://a/b/g"), ("g/./h", "http://a/b/c/g/h"),
+        ("g/../h", "http://a/b/c/h"), ("g?y/../x", "http://a/b/c/g?y/../x"),
+    ]
+    for c in cases { std.test.assert_eq(c.0, resolve_iri(base, c.0), c.1) }
+    assert resolve_iri("http://a", "g") == "http://a/g"
+}
+
+test "Turtle names, lists and nested nodes" {
+    std.test.assert_eq("objects", turtle("""
+        @prefix e: <http://e/> .
+        PREFIX : <#>
+        e:a a e:T ; e:p :x , "hi"@en ;; .
+        """), """
+        <http://e/a> <http://e/p> 'hi'@en
+        <http://e/a> <http://e/p> <http://base/doc#x>
+        <http://e/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/T>
+        """.trim())
+    let g = read_turtle("@prefix e: <http://e/> . e:s e:p (1 [ e:q 2.5 ] 3e0 true) .", "")?
+    let .Some(s) = g.find("http://e/s") else { assert false; return }
+    let .Some(items) = g.list(g.objects(s, "http://e/p")[0]) else { assert false; return }
+    assert items.len() == 4
+    assert g.literal_of(items[0]) == "1"
+    assert word(g, items[2]) == "'3e0'^^xsd:double"
+    assert g.literal_of(g.objects(items[1], "http://e/q")[0]) == "2.5"
+}
+
+test "Turtle escapes, long texts, and dots in names" {
+    assert turtle("<http://e/\\u0041> <http://e/p> \"\\t\\u00e9\\\"\" .") == "<http://e/A> <http://e/p> '\t\u{e9}\"'^^xsd:string"
+    assert turtle("@prefix e: <http://e/>. e:a.b e:p e:c\\,d.") == "<http://e/a.b> <http://e/p> <http://e/c,d>"
+    assert turtle("<x:a> <x:p> \"\"\"one\n\"two\"\"\"\" .") == "<x:a> <x:p> 'one\n\"two\"'^^xsd:string"
+    assert turtle("[] <x:p> -1.5.") == "_ <x:p> '-1.5'^^xsd:decimal"
+    assert turtle("[ <x:p> _:b.c ] .") == "_ <x:p> _"
+}
+
+test "Turtle errors name the place" {
+    assert turtle("<x:a> <x:p> e:b .") == "1:13 the prefix e: is not declared"
+    assert turtle("<x:a>\n<x:p> \"open") == "2:12 the text has no closing quote"
+    assert turtle("<x:a> <x:p>").contains("expected")
+    assert turtle("\"x\" <x:p> <x:o> .").contains("can't be a literal")
+    assert turtle("<x:a> <x:p> \"\\uD800\" .").contains("not a Unicode character")
+    let deep: str = "<x:a> <x:p> "
+    for _ in 0..500 { deep.push("(") }
+    assert turtle(deep).contains("nested")
+}
+
+test "RDF/XML in its usual forms" {
+    std.test.assert_eq("nodes", rdfxml("<e:T rdf:about='#a' e:n='x'><e:p rdf:resource='b'/><e:q rdf:datatype='http://www.w3.org/2001/XMLSchema#int'>5</e:q></e:T>"), """
+        <http://base/doc#a> <http://e/n> 'x'^^xsd:string
+        <http://base/doc#a> <http://e/p> <http://base/b>
+        <http://base/doc#a> <http://e/q> '5'^^xsd:int
+        <http://base/doc#a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/T>
+        """.trim())
+    assert rdfxml("<rdf:Description rdf:ID='a'><e:p xml:lang='fr'>\u{e9}t\u{e9}</e:p></rdf:Description>") == "<http://base/doc#a> <http://e/p> '\u{e9}t\u{e9}'@fr"
+    assert rdfxml("<rdf:Description rdf:about='x:a'><e:p rdf:parseType='Resource'><e:q>1</e:q></e:p></rdf:Description>") == "<x:a> <http://e/p> _\n_ <http://e/q> '1'^^xsd:string"
+    assert rdfxml("<rdf:Description rdf:about='x:a'><e:p><e:T rdf:about='x:b'/></e:p></rdf:Description>").contains("<x:a> <http://e/p> <x:b>")
+}
+
+test "RDF/XML and Turtle collections give the same list" {
+    let text: str = "<rdf:Description xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:e='x:' rdf:about='x:a'><e:p rdf:parseType='Collection'><rdf:Description rdf:about='x:1'/><rdf:Description rdf:about='x:2'/></e:p></rdf:Description>"
+    assert lines(read_rdfxml(text, "")?) == lines(read_turtle("<x:a> <x:p> (<x:1> <x:2>) .", "")?)
+}
+
+test "entities in the DOCTYPE are expanded once, and no file is loaded" {
+    let text: str = """
+        <!DOCTYPE rdf:RDF [ <!ENTITY owl "http://www.w3.org/2002/07/owl#" > <!ENTITY a "&owl;&owl;"> <!ENTITY f SYSTEM "file:///etc/passwd"> ]>
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="x:">
+        <rdf:Description rdf:about="x:a"><rdf:type rdf:resource="&owl;Class"/><e:p>&a;&f;</e:p></rdf:Description></rdf:RDF>
+        """
+    let got = lines(read_rdfxml(text, "")?)
+    assert got[0].contains("owl#Class")
+    assert got[1] == "<x:a> <x:p> '&owl;&owl;&f;'^^xsd:string"
+}
+
+test "broken XML is refused" {
+    assert rdfxml("<e:T>").contains("expected the end of e:T")
+    assert rdfxml("<f:T/>").contains("the prefix f: is not declared")
+    assert rdfxml("<e:T><e:p><e:A/><e:B/></e:p></e:T>").contains("more than one element")
+    let deep: str = ""
+    for _ in 0..500 { deep.push("<e:T>") }
+    assert rdfxml(deep).contains("nested")
+}
+
+test "no input makes the readers trap" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let bits: [str; 24] = ["<x:a>", " ", "e:b", "@prefix e: <x:> .", "\"", "'''", "\\", "\\u12", "(", ")", "[", "]", ".", ";", ",", "1.", "e5", "_:", "\u{e9}", "<e:T ", "/>", "</e:T>", "&a;", "<!DOCTYPE a [<!ENTITY b '"]
+        let text: str = ""
+        for _ in 0..t.uint_span(0, 20) { text.push(bits[t.pick(24)]) }
+        let _ = turtle(text)
+        let _ = rdfxml(text)
+        true
+    }
+}
