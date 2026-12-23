@@ -97,8 +97,9 @@ pub shareable service TextIndex {
 /// Lookups of records by number and by public ID. The worker area implements it with the parts it
 /// builds.
 pub shareable service RecordIndex {
-    /// In the order asked. `None` for a record that isn't there.
-    fn records(view: ShardView, recs: [RecNo]) -> Vec<Option<Record>> fails { IndexError };
+    /// In the order asked. `None` for a record that isn't there. Vectors are stored apart, so leave
+    /// them out unless they are needed: the lists are then empty.
+    fn records(view: ShardView, recs: [RecNo], vectors: bool) -> Vec<Option<Record>> fails { IndexError };
     fn numbers(view: ShardView, ids: [PublicId]) -> Vec<Option<RecNo>> fails { IndexError };
     /// Entities with exactly this alias.
     fn by_alias(view: ShardView, alias: str) -> Vec<RecNo> fails { IndexError };
@@ -134,6 +135,8 @@ pub struct BuiltPart {
     pub bytes: Vec<u8>
     /// Where the part's directory is inside `bytes`. The worker shifts it past the envelope.
     pub directory: Section
+    /// Every row, masked or not. The numbers of its first and last record bound which masks touch it: for relations,
+    /// those of the relation and not of its nodes.
     pub rows: u64
     pub first: RecNo
     pub last: RecNo

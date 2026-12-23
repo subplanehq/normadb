@@ -1,0 +1,188 @@
+/// Record parts and key indexes against a plain list of rows.
+namespace norma.worker
+
+/// Objects in memory, behind the interface of the block cache.
+shareable service Shelf { fn put(id: norma.core.ObjectId, bytes: [u8]); }
+
+layer Shelf.Memory(): Shelf, norma.core.Blocks {
+    let all: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>> = Shared.new_mutex(Map.new())
+    fn put(id: norma.core.ObjectId, bytes: [u8]) { all.with_mutex { m => let _ = m.insert(id, bytes.to_vec()) } }
+    fn whole(_ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let bytes: Vec<u8> = all.with_mutex { m => (try m.get(object.id)).ok() ?? [] }
+        object.check(bytes) catch { e => fail .Damaged(e.clone()) }
+        Shared.new(move bytes)
+    }
+    fn section(_ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let bytes: Vec<u8> = all.with_mutex { m => (try m.get(object.id)).ok() ?? [] }
+        let part = cut(bytes, s) catch { e => fail .Damaged(e.clone()) }
+        Shared.new(part.to_vec())
+    }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+priv fn object(n: u64) -> norma.core.ObjectId { norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 1 }, n } }
+
+priv const S: norma.core.ShardNo = norma.core.ShardNo { n: 3 }
+
+/// A row for record `n`. `size` pads it, so that blocks fill up.
+priv fn sample(mut t: std.Tape, n: u64, size: u64) -> norma.core.Row {
+    let id = norma.core.PublicId.of("Thing", "k$n")
+    let r = if t.pick(4) == 0 { norma.core.Record.passage(id, "x".repeat(t.pick(size + 1))) } else { norma.core.Record.entity(id) }
+    if r.body is .Entity { .. } { r.body = .Entity { aliases: ["alias ${t.pick(5)}" for _ in 0..t.pick(3)] } }
+    r.properties.push(norma.core.Property { name: "p", value: .Int(t.draw<i64>()) })
+    if t.pick(2) == 0 { r.vectors.push(norma.core.DenseVector { space: "v", values: [t.pick(100).to_f32() for _ in 0..t.pick(size / 4 + 1)] }) }
+    if t.pick(5) == 0 { r.sparse.push(norma.core.SparseVector { space: "s", indices: [1, 7], weights: [0.5, 1.5] }) }
+    norma.core.Row { rec: norma.core.RecNo.of(n), id, type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: t.pick(9).to_u32() }, record: .Some(r) }
+}
+
+priv fn draw_rows(mut t: std.Tape, from: u64, count: u64, size: u64) -> Vec<norma.core.Row> {
+    let out: Vec<norma.core.Row> = []
+    let n = from
+    for _ in 0..count { n += 1 + t.pick(3); out.push(sample(mut t, n, size)) }
+    out
+}
+
+priv fn shelve(built: Vec<norma.core.BuiltPart>, n: u64) -> Vec<norma.core.Part> needs { Shelf } {
+    let out: Vec<norma.core.Part> = []
+    for i in 0..built.len() {
+        let id = object(n * 100 + i)
+        let (part, bytes) = seal_part(built[i], id, norma.core.JobNo { n })
+        Shelf.put(id, bytes)
+        out.push(part)
+    }
+    out
+}
+
+priv fn hide(mut p: norma.core.Part, recs: [norma.core.RecNo], n: u64) needs { Shelf } {
+    let bytes = norma.core.encode_object(.Page, recs.to_vec())
+    Shelf.put(object(n), bytes)
+    p.mask = .Some(norma.core.ObjectRef.of(object(n), bytes))
+}
+
+priv fn input(p: norma.core.Part, dead: [norma.core.RecNo]) -> norma.core.PartInput needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let bytes = norma.core.Blocks.whole("n", p.object)?
+    defer Shared.release(move bytes)
+    norma.core.PartInput { part: p.clone(), bytes: bytes.with { b => b.clone() }, dead: norma.core.RecordSet.of(dead) }
+}
+
+priv fn merges_like_a_build(mut t: std.Tape) -> bool needs { Shelf, norma.core.Blocks } fails { norma.core.IndexError, norma.core.Damaged } {
+    // Two parts whose records are interleaved, as after two folds.
+    let size = [4u64, 400, 20_000][t.pick(3)]
+    let all = draw_rows(mut t, 0, t.pick(60), size)
+    let a: Vec<norma.core.Row> = []
+    let b: Vec<norma.core.Row> = []
+    for r in all { if t.pick(2) == 0 { a.push(r.clone()) } else { b.push(r.clone()) } }
+    let dead: Vec<norma.core.RecNo> = [r.rec for r in all if r.rec.n % 5 == 0]
+    let live: Vec<norma.core.Row> = [r.clone() for r in all if r.rec.n % 5 != 0]
+    let pa = shelve(build_records(S, a), 1)
+    let pb = shelve(build_records(S, b), 2)
+    let inputs: Vec<norma.core.PartInput> = []
+    for p in pa { inputs.push(input(p, dead)?) }
+    for p in pb { inputs.push(input(p, dead)?) }
+    let merged = shelve(merge_records(S, inputs)?, 3)
+    let direct = shelve(build_records(S, live), 4)
+    if merged.len() != direct.len() { return false }
+    if merged.is_empty() { return true }
+    // A merge has to give the very bytes that a build gives.
+    merged[0].object.digest == direct[0].object.digest
+        && all_rows(input(merged[0], [])?)? == live
+}
+
+test "rows come back from a part, merged or not" (seed: u64) {
+    provide { Shelf.Memory() } { verify.property(seed: seed, trials: 60) { mut t => merges_like_a_build(mut t) catch { _ => false } } }
+}
+
+priv fn finds_like_a_list(mut t: std.Tape) -> bool needs { Shelf, norma.core.Blocks, std.tasks.Tasks } fails { norma.core.IndexError, norma.core.Damaged } {
+    let old = draw_rows(mut t, 0, 5 + t.pick(60), 300)
+    // Some records get a newer row in a second part, and some in the tail.
+    let new: Vec<norma.core.Row> = []
+    let tail: Vec<norma.core.Row> = []
+    let truth: Map<norma.core.RecNo, norma.core.Row> = Map.new()
+    for r in old { let _ = truth.insert(r.rec, r.clone()) }
+    for r in old { if t.pick(4) == 0 { let x = sample(mut t, r.rec.n, 300); new.push(x.clone()); let _ = truth.insert(r.rec, x) } }
+    for r in old {
+        if t.pick(5) == 0 {
+            let x = sample(mut t, r.rec.n, 300)
+            if t.pick(3) == 0 { x.record = .None }
+            tail.push(x.clone())
+            let _ = truth.insert(r.rec, x)
+        }
+    }
+    let parts: Vec<norma.core.Part> = []
+    let replaced: Vec<norma.core.RecNo> = [r.rec for r in new]
+    for p in shelve(build_records(S, old), 1) { let q = p.clone(); hide(mut q, replaced, 900); parts.push(q) }
+    for p in shelve(build_keys(S, old), 2) { let q = p.clone(); hide(mut q, replaced, 900); parts.push(q) }
+    for p in shelve(build_records(S, new), 3) { parts.push(p.clone()) }
+    for p in shelve(build_keys(S, new), 4) { parts.push(p.clone()) }
+    let asked: Vec<norma.core.RecNo> = [norma.core.RecNo.of(t.pick(250)) for _ in 0..20]
+    let want: Vec<Option<norma.core.Record>> = []
+    for r in asked { want.push(match (try truth.get(r)).ok() { .Some(x) => x.record.clone(), .None => .None }) }
+    if (find_records("n", S, parts, tail, asked, true)?) != want { return false }
+    let ids: Vec<norma.core.PublicId> = []
+    for r in asked {
+        let n: u64 = r.n
+        ids.push(norma.core.PublicId.of("Thing", "k$n"))
+    }
+    let numbers = find_numbers("n", S, parts, tail, ids)?
+    for i in 0..asked.len() { if numbers[i] != (if want[i] is .Some(_) { .Some(asked[i]) } else { .None }) { return false } }
+    for k in 0u64..5 {
+        let holders: Vec<norma.core.RecNo> = []
+        for x in truth.values() { if x.record is .Some(r) { if names(r, "alias $k") { holders.push(x.rec) } } }
+        holders.sort()
+        if (find_alias("n", S, parts, tail, "alias $k")?) != holders { return false }
+    }
+    true
+}
+
+test "lookups agree with a plain list" (seed: u64) {
+    provide { std.tasks.PoolTasks, Shelf.Memory() } { verify.property(seed: seed, trials: 60) { mut t => finds_like_a_list(mut t) catch { _ => false } } }
+}
+
+priv fn merges_keys(mut t: std.Tape) -> bool needs { Shelf, norma.core.Blocks } fails { norma.core.IndexError, norma.core.Damaged } {
+    let all = draw_rows(mut t, 0, 1 + t.pick(3_000), 1)
+    let a: Vec<norma.core.Row> = []
+    let b: Vec<norma.core.Row> = []
+    for r in all { if t.pick(2) == 0 { a.push(r.clone()) } else { b.push(r.clone()) } }
+    let inputs: Vec<norma.core.PartInput> = []
+    for p in shelve(build_keys(S, a), 1) { inputs.push(input(p, [])?) }
+    for p in shelve(build_keys(S, b), 2) { inputs.push(input(p, [])?) }
+    let merged = shelve(merge_keys(S, inputs)?, 3)
+    merged[0].object.digest == shelve(build_keys(S, all), 4)[0].object.digest
+}
+
+test "merged keys equal built ones" (seed: u64) {
+    provide { Shelf.Memory() } { verify.property(seed: seed, trials: 40) { mut t => merges_keys(mut t) catch { _ => false } } }
+}
+
+test "damaged parts are refused and never trap" (seed: u64) {
+    provide { Shelf.Memory() } {
+        verify.property(seed: seed, trials: 300) { mut t =>
+            let rows = draw_rows(mut t, 0, 12, 200)
+            for kind in [0u64, 1] {
+                let built = if kind == 0 { build_records(S, rows) } else { build_keys(S, rows) }
+                // The checksums are made after the damage, so the decoders themselves have to refuse it.
+                let d = built[0].directory
+                let at = if t.pick(2) == 0 { d.at + t.pick(d.len) } else { t.pick(built[0].bytes.len()) }
+                built[0].bytes[at] = t.draw<u8>()
+                built[0].directory = norma.core.Section { at: d.at, len: d.len, crc: std.hash.crc32(built[0].bytes.view_of()[d.at..d.at + d.len]) }
+                let (part, bytes) = seal_part(built[0], object(1), norma.core.JobNo { n: 1 })
+                let i = norma.core.PartInput { part, bytes, dead: norma.core.RecordSet.new() }
+                if kind == 0 { let _ = try all_rows(i); let _ = try merge_records(S, [i]) } else { let _ = try merge_keys(S, [i]) }
+            }
+            true
+        }
+    }
+}
+
+test "a record that is live in two parts is refused" {
+    provide { Shelf.Memory() } {
+        let row = norma.core.Row { rec: norma.core.RecNo.of(4), id: norma.core.PublicId.of("Thing", "a"), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 1 }, record: .Some(norma.core.Record.entity(norma.core.PublicId.of("Thing", "a"))) }
+        let rows = [row]
+        let a = input(shelve(build_records(S, rows), 1)[0], [])?
+        let b = input(shelve(build_records(S, rows), 2)[0], [])?
+        assert (try merge_records(S, [a, b])) is .Err(_)
+        let c = input(shelve(build_keys(S, rows), 3)[0], [])?
+        let d = input(shelve(build_keys(S, rows), 4)[0], [])?
+        assert (try merge_keys(S, [c, d])) is .Err(_)
+    }
+}
