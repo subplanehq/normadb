@@ -147,3 +147,5 @@ priv fn settled_in(n: Current, a: AclNo, r: RecNo) -> bool {
     if n.acls.get(r) != a { return false }
     match n.parent { .Some(up) => settled_in(up.now, a, twin_of(up.twins, r)), .None => true }
 }
+/// Whether today's access lists count besides the snapshot's own.
+pub fn Scope.is_past(s: Scope) -> bool { s.later is .Some(_) }

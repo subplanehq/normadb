@@ -1,0 +1,56 @@
+/// Finds the line of each problem in a schema file.
+namespace norma.ontology
+
+priv fn address(prefix: str, keys: Vec<toml.KeySegment>, mut places: Map<str, u64>) -> str from {} {
+    let at: str = prefix.clone()
+    for k in keys {
+        at = dotted(at, k.name)
+        // The first place counts: `[entity.A]` before `[entity.A.properties]`.
+        if !places.contains(at) { places.insert(at.clone(), k.span.start) }
+    }
+    at
+}
+
+priv fn inside(v: toml.CstValue, at: str, mut places: Map<str, u64>) {
+    if v is .InlineTable(table) {
+        for e in table.entries { inside(e.value, address(at, e.keys, mut places), mut places) }
+    }
+}
+
+/// The problems with their lines. One whose path isn't in the file, such as a missing key, gets the
+/// place of what it is missing from.
+priv fn placed(issues: Vec<Issue>, source: str) -> Vec<Issue> {
+    let out: Vec<Issue> = issues.clone()
+    let bytes: [u8] = source
+    let doc = try { toml.parse_cst_bytes_with(bytes, .V1_1)? } catch { toml.Error { .. } => return out }
+    let places: Map<str, u64> = Map.new()
+    for s in doc.sections {
+        let at = address("", s.header_keys, mut places)
+        for i in s.items {
+            if i is .Entry(entry) { inside(entry.value, address(at, entry.keys, mut places), mut places) }
+        }
+    }
+    let starts: Vec<u64> = [0]
+    for i in 0..bytes.len { if bytes[i] == '\n' { starts.push(i + 1) } }
+    for i in 0..out.len() {
+        if out[i].line > 0 { continue }
+        let path: str = out[i].path.clone()
+        while path.len() > 0 {
+            if places.lookup(path) is .Some(offset) {
+                let low: u64 = 0
+                let high: u64 = starts.len()
+                while high - low > 1 {
+                    let mid = low + (high - low) / 2
+                    if starts[mid] <= offset { low = mid } else { high = mid }
+                }
+                out[i].line = low + 1
+                out[i].column = 1
+                // Characters, not bytes: a byte like 10xxxxxx continues one.
+                for b in bytes[starts[low]..offset] { if b & 0xC0 != 0x80 { out[i].column += 1 } }
+                break
+            }
+            path = match (try path.rfind(".")).ok() { .Some(cut) => path[0..cut].clone(), .None => "" }
+        }
+    }
+    out
+}
