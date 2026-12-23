@@ -1,0 +1,67 @@
+/// How access lists and restrictions change. Each function turns a command into a change to the root, for the
+/// writer to commit.
+namespace norma.permissions
+
+priv fn BadRule.fault(e: BadRule) -> norma.core.Fault {
+    match e {
+        .BadName => norma.core.Fault.of(.BadRequest, "an access list name must match [a-z0-9][a-z0-9._-]{0,62}"),
+        .BadGroup => norma.core.Fault.of(.BadRequest, "a group ID must have 1 to 128 bytes"),
+        .TooManyLists => norma.core.Fault.of(.LimitExceeded, "a namespace can have at most 16,777,215 access lists"),
+        .TooManyGroups => norma.core.Fault.of(.LimitExceeded, "an access list can name at most 10,000 groups on each side"),
+    }
+}
+
+/// The table that the root names.
+pub fn current_table(ns: str, root: norma.core.Root) -> AclTable needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    match root.acl_table { .Some(t) => read_table(ns, t)?, .None => AclTable.new() }
+}
+
+/// Creates or replaces access lists.
+pub fn plan_acls(ns: str, root: norma.core.Root, rules: [norma.core.AclRule]) -> norma.core.Change
+    needs { norma.core.Blocks, norma.core.WriterUploads } fails { norma.core.Fault }
+{
+    let t = current_table(ns, root) catch { e => fail e.fault() }
+    let next = t.edit(rules) catch { e => fail e.fault() }
+    let table = norma.core.WriterUploads.put(ns, next.encode())?
+    norma.core.Change { edits: [.SetAcls { was: root.acl_version, table, next_acl: next.len().to_u32() }], uploads: [table] }
+}
+
+/// Restricts public IDs, and lifts the restriction of others. Each entry of `add` has every record number that its
+/// ID has or had, on any branch or snapshot that can still be read. An ID that doesn't exist is fine: a record that
+/// gets it later is hidden from the start.
+pub fn plan_restrict(root: norma.core.Root, add: [norma.core.Restriction], remove: [norma.core.PublicId]) -> norma.core.Change requires root.is_loaded() {
+    let was = root.restricted.here()
+    let now: Vec<norma.core.Restriction> = []
+    for x in was {
+        let gone = remove.any { id => id == x.id } || add.any { a => a.id == x.id }
+        if !gone { now.push(x.clone()) }
+    }
+    for i in 0..add.len() {
+        // An ID that is in both lists stays restricted, and one that comes twice counts once.
+        let again = add[i + 1..].any { later => later.id == add[i].id }
+        if !again { now.push(add[i].clone()) }
+    }
+    norma.core.Change { edits: [.SetRestricted { was, now }], uploads: [] }
+}
+
+/// The restrictions once a commit has written `rows`, or `None` if they stay as they are. A record that gets a
+/// restricted public ID must be hidden from its first commit on, whatever its number is.
+pub fn admit(restricted: [norma.core.Restriction], rows: [norma.core.Row]) -> Option<Vec<norma.core.Restriction>> {
+    if restricted.is_empty() { return .None }
+    let at: Map<norma.core.PublicId, u64> = Map.new()
+    for i in 0..restricted.len() { at.insert(restricted[i].id.clone(), i) }
+    let out = restricted.to_vec()
+    let changed = false
+    for r in rows {
+        let .Some(i) = at.get_cloned(r.id) else { continue }
+        if !out[i].records.contains(r.rec) { out[i].records.push(r.rec); changed = true }
+    }
+    if changed { .Some(out) } else { .None }
+}
+
+/// What `Scope` hides from everyone: every restricted record, and those of the purges that are under way.
+pub fn hidden(restricted: [norma.core.Restriction], purged: [norma.core.RecNo]) -> norma.core.RecordSet {
+    let s = norma.core.RecordSet.of(purged)
+    for x in restricted { for r in x.records { let _ = s.insert(r) } }
+    s
+}
