@@ -1,0 +1,224 @@
+/// A schema as declarations with settings, each setting a line of TOML. Writing a schema file,
+/// listing what changed and merging two versions all work on this one form.
+namespace norma.ontology
+
+@derive(Eq, Show)
+priv struct Setting {
+    key: str
+    /// The value as TOML.
+    text: str
+}
+
+/// `[entity.Person]` and what stands below it. A property is one setting.
+@derive(Eq, Show)
+priv struct Declaration {
+    path: str
+    settings: Vec<Setting>
+}
+
+priv fn quoted(s: str) -> str from {} { toml.format_toml_string(s) }
+
+priv fn word_list(names: Vec<str>) -> str from {} {
+    if names.len() == 1 { return quoted(names[0]) }
+    let out: Vec<str> = []
+    for n in names { out.push(quoted(n)) }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// Adds a setting unless it has its default.
+priv fn Declaration.put(mut d: Declaration, key: str, text: str, is_default: bool) {
+    if !is_default { d.settings.push(Setting { key: key.clone(), text: text.clone() }) }
+}
+
+priv fn property_text(p: Property) -> str from {} {
+    let parts: Vec<str> = ["type = ${quoted(p.value.word())}"]
+    if p.value is .OneOf(values) {
+        let q: Vec<str> = []
+        for v in values { q.push(quoted(v)) }
+        parts.push("values = [${std.text.join(q, ", ")}]")
+    }
+    if p.many { parts.push("many = true") }
+    if p.required { parts.push("required = true") }
+    if p.unique { parts.push("unique = true") }
+    if p.text.weight != 1.0 { parts.push("weight = ${p.text.weight}") }
+    if p.text.language.len() > 0 { parts.push("language = ${quoted(p.text.language)}") }
+    if p.description.len() > 0 { parts.push("description = ${quoted(p.description)}") }
+    if parts.len() == 1 { quoted(p.value.word()) } else { "{ ${std.text.join(parts, ", ")} }" }
+}
+
+priv fn Declaration.put_properties(mut d: Declaration, list: Vec<Property>) {
+    for p in list { d.put("properties.${p.name}", property_text(p), false) }
+}
+
+priv fn Declaration.put_count(mut d: Declaration, side: str, c: Count) {
+    d.put("min_$side", "${c.min}", c.min == 0)
+    if c.max is .Some(max) { d.put("max_$side", "$max", false) }
+}
+
+priv fn declarations(s: Schema) -> Vec<Declaration> {
+    let out: Vec<Declaration> = []
+    for n in s.nodes {
+        let d = Declaration { path: node_path(n), settings: [] }
+        d.put("description", quoted(n.description), n.description.len() == 0)
+        d.put("extends", word_list(n.extends), n.extends.len() == 0)
+        d.put("abstract", "true", !n.is_abstract)
+        d.put_properties(n.properties)
+        out.push(d)
+    }
+    for r in s.relations {
+        let d = Declaration { path: dotted("relation", r.name), settings: [] }
+        d.put("description", quoted(r.description), r.description.len() == 0)
+        d.put("from", word_list(r.from_types), false)
+        d.put("to", word_list(r.to_types), false)
+        d.put("inverse", quoted(r.inverse), r.inverse.len() == 0)
+        d.put("symmetric", "true", !r.symmetric)
+        d.put("chain", "true", !r.chain)
+        d.put("weight", "${r.weight}", r.weight == 1.0)
+        d.put_count("out", r.outgoing)
+        d.put_count("in", r.incoming)
+        d.put_properties(r.properties)
+        out.push(d)
+    }
+    out
+}
+
+priv fn write_declarations(name: str, list: Vec<Declaration>) -> str from {} {
+    let out: str = "format = $FORMAT\n"
+    if name.len() > 0 { out.push("name = ${quoted(name)}\n") }
+    for d in list {
+        out.push("\n[${d.path}]\n")
+        for s in d.settings { out.push("${s.key} = ${s.text}\n") }
+    }
+    out
+}
+
+/// The schema as a file. Reading it gives the same schema. Comments aren't part of a schema.
+pub fn Schema.write(s: Schema) -> str { write_declarations(s.name, declarations(s)) }
+
+priv fn Declaration.setting(d: Declaration, key: str) -> Option<str> from {} {
+    for s in d.settings { if s.key == key { return .Some(s.text.clone()) } }
+    .None
+}
+
+/// Where each declaration is, by path.
+priv fn by_path(list: Vec<Declaration>) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..list.len() { m.insert(list[i].path.clone(), i) }
+    m
+}
+
+/// What changed, one line each, for a person to read.
+pub fn describe_changes(old: Schema, new: Schema) -> Vec<str> {
+    let a = declarations(old)
+    let b = declarations(new)
+    let in_a = by_path(a)
+    let in_b = by_path(b)
+    let out: Vec<str> = []
+    if old.name != new.name { out.push("name: ${quoted(old.name)} becomes ${quoted(new.name)}") }
+    for d in a { if !in_b.contains(d.path) { out.push("${d.path}: removed") } }
+    for d in b {
+        let .Some(at) = in_a.lookup(d.path) else { out.push("${d.path}: added"); continue }
+        for s in a[at].settings {
+            match d.setting(s.key) {
+                .None => out.push("${d.path}.${s.key}: removed, was ${s.text}"),
+                .Some(now) => { if now != s.text { out.push("${d.path}.${s.key}: ${s.text} becomes $now") } },
+            }
+        }
+        for s in d.settings { if a[at].setting(s.key) is .None { out.push("${d.path}.${s.key}: added, ${s.text}") } }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side { Source, Target }
+
+/// Something that both sides changed, and differently. A side is `None` where the thing is gone.
+@derive(Eq, Show)
+pub struct SchemaConflict {
+    /// `relation.works_at.weight`, or `entity.Person` if one side removed what the other changed.
+    pub path: str
+    pub base: Option<str>
+    pub source: Option<str>
+    pub target: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct SchemaMerge {
+    /// The merged schema file, with the target's choice for every open conflict.
+    pub text: str
+    pub open: Vec<SchemaConflict>
+}
+
+/// One value out of three versions. `None` means that it isn't there.
+priv fn choose(path: str, base: Option<str>, source: Option<str>, target: Option<str>, settled: Map<str, Side>, mut open: Vec<SchemaConflict>) -> Option<str> from {} {
+    if source == target || source == base { return target.clone() }
+    if target == base { return source.clone() }
+    match settled.lookup(path) {
+        .Some(.Source) => source.clone(),
+        .Some(.Target) => target.clone(),
+        .None => {
+            open.push(SchemaConflict { path: path.clone(), base: base.clone(), source: source.clone(), target: target.clone() })
+            target.clone()
+        },
+    }
+}
+
+priv fn whole(d: Declaration) -> str from {} {
+    let lines: Vec<str> = []
+    for s in d.settings { lines.push("${s.key} = ${s.text}") }
+    std.text.join(lines, "\n")
+}
+
+/// Merges two versions of a schema file that come from `base`, setting by setting. `settled` says
+/// which side a reviewer chose, by path.
+///
+/// If only one side changed, its file is kept as it is. Otherwise the merged file is written anew,
+/// without comments. Compile the result: two good changes can still contradict each other.
+pub fn merge_schemas(base: str, source: str, target: str, settled: Map<str, Side>) -> SchemaMerge fails { Invalid } {
+    if source == target || source == base { return SchemaMerge { text: target.clone(), open: [] } }
+    if target == base { return SchemaMerge { text: source.clone(), open: [] } }
+    let open: Vec<SchemaConflict> = []
+    let old = Schema.parse(base)?
+    let left = Schema.parse(source)?
+    let right = Schema.parse(target)?
+    let name = choose("name", .Some(old.name.clone()), .Some(left.name.clone()), .Some(right.name.clone()), settled, mut open) ?? ""
+    let o = declarations(old)
+    let s = declarations(left)
+    let t = declarations(right)
+    let in_o = by_path(o)
+    let in_s = by_path(s)
+    let in_t = by_path(t)
+    // The target's order, and then what only the source has.
+    let paths: Vec<str> = []
+    for d in t { paths.push(d.path.clone()) }
+    for d in s { if !in_t.contains(d.path) { paths.push(d.path.clone()) } }
+    let nothing = Declaration { path: "", settings: [] }
+    let out: Vec<Declaration> = []
+    for path in paths {
+        let was: Declaration = match in_o.lookup(path) { .Some(i) => o[i].clone(), .None => nothing.clone() }
+        let here = in_s.lookup(path)
+        let there = in_t.lookup(path)
+        if here is .Some(i) && there is .Some(j) {
+            let d = Declaration { path: path.clone(), settings: [] }
+            let keys: Vec<str> = []
+            for x in t[j].settings { keys.push(x.key.clone()) }
+            for x in s[i].settings { if t[j].setting(x.key) is .None { keys.push(x.key.clone()) } }
+            for k in keys {
+                if choose(dotted(path, k), was.setting(k), s[i].setting(k), t[j].setting(k), settled, mut open) is .Some(text) {
+                    d.settings.push(Setting { key: k.clone(), text: text.clone() })
+                }
+            }
+            out.push(d)
+            continue
+        }
+        // One side lacks it, so the declaration is taken or left whole.
+        let base_text: Option<str> = if in_o.contains(path) { .Some(whole(was)) } else { .None }
+        let source_text: Option<str> = match here { .Some(i) => .Some(whole(s[i])), .None => .None }
+        let target_text: Option<str> = match there { .Some(j) => .Some(whole(t[j])), .None => .None }
+        if choose(path, base_text, source_text, target_text, settled, mut open) is .Some(_) {
+            if here is .Some(i) { out.push(s[i].clone()) }
+            if there is .Some(j) { out.push(t[j].clone()) }
+        }
+    }
+    SchemaMerge { text: write_declarations(name, out), open }
+}
