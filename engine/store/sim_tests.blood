@@ -10,7 +10,7 @@ priv fn put_text(key: str, body: str, cond: norma.core.Cond) -> Result<str, norm
 }
 
 test "a conditional write needs the etag it names" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         let a: str = put_text("k", "one", .Absent)?
         assert put_text("k", "two", .Absent) is .Err(.Refused)
         let b: str = put_text("k", "two", .Match { etag: a.clone() })?
@@ -28,7 +28,7 @@ test "a conditional write needs the etag it names" {
 }
 
 test "ranges are cut at the end of the object" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         put_text("k", "0123456789", .Always)?
         assert text(norma.core.ObjectStore.get("k", .From { start: 2, len: 3 })?.body) == "234"
         assert text(norma.core.ObjectStore.get("k", .From { start: 8, len: 30 })?.body) == "89"
@@ -38,7 +38,7 @@ test "ranges are cut at the end of the object" {
 }
 
 test "a listing comes in order and in pages" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         for k in ["a/3", "a/1", "b/1", "a/2"] { put_text(k, k, .Always)? }
         let first: norma.core.Listing = norma.core.ObjectStore.list("a/", "", 2)?
         assert first.items.map({ i => i.key.clone() }) == ["a/1", "a/2"]
@@ -50,7 +50,7 @@ test "a listing comes in order and in pages" {
 }
 
 test "an upload shows up only when it is finished" {
-    provide { SimBucket.Memory(SimConfig { min_part: 4 }), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig { min_part: 4 }), norma.core.Timer.Sim(1), Sim(1) } {
         let id: str = norma.core.ObjectStore.start_upload("big")?
         let one: str = norma.core.ObjectStore.put_part("big", id, 1, bytes("part one "))?
         let two: str = norma.core.ObjectStore.put_part("big", id, 2, bytes("end"))?
@@ -67,7 +67,7 @@ test "an upload shows up only when it is finished" {
 }
 
 test "each planned fault does what it says" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         SimBucket.plan([.LoseReply, .LoseRequest, .Repeat, .Late { calls: 2 }])
         assert put_text("a", "1", .Absent) is .Err(.Unknown { .. })
         assert SimBucket.peek("a") is .Some(_)
@@ -84,7 +84,7 @@ test "each planned fault does what it says" {
 }
 
 test "a node dies alone, and its late writes land unless its credentials expire" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Fixed } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1) } {
         provide { Sim(1) } {
             SimBucket.plan([.Late { calls: 100 }, .Crash { applied: true }])
             assert put_text("late", "1", .Always) is .Err(.Unknown { .. })
@@ -123,7 +123,7 @@ priv fn rough_run() -> str needs { SimBucket, norma.core.ObjectStore } {
 test "a seed replays the same faults" (seed: u64) {
     let runs: Vec<str> = []
     for s in [seed, seed, seed + 1] {
-        provide { SimBucket.Memory(SimConfig { seed: s, faults: Faults.rough() }), std.sys.Clock.Fixed, Sim(1) } {
+        provide { SimBucket.Memory(SimConfig { seed: s, faults: Faults.rough() }), norma.core.Timer.Sim(1), Sim(1) } {
             runs.push(rough_run())
         }
     }

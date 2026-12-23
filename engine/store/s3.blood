@@ -134,12 +134,12 @@ priv fn build(c: S3Config, move call: Call, time: str) -> http.ClientRequest fai
     if body.len() > 0 { r.with_bytes_body(move body) } else { r }
 }
 
-priv fn stamp() -> str needs { std.sys.Clock } {
-    std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+priv fn stamp() -> str needs { norma.core.Timer } {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: norma.core.Timer.wall_ns() }), "%Y%m%dT%H%M%SZ")
 }
 
 /// Sends `call` once. Any status comes back as a reply.
-priv fn send(c: S3Config, move call: Call) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { norma.core.StoreError } {
+priv fn send(c: S3Config, move call: Call) -> http.ClientResponse needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     if call.key.len() > 0 && !key_ok(call.key) { fail .NotApplied { detail: "bad key" } }
     let r: http.ClientRequest = try { build(c, move call, stamp())? } catch {
         _ => fail .NotApplied { detail: "a header holds a byte that HTTP doesn't allow" },
@@ -148,7 +148,7 @@ priv fn send(c: S3Config, move call: Call) -> http.ClientResponse needs { http.C
 }
 
 /// Like [[send]], but only a status in 200 to 299 is a reply.
-priv fn send_ok(c: S3Config, move call: Call) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { norma.core.StoreError } {
+priv fn send_ok(c: S3Config, move call: Call) -> http.ClientResponse needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let r: http.ClientResponse = send(c, move call)?
     if !r.is_ok() { fail status_error(r.status, error_code(r.body)) }
     r
@@ -177,7 +177,7 @@ priv fn read_content_range(s: str) -> Option<(u64, u64, u64)> {
     .Some((from, last + 1, size))
 }
 
-priv fn get_object(c: S3Config, key: str, range: norma.core.ByteRange) -> norma.core.Object needs { http.Client, std.sys.Clock } fails { norma.core.StoreError } {
+priv fn get_object(c: S3Config, key: str, range: norma.core.ByteRange) -> norma.core.Object needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let headers: Vec<Pair> = []
     let max_reply: u64 = c.max_whole
     match range {
@@ -214,12 +214,12 @@ priv fn get_object(c: S3Config, key: str, range: norma.core.ByteRange) -> norma.
 }
 
 /// An existing object with none of its bytes.
-priv fn nothing_of(c: S3Config, key: str) -> norma.core.Object needs { http.Client, std.sys.Clock } fails { norma.core.StoreError } {
+priv fn nothing_of(c: S3Config, key: str) -> norma.core.Object needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let m: norma.core.Meta = head_object(c, key)?
     norma.core.Object { etag: m.etag, body: [], size: m.size }
 }
 
-priv fn head_object(c: S3Config, key: str) -> norma.core.Meta needs { http.Client, std.sys.Clock } fails { norma.core.StoreError } {
+priv fn head_object(c: S3Config, key: str) -> norma.core.Meta needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let r: http.ClientResponse = send_ok(c, Call { method: .Head, key: key.clone() })?
     let size: u64 = std.num.parse_u64(r.header("content-length") ?? "") ?? fail damaged("the reply has no length")
     norma.core.Meta { etag: etag_of(r)?, size }
@@ -238,7 +238,7 @@ priv fn joined_etag(r: http.ClientResponse) -> str fails { norma.core.StoreError
 
 /// Every S3-compatible system answers this one differently when there is no lock. Anything unclear
 /// is an error, never `false`.
-priv fn has_object_lock(c: S3Config) -> bool needs { http.Client, std.sys.Clock } fails { norma.core.StoreError } {
+priv fn has_object_lock(c: S3Config) -> bool needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let r: http.ClientResponse = send(c, Call { method: .Get, query: [pair("object-lock", "")] })?
     let code: str = error_code(r.body)
     if r.status == 404 && code == "ObjectLockConfigurationNotFoundError" { return false }
@@ -250,7 +250,7 @@ priv fn has_object_lock(c: S3Config) -> bool needs { http.Client, std.sys.Clock 
 }
 
 /// A bucket on an S3-compatible server.
-pub layer S3(move c: S3Config): norma.core.ObjectStore needs { http.Client, std.sys.Clock } {
+pub layer S3(move c: S3Config): norma.core.ObjectStore needs { http.Client, norma.core.Timer } {
     fn put(key: str, body: [u8], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
         if key.len() == 0 { fail .NotApplied { detail: "bad key" } }
         etag_of(send_ok(c, Call { method: .Put, key: key.clone(), headers: cond_headers(cond), body: body.to_vec() })?)?
@@ -324,7 +324,7 @@ pub layer S3(move c: S3Config): norma.core.ObjectStore needs { http.Client, std.
 }
 
 /// Sends a delete. A target that is already gone counts as deleted, but a missing bucket doesn't.
-priv fn drop_it(c: S3Config, move call: Call, gone: str) needs { http.Client, std.sys.Clock } fails { norma.core.StoreError } {
+priv fn drop_it(c: S3Config, move call: Call, gone: str) needs { http.Client, norma.core.Timer } fails { norma.core.StoreError } {
     let r: http.ClientResponse = send(c, move call)?
     if r.is_ok() { return }
     let code: str = error_code(r.body)

@@ -1,0 +1,264 @@
+/// Numbers and names from section 2 of docs/architecture.md.
+namespace norma.core
+
+/// Records in one block. A block belongs to one shard.
+pub const BLOCK_LEN: u64 = 65536
+
+/// Any number that fits in 48 bits. The rule is checked wherever one is made or decoded.
+pub type U48 = u64 where self <= 0xffff_ffff_ffff
+
+/// A record's permanent internal number: a 32-bit block and a 16-bit slot. Never shown to clients,
+/// never reused, and given out only by a commit.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct RecNo { pub n: U48 }
+
+/// A vector cluster's permanent number. It always means the same centre.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct ClusterNo { pub n: U48 }
+
+/// Traps on a number over 48 bits. For numbers from outside, use `RecNo.check`.
+@inline
+pub fn RecNo.of(n: u64) -> RecNo { RecNo { n: U48(n) } }
+
+pub fn RecNo.check(n: u64) -> Option<RecNo> { if n <= 0xffff_ffff_ffff { .Some(RecNo { n }) } else { .None } }
+
+pub fn ClusterNo.of(n: u64) -> ClusterNo { ClusterNo { n: U48(n) } }
+
+@inline
+pub fn RecNo.block(r: RecNo) -> u32 { (r.n >> 16).to_u32() }
+
+@inline
+pub fn RecNo.slot(r: RecNo) -> u32 { (r.n & 0xffff).to_u32() }
+
+pub fn RecNo.at(block: u32, slot: u32) -> RecNo requires slot < 65536 {
+    RecNo.of((block.to_u64() << 16) | slot.to_u64())
+}
+
+/// Commit number. It rises by one with every root write, and names a snapshot.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct Seq { pub n: u64 }
+
+/// Rises with every takeover of a namespace.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct Epoch { pub n: u64 }
+
+/// The `seq` of the commit that last changed a branch's records or ontology, or that created the
+/// branch. Reorganising files doesn't change it. It never repeats, so an old approval can't match a
+/// later branch of the same name.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct ContentVersion { pub n: u64 }
+
+/// An access list. Number 0 means nobody.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct AclNo { pub n: u32 }
+
+/// Version of the namespace's access list table.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct AclVersion { pub n: u64 }
+
+/// A group of callers, as numbered by the access list table.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct GroupNo { pub n: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct ShardNo { pub n: u16 }
+
+/// An entity or passage type in the compiled ontology. Like relation and property numbers, it comes
+/// from a counter in the root and is never reused, on any branch.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct TypeNo { pub n: u32 }
+
+/// A relation type in the compiled ontology.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct RelationNo { pub n: u32 }
+
+/// A relation type and the way it is followed. An inverse name is the same relation, `reverse`.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct Step {
+    pub relation: RelationNo
+    pub reverse: bool
+}
+
+/// A property in the compiled ontology.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct PropNo { pub n: u32 }
+
+/// One life of a branch. A branch made later under the same name gets another number, so a job
+/// can't commit to the wrong one. The first branch, `main`, is 1.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct BranchNo { pub n: u64 }
+
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct JobNo { pub n: u64 }
+
+/// 128 bits from `std.sys.Random`: request IDs, writer nonces and commit IDs.
+@derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
+pub struct Id128 { pub hi: u64, pub lo: u64 }
+
+/// The client's random ID for one write: 16 to 64 characters of `[A-Za-z0-9_-]`. A retry sends the
+/// same one.
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct RequestId { pub text: str }
+
+pub fn RequestId.check(text: str) -> Option<RequestId> {
+    if text.len() < 16 || text.len() > 64 { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !is_word(c) && c != '-' { return .None }
+    }
+    .Some(RequestId { text: text.clone() })
+}
+
+/// `[A-Za-z0-9_]`
+priv fn is_word(c: u8) -> bool { is_letter(c) || (c >= '0' && c <= '9') || c == '_' }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+
+priv fn push_hex(mut b: std.bytes.Bytes, x: u64) {
+    for i in 0u64..16 { b.push_byte(HEX[(x >> ((15 - i) * 4)) & 15]) }
+}
+
+/// 32 lowercase hexadecimal digits.
+pub fn Id128.to_hex(x: Id128) -> str {
+    let b = std.bytes.Bytes.with_capacity(32)
+    push_hex(mut b, x.hi)
+    push_hex(mut b, x.lo)
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+pub fn Id128.from_hex(s: str) -> Option<Id128> {
+    if s.len() != 32 { return .None }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        if i < 16 { hi = (hi << 4) | d.to_u64() } else { lo = (lo << 4) | d.to_u64() }
+    }
+    .Some(Id128 { hi, lo })
+}
+
+/// What clients call an entity or passage. Its text form is `Type/key`. A relation has one too: its
+/// type is stored as `~type`, and its key is `from/to` or `from/to/qualifier`, each percent-encoded.
+/// So one record has exactly one text form (docs/api.md, section 3).
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct PublicId {
+    pub type_name: str
+    pub key: str
+}
+
+/// The parts that name a relation.
+@derive(Eq, Hash, Show, bind.Pack)
+pub struct RelationKey {
+    pub source: PublicId
+    pub type_name: str
+    pub destination: PublicId
+    pub qualifier: str = ""
+}
+
+/// Longest type name and key, in bytes.
+pub const TYPE_NAME_MAX: u64 = 64
+pub const KEY_MAX: u64 = 512
+
+/// `[A-Za-z][A-Za-z0-9_]{0,63}`
+pub fn is_type_name(s: str) -> bool {
+    if s.is_empty() || s.len() > TYPE_NAME_MAX || !is_letter(s.byte(0)) { return false }
+    for i in 0..s.len() { if !is_word(s.byte(i)) { return false } }
+    true
+}
+
+/// 1 to 512 bytes without control characters.
+pub fn is_key(s: str) -> bool {
+    if s.is_empty() || s.len() > KEY_MAX { return false }
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+pub fn PublicId.of(type_name: str, key: str) -> PublicId { PublicId { type_name: type_name.clone(), key: key.clone() } }
+
+pub fn PublicId.is_relation(id: PublicId) -> bool { id.type_name.starts_with("~") }
+
+pub fn PublicId.text(id: PublicId) -> str { "${id.type_name}/${id.key}" }
+
+/// Reads the text form of any record. `None` for every spelling but the one that `text` writes.
+pub fn PublicId.parse(s: str) -> Option<PublicId> {
+    let cut = s.find("/") catch { NotFound { .. } => return .None }
+    let id = PublicId { type_name: s[0..cut].clone(), key: s[cut + 1..s.len()].clone() }
+    if id.is_relation() { return if RelationKey.of(id) is .Some(_) { .Some(id) } else { .None } }
+    if is_type_name(id.type_name) && is_key(id.key) { .Some(id) } else { .None }
+}
+
+priv const UPPER_HEX: [u8; 16] = b"0123456789ABCDEF"
+
+/// Encodes every byte except `A-Z a-z 0-9 - . _`.
+priv fn percent_encode(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_word(c) || c == '-' || c == '.' { b.push_byte(c) } else {
+            b.push_byte('%')
+            b.push_byte(UPPER_HEX[(c >> 4).to_u64()])
+            b.push_byte(UPPER_HEX[(c & 15).to_u64()])
+        }
+    }
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+priv fn percent_decode(s: str) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' {
+            if s.len() - i < 3 { return .None }
+            let hi = hex_digit(s.byte(i + 1))?
+            let lo = hex_digit(s.byte(i + 2))?
+            b.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            b.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    let text = b.to_str() catch { Malformed { .. } => return .None }
+    // Only one spelling is allowed, so that one record has one ID.
+    if percent_encode(text) == s { .Some(text) } else { .None }
+}
+
+pub fn RelationKey.public_id(k: RelationKey) -> PublicId {
+    let key = "${percent_encode(k.source.text())}/${percent_encode(k.destination.text())}"
+    if !k.qualifier.is_empty() { key.push("/${percent_encode(k.qualifier)}") }
+    PublicId { type_name: "~${k.type_name}", key }
+}
+
+/// The parts of a relation's ID. `None` for anything that `public_id` wouldn't write from valid parts.
+pub fn RelationKey.of(id: PublicId) -> Option<RelationKey> {
+    if !id.is_relation() { return .None }
+    let type_name = id.type_name[1..id.type_name.len()].clone()
+    if !is_type_name(type_name) { return .None }
+    let parts = id.key.split("/")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let source = PublicId.parse_node(percent_decode(parts[0])?)?
+    let destination = PublicId.parse_node(percent_decode(parts[1])?)?
+    let qualifier: str = ""
+    if parts.len() == 3 {
+        qualifier = percent_decode(parts[2])?
+        if !is_key(qualifier) { return .None }
+    }
+    .Some(RelationKey { source, type_name, destination, qualifier })
+}
+
+/// Like `parse`, but refuses relations: a relation can't be the end of another one.
+pub fn PublicId.parse_node(s: str) -> Option<PublicId> {
+    if s.starts_with("~") { return .None }
+    PublicId.parse(s)
+}
+
+/// The key of a record whose client gave none. It depends only on the request and the position in
+/// it, so a retry with a new writer names the same record.
+pub fn generated_key(request: RequestId, position: u32) -> str { "${request.text}.$position" }

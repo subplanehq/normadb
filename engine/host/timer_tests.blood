@@ -1,0 +1,10 @@
+namespace norma.host
+
+test "the live clock moves forward and random IDs differ" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, norma.core.Timer.Live } {
+        let a = norma.core.Timer.now_ns()
+        norma.core.Timer.sleep_ns(1_000_000)
+        assert norma.core.Timer.now_ns() - a >= 1_000_000
+        assert norma.core.Timer.random() != norma.core.Timer.random()
+    }
+}

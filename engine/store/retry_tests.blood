@@ -4,7 +4,7 @@ priv fn some_bytes(n: u64) -> Vec<u8> { std.Vec.from_fn(n) { i => (i % 251).to_u
 
 test "put_new ends with one whole object or an honest error" (seed: u64) {
     let faults: Faults = Faults { lose_reply: 150, lose_request: 150, late: 100, late_calls: 5, repeat: 100, busy: 50 }
-    provide { SimBucket.Memory(SimConfig { seed, faults, min_part: 10 }), std.sys.Clock.Test, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig { seed, faults, min_part: 10 }), norma.core.Timer.Sim(1), Sim(1) } {
         let done: u64 = 0
         for i in 0..100 {
             let key: str = "ns/d/1/n/$i"
@@ -26,14 +26,14 @@ test "put_new ends with one whole object or an honest error" (seed: u64) {
 }
 
 test "put_new never takes another object for its own" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Test, Sim(1) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1) } {
         norma.core.ObjectStore.put("k", some_bytes(3), .Always)?
         assert (try put_new("k", some_bytes(4), 3)) is .Err(.Damaged { .. })
     }
 }
 
 test "only reads are repeated" {
-    provide { SimBucket.Memory(SimConfig {}), std.sys.Clock.Test, Sim(1), RetryReads(3) } {
+    provide { SimBucket.Memory(SimConfig {}), norma.core.Timer.Sim(1), Sim(1), RetryReads(3) } {
         norma.core.ObjectStore.put("k", some_bytes(3), .Always)?
         SimBucket.plan([.Busy, .Busy])
         assert norma.core.ObjectStore.head("k")?.size == 3
