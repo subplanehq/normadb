@@ -78,7 +78,7 @@ priv fn history(s: Spoil) -> Watch fails { norma.core.RootRefused } {
     if s is .DeletesUncondemned { return l.w }
     l.root.condemned = []
     l.root.purges = [norma.core.Purge {
-        no: norma.core.Id128 { hi: 0, lo: 5 }, seq: l.root.seq, stage: .Started, count: 1, records: .Here([norma.core.RecNo.of(1)]), ids: .Here([]), key: norma.core.Id128 { hi: 0, lo: 6 },
+        no: norma.core.Id128 { hi: 0, lo: 5 }, seq: l.root.seq, cut: 0, stage: .Started, count: 1, records: .Here([norma.core.RecNo.of(1)]), ids: .Here([]), key: norma.core.Id128 { hi: 0, lo: 6 },
         created: 0, reason: "", hidden: .None, completed: .None, left_without_link: 0, declared: [],
     }]
     l.root.tail = []

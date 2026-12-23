@@ -16,6 +16,11 @@ pub enum Edit {
     MarkMerge { branch: BranchNo, base: Option<ObjectRef>, up: Seq, down: Seq },
     /// Swaps a branch's manifest. `new_content` is for a change to its records or ontology.
     SetManifest { branch: BranchNo, was: Option<ObjectRef>, now: ObjectRef, new_content: bool },
+    /// Swaps a manifest wherever it is a branch's, a merge base or a retained snapshot's. A purge
+    /// rewrites all of them. `now` must hold the same snapshot without the purged records.
+    SwapSnapshot { was: ObjectRef, now: ObjectRef },
+    /// The branch's records changed without new rows: a purge took some. Old approvals end.
+    NewContent(BranchNo),
     /// Rows for a branch that nobody sent as a write, such as the result of a merge. `was` is the
     /// content version that the rows were computed from.
     AddRows { branch: BranchNo, was: ContentVersion, rows: u32, data: TailData },
@@ -33,7 +38,7 @@ pub enum Edit {
     /// Leaves only `left` in a list, after the others are gone. `None` removes the list.
     ShrinkCondemned { seq: Seq, left: Option<Paged<ObjectId>> },
     /// Starts a purge and strips its records from every inline batch in the same root write. The
-    /// commit sets `seq`. `rows` are the records' numbers, whatever form `purge.records` has.
+    /// commit sets `seq` and `cut`. `rows` are the records' numbers, whatever form `purge.records` has.
     StartPurge { purge: Purge, rows: Vec<RecNo> },
     /// Replaces the purge with the same `no`.
     SetPurge(Purge),

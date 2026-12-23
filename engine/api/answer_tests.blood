@@ -1,0 +1,9 @@
+namespace norma.api
+
+test "an error body has the documented shape" {
+    let slow = norma.core.Fault.of(.SlowDown, "Wait \"a bit\".")
+    assert fault_body(slow) == "{\"error\":{\"code\":\"slow_down\",\"message\":\"Wait \\\"a bit\\\".\",\"retry\":\"same\"}}"
+    assert fault_response(slow).header("Retry-After") == .Some("1")
+    assert fault_body(wrong(.RightRequired, "read", "x")) == "{\"error\":{\"code\":\"right_required\",\"message\":\"x\",\"details\":{\"right\":\"read\"},\"retry\":\"no\"}}"
+    assert fault_body(wrong(.BadId, "ids[2]", "x")) == "{\"error\":{\"code\":\"bad_id\",\"message\":\"x\",\"field\":\"ids[2]\",\"retry\":\"no\"}}"
+}

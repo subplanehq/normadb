@@ -1,0 +1,96 @@
+/// The scores against formulas written a second time, over dense matrices and with no limits in reach.
+namespace norma.graph
+
+/// `out[a][b]`: what one unit of mass on `a` gives `b`, with the visible degree raised to `power`.
+priv fn dense(w: World, steps: Vec<Weighted>, by_root: bool) -> Vec<Vec<f64>> {
+    let n = w.nodes.len()
+    let out: Vec<Vec<f64>> = []
+    for a in 0..n {
+        let row: Vec<f64> = Vec.filled(n, 0.0)
+        let all: f64 = 0.0
+        for s in steps {
+            let hits: Vec<(u64, f64)> = []
+            for r in w.rels {
+                if r.kind != s.step.relation.n || !r.open || !w.nodes[r.from] || !w.nodes[r.to] { continue }
+                if !s.step.reverse && r.from == a { hits.push((r.to, r.score.to_f64() / 4.0)) }
+                if s.step.reverse && r.to == a { hits.push((r.from, r.score.to_f64() / 4.0)) }
+            }
+            all += s.weight * hits.len().to_f64()
+            let d = if by_root { std.f64.sqrt(hits.len().to_f64()) } else { 1.0 }
+            for h in hits { row[h.0] += s.weight * h.1 / d }
+        }
+        if !by_root && all > 0.0 { for b in 0..n { row[b] /= all } }
+        out.push(row)
+    }
+    out
+}
+
+priv fn times(x: Vec<f64>, m: Vec<Vec<f64>>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(x.len(), 0.0)
+    for a in 0..x.len() { for b in 0..x.len() { out[b] += x[a] * m[a][b] } }
+    out
+}
+
+priv fn scaled(x: Vec<f64>) -> Vec<f64> {
+    let top: f64 = 0.0
+    for v in x { if v > top { top = v } }
+    [if top > 0.0 { v / top } else { v } for v in x]
+}
+
+priv fn close(a: f64, b: f64) -> bool { let d = a - b; d < 1.0e-9 && d > -1.0e-9 }
+
+priv fn start(w: World, q: Question) -> Vec<f64> {
+    let x: Vec<f64> = Vec.filled(w.nodes.len(), 0.0)
+    for s in q.seeds { let n = plain(s.node); if n < x.len() && w.nodes[n] { x[n] += s.mass } }
+    x
+}
+
+test "expansion scores follow spike 1's formula" {
+    verify.property(seed: 3, trials: 10000) { mut t =>
+        let w = World.draw(mut t, 7, 24)
+        let q = Question.draw(mut t, w.nodes.len())
+        let m = dense(w, q.weighted(), true)
+        let one = scaled(times(start(w, q), m))
+        let two = scaled(times(one, m))
+        let want = [if q.two { one[i] + 0.3 * two[i] } else { one[i] } for i in 0..one.len()]
+        let got: Vec<f64> = Vec.filled(want.len(), 0.0)
+        let bug: Bug = .None
+        provide { Shards.Brute(w, 2, bug) } {
+            let x = expand(Expand { seeds: q.seeds.clone(), steps: q.weighted(), hops: if q.two { .Two } else { .One } })?
+            for r in x.reached { got[plain(r.node)] = r.score }
+        }
+        let ok = true
+        for i in 0..want.len() { ok = ok && close(got[i], want[i]) }
+        ok
+    }
+}
+
+test "PageRank matches power iteration, and its mass adds up to 1" {
+    verify.property(seed: 4, trials: 10000) { mut t =>
+        // With three nodes and a reach of 3, no node is left at the edge.
+        let w = World.draw(mut t, 3, 10)
+        let q = Question.draw(mut t, w.nodes.len())
+        let m = dense(w, q.weighted(), false)
+        let s = start(w, q)
+        let sum: f64 = 0.0
+        for v in s { sum += v }
+        let first = [if sum > 0.0 { v / sum } else { 0.0 } for v in s]
+        let x = first.clone()
+        for _ in 0u64..4 {
+            let y = [0.7 * v for v in times(x, m)]
+            let kept: f64 = 0.0
+            for v in y { kept += v }
+            for i in 0..y.len() { y[i] += (1.0 - kept) * first[i] }
+            x = y
+        }
+        let got: Vec<f64> = Vec.filled(x.len(), 0.0)
+        let total: f64 = 0.0
+        let bug: Bug = .None
+        provide { Shards.Brute(w, 2, bug) } {
+            for r in page_rank(PageRank { seeds: q.seeds.clone(), steps: q.weighted(), reach: Reach(3) })?.ranked { got[plain(r.node)] = r.mass; total += r.mass }
+        }
+        let ok = sum <= 0.0 || close(total, 1.0)
+        for i in 0..x.len() { ok = ok && (sum <= 0.0 || close(got[i], x[i])) }
+        ok
+    }
+}
