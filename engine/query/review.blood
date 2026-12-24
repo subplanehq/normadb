@@ -1,0 +1,181 @@
+namespace norma.query
+
+pub struct Reviewed {
+    pub review: norma.core.Review
+    pub widens: Vec<bool>
+}
+
+pub shareable service ReviewShelf {
+    fn find(key: str) -> Option<Shared<Reviewed>> from {};
+    fn keep(key: str, r: view Shared<Reviewed>);
+    fn is_cleared(key: str, who: norma.core.Digest) -> bool;
+    fn clear(key: str, who: norma.core.Digest);
+}
+
+priv const REVIEWS_KEPT: u64 = 4
+priv const CLEARED_MAX: u64 = 1000
+
+priv linear struct Shelved { key: str, cleared: Vec<norma.core.Digest>, review: Shared<Reviewed> }
+priv linear struct Shelves { all: Vec<Shelved> }
+
+priv fn drop_shelved(move s: Shelved) { let Shelved { review, .. } = move s; Shared.release(move review) }
+priv fn drop_first(mut s: Shelves) { try { drop_shelved(s.all.remove(0)?) } catch { std.NotFound { .. } => {} } }
+priv fn no_reviews() -> Shared<Mutex<Shelves>> { Shared.new_mutex<Shelves>(Shelves { all: Vec.new_linear<Shelved>() }) }
+priv fn drop_reviews(move s: Shared<Mutex<Shelves>>) {
+    Shared.release_mutex_with(move s) { move x => { let Shelves { all } = move x; Vec.drain_with(move all) { move y => drop_shelved(move y) } } }
+}
+priv fn find_shelved(s: Shelves, key: str) -> Option<Shared<Reviewed>> {
+    for x in s.all { if x.key == key { return .Some(x.review.share()) } }
+    .None
+}
+priv fn put_shelved(mut s: Shelves, key: str, move r: Shared<Reviewed>) {
+    if s.all.len() >= REVIEWS_KEPT { drop_first(mut s) }
+    s.all.push_linear(Shelved { key: key.clone(), cleared: [], review: move r })
+}
+priv fn is_cleared(s: Shelves, key: str, who: norma.core.Digest) -> bool {
+    for x in s.all { if x.key == key && x.cleared.contains(who) { return true } }
+    false
+}
+priv fn note_cleared(mut s: Shelves, key: str, who: norma.core.Digest) {
+    for i in 0..s.all.len() { if s.all[i].key == key && s.all[i].cleared.len() < CLEARED_MAX { s.all[i].cleared.push(who) } }
+}
+
+pub layer ReviewShelf.Live: ReviewShelf {
+    let state: Shared<Mutex<Shelves>> = no_reviews()
+    defer drop_reviews(move state)
+    fn find(key: str) -> Option<Shared<Reviewed>> { Shared.with_mutex(state) { mut s => find_shelved(s, key) } }
+    fn keep(key: str, r: view Shared<Reviewed>) { let mine = r.share(); Shared.with_mutex(state) { mut s => put_shelved(mut s, key, move mine) } }
+    fn is_cleared(key: str, who: norma.core.Digest) -> bool { Shared.with_mutex(state) { mut s => is_cleared(s, key, who) } }
+    fn clear(key: str, who: norma.core.Digest) { Shared.with_mutex(state) { mut s => note_cleared(mut s, key, who) } }
+}
+
+priv fn both_sides(root: norma.core.Root, branch: str) -> (norma.core.Branch, norma.core.Branch) fails { norma.core.Fault } {
+    let .Some(own) = root.branch_named(branch) else { fail norma.core.Fault.of(.BranchNotFound, "no branch has this name") }
+    let up: Option<norma.core.Branch> = match own.parent { .Some(no) => root.branch(no), .None => .None }
+    let .Some(parent) = up else { fail norma.core.Fault.of(.BadRequest, "this branch has no parent to merge with") }
+    (own, parent)
+}
+
+priv fn hidden_part() -> norma.core.Fault { norma.core.Fault.of(.ReviewForbidden, "you can't see every record that this merge would change") }
+
+pub fn review(ns: str, state: RootState, groups: Option<Vec<str>>, branch: str, to_parent: bool, settled: Vec<norma.core.Settled>, deadline: norma.core.Deadline) -> Shared<Reviewed> from {}
+    needs { ReviewShelf, norma.core.Reviews, norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let root = state.root
+    if !root.is_loaded() { fail norma.core.Fault.of(.Internal, "the root isn't loaded") }
+    let (own, parent) = both_sides(root, branch)?
+    if root.settings.uses_acls && groups is .None { fail norma.core.Fault.of(.GroupsRequired, "this namespace needs the caller's groups") }
+    // The number of the branch, because a name can be used again. The access lists decide what widens access.
+    let key = "$ns ${own.no.n} $to_parent ${own.content.n} ${parent.content.n} ${root.acl_version.n} ${std.text.show(settled)}"
+    let old: Option<Shared<Reviewed>> = ReviewShelf.find(key)
+    let r = match move old { .Some(x) => move x, .None => { let new = make_review(ns, state, branch, to_parent, settled)?; ReviewShelf.keep(key, new); move new } }
+    let who = norma.core.Digest.of(std.bytes.of_str("${std.text.show(groups)} ${std.text.show(state.hidden.to_vec())}"))
+    if ReviewShelf.is_cleared(key, who) { return move r }
+    let (source, target) = if to_parent { (own, parent) } else { (parent, own) }
+    let seen: Result<bool, norma.core.Fault> = Shared.with(r) { x => try may_review(ns, state, groups, source, target, x.review, deadline) }
+    let ok = match move seen { .Ok(ok) => ok, .Err(e) => { Shared.release(move r); fail e } }
+    if !ok { Shared.release(move r); fail hidden_part() }
+    ReviewShelf.clear(key, who)
+    move r
+}
+
+priv fn make_review(ns: str, state: RootState, branch: str, to_parent: bool, settled: Vec<norma.core.Settled>) -> Shared<Reviewed> from {}
+    needs { norma.core.Reviews, norma.core.Blocks } fails { norma.core.Fault }
+{
+    let review = norma.core.Reviews.review(ns, state.root, branch, to_parent, settled)?
+    let widens: Vec<bool> = [false for _ in review.changes]
+    if state.root.settings.uses_acls {
+        let table = told(try norma.permissions.current_table(ns, state.root))?
+        widens = [c.source is .Some(_) && table.widens(list_number(table, c.target), list_number(table, c.source)) for c in review.changes]
+    }
+    Shared.new(Reviewed { review, widens })
+}
+
+/// The number of a record's access list, or `NOBODY`.
+priv fn list_number(table: norma.permissions.AclTable, r: Option<norma.core.Record>) -> norma.core.AclNo {
+    if r is .Some(x) { if x.acl is .Some(name) { return table.find(name) ?? norma.core.NOBODY } }
+    norma.core.NOBODY
+}
+
+priv const REVIEW_CHUNK: u64 = 1000
+
+priv fn sees_all(ns: str, state: RootState, b: norma.core.Branch, groups: Option<Vec<str>>, ids: Vec<norma.core.PublicId>, deadline: norma.core.Deadline) -> bool
+    needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    if ids.is_empty() { return true }
+    let s = load(ns, state, .Head(b.clone()))?
+    let from: u64 = 0
+    while from < ids.len() {
+        deadline_told(deadline)?
+        let some: Vec<norma.core.PublicId> = [ids[i].clone() for i in from..std.num.min(from + REVIEW_CHUNK, ids.len())]
+        for r in read_records(s, groups.clone(), some, false, deadline)?.records { if r is .None { return false } }
+        from += REVIEW_CHUNK
+    }
+    true
+}
+
+priv fn may_review(ns: str, state: RootState, groups: Option<Vec<str>>, source: norma.core.Branch, target: norma.core.Branch, r: norma.core.Review, deadline: norma.core.Deadline) -> bool
+    needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let there: Vec<norma.core.PublicId> = [c.id.clone() for c in r.changes if c.source is .Some(_)]
+    if !sees_all(ns, state, source, groups, there, deadline)? { return false }
+    let here: Vec<norma.core.PublicId> = [c.id.clone() for c in r.changes if c.target is .Some(_)]
+    if !sees_all(ns, state, target, groups, here, deadline)? { return false }
+    if !state.root.settings.uses_acls { return true }
+    // What a record was before may have been on another list.
+    let table = told(try norma.permissions.current_table(ns, state.root))?
+    let mine = table.permitted(groups ?? [])
+    for c in r.changes { if c.base is .Some(_) { if !mine.contains(list_number(table, c.base)) { return false } } }
+    true
+}
+
+pub const BANDS: u64 = 11
+
+pub fn band_of(confidence: f64) -> u64 {
+    let k: u64 = 0
+    while k + 1 < BANDS && (k + 1).to_f64() / 10.0 <= confidence { k += 1 }
+    k
+}
+
+@derive(Eq, Show)
+pub struct Wanted {
+    pub types: Vec<str> = []
+    pub kinds: Kinds = Kinds { entity: true, passage: true, relation: true }
+    pub changes: Vec<norma.core.ChangeKind> = []
+    pub only_conflicts: bool = false
+    pub min_confidence: Option<f64> = .None
+    pub max_confidence: Option<f64> = .None
+    pub sample: Option<u64> = .None
+    pub seed: u64 = 0
+}
+
+pub fn subject(c: norma.core.RecordChange) -> Option<norma.core.Record> { if c.source is .Some(_) { c.source.clone() } else if c.base is .Some(_) { c.base.clone() } else { c.target.clone() } }
+
+pub fn subject_type(c: norma.core.RecordChange) -> (str, str) {
+    let .Some(r) = subject(c) else { return (c.id.type_name.clone(), "entity") }
+    match r.body { .Relation(k) => (k.type_name.clone(), "relation"), .Passage(_) => (c.id.type_name.clone(), "passage"), .Entity { .. } => (c.id.type_name.clone(), "entity") }
+}
+
+pub fn source_confidence(c: norma.core.RecordChange) -> Option<f64> { match c.source { .Some(r) => r.meta.confidence, .None => .None } }
+
+priv fn Wanted.takes(w: Wanted, c: norma.core.RecordChange) -> bool {
+    if w.only_conflicts && c.conflicts.is_empty() { return false }
+    if !w.changes.is_empty() && !w.changes.contains(c.change) { return false }
+    let (type_name, kind) = subject_type(c)
+    if !(match kind { "relation" => w.kinds.relation, "passage" => w.kinds.passage, _ => w.kinds.entity }) { return false }
+    if !w.types.is_empty() && !w.types.contains(type_name) { return false }
+    if w.min_confidence is .Some(least) { match source_confidence(c) { .Some(x) => { if x < least { return false } }, .None => return false } }
+    if w.max_confidence is .Some(most) { match source_confidence(c) { .Some(x) => { if x >= most { return false } }, .None => return false } }
+    true
+}
+
+pub fn Wanted.pick(w: Wanted, r: norma.core.Review) -> Vec<u64> {
+    let all: Vec<u64> = [i for i in 0..r.changes.len() if w.takes(r.changes[i])]
+    let .Some(n) = w.sample else { return all }
+    if all.len() <= n { return all }
+    let drawn: Vec<(u64, u64)> = [(norma.core.Digest.of(std.bytes.of_str("${w.seed} ${r.changes[i].id.text()}")).hi, i) for i in all]
+    drawn.sort()
+    let out: Vec<u64> = [drawn[k].1 for k in 0..n]
+    out.sort()
+    out
+}

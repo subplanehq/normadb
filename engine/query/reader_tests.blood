@@ -5,7 +5,6 @@ shareable service OneRoot { fn set(bytes: [u8]); fn down(yes: bool); }
 struct Kept { n: u64, bytes: Vec<u8> }
 fn no_root() -> Shared<Mutex<Kept>> { Shared.new_mutex<Kept>(Kept { n: 0, bytes: [] }) }
 
-/// A bucket that holds one namespace's root and nothing else.
 layer OneRoot.Memory: OneRoot, norma.core.ObjectStore {
     let body: Shared<Mutex<Kept>> = no_root()
     let gone: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -44,7 +43,6 @@ priv fn root_at(n: u64, acls: bool) -> norma.core.Root {
     r
 }
 
-/// The commit that a query would run on, or the code of its error.
 priv fn seq_of(at: ReadAt) -> str needs { Snapshots } {
     let got: Result<Open, norma.core.Fault> = try Snapshots.open("t", at, 1_000_000_000)
     match move got {
@@ -69,7 +67,6 @@ test "a snapshot is reused for a second, and min_seq and latest look for a newer
                     assert seq_of(ReadAt { latest: true }) == "3"
                     assert seq_of(ReadAt { at_seq: .Some(norma.core.Seq { n: 2 }) }) == "Code.SnapshotExpired"
                     assert seq_of(ReadAt { branch: "other" }) == "Code.BranchNotFound"
-                    // The regular check finds the next commit.
                     put_root(root_at(4, true))?
                     norma.core.TimerControl.advance(1_500_000_000)
                     Snapshots.tick()

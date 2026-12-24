@@ -423,7 +423,7 @@ function mergePanel(panel, v, out, again) {
       if (!c.can_merge) { fill(said, problems(c)); go.disabled = false; return; }
       const m = await ns(v.url + '/merge', { request_id: state.request, ...body(), ...(state.message && { message: state.message }) });
       st.seen[b.parent] = m.seq; st.reviews.delete(st.ns + '/' + b.name); try { sessionStorage.removeItem(v.key); } catch { /* storage is off */ }
-      fill(out, h('h1', {}, 'Merged into ' + b.parent), h('p', { role: 'status' }, count(m.applied.created + m.applied.changed + m.applied.deleted, 'change') + ' from ' + b.name + ' applied in commit ' + m.seq + '.'), h('p', {}, h('a', { href: link('branches') }, 'Back to branches')));
+      fill(out, h('h1', {}, 'Merged into ' + b.parent), h('p', { role: 'status' }, (m.applied ? count(m.applied.created + m.applied.changed + m.applied.deleted, 'change') : 'All changes') + ' from ' + b.name + ' applied in commit ' + m.seq + '.'), h('p', {}, h('a', { href: link('branches') }, 'Back to branches')));
     } catch (e) { fill(said, reviewError(e, again)); go.disabled = e.code === 'version_changed'; }
   };
   const go = h('button', { type: 'button', class: 'main', disabled: !can || left > 0 || v.tooMany || rejected.length > 0, onclick: run }, 'Merge ' + count(v.total, 'change') + ' into ' + b.parent);

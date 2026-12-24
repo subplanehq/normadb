@@ -1,13 +1,9 @@
-/// Registered callers, for group lists that don't fit in a header (docs/api.md, section 2). They live in one node's memory.
 namespace norma.api
 
-/// What a client registered. The rights are those it asked for: whoever uses the ID is limited by its own key as well.
 @derive(Eq, Show)
 pub struct Registered {
     pub user: Option<str>
-    /// Sorted, without repeats.
     pub groups: Vec<str>
-    /// `None` keeps the rights of the key.
     pub rights: Option<Rights>
 }
 
@@ -17,12 +13,10 @@ priv const CALLERS_MAX: u64 = 10_000
 priv struct Entry { who: Registered, until_ns: i64 }
 
 pub shareable service Callers {
-    /// The same content always gets the same ID.
     fn register(who: Registered) -> str;
     fn find(id: str) -> Option<Registered>;
 }
 
-/// The ID says nothing by itself. It works only for a key that may name callers anyway.
 pub fn Registered.id(r: Registered) -> str {
     let b = std.bytes.Bytes.new()
     put_part(mut b, if r.user is .Some(_) { "u" } else { "-" })
@@ -41,7 +35,6 @@ priv fn remember(mut all: Map<str, Entry>, id: str, who: Registered, now: i64) {
     if all.len() >= CALLERS_MAX && !all.contains(id) {
         let old: Vec<str> = []
         for k in all.keys() { if all.get_cloned(k) is .Some(e) { if e.until_ns <= now { old.push(k.clone()) } } }
-        // With nothing expired, some caller has to register again.
         if old.is_empty() { for k in all.keys() { if old.is_empty() { old.push(k.clone()) } } }
         for k in old { let _ = all.remove(k) }
     }

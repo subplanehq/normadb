@@ -1,0 +1,159 @@
+/// Gate E as a program: a writer that sends rows as fast as the limits of section 13 allow, and the real
+/// background jobs behind it.
+///
+/// ```text
+/// fold ROWS_PER_COMMIT SECONDS DIMS TEXT_BYTES UPDATE_PERCENT WAIT_MS
+/// ```
+///
+/// One root write takes WAIT_MS, like any other request. Rows wait once 20,000 aren't folded, so the rate that
+/// comes out is the one that folding keeps up with.
+namespace norma.bench.fold
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") ?? () }
+
+struct Plan { rows: u64, seconds: i64, dims: u64, text: u64, updates: u64, wait_ns: i64 }
+
+struct Pen { root: norma.core.Root, next: u64, rows: u64, live: u64, held_ns: i64, landed: u64, folds: u64, rng: std.rand.Rng, centres: Vec<Vec<f32>> }
+
+/// Four in ten rows are passages with text and a vector, three are entities with one, three are relations.
+fn make_row(mut p: Pen, plan: Plan, rec: u64) -> norma.core.Row {
+    let kind = rec % 10
+    let id = norma.core.PublicId.of(if kind < 4 { "Doc" } else { "Thing" }, "key-$rec")
+    if kind >= 7 && rec > 100 {
+        let a = p.rng.below(rec - 10)
+        let b = p.rng.below(rec - 10)
+        let source = a - a % 10
+        let destination = b - b % 10 + 5
+        let key = norma.core.RelationKey { source: norma.core.PublicId.of("Doc", "key-$source"), type_name: "about", destination: norma.core.PublicId.of("Thing", "key-$destination"), qualifier: "$rec" }
+        let t = norma.core.RowType.Relation { no: norma.core.RelationNo { n: 1 }, source: norma.core.RecNo.of(source), destination: norma.core.RecNo.of(destination) }
+        return norma.core.Row { rec: norma.core.RecNo.of(rec), id: key.public_id(), type_no: t, acl: norma.core.AclNo { n: 1 + (rec % 50).to_u32() }, record: .Some(norma.core.Record.relation(key)) }
+    }
+    let r = if kind < 4 { norma.core.Record.passage(id, words(mut p, plan.text)) } else { norma.core.Record.entity(id) }
+    r.properties.push(norma.core.Property { name: "year", value: .Int(1990 + (rec % 35).to_i64()) })
+    let centre = p.centres[p.rng.below(p.centres.len())].clone()
+    r.vectors.push(norma.core.DenseVector { space: "v", values: [x + (p.rng.unit_f32() - 0.5) * 0.8 for x in centre], model: "m", version: "1" })
+    norma.core.Row { rec: norma.core.RecNo.of(rec), id, type_no: if kind < 4 { .Passage(norma.core.TypeNo { n: 1 }) } else { .Entity(norma.core.TypeNo { n: 2 }) }, acl: norma.core.AclNo { n: 1 + (rec % 50).to_u32() }, record: .Some(r) }
+}
+
+fn words(mut p: Pen, bytes: u64) -> str {
+    let s: str = ""
+    while s.len() < bytes { s.push("w${p.rng.below(20_000)} ") }
+    s
+}
+
+fn make_batch(mut p: Pen, plan: Plan) -> norma.core.Batch {
+    let b = norma.core.Batch { requests: [], rows: [], replaces: [] }
+    let used: Set<u64> = Set.new()
+    for _ in 0..plan.rows {
+        if p.next > 1_000 && p.rng.below(100) < plan.updates {
+            let old = p.rng.below(p.next)
+            if !used.insert(old) { continue }
+            b.rows.push(make_row(mut p, plan, old))
+            b.replaces.push(norma.core.RecNo.of(old))
+            continue
+        }
+        let _ = used.insert(p.next)
+        b.rows.push(make_row(mut p, plan, p.next))
+        p.next += 1
+        p.live += 1
+    }
+    b
+}
+
+fn next_root(mut p: Pen) { p.root.seq = norma.core.Seq { n: p.root.seq.n + 1 }; p.root.commit = norma.core.Id128 { hi: 3, lo: p.root.seq.n } }
+
+fn waiting(p: Pen) -> u64 { let n: u64 = 0; for t in p.root.tail { n += t.rows.to_u64() }; n }
+
+/// The writer: one root write at a time, with the next batch made while the last one travels.
+fn write(mut p: Pen, plan: Plan) needs { norma.core.Jobs, norma.core.Timer, norma.core.WriterUploads, std.sys.Stdio } {
+    norma.core.Jobs.observe("n", p.root)
+    let began = norma.core.Timer.now_ns()
+    let shown = began
+    let shown_rows: u64 = 0
+    while norma.core.Timer.now_ns() - began < plan.seconds * 1_000_000_000 {
+        let start = norma.core.Timer.now_ns()
+        let full = waiting(p) + plan.rows > norma.core.UNFOLDED_MAX || p.root.tail.len() >= norma.core.LARGE_BATCHES_MAX
+        if !full {
+            let b = make_batch(mut p, plan)
+            let bytes = norma.core.encode_object(.Batch, b)
+            let r = norma.core.WriterUploads.put("n", bytes) catch { _ => return }
+            let seq = norma.core.Seq { n: p.root.seq.n + 1 }
+            let _ = try p.root.add_rows(norma.core.MAIN, seq, b.rows.len().to_u32(), .Stored(r))
+            p.rows += b.rows.len()
+        }
+        let job = norma.core.Jobs.ready("n")
+        if job is .Some(c) { if p.root.apply_job(c) { p.landed += 1; if !c.folded.is_empty() { p.folds += 1 } } }
+        if !full || job is .Some(_) {
+            norma.core.Timer.sleep_ns(plan.wait_ns)
+            next_root(mut p)
+            norma.core.Jobs.observe("n", p.root)
+        } else {
+            norma.core.Timer.sleep_ns(5_000_000)
+            p.held_ns += norma.core.Timer.now_ns() - start
+        }
+        let now = norma.core.Timer.now_ns()
+        if now - shown > 10_000_000_000 {
+            let rate = (p.rows - shown_rows) * 1_000 / ((now - shown) / 1_000_000).to_u64()
+            say("${(now - began) / 1_000_000_000} s: ${p.rows} rows, $rate rows/s, ${waiting(p)} waiting, ${p.folds} folds and ${p.landed - p.folds} other jobs landed")
+            shown = now
+            shown_rows = p.rows
+        }
+    }
+}
+
+/// Folds the rest without new rows, so that the final counts can be compared.
+fn drain(mut p: Pen, plan: Plan) needs { norma.core.Jobs, norma.core.Timer } {
+    let began = norma.core.Timer.now_ns()
+    while !p.root.tail.is_empty() && norma.core.Timer.now_ns() - began < 30_000_000_000 {
+        norma.core.Jobs.want_fold("n", norma.core.MAIN)
+        if norma.core.Jobs.ready("n") is .Some(c) {
+            if p.root.apply_job(c) { p.landed += 1 }
+            norma.core.Timer.sleep_ns(plan.wait_ns)
+            next_root(mut p)
+            norma.core.Jobs.observe("n", p.root)
+        } else { norma.core.Timer.sleep_ns(5_000_000) }
+    }
+}
+
+fn keep_stepping(role: norma.worker.Role, done: std.sync.Atomic<bool>) needs { norma.worker.Desk, norma.core.Timer } {
+    while !done.load(.SeqCst) { if !norma.worker.Desk.step(role) { norma.core.Timer.sleep_ns(2_000_000) } }
+}
+
+fn argument(at: u64, otherwise: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.arg(at) { .Some(a) => std.num.parse_u64(a) ?? otherwise, .None => otherwise }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { norma.worker.JobFailed } {
+    let plan = Plan { rows: argument(0, 1_000), seconds: argument(1, 60).to_i64(), dims: argument(2, 768), text: argument(3, 1_000), updates: argument(4, 10), wait_ns: argument(5, 50).to_i64() * 1_000_000 }
+    say("${plan.rows} rows per commit for ${plan.seconds} s, ${plan.dims} dimensions, ${plan.text} bytes of text, ${plan.updates}% updates, ${plan.wait_ns / 1_000_000} ms per request")
+    let settings = norma.core.Settings.new(true)
+    settings.spaces.push(norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: plan.dims.to_u32(), distance: .Cosine })
+    let root = norma.core.Root.empty(settings, norma.core.Id128 { hi: 1, lo: 1 }, 0)
+    root.epoch = norma.core.Epoch { n: 1 }
+    root.counters.next_record = 1 << 40
+    let rng = std.rand.seeded(7)
+    let centres: Vec<Vec<f32>> = [[rng.unit_f32() - 0.5 for _ in 0..plan.dims] for _ in 0u64..300]
+    let pen = Pen { root, next: 0, rows: 0, live: 0, held_ns: 0, landed: 0, folds: 0, rng, centres }
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    provide { std.tasks.PoolTasks, norma.core.Timer.Live, Drawer.Memory(), Bucket(plan.wait_ns), Warm(), Uploads(plan.wait_ns), Builders(), norma.core.VectorClusters.Live, norma.worker.Crew.Here, norma.core.Jobs.Live(norma.worker.Tempo {}) } {
+        scope {
+            let light = fork { keep_stepping(.Light, done) }
+            let heavy = fork { keep_stepping(.Heavy, done) }
+            write(mut pen, plan)
+            drain(mut pen, plan)
+            done.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move light)
+            std.tasks.Task.join_ok(move heavy)
+        }
+        let (puts, bytes) = Drawer.sent()
+        let branches = pen.root.branches.here()
+        let state = norma.worker.load_manifest("n", branches[0].manifest, pen.root.settings)?
+        let rows: u64 = 0
+        let hidden: u64 = 0
+        for p in state.parts { if p.kind is .Records { rows += p.rows; hidden += p.hidden } }
+        let late = waiting(pen)
+        say("${state.m.records} records folded, $late rows waiting, ${pen.live} records written. ${state.parts.len()} parts, ${state.clusters.len()} clusters, $hidden of $rows stored rows hidden")
+        let (failed, last) = norma.worker.Desk.trouble()
+        say("${pen.rows} rows in ${plan.seconds} s, ${pen.rows / plan.seconds.to_u64()} rows/s. The writer was held for ${pen.held_ns / 1_000_000_000} s. $puts uploads, ${bytes / 1_000_000} MB. $failed failures $last")
+    }
+}
