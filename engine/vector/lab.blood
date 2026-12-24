@@ -2,7 +2,6 @@
 /// gate A run the index with it, and follow the same rules as the real worker.
 namespace norma.vector.lab
 
-/// Objects by ID, and the sections of them that were read.
 pub linear struct Shelf {
     objects: Map<norma.core.ObjectId, Vec<u8>>
     index: Map<(norma.core.ObjectId, u64), u64>
@@ -25,7 +24,6 @@ priv fn Shelf.section(mut s: Shelf, object: norma.core.ObjectId, at: u64, len: u
     out
 }
 
-/// Deletes an object and everything that was read of it.
 priv fn Shelf.drop_object(mut s: Shelf, object: norma.core.ObjectId) {
     let _ = s.objects.remove(object)
     let gone: Vec<(norma.core.ObjectId, u64)> = []
@@ -35,7 +33,6 @@ priv fn Shelf.drop_object(mut s: Shelf, object: norma.core.ObjectId) {
     }
 }
 
-/// Reads from a shelf, and checks every section as the real cache does the first time.
 pub layer norma.core.Blocks.Lab(shelf: Shared<Mutex<Shelf>>): norma.core.Blocks {
     fn section(_ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
         Shared.with_mutex(shelf, { mut x => x.section(object.id, s.at, s.len) })
@@ -46,16 +43,13 @@ pub layer norma.core.Blocks.Lab(shelf: Shared<Mutex<Shelf>>): norma.core.Blocks 
     fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
 }
 
-/// One shard of one namespace.
 pub struct Lab {
     pub view: norma.core.ShardView
     pub next_job: u64
     pub next_cluster: u64
     pub next_object: u64
-    /// Records of each part, and the hidden ones among them.
     recs: Vec<norma.core.RecordSet>
     masks: Vec<norma.core.RecordSet>
-    /// Records written or deleted since the running cluster job read its snapshot.
     pub touched: norma.core.RecordSet
 }
 
@@ -66,7 +60,6 @@ pub fn Lab.new(settings: norma.core.Settings) -> Lab {
     }
 }
 
-/// A row with a vector in one space.
 pub fn row(rec: norma.core.RecNo, space: str, move values: Vec<f32>) -> norma.core.Row {
     let n: u64 = rec.n
     let id = norma.core.PublicId.of("Doc", "$n")
@@ -83,7 +76,6 @@ priv fn Lab.put(mut l: Lab, shelf: Shared<Mutex<Shelf>>, move bytes: Vec<u8>) ->
     r
 }
 
-/// Uploads a part and puts it into the snapshot. `hide` are rows that are out of date already.
 pub fn Lab.install(mut l: Lab, shelf: Shared<Mutex<Shelf>>, b: norma.core.BuiltPart, job: u64, hide: norma.core.RecordSet) {
     let object = l.put(shelf, norma.core.seal(.Part, b.bytes))
     let d = norma.core.Section { at: b.directory.at + norma.core.ENVELOPE_LEN, len: b.directory.len, crc: b.directory.crc }
@@ -93,7 +85,6 @@ pub fn Lab.install(mut l: Lab, shelf: Shared<Mutex<Shelf>>, b: norma.core.BuiltP
     l.hide(shelf, l.view.parts.len() - 1, hide)
 }
 
-/// Records in a part, read back from its bytes.
 priv fn records_of(b: norma.core.BuiltPart) -> Vec<norma.core.RecNo> {
     let dir = b.bytes.view_of()[b.directory.at..b.directory.at + b.directory.len]
     try {
@@ -103,7 +94,6 @@ priv fn records_of(b: norma.core.BuiltPart) -> Vec<norma.core.RecNo> {
     } catch { norma.core.Damaged { .. } => [] }
 }
 
-/// Adds the part's records among `recs` to its mask.
 priv fn Lab.hide(mut l: Lab, shelf: Shared<Mutex<Shelf>>, part: u64, recs: norma.core.RecordSet) {
     let more = false
     for r in recs.to_vec() { if l.recs[part].contains(r) && l.masks[part].insert(r) { more = true } }
@@ -113,14 +103,12 @@ priv fn Lab.hide(mut l: Lab, shelf: Shared<Mutex<Shelf>>, part: u64, recs: norma
     l.view.parts[part].mask = .Some(object)
 }
 
-/// Deletes records, or takes out their old version before a new one is folded.
 pub fn Lab.remove(mut l: Lab, shelf: Shared<Mutex<Shelf>>, recs: [norma.core.RecNo]) {
     let set = norma.core.RecordSet.of(recs)
     for i in 0..l.view.parts.len() { l.hide(shelf, i, set) }
     for r in recs { let _ = l.touched.insert(r) }
 }
 
-/// Folds rows into all three kinds of parts. `busy` clusters take no new records.
 pub fn Lab.fold(mut l: Lab, shelf: Shared<Mutex<Shelf>>, rows: [norma.core.Row], busy: [norma.core.ClusterNo]) needs { std.tasks.Tasks } fails { norma.core.BuildError } {
     let recs = [r.rec for r in rows]
     l.remove(shelf, recs)
@@ -133,7 +121,6 @@ pub fn Lab.fold(mut l: Lab, shelf: Shared<Mutex<Shelf>>, rows: [norma.core.Row],
     }
 }
 
-/// Commits a cluster job that started from an older snapshot. Records touched since then stay out.
 pub fn Lab.commit(mut l: Lab, shelf: Shared<Mutex<Shelf>>, c: norma.core.ClusterChange) {
     let job = l.next_job
     l.next_job += 1
@@ -152,7 +139,6 @@ pub fn Lab.commit(mut l: Lab, shelf: Shared<Mutex<Shelf>>, c: norma.core.Cluster
     l.touched = norma.core.RecordSet.new()
 }
 
-/// Merges all parts of a kind into one, without hidden rows and rows of ended clusters.
 pub fn Lab.merge(mut l: Lab, shelf: Shared<Mutex<Shelf>>, kind: norma.core.PartKind) fails { norma.core.BuildError } {
     let inputs: Vec<norma.core.PartInput> = []
     let keep: Vec<norma.core.Part> = []
@@ -173,11 +159,9 @@ pub fn Lab.merge(mut l: Lab, shelf: Shared<Mutex<Shelf>>, kind: norma.core.PartK
     let job = l.next_job
     l.next_job += 1
     for b in out { l.install(shelf, b, job, norma.core.RecordSet.new()) }
-    // No older snapshot is in use here, so the merged parts can go.
     for i in inputs { let id = i.part.object.id; Shared.with_mutex(shelf, { mut x => x.drop_object(id) }) }
 }
 
-/// Records of a codes part whose cluster is gone.
 priv fn Lab.ended(l: Lab, object: [u8], p: norma.core.Part) -> Vec<norma.core.RecNo> {
     let out: Vec<norma.core.RecNo> = []
     try {
@@ -194,7 +178,6 @@ priv fn Lab.ended(l: Lab, object: [u8], p: norma.core.Part) -> Vec<norma.core.Re
     out
 }
 
-/// Runs what `plan` asks for until nothing is left, or `limit` jobs have run. Returns how many ran.
 pub fn Lab.settle(mut l: Lab, shelf: Shared<Mutex<Shelf>>, space: str, limit: u64) -> u64 needs { norma.core.VectorClusters } fails { norma.core.IndexError } {
     let done: u64 = 0
     while done < limit {

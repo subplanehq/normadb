@@ -1,14 +1,9 @@
-/// Vectors on their way in: scaling, padding, the rotation, and the stored rows.
-///
 /// All three distances become one number to rank by, `<x, q> + bias(x)`. The bias is `-|x|² / 2` for
 /// L2 and 0 for the others, so nothing after this file has to know the distance.
 namespace norma.vector
 
-/// Dimensions after padding with zeros. Codes have one bit for each of them.
 pub fn padded(dimensions: u32) -> u64 requires dimensions <= 16384 ensures { r => r % 128 == 0 } { (dimensions.to_u64() + 127) / 128 * 128 }
 
-/// Writes a client's vector into `out` as the index uses it. For `Cosine` it gets length 1.
-///
 /// The writer refuses vectors that aren't finite, and those without a direction for `Cosine`. If one
 /// comes here anyway it becomes all zeros, because a fold that failed would fail again for ever.
 pub fn prepare(x: [f32], distance: norma.core.Distance, mut out: [f32]) requires x.len() <= out.len() {
@@ -18,18 +13,15 @@ pub fn prepare(x: [f32], distance: norma.core.Distance, mut out: [f32]) requires
     for i in 0..out.len() { out[i] = if i < x.len() && scale > 0.0 { (x[i].to_f64() * scale).to_f32() } else { 0.0 } }
 }
 
-/// What ranking adds to `<x, q>`.
 pub fn bias_of(x: [f32], distance: norma.core.Distance) -> f32 requires x.len() % 32 == 0 {
     if distance == .L2 { -0.5 * norma.vector.kernels.dot_f32(x, x) } else { 0.0 }
 }
 
-/// The score that clients see: the similarity, or minus the squared distance for L2.
 @inline
 pub fn score_of(rank: f32, query: [f32], distance: norma.core.Distance) -> f64 requires query.len() % 32 == 0 {
     if distance == .L2 { 2.0 * rank.to_f64() - norma.vector.kernels.dot_f32(query, query).to_f64() } else { rank.to_f64() }
 }
 
-/// `y += a * x`
 @overflow(wrap) @inline
 pub fn add_scaled(mut y: [f32], x: [f32], a: f32) requires y.len() == x.len() && x.len() % 32 == 0 {
     let s = std.simd.f32x8.splat(a)
@@ -46,7 +38,6 @@ pub fn add_scaled(mut y: [f32], x: [f32], a: f32) requires y.len() == x.len() &&
 
 pub fn scale_by(mut x: [f32], a: f32) { for i in 0..x.len() { x[i] *= a } }
 
-/// Scales `x` to length 1. Leaves a vector without direction alone and returns false.
 pub fn normalise(mut x: [f32]) -> bool {
     let sum: f64 = 0.0
     for v in x { sum += v.to_f64() * v.to_f64() }
@@ -55,17 +46,7 @@ pub fn normalise(mut x: [f32]) -> bool {
     true
 }
 
-/// The rotation that comes before the sign bits. It spreads every vector's length evenly over all
-/// dimensions, and keeps products as they are.
-///
-/// Codes stay readable only as long as this gives the same result. So it is defined exactly here:
-/// four rounds, and nothing in them but signs from `splitmix64`, sums, and fixed factors. A part
-/// names the version and the seed. **Any change needs a new version number.**
-///
-/// A round flips signs, applies a Hadamard transform to as many dimensions as the largest power of
-/// two that fits (the first ones in even rounds, the last ones in odd rounds), and then mixes the
-/// first half with the second. That is about 40 times less work than a full matrix, which would also
-/// take 4 MB per part at 1,024 dimensions.
+/// Stored codes depend on this exact result. **Any change needs a new version number.**
 pub const ROTATION: u16 = 1
 
 pub struct Rotation { priv signs: Vec<f32>, priv width: u64 }
@@ -98,12 +79,10 @@ pub fn Rotation.turn(r: Rotation, x: [f32], mut out: [f32]) requires x.len() == 
     }
 }
 
-/// The transform of `x[from..from + n]`, times `scale`.
 @overflow(wrap)
 priv fn hadamard(mut x: [f32], from: u64, n: u64, scale: f32) requires n % 128 == 0 && from <= x.len() && n <= x.len() - from {
     let i = from
     while i < from + n {
-        // The first three levels stay inside eight neighbours.
         let v = [x[i], x[i + 1], x[i + 2], x[i + 3], x[i + 4], x[i + 5], x[i + 6], x[i + 7]]
         let a = [v[0] + v[1], v[0] - v[1], v[2] + v[3], v[2] - v[3], v[4] + v[5], v[4] - v[5], v[6] + v[7], v[6] - v[7]]
         let b = [a[0] + a[2], a[1] + a[3], a[0] - a[2], a[1] - a[3], a[4] + a[6], a[5] + a[7], a[4] - a[6], a[5] - a[7]]
@@ -149,15 +128,12 @@ priv fn mix(mut x: [f32]) requires x.len() % 128 == 0 {
     }
 }
 
-/// Bytes before the values of a stored row: what one unit is worth, and the bias, both float32.
 pub const ROW_HEAD: u64 = 8
 
-/// Bytes of a stored row, or `None` for a codec that rows can't have.
 pub fn row_bytes(codec: norma.core.Codec, width: u64) -> Option<u64> requires width <= 16384 {
     match codec { .Int8 => .Some(ROW_HEAD + width), .Float16 => .Some(ROW_HEAD + width * 2), _ => .None }
 }
 
-/// Appends a stored row. Values are divided by the largest one first, so any length fits.
 pub fn push_row(codec: norma.core.Codec, x: [f32], bias: f32, mut out: std.bytes.Bytes) requires codec == .Int8 || codec == .Float16 {
     let top: f32 = 1e-30
     for v in x { top = top.max(v.abs()) }
@@ -172,7 +148,6 @@ pub fn push_row(codec: norma.core.Codec, x: [f32], bias: f32, mut out: std.bytes
     }
 }
 
-/// Reads a row back as floats.
 pub fn read_row(codec: norma.core.Codec, row: [u8], mut out: [f32]) requires row.len() >= 8 {
     let unit = std.f32.from_bits(std.bytes.load_u32_le(row, 0))
     if codec == .Int8 {
@@ -182,11 +157,9 @@ pub fn read_row(codec: norma.core.Codec, row: [u8], mut out: [f32]) requires row
     }
 }
 
-/// A query in the forms that the kernels need. A search task keeps one between queries.
 pub struct Query {
     pub full: Vec<f32>
     pub small: Vec<i16>
-    /// What one unit of `small` is worth.
     pub unit: f32
 }
 
@@ -201,7 +174,6 @@ pub fn Query.set(mut q: Query, x: [f32], distance: norma.core.Distance) requires
     q.unit = top / limit
 }
 
-/// The rank of a stored row for this query.
 @inline
 pub fn Query.rank(q: Query, codec: norma.core.Codec, row: [u8]) -> f32 requires row.len() >= 8 {
     let unit = std.f32.from_bits(std.bytes.load_u32_le(row, 0))

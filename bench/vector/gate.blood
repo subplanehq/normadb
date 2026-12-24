@@ -1,27 +1,20 @@
-/// Filters, ground truth, recall and latency, as spike 3's protocol defines them.
 namespace norma.bench.vector
 
 pub const FILTERS: u64 = 10
 pub fn filter_name(k: u64) -> str {
     match k { 0 => "all", 1 => "random 10%", 2 => "random 3%", 3 => "random 1%", 4 => "random 0.1%", 5 => "topic 10%", 6 => "topic 3%", 7 => "topic 1%", _ => if k == 8 { "topic 0.1%" } else { "shell 1%" } }
 }
-/// Permitted share in thousandths.
 priv const SHARES: [u64; 4] = [100, 30, 10, 1]
 
-/// One query with one filter.
 pub struct Case {
-    /// Permitted records. Empty means all.
     pub list: Vec<norma.core.RecNo>
-    /// The tenth best product among permitted records.
     pub tenth: f32
 }
 
-/// The base set as prepared rows, and which of them are live.
 pub struct Truth { pub rows: view Vec<f32>, pub width: u64, pub live: view Vec<bool> }
 
 priv fn row_of(t: Truth, i: u64) -> [f32] from { t } { t.rows.view_of()[i * t.width..(i + 1) * t.width] }
 
-/// Products of `count` queries with every row, a tile of rows at a time.
 priv fn products(t: Truth, queries: [f32], count: u64) -> Vec<Vec<f32>> {
     let w = t.width
     let n = t.rows.len() / w
@@ -35,7 +28,6 @@ priv fn products(t: Truth, queries: [f32], count: u64) -> Vec<Vec<f32>> {
     out
 }
 
-/// The live rows with the `count` highest values of `sign * xs`.
 priv fn best_rows(t: Truth, xs: [f32], sign: f32, count: u64) -> Vec<u64> {
     let all = Vec.with_capacity<norma.vector.Scored>(xs.len())
     for i in 0..xs.len() { if t.live[i] { all.push(norma.vector.Scored { score: sign * xs[i], id: i }) } }
@@ -51,7 +43,6 @@ priv fn tenth_of(xs: [f32], ids: [u64]) -> f32 {
     if best.len() < 10 { std.f32.NEG_INFINITY } else { best[9].score }
 }
 
-/// All filters for `count` queries from `first` on. Query `q` always gets the same filters.
 priv fn cases_of(t: Truth, queries: [f32], first: u64, count: u64) -> Vec<Case> {
     let w = t.width
     let live = [i for i in 0..t.live.len() if t.live[i]]
@@ -65,7 +56,6 @@ priv fn cases_of(t: Truth, queries: [f32], first: u64, count: u64) -> Vec<Case> 
         let rng = std.rand.seeded(1000 + first + q)
         for v in row_of(t, far[rng.below(far.len())]) { anchors.push(v) }
         let mine: Vec<Vec<u64>> = []
-        // The first records of one shuffle, so a smaller random set lies inside the larger ones.
         let mixed = live.clone()
         for i in 0..n / 10 { let j = i + rng.below(n - i); mixed.swap(i, j) }
         for s in SHARES { mine.push(mixed.view_of()[0..n * s / 1000].to_vec()) }
@@ -86,7 +76,6 @@ priv fn cases_of(t: Truth, queries: [f32], first: u64, count: u64) -> Vec<Case> 
     out
 }
 
-/// `FILTERS` cases for every query.
 pub fn all_cases(t: Truth, queries: [f32]) -> Vec<Case> needs { std.tasks.Tasks } {
     let nq = queries.len() / t.width
     let batches = [b for b in 0..(nq + 15) / 16]
@@ -98,7 +87,6 @@ pub fn all_cases(t: Truth, queries: [f32]) -> Vec<Case> needs { std.tasks.Tasks 
 
 pub struct Measured { pub recall: f64, pub worst5: f64, pub p50: f64, pub p99: f64, pub scored: f64 }
 
-/// What stays the same between queries on one snapshot.
 pub struct World {
     pub view: view norma.core.ShardView
     pub column: view norma.core.AclColumn
@@ -107,8 +95,6 @@ pub struct World {
     pub hidden: view norma.core.RecordSet
 }
 
-/// Runs queries `from..to` with one filter on one thread. The clock covers the whole call of the
-/// service, from the client's vector to the ten hits. The filter's record set is ready, as in spike 3.
 pub fn measure(w: World, t: Truth, raw: [norma.core.DenseVector], prepared: [f32], cases: [Case], filter: u64, from: u64, to: u64, repeats: u64) -> Measured
     needs { norma.core.VectorIndex, norma.core.Timer } fails { norma.core.IndexError }
 {
@@ -126,7 +112,6 @@ pub fn measure(w: World, t: Truth, raw: [norma.core.DenseVector], prepared: [f32
         let start = norma.core.Timer.now_ns()
         let hits: Vec<norma.core.Hit> = []
         let n: u64 = c.list.len()
-        // The query engine's plan: a short list goes to `rescore` whole.
         if filter > 0 && n <= max {
             let list: Vec<norma.core.Hit> = []
             for r in c.list { if scope.folded(r) is .Some(rec) { list.push(norma.core.Hit { rec, score: 0.0 }) } }

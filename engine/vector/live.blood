@@ -1,13 +1,9 @@
-/// The index as other areas see it: `VectorIndex.Live`, and the tables it keeps between queries.
 namespace norma.vector
 
-/// Tables kept between queries. One is in use per space, shard and branch. For 10M records it takes
-/// about 60 MB.
 priv const KEPT: u64 = 32
 
 priv linear struct Entry { key: norma.core.Digest, table: Shared<Loaded> }
 
-/// Most recently used last.
 priv linear struct Tables { entries: Vec<Entry> }
 
 priv fn no_tables() -> Mutex<Tables> { Mutex.new(Tables { entries: Vec.new_linear<Entry>() }) }
@@ -49,17 +45,14 @@ priv fn Tables.find(mut t: Tables, key: norma.core.Digest) -> Option<Shared<Load
     for i in 0..t.entries.len() { if t.entries[i].key == key { at = i } }
     if at == t.entries.len() { return .None }
     let out = t.entries[at].table.share()
-    // Moves it to the end.
     while at + 1 < t.entries.len() { t.entries.swap(at, at + 1); at += 1 }
     .Some(move out)
 }
 
-/// The table of a snapshot, built if no query has used it lately.
 priv fn table_for(m: Mutex<Tables>, view: norma.core.ShardView, space: norma.core.VectorSpace) -> Shared<Loaded> needs { norma.core.Blocks } fails { norma.core.IndexError } requires space.dimensions > 0 && space.dimensions <= 16384 {
     let key = table_key(view, space.name)
     let hit = m.with({ mut t => t.find(key) })
     match move hit { .Some(x) => return x, .None => {} }
-    // Two queries may both build it. That costs time, but never holds up others.
     let made = Shared.new(load(view, space)?)
     let kept = made.share()
     let old = m.with({ mut t => t.keep(Entry { key, table: move kept }) })
@@ -67,15 +60,12 @@ priv fn table_for(m: Mutex<Tables>, view: norma.core.ShardView, space: norma.cor
     move made
 }
 
-/// Adds an entry, and gives back the one that has been unused the longest if there are too many.
 priv fn Tables.keep(mut t: Tables, move e: Entry) -> Option<Entry> {
     t.entries.push_linear(move e)
     if t.entries.len_linear() <= KEPT { return .None }
     try { .Some(t.entries.remove(0)?) } catch { std.NotFound { .. } => .None }
 }
 
-/// The dense space that a query names. A client can ask for one that doesn't exist, but the API
-/// refuses that before it comes here.
 priv fn asked_space(view: norma.core.ShardView, query: norma.core.DenseVector) -> norma.core.VectorSpace fails { norma.core.IndexError }
     ensures { r => r.dimensions > 0 && r.dimensions <= 16384 }
 {
@@ -120,8 +110,6 @@ priv fn rescore_in(x: Loaded, view: norma.core.ShardView, query: norma.core.Dens
         if tail_vector(r, x.space) is .Some(v) { out.push(Scored { score: rank_raw(v, q, x.space.distance), id: r.rec.n }) }
     }
     if !old.is_empty() { recs.retain { r => !old.contains(r) } }
-    // A short list of permitted records arrives here whole, and most of it is far from the best. The
-    // 8-bit rows are half as long, and rule those out.
     let keep = Reach.of(view.settings, k, 0).middle
     if recs.len() > keep * 4 { recs = best_middle(view.namespace_name, x, q, recs, keep, deadline)? }
     for s in rank_exact(view.namespace_name, x, q, recs, deadline)? { out.push(s) }
@@ -130,7 +118,6 @@ priv fn rescore_in(x: Loaded, view: norma.core.ShardView, query: norma.core.Dens
     let best: Vec<norma.core.Hit> = []
     for s in out {
         let rec = norma.core.RecNo.of(s.id)
-        // The place in `given`, which is usually in order. If not, look through all of it.
         let at = first_from(given, rec)
         if at == given.len() || given[at] != rec { at = 0; while given[at] != rec { at += 1 } }
         best.push(norma.core.Hit { rec: hits[at].rec, score: score_of(s.score, q.full, x.space.distance) })
@@ -138,7 +125,6 @@ priv fn rescore_in(x: Loaded, view: norma.core.ShardView, query: norma.core.Dens
     best
 }
 
-/// The first place in a rising list whose record is not below `r`.
 priv fn first_from(recs: [norma.core.RecNo], r: norma.core.RecNo) -> u64 ensures { at => at <= recs.len() } {
     let lo: u64 = 0
     let hi = recs.len()
@@ -158,7 +144,6 @@ priv fn outcome_rescore(x: Loaded, view: norma.core.ShardView, query: norma.core
     try { .Ok(rescore_in(x, view, query, hits, k, deadline)?) } catch { norma.core.IndexError.Store(e) => .Err(.Store(e)), norma.core.IndexError.Damaged(d) => .Err(.Damaged(d)), norma.core.IndexError.TooLate => .Err(.TooLate) }
 }
 
-/// Dense search over the parts that [[build]] and [[VectorClusters]] make.
 pub layer norma.core.VectorIndex.Live: norma.core.VectorIndex needs { norma.core.Blocks, norma.core.Timer } {
     let tables: Mutex<Tables> = no_tables()
     defer close_tables(move tables)

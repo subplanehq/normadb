@@ -1,14 +1,7 @@
-/// The inner loops of vector search. Everything reads little-endian bytes in place, so a stored
-/// object needs no decoding before it is searched.
-///
-/// Lengths are multiples of `TILE`. Each loop cuts its inputs to one tile first, which lets the
-/// compiler prove every load in range and leaves one check per tile.
 namespace norma.vector.kernels
 
-/// Vectors are padded with zeros to a multiple of this many dimensions.
 pub const TILE: u64 = 32
 
-/// Records per block of codes.
 pub const LANES: u64 = 32
 
 /// The largest magnitude a query may use in `dot_i8`, so that a sum of `dims` products with an
@@ -20,7 +13,6 @@ pub fn query_limit(dims: u64) -> u64
     std.num.min(8191, 2147483647 / (127 * dims))
 }
 
-/// Product of two float vectors.
 @overflow(wrap) @inline
 pub fn dot_f32(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() && a.len() % 32 == 0 {
     let s0 = std.simd.f32x8.splat(0.0)
@@ -40,7 +32,6 @@ pub fn dot_f32(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() && a.len()
     std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
 }
 
-/// Product of a float query and a stored float16 row.
 @overflow(wrap) @inline
 pub fn dot_f16(q: [f32], row: [u8]) -> f32 requires row.len() == q.len() * 2 && q.len() % 32 == 0 {
     let s0 = std.simd.f32x8.splat(0.0)
@@ -60,7 +51,6 @@ pub fn dot_f16(q: [f32], row: [u8]) -> f32 requires row.len() == q.len() * 2 && 
     std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
 }
 
-/// Product of a 16-bit query, limited by `query_limit`, and a stored 8-bit row.
 @overflow(wrap) @inline
 pub fn dot_i8(q: [i16], row: [u8]) -> i32 requires row.len() == q.len() && q.len() % 32 == 0 {
     let s0 = std.simd.i32x8.splat(0)
@@ -76,7 +66,6 @@ pub fn dot_i8(q: [i16], row: [u8]) -> i32 requires row.len() == q.len() && q.len
     std.simd.i32x8.reduce_add(s0 + s1)
 }
 
-/// The same 32 bytes read as sixteen 16-bit lanes.
 @inline priv fn wide(v: simd<u8, 32>) -> simd<u16, 16> {
     let bytes = std.simd.u8x32.to_array(v)
     std.simd.u16x16.load(bytes, 0)
@@ -118,7 +107,6 @@ pub fn scan_block(codes: [u8], lut: [u8], mut out: [u16]) requires codes.len() =
     }
 }
 
-/// One 16-byte half of `t`, repeated in both halves.
 @inline priv fn both(t: simd<u8, 32>, half: u64) -> simd<u8, 32> {
     let a = std.simd.u8x32.to_array(t)
     let h = half * 16

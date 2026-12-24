@@ -1,21 +1,14 @@
-/// Builds and merges the three kinds of vector parts. Pure, apart from using all cores.
-///
-/// A row's vectors go into one part per kind and space. Vectors of a space that the settings don't
-/// have, or with another number of dimensions, are refused as damage, because the writer checks both.
 namespace norma.vector
 
 priv fn is_ours(kind: norma.core.PartKind) -> bool { kind == .VectorCodes || kind == .VectorMiddle || kind == .VectorExact }
 
-/// The dense space of this name.
 pub fn space_of(settings: norma.core.Settings, name: str) -> Option<norma.core.VectorSpace> {
     for s in settings.spaces { if s.name == name && s.kind == .Dense && s.dimensions > 0 && s.dimensions <= 16384 { return .Some(s.clone()) } }
     .None
 }
 
-/// The prepared vectors of one space, in order of record number.
 pub struct Prepared { pub recs: Vec<norma.core.RecNo>, pub rows: Vec<f32> }
 
-/// Takes the vectors of one space out of these rows. Rows without one are left out.
 pub fn prepared(space: norma.core.VectorSpace, rows: [norma.core.Row]) -> Prepared fails { norma.core.Damaged } requires space.dimensions <= 16384 {
     let w = padded(space.dimensions)
     let out = Prepared { recs: [], rows: [] }
@@ -35,12 +28,10 @@ pub fn prepared(space: norma.core.VectorSpace, rows: [norma.core.Row]) -> Prepar
     out
 }
 
-/// The clusters of one space with their padded centres, ready for assignment.
 pub struct Targets { pub numbers: Vec<norma.core.ClusterNo>, pub centres: Vec<f32> }
 
 priv fn is_in(xs: [norma.core.ClusterNo], x: norma.core.ClusterNo) -> bool { for y in xs { if y == x { return true } }; false }
 
-/// Clusters rise by number. Ones in `without` are left out.
 pub fn Targets.of(space: norma.core.VectorSpace, clusters: [norma.core.Cluster], without: [norma.core.ClusterNo]) -> Targets fails { norma.core.Damaged } requires space.dimensions <= 16384 {
     let w = padded(space.dimensions)
     let order: Vec<Scored> = []
@@ -55,11 +46,9 @@ pub fn Targets.of(space: norma.core.VectorSpace, clusters: [norma.core.Cluster],
     out
 }
 
-/// A record on its way into a cluster: its number, its row, and the cluster's place in the targets.
 @derive(Copy)
 pub struct Filing { pub rec: norma.core.RecNo, pub row: u64, pub to: u64 }
 
-/// Codes these records and lays them out by cluster. `rows` and `t` are padded to the same width.
 pub fn file_codes(space: norma.core.VectorSpace, shard: norma.core.ShardNo, seed: u64, t: Targets, rows: [f32], filings: [Filing]) -> norma.core.BuiltPart needs { std.tasks.Tasks }
     requires filings.len() > 0 && space.dimensions > 0 && space.dimensions <= 16384
 {
@@ -85,7 +74,6 @@ pub fn file_codes(space: norma.core.VectorSpace, shard: norma.core.ShardNo, seed
     codes_part(space.name, shard, CodeForm { distance: space.distance, rotation: ROTATION, seed, width: w.to_u32() }, clusters)
 }
 
-/// `PartBuilder.build` for the vector kinds.
 pub fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> needs { std.tasks.Tasks } fails { norma.core.BuildError } {
     if !is_ours(kind) { fail .WrongKind }
     let out: Vec<norma.core.BuiltPart> = []
@@ -113,7 +101,6 @@ pub fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.
     out
 }
 
-/// A section of a whole object, checked.
 pub fn cut(object: [u8], s: norma.core.Section) -> [u8] from { object } fails { norma.core.Damaged } {
     if s.at > object.len() || s.len > object.len() - s.at { fail norma.core.Damaged { what: "section outside its part" } }
     let b = object[s.at..s.at + s.len]

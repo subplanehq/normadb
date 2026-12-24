@@ -1,9 +1,7 @@
-/// Answers of the whole index against a plain scan, and files that are damaged.
 namespace norma.vector
 
 fn some_vector(mut t: std.Tape, dims: u64) -> Vec<f32> { [((t.uint_span(0, 2000).to_f64() - 1000.0) / 500.0).to_f32() for _ in 0..dims] }
 
-/// The score that the API promises for a pair, worked out plainly.
 fn plain_score(q: [f32], x: [f32], distance: norma.core.Distance) -> f64 {
     let dot: f64 = 0.0
     let qq: f64 = 0.0
@@ -16,7 +14,6 @@ fn plain_score(q: [f32], x: [f32], distance: norma.core.Distance) -> f64 {
     }
 }
 
-/// A small index next to the plain list of what it should hold.
 struct Pair { l: norma.vector.lab.Lab, truth: Vec<(u64, Vec<f32>)> }
 
 fn space_settings(dims: u64, distance: norma.core.Distance) -> norma.core.Settings {
@@ -27,8 +24,6 @@ fn space_settings(dims: u64, distance: norma.core.Distance) -> norma.core.Settin
     s
 }
 
-/// Rows in the parts and in the tail, some of them written twice, and records with a vector only in
-/// another space.
 fn grow_pair(mut t: std.Tape, shelf: Shared<Mutex<norma.vector.lab.Shelf>>, dims: u64, distance: norma.core.Distance, n: u64) -> Pair
     needs { norma.core.VectorClusters, std.tasks.Tasks } fails { norma.core.BuildError, norma.core.IndexError }
 {
@@ -43,7 +38,6 @@ fn grow_pair(mut t: std.Tape, shelf: Shared<Mutex<norma.vector.lab.Shelf>>, dims
     l.fold(shelf, rows, [])?
     l.fold(shelf, others, [])?
     let _ = l.settle(shelf, "v", 20)?
-    // New versions of a third of them. Half of those stay in the tail.
     let again: Vec<norma.core.Row> = []
     for i in 0..n {
         if i % 3 != 0 { continue }
@@ -62,7 +56,6 @@ fn column_of(p: Pair) -> norma.core.AclColumn {
     c
 }
 
-/// The best `k` by a plain scan over the records that aren't hidden.
 fn plain_best(p: Pair, q: [f32], distance: norma.core.Distance, hidden: norma.core.RecordSet, k: u64) -> Vec<(f64, u64)> {
     let all: Vec<(f64, u64)> = []
     for x in p.truth { if !hidden.contains(norma.core.RecNo.of(x.0)) { all.push((plain_score(q, x.1, distance), x.0)) } }
@@ -71,7 +64,6 @@ fn plain_best(p: Pair, q: [f32], distance: norma.core.Distance, hidden: norma.co
     all
 }
 
-/// Same scores in the same places, within what float16 rounds away. Equal scores may swap records.
 fn agree(got: [norma.core.Hit], want: [(f64, u64)], p: Pair, q: [f32], distance: norma.core.Distance) -> bool {
     if got.len() != want.len() { return false }
     let slack = 0.02 * (1.0 + plain_score(q, q, .Dot))
@@ -109,10 +101,8 @@ fn trial(mut t: std.Tape) -> bool needs { std.tasks.Tasks, norma.core.Timer } fa
                 let got = norma.core.VectorIndex.search(p.l.view, query, scope, 10, 0, exact, FOREVER)?
                 if !agree(got.hits, want, p, q, distance) { ok = false }
                 for h in got.hits { if hidden.contains(h.rec.no()) { ok = false } }
-                // Hidden records are not even scored.
                 if got.scored != n - hidden.len() { ok = false }
             }
-            // The same through a short list, as for a caller who may see few records.
             let list: Vec<norma.core.Hit> = []
             for x in p.truth { if scope.fresh(norma.core.RecNo.of(x.0)) is .Some(rec) { list.push(norma.core.Hit { rec, score: 0.0 }) } }
             for i in 0u64..20 { if scope.fresh(norma.core.RecNo.of(i * 1000 + 1)) is .Some(rec) { list.push(norma.core.Hit { rec, score: 0.0 }) } }
@@ -155,8 +145,6 @@ test "a search past its deadline stops" {
     }
 }
 
-// ---- Damaged files ----
-
 fn part_bytes(kind: norma.core.PartKind) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } fails { norma.core.BuildError } {
     let t = std.tape.fresh(9)
     let s = space_settings(6, .L2)
@@ -171,7 +159,6 @@ fn part_bytes(kind: norma.core.PartKind) -> (Vec<u8>, Vec<u8>) needs { std.tasks
     (dir, bytes[at..at + index.len].to_vec())
 }
 
-/// Changes a few bytes, and sometimes the length.
 fn spoil(mut t: std.Tape, mut b: Vec<u8>) {
     for _ in 0..t.uint_span(1, 4) { if b.len() > 0 { b[t.uint_span(0, b.len() - 1)] = t.uint_span(0, 255).to_u8() } }
     if t.uint_span(0, 3) == 0 { b.truncate(t.uint_span(0, b.len())) }
@@ -194,7 +181,6 @@ test "damaged directories and record indexes are refused or read, but never trap
             try { let x = open_codes(a)?; let _ = dead_lanes(x, c, mask)? } catch { norma.core.Damaged { .. } => {} }
             try { let whole = open_codes(codes)?; let _ = dead_lanes(whole, c, mask)? } catch { norma.core.Damaged { .. } => {} }
             try { let x = open_rows(b)?; for i in 0..std.num.min(x.count.to_u64(), 500) { let _ = x.place(i) } } catch { norma.core.Damaged { .. } => {} }
-            // Whatever is accepted is in order, so that a record is found where it is listed.
             try {
                 let x = Numbers.read(d, 200, false)?
                 let all = x.to_vec()

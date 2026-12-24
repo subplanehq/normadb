@@ -1,7 +1,7 @@
-/// Gate A as a program. It builds the index through the same calls as the worker, and searches
-/// through the same service as the query engine.
+/// Gate A: recall and speed of the vector index on real embeddings.
 ///
 /// ```text
+/// blood build norma.bench.vector.main --release -o gate
 /// gate tune  X.f32 DIMS ROWS Q.f32 TUNE TEST      tries settings on the first TUNE queries
 /// gate test  X.f32 DIMS ROWS Q.f32 TUNE TEST      runs the TEST queries after those
 /// gate churn X.f32 DIMS ROWS Q.f32 TUNE TEST random|drift
@@ -12,9 +12,14 @@ namespace norma.bench.vector
 
 const BATCH: u64 = 50000
 
+// The pass marks, for every filter but `random 3%`, `topic 3%` and `shell 1%`.
+const MIN_RECALL: f64 = 0.95
+const MAX_P99_MS: f64 = 5.0
+const MAX_RECALL_DROP: f64 = 0.01
+const JUDGED: [u64; 7] = [0, 1, 3, 4, 5, 7, 8]
+
 fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") ?? () }
 
-/// Vectors in a file of little-endian float32.
 struct File { bytes: view std.ReadMap, dims: u64 }
 fn vector_at(f: File, i: u64) -> Vec<f32> {
     let b = f.bytes.view_of()
@@ -40,7 +45,6 @@ fn prepared_rows(f: File, from: u64, count: u64) -> Vec<f32> needs { std.tasks.T
 
 struct Totals { jobs: u64, moved: u64 }
 
-/// Folds rows in batches, and runs cluster jobs after each one, as the worker would.
 fn add(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shelf>>, f: File, ids: [u64], batch: u64, jobs: bool, mut t: Totals) needs { norma.core.VectorClusters, std.tasks.Tasks } fails { norma.core.BuildError, norma.core.IndexError } {
     let at: u64 = 0
     while at < ids.len() {
@@ -51,7 +55,6 @@ fn add(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shelf>>
     }
 }
 
-/// Builds an index over these rows from nothing.
 fn create(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shelf>>, f: File, ids: [u64]) needs { norma.core.VectorClusters, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { norma.core.BuildError, norma.core.IndexError } {
     let t0 = std.perf.now_ns()
     let s = l.view.settings
@@ -59,7 +62,6 @@ fn create(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shel
     let rng = std.rand.seeded(s.vectors.seed)
     let sample: Vec<u64> = []
     for i in 0..ids.len() { if rng.below(ids.len() - i) < want - sample.len() { sample.push(ids[i]) } }
-    // As many clusters as the whole set needs, not just the sample.
     let founding = s.clone()
     founding.cluster_size = std.num.max(1, s.vectors.train_per_cluster)
     l.view.clusters = norma.core.VectorClusters.found("v", rows_of(f, sample), norma.core.ClusterNo.of(l.next_cluster), founding)?
@@ -72,8 +74,8 @@ fn create(mut l: norma.vector.lab.Lab, shelf: Shared<Mutex<norma.vector.lab.Shel
     say("built ${ids.len()} rows, clusters=${l.view.clusters.len()} jobs=$jobs seconds=${(std.perf.now_ns() - t0) / 1000000000}")
 }
 
-/// Runs `f` for a snapshot, with everything that a query needs around it.
-fn report(l: norma.vector.lab.Lab, t: Truth, f: File, q: File, from: u64, to: u64, repeats: u64, label: str, filters: [u64], cases: [Case], prepared: [f32]) needs { norma.core.VectorIndex, norma.core.Timer, std.sys.Stdio } fails { norma.core.IndexError } {
+fn report(l: norma.vector.lab.Lab, t: Truth, f: File, q: File, from: u64, to: u64, repeats: u64, label: str, filters: [u64], cases: [Case], prepared: [f32]) -> Vec<f64> needs { norma.core.VectorIndex, norma.core.Timer, std.sys.Stdio } fails { norma.core.IndexError } {
+    let recalls: Vec<f64> = []
     let column = norma.core.AclColumn.new()
     for i in 0..t.live.len() { if t.live[i] { column.set(norma.core.RecNo.of(i), norma.core.AclNo { n: 1 }) } }
     let mine = norma.core.AclSet.from_words([2])
@@ -83,8 +85,13 @@ fn report(l: norma.vector.lab.Lab, t: Truth, f: File, q: File, from: u64, to: u6
     let _ = f
     for k in filters {
         let m = measure(world, t, raw, prepared, cases, k, from, to, repeats)?
-        say("$label | ${filter_name(k)} | recall=${m.recall} worst5%=${m.worst5} p50=${m.p50} p99=${m.p99} scored=${m.scored}")
+        let judged = false
+        for j in JUDGED { if j == k { judged = true } }
+        let verdict = if !judged { "" } else if m.recall < MIN_RECALL { "MISSED recall" } else if m.p99 > MAX_P99_MS { "MISSED time" } else { "passed" }
+        say("$label | ${filter_name(k)} | recall=${m.recall} worst5%=${m.worst5} p50=${m.p50} p99=${m.p99} scored=${m.scored} $verdict")
+        recalls.push(m.recall)
     }
+    recalls
 }
 
 const ALL: [u64; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -117,17 +124,16 @@ fn gate(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Ta
         let t0 = std.perf.now_ns()
         let cases = all_cases(t, prepared)
         say("ground truth seconds=${(std.perf.now_ns() - t0) / 1000000000}")
-        if a[0] == "test" { report(l, t, x, q, tune, nq, 3, "test", ALL, cases, prepared)?; return }
+        if a[0] == "test" { let _ = report(l, t, x, q, tune, nq, 3, "test", ALL, cases, prepared)?; return }
         for p in [64u32, 80, 96] { for m in [6000u32, 8000, 10000] {
             l.view.settings.vectors.probe_clusters = p
             l.view.settings.vectors.min_codes = m
-            report(l, t, x, q, 0, tune, 2, "tune P=$p T=$m", [0u64, 1, 2, 5, 6], cases, prepared)?
+            let _ = report(l, t, x, q, 0, tune, 2, "tune P=$p T=$m", [0u64, 1, 2, 5, 6], cases, prepared)?
         } }
-        report(l, t, x, q, 0, tune, 2, "tune", [3u64, 4, 7, 8, 9], cases, prepared)?
+        let _ = report(l, t, x, q, 0, tune, 2, "tune", [3u64, 4, 7, 8, 9], cases, prepared)?
     }
 }
 
-/// Replaces 30% of the first `n` rows by the rows after them, in 100 steps.
 fn churn(x: File, q: File, n: u64, tune: u64, nq: u64, queries: [f32], shelf: Shared<Mutex<norma.vector.lab.Shelf>>, mut l: norma.vector.lab.Lab, drift: bool)
     needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, norma.core.Timer, norma.core.VectorIndex, norma.core.VectorClusters } fails { norma.core.IndexError, norma.core.BuildError }
 {
@@ -136,12 +142,10 @@ fn churn(x: File, q: File, n: u64, tune: u64, nq: u64, queries: [f32], shelf: Sh
     let w = norma.vector.padded(x.dims.to_u32())
     let rows = prepared_rows(x, 0, all)
     let rng = std.rand.seeded(77)
-    // Which rows start in the index, which leave it, and which come.
     let start: Vec<u64> = []
     let leave: Vec<u64> = []
     let come: Vec<u64> = []
     if drift {
-        // 100 topics. Whole topics are held back, and whole topics leave.
         let sample = Vec.with_capacity<f32>(20000 * w)
         for _ in 0u64..20000 { let r = rng.below(all); for v in rows.view_of()[r * w..(r + 1) * w] { sample.push(v) } }
         let topics = norma.vector.train(sample, w, 100, 10, 5, true)
@@ -155,7 +159,6 @@ fn churn(x: File, q: File, n: u64, tune: u64, nq: u64, queries: [f32], shelf: Sh
         let gone: u64 = 0
         for o in order { if got < pool { role[o] = 1; got += sizes[o] } else if gone < pool { role[o] = 2; gone += sizes[o] } }
         for i in 0..all { match role[near[i].centre.to_u64()] { 1 => come.push(i), 2 => { start.push(i); leave.push(i) }, _ => start.push(i) } }
-        // Topic after topic, so the data really drifts.
         come.sort_by { (a: u64, b: u64) -> std.Ordering => near[a].centre.cmp(near[b].centre) }
         leave.sort_by { (a: u64, b: u64) -> std.Ordering => near[a].centre.cmp(near[b].centre) }
         let even = std.num.min(come.len(), leave.len())
@@ -170,7 +173,7 @@ fn churn(x: File, q: File, n: u64, tune: u64, nq: u64, queries: [f32], shelf: Sh
     let live: Vec<bool> = Vec.filled(all, false)
     for i in start { live[i] = true }
     let some: [u64; 5] = [0, 1, 3, 5, 7]
-    {
+    let before = {
         let t = Truth { rows, width: w, live }
         let cases = all_cases(t, queries)
         report(l, t, x, q, tune, nq, 1, "before", some, cases, queries)?
@@ -186,19 +189,19 @@ fn churn(x: File, q: File, n: u64, tune: u64, nq: u64, queries: [f32], shelf: Sh
         let new = come.view_of()[s * step..(s + 1) * step]
         add(mut l, shelf, x, new, step, true, mut total)?
         for i in new { live[i] = true }
-        // The worker merges small parts all the time. Here it happens every 20 steps.
         if s % 20 == 19 { for kind in [norma.core.PartKind.VectorCodes, .VectorMiddle, .VectorExact] { l.merge(shelf, kind)? } }
     }
     say("replaced ${step * 100} rows, jobs=${total.jobs} clusters=${l.view.clusters.len()} seconds=${(std.perf.now_ns() - t0) / 1000000000}")
     let t = Truth { rows, width: w, live }
     let cases = all_cases(t, queries)
-    report(l, t, x, q, tune, nq, 1, "after", some, cases, queries)?
+    let after = report(l, t, x, q, tune, nq, 1, "after", some, cases, queries)?
+    for i in 0..some.len() { say("drop | ${filter_name(some[i])} | ${before[i] - after[i]} ${if before[i] - after[i] > MAX_RECALL_DROP { "MISSED" } else { "passed" }}") }
     let fresh = norma.vector.lab.Lab.new(l.view.settings)
     fresh.next_object = 1000000000
     let left: Vec<u64> = []
     for i in 0..all { if live[i] { left.push(i) } }
     create(mut fresh, shelf, x, left)?
-    report(fresh, t, x, q, tune, nq, 1, "rebuilt", some, cases, queries)?
+    let _ = report(fresh, t, x, q, tune, nq, 1, "rebuilt", some, cases, queries)?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {

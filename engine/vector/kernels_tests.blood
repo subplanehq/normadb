@@ -1,4 +1,3 @@
-/// The fast loops against plain ones, and the forms in which vectors are stored.
 namespace norma.vector
 
 fn floats(mut t: std.Tape, n: u64, top: f64) -> Vec<f32> { [((t.uint_span(0, 2000000).to_f64() / 1000000.0 - 1.0) * top).to_f32() for _ in 0..n] }
@@ -29,7 +28,6 @@ test "the block scan adds up the same table entries as a plain loop" {
     verify.property(seed: 32, trials: 60) { mut t =>
         let rows = t.uint_span(1, 4) * 16
         let codes: Vec<u8> = [t.uint_span(0, 255).to_u8() for _ in 0..rows * 32]
-        // The largest entries that `build_lookup` can make for this many groups.
         let top = std.num.min(255, 65535 / (rows * 2))
         let lut: Vec<u8> = [t.uint_span(0, top).to_u8() for _ in 0..rows * 32]
         let got: Vec<u16> = Vec.filled(32, 0)
@@ -154,7 +152,6 @@ test "vectors that aren't finite or have no direction become zeros" {
 test "the best few are the same as after sorting everything" {
     verify.property(seed: 36, trials: 100) { mut t =>
         let n = t.uint_span(1, 400)
-        // Few different scores, so that ties are common.
         let all = [Scored { score: t.uint_span(0, 9).to_f32(), id: i } for i in 0..n]
         let keep = t.uint_span(1, 40)
         let top = Top.new(keep)
