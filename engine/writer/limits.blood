@@ -1,23 +1,14 @@
-/// Limits of the writer's own. The shared ones are in `norma.core`.
 namespace norma.writer
 
 pub const HOURLY_BACKUPS: u64 = 24
 pub const DAILY_BACKUPS: u64 = 7
-/// How long request IDs are remembered.
 pub const IDS_NS: i64 = 3_600_000_000_000
 pub const IDS_PER_PAGE: u64 = 65_536
-/// Up to this many request IDs stay in the root before they move to pages.
 pub const IDS_IN_ROOT: u64 = 64
-/// Entries in the tail, however small. More would make every root write slow.
 pub const TAIL_ENTRIES: u64 = 512
-/// Longer lists of restricted, condemned or purged things move to pages.
 pub const LIST_IN_ROOT: u64 = 64
 pub const OPERATIONS_MAX: u64 = 10_000
-/// One write's rows must fit in one large batch, with room for the rest of it.
 pub const WRITE_BYTES: u64 = 8_323_072
-/// Accepted writes that wait for a commit. Beyond this, clients are told to slow down.
 pub const QUEUE_BYTES: u64 = 16_777_216
-/// A commit makes one batch per branch.
 pub const BRANCHES_PER_COMMIT: u64 = 16
-/// Room for the IDs of the next commits when `floor` rises because there are too many.
 pub const WRITES_PER_COMMIT: u64 = 100_000

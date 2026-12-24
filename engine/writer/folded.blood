@@ -1,21 +1,17 @@
-/// Lookups in a branch: the overlay first, then the folded parts of its manifest.
 namespace norma.writer
 
-/// What one manifest says, ready for lookups.
 pub struct Folded {
     pub manifest: Option<norma.core.ObjectRef>
     pub views: Vec<norma.core.ShardView>
     pub ontology: norma.ontology.Ontology
 }
 
-/// Services that lookups in folded parts need.
 pub bundle Lookups = { norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.Permissions, norma.core.Timer }
 
 const LOOKUP_NS: i64 = 30_000_000_000
 
 priv fn soon() -> norma.core.Deadline needs { norma.core.Timer } { norma.core.Deadline { at_ns: norma.core.Timer.now_ns() + LOOKUP_NS } }
 
-/// An ontology without any types, for a branch that never got one.
 pub fn no_ontology() -> norma.ontology.Ontology {
     let next = norma.core.Counters { next_record: 0, next_cluster: 0, next_branch: 0, next_job: 0, next_acl: 0, next_type: 1, next_relation: 1, next_property: 1 }
     let o = try norma.ontology.compile_source("format = 1\n", norma.ontology.Names {}, mut next)
@@ -23,20 +19,17 @@ pub fn no_ontology() -> norma.ontology.Ontology {
     match move o { .Ok(x) => move x, .Err(_) => no_ontology() }
 }
 
-/// A whole object, checked against its reference.
 pub fn fetch(ns: str, r: norma.core.ObjectRef) -> Vec<u8> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
     let got = try { norma.core.ObjectStore.get(r.id.key(ns), .All)? } catch { e => fail norma.core.IndexError.Store(e) }
     try { r.check(got.body)? } catch { e => fail norma.core.IndexError.Damaged(e) }
     move got.body
 }
 
-/// A small structure that is stored as an object.
 pub fn fetch_as<T: bind.Pack>(ns: str, kind: norma.core.ObjectKind, r: norma.core.ObjectRef) -> T needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
     let bytes = fetch(ns, r)?
     try { norma.core.decode_object<T>(kind, bytes)? } catch { e => fail norma.core.IndexError.Damaged(e) }
 }
 
-/// The rows of a list, wherever they are.
 pub fn fetch_rows<T: bind.Pack + std.Clone>(ns: str, p: norma.core.Paged<T>) -> Vec<T> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
     let .Pages(refs) = p else { return p.here() }
     let out: Vec<T> = []
@@ -73,33 +66,25 @@ pub fn load_folded(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.co
     Folded { manifest: at, views, ontology }
 }
 
-/// A live record and its number.
 pub struct Found { pub rec: norma.core.RecNo, pub acl: norma.core.AclNo, pub record: norma.core.Record }
 
-/// A purge that the root still has.
 pub struct Tomb { pub seq: norma.core.Seq, pub set: norma.core.PurgeSet }
 
-/// Whether a purge took this record.
 pub fn is_purged(purges: Vec<Tomb>, rec: norma.core.RecNo, id: norma.core.PublicId) -> bool {
     for t in purges { if t.set.covers(rec, id) { return true } }
     false
 }
 
-/// One branch as a write sees it: every accepted write before it, and its own rows so far.
 @derive(Copy)
 pub struct Scene {
     pub overlay: view Overlay
     pub folded: view Folded
-    /// Purges that the root still has. Their records count as gone, though parts may still hold them.
     pub purges: view Vec<Tomb>
-    /// Folded records that were looked up together, before the write began.
     pub cache: view Map<norma.core.PublicId, Option<Found>>
 }
 
-/// Whether a folded row of this record still counts.
 priv fn Scene.current(s: Scene, rec: norma.core.RecNo, id: norma.core.PublicId) -> bool { !s.overlay.replaces(rec) && !is_purged(s.purges, rec, id) }
 
-/// Folded records by public ID, in the order asked.
 priv fn folded_many(s: Scene, ids: [norma.core.PublicId]) -> Vec<Option<Found>> needs { Lookups } fails { norma.core.IndexError } {
     let out: Vec<Option<Found>> = [.None for _ in ids]
     for v in s.folded.views {
@@ -112,14 +97,12 @@ priv fn folded_many(s: Scene, ids: [norma.core.PublicId]) -> Vec<Option<Found>> 
         if recs.is_empty() { continue }
         let records = norma.core.RecordIndex.records(v, recs, true)?
         for k in 0..recs.len() {
-            // The list's number isn't needed: every put sets it again.
             if records[k] is .Some(r) { out[at[k]] = .Some(Found { rec: recs[k], acl: norma.core.NOBODY, record: r.clone() }) }
         }
     }
     out
 }
 
-/// Live records by public ID, in the order asked.
 pub fn Scene.find_many(s: Scene, ids: [norma.core.PublicId]) -> Vec<Option<Found>> needs { Lookups } fails { norma.core.IndexError } {
     let out: Vec<Option<Found>> = []
     let missing: Vec<norma.core.PublicId> = []
@@ -150,7 +133,6 @@ pub fn Scene.find(s: Scene, id: norma.core.PublicId) -> Option<Found> needs { Lo
     found.pop() ?? .None
 }
 
-/// Folded relations of a node that still count: how many, and their numbers if `list`.
 priv fn folded_links(s: Scene, id: norma.core.PublicId, steps: Vec<norma.core.Step>, list: bool) -> (u64, Vec<norma.core.RecNo>) needs { Lookups } fails { norma.core.IndexError } {
     let recs: Vec<norma.core.RecNo> = []
     let count: u64 = 0
@@ -179,7 +161,6 @@ priv fn hop_all(v: norma.core.ShardView, move acls: Shared<norma.core.FoldedAcls
     match move r { .Ok(x) => move x, .Err(e) => fail e }
 }
 
-/// Live relations of a node by one step.
 pub fn Scene.count(s: Scene, id: norma.core.PublicId, step: norma.core.Step) -> u64 needs { Lookups } fails { norma.core.IndexError } {
     let n: u64 = 0
     for link in s.overlay.links(id) {
@@ -194,7 +175,6 @@ pub fn Scene.count(s: Scene, id: norma.core.PublicId, step: norma.core.Step) -> 
     n + folded_links(s, id, [step], false)?.0
 }
 
-/// Every live relation that starts or ends at a node.
 pub fn Scene.links(s: Scene, id: norma.core.PublicId) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.IndexError } {
     let out = s.overlay.links(id)
     if s.folded.views.is_empty() { return out }
@@ -209,7 +189,6 @@ pub fn Scene.links(s: Scene, id: norma.core.PublicId) -> Vec<norma.core.PublicId
     out
 }
 
-/// Live records with this value of a property, or with it as an item if the property holds a list.
 pub fn Scene.holders(s: Scene, name: str, value: norma.core.Value, many: bool) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.IndexError } {
     let out = s.overlay.holders(name, value)
     let deadline = soon()
@@ -226,7 +205,6 @@ pub fn Scene.holders(s: Scene, name: str, value: norma.core.Value, many: bool) -
     out
 }
 
-/// What the rule check asks, answered from a scene.
 pub layer norma.core.Neighbourhood.In(s: Scene): norma.core.Neighbourhood needs { Lookups } {
     fn record(id: norma.core.PublicId) -> Option<norma.core.Record> fails { norma.core.IndexError } {
         match s.find(id)? { .Some(f) => .Some(f.record.clone()), .None => .None }

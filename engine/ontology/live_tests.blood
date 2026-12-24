@@ -1,6 +1,5 @@
 namespace norma.ontology
 
-/// One stored object, which can be read once.
 priv layer norma.core.Blocks.One(move bytes: Vec<u8>): norma.core.Blocks {
     let reads: Atomic<u64> = Atomic.new(0)
 
@@ -30,7 +29,6 @@ test "the service reads an ontology once" {
     }
 }
 
-/// The first problem of a schema file.
 priv fn first_problem(source: str) -> Issue {
     let next = fresh_counters()
     try {
@@ -43,7 +41,6 @@ test "a problem names its line" {
     let a = first_problem("format = 1\n[entity.A]\nproperties.b = 'int'\n  properties.a = { type = 'int', values = ['x'] }")
     assert a.line == 4
     assert a.column > 3
-    // `to` is missing, so the place is the relation.
     assert first_problem("format = 1\n[entity.A]\n[relation.r]\nfrom = 'A'").line == 3
     assert first_problem("format = 1\nx = ").line == 2
     let wide = first_problem("format = 1\nentity = { A = { description = '\u{e9}\u{e9}', color = 1 } }")

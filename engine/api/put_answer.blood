@@ -1,4 +1,3 @@
-/// Writes the answers of reads (docs/api.md, sections 4, 5, 8, 9 and 13).
 namespace norma.api
 
 pub fn put_ref(mut w: std.json.Writer, s: norma.query.SnapshotRef) {
@@ -153,7 +152,6 @@ pub fn search_json(a: norma.query.SearchAnswer, r: norma.query.SearchRequest, to
     w.finish()
 }
 
-/// `next_cursor`, which is `null` on the last page.
 pub fn put_next(mut w: std.json.Writer, cursor: Option<str>) {
     match cursor { .Some(c) => w.field_str("next_cursor", c), .None => w.field_null("next_cursor") }
 }

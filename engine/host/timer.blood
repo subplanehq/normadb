@@ -1,6 +1,5 @@
 namespace norma.host
 
-/// The machine's clock and random numbers.
 pub layer norma.core.Timer.Live: norma.core.Timer needs { std.sys.Clock, std.sys.Random } {
     fn now_ns() -> i64 { std.sys.Clock.now().to_i64() }
     fn wall_ns() -> i64 { std.sys.Clock.wall().ns }

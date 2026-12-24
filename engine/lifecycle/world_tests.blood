@@ -1,11 +1,8 @@
-/// A small NormaDB around the clean-up and purge code: a bucket, a writer that folds, an index and
-/// part builders that store plain rows. Everything but these stand-ins is the real code.
 namespace norma.lifecycle
 
 pub shareable service BucketControl {
     fn names() -> Vec<str>;
     fn peek(key: str) -> Vec<u8>;
-    /// Lands an object as a late upload would.
     fn land(key: str, body: [u8]);
     fn set_versioning(v: norma.core.Versioning);
 }
@@ -98,7 +95,6 @@ pub layer Writer: norma.core.WriterUploads, norma.core.WriterLog, NodeControl ne
 
 priv fn rows_in(bytes: [u8]) -> Vec<norma.core.Row> fails { norma.core.Damaged } { norma.core.decode_object<Vec<norma.core.Row>>(.Part, bytes)? }
 
-/// A part is its rows. Every kind holds all of them.
 priv fn built(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
     if rows.len() == 0 { return [] }
     let b: buf<u8> = std.buf.new()
@@ -158,7 +154,6 @@ pub layer RowParts: norma.core.PartBuilder, norma.core.RecordIndex needs { norma
     fn by_alias(_view: norma.core.ShardView, _alias: str) -> Vec<norma.core.RecNo> fails { norma.core.IndexError } { [] }
 }
 
-/// Live rows of a view, oldest first.
 priv fn view_rows(view: norma.core.ShardView) -> Vec<norma.core.Row> needs { norma.core.ObjectStore } {
     let out: Vec<norma.core.Row> = []
     for p in view.parts {
@@ -176,7 +171,6 @@ priv fn view_rows(view: norma.core.ShardView) -> Vec<norma.core.Row> needs { nor
     out
 }
 
-/// The writer's part of the world. It holds the newest root and lands changes.
 pub struct World { pub root: norma.core.Root, pub keeper: Keeper, priv settled: bool, priv reacher: Reacher, pub refused: u64 }
 
 priv const NS: str = "ns"
@@ -189,7 +183,6 @@ pub fn World.new() -> World needs { norma.core.ObjectStore } fails { norma.core.
     World { root, keeper: Keeper.new(), settled: false, reacher: Reacher.new(), refused: 0 }
 }
 
-/// Lands a change, or refuses all of it. It checks what every real commit must check.
 pub fn World.commit(mut w: World, c: norma.core.Change) -> bool
     needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
@@ -209,7 +202,6 @@ pub fn World.commit(mut w: World, c: norma.core.Change) -> bool
     true
 }
 
-/// The checks of every root write, and the write.
 pub fn World.land(mut w: World, next: norma.core.Root, uploads: [norma.core.ObjectRef])
     needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
@@ -229,7 +221,6 @@ pub fn World.land(mut w: World, next: norma.core.Root, uploads: [norma.core.Obje
     NodeControl.landed(landed)
 }
 
-/// Keeps a copy of the root, as the writer does every hour. At most two are kept.
 pub fn World.back_up(mut w: World)
     needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
@@ -243,7 +234,6 @@ pub fn World.back_up(mut w: World)
     w.land(next, [object])?
 }
 
-/// The root is lost, and an operator restores the copy of commit `from`. A new process goes on with it.
 pub fn World.lose_root(mut w: World, from: norma.core.Seq) -> Restored
     needs { norma.core.ObjectStore, BucketControl, NodeControl, norma.core.Timer, norma.core.RecordIndex, std.tasks.Tasks }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.Stale, norma.core.RootRefused }
@@ -259,7 +249,6 @@ pub fn World.lose_root(mut w: World, from: norma.core.Seq) -> Restored
     done
 }
 
-/// Whether all that this older root reaches is still in the bucket.
 pub fn still_there(r: norma.core.Root) -> bool needs { norma.core.ObjectStore, BucketControl } {
     let got = try { r.reach(NS)? } catch { _ => return false }
     let names: Set<str> = Set.new()
@@ -268,9 +257,8 @@ pub fn still_there(r: norma.core.Root) -> bool needs { norma.core.ObjectStore, B
     true
 }
 
-/// One turn of the background task, and the commit that follows if it offers anything.
 pub fn World.turn(mut w: World) -> bool
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.RowRules, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
 {
     w.keeper.observe(w.root, norma.core.Timer.now_ns(), w.settled)
@@ -285,13 +273,12 @@ pub fn World.turn(mut w: World) -> bool
 }
 
 pub fn World.settle(mut w: World, turns: u64)
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.RowRules, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
 {
     for _ in 0..turns { if !w.turn()? { norma.core.TimerControl.advance(20_000_000_000) } }
 }
 
-/// Writes rows to a branch, as one commit.
 pub fn World.write(mut w: World, no: norma.core.BranchNo, rows: Vec<norma.core.Row>)
     needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
@@ -302,7 +289,6 @@ pub fn World.write(mut w: World, no: norma.core.BranchNo, rows: Vec<norma.core.R
     let _ = w.commit(norma.core.Change { edits: [.AddRows { branch: no, was: b.content, rows: rows.len().to_u32(), data: .Inline(batch) }], uploads: [] })?
 }
 
-/// Folds a branch's whole tail into one part of each kind, and masks what it replaces.
 pub fn World.fold(mut w: World, no: norma.core.BranchNo)
     needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
@@ -363,7 +349,6 @@ pub fn World.fold(mut w: World, no: norma.core.BranchNo)
         job: norma.core.JobNo { n: 1 }, started: w.root.seq, branch: no, base: b.manifest, manifest: now, folded,
         next_job: w.root.counters.next_job + 1, next_cluster: 0,
     }
-    // Stands in for the writer's own way of landing jobs.
     let kept = w.root.clone()
     assert w.root.apply_job(c)
     let landed = w.root.clone()
@@ -373,7 +358,6 @@ pub fn World.fold(mut w: World, no: norma.core.BranchNo)
     let _ = w.commit(norma.core.Change { edits: [.SetManifest { branch: no, was: b.manifest, now, new_content: false }], uploads })?
 }
 
-/// Carries out a plan. It answers false if a fold had to come first.
 pub fn World.run(mut w: World, name: str, plan: norma.core.Plan) -> bool
     needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.RootRefused, BadReference }
@@ -393,7 +377,6 @@ pub fn World.run(mut w: World, name: str, plan: norma.core.Plan) -> bool
     }
 }
 
-/// What the writer does with a merge's records: it finds their numbers on the target.
 pub fn World.rows_of(mut w: World, x: norma.core.Rewrite) -> Vec<norma.core.Row>
     needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
 {
@@ -421,10 +404,8 @@ pub fn World.rows_of(mut w: World, x: norma.core.Rewrite) -> Vec<norma.core.Row>
     out
 }
 
-/// Everything that the root reaches is in the bucket, by the slow walk of `norma.core`.
 pub fn World.whole(w: World) -> bool needs { norma.core.ObjectStore, BucketControl } { still_there(w.root) }
 
-/// Objects under the data prefix that the root doesn't reach.
 pub fn World.garbage(w: World) -> u64 needs { norma.core.ObjectStore, BucketControl } fails { norma.core.StoreError, norma.core.Damaged } {
     let reached: Set<str> = Set.new()
     for r in w.root.reach(NS)? { let _ = reached.insert(r.object.id.key(NS)) }
@@ -433,7 +414,6 @@ pub fn World.garbage(w: World) -> u64 needs { norma.core.ObjectStore, BucketCont
     n
 }
 
-/// Objects, the root included, whose bytes contain this text.
 pub fn World.mentions(w: World, text: str) -> u64 needs { BucketControl } {
     let _ = w
     let n: u64 = 0
@@ -467,4 +447,29 @@ pub fn knows_row(rec: u64, a: (u64, u64), b: (u64, u64)) -> norma.core.Row {
         rec: norma.core.RecNo.of(rec), id: key.public_id(), acl: norma.core.AclNo { n: 0 }, record: .Some(norma.core.Record.relation(key)),
         type_no: .Relation { no: norma.core.RelationNo { n: 1 }, source: norma.core.RecNo.of(a.0), destination: norma.core.RecNo.of(b.0) },
     }
+}
+
+/// Every person but 3 needs someone to know. The rows in a [[World]] tell who does.
+pub layer NeedsFriends: norma.core.RowRules needs { norma.core.ObjectStore } {
+    fn violations(ns: str, root: norma.core.Root, rows: norma.core.Rewrite) -> Vec<norma.core.Violation> fails { norma.core.Fault } {
+        let out: Vec<norma.core.Violation> = []
+        for x in rows.puts { if x.id != person(3) && !knows_someone(ns, root, rows.branch, x.id) { out.push(norma.core.Violation { operation: .None, id: x.id.clone(), rule: "required_link", message: "" }) } }
+        out
+    }
+}
+
+priv fn knows_someone(ns: str, root: norma.core.Root, no: norma.core.BranchNo, id: norma.core.PublicId) -> bool needs { norma.core.ObjectStore } {
+    let at: Option<norma.core.ObjectRef> = match root.branch(no) { .Some(b) => b.manifest, .None => .None }
+    let made: Option<Side> = try side_of(ns, root, at, .Some(no))
+    let .Some(side) = move made else { return false }
+    for v in side.views {
+        for row in view_rows(v) {
+            let .Some(k) = norma.core.RelationKey.of(row.id) else { continue }
+            if k.source != id || row.record is .None { continue }
+            let hidden = false
+            for p in root.purges { if (p.load(ns) ?? return false).covers(row.rec, row.id) { hidden = true } }
+            if !hidden { return true }
+        }
+    }
+    false
 }

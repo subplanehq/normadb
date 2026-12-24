@@ -1,6 +1,5 @@
 namespace norma.ontology
 
-/// A small graph in memory that answers what the writer's indexes answer.
 layer norma.core.Neighbourhood.Graph(move o: Ontology, move records: Map<str, norma.core.Record>): norma.core.Neighbourhood {
     fn record(id: norma.core.PublicId) -> Option<norma.core.Record> fails { norma.core.IndexError } { records.lookup(id.text()) }
     fn relation_count(id: norma.core.PublicId, step: norma.core.Step) -> u64 fails { norma.core.IndexError } {
@@ -45,7 +44,6 @@ priv fn graph(records: Vec<norma.core.Record>) -> Map<str, norma.core.Record> {
     m
 }
 
-/// The broken rules, as `rule id` in order, when `touched` changed and `records` is the result.
 priv fn broken(records: Vec<norma.core.Record>, touched: Vec<norma.core.PublicId>) -> str fails { Invalid, norma.core.IndexError } {
     let o = company()?
     let list: Vec<Touched> = []
@@ -59,7 +57,6 @@ priv fn broken(records: Vec<norma.core.Record>, touched: Vec<norma.core.PublicId
     std.text.join(found, ", ")
 }
 
-/// The answers of `accept` for one record.
 priv fn refused(r: norma.core.Record) -> str fails { Invalid } {
     let copy = r.clone()
     let out: Vec<norma.core.Violation> = []
@@ -83,13 +80,11 @@ test "a record alone must fit its type" {
     c.properties.push(norma.core.Property { name: "page", value: .Int(1) })
     c.properties.push(norma.core.Property { name: "stage", value: .Text("dead") })
     assert refused(c)? == "unknown_property properties.page: this type has no property page; property_type properties.stage: stage must be one of: startup, public"
-    // An inverse name is only for reading.
     let a = norma.core.PublicId.of("Company", "a")
     let b = norma.core.PublicId.of("Person", "b")
     assert refused(link("employs", a, b))?.contains("no relation employs")
 }
 
-/// Whether a filter value converts to `want`.
 priv fn becomes(o: Ontology, name: str, v: norma.core.Value, want: Option<norma.core.Value>) -> bool {
     match o.convert(name, v) {
         .Value(got) => want is .Some(w) && got == w,
@@ -120,7 +115,6 @@ test "values become their declared type" {
     assert becomes(o, "n", .Real(1.0), .None)
     assert becomes(o, "x", .Int(2), .Some(.Real(2.0)))
     assert becomes(o, "x", .Real(std.f64.INFINITY), .None)
-    // A filter names one item of a list.
     assert becomes(o, "days", .Text("1970-01-02"), .Some(.Date(1)))
     assert o.convert("nope", .Int(1)) is .UnknownProperty
 
@@ -144,7 +138,6 @@ test "both ends of a changed relation are checked" {
     assert broken([ada.clone(), job.clone()], [acme.id.clone(), job.id.clone()])? == "endpoint_missing ${job.id.text()}, in_use Company/acme"
     let odd = link("works_at", acme.id, ada.id)
     assert broken([ada.clone(), acme.clone(), odd.clone()], [odd.id.clone()])? == "endpoint_type ${odd.id.text()}, endpoint_type ${odd.id.text()}"
-    // A unit needs a parent, and losing it is an error of the unit.
     let up = link("part_of", sales.id, acme.id)
     assert broken([acme.clone(), sales.clone(), up.clone()], [sales.id.clone(), up.id.clone()])? == ""
     assert broken([acme.clone(), sales.clone()], [up.id.clone()])? == "required_link Unit/sales"
@@ -170,7 +163,6 @@ test "a unique value has one holder" {
     assert broken([a.clone()], [a.id.clone(), b.id.clone()])? == ""
 }
 
-/// Every rule, by brute force over the whole graph and with nothing from `check`. Only for `COMPANY`.
 priv fn obeys(records: Map<str, norma.core.Record>) -> bool {
     let emails: Set<str> = Set.new()
     let out: Map<str, u64> = Map.new()
@@ -219,7 +211,6 @@ test "checking only what changed finds what checking everything finds" (seed: u6
                 } else { link(kinds[t.pick(3)], n, nodes[t.pick(nodes.len())]) }
                 if t.pick(3) == 0 { after.remove(r.id.text()) } else { after.insert(r.id.text(), r.clone()) }
                 touched.push(Touched { id: r.id.clone(), operation: .None })
-                // Often give a unit the parent that it needs.
                 if r.id.type_name == "Unit" && t.pick(2) == 0 {
                     let up = link("part_of", r.id, nodes[3 + t.pick(2)])
                     after.insert(up.id.text(), up.clone())

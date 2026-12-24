@@ -1,4 +1,3 @@
-/// `purge RECS SLOTS FLAGS MAX`, `purge-bugs RECS SLOTS MAX`, `review WRITES INCS MAX`, `review-bugs MAX`.
 namespace norma.model
 
 pub fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => {} } }

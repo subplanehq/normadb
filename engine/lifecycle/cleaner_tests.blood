@@ -1,13 +1,12 @@
 namespace norma.lifecycle
 
 test "garbage goes after the waiting time, and nothing that is reached does" {
-    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off, NeedsFriends } { provide { Writer, RowParts } {
         let w: World = World.new()?
         w.write(norma.core.MAIN, [person_row(0, 0, "a"), person_row(1, 1, "b")])?
         w.fold(norma.core.MAIN)?
         w.write(norma.core.MAIN, [person_row(0, 0, "c")])?
         w.fold(norma.core.MAIN)?
-        // Never committed, from this writer's past, and from one of an older epoch.
         let lost = norma.core.ObjectId { epoch: norma.core.Epoch { n: 0 }, nonce: norma.core.Id128 { hi: 5, lo: 5 }, n: 3 }
         BucketControl.land(lost.key("ns"), b"late")
         let _ = norma.core.ObjectStore.start_upload(lost.key("ns"))?
@@ -16,7 +15,6 @@ test "garbage goes after the waiting time, and nothing that is reached does" {
         assert w.garbage()? >= 3
         for _ in 0..6 { let _ = w.turn()? }
         assert w.root.condemned.len() == 1
-        // Condemned, and still there for readers of older roots.
         assert w.garbage()? >= 3
         norma.core.TimerControl.advance(norma.core.LEASE_NS)
         for _ in 0..4 { let _ = w.turn()? }
@@ -30,7 +28,7 @@ test "garbage goes after the waiting time, and nothing that is reached does" {
 }
 
 test "the remembered walk agrees with the one from stored bytes" {
-    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off, NeedsFriends } { provide { Writer, RowParts } {
         let w: World = World.new()?
         w.write(norma.core.MAIN, [person_row(0, 0, "a")])?
         w.fold(norma.core.MAIN)?

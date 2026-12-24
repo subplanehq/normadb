@@ -1,22 +1,14 @@
-/// Runs the writers of all namespaces of one process on a fixed number of tasks. At most one task
-/// steps a namespace at a time, so [[Node]] needs no locks. A root write is delivered outside of
-/// that, so the namespace accepts writes while a commit is on its way.
 namespace norma.writer
 
 pub struct RunConfig {
     /// This machine's name. It must not change, because an open `fast` log is found by it.
     pub node: str
-    /// A folder on a local disk for `fast` logs. Each namespace gets a folder in it. Without one, every write is `durable`.
     pub fast_dir: Option<str> = .None
     /// How long an upload of a replaced writer can still land: the life of its credentials.
     pub upload_life_ns: i64 = 3_600_000_000_000
-    /// How many namespaces can commit at the same moment.
     pub tasks: u64 = 8
-    /// How many tasks do clean-up and purge work.
     pub caretakers: u64 = 2
-    /// How long a request waits for its commit before the answer is `OutcomeUnknown`.
     pub answer_ns: i64 = 30_000_000_000
-    /// How long a shutdown waits for accepted writes.
     pub drain_ns: i64 = 20_000_000_000
 }
 
@@ -26,20 +18,16 @@ pub enum Heard { Wrote(Result<norma.core.WriteReply, norma.core.Fault>), Ran(Res
 priv enum Event { Ask { ticket: u64, q: Question }, Landed(Settled) }
 priv struct Seat {
     ns: str
-    /// None while a task steps it, and before the claim.
     node: Vec<Node>
     inbox: Vec<Event>
     taken: bool
     queued: bool
-    /// When to step it although nothing happened.
     due: i64
-    /// A claim that failed is tried again only for a new request.
     open: bool
 }
 
 priv struct Said { ticket: u64, heard: Heard }
 
-/// What a task holds while it steps a namespace.
 priv struct Turn { node: Vec<Node>, inbox: Vec<Event> }
 
 priv const NEVER: i64 = 0x7fff_ffff_ffff_ffff
@@ -48,24 +36,17 @@ priv const BUSY_NS: i64 = 5_000_000
 priv const WARM_NS: i64 = 100_000_000
 priv const IDLE_NS: i64 = 1_000_000_000
 
-/// Where requests meet the tasks that serve them.
 pub shareable service Hall {
-    /// Waits for the answer.
     fn ask(ns: str, q: Question, wait_ns: i64) -> Heard;
     fn answer(ticket: u64, h: Heard);
-    /// The next namespace that has something to do.
     fn next(wait_ns: u64) -> Option<str>;
-    /// Takes a namespace, unless another task has it.
     fn enter(ns: str) -> Option<Turn>;
     fn leave(ns: str, move t: Turn, due: i64);
     fn landed(ns: str, s: Settled);
-    /// Queues every namespace whose time has come.
     fn ring(now: i64);
-    /// Namespaces that this process writes.
     fn open_here() -> Vec<str>;
     fn stop();
     fn stopping() -> bool;
-    /// The tasks end now, whatever is left.
     fn finish();
     fn ended() -> bool;
 }
@@ -85,7 +66,6 @@ pub layer Hall.Live: Hall {
     defer end_cells(move cells)
     let bell: std.sync.Channel<str> = std.sync.Channel.new<str>(0)
     defer end_bell(move bell)
-    /// Free cells, each with the ticket that it serves next. A late answer to an older ticket is dropped.
     let free: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new(numbers())
     let seats: std.sync.Mutex<Vec<Seat>> = std.sync.Mutex.new([])
     let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -137,7 +117,6 @@ priv fn refusal(q: Question, f: norma.core.Fault) -> Heard {
     match q { .Put(_) => .Wrote(.Err(f.clone())), .Order(_) => .Ran(.Err(f.clone())), .Find(_) => .At(.Err(f.clone())) }
 }
 
-/// Adds an event. True if the namespace must be queued for a task.
 priv fn post(mut seats: Vec<Seat>, ns: str, e: Event) -> bool {
     for i in 0..seats.len() {
         if seats[i].ns != ns { continue }
@@ -161,7 +140,6 @@ priv fn take_seat(mut seats: Vec<Seat>, ns: str) -> Option<Turn> {
     .None
 }
 
-/// True if events arrived meanwhile.
 priv fn give_back(mut seats: Vec<Seat>, ns: str, mut t: Vec<Turn>, due: i64) -> bool {
     for i in 0..seats.len() {
         if seats[i].ns != ns { continue }
@@ -186,11 +164,8 @@ priv fn overdue(mut seats: Vec<Seat>, now: i64) -> Vec<str> {
     out
 }
 
-// Tasks -------------------------------------------------------------------------------------------
-
-/// Runs until [[stop_writers]], and then until every accepted write is committed. Run it in a task of
-/// its own, before the first request.
 pub fn run_writers(c: RunConfig) needs { Ports, Hall, norma.core.Caretaker, std.tasks.Tasks } {
+    if c.fast_dir is .Some(d) { report_old_logs(d, c.node) }
     scope {
         let jobs = [fork { serve_all(c) } for _ in 0..std.num.max(c.tasks, 1)]
         let care = [fork { care_for(i, c.caretakers) } for i in 0..c.caretakers]
@@ -211,7 +186,6 @@ pub fn run_writers(c: RunConfig) needs { Ports, Hall, norma.core.Caretaker, std.
     }
 }
 
-/// Refuses new writes, and lets [[run_writers]] end once the accepted ones are committed.
 pub fn stop_writers() needs { Hall } { Hall.stop() }
 
 priv fn serve_all(c: RunConfig) needs { Ports, Hall, std.tasks.Tasks } {
@@ -233,7 +207,6 @@ priv fn care_for(at: u64, of: u64) needs { Hall, norma.core.Caretaker, norma.cor
     }
 }
 
-/// Steps one namespace once, and delivers the commit that this makes.
 priv fn serve(c: RunConfig, ns: str) needs { Ports, Hall, std.tasks.Tasks } {
     let .Some(t) = Hall.enter(ns) else { return }
     let turn = move t
@@ -259,7 +232,6 @@ priv fn serve(c: RunConfig, ns: str) needs { Ports, Hall, std.tasks.Tasks } {
             Hall.answer(r.ticket, match r.answer { .Wrote(x) => .Wrote(x.clone()), .Ran(x) => .Ran(x.clone()) })
         }
         due = next_step(turn.node[0], norma.core.Timer.now_ns())
-        // A writer that is done gives its log and its uploads back in order.
         if Hall.stopping() && turn.node[0].is_idle() { turn.node[0].lose(norma.core.Fault.of(.ShuttingDown, "this node is shutting down")) }
     }
     Hall.leave(ns, move turn, due)
@@ -281,14 +253,12 @@ priv fn hear(mut n: Node, e: Event) needs { Ports, Hall } {
     }
 }
 
-/// When to look again if nothing happens.
 priv fn next_step(n: Node, now: i64) -> i64 {
     if n.lost is .Some(_) { return NEVER }
     if !n.is_idle() { return now + BUSY_NS }
     if n.root.tail.is_empty() { now + IDLE_NS } else { now + WARM_NS }
 }
 
-/// Keeps trying: until the outcome is known, nothing else may be sent.
 priv fn deliver(ns: str, s: Shipment) needs { norma.core.ObjectStore, norma.core.Timer, Hall, std.tasks.Tasks } {
     let pause: i64 = 20_000_000
     loop {
@@ -303,8 +273,6 @@ priv fn deliver(ns: str, s: Shipment) needs { norma.core.ObjectStore, norma.core
         pause = std.num.min(pause * 2, 1_000_000_000)
     }
 }
-
-// The service of the API --------------------------------------------------------------------------
 
 pub layer norma.core.Writer.Live(c: RunConfig): norma.core.Writer needs { Hall, norma.core.ObjectStore, norma.core.Timer } {
     fn create(ns: str, request: norma.core.RequestId, settings: norma.core.Settings, ontology: str) -> norma.core.CommandReply fails { norma.core.Fault } {

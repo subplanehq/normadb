@@ -1,18 +1,10 @@
-/// Finds dead objects, condemns them, waits, and deletes them (architecture, section 6).
-///
-/// [[Cleaner]] is a plain value that does one short piece of work per call. The writer's node runs it,
-/// but deleting is safe on any node and any number of times.
 namespace norma.lifecycle
 
-/// Time between the starts of two scans, unless a purge is waiting for one.
 pub const SCAN_EVERY_NS: i64 = 600_000_000_000
 priv const PAGE: u64 = 1000
-/// Objects deleted in one step.
 priv const DELETES: u64 = 50
-/// Longer lists go to a page of their own.
 priv const INLINE_LIST: u64 = 64
 priv const LIST_MAX: u64 = 5_000
-/// While this many lists wait, new garbage waits too. It only costs space.
 priv const LISTS_BUSY: u64 = 100
 
 priv fn add_to(c: norma.core.Change, mut to: norma.core.Change) {
@@ -22,14 +14,11 @@ priv fn add_to(c: norma.core.Change, mut to: norma.core.Change) {
 
 priv enum Phase { Idle, Objects { after: str }, Uploads { after: Option<norma.core.Upload> }, Judge }
 
-/// What one pass over the bucket found.
 pub struct Scan {
     pub started_ns: i64
     pub found: Set<norma.core.ObjectId>
     pub uploads: Vec<norma.core.Upload>
-    /// What the root reached when the pass was judged.
     pub reached: Set<norma.core.ObjectId>
-    /// Names under the prefix that no writer gives out. They are left alone, and reported.
     pub strange: u64
 }
 
@@ -37,19 +26,14 @@ priv fn Scan.new(now: i64) -> Scan { Scan { started_ns: now, found: Set.new(), u
 
 pub struct Cleaner {
     priv waits: Waits
-    /// Contents of the condemned lists in the newest root.
     priv lists: Map<norma.core.Seq, Vec<norma.core.ObjectId>>
-    /// Lists whose objects are all deleted.
     priv emptied: Set<norma.core.Seq>
     priv cursor: (norma.core.Seq, u64)
     priv phase: Phase
     priv scan: Scan
-    /// Dead objects that no list names yet.
     priv dead: Vec<norma.core.ObjectId>
-    /// Waits for a commit. The writer lands it or refuses it.
     priv offer: Option<norma.core.Change>
     pub reacher: Reacher
-    /// Set to scan again at once.
     pub hurry: bool
     priv scanned_at: Option<i64>
 }
@@ -61,8 +45,6 @@ pub fn Cleaner.new() -> Cleaner {
     }
 }
 
-/// Call this with roots that are known to be applied. An entry that this process hasn't seen before
-/// starts its wait now. `settled` means that the last change from `ready` has landed or was refused.
 pub fn Cleaner.observe(mut c: Cleaner, r: norma.core.Root, now: i64, settled: bool) {
     c.waits.see(r.condemned, now)
     let live: Set<norma.core.Seq> = Set.new()
@@ -72,17 +54,14 @@ pub fn Cleaner.observe(mut c: Cleaner, r: norma.core.Root, now: i64, settled: bo
         let _ = c.lists.remove(s)
         let _ = c.emptied.remove(s)
     }
-    // Landed or refused: either way it is over, and what is still dead gets offered again.
     if settled { c.offer = .None }
 }
 
-/// Adds the edits for the next commit: finished lists go, and new garbage is condemned.
 pub fn Cleaner.ready(c: Cleaner, mut change: norma.core.Change) {
     c.emptied.for_each { s => change.edits.push(.ShrinkCondemned { seq: s, left: .None }) }
     if c.offer is .Some(o) { add_to(o, mut change) }
 }
 
-/// One piece of work. False if there is nothing to do now. `r` is the root last observed.
 pub fn Cleaner.step(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Jobs, norma.core.Timer }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
@@ -97,7 +76,6 @@ pub fn Cleaner.step(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     c.scan_some(ns, r)?
 }
 
-/// Deletes a few objects of a list whose wait is over.
 priv fn Cleaner.delete_some(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.StoreError }
 {
@@ -118,7 +96,6 @@ priv fn Cleaner.delete_some(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     false
 }
 
-/// Prepares a list of garbage for the next commit.
 priv fn Cleaner.offer_list(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     needs { norma.core.WriterUploads } fails { norma.core.Fault }
 {
@@ -138,7 +115,6 @@ priv fn Cleaner.offer_list(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     true
 }
 
-/// Reads one page of the bucket, or judges a finished pass.
 priv fn Cleaner.scan_some(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Jobs, norma.core.Timer }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
@@ -177,8 +153,8 @@ priv fn Cleaner.scan_some(mut c: Cleaner, ns: str, r: norma.core.Root) -> bool
     true
 }
 
-/// Decides what is dead. **The order matters:** the listing came first, then the pending objects, and
-/// the root last. An object that was listed, isn't pending and isn't reached will never be reached.
+/// **The order matters:** the listing came first, then the pending objects, and the root last. An object
+/// that was listed, isn't pending and isn't reached will never be reached.
 priv fn Cleaner.judge(mut c: Cleaner, ns: str, r: norma.core.Root)
     needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Jobs }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
@@ -212,8 +188,6 @@ priv fn Cleaner.judge(mut c: Cleaner, ns: str, r: norma.core.Root)
     c.scan.reached = reached
 }
 
-/// The last finished pass, or `None` while one is running or none was made.
 pub fn Cleaner.last_scan(c: Cleaner) -> Option<view Scan> { if c.phase is .Idle && c.scanned_at is .Some(_) { .Some(c.scan) } else { .None } }
 
-/// Whether the last scan began long enough ago for another.
 pub fn Cleaner.rested(c: Cleaner, now: i64) -> bool { match c.scanned_at { .Some(at) => now - at >= HURRY_NS, .None => true } }

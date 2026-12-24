@@ -30,7 +30,7 @@ test "a relation's ID gives back its parts, and has one spelling" (seed: u64) {
     }
 }
 
-test "the relation in docs/api.md is written as documented" {
+test "a relation has one text form" {
     let k = RelationKey { source: PublicId.of("Person", "ann"), type_name: "works_at", destination: PublicId.of("Company", "acme") }
     assert k.public_id().text() == "~works_at/Person%2Fann/Company%2Facme"
     for bad in ["", "Person", "Person/", "/ann", "1x/a", "~works_at/Person%2fann/Company%2Facme", "~works_at/Person%2Fann", "~r/%41%2Fa/B%2Fb"] {
@@ -81,7 +81,6 @@ test "no payload makes the root decoder trap" (seed: u64) {
         let b: buf<u8> = std.buf.new()
         bind.Pack.pack(sample_root(), mut b)
         let bytes = b.view_of().to_vec()
-        // Behind a correct checksum, so that the decoder itself has to refuse it.
         for _ in 0..t.pick(4) + 1 { bytes[t.pick(bytes.len())] = t.draw<u8>() }
         let _ = try Root.decode(seal(.Root, bytes))
         true
@@ -124,7 +123,6 @@ test "a record set matches a plain set" (seed: u64) {
         let plain: Set<u64> = Set.new()
         let same = true
         for _ in 0..t.pick(80) {
-            // Few blocks and few slots, so that inserts and removes meet.
             let n = [0u64, 1, 5, 300][t.pick(4)] * BLOCK_LEN + [0u64, 63, 64, 65535][t.pick(4)]
             let r = RecNo.of(n)
             if t.pick(3) == 0 { same = same && s.remove(r) == plain.remove(n) } else { same = same && s.insert(r) == plain.insert(n) }
@@ -151,7 +149,7 @@ test "a simulated clock moves only when told to, and its seed repeats" {
     provide { Timer.Sim(7) } { assert Timer.random() == first }
 }
 
-test "names follow docs/api.md" {
+test "names have a fixed alphabet and length" {
     for ok in ["main", "a", "0-x.y_z"] { assert is_name(ok) }
     for bad in ["", "-a", ".a", "Main", "a/b", "é"] { assert !is_name(bad) }
     assert RequestId.check("0123456789abcdef") is .Some(_)

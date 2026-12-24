@@ -221,8 +221,6 @@ export class Namespace {
     } while (cursor);
   }
 
-  // Reading
-
   info(options?: CallOptions): Promise<t.NamespaceInfo> {
     return this.#get("", options);
   }
@@ -270,8 +268,6 @@ export class Namespace {
     return this.#pages("/duplicates", "pairs", request, options);
   }
 
-  // Writing
-
   /** Apply up to 10,000 operations, all or none. */
   write(operations: readonly t.Operation[], options: WriteOptions = {}): Promise<t.WriteResponse> {
     const { branch, mode, base = this.#seen } = options;
@@ -293,8 +289,6 @@ export class Namespace {
   ): Promise<{ status: "committed" | "pending" | "unknown"; seq?: number }> {
     return this.#get(`/requests/${segment(requestId)}`, options);
   }
-
-  // Import and export
 
   /**
    * Import records or operations of any number, in parts. Each part is applied
@@ -368,8 +362,6 @@ export class Namespace {
     }
   }
 
-  // Branches and merges
-
   async branches(options?: CallOptions): Promise<t.Branch[]> {
     return (await this.#get<{ branches: t.Branch[] }>("/branches", options)).branches;
   }
@@ -400,11 +392,9 @@ export class Namespace {
   /** Merge exactly the two versions that were reviewed. This is the approval. */
   merge(
     branch: string, request: t.MergeRequest, options?: ChangeOptions,
-  ): Promise<t.Changed & { applied: t.Counts }> {
+  ): Promise<t.Changed & { applied: t.Counts | null }> {
     return this.#change("POST", `/branches/${segment(branch)}/merge`, request, options);
   }
-
-  // Retained snapshots
 
   async snapshots(options?: CallOptions): Promise<t.RetainedSnapshot[]> {
     return (await this.#get<{ snapshots: t.RetainedSnapshot[] }>("/snapshots", options)).snapshots;
@@ -420,8 +410,6 @@ export class Namespace {
   deleteSnapshot(name: string, options?: ChangeOptions): Promise<void> {
     return this.#delete(`/snapshots/${segment(name)}`, options);
   }
-
-  // Permissions and purges
 
   acls(options?: CallOptions): AsyncGenerator<t.Acl> {
     return this.#getPages("/acls", "acls", options);
@@ -466,8 +454,6 @@ export class Namespace {
   purgeStatus(id: string, options?: CallOptions): Promise<t.Purge> {
     return this.#get(`/purges/${segment(id)}`, options);
   }
-
-  // Ontology and operations
 
   ontology(request: { branch?: string } = {}, options?: CallOptions): Promise<t.Ontology> {
     return this.#get("/ontology", options, { branch: request.branch });

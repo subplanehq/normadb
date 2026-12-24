@@ -2,5 +2,4 @@
 .blood/
 __pycache__/
 *.bin
-/spikes/**/data/
 *.so

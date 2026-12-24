@@ -1,7 +1,3 @@
-/// Filters over folded records: for every field and value, the records that have it.
-///
-/// A common value has a bitmap over the part's records, and a rare one a list. Both are read in
-/// place. The lists of neighbouring values are next to each other, so a range reads one run.
 namespace norma.text
 
 priv const FILTERS_MAGIC: u32 = 826689102
@@ -15,7 +11,6 @@ pub fn push_key(mut b: std.bytes.Bytes, v: norma.core.Value) {
         .Int(x) => { b.push_byte('i'); b.push_u64_be(x.to_u64() ^ TOP) },
         .Real(x) => {
             b.push_byte('r')
-            // Both zeros are equal.
             let bits = if x == 0.0 { 0u64 } else { x.to_bits() }
             b.push_u64_be(if bits & TOP != 0 { ~bits } else { bits ^ TOP })
         },
@@ -33,8 +28,6 @@ pub fn key_of(v: norma.core.Value) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Calls `f` with the name of a field and one of its values as a key. An empty key says that the
-/// record has the field, and always comes first.
 priv fn each_value(row: norma.core.Row, r: norma.core.Record, mut out: Vec<(str, Vec<u8>)>) {
     out.clear()
     match row.type_no {
@@ -70,7 +63,6 @@ priv fn put(mut out: Vec<(str, Vec<u8>)>, field: str, v: norma.core.Value) {
     out.push((field.clone(), key_of(v)))
 }
 
-/// Whether the values of one record pass the filter.
 priv fn passes(f: norma.core.Filter, values: [(str, Vec<u8>)]) -> bool {
     match f {
         .And(xs) => { for x in xs { if !passes(x, values) { return false } }; true },
@@ -102,7 +94,6 @@ priv fn has_key(field: str, key: [u8], values: [(str, Vec<u8>)]) -> bool {
     false
 }
 
-/// Whether a row of the tail passes the filter.
 pub fn row_passes(f: norma.core.Filter, row: norma.core.Row) -> bool {
     let .Some(r) = row.record else { return false }
     let values: Vec<(str, Vec<u8>)> = []
@@ -110,7 +101,6 @@ pub fn row_passes(f: norma.core.Filter, row: norma.core.Row) -> bool {
     passes(f, values)
 }
 
-/// Writes a part. Fields come in rising order, and the values of each field too.
 priv struct FiltersWriter {
     recs: Vec<u64>, names: std.bytes.Bytes, name_ends: Vec<u32>, first: Vec<u32>,
     keys: std.bytes.Bytes, key_ends: Vec<u64>, starts: Vec<u64>, dense: Vec<u32>, lists: std.bytes.Bytes, maps: std.bytes.Bytes, n_maps: u32,
@@ -191,7 +181,6 @@ pub fn build_filters(shard: norma.core.ShardNo, rows: [norma.core.Row], key: nor
             name.push_bytes(v.1)
             let i = lists.len()
             if ids.index_of_slice_opt(name) is .Some(x) { i = x } else { let _ = ids.put(name.view_of().to_vec(), ()); lists.push([]) }
-            // A list can have a value twice.
             let n = lists[i].len()
             if n == 0 || lists[i][n - 1] != at { lists[i].push(at) }
         }
@@ -215,20 +204,17 @@ priv fn zero_in(x: [u8]) -> u64 {
     x.len - 1
 }
 
-/// A stored part, read in place.
 pub struct FiltersPart {
     pub records: u64, priv fields: u64, priv values: u64, priv n_maps: u64,
     priv recs: [u8], priv name_ends: [u8], priv first: [u8], priv key_ends: [u8], priv starts: [u8], priv dense: [u8],
     priv maps: [u8], priv lists: [u8], priv names: [u8], priv keys: [u8],
 }
 
-/// Where the rest of the part is, if the directory is at `at` of the object.
 pub fn filters_body(head: [u8], at: u64) -> norma.core.Section fails { PartError } {
     if head.len != FILTERS_HEADER || std.bytes.load_u32_le(head, 0) != FILTERS_MAGIC { fail .Damaged("not a filter part") }
     norma.core.Section { at: at + FILTERS_HEADER, len: std.bytes.load_u64_le(head, 64), crc: std.bytes.load_u32_le(head, 4) }
 }
 
-/// The next `len` bytes, or a failure if there are fewer.
 priv fn cut_table(body: [u8], mut at: u64, len: u64) -> [u8] from { body } fails { PartError } {
     if len > body.len - at { fail .Damaged("filter table range") }
     let x = body[at..at + len]
@@ -236,7 +222,6 @@ priv fn cut_table(body: [u8], mut at: u64, len: u64) -> [u8] from { body } fails
     x
 }
 
-/// Opens a part and checks all of it, so that no filter can trap.
 pub fn FiltersPart.open(head: [u8], body: [u8]) -> FiltersPart from { body } fails { PartError } {
     let _ = filters_body(head, 0)?
     let n: [u64; 7] = [0; 7]
@@ -256,7 +241,6 @@ pub fn FiltersPart.open(head: [u8], body: [u8]) -> FiltersPart from { body } fai
     p
 }
 
-/// Reads all of it once. After this no filter over these bytes can trap.
 pub fn FiltersPart.check(p: FiltersPart) fails { PartError } {
     for i in 1..p.records { if p.rec(i) <= p.rec(i - 1) { fail .Damaged("record order") } }
     if p.rec(p.records - 1) >= norma.core.SET_RECORDS_MAX { fail .Damaged("record number") }
@@ -283,7 +267,6 @@ pub fn FiltersPart.check(p: FiltersPart) fails { PartError } {
 @inline pub fn FiltersPart.rec(p: FiltersPart, i: u64) -> u64 { std.bytes.load_u64_le(p.recs, i * 8) }
 @inline priv fn FiltersPart.first_value(p: FiltersPart, f: u64) -> u64 { std.bytes.load_u32_le(p.first, f * 4).to_u64() }
 @inline priv fn FiltersPart.start(p: FiltersPart, v: u64) -> u64 { std.bytes.load_u64_le(p.starts, v * 8) }
-/// 1 more than the number of the value's bitmap, or 0 for a list.
 @inline priv fn FiltersPart.map_of(p: FiltersPart, v: u64) -> u64 { std.bytes.load_u32_le(p.dense, v * 4).to_u64() }
 @inline priv fn FiltersPart.words(p: FiltersPart) -> u64 { (p.records + 63) / 64 }
 priv fn FiltersPart.name(p: FiltersPart, f: u64) -> [u8] {
@@ -293,14 +276,12 @@ priv fn FiltersPart.key(p: FiltersPart, v: u64) -> [u8] {
     p.keys[if v == 0 { 0 } else { std.bytes.load_u64_le(p.key_ends, v * 8 - 8) }..std.bytes.load_u64_le(p.key_ends, v * 8)]
 }
 
-/// The values of a field, as a range. Empty if no record has the field.
 priv fn FiltersPart.values_of(p: FiltersPart, field: str) -> (u64, u64) {
     let want: [u8] = field
     for f in 0..p.fields { if std.slice.eq(p.name(f), want) { return (p.first_value(f), p.first_value(f + 1)) } }
     (0, 0)
 }
 
-/// The first value from `lo` on whose key isn't below `key`, or isn't at or below it if `past`.
 priv fn FiltersPart.seek(p: FiltersPart, range: (u64, u64), key: [u8], past: bool) -> u64 {
     let lo = range.0
     let hi = range.1
@@ -312,7 +293,6 @@ priv fn FiltersPart.seek(p: FiltersPart, range: (u64, u64), key: [u8], past: boo
     lo
 }
 
-/// Adds the records of values `from..to`.
 priv fn FiltersPart.add(p: FiltersPart, from: u64, to: u64, mut bits: Vec<u64>) {
     if from >= to { return }
     for i in p.start(from)..p.start(to) {
@@ -333,7 +313,6 @@ priv fn FiltersPart.add_key(p: FiltersPart, range: (u64, u64), key: [u8], mut bi
     if v < range.1 && std.slice.eq(p.key(v), key) { p.add(v, v + 1, mut bits) }
 }
 
-/// The part's records that pass, as one bit each.
 pub fn FiltersPart.passing(p: FiltersPart, f: norma.core.Filter, deadline: norma.core.Deadline) -> Vec<u64> needs { norma.core.Timer } fails { norma.core.IndexError } {
     deadline.check()?
     let bits: Vec<u64> = Vec.filled(p.words(), 0)
@@ -352,7 +331,6 @@ pub fn FiltersPart.passing(p: FiltersPart, f: norma.core.Filter, deadline: norma
             let r = p.values_of(field)
             let key = key_of(value)
             if r.0 == r.1 || key.is_empty() { return bits }
-            // Only values of the same type can be compared.
             let from = p.seek(r, key.view_of()[0..1], false)
             let end = p.seek(r, [key[0] + 1], false)
             match op {
@@ -373,7 +351,6 @@ pub fn FiltersPart.passing(p: FiltersPart, f: norma.core.Filter, deadline: norma
     bits
 }
 
-/// Adds the records of `bits` to a set, but only those of the given blocks.
 pub fn FiltersPart.collect(p: FiltersPart, bits: Vec<u64>, blocks: Set<u32>, mut out: norma.core.RecordSet) {
     let i: u64 = 0
     let page: Vec<u64> = Vec.filled(1024, 0)
@@ -383,7 +360,6 @@ pub fn FiltersPart.collect(p: FiltersPart, bits: Vec<u64>, blocks: Set<u32>, mut
         for w in mut page { w = 0 }
         while i < p.records && p.rec(i) >> 16 == block {
             let slot = p.rec(i) & 65535
-            // Record numbers without gaps are copied 64 at a time.
             if i % 64 == 0 && slot % 64 == 0 && i + 64 <= p.records && p.rec(i + 63) == p.rec(i) + 63 {
                 page[slot / 64] |= bits[i / 64]
                 i += 64
@@ -413,7 +389,6 @@ priv fn merge_filters(shard: norma.core.ShardNo, inputs: [norma.core.PartInput],
     }
     let u = unite(recs, inputs, dead)?
     let w = FiltersWriter.new(u.recs.clone())
-    // The next value of each part, and its field.
     let at: Vec<u64> = Vec.filled(parts.len(), 0)
     let field: Vec<u64> = Vec.filled(parts.len(), 0)
     let list: Vec<u32> = []

@@ -1,7 +1,5 @@
-/// The ontology service that queries use. It keeps compiled ontologies in memory.
 namespace norma.ontology
 
-/// Compiled ontologies held at once, and the bytes of schema file that they may add up to.
 const CACHE_ENTRIES: u64 = 256
 const CACHE_BYTES: u64 = 64_000_000
 
@@ -31,7 +29,6 @@ priv fn Cache.find(mut c: Cache, ns: str, object: norma.core.ObjectRef) -> Optio
     .None
 }
 
-/// Adds an ontology, and drops those unused for longest while there are too many.
 priv fn Cache.add(mut c: Cache, move h: Held) {
     if c.find(h.ns, h.object) is .Some(_) { release(h); return }
     let bytes: u64 = h.bytes
@@ -52,7 +49,6 @@ priv fn drop_all(move c: Cache) { c.held.drain_with { move h => release(move h) 
 
 priv fn close_cache(move cache: Shared<Mutex<Cache>>) { cache.release_mutex_with { move c => drop_all(move c) } }
 
-/// One compiled ontology, from memory or from storage. Reading and compiling happen outside the lock.
 priv fn open(cache: view Shared<Mutex<Cache>>, ns: str, object: norma.core.ObjectRef) -> Shared<Ontology> from {}
     needs { norma.core.Blocks } fails { norma.core.IndexError }
 {
@@ -133,7 +129,6 @@ pub layer norma.core.Ontologies.Live: norma.core.Ontologies needs { norma.core.B
     }
 }
 
-/// The properties whose words are searched.
 pub fn Ontology.text_fields(o: Ontology) -> Vec<norma.core.TextField> {
     let out: Vec<norma.core.TextField> = []
     for p in o.properties {

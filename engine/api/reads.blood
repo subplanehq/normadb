@@ -1,9 +1,7 @@
-/// Requests that only read (docs/api.md, sections 4, 5, 8, 9, 12 and 13).
 namespace norma.api
 
 priv const READ_MS: u64 = 10_000
 
-/// Runs one step on the snapshot that a request asks for, and makes sure that the answer is still allowed to leave.
 priv fn on_snapshot<R>(ns: str, at: norma.query.ReadAt, deadline_ms: u64, f: (norma.query.Snapshot, norma.core.Deadline) -> Result<R, norma.core.Fault> from { f }) -> R
     needs { norma.query.Snapshots, norma.core.Timer } fails { norma.core.Fault }
 {
@@ -74,7 +72,6 @@ fn record_one(ns: str, c: Caller, query: [u8]) -> http.Response
     json(200, move w)
 }
 
-/// The fields that `list`, `count` and `exports` share.
 priv fn read_selection(m: Members, d: [u8]) -> norma.query.Selection fails { norma.core.Fault } {
     let x = norma.query.Selection { types: texts(m.take(d, "types"), d, 100)? }
     if m.take(d, "kinds") is .Some(p) { x.kinds = read_kinds(.Some(p), d)? }
@@ -87,7 +84,6 @@ priv fn read_selection(m: Members, d: [u8]) -> norma.query.Selection fails { nor
     x
 }
 
-/// A later page reads the commit that the first one read.
 priv fn follow_cursor(mut at: norma.query.ReadAt, cursor: Option<Place>, d: [u8], count: u64) -> Option<Vec<u64>> fails { norma.core.Fault } {
     let .Some(p) = cursor else { return .None }
     let (seq, numbers) = read_cursor(p.text(d)?, count)?
@@ -118,6 +114,41 @@ fn records_list(ns: str, c: Caller, d: [u8]) -> http.Response
     for r in page.records { put_record(mut w, r, include) }
     w.end_array()
     put_next(mut w, match page.next { .Some(r) => .Some(cursor_text(page.snapshot.seq, [r.n])), .None => .None })
+    w.end_object()
+    json(200, move w)
+}
+
+fn duplicates(ns: str, c: Caller, d: [u8]) -> http.Response
+    needs { norma.query.Snapshots, norma.core.Ontologies, norma.core.RecordIndex, norma.core.TextIndex, norma.core.VectorIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, with_at(["type", "limit", "cursor"]))?
+    let at = read_at(m, d)?
+    let from: Option<norma.query.PairsAt> = match follow_cursor(mut at, m.take(d, "cursor"), d, 2)? { .Some(n) => .Some(norma.query.PairsAt { rec: norma.core.RecNo.of(n[0]), skip: n[1] }), .None => .None }
+    at.check()?
+    let types: Vec<str> = match m.take(d, "type") { .Some(p) => [p.text(d)?], .None => [] }
+    let limit = small(m, d, "limit", 50)?.to_u64()
+    if limit < 1 || limit > 200 { fail wrong(.LimitExceeded, "limit", "1 to 200") }
+    let got = on_snapshot(ns, at, READ_MS) { s, deadline => try norma.query.duplicates(s, c.groups.clone(), types, from, limit, deadline) }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_ref(mut w, got.snapshot)
+    w.key("pairs")
+    w.begin_array()
+    for p in got.pairs {
+        w.begin_object()
+        w.field_str("a", p.a.text())
+        w.field_str("b", p.b.text())
+        w.field_f64("score", p.score)
+        w.key("reasons")
+        w.begin_array()
+        if p.alias { w.str("alias") }
+        if p.vector { w.str("vector") }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    put_next(mut w, match got.next { .Some(x) => .Some(cursor_text(got.snapshot.seq, [x.rec.n, x.skip])), .None => .None })
     w.end_object()
     json(200, move w)
 }
@@ -193,7 +224,6 @@ fn neighbors(ns: str, c: Caller, d: [u8]) -> http.Response
     json(200, move w)
 }
 
-/// Runs one step on the newest root, as `at` asks for it.
 priv fn on_root<R>(ns: str, at: norma.query.ReadAt, f: norma.core.Root -> Result<R, norma.core.Fault> from { f }) -> R needs { norma.query.Snapshots } fails { norma.core.Fault } {
     let root = norma.query.Snapshots.root(ns, at)?
     let r: Result<R, norma.core.Fault> = Shared.with(root) { x => f(x.root) }
@@ -201,7 +231,6 @@ priv fn on_root<R>(ns: str, at: norma.query.ReadAt, f: norma.core.Root -> Result
     match move r { .Ok(x) => x, .Err(e) => fail e }
 }
 
-/// A root that shows what this commit did.
 priv fn after(seq: norma.core.Seq) -> norma.query.ReadAt { norma.query.ReadAt { min_seq: .Some(seq) } }
 
 priv fn branches_json(root: norma.core.Root) -> str {
@@ -244,7 +273,6 @@ priv fn namespace_json(root: norma.core.Root, ns: str) -> str { let w = std.json
 
 priv fn text_json(status: u16, move body: str) -> http.Response { http.Response.text(status, move body).with_content_type("application/json") }
 
-/// Every namespace has one object `<name>/root`. After each one found, the listing jumps past everything else of it.
 fn namespaces(c: Caller) -> http.Response needs { norma.core.ObjectStore } fails { norma.core.Fault } {
     let w = std.json.Writer.new()
     w.begin_object()

@@ -2,8 +2,6 @@ namespace norma.text
 
 pub const FAR: norma.core.Deadline = norma.core.Deadline { at_ns: 9000000000000000000 }
 
-/// Everything a search needs, computed by plain loops. `must` are groups of words of which one has
-/// to occur, and `row` are words that have to follow each other.
 priv struct Plain { words: Vec<u8>, must: Vec<Vec<u8>>, row: Vec<u8>, m: Bm25, k: u64 }
 
 priv fn still_live(scope: norma.core.Scope, masked: norma.core.RecordSet, r: norma.core.RecNo) -> bool { !masked.contains(r) && !scope.acls().tail().contains(r) }
@@ -46,7 +44,6 @@ test "skipping finds exactly what scoring everything finds" (seed: u64) {
     provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } {
         let t = std.tape.fresh(seed)
         for _ in 0..12 {
-            // Small vocabularies make common words, and long runs make bitmaps.
             let c = random_corpus(mut t, [40u64, 700, 6000][t.pick(3)], [3u64, 25, 120][t.pick(3)])
             let bytes = c.part([10u64, 100, 100000][t.pick(3)])
             let p = TextPart.of(bytes)?
@@ -62,7 +59,6 @@ test "skipping finds exactly what scoring everything finds" (seed: u64) {
                 for _ in 0..t.pick(30) { tail.put(rec_of(t.pick(c.docs.len())), norma.core.AclNo { n: 1 + t.pick(70).to_u32() }, true) }
                 let only = norma.core.RecordSet.new()
                 for r in 0..c.docs.len() { if t.bool() { let _ = only.insert(rec_of(r)) } }
-                // What today's lists say, for an old snapshot.
                 let today = norma.core.AclColumn.new()
                 for r in 0..c.docs.len() { today.set(rec_of(r), norma.core.AclNo { n: if t.pick(9) == 0 { 3 } else { c.acl[r] } }) }
                 let nothing = norma.core.TailAcls.new()
@@ -80,7 +76,6 @@ test "skipping finds exactly what scoring everything finds" (seed: u64) {
                 let n = strict_counts(p, wanted.terms, scope, p.gone(scope, masked), masked, FAR)?
                 let st = FieldStats { docs: n.docs, tokens: n.tokens }
                 for d in n.df { wanted.weights.push(Weights.text(q.m, st, text_most(q.m, st, d, 1.0) * 262144.0)) }
-                // Some queries need several words, or a phrase.
                 if t.pick(3) == 0 {
                     for _ in 0..1 + t.pick(2) {
                         let g: Vec<u64> = []

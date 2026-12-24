@@ -2,7 +2,6 @@
 /// Cyrillic only: elsewhere a mark can change the word.
 namespace norma.text
 
-/// The base letter in lower case, for letters that have an accent. Others are only put in lower case.
 pub fn plain_letter(c: u32) -> u32 {
     if c >= 65281 && c <= 65374 { return plain_letter(c - 65248) }
     if c <= 65535 {

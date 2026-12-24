@@ -1,7 +1,5 @@
-/// A record as the named fields that a merge compares, and back (docs/api.md, section 8).
 namespace norma.lifecycle
 
-/// The name of a field in diffs, conflicts and resolutions.
 pub fn field_name(f: norma.core.Field) -> str {
     match f {
         .Property(p) => "properties.${p.name}",
@@ -26,7 +24,6 @@ priv fn Fields.add(mut f: Fields, move v: norma.core.Field) {
     f.set(name, v)
 }
 
-/// Every field that is set. Empty lists count as not set, as they do for clients.
 pub fn Fields.of(r: norma.core.Record) -> Fields {
     let f = Fields.new()
     match r.body {
@@ -37,7 +34,6 @@ pub fn Fields.of(r: norma.core.Record) -> Fields {
             if p.position is .Some(n) { f.add(.Position(n)) }
             if p.mentions.len() > 0 { f.add(.Mentions(p.mentions.clone())) }
         },
-        // The ends of a relation are its ID, so they never change.
         .Relation(_) => {},
     }
     for p in r.properties { f.add(.Property(p.clone())) }
@@ -52,7 +48,6 @@ pub fn Fields.of(r: norma.core.Record) -> Fields {
     f
 }
 
-/// The record with exactly these fields. `like` gives its ID and what kind of record it is.
 pub fn Fields.record(f: Fields, like: norma.core.Record) -> norma.core.Record {
     let aliases: Vec<str> = []
     let passage = norma.core.Passage { text: "", mentions: [] }

@@ -1,12 +1,9 @@
-/// A bucket and a writer in memory, just enough to test the server: every write goes into the root's tail, and nothing is
-/// ever folded.
 namespace norma.api
 
 priv struct Tiny { roots: Map<str, norma.core.Root>, commits: u64, down: bool }
 
 priv fn tiny() -> Shared<Mutex<Tiny>> { Shared.new_mutex<Tiny>(Tiny { roots: Map.new(), commits: 0, down: false }) }
 
-/// Types of the test ontology.
 priv fn number_of(name: str) -> u32 { match name { "Person" => 1, "Company" => 2, "Doc" => 3, "works_at" => 1, "mentions" => 2, _ => 9 } }
 
 priv fn numbers(root: norma.core.Root) -> Map<norma.core.PublicId, norma.core.RecNo> {
@@ -65,6 +62,33 @@ priv fn Tiny.write(mut t: Tiny, ns: str, w: norma.core.Write) -> norma.core.Writ
     norma.core.WriteReply { seq: .Some(t.publish(ns, root)), ids, replayed: false, upload_lag_ns: 0 }
 }
 
+priv fn Tiny.command(mut t: Tiny, ns: str, c: norma.core.CommandRequest) -> norma.core.CommandReply fails { norma.core.Fault } {
+    let root = t.root(ns)?
+    root.seq = norma.core.Seq { n: root.seq.n + 1 }
+    match c.command {
+        .CreateBranch { name, .. } => {
+            let all: Vec<norma.core.Branch> = [b.clone() for b in root.branches.here()]
+            all.push(norma.core.Branch { no: norma.core.BranchNo { n: all.len() + 1 }, name: name.clone(), parent: .Some(norma.core.MAIN), ..all[0].clone() })
+            root.counters.next_branch = all.len() + 1
+            let tail: Vec<norma.core.TailEntry> = [t.clone() for t in root.tail]
+            for t in tail { root.tail.push(norma.core.TailEntry { branch: norma.core.BranchNo { n: all.len() }, seq: root.seq, ..t.clone() }) }
+            root.branches = .Here(all)
+        },
+        .Restrict { add, .. } => root.restricted = .Here([norma.core.Restriction { id: id.clone(), records: [] } for id in add]),
+        .Purge { ids, reason } => root.purges.push(norma.core.Purge {
+            no: norma.core.Id128 { hi: 0, lo: root.seq.n }, seq: root.seq, cut: root.counters.next_record, stage: .Started, count: ids.len(), records: .Here([]), ids: .Here([]),
+            key: norma.core.Id128 { hi: 0, lo: 0 }, created: 1_700_000_000_000_000_000, reason: reason.clone(), hidden: .None, completed: .None, left_without_link: 0, declared: [],
+        }),
+        .Merge { .. } => {
+            let all: Vec<norma.core.Branch> = [b.clone() for b in root.branches.here()]
+            all[0].content = norma.core.ContentVersion { n: all[0].content.n + 1 }
+            root.branches = .Here(all)
+        },
+        _ => fail norma.core.Fault.of(.Internal, "the test writer can't do this"),
+    }
+    norma.core.CommandReply { seq: t.publish(ns, root), replayed: false }
+}
+
 priv fn Tiny.create(mut t: Tiny, ns: str, settings: norma.core.Settings) -> norma.core.CommandReply {
     if t.roots.get_cloned(ns) is .Some(r) { return norma.core.CommandReply { seq: r.seq, replayed: true } }
     let root = norma.core.Root.empty(settings, norma.core.Id128 { hi: 0, lo: 0 }, 1_700_000_000_000_000_000)
@@ -100,7 +124,10 @@ layer TinyControl.Memory: TinyControl, norma.core.Writer, norma.core.ObjectStore
         let r: Result<norma.core.WriteReply, norma.core.Fault> = Shared.with_mutex(state) { mut t => try t.write(ns, w) }
         match move r { .Ok(x) => x, .Err(e) => fail e }
     }
-    fn command(_ns: str, _c: norma.core.CommandRequest) -> norma.core.CommandReply fails { norma.core.Fault } { fail norma.core.Fault.of(.NotReady, "the test writer takes no commands") }
+    fn command(ns: str, c: norma.core.CommandRequest) -> norma.core.CommandReply fails { norma.core.Fault } {
+        let r: Result<norma.core.CommandReply, norma.core.Fault> = Shared.with_mutex(state) { mut t => try t.command(ns, c) }
+        match move r { .Ok(x) => x, .Err(e) => fail e }
+    }
     fn request_seq(_ns: str, _request: norma.core.RequestId) -> Option<norma.core.Seq> fails { norma.core.Fault } { .None }
     fn get(key: str, _range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
         let r: Result<Option<norma.core.Object>, norma.core.StoreError> = Shared.with_mutex(state) { mut t => try t.read(key, "") }
@@ -157,7 +184,6 @@ priv fn of_kind(r: norma.core.Record, f: norma.core.Filter) -> bool {
     match f { .Is { value, .. } => value == .Text(kind_of(r)), .In { values, .. } => values.contains(.Text(kind_of(r))), .Or(all) => { for x in all { if of_kind(r, x) { return true } }; false }, .And(all) => { for x in all { if !of_kind(r, x) { return false } }; true }, .Not(all) => { for x in all { if of_kind(r, x) { return false } }; true }, _ => false }
 }
 
-/// Finds a passage by any word, and filters by kind.
 layer norma.core.TextIndex.Tiny: norma.core.TextIndex {
     fn stats(_v: norma.core.ShardView, _q: norma.core.TextQuery, _s: norma.core.Scope, _d: norma.core.Deadline) -> norma.core.WordStats { norma.core.WordStats { totals: norma.core.TextTotals { passages: 1, length: 1 }, passages: [1] } }
     fn search(v: norma.core.ShardView, q: norma.core.TextQuery, _stats: norma.core.WordStats, s: norma.core.Scope, _k: u32, _d: norma.core.Deadline) -> norma.core.Hits {
@@ -177,4 +203,31 @@ layer norma.core.TextIndex.Tiny: norma.core.TextIndex {
 layer norma.core.VectorIndex.Unused: norma.core.VectorIndex {
     fn search(_v: norma.core.ShardView, _q: norma.core.DenseVector, _s: norma.core.Scope, _k: u32, _e: u32, _x: bool, _d: norma.core.Deadline) -> norma.core.Hits { norma.core.Hits { hits: [], scored: 0 } }
     fn rescore(_v: norma.core.ShardView, _q: norma.core.DenseVector, hits: [norma.core.Hit], _k: u32, _d: norma.core.Deadline) -> Vec<norma.core.Hit> { hits.to_vec() }
+}
+
+layer norma.core.Reviews.Tiny: norma.core.Reviews {
+    fn review(_ns: str, root: norma.core.Root, _branch: str, _to_parent: bool, settled: [norma.core.Settled]) -> norma.core.Review fails { norma.core.Fault } {
+        let changes: Vec<norma.core.RecordChange> = []
+        let ann = norma.core.PublicId.of("Person", "ann")
+        let old = norma.core.Record.entity(ann)
+        let new = norma.core.Record.entity(ann)
+        new.meta.confidence = .Some(0.7)
+        let conflicts: Vec<str> = if settled.is_empty() { ["confidence"] } else { [] }
+        changes.push(norma.core.RecordChange { id: ann.clone(), change: .Changed, base: .Some(old.clone()), source: .Some(new), target: .Some(old), fields: ["confidence"], conflicts })
+        norma.core.Review {
+            source_version: root.branches.here()[1].content, target_version: root.branches.here()[0].content, changes, schema_conflicts: [], violations: [],
+        }
+    }
+}
+
+layer norma.core.Caretaker.Unused: norma.core.Caretaker {
+    fn step(_ns: str) -> bool { false }
+    fn waiting_for(_ns: str, _purge: norma.core.Id128) -> Vec<norma.core.WaitingFor> { [.Rewrite] }
+}
+
+/// Refuses every schema that names a Person.
+layer norma.core.RowRules.Tiny: norma.core.RowRules {
+    fn violations(_ns: str, _root: norma.core.Root, rows: norma.core.Rewrite) -> Vec<norma.core.Violation> {
+        if (rows.schema ?? "").contains("Person") { [norma.core.Violation { operation: .None, id: norma.core.PublicId.of("Person", "ann"), rule: "required", message: "needs a birthday", field: "properties.birthday" }] } else { [] }
+    }
 }

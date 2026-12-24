@@ -1,8 +1,5 @@
-/// The stored form against brute force: rows go through `build` and `merge_parts` into parts, and hops read them with
-/// their masks, a tail and the real permission check.
 namespace norma.graph
 
-/// What a careless reader could forget.
 @derive(Copy, Eq, Show)
 enum Fault { None, ForgetsMasks, ForgetsTime, ForgetsRelationAcl, ForgetsNodes, ForgetsTail, ForgetsReplacedRows, OnlyFirstPage }
 
@@ -11,7 +8,6 @@ struct Store { view: norma.core.ShardView, column: norma.core.AclColumn }
 struct Stores {
     shards: Vec<Store>
     objects: Vec<Vec<u8>>
-    /// Where each part's directory starts. 0 for masks.
     directories: Vec<u64>
     hidden: norma.core.RecordSet
     mine: norma.core.AclSet
@@ -23,7 +19,6 @@ const STAFF: norma.core.AclNo = norma.core.AclNo { n: 1 }
 const BOARD: norma.core.AclNo = norma.core.AclNo { n: 2 }
 const FAR: norma.core.Deadline = norma.core.Deadline { at_ns: std.i64.MAX }
 
-/// The real scope, except for what `slip` forgets.
 @derive(Copy)
 struct Eye { scope: norma.core.Scope, slip: Fault }
 impl Sight for Eye {
@@ -38,7 +33,6 @@ impl Sight for Eye {
     }
 }
 
-/// Drops the pages in which a list only goes on.
 fn first_pages(directory: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_bytes(directory[0..16])
@@ -86,7 +80,6 @@ fn Stores.answer(s: Stores, ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> 
     out
 }
 
-/// `tail_acls` stays empty, because the scope has its own.
 fn copy_of(v: norma.core.ShardView) -> norma.core.ShardView {
     norma.core.ShardView { namespace_name: v.namespace_name.clone(), shard: v.shard, seq: v.seq, settings: v.settings.clone(), parts: v.parts.clone(), clusters: [], tail: v.tail.clone(), blocks: v.blocks.clone(), tail_acls: norma.core.TailAcls.new() }
 }
@@ -105,7 +98,6 @@ fn Stores.put(mut s: Stores, move bytes: Vec<u8>, directory: u64) -> norma.core.
     r
 }
 
-/// Does what the worker does with a new part.
 fn Stores.add(mut s: Stores, move built: norma.core.BuiltPart, mask: Vec<norma.core.RecNo>) -> norma.core.Part {
     let directory = norma.core.Section { at: built.directory.at + norma.core.ENVELOPE_LEN, ..built.directory }
     let object = s.put(norma.core.seal(.Part, built.bytes), directory.at)
@@ -121,13 +113,10 @@ fn row_of(r: Rel, score: f64, acl: norma.core.AclNo, valid: Valid) -> norma.core
     norma.core.Row { rec: relation_of(r.id), id: r.id_of(), type_no: .Relation { no: norma.core.RelationNo { n: r.kind }, source: node_of(r.from), destination: node_of(r.to) }, acl, record: .Some(record) }
 }
 
-/// Spreads a world over shards, parts and tails. Whatever is closed to the caller gets one of the possible reasons,
-/// and some relations have an older, open version in an earlier part.
 fn Stores.draw(mut t: std.Tape, w: World, shards: u64, slip: Fault) -> Stores {
     let s = Stores { shards: [], objects: [], directories: [], hidden: norma.core.RecordSet.new(), mine: norma.core.AclSet.from_words([2]), slip }
     let parts = 1 + t.pick(3)
     let per_page = PageLen(1 + t.pick(4))
-    // Per part and then the tail. The rows of all shards together.
     let piles: Vec<Vec<norma.core.Row>> = [[] for _ in 0..parts + 1]
     let masks: Vec<Vec<norma.core.RecNo>> = [[] for _ in 0..parts]
     let columns: Vec<norma.core.AclColumn> = [norma.core.AclColumn.new() for _ in 0..shards]
@@ -150,7 +139,6 @@ fn Stores.draw(mut t: std.Tape, w: World, shards: u64, slip: Fault) -> Stores {
         let acl = if why == 0 { BOARD } else { STAFF }
         let valid = if why == 1 { if t.bool() { Valid { from: 0, to: NOW } } else { Valid { from: NOW + 1, to: std.i64.MAX } } } else if t.bool() { ALWAYS } else { Valid { from: NOW, to: NOW + 1 } }
         if why == 2 { let _ = s.hidden.insert(rec) }
-        // Only the tail can say that something was deleted.
         let pile = if why == 3 { parts } else { t.pick(parts + 1) }
         let row = row_of(r, score, acl, valid)
         if why == 3 { row.record = .None }
@@ -158,7 +146,6 @@ fn Stores.draw(mut t: std.Tape, w: World, shards: u64, slip: Fault) -> Stores {
         let older = pile > 0 && t.bool()
         if older {
             piles[pile - 1].push(row_of(r, 1.0, STAFF, ALWAYS))
-            // A row in the tail hides older ones by itself.
             if pile < parts { masks[pile - 1].push(rec) }
         }
         for i in 0..shards {
@@ -192,7 +179,6 @@ fn Stores.draw(mut t: std.Tape, w: World, shards: u64, slip: Fault) -> Stores {
                 for b in merge_paged(kind, shard, inputs, per_page) ?? [] { made.push(s.add(b.clone(), [])) }
             } else { for p in few { made.push(p.clone()) } }
         }
-        // The tail goes to the shards of both ends.
         let tail: Vec<norma.core.Row> = []
         for r in piles[parts] { if r.type_no is .Relation { source, destination, .. } {
             if home(source.block(), shards) == i || home(destination.block(), shards) == i { tail.push(r.clone()) }

@@ -1,10 +1,8 @@
-// NormaDB's web interface. It uses only the public API (docs/api.md), from the address that serves it,
-// with the rights and groups of the person who is signed in. It never edits records or the ontology.
 {
 'use strict';
 const $ = id => document.getElementById(id);
 
-// ---- Building the page. Every value from the API becomes text here, never markup.
+// Every value from the API becomes text here, never markup.
 const flat = kids => kids.flat(9).filter(x => x != null && x !== false && x !== '');
 function build(e, props, kids) {
   for (const [k, v] of Object.entries(props || {})) {
@@ -20,7 +18,6 @@ const h = (tag, props, ...kids) => build(document.createElement(tag), props, kid
 const s = (tag, props, ...kids) => build(document.createElementNS('http://www.w3.org/2000/svg', tag), props, kids);
 const fill = (e, ...kids) => { e.replaceChildren(...flat(kids)); return e; };
 
-// ---- API
 class ApiError extends Error { constructor(status, e) { super(e.message); this.status = status; this.code = e.code; this.details = e.details; } }
 const ROOT = new URL('../v1/', document.baseURI).href;
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -61,7 +58,6 @@ const HELP = {
 };
 const errorBox = e => h('div', { class: 'note err', role: 'alert' }, HELP[e.code] || e.message || 'Something went wrong.', e.code && h('span', { class: 'dim small' }, ' (' + e.code + ')'));
 
-// ---- State, and routes of the form #/{namespace}/{view}?params
 const st = { me: null, ns: '', onto: null, branches: [], snaps: [], trail: [], reviews: new Map(), seen: {}, names: new Map() };
 let turn = 0;
 const safe = t => { try { return decodeURIComponent(t); } catch { return ''; } };
@@ -80,7 +76,6 @@ function readAt(p) {
   return { branch: to, ...(st.seen[to] ? { min_seq: st.seen[to] } : {}) };  // after a merge, never show the state before it
 }
 
-// ---- Words for records
 const cut = (t, n) => t.length > n ? t.slice(0, n - 1).trimEnd() + '…' : t;
 const words = t => String(t).replace(/_/g, ' ');
 function idName(id) {
@@ -89,7 +84,6 @@ function idName(id) {
   return label(a) + ' ' + words(t) + ' ' + label(b);
 }
 const label = id => st.names.get(id) || idName(id);
-// Relations, paths and sources name other records only by ID. Look those up, so that people read names.
 async function learn(where, records, ids = []) {
   const want = new Set(ids);
   for (const r of records) {
@@ -124,7 +118,6 @@ function sourceOf(o) {
     o.uri && [h('br'), web ? h('a', { href: o.uri, rel: 'noopener noreferrer', target: '_blank' }, o.uri) : o.uri], o.note && [h('br'), o.note]];
 }
 
-// ---- Top bar
 function bar() {
   const r = route(), at = r.p.get('at') || 'b:main', opt = (v, t) => h('option', { value: v, selected: v === at }, t);
   fill($('bar'), h('b', {}, 'NormaDB'),
@@ -138,7 +131,6 @@ function bar() {
     st.me.user && h('span', { class: 'dim small' }, st.me.user));
 }
 
-// ---- Search
 const BY = { text: 'words', vector: 'meaning', sparse: 'sparse terms', alias: 'name', graph: 'connections', maxsim: 'close reading' };
 async function searchView(p, out, live) {
   const q = p.get('q') || '', type = p.get('type') || '', graph = p.get('graph') !== '0', explain = p.get('explain') === '1';
@@ -208,7 +200,6 @@ function why(pane, a, x) {
 const path = p => h('div', {}, p.implied && h('p', { class: 'small dim' }, 'Implied by a chain of the same relation. Each link below is stored.'),
   h('ol', { class: 'path' }, h('li', {}, recLink(p.steps[0].from)), p.steps.map(t => h('li', {}, h('span', { class: 'dim' }, relWord(t.type, t.backwards) + ' '), recLink(t.to)))));
 
-// ---- Explore: relations into the record on the left, out of it on the right
 async function exploreView(p, out, live) {
   const id = p.get('id');
   if (!id) {
@@ -244,7 +235,6 @@ async function exploreView(p, out, live) {
   out.append(h('div', { class: 'two' }, h('section', {}, h('h2', {}, 'Properties'), pr.length ? facts(pr) : h('p', { class: 'dim' }, 'None')),
     h('section', {}, h('h2', {}, 'Source and validity'), facts([['Source', sourceOf(r.source)], ['Confidence', pct(r.confidence) ?? 'not recorded'], ['Valid', valid(r)], ['Also called', r.aliases?.length > 0 && r.aliases.join(', ')], ['Access list', r.acl]]))));
 }
-// The same connections as a list, for narrow screens
 const groupList = groups => h('div', { class: 'graph-list' }, groups.map(g => [h('h3', {}, relWord(g.type, g.backwards)),
   h('ul', { class: 'list' }, g.items.map(it => h('li', {}, h('a', { class: 'hit', href: link('explore', { id: it.record.id }) }, name(it.record), h('span', { class: 'dim small' }, ' ' + it.record.type)))))]));
 function graph(node, groups) {
@@ -268,7 +258,6 @@ function graph(node, groups) {
     s('rect', { class: 'hub', x: 390, y: cy - 24, width: 220, height: 48, rx: 8 }), s('text', { class: 'hubt', x: 500, y: cy + 5, 'text-anchor': 'middle' }, cut(name(node), 26)));
 }
 
-// ---- Branches
 async function branchesView(p, out, live) {
   st.branches = (await ns('branches')).branches;
   if (!live()) return;
@@ -332,7 +321,6 @@ async function reviewView(p, out, live) {
 }
 const reviewError = (e, again) => [errorBox(e), e.code === 'version_changed' && h('button', { type: 'button', onclick: again }, 'Reload review')];
 
-// ---- All changes, a page at a time. Conflicts come first, because they block the merge.
 async function changeList(body, v, refresh, live, again) {
   const f = { kind: '', type: '', only: v.conflicts.length > 0 }, list = h('ul', { class: 'list' }), foot = h('div', { class: 'row gap' });
   let cursor, round = 0;
@@ -372,7 +360,6 @@ function change(c, v, refresh) {
     }));
 }
 
-// ---- Extracted facts: a random sample of each group of one type and confidence, beside its source
 const SAMPLE = 10;
 function samples(body, v, refresh, live, again) {
   const table = h('tbody'), work = h('section', { 'aria-label': 'Sample' });
@@ -405,7 +392,6 @@ function samples(body, v, refresh, live, again) {
   rows();
 }
 
-// ---- Merge
 function mergePanel(panel, v, out, again) {
   const { b, state } = v, left = v.conflicts.flatMap(c => c.conflicts.map(f => pickKey(c.id, f))).filter(k => !state.picks[k]).length;
   const rejected = v.groups.filter(g => v.group(g).verdict === 'rejected'), open = v.groups.filter(g => !v.group(g).verdict).length, can = st.me.rights.includes('merge');
@@ -423,7 +409,7 @@ function mergePanel(panel, v, out, again) {
       if (!c.can_merge) { fill(said, problems(c)); go.disabled = false; return; }
       const m = await ns(v.url + '/merge', { request_id: state.request, ...body(), ...(state.message && { message: state.message }) });
       st.seen[b.parent] = m.seq; st.reviews.delete(st.ns + '/' + b.name); try { sessionStorage.removeItem(v.key); } catch { /* storage is off */ }
-      fill(out, h('h1', {}, 'Merged into ' + b.parent), h('p', { role: 'status' }, count(m.applied.created + m.applied.changed + m.applied.deleted, 'change') + ' from ' + b.name + ' applied in commit ' + m.seq + '.'), h('p', {}, h('a', { href: link('branches') }, 'Back to branches')));
+      fill(out, h('h1', {}, 'Merged into ' + b.parent), h('p', { role: 'status' }, (m.applied ? count(m.applied.created + m.applied.changed + m.applied.deleted, 'change') : 'All changes') + ' from ' + b.name + ' applied in commit ' + m.seq + '.'), h('p', {}, h('a', { href: link('branches') }, 'Back to branches')));
     } catch (e) { fill(said, reviewError(e, again)); go.disabled = e.code === 'version_changed'; }
   };
   const go = h('button', { type: 'button', class: 'main', disabled: !can || left > 0 || v.tooMany || rejected.length > 0, onclick: run }, 'Merge ' + count(v.total, 'change') + ' into ' + b.parent);
@@ -436,7 +422,6 @@ function mergePanel(panel, v, out, again) {
     h('div', { class: 'row' }, h('input', { id: 'msg', 'aria-label': 'Merge message', placeholder: 'Message (optional)', value: state.message, oninput: e => { state.message = e.target.value; v.save(true); } }), go), said);
 }
 
-// ---- Start
 const VIEWS = { search: searchView, explore: exploreView, branches: branchesView, review: reviewView };
 async function openNs(n) {
   const at = 'ns/' + enc(n) + '/', [o, b, k] = await Promise.all([api('GET', at + 'ontology'), api('GET', at + 'branches'), api('GET', at + 'snapshots')]);

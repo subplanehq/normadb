@@ -1,0 +1,297 @@
+namespace norma.writer
+
+struct Desk { n: Node, tickets: u64, answers: Map<u64, Answer> }
+
+bundle Bench = { Ports, norma.core.TimerControl }
+
+fn open_desk(schema: str) -> Desk needs { Bench } fails { norma.core.Fault } {
+    let _ = create_namespace("ns", norma.core.RequestId { text: "create-the-namespace" }, norma.core.Settings.new(false), schema)?
+    Desk { n: claim("ns", Config { node: "a", fast_dir: .Some("/a/ns") })?, tickets: 0, answers: Map.new() }
+}
+
+fn Desk.settle(mut d: Desk) needs { Bench } {
+    for _ in 0..100 {
+        norma.core.TimerControl.advance(200_000_000)
+        if d.n.seal() { if d.n.take_shipment() is .Some(s) { d.n.settle(s.deliver(3)) } }
+        for r in d.n.take_replies() { d.answers.insert(r.ticket, r.answer.clone()) }
+        if d.n.is_idle() { return }
+    }
+}
+
+fn Desk.write(mut d: Desk, ops: Vec<norma.core.Operation>) -> Result<norma.core.WriteReply, norma.core.Fault> needs { Bench } {
+    d.tickets += 1
+    let w = norma.core.Write { request: norma.core.RequestId { text: "request-number-${d.tickets}" }, digest: norma.core.Digest { hi: d.tickets, lo: 0 }, base: .None, branch: "main", mode: .Durable, operations: ops.clone() }
+    d.n.submit(d.tickets, w)
+    d.settle()
+    match d.answers.get_cloned(d.tickets) { .Some(.Wrote(r)) => r, _ => .Err(norma.core.Fault.of(.Internal, "no answer")) }
+}
+
+fn Desk.run(mut d: Desk, c: norma.core.Command) -> Result<norma.core.CommandReply, norma.core.Fault> needs { Bench } {
+    d.tickets += 1
+    d.n.command(d.tickets, norma.core.CommandRequest { request: norma.core.RequestId { text: "request-number-${d.tickets}" }, user: "", command: c.clone() })
+    d.settle()
+    match d.answers.get_cloned(d.tickets) { .Some(.Ran(r)) => r, _ => .Err(norma.core.Fault.of(.Internal, "no answer")) }
+}
+
+fn broken(r: Result<norma.core.WriteReply, norma.core.Fault>) -> str {
+    match r { .Ok(_) => "", .Err(f) => if f.violations.is_empty() { std.text.show(f.code) } else { f.violations[0].rule.clone() } }
+}
+fn reason(r: Result<norma.core.CommandReply, norma.core.Fault>) -> str {
+    match r { .Ok(_) => "", .Err(f) => if f.violations.is_empty() { std.text.show(f.code) } else { f.violations[0].rule.clone() } }
+}
+
+fn Desk.version(d: Desk) -> u64 needs { norma.core.ObjectStore } {
+    let .Some(b) = d.n.root.branch(norma.core.MAIN) else { return 0 }
+    let .Some(at) = b.manifest else { return 0 }
+    let m = (try fetch_as<norma.core.Manifest>("ns", .Manifest, at)).ok()
+    if m is .Some(x) { x.ontology_version() } else { 0 }
+}
+
+
+priv const RULES: str = "format = 1\n[entity.T]\nproperties.v = \"int\"\nproperties.u = { type = \"string\", unique = true }\nproperties.tags = { type = \"string\", many = true, unique = true }\n[entity.S]\n[relation.r]\nfrom = \"T\"\nto = \"T\"\n"
+
+fn bare(n: u64) -> norma.core.Record { norma.core.Record.entity(node_id(n)) }
+fn with(n: u64, name: str, v: norma.core.Value) -> norma.core.Record {
+    let r = bare(n)
+    r.properties = [norma.core.Property { name: name.clone(), value: v.clone() }]
+    r
+}
+fn has(d: Desk, id: norma.core.PublicId) -> bool needs { Bench } fails { norma.core.Fault } { live_ids(d)?.contains(id.text()) }
+
+fn live_ids(d: Desk) -> Vec<str> needs { Bench } fails { norma.core.Fault } {
+    let .Some(b) = d.n.stored.branch(norma.core.MAIN) else { return [] }
+    let t = stored_fault(try live_rows(d.n.stored, b))?
+    t.rows.keys()
+}
+
+fn check_rules() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk(RULES)?
+    assert broken(d.write([.Create(bare(1)), .Create(bare(2)), .Put(norma.core.Record.relation(link(1, 2)))])) == ""
+    assert broken(d.write([.Create(bare(1))])) == "already_exists"
+    assert broken(d.write([.Put(norma.core.Record.relation(link(1, 9)))])) == "endpoint_missing"
+    assert broken(d.write([.Patch { id: node_id(9), set: [], unset: [] }])) == "Code.NotFound"
+    assert broken(d.write([.Put(with(3, "v", .Text("no number")))])) != ""
+    assert broken(d.write([.Put(with(3, "nope", .Int(1)))])) != ""
+    assert broken(d.write([.Put(with(3, "u", .Text("a")))])) == ""
+    assert broken(d.write([.Put(with(4, "u", .Text("a")))])) == "unique"
+    assert broken(d.write([.Put(with(4, "u", .Text("b"))), .Put(with(5, "u", .Text("b")))])) == "unique"
+    assert broken(d.write([.Put(with(3, "u", .Text("c"))), .Put(with(4, "u", .Text("a")))])) == ""
+    assert broken(d.write([.Put(with(5, "tags", .Texts(["x", "y"])))])) == ""
+    assert broken(d.write([.Put(with(6, "tags", .Texts(["z", "y"])))])) == "unique"
+    assert broken(d.write([.Create(bare(7)), .Create(bare(1))])) == "already_exists"
+    assert !has(d, node_id(7))?
+    assert broken(d.write([.Create(bare(7))])) == ""
+    assert has(d, link(1, 2).public_id())?
+    assert broken(d.write([.Delete(node_id(2))])) == ""
+    assert !has(d, link(1, 2).public_id())?
+    assert !has(d, node_id(2))?
+    assert broken(d.write([.Combine { from_id: node_id(3), into_id: node_id(1) }])) == ""
+    assert broken(d.write([.Combine { from_id: node_id(1), into_id: node_id(3) }])) == "Code.BadRequest"
+    assert has(d, node_id(3))?
+}
+
+fn check_ontology() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk(RULES)?
+    assert broken(d.write([.Put(with(1, "v", .Int(1))), .Put(bare(2)), .Put(norma.core.Record.relation(link(1, 2)))])) == ""
+    let first = d.version()
+    let more = RULES.replace("[entity.S]\n", "[entity.S]\nproperties.w = \"int\"\n")
+    assert reason(d.run(.SetOntology { branch: "main", base_version: 5, source: more.clone() })) == "Code.VersionChanged"
+    assert reason(d.run(.SetOntology { branch: "main", base_version: first, source: "nonsense" })) == "Code.BadRequest"
+    let s = norma.core.Record.entity(norma.core.PublicId.of("S", "one"))
+    s.properties = [norma.core.Property { name: "w", value: .Int(3) }]
+    assert broken(d.write([.Put(s.clone())])) != ""
+    assert reason(d.run(.SetOntology { branch: "main", base_version: first, source: more.clone() })) == ""
+    let second = d.version()
+    assert second != first && second != 0
+    assert broken(d.write([.Put(s.clone())])) == ""
+    let strict = more.replace("properties.v = \"int\"", "properties.v = { type = \"int\", required = true }")
+    assert reason(d.run(.SetOntology { branch: "main", base_version: second, source: strict.clone() })) == "required_property"
+    assert d.version() == second
+    assert broken(d.write([.Put(with(2, "v", .Int(2)))])) == ""
+    assert reason(d.run(.SetOntology { branch: "main", base_version: second, source: strict.clone() })) == ""
+    assert broken(d.write([.Put(bare(4))])) == "required_property"
+    let third = d.version()
+    let fewer = strict.replace("[entity.S]\nproperties.w = \"int\"\n", "")
+    assert reason(d.run(.SetOntology { branch: "main", base_version: third, source: fewer.clone() })) != ""
+    assert broken(d.write([.Delete(norma.core.PublicId.of("S", "one"))])) == ""
+    assert reason(d.run(.SetOntology { branch: "main", base_version: third, source: fewer.clone() })) == ""
+    let words = fewer.replace("[relation.r]", "[entity.P]\nproperties.name = \"string\"\n[relation.r]")
+    assert reason(d.run(.SetOntology { branch: "main", base_version: d.version(), source: words.clone() })) == ""
+    let p = norma.core.Record.entity(norma.core.PublicId.of("P", "one"))
+    p.properties = [norma.core.Property { name: "name", value: .Text("Ada") }]
+    assert broken(d.write([.Put(p.clone())])) == ""
+    let r = d.run(.SetOntology { branch: "main", base_version: d.version(), source: words.replace("properties.name = \"string\"", "properties.name = \"text\"") })
+    assert reason(r) == ""
+    let newest = d.n.root.tail.any({ t => t.data is .Inline(b) && b.rows.any({ x => x.id == p.id }) })
+    let folded = d.n.root.tail.is_empty()
+    assert newest || folded
+}
+
+fn check_merges() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk(RULES)?
+    assert broken(d.write([.Put(bare(1)), .Put(bare(2)), .Put(norma.core.Record.relation(link(1, 2)))])) == ""
+    assert reason(d.run(merged("-1"))) == "in_use"
+    assert has(d, node_id(1))?
+    assert reason(d.run(merged("-1 +1 +3"))) == ""
+    assert has(d, node_id(3))? && has(d, link(1, 2).public_id())?
+    assert reason(d.run(merged("*5"))) == ""
+    for i in 0..5u64 { assert has(d, node_id(100 + i))? }
+    assert broken(d.write([.Put(bare(50))])) == ""
+    assert live_ids(d)?.len() == 10
+}
+
+fn merged(message: str) -> norma.core.Command {
+    .Merge { branch: "b", to_parent: true, source_version: norma.core.ContentVersion { n: 0 }, target_version: norma.core.ContentVersion { n: 0 }, settled: [], message: message.clone() }
+}
+
+fn Desk.write_fast(mut d: Desk, id: str, op: norma.core.Operation) -> bool needs { Bench } {
+    d.tickets += 1
+    d.n.submit(d.tickets, norma.core.Write { request: norma.core.RequestId { text: id.clone() }, digest: norma.core.Digest { hi: d.tickets, lo: 0 }, base: .None, branch: "main", mode: .Fast, operations: [op.clone()] })
+    d.n.sync()
+    d.n.take_replies().any({ r => r.answer is .Wrote(.Ok(x)) && x.seq is .None })
+}
+
+fn exists(key: str) -> bool needs { norma.core.ObjectStore } { (try norma.core.ObjectStore.head(key)) is .Ok(_) }
+
+fn check_lost_writes() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk(RULES)?
+    assert broken(d.write([.Put(bare(1))])) == ""
+    assert d.write_fast("fast-request-number-1", .Put(bare(2)))
+    assert d.write_fast("fast-request-number-2", .Create(bare(3)))
+    assert d.write_fast("fast-request-number-3", .Put(bare(4)))
+    assert exists("ns/n/a")
+    let e = Desk { n: claim("ns", Config { node: "b", fast_dir: .Some("/b/ns") })?, tickets: 100, answers: Map.new() }
+    assert e.n.root.open_logs.len() == 1
+    assert broken(e.write([.Put(bare(3))])) == ""
+    assert reason(e.run(.LostWrites { node: "a", take: true })) == "Code.NotReady"
+    report_old_logs("/a", "a")
+    assert exists("ns/lost/a/1")
+    assert lost_reports("ns", e.n.root)?[0].lost is .Some(x) && x.writes.len() == 3
+    assert reason(e.run(.LostWrites { node: "a", take: true })) == "Code.RuleViolation"
+    assert has(e, node_id(2))? && has(e, node_id(4))?
+    assert lost_reports("ns", e.n.root)?[0].lost is .Some(x) && x.writes.len() == 1
+    assert names_reported(e, 3)?
+    assert reason(e.run(.Purge { ids: [node_id(3)], reason: "" })) == ""
+    assert UploadBook.erased("ns").n >= e.n.root.purges[0].seq.n
+    assert !names_reported(e, 3)?
+    assert reason(e.run(.LostWrites { node: "a", take: false })) == ""
+    assert e.n.root.open_logs.is_empty() && !exists("ns/lost/a/1") && !exists("ns/n/a") && exists("ns/n/b")
+    assert reason(e.run(.LostWrites { node: "a", take: false })) == "Code.NotFound"
+}
+
+fn names_reported(d: Desk, n: u64) -> bool needs { Bench } fails { norma.core.Fault } {
+    for r in lost_reports("ns", d.n.root)? { if r.lost is .Some(x) { for w in x.writes { if names_of(w).contains(node_id(n)) { return true } } } }
+    false
+}
+
+fn check_gone_disk() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk(RULES)?
+    assert broken(d.write([.Put(bare(1))])) == ""
+    let e = Desk { n: claim("ns", Config { node: "a", fast_dir: .Some("/new/ns") })?, tickets: 100, answers: Map.new() }
+    assert e.n.root.open_logs.len() == 1
+    let f = Desk { n: claim("ns", Config { node: "b", fast_dir: .Some("/b/ns") })?, tickets: 200, answers: Map.new() }
+    assert f.n.root.open_logs.len() == 2
+    report_old_logs("/new", "a")
+    norma.core.TimerControl.advance(100_000_000_000)
+    assert broken(f.write([.Put(bare(2))])) == ""
+    f.settle()
+    assert f.n.root.open_logs.len() == 1 && f.n.root.open_logs[0].epoch.n == 1
+    assert exists("ns/n/a")
+}
+
+fn page(names: [u64], acl: str) -> norma.core.Record {
+    let r = norma.core.Record.passage(norma.core.PublicId.of("P", "1"), "text")
+    r.body = .Passage(norma.core.Passage { text: "text", mentions: [node_id(n) for n in names] })
+    r.acl = .Some(acl.clone())
+    r
+}
+
+fn Desk.mention_of(mut d: Desk, n: u64) -> str needs { Bench } fails { norma.core.Fault } {
+    let at = desk_at(mut d.n, norma.core.MAIN)?
+    let id = norma.core.RelationKey { source: norma.core.PublicId.of("P", "1"), type_name: "mentions", destination: node_id(n) }.public_id()
+    let none: Map<norma.core.PublicId, Option<Found>> = Map.new()
+    let f = index_fault(try Scene { overlay: d.n.overlays[at], folded: d.n.folds[at], purges: d.n.tombs, cache: none }.find(id))?
+    if f is .Some(x) { x.record.acl ?? "none" } else { "" }
+}
+
+fn check_mentions() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk("${RULES}[passage.P]\n[relation.mentions]\nfrom = \"P\"\nto = \"T\"\n")?
+    for name in ["staff", "board"] {
+        d.n.acls = (try d.n.acls.edit([norma.core.AclRule { name: name.clone(), allow: ["g"], deny: [] }])).ok() ?? fail norma.core.Fault.of(.Internal, "bad rule")
+    }
+    let id = norma.core.PublicId.of("P", "1")
+    assert broken(d.write([.Put(page([1], "staff"))])) == "endpoint_missing"
+    assert broken(d.write([.Put(page([1, 2, 2], "staff")), .Put(bare(1)), .Put(bare(2)), .Put(bare(3))])) == ""
+    assert d.mention_of(1)? == "staff" && d.mention_of(2)? == "staff"
+    assert broken(d.write([.Patch { id: id.clone(), set: [.Mentions([node_id(2), node_id(3)])], unset: [] }])) == ""
+    assert d.mention_of(1)? == "" && d.mention_of(2)? == "staff" && d.mention_of(3)? == "staff"
+    assert broken(d.write([.Patch { id: id.clone(), set: [.Acl("board")], unset: [] }])) == ""
+    assert d.mention_of(2)? == "board" && d.mention_of(3)? == "board"
+    assert broken(d.write([.Delete(node_id(2))])) == ""
+    assert broken(d.write([.Patch { id: id.clone(), set: [.Text("new")], unset: [] }])) == ""
+    assert d.mention_of(2)? == "" && d.mention_of(3)? == "board"
+    assert broken(d.write([.Patch { id: id.clone(), set: [], unset: ["mentions"] }])) == ""
+    assert d.mention_of(3)? == ""
+}
+
+test "each write rule holds for folded and unfolded records" {
+    for eager in [1u64, 3u64, 1000u64] {
+        let r = provide {
+            norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+            norma.core.Jobs.Fake(0, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+            norma.core.Commands.Fake,
+        } { try check_rules() }
+        assert r is .Ok(_)
+    }
+}
+
+test "a passage has one relation per mention, with its own access list" {
+    for eager in [1u64, 3u64, 1000u64] {
+        let r = provide {
+            norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+            norma.core.Jobs.Fake(0, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+            norma.core.Commands.Fake,
+        } { try check_mentions() }
+        assert r is .Ok(_)
+    }
+}
+
+test "a new ontology lands only if the existing records fit it" {
+    for eager in [1u64, 3u64, 1000u64] {
+        let r = provide {
+            norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+            norma.core.Jobs.Fake(0, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+            norma.core.Commands.Fake,
+        } { try check_ontology() }
+        assert r is .Ok(_)
+    }
+}
+
+test "a merge lands in one commit, or not at all" {
+    for eager in [1u64, 3u64, 1000u64] {
+        let r = provide {
+            norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+            norma.core.Jobs.Fake(0, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+            norma.core.Commands.Fake,
+        } { try check_merges() }
+        assert r is .Ok(_)
+    }
+}
+
+test "lost fast writes are imported once, and purged ones never" {
+    let r = provide {
+        norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+        norma.core.Jobs.Fake(0, 1000), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+        norma.core.Commands.Fake,
+    } { try check_lost_writes() }
+    assert r is .Ok(_)
+}
+
+test "an empty report closes its log, and a lost disk needs an operator" {
+    let r = provide {
+        norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+        norma.core.Jobs.Fake(0, 1000), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+        norma.core.Commands.Fake,
+    } { try check_gone_disk() }
+    assert r is .Ok(_)
+}

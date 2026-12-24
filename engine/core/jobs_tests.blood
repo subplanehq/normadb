@@ -24,7 +24,6 @@ test "a finished job swaps the manifest and drops only its tail entries" {
     assert r.counters.next_cluster == 6
     let .Here(rows) = r.branches else { assert false; return }
     assert rows[0].manifest == .Some(some_ref(50))
-    // The same job doesn't fit twice.
     let after = r.clone()
     assert !r.apply_job(fold([Seq { n: 5 }, Seq { n: 6 }]))
     assert r == after

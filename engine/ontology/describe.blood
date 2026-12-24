@@ -1,10 +1,8 @@
-/// `CompiledOntology` of docs/api.md, section 12: what a client needs to know of an ontology.
 namespace norma.ontology
 
 @derive(std.Json)
 priv struct PropertyJson {
     name: str
-    // "type" is a keyword of many languages, but it is the word that the API uses everywhere.
     @std.Json(rename: "type") kind: str
     list: bool
     required: bool
@@ -49,7 +47,6 @@ priv struct OntologyJson {
     relations: Vec<RelationJson>
 }
 
-/// All properties of a type or relation, inherited ones included.
 priv fn property_list(o: Ontology, slots: Vec<Slot>, told: Map<str, str>) -> Vec<PropertyJson> {
     let out: Vec<PropertyJson> = []
     for s in slots {
@@ -67,14 +64,11 @@ priv fn describe_properties(list: Vec<Property>, mut told: Map<str, str>) {
     for p in list { if p.description.len() > 0 && !told.contains(p.name) { told.insert(p.name.clone(), p.description.clone()) } }
 }
 
-/// The compiled ontology as JSON.
 pub fn Ontology.describe(o: Ontology) -> str {
-    // A property means the same thing everywhere, so its first description serves all types.
     let told: Map<str, str> = Map.new()
     for n in o.schema.nodes { describe_properties(n.properties, mut told) }
     for r in o.schema.relations { describe_properties(r.properties, mut told) }
     let out = OntologyJson { name: o.schema.name.clone(), entities: [], passages: [], relations: [] }
-    // `nodes` and `relations` are in the order of the schema.
     for i in 0..o.nodes.len() {
         let subtypes: Vec<str> = []
         for d in o.nodes[i].descendants {

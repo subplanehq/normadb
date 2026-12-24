@@ -1,4 +1,4 @@
-// The shapes of docs/api.md. Answers may have more fields and enum values than
+// The shapes of the HTTP API. Answers may have more fields and enum values than
 // these, so string types from the engine stay open where that can happen.
 
 export type Kind = "entity" | "passage" | "relation";
@@ -60,7 +60,7 @@ export interface Passage extends Common {
 export interface Relation extends Common {
   kind: "relation"; from: string; to: string; qualifier?: string;
 }
-/** `Record` in docs/api.md. TypeScript already uses that name. */
+/** Not `Record`, because TypeScript already uses that name. */
 export type NormaRecord = Entity | Passage | Relation;
 /** A record from an answer, which always has its ID. */
 export type Stored<T extends NormaRecord = NormaRecord> = T & { id: string };
@@ -267,6 +267,12 @@ export interface DiffRequest {
   kinds?: Kind[];
   changes?: ("created" | "changed" | "deleted")[];
   only_conflicts?: boolean;
+  /** Of the source's record. The upper bound isn't included. */
+  min_confidence?: number;
+  max_confidence?: number;
+  /** This many random changes of those that match, at most 1,000. The same seed gives the same ones. */
+  sample?: number;
+  seed?: number;
   min_seq?: number;
   limit?: number;
   cursor?: string;
@@ -282,11 +288,14 @@ export interface Change {
   /** Someone could newly see this record. */
   widens_access: boolean;
 }
+/** `counts` and `conflicts` cover every change that matches the request, on all pages. */
 export interface Diff {
   source_version: number;
   target_version: number;
   counts: Counts;
   conflicts: number;
+  /** Settings of the schema that both sides changed. Settle one with the ID `@schema/<path>`. */
+  schema_conflicts: string[];
   changes: Change[];
   next_cursor: string | null;
 }
@@ -384,7 +393,6 @@ export interface NamespaceStatus {
   writer: { node: string; epoch: number } | null;
   seq: number;
   unfolded_records: number;
-  upload_lag_ms: number;
   shards: number;
   branches: number;
   snapshots: number;

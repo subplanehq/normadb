@@ -1,4 +1,3 @@
-/// The writer as other areas see it, on real threads.
 namespace norma.writer
 
 layer norma.core.Timer.Test: norma.core.Timer needs { std.sys.Clock } {
@@ -22,7 +21,6 @@ priv fn one_put(ns: str, client: u64, i: u64) -> norma.core.Write {
     }
 }
 
-/// How many of a client's writes were confirmed under the numbers they asked for, each sent twice.
 priv fn client(ns: str, n: u64, count: u64) -> u64 needs { norma.core.Writer } {
     let good = 0u64
     for i in 0..count {
