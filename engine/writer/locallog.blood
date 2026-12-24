@@ -11,10 +11,8 @@ namespace norma.writer
 const LOG_MAGIC: u32 = 0x474C_4E44
 const LOG_HEADER: u64 = 44
 const FRAME_HEADER: u64 = 44
-/// Rewriting starts once this much of the segment is settled, and it is more than what is not.
 const REWRITE_BYTES: u64 = 8_388_608
 
-/// One confirmed request, as the client sent it. `body` is opaque here.
 pub struct Logged { pub id: norma.core.Id128, pub base: u64, pub body: Vec<u8> }
 
 pub struct LocalLog {
@@ -24,18 +22,15 @@ pub struct LocalLog {
     priv segment: u64
     priv oldest: u64
     priv written: u64
-    /// Bytes of frames that aren't settled.
     priv live: u64
     /// A failed write or sync leaves the end of the file unknown, so nothing more is confirmed from it.
     priv broken: bool
 }
 
-/// What an earlier process left on this disk.
 pub struct Recovered {
     pub epoch: u64
     pub owner: norma.core.Id128
     pub writes: Vec<Logged>
-    /// A frame before the end can't be read, so confirmed writes may be missing.
     pub damaged: bool
     pub next_segment: u64
 }
@@ -62,8 +57,6 @@ priv fn push_frame(mut b: std.bytes.Bytes, x: Logged) {
     b.put_u64_le(at + 8, sum.lo)
 }
 
-/// Starts a new segment that holds `keep`, then deletes the older ones. It returns once the new
-/// segment is on the disk.
 pub fn LocalLog.start(dir: str, epoch: u64, owner: norma.core.Id128, segment: u64, oldest: u64, keep: Vec<Logged>) -> LocalLog
     needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
@@ -94,8 +87,6 @@ priv fn write_out(move fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { 
     std.sys.Fs.sync(fd, .Stable)?
 }
 
-/// Writes and syncs a group of requests. Only after this returns may they be confirmed. After a
-/// failure the log refuses every later call, because the end of the file is unknown.
 pub fn LocalLog.append(mut l: LocalLog, group: Vec<Logged>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = segment_path(l.dir, l.segment)
     if l.broken { fail std.sys.IoError { kind: .Invalid, path } }
@@ -113,7 +104,6 @@ pub fn LocalLog.append(mut l: LocalLog, group: Vec<Logged>) needs { std.sys.Fs }
     l.live += size
 }
 
-/// Whether no older segment is left in the folder.
 pub fn LocalLog.is_alone(l: LocalLog) -> bool needs { std.sys.Fs } {
     let files = (try std.sys.Fs.list(l.dir)).ok() ?? return false
     let n: u64 = 0
@@ -123,10 +113,8 @@ pub fn LocalLog.is_alone(l: LocalLog) -> bool needs { std.sys.Fs } {
 
 pub fn LocalLog.usable(l: LocalLog) -> bool { !l.broken }
 
-/// Counts requests that a landed root now holds.
 pub fn LocalLog.settle(mut l: LocalLog, bytes: u64) { l.live = l.live.saturating_sub(bytes) }
 
-/// Whether it holds only requests that a landed root holds.
 pub fn LocalLog.is_settled(l: LocalLog) -> bool { l.live == 0 && l.written > LOG_HEADER }
 
 pub fn LocalLog.wants_rewrite(l: LocalLog) -> bool {
@@ -134,8 +122,6 @@ pub fn LocalLog.wants_rewrite(l: LocalLog) -> bool {
     l.broken || (settled >= REWRITE_BYTES && settled > l.live)
 }
 
-/// Replaces the log by `keep`. This is also how a purge erases its records: after its commit has
-/// landed, with the purged writes left out of `keep`.
 pub fn LocalLog.rewrite(mut l: LocalLog, keep: Vec<Logged>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let next = l.segment + 1
     // If this fails half way, the new segment may exist without being safe to use. Its number is used
@@ -145,7 +131,6 @@ pub fn LocalLog.rewrite(mut l: LocalLog, keep: Vec<Logged>) needs { std.sys.Fs }
     l = LocalLog.start(l.dir, l.epoch, l.owner, next, l.oldest, keep)?
 }
 
-/// Reads what an earlier process left. `None` if there is no log.
 pub fn recover_log(dir: str) -> Option<Recovered> needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(dir)? { return .None }
     let numbers: Vec<u64> = []
@@ -165,7 +150,6 @@ pub fn recover_log(dir: str) -> Option<Recovered> needs { std.sys.Fs } fails { s
     .Some(out)
 }
 
-/// Adds the segment's frames. `false` if it ends before its last byte.
 priv fn read_segment(bytes: Vec<u8>, mut out: Recovered) -> bool {
     let r = std.bytes.Reader.new(bytes)
     let head = try {
@@ -196,7 +180,6 @@ priv fn read_segment(bytes: Vec<u8>, mut out: Recovered) -> bool {
     true
 }
 
-/// Deletes a whole log.
 pub fn delete_log(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(dir)? { if segment_number(e.name) is .Some(_) { std.sys.Fs.remove(std.path.join(dir, e.name))? } }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?

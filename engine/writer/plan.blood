@@ -1,11 +1,8 @@
-/// Turns the first waiting command into a commit. The writer plans some commands itself. All others go
-/// to [[norma.core.Commands]].
 namespace norma.writer
 
 priv enum Step {
     Go(Planned)
     FoldFirst(norma.core.BranchNo)
-    /// The command queued writes that must land first.
     Wait
 }
 
@@ -44,7 +41,6 @@ priv fn plan(mut n: Node) -> Step needs { Ports } fails { norma.core.Fault } {
     }
 }
 
-/// The branch to fold if the tail has no room for the batches of a large commit.
 priv fn tail_full(n: Node) -> Option<norma.core.BranchNo> {
     let room = LANDING_BYTES / WRITE_BYTES * 2 + 1
     if n.root.tail.len() + room <= TAIL_ENTRIES && stored_batches(n.root) + room <= norma.core.LARGE_BATCHES_MAX { return .None }

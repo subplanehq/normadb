@@ -1,8 +1,5 @@
-/// Small stand-ins for the other areas. A folded part is simply a stored list of rows, so the writer
-/// runs against real manifests, folds and lookups without the real indexes.
 namespace norma.writer
 
-/// The live rows of a view, newest version only.
 priv fn part_rows(v: norma.core.ShardView) -> Vec<norma.core.Row> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
     let out: Vec<norma.core.Row> = []
     for p in v.parts { for r in fetch_as<Vec<norma.core.Row>>(v.namespace_name, .Part, p.object)? { out.push(r.clone()) } }
@@ -86,7 +83,6 @@ priv fn filter_rows(rows: Vec<norma.core.Row>, f: norma.core.Filter) -> norma.co
     out
 }
 
-/// Only the filters that the writer asks for.
 priv fn passes(x: norma.core.Record, f: norma.core.Filter) -> bool {
     match f {
         .Is { field, value, .. } | .Contains { field, value } => {
@@ -121,7 +117,6 @@ layer norma.core.Upkeep.Off: norma.core.Upkeep {
     fn forget(_ns: str) {}
 }
 
-/// What each simulated node remembers outside its writer.
 pub struct Mind { newest: Option<norma.core.Root>, wanted: Vec<norma.core.BranchNo>, job: Option<norma.core.JobCommit>, made: u64, objects: Vec<norma.core.ObjectId> }
 
 shareable service Minds {
@@ -137,7 +132,6 @@ layer Minds.Memory: Minds {
     fn set(node: u64, m: Mind) { all.with { mut a => a.insert(node, m.clone()) } }
 }
 
-/// A worker that folds a whole branch in one go, the next time the writer asks.
 layer norma.core.Jobs.Fake(node: u64, eager: u64): norma.core.Jobs needs { Minds, norma.core.ObjectStore, norma.core.Timer } {
     fn observe(_ns: str, root: norma.core.Root) {
         let m = Minds.get(node)
@@ -210,8 +204,6 @@ priv fn fold_branch(ns: str, root: norma.core.Root, no: norma.core.BranchNo, mad
     .Some((norma.core.JobCommit { job: norma.core.JobNo { n: 1 }, started: root.seq, branch: no, base: b.manifest, manifest: at, folded, next_job: 2, next_cluster: 0 }, part.id))
 }
 
-/// Plans for branches and purges, just enough to test the writer. A merge puts and deletes what its message says,
-/// such as "+2 -3".
 layer norma.core.Commands.Fake: norma.core.Commands needs { norma.core.Timer } {
     fn plan(ns: str, root: norma.core.Root, c: norma.core.CommandRequest) -> norma.core.Plan fails { norma.core.Fault } { fake_plan(root, c)? }
 }
@@ -247,7 +239,6 @@ priv fn fake_plan(root: norma.core.Root, c: norma.core.CommandRequest) -> norma.
             for word in message.split(" ") {
                 let n = (try std.num.parse_u64(word[1..word.len()])).ok() ?? continue
                 if word.starts_with("*") {
-                    // Too large for one batch together.
                     for i in 0..n {
                         let r = thing(100 + i, 0)
                         r.properties[0].value = .Text("$i ${"x".repeat(3_000_000)}")
@@ -261,7 +252,6 @@ priv fn fake_plan(root: norma.core.Root, c: norma.core.CommandRequest) -> norma.
     }
 }
 
-/// Each node has a book of its own, though the test keeps them all in one.
 layer UploadBook.Of(node: u64): UploadBook needs { UploadBook } {
     fn open(ns: str, epoch: norma.core.Epoch, nonce: norma.core.Id128) { UploadBook.open("$ns@$node", epoch, nonce) }
     fn name(ns: str) -> Option<norma.core.ObjectId> { UploadBook.name("$ns@$node") }

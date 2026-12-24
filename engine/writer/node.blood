@@ -1,18 +1,10 @@
-/// The writer of one namespace, as a value that advances one step at a time. It does no root write
-/// itself: [[Node.seal]] builds a [[Shipment]], something delivers it, and [[Node.settle]] takes the
-/// outcome. So a test can stop, delay or replace a writer between any two steps.
-///
-/// One root write is on its way at a time. Meanwhile more writes are accepted, and each is checked
-/// against everything accepted before it.
 namespace norma.writer
 
-/// Everything a writer needs from outside.
 pub bundle Ports = { norma.core.ObjectStore, norma.core.Timer, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.Permissions, norma.core.Jobs, norma.core.Upkeep, norma.core.Commands, UploadBook, std.sys.Fs }
 
 pub struct Config {
     /// This machine's name. It must not change, because an open `fast` log is found by it.
     pub node: str
-    /// A folder of this namespace's own on a local disk. Without one, every write is `durable`.
     pub fast_dir: Option<str>
     /// How long an upload of a replaced writer can still land: the life of its credentials.
     pub upload_life_ns: i64 = 3_600_000_000_000
@@ -21,31 +13,25 @@ pub struct Config {
 pub enum Answer { Wrote(Result<norma.core.WriteReply, norma.core.Fault>), Ran(Result<norma.core.CommandReply, norma.core.Fault>) }
 pub struct Reply { pub ticket: u64, pub answer: Answer }
 
-/// An accepted write.
 priv struct Item {
     request: norma.core.SeenRequest
     write: norma.core.Write
-    /// Who waits for the commit.
     tickets: Vec<u64>
     branch: norma.core.BranchNo
     done: Accepted
     since: i64
-    /// In the local log, synced.
     logged: bool
 }
 
-/// A page of request IDs: places in the table.
 priv struct IdPage { object: norma.core.ObjectRef, places: Vec<u64> }
 
 priv struct Asked { ticket: u64, request: norma.core.SeenRequest, c: norma.core.CommandRequest, imported: bool, refused: str }
 
-/// What to deliver: first the objects, then the root.
 pub struct Shipment {
     pub key: str
     pub ns: str
     pub objects: Vec<(norma.core.ObjectRef, Vec<u8>)>
     pub root: Vec<u8>
-    /// The etag of the root that this one replaces.
     pub was: str
 }
 
@@ -55,11 +41,8 @@ priv struct Flight {
     items: Vec<Item>
     command: Option<Asked>
     uploads: Vec<norma.core.ObjectId>
-    /// Requests without rows. They go to the root's own list.
     bare: Vec<norma.core.SeenRequest>
-    /// Places that are listed from now on.
     listing: Vec<u64>
-    /// The pages after this commit, and whether `bare` and `listing` are on the last one.
     pages: Vec<IdPage>
     paged: bool
     ship: Option<Shipment>
@@ -69,54 +52,40 @@ pub struct Node {
     pub ns: str
     pub config: Config
     pub me: norma.core.Id128
-    /// The newest root that is known to be applied, with its rows in place.
     pub root: norma.core.Root
-    /// The same root as readers see it.
     pub stored: norma.core.Root
     pub etag: str
-    /// When the last request was sent that proved this writer's epoch.
     pub proven: i64
     priv ids: IdTable
     priv pages: Vec<IdPage>
-    /// Places of the IDs in the root's own list.
     priv loose: Vec<u64>
-    /// Branches that were used, with what is needed to check writes to them.
     priv desks: Vec<norma.core.BranchNo>
     priv overlays: Vec<Overlay>
     priv folds: Vec<Folded>
     priv tombs: Vec<Tomb>
     priv acls: norma.permissions.AclTable
     priv acls_from: Option<norma.core.ObjectRef>
-    /// The next free record number, counting writes that aren't committed yet.
     priv next_record: u64
     priv queue: Vec<Item>
     priv held: Vec<(u64, norma.core.Write)>
     priv commands: Vec<Asked>
     /// None or one: Blood changes a struct in place through a `Vec`, but not through an `Option`.
     priv flight: Vec<Flight>
-    /// None or one.
     priv log: Vec<LocalLog>
     priv replies: Vec<Reply>
     priv last_sent: i64
-    /// When it last looked whether open logs were reported.
     priv looked: i64
-    /// When the local log was last emptied because everything in it was committed.
     priv emptied: i64
-    /// Landed commits with their times, to know which are an hour old.
     priv times: Vec<(norma.core.Seq, i64)>
     pub closing: bool
-    /// Why this node isn't the writer any more.
     pub lost: Option<norma.core.Fault>
-    /// Why the last commit couldn't be built.
     pub stuck: str
 }
 
 pub fn Node.take_replies(mut n: Node) -> Vec<Reply> { std.mem.replace(mut n.replies, []) }
 
-/// The commit that applied a request, if it is still remembered.
 pub fn Node.request_seq(n: Node, r: norma.core.RequestId) -> Option<norma.core.Seq> { match n.ids.find(r) { .Some(s) => .Some(s.seq), .None => .None } }
 
-/// Whether accepted work still waits for a commit.
 pub fn Node.is_idle(n: Node) -> bool { n.queue.is_empty() && n.flight.is_empty() && n.commands.is_empty() && n.held.is_empty() }
 
 priv fn say(mut n: Node, ticket: u64, r: Result<norma.core.WriteReply, norma.core.Fault>) { n.replies.push(Reply { ticket, answer: .Wrote(r.clone()) }) }
@@ -124,7 +93,6 @@ priv fn say_command(mut n: Node, ticket: u64, r: Result<norma.core.CommandReply,
 
 priv fn stored_fault<T>(move r: Result<T, norma.core.IndexError>) -> T fails { norma.core.Fault } { match move r { .Ok(x) => move x, .Err(e) => fail e.fault() } }
 
-/// How far uploads of `fast` writes are behind: the age of the oldest, and bytes.
 pub fn Node.fast_lag(n: Node, now: i64) -> (i64, u64) {
     let age: i64 = 0
     let bytes: u64 = 0
@@ -133,26 +101,20 @@ pub fn Node.fast_lag(n: Node, now: i64) -> (i64, u64) {
     (age, bytes)
 }
 
-/// Whether a `fast` write may be confirmed from the local disk now (invariant 23).
 priv fn may_confirm(n: Node, now: i64) -> bool {
     let usable = n.log.any({ l => l.usable() })
     let lag = n.fast_lag(now)
     usable && n.root.uses_fast && now - n.proven < norma.core.LEASE_NS && lag.0 < norma.core.FAST_LAG_NS_MAX && lag.1 < norma.core.FAST_LAG_BYTES_MAX
 }
 
-// Accepting ---------------------------------------------------------------------------------------
-
-/// Takes a write request. Its answer appears in [[Node.take_replies]], now or after a commit.
 pub fn Node.submit(mut n: Node, ticket: u64, w: norma.core.Write) needs { Ports } {
     if n.lost is .Some(f) { say(mut n, ticket, .Err(f.clone())); return }
     if answer_known(mut n, ticket, w) { return }
     if n.closing { say(mut n, ticket, .Err(norma.core.Fault.of(.ShuttingDown, "this node is shutting down"))); return }
-    // A command waits for everything before it, and everything after it waits for the command.
     if !n.commands.is_empty() || n.flight.any({ f => f.command is .Some(_) }) { n.held.push((ticket, w.clone())); return }
     match (try accept(mut n, .Some(ticket), w)) { .Ok(_) => (), .Err(f) => say(mut n, ticket, .Err(f)) }
 }
 
-/// The answer to a request that was seen before (invariant 3).
 priv fn answer_known(mut n: Node, ticket: u64, w: norma.core.Write) -> bool needs { norma.core.Timer } {
     let reused = norma.core.Fault.of(.RequestIdReused, "this request ID was used for another request")
     if n.ids.find(w.request) is .Some(s) {
@@ -186,7 +148,6 @@ priv fn confirmed(w: norma.core.Write, replayed: bool, lag: i64) -> norma.core.W
     norma.core.WriteReply { seq: .None, ids: [target_of(op) for op in w.operations], replayed, upload_lag_ns: lag }
 }
 
-/// Checks a write and puts it in the queue. `ticket` is `None` for a write from an old log.
 priv fn accept(mut n: Node, ticket: Option<u64>, w: norma.core.Write) needs { Ports } fails { norma.core.Fault } {
     let newest = n.root.seq
     let base = w.base ?? newest
@@ -207,7 +168,6 @@ priv fn accept(mut n: Node, ticket: Option<u64>, w: norma.core.Write) needs { Po
     for x in n.queue { rows += x.done.rows.len(); bytes += x.done.bytes }
     let shards = std.num.max(n.folds[at].views.len(), 1)
     let full = rows >= norma.core.UNFOLDED_MAX * shards || bytes >= QUEUE_BYTES || n.root.tail.len() + n.queue.len() / 64 >= TAIL_ENTRIES
-    // A write from an old log was accepted before.
     if full && ticket is .Some(_) {
         fail norma.core.Fault.of(.SlowDown, "writes arrive faster than they can be indexed")
     }
@@ -224,14 +184,12 @@ priv fn accept(mut n: Node, ticket: Option<u64>, w: norma.core.Write) needs { Po
     })
 }
 
-/// What decides whether two commands with one request ID are the same.
 priv fn command_digest(c: norma.core.Command) -> norma.core.Digest {
     // The API works out the expiry from a lifetime, so it differs between tries.
     let same: norma.core.Command = if c is .Retain { name, branch, .. } { .Retain { name: name.clone(), branch: branch.clone(), expires: .None } } else { c.clone() }
     norma.core.Digest.of(std.bytes.of_str(std.text.show(same)))
 }
 
-/// Takes a command. It runs alone: every write before it is committed first.
 pub fn Node.command(mut n: Node, ticket: u64, c: norma.core.CommandRequest) needs { Ports } {
     if n.lost is .Some(f) { say_command(mut n, ticket, .Err(f.clone())); return }
     let digest = command_digest(c.command)
@@ -243,7 +201,6 @@ pub fn Node.command(mut n: Node, ticket: u64, c: norma.core.CommandRequest) need
     n.commands.push(Asked { ticket, request: norma.core.SeenRequest { request: c.request.clone(), digest, seq: norma.core.Seq { n: 0 } }, c: c.clone(), imported: false, refused: "" })
 }
 
-/// Syncs new `fast` writes to the local log as one group, and confirms them.
 pub fn Node.sync(mut n: Node) needs { Ports } {
     let now = norma.core.Timer.now_ns()
     if n.lost is .Some(_) || !may_confirm(n, now) { return }
@@ -256,7 +213,6 @@ pub fn Node.sync(mut n: Node) needs { Ports } {
     for f in n.flight { for x in f.items { if !x.logged { group.push(logged_of(x.write)) } } }
     for i in 0..last + 1 { if !n.queue[i].logged { group.push(logged_of(n.queue[i].write)) } }
     let ok = (try n.log[0].append(group)) is .Ok(_)
-    // After a failed sync these writes simply wait for their commit.
     if !ok { return }
     // The disk may have been slow. The epoch must still be proven when the answer goes out.
     let after = norma.core.Timer.now_ns()
@@ -279,7 +235,6 @@ priv fn logged_of(w: norma.core.Write) -> Logged {
     Logged { id: request_hash(w.request), base: (w.base ?? norma.core.Seq { n: 0 }).n, body: std.slice.to_vec(b.view_of()) }
 }
 
-/// Every write in the log that isn't in an applied root.
 priv fn unsettled(n: Node) -> Vec<Logged> {
     let out: Vec<Logged> = []
     for f in n.flight { for x in f.items { if x.logged { out.push(logged_of(x.write)) } } }
@@ -287,9 +242,6 @@ priv fn unsettled(n: Node) -> Vec<Logged> {
     out
 }
 
-// Lookups -----------------------------------------------------------------------------------------
-
-/// Loads what a root change made out of date: purges and access list names.
 priv fn refresh(mut n: Node) needs { Ports } fails { norma.core.Fault } {
     let same = n.tombs.len() == n.root.purges.len()
     if same { for i in 0..n.tombs.len() { if n.tombs[i].seq != n.root.purges[i].seq { same = false } } }
@@ -312,7 +264,6 @@ priv fn load_tombs(ns: str, root: norma.core.Root) -> Vec<Tomb> needs { norma.co
     tombs
 }
 
-/// The unfolded rows of a branch.
 priv fn tail_overlay(ns: str, root: norma.core.Root, no: norma.core.BranchNo, tombs: Vec<Tomb>) -> Overlay needs { norma.core.ObjectStore } fails { norma.core.Fault } {
     let overlay = Overlay.new()
     for t in root.tail {
@@ -324,7 +275,6 @@ priv fn tail_overlay(ns: str, root: norma.core.Root, no: norma.core.BranchNo, to
     overlay
 }
 
-/// The branch's lookups, brought up to date with the newest root.
 priv fn desk_at(mut n: Node, no: norma.core.BranchNo) -> u64 needs { Ports } fails { norma.core.Fault } {
     let manifest: Option<norma.core.ObjectRef> = if n.root.branch(no) is .Some(b) { b.manifest } else { .None }
     let at = n.desks.len()

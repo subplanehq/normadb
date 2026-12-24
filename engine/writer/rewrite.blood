@@ -1,29 +1,20 @@
-/// Commits that nobody sent as a write: the result of a merge, and a new ontology. Both turn into rows
-/// by the rules of a write.
 namespace norma.writer
 
-/// The rows of a commit like this may take this much space, in several batches.
 pub const LANDING_BYTES: u64 = 67_108_864
 pub const LANDING_ROWS: u64 = 200_000
-/// How many violations are listed before the check gives up.
 const VIOLATIONS_MAX: u64 = 1000
 const CHECK_STEP: u64 = 500
 
-/// Rows that land on a branch together with a change.
 priv struct Landing { branch: norma.core.BranchNo, rows: Vec<norma.core.Row>, next_record: u64 }
 
 pub struct Rewritten {
     pub rows: Vec<norma.core.Row>
     pub next_record: u64
-    /// The rows may land only if this is empty.
     pub violations: Vec<norma.core.Violation>
-    /// The new ontology, if the schema changes.
     pub ontology: Option<norma.ontology.Ontology>
-    /// With the numbers that the new ontology used.
     pub counters: norma.core.Counters
 }
 
-/// What a rewrite is checked against, besides the branch.
 @derive(Copy)
 pub struct Around {
     pub purges: view Vec<Tomb>
@@ -34,7 +25,6 @@ pub struct Around {
 
 priv fn ground(f: Folded, a: Around, next: u64) -> Ground from { f, a } { Ground { folded: f, purges: a.purges, acls: a.acls, settings: a.settings, next_record: next } }
 
-/// Works out the rows of a rewrite. `o` and `f` are changed on the way, so give up both afterwards.
 pub fn rewrite(mut o: Overlay, mut f: Folded, a: Around, x: norma.core.Rewrite) -> Rewritten needs { Lookups } fails { norma.core.Fault }
     ensures { r => r.next_record >= a.counters.next_record }
 {
@@ -65,7 +55,6 @@ pub fn rewrite(mut o: Overlay, mut f: Folded, a: Around, x: norma.core.Rewrite) 
     }
     out.rows = [r.clone() for r in k.rows if r.record is .Some(_) || r.rec.n < first]
     out.next_record = k.next_record
-    // There is no request whose operations a violation could point to.
     out.violations = [norma.core.Violation { operation: .None, id: v.id.clone(), rule: v.rule.clone(), message: v.message.clone(), field: v.field.clone() } for v in k.bad]
     out
 }
@@ -100,7 +89,6 @@ priv fn put_all(mut o: Overlay, g: Ground, puts: Vec<norma.core.Record>, mut k: 
     }
 }
 
-/// Every live record here that `want` accepts, or that `f` finds in the folded parts.
 priv fn present(o: Overlay, g: Ground, f: norma.core.Filter, want: view norma.core.Record -> bool) -> Vec<norma.core.PublicId> needs { Lookups } fails { norma.core.Fault } {
     let out = o.live(want)
     let deadline = soon()
@@ -117,10 +105,8 @@ priv fn present(o: Overlay, g: Ground, f: norma.core.Filter, want: view norma.co
     out
 }
 
-/// The name that the type of a record or relation has in the schema.
 priv fn type_name(id: norma.core.PublicId) -> str { if norma.core.RelationKey.of(id) is .Some(k) { k.type_name.clone() } else { id.type_name.clone() } }
 
-/// Checks records that didn't change against rules that did.
 priv fn check_present(o: Overlay, g: Ground, names: Set<str>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
     if names.is_empty() { return }
     let ids = present(o, g, .In { field: "type", values: [.Text(n.clone()) for n in names.items()] }, { r => names.contains(type_name(r.id)) })?
@@ -140,7 +126,6 @@ priv fn has_one(r: norma.core.Record, names: Vec<str>) -> bool {
     false
 }
 
-/// Gives a new row to every record that has one of these properties, so that indexes read it again.
 priv fn write_again(mut o: Overlay, g: Ground, names: Vec<str>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
     if names.is_empty() { return }
     let f: norma.core.Filter = .Or([.Exists { field: "properties.$n" } for n in names])
@@ -158,11 +143,8 @@ priv fn write_again(mut o: Overlay, g: Ground, names: Vec<str>, mut k: Work) nee
     }
 }
 
-// Planning ----------------------------------------------------------------------------------------
-
 priv struct Planned { change: norma.core.Change, landing: Option<Landing> }
 
-/// Stores an object that a planned change will refer to.
 priv fn store_now(ns: str, bytes: [u8]) -> norma.core.ObjectRef needs { UploadBook, norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
     let .Some(id) = UploadBook.name(ns) else { fail norma.core.Fault.of(.NotWriter, "another node writes this namespace") }
     // A failed upload may still land later. Nothing refers to its name, so clean-up takes it.
@@ -173,7 +155,6 @@ priv fn store_now(ns: str, bytes: [u8]) -> norma.core.ObjectRef needs { UploadBo
     norma.core.ObjectRef.of(id, bytes)
 }
 
-/// Turns a rewrite and what lands with it into a commit.
 priv fn plan_rewrite(mut n: Node, x: norma.core.Rewrite, change: norma.core.Change) -> Planned needs { Ports } fails { norma.core.Fault } {
     let .Some(b) = n.root.branch(x.branch) else { fail norma.core.Fault.of(.BranchNotFound, "the branch is gone") }
     if b.content != x.was { fail norma.core.Fault.of(.VersionChanged, "the branch changed since this was planned") }
@@ -181,7 +162,6 @@ priv fn plan_rewrite(mut n: Node, x: norma.core.Rewrite, change: norma.core.Chan
     refresh(mut n)?
     let at = desk_at(mut n, x.branch)?
     let done = try rewrite(mut n.overlays[at], mut n.folds[at], Around { purges: n.tombs, acls: n.acls, settings: n.root.settings, counters: n.root.counters }, x)
-    // The lookups hold the planned rows now. They start again from the root.
     forget_desks(mut n)
     let r = match move done { .Ok(r) => move r, .Err(f) => fail f }
     if !r.violations.is_empty() {
@@ -205,7 +185,6 @@ priv fn plan_rewrite(mut n: Node, x: norma.core.Rewrite, change: norma.core.Chan
     Planned { change: out, landing: if r.rows.is_empty() { .None } else { .Some(Landing { branch: x.branch, rows: r.rows.clone(), next_record: r.next_record }) } }
 }
 
-/// Uploads a new ontology and a manifest that refers to it.
 priv fn deploy(n: Node, b: norma.core.Branch, o: norma.ontology.Ontology, c: norma.core.Counters, mut uploads: Vec<norma.core.ObjectRef>) -> Vec<norma.core.Edit> needs { UploadBook, norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
     let stored = store_now(n.ns, o.encode())?
     uploads.push(stored)
@@ -241,7 +220,6 @@ priv fn forget_desks(mut n: Node) {
     n.folds = []
 }
 
-/// The rule check of a merge, without the merge.
 pub layer norma.core.RowRules.Live: norma.core.RowRules needs { Lookups, norma.core.ObjectStore } {
     fn violations(ns: str, root: norma.core.Root, rows: norma.core.Rewrite) -> Vec<norma.core.Violation> fails { norma.core.Fault } { check_rewrite(ns, root, rows)? }
 }

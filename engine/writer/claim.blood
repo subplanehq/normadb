@@ -1,10 +1,7 @@
-/// Creating a namespace, and becoming its writer.
 namespace norma.writer
 
 priv const TRIES: u64 = 20
 
-/// Creates a namespace, or answers `false` if this request created it earlier. The bucket must have
-/// passed the startup check of `norma.store` before this.
 pub fn create_namespace(ns: str, request: norma.core.RequestId, settings: norma.core.Settings, ontology: str) -> bool needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
     let digest = norma.core.Digest.of(std.bytes.of_str("${std.text.show(settings)}\n$ontology"))
     let root = norma.core.Root.empty(settings, norma.core.Timer.random(), norma.core.Timer.wall_ns())
@@ -40,7 +37,6 @@ pub fn create_namespace(ns: str, request: norma.core.RequestId, settings: norma.
     }
 }
 
-/// A root with every list in place, as the writer and the planners use it.
 pub fn load_root(ns: str, stored: norma.core.Root) -> norma.core.Root needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
     let r = stored.clone()
     r.branches = .Here(fetch_rows<norma.core.Branch>(ns, stored.branches)?)
@@ -50,7 +46,6 @@ pub fn load_root(ns: str, stored: norma.core.Root) -> norma.core.Root needs { no
     r
 }
 
-/// The current root, or why there is none.
 priv fn read_root(ns: str) -> norma.core.Object needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.Fault } {
     let pause: i64 = 10_000_000
     for _ in 0..TRIES {
@@ -66,7 +61,6 @@ priv fn read_root(ns: str) -> norma.core.Object needs { norma.core.ObjectStore, 
 
 priv fn damaged(what: str) -> norma.core.Fault { norma.core.Fault.of(.DamagedObject, what) }
 
-/// Becomes the writer of a namespace. Any other writer is replaced: from now on its commits fail.
 pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core.Fault } {
     let found = read_root(ns)?
     let old = (try norma.core.Root.decode(found.body)).ok() ?? fail damaged("the root is damaged")
@@ -75,7 +69,6 @@ pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core
     // writer, and a node that comes back reports its log before it claims.
     let own = match log { .Some(r) => is_own(old, config.node, r), .None => false }
     if !own { if log is .Some(r) { report_lost(ns, config, r, old)? } }
-    // Without a folder, this node was the writer but ended before it started its log.
     let never_started = config.fast_dir is .Some(d) && (try std.sys.Fs.exists(d)).ok() == .Some(true)
     if config.fast_dir is .Some(d) {
         std.sys.Fs.make_dir_all(d) catch { _ => fail norma.core.Fault.of(.Internal, "the folder for the local log can't be made") }
@@ -87,7 +80,6 @@ pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core
     next.node = config.node.clone()
     next.seq = norma.core.Seq { n: old.seq.n + 1 }
     next.commit = norma.core.Timer.random()
-    // A log of this node's own that isn't there any more counts as one that nobody has answered for.
     if old.uses_fast && (old.node != config.node || (log is .None && !never_started)) { next.open_logs.push(norma.core.OpenLog { node: old.node.clone(), epoch: old.epoch }) }
     // Too many unanswered logs: this writer offers `durable` only, so it never adds another one. It
     // still has a log if an earlier one of its own must be replayed.
@@ -103,7 +95,6 @@ pub fn claim(ns: str, config: Config) -> Node needs { Ports } fails { norma.core
         .Vanished => fail damaged("the root is gone"),
         .Open { .. } => fail norma.core.Fault.of(.StorageUnavailable, "the storage doesn't answer"),
     }
-    // Everything below comes from the root that now carries this epoch, so nothing can be missing.
     let n = open_node(ns, config, me, next, won.0, won.1)?
     if own { if log is .Some(r) { n.replay(r)? } }
     if n.root.uses_fast {
@@ -136,9 +127,7 @@ priv fn open_node(ns: str, config: Config, me: norma.core.Id128, stored: norma.c
     n
 }
 
-/// Rebuilds the table of request IDs from the claimed root: its list or pages, and every batch.
 priv fn load_requests(mut n: Node) needs { norma.core.ObjectStore } fails { norma.core.Fault } {
-    // Each request with the page it is on: 0 for the root's own list, and none for a batch.
     let all: Vec<(norma.core.SeenRequest, Option<u64>)> = []
     match n.stored.requests {
         .Here(rows) => { for s in rows { all.push((s.clone(), .Some(0))) } },
@@ -156,18 +145,14 @@ priv fn load_requests(mut n: Node) needs { norma.core.ObjectStore } fails { norm
     let floor = n.stored.floor
     all.sort_by { a, b => a.0.seq.cmp(b.0.seq) }
     for x in all {
-        // The first commit of all is 0, and `floor` starts there too.
         if x.0.seq.n <= floor.n && floor.n > 0 { continue }
         let .Some(at) = n.ids.add(x.0, x.1 is .Some(_)) else {
-            // A page and a batch may both have it: the page is written when a branch of that commit is folded.
             continue
         }
         if x.1 is .Some(page) { if n.pages.is_empty() { n.loose.push(at) } else { n.pages[page].places.push(at) } }
     }
 }
 
-/// Puts the unfinished writes of this node's last run back in the queue. All of them were confirmed.
-/// If the storage doesn't answer, the claim fails and the log stays for the next one.
 priv fn Node.replay(mut n: Node, r: Recovered) needs { Ports } fails { norma.core.Fault } {
     for x in r.writes {
         let w = (try norma.core.unpack<norma.core.Write>(x.body)).ok() ?? continue
@@ -175,7 +160,6 @@ priv fn Node.replay(mut n: Node, r: Recovered) needs { Ports } fails { norma.cor
         // `floor` never passes the base of a logged write that isn't committed, so this one was, and its
         // request is forgotten.
         if w.base is .Some(b) && b.n < n.root.floor.n { continue }
-        // A write that can't be applied any more was purged, or its branch is gone.
         match (try accept(mut n, .None, w)) {
             .Ok(_) => n.queue[n.queue.len() - 1].logged = true,
             .Err(f) => if !(f.code is .RuleViolation || f.code is .AlreadyExists || f.code is .NotFound || f.code is .Purged || f.code is .BranchNotFound) { fail f.clone() },
@@ -183,7 +167,6 @@ priv fn Node.replay(mut n: Node, r: Recovered) needs { Ports } fails { norma.cor
     }
 }
 
-/// Starts this epoch's log. It holds the replayed writes before the old log is deleted.
 priv fn Node.start_log(mut n: Node, old: Option<Recovered>) needs { Ports } fails { norma.core.Fault } {
     let .Some(dir) = n.config.fast_dir else { return }
     let first = match old { .Some(r) => r.next_segment, .None => 1 }
