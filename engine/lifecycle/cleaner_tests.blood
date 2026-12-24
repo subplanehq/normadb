@@ -1,7 +1,7 @@
 namespace norma.lifecycle
 
 test "garbage goes after the waiting time, and nothing that is reached does" {
-    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off, NeedsFriends } { provide { Writer, RowParts } {
         let w: World = World.new()?
         w.write(norma.core.MAIN, [person_row(0, 0, "a"), person_row(1, 1, "b")])?
         w.fold(norma.core.MAIN)?
@@ -28,7 +28,7 @@ test "garbage goes after the waiting time, and nothing that is reached does" {
 }
 
 test "the remembered walk agrees with the one from stored bytes" {
-    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+    provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off, NeedsFriends } { provide { Writer, RowParts } {
         let w: World = World.new()?
         w.write(norma.core.MAIN, [person_row(0, 0, "a")])?
         w.fold(norma.core.MAIN)?
