@@ -57,7 +57,6 @@ create() {
     case "$1" in
     RustFS) docker create --name "$name" -p 127.0.0.1:$PORT:9000 -v "$tmp/disk:/data" -e RUSTFS_ACCESS_KEY=testkey \
         -e RUSTFS_SECRET_KEY=testsecret -e RUSTFS_CONSOLE_ENABLE=false "$RUSTFS" ;;
-    # SeaweedFS keeps new data in memory until the system writes it back, unless told otherwise.
     SeaweedFS*) docker create --name "$name" -p 127.0.0.1:$PORT:8333 -v "$tmp/disk:/data" -v "$tmp/s3.json:/etc/s3.json:ro" "$WEED" \
         server -s3 -s3.config=/etc/s3.json -dir=/data -volume.max=0 -master.volumeSizeLimitMB=64 ;;
     esac >/dev/null
@@ -115,6 +114,8 @@ for server in RustFS SeaweedFS; do
     mount -o loop "$tmp/disk.img" "$tmp/disk"; chmod 777 "$tmp/disk"
     create $server
     up new
+    # Without this, SeaweedFS confirms uploads that it hasn't synced.
+    [ "$server" != SeaweedFS ] || echo "fs.configure -locationPrefix=/buckets/ -fsync -apply" | docker exec -i "$name" weed shell >/dev/null 2>&1
     url=http://127.0.0.1:$PORT
     if [ "$WHAT" = all ]; then
     for shape in "1 $SECS 32768 0" "1 $SECS 262144 0" "1 $SECS 32768 1048576" "8 $SECS 32768 0"; do
