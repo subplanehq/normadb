@@ -170,7 +170,7 @@ priv fn restrict_new(mut r: norma.core.Root, rows: Vec<norma.core.Row>, first_ne
 }
 
 priv fn add_backup(n: Node, mut next: norma.core.Root, wall: i64, mut c: Cargo) needs { UploadBook } {
-    if n.root.seq.n == 0 || next.purges.any({ p => p.stage is .Started || p.stage is .Hidden || p.stage is .Rewriting }) { return }
+    if n.root.seq.n == 0 { return }
     let now = seconds(wall)
     if !backup_due([seconds(b.time) for b in next.backups], now) { return }
     let .Some(r) = c.add(n.ns, norma.core.encode_object<norma.core.Root>(.RootBackup, n.stored)) else { return }
