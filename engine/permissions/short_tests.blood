@@ -79,15 +79,25 @@ fn play_all(len: u64, bug: Bug, at: u64, of: u64, mut played: u64) -> str {
 
 test "no short history shows a caller more or less than the rules say" {
     let played: u64 = 0
-    assert play_all(1, .None, 0, 1, mut played) == ""
-    assert play_all(2, .None, 0, 1, mut played) == ""
-    assert play_all(3, .None, 0, 1, mut played) == ""
+    for len in 1u64..4 { assert play_all(len, .None, 0, 1, mut played) == "" }
     // Guards against a test that skips everything.
     assert played > 300
 }
 
-test "short histories give away a planted leak" {
+/// Histories of four deeds, in four tests that run side by side.
+fn play_fours(at: u64) -> str {
     let played: u64 = 0
-    assert play_all(3, .TodayIgnored, 0, 1, mut played) != ""
-    assert play_all(3, .LastListLost, 0, 1, mut played) != ""
+    let why = play_all(4, .None, at, 4, mut played)
+    if why == "" && played < 200 { "only $played were played" } else { why }
+}
+test "no history of four deeds leaks, part 1" { assert play_fours(0) == "" }
+test "no history of four deeds leaks, part 2" { assert play_fours(1) == "" }
+test "no history of four deeds leaks, part 3" { assert play_fours(2) == "" }
+test "no history of four deeds leaks, part 4" { assert play_fours(3) == "" }
+
+test "short histories give away planted leaks" {
+    for bug in [Bug.TodayIgnored, .LastListLost, .MaskIgnored, .OldTable] {
+        let played: u64 = 0
+        assert play_all(3, bug, 0, 1, mut played) != ""
+    }
 }
