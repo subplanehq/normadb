@@ -297,14 +297,14 @@ For 1M vectors on one node with a warm cache. Vector and text search run in para
 
 | Step | p99 budget | What we know |
 |---|---|---|
-| Scope | 2 ms | 0.69 ms with shared ACLs, at 10M records (S5) |
-| Vector and text search | 5 ms | Vectors: 2.0 ms at 150,000 (S3). **Text: 19 to 27 ms at 3M passages, plus up to 3.5 ms for `strict`** (S5) |
+| Scope | 2 ms | 0.6 to 0.7 ms with 200,000 ACLs, and 1.5 to 1.9 ms with 750,000, at 10M records and 1,000 groups ([engine](../bench/permissions/RESULTS.md)) |
+| Vector and text search | 5 ms | Vectors: 2.0 ms at 150,000 (S3). **Text: 4.7 to 6.4 ms at 3M passages on four cores, with `strict`** (gate B) |
 | Fuse, rescore, assemble | 3 ms | Not measured |
 | **Without expansion** | **10 ms** | |
 | Expansion | 15 ms | 11.7 ms on 16 shards, simulated (S4) |
 | **With expansion** | **25 ms** | |
 
-**Text search is the largest gap.** S5's test engine reads every posting of a query's terms. The target depends on skipping blocks that can't reach the top results, which we haven't built or measured. `strict` limits what skipping can save, because counting the permitted passages per term still reads all its postings.
+**Text search is close.** With block skipping and exact word statistics per caller, p99 is 2 to 3 ms at 1M passages and 4.7 to 6.4 ms at 3M, on four cores and one query at a time ([gate B](../bench/text/RESULTS.md)). The statistics take under 1 ms, because common words keep their counts per access list.
 
 ### Permissions
 
@@ -313,11 +313,12 @@ From S5, unless marked. Leak tests found no difference in 6 million answers from
 - **ACL rules belong to the namespace, not to a snapshot.** The root names the current table, so an edit applies to every branch and old snapshot at once.
 - **`strict` BM25 is on by default** in a namespace that uses ACLs. The owner can turn it off, and `explain` then hides scores and word statistics.
 - **Old snapshots show less, never more.** A record must be visible under its old ACL and its current one, both read with today's rules. "Current" means the head of the snapshot's own branch.
-- **Deleted records stay visible in old snapshots** to callers who pass both checks. Their last ACL number is kept as the current one while a retained snapshot can show them. If a newer record has the same public ID, the caller must be allowed to see that one too. That still holds after the newer one is deleted, because a deletion must never give access. S5 hid deleted records instead, but then an old snapshot couldn't answer "what did the database say then?". To hide a record everywhere, restrict it in the root. To remove it, purge it. **Untested.**
-- **Dropped branches:** a retained snapshot keeps the last ACL numbers of its branch. If the parent has the record too, the parent's ACL must also allow it. **A branch created from an older snapshot follows the same rule while it lives**, or "branch from yesterday" would bring back yesterday's permissions. **Untested.**
+- **Deleted records stay visible in old snapshots** to callers who pass both checks. Their last ACL number is kept as the current one while a retained snapshot can show them. If a newer record has the same public ID, the caller must be allowed to see that one too. That still holds after the newer one is deleted, because a deletion must never give access. S5 hid deleted records instead, but then an old snapshot couldn't answer "what did the database say then?". To hide a record everywhere, restrict it in the root. To remove it, purge it. Random and short histories tested.
+- **Dropped branches:** a retained snapshot keeps the last ACL numbers of its branch. If the parent has the record too, the parent's ACL must also allow it. **A branch created from an older snapshot follows the same rule while it lives**, or "branch from yesterday" would bring back yesterday's permissions. Random and short histories tested.
+- **One case is open:** a branch may create a public ID that its parent deleted before the branch began. The two records have nothing in common, but an old snapshot still asks for the deleted one's ACL until a fold forgets it. That can only hide the new record, never show it.
 - So the same query on the same snapshot repeats only with the same permissions.
-- **A revocation reaches** new queries when the reader next checks the root, normally within a second and at most 5. Running queries finish with the table they started with. Untested.
-- The coordinator sends the group list and the ACL table version to all shards. A shard that can't use that version refuses. Untested.
+- **A revocation reaches** new queries when the reader next checks the root, normally within a second and at most 5. Running queries finish with the table they started with. The timing rule is checked in every state of a small model.
+- The coordinator sends the group list and the ACL table version to all shards. A shard that can't use that version refuses. Tested inside one process, not yet over the network.
 - An unknown or unreadable ACL hides the record or fails the query. A group list over the limit is refused, never cut.
 
 ## 11. Shards
@@ -370,7 +371,7 @@ The sizes are proposals, not measurements. A test encoded every section at its l
 | Live branches | 1,000 | Creating one is refused |
 | Changed and total retained snapshots | 64, 1,000 | They move to a page. At the total, creating one is refused. Expired ones go first |
 | Condemned lists | 128, any length | Lists are combined, with the newest waiting time. Background jobs pause before an entry is ever dropped |
-| ACLs per shard | 750,000 | A warning. Permitted sets then take over 2 ms for callers in 1,000 groups (S5) |
+| ACLs per shard | 750,000 | A warning. Permitted sets then take over 2 ms for callers in 1,000 groups (S5, [engine](../bench/permissions/RESULTS.md)) |
 | Groups per caller | 1,000 | The query is refused |
 | Active purges | 16, any number of records | New ones are combined into the next purge |
 | Request IDs remembered | 1 hour or 4 million | `floor` rises. Older retries get "expired, outcome unknown" |
@@ -504,8 +505,8 @@ The decisions above rest on small tests, simulations and published results. Each
 | 24 | The root never exceeds its cap | S8 size test |
 | 25 | A query answers from one snapshot, within its lease, or fails | Untested as a whole |
 | 26 | An answer is the same as if hidden records had never existed, with `strict` on. Known exceptions: timing, cluster shapes, and refused writes | S5 test, with exact vector search |
-| 27 | An old snapshot never shows more than current permissions allow | S5 test, with deleted records hidden. The new rule for them, and branches, are untested |
-| 28 | All shards of a query use one snapshot and one ACL table version | Untested |
+| 27 | An old snapshot never shows more than current permissions allow | Leak test on the engine's own permission code, with deleted records and branches. Not yet on whole answers |
+| 28 | All shards of a query use one snapshot and one ACL table version | The leak test catches a shard with an older table. Untested over the network |
 
 ## 17. Failures
 

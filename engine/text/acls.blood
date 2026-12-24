@@ -1,0 +1,76 @@
+/// Numbers per ACL, stored so that their sum over a caller's permitted ACLs is a few popcounts.
+///
+/// `strict` BM25 needs to know how many permitted passages contain each word. Reading all postings
+/// of a common word for that takes milliseconds. Here, bit `p` of the numbers of 64 neighbouring
+/// ACLs is one 64-bit word, so the sum over permitted ACLs is the popcount of that word and the
+/// caller's set, times 2^p.
+///
+/// Stored as runs of 4,096 ACLs: the run's number, its count of bit planes, then the planes of 64
+/// words each. Runs without any number are left out.
+namespace norma.text
+
+priv const WORDS: u64 = 64
+priv const RUN: u64 = 4096
+
+/// Appends the numbers of all ACLs, where `values[a]` belongs to ACL `a`.
+pub fn write_per_acl(values: [u64], mut out: std.bytes.Bytes) {
+    let planes: Vec<u64> = []
+    let from: u64 = 0
+    while from < values.len {
+        let run = values[from..std.num.min(from + RUN, values.len)]
+        let all: u64 = 0
+        for v in run { all |= v }
+        if all != 0 {
+            let n = 64 - all.leading_zeros()
+            planes.clear()
+            for _ in 0..n * WORDS { planes.push(0) }
+            for i in 0..run.len {
+                let v = run[i]
+                while v != 0 {
+                    planes[v.trailing_zeros() * WORDS + i / 64] |= 1 << (i % 64)
+                    v &= v - 1
+                }
+            }
+            out.push_u32_le((from / RUN).to_u32())
+            out.push_u32_le(n.to_u32())
+            for x in planes { out.push_u64_le(x) }
+        }
+        from += RUN
+    }
+}
+
+/// The sum over the ACLs in `allowed`, a bit set by ACL number.
+@overflow(wrap)
+pub fn sum_allowed(stored: [u8], allowed: [u64]) -> u64 {
+    let total: u64 = 0
+    let at: u64 = 0
+    while at < stored.len {
+        let first = std.bytes.load_u32_le(stored, at).to_u64() * WORDS
+        let planes = std.bytes.load_u32_le(stored, at + 4).to_u64()
+        at += 8
+        if first < allowed.len {
+            let ok = allowed[first..std.num.min(first + WORDS, allowed.len)]
+            for p in 0..planes {
+                let words = stored[at + p * WORDS * 8..at + (p + 1) * WORDS * 8]
+                let n: u64 = 0
+                for w in 0..std.num.min(ok.len, WORDS) { n += (std.bytes.load_u64_le(words, w * 8) & ok[w]).popcount() }
+                total += n << p
+            }
+        }
+        at += planes * WORDS * 8
+    }
+    total
+}
+
+/// Whether `sum_allowed` can read these bytes.
+pub fn check_per_acl(stored: [u8]) -> bool {
+    let at: u64 = 0
+    while at < stored.len {
+        if stored.len - at < 8 { return false }
+        let planes = std.bytes.load_u32_le(stored, at + 4).to_u64()
+        at += 8
+        if planes > 64 || stored.len - at < planes * WORDS * 8 { return false }
+        at += planes * WORDS * 8
+    }
+    true
+}

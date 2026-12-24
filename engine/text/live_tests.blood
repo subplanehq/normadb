@@ -1,0 +1,248 @@
+/// The whole area against itself: however rows are spread over parts, masks and the tail, the answers
+/// are the same as when all of them are in the tail, which is scanned row by row. And records that the
+/// caller may not see change nothing.
+namespace norma.text
+
+layer norma.core.Blocks.Objects(objects: Vec<Vec<u8>>): norma.core.Blocks {
+    fn section(_ns: str, object: norma.core.ObjectRef, x: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let all: [u8] = objects[object.id.n].view_of()
+        if x.at + x.len > all.len || !x.matches(all[x.at..x.at + x.len]) { fail .Damaged(damaged("checksum")) }
+        Shared.new(all[x.at..x.at + x.len].to_vec())
+    }
+    fn whole(_ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } { Shared.new(objects[object.id.n].clone()) }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+priv const WORDS_USED: [str; 12] = ["a", "b", "c", "net", "revenue", "Q3", "Zoë", "contract", "2025", "東京", "supplier", "the"]
+priv const TIERS: u64 = 3
+
+priv fn some_text(mut t: std.Tape, most: u64) -> str {
+    let s = ""
+    for i in 0..t.pick(most + 1) { if i > 0 { s.push(" ") }; s.push(WORDS_USED[std.num.min(t.pick(12), t.pick(12))]) }
+    s
+}
+
+priv fn some_vector(mut t: std.Tape, n: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _ in 0..n { v.push(((t.pick(2001).to_i64() - 1000).to_f64() / 500.0).to_f32()) }
+    v
+}
+
+fn some_row(mut t: std.Tape, rec: norma.core.RecNo, kind: u64) -> norma.core.Row {
+    let no: u64 = rec.n
+    let id = norma.core.PublicId.of("t", "k$no")
+    let acl = norma.core.AclNo { n: 1 + t.pick(70).to_u32() }
+    let type_no = norma.core.TypeNo { n: (1 + kind).to_u32() }
+    let r = norma.core.Record.entity(id)
+    let row_type: norma.core.RowType = .Entity(type_no)
+    if kind == 1 { r = norma.core.Record.passage(id, some_text(mut t, 30)); row_type = .Passage(type_no) }
+    if kind == 0 { if t.bool() { r.body = .Entity { aliases: [some_text(mut t, 1), "IBM"] } } }
+    if t.bool() { r.properties.push(norma.core.Property { name: "age", value: .Int(t.pick(9).to_i64() - 4) }) }
+    if t.bool() { r.properties.push(norma.core.Property { name: "share", value: .Real((t.pick(9).to_i64() - 4).to_f64() / 2.0) }) }
+    if t.bool() { r.properties.push(norma.core.Property { name: "tags", value: .Texts([some_text(mut t, 1), some_text(mut t, 3)]) }) }
+    if t.bool() { r.properties.push(norma.core.Property { name: "title", value: .Text(some_text(mut t, 4)) }) }
+    if t.bool() { r.meta.confidence = .Some(t.pick(5).to_f64() / 4.0) }
+    if t.bool() { r.meta.valid_from = .Some(t.pick(5).to_i64()) }
+    if t.bool() {
+        let v = norma.core.SparseVector { space: "splade", indices: [], weights: [] }
+        for i in 0..40 { if t.pick(4) == 0 { v.indices.push((i * 700).to_u32()); v.weights.push((t.pick(400).to_f64() / 100.0).to_f32()) } }
+        r.sparse.push(move v)
+    }
+    if t.bool() { let n = 1 + t.pick(6); r.tokens.push(norma.core.MultiVector { space: "colbert", count: n.to_u32(), values: some_vector(mut t, n * 40) }) }
+    norma.core.Row { rec, id, type_no: row_type, acl, record: .Some(move r) }
+}
+
+/// Every version of each record, oldest first, with the tier that it is in: `TIERS` means the tail.
+priv struct History { versions: Vec<Vec<(u64, norma.core.Row)>> }
+
+priv fn some_history(mut t: std.Tape) -> History {
+    let h = History { versions: [] }
+    let step = [1u64, 1, 37, 900][t.pick(4)]
+    for i in 0..1 + t.pick([5u64, 60, 300][t.pick(3)]) {
+        let rec = norma.core.RecNo.of(65400 + i * step)
+        let kind = t.pick(2)
+        let mine: Vec<(u64, norma.core.Row)> = []
+        for tier in 0..TIERS + 1 {
+            if t.pick(3) != 0 { continue }
+            let row = some_row(mut t, rec, kind)
+            if tier == TIERS && t.pick(4) == 0 { row.record = .None }
+            mine.push((tier, move row))
+        }
+        h.versions.push(move mine)
+    }
+    h
+}
+
+/// One snapshot, stored in one way.
+priv struct Stored { objects: Vec<Vec<u8>>, view: norma.core.ShardView, column: norma.core.AclColumn, tail: norma.core.TailAcls }
+
+fn settings() -> norma.core.Settings {
+    let s = norma.core.Settings.new(true)
+    s.spaces.push(norma.core.VectorSpace { name: "splade", kind: .Sparse, dimensions: 0, distance: .Dot })
+    s.spaces.push(norma.core.VectorSpace { name: "colbert", kind: .Multi, dimensions: 40, distance: .Cosine })
+    s
+}
+
+priv fn Stored.object(mut s: Stored, move bytes: Vec<u8>) -> norma.core.ObjectRef {
+    let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 1, lo: 1 }, n: s.objects.len() }
+    let r = norma.core.ObjectRef.of(id, bytes)
+    s.objects.push(move bytes)
+    r
+}
+
+priv fn Stored.add(mut s: Stored, b: norma.core.BuiltPart, dead: norma.core.RecordSet) {
+    let object = s.object(norma.core.seal(.Part, b.bytes))
+    let mask: Option<norma.core.ObjectRef> = .None
+    if !dead.is_empty() { mask = .Some(s.object(norma.core.encode_object<Vec<norma.core.RecNo>>(.Page, dead.to_vec()))) }
+    let at = norma.core.ENVELOPE_LEN + b.directory.at
+    s.view.parts.push(norma.core.Part {
+        kind: b.kind, shard: b.shard, job: norma.core.JobNo { n: 1 }, object, directory: norma.core.Section { at, ..b.directory }, rows: b.rows,
+        first: b.first, last: b.last, cluster: .None, space: b.space.clone(), mask, text: b.text,
+    })
+}
+
+/// `seen` picks the records that exist at all. With `merged`, the first two tiers are one part.
+priv fn History.store(h: History, folded: bool, merged: bool, seen: norma.core.Row -> bool) -> Stored fails { norma.core.BuildError } {
+    let view = norma.core.ShardView {
+        namespace_name: "n", shard: norma.core.ShardNo { n: 0 }, seq: norma.core.Seq { n: 9 }, settings: settings(), parts: [], clusters: [], tail: [],
+        blocks: [0, 1, 2, 3, 4, 5], tail_acls: norma.core.TailAcls.new(),
+    }
+    let s = Stored { objects: [], view: move view, column: norma.core.AclColumn.new(), tail: norma.core.TailAcls.new() }
+    let tiers: Vec<Vec<norma.core.Row>> = [[], [], []]
+    let dead: Vec<norma.core.RecordSet> = [norma.core.RecordSet.new(), norma.core.RecordSet.new(), norma.core.RecordSet.new()]
+    for v in h.versions {
+        if v.is_empty() || !seen(v[v.len() - 1].1) { continue }
+        let newest = v.len() - 1
+        if !folded {
+            let last = v[newest].1.clone()
+            s.tail.put(last.rec, if last.record is .None { norma.core.ABSENT } else { last.acl }, true)
+            s.view.tail.push(move last)
+            continue
+        }
+        for i in 0..v.len() {
+            let row = v[i].1.clone()
+            if v[i].0 == TIERS {
+                s.view.tail.push(row.clone())
+                s.tail.put(row.rec, if row.record is .None { norma.core.ABSENT } else { row.acl }, true)
+                continue
+            }
+            tiers[v[i].0].push(row.clone())
+            s.column.set(row.rec, row.acl)
+            // Replaced by a later folded row.
+            if i < newest && v[i + 1].0 < TIERS { let _ = dead[v[i].0].insert(row.rec) }
+        }
+    }
+    let key = norma.core.Id128 { hi: 3, lo: 4 }
+    let kinds: [norma.core.PartKind; 4] = [.Text, .Sparse, .Tokens, .Filters]
+    for kind in kinds {
+        let inputs: Vec<norma.core.PartInput> = []
+        for i in 0..TIERS {
+            for b in build(kind, s.view.shard, tiers[i], s.view.settings, key)? {
+                if !merged || i == 2 { s.add(b, dead[i]); continue }
+                let part = norma.core.Part {
+                    kind, shard: b.shard, job: norma.core.JobNo { n: 1 }, object: norma.core.ObjectRef.of(norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: key, n: 0 }, b.bytes),
+                    directory: norma.core.Section { at: b.directory.at + 32, ..b.directory }, rows: b.rows, first: b.first, last: b.last, cluster: .None, space: b.space.clone(), mask: .None, text: b.text,
+                }
+                inputs.push(norma.core.PartInput { part, bytes: norma.core.seal(.Part, b.bytes), dead: norma.core.RecordSet.of(dead[i].to_vec()) })
+            }
+        }
+        for b in merge(kind, s.view.shard, inputs)? { s.add(b, norma.core.RecordSet.new()) }
+    }
+    s
+}
+
+/// All answers of one kind of question set.
+@derive(Eq, Show)
+priv struct Answers { words: Vec<norma.core.Hits>, stats: Vec<norma.core.WordStats>, sparse: norma.core.Hits, tokens: Vec<norma.core.Hit>, filters: Vec<Vec<norma.core.RecNo>> }
+
+priv struct Asked { texts: Vec<norma.core.TextQuery>, sparse: norma.core.SparseVector, tokens: norma.core.MultiVector, filters: Vec<norma.core.Filter>, k: u32 }
+
+priv fn some_value(mut t: std.Tape, field: str) -> norma.core.Value {
+    let whole = t.pick(9).to_i64() - 4
+    let small = t.pick(5)
+    let kind = ["entity", "passage", "relation"][t.pick(3)]
+    let word = some_text(mut t, 1)
+    match field {
+        "age" | "@type" => .Int(whole),
+        "share" => .Real(whole.to_f64() / 2.0),
+        "@confidence" => .Real(small.to_f64() / 4.0),
+        "@valid_from" => .Time(small.to_i64()),
+        "@kind" => .Text(kind.clone()),
+        "@alias" => .Text("IBM"),
+        _ => .Text(word),
+    }
+}
+
+fn some_filter(mut t: std.Tape, depth: u64) -> norma.core.Filter {
+    let field = ["age", "share", "@type", "@confidence", "@valid_from", "@kind", "@alias", "tags", "title", "nothing"][t.pick(10)].clone()
+    match t.pick(if depth == 0 { 4 } else { 7 }) {
+        0 => .Exists { field: field.clone() },
+        1 => .Contains { field: field.clone(), value: some_value(mut t, field) },
+        2 => .In { field: field.clone(), values: [some_value(mut t, field), some_value(mut t, field)] },
+        3 => .Is { field: field.clone(), op: [norma.core.Compare.Eq, .Ne, .Lt, .Lte, .Gt, .Gte][t.pick(6)], value: some_value(mut t, field) },
+        4 => .And([some_filter(mut t, depth - 1), some_filter(mut t, depth - 1)]),
+        5 => .Or([some_filter(mut t, depth - 1), some_filter(mut t, depth - 1)]),
+        _ => .Not([some_filter(mut t, depth - 1)]),
+    }
+}
+
+priv fn some_questions(mut t: std.Tape) -> Asked {
+    let q = Asked { texts: [], sparse: norma.core.SparseVector { space: "splade", indices: [], weights: [] }, tokens: norma.core.MultiVector { space: "colbert", count: 3, values: some_vector(mut t, 120) }, filters: [], k: [1u32, 5, 1000][t.pick(3)] }
+    for _ in 0..4 {
+        let text = some_text(mut t, 5)
+        if t.pick(3) == 0 { text = "$text \"${some_text(mut t, 3)}\"" }
+        let fields: Vec<(str, f64)> = if t.bool() { [] } else { [("text", 1.0), ("title", 2.5), ("tags", 0.5)] }
+        q.texts.push(norma.core.TextQuery { text, fields, match_all: t.pick(4) == 0 })
+    }
+    for i in 0..40 { if t.pick(3) == 0 { q.sparse.indices.push((i * 700).to_u32()); q.sparse.weights.push((t.pick(300).to_f64() / 100.0).to_f32()) } }
+    for _ in 0..8 { q.filters.push(some_filter(mut t, 2)) }
+    q
+}
+
+priv fn Stored.answer(s: Stored, q: Asked, mine: Option<view norma.core.AclSet>, hidden: norma.core.RecordSet) -> Answers needs { norma.core.TextIndex } fails { norma.core.IndexError } {
+    let scope = norma.core.Scope.head(mine, norma.core.Acls.of(s.column, s.tail), hidden)
+    {
+        let out = Answers { words: [], stats: [], sparse: norma.core.Hits { hits: [], scored: 0 }, tokens: [], filters: [] }
+        for x in q.texts {
+            let st = norma.core.TextIndex.stats(s.view, x, scope, FAR)?
+            out.words.push(norma.core.TextIndex.search(s.view, x, st, scope, q.k, FAR)?)
+            out.stats.push(move st)
+        }
+        out.sparse = norma.core.TextIndex.search_sparse(s.view, q.sparse, scope, q.k, FAR)?
+        let all = norma.core.TextIndex.search(s.view, norma.core.TextQuery { text: "a b c net the", fields: [], match_all: false }, norma.core.TextIndex.stats(s.view, norma.core.TextQuery { text: "a b c net the", fields: [], match_all: false }, scope, FAR)?, scope, 1000, FAR)?
+        out.tokens = norma.core.TextIndex.max_sim(s.view, q.tokens, all.hits, q.k, FAR)?
+        for f in q.filters {
+            let set = norma.core.TextIndex.filter(s.view, f, FAR)?
+            // Filters don't check permissions, so compare what the caller may see.
+            let seen: Vec<norma.core.RecNo> = []
+            for r in set.to_vec() { if scope.node(r) is .Some(_) { seen.push(r) } }
+            out.filters.push(move seen)
+        }
+        out
+    }
+}
+
+test "answers don't depend on parts, merges, masks, the tail or hidden records" (seed: u64) {
+    provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } {
+        let t = std.tape.fresh(seed)
+        for _ in 0..12 {
+            let h = some_history(mut t)
+            let mine = norma.core.AclSet.from_words([t.pick(4294967296) | t.pick(4294967296) << 32, t.pick(64)])
+            let hidden = norma.core.RecordSet.new()
+            for v in h.versions { if v.len() > 0 && t.pick(12) == 0 { let _ = hidden.insert(v[0].1.rec) } }
+            let plain = h.store(false, false) { _ => true }?
+            let folded = h.store(true, false) { _ => true }?
+            let merged = h.store(true, true) { _ => true }?
+            // A world where nothing hidden was ever written.
+            let clean = h.store(true, false) { r => mine.contains(r.acl) && !hidden.contains(r.rec) }?
+            for _ in 0..3 {
+                let q = some_questions(mut t)
+                let who: Option<view norma.core.AclSet> = if t.pick(4) == 0 { .None } else { .Some(mine) }
+                let want = provide { norma.core.Blocks.Objects(plain.objects), norma.core.TextIndex.Live } { plain.answer(q, who, hidden)? }
+                std.test.assert_eq("folded, seed $seed", provide { norma.core.Blocks.Objects(folded.objects), norma.core.TextIndex.Live } { folded.answer(q, who, hidden)? }, want)
+                std.test.assert_eq("merged, seed $seed", provide { norma.core.Blocks.Objects(merged.objects), norma.core.TextIndex.Live } { merged.answer(q, who, hidden)? }, want)
+                if who is .Some(_) { std.test.assert_eq("clean, seed $seed", provide { norma.core.Blocks.Objects(clean.objects), norma.core.TextIndex.Live } { clean.answer(q, who, hidden)? }, want) }
+            }
+        }
+    }
+}

@@ -1,0 +1,189 @@
+/// Speed of the permission check on one full shard, through the same calls as the query engine. Groups and lists are
+/// drawn as in spike 5: 10,000 groups of uneven size, 1 to 5 groups in a list, and one list in 20 denies a group.
+///
+/// ```text
+/// permissions-bench shared          200,000 lists, in runs of about 20 records
+/// permissions-bench limit           750,000 lists, the most that a shard should have, one by one
+/// permissions-bench shared 1000000  the same with fewer records
+/// ```
+namespace norma.bench.permissions
+
+const GROUPS: u64 = 10_000
+const JUNK: u64 = 3_145_728
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") ?? () }
+
+struct Rng { s: u64 }
+fn Rng.next(mut r: Rng) -> u64 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    r.s >> 8
+}
+fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+fn Rng.unit(mut r: Rng) -> f64 { (r.next() % 1_000_000_007).to_f64() / 1_000_000_007.0 }
+
+/// Group `i` has weight 1 / (i + 10). Group 0 is everyone.
+fn Rng.group(mut r: Rng) -> u64 {
+    let top = std.f64.ln((GROUPS + 10).to_f64() / 10.0)
+    std.num.clamp((10.0 * std.f64.exp(r.unit() * top) - 10.0).to_u64(), 1, GROUPS - 1)
+}
+
+/// The groups of a caller, always with everyone. Spike 5 weighs a group by the square root of its size. A `busy`
+/// caller is harder: weighed by the size itself, so in most of the largest groups.
+fn Rng.groups(mut r: Rng, count: u64, busy: bool) -> Vec<str> {
+    let some: Set<u64> = Set.new()
+    let _ = some.insert(0)
+    let low = std.f64.sqrt(10.0)
+    let high = std.f64.sqrt((GROUPS + 10).to_f64())
+    while some.len() < count {
+        let x = low + r.unit() * (high - low)
+        let _ = some.insert(if busy { r.group() } else { std.num.min((x * x - 10.0).to_u64(), GROUPS - 1) })
+    }
+    ["group-$g" for g in some.items_view()]
+}
+
+fn Rng.rule(mut r: Rng, i: u64) -> norma.core.AclRule {
+    let allow: Vec<str> = []
+    if r.below(10) == 0 { allow.push("group-0") }
+    for _ in 0..1 + r.below(5) { allow.push("group-${r.group()}") }
+    norma.core.AclRule { name: "list-$i", allow, deny: if r.below(20) == 0 { ["group-${r.group()}"] } else { [] } }
+}
+
+/// Objects in memory, so that the times are ours and not the disk's.
+layer norma.core.Blocks.BenchShelf(objects: Shared<Map<str, Vec<u8>>>): norma.core.Blocks {
+    fn section(ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let got: Option<Vec<u8>> = Shared.with(objects) { m => if m.get_view(object.id.key(ns)) is .Some(b) { .Some(b[s.at..s.at + s.len].to_vec()) } else { .None } }
+        let .Some(b) = got else { fail .Store(.Missing) }
+        Shared.new(b)
+    }
+    fn whole(ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let got: Option<Vec<u8>> = Shared.with(objects) { m => if m.get_view(object.id.key(ns)) is .Some(b) { .Some(b.to_owned()) } else { .None } }
+        let .Some(b) = got else { fail .Store(.Missing) }
+        Shared.new(b)
+    }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+fn put(mut m: Map<str, Vec<u8>>, move bytes: Vec<u8>) -> norma.core.ObjectRef {
+    let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 1 }, n: m.len() }
+    let r = norma.core.ObjectRef.of(id, bytes)
+    m.insert(id.key("bench"), bytes)
+    r
+}
+
+/// One part per block of records, as after many folds without a merge.
+fn parts_of(mut m: Map<str, Vec<u8>>, acls: [u32]) -> Vec<norma.core.Part> {
+    let out: Vec<norma.core.Part> = []
+    let id = norma.core.PublicId.of("T", "k")
+    let from: u64 = 0
+    while from < acls.len() {
+        let end = std.num.min(from + norma.core.BLOCK_LEN, acls.len())
+        let rows: Vec<norma.core.Row> = [norma.core.Row { rec: norma.core.RecNo.of(i), id: id.clone(), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: acls[i] }, record: .None } for i in from..end]
+        for p in norma.permissions.build(norma.core.ShardNo { n: 0 }, rows) {
+            let dir = p.directory
+            dir.at += norma.core.ENVELOPE_LEN
+            out.push(norma.core.Part {
+                kind: p.kind, shard: p.shard, job: norma.core.JobNo { n: 1 }, object: put(mut m, norma.core.seal(.Part, p.bytes)), directory: dir,
+                rows: p.rows, first: p.first, last: p.last, cluster: .None, space: "", mask: .None, text: p.text,
+            })
+        }
+        from = end
+    }
+    out
+}
+
+/// Pushes the table and column out of the CPU's cache.
+fn flush(junk: [u64]) -> u64 { let s: u64 = 0; for i in 0..junk.len() / 8 { s ^= junk[i * 8] }; s }
+
+fn at(mut t: Vec<u64>, percent: u64) -> u64 { t.sort(); t[std.num.min(t.len() - 1, t.len() * percent / 100)] }
+fn micros(ns: u64) -> str { "${ns / 1000}.${ns / 100 % 10} us" }
+fn millis(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10} ms" }
+
+/// Time per check over random records, and how many may be seen.
+fn check_cost(s: norma.core.Scope, records: [u32]) -> (u64, u64) {
+    let seen: u64 = 0
+    let t = std.perf.now_ns()
+    for r in records { if s.fresh(norma.core.RecNo.of(r.to_u64())) is .Some(_) { seen += 1 } }
+    ((std.perf.now_ns() - t) * 100 / records.len(), seen)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let limit = args.len() > 0 && args[0] == "limit"
+    let records: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) catch { _ => 10_000_000 } } else { 10_000_000 }
+    let lists: u64 = if limit { 750_000 } else { 200_000 }
+    let r = Rng { s: 20261224 }
+
+    let rules = [r.rule(i) for i in 1..lists + 1]
+    let table = norma.permissions.AclTable.new().edit(rules) catch { _ => { say("a rule was refused"); return } }
+    let acls: Vec<u32> = Vec.with_capacity(records)
+    while acls.len() < records {
+        let u = r.unit()
+        let a = 1 + std.num.min((u * u * lists.to_f64()).to_u64(), lists - 1)
+        let run = if limit { 1 } else { 1 + (-20.0 * std.f64.ln(1.0 - r.unit() * 0.999999)).to_u64() }
+        for _ in 0..std.num.min(run, records - acls.len()) { acls.push(a.to_u32()) }
+    }
+    let objects: Map<str, Vec<u8>> = Map.new()
+    let bytes = table.encode()
+    say("records=$records lists=$lists table_bytes=${bytes.len()}")
+    let stored = put(mut objects, bytes)
+    let parts = parts_of(mut objects, acls)
+    let part_bytes: u64 = 0
+    for p in parts { part_bytes += p.object.len }
+    say("parts=${parts.len()} part_bytes=$part_bytes")
+
+    let memory = Shared.new(objects)
+    defer Shared.release(move memory)
+    provide { norma.core.Blocks.BenchShelf(memory) } { measure(records, acls, stored, parts, mut r) catch { _ => say("a read failed") } }
+}
+
+fn measure(records: u64, acls: [u32], stored: norma.core.ObjectRef, parts: Vec<norma.core.Part>, mut r: Rng) needs { norma.core.Blocks, std.sys.Stdio } fails { norma.core.IndexError } {
+    let t = std.perf.now_ns()
+    let table = norma.permissions.read_table("bench", stored)?
+    say("read the table: ${millis(std.perf.now_ns() - t)}")
+    t = std.perf.now_ns()
+    let column = norma.core.AclColumn.new()
+    norma.permissions.load(mut column, "bench", parts, { _ => true }, { _ => true })?
+    say("read the column: ${millis(std.perf.now_ns() - t)}")
+    t = std.perf.now_ns()
+    let folded = norma.core.FoldedAcls { members: norma.permissions.members(column), column }
+    say("turn it around: ${millis(std.perf.now_ns() - t)}")
+
+    // One record in 100 has moved to another list since the old snapshot.
+    let now = norma.core.AclColumn.new()
+    for i in 0..records { now.set(norma.core.RecNo.of(i), norma.core.AclNo { n: if i % 100 == 0 { acls[(i + 5000) % records] } else { acls[i] } }) }
+    let tail = norma.core.TailAcls.new()
+    let snapshot = norma.core.Acls.of(folded.column, tail)
+    t = std.perf.now_ns()
+    let today = norma.core.Today.of(snapshot, norma.core.Acls.of(now, tail), norma.core.LastAcls.new(), 1)
+    say("today's lists for an old snapshot: ${millis(std.perf.now_ns() - t)}, ${today.records().len()} records")
+
+    let junk: Vec<u64> = Vec.filled(JUNK, 1)
+    let sink: u64 = 0
+    let hidden = norma.core.RecordSet.new()
+    let some: Vec<u32> = [r.below(records).to_u32() for _ in 0u64..1_000_000]
+    for (groups, busy) in [(1u64, false), (10, false), (100, false), (1000, false), (1000, true)] {
+        let took: Vec<u64> = []
+        let listed: Vec<u64> = []
+        let cost: (u64, u64) = (0, 0)
+        let old: (u64, u64) = (0, 0)
+        for i in 0u64..200 {
+            let mine = r.groups(groups, busy)
+            sink ^= flush(junk)
+            t = std.perf.now_ns()
+            let p = table.permitted(mine)
+            took.push(std.perf.now_ns() - t)
+            let scope = norma.core.Scope.head(.Some(p), snapshot, hidden)
+            t = std.perf.now_ns()
+            if norma.permissions.list(folded, scope, 10_000) is .Some(xs) { sink ^= xs.len() }
+            listed.push(std.perf.now_ns() - t)
+            if i == 0 {
+                cost = check_cost(scope, some)
+                old = check_cost(norma.core.Scope.past(.Some(p), snapshot, today, hidden), some)
+            }
+        }
+        say("groups=$groups${if busy { " busy" } else { "" }} permitted p50=${micros(at(mut took, 50))} p99=${micros(at(mut took, 99))} max=${micros(at(mut took, 100))}; list up to 10,000 p99=${micros(at(mut listed, 99))}; check ${cost.0} and old ${old.0} hundredths of a ns, seen ${cost.1} and ${old.1} of 1,000,000")
+    }
+    say("sink=${sink & 1}")
+}

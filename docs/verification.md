@@ -44,20 +44,20 @@ This table says only what was run. A row changes when a run is recorded here wit
 | 24 | The root never exceeds its cap | One test at the limits (S8) | Checker ready |
 | 25 | One snapshot per answer, within its lease | Not tested | No checker yet |
 | 26 | Hidden records change nothing in an answer | Random (S5) | No checker yet |
-| 27 | An old snapshot shows no more than today's permissions allow | Random (S5), old rule for deleted records | No checker yet |
-| 28 | All shards use one snapshot and one ACL table | Not tested | No checker yet |
+| 27 | An old snapshot shows no more than today's permissions allow | Random (S5), old rule for deleted records | **Engine** for the permission code, random and all short histories. Not on whole answers |
+| 28 | All shards use one snapshot and one ACL table | Not tested | The leak test catches a shard with an older table. Nothing over the network yet |
 
 ## Gates
 
 | Gate | Verdict | What was run |
 |---|---|---|
 | A. Vectors | Not run | |
-| B. Text and sparse | Not run | |
+| B. Text and sparse | **Not passed yet.** Within 5 ms p99 at 1M passages on four cores. At 3M, 4.7 to 6.4 ms. Sparse and MaxSim quality not run | [Results](../bench/text/RESULTS.md) on Wikipedia passages and Natural Questions, one query at a time |
 | C. Real storage | Not run | |
 | D. Blood, 8 hours | Not run. Planned before the release | |
 | E. Folding | Not run | |
 | F. Ontology | **Not passed.** The Python reference missed all three marks. The graph gained 4.8 points of Recall@5 on 600 human multi-hop questions (needed: 5). Relation types added 0.3 to 0.7, within noise. Single-hop is too uncertain | [Results](../bench/gate-f/RESULTS.md) on HotpotQA and MuSiQue. Not run through the engine |
-| G. New rules | Not run | |
+| G. New rules | **Not finished.** No leak found in the permission rules of section 10. Whole answers, and the rules of sections 7, 8 and 19, are still to come | The leak test below |
 
 ## The checks
 
@@ -72,3 +72,12 @@ All of them are in [`engine/verify`](../engine/verify). Run them with `tools/che
 |---|---|---|
 | Workload against the reference model with a bad network | 60 seeds of 250 steps, 0 violations | 15 of 15 |
 | Bucket watch on a hand-made history | 7 roots and 1 delete, 0 violations | 14 of 14 |
+
+### The leak test of the permission rules
+
+It lives in [`engine/permissions`](../engine/permissions), and runs histories through the engine's own root edits, folds, part merges, permission service and scope, on two shards. After each history it compares what each caller sees, on every branch and retained snapshot, with a plain reference model (`plain_tests.blood`). Search, counts and `explain` are not part of it.
+
+| Check | Sound engine | Planted bugs caught |
+|---|---|---|
+| Random histories (`leak_tests.blood`) | 480 of 60 commits, 0 leaks. Run once by hand on 2026-12-23. `tools/check.sh` runs one of 24 commits | 19 of 19 |
+| Every history of one record (`short_tests.blood`) | All 204,360 different ones of 7 steps, 0 leaks. Run once by hand on 2026-12-24. `tools/check.sh` runs those of up to 5 steps | 4 of 4 |

@@ -1,0 +1,207 @@
+/// Builds and merges the parts of this area. The functions are pure: bytes in, bytes out.
+namespace norma.text
+
+/// A built part, before the worker names it.
+priv fn built(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, recs: [u64], directory: u64, move bytes: Vec<u8>, text: norma.core.TextTotals) -> norma.core.BuiltPart {
+    let head = norma.core.Section { at: 0, len: directory, crc: std.hash.crc32(bytes.view_of()[0..directory]) }
+    norma.core.BuiltPart {
+        kind, shard, bytes: move bytes, directory: head, rows: recs.len, first: norma.core.RecNo.of(recs[0]), last: norma.core.RecNo.of(recs[recs.len - 1]),
+        cluster: .None, space: space.clone(), text,
+    }
+}
+
+/// Turns rows into parts of one kind. `key` protects against texts made to be slow, and doesn't change
+/// the result.
+pub fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], settings: norma.core.Settings, key: norma.core.Id128) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+    let out: Vec<norma.core.BuiltPart> = []
+    match kind {
+        .Text => {
+            let v = Inverter.new(.Text, key)
+            for r in rows {
+                let .Some(x) = r.record else { continue }
+                let texts = texts_of(x)
+                if texts.is_empty() { continue }
+                v.begin(r.rec.n, r.acl.n)
+                for t in texts { v.text(t.field, t.text) }
+                v.end()
+            }
+            finish_part(kind, shard, "", move v, mut out)
+        },
+        .Sparse => {
+            for s in settings.spaces {
+                if s.kind != .Sparse { continue }
+                let v = Inverter.new(.Sparse, key)
+                for r in rows {
+                    let .Some(x) = r.record else { continue }
+                    let .Some(w) = sparse_of(x, s.name) else { continue }
+                    v.begin(r.rec.n, r.acl.n)
+                    for i in 0..std.num.min(w.indices.len(), w.weights.len()) {
+                        if i == 0 || w.indices[i] > w.indices[i - 1] { v.weight(dimension_name(w.indices[i]), weight_code(w.weights[i])) }
+                    }
+                    v.end()
+                }
+                finish_part(kind, shard, s.name, move v, mut out)
+            }
+        },
+        .Tokens => build_tokens(shard, rows, settings, mut out),
+        .Filters => build_filters(shard, rows, key, mut out),
+        _ => fail .WrongKind,
+    }
+    out
+}
+
+priv fn finish_part(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, move v: Inverter, mut out: Vec<norma.core.BuiltPart>) {
+    if v.is_empty() { return }
+    let recs = v.records()
+    let bytes = Inverter.finish(move v)
+    push_part(kind, shard, space, recs, move bytes, mut out)
+}
+
+priv fn push_part(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, recs: [u64], move bytes: Vec<u8>, mut out: Vec<norma.core.BuiltPart>) {
+    let text = norma.core.TextTotals { passages: 0, length: 0 }
+    if kind is .Text { text = norma.core.TextTotals { passages: std.bytes.load_u64_le(bytes, 8), length: std.bytes.load_u64_le(bytes, 16) } }
+    out.push(built(kind, shard, space, recs, HEADER, move bytes, text))
+}
+
+/// Merges parts of one kind and drops their dead rows. Parts of different spaces stay apart.
+pub fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
+    let out: Vec<norma.core.BuiltPart> = []
+    if !(kind is .Text | .Sparse | .Tokens | .Filters) { fail .WrongKind }
+    let spaces: Vec<str> = []
+    for x in inputs { if x.part.kind != kind { fail .WrongKind }; if !spaces.contains(x.part.space) { spaces.push(x.part.space.clone()) } }
+    spaces.sort()
+    for s in spaces {
+        let mine: Vec<u64> = []
+        for i in 0..inputs.len { if inputs[i].part.space == s { mine.push(i) } }
+        match kind {
+            .Tokens => merge_tokens(shard, s, inputs, mine, mut out)?,
+            .Filters => merge_filters(shard, inputs, mine, mut out)?,
+            _ => merge_postings(kind, shard, s, inputs, mine, mut out)?,
+        }
+    }
+    out
+}
+
+/// The payload of an input part: everything from its directory on.
+priv fn payload(x: norma.core.PartInput) -> [u8] from { x } fails { norma.core.BuildError } {
+    if x.part.directory.at > x.bytes.len() { fail .Damaged(damaged("directory range")) }
+    x.bytes.view_of()[x.part.directory.at..x.bytes.len()]
+}
+
+/// The live records of several parts in rising order, and where each part's records go.
+priv struct Union { recs: Vec<u64>, from: Vec<(u32, u32)>, to: Vec<Vec<u32>> }
+
+priv const DEAD: u32 = 4294967295
+
+/// Borrowed bytes, for lists of them.
+priv struct Bare { bytes: [u8] }
+
+/// `recs[i]` are the record numbers of input `mine[i]`, ascending.
+priv fn unite(recs: [Vec<u64>], inputs: [norma.core.PartInput], mine: [u64]) -> Union fails { norma.core.BuildError } {
+    let u = Union { recs: [], from: [], to: [] }
+    let at: Vec<u64> = Vec.filled(recs.len, 0)
+    for r in recs { u.to.push(Vec.filled(r.len(), DEAD)) }
+    loop {
+        let best = std.u64.MAX
+        let who: u64 = 0
+        for i in 0..recs.len { if at[i] < recs[i].len() && recs[i][at[i]] < best { best = recs[i][at[i]]; who = i } }
+        if best == std.u64.MAX { break }
+        let local = at[who]
+        at[who] += 1
+        if inputs[mine[who]].dead.contains(norma.core.RecNo.of(best)) { continue }
+        if u.recs.len() > 0 && u.recs[u.recs.len() - 1] == best { fail .Damaged(damaged("a record is live in two parts")) }
+        u.to[who][local] = u.recs.len().to_u32()
+        u.recs.push(best)
+        u.from.push((who.to_u32(), local.to_u32()))
+    }
+    u
+}
+
+/// One posting on its way into a new part.
+@derive(Copy)
+priv struct Moving { rec: u32, imp: u16, who: u32, from: u64, to: u64 }
+
+priv fn merge_postings(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, inputs: [norma.core.PartInput], mine: [u64], mut out: Vec<norma.core.BuiltPart>) fails { norma.core.BuildError } {
+    let codec: Codec = if kind is .Text { .Text } else { .Sparse }
+    let parts: Vec<TextPart> = []
+    let spots: Vec<Bare> = []
+    let recs: Vec<Vec<u64>> = []
+    let dead: Vec<u64> = []
+    for i in mine {
+        let bytes = payload(inputs[i])?
+        let p = try { TextPart.of(bytes)? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }
+        try { p.check()? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }
+        if p.codec != codec { fail .WrongKind }
+        let s = (try { PartDirectory.open(bytes)? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }).spots(0)
+        if s.at + s.len > bytes.len { fail .Damaged(damaged("cut short")) }
+        spots.push(Bare { bytes: bytes[s.at..s.at + s.len] })
+        let r: Vec<u64> = Vec.with_capacity(p.records)
+        for j in 0..p.records { r.push(p.rec(j)) }
+        recs.push(move r)
+        dead.push(i)
+        parts.push(move p)
+    }
+    let u = unite(recs, inputs, dead)?
+    if u.recs.is_empty() { return }
+    let lens: Vec<u32> = []
+    let acl: Vec<u32> = []
+    for (who, local) in u.from {
+        let p: view TextPart = parts[who.to_u64()]
+        lens.push(p.length(local.to_u64()))
+        acl.push(p.acl_of(local.to_u64()))
+    }
+    let w = PartWriter.new(codec, u.recs.clone(), move lens, move acl, COUNT_FROM)
+    let at: Vec<u64> = Vec.filled(parts.len(), 0)
+    let moving: Vec<Moving> = []
+    let docs: Vec<u32> = []
+    let imps: Vec<u16> = []
+    let places = Spots.new()
+    let buf: [u32; 128] = [0; 128]
+    loop {
+        // The next name in any part.
+        let next: Option<[u8]> = .None
+        for i in 0..parts.len() {
+            if at[i] == parts[i].terms { continue }
+            let name = parts[i].name(at[i])
+            if next is .Some(x) { if !(std.slice.cmp(name, x) is .Less) { continue } }
+            next = .Some(name)
+        }
+        let .Some(name) = next else { break }
+        moving.clear()
+        for i in 0..parts.len() {
+            if at[i] == parts[i].terms || !std.slice.eq(parts[i].name(at[i]), name) { continue }
+            let t = parts[i].term_at(at[i])
+            let s: Option<TermSpots> = if codec == .Text { parts[i].spots_at(spots[i].bytes, at[i]) } else { .None }
+            if codec == .Text && s is .None { fail .Damaged(damaged("position range")) }
+            for b in 0..t.blocks() {
+                let block = t.block(b)
+                t.unpack(block, mut buf)
+                let v = if s is .Some(x) { x.block(b) } else { Varints { bytes: spots[i].bytes, at: 0 } }
+                for j in 0..block.n {
+                    let from = v.at
+                    if codec == .Text {
+                        for _ in 0..v.next() { if v.at >= v.bytes.len { break }; let _ = v.next() }
+                    }
+                    let to = u.to[i][buf[j].to_u64()]
+                    if to != DEAD { moving.push(Moving { rec: to, imp: t.impact(block.imps + j * codec.width()), who: i.to_u32(), from, to: v.at }) }
+                }
+            }
+            at[i] += 1
+        }
+        if moving.is_empty() { continue }
+        moving.sort_by_key { m => m.rec }
+        docs.clear()
+        imps.clear()
+        places.clear()
+        for m in moving {
+            docs.push(m.rec)
+            imps.push(m.imp)
+            if codec == .Text {
+                let i = m.who.to_u64()
+                if parts[i].spots_at(spots[i].bytes, at[i] - 1) is .Some(s) { places.push_raw(s.bytes[m.from..m.to]) }
+            }
+        }
+        w.term(name, docs, imps, places)
+    }
+    push_part(kind, shard, space, u.recs, PartWriter.finish(move w), mut out)
+}
