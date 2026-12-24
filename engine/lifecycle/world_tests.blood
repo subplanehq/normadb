@@ -64,6 +64,8 @@ pub layer Bucket: norma.core.ObjectStore, BucketControl {
 pub shareable service NodeControl {
     fn landed(ids: [norma.core.ObjectId]);
     fn set_erased(yes: bool);
+    /// The process ends, and with it its list of uploads.
+    fn restart();
 }
 
 priv struct Node { next: u64, pending: Vec<norma.core.ObjectId>, erased: bool }
@@ -91,6 +93,7 @@ pub layer Writer: norma.core.WriterUploads, norma.core.WriterLog, NodeControl ne
     fn erased_before(_ns: str, _seq: norma.core.Seq) -> bool { Shared.with_mutex(node, { mut n => n.erased }) }
     fn landed(ids: [norma.core.ObjectId]) { Shared.with_mutex(node, { mut n => for x in ids { n.pending.retain { id => id != x } } }) }
     fn set_erased(yes: bool) { Shared.with_mutex(node, { mut n => n.erased = yes }) }
+    fn restart() { Shared.with_mutex(node, { mut n => n.pending = [] }) }
 }
 
 priv fn rows_in(bytes: [u8]) -> Vec<norma.core.Row> fails { norma.core.Damaged } { norma.core.decode_object<Vec<norma.core.Row>>(.Part, bytes)? }
@@ -238,6 +241,22 @@ pub fn World.back_up(mut w: World)
     if next.backups.len() == 2 { next.backups = [next.backups[1].clone()] }
     next.backups.push(norma.core.Backup { object, seq: w.root.seq, time: 0, daily: false })
     w.land(next, [object])?
+}
+
+/// The root is lost, and an operator restores the copy of commit `from`. A new process goes on with it.
+pub fn World.lose_root(mut w: World, from: norma.core.Seq) -> Restored
+    needs { norma.core.ObjectStore, BucketControl, NodeControl, norma.core.Timer, norma.core.RecordIndex, std.tasks.Tasks }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.Stale, norma.core.RootRefused }
+{
+    BucketControl.land(norma.core.root_key(NS), b"nonsense")
+    NodeControl.restart()
+    let done = restore(NS, .Some(from), false)?
+    let stored = norma.core.ObjectStore.get(norma.core.root_key(NS), .All)?
+    w.root = norma.core.Root.decode(stored.body)?
+    w.keeper = Keeper.new()
+    w.settled = false
+    w.reacher = Reacher.new()
+    done
 }
 
 /// Whether all that this older root reaches is still in the bucket.

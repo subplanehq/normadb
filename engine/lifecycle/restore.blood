@@ -1,0 +1,276 @@
+/// Bringing a namespace back from a copy of its root, after the root itself was damaged or lost
+/// (architecture, sections 7 and 16).
+///
+/// The data objects never change, so a copy whose objects all still exist is a complete namespace of
+/// an earlier time. What the lost root knew and the copy doesn't, the bucket says:
+/// - purges that had begun, from their marks. They start again, before anybody can read,
+/// - nodes that may hold confirmed `fast` writes, from the marks of open logs,
+/// - the highest epoch, from the names of all objects.
+///
+/// **Stop every node that writes this namespace first.** A writer that is still running could delete
+/// objects by the old root's lists.
+namespace norma.lifecycle
+
+/// How far numbers jump, so that none that the lost root gave out is used for something else.
+priv const JUMP_SEQ: u64 = 0x1_0000_0000
+priv const JUMP_EPOCH: u64 = 1_000_000
+priv const JUMP_RECORDS: u64 = 0x10_0000_0000
+priv const JUMP_SMALL: u32 = 0x100_0000
+/// The writer keeps 24 hourly and 7 daily copies.
+priv const BACKUPS_KEPT: u64 = 31
+/// More branch rows than this go to a page.
+priv const INLINE_BRANCHES: u64 = 64
+
+/// A copy of a root that the bucket holds.
+pub struct FoundBackup {
+    pub object: norma.core.ObjectRef
+    pub root: norma.core.Root
+    /// Whether everything that it reaches exists.
+    pub whole: bool
+}
+
+/// What a look through the bucket found: copies of roots, oldest first, and the highest epoch.
+pub struct Survey { pub backups: Vec<FoundBackup>, pub epoch: u64 }
+
+priv enum Head { Backup(norma.core.ObjectId), Other }
+
+/// Finds all copies of the root without the root. Names don't tell them apart, so it reads the first
+/// bytes of every small object. It takes a while in a large namespace.
+pub fn survey(ns: str) -> Survey needs { norma.core.ObjectStore, std.tasks.Tasks } fails { norma.core.StoreError } {
+    let present: Set<norma.core.ObjectId> = Set.new()
+    let copies: Vec<norma.core.ObjectId> = []
+    let epoch: u64 = 0
+    let after: str = ""
+    loop {
+        let page = norma.core.ObjectStore.list(norma.core.objects_prefix(ns), after, 1000)?
+        let small: Vec<norma.core.ObjectId> = []
+        for x in page.items {
+            let .Some(id) = norma.core.ObjectId.parse(ns, x.key) else { continue }
+            let _ = present.insert(id)
+            epoch = std.num.max(epoch, id.epoch.n)
+            if x.size <= norma.core.ROOT_MAX + norma.core.ENVELOPE_LEN { small.push(id) }
+        }
+        for h in std.tasks.par_map(small, { id => try look_at(ns, id) }) {
+            match h { .Ok(.Backup(id)) => copies.push(id), .Ok(.Other) => {}, .Err(e) => fail e.clone() }
+        }
+        let .Some(next) = page.next else { break }
+        after = next.clone()
+    }
+    let out: Vec<FoundBackup> = []
+    let reacher = Reacher.new()
+    for id in copies {
+        let got = norma.core.ObjectStore.get(id.key(ns), .All)?
+        // A damaged copy is no copy.
+        let read = try norma.core.decode_object<norma.core.Root>(.RootBackup, got.body)
+        let .Ok(root) = read else { continue }
+        epoch = std.num.max(epoch, root.epoch.n)
+        let own = root.clone()
+        own.backups = []
+        let whole = is_whole(ns, own, present, mut reacher)?
+        out.push(FoundBackup { object: norma.core.ObjectRef.of(id, got.body), root: root.clone(), whole })
+    }
+    out.sort_by { a, b => a.root.seq.cmp(b.root.seq) }
+    Survey { backups: out, epoch }
+}
+
+/// Whether everything that this root reaches exists and can be read as far as reaching needs it.
+priv fn is_whole(ns: str, r: norma.core.Root, present: Set<norma.core.ObjectId>, mut w: Reacher) -> bool needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    let all = w.reach(ns, r) catch {
+        norma.core.Damaged { .. } => return false,
+        norma.core.StoreError.Missing => return false,
+        norma.core.StoreError.Damaged { .. } => return false,
+        e => fail e,
+    }
+    let missing = false
+    all.for_each { x => if !present.contains(x) { missing = true } }
+    !missing
+}
+
+priv fn look_at(ns: str, id: norma.core.ObjectId) -> Head needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
+    let head = norma.core.ObjectStore.get(id.key(ns), .From { start: 0, len: norma.core.ENVELOPE_LEN })?
+    if norma.core.is_root_backup(head.body) { .Backup(id) } else { .Other }
+}
+
+/// Uploads for a namespace that has no writer. Names carry an epoch that no node ever had.
+pub layer Loose(epoch: norma.core.Epoch, nonce: norma.core.Id128): norma.core.WriterUploads needs { norma.core.ObjectStore } {
+    let next: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    fn put(ns: str, bytes: [u8]) -> norma.core.ObjectRef fails { norma.core.Fault } {
+        let n: u64 = Shared.with_mutex(next, { mut x => x += 1; x })
+        let id = norma.core.ObjectId { epoch, nonce, n }
+        match (try norma.core.ObjectStore.put(id.key(ns), bytes, .Always)) {
+            .Ok(_) => norma.core.ObjectRef.of(id, bytes),
+            .Err(_) => fail norma.core.Fault.of(.StorageUnavailable, "an upload didn't finish"),
+        }
+    }
+    // The next writer's clean-up finds what isn't used.
+    fn drop(_ns: str, _objects: [norma.core.ObjectRef]) {}
+    fn pending(_ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } { [] }
+}
+
+/// What an operator should know after a restore.
+@derive(Eq, Show)
+pub struct Restored {
+    /// Every commit after this one is lost, except `fast` writes that a listed node still holds.
+    pub from: norma.core.Seq
+    pub seq: norma.core.Seq
+    /// Purges that the copy didn't know. They run again from the start.
+    pub purges: Vec<norma.core.Id128>
+    pub open_nodes: Vec<str>
+}
+
+/// The root that brings this copy back. Nothing is written but new pages.
+///
+/// `others` are the copies that the new root keeps. They stay restorable, because the marks of all
+/// unfinished purges stay too.
+pub fn revive(ns: str, copy: FoundBackup, others: [FoundBackup], marks: [PurgeMark], open: [str], epoch: norma.core.Epoch) -> norma.core.Root
+    needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.WriterUploads, norma.core.Timer }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.Stale }
+    requires epoch.n > copy.root.epoch.n
+    ensures { r =>
+        r.floor == r.seq && r.seq.n >= copy.root.seq.n + JUMP_SEQ && r.counters.next_record >= copy.root.counters.next_record + JUMP_RECORDS
+    }
+{
+    let r = copy.root.clone()
+    let old_epoch = r.epoch
+    r.branches = .Here(copy.root.branches.rows(ns)?)
+    r.dropped = .Here(copy.root.dropped.rows(ns)?)
+    r.retained = .Here(copy.root.retained.rows(ns)?)
+    r.restricted = .Here(copy.root.restricted.rows(ns)?)
+    let seq = norma.core.Seq { n: r.seq.n + JUMP_SEQ }
+    r.seq = seq
+    r.commit = norma.core.Timer.random()
+    // Finished work may have been undone, so its last step runs again.
+    r.purges = [if p.stage == .Waiting { norma.core.Purge { stage: .Rewriting, ..p.clone() } } else { p.clone() } for p in r.purges]
+    for m in marks {
+        if (r.purges.any { p => p.no == m.no }) { continue }
+        let rows = rows_to_purge(ns, r, m.ids)?
+        let gone: Set<norma.core.RecNo> = Set.new()
+        for x in rows { let _ = gone.insert(x) }
+        r.tail = without_rows(ns, r.tail, gone)?
+        let uploads: Vec<norma.core.ObjectRef> = []
+        let p = new_purge(ns, r, m, rows, mut uploads)?
+        if r.purges.len() >= norma.core.PURGES_MAX { r.purges = [x.clone() for x in r.purges if !is_done(x)] }
+        r.edit(.StartPurge { purge: p, rows }, seq)?
+    }
+    assert runs_all(r, marks)
+    // Old approvals and cached answers must not fit any more.
+    for b in r.branches.here() { r.edit(.NewContent(b.no), seq)? }
+    r.epoch = epoch
+    r.owner = norma.core.Timer.random()
+    for x in open { note_node(mut r, x, epoch) }
+    if copy.root.uses_fast { note_node(mut r, copy.root.node, old_epoch) }
+    r.node = ""
+    r.uses_fast = false
+    r.floor = seq
+    r.acl_version = norma.core.AclVersion { n: r.acl_version.n + JUMP_SEQ }
+    r.counters.next_record += JUMP_RECORDS
+    r.counters.next_cluster += JUMP_RECORDS
+    r.counters.next_branch += JUMP_SEQ
+    r.counters.next_job += JUMP_SEQ
+    r.counters.next_acl += JUMP_SMALL
+    r.counters.next_type += JUMP_SMALL
+    r.counters.next_relation += JUMP_SMALL
+    r.counters.next_property += JUMP_SMALL
+    // The next scan finds all garbage again.
+    r.condemned = []
+    r.backups = kept_backups(copy, others)
+    // Back to pages, where the copy had them or the lists are long.
+    let none: Vec<norma.core.ObjectRef> = []
+    if copy.root.branches is .Pages(_) || r.branches.here().len() > INLINE_BRANCHES {
+        let page = norma.core.WriterUploads.put(ns, norma.core.encode_object<Vec<norma.core.Branch>>(.Page, r.branches.here()))?
+        r.branches = .Pages([page])
+    }
+    r.dropped = copy.root.dropped.clone()
+    r.retained = copy.root.retained.clone()
+    if copy.root.restricted is .Pages(_) { r.restricted = paged<norma.core.Restriction>(ns, r.restricted.here(), mut none)? }
+    r
+}
+
+/// Whether every marked purge is in the root, and none is past its rewrite.
+priv fn runs_all(r: norma.core.Root, marks: [PurgeMark]) -> bool {
+    for m in marks { if !(r.purges.any { p => p.no == m.no }) { return false } }
+    !(r.purges.any { p => p.stage == .Waiting })
+}
+
+priv fn note_node(mut r: norma.core.Root, node: str, epoch: norma.core.Epoch) {
+    if node != "" && !(r.open_logs.any { l => l.node == node }) { r.open_logs.push(norma.core.OpenLog { node: node.clone(), epoch }) }
+}
+
+/// The tail without these records, in stored batches too.
+priv fn without_rows(ns: str, tail: [norma.core.TailEntry], gone: Set<norma.core.RecNo>) -> Vec<norma.core.TailEntry>
+    needs { norma.core.ObjectStore, norma.core.WriterUploads } fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault }
+{
+    let out: Vec<norma.core.TailEntry> = []
+    for t in tail {
+        let .Stored(o) = t.data else { out.push(t.clone()); continue }
+        let bytes = norma.core.read_object(ns, o)?
+        let b = norma.core.decode_object<norma.core.Batch>(.Batch, bytes)?
+        let left = norma.core.strip(b, gone)
+        if left == b { out.push(t.clone()); continue }
+        let now = norma.core.WriterUploads.put(ns, norma.core.encode_object<norma.core.Batch>(.Batch, left))?
+        out.push(norma.core.TailEntry { branch: t.branch, seq: t.seq, rows: left.rows.len().to_u32(), data: .Stored(now) })
+    }
+    out
+}
+
+/// The newest whole copies, with the times that later copies note for them. The newest one of all is
+/// in no list, so it counts as made when the copy before it was.
+priv fn kept_backups(copy: FoundBackup, others: [FoundBackup]) -> Vec<norma.core.Backup> {
+    let known: Map<norma.core.ObjectId, norma.core.Backup> = Map.new()
+    for x in others { for b in x.root.backups { known.insert(b.object.id, b.clone()) } }
+    let time: i64 = 0
+    let out: Vec<norma.core.Backup> = []
+    for x in others {
+        if !x.whole && x.object != copy.object { continue }
+        let b = known.get_cloned(x.object.id) ?? norma.core.Backup { object: x.object, seq: x.root.seq, time, daily: false }
+        time = b.time
+        out.push(b)
+    }
+    let skip = if out.len() > BACKUPS_KEPT { out.len() - BACKUPS_KEPT } else { 0 }
+    [out[i].clone() for i in skip..out.len()]
+}
+
+/// Replaces a damaged or missing root by the newest whole copy, or by the one of commit `from`.
+///
+/// A root that can still be read is replaced only if `even_if_readable`. After an unclear answer from
+/// the storage, call it again: it then finds a readable root if the first call worked.
+pub fn restore(ns: str, from: Option<norma.core.Seq>, even_if_readable: bool) -> Restored
+    needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.Timer, std.tasks.Tasks }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.Stale, norma.core.RootRefused }
+{
+    let key = norma.core.root_key(ns)
+    let cond: norma.core.Cond = .Absent
+    match (try norma.core.ObjectStore.get(key, .All)) {
+        .Ok(o) => {
+            if !even_if_readable { if (try norma.core.Root.decode(o.body)) is .Ok(_) { fail norma.core.Fault.of(.AlreadyExists, "the root can be read, so it isn't replaced") } }
+            cond = .Match { etag: o.etag.clone() }
+        },
+        .Err(.Missing) => {},
+        .Err(e) => fail e.clone(),
+    }
+    let s = survey(ns)?
+    let pick: Option<u64> = .None
+    for i in 0..s.backups.len() {
+        let b = s.backups[i]
+        if b.whole && (from is .None || from == .Some(b.root.seq)) { pick = .Some(i) }
+    }
+    let .Some(at) = pick else { fail norma.core.Fault.of(.NotFound, "there is no whole copy of the root to restore") }
+    let marks: Vec<PurgeMark> = []
+    for k in all_keys(norma.core.purge_marks_prefix(ns))? {
+        let got = norma.core.ObjectStore.get(k, .All)?
+        marks.push(norma.core.decode_object<PurgeMark>(.Page, got.body)?)
+    }
+    let open: Vec<str> = []
+    let prefix = norma.core.open_logs_prefix(ns)
+    for k in all_keys(prefix)? { open.push(k[prefix.len()..k.len()].clone()) }
+    let epoch = norma.core.Epoch { n: s.epoch + JUMP_EPOCH }
+    let nonce = norma.core.Timer.random()
+    let r: norma.core.Root = provide { Loose(epoch, nonce) } { revive(ns, s.backups[at], s.backups, marks, open, epoch)? }
+    r.check()?
+    norma.core.ObjectStore.put(key, r.encode()?, cond)?
+    let was = s.backups[at].root.purges.clone()
+    Restored {
+        from: s.backups[at].root.seq, seq: r.seq, open_nodes: [l.node.clone() for l in r.open_logs],
+        purges: [m.no for m in marks if !(was.any { p => p.no == m.no })],
+    }
+}

@@ -10,12 +10,13 @@ priv const HURRY_NS: i64 = 30_000_000_000
 /// All the background work of one namespace, as a plain value that a test can drive by hand.
 pub struct Keeper {
     pub cleaner: Cleaner
+    priv marks: Marks
     priv works: Map<norma.core.Id128, PurgeWork>
     /// Whether the last change is still on its way to a commit.
     priv sent: bool
 }
 
-pub fn Keeper.new() -> Keeper { Keeper { cleaner: Cleaner.new(), works: Map.new(), sent: false } }
+pub fn Keeper.new() -> Keeper { Keeper { cleaner: Cleaner.new(), marks: Marks.new(), works: Map.new(), sent: false } }
 
 /// `settled` means that the writer took the last change, and that `r` is from after its commit.
 pub fn Keeper.observe(mut k: Keeper, r: norma.core.Root, now: i64, settled: bool)
@@ -61,7 +62,8 @@ pub fn Keeper.step(mut k: Keeper, ns: str, r: norma.core.Root) -> bool
         if more { busy = true; break }
     }
     if k.cleaner.hurry && !k.cleaner.rested(norma.core.Timer.now_ns()) { k.cleaner.hurry = false }
-    k.cleaner.step(ns, r)? || busy
+    if k.cleaner.step(ns, r)? { return true }
+    k.marks.step(ns, r)? || busy
 }
 
 pub fn Keeper.waiting_for(k: Keeper, purge: norma.core.Id128) -> Vec<norma.core.WaitingFor> {
