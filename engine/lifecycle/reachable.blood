@@ -1,11 +1,6 @@
-/// What a root reaches, remembered per manifest, and the check that a commit obeys the reference
-/// rule. Manifests never change, so each one is read once.
-///
-/// `norma.core.Root.reach` gives the same answer from stored bytes alone. The tests compare the two.
 namespace norma.lifecycle
 
 pub struct Reacher {
-    /// Everything that a manifest or a backup copy refers to, itself included.
     priv known: Map<norma.core.ObjectId, Vec<norma.core.ObjectId>>
 }
 
@@ -13,7 +8,6 @@ pub fn Reacher.new() -> Reacher { Reacher { known: Map.new() } }
 
 priv fn refs_of<T>(p: norma.core.Paged<T>) -> Vec<norma.core.ObjectId> { match p { .Pages(refs) => [r.id for r in refs], .Here(_) => [] } }
 
-/// What the manifest itself refers to. `parts` are the rows of `m.parts`.
 priv fn manifest_refs(m: norma.core.Manifest, parts: [norma.core.Part]) -> Vec<norma.core.ObjectId> {
     let out = refs_of<norma.core.Part>(m.parts)
     out.append_move(refs_of<norma.core.BlockPlace>(m.blocks))
@@ -28,7 +22,6 @@ priv fn manifest_refs(m: norma.core.Manifest, parts: [norma.core.Part]) -> Vec<n
     out
 }
 
-/// Reads a manifest, which is small enough to hold.
 pub fn read_manifest(ns: str, r: norma.core.ObjectRef) -> norma.core.Manifest needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
     let bytes = norma.core.read_object(ns, r)?
     norma.core.decode_object<norma.core.Manifest>(.Manifest, bytes)?
@@ -70,8 +63,6 @@ priv fn Reacher.walk(mut w: Reacher, ns: str, r: norma.core.Root, mut out: Set<n
     for s in retained { w.manifest(ns, s.manifest, mut out)? }
 }
 
-/// Every object that the root reaches, its kept backups included. `r` is the root as stored, or as
-/// it is about to be stored: pages count.
 pub fn Reacher.reach(mut w: Reacher, ns: str, r: norma.core.Root) -> Set<norma.core.ObjectId> needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
     let out: Set<norma.core.ObjectId> = Set.new()
     w.walk(ns, r, mut out)?
@@ -90,27 +81,18 @@ pub fn Reacher.reach(mut w: Reacher, ns: str, r: norma.core.Root) -> Set<norma.c
     out
 }
 
-/// Forgets manifests that no root needs any more. Call it with the newest answer of `reach`.
 pub fn Reacher.trim(mut w: Reacher, now: Set<norma.core.ObjectId>) {
     let old: Vec<norma.core.ObjectId> = []
     w.known.for_each { id, _ => if !now.contains(id) { old.push(id) } }
     for id in old { let _ = w.known.remove(id) }
 }
 
-/// A new root that breaks the reference rule or the clean-up rule. Sending it could lose data, so
-/// this is a bug in whoever planned the change.
 @derive(Eq, Show)
 pub struct BadReference { pub object: norma.core.ObjectId, pub why: str }
 
-/// The two rules that every commit must obey (invariants 4 and 5):
-/// - it refers only to `fresh` objects and to what the replaced root reaches. Fresh means uploaded by
-///   this writer in this epoch, and never referred to or given up, and
-/// - it reaches nothing that it lists as condemned.
-///
-/// So once an object is unreachable it stays so, and a slow scan for dead objects is still right.
-///
-/// `old` and `next` are the answers of `reach` for the replaced and the new root, and `condemned`
-/// are the objects on the new root's lists.
+/// The reference rule: a commit refers only to `fresh` objects (uploaded by this writer in this epoch,
+/// never referred to or given up) and to what the replaced root reaches. So an unreachable object stays
+/// unreachable, and a slow scan for dead objects is still right.
 pub fn check_references(old: Set<norma.core.ObjectId>, next: Set<norma.core.ObjectId>, condemned: [norma.core.ObjectId], fresh: Set<norma.core.ObjectId>) fails { BadReference } {
     let bad: Option<norma.core.ObjectId> = .None
     next.for_each { id => if !old.contains(id) && !fresh.contains(id) { bad = .Some(id) } }

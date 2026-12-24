@@ -1,23 +1,12 @@
-/// Approvals, content versions and merges over two branches of `main`, with reorganisation, dropped
-/// branches and a purge in between.
-///
-/// A branch is two keys. Each key is absent (0) or holds one of two values. `seen` is a ghost: the
-/// merged result that the reviewer looked at. The rules under test are in `Rules`, and every one of
-/// them can be broken on purpose.
 namespace norma.model.review
 
 @derive(Eq, Hash, Copy)
 pub struct Row {
     pub on: bool
-    /// Tells two branches of the same name apart.
     pub inc: u8
-    /// The content version.
     pub cv: u8
-    /// 2 bits per key.
     pub vals: u8
-    /// The contents at the merge base.
     pub base: u8
-    /// Ghosts for a child: it, or `main`, hasn't changed since it was last merged into the other.
     pub sent_up: bool
     pub sent_down: bool
 }
@@ -25,14 +14,11 @@ pub struct Row {
 @derive(Eq, Hash, Copy)
 pub struct Approval {
     pub on: bool
-    /// Into the parent, or from the parent into the child.
     pub up: bool
-    /// How the reviewer settled every conflict.
     pub take_source: bool
     pub inc: u8
     pub child_cv: u8
     pub main_cv: u8
-    /// Ghosts: the approved result, and whether the contents of either side changed since.
     pub seen: u8
     pub touched: bool
 }
@@ -47,11 +33,9 @@ pub struct State {
     pub b: Row
     pub next_inc: u8
     pub writes: u8
-    /// The approval stored for each child, in one direction at a time.
     pub pa: Approval
     pub pb: Approval
     pub job: Job
-    /// Ghosts: a merge committed something nobody approved, or reorganising changed the contents.
     pub surprise: bool
     pub damaged: bool
 }
@@ -71,19 +55,13 @@ pub enum Act {
 @derive(Eq, Copy, Show)
 pub enum Bug {
     None
-    /// The approval covers the source only.
     IgnoresTarget
-    /// A new branch of the same name inherits the approval.
     IgnoresIncarnation
-    /// Folding counts as a change.
     FoldRaisesVersion
     PurgeKeepsVersion
     MergeKeepsVersion
-    /// A fold commits to a later branch with the same name.
     JobIgnoresIncarnation
-    /// A merge that changes nothing still raises the version.
     EmptyMergeRaisesVersion
-    /// The merge base stays where it was.
     BaseStaysBehind
 }
 
@@ -109,7 +87,6 @@ priv fn put(v: u8, k: u8, x: u8) -> u8 { (v & ~(3u8 << (k * 2))) | (x << (k * 2)
 priv fn row(s: State, b: u8) -> Row { match b { 0 => s.main, 1 => s.a, _ => s.b } }
 priv fn with(s: State, b: u8, r: Row) -> State { match b { 0 => State { main: r, ..s }, 1 => State { a: r, ..s }, _ => State { b: r, ..s } } }
 
-/// Three-way merge. `None` on a conflict that nobody settled.
 priv fn merged(base: u8, source: u8, target: u8, settle: Option<bool>) -> Option<u8> {
     let out = target
     for k in 0u8..2 {
@@ -131,7 +108,6 @@ priv fn result(s: State, child: u8, up: bool, settle: Option<bool>) -> Option<u8
     if up { merged(c.base, c.vals, s.main.vals, settle) } else { merged(c.base, s.main.vals, c.vals, settle) }
 }
 
-/// Changes the contents of a branch.
 priv fn change(s: State, b: u8, vals: u8, raise: bool) -> State {
     let r = row(s, b)
     let n = with(s, b, Row { vals, cv: if raise { r.cv + 1 } else { r.cv }, ..r })
@@ -142,7 +118,6 @@ priv fn change(s: State, b: u8, vals: u8, raise: bool) -> State {
     n
 }
 
-/// Whether the stored approval lets this merge through.
 priv fn covers(m: Review, s: State, child: u8) -> bool {
     let a = ok_of(s, child)
     let c = row(s, child)
@@ -187,7 +162,6 @@ priv fn act(m: Review, s: State, a: Act) -> Option<State> {
             let r = row(s, br);
             .Some(State { job: Job { on: true, br, inc: r.inc, vals: r.vals, cv: r.cv }, ..s })
         },
-        // A fold rewrites what it read, and leaves alone what changed since.
         .CommitFold => {
             let j = s.job
             let r = row(s, j.br)
@@ -258,7 +232,6 @@ impl verify.Model<State, Act> for Review {
 
     fn step(m: Self, s: State, a: Act) -> Option<State> {
         let .Some(n) = act(m, s, a) else { return .None };
-        // The planted incarnation bugs compare numbers of unrelated branches, so theirs stay as they are.
         .Some(if m.bug is .IgnoresIncarnation | .JobIgnoresIncarnation { n } else { tidy(n) })
     }
 
@@ -269,7 +242,6 @@ impl verify.Model<State, Act> for Review {
             let a = ok_of(s, c)
             if a.on && row(s, c).on && row(s, c).inc == a.inc && !a.touched && !covers(m, s, c) { broken.push(bad("steady", "an approval was lost although nothing changed")) }
         }
-        // Merging again without new changes does nothing, so it can't undo what the other side did since.
         for b in 1u8..3 {
             let r = row(s, b)
             if r.on && r.sent_up && result(s, b, true, .None) != Option.Some(s.main.vals) { broken.push(bad("base", "changes that were already merged came back")) }
