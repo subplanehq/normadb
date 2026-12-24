@@ -101,6 +101,20 @@ fn write(mut p: Pen, plan: Plan) needs { norma.core.Jobs, norma.core.Timer, norm
     }
 }
 
+/// Folds the rest without new rows, so that the final counts can be compared.
+fn drain(mut p: Pen, plan: Plan) needs { norma.core.Jobs, norma.core.Timer } {
+    let began = norma.core.Timer.now_ns()
+    while !p.root.tail.is_empty() && norma.core.Timer.now_ns() - began < 30_000_000_000 {
+        norma.core.Jobs.want_fold("n", norma.core.MAIN)
+        if norma.core.Jobs.ready("n") is .Some(c) {
+            if p.root.apply_job(c) { p.landed += 1 }
+            norma.core.Timer.sleep_ns(plan.wait_ns)
+            next_root(mut p)
+            norma.core.Jobs.observe("n", p.root)
+        } else { norma.core.Timer.sleep_ns(5_000_000) }
+    }
+}
+
 fn keep_stepping(role: norma.worker.Role, done: std.sync.Atomic<bool>) needs { norma.worker.Desk, norma.core.Timer } {
     while !done.load(.SeqCst) { if !norma.worker.Desk.step(role) { norma.core.Timer.sleep_ns(2_000_000) } }
 }
@@ -109,8 +123,9 @@ fn argument(at: u64, otherwise: u64) -> u64 needs { std.sys.Env } {
     match std.sys.Env.arg(at) { .Some(a) => std.num.parse_u64(a) ?? otherwise, .None => otherwise }
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let plan = Plan { rows: argument(1, 1_000), seconds: argument(2, 60).to_i64(), dims: argument(3, 768), text: argument(4, 1_000), updates: argument(5, 10), wait_ns: argument(6, 50).to_i64() * 1_000_000 }
+pub fn main() needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { norma.worker.JobFailed } {
+    let plan = Plan { rows: argument(0, 1_000), seconds: argument(1, 60).to_i64(), dims: argument(2, 768), text: argument(3, 1_000), updates: argument(4, 10), wait_ns: argument(5, 50).to_i64() * 1_000_000 }
+    say("${plan.rows} rows per commit for ${plan.seconds} s, ${plan.dims} dimensions, ${plan.text} bytes of text, ${plan.updates}% updates, ${plan.wait_ns / 1_000_000} ms per request")
     let settings = norma.core.Settings.new(true)
     settings.spaces.push(norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: plan.dims.to_u32(), distance: .Cosine })
     let root = norma.core.Root.empty(settings, norma.core.Id128 { hi: 1, lo: 1 }, 0)
@@ -125,11 +140,19 @@ pub fn main() needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio 
             let light = fork { keep_stepping(.Light, done) }
             let heavy = fork { keep_stepping(.Heavy, done) }
             write(mut pen, plan)
+            drain(mut pen, plan)
             done.store(true, .SeqCst)
             std.tasks.Task.join_ok(move light)
             std.tasks.Task.join_ok(move heavy)
         }
         let (puts, bytes) = Drawer.sent()
+        let branches = pen.root.branches.here()
+        let state = norma.worker.load_manifest("n", branches[0].manifest, pen.root.settings)?
+        let rows: u64 = 0
+        let hidden: u64 = 0
+        for p in state.parts { if p.kind is .Records { rows += p.rows; hidden += p.hidden } }
+        let late = waiting(pen)
+        say("${state.m.records} records folded, $late rows waiting, ${pen.live} records written. ${state.parts.len()} parts, ${state.clusters.len()} clusters, $hidden of $rows stored rows hidden")
         let (failed, last) = norma.worker.Desk.trouble()
         say("${pen.rows} rows in ${plan.seconds} s, ${pen.rows / plan.seconds.to_u64()} rows/s. The writer was held for ${pen.held_ns / 1_000_000_000} s. $puts uploads, ${bytes / 1_000_000} MB. $failed failures $last")
     }
