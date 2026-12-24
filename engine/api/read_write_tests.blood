@@ -37,7 +37,6 @@ test "a retry with a newer base is the same write, and other content isn't" {
     let b = write_of(",\"base\":7", put)?
     let c = write_of(",\"branch\":\"dev\"", put)?
     assert a.digest == b.digest && a.digest != c.digest && b.base is .Some(_)
-    // The record without a key is named after the request and its position.
     if a.operations[0] is .Put(r) { assert r.id.text() == "P/$REQUEST.0" } else { assert false }
 }
 

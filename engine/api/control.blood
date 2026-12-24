@@ -1,0 +1,321 @@
+namespace norma.api
+
+priv const LISTS_PER_WRITE: u64 = 10_000
+
+priv fn table_at(ns: str, at: norma.query.ReadAt) -> norma.permissions.AclTable needs { norma.query.Snapshots, norma.core.Blocks } fails { norma.core.Fault } {
+    on_root(ns, at) { r => told_table(try norma.permissions.current_table(ns, r)) }?
+}
+
+priv fn told_table(move r: Result<norma.permissions.AclTable, norma.core.IndexError>) -> Result<norma.permissions.AclTable, norma.core.Fault> {
+    match move r { .Ok(t) => .Ok(move t), .Err(e) => .Err(e.fault()) }
+}
+
+priv fn put_acl(mut w: std.json.Writer, rule: norma.core.AclRule, version: norma.core.AclVersion) {
+    w.begin_object()
+    w.field_str("name", rule.name)
+    put_strings(mut w, "allow", rule.allow)
+    put_strings(mut w, "deny", rule.deny)
+    w.field_u64("version", version.n)
+    w.end_object()
+}
+
+priv fn page_size(p: Params, max: u64) -> u64 fails { norma.core.Fault } {
+    let n = p.count("limit")? ?? 100
+    if n < 1 || n > max { fail wrong(.LimitExceeded, "limit", "1 to $max") }
+    n
+}
+
+fn acl_list(ns: str, query: [u8]) -> http.Response needs { norma.query.Snapshots, norma.core.Blocks } fails { norma.core.Fault } {
+    let known: Vec<str> = ["limit", "cursor"]
+    let p = Params.read(query, known)?
+    let limit = page_size(p, 1000)?
+    let from: u64 = match p.get("cursor") { .Some(c) => std.num.max(read_cursor(c, 1)?.1[0], 1), .None => 1 }
+    let t = table_at(ns, norma.query.ReadAt {})?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("acls")
+    w.begin_array()
+    let end = if from >= t.len() { t.len() } else { std.num.min(t.len(), from + limit) }
+    for n in std.num.min(from, end)..end { if t.show(norma.core.AclNo { n: n.to_u32() }) is .Some(x) { put_acl(mut w, x.0, x.1) } }
+    w.end_array()
+    put_next(mut w, if end < t.len() { .Some(cursor_text(norma.core.Seq { n: 0 }, [end])) } else { .None })
+    w.end_object()
+    json(200, move w)
+}
+
+priv fn shown(t: norma.permissions.AclTable, name: str) -> (norma.core.AclRule, norma.core.AclVersion) fails { norma.core.Fault } {
+    let .Some(no) = t.find(name) else { fail norma.core.Fault.of(.NotFound, "there is no access list with this name") }
+    let .Some(x) = t.show(no) else { fail norma.core.Fault.of(.NotFound, "there is no access list with this name") }
+    x
+}
+
+fn acl_one(ns: str, name: str) -> http.Response needs { norma.query.Snapshots, norma.core.Blocks } fails { norma.core.Fault } {
+    let (rule, version) = shown(table_at(ns, norma.query.ReadAt {})?, name)?
+    let w = std.json.Writer.new()
+    put_acl(mut w, rule, version)
+    json(200, move w)
+}
+
+priv fn read_group_list(p: Option<Place>, d: [u8]) -> Vec<str> fails { norma.core.Fault } {
+    let .Some(at) = p else { return [] }
+    let all = at.texts(d, norma.permissions.RULE_GROUPS_MAX)?
+    for g in all { if g.is_empty() || g.len() > norma.permissions.GROUP_ID_MAX { fail wrong(.BadRequest, at.path, "a group ID has 1 to 128 bytes") } }
+    all
+}
+
+fn put_acl_rule(ns: str, c: Caller, name: str, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots, norma.core.Blocks } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "allow", "deny"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    if !norma.core.is_name(name) { fail wrong(.BadRequest, "name", "Not a valid name.") }
+    let rule = norma.core.AclRule { name: name.clone(), allow: read_group_list(.Some(m.must(d, "allow")?), d)?, deny: read_group_list(m.take(d, "deny"), d)? }
+    let r = command(ns, c, request, .SetAcls { rules: [rule] })?
+    let (now, version) = shown(table_at(ns, after(r.seq))?, name)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_done(mut w, request, r)
+    w.key("acl")
+    put_acl(mut w, now, version)
+    w.end_object()
+    json(200, move w)
+}
+
+priv fn done(request: norma.core.RequestId, r: norma.core.CommandReply) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_done(mut w, request, r)
+    w.end_object()
+    json(200, move w)
+}
+
+fn acl_batch(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "acls"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let rules: Vec<norma.core.AclRule> = []
+    let names: Set<str> = Set.new()
+    for x in m.must(d, "acls")?.items(d, LISTS_PER_WRITE)? {
+        let y = x.members(d, ["name", "allow", "deny"])?
+        let name = y.must(d, "name")?.name(d)?
+        if !names.insert(name.clone()) { fail wrong(.BadRequest, x.path, "\"$name\" appears twice") }
+        rules.push(norma.core.AclRule { name, allow: read_group_list(.Some(y.must(d, "allow")?), d)?, deny: read_group_list(y.take(d, "deny"), d)? })
+    }
+    if rules.is_empty() { fail wrong(.BadRequest, "acls", "at least one") }
+    done(request, command(ns, c, request, .SetAcls { rules })?)
+}
+
+fn restrictions(ns: str, query: [u8]) -> http.Response needs { norma.query.Snapshots } fails { norma.core.Fault } {
+    let known: Vec<str> = ["limit", "cursor"]
+    let p = Params.read(query, known)?
+    let limit = page_size(p, 10_000)?
+    let from = p.get("cursor") ?? ""
+    let all: Vec<str> = on_root(ns, norma.query.ReadAt {}) { r => .Ok([x.id.text() for x in r.restricted.here() if x.id.text() > from]) }?
+    all.sort()
+    let more = all.len() > limit
+    if more { all.truncate(limit) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_strings(mut w, "ids", all)
+    put_next(mut w, if more { .Some(all[all.len() - 1].clone()) } else { .None })
+    w.end_object()
+    json(200, move w)
+}
+
+fn restrict(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "add", "remove"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let add: Vec<norma.core.PublicId> = match m.take(d, "add") { .Some(p) => p.ids(d, 10_000)?, .None => [] }
+    let remove: Vec<norma.core.PublicId> = match m.take(d, "remove") { .Some(p) => p.ids(d, 10_000)?, .None => [] }
+    if add.is_empty() && remove.is_empty() { fail wrong(.BadRequest, "add", "nothing to add or remove") }
+    let both: Set<norma.core.PublicId> = Set.new()
+    for x in add { let _ = both.insert(x.clone()) }
+    for x in remove { if both.contains(x) { fail wrong(.BadRequest, "remove", "${x.text()} is in both lists") } }
+    done(request, command(ns, c, request, .Restrict { add, remove })?)
+}
+
+priv fn waiting_name(x: norma.core.WaitingFor) -> str {
+    match x {
+        .Rewrite => "rewrite", .Listing => "listing", .Credentials => "credentials", .Leases => "leases", .LocalLog => "local_log",
+        .OpenNodes => "open_nodes", .BucketVersioning => "bucket_versioning",
+    }
+}
+
+priv fn put_time(mut w: std.json.Writer, name: str, ns: Option<i64>) { match ns { .Some(t) => w.field_str(name, time_text(t / 1000)), .None => w.field_null(name) } }
+
+priv fn put_purge(mut w: std.json.Writer, p: norma.core.Purge, waiting: [norma.core.WaitingFor], open: [norma.core.OpenLog]) {
+    let stuck = waiting.any { x => x == .OpenNodes || x == .BucketVersioning }
+    w.begin_object()
+    w.field_str("id", p.no.to_hex())
+    w.field_str("state", match p.stage {
+        .Started => "started", .Hidden => "hidden", .Rewriting => "rewriting", .Waiting => if stuck { "blocked" } else { "waiting" }, .Complete => "complete", .Declared => "complete_declared",
+    })
+    w.field_u64("records", p.count)
+    w.field_str("created_at", time_text(p.created / 1000))
+    put_time(mut w, "hidden_at", p.hidden)
+    put_time(mut w, "completed_at", p.completed)
+    let names: Vec<str> = [waiting_name(x) for x in waiting]
+    put_strings(mut w, "waiting_for", names)
+    let nodes: Vec<str> = if (waiting.any { x => x == .OpenNodes }) { [l.node.clone() for l in open] } else { [] }
+    put_strings(mut w, "open_nodes", nodes)
+    w.field_u64("left_without_link", p.left_without_link)
+    w.key("declared")
+    w.begin_array()
+    for x in p.declared {
+        w.begin_object()
+        w.field_str("node", x.node)
+        if x.by.is_empty() { w.field_null("by") } else { w.field_str("by", x.by) }
+        w.field_str("at", time_text(x.at / 1000))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn purges_at(ns: str, at: norma.query.ReadAt) -> (Vec<norma.core.Purge>, Vec<norma.core.OpenLog>) needs { norma.query.Snapshots } fails { norma.core.Fault } {
+    on_root(ns, at) { r => .Ok((r.purges.clone(), r.open_logs.clone())) }?
+}
+
+fn purge_list(ns: str) -> http.Response needs { norma.query.Snapshots, norma.core.Caretaker } fails { norma.core.Fault } {
+    let (all, open) = purges_at(ns, norma.query.ReadAt {})?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("purges")
+    w.begin_array()
+    for p in all { put_purge(mut w, p, norma.core.Caretaker.waiting_for(ns, p.no), open) }
+    w.end_array()
+    w.end_object()
+    json(200, move w)
+}
+
+fn purge_one(ns: str, id: str) -> http.Response needs { norma.query.Snapshots, norma.core.Caretaker } fails { norma.core.Fault } {
+    let (all, open) = purges_at(ns, norma.query.ReadAt {})?
+    for p in all {
+        if p.no.to_hex() != id { continue }
+        let w = std.json.Writer.new()
+        put_purge(mut w, p, norma.core.Caretaker.waiting_for(ns, p.no), open)
+        return json(200, move w)
+    }
+    fail norma.core.Fault.of(.NotFound, "there is no such purge")
+}
+
+fn purge(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer, norma.query.Snapshots, norma.core.Caretaker } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "ids", "reason"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let ids = m.must(d, "ids")?.ids(d, 10_000)?
+    if ids.is_empty() { fail wrong(.BadRequest, "ids", "at least one") }
+    let reason: str = match m.take(d, "reason") { .Some(p) => p.text(d)?, .None => "" }
+    if reason.len() > 1000 { fail wrong(.LimitExceeded, "reason", "at most 1,000 bytes") }
+    let r = command(ns, c, request, .Purge { ids, reason })?
+    let (all, open) = purges_at(ns, after(r.seq))?
+    for p in all {
+        if p.seq != r.seq { continue }
+        let w = std.json.Writer.new()
+        put_purge(mut w, p, norma.core.Caretaker.waiting_for(ns, p.no), open)
+        return json(202, move w)
+    }
+    fail norma.core.Fault.of(.NotFound, "this purge is complete, and the engine no longer lists it")
+}
+
+fn declare_destroyed(c: Caller, node: str, d: [u8]) -> http.Response needs { norma.core.Writer } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "ns", "reason"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let ns = m.must(d, "ns")?.name(d)?
+    if !c.covers(ns) { fail norma.core.Fault.of(.NamespaceNotFound, "there is no such namespace") }
+    let reason = m.must(d, "reason")?.text(d)?
+    if reason.is_empty() || reason.len() > 1000 { fail wrong(.BadRequest, "reason", "1 to 1,000 bytes") }
+    done(request, command(ns, c, request, .DeclareDestroyed { node: node.clone(), reason })?)
+}
+
+priv fn status_json(r: norma.core.Root, main_shards: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if r.node.is_empty() { w.field_null("writer") } else {
+        w.key("writer")
+        w.begin_object()
+        w.field_str("node", r.node)
+        w.field_u64("epoch", r.epoch.n)
+        w.end_object()
+    }
+    w.field_u64("seq", r.seq.n)
+    let rows: u64 = 0
+    for t in r.tail { rows += t.rows.to_u64() }
+    w.field_u64("unfolded_records", rows)
+    w.field_u64("shards", main_shards)
+    w.field_u64("branches", r.branches.here().len())
+    w.field_u64("snapshots", r.retained.here().len())
+    let nodes: Vec<str> = [l.node.clone() for l in r.open_logs]
+    put_strings(mut w, "open_nodes", nodes)
+    w.end_object()
+    w.finish()
+}
+
+fn status(ns: str) -> http.Response needs { norma.query.Snapshots, norma.core.Timer } fails { norma.core.Fault } {
+    let shards = on_snapshot(ns, norma.query.ReadAt {}, READ_MS) { s, _ => .Ok(s.state.shards.len()) }?
+    text_json(200, on_root(ns, norma.query.ReadAt {}) { r => .Ok(status_json(r, shards)) }?)
+}
+
+struct Used { writes: u64, queries: u64 }
+
+shareable service Meter {
+    fn note(ns: str, write: bool);
+    fn read(ns: str) -> (Used, i64);
+}
+
+priv struct Counts { since: i64, by_ns: Map<str, Used> }
+priv fn no_counts(since: i64) -> Shared<Mutex<Counts>> { Shared.new_mutex<Counts>(Counts { since, by_ns: Map.new() }) }
+
+layer Meter.Live(since: i64): Meter {
+    let state: Shared<Mutex<Counts>> = no_counts(since)
+    fn note(ns: str, write: bool) {
+        Shared.with_mutex(state) { mut c =>
+            let u = c.by_ns.get_cloned(ns) ?? Used { writes: 0, queries: 0 }
+            if write { u.writes += 1 } else { u.queries += 1 }
+            c.by_ns.insert(ns.clone(), u)
+        }
+    }
+    fn read(ns: str) -> (Used, i64) { Shared.with_mutex(state) { mut c => (c.by_ns.get_cloned(ns) ?? Used { writes: 0, queries: 0 }, c.since) } }
+}
+
+priv fn usage_json(s: norma.query.Snapshot, used: Used, since: i64) -> str {
+    let bytes: u64 = 0
+    let records: u64 = 0
+    for v in s.state.shards {
+        for p in v.parts {
+            bytes += p.object.len
+            if p.kind == .Records { records += p.rows - std.num.min(p.rows, p.hidden) }
+        }
+    }
+    for v in s.state.shards { for r in v.tail { if r.record is .Some(_) && s.state.shard_of(r.rec) == v.shard.n.to_u64() { records += 1 } } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("records", records)
+    w.field_u64("bytes_stored", bytes)
+    w.field_u64("writes", used.writes)
+    w.field_u64("queries", used.queries)
+    w.field_str("since", time_text(since / 1000))
+    w.end_object()
+    w.finish()
+}
+
+fn usage(ns: str) -> http.Response needs { norma.query.Snapshots, norma.core.Timer, Meter } fails { norma.core.Fault } {
+    let (used, since) = Meter.read(ns)
+    text_json(200, on_snapshot(ns, norma.query.ReadAt {}, READ_MS) { s, _ => .Ok(usage_json(s, used, since)) }?)
+}
+
+fn lost_writes(ns: str) -> http.Response needs { norma.query.Snapshots } fails { norma.core.Fault } {
+    let open: Vec<norma.core.OpenLog> = on_root(ns, norma.query.ReadAt {}) { r => .Ok(r.open_logs.clone()) }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("nodes")
+    w.begin_array()
+    for l in open { w.begin_object(); w.field_str("node", l.node); w.field_u64("epoch", l.epoch.n); w.end_object() }
+    w.end_array()
+    w.end_object()
+    json(200, move w)
+}
+
+fn settle_lost(ns: str, c: Caller, d: [u8]) -> http.Response needs { norma.core.Writer } fails { norma.core.Fault } {
+    let m = place(d)?.members(d, ["request_id", "node", "action"])?
+    let request = read_request_id(m.must(d, "request_id")?, d)?
+    let how = m.must(d, "action")?
+    let take = match how.text(d)? { "import" => true, "discard" => false, _ => fail wrong(.BadRequest, how.path, "expected \"import\" or \"discard\"") }
+    done(request, command(ns, c, request, .LostWrites { node: m.must(d, "node")?.text(d)?, take })?)
+}
