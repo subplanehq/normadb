@@ -1,7 +1,7 @@
 namespace norma.app
 
 test "text and filters come from the text area" {
-    provide { norma.core.Timer.Sim(1), norma.core.PartBuilder.Live } {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1), norma.core.PartBuilder.Live } {
         let id = norma.core.PublicId.of("t", "p1")
         let row = norma.core.Row {
             rec: norma.core.RecNo.of(7), id, type_no: .Passage(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 1 },
