@@ -29,7 +29,6 @@ test "the wait starts when this process first sees the entry" {
 }
 
 test "no object is deleted under a lease, whatever the order of reads and commits" (seed: u64, mut t: std.Tape) {
-    // The object is condemned at `c`. The reader got a root from before that, the deleter one from after it.
     let c = 1_000_000_000_000i64
     let sent = c - t.pick(1_000_000_000).to_i64()
     let seen = c + t.pick(100_000_000_000).to_i64()
