@@ -1,0 +1,96 @@
+/// The request IDs that are still remembered, in commit order.
+///
+/// An ID is stored with the batch that commits it. When folding removes that batch, the ID moves to
+/// the root's own list or a page of it in the same commit. So every ID committed after `floor` is in
+/// the stored root's reach.
+namespace norma.writer
+
+/// `listed` says whether the root's own list or a page has it.
+priv struct Known { row: norma.core.SeenRequest, listed: bool }
+
+/// Clients choose request IDs, so the map's hash is keyed.
+pub struct IdTable {
+    priv at: std.SecureMap<str, u64>
+    /// Oldest first. Rows before `start` are forgotten, and `at` counts from `dropped`.
+    priv rows: Vec<Known>
+    priv start: u64
+    priv dropped: u64
+}
+
+pub fn IdTable.new(key: std.crypto.SipKey) -> IdTable {
+    IdTable { at: std.SecureMap.with_key(key), rows: [], start: 0, dropped: 0 }
+}
+
+/// The remembered request with this ID.
+pub fn IdTable.find(t: IdTable, id: norma.core.RequestId) -> Option<norma.core.SeenRequest> {
+    let at = t.at.get_cloned(id.text)?
+    .Some(t.rows[at - t.dropped].row.clone())
+}
+
+pub fn IdTable.len(t: IdTable) -> u64 { t.rows.len() - t.start }
+
+/// Remembers a committed ID and answers its place, which never changes. Commits arrive in order. `None`
+/// means that it was already there, which is a request applied twice.
+pub fn IdTable.add(mut t: IdTable, row: norma.core.SeenRequest, listed: bool) -> Option<u64> {
+    if t.at.contains(row.request.text) { return .None }
+    if t.rows.len() > t.start { assert t.rows[t.rows.len() - 1].row.seq.n <= row.seq.n }
+    t.at.insert(row.request.text.clone(), t.dropped + t.rows.len())
+    t.rows.push(Known { row: row.clone(), listed })
+    .Some(t.dropped + t.rows.len() - 1)
+}
+
+/// The request at a place. `None` once it is forgotten.
+pub fn IdTable.row(t: IdTable, at: u64) -> Option<norma.core.SeenRequest> {
+    if at < t.dropped + t.start { .None } else { .Some(t.rows[at - t.dropped].row.clone()) }
+}
+
+/// Forgets everything committed at or before `floor`.
+pub fn IdTable.forget(mut t: IdTable, floor: norma.core.Seq) {
+    while t.start < t.rows.len() && t.rows[t.start].row.seq.n <= floor.n {
+        let _ = t.at.remove(t.rows[t.start].row.request.text)
+        t.start += 1
+    }
+    if t.start * 2 > t.rows.len() {
+        t.dropped += t.start
+        t.rows = std.slice.to_vec(t.rows.view_of()[t.start..])
+        t.start = 0
+    }
+}
+
+/// The lowest `floor` that leaves at most `most` IDs. It never splits a commit.
+pub fn IdTable.floor_for(t: IdTable, most: u64) -> norma.core.Seq {
+    if t.len() <= most { return norma.core.Seq { n: 0 } }
+    t.rows[t.rows.len() - most - 1].row.seq
+}
+
+/// Places of the IDs of one commit that no list has yet. Call it when the first batch of that commit
+/// leaves the tail.
+pub fn IdTable.unlisted(t: IdTable, seq: norma.core.Seq) -> Vec<u64> {
+    let lo = t.start
+    let hi = t.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.rows[mid].row.seq.n < seq.n { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<u64> = []
+    while lo < t.rows.len() && t.rows[lo].row.seq == seq {
+        if !t.rows[lo].listed { out.push(t.dropped + lo) }
+        lo += 1
+    }
+    out
+}
+
+/// Notes that the root's own list or a page has these now.
+pub fn IdTable.mark_listed(mut t: IdTable, places: [u64]) {
+    for at in places { if at >= t.dropped + t.start { t.rows[at - t.dropped].listed = true } }
+}
+
+/// A key for the table's hash from random bits.
+pub fn sip_key(x: norma.core.Id128) -> std.crypto.SipKey {
+    let b: [u8; 16] = [0u8; 16]
+    for i in 0u64..8 {
+        b[i] = ((x.hi >> (i * 8)) & 255).to_u8()
+        b[i + 8] = ((x.lo >> (i * 8)) & 255).to_u8()
+    }
+    std.crypto.SipKey.from_bytes(b)
+}

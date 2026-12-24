@@ -1,0 +1,126 @@
+/// A text query, cut into the terms that parts are asked for.
+namespace norma.text
+
+/// More terms than this are ignored: a query text has at most 8 KiB.
+priv const PLAN_TERMS: u64 = 4096
+
+/// The name of the passage text among the fields.
+pub const TEXT_FIELD: str = "text"
+
+/// Adds the start of a term's name. A word is a term of its own in every field.
+pub fn push_field(mut out: std.bytes.Bytes, field: [u8]) {
+    if !std.slice.eq(field, TEXT_FIELD) { out.push_bytes(field) }
+    out.push_byte(0)
+}
+
+/// Term `f * words.len() + w` is word `w` in field `f`. The order depends on the query alone, so counts
+/// from different parts and shards can be added.
+pub struct Plan {
+    pub fields: Vec<(str, f64)>
+    pub words: Vec<Vec<u8>>
+    /// Words that have to follow each other in one field.
+    pub rows: Vec<Vec<u64>>
+    /// Words that have to occur in some field.
+    pub must: Vec<u64>
+}
+
+pub fn Plan.of(q: norma.core.TextQuery) -> Plan {
+    let plan = Plan { fields: [], words: [], rows: [], must: [] }
+    for f in q.fields { if f.1 > 0.0 && !plan.fields.any({ g => g.0 == f.0 }) { plan.fields.push(f.clone()) } }
+    if q.fields.is_empty() { plan.fields.push(("text", 1.0)) }
+    if plan.fields.is_empty() { return plan }
+    let max = std.num.max(PLAN_TERMS / plan.fields.len(), 1)
+    let pieces = q.text.split("\"")
+    let word = std.bytes.Bytes.new()
+    for i in 0..pieces.len() {
+        // Every second piece is quoted, unless the last quote is missing.
+        let quoted = i % 2 == 1 && i + 1 < pieces.len()
+        let row: Vec<u64> = []
+        let w = Words.of(pieces[i])
+        loop {
+            word.clear()
+            if !w.next(mut word) { break }
+            let at = plan.words.len()
+            for j in 0..plan.words.len() { if std.slice.eq(plan.words[j], word) { at = j; break } }
+            if at == max { continue }
+            if at == plan.words.len() { plan.words.push(word.view_of().to_vec()) }
+            row.push(at)
+            if (quoted || q.match_all) && !plan.must.contains(at) { plan.must.push(at) }
+        }
+        if quoted && row.len() > 1 { plan.rows.push(move row) }
+    }
+    plan
+}
+
+pub fn Plan.len(p: Plan) -> u64 { p.fields.len() * p.words.len() }
+
+/// The name that term `i` has in parts.
+pub fn Plan.name(p: Plan, i: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_field(mut b, p.fields[i / p.words.len()].0)
+    b.push_bytes(p.words[i % p.words.len()])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// All terms of the plan in one part. A term that the part doesn't have is empty.
+pub fn Plan.terms(p: Plan, part: TextPart) -> Vec<Term> from { part } {
+    let out: Vec<Term> = []
+    for i in 0..p.len() { out.push(match part.find(p.name(i)) { .Some(x) => part.term_at(x), .None => Term.none(part.codec) }) }
+    out
+}
+
+/// How much each term adds. `counts` are those of the caller, over all parts, shards and the tail.
+pub fn Plan.weights(p: Plan, s: norma.core.Settings, counts: Counts) -> Vec<Weights> requires counts.df.len() == p.len() {
+    let m = Bm25 { k1: s.bm25_k1, b: s.bm25_b }
+    let st = FieldStats { docs: counts.docs, tokens: counts.tokens }
+    let unit = p.unit(s, counts)
+    let out: Vec<Weights> = []
+    for i in 0..p.len() { out.push(Weights.text(m, st, text_most(m, st, counts.df[i], p.fields[i / p.words.len()].1) * unit)) }
+    out
+}
+
+/// Steps per point of score.
+pub fn Plan.unit(p: Plan, s: norma.core.Settings, counts: Counts) -> f64 requires counts.df.len() == p.len() {
+    let m = Bm25 { k1: s.bm25_k1, b: s.bm25_b }
+    let st = FieldStats { docs: counts.docs, tokens: counts.tokens }
+    let most: Vec<f64> = []
+    for i in 0..p.len() { most.push(text_most(m, st, counts.df[i], p.fields[i / p.words.len()].1)) }
+    score_unit(most)
+}
+
+/// What to search one part for, or `.None` if nothing in it can match. `spots` is the part's position
+/// section, and may be empty if the query has no phrase.
+pub fn Plan.wanted(p: Plan, part: TextPart, spots: [u8], weights: Vec<Weights>) -> Option<Wanted> from { part, spots } {
+    let out = Wanted { terms: [], weights: [], groups: [], phrases: [], spots: [] }
+    // Where each term of the plan is in `out.terms`.
+    let at: Vec<Option<u64>> = []
+    for i in 0..p.len() {
+        let place: Option<u64> = .None
+        if part.find(p.name(i)) is .Some(x) {
+            place = .Some(out.terms.len())
+            out.terms.push(part.term_at(x))
+            out.weights.push(weights[i].clone())
+            if p.rows.len() > 0 { out.spots.push(part.spots_at(spots, x)?) }
+        }
+        at.push(place)
+    }
+    if out.terms.is_empty() { return .None }
+    let n = p.words.len()
+    for w in p.must {
+        let g: Vec<u64> = []
+        for f in 0..p.fields.len() { if at[f * n + w] is .Some(x) { g.push(x) } }
+        if g.is_empty() { return .None }
+        out.groups.push(move g)
+    }
+    for row in p.rows {
+        let ways: Vec<Vec<u64>> = []
+        for f in 0..p.fields.len() {
+            let way: Vec<u64> = []
+            for w in row { if at[f * n + w] is .Some(x) { way.push(x) } }
+            if way.len() == row.len() { ways.push(move way) }
+        }
+        if ways.is_empty() { return .None }
+        out.phrases.push(Phrase { ways: move ways })
+    }
+    .Some(move out)
+}

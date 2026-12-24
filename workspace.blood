@@ -1,6 +1,6 @@
 /// One package per area, so each area states which capabilities it may use. See docs/engine.md.
 Workspace {
-    members: ["engine/*", "verify/*", "bench/vector"]
+    members: ["engine/*", "verify/*", "bench/text", "bench/vector"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

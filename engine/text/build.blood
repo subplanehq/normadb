@@ -1,0 +1,140 @@
+/// Collects records in memory and writes them as a part.
+namespace norma.text
+
+/// Turns records into postings.
+pub struct Inverter {
+    priv codec: Codec,
+    // A term's number is its place in this map. The key is secret, so a hostile text can't slow it.
+    priv ids: std.SecureMap<Vec<u8>, ()>,
+    // One entry per token: its term, and its position or weight.
+    priv term: Vec<u32>, priv value: Vec<u32>,
+    priv from: Vec<u64>, priv lens: Vec<u32>, priv recs: Vec<u64>, priv acl: Vec<u32>,
+    priv at: u32,
+    count_from: u64,
+}
+
+/// `key` protects against texts made to collide. It doesn't change the part.
+pub fn Inverter.new(codec: Codec, key: norma.core.Id128) -> Inverter {
+    Inverter { codec, ids: std.SecureMap.with_key<Vec<u8>, ()>(sip(key)), term: [], value: [], from: [], lens: [], recs: [], acl: [], at: 0, count_from: COUNT_FROM }
+}
+
+/// Starts the next record. Record numbers ascend.
+pub fn Inverter.begin(mut v: Inverter, rec: u64, acl: u32) {
+    v.recs.push(rec)
+    v.from.push(v.term.len())
+    v.lens.push(0)
+    v.acl.push(acl)
+    v.at = 0
+}
+
+priv fn term_id(mut v: Inverter, name: [u8]) -> u32 {
+    if v.ids.index_of_slice_opt(name) is .Some(i) { return i.to_u32() }
+    v.ids.put(name.to_vec(), ()).to_u32()
+}
+
+priv fn add(mut v: Inverter, name: [u8], value: u32) {
+    let id = term_id(mut v, name)
+    v.lens[v.lens.len() - 1] += 1
+    v.term.push(id)
+    v.value.push(value)
+}
+
+/// Adds the next word of the current record.
+pub fn Inverter.token(mut v: Inverter, name: [u8]) { let at = v.at; add(mut v, name, at); v.at += 1 }
+
+/// Ends a text, so that no phrase runs from it into the next one.
+pub fn Inverter.gap(mut v: Inverter) { v.at += 1 }
+
+/// Adds the words of a text to a field of the current record.
+pub fn Inverter.text(mut v: Inverter, field: [u8], text: [u8]) {
+    let name = std.bytes.Bytes.new()
+    push_field(mut name, field)
+    let from = name.len()
+    let words = Words.of_bytes(text)
+    loop {
+        name.truncate(from)
+        if !words.next(mut name) { break }
+        v.token(name)
+    }
+    v.gap()
+}
+
+/// Adds a sparse dimension of the current record. Each dimension may appear once.
+pub fn Inverter.weight(mut v: Inverter, name: [u8], weight: u8) { if weight > 0 { add(mut v, name, weight.to_u32()) } }
+
+/// Ends the record. One without any token isn't kept.
+pub fn Inverter.end(mut v: Inverter) {
+    let n = v.lens.len()
+    if n == 0 || v.lens[n - 1] > 0 { return }
+    v.lens.truncate(n - 1)
+    v.recs.truncate(n - 1)
+    v.from.truncate(n - 1)
+    v.acl.truncate(n - 1)
+}
+
+pub fn Inverter.records(v: Inverter) -> Vec<u64> { v.recs.clone() }
+
+pub fn Inverter.is_empty(v: Inverter) -> bool { v.term.is_empty() }
+
+pub fn Inverter.finish(move v: Inverter) -> Vec<u8> {
+    let Inverter { codec, ids, term, value, from, lens, recs, acl, at: _, count_from } = move v
+    let names = ids.keys_view()
+    from.push(term.len())
+    // Sort the tokens by term. They stay in order of record and position.
+    let start: Vec<u64> = Vec.filled(names.len + 1, 0)
+    for t in term { start[t.to_u64() + 1] += 1 }
+    for i in 1..start.len() { start[i] += start[i - 1] }
+    let next = start.clone()
+    let docs: Vec<u32> = Vec.filled(term.len(), 0)
+    let vals: Vec<u32> = Vec.filled(term.len(), 0)
+    for r in 0..lens.len() {
+        for i in from[r]..from[r + 1] {
+            let k = next[term[i].to_u64()]
+            docs[k] = r.to_u32()
+            vals[k] = value[i]
+            next[term[i].to_u64()] = k + 1
+        }
+    }
+    term = []
+    value = []
+    let order: Vec<u32> = Vec.with_capacity(names.len)
+    for i in 0..names.len { order.push(i.to_u32()) }
+    order.sort_by { a, b => std.slice.cmp(names[a.to_u64()], names[b.to_u64()]) }
+    let codes: Vec<u16> = Vec.with_capacity(lens.len())
+    for n in lens { codes.push(length_code(n).to_u16()) }
+    let w = PartWriter.new(codec, move recs, move lens, move acl, count_from)
+    let d: Vec<u32> = []
+    let im: Vec<u16> = []
+    let spots = Spots.new()
+    for t in order {
+        let i = start[t.to_u64()]
+        let end = start[t.to_u64() + 1]
+        d.clear()
+        im.clear()
+        spots.clear()
+        while i < end {
+            let j = i + 1
+            while j < end && docs[j] == docs[i] { j += 1 }
+            d.push(docs[i])
+            match codec {
+                .Text => {
+                    im.push(std.num.min(j - i, 255).to_u16() << 8 | codes[docs[i].to_u64()])
+                    spots.push(vals.view_of()[i..j])
+                },
+                .Sparse => im.push(vals[i].to_u16()),
+            }
+            i = j
+        }
+        w.term(names[t.to_u64()], d, im, spots)
+    }
+    PartWriter.finish(move w)
+}
+
+priv fn sip(key: norma.core.Id128) -> std.crypto.SipKey {
+    let b: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        b[i] = (key.hi >> (i * 8) & 255).to_u8()
+        b[i + 8] = (key.lo >> (i * 8) & 255).to_u8()
+    }
+    std.crypto.SipKey.from_bytes(b)
+}

@@ -1,0 +1,137 @@
+/// Runs the real server on a loopback port and talks to it over a socket.
+namespace norma.api
+
+priv fn read_all(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let reply = std.bytes.Bytes.new()
+    loop { if std.sys.Net.recv_upto(fd, mut reply, 65536)? == 0 { break } }
+    std.bytes.to_str(reply.view_of())?
+}
+
+/// Sends one request and gives the whole answer.
+priv fn send(port: u16, line: str, headers: str, body: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let length = if body.is_empty() { "" } else { "Content-Length: ${body.len()}\r\n" }
+        std.sys.Net.send(fd, "$line HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n$headers$length\r\n$body")?
+        read_all(fd)?
+    } catch { _ => "no answer" }
+}
+
+priv const JSON: str = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n"
+priv const LINES: str = "Authorization: Bearer secret\r\nContent-Type: application/x-ndjson\r\n"
+
+/// Notes what is wrong with an answer.
+priv fn expect(mut bad: Vec<str>, answer: str, status: str, parts: [str]) {
+    if !answer.starts_with("HTTP/1.1 $status") { bad.push("expected $status: $answer"); return }
+    for p in parts { if !std.text.contains(answer, p) { bad.push("$p not in ${answer[(try answer.find("\r\n\r\n")).ok() ?? 0..]}") } }
+}
+
+priv fn config() -> ApiConfig {
+    let c = ApiConfig.new([
+        Key { name: "app", digest: std.crypto.sha256(std.bytes.of_str("secret")).to_vec(), rights: Rights.all(), namespaces: ["acme", "blog"], names_callers: true },
+        Key { name: "reader", digest: std.crypto.sha256(std.bytes.of_str("looks")).to_vec(), rights: Rights.none().with(.Read), namespaces: ["blog"], names_callers: false },
+    ])
+    c.port = 0
+    c.workers = 2
+    c.ui = [UiFile { name: "index.html", content_type: "text/html; charset=utf-8", bytes: [x for x in std.bytes.of_str("<p>hello</p>")] }]
+    c
+}
+
+/// The real clock. `Timer.Sim` would make the background task spin.
+layer norma.core.Timer.Ticks: norma.core.Timer needs { std.sys.Clock } {
+    let drawn: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn now_ns() -> i64 { std.sys.Clock.now().to_i64() }
+    fn wall_ns() -> i64 { 1_700_000_000_000_000_000 }
+    fn sleep_ns(ns: i64) { std.sys.Clock.sleep(std.time.Duration { ns }) }
+    fn random() -> norma.core.Id128 { norma.core.Id128 { hi: 1, lo: drawn.fetch_add(1, .SeqCst) } }
+}
+
+priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
+    let bad: Vec<str> = []
+    expect(mut bad, send(port, "GET /v1/health", "", ""), "200", ["\"ok\""])
+    expect(mut bad, send(port, "GET /v1/ready", "", ""), "200", ["ready"])
+    expect(mut bad, send(port, "GET /ui", "", ""), "308", ["Location: /ui/"])
+    expect(mut bad, send(port, "GET /ui/", "", ""), "200", ["<p>hello</p>", "Content-Security-Policy: default-src 'self'"])
+    expect(mut bad, send(port, "GET /ui/secret.txt", "", ""), "404", ["no_route"])
+    expect(mut bad, send(port, "GET /v1/nothing", "", ""), "404", ["no_route"])
+    expect(mut bad, send(port, "DELETE /v1/me", "", ""), "405", ["method_not_allowed", "Allow: "])
+    expect(mut bad, send(port, "GET /v1/me", "", ""), "401", ["bad_key"])
+    expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer secret\r\nX-Norma-User: Ann%20Li\r\nX-Norma-Groups: a,b\r\n", ""), "200", ["\"user\":\"Ann Li\"", "\"groups_count\":2", "X-Norma-Trace: "])
+    // A namespace.
+    let create = "{\"request_id\":\"create-0000000001\",\"permissions\":false}"
+    expect(mut bad, send(port, "PUT /v1/ns/acme", JSON, create), "201", ["\"name\":\"acme\"", "\"permissions\":false", "2023-11-14T"])
+    expect(mut bad, send(port, "PUT /v1/ns/acme", JSON, create), "200", [])
+    expect(mut bad, send(port, "PUT /v1/ns/other", JSON, create), "404", ["namespace_not_found"])
+    expect(mut bad, send(port, "GET /v1/ns", JSON, ""), "200", ["{\"namespaces\":[\"acme\"]}"])
+    // Writing, and reading what was written.
+    let write = "{\"request_id\":\"write-00000000001\",\"operations\":[{\"op\":\"put\",\"record\":{\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"ann\"}},{\"op\":\"put\",\"record\":{\"kind\":\"entity\",\"type\":\"Company\",\"key\":\"acme\"}},{\"op\":\"put\",\"record\":{\"kind\":\"relation\",\"type\":\"works_at\",\"from\":\"Person/ann\",\"to\":\"Company/acme\"}}]}"
+    expect(mut bad, send(port, "POST /v1/ns/acme/write", JSON, write), "200", ["\"status\":\"committed\"", "\"seq\":2", "Person/ann"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/records/get", JSON, "{\"min_seq\":2,\"ids\":[\"Person/ann\",\"Person/bob\"]}"), "200", ["\"seq\":2", "\"key\":\"ann\"", ",null]"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/record?id=Company%2Facme", JSON, ""), "200", ["\"key\":\"acme\""])
+    expect(mut bad, send(port, "GET /v1/ns/acme/record?id=Company%2Fnone", JSON, ""), "404", ["not_found"])
+    // Import, with one line that fails.
+    let lines = "{\"kind\":\"passage\",\"type\":\"Doc\",\"key\":\"1\",\"text\":\"the supplier contract\"}\n{\"kind\":\"relation\",\"type\":\"mentions\",\"from\":\"Doc/1\",\"to\":\"Person/zoe\"}\nnot json\n"
+    expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001", LINES, lines), "400", ["line 3"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001&on_error=skip", LINES, lines), "200", ["\"lines\":3", "\"line\":2,\"code\":\"rule_violation\"", "\"line\":3,\"code\":\"bad_json\""])
+    expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"min_seq\":3,\"text\":\"supplier\",\"explain\":true}"), "200", ["\"id\":\"Doc/1\"", "\"found_by\":[{\"search\":\"text\",\"rank\":1", "\"complete\":true", "\"stages\":["])
+    expect(mut bad, send(port, "POST /v1/ns/acme/count", JSON, "{\"by\":\"@kind\"}"), "200", ["\"count\":4", "{\"value\":\"entity\",\"count\":2}"])
+    // A list in two pages.
+    let first = send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3}")
+    expect(mut bad, first, "200", ["\"next_cursor\":\"1.3."])
+    let from = (try first.find("1.3.")).ok() ?? 0
+    let cursor = first[from..first.len() - 2].clone()
+    expect(mut bad, send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3,\"cursor\":\"$cursor\"}"), "200", ["\"id\":\"Doc/1\"", "\"next_cursor\":null"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/records/list", JSON, "{\"cursor\":\"x\"}"), "400", ["bad_cursor"])
+    // What must be refused.
+    expect(mut bad, send(port, "POST /v1/ns/acme/search", "Authorization: Bearer secret\r\nContent-Type: text/plain\r\n", "{\"text\":\"a\"}"), "415", ["bad_content_type"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"txt\":\"a\"}"), "400", ["unknown_field"])
+    expect(mut bad, send(port, "GET /v1/ns/acme", "Authorization: Bearer looks\r\n", ""), "404", ["namespace_not_found"])
+    expect(mut bad, send(port, "PUT /v1/ns/blog", "Authorization: Bearer looks\r\nContent-Type: application/json\r\n", create), "403", ["\"details\":{\"right\":\"admin\"}"])
+    expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer looks\r\nX-Norma-Groups: a\r\n", ""), "403", ["caller_not_allowed"])
+    // A registered caller.
+    let known = send(port, "POST /v1/callers", JSON, "{\"user\":\"bob\",\"groups\":[\"x\"],\"rights\":[\"read\"]}")
+    expect(mut bad, known, "200", ["\"caller\":\"", "\"expires_in_s\":3600"])
+    let at = (try known.find("\"caller\":\"")).ok() ?? 0
+    let name = known[at + 10..at + 74].clone()
+    expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer secret\r\nX-Norma-Caller: $name\r\n", ""), "200", ["\"user\":\"bob\"", "\"rights\":[\"read\"]"])
+    expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer secret\r\nX-Norma-Caller: nobody\r\n", ""), "401", ["unknown_caller"])
+    bad
+}
+
+test "a client can create a namespace, write, read, search and list over HTTP" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, norma.core.Timer.Ticks,
+        norma.core.Blocks.Unused, norma.core.Ontologies.Unused, norma.core.Permissions.Unused, norma.core.TextIndex.Tiny, norma.core.VectorIndex.Unused, TinyControl.Memory,
+        norma.core.RecordIndex.Live, norma.core.GraphIndex.Live,
+    } {
+        let signals = std.sys.Signals.open([std.sys.Signal.Usr2])?
+        defer { signals.close() ?? () }
+        let (server, handle) = bind(config())?
+        defer http.ServerHandle.release(move handle)
+        let port = server.port()
+        let stopper = handle.share()
+        defer http.ServerHandle.release(move stopper)
+        let bad: Vec<str> = scope {
+            let talk = fork { let r = conversation(port); stopper.shutdown(); r }
+            let ended = try run(config(), move server, handle, signals)
+            let said = talk.join_ok()
+            if ended.is_err() { said.push("the server didn't end cleanly") }
+            said
+        }
+        assert (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
+    }
+}
+
+test "a server that would be open to everyone doesn't start" {
+    let c = config()
+    c.keys = []
+    assert (try c.check()).is_err()
+    c.development = true
+    assert (try c.check()).is_ok()
+    c.host = "0.0.0.0"
+    assert (try c.check()).is_err()
+    let d = config()
+    d.keys[0].namespaces = []
+    assert (try d.check()).is_err()
+}

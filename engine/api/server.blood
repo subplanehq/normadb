@@ -1,0 +1,292 @@
+/// The HTTP server: routes, who is calling, and an orderly end (docs/api.md, sections 1, 2 and 13).
+namespace norma.api
+
+pub struct ApiConfig {
+    /// An IPv4 address or `localhost`.
+    pub host: str = "127.0.0.1"
+    /// 0 lets the system choose.
+    pub port: u16 = 8080
+    pub keys: Vec<Key>
+    /// Requests need no key and have every right. Only on a loopback address and without keys.
+    pub development: bool = false
+    /// Files under `/ui/`. Empty if this server has no web interface.
+    pub ui: Vec<UiFile>
+    /// Requests that run at the same time.
+    pub workers: u64 = 8
+    /// Requests that may wait for their turn, running ones included. More are refused with `overloaded`.
+    pub waiting: u64 = 256
+    /// How long running requests may finish during a shutdown.
+    pub drain_ms: u64 = 30_000
+}
+
+pub fn ApiConfig.new(move keys: Vec<Key>) -> ApiConfig { ApiConfig { keys: move keys, ui: [] } }
+
+pub struct UiFile { pub name: str, pub content_type: str, pub bytes: Vec<u8> }
+
+/// Why the server didn't start or stopped early.
+@derive(Eq, Show)
+pub struct ServeError { pub why: str }
+
+pub const VERSION: str = "0.1.0"
+
+/// What a route needs. `None` stands for a route that any key may use.
+priv struct Route { method: http.Method, path: str, needs: Option<Right> }
+
+priv const ROUTES: [Route; 27] = [
+    Route { method: .Get, path: "/v1/me", needs: .None },
+    Route { method: .Post, path: "/v1/callers", needs: .None },
+    Route { method: .Get, path: "/v1/ns", needs: .Some(.Read) },
+    Route { method: .Get, path: "/v1/ns/{ns}", needs: .Some(.Read) },
+    Route { method: .Put, path: "/v1/ns/{ns}", needs: .Some(.Admin) },
+    Route { method: .Patch, path: "/v1/ns/{ns}", needs: .Some(.Admin) },
+    Route { method: .Post, path: "/v1/ns/{ns}/search", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/records/get", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/records/list", needs: .Some(.Read) },
+    Route { method: .Get, path: "/v1/ns/{ns}/record", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/neighbors", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/count", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/write", needs: .Some(.Write) },
+    Route { method: .Post, path: "/v1/ns/{ns}/import", needs: .Some(.Write) },
+    Route { method: .Get, path: "/v1/ns/{ns}/requests/{name}", needs: .Some(.Write) },
+    Route { method: .Get, path: "/v1/ns/{ns}/branches", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/branches", needs: .Some(.Branch) },
+    Route { method: .Get, path: "/v1/ns/{ns}/branches/{name}", needs: .Some(.Read) },
+    Route { method: .Delete, path: "/v1/ns/{ns}/branches/{name}", needs: .Some(.Branch) },
+    Route { method: .Get, path: "/v1/ns/{ns}/snapshots", needs: .Some(.Read) },
+    Route { method: .Post, path: "/v1/ns/{ns}/snapshots", needs: .Some(.Snapshot) },
+    Route { method: .Delete, path: "/v1/ns/{ns}/snapshots/{name}", needs: .Some(.Snapshot) },
+    Route { method: .Get, path: "/v1/ns/{ns}/ontology", needs: .Some(.Read) },
+    Route { method: .Put, path: "/v1/ns/{ns}/ontology", needs: .Some(.Ontology) },
+    Route { method: .Get, path: "/v1/health", needs: .None },
+    Route { method: .Get, path: "/v1/ready", needs: .None },
+    Route { method: .Get, path: "/v1/version", needs: .None },
+]
+
+/// Routes from here on need no key and are answered at once, so they work while every worker is busy.
+priv const OPEN_FROM: u64 = 24
+priv const UI: u32 = 100
+priv const UI_FILE: u32 = 101
+priv const UI_BARE: u32 = 102
+
+/// The body of `/v1/health` and its kind.
+priv fn open_answer(at: u64, ready: bool) -> http.Response {
+    if at == OPEN_FROM { return text_json(200, "{\"status\":\"ok\"}") }
+    if at == OPEN_FROM + 2 { return text_json(200, "{\"version\":\"$VERSION\",\"api\":1}") }
+    if ready { text_json(200, "{\"status\":\"ready\"}") } else { fault_response(norma.core.Fault.of(.ShuttingDown, "The server is shutting down.")) }
+}
+
+priv fn ui_file(all: [UiFile], name: str) -> http.Response {
+    for f in all {
+        if f.name != name { continue }
+        return http.Response.bytes(200, f.bytes.clone()).with_content_type(f.content_type)
+            .with_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "no-referrer").with_header("Cache-Control", "no-cache")
+    }
+    fault_response(norma.core.Fault.of(.NoRoute, "There is nothing at this address."))
+}
+
+/// What runs on the connection's own thread: routing and answers that need no storage.
+priv layer Front(ui: view ApiConfig, handle_of: view http.ServerHandle): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ROUTES.len() {
+            let plan: http.BodyPlan = if i >= OPEN_FROM { .Discard } else { .Worker { max_bytes: .Some(norma.core.BODY_MAX) } }
+            b.add_with_plan(ROUTES[i].method, ROUTES[i].path, i.to_u32(), plan)?
+        }
+        b.add_with_plan(.Get, "/ui", UI_BARE, .Discard)?
+        b.add_with_plan(.Get, "/ui/", UI, .Discard)?
+        b.add_with_plan(.Get, "/ui/{file}", UI_FILE, .Discard)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405 { return .Reply(fault_response(norma.core.Fault.of(.MethodNotAllowed, "This address doesn't take this method.")).with_header("Allow", req.allow)) }
+        if meta.route_id == UI_BARE { return .Reply(http.Response.empty(308).with_header("Location", "/ui/")) }
+        if meta.route_id == UI { return .Reply(ui_file(ui.ui, "index.html")) }
+        if meta.route_id == UI_FILE { return .Reply(ui_file(ui.ui, req.param(0) ?? "")) }
+        let at = meta.route_id.to_u64()
+        if at >= OPEN_FROM && at < ROUTES.len() { return .Reply(open_answer(at, handle_of.is_ready())) }
+        .Reply(fault_response(norma.core.Fault.of(.NoRoute, "There is nothing at this address.")))
+    }
+}
+
+/// In development mode a web page of another site could reach this server by a name that leads to this machine.
+priv fn is_local(host: str) -> bool {
+    let name = host.clone()
+    if (try host.find(":")).ok() is .Some(n) { name = host[..n].clone() }
+    name == "localhost" || name == "127.0.0.1"
+}
+
+/// The caller, and whether it may register others.
+priv fn caller_of(config: ApiConfig, req: http.Request) -> (Caller, bool) needs { Callers } fails { norma.core.Fault } {
+    let span = req.head.headers
+    let id = Identity.read(req.rx.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])?
+    let key: Key = if config.development {
+        if !is_local(req.header("Host") ?? "") { fail wrong(.BadKey, "Host", "Development mode answers only to localhost.") }
+        Key { name: "development", digest: [], rights: Rights.all(), namespaces: [EVERY], names_callers: true }
+    } else {
+        let .Some(i) = find_key(config.keys, id.authorization) else { fail norma.core.Fault.of(.BadKey, "The key is missing or not known.") }
+        config.keys[i].clone()
+    }
+    if id.caller is .Some(name) {
+        let .Some(who) = Callers.find(name) else { fail wrong(.UnknownCaller, "X-Norma-Caller", "This caller isn't registered here. Register it again.") }
+        return (identify_registered(key, id, who)?, key.names_callers)
+    }
+    (identify(key, id)?, key.names_callers)
+}
+
+/// A page of another site can send a body only as text or as a form without asking first, so the type must be exact.
+priv fn check_type(req: http.Request, wanted: str) fails { norma.core.Fault } {
+    let got = req.header("Content-Type") ?? ""
+    let end = (try got.find(";")).ok() ?? got.len()
+    if std.text.ascii_lower_str(got[..end].clone().trim()) != wanted { fail wrong(.BadContentType, "Content-Type", "Expected $wanted.") }
+}
+
+priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Response
+    needs {
+        Callers, norma.query.Snapshots, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        norma.core.VectorIndex, norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let (c, may_name) = caller_of(config, req)?
+    if ROUTES[route].needs is .Some(r) { c.needs(r)? }
+    let ns = req.param(0) ?? ""
+    let path = ROUTES[route].path.clone()
+    if path.starts_with("/v1/ns/") {
+        if !norma.core.is_name(ns) { fail wrong(.BadRequest, "ns", "Not a valid name.") }
+        if !c.covers(ns) { fail norma.core.Fault.of(.NamespaceNotFound, "there is no such namespace") }
+    }
+    let d = req.body_bytes()
+    let query = req.query()
+    let method = http.method_name(ROUTES[route].method)
+    if method == "POST" || method == "PUT" || method == "PATCH" { check_type(req, if path == "/v1/ns/{ns}/import" { "application/x-ndjson" } else { "application/json" })? }
+    let now = norma.query.ReadAt {}
+    match "$method $path" {
+        "GET /v1/me" => me(c),
+        "POST /v1/callers" => register_caller(c, may_name, d)?,
+        "GET /v1/ns" => namespaces(c)?,
+        "GET /v1/ns/{ns}" => text_json(200, on_root(ns, now) { r => .Ok(namespace_json(r, ns)) }?),
+        "PUT /v1/ns/{ns}" => create_namespace(ns, d)?,
+        "PATCH /v1/ns/{ns}" => change_namespace(ns, c, d)?,
+        "POST /v1/ns/{ns}/search" => search(ns, c, d)?,
+        "POST /v1/ns/{ns}/records/get" => records_get(ns, c, d)?,
+        "POST /v1/ns/{ns}/records/list" => records_list(ns, c, d)?,
+        "GET /v1/ns/{ns}/record" => record_one(ns, c, query)?,
+        "POST /v1/ns/{ns}/neighbors" => neighbors(ns, c, d)?,
+        "POST /v1/ns/{ns}/count" => count(ns, c, d)?,
+        "POST /v1/ns/{ns}/write" => write(ns, d)?,
+        "POST /v1/ns/{ns}/import" => import_lines(ns, query, d)?,
+        "GET /v1/ns/{ns}/requests/{name}" => request_state(ns, req.param(1) ?? "")?,
+        "GET /v1/ns/{ns}/branches" => text_json(200, on_root(ns, now) { r => .Ok(branches_json(r)) }?),
+        "POST /v1/ns/{ns}/branches" => create_branch(ns, c, d)?,
+        "GET /v1/ns/{ns}/branches/{name}" => { let name = req.param(1) ?? ""; text_json(200, on_root(ns, now) { r => try branch_json(r, name) }?) },
+        "DELETE /v1/ns/{ns}/branches/{name}" => drop_named(ns, c, query, .DropBranch { name: req.param(1) ?? "" })?,
+        "GET /v1/ns/{ns}/snapshots" => { let wall = norma.core.Timer.wall_ns(); text_json(200, on_root(ns, now) { r => .Ok(snapshots_json(r, wall)) }?) },
+        "POST /v1/ns/{ns}/snapshots" => create_snapshot(ns, c, d)?,
+        "DELETE /v1/ns/{ns}/snapshots/{name}" => drop_named(ns, c, query, .Release { name: req.param(1) ?? "" })?,
+        "GET /v1/ns/{ns}/ontology" => ontology(ns, query)?,
+        "PUT /v1/ns/{ns}/ontology" => set_ontology(ns, c, d)?,
+        _ => fail norma.core.Fault.of(.NoRoute, "There is nothing at this address."),
+    }
+}
+
+/// What runs on a worker: everything that may wait for storage.
+priv layer Work(move config: ApiConfig): http.WorkerHandler
+    needs {
+        Callers, norma.query.Snapshots, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        norma.core.VectorIndex, norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks,
+    }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let trace = norma.core.Timer.random().to_hex()
+        let r = answer(config, meta.route_id.to_u64(), req) catch { norma.core.Fault { code, message, field, violations } =>
+            fault_response(norma.core.Fault { code, message: message.clone(), field: field.clone(), violations: violations.clone() })
+        }
+        .Reply(r.with_header("X-Norma-Trace", trace).with_header("Cache-Control", "no-store"))
+    }
+}
+
+/// `127.0.0.1` or `localhost` as a number.
+priv fn address(host: str) -> Option<u32> {
+    if host == "localhost" { return .Some(http.LOOPBACK) }
+    let out: u32 = 0
+    let n: u64 = 0
+    for part in host.split(".") {
+        let x = (try std.num.parse_u64(part)).ok()?
+        if x > 255 { return .None }
+        out = (out << 8) | x.to_u32()
+        n += 1
+    }
+    if n == 4 { .Some(out) } else { .None }
+}
+
+priv fn stop(why: str) -> ServeError { ServeError { why: why.clone() } }
+
+pub fn ApiConfig.check(c: ApiConfig) -> u32 fails { ServeError } {
+    let .Some(a) = address(c.host) else { fail stop("${c.host} is not an IPv4 address") }
+    if c.development && (a >> 24) != 127 { fail stop("development mode needs a loopback address") }
+    if c.development && !c.keys.is_empty() { fail stop("development mode takes no keys") }
+    if !c.development && c.keys.is_empty() { fail stop("there is no key, so nobody could call the server") }
+    for k in c.keys {
+        if k.namespaces.is_empty() { fail stop("key ${k.name} names no namespace. Write \"*\" for all of them") }
+        if k.digest.len() != 32 { fail stop("key ${k.name} has no SHA-256 digest") }
+    }
+    a
+}
+
+/// Serves until one of `signals` arrives. Then it takes no more requests, lets the running ones finish and returns.
+pub fn serve(move config: ApiConfig, signals: std.sys.SignalWatcher)
+    needs {
+        norma.core.Writer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.VectorIndex,
+        norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
+    fails { ServeError }
+{
+    let (server, handle) = bind(config)?
+    defer http.ServerHandle.release(move handle)
+    run(move config, move server, handle, signals)?
+}
+
+fn bind(config: ApiConfig) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { ServeError } {
+    let addr = config.check()?
+    let conn = http.Config { max_body: norma.core.BODY_MAX }
+    http.BoundServer.bind(http.ServerConfig { addr, port: config.port, config: conn, drain_ms: config.drain_ms }) catch { std.sys.IoError { .. } => fail stop("port ${config.port} can't be opened") }
+}
+
+fn run(move config: ApiConfig, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher)
+    needs {
+        norma.core.Writer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.VectorIndex,
+        norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
+    fails { ServeError }
+{
+    let limits = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: config.waiting }, workers: config.workers, max_response_bytes: 67_108_864 }
+    let pool = http.WorkerPool.new(limits) catch { http.WorkerLimitExceeded { limit, .. } => { server.close(); fail stop("at most $limit workers fit") } }
+    defer http.WorkerPool.release(move pool)
+    let done = std.sync.Atomic.new<bool>(false)
+    let ended = false
+    provide { norma.query.Snapshots.Live(norma.query.LeaseRules {}), Callers.Live } {
+        provide { http.SseHub.None, Work(config.clone()) } {
+            scope {
+                let lane = fork { pool.run() }
+                let clock = fork { keep_fresh(done) }
+                provide { http.WorkerLane.FromPool(pool) } {
+                    provide { Front(config, handle), http.Ticker.None, http.PipeLane.None } {
+                        ended = try { server.run_on_signals(signals)?; true } catch { _ => false }
+                    }
+                }
+                done.store(true, .SeqCst)
+                pool.close()
+                lane.join_ok()
+                clock.join_ok()
+            }
+        }
+    }
+    if !ended { fail stop("the server stopped with an error") }
+}
+
+/// Looks for new commits in the background, so that queries rarely wait for one.
+priv fn keep_fresh(done: std.sync.Atomic<bool>) needs { norma.query.Snapshots, norma.core.Timer } {
+    while !done.load(.SeqCst) {
+        norma.query.Snapshots.tick()
+        norma.core.Timer.sleep_ns(200_000_000)
+    }
+}

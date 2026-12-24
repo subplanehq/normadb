@@ -1,0 +1,208 @@
+/// Writes the answers of reads (docs/api.md, sections 4, 5, 8, 9 and 13).
+namespace norma.api
+
+pub fn put_ref(mut w: std.json.Writer, s: norma.query.SnapshotRef) {
+    w.key("snapshot")
+    w.begin_object()
+    match s.branch { .Some(b) => w.field_str("branch", b), .None => w.field_null("branch") }
+    w.field_u64("seq", s.seq.n)
+    if s.name is .Some(n) { w.field_str("name", n) }
+    w.end_object()
+}
+
+priv fn put_ms(mut w: std.json.Writer, ns: i64) { w.field_f64("took_ms", (ns / 1000).to_f64() / 1000.0) }
+
+priv fn search_name(s: norma.query.Search) -> str {
+    match s { .Text => "text", .Vector => "vector", .Sparse => "sparse", .Alias => "alias", .Graph => "graph", .MaxSim => "maxsim" }
+}
+
+priv fn warning_text(code: str) -> str {
+    if code == "relations_limit" { "The graph step read 100,000 relations and stopped. Narrow it with `relations` or a filter." }
+    else if code == "intermediates_limit" { "The first hop reached more nodes than `intermediates` allows." }
+    else if code == "neighborhood_limit" { "PageRank covered only the nearest part of the graph." }
+    else if code == "no_acl" { "A record without an access list is hidden from everyone." }
+    else { "" }
+}
+
+pub fn put_warnings(mut w: std.json.Writer, codes: [str]) {
+    w.key("warnings")
+    w.begin_array()
+    for c in codes { w.begin_object(); w.field_str("code", c); w.field_str("message", warning_text(c)); w.end_object() }
+    w.end_array()
+}
+
+priv fn put_paths(mut w: std.json.Writer, all: [norma.query.Path]) {
+    w.key("paths")
+    w.begin_array()
+    for p in all {
+        w.begin_object()
+        w.field_f64("score", p.score)
+        w.field_bool("implied", p.implied)
+        w.key("steps")
+        w.begin_array()
+        for s in p.steps {
+            w.begin_object()
+            w.field_str("from", s.from.text())
+            w.field_str("relation", s.relation.text())
+            w.field_str("type", match norma.core.RelationKey.of(s.relation) { .Some(k) => k.type_name.clone(), .None => "" })
+            w.field_str("to", s.to.text())
+            w.field_bool("backwards", s.backwards)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// A score of words says something about hidden records, if the word statistics count those.
+priv fn shows(f: norma.query.FoundBy, scores: bool) -> bool { scores || f.search != .Text }
+
+priv fn put_evidence(mut w: std.json.Writer, f: norma.query.Found, scores: bool) {
+    w.key("evidence")
+    w.begin_object()
+    w.key("found_by")
+    w.begin_array()
+    for x in f.found_by {
+        w.begin_object()
+        w.field_str("search", search_name(x.search))
+        if !x.space.is_empty() { w.field_str("space", x.space) }
+        w.field_u64("rank", x.rank.to_u64())
+        if shows(x, scores) { w.field_f64("score", x.score) }
+        w.end_object()
+    }
+    w.end_array()
+    put_paths(mut w, f.paths)
+    put_meta(mut w, f.record.meta)
+    if f.restored { w.field_str("restored_from", "deleted") }
+    w.end_object()
+}
+
+priv fn put_explain(mut w: std.json.Writer, a: norma.query.SearchAnswer) {
+    w.key("explain")
+    w.begin_object()
+    w.key("plan")
+    w.begin_object()
+    w.field_str("vector", match a.plan.vector { .None => "none", .Scan => "scan", .Clusters => "clusters" })
+    match a.plan.permitted { .Some(n) => w.field_u64("permitted", n), .None => w.field_str("permitted", "over 10,000") }
+    w.field_str("text", if a.plan.text { "skip" } else { "none" })
+    w.field_u64("shards", a.plan.shards)
+    w.end_object()
+    w.key("stages")
+    w.begin_array()
+    for s in a.stages {
+        w.begin_object()
+        w.field_str("name", s.name)
+        put_ms(mut w, s.took_ns)
+        if s.candidates is .Some(n) { w.field_u64("candidates", n) }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("hits")
+    w.begin_array()
+    for f in a.results {
+        w.begin_object()
+        w.field_str("id", f.record.id.text())
+        w.key("parts")
+        w.begin_array()
+        for x in f.found_by {
+            w.begin_object()
+            w.field_str("search", search_name(x.search))
+            w.field_u64("rank", x.rank.to_u64())
+            if shows(x, a.show_scores) { w.field_f64("raw", x.score) }
+            w.field_f64("contribution", x.added)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn search_json(a: norma.query.SearchAnswer, r: norma.query.SearchRequest, took_ns: i64) -> str {
+    let w = std.json.Writer.new()
+    // Documents and linked entities are shown whole, but without what makes a result large.
+    let beside = norma.query.Include { vectors: false, ..r.include.clone() }
+    w.begin_object()
+    put_ref(mut w, a.snapshot)
+    w.key("results")
+    w.begin_array()
+    for f in a.results {
+        w.begin_object()
+        w.field_str("id", f.record.id.text())
+        w.field_f64("score", f.score)
+        w.key("record")
+        put_record(mut w, f.record, r.include)
+        if r.include.evidence { put_evidence(mut w, f, a.show_scores) }
+        if f.parent is .Some(p) { w.key("parent"); put_record(mut w, p, beside) }
+        if f.linked.len() > 0 {
+            w.key("linked")
+            w.begin_array()
+            for (relation, x) in f.linked { w.begin_object(); w.field_str("relation", relation); w.key("record"); put_record(mut w, x, beside); w.end_object() }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("complete", a.warnings.is_empty())
+    put_warnings(mut w, a.warnings)
+    put_ms(mut w, took_ns)
+    if r.explain { put_explain(mut w, a) }
+    w.end_object()
+    w.finish()
+}
+
+/// `next_cursor`, which is `null` on the last page.
+pub fn put_next(mut w: std.json.Writer, cursor: Option<str>) {
+    match cursor { .Some(c) => w.field_str("next_cursor", c), .None => w.field_null("next_cursor") }
+}
+
+pub fn put_branch(mut w: std.json.Writer, b: norma.core.Branch, all: [norma.core.Branch]) {
+    w.begin_object()
+    w.field_str("name", b.name)
+    let parent: Option<str> = .None
+    if b.parent is .Some(no) { for x in all { if x.no == no { parent = .Some(x.name.clone()) } } }
+    match parent { .Some(p) => w.field_str("parent", p), .None => w.field_null("parent") }
+    w.field_str("created_at", time_text(b.created / 1000))
+    w.field_u64("seq", b.head.n)
+    w.field_u64("version", b.content.n)
+    w.end_object()
+}
+
+pub fn put_retained(mut w: std.json.Writer, r: norma.core.Retained, all: [norma.core.Branch]) {
+    w.begin_object()
+    w.field_str("name", r.name)
+    let branch: Option<str> = .None
+    for x in all { if x.no == r.branch { branch = .Some(x.name.clone()) } }
+    match branch { .Some(b) => w.field_str("branch", b), .None => w.field_null("branch") }
+    w.field_u64("seq", r.seq.n)
+    w.field_str("created_at", time_text(r.created / 1000))
+    match r.expires { .Some(t) => w.field_str("expires_at", time_text(t / 1000)), .None => w.field_null("expires_at") }
+    w.end_object()
+}
+
+pub fn put_namespace(mut w: std.json.Writer, name: str, root: norma.core.Root) {
+    w.begin_object()
+    w.field_str("name", name)
+    let created: i64 = 0
+    for b in root.branches.here() { if b.no == norma.core.MAIN { created = b.created } }
+    w.field_str("created_at", time_text(created / 1000))
+    w.field_u64("seq", root.seq.n)
+    w.field_bool("permissions", root.settings.uses_acls)
+    w.field_bool("strict_bm25", root.settings.strict_bm25)
+    w.key("vector_spaces")
+    w.begin_array()
+    for s in root.settings.spaces {
+        w.begin_object()
+        w.field_str("name", s.name)
+        w.field_str("kind", match s.kind { .Dense => "dense", .Sparse => "sparse", .Multi => "multi" })
+        if s.kind != .Sparse {
+            w.field_u64("dimensions", s.dimensions.to_u64())
+            w.field_str("distance", match s.distance { .Cosine => "cosine", .Dot => "dot", .L2 => "l2" })
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

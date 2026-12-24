@@ -1,0 +1,301 @@
+/// Requests that only read (docs/api.md, sections 4, 5, 8, 9, 12 and 13).
+namespace norma.api
+
+priv const READ_MS: u64 = 10_000
+
+/// Runs one step on the snapshot that a request asks for, and makes sure that the answer is still allowed to leave.
+priv fn on_snapshot<R>(ns: str, at: norma.query.ReadAt, deadline_ms: u64, f: (norma.query.Snapshot, norma.core.Deadline) -> Result<R, norma.core.Fault> from { f }) -> R
+    needs { norma.query.Snapshots, norma.core.Timer } fails { norma.core.Fault }
+{
+    let o = norma.query.Snapshots.open(ns, at, deadline_ms.to_i64() * 1_000_000)?
+    let pin = o.pin
+    let r: Result<R, norma.core.Fault> = Shared.with(o.snapshot) { s => f(s, pin.deadline()) }
+    o.close()
+    // First, because a step that ran out of time can't tell whose limit it was.
+    pin.finish()?
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+priv fn json(status: u16, move w: std.json.Writer) -> http.Response { http.Response.text(status, w.finish()).with_content_type("application/json") }
+
+priv fn put_records(mut w: std.json.Writer, records: [Option<norma.core.Record>], include: norma.query.Include) {
+    w.key("records")
+    w.begin_array()
+    for r in records { match r { .Some(x) => put_record(mut w, x, include), .None => w.null() } }
+    w.end_array()
+}
+
+fn search(ns: str, c: Caller, d: [u8]) -> http.Response
+    needs {
+        norma.query.Snapshots, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        norma.core.VectorIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks,
+    }
+    fails { norma.core.Fault }
+{
+    let began = norma.core.Timer.now_ns()
+    let r = read_search(d)?
+    let a = on_snapshot(ns, r.at, r.deadline_ms) { s, deadline => try norma.query.search(s, c.groups.clone(), r, deadline) }?
+    http.Response.text(200, search_json(a, r, norma.core.Timer.now_ns() - began)).with_content_type("application/json")
+}
+
+fn records_get(ns: str, c: Caller, d: [u8]) -> http.Response
+    needs { norma.query.Snapshots, norma.core.RecordIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, with_at(["ids", "include"]))?
+    let at = read_at(m, d)?
+    at.check()?
+    let ids = m.must(d, "ids")?.ids(d, 1000)?
+    let include = read_include(m.take(d, "include"), d)?
+    let got = on_snapshot(ns, at, READ_MS) { s, deadline => try norma.query.read_records(s, c.groups.clone(), ids, include.vectors, deadline) }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_ref(mut w, got.snapshot)
+    put_records(mut w, got.records, include)
+    w.end_object()
+    json(200, move w)
+}
+
+fn record_one(ns: str, c: Caller, query: [u8]) -> http.Response
+    needs { norma.query.Snapshots, norma.core.RecordIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let known = with_at(["id"])
+    let p = Params.read(query, known)?
+    let at = p.read_at()?
+    let .Some(id) = norma.core.PublicId.parse(p.must("id")?) else { fail wrong(.BadId, "id", "not a valid record ID") }
+    let ids: Vec<norma.core.PublicId> = [id]
+    let got = on_snapshot(ns, at, READ_MS) { s, deadline => try norma.query.read_records(s, c.groups.clone(), ids, false, deadline) }?
+    let .Some(r) = got.records[0].clone() else { fail norma.core.Fault.of(.NotFound, "there is no such record") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_ref(mut w, got.snapshot)
+    w.key("record")
+    put_record(mut w, r, norma.query.Include {})
+    w.end_object()
+    json(200, move w)
+}
+
+/// The fields that `list`, `count` and `exports` share.
+priv fn read_selection(m: Members, d: [u8]) -> norma.query.Selection fails { norma.core.Fault } {
+    let x = norma.query.Selection { types: texts(m.take(d, "types"), d, 100)? }
+    if m.take(d, "kinds") is .Some(p) { x.kinds = read_kinds(.Some(p), d)? }
+    if m.take(d, "filter") is .Some(p) {
+        let f = read_filter(p, d, FILTER_DEPTH)?
+        norma.query.check_filter(f)?
+        x.filter = .Some(f)
+    }
+    if m.take(d, "valid_at") is .Some(p) { x.valid_at = .Some(p.time(d)?) }
+    x
+}
+
+/// A later page reads the commit that the first one read.
+priv fn follow_cursor(mut at: norma.query.ReadAt, cursor: Option<Place>, d: [u8], count: u64) -> Option<Vec<u64>> fails { norma.core.Fault } {
+    let .Some(p) = cursor else { return .None }
+    let (seq, numbers) = read_cursor(p.text(d)?, count)?
+    at.at_seq = .Some(seq)
+    at.min_seq = .None
+    at.latest = false
+    .Some(numbers)
+}
+
+fn records_list(ns: str, c: Caller, d: [u8]) -> http.Response
+    needs { norma.query.Snapshots, norma.core.Ontologies, norma.core.RecordIndex, norma.core.TextIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, with_at(["types", "kinds", "filter", "valid_at", "limit", "cursor", "include"]))?
+    let at = read_at(m, d)?
+    let after: Option<norma.core.RecNo> = match follow_cursor(mut at, m.take(d, "cursor"), d, 1)? { .Some(n) => .Some(norma.core.RecNo.of(n[0])), .None => .None }
+    at.check()?
+    let x = read_selection(m, d)?
+    let limit = small(m, d, "limit", 100)?.to_u64()
+    if limit < 1 || limit > 1000 { fail wrong(.LimitExceeded, "limit", "1 to 1,000") }
+    let include = read_include(m.take(d, "include"), d)?
+    let page = on_snapshot(ns, at, READ_MS) { s, deadline => try norma.query.list(s, c.groups.clone(), x, after, limit, include.vectors, deadline) }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_ref(mut w, page.snapshot)
+    w.key("records")
+    w.begin_array()
+    for r in page.records { put_record(mut w, r, include) }
+    w.end_array()
+    put_next(mut w, match page.next { .Some(r) => .Some(cursor_text(page.snapshot.seq, [r.n])), .None => .None })
+    w.end_object()
+    json(200, move w)
+}
+
+fn count(ns: str, c: Caller, d: [u8]) -> http.Response
+    needs { norma.query.Snapshots, norma.core.Ontologies, norma.core.RecordIndex, norma.core.TextIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, with_at(["types", "kinds", "filter", "valid_at", "by"]))?
+    let at = read_at(m, d)?
+    at.check()?
+    let x = read_selection(m, d)?
+    let by: Option<str> = match m.take(d, "by") { .Some(p) => .Some(p.text(d)?), .None => .None }
+    let got = on_snapshot(ns, at, READ_MS) { s, deadline => try norma.query.count(s, c.groups.clone(), x, by, deadline) }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_ref(mut w, got.snapshot)
+    w.field_u64("count", got.count)
+    if by is .Some(_) {
+        w.key("groups")
+        w.begin_array()
+        for (v, n) in got.groups { w.begin_object(); w.key("value"); put_value(mut w, v); w.field_u64("count", n); w.end_object() }
+        w.end_array()
+    }
+    w.end_object()
+    json(200, move w)
+}
+
+fn neighbors(ns: str, c: Caller, d: [u8]) -> http.Response
+    needs { norma.query.Snapshots, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, with_at(["id", "relations", "valid_at", "limit", "cursor", "include"]))?
+    let at = read_at(m, d)?
+    let skip: u64 = 0
+    let only: Option<norma.core.Step> = .None
+    if follow_cursor(mut at, m.take(d, "cursor"), d, 3)? is .Some(n) {
+        if n[0] > 0xffff_ffff || n[1] > 1 || n[2] > norma.query.NEIGHBOURS_MAX { fail wrong(.BadCursor, "cursor", "This cursor can't be read.") }
+        only = .Some(norma.core.Step { relation: norma.core.RelationNo { n: n[0].to_u32() }, reverse: n[1] == 1 })
+        skip = n[2]
+    }
+    at.check()?
+    let id = m.must(d, "id")?.node(d)?
+    let names = read_relations(m.take(d, "relations"), d)?
+    let valid: Option<i64> = match m.take(d, "valid_at") { .Some(p) => .Some(p.time(d)?), .None => .None }
+    let limit = small(m, d, "limit", 20)?.to_u64()
+    if limit < 1 || limit > 200 { fail wrong(.LimitExceeded, "limit", "1 to 200") }
+    let include = read_include(m.take(d, "include"), d)?
+    let got = on_snapshot(ns, at, READ_MS) { s, deadline => try norma.query.neighbors(s, c.groups.clone(), id, names, only, skip, limit, valid, deadline) }?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_ref(mut w, got.snapshot)
+    w.key("node")
+    put_record(mut w, got.node, include)
+    w.key("groups")
+    w.begin_array()
+    for g in got.groups {
+        w.begin_object()
+        w.field_str("type", g.type_name)
+        w.field_bool("backwards", g.backwards)
+        w.field_u64("total", g.total)
+        w.key("items")
+        w.begin_array()
+        for (relation, x) in g.items { w.begin_object(); w.key("relation"); put_record(mut w, relation, include); w.key("record"); put_record(mut w, x, include); w.end_object() }
+        w.end_array()
+        let next = skip + limit
+        let more = g.total > next && next < norma.query.NEIGHBOURS_MAX
+        put_next(mut w, if more { .Some(cursor_text(got.snapshot.seq, [g.step.relation.n.to_u64(), if g.step.reverse { 1 } else { 0 }, next])) } else { .None })
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json(200, move w)
+}
+
+/// Runs one step on the newest root, as `at` asks for it.
+priv fn on_root<R>(ns: str, at: norma.query.ReadAt, f: norma.core.Root -> Result<R, norma.core.Fault> from { f }) -> R needs { norma.query.Snapshots } fails { norma.core.Fault } {
+    let root = norma.query.Snapshots.root(ns, at)?
+    let r: Result<R, norma.core.Fault> = Shared.with(root) { x => f(x.root) }
+    Shared.release(move root)
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+/// A root that shows what this commit did.
+priv fn after(seq: norma.core.Seq) -> norma.query.ReadAt { norma.query.ReadAt { min_seq: .Some(seq) } }
+
+priv fn branches_json(root: norma.core.Root) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("branches")
+    w.begin_array()
+    for b in root.branches.here() { put_branch(mut w, b, root.branches.here()) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn branch_json(root: norma.core.Root, name: str) -> str fails { norma.core.Fault } {
+    for b in root.branches.here() {
+        if b.name == name { let w = std.json.Writer.new(); put_branch(mut w, b, root.branches.here()); return w.finish() }
+    }
+    fail norma.core.Fault.of(.BranchNotFound, "no branch has this name")
+}
+
+priv fn snapshots_json(root: norma.core.Root, now: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("snapshots")
+    w.begin_array()
+    for s in root.retained.here() { if s.expires is .Some(t) { if t <= now { continue } }; put_retained(mut w, s, root.branches.here()) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn retained_json(root: norma.core.Root, name: str) -> str fails { norma.core.Fault } {
+    for s in root.retained.here() {
+        if s.name == name { let w = std.json.Writer.new(); put_retained(mut w, s, root.branches.here()); return w.finish() }
+    }
+    fail norma.core.Fault.of(.SnapshotNotFound, "no snapshot has this name")
+}
+
+priv fn namespace_json(root: norma.core.Root, ns: str) -> str { let w = std.json.Writer.new(); put_namespace(mut w, ns, root); w.finish() }
+
+priv fn text_json(status: u16, move body: str) -> http.Response { http.Response.text(status, move body).with_content_type("application/json") }
+
+/// Every namespace has one object `<name>/root`. After each one found, the listing jumps past everything else of it.
+fn namespaces(c: Caller) -> http.Response needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("namespaces")
+    w.begin_array()
+    let at = ""
+    loop {
+        let page = norma.core.ObjectStore.list("", at, 1) catch { _ => fail norma.core.Fault.of(.StorageUnavailable, "the storage can't be reached") }
+        if page.items.is_empty() { break }
+        let key = page.items[0].key.clone()
+        let slash = (try key.find("/")).ok() ?? key.len()
+        let name = key[..slash].clone()
+        // `0` is the byte after `/`, so this sorts after every object of the namespace and before the next one.
+        at = "${name}0"
+        if !norma.core.is_name(name) || !c.covers(name) { continue }
+        // Objects without a root are a namespace that was never finished, or the storage check's scratch.
+        let there = try { let _ = norma.core.ObjectStore.head(norma.core.root_key(name))?; true } catch { _ => false }
+        if there { w.str(name) }
+    }
+    w.end_array()
+    w.end_object()
+    json(200, move w)
+}
+
+fn ontology(ns: str, query: [u8]) -> http.Response needs { norma.query.Snapshots, norma.core.Ontologies, norma.core.Timer } fails { norma.core.Fault } {
+    let known = with_at([])
+    let at = Params.read(query, known)?.read_at()?
+    text_json(200, on_snapshot(ns, at, READ_MS) { s, _ => try ontology_json(s) }?)
+}
+
+priv fn ontology_json(s: norma.query.Snapshot) -> str needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_ref(mut w, s.reference())
+    w.field_u64("version", s.state.manifest.ontology_version())
+    match s.state.manifest.ontology {
+        .Some(o) => {
+            let source = norma.query.told(try norma.core.Ontologies.source(s.ns, o))?
+            let compiled = norma.query.told(try norma.core.Ontologies.describe(s.ns, o))?
+            w.field_str("source", source)
+            try { w.field_raw("compiled", compiled)? } catch { _ => fail norma.core.Fault.of(.Internal, "the ontology can't be shown") }
+        },
+        .None => {
+            w.field_str("source", "")
+            w.key("compiled")
+            w.begin_object()
+            w.field_str("name", "")
+            for part in ["entities", "passages", "relations"] { w.key(part); w.begin_array(); w.end_array() }
+            w.end_object()
+        },
+    }
+    w.end_object()
+    w.finish()
+}

@@ -70,6 +70,7 @@ priv fn halves(row: norma.core.Row, r: norma.core.Record, mut main: buf<u8>, mut
     bind.Pack.pack(r.meta, mut main)
     bind.Pack.pack(r.acl, mut main)
     bind.Pack.pack(StoredVectors { dense: [], sparse: [], tokens: [] }, mut main)
+    bind.Pack.pack(r.same_as, mut main)
     if r.vectors.is_empty() && r.sparse.is_empty() && r.tokens.is_empty() { return }
     bind.Pack.pack(r.vectors, mut heavy)
     bind.Pack.pack(r.sparse, mut heavy)

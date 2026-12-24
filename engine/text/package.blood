@@ -1,0 +1,9 @@
+/// Text, sparse vectors, filters and MaxSim. It has no capabilities.
+Package {
+    name: "norma.text"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "norma.core", source: .Path { path: "../core" } }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

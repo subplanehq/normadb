@@ -1,0 +1,105 @@
+namespace norma.text
+
+pub const FAR: norma.core.Deadline = norma.core.Deadline { at_ns: 9000000000000000000 }
+
+/// Everything a search needs, computed by plain loops. `must` are groups of words of which one has
+/// to occur, and `row` are words that have to follow each other.
+priv struct Plain { words: Vec<u8>, must: Vec<Vec<u8>>, row: Vec<u8>, m: Bm25, k: u64 }
+
+priv fn still_live(scope: norma.core.Scope, masked: norma.core.RecordSet, r: norma.core.RecNo) -> bool { !masked.contains(r) && !scope.acls().tail().contains(r) }
+
+priv fn plain_search(c: Corpus, q: Plain, scope: norma.core.Scope, masked: norma.core.RecordSet) -> Vec<Found> {
+    let st = FieldStats { docs: 0, tokens: 0 }
+    let df: Vec<u64> = Vec.filled(q.words.len(), 0)
+    for r in 0..c.docs.len() {
+        if c.docs[r].len() == 0 || !still_live(scope, masked, rec_of(r)) || scope.node(rec_of(r)) is .None { continue }
+        st.docs += 1
+        st.tokens += c.docs[r].len()
+        for i in 0..q.words.len() { if c.docs[r].contains(q.words[i]) { df[i] += 1 } }
+    }
+    let top = Top.new(q.k)
+    let weights: Vec<Weights> = []
+    for n in df { weights.push(Weights.text(q.m, st, text_most(q.m, st, n, 1.0) * 262144.0)) }
+    for r in 0..c.docs.len() {
+        let .Some(seen) = scope.fresh(rec_of(r)) else { continue }
+        if !still_live(scope, masked, rec_of(r)) { continue }
+        let score: u32 = 0
+        for i in 0..q.words.len() {
+            let tf: u32 = 0
+            for y in c.docs[r] { if y == q.words[i] { tf += 1 } }
+            if tf > 0 { score += weights[i].of(text_impact(tf, c.docs[r].len().to_u32())) }
+        }
+        for g in q.must { if !g.any({ x => c.docs[r].contains(x) }) { score = 0 } }
+        if q.row.len() > 0 {
+            let found = false
+            for i in 0..c.docs[r].len() {
+                if i + q.row.len() <= c.docs[r].len() && std.slice.eq(c.docs[r].view_of()[i..i + q.row.len()], q.row) { found = true }
+            }
+            if !found { score = 0 }
+        }
+        if score > 0 { top.offer(Found { score, rec: seen }) }
+    }
+    top.sorted()
+}
+
+test "skipping finds exactly what scoring everything finds" (seed: u64) {
+    provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } {
+        let t = std.tape.fresh(seed)
+        for _ in 0..12 {
+            // Small vocabularies make common words, and long runs make bitmaps.
+            let c = random_corpus(mut t, [40u64, 700, 6000][t.pick(3)], [3u64, 25, 120][t.pick(3)])
+            let bytes = c.part([10u64, 100, 100000][t.pick(3)])
+            let p = TextPart.of(bytes)?
+            let folded = norma.core.AclColumn.new()
+            for r in 0..c.docs.len() { folded.set(rec_of(r), norma.core.AclNo { n: c.acl[r] }) }
+            for _ in 0..12 {
+                let words = norma.core.AclSet.from_words([t.pick(4294967296) | t.pick(4294967296) << 32, t.pick(64)])
+                let hidden = norma.core.RecordSet.new()
+                let masked = norma.core.RecordSet.new()
+                let tail = norma.core.TailAcls.new()
+                for _ in 0..t.pick(30) { let _ = hidden.insert(rec_of(t.pick(c.docs.len()))) }
+                for _ in 0..t.pick(30) { let _ = masked.insert(rec_of(t.pick(c.docs.len()))) }
+                for _ in 0..t.pick(30) { tail.put(rec_of(t.pick(c.docs.len())), norma.core.AclNo { n: 1 + t.pick(70).to_u32() }, true) }
+                let only = norma.core.RecordSet.new()
+                for r in 0..c.docs.len() { if t.bool() { let _ = only.insert(rec_of(r)) } }
+                // What today's lists say, for an old snapshot.
+                let today = norma.core.AclColumn.new()
+                for r in 0..c.docs.len() { today.set(rec_of(r), norma.core.AclNo { n: if t.pick(9) == 0 { 3 } else { c.acl[r] } }) }
+                let nothing = norma.core.TailAcls.new()
+                let gone_acls = norma.core.LastAcls.new()
+                let acls = norma.core.Acls.of(folded, tail)
+                let now = norma.core.Today.of(acls, norma.core.Acls.of(today, nothing), gone_acls, 1)
+                let who: Option<view norma.core.AclSet> = if t.pick(4) == 0 { .None } else { .Some(words) }
+                let scope = if t.pick(4) == 0 { norma.core.Scope.past(who, acls, now, hidden) } else { norma.core.Scope.head(who, acls, hidden) }
+                if t.bool() { scope = scope.with_only(only) }
+
+                let q = Plain { words: [], must: [], row: [], m: Bm25 { k1: t.pick(3000).to_f64() / 1000.0, b: t.pick(1001).to_f64() / 1000.0 }, k: [1u64, 3, 10, 100][t.pick(4)] }
+                for _ in 0..1 + t.pick(6) { let x = t.pick(120).to_u8(); if p.find([x + 97]) is .Some(_) && !q.words.contains(x) { q.words.push(x) } }
+                let wanted = Wanted { terms: [], weights: [], groups: [], phrases: [], spots: [], split: if t.bool() { Split { postings: 1, windows: 1 } } else { Split {} } }
+                for x in q.words { if p.find([x + 97]) is .Some(i) { wanted.terms.push(p.term_at(i)) } }
+                let n = strict_counts(p, wanted.terms, scope, p.gone(scope, masked), masked, FAR)?
+                let st = FieldStats { docs: n.docs, tokens: n.tokens }
+                for d in n.df { wanted.weights.push(Weights.text(q.m, st, text_most(q.m, st, d, 1.0) * 262144.0)) }
+                // Some queries need several words, or a phrase.
+                if t.pick(3) == 0 {
+                    for _ in 0..1 + t.pick(2) {
+                        let g: Vec<u64> = []
+                        let same: Vec<u8> = []
+                        for i in 0..q.words.len() { if t.bool() { g.push(i); same.push(q.words[i]) } }
+                        if g.len() > 0 { wanted.groups.push(move g); q.must.push(move same) }
+                    }
+                    if t.bool() && q.words.len() > 0 {
+                        let way: Vec<u64> = []
+                        for _ in 0..2 + t.pick(2) { let i = t.pick(q.words.len()); way.push(i); q.row.push(q.words[i]); wanted.groups.push([i]) }
+                        wanted.phrases.push(Phrase { ways: [move way] })
+                        let d = PartDirectory.open(bytes)?.spots(0)
+                        for x in q.words { if p.find([x + 97]) is .Some(i) { if p.spots_at(bytes.view_of()[d.at..d.at + d.len], i) is .Some(s) { wanted.spots.push(s) } } }
+                    }
+                }
+                let top = Top.new(q.k)
+                for x in search(p, wanted, scope, masked, FAR, top)? { top.offer(x) }
+                std.test.assert_eq("seed $seed", top.sorted(), plain_search(c, q, scope, masked))
+            }
+        }
+    }
+}
