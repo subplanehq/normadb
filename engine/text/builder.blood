@@ -1,7 +1,5 @@
-/// Builds and merges the parts of this area. The functions are pure: bytes in, bytes out.
 namespace norma.text
 
-/// A built part, before the worker names it.
 priv fn built(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, recs: [u64], directory: u64, move bytes: Vec<u8>, text: norma.core.TextTotals) -> norma.core.BuiltPart {
     let head = norma.core.Section { at: 0, len: directory, crc: std.hash.crc32(bytes.view_of()[0..directory]) }
     norma.core.BuiltPart {
@@ -10,8 +8,6 @@ priv fn built(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: str, 
     }
 }
 
-/// Turns rows into parts of one kind. `key` protects against texts made to be slow, and doesn't change
-/// the result.
 pub fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], settings: norma.core.Settings, key: norma.core.Id128) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
     let out: Vec<norma.core.BuiltPart> = []
     match kind {
@@ -63,7 +59,6 @@ priv fn push_part(kind: norma.core.PartKind, shard: norma.core.ShardNo, space: s
     out.push(built(kind, shard, space, recs, HEADER, move bytes, text))
 }
 
-/// Merges parts of one kind and drops their dead rows. Parts of different spaces stay apart.
 pub fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
     let out: Vec<norma.core.BuiltPart> = []
     if !(kind is .Text | .Sparse | .Tokens | .Filters) { fail .WrongKind }
@@ -82,21 +77,17 @@ pub fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norm
     out
 }
 
-/// The payload of an input part: everything from its directory on.
 priv fn payload(x: norma.core.PartInput) -> [u8] from { x } fails { norma.core.BuildError } {
     if x.part.directory.at > x.bytes.len() { fail .Damaged(damaged("directory range")) }
     x.bytes.view_of()[x.part.directory.at..x.bytes.len()]
 }
 
-/// The live records of several parts in rising order, and where each part's records go.
 priv struct Union { recs: Vec<u64>, from: Vec<(u32, u32)>, to: Vec<Vec<u32>> }
 
 priv const DEAD: u32 = 4294967295
 
-/// Borrowed bytes, for lists of them.
 priv struct Bare { bytes: [u8] }
 
-/// `recs[i]` are the record numbers of input `mine[i]`, ascending.
 priv fn unite(recs: [Vec<u64>], inputs: [norma.core.PartInput], mine: [u64]) -> Union fails { norma.core.BuildError } {
     let u = Union { recs: [], from: [], to: [] }
     let at: Vec<u64> = Vec.filled(recs.len, 0)
@@ -117,7 +108,6 @@ priv fn unite(recs: [Vec<u64>], inputs: [norma.core.PartInput], mine: [u64]) -> 
     u
 }
 
-/// One posting on its way into a new part.
 @derive(Copy)
 priv struct Moving { rec: u32, imp: u16, who: u32, from: u64, to: u64 }
 
@@ -158,7 +148,6 @@ priv fn merge_postings(kind: norma.core.PartKind, shard: norma.core.ShardNo, spa
     let places = Spots.new()
     let buf: [u32; 128] = [0; 128]
     loop {
-        // The next name in any part.
         let next: Option<[u8]> = .None
         for i in 0..parts.len() {
             if at[i] == parts[i].terms { continue }

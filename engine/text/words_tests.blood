@@ -15,7 +15,6 @@ priv fn words(text: str) -> Vec<str> {
 test "text is cut into words" {
     assert words("Who approved the Q3 supplier-contract?") == ["who", "approved", "the", "q3", "supplier", "contract"]
     assert words("Müller’s café, José's Øre and Straße") == ["muller", "cafe", "jose", "ore", "and", "strasse"]
-    // The same letters, once as one character and once with a combining accent.
     assert words("caf\u{e9} \u{439}") == words("cafe\u{301} \u{438}\u{306}")
     assert words("ΆΣΟΣ") == words("ασος")
     assert words("東京タワー 2025年") == ["東", "京", "タ", "ワ", "ー", "2025", "年"]

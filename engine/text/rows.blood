@@ -1,7 +1,5 @@
-/// What the text area reads from a record, the same way for folded parts and for the tail.
 namespace norma.text
 
-/// A text of a record, and the field that it belongs to.
 pub struct FieldText { pub field: [u8], pub text: [u8] }
 
 /// All searchable texts. Relations have none. Every string property is here, because a part doesn't
@@ -20,13 +18,11 @@ pub fn texts_of(r: norma.core.Record) -> Vec<FieldText> from { r } {
     out
 }
 
-/// A sparse vector as part of an index: dimensions without weight are left out, and each counts once.
 pub fn sparse_of(r: norma.core.Record, space: str) -> Option<view norma.core.SparseVector> from { r } {
     for i in 0..r.sparse.len() { if r.sparse[i].space == space { return .Some(r.sparse[i]) } }
     .None
 }
 
-/// The name of a dimension in a part, in the order of the numbers.
 pub fn dimension_name(i: u32) -> [u8; 4] { [(i >> 24).to_u8(), (i >> 16 & 255).to_u8(), (i >> 8 & 255).to_u8(), (i & 255).to_u8()] }
 
 pub fn damaged(why: str) -> norma.core.Damaged { norma.core.Damaged { what: "text index: $why" } }
