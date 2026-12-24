@@ -23,7 +23,7 @@ priv fn text_of(r: Option<norma.core.Record>) -> Option<str> {
 }
 
 priv fn act(mut s: Story, mut t: std.Tape)
-    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex, std.tasks.Tasks }
+    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.RowRules, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex, std.tasks.Tasks }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference, norma.core.Stale }
 {
     let i = t.pick(s.branches.len())
@@ -136,7 +136,7 @@ priv fn Side.hides(side: Side, r: norma.core.Root, id: norma.core.PublicId) -> b
 }
 
 priv fn story(mut t: std.Tape) -> str
-    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex, std.tasks.Tasks }
+    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.RowRules, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex, std.tasks.Tasks }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference, norma.core.Stale }
 {
     let s = Story { w: World.new()?, branches: [Expect { no: norma.core.MAIN, name: "main", bios: [.None, .None, .None] }], readers: [], written: [[], [], []], purged: [], copies: Map.new(), count: 0, log: "" }
@@ -160,7 +160,7 @@ priv fn story(mut t: std.Tape) -> str
 
 test "no history loses a reachable object, shows purged data or leaves garbage" (seed: u64) {
     verify.property(seed: seed, trials: 60) { mut t =>
-        provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+        provide { std.tasks.PoolTasks, Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off, NeedsFriends } { provide { Writer, RowParts } {
             let bad = try { story(mut t)? } catch {
                 BadReference { why, .. } => "bad reference: $why",
                 norma.core.Fault { message, .. } => "fault: $message",
