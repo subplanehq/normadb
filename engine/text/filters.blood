@@ -1,0 +1,456 @@
+/// Filters over folded records: for every field and value, the records that have it.
+///
+/// A common value has a bitmap over the part's records, and a rare one a list. Both are read in
+/// place. The lists of neighbouring values are next to each other, so a range reads one run.
+namespace norma.text
+
+priv const FILTERS_MAGIC: u32 = 826689102
+priv const FILTERS_HEADER: u64 = 72
+
+/// A value as bytes that sort like the value. The first byte is its type, so values of different
+/// types never match.
+pub fn push_key(mut b: std.bytes.Bytes, v: norma.core.Value) {
+    match v {
+        .Text(s) => { b.push_byte('t'); b.push_str(s) },
+        .Int(x) => { b.push_byte('i'); b.push_u64_be(x.to_u64() ^ TOP) },
+        .Real(x) => {
+            b.push_byte('r')
+            // Both zeros are equal.
+            let bits = if x == 0.0 { 0u64 } else { x.to_bits() }
+            b.push_u64_be(if bits & TOP != 0 { ~bits } else { bits ^ TOP })
+        },
+        .Bool(x) => { b.push_byte('b'); b.push_byte(if x { 1 } else { 0 }) },
+        .Date(x) => { b.push_byte('d'); b.push_u64_be(x.to_i64().to_u64() ^ TOP) },
+        .Time(x) => { b.push_byte('m'); b.push_u64_be(x.to_u64() ^ TOP) },
+        _ => {},
+    }
+}
+priv const TOP: u64 = 0x8000_0000_0000_0000
+
+pub fn key_of(v: norma.core.Value) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_key(mut b, v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Calls `f` with the name of a field and one of its values as a key. An empty key says that the
+/// record has the field, and always comes first.
+priv fn each_value(row: norma.core.Row, r: norma.core.Record, mut out: Vec<(str, Vec<u8>)>) {
+    out.clear()
+    match row.type_no {
+        .Entity(t) => { put(mut out, "@kind", .Text("entity")); put(mut out, "@type", .Int(t.n.to_i64())) },
+        .Passage(t) => { put(mut out, "@kind", .Text("passage")); put(mut out, "@type", .Int(t.n.to_i64())) },
+        .Relation { no, .. } => { put(mut out, "@kind", .Text("relation")); put(mut out, "@relation", .Int(no.n.to_i64())) },
+    }
+    if r.meta.confidence is .Some(x) { put(mut out, "@confidence", .Real(x)) }
+    if r.meta.valid_from is .Some(x) { put(mut out, "@valid_from", .Time(x)) }
+    if r.meta.valid_to is .Some(x) { put(mut out, "@valid_to", .Time(x)) }
+    if r.meta.source is .Some(s) { if !s.uri.is_empty() { put(mut out, "@source_uri", .Text(s.uri.clone())) } }
+    match r.body {
+        .Entity { aliases } => { for a in aliases { put(mut out, "@alias", .Text(a.clone())) } },
+        .Passage(p) => { if p.document is .Some(d) { put(mut out, "@document", .Text(d.text())) } },
+        .Relation(_) => {},
+    }
+    for p in r.properties {
+        out.push((p.name.clone(), []))
+        match p.value {
+            .Texts(xs) => { for x in xs { out.push((p.name.clone(), key_of(.Text(x.clone())))) } },
+            .Ints(xs) => { for x in xs { out.push((p.name.clone(), key_of(.Int(x)))) } },
+            .Reals(xs) => { for x in xs { out.push((p.name.clone(), key_of(.Real(x)))) } },
+            .Bools(xs) => { for x in xs { out.push((p.name.clone(), key_of(.Bool(x)))) } },
+            .Dates(xs) => { for x in xs { out.push((p.name.clone(), key_of(.Date(x)))) } },
+            .Times(xs) => { for x in xs { out.push((p.name.clone(), key_of(.Time(x)))) } },
+            _ => out.push((p.name.clone(), key_of(p.value))),
+        }
+    }
+}
+
+priv fn put(mut out: Vec<(str, Vec<u8>)>, field: str, v: norma.core.Value) {
+    out.push((field.clone(), []))
+    out.push((field.clone(), key_of(v)))
+}
+
+/// Whether the values of one record pass the filter.
+priv fn passes(f: norma.core.Filter, values: [(str, Vec<u8>)]) -> bool {
+    match f {
+        .And(xs) => { for x in xs { if !passes(x, values) { return false } }; true },
+        .Or(xs) => { for x in xs { if passes(x, values) { return true } }; false },
+        .Not(xs) => { for x in xs { if !passes(x, values) { return true } }; false },
+        .Exists { field } => { for v in values { if v.0 == field { return true } }; false },
+        .Contains { field, value } => has_key(field, key_of(value), values),
+        .In { field, values: keys } => { for k in keys { if has_key(field, key_of(k), values) { return true } }; false },
+        .Is { field, op, value } => {
+            let key = key_of(value)
+            match op {
+                .Eq => return has_key(field, key, values),
+                .Ne => { for v in values { if v.0 == field { return !has_key(field, key, values) } }; return false },
+                _ => {},
+            }
+            for v in values {
+                if v.0 != field || v.1.is_empty() || key.is_empty() || v.1[0] != key[0] { continue }
+                let o = std.slice.cmp(v.1, key)
+                let good = match op { .Lt => o is .Less, .Lte => !(o is .Greater), .Gt => o is .Greater, _ => !(o is .Less) }
+                if good { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn has_key(field: str, key: [u8], values: [(str, Vec<u8>)]) -> bool {
+    for v in values { if v.0 == field && v.1.len() > 0 && std.slice.eq(v.1, key) { return true } }
+    false
+}
+
+/// Whether a row of the tail passes the filter.
+pub fn row_passes(f: norma.core.Filter, row: norma.core.Row) -> bool {
+    let .Some(r) = row.record else { return false }
+    let values: Vec<(str, Vec<u8>)> = []
+    each_value(row, r, mut values)
+    passes(f, values)
+}
+
+/// Writes a part. Fields come in rising order, and the values of each field too.
+priv struct FiltersWriter {
+    recs: Vec<u64>, names: std.bytes.Bytes, name_ends: Vec<u32>, first: Vec<u32>,
+    keys: std.bytes.Bytes, key_ends: Vec<u64>, starts: Vec<u64>, dense: Vec<u32>, lists: std.bytes.Bytes, maps: std.bytes.Bytes, n_maps: u32,
+}
+
+priv fn FiltersWriter.new(move recs: Vec<u64>) -> FiltersWriter {
+    FiltersWriter {
+        recs: move recs, names: std.bytes.Bytes.new(), name_ends: [], first: [0], keys: std.bytes.Bytes.new(), key_ends: [], starts: [0], dense: [],
+        lists: std.bytes.Bytes.new(), maps: std.bytes.Bytes.new(), n_maps: 0,
+    }
+}
+
+priv fn FiltersWriter.value(mut w: FiltersWriter, field: [u8], key: [u8], recs: [u32]) {
+    let n = w.name_ends.len()
+    let same = n > 0
+    if same {
+        let from = if n == 1 { 0 } else { w.name_ends[n - 2].to_u64() }
+        same = std.slice.eq(w.names.view_of()[from..w.names.len()], field)
+    }
+    if !same {
+        w.names.push_bytes(field)
+        w.name_ends.push(w.names.len().to_u32())
+        w.first.push(w.first[n])
+    }
+    w.first[w.first.len() - 1] += 1
+    w.keys.push_bytes(key)
+    w.key_ends.push(w.keys.len())
+    if recs.len * 32 > w.recs.len() {
+        w.n_maps += 1
+        w.dense.push(w.n_maps)
+        let words: Vec<u64> = Vec.filled((w.recs.len() + 63) / 64, 0)
+        for r in recs { words[r.to_u64() / 64] |= 1u64 << (r & 63) }
+        for x in words { w.maps.push_u64_le(x) }
+    } else {
+        w.dense.push(0)
+        for r in recs { w.lists.push_u32_le(r) }
+    }
+    w.starts.push(w.lists.len() / 4)
+}
+
+priv fn FiltersWriter.finish(move w: FiltersWriter, shard: norma.core.ShardNo, mut out: Vec<norma.core.BuiltPart>) {
+    if w.recs.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    for r in w.recs { b.push_u64_le(r) }
+    for e in w.name_ends { b.push_u32_le(e) }
+    for f in w.first { b.push_u32_le(f) }
+    for e in w.key_ends { b.push_u64_le(e) }
+    for s in w.starts { b.push_u64_le(s) }
+    for d in w.dense { b.push_u32_le(d) }
+    b.push_bytes(w.maps)
+    b.push_bytes(w.lists)
+    b.push_bytes(w.names)
+    b.push_bytes(w.keys)
+    let h = std.bytes.Bytes.with_capacity(FILTERS_HEADER + b.len())
+    h.push_u32_le(FILTERS_MAGIC)
+    h.push_u32_le(std.hash.crc32(b))
+    for n in [w.recs.len(), w.name_ends.len(), w.key_ends.len(), w.n_maps.to_u64(), w.lists.len() / 4, w.names.len(), w.keys.len(), b.len()] { h.push_u64_le(n) }
+    h.push_bytes(b)
+    out.push(built(.Filters, shard, "", w.recs, FILTERS_HEADER, std.bytes.Bytes.into_vec(move h), norma.core.TextTotals { passages: 0, length: 0 }))
+}
+
+pub fn build_filters(shard: norma.core.ShardNo, rows: [norma.core.Row], key: norma.core.Id128, mut out: Vec<norma.core.BuiltPart>) {
+    let recs: Vec<u64> = []
+    let ids: std.SecureMap<Vec<u8>, ()> = std.SecureMap.with_key<Vec<u8>, ()>(sip(key))
+    let lists: Vec<Vec<u32>> = []
+    let values: Vec<(str, Vec<u8>)> = []
+    let name = std.bytes.Bytes.new()
+    for row in rows {
+        let .Some(r) = row.record else { continue }
+        let at = recs.len().to_u32()
+        let no: u64 = row.rec.n
+        recs.push(no)
+        each_value(row, r, mut values)
+        for v in values {
+            name.clear()
+            name.push_str(v.0)
+            name.push_byte(0)
+            name.push_bytes(v.1)
+            let i = lists.len()
+            if ids.index_of_slice_opt(name) is .Some(x) { i = x } else { let _ = ids.put(name.view_of().to_vec(), ()); lists.push([]) }
+            // A list can have a value twice.
+            let n = lists[i].len()
+            if n == 0 || lists[i][n - 1] != at { lists[i].push(at) }
+        }
+    }
+    let names = ids.keys_view()
+    let order: Vec<u32> = []
+    for i in 0..names.len { order.push(i.to_u32()) }
+    order.sort_by { a, b => std.slice.cmp(names[a.to_u64()], names[b.to_u64()]) }
+    let w = FiltersWriter.new(move recs)
+    for i in order {
+        let x: [u8] = names[i.to_u64()]
+        let cut = zero_in(x)
+        w.value(x[0..cut], x[cut + 1..x.len], lists[i.to_u64()])
+    }
+    FiltersWriter.finish(move w, shard, mut out)
+}
+
+/// Where the field's name ends. A name never has a zero byte: the ontology refuses it.
+priv fn zero_in(x: [u8]) -> u64 {
+    for i in 0..x.len { if x[i] == 0 { return i } }
+    x.len - 1
+}
+
+/// A stored part, read in place.
+pub struct FiltersPart {
+    pub records: u64, priv fields: u64, priv values: u64, priv n_maps: u64,
+    priv recs: [u8], priv name_ends: [u8], priv first: [u8], priv key_ends: [u8], priv starts: [u8], priv dense: [u8],
+    priv maps: [u8], priv lists: [u8], priv names: [u8], priv keys: [u8],
+}
+
+/// Where the rest of the part is, if the directory is at `at` of the object.
+pub fn filters_body(head: [u8], at: u64) -> norma.core.Section fails { PartError } {
+    if head.len != FILTERS_HEADER || std.bytes.load_u32_le(head, 0) != FILTERS_MAGIC { fail .Damaged("not a filter part") }
+    norma.core.Section { at: at + FILTERS_HEADER, len: std.bytes.load_u64_le(head, 64), crc: std.bytes.load_u32_le(head, 4) }
+}
+
+/// The next `len` bytes, or a failure if there are fewer.
+priv fn cut_table(body: [u8], mut at: u64, len: u64) -> [u8] from { body } fails { PartError } {
+    if len > body.len - at { fail .Damaged("filter table range") }
+    let x = body[at..at + len]
+    at += len
+    x
+}
+
+/// Opens a part and checks all of it, so that no filter can trap.
+pub fn FiltersPart.open(head: [u8], body: [u8]) -> FiltersPart from { body } fails { PartError } {
+    let _ = filters_body(head, 0)?
+    let n: [u64; 7] = [0; 7]
+    for i in 0..7 {
+        n[i] = std.bytes.load_u64_le(head, 8 + i * 8)
+        if n[i] > body.len && n[i] != 0 { fail .Damaged("filter table size") }
+    }
+    let at: u64 = 0
+    let p = FiltersPart {
+        records: n[0], fields: n[1], values: n[2], n_maps: n[3],
+        recs: cut_table(body, mut at, n[0] * 8)?, name_ends: cut_table(body, mut at, n[1] * 4)?, first: cut_table(body, mut at, (n[1] + 1) * 4)?,
+        key_ends: cut_table(body, mut at, n[2] * 8)?, starts: cut_table(body, mut at, (n[2] + 1) * 8)?, dense: cut_table(body, mut at, n[2] * 4)?,
+        maps: cut_table(body, mut at, n[3] * ((n[0] + 63) / 64) * 8)?, lists: cut_table(body, mut at, n[4] * 4)?,
+        names: cut_table(body, mut at, n[5])?, keys: cut_table(body, mut at, n[6])?,
+    }
+    if at != body.len || p.records == 0 { fail .Damaged("filter part length") }
+    p
+}
+
+/// Reads all of it once. After this no filter over these bytes can trap.
+pub fn FiltersPart.check(p: FiltersPart) fails { PartError } {
+    for i in 1..p.records { if p.rec(i) <= p.rec(i - 1) { fail .Damaged("record order") } }
+    if p.rec(p.records - 1) >= norma.core.SET_RECORDS_MAX { fail .Damaged("record number") }
+    let from: u64 = 0
+    for f in 0..p.fields {
+        let end = std.bytes.load_u32_le(p.name_ends, f * 4).to_u64()
+        if end < from || end > p.names.len || p.first_value(f + 1) < p.first_value(f) { fail .Damaged("filter names") }
+        from = end
+    }
+    if p.first_value(0) != 0 || p.first_value(p.fields) != p.values || p.start(0) != 0 || p.start(p.values) != p.lists.len / 4 { fail .Damaged("filter values") }
+    from = 0
+    for v in 0..p.values {
+        let end = std.bytes.load_u64_le(p.key_ends, v * 8)
+        if end < from || end > p.keys.len || p.start(v + 1) < p.start(v) || p.map_of(v) > p.n_maps { fail .Damaged("filter values") }
+        from = end
+    }
+    for i in 0..p.lists.len / 4 { if std.bytes.load_u32_le(p.lists, i * 4).to_u64() >= p.records { fail .Damaged("filter lists") } }
+    let words = p.words()
+    if p.records % 64 != 0 {
+        for m in 0..p.n_maps { if std.bytes.load_u64_le(p.maps, ((m + 1) * words - 1) * 8) >> (p.records % 64) != 0 { fail .Damaged("filter bitmaps") } }
+    }
+}
+
+@inline pub fn FiltersPart.rec(p: FiltersPart, i: u64) -> u64 { std.bytes.load_u64_le(p.recs, i * 8) }
+@inline priv fn FiltersPart.first_value(p: FiltersPart, f: u64) -> u64 { std.bytes.load_u32_le(p.first, f * 4).to_u64() }
+@inline priv fn FiltersPart.start(p: FiltersPart, v: u64) -> u64 { std.bytes.load_u64_le(p.starts, v * 8) }
+/// 1 more than the number of the value's bitmap, or 0 for a list.
+@inline priv fn FiltersPart.map_of(p: FiltersPart, v: u64) -> u64 { std.bytes.load_u32_le(p.dense, v * 4).to_u64() }
+@inline priv fn FiltersPart.words(p: FiltersPart) -> u64 { (p.records + 63) / 64 }
+priv fn FiltersPart.name(p: FiltersPart, f: u64) -> [u8] {
+    p.names[if f == 0 { 0 } else { std.bytes.load_u32_le(p.name_ends, f * 4 - 4).to_u64() }..std.bytes.load_u32_le(p.name_ends, f * 4).to_u64()]
+}
+priv fn FiltersPart.key(p: FiltersPart, v: u64) -> [u8] {
+    p.keys[if v == 0 { 0 } else { std.bytes.load_u64_le(p.key_ends, v * 8 - 8) }..std.bytes.load_u64_le(p.key_ends, v * 8)]
+}
+
+/// The values of a field, as a range. Empty if no record has the field.
+priv fn FiltersPart.values_of(p: FiltersPart, field: str) -> (u64, u64) {
+    let want: [u8] = field
+    for f in 0..p.fields { if std.slice.eq(p.name(f), want) { return (p.first_value(f), p.first_value(f + 1)) } }
+    (0, 0)
+}
+
+/// The first value from `lo` on whose key isn't below `key`, or isn't at or below it if `past`.
+priv fn FiltersPart.seek(p: FiltersPart, range: (u64, u64), key: [u8], past: bool) -> u64 {
+    let lo = range.0
+    let hi = range.1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let below = match std.slice.cmp(p.key(mid), key) { .Less => true, .Equal => past, .Greater => false }
+        if below { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Adds the records of values `from..to`.
+priv fn FiltersPart.add(p: FiltersPart, from: u64, to: u64, mut bits: Vec<u64>) {
+    if from >= to { return }
+    for i in p.start(from)..p.start(to) {
+        let r = std.bytes.load_u32_le(p.lists, i * 4).to_u64()
+        bits[r / 64] |= 1u64 << (r & 63)
+    }
+    let words = p.words()
+    for v in from..to {
+        let m = p.map_of(v)
+        if m == 0 { continue }
+        let map = p.maps[(m - 1) * words * 8..m * words * 8]
+        for w in 0..words { bits[w] |= std.bytes.load_u64_le(map, w * 8) }
+    }
+}
+
+priv fn FiltersPart.add_key(p: FiltersPart, range: (u64, u64), key: [u8], mut bits: Vec<u64>) {
+    let v = p.seek(range, key, false)
+    if v < range.1 && std.slice.eq(p.key(v), key) { p.add(v, v + 1, mut bits) }
+}
+
+/// The part's records that pass, as one bit each.
+pub fn FiltersPart.passing(p: FiltersPart, f: norma.core.Filter, deadline: norma.core.Deadline) -> Vec<u64> needs { norma.core.Timer } fails { norma.core.IndexError } {
+    deadline.check()?
+    let bits: Vec<u64> = Vec.filled(p.words(), 0)
+    match f {
+        .And(xs) | .Not(xs) => {
+            for w in mut bits { w = std.u64.MAX }
+            for x in xs { let y = p.passing(x, deadline)?; for w in 0..bits.len() { bits[w] &= y[w] } }
+            if f is .Not(_) { for w in mut bits { w = ~w } }
+            if p.records % 64 != 0 { bits[bits.len() - 1] &= (1u64 << (p.records % 64)) - 1 }
+        },
+        .Or(xs) => { for x in xs { let y = p.passing(x, deadline)?; for w in 0..bits.len() { bits[w] |= y[w] } } },
+        .Exists { field } => { let r = p.values_of(field); if r.0 < r.1 { p.add(r.0, r.0 + 1, mut bits) } },
+        .Contains { field, value } => p.add_key(p.values_of(field), key_of(value), mut bits),
+        .In { field, values } => { let r = p.values_of(field); for v in values { p.add_key(r, key_of(v), mut bits) } },
+        .Is { field, op, value } => {
+            let r = p.values_of(field)
+            let key = key_of(value)
+            if r.0 == r.1 || key.is_empty() { return bits }
+            // Only values of the same type can be compared.
+            let from = p.seek(r, key.view_of()[0..1], false)
+            let end = p.seek(r, [key[0] + 1], false)
+            match op {
+                .Eq => p.add_key(r, key, mut bits),
+                .Ne => {
+                    let same: Vec<u64> = Vec.filled(bits.len(), 0)
+                    p.add_key(r, key, mut same)
+                    p.add(r.0, r.0 + 1, mut bits)
+                    for w in 0..bits.len() { bits[w] &= ~same[w] }
+                },
+                .Lt => p.add(from, p.seek(r, key, false), mut bits),
+                .Lte => p.add(from, p.seek(r, key, true), mut bits),
+                .Gt => p.add(p.seek(r, key, true), end, mut bits),
+                .Gte => p.add(p.seek(r, key, false), end, mut bits),
+            }
+        },
+    }
+    bits
+}
+
+/// Adds the records of `bits` to a set, but only those of the given blocks.
+pub fn FiltersPart.collect(p: FiltersPart, bits: Vec<u64>, blocks: Set<u32>, mut out: norma.core.RecordSet) {
+    let i: u64 = 0
+    let page: Vec<u64> = Vec.filled(1024, 0)
+    while i < p.records {
+        let block = p.rec(i) >> 16
+        let home = blocks.contains(block.to_u32())
+        for w in mut page { w = 0 }
+        while i < p.records && p.rec(i) >> 16 == block {
+            let slot = p.rec(i) & 65535
+            // Record numbers without gaps are copied 64 at a time.
+            if i % 64 == 0 && slot % 64 == 0 && i + 64 <= p.records && p.rec(i + 63) == p.rec(i) + 63 {
+                page[slot / 64] |= bits[i / 64]
+                i += 64
+                continue
+            }
+            if (bits[i / 64] >> (i % 64)) & 1 == 1 { page[slot / 64] |= 1u64 << (slot % 64) }
+            i += 1
+        }
+        if home { out.add_block(block.to_u32(), page) }
+    }
+}
+
+priv fn merge_filters(shard: norma.core.ShardNo, inputs: [norma.core.PartInput], mine: [u64], mut out: Vec<norma.core.BuiltPart>) fails { norma.core.BuildError } {
+    let parts: Vec<FiltersPart> = []
+    let recs: Vec<Vec<u64>> = []
+    let dead: Vec<u64> = []
+    for i in mine {
+        let bytes = payload(inputs[i])?
+        if bytes.len < FILTERS_HEADER { fail .Damaged(damaged("cut short")) }
+        let p = try { FiltersPart.open(bytes[0..FILTERS_HEADER], bytes[FILTERS_HEADER..bytes.len])? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }
+        try { p.check()? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }
+        let r: Vec<u64> = []
+        for j in 0..p.records { r.push(p.rec(j)) }
+        recs.push(move r)
+        dead.push(i)
+        parts.push(move p)
+    }
+    let u = unite(recs, inputs, dead)?
+    let w = FiltersWriter.new(u.recs.clone())
+    // The next value of each part, and its field.
+    let at: Vec<u64> = Vec.filled(parts.len(), 0)
+    let field: Vec<u64> = Vec.filled(parts.len(), 0)
+    let list: Vec<u32> = []
+    loop {
+        let next: Option<([u8], [u8])> = .None
+        for i in 0..parts.len() {
+            let p: view FiltersPart = parts[i]
+            if at[i] == p.values { continue }
+            while p.first_value(field[i] + 1) <= at[i] { field[i] += 1 }
+            let mine = (p.name(field[i]), p.key(at[i]))
+            if next is .Some(x) {
+                let o = std.slice.cmp(mine.0, x.0)
+                if o is .Greater || (o is .Equal && !(std.slice.cmp(mine.1, x.1) is .Less)) { continue }
+            }
+            next = .Some(mine)
+        }
+        let .Some(x) = next else { break }
+        list.clear()
+        for i in 0..parts.len() {
+            let p: view FiltersPart = parts[i]
+            if at[i] == p.values || !std.slice.eq(p.name(field[i]), x.0) || !std.slice.eq(p.key(at[i]), x.1) { continue }
+            let bits: Vec<u64> = []
+            if p.map_of(at[i]) > 0 {
+                bits = Vec.filled(p.words(), 0)
+                p.add(at[i], at[i] + 1, mut bits)
+                for r in 0..p.records { if (bits[r / 64] >> (r & 63)) & 1 == 1 && u.to[i][r] != DEAD { list.push(u.to[i][r]) } }
+            } else {
+                for k in p.start(at[i])..p.start(at[i] + 1) {
+                    let r = u.to[i][std.bytes.load_u32_le(p.lists, k * 4).to_u64()]
+                    if r != DEAD { list.push(r) }
+                }
+            }
+            at[i] += 1
+        }
+        if list.is_empty() { continue }
+        list.sort()
+        w.value(x.0, x.1, list)
+    }
+    FiltersWriter.finish(move w, shard, mut out)
+}

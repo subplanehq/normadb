@@ -1,0 +1,325 @@
+/// Runs the writers of all namespaces of one process on a fixed number of tasks. At most one task
+/// steps a namespace at a time, so [[Node]] needs no locks. A root write is delivered outside of
+/// that, so the namespace accepts writes while a commit is on its way.
+namespace norma.writer
+
+pub struct RunConfig {
+    /// This machine's name. It must not change, because an open `fast` log is found by it.
+    pub node: str
+    /// A folder on a local disk for `fast` logs. Each namespace gets a folder in it. Without one, every write is `durable`.
+    pub fast_dir: Option<str> = .None
+    /// How long an upload of a replaced writer can still land: the life of its credentials.
+    pub upload_life_ns: i64 = 3_600_000_000_000
+    /// How many namespaces can commit at the same moment.
+    pub tasks: u64 = 8
+    /// How many tasks do clean-up and purge work.
+    pub caretakers: u64 = 2
+    /// How long a request waits for its commit before the answer is `OutcomeUnknown`.
+    pub answer_ns: i64 = 30_000_000_000
+    /// How long a shutdown waits for accepted writes.
+    pub drain_ns: i64 = 20_000_000_000
+}
+
+pub enum Question { Put(norma.core.Write), Order(norma.core.CommandRequest), Find(norma.core.RequestId) }
+pub enum Heard { Wrote(Result<norma.core.WriteReply, norma.core.Fault>), Ran(Result<norma.core.CommandReply, norma.core.Fault>), At(Result<Option<norma.core.Seq>, norma.core.Fault>) }
+
+priv enum Event { Ask { ticket: u64, q: Question }, Landed(Settled) }
+priv struct Seat {
+    ns: str
+    /// None while a task steps it, and before the claim.
+    node: Vec<Node>
+    inbox: Vec<Event>
+    taken: bool
+    queued: bool
+    /// When to step it although nothing happened.
+    due: i64
+    /// A claim that failed is tried again only for a new request.
+    open: bool
+}
+
+priv struct Said { ticket: u64, heard: Heard }
+
+/// What a task holds while it steps a namespace.
+priv struct Turn { node: Vec<Node>, inbox: Vec<Event> }
+
+priv const NEVER: i64 = 0x7fff_ffff_ffff_ffff
+priv const CALLS: u64 = 4096
+priv const BUSY_NS: i64 = 5_000_000
+priv const WARM_NS: i64 = 100_000_000
+priv const IDLE_NS: i64 = 1_000_000_000
+
+/// Where requests meet the tasks that serve them.
+pub shareable service Hall {
+    /// Waits for the answer.
+    fn ask(ns: str, q: Question, wait_ns: i64) -> Heard;
+    fn answer(ticket: u64, h: Heard);
+    /// The next namespace that has something to do.
+    fn next(wait_ns: u64) -> Option<str>;
+    /// Takes a namespace, unless another task has it.
+    fn enter(ns: str) -> Option<Turn>;
+    fn leave(ns: str, move t: Turn, due: i64);
+    fn landed(ns: str, s: Settled);
+    /// Queues every namespace whose time has come.
+    fn ring(now: i64);
+    /// Namespaces that this process writes.
+    fn open_here() -> Vec<str>;
+    fn stop();
+    fn stopping() -> bool;
+    /// The tasks end now, whatever is left.
+    fn finish();
+    fn ended() -> bool;
+}
+
+priv fn cells() -> Vec<std.sync.Channel<Said>> {
+    let out: Vec<std.sync.Channel<Said>> = Vec.new_linear<std.sync.Channel<Said>>()
+    for _ in 0..CALLS { out.push_linear(std.sync.Channel.new<Said>(2)) }
+    out
+}
+priv fn numbers() -> Vec<u64> { [i for i in 0..CALLS] }
+priv fn last_of(mut v: Vec<u64>) -> Option<u64> { (try v.pop()).ok() }
+priv fn end_cells(move c: Vec<std.sync.Channel<Said>>) { Vec.drain_with(move c) { move x => std.sync.Channel.release(move x) } }
+priv fn end_bell(move c: std.sync.Channel<str>) { std.sync.Channel.release(move c) }
+
+pub layer Hall.Live: Hall {
+    let cells: Vec<std.sync.Channel<Said>> = cells()
+    defer end_cells(move cells)
+    let bell: std.sync.Channel<str> = std.sync.Channel.new<str>(0)
+    defer end_bell(move bell)
+    /// Free cells, each with the ticket that it serves next. A late answer to an older ticket is dropped.
+    let free: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new(numbers())
+    let seats: std.sync.Mutex<Vec<Seat>> = std.sync.Mutex.new([])
+    let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn ask(ns: str, q: Question, wait_ns: i64) -> Heard {
+        if halt.load(.SeqCst) { return refusal(q, norma.core.Fault.of(.ShuttingDown, "this node is shutting down")) }
+        let .Some(ticket) = free.with { mut f => last_of(mut f) } else { return refusal(q, norma.core.Fault.of(.SlowDown, "too many writes wait for their commit")) }
+        let at = ticket % CALLS
+        let ring = seats.with { mut s => post(mut s, ns, .Ask { ticket, q: q.clone() }) }
+        if ring { let _ = bell.try_send(ns.clone()) }
+        let end = std.num.max(wait_ns, 1).to_u64()
+        let out: Option<Heard> = .None
+        while out is .None {
+            match cells[at].recv_timeout(end) {
+                .Ok(x) => if x.ticket == ticket { out = .Some(x.heard.clone()) },
+                .Err(_) => out = .Some(refusal(q, norma.core.Fault.of(.OutcomeUnknown, "the commit takes too long. Send the same request again"))),
+            }
+        }
+        free.with { mut f => f.push(ticket + CALLS) }
+        out ?? refusal(q, norma.core.Fault.of(.Internal, "no answer"))
+    }
+    fn answer(ticket: u64, h: Heard) { let _ = cells[ticket % CALLS].try_send(Said { ticket, heard: h.clone() }) }
+    fn next(wait_ns: u64) -> Option<str> {
+        match bell.recv_timeout(wait_ns) { .Ok(ns) => .Some(ns), .Err(_) => .None }
+    }
+    fn enter(ns: str) -> Option<Turn> { seats.with { mut s => take_seat(mut s, ns) } }
+    fn leave(ns: str, move t: Turn, due: i64) {
+        let one: Vec<Turn> = [move t]
+        let held = std.sync.Mutex.new(move one)
+        let more = seats.with { mut s => held.with { mut h => give_back(mut s, ns, mut h, due) } }
+        let _ = std.sync.Mutex.into_inner(move held)
+        if more { let _ = bell.try_send(ns.clone()) }
+    }
+    fn landed(ns: str, s: Settled) {
+        let ring = seats.with { mut x => post(mut x, ns, .Landed(s.clone())) }
+        if ring { let _ = bell.try_send(ns.clone()) }
+    }
+    fn ring(now: i64) { let late = seats.with { mut s => overdue(mut s, now) }
+        for ns in late { let _ = bell.try_send(ns.clone()) } }
+    fn open_here() -> Vec<str> { seats.with { s => [x.ns.clone() for x in s if x.open] } }
+    fn stop() { halt.store(true, .SeqCst) }
+    fn stopping() -> bool { halt.load(.SeqCst) }
+    fn finish() { over.store(true, .SeqCst) }
+    fn ended() -> bool { over.load(.SeqCst) }
+}
+
+priv fn refusal(q: Question, f: norma.core.Fault) -> Heard {
+    match q { .Put(_) => .Wrote(.Err(f.clone())), .Order(_) => .Ran(.Err(f.clone())), .Find(_) => .At(.Err(f.clone())) }
+}
+
+/// Adds an event. True if the namespace must be queued for a task.
+priv fn post(mut seats: Vec<Seat>, ns: str, e: Event) -> bool {
+    for i in 0..seats.len() {
+        if seats[i].ns != ns { continue }
+        seats[i].inbox.push(e.clone())
+        let ring = !seats[i].queued && !seats[i].taken
+        if ring { seats[i].queued = true }
+        return ring
+    }
+    seats.push(Seat { ns: ns.clone(), node: [], inbox: [e.clone()], taken: false, queued: true, due: NEVER, open: false })
+    true
+}
+
+priv fn take_seat(mut seats: Vec<Seat>, ns: str) -> Option<Turn> {
+    for i in 0..seats.len() {
+        if seats[i].ns != ns { continue }
+        seats[i].queued = false
+        if seats[i].taken { return .None }
+        seats[i].taken = true
+        return .Some(Turn { node: std.mem.replace(mut seats[i].node, []), inbox: std.mem.replace(mut seats[i].inbox, []) })
+    }
+    .None
+}
+
+/// True if events arrived meanwhile.
+priv fn give_back(mut seats: Vec<Seat>, ns: str, mut t: Vec<Turn>, due: i64) -> bool {
+    for i in 0..seats.len() {
+        if seats[i].ns != ns { continue }
+        for x in mut t { seats[i].node = std.mem.replace(mut x.node, []) }
+        seats[i].taken = false
+        seats[i].due = due
+        seats[i].open = seats[i].node.any({ n => n.lost is .None })
+        let more = !seats[i].inbox.is_empty()
+        if more { seats[i].queued = true }
+        return more
+    }
+    false
+}
+
+priv fn overdue(mut seats: Vec<Seat>, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..seats.len() {
+        if seats[i].taken || seats[i].queued || seats[i].due > now { continue }
+        seats[i].queued = true
+        out.push(seats[i].ns.clone())
+    }
+    out
+}
+
+// Tasks -------------------------------------------------------------------------------------------
+
+/// Runs until [[stop_writers]], and then until every accepted write is committed. Run it in a task of
+/// its own, before the first request.
+pub fn run_writers(c: RunConfig) needs { Ports, Hall, norma.core.Caretaker, std.tasks.Tasks } {
+    scope {
+        let jobs = [fork { serve_all(c) } for _ in 0..std.num.max(c.tasks, 1)]
+        let care = [fork { care_for(i, c.caretakers) } for i in 0..c.caretakers]
+        let end: Option<i64> = .None
+        loop {
+            let now = norma.core.Timer.now_ns()
+            Hall.ring(now)
+            if Hall.stopping() {
+                let until = end ?? now + c.drain_ns
+                end = .Some(until)
+                if Hall.open_here().is_empty() || now >= until { break }
+            }
+            norma.core.Timer.sleep_ns(BUSY_NS)
+        }
+        Hall.finish()
+        for t in move jobs { t.join_ok() }
+        for t in move care { t.join_ok() }
+    }
+}
+
+/// Refuses new writes, and lets [[run_writers]] end once the accepted ones are committed.
+pub fn stop_writers() needs { Hall } { Hall.stop() }
+
+priv fn serve_all(c: RunConfig) needs { Ports, Hall, std.tasks.Tasks } {
+    while !Hall.ended() {
+        if Hall.next(100_000_000) is .Some(ns) { serve(c, ns) }
+    }
+}
+
+priv fn care_for(at: u64, of: u64) needs { Hall, norma.core.Caretaker, norma.core.Timer, std.tasks.Tasks } {
+    while !Hall.ended() {
+        let busy = false
+        if !Hall.stopping() {
+            for ns in Hall.open_here() {
+                if std.hash.mix64(ns.len() + sum_of(std.bytes.of_str(ns)).lo) % of != at { continue }
+                if norma.core.Caretaker.step(ns) { busy = true }
+            }
+        }
+        if !busy { norma.core.Timer.sleep_ns(200_000_000) }
+    }
+}
+
+/// Steps one namespace once, and delivers the commit that this makes.
+priv fn serve(c: RunConfig, ns: str) needs { Ports, Hall, std.tasks.Tasks } {
+    let .Some(t) = Hall.enter(ns) else { return }
+    let turn = move t
+    if turn.node.is_empty() && !turn.inbox.is_empty() {
+        let claimed = try claim(ns, config_for(c, ns))
+        match move claimed {
+            .Ok(n) => turn.node.push(move n),
+            .Err(f) => {
+                for e in turn.inbox { if e is .Ask { ticket, q } { Hall.answer(ticket, refusal(q, f)) } }
+                turn.inbox = []
+            },
+        }
+    }
+    let ship: Option<Shipment> = .None
+    let due = NEVER
+    if !turn.node.is_empty() {
+        for e in turn.inbox { hear(mut turn.node[0], e) }
+        turn.inbox = []
+        turn.node[0].closing = Hall.stopping()
+        turn.node[0].sync()
+        if turn.node[0].seal() { ship = turn.node[0].take_shipment() }
+        for r in turn.node[0].take_replies() {
+            Hall.answer(r.ticket, match r.answer { .Wrote(x) => .Wrote(x.clone()), .Ran(x) => .Ran(x.clone()) })
+        }
+        due = next_step(turn.node[0], norma.core.Timer.now_ns())
+        // A writer that is done gives its log and its uploads back in order.
+        if Hall.stopping() && turn.node[0].is_idle() { turn.node[0].lose(norma.core.Fault.of(.ShuttingDown, "this node is shutting down")) }
+    }
+    Hall.leave(ns, move turn, due)
+    if ship is .Some(s) { deliver(ns, s) }
+}
+
+priv fn config_for(c: RunConfig, ns: str) -> Config {
+    Config { node: c.node.clone(), fast_dir: match c.fast_dir { .Some(d) => .Some("$d/$ns"), .None => .None }, upload_life_ns: c.upload_life_ns }
+}
+
+priv fn hear(mut n: Node, e: Event) needs { Ports, Hall } {
+    match e {
+        .Ask { ticket, q } => match q {
+            .Put(w) => n.submit(ticket, w),
+            .Order(x) => n.command(ticket, x),
+            .Find(r) => Hall.answer(ticket, .At(if n.lost is .Some(f) { .Err(f.clone()) } else { .Ok(n.request_seq(r)) })),
+        },
+        .Landed(s) => n.settle(s),
+    }
+}
+
+/// When to look again if nothing happens.
+priv fn next_step(n: Node, now: i64) -> i64 {
+    if n.lost is .Some(_) { return NEVER }
+    if !n.is_idle() { return now + BUSY_NS }
+    if n.root.tail.is_empty() { now + IDLE_NS } else { now + WARM_NS }
+}
+
+/// Keeps trying: until the outcome is known, nothing else may be sent.
+priv fn deliver(ns: str, s: Shipment) needs { norma.core.ObjectStore, norma.core.Timer, Hall, std.tasks.Tasks } {
+    let pause: i64 = 20_000_000
+    loop {
+        let out = s.deliver(4)
+        if !(out is .Open { .. }) {
+            Hall.landed(ns, out)
+            return
+        }
+        // The process ends with this commit open. The next writer finds out whether it landed.
+        if Hall.ended() { return }
+        norma.core.Timer.sleep_ns(pause)
+        pause = std.num.min(pause * 2, 1_000_000_000)
+    }
+}
+
+// The service of the API --------------------------------------------------------------------------
+
+pub layer norma.core.Writer.Live(c: RunConfig): norma.core.Writer needs { Hall, norma.core.ObjectStore, norma.core.Timer } {
+    fn create(ns: str, request: norma.core.RequestId, settings: norma.core.Settings, ontology: str) -> norma.core.CommandReply fails { norma.core.Fault } {
+        let made = create_namespace(ns, request, settings, ontology)?
+        norma.core.CommandReply { seq: norma.core.Seq { n: 0 }, replayed: !made }
+    }
+    fn write(ns: str, w: norma.core.Write) -> norma.core.WriteReply fails { norma.core.Fault } {
+        match Hall.ask(ns, .Put(w.clone()), c.answer_ns) { .Wrote(.Ok(r)) => r.clone(), .Wrote(.Err(f)) => fail f.clone(), _ => fail odd() }
+    }
+    fn command(ns: str, x: norma.core.CommandRequest) -> norma.core.CommandReply fails { norma.core.Fault } {
+        match Hall.ask(ns, .Order(x.clone()), c.answer_ns) { .Ran(.Ok(r)) => r.clone(), .Ran(.Err(f)) => fail f.clone(), _ => fail odd() }
+    }
+    fn request_seq(ns: str, request: norma.core.RequestId) -> Option<norma.core.Seq> fails { norma.core.Fault } {
+        match Hall.ask(ns, .Find(request.clone()), c.answer_ns) { .At(.Ok(s)) => s, .At(.Err(f)) => fail f.clone(), _ => fail odd() }
+    }
+}
+
+priv fn odd() -> norma.core.Fault { norma.core.Fault.of(.Internal, "the writer answered another question") }

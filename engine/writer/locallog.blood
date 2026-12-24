@@ -1,0 +1,200 @@
+/// The local log of `fast` writes: what was confirmed from this disk and isn't in a root yet.
+///
+/// The log is a run of segments, `fast-<n>.log`. A segment starts with the epoch and owner that
+/// wrote it, followed by checksummed frames, each holding one request. Settled requests are removed
+/// by writing the remaining ones to a new segment, syncing it, and only then deleting the old ones.
+/// A crash in between leaves a request in two segments, and recovery keeps one copy.
+///
+/// The log holds public IDs, never record numbers: a number exists only once its commit landed.
+namespace norma.writer
+
+const LOG_MAGIC: u32 = 0x474C_4E44
+const LOG_HEADER: u64 = 44
+const FRAME_HEADER: u64 = 44
+/// Rewriting starts once this much of the segment is settled, and it is more than what is not.
+const REWRITE_BYTES: u64 = 8_388_608
+
+/// One confirmed request, as the client sent it. `body` is opaque here.
+pub struct Logged { pub id: norma.core.Id128, pub base: u64, pub body: Vec<u8> }
+
+pub struct LocalLog {
+    priv dir: str
+    priv epoch: u64
+    priv owner: norma.core.Id128
+    priv segment: u64
+    priv oldest: u64
+    priv written: u64
+    /// Bytes of frames that aren't settled.
+    priv live: u64
+    /// A failed write or sync leaves the end of the file unknown, so nothing more is confirmed from it.
+    priv broken: bool
+}
+
+/// What an earlier process left on this disk.
+pub struct Recovered {
+    pub epoch: u64
+    pub owner: norma.core.Id128
+    pub writes: Vec<Logged>
+    /// A frame before the end can't be read, so confirmed writes may be missing.
+    pub damaged: bool
+    pub next_segment: u64
+}
+
+pub fn Logged.size(x: Logged) -> u64 { FRAME_HEADER + x.body.len() }
+
+priv fn segment_path(dir: str, n: u64) -> str { std.path.join(dir, "fast-$n.log") }
+
+priv fn segment_number(name: str) -> Option<u64> {
+    if !name.starts_with("fast-") || !name.ends_with(".log") || name.len() < 10 { return .None }
+    let digits: view str = name[5..name.len() - 4];
+    (try std.num.parse_u64(digits)).ok()
+}
+
+priv fn push_frame(mut b: std.bytes.Bytes, x: Logged) {
+    let at = b.len()
+    put_id(mut b, NO_ID)
+    b.push_u32_le(x.body.len().to_u32())
+    put_id(mut b, x.id)
+    b.push_u64_le(x.base)
+    b.push_bytes(x.body)
+    let sum = sum_of(b.view_range(at + 16, b.len()))
+    b.put_u64_le(at, sum.hi)
+    b.put_u64_le(at + 8, sum.lo)
+}
+
+/// Starts a new segment that holds `keep`, then deletes the older ones. It returns once the new
+/// segment is on the disk.
+pub fn LocalLog.start(dir: str, epoch: u64, owner: norma.core.Id128, segment: u64, oldest: u64, keep: Vec<Logged>) -> LocalLog
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(LOG_MAGIC)
+    b.push_u64_le(epoch)
+    put_id(mut b, owner)
+    let sum = sum_of(b)
+    put_id(mut b, sum)
+    let live: u64 = 0
+    for x in keep {
+        push_frame(mut b, x)
+        live += x.size()
+    }
+    let path = segment_path(dir, segment)
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    write_out(move fd, b)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    for e in std.sys.Fs.list(dir)? {
+        if segment_number(e.name) is .Some(n) { if n >= oldest && n < segment { let _ = try std.sys.Fs.remove(segment_path(dir, n)) } }
+    }
+    LocalLog { dir: dir.clone(), epoch, owner, segment, oldest: segment, written: b.len(), live, broken: false }
+}
+
+priv fn write_out(move fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Writes and syncs a group of requests. Only after this returns may they be confirmed. After a
+/// failure the log refuses every later call, because the end of the file is unknown.
+pub fn LocalLog.append(mut l: LocalLog, group: Vec<Logged>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = segment_path(l.dir, l.segment)
+    if l.broken { fail std.sys.IoError { kind: .Invalid, path } }
+    let b = std.bytes.Bytes.new()
+    let size: u64 = 0
+    for x in group {
+        push_frame(mut b, x)
+        size += x.size()
+    }
+    l.broken = true
+    let fd = std.sys.Fs.open(path, .Append)?
+    write_out(move fd, b)?
+    l.broken = false
+    l.written += b.len()
+    l.live += size
+}
+
+/// Whether no older segment is left in the folder.
+pub fn LocalLog.is_alone(l: LocalLog) -> bool needs { std.sys.Fs } {
+    let files = (try std.sys.Fs.list(l.dir)).ok() ?? return false
+    let n: u64 = 0
+    for e in files { if segment_number(e.name) is .Some(_) { n += 1 } }
+    n == 1
+}
+
+pub fn LocalLog.usable(l: LocalLog) -> bool { !l.broken }
+
+/// Counts requests that a landed root now holds.
+pub fn LocalLog.settle(mut l: LocalLog, bytes: u64) { l.live = l.live.saturating_sub(bytes) }
+
+pub fn LocalLog.wants_rewrite(l: LocalLog) -> bool {
+    let settled = l.written - std.num.min(l.written, LOG_HEADER + l.live)
+    l.broken || (settled >= REWRITE_BYTES && settled > l.live)
+}
+
+/// Replaces the log by `keep`. This is also how a purge erases its records: after its commit has
+/// landed, with the purged writes left out of `keep`.
+pub fn LocalLog.rewrite(mut l: LocalLog, keep: Vec<Logged>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = l.segment + 1
+    // If this fails half way, the new segment may exist without being safe to use. Its number is used
+    // up, and nothing is confirmed until a later rewrite succeeds.
+    l.segment = next
+    l.broken = true
+    l = LocalLog.start(l.dir, l.epoch, l.owner, next, l.oldest, keep)?
+}
+
+/// Reads what an earlier process left. `None` if there is no log.
+pub fn recover_log(dir: str) -> Option<Recovered> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return .None }
+    let numbers: Vec<u64> = []
+    for e in std.sys.Fs.list(dir)? { if segment_number(e.name) is .Some(n) { numbers.push(n) } }
+    if numbers.is_empty() { return .None }
+    numbers.sort()
+    let out = Recovered { epoch: 0, owner: NO_ID, writes: [], damaged: false, next_segment: numbers[numbers.len() - 1] + 1 }
+    let known: Set<norma.core.Id128> = []
+    for n in numbers {
+        let bytes = std.sys.Fs.read(segment_path(dir, n))?
+        let more = read_segment(bytes, mut out)
+        // Only the last segment can end early without loss: older ones were synced as a whole.
+        if !more && n + 1 != out.next_segment { out.damaged = true }
+    }
+    let writes = std.mem.take(mut out.writes)
+    for x in move writes { if known.insert(x.id) { out.writes.push(x) } }
+    .Some(out)
+}
+
+/// Adds the segment's frames. `false` if it ends before its last byte.
+priv fn read_segment(bytes: Vec<u8>, mut out: Recovered) -> bool {
+    let r = std.bytes.Reader.new(bytes)
+    let head = try {
+        let magic = get_u32(mut r)?
+        let epoch = get_u64(mut r)?
+        let owner = get_id(mut r)?
+        let sum = get_id(mut r)?
+        if magic != LOG_MAGIC || sum != sum_of(bytes.view_of()[..28]) { fail norma.core.Damaged { what: "log header" } }
+        (epoch, owner)
+    }
+    let .Ok(h) = head else { return false }
+    out.epoch = h.0
+    out.owner = h.1
+    while r.remaining() > 0 {
+        let at = r.pos()
+        let frame = try {
+            let sum = get_id(mut r)?
+            let n = get_u32(mut r)?.to_u64()
+            let id = get_id(mut r)?
+            let base = get_u64(mut r)?
+            let body = get_bytes(mut r, n)?
+            if sum != sum_of(bytes.view_of()[at + 16..r.pos()]) { fail norma.core.Damaged { what: "log frame" } }
+            Logged { id, base, body }
+        }
+        let .Ok(x) = move frame else { return false }
+        out.writes.push(x)
+    }
+    true
+}
+
+/// Deletes a whole log.
+pub fn delete_log(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? { if segment_number(e.name) is .Some(_) { std.sys.Fs.remove(std.path.join(dir, e.name))? } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}

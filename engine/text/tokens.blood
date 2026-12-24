@@ -1,0 +1,275 @@
+/// Token vectors for MaxSim: many small vectors per record, 8 bits per number.
+///
+/// Layout: the directory (header, record numbers, first vector of each record, first record, place
+/// and checksum of each block), then blocks. A block has whole records: for each a scale per vector,
+/// and then the numbers. Only the blocks of the candidates are read.
+namespace norma.text
+
+priv const TOKENS_MAGIC: u32 = 827609678
+priv const TOKENS_HEADER: u64 = 32
+/// A block ends once it has this many bytes.
+priv const TOKENS_BLOCK: u64 = 65536
+
+/// Vectors in 8 bits. `values[i * dims + j] * scales[i]` is number `j` of vector `i`. The same input
+/// always gives the same bytes, so a score doesn't depend on where a record is stored.
+pub struct Tokens { pub dims: u64, pub scales: Vec<f32>, pub values: Vec<i8> }
+
+/// `values` are vectors of `dims` numbers. With `unit`, each is first scaled to length 1.
+pub fn Tokens.of(values: [f32], dims: u64, unit: bool) -> Tokens requires dims > 0 {
+    let n = values.len / dims
+    let out = Tokens { dims, scales: Vec.with_capacity(n), values: Vec.with_capacity(n * dims) }
+    for i in 0..n {
+        let v = values[i * dims..(i + 1) * dims]
+        let most: f32 = 0.0
+        let sum: f64 = 0.0
+        for x in v { most = std.num.max(most, std.f32.abs(x)); sum += x.to_f64() * x.to_f64() }
+        let step = most / 127.0
+        // Not finite or zero: a vector that never matches.
+        let good = step > 0.0 && step < 1000000000000000000000000000000.0
+        for x in v { out.values.push(if good { std.num.clamp(std.f32.round(x / step), -127.0, 127.0).to_i8() } else { 0 }) }
+        let size = if unit && sum > 0.0 { std.f64.sqrt(sum).to_f32() } else { 1.0 }
+        out.scales.push(if good { step / size } else { 0.0 })
+    }
+    out
+}
+
+/// The product of two 8-bit vectors. At most 127 * 127 * 2^16, so vectors of up to 65,536 numbers fit.
+@overflow(wrap)
+pub fn dot8(a: [i8], b: [i8]) -> i32 requires a.len == b.len {
+    let sum = std.simd.i32x8.splat(0)
+    let i: u64 = 0
+    while i + 32 <= a.len {
+        sum = std.simd.i8x32.sdot(sum, std.simd.i8x32.load_slice(a, i), std.simd.i8x32.load_slice(b, i))
+        i += 32
+    }
+    let total = std.simd.i32x8.reduce_add(sum)
+    while i < a.len { total += a[i].to_i32() * b[i].to_i32(); i += 1 }
+    total
+}
+
+/// The same with the stored bytes of a part on one side.
+@overflow(wrap)
+pub fn dot8_stored(a: [i8], b: [u8]) -> i32 requires a.len == b.len {
+    let sum = std.simd.i32x8.splat(0)
+    let i: u64 = 0
+    while i + 32 <= a.len {
+        sum = std.simd.i8x32.sdot(sum, std.simd.i8x32.load_slice(a, i), std.simd.i8x32.load(b, i))
+        i += 32
+    }
+    let total = std.simd.i32x8.reduce_add(sum)
+    while i < a.len { total += a[i].to_i32() * b[i].to_i8().to_i32(); i += 1 }
+    total
+}
+
+/// Stored vectors of one record: `n` scales, then the numbers.
+pub struct StoredTokens { pub n: u64, pub bytes: [u8] }
+
+/// For each query vector the best match in the record, added up. Higher is better.
+pub fn max_sim(q: Tokens, d: StoredTokens, distance: norma.core.Distance) -> f64 {
+    let dims = q.dims
+    let nq = q.scales.len()
+    let best: Vec<f64> = Vec.filled(nq, -std.f64.INFINITY)
+    for i in 0..d.n {
+        let scale = std.f32.from_bits(std.bytes.load_u32_le(d.bytes, i * 4)).to_f64()
+        let v = d.bytes[d.n * 4 + i * dims..d.n * 4 + (i + 1) * dims]
+        let own: f64 = 0.0
+        if distance is .L2 {
+            let sum: i64 = 0
+            for x in v { let y = x.to_i8().to_i64(); sum += y * y }
+            own = sum.to_f64() * scale * scale
+        }
+        for j in 0..nq {
+            let x = dot8_stored(q.values.view_of()[j * dims..(j + 1) * dims], v).to_f64() * scale * q.scales[j].to_f64()
+            if distance is .L2 { x = 2.0 * x - own }
+            if x > best[j] { best[j] = x }
+        }
+    }
+    let total: f64 = 0.0
+    if d.n > 0 { for x in best { total += x } }
+    // The query's own length is the same for every record, but makes the number a distance.
+    if distance is .L2 {
+        for j in 0..nq {
+            let v = q.values.view_of()[j * dims..(j + 1) * dims]
+            total -= dot8(v, v).to_f64() * q.scales[j].to_f64() * q.scales[j].to_f64()
+        }
+    }
+    total
+}
+
+/// The bytes that a block has for these vectors.
+pub fn Tokens.stored(t: Tokens, mut out: std.bytes.Bytes) {
+    for s in t.scales { out.push_u32_le(s.to_bits()) }
+    for x in t.values { out.push_byte(x.to_u8()) }
+}
+
+/// Collects records in rising order.
+priv struct TokensWriter { dims: u64, recs: Vec<u64>, starts: Vec<u32>, first: Vec<u32>, ends: Vec<u64>, crcs: Vec<u32>, from: u64, body: std.bytes.Bytes }
+
+priv fn TokensWriter.new(dims: u64) -> TokensWriter { TokensWriter { dims, recs: [], starts: [0], first: [0], ends: [], crcs: [], from: 0, body: std.bytes.Bytes.new() } }
+
+/// Adds a record whose `n` vectors have just been appended to the body.
+priv fn TokensWriter.added(mut w: TokensWriter, rec: u64, n: u64) {
+    w.recs.push(rec)
+    w.starts.push(w.starts[w.starts.len() - 1] + n.to_u32())
+    if w.body.len() - w.from >= TOKENS_BLOCK { w.cut() }
+}
+
+priv fn TokensWriter.cut(mut w: TokensWriter) {
+    if w.body.len() == w.from { return }
+    w.crcs.push(std.hash.crc32(w.body.view_of()[w.from..w.body.len()]))
+    w.ends.push(w.body.len())
+    w.first.push(w.recs.len().to_u32())
+    w.from = w.body.len()
+}
+
+priv fn TokensWriter.finish(move w: TokensWriter, shard: norma.core.ShardNo, space: str, mut out: Vec<norma.core.BuiltPart>) {
+    w.cut()
+    if w.recs.is_empty() { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(TOKENS_MAGIC)
+    b.push_u32_le(w.dims.to_u32())
+    b.push_u64_le(w.recs.len())
+    b.push_u64_le(w.ends.len())
+    b.push_u64_le(0)
+    for r in w.recs { b.push_u64_le(r) }
+    for s in w.starts { b.push_u32_le(s) }
+    for f in w.first { b.push_u32_le(f) }
+    for e in w.ends { b.push_u64_le(e) }
+    for c in w.crcs { b.push_u32_le(c) }
+    let head = b.len()
+    b.push_bytes(w.body)
+    out.push(built(.Tokens, shard, space, w.recs, head, std.bytes.Bytes.into_vec(move b), norma.core.TextTotals { passages: 0, length: 0 }))
+}
+
+priv fn space_of(s: norma.core.Settings, name: str) -> Option<view norma.core.VectorSpace> from { s } {
+    for i in 0..s.spaces.len() { if s.spaces[i].name == name { return .Some(s.spaces[i]) } }
+    .None
+}
+
+/// A record's vectors in a space, if they fit it.
+pub fn tokens_of(r: norma.core.Record, space: norma.core.VectorSpace) -> Option<Tokens> {
+    for x in r.tokens { if x.space == space.name { return tokens_in(x, space) } }
+    .None
+}
+
+pub fn tokens_in(x: norma.core.MultiVector, space: norma.core.VectorSpace) -> Option<Tokens> {
+    let dims = space.dimensions.to_u64()
+    if dims == 0 || dims > 65536 || x.count == 0 || x.values.len() != x.count.to_u64() * dims { return .None }
+    .Some(Tokens.of(x.values, dims, space.distance is .Cosine))
+}
+
+pub fn build_tokens(shard: norma.core.ShardNo, rows: [norma.core.Row], settings: norma.core.Settings, mut out: Vec<norma.core.BuiltPart>) {
+    for s in settings.spaces {
+        if s.kind != .Multi { continue }
+        let w = TokensWriter.new(std.num.max(s.dimensions.to_u64(), 1))
+        for r in rows {
+            let .Some(x) = r.record else { continue }
+            let .Some(t) = tokens_of(x, s) else { continue }
+            t.stored(mut w.body)
+            w.added(r.rec.n, t.scales.len())
+        }
+        TokensWriter.finish(move w, shard, s.name, mut out)
+    }
+}
+
+/// The directory of a stored part.
+pub struct TokensPart { pub dims: u64, pub records: u64, priv blocks: u64, priv bytes: [u8] }
+
+@inline priv fn TokensPart.starts_at(p: TokensPart) -> u64 { TOKENS_HEADER + p.records * 8 }
+@inline priv fn TokensPart.first_at(p: TokensPart) -> u64 { p.starts_at() + (p.records + 1) * 4 }
+@inline priv fn TokensPart.ends_at(p: TokensPart) -> u64 { p.first_at() + (p.blocks + 1) * 4 }
+@inline pub fn TokensPart.rec(p: TokensPart, i: u64) -> u64 { std.bytes.load_u64_le(p.bytes, TOKENS_HEADER + i * 8) }
+@inline priv fn TokensPart.start(p: TokensPart, i: u64) -> u64 { std.bytes.load_u32_le(p.bytes, p.starts_at() + i * 4).to_u64() }
+@inline priv fn TokensPart.first(p: TokensPart, b: u64) -> u64 { std.bytes.load_u32_le(p.bytes, p.first_at() + b * 4).to_u64() }
+
+/// Opens a directory. One that this process hasn't seen before needs `check` too, once.
+pub fn TokensPart.open(bytes: [u8]) -> TokensPart from { bytes } fails { PartError } {
+    if bytes.len < TOKENS_HEADER || std.bytes.load_u32_le(bytes, 0) != TOKENS_MAGIC { fail .Damaged("not a token part") }
+    let p = TokensPart { dims: std.bytes.load_u32_le(bytes, 4).to_u64(), records: std.bytes.load_u64_le(bytes, 8), blocks: std.bytes.load_u64_le(bytes, 16), bytes }
+    if p.dims == 0 || p.dims > 65536 || p.records > bytes.len || p.blocks > bytes.len || p.ends_at() + p.blocks * 12 != bytes.len { fail .Damaged("token directory length") }
+    p
+}
+
+/// Reads all of the directory. After this no lookup can trap.
+pub fn TokensPart.check(p: TokensPart) fails { PartError } {
+    let bytes = p.bytes
+    if p.first(0) != 0 || p.first(p.blocks) != p.records || p.start(0) != 0 { fail .Damaged("token directory") }
+    for i in 0..p.records {
+        if p.start(i + 1) < p.start(i) || (i > 0 && p.rec(i) <= p.rec(i - 1)) { fail .Damaged("token records") }
+    }
+    let from: u64 = 0
+    for b in 0..p.blocks {
+        let end = std.bytes.load_u64_le(bytes, p.ends_at() + b * 8)
+        if p.first(b + 1) < p.first(b) || p.first(b + 1) > p.records || end < from
+            || end - from != (p.start(p.first(b + 1)) - p.start(p.first(b))) * (4 + p.dims) { fail .Damaged("token block") }
+        from = end
+    }
+}
+
+/// Where a record's vectors are: the block, and the record's place in it.
+pub struct TokensPlace { pub block: u64, pub at: u64, pub n: u64 }
+
+pub fn TokensPart.find(p: TokensPart, rec: u64) -> Option<TokensPlace> {
+    let lo: u64 = 0
+    let hi = p.records
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.rec(mid) < rec { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == p.records || p.rec(lo) != rec { return .None }
+    .Some(p.place(lo))
+}
+
+priv fn TokensPart.place(p: TokensPart, i: u64) -> TokensPlace {
+    let a: u64 = 0
+    let b = p.blocks
+    while b - a > 1 {
+        let mid = (a + b) / 2
+        if p.first(mid) <= i { a = mid } else { b = mid }
+    }
+    TokensPlace { block: a, at: (p.start(i) - p.start(p.first(a))) * (4 + p.dims), n: p.start(i + 1) - p.start(i) }
+}
+
+/// A block, if the part's directory is at `at` of the object.
+pub fn TokensPart.section(p: TokensPart, at: u64, block: u64) -> norma.core.Section {
+    let from = if block == 0 { 0 } else { std.bytes.load_u64_le(p.bytes, p.ends_at() + (block - 1) * 8) }
+    let to = std.bytes.load_u64_le(p.bytes, p.ends_at() + block * 8)
+    norma.core.Section { at: at + p.bytes.len + from, len: to - from, crc: std.bytes.load_u32_le(p.bytes, p.ends_at() + p.blocks * 8 + block * 4) }
+}
+
+pub fn TokensPart.vectors(p: TokensPart, block: [u8], x: TokensPlace) -> StoredTokens from { block } {
+    StoredTokens { n: x.n, bytes: block[x.at..x.at + x.n * (4 + p.dims)] }
+}
+
+priv fn merge_tokens(shard: norma.core.ShardNo, space: str, inputs: [norma.core.PartInput], mine: [u64], mut out: Vec<norma.core.BuiltPart>) fails { norma.core.BuildError } {
+    let parts: Vec<TokensPart> = []
+    let bodies: Vec<Bare> = []
+    let recs: Vec<Vec<u64>> = []
+    let dead: Vec<u64> = []
+    for i in mine {
+        let bytes = payload(inputs[i])?
+        let head = inputs[i].part.directory.len
+        if head > bytes.len { fail .Damaged(damaged("directory range")) }
+        let p = try { TokensPart.open(bytes[0..head])? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }
+        try { p.check()? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }
+        if p.start(p.records) * (4 + p.dims) > bytes.len - head { fail .Damaged(damaged("cut short")) }
+        if parts.len() > 0 && parts[0].dims != p.dims { fail .Damaged(damaged("dimensions differ")) }
+        let r: Vec<u64> = []
+        for j in 0..p.records { r.push(p.rec(j)) }
+        recs.push(move r)
+        dead.push(i)
+        bodies.push(Bare { bytes: bytes[head..bytes.len] })
+        parts.push(move p)
+    }
+    let u = unite(recs, inputs, dead)?
+    let w = TokensWriter.new(parts[0].dims)
+    for k in 0..u.recs.len() {
+        let who = u.from[k].0.to_u64()
+        let i = u.from[k].1.to_u64()
+        let p: view TokensPart = parts[who]
+        let size = 4 + p.dims
+        w.body.push_bytes(bodies[who].bytes[p.start(i) * size..p.start(i + 1) * size])
+        w.added(u.recs[k], p.start(i + 1) - p.start(i))
+    }
+    TokensWriter.finish(move w, shard, space, mut out)
+}

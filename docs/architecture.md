@@ -298,13 +298,13 @@ For 1M vectors on one node with a warm cache. Vector and text search run in para
 | Step | p99 budget | What we know |
 |---|---|---|
 | Scope | 2 ms | 0.6 to 0.7 ms with 200,000 ACLs, and 1.5 to 1.9 ms with 750,000, at 10M records and 1,000 groups ([engine](../bench/permissions/RESULTS.md)) |
-| Vector and text search | 5 ms | Vectors: 2.0 ms at 150,000 (S3). **Text: 19 to 27 ms at 3M passages, plus up to 3.5 ms for `strict`** (S5) |
+| Vector and text search | 5 ms | Vectors: 2.0 ms at 150,000 (S3). **Text: 4.7 to 6.4 ms at 3M passages on four cores, with `strict`** (gate B) |
 | Fuse, rescore, assemble | 3 ms | Not measured |
 | **Without expansion** | **10 ms** | |
 | Expansion | 15 ms | 11.7 ms on 16 shards, simulated (S4) |
 | **With expansion** | **25 ms** | |
 
-**Text search is the largest gap.** S5's test engine reads every posting of a query's terms. The target depends on skipping blocks that can't reach the top results, which we haven't built or measured. `strict` limits what skipping can save, because counting the permitted passages per term still reads all its postings.
+**Text search is close.** With block skipping and exact word statistics per caller, p99 is 2 to 3 ms at 1M passages and 4.7 to 6.4 ms at 3M, on four cores and one query at a time ([gate B](../bench/text/RESULTS.md)). The statistics take under 1 ms, because common words keep their counts per access list.
 
 ### Permissions
 

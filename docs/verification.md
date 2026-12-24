@@ -52,7 +52,7 @@ This table says only what was run. A row changes when a run is recorded here wit
 | Gate | Verdict | What was run |
 |---|---|---|
 | A. Vectors | Not run | |
-| B. Text and sparse | Not run | |
+| B. Text and sparse | **Not passed yet.** Within 5 ms p99 at 1M passages on four cores. At 3M, 4.7 to 6.4 ms. Sparse and MaxSim quality not run | [Results](../bench/text/RESULTS.md) on Wikipedia passages and Natural Questions, one query at a time |
 | C. Real storage | Not run | |
 | D. Blood, 8 hours | Not run. Planned before the release | |
 | E. Folding | Not run | |
