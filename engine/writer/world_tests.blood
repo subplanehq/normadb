@@ -5,7 +5,8 @@ namespace norma.writer
 const SCHEMA: str = "format = 1\n[entity.T]\nproperties.v = \"int\"\nproperties.u = { type = \"string\", unique = true }\n[relation.r]\nfrom = \"T\"\nto = \"T\"\n"
 
 /// A client's request and what it was told.
-struct Ask { w: norma.core.Write, told: Option<norma.core.Seq>, refused: bool, fast: bool, purged: bool }
+/// `drawn` is the newest commit when the client made the request.
+struct Ask { w: norma.core.Write, told: Option<norma.core.Seq>, refused: bool, fast: bool, purged: bool, drawn: u64 }
 
 /// The records of one branch as they should be: value, or -1 for a relation.
 struct Truth { rows: Map<str, i64> }
@@ -279,6 +280,9 @@ priv fn World.act_with(mut w: World, i: u64, a: Act) needs { Ports } {
     match a {
         .Claim => (),
         .Submit(at) => {
+            // Without a base, nobody can tell that a retry is too old. Clients that leave it out may
+            // only try again for as long as request IDs are remembered.
+            if w.asks[at].w.base is .None && match w.root { .Some(r) => w.asks[at].drawn < r.floor.n, .None => false } { return }
             w.next_ticket += 1
             w.tickets.insert(w.next_ticket, at)
             w.nodes[i][0].submit(w.next_ticket, w.asks[at].w)
@@ -310,6 +314,7 @@ priv fn draw_write(mut t: std.Tape, mut w: World, seed_id: u64) -> u64 {
     w.asks.push(Ask {
         w: norma.core.Write { request: id, digest: norma.core.Digest { hi: n, lo: 0 }, base, branch, mode: if t.pick(2) == 0 { .Fast } else { .Durable }, operations: ops },
         told: .None, refused: false, fast: false, purged: false,
+        drawn: match w.root { .Some(r) => r.seq.n, .None => 0 },
     })
     n
 }
@@ -336,21 +341,21 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
         // A node that is down comes back soon, or most steps would do nothing.
         if w.nodes[i].is_empty() && t.pick(4) == 0 { w.act(i, .Claim, eager) }
         norma.core.TimerControl.advance(t.pick(80).to_i64() * 1_000_000)
-        match t.pick(20) {
+        match t.pick(21) {
             0 | 1 | 2 | 3 => { let at = draw_write(mut t, mut w, 1); w.act(i, .Submit(at), eager) },
-            4 => { if w.asks.len() > 0 { let at = t.pick(w.asks.len()); w.act(i, .Submit(at), eager) } },
+            4 | 19 => { if w.asks.len() > 0 { let at = w.asks.len() - 1 - t.pick(std.num.min(w.asks.len(), 12)); w.act(i, .Submit(at), eager) } },
             5 | 6 | 7 => w.act(i, .Sync, eager),
             8 | 9 | 10 => w.act(i, .Seal, eager),
             11 | 12 | 13 | 14 => w.act(i, .Deliver(t.pick(4) + 1), eager),
             15 => if t.pick(4) == 0 { w.act(i, .Crash, eager) },
             16 => if t.pick(12) == 0 || w.nodes[i].is_empty() { w.act(i, .Claim, eager) },
-            17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000) },
+            17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(if t.pick(4) == 0 { IDS_NS } else { t.pick(90).to_i64() * 1_000_000_000 }) },
             18 => if t.pick(2) == 0 {
                 let n = w.commands.len()
-                let c: norma.core.Command = match t.pick(9) {
+                let c: norma.core.Command = match t.pick(10) {
                     0 => .CreateBranch { name: "b", from_ref: "main", from_snapshot: false },
                     1 => .DropBranch { name: "b" },
-                    7 | 8 => .LostWrites { node: "n${t.pick(2)}", take: true },
+                    7 | 8 | 9 => .LostWrites { node: "n${t.pick(2)}", take: true },
                     2 | 3 => .Merge {
                         branch: "b", to_parent: true, source_version: norma.core.ContentVersion { n: 0 }, target_version: norma.core.ContentVersion { n: 0 }, settled: [],
                         message: "-${t.pick(6)} +${t.pick(6)} +${t.pick(6)}",
@@ -470,7 +475,7 @@ test "the histories reach every kind of event" {
     let lost = 0u64
     let folded = 0u64
     let imports = 0u64
-    for seed in 0..24u64 {
+    for seed in 0..40u64 {
         let w = world_of(seed, 300)
         roots += w.roots
         takeovers += w.takeovers

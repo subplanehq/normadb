@@ -338,7 +338,7 @@ type WriteResponse = {
 }
 ```
 
-- **Retries:** after a timeout, a reset or any `5xx`, send the same bytes with the same `request_id`. It is applied at most once. The same ID with other content is refused with `409 request_id_reused`. `base` doesn't count as content, so an import can be resumed later with a newer one.
+- **Retries:** after a timeout, a reset or any `5xx`, send the same bytes with the same `request_id`. It is applied at most once. Without `base` that only holds for as long as request IDs are remembered (1 hour, or 4 million requests), because the server can't tell that a retry is too old. The same ID with other content is refused with `409 request_id_reused`. `base` doesn't count as content, so an import can be resumed later with a newer one.
 - **A `fast` write can be answered as `committed`**, with a `seq`, when `fast` isn't possible at the moment.
 - **`409 request_expired`** means the ID is too old to remember. The write may or may not have been applied. Read the records before writing again.
 - **Rule violations** are all reported at once, up to 100: `422 rule_violation` with `details: Violation[]`.

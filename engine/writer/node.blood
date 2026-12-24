@@ -100,6 +100,8 @@ pub struct Node {
     priv last_sent: i64
     /// When it last looked whether open logs were reported.
     priv looked: i64
+    /// When the local log was last emptied because everything in it was committed.
+    priv emptied: i64
     /// Landed commits with their times, to know which are an hour old.
     priv times: Vec<(norma.core.Seq, i64)>
     pub closing: bool

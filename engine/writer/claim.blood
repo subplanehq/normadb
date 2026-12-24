@@ -128,7 +128,7 @@ priv fn open_node(ns: str, config: Config, me: norma.core.Id128, stored: norma.c
         ns: ns.clone(), config: config.clone(), me, root, stored: stored.clone(), etag: etag.clone(), proven,
         ids: IdTable.new(sip_key(secret)), pages: [], loose: [], desks: [], overlays: [], folds: [],
         tombs: [], acls: norma.permissions.AclTable.new(), acls_from: .None, next_record: stored.counters.next_record,
-        queue: [], held: [], commands: [], flight: [], log: [], replies: [], last_sent: 0, looked: 0,
+        queue: [], held: [], commands: [], flight: [], log: [], replies: [], last_sent: 0, looked: 0, emptied: 0,
         times: [(stored.seq, norma.core.Timer.now_ns())], closing: false, lost: .None, stuck: "",
     }
     load_requests(mut n)?
@@ -172,6 +172,9 @@ priv fn Node.replay(mut n: Node, r: Recovered) needs { Ports } fails { norma.cor
     for x in r.writes {
         let w = (try norma.core.unpack<norma.core.Write>(x.body)).ok() ?? continue
         if n.ids.find(w.request) is .Some(_) { continue }
+        // `floor` never passes the base of a logged write that isn't committed, so this one was, and its
+        // request is forgotten.
+        if w.base is .Some(b) && b.n < n.root.floor.n { continue }
         // A write that can't be applied any more was purged, or its branch is gone.
         match (try accept(mut n, .None, w)) {
             .Ok(_) => n.queue[n.queue.len() - 1].logged = true,

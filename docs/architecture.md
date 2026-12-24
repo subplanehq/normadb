@@ -180,7 +180,7 @@ Tested and simulated in S7 and S8 unless marked.
 1. A new writer overwrites the root with a higher epoch, then loads state from **that** root.
 2. It rebuilds the request ID table, and accepts writes.
 3. Jobs of the old writer are lost. Their output becomes garbage.
-4. If the old writer used `fast`, the root records its node as **open**. When that node returns, it reads the root, stops confirming, drops what is committed or purged, and reports the rest. An operator imports or discards those writes. Imports keep their request ID, and get new record numbers.
+4. If the old writer used `fast`, the root records its node as **open**. When that node returns, it reads the root, stops confirming, drops what is committed or purged, and reports the rest. An operator imports or discards those writes. Imports keep their request ID, and get new record numbers. While such a log is open, time doesn't raise `floor`, so a late import can still tell what was applied. Only the limit of 4 million IDs does.
 
 A restart on the same node takes a new epoch too, and replays its local log if nobody took over in between.
 

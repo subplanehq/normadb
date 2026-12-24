@@ -125,10 +125,11 @@ priv fn leaving(n: Node, next: norma.core.Root) -> Vec<u64> {
 }
 
 /// The highest `floor` that is allowed now. It never passes the base of a `fast` write that isn't
-/// committed, or a restart couldn't tell whether that write was applied.
+/// committed, or a restart couldn't tell whether that write was applied. For the same reason, time
+/// doesn't raise it while a log of lost writes is open: an operator may take days to import them.
 priv fn next_floor(n: Node, now: i64) -> norma.core.Seq ensures { f => f.n >= n.root.floor.n && f.n <= n.root.seq.n } {
     let f = n.ids.floor_for(norma.core.REQUEST_IDS_MAX - WRITES_PER_COMMIT)
-    for t in n.times { if now - t.1 >= IDS_NS && t.0.n > f.n { f = t.0 } }
+    if n.root.open_logs.is_empty() { for t in n.times { if now - t.1 >= IDS_NS && t.0.n > f.n { f = t.0 } } }
     for x in n.queue { if x.logged { if x.write.base is .Some(b) { if b.n < f.n { f = b } } } }
     if f.n > n.root.seq.n { f = n.root.seq }
     if f.n < n.root.floor.n { n.root.floor } else { f }
@@ -401,6 +402,8 @@ priv fn landed(mut n: Node, etag: str, proven: i64) needs { Ports } {
     norma.core.Upkeep.observe(n.ns, n.root)
 }
 
+priv const EMPTY_NS: i64 = 10_000_000_000
+
 /// Shrinks the log. For a purge it is always rewritten, because old frames may hold the records.
 priv fn tidy_log(mut n: Node, settled: u64) needs { Ports } {
     let newest = norma.core.Seq { n: 0 }
@@ -412,7 +415,11 @@ priv fn tidy_log(mut n: Node, settled: u64) needs { Ports } {
         return
     }
     n.log[0].settle(settled)
-    if !erase && !n.log[0].wants_rewrite() { return }
+    // An empty log has nothing to report after a takeover, however much later that is.
+    let now = norma.core.Timer.now_ns()
+    let idle = n.log[0].is_settled() && now - n.emptied >= EMPTY_NS
+    if !erase && !idle && !n.log[0].wants_rewrite() { return }
+    if idle { n.emptied = now }
     // Writes from before the purge were all committed before it, so none of them is kept.
     let keep = unsettled(n)
     if (try n.log[0].rewrite(keep)) is .Ok(_) && n.log[0].is_alone() && clean { UploadBook.log_erased(n.ns, n.root.seq) }

@@ -151,7 +151,8 @@ priv fn plan_lost(mut n: Node, node: str, take: bool) -> Step needs { Ports } fa
     if !n.commands[0].imported {
         n.commands[0].imported = true
         for r in all { for w in r.writes() {
-            if n.ids.find(w.request) is .Some(_) { continue }
+            // A client that tried again may have left the same request in two logs.
+            if n.ids.find(w.request) is .Some(_) || n.queue.any({ x => x.request.request == w.request }) { continue }
             if (try accept(mut n, .None, w)) is .Err(f) { if n.commands[0].refused == "" { n.commands[0].refused = f.message.clone() } }
         } }
         if !n.queue.is_empty() { return .Wait }
