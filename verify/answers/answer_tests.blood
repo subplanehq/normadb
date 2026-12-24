@@ -1,0 +1,151 @@
+/// Invariants 26 and 27: every answer is the same as if the records that the caller may not see had never existed.
+namespace norma.answers
+
+const LATER: norma.core.Deadline = norma.core.Deadline { at_ns: 1_000_000_000_000_000 }
+
+fn relations(mut t: std.Tape) -> Vec<norma.query.RelationName> {
+    if t.bool() { return [] }
+    [norma.query.RelationName { name: ["knows", "part_of", "mentions", "has_part"][t.pick(4)].clone(), backwards_only: false }]
+}
+
+fn some_search(mut t: std.Tape, w: Town) -> norma.query.SearchRequest {
+    let r = norma.query.SearchRequest.empty()
+    let any = w.ids[t.pick(THINGS + NOTES)].clone()
+    if t.pick(3) != 0 { r.text = .Some(norma.core.TextQuery { text: if t.pick(4) == 0 { "\"${words(mut t, 2)}\"" } else { words(mut t, 3) }, fields: [], match_all: t.pick(5) == 0 }) }
+    if t.pick(3) == 0 { r.vectors = [norma.query.Dense { vector: vector(mut t) }]; r.exact = t.bool() }
+    if t.pick(4) == 0 { r.sparse = [norma.query.Sparse { vector: sparse(mut t) }] }
+    if t.pick(4) == 0 || (r.text is .None && r.vectors.len() == 0 && r.sparse.len() == 0) { r.start = [any.clone()] }
+    if t.pick(3) == 0 { r.kinds = norma.query.Kinds { entity: t.bool(), passage: t.bool(), relation: true } }
+    if t.pick(5) == 0 { r.types = [["Thing", "Person", "Note"][t.pick(3)].clone()] }
+    if t.pick(5) == 0 { r.filter = .Some(.Is { field: "size", op: [norma.core.Compare.Gte, .Lte][t.pick(2)], value: .Int(t.pick(4).to_i64()) }) }
+    if t.pick(6) == 0 { r.filter = .Some(.Not([.Is { field: "team", op: .Eq, value: .Text(WORDS[t.pick(3)].clone()) }])) }
+    if t.pick(6) == 0 { r.within = .Some(norma.query.Within { ids: [any], hops: 1 + t.pick(2).to_u32(), relations: relations(mut t) }) }
+    if t.pick(2) == 0 {
+        r.expand = .Some(norma.query.Expand {
+            method: if t.pick(3) == 0 { .PageRank } else { .Typed }, hops: 1 + t.pick(2).to_u32(), relations: relations(mut t), per_node: 1 + t.pick(5).to_u32(), intermediates: 1 + t.pick(8).to_u32(),
+        })
+    }
+    if t.pick(4) == 0 { r.chains = .Some(norma.query.Chains { relations: [["part_of", "has_part"][t.pick(2)].clone()] }) }
+    if t.pick(5) == 0 { r.answer_types = [norma.query.Weighted { name: "Person", weight: 1.0 }]; r.answer_types_only = t.bool() }
+    r.include = norma.query.Include { parent: t.bool(), linked: t.pick(4).to_u32() }
+    r.limit = 1 + t.pick(6).to_u32()
+    r.explain = true
+    r
+}
+
+/// Every answer of one snapshot to one caller, as text. The searches are what the API sends, `explain` included.
+fn answers(s: norma.query.Snapshot, groups: [u64], searches: [norma.query.SearchRequest], w: Town) -> Vec<str>
+    needs {
+        norma.core.VectorIndex, norma.core.TextIndex, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions, norma.core.Ontologies,
+        norma.core.Timer, std.tasks.Tasks,
+    }
+{
+    let who: Option<Vec<str>> = .Some(["g$g" for g in groups])
+    let out: Vec<str> = []
+    for r in searches {
+        out.push(try { let a = norma.query.search(s, who, r, LATER)?; "search ${norma.api.search_json(a, r, 0)}" } catch { norma.core.Fault { code, message, .. } => "search $code $message" })
+    }
+    out.push(try { "records ${norma.query.read_records(s, who, w.ids, true, LATER)?.records}" } catch { norma.core.Fault { code, message, .. } => "records $code $message" })
+    let all = norma.query.Selection { types: [] }
+    for by in [Option<str>.None, .Some("team"), .Some("@type"), .Some("@document")] {
+        out.push(try { let c = norma.query.count(s, who, all, by, LATER)?; "count $by ${c.count} ${c.groups}" } catch { norma.core.Fault { code, message, .. } => "count $code $message" })
+    }
+    out.push(try {
+        let pages = "list"
+        let at: Option<norma.core.RecNo> = .None
+        loop {
+            let p = norma.query.list(s, who, all, at, 3, false, LATER)?
+            pages.push(" [")
+            for r in p.records { pages.push("${r.id.text()} ") }
+            pages.push("]")
+            at = p.next
+            if at is .None { break }
+        }
+        pages
+    } catch { norma.core.Fault { code, message, .. } => "list $code $message" })
+    for i in 0..THINGS + NOTES {
+        out.push(try {
+            let n = norma.query.neighbors(s, who, w.ids[i], [], .None, 0, 2, .None, LATER)?
+            let line = "neighbors of ${w.ids[i].text()}:"
+            for g in n.groups { line.push(" ${g.type_name} ${g.backwards} ${g.total}"); for (f, e) in g.items { line.push(" ${f.id.text()} to ${e.id.text()}") } }
+            line
+        } catch { norma.core.Fault { code, message, .. } => "neighbors $code $message" })
+    }
+    out
+}
+
+/// Everything that a caller gets from a town, for the newest state or the old snapshot.
+fn ask(w: Town, old: bool, groups: [u64], searches: [norma.query.SearchRequest], flaw: Flaw) -> Vec<str> needs { norma.core.Timer, std.tasks.Tasks } {
+    let shelf = Shared.new_mutex<Map<norma.core.ObjectId, Vec<u8>>>(Map.new())
+    defer Shared.release_mutex(move shelf)
+    provide { norma.core.Blocks.Town(shelf) } {
+        provide {
+            norma.core.Permissions.Live(1 << 26), norma.core.RecordIndex.Live, norma.core.GraphIndex.Live, norma.core.TextIndex.Live, norma.core.VectorIndex.Live, norma.core.Ontologies.Live,
+        } {
+            try {
+                let state = w.store(shelf, flaw)?
+                let at = state.find(norma.query.ReadAt { snapshot: if old { .Some("old") } else { .None } })?
+                let s = norma.query.load("t", state, at)?
+                if flaw == .NoToday { s.today = [] }
+                answers(s, groups, searches, w)
+            } catch {
+                norma.core.Fault { code, message, .. } => ["$code $message"],
+                norma.core.Damaged { what } => ["damaged: $what"],
+                _ => ["the town can't be built"],
+            }
+        }
+    }
+}
+
+/// Both texts from shortly before the place where they part.
+fn difference(a: str, b: str) -> str {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let at: u64 = 0
+    while at < x.len() && at < y.len() && x[at] == y[at] { at += 1 }
+    let from = if at > 80 { at - 80 } else { 0 }
+    "${a[from..std.num.min(a.len(), at + 80)]} | without the hidden records: ${b[from..std.num.min(b.len(), at + 80)]}"
+}
+
+/// The first difference between the town and the same one without its hidden records.
+fn first_leak(mut t: std.Tape, flaw: Flaw, mut compared: u64) -> str needs { norma.core.Timer, std.tasks.Tasks } {
+    let w = some_town(mut t) catch { norma.ontology.Invalid { .. } => return "a bad ontology" }
+    let groups = [g for g in 0..GROUPS if t.pick(3) != 0]
+    let searches = [some_search(mut t, w) for _ in 0u64..12]
+    for r in searches { r.check() catch { norma.core.Fault { message, .. } => return "a bad request: $message" } }
+    for old in [false, true] {
+        let a = ask(w, old, groups, searches, flaw)
+        let b = ask(w.only(w.visible(old, groups)), old, groups, searches, .None)
+        if a.len() == 1 { return a[0].clone() }
+        for i in 0..a.len() {
+            compared += 1
+            if i >= b.len() || a[i] != b[i] { return "old $old, groups $groups: ${difference(a[i], if i < b.len() { b[i].clone() } else { "" })}" }
+        }
+    }
+    ""
+}
+
+fn leaks(seed: u64, flaw: Flaw, trials: u64, mut compared: u64) -> str needs { norma.core.Timer, std.tasks.Tasks, std.test.Asserts } {
+    let found = ""
+    verify.property(seed: seed, trials: trials) { mut t =>
+        if found == "" { found = first_leak(mut t, flaw, mut compared) }
+        true
+    }
+    found
+}
+
+test "hidden records change nothing in any answer" (seed: u64) {
+    provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } {
+        let compared: u64 = 0
+        assert leaks(seed, .None, 10, mut compared) == ""
+        assert compared > 100
+    }
+}
+
+test "every planted leak shows in an answer" {
+    provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } {
+        for flaw in [Flaw.LooseWords, .WideTable, .NoRestrictions, .NoToday] {
+            let compared: u64 = 0
+            assert leaks(3, flaw, 20, mut compared) != ""
+        }
+    }
+}

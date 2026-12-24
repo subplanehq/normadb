@@ -296,6 +296,24 @@ priv fn run_job(s: Snapshot, q: Query, r: SearchRequest, text: Option<norma.core
     }
 }
 
+/// A ranking without relations that have a hidden end. It looks deeper until it has `k` others, so that nobody can tell
+/// that some were left out.
+priv fn rank(s: Snapshot, q: Query, r: SearchRequest, text: Option<norma.core.TextQuery>, scan: Option<Vec<norma.core.Seen>>, k: u64, j: Job) -> Ranking
+    needs { norma.core.VectorIndex, norma.core.TextIndex, norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let depth = k
+    loop {
+        let x = run_job(s, q, r, text, scan, depth, j)?
+        if !r.kinds.relation { return x }
+        let more = x.hits.len() >= depth
+        let recs: Vec<norma.core.Seen> = [h.rec for h in x.hits]
+        let whole = whole_ones(s, q, recs)?
+        x.hits = [x.hits[i] for i in 0..whole.len() if whole[i]]
+        if x.hits.len() >= k || !more { x.hits.truncate(std.num.min(k, x.hits.len())); return x }
+        depth *= 4
+    }
+}
+
 /// Seeds of the graph steps: what the client named, and the best hits so far.
 priv fn seeds_of(start: [norma.core.Seen], soon: [Fused]) -> Vec<norma.graph.Seed> {
     let out: Vec<norma.graph.Seed> = []
@@ -533,6 +551,12 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     for x in told(try get(s, q, r.start, false))? { if x is .Some((seen, _)) { start.push(seen) } }
     let scan: Option<Vec<norma.core.Seen>> = .None
     if r.vectors.len() > 0 && !r.exact { scan = told(try permitted_list(s, q))? }
+    if r.kinds.relation {
+        if scan is .Some(all) {
+            let whole = told(try whole_ones(s, q, all))?
+            scan = .Some([all[i] for i in 0..all.len() if whole[i]])
+        }
+    }
     clock.done("scope", match scan { .Some(x) => .Some(x.len()), .None => .None })
 
     // Search.
@@ -542,7 +566,7 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     if text is .Some(_) { jobs.push(.Text); if r.aliases && r.kinds.entity { jobs.push(.Alias) } }
     for i in 0..r.vectors.len() { jobs.push(.Vector(i)) }
     for i in 0..r.sparse.len() { jobs.push(.Sparse(i)) }
-    let rankings = told(try all_of(std.tasks.par_map(jobs) { j => try run_job(s, q, r, text, scan, k, j) }))?
+    let rankings = told(try all_of(std.tasks.par_map(jobs) { j => try rank(s, q, r, text, scan, k, j) }))?
     clock.done("search", .Some(sum_hits(rankings)))
 
     // Graph.

@@ -1,0 +1,115 @@
+/// Builds the parts and the root of a town, in memory.
+namespace norma.answers
+
+layer norma.core.Blocks.Town(shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>): norma.core.Blocks {
+    fn section(_ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let got: Option<Vec<u8>> = Shared.with_mutex(shelf) { mut m => if m.get_view(object.id) is .Some(b) { .Some(b[s.at..s.at + s.len].to_vec()) } else { .None } }
+        let .Some(b) = got else { fail .Store(.Missing) }
+        Shared.new(b)
+    }
+    fn whole(_ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let got: Option<Vec<u8>> = Shared.with_mutex(shelf) { mut m => if m.get_view(object.id) is .Some(b) { .Some(b.to_owned()) } else { .None } }
+        let .Some(b) = got else { fail .Store(.Missing) }
+        Shared.new(b)
+    }
+    fn forget(_ns: str, _objects: [norma.core.ObjectId]) {}
+}
+
+fn next_id(shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>) -> norma.core.ObjectId {
+    let n = Shared.with_mutex(shelf) { mut m => m.len() }
+    norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 1 }, n }
+}
+fn put(shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>, move bytes: Vec<u8>) -> norma.core.ObjectRef {
+    let r = norma.core.ObjectRef.of(next_id(shelf), bytes)
+    Shared.with_mutex(shelf) { mut m => { m.insert(r.id, bytes.clone()) } }
+    r
+}
+
+const KINDS: [norma.core.PartKind; 12] = [
+    .Records, .KeyIndex, .VectorCodes, .VectorMiddle, .VectorExact, .RelationsOut, .RelationsIn, .Text, .Sparse, .Tokens, .Filters, .AclColumn,
+]
+
+fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], s: norma.core.Settings) -> Vec<norma.core.BuiltPart> needs { std.tasks.Tasks } fails { norma.core.BuildError } {
+    match kind {
+        .Records => norma.worker.build_records(shard, rows),
+        .KeyIndex => norma.worker.build_keys(shard, rows),
+        .RelationsOut | .RelationsIn => norma.graph.build(kind, shard, rows)?,
+        .AclColumn => norma.permissions.build(shard, rows),
+        .VectorCodes | .VectorMiddle | .VectorExact => norma.vector.build(kind, shard, rows, clusters, s)?,
+        .Text | .Sparse | .Tokens | .Filters => norma.text.build(kind, shard, rows, s, norma.core.Id128 { hi: 5, lo: 6 })?,
+    }
+}
+
+/// Whether a part of this kind on this shard has the row.
+fn belongs(kind: norma.core.PartKind, r: norma.core.Row, shard: u64) -> bool {
+    let home = r.rec.block().to_u64() % SHARDS == shard
+    let .Relation { source, destination, .. } = r.type_no else { return home }
+    let from = source.block().to_u64() % SHARDS == shard
+    let to = destination.block().to_u64() % SHARDS == shard
+    match kind { .RelationsOut => to, .RelationsIn => from, .AclColumn => home || from || to, _ => home }
+}
+
+fn fold(shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>, mut m: norma.core.Manifest, rows: [norma.core.Row], job: u64) needs { std.tasks.Tasks } fails { norma.core.BuildError } {
+    let parts: Vec<norma.core.Part> = []
+    for p in m.parts.here() {
+        let q = p.clone()
+        let dead = [r.rec for r in rows if p.first <= r.rec && r.rec <= p.last]
+        if dead.len() > 0 { q.mask = .Some(put(shelf, norma.core.encode_object<Vec<norma.core.RecNo>>(.Page, dead))); q.hidden = dead.len() }
+        parts.push(q)
+    }
+    let live: Vec<norma.core.Row> = [r.clone() for r in rows if r.record is .Some(_)]
+    let clusters = m.clusters.here().clone()
+    for s in 0..SHARDS {
+        let shard = norma.core.ShardNo { n: s.to_u16() }
+        let home: Vec<norma.core.Row> = [r.clone() for r in live if belongs(.Records, r, s)]
+        if home.len() > 0 && !clusters.any({ c => c.shard == shard }) {
+            for c in norma.vector.found("v", home, norma.core.ClusterNo.of(job * 1000 + s * 100), m.settings)? { let x = c.clone(); x.shard = shard; clusters.push(x) }
+        }
+        let here: Vec<norma.core.Cluster> = [c.clone() for c in clusters if c.shard == shard]
+        for kind in KINDS {
+            let mine: Vec<norma.core.Row> = [r.clone() for r in live if belongs(kind, r, s)]
+            if mine.len() == 0 { continue }
+            for b in build(kind, shard, mine, here, m.settings)? {
+                let (part, bytes) = norma.worker.seal_part(b, next_id(shelf), norma.core.JobNo { n: job })
+                let _ = put(shelf, bytes)
+                parts.push(part)
+            }
+        }
+    }
+    m.parts = .Here(parts)
+    m.clusters = .Here(clusters)
+}
+
+/// The root after all steps, with the old snapshot retained.
+fn Town.store(w: Town, shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>, flaw: Flaw) -> norma.query.RootState needs { norma.core.Blocks, std.tasks.Tasks } fails { norma.core.BuildError, norma.core.IndexError, norma.core.Damaged, norma.permissions.BadRule } {
+    let s = norma.core.Settings.new(true)
+    s.spaces = [norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: 4, distance: .Dot }, norma.core.VectorSpace { name: "s", kind: .Sparse, dimensions: 0, distance: .Dot }]
+    if flaw == .LooseWords { s.strict_bm25 = false }
+    let root = norma.core.Root.empty(s, norma.core.Id128 { hi: 0, lo: 1 }, 0)
+    root.seq = norma.core.Seq { n: 9 }
+    root.counters.next_record = 1 << 20
+    let rules: Vec<norma.core.AclRule> = [norma.core.AclRule { name: "l$i", allow: ["g$g" for g in w.rules[i].allow], deny: if flaw == .WideTable { [] } else { ["g$g" for g in w.rules[i].deny] } } for i in 1..w.rules.len()]
+    root.acl_table = .Some(put(shelf, norma.permissions.AclTable.new().edit(rules)?.encode()))
+    if flaw != .NoRestrictions { root.restricted = .Here([norma.core.Restriction { id: w.ids[(r.n & 65535)].clone(), records: [r] } for r in w.restricted]) }
+
+    let m = norma.core.Manifest.empty(s)
+    m.ontology = .Some(put(shelf, w.ontology.clone()))
+    m.blocks = .Here([norma.core.BlockPlace { block: b, shard: norma.core.ShardNo { n: (b % 2).to_u16() } } for b in 0u32..4])
+    fold(shelf, mut m, w.steps[0], 1)?
+    let old = put(shelf, norma.core.encode_object(.Manifest, m))
+    fold(shelf, mut m, w.steps[1], 2)?
+    let gone = norma.core.LastAcls.new()
+    gone.follow(w.steps[0])
+    gone.follow(w.steps[1])
+    m.last_acls = .Here(gone.rows())
+    let main = root.branches.here()[0].clone()
+    main.manifest = .Some(put(shelf, norma.core.encode_object(.Manifest, m)))
+    main.head = norma.core.Seq { n: 9 }
+    root.branches = .Here([main])
+    root.retained = .Here([norma.core.Retained { name: "old", branch: norma.core.MAIN, seq: norma.core.Seq { n: 3 }, manifest: old, created: 0, expires: .None }])
+    let before: Set<norma.core.RecNo> = Set.new()
+    for k in 0u64..2 { for r in w.steps[k] { let _ = before.insert(r.rec) } }
+    let tail = w.steps[2].clone()
+    root.tail = [norma.core.TailEntry { branch: norma.core.MAIN, seq: norma.core.Seq { n: 9 }, rows: tail.len().to_u32(), data: .Inline(norma.core.Batch { requests: [], replaces: [r.rec for r in tail if before.contains(r.rec)], rows: tail }) }]
+    norma.query.open_root("t", root)?
+}

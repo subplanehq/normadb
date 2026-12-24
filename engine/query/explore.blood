@@ -134,25 +134,31 @@ pub struct RecordPage {
 
 /// A page of records after `after`. Pages stay on one snapshot, so nothing is skipped or repeated.
 pub fn list(s: Snapshot, groups: Option<Vec<str>>, x: Selection, after: Option<norma.core.RecNo>, limit: u64, vectors: bool, deadline: norma.core.Deadline) -> RecordPage
-    needs { norma.core.TextIndex, norma.core.RecordIndex, norma.core.Permissions, norma.core.Ontologies, std.tasks.Tasks } fails { norma.core.Fault }
+    needs { norma.core.TextIndex, norma.core.RecordIndex, norma.core.Permissions, norma.core.Ontologies, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
 {
     let q = begin_selection(s, groups, x, deadline)?
     list_page(s, q, after, limit, vectors)?
 }
 
 priv fn list_page(s: Snapshot, q: Query, after: Option<norma.core.RecNo>, limit: u64, vectors: bool) -> RecordPage
-    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
+    needs { norma.core.RecordIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
 {
-    let found = told(try matching(s, q, after, limit + 1))?
-    let more = found.len() > limit
-    if more { found.truncate(limit) }
-    let records = told(try fetch(s, found, vectors))?
-    let ids: Vec<norma.core.PublicId> = []
-    for r in records { match r { .Some(x) => ids.push(x.id.clone()), .None => fail norma.core.Fault.of(.DamagedObject, "stored data is damaged") } }
-    let ends = told(try ends_seen(s, q.unfiltered(), ids))?
+    // One record more than the page has says whether there is another page. Relations with a hidden end must not count.
+    let chosen: Vec<norma.core.Seen> = []
+    let at = after
+    loop {
+        deadline_told(q.deadline)?
+        let found = told(try matching(s, q, at, limit + 1))?
+        let whole = told(try whole_ones(s, q, found))?
+        for i in 0..found.len() { if whole[i] { chosen.push(found[i]) } }
+        if chosen.len() > limit || found.len() <= limit { break }
+        at = .Some(found[found.len() - 1].no())
+    }
+    let more = chosen.len() > limit
+    if more { chosen.truncate(limit) }
     let out: Vec<norma.core.Record> = []
-    for i in 0..records.len() { if ends[i] { if records[i] is .Some(x) { out.push(x.clone()) } } }
-    RecordPage { snapshot: s.reference(), records: out, next: if more { .Some(found[found.len() - 1].no()) } else { .None } }
+    for r in told(try fetch(s, chosen, vectors))? { match r { .Some(x) => out.push(x.clone()), .None => fail norma.core.Fault.of(.DamagedObject, "stored data is damaged") } }
+    RecordPage { snapshot: s.reference(), records: out, next: if more { .Some(chosen[chosen.len() - 1].no()) } else { .None } }
 }
 
 pub struct Counted { pub snapshot: SnapshotRef, pub count: u64, pub groups: Vec<(norma.core.Value, u64)> }

@@ -118,6 +118,16 @@ pub fn ends_seen(s: Snapshot, q: Query, ids: [norma.core.PublicId]) -> Vec<bool>
     out
 }
 
+/// Keeps the relations with two visible ends, and all entities and passages. Whoever counts or ranks relations asks this
+/// first, or the numbers would tell that a hidden end exists.
+pub fn whole_ones(s: Snapshot, q: Query, recs: [norma.core.Seen]) -> Vec<bool>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let ids: Vec<norma.core.PublicId> = []
+    for r in fetch(s, recs, false)? { match r { .Some(x) => ids.push(x.id.clone()), .None => fail .Damaged(norma.core.Damaged { what: "an index names a record that isn't there" }) } }
+    ends_seen(s, q.unfiltered(), ids)?
+}
+
 /// One hop over all shards.
 pub fn hop_all(s: Snapshot, q: Query, ask: norma.core.HopAsk) -> Vec<norma.core.HopReply>
     needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }

@@ -1,0 +1,136 @@
+/// A small random company, stored as the worker stores it: two folds and a tail, on two shards.
+namespace norma.answers
+
+const ONTOLOGY: str = "format = 1\nname = \"town\"\n[entity.Thing]\nproperties.name = { type = \"text\", weight = 2.0 }\nproperties.team = \"string\"\nproperties.size = \"int\"\n[entity.Person]\nextends = \"Thing\"\n[passage.Note]\n[relation.knows]\nfrom = \"Thing\"\nto = \"Thing\"\nsymmetric = true\nweight = 0.5\n[relation.part_of]\nfrom = \"Thing\"\nto = \"Thing\"\ninverse = \"has_part\"\nchain = true\n[relation.mentions]\nfrom = \"Note\"\nto = \"Thing\"\ninverse = \"mentioned_in\"\n"
+const WORDS: [str; 6] = ["river", "budget", "engine", "orchid", "supplier", "falcon"]
+const SHARDS: u64 = 2
+const LISTS: u64 = 4
+const GROUPS: u64 = 3
+const THINGS: u64 = 8
+const NOTES: u64 = 7
+
+@derive(Copy, Eq, Show)
+enum Flaw { None, LooseWords, WideTable, NoRestrictions, NoToday }
+
+struct Rule { allow: Vec<u64>, deny: Vec<u64> }
+
+/// `steps` are the rows of the first fold, the second fold and the tail. The old snapshot is taken after the first.
+struct Town { rules: Vec<Rule>, steps: Vec<Vec<norma.core.Row>>, restricted: Vec<norma.core.RecNo>, ontology: Vec<u8>, ids: Vec<norma.core.PublicId> }
+
+fn thing(i: u64) -> norma.core.PublicId { norma.core.PublicId.of(if i % 3 == 0 { "Person" } else { "Thing" }, "$i") }
+/// Even blocks live on shard 0, and odd ones on shard 1.
+fn number(n: u64) -> norma.core.RecNo { norma.core.RecNo.at((n % 4).to_u32(), n.to_u32()) }
+fn words(mut t: std.Tape, n: u64) -> str { std.text.join([WORDS[t.pick(6)].clone() for _ in 0..1 + t.pick(n)], " ") }
+fn vector(mut t: std.Tape) -> norma.core.DenseVector { norma.core.DenseVector { space: "v", values: [(t.pick(9).to_f64() - 4.0).to_f32() + 0.5 for _ in 0u64..4] } }
+fn sparse(mut t: std.Tape) -> norma.core.SparseVector {
+    let v = norma.core.SparseVector { space: "s", indices: [], weights: [] }
+    for i in 0u32..5 { if i == 0 || t.bool() { v.indices.push(i * 7); v.weights.push((1 + t.pick(4)).to_f64().to_f32() / 2.0) } }
+    v
+}
+
+/// The content of record `n` in one version. Its ID and ends never change.
+fn content(mut t: std.Tape, id: norma.core.PublicId) -> norma.core.Record {
+    if norma.core.RelationKey.of(id) is .Some(k) {
+        let r = norma.core.Record.relation(k)
+        if t.bool() { r.meta.confidence = .Some(t.pick(5).to_f64() / 4.0) }
+        return r
+    }
+    let r = if id.type_name == "Note" { norma.core.Record.passage(id, words(mut t, 6)) } else { norma.core.Record.entity(id) }
+    if r.body is .Passage(p) { r.body = .Passage(norma.core.Passage { document: .Some(thing(t.pick(THINGS))), ..p.clone() }) } else {
+        r.body = .Entity { aliases: [words(mut t, 2)] }
+        r.properties = [
+            norma.core.Property { name: "name", value: .Text(words(mut t, 3)) }, norma.core.Property { name: "size", value: .Int(t.pick(4).to_i64()) },
+            norma.core.Property { name: "team", value: .Text(WORDS[t.pick(3)].clone()) },
+        ]
+    }
+    if t.pick(4) != 0 { r.vectors = [vector(mut t)] }
+    if t.pick(3) != 0 { r.sparse = [sparse(mut t)] }
+    r
+}
+
+fn some_town(mut t: std.Tape) -> Town fails { norma.ontology.Invalid } {
+    let next = norma.core.Root.empty(norma.core.Settings.new(true), norma.core.Id128 { hi: 0, lo: 0 }, 0).counters
+    let o = norma.ontology.compile_source(ONTOLOGY, norma.ontology.Names {}, mut next)?
+    let ids: Vec<norma.core.PublicId> = [thing(i) for i in 0..THINGS]
+    for i in 0..NOTES { ids.push(norma.core.PublicId.of("Note", "$i")) }
+    let ends: Vec<(u64, u64)> = [(0, 0) for _ in ids]
+    let types: Vec<norma.core.RowType> = []
+    for id in ids {
+        let no = o.type_id(id.type_name) ?? norma.core.TypeNo { n: 0 }
+        types.push(if id.type_name == "Note" { .Passage(no) } else { .Entity(no) })
+    }
+    let used: Set<(u64, u64)> = Set.new()
+    for _ in 0u64..22 {
+        let note = t.pick(3) == 0
+        let (a, b) = (if note { THINGS + t.pick(NOTES) } else { t.pick(THINGS) }, t.pick(THINGS))
+        if (!note && a >= b) || !used.insert((a, b)) { continue }
+        let name = if note { "mentions" } else if t.bool() { "knows" } else { "part_of" }
+        let no = match o.step(name) { .Some(s) => s.relation, .None => norma.core.RelationNo { n: 0 } }
+        ids.push(norma.core.RelationKey { source: ids[a].clone(), type_name: name, destination: ids[b].clone() }.public_id())
+        ends.push((a, b))
+        types.push(.Relation { no, source: number(a), destination: number(b) })
+    }
+    let w = Town { rules: [Rule { allow: [], deny: [] }], steps: [[], [], []], restricted: [], ontology: o.encode(), ids: ids.clone() }
+    for _ in 1..LISTS + 1 { w.rules.push(Rule { allow: [g for g in 0..GROUPS if t.pick(3) != 0], deny: [g for g in 0..GROUPS if t.pick(6) == 0] }) }
+    for i in 0..ids.len() { if t.pick(12) == 0 { w.restricted.push(number(i)) } }
+    // The state that each step leaves: the last row of each record, if it lives.
+    let now: Vec<Option<norma.core.Row>> = [.None for _ in ids]
+    let born: Vec<u64> = [if ends[i].0 == ends[i].1 { t.pick(4) / 2 } else { 0 } for i in 0..ids.len()]
+    for i in 0..ids.len() { if ends[i].0 != ends[i].1 { born[i] = std.num.max(t.pick(3), std.num.max(born[ends[i].0], born[ends[i].1])) } }
+    for step in 0u64..3 {
+        for i in 0..ids.len() {
+            let relation = ends[i].0 != ends[i].1
+            if born[i] > step { continue }
+            let open = now[i] is .Some(_)
+            if born[i] < step && !open { continue }
+            let orphan = relation && (now[ends[i].0] is .None || now[ends[i].1] is .None)
+            if !open && orphan { born[i] = 9; continue }
+            let had = norma.core.AclNo { n: 0 }
+            if now[i] is .Some(r) { had = r.acl }
+            if open && (orphan || t.pick(12) == 0) {
+                w.steps[step].push(norma.core.Row { rec: number(i), id: ids[i].clone(), type_no: types[i], acl: had, record: .None })
+                now[i] = .None
+            } else if !open || t.pick(4) == 0 {
+                let acl = if open && t.bool() { had } else { norma.core.AclNo { n: t.pick(LISTS + 1).to_u32() } }
+                let row = norma.core.Row { rec: number(i), id: ids[i].clone(), type_no: types[i], acl, record: .Some(content(mut t, ids[i])) }
+                w.steps[step].push(row.clone())
+                now[i] = .Some(row)
+            }
+        }
+        w.steps[step].sort_by { a, b => a.rec.cmp(b.rec) }
+    }
+    w
+}
+
+fn Town.may(w: Town, a: norma.core.AclNo, groups: [u64]) -> bool {
+    let r = w.rules[a.n.to_u64()]
+    a.n != 0 && groups.any { g => r.allow.contains(g) } && !groups.any { g => r.deny.contains(g) }
+}
+
+/// The rules of section 10 as a person reads them: what the caller sees now, or in the old snapshot.
+fn Town.visible(w: Town, old: bool, groups: [u64]) -> Set<norma.core.RecNo> {
+    let first: Map<norma.core.RecNo, norma.core.Row> = Map.new()
+    for r in w.steps[0] { first.insert(r.rec, r.clone()) }
+    let last: Map<norma.core.RecNo, norma.core.Row> = Map.new()
+    for s in w.steps { for r in s { last.insert(r.rec, r.clone()) } }
+    let has = if old { first } else { last }
+    let own: Set<norma.core.RecNo> = Set.new()
+    has.for_each { rec, r =>
+        let today = if last.get_view(rec) is .Some(x) { w.may(x.acl, groups) } else { false }
+        if r.record is .Some(_) && w.may(r.acl, groups) && today && !w.restricted.contains(rec) { let _ = own.insert(rec) }
+    }
+    let out: Set<norma.core.RecNo> = Set.new()
+    has.for_each { rec, r =>
+        let ends = if r.type_no is .Relation { source, destination, .. } { own.contains(source) && own.contains(destination) } else { true }
+        if ends && own.contains(rec) { let _ = out.insert(rec) }
+    }
+    out
+}
+
+/// The same company without the other records, and without any trace of them.
+fn Town.only(w: Town, keep: Set<norma.core.RecNo>) -> Town {
+    Town {
+        rules: [Rule { allow: r.allow.clone(), deny: r.deny.clone() } for r in w.rules], restricted: [], ontology: w.ontology.clone(), ids: w.ids.clone(),
+        steps: [[r.clone() for r in s if keep.contains(r.rec)] for s in w.steps],
+    }
+}
