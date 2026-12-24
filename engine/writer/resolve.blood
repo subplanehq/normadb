@@ -24,9 +24,14 @@ pub fn target_of(op: norma.core.Operation) -> norma.core.PublicId {
     }
 }
 
-priv fn mentions(op: norma.core.Operation) -> Vec<norma.core.PublicId> {
+priv fn named_by(op: norma.core.Operation) -> Vec<norma.core.PublicId> {
     let out: Vec<norma.core.PublicId> = [target_of(op)]
     if op is .Combine { into_id, .. } { out.push(into_id.clone()) }
+    match op {
+        .Put(r) | .Create(r) => for m in mentioned(r) { out.push(m.clone()); out.push(mention(r.id, m)) },
+        .Patch { set, .. } => for f in set { if f is .Mentions(ids) { for m in ids { out.push(m.clone()); out.push(mention(out[0], m)) } } },
+        _ => (),
+    }
     if norma.core.RelationKey.of(out[0]) is .Some(k) {
         out.push(k.source.clone())
         out.push(k.destination.clone())
@@ -36,8 +41,16 @@ priv fn mentions(op: norma.core.Operation) -> Vec<norma.core.PublicId> {
 
 pub fn names_of(w: norma.core.Write) -> Vec<norma.core.PublicId> {
     let seen: Set<norma.core.PublicId> = Set.new()
-    for op in w.operations { for id in mentions(op) { let _ = seen.insert(id.clone()) } }
+    for op in w.operations { for id in named_by(op) { let _ = seen.insert(id.clone()) } }
     seen.items()
+}
+
+priv const MENTIONS: str = "mentions"
+
+priv fn mentioned(r: norma.core.Record) -> Vec<norma.core.PublicId> { if r.body is .Passage(p) { p.mentions.clone() } else { [] } }
+
+priv fn mention(passage: norma.core.PublicId, entity: norma.core.PublicId) -> norma.core.PublicId {
+    norma.core.RelationKey { source: passage.clone(), type_name: MENTIONS, destination: entity.clone() }.public_id()
 }
 
 priv struct Work {
@@ -134,12 +147,18 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
     let id = target_of(op)
     let old = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(id))?
     match op {
-        .Put(r) => store(mut o, g, old, r, n, mut k),
+        .Put(r) => {
+            store(mut o, g, old, r, n, mut k)
+            link_mentions(mut o, g, cache, old, r, true, n, mut k)?
+        },
         .Create(r) => {
             if old is .Some(_) {
                 k.exists = true
                 k.bad.push(violation(n, id, "already_exists", "the record already exists", ""))
-            } else { store(mut o, g, old, r, n, mut k) }
+            } else {
+                store(mut o, g, old, r, n, mut k)
+                link_mentions(mut o, g, cache, old, r, true, n, mut k)?
+            }
         },
         .Patch { set, unset, .. } => {
             let .Some(f) = old else { fail missing(id) }
@@ -147,6 +166,7 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
             for x in set { set_field(mut r, x)? }
             for x in unset { unset_field(mut r, x)? }
             store(mut o, g, old, r, n, mut k)
+            link_mentions(mut o, g, cache, old, r, set.any({ x => x is .Mentions(_) }), n, mut k)?
         },
         .Delete(_) => {
             let links: Vec<norma.core.PublicId> = []
@@ -176,6 +196,35 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
             r.same_as = .None
             store_as(mut o, g, old, r, n, mut k)
         },
+    }
+}
+
+/// Keeps one relation per mention, with the access list of the passage. Without `listed` the write
+/// didn't touch the list, so a relation that is gone, perhaps with its entity, stays gone.
+priv fn link_mentions(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<Found>>, old: Option<Found>, new: norma.core.Record, listed: bool, n: u32, mut k: Work)
+    needs { Lookups } fails { norma.core.Fault }
+{
+    let wanted: Set<norma.core.PublicId> = Set.new()
+    let all: Set<norma.core.PublicId> = Set.new()
+    for m in mentioned(new) { let _ = wanted.insert(m.clone()); let _ = all.insert(m.clone()) }
+    if old is .Some(f) { for m in mentioned(f.record) { let _ = all.insert(m.clone()) } }
+    if all.is_empty() { return }
+    let entities = all.items()
+    let ids = [mention(new.id, m) for m in entities]
+    let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find_many(ids))?
+    for i in 0..ids.len() {
+        let keep = wanted.contains(entities[i])
+        if found[i] is .Some(f) {
+            if !keep { drop_row(mut o, g, f, n, mut k) } else if f.record.acl != new.acl {
+                let r = f.record.clone()
+                r.acl = new.acl.clone()
+                store_as(mut o, g, found[i], r, n, mut k)
+            }
+        } else if keep && listed {
+            let r = norma.core.Record.relation(norma.core.RelationKey { source: new.id.clone(), type_name: MENTIONS, destination: entities[i].clone() })
+            r.acl = new.acl.clone()
+            store_as(mut o, g, .None, r, n, mut k)
+        }
     }
 }
 
