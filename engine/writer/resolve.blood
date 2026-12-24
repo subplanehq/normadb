@@ -300,6 +300,7 @@ pub fn set_field(mut r: norma.core.Record, f: norma.core.Field) fails { norma.co
             r.tokens.retain { x => x.space != v.space }
             r.tokens.push(v.clone())
         },
+        .SameAs(_) => fail wrong_field("same_as"),
     }
 }
 

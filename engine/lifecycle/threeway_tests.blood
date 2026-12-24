@@ -86,9 +86,10 @@ test "a record survives being taken apart and put together" {
     r.properties.push(norma.core.Property { name: "b", value: .Text("x") })
     r.acl = .Some("staff")
     r.meta.confidence = .Some(0.5)
+    r.same_as = .Some(norma.core.PublicId.of("Person", "countess"))
     r.vectors.push(norma.core.DenseVector { space: "main", values: [1.0, 2.0] })
     assert Fields.of(r).record(r) == r
     let p = norma.core.Record.passage(norma.core.PublicId.of("Note", "1"), "hello")
     assert Fields.of(p).record(p) == p
-    assert changed_fields(.Some(Fields.of(r)), .Some(Fields.of(norma.core.Record.entity(r.id)))) == ["acl", "confidence", "properties.a", "properties.b", "vectors.main"]
+    assert changed_fields(.Some(Fields.of(r)), .Some(Fields.of(norma.core.Record.entity(r.id)))) == ["acl", "confidence", "properties.a", "properties.b", "same_as", "vectors.main"]
 }
