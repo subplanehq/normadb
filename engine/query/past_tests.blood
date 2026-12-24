@@ -1,0 +1,184 @@
+/// Older snapshots under the access lists of today, through the real folded parts, record lookups and permissions.
+namespace norma.query
+
+shareable service Shelf { fn put(bytes: [u8]) -> norma.core.ObjectRef; }
+
+struct Stored { all: Map<norma.core.ObjectId, Vec<u8>> }
+fn empty_shelf() -> Shared<Mutex<Stored>> { Shared.new_mutex<Stored>(Stored { all: Map.new() }) }
+
+layer Shelf.Memory: Shelf, norma.core.Blocks {
+    let state: Shared<Mutex<Stored>> = empty_shelf()
+    fn put(bytes: [u8]) -> norma.core.ObjectRef {
+        Shared.with_mutex(state) { mut s =>
+            let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 7 }, n: s.all.len() }
+            s.all.insert(id, bytes.to_vec())
+            norma.core.ObjectRef.of(id, bytes)
+        }
+    }
+    fn whole(_ns: str, o: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let got: Option<Vec<u8>> = Shared.with_mutex(state) { mut s => s.all.get_cloned(o.id) }
+        match got { .Some(b) => Shared.new(b), .None => fail .Store(.Missing) }
+    }
+    fn section(_ns: str, o: norma.core.ObjectRef, x: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let got: Option<Vec<u8>> = Shared.with_mutex(state) { mut s => s.all.get_cloned(o.id) }
+        let .Some(b) = got else { fail .Store(.Missing) }
+        if x.at + x.len > b.len() { fail .Damaged(norma.core.Damaged { what: "short" }) }
+        Shared.new(b[x.at..x.at + x.len].to_vec())
+    }
+    fn forget(_ns: str, _o: [norma.core.ObjectId]) {}
+}
+
+/// A person's row. `number` also decides the block, so that people live on different shards.
+priv fn person(name: str, number: u32, acl: norma.core.AclNo, live: bool) -> norma.core.Row {
+    let who = id("Person/$name")
+    norma.core.Row { rec: norma.core.RecNo.at(number % 4, number), id: who.clone(), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl, record: if live { .Some(norma.core.Record.entity(who)) } else { .None } }
+}
+
+/// Folds rows as the worker would.
+priv fn fold(rows: Vec<norma.core.Row>, shards: u16) -> norma.core.ObjectRef needs { Shelf } {
+    let m = norma.core.Manifest.empty(norma.core.Settings.new(true))
+    m.blocks = .Here([norma.core.BlockPlace { block: b, shard: norma.core.ShardNo { n: (b % shards.to_u32()).to_u16() } } for b in 0u32..4])
+    let gone = norma.core.LastAcls.new()
+    gone.follow(rows)
+    m.last_acls = .Here(gone.rows())
+    let parts: Vec<norma.core.Part> = []
+    let live = newest(rows.clone())
+    for k in 0..shards {
+        let no = norma.core.ShardNo { n: k }
+        let mine: Vec<norma.core.Row> = [r.clone() for r in live if r.rec.block() % shards.to_u32() == k.to_u32() && r.record is .Some(_)]
+        if mine.is_empty() { continue }
+        let built = norma.worker.build_records(no, mine)
+        built.append_move(norma.worker.build_keys(no, mine))
+        built.append_move(norma.permissions.build(no, mine))
+        for b in built {
+            // The reference in the part comes from the shelf, which names objects itself.
+            let (part, bytes) = norma.worker.seal_part(b, norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 0 }, n: 0 }, norma.core.JobNo { n: 1 })
+            part.object = Shelf.put(bytes)
+            parts.push(part)
+        }
+    }
+    m.parts = .Here(parts)
+    Shelf.put(norma.core.encode_object(.Manifest, m))
+}
+
+priv fn placed(b: norma.core.Branch, no: norma.core.BranchNo, at: norma.core.ObjectRef) -> norma.core.Branch {
+    if b.no == no { norma.core.Branch { manifest: .Some(at), ..b.clone() } } else { b.clone() }
+}
+
+/// What happened in a branch since the snapshot, folded or still in the tail.
+priv fn since(mut root: norma.core.Root, no: norma.core.BranchNo, before: Vec<norma.core.Row>, after: Vec<norma.core.Row>, shards: u16, folded: bool) needs { Shelf } {
+    let rows = if folded { let all = before.clone(); all.append_move(after.clone()); all } else { before.clone() }
+    let at = fold(rows, shards)
+    let live: Vec<norma.core.Branch> = [placed(b, no, at) for b in root.branches.here()]
+    let gone: Vec<norma.core.Branch> = [placed(b, no, at) for b in root.dropped.here()]
+    root.branches = .Here(live)
+    root.dropped = .Here(gone)
+    if !folded && !after.is_empty() {
+        root.tail.push(norma.core.TailEntry { branch: no, seq: root.seq, rows: after.len().to_u32(), data: .Inline(norma.core.Batch { requests: [], rows: after.clone(), replaces: [] }) })
+    }
+}
+
+priv fn new_root() -> norma.core.Root needs { Shelf } {
+    let r = norma.core.Root.empty(norma.core.Settings.new(true), norma.core.Id128 { hi: 0, lo: 1 }, 0)
+    r.seq = norma.core.Seq { n: 9 }
+    r.branches = .Here([norma.core.Branch { head: r.seq, ..r.branches.here()[0] }])
+    r.counters.next_record = 0x1_0000_0000
+    let rules: Vec<norma.core.AclRule> = [norma.core.AclRule { name: "staff", allow: ["staff", "board"], deny: [] }, norma.core.AclRule { name: "board", allow: ["board"], deny: [] }]
+    let table = norma.permissions.AclTable.new().edit(rules) catch { _ => norma.permissions.AclTable.new() }
+    assert table.find("staff") == .Some(STAFF) && table.find("board") == .Some(BOARD)
+    r.acl_table = .Some(Shelf.put(table.encode()))
+    r
+}
+
+priv const SIDE: norma.core.BranchNo = norma.core.BranchNo { n: 2 }
+
+/// A branch of `main`, dropped since or still there.
+priv fn side(mut r: norma.core.Root, dropped: bool, old_start: bool) {
+    let b = norma.core.Branch { no: SIDE, name: "side", parent: .Some(norma.core.MAIN), old_start, ..r.branches.here()[0] }
+    if dropped { r.dropped = .Here([b]) } else { r.branches = .Here([r.branches.here()[0].clone(), b]) }
+}
+
+priv fn keep_old(mut r: norma.core.Root, no: norma.core.BranchNo, rows: Vec<norma.core.Row>, shards: u16) needs { Shelf } {
+    r.retained = .Here([norma.core.Retained { name: "old", branch: no, seq: norma.core.Seq { n: 3 }, manifest: fold(rows, shards), created: 0, expires: .None }])
+}
+
+/// Which of these people a group sees, as one letter each.
+priv fn seen(r: norma.core.Root, at: ReadAt, group: str) -> str needs { norma.core.Blocks, norma.core.Permissions, norma.core.RecordIndex, std.tasks.Tasks } fails { norma.core.Fault } {
+    let s = told(try open_root("t", r.clone()))?
+    let snapshot = load("t", s, s.find(at)?)?
+    let ids: Vec<norma.core.PublicId> = [id("Person/a"), id("Person/b"), id("Person/c")]
+    let got = read_records(snapshot, .Some([group.clone()]), ids, false, norma.core.Deadline { at_ns: 1_000_000_000_000 })?.records
+    let out = ""
+    for x in got { if x is .Some(p) { out.push(p.id.key) } else { out.push("-") } }
+    out
+}
+
+priv fn old() -> ReadAt { ReadAt { snapshot: .Some("old") } }
+
+/// Everyone could see `a`, `b` and `c` then.
+priv fn first() -> Vec<norma.core.Row> { [person("a", 1, STAFF, true), person("b", 2, STAFF, true), person("c", 3, STAFF, true)] }
+
+test "an old snapshot shows no record that today's list hides, deleted records follow their last list, and a new record with the same ID counts too" {
+    provide { Shelf.Memory, std.tasks.PoolTasks } { provide { norma.core.Permissions.Live(1 << 20), norma.core.RecordIndex.Live } {
+        for shards in [1u16, 2, 4] { for folded in [true, false] {
+            // `a` moved to the board's list. `b` was deleted. `c` was deleted after it moved.
+            let r = new_root()
+            keep_old(mut r, norma.core.MAIN, first(), shards)
+            since(mut r, norma.core.MAIN, first(), [person("a", 1, BOARD, true), person("b", 2, STAFF, false), person("c", 3, BOARD, false)], shards, folded)
+            assert seen(r, old(), "staff")? == "-b-"
+            assert seen(r, old(), "board")? == "abc"
+            assert seen(r, old(), "guest")? == "---"
+            assert seen(r, ReadAt {}, "staff")? == "---"
+            // `b` came back as another record that only the board may see, and `c` as one for all.
+            let again = new_root()
+            keep_old(mut again, norma.core.MAIN, first(), shards)
+            let after: Vec<norma.core.Row> = [person("b", 2, STAFF, false), person("c", 3, STAFF, false), person("b", 6, BOARD, true), person("c", 7, STAFF, true)]
+            since(mut again, norma.core.MAIN, first(), after, shards, folded)
+            assert seen(again, old(), "staff")? == "a-c"
+            assert seen(again, old(), "board")? == "abc"
+        } }
+    } }
+}
+
+test "a snapshot of a dropped branch also follows the parent, by number and by public ID" {
+    provide { Shelf.Memory, std.tasks.PoolTasks } { provide { norma.core.Permissions.Live(1 << 20), norma.core.RecordIndex.Live } {
+        for shards in [1u16, 2, 4] { for folded in [true, false] {
+            // The branch took `a` from its parent, and made `b` and `c` itself. The parent made its own `b` under number 6.
+            for dropped in [true, false] {
+                let r = new_root()
+                side(mut r, dropped, false)
+                keep_old(mut r, SIDE, first(), shards)
+                since(mut r, SIDE, first(), [], shards, true)
+                since(mut r, norma.core.MAIN, [person("a", 1, STAFF, true)], [person("a", 1, BOARD, true), person("b", 6, BOARD, true)], shards, folded)
+                // While the branch lives, it decides alone.
+                assert seen(r, old(), "staff")? == (if dropped { "--c" } else { "abc" })
+                assert seen(r, old(), "board")? == "abc"
+            }
+        } }
+    } }
+}
+
+test "a branch that began from an old snapshot follows its parent in its newest state" {
+    provide { Shelf.Memory, std.tasks.PoolTasks } { provide { norma.core.Permissions.Live(1 << 20), norma.core.RecordIndex.Live } {
+        for shards in [1u16, 2, 4] { for folded in [true, false] {
+            for old_start in [true, false] {
+                let r = new_root()
+                side(mut r, false, old_start)
+                since(mut r, SIDE, first(), [person("c", 3, BOARD, true)], shards, folded)
+                since(mut r, norma.core.MAIN, first(), [person("a", 1, BOARD, true)], shards, folded)
+                assert seen(r, ReadAt { branch: "side" }, "staff")? == (if old_start { "-b-" } else { "ab-" })
+                assert seen(r, ReadAt { branch: "side" }, "board")? == "abc"
+            }
+        } }
+    } }
+}
+
+test "an old snapshot isn't shown when a branch that decides about it is gone from the root" {
+    provide { Shelf.Memory, std.tasks.PoolTasks } { provide { norma.core.Permissions.Live(1 << 20), norma.core.RecordIndex.Live } {
+        let r = new_root()
+        keep_old(mut r, SIDE, first(), 2)
+        since(mut r, norma.core.MAIN, first(), [], 2, true)
+        let got: Result<str, norma.core.Fault> = try seen(r, old(), "staff")
+        assert got is .Err(_)
+    } }
+}
