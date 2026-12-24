@@ -300,13 +300,30 @@ fn usage(ns: str) -> http.Response needs { norma.query.Snapshots, norma.core.Tim
     text_json(200, on_snapshot(ns, norma.query.ReadAt {}, READ_MS) { s, _ => .Ok(usage_json(s, used, since)) }?)
 }
 
-fn lost_writes(ns: str) -> http.Response needs { norma.query.Snapshots } fails { norma.core.Fault } {
-    let open: Vec<norma.core.OpenLog> = on_root(ns, norma.query.ReadAt {}) { r => .Ok(r.open_logs.clone()) }?
+/// `writes` is null while the machine hasn't come back. Only the request IDs are shown, because the records may be
+/// hidden from the caller.
+fn lost_writes(ns: str) -> http.Response needs { norma.query.Snapshots, norma.core.ObjectStore } fails { norma.core.Fault } {
+    let open: Vec<norma.writer.Report> = on_root(ns, norma.query.ReadAt {}) { r => try norma.writer.lost_reports(ns, r) }?
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("nodes")
     w.begin_array()
-    for l in open { w.begin_object(); w.field_str("node", l.node); w.field_u64("epoch", l.epoch.n); w.end_object() }
+    for r in open {
+        w.begin_object()
+        w.field_str("node", r.log.node)
+        w.field_u64("epoch", r.log.epoch.n)
+        match r.lost {
+            .Some(x) => {
+                w.field_bool("damaged", x.damaged)
+                w.key("writes")
+                w.begin_array()
+                for one in x.writes { w.begin_object(); w.field_str("request_id", one.request.text); w.field_u64("operations", one.operations.len()); w.end_object() }
+                w.end_array()
+            },
+            .None => { w.field_bool("damaged", false); w.field_null("writes") },
+        }
+        w.end_object()
+    }
     w.end_array()
     w.end_object()
     json(200, move w)
