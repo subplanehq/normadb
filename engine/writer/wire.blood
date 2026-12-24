@@ -1,9 +1,7 @@
-/// Checked reads and writes for the writer's own small formats.
 namespace norma.writer
 
 pub const NO_ID: norma.core.Id128 = norma.core.Id128 { hi: 0, lo: 0 }
 
-/// A checksum in the form that this area's files use.
 pub fn sum_of(bytes: [u8]) -> norma.core.Id128 {
     let d = norma.core.Digest.of(bytes)
     norma.core.Id128 { hi: d.hi, lo: d.lo }

@@ -1,18 +1,12 @@
-/// Names for new objects, and which uploads no applied root refers to yet.
 namespace norma.writer
 
-/// Shared by a node's writers and by whoever uploads for them.
 pub shareable service UploadBook {
-    /// This node writes the namespace now, under this epoch and nonce. Older entries are dropped.
     fn open(ns: str, epoch: norma.core.Epoch, nonce: norma.core.Id128);
-    /// A name that was never used. It counts as pending from now on. `None` if this node isn't the
-    /// writer.
     fn name(ns: str) -> Option<norma.core.ObjectId>;
     fn is_pending(ns: str, id: norma.core.ObjectId) -> bool;
     fn settled(ns: str, ids: [norma.core.ObjectId]);
     fn all(ns: str) -> Option<Vec<norma.core.ObjectId>>;
     fn close(ns: str);
-    /// Nothing from before this commit is left in the local log.
     fn log_erased(ns: str, seq: norma.core.Seq);
     fn erased(ns: str) -> norma.core.Seq;
 }
