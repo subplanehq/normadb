@@ -116,34 +116,32 @@ pub fn measure(w: World, t: Truth, raw: [norma.core.DenseVector], prepared: [f32
     let recalls: Vec<f64> = []
     let scored: u64 = 0
     let max = w.view.settings.exact_scan_max.to_u64()
-    for q in from..to {
+    // The first pass gives the recall and warms the memory. Only the passes after it are timed.
+    for rep in 0..repeats + 1 { for q in from..to {
         let c = cases[q * FILTERS + filter]
         let only = norma.core.RecordSet.of(c.list)
         let open = norma.core.Scope.head(.Some(w.mine), norma.core.Acls.of(w.column, w.tail), w.hidden)
         let scope = if filter == 0 { open } else { open.with_only(only) }
-        for rep in 0..repeats {
-            let late = norma.core.Deadline { at_ns: std.i64.MAX }
-            let start = norma.core.Timer.now_ns()
-            let hits: Vec<norma.core.Hit> = []
-            let n: u64 = c.list.len()
-            // The query engine's plan: a short list goes to `rescore` whole.
-            if filter > 0 && n <= max {
-                let list: Vec<norma.core.Hit> = []
-                for r in c.list { if scope.folded(r) is .Some(rec) { list.push(norma.core.Hit { rec, score: 0.0 }) } }
-                hits = norma.core.VectorIndex.rescore(w.view, raw[q], list, 10, late)?
-            } else {
-                let found = norma.core.VectorIndex.search(w.view, raw[q], scope, 10, 0, false, late)?
-                n = found.scored
-                hits = found.hits
-            }
-            times.push((norma.core.Timer.now_ns() - start).to_f64() / 1000000.0)
-            if rep > 0 { continue }
-            scored += n
-            let good: u64 = 0
-            for h in hits { if norma.vector.kernels.dot_f32(prepared[q * t.width..(q + 1) * t.width], row_of(t, h.rec.no().n)) >= c.tenth - 2e-7 { good += 1 } }
-            recalls.push(good.to_f64() / 10.0)
+        let late = norma.core.Deadline { at_ns: std.i64.MAX }
+        let start = norma.core.Timer.now_ns()
+        let hits: Vec<norma.core.Hit> = []
+        let n: u64 = c.list.len()
+        // The query engine's plan: a short list goes to `rescore` whole.
+        if filter > 0 && n <= max {
+            let list: Vec<norma.core.Hit> = []
+            for r in c.list { if scope.folded(r) is .Some(rec) { list.push(norma.core.Hit { rec, score: 0.0 }) } }
+            hits = norma.core.VectorIndex.rescore(w.view, raw[q], list, 10, late)?
+        } else {
+            let found = norma.core.VectorIndex.search(w.view, raw[q], scope, 10, 0, false, late)?
+            n = found.scored
+            hits = found.hits
         }
-    }
+        if rep > 0 { times.push((norma.core.Timer.now_ns() - start).to_f64() / 1000000.0); continue }
+        scored += n
+        let good: u64 = 0
+        for h in hits { if norma.vector.kernels.dot_f32(prepared[q * t.width..(q + 1) * t.width], row_of(t, h.rec.no().n)) >= c.tenth - 2e-7 { good += 1 } }
+        recalls.push(good.to_f64() / 10.0)
+    } }
     let sum: f64 = 0.0
     for r in recalls { sum += r }
     sort_numbers(mut times)
