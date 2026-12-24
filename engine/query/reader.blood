@@ -39,6 +39,10 @@ priv linear struct Held { etag: str, view: RootView, root: Shared<RootState> }
 
 priv const SLOTS_MAX: u64 = 32
 priv const IDLE_NS: i64 = 10_000_000_000
+/// An unused namespace is still looked at this often, so that cached blocks of purged data are dropped
+/// well before the 60 s lease of the older root ends.
+priv const IDLE_CHECK_NS: i64 = 20_000_000_000
+priv const IDLE_CHECKS_MAX: u64 = 8
 
 priv fn drop_known(move k: Known) { let Known { root, .. } = move k; Shared.release(move root) }
 priv fn drop_slot(move s: Slot) { let Slot { snapshot, .. } = move s; Shared.release(move snapshot) }
@@ -62,21 +66,35 @@ priv fn look(mut s: State, ns: str, now: i64) -> Option<Held> {
     .None
 }
 
-priv fn due(s: State, now: i64, rules: LeaseRules) -> Vec<str> { [k.ns.clone() for k in s.known if now - k.used_ns < IDLE_NS && now - k.view.sent_ns >= rules.check_ns] }
+priv fn due(s: State, now: i64, rules: LeaseRules) -> Vec<str> {
+    let out: Vec<str> = []
+    let idle: Vec<(i64, str)> = []
+    for k in s.known {
+        let age = now - k.view.sent_ns
+        if now - k.used_ns < IDLE_NS { if age >= rules.check_ns { out.push(k.ns.clone()) } }
+        else if age >= IDLE_CHECK_NS { idle.push((k.view.sent_ns, k.ns.clone())) }
+    }
+    idle.sort_by { a, b => a.0.cmp(b.0) }
+    idle.truncate(IDLE_CHECKS_MAX)
+    for (_, ns) in idle { out.push(ns.clone()) }
+    out
+}
 
 priv fn renew(mut s: State, ns: str, etag: str, sent: i64) {
     for i in 0..s.known.len() { if s.known[i].ns == ns && s.known[i].etag == etag { s.known[i].view = s.known[i].view.learn(s.known[i].view.seq, sent) } }
 }
 
-/// Takes in a newer root. An older one that arrives late is dropped.
+/// Takes in a newer root. An older one that arrives late is dropped. Only a query makes a namespace count as used.
 priv fn learn(mut s: State, ns: str, etag: str, seq: norma.core.Seq, sent: i64, now: i64, move root: Shared<RootState>) {
+    let used = now
     for i in 0..s.known.len() {
         if s.known[i].ns != ns { continue }
         if seq < s.known[i].view.seq { Shared.release(move root); return }
+        used = s.known[i].used_ns
         remove_known(mut s, i)
         break
     }
-    s.known.push_linear(Known { ns: ns.clone(), etag: etag.clone(), view: RootView { seq, sent_ns: sent }, used_ns: now, root: move root })
+    s.known.push_linear(Known { ns: ns.clone(), etag: etag.clone(), view: RootView { seq, sent_ns: sent }, used_ns: used, root: move root })
     let i: u64 = 0
     while i < s.slots.len() { if s.slots[i].ns == ns { remove_slot(mut s, i) } else { i += 1 } }
 }

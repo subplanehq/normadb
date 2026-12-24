@@ -225,3 +225,10 @@ layer norma.core.Caretaker.Unused: norma.core.Caretaker {
     fn step(_ns: str) -> bool { false }
     fn waiting_for(_ns: str, _purge: norma.core.Id128) -> Vec<norma.core.WaitingFor> { [.Rewrite] }
 }
+
+/// Refuses every schema that names a Person.
+layer norma.core.RowRules.Tiny: norma.core.RowRules {
+    fn violations(_ns: str, _root: norma.core.Root, rows: norma.core.Rewrite) -> Vec<norma.core.Violation> {
+        if (rows.schema ?? "").contains("Person") { [norma.core.Violation { operation: .None, id: norma.core.PublicId.of("Person", "ann"), rule: "required", message: "needs a birthday", field: "properties.birthday" }] } else { [] }
+    }
+}

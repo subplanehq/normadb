@@ -70,6 +70,10 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
     expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001&on_error=skip", LINES, lines), "200", ["\"lines\":3", "\"line\":2,\"code\":\"rule_violation\"", "\"line\":3,\"code\":\"bad_json\""])
     expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"min_seq\":3,\"text\":\"supplier\",\"explain\":true}"), "200", ["\"id\":\"Doc/1\"", "\"found_by\":[{\"search\":\"text\",\"rank\":1", "\"complete\":true", "\"stages\":["])
     expect(mut bad, send(port, "POST /v1/ns/acme/count", JSON, "{\"by\":\"@kind\"}"), "200", ["\"count\":4", "{\"value\":\"entity\",\"count\":2}"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/duplicates", JSON, "{\"limit\":5}"), "200", ["\"pairs\":[]", "\"next_cursor\":null"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/ontology/check", JSON, "{\"source\":\"format = 1\\n[entity.Company]\\n\"}"), "200", ["{\"ok\":true,\"errors\":[],\"violation_count\":0,\"violations\":[],\"changes\":[\"", "Company"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/ontology/check", JSON, "{\"source\":\"format = 1\\n[entity.Person]\\n\"}"), "200", ["\"ok\":false,\"errors\":[]", "\"violation_count\":1,\"violations\":[{\"id\":\"Person/ann\",\"rule\":\"required\""])
+    expect(mut bad, send(port, "POST /v1/ns/acme/ontology/check", JSON, "{\"source\":\"format = 1\\n[[\"}"), "200", ["\"ok\":false,\"errors\":[{\"line\":2,"])
     let first = send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3}")
     expect(mut bad, first, "200", ["\"next_cursor\":\"1.3."])
     let from = (try first.find("1.3.")).ok() ?? 0
@@ -121,7 +125,7 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
 test "a client can create a namespace, write, read, search and list over HTTP" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, norma.core.Timer.Ticks,
-        norma.core.Blocks.Unused, norma.core.Ontologies.Unused, norma.core.Permissions.Unused, norma.core.TextIndex.Tiny, norma.core.VectorIndex.Unused, TinyControl.Memory, norma.core.Reviews.Tiny, norma.core.Caretaker.Unused,
+        norma.core.Blocks.Unused, norma.core.Ontologies.Unused, norma.core.Permissions.Unused, norma.core.TextIndex.Tiny, norma.core.VectorIndex.Unused, TinyControl.Memory, norma.core.Reviews.Tiny, norma.core.RowRules.Tiny, norma.core.Caretaker.Unused,
         norma.core.RecordIndex.Live, norma.core.GraphIndex.Live,
     } {
         let signals = std.sys.Signals.open([std.sys.Signal.Usr2])?

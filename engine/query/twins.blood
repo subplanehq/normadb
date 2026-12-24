@@ -1,0 +1,108 @@
+namespace norma.query
+
+pub struct Pair {
+    pub a: norma.core.PublicId
+    pub b: norma.core.PublicId
+    /// 1 for a shared alias, otherwise how close the vectors are.
+    pub score: f64
+    pub alias: bool
+    pub vector: bool
+}
+
+/// Continue with the pairs of this entity, after the first `skip`.
+@derive(Copy, Eq, Show)
+pub struct PairsAt { pub rec: norma.core.RecNo, pub skip: u64 }
+
+pub struct Pairs { pub snapshot: SnapshotRef, pub pairs: Vec<Pair>, pub next: Option<PairsAt> }
+
+priv const CLOSE: f64 = 0.95
+priv const NEAREST: u64 = 20
+priv const SCAN_STEP: u64 = 50
+/// Entities looked at for one page. A page can come back empty and still have a cursor.
+priv const SCAN_MAX: u64 = 1000
+priv const NAMES_MAX: u64 = 16
+
+/// Pairs of entities that share an alias or have nearly the same vector. Without `types`, both must have the same
+/// type. Each pair is found from its lower record number, so it comes once.
+pub fn duplicates(s: Snapshot, groups: Option<Vec<str>>, types: [str], at: Option<PairsAt>, limit: u64, deadline: norma.core.Deadline) -> Pairs
+    needs { norma.core.TextIndex, norma.core.VectorIndex, norma.core.RecordIndex, norma.core.Permissions, norma.core.Ontologies, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let only = Selection { types: types.to_vec(), kinds: Kinds { entity: true, passage: false, relation: false } }
+    let q = begin_selection(s, groups, only, deadline)?
+    let out = Pairs { snapshot: s.reference(), pairs: [], next: .None }
+    let skip = match at { .Some(x) => x.skip, .None => 0 }
+    let after: Option<norma.core.RecNo> = match at { .Some(x) => if x.rec.n == 0 { .None } else { .Some(norma.core.RecNo.of(x.rec.n - 1)) }, .None => .None }
+    let scanned: u64 = 0
+    loop {
+        deadline_told(deadline)?
+        let found = told(try matching(s, q, after, SCAN_STEP + 1))?
+        let more = found.len() > SCAN_STEP
+        if more { found.truncate(SCAN_STEP) }
+        let records = told(try fetch(s, found, true))?
+        for i in 0..found.len() {
+            let me = found[i].no()
+            let .Some(r) = records[i] else { fail norma.core.Fault.of(.DamagedObject, "stored data is damaged") }
+            if out.pairs.len() == limit { out.next = .Some(PairsAt { rec: me, skip: 0 }); return out }
+            let mine = told(try pairs_of(s, q, me, r, types.len() > 0))?
+            let from = match at { .Some(x) => if x.rec == me { std.num.min(skip, mine.len()) } else { 0 }, .None => 0 }
+            for n in from..mine.len() {
+                if out.pairs.len() == limit { out.next = .Some(PairsAt { rec: me, skip: n }); return out }
+                out.pairs.push(mine[n].clone())
+            }
+        }
+        if !more { return out }
+        scanned += found.len()
+        let last = found[found.len() - 1].no()
+        if scanned >= SCAN_MAX { out.next = .Some(PairsAt { rec: norma.core.RecNo.of(last.n + 1), skip: 0 }); return out }
+        after = .Some(last)
+    }
+}
+
+priv fn pairs_of(s: Snapshot, q: Query, me: norma.core.RecNo, r: norma.core.Record, any_type: bool) -> Vec<Pair>
+    needs { norma.core.VectorIndex, norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let names: Vec<(str, u64)> = []
+    if r.body is .Entity { aliases } { for a in aliases { if names.len() < NAMES_MAX { names.push((a.clone(), 1)) } } }
+    let found: Map<norma.core.RecNo, norma.core.Seen> = Map.new()
+    let shared: Set<norma.core.RecNo> = Set.new()
+    if names.len() > 0 {
+        let got = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { view, _, scope => try alias_own(view, scope, names) } })?
+        for one in got { for h in one.hits { if h.rec.no() > me { let _ = found.insert(h.rec.no(), h.rec); let _ = shared.insert(h.rec.no()) } } }
+    }
+    for v in r.vectors {
+        let got = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { view, _, scope => try norma.core.VectorIndex.search(view, v, scope, (NEAREST + 1).to_u32(), 0, false, q.deadline) } })?
+        for h in merge_hits(got, NEAREST + 1) { if h.rec.no() > me { let _ = found.insert(h.rec.no(), h.rec) } }
+    }
+    let recs: Vec<norma.core.Seen> = [x for x in found.values()]
+    recs.sort()
+    let out: Vec<Pair> = []
+    let others = fetch(s, recs, r.vectors.len() > 0)?
+    for i in 0..recs.len() {
+        let .Some(o) = others[i] else { continue }
+        if !any_type && o.id.type_name != r.id.type_name { continue }
+        let near = closeness(r, o)
+        let alias = shared.contains(recs[i].no())
+        if alias || near >= CLOSE { out.push(Pair { a: r.id.clone(), b: o.id.clone(), score: if alias { 1.0 } else { near }, alias, vector: near >= CLOSE }) }
+    }
+    out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.b.text().cmp(b.b.text()) } }
+    out
+}
+
+/// The highest cosine between vectors of the same space and model.
+priv fn closeness(a: norma.core.Record, b: norma.core.Record) -> f64 {
+    let best: f64 = 0.0
+    for x in a.vectors {
+        for y in b.vectors {
+            if x.space != y.space || x.model != y.model || x.version != y.version || x.values.len() != y.values.len() { continue }
+            let (xy, xx, yy): (f64, f64, f64) = (0.0, 0.0, 0.0)
+            for i in 0..x.values.len() {
+                let (p, r) = (x.values[i].to_f64(), y.values[i].to_f64())
+                xy += p * r
+                xx += p * p
+                yy += r * r
+            }
+            if xx > 0.0 && yy > 0.0 { best = std.num.max(best, std.num.min(xy / std.f64.sqrt(xx * yy), 1.0)) }
+        }
+    }
+    best
+}

@@ -1,0 +1,82 @@
+namespace norma.api
+
+priv const LISTED: u64 = 100
+priv const NO_SCHEMA: str = "format = 1\n"
+
+/// What deploying a schema file would do. It changes nothing.
+fn check_ontology(ns: str, c: Caller, d: [u8]) -> http.Response
+    needs { norma.query.Snapshots, norma.core.Ontologies, norma.core.RowRules, norma.core.RecordIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks }
+    fails { norma.core.Fault }
+{
+    let m = place(d)?.members(d, ["branch", "source"])?
+    let branch: str = match m.take(d, "branch") { .Some(p) => p.name(d)?, .None => "main" }
+    let source = m.must(d, "source")?.text(d)?
+    let deployed = on_snapshot(ns, norma.query.ReadAt { branch: branch.clone() }, READ_MS) { s, _ => match s.state.manifest.ontology {
+        .Some(o) => try norma.query.told(try norma.core.Ontologies.source(s.ns, o)),
+        .None => .Ok(NO_SCHEMA.clone()),
+    } }?
+    let found: Result<Vec<str>, norma.ontology.Invalid> = try changed_lines(deployed, source)
+    let (lines, issues): (Vec<str>, Vec<norma.ontology.Issue>) = match move found { .Ok(x) => (x, []), .Err(e) => ([], e.issues.clone()) }
+    let broken: Vec<norma.core.Violation> = []
+    if issues.is_empty() {
+        broken = on_root(ns, norma.query.ReadAt {}) { r => try broken_by(ns, r, branch, source) }?
+    }
+    let listed = listable(ns, c, branch, broken)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", issues.is_empty() && broken.is_empty())
+    w.key("errors")
+    w.begin_array()
+    for i in issues {
+        w.begin_object()
+        w.field_u64("line", i.line)
+        w.field_u64("column", i.column)
+        w.field_str("message", if i.path.is_empty() { i.message.clone() } else { "${i.path}: ${i.message}" })
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("violation_count", broken.len())
+    w.key("violations")
+    put_violations(mut w, listed)
+    w.key("changes")
+    w.begin_array()
+    for l in lines { w.str(l) }
+    w.end_array()
+    w.end_object()
+    json(200, move w)
+}
+
+/// The numbers given out here are thrown away.
+priv fn changed_lines(deployed: str, source: str) -> Vec<str> fails { norma.ontology.Invalid } {
+    let next = norma.core.Counters { next_record: 1, next_cluster: 1, next_branch: 1, next_job: 1, next_acl: 1, next_type: 1, next_relation: 1, next_property: 1 }
+    let old = norma.ontology.compile_source(deployed, norma.ontology.Names {}, mut next)?
+    old.change(source, mut next)?.lines.clone()
+}
+
+priv fn broken_by(ns: str, root: norma.core.Root, branch: str, source: str) -> Vec<norma.core.Violation> needs { norma.core.RowRules } fails { norma.core.Fault } {
+    for b in root.branches.here() {
+        if b.name == branch { return norma.core.RowRules.violations(ns, root, norma.core.Rewrite { branch: b.no, was: b.content, schema: .Some(source.clone()), puts: [], deletes: [] })? }
+    }
+    fail norma.core.Fault.of(.BranchNotFound, "there is no such branch")
+}
+
+/// The first violations, without those of records that the caller may not see.
+fn listable(ns: str, c: Caller, branch: str, all: [norma.core.Violation]) -> Vec<norma.core.Violation>
+    needs { norma.query.Snapshots, norma.core.RecordIndex, norma.core.Permissions, norma.core.Timer, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    if all.is_empty() { return [] }
+    let first: Vec<norma.core.Violation> = [all[i].clone() for i in 0..std.num.min(all.len(), LISTED)]
+    let ids: Vec<norma.core.PublicId> = [v.id.clone() for v in first]
+    on_snapshot(ns, norma.query.ReadAt { branch: branch.clone() }, READ_MS) { s, deadline =>
+        if !s.settings.uses_acls { return .Ok(first.clone()) }
+        if c.groups is .None { return .Ok([]) }
+        try visible(s, c.groups.clone(), first, ids, deadline)
+    }?
+}
+
+priv fn visible(s: norma.query.Snapshot, groups: Option<Vec<str>>, first: [norma.core.Violation], ids: [norma.core.PublicId], deadline: norma.core.Deadline) -> Vec<norma.core.Violation>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
+{
+    let seen = norma.query.read_records(s, groups, ids, false, deadline)?.records
+    [first[i].clone() for i in 0..first.len() if seen[i] is .Some(_)]
+}

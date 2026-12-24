@@ -310,47 +310,66 @@ priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma
     let steps = weighted(s, step_list(s, e.relations, "expand.relations")?, r.relation_weights)?
     let out: Vec<Trail> = []
     if steps.len() == 0 || seeds.len() == 0 { return out }
-    provide { norma.graph.Shards.Pinned(s, q) } {
-        match e.method {
-            .Typed => {
-                let ask = norma.graph.Expand {
-                    seeds: seeds.to_vec(), steps, hops: if e.hops == 2 { .Two } else { .One },
-                    per_node: norma.graph.PerStep(e.per_node.to_u64()), keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
+    match e.method {
+        .Typed => {
+            let ask = norma.graph.Expand {
+                seeds: seeds.to_vec(), steps, hops: if e.hops == 2 { .Two } else { .One },
+                per_node: norma.graph.PerStep(e.per_node.to_u64()), keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
+            }
+            let got = told(try graph_expand(s, q, ask))?
+            if got.incomplete { warn(mut warnings, "relations_limit") }
+            for i in 0..got.reached.len() {
+                let at = got.reached[i]
+                let links: Vec<Link> = []
+                let vias = got.path(i)
+                for n in 0..vias.len() {
+                    let to = if n + 1 < vias.len() { vias[n + 1].from } else { at.node }
+                    links.push(Link { from: vias[n].from, relation: vias[n].relation, reverse: vias[n].step.reverse, to })
                 }
-                let got = told(try graph_expand(ask))?
-                if got.incomplete { warn(mut warnings, "relations_limit") }
-                for i in 0..got.reached.len() {
-                    let at = got.reached[i]
-                    let links: Vec<Link> = []
-                    let vias = got.path(i)
-                    for n in 0..vias.len() {
-                        let to = if n + 1 < vias.len() { vias[n + 1].from } else { at.node }
-                        links.push(Link { from: vias[n].from, relation: vias[n].relation, reverse: vias[n].step.reverse, to })
-                    }
-                    if links.len() > 0 { if links[0].from == at.node { links = [] } }
-                    out.push(Trail { node: at.node, score: at.score, implied: false, links })
-                }
-            },
-            .PageRank => {
-                let ask = norma.graph.PageRank {
-                    seeds: seeds.to_vec(), steps, restart: 1.0 - e.damping, per_node: norma.graph.PerStep(e.per_node.to_u64()),
-                    keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
-                }
-                let got = told(try graph_rank(ask))?
-                if got.incomplete { warn(mut warnings, "neighborhood_limit") }
-                for x in got.ranked { out.push(Trail { node: x.node, score: x.mass, implied: false, links: [] }) }
-            },
-        }
+                if links.len() > 0 { if links[0].from == at.node { links = [] } }
+                out.push(Trail { node: at.node, score: at.score, implied: false, links })
+            }
+        },
+        .PageRank => {
+            let ask = norma.graph.PageRank {
+                seeds: seeds.to_vec(), steps, restart: 1.0 - e.damping, per_node: norma.graph.PerStep(e.per_node.to_u64()),
+                keep: norma.graph.Keep(e.intermediates.to_u64()), at: r.valid_at,
+            }
+            let got = told(try graph_rank(s, q, ask))?
+            if got.incomplete { warn(mut warnings, "neighborhood_limit") }
+            for x in got.ranked { out.push(Trail { node: x.node, score: x.mass, implied: false, links: [] }) }
+        },
     }
     out
 }
 
-priv fn graph_expand(ask: norma.graph.Expand) -> norma.graph.Expanded needs { norma.graph.Shards } fails { norma.core.IndexError } {
-    norma.graph.expand(ask) catch { norma.graph.BadWeight {} => fail .Damaged(norma.core.Damaged { what: "a relation has a bad weight" }), _ => ? }
+priv const BAD_WEIGHT: norma.core.IndexError = .Damaged(norma.core.Damaged { what: "a relation has a bad weight" })
+
+priv fn graph_expand(s: Snapshot, q: Query, ask: norma.graph.Expand) -> norma.graph.Expanded needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let x = norma.graph.Expansion.new(ask) catch { norma.graph.BadWeight {} => fail BAD_WEIGHT }
+    while x.ask() is .Some(hop) {
+        let replies = hop_all(s, q, hop)?
+        x.absorb(hop, replies)?
+    }
+    x.finish()
 }
 
-priv fn graph_rank(ask: norma.graph.PageRank) -> norma.graph.Ranked needs { norma.graph.Shards } fails { norma.core.IndexError } {
-    norma.graph.page_rank(ask) catch { norma.graph.BadWeight {} => fail .Damaged(norma.core.Damaged { what: "a relation has a bad weight" }), _ => ? }
+priv fn graph_rank(s: Snapshot, q: Query, ask: norma.graph.PageRank) -> norma.graph.Ranked needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let x = norma.graph.Ranking.new(ask) catch { norma.graph.BadWeight {} => fail BAD_WEIGHT }
+    while x.ask() is .Some(hop) {
+        let replies = hop_all(s, q, hop)?
+        x.absorb(hop, replies)?
+    }
+    x.finish()
+}
+
+priv fn graph_follow(s: Snapshot, q: Query, ask: norma.graph.Follow) -> norma.graph.Walk needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let x = norma.graph.Walk.new(ask)
+    while x.ask() is .Some(hop) {
+        let replies = hop_all(s, q, hop)?
+        x.absorb(hop, replies)?
+    }
+    x
 }
 
 priv fn warn(mut all: Vec<str>, code: str) { if !all.contains(code) { all.push(code.clone()) } }
@@ -368,18 +387,16 @@ priv fn chains(s: Snapshot, q: Query, r: SearchRequest, c: Chains, seeds: [norma
         for x in steps { if !told(try norma.core.Ontologies.is_chain(s.ns, o, x.relation))? { fail bad(.BadRequest, "follow_chains.relations", "the ontology doesn't mark `$bare` as a chain") } }
         let ways: Vec<norma.core.Step> = [norma.core.Step { relation: x.relation, reverse: x.reverse != back } for x in steps]
         let ask = norma.graph.Follow { seeds: [x.node for x in seeds], steps: ways, depth: norma.graph.Depth(c.max_steps.to_u64()), at: r.valid_at }
-        provide { norma.graph.Shards.Pinned(s, q) } {
-            let walk = told(try norma.graph.follow(ask))?
-            if walk.incomplete { warn(mut warnings, "relations_limit") }
-            for i in 0..walk.found.len() {
-                let f = walk.found[i]
-                if f.depth == 0 { continue }
-                let links: Vec<Link> = []
-                let from = f.node
-                for j in walk.path(i) { links.push(Link { from, relation: j.relation, reverse: j.step.reverse, to: j.node }); from = j.node }
-                if links.len() > 0 { links[0].from = start_of(walk, i) }
-                out.push(Trail { node: f.node, score: 1.0 / f.depth.to_f64(), implied: f.depth > 1, links })
-            }
+        let walk = told(try graph_follow(s, q, ask))?
+        if walk.incomplete { warn(mut warnings, "relations_limit") }
+        for i in 0..walk.found.len() {
+            let f = walk.found[i]
+            if f.depth == 0 { continue }
+            let links: Vec<Link> = []
+            let from = f.node
+            for j in walk.path(i) { links.push(Link { from, relation: j.relation, reverse: j.step.reverse, to: j.node }); from = j.node }
+            if links.len() > 0 { links[0].from = start_of(walk, i) }
+            out.push(Trail { node: f.node, score: 1.0 / f.depth.to_f64(), implied: f.depth > 1, links })
         }
     }
     out
