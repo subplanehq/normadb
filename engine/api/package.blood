@@ -10,7 +10,7 @@ Package {
     ]
     test_deps: [
         Dep { name: "norma.graph", source: .Path { path: "../graph" } }
-        Dep { name: "norma.worker", source: .Path { path: "../worker" } }
+        Dep { name: "norma.worker", source: .Path { path: "../worker" }, caps: [.Fs, .Net] }
         Dep { name: "verify", source: .Blood }
     ]
 }
