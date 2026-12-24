@@ -91,8 +91,8 @@ pub struct VectorTuning {
     pub train_passes: u32 = 10
     /// A search visits the nearest clusters until this many held a permitted record, and it has
     /// scored at least `min_codes` permitted codes.
-    pub probe_clusters: u32 = 64
-    pub min_codes: u32 = 10_000
+    pub probe_clusters: u32 = 80
+    pub min_codes: u32 = 8_000
 }
 
 /// Index settings stored with the data. They change what new parts look like. Old parts keep the
