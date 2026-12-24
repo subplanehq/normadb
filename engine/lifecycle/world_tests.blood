@@ -258,7 +258,7 @@ pub fn still_there(r: norma.core.Root) -> bool needs { norma.core.ObjectStore, B
 }
 
 pub fn World.turn(mut w: World) -> bool
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.RowRules, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
 {
     w.keeper.observe(w.root, norma.core.Timer.now_ns(), w.settled)
@@ -273,7 +273,7 @@ pub fn World.turn(mut w: World) -> bool
 }
 
 pub fn World.settle(mut w: World, turns: u64)
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.RowRules, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
 {
     for _ in 0..turns { if !w.turn()? { norma.core.TimerControl.advance(20_000_000_000) } }
@@ -447,4 +447,29 @@ pub fn knows_row(rec: u64, a: (u64, u64), b: (u64, u64)) -> norma.core.Row {
         rec: norma.core.RecNo.of(rec), id: key.public_id(), acl: norma.core.AclNo { n: 0 }, record: .Some(norma.core.Record.relation(key)),
         type_no: .Relation { no: norma.core.RelationNo { n: 1 }, source: norma.core.RecNo.of(a.0), destination: norma.core.RecNo.of(b.0) },
     }
+}
+
+/// Every person but 3 needs someone to know. The rows in a [[World]] tell who does.
+pub layer NeedsFriends: norma.core.RowRules needs { norma.core.ObjectStore } {
+    fn violations(ns: str, root: norma.core.Root, rows: norma.core.Rewrite) -> Vec<norma.core.Violation> fails { norma.core.Fault } {
+        let out: Vec<norma.core.Violation> = []
+        for x in rows.puts { if x.id != person(3) && !knows_someone(ns, root, rows.branch, x.id) { out.push(norma.core.Violation { operation: .None, id: x.id.clone(), rule: "required_link", message: "" }) } }
+        out
+    }
+}
+
+priv fn knows_someone(ns: str, root: norma.core.Root, no: norma.core.BranchNo, id: norma.core.PublicId) -> bool needs { norma.core.ObjectStore } {
+    let at: Option<norma.core.ObjectRef> = match root.branch(no) { .Some(b) => b.manifest, .None => .None }
+    let made: Option<Side> = try side_of(ns, root, at, .Some(no))
+    let .Some(side) = move made else { return false }
+    for v in side.views {
+        for row in view_rows(v) {
+            let .Some(k) = norma.core.RelationKey.of(row.id) else { continue }
+            if k.source != id || row.record is .None { continue }
+            let hidden = false
+            for p in root.purges { if (p.load(ns) ?? return false).covers(row.rec, row.id) { hidden = true } }
+            if !hidden { return true }
+        }
+    }
+    false
 }
