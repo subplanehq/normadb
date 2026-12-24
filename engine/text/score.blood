@@ -2,17 +2,13 @@
 /// terms, the parts or the shards, and a bound can never fall below a score through rounding.
 namespace norma.text
 
-/// Steps per point of score, unless a query is so large that it needs coarser ones.
 priv const ONE: f64 = 262144.0
 
 /// All terms of a query together may add this much, so that a total always fits into a `u32`.
 priv const TOTAL_MAX: f64 = 4000000000.0
 
-/// Impacts below this are looked up in a table. For text, these are the frequencies up to 15.
 priv const TABLE: u64 = 4096
 
-/// Steps per point of score, for terms that can add at most `most[i]` points. It follows from the
-/// query and the statistics alone, so all parts and shards use the same one.
 pub fn score_unit(most: [f64]) -> f64 {
     let sum: f64 = 0.0
     for x in most { sum += x }
@@ -28,15 +24,12 @@ pub fn length_code(len: u32) -> u8 {
     (32 + (e - 5) * 16 + ((n >> (e - 4)) & 15)).to_u8()
 }
 
-/// The shortest field length with this code.
 pub fn code_length(code: u8) -> u32 {
     let c = code.to_u32()
     if c < 32 { return c }
     (16 + (c & 15)) << ((c >> 4) - 1)
 }
 
-/// A text posting's impact: the frequency in the high byte, the length code in the low byte.
-/// Frequencies above 255 count as 255. BM25 is already within half a percent of its limit there.
 pub fn text_impact(tf: u32, len: u32) -> u16 {
     (std.num.min(tf, 255).to_u16() << 8) | length_code(len).to_u16()
 }
@@ -45,15 +38,12 @@ pub fn text_impact(tf: u32, len: u32) -> u16 {
 /// frequency, and at most the length.
 @inline pub fn dominates(a: u16, b: u16) -> bool { (a >> 8) >= (b >> 8) && (a & 255) <= (b & 255) }
 
-/// BM25 settings. They are chosen per query, because stored blocks don't depend on them.
 @derive(Copy)
 pub struct Bm25 { pub k1: f64 = 1.2, pub b: f64 = 0.75 }
 
-/// What BM25 needs to know about the passages that count for this caller.
 @derive(Copy)
 pub struct FieldStats { pub docs: u64, pub tokens: u64 }
 
-/// How much one query term adds for each impact.
 pub struct Weights { priv table: Vec<u32>, priv top: f32, priv norm: Vec<f32> }
 
 /// The formula. Each step is a rounded operation that never reverses an order: `norm / tf` falls
@@ -61,13 +51,11 @@ pub struct Weights { priv table: Vec<u32>, priv top: f32, priv norm: Vec<f32> }
 /// with `tf` and never rises with the length, also after rounding. A match always adds at least 1.
 @inline priv fn bm25(top: f32, norm: f32, tf: f32) -> u32 { std.num.max((top / (1.0 + norm / tf)).to_u32(), 1) }
 
-/// The most a term can add, in points.
 pub fn text_most(m: Bm25, st: FieldStats, df: u64, boost: f64) -> f64 {
     let docs = std.num.max(st.docs, df).to_f64()
     std.f64.ln(1.0 + (docs - df.to_f64() + 0.5) / (df.to_f64() + 0.5)) * (m.k1 + 1.0) * boost
 }
 
-/// Weights of a text term that can add at most `most` steps.
 pub fn Weights.text(m: Bm25, st: FieldStats, most: f64) -> Weights {
     let top = most.to_f32()
     let avg = std.num.max(st.tokens, 1).to_f64() / std.num.max(st.docs, 1).to_f64()
@@ -90,7 +78,6 @@ pub fn weight_code(x: f32) -> u8 {
 }
 pub fn code_weight(c: u8) -> f64 { if c == 0 { 0.0 } else { std.f64.exp2((c.to_f64() - 128.0) / 16.0) } }
 
-/// Weights of a sparse dimension that the query gives `steps` per 1.0 in the record.
 pub fn Weights.sparse(steps: f64) -> Weights {
     let table: Vec<u32> = Vec.filled(256, 0)
     for c in 1..256 { table[c] = std.num.max((steps * code_weight(c.to_u8())).to_u32(), 1) }

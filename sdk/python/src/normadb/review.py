@@ -43,7 +43,7 @@ class Group:
     high: float | None
     size: int = 0
     sample: list[Json] = field(default_factory=list)
-    """Changes as in docs/api.md, section 8, with ``source``, ``target`` and ``fields``."""
+    """Changes of the branch, with ``source``, ``target`` and ``fields``."""
     accepted: bool | None = None
     _ids: list[str] = field(default_factory=list, repr=False)
 

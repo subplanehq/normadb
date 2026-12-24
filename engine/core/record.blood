@@ -1,8 +1,6 @@
-/// Records as clients write them (docs/api.md, section 3), and as commits carry them.
 namespace norma.core
 
-/// A property value. The ontology decides which of these a property takes. Dates are days and times
-/// are microseconds since 1970 in UTC.
+/// Dates are days and times are microseconds since 1970 in UTC.
 @derive(Eq, Show, bind.Pack)
 pub enum Value {
     Text(str),
@@ -25,7 +23,6 @@ pub struct Property {
     pub value: Value
 }
 
-/// Where a fact comes from.
 @derive(Eq, Show, bind.Pack)
 pub struct Source {
     pub uri: str = ""
@@ -38,12 +35,10 @@ pub struct Source {
 pub struct FactMeta {
     pub source: Option<Source> = .None
     pub confidence: Option<f64> = .None
-    /// Microseconds since 1970. The start is inclusive, and the end isn't.
     pub valid_from: Option<i64> = .None
     pub valid_to: Option<i64> = .None
 }
 
-/// A dense vector in a named space, with the model that made it.
 @derive(Eq, Show, bind.Pack)
 pub struct DenseVector {
     pub space: str
@@ -52,7 +47,6 @@ pub struct DenseVector {
     pub version: str = ""
 }
 
-/// A learned sparse vector: indices in rising order, and a weight for each.
 @derive(Eq, Show, bind.Pack)
 pub struct SparseVector {
     pub space: str
@@ -62,7 +56,6 @@ pub struct SparseVector {
     pub version: str = ""
 }
 
-/// Token vectors for MaxSim, one after another in `values`.
 @derive(Eq, Show, bind.Pack)
 pub struct MultiVector {
     pub space: str
@@ -87,21 +80,17 @@ pub enum Body {
     Relation(RelationKey),
 }
 
-/// A whole record, as it was written. For a relation, `id` is always `key.public_id()`.
 @derive(Eq, Show, bind.Pack)
 pub struct Record {
     pub id: PublicId
     pub body: Body
-    /// In order of name, each name once.
     pub properties: Vec<Property>
     pub meta: FactMeta
-    /// Name of the access list. `None` hides the record from everyone if the namespace uses them.
+    /// `None` hides the record from everyone if the namespace uses access lists.
     pub acl: Option<str>
     pub vectors: Vec<DenseVector>
     pub sparse: Vec<SparseVector>
     pub tokens: Vec<MultiVector>
-    /// Set on an entity that was combined into another one: both are the same thing. Undoing the
-    /// combine clears it.
     pub same_as: Option<PublicId> = .None
 }
 
@@ -120,20 +109,16 @@ pub fn Record.property(r: Record, name: str) -> Option<view Value> {
     .None
 }
 
-/// One operation of a write request.
 @derive(Eq, Show, bind.Pack)
 pub enum Operation {
-    /// Creates the record, or replaces all of it.
     Put(Record),
     Create(Record),
     Patch { id: PublicId, set: Vec<Field>, unset: Vec<str> },
-    /// Also deletes the record's relations. Not an error if it is missing.
     Delete(PublicId),
     Combine { from_id: PublicId, into_id: PublicId },
     Uncombine(PublicId),
 }
 
-/// A field that a patch replaces. Properties are merged by name, and all others are replaced whole.
 @derive(Eq, Show, bind.Pack)
 pub enum Field {
     Property(Property),
@@ -158,16 +143,13 @@ pub enum WriteMode { Durable, Fast }
 @derive(Eq, Show, bind.Pack)
 pub struct Write {
     pub request: RequestId
-    /// Digest of the request's content, so that another write under the same ID can be refused.
     pub digest: Digest
-    /// The newest commit that the client has seen, if it says so.
     pub base: Option<Seq>
     pub branch: str
     pub mode: WriteMode
     pub operations: Vec<Operation>
 }
 
-/// What a row is in the ontology's numbers. The writer resolves a relation's ends when it commits.
 @derive(Copy, Eq, Show, bind.Pack)
 pub enum RowType {
     Entity(TypeNo),
@@ -175,24 +157,18 @@ pub enum RowType {
     Relation { no: RelationNo, source: RecNo, destination: RecNo },
 }
 
-/// A record as one commit leaves it. This is all that part builders see.
 @derive(Eq, Show, bind.Pack)
 pub struct Row {
     pub rec: RecNo
     pub id: PublicId
     pub type_no: RowType
-    /// For a delete, the list that the record had until then.
     pub acl: AclNo
-    /// `None` for a delete.
     pub record: Option<Record>
 }
 
-/// Rows of one commit on one branch that aren't folded yet. The request IDs commit with them.
 @derive(Eq, Show, bind.Pack)
 pub struct Batch {
     pub requests: Vec<SeenRequest>
-    /// Each record once, as the whole batch leaves it.
     pub rows: Vec<Row>
-    /// Records that had a row before this batch, which it hides.
     pub replaces: Vec<RecNo>
 }

@@ -308,7 +308,6 @@ priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma
                     let to = if n + 1 < vias.len() { vias[n + 1].from } else { at.node }
                     links.push(Link { from: vias[n].from, relation: vias[n].relation, reverse: vias[n].step.reverse, to })
                 }
-                // The way back to a starting node explains nothing.
                 if links.len() > 0 { if links[0].from == at.node { links = [] } }
                 out.push(Trail { node: at.node, score: at.score, implied: false, links })
             }
@@ -326,33 +325,33 @@ priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma
     out
 }
 
-/// The request's checks already refused bad weights, so one here comes from a damaged ontology.
-priv fn bad_weight() -> norma.core.IndexError { .Damaged(norma.core.Damaged { what: "a relation has a bad weight" }) }
+priv const BAD_WEIGHT: norma.core.IndexError = .Damaged(norma.core.Damaged { what: "a relation has a bad weight" })
 
-// The graph steps are driven from here, one hop at a time over all shards. A layer that lent them the
-// snapshot would be simpler, but Blood lets no layer that borrows its state read from storage.
-priv fn graph_expand(s: Snapshot, q: Query, ask: norma.graph.Expand) -> norma.graph.Expanded
-    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
-{
-    let x = norma.graph.Expansion.new(ask) catch { norma.graph.BadWeight {} => fail bad_weight() }
-    while x.ask() is .Some(hop) { x.absorb(hop, hop_all(s, q, hop)?)? }
+priv fn graph_expand(s: Snapshot, q: Query, ask: norma.graph.Expand) -> norma.graph.Expanded needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let x = norma.graph.Expansion.new(ask) catch { norma.graph.BadWeight {} => fail BAD_WEIGHT }
+    while x.ask() is .Some(hop) {
+        let replies = hop_all(s, q, hop)?
+        x.absorb(hop, replies)?
+    }
     x.finish()
 }
 
-priv fn graph_rank(s: Snapshot, q: Query, ask: norma.graph.PageRank) -> norma.graph.Ranked
-    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
-{
-    let x = norma.graph.Ranking.new(ask) catch { norma.graph.BadWeight {} => fail bad_weight() }
-    while x.ask() is .Some(hop) { x.absorb(hop, hop_all(s, q, hop)?)? }
+priv fn graph_rank(s: Snapshot, q: Query, ask: norma.graph.PageRank) -> norma.graph.Ranked needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let x = norma.graph.Ranking.new(ask) catch { norma.graph.BadWeight {} => fail BAD_WEIGHT }
+    while x.ask() is .Some(hop) {
+        let replies = hop_all(s, q, hop)?
+        x.absorb(hop, replies)?
+    }
     x.finish()
 }
 
-priv fn graph_follow(s: Snapshot, q: Query, ask: norma.graph.Follow) -> norma.graph.Walk
-    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
-{
-    let w = norma.graph.Walk.new(ask)
-    while w.ask() is .Some(hop) { w.absorb(hop, hop_all(s, q, hop)?)? }
-    w
+priv fn graph_follow(s: Snapshot, q: Query, ask: norma.graph.Follow) -> norma.graph.Walk needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let x = norma.graph.Walk.new(ask)
+    while x.ask() is .Some(hop) {
+        let replies = hop_all(s, q, hop)?
+        x.absorb(hop, replies)?
+    }
+    x
 }
 
 priv fn warn(mut all: Vec<str>, code: str) { if !all.contains(code) { all.push(code.clone()) } }
@@ -378,7 +377,6 @@ priv fn chains(s: Snapshot, q: Query, r: SearchRequest, c: Chains, seeds: [norma
             let links: Vec<Link> = []
             let from = f.node
             for j in walk.path(i) { links.push(Link { from, relation: j.relation, reverse: j.step.reverse, to: j.node }); from = j.node }
-            // The walk's links name the node they lead to. The first one starts at the seed.
             if links.len() > 0 { links[0].from = start_of(walk, i) }
             out.push(Trail { node: f.node, score: 1.0 / f.depth.to_f64(), implied: f.depth > 1, links })
         }

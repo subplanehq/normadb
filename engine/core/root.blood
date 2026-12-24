@@ -1,7 +1,5 @@
-/// The root: the only object of a namespace that ever changes (section 3).
 namespace norma.core
 
-/// Highest numbers given out so far. A new writer continues from here.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct Counters {
     pub next_record: u64
@@ -20,7 +18,6 @@ pub enum TailData {
     Stored(ObjectRef),
 }
 
-/// A committed batch that isn't folded yet.
 @derive(Eq, Show, bind.Pack)
 pub struct TailEntry {
     pub branch: BranchNo
@@ -34,18 +31,13 @@ pub struct Branch {
     pub no: BranchNo
     pub name: str
     pub parent: Option<BranchNo>
-    /// Created from an older snapshot than its parent's newest one. Such a branch brings back old access lists, so
-    /// the parent's current ones must allow its records too, as for a dropped branch.
+    /// Such a branch brings back old access lists, so the parent's current ones must allow its records too.
     pub old_start: bool
-    /// Wall clock, for people.
     pub created: i64
-    /// `None` until the first fold.
     pub manifest: Option<ObjectRef>
     pub head: Seq
     pub content: ContentVersion
-    /// The snapshot that the next merge compares with. Clean-up keeps it.
     pub merge_base: Option<ObjectRef>
-    /// Last own snapshot that went into the parent, and last parent snapshot that came in.
     pub merged_up: Seq
     pub merged_down: Seq
 }
@@ -57,19 +49,17 @@ pub struct Retained {
     pub seq: Seq
     pub manifest: ObjectRef
     pub created: i64
-    /// Wall clock, or `None` to keep it until someone drops it.
     pub expires: Option<i64>
 }
 
-/// Objects decided for deletion. `seq` identifies the list, and each process counts the wait from
-/// when it first saw that number. Combining lists gives them the `seq` of that commit.
+/// Each process counts the wait from when it first saw this `seq`. Combining lists gives them the `seq` of that
+/// commit.
 @derive(Eq, Show, bind.Pack)
 pub struct Condemned {
     pub seq: Seq
     pub objects: Paged<ObjectId>
 }
 
-/// An operator's word that a node's disk is destroyed.
 @derive(Eq, Show, bind.Pack)
 pub struct Declared {
     pub node: str
@@ -77,7 +67,6 @@ pub struct Declared {
     pub at: i64
 }
 
-/// A copy of an older root. What it reaches counts as reachable. It is read back for that.
 @derive(Eq, Show, bind.Pack)
 pub struct Backup {
     pub object: ObjectRef
@@ -93,8 +82,8 @@ pub enum PurgeStage { Started, Hidden, Rewriting, Waiting, Complete, Declared }
 pub struct Purge {
     pub no: Id128
     pub seq: Seq
-    /// `counters.next_record` when the purge began. A record made later isn't purged, even if it has
-    /// the public ID of one that was.
+    /// `counters.next_record` when the purge began. A record made later isn't purged, even with the same public
+    /// ID.
     pub cut: u64
     pub stage: PurgeStage
     pub count: u64
@@ -102,24 +91,20 @@ pub struct Purge {
     /// Keyed hashes of the public IDs, never the IDs.
     pub ids: Paged<Digest>
     pub key: Id128
-    /// Wall clock, for people.
     pub created: i64
     pub reason: str
     pub hidden: Option<i64>
     pub completed: Option<i64>
-    /// Records that now miss a required link.
     pub left_without_link: u64
     pub declared: Vec<Declared>
 }
 
-/// A replaced node that may still hold confirmed `fast` writes.
 @derive(Eq, Show, bind.Pack)
 pub struct OpenLog {
     pub node: str
     pub epoch: Epoch
 }
 
-/// A remembered request. The same ID with another digest is refused as reused.
 @derive(Eq, Show, bind.Pack)
 pub struct SeenRequest {
     pub request: RequestId
@@ -141,13 +126,10 @@ pub struct Root {
     pub settings: Settings
     pub tail: Vec<TailEntry>
     pub branches: Paged<Branch>
-    /// The last rows of dropped branches that a retained snapshot still depends on, or a branch with `old_start`.
-    /// The current access lists of its records are there, and in the parents above.
     pub dropped: Paged<Branch>
     pub retained: Paged<Retained>
     pub acl_version: AclVersion
     pub acl_table: Option<ObjectRef>
-    /// Records restricted on every branch and snapshot, whatever their access list says.
     pub restricted: Paged<Restriction>
     pub requests: Paged<SeenRequest>
     pub condemned: Vec<Condemned>
@@ -160,7 +142,6 @@ pub struct Root {
 
 pub const MAIN: BranchNo = BranchNo { n: 1 }
 
-/// The root of a new namespace, before its first claim.
 pub fn Root.empty(settings: Settings, commit: Id128, now: i64) -> Root {
     Root {
         epoch: Epoch { n: 0 }, owner: Id128 { hi: 0, lo: 0 }, node: "", uses_fast: false,
@@ -178,7 +159,6 @@ pub fn Root.empty(settings: Settings, commit: Id128, now: i64) -> Root {
     }
 }
 
-/// The root is over a limit, or breaks a rule that every root must obey. Nothing was sent.
 @derive(Eq, Show)
 pub struct RootRefused { pub why: str }
 
@@ -186,7 +166,6 @@ priv fn within(ok: bool, why: str) fails { RootRefused } { if !ok { fail RootRef
 
 priv fn short(name: str) fails { RootRefused } { within(name.len() <= NAME_MAX, "a name is too long")? }
 
-/// The rules that one root can be checked for by itself.
 pub fn Root.check(r: Root) fails { RootRefused } {
     within(r.floor.n <= r.seq.n, "floor is past seq")?
     within(r.counters.next_record <= 0x1_0000_0000_0000, "out of record numbers")?
@@ -223,7 +202,6 @@ pub fn Root.check(r: Root) fails { RootRefused } {
     within(stored <= LARGE_BATCHES_MAX, "too many large batches")?
 }
 
-/// Whether `next` may replace `old` (invariants 1 and 11).
 pub fn Root.may_follow(next: Root, old: Root) -> bool {
     next.seq.n == old.seq.n + 1 && next.epoch.n >= old.epoch.n && next.floor.n >= old.floor.n
         && (next.epoch == old.epoch || next.epoch.n == old.epoch.n + 1)
@@ -240,7 +218,6 @@ pub fn Root.may_follow(next: Root, old: Root) -> bool {
         && next.acl_version.n >= old.acl_version.n
 }
 
-/// The bytes to send. It decodes them again and checks their size first, as section 5 asks.
 pub fn Root.encode(r: Root) -> Vec<u8> fails { RootRefused } {
     r.check()?
     let bytes = encode_object(.Root, r)

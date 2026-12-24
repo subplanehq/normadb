@@ -1,5 +1,3 @@
-/// The ontology: the schema file and its compiler, write-time rules, ontology changes, and the OWL
-/// and RDF importer. It has no capabilities.
 Package {
     name: "norma.ontology"
     version: "0.1.0"

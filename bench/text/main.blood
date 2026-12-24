@@ -1,8 +1,11 @@
 /// Commands:
-///   build PASSAGES COUNT ACLS PART   one passage per line. ACLS is `shared` or `own`
-///   run PART ACLS QUESTIONS COUNT K
-/// Set BLOOD_THREADS to choose the number of cores.
+///   build PASSAGES COUNT ACLS PART   one passage per line, from fetch.py. ACLS is `shared` or `own`
+///   run PART ACLS QUESTIONS COUNT K  one question per line. Exits with 1 above the limit
+/// BLOOD_THREADS sets the number of cores.
 namespace bench.text
+
+/// The most that 99% of searches may take, first at 1M passages and then at 3M.
+priv const LIMIT_NS: u64 = 5_000_000
 
 pub fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => {} } }
 
@@ -19,7 +22,6 @@ priv fn Rng.unit(mut r: Rng) -> f64 { (r.next() % 1000000007).to_f64() / 1000000
 priv const GROUPS: u64 = 10000
 priv const NO_GROUP: u16 = 65535
 
-/// The access lists of spike 5: 1 to 5 groups each, some popular, and a denied group for 1 in 20.
 priv struct Lists { groups: Vec<[u16; 6]>, deny: Vec<u16> }
 
 priv fn pick_group(mut r: Rng) -> u16 {
@@ -40,7 +42,6 @@ priv fn draw_lists(n: u64, mut r: Rng) -> Lists {
     l
 }
 
-/// `k` groups plus "everyone". Weight is the square root of a group's popularity.
 priv fn permitted(l: Lists, k: u64, mut r: Rng) -> norma.core.AclSet {
     let mine: Vec<bool> = Vec.filled(65536, false)
     mine[0] = true
@@ -84,7 +85,6 @@ priv fn build(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } f
     while at < text.len && taken < count {
         let end = at
         while text[end] != '\n' { end += 1 }
-        // Runs of 50 passages, so that neighbours stay neighbours.
         if (seen / 50 * 2654435761) % 1000 * lines < count * 1000 || lines - seen <= count - taken {
             if left == 0 {
                 let u = r.unit()
@@ -113,7 +113,7 @@ priv fn pct(mut xs: Vec<u64>, p: u64) -> str {
     "${v / 1000}.$frac"
 }
 
-priv fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, norma.core.Timer, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, norma.text.PartError, norma.core.IndexError } {
+priv fn run(a: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, norma.core.Timer, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, norma.text.PartError, norma.core.IndexError } {
     let bytes = std.sys.Fs.read(a[1])?
     let d = norma.text.PartDirectory.open(bytes)?
     let body = d.body(0)
@@ -132,6 +132,7 @@ priv fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, norma.core.Timer, st
     let nothing = norma.core.RecordSet.new()
     say("passages=${p.records} tokens=${p.tokens} terms=${p.terms} k=$k questions=$count cores=${std.tasks.Tasks.width()} check_ms=$check_ms\n")
     let far = norma.core.Deadline { at_ns: 9000000000000000000 }
+    let passed = true
     for groups in [1u64, 10, 100, 1000] {
         let all: Vec<u64> = []
         let look: Vec<u64> = []
@@ -162,7 +163,11 @@ priv fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, norma.core.Timer, st
             visible += n.docs / count
         }
         say("groups=$groups visible=$visible | total p50=${pct(mut all, 50)} p95=${pct(mut all, 95)} p99=${pct(mut all, 99)} max=${pct(mut all, 100)} ms | lookup p50=${pct(mut find, 50)} p99=${pct(mut find, 99)} | counts p50=${pct(mut stats, 50)} p99=${pct(mut stats, 99)} | search p50=${pct(mut look, 50)} p99=${pct(mut look, 99)}\n")
+        all.sort()
+        if all[(all.len() * 99 + 99) / 100 - 1] > LIMIT_NS { passed = false }
     }
+    say(if passed { "passed\n" } else { "over the limit\n" })
+    passed
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
@@ -170,7 +175,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
     try {
         match a.get_cloned(0) ?? "" {
             "build" => build(a)?,
-            "run" => provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } { run(a)? },
+            "run" => if !(provide { norma.core.Timer.Sim(1), std.tasks.PoolTasks } { run(a)? }) { return 1 },
             _ => { say("unknown command\n"); return 2 },
         }
         0

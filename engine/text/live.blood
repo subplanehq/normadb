@@ -1,10 +1,7 @@
-/// The text area as the other areas see it.
 namespace norma.text
 
-/// What the layer keeps between queries. Nothing here can change an answer.
 priv struct Kept {
     tail: TailWords
-    /// Objects of parts that were read in full and found sound since they were loaded.
     sound: Set<norma.core.ObjectId>
 }
 
@@ -14,7 +11,6 @@ priv fn new_kept() -> Shared<Mutex<Kept>> needs { norma.core.Timer } {
 
 priv fn drop_kept(move kept: Shared<Mutex<Kept>>) { Shared.release_mutex(move kept) }
 
-/// Parts that are remembered as sound, at most.
 priv const SOUND_MAX: u64 = 100000
 
 priv fn bad(e: PartError) -> norma.core.IndexError { match e { .Damaged { why } => .Damaged(damaged(why)) } }
@@ -23,7 +19,6 @@ priv fn opened<T>(move r: Result<T, PartError>) -> T fails { norma.core.IndexErr
     match move r { .Ok(x) => x, .Err(e) => fail bad(e) }
 }
 
-/// The records that the snapshot hides of a part.
 priv fn read_mask(ns: str, part: norma.core.Part) -> norma.core.RecordSet needs { norma.core.Blocks } fails { norma.core.IndexError } {
     let .Some(m) = part.mask else { return norma.core.RecordSet.new() }
     let bytes = norma.core.Blocks.whole(ns, m)?
@@ -44,7 +39,6 @@ priv fn read_directory(ns: str, part: norma.core.Part) -> PartDirectory needs { 
     opened(bytes.with { b => try PartDirectory.open(b) })?
 }
 
-/// Opens a part. The first time, it is read in full.
 priv fn open_sound(d: PartDirectory, bytes: [u8], known: bool) -> TextPart from { bytes } fails { PartError } {
     let p = TextPart.open(d, bytes)?
     if !known { p.check()? }
@@ -58,7 +52,6 @@ priv fn mark_sound(kept: Shared<Mutex<Kept>>, id: norma.core.ObjectId) {
 
 priv fn is_mine(v: norma.core.ShardView, p: norma.core.Part, kind: norma.core.PartKind) -> bool { p.kind == kind && p.shard == v.shard }
 
-/// Counts of the whole shard.
 priv fn count_all(v: norma.core.ShardView, plan: Plan, scope: norma.core.Scope, deadline: norma.core.Deadline, kept: Shared<Mutex<Kept>>) -> Counts
     needs { norma.core.Blocks, norma.core.Timer, std.tasks.Tasks } fails { norma.core.IndexError }
 {
@@ -85,7 +78,6 @@ priv fn count_part(d: PartDirectory, bytes: [u8], known: bool, plan: Plan, scope
     let p = try { open_sound(d, bytes, known)? } catch { PartError.Damaged { why } => fail .Damaged(damaged(why)) }
     let terms = plan.terms(p)
     if strict { return strict_counts(p, terms, scope, p.gone(scope, masked), masked, deadline)? }
-    // Without `strict`, every stored passage counts, whoever may see it.
     let out = Counts.new(terms.len())
     out.docs = p.passages
     out.tokens = p.tokens
@@ -93,7 +85,6 @@ priv fn count_part(d: PartDirectory, bytes: [u8], known: bool, plan: Plan, scope
     out
 }
 
-/// What one search needs of every part.
 priv enum Ask { Words { plan: Plan, weights: Vec<Weights> }, Sparse(SparsePlan) }
 
 priv fn search_parts(v: norma.core.ShardView, ask: Ask, scope: norma.core.Scope, deadline: norma.core.Deadline, kept: Shared<Mutex<Kept>>, mut top: Top)
@@ -109,7 +100,6 @@ priv fn search_parts(v: norma.core.ShardView, ask: Ask, scope: norma.core.Scope,
         let bytes = norma.core.Blocks.section(v.namespace_name, part.object, d.body(part.directory.at))?
         defer Shared.release(move bytes)
         let phrases = match ask { .Words { plan, .. } => plan.rows.len() > 0, .Sparse(_) => false }
-        // Positions are read only for phrases.
         let spots = if phrases { norma.core.Blocks.section(v.namespace_name, part.object, d.spots(part.directory.at))? } else { Shared.new(Vec.new<u8>()) }
         defer Shared.release(move spots)
         let found: Result<Vec<Found>, norma.core.IndexError> = bytes.with { b => spots.with { s => try search_part(d, b, s, known, ask, scope, masked, deadline, top) } }
@@ -135,7 +125,6 @@ priv fn hits(top: Top, unit: f64, scored: u64) -> norma.core.Hits {
     norma.core.Hits { hits: move out, scored }
 }
 
-/// `best` holds the vectors of the hit's newest row, wherever it is.
 priv fn token_scores(v: norma.core.ShardView, query: norma.core.MultiVector, asked: [norma.core.Hit], deadline: norma.core.Deadline, kept: Shared<Mutex<Kept>>) -> Vec<norma.core.Hit>
     needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError }
 {
@@ -158,7 +147,6 @@ priv fn token_scores(v: norma.core.ShardView, query: norma.core.MultiVector, ask
         let masked = read_mask(v.namespace_name, part)?
         let head = norma.core.Blocks.section(v.namespace_name, part.object, part.directory)?
         defer Shared.release(move head)
-        // Each block that a hit needs, with the hits in it.
         let known = is_sound(kept, part.object.id)
         let wanted: Result<Vec<Errand>, PartError> = head.with { b => try errands(b, known, part, q.dims, folded, masked) }
         let list = opened(move wanted)?
@@ -213,7 +201,6 @@ priv fn filter_parts(v: norma.core.ShardView, f: norma.core.Filter, deadline: no
         let found: Result<norma.core.RecordSet, norma.core.IndexError> = head.with { h => bytes.with { b => try filter_part(h, b, known, f, blocks, masked, deadline) } }
         match move found { .Ok(x) => { mark_sound(kept, part.object.id); for b in v.blocks { if x.block(b).len() > 0 { out.add_block(b, x.block(b)) } } }, .Err(e) => fail e }
     }
-    // The tail's rows replace older ones.
     for i in 0..v.tail.len() {
         if i % 256 == 0 { deadline.check()? }
         let _ = out.remove(v.tail[i].rec)
@@ -233,7 +220,6 @@ priv fn filter_part(head: [u8], body: [u8], known: bool, f: norma.core.Filter, b
     out
 }
 
-/// Text and sparse search, filters and MaxSim over folded parts and the tail.
 pub layer norma.core.TextIndex.Live: norma.core.TextIndex needs { norma.core.Blocks, norma.core.Timer, std.tasks.Tasks } {
     let kept: Shared<Mutex<Kept>> = new_kept()
     defer drop_kept(move kept)
@@ -259,7 +245,6 @@ pub layer norma.core.TextIndex.Live: norma.core.TextIndex needs { norma.core.Blo
         hits(top, unit, n)
     }
 
-    /// Hits without vectors in this space are left out.
     fn max_sim(v: norma.core.ShardView, query: norma.core.MultiVector, asked: [norma.core.Hit], k: u32, deadline: norma.core.Deadline) -> Vec<norma.core.Hit> fails { norma.core.IndexError } {
         let out = token_scores(v, query, asked, deadline, kept)?
         out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.rec.cmp(b.rec) } }

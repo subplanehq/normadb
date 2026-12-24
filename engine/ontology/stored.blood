@@ -1,5 +1,3 @@
-/// The stored form of an ontology: the schema file as it was written, and the number of each name.
-/// Reading it compiles the file again, so the compiled form can change without a new format.
 namespace norma.ontology
 
 @derive(Eq, Show, bind.Pack)
@@ -16,7 +14,6 @@ priv struct Stored {
     properties: Vec<NumberedName>
 }
 
-/// The object to upload, as `ObjectKind.Ontology`.
 pub fn Ontology.encode(o: Ontology) -> Vec<u8> {
     let s = Stored { source: o.source.clone(), types: [], relations: [], properties: [] }
     for n in o.nodes { s.types.push(NumberedName { name: n.name.clone(), n: n.id.n }) }
@@ -25,7 +22,6 @@ pub fn Ontology.encode(o: Ontology) -> Vec<u8> {
     norma.core.encode_object(.Ontology, s)
 }
 
-/// Reads a stored object. It never traps on damaged bytes.
 pub fn Ontology.decode(bytes: [u8]) -> Ontology fails { norma.core.Damaged } {
     let s: Stored = norma.core.decode_object<Stored>(.Ontology, bytes)?
     let known = Names {}
@@ -50,7 +46,6 @@ pub fn Ontology.decode(bytes: [u8]) -> Ontology fails { norma.core.Damaged } {
     let o = try { compile_source(s.source, known, mut next)? } catch {
         Invalid { .. } => { fail norma.core.Damaged { what: "stored schema doesn't compile" } }
     }
-    // Every name must have come with its number, and every number with a name.
     let complete: bool = next.next_type == 0 && next.next_relation == 0 && next.next_property == 0
         && o.nodes.len() == s.types.len() && o.relations.len() == s.relations.len() && o.properties.len() == s.properties.len()
     if !complete { fail norma.core.Damaged { what: "ontology names and numbers don't match" } }

@@ -78,3 +78,34 @@ test "counts and groups cover only what the caller sees" {
         assert by == [(norma.core.Value.Text("Tunis"), 3), (norma.core.Value.Text("Sfax"), 2)]
     }
 }
+
+priv fn named(name: str, alias: str, x: f32, y: f32) -> norma.core.Record {
+    let r = norma.core.Record.entity(id(name))
+    r.body = .Entity { aliases: [alias.clone()] }
+    r.vectors = [norma.core.DenseVector { space: "text", values: [x, y] }]
+    r
+}
+
+test "likely duplicates share an alias or a vector, come once, and never name a hidden entity" {
+    provide { norma.core.Timer.Sim(1), norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.VectorIndex.Plain, norma.core.RecordIndex.Live } {
+        for shards in [1u16, 3] {
+            let w = town(3)
+            w.add(named("Company/acme", "ACME", 1.0, 0.0), STAFF)
+            w.add(named("Company/acme2", "ACME", 0.0, 1.0), STAFF)
+            w.add(named("Company/apex", "Apex", 3.0, 0.1), STAFF)
+            w.add(named("Company/secret", "ACME", 1.0, 0.0), BOARD)
+            w.add(named("Person/acme", "ACME", 1.0, 0.0), STAFF)
+            let s = w.snapshot(shards, true)?
+            let all: Vec<str> = []
+            let at: Option<PairsAt> = .None
+            loop {
+                let page = duplicates(s, staff(), [], at, 1, SOON)?
+                for p in page.pairs { all.push("${p.a.text()} ${p.b.text()} ${p.alias} ${p.vector}") }
+                at = page.next
+                if at is .None { break }
+            }
+            assert all == ["Company/acme Company/acme2 true false", "Company/acme Company/apex false true"]
+            assert duplicates(s, .Some(["board"]), [], .None, 50, SOON)?.pairs.len() == 5
+        }
+    }
+}

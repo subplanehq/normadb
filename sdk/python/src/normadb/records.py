@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import quote
 
 Record = dict[str, Any]
-"""A record as JSON. The shapes are in docs/api.md, section 3."""
+"""A record as JSON."""
 
 _TYPE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")

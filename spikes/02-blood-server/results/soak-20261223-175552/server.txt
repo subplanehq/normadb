@@ -1,2 +1,0 @@
-listening on 7720 with 6 workers
-clean shutdown

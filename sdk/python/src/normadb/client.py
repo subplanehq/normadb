@@ -1,4 +1,4 @@
-"""The client: a thin layer over the HTTP API in docs/api.md."""
+"""The client: a thin layer over the HTTP API."""
 
 from __future__ import annotations
 
@@ -200,13 +200,11 @@ class Namespace:
                 self._saw(snapshot.get("seq"))
         return answer
 
-    # -- reading ----------------------------------------------------------
-
     def info(self) -> Json:
         return dict(self._get(""))
 
     def search(self, **request: Unpack[SearchRequest]) -> Json:
-        """Search. The fields are those of ``SearchRequest`` in docs/api.md, section 4."""
+        """Search. The fields are those of ``SearchRequest``, in :mod:`normadb.types`."""
         return dict(self._read("/search", request))
 
     def get(self, ids: Sequence[str], **options: Any) -> list[Record | None]:
@@ -251,8 +249,6 @@ class Namespace:
                 return
             body["cursor"] = answer["next_cursor"]
 
-    # -- writing ----------------------------------------------------------
-
     def write(
         self,
         operations: Iterable[Mapping[str, Any]],
@@ -284,8 +280,6 @@ class Namespace:
 
     def request_status(self, request_id: str) -> Json:
         return dict(self._get(f"/requests/{_segment(request_id)}"))
-
-    # -- import and export ------------------------------------------------
 
     def import_records(
         self,
@@ -370,8 +364,6 @@ class Namespace:
                     yield json.loads(line)
             cursor = r.headers.get("x-norma-next-cursor")
 
-    # -- branches and merges ----------------------------------------------
-
     def branches(self) -> list[Json]:
         answer = self._get("/branches")
         return list(answer["branches"])
@@ -409,8 +401,6 @@ class Namespace:
             **options, "source_version": source_version, "target_version": target_version,
         }, request_id))
 
-    # -- retained snapshots -----------------------------------------------
-
     def snapshots(self) -> list[Json]:
         return list(self._get("/snapshots")["snapshots"])
 
@@ -429,8 +419,6 @@ class Namespace:
 
     def delete_snapshot(self, name: str, *, request_id: str | None = None) -> None:
         self._delete(f"/snapshots/{_segment(name)}", request_id)
-
-    # -- permissions and purges -------------------------------------------
 
     def acls(self) -> Iterator[Json]:
         yield from self._get_pages("/acls", "acls")
@@ -492,8 +480,6 @@ class Namespace:
             cursor = answer.get("next_cursor")
             if cursor is None:
                 return
-
-    # -- ontology and operations ------------------------------------------
 
     def ontology(self, *, branch: str | None = None) -> Json:
         """The deployed ontology: ``version``, ``source`` and ``compiled``."""

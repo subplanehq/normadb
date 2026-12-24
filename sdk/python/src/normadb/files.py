@@ -48,8 +48,6 @@ _SAFE = 2**53 - 1
 _JSON_MARK = {b"normadb": b"json"}
 
 
-# -- reading ----------------------------------------------------------------
-
 
 def read_jsonl(path: Path_) -> Iterator[Record]:
     """Records of a JSON Lines file."""
@@ -435,8 +433,6 @@ def _json_cell(cell: Any, where: str) -> Any:
     except (TypeError, ValueError) as e:
         raise ConversionError(f"{where}: damaged JSON cell: {e}") from e
 
-
-# -- writing ----------------------------------------------------------------
 
 
 def write_jsonl(records: Iterable[Mapping[str, Any]], path: Path_) -> int:

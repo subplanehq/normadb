@@ -1,24 +1,15 @@
-/// One shard's side of a hop: reads the lists of the asked nodes from its parts and its tail, and reports
-/// only what the caller may see.
 namespace norma.graph
 
-/// What the caller may see on this shard. The engine uses [[norma.core.Scope]]. Tests and benchmarks have
-/// smaller ones.
 pub trait Sight {
-    /// Whether `node` lives on this shard and may be seen.
     fn node(s: Self, node: norma.core.RecNo) -> bool;
-    /// Whether a relation and the node it leads to may both be seen. `folded` says that the entry comes
-    /// from a part, where a newer row in the tail makes it out of date.
     fn step(s: Self, relation: norma.core.RecNo, acl: norma.core.AclNo, to: norma.core.RecNo, folded: bool) -> bool;
 }
 
 @inline
 priv fn holds(v: Valid, at: Option<i64>) -> bool { if at is .Some(t) { v.from <= t && t < v.to } else { true } }
 
-/// One list to look for in one page.
 priv struct Visit { node: u64, slot: u64, key: Key, page: norma.core.Section }
 
-/// The answer of one part while it grows. `visible` is about the slot at hand, `spent` about its node.
 priv struct Tally { out: norma.core.HopReply, node: u64, slot: u64, visible: u64, spent: u64 }
 
 priv fn Tally.close(mut t: Tally, ask: norma.core.HopAsk) {
@@ -26,7 +17,6 @@ priv fn Tally.close(mut t: Tally, ask: norma.core.HopAsk) {
     t.visible = 0
 }
 
-/// Everything there is to read in one part, in slot order.
 priv fn plan(ask: norma.core.HopAsk, reverse: bool, directory: [u8]) -> Vec<Visit> fails { norma.core.Damaged } {
     let d = Directory.open(directory)?
     let out: Vec<Visit> = []
@@ -42,7 +32,6 @@ priv fn plan(ask: norma.core.HopAsk, reverse: bool, directory: [u8]) -> Vec<Visi
     out
 }
 
-/// Counts the visible entries of one list in one page. Hidden, replaced and outdated ones count for nothing.
 priv fn read_list<S: Sight>(ask: norma.core.HopAsk, p: Page, key: Key, sight: S, masked: Vec<norma.core.RecNo>, mut t: Tally) {
     let (from, to) = p.find(key)
     for i in from..to {
@@ -58,7 +47,6 @@ priv fn read_list<S: Sight>(ask: norma.core.HopAsk, p: Page, key: Key, sight: S,
     }
 }
 
-/// All that is asked of one page.
 priv fn read_visits<S: Sight>(ask: norma.core.HopAsk, bytes: [u8], visits: [Visit], sight: S, masked: Vec<norma.core.RecNo>, mut t: Tally) -> () fails { norma.core.Damaged } {
     let p = Page.open(bytes)?
     for v in visits {
@@ -68,7 +56,6 @@ priv fn read_visits<S: Sight>(ask: norma.core.HopAsk, bytes: [u8], visits: [Visi
     }
 }
 
-/// The relations whose entries this snapshot hides in a part, rising.
 priv fn mask_of(ns: str, part: norma.core.Part) -> Vec<norma.core.RecNo> needs { norma.core.Blocks } fails { norma.core.IndexError } {
     let .Some(r) = part.mask else { return [] }
     let bytes = norma.core.Blocks.whole(ns, r)?
@@ -94,7 +81,6 @@ priv fn scan_part<S: Sight>(ns: str, ask: norma.core.HopAsk, part: norma.core.Pa
     let next: u64 = 0
     while next < visits.len() {
         let from = next
-        // A node's lists are next to each other, so one page often answers several steps.
         while next < visits.len() && visits[next].page == visits[from].page { next += 1 }
         if visits[next - 1].node == t.node && t.spent > ask.budget { continue }
         deadline.check()?
@@ -109,7 +95,6 @@ priv fn scan_part<S: Sight>(ns: str, ask: norma.core.HopAsk, part: norma.core.Pa
 
 priv struct Loose { slot: u64, edge: norma.core.Edge }
 
-/// The tail is short, so it is read once from end to end, whatever is asked.
 priv fn scan_tail<S: Sight>(ask: norma.core.HopAsk, tail: Vec<norma.core.Row>, sight: S) -> norma.core.HopReply {
     let place: Map<norma.core.RecNo, u64> = Map.new()
     for i in 0..ask.nodes.len() { place.insert(ask.nodes[i], i) }
@@ -139,7 +124,6 @@ priv fn scan_tail<S: Sight>(ask: norma.core.HopAsk, tail: Vec<norma.core.Row>, s
     out
 }
 
-/// What a whole shard answers.
 pub fn answer_hop<S: Sight>(view: norma.core.ShardView, ask: norma.core.HopAsk, sight: S, deadline: norma.core.Deadline) -> norma.core.HopReply
     needs { norma.core.Blocks, norma.core.Timer } fails { norma.core.IndexError } {
     deadline.check()?

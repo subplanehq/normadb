@@ -1,4 +1,3 @@
-/// One package per area, so each area states which capabilities it may use. See docs/engine.md.
 Workspace {
     members: ["engine/*", "verify/*", "bench/fold", "bench/text", "bench/vector", "bench/permissions"]
     grants: [

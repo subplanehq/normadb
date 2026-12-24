@@ -1,24 +1,19 @@
-/// Collects records in memory and writes them as a part.
 namespace norma.text
 
-/// Turns records into postings.
 pub struct Inverter {
     priv codec: Codec,
     // A term's number is its place in this map. The key is secret, so a hostile text can't slow it.
     priv ids: std.SecureMap<Vec<u8>, ()>,
-    // One entry per token: its term, and its position or weight.
     priv term: Vec<u32>, priv value: Vec<u32>,
     priv from: Vec<u64>, priv lens: Vec<u32>, priv recs: Vec<u64>, priv acl: Vec<u32>,
     priv at: u32,
     count_from: u64,
 }
 
-/// `key` protects against texts made to collide. It doesn't change the part.
 pub fn Inverter.new(codec: Codec, key: norma.core.Id128) -> Inverter {
     Inverter { codec, ids: std.SecureMap.with_key<Vec<u8>, ()>(sip(key)), term: [], value: [], from: [], lens: [], recs: [], acl: [], at: 0, count_from: COUNT_FROM }
 }
 
-/// Starts the next record. Record numbers ascend.
 pub fn Inverter.begin(mut v: Inverter, rec: u64, acl: u32) {
     v.recs.push(rec)
     v.from.push(v.term.len())
@@ -39,13 +34,10 @@ priv fn add(mut v: Inverter, name: [u8], value: u32) {
     v.value.push(value)
 }
 
-/// Adds the next word of the current record.
 pub fn Inverter.token(mut v: Inverter, name: [u8]) { let at = v.at; add(mut v, name, at); v.at += 1 }
 
-/// Ends a text, so that no phrase runs from it into the next one.
 pub fn Inverter.gap(mut v: Inverter) { v.at += 1 }
 
-/// Adds the words of a text to a field of the current record.
 pub fn Inverter.text(mut v: Inverter, field: [u8], text: [u8]) {
     let name = std.bytes.Bytes.new()
     push_field(mut name, field)
@@ -59,10 +51,8 @@ pub fn Inverter.text(mut v: Inverter, field: [u8], text: [u8]) {
     v.gap()
 }
 
-/// Adds a sparse dimension of the current record. Each dimension may appear once.
 pub fn Inverter.weight(mut v: Inverter, name: [u8], weight: u8) { if weight > 0 { add(mut v, name, weight.to_u32()) } }
 
-/// Ends the record. One without any token isn't kept.
 pub fn Inverter.end(mut v: Inverter) {
     let n = v.lens.len()
     if n == 0 || v.lens[n - 1] > 0 { return }
@@ -80,7 +70,6 @@ pub fn Inverter.finish(move v: Inverter) -> Vec<u8> {
     let Inverter { codec, ids, term, value, from, lens, recs, acl, at: _, count_from } = move v
     let names = ids.keys_view()
     from.push(term.len())
-    // Sort the tokens by term. They stay in order of record and position.
     let start: Vec<u64> = Vec.filled(names.len + 1, 0)
     for t in term { start[t.to_u64() + 1] += 1 }
     for i in 1..start.len() { start[i] += start[i - 1] }

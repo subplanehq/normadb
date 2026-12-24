@@ -92,8 +92,6 @@ class Transport:
         self._local = threading.local()
         self._callers: dict[Caller, str] = {}
 
-    # -- connection -------------------------------------------------------
-
     def _connection(self) -> http.client.HTTPConnection:
         conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
         if conn is None:
@@ -129,8 +127,6 @@ class Transport:
             self.close()
         return Response(r.status, {k.lower(): v for k, v in r.getheaders()}, data)
 
-    # -- who is calling ---------------------------------------------------
-
     def _caller_headers(self, caller: Caller | None) -> dict[str, str]:
         if caller is None:
             return {}
@@ -161,8 +157,6 @@ class Transport:
         answer = self.request("POST", "/v1/callers", body=encode_json(body)).json()
         self._callers[caller] = answer["caller"]
         return str(answer["caller"])
-
-    # -- requests ---------------------------------------------------------
 
     def request(
         self,

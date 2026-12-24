@@ -1,10 +1,5 @@
-/// Text search over the tail: rows that aren't in a part yet. It scores all of them.
-///
-/// Cutting a text into words takes far longer than looking a word up, so the words of each row are
-/// kept from one query to the next.
 namespace norma.text
 
-/// Rows whose words are kept. The tail has at most `UNFOLDED_MAX` rows, for each namespace.
 priv const KEEP: u64 = 100000
 
 /// The words of one row, as keyed 64-bit hashes in rising order. Two words of one namespace share a
@@ -71,10 +66,8 @@ priv fn TailWords.hashes(t: TailWords, p: Plan) -> Vec<u64> {
     out
 }
 
-/// The namespace as part of a key.
 pub fn TailWords.space(t: TailWords, ns: str) -> u64 { std.hash.wyhash(ns, t.key.hi) }
 
-/// Counts of the tail's rows, to add to those of the parts. If `all`, hidden rows count too.
 pub fn TailWords.counts(mut t: TailWords, ns: str, rows: [norma.core.Row], plan: Plan, scope: norma.core.Scope, all: bool, deadline: norma.core.Deadline) -> Counts
     needs { norma.core.Timer } fails { norma.core.IndexError }
 {
@@ -95,7 +88,6 @@ pub fn TailWords.counts(mut t: TailWords, ns: str, rows: [norma.core.Row], plan:
     out
 }
 
-/// Scores the tail's rows, with the weights that the parts use.
 pub fn TailWords.search(mut t: TailWords, ns: str, rows: [norma.core.Row], plan: Plan, weights: Vec<Weights>, scope: norma.core.Scope, deadline: norma.core.Deadline, mut top: Top)
     needs { norma.core.Timer } fails { norma.core.IndexError }
 {
@@ -124,7 +116,6 @@ pub fn TailWords.search(mut t: TailWords, ns: str, rows: [norma.core.Row], plan:
     }
 }
 
-/// Whether the record has every phrase of the plan, in one of its fields.
 pub fn Plan.rows_in(p: Plan, r: norma.core.Record) -> bool {
     if p.rows.is_empty() { return true }
     let texts = texts_of(r)
