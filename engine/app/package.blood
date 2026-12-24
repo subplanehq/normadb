@@ -16,7 +16,7 @@ Package {
         Dep { name: "norma.ontology", source: .Path { path: "../ontology" } }
         Dep { name: "norma.permissions", source: .Path { path: "../permissions" } }
         Dep { name: "norma.query", source: .Path { path: "../query" }, caps: [.Scheduler] }
-        Dep { name: "norma.text", source: .Path { path: "../text" } }
+        Dep { name: "norma.text", source: .Path { path: "../text" }, caps: [.Scheduler] }
         Dep { name: "norma.vector", source: .Path { path: "../vector" }, caps: [.Scheduler] }
         Dep { name: "norma.worker", source: .Path { path: "../worker" }, caps: [.Fs, .Net] }
         Dep { name: "norma.writer", source: .Path { path: "../writer" }, caps: [.Fs] }

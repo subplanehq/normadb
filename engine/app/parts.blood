@@ -1,11 +1,7 @@
 /// One layer over the part builders of all areas.
 namespace norma.app
 
-priv fn draw() -> norma.core.Id128 needs { norma.core.Timer } { norma.core.Timer.random() }
-
 pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder needs { norma.core.Timer, std.tasks.Tasks } {
-    /// Protects the word tables against texts made to be slow.
-    let key: norma.core.Id128 = draw()
     fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
         match kind {
             .Records => norma.worker.build_records(shard, rows),
@@ -13,7 +9,8 @@ pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder needs { norma.core
             .RelationsOut | .RelationsIn => norma.graph.build(kind, shard, rows)?,
             .AclColumn => norma.permissions.build(shard, rows),
             .VectorCodes | .VectorMiddle | .VectorExact => norma.vector.build(kind, shard, rows, clusters, settings)?,
-            .Text | .Sparse | .Tokens | .Filters => norma.text.build(kind, shard, rows, settings, key)?,
+            // A new key for every part, so that nobody can choose words that collide in it.
+            .Text | .Sparse | .Tokens | .Filters => norma.text.build(kind, shard, rows, settings, norma.core.Timer.random())?,
         }
     }
     fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
