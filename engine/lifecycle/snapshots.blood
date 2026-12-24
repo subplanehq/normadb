@@ -1,8 +1,5 @@
-/// Every snapshot that a root still keeps, and lookups over all of them.
 namespace norma.lifecycle
 
-/// The manifests of all branches, merge bases, dropped branches and retained snapshots, each once.
-/// The root's rows must be in place. Backup copies aren't included.
 pub fn snapshots_of(r: norma.core.Root) -> Vec<norma.core.ObjectRef>
     requires r.is_loaded()
 {
@@ -18,11 +15,8 @@ pub fn snapshots_of(r: norma.core.Root) -> Vec<norma.core.ObjectRef>
     out
 }
 
-/// The parts that one job made for one shard. They hold the same records.
 pub struct PartGroup { pub shard: norma.core.ShardNo, pub job: norma.core.JobNo, pub parts: Vec<norma.core.Part>, pub blocks: Vec<u32> }
 
-/// All stored parts, grouped, each object once and with its mask taken off. So rows that every
-/// snapshot hides are found too.
 pub fn all_parts(ns: str, r: norma.core.Root) -> Vec<PartGroup>
     needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged }
     requires r.is_loaded()
@@ -57,7 +51,6 @@ priv fn view_of_group(ns: str, r: norma.core.Root, g: PartGroup) -> norma.core.S
     }
 }
 
-/// The rows of one tail entry, wherever they are.
 pub fn tail_rows(ns: str, t: norma.core.TailEntry) -> Vec<norma.core.Row> needs { norma.core.ObjectStore } fails { norma.core.StoreError, norma.core.Damaged } {
     match t.data {
         .Inline(b) => b.rows.clone(),
@@ -69,12 +62,6 @@ pub fn tail_rows(ns: str, t: norma.core.TailEntry) -> Vec<norma.core.Row> needs 
     }
 }
 
-/// Every record number that each of these public IDs has or had, on any branch, merge base, dropped
-/// branch or retained snapshot, and in the tail. Deleted records count for as long as their rows are
-/// stored. One ID can have several numbers, because two branches can each create it.
-///
-/// One list per ID, in the order of `ids`, each in rising order. Purges and restrictions need this.
-/// The root must be the newest, with new writes held back.
 pub fn find_records(ns: str, r: norma.core.Root, ids: [norma.core.PublicId]) -> Vec<Vec<norma.core.RecNo>>
     needs { norma.core.ObjectStore, norma.core.RecordIndex }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
@@ -103,7 +90,6 @@ pub fn find_records(ns: str, r: norma.core.Root, ids: [norma.core.PublicId]) -> 
     out
 }
 
-/// Adds a number to an ID that was asked for.
 priv fn note(mut by_id: Map<norma.core.PublicId, Vec<norma.core.RecNo>>, id: norma.core.PublicId, rec: norma.core.RecNo) {
     let .Some(recs) = by_id.get_cloned(id) else { return }
     if !recs.contains(rec) {
@@ -112,7 +98,6 @@ priv fn note(mut by_id: Map<norma.core.PublicId, Vec<norma.core.RecNo>>, id: nor
     }
 }
 
-/// [[find_records]] with one kind of error, as commands report it.
 pub fn numbers_of(ns: str, r: norma.core.Root, ids: [norma.core.PublicId]) -> Vec<Vec<norma.core.RecNo>>
     needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.Fault }
     requires r.is_loaded()
