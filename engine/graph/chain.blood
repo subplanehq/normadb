@@ -1,53 +1,38 @@
-/// `follow_chains`: follows one relation that the ontology marks as a chain, breadth first.
-/// Implied links are worked out here and never stored, so the answer carries the path behind each one.
 namespace norma.graph
 
 pub struct Follow {
     pub seeds: Vec<norma.core.RecNo>
-    /// The chain relation, and its subtypes if it has any. Two different chains need two calls,
-    /// because "part of" followed by "reports to" implies nothing.
+    /// Two different chains need two calls, because "part of" followed by "reports to" implies nothing.
     pub steps: Vec<norma.core.Step>
     pub depth: Depth = depth_of(5)
     pub per_node: PerStep = per_step_of(1000)
     pub budget: Budget = budget_of(100_000)
-    /// Only relations that hold at this time, in microseconds since 1970.
     pub at: Option<i64> = .None
 }
 
-/// How a node was reached.
 @derive(Copy, Eq, Hash, Show)
 pub enum Origin {
     Start
-    /// Position of the node before it in `Walk.found`, always lower than this node's own.
     Step { back: u64, relation: norma.core.RecNo, step: norma.core.Step }
 }
 
 @derive(Copy, Eq, Hash, Show)
 pub struct Found { pub node: norma.core.RecNo, pub depth: u64, pub origin: Origin }
 
-/// The state of one walk. `ask` and `absorb` hold all the rules, and `follow` only drives them, so the
-/// model in `chain_model_tests.blood` checks the code that runs in queries.
 @derive(Eq, Hash)
 pub struct Walk {
     steps: Vec<norma.core.Step>
     depth: u64
     per_node: u64
-    /// Visible relations that may still be read.
     left: u64
-    /// Steps taken.
     level: u64
-    /// Starting nodes, until the first replies confirm which of them the caller may see.
     waiting: Vec<norma.core.RecNo>
-    /// Shortest path first. Each node is here once.
     pub found: Vec<Found>
-    /// `found[front..]` was reached by the last step.
     front: u64
     at: Option<i64>
-    /// A limit or the budget left relations out.
     pub incomplete: bool
 }
 
-/// One link of a path: the relation, and the node it leads to.
 @derive(Copy, Eq, Show)
 pub struct Link { pub relation: norma.core.RecNo, pub step: norma.core.Step, pub node: norma.core.RecNo }
 
@@ -57,10 +42,8 @@ pub fn Walk.new(f: Follow) -> Walk {
     Walk { steps: f.steps.clone(), depth: f.depth, per_node: f.per_node, left: f.budget, level: 0, waiting, found: [], front: 0, incomplete: false, at: f.at }
 }
 
-/// What `absorb` makes smaller every time. At 0 there is nothing left to ask, so every walk ends.
 pub fn Walk.fuel(w: Walk) -> u64 { w.depth - w.level }
 
-/// The next round trip, or `None` when the walk is over.
 pub fn Walk.ask(w: Walk) -> Option<norma.core.HopAsk> {
     if w.fuel() == 0 || w.left == 0 || w.steps.is_empty() { return .None }
     let front = if w.level == 0 { w.waiting.clone() } else { [w.found[i].node for i in w.front..w.found.len()] }
@@ -68,13 +51,11 @@ pub fn Walk.ask(w: Walk) -> Option<norma.core.HopAsk> {
     .Some(norma.core.HopAsk { nodes: front, steps: w.steps.clone(), per_node: w.per_node, budget: w.left, at: w.at })
 }
 
-/// Takes in the answers to `ask`. A node the caller may not see is never in them, so the path ends there.
 pub fn Walk.absorb(mut w: Walk, ask: norma.core.HopAsk, replies: Vec<norma.core.HopReply>) -> () fails { norma.core.IndexError } {
     let hop = merge(ask, replies)?
     if w.level == 0 {
         for i in 0..ask.nodes.len() { if hop.seen[i] { w.found.push(Found { node: ask.nodes[i], depth: 0, origin: .Start }) } }
     }
-    // Where each frontier node stands in `found`.
     let place: Vec<u64> = []
     let next = w.front
     for i in 0..ask.nodes.len() { place.push(next); if w.level > 0 || hop.seen[i] { next += 1 } }
@@ -98,10 +79,8 @@ pub fn Walk.absorb(mut w: Walk, ask: norma.core.HopAsk, replies: Vec<norma.core.
     if w.left == 0 && w.fuel() > 0 && w.front < w.found.len() { w.incomplete = true }
 }
 
-/// Whether the walk stopped at its depth limit with nodes it could have gone on from.
 pub fn Walk.at_depth_limit(w: Walk) -> bool { w.fuel() == 0 && w.front < w.found.len() }
 
-/// The links from a starting node to `found[i]`, in order. Empty for a starting node.
 pub fn Walk.path(w: Walk, i: u64) -> Vec<Link> {
     let out: Vec<Link> = []
     let at = i

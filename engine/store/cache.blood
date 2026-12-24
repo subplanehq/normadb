@@ -1,18 +1,11 @@
-/// What the block cache holds, as a plain value without services, so tests can drive it step by
-/// step. The layer that reads and writes for it is in `blocks.blood`.
-///
-/// On NVMe each object has one sparse file, and a block sits at its own place in it. Dropping an
-/// object is then one delete, and nothing is ever overwritten while somebody reads it.
 namespace norma.store
 
 pub struct CacheConfig {
-    /// For the bytes of blocks. Bookkeeping comes on top, about 200 bytes per block.
     pub ram_bytes: u64
     pub disk: Option<CacheDisk> = .None
 }
 
 pub struct CacheDisk {
-    /// A directory that this node alone uses.
     pub dir: str
     pub bytes: u64
 }
@@ -23,29 +16,24 @@ pub struct CacheUse {
     pub disk_bytes: u64 = 0
     pub ram_hits: u64 = 0
     pub disk_hits: u64 = 0
-    /// Reads that went to the bucket.
     pub fetches: u64 = 0
 }
 
 @derive(Eq, Hash)
 pub struct CacheObject { pub ns: str, pub id: norma.core.ObjectId }
 
-/// A block of one object. The checksum is part of the name, so a reader with another one never gets
-/// these bytes. A whole object has the digest in its reference instead.
 @derive(Copy, Eq, Hash)
 pub struct CacheBlock { pub at: u64, pub len: u64, pub crc: u32, pub whole: bool }
 
 priv struct RamSlot {
     priv object: CacheObject
     priv block: CacheBlock
-    /// Read since the hand last passed.
     priv recent: bool
 }
 
 priv struct DiskFile {
     priv file: u64
     priv blocks: Set<CacheBlock>
-    /// Bytes of `blocks`, and of the writes under way.
     priv bytes: u64
     priv writers: u64
     priv last_use: u64
@@ -55,20 +43,15 @@ pub struct Cache {
     pub counts: CacheUse
     priv ram_max: u64
     priv disk_max: u64
-    /// Where each block is in `slots`, and in `data` beside it.
     priv ram: Map<CacheObject, Map<CacheBlock, u64>>
     priv slots: Vec<Option<RamSlot>>
     priv data: Vec<Option<Shared<Vec<u8>>>>
-    /// Empty slots. New blocks go there first, so they land behind the hand.
     priv holes: Vec<u64>
-    /// Goes round the slots and drops what wasn't read since it last came by.
     priv hand: u64
     priv disk: Map<CacheObject, DiskFile>
-    /// Files whose object was dropped during a write, with the writes left. The last one deletes it.
     priv dying: Map<u64, u64>
     priv next_file: u64
     priv ticks: u64
-    /// Objects that must not come back, and until when.
     priv barred: Map<CacheObject, i64>
 }
 
@@ -82,7 +65,6 @@ pub fn Cache.new(ram_max: u64, disk_max: u64) -> Cache {
     }
 }
 
-/// Gives back all memory. A cache is linear, because it shares its blocks with readers.
 pub fn Cache.close(move c: Cache) {
     let Cache { data, .. } = move c
     data.drain_with { move d => release_slot(move d) }
@@ -95,7 +77,6 @@ priv fn release_slot(move d: Option<Shared<Vec<u8>>>) {
     }
 }
 
-/// The block, if it is in memory.
 pub fn Cache.find(mut c: Cache, object: CacheObject, block: CacheBlock) -> Option<Shared<Vec<u8>>> {
     let i: u64 = c.slot_of(object, block)?
     let .Some(d) = c.data.view_linear()[i] else { return .None }
@@ -114,8 +95,6 @@ priv fn Cache.slot_of(c: Cache, object: CacheObject, block: CacheBlock) -> Optio
     blocks.lookup(block)
 }
 
-/// Whether a load that began at `since` may be kept. A bar set during the load is still there if the
-/// load was shorter than the bar.
 priv fn Cache.may_keep(c: Cache, object: CacheObject, since: i64, now: i64) -> bool {
     if now - since >= BARRED_NS { return false }
     match c.barred.lookup(object) {
@@ -124,9 +103,7 @@ priv fn Cache.may_keep(c: Cache, object: CacheObject, since: i64, now: i64) -> b
     }
 }
 
-/// Keeps a block in memory, and makes room by dropping blocks that nobody read lately.
 pub fn Cache.keep(mut c: Cache, object: CacheObject, block: CacheBlock, data: Shared<Vec<u8>>, since: i64, now: i64) {
-    // One huge block must not push out everything else.
     if block.len > c.ram_max / 4 || !c.may_keep(object, since, now) || c.slot_of(object, block) is .Some(_) { return }
     while c.counts.ram_bytes + block.len > c.ram_max {
         if c.hand >= c.slots.len() { c.hand = 0 }
@@ -149,7 +126,6 @@ pub fn Cache.keep(mut c: Cache, object: CacheObject, block: CacheBlock, data: Sh
     c.ram.with_value_mut(at) { mut m => m.insert(block, i) }
 }
 
-/// Empties slot `i`, if it isn't empty.
 priv fn Cache.drop_slot(mut c: Cache, i: u64) {
     let .Some(slot) = std.mem.replace(mut c.slots[i], .None) else { return }
     release_slot(std.mem.replace(mut c.data[i], .None))
@@ -160,7 +136,6 @@ priv fn Cache.drop_slot(mut c: Cache, i: u64) {
     if c.ram.values_view()[at].is_empty() { let _ = c.ram.remove(slot.object) }
 }
 
-/// The file that holds the block, if one does.
 pub fn Cache.find_file(mut c: Cache, object: CacheObject, block: CacheBlock) -> Option<u64> {
     let at: u64 = c.disk.index_of_opt(object)?
     if !c.disk.values_view()[at].blocks.contains(block) { return .None }
@@ -170,8 +145,6 @@ pub fn Cache.find_file(mut c: Cache, object: CacheObject, block: CacheBlock) -> 
     .Some(c.disk.values_view()[at].file)
 }
 
-/// Makes room on disk for a block and names the file to write it to. Files in `gone` must be
-/// deleted. Every `Some` needs one `end_write`.
 pub fn Cache.begin_write(mut c: Cache, object: CacheObject, block: CacheBlock, since: i64, now: i64, mut gone: Vec<u64>) -> Option<u64> {
     if block.len > c.disk_max || !c.may_keep(object, since, now) { return .None }
     if c.disk.get_view(object) is .Some(f) && f.blocks.contains(block) { return .None }
@@ -201,7 +174,6 @@ pub fn Cache.begin_write(mut c: Cache, object: CacheObject, block: CacheBlock, s
     .Some(c.disk.values_view()[at].file)
 }
 
-/// Ends a write to `file`. The block can be found from now on if the write worked.
 pub fn Cache.end_write(mut c: Cache, object: CacheObject, block: CacheBlock, file: u64, worked: bool, mut gone: Vec<u64>) {
     if c.dying.lookup(file) is .Some(left) {
         if left > 1 { c.dying.insert(file, left - 1) } else {
@@ -218,7 +190,6 @@ pub fn Cache.end_write(mut c: Cache, object: CacheObject, block: CacheBlock, fil
     if !worked { c.counts.disk_bytes -= block.len }
 }
 
-/// Drops what the disk holds of an object, for example because a read of it went wrong.
 pub fn Cache.drop_file(mut c: Cache, object: CacheObject, mut gone: Vec<u64>) {
     let .Some(f) = c.disk.remove(object) else { return }
     c.counts.disk_bytes -= f.bytes
@@ -226,8 +197,6 @@ pub fn Cache.drop_file(mut c: Cache, object: CacheObject, mut gone: Vec<u64>) {
     if f.writers > 0 { c.dying.insert(f.file, f.writers) } else { gone.push(f.file) }
 }
 
-/// Drops everything of these objects, and keeps them out until every query that may still ask for
-/// them has ended.
 pub fn Cache.forget(mut c: Cache, ns: str, ids: [norma.core.ObjectId], now: i64, mut gone: Vec<u64>) {
     c.barred.retain { _, until => until > now }
     for id in ids {
@@ -244,7 +213,6 @@ pub fn Cache.forget(mut c: Cache, ns: str, ids: [norma.core.ObjectId], now: i64,
     }
 }
 
-/// Why the bookkeeping is inconsistent, or nothing. For tests.
 pub fn Cache.fault(c: Cache) -> Option<str> {
     let ram: u64 = 0
     let blocks: u64 = 0

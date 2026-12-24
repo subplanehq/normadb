@@ -1,1 +1,0 @@
-Package { name: "repro", entry: "repro.main", ffi: Ffi {} }

@@ -6,7 +6,6 @@ build-backend = "hatchling.build"
 name = "normadb"
 version = "0.1.0"
 description = "Python client for NormaDB, with file conversion, embedding and extraction helpers"
-readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = []

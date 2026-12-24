@@ -1,7 +1,4 @@
-"""Types of the search request, so that editors and type checkers know its fields.
-
-docs/api.md, section 4, says what each field means.
-"""
+"""Types of the search request."""
 
 from __future__ import annotations
 

@@ -1,4 +1,6 @@
-"""evaluate.py PREPARED OUT.json: tunes on 40% of the questions, scores the rest once. See PROTOCOL.md."""
+"""evaluate.py PREPARED OUT.json: tunes on 40% of the questions, scores the rest once, and prints which marks passed.
+
+The marks are fixed. All are in points of Recall@5, as mean and 95% interval."""
 import collections, itertools, json, os, re, sys, unicodedata
 import numpy as np, scipy.sparse as sp
 D, OUT = sys.argv[1].rstrip('/') + '/', sys.argv[2]
@@ -106,3 +108,8 @@ def split(n): p = np.random.default_rng(1).permutation(n); c = int(.4 * n); retu
 res = {}; tu, te = split(1000); res['hotpotqa'] = run('hotpotqa', tu, te)
 q = json.load(open(D + 'musique.json'))['questions']; keep = set(te.tolist()); one = np.array([i for i, x in enumerate(q) if x.get('parent') in keep])
 print('single-hop questions scored', len(one)); res['musique'] = run('musique', tu, te, (('single_hop', one),)); json.dump(res, open(OUT, 'w'), indent=1)
+hot, mus, single = res['hotpotqa']['test'], res['musique']['test'], res['musique']['single_hop']
+marks = {'gain on multi-hop': hot['typed_minus_hybrid'][0] >= 5,
+         'the ontology matters': all(x['typed_minus_untyped'][1] > 0 for x in (hot, mus)),
+         'single-hop is safe': single['questions'] >= 500 and single['typed_minus_hybrid'][0] >= -1 and single['typed_minus_hybrid'][1] > -1}
+print('marks', marks)

@@ -1,5 +1,3 @@
-/// What the client makes of replies, without a server. Tests against real servers are in
-/// `verify/storage`.
 namespace norma.store
 
 priv fn config() -> S3Config {
@@ -81,7 +79,6 @@ test "a range reply must hold the bytes asked for" {
             assert (try norma.core.ObjectStore.get("k", range)).is_ok() == fine
         }
     }
-    // A server that ignores ranges sends everything.
     provide { http.Client.Stub(answers(reply(200, [pair("etag", "e")], "0123456789"))), norma.core.Timer.Sim(1), S3(config()) } {
         let o: norma.core.Object = norma.core.ObjectStore.get("k", range)?
         assert o.body == std.bytes.of_str("234")

@@ -1,5 +1,3 @@
-/// A command line program for schema files. It works on files only, and never on a live namespace,
-/// so an imported ontology is always reviewed before anyone deploys it. See `docs/ontology.md`.
 Package {
     name: "norma.ontology_tool"
     version: "0.1.0"

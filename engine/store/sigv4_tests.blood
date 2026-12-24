@@ -1,4 +1,3 @@
-/// The worked examples in Amazon S3's signing guide.
 /// https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
 namespace norma.store
 

@@ -1,15 +1,11 @@
-/// A schema as declarations with settings, each setting a line of TOML. Writing a schema file,
-/// listing what changed and merging two versions all work on this one form.
 namespace norma.ontology
 
 @derive(Eq, Show)
 priv struct Setting {
     key: str
-    /// The value as TOML.
     text: str
 }
 
-/// `[entity.Person]` and what stands below it. A property is one setting.
 @derive(Eq, Show)
 priv struct Declaration {
     path: str
@@ -25,7 +21,6 @@ priv fn word_list(names: Vec<str>) -> str from {} {
     "[${std.text.join(out, ", ")}]"
 }
 
-/// Adds a setting unless it has its default.
 priv fn Declaration.put(mut d: Declaration, key: str, text: str, is_default: bool) {
     if !is_default { d.settings.push(Setting { key: key.clone(), text: text.clone() }) }
 }
@@ -92,7 +87,6 @@ priv fn write_declarations(name: str, list: Vec<Declaration>) -> str from {} {
     out
 }
 
-/// The schema as a file. Reading it gives the same schema. Comments aren't part of a schema.
 pub fn Schema.write(s: Schema) -> str { write_declarations(s.name, declarations(s)) }
 
 priv fn Declaration.setting(d: Declaration, key: str) -> Option<str> from {} {
@@ -100,14 +94,12 @@ priv fn Declaration.setting(d: Declaration, key: str) -> Option<str> from {} {
     .None
 }
 
-/// Where each declaration is, by path.
 priv fn by_path(list: Vec<Declaration>) -> Map<str, u64> {
     let m: Map<str, u64> = Map.new()
     for i in 0..list.len() { m.insert(list[i].path.clone(), i) }
     m
 }
 
-/// What changed, one line each, for a person to read.
 pub fn describe_changes(old: Schema, new: Schema) -> Vec<str> {
     let a = declarations(old)
     let b = declarations(new)
@@ -132,10 +124,8 @@ pub fn describe_changes(old: Schema, new: Schema) -> Vec<str> {
 @derive(Copy, Eq, Show)
 pub enum Side { Source, Target }
 
-/// Something that both sides changed, and differently. A side is `None` where the thing is gone.
 @derive(Eq, Show)
 pub struct SchemaConflict {
-    /// `relation.works_at.weight`, or `entity.Person` if one side removed what the other changed.
     pub path: str
     pub base: Option<str>
     pub source: Option<str>
@@ -144,12 +134,10 @@ pub struct SchemaConflict {
 
 @derive(Eq, Show)
 pub struct SchemaMerge {
-    /// The merged schema file, with the target's choice for every open conflict.
     pub text: str
     pub open: Vec<SchemaConflict>
 }
 
-/// One value out of three versions. `None` means that it isn't there.
 priv fn choose(path: str, base: Option<str>, source: Option<str>, target: Option<str>, settled: Map<str, Side>, mut open: Vec<SchemaConflict>) -> Option<str> from {} {
     if source == target || source == base { return target.clone() }
     if target == base { return source.clone() }
@@ -169,11 +157,7 @@ priv fn whole(d: Declaration) -> str from {} {
     std.text.join(lines, "\n")
 }
 
-/// Merges two versions of a schema file that come from `base`, setting by setting. `settled` says
-/// which side a reviewer chose, by path.
-///
-/// If only one side changed, its file is kept as it is. Otherwise the merged file is written anew,
-/// without comments. Compile the result: two good changes can still contradict each other.
+/// Compile the result: two good changes can still contradict each other.
 pub fn merge_schemas(base: str, source: str, target: str, settled: Map<str, Side>) -> SchemaMerge fails { Invalid } {
     if source == target || source == base { return SchemaMerge { text: target.clone(), open: [] } }
     if target == base { return SchemaMerge { text: source.clone(), open: [] } }
@@ -188,7 +172,6 @@ pub fn merge_schemas(base: str, source: str, target: str, settled: Map<str, Side
     let in_o = by_path(o)
     let in_s = by_path(s)
     let in_t = by_path(t)
-    // The target's order, and then what only the source has.
     let paths: Vec<str> = []
     for d in t { paths.push(d.path.clone()) }
     for d in s { if !in_t.contains(d.path) { paths.push(d.path.clone()) } }
@@ -211,7 +194,6 @@ pub fn merge_schemas(base: str, source: str, target: str, settled: Map<str, Side
             out.push(d)
             continue
         }
-        // One side lacks it, so the declaration is taken or left whole.
         let base_text: Option<str> = if in_o.contains(path) { .Some(whole(was)) } else { .None }
         let source_text: Option<str> = match here { .Some(i) => .Some(whole(s[i])), .None => .None }
         let target_text: Option<str> = match there { .Some(j) => .Some(whole(t[j])), .None => .None }

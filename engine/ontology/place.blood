@@ -1,11 +1,9 @@
-/// Finds the line of each problem in a schema file.
 namespace norma.ontology
 
 priv fn address(prefix: str, keys: Vec<toml.KeySegment>, mut places: Map<str, u64>) -> str from {} {
     let at: str = prefix.clone()
     for k in keys {
         at = dotted(at, k.name)
-        // The first place counts: `[entity.A]` before `[entity.A.properties]`.
         if !places.contains(at) { places.insert(at.clone(), k.span.start) }
     }
     at
@@ -17,8 +15,6 @@ priv fn inside(v: toml.CstValue, at: str, mut places: Map<str, u64>) {
     }
 }
 
-/// The problems with their lines. One whose path isn't in the file, such as a missing key, gets the
-/// place of what it is missing from.
 priv fn placed(issues: Vec<Issue>, source: str) -> Vec<Issue> {
     let out: Vec<Issue> = issues.clone()
     let bytes: [u8] = source
@@ -45,7 +41,6 @@ priv fn placed(issues: Vec<Issue>, source: str) -> Vec<Issue> {
                 }
                 out[i].line = low + 1
                 out[i].column = 1
-                // Characters, not bytes: a byte like 10xxxxxx continues one.
                 for b in bytes[starts[low]..offset] { if b & 0xC0 != 0x80 { out[i].column += 1 } }
                 break
             }

@@ -1,5 +1,0 @@
-BLOOD_QUERY_V2_COLD=1 BLOOD_NO_VERDICT_CACHE=1, .blood and old binary deleted first
-query-v2 test scope=workspace
-commits.tests.a random schedule keeps every invariant (depth 0, Direct) native
-  pass cases=8
-ok listed=0 picked=52 executed=52 passed=52 failed=0 skipped=0 refused=0

@@ -1,18 +1,11 @@
-/// The block cache: immutable objects in RAM and on NVMe, in front of the bucket.
-///
-/// Every block is checked when it comes from the bucket, and again when it comes from the disk. The
-/// disk is only a cache: any trouble with it costs a read from the bucket, never a wrong answer.
-/// A node starts with an empty cache and deletes the files of its last run first, because it can't
-/// know what was purged while it was off.
+/// The disk is only a cache: trouble with it costs a read from the bucket, never a wrong answer. A node deletes
+/// the files of its last run first, because it can't know what was purged while it was off.
 namespace norma.store
 
-/// What the cache is doing, for metrics.
 pub shareable service CacheInfo {
     fn now() -> CacheUse;
 }
 
-/// Loads of one block take turns, so the first one fetches it for all. Blocks share a turn with one
-/// in this many others.
 priv const TURNS: u64 = 256
 
 priv const FILE_NAME: str = "block-"
@@ -31,13 +24,11 @@ priv fn new_turns() -> Vec<std.sync.Semaphore> { std.Vec.from_fn(TURNS) { _ => s
 
 priv fn close_cache(move c: Shared<Mutex<Cache>>) { Shared.release_mutex_with(move c) { move value => value.close() } }
 
-/// Claims the directory and deletes what the last run left in it.
 priv fn open_disk(config: CacheConfig) -> Option<std.os.Fd> from {} needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(d) = config.disk else { return .None }
     std.sys.Fs.make_dir_all(d.dir)?
     let fd: std.os.Fd = std.sys.Fs.open(std.path.join(d.dir, "lock"), .Append)?
     errdefer std.sys.Fs.close_quiet(move fd)
-    // Another process with this directory would mix up its files with ours.
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     for e in std.sys.Fs.list(d.dir)? {
         if e.name.starts_with(FILE_NAME) { std.sys.Fs.remove(std.path.join(d.dir, e.name))? }
@@ -52,8 +43,6 @@ priv fn close_disk(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
     }
 }
 
-/// Deletes files. One that can't be deleted holds nothing that this run will read again, and the
-/// next start tries again, and fails if it can't.
 priv fn delete_files(config: CacheConfig, files: [u64]) needs { std.sys.Fs } {
     let .Some(d) = config.disk else { return }
     for f in files { try { std.sys.Fs.remove(file_path(d.dir, f))? } catch { std.sys.IoError { .. } => () } }
@@ -73,7 +62,6 @@ priv fn write_file(dir: str, file: u64, block: CacheBlock, bytes: [u8]) needs { 
     let _ = std.sys.Fs.write_at(fd, block.at, bytes)?
 }
 
-/// Whether these are the bytes that the reader asked for.
 priv fn good(object: norma.core.ObjectRef, block: CacheBlock, bytes: [u8]) -> bool {
     if block.whole { return (try object.check(bytes)).is_ok() }
     norma.core.Section { at: block.at, len: block.len, crc: block.crc }.matches(bytes)
@@ -86,7 +74,6 @@ priv fn from_disk(cache: Shared<Mutex<Cache>>, config: CacheConfig, name: CacheO
         cache.with_mutex { c => c.counts.disk_hits += 1 }
         return .Some(bytes.clone())
     }
-    // The object may have been dropped just now, which is fine. Otherwise the disk went bad.
     let gone: Vec<u64> = []
     cache.with_mutex { c => c.drop_file(name, mut gone) }
     delete_files(config, gone)
@@ -115,7 +102,6 @@ priv fn from_bucket(ns: str, object: norma.core.ObjectRef, block: CacheBlock) ->
 }
 
 priv fn load(cache: Shared<Mutex<Cache>>, config: CacheConfig, turns: [std.sync.Semaphore], ns: str, object: norma.core.ObjectRef, block: CacheBlock) -> Shared<Vec<u8>> from {} needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs } fails { norma.core.IndexError } {
-    // A reference can come from damaged data too.
     if block.at > object.len || block.len > object.len - block.at {
         fail norma.core.IndexError.Damaged(norma.core.Damaged { what: "a section outside ${object.id.key(ns)}" })
     }
@@ -125,7 +111,6 @@ priv fn load(cache: Shared<Mutex<Cache>>, config: CacheConfig, turns: [std.sync.
         .None => (),
     }
     let turn: u64 = std.hash.mix64(object.id.nonce.lo ^ object.id.n ^ (block.at << 20)) % TURNS
-    // Whoever had the turn before may have loaded it.
     turns[turn].acquire(1)
     defer turns[turn].release(1)
     load_now(cache, config, name, ns, object, block)?
@@ -152,7 +137,6 @@ priv fn load_now(cache: Shared<Mutex<Cache>>, config: CacheConfig, name: CacheOb
     data
 }
 
-/// The cache of one node. It fails to start if its directory is in use or can't be cleaned.
 pub layer norma.core.Blocks.Live(move config: CacheConfig): norma.core.Blocks, CacheInfo needs { norma.core.ObjectStore, norma.core.Timer, std.sys.Fs } fails { std.sys.IoError } {
     let disk: Option<std.os.Fd> = open_disk(config)?
     defer close_disk(move disk)
