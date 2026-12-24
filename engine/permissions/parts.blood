@@ -4,11 +4,9 @@ namespace norma.permissions
 
 priv const PAGE: u64 = norma.core.BLOCK_LEN
 
-/// A part's directory is a packed list of these, in order of block.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct PageAt { pub block: u32, pub at: norma.core.Section }
 
-/// One page of a new part: the records of a block that the part has, in order of slot.
 priv struct Slots { at: Vec<u32>, acl: Vec<norma.core.AclNo> }
 
 /// Records with one list often come in runs, so the shorter of two forms is stored: runs of (count, list), with their
@@ -41,7 +39,6 @@ priv fn u32_at(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8
 
 priv fn check_acl(a: u32) fails { norma.core.Damaged } { if a.to_u64() >= ACLS_MAX && a != norma.core.ABSENT.n { fail bad_page() } }
 
-/// Calls `f(slot, list)` for each record that the page has.
 priv fn read_page(b: [u8], f: (u32, norma.core.AclNo) -> ()) fails { norma.core.Damaged } {
     if b.len() < 4 { fail bad_page() }
     let runs = u32_at(b, 0).to_u64()
@@ -67,7 +64,6 @@ priv fn read_page(b: [u8], f: (u32, norma.core.AclNo) -> ()) fails { norma.core.
     if at != PAGE { fail bad_page() }
 }
 
-/// Collects pages, block after block.
 priv struct NewPart { bytes: std.bytes.Writer, pages: Vec<PageAt>, rows: u64, first: Option<norma.core.RecNo>, last: norma.core.RecNo }
 
 priv fn NewPart.new() -> NewPart { NewPart { bytes: std.bytes.Writer.new(), pages: [], rows: 0, first: .None, last: norma.core.RecNo.of(0) } }
@@ -94,8 +90,6 @@ priv fn NewPart.finish(move p: NewPart, shard: norma.core.ShardNo) -> Vec<norma.
     [norma.core.BuiltPart { kind: .AclColumn, shard, bytes: p.bytes.into_vec(), directory, rows: p.rows, first, last: p.last, cluster: .None, space: "" }]
 }
 
-/// The `AclColumn` part of a shard. `rows` are the live rows of its own blocks, and every relation with an entry on
-/// this shard, at either end. In order of record number, each once.
 pub fn build(shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
     let p = NewPart.new()
     let page = Slots { at: [], acl: [] }
@@ -119,7 +113,6 @@ priv fn slice_of(bytes: [u8], s: norma.core.Section) -> [u8] from { bytes } fail
     b
 }
 
-/// The pages of a part, checked: in rising order of block, and no block past what a column can hold.
 priv fn read_directory(bytes: [u8]) -> Vec<PageAt> fails { norma.core.Damaged } {
     let pages: Vec<PageAt> = norma.core.unpack(bytes)?
     for i in 0..pages.len() {
@@ -128,7 +121,6 @@ priv fn read_directory(bytes: [u8]) -> Vec<PageAt> fails { norma.core.Damaged } 
     pages
 }
 
-/// Merges the `AclColumn` parts of one shard and drops their dead rows.
 pub fn merge(shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
     try {
         let dirs: Vec<Vec<PageAt>> = []
@@ -159,8 +151,6 @@ pub fn merge(shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<n
     } catch { norma.core.Damaged { what } => fail norma.core.BuildError.Damaged(norma.core.Damaged { what: what.clone() }) }
 }
 
-/// Adds the live rows of `AclColumn` parts to a column. A record is live in at most one of them. `home` says whether
-/// a block lives on this shard, and `wanted` which blocks to read at all.
 pub fn load(mut c: norma.core.AclColumn, ns: str, parts: [norma.core.Part], home: u32 -> bool, wanted: u32 -> bool) needs { norma.core.Blocks } fails { norma.core.IndexError } {
     for p in parts {
         if p.kind != .AclColumn { continue }
@@ -185,7 +175,6 @@ priv fn load_page(mut c: norma.core.AclColumn, ns: str, part: norma.core.ObjectR
     })?
 }
 
-/// Reads a cached value and lets go of it.
 priv fn used<R: ?Discard>(move s: Shared<Vec<u8>>, f: |[u8]| -> R from { f }) -> R {
     let r = Shared.with(s) { b => f(b) }
     Shared.release(move s)
@@ -196,7 +185,6 @@ priv fn or_damaged<T>(move r: Result<T, norma.core.Damaged>) -> T fails { norma.
     match r { .Ok(x) => x, .Err(e) => fail .Damaged(e) }
 }
 
-/// The reverse of a column, for the records of its own shard.
 pub fn members(c: norma.core.AclColumn) -> norma.core.AclMembers requires c.blocks().len() <= 65535 {
     let cells = c.cells()
     let blocks = c.blocks()
@@ -227,7 +215,6 @@ pub fn members(c: norma.core.AclColumn) -> norma.core.AclMembers requires c.bloc
 
 priv struct Listing { scope: norma.core.Scope, max: u64, out: Vec<norma.core.Seen> }
 
-/// False once there are too many.
 priv fn Listing.add(mut l: Listing, r: norma.core.RecNo) -> bool {
     if l.scope.fresh(r) is .Some(x) {
         if l.out.len() == l.max { return false }
@@ -241,7 +228,6 @@ priv fn Listing.add(mut l: Listing, r: norma.core.RecNo) -> bool {
 pub fn list(f: norma.core.FoldedAcls, scope: norma.core.Scope, max: u32) -> Option<Vec<norma.core.Seen>> {
     let l = Listing { scope, max: max.to_u64(), out: [] }
     if scope.only() is .Some(only) {
-        // The filter names the candidates already.
         if only.len() <= f.members.records.len() {
             for r in only.to_vec() { if !l.add(r) { return .None } }
             return .Some(l.out)
@@ -255,7 +241,6 @@ pub fn list(f: norma.core.FoldedAcls, scope: norma.core.Scope, max: u32) -> Opti
         for i in f.members.at[a].to_u64()..f.members.at[a + 1].to_u64() {
             let x = f.members.records[i]
             let r = norma.core.RecNo.at(blocks[(x >> 16).to_u64()], x & 65535)
-            // The tail's records come from the tail below.
             if !tail.contains(r) { if !l.add(r) { return .None } }
         }
     }

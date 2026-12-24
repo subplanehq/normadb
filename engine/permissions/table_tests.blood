@@ -1,4 +1,3 @@
-/// The table against a plain reading of its rules.
 namespace norma.permissions
 
 fn some(mut t: std.Tape, groups: u64, of8: u64) -> Vec<str> { ["g$g" for g in 0..groups if t.pick(8) < of8] }
@@ -9,7 +8,6 @@ fn draw_rules(mut t: std.Tape, groups: u64) -> Vec<norma.core.AclRule> {
     out
 }
 
-/// Deny wins, then one allowed group is enough. Written without the table's code.
 fn plain(rule: norma.core.AclRule, mine: Vec<str>) -> bool {
     for g in mine { if rule.deny.contains(g) { return false } }
     for g in mine { if rule.allow.contains(g) { return true } }

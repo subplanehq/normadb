@@ -14,11 +14,9 @@ enum Flaw { None, LooseWords, WideTable, NoRestrictions, NoToday }
 
 struct Rule { allow: Vec<u64>, deny: Vec<u64> }
 
-/// `steps` are the rows of the first fold, the second fold and the tail. The old snapshot is taken after the first.
 struct Town { rules: Vec<Rule>, steps: Vec<Vec<norma.core.Row>>, restricted: Vec<norma.core.RecNo>, ontology: Vec<u8>, ids: Vec<norma.core.PublicId> }
 
 fn thing(i: u64) -> norma.core.PublicId { norma.core.PublicId.of(if i % 3 == 0 { "Person" } else { "Thing" }, "$i") }
-/// Even blocks live on shard 0, and odd ones on shard 1.
 fn number(n: u64) -> norma.core.RecNo { norma.core.RecNo.at((n % 4).to_u32(), n.to_u32()) }
 fn words(mut t: std.Tape, n: u64) -> str { std.text.join([WORDS[t.pick(6)].clone() for _ in 0..1 + t.pick(n)], " ") }
 fn vector(mut t: std.Tape) -> norma.core.DenseVector { norma.core.DenseVector { space: "v", values: [(t.pick(9).to_f64() - 4.0).to_f32() + 0.5 for _ in 0u64..4] } }
@@ -28,7 +26,6 @@ fn sparse(mut t: std.Tape) -> norma.core.SparseVector {
     v
 }
 
-/// The content of record `n` in one version. Its ID and ends never change.
 fn content(mut t: std.Tape, id: norma.core.PublicId) -> norma.core.Record {
     if norma.core.RelationKey.of(id) is .Some(k) {
         let r = norma.core.Record.relation(k)
@@ -73,7 +70,6 @@ fn some_town(mut t: std.Tape) -> Town fails { norma.ontology.Invalid } {
     let w = Town { rules: [Rule { allow: [], deny: [] }], steps: [[], [], []], restricted: [], ontology: o.encode(), ids: ids.clone() }
     for _ in 1..LISTS + 1 { w.rules.push(Rule { allow: [g for g in 0..GROUPS if t.pick(3) != 0], deny: [g for g in 0..GROUPS if t.pick(6) == 0] }) }
     for i in 0..ids.len() { if t.pick(12) == 0 { w.restricted.push(number(i)) } }
-    // The state that each step leaves: the last row of each record, if it lives.
     let now: Vec<Option<norma.core.Row>> = [.None for _ in ids]
     let born: Vec<u64> = [if ends[i].0 == ends[i].1 { t.pick(4) / 2 } else { 0 } for i in 0..ids.len()]
     for i in 0..ids.len() { if ends[i].0 != ends[i].1 { born[i] = std.num.max(t.pick(3), std.num.max(born[ends[i].0], born[ends[i].1])) } }
@@ -107,7 +103,6 @@ fn Town.may(w: Town, a: norma.core.AclNo, groups: [u64]) -> bool {
     a.n != 0 && groups.any { g => r.allow.contains(g) } && !groups.any { g => r.deny.contains(g) }
 }
 
-/// The rules of section 10 as a person reads them: what the caller sees now, or in the old snapshot.
 fn Town.visible(w: Town, old: bool, groups: [u64]) -> Set<norma.core.RecNo> {
     let first: Map<norma.core.RecNo, norma.core.Row> = Map.new()
     for r in w.steps[0] { first.insert(r.rec, r.clone()) }
@@ -127,7 +122,6 @@ fn Town.visible(w: Town, old: bool, groups: [u64]) -> Set<norma.core.RecNo> {
     out
 }
 
-/// The same company without the other records, and without any trace of them.
 fn Town.only(w: Town, keep: Set<norma.core.RecNo>) -> Town {
     Town {
         rules: [Rule { allow: r.allow.clone(), deny: r.deny.clone() } for r in w.rules], restricted: [], ontology: w.ontology.clone(), ids: w.ids.clone(),

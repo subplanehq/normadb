@@ -1,5 +1,3 @@
-/// Who is calling (section 2 of `docs/api.md`). Everything here fails closed: a header that is
-/// missing, doubled, shortened or sent by a system that may not send it refuses the request.
 namespace norma.api
 
 pub const MAX_GROUP_BYTES: u64 = 128
@@ -13,7 +11,6 @@ priv const RIGHTS: [(str, Right); 10] = [
     ("declare_destroyed", Right.DeclareDestroyed), ("admin", Right.Admin),
 ]
 
-/// A set of rights. No right includes another.
 @derive(Copy, Eq, Hash, Show)
 pub struct Rights { priv bits: u16 = 0 }
 
@@ -39,7 +36,6 @@ pub fn right_named(name: str) -> Option<Right> {
     .None
 }
 
-/// The rights named in `list`. An unknown name is refused, so that a typing mistake can't widen anything.
 pub fn Rights.parse(list: str) -> Rights fails { norma.core.Fault } {
     let out = Rights {}
     for part in list.split(",") {
@@ -51,21 +47,17 @@ pub fn Rights.parse(list: str) -> Rights fails { norma.core.Fault } {
     out
 }
 
-/// The entry of a namespace list that covers all namespaces.
 pub const EVERY: str = "*"
 
-/// One system that may call the engine. Only a digest of its key is kept.
 pub struct Key {
     pub name: str,
     pub digest: Vec<u8>,
     pub rights: Rights,
     /// [[EVERY]] stands for every namespace. An empty list covers none, so a forgotten setting opens nothing.
     pub namespaces: Vec<str>,
-    /// Whether it may say for whom it calls.
     pub names_callers: bool,
 }
 
-/// The caller of one request. `groups` is sorted, without repeats, and `None` if the request didn't say.
 @derive(Eq, Show)
 pub struct Caller {
     pub key: str,
@@ -84,7 +76,6 @@ pub fn Caller.needs(c: Caller, r: Right) fails { norma.core.Fault } {
     }
 }
 
-/// The groups for a namespace. With access lists on, a request must say which groups it is for.
 pub fn Caller.groups_for(c: Caller, acls: bool) -> Vec<str> fails { norma.core.Fault } {
     match c.groups {
         .Some(g) => g.clone(),
@@ -95,7 +86,6 @@ pub fn Caller.groups_for(c: Caller, acls: bool) -> Vec<str> fails { norma.core.F
     }
 }
 
-/// The identity headers of a request. Each may appear once.
 @derive(Eq, Show)
 pub struct Identity {
     pub authorization: Option<str> = .None,
@@ -141,7 +131,6 @@ pub fn Identity.read(lines: [u8]) -> Identity fails { norma.core.Fault } {
     out
 }
 
-/// Sorted, without repeats. Refuses, and never cuts, a list that is too long.
 pub fn clean_groups(move groups: Vec<str>) -> Vec<str> fails { norma.core.Fault } {
     if groups.len() > norma.core.GROUPS_MAX { fail wrong(.TooManyGroups, "groups", "A caller can be in at most ${norma.core.GROUPS_MAX} groups. This list has ${groups.len()}.") }
     for g in groups {
@@ -180,7 +169,6 @@ pub fn find_key(keys: [Key], authorization: Option<str>) -> Option<u64> {
     found
 }
 
-/// The caller behind `X-Norma-Caller`. It gets no right and no namespace that the key in use lacks.
 pub fn identify_registered(key: Key, id: Identity, who: Registered) -> Caller fails { norma.core.Fault } {
     if !key.names_callers { fail wrong(.CallerNotAllowed, "", "The key \"${key.name}\" may not name a caller.") }
     if id.user is .Some(_) || id.groups is .Some(_) || id.groups_count is .Some(_) || id.rights is .Some(_) {
@@ -190,7 +178,6 @@ pub fn identify_registered(key: Key, id: Identity, who: Registered) -> Caller fa
     Caller { key: key.name.clone(), user: who.user.clone(), groups: .Some(who.groups.clone()), rights, namespaces: key.namespaces.clone() }
 }
 
-/// Works out the caller from a known key and the headers, without `X-Norma-Caller`.
 pub fn identify(key: Key, id: Identity) -> Caller fails { norma.core.Fault } {
     // Answering without the registered groups would treat a named caller as none.
     if id.caller is .Some(_) { fail wrong(.UnknownCaller, "X-Norma-Caller", "The registered caller wasn't looked up.") }

@@ -15,7 +15,6 @@ test "restrictions are added, replaced and lifted by public ID, and follow it to
     assert hidden(now, [rec(7)]).to_vec() == [rec(2), rec(3), rec(4), rec(7)]
 }
 
-/// Stores what the writer would upload.
 layer norma.core.WriterUploads.Shelf(state: Shared<Mutex<Shelf>>): norma.core.WriterUploads {
     fn put(_ns: str, bytes: [u8]) -> norma.core.ObjectRef fails { norma.core.Fault } { Shared.with_mutex(state) { mut s => put(mut s, bytes.to_vec()) } }
     fn drop(_ns: str, _objects: [norma.core.ObjectRef]) {}

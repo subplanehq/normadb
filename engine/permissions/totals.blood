@@ -1,8 +1,5 @@
-/// Word statistics over exactly the passages that a caller may see, for `strict` BM25, without reading every passage.
 namespace norma.permissions
 
-/// Totals of one text field per access list, over the folded passages of a snapshot. Its owner adds every row of the
-/// parts that the snapshot's masks don't hide.
 @derive(Default)
 pub struct ListTotals { priv by_acl: Vec<norma.core.TextTotals> }
 
@@ -26,8 +23,6 @@ pub fn unsettled(scope: norma.core.Scope) -> Vec<norma.core.RecNo> {
     all.to_vec()
 }
 
-/// The passages that the caller may see and their length. `folded` gives the length that a folded passage was added
-/// with, and `now` the length in the snapshot itself, tail included. Both give `.None` for a record without this field.
 pub fn permitted_totals(scope: norma.core.Scope, t: ListTotals, unsettled: [norma.core.RecNo], folded: norma.core.RecNo -> Option<u64>, now: norma.core.RecNo -> Option<u64>) -> norma.core.TextTotals {
     let out = norma.core.TextTotals { passages: 0, length: 0 }
     for a in 0..t.by_acl.len() {

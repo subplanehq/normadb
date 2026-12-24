@@ -110,19 +110,46 @@ fn cached_mask(ns: str, m: Option<norma.core.ObjectRef>) -> Vec<norma.core.RecNo
     mask.recs.clone()
 }
 
-/// Masks written for one manifest. Parts of a group usually hide the same records, and then share one.
-struct MaskWriter { written: Map<norma.core.Digest, norma.core.ObjectRef> }
+/// The new masks of one manifest. They are collected first and stored together at the end, because a fold
+/// often hides rows in every part.
+struct MaskWriter {
+    /// The whole mask of each part that changes.
+    changed: Map<norma.core.ObjectId, Vec<norma.core.RecNo>>
+}
 
-/// Hides more records of a part. `recs` rises, and those out of the part's range are left out.
-fn MaskWriter.hide(mut w: MaskWriter, ns: str, mut p: norma.core.Part, recs: [norma.core.RecNo], mut made: Vec<norma.core.ObjectRef>) needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
+fn MaskWriter.new() -> MaskWriter { MaskWriter { changed: Map.new() } }
+
+/// Hides more records of a part. `recs` rises, and those out of the part's range are left out. The part
+/// itself changes only in [[MaskWriter.store]].
+fn MaskWriter.hide(mut w: MaskWriter, ns: str, p: norma.core.Part, recs: [norma.core.RecNo]) needs { norma.core.Blocks } fails { JobFailed } {
     let mine: Vec<norma.core.RecNo> = [r for r in recs if p.first <= r && r <= p.last]
     if mine.is_empty() { return }
-    let old = cached_mask(ns, p.mask)?
+    let old: Vec<norma.core.RecNo> = match w.changed.get_cloned(p.object.id) { .Some(m) => m, .None => cached_mask(ns, p.mask)? }
     let all = both(old, mine)
-    if all.len() == old.len() { return }
-    let bytes = norma.core.encode_object(.Page, all)
-    let d = norma.core.Digest.of(bytes)
-    let r: norma.core.ObjectRef = match w.written.get_cloned(d) { .Some(r) => r, .None => { let r = put_object(ns, bytes, mut made)?; let _ = w.written.insert(d, r); r } }
-    p.mask = .Some(r)
-    p.hidden = all.len()
+    if all.len() > old.len() { let _ = w.changed.insert(p.object.id, all) }
+}
+
+/// Stores the masks and names them in their parts. Parts of a group usually hide the same records, and then
+/// share one.
+fn MaskWriter.store(w: MaskWriter, ns: str, mut parts: Vec<norma.core.Part>, mut made: Vec<norma.core.ObjectRef>) needs { norma.core.WriterUploads, std.tasks.Tasks } fails { JobFailed } {
+    let bodies: Vec<Vec<u8>> = []
+    let known: Map<norma.core.Digest, u64> = Map.new()
+    // For each part that changes, its mask's place in `bodies`.
+    let picks: Vec<(u64, u64, u64)> = []
+    for i in 0..parts.len() {
+        let .Some(all) = w.changed.get_cloned(parts[i].object.id) else { continue }
+        let bytes = norma.core.encode_object(.Page, all)
+        let d = norma.core.Digest.of(bytes)
+        let at: u64 = match known.get_cloned(d) { .Some(n) => n, .None => { let n = bodies.len(); let _ = known.insert(d, n); bodies.push(bytes); n } }
+        picks.push((i, at, all.len()))
+    }
+    let sent = std.tasks.for_n_bounded(bodies.len(), WIDE, { i => try norma.core.WriterUploads.put(ns, bodies[i]) })
+    // What did get stored is listed even if another one failed, so that it can be given up.
+    let trouble: Option<JobFailed> = .None
+    for r in sent { match r { .Ok(o) => made.push(o), .Err(e) => trouble = .Some(failed("can't store a mask: $e")) } }
+    if trouble is .Some(e) { fail e.clone() }
+    for (i, at, n) in picks {
+        if sent[at] is .Ok(o) { parts[i].mask = .Some(o) }
+        parts[i].hidden = n
+    }
 }

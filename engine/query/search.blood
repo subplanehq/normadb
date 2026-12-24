@@ -1,21 +1,16 @@
-/// One search, from the request to the answer: scope, rankings, graph, fusion, rescoring, evidence (docs/architecture.md,
-/// section 10).
 namespace norma.query
 
-/// Which snapshot an answer comes from.
 @derive(Eq, Show)
 pub struct SnapshotRef { pub branch: Option<str>, pub seq: norma.core.Seq, pub name: Option<str> }
 
 pub fn Snapshot.reference(s: Snapshot) -> SnapshotRef { SnapshotRef { branch: s.branch.clone(), seq: s.seq, name: s.name.clone() } }
 
-/// One search that found a record.
 @derive(Eq, Show)
 pub struct FoundBy { pub search: Search, pub space: str, pub rank: u32, pub score: f64, pub added: f64 }
 
 @derive(Eq, Show)
 pub struct PathStep { pub from: norma.core.PublicId, pub relation: norma.core.PublicId, pub to: norma.core.PublicId, pub backwards: bool }
 
-/// How the graph led to a record. `implied` marks a chain.
 @derive(Eq, Show)
 pub struct Path { pub score: f64, pub implied: bool, pub steps: Vec<PathStep> }
 
@@ -25,9 +20,7 @@ pub struct Found {
     pub found_by: Vec<FoundBy>
     pub paths: Vec<Path>
     pub parent: Option<norma.core.Record>
-    /// Relation type, and the entity it leads to.
     pub linked: Vec<(str, norma.core.Record)>
-    /// Deleted since, and shown only because the snapshot is old.
     pub restored: bool
 }
 
@@ -40,7 +33,6 @@ pub enum VectorPlan { None, Scan, Clusters }
 @derive(Eq, Show)
 pub struct Plan {
     pub vector: VectorPlan
-    /// Records that the caller may see and that pass the filters. `None` above `exact_scan_max`.
     pub permitted: Option<u64>
     pub text: bool
     pub shards: u64
@@ -49,7 +41,6 @@ pub struct Plan {
 pub struct SearchAnswer {
     pub snapshot: SnapshotRef
     pub results: Vec<Found>
-    /// Codes of docs/api.md, section 4.
     pub warnings: Vec<str>
     pub plan: Plan
     pub stages: Vec<Stage>
@@ -57,15 +48,12 @@ pub struct SearchAnswer {
     pub show_scores: bool
 }
 
-/// How a node was reached, as record numbers. Only results are turned into public IDs.
 priv struct Link { from: norma.core.RecNo, relation: norma.core.RecNo, reverse: bool, to: norma.core.RecNo }
 priv struct Trail { node: norma.core.RecNo, score: f64, implied: bool, links: Vec<Link> }
 
-/// One ranking to compute. All of them run at the same time.
 @derive(Copy)
 priv enum Job { Text, Vector(u64), Sparse(u64), Alias }
 
-/// Stage timings, in order.
 priv struct Clock { last: i64, stages: Vec<Stage> }
 
 priv fn Clock.done(mut c: Clock, name: str, candidates: Option<u64>) needs { norma.core.Timer } {
@@ -74,7 +62,6 @@ priv fn Clock.done(mut c: Clock, name: str, candidates: Option<u64>) needs { nor
     c.last = now
 }
 
-/// Hits that each ranking keeps. More than the limit, because fusion can lift a record that no search put first.
 pub fn depth_of(limit: u32, effort: u32) -> u64
     ensures { k => k >= limit.to_u64() && k <= 5000 }
     requires limit <= 1000 && effort <= 10
@@ -88,7 +75,6 @@ priv fn space_of(s: Snapshot, name: str, kind: norma.core.SpaceKind, field: str)
     fail bad(.BadVector, field, "there is no such vector space `$name`")
 }
 
-/// Checks what only the namespace knows: its spaces and their dimensions.
 priv fn check_spaces(s: Snapshot, r: SearchRequest) fails { norma.core.Fault } {
     for v in r.vectors {
         let x = space_of(s, v.vector.space, .Dense, "vectors")?
@@ -101,7 +87,6 @@ priv fn check_spaces(s: Snapshot, r: SearchRequest) fails { norma.core.Fault } {
     }
 }
 
-/// Everything a result must pass, as one filter. `None` if there is nothing to check.
 pub fn scope_filter(s: Snapshot, kinds: Kinds, types: [str], filter: Option<norma.core.Filter>, at: Option<i64>, least: Option<f64>) -> Option<norma.core.Filter>
     needs { norma.core.Ontologies } fails { norma.core.Fault }
 {
@@ -114,12 +99,10 @@ pub fn scope_filter(s: Snapshot, kinds: Kinds, types: [str], filter: Option<norm
     if all.len() == 0 { .None } else { .Some(.And(all)) }
 }
 
-/// Runs a filter on every shard.
 pub fn select(s: Snapshot, f: norma.core.Filter, deadline: norma.core.Deadline) -> Vec<norma.core.RecordSet> needs { norma.core.TextIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
     all_of(std.tasks.par_map(shard_list(s)) { k => try norma.core.TextIndex.filter(s.state.shards[k], f, deadline) })?
 }
 
-/// Keeps the records of `a` that are in `b` too.
 priv fn both(a: norma.core.RecordSet, b: norma.core.RecordSet) -> norma.core.RecordSet {
     let (few, many) = if a.len() < b.len() { (a.to_vec(), true) } else { (b.to_vec(), false) }
     let out = norma.core.RecordSet.new()
@@ -142,7 +125,6 @@ priv fn step_list(s: Snapshot, names: [RelationName], field: str) -> Vec<norma.c
     out
 }
 
-/// Weights from the ontology, unless the request sets others.
 priv fn weighted(s: Snapshot, steps: [norma.core.Step], own: [Weighted]) -> Vec<norma.graph.Weighted> needs { norma.core.Ontologies } fails { norma.core.Fault } {
     let set: Vec<(norma.core.RelationNo, f64)> = []
     for w in own { for r in find_type(s, w.name, "relation_weights")?.relations { set.push((r, w.weight)) } }
@@ -156,7 +138,6 @@ priv fn weighted(s: Snapshot, steps: [norma.core.Step], own: [Weighted]) -> Vec<
     out
 }
 
-/// The nodes within some hops of these entities, themselves included.
 priv fn neighbourhood(s: Snapshot, q: Query, w: Within, at: Option<i64>, mut cut: bool) -> Vec<norma.core.RecordSet>
     needs { norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
 {
@@ -181,7 +162,6 @@ priv fn neighbourhood(s: Snapshot, q: Query, w: Within, at: Option<i64>, mut cut
     out
 }
 
-/// Fills in the fields and weights of the ontology if the request names none.
 priv fn full_text(s: Snapshot, t: norma.core.TextQuery) -> norma.core.TextQuery needs { norma.core.Ontologies } fails { norma.core.Fault } {
     if t.fields.len() > 0 { return t.clone() }
     let fields: Vec<(str, f64)> = [("text", 1.0)]
@@ -202,7 +182,6 @@ priv fn text_hits(s: Snapshot, q: Query, t: norma.core.TextQuery, k: u64) -> Vec
     merge_hits(hits, k)
 }
 
-/// Up to this many permitted records, every vector is compared. Above it, the clusters are searched.
 priv fn permitted_list(s: Snapshot, q: Query) -> Option<Vec<norma.core.Seen>> needs { norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError } {
     let max = s.settings.exact_scan_max
     let lists = all_of(std.tasks.par_map(shard_list(s)) { n => try on_shard(s, q, n) { _, folded, scope => .Ok(norma.core.Permissions.list(folded, scope, max)) } })?
@@ -238,7 +217,6 @@ priv fn vector_hits(s: Snapshot, q: Query, r: SearchRequest, v: norma.core.Dense
 
 priv const ALIAS_WORDS: u64 = 6
 
-/// Every run of up to six words in the text, longest first, with its number of words. An alias must match one exactly.
 pub fn alias_candidates(text: str) -> Vec<(str, u64)> {
     let words: Vec<str> = []
     for w in text.split_whitespace() {
@@ -314,7 +292,6 @@ priv fn rank(s: Snapshot, q: Query, r: SearchRequest, text: Option<norma.core.Te
     }
 }
 
-/// Seeds of the graph steps: what the client named, and the best hits so far.
 priv fn seeds_of(start: [norma.core.Seen], soon: [Fused]) -> Vec<norma.graph.Seed> {
     let out: Vec<norma.graph.Seed> = []
     let high = if soon.len() > 0 { soon[0].score } else { 0.0 }
@@ -350,7 +327,6 @@ priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma
                         let to = if n + 1 < vias.len() { vias[n + 1].from } else { at.node }
                         links.push(Link { from: vias[n].from, relation: vias[n].relation, reverse: vias[n].step.reverse, to })
                     }
-                    // The way back to a starting node explains nothing.
                     if links.len() > 0 { if links[0].from == at.node { links = [] } }
                     out.push(Trail { node: at.node, score: at.score, implied: false, links })
                 }
@@ -369,7 +345,6 @@ priv fn expand(s: Snapshot, q: Query, r: SearchRequest, e: Expand, seeds: [norma
     out
 }
 
-/// The request's checks already refused bad weights, so one here comes from a damaged ontology.
 priv fn graph_expand(ask: norma.graph.Expand) -> norma.graph.Expanded needs { norma.graph.Shards } fails { norma.core.IndexError } {
     norma.graph.expand(ask) catch { norma.graph.BadWeight {} => fail .Damaged(norma.core.Damaged { what: "a relation has a bad weight" }), _ => ? }
 }
@@ -391,7 +366,6 @@ priv fn chains(s: Snapshot, q: Query, r: SearchRequest, c: Chains, seeds: [norma
         let steps = told(try norma.core.Ontologies.steps(s.ns, o, bare))?
         if steps.len() == 0 { fail bad(.BadRequest, "follow_chains.relations", "the ontology has no relation `$bare`") }
         for x in steps { if !told(try norma.core.Ontologies.is_chain(s.ns, o, x.relation))? { fail bad(.BadRequest, "follow_chains.relations", "the ontology doesn't mark `$bare` as a chain") } }
-        // A chain has a direction: up through `part_of`, or down through `^part_of`.
         let ways: Vec<norma.core.Step> = [norma.core.Step { relation: x.relation, reverse: x.reverse != back } for x in steps]
         let ask = norma.graph.Follow { seeds: [x.node for x in seeds], steps: ways, depth: norma.graph.Depth(c.max_steps.to_u64()), at: r.valid_at }
         provide { norma.graph.Shards.Pinned(s, q) } {
@@ -403,7 +377,6 @@ priv fn chains(s: Snapshot, q: Query, r: SearchRequest, c: Chains, seeds: [norma
                 let links: Vec<Link> = []
                 let from = f.node
                 for j in walk.path(i) { links.push(Link { from, relation: j.relation, reverse: j.step.reverse, to: j.node }); from = j.node }
-                // The walk's links name the node they lead to. The first one starts at the seed.
                 if links.len() > 0 { links[0].from = start_of(walk, i) }
                 out.push(Trail { node: f.node, score: 1.0 / f.depth.to_f64(), implied: f.depth > 1, links })
             }
@@ -412,13 +385,11 @@ priv fn chains(s: Snapshot, q: Query, r: SearchRequest, c: Chains, seeds: [norma
     out
 }
 
-/// The hits of the graph steps, each node with its best score.
 priv fn graph_ranking(s: Snapshot, q: Query, trails: [Trail], start: [norma.core.Seen], weight: f64, k: u64) -> Ranking
     needs { norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
     let best: Map<norma.core.RecNo, f64> = Map.new()
     for t in trails { if (best.get_cloned(t.node) ?? 0.0) < t.score { best.insert(t.node, t.score) } }
-    // What the client started from isn't news.
     for x in start { let _ = best.remove(x.no()) ?? 0.0 }
     let nodes: Vec<norma.core.RecNo> = best.keys_view().to_vec()
     let hits: Vec<norma.core.Hit> = []
@@ -427,10 +398,8 @@ priv fn graph_ranking(s: Snapshot, q: Query, trails: [Trail], start: [norma.core
     Ranking { search: .Graph, weight, hits }
 }
 
-/// A fused hit with its record.
 priv struct Candidate { hit: Fused, record: norma.core.Record }
 
-/// Lifts records of the preferred types: a weight of 1 doubles a score.
 priv fn prefer(s: Snapshot, wanted: [Weighted], mut all: Vec<Candidate>) needs { norma.core.Ontologies } fails { norma.core.Fault } {
     let .Some(o) = s.state.manifest.ontology else { return }
     let lifts: Vec<(Vec<norma.core.TypeNo>, f64)> = []
@@ -447,7 +416,6 @@ priv fn prefer(s: Snapshot, wanted: [Weighted], mut all: Vec<Candidate>) needs {
     }
 }
 
-/// Fused hits with their records, without those that turn out not to be there or to have a hidden end.
 priv fn load_hits(s: Snapshot, q: Query, move hits: Vec<Fused>, vectors: bool) -> Vec<Candidate>
     needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
@@ -465,13 +433,11 @@ priv fn load_hits(s: Snapshot, q: Query, move hits: Vec<Fused>, vectors: bool) -
     out
 }
 
-/// The best `limit` hits in their final order: score, then public ID.
 priv fn choose(mut all: Vec<Candidate>, limit: u64) {
     all.sort_by { a, b => if a.hit.score > b.hit.score { .Less } else if a.hit.score < b.hit.score { .Greater } else { a.record.id.cmp(b.record.id) } }
     if all.len() > limit { all.truncate(limit) }
 }
 
-/// The paths that led to one result, at most 3, with public IDs. Every record on them was checked by the graph steps.
 priv fn paths_of(node: norma.core.RecNo, trails: [Trail], names: Map<norma.core.RecNo, norma.core.PublicId>) -> Vec<Path> {
     let mine: Vec<Trail> = [t.clone() for t in trails if t.node == node && t.links.len() > 0]
     mine.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
@@ -489,8 +455,6 @@ priv fn paths_of(node: norma.core.RecNo, trails: [Trail], names: Map<norma.core.
     out
 }
 
-/// Public IDs of everything on the results' paths. Relations may live on any shard, so this asks for nodes and relations
-/// alike by number, and drops what the caller may not see.
 priv fn path_names(s: Snapshot, q: Query, chosen: [Candidate], trails: [Trail]) -> Map<norma.core.RecNo, norma.core.PublicId>
     needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
@@ -507,7 +471,6 @@ priv fn path_names(s: Snapshot, q: Query, chosen: [Candidate], trails: [Trail]) 
     out
 }
 
-/// The document of each passage, for `include.parent`.
 priv fn parents_of(s: Snapshot, q: Query, chosen: [Candidate]) -> Vec<Option<norma.core.Record>>
     needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
@@ -520,7 +483,6 @@ priv fn parents_of(s: Snapshot, q: Query, chosen: [Candidate]) -> Vec<Option<nor
     out
 }
 
-/// Answers one search on a pinned snapshot. The caller checked the request and holds the lease.
 pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline: norma.core.Deadline) -> SearchAnswer
     needs {
         norma.core.VectorIndex, norma.core.TextIndex, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions,
@@ -532,7 +494,6 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     check_spaces(s, r)?
     let q = begin(s, groups, deadline)?
 
-    // Scope.
     let types = r.types.clone()
     let filter = scope_filter(s, r.kinds, types, r.filter, r.valid_at, r.min_confidence)?
     if r.answer_types_only {
@@ -559,7 +520,6 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     }
     clock.done("scope", match scan { .Some(x) => .Some(x.len()), .None => .None })
 
-    // Search.
     let k = depth_of(r.limit, r.effort)
     let text: Option<norma.core.TextQuery> = match r.text { .Some(t) => .Some(full_text(s, t)?), .None => .None }
     let jobs: Vec<Job> = []
@@ -569,14 +529,12 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     let rankings = told(try all_of(std.tasks.par_map(jobs) { j => try rank(s, q, r, text, scan, k, j) }))?
     clock.done("search", .Some(sum_hits(rankings)))
 
-    // Graph.
     let trails: Vec<Trail> = []
     if r.expand is .Some(_) || r.chains is .Some(_) || start.len() > 0 {
         let soon = fuse(copy_rankings(rankings), r.fusion)
         best(mut soon, SEEDS)
         let seeds = seeds_of(start, soon)
         let open = q.unfiltered()
-        // `start` alone asks for its direct neighbours.
         let how: Option<Expand> = match r.expand { .Some(e) => .Some(e.clone()), .None => if r.chains is .None { .Some(Expand { relations: [] }) } else { .None } }
         if how is .Some(e) {
             trails.append_move(expand(s, open, r, e, seeds, mut warnings)?)
@@ -590,7 +548,6 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
         rankings.push(told(try graph_ranking(s, q, trails, start, r.fusion_weights.graph, k))?)
     }
 
-    // Fuse, prefer, rescore.
     let names: Vec<(Search, str)> = [(x.search, x.space.clone()) for x in rankings]
     let hits = fuse(copy_rankings(rankings), r.fusion)
     if r.max_sim is .Some(m) {
@@ -604,7 +561,6 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
         clock.done("maxsim", .Some(asked.len()))
     }
     let count = hits.len()
-    // A preferred type can lift any hit, and a relation can fall out because of a hidden end, so both need all records.
     if r.answer_types.len() == 0 && !r.kinds.relation { best(mut hits, r.limit.to_u64()) }
     clock.done("fuse", .Some(count))
     let open = q.unfiltered()
@@ -612,7 +568,6 @@ pub fn search(s: Snapshot, groups: Option<Vec<str>>, r: SearchRequest, deadline:
     if r.answer_types.len() > 0 { prefer(s, r.answer_types, mut chosen)? }
     choose(mut chosen, r.limit.to_u64())
 
-    // Evidence.
     let places = if r.include.evidence && trails.len() > 0 { told(try path_names(s, open, chosen, trails))? } else { Map.new() }
     let parents: Vec<Option<norma.core.Record>> = if r.include.parent { told(try parents_of(s, open, chosen))? } else { [.None for _ in chosen] }
     let linked = links_of(s, open, r, chosen)?
@@ -661,7 +616,6 @@ priv fn max_sim_own(s: Snapshot, q: Query, v: norma.core.MultiVector, hits: [nor
     norma.core.TextIndex.max_sim(s.state.shards[shard], v, mine, mine.len().to_u32(), q.deadline)?
 }
 
-/// Directly linked entities of each result, for `include.linked`: one hop, best first.
 priv fn links_of(s: Snapshot, q: Query, r: SearchRequest, chosen: [Candidate]) -> Vec<Vec<(str, norma.core.Record)>>
     needs { norma.core.Ontologies, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.Fault }
 {
@@ -690,7 +644,6 @@ priv fn links_of(s: Snapshot, q: Query, r: SearchRequest, chosen: [Candidate]) -
     out
 }
 
-/// Records by number, `None` where the caller may not see one.
 pub fn visible_records(s: Snapshot, q: Query, recs: [norma.core.RecNo]) -> Vec<Option<norma.core.Record>>
     needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
 {
@@ -704,7 +657,6 @@ pub fn visible_records(s: Snapshot, q: Query, recs: [norma.core.RecNo]) -> Vec<O
     out
 }
 
-/// The starting node of the path to `found[i]`.
 priv fn start_of(w: norma.graph.Walk, i: u64) -> norma.core.RecNo {
     let at = i
     while w.found[at].origin is .Step { back, .. } { at = back }

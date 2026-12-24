@@ -1,4 +1,4 @@
-/// Invariants 26 and 27: every answer is the same as if the records that the caller may not see had never existed.
+/// Every answer is the same as if the records that the caller may not see had never existed.
 namespace norma.answers
 
 const LATER: norma.core.Deadline = norma.core.Deadline { at_ns: 1_000_000_000_000_000 }
@@ -33,7 +33,6 @@ fn some_search(mut t: std.Tape, w: Town) -> norma.query.SearchRequest {
     r
 }
 
-/// Every answer of one snapshot to one caller, as text. The searches are what the API sends, `explain` included.
 fn answers(s: norma.query.Snapshot, groups: [u64], searches: [norma.query.SearchRequest], w: Town) -> Vec<str>
     needs {
         norma.core.VectorIndex, norma.core.TextIndex, norma.core.GraphIndex, norma.core.RecordIndex, norma.core.Permissions, norma.core.Ontologies,
@@ -74,7 +73,6 @@ fn answers(s: norma.query.Snapshot, groups: [u64], searches: [norma.query.Search
     out
 }
 
-/// Everything that a caller gets from a town, for the newest state or the old snapshot.
 fn ask(w: Town, old: bool, groups: [u64], searches: [norma.query.SearchRequest], flaw: Flaw) -> Vec<str> needs { norma.core.Timer, std.tasks.Tasks } {
     let shelf = Shared.new_mutex<Map<norma.core.ObjectId, Vec<u8>>>(Map.new())
     defer Shared.release_mutex(move shelf)
@@ -97,7 +95,6 @@ fn ask(w: Town, old: bool, groups: [u64], searches: [norma.query.SearchRequest],
     }
 }
 
-/// Both texts from shortly before the place where they part.
 fn difference(a: str, b: str) -> str {
     let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
     let at: u64 = 0
@@ -106,7 +103,6 @@ fn difference(a: str, b: str) -> str {
     "${a[from..std.num.min(a.len(), at + 80)]} | without the hidden records: ${b[from..std.num.min(b.len(), at + 80)]}"
 }
 
-/// The first difference between the town and the same one without its hidden records.
 fn first_leak(mut t: std.Tape, flaw: Flaw, mut compared: u64) -> str needs { norma.core.Timer, std.tasks.Tasks } {
     let w = some_town(mut t) catch { norma.ontology.Invalid { .. } => return "a bad ontology" }
     let groups = [g for g in 0..GROUPS if t.pick(3) != 0]

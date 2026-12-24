@@ -1,21 +1,17 @@
-/// The permission rules once more, as a person would read them in section 10 of the architecture. The leak test
+/// The permission rules once more, as a person would read them. The leak test
 /// compares the engine with this. It keeps the whole history and shares no code with the engine.
 namespace norma.permissions
 
-/// Keys 0 to 2 are nodes. The others are relations between two of them. So few that one history reuses each often.
 const NODES: u64 = 3
 const KEYS: u64 = 5
 const ENDS: [(u64, u64); 2] = [(0, 1), (1, 2)]
 const GROUPS: u64 = 4
 
-/// A record number that a key had on one branch, with its last access list. `died` is the commit that deleted it.
 @derive(Copy, Eq)
 struct Life { no: u64, acl: u64, live: bool, died: u64 }
 
-/// `born` is the commit of the parent's snapshot that the branch began with.
 struct Limb { no: u64, born: u64, name: str, parent: Option<u64>, old_start: bool, dropped: bool, lives: Vec<Vec<Life>> }
 
-/// What a snapshot holds: number and list by key.
 @derive(Copy, Eq)
 struct Held { no: u64, acl: u64 }
 struct Kept { name: str, branch: u64, seq: u64, held: Vec<Option<Held>>, lives: Vec<Vec<Life>> }
@@ -43,9 +39,6 @@ fn Plain.may(p: Plain, acl: u64, groups: [u64]) -> bool {
     yes
 }
 
-/// Whether today's lists allow a record of an older snapshot: on its own branch, and on the parent of each branch
-/// that was dropped or began in the past.
-///
 /// One case is open. A branch may create a public ID that its parent had deleted before the branch began. The two
 /// records have nothing to do with each other, but the engine still asks for the old one's list until a fold forgets it.
 /// `strict` says whether that list counts here.
@@ -60,7 +53,6 @@ fn Plain.may_today(p: Plain, branch: u64, key: u64, no: u64, groups: [u64], stri
             let known = false
             for l in lives { if l.no == mine { known = true; if !p.may(l.acl, groups) { return false } } }
             if known || strict || newest.live || newest.died > born {
-                // Whoever has the public ID now, or had it last, must be visible.
                 if !p.may(newest.acl, groups) { return false }
                 if !known { mine = newest.no }
             }
@@ -73,7 +65,6 @@ fn Plain.may_today(p: Plain, branch: u64, key: u64, no: u64, groups: [u64], stri
     false
 }
 
-/// The keys that a caller may see. A relation also needs both its ends.
 fn Plain.visible(p: Plain, branch: u64, has: Vec<Option<Held>>, past: bool, groups: [u64], strict: bool) -> Vec<u64> {
     let ok: Vec<bool> = Vec.filled(KEYS, false)
     for k in 0..KEYS {

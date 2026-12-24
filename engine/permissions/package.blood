@@ -1,4 +1,3 @@
-/// Access lists: which groups may see which records, how that is stored, and how it changes.
 Package {
     name: "norma.permissions"
     version: "0.1.0"

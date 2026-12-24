@@ -1,4 +1,3 @@
-/// Builds the parts and the root of a town, in memory.
 namespace norma.answers
 
 layer norma.core.Blocks.Town(shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>): norma.core.Blocks {
@@ -40,7 +39,6 @@ fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core
     }
 }
 
-/// Whether a part of this kind on this shard has the row.
 fn belongs(kind: norma.core.PartKind, r: norma.core.Row, shard: u64) -> bool {
     let home = r.rec.block().to_u64() % SHARDS == shard
     let .Relation { source, destination, .. } = r.type_no else { return home }
@@ -80,7 +78,6 @@ fn fold(shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>, mut m: norma.co
     m.clusters = .Here(clusters)
 }
 
-/// The root after all steps, with the old snapshot retained.
 fn Town.store(w: Town, shelf: Shared<Mutex<Map<norma.core.ObjectId, Vec<u8>>>>, flaw: Flaw) -> norma.query.RootState needs { norma.core.Blocks, std.tasks.Tasks } fails { norma.core.BuildError, norma.core.IndexError, norma.core.Damaged, norma.permissions.BadRule } {
     let s = norma.core.Settings.new(true)
     s.spaces = [norma.core.VectorSpace { name: "v", kind: .Dense, dimensions: 4, distance: .Dot }, norma.core.VectorSpace { name: "s", kind: .Sparse, dimensions: 0, distance: .Dot }]

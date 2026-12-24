@@ -3,7 +3,6 @@ namespace norma.query
 priv fn staff() -> Option<Vec<str>> { .Some(["staff"]) }
 priv const SOON: norma.core.Deadline = norma.core.Deadline { at_ns: 1_000_000_000_000 }
 
-/// Five people at one company, and a sixth that only the board sees.
 priv fn office(spread: u64) -> Town {
     let w = town(spread)
     w.add(norma.core.Record.entity(id("Company/acme")), STAFF)
@@ -50,7 +49,7 @@ test "neighbours come in pages, and totals count only what the caller sees" {
 }
 
 test "pages of a list hold every visible record once, for any number of shards" {
-    provide { norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.RecordIndex.Live } {
+    provide { norma.core.Timer.Sim(1), norma.core.Blocks.Nothing, std.tasks.PoolTasks, norma.core.Ontologies.Plain, norma.core.Permissions.Plain, norma.core.TextIndex.Plain, norma.core.RecordIndex.Live } {
         for shards in [1u16, 2, 5] {
             let s = office(4).snapshot(shards, true)?
             let names: Vec<str> = []
@@ -61,7 +60,6 @@ test "pages of a list hold every visible record once, for any number of shards" 
                 at = page.next
                 if at is .None { break }
             }
-            // The company, five people and their five relations.
             assert names.len() == 11
             let set: Set<str> = Set.new()
             for n in names { let _ = set.insert(n.clone()) }

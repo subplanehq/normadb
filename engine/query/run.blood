@@ -1,10 +1,7 @@
-/// What every step of a query shares: the snapshot, what the caller may see, and the way to all shards.
 namespace norma.query
 
 pub struct Query {
-    /// `None` in a namespace without access lists.
     pub permitted: Option<norma.core.AclSet>
-    /// Records that pass the filters, by shard. Empty if the query has none.
     pub only: Vec<norma.core.RecordSet>
     pub deadline: norma.core.Deadline
 }
@@ -23,12 +20,10 @@ pub fn begin(s: Snapshot, groups: Option<Vec<str>>, deadline: norma.core.Deadlin
     Query { permitted: .Some(move permitted), only: [], deadline }
 }
 
-/// The same caller without the query's filters, for records that are shown beside a result.
 pub fn Query.unfiltered(q: Query) -> Query { Query { permitted: q.permitted.clone(), only: [], deadline: q.deadline } }
 
 priv fn lists(q: Query) -> Option<view norma.core.AclSet> from { q } { match q.permitted { .Some(p) => .Some(p), .None => .None } }
 
-/// Runs one step on one shard, under the scope of this query.
 pub fn on_shard<R>(s: Snapshot, q: Query, shard: u64, f: (norma.core.ShardView, norma.core.FoldedAcls, norma.core.Scope) -> Result<R, norma.core.IndexError> from { f }) -> R
     needs { norma.core.Permissions } fails { norma.core.IndexError }
 {

@@ -1,4 +1,3 @@
-/// Whole answers of the query engine, on real index parts, must not depend on records that the caller may not see.
 Package {
     name: "norma.answers"
     version: "0.1.0"

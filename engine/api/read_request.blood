@@ -1,7 +1,5 @@
-/// Reads the bodies of read requests (docs/api.md, sections 1, 4 and 5).
 namespace norma.api
 
-/// The fields that every read has.
 priv const AT: [str; 5] = ["branch", "snapshot", "at_seq", "min_seq", "latest"]
 
 priv fn with_at(more: [str]) -> Vec<str> {
@@ -67,7 +65,6 @@ priv fn texts(p: Option<Place>, d: [u8], max: u64) -> Vec<str> fails { norma.cor
     match p { .Some(x) => x.texts(d, max)?, .None => [] }
 }
 
-/// `^name` follows a relation backwards.
 pub fn read_relations(p: Option<Place>, d: [u8]) -> Vec<norma.query.RelationName> fails { norma.core.Fault } {
     let out: Vec<norma.query.RelationName> = []
     for name in texts(p, d, 100)? {
@@ -77,7 +74,6 @@ pub fn read_relations(p: Option<Place>, d: [u8]) -> Vec<norma.query.RelationName
     out
 }
 
-/// A plain JSON value. The ontology turns text into dates and times later, because only it knows the property's type.
 pub fn read_scalar(p: Place, d: [u8]) -> norma.core.Value fails { norma.core.Fault } {
     match p.kind(d) {
         .Str => .Text(p.text(d)?),
@@ -95,7 +91,6 @@ priv fn compare(op: str) -> Option<norma.core.Compare> {
     else if op == "lte" { .Some(.Lte) } else if op == "gt" { .Some(.Gt) } else if op == "gte" { .Some(.Gte) } else { .None }
 }
 
-/// `depth` counts the levels that may still be opened.
 pub fn read_filter(p: Place, d: [u8], depth: u64) -> norma.core.Filter fails { norma.core.Fault } {
     if depth == 0 { fail wrong(.LimitExceeded, p.path, "filters nest at most 8 deep") }
     let m = p.members(d, ["and", "or", "not", "field", "op", "value"])?
@@ -164,7 +159,6 @@ pub fn read_dense(m: Members, d: [u8], space: str) -> norma.core.DenseVector fai
     norma.core.DenseVector { space: space.clone(), values, model: opt_text(m, d, "model")?, version: opt_text(m, d, "version")? }
 }
 
-/// Puts the indices in rising order, as the engine needs them.
 pub fn read_sparse(m: Members, d: [u8], space: str) -> norma.core.SparseVector fails { norma.core.Fault } {
     let at = m.must(d, "indices")?
     let pairs: Vec<(u32, f32)> = []
@@ -218,7 +212,6 @@ pub const SEARCH_FIELDS: [str; 23] = [
     "limit", "include", "explain",
 ]
 
-/// Reads and checks the body of `POST …/search`.
 pub fn read_search(d: [u8]) -> norma.query.SearchRequest fails { norma.core.Fault } {
     let known = with_at(SEARCH_FIELDS)
     known.push("deadline_ms")

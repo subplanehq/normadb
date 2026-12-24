@@ -1,4 +1,3 @@
-/// Which branches have a say in who may see an older snapshot.
 namespace norma.permissions
 
 /// The branches whose access lists of today count for a snapshot of `no`, itself first, for `norma.core.Today`. Each one that was dropped or

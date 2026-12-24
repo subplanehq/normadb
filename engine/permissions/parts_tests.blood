@@ -1,4 +1,3 @@
-/// Parts, the service over them, lists and totals, each against plain maps.
 namespace norma.permissions
 
 fn rec(n: u64) -> norma.core.RecNo { norma.core.RecNo.of(n) }
@@ -8,7 +7,6 @@ fn row(r: norma.core.RecNo, a: norma.core.AclNo) -> norma.core.Row {
     norma.core.Row { rec: r, id: id.clone(), type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: a, record: .Some(norma.core.Record.entity(id)) }
 }
 
-/// Stored objects by name, as the worker would have uploaded them. Counts the reads.
 struct Shelf { objects: Map<str, Vec<u8>>, reads: u64 }
 
 fn put(mut s: Shelf, move bytes: Vec<u8>) -> norma.core.ObjectRef {
@@ -54,7 +52,6 @@ fn view_of(move parts: Vec<norma.core.Part>, move blocks: Vec<u32>) -> norma.cor
     }
 }
 
-/// Records spread over a few blocks, sometimes in long runs.
 fn draw_rows(mut t: std.Tape) -> Vec<norma.core.Row> {
     let out: Vec<norma.core.Row> = []
     let at: u64 = 0
@@ -88,7 +85,6 @@ test "parts keep every row, a merge drops the dead ones, and the service reads b
             }
         }
         let merged = [store_part(mut shelf, b) for b in merge(shard, inputs) ?? []]
-        // Even blocks live here. The others are foreign.
         let blocks: Vec<u32> = []
         for r in rows { let b = r.rec.block(); if b % 2 == 0 && !blocks.contains(b) { blocks.push(b) } }
         let ok = merged.len() <= 1 && (merged.len() == 0 || merged[0].rows == want.len())
@@ -175,7 +171,6 @@ test "lists and totals are exact, whatever is hidden" {
             base.set(rec(r), a)
             head.set(rec(r), b)
             if b == norma.core.ABSENT && t.bool() { gone.deleted(rec(r), acl(1 + t.pick(2)), norma.core.Digest { hi: r, lo: 0 }) }
-            // Even numbers are passages.
             if r % 2 == 0 && a != norma.core.ABSENT { totals.add(a, 10 + r) }
         }
         let tail = norma.core.TailAcls.new()
@@ -198,7 +193,6 @@ test "lists and totals are exact, whatever is hidden" {
         }
         if want.len() > 0 { ok = ok && list(f, s, want.len().to_u32() - 1) is .None }
 
-        // The tail rewrote its passages with another length.
         let got = permitted_totals(all, totals, unsettled(all), { r => if r.n % 2 == 0 { .Some(10 + r.n) } else { .None } },
             { r => if r.n % 2 == 0 { .Some(if tail.contains(r) { 500 + r.n } else { 10 + r.n }) } else { .None } })
         let sum = norma.core.TextTotals { passages: 0, length: 0 }

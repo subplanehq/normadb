@@ -43,7 +43,7 @@ pub fn Root.add_rows(mut r: Root, no: BranchNo, seq: Seq, rows: u32, data: TailD
 }
 
 /// Drops a batch's rows of these records. The request IDs stay, or a retry would be applied again.
-priv fn strip(b: Batch, gone: Set<RecNo>) -> Batch {
+pub fn strip(b: Batch, gone: Set<RecNo>) -> Batch {
     Batch {
         requests: b.requests.clone(),
         rows: [x.clone() for x in b.rows if !gone.contains(x.rec)],

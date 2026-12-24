@@ -1,37 +1,26 @@
-/// The table of access lists: the rule behind each number, and the index from groups back to lists. A namespace has
-/// one, and the root names the current version, so an edit counts for every branch and old snapshot.
 namespace norma.permissions
 
 pub const ACLS_MAX: u64 = 16_777_216
-/// Groups in one side of one rule.
 pub const RULE_GROUPS_MAX: u64 = 10_000
-/// Bytes in the ID of a group.
 pub const GROUP_ID_MAX: u64 = 128
 
 priv const NONE: u32 = 4294967295
 
-/// Lists of numbers, end to end: list `i` is `items[at[i]..at[i + 1]]`.
 @derive(Eq, bind.Pack)
 priv struct Lists { at: Vec<u32>, items: Vec<u32> }
 priv fn no_lists() -> Lists { Lists { at: [0], items: [] } }
 priv fn list_of(l: Lists, i: u64) -> [u32] { l.items.view_of()[l.at[i].to_u64()..l.at[i + 1].to_u64()] }
 
-/// The stored form. Everything else follows from it.
 @derive(Eq, bind.Pack)
 priv struct Rules {
     version: norma.core.AclVersion
-    /// Name of each list. Empty for `NOBODY`.
     names: Vec<str>
-    /// The version of each list's last edit.
     changed: Vec<norma.core.AclVersion>
-    /// Group IDs. A group's position is its number here.
     groups: Vec<str>
-    /// Group numbers of each access list, in rising order.
     allow: Lists
     deny: Lists
 }
 
-/// Group to access lists. A group with many is stored as a bitmap of `words` words.
 priv struct Index { few: Lists, dense: Vec<u32>, bits: Vec<u64>, words: u64 }
 
 pub struct AclTable {
@@ -42,7 +31,6 @@ pub struct AclTable {
     priv by_deny: Index
 }
 
-/// The table before the first edit. It has only `NOBODY`.
 pub fn AclTable.new() -> AclTable {
     with_index(Rules { version: norma.core.AclVersion { n: 0 }, names: [""], changed: [norma.core.AclVersion { n: 0 }], groups: [], allow: Lists { at: [0, 0], items: [] }, deny: Lists { at: [0, 0], items: [] } })
 }
@@ -51,19 +39,16 @@ pub fn AclTable.version(t: AclTable) -> norma.core.AclVersion { t.rules.version 
 /// Lists have the numbers 0 to `len() - 1`. A number is never used again.
 pub fn AclTable.len(t: AclTable) -> u64 { t.rules.names.len() }
 
-/// The number of a named list. A write that names an unknown one is refused.
 pub fn AclTable.find(t: AclTable, name: str) -> Option<norma.core.AclNo> {
     if name.is_empty() { return .None }
     let n = t.by_name.get_cloned(name)?
     .Some(norma.core.AclNo { n })
 }
 
-/// The name of a list. `None` for `NOBODY` and unknown numbers.
 pub fn AclTable.name(t: AclTable, a: norma.core.AclNo) -> Option<str> {
     if a == norma.core.NOBODY || a.n.to_u64() >= t.len() { .None } else { .Some(t.rules.names[a.n.to_u64()].clone()) }
 }
 
-/// A list's rule and the version of its last edit, for callers with the `permissions` right.
 pub fn AclTable.show(t: AclTable, a: norma.core.AclNo) -> Option<(norma.core.AclRule, norma.core.AclVersion)> {
     let name = t.name(a)?
     let i = a.n.to_u64()
@@ -145,8 +130,6 @@ priv fn check_groups(groups: Vec<str>) fails { BadRule } {
     for g in groups { if g.is_empty() || g.len() > GROUP_ID_MAX { fail .BadGroup } }
 }
 
-/// The next version, with these lists created or replaced: all of them or none. If a name comes twice, the last rule
-/// counts. No list is ever deleted: one that allows nobody hides its records.
 pub fn AclTable.edit(t: AclTable, edits: [norma.core.AclRule]) -> AclTable fails { BadRule } {
     let version = norma.core.AclVersion { n: t.rules.version.n + 1 }
     let names = t.rules.names.clone()
@@ -198,11 +181,9 @@ pub fn AclTable.widens(t: AclTable, before: norma.core.AclNo, after: norma.core.
     for g in list_of(t.rules.allow, b) {
         if has(deny_b, g) { continue }
         any = true
-        // A caller in this group only.
         if !has(allow_a, g) || has(deny_a, g) { return true }
     }
     if !any { return false }
-    // A caller who is also in a group that only `before` denies.
     for d in deny_a { if !has(deny_b, d) { return true } }
     false
 }
@@ -227,8 +208,6 @@ priv fn gather(x: Index, group: u64, mut out: [u64]) {
     for a in list_of(x.few, group) { out[a.to_u64() / 64] |= 1 << (a.to_u64() % 64) }
 }
 
-/// The lists that allow one of these groups and deny none of them. A group that the table doesn't know matches
-/// nothing. The caller has checked that the list of groups is whole.
 pub fn AclTable.permitted(t: AclTable, groups: [str]) -> norma.core.AclSet {
     let words = t.by_allow.words
     let yes: Vec<u64> = Vec.filled(words, 0)
@@ -243,7 +222,6 @@ pub fn AclTable.permitted(t: AclTable, groups: [str]) -> norma.core.AclSet {
     norma.core.AclSet.from_words(yes)
 }
 
-/// The bytes of an `ObjectKind.AclTable` object.
 pub fn AclTable.encode(t: AclTable) -> Vec<u8> { norma.core.encode_object(.AclTable, t.rules) }
 
 /// Reads a stored table, whole or not at all: a table that lost a rule could show too much.
@@ -260,7 +238,6 @@ pub fn AclTable.decode(bytes: [u8]) -> AclTable fails { norma.core.Damaged } {
     t
 }
 
-/// `n` lists of known groups, each in strictly rising order, and none for `NOBODY`.
 priv fn lists_ok(l: Lists, n: u64, groups: u64) -> bool {
     if l.at.len() != n + 1 || l.at[0] != 0 || l.at[1] != 0 || l.at[n].to_u64() != l.items.len() { return false }
     for i in 0..n { if l.at[i] > l.at[i + 1] { return false } }

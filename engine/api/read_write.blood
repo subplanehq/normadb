@@ -1,7 +1,3 @@
-/// Reads records and write requests (docs/api.md, sections 3, 6 and 7).
-///
-/// The schema decides which values a property takes, and only the writer has it. So a date arrives here as text and a whole
-/// number as `Int`, and the rule check converts them.
 namespace norma.api
 
 pub const OPERATIONS_MAX: u64 = 10_000
@@ -19,7 +15,6 @@ priv fn and(all: [str], more: [str]) -> Vec<str> {
     out
 }
 
-/// A property's value: a scalar, or a list of one kind of scalar. An empty list has no kind, so it comes as text.
 pub fn read_value(p: Place, d: [u8]) -> norma.core.Value fails { norma.core.Fault } {
     if p.kind(d) != .Array { return read_scalar(p, d)? }
     let texts: Vec<str> = []
@@ -112,7 +107,6 @@ priv fn read_tokens_all(p: Place, d: [u8]) -> Vec<norma.core.MultiVector> fails 
     out
 }
 
-/// The ID of an entity or passage, from `id`, from `type` and `key`, or made up from the request.
 priv fn node_id(m: Members, d: [u8], path: str, made_up: str) -> norma.core.PublicId fails { norma.core.Fault } {
     let at = m.must(d, "type")?
     let type_name = at.text(d)?
@@ -152,7 +146,6 @@ priv fn relation_key(m: Members, d: [u8]) -> norma.core.RelationKey fails { norm
     key
 }
 
-/// `made_up` is the key of a record that has none, or empty to refuse it.
 pub fn read_record(p: Place, d: [u8], made_up: str) -> norma.core.Record fails { norma.core.Fault } {
     let m = p.members(d, and(COMMON, ["aliases", "text", "document", "position", "mentions", "from", "to", "qualifier"]))?
     if m.take(d, "op") is .Some(x) { fail wrong(.UnknownField, x.path, "unknown field") }
@@ -199,7 +192,6 @@ pub fn read_record(p: Place, d: [u8], made_up: str) -> norma.core.Record fails {
     out
 }
 
-/// The names that `unset` takes, besides `properties.x`, `vectors.x`, `sparse.x` and `tokens.x`.
 priv const UNSET: [str; 13] = [
     "properties", "aliases", "document", "position", "mentions", "source", "confidence", "valid_from", "valid_to", "acl",
     "vectors", "sparse", "tokens",
@@ -209,6 +201,39 @@ priv fn can_unset(name: str) -> bool {
     if lists(UNSET, name) { return true }
     for start in ["properties.", "vectors.", "sparse.", "tokens."] { if name.starts_with(start) && name.len() > start.len() { return true } }
     false
+}
+
+priv fn read_set(at: Place, d: [u8]) -> Vec<norma.core.Field> fails { norma.core.Fault } {
+    let set: Vec<norma.core.Field> = []
+    let s = at.members(d, SET)?
+    if s.take(d, "properties") is .Some(x) {
+        for (name, v) in x.entries(d, 256)? {
+            if v.kind(d) != .Null { set.push(.Property(norma.core.Property { name: name.clone(), value: read_value(v, d)? })) }
+        }
+    }
+    if s.take(d, "aliases") is .Some(x) { set.push(.Aliases(read_aliases(x, d)?)) }
+    if s.take(d, "text") is .Some(x) { set.push(.Text(read_body_text(x, d)?)) }
+    if s.take(d, "document") is .Some(x) { set.push(.Document(x.node(d)?)) }
+    if s.take(d, "position") is .Some(x) { set.push(.Position(read_position(x, d)?)) }
+    if s.take(d, "mentions") is .Some(x) { set.push(.Mentions(x.nodes(d, 10_000)?)) }
+    if s.take(d, "source") is .Some(x) { set.push(.Source(read_source(x, d)?)) }
+    if s.take(d, "confidence") is .Some(x) { set.push(.Confidence(read_confidence(x, d)?)) }
+    if s.take(d, "valid_from") is .Some(x) { set.push(.ValidFrom(x.time(d)?)) }
+    if s.take(d, "valid_to") is .Some(x) { set.push(.ValidTo(x.time(d)?)) }
+    if s.take(d, "acl") is .Some(x) { set.push(.Acl(x.name(d)?)) }
+    if s.take(d, "vectors") is .Some(x) { for v in read_dense_all(x, d)? { set.push(.Vector(v.clone())) } }
+    if s.take(d, "sparse") is .Some(x) { for v in read_sparse_all(x, d)? { set.push(.Sparse(v.clone())) } }
+    if s.take(d, "tokens") is .Some(x) { for v in read_tokens_all(x, d)? { set.push(.Tokens(v.clone())) } }
+    set
+}
+
+priv const SET: [str; 14] = ["properties", "aliases", "text", "document", "position", "mentions", "source", "confidence", "valid_from", "valid_to", "acl", "vectors", "sparse", "tokens"]
+
+priv fn null_properties(at: Place, d: [u8]) -> Vec<str> fails { norma.core.Fault } {
+    let .Some(x) = at.members(d, SET)?.take(d, "properties") else { return [] }
+    let out: Vec<str> = []
+    for (name, v) in x.entries(d, 256)? { if v.kind(d) == .Null { out.push(name.clone()) } }
+    out
 }
 
 priv fn read_patch(m: Members, d: [u8]) -> norma.core.Operation fails { norma.core.Fault } {
@@ -223,26 +248,8 @@ priv fn read_patch(m: Members, d: [u8]) -> norma.core.Operation fails { norma.co
         }
     }
     if m.take(d, "set") is .Some(at) {
-        let s = at.members(d, ["properties", "aliases", "text", "document", "position", "mentions", "source", "confidence", "valid_from", "valid_to", "acl", "vectors", "sparse", "tokens"])?
-        if s.take(d, "properties") is .Some(x) {
-            for (name, v) in x.entries(d, 256)? {
-                if v.kind(d) == .Null { unset.push("properties.$name") }
-                else { set.push(.Property(norma.core.Property { name: name.clone(), value: read_value(v, d)? })) }
-            }
-        }
-        if s.take(d, "aliases") is .Some(x) { set.push(.Aliases(read_aliases(x, d)?)) }
-        if s.take(d, "text") is .Some(x) { set.push(.Text(read_body_text(x, d)?)) }
-        if s.take(d, "document") is .Some(x) { set.push(.Document(x.node(d)?)) }
-        if s.take(d, "position") is .Some(x) { set.push(.Position(read_position(x, d)?)) }
-        if s.take(d, "mentions") is .Some(x) { set.push(.Mentions(x.nodes(d, 10_000)?)) }
-        if s.take(d, "source") is .Some(x) { set.push(.Source(read_source(x, d)?)) }
-        if s.take(d, "confidence") is .Some(x) { set.push(.Confidence(read_confidence(x, d)?)) }
-        if s.take(d, "valid_from") is .Some(x) { set.push(.ValidFrom(x.time(d)?)) }
-        if s.take(d, "valid_to") is .Some(x) { set.push(.ValidTo(x.time(d)?)) }
-        if s.take(d, "acl") is .Some(x) { set.push(.Acl(x.name(d)?)) }
-        if s.take(d, "vectors") is .Some(x) { for v in read_dense_all(x, d)? { set.push(.Vector(v.clone())) } }
-        if s.take(d, "sparse") is .Some(x) { for v in read_sparse_all(x, d)? { set.push(.Sparse(v.clone())) } }
-        if s.take(d, "tokens") is .Some(x) { for v in read_tokens_all(x, d)? { set.push(.Tokens(v.clone())) } }
+        set = read_set(at, d)?
+        for name in null_properties(at, d)? { unset.push("properties.$name") }
     }
     if set.len() == 0 && unset.len() == 0 { fail wrong(.BadRequest, "set", "this patch changes nothing") }
     .Patch { id: m.must(d, "id")?.id(d)?, set, unset }
@@ -290,7 +297,6 @@ priv fn finish(request: norma.core.RequestId, branch: str, mode: norma.core.Writ
     norma.core.Write { request: request.clone(), digest, base, branch: c.branch, mode, operations: move c.operations }
 }
 
-/// The body of `POST …/write`.
 pub fn read_write(d: [u8]) -> norma.core.Write fails { norma.core.Fault } {
     let m = place(d)?.members(d, ["request_id", "branch", "mode", "base", "operations"])?
     let request = read_request_id(m.must(d, "request_id")?, d)?
@@ -308,19 +314,16 @@ pub fn read_write(d: [u8]) -> norma.core.Write fails { norma.core.Fault } {
     finish(request, branch, mode, base, move operations)
 }
 
-/// A line of an import that can't be applied.
 @derive(Eq, Show)
 pub struct Rejected { pub line: u64, pub code: norma.core.Code, pub message: str }
 
 pub struct Import {
     pub write: norma.core.Write
-    /// The line of each operation, from 1.
     pub lines_of: Vec<u64>
     pub lines: u64
     pub rejected: Vec<Rejected>
 }
 
-/// The body of `POST …/import`: a record or an operation on each line. A bad line fails the request, unless `skip`.
 pub fn read_import(d: [u8], request: norma.core.RequestId, branch: str, mode: norma.core.WriteMode, base: Option<norma.core.Seq>, skip: bool) -> Import fails { norma.core.Fault } {
     let operations: Vec<norma.core.Operation> = []
     let lines_of: Vec<u64> = []

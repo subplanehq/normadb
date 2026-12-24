@@ -8,7 +8,6 @@ const DEEDS: [Deed; 12] = [
     .PutMain1, .PutMain2, .DeleteMain, .FoldMain, .RetainMain, .Branch, .BranchOld, .PutSide1, .PutSide2, .DeleteSide, .RetainSide, .DropSide,
 ]
 
-/// False if the deed can't happen now or changes nothing: a shorter history covers it.
 fn World.perform(mut w: World, state: Shared<Mutex<Shelf>>, d: Deed) -> bool fails { norma.core.Stale } {
     let before = w.root.seq
     let live = w.plain.live()
@@ -32,7 +31,6 @@ fn World.perform(mut w: World, state: Shared<Mutex<Shelf>>, d: Deed) -> bool fai
     w.root.seq != before
 }
 
-/// Plays one history and compares its end. `None` if a shorter history covers it.
 fn play(deeds: [Deed], bug: Bug) -> Option<str> {
     let state = Shared.new_mutex(Shelf { objects: Map.new(), reads: 0 })
     defer Shared.release_mutex(move state)
@@ -59,7 +57,6 @@ fn play(deeds: [Deed], bug: Bug) -> Option<str> {
     }
 }
 
-/// Plays every history of `len` deeds after the first record, those with `n % of == at`. The first difference, if any.
 fn play_all(len: u64, bug: Bug, at: u64, of: u64, mut played: u64) -> str {
     let all: u64 = 1
     for _ in 0..len { all *= DEEDS.len() }
@@ -84,7 +81,6 @@ test "no short history shows a caller more or less than the rules say" {
     assert played > 300
 }
 
-/// Histories of four deeds, in four tests that run side by side.
 fn play_fours(at: u64) -> str {
     let played: u64 = 0
     let why = play_all(4, .None, at, 4, mut played)

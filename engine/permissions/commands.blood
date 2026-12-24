@@ -1,5 +1,3 @@
-/// How access lists and restrictions change. Each function turns a command into a change to the root, for the
-/// writer to commit.
 namespace norma.permissions
 
 priv fn BadRule.fault(e: BadRule) -> norma.core.Fault {
@@ -11,12 +9,10 @@ priv fn BadRule.fault(e: BadRule) -> norma.core.Fault {
     }
 }
 
-/// The table that the root names.
 pub fn current_table(ns: str, root: norma.core.Root) -> AclTable needs { norma.core.Blocks } fails { norma.core.IndexError } {
     match root.acl_table { .Some(t) => read_table(ns, t)?, .None => AclTable.new() }
 }
 
-/// Creates or replaces access lists.
 pub fn plan_acls(ns: str, root: norma.core.Root, rules: [norma.core.AclRule]) -> norma.core.Change
     needs { norma.core.Blocks, norma.core.WriterUploads } fails { norma.core.Fault }
 {
@@ -59,7 +55,6 @@ pub fn admit(restricted: [norma.core.Restriction], rows: [norma.core.Row]) -> Op
     if changed { .Some(out) } else { .None }
 }
 
-/// What `Scope` hides from everyone: every restricted record, and those of the purges that are under way.
 pub fn hidden(restricted: [norma.core.Restriction], purged: [norma.core.RecNo]) -> norma.core.RecordSet {
     let s = norma.core.RecordSet.of(purged)
     for x in restricted { for r in x.records { let _ = s.insert(r) } }
