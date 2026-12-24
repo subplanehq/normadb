@@ -1,0 +1,13 @@
+/// Commands that the writer plans itself. All others go to [[norma.core.Commands]].
+namespace norma.writer
+
+priv fn plan(mut n: Node) -> norma.core.Plan needs { Ports } fails { norma.core.Fault } {
+    let a = n.commands[0].clone()
+    match a.c.command {
+        .SetSettings(s) => {
+            if s.uses_acls != n.root.settings.uses_acls { fail norma.core.Fault.of(.BadRequest, "whether a namespace uses access lists can't change") }
+            .Ready(norma.core.Change { edits: [.SetSettings(s.clone())], uploads: [] })
+        },
+        _ => norma.core.Commands.plan(n.ns, n.root, a.c)?,
+    }
+}
