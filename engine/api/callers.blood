@@ -1,0 +1,68 @@
+/// Registered callers, for group lists that don't fit in a header (docs/api.md, section 2). They live in one node's memory.
+namespace norma.api
+
+/// What a client registered. The rights are those it asked for: whoever uses the ID is limited by its own key as well.
+@derive(Eq, Show)
+pub struct Registered {
+    pub user: Option<str>
+    /// Sorted, without repeats.
+    pub groups: Vec<str>
+    /// `None` keeps the rights of the key.
+    pub rights: Option<Rights>
+}
+
+pub const CALLER_S: u64 = 3600
+priv const CALLERS_MAX: u64 = 10_000
+
+priv struct Entry { who: Registered, until_ns: i64 }
+
+pub shareable service Callers {
+    /// The same content always gets the same ID.
+    fn register(who: Registered) -> str;
+    fn find(id: str) -> Option<Registered>;
+}
+
+/// The ID says nothing by itself. It works only for a key that may name callers anyway.
+pub fn Registered.id(r: Registered) -> str {
+    let b = std.bytes.Bytes.new()
+    put_part(mut b, if r.user is .Some(_) { "u" } else { "-" })
+    put_part(mut b, r.user ?? "")
+    match r.rights { .Some(x) => put_part(mut b, "r${std.text.join(x.names(), ",")}"), .None => put_part(mut b, "-") }
+    for g in r.groups { put_part(mut b, g) }
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+
+/// With its length, so that two different lists never give the same bytes.
+priv fn put_part(mut b: std.bytes.Bytes, s: str) { b.push_u64_le(s.len()); b.push_bytes(std.bytes.of_str(s)) }
+
+priv fn start() -> Shared<Mutex<Map<str, Entry>>> { Shared.new_mutex<Map<str, Entry>>(Map.new()) }
+
+priv fn remember(mut all: Map<str, Entry>, id: str, who: Registered, now: i64) {
+    if all.len() >= CALLERS_MAX && !all.contains(id) {
+        let old: Vec<str> = []
+        for k in all.keys() { if all.get_cloned(k) is .Some(e) { if e.until_ns <= now { old.push(k.clone()) } } }
+        // With nothing expired, some caller has to register again.
+        if old.is_empty() { for k in all.keys() { if old.is_empty() { old.push(k.clone()) } } }
+        for k in old { let _ = all.remove(k) }
+    }
+    all.insert(id.clone(), Entry { who: who.clone(), until_ns: now + CALLER_S.to_i64() * 1_000_000_000 })
+}
+
+priv fn recall(all: Map<str, Entry>, id: str, now: i64) -> Option<Registered> {
+    let .Some(e) = all.get_cloned(id) else { return .None }
+    if e.until_ns > now { .Some(e.who.clone()) } else { .None }
+}
+
+pub layer Callers.Live: Callers needs { norma.core.Timer } {
+    let state: Shared<Mutex<Map<str, Entry>>> = start()
+    fn register(who: Registered) -> str {
+        let id = who.id()
+        let now = norma.core.Timer.now_ns()
+        Shared.with_mutex(state) { mut s => remember(mut s, id, who, now) }
+        id
+    }
+    fn find(id: str) -> Option<Registered> {
+        let now = norma.core.Timer.now_ns()
+        Shared.with_mutex(state) { mut s => recall(s, id, now) }
+    }
+}

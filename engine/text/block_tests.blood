@@ -1,0 +1,49 @@
+namespace norma.text
+
+pub fn TermBytes.new() -> TermBytes { TermBytes { dir: std.bytes.Bytes.new(), best: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), spot_dir: std.bytes.Bytes.new(), spots: std.bytes.Bytes.new() } }
+
+test "postings read back, and every bound holds" (seed: u64, mut t: std.Tape) {
+    let codec: Codec = if t.bool() { .Text } else { .Sparse }
+    let gap = [1u64, 2, 10, 60, 900, 40000][t.pick(6)]
+    let docs: Vec<u32> = []
+    let imps: Vec<u16> = []
+    let d = t.pick(1000)
+    for _ in 0..1 + t.pick(400) {
+        docs.push(d.to_u32())
+        imps.push(match codec { .Text => text_impact(1 + t.pick(300).to_u32(), t.pick(3000).to_u32()), .Sparse => (1 + t.pick(255)).to_u16() })
+        d += 1 + t.pick(gap)
+    }
+    let out = TermBytes.new()
+    let spots = Spots.new()
+    let places: Vec<Vec<u32>> = []
+    for _ in 0..docs.len() {
+        let one: Vec<u32> = []
+        let x: u64 = 0
+        for _ in 0..1 + t.pick(5) { x += 1 + t.pick([3u64, 1000, 100000][t.pick(3)]); one.push(x.to_u32()) }
+        spots.push(one)
+        places.push(move one)
+    }
+    write_term(codec, docs, imps, spots, mut out)
+    let none: [u8] = []
+    let term = Term { codec, df: docs.len(), dir: out.dir.view_of(), best: out.best.view_of(), data: out.data.view_of(), acls: none }
+    assert term.check(d + 1) && !term.check(docs[docs.len() - 1].to_u64())
+    let i: u64 = 0
+    term.each { r, x =>
+        assert r == docs[i] && x == imps[i]
+        i += 1
+    }
+    assert i == docs.len()
+    let w = match codec {
+        .Text => Weights.text(Bm25 {}, FieldStats { docs: 100000, tokens: 5000000 }, 3000000.0),
+        .Sparse => Weights.sparse(130000.0),
+    }
+    for b in 0..term.blocks() {
+        let k = term.block(b)
+        let top = term.bound(b, w)
+        for j in b * BLOCK..b * BLOCK + k.n { assert w.of(imps[j]) <= top }
+    }
+    let lo = t.pick(d + 10)
+    let at = term.seek(0, lo)
+    assert at == term.blocks() || term.last(at) >= lo
+    assert at == 0 || term.last(at - 1) < lo
+}

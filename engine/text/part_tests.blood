@@ -1,0 +1,114 @@
+namespace norma.text
+
+/// Record numbers with gaps, over several blocks.
+pub fn rec_of(r: u64) -> norma.core.RecNo { norma.core.RecNo.of(r * 37 + 65000) }
+
+/// Records as lists of small term numbers, for comparing against plain loops.
+pub struct Corpus { pub docs: Vec<Vec<u8>>, pub acl: Vec<u32> }
+
+pub fn random_corpus(mut t: std.Tape, records: u64, words: u64) -> Corpus {
+    let c = Corpus { docs: [], acl: [] }
+    for _ in 0..1 + t.pick(records) {
+        let d: Vec<u8> = []
+        // Some records have no text at all.
+        if t.pick(8) != 0 { for _ in 0..1 + t.pick(40) { d.push(std.num.min(t.pick(words), t.pick(words)).to_u8()) } }
+        c.docs.push(move d)
+        c.acl.push(1 + t.pick(70).to_u32())
+    }
+    c
+}
+
+pub fn Corpus.part(c: Corpus, count_from: u64) -> Vec<u8> {
+    let v = Inverter.new(.Text, norma.core.Id128 { hi: 1, lo: 2 })
+    v.count_from = count_from
+    for r in 0..c.docs.len() {
+        v.begin(rec_of(r).n, c.acl[r])
+        for x in c.docs[r] { v.token([x + 97]) }
+    }
+    Inverter.finish(move v)
+}
+
+test "a part holds exactly its records" (seed: u64) {
+    {
+        let t = std.tape.fresh(seed)
+        let c = random_corpus(mut t, 300, 20)
+        let bytes = c.part(1 + t.pick(200))
+        let p = TextPart.of(bytes)?
+        p.check()?
+        assert p.records == c.docs.len()
+        let tokens: u64 = 0
+        for r in 0..c.docs.len() { assert p.length(r) == c.docs[r].len() && p.acl_of(r) == c.acl[r] && p.rec(r) == rec_of(r).n; tokens += c.docs[r].len() }
+        assert p.tokens == tokens
+        for x in 0..20 {
+            let name: [u8; 1] = [x.to_u8() + 97]
+            let want: Vec<(u32, u16)> = []
+            for r in 0..c.docs.len() {
+                let n: u32 = 0
+                for y in c.docs[r] { if y == x { n += 1 } }
+                if n > 0 { want.push((r.to_u32(), text_impact(n, c.docs[r].len().to_u32()))) }
+            }
+            match p.find(name) {
+                .Some(i) => {
+                    let got: Vec<(u32, u16)> = []
+                    let term = p.term_at(i)
+                    term.each { r, imp => got.push((r, imp)) }
+                    assert got == want && term.df == want.len() && std.slice.eq(p.name(i), name)
+                },
+                .None => assert want.len() == 0,
+            }
+        }
+        assert p.find(b"zz") is .None
+    }
+}
+
+test "damaged parts are refused, and never trap" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let c = random_corpus(mut t, 300, 20)
+    let bytes = c.part(50)
+    for _ in 0..60 {
+        let b = bytes.clone()
+        for _ in 0..1 + t.pick(3) {
+            let i = if t.bool() { t.pick(std.num.min(b.len(), 192)) } else { t.pick(b.len()) }
+            b[i] ^= (1u64 << t.pick(8)).to_u8()
+        }
+        if t.pick(4) == 0 { b.truncate(t.pick(b.len())) }
+        try {
+            let p = TextPart.of(b)?
+            p.check()?
+            for i in 0..p.terms { p.term_at(i).each { r, _ => assert r.to_u64() < p.records } }
+        } catch { PartError.Damaged { .. } => {} }
+    }
+}
+
+test "damaged token and filter parts are refused, and never trap" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { norma.core.Timer.Sim(1) } {
+        for _ in 0..20 {
+            let rows: Vec<norma.core.Row> = []
+            for i in 0..1 + t.pick(90) { rows.push(some_row(mut t, norma.core.RecNo.of(5 + i * 3), t.pick(2))) }
+            for b in build(.Tokens, norma.core.ShardNo { n: 0 }, rows, settings(), norma.core.Id128 { hi: 1, lo: 1 })? {
+                for _ in 0..40 {
+                    let x = b.bytes.view_of()[0..b.directory.len].to_vec()
+                    x[t.pick(x.len())] ^= (1u64 << t.pick(8)).to_u8()
+                    try {
+                        let p = TokensPart.open(x)?
+                        p.check()?
+                        for r in rows { if p.find(r.rec.n) is .Some(y) { let _ = p.section(0, y.block) } }
+                    } catch { PartError.Damaged { .. } => {} }
+                }
+            }
+            for b in build(.Filters, norma.core.ShardNo { n: 0 }, rows, settings(), norma.core.Id128 { hi: 1, lo: 1 })? {
+                for _ in 0..40 {
+                    let x = b.bytes.clone()
+                    x[t.pick(x.len())] ^= (1u64 << t.pick(8)).to_u8()
+                    let f = some_filter(mut t, 2)
+                    try {
+                        let p = FiltersPart.open(x.view_of()[0..b.directory.len], x.view_of()[b.directory.len..x.len()])?
+                        p.check()?
+                        let _ = p.passing(f, FAR)?
+                    } catch { PartError.Damaged { .. } => {}, norma.core.IndexError.Damaged(_) => {}, norma.core.IndexError.TooLate => {}, norma.core.IndexError.Store(_) => {} }
+                }
+            }
+        }
+    }
+}

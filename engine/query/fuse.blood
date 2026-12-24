@@ -3,7 +3,7 @@
 namespace norma.query
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Search { Text, Vector, Sparse, Alias, Graph }
+pub enum Search { Text, Vector, Sparse, Alias, Graph, MaxSim }
 
 /// The hits of one search, in any order, each record at most once.
 pub struct Ranking {
@@ -24,7 +24,7 @@ pub enum Fusion {
 
 /// What one search added to a record's score. `ranking` is its position in the input.
 @derive(Copy, Eq, Show)
-pub struct Part {
+pub struct Added {
     pub ranking: u32,
     pub rank: u32,
     pub raw: f64,
@@ -34,12 +34,12 @@ pub struct Part {
 pub struct Fused {
     pub rec: norma.core.Seen,
     pub score: f64,
-    pub parts: Vec<Part>,
+    pub parts: Vec<Added>,
 }
 
 /// One part, before parts are grouped by record.
 @derive(Copy)
-priv struct Row { rec: norma.core.Seen, part: Part }
+priv struct Row { rec: norma.core.Seen, part: Added }
 
 /// Best score first. NaN never gets here, because every search refuses it at its edge.
 priv fn by_score(a: norma.core.Hit, b: norma.core.Hit) -> Ordering {
@@ -79,7 +79,7 @@ pub fn fuse(move rankings: Vec<Ranking>, how: Fusion) -> Vec<Fused> {
                     .Rrf { k } => r.weight / (k + rank.to_f64()),
                     .Linear => r.weight * scaled(h.score, low, high),
                 }
-                rows.push(Row { rec: h.rec, part: Part { ranking: at, rank, raw: h.score, added } })
+                rows.push(Row { rec: h.rec, part: Added { ranking: at, rank, raw: h.score, added } })
             }
         }
         at += 1

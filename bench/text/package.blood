@@ -1,0 +1,11 @@
+/// Gate B: speed of text search with `strict` BM25 on real passages and questions.
+Package {
+    name: "bench.text"
+    version: "0.1.0"
+    entry: "bench.text.main"
+    caps: [.Fs, .Clock, .Stdio, .Env, .Random, .Scheduler]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../../engine/core" } }
+        Dep { name: "norma.text", source: .Path { path: "../../engine/text" } }
+    ]
+}
