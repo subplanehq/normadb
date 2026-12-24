@@ -47,10 +47,14 @@ pub fn Section.matches(s: Section, bytes: [u8]) -> bool { bytes.len() == s.len &
 
 pub fn root_key(ns: str) -> str { "$ns/root" }
 
-/// A mark that this node may hold confirmed `fast` writes on its own disk. It is there from before the
-/// node's claim until its log is closed, so a restore finds open logs without a root. Its contents
-/// don't matter.
-pub fn open_log_key(ns: str, node: str) -> str { "$ns/n/$node" }
+/// Where a purge leaves its IDs until it is complete, in case the root is lost.
+pub fn purge_marks_prefix(ns: str) -> str { "$ns/p/" }
+
+/// Marks a node that may hold confirmed `fast` writes, in case the root is lost. The writer puts one
+/// here before it claims a root with `uses_fast`, and deletes it when that log is closed.
+pub fn open_log_key(ns: str, node: str) -> str { "${open_logs_prefix(ns)}$node" }
+
+pub fn open_logs_prefix(ns: str) -> str { "$ns/n/" }
 
 pub fn objects_prefix(ns: str) -> str { "$ns/d/" }
 
@@ -99,6 +103,9 @@ priv fn ObjectKind.code(k: ObjectKind) -> u8 {
         .RootBackup => 8,
     }
 }
+
+/// Whether an object with these first bytes says that it is a copy of a root.
+pub fn is_root_backup(head: [u8]) -> bool { head.len() >= 8 && std.bytes.eq(head[0..4], MAGIC) && head[6] == ObjectKind.RootBackup.code() }
 
 /// The format of everything written by this build. Not frozen: docs/architecture.md, section 15.
 pub const FORMAT: u16 = 1
