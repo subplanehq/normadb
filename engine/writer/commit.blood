@@ -7,6 +7,8 @@ priv struct Load {
     change: Option<norma.core.Change>
     command: Option<Asked>
     items: u64
+    /// Rows that come with the command.
+    landing: Option<Landing>
 }
 
 /// A purge or branch command is planned at most this often while folds are still missing.
@@ -21,16 +23,13 @@ pub fn Node.seal(mut n: Node) -> bool needs { Ports } {
     let waited = now - n.last_sent >= n.root.settings.commit_interval_ms.to_i64() * 1_000_000
     let hurry = n.closing || !n.commands.is_empty()
     if !n.queue.is_empty() && !waited && !hurry { return false }
-    let load = Load { job: .None, change: .None, command: .None, items: 0 }
+    let load = Load { job: .None, change: .None, command: .None, items: 0, landing: .None }
     if n.queue.is_empty() && !n.commands.is_empty() {
         match (try plan(mut n)) {
-            .Ok(.Ready(change)) => {
-                load.change = .Some(change)
+            .Ok(.Go(p)) => {
+                load.change = .Some(p.change.clone())
+                load.landing = match p.landing { .Some(l) => .Some(Landing { branch: l.branch, rows: l.rows.clone(), next_record: l.next_record }), .None => .None }
                 load.command = .Some(n.commands[0].clone())
-            },
-            .Ok(.Rows { .. }) => {
-                drop_command(mut n, norma.core.Fault.of(.NotReady, "merging changed records isn't supported yet"))
-                return false
             },
             .Ok(.FoldFirst(b)) => {
                 if !n.root.tail.any({ t => t.branch == b }) {
@@ -234,6 +233,7 @@ priv fn build_with(n: Node, load: Load, now: i64, mut cargo: Cargo) -> Flight ne
         if !norma.core.Jobs.pending(n.ns).contains(j.manifest.id) || !next.apply_job(j) { fail norma.core.RootRefused { why: "the job doesn't fit the root any more" } }
         let _ = fresh.insert(j.manifest.id)
     }
+    if load.landing is .Some(l) { land(n, l, seq, mut next, mut cargo)? }
     if load.change is .Some(c) {
         for u in c.uploads { if UploadBook.is_pending(n.ns, u.id) { let _ = fresh.insert(u.id); f.uploads.push(u.id) } }
         for e in c.edits { try { next.edit(e, seq)? } catch { e => fail norma.core.RootRefused { why: e.why.clone() } } }
@@ -282,6 +282,33 @@ priv fn add_writes(n: Node, count: u64, seq: norma.core.Seq, mut next: norma.cor
             match cargo.add(n.ns, norma.core.encode_object<norma.core.Batch>(.Batch, x.1)) { .Some(r) => .Stored(r), .None => fail norma.core.RootRefused { why: "this node isn't the writer" } }
         }
         try { next.add_rows(x.0, seq, x.1.rows.len().to_u32(), data)? } catch { e => fail norma.core.RootRefused { why: e.why.clone() } }
+    }
+}
+
+/// Adds the rows of a command, in as many batches as they need.
+priv fn land(n: Node, l: Landing, seq: norma.core.Seq, mut next: norma.core.Root, mut cargo: Cargo) needs { UploadBook } fails { norma.core.RootRefused } {
+    let first_new = n.root.counters.next_record
+    next.counters.next_record = l.next_record
+    restrict_new(mut next, l.rows, first_new)
+    let at: u64 = 0
+    while at < l.rows.len() {
+        let end = at
+        let bytes: u64 = 0
+        while end < l.rows.len() {
+            let size = packed_len<norma.core.Row>(l.rows[end])
+            if end > at && bytes + size > WRITE_BYTES { break }
+            bytes += size
+            end += 1
+        }
+        let rows = l.rows[at..end].to_vec()
+        let count = rows.len().to_u32()
+        let batch = norma.core.Batch { requests: [], replaces: [r.rec for r in rows if r.rec.n < first_new], rows: move rows }
+        let inline = end == l.rows.len() && at == 0 && bytes <= norma.core.INLINE_BATCH_MAX && inline_bytes(next) + bytes <= norma.core.INLINE_TOTAL_MAX
+        let data: norma.core.TailData = if inline { .Inline(batch.clone()) } else {
+            match cargo.add(n.ns, norma.core.encode_object<norma.core.Batch>(.Batch, batch)) { .Some(r) => .Stored(r), .None => fail norma.core.RootRefused { why: "this node isn't the writer" } }
+        }
+        try { next.add_rows(l.branch, seq, count, data)? } catch { e => fail norma.core.RootRefused { why: e.why.clone() } }
+        at = end
     }
 }
 
@@ -362,10 +389,9 @@ priv fn landed(mut n: Node, etag: str, proven: i64) needs { Ports } {
         for t in x.tickets { say(mut n, t, .Ok(norma.core.WriteReply { seq: .Some(seq), ids: x.done.ids.clone(), replayed: false, upload_lag_ns: 0 })) }
     }
     if f.command is .Some(a) {
+        n.next_record = n.root.counters.next_record
         // A command can change anything, so the lookups start again from the root.
-        n.desks = []
-        n.overlays = []
-        n.folds = []
+        forget_desks(mut n)
         n.commands.retain { b => b.ticket != a.ticket }
         say_command(mut n, a.ticket, .Ok(norma.core.CommandReply { seq, replayed: false }))
     }

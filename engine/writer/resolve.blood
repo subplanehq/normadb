@@ -120,6 +120,11 @@ priv fn admit_all(mut o: Overlay, g: Ground, w: norma.core.Write, mut k: Work) n
     }
     for i in 0..w.operations.len() { apply(mut o, g, cache, w.operations[i], i.to_u32(), mut k)? }
     if !k.bad.is_empty() { return }
+    settle(mut o, g, cache, mut k)?
+}
+
+/// Numbers the ends of new relations, and then checks the rules that need other records.
+priv fn settle(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<Found>>, mut k: Work) needs { Lookups } fails { norma.core.Fault } {
     // Ends may have been put after the relation, so their numbers are looked up last.
     for i in 0..k.rows.len() {
         let r = k.rows[i].clone()
@@ -161,14 +166,14 @@ priv fn apply(mut o: Overlay, g: Ground, cache: Map<norma.core.PublicId, Option<
             store(mut o, g, old, r, n, mut k)
         },
         .Delete(_) => {
-            let .Some(f) = old else { return }
+            // Even a node that isn't there may have relations, from earlier in this write.
             let links: Vec<norma.core.PublicId> = []
             if !id.is_relation() { links = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.links(id))? }
             for x in links {
                 let found = index_fault(try Scene { overlay: o, folded: g.folded, purges: g.purges, cache }.find(x))?
                 if found is .Some(l) { drop_row(mut o, g, l, n, mut k) }
             }
-            drop_row(mut o, g, f, n, mut k)
+            if old is .Some(f) { drop_row(mut o, g, f, n, mut k) }
         },
         .Combine { into_id, .. } => {
             let .Some(f) = old else { fail missing(id) }

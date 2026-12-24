@@ -194,12 +194,7 @@ pub fn report_lost(ns: str, config: Config, r: Recovered, root: norma.core.Root)
         let b = match t.data { .Inline(b) => b.clone(), .Stored(o) => stored_fault(try load_batch(ns, o))? }
         for s in b.requests { let _ = known.insert(s.request.text.clone()) }
     }
-    let tombs: Vec<Tomb> = []
-    for p in root.purges {
-        let loaded: Option<norma.core.PurgeSet> = try p.load(ns)
-        let .Some(set) = move loaded else { fail norma.core.Fault.of(.StorageUnavailable, "a purge can't be read") }
-        tombs.push(Tomb { seq: p.seq, set: move set })
-    }
+    let tombs = load_tombs(ns, root)?
     let lost = Lost { writes: [], damaged: r.damaged }
     for x in r.writes {
         let w = (try norma.core.unpack<norma.core.Write>(x.body)).ok() ?? continue

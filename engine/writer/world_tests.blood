@@ -145,6 +145,7 @@ priv fn World.check_root(mut w: World, bytes: Vec<u8>, now: i64) needs { norma.c
         }
     }
     for id in w.ids.keys() { if (w.ids.get_cloned(id) ?? 0) > r.floor.n && !known.contains(id) { w.bad("inv 3: root ${r.seq.n} forgot $id") } }
+    for s in listed { if s.seq == r.seq && s.request.text.starts_with("command-number-") { w.play_merge(s.request.text) } }
     w.follow_branches(r)
     w.root = .Some(r.clone())
 }
@@ -158,9 +159,28 @@ priv fn reach_of(r: norma.core.Root) -> Vec<norma.core.Reached> needs { norma.co
 priv fn World.play(mut w: World, r: norma.core.Root, branch: norma.core.BranchNo, b: norma.core.Batch) {
     let s = w.truth.get_cloned(branch.n) ?? Truth { rows: Map.new() }
     for q in b.requests {
-        for a in w.asks { if a.w.request == q.request { if !s.apply(a.w) { w.bad("${q.request.text} was applied in ${r.seq.n}, but it should have been refused") } } }
+        for a in w.asks { if a.w.request == q.request { w.story.push("  root ${r.seq.n} on ${branch.n}: ${told(a.w)}"); if !s.apply(a.w) { w.bad("${q.request.text} was applied in ${r.seq.n}, but it should have been refused") } } }
     }
     w.truth.insert(branch.n, s)
+}
+
+/// A merge deletes without cascading, so it may land only if no relation is left without an end.
+priv fn World.play_merge(mut w: World, id: str) {
+    let n = (try std.num.parse_u64(id[15..id.len()])).ok() ?? return
+    let c = w.commands.get_cloned(n) ?? return
+    let .Merge { message, .. } = c.command else { return }
+    let s = w.truth.get_cloned(1) ?? Truth { rows: Map.new() }
+    w.story.push("  merge $id: $message")
+    for word in message.split(" ") {
+        let k = (try std.num.parse_u64(word[1..word.len()])).ok() ?? continue
+        if word.starts_with("-") { let _ = s.rows.remove(node_id(k).text()) }
+    }
+    for word in message.split(" ") {
+        let k = (try std.num.parse_u64(word[1..word.len()])).ok() ?? continue
+        if word.starts_with("+") { s.rows.insert(node_id(k).text(), 1000 + k.to_i64()) }
+    }
+    if !s.apply(norma.core.Write { request: c.request.clone(), digest: norma.core.Digest { hi: 0, lo: 0 }, base: .None, branch: "main", mode: .Durable, operations: [] }) { w.bad("merge $id left a relation without an end") }
+    w.truth.insert(1, s)
 }
 
 /// New branches start as copies of main. A purge takes its records everywhere.
@@ -323,9 +343,13 @@ priv fn run_world(mut t: std.Tape, steps: u64) -> World needs { norma.store.SimB
             17 => if t.pick(3) == 0 { norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000) },
             18 => if t.pick(2) == 0 {
                 let n = w.commands.len()
-                let c: norma.core.Command = match t.pick(3) {
+                let c: norma.core.Command = match t.pick(5) {
                     0 => .CreateBranch { name: "b", from_ref: "main", from_snapshot: false },
                     1 => .DropBranch { name: "b" },
+                    2 | 3 => .Merge {
+                        branch: "b", to_parent: true, source_version: norma.core.ContentVersion { n: 0 }, target_version: norma.core.ContentVersion { n: 0 }, settled: [],
+                        message: "-${t.pick(6)} +${t.pick(6)} +${t.pick(6)}",
+                    },
                     _ => .Purge { ids: [node_id(t.pick(6))], reason: "" },
                 }
                 w.commands.insert(n, norma.core.CommandRequest { request: norma.core.RequestId { text: "command-number-$n" }, user: "", command: c })
@@ -456,4 +480,10 @@ test "the histories reach every kind of event" {
     }
     let all = "roots $roots, takeovers $takeovers, fast $fast, durable $durable, refused $refused, commands $commands, purges $purges, lost $lost, folded $folded"
     if [roots, takeovers, fast, durable, refused, commands, purges, lost, folded].any({ x => x < 5 }) { std.test.fail_msg("too few events: $all") }
+}
+
+priv fn told(w: norma.core.Write) -> str {
+    let out = w.request.text.clone()
+    for op in w.operations { out = "$out ${match op { .Put(_) => "put", .Create(_) => "create", .Delete(_) => "delete", _ => "patch" }} ${target_of(op).text()}" }
+    out
 }

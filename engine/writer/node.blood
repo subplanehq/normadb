@@ -283,18 +283,34 @@ priv fn refresh(mut n: Node) needs { Ports } fails { norma.core.Fault } {
     let same = n.tombs.len() == n.root.purges.len()
     if same { for i in 0..n.tombs.len() { if n.tombs[i].seq != n.root.purges[i].seq { same = false } } }
     if !same {
-        let tombs: Vec<Tomb> = []
-        for p in n.root.purges {
-            let loaded: Option<norma.core.PurgeSet> = try p.load(n.ns)
-            let .Some(set) = move loaded else { fail norma.core.Fault.of(.StorageUnavailable, "a purge can't be read") }
-            tombs.push(Tomb { seq: p.seq, set: move set })
-        }
-        n.tombs = move tombs
+        n.tombs = load_tombs(n.ns, n.root)?
     }
     if n.acls_from != n.root.acl_table {
         n.acls = acl_names(n.ns, n.root.acl_table)?
         n.acls_from = n.root.acl_table
     }
+}
+
+priv fn load_tombs(ns: str, root: norma.core.Root) -> Vec<Tomb> needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    let tombs: Vec<Tomb> = []
+    for p in root.purges {
+        let loaded: Option<norma.core.PurgeSet> = try p.load(ns)
+        let .Some(set) = move loaded else { fail norma.core.Fault.of(.StorageUnavailable, "a purge can't be read") }
+        tombs.push(Tomb { seq: p.seq, set: move set })
+    }
+    tombs
+}
+
+/// The unfolded rows of a branch.
+priv fn tail_overlay(ns: str, root: norma.core.Root, no: norma.core.BranchNo, tombs: Vec<Tomb>) -> Overlay needs { norma.core.ObjectStore } fails { norma.core.Fault } {
+    let overlay = Overlay.new()
+    for t in root.tail {
+        if t.branch != no { continue }
+        let b = match t.data { .Inline(b) => b.clone(), .Stored(r) => stored_fault(try load_batch(ns, r))? }
+        let junk = Undo.new()
+        for row in b.rows { if !is_purged(tombs, row.rec, row.id) { overlay.put(row, t.seq.n, mut junk) } }
+    }
+    overlay
 }
 
 /// The branch's lookups, brought up to date with the newest root.
@@ -312,13 +328,7 @@ priv fn desk_at(mut n: Node, no: norma.core.BranchNo) -> u64 needs { Ports } fai
         n.folds[at] = move folded
         return at
     }
-    let overlay = Overlay.new()
-    for t in n.root.tail {
-        if t.branch != no { continue }
-        let b = match t.data { .Inline(b) => b.clone(), .Stored(r) => stored_fault(try load_batch(n.ns, r))? }
-        let junk = Undo.new()
-        for row in b.rows { if !is_purged(n.tombs, row.rec, row.id) { overlay.put(row, t.seq.n, mut junk) } }
-    }
+    let overlay = tail_overlay(n.ns, n.root, no, n.tombs)?
     n.desks.push(no)
     n.overlays.push(move overlay)
     n.folds.push(move folded)

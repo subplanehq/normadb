@@ -38,6 +38,15 @@ pub fn Overlay.find(o: Overlay, id: norma.core.PublicId) -> Option<view norma.co
 /// Live relations here that start or end at `id`.
 pub fn Overlay.links(o: Overlay, id: norma.core.PublicId) -> Vec<norma.core.PublicId> { o.links.get_cloned(id) ?? [] }
 
+/// Live records here that `want` accepts.
+pub fn Overlay.live(o: Overlay, want: view norma.core.Record -> bool) -> Vec<norma.core.PublicId> {
+    let out: Vec<norma.core.PublicId> = []
+    for id in o.rows.keys() {
+        if o.rows.get_view(id) is .Some(h) { if h.row.record is .Some(r) { if want(r) { out.push(id.clone()) } } }
+    }
+    out
+}
+
 /// Whether the folded row of this record is out of date.
 pub fn Overlay.replaces(o: Overlay, rec: norma.core.RecNo) -> bool { o.recs.contains(rec) }
 

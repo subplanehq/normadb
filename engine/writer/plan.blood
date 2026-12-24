@@ -1,13 +1,46 @@
-/// Commands that the writer plans itself. All others go to [[norma.core.Commands]].
+/// Turns the first waiting command into a commit. The writer plans some commands itself. All others go
+/// to [[norma.core.Commands]].
 namespace norma.writer
 
-priv fn plan(mut n: Node) -> norma.core.Plan needs { Ports } fails { norma.core.Fault } {
+priv enum Step { Go(Planned), FoldFirst(norma.core.BranchNo) }
+
+priv fn alone(change: norma.core.Change) -> Step { .Go(Planned { change: change.clone(), landing: .None }) }
+
+priv fn plan(mut n: Node) -> Step needs { Ports } fails { norma.core.Fault } {
     let a = n.commands[0].clone()
     match a.c.command {
         .SetSettings(s) => {
             if s.uses_acls != n.root.settings.uses_acls { fail norma.core.Fault.of(.BadRequest, "whether a namespace uses access lists can't change") }
-            .Ready(norma.core.Change { edits: [.SetSettings(s.clone())], uploads: [] })
+            alone(norma.core.Change { edits: [.SetSettings(s.clone())], uploads: [] })
         },
-        _ => norma.core.Commands.plan(n.ns, n.root, a.c)?,
+        .SetOntology { branch, base_version, source } => {
+            if tail_full(n) is .Some(b) { return .FoldFirst(b) }
+            .Go(plan_ontology(mut n, branch, base_version, source)?)
+        },
+        _ => match norma.core.Commands.plan(n.ns, n.root, a.c)? {
+            .Ready(c) => alone(c),
+            .FoldFirst(b) => .FoldFirst(b),
+            .Rows { rows, change } => {
+                if tail_full(n) is .Some(b) {
+                    UploadBook.settled(n.ns, ids_of(change.uploads))
+                    return .FoldFirst(b)
+                }
+                let done = try plan_rewrite(mut n, rows, change)
+                match move done {
+                    .Ok(p) => .Go(move p),
+                    .Err(f) => {
+                        UploadBook.settled(n.ns, ids_of(change.uploads))
+                        fail f
+                    },
+                }
+            },
+        },
     }
+}
+
+/// The branch to fold if the tail has no room for the batches of a large commit.
+priv fn tail_full(n: Node) -> Option<norma.core.BranchNo> {
+    let room = LANDING_BYTES / WRITE_BYTES * 2 + 1
+    if n.root.tail.len() + room <= TAIL_ENTRIES && stored_batches(n.root) + room <= norma.core.LARGE_BATCHES_MAX { return .None }
+    .Some(n.root.tail[0].branch)
 }
