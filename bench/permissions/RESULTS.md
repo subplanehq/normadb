@@ -12,15 +12,15 @@ blood build norma.bench.permissions.main --release -o permissions-bench
 |---|---|---|
 | **Permitted set, p99**, caller in 10 groups | 0.06 to 0.07 ms | 0.09 ms |
 | 100 groups | 0.17 to 0.21 ms | 0.32 to 0.36 ms |
-| **1,000 groups** | 0.58 to 0.73 ms | **1.5 to 1.9 ms** |
-| 1,000 groups, most of the largest ones | 0.75 to 0.82 ms | 2.0 to 2.2 ms |
+| **1,000 groups** | 0.58 to 0.88 ms | **1.5 to 2.3 ms** |
+| 1,000 groups, most of the largest ones | 0.75 to 0.82 ms | 2.0 to 2.7 ms |
 | Listing up to 10,000 permitted records, p99 | under 0.3 ms | under 0.9 ms |
 | Checking one random record, mean | 34 to 64 ns | 35 to 46 ns |
 | The same for an old snapshot | 35 to 67 ns | 37 to 61 ns |
 
-Each range covers three runs, with 200 callers per run and a flushed CPU cache.
+Permitted sets of 1,000 groups: seven runs at the limit and four with 200,000 lists. The other ranges cover three runs, with 200 callers per run and a flushed CPU cache.
 
-**The mark of 2 ms holds at the limit, just.** It is missed by up to 10% for callers who are in most of the largest groups. The machine is noisy: in one busy period, before the last speed-up, p99 at the limit rose to 4 ms. The set is kept per table version and group list, so later queries of the same caller don't pay for it.
+**The mark of 2 ms doesn't hold reliably at the limit.** Three of seven runs missed it, by up to 15%. Callers who are in most of the largest groups took up to 2.7 ms. The machine is noisy: in one busy period, before the last speed-up, p99 at the limit rose to 4 ms. The set is kept per table version and group list, so later queries of the same caller don't pay for it.
 
 These costs come after a change, not with each query:
 

@@ -297,7 +297,7 @@ For 1M vectors on one node with a warm cache. Vector and text search run in para
 
 | Step | p99 budget | What we know |
 |---|---|---|
-| Scope | 2 ms | 0.6 to 0.7 ms with 200,000 ACLs, and 1.5 to 1.9 ms with 750,000, at 10M records and 1,000 groups ([engine](../bench/permissions/RESULTS.md)) |
+| Scope | 2 ms | 0.6 to 0.9 ms with 200,000 ACLs, and 1.5 to 2.3 ms with 750,000 (over the mark in 3 of 7 runs), at 10M records and 1,000 groups ([engine](../bench/permissions/RESULTS.md)) |
 | Vector and text search | 5 ms | Vectors: 2.0 ms at 150,000 (S3). **Text: 4.7 to 6.4 ms at 3M passages on four cores, with `strict`** (gate B) |
 | Fuse, rescore, assemble | 3 ms | Not measured |
 | **Without expansion** | **10 ms** | |
