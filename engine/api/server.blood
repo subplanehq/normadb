@@ -23,7 +23,7 @@ pub const VERSION: str = "0.1.0"
 
 priv struct Route { method: http.Method, path: str, needs: Option<Right> }
 
-priv const ROUTES: [Route; 49] = [
+priv const ROUTES: [Route; 50] = [
     Route { method: .Get, path: "/v1/me", needs: .None },
     Route { method: .Post, path: "/v1/callers", needs: .None },
     Route { method: .Get, path: "/v1/ns", needs: .Some(.Read) },
@@ -49,6 +49,7 @@ priv const ROUTES: [Route; 49] = [
     Route { method: .Delete, path: "/v1/ns/{ns}/snapshots/{name}", needs: .Some(.Snapshot) },
     Route { method: .Get, path: "/v1/ns/{ns}/ontology", needs: .Some(.Read) },
     Route { method: .Put, path: "/v1/ns/{ns}/ontology", needs: .Some(.Ontology) },
+    Route { method: .Post, path: "/v1/ns/{ns}/ontology/check", needs: .Some(.Ontology) },
     Route { method: .Post, path: "/v1/ns/{ns}/exports", needs: .Some(.Read) },
     Route { method: .Get, path: "/v1/ns/{ns}/exports/{name}", needs: .Some(.Read) },
     Route { method: .Delete, path: "/v1/ns/{ns}/exports/{name}", needs: .Some(.Snapshot) },
@@ -76,7 +77,7 @@ priv const ROUTES: [Route; 49] = [
 ]
 
 /// Routes from here on need no key and are answered at once, so they work while every worker is busy.
-priv const OPEN_FROM: u64 = 46
+priv const OPEN_FROM: u64 = 47
 priv const UI: u32 = 100
 priv const UI_FILE: u32 = 101
 priv const UI_BARE: u32 = 102
@@ -151,7 +152,7 @@ priv fn check_type(req: http.Request, wanted: str) fails { norma.core.Fault } {
 
 priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Response
     needs {
-        Callers, Meter, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Caretaker, norma.core.Blocks, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        Callers, Meter, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.RowRules, norma.core.Caretaker, norma.core.Blocks, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
         norma.core.VectorIndex, norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks,
     }
     fails { norma.core.Fault }
@@ -197,6 +198,7 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
         "DELETE /v1/ns/{ns}/snapshots/{name}" => drop_named(ns, c, query, .Release { name: name })?,
         "GET /v1/ns/{ns}/ontology" => ontology(ns, query)?,
         "PUT /v1/ns/{ns}/ontology" => set_ontology(ns, c, d)?,
+        "POST /v1/ns/{ns}/ontology/check" => check_ontology(ns, c, d)?,
         "POST /v1/ns/{ns}/exports" => start_export(ns, c, d)?,
         "GET /v1/ns/{ns}/exports/{name}" => export_page(ns, c, name, query)?,
         "DELETE /v1/ns/{ns}/exports/{name}" => drop_export(ns, c, name, query)?,
@@ -224,7 +226,7 @@ priv fn answer(config: ApiConfig, route: u64, req: http.Request) -> http.Respons
 
 priv layer Work(move config: ApiConfig): http.WorkerHandler
     needs {
-        Callers, Meter, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.Caretaker, norma.core.Blocks, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
+        Callers, Meter, norma.query.Snapshots, norma.query.ReviewShelf, norma.core.Reviews, norma.core.RowRules, norma.core.Caretaker, norma.core.Blocks, norma.core.Writer, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex,
         norma.core.VectorIndex, norma.core.Permissions, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks,
     }
 {
@@ -267,7 +269,7 @@ pub fn ApiConfig.check(c: ApiConfig) -> u32 fails { ServeError } {
 pub fn serve(move config: ApiConfig, signals: std.sys.SignalWatcher)
     needs {
         norma.core.Writer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.VectorIndex,
-        norma.core.Permissions, norma.core.Reviews, norma.core.Caretaker, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        norma.core.Permissions, norma.core.Reviews, norma.core.RowRules, norma.core.Caretaker, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { ServeError }
 {
@@ -285,7 +287,7 @@ fn bind(config: ApiConfig) -> (http.BoundServer, http.ServerHandle) needs { std.
 fn run(move config: ApiConfig, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher)
     needs {
         norma.core.Writer, norma.core.Blocks, norma.core.Ontologies, norma.core.RecordIndex, norma.core.GraphIndex, norma.core.TextIndex, norma.core.VectorIndex,
-        norma.core.Permissions, norma.core.Reviews, norma.core.Caretaker, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        norma.core.Permissions, norma.core.Reviews, norma.core.RowRules, norma.core.Caretaker, norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { ServeError }
 {
