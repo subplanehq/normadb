@@ -3,8 +3,8 @@ namespace norma.lifecycle
 /// Four people on `main`, two of whom know person 1. An older version of person 1 is masked, a
 /// snapshot and a branch still show it, and the branch also deleted person 2.
 priv fn busy_world() -> World
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer, BucketControl }
-    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.RootRefused, BadReference }
+    needs { norma.core.RecordIndex, norma.core.ObjectStore, norma.core.WriterUploads, NodeControl, norma.core.Timer, BucketControl }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.RootRefused, BadReference }
 {
     let w: World = World.new()?
     let side = norma.core.BranchNo { n: 2 }

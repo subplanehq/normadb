@@ -1,0 +1,112 @@
+/// Which jobs may run at the same time (section 5). Pure, so that a model can try every order.
+namespace norma.worker
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Reach {
+    /// Adds parts to any shard, and files vectors into any cluster that nobody claims.
+    Fold,
+    /// Merges parts of one lane.
+    Merge { shard: u16, lane: Lane },
+    /// Ends a cluster, and moves single vectors between others.
+    Tend { shard: u16, cluster: u64 },
+    /// Empties a shard of some blocks.
+    Move { shard: u16 },
+}
+
+/// Whether a job may start on a branch while another one runs there. Two jobs never share an input besides.
+pub fn may_join(new: Reach, running: Reach) -> bool {
+    match new {
+        // A fold leaves claimed clusters alone, but it can't know of blocks that are about to move.
+        .Fold => !(running is .Fold),
+        // A merge keeps the rows that are still live when it lands, so folds may go on.
+        .Merge { shard, lane } => match running {
+            .Fold => true,
+            .Merge { .. } => true,
+            .Tend { shard: s, .. } => s != shard || lane is .Main,
+            .Move { shard: s } => s != shard,
+        },
+        // A running fold may be filing vectors into the cluster.
+        .Tend { shard, .. } => match running {
+            .Fold => false,
+            .Merge { shard: s, lane } => s != shard || lane is .Main,
+            .Tend { shard: s, .. } => s != shard,
+            .Move { shard: s } => s != shard,
+        },
+        .Move { shard } => match running {
+            .Fold => true,
+            .Merge { shard: s, .. } => s != shard,
+            .Tend { shard: s, .. } => s != shard,
+            // Groups of one shard are moved side by side.
+            .Move { .. } => true,
+        },
+    }
+}
+
+/// When background work is due.
+@derive(Copy, Eq, Show)
+pub struct Tempo {
+    /// Unfolded bytes in the root, rows, and age that start a fold.
+    pub fold_bytes: u64 = 49_152
+    pub fold_rows: u64 = 2_000
+    pub fold_age_ns: i64 = 5_000_000_000
+    /// Rows that one fold takes at most, unless a single batch has more.
+    pub fold_max: u64 = 40_000
+    /// Groups of similar size that are merged into one.
+    pub fan: u64 = 6
+    /// No merge makes a group with more rows or bytes.
+    pub group_rows: u64 = 1_000_000
+    pub group_bytes: u64 = 536_870_912
+    /// A group is rewritten once this share of its rows is dead, in percent.
+    pub dead_percent: u64 = 30
+    /// Rows on one shard before it is split.
+    pub shard_rows: u64 = 10_000_000
+}
+
+/// Parts of one shard, job and lane.
+@derive(Eq, Show)
+pub struct Group { pub shard: norma.core.ShardNo, pub lane: Lane, pub job: norma.core.JobNo, pub parts: Vec<norma.core.Part>, pub rows: u64, pub bytes: u64, pub hidden: u64 }
+
+pub fn groups(parts: [norma.core.Part]) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let at: Map<(u16, bool, u64), u64> = Map.new()
+    for p in parts {
+        let lane = lane_of(p.kind)
+        let key = (p.shard.n, lane is .Codes, p.job.n)
+        if !at.contains(key) {
+            let _ = at.insert(key, out.len())
+            out.push(Group { shard: p.shard, lane, job: p.job, parts: [], rows: 0, bytes: 0, hidden: 0 })
+        }
+        let i = at.get_cloned(key) ?? 0
+        out[i].rows = std.num.max(out[i].rows, p.rows)
+        out[i].bytes += p.object.len
+        out[i].hidden = std.num.max(out[i].hidden, p.hidden)
+        out[i].parts.push(p.clone())
+    }
+    out
+}
+
+/// Groups to merge next, as positions, or none. Sizes grow by the same factor at each level, so a row is
+/// rewritten once per level.
+pub fn pick_merge(all: [Group], t: Tempo, free: view Group -> bool) -> Vec<u64> {
+    let open: Vec<u64> = [i for i in 0..all.len() if free(all[i])]
+    open.sort_by { a, b => if all[a].rows == all[b].rows { all[a].job.cmp(all[b].job) } else { all[a].rows.cmp(all[b].rows) } }
+    // Dead rows cost every search, whatever the size.
+    for i in open { if all[i].hidden > 1_000 && all[i].hidden * 100 >= all[i].rows * t.dead_percent { return [i] } }
+    for i in 0..open.len() {
+        let picked: Vec<u64> = []
+        let rows: u64 = 0
+        let bytes: u64 = 0
+        let least = std.num.max(all[open[i]].rows, 1_000)
+        for j in i..open.len() {
+            let g = all[open[j]]
+            if g.shard != all[open[i]].shard || g.lane != all[open[i]].lane { continue }
+            if g.rows > least * t.fan || rows + g.rows > t.group_rows || bytes + g.bytes > t.group_bytes { break }
+            picked.push(open[j])
+            rows += g.rows
+            bytes += g.bytes
+            if picked.len() == t.fan * 2 { break }
+        }
+        if picked.len() >= t.fan { return picked }
+    }
+    []
+}

@@ -1,0 +1,162 @@
+/// Random histories of writes, folds, branches, snapshots, backups, purges and late uploads, with the
+/// real clean-up and purge code running in between.
+namespace norma.lifecycle
+
+priv const CAST: u64 = 3
+
+/// What the history expects of one live branch.
+priv struct Expect { no: norma.core.BranchNo, name: str, bios: Vec<Option<str>> }
+
+/// A query that still reads an older root.
+priv struct Reader { root: norma.core.Root, since: i64 }
+
+priv struct Story {
+    w: World
+    branches: Vec<Expect>
+    readers: Vec<Reader>
+    /// Every text ever written about each person, and those that a purge has to remove.
+    written: Vec<Vec<str>>
+    purged: Vec<str>
+    count: u64
+    log: str
+}
+
+priv fn text_of(r: Option<norma.core.Record>) -> Option<str> {
+    let .Some(x) = r else { return .None }
+    match x.property("bio") { .Some(v) => match v { .Text(t) => .Some(t.clone()), _ => .None }, .None => .None }
+}
+
+/// Runs one thing that a client, the worker or a reader could do.
+priv fn act(mut s: Story, mut t: std.Tape)
+    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
+{
+    let i = t.pick(s.branches.len())
+    let no = s.branches[i].no
+    let name = s.branches[i].name.clone()
+    let what = t.pick(14)
+    s.log = "${s.log} ${what}@${name}"
+    match what {
+        0 | 1 | 2 => {
+            let n = t.pick(CAST)
+            let put = t.pick(4) > 0
+            s.log = "${s.log}(${n},${put})"
+            if !put && s.branches[i].bios[n] is .None { return }
+            s.count += 1
+            let bio: str = "bio-${s.count}."
+            let puts: Vec<norma.core.Record> = []
+            let deletes: Vec<norma.core.PublicId> = []
+            if put { if person_row(0, n, bio).record is .Some(r) { puts.push(r) } } else { deletes.push(person(n)) }
+            let rows: Vec<norma.core.Row> = s.w.rows_of(norma.core.Rewrite { branch: no, was: norma.core.ContentVersion { n: 0 }, schema: .None, puts, deletes })?
+            s.w.write(no, rows)?
+            if put { s.written[n].push(bio.clone()) }
+            s.branches[i].bios[n] = if put { .Some(bio) } else { .None }
+        },
+        3 | 4 => s.w.fold(no)?,
+        5 => {
+            if s.branches.len() == 3 { return }
+            s.count += 1
+            let new: str = "b${s.count}"
+            if s.w.run("branch", plan_branch(s.w.root, new, name, false, 0)?)? {
+                s.branches.push(Expect { no: norma.core.BranchNo { n: s.w.root.counters.next_branch - 1 }, name: new, bios: s.branches[i].bios.clone() })
+            }
+        },
+        6 => {
+            let gone = try { s.w.run("drop", plan_drop(s.w.root, name)?)? } catch { norma.core.Fault { .. } => false, _ => ? }
+            if gone { s.branches.retain { b => b.no != no } }
+        },
+        7 => {
+            s.count += 1
+            let _ = s.w.run("retain", plan_retain("ns", s.w.root, "s${s.count}", name, .Some(norma.core.Timer.wall_ns() + 300_000_000_000), 0)?)?
+        },
+        8 => s.w.back_up()?,
+        9 => {
+            if s.w.root.purges.len() == 3 { return }
+            let n = t.pick(CAST)
+            s.log = "${s.log}(${n})"
+            if s.w.run("purge", plan_purge("ns", s.w.root, [person(n)], "", 0)?)? {
+                for x in s.written[n] { s.purged.push(x.clone()) }
+                s.written[n] = []
+                for b in 0..s.branches.len() { s.branches[b].bios[n] = .None }
+            }
+        },
+        10 => s.readers.push(Reader { root: s.w.root.clone(), since: norma.core.Timer.now_ns() }),
+        11 => {
+            let id = norma.core.ObjectId { epoch: norma.core.Epoch { n: 0 }, nonce: norma.core.Id128 { hi: 9, lo: 9 }, n: t.pick(3) }
+            BucketControl.land(id.key("ns"), b"late")
+        },
+        _ => norma.core.TimerControl.advance(t.pick(90).to_i64() * 1_000_000_000),
+    }
+}
+
+/// What is wrong now, or nothing.
+priv fn wrong(mut s: Story) -> str
+    needs { norma.core.ObjectStore, BucketControl, norma.core.Timer, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
+{
+    if !s.w.whole() { return "the root reaches an object that is gone" }
+    let now = norma.core.Timer.now_ns()
+    s.readers.retain { r => now - r.since < norma.core.LEASE_NS }
+    for r in s.readers { if !still_there(r.root) { return "a reader lost an object" } }
+    let ids: Vec<norma.core.PublicId> = [person(n) for n in 0..CAST]
+    for b in s.branches {
+        let at: Option<norma.core.ObjectRef> = match s.w.root.branch(b.no) { .Some(x) => x.manifest, .None => return "a branch is gone" }
+        let side = side_of("ns", s.w.root, at, .Some(b.no))?
+        let found = side.find(ids)?
+        for n in 0..CAST {
+            // Until the purge's rewrite, folded rows are hidden by the readers' scope.
+            let hidden = side.hides(s.w.root, person(n))?
+            let shown = text_of(found[n]) ?? "nothing"
+            let due = b.bios[n].clone() ?? "nothing"
+            if !hidden && shown != due { return "branch ${b.name} shows ${shown} for person ${n}, not ${due}, after${s.log}" }
+        }
+    }
+    ""
+}
+
+/// Whether the record that this side finds is one that a running purge covers.
+priv fn Side.hides(side: Side, r: norma.core.Root, id: norma.core.PublicId) -> bool
+    needs { norma.core.ObjectStore, norma.core.RecordIndex } fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
+{
+    for v in side.views {
+        let found = norma.core.RecordIndex.numbers(v, [id.clone()])?
+        let .Some(rec) = found[0] else { continue }
+        for p in r.purges {
+            let set = p.load("ns")?
+            if set.covers(rec, id) { return true }
+        }
+    }
+    false
+}
+
+priv fn story(mut t: std.Tape) -> str
+    needs { norma.core.ObjectStore, BucketControl, norma.core.WriterUploads, norma.core.WriterLog, NodeControl, norma.core.Jobs, norma.core.Timer, norma.core.TimerControl, norma.core.PartBuilder, norma.core.RecordIndex }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError, norma.core.RootRefused, BadReference }
+{
+    let s = Story { w: World.new()?, branches: [Expect { no: norma.core.MAIN, name: "main", bios: [.None, .None, .None] }], readers: [], written: [[], [], []], purged: [], count: 0, log: "" }
+    for _ in 0..t.pick(40) {
+        act(mut s, mut t)?
+        for _ in 0..t.pick(5) { let _ = s.w.turn()? }
+        let bad = wrong(mut s)?
+        if bad != "" { return bad }
+    }
+    for _ in 0..400 {
+        if !s.w.turn()? { norma.core.TimerControl.advance(20_000_000_000) }
+        let done = s.w.root.purges.all { p => p.stage == .Complete }
+        if done && s.w.root.purges.len() > 0 { for x in s.purged { if s.w.mentions(x) > 0 { return "a complete purge left ${x}" } } }
+    }
+    if (s.w.root.purges.any { p => p.stage != .Complete }) { return "a purge never completes" }
+    for x in s.purged { if s.w.mentions(x) > 0 { return "purged text ${x} is still stored" } }
+    if s.w.garbage()? > 0 { return "garbage stays" }
+    if s.w.root.retained.here().len() > 0 { return "an expired snapshot stays" }
+    wrong(mut s)?
+}
+
+test "no history loses a reachable object, shows purged data or leaves garbage" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        provide { Bucket, norma.core.Timer.Sim(1), norma.core.Jobs.Off } { provide { Writer, RowParts } {
+            let bad = try { story(mut t)? } catch { _ => "it fails" }
+            if bad != "" { std.test.fail_msg(bad) }
+            true
+        } }
+    }
+}
