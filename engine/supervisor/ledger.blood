@@ -5,13 +5,10 @@
 /// the suspect that was running. A suspect that finishes is cleared.
 namespace norma.supervisor
 
-/// A digest of the request: the request ID of a write, or the route and body of a query.
 @derive(Copy, Eq, Hash, Ord, std.Show)
 pub struct Fingerprint { pub hi: u64, pub lo: u64 }
 
-/// A request is refused once it has this many crashes.
 pub const REFUSE_AT: u32 = 2
-/// The oldest entries go first above this many.
 pub const MAX_ENTRIES: u64 = 4096
 
 @derive(Copy, Eq, Hash, std.Show)
@@ -20,15 +17,12 @@ pub struct Entry { pub print: Fingerprint, pub crashes: u32 }
 @derive(Copy, Eq, Hash, std.Show)
 pub enum Entrance {
     Admitted
-    /// Another suspect is running. The client may try again soon.
     Busy
-    /// This request crashed the engine `REFUSE_AT` times.
     Refused
 }
 
 @derive(Eq, Hash, std.Show)
 pub struct Ledger {
-    /// Oldest first.
     pub entries: Vec<Entry>
     pub suspect: Option<Fingerprint>
 }
@@ -49,7 +43,6 @@ pub fn Ledger.enter(mut l: Ledger, print: Fingerprint) -> Entrance {
     .Admitted
 }
 
-/// The request finished, with any answer. Returns whether an entry was cleared.
 pub fn Ledger.leave(mut l: Ledger, print: Fingerprint) -> bool {
     if l.suspect is .Some(s) && s == print {
         l.suspect = .None
@@ -59,7 +52,6 @@ pub fn Ledger.leave(mut l: Ledger, print: Fingerprint) -> bool {
     false
 }
 
-/// Blames a crash on the requests that were `running`.
 pub fn Ledger.crashed(mut l: Ledger, running: Vec<Fingerprint>) {
     l.suspect = .None
     let known = false

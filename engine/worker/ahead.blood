@@ -1,0 +1,66 @@
+/// Reads for cluster jobs. They read many small sections in rising order, and one request for each would take minutes.
+namespace norma.worker
+
+priv const STEP_MIN: u64 = 1_048_576
+priv const STEP_MAX: u64 = 16_777_216
+priv const HELD_MAX: u64 = 268_435_456
+
+priv struct Stretch { key: str, at: u64, step: u64, bytes: Vec<u8> }
+
+priv enum Next { Have(Vec<u8>), Fetch { step: u64 } }
+
+priv fn seek(mut held: Vec<Stretch>, key: str, s: norma.core.Section) -> Next {
+    let step = STEP_MIN
+    for i in 0..held.len() {
+        let h = held[i]
+        if h.key != key || s.at < h.at { continue }
+        let past = s.at - h.at
+        if past + s.len <= h.bytes.len() { return .Have(h.bytes.slice(past, past + s.len)) }
+        if past <= h.bytes.len() * 2 { step = std.num.max(step, std.num.min(h.step * 4, STEP_MAX)) }
+    }
+    .Fetch { step }
+}
+
+priv fn pull(key: str, object: norma.core.ObjectRef, range: norma.core.ByteRange) -> Vec<u8> needs { norma.core.ObjectStore } fails { norma.core.IndexError } {
+    let got = norma.core.ObjectStore.get(key, range) catch { e => fail .Store(e) }
+    if got.size != object.len { fail .Damaged(norma.core.Damaged { what: "$key has another length" }) }
+    got.body
+}
+
+pub layer norma.core.Blocks.Ahead: norma.core.Blocks needs { norma.core.ObjectStore } {
+    let held: Shared<Mutex<Vec<Stretch>>> = Shared.new_mutex([])
+
+    fn section(ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let key = object.id.key(ns)
+        if s.at > object.len || s.len > object.len - s.at { fail .Damaged(norma.core.Damaged { what: "a section outside $key" }) }
+        let next = held.with_mutex { h => seek(mut h, key, s) }
+        let bytes: Vec<u8> = match next {
+            .Have(b) => b.clone(),
+            .Fetch { step } => {
+                let len = std.num.min(std.num.max(step, s.len), object.len - s.at)
+                let got = pull(key, object, .From { start: s.at, len })?
+                if got.len() != len { fail .Damaged(norma.core.Damaged { what: "$key is cut short" }) }
+                let mine = got.slice(0, s.len)
+                held.with_mutex { h =>
+                    h.retain { x => x.key != key }
+                    let all: u64 = got.len()
+                    for x in h { all += x.bytes.len() }
+                    while all > HELD_MAX && !h.is_empty() { all -= h[0].bytes.len(); let _ = try h.remove(0) }
+                    h.push(Stretch { key: key.clone(), at: s.at, step, bytes: got })
+                }
+                mine
+            },
+        }
+        if !s.matches(bytes) { fail .Damaged(norma.core.Damaged { what: "$key at ${s.at} doesn't match its checksum" }) }
+        Shared.new(move bytes)
+    }
+    fn whole(ns: str, object: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
+        let bytes = pull(object.id.key(ns), object, .All)?
+        object.check(bytes) catch { e => fail .Damaged(e.clone()) }
+        Shared.new(move bytes)
+    }
+    fn forget(ns: str, objects: [norma.core.ObjectId]) {
+        let keys: Vec<str> = [o.key(ns) for o in objects]
+        held.with_mutex { h => h.retain { x => !keys.contains(x.key) } }
+    }
+}

@@ -1,5 +1,3 @@
-/// Runs a job, in the worker process. It reads objects, builds parts, uploads them, and says what it
-/// made. It never touches the root.
 namespace norma.worker
 
 pub fn run_work(w: Work) -> Outcome needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } fails { JobFailed } {
@@ -53,13 +51,10 @@ priv fn load_purges(w: Work) -> Vec<norma.core.PurgeSet> needs { norma.core.Obje
     out
 }
 
-/// One piece of building: what to call, and from which number to name its outputs.
 priv struct Piece { kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: Vec<u32>, from: u64 }
 
-/// No piece makes more parts than this.
 priv const NAMES: u64 = 1_000
 
-/// Seals and uploads built parts.
 priv fn ship(w: Work, made: Vec<norma.core.BuiltPart>, from: u64) -> Vec<norma.core.Part> needs { norma.core.ObjectStore, norma.core.Timer, std.tasks.Tasks } fails { JobFailed } {
     if made.len() > NAMES { fail failed("too many parts from one build") }
     let sent = std.tasks.for_n_bounded(made.len(), WIDE, { i => try ship_one(w, made[i], from + i) })
@@ -87,7 +82,6 @@ priv fn collect(results: Vec<Result<Vec<norma.core.Part>, JobFailed>>) -> Vec<no
     out
 }
 
-/// Where a block lives: from the table, or by the rule for new ones.
 struct Places { shards: u16, known: Map<u32, norma.core.ShardNo> }
 
 fn Places.of(rows: [norma.core.BlockPlace]) -> Places {
@@ -103,7 +97,6 @@ priv fn fold(w: Work, entries: [norma.core.TailEntry], table: [norma.core.BlockP
 {
     let o = Outcome.new()
     let purges = load_purges(w)?
-    // The newest row of each record, and whether older folded data has the record.
     let newest: Map<norma.core.RecNo, norma.core.Row> = Map.new()
     let known: Map<norma.core.RecNo, bool> = Map.new()
     let hides: Set<norma.core.RecNo> = Set.new()
@@ -137,8 +130,6 @@ priv fn fold(w: Work, entries: [norma.core.TailEntry], table: [norma.core.BlockP
     for r in rows { if !(known.get_cloned(r.rec) ?? false) { o.born += 1 } }
     known.for_each { rec, was => if was { if !lives(newest, rec) { o.died += 1 } } }
 
-    // Which rows go to which shard: records to their own, relation entries to that of the node they
-    // lead to, and access lists wherever one of those is.
     let places = Places.of(table)
     let home: Vec<Vec<u32>> = [[] for _ in 0..places.shards.to_u64()]
     let outward: Vec<Vec<u32>> = [[] for _ in 0..places.shards.to_u64()]
@@ -219,7 +210,6 @@ priv fn build_piece(w: Work, p: Piece, rows: [norma.core.Row], open: [norma.core
     ship(w, made, p.from)?
 }
 
-/// Parts of one kind and space, which are merged with each other.
 priv struct Bundle { kind: norma.core.PartKind, parts: Vec<norma.core.Part>, from: u64 }
 
 priv fn bundles(parts: [norma.core.Part]) -> Vec<Bundle> {
@@ -235,7 +225,6 @@ priv fn bundles(parts: [norma.core.Part]) -> Vec<Bundle> {
     out
 }
 
-/// Loads parts with their dead rows: those that the mask hides, and purged ones.
 priv fn load_inputs(w: Work, parts: [norma.core.Part], purges: [norma.core.PurgeSet]) -> Vec<norma.core.PartInput> needs { norma.core.ObjectStore, std.tasks.Tasks } fails { JobFailed } {
     let got = std.tasks.for_n_bounded(parts.len(), WIDE, { i => try load_input(w, parts[i], purges) })
     let out: Vec<norma.core.PartInput> = []
@@ -271,7 +260,6 @@ priv fn merge_bundle(w: Work, shard: norma.core.ShardNo, b: Bundle, purges: [nor
     ship(w, made, b.from)?
 }
 
-/// Cluster jobs read through the block cache's interface, and here that is plain object storage.
 priv fn tend(w: Work, shard: norma.core.ShardNo, seq: norma.core.Seq, parts: [norma.core.Part], table: norma.core.Paged<norma.core.Cluster>, space: str, task: norma.core.ClusterTask, first: norma.core.ClusterNo, busy: [norma.core.ClusterNo]) -> Outcome
     needs { norma.core.ObjectStore, norma.core.Timer, norma.core.VectorClusters, std.tasks.Tasks } fails { JobFailed }
 {
@@ -291,7 +279,6 @@ priv fn tend(w: Work, shard: norma.core.ShardNo, seq: norma.core.Seq, parts: [no
     o
 }
 
-/// All records of these blocks.
 priv fn whole_blocks(blocks: [u32]) -> norma.core.RecordSet {
     let s = norma.core.RecordSet.new()
     for b in blocks {
@@ -301,11 +288,9 @@ priv fn whole_blocks(blocks: [u32]) -> norma.core.RecordSet {
     s
 }
 
-/// The rows that each half of a moved group leaves out, by kind of part.
 priv struct Halves {
     stay_blocks: norma.core.RecordSet
     go_blocks: norma.core.RecordSet
-    /// Relations with an entry on a node that stays, and on one that goes.
     near: norma.core.RecordSet
     far: norma.core.RecordSet
 }
@@ -335,8 +320,6 @@ priv fn move_group(w: Work, shard: norma.core.ShardNo, to: norma.core.ShardNo, s
     o
 }
 
-/// Marks what one half leaves out of a part. `mine` and `other` are the records of the two halves, and
-/// `entries` and `others` the relations with an entry on a node of each.
 priv fn leave_out(kind: norma.core.PartKind, mine: norma.core.RecordSet, other: norma.core.RecordSet, entries: norma.core.RecordSet, others: norma.core.RecordSet, mut dead: norma.core.RecordSet) {
     let lists = kind is .AclColumn
     for r in other.to_vec() { if !lists || !entries.contains(r) { let _ = dead.insert(r) } }

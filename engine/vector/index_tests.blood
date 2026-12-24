@@ -226,3 +226,30 @@ test "a record index finds what a plain search finds" {
         } catch { norma.core.Damaged { .. } => false }
     }
 }
+
+test "clusters catch up within a few jobs after a fast load" {
+    provide { std.tasks.PoolTasks, norma.core.Timer.Sim(1) } {
+        for seed in 0u64..10 {
+            let t = std.tape.fresh(seed)
+            let shelf = norma.vector.lab.new_shelf()
+            defer norma.vector.lab.close_shelf(move shelf)
+            provide { norma.core.Blocks.Lab(shelf), norma.core.VectorClusters.Live } {
+                let l = norma.vector.lab.Lab.new(space_settings(17, .Cosine))
+                let rows = [norma.vector.lab.row(norma.core.RecNo.of(i), "v", some_vector(mut t, 17)) for i in 0u64..800]
+                l.view.clusters = norma.core.VectorClusters.found("v", rows[0..16].to_vec(), norma.core.ClusterNo.of(1), l.view.settings)?
+                l.next_cluster = 1 + l.view.clusters.len()
+                l.fold(shelf, rows, [])?
+                // Halving alone would need about a hundred.
+                let _ = l.settle(shelf, "v", 6)?
+                let table = load(l.view, l.view.settings.spaces[1])?
+                let all: u64 = 0
+                let crowded: u64 = 0
+                for n in table.live { all += n.to_u64(); if n > 16 { crowded += n.to_u64() } }
+                assert all == 800
+                assert table.clusters.len() > 50
+                assert crowded < 80
+                assert l.settle(shelf, "v", 200)? < 200
+            }
+        }
+    }
+}

@@ -181,8 +181,17 @@ pub shareable service PartBuilder {
 }
 
 /// Work that the clusters of a vector space need.
-@derive(Copy, Eq, Show, bind.Pack)
-pub enum ClusterTask { Split(ClusterNo), Dissolve(ClusterNo) }
+@derive(Eq, Show, bind.Pack)
+pub enum ClusterTask {
+    /// Files the records of these clusters anew, into at most `into` new ones.
+    Split { clusters: Vec<ClusterNo>, into: u32 },
+    Dissolve(Vec<ClusterNo>),
+}
+
+pub fn ClusterTask.clusters(t: ClusterTask) -> Vec<ClusterNo> { match t { .Split { clusters, .. } => clusters.clone(), .Dissolve(c) => c.clone() } }
+
+/// How many unused cluster numbers the job needs.
+pub fn ClusterTask.numbers(t: ClusterTask) -> u64 { match t { .Split { into, .. } => into.to_u64(), .Dissolve(_) => 0 } }
 
 /// A row of a cluster job's new parts, and where it was live when the job read it.
 @derive(Copy, Eq, Show, bind.Pack)
@@ -213,7 +222,7 @@ pub shareable service VectorClusters {
     fn found(space: str, rows: [Row], first: ClusterNo, settings: Settings) -> Vec<Cluster> fails { BuildError };
     /// Clusters to split or dissolve, most urgent first. Leaves out `busy` ones.
     fn plan(view: ShardView, space: str, busy: [ClusterNo]) -> Vec<ClusterTask> fails { IndexError };
-    /// `first` is the first of two unused cluster numbers. Nothing moves into `busy` clusters.
+    /// `first` is the first of `task.numbers()` unused cluster numbers. Nothing moves into `busy` clusters.
     fn run(view: ShardView, space: str, task: ClusterTask, first: ClusterNo, busy: [ClusterNo]) -> ClusterChange fails { IndexError };
 }
 

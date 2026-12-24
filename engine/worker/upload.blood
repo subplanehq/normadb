@@ -1,7 +1,5 @@
-/// Uploads of new objects by the worker process.
 namespace norma.worker
 
-/// Above this, an object goes up in several requests.
 priv const WHOLE_MAX: u64 = 67_108_864
 priv const PIECE: u64 = 33_554_432
 priv const TRIES: u64 = 6

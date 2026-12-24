@@ -24,7 +24,7 @@ priv struct Rec {
 priv struct World { recs: [Rec; 2], written: u8, job: bool, jobs: u8, merged: bool }
 
 @derive(Copy, Eq, Show)
-priv enum Act { Write { r: u64 }, Delete { r: u64 }, Fold, Split, Dissolve, Commit, Merge }
+priv enum Act { Write { r: u64 }, Delete { r: u64 }, Fold, Split, SplitAll, Dissolve, Commit, Merge }
 
 @derive(Copy, Eq)
 priv enum Flaw {
@@ -66,7 +66,7 @@ priv fn step(m: Index, w: World, a: Act) -> Option<World> {
                 n.recs[r].touched = w.job
             }
         }
-        .Split | .Dissolve => {
+        .Split | .SplitAll | .Dissolve => {
             if w.job || w.jobs == 2 { return .None }
             n.job = true
             for r in 0u64..2 { n.recs[r].read = w.recs[r].folded; n.recs[r].touched = false }
@@ -89,7 +89,7 @@ priv fn step(m: Index, w: World, a: Act) -> Option<World> {
     .Some(n)
 }
 
-priv const ACTS: [Act; 9] = [.Write { r: 0 }, .Write { r: 1 }, .Delete { r: 0 }, .Delete { r: 1 }, .Fold, .Split, .Dissolve, .Commit, .Merge]
+priv const ACTS: [Act; 10] = [.Write { r: 0 }, .Write { r: 1 }, .Delete { r: 0 }, .Delete { r: 1 }, .Fold, .Split, .SplitAll, .Dissolve, .Commit, .Merge]
 
 impl verify.Model<World, Act> for Index {
     fn init(_m: Self, mut out: Vec<World>) { out.push(fresh()) }
@@ -161,7 +161,7 @@ priv fn replay(shelf: Shared<Mutex<norma.vector.lab.Shelf>>, acts: [Act], forget
                 l.view.tail = []
                 l.view.tail_acls = norma.core.TailAcls.new()
             }
-            .Split | .Dissolve => {
+            .Split | .SplitAll | .Dissolve => {
                 l.touched = norma.core.RecordSet.new()
                 // The fullest cluster is split, and the emptiest one dissolved.
                 let best = l.view.clusters[0].no
@@ -171,10 +171,19 @@ priv fn replay(shelf: Shared<Mutex<norma.vector.lab.Shelf>>, acts: [Act], forget
                     let more = if a == .Split { table.live[i] >= most } else { table.live[i] < most }
                     if more { most = table.live[i]; best = table.clusters[i] }
                 }
-                busy = [best]
-                let task: norma.core.ClusterTask = if a == .Split { .Split(best) } else { .Dissolve(best) }
+                let task: norma.core.ClusterTask = match a {
+                    .Split => .Split { clusters: [best], into: 2 },
+                    // Every cluster with a record, but one stays open for folds.
+                    .SplitAll => {
+                        let some: Vec<norma.core.ClusterNo> = [table.clusters[i] for i in 0..table.clusters.len() if table.live[i] > 0]
+                        if some.is_empty() { some.push(best) }
+                        .Split { clusters: some, into: 4 }
+                    },
+                    _ => .Dissolve([best]),
+                }
+                busy = task.clusters()
                 job = .Some(norma.core.VectorClusters.run(l.view, "v", task, norma.core.ClusterNo.of(l.next_cluster), [])?)
-                l.next_cluster += 2
+                l.next_cluster += 4
                 w.job = true
             }
             .Commit => {

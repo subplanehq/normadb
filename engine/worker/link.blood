@@ -1,15 +1,11 @@
-/// Jobs between processes. The worker listens on a Unix socket in the node's directory, and the engine opens one
-/// connection per job. If either process dies, the connection drops, and the engine plans the job again.
 namespace norma.worker
 
 @derive(Eq, Show, bind.Pack)
 priv enum Answer { Done(Outcome), Failed(JobFailed) }
 
-/// Length and digest before each message.
 priv const HEAD: u64 = 24
 priv const MESSAGE_MAX: u64 = 268_435_456
 
-/// The bytes of one message.
 fn encode_message<T: bind.Pack>(x: T) -> Vec<u8> {
     let b: buf<u8> = std.buf.new()
     bind.Pack.pack(x, mut b)
@@ -22,7 +18,6 @@ fn encode_message<T: bind.Pack>(x: T) -> Vec<u8> {
     out
 }
 
-/// How long a whole message is, once its head is there.
 fn message_len(head: [u8]) -> Option<u64> fails { JobFailed } {
     if head.len() < HEAD { return .None }
     let r = std.bytes.Reader.new(head[0..8])
@@ -81,7 +76,6 @@ priv fn ask(path: str, w: Work) -> Outcome needs { std.sys.Unix, std.sys.Net, no
     match a { .Done(o) => o.clone(), .Failed(e) => fail e.clone() }
 }
 
-/// Sends jobs to the worker process that listens at `path`.
 pub layer Crew.Process(move path: str): Crew needs { std.sys.Net, norma.core.Timer } {
     fn run(w: Work) -> Outcome fails { JobFailed } { provide { std.sys.Unix.Live } { ask(path, w)? } }
 }
@@ -94,7 +88,6 @@ priv fn serve_one(fd: std.os.Fd) needs { std.sys.Net, norma.core.ObjectStore, no
     send_message(fd, encode_message(a))?
 }
 
-/// One of the worker's tasks: takes jobs from the listener, one at a time.
 priv fn take_jobs(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } {
     let pause: i64 = 1_000_000
     provide { std.sys.Unix.Live } {
@@ -102,7 +95,6 @@ priv fn take_jobs(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.
             let next = try std.sys.Unix.accept(listener)
             match move next {
                 .Ok(fd) => {
-                    // A failure here is the engine's to notice. It gets no answer and asks again.
                     let _ = try serve_one(fd)
                     std.sys.Net.close_quiet(move fd)
                     pause = 1_000_000
@@ -116,8 +108,6 @@ priv fn take_jobs(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.
     }
 }
 
-/// The worker role: runs up to `slots` jobs side by side until `stop` is set. It keeps nothing between jobs, so
-/// it may also be killed at any time.
 pub fn serve_jobs(path: str, slots: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Fs, norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } fails { std.sys.IoError } {
     // A socket that a killed worker left behind.
     let _ = try std.sys.Fs.remove(path)

@@ -202,7 +202,7 @@ pub fn Lab.settle(mut l: Lab, shelf: Shared<Mutex<Shelf>>, space: str, limit: u6
         if todo.len() == 0 { break }
         l.touched = norma.core.RecordSet.new()
         let c = norma.core.VectorClusters.run(l.view, space, todo[0], norma.core.ClusterNo.of(l.next_cluster), [])?
-        l.next_cluster += 2
+        l.next_cluster += todo[0].numbers()
         l.commit(shelf, c)
         done += 1
     }

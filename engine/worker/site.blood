@@ -1,8 +1,5 @@
-/// One namespace's background work, as the engine sees it: which jobs run, what waits to land, and what to do
-/// next. All of it is plain data and plain functions. The layer in `desk.blood` does the waiting.
 namespace norma.worker
 
-/// A job that was planned and hasn't landed. It holds its inputs until then.
 pub struct Claim {
     pub branch: norma.core.BranchNo
     pub reach: Reach
@@ -12,10 +9,8 @@ pub struct Claim {
     pub outcome: Option<Outcome>
 }
 
-/// A shard that is being split. Its groups are rewritten one by one, and land together.
 pub struct Moving { pub branch: norma.core.BranchNo, pub shard: norma.core.ShardNo, pub to: norma.core.ShardNo, pub staying: Vec<u32>, pub moving: Vec<u32> }
 
-/// A manifest that waits for the writer.
 pub struct Ready { pub commit: norma.core.JobCommit, pub nonces: Vec<norma.core.Id128>, pub made: Vec<norma.core.ObjectRef> }
 
 pub struct Site {
@@ -26,17 +21,12 @@ pub struct Site {
     pub claims: Vec<Claim>
     pub moving: Option<Moving>
     pub ready: Option<Ready>
-    /// Branches whose tail has to be folded whole.
     pub wants: Vec<norma.core.BranchNo>
-    /// When a branch was first seen with an unfolded tail.
     pub since: Vec<(norma.core.BranchNo, i64)>
-    /// Manifests whose clusters need no work.
     pub tidy: Vec<(norma.core.BranchNo, norma.core.ObjectRef)>
-    /// Uploads that nothing will refer to.
     pub discard: Vec<norma.core.ObjectRef>
     pub next_job: u64
     pub next_cluster: u64
-    /// A task is reading a manifest, or making one. A second one would only repeat it.
     pub loading: bool
     pub settling: bool
     /// Folds since the clusters were last looked at. Work on clusters has to wait for a pause between folds, so
@@ -61,7 +51,6 @@ fn Site.branch(s: Site, no: norma.core.BranchNo) -> Option<norma.core.Branch> {
     .None
 }
 
-/// Drops claims that `keep` refuses. A running job isn't told; its result is ignored.
 fn Site.drop_claims(mut s: Site, keep: view Claim -> bool) {
     let lost: Vec<norma.core.Id128> = []
     let split = false
@@ -83,14 +72,12 @@ fn Site.unready(mut s: Site) {
     s.ready = .None
 }
 
-/// Takes in a root that is known to be applied, with its rows in place.
 pub fn Site.observe(mut s: Site, root: norma.core.Root, now: i64) {
     let anew = root.epoch != s.root.epoch
     s.root = root.clone()
     s.next_job = std.num.max(s.next_job, root.counters.next_job)
     s.next_cluster = std.num.max(s.next_cluster, root.counters.next_cluster)
     if anew { s.drop_claims({ _ => false }) }
-    // Did the waiting manifest land?
     let landed: Vec<norma.core.Id128> = []
     let refused: Vec<norma.core.Id128> = []
     let again = false
@@ -128,7 +115,6 @@ pub fn Site.observe(mut s: Site, root: norma.core.Root, now: i64) {
 
 pub fn Site.want(mut s: Site, b: norma.core.BranchNo) { if !s.wants.contains(b) { s.wants.push(b) } }
 
-/// A branch whose manifest has to be read before anything can be planned for it.
 pub fn Site.to_load(s: Site) -> Option<norma.core.Branch> {
     for b in s.branches() {
         let there = false
@@ -150,7 +136,6 @@ fn Site.manifest_of(s: Site, b: norma.core.Branch) -> Option<Loaded> {
     .None
 }
 
-/// Whether a job may start on this branch beside everything that is claimed there.
 fn Site.fits(s: Site, b: norma.core.BranchNo, new: Reach, inputs: [norma.core.ObjectId]) -> bool {
     if s.moving is .Some(m) { if m.branch == b && !may_join(new, .Move { shard: m.shard.n }) { return false } }
     for c in s.claims {
@@ -173,7 +158,6 @@ fn Site.claim(mut s: Site, b: norma.core.BranchNo, reach: Reach, move task: Task
     work
 }
 
-/// The next fold, if one is due.
 pub fn Site.plan_fold(mut s: Site, now: i64, nonce: norma.core.Id128) -> Option<Work> {
     if s.yielding && s.wants.is_empty() { return .None }
     let order = s.wants.clone()
@@ -185,7 +169,7 @@ pub fn Site.plan_fold(mut s: Site, now: i64, nonce: norma.core.Id128) -> Option<
         let .Some(l) = s.manifest_of(b) else { continue }
         if s.must_hold(no, l) { continue }
         let busy: Vec<ShardCluster> = []
-        for c in s.claims { if c.branch == no { if c.reach is .Tend { shard, cluster } { busy.push(ShardCluster { shard: norma.core.ShardNo { n: shard }, no: norma.core.ClusterNo.of(cluster) }) } } }
+        for c in s.claims { if c.branch == no { if c.work.task is .Tend { shard, busy: taken, .. } { for x in taken { busy.push(ShardCluster { shard, no: x }) } } } }
         if !has_open_cluster(l, busy) { continue }
         let entries: Vec<norma.core.TailEntry> = []
         let rows: u64 = 0
@@ -240,9 +224,8 @@ fn Site.must_hold(s: Site, no: norma.core.BranchNo, l: Loaded) -> bool {
     m.branch == no && s.unmoved(m, l).len() <= 2
 }
 
-/// Groups of the shard that no job has rewritten or is rewriting.
 fn Site.unmoved(s: Site, m: Moving, l: Loaded) -> Vec<Group> {
-    [g.clone() for g in groups(l.parts) if g.shard == m.shard && !s.taken(m.branch, g)]
+    [g.clone() for g in groups(l.parts, l.m.records) if g.shard == m.shard && !s.taken(m.branch, g)]
 }
 
 fn Site.taken(s: Site, b: norma.core.BranchNo, g: Group) -> bool {
@@ -250,11 +233,10 @@ fn Site.taken(s: Site, b: norma.core.BranchNo, g: Group) -> bool {
     false
 }
 
-/// The next split of a shard or merge of parts.
 pub fn Site.plan_heavy(mut s: Site, nonce: norma.core.Id128) -> Option<Work> {
     for b in s.branches() {
         let .Some(l) = s.manifest_of(b) else { continue }
-        let all = groups(l.parts)
+        let all = groups(l.parts, l.m.records)
         if s.moving is .None {
             let m = crowded(b.no, l, all, s.tempo)
             if m is .Some(x) { if s.fits(b.no, .Move { shard: x.shard.n }, []) { s.moving = m } }
@@ -283,13 +265,12 @@ pub fn Site.plan_heavy(mut s: Site, nonce: norma.core.Id128) -> Option<Work> {
 
 fn Site.fits_move(s: Site, b: norma.core.BranchNo, m: Moving, g: Group) -> bool { s.fits(b, .Move { shard: m.shard.n }, part_ids(g.parts)) }
 
-/// A shard with too many records, and how to split it.
 priv fn crowded(b: norma.core.BranchNo, l: Loaded, all: [Group], t: Tempo) -> Option<Moving> {
     let shards = norma.core.shard_count(l.places)
     if shards.to_u64() >= norma.core.SHARDS_MAX { return .None }
     for n in 0u16..shards {
         let rows: u64 = 0
-        for g in all { if g.shard.n == n { for p in g.parts { if p.kind is .Records { rows += p.rows - std.num.min(p.rows, p.hidden) } } } }
+        for g in all { if g.shard.n == n { if g.lane is .Main { rows += g.rows - g.hidden } } }
         if rows <= t.shard_rows { continue }
         let staying: Vec<u32> = []
         let moving: Vec<u32> = []
@@ -299,12 +280,10 @@ priv fn crowded(b: norma.core.BranchNo, l: Loaded, all: [Group], t: Tempo) -> Op
     .None
 }
 
-/// A shard and space whose clusters may need work.
 pub struct Look { pub branch: norma.core.BranchNo, pub at: norma.core.ObjectRef, pub shard: norma.core.ShardNo, pub space: str, pub parts: Vec<norma.core.Part>, pub clusters: norma.core.Paged<norma.core.Cluster>, pub seq: norma.core.Seq }
 
 priv const FOLDS_BEFORE_LOOK: u32 = 8
 
-/// Shards and spaces to ask the vector area about, for one branch.
 pub fn Site.to_tend(mut s: Site) -> Vec<Look> {
     let waiting = false
     for b in s.branches() {
@@ -315,7 +294,7 @@ pub fn Site.to_tend(mut s: Site) -> Vec<Look> {
         let .Some(l) = s.manifest_of(b) else { continue }
         let out: Vec<Look> = []
         for n in 0u16..norma.core.shard_count(l.places) {
-            if !s.fits(b.no, .Tend { shard: n, cluster: 0 }, []) { continue }
+            if !s.fits(b.no, .Tend { shard: n }, []) { continue }
             for space in s.root.settings.spaces {
                 if !(space.kind is .Dense) { continue }
                 let shard = norma.core.ShardNo { n }
@@ -323,23 +302,21 @@ pub fn Site.to_tend(mut s: Site) -> Vec<Look> {
             }
         }
         if !out.is_empty() { return out }
-        for c in s.claims { if c.branch == b.no && c.reach is .Fold { waiting = true } }
+        if s.moving is .None { for c in s.claims { if c.branch == b.no { waiting = true } } }
     }
     s.yielding = waiting && s.folds >= FOLDS_BEFORE_LOOK
     []
 }
 
-/// Starts work on a cluster, if nothing changed since the look.
 pub fn Site.plan_tend(mut s: Site, look: Look, task: norma.core.ClusterTask, nonce: norma.core.Id128) -> Option<Work> {
     let .Some(b) = s.branch(look.branch) else { return .None }
-    let no = match task { .Split(c) => c, .Dissolve(c) => c }
-    let reach = Reach.Tend { shard: look.shard.n, cluster: no.n }
+    let reach = Reach.Tend { shard: look.shard.n }
     let codes: Vec<norma.core.ObjectId> = [p.object.id for p in look.parts if p.kind is .VectorCodes]
     if b.manifest != .Some(look.at) || !s.fits(b.no, reach, codes) { return .None }
     s.looked()
     let first = norma.core.ClusterNo.of(s.next_cluster)
-    s.next_cluster += 2
-    .Some(s.claim(b.no, reach, .Tend { shard: look.shard, seq: look.seq, parts: look.parts.clone(), clusters: look.clusters.clone(), space: look.space.clone(), task, first, busy: [no] }, nonce))
+    s.next_cluster += task.numbers()
+    .Some(s.claim(b.no, reach, .Tend { shard: look.shard, seq: look.seq, parts: look.parts.clone(), clusters: look.clusters.clone(), space: look.space.clone(), task: task.clone(), first, busy: task.clusters() }, nonce))
 }
 
 fn Site.looked(mut s: Site) { s.folds = 0; s.yielding = false }
@@ -350,7 +327,6 @@ pub fn Site.no_tending(mut s: Site, b: norma.core.BranchNo, at: norma.core.Objec
     s.tidy.push((b, at))
 }
 
-/// Notes the end of a run. `None` is a failure, after which the namespace pauses for longer each time.
 pub fn Site.finish(mut s: Site, nonce: norma.core.Id128, o: Option<Outcome>, now: i64) {
     match o {
         .Some(x) => {
@@ -358,7 +334,6 @@ pub fn Site.finish(mut s: Site, nonce: norma.core.Id128, o: Option<Outcome>, now
             let idle: Option<norma.core.BranchNo> = .None
             for c in mut s.claims {
                 if c.work.nonce != nonce { continue }
-                // A cluster job may find that there is nothing to do.
                 if c.reach is .Tend { .. } && x.parts.is_empty() && x.begin.is_empty() && x.end.is_empty() { idle = .Some(c.branch) }
                 c.outcome = .Some(x.clone())
             }
@@ -375,10 +350,8 @@ pub fn Site.finish(mut s: Site, nonce: norma.core.Id128, o: Option<Outcome>, now
     }
 }
 
-/// Outcomes to turn into the next manifest.
 pub struct Landing { pub branch: norma.core.Branch, pub loaded: Loaded, pub root: norma.core.Root, pub jobs: Vec<Finished>, pub started: norma.core.Seq, pub nonces: Vec<norma.core.Id128> }
 
-/// What can land next, folds first. One manifest waits at a time.
 pub fn Site.to_settle(s: Site) -> Option<Landing> {
     if s.ready is .Some(_) { return .None }
     let order: Vec<u64> = [i for i in 0..s.claims.len() if s.claims[i].reach is .Fold]
@@ -412,7 +385,6 @@ pub fn Site.to_settle(s: Site) -> Option<Landing> {
     .None
 }
 
-/// Offers a manifest to the writer, unless the branch moved on meanwhile. Then its jobs settle again.
 pub fn Site.offer(mut s: Site, l: Landing, manifest: norma.core.ObjectRef, made: Vec<norma.core.ObjectRef>) {
     let still = s.ready is .None && s.branch(l.branch.no) is .Some(_)
     if s.branch(l.branch.no) is .Some(b) { if b.manifest != l.loaded.at { still = false } }
@@ -429,7 +401,7 @@ pub fn Site.offer(mut s: Site, l: Landing, manifest: norma.core.ObjectRef, made:
                 for c in j.outcome.begin { next_cluster = std.num.max(next_cluster, c.no.n + 1) }
                 let _ = first
             },
-            .Tend { first, .. } => { next_cluster = std.num.max(next_cluster, first.n + 2) },
+            .Tend { first, task, .. } => { next_cluster = std.num.max(next_cluster, first.n + task.numbers()) },
             _ => {},
         }
     }
@@ -439,7 +411,6 @@ pub fn Site.offer(mut s: Site, l: Landing, manifest: norma.core.ObjectRef, made:
     })
 }
 
-/// Everything that clean-up must leave alone for these jobs.
 pub fn Site.pending(s: Site) -> Vec<norma.core.ObjectId> {
     let out: Vec<norma.core.ObjectId> = []
     for c in s.claims {

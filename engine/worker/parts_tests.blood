@@ -1,7 +1,5 @@
-/// Record parts and key indexes against a plain list of rows.
 namespace norma.worker
 
-/// Objects in memory, behind the interface of the block cache.
 shareable service Shelf { fn put(id: norma.core.ObjectId, bytes: [u8]); }
 
 layer Shelf.Memory(): Shelf, norma.core.Blocks {
@@ -24,7 +22,6 @@ priv fn object(n: u64) -> norma.core.ObjectId { norma.core.ObjectId { epoch: nor
 
 priv const S: norma.core.ShardNo = norma.core.ShardNo { n: 3 }
 
-/// A row for record `n`. `size` pads it, so that blocks fill up.
 priv fn sample(mut t: std.Tape, n: u64, size: u64) -> norma.core.Row {
     let id = norma.core.PublicId.of("Thing", "k$n")
     let r = if t.pick(4) == 0 { norma.core.Record.passage(id, "x".repeat(t.pick(size + 1))) } else { norma.core.Record.entity(id) }
@@ -67,7 +64,6 @@ priv fn input(p: norma.core.Part, dead: [norma.core.RecNo]) -> norma.core.PartIn
 }
 
 priv fn merges_like_a_build(mut t: std.Tape) -> bool needs { Shelf, norma.core.Blocks } fails { norma.core.IndexError, norma.core.Damaged } {
-    // Two parts whose records are interleaved, as after two folds.
     let size = [4u64, 400, 20_000][t.pick(3)]
     let all = draw_rows(mut t, 0, t.pick(60), size)
     let a: Vec<norma.core.Row> = []
@@ -84,7 +80,6 @@ priv fn merges_like_a_build(mut t: std.Tape) -> bool needs { Shelf, norma.core.B
     let direct = shelve(build_records(S, live), 4)
     if merged.len() != direct.len() { return false }
     if merged.is_empty() { return true }
-    // A merge has to give the very bytes that a build gives.
     merged[0].object.digest == direct[0].object.digest
         && all_rows(input(merged[0], [])?)? == live
 }
@@ -95,7 +90,6 @@ test "rows come back from a part, merged or not" (seed: u64) {
 
 priv fn finds_like_a_list(mut t: std.Tape) -> bool needs { Shelf, norma.core.Blocks, std.tasks.Tasks } fails { norma.core.IndexError, norma.core.Damaged } {
     let old = draw_rows(mut t, 0, 5 + t.pick(60), 300)
-    // Some records get a newer row in a second part, and some in the tail.
     let new: Vec<norma.core.Row> = []
     let tail: Vec<norma.core.Row> = []
     let truth: Map<norma.core.RecNo, norma.core.Row> = Map.new()
@@ -186,4 +180,73 @@ test "a record that is live in two parts is refused" {
         let d = input(shelve(build_keys(S, rows), 4)[0], [])?
         assert (try merge_keys(S, [c, d])) is .Err(_)
     }
+}
+
+priv fn counted(job: u64, rows: u64, hidden: u64) -> norma.core.Part {
+    let id = norma.core.PublicId.of("Thing", "k")
+    let row = norma.core.Row { rec: norma.core.RecNo.of(job), id, type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 1 }, record: .Some(norma.core.Record.entity(id)) }
+    let (p, _) = seal_part(build_records(S, [row])[0], object(job), norma.core.JobNo { n: job })
+    p.rows = rows
+    p.hidden = hidden
+    p
+}
+
+test "a group is rewritten for its own dead rows, not for those of others" {
+    let spread = groups([counted(1, 100_000, 5_000), counted(2, 10_000, 5_000), counted(3, 10_000, 5_000)], 115_000)
+    assert pick_merge(spread, Tempo {}, { _ => true }).is_empty()
+    let half = groups([counted(1, 10_000, 5_000)], 5_000)
+    assert pick_merge(half, Tempo {}, { _ => true }) == [0u64]
+}
+
+shareable service Asked { fn times() -> u64; }
+
+layer OneObject(body: Vec<u8>): norma.core.ObjectStore, Asked {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn times() -> u64 { n.load(.SeqCst) }
+    fn get(_key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        let _ = n.fetch_add(1, .SeqCst)
+        let part = match range { .From { start, len } => body.slice(start, std.num.min(start + len, body.len())), _ => body.clone() }
+        norma.core.Object { etag: "e", size: body.len(), body: part }
+    }
+    fn put(_key: str, _body: [u8], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Refused }
+    fn get_if_changed(_key: str, _etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } { .None }
+    fn head(_key: str) -> norma.core.Meta fails { norma.core.StoreError } { fail .Missing }
+    fn delete(_key: str) fails { norma.core.StoreError } {}
+    fn list(_prefix: str, _after: str, _limit: u64) -> norma.core.Listing fails { norma.core.StoreError } { fail .Refused }
+    fn start_upload(_key: str) -> str fails { norma.core.StoreError } { fail .Refused }
+    fn put_part(_key: str, _upload: str, _number: u64, _body: [u8]) -> str fails { norma.core.StoreError } { fail .Refused }
+    fn finish_upload(_key: str, _upload: str, _parts: [str], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } { fail .Refused }
+    fn abort_upload(_key: str, _upload: str) fails { norma.core.StoreError } {}
+    fn list_uploads(_prefix: str, _after: Option<norma.core.Upload>, _limit: u64) -> norma.core.Uploads fails { norma.core.StoreError } { fail .Refused }
+    fn bucket_info() -> norma.core.BucketInfo fails { norma.core.StoreError } { fail .Refused }
+}
+
+test "reading ahead returns the right bytes, with few requests for rising sections" {
+    let body: Vec<u8> = Vec.with_capacity(20_000_000)
+    let rng = std.rand.seeded(5)
+    while body.len() < 20_000_000 { body.push_u64_le(rng.next()) }
+    let r = norma.core.ObjectRef.of(object(1), body)
+    provide { OneObject(body.clone()), norma.core.Blocks.Ahead } {
+        read_all(r, body)?
+    }
+}
+
+priv fn read_all(r: norma.core.ObjectRef, body: [u8]) needs { norma.core.Blocks, Asked } fails { norma.core.IndexError } {
+    let size: u64 = 16_000
+    for i in 0..body.len() / size { reads_like(r, body, i * size, size)? }
+    assert Asked.times() < 8
+    let rng = std.rand.seeded(6)
+    for _ in 0u64..50 { let len = rng.below(400_000); reads_like(r, body, rng.below(body.len() - len), len)? }
+    let wrong = norma.core.Section { at: 5, len: 10, crc: 1 }
+    let bad = try norma.core.Blocks.section("n", r, wrong)
+    let refused = match move bad { .Ok(b) => { Shared.release(move b); false }, .Err(_) => true }
+    assert refused
+}
+
+priv fn reads_like(r: norma.core.ObjectRef, body: [u8], at: u64, len: u64) needs { norma.core.Blocks } fails { norma.core.IndexError } {
+    let want = body[at..at + len]
+    let got = norma.core.Blocks.section("n", r, norma.core.Section { at, len, crc: std.hash.crc32(want) })?
+    let same = got.with { b => b.view_of() == want }
+    Shared.release(move got)
+    assert same
 }

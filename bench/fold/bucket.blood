@@ -1,13 +1,12 @@
-/// A bucket in memory whose requests take as long as real ones.
 namespace norma.bench.fold
 
 shareable service Drawer {
     fn keep(key: str, body: [u8]) -> bool;
     fn look(key: str) -> Option<Vec<u8>>;
     fn slice(key: str, at: u64, len: u64) -> Option<Vec<u8>>;
+    fn size(key: str) -> Option<u64>;
     fn lose(key: str);
     fn name() -> u64;
-    /// Requests and bytes written so far.
     fn sent() -> (u64, u64);
 }
 
@@ -26,27 +25,24 @@ layer Drawer.Memory(): Drawer {
     fn slice(key: str, at: u64, len: u64) -> Option<Vec<u8>> {
         all.with_mutex { m => match m.get_view(key) { .Some(b) => if at > b.len() || len > b.len() - at { .None } else { .Some(b.slice(at, at + len)) }, .None => .None } }
     }
+    fn size(key: str) -> Option<u64> { all.with_mutex { m => match m.get_view(key) { .Some(b) => .Some(b.len()), .None => .None } } }
     fn lose(key: str) { all.with_mutex { m => let _ = m.remove(key) } }
     fn name() -> u64 { names.fetch_add(1, .Relaxed) }
     fn sent() -> (u64, u64) { (puts.load(.Relaxed), bytes.load(.Relaxed)) }
 }
 
-/// `wait_ns` before each answer, and one more second per 200 MB.
 layer Bucket(wait_ns: i64): norma.core.ObjectStore needs { Drawer, norma.core.Timer } {
     fn put(key: str, body: [u8], _cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
         norma.core.Timer.sleep_ns(wait_ns + body.len().to_i64() * 5)
         if !Drawer.keep(key, body) { fail .Refused }
         "e"
     }
-    fn get(key: str, _range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
-        match move Drawer.look(key) {
-            .Some(b) => {
-                let size = b.len()
-                norma.core.Timer.sleep_ns(wait_ns / 2 + size.to_i64() * 5)
-                norma.core.Object { etag: "e", body: b, size }
-            },
-            .None => fail .Missing,
-        }
+    fn get(key: str, range: norma.core.ByteRange) -> norma.core.Object fails { norma.core.StoreError } {
+        let .Some(size) = Drawer.size(key) else { fail .Missing }
+        let got = match range { .From { start, len } => Drawer.slice(key, start, std.num.min(len, size - std.num.min(start, size))), _ => Drawer.look(key) }
+        let .Some(body) = got else { fail .Refused }
+        norma.core.Timer.sleep_ns(wait_ns / 2 + body.len().to_i64() * 5)
+        norma.core.Object { etag: "e", body, size }
     }
     fn get_if_changed(_key: str, _etag: str) -> Option<norma.core.Object> fails { norma.core.StoreError } { .None }
     fn head(key: str) -> norma.core.Meta fails { norma.core.StoreError } {
@@ -71,7 +67,6 @@ layer Bucket(wait_ns: i64): norma.core.ObjectStore needs { Drawer, norma.core.Ti
     fn bucket_info() -> norma.core.BucketInfo fails { norma.core.StoreError } { norma.core.BucketInfo { versioning: .Off, object_lock: false } }
 }
 
-/// A warm cache: reads cost nothing.
 layer Warm(): norma.core.Blocks needs { Drawer } {
     fn section(ns: str, object: norma.core.ObjectRef, s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } {
         match move Drawer.slice(object.id.key(ns), s.at, s.len) { .Some(b) => Shared.new(move b), .None => fail .Store(.Missing) }
@@ -93,8 +88,7 @@ layer Uploads(wait_ns: i64): norma.core.WriterUploads needs { Drawer, norma.core
     fn pending(_ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } { [] }
 }
 
-/// Parts of every area on main. Text kinds are left out until that area lands.
-layer Builders(): norma.core.PartBuilder needs { std.tasks.Tasks } {
+layer Builders(): norma.core.PartBuilder needs { std.tasks.Tasks, norma.core.Timer } {
     fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
         match kind {
             .Records => norma.worker.build_records(shard, rows),
@@ -102,7 +96,7 @@ layer Builders(): norma.core.PartBuilder needs { std.tasks.Tasks } {
             .RelationsOut | .RelationsIn => norma.graph.build(kind, shard, rows)?,
             .AclColumn => norma.permissions.build(shard, rows),
             .VectorCodes | .VectorMiddle | .VectorExact => norma.vector.build(kind, shard, rows, clusters, settings)?,
-            .Text | .Sparse | .Tokens | .Filters => [],
+            .Text | .Sparse | .Tokens | .Filters => norma.text.build(kind, shard, rows, settings, norma.core.Timer.random())?,
         }
     }
     fn merge(kind: norma.core.PartKind, shard: norma.core.ShardNo, inputs: [norma.core.PartInput], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
@@ -112,7 +106,7 @@ layer Builders(): norma.core.PartBuilder needs { std.tasks.Tasks } {
             .RelationsOut | .RelationsIn => norma.graph.merge_parts(kind, shard, inputs)?,
             .AclColumn => norma.permissions.merge(shard, inputs)?,
             .VectorCodes | .VectorMiddle | .VectorExact => norma.vector.merge(kind, shard, inputs, settings)?,
-            .Text | .Sparse | .Tokens | .Filters => [],
+            .Text | .Sparse | .Tokens | .Filters => norma.text.merge(kind, shard, inputs)?,
         }
     }
     fn filed(kind: norma.core.PartKind, input: norma.core.PartInput) -> Vec<norma.core.Filed> fails { norma.core.BuildError } { norma.graph.filed(kind, input)? }

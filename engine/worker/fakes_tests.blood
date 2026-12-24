@@ -1,8 +1,6 @@
-/// Stand-ins for the other areas: storage in memory, and builders whose parts are plain lists.
 namespace norma.worker
 
 shareable service Drawer {
-    /// False if the name is taken.
     fn keep(key: str, body: [u8]) -> bool;
     fn look(key: str) -> Option<Vec<u8>>;
     fn lose(key: str);
@@ -69,7 +67,6 @@ layer Uploads(): norma.core.WriterUploads needs { Drawer } {
     fn pending(_ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } { [] }
 }
 
-/// A row of a list part: a record, and its cluster, node or access list.
 @derive(Copy, Eq, Ord, Show, bind.Pack)
 struct Item { rec: u64, under: u64 }
 
@@ -131,7 +128,6 @@ layer Builder(): norma.core.PartBuilder {
     }
 }
 
-/// Live entries of a shard's clusters, with the job of their part.
 priv fn entries(v: norma.core.ShardView) -> Vec<(Item, norma.core.JobNo)> needs { norma.core.Blocks } fails { norma.core.IndexError } {
     let out: Vec<(Item, norma.core.JobNo)> = []
     for p in v.parts {
@@ -146,18 +142,17 @@ priv fn entries(v: norma.core.ShardView) -> Vec<(Item, norma.core.JobNo)> needs 
 
 priv fn begin(no: u64) -> norma.core.Cluster { norma.core.Cluster { no: norma.core.ClusterNo.of(no), space: "v", centre: [1.0], live: 0 } }
 
-/// Splits a cluster of more than eight, by odd and even, and also moves one vector of another cluster.
 layer Clusters(): norma.core.VectorClusters needs { norma.core.Blocks } {
     fn found(_space: str, rows: [norma.core.Row], first: norma.core.ClusterNo, _settings: norma.core.Settings) -> Vec<norma.core.Cluster> fails { norma.core.BuildError } {
         if rows.is_empty() { [] } else { [begin(first.n), begin(first.n + 1)] }
     }
     fn plan(v: norma.core.ShardView, _space: str, _busy: [norma.core.ClusterNo]) -> Vec<norma.core.ClusterTask> fails { norma.core.IndexError } {
         let all = entries(v)?
-        for c in v.clusters { let n: u64 = 0; for x in all { if x.0.under == c.no.n { n += 1 } }; if n > 8 { return [.Split(c.no)] } }
+        for c in v.clusters { let n: u64 = 0; for x in all { if x.0.under == c.no.n { n += 1 } }; if n > 8 { return [.Split { clusters: [c.no], into: 2 }] } }
         []
     }
     fn run(v: norma.core.ShardView, _space: str, task: norma.core.ClusterTask, first: norma.core.ClusterNo, _busy: [norma.core.ClusterNo]) -> norma.core.ClusterChange fails { norma.core.IndexError } {
-        let no: norma.core.ClusterNo = match task { .Split(c) => c, .Dissolve(c) => c }
+        let no = task.clusters()[0]
         let items: Vec<Item> = []
         let moved: Vec<norma.core.Moved> = []
         let extra = false

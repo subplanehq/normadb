@@ -1,15 +1,9 @@
-/// Runs the background jobs of all namespaces that this engine writes: `norma.core.Jobs.Live`.
-///
-/// The writer talks to [[norma.core.Jobs]] and never waits. The work happens in [[Desk]]'s `step`, which the
-/// program calls in a loop from a few tasks.
 namespace norma.worker
 
-/// Whoever runs jobs. The worker process does it behind a socket, and tests do it in place.
 pub shareable service Crew {
     fn run(w: Work) -> Outcome fails { JobFailed };
 }
 
-/// Runs jobs right here. For tests, and for a program with a single process.
 pub layer Crew.Here: Crew needs { norma.core.ObjectStore, norma.core.Timer, norma.core.PartBuilder, norma.core.VectorClusters, std.tasks.Tasks } {
     fn run(w: Work) -> Outcome fails { JobFailed } { run_work(w)? }
 }
@@ -19,16 +13,11 @@ pub enum Role {
     /// Folds, and new manifests for finished jobs. At least one task has to do only this, so that a long merge
     /// never holds up writes.
     Light,
-    /// Everything.
     Heavy,
 }
 
-/// The engine's side of the background work.
 pub shareable service Desk {
-    /// Does one thing, and waits for it. False if there is nothing to do for now, so wait a little. Each call
-    /// may run in a task of its own.
     fn step(role: Role) -> bool;
-    /// For logs and tests: failures since the start, and the last one.
     fn trouble() -> (u64, str);
 }
 
@@ -43,7 +32,6 @@ priv enum Todo {
     Discard { ns: str, made: Vec<norma.core.ObjectRef> },
 }
 
-/// The first thing that any namespace needs, starting with another one each time.
 priv fn Office.next(mut o: Office, role: Role, now: i64, nonce: norma.core.Id128) -> Todo {
     let n = o.sites.len()
     if n == 0 { return .Nothing }
@@ -67,6 +55,8 @@ priv fn next_for(mut s: Site, role: Role, now: i64, nonce: norma.core.Id128) -> 
     // Clusters come before merges, because they would otherwise wait behind them for ever.
     let looks = s.to_tend()
     if !looks.is_empty() { return .Look { ns: s.ns.clone(), settings: s.root.settings.clone(), looks } }
+    // A merge now would hold up the clusters for longer than the fold they wait for.
+    if s.yielding { return .Nothing }
     match s.plan_heavy(nonce) { .Some(w) => .Run(w.clone()), .None => .Nothing }
 }
 
@@ -84,20 +74,17 @@ priv fn Office.fail(mut o: Office, ns: str, why: str, now: i64) {
     }
 }
 
-/// Runs a job and checks what came back.
 priv fn run_checked(w: Work) -> Outcome needs { Crew, norma.core.ObjectStore, std.tasks.Tasks } fails { JobFailed } {
     let o = Crew.run(w)?
     check_outcome(w, o)?
     o
 }
 
-/// Makes and stores the next manifest. `made` lists what was stored, even after a failure.
 priv fn land(ns: str, l: Landing, mut made: Vec<norma.core.ObjectRef>) -> norma.core.ObjectRef needs { norma.core.Blocks, norma.core.WriterUploads, norma.core.Timer, std.tasks.Tasks } fails { JobFailed } {
     let m = settle(ns, l.root, l.branch, l.loaded, l.jobs, mut made)?
     put_object(ns, norma.core.encode_object(.Manifest, m), mut made)?
 }
 
-/// The most urgent cluster of these shards and spaces.
 priv fn look_around(ns: str, settings: norma.core.Settings, looks: Vec<Look>) -> Option<(u64, norma.core.ClusterTask)> needs { norma.core.Blocks, norma.core.VectorClusters } fails { JobFailed } {
     let clusters = cached_rows(ns, looks[0].clusters)?
     for i in 0..looks.len() {
@@ -107,7 +94,7 @@ priv fn look_around(ns: str, settings: norma.core.Settings, looks: Vec<Look>) ->
             clusters: [c.clone() for c in clusters if c.shard == x.shard], tail: [], blocks: [], tail_acls: norma.core.TailAcls.new(),
         }
         let tasks = norma.core.VectorClusters.plan(v, x.space, []) catch { e => fail failed("can't look at clusters: $e") }
-        if !tasks.is_empty() { return .Some((i, tasks[0])) }
+        if !tasks.is_empty() { return .Some((i, tasks[0].clone())) }
     }
     .None
 }
@@ -198,7 +185,6 @@ pub layer norma.core.Jobs.Live(tempo: Tempo): norma.core.Jobs, Desk needs { Crew
                         .Ok(found) => {
                             if o.site(ns) is .Some(i) {
                                 if found is .Some((at, task)) { go = o.sites[i].plan_tend(looks[at], task, nonce) }
-                                // Not tidy, but the cluster can't be claimed now. Any new manifest brings another look.
                                 if go is .None { o.sites[i].no_tending(looks[0].branch, looks[0].at) }
                             }
                         },

@@ -5,14 +5,12 @@
 /// failing to write it, only means that a bad request gets another try, so no request fails for it.
 namespace norma.supervisor
 
-/// Requests past this many in flight run without a note.
 pub const SLOTS: u64 = 1024
 priv const SLOT: u64 = 24
 priv const HEAD: u64 = 16
 priv const RUNNING_MAGIC: u64 = 0x3130_6e75_726d_726e
 priv const CRASHES_MAGIC: u64 = 0x3130_6873_7263_726e
 
-/// A pass for one running request. Hand it back to `leave`.
 @derive(Copy, Eq, std.Show)
 pub struct Ticket { pub print: Fingerprint, pub slot: Option<u64> }
 
@@ -20,9 +18,7 @@ pub struct Ticket { pub print: Fingerprint, pub slot: Option<u64> }
 pub enum Gate { Open { ticket: Ticket }, Busy, Refused }
 
 pub shareable service Notes {
-    /// Ask before the request does any work. `Busy` is a "try again soon".
     fn enter(print: Fingerprint) -> Gate;
-    /// The request ended, with any answer.
     fn leave(ticket: Ticket);
 }
 
@@ -47,7 +43,6 @@ priv fn slot_bytes(print: Fingerprint) -> Vec<u8> {
     w.into_vec()
 }
 
-/// The run number and the requests that `bytes` says were running. Damaged slots are skipped.
 fn read_running(bytes: [u8]) -> Option<(u64, Vec<Fingerprint>)> {
     let r = std.bytes.Reader.new(bytes)
     let .Some(magic) = r.u64_le() else { return .None }
@@ -74,7 +69,6 @@ fn write_ledger(l: Ledger, run: u64) -> Vec<u8> {
     w.into_vec()
 }
 
-/// The ledger and the last run it has counted.
 fn read_ledger(bytes: [u8]) -> Option<(Ledger, u64)> {
     if bytes.len() < 24 || (bytes.len() - 24) % 20 != 0 { return .None }
     let body = bytes[..bytes.len() - 8]
@@ -96,7 +90,6 @@ priv fn read_or_empty(path: str) -> Vec<u8> needs { std.sys.Fs } {
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
 }
 
-/// Replaces the ledger in one step. A failure keeps the old one.
 priv fn save(dir: str, l: Ledger, run: u64) needs { std.sys.Fs } {
     let tmp = std.path.join(dir, "crashes.new")
     try {
@@ -105,7 +98,6 @@ priv fn save(dir: str, l: Ledger, run: u64) needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => {} }
 }
 
-/// Counts the requests that ran during a crash, and starts a new run.
 priv fn begin(dir: str, after_crash: bool) -> Board needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let (ledger, counted) = read_ledger(read_or_empty(crashes_path(dir))) ?? (Ledger.new(), 0)
@@ -137,7 +129,6 @@ priv fn put_slot(fd: std.os.Fd, slot: u64, bytes: [u8]) needs { std.sys.Fs } {
     try { let _ = std.sys.Fs.write_at(fd, HEAD + slot * SLOT, bytes)? } catch { std.sys.IoError { .. } => {} }
 }
 
-/// Notes kept in `dir`. `after_crash` says that the last run ended without being asked to.
 pub layer Notes.Files(move dir: str, after_crash: bool): Notes needs { std.sys.Fs } fails { std.sys.IoError } {
     let board: Shared<Mutex<Board>> = open_board(dir, after_crash)?
     let fd: std.os.Fd = open_running(dir)?
@@ -167,7 +158,6 @@ pub layer Notes.Files(move dir: str, after_crash: bool): Notes needs { std.sys.F
     }
 }
 
-/// Admits everything. For tests and tools that run without a supervisor.
 pub layer Notes.Off: Notes {
     fn enter(print: Fingerprint) -> Gate { .Open { ticket: Ticket { print, slot: .None } } }
     fn leave(_ticket: Ticket) {}

@@ -1,4 +1,3 @@
-/// The whole chain with real tasks and a real socket: a writer, the desk, and a worker on the other end.
 namespace norma.worker
 
 priv struct Pen { root: norma.core.Root, sent: u64, live: u64 }
@@ -8,7 +7,6 @@ priv fn add_batch(mut p: Pen, rows: u64) {
     for _ in 0..rows {
         let n = p.sent
         p.sent += 1
-        // Every fourth row replaces a record of an earlier batch.
         let rec = if n % 4 == 3 && n > 8 { n - 9 } else { n }
         let id = norma.core.PublicId.of("T", "k$rec")
         let r = norma.core.Record.entity(id)
@@ -23,7 +21,6 @@ priv fn add_batch(mut p: Pen, rows: u64) {
 
 priv fn next_root(mut p: Pen) { p.root.seq = norma.core.Seq { n: p.root.seq.n + 1 }; p.root.commit = norma.core.Id128 { hi: 3, lo: p.root.seq.n } }
 
-/// Writes 40 batches and lands every job, then asks for a last fold. False if it takes too long.
 priv fn write_all(mut p: Pen) -> bool needs { norma.core.Jobs, norma.core.Timer } {
     norma.core.Jobs.observe("n", p.root)
     let until = norma.core.Timer.now_ns() + 20_000_000_000

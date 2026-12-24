@@ -1,14 +1,10 @@
-/// Makes the next manifest from a job's outcome. The branch may have changed since the job started, so only
-/// rows that are still live count.
 namespace norma.worker
 
-/// A manifest with the lists that every job needs.
 pub struct Loaded {
     pub at: Option<norma.core.ObjectRef>
     pub m: norma.core.Manifest
     pub parts: Vec<norma.core.Part>
     pub places: Vec<norma.core.BlockPlace>
-    /// Every cluster and its space.
     pub clusters: Vec<(ShardCluster, str)>
 }
 
@@ -23,10 +19,8 @@ pub fn load_manifest(ns: str, at: Option<norma.core.ObjectRef>, settings: norma.
     Loaded { at, m, parts, places, clusters }
 }
 
-/// A finished job: what was asked and what came back.
 pub struct Finished { pub work: Work, pub outcome: Outcome }
 
-/// Checks a worker's outputs before anything refers to them: names, sizes, checksums and directories.
 pub fn check_outcome(w: Work, o: Outcome) needs { norma.core.ObjectStore, std.tasks.Tasks } fails { JobFailed } {
     let seen: Set<u64> = Set.new()
     for p in o.parts {
@@ -103,7 +97,6 @@ pub fn settle(ns: str, root: norma.core.Root, b: norma.core.Branch, l: Loaded, j
     m
 }
 
-/// Gives every new block its row, on the shard where readers already look for it.
 priv fn name_blocks(old: Vec<norma.core.BlockPlace>, steps: [Step]) -> Vec<norma.core.BlockPlace> {
     let out = old.clone()
     let places = Places.of(old)
@@ -132,7 +125,6 @@ priv fn totals(parts: [norma.core.Part], shards: u16) -> Vec<norma.core.TextTota
 priv fn follow(ns: str, keeps: bool, old: norma.core.Paged<norma.core.LastAcl>, steps: [Step], mut made: Vec<norma.core.ObjectRef>) -> norma.core.Paged<norma.core.LastAcl> needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
     if !keeps { return .Here([]) }
     let rows = cached_rows(ns, old)?
-    // Most folds delete nothing and bring nothing back.
     if rows.is_empty() { let any = false; for s in steps { if s.deleted { any = true } }; if !any { return .Here([]) } }
     let d = intact(try norma.core.LastAcls.of(rows))?
     for s in steps { if s.deleted { d.deleted(s.rec, s.acl, s.id) } else { d.created(s.rec, s.id) } }

@@ -1,4 +1,3 @@
-/// Starts and restarts the engine and the worker, and refuses a request that keeps crashing the engine.
 Package {
     name: "norma.supervisor"
     version: "0.1.0"

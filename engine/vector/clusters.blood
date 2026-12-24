@@ -18,21 +18,30 @@ pub fn found_prepared(space: norma.core.VectorSpace, p: Prepared, first: norma.c
     let n = p.recs.len()
     if n == 0 { return [] }
     let k = std.num.clamp(n / std.num.max(1, settings.cluster_size.to_u64()), 1, n)
-    // More rows than this only cost time.
-    let want = std.num.min(n, k * std.num.max(1, settings.vectors.train_per_cluster.to_u64()))
-    let passes = settings.vectors.train_passes
-    let unit = space.distance == .Cosine
-    let centres = if want == n { train(p.rows, w, k, passes, settings.vectors.seed, unit) } else {
-        let rng = std.rand.seeded(settings.vectors.seed)
-        let sample = Vec.with_capacity<f32>(want * w)
-        let left = want
-        for i in 0..n { if rng.below(n - i) < left { for v in p.rows.view_of()[i * w..(i + 1) * w] { sample.push(v) }; left -= 1 } }
-        train(sample, w, k, passes, settings.vectors.seed, unit)
-    }
+    let centres = train_sample(p.rows, w, k, settings.vectors, space.distance == .Cosine)
     [norma.core.Cluster { no: norma.core.ClusterNo.of(first.n + i), space: space.name.clone(), centre: centres.view_of()[i * w..(i + 1) * w].to_vec(), live: 0 } for i in 0..k]
 }
 
-/// What the clusters of a table need, most urgent first.
+/// Trains `k` centres. More rows than `train_per_cluster` for each only cost time.
+priv fn train_sample(rows: [f32], w: u64, k: u64, tuning: norma.core.VectorTuning, unit: bool) -> Vec<f32> needs { std.tasks.Tasks }
+    requires w > 0 && w % 32 == 0 && rows.len() % w == 0 && k > 0 && k <= rows.len() / w
+{
+    let n = rows.len() / w
+    let want = std.num.min(n, k * std.num.max(1, tuning.train_per_cluster.to_u64()))
+    if want == n { return train(rows, w, k, tuning.train_passes, tuning.seed, unit) }
+    let rng = std.rand.seeded(tuning.seed)
+    let sample = Vec.with_capacity<f32>(want * w)
+    let left = want
+    for i in 0..n { if rng.below(n - i) < left { for v in rows[i * w..(i + 1) * w] { sample.push(v) }; left -= 1 } }
+    train(sample, w, k, tuning.train_passes, tuning.seed, unit)
+}
+
+/// One job holds the vectors of its clusters in memory, and stops adding clusters at this many bytes.
+priv const JOB_BYTES: u64 = 402_653_184
+priv const NEW_MAX: u64 = 4096
+
+/// What the clusters of a table need, most urgent first. While data comes in fast, many clusters are too
+/// large at once, so one job takes as many as it can. One cluster is always left for folds to file into.
 pub fn plan(x: Loaded, settings: norma.core.Settings, busy: [norma.core.ClusterNo]) -> Vec<norma.core.ClusterTask> {
     let size = settings.cluster_size.to_u64()
     let above = std.num.max(1, size * settings.vectors.split_percent.to_u64() / 100)
@@ -48,9 +57,48 @@ pub fn plan(x: Loaded, settings: norma.core.Settings, busy: [norma.core.ClusterN
     }
     sort_scored(mut big)
     sort_scored(mut small)
-    let out: Vec<norma.core.ClusterTask> = [.Split(x.clusters[b.id]) for b in big]
-    for s in small { out.push(.Dissolve(x.clusters[s.id])) }
+    let out: Vec<norma.core.ClusterTask> = []
+    let (split, rows) = first_few(x, big, x.clusters.len() - std.num.min(busy.len(), x.clusters.len()))
+    if !split.is_empty() {
+        let into = std.num.clamp(rows / std.num.max(1, size), split.len() * 2, std.num.max(NEW_MAX, split.len() * 2))
+        out.push(.Split { clusters: split, into: into.to_u32() })
+    }
+    // Fewer at a time, because their records make others larger.
+    let (dissolve, _) = first_few(x, small, x.clusters.len() / 4)
+    if !dissolve.is_empty() { out.push(.Dissolve(dissolve)) }
     out
+}
+
+/// The first of these clusters, fewer than `limit` but at least one, and how many live records they have.
+priv fn first_few(x: Loaded, order: [Scored], limit: u64) -> (Vec<norma.core.ClusterNo>, u64) {
+    let out: Vec<norma.core.ClusterNo> = []
+    let rows: u64 = 0
+    for o in order {
+        let live = x.live[o.id].to_u64()
+        if !out.is_empty() && (out.len() + 1 >= limit || (rows + live) * x.width * 4 > JOB_BYTES) { break }
+        out.push(x.clusters[o.id])
+        rows += live
+    }
+    (out, rows)
+}
+
+/// Trains up to `k` centres and says which one each row is closest to. Centres that would get fewer than
+/// `least` rows are dropped, because their clusters would be dissolved again.
+priv fn regroup(rows: [f32], w: u64, k: u64, least: u64, tuning: norma.core.VectorTuning, unit: bool) -> (Vec<f32>, Vec<u64>) needs { std.tasks.Tasks }
+    requires w > 0 && w % 32 == 0 && rows.len() % w == 0 && k > 0 && k <= rows.len() / w
+{
+    let centres = train_sample(rows, w, k, tuning, unit)
+    for turn in 0u64..4 {
+        let near = nearest_centres(rows, centres, w)
+        let counts: Vec<u64> = Vec.filled(centres.len() / w, 0)
+        for x in near { counts[x.centre.to_u64()] += 1 }
+        let kept: Vec<f32> = []
+        for j in 0..counts.len() { if counts[j] >= least { for v in centres.view_of()[j * w..(j + 1) * w] { kept.push(v) } } }
+        if kept.len() == centres.len() || turn == 3 { return (centres, [x.centre.to_u64() for x in near]) }
+        if kept.is_empty() { break }
+        centres = kept
+    }
+    ([], [])
 }
 
 /// Live records of some clusters, with their vectors.
@@ -87,73 +135,85 @@ priv fn members(ns: str, x: Loaded, clusters: [u64]) -> Members needs { norma.co
     Members { recs, jobs: [f.1 for f in found], homes: [f.2 for f in found], rows }
 }
 
-/// Runs one job. `first` and the number after it are for the clusters of a split.
+/// Runs one job. The clusters of a split get the numbers from `first` on.
 pub fn run(view: norma.core.ShardView, x: Loaded, task: norma.core.ClusterTask, first: norma.core.ClusterNo, busy: [norma.core.ClusterNo]) -> norma.core.ClusterChange
     needs { norma.core.Blocks, norma.core.Timer, std.tasks.Tasks } fails { norma.core.IndexError }
     requires x.space.dimensions > 0 && x.space.dimensions <= 16384 && x.width > 0 && x.width % 32 == 0
 {
     let ns = view.namespace_name
     let w = x.width
-    let old = match task { .Split(c) => c, .Dissolve(c) => c }
-    let .Some(at) = x.position(old) else { fail .Damaged(norma.core.Damaged { what: "a job names a cluster that isn't there" }) }
+    let old = task.clusters()
+    let at: Vec<u64> = []
+    for c in old { if x.position(c) is .Some(p) { at.push(p) } else { fail .Damaged(norma.core.Damaged { what: "a job names a cluster that isn't there" }) } }
     let shut = busy.to_vec()
-    shut.push(old)
+    for c in old { shut.push(c) }
     let t = try { Targets.of(x.space, view.clusters, shut)? } catch { norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what }) }
-    let m = members(ns, x, [at])?
-    let change = norma.core.ClusterChange { parts: [], begin: [], end: [old], moved: [] }
+    let m = members(ns, x, at)?
+    let n = m.recs.len()
+    let change = norma.core.ClusterChange { parts: [], begin: [], end: old.clone(), moved: [] }
     let filings: Vec<Filing> = []
     let seed = view.settings.vectors.seed
-    if task is .Dissolve(_) {
+    let near = if t.numbers.len() > 0 { nearest_centres(m.rows, t.centres, w) } else { [] }
+    let .Split { into, .. } = task else {
         // With every other cluster busy there is nowhere to go, so nothing changes.
         if t.numbers.len() == 0 { change.end = []; return change }
-        if m.recs.len() == 0 { return change }
-        let near = nearest_centres(m.rows, t.centres, w)
-        for i in 0..m.recs.len() { filings.push(Filing { rec: m.recs[i], row: i, to: near[i].centre.to_u64() }) }
-        note_moves(m, at, mut change)
+        if n == 0 { return change }
+        for i in 0..n { filings.push(Filing { rec: m.recs[i], row: i, to: near[i].centre.to_u64() }) }
+        note_moves(m, at, x.clusters.len(), mut change)
         change.parts.push(file_codes(x.space, view.shard, seed, t, m.rows, filings))
         return change
     }
-    if m.recs.len() < 2 { change.end = []; return change }
+    if n < 2 { change.end = []; return change }
     let least = view.settings.cluster_size.to_u64() * view.settings.vectors.dissolve_percent.to_u64() / 100 + 1
-    let (pair, right) = halve(m.rows, w, least, x.space.distance == .Cosine)
-    let near = if t.numbers.len() > 0 { nearest_centres(m.rows, t.centres, w) } else { [] }
+    let unit = x.space.distance == .Cosine
+    let none: (Vec<f32>, Vec<u64>) = ([], [])
+    let (made, side) = if into > 2 { regroup(m.rows, w, std.num.min(into.to_u64(), n), least, view.settings.vectors, unit) } else { none }
+    // Rows that are all alike can't be trained apart. Halving always makes progress.
+    if made.len() / w < std.num.min(old.len() + 1, n) {
+        if old.len() > 1 { return run(view, x, .Split { clusters: [old[0]], into: 2 }, first, busy)? }
+        let (pair, right) = halve(m.rows, w, least, unit)
+        made = pair
+        side = [if r { 1u64 } else { 0u64 } for r in right]
+    }
     // The numbers of new clusters are higher than all others, so the targets still rise.
     let new = t.numbers.len()
-    let around = nearest_to(x, t, view.settings.vectors.split_neighbours.to_u64(), centre_of(view, x.space, old))
-    t.centres.append_copy(pair)
-    for i in 0u64..2 {
-        let no = norma.core.ClusterNo.of(first.n + i)
-        t.numbers.push(no)
-        change.begin.push(norma.core.Cluster { no, space: x.space.name.clone(), centre: pair.view_of()[i * w..(i + 1) * w].to_vec(), live: 0 })
-    }
+    let around: Set<u64> = Set.new()
+    let count = std.num.max(1, view.settings.vectors.split_neighbours.to_u64() / old.len())
+    for c in old { for j in nearest_to(x, t, count, centre_of(view, x.space, c)) { let _ = around.insert(j) } }
+    t.centres.append_copy(made)
+    for i in 0..made.len() / w { t.numbers.push(norma.core.ClusterNo.of(first.n + i)) }
     let bias = biases(t.centres, w)
-    for i in 0..m.recs.len() {
-        let side = new + (if right[i] { 1 } else { 0 })
-        let better = new > 0 && near[i].score > closeness(m.rows, t.centres, bias, w, i, side)
-        filings.push(Filing { rec: m.recs[i], row: i, to: if better { near[i].centre.to_u64() } else { side } })
+    for i in 0..n {
+        let to = new + side[i]
+        let better = new > 0 && near[i].score > closeness(m.rows, t.centres, bias, w, i, to)
+        filings.push(Filing { rec: m.recs[i], row: i, to: if better { near[i].centre.to_u64() } else { to } })
     }
-    note_moves(m, at, mut change)
+    note_moves(m, at, x.clusters.len(), mut change)
     // Records around the split may now be closer to one of the new centres.
     let homes: Vec<u64> = []
-    for j in around { if x.position(t.numbers[j]) is .Some(p) { homes.push(p) } }
-    let n = members(ns, x, homes)?
+    // Each neighbour's place in the targets, by its place in the table.
+    let place: Vec<u64> = Vec.filled(x.clusters.len(), new)
+    for j in 0..new { if around.contains(j) { if x.position(t.numbers[j]) is .Some(p) { homes.push(p); place[p] = j } } }
+    let others = members(ns, x, homes)?
     let kept = Members { recs: [], jobs: [], homes: [], rows: [] }
-    for i in 0..n.recs.len() {
-        let own: u64 = new
-        for j in around { if t.numbers[j] == x.clusters[n.homes[i]] { own = j } }
-        let a = closeness(n.rows, t.centres, bias, w, i, new)
-        let b = closeness(n.rows, t.centres, bias, w, i, new + 1)
-        if !(a.max(b) > closeness(n.rows, t.centres, bias, w, i, own)) { continue }
-        filings.push(Filing { rec: n.recs[i], row: m.recs.len() + kept.recs.len(), to: if b > a { new + 1 } else { new } })
-        kept.recs.push(n.recs[i])
-        kept.jobs.push(n.jobs[i])
-        kept.homes.push(n.homes[i])
-        for v in n.rows.view_of()[i * w..(i + 1) * w] { kept.rows.push(v) }
+    let nearer = if others.recs.is_empty() { [] } else { nearest_centres(others.rows, made, w) }
+    for i in 0..others.recs.len() {
+        if !(nearer[i].score > closeness(others.rows, t.centres, bias, w, i, place[others.homes[i]])) { continue }
+        filings.push(Filing { rec: others.recs[i], row: n + kept.recs.len(), to: new + nearer[i].centre.to_u64() })
+        kept.recs.push(others.recs[i])
+        kept.jobs.push(others.jobs[i])
+        kept.homes.push(others.homes[i])
+        for v in others.rows.view_of()[i * w..(i + 1) * w] { kept.rows.push(v) }
     }
-    note_moves(kept, at, mut change)
+    note_moves(kept, at, x.clusters.len(), mut change)
+    // A new cluster stays without a record when all of them are closer to others. Then it never begins.
+    let used: Vec<bool> = Vec.filled(t.numbers.len(), false)
+    for f in filings { used[f.to] = true }
+    for i in 0..made.len() / w {
+        if used[new + i] { change.begin.push(norma.core.Cluster { no: t.numbers[new + i], space: x.space.name.clone(), centre: made.view_of()[i * w..(i + 1) * w].to_vec(), live: 0 }) }
+    }
     m.rows.append_copy(kept.rows)
     change.parts.push(file_codes(x.space, view.shard, seed, t, m.rows, filings))
-    // One of the two can stay without a record, when all of them are closer to other clusters.
     change
 }
 
@@ -177,9 +237,11 @@ priv fn nearest_to(x: Loaded, t: Targets, count: u64, centre: [f32]) -> Vec<u64>
     [o.id for o in order]
 }
 
-/// Lists where these records were. `ended` is the place of the cluster that ends.
-priv fn note_moves(m: Members, ended: u64, mut c: norma.core.ClusterChange) {
-    for i in 0..m.recs.len() { c.moved.push(norma.core.Moved { rec: m.recs[i], job: m.jobs[i], hide: m.homes[i] != ended }) }
+/// Lists where these records were. `ended` are the places of the clusters that end, in a table of `len`.
+priv fn note_moves(m: Members, ended: [u64], len: u64, mut c: norma.core.ClusterChange) {
+    let lives: Vec<bool> = Vec.filled(len, true)
+    for e in ended { lives[e] = false }
+    for i in 0..m.recs.len() { c.moved.push(norma.core.Moved { rec: m.recs[i], job: m.jobs[i], hide: lives[m.homes[i]] }) }
 }
 
 /// Reads the snapshot through [[norma.core.Blocks]], and uses all cores for training and coding.

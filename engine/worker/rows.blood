@@ -1,9 +1,6 @@
-/// Rows that a manifest keeps in place or on pages, and masks. The engine writes both.
 namespace norma.worker
 
-/// Rows up to this many bytes stay in the manifest.
 priv const HERE_MAX: u64 = 16_384
-/// A page is closed once it holds this much, and a smaller last page is filled up first.
 priv const PAGE_BYTES: u64 = 1_048_576
 
 fn put_object(ns: str, bytes: [u8], mut made: Vec<norma.core.ObjectRef>) -> norma.core.ObjectRef needs { norma.core.WriterUploads } fails { JobFailed } {
@@ -39,8 +36,6 @@ priv fn packed_len<T: bind.Pack>(x: T) -> u64 {
     b.len()
 }
 
-/// Drops the rows that `keep` refuses and adds `new` at the end. Pages that lose nothing stay as they are, so
-/// a small change to a long list writes little.
 fn revise<T: bind.Pack + std.Clone>(ns: str, old: norma.core.Paged<T>, new: [T], mut made: Vec<norma.core.ObjectRef>, keep: view T -> bool) -> norma.core.Paged<T> needs { norma.core.Blocks, norma.core.WriterUploads } fails { JobFailed } {
     let pages: Vec<norma.core.ObjectRef> = []
     let loose: Vec<T> = []
@@ -77,7 +72,6 @@ fn revise<T: bind.Pack + std.Clone>(ns: str, old: norma.core.Paged<T>, new: [T],
     .Pages(pages)
 }
 
-/// Rising numbers that are in either list.
 fn both(a: [norma.core.RecNo], b: [norma.core.RecNo]) -> Vec<norma.core.RecNo> {
     let out: Vec<norma.core.RecNo> = []
     let i: u64 = 0
@@ -92,7 +86,6 @@ fn both(a: [norma.core.RecNo], b: [norma.core.RecNo]) -> Vec<norma.core.RecNo> {
     out
 }
 
-/// Rising numbers of `now` that aren't in `then`.
 fn grown(then: [norma.core.RecNo], now: [norma.core.RecNo]) -> Vec<norma.core.RecNo> {
     let out: Vec<norma.core.RecNo> = []
     let i: u64 = 0
@@ -110,10 +103,7 @@ fn cached_mask(ns: str, m: Option<norma.core.ObjectRef>) -> Vec<norma.core.RecNo
     mask.recs.clone()
 }
 
-/// The new masks of one manifest. They are collected first and stored together at the end, because a fold
-/// often hides rows in every part.
 struct MaskWriter {
-    /// The whole mask of each part that changes.
     changed: Map<norma.core.ObjectId, Vec<norma.core.RecNo>>
 }
 
@@ -129,12 +119,9 @@ fn MaskWriter.hide(mut w: MaskWriter, ns: str, p: norma.core.Part, recs: [norma.
     if all.len() > old.len() { let _ = w.changed.insert(p.object.id, all) }
 }
 
-/// Stores the masks and names them in their parts. Parts of a group usually hide the same records, and then
-/// share one.
 fn MaskWriter.store(w: MaskWriter, ns: str, mut parts: Vec<norma.core.Part>, mut made: Vec<norma.core.ObjectRef>) needs { norma.core.WriterUploads, std.tasks.Tasks } fails { JobFailed } {
     let bodies: Vec<Vec<u8>> = []
     let known: Map<norma.core.Digest, u64> = Map.new()
-    // For each part that changes, its mask's place in `bodies`.
     let picks: Vec<(u64, u64, u64)> = []
     for i in 0..parts.len() {
         let .Some(all) = w.changed.get_cloned(parts[i].object.id) else { continue }

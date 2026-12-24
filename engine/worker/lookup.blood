@@ -1,7 +1,5 @@
-/// Lookups in record parts and key indexes: `RecordIndex` for the other areas.
 namespace norma.worker
 
-/// What a snapshot hides of one part, in rising order.
 struct Mask { recs: Vec<norma.core.RecNo> }
 
 fn Mask.read(bytes: [u8]) -> Mask fails { norma.core.Damaged } {
@@ -20,7 +18,6 @@ fn Mask.hides(m: Mask, r: norma.core.RecNo) -> bool {
     lo < m.recs.len() && m.recs[lo] == r
 }
 
-/// Turns damage into the error that a query knows.
 fn sound<T>(move r: Result<T, norma.core.Damaged>) -> T fails { norma.core.IndexError } {
     match move r { .Ok(x) => x, .Err(e) => fail .Damaged(e) }
 }
@@ -32,15 +29,12 @@ fn read_mask(ns: str, part: norma.core.Part) -> Mask needs { norma.core.Blocks }
     sound(bytes.with { b => try Mask.read(b) })?
 }
 
-/// The parts of one kind that may hold any of these records, which are in rising order.
 priv fn covers(p: norma.core.Part, kind: norma.core.PartKind, shard: norma.core.ShardNo, r: norma.core.RecNo) -> bool {
     p.kind == kind && p.shard == shard && p.first <= r && r <= p.last
 }
 
-/// One block to read, and the records wanted from it, as positions in the request.
 priv struct Errand { part: u64, block: Block, wanted: Vec<u64> }
 
-/// Finds the block of each wanted record in one part.
 priv fn errands(ns: str, n: u64, part: norma.core.Part, section: u64, recs: [norma.core.RecNo], wanted: [u64], mut out: Vec<Errand>) needs { norma.core.Blocks } fails { norma.core.IndexError } {
     let bytes = norma.core.Blocks.section(ns, part.object, part.directory)?
     defer Shared.release(move bytes)
@@ -63,7 +57,6 @@ priv fn locate(part: norma.core.Part, bytes: [u8], section: u64, recs: [norma.co
     out
 }
 
-/// Reads one block and hands out copies of the rows wanted from it.
 priv fn run_errand(ns: str, parts: [norma.core.Part], recs: [norma.core.RecNo], e: Errand) -> Vec<(u64, Vec<u8>)> needs { norma.core.Blocks } fails { norma.core.IndexError } {
     let bytes = norma.core.Blocks.section(ns, parts[e.part].object, e.block.section())?
     defer Shared.release(move bytes)
@@ -78,8 +71,6 @@ priv fn pick(bytes: [u8], recs: [norma.core.RecNo], e: Errand) -> Vec<(u64, Vec<
     out
 }
 
-/// Rows of one section, by position in `recs`. Blocks are read side by side, because a read that
-/// misses the cache waits for object storage.
 priv fn fetch(ns: str, parts: [norma.core.Part], section: u64, recs: [norma.core.RecNo], places: [(u64, u64)]) -> Vec<Option<Vec<u8>>> needs { norma.core.Blocks, std.tasks.Tasks } fails { norma.core.IndexError } {
     let work: Vec<Errand> = []
     let from: u64 = 0
@@ -101,7 +92,6 @@ priv fn fetch(ns: str, parts: [norma.core.Part], section: u64, recs: [norma.core
     out
 }
 
-/// Folded rows by record number, in the order asked. The tail isn't looked at.
 pub fn folded_rows(ns: str, shard: norma.core.ShardNo, parts: [norma.core.Part], recs: [norma.core.RecNo], vectors: bool) -> Vec<Option<norma.core.Row>> needs { norma.core.Blocks, std.tasks.Tasks } fails { norma.core.IndexError } {
     // Which part to ask for which record. A live row is in one part only, so a record leaves the
     // list once its block is found, but two parts may both have a range that covers it.
@@ -130,7 +120,6 @@ pub fn folded_rows(ns: str, shard: norma.core.ShardNo, parts: [norma.core.Part],
     out
 }
 
-/// Folded records that may have one of these hashes, as positions in `hashes` with record numbers.
 priv fn folded_keys(ns: str, shard: norma.core.ShardNo, parts: [norma.core.Part], section: u64, hashes: [u64]) -> Vec<(u64, norma.core.RecNo)> needs { norma.core.Blocks } fails { norma.core.IndexError } {
     let out: Vec<(u64, norma.core.RecNo)> = []
     for p in parts {
@@ -169,7 +158,6 @@ priv fn pick_keys(block: Block, bytes: [u8], hash: u64, i: u64, mut out: Vec<(u6
     for k in keys { if k.hash == hash { out.push((i, norma.core.RecNo.of(k.rec))) } }
 }
 
-/// The record without its vectors.
 priv fn bare(r: norma.core.Record) -> norma.core.Record {
     norma.core.Record {
         id: r.id.clone(), body: r.body.clone(), properties: r.properties.clone(), meta: r.meta.clone(),
@@ -195,7 +183,6 @@ pub fn find_records(ns: str, shard: norma.core.ShardNo, parts: [norma.core.Part]
     out
 }
 
-/// Live records of this shard that pass `keep`, among those with one of these hashes.
 priv fn checked(ns: str, shard: norma.core.ShardNo, parts: [norma.core.Part], tail: [norma.core.Row], section: u64, hashes: [u64], keep: (u64, view norma.core.Record) -> bool) -> Vec<(u64, norma.core.RecNo)> needs { norma.core.Blocks, std.tasks.Tasks } fails { norma.core.IndexError } {
     let fresh: Set<norma.core.RecNo> = Set.new()
     for t in tail { let _ = fresh.insert(t.rec) }
@@ -232,7 +219,6 @@ priv fn names(x: norma.core.Record, alias: str) -> bool {
     false
 }
 
-/// Lookups through the block cache.
 pub layer norma.core.RecordIndex.Live: norma.core.RecordIndex needs { norma.core.Blocks, std.tasks.Tasks } {
     fn records(v: norma.core.ShardView, recs: [norma.core.RecNo], vectors: bool) -> Vec<Option<norma.core.Record>> fails { norma.core.IndexError } {
         find_records(v.namespace_name, v.shard, v.parts, v.tail, recs, vectors)?

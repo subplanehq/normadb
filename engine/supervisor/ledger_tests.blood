@@ -1,6 +1,5 @@
 namespace norma.supervisor
 
-/// Request 0 always crashes the engine. The others never do.
 @derive(Eq, Hash, std.Show)
 struct Load { ledger: Ledger, running: Vec<Fingerprint>, crashes: u8 }
 

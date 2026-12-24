@@ -1,7 +1,5 @@
-/// Turns what a job built into parts of a manifest.
 namespace norma.worker
 
-/// Names a built part and seals its bytes as an object.
 pub fn seal_part(built: norma.core.BuiltPart, id: norma.core.ObjectId, job: norma.core.JobNo) -> (norma.core.Part, Vec<u8>) {
     let bytes = norma.core.seal(.Part, built.bytes)
     let d = built.directory

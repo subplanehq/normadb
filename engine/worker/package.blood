@@ -1,4 +1,3 @@
-/// Background jobs: folding, compaction, cluster splits and resharding, and the parts that hold records.
 Package {
     name: "norma.worker"
     version: "0.1.0"

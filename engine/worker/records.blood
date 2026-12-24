@@ -25,7 +25,6 @@ const RECORD_SECTIONS: u64 = 2
 const MAIN: u64 = 0
 const VECTORS: u64 = 1
 
-/// Rows of variable length on their way into blocks. Each is its key, its length and its bytes.
 priv struct Pile { raw: Vec<u8>, rows: u32, first: u64, last: u64, packing: Packing }
 
 priv fn pile(packing: Packing) -> Pile { Pile { raw: [], rows: 0, first: 0, last: 0, packing } }
@@ -58,7 +57,6 @@ priv fn flush(mut p: Pile, mut f: Framer) {
     p.rows = 0
 }
 
-/// Packs a row into its two stored halves. The second stays empty for a record without vectors.
 priv fn halves(row: norma.core.Row, r: norma.core.Record, mut main: buf<u8>, mut heavy: buf<u8>) {
     main.clear()
     heavy.clear()
@@ -77,12 +75,10 @@ priv fn halves(row: norma.core.Row, r: norma.core.Record, mut main: buf<u8>, mut
     bind.Pack.pack(r.tokens, mut heavy)
 }
 
-/// Builds one part from live rows in order of record number.
 pub fn build_records(shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
     let f = Framer.new()
     let main: buf<u8> = std.buf.new()
     let heavy: buf<u8> = std.buf.new()
-    // Vectors wait here, each after its key and length, until the first section is complete.
     let q = pile(.Plain)
     let vectors: Vec<(Vec<u8>, u32, u64, u64)> = []
     let p = pile(.Zstd)
@@ -107,7 +103,6 @@ pub fn build_records(shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<n
     flush(mut p, mut f)
     if q.rows > 0 { vectors.push(take_block(mut q)) }
     f.begin()
-    // Full-precision vectors hardly shrink, so trying to pack them only costs time.
     for (raw, count, from, to) in vectors { f.block(raw, count, from, to, .Plain) };
     [finish_part(move f, .Records, shard, n, first, last)]
 }
@@ -117,12 +112,10 @@ fn finish_part(move f: Framer, kind: norma.core.PartKind, shard: norma.core.Shar
     norma.core.BuiltPart { kind, shard, bytes, directory, rows, first: norma.core.RecNo.of(first), last: norma.core.RecNo.of(last), cluster: .None, space: "" }
 }
 
-/// Opens the directory of a part whose whole object is in memory.
 pub fn open_part(input: norma.core.PartInput, sections: u64) -> Directory from { input } fails { norma.core.Damaged } {
     open_directory(input.part, cut(input.bytes, input.part.directory)?, sections)?
 }
 
-/// Opens a part's directory from the bytes of its section.
 pub fn open_directory(part: norma.core.Part, bytes: [u8], sections: u64) -> Directory from { bytes } fails { norma.core.Damaged } {
     if part.directory.at < norma.core.ENVELOPE_LEN { fail damaged_part("a directory is inside the envelope") }
     Directory.open(bytes, part.directory.at - norma.core.ENVELOPE_LEN, sections)?
@@ -130,7 +123,6 @@ pub fn open_directory(part: norma.core.Part, bytes: [u8], sections: u64) -> Dire
 
 fn damaged_part(what: str) -> norma.core.Damaged { norma.core.Damaged { what: what.clone() } }
 
-/// Lends a section of an object, checked.
 fn cut(object: [u8], s: norma.core.Section) -> [u8] from { object } fails { norma.core.Damaged } {
     let bytes = range(object, s)?
     if !s.matches(bytes) { fail damaged_part("a section has a wrong checksum") }
@@ -142,7 +134,6 @@ priv fn range(object: [u8], s: norma.core.Section) -> [u8] from { object } fails
     object[s.at..s.at + s.len]
 }
 
-/// Walks the rows of an unpacked block.
 @derive(Copy)
 struct RowAt { key: u64, from: u64, to: u64 }
 
@@ -158,12 +149,10 @@ fn next_row(raw: [u8], mut at: u64) -> Option<RowAt> fails { norma.core.Damaged 
     .Some(RowAt { key, from, to: at })
 }
 
-/// A cursor over the rows of one section of a part in memory.
 priv struct Cursor { section: u64, next_block: u64, raw: Vec<u8>, at: u64, row: Option<RowAt> }
 
 priv fn cursor(section: u64) -> Cursor { Cursor { section, next_block: 0, raw: [], at: 0, row: .None } }
 
-/// Moves to the next row. Keys have to rise.
 priv fn advance(mut c: Cursor, input: norma.core.PartInput) fails { norma.core.Damaged } {
     let before: Option<u64> = match c.row { .Some(r) => .Some(r.key), .None => .None }
     loop {
@@ -242,7 +231,6 @@ fn join(key: u64, main: [u8], heavy: Option<Vec<u8>>) -> norma.core.Row fails { 
     norma.core.Row { rec, id: record.id.clone(), type_no: s.type_no, acl: s.acl, record: .Some(record) }
 }
 
-/// All live rows of a part in memory, vectors included.
 pub fn all_rows(input: norma.core.PartInput) -> Vec<norma.core.Row> fails { norma.core.Damaged } {
     let _ = open_part(input, RECORD_SECTIONS)?
     let main = cursor(MAIN)
@@ -262,7 +250,6 @@ pub fn all_rows(input: norma.core.PartInput) -> Vec<norma.core.Row> fails { norm
     out
 }
 
-/// Finds a row in an unpacked block. A block holds a few dozen rows, so it just walks them.
 fn find_row(raw: [u8], key: u64) -> Option<RowAt> fails { norma.core.Damaged } {
     let at: u64 = 0
     while next_row(raw, mut at)? is .Some(r) {

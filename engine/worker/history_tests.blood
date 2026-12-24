@@ -1,16 +1,11 @@
-/// Random histories of writes and jobs. Jobs overlap in every way that the claims allow, and after each landing
-/// the folded data has to match a plain list of what was written.
 namespace norma.worker
 
 /// Mistakes to plant, to show that the checks notice them.
 @derive(Copy, Eq, Show)
 priv enum Flaw {
     None,
-    /// A fold files vectors into a cluster that is being split.
     FoldIntoSplit,
-    /// A job forgets which rows went out of date while it ran.
     OldRowsReturn,
-    /// A fold leaves the older rows of its records visible.
     NothingHidden,
 }
 
@@ -18,10 +13,8 @@ priv struct World {
     flaw: Flaw
     root: norma.core.Root
     site: Site
-    /// Every committed row, in order.
     log: Vec<(u64, norma.core.Row)>
     running: Vec<Work>
-    /// Record number of the next record of each of the first blocks.
     slots: Vec<u64>
     clock: i64
     landed: Vec<str>
@@ -40,7 +33,6 @@ priv fn world(flaw: Flaw) -> World {
     World { flaw, root, site: Site.new("n", root, small()), log: [], running: [], slots: [0, 0, 0, 0, 0, 0, 0, 0], clock: 0, landed: [] }
 }
 
-/// The newest rows up to a commit, deletes included.
 priv fn state_at(w: World, seq: u64) -> Map<norma.core.RecNo, norma.core.Row> {
     let m: Map<norma.core.RecNo, norma.core.Row> = Map.new()
     for (s, row) in w.log { if s <= seq { let _ = m.insert(row.rec, row.clone()) } }
@@ -57,7 +49,6 @@ priv fn write(mut w: World, mut t: std.Tape) {
     for _ in 0..1 + t.pick(4) {
         let what = t.pick(5)
         if what < 2 && !live.is_empty() {
-            // An update or a delete.
             let r = live[t.pick(live.len())]
             if !used.insert(r) { continue }
             let .Some(old) = now.get_cloned(r) else { continue }
@@ -101,7 +92,6 @@ priv fn forget_busy(t: Task) -> Task {
     match t { .Fold { entries, places, clusters, first, .. } => .Fold { entries: entries.clone(), places: places.clone(), clusters: clusters.clone(), busy: [], first }, _ => t.clone() }
 }
 
-/// The task as if it had seen today's masks.
 priv fn forget_masks(t: Task, now: [norma.core.Part]) -> Task {
     let .Merge { shard, parts } = t else { return t.clone() }
     let out: Vec<norma.core.Part> = []
@@ -115,7 +105,6 @@ priv fn step(mut w: World, mut t: std.Tape, mut names: u64) needs { norma.core.O
     match t.pick(9) {
         0 | 1 => write(mut w, mut t),
         2 | 3 => {
-            // Finish any running job.
             if w.running.is_empty() { return }
             let i = t.pick(w.running.len())
             let work = w.running[i].clone()
@@ -141,7 +130,6 @@ priv fn step(mut w: World, mut t: std.Tape, mut names: u64) needs { norma.core.O
         7 => {
             if w.site.to_settle() is .Some(found) {
                 let l = found.clone()
-                // A write may land while the manifest is being made.
                 if w.flaw is .OldRowsReturn { for j in mut l.jobs { j.work.task = forget_masks(j.work.task, l.loaded.parts) } }
                 let made: Vec<norma.core.ObjectRef> = []
                 let r = land("n", l, mut made)?
@@ -164,7 +152,6 @@ priv fn step(mut w: World, mut t: std.Tape, mut names: u64) needs { norma.core.O
     }
 }
 
-/// Live rows of all parts of one kind, with the shard of their part.
 priv fn items_of(l: Loaded, kind: norma.core.PartKind) -> Vec<(u16, Item)> needs { norma.core.Blocks } fails { JobFailed } {
     let out: Vec<(u16, Item)> = []
     for p in l.parts {
@@ -176,7 +163,6 @@ priv fn items_of(l: Loaded, kind: norma.core.PartKind) -> Vec<(u16, Item)> needs
     out
 }
 
-/// What is wrong with the folded data, or nothing.
 priv fn wrong(w: World) -> str needs { norma.core.Blocks } fails { JobFailed } {
     let .Some(b) = w.site.branch(norma.core.MAIN) else { return "no main" }
     let l = load_manifest("n", b.manifest, w.root.settings)?
@@ -218,7 +204,6 @@ priv fn wrong(w: World) -> str needs { norma.core.Blocks } fails { JobFailed } {
     let columns = items_of(l, .AclColumn)?
     if columns.len() != lists.len() { return "access lists: ${columns.len()} rows and not ${lists.len()}" }
     for (s, x) in columns { if !lists.contains((s, x.rec, x.under)) { return "an access list is wrong" } }
-    // Each vector once, on its shard, in a cluster of that shard's table.
     let codes = items_of(l, .VectorCodes)?
     if codes.len() != want.len() { return "${codes.len()} vectors and not ${want.len()}" }
     let seen: Set<u64> = Set.new()
@@ -233,7 +218,6 @@ priv fn wrong(w: World) -> str needs { norma.core.Blocks } fails { JobFailed } {
     ""
 }
 
-/// Plays one history, and says what went wrong and which jobs landed.
 priv fn play(flaw: Flaw, mut t: std.Tape, steps: u64, salt: u64) -> (str, Vec<str>) needs { norma.core.ObjectStore, norma.core.Blocks, norma.core.WriterUploads, norma.core.PartBuilder, norma.core.VectorClusters, norma.core.Timer, std.tasks.Tasks } {
     let w = world(flaw)
     let names = salt

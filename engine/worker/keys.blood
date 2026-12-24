@@ -6,7 +6,6 @@ const KEY_SECTIONS: u64 = 2
 const IDS: u64 = 0
 const ALIASES: u64 = 1
 
-/// A hash and a record number, in 16 bytes.
 const KEY_ROW: u64 = 16
 
 /// Stored in key indexes, so it can never change.
@@ -19,7 +18,6 @@ fn alias_hash(alias: str) -> u64 { std.hash.wyhash(alias, 0x616c_6961_7331) }
 @derive(Copy, Eq, Ord, Show)
 struct Key { hash: u64, rec: u64 }
 
-/// Builds a key index from live rows in order of record number.
 pub fn build_keys(shard: norma.core.ShardNo, rows: [norma.core.Row]) -> Vec<norma.core.BuiltPart> {
     let ids: Vec<Key> = []
     let aliases: Vec<Key> = []
@@ -54,13 +52,11 @@ priv fn write_section(mut f: Framer, keys: [Key]) {
         let to = std.num.min(keys.len(), from + BLOCK_BYTES / KEY_ROW)
         raw.clear()
         for i in from..to { raw.push_u64_le(keys[i].hash); raw.push_u64_le(keys[i].rec) }
-        // Hashes don't shrink.
         f.block(raw, (to - from).to_u32(), keys[from].hash, keys[to - 1].hash, .Plain)
         from = to
     }
 }
 
-/// Reads the rows of an unpacked block, which have to rise.
 fn read_keys(raw: [u8], mut out: Vec<Key>) fails { norma.core.Damaged } {
     if raw.len() % KEY_ROW != 0 { fail damaged_part("a key block has half a row") }
     let r = std.bytes.Reader.new(raw)
@@ -72,7 +68,6 @@ fn read_keys(raw: [u8], mut out: Vec<Key>) fails { norma.core.Damaged } {
     }
 }
 
-/// Merges key indexes without the dead rows.
 pub fn merge_keys(shard: norma.core.ShardNo, inputs: [norma.core.PartInput]) -> Vec<norma.core.BuiltPart> fails { norma.core.Damaged } {
     let sections: Vec<Vec<Key>> = []
     for section in [IDS, ALIASES] {
