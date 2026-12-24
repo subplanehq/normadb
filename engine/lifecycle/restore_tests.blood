@@ -1,4 +1,3 @@
-/// Restoring the root, case by case. The random histories cover purges and clean-up around it.
 namespace norma.lifecycle
 
 priv fn put_text(mut w: World, rec: u64, n: u64, text: str)
@@ -58,7 +57,6 @@ test "a copy with a missing object isn't used" {
         let s = survey("ns")?
         assert [b.whole for b in s.backups] == [true, false]
         assert w.lose_root(s.backups[0].root.seq)?.from.n == 1
-        // The new root doesn't list the broken copy either.
         assert w.root.backups.len() == 1
     } }
 }

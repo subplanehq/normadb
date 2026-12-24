@@ -1,17 +1,14 @@
-/// Deletes marks of purges that never began: their commit was refused after the mark was written.
 namespace norma.lifecycle
 
 pub struct Marks {
-    /// Marks without a purge in the root, and since when this process has known that.
     priv strays: Map<str, i64>
     priv looked: Option<i64>
 }
 
 pub fn Marks.new() -> Marks { Marks { strays: Map.new(), looked: .None } }
 
-/// Looks once per [[SCAN_EVERY_NS]]. A mark goes when two looks found no purge for it, because the
-/// first look may have come between the mark and its commit. A mark without a purge does no harm
-/// while it waits, unless the root is lost: then the purge that a client asked for is carried out.
+/// A mark goes only when two looks found no purge for it: the first may have come between the mark and
+/// its commit.
 pub fn Marks.step(mut m: Marks, ns: str, r: norma.core.Root) -> bool
     needs { norma.core.ObjectStore, norma.core.Timer } fails { norma.core.StoreError }
 {
@@ -32,7 +29,6 @@ pub fn Marks.step(mut m: Marks, ns: str, r: norma.core.Root) -> bool
     true
 }
 
-/// Every key under a prefix that holds few objects.
 pub fn all_keys(prefix: str) -> Vec<str> needs { norma.core.ObjectStore } fails { norma.core.StoreError } {
     let out: Vec<str> = []
     let after: str = ""

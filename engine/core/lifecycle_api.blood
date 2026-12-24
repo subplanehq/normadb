@@ -1,5 +1,3 @@
-/// What clean-up, purges and merge reviews offer the other areas, and what they need from the
-/// writer. `norma.lifecycle` implements the first two services.
 namespace norma.core
 
 /// The keyed hash of a public ID. A purge keeps these instead of the IDs.
@@ -11,7 +9,6 @@ pub fn purged_id(key: Id128, id: PublicId) -> Digest {
     Digest.of(b.view_of())
 }
 
-/// The rows of one purge that is still in the root, ready for lookups.
 pub struct PurgeSet {
     pub cut: u64
     pub records: RecordSet
@@ -37,11 +34,9 @@ pub fn PurgeSet.names(s: PurgeSet, id: PublicId) -> bool {
 /// makes a new record with a new number.
 pub fn PurgeSet.covers(s: PurgeSet, rec: RecNo, id: PublicId) -> bool { rec.n < s.cut && (s.records.contains(rec) || s.names(id)) }
 
-/// What a purge still waits for, as docs/api.md calls it.
 @derive(Copy, Eq, Show)
 pub enum WaitingFor { Rewrite, Listing, Credentials, Leases, LocalLog, OpenNodes, BucketVersioning }
 
-/// The background side of clean-up and purges on the writer's node.
 pub shareable service Caretaker {
     /// Does one short piece of work: a page of a listing, some deletes, or one part to rewrite.
     /// False if there is nothing to do for now. Call it in a loop from one task per namespace.
@@ -50,7 +45,6 @@ pub shareable service Caretaker {
     fn waiting_for(ns: str, purge: Id128) -> Vec<WaitingFor>;
 }
 
-/// The writer's `fast` log on this node.
 pub shareable service WriterLog {
     /// Whether nothing written before this commit is left in the log, or in a file that the log used.
     fn erased_before(ns: str, seq: Seq) -> bool;
@@ -59,7 +53,6 @@ pub shareable service WriterLog {
 @derive(Copy, Eq, Show)
 pub enum ChangeKind { Created, Changed, Deleted }
 
-/// One record that a merge would change (docs/api.md, section 8).
 @derive(Eq, Show)
 pub struct RecordChange {
     pub id: PublicId
@@ -67,7 +60,6 @@ pub struct RecordChange {
     pub base: Option<Record>
     pub source: Option<Record>
     pub target: Option<Record>
-    /// What the source changed.
     pub fields: Vec<str>
     /// Fields that both sides changed differently and that nobody settled. `@record` is an edit
     /// against a delete.
@@ -82,7 +74,6 @@ pub fn schema_choice(path: str) -> PublicId { PublicId.of(SCHEMA, path) }
 
 pub fn PublicId.is_schema_choice(id: PublicId) -> bool { id.type_name == SCHEMA }
 
-/// Everything that a merge would do, in order of public ID.
 @derive(Eq, Show)
 pub struct Review {
     pub source_version: ContentVersion
@@ -94,7 +85,6 @@ pub struct Review {
     pub violations: Vec<Violation>
 }
 
-/// The rule check of the writer, without a commit. The writer area implements it.
 pub shareable service RowRules {
     /// What the writer would refuse these rows for.
     fn violations(ns: str, root: Root, rows: Rewrite) -> Vec<Violation> fails { Fault };

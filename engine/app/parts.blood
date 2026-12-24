@@ -2,13 +2,15 @@
 namespace norma.app
 
 /// Kinds that no area on main builds yet answer `WrongKind`, which stops a fold and loses nothing.
-pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder {
+pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder needs { norma.core.Timer } {
     fn build(kind: norma.core.PartKind, shard: norma.core.ShardNo, rows: [norma.core.Row], clusters: [norma.core.Cluster], settings: norma.core.Settings) -> Vec<norma.core.BuiltPart> fails { norma.core.BuildError } {
         match kind {
             .Records => norma.worker.build_records(shard, rows),
             .KeyIndex => norma.worker.build_keys(shard, rows),
             .RelationsOut | .RelationsIn => norma.graph.build(kind, shard, rows)?,
             .AclColumn => norma.permissions.build(shard, rows),
+            // A new key for every part, so that nobody can choose words that collide in it.
+            .Text | .Sparse | .Tokens | .Filters => norma.text.build(kind, shard, rows, settings, norma.core.Timer.random())?,
             _ => fail .WrongKind,
         }
     }
@@ -18,6 +20,7 @@ pub layer norma.core.PartBuilder.Live: norma.core.PartBuilder {
             .KeyIndex => norma.worker.merge_keys(shard, inputs) catch { norma.core.Damaged { what } => fail .Damaged(norma.core.Damaged { what }) },
             .RelationsOut | .RelationsIn => norma.graph.merge_parts(kind, shard, inputs)?,
             .AclColumn => norma.permissions.merge(shard, inputs)?,
+            .Text | .Sparse | .Tokens | .Filters => norma.text.merge(kind, shard, inputs)?,
             _ => fail .WrongKind,
         }
     }

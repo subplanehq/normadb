@@ -1,5 +1,3 @@
-/// Plans for branches and retained snapshots (architecture, section 8). No data is ever copied: a
-/// new row refers to a manifest that is there already.
 namespace norma.lifecycle
 
 priv fn no_such_branch() -> norma.core.Fault { norma.core.Fault.of(.BranchNotFound, "no such branch") }
@@ -8,7 +6,6 @@ priv fn only(move edits: Vec<norma.core.Edit>) -> norma.core.Plan { .Ready(norma
 
 priv fn is_folded(r: norma.core.Root, no: norma.core.BranchNo) -> bool { !r.tail.any { t => t.branch == no } }
 
-/// Adds a branch that starts from another branch, or from a retained snapshot.
 pub fn plan_branch(r: norma.core.Root, name: str, from_ref: str, from_snapshot: bool, wall_ns: i64) -> norma.core.Plan fails { norma.core.Fault }
     requires r.is_loaded()
 {
@@ -24,15 +21,12 @@ pub fn plan_branch(r: norma.core.Root, name: str, from_ref: str, from_snapshot: 
         let .Some(s) = snapshot_named(r, from_ref) else { fail norma.core.Fault.of(.SnapshotNotFound, "no such snapshot") }
         row.manifest = .Some(s.manifest)
         row.parent = .Some(s.branch)
-        // If the snapshot's branch was dropped, the new one has nothing to merge with.
         let parent = r.branch(s.branch)
         row.old_start = match parent { .Some(b) => b.manifest != .Some(s.manifest) || !is_folded(r, b.no), .None => true }
-        // The parent's changes since the snapshot come in with the next merge.
         row.merged_down = s.seq
     } else {
         let .Some(b) = r.branch_named(from_ref) else { fail no_such_branch() }
-        // The new row can refer only to finished objects, so the tail is folded first. Without this
-        // step the branch would lose those writes.
+        // Without this fold the branch would lose the writes in the parent's tail.
         if !is_folded(r, b.no) { return .FoldFirst(b.no) }
         row.manifest = b.manifest
         row.parent = .Some(b.no)
@@ -42,8 +36,6 @@ pub fn plan_branch(r: norma.core.Root, name: str, from_ref: str, from_snapshot: 
     only([.AddBranch(row)])
 }
 
-/// Removes a branch. Its request IDs stay, so a late retry isn't applied to a later branch of the
-/// same name, and so do its retained snapshots.
 pub fn plan_drop(r: norma.core.Root, name: str) -> norma.core.Plan fails { norma.core.Fault }
     requires r.is_loaded()
 {
@@ -61,7 +53,6 @@ pub fn snapshot_named(r: norma.core.Root, name: str) -> Option<norma.core.Retain
     .None
 }
 
-/// Keeps a branch as it is now.
 pub fn plan_retain(ns: str, r: norma.core.Root, name: str, branch: str, expires: Option<i64>, wall_ns: i64) -> norma.core.Plan
     needs { norma.core.WriterUploads } fails { norma.core.Fault }
     requires r.is_loaded()
@@ -74,7 +65,6 @@ pub fn plan_retain(ns: str, r: norma.core.Root, name: str, branch: str, expires:
     let change = norma.core.Change { edits: [], uploads: [] }
     let manifest = match b.manifest {
         .Some(m) => m,
-        // Nothing was ever written here, so there is nothing to fold either.
         .None => {
             let bytes = norma.core.encode_object<norma.core.Manifest>(.Manifest, norma.core.Manifest.empty(r.settings))
             let m = norma.core.WriterUploads.put(ns, bytes)?
@@ -94,7 +84,6 @@ pub fn plan_release(r: norma.core.Root, name: str) -> norma.core.Plan fails { no
     only([.DropRetained { name: s.name.clone(), seq: s.seq }])
 }
 
-/// Drops the snapshots whose time is over.
 pub fn expired(r: norma.core.Root, wall_ns: i64) -> Vec<norma.core.Edit>
     requires r.is_loaded()
 {

@@ -1,0 +1,16 @@
+namespace norma.app
+
+test "text and filters come from the text area" {
+    provide { norma.core.Timer.Sim(1), norma.core.PartBuilder.Live } {
+        let id = norma.core.PublicId.of("t", "p1")
+        let row = norma.core.Row {
+            rec: norma.core.RecNo.of(7), id, type_no: .Passage(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: 1 },
+            record: .Some(norma.core.Record.passage(id, "three small words")),
+        }
+        for kind in [norma.core.PartKind.Text, .Filters] {
+            let made = norma.core.PartBuilder.build(kind, norma.core.ShardNo { n: 0 }, [row.clone()], [], norma.core.Settings { spaces: [] })?
+            assert made.len() == 1 && made[0].kind == kind && made[0].rows == 1 && made[0].first == row.rec
+            if kind is .Text { assert made[0].text == norma.core.TextTotals { passages: 1, length: 3 } }
+        }
+    }
+}
