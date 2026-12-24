@@ -1,12 +1,15 @@
 /// All of it lives in memory: a new writer starts the current stage again, which is slower but safe.
 namespace norma.lifecycle
 
+priv const LONELY_CHUNK: u64 = 256
+
 pub struct PurgeWork {
     priv started: bool
     priv todo: Vec<norma.core.Part>
     priv more: Vec<norma.core.RecNo>
     priv searched: bool
     priv hidden_from: Option<i64>
+    priv lonely: Option<u64>
     priv clean: Set<norma.core.ObjectId>
     priv replaced: Map<norma.core.ObjectId, Vec<norma.core.Part>>
     priv loose: Vec<norma.core.ObjectRef>
@@ -21,7 +24,7 @@ pub struct PurgeWork {
 
 pub fn PurgeWork.new() -> PurgeWork {
     PurgeWork {
-        started: false, todo: [], more: [], searched: false, hidden_from: .None, clean: Set.new(), replaced: Map.new(), loose: [],
+        started: false, todo: [], more: [], searched: false, hidden_from: .None, lonely: .None, clean: Set.new(), replaced: Map.new(), loose: [],
         before: .None, quiet_from: .None, left: .None, left_uploads: Set.new(), scan_used: -1, offer: .None, waiting_for: [],
     }
 }
@@ -50,7 +53,7 @@ pub fn PurgeWork.settle(mut w: PurgeWork, r: norma.core.Root)
 pub fn is_done(p: norma.core.Purge) -> bool { p.stage == .Complete || p.stage == .Declared }
 
 pub fn PurgeWork.step(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.core.Purge, mut c: Cleaner) -> bool
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex, norma.core.RowRules }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError }
     requires r.is_loaded()
 {
@@ -69,8 +72,8 @@ pub fn PurgeWork.step(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.co
 priv fn PurgeWork.propose(mut w: PurgeWork, p: norma.core.Purge) { w.offer = .Some(norma.core.Change { edits: [.SetPurge(p.clone())], uploads: [] }) }
 
 priv fn PurgeWork.hide(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.core.Purge) -> bool
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Timer, norma.core.PartBuilder }
-    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.BuildError }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex, norma.core.RowRules }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError }
     requires r.is_loaded()
 {
     w.waiting_for = [.Rewrite, .Leases]
@@ -113,13 +116,57 @@ priv fn PurgeWork.hide(mut w: PurgeWork, ns: str, r: norma.core.Root, p: norma.c
         w.offer = .Some(change)
         return true
     }
+    if w.lonely is .None {
+        w.lonely = .Some(count_lonely(ns, r, p, known)?)
+        return true
+    }
     let since = w.hidden_from ?? norma.core.Timer.now_ns()
     if norma.core.Timer.now_ns() - since < norma.core.WAIT_NS { return false }
     let q = p.clone()
     q.stage = .Rewriting
+    q.left_without_link = w.lonely ?? 0
     q.hidden = .Some(norma.core.Timer.wall_ns())
     w.propose(q)
     true
+}
+
+/// Records on any branch that now miss a link which the schema requires.
+priv fn count_lonely(ns: str, r: norma.core.Root, p: norma.core.Purge, recs: [norma.core.RecNo]) -> u64
+    needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.RowRules }
+    fails { norma.core.StoreError, norma.core.Damaged, norma.core.IndexError }
+    requires r.is_loaded()
+{
+    let ends: Set<norma.core.PublicId> = Set.new()
+    // Without the mark only the ends of relations in parts are known.
+    let noted = try norma.core.ObjectStore.get(mark_key(ns, p.no), .All)
+    if noted is .Ok(o) { for id in norma.core.decode_object<PurgeMark>(.Page, o.body)?.near { let _ = ends.insert(id.clone()) } }
+    let groups = all_parts(ns, r)?
+    for g in groups {
+        let here: Set<u32> = Set.new()
+        for b in g.blocks { let _ = here.insert(b) }
+        let mine = [x for x in recs if here.contains(x.block())]
+        if mine.is_empty() { continue }
+        let found = norma.core.RecordIndex.records(view_of_group(ns, r, g), mine, false)?
+        for x in found { if x is .Some(rec) { add_ends(rec.id, mut ends) } }
+    }
+    let purge = p.load(ns)?
+    let near = [id.clone() for id in ends.items_view() if !purge.names(id)]
+    let lonely: Set<norma.core.PublicId> = Set.new()
+    for b in r.branches.here() {
+        let side = side_of(ns, r, b.manifest, .Some(b.no))?
+        let from: u64 = 0
+        while from < near.len() {
+            let some = [near[i].clone() for i in from..std.num.min(from + LONELY_CHUNK, near.len())]
+            from += LONELY_CHUNK
+            let puts: Vec<norma.core.Record> = []
+            for x in side.find(some)? { if x is .Some(rec) { puts.push(rec.clone()) } }
+            if puts.is_empty() { continue }
+            // A count that can't be made must not hold up the purge.
+            let bad = norma.core.RowRules.violations(ns, r, norma.core.Rewrite { branch: b.no, was: b.content, schema: .None, puts, deletes: [] }) ?? []
+            for v in bad { if v.rule == "required_link" { let _ = lonely.insert(v.id.clone()) } }
+        }
+    }
+    lonely.len()
 }
 
 priv fn in_range(recs: [norma.core.RecNo], first: norma.core.RecNo, last: norma.core.RecNo) -> bool {

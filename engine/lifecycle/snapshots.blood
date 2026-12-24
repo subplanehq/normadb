@@ -44,7 +44,7 @@ pub fn all_parts(ns: str, r: norma.core.Root) -> Vec<PartGroup>
     groups
 }
 
-priv fn view_of_group(ns: str, r: norma.core.Root, g: PartGroup) -> norma.core.ShardView {
+pub fn view_of_group(ns: str, r: norma.core.Root, g: PartGroup) -> norma.core.ShardView {
     norma.core.ShardView {
         namespace_name: ns.clone(), shard: g.shard, seq: r.seq, settings: r.settings.clone(), parts: g.parts.clone(),
         clusters: [], tail: [], blocks: g.blocks.clone(), tail_acls: norma.core.TailAcls.new(),
