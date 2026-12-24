@@ -1,12 +1,8 @@
-/// A search request after its JSON has been read, with every limit of `docs/api.md` checked. Names of
-/// types and relations are still text here, because the ontology belongs to the pinned snapshot.
 namespace norma.query
 
-/// Which data a read sees.
 @derive(Eq, Show)
 pub struct ReadAt {
     pub branch: str = "main"
-    /// A retained snapshot, instead of a branch.
     pub snapshot: Option<str> = .None
     pub at_seq: Option<norma.core.Seq> = .None
     pub min_seq: Option<norma.core.Seq> = .None
@@ -34,7 +30,6 @@ pub struct Kinds {
 
 pub const NODES: Kinds = Kinds { entity: true, passage: true, relation: false }
 
-/// Hard scope: only the neighbourhood of these entities.
 @derive(Eq, Show)
 pub struct Within {
     pub ids: Vec<norma.core.PublicId>
@@ -42,7 +37,6 @@ pub struct Within {
     pub relations: Vec<RelationName>
 }
 
-/// A relation or inverse name. `^name` follows it backwards, and a plain name goes both ways.
 @derive(Eq, Show)
 pub struct RelationName {
     pub name: str
@@ -56,7 +50,6 @@ pub enum ExpandMethod { Typed, PageRank }
 pub struct Expand {
     pub method: ExpandMethod = .Typed
     pub hops: u32 = 1
-    /// Empty means all.
     pub relations: Vec<RelationName>
     pub per_node: u32 = 20
     pub intermediates: u32 = 100
@@ -69,7 +62,6 @@ pub struct Chains {
     pub max_steps: u32 = 5
 }
 
-/// A name with a weight.
 @derive(Eq, Show)
 pub struct Weighted {
     pub name: str
@@ -93,7 +85,6 @@ pub struct MaxSim {
 
 @derive(Eq, Show)
 pub struct Include {
-    /// `None` returns all properties.
     pub properties: Option<Vec<str>> = .None
     pub text: bool = true
     pub vectors: bool = false
@@ -125,7 +116,6 @@ pub struct SearchRequest {
     pub fusion_weights: FusionWeights = FusionWeights {}
     pub max_sim: Option<MaxSim> = .None
     pub exact: bool = false
-    /// 1 to 10, or 0 for the engine's choice.
     pub effort: u32 = 0
     pub limit: u32 = 10
     pub include: Include = Include {}
@@ -141,7 +131,6 @@ priv fn refuse(ok: bool, code: norma.core.Code, field: str, message: str) fails 
     if !ok { fail norma.core.Fault { field: field.clone(), ..norma.core.Fault.of(code, message) } }
 }
 
-/// NaN and infinity compare as false here, so they are refused too.
 priv fn is_weight(x: f64) -> bool { x >= 0.0 && x <= 1.0e6 }
 
 priv fn finite(xs: [f32]) -> bool {
@@ -157,7 +146,6 @@ pub fn ReadAt.check(r: ReadAt) fails { norma.core.Fault } {
     refuse(norma.core.is_name(r.branch), .BadRequest, "branch", "not a valid name")?
 }
 
-/// The limits of sections 4 and 15.
 pub fn SearchRequest.check(q: SearchRequest) fails { norma.core.Fault } {
     q.at.check()?
     let asks = q.text is .Some(_) || q.vectors.len() > 0 || q.sparse.len() > 0 || q.start.len() > 0
@@ -212,7 +200,6 @@ pub fn SearchRequest.check(q: SearchRequest) fails { norma.core.Fault } {
 
 pub const DIMENSIONS_MAX: u64 = 4096
 
-/// Also used for the vectors of a write.
 pub fn check_dense(v: norma.core.DenseVector, field: str) fails { norma.core.Fault } {
     refuse(v.values.len() >= 1 && v.values.len() <= DIMENSIONS_MAX, .BadVector, field, "1 to 4,096 dimensions")?
     refuse(finite(v.values), .BadVector, field, "every value must be a finite number")?
@@ -233,8 +220,6 @@ pub fn check_multi(v: norma.core.MultiVector, field: str) fails { norma.core.Fau
     refuse(finite(v.values), .BadVector, field, "every value must be a finite number")?
 }
 
-/// At most 100 conditions, nested at most 8 deep. The JSON reader limits depth before this, so the
-/// recursion here is bounded.
 pub fn check_filter(f: norma.core.Filter) fails { norma.core.Fault } {
     refuse(conditions(f) <= 100, .LimitExceeded, "filter", "at most 100 conditions")?
 }

@@ -1,16 +1,11 @@
-/// Reads JSON objects strictly: an unknown or repeated field is refused, and every error says where it
-/// is, such as `filter.and[1].field`.
 namespace norma.api
 
-/// Where one JSON value is in the request. It doesn't borrow the request, so calls that read the value
-/// take the bytes again as `d`.
 pub struct Place {
     priv start: u64,
     priv end: u64,
     pub path: str,
 }
 
-/// The members of one object, all of them known.
 pub struct Members {
     priv path: str,
     priv names: Vec<str>,
@@ -19,7 +14,6 @@ pub struct Members {
 
 pub fn place(body: [u8]) -> Place fails { norma.core.Fault } {
     let probe = std.json.Cursor.new(body)
-    // One pass over everything first. After this, a syntax error can't turn up halfway.
     try {
         probe.skip_value()?
         if std.json.skip_ws(body, probe.offset()) != body.len() { fail wrong(.BadJson, "", "there is more after the JSON value") }
@@ -32,11 +26,12 @@ pub fn place(body: [u8]) -> Place fails { norma.core.Fault } {
 
 priv fn Place.cursor(p: Place, d: [u8]) -> std.json.Cursor from { d } { std.json.Cursor.new(d[p.start..p.end]) }
 
+pub fn Place.raw(p: Place, d: [u8]) -> str fails { norma.core.Fault } { try { std.text.from_utf8_slice(d[p.start..p.end])?.clone() } catch { _ => fail wrong(.BadJson, p.path, "not valid UTF-8") } }
+
 priv fn join(path: str, name: str) -> str { if path.is_empty() { name.clone() } else { "$path.$name" } }
 
 priv fn expected(p: Place, what: str) -> norma.core.Fault { wrong(.BadRequest, p.path, "expected $what") }
 
-/// Opens an object that may have only the `known` fields.
 pub fn Place.members(p: Place, d: [u8], known: [str]) -> Members fails { norma.core.Fault } {
     let c = p.cursor(d)
     let names: Vec<str> = []
@@ -47,7 +42,6 @@ pub fn Place.members(p: Place, d: [u8], known: [str]) -> Members fails { norma.c
             let name = f.key_str()?
             if names.contains(name) { fail wrong(.BadJson, join(p.path, name), "this field appears twice") }
             if names.len() >= 64 { fail wrong(.LimitExceeded, p.path, "too many fields") }
-            // The value ends where the cursor stands now.
             let len = f.value.raw()?.len()
             let end = p.start + c.offset()
             spans.push((end - len, end))
@@ -59,7 +53,6 @@ pub fn Place.members(p: Place, d: [u8], known: [str]) -> Members fails { norma.c
     m
 }
 
-/// The member `name`. `null` counts as not there.
 pub fn Members.take(m: Members, d: [u8], name: str) -> Option<Place> {
     for i in 0..m.names.len() {
         if m.names[i] == name {
@@ -82,7 +75,6 @@ priv fn lists(all: [str], name: str) -> bool {
     false
 }
 
-/// How many fields are there, `null` ones included.
 pub fn Members.count(m: Members) -> u64 { m.names.len() }
 
 pub fn Members.only(m: Members, known: [str]) fails { norma.core.Fault } {
@@ -91,7 +83,6 @@ pub fn Members.only(m: Members, known: [str]) fails { norma.core.Fault } {
     }
 }
 
-/// The entries of an object whose keys are the client's own, such as `properties`.
 pub fn Place.entries(p: Place, d: [u8], max: u64) -> Vec<(str, Place)> fails { norma.core.Fault } {
     let c = p.cursor(d)
     let out: Vec<(str, Place)> = []
@@ -106,7 +97,6 @@ pub fn Place.entries(p: Place, d: [u8], max: u64) -> Vec<(str, Place)> fails { n
             out.push((name, Place { start: end - len, end, path }))
         }
     } catch { std.json.Bad { .. } => fail expected(p, "an object"), _ => ? }
-    // Sorted, so that repeats are neighbours and the check stays fast for many entries.
     out.sort_by { a, b => a.0.cmp(b.0) }
     for i in 1..out.len() { if out[i - 1].0 == out[i].0 { fail wrong(.BadJson, out[i].1.path, "this field appears twice") } }
     out
@@ -154,7 +144,6 @@ pub fn Place.id(p: Place, d: [u8]) -> norma.core.PublicId fails { norma.core.Fau
     norma.core.PublicId.parse(s) ?? bad_id(p.path)?
 }
 
-/// An entity or passage, but no relation.
 pub fn Place.node(p: Place, d: [u8]) -> norma.core.PublicId fails { norma.core.Fault } {
     let s = p.text(d)?
     norma.core.PublicId.parse_node(s) ?? bad_id(p.path)?
@@ -174,7 +163,6 @@ pub fn Place.nodes(p: Place, d: [u8], max: u64) -> Vec<norma.core.PublicId> fail
     out
 }
 
-/// A whole number, or `None` for one with a fraction or outside 64 bits.
 pub fn Place.integer(p: Place, d: [u8]) -> Option<i64> { try { .Some(p.cursor(d).as_i64()?) } catch { std.json.Bad { .. } => .None } }
 
 pub fn Place.name(p: Place, d: [u8]) -> str fails { norma.core.Fault } {
@@ -183,22 +171,18 @@ pub fn Place.name(p: Place, d: [u8]) -> str fails { norma.core.Fault } {
     s
 }
 
-/// Microseconds since 1970, from RFC 3339 text.
 pub fn Place.time(p: Place, d: [u8]) -> i64 fails { norma.core.Fault } {
     let s = p.text(d)?
     let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => fail expected(p, "a time such as 2026-12-23T22:36:44Z") }
-    // Rounds down, also before 1970.
     let us = t.ns / 1000
     if t.ns % 1000 < 0 { us - 1 } else { us }
 }
 
-/// Text form of microseconds since 1970.
 pub fn time_text(us: i64) -> str {
     if us > 9_000_000_000_000_000 || us < -9_000_000_000_000_000 { return "" }
     std.time.format_rfc3339(std.time.Timestamp { ns: us * 1000 })
 }
 
-/// Little-endian float32 values: a list of numbers, or the same bytes in base64.
 pub fn Place.floats(p: Place, d: [u8], max: u64) -> Vec<f32> fails { norma.core.Fault } {
     let out: Vec<f32> = []
     if p.kind(d) == .Str {
@@ -222,7 +206,6 @@ pub fn Place.floats(p: Place, d: [u8], max: u64) -> Vec<f32> fails { norma.core.
     out
 }
 
-/// Whether an object has this field, before it is opened.
 pub fn Place.has(p: Place, d: [u8], name: str) -> bool fails { norma.core.Fault } {
     try { p.cursor(d).get_field(name)? is .Some(_) } catch { std.json.Bad { .. } => fail expected(p, "an object") }
 }

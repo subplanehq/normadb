@@ -1,4 +1,3 @@
-/// Runs the real server on a loopback port and talks to it over a socket.
 namespace norma.api
 
 priv fn read_all(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
@@ -7,7 +6,6 @@ priv fn read_all(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoE
     std.bytes.to_str(reply.view_of())?
 }
 
-/// Sends one request and gives the whole answer.
 priv fn send(port: u16, line: str, headers: str, body: str) -> str needs { std.sys.Net } {
     try {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
@@ -21,9 +19,8 @@ priv fn send(port: u16, line: str, headers: str, body: str) -> str needs { std.s
 priv const JSON: str = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n"
 priv const LINES: str = "Authorization: Bearer secret\r\nContent-Type: application/x-ndjson\r\n"
 
-/// Notes what is wrong with an answer.
 priv fn expect(mut bad: Vec<str>, answer: str, status: str, parts: [str]) {
-    if !answer.starts_with("HTTP/1.1 $status") { bad.push("expected $status: $answer"); return }
+    if !answer.starts_with("HTTP/1.1 $status") { bad.push("expected $status: ${answer[(try answer.find("\r\n\r\n")).ok() ?? 0..]}"); return }
     for p in parts { if !std.text.contains(answer, p) { bad.push("$p not in ${answer[(try answer.find("\r\n\r\n")).ok() ?? 0..]}") } }
 }
 
@@ -58,38 +55,58 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
     expect(mut bad, send(port, "DELETE /v1/me", "", ""), "405", ["method_not_allowed", "Allow: "])
     expect(mut bad, send(port, "GET /v1/me", "", ""), "401", ["bad_key"])
     expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer secret\r\nX-Norma-User: Ann%20Li\r\nX-Norma-Groups: a,b\r\n", ""), "200", ["\"user\":\"Ann Li\"", "\"groups_count\":2", "X-Norma-Trace: "])
-    // A namespace.
     let create = "{\"request_id\":\"create-0000000001\",\"permissions\":false}"
     expect(mut bad, send(port, "PUT /v1/ns/acme", JSON, create), "201", ["\"name\":\"acme\"", "\"permissions\":false", "2023-11-14T"])
     expect(mut bad, send(port, "PUT /v1/ns/acme", JSON, create), "200", [])
     expect(mut bad, send(port, "PUT /v1/ns/other", JSON, create), "404", ["namespace_not_found"])
     expect(mut bad, send(port, "GET /v1/ns", JSON, ""), "200", ["{\"namespaces\":[\"acme\"]}"])
-    // Writing, and reading what was written.
     let write = "{\"request_id\":\"write-00000000001\",\"operations\":[{\"op\":\"put\",\"record\":{\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"ann\"}},{\"op\":\"put\",\"record\":{\"kind\":\"entity\",\"type\":\"Company\",\"key\":\"acme\"}},{\"op\":\"put\",\"record\":{\"kind\":\"relation\",\"type\":\"works_at\",\"from\":\"Person/ann\",\"to\":\"Company/acme\"}}]}"
     expect(mut bad, send(port, "POST /v1/ns/acme/write", JSON, write), "200", ["\"status\":\"committed\"", "\"seq\":2", "Person/ann"])
     expect(mut bad, send(port, "POST /v1/ns/acme/records/get", JSON, "{\"min_seq\":2,\"ids\":[\"Person/ann\",\"Person/bob\"]}"), "200", ["\"seq\":2", "\"key\":\"ann\"", ",null]"])
     expect(mut bad, send(port, "GET /v1/ns/acme/record?id=Company%2Facme", JSON, ""), "200", ["\"key\":\"acme\""])
     expect(mut bad, send(port, "GET /v1/ns/acme/record?id=Company%2Fnone", JSON, ""), "404", ["not_found"])
-    // Import, with one line that fails.
     let lines = "{\"kind\":\"passage\",\"type\":\"Doc\",\"key\":\"1\",\"text\":\"the supplier contract\"}\n{\"kind\":\"relation\",\"type\":\"mentions\",\"from\":\"Doc/1\",\"to\":\"Person/zoe\"}\nnot json\n"
     expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001", LINES, lines), "400", ["line 3"])
     expect(mut bad, send(port, "POST /v1/ns/acme/import?request_id=import-0000000001&on_error=skip", LINES, lines), "200", ["\"lines\":3", "\"line\":2,\"code\":\"rule_violation\"", "\"line\":3,\"code\":\"bad_json\""])
     expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"min_seq\":3,\"text\":\"supplier\",\"explain\":true}"), "200", ["\"id\":\"Doc/1\"", "\"found_by\":[{\"search\":\"text\",\"rank\":1", "\"complete\":true", "\"stages\":["])
     expect(mut bad, send(port, "POST /v1/ns/acme/count", JSON, "{\"by\":\"@kind\"}"), "200", ["\"count\":4", "{\"value\":\"entity\",\"count\":2}"])
-    // A list in two pages.
     let first = send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3}")
     expect(mut bad, first, "200", ["\"next_cursor\":\"1.3."])
     let from = (try first.find("1.3.")).ok() ?? 0
     let cursor = first[from..first.len() - 2].clone()
     expect(mut bad, send(port, "POST /v1/ns/acme/records/list", JSON, "{\"limit\":3,\"cursor\":\"$cursor\"}"), "200", ["\"id\":\"Doc/1\"", "\"next_cursor\":null"])
     expect(mut bad, send(port, "POST /v1/ns/acme/records/list", JSON, "{\"cursor\":\"x\"}"), "400", ["bad_cursor"])
-    // What must be refused.
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches", JSON, "{\"request_id\":\"branch-000000001\",\"name\":\"draft\"}"), "201", ["\"name\":\"draft\",\"parent\":\"main\"", "\"version\":2"])
+    let at_least = "\"min_seq\":4"
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/diff", JSON, "{$at_least}"), "200", ["\"source_version\":2,\"target_version\":2", "\"counts\":{\"created\":0,\"changed\":1,\"deleted\":0},\"conflicts\":1", "\"id\":\"Person/ann\"", "\"confidence\":0.7", "\"next_cursor\":null"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/diff", JSON, "{\"changes\":[\"created\"]}"), "200", ["\"changes\":[]"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/diff", JSON, "{\"cursor\":\"1.2.1.0\"}"), "409", ["version_changed", "\"details\":{\"source_version\":2,\"target_version\":2}"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/diff/summary", JSON, "{}"), "200", ["{\"type\":\"Person\",\"kind\":\"entity\",\"change\":\"changed\",\"confidence\":0.7,\"count\":1,\"conflicts\":1}"])
+    let versions = "\"source_version\":2,\"target_version\":2"
+    let choice = "\"resolutions\":[{\"id\":\"Person/ann\",\"field\":\"confidence\",\"take\":\"value\",\"value\":0.9}]"
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/merge/check", JSON, "{$versions}"), "200", ["\"unresolved\":[{\"id\":\"Person/ann\",\"field\":\"confidence\"}]", "\"can_merge\":false"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/merge/check", JSON, "{$versions,$choice}"), "200", ["\"can_merge\":true"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/merge", JSON, "{\"request_id\":\"merge-0000000001\",$versions}"), "409", ["merge_conflict", "\"details\":[{\"id\":\"Person/ann\""])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/merge", JSON, "{\"request_id\":\"merge-0000000001\",$versions,$choice}"), "200", ["\"applied\":{\"created\":0,\"changed\":1,\"deleted\":0}"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/draft/merge", JSON, "{\"request_id\":\"merge-0000000002\",$versions,$choice}"), "409", ["version_changed"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/branches/main/diff", JSON, "{}"), "400", ["bad_request"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/purges", JSON, "{\"request_id\":\"purge-0000000001\",\"ids\":[\"Person/zoe\"]}"), "202", ["\"state\":\"started\",\"records\":1", "\"waiting_for\":[\"rewrite\"]"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/purges/00000000000000000000000000000006", JSON, ""), "200", ["\"completed_at\":null"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/restrictions", JSON, "{\"request_id\":\"restrict-00000001\",\"add\":[\"Person/b\",\"Person/a\"]}"), "200", ["\"seq\":7"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/branches/none", JSON, ""), "404", ["branch_not_found"])
+    expect(mut bad, send(port, "POST /v1/ns/acme/records/get", JSON, "{\"min_seq\":7,\"ids\":[]}"), "200", [])
+    expect(mut bad, send(port, "GET /v1/ns/acme/restrictions?limit=1", JSON, ""), "200", ["{\"ids\":[\"Person/a\"],\"next_cursor\":\"Person/a\"}"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/restrictions?limit=1&cursor=Person%2Fa", JSON, ""), "200", ["{\"ids\":[\"Person/b\"],\"next_cursor\":null}"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/acls", JSON, ""), "200", ["{\"acls\":[],\"next_cursor\":null}"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/status", JSON, ""), "200", ["\"seq\":7,\"unfolded_records\":8,\"shards\":1,\"branches\":2"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/usage", JSON, ""), "200", ["\"records\":4,\"bytes_stored\":0", "\"since\":\"2023-"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/lost-writes", JSON, ""), "200", ["{\"nodes\":[]}"])
+    expect(mut bad, send(port, "GET /v1/ns/acme/exports/export-1?cursor=1.0.0..e30", JSON, ""), "410", ["export_expired"])
     expect(mut bad, send(port, "POST /v1/ns/acme/search", "Authorization: Bearer secret\r\nContent-Type: text/plain\r\n", "{\"text\":\"a\"}"), "415", ["bad_content_type"])
     expect(mut bad, send(port, "POST /v1/ns/acme/search", JSON, "{\"txt\":\"a\"}"), "400", ["unknown_field"])
     expect(mut bad, send(port, "GET /v1/ns/acme", "Authorization: Bearer looks\r\n", ""), "404", ["namespace_not_found"])
     expect(mut bad, send(port, "PUT /v1/ns/blog", "Authorization: Bearer looks\r\nContent-Type: application/json\r\n", create), "403", ["\"details\":{\"right\":\"admin\"}"])
     expect(mut bad, send(port, "GET /v1/me", "Authorization: Bearer looks\r\nX-Norma-Groups: a\r\n", ""), "403", ["caller_not_allowed"])
-    // A registered caller.
     let known = send(port, "POST /v1/callers", JSON, "{\"user\":\"bob\",\"groups\":[\"x\"],\"rights\":[\"read\"]}")
     expect(mut bad, known, "200", ["\"caller\":\"", "\"expires_in_s\":3600"])
     let at = (try known.find("\"caller\":\"")).ok() ?? 0
@@ -102,7 +119,7 @@ priv fn conversation(port: u16) -> Vec<str> needs { std.sys.Net } {
 test "a client can create a namespace, write, read, search and list over HTTP" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, norma.core.Timer.Ticks,
-        norma.core.Blocks.Unused, norma.core.Ontologies.Unused, norma.core.Permissions.Unused, norma.core.TextIndex.Tiny, norma.core.VectorIndex.Unused, TinyControl.Memory,
+        norma.core.Blocks.Unused, norma.core.Ontologies.Unused, norma.core.Permissions.Unused, norma.core.TextIndex.Tiny, norma.core.VectorIndex.Unused, TinyControl.Memory, norma.core.Reviews.Tiny, norma.core.Caretaker.Unused,
         norma.core.RecordIndex.Live, norma.core.GraphIndex.Live,
     } {
         let signals = std.sys.Signals.open([std.sys.Signal.Usr2])?
@@ -134,4 +151,35 @@ test "a server that would be open to everyone doesn't start" {
     let d = config()
     d.keys[0].namespaces = []
     assert (try d.check()).is_err()
+}
+
+test "an export in small pages holds every record once, entities first, and its cursor carries the filter" {
+    provide {
+        std.tasks.PoolTasks, norma.core.Timer.Sim(1), norma.core.Blocks.Unused, norma.core.Ontologies.Unused, norma.core.Permissions.Unused, norma.core.TextIndex.Tiny,
+        TinyControl.Memory, norma.core.RecordIndex.Live,
+    } {
+        provide { norma.query.Snapshots.Live(norma.query.LeaseRules {}) } {
+            let _ = norma.core.Writer.create("t", norma.core.RequestId { text: "create-0000000001" }, norma.core.Settings.new(false), "")?
+            let lines = "{\"kind\":\"passage\",\"type\":\"Doc\",\"key\":\"1\",\"text\":\"one\"}\n{\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"ann\"}\n{\"kind\":\"relation\",\"type\":\"mentions\",\"from\":\"Doc/1\",\"to\":\"Person/ann\"}\n{\"kind\":\"entity\",\"type\":\"Person\",\"key\":\"bob\"}\n"
+            let x = read_import(std.bytes.of_str(lines), norma.core.RequestId { text: "import-0000000001" }, "main", .Durable, .None, false)?
+            let _ = norma.core.Writer.write("t", x.write)?
+            norma.core.TimerControl.advance(2_000_000_000)
+            let c = Caller { key: "k", user: .None, groups: .None, rights: Rights.all(), namespaces: ["t"] }
+            for max in [1u64, 100, 1_000_000] {
+                let at: Option<ExportAt> = .Some(ExportAt { selection: "{\"kinds\":[\"entity\",\"relation\",\"passage\"]}", vectors: false, phase: 0, after: .None })
+                let order = ""
+                while at is .Some(now) {
+                    let start = read_export_at(now.text())?
+                    assert start == now
+                    let (body, next) = on_snapshot("t", norma.query.ReadAt {}, 1000) { s, deadline => try fill(s, c, start.clone(), max, deadline) }?
+                    for line in body.split("\n") {
+                        for kind in ["entity", "passage", "relation"] { if std.text.contains(line, "\"kind\":\"$kind\"") { order.push(kind[..1]) } }
+                    }
+                    at = next
+                }
+                assert order == "eepr"
+            }
+            assert (try read_export_at("1.0.3..e30")).is_err() && (try read_export_at("1.0.0.x.e30")).is_err() && (try read_export_at("")).is_err()
+        }
+    }
 }
