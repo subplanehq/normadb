@@ -16,6 +16,7 @@ pub fn field_name(f: norma.core.Field) -> str {
         .Vector(v) => "vectors.${v.space}",
         .Sparse(v) => "sparse.${v.space}",
         .Tokens(v) => "tokens.${v.space}",
+        .SameAs(_) => "same_as",
     }
 }
 
@@ -42,6 +43,7 @@ pub fn Fields.of(r: norma.core.Record) -> Fields {
     if r.meta.valid_from is .Some(t) { f.add(.ValidFrom(t)) }
     if r.meta.valid_to is .Some(t) { f.add(.ValidTo(t)) }
     if r.acl is .Some(a) { f.add(.Acl(a.clone())) }
+    if r.same_as is .Some(id) { f.add(.SameAs(id.clone())) }
     for v in r.vectors { f.add(.Vector(v.clone())) }
     for v in r.sparse { f.add(.Sparse(v.clone())) }
     for v in r.tokens { f.add(.Tokens(v.clone())) }
@@ -71,6 +73,7 @@ pub fn Fields.record(f: Fields, like: norma.core.Record) -> norma.core.Record {
             .Vector(v) => r.vectors.push(v.clone()),
             .Sparse(v) => r.sparse.push(v.clone()),
             .Tokens(v) => r.tokens.push(v.clone()),
+            .SameAs(id) => r.same_as = .Some(id.clone()),
         }
     }
     let kind = like.body.clone()

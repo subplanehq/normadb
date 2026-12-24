@@ -199,6 +199,41 @@ fn check_gone_disk() needs { Bench } fails { norma.core.Fault } {
     assert exists("ns/n/a")
 }
 
+fn page(names: [u64], acl: str) -> norma.core.Record {
+    let r = norma.core.Record.passage(norma.core.PublicId.of("P", "1"), "text")
+    r.body = .Passage(norma.core.Passage { text: "text", mentions: [node_id(n) for n in names] })
+    r.acl = .Some(acl.clone())
+    r
+}
+
+fn Desk.mention_of(mut d: Desk, n: u64) -> str needs { Bench } fails { norma.core.Fault } {
+    let at = desk_at(mut d.n, norma.core.MAIN)?
+    let id = norma.core.RelationKey { source: norma.core.PublicId.of("P", "1"), type_name: "mentions", destination: node_id(n) }.public_id()
+    let none: Map<norma.core.PublicId, Option<Found>> = Map.new()
+    let f = index_fault(try Scene { overlay: d.n.overlays[at], folded: d.n.folds[at], purges: d.n.tombs, cache: none }.find(id))?
+    if f is .Some(x) { x.record.acl ?? "none" } else { "" }
+}
+
+fn check_mentions() needs { Bench } fails { norma.core.Fault } {
+    let d = open_desk("${RULES}[passage.P]\n[relation.mentions]\nfrom = \"P\"\nto = \"T\"\n")?
+    for name in ["staff", "board"] {
+        d.n.acls = (try d.n.acls.edit([norma.core.AclRule { name: name.clone(), allow: ["g"], deny: [] }])).ok() ?? fail norma.core.Fault.of(.Internal, "bad rule")
+    }
+    let id = norma.core.PublicId.of("P", "1")
+    assert broken(d.write([.Put(page([1], "staff"))])) == "endpoint_missing"
+    assert broken(d.write([.Put(page([1, 2, 2], "staff")), .Put(bare(1)), .Put(bare(2)), .Put(bare(3))])) == ""
+    assert d.mention_of(1)? == "staff" && d.mention_of(2)? == "staff"
+    assert broken(d.write([.Patch { id: id.clone(), set: [.Mentions([node_id(2), node_id(3)])], unset: [] }])) == ""
+    assert d.mention_of(1)? == "" && d.mention_of(2)? == "staff" && d.mention_of(3)? == "staff"
+    assert broken(d.write([.Patch { id: id.clone(), set: [.Acl("board")], unset: [] }])) == ""
+    assert d.mention_of(2)? == "board" && d.mention_of(3)? == "board"
+    assert broken(d.write([.Delete(node_id(2))])) == ""
+    assert broken(d.write([.Patch { id: id.clone(), set: [.Text("new")], unset: [] }])) == ""
+    assert d.mention_of(2)? == "" && d.mention_of(3)? == "board"
+    assert broken(d.write([.Patch { id: id.clone(), set: [], unset: ["mentions"] }])) == ""
+    assert d.mention_of(3)? == ""
+}
+
 test "each write rule holds for folded and unfolded records" {
     for eager in [1u64, 3u64, 1000u64] {
         let r = provide {
@@ -206,6 +241,17 @@ test "each write rule holds for folded and unfolded records" {
             norma.core.Jobs.Fake(0, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
             norma.core.Commands.Fake,
         } { try check_rules() }
+        assert r is .Ok(_)
+    }
+}
+
+test "a passage has one relation per mention, with its own access list" {
+    for eager in [1u64, 3u64, 1000u64] {
+        let r = provide {
+            norma.store.SimBucket.Memory(norma.store.SimConfig { seed: 7 }), norma.core.Timer.Sim(7), norma.store.Sim(0), UploadBook.InMemory, Minds.Memory, std.sys.MemFs,
+            norma.core.Jobs.Fake(0, eager), norma.core.RecordIndex.Fake, norma.core.GraphIndex.Fake, norma.core.TextIndex.Fake, norma.core.Permissions.Fake, norma.core.Upkeep.Off,
+            norma.core.Commands.Fake,
+        } { try check_mentions() }
         assert r is .Ok(_)
     }
 }
