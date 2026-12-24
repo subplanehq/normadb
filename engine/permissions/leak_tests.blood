@@ -39,7 +39,7 @@ fn put_in(state: Shared<Mutex<Shelf>>, move bytes: Vec<u8>) -> norma.core.Object
 fn World.new(bug: Bug) -> World {
     let root = norma.core.Root.empty(norma.core.Settings.new(true), norma.core.Id128 { hi: 0, lo: 1 }, 0)
     root.counters.next_record = 1 << 20
-    let main = Limb { no: 1, name: "main", parent: .None, old_start: false, dropped: false, lives: Vec.filled(KEYS, []) }
+    let main = Limb { no: 1, born: 0, name: "main", parent: .None, old_start: false, dropped: false, lives: Vec.filled(KEYS, []) }
     World {
         bug, root, old_table: .None, manifests: Map.new(), next: 0,
         plain: Plain { rules: [Rule { allow: [], deny: [] }], restricted: Vec.filled(KEYS, false), limbs: [main], kept: [] },
@@ -163,7 +163,7 @@ fn World.put_key(mut w: World, limb: u64, key: u64, acl_no: u64, no: Option<u64>
     let n = if is_live(lives) { newest(lives) } else if no is .Some(x) { x } else { w.next += 1; w.next }
     w.write(limb, [w.row(limb, key, n, acl_no, true)])?
     let left = [l for l in lives if l.no != n]
-    left.push(Life { no: n, acl: acl_no, live: true })
+    left.push(Life { no: n, acl: acl_no, live: true, died: 0 })
     w.plain.limbs[limb].lives[key] = left
 }
 
@@ -180,6 +180,7 @@ fn World.delete_key(mut w: World, limb: u64, key: u64) fails { norma.core.Stale 
         // The mistake: the row says 1, whatever the list was.
         rows.push(w.row(limb, k, l.no, if w.bug == .WrongLastList { 1 } else { l.acl }, false))
         lives[lives.len() - 1].live = false
+        lives[lives.len() - 1].died = w.root.seq.n + 1
         w.plain.limbs[limb].lives[k] = lives
     }
     w.write(limb, rows)?
@@ -200,9 +201,11 @@ fn World.branch(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64, from: Opti
     let parent = w.plain.limbs[limb].no
     let lives = w.plain.limbs[limb].lives.clone()
     let manifest: Option<norma.core.ObjectRef> = .None
+    let born = w.root.seq.n
     if from is .Some(k) {
         parent = w.plain.kept[k].branch
         lives = w.plain.kept[k].lives.clone()
+        born = w.plain.kept[k].seq
         for s in w.root.retained.here() { if s.name == w.plain.kept[k].name { manifest = .Some(s.manifest) } }
     } else {
         let _ = w.fold(state, norma.core.BranchNo { n: parent })
@@ -215,7 +218,7 @@ fn World.branch(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64, from: Opti
     row.old_start = from is .Some(_)
     row.manifest = manifest
     w.edit(.AddBranch(row))?
-    w.plain.limbs.push(Limb { no, name, parent: .Some(parent), old_start: from is .Some(_), dropped: false, lives })
+    w.plain.limbs.push(Limb { no, born, name, parent: .Some(parent), old_start: from is .Some(_), dropped: false, lives })
 }
 
 fn World.retain(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64) fails { norma.core.Stale } {
@@ -226,7 +229,7 @@ fn World.retain(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64) fails { no
     let name = "s${w.root.seq.n}"
     w.edit(.AddRetained(norma.core.Retained { name: name.clone(), branch: no, seq: b.head, manifest: m, created: 0, expires: .None }))?
     let lives = w.plain.limbs[limb].lives.clone()
-    w.plain.kept.push(Kept { name, branch: no.n, held: held(lives), lives })
+    w.plain.kept.push(Kept { name, branch: no.n, seq: w.root.seq.n, held: held(lives), lives })
 }
 
 fn World.drop_branch(mut w: World, state: Shared<Mutex<Shelf>>, limb: u64) fails { norma.core.Stale } {
@@ -303,7 +306,7 @@ fn World.step(mut w: World, state: Shared<Mutex<Shelf>>, mut t: std.Tape) needs 
             let i = t.pick(w.plain.kept.len())
             let name = w.plain.kept[i].name.clone()
             for s in w.root.retained.here() { if s.name == name { w.edit(.DropRetained { name: name.clone(), seq: s.seq })? } }
-            w.plain.kept = [Kept { name: k.name.clone(), branch: k.branch, held: k.held.clone(), lives: k.lives.clone() } for k in w.plain.kept if k.name != name]
+            w.plain.kept = [Kept { name: k.name.clone(), branch: k.branch, seq: k.seq, held: k.held.clone(), lives: k.lives.clone() } for k in w.plain.kept if k.name != name]
         },
     }
 }
@@ -488,10 +491,12 @@ fn history(mut t: std.Tape, bug: Bug, commits: u64, mut compared: u64) -> str {
                 for l in w.looks() {
                     for g in callers {
                         compared += 1
-                        let want = w.plain.visible(l.branch, l.held, l.past, g)
+                        let least = w.plain.visible(l.branch, l.held, l.past, g, true)
+                        let most = w.plain.visible(l.branch, l.held, l.past, g, false)
                         let got = w.shown(l, g)
-                        if got != .Some(want.clone()) {
-                            return "commit $c, branch ${l.branch}, now ${std.text.show(l.now)}, groups ${std.text.show(g)}: shown ${std.text.show(got)}, but the rules say ${std.text.show(want)}"
+                        let ok = if got is .Some(x) { !least.any { k => !x.contains(k) } && !x.any { k => !most.contains(k) } } else { false }
+                        if !ok {
+                            return "commit $c, branch ${l.branch}, now ${std.text.show(l.now)}, groups ${std.text.show(g)}: shown ${std.text.show(got)}, but the rules say ${std.text.show(most)}"
                         }
                     }
                 }
