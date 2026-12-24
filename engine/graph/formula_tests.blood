@@ -43,7 +43,7 @@ priv fn start(w: World, q: Question) -> Vec<f64> {
     x
 }
 
-test "expansion scores follow spike 1's formula" {
+test "expansion scores follow the formula" {
     verify.property(seed: 3, trials: 10000) { mut t =>
         let w = World.draw(mut t, 7, 24)
         let q = Question.draw(mut t, w.nodes.len())

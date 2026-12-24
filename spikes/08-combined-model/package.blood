@@ -1,9 +1,0 @@
-/// Combined model of the commit protocol (spike 7) and the storage design (spike 4). Disposable.
-Package {
-    name: "joint"
-    version: "0.1.0"
-    entry: "joint.main"
-    deps: [
-        Dep { name: "verify", source: .Blood, caps: [] }
-    ]
-}

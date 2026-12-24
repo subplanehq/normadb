@@ -1,15 +1,17 @@
-# A small company. docs/ontology.md explains it.
+# The settings of the schema file. `min_in` works like `max_in`.
 format = 1
 name = "company"
 
 [entity.Agent]
-abstract = true
+abstract = true   # no record has this type itself
+# `text` is searched as words, and `string` is matched exactly.
 properties.name = { type = "text", required = true, weight = 2.0, language = "en" }
 
 [entity.Person]
-extends = "Agent"
+extends = "Agent"   # a search for Agent also finds Person
 properties.email = { type = "string", unique = true }
 properties.born = "date"
+properties.languages = { type = "string", many = true }
 
 [entity.Organization]
 extends = "Agent"
@@ -29,23 +31,24 @@ properties.page = "int"
 [relation.works_at]
 from = "Person"
 to = "Organization"
-inverse = "employs"
-weight = 1.5
-max_out = 3
+inverse = "employs"   # only for reading, not for writing
+weight = 1.5          # in graph expansion
+max_out = 3           # of these per person
+max_in = 100000
 properties.role = "string"
 
 [relation.part_of]
 from = "Unit"
 to = ["Unit", "Company"]
 inverse = "has_part"
-chain = true
+chain = true   # a query may follow it step by step
 min_out = 1
 max_out = 1
 
 [relation.knows]
 from = "Person"
 to = "Person"
-symmetric = true
+symmetric = true   # stored once, followed both ways
 weight = 0.5
 
 [relation.mentions]

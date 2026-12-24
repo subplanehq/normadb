@@ -1,5 +1,13 @@
-"""NormaDB client. Helpers live in ``normadb.files``, ``normadb.models``,
-``normadb.embed``, ``normadb.extract`` and ``normadb.review``."""
+"""NormaDB client.
+
+>>> db = Client("https://norma.example", key="...")
+>>> ns = db.namespace("acme")
+>>> ns.put([entity("Person", "ann", properties={"name": "Ann Li"}, acl="staff")])
+>>> person = db.as_caller(user="ann", groups=["staff"]).namespace("acme")
+>>> person.search(text="who is Ann", min_seq=ns.last_seq)
+
+Helpers live in ``normadb.files``, ``normadb.models``, ``normadb.embed``,
+``normadb.extract`` and ``normadb.review``."""
 
 from ._http import RetryPolicy
 from .client import Client, ImportReport, Namespace
