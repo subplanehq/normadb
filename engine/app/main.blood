@@ -1,18 +1,33 @@
-/// The program.
-///
-///     normadb run FILE            starts the engine and the worker, and restarts them after a crash
-///     normadb engine FILE         HTTP, queries and commits
-///     normadb worker FILE         background jobs for the engine
-///     normadb check FILE          checks the configuration and the storage
-///     normadb new-key             makes an API key, and its digest for the configuration file
-///
-/// FILE is described in config.blood. Storage credentials come from `AWS_ACCESS_KEY_ID`,
-/// `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
 namespace norma.app
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("normadb: $line") }
 
-priv const USAGE: str = "usage: normadb run|engine|worker|check FILE, or normadb new-key"
+priv const USAGE: str = "usage:
+  normadb run FILE       the engine and its worker, until SIGTERM
+  normadb engine FILE    only the engine
+  normadb worker FILE    only the worker
+  normadb check FILE     check the configuration and the storage
+  normadb new-key        make an API key and its digest
+
+Storage credentials: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN.
+SeaweedFS loses confirmed data in a power cut unless you run this in `weed shell`:
+  fs.configure -locationPrefix=/buckets/BUCKET -fsync -apply
+
+FILE:
+  listen = \"127.0.0.1:8080\"
+  node = \"node-1\"                  # no other node has this name
+  data = \"/var/lib/normadb\"        # no other node uses this directory
+  # development = true             # no keys, only on a loopback address
+
+  [bucket]                         # without versioning and Object Lock
+  endpoint = \"http://127.0.0.1:9000\"
+  name = \"norma\"
+
+  [[key]]
+  name = \"app\"
+  digest = \"...\"                   # from `normadb new-key`
+  rights = [\"read\", \"write\", \"admin\"]
+  all_namespaces = true"
 
 /// What the command line asks for.
 pub struct Args {
