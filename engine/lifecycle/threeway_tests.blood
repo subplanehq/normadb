@@ -9,7 +9,6 @@ priv fn some_side(mut t: std.Tape) -> Option<Fields> {
     .Some(f)
 }
 
-/// The meaning of a merge, worked out one field at a time and without the code under test.
 priv fn expected(b: Option<Fields>, s: Option<Fields>, t: Option<Fields>) -> (Option<Fields>, Vec<str>) {
     if s == b || s == t { return (t.clone(), []) }
     if t == b { return (s.clone(), []) }
@@ -56,7 +55,6 @@ test "settling every conflict lets the merge through, and changes only those fie
             let from = if r.take == .Source { s.clone() } else { g.clone() }
             if r.field == WHOLE { if after != from { return false } } else if part(after, r.field) != part(from, r.field) { return false }
         }
-        // Merging the same source again, with the source as the new base, does nothing.
         merge3(s, s, after, []).merged == .Keep
     }
 }
