@@ -1,0 +1,86 @@
+/// The one conditional write that every commit ends in, and how its outcome is settled.
+///
+/// Only an etag from the store proves that the write was applied. After any other reply the root is
+/// read back. If it holds exactly these bytes, the write landed. If it is unchanged, nothing is
+/// decided: the first request may still land, so the same bytes are sent again. If anything else is
+/// there, another writer took over. A commit ID inside the bytes makes every root unique, so equal
+/// bytes mean the same commit, even though etags depend only on contents.
+namespace norma.writer
+
+pub enum Settled {
+    /// It is the root now, or was. The epoch was current at `proven`, which is the time at which the
+    /// request that proved it was sent, never the time of its reply.
+    Applied { etag: str, proven: i64 }
+    /// Someone else's root is there. The write never lands from now on, but it may have landed just
+    /// before that root replaced it, so nobody may be told that it failed.
+    Replaced { root: norma.core.Object }
+    /// The root is gone. No protocol step does that, so it is damage from outside.
+    Vanished
+    /// Still open after `tries` attempts. Call again with the same bytes: `was` is unchanged.
+    Open { detail: str }
+}
+
+const FIRST_PAUSE_NS: i64 = 10_000_000
+const LONGEST_PAUSE_NS: i64 = 1_000_000_000
+
+/// Replaces the root whose etag is `was` by `bytes`, or creates it if `was` is `None`.
+pub fn replace_root(key: str, bytes: [u8], was: Option<str>, tries: u64) -> Settled
+    needs { norma.core.ObjectStore, norma.core.Timer }
+    requires tries > 0 {
+    let cond: norma.core.Cond = match was {
+        .Some(etag) => .Match { etag: etag.clone() },
+        .None => .Absent,
+    }
+    let detail = ""
+    let pause = FIRST_PAUSE_NS
+    let write = true
+    for _ in 0..tries {
+        let sent = norma.core.Timer.now_ns()
+        if write {
+            match move (try norma.core.ObjectStore.put(key, bytes, cond)) {
+                .Ok(etag) => return .Applied { etag, proven: sent },
+                .Err(e) => {
+                    detail = why(e)
+                    write = false
+                    // A lost race shows at once, so only an unclear answer is worth a pause.
+                    if e is .Refused { continue }
+                },
+            }
+        } else {
+            match move (try norma.core.ObjectStore.get(key, .All)) {
+                .Ok(o) => {
+                    if std.bytes.eq(o.body, bytes) { return .Applied { etag: o.etag.clone(), proven: sent } }
+                    if !(was is .Some(etag) && etag == o.etag) { return .Replaced { root: o.clone() } }
+                    write = true
+                },
+                .Err(.Missing) => {
+                    if was is .Some(_) { return .Vanished }
+                    write = true
+                },
+                .Err(e) => detail = why(e),
+            }
+            if write { continue }
+        }
+        norma.core.Timer.sleep_ns(pause)
+        pause = std.num.min(pause * 2, LONGEST_PAUSE_NS)
+    };
+    .Open { detail }
+}
+
+priv fn why(e: norma.core.StoreError) -> str { std.text.show(e) }
+
+/// Uploads an immutable object under its own name. The name belongs to this upload alone, so
+/// `Refused` means that an earlier attempt landed. `false` if that isn't known after `tries`.
+pub fn put_object(key: str, bytes: [u8], tries: u64) -> bool needs { norma.core.ObjectStore, norma.core.Timer } {
+    let pause = FIRST_PAUSE_NS
+    for _ in 0..tries {
+        match (try norma.core.ObjectStore.put(key, bytes, .Absent)) {
+            .Ok(_) => return true,
+            .Err(.Refused) => return true,
+            .Err(_) => (),
+        }
+        norma.core.Timer.sleep_ns(pause)
+        pause = std.num.min(pause * 2, LONGEST_PAUSE_NS)
+    }
+    false
+}

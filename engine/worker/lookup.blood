@@ -173,7 +173,7 @@ priv fn pick_keys(block: Block, bytes: [u8], hash: u64, i: u64, mut out: Vec<(u6
 priv fn bare(r: norma.core.Record) -> norma.core.Record {
     norma.core.Record {
         id: r.id.clone(), body: r.body.clone(), properties: r.properties.clone(), meta: r.meta.clone(),
-        acl: r.acl.clone(), vectors: [], sparse: [], tokens: [],
+        acl: r.acl.clone(), vectors: [], sparse: [], tokens: [], same_as: r.same_as.clone(),
     }
 }
 

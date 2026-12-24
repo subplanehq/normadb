@@ -1,0 +1,90 @@
+/// Names for new objects, and which uploads no applied root refers to yet.
+namespace norma.writer
+
+/// Shared by a node's writers and by whoever uploads for them.
+pub shareable service UploadBook {
+    /// This node writes the namespace now, under this epoch and nonce. Older entries are dropped.
+    fn open(ns: str, epoch: norma.core.Epoch, nonce: norma.core.Id128);
+    /// A name that was never used. It counts as pending from now on. `None` if this node isn't the
+    /// writer.
+    fn name(ns: str) -> Option<norma.core.ObjectId>;
+    fn is_pending(ns: str, id: norma.core.ObjectId) -> bool;
+    fn settled(ns: str, ids: [norma.core.ObjectId]);
+    fn all(ns: str) -> Option<Vec<norma.core.ObjectId>>;
+    fn close(ns: str);
+    /// Nothing from before this commit is left in the local log.
+    fn log_erased(ns: str, seq: norma.core.Seq);
+    fn erased(ns: str) -> norma.core.Seq;
+}
+
+priv struct Book { epoch: norma.core.Epoch, nonce: norma.core.Id128, next: u64, pending: Set<norma.core.ObjectId>, erased: norma.core.Seq }
+
+priv fn with_book(mut books: Map<str, Book>, ns: str, f: |mut Book| -> ()) {
+    if books.index_of_opt(ns) is .Some(i) { books.with_value_mut(i, f) }
+}
+
+pub layer UploadBook.InMemory: UploadBook {
+    let books: std.sync.Mutex<Map<str, Book>> = std.sync.Mutex.new(Map.new())
+    fn open(ns: str, epoch: norma.core.Epoch, nonce: norma.core.Id128) {
+        books.with { mut b => b.insert(ns.clone(), Book { epoch, nonce, next: 0, pending: Set.new(), erased: norma.core.Seq { n: 0 } }) }
+    }
+    fn name(ns: str) -> Option<norma.core.ObjectId> { books.with { mut b => next_name(mut b, ns) } }
+    fn is_pending(ns: str, id: norma.core.ObjectId) -> bool {
+        books.with { b => match b.get_view(ns) { .Some(k) => k.pending.contains(id), .None => false } }
+    }
+    fn settled(ns: str, ids: [norma.core.ObjectId]) { books.with { mut b => release_all(mut b, ns, ids) } }
+    fn all(ns: str) -> Option<Vec<norma.core.ObjectId>> {
+        books.with { b => match b.get_view(ns) { .Some(k) => .Some(k.pending.items()), .None => .None } }
+    }
+    fn close(ns: str) { books.with { mut b => { let _ = b.remove(ns) } } }
+    fn log_erased(ns: str, seq: norma.core.Seq) { books.with { mut b => set_erased(mut b, ns, seq) } }
+    fn erased(ns: str) -> norma.core.Seq { books.with { b => match b.get_view(ns) { .Some(k) => k.erased, .None => norma.core.Seq { n: 0 } } } }
+}
+
+priv fn next_name(mut books: Map<str, Book>, ns: str) -> Option<norma.core.ObjectId> {
+    let .Some(i) = books.index_of_opt(ns) else { return .None }
+    let out: Option<norma.core.ObjectId> = .None
+    books.with_value_mut(i) { mut k =>
+        let id = norma.core.ObjectId { epoch: k.epoch, nonce: k.nonce, n: k.next }
+        k.next += 1
+        let _ = k.pending.insert(id)
+        out = .Some(id)
+    }
+    out
+}
+
+priv fn release_all(mut books: Map<str, Book>, ns: str, ids: [norma.core.ObjectId]) {
+    let .Some(i) = books.index_of_opt(ns) else { return }
+    books.with_value_mut(i) { mut k => for id in ids { let _ = k.pending.remove(id) } }
+}
+
+priv fn set_erased(mut books: Map<str, Book>, ns: str, seq: norma.core.Seq) {
+    let .Some(i) = books.index_of_opt(ns) else { return }
+    books.with_value_mut(i) { mut k => k.erased = seq }
+}
+
+priv const UPLOAD_TRIES: u64 = 8
+
+pub fn ids_of(objects: [norma.core.ObjectRef]) -> Vec<norma.core.ObjectId> { [o.id for o in objects] }
+
+pub layer norma.core.WriterUploads.Live: norma.core.WriterUploads needs { UploadBook, norma.core.ObjectStore, norma.core.Timer, norma.core.Jobs } {
+    fn put(ns: str, bytes: [u8]) -> norma.core.ObjectRef fails { norma.core.Fault } {
+        let .Some(id) = UploadBook.name(ns) else { fail norma.core.Fault.of(.NotWriter, "another node writes this namespace") }
+        // A failed upload may still land later. Nothing refers to its name, so clean-up takes it.
+        if !put_object(id.key(ns), bytes, UPLOAD_TRIES) {
+            UploadBook.settled(ns, [id])
+            fail norma.core.Fault.of(.StorageUnavailable, "an upload didn't finish")
+        }
+        norma.core.ObjectRef.of(id, bytes)
+    }
+    fn drop(ns: str, objects: [norma.core.ObjectRef]) { UploadBook.settled(ns, ids_of(objects)) }
+    fn pending(ns: str) -> Vec<norma.core.ObjectId> fails { norma.core.Fault } {
+        let .Some(out) = UploadBook.all(ns) else { fail norma.core.Fault.of(.NotWriter, "another node writes this namespace") }
+        for id in norma.core.Jobs.pending(ns) { out.push(id) }
+        out
+    }
+}
+
+pub layer norma.core.WriterLog.Live: norma.core.WriterLog needs { UploadBook } {
+    fn erased_before(ns: str, seq: norma.core.Seq) -> bool { UploadBook.erased(ns).n >= seq.n }
+}
