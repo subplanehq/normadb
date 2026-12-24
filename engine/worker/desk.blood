@@ -92,7 +92,7 @@ priv fn run_checked(w: Work) -> Outcome needs { Crew, norma.core.ObjectStore, st
 }
 
 /// Makes and stores the next manifest. `made` lists what was stored, even after a failure.
-priv fn land(ns: str, l: Landing, mut made: Vec<norma.core.ObjectRef>) -> norma.core.ObjectRef needs { norma.core.Blocks, norma.core.WriterUploads, norma.core.Timer } fails { JobFailed } {
+priv fn land(ns: str, l: Landing, mut made: Vec<norma.core.ObjectRef>) -> norma.core.ObjectRef needs { norma.core.Blocks, norma.core.WriterUploads, norma.core.Timer, std.tasks.Tasks } fails { JobFailed } {
     let m = settle(ns, l.root, l.branch, l.loaded, l.jobs, mut made)?
     put_object(ns, norma.core.encode_object(.Manifest, m), mut made)?
 }
