@@ -38,7 +38,7 @@ pub fn Keeper.ready(mut k: Keeper, r: norma.core.Root, wall_ns: i64) -> Option<n
 }
 
 pub fn Keeper.step(mut k: Keeper, ns: str, r: norma.core.Root) -> bool
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex, norma.core.RowRules }
     fails { norma.core.StoreError, norma.core.Damaged, norma.core.Fault, norma.core.IndexError, norma.core.BuildError }
     requires r.is_loaded()
 {
@@ -114,7 +114,7 @@ priv fn Office.end(mut o: Office, ns: str, move keeper: Keeper, change: Option<n
 priv fn new_office() -> Shared<Mutex<Office>> { Shared.new(Mutex.new(Office { desks: Map.new(), shelf: Map.new() })) }
 
 pub layer Live: norma.core.Upkeep, norma.core.Caretaker
-    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex }
+    needs { norma.core.ObjectStore, norma.core.WriterUploads, norma.core.WriterLog, norma.core.Jobs, norma.core.Timer, norma.core.PartBuilder, norma.core.RecordIndex, norma.core.RowRules }
 {
     let office: Shared<Mutex<Office>> = new_office()
 
