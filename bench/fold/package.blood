@@ -1,0 +1,14 @@
+/// `blood build norma.bench.fold.main --release -o fold`. Gate E: how many rows per second the background jobs keep up with (docs/architecture.md, section 15).
+Package {
+    name: "norma.bench.fold"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "norma.core", source: .Path { path: "../../engine/core" } }
+        Dep { name: "norma.host", source: .Path { path: "../../engine/host" }, caps: [.Clock, .Random] }
+        Dep { name: "norma.graph", source: .Path { path: "../../engine/graph" } }
+        Dep { name: "norma.permissions", source: .Path { path: "../../engine/permissions" } }
+        Dep { name: "norma.vector", source: .Path { path: "../../engine/vector" }, caps: [.Scheduler] }
+        Dep { name: "norma.worker", source: .Path { path: "../../engine/worker" }, caps: [.Fs, .Net] }
+    ]
+}
