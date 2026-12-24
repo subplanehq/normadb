@@ -32,6 +32,7 @@ priv fn sample(mut t: std.Tape, n: u64, size: u64) -> norma.core.Row {
     r.properties.push(norma.core.Property { name: "p", value: .Int(t.draw<i64>()) })
     if t.pick(2) == 0 { r.vectors.push(norma.core.DenseVector { space: "v", values: [t.pick(100).to_f32() for _ in 0..t.pick(size / 4 + 1)] }) }
     if t.pick(5) == 0 { r.sparse.push(norma.core.SparseVector { space: "s", indices: [1, 7], weights: [0.5, 1.5] }) }
+    if t.pick(5) == 0 { r.same_as = .Some(norma.core.PublicId.of("Thing", "other")) }
     norma.core.Row { rec: norma.core.RecNo.of(n), id, type_no: .Entity(norma.core.TypeNo { n: 1 }), acl: norma.core.AclNo { n: t.pick(9).to_u32() }, record: .Some(r) }
 }
 

@@ -1,0 +1,65 @@
+namespace norma.writer
+
+priv fn logged(n: u64, size: u64) -> Logged {
+    Logged { id: norma.core.Id128 { hi: n, lo: 1 }, base: n / 2, body: [(n & 255).to_u8() for _ in 0..size] }
+}
+
+const NODE: norma.core.Id128 = norma.core.Id128 { hi: 9, lo: 9 }
+
+test "a log reads back what was appended, across a rewrite" {
+    provide { std.sys.MemFs } {
+        let l = LocalLog.start("/log", 3, NODE, 1, 1, [])?
+        l.append([logged(1, 10), logged(2, 0)])?
+        l.append([logged(3, 5)])?
+        l.rewrite([logged(2, 0), logged(3, 5)])?
+        l.append([logged(4, 7)])?
+        let .Some(r) = recover_log("/log")? else { assert false; return }
+        assert r.epoch == 3 && r.owner == NODE && !r.damaged && r.next_segment == 3
+        assert [x.id.hi for x in r.writes] == [2, 3, 4]
+        assert r.writes[2].body.len() == 7 && r.writes[2].base == 2
+        assert std.sys.Fs.list("/log")?.len() == 1
+    }
+}
+
+test "nothing to recover from a missing or empty folder" {
+    provide { std.sys.MemFs } {
+        assert recover_log("/log")? is .None
+        std.sys.Fs.make_dir_all("/log")?
+        assert recover_log("/log")? is .None
+    }
+}
+
+/// Random appends, settling and rewrites with failing writes, then a power cut.
+test "a power cut never loses a synced request" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    provide { std.sim.SimDisk } {
+        let synced: Vec<u64> = []
+        let settled: Set<u64> = []
+        provide { std.sys.SimFs } {
+            let l = LocalLog.start("/log", 3, NODE, 1, 1, [])?
+            std.sim.Disk.faults_from(mut tape, 40, 1_000_000)
+            let next: u64 = 1
+            for _ in 0..tape.pick(25) {
+                if tape.pick(4) == 0 {
+                    for n in synced { if tape.bool() { let _ = settled.insert(n) } }
+                    let _ = try l.rewrite([logged(n, n % 50) for n in synced if !settled.contains(n)])
+                } else {
+                    let group = [logged(next + i, (next + i) % 50) for i in 0..tape.pick(4)]
+                    next += group.len()
+                    if (try l.append(group)) is .Ok(_) { for x in group { synced.push(x.id.hi) } }
+                }
+            }
+        }
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        std.sim.Disk.crash_from(mut tape)
+        provide { std.sys.SimFs } {
+            let .Some(r) = recover_log("/log")? else { assert false; return }
+            let found: Set<u64> = []
+            for x in r.writes {
+                assert x.body.len() == x.id.hi % 50
+                assert found.insert(x.id.hi)
+            }
+            for n in synced { assert found.contains(n) || settled.contains(n) }
+        }
+    }
+}
