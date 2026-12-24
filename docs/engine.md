@@ -39,11 +39,12 @@ One package per area, in `engine/<area>`, with package name and namespace `norma
 | `engine/vector` | Clusters, codes, rescoring, cluster jobs | Threads |
 | `engine/text` | Words, sparse vectors, filters, MaxSim | |
 | `engine/graph` | Expansion, chains, PageRank | |
-| `engine/ontology` | Schema compiler, rules, OWL and RDF import | |
+| `engine/ontology` | Schema compiler, rules, OWL and RDF import. See [ontology.md](ontology.md) | |
+| `engine/ontology-tool` | Command line: import, check and compare schema files | Files |
 | `engine/permissions` | Table of access lists, permission parts and their cache, commands that change them | |
 | `engine/query` | Snapshots, planner, fusion, shard coordinator | Threads |
 | `engine/api` | HTTP and JSON | Network |
-| `engine/worker` | Jobs: folding, compaction, splits. Record parts | |
+| `engine/worker` | Jobs: folding, compaction, splits, resharding. Record parts. The link between engine and worker process | Network, files, for that link |
 | `engine/supervisor` | Restarts the other processes | Processes |
 | `engine/app` | The program: roles and wiring | Everything |
 | `engine/verify` | Reference model, simulator and whole-system tests. Results are in [verification.md](verification.md) | |
@@ -76,7 +77,7 @@ All in `engine/core`, namespace `norma.core`.
 | `reach.blood` | Lists everything a root reaches, from stored bytes |
 | `limits.blood` | Limits, codecs and tunable settings |
 | `record_set.blood` | Record sets |
-| `acls.blood`, `scope.blood` | Access lists per record, and the `Scope` check |
+| `acls.blood`, `today.blood`, `scope.blood` | Access lists per record, what today's lists ask of an older snapshot, and the `Scope` check |
 | `fault.blood` | The error codes of the API |
 | `timer.blood` | Clock and randomness, simulated clock, deadlines |
 | `store_api.blood` | The object storage effect |

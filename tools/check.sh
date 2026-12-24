@@ -6,4 +6,5 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_QUERY_V2_COLD=1 BLOOD_NO_VERDICT_CACHE=1
 blood pkg fetch
 blood check
-blood test --all-reaching "$@"
+# Some tests explore millions of states, and all of them share the cores. Blood's own limit is 30 s.
+blood test --all-reaching --timeout=180 "$@"

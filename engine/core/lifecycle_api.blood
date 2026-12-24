@@ -74,15 +74,30 @@ pub struct RecordChange {
     pub conflicts: Vec<str>
 }
 
+priv const SCHEMA: str = "@schema"
+
+/// Stands for one setting of the schema where a merge expects a record. Its text form is
+/// `@schema/<path>`, and no record can have it.
+pub fn schema_choice(path: str) -> PublicId { PublicId.of(SCHEMA, path) }
+
+pub fn PublicId.is_schema_choice(id: PublicId) -> bool { id.type_name == SCHEMA }
+
 /// Everything that a merge would do, in order of public ID.
 @derive(Eq, Show)
 pub struct Review {
     pub source_version: ContentVersion
     pub target_version: ContentVersion
     pub changes: Vec<RecordChange>
-    /// Both sides changed the ontology in ways that don't fit together.
-    pub ontology_conflicts: Vec<str>
+    /// Settings of the schema that both sides changed differently, as paths such as
+    /// `relation.works_at.weight`. A [[Settled]] answers one with `schema_choice(path)` as its ID.
+    pub schema_conflicts: Vec<str>
     pub violations: Vec<Violation>
+}
+
+/// The rule check of the writer, without a commit. The writer area implements it.
+pub shareable service RowRules {
+    /// What the writer would refuse these rows for.
+    fn violations(ns: str, root: Root, rows: Rewrite) -> Vec<Violation> fails { Fault };
 }
 
 /// Merge previews. The caller must check that the user may see every changed record, on each side,
@@ -104,4 +119,12 @@ pub fn Root.changes_needed_after(r: Root, no: BranchNo) -> Seq
     }
     for s in r.retained.here() { if s.branch == no { at = std.num.min(at, s.seq.n) } }
     Seq { n: at }
+}
+
+/// Whether a fold must keep the branch's `last_acls`. A retained snapshot of the branch can show its deleted
+/// records. So can one of a branch made from it, now or later, and once that branch is dropped this one is asked.
+pub fn Root.keeps_last_acls(r: Root, no: BranchNo) -> bool requires r.is_loaded() {
+    r.retained.here().any { s => s.branch == no }
+        || r.branches.here().any { b => b.parent == .Some(no) }
+        || r.dropped.here().any { b => b.parent == .Some(no) || b.no == no }
 }

@@ -1,0 +1,20 @@
+/// This area's commands, for the `Commands` layer that `norma.app` puts together.
+namespace norma.lifecycle
+
+/// The plan for one of this package's commands. `None` for a command of another area.
+pub fn plan(ns: str, root: norma.core.Root, c: norma.core.CommandRequest) -> Option<norma.core.Plan>
+    needs { norma.core.ObjectStore, norma.core.RecordIndex, norma.core.WriterUploads, norma.core.Timer } fails { norma.core.Fault }
+    requires root.is_loaded()
+{
+    let now = norma.core.Timer.wall_ns()
+    match c.command {
+        .CreateBranch { name, from_ref, from_snapshot } => .Some(plan_branch(root, name, from_ref, from_snapshot, now)?),
+        .DropBranch { name } => .Some(plan_drop(root, name)?),
+        .Merge { branch, to_parent, source_version, target_version, settled, .. } => .Some(plan_merge(ns, root, branch, to_parent, source_version, target_version, settled)?),
+        .Retain { name, branch, expires } => .Some(plan_retain(ns, root, name, branch, expires, now)?),
+        .Release { name } => .Some(plan_release(root, name)?),
+        .Purge { ids, reason } => .Some(plan_purge(ns, root, ids, reason, now)?),
+        .DeclareDestroyed { node, .. } => .Some(plan_declare(root, node, c.user, now)?),
+        _ => .None,
+    }
+}
