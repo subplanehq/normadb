@@ -1,23 +1,16 @@
-/// The snapshot manifest: what one branch's folded data consists of.
 namespace norma.core
 
-/// Rows kept in place, or moved to immutable pages of `ObjectKind.Page` once they outgrow their
-/// budget. A page holds a packed `Vec<T>`.
 @derive(Eq, Show, bind.Pack)
 pub enum Paged<T> {
     Here(Vec<T>),
     Pages(Vec<ObjectRef>),
 }
 
-/// What a part holds. Each area defines the layout of its own kinds.
 @derive(Copy, Eq, Hash, Show, bind.Pack)
 pub enum PartKind {
-    /// Record number to content, and public ID to record number.
     Records,
     KeyIndex,
-    /// 1-bit codes by cluster, and the add lists.
     VectorCodes,
-    /// 8-bit and float16 vectors by record number.
     VectorMiddle,
     VectorExact,
     RelationsOut,
@@ -26,7 +19,6 @@ pub enum PartKind {
     Sparse,
     Tokens,
     Filters,
-    /// Record number to access list. A shard's parts also cover the relations with an entry on that shard.
     AclColumn,
 }
 
@@ -34,24 +26,16 @@ pub enum PartKind {
 pub struct Part {
     pub kind: PartKind
     pub shard: ShardNo
-    /// The job that made it. Parts of one shard and job hold the same records, each kind its own
-    /// view of them, and are merged together.
     pub job: JobNo
     pub object: ObjectRef
-    /// The part's own directory of sections, in a format its area defines.
     pub directory: Section
     pub rows: u64
     pub first: RecNo
     pub last: RecNo
-    /// The cluster, for parts ordered by cluster that hold just one.
     pub cluster: Option<ClusterNo>
-    /// The vector space, for parts that belong to one.
     pub space: str
-    /// Rows of this part that the snapshot hides: a packed `Vec<RecNo>`.
     pub mask: Option<ObjectRef>
-    /// How many records the mask names. A few of them may have no row here.
     pub hidden: u64 = 0
-    /// For `Text` parts, all its passages, hidden ones included.
     pub text: TextTotals
 }
 
@@ -61,19 +45,15 @@ pub struct BlockPlace {
     pub shard: ShardNo
 }
 
-/// How many shards a block table has. An empty one belongs to a new namespace with one shard.
 pub fn shard_count(places: [BlockPlace]) -> u16 {
     let n: u16 = 1
     for p in places { if p.shard.n >= n { n = p.shard.n + 1 } }
     n
 }
 
-/// Where a block lives that no table names yet, because its records are still in the tail. Readers and folding must
-/// agree on it.
+/// Readers and folding must agree on where a block lives that no table names yet.
 pub fn new_block_shard(shards: u16, block: u32) -> ShardNo requires shards > 0 { ShardNo { n: (block % shards.to_u32()).to_u16() } }
 
-/// A cluster of one vector space on one shard. Resharding can put one number on two shards, with the same centre. A
-/// split on one shard then ends it only there.
 @derive(Eq, Show, bind.Pack)
 pub struct Cluster {
     pub no: ClusterNo
@@ -83,7 +63,6 @@ pub struct Cluster {
     pub live: u32
 }
 
-/// What one commit changed on this branch. Kept until every merge marker has passed it.
 @derive(Eq, Show, bind.Pack)
 pub struct ChangeList {
     pub seq: Seq
@@ -91,8 +70,6 @@ pub struct ChangeList {
     pub deleted: Vec<PublicId>
 }
 
-/// Passages and their words. Totals of a shard still count passages that were replaced since the last
-/// compaction. `strict` BM25 computes exact ones per caller.
 @derive(Copy, Eq, Show, Default, bind.Pack)
 pub struct TextTotals {
     pub passages: u64
@@ -104,7 +81,6 @@ pub struct Manifest {
     pub seq: Seq
     pub parents: Vec<Seq>
     pub content: ContentVersion
-    /// Wall clock at the commit, for people. No rule depends on it.
     pub time: i64
     pub settings: Settings
     pub ontology: Option<ObjectRef>
@@ -112,13 +88,12 @@ pub struct Manifest {
     pub blocks: Paged<BlockPlace>
     pub clusters: Paged<Cluster>
     pub changes: Paged<ChangeList>
-    /// `LastAcls.rows` of the branch, without what is still in the tail.
     pub last_acls: Paged<LastAcl>
     pub text: Vec<TextTotals>
     pub records: u64
 }
 
-/// The ontology version of docs/api.md, section 12: another number for another schema, and 0 without one. It isn't a count.
+/// Another number for another schema, and 0 without one. It isn't a count.
 pub fn Manifest.ontology_version(m: Manifest) -> u64 {
     match m.ontology { .Some(o) => std.num.max(o.digest.lo & 0x1f_ffff_ffff_ffff, 1), .None => 0 }
 }
@@ -131,7 +106,6 @@ pub fn Manifest.empty(settings: Settings) -> Manifest {
     }
 }
 
-/// Reads the rows of a section, wherever they are.
 pub fn Paged.rows<T: bind.Pack + std.Clone>(p: Paged<T>, ns: str) -> Vec<T> needs { ObjectStore } fails { StoreError, Damaged } {
     match p {
         .Here(rows) => rows.clone(),

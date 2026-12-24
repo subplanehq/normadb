@@ -1,12 +1,10 @@
-/// Typed expansion over one or two hops. The formula is spike 1's: a node passes on its score times the
-/// relation weight, divided by the square root of its visible relations of that type.
+/// A node passes on its score times the relation weight, divided by the square root of its visible relations of
+/// that type.
 namespace norma.graph
 
-/// A step with its relation weight, from the ontology or from the query. At 0 it isn't followed.
 @derive(Copy, Show)
 pub struct Weighted { pub step: norma.core.Step, pub weight: f64 }
 
-/// A starting node and how much it matters. Both come from search, or from an entity the client named.
 @derive(Copy, Show)
 pub struct Seed { pub node: norma.core.RecNo, pub mass: f64 }
 
@@ -20,13 +18,10 @@ pub struct Expand {
     pub per_node: PerStep = per_step_of(20)
     pub keep: Keep = keep_of(100)
     pub budget: Budget = budget_of(100_000)
-    /// Only relations that hold at this time, in microseconds since 1970.
     pub at: Option<i64> = .None
-    /// Share of the second hop in the final score.
     pub second: f64 = 0.3
 }
 
-/// The relation that added most to a node's score.
 @derive(Copy, Eq, Show)
 pub struct Via { pub from: norma.core.RecNo, pub relation: norma.core.RecNo, pub step: norma.core.Step }
 
@@ -34,29 +29,22 @@ pub struct Via { pub from: norma.core.RecNo, pub relation: norma.core.RecNo, pub
 pub struct Reached {
     pub node: norma.core.RecNo
     pub score: f64
-    /// Best relation from a starting node, if one leads here directly.
     pub first: Option<Via>
-    /// Best relation from an intermediate node. That node has its own `first`.
     pub second: Option<Via>
 }
 
 pub struct Expanded {
-    /// Best first, then by record number.
     pub reached: Vec<Reached>
-    /// Visible relations read.
     pub read: u64
-    /// The budget cut something off. The answer must say that it is incomplete.
     pub incomplete: bool
 }
 
-/// A weight, mass or share that isn't a finite number of at least 0, or shares outside their range.
 @derive(Copy, Eq, Show)
 pub struct BadWeight {}
 
 @inline
 priv fn usable(x: f64) -> bool { std.f64.is_finite(x) && x >= 0.0 && x <= 1.0e12 }
 
-/// Scores of nodes, in the order they were first reached.
 struct Board { at: Map<norma.core.RecNo, u64>, nodes: Vec<Seed>, via: Vec<Via>, best: Vec<f64> }
 
 fn Board.new() -> Board { Board { at: Map.new(), nodes: [], via: [], best: [] } }
@@ -73,7 +61,6 @@ fn Board.add(mut b: Board, node: norma.core.RecNo, x: f64, via: Via) {
     b.best.push(x)
 }
 
-/// Scales the best score to 1, as spike 1 did for each hop.
 fn Board.scale(mut b: Board) {
     let top: f64 = 0.0
     for n in b.nodes { if n.mass > top { top = n.mass } }
@@ -84,7 +71,6 @@ pub fn best_first(a: Seed, b: Seed) -> std.Ordering {
     if a.mass > b.mass { .Less } else if a.mass < b.mass { .Greater } else { a.node.cmp(b.node) }
 }
 
-/// Each node once, with its masses added up, best first.
 priv fn distinct(seeds: Vec<Seed>) -> Vec<Seed> fails { BadWeight } {
     let at: Map<norma.core.RecNo, u64> = Map.new()
     let out: Vec<Seed> = []
@@ -107,20 +93,15 @@ priv fn followed(steps: Vec<Weighted>) -> Vec<Weighted> fails { BadWeight } {
     out
 }
 
-/// An expansion between two round trips, driven like [[Walk]]: send what `ask` gives to all shards, hand the replies
-/// to `absorb`, and call `finish` when `ask` gives `None`. [[expand]] does it over [[Shards]].
 pub struct Expansion {
     steps: Vec<Weighted>
-    /// Where the next hop starts, best first.
     front: Vec<Seed>
     hops_left: u64
-    /// What a hop's scores count for: 1, and then `Expand.second`.
     share: f64
     second: f64
     per_node: u64
     keep: u64
     budget: u64
-    /// Visible relations that may still be read.
     left: u64
     at: Option<i64>
     reached: Vec<Reached>
@@ -137,13 +118,12 @@ pub fn Expansion.new(ask: Expand) -> Expansion fails { BadWeight } {
     }
 }
 
-/// The next round trip, or `None` when there is nothing more to ask.
 pub fn Expansion.ask(x: Expansion) -> Option<norma.core.HopAsk> {
     if x.hops_left == 0 || x.left == 0 || x.front.is_empty() || x.steps.is_empty() { return .None }
     .Some(norma.core.HopAsk { nodes: [s.node for s in x.front], steps: [s.step for s in x.steps], per_node: x.per_node, budget: x.left, at: x.at })
 }
 
-/// Contributions are added in slot order and then best first, so the rounding is the same for any number of shards.
+/// Contributions are added in slot order, so the rounding is the same for any number of shards.
 pub fn Expansion.absorb(mut x: Expansion, ask: norma.core.HopAsk, replies: Vec<norma.core.HopReply>) -> () fails { norma.core.IndexError } {
     let hop = merge(ask, replies)?
     let board = Board.new()
@@ -173,7 +153,6 @@ pub fn Expansion.absorb(mut x: Expansion, ask: norma.core.HopAsk, replies: Vec<n
     x.share = x.second
     x.left -= hop.read
     x.hops_left -= 1
-    // With nothing left of the budget, whatever comes next is unknown.
     if hop.cut || (x.left == 0 && x.hops_left > 0 && !x.front.is_empty()) { x.incomplete = true }
 }
 
@@ -192,7 +171,6 @@ pub fn expand(ask: Expand) -> Expanded needs { Shards } fails { norma.core.Index
     x.finish()
 }
 
-/// The relations that lead from a starting node to `reached[i]`, one or two of them.
 pub fn Expanded.path(x: Expanded, i: u64) -> Vec<Via> {
     if x.reached[i].first is .Some(v) { return [v] }
     let .Some(last) = x.reached[i].second else { return [] }

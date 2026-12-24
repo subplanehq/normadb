@@ -1,17 +1,11 @@
-/// Reads RDF/XML, the form in which most OWL files are saved.
-/// The grammar is https://www.w3.org/TR/rdf-syntax-grammar/.
-///
-/// No external file is ever loaded. Entities that the file itself declares are expanded, because
-/// ontology editors write `&owl;Class` for a full IRI.
+/// No external file is ever loaded.
 namespace norma.ontology
 
 const MAX_XML_DEPTH: u64 = 200
-/// The most text that entities may add to one file.
 const MAX_ENTITY_BYTES: u64 = 67_108_864
 const XML_SPACE: str = "http://www.w3.org/XML/1998/namespace"
 
 priv struct Attr {
-    /// The namespace and local name joined, as RDF asks.
     name: str
     value: str
 }
@@ -23,15 +17,12 @@ priv struct Element {
     text: str
     base: str
     language: str
-    /// Byte offset of the tag, for error messages.
     at: u64
 }
 
 priv struct Open {
     element: Element
-    /// The tag as written, to match the end tag.
     tag: str
-    /// How many namespace bindings were in force outside this element.
     outer: u64
 }
 
@@ -45,7 +36,6 @@ priv struct Binding {
     space: str
 }
 
-/// Reads an RDF/XML document. `base` completes relative IRIs unless the file sets `xml:base`.
 pub fn read_rdfxml(text: str, base: str) -> Graph fails { RdfError } {
     if text.len() > MAX_RDF_BYTES { fail RdfError { line: 1, column: 1, message: "the file is over $MAX_RDF_BYTES bytes" } }
     let root = read_tree(text, base)?
@@ -71,7 +61,6 @@ priv fn scan_error(text: str, e: xml.Error) -> RdfError {
     }
 }
 
-/// The scanner with every token's text at hand.
 priv fn read_tree(text: str, base: str) -> Element fails { RdfError } {
     let s = xml.Scanner.with_options(xml.Options { max_token_bytes: MAX_RDF_BYTES })
     s.push(text)
@@ -146,7 +135,6 @@ priv fn open_element(tag: str, raw: Vec<Attr>, bindings: Vec<Binding>, stack: Ve
     e
 }
 
-/// `owl:Class` as a full IRI. An attribute without a prefix has no namespace.
 priv fn full_name(name: str, bindings: Vec<Binding>, element: bool, text: str, at: u64) -> str fails { RdfError } {
     let colon: Option<u64> = (try name.find(":")).ok()
     let prefix: str = match colon { .Some(c) => name[0..c].clone(), .None => "" }
@@ -161,7 +149,6 @@ priv fn full_name(name: str, bindings: Vec<Binding>, element: bool, text: str, a
     fail wrong_at(text, at, "the prefix $prefix: is not declared")
 }
 
-/// Finds `<!ENTITY name "value">` in a DOCTYPE. External and parameter entities are left out.
 priv fn read_entities(body: str, mut out: Vec<Entity>) {
     let at: u64 = 0
     while (try body.find_from("<!ENTITY", at)).ok() is .Some(found) {
@@ -189,8 +176,7 @@ priv fn skip_space(s: str, from: u64) -> u64 {
     i
 }
 
-/// Expands the file's own entities once, then the ones that XML defines. A value is not expanded
-/// again, so entities can't multiply.
+/// A value is not expanded again, so entities can't multiply.
 priv fn decode_text(raw: str, entities: Vec<Entity>, mut added: u64, text: str, at: u64) -> str fails { RdfError } {
     if !raw.contains("&") { return raw.clone() }
     let out: str = ""
@@ -228,7 +214,6 @@ priv fn Element.attr(e: Element, name: str) -> Option<str> {
     .None
 }
 
-/// Whether an attribute belongs to the syntax and doesn't state a fact.
 priv fn is_syntax(name: str) -> bool {
     if !name.starts_with(RDF) { return !name.contains(":") }
     let local: str = name[RDF.len()..]
@@ -289,7 +274,6 @@ priv fn property_elements(mut g: Graph, subject: TermId, parent: Element, text: 
         let o: TermId = property_object(mut g, e, text)?
         add(mut g, subject, p, o, e, text)?
         if e.attr("${RDF}ID") is .Some(id) {
-            // The statement itself has a name, so facts can be stated about it.
             let full = resolve_iri(e.base, "#$id")
             let it: TermId = g.iri(full)
             let kind: TermId = g.iri("${RDF}type")
@@ -329,7 +313,6 @@ priv fn property_object(mut g: Graph, e: Element, text: str) -> TermId fails { R
         return tail
     }
     if parse.len() > 0 {
-        // XML literals keep only their text. Ontologies use them for formatted comments.
         return g.term(.Literal { text: e.text.clone(), datatype: "${RDF}XMLLiteral", language: "" })
     }
     if e.children.len() > 1 { fail wrong_at(text, e.at, "a property holds more than one element") }

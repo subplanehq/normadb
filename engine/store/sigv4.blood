@@ -1,14 +1,9 @@
-/// AWS Signature Version 4 in the `Authorization` header, for a body sent in one piece.
-/// Follows S3's rules: the path is encoded once and never normalized. Opens no connection.
-///
-/// Blood's cryptography is unaudited. A signature proves to the bucket who sent a request. It
-/// protects no data that leaves the machine, which is the TLS proxy's job.
+/// S3's rules: the path is encoded once and never normalized.
 namespace norma.store
 
 pub struct Credentials {
     pub access_key: str,
     pub secret: str,
-    /// A temporary credential's token, or empty.
     pub token: str = "",
 }
 
@@ -20,15 +15,11 @@ pub struct Pair {
 
 pub fn pair(name: str, value: str) -> Pair { Pair { name: name.clone(), value: value.clone() } }
 
-/// What a signature covers. Every header here is signed.
 pub struct Unsigned {
     pub method: str,
-    /// Already encoded by [[encode_path]].
     pub path: str,
-    /// Already encoded by [[encode_query]].
     pub query: str,
     pub headers: Vec<Pair>,
-    /// Lowercase hex SHA-256 of the body.
     pub payload_hash: str,
 }
 
@@ -38,10 +29,8 @@ pub struct Signature {
     pub authorization: str,
 }
 
-/// Lowercase hex SHA-256.
 pub fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
 
-/// Encodes a path: everything but letters, digits, `-`, `.`, `_`, `~` and `/`.
 pub fn encode_path(path: str) -> str {
     let out: str = ""
     let first: bool = true
@@ -53,7 +42,6 @@ pub fn encode_path(path: str) -> str {
     out
 }
 
-/// Encodes a query and puts it in the order that the signature needs.
 pub fn encode_query(query: [Pair]) -> str {
     let encoded: Vec<Pair> = []
     for q in query {
@@ -78,8 +66,7 @@ priv fn sort_pairs(mut xs: Vec<Pair>) {
 
 priv fn mac(key: [u8], text: str) -> [u8; 32] { std.crypto.hmac_sha256(key, std.bytes.of_str(text)) }
 
-/// Signs `r` for S3 at `time`, written like `20130524T000000Z`. Header names must differ, and
-/// values must hold no double blanks.
+/// `time` is written like `20130524T000000Z`. Header names must differ, and values must hold no double blanks.
 pub fn sign(who: Credentials, area: str, r: Unsigned, time: str) -> Signature requires time.len() == 16 {
     let headers: Vec<Pair> = []
     for h in r.headers { headers.push(Pair { name: std.text.ascii_lower_str(h.name), value: h.value.trim() }) }

@@ -1,23 +1,17 @@
-/// Time and randomness. Engine code takes them from here and never from `std.sys`, so a simulator can
-/// replace them for each node on its own.
+/// Engine code never uses `std.sys` for time or randomness, so a simulator can replace them for each node.
 namespace norma.core
 
-/// Elapsed time, waiting and random numbers. One layer is one node's, so clocks can disagree.
 pub shareable service Timer {
-    /// Monotonic, from an arbitrary start. Every wait and lease uses it.
     fn now_ns() -> i64;
-    /// Wall clock since 1970, for people, request signatures and expiry dates.
     fn wall_ns() -> i64;
     fn sleep_ns(ns: i64);
     fn random() -> Id128;
 }
 
-/// Moves a simulated clock by hand.
 pub shareable service TimerControl {
     fn advance(ns: i64);
 }
 
-/// A clock that only `sleep_ns` and `advance` move, and random numbers that follow from the seed.
 pub layer Timer.Sim(seed: u64): Timer, TimerControl {
     let time: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
     let draws: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -31,7 +25,6 @@ pub layer Timer.Sim(seed: u64): Timer, TimerControl {
     fn advance(ns: i64) { let _ = time.fetch_add(ns, .SeqCst) }
 }
 
-/// When a query must stop, on this process's monotonic clock.
 @derive(Copy, Eq, Show)
 pub struct Deadline { pub at_ns: i64 }
 

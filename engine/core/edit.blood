@@ -1,17 +1,13 @@
-/// Applies [[Edit]]s to a root. All of it is pure, so a model or a test can run the real rules.
 namespace norma.core
 
-/// Whether the rows that edits touch are in the root itself and not in pages.
 pub fn Root.is_loaded(r: Root) -> bool { r.branches is .Here(_) && r.dropped is .Here(_) && r.retained is .Here(_) && r.restricted is .Here(_) }
 
 priv fn stale(why: str) -> Stale { Stale { why: why.clone() } }
 
 priv fn expect(ok: bool, why: str) fails { Stale } { if !ok { fail stale(why) } }
 
-/// A copy of the rows that are in place. Only for a loaded root.
 pub fn Paged.here<T: std.Clone>(p: Paged<T>) -> Vec<T> { match p { .Here(rows) => rows.clone(), .Pages(_) => [] } }
 
-/// The live branch with this number.
 pub fn Root.branch(r: Root, no: BranchNo) -> Option<Branch> requires r.is_loaded() {
     if r.branches is .Here(rows) { for b in rows { if b.no == no { return .Some(b.clone()) } } }
     .None
@@ -22,7 +18,6 @@ pub fn Root.branch_named(r: Root, name: str) -> Option<Branch> requires r.is_loa
     .None
 }
 
-/// Replaces the row of a branch.
 priv fn set_branch(mut r: Root, b: Branch) {
     r.branches = .Here([if x.no == b.no { b.clone() } else { x.clone() } for x in r.branches.here()])
 }
@@ -31,7 +26,6 @@ priv fn find_branch(r: Root, no: BranchNo) -> Branch fails { Stale } {
     match r.branch(no) { .Some(b) => b.clone(), .None => fail stale("the branch is gone") }
 }
 
-/// Adds rows to a branch's tail as commit `seq`.
 pub fn Root.add_rows(mut r: Root, no: BranchNo, seq: Seq, rows: u32, data: TailData) fails { Stale }
     requires r.is_loaded()
 {
@@ -42,7 +36,7 @@ pub fn Root.add_rows(mut r: Root, no: BranchNo, seq: Seq, rows: u32, data: TailD
     r.tail.push(TailEntry { branch: no, seq, rows, data: data.clone() })
 }
 
-/// Drops a batch's rows of these records. The request IDs stay, or a retry would be applied again.
+/// The request IDs stay, or a retry would be applied again.
 priv fn strip(b: Batch, gone: Set<RecNo>) -> Batch {
     Batch {
         requests: b.requests.clone(),
@@ -51,8 +45,6 @@ priv fn strip(b: Batch, gone: Set<RecNo>) -> Batch {
     }
 }
 
-/// Keeps the rows of dropped branches that a retained snapshot or a branch with `old_start` depends on, directly or
-/// through another dropped branch.
 priv fn forget_dropped(mut r: Root) {
     let rows = r.dropped.here()
     let wanted: Set<BranchNo> = Set.new()
@@ -64,13 +56,12 @@ priv fn forget_dropped(mut r: Root) {
     r.dropped = .Here([b.clone() for b in rows if wanted.contains(b.no)])
 }
 
-/// What is left of a restriction once a purge has taken these records.
 priv fn unrestrict(x: Restriction, gone: Set<RecNo>) -> Option<Restriction> {
     let records = [r for r in x.records if !gone.contains(r)]
     if records.is_empty() && !x.records.is_empty() { .None } else { .Some(Restriction { id: x.id.clone(), records }) }
 }
 
-/// Applies one edit as part of commit `seq`. On `Stale`, `r` may be half changed: drop it.
+/// On `Stale`, `r` may be half changed: drop it.
 pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
     requires r.is_loaded()
     ensures { _ => r.is_loaded() }
@@ -268,8 +259,7 @@ pub fn Root.edit(mut r: Root, e: Edit, seq: Seq) fails { Stale }
     }
 }
 
-/// Every object that an edit adds a reference to. Each must be new, or reached by the root that the
-/// commit replaces (invariant 4).
+/// Each must be new, or reached by the root that the commit replaces.
 pub fn Edit.refers(e: Edit) -> Vec<ObjectRef> {
     match e {
         .AddBranch(b) => [x for x in [b.manifest, b.merge_base] if x is .Some(x)],

@@ -1,36 +1,24 @@
-/// Converts an OWL or RDFS ontology to a schema, and lists everything that doesn't carry over.
-///
-/// **Nothing is dropped in silence.** The importer marks each triple that it has dealt with. At
-/// the end, every triple without a mark becomes a note, whatever it says. So a kind of rule that
-/// this file has never heard of is still reported.
+/// Nothing is dropped in silence: every triple that no step has marked becomes a note at the end, even of a kind
+/// that this file has never heard of.
 namespace norma.ontology
 
 @derive(Copy, Eq, Ord, Show)
 pub enum NoteKind {
-    /// A rule that the schema can't express. It is lost.
     NotConverted
-    /// The rule was converted, but the schema enforces it and OWL reasons with it.
     MeansDifferent
-    /// The file leaves something open, and the importer chose.
     Assumed
-    /// A name was changed to fit the schema.
     Renamed
-    /// Something that isn't a rule, such as a label or an individual.
     LeftOut
 }
 
-/// One line of the import report.
 @derive(Eq, Show)
 pub struct Note {
     pub kind: NoteKind
-    /// The IRI it is about, or a description of a nameless node.
     pub about: str
-    /// The OWL or RDFS term, such as `rdfs:domain`.
     pub rule: str
     pub message: str
 }
 
-/// Which name an IRI got. Data that uses the same ontology needs it.
 @derive(Eq, Show)
 pub struct NameOf {
     pub iri: str
@@ -54,7 +42,6 @@ priv struct Prop {
     term: TermId
     name: str
     is_data: bool
-    /// This name is the inverse of that property, which holds the edge.
     inverse_of: Option<u64>
     inverse: str
     functional: bool
@@ -69,7 +56,6 @@ priv struct Prop {
     description: str
 }
 
-/// A restriction on a class, kept until the properties are known.
 priv struct Pending {
     class: u64
     node: TermId
@@ -84,22 +70,17 @@ priv struct Importer {
     class_at: Map<TermId, u64>
     prop_at: Map<TermId, u64>
     pending: Vec<Pending>
-    /// Classes whose instances may have a property, by class and property position.
     slots: Vec<(u64, u64)>
     required: Vec<(u64, u64)>
     unique: Vec<(u64, u64)>
 }
 
-/// The set of classes that a class expression names.
 priv enum Extent {
-    /// `owl:Thing`
     All
     Of(Vec<u64>)
-    /// An expression that has no equivalent here.
     Unknown
 }
 
-/// Converts a graph. It fails only if the result would not compile, and then says why.
 pub fn import_owl(move g: Graph, name: str) -> Import fails { Invalid } {
     let used: Vec<bool> = []
     for _ in g.triples { used.push(false) }
@@ -133,16 +114,12 @@ pub fn import_owl(move g: Graph, name: str) -> Import fails { Invalid } {
     Import { schema, notes, names }
 }
 
-/// Reads Turtle or RDF/XML, whichever the text looks like. N-Triples is a part of Turtle.
 pub fn read_rdf(text: str, base: str) -> Graph fails { RdfError } {
     let start: str = text.trim_start()
     let is_xml: bool = start.starts_with("<?xml") || start.starts_with("<!--") || start.starts_with("<!DOCTYPE") || start.starts_with("<rdf:RDF")
     if is_xml { read_rdfxml(text, base)? } else { read_turtle(text, base)? }
 }
 
-// Reading the graph while keeping count of what has been dealt with.
-
-/// The objects of `subject predicate ?`, and marks those triples as dealt with.
 priv fn take(mut im: Importer, subject: TermId, predicate: str) -> Vec<TermId> {
     let out: Vec<TermId> = []
     let .Some(p) = im.g.find(predicate) else { return out }
@@ -158,7 +135,6 @@ priv fn take(mut im: Importer, subject: TermId, predicate: str) -> Vec<TermId> {
 
 priv fn is_blank(im: Importer, t: TermId) -> bool { im.g.terms[t.n.to_u64()] is .Blank(_) }
 
-/// Marks a nameless node and all that hangs below it. Call it once the node is converted or noted.
 priv fn swallow(mut im: Importer, node: TermId) {
     let work: Vec<TermId> = [node]
     while work.len() > 0 {
@@ -178,7 +154,6 @@ priv fn note(mut im: Importer, kind: NoteKind, about: str, rule: str, message: s
     im.notes.push(Note { kind, about: about.clone(), rule: rule.clone(), message: message.clone() })
 }
 
-/// `owl:Class` for the well-known vocabularies, and the whole IRI for others.
 priv fn short(iri: str) -> str from {} {
     let known: [(str, str); 6] = [(RDF, "rdf:"), (RDFS, "rdfs:"), (OWL, "owl:"), (XSD, "xsd:"),
         ("http://www.w3.org/2004/02/skos/core#", "skos:"), ("http://www.w3.org/2003/11/swrl#", "swrl:")]
@@ -188,7 +163,6 @@ priv fn short(iri: str) -> str from {} {
     iri.clone()
 }
 
-/// The part of an IRI after the last `#`, `/` or `:`.
 priv fn local_part(iri: str) -> str from {} {
     let cut: u64 = 0
     for i in 0..iri.len() {
@@ -198,7 +172,6 @@ priv fn local_part(iri: str) -> str from {} {
     iri[cut..].clone()
 }
 
-/// A term in words, close to OWL's Manchester syntax.
 priv fn words(im: Importer, t: TermId, depth: u64) -> str from {} {
     match im.g.terms[t.n.to_u64()] {
         .Iri(s) => {
@@ -243,7 +216,6 @@ priv fn label_of(im: Importer, t: TermId) -> str from {} {
     if iri.len() > 0 { iri } else { words(im, t, 0) }
 }
 
-/// A rule that can't be converted.
 priv fn lost(mut im: Importer, about: TermId, rule: str, message: str) {
     let who = label_of(im, about)
     note(mut im, .NotConverted, who, rule, message)
@@ -259,12 +231,10 @@ priv fn assumed(mut im: Importer, about: TermId, rule: str, message: str) {
     note(mut im, .Assumed, who, rule, message)
 }
 
-/// Whether an IRI belongs to RDF, RDFS, OWL or XSD.
 priv fn is_builtin(iri: str) -> bool {
     iri.starts_with(RDF) || iri.starts_with(RDFS) || iri.starts_with(OWL) || iri.starts_with(XSD)
 }
 
-/// Subjects that have a type, in file order. The type triples stay unmarked.
 priv fn subjects_of_type(im: Importer, type_iri: str) -> Vec<TermId> {
     let out: Vec<TermId> = []
     let .Some(p) = im.g.find("${RDF}type") else { return out }
@@ -275,7 +245,6 @@ priv fn subjects_of_type(im: Importer, type_iri: str) -> Vec<TermId> {
     out
 }
 
-/// Marks `subject rdf:type type_iri`, and says whether it was there.
 priv fn take_type(mut im: Importer, subject: TermId, type_iri: str) -> bool {
     let .Some(p) = im.g.find("${RDF}type") else { return false }
     let .Some(o) = im.g.find(type_iri) else { return false }
@@ -290,17 +259,13 @@ priv fn take_type(mut im: Importer, subject: TermId, type_iri: str) -> bool {
     found
 }
 
-// Step by step.
-
 priv fn header(mut im: Importer) {
     for o in subjects_of_type(im, "${OWL}Ontology") {
         for other in take(mut im, o, "${OWL}imports") {
-            // The other file was read along with this one.
             if subjects_of_type(im, "${OWL}Ontology").contains(other) { continue }
             let what = label_of(im, other)
             note(mut im, .NotConverted, what, "owl:imports", "the importer loads nothing by itself. Name that file too, so that its rules are converted along with these")
         }
-        // Version, title and authors describe the file and hold no rules.
         for i in 0..im.g.by_subject[o.n.to_u64()].len() {
             let at: u64 = im.g.by_subject[o.n.to_u64()][i].to_u64()
             im.used[at] = true
@@ -317,7 +282,6 @@ priv fn add_class(mut im: Importer, t: TermId) {
 
 priv fn find_classes(mut im: Importer) {
     let kinds: [str; 3] = ["${OWL}Class", "${RDFS}Class", "${OWL}DeprecatedClass"]
-    // In file order, whichever way the class is declared.
     let .Some(p) = im.g.find("${RDF}type") else { return }
     let wanted: Vec<TermId> = []
     for k in kinds {
@@ -333,8 +297,6 @@ priv fn find_classes(mut im: Importer) {
     }
 }
 
-/// Classes that rules use, but that the file doesn't declare. They come from an import, or the
-/// file is plain RDFS.
 priv fn find_mentioned_classes(mut im: Importer) {
     let preds: [str; 9] = ["${RDFS}subClassOf", "${RDFS}domain", "${RDFS}range", "${OWL}equivalentClass", "${OWL}disjointWith",
         "${OWL}someValuesFrom", "${OWL}allValuesFrom", "${OWL}onClass", "${OWL}unionOf"]
@@ -386,7 +348,6 @@ priv fn find_props(mut im: Importer) {
         if im.g.iri_of(s).len() > 0 { let _ = take_type(mut im, s, "${OWL}ObjectProperty") }
         add_prop(mut im, s, false)
     }
-    // These say something only about object properties.
     let object_only: [str; 5] = ["InverseFunctionalProperty", "TransitiveProperty", "SymmetricProperty", "AsymmetricProperty", "IrreflexiveProperty"]
     let data = subjects_of_type(im, "${OWL}DatatypeProperty")
     for k in object_only {
@@ -405,7 +366,6 @@ priv fn find_props(mut im: Importer) {
             let _ = take_type(mut im, s, "${RDF}Property")
             continue
         }
-        // Plain RDFS doesn't say which kind it is. The range does.
         let ranges = im.g.objects(s, "${RDFS}range")
         if ranges.len() == 0 {
             if take_type(mut im, s, "${RDF}Property") {
@@ -420,7 +380,6 @@ priv fn find_props(mut im: Importer) {
     }
 }
 
-/// An IRI's last part as a schema name.
 priv fn fit_name(raw: str, first: str) -> str from {} {
     let out: str = ""
     let gap = false
@@ -435,12 +394,10 @@ priv fn fit_name(raw: str, first: str) -> str from {} {
     }
     if out.len() == 0 { return first.clone() }
     if out.byte(0) >= '0' && out.byte(0) <= '9' { out = "${first}_$out" }
-    // Room for a number, if the name is taken.
     if out.len() > 56 { out = out[0..56].clone() }
     out
 }
 
-/// Whether a local name is only a code, like `BFO_0000040` or `Q5`.
 priv fn is_code(s: str) -> bool {
     let i: u64 = 0
     while i < s.len() && !(s.byte(i) >= '0' && s.byte(i) <= '9') { i += 1 }
@@ -450,7 +407,6 @@ priv fn is_code(s: str) -> bool {
     coded && i == s.len()
 }
 
-/// The text of a literal in English, or without a language, or any at all.
 priv fn best_text(im: Importer, subject: TermId, predicate: str) -> str from {} {
     let best: str = ""
     let rank: u64 = 0
@@ -502,7 +458,6 @@ priv fn name_everything(mut im: Importer) {
     }
 }
 
-/// Whether `a` is `b` or below it.
 priv fn is_below(im: Importer, a: u64, b: u64) -> bool {
     let work: Vec<u64> = [a]
     let seen: Set<u64> = Set.new()
@@ -516,7 +471,6 @@ priv fn is_below(im: Importer, a: u64, b: u64) -> bool {
     false
 }
 
-/// Whether every class of `a` is in or below a class of `b`.
 priv fn covered(im: Importer, a: Vec<u64>, b: Vec<u64>) -> bool {
     for x in a {
         let ok = false
@@ -539,7 +493,6 @@ priv fn add_parent(mut im: Importer, child: u64, parent: u64, rule: str) {
     im.classes[child].parents.push(parent)
 }
 
-/// What a class expression says about the members of `class`. Unions and other forms are lost.
 priv fn above(mut im: Importer, class: u64, node: TermId, rule: str) {
     let t: TermId = im.classes[class].term
     if im.class_at.lookup(node) is .Some(parent) {
@@ -565,7 +518,6 @@ priv fn above(mut im: Importer, class: u64, node: TermId, rule: str) {
     swallow(mut im, node)
 }
 
-/// Marks a nameless node and its list cells, but not the members, which have their own fate.
 priv fn mark_node(mut im: Importer, node: TermId) {
     if !is_blank(im, node) { return }
     for i in 0..im.g.by_subject[node.n.to_u64()].len() {
@@ -584,7 +536,6 @@ priv fn mark_list(mut im: Importer, head: TermId) {
         let rest = take(mut im, at, "${RDF}rest")
         if firsts.len() == 0 || rest.len() != 1 || rest[0] == at { return }
         at = rest[0]
-        // A list that goes round in a circle has already been marked.
         let next = im.g.objects(at, "${RDF}rest")
         if next.len() == 0 { return }
         let first_mark: Option<u64> = triple_at(im, at, "${RDF}rest")
@@ -604,7 +555,6 @@ priv fn class_axioms(mut im: Importer) {
     for i in 0..im.classes.len() {
         let t: TermId = im.classes[i].term
         for o in take(mut im, t, "${RDFS}subClassOf") { above(mut im, i, o, "rdfs:subClassOf") }
-        // A class may also carry its definition directly.
         for o in take(mut im, t, "${OWL}intersectionOf") {
             for p in im.g.list(o) ?? [] { above(mut im, i, p, "owl:intersectionOf") }
             mark_list(mut im, o)
@@ -632,7 +582,6 @@ priv fn class_axioms(mut im: Importer) {
     }
 }
 
-/// `class` is exactly these parts, so each part is a subtype.
 priv fn is_union(mut im: Importer, class: u64, list: TermId, rule: str) {
     let t: TermId = im.classes[class].term
     let parts: Vec<TermId> = im.g.list(list) ?? []
@@ -691,7 +640,6 @@ priv fn pair_inverses(mut im: Importer) {
             im.props[x].symmetric = true
             continue
         }
-        // The property declared first holds the edge.
         let main: u64 = std.num.min(x, y)
         let other: u64 = std.num.max(x, y)
         if im.props[other].inverse_of is .Some(m) && m == main { continue }
@@ -707,7 +655,6 @@ priv fn pair_inverses(mut im: Importer) {
     }
 }
 
-/// Characteristics, and rules between properties.
 priv fn prop_axioms(mut im: Importer) {
     for i in 0..im.props.len() {
         let t: TermId = im.props[i].term
@@ -765,7 +712,6 @@ priv fn prop_axioms(mut im: Importer) {
     }
 }
 
-/// The classes that a domain, a range or a filler names.
 priv fn extent(mut im: Importer, node: TermId) -> Extent {
     if im.class_at.lookup(node) is .Some(c) { return .Of([c]) }
     let iri = im.g.iri_of(node)
@@ -788,7 +734,7 @@ priv fn extent(mut im: Importer, node: TermId) -> Extent {
     .Of(out)
 }
 
-/// The classes at one end of a property. Several statements mean "all at once" in OWL.
+/// Several statements mean "all at once" in OWL.
 priv fn end_of(mut im: Importer, t: TermId, rule: str) -> Option<Vec<u64>> {
     let nodes: Vec<TermId> = []
     for o in take(mut im, t, rule) {
@@ -830,7 +776,6 @@ priv fn class_names(im: Importer, list: Vec<u64>) -> str from {} {
     std.text.join(out, " or ")
 }
 
-/// Classes that no other class is above.
 priv fn roots(im: Importer) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..im.classes.len() {
@@ -839,7 +784,6 @@ priv fn roots(im: Importer) -> Vec<u64> {
     out
 }
 
-/// The property behind `onProperty`, and whether it is read backwards.
 priv fn on_property(im: Importer, node: TermId) -> Option<(u64, bool)> {
     let on = im.g.objects(node, "${OWL}onProperty")
     if on.len() != 1 { return .None }
@@ -857,8 +801,6 @@ priv fn on_property(im: Importer, node: TermId) -> Option<(u64, bool)> {
     }
 }
 
-/// Classes that restrictions connect with one end of a property. It stands in for a missing
-/// domain or range.
 priv fn guess_end(mut im: Importer, prop: u64, source: bool) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..im.pending.len() {
@@ -887,7 +829,6 @@ priv fn guess_end(mut im: Importer, prop: u64, source: bool) -> Vec<u64> {
 
 priv fn prop_ends(mut im: Importer) {
     let everything = roots(im)
-    // Ends stated on an inverse belong to the other side of the main property.
     let flipped: Vec<(u64, Option<Vec<u64>>, Option<Vec<u64>>)> = []
     for i in 0..im.props.len() {
         let .Some(main) = im.props[i].inverse_of else { continue }
@@ -949,7 +890,6 @@ priv fn chosen_end(mut im: Importer, prop: u64, stated: Option<Vec<u64>>, source
     everything.clone()
 }
 
-/// The value type of a data property.
 priv fn data_range(mut im: Importer, prop: u64) -> ValueType {
     let t: TermId = im.props[prop].term
     let nodes = take(mut im, t, "${RDFS}range")
@@ -1011,7 +951,6 @@ priv fn value_of(mut im: Importer, t: TermId, node: TermId) -> ValueType {
     .String
 }
 
-/// A number from a cardinality rule.
 priv fn amount(mut im: Importer, node: TermId, names: [str]) -> Option<u64> {
     for n in names {
         for o in take(mut im, node, "$OWL$n") {
@@ -1030,7 +969,6 @@ priv fn restrictions(mut im: Importer) {
     }
 }
 
-/// `side` is true for the end that the class stands on.
 priv fn restriction(mut im: Importer, class: u64, node: TermId) {
     let t: TermId = im.classes[class].term
     let what = words(im, node, 0)
@@ -1066,7 +1004,8 @@ priv fn restriction(mut im: Importer, class: u64, node: TermId) {
         if only.len() == 0 && amount_is_missing(im, node) { lost(mut im, t, rule, "$what is not a known kind of restriction") }
         return
     }
-    // A count of links to one kind of target means the same as a plain count only if every target is of that kind.
+    // A count of links to one kind of target means the same as a plain count only if every target is of that
+    // kind.
     let fillers: Vec<TermId> = some.clone()
     for o in im.g.objects(node, "${OWL}onClass") { fillers.push(o) }
     for o in im.g.objects(node, "${OWL}onDataRange") { fillers.push(o) }
@@ -1109,7 +1048,6 @@ priv fn amount_is_missing(im: Importer, node: TermId) -> bool {
     let kinds: [str; 6] = ["minCardinality", "maxCardinality", "cardinality", "minQualifiedCardinality", "maxQualifiedCardinality", "qualifiedCardinality"]
     for k in kinds {
         for o in im.g.objects(node, "$OWL$k") {
-            // `min 0` says nothing, and is understood.
             if (try std.num.parse_u64(im.g.literal_of(o))).ok() is .Some(_) { return false }
         }
     }
@@ -1182,7 +1120,6 @@ priv fn keys(mut im: Importer) {
     }
 }
 
-/// Text can't be unique, so a key that is text becomes a string.
 priv fn make_unique(mut im: Importer, class: u64, prop: u64) -> bool {
     if im.props[prop].value is .Float | .Bool { return false }
     if im.props[prop].value is .Text { im.props[prop].value = .String }
@@ -1190,8 +1127,6 @@ priv fn make_unique(mut im: Importer, class: u64, prop: u64) -> bool {
     true
 }
 
-/// Two classes must share no record. A record has one type, so that holds by itself unless some
-/// type is below both.
 priv fn apart(mut im: Importer, about: TermId, a: TermId, b: TermId, rule: str) {
     let (x, y) = (im.class_at.lookup(a), im.class_at.lookup(b))
     if x is .Some(p) && y is .Some(q) {
@@ -1228,7 +1163,6 @@ priv fn disjointness(mut im: Importer) {
     }
 }
 
-/// The first text in a language a reader is likely to want becomes the description.
 priv fn describe(mut im: Importer, t: TermId) -> str from {} {
     let preds: [str; 3] = ["${RDFS}comment", "http://www.w3.org/2004/02/skos/core#definition", "http://purl.obolibrary.org/obo/IAO_0000115"]
     for p in preds {
@@ -1242,7 +1176,6 @@ priv fn describe(mut im: Importer, t: TermId) -> str from {} {
     ""
 }
 
-/// Marks only the statement whose text was used, so that the others are reported.
 priv fn mark_text(mut im: Importer, t: TermId, predicate: str, text: str) {
     let .Some(p) = im.g.find(predicate) else { return }
     for i in 0..im.g.by_subject[t.n.to_u64()].len() {
@@ -1266,7 +1199,6 @@ priv fn descriptions(mut im: Importer) {
     }
 }
 
-/// Members of classes are records. They belong in a data import.
 priv fn individuals(mut im: Importer) {
     let .Some(p) = im.g.find("${RDF}type") else { return }
     let named: Option<TermId> = im.g.find("${OWL}NamedIndividual")
@@ -1287,11 +1219,9 @@ priv fn individuals(mut im: Importer) {
     if count > 0 { note(mut im, .LeftOut, "", "owl:NamedIndividual", "$count individuals are records and not part of a schema. Import them as data") }
 }
 
-/// Everything that nothing above has dealt with.
 priv fn leftovers(mut im: Importer) {
     let annotations: Map<str, u64> = Map.new()
     let declared: Vec<TermId> = subjects_of_type(im, "${OWL}AnnotationProperty")
-    // A nameless node that something refers to is told together with what refers to it.
     let inner: Set<TermId> = Set.new()
     for i in 0..im.g.triples.len() {
         let t: Triple = im.g.triples[i]
@@ -1301,7 +1231,6 @@ priv fn leftovers(mut im: Importer) {
         for i in 0..im.g.triples.len() {
             if im.used[i] { continue }
             let t: Triple = im.g.triples[i]
-            // Nameless nodes that only refer to each other are left for the second pass.
             if pass == 0 && is_blank(im, t.subject) && inner.contains(t.subject) { continue }
             let iri = im.g.iri_of(t.predicate)
             let kind = im.g.iri_of(t.object)
@@ -1353,8 +1282,6 @@ priv fn blank_kind(im: Importer, t: TermId) -> str from {} {
     if types.len() > 0 { return words(im, types[0], 0) }
     ""
 }
-
-// The result.
 
 priv fn build(mut im: Importer, name: str) -> Schema {
     let out = Schema { name: name.clone() }
@@ -1415,7 +1342,6 @@ priv fn settle_count(mut im: Importer, t: TermId, mut c: Count) {
     c.min = max
 }
 
-/// A symmetric relation has the same types at both ends, and one count.
 priv fn settle_symmetric(mut im: Importer, p: Prop, mut r: RelationType, mut from: Vec<u64>, mut to: Vec<u64>) {
     if !(covered(im, from, to) && covered(im, to, from)) {
         differs(mut im, p.term, "owl:SymmetricProperty", "domain and range differ, so either type is accepted at both ends")
@@ -1436,7 +1362,6 @@ priv fn settle_symmetric(mut im: Importer, p: Prop, mut r: RelationType, mut fro
     }
 }
 
-/// Whether some class is at or below both lists.
 priv fn Importer.classes_meet(im: Importer, a: Vec<u64>, b: Vec<u64>) -> bool {
     for i in 0..im.classes.len() {
         if covered(im, [i], a) && covered(im, [i], b) { return true }
@@ -1444,7 +1369,6 @@ priv fn Importer.classes_meet(im: Importer, a: Vec<u64>, b: Vec<u64>) -> bool {
     false
 }
 
-/// The report as text, most important part first.
 pub fn Import.report(r: Import) -> str from {} {
     let heads: [(NoteKind, str); 5] = [
         (.NotConverted, "Rules that were not converted"),

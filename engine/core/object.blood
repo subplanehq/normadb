@@ -1,7 +1,5 @@
-/// Names and references of immutable objects, and the envelope around each of them.
 namespace norma.core
 
-/// `<ns>/d/<epoch>/<nonce>/<n>`: unique to one upload of one writer, and never reused.
 @derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
 pub struct ObjectId {
     pub epoch: Epoch
@@ -9,7 +7,6 @@ pub struct ObjectId {
     pub n: u64
 }
 
-/// The first 128 bits of a BLAKE3 hash.
 @derive(Copy, Eq, Ord, Hash, Show, Default, bind.Pack)
 pub struct Digest { pub hi: u64, pub lo: u64 }
 
@@ -26,7 +23,6 @@ pub fn Digest.of(bytes: [u8]) -> Digest {
     Digest { hi, lo }
 }
 
-/// A stored object with its full length, envelope included, and the digest of all its bytes.
 @derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
 pub struct ObjectRef {
     pub id: ObjectId
@@ -34,8 +30,6 @@ pub struct ObjectRef {
     pub digest: Digest
 }
 
-/// A checksummed range of an object, for reads that don't need all of it. `at` counts from the start
-/// of the object, envelope included.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct Section {
     pub at: u64
@@ -51,7 +45,6 @@ pub fn objects_prefix(ns: str) -> str { "$ns/d/" }
 
 pub fn ObjectId.key(id: ObjectId, ns: str) -> str { "$ns/d/${id.epoch.n}/${id.nonce.to_hex()}/${id.n}" }
 
-/// Reads a name back. `None` for any name that `key` wouldn't have written.
 pub fn ObjectId.parse(ns: str, key: str) -> Option<ObjectId> {
     let prefix = objects_prefix(ns)
     if !key.starts_with(prefix) { return .None }
@@ -65,11 +58,10 @@ pub fn ObjectId.parse(ns: str, key: str) -> Option<ObjectId> {
     if id.key(ns) == key { .Some(id) } else { .None }
 }
 
-/// Bytes that aren't what the caller expected: wrong checksum, truncated, or refused by a decoder.
 @derive(Eq, Show)
 pub struct Damaged { pub what: str }
 
-/// What an object holds. The number is stored, so never renumber one.
+/// The number is stored, so never renumber one.
 @derive(Copy, Eq, Show)
 pub enum ObjectKind {
     Root,
@@ -95,15 +87,12 @@ priv fn ObjectKind.code(k: ObjectKind) -> u8 {
     }
 }
 
-/// The format of everything written by this build. Not frozen: docs/architecture.md, section 15.
 pub const FORMAT: u16 = 1
 
-/// Bytes before the payload: magic, format, kind, a zero byte, payload length, payload digest.
 pub const ENVELOPE_LEN: u64 = 32
 
 priv const MAGIC: [u8; 4] = b"NRMA"
 
-/// Wraps a payload as a stored object.
 pub fn seal(kind: ObjectKind, payload: [u8]) -> Vec<u8>
     ensures { r => r.len() == payload.len() + ENVELOPE_LEN }
 {
@@ -120,7 +109,6 @@ pub fn seal(kind: ObjectKind, payload: [u8]) -> Vec<u8>
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Checks an object's envelope and digest, and lends its payload.
 pub fn open_sealed(kind: ObjectKind, bytes: [u8]) -> [u8] from { bytes } fails { Damaged } {
     let r = std.bytes.Reader.new(bytes)
     let .Some(magic) = r.take(4) else { fail Damaged { what: "envelope is cut short" } }
@@ -138,27 +126,23 @@ pub fn open_sealed(kind: ObjectKind, bytes: [u8]) -> [u8] from { bytes } fails {
     payload
 }
 
-/// Checks that `bytes` are exactly the object that `r` names.
 pub fn ObjectRef.check(r: ObjectRef, bytes: [u8]) fails { Damaged } {
     if bytes.len() != r.len || Digest.of(bytes) != r.digest { fail Damaged { what: "object doesn't match its reference" } }
 }
 
 pub fn ObjectRef.of(id: ObjectId, bytes: [u8]) -> ObjectRef { ObjectRef { id, len: bytes.len(), digest: Digest.of(bytes) } }
 
-/// Encodes a value as a sealed object. Every small structure is stored this way.
 pub fn encode_object<T: bind.Pack>(kind: ObjectKind, x: T) -> Vec<u8> {
     let b: buf<u8> = std.buf.new()
     bind.Pack.pack(x, mut b)
     seal(kind, b.view_of())
 }
 
-/// The strict inverse of `encode_object`: it refuses anything `encode_object` wouldn't have written.
 pub fn decode_object<T: bind.Pack>(kind: ObjectKind, bytes: [u8]) -> T fails { Damaged } {
     let payload = open_sealed(kind, bytes)?
     unpack<T>(payload)?
 }
 
-/// Reads one value that fills `payload`.
 pub fn unpack<T: bind.Pack>(payload: [u8]) -> T fails { Damaged } {
     try {
         let r = bind.reader_with_limit(payload, 256 * 1024 * 1024)?

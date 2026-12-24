@@ -1,45 +1,23 @@
-/// The simulated bucket behind [[norma.core.ObjectStore]].
-///
-/// `SimBucket.Memory(config)` is the bucket, and outlives the nodes that use it. `Sim(node)` is one
-/// node's connection to it. A test provides the bucket once, and a `Sim` around each node:
-///
-///     provide { norma.store.SimBucket.Memory(SimConfig { seed }), norma.core.Timer.Sim(1) } {
-///         provide { norma.store.Sim(1) } { first_writer() }
-///         provide { norma.store.Sim(2) } { second_writer() }
-///     }
-///
-/// Delays move the node's own `Timer`.
 namespace norma.store
 
-/// The simulated bucket, and the controls a test has over it. Nothing here goes through faults,
-/// except `call`.
 pub shareable service SimBucket {
-    /// One request from `node`. Use [[norma.core.ObjectStore]] through the `Sim` layer instead.
     fn call(node: u64, op: Op) -> Reply;
     fn next_delay() -> u64;
     fn set_faults(faults: Faults);
     fn set_flaw(flaw: Flaw);
     fn set_info(info: norma.core.BucketInfo);
-    /// Sets the fates of the next calls, one each and in order. Random fates follow.
     fn plan(fates: [Fate]);
     fn crash(node: u64);
     fn is_down(node: u64) -> bool;
     fn restart(node: u64);
-    /// Expires a node's credentials: its calls are denied, and its late requests never land.
     fn revoke(node: u64);
     fn late_count() -> u64;
-    /// Lands every late request now.
     fn land_late();
     fn stats() -> SimStats;
     fn keys() -> Vec<str>;
     fn peek(key: str) -> Option<Vec<u8>>;
-    /// Keeps every change to keys with this prefix from now on.
     fn watch(prefix: str);
-    /// The puts, finished uploads and deletes since the last call, in the order they took effect.
-    /// One call can cause several: late requests land in it, and a hidden retry repeats it. A delete
-    /// that found nothing isn't a change, nor is `damage`.
     fn take_changes() -> Vec<Change>;
-    /// Replaces an object behind everyone's back, as damage would. `None` removes it.
     fn damage(key: str, body: Option<Vec<u8>>);
 }
 
@@ -82,7 +60,6 @@ pub layer SimBucket.Memory(move config: SimConfig): SimBucket {
     }
 }
 
-/// Replaces an object without touching its etag. `None` removes it.
 pub fn SimState.damage(mut s: SimState, key: str, body: Option<Vec<u8>>) {
     let .Some(bytes) = body else {
         let _ = s.objects.remove(key)
@@ -125,7 +102,6 @@ priv fn want_done(move r: Reply) fails { norma.core.StoreError } {
     }
 }
 
-/// Node `node`'s connection to the simulated bucket.
 pub layer Sim(node: u64): norma.core.ObjectStore needs { SimBucket, norma.core.Timer } {
     fn put(key: str, body: [u8], cond: norma.core.Cond) -> str fails { norma.core.StoreError } {
         want_tag(run(node, .Put { key: key.clone(), body: body.to_vec(), cond: cond.clone() }))?
