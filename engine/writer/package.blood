@@ -1,4 +1,3 @@
-/// The write path: records, batches, commits, epochs, failover, the `fast` log and root backups.
 Package {
     name: "norma.writer"
     version: "0.1.0"
