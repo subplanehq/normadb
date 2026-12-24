@@ -1,0 +1,175 @@
+/// A small company as a snapshot, with everything in the tail, and simple versions of the indexes. The record and graph
+/// lookups are the real ones.
+namespace norma.query
+
+const STAFF: norma.core.AclNo = norma.core.AclNo { n: 1 }
+const BOARD: norma.core.AclNo = norma.core.AclNo { n: 2 }
+
+/// Names and numbers of the test ontology. `Company` is a subtype of `Org`, and `part_of` is a chain.
+priv fn type_of(name: str) -> Option<u32> {
+    if name == "Person" { .Some(1) } else if name == "Org" { .Some(2) } else if name == "Company" { .Some(3) } else if name == "Passage" { .Some(4) } else { .None }
+}
+priv fn relation_of(name: str) -> Option<(u32, bool)> {
+    if name == "works_at" { .Some((1, false)) } else if name == "employs" { .Some((1, true)) } else if name == "part_of" { .Some((2, false)) } else if name == "mentions" { .Some((3, false)) } else { .None }
+}
+
+layer norma.core.Ontologies.Plain: norma.core.Ontologies {
+    fn type_no(_ns: str, _o: norma.core.ObjectRef, name: str) -> Option<norma.core.TypeNo> { match type_of(name) { .Some(n) => .Some(norma.core.TypeNo { n }), .None => .None } }
+    fn step(_ns: str, _o: norma.core.ObjectRef, name: str) -> Option<norma.core.Step> {
+        match relation_of(name) { .Some((n, reverse)) => .Some(norma.core.Step { relation: norma.core.RelationNo { n }, reverse }), .None => .None }
+    }
+    fn steps(_ns: str, _o: norma.core.ObjectRef, name: str) -> Vec<norma.core.Step> {
+        match relation_of(name) { .Some((n, reverse)) => [norma.core.Step { relation: norma.core.RelationNo { n }, reverse }], .None => [] }
+    }
+    fn subtypes(_ns: str, _o: norma.core.ObjectRef, t: norma.core.TypeNo) -> Vec<norma.core.TypeNo> { if t.n == 2 { [t, norma.core.TypeNo { n: 3 }] } else { [t] } }
+    fn relations(_ns: str, _o: norma.core.ObjectRef) -> Vec<norma.core.RelationNo> { [norma.core.RelationNo { n }  for n in 1u32..4] }
+    fn weight(_ns: str, _o: norma.core.ObjectRef, _r: norma.core.RelationNo) -> f64 { 1.0 }
+    fn is_chain(_ns: str, _o: norma.core.ObjectRef, r: norma.core.RelationNo) -> bool { r.n == 2 }
+    fn convert(_ns: str, _o: norma.core.ObjectRef, property: str, value: norma.core.Value) -> norma.core.Converted {
+        if property != "city" { return .UnknownProperty }
+        if value is .Text(_) { .Value(value.clone()) } else { .WrongType { expected: "text" } }
+    }
+    fn text_fields(_ns: str, _o: norma.core.ObjectRef) -> Vec<norma.core.TextField> { [] }
+    fn source(_ns: str, _o: norma.core.ObjectRef) -> str { "" }
+    fn describe(_ns: str, _o: norma.core.ObjectRef) -> str { "{}" }
+}
+
+/// Access lists come from the tail alone. Group "staff" sees list 1, and "board" sees both.
+layer norma.core.Permissions.Plain: norma.core.Permissions {
+    fn permitted(_ns: str, _table: norma.core.ObjectRef, groups: [str]) -> Shared<norma.core.AclSet> {
+        let word: u64 = 0
+        for g in groups { if g == "staff" { word |= 2 } else if g == "board" { word |= 6 } }
+        Shared.new(norma.core.AclSet.from_words([word]))
+    }
+    fn folded(_view: norma.core.ShardView) -> Shared<norma.core.FoldedAcls> {
+        Shared.new(norma.core.FoldedAcls { column: norma.core.AclColumn.new(), members: norma.core.AclMembers { at: [], records: [] } })
+    }
+    fn column(_ns: str, _parts: [norma.core.Part], _blocks: [u32]) -> Shared<norma.core.AclColumn> { Shared.new(norma.core.AclColumn.new()) }
+    fn list(_folded: norma.core.FoldedAcls, scope: norma.core.Scope, max: u32) -> Option<Vec<norma.core.Seen>> {
+        let out: Vec<norma.core.Seen> = []
+        for r in scope.acls().tail().records() { if scope.fresh(r) is .Some(x) { out.push(x) } }
+        if out.len() > max.to_u64() { .None } else { .Some(out) }
+    }
+}
+
+priv fn has(row: norma.core.Row, f: norma.core.Filter) -> bool {
+    let .Some(r) = row.record else { return false }
+    match f {
+        .And(all) => { for x in all { if !has(row, x) { return false } }; true },
+        .Or(all) => { for x in all { if has(row, x) { return true } }; false },
+        .Not(all) => { for x in all { if has(row, x) { return false } }; true },
+        .Exists { field } => (field == "@valid_from" && r.meta.valid_from is .Some(_)) || (field == "@valid_to" && r.meta.valid_to is .Some(_)) || r.property(field) is .Some(_),
+        .In { field, values } => { for v in values { if is_value(row, r, field, v) { return true } }; false },
+        .Contains { field, value } => is_value(row, r, field, value),
+        .Is { field, op, value } => {
+            let t: Option<i64> = if field == "@valid_from" { r.meta.valid_from } else if field == "@valid_to" { r.meta.valid_to } else { .None }
+            if t is .Some(x) { if value is .Time(y) { return match op { .Lte => x <= y, .Gt => x > y, _ => false } } }
+            is_value(row, r, field, value)
+        },
+    }
+}
+
+priv fn is_value(row: norma.core.Row, r: norma.core.Record, field: str, v: norma.core.Value) -> bool {
+    if field == "@kind" { return v == .Text(match r.body { .Entity { .. } => "entity", .Passage(_) => "passage", .Relation(_) => "relation" }) }
+    if field == "@type" { return match row.type_no { .Entity(t) | .Passage(t) => v == .Int(t.n.to_i64()), _ => false } }
+    if field == "@relation" { return match row.type_no { .Relation { no, .. } => v == .Int(no.n.to_i64()), _ => false } }
+    match r.property(field) { .Some(x) => x == v, .None => false }
+}
+
+priv fn words(r: norma.core.Record) -> str { match r.body { .Passage(p) => p.text.clone(), _ => "" } }
+
+/// Counts words of the query that occur, and nothing else.
+layer norma.core.TextIndex.Plain: norma.core.TextIndex {
+    fn stats(_v: norma.core.ShardView, _q: norma.core.TextQuery, _s: norma.core.Scope, _d: norma.core.Deadline) -> norma.core.WordStats { norma.core.WordStats { totals: norma.core.TextTotals { passages: 1, length: 1 }, passages: [1] } }
+    fn search(v: norma.core.ShardView, q: norma.core.TextQuery, stats: norma.core.WordStats, s: norma.core.Scope, _k: u32, _d: norma.core.Deadline) -> norma.core.Hits {
+        let hits: Vec<norma.core.Hit> = []
+        for row in v.tail {
+            if row.record is .Some(r) {
+                let n: u64 = 0
+                for w in q.text.split(" ") { if words(r).contains(w) { n += 1 } }
+                // The statistics must come from every shard.
+                if n > 0 { if s.fresh(row.rec) is .Some(rec) { hits.push(norma.core.Hit { rec, score: n.to_f64() + stats.passages[0].to_f64() / 100.0 * 0.0 }) } }
+            }
+        }
+        hits.sort_by { a, b => by_score(a, b) }
+        norma.core.Hits { hits, scored: 0 }
+    }
+    fn search_sparse(_v: norma.core.ShardView, _q: norma.core.SparseVector, _s: norma.core.Scope, _k: u32, _d: norma.core.Deadline) -> norma.core.Hits { norma.core.Hits { hits: [], scored: 0 } }
+    fn max_sim(_v: norma.core.ShardView, _q: norma.core.MultiVector, hits: [norma.core.Hit], _k: u32, _d: norma.core.Deadline) -> Vec<norma.core.Hit> { hits.to_vec() }
+    fn filter(v: norma.core.ShardView, f: norma.core.Filter, _d: norma.core.Deadline) -> norma.core.RecordSet {
+        let out = norma.core.RecordSet.new()
+        for row in v.tail { if has(row, f) { let _ = out.insert(row.rec) } }
+        out
+    }
+}
+
+priv fn dot(r: norma.core.Record, q: norma.core.DenseVector) -> Option<f64> {
+    for v in r.vectors { if v.space == q.space { let sum: f64 = 0.0; for i in 0..v.values.len() { sum += v.values[i].to_f64() * q.values[i].to_f64() }; return .Some(sum) } }
+    .None
+}
+
+layer norma.core.VectorIndex.Plain: norma.core.VectorIndex {
+    fn search(v: norma.core.ShardView, q: norma.core.DenseVector, s: norma.core.Scope, _k: u32, _e: u32, _x: bool, _d: norma.core.Deadline) -> norma.core.Hits {
+        let hits: Vec<norma.core.Hit> = []
+        for row in v.tail { if row.record is .Some(r) { if dot(r, q) is .Some(score) { if s.fresh(row.rec) is .Some(rec) { hits.push(norma.core.Hit { rec, score }) } } } }
+        norma.core.Hits { hits, scored: 0 }
+    }
+    fn rescore(v: norma.core.ShardView, q: norma.core.DenseVector, hits: [norma.core.Hit], _k: u32, _d: norma.core.Deadline) -> Vec<norma.core.Hit> {
+        let out: Vec<norma.core.Hit> = []
+        for h in hits { for row in v.tail { if row.rec == h.rec.no() { if row.record is .Some(r) { if dot(r, q) is .Some(score) { out.push(norma.core.Hit { rec: h.rec, score }) } } } } }
+        out
+    }
+}
+
+/// No folded parts, so nothing may be read but the ontology, and the test ontology doesn't read.
+layer norma.core.Blocks.Nothing: norma.core.Blocks {
+    fn section(_ns: str, _o: norma.core.ObjectRef, _s: norma.core.Section) -> Shared<Vec<u8>> fails { norma.core.IndexError } { fail .TooLate }
+    fn whole(_ns: str, _o: norma.core.ObjectRef) -> Shared<Vec<u8>> fails { norma.core.IndexError } { fail .TooLate }
+    fn forget(_ns: str, _o: [norma.core.ObjectId]) {}
+}
+
+/// Rows with numbers. Each record goes to its own block, so that shards share the work.
+struct Town { rows: Vec<norma.core.Row>, spread: u64 }
+
+fn town(spread: u64) -> Town { Town { rows: [], spread } }
+
+fn Town.number(w: Town, id: norma.core.PublicId) -> norma.core.RecNo {
+    for r in w.rows { if r.id == id { return r.rec } }
+    norma.core.RecNo.of(0)
+}
+
+fn Town.add(mut w: Town, r: norma.core.Record, acl: norma.core.AclNo) {
+    let n = w.rows.len()
+    let rec = norma.core.RecNo.at((n % w.spread).to_u32(), n.to_u32() + 1)
+    let type_no: norma.core.RowType = match r.body {
+        .Entity { .. } => .Entity(norma.core.TypeNo { n: type_of(r.id.type_name) ?? 0 }),
+        .Passage(_) => .Passage(norma.core.TypeNo { n: 4 }),
+        .Relation(k) => .Relation { no: norma.core.RelationNo { n: (relation_of(k.type_name) ?? (0, false)).0 }, source: w.number(k.source), destination: w.number(k.destination) },
+    }
+    w.rows.push(norma.core.Row { rec, id: r.id.clone(), type_no, acl, record: .Some(r.clone()) })
+}
+
+fn id(s: str) -> norma.core.PublicId { norma.core.PublicId.parse(s) ?? norma.core.PublicId.of("Bad", "id") }
+
+fn Town.link(mut w: Town, from: str, kind: str, to: str, acl: norma.core.AclNo) {
+    w.add(norma.core.Record.relation(norma.core.RelationKey { source: id(from), type_name: kind.clone(), destination: id(to) }), acl)
+}
+
+const SPACE: norma.core.VectorSpace = norma.core.VectorSpace { name: "text", kind: .Dense, dimensions: 2, distance: .Dot }
+
+fn Town.snapshot(w: Town, shards: u16, acls: bool) -> Snapshot needs { norma.core.Blocks } fails { norma.core.Fault } {
+    let settings = norma.core.Settings.new(acls)
+    settings.spaces = [SPACE.clone()]
+    let root = norma.core.Root.empty(settings, norma.core.Id128 { hi: 0, lo: 1 }, 0)
+    root.seq = norma.core.Seq { n: 9 }
+    root.counters.next_record = 0x1_0000_0000
+    let nowhere = norma.core.ObjectRef { id: norma.core.ObjectId { epoch: norma.core.Epoch { n: 1 }, nonce: norma.core.Id128 { hi: 0, lo: 1 }, n: 1 }, len: 0, digest: norma.core.Digest { hi: 0, lo: 0 } }
+    root.acl_table = .Some(nowhere)
+    let state = RootState { root: root.clone(), hidden: norma.core.RecordSet.new() }
+    let manifest = norma.core.Manifest.empty(settings)
+    manifest.ontology = .Some(nowhere)
+    // The table names one block that nothing uses, to set the number of shards.
+    manifest.blocks = .Here([norma.core.BlockPlace { block: 60_000, shard: norma.core.ShardNo { n: shards - 1 } }])
+    let loaded = told(try split("t", norma.core.MAIN, root.seq, manifest, w.rows.clone()))?
+    Snapshot { ns: "t", branch: .Some("main"), name: .None, seq: root.seq, state: loaded, today: [], gone: norma.core.LastAcls.new(), hidden: state.hidden, acl_table: root.acl_table, settings }
+}

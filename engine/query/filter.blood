@@ -1,0 +1,152 @@
+/// Turns the names in a request into the numbers and types of the snapshot's ontology.
+namespace norma.query
+
+priv fn bad(code: norma.core.Code, field: str, message: str) -> norma.core.Fault { norma.core.Fault { field: field.clone(), ..norma.core.Fault.of(code, message) } }
+
+/// What a name means as a type of entity or passage and as a type of relation. A name can be both.
+@derive(Eq, Show)
+pub struct Kinded {
+    pub types: Vec<norma.core.TypeNo>
+    pub relations: Vec<norma.core.RelationNo>
+}
+
+/// A type with its subtypes, or a relation. An unknown name is an error, or a typing mistake would look like an empty
+/// answer.
+pub fn find_type(s: Snapshot, name: str, field: str) -> Kinded needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let out = Kinded { types: [], relations: [] }
+    if s.state.manifest.ontology is .Some(o) {
+        match told(try norma.core.Ontologies.type_no(s.ns, o, name))? {
+            .Some(t) => { out.types = told(try norma.core.Ontologies.subtypes(s.ns, o, t))? },
+            .None => {},
+        }
+        for step in told(try norma.core.Ontologies.steps(s.ns, o, name))? {
+            if !out.relations.contains(step.relation) { out.relations.push(step.relation) }
+        }
+    }
+    if out.types.len() == 0 && out.relations.len() == 0 { fail bad(.BadRequest, field, "the ontology has no type `$name`") }
+    out
+}
+
+priv fn number(n: u32) -> norma.core.Value { .Int(n.to_i64()) }
+
+/// Records of these types.
+pub fn of_types(s: Snapshot, names: [str], field: str) -> norma.core.Filter needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let types: Vec<norma.core.Value> = []
+    let relations: Vec<norma.core.Value> = []
+    for name in names {
+        let k = find_type(s, name, field)?
+        for t in k.types { types.push(number(t.n)) }
+        for r in k.relations { relations.push(number(r.n)) }
+    }
+    let any: Vec<norma.core.Filter> = []
+    if types.len() > 0 { any.push(.In { field: "@type", values: types }) }
+    if relations.len() > 0 { any.push(.In { field: "@relation", values: relations }) }
+    .Or(any)
+}
+
+/// Records of these kinds, or `None` if that is all of them.
+pub fn of_kinds(k: Kinds) -> Option<norma.core.Filter> {
+    if k.entity && k.passage && k.relation { return .None }
+    if k.entity && k.passage { return .Some(.Not([kind_is("relation")])) }
+    let any: Vec<norma.core.Filter> = []
+    if k.entity { any.push(kind_is("entity")) }
+    if k.passage { any.push(kind_is("passage")) }
+    if k.relation { any.push(kind_is("relation")) }
+    .Some(.Or(any))
+}
+
+priv fn kind_is(name: str) -> norma.core.Filter { .Is { field: "@kind", op: .Eq, value: .Text(name.clone()) } }
+
+/// Facts that hold at a time. No start or no end means always.
+pub fn valid_at(t: i64) -> norma.core.Filter {
+    .And([
+        .Or([.Not([.Exists { field: "@valid_from" }]), .Is { field: "@valid_from", op: .Lte, value: .Time(t) }]),
+        .Or([.Not([.Exists { field: "@valid_to" }]), .Is { field: "@valid_to", op: .Gt, value: .Time(t) }]),
+    ])
+}
+
+/// Converts one value of a condition to the type that is stored.
+priv fn convert(s: Snapshot, field: str, v: norma.core.Value) -> norma.core.Value needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    if field == "@confidence" {
+        return match v { .Real(_) => v.clone(), .Int(n) => .Real(n.to_f64()), _ => fail bad(.BadRequest, "filter", "`@confidence` takes a number") }
+    }
+    if field == "@valid_from" || field == "@valid_to" {
+        if v is .Text(text) {
+            let t = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => fail bad(.BadRequest, "filter", "`$field` takes a time such as 2026-12-23T22:36:44Z") }
+            return .Time(std.i64.div_floor(t.ns, 1000))
+        }
+        fail bad(.BadRequest, "filter", "`$field` takes a time such as 2026-12-23T22:36:44Z")
+    }
+    if field == "@document" || field == "@source_uri" || field == "@kind" {
+        if v is .Text(_) { return v.clone() }
+        fail bad(.BadRequest, "filter", "`$field` takes text")
+    }
+    if field.starts_with("@") { fail bad(.BadRequest, "filter", "there is no field `$field`") }
+    let .Some(o) = s.state.manifest.ontology else { fail bad(.BadRequest, "filter", "the ontology has no property `$field`") }
+    match told(try norma.core.Ontologies.convert(s.ns, o, field, v))? {
+        .Value(x) => x.clone(),
+        .UnknownProperty => fail bad(.BadRequest, "filter", "the ontology has no property `$field`"),
+        .WrongType { expected } => fail bad(.BadRequest, "filter", "`$field` takes $expected"),
+    }
+}
+
+priv fn check_field(s: Snapshot, field: str) needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    for x in ["@type", "@kind", "@confidence", "@valid_from", "@valid_to", "@document", "@source_uri"] { if x == field { return } }
+    if field.starts_with("@") { fail bad(.BadRequest, "filter", "there is no field `$field`") }
+    let known = false
+    if s.state.manifest.ontology is .Some(o) {
+        known = !(told(try norma.core.Ontologies.convert(s.ns, o, field, .Bool(true)))? is .UnknownProperty)
+    }
+    if !known { fail bad(.BadRequest, "filter", "the ontology has no property `$field`") }
+}
+
+/// Resolves every name in a client's filter. The nesting is bounded by the reader of the request.
+pub fn resolve(s: Snapshot, f: norma.core.Filter) -> norma.core.Filter needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    match f {
+        .And(all) => .And(resolve_all(s, all)?),
+        .Or(all) => .Or(resolve_all(s, all)?),
+        .Not(all) => .Not(resolve_all(s, all)?),
+        .Is { field, op, value } => {
+            if field != "@type" { return .Is { field: field.clone(), op, value: convert(s, field, value)? } }
+            let name = match value { .Text(x) => x.clone(), _ => fail bad(.BadRequest, "filter", "`@type` takes the name of a type") }
+            let is = of_types(s, [name], "filter")?
+            match op { .Eq => is, .Ne => .Not([is]), _ => fail bad(.BadRequest, "filter", "types have no order") }
+        },
+        .In { field, values } => {
+            if field == "@type" {
+                let names: Vec<str> = []
+                for v in values { if v is .Text(x) { names.push(x.clone()) } else { fail bad(.BadRequest, "filter", "`@type` takes names of types") } }
+                return of_types(s, names, "filter")?
+            }
+            let out: Vec<norma.core.Value> = []
+            for v in values { out.push(convert(s, field, v)?) }
+            .In { field: field.clone(), values: out }
+        },
+        .Contains { field, value } => .Contains { field: field.clone(), value: convert(s, field, value)? },
+        .Exists { field } => {
+            check_field(s, field)?
+            // Every record has a type and a kind.
+            if field == "@type" || field == "@kind" { .And([]) } else { .Exists { field: field.clone() } }
+        },
+    }
+}
+
+priv fn resolve_all(s: Snapshot, all: [norma.core.Filter]) -> Vec<norma.core.Filter> needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let out: Vec<norma.core.Filter> = []
+    for f in all { out.push(resolve(s, f)?) }
+    out
+}
+
+/// Steps along a relation or its inverse. A plain name goes both ways, and `^name` only backwards.
+pub fn steps_of(s: Snapshot, r: RelationName, field: str) -> Vec<norma.core.Step> needs { norma.core.Ontologies } fails { norma.core.Fault } {
+    let steps: Vec<norma.core.Step> = []
+    if s.state.manifest.ontology is .Some(o) { steps = told(try norma.core.Ontologies.steps(s.ns, o, r.name))? }
+    if steps.len() == 0 { fail bad(.BadRequest, field, "the ontology has no relation `${r.name}`") }
+    let out: Vec<norma.core.Step> = []
+    for x in steps {
+        let back = norma.core.Step { relation: x.relation, reverse: !x.reverse }
+        if !r.backwards_only && !out.contains(x) { out.push(x) }
+        if !out.contains(back) { out.push(back) }
+    }
+    out
+}

@@ -99,8 +99,8 @@ priv fn read_key(v: toml.Value, mut bad: Vec<str>) -> norma.api.Key {
     }
     if k.name.is_empty() { bad.push("a key has no name") }
     if k.digest.is_empty() { bad.push("key ${k.name} has no digest") }
-    // An empty list would mean every namespace.
     if everywhere == (limited && k.namespaces.len() > 0) { bad.push("key ${k.name} needs either namespaces, with at least one name, or all_namespaces = true") }
+    if everywhere { k.namespaces = [norma.api.EVERY] } else if k.namespaces.contains(norma.api.EVERY) { bad.push("write all_namespaces = true instead of \"*\"") }
     k
 }
 

@@ -1,0 +1,135 @@
+/// The shard coordinator: asks every shard of the pinned snapshot, under one permitted set, and puts the answers
+/// together. If one shard fails, the whole query fails, so an answer is never silently partial.
+namespace norma.query
+
+pub fn shard_list(s: Snapshot) -> Vec<u64> { [k for k in 0..s.state.shards.len()] }
+
+/// All answers, or the first error.
+pub fn all_of<R>(move got: Vec<Result<R, norma.core.IndexError>>) -> Vec<R> fails { norma.core.IndexError } {
+    let out: Vec<R> = Vec.with_capacity(got.len())
+    for r in move got { match move r { .Ok(x) => out.push(move x), .Err(e) => fail e } }
+    out
+}
+
+/// The best `k` of all shards, best first.
+priv fn merge_hits(all: [norma.core.Hits], k: u64) -> Vec<norma.core.Hit> {
+    let out: Vec<norma.core.Hit> = []
+    for h in all { for x in h.hits { out.push(x) } }
+    top(mut out, k)
+    out
+}
+
+priv fn top(mut hits: Vec<norma.core.Hit>, k: u64) {
+    hits.sort_by { a, b => by_score(a, b) }
+    if hits.len() > k { hits.truncate(k) }
+}
+
+/// The hits that live on one shard, in their order.
+priv fn own_hits(s: Snapshot, hits: [norma.core.Hit], shard: u64) -> Vec<norma.core.Hit> { [h for h in hits if s.state.shard_of(h.rec.no()) == shard] }
+
+/// What the caller may see of these records, in the order asked. `results` also applies the query's filters.
+pub fn check_all(s: Snapshot, q: Query, recs: [norma.core.RecNo], results: bool) -> Vec<Option<norma.core.Seen>>
+    needs { norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let by_shard = all_of(std.tasks.par_map(shard_list(s)) { k => try on_shard(s, q, k) { _, _, scope =>
+        .Ok([(i, x) for (i, x) in [(i, if results { scope.fresh(recs[i]) } else { scope.node(recs[i]) }) for i in 0..recs.len()] if x is .Some(_)])
+    } })?
+    let out: Vec<Option<norma.core.Seen>> = [.None for _ in recs]
+    for one in by_shard { for (i, x) in one { out[i] = x } }
+    out
+}
+
+/// The records behind these proofs, in the order asked.
+pub fn fetch(s: Snapshot, recs: [norma.core.Seen], vectors: bool) -> Vec<Option<norma.core.Record>> needs { norma.core.RecordIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
+    let by_shard = all_of(std.tasks.par_map(shard_list(s)) { k => try fetch_own(s, recs, vectors, k) })?
+    let out: Vec<Option<norma.core.Record>> = [.None for _ in recs]
+    for one in move by_shard { for (i, r) in move one { out[i] = r } }
+    out
+}
+
+priv fn fetch_own(s: Snapshot, recs: [norma.core.Seen], vectors: bool, shard: u64) -> Vec<(u64, Option<norma.core.Record>)> needs { norma.core.RecordIndex } fails { norma.core.IndexError } {
+    let at = [i for i in 0..recs.len() if s.state.shard_of(recs[i].no()) == shard]
+    if at.len() == 0 { return [] }
+    let mine: Vec<norma.core.RecNo> = [recs[i].no() for i in at]
+    let got = norma.core.RecordIndex.records(s.state.shards[shard], mine, vectors)?
+    if got.len() != at.len() { fail .Damaged(norma.core.Damaged { what: "a shard answered for another number of records" }) }
+    let out: Vec<(u64, Option<norma.core.Record>)> = []
+    let n: u64 = 0
+    for r in move got { out.push((at[n], r)); n += 1 }
+    out
+}
+
+/// The numbers of these public IDs, in the order asked. An ID names one record, on one shard.
+pub fn find_ids(s: Snapshot, ids: [norma.core.PublicId]) -> Vec<Option<norma.core.RecNo>> needs { norma.core.RecordIndex, std.tasks.Tasks } fails { norma.core.IndexError } {
+    if ids.len() == 0 { return [] }
+    let by_shard = all_of(std.tasks.par_map(shard_list(s)) { k => try norma.core.RecordIndex.numbers(s.state.shards[k], ids) })?
+    let out: Vec<Option<norma.core.RecNo>> = [.None for _ in ids]
+    for one in by_shard {
+        if one.len() != ids.len() { fail .Damaged(norma.core.Damaged { what: "a shard answered for another number of records" }) }
+        for i in 0..ids.len() { if one[i] is .Some(r) { out[i] = .Some(r) } }
+    }
+    out
+}
+
+/// Records by public ID, `None` for one that is missing or hidden. The two give the same answer. A relation also needs
+/// both its ends to be visible.
+pub fn get(s: Snapshot, q: Query, ids: [norma.core.PublicId], results: bool, vectors: bool = false) -> Vec<Option<(norma.core.Seen, norma.core.Record)>>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let numbers = find_ids(s, ids)?
+    let known = [i for i in 0..ids.len() if numbers[i] is .Some(_)]
+    let recs: Vec<norma.core.RecNo> = [numbers[i] ?? norma.core.RecNo.of(0) for i in known]
+    let seen = check_all(s, q, recs, results)?
+    let asked: Vec<norma.core.PublicId> = [ids[i].clone() for i in known]
+    let ends = ends_seen(s, q, asked)?
+    let out: Vec<Option<(norma.core.Seen, norma.core.Record)>> = [.None for _ in ids]
+    let at = [n for n in 0..known.len() if seen[n] is .Some(_) && ends[n]]
+    let proofs: Vec<norma.core.Seen> = []
+    for n in at { if seen[n] is .Some(x) { proofs.push(x) } }
+    let n: u64 = 0
+    for r in move fetch(s, proofs, vectors)? {
+        // A damaged index could name another record, whose permission check says nothing about this one.
+        if r is .Some(x) { if x.id == ids[known[at[n]]] { out[known[at[n]]] = .Some((proofs[n], x.clone())) } }
+        n += 1
+    }
+    out
+}
+
+/// Whether both ends of each relation are visible. True for entities and passages.
+pub fn ends_seen(s: Snapshot, q: Query, ids: [norma.core.PublicId]) -> Vec<bool>
+    needs { norma.core.RecordIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    let out: Vec<bool> = [true for _ in ids]
+    let ends: Vec<norma.core.PublicId> = []
+    let owner: Vec<u64> = []
+    for i in 0..ids.len() {
+        if ids[i].is_relation() {
+            match norma.core.RelationKey.of(ids[i]) {
+                .Some(k) => { ends.push(k.source.clone()); ends.push(k.destination.clone()); owner.push(i); owner.push(i) },
+                .None => { out[i] = false },
+            }
+        }
+    }
+    if ends.len() == 0 { return out }
+    let numbers = find_ids(s, ends)?
+    let recs: Vec<norma.core.RecNo> = [n ?? norma.core.RecNo.of(0) for n in numbers]
+    let seen = check_all(s, q, recs, false)?
+    for i in 0..ends.len() { if numbers[i] is .None || seen[i] is .None { out[owner[i]] = false } }
+    out
+}
+
+/// One hop over all shards.
+pub fn hop_all(s: Snapshot, q: Query, ask: norma.core.HopAsk) -> Vec<norma.core.HopReply>
+    needs { norma.core.GraphIndex, norma.core.Permissions, std.tasks.Tasks } fails { norma.core.IndexError }
+{
+    all_of(std.tasks.par_map(shard_list(s)) { k => try on_shard(s, q, k) { view, _, scope => try norma.core.GraphIndex.hop(view, ask, scope, q.deadline) } })?
+}
+
+/// The same for the graph steps, one shard after another: Blood lets no layer that borrows its state start tasks.
+pub layer norma.graph.Shards.Pinned(s: view Snapshot, q: view Query): norma.graph.Shards needs { norma.core.GraphIndex, norma.core.Permissions } {
+    fn hop(ask: norma.core.HopAsk) -> Vec<norma.core.HopReply> fails { norma.core.IndexError } {
+        let out: Vec<norma.core.HopReply> = []
+        for k in 0..s.state.shards.len() { out.push(on_shard(s, q, k) { view, _, scope => try norma.core.GraphIndex.hop(view, ask, scope, q.deadline) }?) }
+        out
+    }
+}
